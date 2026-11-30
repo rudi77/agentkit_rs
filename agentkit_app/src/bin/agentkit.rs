@@ -54,6 +54,12 @@ static RUN_USAGE: Mutex<Usage> = Mutex::new(Usage {
     output_tokens: 0,
     cached_input_tokens: 0,
 });
+/// `--usage-file`: Zielpfad, gesetzt vor dem ersten Modell-Call. Auch der
+/// Timeout-Wächter schreibt die Datei, bevor er den Prozess hart beendet.
+static USAGE_FILE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+/// Das tatsächlich gebaute Modell (aus Flag, Umgebung, `.env` oder Config),
+/// wie es die Modell-Meldung zeigt — für `model` in `--usage-file`.
+static BUILT_MODEL: std::sync::OnceLock<String> = std::sync::OnceLock::new();
 /// `-o DATEI`: wohin das Resultat geht (`None` = stdout). Die Datei wird erst
 /// beim ersten Schreiben angelegt — ein gescheiterter Lauf lässt eine
 /// vorhandene Datei unangetastet, wie `sort -o`.
@@ -286,6 +292,12 @@ fn main() -> std::io::Result<()> {
                 std::process::exit(ExitCode::ContextError.code());
             }
         }
+        if let Some(path) = args.usage_file.as_deref() {
+            // Eine Datei eines früheren Laufs darf nicht als dieser gelten:
+            // endet dieser Lauf, bevor er schreibt, fehlt die Datei lieber.
+            let _ = std::fs::remove_file(path);
+            let _ = USAGE_FILE.set(path.to_string());
+        }
         start_watchdog(args.timeout);
         let code = if args.each {
             run_each(&args, pal, stdin_ctx, trace.as_ref())
@@ -301,10 +313,7 @@ fn main() -> std::io::Result<()> {
         } else {
             code
         };
-        if let Some(path) = args.usage_file.as_deref() {
-            let usage = *RUN_USAGE.lock().unwrap();
-            write_usage_file(path, args.model.as_deref(), &usage);
-        }
+        flush_usage_file();
         std::process::exit(code.code());
     }
 
@@ -752,6 +761,8 @@ fn start_watchdog(limit: Option<std::time::Duration>) {
             c.store(true, Ordering::SeqCst);
         }
         std::thread::sleep(TIMEOUT_GRACE);
+        // Bis hierher verbrauchte Tokens sind bezahlt: auch beim harten Ende melden.
+        flush_usage_file();
         eprintln!("[ERROR] Der Lauf reagiert nicht auf den Abbruch — Prozess wird beendet.");
         std::process::exit(ExitCode::Timeout.code());
     });
@@ -3223,6 +3234,7 @@ fn build_announced_llm(args: &Args, pal: Pal) -> (Arc<dyn Llm>, String) {
     if announce_once() {
         eprintln!("{}» Modell: {label}{}", pal.gray, pal.reset);
     }
+    let _ = BUILT_MODEL.set(model_from_label(&label));
     (llm, label)
 }
 
@@ -4683,6 +4695,7 @@ fn run_task(
         }
         if let EventData::TokenUsage(u) = &ev.data {
             usage.add(u);
+            run_usage().add(u);
             // Der Stop-Knopf, nicht ein eigener Abbruchweg: der Lauf endet
             // kooperativ wie bei Ctrl-C und liefert "(abgebrochen)" (Exit 1).
             // Gemeldet wird nur beim Überschreiten, nicht bei jedem weiteren
@@ -4723,16 +4736,43 @@ fn run_task(
         // Ctrl-C am Prompt sofort beenden lassen.
         INT_COUNT.store(0, Ordering::SeqCst);
     }
-    RUN_USAGE.lock().unwrap().add(&usage);
     (agent, final_, hard_error, usage)
 }
 
+/// Zugriff auf die Prozess-Summe; ein vergifteter Mutex (Panik in einem
+/// anderen Thread) darf die Abrechnung nicht verhindern.
+fn run_usage() -> std::sync::MutexGuard<'static, Usage> {
+    RUN_USAGE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Schreibt `--usage-file`, falls verlangt. Mehrfacher Aufruf überschreibt.
+fn flush_usage_file() {
+    if let Some(path) = USAGE_FILE.get() {
+        let usage = *run_usage();
+        write_usage_file(path, BUILT_MODEL.get().map(String::as_str), &usage);
+    }
+}
+
 /// `--usage-file`: der gemessene Verbrauch des Prozesses als JSON, nur Zahlen und
-/// das Modell — nie Inhalte. Ein Schreibfehler ist kein Abbruchgrund (wie `--trace`).
+/// das Modell — nie Inhalte. Erst in eine Nachbardatei, dann umbenannt: ein
+/// Abbruch mitten im Schreiben hinterlässt kein halbes JSON. Ein Schreibfehler
+/// ist kein Abbruchgrund (wie `--trace`); die Datei fehlt dann.
 fn write_usage_file(path: &str, model: Option<&str>, usage: &Usage) {
     let json = usage_json(model, usage);
-    if let Err(e) = std::fs::write(path, json + "\n") {
+    let tmp = format!("{path}.tmp");
+    let r = std::fs::write(&tmp, json + "\n").and_then(|()| std::fs::rename(&tmp, path));
+    if let Err(e) = r {
+        let _ = std::fs::remove_file(&tmp);
         eprintln!("[WARN] --usage-file nicht schreibbar ({path}): {e}");
+    }
+}
+
+/// Modellname aus der Meldung „anbieter:modell @ endpunkt“ (Endpunkt optional).
+fn model_from_label(label: &str) -> String {
+    let ohne_endpunkt = label.split(" @ ").next().unwrap_or(label);
+    match ohne_endpunkt.split_once(':') {
+        Some((_, modell)) => modell.trim().to_string(),
+        None => ohne_endpunkt.trim().to_string(),
     }
 }
 
@@ -7223,7 +7263,9 @@ fn cli_help_text() -> String {
            --usage-file DATEI    nach einem One-shot-Lauf (auch -p, --each, --patch) nur den\n  \
                                  gemessenen Token-Verbrauch als JSON nach DATEI schreiben:\n  \
                                  Modell, input/cached_input/output_tokens, alle Agenten\n  \
-                                 zusammen. Ohne Inhalte — für Kostenabrechnung ohne Trace\n  \
+                                 zusammen. Ohne Inhalte — für Kostenabrechnung ohne Trace.\n  \
+                                 Untergrenze: Kompaktierungs-Calls fehlen. Endet der Lauf vor\n  \
+                                 dem Schreiben, fehlt die Datei (eine alte wird gelöscht)\n  \
            --provider P          auto | azure | openai | anthropic | demo (Default: auto)\n  \
            --demo                Demo-Modus erzwingen (netzfrei)\n  \
            --max-steps N         Max. Loop-Schritte (Default: 600)\n  \
@@ -7408,6 +7450,16 @@ mod tests {
     }
 
     #[test]
+    fn modellname_aus_der_meldung() {
+        assert_eq!(
+            model_from_label("openai:gpt-6-luna @ https://x.example/openai/v1"),
+            "gpt-6-luna"
+        );
+        assert_eq!(model_from_label("azure:mein-deployment"), "mein-deployment");
+        assert_eq!(model_from_label("demo"), "demo");
+    }
+
+    #[test]
     fn usage_file_schreibt_die_datei() {
         let dir = std::env::temp_dir().join(format!("agentkit-usage-{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
@@ -7422,6 +7474,10 @@ mod tests {
             serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
         assert_eq!(v["output_tokens"], 2);
         assert!(v["model"].is_null());
+        assert!(
+            !dir.join("usage.json.tmp").exists(),
+            "keine Zwischendatei bleibt liegen"
+        );
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
