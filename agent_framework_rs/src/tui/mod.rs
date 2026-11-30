@@ -1,0 +1,4105 @@
+//! agentkit TUI — ein interaktives Terminal-UI im Look-and-Feel der Google
+//! Antigravity CLI (`agy`).
+//!
+//! Liegt als Library-Modul vor (Feature `tui`), damit sowohl das `tui`-Binary als
+//! auch die Haupt-Executable `agentkit` es starten können. Der Agent läuft in einem
+//! Worker-Thread und publiziert [`AgentEvent`]s auf einen [`EventBus`]; das UI ist
+//! genau ein weiterer Consumer dieses Stroms und rendert die Events live.
+//!
+//! Architektur (ohne async-Runtime, nur `ratatui` + re-exportiertes `crossterm`):
+//! - [`theme`]: Antigravity-Farbpalette, Themes (`/theme`) und Tipps (`/tips`).
+//! - [`input`]: Mehrzeiliger Eingabepuffer, Prompt-Historie, Windows-Paste-Erkennung.
+//! - [`autocomplete`]: Schwebende `/`-Befehls- und `@`-Datei-Popups sowie Git-Helfer.
+//! - [`markdown`]: Willkommens-Banner, Markdown, Code-/JSON-/Diff-Highlighting, Tools.
+//! - [`render`]: Rahmenloses Cockpit-Layout, Composer, Statuszeile und Modals.
+
+mod autocomplete;
+mod input;
+mod markdown;
+mod render;
+mod theme;
+
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, Instant};
+
+use serde_json::Value;
+
+use ratatui::crossterm::event::{
+    self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
+    Event, KeyCode, KeyEvent, KeyModifiers, MouseEventKind,
+};
+use ratatui::crossterm::execute;
+use ratatui::style::Color;
+use ratatui::text::{Line, Span};
+use ratatui::{DefaultTerminal, Frame};
+
+use crate::coding::ApproveFn;
+use crate::demo::{build_llm, demo_tools};
+use crate::events::{AgentEvent, EventData};
+use crate::memory::one_line;
+use crate::{
+    build_coding_agent, context_report, new_cancel, render_steps, Agent, Cancel, CodingAgentConfig,
+    EventBus, McpHub, Strategy, ToolRegistry,
+};
+
+use self::autocomplete::{
+    collect_git_diff, compute_popup, detect_git_branch, scan_workspace_files, shorten_workspace,
+    AutocompletePopup, PopupKind,
+};
+use self::input::{
+    coalesce_paste, ist_altgr_zeichen, ist_tastendruck, InputBuffer, PromptHistory, MAX_BURST,
+    PASTE_NACHLAUF,
+};
+use self::markdown::{
+    args_kurz, bericht_zeilen, context_lines, ergebnis_kurz, error_line, help_lines,
+    nachrichten_zeilen, note_line, plan_fortschritt_line, plan_lines, render_markdown_block,
+    shell_output_lines, step_line, tool_line, toolcall_lines, toolresult_lines, user_lines,
+    ToolStatus,
+};
+use self::render::{draw_app, APPROVAL_CHOICES};
+use self::theme::{bold, fg, Theme, ThemeKind};
+
+/// Ein Slash-Befehl, den nicht das TUI selbst kennt, sondern das Frontend
+/// mitbringt — dieselbe Idee wie [`crate::ExtraTools`] für Werkzeuge. Heute
+/// `/graph`: der Kern kennt den Wissensgraphen nicht.
+#[derive(Clone)]
+pub struct TuiCommand {
+    /// Ohne führenden Schrägstrich, z. B. `graph`.
+    pub name: String,
+    /// Eine Zeile für `/help` und Autocomplete.
+    pub help: String,
+    /// Bekommt die Wörter nach dem Befehl und liefert den anzuzeigenden Text.
+    pub run: TuiCommandFn,
+}
+
+/// Die Funktion hinter einem [`TuiCommand`].
+pub type TuiCommandFn = Arc<dyn Fn(&[&str]) -> String + Send + Sync>;
+
+/// Konfiguration fürs TUI (vom CLI bzw. `tui`-Binary befüllt).
+pub struct TuiConfig {
+    pub strategy: Strategy,
+    /// Wie ein Auftrag ausgeführt wird (`-s plan_execute` → Phasen-Treiber,
+    /// siehe [`crate::strategy`]); `strategy` bleibt das Preamble der Läufe.
+    pub run_strategy: crate::RunStrategy,
+    pub force_demo: bool,
+    pub workspace: String,
+    pub skills: Option<String>,
+    pub agents: Option<String>,
+    /// `--agents-only`: geladene Rollen ERSETZEN die eingebauten.
+    pub agents_only: bool,
+    /// `--sub-rules`: Laufregeln für jeden Sub-Agenten.
+    pub sub_rules: Option<String>,
+    /// `--protect-paths`: schreibgeschützte Pfadmuster.
+    pub protect_paths: Vec<String>,
+    /// `--allow-read`: zusätzliche NUR-LESBARE Sandbox-Wurzeln.
+    pub allow_read: Vec<String>,
+    /// `--add-dir`: zusätzliche Arbeitsverzeichnisse (Lesen und Schreiben).
+    pub add_dirs: Vec<String>,
+    /// Name des geladenen Workspace (`--ws NAME`).
+    pub workspace_name: Option<String>,
+    pub memory: Option<String>,
+    pub subagents: bool,
+    pub max_steps: usize,
+    /// Anfangsmodus der Shell-Freigabe: `true` = nachfragen, `false` = auto.
+    pub ask_approval: bool,
+    /// Pfad zur `.mcp.json` (sonst Auto-Discovery im Workspace/CWD).
+    pub mcp_config: Option<String>,
+    /// Allowlist initial aktiver MCP-Server (leer = alle nicht-`disabled`).
+    pub mcp_enable: Vec<String>,
+    /// MCP komplett aus.
+    pub no_mcp: bool,
+    /// Arbeitsanweisung (aus `--system`/`--system-file`/`--profile`).
+    pub system: Option<String>,
+    /// Werkzeug-Erklärungen des Frontends (Schwarm, Graph).
+    pub tool_system: Option<String>,
+    /// ctxman-Zustandsverzeichnis (`--ctx DIR`, nur mit Feature `ctxman`).
+    pub ctx: Option<String>,
+    /// Flüchtiges Kontext-Management (Default ohne Sitzungsdatei).
+    pub ctx_ephemeral: bool,
+    /// Kontext-Budget B in Tokens für `--ctx` (Default: 100 000).
+    pub ctx_budget: u32,
+    /// Partielles Policy-Overlay als JSON-Datei (`--ctx-policy FILE`).
+    pub ctx_policy: Option<String>,
+    /// Separates Compaction-LLM (`--ctx-compaction-model NAME`).
+    pub ctx_compaction_model: Option<String>,
+    /// Zusätzliche Tools des Frontends (siehe [`crate::ExtraTools`]).
+    pub extra_tools: Option<crate::ExtraTools>,
+    /// Siehe [`crate::TurnContext`] — wird dem gebauten Agenten mitgegeben.
+    pub turn_context: Option<crate::TurnContext>,
+    /// Slash-Befehle, die das Frontend mitbringt (siehe [`TuiCommand`]).
+    pub extra_commands: Vec<TuiCommand>,
+    /// Siehe [`crate::FactListener`] — nur mit `--ctx` wirksam.
+    pub fact_listener: Option<crate::FactListener>,
+    /// Läuft nach dem Schließen des TUI mit dem Agenten in seinem Schlusszustand.
+    pub on_exit: Option<crate::SessionEndFn>,
+    /// Sitzungsdatei (`--session`): Verlauf wird geladen und nach jedem Zug gesichert.
+    pub session: Option<String>,
+    /// Projekt-Instruktionen laden?
+    pub project_instructions: bool,
+    /// Trace-Schreiber (`--trace DIR`) für `agentkit viz`.
+    pub trace: Option<Arc<crate::trace::TraceWriter>>,
+}
+
+impl Default for TuiConfig {
+    fn default() -> Self {
+        TuiConfig {
+            strategy: Strategy::React,
+            run_strategy: crate::RunStrategy::Direct(Strategy::React),
+            force_demo: false,
+            workspace: ".".to_string(),
+            skills: None,
+            agents: None,
+            agents_only: false,
+            protect_paths: Vec::new(),
+            allow_read: Vec::new(),
+            add_dirs: Vec::new(),
+            workspace_name: None,
+            sub_rules: None,
+            memory: None,
+            subagents: true,
+            max_steps: 160,
+            ask_approval: true,
+            mcp_config: None,
+            mcp_enable: Vec::new(),
+            no_mcp: false,
+            system: None,
+            tool_system: None,
+            ctx: None,
+            ctx_ephemeral: false,
+            ctx_budget: 100_000,
+            ctx_policy: None,
+            ctx_compaction_model: None,
+            extra_tools: None,
+            turn_context: None,
+            extra_commands: Vec::new(),
+            fact_listener: None,
+            on_exit: None,
+            session: None,
+            project_instructions: true,
+            trace: None,
+        }
+    }
+}
+
+/// Wie oft der Spinner weiterrückt. Ein Vielfaches des 50-ms-Polls.
+const SPINNER_INTERVAL: Duration = Duration::from_millis(100);
+
+/// Zeitfenster für doppeltes `Ctrl+D` zum Beenden (wie in `agy`).
+const CTRL_D_WINDOW: Duration = Duration::from_secs(2);
+
+/// Lebensdauer einer kurzen Status-Meldung (Toast) in der Fußzeile.
+const TOAST_TTL: Duration = Duration::from_secs(3);
+
+/// Wie viele fremde Agenten die Aktivitätszone höchstens gleichzeitig zeigt.
+pub(crate) const AKTIV_MAX: usize = 5;
+
+/// Eine wartende Shell-Freigabe: der Befehl + der Antwortkanal zum Worker.
+type ApprovalReq = (String, Sender<bool>);
+
+/// Startet das TUI: baut LLM + Agent im Hintergrund, initialisiert das Terminal
+/// und rendert das Antigravity-Cockpit, bis der Nutzer beendet.
+pub fn run(cfg: TuiConfig) -> std::io::Result<()> {
+    let approval_mode = Arc::new(AtomicBool::new(cfg.ask_approval));
+    let (req_tx, req_rx) = mpsc::channel::<ApprovalReq>();
+
+    if cfg.project_instructions && cfg.ask_approval && !cfg.force_demo {
+        use std::io::IsTerminal;
+        crate::app::klaere_projekt_allow(&cfg.workspace, std::io::stdin().is_terminal());
+    }
+
+    let cfg = Arc::new(cfg);
+    let (start_tx, start_rx) = mpsc::channel();
+    {
+        let (cfg, approval_mode) = (cfg.clone(), approval_mode.clone());
+        thread::spawn(move || {
+            let hub = build_mcp_hub(&cfg);
+            let (mut agent, model_label, mcp_base, mut notes, coding) =
+                build_agent(&cfg, approval_mode, req_tx, hub.clone());
+            if let Some(pfad) = &cfg.session {
+                notes.push(load_session(&mut agent, pfad));
+            }
+            let _ = start_tx.send(Startup {
+                agent,
+                model_label,
+                hub,
+                mcp_base,
+                notes,
+                coding,
+            });
+        });
+    }
+
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        restore_terminal();
+        prev_hook(info);
+    }));
+    let terminal = init_terminal();
+
+    let mut app = App::leer(approval_mode, req_rx);
+    app.starting = Some(start_rx);
+    app.set_workspace(&cfg.workspace);
+    if let Some(writer) = cfg.trace.clone() {
+        app.bus = EventBus::with_trace(writer);
+        app.events = app.bus.subscribe();
+    }
+    app.session = cfg.session.clone();
+    if matches!(cfg.run_strategy, crate::RunStrategy::Planning(_)) {
+        app.set_mode(crate::SessionMode::Plan);
+    } else {
+        app.run_strategy = cfg.run_strategy;
+    }
+    app.extra_commands = cfg.extra_commands.clone();
+    app.workspace_name = cfg.workspace_name.clone();
+
+    let result = app.run(terminal);
+    restore_terminal();
+    let agent = result?;
+    if let (Some(on_exit), Some(agent)) = (&cfg.on_exit, agent.as_ref()) {
+        on_exit(agent);
+    }
+    Ok(())
+}
+
+fn init_terminal() -> DefaultTerminal {
+    let terminal = ratatui::init();
+    let _ = execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture);
+    terminal
+}
+
+/// Stellt das Terminal vollständig wieder her: Mouse Capture und Bracketed Paste
+/// aus, Raw-Mode und Alternate-Screen zurück. Öffentlich für Signal-Handler.
+pub fn restore_terminal() {
+    let _ = execute!(
+        std::io::stdout(),
+        DisableMouseCapture,
+        DisableBracketedPaste
+    );
+    ratatui::restore();
+}
+
+/// Baut den MCP-Hub aus der TUI-Config (leer bei `--no-mcp` oder fehlender Config).
+fn build_mcp_hub(cfg: &TuiConfig) -> Arc<McpHub> {
+    if cfg.no_mcp {
+        return Arc::new(McpHub::empty());
+    }
+    let hub = McpHub::from_config(
+        &cfg.workspace,
+        cfg.mcp_config.as_deref(),
+        &cfg.mcp_enable,
+        true,
+    )
+    .unwrap_or_else(|_| McpHub::empty());
+    Arc::new(hub)
+}
+
+/// Lädt eine `--session`-Datei in den frisch gebauten Agenten.
+fn load_session(agent: &mut Agent, pfad: &str) -> (String, Color) {
+    let mut geladen = match crate::ShortTermMemory::load(pfad) {
+        Ok(m) => m,
+        Err(e) => return (format!("Sitzung nicht ladbar: {e}"), Color::Red),
+    };
+    if geladen.messages.is_empty() {
+        return (
+            format!("Sitzung leer, beginne neu: {pfad}"),
+            Color::DarkGray,
+        );
+    }
+    if !geladen.messages.iter().any(|m| m["role"] == "system") {
+        if let Some(sys) = agent
+            .memory
+            .messages
+            .iter()
+            .find(|m| m["role"] == "system")
+            .cloned()
+        {
+            geladen.messages.insert(0, sys);
+        }
+    }
+    let n = geladen.messages.len();
+    agent.adopt_history(geladen);
+    (
+        format!("Sitzung geladen: {pfad} ({n} Nachrichten)"),
+        Color::DarkGray,
+    )
+}
+
+/// Baut den Agenten: voller Coding-Agent (echter LLM) oder schlanker Demo-Agent.
+fn build_agent(
+    cfg: &TuiConfig,
+    approval_mode: Arc<AtomicBool>,
+    req_tx: Sender<ApprovalReq>,
+    hub: Arc<McpHub>,
+) -> (
+    Agent,
+    String,
+    ToolRegistry,
+    Vec<(String, Color)>,
+    Option<crate::CodingTools>,
+) {
+    let (llm, label) = build_llm(cfg.force_demo);
+
+    if label.starts_with("demo") {
+        let mut agent = Agent::builder(llm.clone())
+            .tools(demo_tools())
+            .strategy(cfg.strategy)
+            .max_steps(cfg.max_steps)
+            .build();
+        let mut mcp_base = hub.apply(&mut agent);
+        let notes = attach_ctx_notes(&mut agent, &mut mcp_base, cfg, llm, &label);
+        return (agent, label, mcp_base, notes, None);
+    }
+
+    let approve: ApproveFn = {
+        let mode = approval_mode;
+        let allow = crate::config::allow_liste();
+        Arc::new(move |cmd: &str| {
+            if !mode.load(Ordering::Relaxed) {
+                return true;
+            }
+            if crate::config::ohne_rueckfrage(cmd, |p| allow.contains(p)) {
+                return true;
+            }
+            let (resp_tx, resp_rx) = mpsc::channel();
+            if req_tx.send((cmd.to_string(), resp_tx)).is_err() {
+                return false;
+            }
+            resp_rx.recv().unwrap_or(false)
+        })
+    };
+
+    let acfg = CodingAgentConfig {
+        workspace: &cfg.workspace,
+        strategy: cfg.strategy,
+        max_steps: cfg.max_steps,
+        skills: cfg.skills.as_deref(),
+        agents: cfg.agents.as_deref(),
+        agents_only: cfg.agents_only,
+        protect_paths: &cfg.protect_paths,
+        allow_read: &cfg.allow_read,
+        sub_rules: cfg.sub_rules.as_deref(),
+        memory: cfg.memory.as_deref(),
+        subagents: cfg.subagents,
+        system: cfg.system.as_deref(),
+        tool_system: cfg.tool_system.as_deref(),
+        verify: false,
+        shell_timeout: 120,
+        dry_run: false,
+        extra_tools: cfg.extra_tools.clone(),
+        helper_ctx_budget: None,
+        project_instructions: cfg.project_instructions,
+    };
+    let (mut agent, _plan, _skills, _roles, mut mcp_base, coding) =
+        build_coding_agent(llm.clone(), &acfg, approve, hub);
+    agent.turn_context = Some(crate::add_dir_turn_context(
+        coding.clone(),
+        cfg.turn_context.clone(),
+    ));
+    let mut notes = attach_ctx_notes(&mut agent, &mut mcp_base, cfg, llm, &label);
+    for dir in &cfg.add_dirs {
+        if let Err(e) = coding.add_dir(dir) {
+            notes.push((format!("--add-dir: {e} — übersprungen"), Color::Yellow));
+        }
+    }
+    #[cfg(feature = "ctxman")]
+    if let (Some(listener), Some(context)) = (&cfg.fact_listener, &agent.context) {
+        context.set_fact_listener(listener.clone());
+    }
+    (agent, label, mcp_base, notes, Some(coding))
+}
+
+#[cfg(feature = "ctxman")]
+fn attach_ctx_notes(
+    agent: &mut Agent,
+    mcp_base: &mut ToolRegistry,
+    cfg: &TuiConfig,
+    llm: Arc<dyn crate::Llm>,
+    model_label: &str,
+) -> Vec<(String, Color)> {
+    let Some(dir) = cfg.ctx.as_deref() else {
+        if cfg.ctx_ephemeral {
+            if let Err(e) = crate::attach_ephemeral_context(agent, mcp_base, cfg.ctx_budget, llm) {
+                return vec![(
+                    format!("Kontext-Management nicht aktiv: {e}"),
+                    Color::Yellow,
+                )];
+            }
+        }
+        return Vec::new();
+    };
+    let mut notes: Vec<(String, Color)> = Vec::new();
+    let mut mc = crate::ManagedContextConfig::new(dir);
+    mc.budget_tokens = cfg.ctx_budget;
+    if let Some(mem) = cfg.memory.as_deref() {
+        mc.facts_path = Some(std::path::PathBuf::from(mem));
+    }
+    if let Some(path) = cfg.ctx_policy.as_deref() {
+        match std::fs::read_to_string(path)
+            .map_err(|e| e.to_string())
+            .and_then(|s| serde_json::from_str::<Value>(&s).map_err(|e| e.to_string()))
+        {
+            Ok(overlay) => mc.policy_overlay = Some(overlay),
+            Err(e) => {
+                notes.push((
+                    format!("--ctx-policy {path}: {e} — ctxman NICHT aktiviert."),
+                    Color::Red,
+                ));
+                return notes;
+            }
+        }
+    }
+    match cfg.ctx_compaction_model.as_deref() {
+        Some(name) => match crate::app::compaction_llm_from_env(name) {
+            Ok(cllm) => {
+                mc.compaction_llm = Some(cllm);
+                mc.compaction_model_label = Some(name.to_string());
+            }
+            Err(e) => notes.push((
+                format!(
+                    "--ctx-compaction-model {name}: {e} — Compaction läuft über das Agent-LLM."
+                ),
+                Color::Yellow,
+            )),
+        },
+        None => mc.compaction_model_label = Some(model_label.to_string()),
+    }
+    match crate::app::attach_managed_context(agent, mcp_base, mc, llm) {
+        Ok(info) => {
+            notes.push((
+                format!(
+                    "ctxman: Kontext-Management aktiv ({dir}, Budget {}, Tokenizer {}) — \
+                     /context zeigt die Segment-Statistik.",
+                    cfg.ctx_budget, info.tokenizer
+                ),
+                Color::Magenta,
+            ));
+            if info.resumed {
+                notes.push((
+                    "ctxman: Session aus Snapshot fortgesetzt — die eingefrorene Policy gilt; \
+                     --ctx-policy/--ctx-budget wirken erst auf eine neue Session."
+                        .to_string(),
+                    Color::Yellow,
+                ));
+            }
+        }
+        Err(e) => notes.push((format!("ctxman nicht aktiviert: {e}"), Color::Red)),
+    }
+    notes
+}
+
+#[cfg(not(feature = "ctxman"))]
+fn attach_ctx_notes(
+    _agent: &mut Agent,
+    _mcp_base: &mut ToolRegistry,
+    cfg: &TuiConfig,
+    _llm: Arc<dyn crate::Llm>,
+    _model_label: &str,
+) -> Vec<(String, Color)> {
+    if cfg.ctx.is_some() {
+        vec![(
+            "--ctx ignoriert — Binary ohne Feature `ctxman` gebaut \
+             (cargo build --features \"tui ctxman\")."
+                .to_string(),
+            Color::Yellow,
+        )]
+    } else {
+        Vec::new()
+    }
+}
+
+// ------------------------------------------------------------------------- App
+
+pub(crate) struct Running {
+    pub done: Receiver<Agent>,
+    pub cancel: Cancel,
+    pub started: Instant,
+    pub step: usize,
+}
+
+/// Ergebnis eines direkten `!`-Shell-Befehls aus dem Worker-Thread.
+pub(crate) enum ShellOutcome {
+    Done { code: Option<i32>, output: String },
+    Cancelled,
+    Timeout,
+    Error(String),
+}
+
+/// Laufender direkter `!`-Shell-Befehl außerhalb der UI-Event-Schleife, damit
+/// das TUI flüssig bleibt und `Esc`/`Ctrl+C` den Prozessbaum abbrechen können.
+pub(crate) struct ShellRunning {
+    pub cmd: String,
+    pub done: Receiver<ShellOutcome>,
+    pub cancel: Cancel,
+    pub started: Instant,
+}
+
+pub(crate) struct Startup {
+    agent: Agent,
+    model_label: String,
+    hub: Arc<McpHub>,
+    mcp_base: ToolRegistry,
+    notes: Vec<(String, Color)>,
+    coding: Option<crate::CodingTools>,
+}
+
+struct OffenerAufruf {
+    zeile: usize,
+    name: String,
+    kurz: String,
+    fehler: bool,
+}
+
+pub(crate) struct Aktivitaet {
+    pub source: String,
+    pub started: Instant,
+    pub step: usize,
+    pub tools: usize,
+    pub zuletzt: String,
+}
+
+/// Aktives Vollbild-/Zentral-Overlay über dem Verlauf.
+pub(crate) enum Overlay {
+    Mcp,
+    Diff {
+        content: String,
+        files: usize,
+        scroll: usize,
+    },
+    Help {
+        scroll: usize,
+    },
+}
+
+#[derive(Default)]
+struct GesehenerKontext {
+    messages: Vec<Value>,
+    report: Option<Value>,
+}
+
+impl GesehenerKontext {
+    fn uebernimm(&mut self, payload: &Value) {
+        let ab = payload
+            .get("messages_from")
+            .and_then(Value::as_u64)
+            .unwrap_or(0) as usize;
+        self.messages.truncate(ab.min(self.messages.len()));
+        if let Some(neu) = payload.get("messages").and_then(Value::as_array) {
+            self.messages.extend(neu.iter().cloned());
+        }
+        self.report = payload.get("report").cloned();
+    }
+}
+
+pub(crate) struct App {
+    pub agent: Option<Agent>,
+    pub starting: Option<Receiver<Startup>>,
+    pub model_label: String,
+    pub usage: crate::llm::Usage,
+    pub bus: EventBus,
+    pub events: Receiver<AgentEvent>,
+    pub running: Option<Running>,
+    pub shell_running: Option<ShellRunning>,
+
+    pub approval_mode: Arc<AtomicBool>,
+    pub approval_rx: Receiver<ApprovalReq>,
+    pub allow_anzahl: usize,
+    pub pending: Option<ApprovalReq>,
+    pub approval_sel: usize,
+
+    pub input: InputBuffer,
+    pub history: PromptHistory,
+    pub paste_bis: Option<Instant>,
+    pub queue: std::collections::VecDeque<String>,
+    pub tick: usize,
+    pub session: Option<String>,
+    pub run_strategy: crate::RunStrategy,
+    pub extra_commands: Vec<TuiCommand>,
+    pub coding: Option<crate::CodingTools>,
+    pub workspace_dir: String,
+    pub workspace_short: String,
+    pub workspace_name: Option<String>,
+    pub git_branch: Option<String>,
+    /// Zwischengespeicherte Dateien des Workspace für das `@`-Popup.
+    workspace_files: Option<Vec<String>>,
+
+    pub plan_mode: bool,
+    pub planning_task: Option<String>,
+    pub pending_plan: Option<(String, String)>,
+
+    pub lines: Vec<Line<'static>>,
+    pub detail_lines: Vec<Line<'static>>,
+    pub details: bool,
+    offen: std::collections::HashMap<String, OffenerAufruf>,
+    pub aktiv: Vec<Aktivitaet>,
+    plan_schritte: Vec<String>,
+    assistant_start: Option<(usize, usize)>,
+    assistant_buf: String,
+
+    pub scroll: usize,
+    pub follow: bool,
+    pub last_viewport_h: usize,
+    pub should_quit: bool,
+
+    pub hub: Arc<McpHub>,
+    pub mcp_base: ToolRegistry,
+    pub mcp_sel: usize,
+    pub mcp_dirty: bool,
+    pub mcp_tool_sel: Option<usize>,
+
+    /// Antigravity-UI-Zustände: Theme, Willkommens-Banner, Tipps, Popups, Modals.
+    pub theme: Theme,
+    pub show_welcome: bool,
+    pub hide_logo: bool,
+    pub show_tips: bool,
+    pub ctx_usage: Option<(usize, usize)>,
+    pub popup: Option<AutocompletePopup>,
+    popup_dismissed: bool,
+    pub overlay: Option<Overlay>,
+    pub toast: Option<(String, Instant)>,
+    ctrl_d_until: Option<Instant>,
+    needs_redraw: bool,
+    open_editor: bool,
+
+    kontexte: std::collections::BTreeMap<String, GesehenerKontext>,
+}
+
+impl App {
+    #[cfg(test)]
+    fn new(
+        agent: Agent,
+        model_label: String,
+        approval_mode: Arc<AtomicBool>,
+        approval_rx: Receiver<ApprovalReq>,
+        hub: Arc<McpHub>,
+        mcp_base: ToolRegistry,
+    ) -> Self {
+        let mut app = App::leer(approval_mode, approval_rx);
+        app.uebernimm_start(Startup {
+            agent,
+            model_label,
+            hub,
+            mcp_base,
+            notes: Vec::new(),
+            coding: None,
+        });
+        app
+    }
+
+    fn leer(approval_mode: Arc<AtomicBool>, approval_rx: Receiver<ApprovalReq>) -> Self {
+        let bus = EventBus::new();
+        let events = bus.subscribe();
+        let hide_logo = std::env::var("AGENTKIT_HIDE_LOGO")
+            .or_else(|_| std::env::var("AGY_CLI_HIDE_LOGO"))
+            .is_ok_and(|v| v == "1" || v.eq_ignore_ascii_case("true"));
+        App {
+            agent: None,
+            starting: None,
+            model_label: "…".to_string(),
+            usage: crate::llm::Usage::default(),
+            bus,
+            events,
+            running: None,
+            shell_running: None,
+            approval_mode,
+            approval_rx,
+            allow_anzahl: crate::config::allow_liste().len(),
+            pending: None,
+            approval_sel: 0,
+            input: InputBuffer::default(),
+            history: PromptHistory::default(),
+            paste_bis: None,
+            queue: std::collections::VecDeque::new(),
+            tick: 0,
+            session: None,
+            run_strategy: crate::RunStrategy::default(),
+            extra_commands: Vec::new(),
+            coding: None,
+            workspace_dir: ".".to_string(),
+            workspace_short: ".".to_string(),
+            workspace_name: None,
+            git_branch: None,
+            workspace_files: None,
+            plan_mode: false,
+            planning_task: None,
+            pending_plan: None,
+            lines: Vec::new(),
+            detail_lines: Vec::new(),
+            details: false,
+            offen: std::collections::HashMap::new(),
+            aktiv: Vec::new(),
+            plan_schritte: Vec::new(),
+            assistant_start: None,
+            assistant_buf: String::new(),
+            scroll: 0,
+            follow: true,
+            last_viewport_h: 20,
+            should_quit: false,
+            hub: Arc::new(McpHub::empty()),
+            mcp_base: ToolRegistry::new(),
+            mcp_sel: 0,
+            mcp_dirty: false,
+            mcp_tool_sel: None,
+            theme: Theme::default(),
+            show_welcome: true,
+            hide_logo,
+            show_tips: true,
+            ctx_usage: None,
+            popup: None,
+            popup_dismissed: false,
+            overlay: None,
+            toast: None,
+            ctrl_d_until: None,
+            needs_redraw: false,
+            open_editor: false,
+            kontexte: std::collections::BTreeMap::new(),
+        }
+    }
+
+    fn set_workspace(&mut self, workspace: &str) {
+        self.workspace_dir = workspace.to_string();
+        self.workspace_short = shorten_workspace(workspace);
+        self.git_branch = detect_git_branch(workspace);
+        self.workspace_files = None;
+    }
+
+    pub(crate) fn mode_short_label(&self) -> String {
+        match self.mode() {
+            crate::SessionMode::Ask => "Nachfragen · Shift+Tab zum Wechseln".to_string(),
+            crate::SessionMode::Auto => "Auto · Shell ohne Rückfrage".to_string(),
+            crate::SessionMode::Plan => "Plan · nur lesen & planen".to_string(),
+        }
+    }
+
+    fn set_toast(&mut self, msg: impl Into<String>) {
+        self.toast = Some((msg.into(), Instant::now() + TOAST_TTL));
+    }
+
+    /// Aktualisiert den zwischengespeicherten Kontext-Füllstand für die Fußzeile.
+    fn refresh_ctx_usage(&mut self) {
+        if let Some(agent) = self.agent.as_ref() {
+            let r = context_report(agent);
+            self.ctx_usage = Some((r.total, r.budget));
+        }
+    }
+
+    fn uebernimm_start(&mut self, start: Startup) {
+        self.agent = Some(start.agent);
+        self.model_label = start.model_label;
+        self.hub = start.hub;
+        self.mcp_base = start.mcp_base;
+        self.coding = start.coding;
+        self.refresh_ctx_usage();
+        if !self.hub.is_empty() {
+            let on = self.hub.servers.iter().filter(|s| s.is_enabled()).count();
+            self.push(note_line(
+                &format!(
+                    "{} MCP-Server geladen ({on} aktiv) — F2 oder /mcp öffnet das MCP-Panel.",
+                    self.hub.servers.len()
+                ),
+                self.theme.violet,
+            ));
+        }
+        for w in &self.hub.shadow_warnings.clone() {
+            self.push(note_line(w, self.theme.warning));
+        }
+        for (msg, color) in start.notes {
+            self.push(note_line(&msg, color));
+        }
+        self.start_queued();
+    }
+
+    fn poll_start(&mut self) -> bool {
+        let Some(rx) = self.starting.as_ref() else {
+            return false;
+        };
+        match rx.try_recv() {
+            Ok(start) => {
+                self.starting = None;
+                self.uebernimm_start(start);
+                true
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.starting = None;
+                self.push(note_line(
+                    "Der Start ist abgestürzt — kein Agent verfügbar. Mit Ctrl+C beenden.",
+                    self.theme.error,
+                ));
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+        }
+    }
+
+    fn run(mut self, mut terminal: DefaultTerminal) -> std::io::Result<Option<Agent>> {
+        let mut dirty = true;
+        let mut last_tick = Instant::now();
+        let mut batch: Vec<Event> = Vec::new();
+        while !self.should_quit {
+            if self.open_editor {
+                self.open_editor = false;
+                self.run_external_editor(&mut terminal);
+                dirty = true;
+            }
+            if self.needs_redraw {
+                self.needs_redraw = false;
+                let _ = terminal.clear();
+                dirty = true;
+            }
+            if dirty {
+                terminal.draw(|f| self.draw(f))?;
+                dirty = false;
+            }
+
+            if event::poll(Duration::from_millis(50))? {
+                batch.clear();
+                batch.push(event::read()?);
+                while batch.len() < MAX_BURST && event::poll(Duration::ZERO)? {
+                    batch.push(event::read()?);
+                }
+                dirty |= self.on_events(&batch);
+            }
+
+            dirty |= self.poll_start();
+            dirty |= self.drain_events();
+            dirty |= self.drain_approvals();
+            dirty |= self.reclaim_agent();
+            dirty |= self.reclaim_shell();
+
+            // Abgelaufenen Toast aufräumen.
+            if self
+                .toast
+                .as_ref()
+                .is_some_and(|(_, bis)| Instant::now() >= *bis)
+            {
+                self.toast = None;
+                dirty = true;
+            }
+            if self.ctrl_d_until.is_some_and(|bis| Instant::now() >= bis) {
+                self.ctrl_d_until = None;
+            }
+
+            if self.is_busy() && last_tick.elapsed() >= SPINNER_INTERVAL {
+                self.tick = self.tick.wrapping_add(1);
+                last_tick = Instant::now();
+                dirty = true;
+            }
+        }
+        Ok(self.agent.take())
+    }
+
+    /// Öffnet den aktuellen Entwurf im externen `$VISUAL`/`$EDITOR` (`Ctrl+G`).
+    fn run_external_editor(&mut self, terminal: &mut DefaultTerminal) {
+        let editor = std::env::var("VISUAL")
+            .or_else(|_| std::env::var("EDITOR"))
+            .unwrap_or_else(|_| {
+                if cfg!(windows) {
+                    "notepad".to_string()
+                } else {
+                    "vi".to_string()
+                }
+            });
+        let path = std::env::temp_dir().join(format!("agentkit_prompt_{}.md", std::process::id()));
+        if std::fs::write(&path, self.input.text()).is_err() {
+            self.set_toast("Temporäre Editor-Datei konnte nicht geschrieben werden");
+            return;
+        }
+        restore_terminal();
+        let status = std::process::Command::new(&editor).arg(&path).status();
+        *terminal = init_terminal();
+        let _ = terminal.clear();
+
+        match status {
+            Ok(s) if s.success() => {
+                if let Ok(edited) = std::fs::read_to_string(&path) {
+                    let clean = edited
+                        .replace("\r\n", "\n")
+                        .trim_end_matches('\n')
+                        .to_string();
+                    self.input.set_text(&clean);
+                    self.refresh_popup();
+                    self.set_toast("Eingabe aus Editor übernommen");
+                }
+            }
+            Ok(_) => self.set_toast(format!("Editor '{editor}' abgebrochen")),
+            Err(e) => self.set_toast(format!("Editor '{editor}' nicht startbar: {e}")),
+        }
+        let _ = std::fs::remove_file(&path);
+    }
+
+    // -------------------------------------------------------------- Eingabe
+
+    fn dialog_offen(&self) -> bool {
+        self.pending.is_some() || self.overlay.is_some()
+    }
+
+    fn on_events(&mut self, batch: &[Event]) -> bool {
+        let mut dirty = false;
+        let dialog_offen = self.dialog_offen();
+
+        let mut tasten: Vec<KeyEvent> = Vec::new();
+        let mut echtes_paste = false;
+        for event in batch {
+            match event {
+                Event::Key(k) if ist_tastendruck(k) => tasten.push(*k),
+                Event::Paste(_) => echtes_paste = true,
+                _ => {}
+            }
+        }
+        let im_nachlauf = self.paste_bis.is_some_and(|bis| Instant::now() < bis);
+        let paste = if echtes_paste {
+            None
+        } else {
+            coalesce_paste(&tasten, im_nachlauf)
+        };
+        if let Some(text) = &paste {
+            self.paste_bis = Some(Instant::now() + PASTE_NACHLAUF);
+            if !dialog_offen {
+                self.on_paste(text);
+                dirty = true;
+            }
+        }
+
+        for event in batch {
+            match event {
+                Event::Key(key) if ist_tastendruck(key) => {
+                    if paste.is_some() {
+                        continue;
+                    }
+                    self.on_key(key.code, key.modifiers);
+                    dirty = true;
+                    if self.should_quit {
+                        break;
+                    }
+                }
+                Event::Paste(text) => {
+                    self.on_paste(text);
+                    dirty = true;
+                }
+                Event::Mouse(m) => {
+                    dirty |= self.on_mouse(m.kind);
+                }
+                Event::Resize(..) => dirty = true,
+                _ => {}
+            }
+        }
+        dirty
+    }
+
+    fn on_mouse(&mut self, kind: MouseEventKind) -> bool {
+        let delta = match kind {
+            MouseEventKind::ScrollUp => -3,
+            MouseEventKind::ScrollDown => 3,
+            _ => return false,
+        };
+        match &mut self.overlay {
+            Some(Overlay::Diff { scroll, .. }) | Some(Overlay::Help { scroll }) => {
+                *scroll = (*scroll as i32 + delta).max(0) as usize;
+                true
+            }
+            Some(Overlay::Mcp) => false,
+            None => {
+                self.scroll_by(delta);
+                true
+            }
+        }
+    }
+
+    fn on_key(&mut self, code: KeyCode, mods: KeyModifiers) {
+        let ctrl = mods.contains(KeyModifiers::CONTROL)
+            && !matches!(code, KeyCode::Char(c) if ist_altgr_zeichen(c, mods));
+
+        // 1) Offene Freigabe-Karte hat absoluten Vorrang.
+        if self.pending.is_some() {
+            if ctrl && code == KeyCode::Char('c') {
+                self.answer_approval(false);
+                self.should_quit = true;
+                return;
+            }
+            self.on_approval_key(code);
+            return;
+        }
+
+        // 2) Offenes Voll-/Zentral-Overlay (MCP, Diff, Hilfe).
+        if self.overlay.is_some() {
+            if ctrl && code == KeyCode::Char('c') {
+                self.overlay = None;
+                return;
+            }
+            self.on_overlay_key(code, ctrl);
+            return;
+        }
+
+        // 3) Globale Ctrl-/F-Tasten.
+        if ctrl && code == KeyCode::Char('c') {
+            self.on_ctrl_c();
+            return;
+        }
+        if ctrl && code == KeyCode::Char('d') {
+            self.on_ctrl_d();
+            return;
+        }
+        // Jede andere Taste bricht ein offenes Ctrl+D-Bestätigungsfenster ab.
+        self.ctrl_d_until = None;
+
+        if ctrl && code == KeyCode::Char('l') {
+            self.needs_redraw = true;
+            self.follow = true;
+            self.set_toast("Ansicht aktualisiert");
+            return;
+        }
+        if ctrl && code == KeyCode::Char('g') {
+            self.open_editor = true;
+            return;
+        }
+        if ctrl && code == KeyCode::Char('r') {
+            self.open_diff_overlay();
+            return;
+        }
+        if ctrl && code == KeyCode::Char('p') {
+            self.input.set_text("/");
+            self.popup_dismissed = false;
+            self.refresh_popup();
+            return;
+        }
+        if code == KeyCode::F(2) {
+            self.open_mcp_overlay();
+            return;
+        }
+        if (mods.contains(KeyModifiers::CONTROL) && code == KeyCode::Tab)
+            || code == KeyCode::BackTab
+        {
+            let next = self.mode().next();
+            self.set_mode(next);
+            self.set_toast(next.describe());
+            self.push(note_line(next.describe(), self.theme.warning));
+            return;
+        }
+        if code == KeyCode::F(3) || (ctrl && code == KeyCode::Char('o')) {
+            self.details = !self.details;
+            self.follow = true;
+            self.set_toast(if self.details {
+                "Ansicht: ausführlich (Ctrl+O für kompakt)"
+            } else {
+                "Ansicht: kompakt (Ctrl+O für Details)"
+            });
+            return;
+        }
+
+        // 4) Schwebendes Autocomplete-Popup (`/` oder `@`).
+        if self.popup.is_some() && self.on_popup_key(code, mods) {
+            return;
+        }
+
+        // 5) `?` bei leerer Eingabe öffnet das interaktive Tastenkürzel-Modal.
+        if code == KeyCode::Char('?') && !ctrl && self.input.is_empty() {
+            self.overlay = Some(Overlay::Help { scroll: 0 });
+            return;
+        }
+
+        // 6) Composer- & Transcript-Steuerung.
+        match code {
+            KeyCode::PageUp => {
+                let step = self.last_viewport_h.saturating_sub(2).max(6) as i32;
+                self.scroll_by(-step);
+            }
+            KeyCode::PageDown => {
+                let step = self.last_viewport_h.saturating_sub(2).max(6) as i32;
+                self.scroll_by(step);
+            }
+            KeyCode::Up if mods.contains(KeyModifiers::SHIFT) => self.scroll_by(-3),
+            KeyCode::Down if mods.contains(KeyModifiers::SHIFT) => self.scroll_by(3),
+            KeyCode::Up if mods.contains(KeyModifiers::ALT) => self.scroll_by(-1),
+            KeyCode::Down if mods.contains(KeyModifiers::ALT) => self.scroll_by(1),
+            KeyCode::Up => {
+                if self.input.has_newline() && self.input.move_up_line() {
+                    self.refresh_popup();
+                } else if !self.history.is_empty()
+                    && (self.input.is_empty() || self.history.is_browsing())
+                {
+                    if let Some(prev) = self.history.prev(&self.input.text()) {
+                        self.input.set_text(&prev);
+                        self.popup = None;
+                    }
+                } else {
+                    self.scroll_by(-1);
+                }
+            }
+            KeyCode::Down => {
+                if self.input.has_newline() && self.input.move_down_line() {
+                    self.refresh_popup();
+                } else if self.history.is_browsing() {
+                    if let Some(next) = self.history.next() {
+                        self.input.set_text(&next);
+                        self.popup = None;
+                    }
+                } else {
+                    self.scroll_by(1);
+                }
+            }
+            KeyCode::End if ctrl || self.input.is_empty() => self.follow = true,
+            KeyCode::Home if ctrl || self.input.is_empty() => {
+                self.scroll = 0;
+                self.follow = false;
+            }
+            KeyCode::End => self.input.end_of_line(),
+            KeyCode::Home => self.input.home(),
+            KeyCode::Esc => self.on_esc(),
+            // Mehrzeilige Eingabe: Shift+Enter, Alt+Enter oder Ctrl+J.
+            KeyCode::Enter
+                if mods.contains(KeyModifiers::ALT) || mods.contains(KeyModifiers::SHIFT) =>
+            {
+                self.input.insert('\n');
+                self.history.reset_nav();
+                self.refresh_popup();
+            }
+            KeyCode::Char('j') if ctrl => {
+                self.input.insert('\n');
+                self.history.reset_nav();
+                self.refresh_popup();
+            }
+            KeyCode::Enter => {
+                if self.input.consume_trailing_backslash() {
+                    self.history.reset_nav();
+                    self.refresh_popup();
+                } else {
+                    self.submit();
+                }
+            }
+            KeyCode::Left if ctrl => {
+                self.input.word_left();
+                self.refresh_popup();
+            }
+            KeyCode::Right if ctrl => {
+                self.input.word_right();
+                self.refresh_popup();
+            }
+            KeyCode::Left => {
+                self.input.left();
+                self.refresh_popup();
+            }
+            KeyCode::Right => {
+                self.input.right();
+                self.refresh_popup();
+            }
+            KeyCode::Backspace => {
+                self.input.backspace();
+                self.history.reset_nav();
+                self.popup_dismissed = false;
+                self.refresh_popup();
+            }
+            KeyCode::Delete => {
+                self.input.delete();
+                self.history.reset_nav();
+                self.refresh_popup();
+            }
+            KeyCode::Char('a') if ctrl => self.input.home(),
+            KeyCode::Char('e') if ctrl => self.input.end_of_line(),
+            KeyCode::Char('w') if ctrl => {
+                self.input.delete_word_back();
+                self.history.reset_nav();
+                self.refresh_popup();
+            }
+            KeyCode::Char('u') if ctrl => {
+                self.input.kill_line_start();
+                self.history.reset_nav();
+                self.popup_dismissed = false;
+                self.refresh_popup();
+            }
+            KeyCode::Char('k') if ctrl => {
+                self.input.kill_line_end();
+                self.history.reset_nav();
+                self.refresh_popup();
+            }
+            KeyCode::Char(c) if !ctrl => {
+                self.input.insert(c);
+                self.history.reset_nav();
+                self.popup_dismissed = false;
+                self.refresh_popup();
+            }
+            _ => {}
+        }
+    }
+
+    fn is_busy(&self) -> bool {
+        self.running.is_some() || self.starting.is_some() || self.shell_running.is_some()
+    }
+
+    fn on_ctrl_c(&mut self) {
+        if let Some(run) = &self.running {
+            if run.cancel.load(Ordering::Relaxed) {
+                self.should_quit = true;
+            } else {
+                self.cancel_running();
+                self.set_toast("Abbruch läuft — Ctrl+C erneut zum Beenden");
+            }
+        } else if let Some(sh) = &self.shell_running {
+            if sh.cancel.load(Ordering::Relaxed) {
+                self.should_quit = true;
+            } else {
+                self.cancel_shell();
+                self.set_toast("Shell-Abbruch läuft — Ctrl+C erneut zum Beenden");
+            }
+        } else if !self.input.is_empty() {
+            self.input.clear();
+            self.popup = None;
+            self.history.reset_nav();
+            self.set_toast("Eingabe geleert — Ctrl+C erneut zum Beenden");
+        } else {
+            self.should_quit = true;
+        }
+    }
+
+    fn on_ctrl_d(&mut self) {
+        if !self.input.is_empty() {
+            self.input.delete();
+            self.refresh_popup();
+            return;
+        }
+        if self.ctrl_d_until.is_some_and(|bis| Instant::now() < bis) {
+            self.should_quit = true;
+        } else {
+            self.ctrl_d_until = Some(Instant::now() + CTRL_D_WINDOW);
+            self.set_toast("Ctrl+D erneut drücken zum Beenden");
+        }
+    }
+
+    fn on_esc(&mut self) {
+        if let Some(run) = &self.running {
+            if run.cancel.load(Ordering::Relaxed) {
+                self.should_quit = true;
+            } else {
+                self.cancel_running();
+            }
+        } else if let Some(sh) = &self.shell_running {
+            if sh.cancel.load(Ordering::Relaxed) {
+                self.should_quit = true;
+            } else {
+                self.cancel_shell();
+            }
+        } else if !self.input.is_empty() {
+            self.input.clear();
+            self.popup = None;
+            self.history.reset_nav();
+            self.set_toast("Eingabe geleert");
+        } else {
+            self.set_toast("Zum Beenden: Ctrl+D Ctrl+D, Ctrl+C oder /exit");
+        }
+    }
+
+    fn cancel_shell(&mut self) {
+        if let Some(sh) = &self.shell_running {
+            sh.cancel.store(true, Ordering::Relaxed);
+            self.push(note_line(
+                "⏸ breche Shell-Befehl ab … (Esc erneut: TUI sofort beenden)",
+                self.theme.warning,
+            ));
+            if !self.queue.is_empty() {
+                self.push(note_line(
+                    &format!("{} vorgemerkte Eingabe(n) verworfen.", self.queue.len()),
+                    self.theme.warning,
+                ));
+                self.queue.clear();
+            }
+        }
+    }
+
+    fn cancel_running(&mut self) {
+        if let Some(run) = &self.running {
+            run.cancel.store(true, Ordering::Relaxed);
+            self.push(note_line(
+                "⏸ breche ab … (Esc erneut: TUI sofort beenden)",
+                self.theme.warning,
+            ));
+            if !self.queue.is_empty() {
+                self.push(note_line(
+                    &format!("{} vorgemerkte Eingabe(n) verworfen.", self.queue.len()),
+                    self.theme.warning,
+                ));
+                self.queue.clear();
+            }
+        }
+    }
+
+    fn on_approval_key(&mut self, code: KeyCode) {
+        let n = APPROVAL_CHOICES.len();
+        match code {
+            KeyCode::Up => self.approval_sel = self.approval_sel.saturating_sub(1),
+            KeyCode::Down => self.approval_sel = (self.approval_sel + 1).min(n - 1),
+            KeyCode::Enter => match self.approval_sel {
+                0 => self.answer_approval(true),
+                1 => {
+                    self.set_mode(crate::SessionMode::Auto);
+                    self.set_toast("Auto-Modus aktiviert");
+                    self.answer_approval(true);
+                }
+                _ => self.answer_approval(false),
+            },
+            KeyCode::Char('j') | KeyCode::Char('J') | KeyCode::Char('y') | KeyCode::Char('Y') => {
+                self.answer_approval(true)
+            }
+            KeyCode::Char('a') | KeyCode::Char('A') => {
+                self.set_mode(crate::SessionMode::Auto);
+                self.set_toast("Auto-Modus aktiviert");
+                self.answer_approval(true);
+            }
+            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => self.answer_approval(false),
+            _ => {}
+        }
+    }
+
+    fn on_overlay_key(&mut self, code: KeyCode, ctrl: bool) {
+        match &mut self.overlay {
+            Some(Overlay::Mcp) => self.on_mcp_key(code),
+            Some(Overlay::Diff { scroll, .. }) => match code {
+                KeyCode::Esc | KeyCode::Char('q') => self.overlay = None,
+                KeyCode::Char('r') if ctrl => self.overlay = None,
+                KeyCode::Char('r') => self.open_diff_overlay(),
+                KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_add(1),
+                KeyCode::PageUp => *scroll = scroll.saturating_sub(15),
+                KeyCode::PageDown => *scroll = scroll.saturating_add(15),
+                KeyCode::Home => *scroll = 0,
+                KeyCode::End => *scroll = usize::MAX / 2,
+                _ => {}
+            },
+            Some(Overlay::Help { scroll }) => match code {
+                KeyCode::Esc | KeyCode::Char('q') | KeyCode::Char('?') => self.overlay = None,
+                KeyCode::Up | KeyCode::Char('k') => *scroll = scroll.saturating_sub(1),
+                KeyCode::Down | KeyCode::Char('j') => *scroll = scroll.saturating_add(1),
+                KeyCode::PageUp => *scroll = scroll.saturating_sub(12),
+                KeyCode::PageDown => *scroll = scroll.saturating_add(12),
+                KeyCode::Home => *scroll = 0,
+                KeyCode::End => *scroll = usize::MAX / 2,
+                _ => {}
+            },
+            None => {}
+        }
+    }
+
+    /// Verarbeitet Tasten für das schwebende Autocomplete-Popup. Gibt `true`
+    /// zurück, wenn die Taste vom Popup konsumiert wurde.
+    fn on_popup_key(&mut self, code: KeyCode, mods: KeyModifiers) -> bool {
+        match code {
+            KeyCode::Up => {
+                if let Some(p) = self.popup.as_mut() {
+                    p.move_sel(-1);
+                }
+                true
+            }
+            KeyCode::Down => {
+                if let Some(p) = self.popup.as_mut() {
+                    p.move_sel(1);
+                }
+                true
+            }
+            KeyCode::Esc => {
+                self.popup = None;
+                self.popup_dismissed = true;
+                true
+            }
+            KeyCode::Tab => {
+                self.accept_popup(false);
+                true
+            }
+            KeyCode::Enter
+                if !mods.contains(KeyModifiers::SHIFT) && !mods.contains(KeyModifiers::ALT) =>
+            {
+                self.accept_popup(true);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    fn accept_popup(&mut self, execute_if_ready: bool) {
+        let Some(popup) = self.popup.take() else {
+            return;
+        };
+        let Some(item) = popup.current().cloned() else {
+            return;
+        };
+        let cursor = self.input.cursor;
+        self.input.replace_range(popup.start, cursor, &item.insert);
+        self.popup_dismissed = true;
+        if execute_if_ready && popup.kind == PopupKind::Slash && !item.complete_only {
+            self.submit();
+        }
+    }
+
+    fn refresh_popup(&mut self) {
+        if self.popup_dismissed {
+            self.popup = None;
+            return;
+        }
+        let before = self.input.text_before_cursor();
+        // Workspace-Dateien erst scannen, wenn der Nutzer wirklich `@` tippt.
+        if before.contains('@') && self.workspace_files.is_none() {
+            self.workspace_files = Some(scan_workspace_files(&self.workspace_dir));
+        }
+        let files = self.workspace_files.as_deref().unwrap_or(&[]);
+        self.popup = compute_popup(&before, &self.extra_commands, files);
+    }
+
+    fn open_mcp_overlay(&mut self) {
+        self.mcp_sel = mcp_move_sel(self.mcp_sel, self.hub.servers.len(), 0);
+        self.mcp_tool_sel = None;
+        self.overlay = Some(Overlay::Mcp);
+    }
+
+    fn open_diff_overlay(&mut self) {
+        let (content, files) = collect_git_diff(&self.workspace_dir);
+        self.overlay = Some(Overlay::Diff {
+            content,
+            files,
+            scroll: 0,
+        });
+    }
+
+    fn on_paste(&mut self, text: &str) {
+        if self.dialog_offen() {
+            return;
+        }
+        self.input
+            .insert_str(&text.replace("\r\n", "\n").replace('\r', "\n"));
+        self.history.reset_nav();
+        self.refresh_popup();
+    }
+
+    fn answer_approval(&mut self, ok: bool) {
+        if let Some((cmd, resp)) = self.pending.take() {
+            self.approval_sel = 0;
+            let _ = resp.send(ok);
+            let short: String = cmd.chars().take(60).collect();
+            let (text, color) = if ok {
+                (format!("✓ Freigabe erteilt: {short}"), self.theme.success)
+            } else {
+                (format!("⨯ Freigabe abgelehnt: {short}"), self.theme.error)
+            };
+            self.end_assistant();
+            self.push(note_line(&text, color));
+        }
+    }
+
+    // ----------------------------------------------------------- MCP-Panel
+
+    fn on_mcp_key(&mut self, code: KeyCode) {
+        match self.mcp_tool_sel {
+            Some(sel) => self.on_mcp_tools_key(code, sel),
+            None => self.on_mcp_servers_key(code),
+        }
+    }
+
+    fn on_mcp_servers_key(&mut self, code: KeyCode) {
+        let n = self.hub.servers.len();
+        match code {
+            KeyCode::Up => self.mcp_sel = mcp_move_sel(self.mcp_sel, n, -1),
+            KeyCode::Down => self.mcp_sel = mcp_move_sel(self.mcp_sel, n, 1),
+            KeyCode::Char(' ') => self.toggle_selected_mcp(),
+            KeyCode::Enter | KeyCode::Right => {
+                let verbunden = self
+                    .hub
+                    .servers
+                    .get(self.mcp_sel)
+                    .is_some_and(|s| s.is_connected());
+                if let Some(sel) = mcp_enter_ebene2(verbunden) {
+                    self.mcp_tool_sel = Some(sel);
+                }
+            }
+            KeyCode::Esc | KeyCode::F(2) | KeyCode::Char('q') => self.overlay = None,
+            _ => {}
+        }
+    }
+
+    fn on_mcp_tools_key(&mut self, code: KeyCode, sel: usize) {
+        let n = self
+            .hub
+            .servers
+            .get(self.mcp_sel)
+            .map_or(0, |s| s.tool_names().len());
+        match code {
+            KeyCode::Up => self.mcp_tool_sel = Some(mcp_move_sel(sel, n, -1)),
+            KeyCode::Down => self.mcp_tool_sel = Some(mcp_move_sel(sel, n, 1)),
+            KeyCode::Char(' ') | KeyCode::Enter => self.toggle_selected_mcp_tool(sel),
+            KeyCode::Esc | KeyCode::Left => self.mcp_tool_sel = None,
+            _ => {}
+        }
+    }
+
+    fn toggle_selected_mcp(&mut self) {
+        let Some((name, new_on)) = self
+            .hub
+            .servers
+            .get(self.mcp_sel)
+            .map(|s| (s.name().to_string(), !s.is_enabled()))
+        else {
+            return;
+        };
+        match self.hub.set_enabled(&name, new_on) {
+            Ok(_) => {
+                self.rewire_or_mark_dirty();
+                let state = if new_on { "aktiv" } else { "aus" };
+                self.push(note_line(
+                    &format!("MCP '{name}': {state}"),
+                    self.theme.warning,
+                ));
+            }
+            Err(e) => self.push(note_line(&format!("MCP: {e}"), self.theme.error)),
+        }
+    }
+
+    fn toggle_selected_mcp_tool(&mut self, sel: usize) {
+        let Some(server) = self.hub.servers.get(self.mcp_sel) else {
+            return;
+        };
+        let name = server.name().to_string();
+        let Some(tool) = server.tool_names().get(sel).cloned() else {
+            return;
+        };
+        let new_on = !server.is_tool_enabled(&tool);
+        match self.hub.set_tool_enabled(&name, &tool, new_on) {
+            Ok(()) => {
+                self.rewire_or_mark_dirty();
+                let state = if new_on { "aktiv" } else { "aus" };
+                self.push(note_line(
+                    &format!("MCP '{name}' Tool '{tool}': {state}"),
+                    self.theme.warning,
+                ));
+            }
+            Err(e) => self.push(note_line(&format!("MCP: {e}"), self.theme.error)),
+        }
+    }
+
+    fn rewire_or_mark_dirty(&mut self) {
+        if self.agent.is_some() {
+            self.rewire_main();
+        } else {
+            self.mcp_dirty = true;
+        }
+    }
+
+    fn rewire_main(&mut self) {
+        if let Some(agent) = self.agent.as_mut() {
+            self.hub.rewire(agent, &self.mcp_base);
+        }
+    }
+
+    fn scroll_by(&mut self, delta: i32) {
+        self.scroll = (self.scroll as i32 + delta).max(0) as usize;
+        self.follow = false;
+    }
+
+    fn mode(&self) -> crate::SessionMode {
+        if self.plan_mode {
+            crate::SessionMode::Plan
+        } else if self.approval_mode.load(Ordering::Relaxed) {
+            crate::SessionMode::Ask
+        } else {
+            crate::SessionMode::Auto
+        }
+    }
+
+    fn set_mode(&mut self, mode: crate::SessionMode) {
+        self.plan_mode = mode == crate::SessionMode::Plan;
+        match mode {
+            crate::SessionMode::Ask => self.approval_mode.store(true, Ordering::Relaxed),
+            crate::SessionMode::Auto => self.approval_mode.store(false, Ordering::Relaxed),
+            crate::SessionMode::Plan => {}
+        }
+        if !self.plan_mode && self.pending_plan.take().is_some() {
+            self.push(note_line("Offener Plan verworfen.", self.theme.muted));
+        }
+    }
+
+    fn plan_flow(&mut self, task: String) -> Option<(String, crate::RunStrategy)> {
+        let planning = crate::RunStrategy::Planning(crate::PlanningParams::default());
+        if let Some((original, plan)) = self.pending_plan.take() {
+            return match crate::plan_reply(&task) {
+                crate::PlanReply::Execute { auto } => {
+                    self.set_mode(if auto {
+                        crate::SessionMode::Auto
+                    } else {
+                        crate::SessionMode::Ask
+                    });
+                    self.push(note_line(
+                        &format!("Plan freigegeben. {}", self.mode().describe()),
+                        self.theme.success,
+                    ));
+                    Some((crate::planned_task(&original, &plan), self.run_strategy))
+                }
+                crate::PlanReply::Discard => {
+                    self.push(note_line("Plan verworfen.", self.theme.muted));
+                    None
+                }
+                crate::PlanReply::Revise(feedback) => {
+                    let prompt = crate::revise_plan_task(&original, &plan, &feedback);
+                    self.planning_task = Some(original);
+                    Some((prompt, planning))
+                }
+            };
+        }
+        if self.plan_mode {
+            self.planning_task = Some(task.clone());
+            return Some((task, planning));
+        }
+        Some((task, self.run_strategy))
+    }
+
+    fn submit(&mut self) {
+        let task = self.input.text().trim().to_string();
+        if task.is_empty() {
+            return;
+        }
+        self.input.clear();
+        self.popup = None;
+        self.popup_dismissed = false;
+        self.history.push(&task);
+
+        if self.is_busy() {
+            self.push(note_line(
+                &format!(
+                    "⏳ vorgemerkt ({}): {}",
+                    self.queue.len() + 1,
+                    one_line(&task, 60)
+                ),
+                self.theme.muted,
+            ));
+            self.queue.push_back(task);
+            return;
+        }
+        self.start_task(task);
+    }
+
+    fn start_task(&mut self, task: String) {
+        self.end_assistant();
+        self.push(Line::default());
+        self.push_lines(user_lines(&task, &self.theme));
+        self.follow = true;
+
+        // Direkte Shell-Ausführung (`! <befehl>`), genau wie in der Antigravity CLI.
+        if let Some(rest) = task.strip_prefix('!') {
+            self.run_direct_shell(rest.trim());
+            return;
+        }
+
+        // Lokale Slash-Befehle.
+        if task.starts_with('/') && self.handle_slash(&task) {
+            return;
+        }
+
+        let Some(agent) = self.agent.take() else {
+            self.push(note_line(
+                "Kein Agent mehr vorhanden (abgestürzter Lauf) — bitte neu starten.",
+                self.theme.error,
+            ));
+            return;
+        };
+        let Some((task, strategy)) = self.plan_flow(task) else {
+            self.agent = Some(agent);
+            return;
+        };
+        let cancel = new_cancel();
+        let bus = self.bus.clone();
+        let (tx, rx) = mpsc::channel();
+        let cancel_thread = cancel.clone();
+        thread::spawn(move || {
+            let mut agent = agent;
+            crate::run_with_strategy(&mut agent, &task, &bus, 0, Some(&cancel_thread), &strategy);
+            let _ = tx.send(agent);
+        });
+        self.running = Some(Running {
+            done: rx,
+            cancel,
+            started: Instant::now(),
+            step: 0,
+        });
+    }
+
+    /// Startet `! <cmd>` in einem Worker-Thread im Workspace (mit kooperativem
+    /// Abbruch via `Esc`/`Ctrl+C`), ohne die UI-Schleife zu blockieren.
+    fn run_direct_shell(&mut self, cmd: &str) {
+        if cmd.is_empty() {
+            self.push(note_line(
+                "Verwendung: !<shell-befehl>  (z. B. !git status)",
+                self.theme.muted,
+            ));
+            return;
+        }
+        let cancel = new_cancel();
+        let cancel_thread = cancel.clone();
+        let workspace = self.workspace_dir.clone();
+        let cmd_owned = cmd.to_string();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut proc = crate::coding::shell_command(&cmd_owned);
+            proc.current_dir(&workspace);
+            let outcome = match crate::coding::run_with_timeout(proc, 3600, Some(&cancel_thread)) {
+                Ok(crate::coding::RunOutcome::Done(out)) => {
+                    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    if !stderr.trim().is_empty() {
+                        if !combined.is_empty() && !combined.ends_with('\n') {
+                            combined.push('\n');
+                        }
+                        combined.push_str(&stderr);
+                    }
+                    ShellOutcome::Done {
+                        code: out.status.code(),
+                        output: combined,
+                    }
+                }
+                Ok(crate::coding::RunOutcome::Cancelled) => ShellOutcome::Cancelled,
+                Ok(crate::coding::RunOutcome::Timeout) => ShellOutcome::Timeout,
+                Err(e) => ShellOutcome::Error(e),
+            };
+            let _ = tx.send(outcome);
+        });
+        self.shell_running = Some(ShellRunning {
+            cmd: cmd.to_string(),
+            done: rx,
+            cancel,
+            started: Instant::now(),
+        });
+    }
+
+    /// Holt das Ergebnis eines direkten `!`-Shell-Befehls ab, sobald fertig.
+    fn reclaim_shell(&mut self) -> bool {
+        let Some(sh) = self.shell_running.as_ref() else {
+            return false;
+        };
+        match sh.done.try_recv() {
+            Ok(outcome) => {
+                let cmd = self.shell_running.take().map(|s| s.cmd).unwrap_or_default();
+                match outcome {
+                    ShellOutcome::Done { code, output } => {
+                        let lines = shell_output_lines(&cmd, code, &output, &self.theme);
+                        self.push_lines(lines);
+                    }
+                    ShellOutcome::Cancelled => {
+                        self.push(note_line(
+                            &format!("⨯ Shell abgebrochen: $ {cmd}"),
+                            self.theme.warning,
+                        ));
+                    }
+                    ShellOutcome::Timeout => {
+                        self.push(note_line(
+                            &format!("⨯ Shell-Zeitlimit erreicht: $ {cmd}"),
+                            self.theme.error,
+                        ));
+                    }
+                    ShellOutcome::Error(e) => {
+                        let lines = shell_output_lines(&cmd, None, &e, &self.theme);
+                        self.push_lines(lines);
+                    }
+                }
+                self.follow = true;
+                self.start_queued();
+                true
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                let cmd = self.shell_running.take().map(|s| s.cmd).unwrap_or_default();
+                self.push(note_line(
+                    &format!("⨯ Shell-Worker unerwartet beendet: $ {cmd}"),
+                    self.theme.error,
+                ));
+                self.start_queued();
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+        }
+    }
+
+    fn start_queued(&mut self) {
+        while self.running.is_none() && self.shell_running.is_none() {
+            let Some(task) = self.queue.pop_front() else {
+                break;
+            };
+            self.start_task(task);
+        }
+    }
+
+    fn save_session(&mut self) {
+        let (Some(pfad), Some(agent)) = (self.session.clone(), self.agent.as_ref()) else {
+            return;
+        };
+        if let Err(e) = agent.memory.save(&pfad) {
+            self.push(note_line(
+                &format!("Sitzung nicht speicherbar: {e}"),
+                self.theme.error,
+            ));
+        }
+    }
+
+    /// Lokale Slash-Befehle des TUI. `true` = erledigt, nicht ans Modell geben.
+    fn handle_slash(&mut self, task: &str) -> bool {
+        let mut teile = task[1..].split_whitespace();
+        let kopf = teile.next().unwrap_or("").to_lowercase();
+        let rest: Vec<&str> = teile.collect();
+        match kopf.as_str() {
+            "context" | "ctx" => self.show_context(&rest),
+            "help" => {
+                let lines = help_lines(&self.extra_commands, &self.theme);
+                self.push_lines(lines);
+            }
+            "keybindings" | "keys" => {
+                self.overlay = Some(Overlay::Help { scroll: 0 });
+            }
+            "clear" | "new" => {
+                self.lines.clear();
+                self.detail_lines.clear();
+                self.offen.clear();
+                self.plan_schritte.clear();
+                self.pending_plan = None;
+                self.planning_task = None;
+                self.end_assistant();
+                self.show_welcome = true;
+                self.scroll = 0;
+                self.follow = true;
+                if let Some(agent) = self.agent.as_mut() {
+                    let _ = agent.reset_conversation();
+                }
+                self.refresh_ctx_usage();
+                self.save_session();
+                self.set_toast("Neue Unterhaltung gestartet");
+            }
+            "exit" | "quit" => {
+                self.should_quit = true;
+            }
+            "mcp" => {
+                self.open_mcp_overlay();
+            }
+            "diff" => {
+                self.open_diff_overlay();
+            }
+            "mode" => self.handle_mode(&rest),
+            "plan" => {
+                self.set_mode(crate::SessionMode::Plan);
+                let aufgabe = rest.join(" ");
+                if !aufgabe.is_empty() {
+                    self.start_task(aufgabe);
+                } else {
+                    self.set_toast("Plan-Modus aktiv");
+                    self.push(note_line(self.mode().describe(), self.theme.violet));
+                }
+            }
+            "theme" => self.handle_theme(&rest),
+            "tips" => {
+                self.show_tips = !self.show_tips;
+                let state = if self.show_tips { "an" } else { "aus" };
+                self.set_toast(format!("Tipps: {state}"));
+                self.push(note_line(
+                    &format!("Rotierende Tipps unter dem Spinner: {state}"),
+                    self.theme.muted,
+                ));
+            }
+            "status" => self.show_status(),
+            "tools" => {
+                let namen = match self.agent.as_ref() {
+                    Some(a) => {
+                        let mut n = a.tools.names();
+                        n.sort();
+                        n.join(", ")
+                    }
+                    None => "(Agent arbeitet)".to_string(),
+                };
+                self.push(note_line(&format!("Werkzeuge: {namen}"), self.theme.cyan));
+            }
+            "reset" => {
+                self.pending_plan = None;
+                self.planning_task = None;
+                self.plan_schritte.clear();
+                let ergebnis = match self.agent.as_mut() {
+                    Some(agent) => agent.reset_conversation(),
+                    None => Err("der Agent arbeitet gerade".to_string()),
+                };
+                self.refresh_ctx_usage();
+                self.save_session();
+                match ergebnis {
+                    Ok(()) => {
+                        self.push(note_line("Unterhaltung zurückgesetzt.", self.theme.success))
+                    }
+                    Err(e) => self.push(note_line(
+                        &format!("Zurücksetzen unvollständig: {e}"),
+                        self.theme.warning,
+                    )),
+                }
+            }
+            "export" => self.handle_export(&rest),
+            "compact" => self.handle_compact(&rest),
+            "add-dir" | "workspace" => self.handle_workspace(&kopf, &rest),
+            _ => {
+                let Some(cmd) = self.extra_commands.iter().find(|c| c.name == kopf) else {
+                    return false;
+                };
+                let text = (cmd.run)(&rest);
+                for zeile in text.lines() {
+                    self.push(note_line(zeile, self.theme.cyan));
+                }
+            }
+        }
+        true
+    }
+
+    fn handle_mode(&mut self, rest: &[&str]) {
+        if let Some(arg) = rest.first() {
+            if let Some(m) = crate::SessionMode::parse(arg) {
+                self.set_mode(m);
+                self.set_toast(m.describe());
+                self.push(note_line(m.describe(), self.theme.warning));
+            } else {
+                self.push(note_line(
+                    &format!("Unbekannter Modus '{arg}' (erlaubt: nachfragen | auto | plan)"),
+                    self.theme.warning,
+                ));
+            }
+        } else {
+            self.push(note_line(
+                &format!("{}  (Shift+Tab schaltet weiter)", self.mode().describe()),
+                self.theme.accent,
+            ));
+        }
+    }
+
+    fn handle_theme(&mut self, rest: &[&str]) {
+        if let Some(arg) = rest.first() {
+            if let Some(kind) = ThemeKind::parse(arg) {
+                self.theme = kind.palette();
+                self.set_toast(format!("Theme: {}", kind.name()));
+                self.push(note_line(
+                    &format!("Farbschema gewechselt auf: {}", kind.name()),
+                    self.theme.accent,
+                ));
+            } else {
+                let alle: Vec<&str> = ThemeKind::ALL.iter().map(|k| k.name()).collect();
+                self.push(note_line(
+                    &format!("Unbekanntes Theme '{arg}' (verfügbar: {})", alle.join(", ")),
+                    self.theme.warning,
+                ));
+            }
+        } else {
+            let alle: Vec<String> = ThemeKind::ALL
+                .iter()
+                .map(|k| {
+                    if *k == self.theme.kind {
+                        format!("{} (aktiv)", k.name())
+                    } else {
+                        k.name().to_string()
+                    }
+                })
+                .collect();
+            self.push(note_line(
+                &format!("Themes: {} — Wechsel per /theme <name>", alle.join(" · ")),
+                self.theme.accent,
+            ));
+        }
+    }
+
+    fn show_status(&mut self) {
+        let t = self.theme;
+        let branch = self.git_branch.as_deref().unwrap_or("—");
+        let tools_n = self.agent.as_ref().map_or(0, |a| a.tools.names().len());
+        let mcp_on = self.hub.servers.iter().filter(|s| s.is_enabled()).count();
+        let row = |k: &str, v: String, col: Color| -> Line<'static> {
+            Line::from(vec![
+                Span::styled(format!("    {k:<12} "), fg(t.muted)),
+                Span::styled(v, fg(col)),
+            ])
+        };
+        let lines = vec![
+            Line::from(vec![
+                Span::styled("  ✦ ", bold(t.accent)),
+                Span::styled("Sitzungsstatus", bold(t.text)),
+            ]),
+            row("Modell", self.model_label.clone(), t.cyan),
+            row(
+                "Workspace",
+                format!("{} ({branch})", self.workspace_short),
+                t.text,
+            ),
+            row("Modus", self.mode().describe().to_string(), t.accent),
+            row("Theme", self.theme.kind.name().to_string(), t.text_dim),
+            row("Werkzeuge", format!("{tools_n} registriert"), t.text_dim),
+            row(
+                "MCP-Server",
+                format!("{mcp_on}/{} aktiv", self.hub.servers.len()),
+                t.violet,
+            ),
+            row(
+                "Verbrauch",
+                if self.usage.total() > 0 {
+                    crate::fmt_usage(&self.usage)
+                } else {
+                    "noch kein Aufruf".to_string()
+                },
+                t.text_dim,
+            ),
+        ];
+        self.push_lines(lines);
+    }
+
+    fn handle_workspace(&mut self, kopf: &str, rest: &[&str]) {
+        let Some(coding) = self.coding.clone() else {
+            self.push(note_line(
+                "Noch keine Datei-Werkzeuge (Start läuft oder Demo-Modus).",
+                self.theme.warning,
+            ));
+            return;
+        };
+        let config_dir = crate::config::config_dir();
+        let ergebnis = if kopf == "add-dir" {
+            crate::workspaces::add_dir_command(
+                rest,
+                &coding,
+                self.workspace_name.as_deref(),
+                config_dir.as_deref(),
+            )
+        } else {
+            crate::workspaces::workspace_command(
+                rest,
+                &coding,
+                &mut self.workspace_name,
+                config_dir.as_deref(),
+            )
+        };
+        match ergebnis {
+            Ok(zeilen) => {
+                for zeile in zeilen {
+                    let farbe = if zeile.starts_with('✓') {
+                        self.theme.success
+                    } else {
+                        self.theme.cyan
+                    };
+                    self.push(note_line(&zeile, farbe));
+                }
+            }
+            Err(e) => self.push(note_line(&e, self.theme.warning)),
+        }
+    }
+
+    fn handle_compact(&mut self, rest: &[&str]) {
+        let Some(agent) = self.agent.as_mut() else {
+            self.push(note_line("Der Agent arbeitet gerade.", self.theme.warning));
+            return;
+        };
+        let hinweis = rest.join(" ");
+        let hinweis_verpufft = !hinweis.is_empty() && agent.context_managed();
+        let vorher = context_report(agent).total;
+        let bewegt = agent.compact_now(Some(hinweis.as_str()));
+        let nachher = self.agent.as_ref().map(|a| context_report(a).total);
+        self.refresh_ctx_usage();
+        if hinweis_verpufft {
+            self.push(note_line(
+                "Hinweis ohne Wirkung: mit --ctx verdichtet ctxman, dessen \
+                 Compaction nimmt keinen Hinweis entgegen.",
+                self.theme.warning,
+            ));
+        }
+        let (text, farbe) = match (bewegt, nachher) {
+            (true, Some(n)) => (
+                format!("Kontext kompaktiert (~{vorher} → ~{n} Tokens)"),
+                self.theme.success,
+            ),
+            _ => (
+                "Nichts zu kompaktieren — der Verlauf ist noch kurz.".to_string(),
+                self.theme.muted,
+            ),
+        };
+        self.push(note_line(&text, farbe));
+    }
+
+    fn handle_export(&mut self, rest: &[&str]) {
+        let als_json = rest.contains(&"--json");
+        let ziel = rest.iter().find(|a| !a.starts_with("--")).copied();
+        let Some(agent) = self.agent.as_ref() else {
+            self.push(note_line("Der Agent arbeitet gerade.", self.theme.warning));
+            return;
+        };
+        let Some(pfad) = ziel else {
+            if als_json {
+                self.push(note_line(
+                    "Für JSON braucht es eine Datei: /export <datei> --json",
+                    self.theme.warning,
+                ));
+                return;
+            }
+            let md = agent.memory.to_markdown(false);
+            self.push_lines(render_markdown_block(&md, &self.theme));
+            self.push(note_line(
+                "Gekürzte Ansicht — /export <datei> schreibt den vollen Verlauf.",
+                self.theme.muted,
+            ));
+            return;
+        };
+        let res = if als_json {
+            agent.memory.save(pfad)
+        } else {
+            std::fs::write(pfad, agent.memory.to_markdown(true)).map_err(|e| e.to_string())
+        };
+        let (text, farbe) = match res {
+            Ok(()) => (format!("Verlauf geschrieben: {pfad}"), self.theme.success),
+            Err(e) => (format!("Export fehlgeschlagen: {e}"), self.theme.error),
+        };
+        self.push(note_line(&text, farbe));
+    }
+
+    fn show_context(&mut self, rest: &[&str]) {
+        let (ziel, rest) = match rest.split_first() {
+            Some((kopf, schwanz)) if self.kontexte.contains_key(*kopf) => {
+                (Some(kopf.to_string()), schwanz)
+            }
+            _ => (None, rest),
+        };
+        let wahl = rest.first().copied().unwrap_or("");
+
+        let (messages, report): (Vec<Value>, Option<Vec<Line<'static>>>) = match &ziel {
+            Some(label) => {
+                let k = &self.kontexte[label];
+                (
+                    k.messages.clone(),
+                    k.report.as_ref().map(|r| bericht_zeilen(r, &self.theme)),
+                )
+            }
+            None => match self.agent.as_ref() {
+                Some(agent) => (
+                    agent.memory.messages.clone(),
+                    Some(context_lines(&context_report(agent), &self.theme)),
+                ),
+                None => {
+                    return self.push(note_line(
+                        "Der Agent arbeitet gerade — /context ist verfügbar, sobald der Lauf \
+                         beendet ist.",
+                        self.theme.warning,
+                    ))
+                }
+            },
+        };
+        let wer = ziel.clone().unwrap_or_else(|| "(Haupt-Agent)".to_string());
+
+        if let Ok(n) = wahl.parse::<usize>() {
+            return match messages.get(n) {
+                Some(m) => {
+                    let roh = serde_json::to_string_pretty(m).unwrap_or_default();
+                    let mut zeilen = vec![Line::from(Span::styled(
+                        format!("  ⛁ {wer} · Nachricht {n} von {}", messages.len()),
+                        bold(self.theme.text),
+                    ))];
+                    zeilen.extend(roh.lines().map(|l| Line::from(format!("  {l}"))));
+                    self.push_lines(zeilen)
+                }
+                None => self.push(note_line(
+                    &format!("{wer} hat keine Nachricht {n} (0…{}).", messages.len()),
+                    self.theme.warning,
+                )),
+            };
+        }
+
+        if wahl.eq_ignore_ascii_case("alles") || wahl.eq_ignore_ascii_case("alle") {
+            let mut zeilen = vec![Line::from(Span::styled(
+                format!("  ⛁ {wer} · {} Nachrichten", messages.len()),
+                bold(self.theme.text),
+            ))];
+            zeilen.extend(nachrichten_zeilen(&messages, &self.theme));
+            let hinweis = match &ziel {
+                Some(label) => format!("/context {label} <n> zeigt eine Nachricht vollständig"),
+                None => "/context <n> zeigt eine Nachricht vollständig".to_string(),
+            };
+            zeilen.push(Line::from(Span::styled(
+                format!("   {hinweis}"),
+                fg(self.theme.muted),
+            )));
+            return self.push_lines(zeilen);
+        }
+
+        let mut zeilen = report.unwrap_or_default();
+        zeilen.push(Line::from(""));
+        zeilen.push(Line::from(Span::styled(
+            format!(
+                "   {} zeigt die Nachrichten selbst",
+                match &ziel {
+                    Some(label) => format!("/context {label} alles"),
+                    None => "/context alles".to_string(),
+                }
+            ),
+            fg(self.theme.muted),
+        )));
+        if ziel.is_none() && !self.kontexte.is_empty() {
+            zeilen.push(Line::from(Span::styled(
+                "   Weitere Kontexte (Sub-Agenten, Schwarm):",
+                fg(self.theme.muted),
+            )));
+            for (label, k) in &self.kontexte {
+                zeilen.push(Line::from(vec![
+                    Span::styled(format!("     /context {label}"), fg(self.theme.cyan)),
+                    Span::styled(
+                        format!("  · {} Nachrichten", k.messages.len()),
+                        fg(self.theme.muted),
+                    ),
+                ]));
+            }
+        }
+        self.push_lines(zeilen);
+    }
+
+    // -------------------------------------------------------------- Events
+
+    fn drain_events(&mut self) -> bool {
+        let mut any = false;
+        while let Ok(ev) = self.events.try_recv() {
+            self.apply_event(ev);
+            any = true;
+        }
+        any
+    }
+
+    fn drain_approvals(&mut self) -> bool {
+        if self.pending.is_some() {
+            return false;
+        }
+        if let Ok((cmd, resp)) = self.approval_rx.try_recv() {
+            self.end_assistant();
+            self.push(note_line(
+                &format!("⚠ Freigabe nötig — [j]a / [a]uto / [n]ein: {cmd}"),
+                self.theme.warning,
+            ));
+            self.pending = Some((cmd, resp));
+            self.approval_sel = 0;
+            self.follow = true;
+            true
+        } else {
+            false
+        }
+    }
+
+    fn reclaim_agent(&mut self) -> bool {
+        let Some(running) = self.running.as_ref() else {
+            return false;
+        };
+        match running.done.try_recv() {
+            Ok(agent) => {
+                self.agent = Some(agent);
+                self.running = None;
+                if self.mcp_dirty {
+                    self.rewire_main();
+                    self.mcp_dirty = false;
+                }
+                self.refresh_ctx_usage();
+                self.save_session();
+                self.start_queued();
+                true
+            }
+            Err(mpsc::TryRecvError::Disconnected) => {
+                self.running = None;
+                self.end_assistant();
+                self.push(note_line(
+                    "Der Agenten-Thread ist abgestürzt — die Sitzung lässt sich nicht \
+                     fortsetzen. Mit Ctrl+C beenden und neu starten.",
+                    self.theme.error,
+                ));
+                if !self.queue.is_empty() {
+                    self.push(note_line(
+                        &format!("{} vorgemerkte Eingabe(n) verworfen.", self.queue.len()),
+                        self.theme.error,
+                    ));
+                    self.queue.clear();
+                }
+                true
+            }
+            Err(mpsc::TryRecvError::Empty) => false,
+        }
+    }
+
+    fn apply_event(&mut self, ev: AgentEvent) {
+        let fremd = !ev.source.is_empty();
+        match ev.data {
+            EventData::Step { step } => {
+                if fremd {
+                    self.aktivitaet(&ev.source).step = step;
+                } else if let Some(run) = self.running.as_mut() {
+                    run.step = step;
+                }
+                self.end_assistant();
+                self.detail_lines.push(step_line(step, &self.theme));
+            }
+            EventData::ToolCall { name, args } => {
+                self.end_assistant();
+                self.detail_lines
+                    .extend(toolcall_lines(&name, &args, &ev.source, &self.theme));
+                let kurz = args_kurz(&args);
+                if fremd {
+                    let a = self.aktivitaet(&ev.source);
+                    a.tools += 1;
+                    a.zuletzt = format!("{name} {kurz}");
+                } else {
+                    self.lines.push(tool_line(
+                        ToolStatus::Laeuft,
+                        &name,
+                        &kurz,
+                        None,
+                        &self.theme,
+                    ));
+                    if !ev.call_id.is_empty() {
+                        let zeile = self.lines.len() - 1;
+                        self.offen.insert(
+                            ev.call_id,
+                            OffenerAufruf {
+                                zeile,
+                                name,
+                                kurz,
+                                fehler: false,
+                            },
+                        );
+                    }
+                }
+            }
+            EventData::ToolResult { name, result } => {
+                self.end_assistant();
+                self.detail_lines
+                    .extend(toolresult_lines(&name, &result, &self.theme));
+                let ergebnis = ergebnis_kurz(&result);
+                if fremd {
+                    if ev.call_id.is_empty() {
+                        if let Some(a) = self.aktiv.iter_mut().find(|a| a.source == ev.source) {
+                            a.zuletzt = ergebnis;
+                        }
+                    }
+                } else if let Some(o) = self.offen.remove(&ev.call_id) {
+                    let status = if o.fehler || result.starts_with("ERROR") {
+                        ToolStatus::Fehler
+                    } else {
+                        ToolStatus::Ok
+                    };
+                    if let Some(zeile) = self.lines.get_mut(o.zeile) {
+                        *zeile = tool_line(status, &o.name, &o.kurz, Some(&ergebnis), &self.theme);
+                    }
+                } else {
+                    self.lines.push(Line::from(Span::styled(
+                        format!("    ⎿ {name}: {ergebnis}"),
+                        fg(self.theme.muted),
+                    )));
+                }
+            }
+            EventData::TextDelta(t) => {
+                if !fremd {
+                    self.stream_text(&t);
+                }
+            }
+            EventData::Final(t) => {
+                let ist_plan = self.pending_plan.as_ref().is_some_and(|(_, p)| *p == t);
+                if !fremd && !ist_plan && self.assistant_start.is_none() && !t.is_empty() {
+                    self.stream_text(&t);
+                }
+                self.end_assistant();
+            }
+            EventData::Plan(steps) => {
+                self.end_assistant();
+                self.detail_lines
+                    .extend(plan_lines(&render_steps(&steps, "\n"), &self.theme));
+                let texte: Vec<String> = steps.iter().map(|s| s.step.clone()).collect();
+                if texte != self.plan_schritte {
+                    self.lines
+                        .extend(plan_lines(&render_steps(&steps, "\n"), &self.theme));
+                    self.plan_schritte = texte;
+                } else {
+                    self.lines.push(plan_fortschritt_line(&steps, &self.theme));
+                }
+            }
+            EventData::Planning(plan) => {
+                self.end_assistant();
+                let text = plan.render();
+                self.push_lines(plan_lines(&text, &self.theme));
+                if let Some(task) = self.planning_task.take() {
+                    self.pending_plan = Some((task, text));
+                    self.push(note_line(crate::PLAN_REPLY_HINT, self.theme.warning));
+                }
+            }
+            EventData::Error { name, error } => {
+                self.end_assistant();
+                let zeile = error_line(name.as_deref(), &error, &self.theme);
+                self.detail_lines.push(zeile.clone());
+                if fremd {
+                    // Sub-Agent sieht seinen Fehler selbst.
+                } else if let Some(o) = self.offen.get_mut(&ev.call_id) {
+                    o.fehler = true;
+                } else {
+                    self.lines.push(zeile);
+                }
+            }
+            EventData::Cancelled { where_ } => {
+                self.end_assistant();
+                self.push(note_line(
+                    &format!("⨯ abgebrochen ({where_})"),
+                    self.theme.error,
+                ));
+            }
+            EventData::BackgroundResult { id, kind, result } => {
+                self.end_assistant();
+                self.push(note_line(
+                    &format!("⇠ Hintergrund-Ergebnis {id} ({kind}) eingespielt"),
+                    self.theme.cyan,
+                ));
+                self.detail_lines
+                    .extend(toolresult_lines(&id, &result, &self.theme));
+            }
+            EventData::Structured { kind, payload } if kind == crate::CONTEXT_SNAPSHOT => {
+                if fremd {
+                    self.kontexte
+                        .entry(ev.source.clone())
+                        .or_default()
+                        .uebernimm(&payload);
+                }
+            }
+            EventData::Done if fremd => {
+                if let Some(i) = self.aktiv.iter().position(|a| a.source == ev.source) {
+                    let a = self.aktiv.remove(i);
+                    self.push(Line::from(Span::styled(
+                        format!(
+                            "  ✓ {} fertig · {} Schritte · {} Tools · {}",
+                            one_line(&a.source, 40),
+                            a.step.max(1),
+                            a.tools,
+                            fmt_dauer(a.started)
+                        ),
+                        fg(self.theme.muted),
+                    )));
+                }
+            }
+            EventData::Done => {
+                self.planning_task = None;
+                self.aktiv.clear();
+                for (_, o) in std::mem::take(&mut self.offen) {
+                    if let Some(zeile) = self.lines.get_mut(o.zeile) {
+                        *zeile =
+                            tool_line(ToolStatus::Abgebrochen, &o.name, &o.kurz, None, &self.theme);
+                    }
+                }
+            }
+            EventData::TokenUsage(u) => self.usage.add(&u),
+            EventData::Structured { .. } | EventData::None => {}
+        }
+    }
+
+    fn aktivitaet(&mut self, source: &str) -> &mut Aktivitaet {
+        let i = match self.aktiv.iter().position(|a| a.source == source) {
+            Some(i) => i,
+            None => {
+                self.aktiv.push(Aktivitaet {
+                    source: source.to_string(),
+                    started: Instant::now(),
+                    step: 0,
+                    tools: 0,
+                    zuletzt: String::new(),
+                });
+                self.aktiv.len() - 1
+            }
+        };
+        &mut self.aktiv[i]
+    }
+
+    fn stream_text(&mut self, t: &str) {
+        if self.assistant_start.is_none() {
+            self.assistant_start = Some((self.lines.len(), self.detail_lines.len()));
+            self.assistant_buf.clear();
+        }
+        self.assistant_buf.push_str(t);
+        self.rerender_assistant();
+    }
+
+    /// Rendert die laufende Antwort im Antigravity-Stil: erste Zeile mit `✦ `,
+    /// alle Folgezeilen sauber um 4 Spalten ausgerichtet.
+    fn rerender_assistant(&mut self) {
+        let Some((start, detail_start)) = self.assistant_start else {
+            return;
+        };
+        let raw_block = render_markdown_block(&self.assistant_buf, &self.theme);
+        let mut block: Vec<Line<'static>> = Vec::with_capacity(raw_block.len());
+        for (i, mut line) in raw_block.into_iter().enumerate() {
+            let mut spans = if i == 0 {
+                vec![Span::styled("  ✦ ", bold(self.theme.accent))]
+            } else {
+                vec![Span::raw("    ")]
+            };
+            spans.append(&mut line.spans);
+            block.push(Line::from(spans));
+        }
+        self.lines.truncate(start);
+        self.detail_lines.truncate(detail_start);
+        self.detail_lines.extend(block.iter().cloned());
+        self.lines.extend(block);
+    }
+
+    fn end_assistant(&mut self) {
+        self.assistant_start = None;
+        self.assistant_buf.clear();
+    }
+
+    fn push(&mut self, line: Line<'static>) {
+        self.detail_lines.push(line.clone());
+        self.lines.push(line);
+    }
+
+    fn push_lines(&mut self, lines: Vec<Line<'static>>) {
+        self.detail_lines.extend(lines.iter().cloned());
+        self.lines.extend(lines);
+    }
+
+    fn draw(&mut self, f: &mut Frame) {
+        draw_app(self, f);
+    }
+}
+
+/// Verstrichene Zeit seit `seit` als `m:ss`.
+pub(crate) fn fmt_dauer(seit: Instant) -> String {
+    let s = seit.elapsed().as_secs();
+    format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// Bewegt eine Panel-Auswahl um `delta` (±1), begrenzt auf `[0, len-1]`.
+fn mcp_move_sel(sel: usize, len: usize, delta: i32) -> usize {
+    if len == 0 {
+        return 0;
+    }
+    let max = len - 1;
+    if delta < 0 {
+        sel.saturating_sub(delta.unsigned_abs() as usize)
+    } else {
+        (sel + delta as usize).min(max)
+    }
+}
+
+/// Nur ein verbundener Server öffnet Ebene 2 (Index 0).
+fn mcp_enter_ebene2(verbunden: bool) -> Option<usize> {
+    verbunden.then_some(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::input::PASTE_MIN_MIT_ENTER;
+    use super::markdown::{
+        highlight_json, is_table_separator, style_inline, style_markdown_spans, welcome_lines,
+        CTX_COLS, CTX_ROWS, RESULT_MAX_LINES,
+    };
+    use super::*;
+    use crate::app::{fmt_count, fmt_pct, fmt_tokens};
+    use crate::ContextReport;
+    use ratatui::style::Modifier;
+    use ratatui::text::Text;
+    use ratatui::widgets::{Paragraph, Wrap};
+
+    fn text_of(line: &Line) -> String {
+        line.spans.iter().map(|s| s.content.as_ref()).collect()
+    }
+
+    fn buf(text: &str, cursor: usize) -> InputBuffer {
+        InputBuffer {
+            chars: text.chars().collect(),
+            cursor,
+        }
+    }
+
+    fn taste(code: KeyCode) -> KeyEvent {
+        KeyEvent::new(code, KeyModifiers::NONE)
+    }
+
+    fn render_to_string(app: &mut App, w: u16, h: u16) -> String {
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+        terminal.draw(|f| app.draw(f)).unwrap();
+        let buf = terminal.backend().buffer();
+        let mut out = String::new();
+        for y in 0..h {
+            for x in 0..w {
+                out.push_str(buf[(x, y)].symbol());
+            }
+            out.push('\n');
+        }
+        out
+    }
+
+    fn app_mit_laufendem_auftrag() -> (App, mpsc::Sender<Agent>) {
+        let agent = Agent::builder(Arc::new(crate::testing::FakeLlm::new(vec![]))).build();
+        let (_tx, approval_rx) = mpsc::channel();
+        let mut app = App::new(
+            agent,
+            "test".to_string(),
+            Arc::new(AtomicBool::new(true)),
+            approval_rx,
+            Arc::new(McpHub::empty()),
+            ToolRegistry::new(),
+        );
+        let (done_tx, done) = mpsc::channel();
+        app.running = Some(Running {
+            done,
+            cancel: new_cancel(),
+            started: Instant::now(),
+            step: 0,
+        });
+        (app, done_tx)
+    }
+
+    fn app_bereit() -> App {
+        let (mut app, _done_tx) = app_mit_laufendem_auftrag();
+        app.running = None;
+        app
+    }
+
+    fn tool_call(name: &str, args: Value, source: &str, id: &str) -> AgentEvent {
+        AgentEvent::with_meta(
+            crate::events::TOOL_CALL,
+            EventData::ToolCall {
+                name: name.to_string(),
+                args,
+            },
+            0,
+            source.to_string(),
+        )
+        .with_call_id(id)
+    }
+
+    fn tool_result(name: &str, result: &str, source: &str, id: &str) -> AgentEvent {
+        AgentEvent::with_meta(
+            crate::events::TOOL_RESULT,
+            EventData::ToolResult {
+                name: name.to_string(),
+                result: result.to_string(),
+            },
+            0,
+            source.to_string(),
+        )
+        .with_call_id(id)
+    }
+
+    // --------------------------------------------------- Bestehende Verträge
+
+    #[test]
+    fn scroll_zaehlung_entspricht_ratatui_wrap() {
+        let rows = |s: &str, w: u16| {
+            Paragraph::new(Text::from(vec![Line::raw(s.to_string())]))
+                .wrap(Wrap { trim: false })
+                .line_count(w)
+        };
+        assert_eq!(rows(&"a".repeat(25), 10), 3);
+        assert_eq!(rows("aaaaaa bbbbbb cccccc", 10), 3);
+        assert_eq!(rows(&"🤖".repeat(8), 10), 2);
+    }
+
+    #[test]
+    fn input_einfuegen_und_loeschen_am_cursor() {
+        let mut b = buf("abc", 1);
+        b.insert('x');
+        assert_eq!(b.text(), "axbc");
+        assert_eq!(b.cursor, 2);
+        b.backspace();
+        assert_eq!(b.text(), "abc");
+        assert_eq!(b.cursor, 1);
+        b.delete();
+        assert_eq!(b.text(), "ac");
+        let mut b = buf("a", 0);
+        b.backspace();
+        b.left();
+        assert_eq!((b.text().as_str(), b.cursor), ("a", 0));
+        b.right();
+        b.right();
+        assert_eq!(b.cursor, 1);
+        b.delete();
+        assert_eq!(b.text(), "a");
+    }
+
+    #[test]
+    fn context_zeigt_nachrichten_und_fremde_agenten() {
+        let mut app = app_bereit();
+        app.agent
+            .as_mut()
+            .unwrap()
+            .memory
+            .add_user("MEINE-FRAGE an den Haupt-Agenten");
+
+        app.apply_event(AgentEvent::structured(
+            crate::CONTEXT_SNAPSHOT,
+            serde_json::json!({
+                "messages_from": 0,
+                "messages_total": 2,
+                "messages": [
+                    {"role": "system", "content": "SUB-SYSTEM-PROMPT"},
+                    {"role": "assistant", "content": "SUB-ANTWORT"},
+                ],
+                "report": {"segments": [{"label": "Verlauf", "tokens": 12, "count": 2}],
+                           "total": 12, "budget": 100, "managed": false},
+            }),
+            -1,
+            "explorer:Wien",
+        ));
+
+        let text = |app: &App, ab: usize| -> String {
+            app.lines[ab..]
+                .iter()
+                .map(text_of)
+                .collect::<Vec<_>>()
+                .join("\n")
+        };
+
+        let ab = app.lines.len();
+        app.show_context(&[]);
+        let uebersicht = text(&app, ab);
+        assert!(uebersicht.contains("/context alles"));
+        assert!(uebersicht.contains("/context explorer:Wien"));
+
+        let ab = app.lines.len();
+        app.show_context(&["alles"]);
+        assert!(text(&app, ab).contains("MEINE-FRAGE"));
+
+        let ab = app.lines.len();
+        app.show_context(&["explorer:Wien", "alles"]);
+        let sub = text(&app, ab);
+        assert!(sub.contains("SUB-SYSTEM-PROMPT"));
+        assert!(sub.contains("SUB-ANTWORT"));
+
+        let ab = app.lines.len();
+        app.show_context(&["explorer:Wien", "1"]);
+        let eine = text(&app, ab);
+        assert!(eine.contains("SUB-ANTWORT"));
+        assert!(!eine.contains("SUB-SYSTEM-PROMPT"));
+
+        let ab = app.lines.len();
+        app.show_context(&["explorer:Wien", "99"]);
+        assert!(text(&app, ab).contains("keine Nachricht 99"));
+    }
+
+    #[test]
+    fn eingabe_waehrend_des_laufs_wird_vorgemerkt() {
+        let (mut app, _done_tx) = app_mit_laufendem_auftrag();
+        app.input.insert_str("erste frage");
+        app.submit();
+        app.input.insert_str("zweite frage");
+        app.submit();
+
+        assert_eq!(app.queue.len(), 2);
+        assert_eq!(app.queue[0], "erste frage");
+        assert_eq!(app.queue[1], "zweite frage");
+        assert!(app.input.is_empty());
+        assert!(app.running.is_some());
+    }
+
+    #[test]
+    fn tui_slash_befehle_werden_lokal_beantwortet() {
+        let mut app = app_bereit();
+        assert!(app.handle_slash("/help"));
+        assert!(app.handle_slash("/tools"));
+        assert!(app.handle_slash("/context"));
+        assert!(app.handle_slash("/ctx"));
+        assert!(app.handle_slash("/status"));
+        assert!(app.handle_slash("/theme"));
+        assert!(app.handle_slash("/tips"));
+        assert!(app.handle_slash("/mode"));
+        assert!(!app.handle_slash("/gibtsnicht"));
+        assert!(!app.handle_slash("/wie geht das"));
+    }
+
+    #[test]
+    fn tui_reset_behaelt_den_system_prompt() {
+        let mut app = app_bereit();
+        let agent = app.agent.as_mut().unwrap();
+        agent.memory = crate::ShortTermMemory::new(Some("Testsystem"));
+        agent.memory.add_user("eine frage");
+        assert_eq!(app.agent.as_ref().unwrap().memory.messages.len(), 2);
+
+        assert!(app.handle_slash("/reset"));
+
+        let mem = &app.agent.as_ref().unwrap().memory;
+        assert_eq!(mem.messages.len(), 1);
+        assert_eq!(mem.messages[0]["content"], "Testsystem");
+    }
+
+    #[test]
+    fn tui_laedt_sitzung_und_ergaenzt_den_system_prompt() {
+        let pfad =
+            std::env::temp_dir().join(format!("agentkit_tuiload_{}.json", std::process::id()));
+        let pfad = pfad.to_str().unwrap().to_string();
+        let mut ohne_system = crate::ShortTermMemory::new(None);
+        ohne_system.add_user("alte frage");
+        ohne_system.save(&pfad).unwrap();
+
+        let mut agent = Agent::builder(Arc::new(crate::testing::FakeLlm::new(vec![])))
+            .system("Testsystem")
+            .build();
+        let (text, _) = load_session(&mut agent, &pfad);
+
+        assert!(text.starts_with("Sitzung geladen"), "{text}");
+        assert_eq!(agent.memory.messages[0]["role"], "system");
+        assert!(agent.memory.messages[0]["content"]
+            .as_str()
+            .unwrap()
+            .contains("Testsystem"));
+        assert_eq!(agent.memory.messages[1]["content"], "alte frage");
+        std::fs::remove_file(&pfad).ok();
+    }
+
+    #[test]
+    fn tui_speichert_die_sitzung() {
+        let pfad =
+            std::env::temp_dir().join(format!("agentkit_tuises_{}.json", std::process::id()));
+        let pfad = pfad.to_str().unwrap().to_string();
+        std::fs::remove_file(&pfad).ok();
+
+        let mut app = app_bereit();
+        app.session = Some(pfad.clone());
+        app.agent.as_mut().unwrap().memory.add_user("gemerkt");
+
+        app.save_session();
+
+        let geladen = crate::ShortTermMemory::load(&pfad).unwrap();
+        assert!(geladen.messages.iter().any(|m| m["content"] == "gemerkt"));
+        std::fs::remove_file(&pfad).ok();
+    }
+
+    #[test]
+    fn reclaim_laesst_die_warteschlange_abfliessen() {
+        let (mut app, done_tx) = app_mit_laufendem_auftrag();
+        app.input.insert_str("/context");
+        app.submit();
+        app.input.insert_str("echte frage");
+        app.submit();
+        assert_eq!(app.queue.len(), 2);
+
+        let agent = Agent::builder(Arc::new(crate::testing::FakeLlm::new(vec![]))).build();
+        done_tx.send(agent).unwrap();
+        app.reclaim_agent();
+
+        assert!(app.queue.is_empty());
+        assert!(app.running.is_some());
+    }
+
+    #[test]
+    fn absturz_verwirft_die_warteschlange() {
+        let (mut app, done_tx) = app_mit_laufendem_auftrag();
+        app.input.insert_str("kommt nie dran");
+        app.submit();
+        assert_eq!(app.queue.len(), 1);
+
+        drop(done_tx);
+        app.reclaim_agent();
+
+        assert!(app.queue.is_empty());
+        assert!(app.running.is_none());
+        let text: String = app.lines.iter().map(text_of).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("verworfen"), "{text}");
+    }
+
+    #[test]
+    fn abbruch_verwirft_die_warteschlange() {
+        let (mut app, _done_tx) = app_mit_laufendem_auftrag();
+        app.input.insert_str("kommt noch");
+        app.submit();
+        assert_eq!(app.queue.len(), 1);
+
+        app.on_key(KeyCode::Esc, KeyModifiers::NONE);
+
+        assert!(app.queue.is_empty());
+        assert!(app.running.as_ref().unwrap().cancel.load(Ordering::Relaxed));
+        assert!(!app.should_quit);
+    }
+
+    #[test]
+    fn nachruecken_ueberschreibt_die_eingabe_nicht() {
+        let (mut app, _done_tx) = app_mit_laufendem_auftrag();
+        app.input.insert_str("vorgemerkt");
+        app.submit();
+        app.running = None;
+        app.input.insert_str("halb getippt");
+
+        app.start_queued();
+
+        assert!(app.queue.is_empty());
+        assert_eq!(app.input.text(), "halb getippt");
+    }
+
+    #[test]
+    fn input_insert_str_fuegt_am_cursor_ein() {
+        let mut b = buf("ad", 1);
+        b.insert_str("b\nc");
+        assert_eq!(b.text(), "ab\ncd");
+        assert_eq!(b.cursor, 4);
+    }
+
+    #[test]
+    fn input_home_end_beziehen_sich_auf_logische_zeile() {
+        let mut b = buf("erste\nzweite zeile", 9);
+        b.home();
+        assert_eq!(b.cursor, 6);
+        b.end_of_line();
+        assert_eq!(b.cursor, 18);
+        let mut b = buf("erste\nzweite", 2);
+        b.end_of_line();
+        assert_eq!(b.cursor, 5);
+    }
+
+    #[test]
+    fn input_ctrl_w_und_ctrl_u_und_ctrl_k() {
+        let mut b = buf("eins zwei  ", 11);
+        b.delete_word_back();
+        assert_eq!(b.text(), "eins ");
+        let mut b = buf("a\nbc def", 8);
+        b.kill_line_start();
+        assert_eq!(b.text(), "a\n");
+        assert_eq!(b.cursor, 2);
+        let mut b = buf("hallo welt\nzweite", 5);
+        b.kill_line_end();
+        assert_eq!(b.text(), "hallo\nzweite");
+    }
+
+    #[test]
+    fn input_layout_bricht_hart_um() {
+        let b = buf(&"a".repeat(25), 25);
+        let lay = b.layout(10);
+        assert_eq!(lay.rows.len(), 3);
+        assert_eq!(lay.rows[0].chars().count(), 10);
+        assert_eq!((lay.cursor_row, lay.cursor_col), (2, 5));
+    }
+
+    #[test]
+    fn input_layout_exakt_volle_zeile_hat_cursor_reserve() {
+        let b = buf(&"a".repeat(10), 10);
+        let lay = b.layout(10);
+        assert_eq!(lay.rows.len(), 2);
+        assert_eq!(lay.rows[1], "");
+        assert_eq!((lay.cursor_row, lay.cursor_col), (1, 0));
+    }
+
+    #[test]
+    fn input_layout_mehrzeilig_mit_cursor_in_erster_zeile() {
+        let b = buf("kurz\nlang lang lang", 2);
+        let lay = b.layout(80);
+        assert_eq!(
+            lay.rows,
+            vec!["kurz".to_string(), "lang lang lang".to_string()]
+        );
+        assert_eq!((lay.cursor_row, lay.cursor_col), (0, 2));
+        let b = buf("kurz\nx", 4);
+        let lay = b.layout(80);
+        assert_eq!((lay.cursor_row, lay.cursor_col), (0, 4));
+    }
+
+    #[test]
+    fn input_layout_leer_und_endend_mit_newline() {
+        let lay = buf("", 0).layout(10);
+        assert_eq!(lay.rows, vec![String::new()]);
+        assert_eq!((lay.cursor_row, lay.cursor_col), (0, 0));
+        let lay = buf("ab\n", 3).layout(10);
+        assert_eq!(lay.rows, vec!["ab".to_string(), String::new()]);
+        assert_eq!((lay.cursor_row, lay.cursor_col), (1, 0));
+    }
+
+    #[test]
+    fn highlight_json_pretty_breaks_and_indents() {
+        let t = Theme::default();
+        let v = serde_json::json!({"a": 1, "b": [true, null]});
+        let lines = highlight_json(&v, true, &t);
+        assert!(lines.len() > 3);
+        assert_eq!(text_of(&lines[0]), "{");
+        assert!(text_of(&lines[1]).starts_with("  \"a\": 1"));
+        assert_eq!(text_of(lines.last().unwrap()), "}");
+    }
+
+    #[test]
+    fn highlight_json_compact_is_single_line() {
+        let t = Theme::default();
+        let v = serde_json::json!({"path": "inbox"});
+        let lines = highlight_json(&v, false, &t);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(text_of(&lines[0]), "{\"path\":\"inbox\"}");
+    }
+
+    #[test]
+    fn toolcall_short_args_inline() {
+        let t = Theme::default();
+        let lines = toolcall_lines("list_files", &serde_json::json!({"path": "inbox"}), "", &t);
+        assert_eq!(lines.len(), 1);
+        assert!(text_of(&lines[0]).contains("list_files({\"path\":\"inbox\"})"));
+    }
+
+    #[test]
+    fn toolcall_long_args_multiline() {
+        let t = Theme::default();
+        let big = serde_json::json!({
+            "command": "pwsh -File tools/gobd-manifest.ps1 -Source 'inbox/x.pdf' -Dir 'out/BK'"
+        });
+        let lines = toolcall_lines("run_shell", &big, "", &t);
+        assert!(lines.len() >= 3);
+        assert!(text_of(&lines[0]).ends_with("run_shell("));
+        assert_eq!(text_of(lines.last().unwrap()).trim(), ")");
+    }
+
+    #[test]
+    fn toolresult_json_is_prettified() {
+        let t = Theme::default();
+        let out = r#"{"format":"zugferd","artefakte":5}"#;
+        let lines = toolresult_lines("run_shell", out, &t);
+        assert!(lines.len() > 1);
+        assert!(text_of(&lines[0]).contains("run_shell:"));
+    }
+
+    #[test]
+    fn toolresult_multiline_text_preserved() {
+        let t = Theme::default();
+        let lines = toolresult_lines("list_files", "a.pdf\nb.pdf\nc.xml", &t);
+        assert_eq!(lines.len(), 3);
+    }
+
+    #[test]
+    fn toolresult_capped() {
+        let t = Theme::default();
+        let many = (0..100)
+            .map(|i| format!("zeile {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let lines = toolresult_lines("grep", &many, &t);
+        assert_eq!(lines.len(), RESULT_MAX_LINES + 1);
+        assert!(text_of(lines.last().unwrap()).contains("weitere Zeilen"));
+    }
+
+    #[test]
+    fn markdown_bullet_gets_glyph() {
+        let t = Theme::default();
+        let spans = style_markdown_spans("- erster Punkt", &t);
+        assert_eq!(spans[0].content.as_ref(), "• ");
+    }
+
+    #[test]
+    fn markdown_ordered_keeps_number() {
+        let t = Theme::default();
+        let spans = style_markdown_spans("2. zweiter", &t);
+        assert_eq!(spans[0].content.as_ref(), "2. ");
+    }
+
+    #[test]
+    fn markdown_indented_bullet_keeps_indent() {
+        let t = Theme::default();
+        let spans = style_markdown_spans("    - eingerückt", &t);
+        assert_eq!(spans[0].content.as_ref(), "    ");
+        assert_eq!(spans[1].content.as_ref(), "• ");
+    }
+
+    #[test]
+    fn inline_bold_and_code_split() {
+        let t = Theme::default();
+        let spans = style_inline("ein **fettes** `wort` *kursiv*", fg(t.text), &t);
+        let joined: String = spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(joined, "ein fettes wort kursiv");
+        assert!(spans.iter().any(
+            |s| s.content.as_ref() == "fettes" && s.style.add_modifier.contains(Modifier::BOLD)
+        ));
+        assert!(spans
+            .iter()
+            .any(|s| s.content.as_ref() == "kursiv"
+                && s.style.add_modifier.contains(Modifier::ITALIC)));
+    }
+
+    #[test]
+    fn heading_is_stripped_and_bold() {
+        let t = Theme::default();
+        let spans = style_markdown_spans("## Titel", &t);
+        assert_eq!(spans[0].content.as_ref(), "Titel");
+        assert!(spans[0].style.add_modifier.contains(Modifier::BOLD));
+    }
+
+    #[test]
+    fn json_code_fence_is_highlighted() {
+        let t = Theme::default();
+        let md = "Hier:\n```json\n{\"a\": 1, \"b\": true}\n```\nfertig.";
+        let lines = render_markdown_block(md, &t);
+        let joined: String = lines.iter().map(text_of).collect::<Vec<_>>().join("\n");
+        assert!(!joined.contains("```"));
+        assert!(joined.contains("\"a\": 1"));
+        assert!(lines.iter().any(|l| text_of(l).contains("json")));
+        assert!(lines.iter().any(|l| text_of(l).starts_with("▏ ")));
+    }
+
+    #[test]
+    fn plain_code_fence_kept_verbatim() {
+        let t = Theme::default();
+        let md = "```\nls -la\necho hi\n```";
+        let lines = render_markdown_block(md, &t);
+        let joined: String = lines.iter().map(text_of).collect::<Vec<_>>().join("\n");
+        assert!(joined.contains("ls -la"));
+        assert!(joined.contains("echo hi"));
+        assert!(!joined.contains("```"));
+    }
+
+    #[test]
+    fn markdown_table_renders_as_box() {
+        let t = Theme::default();
+        let md = "| A | B |\n|---|---|\n| eins | zwei |\n| x | y |";
+        let lines = render_markdown_block(md, &t);
+        let joined: String = lines.iter().map(text_of).collect::<Vec<_>>().join("\n");
+        assert!(joined.contains('┌') && joined.contains('┐'));
+        assert!(joined.contains('│'));
+        assert!(joined.contains("eins") && joined.contains("zwei"));
+        assert!(!joined.contains("---"));
+    }
+
+    #[test]
+    fn table_columns_are_aligned() {
+        let t = Theme::default();
+        let md = "| Kurz | Lang |\n|---|---|\n| a | bbbbbbbb |\n| cccc | d |";
+        let lines = render_markdown_block(md, &t);
+        let widths: Vec<usize> = lines.iter().map(|l| text_of(l).chars().count()).collect();
+        assert!(widths.windows(2).all(|w| w[0] == w[1]));
+    }
+
+    #[test]
+    fn is_table_separator_detects() {
+        assert!(is_table_separator("|---|---|"));
+        assert!(is_table_separator(" :---: | ---"));
+        assert!(!is_table_separator("| a | b |"));
+        assert!(!is_table_separator("kein trenner"));
+    }
+
+    #[test]
+    fn context_zahlen_deutsch_formatiert() {
+        assert_eq!(fmt_tokens(0), "0");
+        assert_eq!(fmt_tokens(999), "999");
+        assert_eq!(fmt_tokens(16190), "16.190");
+        assert_eq!(fmt_tokens(1_234_567), "1.234.567");
+        assert_eq!(fmt_pct(16_190, 100_000), "16,2 %");
+        assert_eq!(fmt_pct(1, 0), "100,0 %");
+        assert_eq!(fmt_count(1), "1 Eintrag");
+        assert_eq!(fmt_count(5), "5 Einträge");
+    }
+
+    #[test]
+    fn context_lines_raster_und_legende() {
+        let t = Theme::default();
+        let seg = |label: &str, tokens: usize| crate::ContextSegment {
+            label: label.to_string(),
+            tokens,
+            count: 1,
+            note: None,
+        };
+        let r = ContextReport {
+            segments: vec![seg("System-Prompt", 2_480), seg("Tool-Ergebnisse", 8_400)],
+            total: 10_880,
+            budget: 100_000,
+            managed: false,
+        };
+        let lines = context_lines(&r, &t);
+        let texts: Vec<String> = lines.iter().map(text_of).collect();
+        let joined = texts.join("\n");
+
+        assert!(joined.contains("10.880 von 100.000 Tokens"));
+        assert!(joined.contains("Schätzung: Zeichen/4"));
+        let grid: Vec<&String> = texts
+            .iter()
+            .filter(|t| {
+                t.trim_start().chars().all(|c| c == '█' || c == '░') && !t.trim().is_empty()
+            })
+            .collect();
+        assert_eq!(grid.len(), CTX_ROWS);
+        assert!(grid
+            .iter()
+            .all(|t| t.trim_start().chars().count() == CTX_COLS));
+        let used: usize = grid
+            .iter()
+            .map(|t| t.chars().filter(|c| *c == '█').count())
+            .sum();
+        assert_eq!(used, 21);
+        assert!(joined.contains("System-Prompt") && joined.contains("2.480 Tokens"));
+        assert!(joined.contains("frei") && joined.contains("89.120 Tokens"));
+    }
+
+    #[test]
+    fn context_lines_warnt_bei_ueberschrittenem_budget() {
+        let t = Theme::default();
+        let r = ContextReport {
+            segments: vec![crate::ContextSegment {
+                label: "Tool-Ergebnisse".to_string(),
+                tokens: 12_000,
+                count: 3,
+                note: Some("1 ausgelagert".to_string()),
+            }],
+            total: 12_000,
+            budget: 8_000,
+            managed: true,
+        };
+        let joined: String = context_lines(&r, &t)
+            .iter()
+            .map(text_of)
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(joined.contains("Verwaltung: ctxman"));
+        assert!(joined.contains("1 ausgelagert"));
+        assert!(joined.contains("um 4.000 Tokens überschritten"));
+        assert!(!joined.contains("frei"));
+    }
+
+    #[test]
+    fn mcp_move_sel_klemmt_an_den_raendern() {
+        assert_eq!(mcp_move_sel(1, 3, 1), 2);
+        assert_eq!(mcp_move_sel(1, 3, -1), 0);
+        assert_eq!(mcp_move_sel(2, 3, 1), 2);
+        assert_eq!(mcp_move_sel(0, 3, -1), 0);
+        assert_eq!(mcp_move_sel(0, 0, 1), 0);
+        assert_eq!(mcp_move_sel(5, 0, -1), 0);
+    }
+
+    #[test]
+    fn mcp_enter_ebene2_nur_bei_verbundenem_server() {
+        assert_eq!(mcp_enter_ebene2(true), Some(0));
+        assert_eq!(mcp_enter_ebene2(false), None);
+    }
+
+    #[test]
+    fn coalesce_paste_erkennt_mehrzeiliges_json() {
+        let json = "{\n  \"name\": \"Test\",\n  \"value\": 42\n}";
+        let keys: Vec<KeyEvent> = json
+            .chars()
+            .map(|c| {
+                taste(if c == '\n' {
+                    KeyCode::Enter
+                } else {
+                    KeyCode::Char(c)
+                })
+            })
+            .collect();
+        assert_eq!(coalesce_paste(&keys, false), Some(json.to_string()));
+    }
+
+    #[test]
+    fn coalesce_paste_einzelne_taste_ist_kein_paste() {
+        assert_eq!(coalesce_paste(&[taste(KeyCode::Char('x'))], false), None);
+    }
+
+    #[test]
+    fn coalesce_paste_mit_pfeiltaste_ist_kein_paste() {
+        let keys = [
+            taste(KeyCode::Char('a')),
+            taste(KeyCode::Up),
+            taste(KeyCode::Char('b')),
+        ];
+        assert_eq!(coalesce_paste(&keys, false), None);
+    }
+
+    #[test]
+    fn coalesce_paste_mit_strg_c_ist_kein_paste() {
+        let keys = [
+            taste(KeyCode::Char('a')),
+            KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL),
+        ];
+        assert_eq!(coalesce_paste(&keys, false), None);
+    }
+
+    #[test]
+    fn coalesce_paste_entfernt_bracketed_paste_marker() {
+        let mut keys = vec![taste(KeyCode::Esc)];
+        keys.extend("[200~".chars().map(|c| taste(KeyCode::Char(c))));
+        keys.extend("hallo".chars().map(|c| taste(KeyCode::Char(c))));
+        keys.push(taste(KeyCode::Esc));
+        keys.extend("[201~".chars().map(|c| taste(KeyCode::Char(c))));
+        assert_eq!(coalesce_paste(&keys, false), Some("hallo".to_string()));
+    }
+
+    #[test]
+    fn coalesce_paste_esc_am_schwungende_ohne_marker_ist_kein_paste() {
+        let keys = [
+            taste(KeyCode::Char('a')),
+            taste(KeyCode::Char('b')),
+            taste(KeyCode::Esc),
+        ];
+        assert_eq!(coalesce_paste(&keys, false), None);
+    }
+
+    #[test]
+    fn coalesce_paste_esc_am_schwungende_nach_marker_wird_verworfen() {
+        let mut keys = vec![taste(KeyCode::Esc)];
+        keys.extend("[200~".chars().map(|c| taste(KeyCode::Char(c))));
+        keys.extend("hallo".chars().map(|c| taste(KeyCode::Char(c))));
+        keys.push(taste(KeyCode::Esc));
+        assert_eq!(coalesce_paste(&keys, false), Some("hallo".to_string()));
+    }
+
+    #[test]
+    fn coalesce_paste_tab_und_shift_grossbuchstaben() {
+        let keys = [
+            KeyEvent::new(KeyCode::Char('A'), KeyModifiers::SHIFT),
+            taste(KeyCode::Tab),
+            taste(KeyCode::Char('b')),
+        ];
+        assert_eq!(coalesce_paste(&keys, true), Some("A\tb".to_string()));
+    }
+
+    #[test]
+    fn coalesce_paste_kurzer_schwung_mit_enter_ohne_nachlauf_ist_kein_paste() {
+        let keys = [
+            taste(KeyCode::Char('o')),
+            taste(KeyCode::Char('k')),
+            taste(KeyCode::Enter),
+        ];
+        assert_eq!(coalesce_paste(&keys, false), None);
+    }
+
+    #[test]
+    fn coalesce_paste_kurzer_schwung_mit_enter_im_nachlauf_ist_paste() {
+        let keys = [
+            taste(KeyCode::Char('o')),
+            taste(KeyCode::Char('k')),
+            taste(KeyCode::Enter),
+        ];
+        assert_eq!(coalesce_paste(&keys, true), Some("ok\n".to_string()));
+    }
+
+    #[test]
+    fn coalesce_paste_einzelnes_enter_im_nachlauf_ist_paste() {
+        assert_eq!(
+            coalesce_paste(&[taste(KeyCode::Enter)], true),
+            Some("\n".to_string())
+        );
+    }
+
+    #[test]
+    fn coalesce_paste_einzelnes_enter_ohne_nachlauf_ist_kein_paste() {
+        assert_eq!(coalesce_paste(&[taste(KeyCode::Enter)], false), None);
+    }
+
+    #[test]
+    fn coalesce_paste_langer_schwung_mit_enter_ohne_nachlauf_ist_paste() {
+        let text = "zeile eins\nzeile zwei";
+        let keys: Vec<KeyEvent> = text
+            .chars()
+            .map(|c| {
+                taste(if c == '\n' {
+                    KeyCode::Enter
+                } else {
+                    KeyCode::Char(c)
+                })
+            })
+            .collect();
+        assert!(keys.len() >= PASTE_MIN_MIT_ENTER);
+        assert_eq!(coalesce_paste(&keys, false), Some(text.to_string()));
+    }
+
+    #[test]
+    fn on_events_verwirft_eingefuegten_text_bei_offener_freigabe() {
+        let mut app = app_bereit();
+        let (resp_tx, _resp_rx) = mpsc::channel();
+        app.pending = Some(("rm -rf /irgendwas".to_string(), resp_tx));
+
+        let text = "src/main/java/App.java";
+        let batch: Vec<Event> = text
+            .chars()
+            .map(|c| Event::Key(taste(KeyCode::Char(c))))
+            .collect();
+
+        app.on_events(&batch);
+
+        assert!(app.pending.is_some());
+        assert!(app.input.is_empty());
+    }
+
+    fn app_mit_offenem_mcp_panel() -> App {
+        let mut app = app_bereit();
+        app.overlay = Some(Overlay::Mcp);
+        app
+    }
+
+    #[test]
+    fn mcp_enter_ohne_server_bleibt_auf_ebene1() {
+        let mut app = app_mit_offenem_mcp_panel();
+        app.on_mcp_key(KeyCode::Enter);
+        assert_eq!(app.mcp_tool_sel, None);
+        app.on_mcp_key(KeyCode::Right);
+        assert_eq!(app.mcp_tool_sel, None);
+    }
+
+    #[test]
+    fn mcp_esc_und_links_verlassen_ebene2() {
+        let mut app = app_mit_offenem_mcp_panel();
+        app.mcp_tool_sel = Some(2);
+        app.on_mcp_key(KeyCode::Esc);
+        assert_eq!(app.mcp_tool_sel, None);
+        assert!(matches!(app.overlay, Some(Overlay::Mcp)));
+        app.mcp_tool_sel = Some(0);
+        app.on_mcp_key(KeyCode::Left);
+        assert_eq!(app.mcp_tool_sel, None);
+    }
+
+    #[test]
+    fn mcp_esc_auf_ebene1_schliesst_das_panel() {
+        let mut app = app_mit_offenem_mcp_panel();
+        app.on_mcp_key(KeyCode::Esc);
+        assert!(app.overlay.is_none());
+    }
+
+    #[test]
+    fn mcp_navigation_auf_ebene2_ohne_server_bleibt_bei_null() {
+        let mut app = app_mit_offenem_mcp_panel();
+        app.mcp_tool_sel = Some(0);
+        app.on_mcp_key(KeyCode::Down);
+        assert_eq!(app.mcp_tool_sel, Some(0));
+        app.on_mcp_key(KeyCode::Up);
+        assert_eq!(app.mcp_tool_sel, Some(0));
+    }
+
+    #[test]
+    fn mcp_toggle_tool_ohne_server_tut_nichts() {
+        let mut app = app_mit_offenem_mcp_panel();
+        app.mcp_tool_sel = Some(0);
+        app.on_mcp_key(KeyCode::Char(' '));
+        app.on_mcp_key(KeyCode::Enter);
+        assert_eq!(app.mcp_tool_sel, Some(0));
+        assert!(!app.mcp_dirty);
+    }
+
+    #[test]
+    fn kompakter_verlauf_zeigt_je_tool_aufruf_eine_zeile() {
+        let mut app = app_bereit();
+        let (ab, detail_ab) = (app.lines.len(), app.detail_lines.len());
+        app.apply_event(AgentEvent::new(
+            crate::events::STEP,
+            EventData::Step { step: 1 },
+        ));
+        app.apply_event(tool_call(
+            "read_file",
+            serde_json::json!({"path": "src/main.rs"}),
+            "",
+            "c1",
+        ));
+        assert!(text_of(&app.lines[ab]).contains("⏺ read_file src/main.rs"));
+        let lang = (1..=40)
+            .map(|i| format!("zeile {i}"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        app.apply_event(tool_result("read_file", &lang, "", "c1"));
+
+        assert_eq!(app.lines.len(), ab + 1);
+        let zeile = text_of(&app.lines[ab]);
+        assert!(zeile.contains("✓ read_file src/main.rs → zeile 1 (+39 Zeilen)"));
+        assert!(app.detail_lines.len() > detail_ab + 30);
+    }
+
+    #[test]
+    fn kompakter_verlauf_ordnet_ergebnisse_ueber_die_call_id_zu() {
+        let mut app = app_bereit();
+        let ab = app.lines.len();
+        app.apply_event(tool_call(
+            "grep",
+            serde_json::json!({"pattern": "a"}),
+            "",
+            "1",
+        ));
+        app.apply_event(tool_call(
+            "grep",
+            serde_json::json!({"pattern": "b"}),
+            "",
+            "2",
+        ));
+        app.apply_event(tool_result("grep", "ERROR: kaputt", "", "2"));
+        app.apply_event(tool_result("grep", "treffer", "", "1"));
+        assert_eq!(app.lines.len(), ab + 2);
+        assert!(text_of(&app.lines[ab]).contains("✓ grep a → treffer"));
+        assert!(text_of(&app.lines[ab + 1]).contains("✗ grep b → ERROR: kaputt"));
+    }
+
+    #[test]
+    fn sub_agent_steht_im_agenten_feld_statt_im_verlauf() {
+        let mut app = app_bereit();
+        let ab = app.lines.len();
+        let quelle = "explorer:suche";
+        app.apply_event(AgentEvent::with_meta(
+            crate::events::STEP,
+            EventData::Step { step: 2 },
+            0,
+            quelle.to_string(),
+        ));
+        app.apply_event(tool_call(
+            "grep",
+            serde_json::json!({"pattern": "x"}),
+            quelle,
+            "s1",
+        ));
+        app.apply_event(tool_result("grep", "viel\nText", quelle, "s1"));
+        assert_eq!(app.lines.len(), ab);
+        assert_eq!(app.aktiv.len(), 1);
+        assert_eq!(app.aktiv[0].step, 2);
+        assert_eq!(app.aktiv[0].tools, 1);
+        assert_eq!(app.aktiv[0].zuletzt, "grep x");
+
+        app.apply_event(AgentEvent::with_meta(
+            crate::events::DONE,
+            EventData::Done,
+            0,
+            quelle.to_string(),
+        ));
+        assert!(app.aktiv.is_empty());
+        assert_eq!(app.lines.len(), ab + 1);
+        assert!(text_of(&app.lines[ab]).contains("explorer:suche fertig"));
+    }
+
+    #[test]
+    fn auftragsende_raeumt_offene_aufrufe_ab() {
+        let mut app = app_bereit();
+        let ab = app.lines.len();
+        app.apply_event(tool_call(
+            "run_shell",
+            serde_json::json!({"command": "sleep 9"}),
+            "",
+            "1",
+        ));
+        app.apply_event(tool_call(
+            "grep",
+            serde_json::json!({"pattern": "x"}),
+            "sub",
+            "2",
+        ));
+        app.apply_event(AgentEvent::new(crate::events::DONE, EventData::Done));
+        assert!(app.aktiv.is_empty() && app.offen.is_empty());
+        assert!(text_of(&app.lines[ab]).contains("⨯ run_shell"));
+    }
+
+    #[test]
+    fn plan_wird_kompakt_nur_bei_aenderung_ganz_gezeigt() {
+        let schritt = |text: &str, status: &str| crate::planning::Step {
+            step: text.to_string(),
+            status: status.to_string(),
+        };
+        let mut app = app_bereit();
+        let ab = app.lines.len();
+        app.apply_event(AgentEvent::new(
+            crate::events::PLAN,
+            EventData::Plan(vec![
+                schritt("lesen", "in_progress"),
+                schritt("bauen", "pending"),
+            ]),
+        ));
+        assert_eq!(app.lines.len(), ab + 2);
+        app.apply_event(AgentEvent::new(
+            crate::events::PLAN,
+            EventData::Plan(vec![
+                schritt("lesen", "done"),
+                schritt("bauen", "in_progress"),
+            ]),
+        ));
+        assert_eq!(app.lines.len(), ab + 3);
+        assert_eq!(text_of(&app.lines[ab + 2]).trim(), "◆ Plan 1/2 · bauen");
+    }
+
+    #[test]
+    fn ctrl_o_schaltet_die_details_um() {
+        let mut app = app_bereit();
+        app.on_key(KeyCode::Char('o'), KeyModifiers::CONTROL);
+        assert!(app.details);
+        assert!(app.input.is_empty());
+        app.on_key(KeyCode::F(3), KeyModifiers::NONE);
+        assert!(!app.details);
+    }
+
+    #[test]
+    fn altgr_zeichen_landen_in_der_eingabe() {
+        let altgr = KeyModifiers::CONTROL | KeyModifiers::ALT;
+        let mut app = app_bereit();
+        for c in ['C', ':', '\\', '@', '{'] {
+            let mods = if c == 'C' || c == ':' {
+                KeyModifiers::SHIFT
+            } else {
+                altgr
+            };
+            app.on_key(KeyCode::Char(c), mods);
+        }
+        assert_eq!(app.input.text(), "C:\\@{");
+        app.on_key(KeyCode::Char('u'), KeyModifiers::CONTROL);
+        assert!(app.input.is_empty());
+    }
+
+    #[test]
+    fn coalesce_paste_nimmt_altgr_zeichen_mit() {
+        let mut keys: Vec<KeyEvent> = "C:".chars().map(|c| taste(KeyCode::Char(c))).collect();
+        keys.push(KeyEvent::new(
+            KeyCode::Char('\\'),
+            KeyModifiers::CONTROL | KeyModifiers::ALT,
+        ));
+        keys.extend("tmp".chars().map(|c| taste(KeyCode::Char(c))));
+        assert_eq!(coalesce_paste(&keys, false).as_deref(), Some("C:\\tmp"));
+    }
+
+    #[test]
+    fn eingabe_waehrend_des_starts_wird_vorgemerkt() {
+        let (_tx, approval_rx) = mpsc::channel();
+        let mut app = App::leer(Arc::new(AtomicBool::new(true)), approval_rx);
+        let (start_tx, start_rx) = mpsc::channel();
+        app.starting = Some(start_rx);
+        assert!(!app.poll_start());
+
+        app.input.insert_str("/help");
+        app.submit();
+        assert_eq!(app.queue.len(), 1);
+
+        let agent = Agent::builder(Arc::new(crate::testing::FakeLlm::new(vec![]))).build();
+        start_tx
+            .send(Startup {
+                agent,
+                model_label: "test".to_string(),
+                hub: Arc::new(McpHub::empty()),
+                mcp_base: ToolRegistry::new(),
+                notes: vec![("Hinweis vom Start".to_string(), Color::Magenta)],
+                coding: None,
+            })
+            .unwrap();
+        assert!(app.poll_start());
+        assert!(app.starting.is_none() && app.agent.is_some());
+        assert!(app.queue.is_empty());
+        assert_eq!(app.model_label, "test");
+        let alles: String = app.lines.iter().map(text_of).collect::<Vec<_>>().join("\n");
+        assert!(alles.contains("Hinweis vom Start"));
+        assert!(alles.contains("Befehle"));
+    }
+
+    #[test]
+    fn agenten_feld_und_titel_zeigen_laufende_sub_agenten() {
+        let (mut app, _done_tx) = app_mit_laufendem_auftrag();
+        app.apply_event(tool_call(
+            "grep",
+            serde_json::json!({"pattern": "x"}),
+            "explorer:suche",
+            "1",
+        ));
+        let bild = render_to_string(&mut app, 110, 24);
+        assert!(bild.contains("Agent + 1 Sub-Agent"), "{bild}");
+        assert!(bild.contains("Sub-Agenten (1)"), "{bild}");
+        assert!(bild.contains("explorer:suche"), "{bild}");
+        assert!(bild.contains("grep x"), "{bild}");
+    }
+
+    #[test]
+    fn plan_modus_freigabe_ablauf() {
+        let mut app = app_bereit();
+        app.approval_mode.store(true, Ordering::Relaxed);
+        app.on_key(KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(app.mode(), crate::SessionMode::Auto);
+        app.on_key(KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(app.mode(), crate::SessionMode::Plan);
+
+        let (prompt, strategy) = app.plan_flow("Parser fixen".to_string()).unwrap();
+        assert_eq!(prompt, "Parser fixen");
+        assert!(matches!(strategy, crate::RunStrategy::Planning(_)));
+
+        let plan = crate::PlanningOutput::from_json(
+            r#"{"approach":"klein","steps":[{"id":"a","step":"lesen"}]}"#,
+            12,
+        )
+        .unwrap();
+        let text = plan.render();
+        app.apply_event(AgentEvent::new(
+            crate::events::PLANNING,
+            EventData::Planning(plan),
+        ));
+        assert_eq!(
+            app.pending_plan,
+            Some(("Parser fixen".to_string(), text.clone()))
+        );
+        let ab = app.lines.len();
+        app.apply_event(AgentEvent::new(
+            crate::events::FINAL,
+            EventData::Final(text.clone()),
+        ));
+        app.apply_event(AgentEvent::new(crate::events::DONE, EventData::Done));
+        assert_eq!(app.lines.len(), ab);
+
+        let (prompt, strategy) = app.plan_flow("2".to_string()).unwrap();
+        assert!(prompt.contains("Parser fixen") && prompt.contains("a: lesen"));
+        assert!(!matches!(strategy, crate::RunStrategy::Planning(_)));
+        assert_eq!(app.mode(), crate::SessionMode::Ask);
+        assert!(app.pending_plan.is_none());
+
+        app.set_mode(crate::SessionMode::Plan);
+        app.pending_plan = Some(("x".to_string(), "y".to_string()));
+        app.on_key(KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(app.mode(), crate::SessionMode::Ask);
+        assert!(app.pending_plan.is_none());
+    }
+
+    // ---------------------------------------- Neue Antigravity-CLI-Funktionen
+
+    #[test]
+    fn slash_autocomplete_filtert_und_uebernimmt() {
+        let mut app = app_bereit();
+        for c in "/con".chars() {
+            app.on_key(KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        let popup = app.popup.as_ref().expect("Slash-Popup muss offen sein");
+        assert_eq!(popup.kind, PopupKind::Slash);
+        assert!(popup.items.iter().any(|i| i.label == "/context"));
+
+        // Tab übernimmt den ausgewählten Befehl ins Eingabefeld.
+        app.on_key(KeyCode::Tab, KeyModifiers::NONE);
+        assert_eq!(app.input.text(), "/context");
+        assert!(app.popup.is_none());
+    }
+
+    #[test]
+    fn mention_autocomplete_filtert_workspace_dateien() {
+        let mut app = app_bereit();
+        app.workspace_files = Some(vec![
+            "Cargo.toml".to_string(),
+            "src/tui/mod.rs".to_string(),
+            "src/agent.rs".to_string(),
+        ]);
+        for c in "lies @tui".chars() {
+            app.on_key(KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        let popup = app.popup.as_ref().expect("@-Popup muss offen sein");
+        assert_eq!(popup.kind, PopupKind::Mention);
+        assert_eq!(popup.items[0].label, "@src/tui/mod.rs");
+
+        app.on_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.input.text(), "lies src/tui/mod.rs ");
+        assert!(app.popup.is_none());
+    }
+
+    #[test]
+    fn prompt_historie_blaettert_und_rettet_entwurf() {
+        let mut app = app_bereit();
+        app.history.push("erster prompt");
+        app.history.push("zweiter prompt");
+        app.input.set_text("entwurf");
+
+        // Mit nicht-leerem Entwurf: History greift nach erstem Reset/Leer oder im Browse-Modus.
+        app.input.clear();
+        app.on_key(KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(app.input.text(), "zweiter prompt");
+        app.on_key(KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(app.input.text(), "erster prompt");
+        app.on_key(KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(app.input.text(), "zweiter prompt");
+        app.on_key(KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(app.input.text(), "");
+    }
+
+    #[test]
+    fn doppeltes_ctrl_d_beendet_nur_bei_leerer_eingabe() {
+        let mut app = app_bereit();
+        app.input.set_text("ab");
+        app.input.cursor = 0;
+        // Bei nicht-leerer Eingabe: Ctrl+D löscht vorwärts wie in agy.
+        app.on_key(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert_eq!(app.input.text(), "b");
+        assert!(!app.should_quit);
+
+        // Bei leerer Eingabe: erst Hinweis, beim zweiten Ctrl+D Beenden.
+        app.input.clear();
+        app.on_key(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert!(!app.should_quit);
+        assert!(app.toast.is_some());
+        app.on_key(KeyCode::Char('d'), KeyModifiers::CONTROL);
+        assert!(app.should_quit);
+    }
+
+    #[test]
+    fn ctrl_j_und_backslash_enter_fuegen_zeilenumbruch_ein() {
+        let mut app = app_bereit();
+        app.on_key(KeyCode::Char('a'), KeyModifiers::NONE);
+        app.on_key(KeyCode::Char('j'), KeyModifiers::CONTROL);
+        app.on_key(KeyCode::Char('b'), KeyModifiers::NONE);
+        assert_eq!(app.input.text(), "a\nb");
+
+        // Vertikale Navigation im Mehrzeiler.
+        app.on_key(KeyCode::Up, KeyModifiers::NONE);
+        assert_eq!(app.input.cursor, 1);
+        app.on_key(KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(app.input.cursor, 3);
+
+        // Backslash + Enter → Zeilenumbruch statt Absenden.
+        app.on_key(KeyCode::Char('\\'), KeyModifiers::NONE);
+        app.on_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert_eq!(app.input.text(), "a\nb\n");
+    }
+
+    #[test]
+    fn fragezeichen_oeffnet_und_schliesst_hilfe_overlay() {
+        let mut app = app_bereit();
+        app.on_key(KeyCode::Char('?'), KeyModifiers::NONE);
+        assert!(matches!(app.overlay, Some(Overlay::Help { .. })));
+
+        let bild = render_to_string(&mut app, 100, 30);
+        assert!(bild.contains("Tastenkürzel & Befehle"), "{bild}");
+        assert!(bild.contains("Shift+Tab"), "{bild}");
+
+        app.on_key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.overlay.is_none());
+    }
+
+    #[test]
+    fn freigabe_karte_unterstuetzt_pfeiltasten_und_auto_option() {
+        let mut app = app_bereit();
+        let (resp_tx, resp_rx) = mpsc::channel();
+        app.pending = Some(("cargo test".to_string(), resp_tx));
+
+        let bild = render_to_string(&mut app, 100, 24);
+        assert!(bild.contains("Shell-Freigabe erforderlich"), "{bild}");
+        assert!(bild.contains("cargo test"), "{bild}");
+
+        // Pfeil runter auf Option 1 (Auto-Modus aktivieren & ausführen) + Enter.
+        app.on_key(KeyCode::Down, KeyModifiers::NONE);
+        assert_eq!(app.approval_sel, 1);
+        app.on_key(KeyCode::Enter, KeyModifiers::NONE);
+
+        assert_eq!(resp_rx.try_recv().ok(), Some(true));
+        assert_eq!(app.mode(), crate::SessionMode::Auto);
+    }
+
+    #[test]
+    fn theme_wechsel_und_clear_funktionieren() {
+        let mut app = app_bereit();
+        assert_eq!(app.theme.kind, ThemeKind::Antigravity);
+        assert!(app.handle_slash("/theme tokyo-night"));
+        assert_eq!(app.theme.kind, ThemeKind::TokyoNight);
+        assert!(app.handle_slash("/theme ansi"));
+        assert_eq!(app.theme.kind, ThemeKind::Ansi);
+
+        assert!(app.handle_slash("/clear"));
+        assert!(app.lines.is_empty());
+        assert!(app.show_welcome);
+    }
+
+    #[test]
+    fn welcome_banner_passt_sich_der_breite_an() {
+        let t = Theme::default();
+        let wide = welcome_lines(
+            "gpt-4o",
+            "~/repo",
+            Some("main"),
+            "Nachfragen",
+            100,
+            false,
+            &t,
+        );
+        let wide_txt: String = wide.iter().map(text_of).collect::<Vec<_>>().join("\n");
+        assert!(wide_txt.contains("╭"), "breites Banner braucht Info-Karte");
+        assert!(wide_txt.contains("gpt-4o"));
+        assert!(wide_txt.contains("~/repo (main)"));
+
+        let narrow = welcome_lines(
+            "gpt-4o",
+            "~/repo",
+            Some("main"),
+            "Nachfragen",
+            50,
+            false,
+            &t,
+        );
+        assert_eq!(narrow.len(), 2, "schmales Terminal bekommt Kompakt-Header");
+
+        let hidden = welcome_lines(
+            "gpt-4o",
+            "~/repo",
+            Some("main"),
+            "Nachfragen",
+            120,
+            true,
+            &t,
+        );
+        assert_eq!(hidden.len(), 2, "HIDE_LOGO erzwingt Kompakt-Header");
+    }
+
+    #[test]
+    fn cockpit_rendert_sauber_in_breit_und_schmal() {
+        let mut app = app_bereit();
+        app.set_workspace(".");
+        app.model_label = "gpt-4o".to_string();
+        app.ctx_usage = Some((12_000, 100_000));
+        let wide = render_to_string(&mut app, 110, 30);
+        assert!(wide.contains("agentkit"), "{wide}");
+        assert!(wide.contains("Nachfragen"), "{wide}");
+        assert!(wide.contains("gpt-4o"), "{wide}");
+        assert!(wide.contains("⛁ 12%"), "Kontext-Anzeige fehlt:\n{wide}");
+        assert!(wide.contains("╭"), "abgerundeter Prompt-Composer fehlt");
+
+        // Auch winzige Terminals dürfen nie paniken.
+        let _tiny = render_to_string(&mut app, 20, 8);
+        let _micro = render_to_string(&mut app, 5, 3);
+    }
+
+    #[test]
+    fn ctrl_p_oeffnet_befehls_palette_und_rendert_popup() {
+        let mut app = app_bereit();
+        app.on_key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+        assert_eq!(app.input.text(), "/");
+        assert!(app.popup.is_some());
+
+        let bild = render_to_string(&mut app, 100, 28);
+        assert!(bild.contains("Befehle ("), "{bild}");
+        assert!(bild.contains("/help"), "{bild}");
+
+        // Esc schließt das Popup wieder, ohne die Eingabe zu verlieren.
+        app.on_key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.popup.is_none());
+    }
+
+    #[test]
+    fn diff_overlay_oeffnet_scrollt_und_schliesst() {
+        let mut app = app_bereit();
+        app.overlay = Some(Overlay::Diff {
+            content: "diff --git a/x.rs b/x.rs\n@@ -1,2 +1,2 @@\n-alt\n+neu\n".to_string(),
+            files: 1,
+            scroll: 0,
+        });
+        let bild = render_to_string(&mut app, 100, 24);
+        assert!(bild.contains("Git Diff · 1 geänderte Datei"), "{bild}");
+        assert!(bild.contains("+neu"), "{bild}");
+
+        app.on_key(KeyCode::Down, KeyModifiers::NONE);
+        if let Some(Overlay::Diff { scroll, .. }) = app.overlay {
+            assert_eq!(scroll, 1);
+        } else {
+            panic!("Diff-Overlay unerwartet geschlossen");
+        }
+        app.on_key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(app.overlay.is_none());
+    }
+
+    #[test]
+    fn shell_output_karte_formatiert_exit_code_und_zeilen() {
+        let t = Theme::default();
+        let ok = shell_output_lines("git status", Some(0), "clean\nzweite zeile", &t);
+        let ok_txt: String = ok.iter().map(text_of).collect::<Vec<_>>().join("\n");
+        assert!(ok_txt.contains("$ git status"));
+        assert!(ok_txt.contains("✓ 0"));
+        assert!(ok_txt.contains("⎿ clean"));
+
+        let err = shell_output_lines("false", Some(1), "", &t);
+        let err_txt: String = err.iter().map(text_of).collect::<Vec<_>>().join("\n");
+        assert!(err_txt.contains("✗ 1"));
+        assert!(err_txt.contains("(keine Ausgabe)"));
+    }
+
+    #[test]
+    fn tui_add_dir_erweitert_die_sandbox() {
+        let mut app = app_bereit();
+        let base = std::env::temp_dir().join(format!("agentkit_tui_adddir_{}", std::process::id()));
+        let (ws, extra) = (base.join("ws"), base.join("mit leerzeichen"));
+        std::fs::create_dir_all(&extra).unwrap();
+
+        assert!(app.handle_slash(&format!("/add-dir {}", extra.display())));
+        let coding = crate::CodingTools::new(ws.to_str().unwrap(), false);
+        app.coding = Some(coding.clone());
+        assert!(coding.add_dirs().is_empty());
+
+        assert!(app.handle_slash(&format!("/add-dir {}", extra.display())));
+        let got: Vec<String> = coding
+            .add_dirs()
+            .into_iter()
+            .map(|p| {
+                let s = p.to_string_lossy().into_owned();
+                s.strip_prefix(r"\\?\").unwrap_or(&s).to_string()
+            })
+            .collect();
+        let want_raw = extra.canonicalize().unwrap().to_string_lossy().into_owned();
+        let want = want_raw
+            .strip_prefix(r"\\?\")
+            .unwrap_or(&want_raw)
+            .to_string();
+        assert_eq!(got, vec![want]);
+        assert!(app.handle_slash("/add-dir"));
+
+        std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn clear_new_und_reset_verwerfen_offenen_plan() {
+        for cmd in ["/clear", "/new", "/reset"] {
+            let mut app = app_bereit();
+            app.set_mode(crate::SessionMode::Plan);
+            app.planning_task = Some("alter auftrag".to_string());
+            app.pending_plan = Some(("alter auftrag".to_string(), "1. alt".to_string()));
+
+            assert!(app.handle_slash(cmd), "{cmd} muss lokal greifen");
+            assert!(app.pending_plan.is_none(), "{cmd} ließ pending_plan stehen");
+            assert!(
+                app.planning_task.is_none(),
+                "{cmd} ließ planning_task stehen"
+            );
+
+            // Ein anschließendes "1" darf nicht den alten Plan ausführen.
+            let (prompt, strategy) = app.plan_flow("1".to_string()).unwrap();
+            assert_eq!(prompt, "1");
+            assert!(matches!(strategy, crate::RunStrategy::Planning(_)));
+        }
+    }
+
+    #[test]
+    fn overlay_scroll_nach_end_laesst_sich_wieder_hochscrollen() {
+        // 1) Diff-Overlay: viele Zeilen -> End -> Render klemmt -> Up bewegt hoch.
+        let mut app = app_bereit();
+        let many: String = (0..100).map(|i| format!("+zeile {i}\n")).collect();
+        app.overlay = Some(Overlay::Diff {
+            content: many,
+            files: 1,
+            scroll: 0,
+        });
+        app.on_key(KeyCode::End, KeyModifiers::NONE);
+        let _ = render_to_string(&mut app, 100, 24);
+        let max_after_end = match app.overlay {
+            Some(Overlay::Diff { scroll, .. }) => scroll,
+            _ => panic!("Diff-Overlay erwartet"),
+        };
+        assert!(max_after_end > 0 && max_after_end < 1000, "{max_after_end}");
+
+        app.on_key(KeyCode::Up, KeyModifiers::NONE);
+        let after_up = match app.overlay {
+            Some(Overlay::Diff { scroll, .. }) => scroll,
+            _ => panic!("Diff-Overlay erwartet"),
+        };
+        assert_eq!(after_up, max_after_end - 1);
+
+        // 2) Hilfe-Overlay: gleicher Test.
+        app.overlay = Some(Overlay::Help { scroll: 0 });
+        app.on_key(KeyCode::End, KeyModifiers::NONE);
+        let _ = render_to_string(&mut app, 100, 18);
+        let help_max = match app.overlay {
+            Some(Overlay::Help { scroll }) => scroll,
+            _ => panic!("Hilfe-Overlay erwartet"),
+        };
+        assert!(help_max > 0 && help_max < 1000, "{help_max}");
+
+        app.on_key(KeyCode::Up, KeyModifiers::NONE);
+        let help_after_up = match app.overlay {
+            Some(Overlay::Help { scroll }) => scroll,
+            _ => panic!("Hilfe-Overlay erwartet"),
+        };
+        assert_eq!(help_after_up, help_max - 1);
+    }
+
+    #[test]
+    fn direkte_shell_laeuft_nicht_blockierend_und_ist_abbrechbar() {
+        let mut app = app_bereit();
+        let (tx, rx) = mpsc::channel();
+        let cancel = new_cancel();
+        app.shell_running = Some(ShellRunning {
+            cmd: "cargo test".to_string(),
+            done: rx,
+            cancel: cancel.clone(),
+            started: Instant::now(),
+        });
+        assert!(app.is_busy());
+
+        // UI rendert während laufendem Shell-Befehl ohne zu blockieren.
+        let bild = render_to_string(&mut app, 100, 24);
+        assert!(bild.contains("$ cargo test"), "{bild}");
+
+        // Eingabe während laufendem Shell-Befehl wird vorgemerkt.
+        app.input.insert_str("/status");
+        app.submit();
+        assert_eq!(app.queue.len(), 1);
+
+        // Erstes Esc setzt den Abbruch-Schalter und verwirft die Warteschlange.
+        app.on_key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(app.queue.is_empty());
+        assert!(!app.should_quit);
+
+        // Ergebnis vom Worker wird sauber eingesammelt.
+        tx.send(ShellOutcome::Cancelled).unwrap();
+        assert!(app.reclaim_shell());
+        assert!(app.shell_running.is_none());
+        let text: String = app.lines.iter().map(text_of).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("Shell abgebrochen: $ cargo test"), "{text}");
+    }
+}

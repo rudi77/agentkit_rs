@@ -312,13 +312,19 @@ fn print_help() {
            --graph DIR       Wissensgraph in DIR aktivieren (Feature `graph`)\n  \
            --graph-readonly  Graph nur lesen (kein graph_remember/graph_promote)\n  \
            -h, --help        Diese Hilfe\n\n\
-         TASTEN (im UI):\n  \
-           Enter      Auftrag senden\n  \
-           Esc        laufenden Auftrag abbrechen / sonst beenden\n  \
-           Shift-Tab  Modus wechseln (nachfragen / auto / plan)\n  \
-           F2         MCP-Panel öffnen (Server für den Agenten ein-/ausschalten)\n  \
-           Ctrl-C     sofort beenden\n  \
-           ↑/↓        Transcript scrollen   PgUp/PgDn seitenweise   End=ans Ende\n\n\
+         TASTEN (im UI — Antigravity-CLI-Stil):\n  \
+           Enter              Auftrag senden (oder während Lauf vormerken)\n  \
+           Shift+Enter/Ctrl+J Neue Zeile (auch Alt+Enter oder \\ + Enter)\n  \
+           /  ·  @  ·  !      Befehls-Popup · Datei-Auswahl · Direkte Shell\n  \
+           Shift+Tab          Modus wechseln (Nachfragen → Auto → Plan)\n  \
+           Ctrl+O / F3        Kompakten ↔ ausführlichen Tool-Verlauf umschalten\n  \
+           Ctrl+R / /diff     Farbige Git-Diff-Ansicht öffnen\n  \
+           F2 / /mcp          MCP-Panel öffnen (Server & Tools steuern)\n  \
+           Ctrl+G             Eingabe im externen $EDITOR bearbeiten\n  \
+           ?                  Interaktive Tastenkürzel-Übersicht öffnen\n  \
+           Esc                Popup/Modal schließen, Lauf abbrechen oder Eingabe leeren\n  \
+           Ctrl+D Ctrl+D      TUI sauber beenden (oder /exit / Ctrl+C)\n  \
+           ↑/↓                Prompt-Historie   PgUp/PgDn/Mausrad Verlauf scrollen\n\n\
          LLM-AUSWAHL (ohne --demo, Feature `openai`):\n  \
            AZURE_OPENAI_API_KEY/_ENDPOINT/_DEPLOYMENT  -> Azure\n  \
            OPENAI_API_KEY [+ OPENAI_MODEL]             -> OpenAI\n  \
