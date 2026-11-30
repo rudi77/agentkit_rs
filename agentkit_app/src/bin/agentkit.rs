@@ -47,6 +47,13 @@ static INT_COUNT: AtomicUsize = AtomicUsize::new(0);
 static CURRENT_CANCEL: Mutex<Option<agentkit::Cancel>> = Mutex::new(None);
 /// `--timeout` ist abgelaufen — setzt der Wächter-Thread, der Exit-Code wird dann 124.
 static TIMED_OUT: AtomicBool = AtomicBool::new(false);
+/// Gemessener Verbrauch aller Läufe dieses Prozesses (Haupt-Agent, Sub-Agenten,
+/// Wiederholungen, `--each`-Zeilen) — Grundlage für `--usage-file`.
+static RUN_USAGE: Mutex<Usage> = Mutex::new(Usage {
+    input_tokens: 0,
+    output_tokens: 0,
+    cached_input_tokens: 0,
+});
 /// `-o DATEI`: wohin das Resultat geht (`None` = stdout). Die Datei wird erst
 /// beim ersten Schreiben angelegt — ein gescheiterter Lauf lässt eine
 /// vorhandene Datei unangetastet, wie `sort -o`.
@@ -294,6 +301,10 @@ fn main() -> std::io::Result<()> {
         } else {
             code
         };
+        if let Some(path) = args.usage_file.as_deref() {
+            let usage = *RUN_USAGE.lock().unwrap();
+            write_usage_file(path, args.model.as_deref(), &usage);
+        }
         std::process::exit(code.code());
     }
 
@@ -1072,6 +1083,10 @@ struct Args {
     /// des Laufs als NDJSON dorthin — die Datengrundlage für `agentkit viz`.
     /// Ohne dieses Flag entsteht KEINE Datei (siehe `agentkit::trace`).
     trace: Option<String>,
+    /// `--usage-file DATEI`: schreibt nach dem Lauf NUR den gemessenen
+    /// Token-Verbrauch als JSON dorthin — ohne Inhalte, anders als `--trace`.
+    /// Für Kostenabrechnung, wo ein Trace wegen seiner Inhalte nicht entstehen soll.
+    usage_file: Option<String>,
     /// `--token-limit N`: bricht den Lauf ab, sobald die GEMESSENEN Tokens
     /// (Eingabe + Ausgabe, alle Agenten zusammen) N übersteigen. `None` = kein
     /// Limit.
@@ -1223,6 +1238,7 @@ impl Args {
             add_dirs: Vec::new(),
             ws_name: None,
             trace: None,
+            usage_file: None,
             token_limit: None,
             hooks: None,
             tools: None,
@@ -1390,6 +1406,7 @@ impl Args {
                 "--add-dir" => a.add_dirs.push(take()?),
                 "--ws" => a.ws_name = Some(take()?),
                 "--trace" => a.trace = Some(take()?),
+                "--usage-file" => a.usage_file = Some(take()?),
                 "--token-limit" => {
                     a.token_limit = Some(parse_zahl(arg, &take()?)?).filter(|n| *n > 0)
                 }
@@ -1529,6 +1546,7 @@ const OPTIONEN_MIT_WERT: &[&str] = &[
     "--add-dir",
     "--ws",
     "--trace",
+    "--usage-file",
     "--token-limit",
     "--hooks",
     "--tools",
@@ -4705,7 +4723,27 @@ fn run_task(
         // Ctrl-C am Prompt sofort beenden lassen.
         INT_COUNT.store(0, Ordering::SeqCst);
     }
+    RUN_USAGE.lock().unwrap().add(&usage);
     (agent, final_, hard_error, usage)
+}
+
+/// `--usage-file`: der gemessene Verbrauch des Prozesses als JSON, nur Zahlen und
+/// das Modell — nie Inhalte. Ein Schreibfehler ist kein Abbruchgrund (wie `--trace`).
+fn write_usage_file(path: &str, model: Option<&str>, usage: &Usage) {
+    let json = usage_json(model, usage);
+    if let Err(e) = std::fs::write(path, json + "\n") {
+        eprintln!("[WARN] --usage-file nicht schreibbar ({path}): {e}");
+    }
+}
+
+fn usage_json(model: Option<&str>, usage: &Usage) -> String {
+    serde_json::json!({
+        "model": model,
+        "input_tokens": usage.input_tokens,
+        "cached_input_tokens": usage.cached_input_tokens,
+        "output_tokens": usage.output_tokens,
+    })
+    .to_string()
 }
 
 /// Notnagel, wenn der Worker-Thread gestorben ist: der echte Agent ist mit ihm
@@ -7182,6 +7220,10 @@ fn cli_help_text() -> String {
                                  (z. B. .agentkit/trace) — Datengrundlage für `agentkit viz`.\n  \
                                  ACHTUNG: enthält Dateiinhalte, Shell-Ausgaben und Modell-\n  \
                                  antworten unredigiert, also möglicherweise Geheimnisse\n  \
+           --usage-file DATEI    nach einem One-shot-Lauf (auch -p, --each, --patch) nur den\n  \
+                                 gemessenen Token-Verbrauch als JSON nach DATEI schreiben:\n  \
+                                 Modell, input/cached_input/output_tokens, alle Agenten\n  \
+                                 zusammen. Ohne Inhalte — für Kostenabrechnung ohne Trace\n  \
            --provider P          auto | azure | openai | anthropic | demo (Default: auto)\n  \
            --demo                Demo-Modus erzwingen (netzfrei)\n  \
            --max-steps N         Max. Loop-Schritte (Default: 600)\n  \
@@ -7329,6 +7371,58 @@ mod tests {
         assert_eq!(zwei_flags.skills.as_deref(), Some("/eins;/zwei"));
 
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `--usage-file` nimmt einen Pfad, auch in der `--flag=wert`-Form.
+    #[test]
+    fn usage_file_flag_wird_gelesen() {
+        assert!(Args::parse(&v(&["Auftrag"])).usage_file.is_none());
+        assert_eq!(
+            Args::parse(&v(&["-p", "--usage-file", "u.json", "Auftrag"])).usage_file,
+            Some("u.json".to_string())
+        );
+        assert_eq!(
+            Args::parse(&v(&["--usage-file=u.json", "Auftrag"])).usage_file,
+            Some("u.json".to_string())
+        );
+    }
+
+    #[test]
+    fn usage_json_traegt_nur_zahlen_und_modell() {
+        let u = Usage {
+            input_tokens: 130,
+            output_tokens: 5,
+            cached_input_tokens: 100,
+        };
+        let v: serde_json::Value =
+            serde_json::from_str(&usage_json(Some("gpt-6-luna"), &u)).unwrap();
+        assert_eq!(
+            v,
+            serde_json::json!({
+                "model": "gpt-6-luna",
+                "input_tokens": 130,
+                "cached_input_tokens": 100,
+                "output_tokens": 5
+            })
+        );
+    }
+
+    #[test]
+    fn usage_file_schreibt_die_datei() {
+        let dir = std::env::temp_dir().join(format!("agentkit-usage-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("usage.json");
+        let u = Usage {
+            input_tokens: 1,
+            output_tokens: 2,
+            cached_input_tokens: 0,
+        };
+        write_usage_file(path.to_str().unwrap(), None, &u);
+        let v: serde_json::Value =
+            serde_json::from_str(&std::fs::read_to_string(&path).unwrap()).unwrap();
+        assert_eq!(v["output_tokens"], 2);
+        assert!(v["model"].is_null());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     /// Ein Trace entsteht NUR auf ausdrückliche Anforderung — er enthält
