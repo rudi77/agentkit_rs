@@ -80,22 +80,30 @@ pub fn draw_app(app: &mut App, f: &mut Frame) {
     }
 
     // Voll-/Zentral-Overlays (MCP, Diff, Hilfe) legen sich sauber über den Verlauf.
-    match &app.overlay {
-        Some(Overlay::Mcp) => draw_mcp_modal(app, f, area),
-        Some(Overlay::Diff {
-            content,
-            files,
-            scroll,
-        }) => draw_diff_modal(app, f, area, content, *files, *scroll),
-        Some(Overlay::Help { scroll }) => draw_help_modal(app, f, area, *scroll),
-        None => {}
+    // Scroll-Positionen werden beim Zeichnen direkt zurückgeklemmt, damit nach `End`
+    // (`usize::MAX / 2`) sofort wieder nach oben gescrollt werden kann.
+    if matches!(app.overlay, Some(Overlay::Mcp)) {
+        draw_mcp_modal(app, f, area);
+    } else if let Some(overlay) = app.overlay.as_mut() {
+        let theme = app.theme;
+        match overlay {
+            Overlay::Mcp => {}
+            Overlay::Diff {
+                content,
+                files,
+                scroll,
+            } => draw_diff_modal(&theme, f, area, content, *files, scroll),
+            Overlay::Help { scroll } => {
+                draw_help_modal(&theme, &app.extra_commands, f, area, scroll)
+            }
+        }
     }
 }
 
 /// Berechnet die benötigte Höhe der Live-Aktivitätszone direkt über dem Composer.
 fn activity_height(app: &App) -> u16 {
     let mut h = 0u16;
-    if app.running.is_some() || app.starting.is_some() {
+    if app.running.is_some() || app.starting.is_some() || app.shell_running.is_some() {
         h += 1; // Spinner-Zeile
         if !app.aktiv.is_empty() {
             h += 1 + app.aktiv.len().min(AKTIV_MAX) as u16; // "Sub-Agenten (N)" + Zeilen
@@ -141,6 +149,19 @@ fn draw_header(app: &App, f: &mut Frame, area: Rect) {
                     "{spinner} {wer} · Schritt {} · {}",
                     run.step.max(1),
                     fmt_dauer(run.started)
+                )
+            };
+            right.push(Span::styled(text, bold(t.warning)));
+        }
+        None if app.shell_running.is_some() => {
+            let sh = app.shell_running.as_ref().unwrap();
+            let text = if sh.cancel.load(Ordering::Relaxed) {
+                format!("{spinner} bricht Shell ab …")
+            } else {
+                format!(
+                    "{spinner} $ {} · {}",
+                    one_line(&sh.cmd, 28),
+                    fmt_dauer(sh.started)
                 )
             };
             right.push(Span::styled(text, bold(t.warning)));
@@ -290,6 +311,19 @@ fn draw_activity(app: &App, f: &mut Frame, area: Rect) {
         let left = vec![Span::styled(status_txt, bold(t.accent))];
         let right = vec![Span::styled("Esc abbrechen  ", fg(t.muted))];
         lines.push(split_left_right(left, right, usize::from(area.width)));
+    } else if let Some(sh) = &app.shell_running {
+        let status_txt = if sh.cancel.load(Ordering::Relaxed) {
+            format!("  {spinner} Breche Shell-Befehl ab …")
+        } else {
+            format!(
+                "  {spinner} $ {} · {}",
+                one_line(&sh.cmd, 60),
+                fmt_dauer(sh.started)
+            )
+        };
+        let left = vec![Span::styled(status_txt, bold(t.warning))];
+        let right = vec![Span::styled("Esc abbrechen  ", fg(t.muted))];
+        lines.push(split_left_right(left, right, usize::from(area.width)));
     } else if app.starting.is_some() {
         lines.push(Line::from(Span::styled(
             format!("  {spinner} Initialisiere Agent & Werkzeuge …"),
@@ -373,7 +407,7 @@ fn draw_composer(app: &App, f: &mut Frame, area: Rect, lay: InputLayout) {
         t.cyan
     } else if app.plan_mode {
         t.violet
-    } else if app.running.is_some() {
+    } else if app.running.is_some() || app.shell_running.is_some() {
         t.border
     } else {
         t.border_active
@@ -396,7 +430,7 @@ fn draw_composer(app: &App, f: &mut Frame, area: Rect, lay: InputLayout) {
     if app.input.is_empty() {
         let placeholder = if app.pending_plan.is_some() {
             "Plan freigeben: [1] auto · [2] mit Rückfrage · [n] verwerfen · oder Feedback …"
-        } else if app.running.is_some() || app.starting.is_some() {
+        } else if app.running.is_some() || app.starting.is_some() || app.shell_running.is_some() {
             "Nächsten Auftrag vormerken (Enter) oder Esc zum Abbrechen …"
         } else if app.plan_mode {
             "Aufgabe zum Planen beschreiben (Shift+Tab verlässt Plan-Modus) …"
@@ -902,14 +936,13 @@ fn draw_mcp_tools_inner(app: &App, f: &mut Frame, area: Rect, sel: usize, t: &su
 // -------------------------------------------------------------- Modal: Diff
 
 fn draw_diff_modal(
-    app: &App,
+    t: &super::theme::Theme,
     f: &mut Frame,
     full: Rect,
     content: &str,
     files: usize,
-    scroll: usize,
+    scroll: &mut usize,
 ) {
-    let t = &app.theme;
     let area = centered_rect(full, 90, 84);
     f.render_widget(Clear, area);
 
@@ -935,7 +968,8 @@ fn draw_diff_modal(
 
     let inner_h = area.height.saturating_sub(2) as usize;
     let max_scroll = lines.len().saturating_sub(inner_h);
-    let clamped = scroll.min(max_scroll);
+    *scroll = (*scroll).min(max_scroll);
+    let clamped = *scroll;
 
     let para = Paragraph::new(Text::from(lines))
         .scroll((clamped as u16, 0))
@@ -955,8 +989,13 @@ fn draw_diff_modal(
 
 // -------------------------------------------------------------- Modal: Hilfe
 
-fn draw_help_modal(app: &App, f: &mut Frame, full: Rect, scroll: usize) {
-    let t = &app.theme;
+fn draw_help_modal(
+    t: &super::theme::Theme,
+    extra_commands: &[super::TuiCommand],
+    f: &mut Frame,
+    full: Rect,
+    scroll: &mut usize,
+) {
     let area = centered_rect(full, 84, 80);
     f.render_widget(Clear, area);
 
@@ -1039,13 +1078,14 @@ fn draw_help_modal(app: &App, f: &mut Frame, full: Rect, scroll: usize) {
         };
         lines.push(row(&name, spec.desc));
     }
-    for cmd in &app.extra_commands {
+    for cmd in extra_commands {
         lines.push(row(&format!("/{}", cmd.name), &cmd.help));
     }
 
-    let inner_h = area.height.saturating_sub(2) as usize;
+    let inner_h = area.height.saturating_sub(4) as usize;
     let max_scroll = lines.len().saturating_sub(inner_h);
-    let clamped = scroll.min(max_scroll);
+    *scroll = (*scroll).min(max_scroll);
+    let clamped = *scroll;
 
     let block = Block::default()
         .borders(Borders::ALL)

@@ -519,6 +519,23 @@ pub(crate) struct Running {
     pub step: usize,
 }
 
+/// Ergebnis eines direkten `!`-Shell-Befehls aus dem Worker-Thread.
+pub(crate) enum ShellOutcome {
+    Done { code: Option<i32>, output: String },
+    Cancelled,
+    Timeout,
+    Error(String),
+}
+
+/// Laufender direkter `!`-Shell-Befehl außerhalb der UI-Event-Schleife, damit
+/// das TUI flüssig bleibt und `Esc`/`Ctrl+C` den Prozessbaum abbrechen können.
+pub(crate) struct ShellRunning {
+    pub cmd: String,
+    pub done: Receiver<ShellOutcome>,
+    pub cancel: Cancel,
+    pub started: Instant,
+}
+
 pub(crate) struct Startup {
     agent: Agent,
     model_label: String,
@@ -584,6 +601,7 @@ pub(crate) struct App {
     pub bus: EventBus,
     pub events: Receiver<AgentEvent>,
     pub running: Option<Running>,
+    pub shell_running: Option<ShellRunning>,
 
     pub approval_mode: Arc<AtomicBool>,
     pub approval_rx: Receiver<ApprovalReq>,
@@ -684,6 +702,7 @@ impl App {
             bus,
             events,
             running: None,
+            shell_running: None,
             approval_mode,
             approval_rx,
             allow_anzahl: crate::config::allow_liste().len(),
@@ -847,6 +866,7 @@ impl App {
             dirty |= self.drain_events();
             dirty |= self.drain_approvals();
             dirty |= self.reclaim_agent();
+            dirty |= self.reclaim_shell();
 
             // Abgelaufenen Toast aufräumen.
             if self
@@ -861,9 +881,7 @@ impl App {
                 self.ctrl_d_until = None;
             }
 
-            if (self.running.is_some() || self.starting.is_some())
-                && last_tick.elapsed() >= SPINNER_INTERVAL
-            {
+            if self.is_busy() && last_tick.elapsed() >= SPINNER_INTERVAL {
                 self.tick = self.tick.wrapping_add(1);
                 last_tick = Instant::now();
                 dirty = true;
@@ -1205,6 +1223,10 @@ impl App {
         }
     }
 
+    fn is_busy(&self) -> bool {
+        self.running.is_some() || self.starting.is_some() || self.shell_running.is_some()
+    }
+
     fn on_ctrl_c(&mut self) {
         if let Some(run) = &self.running {
             if run.cancel.load(Ordering::Relaxed) {
@@ -1212,6 +1234,13 @@ impl App {
             } else {
                 self.cancel_running();
                 self.set_toast("Abbruch läuft — Ctrl+C erneut zum Beenden");
+            }
+        } else if let Some(sh) = &self.shell_running {
+            if sh.cancel.load(Ordering::Relaxed) {
+                self.should_quit = true;
+            } else {
+                self.cancel_shell();
+                self.set_toast("Shell-Abbruch läuft — Ctrl+C erneut zum Beenden");
             }
         } else if !self.input.is_empty() {
             self.input.clear();
@@ -1244,6 +1273,12 @@ impl App {
             } else {
                 self.cancel_running();
             }
+        } else if let Some(sh) = &self.shell_running {
+            if sh.cancel.load(Ordering::Relaxed) {
+                self.should_quit = true;
+            } else {
+                self.cancel_shell();
+            }
         } else if !self.input.is_empty() {
             self.input.clear();
             self.popup = None;
@@ -1251,6 +1286,23 @@ impl App {
             self.set_toast("Eingabe geleert");
         } else {
             self.set_toast("Zum Beenden: Ctrl+D Ctrl+D, Ctrl+C oder /exit");
+        }
+    }
+
+    fn cancel_shell(&mut self) {
+        if let Some(sh) = &self.shell_running {
+            sh.cancel.store(true, Ordering::Relaxed);
+            self.push(note_line(
+                "⏸ breche Shell-Befehl ab … (Esc erneut: TUI sofort beenden)",
+                self.theme.warning,
+            ));
+            if !self.queue.is_empty() {
+                self.push(note_line(
+                    &format!("{} vorgemerkte Eingabe(n) verworfen.", self.queue.len()),
+                    self.theme.warning,
+                ));
+                self.queue.clear();
+            }
         }
     }
 
@@ -1605,7 +1657,7 @@ impl App {
         self.popup_dismissed = false;
         self.history.push(&task);
 
-        if self.running.is_some() || self.starting.is_some() {
+        if self.is_busy() {
             self.push(note_line(
                 &format!(
                     "⏳ vorgemerkt ({}): {}",
@@ -1665,7 +1717,8 @@ impl App {
         });
     }
 
-    /// Führt `! <cmd>` direkt im Workspace aus, ohne den Agenten oder LLM zu bemühen.
+    /// Startet `! <cmd>` in einem Worker-Thread im Workspace (mit kooperativem
+    /// Abbruch via `Esc`/`Ctrl+C`), ohne die UI-Schleife zu blockieren.
     fn run_direct_shell(&mut self, cmd: &str) {
         if cmd.is_empty() {
             self.push(note_line(
@@ -1674,38 +1727,92 @@ impl App {
             ));
             return;
         }
-        let mut proc = if cfg!(windows) {
-            let mut c = std::process::Command::new("powershell");
-            c.args(["-NoProfile", "-Command", cmd]);
-            c
-        } else {
-            let mut c = std::process::Command::new("sh");
-            c.args(["-c", cmd]);
-            c
-        };
-        proc.current_dir(&self.workspace_dir);
-        match proc.output() {
-            Ok(out) => {
-                let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
-                let stderr = String::from_utf8_lossy(&out.stderr);
-                if !stderr.trim().is_empty() {
-                    if !combined.is_empty() && !combined.ends_with('\n') {
-                        combined.push('\n');
+        let cancel = new_cancel();
+        let cancel_thread = cancel.clone();
+        let workspace = self.workspace_dir.clone();
+        let cmd_owned = cmd.to_string();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let mut proc = crate::coding::shell_command(&cmd_owned);
+            proc.current_dir(&workspace);
+            let outcome = match crate::coding::run_with_timeout(proc, 3600, Some(&cancel_thread)) {
+                Ok(crate::coding::RunOutcome::Done(out)) => {
+                    let mut combined = String::from_utf8_lossy(&out.stdout).into_owned();
+                    let stderr = String::from_utf8_lossy(&out.stderr);
+                    if !stderr.trim().is_empty() {
+                        if !combined.is_empty() && !combined.ends_with('\n') {
+                            combined.push('\n');
+                        }
+                        combined.push_str(&stderr);
                     }
-                    combined.push_str(&stderr);
+                    ShellOutcome::Done {
+                        code: out.status.code(),
+                        output: combined,
+                    }
                 }
-                let lines = shell_output_lines(cmd, out.status.code(), &combined, &self.theme);
-                self.push_lines(lines);
+                Ok(crate::coding::RunOutcome::Cancelled) => ShellOutcome::Cancelled,
+                Ok(crate::coding::RunOutcome::Timeout) => ShellOutcome::Timeout,
+                Err(e) => ShellOutcome::Error(e),
+            };
+            let _ = tx.send(outcome);
+        });
+        self.shell_running = Some(ShellRunning {
+            cmd: cmd.to_string(),
+            done: rx,
+            cancel,
+            started: Instant::now(),
+        });
+    }
+
+    /// Holt das Ergebnis eines direkten `!`-Shell-Befehls ab, sobald fertig.
+    fn reclaim_shell(&mut self) -> bool {
+        let Some(sh) = self.shell_running.as_ref() else {
+            return false;
+        };
+        match sh.done.try_recv() {
+            Ok(outcome) => {
+                let cmd = self.shell_running.take().map(|s| s.cmd).unwrap_or_default();
+                match outcome {
+                    ShellOutcome::Done { code, output } => {
+                        let lines = shell_output_lines(&cmd, code, &output, &self.theme);
+                        self.push_lines(lines);
+                    }
+                    ShellOutcome::Cancelled => {
+                        self.push(note_line(
+                            &format!("⨯ Shell abgebrochen: $ {cmd}"),
+                            self.theme.warning,
+                        ));
+                    }
+                    ShellOutcome::Timeout => {
+                        self.push(note_line(
+                            &format!("⨯ Shell-Zeitlimit erreicht: $ {cmd}"),
+                            self.theme.error,
+                        ));
+                    }
+                    ShellOutcome::Error(e) => {
+                        let lines = shell_output_lines(&cmd, None, &e, &self.theme);
+                        self.push_lines(lines);
+                    }
+                }
+                self.follow = true;
+                self.start_queued();
+                true
             }
-            Err(e) => {
-                let lines = shell_output_lines(cmd, None, &e.to_string(), &self.theme);
-                self.push_lines(lines);
+            Err(mpsc::TryRecvError::Disconnected) => {
+                let cmd = self.shell_running.take().map(|s| s.cmd).unwrap_or_default();
+                self.push(note_line(
+                    &format!("⨯ Shell-Worker unerwartet beendet: $ {cmd}"),
+                    self.theme.error,
+                ));
+                self.start_queued();
+                true
             }
+            Err(mpsc::TryRecvError::Empty) => false,
         }
     }
 
     fn start_queued(&mut self) {
-        while self.running.is_none() {
+        while self.running.is_none() && self.shell_running.is_none() {
             let Some(task) = self.queue.pop_front() else {
                 break;
             };
@@ -1744,6 +1851,8 @@ impl App {
                 self.detail_lines.clear();
                 self.offen.clear();
                 self.plan_schritte.clear();
+                self.pending_plan = None;
+                self.planning_task = None;
                 self.end_assistant();
                 self.show_welcome = true;
                 self.scroll = 0;
@@ -1798,6 +1907,9 @@ impl App {
                 self.push(note_line(&format!("Werkzeuge: {namen}"), self.theme.cyan));
             }
             "reset" => {
+                self.pending_plan = None;
+                self.planning_task = None;
+                self.plan_schritte.clear();
                 let ergebnis = match self.agent.as_mut() {
                     Some(agent) => agent.reset_conversation(),
                     None => Err("der Agent arbeitet gerade".to_string()),
@@ -3888,5 +4000,106 @@ mod tests {
         assert!(app.handle_slash("/add-dir"));
 
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn clear_new_und_reset_verwerfen_offenen_plan() {
+        for cmd in ["/clear", "/new", "/reset"] {
+            let mut app = app_bereit();
+            app.set_mode(crate::SessionMode::Plan);
+            app.planning_task = Some("alter auftrag".to_string());
+            app.pending_plan = Some(("alter auftrag".to_string(), "1. alt".to_string()));
+
+            assert!(app.handle_slash(cmd), "{cmd} muss lokal greifen");
+            assert!(app.pending_plan.is_none(), "{cmd} ließ pending_plan stehen");
+            assert!(
+                app.planning_task.is_none(),
+                "{cmd} ließ planning_task stehen"
+            );
+
+            // Ein anschließendes "1" darf nicht den alten Plan ausführen.
+            let (prompt, strategy) = app.plan_flow("1".to_string()).unwrap();
+            assert_eq!(prompt, "1");
+            assert!(matches!(strategy, crate::RunStrategy::Planning(_)));
+        }
+    }
+
+    #[test]
+    fn overlay_scroll_nach_end_laesst_sich_wieder_hochscrollen() {
+        // 1) Diff-Overlay: viele Zeilen -> End -> Render klemmt -> Up bewegt hoch.
+        let mut app = app_bereit();
+        let many: String = (0..100).map(|i| format!("+zeile {i}\n")).collect();
+        app.overlay = Some(Overlay::Diff {
+            content: many,
+            files: 1,
+            scroll: 0,
+        });
+        app.on_key(KeyCode::End, KeyModifiers::NONE);
+        let _ = render_to_string(&mut app, 100, 24);
+        let max_after_end = match app.overlay {
+            Some(Overlay::Diff { scroll, .. }) => scroll,
+            _ => panic!("Diff-Overlay erwartet"),
+        };
+        assert!(max_after_end > 0 && max_after_end < 1000, "{max_after_end}");
+
+        app.on_key(KeyCode::Up, KeyModifiers::NONE);
+        let after_up = match app.overlay {
+            Some(Overlay::Diff { scroll, .. }) => scroll,
+            _ => panic!("Diff-Overlay erwartet"),
+        };
+        assert_eq!(after_up, max_after_end - 1);
+
+        // 2) Hilfe-Overlay: gleicher Test.
+        app.overlay = Some(Overlay::Help { scroll: 0 });
+        app.on_key(KeyCode::End, KeyModifiers::NONE);
+        let _ = render_to_string(&mut app, 100, 18);
+        let help_max = match app.overlay {
+            Some(Overlay::Help { scroll }) => scroll,
+            _ => panic!("Hilfe-Overlay erwartet"),
+        };
+        assert!(help_max > 0 && help_max < 1000, "{help_max}");
+
+        app.on_key(KeyCode::Up, KeyModifiers::NONE);
+        let help_after_up = match app.overlay {
+            Some(Overlay::Help { scroll }) => scroll,
+            _ => panic!("Hilfe-Overlay erwartet"),
+        };
+        assert_eq!(help_after_up, help_max - 1);
+    }
+
+    #[test]
+    fn direkte_shell_laeuft_nicht_blockierend_und_ist_abbrechbar() {
+        let mut app = app_bereit();
+        let (tx, rx) = mpsc::channel();
+        let cancel = new_cancel();
+        app.shell_running = Some(ShellRunning {
+            cmd: "cargo test".to_string(),
+            done: rx,
+            cancel: cancel.clone(),
+            started: Instant::now(),
+        });
+        assert!(app.is_busy());
+
+        // UI rendert während laufendem Shell-Befehl ohne zu blockieren.
+        let bild = render_to_string(&mut app, 100, 24);
+        assert!(bild.contains("$ cargo test"), "{bild}");
+
+        // Eingabe während laufendem Shell-Befehl wird vorgemerkt.
+        app.input.insert_str("/status");
+        app.submit();
+        assert_eq!(app.queue.len(), 1);
+
+        // Erstes Esc setzt den Abbruch-Schalter und verwirft die Warteschlange.
+        app.on_key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(cancel.load(Ordering::Relaxed));
+        assert!(app.queue.is_empty());
+        assert!(!app.should_quit);
+
+        // Ergebnis vom Worker wird sauber eingesammelt.
+        tx.send(ShellOutcome::Cancelled).unwrap();
+        assert!(app.reclaim_shell());
+        assert!(app.shell_running.is_none());
+        let text: String = app.lines.iter().map(text_of).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("Shell abgebrochen: $ cargo test"), "{text}");
     }
 }
