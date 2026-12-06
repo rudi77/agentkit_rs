@@ -1170,7 +1170,7 @@ So wird jede Pipe-Stufe zu einem klar definierten, wiederverwendbaren Agenten.
 | `/permissions` | Freigabe-Regeln zeigen; `reset` setzt sie zurück, `allow <programm>` trägt eine dauerhafte Freigabe in `config.json` ein |
 | `/context` | Kontext-Belegung zeigen (auch `/ctx`) |
 | `/context alles` | die Nachrichten selbst; `/context <n>` eine davon vollständig |
-| `/model` | das aktive Modell zeigen |
+| `/model [name]` | das aktive Modell und die Auswahl aus `config.json` zeigen; mit Namen dorthin wechseln |
 | `/compact` | Kontext jetzt verdichten; `/compact <hinweis>` lenkt die Zusammenfassung |
 | `/sessions` | gespeicherte Sitzungen dieses Projekts auflisten |
 | `/export` | Verlauf anzeigen; `/export <datei>` schreibt ihn (`--json` für Rohdaten) |
@@ -1330,7 +1330,7 @@ Nach jedem Zug erscheint außerdem eine kurze Bilanz: `↳ Kontext 12.480 Tokens
 3,2 s`. Bewusst **nur gemessene Werte** — keine Kostenschätzung: die bräuchte eine
 Preistabelle, die schon beim nächsten Preisschritt falsch wäre.
 
-**`--model NAME`** überschreibt das Modell, ohne an den Umgebungsvariablen zu drehen —
+**`--model NAME`** wählt das Modell, ohne an den Umgebungsvariablen zu drehen —
 praktisch für „schnelles Modell für die kleine Frage, großes für die Aufgabe":
 
 ```bash
@@ -1338,12 +1338,33 @@ agentkit --model gpt-4o-mini "kurze Frage"
 agentkit --model gpt-4o --continue          # dieselbe Sitzung, größeres Modell
 ```
 
+Modelle, zwischen denen du öfter wechselst, bekommen in `~/.agentkit/config.json`
+einen Namen:
+
+```json
+"models": {
+  "schnell": { "provider": "openai",    "model": "gpt-4o-mini" },
+  "gross":   { "provider": "anthropic", "model": "claude-opus-5" },
+  "firma":   { "provider": "azure",     "model": "mein-deployment" }
+}
+```
+
+`provider` ist `azure`, `openai` oder `anthropic`, `model` der Modellname (bei Azure
+das Deployment). Die Zugangsdaten kommen weiter aus dem Abschnitt des Anbieters.
+`agentkit --model gross` startet dann mit Anbieter und Modell dieses Eintrags; ein
+Name, der nicht unter `models` steht, bleibt wie bisher der rohe Modellname für den
+gewählten Anbieter.
+
+In der laufenden Sitzung (REPL und TUI) zeigt `/model` das aktive Modell und die
+Auswahl, `/model gross` wechselt dorthin. Der Verlauf bleibt erhalten, und auch
+Sub-Agenten (`task`) und Schwarm arbeiten ab ihrem nächsten Modell-Aufruf mit dem
+neuen Modell. Fehlt dem Anbieter des Eintrags etwas (etwa der Key), bleibt das
+bisherige Modell aktiv und die Meldung nennt den Grund. Im Demo-Modus lässt sich
+nicht umschalten.
+
 Intern wird der Name auf dieselbe Variable abgebildet, aus der agentkit ohnehin liest
-(`OPENAI_MODEL` bzw. `AZURE_OPENAI_DEPLOYMENT`) — kein zweites Modell-Konzept.
-`/model` zeigt im REPL das aktive Modell. Umgeschaltet wird **nicht** zur Laufzeit: der
-Agent reicht das LLM an Sub-Agenten (`task`) und den Schwarm weiter, ein Wechsel träfe
-nur den Haupt-Agenten und ließe die anderen still auf dem alten Modell laufen. `/model
-<name>` nennt deshalb den Neustart-Befehl, statt eine Halbwahrheit herzustellen.
+(`OPENAI_MODEL`, `AZURE_OPENAI_DEPLOYMENT` bzw. `ANTHROPIC_MODEL`) — kein zweites
+Modell-Konzept.
 
 **`/compact`** verdichtet den Kontext sofort, statt zu warten, bis das Token-Budget
 (bzw. mit `--ctx` die Watermark) erreicht ist — praktisch vor einem großen Schritt, für

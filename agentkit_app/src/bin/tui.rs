@@ -219,6 +219,7 @@ fn main() -> std::io::Result<()> {
             RunStrategy::Direct(strategy)
         },
         force_demo: has("--demo"),
+        provider: "auto".to_string(),
         workspace,
         skills,
         agents,

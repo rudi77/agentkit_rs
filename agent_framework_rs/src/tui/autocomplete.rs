@@ -89,6 +89,12 @@ pub const BUILTIN_SLASH: &[SlashSpec] = &[
         needs_arg: false,
     },
     SlashSpec {
+        name: "model",
+        args: "[name]",
+        desc: "Modell anzeigen oder auf eines aus config.json wechseln",
+        needs_arg: false,
+    },
+    SlashSpec {
         name: "theme",
         args: "[antigravity|tokyo-night|ansi]",
         desc: "Farbschema anzeigen oder wechseln",

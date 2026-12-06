@@ -59,6 +59,9 @@ pub const CONFIG_TEMPLATE: &str = r#"{
     "model": ""
   },
 
+  "//models": "Benannte Modelle fuer --model NAME und /model NAME, z. B. {\"schnell\": {\"provider\": \"openai\", \"model\": \"gpt-4o-mini\"}}. provider: azure | openai | anthropic; model: Modellname (bei azure das Deployment). Die Zugangsdaten kommen aus den Abschnitten oben.",
+  "models": {},
+
   "//env": "Beliebige weitere Umgebungsvariablen fuer agentkit und MCP-Server.",
   "env": {},
 
@@ -163,6 +166,68 @@ pub fn config_env_pairs(cfg: &Value) -> Vec<(String, String)> {
         }
     }
     out
+}
+
+/// Ein benanntes Modell aus dem `models`-Block der `config.json` — wählbar
+/// mit `--model NAME` und `/model NAME`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ModelEntry {
+    pub name: String,
+    /// `azure`, `openai` oder `anthropic`; die Zugangsdaten bleiben die des
+    /// Anbieter-Abschnitts.
+    pub provider: String,
+    /// Modellname, bei Azure das Deployment.
+    pub model: String,
+}
+
+impl ModelEntry {
+    /// Setzt das Modell in die Variable, aus der der Anbieter es liest — der
+    /// Weg, den auch `--model` und die Anbieter-Abschnitte der Config gehen.
+    pub fn apply_env(&self) {
+        let var = match self.provider.as_str() {
+            "azure" => "AZURE_OPENAI_DEPLOYMENT",
+            "openai" => "OPENAI_MODEL",
+            "anthropic" => "ANTHROPIC_MODEL",
+            // Ein unbekannter Anbieter scheitert beim Bauen mit klarer Meldung.
+            _ => return,
+        };
+        std::env::set_var(var, &self.model);
+    }
+}
+
+/// Liest den `models`-Block (reine Funktion). Einträge ohne `provider` oder
+/// mit Platzhalter-`model` fallen weg; die Reihenfolge ist die der Namen.
+pub fn models_from(cfg: &Value) -> Vec<ModelEntry> {
+    let Some(models) = cfg["models"].as_object() else {
+        return Vec::new();
+    };
+    let feld = |v: &Value, key: &str| {
+        v[key]
+            .as_str()
+            .map(str::trim)
+            .filter(|s| !is_placeholder(s))
+            .map(str::to_string)
+    };
+    models
+        .iter()
+        .filter_map(|(name, v)| {
+            Some(ModelEntry {
+                name: name.trim().to_string(),
+                provider: feld(v, "provider")?.to_lowercase(),
+                model: feld(v, "model")?,
+            })
+        })
+        .collect()
+}
+
+/// Die benannten Modelle aus `~/.agentkit/config.json` — leer, wenn die Datei
+/// fehlt, kaputt ist (das meldet schon [`load_user_config`]) oder keine nennt.
+pub fn configured_models() -> Vec<ModelEntry> {
+    config_path()
+        .and_then(|p| std::fs::read_to_string(p).ok())
+        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
+        .map(|cfg| models_from(&cfg))
+        .unwrap_or_default()
 }
 
 /// Lädt `~/.agentkit/config.json` und setzt daraus alle Variablen, die **noch nicht**
