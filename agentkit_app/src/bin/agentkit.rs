@@ -5909,6 +5909,9 @@ fn banner(args: &Args, p: Pal) -> String {
 fn launch_tui(args: &Args) -> std::io::Result<()> {
     #[cfg(feature = "tui")]
     {
+        // Das TUI baut sein LLM aus der Umgebung — `--model` muss dort stehen,
+        // bevor es startet, sonst liefe das Standardmodell des Anbieters.
+        apply_model_override(args);
         // Dieselbe Entscheidung wie im CLI (siehe `ctx_ziel`).
         #[cfg(feature = "ctxman")]
         let tui_ctx = match ctx_ziel(args) {
