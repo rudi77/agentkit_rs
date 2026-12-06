@@ -201,6 +201,7 @@ fn main() -> std::io::Result<()> {
 
     let mut args = Args::parse_with(&argv, command.as_ref());
     apply_reasoning_effort(&args);
+    use_configured_model(&mut args, &agentkit::configured_models());
     // `-q` als Erstes: ab hier soll keine Zeile mehr auf stderr landen.
     if args.quiet {
         silence_stderr();
@@ -339,9 +340,10 @@ fn main() -> std::io::Result<()> {
         roles,
         hub,
         mcp_base,
-        model_label,
+        model,
         perms,
         coding,
+        ..
     } = build_agent(&args, pal, hub, None);
     let mut renderer = Renderer {
         show_steps: args.steps,
@@ -369,7 +371,8 @@ fn main() -> std::io::Result<()> {
         pal,
         session: args.session.as_deref(),
         workspace: &args.workspace,
-        model_label: &model_label,
+        model: &model,
+        reasoning_effort: args.reasoning_effort.as_deref(),
         notify: args.notify,
         perms: &perms,
         coding: coding.as_ref(),
@@ -428,6 +431,7 @@ fn run_mcp_serve(rest: &[String], command: Option<&serde_json::Value>) -> std::i
         .collect();
     let mut args = Args::parse_with(&rest, command);
     apply_reasoning_effort(&args);
+    use_configured_model(&mut args, &agentkit::configured_models());
     resolve_graph(&mut args, false);
     let args = Arc::new(args);
     apply_hooks_flag(&args);
@@ -549,8 +553,9 @@ fn run_acp(rest: &[String], command: Option<&serde_json::Value>) -> std::io::Res
         return Ok(());
     }
 
-    let args = Args::parse_with(&rest, command);
+    let mut args = Args::parse_with(&rest, command);
     apply_reasoning_effort(&args);
+    use_configured_model(&mut args, &agentkit::configured_models());
     // Erst prüfen, dann bauen: ein Server ohne Wurzel oder Port soll nicht
     // erst MCP-Server starten.
     let netz = listen.map(|addr| {
@@ -2972,6 +2977,21 @@ fn apply_reasoning_effort(args: &Args) {
     }
 }
 
+/// `--model NAME` mit einem Namen aus dem `models`-Block der `config.json`:
+/// der Eintrag bestimmt Anbieter UND Modell. Jeder andere Name bleibt, was er
+/// war — der rohe Modellname für den gewählten Anbieter.
+fn use_configured_model(args: &mut Args, models: &[agentkit::ModelEntry]) {
+    let Some(entry) = args
+        .model
+        .as_deref()
+        .and_then(|name| models.iter().find(|m| m.name == name.trim()))
+    else {
+        return;
+    };
+    args.provider = entry.provider.clone();
+    args.model = Some(entry.model.clone());
+}
+
 /// Bildet `--model NAME` auf die Umgebungsvariable ab, aus der `build_llm` das
 /// Modell ohnehin liest — je nach Anbieter `AZURE_OPENAI_DEPLOYMENT`,
 /// `OPENAI_MODEL` oder `ANTHROPIC_MODEL`. Kein zweites Modell-Konzept: genau so verfährt schon
@@ -3011,56 +3031,10 @@ fn build_llm(
         return agentkit::demo::build_llm(true);
     }
     #[cfg(feature = "openai")]
-    {
-        if provider == "azure" {
-            match agentkit::azure_from_env() {
-                Ok(mut llm) => {
-                    if let Some(s) = schema {
-                        llm = llm.with_response_format(agentkit::schema::openai_response_format(s));
-                    }
-                    let dep =
-                        std::env::var("AZURE_OPENAI_DEPLOYMENT").unwrap_or_else(|_| "?".into());
-                    return (
-                        Arc::new(llm.with_cli_reasoning_effort(reasoning_effort)),
-                        format!("azure:{dep}"),
-                    );
-                }
-                Err(e) => melde_provider_rueckfall(provider, &e),
-            }
-        }
-        if provider == "openai" {
-            match agentkit::openai_from_env() {
-                Ok(mut llm) => {
-                    if let Some(s) = schema {
-                        llm = llm.with_response_format(agentkit::schema::openai_response_format(s));
-                    }
-                    let model =
-                        std::env::var("OPENAI_MODEL").unwrap_or_else(|_| "gpt-4o-mini".into());
-                    // Lokale OpenAI-kompatible Server im Label kenntlich machen.
-                    let label = match std::env::var("OPENAI_BASE_URL") {
-                        Ok(base) if !base.trim().is_empty() => {
-                            format!("openai:{model} @ {}", base.trim())
-                        }
-                        _ => format!("openai:{model}"),
-                    };
-                    return (
-                        Arc::new(llm.with_cli_reasoning_effort(reasoning_effort)),
-                        label,
-                    );
-                }
-                Err(e) => melde_provider_rueckfall(provider, &e),
-            }
-        }
-        if provider == "anthropic" {
-            match agentkit::anthropic_from_env() {
-                Ok(mut llm) => {
-                    if let Some(s) = schema {
-                        llm = llm.with_output_schema(s.clone());
-                    }
-                    return (Arc::new(llm), agentkit::demo::anthropic_label());
-                }
-                Err(e) => melde_provider_rueckfall(provider, &e),
-            }
+    if matches!(provider, "azure" | "openai" | "anthropic") {
+        match agentkit::demo::build_llm_provider(provider, schema, reasoning_effort) {
+            Ok(gebaut) => return gebaut,
+            Err(e) => melde_provider_rueckfall(provider, &e),
         }
     }
     // auto (oder Feature `openai` aus): Azure -> OpenAI -> Anthropic -> Demo.
@@ -3123,8 +3097,11 @@ struct Built {
     hub: Arc<McpHub>,
     /// MCP-freie Basis-Registry des Haupt-Agenten (Grundlage fürs Neu-Verdrahten).
     mcp_base: ToolRegistry,
-    /// Anzeigename des Modells (`azure:…`, `openai:…`, `demo`) — fürs `/model`.
+    /// Anzeigename des Modells beim Start (`azure:…`, `openai:…`, `demo`).
     model_label: String,
+    /// Die Hülle um das LLM, die Agent, Sub-Agenten und Schwarm teilen —
+    /// `/model NAME` tauscht darin das Ziel.
+    model: Arc<agentkit::SwitchLlm>,
     /// Freigabe-Regeln dieser Sitzung — geteilt mit dem Approve-Callback.
     perms: Arc<Mutex<Permissions>>,
     /// Die Sandbox-Tools — halten die Checkpoints für `/undo`. `None` im
@@ -3223,7 +3200,7 @@ fn native_schema(args: &Args) -> Option<serde_json::Value> {
 }
 
 /// LLM bauen und das Modell (einmal) melden.
-fn build_announced_llm(args: &Args, pal: Pal) -> (Arc<dyn Llm>, String) {
+fn build_announced_llm(args: &Args, pal: Pal) -> (Arc<agentkit::SwitchLlm>, String) {
     apply_model_override(args);
     let (llm, label) = build_llm(
         &args.provider,
@@ -3235,14 +3212,18 @@ fn build_announced_llm(args: &Args, pal: Pal) -> (Arc<dyn Llm>, String) {
         eprintln!("{}» Modell: {label}{}", pal.gray, pal.reset);
     }
     let _ = BUILT_MODEL.set(model_from_label(&label));
-    (llm, label)
+    (
+        Arc::new(agentkit::SwitchLlm::new(llm, label.clone())),
+        label,
+    )
 }
 
 /// `--tools none`: ein reiner Modell-Aufruf — keine Werkzeuge, keine
 /// Sandbox, keine Projekt-Instruktionen, keine Rückfrage. Nur der
 /// Zusatz-System-Prompt (`--system`/Befehl) bleibt.
 fn build_bare_agent(args: &Args, pal: Pal) -> Built {
-    let (llm, label) = build_announced_llm(args, pal);
+    let (model, label) = build_announced_llm(args, pal);
+    let llm: Arc<dyn Llm> = model.clone();
     let mut builder = Agent::builder(llm.clone())
         .tools(ToolRegistry::new())
         .strategy(Strategy::Plain)
@@ -3266,6 +3247,7 @@ fn build_bare_agent(args: &Args, pal: Pal) -> Built {
         hub: Arc::new(McpHub::empty()),
         mcp_base,
         model_label: label,
+        model,
         perms: Arc::new(Mutex::new(Permissions::aus_umgebung(args.yes))),
         coding: None,
     }
@@ -3301,7 +3283,8 @@ fn announce_tools_once() -> bool {
 
 /// Der volle Agent (Coding-Agent oder Demo) mit allen Werkzeugen.
 fn build_full_agent(args: &Args, pal: Pal, hub: Arc<McpHub>, approve: Option<ApproveFn>) -> Built {
-    let (llm, label) = build_announced_llm(args, pal);
+    let (model, label) = build_announced_llm(args, pal);
+    let llm: Arc<dyn Llm> = model.clone();
     let ansagen = !MELDUNGEN_GEZEIGT.swap(true, Ordering::SeqCst);
     // Eine stehende Freigabe muss sichtbar sein — sonst merkt niemand, dass
     // `config.json` hier schon Programme ohne Rückfrage laufen lässt.
@@ -3404,6 +3387,7 @@ fn build_full_agent(args: &Args, pal: Pal, hub: Arc<McpHub>, approve: Option<App
             hub,
             mcp_base,
             model_label: label,
+            model,
             // Im Demo-Zweig gibt es keine Shell — `/permissions` soll trotzdem
             // die Wahrheit sagen, statt `-y` zu unterschlagen.
             perms: Arc::new(Mutex::new(Permissions::aus_umgebung(args.yes))),
@@ -3486,6 +3470,7 @@ fn build_full_agent(args: &Args, pal: Pal, hub: Arc<McpHub>, approve: Option<App
         hub,
         mcp_base,
         model_label: label,
+        model,
         perms,
         coding: Some(coding),
     }
@@ -4812,8 +4797,10 @@ struct ReplCtx<'a> {
     session: Option<&'a str>,
     /// Für `/sessions`: die Sitzungen sind projektbezogen abgelegt.
     workspace: &'a str,
-    /// Für `/model`: dasselbe Label, das beim Start auf stderr steht.
-    model_label: &'a str,
+    /// Für `/model`: die LLM-Hülle des Agenten — zeigt und wechselt das Modell.
+    model: &'a agentkit::SwitchLlm,
+    /// `--reasoning-effort`: gilt auch für ein per `/model` gewähltes Modell.
+    reasoning_effort: Option<&'a str>,
     /// `--notify`: bei langen Läufen melden.
     notify: bool,
     /// Freigabe-Regeln dieser Sitzung (`/permissions`).
@@ -5528,23 +5515,36 @@ fn handle_context_messages(agent: &Agent, wahl: &str, pal: Pal) {
     );
 }
 
-/// `/model` — zeigt das aktive Modell.
+/// `/model` — zeigt das aktive Modell und die Auswahl aus `config.json`;
+/// `/model NAME` wechselt dorthin.
 ///
-/// Bewusst nur Anzeige: das LLM steckt beim Bau des Agenten auch in den
-/// Sub-Agenten (`task`) und im Schwarm-Werkzeug. Ein Umschalten zur Laufzeit
-/// träfe nur den Haupt-Agenten, und die Sub-Agenten liefen still auf dem alten
-/// Modell weiter — eine Halbwahrheit, die schlimmer wäre als der Neustart.
+/// Der Wechsel geschieht in der [`agentkit::SwitchLlm`]-Hülle, die auch
+/// Sub-Agenten und Schwarm halten — sie folgen also mit, der Verlauf bleibt.
 fn handle_model(rest: &[&str], ctx: &ReplCtx) {
     let pal = ctx.pal;
-    println!("{}Modell:{} {}", pal.bold, pal.reset, ctx.model_label);
-    if !rest.is_empty() {
-        println!(
-            "{}Umschalten geht nur beim Start — der Agent reicht das Modell an Sub-Agenten \
-             und Schwarm weiter. Neu starten mit: agentkit --model {} --continue{}",
-            pal.gray,
-            rest.join(" "),
-            pal.reset
-        );
+    let models = agentkit::configured_models();
+    let Some(name) = rest.first() else {
+        println!("{}Modell:{} {}", pal.bold, pal.reset, ctx.model.label());
+        if models.is_empty() {
+            println!(
+                "{}Keine Auswahl: config.json nennt unter \"models\" keine Modelle.{}",
+                pal.gray, pal.reset
+            );
+        }
+        for m in &models {
+            println!(
+                "  {}{:<16}{} {}:{}",
+                pal.cyan, m.name, pal.reset, m.provider, m.model
+            );
+        }
+        if !models.is_empty() {
+            println!("{}Wechseln: /model <name>{}", pal.gray, pal.reset);
+        }
+        return;
+    };
+    match agentkit::demo::switch_model(ctx.model, &models, name, ctx.reasoning_effort) {
+        Ok(label) => println!("{}Modell:{} {label}", pal.bold, pal.reset),
+        Err(e) => println!("{}{e}{}", pal.yellow, pal.reset),
     }
 }
 
@@ -5823,7 +5823,10 @@ const COMMANDS: &[(&str, &str)] = &[
         "Arbeitsbereich zeigen; save [NAME] speichert ihn (laden: --ws NAME), list zeigt alle",
     ),
     ("/init", "Projekt-Instruktionen (AGENTS.md) anlegen"),
-    ("/model", "das aktive Modell zeigen"),
+    (
+        "/model",
+        "das aktive Modell und die Auswahl aus config.json zeigen; /model <name> wechselt",
+    ),
     (
         "/permissions",
         "Freigabe-Regeln zeigen; reset setzt sie zurück, allow <programm> trägt eine dauerhafte Freigabe in config.json ein",
@@ -5947,6 +5950,7 @@ fn launch_tui(args: &Args) -> std::io::Result<()> {
             strategy: args.strategy,
             run_strategy: args.run_strategy,
             force_demo: args.demo,
+            provider: args.provider.clone(),
             workspace: args.workspace.clone(),
             skills,
             agents,
@@ -7215,7 +7219,8 @@ fn cli_help_text() -> String {
                                  mehrere Verzeichnisse mit `;`, das letzte gewinnt\n  \
            --session FILE        Verlauf laden/speichern — Resume über Prozessgrenzen\n  \
            --reasoning-effort STUFE  Denktiefe für OpenAI/Azure, z. B. low, medium, high (modellabhängig)\n  \
-           --model NAME          Modell überschreiben (statt OPENAI_MODEL o. Ä.)\n  \
+           --model NAME          Modell wählen: ein Name aus \"models\" in config.json\n  \
+                                 (Anbieter + Modell) oder ein roher Modellname\n  \
            --notify              Glocke/Desktop-Meldung bei langen Läufen\n  \
            -c, --continue        jüngste Sitzung dieses Projekts fortsetzen\n  \
            --resume              Sitzung aus der Liste auswählen\n  \
@@ -7851,6 +7856,26 @@ mod tests {
         assert!(!b.book(15), "nicht noch einmal");
         let ohne = TokenBudget::new(None);
         assert!(!ohne.book(1_000_000) && !ohne.exhausted());
+    }
+
+    /// `--model NAME`: ein Name aus `models` bestimmt Anbieter und Modell,
+    /// jeder andere bleibt der rohe Modellname für den gewählten Anbieter.
+    #[test]
+    fn model_name_aus_der_config_setzt_anbieter_und_modell() {
+        let models = vec![agentkit::ModelEntry {
+            name: "gross".into(),
+            provider: "anthropic".into(),
+            model: "claude-opus-5".into(),
+        }];
+        let mut a = Args::parse(&v(&["--provider", "openai", "--model", "gross", "x"]));
+        use_configured_model(&mut a, &models);
+        assert_eq!(a.provider, "anthropic");
+        assert_eq!(a.model.as_deref(), Some("claude-opus-5"));
+
+        let mut roh = Args::parse(&v(&["--provider", "openai", "--model", "gpt-5", "x"]));
+        use_configured_model(&mut roh, &models);
+        assert_eq!(roh.provider, "openai");
+        assert_eq!(roh.model.as_deref(), Some("gpt-5"));
     }
 
     #[test]

@@ -259,6 +259,10 @@ Setup-Skript legt sie an; von Hand geht es mit `agentkit config init`.
   },
   "openai": { "api_key": "", "model": "gpt-4o-mini" },
   "anthropic": { "api_key": "", "model": "" },   // model leer = claude-opus-5
+  "models": {                          // benannte Modelle für --model NAME und /model NAME
+    "schnell": { "provider": "openai", "model": "gpt-4o-mini" },
+    "gross": { "provider": "anthropic", "model": "claude-opus-5" }
+  },
   "env": {},                           // beliebige weitere Umgebungsvariablen
   "allow": []                          // Programme ohne Shell-Rückfrage, z. B. ["docker", "git"]
 }
@@ -267,6 +271,11 @@ Setup-Skript legt sie an; von Hand geht es mit `agentkit config init`.
 Nur die drei Azure-Werte müssen eingetragen werden. **Platzhalter in spitzen Klammern
 werden ignoriert** — eine unausgefüllte Datei führt zum netzfreien Demo-Modus, nicht zu
 einem 401 vom Endpunkt.
+
+`models` gibt Modellen einen Namen: `provider` (`azure`, `openai` oder `anthropic`) und
+`model` (bei Azure das Deployment); die Zugangsdaten kommen aus dem Abschnitt des
+Anbieters. `agentkit --model gross` startet mit diesem Eintrag, `/model gross` wechselt
+in der laufenden Sitzung (REPL und TUI) dorthin, `/model` allein zeigt die Auswahl.
 
 `allow` ist eine dauerhafte Freigabeliste für die `run_shell`-Rückfrage: Programme darin
 (geprüft wird das **erste Wort** des Befehls, bei Ketten wie `cd x && cargo build` das

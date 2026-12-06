@@ -370,13 +370,18 @@ sonst:
   stdout unverfälscht (Unix-Filter-Kontrakt). Der TUI-Renderer bleibt getrennt — er
   erzeugt ratatui-`Line`s und ließe sich nur über eine Abstraktion teilen, die zwei
   sehr verschiedene Ausgabemodelle über einen Kamm schert.
-- **Modellwahl `--model NAME` + `/model`** (kein Python-Pendant). Überschreibt das Modell,
-  ohne an der Umgebung zu drehen — abgebildet auf dieselbe Variable, aus der agentkit
-  ohnehin liest (`OPENAI_MODEL`/`AZURE_OPENAI_DEPLOYMENT`), also kein zweites Konzept.
-  `/model` zeigt nur an: das LLM steckt beim Bau auch in den Sub-Agenten (`task`) und im
-  Schwarm-Werkzeug, ein Wechsel zur Laufzeit träfe nur den Haupt-Agenten und ließe die
-  übrigen still auf dem alten Modell laufen. `/model <name>` nennt daher den
-  Neustart-Befehl statt eine Halbwahrheit herzustellen.
+- **Modellwahl `--model NAME` + `/model`** (kein Python-Pendant). `config.json` kann
+  unter `models` benannte Modelle führen (`"gross": {"provider": "anthropic", "model":
+  "claude-opus-5"}`); `--model gross` wählt Anbieter und Modell des Eintrags, jeder
+  andere Name bleibt der rohe Modellname. Abgebildet wird beides auf dieselbe Variable,
+  aus der agentkit ohnehin liest (`OPENAI_MODEL`/`AZURE_OPENAI_DEPLOYMENT`/
+  `ANTHROPIC_MODEL`), also kein zweites Konzept; die Zugangsdaten bleiben die des
+  Anbieter-Abschnitts. `/model NAME` wechselt im REPL und im TUI zur Laufzeit: das LLM
+  steckt beim Bau auch in den Sub-Agenten (`task`), im Schwarm-Werkzeug und in der
+  Kontext-Verdichtung, deshalb halten alle dieselbe Hülle (`SwitchLlm`, `src/llm.rs`),
+  und der Wechsel tauscht deren Ziel — sonst liefen die übrigen still auf dem alten
+  Modell weiter. Im Demo-Modus wird nicht umgeschaltet (der Demo-Agent hat nur die
+  Demo-Werkzeuge).
 - **Type-ahead im TUI** (`App::queue`/`start_task` in `src/tui.rs`, kein Python-Pendant).
   Während ein Auftrag läuft, blockiert die Eingabe nicht mehr: `Enter` merkt vor, und die
   vorgemerkten Aufträge laufen der Reihe nach, sobald der Agent zurück ist. Die

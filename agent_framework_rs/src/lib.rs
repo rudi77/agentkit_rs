@@ -86,7 +86,7 @@ pub use cli::{
 };
 
 // LLM
-pub use llm::{Chunk, Delta, Llm, Message, ToolCallDelta, Usage};
+pub use llm::{Chunk, Delta, Llm, Message, SwitchLlm, ToolCallDelta, Usage};
 
 // Memory
 pub use memory::{count_tokens_text, one_line, truncate, LongTermMemory, ShortTermMemory};
@@ -133,8 +133,8 @@ pub use app::{
 // Benutzer-Konfiguration (~/.agentkit/config.json)
 pub use config::{
     add_allow_entry, allow_aus_liste, allow_liste, config_dir, config_env_pairs, config_path,
-    config_status, init_user_config, load_user_config, ohne_rueckfrage, shell_programm,
-    shell_programme, CONFIG_TEMPLATE,
+    config_status, configured_models, init_user_config, load_user_config, models_from,
+    ohne_rueckfrage, shell_programm, shell_programme, ModelEntry, CONFIG_TEMPLATE,
 };
 
 // Events

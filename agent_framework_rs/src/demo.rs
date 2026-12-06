@@ -108,6 +108,95 @@ fn select(
     (Arc::new(DemoLlm), "demo (kein Netz)".to_string())
 }
 
+/// Baut das LLM eines AUSDRÜCKLICH benannten Anbieters (`azure`, `openai`,
+/// `anthropic`) aus der Umgebung — ohne Rückfall auf einen anderen. `Err`
+/// nennt, was dem Anbieter fehlt.
+#[cfg_attr(not(feature = "openai"), allow(unused_variables))]
+pub fn build_llm_provider(
+    provider: &str,
+    schema: Option<&Value>,
+    reasoning_effort: Option<&str>,
+) -> Result<(Arc<dyn Llm>, String), String> {
+    #[cfg(feature = "openai")]
+    {
+        let fmt = schema.map(crate::schema::openai_response_format);
+        match provider {
+            "azure" => {
+                let mut llm = crate::azure_from_env()?;
+                if let Some(fmt) = fmt {
+                    llm = llm.with_response_format(fmt);
+                }
+                let dep = std::env::var("AZURE_OPENAI_DEPLOYMENT").unwrap_or_else(|_| "?".into());
+                Ok((
+                    Arc::new(llm.with_cli_reasoning_effort(reasoning_effort)),
+                    format!("azure:{dep}"),
+                ))
+            }
+            "openai" => {
+                let mut llm = crate::openai_from_env()?;
+                if let Some(fmt) = fmt {
+                    llm = llm.with_response_format(fmt);
+                }
+                let model = std::env::var("OPENAI_MODEL").unwrap_or_else(|_| "gpt-4o-mini".into());
+                // Lokale OpenAI-kompatible Server im Label kenntlich machen.
+                let label = match std::env::var("OPENAI_BASE_URL") {
+                    Ok(base) if !base.trim().is_empty() => {
+                        format!("openai:{model} @ {}", base.trim())
+                    }
+                    _ => format!("openai:{model}"),
+                };
+                Ok((
+                    Arc::new(llm.with_cli_reasoning_effort(reasoning_effort)),
+                    label,
+                ))
+            }
+            "anthropic" => {
+                let mut llm = crate::anthropic_from_env()?;
+                if let Some(s) = schema {
+                    llm = llm.with_output_schema(s.clone());
+                }
+                Ok((Arc::new(llm), anthropic_label()))
+            }
+            _ => Err(format!(
+                "unbekannter Anbieter »{provider}« (azure | openai | anthropic)"
+            )),
+        }
+    }
+    #[cfg(not(feature = "openai"))]
+    {
+        Err("dieses Build enthält keine echten Anbieter (ohne Feature `openai` gebaut)".into())
+    }
+}
+
+/// `/model NAME` für REPL und TUI: schaltet `switch` auf den Eintrag `name`
+/// aus `models` und gibt das neue Label zurück. Schlägt es fehl, bleibt das
+/// bisherige Modell aktiv.
+pub fn switch_model(
+    switch: &crate::SwitchLlm,
+    models: &[crate::ModelEntry],
+    name: &str,
+    reasoning_effort: Option<&str>,
+) -> Result<String, String> {
+    // Der Demo-Agent hat nur die Demo-Werkzeuge — ein echtes Modell bekäme
+    // weder Sandbox noch Sub-Agenten.
+    if switch.label().starts_with("demo") {
+        return Err("im Demo-Modus nicht umschaltbar — neu starten mit --model NAME".into());
+    }
+    let Some(entry) = models.iter().find(|m| m.name == name) else {
+        let namen: Vec<&str> = models.iter().map(|m| m.name.as_str()).collect();
+        return Err(if namen.is_empty() {
+            format!("»{name}« unbekannt — config.json nennt unter \"models\" keine Modelle")
+        } else {
+            format!("»{name}« unbekannt — zur Auswahl: {}", namen.join(", "))
+        });
+    };
+    entry.apply_env();
+    let (llm, label) = build_llm_provider(&entry.provider, None, reasoning_effort)
+        .map_err(|e| format!("»{name}« ({}) ist nicht nutzbar: {e}", entry.provider))?;
+    switch.set(llm, label.clone());
+    Ok(label)
+}
+
 /// Anzeigename des Anthropic-Pfads (`anthropic:<modell>`) — für Titelzeile und
 /// Statusausgabe beider Frontends.
 #[cfg(feature = "openai")]

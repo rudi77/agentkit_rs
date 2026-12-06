@@ -2730,6 +2730,75 @@ fn config_template_activates_no_provider_until_filled_in() {
     }
 }
 
+/// `models` in der Config: benannte Einträge aus Anbieter + Modell. Halbe
+/// Einträge und Platzhalter fallen weg, statt später einen kaputten Aufruf
+/// zu bauen.
+#[test]
+fn config_models_liest_benannte_eintraege() {
+    let cfg = json!({
+        "models": {
+            "schnell": { "provider": "OpenAI", "model": " gpt-4o-mini " },
+            "gross": { "provider": "anthropic", "model": "claude-opus-5" },
+            "halb": { "provider": "azure" },
+            "vorlage": { "provider": "azure", "model": "<DEIN-DEPLOYMENT>" }
+        }
+    });
+    let models = agentkit::models_from(&cfg);
+    let kurz: Vec<(&str, &str, &str)> = models
+        .iter()
+        .map(|m| (m.name.as_str(), m.provider.as_str(), m.model.as_str()))
+        .collect();
+    assert_eq!(
+        kurz,
+        [
+            ("gross", "anthropic", "claude-opus-5"),
+            ("schnell", "openai", "gpt-4o-mini"),
+        ]
+    );
+    assert!(agentkit::models_from(&json!({})).is_empty());
+    // Die Vorlage selbst nennt keine Modelle.
+    let vorlage: Value = serde_json::from_str(agentkit::CONFIG_TEMPLATE).unwrap();
+    assert!(agentkit::models_from(&vorlage).is_empty());
+}
+
+/// Der Kern von `/model`: wer die Hülle hält — Agent, Sub-Agent, Schwarm —
+/// spricht nach dem Wechsel mit dem neuen Modell, ohne neu gebaut zu werden.
+#[test]
+fn switch_llm_wechselt_fuer_alle_halter() {
+    let alt = Arc::new(FakeLlm::new(vec![vec![Chunk::text("alt")]]));
+    let neu = Arc::new(FakeLlm::new(vec![vec![Chunk::text("neu")]]));
+    let switch = Arc::new(agentkit::SwitchLlm::new(alt.clone(), "fake:alt"));
+    let halter: Arc<dyn agentkit::Llm> = switch.clone();
+    let mut agent = Agent::builder(halter).strategy(Strategy::Plain).build();
+
+    assert_eq!(agent.run("eins"), "alt");
+    switch.set(neu.clone(), "fake:neu");
+    assert_eq!(switch.label(), "fake:neu");
+    assert_eq!(agent.run("zwei"), "neu");
+    assert_eq!((alt.calls(), neu.calls()), (1, 1));
+}
+
+/// `/model NAME` mit einem Namen, den die Config nicht kennt, lässt das
+/// aktive Modell stehen und nennt die Auswahl; im Demo-Modus wird gar nicht
+/// umgeschaltet (der Demo-Agent hat nur die Demo-Werkzeuge).
+#[test]
+fn switch_model_lehnt_unbekanntes_und_demo_ab() {
+    let models = vec![agentkit::ModelEntry {
+        name: "schnell".into(),
+        provider: "openai".into(),
+        model: "gpt-4o-mini".into(),
+    }];
+    let switch = agentkit::SwitchLlm::new(Arc::new(FakeLlm::new(vec![])), "fake:alt");
+    let e = agentkit::demo::switch_model(&switch, &models, "gibtsnicht", None).unwrap_err();
+    assert!(e.contains("gibtsnicht") && e.contains("schnell"), "{e}");
+    assert_eq!(switch.label(), "fake:alt");
+
+    let demo = agentkit::SwitchLlm::new(Arc::new(FakeLlm::new(vec![])), "demo (kein Netz)");
+    let e = agentkit::demo::switch_model(&demo, &models, "schnell", None).unwrap_err();
+    assert!(e.contains("Demo"), "{e}");
+    assert_eq!(demo.label(), "demo (kein Netz)");
+}
+
 /// Lokaler OpenAI-kompatibler Server via Config: `openai.base_url` wird auf
 /// `OPENAI_BASE_URL` abgebildet — ohne API-Key (leer bleibt ungesetzt), denn
 /// Ollama & Co. verlangen keinen.

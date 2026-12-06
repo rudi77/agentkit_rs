@@ -158,6 +158,59 @@ pub trait Llm: Send + Sync {
     fn stream(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<ChunkStream, String>;
 }
 
+/// Ein LLM, dessen Ziel sich zur Laufzeit austauschen lässt (`/model NAME`).
+///
+/// Der Agent reicht sein LLM beim Bau an Sub-Agenten, Schwarm und
+/// Kontext-Verdichtung weiter. Tauschte man nur `agent.llm`, liefen die still
+/// auf dem alten Modell weiter. Deshalb bekommen alle DIESELBE Hülle, und der
+/// Wechsel geschieht in ihr — er greift ab dem nächsten Modell-Aufruf überall.
+pub struct SwitchLlm {
+    ziel: std::sync::RwLock<(std::sync::Arc<dyn Llm>, String)>,
+}
+
+impl SwitchLlm {
+    /// `label` ist der Anzeigename (`openai:gpt-4o`), wie ihn die Frontends melden.
+    pub fn new(llm: std::sync::Arc<dyn Llm>, label: impl Into<String>) -> Self {
+        SwitchLlm {
+            ziel: std::sync::RwLock::new((llm, label.into())),
+        }
+    }
+
+    /// Ersetzt das Ziel; ein gerade laufender Aufruf endet noch auf dem alten.
+    pub fn set(&self, llm: std::sync::Arc<dyn Llm>, label: impl Into<String>) {
+        *self.ziel.write().unwrap_or_else(|e| e.into_inner()) = (llm, label.into());
+    }
+
+    /// Anzeigename des aktiven Modells.
+    pub fn label(&self) -> String {
+        self.ziel
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .1
+            .clone()
+    }
+
+    // Den `Arc` herausklonen statt die Sperre über den Aufruf zu halten: ein
+    // Wechsel müsste sonst auf das Ende eines minutenlangen Streams warten.
+    fn aktuell(&self) -> std::sync::Arc<dyn Llm> {
+        self.ziel
+            .read()
+            .unwrap_or_else(|e| e.into_inner())
+            .0
+            .clone()
+    }
+}
+
+impl Llm for SwitchLlm {
+    fn complete(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<Message, String> {
+        self.aktuell().complete(messages, tools)
+    }
+
+    fn stream(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<ChunkStream, String> {
+        self.aktuell().stream(messages, tools)
+    }
+}
+
 #[cfg(feature = "openai")]
 pub use openai::{azure_from_env, openai_from_env, OpenAiLlm};
 

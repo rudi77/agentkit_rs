@@ -85,6 +85,10 @@ pub struct TuiConfig {
     /// siehe [`crate::strategy`]); `strategy` bleibt das Preamble der Läufe.
     pub run_strategy: crate::RunStrategy,
     pub force_demo: bool,
+    /// `azure` | `openai` | `anthropic` legt den Anbieter fest (`--provider`,
+    /// oder ein per `--model NAME` gewählter Eintrag); alles andere wählt
+    /// automatisch.
+    pub provider: String,
     pub workspace: String,
     pub skills: Option<String>,
     pub agents: Option<String>,
@@ -149,6 +153,7 @@ impl Default for TuiConfig {
             strategy: Strategy::React,
             run_strategy: crate::RunStrategy::Direct(Strategy::React),
             force_demo: false,
+            provider: "auto".to_string(),
             workspace: ".".to_string(),
             skills: None,
             agents: None,
@@ -216,7 +221,7 @@ pub fn run(cfg: TuiConfig) -> std::io::Result<()> {
         let (cfg, approval_mode) = (cfg.clone(), approval_mode.clone());
         thread::spawn(move || {
             let hub = build_mcp_hub(&cfg);
-            let (mut agent, model_label, mcp_base, mut notes, coding) =
+            let (mut agent, model_label, mcp_base, mut notes, coding, model) =
                 build_agent(&cfg, approval_mode, req_tx, hub.clone());
             if let Some(pfad) = &cfg.session {
                 notes.push(load_session(&mut agent, pfad));
@@ -224,6 +229,7 @@ pub fn run(cfg: TuiConfig) -> std::io::Result<()> {
             let _ = start_tx.send(Startup {
                 agent,
                 model_label,
+                model: Some(model),
                 hub,
                 mcp_base,
                 notes,
@@ -339,8 +345,31 @@ fn build_agent(
     ToolRegistry,
     Vec<(String, Color)>,
     Option<crate::CodingTools>,
+    Arc<crate::SwitchLlm>,
 ) {
-    let (llm, label) = build_llm(cfg.force_demo);
+    let mut notes: Vec<(String, Color)> = Vec::new();
+    let benannt =
+        !cfg.force_demo && matches!(cfg.provider.as_str(), "azure" | "openai" | "anthropic");
+    let gebaut = benannt
+        .then(|| crate::demo::build_llm_provider(&cfg.provider, None, None))
+        .and_then(|r| {
+            r.map_err(|e| {
+                notes.push((
+                    format!(
+                        "Anbieter »{}« ist nicht eingerichtet ({e}) — weiter mit der \
+                         automatischen Auswahl.",
+                        cfg.provider
+                    ),
+                    Color::Yellow,
+                ))
+            })
+            .ok()
+        });
+    let (llm, label) = gebaut.unwrap_or_else(|| build_llm(cfg.force_demo));
+    // Die Hülle statt des LLM selbst weiterreichen: `/model` tauscht darin
+    // das Ziel, und Sub-Agenten, Schwarm und Verdichtung folgen mit.
+    let model = Arc::new(crate::SwitchLlm::new(llm, label.clone()));
+    let llm: Arc<dyn crate::Llm> = model.clone();
 
     if label.starts_with("demo") {
         let mut agent = Agent::builder(llm.clone())
@@ -349,8 +378,14 @@ fn build_agent(
             .max_steps(cfg.max_steps)
             .build();
         let mut mcp_base = hub.apply(&mut agent);
-        let notes = attach_ctx_notes(&mut agent, &mut mcp_base, cfg, llm, &label);
-        return (agent, label, mcp_base, notes, None);
+        notes.extend(attach_ctx_notes(
+            &mut agent,
+            &mut mcp_base,
+            cfg,
+            llm,
+            &label,
+        ));
+        return (agent, label, mcp_base, notes, None, model);
     }
 
     let approve: ApproveFn = {
@@ -398,7 +433,13 @@ fn build_agent(
         coding.clone(),
         cfg.turn_context.clone(),
     ));
-    let mut notes = attach_ctx_notes(&mut agent, &mut mcp_base, cfg, llm, &label);
+    notes.extend(attach_ctx_notes(
+        &mut agent,
+        &mut mcp_base,
+        cfg,
+        llm,
+        &label,
+    ));
     for dir in &cfg.add_dirs {
         if let Err(e) = coding.add_dir(dir) {
             notes.push((format!("--add-dir: {e} — übersprungen"), Color::Yellow));
@@ -408,7 +449,7 @@ fn build_agent(
     if let (Some(listener), Some(context)) = (&cfg.fact_listener, &agent.context) {
         context.set_fact_listener(listener.clone());
     }
-    (agent, label, mcp_base, notes, Some(coding))
+    (agent, label, mcp_base, notes, Some(coding), model)
 }
 
 #[cfg(feature = "ctxman")]
@@ -539,6 +580,8 @@ pub(crate) struct ShellRunning {
 pub(crate) struct Startup {
     agent: Agent,
     model_label: String,
+    /// Die LLM-Hülle des Agenten für `/model` (`None` nur in Tests).
+    model: Option<Arc<crate::SwitchLlm>>,
     hub: Arc<McpHub>,
     mcp_base: ToolRegistry,
     notes: Vec<(String, Color)>,
@@ -597,6 +640,7 @@ pub(crate) struct App {
     pub agent: Option<Agent>,
     pub starting: Option<Receiver<Startup>>,
     pub model_label: String,
+    model: Option<Arc<crate::SwitchLlm>>,
     pub usage: crate::llm::Usage,
     pub bus: EventBus,
     pub events: Receiver<AgentEvent>,
@@ -680,6 +724,7 @@ impl App {
         app.uebernimm_start(Startup {
             agent,
             model_label,
+            model: None,
             hub,
             mcp_base,
             notes: Vec::new(),
@@ -698,6 +743,7 @@ impl App {
             agent: None,
             starting: None,
             model_label: "…".to_string(),
+            model: None,
             usage: crate::llm::Usage::default(),
             bus,
             events,
@@ -788,6 +834,7 @@ impl App {
     fn uebernimm_start(&mut self, start: Startup) {
         self.agent = Some(start.agent);
         self.model_label = start.model_label;
+        self.model = start.model;
         self.hub = start.hub;
         self.mcp_base = start.mcp_base;
         self.coding = start.coding;
@@ -1885,6 +1932,7 @@ impl App {
                 }
             }
             "theme" => self.handle_theme(&rest),
+            "model" => self.handle_model(&rest),
             "tips" => {
                 self.show_tips = !self.show_tips;
                 let state = if self.show_tips { "an" } else { "aus" };
@@ -1959,6 +2007,44 @@ impl App {
                 &format!("{}  (Shift+Tab schaltet weiter)", self.mode().describe()),
                 self.theme.accent,
             ));
+        }
+    }
+
+    /// `/model` zeigt das aktive Modell und die Auswahl aus `config.json`;
+    /// `/model NAME` wechselt — auch während ein Lauf arbeitet, dann ab
+    /// dessen nächstem Modell-Aufruf.
+    fn handle_model(&mut self, rest: &[&str]) {
+        let models = crate::configured_models();
+        let Some(name) = rest.first() else {
+            let auswahl = if models.is_empty() {
+                "keine Auswahl (config.json nennt unter \"models\" keine Modelle)".to_string()
+            } else {
+                let namen: Vec<String> = models
+                    .iter()
+                    .map(|m| format!("{} ({}:{})", m.name, m.provider, m.model))
+                    .collect();
+                format!("{} — Wechsel per /model <name>", namen.join(" · "))
+            };
+            self.push(note_line(
+                &format!("Modell: {} — {auswahl}", self.model_label),
+                self.theme.accent,
+            ));
+            return;
+        };
+        let Some(model) = self.model.clone() else {
+            self.push(note_line("Der Agent startet noch.", self.theme.warning));
+            return;
+        };
+        match crate::demo::switch_model(&model, &models, name, None) {
+            Ok(label) => {
+                self.set_toast(format!("Modell: {label}"));
+                self.push(note_line(
+                    &format!("Modell gewechselt auf: {label}"),
+                    self.theme.accent,
+                ));
+                self.model_label = label;
+            }
+            Err(e) => self.push(note_line(&e, self.theme.warning)),
         }
     }
 
@@ -3637,6 +3723,7 @@ mod tests {
             .send(Startup {
                 agent,
                 model_label: "test".to_string(),
+                model: None,
                 hub: Arc::new(McpHub::empty()),
                 mcp_base: ToolRegistry::new(),
                 notes: vec![("Hinweis vom Start".to_string(), Color::Magenta)],
