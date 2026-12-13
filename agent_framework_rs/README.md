@@ -464,6 +464,11 @@ sonst:
   `VERIFY_NUDGE` als User-Nachricht und läuft weiter, statt zu beenden. Motiviert
   von den Agent-Benchmarks (`../agent_benchmarks`): dominantes Fehlermuster dort
   waren unverifizierte „Fertig"-Meldungen. Default aus; interaktiv (TUI) immer aus.
+  Die Buchführung dafür (offene Pflicht, grüner Lauf seit der letzten Änderung,
+  Schreibvorgänge, Zahl der Einwürfe, Signale aus Delegation und Hintergrund,
+  Auswertung der Shell-Ergebnisse) steht im eigenen Struct `Pruefpflicht`
+  (`src/agent/pruefpflicht.rs`) statt als lose Variablen im Loop; die Werkzeugnamen
+  sind dort feste Konstanten.
 - **Delegation als Default statt Selbst-Lesen** (kein Python-Pendant), auf zwei Ebenen:
   1. Der Coding-Prompt ist keine Konstante mehr, sondern `coding::coding_system(delegierend)`.
      Mit vorhandenem `task`-Tool ersetzt die delegierende Orientierungsregel die alte
