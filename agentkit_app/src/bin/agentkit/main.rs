@@ -8727,7 +8727,7 @@ done"#;
         pruefe_golden(
             "hilfe_kurz.txt",
             &ohne_version(&format!("{}\n", cli_help_kurz())),
-            include_str!("agentkit_golden/hilfe_kurz.txt"),
+            include_str!("golden/hilfe_kurz.txt"),
         );
     }
 
@@ -8736,7 +8736,7 @@ done"#;
         pruefe_golden(
             "hilfe_alle.txt",
             &ohne_version(&format!("{}\n", cli_help_text())),
-            include_str!("agentkit_golden/hilfe_alle.txt"),
+            include_str!("golden/hilfe_alle.txt"),
         );
     }
 
@@ -8745,7 +8745,7 @@ done"#;
         pruefe_golden(
             "viz_hilfe.txt",
             &format!("{VIZ_HELP}\n"),
-            include_str!("agentkit_golden/viz_hilfe.txt"),
+            include_str!("golden/viz_hilfe.txt"),
         );
     }
 
@@ -8756,22 +8756,22 @@ done"#;
             (
                 "completions_bash.txt",
                 COMPLETIONS_BASH,
-                include_str!("agentkit_golden/completions_bash.txt"),
+                include_str!("golden/completions_bash.txt"),
             ),
             (
                 "completions_zsh.txt",
                 COMPLETIONS_ZSH,
-                include_str!("agentkit_golden/completions_zsh.txt"),
+                include_str!("golden/completions_zsh.txt"),
             ),
             (
                 "completions_fish.txt",
                 COMPLETIONS_FISH,
-                include_str!("agentkit_golden/completions_fish.txt"),
+                include_str!("golden/completions_fish.txt"),
             ),
             (
                 "completions_powershell.txt",
                 COMPLETIONS_PWSH,
-                include_str!("agentkit_golden/completions_powershell.txt"),
+                include_str!("golden/completions_powershell.txt"),
             ),
         ] {
             pruefe_golden(fixture, ist, soll);

@@ -100,11 +100,11 @@ fn hilfe_exit_0_auf_stdout() {
     for (args, fixture) in [
         (
             &["--help"][..],
-            include_str!("../src/bin/agentkit_golden/hilfe_kurz.txt"),
+            include_str!("../src/bin/agentkit/golden/hilfe_kurz.txt"),
         ),
         (
             &["--help", "all"][..],
-            include_str!("../src/bin/agentkit_golden/hilfe_alle.txt"),
+            include_str!("../src/bin/agentkit/golden/hilfe_alle.txt"),
         ),
     ] {
         let o = agentkit(&dir, args);
@@ -123,7 +123,7 @@ fn completions_bash_exit_0_auf_stdout() {
     assert!(
         stdout(&o)
             == golden(include_str!(
-                "../src/bin/agentkit_golden/completions_bash.txt"
+                "../src/bin/agentkit/golden/completions_bash.txt"
             )),
         "stdout ≠ Fixture"
     );
