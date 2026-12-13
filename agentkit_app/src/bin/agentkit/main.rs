@@ -43,6 +43,7 @@ use agentkit_app::packages::Kind;
 mod args;
 mod completions;
 mod hilfe;
+mod start;
 
 use args::{meta_option_pos, nimm_option, Args};
 use completions::emit_completions;
@@ -207,9 +208,7 @@ fn main() -> std::io::Result<()> {
         return run_acp(&argv[1..], command.as_ref());
     }
 
-    let mut args = Args::parse_with(&argv, command.as_ref());
-    apply_reasoning_effort(&args);
-    use_configured_model(&mut args, &agentkit::configured_models());
+    let mut args = start::args_aus_argv(&argv, command.as_ref());
     // `-q` als Erstes: ab hier soll keine Zeile mehr auf stderr landen.
     if args.quiet {
         silence_stderr();
@@ -437,9 +436,7 @@ fn run_mcp_serve(rest: &[String], command: Option<&serde_json::Value>) -> std::i
         .filter(|a| *a != "--expose-tools")
         .cloned()
         .collect();
-    let mut args = Args::parse_with(&rest, command);
-    apply_reasoning_effort(&args);
-    use_configured_model(&mut args, &agentkit::configured_models());
+    let mut args = start::args_aus_argv(&rest, command);
     resolve_graph(&mut args, false);
     let args = Arc::new(args);
     apply_hooks_flag(&args);
@@ -561,9 +558,7 @@ fn run_acp(rest: &[String], command: Option<&serde_json::Value>) -> std::io::Res
         return Ok(());
     }
 
-    let mut args = Args::parse_with(&rest, command);
-    apply_reasoning_effort(&args);
-    use_configured_model(&mut args, &agentkit::configured_models());
+    let args = start::args_aus_argv(&rest, command);
     // Erst prüfen, dann bauen: ein Server ohne Wurzel oder Port soll nicht
     // erst MCP-Server starten.
     let netz = listen.map(|addr| {
@@ -2544,41 +2539,31 @@ fn frontend_tools(args: &Args) -> agentkit_app::FrontendTools {
     };
     #[cfg(feature = "graph")]
     if let Some(dir) = args.graph.as_deref() {
-        match agentkit_app::open_graph(
+        let setup = start::graph_oeffnen_oder_beenden(
             dir,
             &graph_run_id(args),
             args.graph_readonly,
             args.graph_owner_key.as_deref(),
-        ) {
-            Ok(setup) => {
-                // Einmal je Prozess: `--each` baut viele Agenten.
-                if !GRAPH_GEMELDET.swap(true, Ordering::SeqCst) {
-                    let stats = setup.store.stats();
-                    eprintln!(
-                        "» {} — {dir}, Revision {}{}",
-                        agentkit_app::graph_summary(&setup),
-                        stats.revision,
-                        if args.graph_readonly {
-                            " (nur lesend)"
-                        } else {
-                            ""
-                        }
-                    );
+        );
+        // Einmal je Prozess: `--each` baut viele Agenten.
+        if !GRAPH_GEMELDET.swap(true, Ordering::SeqCst) {
+            let stats = setup.store.stats();
+            eprintln!(
+                "» {} — {dir}, Revision {}{}",
+                agentkit_app::graph_summary(&setup),
+                stats.revision,
+                if args.graph_readonly {
+                    " (nur lesend)"
+                } else {
+                    ""
                 }
-                extras.graph = Some(setup);
-            }
-            Err(e) => {
-                eprintln!("[FEHLER] --graph: {e}");
-                std::process::exit(ExitCode::GeneralError.code());
-            }
+            );
         }
+        extras.graph = Some(setup);
     }
     #[cfg(not(feature = "graph"))]
     if args.graph.is_some() {
-        eprintln!(
-            "[WARN] --graph ignoriert — Binary ohne Feature `graph` gebaut \
-             (cargo build --features graph)."
-        );
+        start::warne_graph_ohne_feature();
     }
     extras
 }
@@ -5763,44 +5748,34 @@ fn work_frontend_tools(
         // Work-Argument-Scans erfordern, für ein Feld, das nur die Graph-
         // Fähigkeit betrifft (nicht den Work-Lauf selbst) — nicht mehr Aufwand
         // wert, solange kein Fall bekannt ist, der es braucht (YAGNI).
-        match agentkit_app::open_graph(
+        let setup = start::graph_oeffnen_oder_beenden(
             dir,
             &work_graph_run_id(work_argv, graph_scope),
             graph_readonly,
             graph_owner_key,
-        ) {
-            Ok(setup) => {
-                // Der Adapter bekommt den ECHTEN Zugriff (schreibfähig, außer
-                // bei `--graph-readonly`) — er ist der einzige Weg, der
-                // Provenance trägt. Die direkt registrierten Tools (unten)
-                // bekommen dieselbe Sicht, aber IMMER nur lesend.
-                let read_only_view = setup.access.view.clone();
-                graph_gateway = Some(Arc::new(agentkit_app::WorkGraphAdapter {
-                    store: setup.store.clone(),
-                    access: setup.access,
-                    user: setup.user.clone(),
-                }) as Arc<dyn agentkit_work::GraphGateway>);
-                extras.graph = Some(agentkit_app::GraphSetup {
-                    evidence: setup.evidence,
-                    user: setup.user,
-                    store: setup.store,
-                    access: agentkit_app::GraphAccess::read_only("agentkit-work", read_only_view),
-                });
-            }
-            Err(e) => {
-                eprintln!("[FEHLER] --graph: {e}");
-                std::process::exit(ExitCode::GeneralError.code());
-            }
-        }
+        );
+        // Der Adapter bekommt den ECHTEN Zugriff (schreibfähig, außer
+        // bei `--graph-readonly`) — er ist der einzige Weg, der
+        // Provenance trägt. Die direkt registrierten Tools (unten)
+        // bekommen dieselbe Sicht, aber IMMER nur lesend.
+        let read_only_view = setup.access.view.clone();
+        graph_gateway = Some(Arc::new(agentkit_app::WorkGraphAdapter {
+            store: setup.store.clone(),
+            access: setup.access,
+            user: setup.user.clone(),
+        }) as Arc<dyn agentkit_work::GraphGateway>);
+        extras.graph = Some(agentkit_app::GraphSetup {
+            evidence: setup.evidence,
+            user: setup.user,
+            store: setup.store,
+            access: agentkit_app::GraphAccess::read_only("agentkit-work", read_only_view),
+        });
     }
     #[cfg(not(feature = "graph"))]
     let graph_gateway: Option<Arc<dyn agentkit_work::GraphGateway>> = None;
     #[cfg(not(feature = "graph"))]
     if graph_dir.is_some() {
-        eprintln!(
-            "[WARN] --graph ignoriert — Binary ohne Feature `graph` gebaut \
-             (cargo build --features graph)."
-        );
+        start::warne_graph_ohne_feature();
     }
     // Mit Graph braucht `work_claim` das Belegbuch des Versuchs, sonst bleibt
     // jede Aussage unbelegt und nicht promotbar (`work_graph`-Moduldoku).
