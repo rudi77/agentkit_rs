@@ -1,4 +1,4 @@
-//! Kommandozeile und Profil → [`Args`]: Optionslisten, Normalisierung, Parser.
+//! Kommandozeile und Profil → [`Args`]: Optionstabelle, Normalisierung, Parser.
 
 use agentkit::{
     run_strategy_from_str, strategy_from_str, ExitCode, OutputFormat, RunStrategy, Strategy,
@@ -334,180 +334,176 @@ impl Args {
                 literal = true;
                 continue;
             }
-            let mut take = || {
-                it.next()
-                    .cloned()
-                    .ok_or_else(|| format!("Option {arg} braucht einen Wert."))
+            let Some(opt) = finde(arg) else {
+                if arg.starts_with("-j") && arg[2..].parse::<usize>().is_ok() {
+                    // `-j8` wie bei make/xargs, ohne Leerzeichen.
+                    a.jobs = parse_jobs(&arg[2..]);
+                } else if arg.starts_with('-') && arg.len() > 1 && arg.parse::<f64>().is_err() {
+                    // Abbruch statt Warnung: wer `--dry-rnu` tippt, bekäme sonst
+                    // einen Lauf OHNE den verlangten Schutz — und Exit 0. Ein
+                    // einzelnes `-` und negative Zahlen (`rechne -5 + 3`) bleiben
+                    // Auftragstext.
+                    return Err(unbekannte_option(arg));
+                } else {
+                    prompt.push(arg.clone());
+                }
+                continue;
             };
-            match arg.as_str() {
-                "-w" | "--workspace" => a.workspace = take()?,
-                "-s" | "--strategy" => a.set_strategy(&take()?),
-                "--skills" => {
+            let wert = match opt.wert {
+                Wert::Ohne => None,
+                Wert::Pflicht => Some(
+                    it.next()
+                        .cloned()
+                        .ok_or_else(|| format!("Option {arg} braucht einen Wert."))?,
+                ),
+                // Das nächste Token gehört nur dazu, wenn es kein weiteres Flag ist.
+                Wert::Optional => it.next_if(|s| !s.starts_with('-')).cloned(),
+            };
+            let hat_wert = wert.is_some();
+            // Bei `Wert::Pflicht` ist `wert` immer gesetzt; `v` erspart das
+            // Auspacken in jedem Arm.
+            let v = wert.unwrap_or_default();
+            match opt.id {
+                OptId::Workspace => a.workspace = v,
+                OptId::Strategy => a.set_strategy(&v),
+                OptId::Skills => {
                     // Mehrfach angebbar: Werte intern mit `;` verketten (Skills::new
                     // erschließt mehrere Wurzelverzeichnisse getrennt durch `;`).
                     // Verkettet wird aber nur mit VORHERIGEN `--skills`-Flags — ein
                     // Profilwert wird von der ersten Angabe ersetzt.
-                    let v = take()?;
                     a.skills = Some(match a.skills.take() {
                         Some(prev) if skills_von_flag => format!("{prev};{v}"),
                         _ => v,
                     });
                     skills_von_flag = true;
                 }
-                "--agents" => a.agents = Some(take()?),
-                "--agents-only" => a.agents_only = true,
-                "--sub-rules" => a.sub_rules = Some(take()?),
-                "--memory" => a.memory = Some(take()?),
-                "--provider" => a.provider = take()?,
-                "--max-steps" => a.max_steps = parse_zahl(arg, &take()?)?,
-                "--verify" => a.verify = true,
-                "--shell-timeout" => a.shell_timeout = parse_zahl(arg, &take()?)?,
-                "--plan" => a.set_strategy("plan"),
-                "--mode" => {
-                    let wert = take()?;
-                    match agentkit::SessionMode::parse(&wert) {
-                        Some(agentkit::SessionMode::Plan) => a.set_strategy("planning"),
-                        Some(agentkit::SessionMode::Auto) => a.yes = true,
-                        Some(agentkit::SessionMode::Ask) => a.yes = false,
-                        None => {
-                            return Err(format!(
-                                "--mode '{wert}' unbekannt (nachfragen | auto | plan)."
-                            ))
-                        }
-                    }
-                }
-                "--plain" => a.set_strategy("plain"),
-                "--react" => a.set_strategy("react"),
-                "--demo" => a.demo = true,
-                "--no-subagents" => a.no_subagents = true,
-                "--no-swarm" => a.no_swarm = true,
-                "--no-project-instructions" => a.project_instructions = false,
-                "-y" | "--yes" => a.yes = true,
-                "--steps" => a.steps = true,
-                "--no-color" => a.no_color = true,
-                "-p" | "--print" => a.print_mode = true,
-                "--tui" => a.tui = true,
-                "--repl" => a.repl = true, // REPL erzwingen (auch bei gepiptem stdin)
-                "--format" => {
-                    let v = take()?;
-                    if !format_gueltig(&v) {
+                OptId::Agents => a.agents = Some(v),
+                OptId::AgentsOnly => a.agents_only = true,
+                OptId::SubRules => a.sub_rules = Some(v),
+                OptId::Memory => a.memory = Some(v),
+                OptId::Provider => a.provider = v,
+                OptId::MaxSteps => a.max_steps = parse_zahl(arg, &v)?,
+                OptId::Verify => a.verify = true,
+                OptId::ShellTimeout => a.shell_timeout = parse_zahl(arg, &v)?,
+                OptId::Plan => a.set_strategy("plan"),
+                OptId::Mode => match agentkit::SessionMode::parse(&v) {
+                    Some(agentkit::SessionMode::Plan) => a.set_strategy("planning"),
+                    Some(agentkit::SessionMode::Auto) => a.yes = true,
+                    Some(agentkit::SessionMode::Ask) => a.yes = false,
+                    None => {
                         return Err(format!(
-                            "--format: unbekanntes Format »{v}« — gültig: text, json, stream-json."
+                            "--mode '{v}' unbekannt (nachfragen | auto | plan)."
+                        ))
+                    }
+                },
+                OptId::Plain => a.set_strategy("plain"),
+                OptId::React => a.set_strategy("react"),
+                OptId::Demo => a.demo = true,
+                OptId::NoSubagents => a.no_subagents = true,
+                OptId::NoSwarm => a.no_swarm = true,
+                OptId::NoProjectInstructions => a.project_instructions = false,
+                OptId::Yes => a.yes = true,
+                OptId::Steps => a.steps = true,
+                OptId::NoColor => a.no_color = true,
+                OptId::Print => a.print_mode = true,
+                OptId::Tui => a.tui = true,
+                OptId::Repl => a.repl = true, // REPL erzwingen (auch bei gepiptem stdin)
+                OptId::Format => {
+                    // `stream_json` gilt als Schreibweise von `stream-json`,
+                    // die Meldung nennt nur die eine.
+                    let norm = v.trim().to_lowercase().replace('_', "-");
+                    if !opt.werte.contains(&norm.as_str()) {
+                        return Err(format!(
+                            "--format: unbekanntes Format »{v}« — gültig: {}.",
+                            opt.werte.join(", ")
                         ));
                     }
                     a.set_format(&v)
                 }
-                "--dry-run" => a.dry_run = true,
-                "--max-context" => a.max_context = parse_zahl(arg, &take()?)?,
-                "--json-retries" => a.json_retries = parse_zahl(arg, &take()?)?,
-                "--mcp-config" => a.mcp_config = Some(take()?),
-                "--mcp" => {
-                    let name = take()?;
-                    if !name.is_empty() {
-                        a.mcp_enable.push(name);
+                OptId::DryRun => a.dry_run = true,
+                OptId::MaxContext => a.max_context = parse_zahl(arg, &v)?,
+                OptId::JsonRetries => a.json_retries = parse_zahl(arg, &v)?,
+                OptId::McpConfig => a.mcp_config = Some(v),
+                OptId::Mcp => {
+                    if !v.is_empty() {
+                        a.mcp_enable.push(v);
                     }
                 }
-                "--no-mcp" => a.no_mcp = true,
-                "--session" => a.session = Some(take()?),
-                "--model" => a.model = Some(take()?),
-                "--reasoning-effort" => {
-                    let effort = take()?;
-                    if effort.trim().is_empty() {
+                OptId::NoMcp => a.no_mcp = true,
+                OptId::Session => a.session = Some(v),
+                OptId::Model => a.model = Some(v),
+                OptId::ReasoningEffort => {
+                    if v.trim().is_empty() {
                         return Err("--reasoning-effort braucht eine Stufe".into());
                     }
-                    a.reasoning_effort = Some(effort.trim().to_owned());
+                    a.reasoning_effort = Some(v.trim().to_owned());
                 }
-                "--notify" => a.notify = true,
-                "--continue" | "-c" => a.continue_last = true,
-                // `--resume` nimmt optional einen Pfad: das nächste Token gehört
-                // nur dazu, wenn es kein weiteres Flag ist.
+                OptId::Notify => a.notify = true,
+                OptId::Continue => a.continue_last = true,
                 // `--resume <datei>` ist nichts anderes als `--session <datei>`;
                 // ohne Pfad die Auswahlliste.
-                "--resume" => match it.peek().filter(|s| !s.starts_with('-')) {
-                    Some(p) => {
-                        a.session = Some((*p).clone());
-                        it.next();
+                OptId::Resume => {
+                    if hat_wert {
+                        a.session = Some(v);
+                    } else {
+                        a.resume = true;
                     }
-                    None => a.resume = true,
-                },
-                "--ctx" => a.ctx = Some(take()?),
-                "--no-ctx" => a.no_ctx = true,
-                "--ctx-budget" => a.ctx_budget = parse_zahl(arg, &take()?)?,
-                "--ctx-policy" => a.ctx_policy = Some(take()?),
-                "--ctx-compaction-model" => a.ctx_compaction_model = Some(take()?),
-                "--graph" => a.graph = Some(take()?),
-                "--graph-readonly" => a.graph_readonly = true,
-                "--no-graph" => a.no_graph = true,
-                "--consolidate" => a.consolidate = true,
-                "--graph-scope" => a.graph_scope = Some(take()?),
-                "--protect-paths" => {
-                    a.protect_paths = take()?
+                }
+                OptId::Ctx => a.ctx = Some(v),
+                OptId::NoCtx => a.no_ctx = true,
+                OptId::CtxBudget => a.ctx_budget = parse_zahl(arg, &v)?,
+                OptId::CtxPolicy => a.ctx_policy = Some(v),
+                OptId::CtxCompactionModel => a.ctx_compaction_model = Some(v),
+                OptId::Graph => a.graph = Some(v),
+                OptId::GraphReadonly => a.graph_readonly = true,
+                OptId::NoGraph => a.no_graph = true,
+                OptId::Consolidate => a.consolidate = true,
+                OptId::GraphScope => a.graph_scope = Some(v),
+                OptId::ProtectPaths => {
+                    a.protect_paths = v
                         .split(',')
                         .map(str::trim)
                         .filter(|s| !s.is_empty())
                         .map(str::to_string)
                         .collect()
                 }
-                "--allow-read" => {
-                    let dir = take()?;
-                    if !dir.is_empty() {
-                        a.allow_read.push(dir);
+                OptId::AllowRead => {
+                    if !v.is_empty() {
+                        a.allow_read.push(v);
                     }
                 }
-                "--add-dir" => a.add_dirs.push(take()?),
-                "--ws" => a.ws_name = Some(take()?),
-                "--trace" => a.trace = Some(take()?),
-                "--usage-file" => a.usage_file = Some(take()?),
-                "--token-limit" => {
-                    a.token_limit = Some(parse_zahl(arg, &take()?)?).filter(|n| *n > 0)
-                }
-                "--hooks" => a.hooks = Some(take()?),
-                "--tools" => a.tools = Some(take()?),
-                "--check" => a.check = true,
-                "--schema" => a.schema = Some(take()?),
-                "--each" => a.each = true,
-                "-j" | "--jobs" => a.jobs = parse_zahl::<usize>(arg, &take()?)?.max(1),
-                "--patch" => a.patch = true,
-                "--cache" => a.cache = Some(take()?),
-                "--timeout" => {
-                    let v = take()?;
+                OptId::AddDir => a.add_dirs.push(v),
+                OptId::Ws => a.ws_name = Some(v),
+                OptId::Trace => a.trace = Some(v),
+                OptId::UsageFile => a.usage_file = Some(v),
+                OptId::TokenLimit => a.token_limit = Some(parse_zahl(arg, &v)?).filter(|n| *n > 0),
+                OptId::Hooks => a.hooks = Some(v),
+                OptId::Tools => a.tools = Some(v),
+                OptId::Check => a.check = true,
+                OptId::Schema => a.schema = Some(v),
+                OptId::Each => a.each = true,
+                OptId::Jobs => a.jobs = parse_zahl::<usize>(arg, &v)?.max(1),
+                OptId::Patch => a.patch = true,
+                OptId::Cache => a.cache = Some(v),
+                OptId::Timeout => {
                     a.timeout = Some(parse_duration(&v).ok_or_else(|| {
                         format!("--timeout: ungültige Dauer »{v}« (z. B. 90, 30s, 5m, 1h).")
                     })?);
                 }
-                "-f" | "--file" => {
-                    let f = take()?;
-                    if !f.is_empty() {
-                        a.files.push(f);
+                OptId::File => {
+                    if !v.is_empty() {
+                        a.files.push(v);
                     }
                 }
-                "-o" | "--output" => a.output = Some(take()?),
-                "-q" | "--quiet" => a.quiet = true,
-                // `-j8` wie bei make/xargs, ohne Leerzeichen.
-                other if other.starts_with("-j") && other[2..].parse::<usize>().is_ok() => {
-                    a.jobs = parse_jobs(&other[2..])
-                }
-                "--system" => a.system = Some(take()?),
-                "--system-file" => match std::fs::read_to_string(take()?) {
+                OptId::Output => a.output = Some(v),
+                OptId::Quiet => a.quiet = true,
+                OptId::System => a.system = Some(v),
+                OptId::SystemFile => match std::fs::read_to_string(&v) {
                     Ok(s) => a.system = Some(s),
                     Err(e) => eprintln!("[WARN] --system-file nicht lesbar: {e}"),
                 },
                 // Bereits vor der Schleife angewandt — hier nur den Wert konsumieren.
-                "--profile" => {
-                    take()?;
-                }
-                // Abbruch statt Warnung: wer `--dry-rnu` tippt, bekäme sonst
-                // einen Lauf OHNE den verlangten Schutz — und Exit 0. Ein
-                // einzelnes `-` und negative Zahlen (`rechne -5 + 3`) bleiben
-                // Auftragstext.
-                other
-                    if other.starts_with('-')
-                        && other.len() > 1
-                        && other.parse::<f64>().is_err() =>
-                {
-                    return Err(unbekannte_option(other));
-                }
-                other => prompt.push(other.to_string()),
+                OptId::Profile => {}
             }
         }
         a.prompt = prompt.join(" ");
@@ -559,97 +555,204 @@ impl Args {
 }
 
 /// Die Anbieter, die `--provider` (bzw. `AGENTKIT_PROVIDER`, Profil) kennt.
+/// Geprüft wird erst nach der Schleife, weil auch Umgebung und Profil den
+/// Wert setzen.
 const PROVIDER: &[&str] = &["auto", "azure", "openai", "anthropic", "demo"];
 
-/// Optionen, die einen Wert verlangen. Gebraucht, um `-h`/`-V`/`--upgrade`
-/// VOR dem Parsen zu erkennen, ohne den Wert einer anderen Option dafür zu
-/// halten (`--system "-h"`). Der Test `optionslisten_passen_zum_parser` hält
-/// beide Listen deckungsgleich mit [`Args::try_parse_with`].
-pub(super) const OPTIONEN_MIT_WERT: &[&str] = &[
-    "-w",
-    "--mode",
-    "--workspace",
-    "-s",
-    "--strategy",
-    "--skills",
-    "--agents",
-    "--sub-rules",
-    "--memory",
-    "--provider",
-    "--max-steps",
-    "--shell-timeout",
-    "--format",
-    "--max-context",
-    "--json-retries",
-    "--mcp-config",
-    "--mcp",
-    "--session",
-    "--model",
-    "--reasoning-effort",
-    "--ctx",
-    "--ctx-budget",
-    "--ctx-policy",
-    "--ctx-compaction-model",
-    "--graph",
-    "--graph-scope",
-    "--protect-paths",
-    "--allow-read",
-    "--add-dir",
-    "--ws",
-    "--trace",
-    "--usage-file",
-    "--token-limit",
-    "--hooks",
-    "--tools",
-    "--schema",
-    "-j",
-    "--jobs",
-    "--cache",
-    "--timeout",
-    "-f",
-    "--file",
-    "-o",
-    "--output",
-    "--system",
-    "--system-file",
-    "--profile",
+/// Ob einer Option ein Wert folgt.
+enum Wert {
+    Ohne,
+    Pflicht,
+    /// Nur, wenn das nächste Token nicht mit `-` beginnt (`--resume [DATEI]`).
+    Optional,
+}
+
+/// Ob eine Option in `agentkit --help all` stehen soll. Die Hilfe bleibt
+/// Text; das Abweichungs-Inventar in `main.rs` hält sie gegen diese Angabe.
+pub(super) enum Sicht {
+    Hilfe,
+    /// Angenommen, aber bewusst nicht beworben (siehe Doku an `cli_help_text`).
+    Versteckt,
+}
+
+/// Wofür eine Option steht — das Ziel des `match` in [`Args::try_parse_with`].
+/// Eine Variante ohne Zeile in [`OPTIONEN`] bricht den Bau (`deny(dead_code)`),
+/// eine Zeile ohne `match`-Arm auch (der `match` ist erschöpfend). So können
+/// Tabelle und Parser nicht auseinanderlaufen.
+#[deny(dead_code)]
+enum OptId {
+    Workspace,
+    Strategy,
+    Skills,
+    Agents,
+    AgentsOnly,
+    SubRules,
+    Memory,
+    Provider,
+    MaxSteps,
+    Verify,
+    ShellTimeout,
+    Plan,
+    Mode,
+    Plain,
+    React,
+    Demo,
+    NoSubagents,
+    NoSwarm,
+    NoProjectInstructions,
+    Yes,
+    Steps,
+    NoColor,
+    Print,
+    Tui,
+    Repl,
+    Format,
+    DryRun,
+    MaxContext,
+    JsonRetries,
+    McpConfig,
+    Mcp,
+    NoMcp,
+    Session,
+    Model,
+    ReasoningEffort,
+    Notify,
+    Continue,
+    Resume,
+    Ctx,
+    NoCtx,
+    CtxBudget,
+    CtxPolicy,
+    CtxCompactionModel,
+    Graph,
+    GraphReadonly,
+    NoGraph,
+    Consolidate,
+    GraphScope,
+    ProtectPaths,
+    AllowRead,
+    AddDir,
+    Ws,
+    Trace,
+    UsageFile,
+    TokenLimit,
+    Hooks,
+    Tools,
+    Check,
+    Schema,
+    Each,
+    Jobs,
+    Patch,
+    Cache,
+    Timeout,
+    File,
+    Output,
+    Quiet,
+    System,
+    SystemFile,
+    Profile,
+}
+
+/// Eine Option des Hauptparsers.
+pub(super) struct Opt {
+    id: OptId,
+    pub(super) namen: &'static [&'static str],
+    wert: Wert,
+    // Nur das Abweichungs-Inventar (ein Test) liest das Feld.
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(super) sicht: Sicht,
+    /// Die erlaubten Werte — nur dort gefüllt, wo der Parser gegen eine
+    /// Liste prüft. Leer heißt: nicht geprüft (z. B. `-s`, das unbekannte
+    /// Werte still als `react` nimmt).
+    werte: &'static [&'static str],
+}
+
+use Sicht::{Hilfe, Versteckt};
+use Wert::{Ohne, Optional, Pflicht};
+
+/// Jede Option des Hauptparsers genau einmal: ob es sie gibt, ob ihr ein Wert
+/// folgt und welche Werte erlaubt sind, entscheidet der Parser hier. Daraus
+/// schöpfen auch die Erkennung von `-h`/`-V`/`--upgrade` VOR dem Parsen
+/// ([`meta_option_pos`]) und der Vorschlag bei einem Tippfehler.
+#[rustfmt::skip]
+pub(super) const OPTIONEN: &[Opt] = &[
+    Opt { id: OptId::Workspace, namen: &["-w", "--workspace"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Strategy, namen: &["-s", "--strategy"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Skills, namen: &["--skills"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Agents, namen: &["--agents"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::AgentsOnly, namen: &["--agents-only"], wert: Ohne, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::SubRules, namen: &["--sub-rules"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Memory, namen: &["--memory"], wert: Pflicht, sicht: Versteckt, werte: &[] },
+    Opt { id: OptId::Provider, namen: &["--provider"], wert: Pflicht, sicht: Hilfe, werte: PROVIDER },
+    Opt { id: OptId::MaxSteps, namen: &["--max-steps"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Verify, namen: &["--verify"], wert: Ohne, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::ShellTimeout, namen: &["--shell-timeout"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Plan, namen: &["--plan"], wert: Ohne, sicht: Versteckt, werte: &[] },
+    // Die Werte prüft `agentkit::SessionMode::parse` (es kennt auch `ask`).
+    Opt { id: OptId::Mode, namen: &["--mode"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Plain, namen: &["--plain"], wert: Ohne, sicht: Versteckt, werte: &[] },
+    Opt { id: OptId::React, namen: &["--react"], wert: Ohne, sicht: Versteckt, werte: &[] },
+    Opt { id: OptId::Demo, namen: &["--demo"], wert: Ohne, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::NoSubagents, namen: &["--no-subagents"], wert: Ohne, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::NoSwarm, namen: &["--no-swarm"], wert: Ohne, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::NoProjectInstructions, namen: &["--no-project-instructions"], wert: Ohne, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Yes, namen: &["-y", "--yes"], wert: Ohne, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Steps, namen: &["--steps"], wert: Ohne, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::NoColor, namen: &["--no-color"], wert: Ohne, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Print, namen: &["-p", "--print"], wert: Ohne, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Tui, namen: &["--tui"], wert: Ohne, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Repl, namen: &["--repl"], wert: Ohne, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Format, namen: &["--format"], wert: Pflicht, sicht: Hilfe, werte: &["text", "json", "stream-json"] },
+    Opt { id: OptId::DryRun, namen: &["--dry-run"], wert: Ohne, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::MaxContext, namen: &["--max-context"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::JsonRetries, namen: &["--json-retries"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::McpConfig, namen: &["--mcp-config"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Mcp, namen: &["--mcp"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::NoMcp, namen: &["--no-mcp"], wert: Ohne, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Session, namen: &["--session"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Model, namen: &["--model"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::ReasoningEffort, namen: &["--reasoning-effort"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Notify, namen: &["--notify"], wert: Ohne, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Continue, namen: &["--continue", "-c"], wert: Ohne, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Resume, namen: &["--resume"], wert: Optional, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Ctx, namen: &["--ctx"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::NoCtx, namen: &["--no-ctx"], wert: Ohne, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::CtxBudget, namen: &["--ctx-budget"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::CtxPolicy, namen: &["--ctx-policy"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::CtxCompactionModel, namen: &["--ctx-compaction-model"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Graph, namen: &["--graph"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::GraphReadonly, namen: &["--graph-readonly"], wert: Ohne, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::NoGraph, namen: &["--no-graph"], wert: Ohne, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Consolidate, namen: &["--consolidate"], wert: Ohne, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::GraphScope, namen: &["--graph-scope"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::ProtectPaths, namen: &["--protect-paths"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::AllowRead, namen: &["--allow-read"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::AddDir, namen: &["--add-dir"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Ws, namen: &["--ws"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Trace, namen: &["--trace"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::UsageFile, namen: &["--usage-file"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::TokenLimit, namen: &["--token-limit"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Hooks, namen: &["--hooks"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Tools, namen: &["--tools"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Check, namen: &["--check"], wert: Ohne, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Schema, namen: &["--schema"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Each, namen: &["--each"], wert: Ohne, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Jobs, namen: &["-j", "--jobs"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Patch, namen: &["--patch"], wert: Ohne, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Cache, namen: &["--cache"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Timeout, namen: &["--timeout"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::File, namen: &["-f", "--file"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Output, namen: &["-o", "--output"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Quiet, namen: &["-q", "--quiet"], wert: Ohne, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::System, namen: &["--system"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::SystemFile, namen: &["--system-file"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Profile, namen: &["--profile"], wert: Pflicht, sicht: Hilfe, werte: &[] },
 ];
 
-/// Optionen ohne Wert (`--resume` nimmt optional einen Pfad).
-pub(super) const OPTIONEN_OHNE_WERT: &[&str] = &[
-    "--agents-only",
-    "--verify",
-    "--plan",
-    "--plain",
-    "--react",
-    "--demo",
-    "--no-subagents",
-    "--no-swarm",
-    "--no-project-instructions",
-    "-y",
-    "--yes",
-    "--steps",
-    "--no-color",
-    "-p",
-    "--print",
-    "--tui",
-    "--repl",
-    "--dry-run",
-    "--no-mcp",
-    "--notify",
-    "--continue",
-    "-c",
-    "--resume",
-    "--graph-readonly",
-    "--no-graph",
-    "--consolidate",
-    "--no-ctx",
-    "--check",
-    "--each",
-    "--patch",
-    "-q",
-    "--quiet",
-];
+/// Die Zeile zu einem Optionsnamen (`None`: keine Option des Hauptparsers).
+fn finde(name: &str) -> Option<&'static Opt> {
+    OPTIONEN.iter().find(|o| o.namen.contains(&name))
+}
 
 /// Prozess-Kommandos, die `main` vor dem Parsen abfängt.
 pub(super) const META_OPTIONEN: &[&str] = &["-h", "--help", "-V", "--version", "--upgrade"];
@@ -657,10 +760,12 @@ pub(super) const META_OPTIONEN: &[&str] = &["-h", "--help", "-V", "--version", "
 /// Die Meldung zu einer unbekannten Option — mit der nächstliegenden
 /// bekannten, wenn der Abstand nach einem Tippfehler aussieht.
 fn unbekannte_option(option: &str) -> String {
-    let meldung = agentkit_app::optionen::unbekannte_option(
-        option,
-        &[OPTIONEN_MIT_WERT, OPTIONEN_OHNE_WERT, META_OPTIONEN],
-    );
+    let bekannte: Vec<&[&str]> = OPTIONEN
+        .iter()
+        .map(|o| o.namen)
+        .chain([META_OPTIONEN])
+        .collect();
+    let meldung = agentkit_app::optionen::unbekannte_option(option, &bekannte);
     format!("{meldung} (Gehört der Text zum Auftrag, ein `--` davor setzen.)")
 }
 
@@ -674,7 +779,7 @@ pub(super) fn meta_option_pos(argv: &[String], flag: &str) -> Option<usize> {
         }
         // `--flag=wert` trägt seinen Wert im selben Token — nur die getrennte
         // Schreibweise verbraucht das nächste.
-        if OPTIONEN_MIT_WERT.contains(&argv[i].as_str()) {
+        if finde(&argv[i]).is_some_and(|o| matches!(o.wert, Pflicht)) {
             i += 1;
         }
         i += 1;
@@ -687,14 +792,6 @@ fn parse_zahl<T: std::str::FromStr>(option: &str, wert: &str) -> Result<T, Strin
     wert.trim()
         .parse()
         .map_err(|_| format!("{option}: »{wert}« ist keine gültige Zahl."))
-}
-
-/// Kennt `--format` diesen Wert?
-fn format_gueltig(s: &str) -> bool {
-    matches!(
-        s.trim().to_lowercase().as_str(),
-        "text" | "json" | "stream-json" | "stream_json"
-    )
 }
 
 /// `-j N` → mindestens 1.
@@ -1289,21 +1386,43 @@ mod tests {
         );
     }
 
-    /// Die Listen für Vorschlag und Meta-Erkennung dürfen dem Parser nicht
-    /// davonlaufen: jede gelistete Option ist bekannt, und genau die mit Wert
-    /// verlangen einen.
+    /// Die Tabelle darf dem Parser nicht davonlaufen: jeder Name ist bekannt
+    /// und steht nur einmal da, genau die mit Pflichtwert verlangen einen,
+    /// eine Option ohne Wert lässt das nächste Token als Auftrag stehen, und
+    /// `Wert::Optional` nimmt es. Zeile ohne `match`-Arm und Arm ohne Zeile
+    /// fängt schon der Compiler ab (siehe `OptId`).
     #[test]
     fn optionslisten_passen_zum_parser() {
-        for flag in OPTIONEN_MIT_WERT {
-            let e = parse_fehler(&[flag]);
-            assert!(e.contains("braucht einen Wert"), "{flag}: {e}");
+        let mut gesehen = std::collections::BTreeSet::new();
+        for opt in OPTIONEN {
+            for flag in opt.namen {
+                assert!(gesehen.insert(*flag), "{flag} steht zweimal in OPTIONEN");
+                assert!(!META_OPTIONEN.contains(flag), "{flag} ist auch Meta-Option");
+                // Nur für Optionen ohne Pflichtwert: `--ws x` läse sonst im
+                // echten Benutzerverzeichnis.
+                let danach = || Args::try_parse_with(&v(&[flag, "x"]), None).map(|a| a.prompt);
+                match opt.wert {
+                    Wert::Pflicht => {
+                        let e = parse_fehler(&[flag]);
+                        assert!(e.contains("braucht einen Wert"), "{flag}: {e}");
+                    }
+                    Wert::Ohne => assert_eq!(
+                        danach().as_deref(),
+                        Ok("x"),
+                        "{flag} sollte ohne Wert gültig sein"
+                    ),
+                    Wert::Optional => {
+                        assert!(Args::try_parse_with(&v(&[flag]), None).is_ok(), "{flag}");
+                        assert_eq!(danach().as_deref(), Ok(""), "{flag}");
+                    }
+                }
+            }
         }
-        for flag in OPTIONEN_OHNE_WERT {
-            assert!(
-                Args::try_parse_with(&v(&[flag]), None).is_ok(),
-                "{flag} sollte ohne Wert gültig sein"
-            );
-        }
+        let ids: std::collections::HashSet<_> = OPTIONEN
+            .iter()
+            .map(|o| std::mem::discriminant(&o.id))
+            .collect();
+        assert_eq!(ids.len(), OPTIONEN.len(), "eine OptId steht in zwei Zeilen");
     }
 
     /// Die Optionen eines Verbs verschwinden aus der Liste, bevor der
@@ -1551,9 +1670,9 @@ mod tests {
             .map(|t| t.split('=').next().unwrap())
             .chain(ANDERSWO_GEPRUEFT.iter().copied())
             .collect();
-        let ohne: Vec<&&str> = OPTIONEN_MIT_WERT
+        let ohne: Vec<&&str> = OPTIONEN
             .iter()
-            .chain(OPTIONEN_OHNE_WERT)
+            .flat_map(|o| o.namen)
             .filter(|o| !mit_fall.contains(**o))
             .collect();
         assert!(ohne.is_empty(), "ohne Vertragsfall: {ohne:?}");
