@@ -411,13 +411,6 @@ impl Skills {
     }
 }
 
-/// Bequemer Helfer: registriert die Skill-Tools in einer (neuen) ToolRegistry.
-pub fn skills_tools(registry: Option<ToolRegistry>, skills_dir: &str) -> ToolRegistry {
-    let mut registry = registry.unwrap_or_default();
-    Skills::new(skills_dir).register(&mut registry);
-    registry
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

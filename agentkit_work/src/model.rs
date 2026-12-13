@@ -512,7 +512,8 @@ pub struct WorkItem {
 }
 
 /// Der exklusive Anspruch eines Agenten auf ein Item, solange das Lease läuft.
-/// Läuft es ab, gilt der Agent als tot — `state::expired_leases` findet genau das.
+/// Ein abgelaufenes Lease zeigt `status`/`watch` als "seit Ns abgelaufen" an;
+/// freigegeben wird es erst von `recovery::recover_all` beim nächsten Start.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkLease {
     pub work_item_id: WorkItemId,

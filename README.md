@@ -94,7 +94,7 @@ cargo run  --manifest-path agentkit_swarm/Cargo.toml --example parallel_research
 
 # Wissensgraph (Bibliothek, offline)
 cargo test --manifest-path agentkit_graph/Cargo.toml
-cargo run  --manifest-path agentkit_graph/Cargo.toml --example graph_agent
+cargo run  --manifest-path agentkit_graph/Cargo.toml --example shared_swarm_graph
 
 # Arbeits-Runtime (Bibliothek, offline)
 cargo test --manifest-path agentkit_work/Cargo.toml

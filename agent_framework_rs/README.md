@@ -20,7 +20,6 @@ sonst:
 | **Coding-Tools** | `src/coding.rs` | `coding.py` — `CodingTools` mit Sandbox + Approval; `glob_files`/`grep` (read-only Suche), `READ_ONLY_TOOLS`-Teilmenge, `register(only)` |
 | **Skills** | `src/skills.rs` | `skills.py` — `Skills` + `list_skills`/`read_skill`, progressive disclosure, `body_after_frontmatter` |
 | **Planning** | `src/planning.rs` | `planning.py` — `Plan` + `update_plan` |
-| **Sub-Agents** | `src/subagents.rs` | `subagents.py` — `add_subagent` (Funktion, kein eigener Typ: ein Sub-Agent *ist* ein `Agent`) |
 | **Rollen / task-Tool** | `src/roles.rs` | `roles.py` — `AgentRole`, `builtin_roles` (explorer/reviewer/tester/general), `add_task_tool`, `load_roles_from_dir` (Claude-Code-Stil) |
 | **Events** | `src/events.rs` | `events.py` — `AgentEvent` + `EventBus` (mpsc-Kanäle) |
 | **Memory** | `src/memory.rs` | `memory.py` — `ShortTermMemory` + `LongTermMemory` |
@@ -38,6 +37,14 @@ sonst:
   kein Index, keine Embeddings: gelesen und gesucht wird mit `read_file` und `grep`. Das
   Layout ist ein OKF-Bundle, damit dieselben Werkzeuge wie für den Wissensgraphen darauf
   arbeiten. Siehe „Dokumente auswerten — `doc_ingest`".
+- **Kein `add_subagent` (`subagents.py`).** Das Original registriert einen Sub-Agenten
+  als Tool einer Registry; hier fehlt die Funktion, weil sie keinen Aufrufer hatte.
+  Sub-Agenten laufen über das `task`-Tool und Rollen (`src/roles.rs`); ein Sub-Agent
+  ist ein normaler `Agent` und wird über `Agent::run_as_subagent` ausgeführt.
+- **Keine Komfort-Helfer `coding_tools` und `skills_tools`.** Sie registrierten
+  `CodingTools` bzw. `Skills` in einer frischen `ToolRegistry`. Niemand rief sie auf:
+  die Executable baut über `build_coding_agent`, Bibliotheksnutzer nehmen
+  `CodingTools::register` und `Skills::register` direkt.
 - **MCP-Kommandos unter Windows über `PATHEXT`** (`src/mcp.rs`). `"command": "npx"`
   startet dort `npx.cmd`: ein Name ohne Endung wird wie in der Shell über `PATH` und
   `PATHEXT` gesucht (nur `.com`, `.exe`, `.bat`, `.cmd`; ein `PATH` im `env`-Block des
@@ -694,7 +701,6 @@ cargo test --no-default-features          # Tests ohne Netz/TLS-Abhängigkeiten
 cargo test --no-default-features --features ctxman   # inkl. ctxman-Integration
 cargo build                               # mit Feature `openai` (ureq + rustls)
 cargo run --example react_fake --no-default-features
-cargo run --example parallel_subagents --no-default-features
 cargo run --example coding_swarm --no-default-features
 ```
 
@@ -863,7 +869,7 @@ ein Editor einen eigenen Modus.
 #### Skills und Plugins installieren: `agentkit skills …`, `agentkit plugins …`
 
 Installierte Skills lädt jeder Lauf mit, ohne `--skills`. Das gilt für REPL, One-shot,
-`--tui`, das `tui`-Binary, `acp` und `mcp-serve`.
+`--tui`, `acp` und `mcp-serve`.
 
 ```bash
 agentkit skills install fehlersuche       # aus dem Release-Paket agentkit-skills.json
@@ -1187,7 +1193,7 @@ Benchmarks in [`../agent_benchmarks`](../agent_benchmarks/README.md) (SWE-bench 
 Terminal-Bench 2.0, Aider Polyglot) via `AGENTKIT_SWARM=1`. Eine Offline-Demo der
 kompletten Verdrahtung: `cargo run --example coding_swarm --no-default-features`. Das
 README diskutiert auch die Alternativen (deterministische Pipeline, fester Peer-Schwarm
-via `add_subagent`) und wann welche Form die richtige ist.
+in eigenem Code) und wann welche Form die richtige ist.
 
 ### Beispiel: GitHub Action — Review und Issue-Fix im Workflow
 
@@ -1339,7 +1345,7 @@ ist zeilengetrenntes JSON-RPC über eine `Mutex`-geschützte Session.
 
 ## TUI — interaktives Terminal-UI
 
-Ein vollwertiges Terminal-UI für den Agenten (Binary `tui`, Feature `tui`). Es ist
+Ein vollwertiges Terminal-UI für den Agenten (`agentkit --tui`, Feature `tui`). Es ist
 **nur ein weiterer Consumer** des bestehenden Event-Stroms: Der Agent läuft in einem
 Worker-Thread und ruft `run_on_bus`; das UI abonniert den `EventBus` und rendert
 Schritte, Tool-Calls und gestreamte Tokens live. `Esc` setzt den kooperativen
@@ -1356,15 +1362,14 @@ einen **In-TUI-Dialog**; mit **Shift-Tab** (oder `Ctrl-Tab`) schaltet man reihum
 *Nachfragen*, *Auto-Freigabe* und *Plan* um — wie der Permission-Mode in der Claude-Code-CLI
 (Modus PLAN: siehe „Bewusste Unterschiede zu Python").
 
-Die Binaries liegen in [`../agentkit_app`](../agentkit_app) (siehe oben), das UI selbst
+Die Executable liegt in [`../agentkit_app`](../agentkit_app) (siehe oben), das UI selbst
 in `src/tui.rs` dieses Crates:
 
 ```bash
-cargo run --manifest-path ../agentkit_app/Cargo.toml --bin tui --features tui                        # mit Azure/OpenAI (Default)
-cargo run --manifest-path ../agentkit_app/Cargo.toml --bin tui --no-default-features --features tui  # nur Demo-Modus (kein Netz)
-cargo run --manifest-path ../agentkit_app/Cargo.toml --bin tui --features tui -- --demo              # Demo-Modus erzwingen
-cargo run --manifest-path ../agentkit_app/Cargo.toml --bin tui --features tui -- --help              # Optionen & Tasten
-# oder über die Haupt-Executable:
+cargo run --manifest-path ../agentkit_app/Cargo.toml --features tui -- --tui                        # mit Azure/OpenAI (Default)
+cargo run --manifest-path ../agentkit_app/Cargo.toml --no-default-features --features tui -- --tui  # nur Demo-Modus (kein Netz)
+cargo run --manifest-path ../agentkit_app/Cargo.toml --features tui -- --tui --demo                 # Demo-Modus erzwingen
+# oder die installierte Executable:
 agentkit --tui -w . --skills ./skills
 ```
 

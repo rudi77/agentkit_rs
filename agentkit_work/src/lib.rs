@@ -51,7 +51,7 @@ pub use model::{
     ProjectStatus, RunId, RunStatus, VerificationPolicy, WorkArtifact, WorkAttempt, WorkBudget,
     WorkItem, WorkItemId, WorkItemKind, WorkItemStatus, WorkLease, WorkProject, WorkRun,
 };
-pub use recovery::{recover, recover_all, recover_pending_promotions, RecoveryReport};
+pub use recovery::{recover_all, recover_pending_promotions, RecoveryReport};
 pub use runner::{
     ensure_plan_item, ensure_reviewed_plan_item, run_to_completion, RunOutcome, RunnerConfig,
     WorkProgress,

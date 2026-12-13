@@ -90,8 +90,8 @@ Trade-offs:
    stdin/stdout und `--format json`. Richtig, wenn der Ablauf immer gleich ist —
    billiger, reproduzierbar, CI-freundlich. Aber: keine dynamische Iteration; ob
    nachgebessert werden muss, entscheidet Shell-Logik statt ein LLM.
-3. **Fester Peer-Schwarm in Rust** (`add_subagent`, siehe
-   [`../parallel_subagents.rs`](../parallel_subagents.rs)): jedes Teammitglied als
+3. **Fester Peer-Schwarm in Rust** (eigener Code mit `Agent::builder` und
+   `ToolRegistry::add`): jedes Teammitglied als
    eigenes Tool mit eigenem LLM/Toolset fest verdrahtet — maximale Kontrolle (z. B.
    billigeres Modell für den tester), dafür Code statt Daten.
 

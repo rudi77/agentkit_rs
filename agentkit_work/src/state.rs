@@ -1,5 +1,5 @@
 //! `WorkState` — die Projektion aller Ereignisse auf einen Zustand, plus die
-//! Abfragen darauf (Readiness, Blockaden, abgelaufene Leases).
+//! Abfragen darauf (Readiness, Blockaden).
 //!
 //! `apply` ist die **einzige** Mutationsfunktion. Sie prüft jeden
 //! Item-Statusübergang über [`WorkItemStatus::can_transition_to`] — ein
@@ -372,9 +372,8 @@ impl WorkState {
                 // Entfernt bewusst NICHT das Lease (siehe event.rs-Moduldoku)
                 // — solange das Item wartet, bleibt es der Weg, den
                 // zugehörigen Versuch wiederzufinden (CLI `approve`/`reject`,
-                // Recovery-Lückenschluss). `state::expired_leases` und
-                // `recovery::recover_matching` schließen es trotzdem
-                // strukturell von jedem Zeitablauf aus.
+                // Recovery-Lückenschluss). `recovery::recover_matching`
+                // schließt es trotzdem strukturell von jedem Zeitablauf aus.
                 let it = self.item_mut(item)?;
                 transition(it, WorkItemStatus::AwaitingVerification)?;
                 it.updated_at_ms = *at_ms;
@@ -693,31 +692,14 @@ impl WorkState {
         false
     }
 
-    /// Leases, deren Ablaufzeit erreicht oder überschritten ist — Grundlage der
-    /// Recovery beim Öffnen (§15).
-    ///
-    /// Schließt Leases von Items in `AwaitingVerification` STRUKTURELL aus,
-    /// unabhängig von `expires_at_ms` (Phase 5a): ein Item, das auf ein
-    /// `HumanApproval`-Gate wartet, kann legitim Tage offen bleiben —
-    /// `WorkItemSubmittedForVerification` entfernt sein Lease bewusst nicht
-    /// (siehe event.rs), ein reiner Zeitablauf darf dieses Warten aber nicht
-    /// zerstören. `recovery::recover_matching` wendet dieselbe Ausnahme an.
-    pub fn expired_leases(&self, now_ms: u64) -> Vec<&WorkLease> {
-        self.leases
-            .values()
-            .filter(|l| l.expires_at_ms <= now_ms)
-            .filter(|l| !self.is_awaiting_verification(&l.work_item_id))
-            .collect()
-    }
-
     /// Ob ein Agent `id` über `work_add_item` angelegt hat — dann stammt auch
     /// sein Prüfkommando vom Modell und braucht eine Freigabe.
     pub fn is_agent_added(&self, id: &str) -> bool {
         self.agent_added.contains(id)
     }
 
-    /// Ob `id` aktuell `AwaitingVerification` ist — reine Abfrage, geteilt von
-    /// [`WorkState::expired_leases`] und `recovery::recover_matching`.
+    /// Ob `id` aktuell `AwaitingVerification` ist — reine Abfrage für
+    /// `recovery::recover_matching`.
     pub fn is_awaiting_verification(&self, id: &str) -> bool {
         self.items
             .get(id)

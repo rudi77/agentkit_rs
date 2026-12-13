@@ -1,9 +1,9 @@
 //! Gemeinsame Options-Prüfung der Kommandozeilen dieses Crates.
 //!
-//! Drei Parser teilen sich das: der Hauptparser in `bin/agentkit.rs` (nur die
-//! Meldung samt Vorschlag), das `viz`-Verb und `bin/tui.rs` (zusätzlich die
-//! ganze Prüfung, weil beide ihre Optionen nur nachschlagen statt sie in einer
-//! Schleife zu verbrauchen). Ohne die Prüfung liefe ein Tippfehler wie
+//! Zwei Parser teilen sich das: der Hauptparser in `bin/agentkit.rs` (nur die
+//! Meldung samt Vorschlag) und das `viz`-Verb (zusätzlich die ganze Prüfung,
+//! weil es seine Optionen nur nachschlägt statt sie in einer Schleife zu
+//! verbrauchen). Ohne die Prüfung liefe ein Tippfehler wie
 //! `--no-swam` still als Lauf OHNE die verlangte Einstellung durch.
 
 /// Die Meldung zu einer unbekannten Option — mit der nächstliegenden

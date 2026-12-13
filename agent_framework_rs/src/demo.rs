@@ -1,5 +1,5 @@
 //! Demo-LLM, Demo-Tools und LLM-Auswahl — der netzfreie Fallback, den sowohl die
-//! Kommandozeile (`bin/agentkit`) als auch das TUI (`bin/tui`) nutzen.
+//! Kommandozeile (`bin/agentkit`) als auch das TUI (`agentkit --tui`) nutzen.
 //!
 //! Bewusst hier in der Library (statt in einem einzelnen Binary), damit beide
 //! Frontends denselben Code teilen: Ohne API-Key läuft ein winziges,

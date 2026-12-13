@@ -6,7 +6,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agentkit_work::{
-    decide, recover, recover_all, recover_pending_promotions, AttemptStatus, ClaimText, Decision,
+    decide, recover_all, recover_pending_promotions, AttemptStatus, ClaimText, Decision,
     FailureInfo, FailureKind, GraphGateway, ProjectStatus, RunStatus, WorkBudget, WorkEvent,
     WorkItem, WorkItemKind, WorkItemStatus, WorkProject, WorkProvenance, WorkRun, WorkStore,
 };
@@ -182,7 +182,7 @@ fn abgelaufenes_lease_gibt_item_frei_und_markiert_attempt_als_interrupted() {
         .unwrap();
     claim(&store, "W-1", "A-1", 1_000);
 
-    let report = recover(&store, 5_000).unwrap();
+    let report = recover_all(&store, 5_000).unwrap();
 
     assert_eq!(report.released_items, vec!["W-1".to_string()]);
     assert_eq!(report.interrupted_attempts, vec!["A-1".to_string()]);
@@ -211,8 +211,8 @@ fn zweiter_recover_aufruf_aendert_nichts_mehr() {
         .unwrap();
     claim(&store, "W-1", "A-1", 1_000);
 
-    recover(&store, 5_000).unwrap();
-    let zweiter_report = recover(&store, 5_000).unwrap();
+    recover_all(&store, 5_000).unwrap();
+    let zweiter_report = recover_all(&store, 5_000).unwrap();
 
     assert!(zweiter_report.released_items.is_empty());
     assert!(zweiter_report.interrupted_attempts.is_empty());
@@ -257,7 +257,7 @@ fn completed_item_wird_von_recovery_nie_angefasst() {
     // W-2 hat ein abgelaufenes Lease — nur das darf Recovery anfassen.
     claim(&store, "W-2", "A-2", 1_000);
 
-    let report = recover(&store, 5_000).unwrap();
+    let report = recover_all(&store, 5_000).unwrap();
 
     assert_eq!(report.released_items, vec!["W-2".to_string()]);
     let state = store.snapshot();
@@ -266,7 +266,7 @@ fn completed_item_wird_von_recovery_nie_angefasst() {
 }
 
 #[test]
-fn nicht_abgelaufenes_lease_bleibt_bei_recover_stehen_wird_aber_von_recover_all_freigegeben() {
+fn nicht_abgelaufenes_lease_wird_von_recover_all_freigegeben() {
     let store = WorkStore::in_memory();
     setup_project_and_run(&store);
     store
@@ -276,15 +276,7 @@ fn nicht_abgelaufenes_lease_bleibt_bei_recover_stehen_wird_aber_von_recover_all_
         .unwrap();
     claim(&store, "W-1", "A-1", 10_000);
 
-    // now_ms liegt vor der Ablauffrist -> recover() lässt das Lease stehen.
-    let report = recover(&store, 5_000).unwrap();
-    assert!(report.released_items.is_empty());
-    assert_eq!(
-        store.snapshot().items["W-1"].status,
-        WorkItemStatus::Running
-    );
-
-    // recover_all() gibt es trotzdem frei — MVP-Annahme "genau ein Worker".
+    // now_ms liegt vor der Ablauffrist; recover_all() gibt es trotzdem frei — MVP-Annahme "genau ein Worker".
     let report_all = recover_all(&store, 5_000).unwrap();
     assert_eq!(report_all.released_items, vec!["W-1".to_string()]);
     assert_eq!(

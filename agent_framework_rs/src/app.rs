@@ -1,4 +1,4 @@
-//! Gemeinsame Anwendungs-Bausteine für die Frontends (`bin/agentkit`, `bin/tui`).
+//! Gemeinsame Anwendungs-Bausteine für die Frontends (`bin/agentkit`, auch für `--tui`).
 //!
 //! Beide Frontends bauen denselben vollen Coding-Agenten und wollen dieselben
 //! Hilfen — `.env` laden, den Plan rendern, PLAN-Events auf den aktiven Bus schicken.

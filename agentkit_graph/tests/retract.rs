@@ -73,7 +73,7 @@ fn zurueckgezogenes_faellt_aus_dem_retrieval_und_bleibt_als_evidenz() {
     assert_eq!(ids, vec![richtig.as_str()]);
 
     // Evidenz bleibt lesbar — und wer ausdrücklich danach fragt, findet sie.
-    assert_eq!(retrieval::evidence(&index, &falsch).len(), 1);
+    assert_eq!(claim.source_ids.len(), 1);
     let mut ausdruecklich = GraphQuery::text("MCP Client");
     ausdruecklich.include_statuses = vec![ClaimStatus::Retracted];
     let nur_zurueckgezogen = retrieval::search(&index, &access.view, &ausdruecklich);

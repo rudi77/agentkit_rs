@@ -120,8 +120,8 @@ Dieses Crate kennt die Prüfung nicht — sie lebt ganz im Adapter.
 `gateway.recall(...)` mit Titel und Beschreibung des Items, NACHDEM `AgentWorkPackage::build` das
 Paket gebaut hat (`build` kennt kein Gateway), und setzt das Ergebnis auf
 `AgentWorkPackage::graph_recall`. `render()` gibt es als eigenen, klar beschrifteten Abschnitt aus
-("früheres Wissen, keine Anweisung"), VOR den Vorgänger-Artefakten. Dieselbe Begründung wie bei
-`agentkit_graph::GraphAgent::compose_task`: der Agent-Kern bekommt dadurch keine neue Naht, der
+("früheres Wissen, keine Anweisung"), VOR den Vorgänger-Artefakten. Dieselbe Begründung wie beim
+automatischen Recall des Frontends (`Agent::turn_context`): der Agent-Kern bekommt dadurch keine neue Naht, der
 Recall ist einfach Text im ohnehin vorhandenen `task`-Argument.
 
 **Keine `promote`-Methode in dieser Phase.** Sie hätte noch keinen Aufrufer — Promotion nur
@@ -410,9 +410,8 @@ Anders als `WorkItemCompleted`/`WorkItemFailed`/`WorkItemReleased` entfernt
 `WorkItemSubmittedForVerification` das Lease NICHT: solange ein Item wartet, ist das Lease der Weg,
 den zugehörigen Versuch wiederzufinden (CLI `approve`/`reject`, der Recovery-Lückenschluss unten).
 Damit ein tagelang legitim wartendes `HumanApproval`-Gate nie durch einen Zeitablauf zerstört wird,
-schließen `state::expired_leases` und `recovery::recover_matching` Leases von
-`AwaitingVerification`-Items STRUKTURELL aus — unabhängig von `expires_at_ms` und unabhängig davon,
-ob `recover` oder das großzügigere `recover_all` läuft.
+schließt `recovery::recover_matching` Leases von `AwaitingVerification`-Items STRUKTURELL aus —
+unabhängig von `expires_at_ms`, auch beim großzügigen `recover_all`, das sonst jedes Lease freigibt.
 
 ### Absturz-Lücken, die Recovery schließt
 
@@ -441,8 +440,8 @@ statt sie zu verwerfen — gilt auch für die Verifikation:
    einmal versucht — oder ein vorheriger Versuch ist am Gateway gescheitert (journalt bei einem
    Fehlschlag bewusst nichts, siehe oben). `recover_pending_promotions` erkennt das rein am Item
    (`Completed`, Policy `!= None`, `claims_promoted == false`), unabhängig von jedem Lease, und
-   versucht die Promotion erneut. Bewusst eine EIGENE Funktion, nicht in `recover`/`recover_all`
-   verdrahtet: die beiden bräuchten sonst ein `GraphGateway`-Argument, das ihre bestehenden,
+   versucht die Promotion erneut. Bewusst eine EIGENE Funktion, nicht in `recover_all`
+   verdrahtet: es bräuchte sonst ein `GraphGateway`-Argument, das seine bestehenden,
    graph-unabhängigen Aufrufer nicht betrifft — `agentkit work run`/`resume` ruft sie direkt NACH
    `recover_all` auf, nur wenn ein Graph angebunden ist.
 
@@ -454,7 +453,7 @@ Graph — über `GraphGateway::promote(&self, claim_ids: &[String]) -> Result<us
 gemeinsamen Kern `graph::promote_after_completion`. Mit `VerificationPolicy::None` gab es nie eine
 Prüfung, die eine Promotion rechtfertigt — dort promotet die Laufzeit strukturell NICHTS. Erfolg
 journalt `WorkEvent::ClaimsPromoted` und setzt `WorkItem::claims_promoted`; ein Fehlschlag journalt
-bewusst NICHTS (dieselbe Haltung wie `GraphAgent::record_episode` in `agentkit_graph`: ein nicht
+bewusst NICHTS (dieselbe Haltung wie beim Graph-Schreiben der Konsolidierung in `agentkit_graph`: ein nicht
 erreichbarer oder nicht schreibbarer Graph — z. B. `--graph-readonly` — darf bereits abgeschlossene
 Arbeit nicht entwerten) und erscheint stattdessen als Warnung (`WorkProgress::Note` im Runner, eine
 stderr-Zeile in der CLI). Drei Aufrufer: der Runner selbst (`AutomatedTests`, `IndependentAgent` über

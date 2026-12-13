@@ -1,8 +1,8 @@
 //! agentkit TUI — ein interaktives Terminal-UI im Look-and-Feel der Google
 //! Antigravity CLI (`agy`).
 //!
-//! Liegt als Library-Modul vor (Feature `tui`), damit sowohl das `tui`-Binary als
-//! auch die Haupt-Executable `agentkit` es starten können. Der Agent läuft in einem
+//! Liegt als Library-Modul vor (Feature `tui`), damit die Executable `agentkit`
+//! (`--tui`) es starten kann. Der Agent läuft in einem
 //! Worker-Thread und publiziert [`AgentEvent`]s auf einen [`EventBus`]; das UI ist
 //! genau ein weiterer Consumer dieses Stroms und rendert die Events live.
 //!
@@ -78,7 +78,7 @@ pub struct TuiCommand {
 /// Die Funktion hinter einem [`TuiCommand`].
 pub type TuiCommandFn = Arc<dyn Fn(&[&str]) -> String + Send + Sync>;
 
-/// Konfiguration fürs TUI (vom CLI bzw. `tui`-Binary befüllt).
+/// Konfiguration fürs TUI (vom CLI befüllt).
 pub struct TuiConfig {
     pub strategy: Strategy,
     /// Wie ein Auftrag ausgeführt wird (`-s plan_execute` → Phasen-Treiber,
