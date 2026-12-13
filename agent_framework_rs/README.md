@@ -69,6 +69,12 @@ sonst:
   Verlauf weiter, statt mit „(keine Antwort)" zu enden — das Budget ist eine selbst
   gesetzte Grenze, nicht das Fenster des Modells. Im Strom steht dann das Ereignis
   `render_over_budget`.
+- **Historie über eine Fassade (`src/agent/verlauf.rs`).** Das Original führt eine
+  einzige Historie. Hier gibt es mit Feature `ctxman` zwei Senken — `memory` als Spiegel
+  und den verwalteten Kontext —, und jedes Schreiben, das Rendern der Provider-Messages
+  sowie Reset, Rewind, Übernahme, Verdichten und Speichern laufen über die borgende Sicht
+  `Verlauf`, die beide zugleich bedient. Die `#[cfg(feature = "ctxman")]`-Weichen stehen
+  damit dort statt im Loop; `Agent::memory` und `Agent::context` bleiben öffentlich.
 - **Zwei Nähte zum Mitlesen und Abschließen.** `McpHub::on_tool_result` meldet jedes
   erfolgreiche MCP-Tool-Ergebnis an einen Zuhörer — MCP-Tools kommen nach den
   Frontend-Tools in die Registry und werden bei jedem Umschalten neu eingeklinkt, an
