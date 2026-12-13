@@ -113,7 +113,11 @@ sonst:
   mitten im Stream: der schon gestreamte Text bleibt im Verlauf, ein Tool-Aufruf mit
   abgeschnittenen Argumenten fällt weg, ein vollständiger, aber nicht mehr ausgeführter
   bekommt `(abgebrochen — kein Ergebnis geliefert)` — sonst lehnte der Provider jede
-  Folgeanfrage der Sitzung mit HTTP 400 ab.
+  Folgeanfrage der Sitzung mit HTTP 400 ab. Den Abbruch melden vier Stellen im Loop
+  (vor einem Schritt, mitten im Stream, beim Warten auf Hintergrund-Sub-Agenten, vor
+  einem Tool-Aufruf); das `cancelled`-Ereignis und den Sentinel `(abgebrochen)` baut
+  dabei nur `Agent::abbrechen`. Die drei Sentinels stehen als Konstanten in
+  `src/agent.rs`; ihre Werte sind Vertrag mit Frontends, agentkit-swarm und agentkit-work.
 - **Kindprozesse von Tools und Hooks erben kein stdin; Windows bevorzugt `pwsh`.**
   `run_with_timeout` setzt stdin auf null — im ACP-/MCP-Server-Modus wäre es sonst die
   Protokoll-Pipe (PowerShell wartet dort nach `-Command` auf ein EOF, das nie kommt).
@@ -460,6 +464,11 @@ sonst:
   `VERIFY_NUDGE` als User-Nachricht und läuft weiter, statt zu beenden. Motiviert
   von den Agent-Benchmarks (`../agent_benchmarks`): dominantes Fehlermuster dort
   waren unverifizierte „Fertig"-Meldungen. Default aus; interaktiv (TUI) immer aus.
+  Die Buchführung dafür (offene Pflicht, grüner Lauf seit der letzten Änderung,
+  Schreibvorgänge, Zahl der Einwürfe, Signale aus Delegation und Hintergrund,
+  Auswertung der Shell-Ergebnisse) steht im eigenen Struct `Pruefpflicht`
+  (`src/agent/pruefpflicht.rs`) statt als lose Variablen im Loop; die Werkzeugnamen
+  sind dort feste Konstanten.
 - **Delegation als Default statt Selbst-Lesen** (kein Python-Pendant), auf zwei Ebenen:
   1. Der Coding-Prompt ist keine Konstante mehr, sondern `coding::coding_system(delegierend)`.
      Mit vorhandenem `task`-Tool ersetzt die delegierende Orientierungsregel die alte

@@ -16,6 +16,7 @@
 //! ReAct vs. Plan-and-Execute steuert nur der System-Prompt — `strategy`.
 //! Harness: max_steps, Retries, Fehlertoleranz, Compaction, kooperatives Abbrechen.
 
+mod pruefpflicht;
 mod verlauf;
 
 use crate::background::{render_finished, Background, Finished};
@@ -30,6 +31,7 @@ use crate::planning::Plan;
 use crate::skills::Skills;
 use crate::tools::ToolRegistry;
 use crate::LongTermMemory;
+use pruefpflicht::Pruefpflicht;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -171,6 +173,15 @@ pub const WIEDERHOLUNG_NUDGE: &str = "Halt: Du hast denselben Tool-Aufruf jetzt 
 mehrfach mit identischen Argumenten gemacht und jedes Mal dasselbe Ergebnis bekommen. \
 Eine weitere Wiederholung bringt nichts Neues. Überlege, was dir das Ergebnis sagt, \
 und wechsle den Ansatz.";
+
+/// Rückgabe eines abgebrochenen Laufs (Stop-Knopf). Die drei Sentinels sind
+/// Vertrag: Frontends, agentkit-swarm und agentkit-work klassifizieren einen
+/// Lauf an genau diesen Strings — der Wert ändert sich nie beiläufig.
+pub(crate) const ABGEBROCHEN: &str = "(abgebrochen)";
+/// Rückgabe eines Laufs, den ein Modell- oder Netzfehler beendet hat.
+pub(crate) const KEINE_ANTWORT: &str = "(keine Antwort)";
+/// Rückgabe eines Laufs, der sein Schrittbudget ohne finale Antwort aufgebraucht hat.
+pub(crate) const MAX_STEPS_ERREICHT: &str = "(max_steps erreicht)";
 
 /// Strategie = nur ein anderes System-Prompt-Preamble.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -698,6 +709,27 @@ impl Agent {
         !fertig.is_empty()
     }
 
+    /// Beendet den Lauf wegen des Stop-Knopfs: schließt die `offen`en
+    /// Tool-Aufrufe mit einem Platzhalter ab, meldet CANCELLED mit `wo` und
+    /// liefert [`ABGEBROCHEN`].
+    ///
+    /// Die eine Stelle, die das Abbruch-Ereignis baut. OB abgebrochen ist,
+    /// entscheidet der Aufrufer — die Wartestelle etwa reagiert auf das Ende
+    /// des Wartens, nicht auf die Flagge. Erst die Platzhalter, dann das
+    /// Ereignis: wer beim CANCELLED den Verlauf ansieht, findet ihn schon
+    /// geschlossen.
+    fn abbrechen<F>(&mut self, wo: String, offen: &[Value], on_event: &mut F) -> String
+    where
+        F: FnMut(AgentEvent),
+    {
+        self.verlauf().aufrufe_abschliessen(offen);
+        on_event(AgentEvent::new(
+            CANCELLED,
+            EventData::Cancelled { where_: wo },
+        ));
+        ABGEBROCHEN.to_string()
+    }
+
     fn build_system(system: Option<&str>, strategy: Strategy) -> Option<String> {
         let parts: Vec<&str> = [strategy.preamble(), system.unwrap_or("")]
             .into_iter()
@@ -761,25 +793,10 @@ impl Agent {
         // nur INNERHALB dieses Laufs ausgeführt werden (nie zwischen Läufen).
         self.run.set(bus, cancel.cloned());
         self.run.reset_background();
-        // Ein Rest aus dem vorigen Lauf (Abbruch zwischen Delegation und Abfrage)
-        // gehört nicht zu diesem Auftrag.
-        self.run.take_writer_delegated();
-        self.run.take_sub_geprueft();
-        self.run.set_geprueft(false);
+        let mut pruefpflicht = Pruefpflicht::neu(self.verify_before_final, self.run.clone());
 
         self.verlauf().add_user(task);
         let ctx_active = self.context_managed();
-
-        // Selbstverifikation (verify_before_final): Dateiänderungen seit dem letzten
-        // ausgeführten Check? Der Nudge wird höchstens einmal pro Lauf injiziert.
-        let mut unverified_changes = false;
-        let mut verify_nudges = 0u32;
-        // War der letzte Shell-Lauf seit der letzten Änderung grün (und nicht
-        // stumm)? Bremst die WIEDERHOLUNG des Einwurfs, siehe dort.
-        let mut gruen_seit_aenderung = false;
-        // Hat in diesem Lauf ÜBERHAUPT jemand geschrieben? Siehe [`KEINE_AENDERUNG_NUDGE`].
-        let mut writes_total = 0usize;
-        let mut keine_aenderung_nudges = 0u32;
 
         // Delegations-Einwurf: nur sinnvoll, wenn es auch ein `task`-Tool gibt.
         // Kein eigener Schalter — die Registry weiß es bereits, und ein Sub-Agent
@@ -810,19 +827,13 @@ impl Agent {
 
         for step in 1..=self.max_steps {
             if stopped(cancel) {
-                on_event(AgentEvent::new(
-                    CANCELLED,
-                    EventData::Cancelled {
-                        where_: format!("vor Schritt {step}"),
-                    },
-                ));
-                return "(abgebrochen)".to_string();
+                return self.abbrechen(format!("vor Schritt {step}"), &[], &mut on_event);
             }
 
             // Inzwischen fertige Hintergrund-Sub-Agenten einspielen — an der
             // Schrittgrenze, also nach den `tool`-Nachrichten des letzten Zugs.
             if self.hintergrund_melden(self.run.take_background(), &mut on_event) {
-                unverified_changes = true;
+                pruefpflicht.fremd_geaendert();
             }
 
             // Harness: Kontext klein halten. Mit ManagedContext übernimmt ctxman das
@@ -886,7 +897,7 @@ impl Agent {
                             error: format!("ctxman-Render fehlgeschlagen: {e}"),
                         },
                     ));
-                    return "(keine Antwort)".to_string();
+                    return KEINE_ANTWORT.to_string();
                 }
             };
 
@@ -957,7 +968,7 @@ impl Agent {
                                 error: e,
                             },
                         ));
-                        return "(keine Antwort)".to_string();
+                        return KEINE_ANTWORT.to_string();
                     }
                 }
             };
@@ -981,14 +992,7 @@ impl Agent {
                 .add_assistant(content.as_deref(), &tool_calls);
 
             if abgebrochen {
-                self.verlauf().aufrufe_abschliessen(&tool_calls);
-                on_event(AgentEvent::new(
-                    CANCELLED,
-                    EventData::Cancelled {
-                        where_: "mitten im Stream".to_string(),
-                    },
-                ));
-                return "(abgebrochen)".to_string();
+                return self.abbrechen("mitten im Stream".to_string(), &tool_calls, &mut on_event);
             }
 
             // 2) Keine Tools mehr -> fertig. Ausnahme: verify_before_final verlangt
@@ -1009,16 +1013,14 @@ impl Agent {
                 }
                 if self.run.background_open() {
                     let Some(fertig) = self.run.wait_background(cancel) else {
-                        on_event(AgentEvent::new(
-                            CANCELLED,
-                            EventData::Cancelled {
-                                where_: "beim Warten auf Hintergrund-Sub-Agenten".to_string(),
-                            },
-                        ));
-                        return "(abgebrochen)".to_string();
+                        return self.abbrechen(
+                            "beim Warten auf Hintergrund-Sub-Agenten".to_string(),
+                            &[],
+                            &mut on_event,
+                        );
                     };
                     self.hintergrund_melden(fertig, &mut on_event);
-                    unverified_changes = true;
+                    pruefpflicht.fremd_geaendert();
                     continue;
                 }
                 if truncated && !abgeschnitten_nudged && step < self.max_steps {
@@ -1026,35 +1028,11 @@ impl Agent {
                     self.verlauf().add_user(ABGESCHNITTEN_NUDGE);
                     continue;
                 }
-                // Wiederholt wird der Einwurf nur, solange seit der letzten
-                // Änderung kein grüner Lauf da ist — dafür gibt es die weiteren
-                // Anläufe ([`MAX_VERIFY_NUDGES`]). Liegt einer vor, hat der Agent
-                // getan, was der Einwurf verlangt; ihn erneut zurückzuschicken
-                // hieße, einen Nachweis zu fordern, den diese Buchführung nicht
-                // erkennen kann (ein eigenes Prüfskript steht auf keiner
-                // Testrunner-Liste). Gemessen 2026-11-21: 16 von 64 Läufen
-                // bekamen alle drei Einwürfe und machten die Arbeit viermal.
-                if self.verify_before_final
-                    && unverified_changes
-                    && verify_nudges < MAX_VERIFY_NUDGES
-                    && (verify_nudges == 0 || !gruen_seit_aenderung)
-                    && step < self.max_steps
-                {
-                    verify_nudges += 1;
-                    self.verlauf().add_user(VERIFY_NUDGE);
-                    continue;
-                }
-                // Abschluss OHNE eine einzige Datei-Änderung. Der Einwurf kommt
-                // genau einmal und fragt nur nach — er behauptet nicht, dass die
-                // Aufgabe eine Änderung verlangt (Fragen und Analysen sind
-                // legitime Aufträge). Siehe [`KEINE_AENDERUNG_NUDGE`].
-                if self.verify_before_final
-                    && writes_total == 0
-                    && keine_aenderung_nudges == 0
-                    && step < self.max_steps
-                {
-                    keine_aenderung_nudges += 1;
-                    self.verlauf().add_user(KEINE_AENDERUNG_NUDGE);
+                // Prüfpflicht (verify_before_final): nach Änderungen erst ein
+                // Check, ohne jede Änderung erst eine Nachfrage — siehe
+                // [`pruefpflicht`].
+                if let Some(einwurf) = pruefpflicht.einwurf(step < self.max_steps) {
+                    self.verlauf().add_user(einwurf);
                     continue;
                 }
                 let text = content.unwrap_or_default();
@@ -1062,14 +1040,7 @@ impl Agent {
                 return text;
             }
             if stopped(cancel) {
-                self.verlauf().aufrufe_abschliessen(&tool_calls);
-                on_event(AgentEvent::new(
-                    CANCELLED,
-                    EventData::Cancelled {
-                        where_: "vor Tool-Aufruf".to_string(),
-                    },
-                ));
-                return "(abgebrochen)".to_string();
+                return self.abbrechen("vor Tool-Aufruf".to_string(), &tool_calls, &mut on_event);
             }
 
             // 3) Tools ausführen — mehrere Tool-Calls (optional) nebenläufig,
@@ -1112,56 +1083,22 @@ impl Agent {
                 parsed.push((id, name, args));
             }
 
-            // Buchführung für verify_before_final: Änderung setzt die Pflicht.
-            // EINGELÖST wird sie erst weiter unten, wenn das Ergebnis des
-            // Shell-Laufs vorliegt — hier ist nur der Aufruf bekannt, nicht
-            // sein Ausgang, und ein fehlgeschlagener Check verifiziert nichts.
             // Nicht ausgeführte Aufrufe (kaputte Argumente) zählen nicht.
-            let mut schrieb_selbst = false;
-            for ((_, name, _), fehler) in parsed.iter().zip(&arg_fehler) {
-                if fehler.is_some() {
-                    continue;
-                }
-                match name.as_str() {
-                    "write_file" | "edit_file" => {
-                        unverified_changes = true;
-                        gruen_seit_aenderung = false;
-                        schrieb_selbst = true;
-                        self.run.set_geprueft(false);
-                        writes_total += 1;
-                    }
-                    // Nur `read_file` zählt: grep/glob liefern Treffer-Listen,
-                    // `read_file` schaufelt ganze Dateien in den Kontext — das
-                    // war der beobachtete Auslöser.
-                    "read_file" => dateien_gelesen += 1,
-                    _ => {}
-                }
-            }
+            let ausgefuehrt = || {
+                parsed
+                    .iter()
+                    .zip(&arg_fehler)
+                    .filter(|(_, fehler)| fehler.is_none())
+                    .map(|((_, name, _), _)| name.as_str())
+            };
+            let schrieb_selbst = pruefpflicht.vor_ausfuehrung(ausgefuehrt());
+            // Nur `read_file` zählt: grep/glob liefern Treffer-Listen,
+            // `read_file` schaufelt ganze Dateien in den Kontext — das war der
+            // beobachtete Auslöser.
+            dateien_gelesen += ausgefuehrt().filter(|n| *n == "read_file").count();
 
             let results = self.execute_tools(&parsed, &arg_fehler);
-            // Delegieren an eine SCHREIBENDE Rolle zählt wie selbst schreiben:
-            // der Orchestrator sieht nicht, ob sein Sub-Agent Dateien angefasst
-            // hat. Im Benchmark-Lauf 2026-08-08 endete `django-11019` mit fünf
-            // Delegationen, leerem `git diff` und einer detaillierten
-            // Erfolgsmeldung. Eine Rolle ohne Schreibwerkzeug kann das nicht —
-            // sie setzt die Pflicht deshalb nicht (Begründung und Messung an
-            // [`RunHandle::note_writer_delegated`]); den Abschluss ganz ohne
-            // Änderung fängt [`KEINE_AENDERUNG_NUDGE`]. Steht VOR der Auswertung
-            // der Ergebnisse, damit ein grüner Check im selben Zug die Pflicht
-            // wie bisher einlöst.
-            let sub_schrieb = self.run.take_writer_delegated();
-            let sub_pruefte = self.run.take_sub_geprueft();
-            if sub_schrieb {
-                unverified_changes = true;
-                gruen_seit_aenderung = false;
-            } else if sub_pruefte && !schrieb_selbst {
-                // Der Testlauf eines Sub-Agenten prüft denselben Arbeitsbaum
-                // (siehe [`RunHandle::note_sub_geprueft`]). Nicht, wenn im selben
-                // Zug selbst geschrieben wurde: die Aufrufe laufen nebenläufig,
-                // der Test kann den Stand VOR der Änderung gesehen haben.
-                unverified_changes = false;
-                gruen_seit_aenderung = true;
-            }
+            pruefpflicht.nach_delegation(schrieb_selbst);
             let mut wiederholt = false;
 
             for ((id, name, args), (result, err)) in parsed.iter().zip(results) {
@@ -1177,42 +1114,7 @@ impl Agent {
                         .with_call_id(id.clone()),
                     );
                 }
-                // Die Prüfpflicht ist eingelöst, sobald ein Shell-Lauf NICHT
-                // nachweislich fehlgeschlagen ist. Vorher genügte der bloße
-                // Aufruf — ein roter Test hob die Pflicht damit genauso auf wie
-                // ein grüner, und der Agent durfte final antworten, während sein
-                // eigener Check fehlschlug.
-                //
-                // Und es muss plausibel eine PRÜFUNG gewesen sein. Vorher zählte
-                // jedes `exit=0`, also auch ein `ls`: im Benchmark-Lauf
-                // 2026-08-08 endeten Läufe mit detaillierter Erfolgsmeldung und
-                // leerem `git diff`, ohne dass der Einwurf je kam.
-                let kommando = args.get("command").and_then(Value::as_str).unwrap_or("");
-                let fehlgeschlagen = crate::coding::shell_fehlgeschlagen(&result);
-                if name == "run_shell" {
-                    // Stumm zählt nicht als grün: `python3 foo_test.py` ohne
-                    // `unittest.main()` führt nichts aus und endet mit Exit 0.
-                    if fehlgeschlagen {
-                        gruen_seit_aenderung = false;
-                    } else if !result.contains(crate::coding::STUMM_HINWEIS) {
-                        gruen_seit_aenderung = true;
-                    }
-                }
-                if name == "run_shell"
-                    && !fehlgeschlagen
-                    && crate::coding::shell_ist_pruefung(kommando)
-                {
-                    unverified_changes = false;
-                    self.run.set_geprueft(true);
-                }
-                // …ein Zurücksetzen des Arbeitsbaums stellt sie aber sofort wieder
-                // her: der Stand auf der Platte ist danach ein anderer als der,
-                // den der Agent zuletzt geprüft hat — womöglich ohne seinen Patch.
-                if name == "run_shell" && crate::coding::shell_hat_verworfen(&result) {
-                    unverified_changes = true;
-                    gruen_seit_aenderung = false;
-                    self.run.set_geprueft(false);
-                }
+                pruefpflicht.werkzeug_ergebnis(name, args, &result);
                 let schluessel = (name.clone(), args.to_string());
                 let hash = inhalt_hash(&result);
                 let zaehler = wiederholungen.entry(schluessel).or_insert((hash, 0));
@@ -1252,7 +1154,7 @@ impl Agent {
             }
         }
 
-        let msg = "(max_steps erreicht)".to_string();
+        let msg = MAX_STEPS_ERREICHT.to_string();
         on_event(AgentEvent::new(FINAL, EventData::Final(msg.clone())));
         msg
     }
