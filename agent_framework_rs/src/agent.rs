@@ -16,24 +16,28 @@
 //! ReAct vs. Plan-and-Execute steuert nur der System-Prompt — `strategy`.
 //! Harness: max_steps, Retries, Fehlertoleranz, Compaction, kooperatives Abbrechen.
 
+mod pruefpflicht;
+mod verlauf;
+
 use crate::background::{render_finished, Background, Finished};
 #[cfg(feature = "ctxman")]
 use crate::context::ManagedContext;
 use crate::events::*;
 use crate::llm::{Chunk, ChunkStream, Llm};
 use crate::memory::{
-    count_tokens_text, kuerze_mitte, tool_call_complete, ShortTermMemory, ABGEBROCHEN_ERGEBNIS,
-    TRUNCATE_LIMIT,
+    count_tokens_text, kuerze_mitte, tool_call_complete, ShortTermMemory, TRUNCATE_LIMIT,
 };
 use crate::planning::Plan;
 use crate::skills::Skills;
 use crate::tools::ToolRegistry;
 use crate::LongTermMemory;
+use pruefpflicht::Pruefpflicht;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use verlauf::{Render, Verlauf};
 
 pub const REACT_PREAMBLE: &str =
     "Arbeite nach dem ReAct-Muster: Überlege in kurzen Schritten, was als Nächstes \
@@ -169,6 +173,15 @@ pub const WIEDERHOLUNG_NUDGE: &str = "Halt: Du hast denselben Tool-Aufruf jetzt 
 mehrfach mit identischen Argumenten gemacht und jedes Mal dasselbe Ergebnis bekommen. \
 Eine weitere Wiederholung bringt nichts Neues. Überlege, was dir das Ergebnis sagt, \
 und wechsle den Ansatz.";
+
+/// Rückgabe eines abgebrochenen Laufs (Stop-Knopf). Die drei Sentinels sind
+/// Vertrag: Frontends, agentkit-swarm und agentkit-work klassifizieren einen
+/// Lauf an genau diesen Strings — der Wert ändert sich nie beiläufig.
+pub(crate) const ABGEBROCHEN: &str = "(abgebrochen)";
+/// Rückgabe eines Laufs, den ein Modell- oder Netzfehler beendet hat.
+pub(crate) const KEINE_ANTWORT: &str = "(keine Antwort)";
+/// Rückgabe eines Laufs, der sein Schrittbudget ohne finale Antwort aufgebraucht hat.
+pub(crate) const MAX_STEPS_ERREICHT: &str = "(max_steps erreicht)";
 
 /// Strategie = nur ein anderes System-Prompt-Preamble.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -584,11 +597,7 @@ impl Agent {
     /// und Kontext nicht auseinanderlaufen. Ein aus dem Snapshot fortgesetzter
     /// Kontext hat den Verlauf bereits; dort wird nichts nachgespielt.
     pub fn adopt_history(&mut self, memory: ShortTermMemory) {
-        #[cfg(feature = "ctxman")]
-        if let Some(ctx) = &self.context {
-            ctx.replay(&memory.messages);
-        }
-        self.memory = memory;
+        self.verlauf().uebernehmen(memory);
     }
 
     /// Kompaktiert den Kontext auf Kommando (`/compact`), statt zu warten, bis
@@ -600,12 +609,9 @@ impl Agent {
     /// Entscheidung hier, weil nur `Agent` weiß, wer den Kontext führt: mit
     /// ctxman dessen GC, sonst die naive Zusammenfassung über `memory`.
     pub fn compact_now(&mut self, hint: Option<&str>) -> bool {
-        #[cfg(feature = "ctxman")]
-        if let Some(ctx) = &self.context {
-            return ctx.compact_now();
-        }
-        self.memory
-            .compact_with_hint(self.llm.as_ref(), COMPACT_KEEP_LAST, hint)
+        // Eigener Griff aufs Modell: die Sicht auf den Verlauf borgt `self` ganz.
+        let llm = Arc::clone(&self.llm);
+        self.verlauf().verdichten_jetzt(llm.as_ref(), hint)
     }
 
     /// Verwaltet ctxman den Kontext (`--ctx`)? Dann rendert **er** die
@@ -631,20 +637,8 @@ impl Agent {
     /// allein auf `memory` ließe das Modell den ganzen alten Verlauf weiter
     /// sehen.
     pub fn reset_conversation(&mut self) -> Result<(), String> {
-        let system = self
-            .memory
-            .messages
-            .iter()
-            .find(|m| m["role"] == "system")
-            .and_then(|m| m["content"].as_str())
-            .map(str::to_string);
-        self.memory = ShortTermMemory::new(system.as_deref());
         self.traced_messages = 0;
-        #[cfg(feature = "ctxman")]
-        if let Some(context) = &self.context {
-            context.reset()?;
-        }
-        Ok(())
+        self.verlauf().zuruecksetzen()
     }
 
     /// Schneidet den Gesprächsverlauf vor Zug `turn` ab (1-basiert) — die
@@ -667,11 +661,8 @@ impl Agent {
         match self.memory.rewind_to_turn(turn) {
             Some(entfernt) => {
                 self.traced_messages = 0;
-                #[cfg(feature = "ctxman")]
-                if let Some(context) = &self.context {
-                    if context.rebuild_from(&self.memory.messages).is_err() {
-                        return RewindOutcome::ContextManaged;
-                    }
+                if self.verlauf().neu_aufbauen().is_err() {
+                    return RewindOutcome::ContextManaged;
                 }
                 RewindOutcome::Done(entfernt)
             }
@@ -679,30 +670,14 @@ impl Agent {
         }
     }
 
-    /// Hängt einen Einwurf des Harness (eine User-Nachricht) an Verlauf und
-    /// ctxman-Kontext an.
-    fn einwerfen(&mut self, text: &str) {
-        self.memory.add_user(text);
-        #[cfg(feature = "ctxman")]
-        if let Some(ctx) = &self.context {
-            ctx.add_user(text);
-        }
-    }
-
-    /// Gibt jedem dieser (wegen eines Abbruchs nie ausgeführten) Tool-Aufrufe ein
-    /// Platzhalter-Ergebnis. Ohne das bliebe eine Assistant-Nachricht mit
-    /// `tool_calls` ohne `tool`-Antworten im Verlauf, und der Provider lehnte
-    /// jede Folgeanfrage der Sitzung mit HTTP 400 ab.
-    fn aufrufe_abschliessen(&mut self, tool_calls: &[Value]) {
-        for tc in tool_calls {
-            let id = tc["id"].as_str().unwrap_or("");
-            self.memory
-                .add(json!({"role": "tool", "tool_call_id": id, "content": ABGEBROCHEN_ERGEBNIS}));
+    /// Die Historie als eine Fassade über `memory` und — mit Feature `ctxman`
+    /// — den verwalteten Kontext (siehe [`verlauf`]). Jedes Schreiben in den
+    /// Verlauf geht hierüber, damit keine der beiden Senken vergessen wird.
+    fn verlauf(&mut self) -> Verlauf<'_> {
+        Verlauf {
+            memory: &mut self.memory,
             #[cfg(feature = "ctxman")]
-            if let Some(ctx) = &self.context {
-                let name = tc["function"]["name"].as_str().unwrap_or("");
-                ctx.add_tool_result(id, name, ABGEBROCHEN_ERGEBNIS);
-            }
+            context: self.context.as_ref(),
         }
     }
 
@@ -720,7 +695,8 @@ impl Agent {
     {
         for f in &fertig {
             let result = kuerze_mitte(&f.result, TRUNCATE_LIMIT);
-            self.einwerfen(&render_finished(&f.id, &f.kind, &result));
+            self.verlauf()
+                .add_user(&render_finished(&f.id, &f.kind, &result));
             on_event(AgentEvent::new(
                 BACKGROUND_RESULT,
                 EventData::BackgroundResult {
@@ -731,6 +707,27 @@ impl Agent {
             ));
         }
         !fertig.is_empty()
+    }
+
+    /// Beendet den Lauf wegen des Stop-Knopfs: schließt die `offen`en
+    /// Tool-Aufrufe mit einem Platzhalter ab, meldet CANCELLED mit `wo` und
+    /// liefert [`ABGEBROCHEN`].
+    ///
+    /// Die eine Stelle, die das Abbruch-Ereignis baut. OB abgebrochen ist,
+    /// entscheidet der Aufrufer — die Wartestelle etwa reagiert auf das Ende
+    /// des Wartens, nicht auf die Flagge. Erst die Platzhalter, dann das
+    /// Ereignis: wer beim CANCELLED den Verlauf ansieht, findet ihn schon
+    /// geschlossen.
+    fn abbrechen<F>(&mut self, wo: String, offen: &[Value], on_event: &mut F) -> String
+    where
+        F: FnMut(AgentEvent),
+    {
+        self.verlauf().aufrufe_abschliessen(offen);
+        on_event(AgentEvent::new(
+            CANCELLED,
+            EventData::Cancelled { where_: wo },
+        ));
+        ABGEBROCHEN.to_string()
     }
 
     fn build_system(system: Option<&str>, strategy: Strategy) -> Option<String> {
@@ -777,10 +774,7 @@ impl Agent {
         self.run.stop_background();
         // Kontext-Snapshot NACH jedem Lauf sichern (auch nach Abbruch/Fehler) —
         // damit ein Neustart genau dort weitermacht.
-        #[cfg(feature = "ctxman")]
-        if let Some(ctx) = &self.context {
-            let _ = ctx.save();
-        }
+        let _ = self.verlauf().speichern();
         result
     }
 
@@ -799,255 +793,37 @@ impl Agent {
         // nur INNERHALB dieses Laufs ausgeführt werden (nie zwischen Läufen).
         self.run.set(bus, cancel.cloned());
         self.run.reset_background();
-        // Ein Rest aus dem vorigen Lauf (Abbruch zwischen Delegation und Abfrage)
-        // gehört nicht zu diesem Auftrag.
-        self.run.take_writer_delegated();
-        self.run.take_sub_geprueft();
-        self.run.set_geprueft(false);
+        let mut pruefpflicht = Pruefpflicht::neu(self.verify_before_final, self.run.clone());
 
-        self.memory.add_user(task);
-        #[cfg(feature = "ctxman")]
-        if let Some(ctx) = &self.context {
-            ctx.add_user(task);
-        }
-        #[cfg(feature = "ctxman")]
-        let ctx_active = self.context.is_some();
-        #[cfg(not(feature = "ctxman"))]
-        let ctx_active = false;
-
-        // Selbstverifikation (verify_before_final): Dateiänderungen seit dem letzten
-        // ausgeführten Check? Der Nudge wird höchstens einmal pro Lauf injiziert.
-        let mut unverified_changes = false;
-        let mut verify_nudges = 0u32;
-        // War der letzte Shell-Lauf seit der letzten Änderung grün (und nicht
-        // stumm)? Bremst die WIEDERHOLUNG des Einwurfs, siehe dort.
-        let mut gruen_seit_aenderung = false;
-        // Hat in diesem Lauf ÜBERHAUPT jemand geschrieben? Siehe [`KEINE_AENDERUNG_NUDGE`].
-        let mut writes_total = 0usize;
-        let mut keine_aenderung_nudges = 0u32;
-
-        // Delegations-Einwurf: nur sinnvoll, wenn es auch ein `task`-Tool gibt.
-        // Kein eigener Schalter — die Registry weiß es bereits, und ein Sub-Agent
-        // (der `task` nie hat) soll den Einwurf nie sehen.
-        let kann_delegieren = self.tools.has("task");
-        let mut dateien_gelesen = 0usize;
-        let mut delegate_nudged = false;
+        self.verlauf().add_user(task);
 
         let mut abgeschnitten_nudged = false;
-        // (Tool, Argumente) -> (Hash des letzten Ergebnisses, wie oft in Folge gleich).
-        let mut wiederholungen: HashMap<(String, String), (u64, usize)> = HashMap::new();
-        let mut wiederholung_nudged = false;
-
-        // Vom Provider gemessene Prompt-Größe des letzten Calls (0 = unbekannt
-        // bzw. seit der letzten Kompaktierung nicht neu gemessen). Die Tool-
-        // Schemas stecken darin, lassen sich aber durch keine Kompaktierung
-        // verkleinern — sie werden abgezogen, sonst verdichtete ein Agent mit
-        // vielen (MCP-)Tools in jedem Schritt.
-        let mut gemessen: u64 = 0;
-        // Ab dieser Verlaufslänge darf wieder kompaktiert werden (siehe
-        // [`COMPACT_PAUSE`]); 0 = der erste Versuch ist immer frei.
-        let mut naechste_kompaktierung = 0usize;
-        let schema_tokens = self
-            .tools
-            .schemas()
-            .map(|s| count_tokens_text(&serde_json::to_string(s).unwrap_or_default()))
-            .unwrap_or(0);
+        let mut stand = Laufstand::neu(&self.tools);
 
         for step in 1..=self.max_steps {
             if stopped(cancel) {
-                on_event(AgentEvent::new(
-                    CANCELLED,
-                    EventData::Cancelled {
-                        where_: format!("vor Schritt {step}"),
-                    },
-                ));
-                return "(abgebrochen)".to_string();
+                return self.abbrechen(format!("vor Schritt {step}"), &[], &mut on_event);
             }
 
             // Inzwischen fertige Hintergrund-Sub-Agenten einspielen — an der
             // Schrittgrenze, also nach den `tool`-Nachrichten des letzten Zugs.
             if self.hintergrund_melden(self.run.take_background(), &mut on_event) {
-                unverified_changes = true;
+                pruefpflicht.fremd_geaendert();
             }
 
-            // Harness: Kontext klein halten. Mit ManagedContext übernimmt ctxman das
-            // (Watermarks/GC beim Rendern) — die naive Compaction bleibt dann aus.
-            // Maßgeblich ist die Schätzung ODER die gemessene Größe, je nachdem,
-            // was größer ist: Zeichen/4 unterschätzt Code deutlich. Der Auftrag
-            // dieses Laufs bleibt dabei wörtlich erhalten.
-            let gemessen_verlauf = (gemessen as usize).saturating_sub(schema_tokens);
-            if !ctx_active
-                && self.memory.messages.len() >= naechste_kompaktierung
-                && self.memory.tokens().max(gemessen_verlauf) > self.token_budget
-            {
-                if self.memory.compact_keeping_task(
-                    self.llm.as_ref(),
-                    COMPACT_KEEP_LAST,
-                    None,
-                    Some(task),
-                ) {
-                    gemessen = 0;
-                    // Der Verlauf ist umgeschrieben: der nächste Kontext-Datensatz
-                    // muss ihn ganz schicken. Auf die Länge allein ist kein Verlass —
-                    // wächst der verdichtete Verlauf vor dem nächsten Datensatz wieder
-                    // über die alte Länge, hängte der Betrachter sonst an Falsches an.
-                    self.traced_messages = 0;
-                }
-                // Auch nach einem Fehlschlag: ein Zusammenfassungs-Call, der
-                // gerade gescheitert ist, scheitert im nächsten Schritt wieder.
-                naechste_kompaktierung = self.memory.messages.len() + COMPACT_PAUSE;
-            }
-
-            on_event(AgentEvent::new(STEP, EventData::Step { step }));
-
-            // Provider-Messages: rendert ctxman (falls aktiv), sonst die rohe Historie.
-            #[cfg(feature = "ctxman")]
-            let ctx_messages: Option<Vec<Value>> = match self.context.as_ref().map(|c| c.render()) {
-                None => None,
-                Some(Ok(m)) => Some(m),
-                // Die GC kann gerade nichts mehr freigeben — typisch für Helfer
-                // mit kleinem Budget, deren statischer Teil (System-Prompt,
-                // Tool-Schemas) es schon fast füllt. Das Budget ist eine
-                // selbst gesetzte Grenze, nicht das Fenster des Modells: dieser
-                // Schritt fragt deshalb mit dem ungekürzten Verlauf, statt den
-                // Lauf mit „(keine Antwort)" zu beenden. Ist auch der dem
-                // Modell zu groß, meldet es das selbst.
-                Some(Err(crate::context::RenderError::OverBudget(e))) => {
-                    on_event(AgentEvent::structured(
-                        CTX_EVENTS,
-                        json!({ "step": step, "events": [{
-                            "event_type": "render_over_budget",
-                            "payload": { "detail": e },
-                        }] }),
-                        -1,
-                        "",
-                    ));
-                    None
-                }
-                Some(Err(e)) => {
-                    on_event(AgentEvent::new(
-                        ERROR,
-                        EventData::Error {
-                            name: None,
-                            error: format!("ctxman-Render fehlgeschlagen: {e}"),
-                        },
-                    ));
-                    return "(keine Antwort)".to_string();
-                }
-            };
-            #[cfg(not(feature = "ctxman"))]
-            let ctx_messages: Option<Vec<Value>> = None;
-
-            // Was die Kontextverwaltung beim Rendern entschieden hat (GC,
-            // Watermark), und danach der Kontext, mit dem dieser Schritt das
-            // Modell fragt. Erst NACH dem Render: der GC hat dann schon gewirkt,
-            // der Datensatz zeigt also genau den Stand, den das Modell sieht.
-            #[cfg(feature = "ctxman")]
-            if let Some(ctx) = &self.context {
-                let events = ctx.take_events();
-                if !events.is_empty() {
-                    on_event(AgentEvent::structured(
-                        CTX_EVENTS,
-                        json!({ "step": step, "events": events }),
-                        -1,
-                        "",
-                    ));
-                }
-            }
-            on_event(self.context_snapshot_event(-1, "", Some(step)));
-
-            let request_messages: &[Value] =
-                ctx_messages.as_deref().unwrap_or(&self.memory.messages);
-
-            // 1) Modell streamen; Text-Deltas als Events; tool_calls rekonstruieren.
-            //    Sowohl ein fehlgeschlagener Verbindungsaufbau als auch ein mitten
-            //    im Stream abgerissener Strom enden hier: ERROR-Event + Abbruch des
-            //    Laufs. Beides ist ein Modell-/Netzfehler, kein Ergebnis. Ein Abriss
-            //    MITTEN im Stream wird vorher bis zu [`MAX_STREAM_ABRISSE`]-mal
-            //    wiederholt; eine Ablehnung (refusal) oder ein Inhaltsfilter
-            //    (content_filter) wäre beim nächsten Versuch dieselbe und geht
-            //    sofort durch. `teiltext` ist `Some` ⇔ der Fehler kam MITTEN im
-            //    Stream; es trägt den bis dahin gestreamten Text.
-            let mut abrisse = 0u32;
-            let antwort = loop {
-                let versuch = self
-                    .stream_with_retry(request_messages, cancel)
-                    .map_err(|e| (e, None))
-                    .and_then(|s| {
-                        consume_stream(s, || stopped(cancel), &mut on_event)
-                            .map_err(|(e, text)| (e, Some(text)))
-                    });
-                match versuch {
-                    Ok(a) => break a,
-                    Err((e, teiltext)) => {
-                        let nochmal = teiltext.is_some()
-                            && abrisse < MAX_STREAM_ABRISSE
-                            && !e.contains("refusal")
-                            && !e.contains("content_filter")
-                            && warte_abbrechbar(
-                                Duration::from_millis(
-                                    self.retry_backoff_ms.saturating_mul(1u64 << abrisse),
-                                ),
-                                cancel,
-                            );
-                        if nochmal {
-                            abrisse += 1;
-                            continue;
-                        }
-                        // Was der Nutzer schon gelesen hat, bleibt im Verlauf —
-                        // als Text, nie als Ergebnis: der Lauf endet trotzdem
-                        // mit dem Fehler. So kann die nächste Eingabe daran
-                        // anknüpfen, statt dass die Antwort spurlos fehlt.
-                        if let Some(text) = teiltext.filter(|t| !t.is_empty()) {
-                            self.memory.add(to_assistant_dict(Some(&text), &[]));
-                            #[cfg(feature = "ctxman")]
-                            if let Some(ctx) = &self.context {
-                                ctx.add_assistant(Some(&text), &[]);
-                            }
-                        }
-                        on_event(AgentEvent::new(
-                            ERROR,
-                            EventData::Error {
-                                name: None,
-                                error: e,
-                            },
-                        ));
-                        return "(keine Antwort)".to_string();
-                    }
-                }
-            };
-            let Antwort {
+            // 1) Modell fragen. Ein Fehler beendet den Lauf (das ERROR ist schon
+            //    gemeldet); die Antwort steht danach bereits im Verlauf.
+            let ModellAntwort {
                 content,
-                mut tool_calls,
+                tool_calls,
                 truncated,
-                input_tokens,
-            } = antwort;
-            if let Some(n) = input_tokens {
-                gemessen = n;
-            }
-            // Ein Abbruch mitten im Stream lässt den letzten Tool-Aufruf mit
-            // halben Argumenten zurück. Der gehört nicht in den Verlauf — der
-            // bereits gestreamte Text dagegen schon.
-            let abgebrochen = stopped(cancel);
+                abgebrochen,
+            } = match self.modell_zug(task, step, cancel, &mut stand, &mut on_event) {
+                Ok(antwort) => antwort,
+                Err(ergebnis) => return ergebnis,
+            };
             if abgebrochen {
-                tool_calls.retain(tool_call_complete);
-            }
-            self.memory
-                .add(to_assistant_dict(content.as_deref(), &tool_calls));
-            #[cfg(feature = "ctxman")]
-            if let Some(ctx) = &self.context {
-                ctx.add_assistant(content.as_deref(), &tool_calls);
-            }
-
-            if abgebrochen {
-                self.aufrufe_abschliessen(&tool_calls);
-                on_event(AgentEvent::new(
-                    CANCELLED,
-                    EventData::Cancelled {
-                        where_: "mitten im Stream".to_string(),
-                    },
-                ));
-                return "(abgebrochen)".to_string();
+                return self.abbrechen("mitten im Stream".to_string(), &tool_calls, &mut on_event);
             }
 
             // 2) Keine Tools mehr -> fertig. Ausnahme: verify_before_final verlangt
@@ -1068,52 +844,26 @@ impl Agent {
                 }
                 if self.run.background_open() {
                     let Some(fertig) = self.run.wait_background(cancel) else {
-                        on_event(AgentEvent::new(
-                            CANCELLED,
-                            EventData::Cancelled {
-                                where_: "beim Warten auf Hintergrund-Sub-Agenten".to_string(),
-                            },
-                        ));
-                        return "(abgebrochen)".to_string();
+                        return self.abbrechen(
+                            "beim Warten auf Hintergrund-Sub-Agenten".to_string(),
+                            &[],
+                            &mut on_event,
+                        );
                     };
                     self.hintergrund_melden(fertig, &mut on_event);
-                    unverified_changes = true;
+                    pruefpflicht.fremd_geaendert();
                     continue;
                 }
                 if truncated && !abgeschnitten_nudged && step < self.max_steps {
                     abgeschnitten_nudged = true;
-                    self.einwerfen(ABGESCHNITTEN_NUDGE);
+                    self.verlauf().add_user(ABGESCHNITTEN_NUDGE);
                     continue;
                 }
-                // Wiederholt wird der Einwurf nur, solange seit der letzten
-                // Änderung kein grüner Lauf da ist — dafür gibt es die weiteren
-                // Anläufe ([`MAX_VERIFY_NUDGES`]). Liegt einer vor, hat der Agent
-                // getan, was der Einwurf verlangt; ihn erneut zurückzuschicken
-                // hieße, einen Nachweis zu fordern, den diese Buchführung nicht
-                // erkennen kann (ein eigenes Prüfskript steht auf keiner
-                // Testrunner-Liste). Gemessen 2026-11-21: 16 von 64 Läufen
-                // bekamen alle drei Einwürfe und machten die Arbeit viermal.
-                if self.verify_before_final
-                    && unverified_changes
-                    && verify_nudges < MAX_VERIFY_NUDGES
-                    && (verify_nudges == 0 || !gruen_seit_aenderung)
-                    && step < self.max_steps
-                {
-                    verify_nudges += 1;
-                    self.einwerfen(VERIFY_NUDGE);
-                    continue;
-                }
-                // Abschluss OHNE eine einzige Datei-Änderung. Der Einwurf kommt
-                // genau einmal und fragt nur nach — er behauptet nicht, dass die
-                // Aufgabe eine Änderung verlangt (Fragen und Analysen sind
-                // legitime Aufträge). Siehe [`KEINE_AENDERUNG_NUDGE`].
-                if self.verify_before_final
-                    && writes_total == 0
-                    && keine_aenderung_nudges == 0
-                    && step < self.max_steps
-                {
-                    keine_aenderung_nudges += 1;
-                    self.einwerfen(KEINE_AENDERUNG_NUDGE);
+                // Prüfpflicht (verify_before_final): nach Änderungen erst ein
+                // Check, ohne jede Änderung erst eine Nachfrage — siehe
+                // [`pruefpflicht`].
+                if let Some(einwurf) = pruefpflicht.einwurf(step < self.max_steps) {
+                    self.verlauf().add_user(einwurf);
                     continue;
                 }
                 let text = content.unwrap_or_default();
@@ -1121,226 +871,326 @@ impl Agent {
                 return text;
             }
             if stopped(cancel) {
-                self.aufrufe_abschliessen(&tool_calls);
-                on_event(AgentEvent::new(
-                    CANCELLED,
-                    EventData::Cancelled {
-                        where_: "vor Tool-Aufruf".to_string(),
-                    },
-                ));
-                return "(abgebrochen)".to_string();
+                return self.abbrechen("vor Tool-Aufruf".to_string(), &tool_calls, &mut on_event);
             }
 
-            // 3) Tools ausführen — mehrere Tool-Calls (optional) nebenläufig,
-            //    Reihenfolge bleibt erhalten (tool-Nachrichten zu ihren IDs).
-            //    Wir behalten nur die tool_call-id (für das Pairing), nicht den
-            //    ganzen Tool-Call-Value.
-            let mut parsed: Vec<(String, String, Value)> = Vec::with_capacity(tool_calls.len());
-            // Je Aufruf: kaputte Argumente -> weiches Ergebnis statt Ausführung.
-            let mut arg_fehler: Vec<Option<String>> = Vec::with_capacity(tool_calls.len());
-            for tc in &tool_calls {
-                let id = tc["id"].as_str().unwrap_or("").to_string();
-                let name = tc["function"]["name"].as_str().unwrap_or("").to_string();
-                let args_str = tc["function"]["arguments"].as_str().unwrap_or("{}");
-                // Nicht still durch `{}` ersetzen: das Tool meldete dann ein
-                // fehlendes Pflichtfeld, und das Modell suchte den Fehler an der
-                // falschen Stelle.
-                let (args, fehler) = match serde_json::from_str::<Value>(args_str) {
-                    Ok(v) => (v, None),
-                    Err(_) if truncated => (json!({}), Some(ABGESCHNITTENER_AUFRUF.to_string())),
-                    Err(e) => (
-                        json!({}),
-                        Some(format!(
-                            "ERROR: Die Argumente dieses Tool-Aufrufs sind kein gültiges \
-                             JSON ({e}); er wurde NICHT ausgeführt. Wiederhole ihn mit \
-                             gültigem JSON."
-                        )),
-                    ),
-                };
-                arg_fehler.push(fehler);
-                on_event(
-                    AgentEvent::new(
-                        TOOL_CALL,
-                        EventData::ToolCall {
-                            name: name.clone(),
-                            args: args.clone(),
-                        },
-                    )
-                    .with_call_id(id.clone()),
-                );
-                parsed.push((id, name, args));
-            }
-
-            // Buchführung für verify_before_final: Änderung setzt die Pflicht.
-            // EINGELÖST wird sie erst weiter unten, wenn das Ergebnis des
-            // Shell-Laufs vorliegt — hier ist nur der Aufruf bekannt, nicht
-            // sein Ausgang, und ein fehlgeschlagener Check verifiziert nichts.
-            // Nicht ausgeführte Aufrufe (kaputte Argumente) zählen nicht.
-            let mut schrieb_selbst = false;
-            for ((_, name, _), fehler) in parsed.iter().zip(&arg_fehler) {
-                if fehler.is_some() {
-                    continue;
-                }
-                match name.as_str() {
-                    "write_file" | "edit_file" => {
-                        unverified_changes = true;
-                        gruen_seit_aenderung = false;
-                        schrieb_selbst = true;
-                        self.run.set_geprueft(false);
-                        writes_total += 1;
-                    }
-                    // Nur `read_file` zählt: grep/glob liefern Treffer-Listen,
-                    // `read_file` schaufelt ganze Dateien in den Kontext — das
-                    // war der beobachtete Auslöser.
-                    "read_file" => dateien_gelesen += 1,
-                    _ => {}
-                }
-            }
-
-            let results = self.execute_tools(&parsed, &arg_fehler);
-            // Delegieren an eine SCHREIBENDE Rolle zählt wie selbst schreiben:
-            // der Orchestrator sieht nicht, ob sein Sub-Agent Dateien angefasst
-            // hat. Im Benchmark-Lauf 2026-08-08 endete `django-11019` mit fünf
-            // Delegationen, leerem `git diff` und einer detaillierten
-            // Erfolgsmeldung. Eine Rolle ohne Schreibwerkzeug kann das nicht —
-            // sie setzt die Pflicht deshalb nicht (Begründung und Messung an
-            // [`RunHandle::note_writer_delegated`]); den Abschluss ganz ohne
-            // Änderung fängt [`KEINE_AENDERUNG_NUDGE`]. Steht VOR der Auswertung
-            // der Ergebnisse, damit ein grüner Check im selben Zug die Pflicht
-            // wie bisher einlöst.
-            let sub_schrieb = self.run.take_writer_delegated();
-            let sub_pruefte = self.run.take_sub_geprueft();
-            if sub_schrieb {
-                unverified_changes = true;
-                gruen_seit_aenderung = false;
-            } else if sub_pruefte && !schrieb_selbst {
-                // Der Testlauf eines Sub-Agenten prüft denselben Arbeitsbaum
-                // (siehe [`RunHandle::note_sub_geprueft`]). Nicht, wenn im selben
-                // Zug selbst geschrieben wurde: die Aufrufe laufen nebenläufig,
-                // der Test kann den Stand VOR der Änderung gesehen haben.
-                unverified_changes = false;
-                gruen_seit_aenderung = true;
-            }
-            let mut wiederholt = false;
-
-            for ((id, name, args), (result, err)) in parsed.iter().zip(results) {
-                if let Some(error) = err {
-                    on_event(
-                        AgentEvent::new(
-                            ERROR,
-                            EventData::Error {
-                                name: Some(name.clone()),
-                                error,
-                            },
-                        )
-                        .with_call_id(id.clone()),
-                    );
-                }
-                // Die Prüfpflicht ist eingelöst, sobald ein Shell-Lauf NICHT
-                // nachweislich fehlgeschlagen ist. Vorher genügte der bloße
-                // Aufruf — ein roter Test hob die Pflicht damit genauso auf wie
-                // ein grüner, und der Agent durfte final antworten, während sein
-                // eigener Check fehlschlug.
-                //
-                // Und es muss plausibel eine PRÜFUNG gewesen sein. Vorher zählte
-                // jedes `exit=0`, also auch ein `ls`: im Benchmark-Lauf
-                // 2026-08-08 endeten Läufe mit detaillierter Erfolgsmeldung und
-                // leerem `git diff`, ohne dass der Einwurf je kam.
-                let kommando = args.get("command").and_then(Value::as_str).unwrap_or("");
-                let fehlgeschlagen = crate::coding::shell_fehlgeschlagen(&result);
-                if name == "run_shell" {
-                    // Stumm zählt nicht als grün: `python3 foo_test.py` ohne
-                    // `unittest.main()` führt nichts aus und endet mit Exit 0.
-                    if fehlgeschlagen {
-                        gruen_seit_aenderung = false;
-                    } else if !result.contains(crate::coding::STUMM_HINWEIS) {
-                        gruen_seit_aenderung = true;
-                    }
-                }
-                if name == "run_shell"
-                    && !fehlgeschlagen
-                    && crate::coding::shell_ist_pruefung(kommando)
-                {
-                    unverified_changes = false;
-                    self.run.set_geprueft(true);
-                }
-                // …ein Zurücksetzen des Arbeitsbaums stellt sie aber sofort wieder
-                // her: der Stand auf der Platte ist danach ein anderer als der,
-                // den der Agent zuletzt geprüft hat — womöglich ohne seinen Patch.
-                if name == "run_shell" && crate::coding::shell_hat_verworfen(&result) {
-                    unverified_changes = true;
-                    gruen_seit_aenderung = false;
-                    self.run.set_geprueft(false);
-                }
-                let schluessel = (name.clone(), args.to_string());
-                let hash = inhalt_hash(&result);
-                let zaehler = wiederholungen.entry(schluessel).or_insert((hash, 0));
-                if zaehler.0 == hash {
-                    zaehler.1 += 1;
-                } else {
-                    *zaehler = (hash, 1);
-                }
-                wiederholt |= zaehler.1 >= WIEDERHOLUNG_SCHWELLE;
-                // Anfang UND Ende behalten: bei Test- und Build-Ausgaben steht das
-                // Entscheidende am Schluss.
-                let result = kuerze_mitte(&result, TRUNCATE_LIMIT);
-                on_event(
-                    AgentEvent::new(
-                        TOOL_RESULT,
-                        EventData::ToolResult {
-                            name: name.clone(),
-                            result: result.clone(),
-                        },
-                    )
-                    .with_call_id(id.clone()),
-                );
-                self.memory
-                    .add(json!({"role": "tool", "tool_call_id": id, "content": result}));
-                #[cfg(feature = "ctxman")]
-                if let Some(ctx) = &self.context {
-                    ctx.add_tool_result(id, name, &result);
-                }
-            }
-
-            // Delegations-Einwurf NACH den Tool-Ergebnissen: die `tool`-Nachrichten
-            // müssen lückenlos auf ihren Assistant-Zug folgen, erst danach darf eine
-            // User-Nachricht kommen. Einmal pro Lauf — ein wiederholter Einwurf wäre
-            // Nörgeln und würde selbst Kontext kosten.
-            if kann_delegieren && !delegate_nudged && dateien_gelesen >= DELEGATE_READ_THRESHOLD {
-                delegate_nudged = true;
-                self.einwerfen(DELEGATE_NUDGE);
-            }
-            if wiederholt && !wiederholung_nudged {
-                wiederholung_nudged = true;
-                self.einwerfen(WIEDERHOLUNG_NUDGE);
-            }
+            // 3) Tools ausführen.
+            let aufrufe = aufrufe_parsen(&tool_calls, truncated);
+            self.tool_zug(&aufrufe, &mut stand, &mut pruefpflicht, &mut on_event);
         }
 
-        let msg = "(max_steps erreicht)".to_string();
+        let msg = MAX_STEPS_ERREICHT.to_string();
         on_event(AgentEvent::new(FINAL, EventData::Final(msg.clone())));
         msg
     }
 
-    /// Führt die geparsten `(id, name, args)`-Tool-Calls aus -> Liste von
-    /// (result, error). Bei >1 Call und `parallel_tools` nebenläufig
-    /// (Reihenfolge erhalten).
+    /// Harness: Kontext klein halten, bevor das Modell gefragt wird.
     ///
-    /// `arg_fehler[i]` gesetzt heißt: Aufruf `i` wird nicht ausgeführt, sein
-    /// Ergebnis ist dieser Text (weich, ohne ERROR-Event — wie ein unbekanntes
-    /// Tool).
-    fn execute_tools(
+    /// Mit ManagedContext übernimmt ctxman das (Watermarks/GC beim Rendern) —
+    /// die naive Compaction bleibt dann aus. Maßgeblich ist die Schätzung ODER
+    /// die gemessene Größe, je nachdem, was größer ist: Zeichen/4 unterschätzt
+    /// Code deutlich. Der Auftrag dieses Laufs bleibt dabei wörtlich erhalten.
+    fn kontext_klein_halten(&mut self, task: &str, stand: &mut Laufstand) {
+        let gemessen_verlauf = (stand.gemessen as usize).saturating_sub(stand.schema_tokens);
+        if !self.context_managed()
+            && self.memory.messages.len() >= stand.naechste_kompaktierung
+            && self.memory.tokens().max(gemessen_verlauf) > self.token_budget
+        {
+            if self.memory.compact_keeping_task(
+                self.llm.as_ref(),
+                COMPACT_KEEP_LAST,
+                None,
+                Some(task),
+            ) {
+                stand.gemessen = 0;
+                // Der Verlauf ist umgeschrieben: der nächste Kontext-Datensatz
+                // muss ihn ganz schicken. Auf die Länge allein ist kein Verlass —
+                // wächst der verdichtete Verlauf vor dem nächsten Datensatz wieder
+                // über die alte Länge, hängte der Betrachter sonst an Falsches an.
+                self.traced_messages = 0;
+            }
+            // Auch nach einem Fehlschlag: ein Zusammenfassungs-Call, der
+            // gerade gescheitert ist, scheitert im nächsten Schritt wieder.
+            stand.naechste_kompaktierung = self.memory.messages.len() + COMPACT_PAUSE;
+        }
+    }
+
+    /// Der Modell-Zug eines Schritts: Kontext klein halten, STEP melden,
+    /// rendern, das Modell fragen, die Antwort in den Verlauf schreiben.
+    ///
+    /// `Err` trägt das Ergebnis des ganzen Laufs ([`KEINE_ANTWORT`]; das ERROR
+    /// ist dann schon gemeldet). Ein Abbruch mitten im Stream ist ein `Ok` mit
+    /// `abgebrochen` — was daraus folgt, entscheidet der Aufrufer; der halbe
+    /// letzte Tool-Aufruf ist dann schon entfernt.
+    fn modell_zug<F>(
+        &mut self,
+        task: &str,
+        step: usize,
+        cancel: Option<&Cancel>,
+        stand: &mut Laufstand,
+        on_event: &mut F,
+    ) -> Result<ModellAntwort, String>
+    where
+        F: FnMut(AgentEvent),
+    {
+        self.kontext_klein_halten(task, stand);
+
+        on_event(AgentEvent::new(STEP, EventData::Step { step }));
+
+        // Provider-Messages: rendert ctxman (falls aktiv), sonst die rohe Historie.
+        let ctx_messages: Option<Vec<Value>> = match self.verlauf().render() {
+            Render::Roh => None,
+            Render::Verwaltet(m) => Some(m),
+            // Die GC kann gerade nichts mehr freigeben — typisch für Helfer
+            // mit kleinem Budget, deren statischer Teil (System-Prompt,
+            // Tool-Schemas) es schon fast füllt. Das Budget ist eine
+            // selbst gesetzte Grenze, nicht das Fenster des Modells: dieser
+            // Schritt fragt deshalb mit dem ungekürzten Verlauf, statt den
+            // Lauf mit „(keine Antwort)" zu beenden. Ist auch der dem
+            // Modell zu groß, meldet es das selbst.
+            Render::UeberBudget(e) => {
+                on_event(AgentEvent::structured(
+                    CTX_EVENTS,
+                    json!({ "step": step, "events": [{
+                        "event_type": "render_over_budget",
+                        "payload": { "detail": e },
+                    }] }),
+                    -1,
+                    "",
+                ));
+                None
+            }
+            Render::Fehler(e) => {
+                on_event(AgentEvent::new(
+                    ERROR,
+                    EventData::Error {
+                        name: None,
+                        error: format!("ctxman-Render fehlgeschlagen: {e}"),
+                    },
+                ));
+                return Err(KEINE_ANTWORT.to_string());
+            }
+        };
+
+        // Was die Kontextverwaltung beim Rendern entschieden hat (GC,
+        // Watermark), und danach der Kontext, mit dem dieser Schritt das
+        // Modell fragt. Erst NACH dem Render: der GC hat dann schon gewirkt,
+        // der Datensatz zeigt also genau den Stand, den das Modell sieht.
+        let events = self.verlauf().take_ctx_events();
+        if !events.is_empty() {
+            on_event(AgentEvent::structured(
+                CTX_EVENTS,
+                json!({ "step": step, "events": events }),
+                -1,
+                "",
+            ));
+        }
+        on_event(self.context_snapshot_event(-1, "", Some(step)));
+
+        let request_messages: &[Value] = ctx_messages.as_deref().unwrap_or(&self.memory.messages);
+        let antwort = match self.modell_fragen(request_messages, cancel, on_event) {
+            Ok(antwort) => antwort,
+            Err((e, teiltext)) => {
+                // Was der Nutzer schon gelesen hat, bleibt im Verlauf — als
+                // Text, nie als Ergebnis: der Lauf endet trotzdem mit dem
+                // Fehler. So kann die nächste Eingabe daran anknüpfen, statt
+                // dass die Antwort spurlos fehlt.
+                if let Some(text) = teiltext.filter(|t| !t.is_empty()) {
+                    self.verlauf().add_assistant(Some(&text), &[]);
+                }
+                on_event(AgentEvent::new(
+                    ERROR,
+                    EventData::Error {
+                        name: None,
+                        error: e,
+                    },
+                ));
+                return Err(KEINE_ANTWORT.to_string());
+            }
+        };
+        let Antwort {
+            content,
+            mut tool_calls,
+            truncated,
+            input_tokens,
+        } = antwort;
+        if let Some(n) = input_tokens {
+            stand.gemessen = n;
+        }
+        // Ein Abbruch mitten im Stream lässt den letzten Tool-Aufruf mit
+        // halben Argumenten zurück. Der gehört nicht in den Verlauf — der
+        // bereits gestreamte Text dagegen schon.
+        let abgebrochen = stopped(cancel);
+        if abgebrochen {
+            tool_calls.retain(tool_call_complete);
+        }
+        self.verlauf()
+            .add_assistant(content.as_deref(), &tool_calls);
+        Ok(ModellAntwort {
+            content,
+            tool_calls,
+            truncated,
+            abgebrochen,
+        })
+    }
+
+    /// Streamt eine Modell-Antwort; Text-Deltas gehen als Events hinaus, die
+    /// tool_calls werden rekonstruiert.
+    ///
+    /// Sowohl ein fehlgeschlagener Verbindungsaufbau als auch ein mitten im
+    /// Stream abgerissener Strom enden mit `Err` — beides ist ein Modell-/
+    /// Netzfehler, kein Ergebnis. Ein Abriss MITTEN im Stream wird vorher bis
+    /// zu [`MAX_STREAM_ABRISSE`]-mal wiederholt; eine Ablehnung (refusal) oder
+    /// ein Inhaltsfilter (content_filter) wäre beim nächsten Versuch dieselbe
+    /// und geht sofort durch. Der Teiltext im `Err` ist `Some` ⇔ der Fehler
+    /// kam MITTEN im Stream; er trägt den bis dahin gestreamten Text.
+    fn modell_fragen<F>(
         &self,
-        parsed: &[(String, String, Value)],
-        arg_fehler: &[Option<String>],
-    ) -> Vec<(String, Option<String>)> {
+        messages: &[Value],
+        cancel: Option<&Cancel>,
+        on_event: &mut F,
+    ) -> Result<Antwort, (String, Option<String>)>
+    where
+        F: FnMut(AgentEvent),
+    {
+        let mut abrisse = 0u32;
+        loop {
+            let versuch = self
+                .stream_with_retry(messages, cancel)
+                .map_err(|e| (e, None))
+                .and_then(|s| {
+                    consume_stream(s, || stopped(cancel), on_event)
+                        .map_err(|(e, text)| (e, Some(text)))
+                });
+            match versuch {
+                Ok(a) => return Ok(a),
+                Err((e, teiltext)) => {
+                    let nochmal = teiltext.is_some()
+                        && abrisse < MAX_STREAM_ABRISSE
+                        && !e.contains("refusal")
+                        && !e.contains("content_filter")
+                        && warte_abbrechbar(
+                            Duration::from_millis(
+                                self.retry_backoff_ms.saturating_mul(1u64 << abrisse),
+                            ),
+                            cancel,
+                        );
+                    if !nochmal {
+                        return Err((e, teiltext));
+                    }
+                    abrisse += 1;
+                }
+            }
+        }
+    }
+
+    /// Der Tool-Zug eines Schritts: die Aufrufe melden, ausführen und ihre
+    /// Ergebnisse in den Verlauf schreiben.
+    ///
+    /// Die Einwürfe zu Delegation und Wiederholung kommen erst NACH den
+    /// Tool-Ergebnissen: die `tool`-Nachrichten müssen lückenlos auf ihren
+    /// Assistant-Zug folgen, erst danach darf eine User-Nachricht kommen. Je
+    /// einmal pro Lauf — ein wiederholter Einwurf wäre Nörgeln und würde selbst
+    /// Kontext kosten.
+    fn tool_zug<F>(
+        &mut self,
+        aufrufe: &[Aufruf],
+        stand: &mut Laufstand,
+        pruefpflicht: &mut Pruefpflicht,
+        on_event: &mut F,
+    ) where
+        F: FnMut(AgentEvent),
+    {
+        for aufruf in aufrufe {
+            on_event(
+                AgentEvent::new(
+                    TOOL_CALL,
+                    EventData::ToolCall {
+                        name: aufruf.name.clone(),
+                        args: aufruf.args.clone(),
+                    },
+                )
+                .with_call_id(aufruf.id.clone()),
+            );
+        }
+
+        // Nicht ausgeführte Aufrufe (kaputte Argumente) zählen nicht.
+        let ausgefuehrt = || {
+            aufrufe
+                .iter()
+                .filter(|a| a.fehler.is_none())
+                .map(|a| a.name.as_str())
+        };
+        let schrieb_selbst = pruefpflicht.vor_ausfuehrung(ausgefuehrt());
+        // Nur `read_file` zählt: grep/glob liefern Treffer-Listen,
+        // `read_file` schaufelt ganze Dateien in den Kontext — das war der
+        // beobachtete Auslöser.
+        stand.dateien_gelesen += ausgefuehrt().filter(|n| *n == "read_file").count();
+
+        let results = self.execute_tools(aufrufe);
+        pruefpflicht.nach_delegation(schrieb_selbst);
+        let mut wiederholt = false;
+
+        for (aufruf, (result, err)) in aufrufe.iter().zip(results) {
+            let Aufruf { id, name, args, .. } = aufruf;
+            if let Some(error) = err {
+                on_event(
+                    AgentEvent::new(
+                        ERROR,
+                        EventData::Error {
+                            name: Some(name.clone()),
+                            error,
+                        },
+                    )
+                    .with_call_id(id.clone()),
+                );
+            }
+            pruefpflicht.werkzeug_ergebnis(name, args, &result);
+            wiederholt |= stand.wiederholung_zaehlen(name, args, &result);
+            // Anfang UND Ende behalten: bei Test- und Build-Ausgaben steht das
+            // Entscheidende am Schluss.
+            let result = kuerze_mitte(&result, TRUNCATE_LIMIT);
+            on_event(
+                AgentEvent::new(
+                    TOOL_RESULT,
+                    EventData::ToolResult {
+                        name: name.clone(),
+                        result: result.clone(),
+                    },
+                )
+                .with_call_id(id.clone()),
+            );
+            self.verlauf().add_tool_result(id, name, &result);
+        }
+
+        if stand.kann_delegieren
+            && !stand.delegate_nudged
+            && stand.dateien_gelesen >= DELEGATE_READ_THRESHOLD
+        {
+            stand.delegate_nudged = true;
+            self.verlauf().add_user(DELEGATE_NUDGE);
+        }
+        if wiederholt && !stand.wiederholung_nudged {
+            stand.wiederholung_nudged = true;
+            self.verlauf().add_user(WIEDERHOLUNG_NUDGE);
+        }
+    }
+
+    /// Führt die Aufrufe aus -> je Aufruf (result, error). Bei >1 Aufruf und
+    /// `parallel_tools` nebenläufig; die Reihenfolge bleibt erhalten
+    /// (tool-Nachrichten zu ihren IDs).
+    ///
+    /// Ein Aufruf mit `fehler` wird nicht ausgeführt, sein Ergebnis ist dieser
+    /// Text (weich, ohne ERROR-Event — wie ein unbekanntes Tool).
+    fn execute_tools(&self, aufrufe: &[Aufruf]) -> Vec<(String, Option<String>)> {
         let tools = &self.tools;
         let cancel = self.run.cancel();
         // Unbekanntes Tool -> `Ok("ERROR: …")` (weicher Fehler, kein ERROR-Event);
         // ein fehlgeschlagener Tool-Aufruf -> `Err` (löst zusätzlich ERROR aus).
         // Nach einem Abbruch werden ausstehende Tools nicht mehr gestartet — als
         // weiches Ergebnis, damit jede tool_call-id ein Resultat behält.
-        let run_one = |name: &str, args: &Value, fehler: &Option<String>| {
-            if let Some(f) = fehler {
+        let run_one = |aufruf: &Aufruf| {
+            if let Some(f) = &aufruf.fehler {
                 return (f.clone(), None);
             }
             if stopped(cancel.as_ref()) {
@@ -1349,27 +1199,22 @@ impl Agent {
                     None,
                 );
             }
-            match tools.call(name, args.clone()) {
+            match tools.call(&aufruf.name, aufruf.args.clone()) {
                 Ok(s) => (s, None),
                 Err(e) => (format!("ERROR: {e}"), Some(e)),
             }
         };
 
-        if self.parallel_tools && parsed.len() > 1 {
+        if self.parallel_tools && aufrufe.len() > 1 {
             std::thread::scope(|scope| {
-                let handles: Vec<_> = parsed
+                let handles: Vec<_> = aufrufe
                     .iter()
-                    .zip(arg_fehler)
-                    .map(|((_, name, args), fehler)| scope.spawn(|| run_one(name, args, fehler)))
+                    .map(|aufruf| scope.spawn(|| run_one(aufruf)))
                     .collect();
                 handles.into_iter().map(|h| h.join().unwrap()).collect()
             })
         } else {
-            parsed
-                .iter()
-                .zip(arg_fehler)
-                .map(|((_, name, args), fehler)| run_one(name, args, fehler))
-                .collect()
+            aufrufe.iter().map(run_one).collect()
         }
     }
 
@@ -1546,9 +1391,8 @@ impl Agent {
             self.traced_tools = fingerabdruck;
             payload["tools"] = json!(schemas);
         }
-        #[cfg(feature = "ctxman")]
-        if let Some(ctx) = &self.context {
-            payload["ctx"] = ctx.segment_details();
+        if let Some(details) = self.verlauf().segment_details() {
+            payload["ctx"] = details;
         }
         AgentEvent::structured(CONTEXT_SNAPSHOT, payload, task_id, source)
     }
@@ -1586,6 +1430,119 @@ fn inhalt_hash(text: &str) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut h);
     h.finish()
+}
+
+/// Was ein Lauf über seine Schritte hinweg mitführt. Jeder Lauf beginnt
+/// frisch (`drive_inner`).
+struct Laufstand {
+    /// Vom Provider gemessene Prompt-Größe des letzten Calls (0 = unbekannt
+    /// bzw. seit der letzten Kompaktierung nicht neu gemessen).
+    gemessen: u64,
+    /// Ab dieser Verlaufslänge darf wieder kompaktiert werden (siehe
+    /// [`COMPACT_PAUSE`]); 0 = der erste Versuch ist immer frei.
+    naechste_kompaktierung: usize,
+    /// Größe der Tool-Schemas. Sie stecken in `gemessen`, lassen sich aber
+    /// durch keine Kompaktierung verkleinern — sie werden abgezogen, sonst
+    /// verdichtete ein Agent mit vielen (MCP-)Tools in jedem Schritt.
+    schema_tokens: usize,
+    /// Delegations-Einwurf: nur sinnvoll, wenn es auch ein `task`-Tool gibt.
+    /// Kein eigener Schalter — die Registry weiß es bereits, und ein Sub-Agent
+    /// (der `task` nie hat) soll den Einwurf nie sehen.
+    kann_delegieren: bool,
+    dateien_gelesen: usize,
+    delegate_nudged: bool,
+    /// (Tool, Argumente) -> (Hash des letzten Ergebnisses, wie oft in Folge gleich).
+    wiederholungen: HashMap<(String, String), (u64, usize)>,
+    wiederholung_nudged: bool,
+}
+
+impl Laufstand {
+    fn neu(tools: &ToolRegistry) -> Self {
+        Laufstand {
+            gemessen: 0,
+            naechste_kompaktierung: 0,
+            schema_tokens: tools
+                .schemas()
+                .map(|s| count_tokens_text(&serde_json::to_string(s).unwrap_or_default()))
+                .unwrap_or(0),
+            kann_delegieren: tools.has("task"),
+            dateien_gelesen: 0,
+            delegate_nudged: false,
+            wiederholungen: HashMap::new(),
+            wiederholung_nudged: false,
+        }
+    }
+
+    /// Zählt, wie oft `name(args)` in Folge dasselbe `result` lieferte; `true`
+    /// ab [`WIEDERHOLUNG_SCHWELLE`].
+    fn wiederholung_zaehlen(&mut self, name: &str, args: &Value, result: &str) -> bool {
+        let hash = inhalt_hash(result);
+        let zaehler = self
+            .wiederholungen
+            .entry((name.to_string(), args.to_string()))
+            .or_insert((hash, 0));
+        if zaehler.0 == hash {
+            zaehler.1 += 1;
+        } else {
+            *zaehler = (hash, 1);
+        }
+        zaehler.1 >= WIEDERHOLUNG_SCHWELLE
+    }
+}
+
+/// Ein Tool-Aufruf des Modells, fertig zum Ausführen. Vom Tool-Call-Value
+/// bleibt nur die id (für das Pairing mit der `tool`-Nachricht).
+struct Aufruf {
+    id: String,
+    name: String,
+    args: Value,
+    /// Gesetzt bei kaputten Argumenten: der Aufruf wird nicht ausgeführt, das
+    /// ist sein (weiches) Ergebnis.
+    fehler: Option<String>,
+}
+
+/// Macht aus den tool_calls einer Antwort ausführbare [`Aufruf`]e.
+/// `truncated`: die Antwort wurde an der Ausgabegrenze abgeschnitten — dann
+/// sind kaputte Argumente die Folge davon und keine JSON-Schlamperei.
+fn aufrufe_parsen(tool_calls: &[Value], truncated: bool) -> Vec<Aufruf> {
+    tool_calls
+        .iter()
+        .map(|tc| {
+            let args_str = tc["function"]["arguments"].as_str().unwrap_or("{}");
+            // Nicht still durch `{}` ersetzen: das Tool meldete dann ein
+            // fehlendes Pflichtfeld, und das Modell suchte den Fehler an der
+            // falschen Stelle.
+            let (args, fehler) = match serde_json::from_str::<Value>(args_str) {
+                Ok(v) => (v, None),
+                Err(_) if truncated => (json!({}), Some(ABGESCHNITTENER_AUFRUF.to_string())),
+                Err(e) => (
+                    json!({}),
+                    Some(format!(
+                        "ERROR: Die Argumente dieses Tool-Aufrufs sind kein gültiges \
+                         JSON ({e}); er wurde NICHT ausgeführt. Wiederhole ihn mit \
+                         gültigem JSON."
+                    )),
+                ),
+            };
+            Aufruf {
+                id: tc["id"].as_str().unwrap_or("").to_string(),
+                name: tc["function"]["name"].as_str().unwrap_or("").to_string(),
+                args,
+                fehler,
+            }
+        })
+        .collect()
+}
+
+/// Ergebnis eines Modell-Zugs (siehe [`Agent::modell_zug`]); steht bereits im
+/// Verlauf.
+struct ModellAntwort {
+    content: Option<String>,
+    tool_calls: Vec<Value>,
+    /// An der Ausgabegrenze abgeschnitten ([`Chunk::truncated`]).
+    truncated: bool,
+    /// Der Stop-Knopf war nach dem Stream gedrückt.
+    abgebrochen: bool,
 }
 
 /// Eine vollständig empfangene Modell-Antwort (siehe [`consume_stream`]).
