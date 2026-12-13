@@ -90,7 +90,7 @@ pub trait GraphGateway: Send + Sync {
 ///
 /// Gibt bei einem Fehlschlag eine Meldung zurück, die der Aufrufer als
 /// Warnung anzeigt (Runner: `WorkProgress::Note`; CLI: stderr) — dieselbe
-/// Haltung wie `GraphAgent::record_episode` in agentkit_graph: ein nicht
+/// Haltung wie beim Graph-Schreiben der Konsolidierung in agentkit_graph: ein nicht
 /// schreibbarer oder nicht erreichbarer Graph darf bereits abgeschlossene
 /// Arbeit nicht entwerten, der Lauf bricht deshalb NICHT ab.
 pub(crate) fn promote_after_completion(

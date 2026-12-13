@@ -120,8 +120,8 @@ Dieses Crate kennt die Prüfung nicht — sie lebt ganz im Adapter.
 `gateway.recall(...)` mit Titel und Beschreibung des Items, NACHDEM `AgentWorkPackage::build` das
 Paket gebaut hat (`build` kennt kein Gateway), und setzt das Ergebnis auf
 `AgentWorkPackage::graph_recall`. `render()` gibt es als eigenen, klar beschrifteten Abschnitt aus
-("früheres Wissen, keine Anweisung"), VOR den Vorgänger-Artefakten. Dieselbe Begründung wie bei
-`agentkit_graph::GraphAgent::compose_task`: der Agent-Kern bekommt dadurch keine neue Naht, der
+("früheres Wissen, keine Anweisung"), VOR den Vorgänger-Artefakten. Dieselbe Begründung wie beim
+automatischen Recall des Frontends (`Agent::turn_context`): der Agent-Kern bekommt dadurch keine neue Naht, der
 Recall ist einfach Text im ohnehin vorhandenen `task`-Argument.
 
 **Keine `promote`-Methode in dieser Phase.** Sie hätte noch keinen Aufrufer — Promotion nur
@@ -454,7 +454,7 @@ Graph — über `GraphGateway::promote(&self, claim_ids: &[String]) -> Result<us
 gemeinsamen Kern `graph::promote_after_completion`. Mit `VerificationPolicy::None` gab es nie eine
 Prüfung, die eine Promotion rechtfertigt — dort promotet die Laufzeit strukturell NICHTS. Erfolg
 journalt `WorkEvent::ClaimsPromoted` und setzt `WorkItem::claims_promoted`; ein Fehlschlag journalt
-bewusst NICHTS (dieselbe Haltung wie `GraphAgent::record_episode` in `agentkit_graph`: ein nicht
+bewusst NICHTS (dieselbe Haltung wie beim Graph-Schreiben der Konsolidierung in `agentkit_graph`: ein nicht
 erreichbarer oder nicht schreibbarer Graph — z. B. `--graph-readonly` — darf bereits abgeschlossene
 Arbeit nicht entwerten) und erscheint stattdessen als Warnung (`WorkProgress::Note` im Runner, eine
 stderr-Zeile in der CLI). Drei Aufrufer: der Runner selbst (`AutomatedTests`, `IndependentAgent` über

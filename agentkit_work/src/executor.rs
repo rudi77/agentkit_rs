@@ -72,8 +72,8 @@ pub struct AgentWorkPackage {
     /// Executor ruft (siehe `runner::run_attempt`).
     ///
     /// Landet als eigener Abschnitt im Auftragstext (`render`), nicht als
-    /// eigenes Kontext-Segment: dieselbe Begründung wie bei
-    /// `agentkit_graph::GraphAgent::compose_task` — der Agent-Kern bekommt
+    /// eigenes Kontext-Segment: dieselbe Begründung wie beim
+    /// automatischen Recall des Frontends (`Agent::turn_context`): der Agent-Kern bekommt
     /// dadurch keine neue Naht, der Recall ist einfach Text im ohnehin
     /// vorhandenen `task`-Argument von `Agent::run_cb`.
     pub graph_recall: Option<String>,

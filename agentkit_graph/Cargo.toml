@@ -22,11 +22,6 @@ default = []
 openai = ["agentkit/openai"]
 ctxman = ["agentkit/ctxman"]
 
-# Beispiel: ein einzelner Agent mit Recall + Working Graph (FakeLlm, offline).
-[[example]]
-name = "graph_agent"
-path = "examples/graph_agent.rs"
-
 # Beispiel: zwei Agenten teilen sich einen Working Graph (FakeLlm, offline).
 [[example]]
 name = "shared_swarm_graph"

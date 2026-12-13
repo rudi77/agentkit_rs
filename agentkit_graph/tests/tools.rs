@@ -2,7 +2,9 @@
 
 use std::sync::Arc;
 
-use agentkit::ToolRegistry;
+use agentkit::llm::Chunk;
+use agentkit::testing::FakeLlm;
+use agentkit::{Agent, Llm, ToolRegistry};
 use agentkit_graph::store::GraphStore;
 use agentkit_graph::{
     register_graph_tools, ClaimStatus, GraphAccess, GraphLayer, GraphScope, GraphTarget, GraphView,
@@ -683,4 +685,33 @@ fn zwei_dokumente_von_der_datei_bis_zur_gegenueberstellung() {
         "{evidenz}"
     );
     std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn der_agent_schreibt_ueber_das_tool_in_den_graphen() {
+    let access = GraphAccess::session("tester", "ws", "run-1");
+    let store = Arc::new(GraphStore::in_memory());
+    let mut tools = ToolRegistry::new();
+    register_graph_tools(&mut tools, store.clone(), access.clone());
+
+    // Zug 1: das Modell merkt sich eine Beobachtung. Zug 2: es antwortet.
+    let llm = Arc::new(FakeLlm::new(vec![
+        vec![Chunk::tool(
+            0,
+            "c1",
+            "graph_remember",
+            r#"{"subject":"Test T-41","predicate":"belegt","object":"Hypothese H-12","confidence":0.9}"#,
+        )],
+        vec![Chunk::text("Habe ich mir gemerkt.")],
+    ]));
+    let mut agent = Agent::new(llm as Arc<dyn Llm>, tools);
+    let antwort = agent.run("Merke dir das Testergebnis.");
+    assert_eq!(antwort, "Habe ich mir gemerkt.");
+
+    let index = store.snapshot();
+    assert_eq!(index.claim_count(), 1);
+    let claim = index.claims().next().unwrap();
+    assert_eq!(claim.predicate, "belegt");
+    assert_eq!(claim.created_by.as_str(), "agent:tester");
+    assert!((claim.confidence - 0.9).abs() < 1e-6);
 }
