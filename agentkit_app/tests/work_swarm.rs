@@ -711,3 +711,98 @@ fn abgeliefertes_ergebnis_ueberlebt_einen_schwarm_ohne_konsens() {
 
     std::fs::remove_dir_all(&ws).ok();
 }
+
+/// #142: Auch ein Schwarm-Mitglied hat ein eigenes Belegbuch. Eine Aussage,
+/// deren Belegstelle aus einer gelesenen Datei stammt, bekommt die fremde
+/// Quelle `work_item` (promotbar); eine erfundene bleibt `agent_turn`.
+#[cfg(feature = "graph")]
+#[test]
+fn schwarm_mitglied_belegt_aussagen_mit_gelesenen_dateien() {
+    use agentkit_app::{GraphAccess, GraphStore, WorkGraphAdapter};
+
+    let ws = workspace("belege");
+    std::fs::write(
+        std::path::Path::new(&ws).join("notiz.txt"),
+        "Die Konstante MAX_RETRY steht auf fuenf Versuche.\n",
+    )
+    .unwrap();
+    let graph = Arc::new(GraphStore::in_memory());
+    let gateway: Arc<dyn agentkit_work::GraphGateway> = Arc::new(WorkGraphAdapter {
+        store: graph.clone(),
+        access: GraphAccess::project("agentkit", "work:demo/R-1", &[]),
+        user: None,
+    });
+    let llm = PerAgentLlm::new(vec![
+        (
+            "explorer-a",
+            vec![
+                vec![Chunk::tool(0, "r1", "read_file", r#"{"path":"notiz.txt"}"#)],
+                vec![Chunk::tool(
+                    0,
+                    "c1",
+                    "work_claim",
+                    r#"{"claims":[
+                        {"subject":"MAX_RETRY","predicate":"steht auf","object":"fuenf",
+                         "excerpt":"Konstante MAX_RETRY steht auf fuenf Versuche"},
+                        {"subject":"Mond","predicate":"besteht aus","object":"Käse",
+                         "excerpt":"Der Mond besteht nachweislich aus Käse."}]}"#,
+                )],
+                vec![Chunk::tool(
+                    0,
+                    "p1",
+                    "swarm_propose",
+                    r#"{"proposal":"Befund steht"}"#,
+                )],
+                vec![Chunk::text("Vorschlag eingereicht.")],
+            ],
+        ),
+        (
+            "explorer-b",
+            vec![
+                vec![Chunk::tool(
+                    0,
+                    "v1",
+                    "swarm_vote",
+                    r#"{"proposal_id":"msg-2","approve":true}"#,
+                )],
+                vec![Chunk::text("Zugestimmt.")],
+            ],
+        ),
+    ]);
+    let executor = SwarmWorkExecutor {
+        llm,
+        approve: allow_all(),
+        cancel: new_cancel(),
+        dry_run: false,
+        shell_timeout: 30,
+        project_instructions: false,
+    };
+    let mut ctx = tool_ctx(&ws);
+    ctx.gateway = Some(gateway);
+    let result = executor.execute(
+        &package(swarm_item("discovery"), &ws),
+        ctx,
+        Arc::new(WorkStore::in_memory()),
+        &mut |_ev| {},
+    );
+    assert!(result.is_ok(), "{}", result.unwrap_err());
+
+    let index = graph.snapshot();
+    let quelltyp = |name: &str| {
+        let entity = &index
+            .entities()
+            .find(|e| e.canonical_name == name)
+            .unwrap_or_else(|| panic!("keine Entity '{name}'"))
+            .id;
+        let claim = index.claims().find(|c| &c.subject == entity).unwrap();
+        index
+            .source(&claim.source_ids[0])
+            .unwrap()
+            .source_type
+            .clone()
+    };
+    assert_eq!(quelltyp("MAX_RETRY"), "work_item");
+    assert_eq!(quelltyp("Mond"), agentkit_graph::SELF_SOURCE);
+
+    std::fs::remove_dir_all(&ws).ok();
+}

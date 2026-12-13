@@ -214,6 +214,20 @@ impl GraphEvidence {
     pub fn witness_user(&self, text: &str) {
         self.0.push(USER_STATEMENT, None, None, text);
     }
+
+    /// Hängt das Buch an alle Tools, die JETZT in `tools` stehen — für eine
+    /// Registry, in die die Graph-Tools nicht schreibend kommen und deshalb
+    /// selbst nicht mitschneiden: die eines Work-Agenten, dessen einziger
+    /// Schreibweg `work_claim` ist (`agentkit_app::work_graph`).
+    pub fn watch(&self, tools: &mut ToolRegistry) {
+        self.0.watch(tools);
+    }
+
+    /// Ob `excerpt` wörtlich in etwas steht, das dieses Buch gesehen hat —
+    /// dieselbe Prüfung, mit der `graph_remember` eine Belegstelle anerkennt.
+    pub fn confirms(&self, excerpt: &str) -> bool {
+        self.0.find(excerpt).is_some()
+    }
 }
 
 /// Die Datei, die ein Aufruf gelesen hat — so, wie das Modell sie genannt hat.

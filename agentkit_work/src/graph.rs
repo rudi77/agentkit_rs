@@ -71,7 +71,9 @@ pub trait GraphGateway: Send + Sync {
     /// Übernimmt vorläufige Claims aus dem Working Graph ins dauerhafte
     /// Wissen (Canonical Graph), nach bestandener Verifikation eines Work
     /// Items (§11, Phase 5b). Gibt die Anzahl tatsächlich promoteter Claims
-    /// zurück; `Err` ist ein weicher Fehler — der Aufrufer meldet ihn als
+    /// zurück — weniger als `claim_ids.len()` heißt: den Rest hat der Graph
+    /// bewusst vorläufig gelassen (z. B. ohne geprüften Beleg), kein
+    /// Fehlschlag; `Err` ist ein weicher Fehler — der Aufrufer meldet ihn als
     /// Warnung, das Work Item bleibt trotzdem `Completed` (siehe
     /// [`promote_after_completion`]).
     fn promote(&self, claim_ids: &[String]) -> Result<usize, String>;
@@ -117,7 +119,11 @@ pub(crate) fn promote_after_completion(
     }
 
     match gateway.promote(&claim_ids) {
-        Ok(_) => {
+        Ok(promoted) => {
+            let total = claim_ids.len();
+            // `ClaimsPromoted` heißt „Promotionsschritt abgeschlossen", nicht
+            // „alle kanonisch": was der Graph vorläufig ließ, bekäme auch bei
+            // einem neuen Versuch kein anderes Urteil.
             if let Err(e) = store.submit(WorkEvent::ClaimsPromoted {
                 item: item_id.to_string(),
                 claim_ids,
@@ -128,7 +134,13 @@ pub(crate) fn promote_after_completion(
                      journalt werden ({e}) — ein späterer Resume versucht es erneut."
                 ));
             }
-            None
+            (promoted < total).then(|| {
+                format!(
+                    "Item '{item_id}': {} von {total} Aussage(n) nicht promotet (vom Graphen \
+                     abgelehnt, z. B. ohne geprüften Beleg) — sie bleiben vorläufig.",
+                    total - promoted
+                )
+            })
         }
         Err(e) => Some(format!("Item '{item_id}': Claims nicht promotet — {e}")),
     }
