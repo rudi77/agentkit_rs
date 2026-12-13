@@ -102,6 +102,15 @@ zweiter, provenienzloser Schreibweg wäre schlimmer als gar keiner. Die vergeben
 Versuch darf `work_claim` mehrfach aufrufen) und überleben damit Checkpoint und Neustart wie jedes
 andere Ereignis.
 
+**Promotbar ist nur eine belegte Aussage.** Tripel und `excerpt` schreibt das Modell; der Adapter
+in `agentkit_app/src/work_graph.rs` gibt einer Aussage deshalb nur dann eine fremde Quelle
+(`work_item`), wenn ihr `excerpt` wörtlich in einem Tool-Ergebnis desselben Versuchs steht
+(dieselbe Prüfung wie `graph_remember`, ein eigenes Belegbuch je Versuch). Ohne Treffer wird sie
+als eigene Aussage des Modells (`agent_turn`) festgehalten; die Promotion nach bestandener
+Verifikation überspringt sie, ohne dass das als Fehlschlag zählt. Dieses Crate bleibt davon
+unberührt — die Prüfung lebt ganz im Adapter. Grenze: Schwarm-Mitglieder (`SwarmWorkExecutor`)
+bauen ihre Registry selbst und haben kein Belegbuch; ihre Aussagen bleiben unbelegt.
+
 **Der Recall landet im Auftragstext, nicht als eigenes Kontext-Segment.** Der Runner ruft
 `gateway.recall(...)` mit Titel und Beschreibung des Items, NACHDEM `AgentWorkPackage::build` das
 Paket gebaut hat (`build` kennt kein Gateway), und setzt das Ergebnis auf

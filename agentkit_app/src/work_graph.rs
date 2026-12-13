@@ -27,14 +27,86 @@
 //! - `agent_id`/`created_by` kommen automatisch aus `access.principal`
 //!   (gesetzt über [`GraphAccess::as_principal`] mit `prov.agent_id`) — der
 //!   Autor ist der WIRKLICHE Work-Agent, nicht "work" oder der Runtime-Prozess.
+//!
+//! # Belegprüfung (#142)
+//!
+//! Tripel und Belegstelle schreibt das Modell. Wäre `work_item` pauschal eine
+//! fremde Quelle, machte jede bestandene Policy beliebigen Modelltext
+//! kanonisch — auch solchen, den die Prüfung gar nicht berührt hat. Deshalb
+//! gilt dieselbe Regel wie bei `graph_remember`: Quellentyp `work_item` (und
+//! damit promotbar) nur, wenn die Belegstelle wörtlich in einem Tool-Ergebnis
+//! DIESES Versuchs steht; sonst [`SELF_SOURCE`] mit denselben übrigen Feldern.
+//! Das Buch dafür hängt [`with_attempt_evidence`] an die Registry jedes
+//! Work-Agenten — ein eigenes je Versuch, sodass ein Versuch sich nicht mit
+//! den Ergebnissen eines anderen belegen kann.
 
+use std::cell::RefCell;
 use std::sync::Arc;
 
+use agentkit::{ExtraToolCtx, ExtraTools, ToolRegistry};
 use agentkit_graph::{
-    ClaimDraft, GraphAccess, GraphFederation, GraphQuery, GraphStore, GraphWriteCommand,
-    SourceDraft,
+    ClaimDraft, GraphAccess, GraphEvidence, GraphFederation, GraphQuery, GraphStore,
+    GraphWriteCommand, SourceDraft, SELF_SOURCE,
 };
 use agentkit_work::{ClaimText, GraphGateway, WorkProvenance};
+
+thread_local! {
+    /// Das Belegbuch des Versuchs, dessen `work_claim` gerade auf diesem
+    /// Thread läuft. Ein Thread-Local statt eines Felds am Adapter: der
+    /// Adapter ist EIN Objekt für alle Versuche und Worker-Threads, und der
+    /// Port (`GraphGateway::record_claims`) trägt kein Buch — `work_claim`
+    /// ruft den Adapter aber synchron aus seinem Tool-Aufruf heraus, also auf
+    /// dem Thread, auf dem der Wrapper aus [`with_attempt_evidence`] das Buch
+    /// gesetzt hat.
+    static ATTEMPT_EVIDENCE: RefCell<Option<GraphEvidence>> = const { RefCell::new(None) };
+}
+
+/// Setzt das Buch für die Dauer eines `work_claim`-Aufrufs und stellt den
+/// vorigen Stand auch dann wieder her, wenn das Tool panikt.
+struct EvidenceScope(Option<GraphEvidence>);
+
+impl EvidenceScope {
+    fn enter(evidence: &GraphEvidence) -> Self {
+        EvidenceScope(ATTEMPT_EVIDENCE.replace(Some(evidence.clone())))
+    }
+}
+
+impl Drop for EvidenceScope {
+    fn drop(&mut self) {
+        ATTEMPT_EVIDENCE.set(self.0.take());
+    }
+}
+
+/// Ob `excerpt` im Buch des laufenden Versuchs wörtlich vorkommt. Ohne Buch
+/// (z. B. ein Schwarm-Mitglied mit eigener Registry) belegt nichts.
+fn attempt_confirms(excerpt: &str) -> bool {
+    ATTEMPT_EVIDENCE.with_borrow(|evidence| {
+        evidence
+            .as_ref()
+            .is_some_and(|evidence| evidence.confirms(excerpt))
+    })
+}
+
+/// Hängt vor `inner` ein eigenes Belegbuch an die Registry jedes
+/// Work-Agenten: es schneidet die Tools mit, die zu diesem Zeitpunkt schon
+/// registriert sind (Coding-Tools; `work_*` zählt nicht, siehe
+/// `agentkit_graph`), und steht `work_claim` während seines Aufrufs zur
+/// Verfügung. Die Work-Tools registriert der Executor VOR dieser Closure.
+pub fn with_attempt_evidence(inner: Option<ExtraTools>) -> ExtraTools {
+    Arc::new(move |registry: &mut ToolRegistry, ctx: &ExtraToolCtx| {
+        let evidence = GraphEvidence::default();
+        evidence.watch(registry);
+        registry.wrap("work_claim", |claim| {
+            Arc::new(move |args| {
+                let _scope = EvidenceScope::enter(&evidence);
+                claim(args)
+            })
+        });
+        if let Some(inner) = &inner {
+            inner(registry, ctx);
+        }
+    })
+}
 
 /// Verbindet einen offenen Wissensgraphen mit der Work-Runtime.
 pub struct WorkGraphAdapter {
@@ -74,9 +146,23 @@ impl GraphGateway for WorkGraphAdapter {
                     .to_string(),
             );
         }
+        // Eine Aussage ohne geprüften Beleg (siehe Moduldoku) bleibt
+        // vorläufig — das ist ihr vorgesehener Ausgang, kein Fehlschlag. Als
+        // Fehler gemeldet, journalte die Laufzeit kein `ClaimsPromoted`, und
+        // jeder Resume versuchte es erneut, ohne je etwas zu ändern.
+        let index = self.store.snapshot();
+        let unbelegt = |claim_id: &String| {
+            index.claim(claim_id).is_some_and(|claim| {
+                !claim
+                    .source_ids
+                    .iter()
+                    .filter_map(|id| index.source(id))
+                    .any(|source| source.is_foreign())
+            })
+        };
         let mut promoted = 0usize;
         let mut failures = Vec::new();
-        for claim_id in claim_ids {
+        for claim_id in claim_ids.iter().filter(|id| !unbelegt(id)) {
             match self.store.submit(
                 GraphWriteCommand::PromoteClaim {
                     claim_id: claim_id.clone(),
@@ -111,7 +197,9 @@ impl GraphGateway for WorkGraphAdapter {
 
         let mut ids = Vec::with_capacity(claims.len());
         for claim in claims {
-            let mut source = SourceDraft::new("work_item")
+            let belegt = claim.excerpt.as_deref().is_some_and(attempt_confirms);
+            let source_type = if belegt { "work_item" } else { SELF_SOURCE };
+            let mut source = SourceDraft::new(source_type)
                 .tool_call(&format!("{}/{}", prov.work_item_id, prov.attempt_id));
             if let Some(path) = prov.artifact_paths.first() {
                 source = source.artifact(path);

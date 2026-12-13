@@ -6770,6 +6770,13 @@ fn work_frontend_tools(
              (cargo build --features graph)."
         );
     }
+    // Mit Graph braucht `work_claim` das Belegbuch des Versuchs, sonst bleibt
+    // jede Aussage unbelegt und nicht promotbar (`work_graph`-Moduldoku).
+    #[cfg(feature = "graph")]
+    if graph_gateway.is_some() {
+        let tools = agentkit_app::work_graph::with_attempt_evidence(extras.build());
+        return (Some(tools), graph_gateway);
+    }
     (extras.build(), graph_gateway)
 }
 

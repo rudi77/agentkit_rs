@@ -484,8 +484,13 @@ dem agentkit_graph-PRD, weicht aber an mehreren Stellen bewusst davon ab:
   Stempel, ein reiner Leser beim nächsten Öffnen.
 - **Das Beförderungs-Gate stützt sich auf den Quellentyp**, nicht auf einen neuen
   Zustand. Kein Tool hat ein Argument dafür; gesetzt wird er nur von Laufzeit-Code.
-  `work_item`-Quellen des Work-Adapters gelten als fremd: dort befördert die
-  Laufzeit nach abgeschlossenem Item, nicht das Modell.
+  Der Work-Adapter (`agentkit_app/src/work_graph.rs`) vergibt eine
+  `work_item`-Quelle nur, wenn die Belegstelle wörtlich in einem Tool-Ergebnis
+  des Versuchs steht — dieselbe Prüfung wie bei `graph_remember`, über
+  `GraphEvidence::watch`/`confirms` mit einem eigenen Buch je Versuch. Sonst
+  bleibt es bei `agent_turn`: die Aussage wird festgehalten, die Promotion nach
+  bestandener Verifikation lässt sie aber vorläufig. Eine bestandene Policy
+  belegt nur die Arbeit, nicht jeden Satz, den das Modell dabei meldet.
 - **Die Belegprüfung ist ein wörtlicher Abgleich, kein Wahrheitsbeweis.** Sie hebt
   die Schwelle von „das Modell sagt es" auf „ein Tool hat es geliefert". Wer eine
   Datei schreibt und wieder liest, kann sich selbst zitieren. Nicht als Beleg zählen
