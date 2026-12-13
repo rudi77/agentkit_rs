@@ -266,19 +266,3 @@ fn leerer_treffer_rendert_ein_leeres_element() {
         "<graph-context revision=\"4\"/>"
     );
 }
-
-#[test]
-fn evidence_liefert_die_quellen_eines_claims() {
-    let (store, access) = kette();
-    let id = schreibe(&store, &access, "Neu", "belegt durch", "Testlauf", 0.6);
-    let index = store.snapshot();
-
-    let quellen = retrieval::evidence(&index, &id);
-    assert_eq!(quellen.len(), 1);
-    assert_eq!(quellen[0].source_type, "document");
-    assert_eq!(
-        quellen[0].agent_id.as_ref().map(|a| a.as_str()),
-        Some("agent:tester")
-    );
-    assert!(retrieval::evidence(&index, "C-999").is_empty());
-}

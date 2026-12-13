@@ -51,7 +51,6 @@
 //! ```
 
 pub mod access;
-pub mod agent;
 pub mod cli;
 pub mod compare;
 pub mod consolidate;
@@ -70,7 +69,6 @@ pub mod trust;
 pub mod write;
 
 pub use access::GraphAccess;
-pub use agent::{GraphAgent, RecallPolicy};
 pub use consolidate::{consolidate, ConsolidationPolicy, ConsolidationReport, CONTEXT_FACT_SOURCE};
 pub use error::GraphError;
 pub use evidence::{GraphEvidence, USER_STATEMENT};
@@ -81,7 +79,7 @@ pub use model::{
     GraphLayer, GraphRevision, GraphScope, GraphSource, GraphTarget, GraphView, Retraction,
     SourceId, PROJECT_SCOPE_ID, SELF_SOURCE, USER_SCOPE_ID,
 };
-pub use retrieval::{GraphQuery, ScoredClaim, Subgraph};
+pub use retrieval::{GraphQuery, RecallPolicy, ScoredClaim, Subgraph};
 pub use store::{GraphIndex, GraphStats, GraphStore, BUNDLE_INDEX, JOURNAL_FILE, MIGRATED_JOURNAL};
 pub use tools::{register_federated_graph_tools, register_graph_tools, GRAPH_SYSTEM};
 pub use write::{

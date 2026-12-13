@@ -398,6 +398,12 @@ dem agentkit_graph-PRD, weicht aber an mehreren Stellen bewusst davon ab:
   vorangestellte Ausschnitt funktioniert mit und ohne ctxman, im CLI wie im Schwarm.
   (ctxmans `Segment.kind` ist übrigens ein freier `String`, ein `SegmentKind::GraphContext`
   wäre also auch dort unnötig — die Integration bleibt aber Phase 2.)
+- **Kein `GraphAgent`-Wrapper.** Ein früherer Wrapper um `agentkit::Agent` stellte den
+  Recall voran und schrieb nach dem Zug eine Episode; im Produktivpfad hat ihn nie
+  jemand benutzt. Der Recall läuft über die Naht `Agent::turn_context`
+  (`agentkit_app::graph_turn_context`), nur mit `RecallPolicy` als Grenzen. Ebenso
+  entfallen ist `retrieval::evidence`; die Provenance liefern `GraphFederation::evidence`
+  und das Tool `graph_evidence`.
 - **Unscharfer Treffer über Wortstämme** (5 Zeichen). Rein exakter Token-Vergleich
   verfehlt auf Deutsch genau die Fragen, die ein Agent wirklich stellt („parallelen
   Tool-Aufrufen" vs. „Parallele Tool-Aufrufe"). Keine Embeddings, kein Volltextindex —
@@ -562,7 +568,6 @@ klein budgetiert (Default 12 Aussagen / 800 Tokens).
 cargo test  --manifest-path agentkit_graph/Cargo.toml                 # offline, kein Netz
 cargo test  --manifest-path agentkit_graph/Cargo.toml --test promotion
 cargo clippy --manifest-path agentkit_graph/Cargo.toml --all-targets
-cargo run   --manifest-path agentkit_graph/Cargo.toml --example graph_agent
 cargo run   --manifest-path agentkit_graph/Cargo.toml --example shared_swarm_graph
 ```
 
@@ -572,7 +577,7 @@ sich als Spezifikation: `store.rs` (Schreibpfad), `parallel_reads.rs` (Nebenläu
 `retract.rs` (verlernen), `concurrent_writers.rs` (mehrere Prozesse auf einem Bundle),
 `federation.rs` (Projekt- und Benutzer-Ebene), `cli.rs` (das Verb `agentkit graph`),
 `consolidate.rs` (Konsolidierung und Aufräumen),
-`tools.rs` (was das Modell darf), `agent.rs` (der Wrapper),
+`tools.rs` (was das Modell darf),
 `okf_konformitaet.rs` (was der ECHTE Schreibpfad auf die Platte legt, geprüft gegen die
 in Rust nachgebildeten Regeln des Referenz-Validators — inklusive der Warnungen, nicht
 nur der drei harten Fehlerklassen).

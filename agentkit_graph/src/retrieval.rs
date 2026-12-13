@@ -20,9 +20,45 @@ use agentkit::count_tokens_text;
 
 use crate::model::{
     id_order, normalize, tokens, ClaimStatus, EntityId, GraphClaim, GraphEntity, GraphRevision,
-    GraphSource, GraphView,
+    GraphView,
 };
 use crate::store::GraphIndex;
+
+/// Wie viel Graph vor den Auftrag gestellt wird — und ob der Zug protokolliert wird.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RecallPolicy {
+    /// Recall vor jedem Zug. `false` = nur die Tools, kein automatischer Ausschnitt.
+    pub automatic_recall: bool,
+    pub max_claims: usize,
+    /// Bewusst klein: der automatische Recall ist ein Anstoß, keine Wissensdumpe.
+    /// Für alles Weitere hat das Modell `graph_search`.
+    pub max_tokens: usize,
+    /// Nach dem Zug eine Episode schreiben (nur mit Schreibziel).
+    pub record_episode: bool,
+}
+
+impl Default for RecallPolicy {
+    fn default() -> Self {
+        RecallPolicy {
+            automatic_recall: true,
+            max_claims: 12,
+            max_tokens: 800,
+            record_episode: true,
+        }
+    }
+}
+
+impl RecallPolicy {
+    /// Nur Tools, kein automatischer Recall und keine Episoden.
+    pub fn tools_only() -> Self {
+        RecallPolicy {
+            automatic_recall: false,
+            max_claims: 0,
+            max_tokens: 0,
+            record_episode: false,
+        }
+    }
+}
 
 /// Obergrenze für automatisch bestimmte Seeds. Mehr Startpunkte heißt fast immer
 /// mehr Rauschen statt mehr Antwort.
@@ -291,20 +327,6 @@ pub fn neighborhood(
         .collect();
     result.claims = kept;
     result
-}
-
-/// Die Quellen eines Claims (Provenance-Abfrage).
-pub fn evidence(index: &GraphIndex, claim_id: &str) -> Vec<Arc<GraphSource>> {
-    index
-        .claim(claim_id)
-        .map(|claim| {
-            claim
-                .source_ids
-                .iter()
-                .filter_map(|id| index.source(id).cloned())
-                .collect()
-        })
-        .unwrap_or_default()
 }
 
 /// Exakte Tokens plus ihre Stämme. Beide Overlap-Stellen (Seeds und Ranking)
