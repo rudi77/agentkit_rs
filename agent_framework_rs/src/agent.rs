@@ -797,27 +797,8 @@ impl Agent {
 
         self.verlauf().add_user(task);
 
-        // Delegations-Einwurf: nur sinnvoll, wenn es auch ein `task`-Tool gibt.
-        // Kein eigener Schalter — die Registry weiß es bereits, und ein Sub-Agent
-        // (der `task` nie hat) soll den Einwurf nie sehen.
-        let kann_delegieren = self.tools.has("task");
-        let mut dateien_gelesen = 0usize;
-        let mut delegate_nudged = false;
-
         let mut abgeschnitten_nudged = false;
-        // (Tool, Argumente) -> (Hash des letzten Ergebnisses, wie oft in Folge gleich).
-        let mut wiederholungen: HashMap<(String, String), (u64, usize)> = HashMap::new();
-        let mut wiederholung_nudged = false;
-
-        let mut stand = Laufstand {
-            gemessen: 0,
-            naechste_kompaktierung: 0,
-            schema_tokens: self
-                .tools
-                .schemas()
-                .map(|s| count_tokens_text(&serde_json::to_string(s).unwrap_or_default()))
-                .unwrap_or(0),
-        };
+        let mut stand = Laufstand::neu(&self.tools);
 
         for step in 1..=self.max_steps {
             if stopped(cancel) {
@@ -893,115 +874,9 @@ impl Agent {
                 return self.abbrechen("vor Tool-Aufruf".to_string(), &tool_calls, &mut on_event);
             }
 
-            // 3) Tools ausführen — mehrere Tool-Calls (optional) nebenläufig,
-            //    Reihenfolge bleibt erhalten (tool-Nachrichten zu ihren IDs).
-            //    Wir behalten nur die tool_call-id (für das Pairing), nicht den
-            //    ganzen Tool-Call-Value.
-            let mut parsed: Vec<(String, String, Value)> = Vec::with_capacity(tool_calls.len());
-            // Je Aufruf: kaputte Argumente -> weiches Ergebnis statt Ausführung.
-            let mut arg_fehler: Vec<Option<String>> = Vec::with_capacity(tool_calls.len());
-            for tc in &tool_calls {
-                let id = tc["id"].as_str().unwrap_or("").to_string();
-                let name = tc["function"]["name"].as_str().unwrap_or("").to_string();
-                let args_str = tc["function"]["arguments"].as_str().unwrap_or("{}");
-                // Nicht still durch `{}` ersetzen: das Tool meldete dann ein
-                // fehlendes Pflichtfeld, und das Modell suchte den Fehler an der
-                // falschen Stelle.
-                let (args, fehler) = match serde_json::from_str::<Value>(args_str) {
-                    Ok(v) => (v, None),
-                    Err(_) if truncated => (json!({}), Some(ABGESCHNITTENER_AUFRUF.to_string())),
-                    Err(e) => (
-                        json!({}),
-                        Some(format!(
-                            "ERROR: Die Argumente dieses Tool-Aufrufs sind kein gültiges \
-                             JSON ({e}); er wurde NICHT ausgeführt. Wiederhole ihn mit \
-                             gültigem JSON."
-                        )),
-                    ),
-                };
-                arg_fehler.push(fehler);
-                on_event(
-                    AgentEvent::new(
-                        TOOL_CALL,
-                        EventData::ToolCall {
-                            name: name.clone(),
-                            args: args.clone(),
-                        },
-                    )
-                    .with_call_id(id.clone()),
-                );
-                parsed.push((id, name, args));
-            }
-
-            // Nicht ausgeführte Aufrufe (kaputte Argumente) zählen nicht.
-            let ausgefuehrt = || {
-                parsed
-                    .iter()
-                    .zip(&arg_fehler)
-                    .filter(|(_, fehler)| fehler.is_none())
-                    .map(|((_, name, _), _)| name.as_str())
-            };
-            let schrieb_selbst = pruefpflicht.vor_ausfuehrung(ausgefuehrt());
-            // Nur `read_file` zählt: grep/glob liefern Treffer-Listen,
-            // `read_file` schaufelt ganze Dateien in den Kontext — das war der
-            // beobachtete Auslöser.
-            dateien_gelesen += ausgefuehrt().filter(|n| *n == "read_file").count();
-
-            let results = self.execute_tools(&parsed, &arg_fehler);
-            pruefpflicht.nach_delegation(schrieb_selbst);
-            let mut wiederholt = false;
-
-            for ((id, name, args), (result, err)) in parsed.iter().zip(results) {
-                if let Some(error) = err {
-                    on_event(
-                        AgentEvent::new(
-                            ERROR,
-                            EventData::Error {
-                                name: Some(name.clone()),
-                                error,
-                            },
-                        )
-                        .with_call_id(id.clone()),
-                    );
-                }
-                pruefpflicht.werkzeug_ergebnis(name, args, &result);
-                let schluessel = (name.clone(), args.to_string());
-                let hash = inhalt_hash(&result);
-                let zaehler = wiederholungen.entry(schluessel).or_insert((hash, 0));
-                if zaehler.0 == hash {
-                    zaehler.1 += 1;
-                } else {
-                    *zaehler = (hash, 1);
-                }
-                wiederholt |= zaehler.1 >= WIEDERHOLUNG_SCHWELLE;
-                // Anfang UND Ende behalten: bei Test- und Build-Ausgaben steht das
-                // Entscheidende am Schluss.
-                let result = kuerze_mitte(&result, TRUNCATE_LIMIT);
-                on_event(
-                    AgentEvent::new(
-                        TOOL_RESULT,
-                        EventData::ToolResult {
-                            name: name.clone(),
-                            result: result.clone(),
-                        },
-                    )
-                    .with_call_id(id.clone()),
-                );
-                self.verlauf().add_tool_result(id, name, &result);
-            }
-
-            // Delegations-Einwurf NACH den Tool-Ergebnissen: die `tool`-Nachrichten
-            // müssen lückenlos auf ihren Assistant-Zug folgen, erst danach darf eine
-            // User-Nachricht kommen. Einmal pro Lauf — ein wiederholter Einwurf wäre
-            // Nörgeln und würde selbst Kontext kosten.
-            if kann_delegieren && !delegate_nudged && dateien_gelesen >= DELEGATE_READ_THRESHOLD {
-                delegate_nudged = true;
-                self.verlauf().add_user(DELEGATE_NUDGE);
-            }
-            if wiederholt && !wiederholung_nudged {
-                wiederholung_nudged = true;
-                self.verlauf().add_user(WIEDERHOLUNG_NUDGE);
-            }
+            // 3) Tools ausführen.
+            let aufrufe = aufrufe_parsen(&tool_calls, truncated);
+            self.tool_zug(&aufrufe, &mut stand, &mut pruefpflicht, &mut on_event);
         }
 
         let msg = MAX_STEPS_ERREICHT.to_string();
@@ -1209,26 +1084,113 @@ impl Agent {
         }
     }
 
-    /// Führt die geparsten `(id, name, args)`-Tool-Calls aus -> Liste von
-    /// (result, error). Bei >1 Call und `parallel_tools` nebenläufig
-    /// (Reihenfolge erhalten).
+    /// Der Tool-Zug eines Schritts: die Aufrufe melden, ausführen und ihre
+    /// Ergebnisse in den Verlauf schreiben.
     ///
-    /// `arg_fehler[i]` gesetzt heißt: Aufruf `i` wird nicht ausgeführt, sein
-    /// Ergebnis ist dieser Text (weich, ohne ERROR-Event — wie ein unbekanntes
-    /// Tool).
-    fn execute_tools(
-        &self,
-        parsed: &[(String, String, Value)],
-        arg_fehler: &[Option<String>],
-    ) -> Vec<(String, Option<String>)> {
+    /// Die Einwürfe zu Delegation und Wiederholung kommen erst NACH den
+    /// Tool-Ergebnissen: die `tool`-Nachrichten müssen lückenlos auf ihren
+    /// Assistant-Zug folgen, erst danach darf eine User-Nachricht kommen. Je
+    /// einmal pro Lauf — ein wiederholter Einwurf wäre Nörgeln und würde selbst
+    /// Kontext kosten.
+    fn tool_zug<F>(
+        &mut self,
+        aufrufe: &[Aufruf],
+        stand: &mut Laufstand,
+        pruefpflicht: &mut Pruefpflicht,
+        on_event: &mut F,
+    ) where
+        F: FnMut(AgentEvent),
+    {
+        for aufruf in aufrufe {
+            on_event(
+                AgentEvent::new(
+                    TOOL_CALL,
+                    EventData::ToolCall {
+                        name: aufruf.name.clone(),
+                        args: aufruf.args.clone(),
+                    },
+                )
+                .with_call_id(aufruf.id.clone()),
+            );
+        }
+
+        // Nicht ausgeführte Aufrufe (kaputte Argumente) zählen nicht.
+        let ausgefuehrt = || {
+            aufrufe
+                .iter()
+                .filter(|a| a.fehler.is_none())
+                .map(|a| a.name.as_str())
+        };
+        let schrieb_selbst = pruefpflicht.vor_ausfuehrung(ausgefuehrt());
+        // Nur `read_file` zählt: grep/glob liefern Treffer-Listen,
+        // `read_file` schaufelt ganze Dateien in den Kontext — das war der
+        // beobachtete Auslöser.
+        stand.dateien_gelesen += ausgefuehrt().filter(|n| *n == "read_file").count();
+
+        let results = self.execute_tools(aufrufe);
+        pruefpflicht.nach_delegation(schrieb_selbst);
+        let mut wiederholt = false;
+
+        for (aufruf, (result, err)) in aufrufe.iter().zip(results) {
+            let Aufruf { id, name, args, .. } = aufruf;
+            if let Some(error) = err {
+                on_event(
+                    AgentEvent::new(
+                        ERROR,
+                        EventData::Error {
+                            name: Some(name.clone()),
+                            error,
+                        },
+                    )
+                    .with_call_id(id.clone()),
+                );
+            }
+            pruefpflicht.werkzeug_ergebnis(name, args, &result);
+            wiederholt |= stand.wiederholung_zaehlen(name, args, &result);
+            // Anfang UND Ende behalten: bei Test- und Build-Ausgaben steht das
+            // Entscheidende am Schluss.
+            let result = kuerze_mitte(&result, TRUNCATE_LIMIT);
+            on_event(
+                AgentEvent::new(
+                    TOOL_RESULT,
+                    EventData::ToolResult {
+                        name: name.clone(),
+                        result: result.clone(),
+                    },
+                )
+                .with_call_id(id.clone()),
+            );
+            self.verlauf().add_tool_result(id, name, &result);
+        }
+
+        if stand.kann_delegieren
+            && !stand.delegate_nudged
+            && stand.dateien_gelesen >= DELEGATE_READ_THRESHOLD
+        {
+            stand.delegate_nudged = true;
+            self.verlauf().add_user(DELEGATE_NUDGE);
+        }
+        if wiederholt && !stand.wiederholung_nudged {
+            stand.wiederholung_nudged = true;
+            self.verlauf().add_user(WIEDERHOLUNG_NUDGE);
+        }
+    }
+
+    /// Führt die Aufrufe aus -> je Aufruf (result, error). Bei >1 Aufruf und
+    /// `parallel_tools` nebenläufig; die Reihenfolge bleibt erhalten
+    /// (tool-Nachrichten zu ihren IDs).
+    ///
+    /// Ein Aufruf mit `fehler` wird nicht ausgeführt, sein Ergebnis ist dieser
+    /// Text (weich, ohne ERROR-Event — wie ein unbekanntes Tool).
+    fn execute_tools(&self, aufrufe: &[Aufruf]) -> Vec<(String, Option<String>)> {
         let tools = &self.tools;
         let cancel = self.run.cancel();
         // Unbekanntes Tool -> `Ok("ERROR: …")` (weicher Fehler, kein ERROR-Event);
         // ein fehlgeschlagener Tool-Aufruf -> `Err` (löst zusätzlich ERROR aus).
         // Nach einem Abbruch werden ausstehende Tools nicht mehr gestartet — als
         // weiches Ergebnis, damit jede tool_call-id ein Resultat behält.
-        let run_one = |name: &str, args: &Value, fehler: &Option<String>| {
-            if let Some(f) = fehler {
+        let run_one = |aufruf: &Aufruf| {
+            if let Some(f) = &aufruf.fehler {
                 return (f.clone(), None);
             }
             if stopped(cancel.as_ref()) {
@@ -1237,27 +1199,22 @@ impl Agent {
                     None,
                 );
             }
-            match tools.call(name, args.clone()) {
+            match tools.call(&aufruf.name, aufruf.args.clone()) {
                 Ok(s) => (s, None),
                 Err(e) => (format!("ERROR: {e}"), Some(e)),
             }
         };
 
-        if self.parallel_tools && parsed.len() > 1 {
+        if self.parallel_tools && aufrufe.len() > 1 {
             std::thread::scope(|scope| {
-                let handles: Vec<_> = parsed
+                let handles: Vec<_> = aufrufe
                     .iter()
-                    .zip(arg_fehler)
-                    .map(|((_, name, args), fehler)| scope.spawn(|| run_one(name, args, fehler)))
+                    .map(|aufruf| scope.spawn(|| run_one(aufruf)))
                     .collect();
                 handles.into_iter().map(|h| h.join().unwrap()).collect()
             })
         } else {
-            parsed
-                .iter()
-                .zip(arg_fehler)
-                .map(|((_, name, args), fehler)| run_one(name, args, fehler))
-                .collect()
+            aufrufe.iter().map(run_one).collect()
         }
     }
 
@@ -1488,6 +1445,93 @@ struct Laufstand {
     /// durch keine Kompaktierung verkleinern — sie werden abgezogen, sonst
     /// verdichtete ein Agent mit vielen (MCP-)Tools in jedem Schritt.
     schema_tokens: usize,
+    /// Delegations-Einwurf: nur sinnvoll, wenn es auch ein `task`-Tool gibt.
+    /// Kein eigener Schalter — die Registry weiß es bereits, und ein Sub-Agent
+    /// (der `task` nie hat) soll den Einwurf nie sehen.
+    kann_delegieren: bool,
+    dateien_gelesen: usize,
+    delegate_nudged: bool,
+    /// (Tool, Argumente) -> (Hash des letzten Ergebnisses, wie oft in Folge gleich).
+    wiederholungen: HashMap<(String, String), (u64, usize)>,
+    wiederholung_nudged: bool,
+}
+
+impl Laufstand {
+    fn neu(tools: &ToolRegistry) -> Self {
+        Laufstand {
+            gemessen: 0,
+            naechste_kompaktierung: 0,
+            schema_tokens: tools
+                .schemas()
+                .map(|s| count_tokens_text(&serde_json::to_string(s).unwrap_or_default()))
+                .unwrap_or(0),
+            kann_delegieren: tools.has("task"),
+            dateien_gelesen: 0,
+            delegate_nudged: false,
+            wiederholungen: HashMap::new(),
+            wiederholung_nudged: false,
+        }
+    }
+
+    /// Zählt, wie oft `name(args)` in Folge dasselbe `result` lieferte; `true`
+    /// ab [`WIEDERHOLUNG_SCHWELLE`].
+    fn wiederholung_zaehlen(&mut self, name: &str, args: &Value, result: &str) -> bool {
+        let hash = inhalt_hash(result);
+        let zaehler = self
+            .wiederholungen
+            .entry((name.to_string(), args.to_string()))
+            .or_insert((hash, 0));
+        if zaehler.0 == hash {
+            zaehler.1 += 1;
+        } else {
+            *zaehler = (hash, 1);
+        }
+        zaehler.1 >= WIEDERHOLUNG_SCHWELLE
+    }
+}
+
+/// Ein Tool-Aufruf des Modells, fertig zum Ausführen. Vom Tool-Call-Value
+/// bleibt nur die id (für das Pairing mit der `tool`-Nachricht).
+struct Aufruf {
+    id: String,
+    name: String,
+    args: Value,
+    /// Gesetzt bei kaputten Argumenten: der Aufruf wird nicht ausgeführt, das
+    /// ist sein (weiches) Ergebnis.
+    fehler: Option<String>,
+}
+
+/// Macht aus den tool_calls einer Antwort ausführbare [`Aufruf`]e.
+/// `truncated`: die Antwort wurde an der Ausgabegrenze abgeschnitten — dann
+/// sind kaputte Argumente die Folge davon und keine JSON-Schlamperei.
+fn aufrufe_parsen(tool_calls: &[Value], truncated: bool) -> Vec<Aufruf> {
+    tool_calls
+        .iter()
+        .map(|tc| {
+            let args_str = tc["function"]["arguments"].as_str().unwrap_or("{}");
+            // Nicht still durch `{}` ersetzen: das Tool meldete dann ein
+            // fehlendes Pflichtfeld, und das Modell suchte den Fehler an der
+            // falschen Stelle.
+            let (args, fehler) = match serde_json::from_str::<Value>(args_str) {
+                Ok(v) => (v, None),
+                Err(_) if truncated => (json!({}), Some(ABGESCHNITTENER_AUFRUF.to_string())),
+                Err(e) => (
+                    json!({}),
+                    Some(format!(
+                        "ERROR: Die Argumente dieses Tool-Aufrufs sind kein gültiges \
+                         JSON ({e}); er wurde NICHT ausgeführt. Wiederhole ihn mit \
+                         gültigem JSON."
+                    )),
+                ),
+            };
+            Aufruf {
+                id: tc["id"].as_str().unwrap_or("").to_string(),
+                name: tc["function"]["name"].as_str().unwrap_or("").to_string(),
+                args,
+                fehler,
+            }
+        })
+        .collect()
 }
 
 /// Ergebnis eines Modell-Zugs (siehe [`Agent::modell_zug`]); steht bereits im
