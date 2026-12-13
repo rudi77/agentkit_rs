@@ -37,7 +37,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -47,6 +47,7 @@ use crate::agent::{new_cancel, Agent, Cancel};
 use crate::app::SessionMode;
 use crate::coding::ApproveFn;
 use crate::events::{AgentEvent, EventBus, EventData, DONE};
+use crate::jsonrpc::{self, Peer, RpcError};
 use crate::memory::truncate;
 use crate::strategy::{
     is_plan, planned_task, revise_plan_task, run_with_strategy, PlanningParams, RunStrategy,
@@ -71,51 +72,47 @@ const TOOL_HEARTBEAT: Duration = Duration::from_secs(30);
 /// Freigabe-Callback, der beim Editor nachfragt.
 pub type AgentFactory = Arc<dyn Fn(&str, ApproveFn) -> Result<Agent, String> + Send + Sync>;
 
-/// Die Leitung zum Editor: schreiben (unter einem Lock, weil Auftrags-Threads
-/// und Hauptschleife gleichzeitig senden) und auf Antworten eigener Anfragen
-/// warten.
+/// Die Leitung zum Editor: schreiben (Auftrags-Threads und Hauptschleife
+/// senden gleichzeitig) und auf Antworten eigener Anfragen warten.
 struct Wire {
-    out: Mutex<Box<dyn Write + Send>>,
-    next_id: AtomicU64,
-    pending: Mutex<HashMap<u64, Sender<Value>>>,
+    peer: Peer,
 }
 
 impl Wire {
+    fn new(out: impl Write + Send + 'static) -> Self {
+        Wire {
+            peer: Peer::new(out),
+        }
+    }
+
     fn send(&self, msg: &Value) {
-        let mut out = self.out.lock().unwrap();
         // Ein geschlossener stdout heißt: der Editor ist weg. Dann gibt es
         // niemanden mehr, dem ein Fehler zu melden wäre.
-        let _ = writeln!(out, "{msg}").and_then(|()| out.flush());
+        let _ = self.peer.send(msg);
     }
 
     fn respond(&self, id: &Value, result: Value) {
-        self.send(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
+        self.send(&jsonrpc::result_msg(id, result));
     }
 
     fn error(&self, id: &Value, code: i64, message: &str) {
-        self.send(
-            &json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}),
-        );
+        self.send(&jsonrpc::error_msg(id, code, message));
     }
 
     fn notify(&self, method: &str, params: Value) {
-        self.send(&json!({"jsonrpc": "2.0", "method": method, "params": params}));
+        self.send(&jsonrpc::notification(method, params));
     }
 
     /// Eine eigene Anfrage an den Editor — blockiert, bis die Antwort kommt.
     /// `Err`, wenn die Verbindung vorher endet.
     fn request(&self, method: &str, params: Value) -> Result<Value, String> {
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = channel();
-        self.pending.lock().unwrap().insert(id, tx);
-        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
-        let antwort = rx
-            .recv()
-            .map_err(|_| "Verbindung geschlossen".to_string())?;
-        match antwort.get("error") {
-            Some(e) => Err(e.to_string()),
-            None => Ok(antwort["result"].clone()),
-        }
+        self.peer
+            .request(method, params, None)
+            .map_err(|e| match e {
+                RpcError::Remote(e) => e.to_string(),
+                // Ohne Frist gibt es kein `Timeout`.
+                RpcError::Closed | RpcError::Timeout => "Verbindung geschlossen".to_string(),
+            })
     }
 }
 
@@ -188,12 +185,12 @@ fn serve_mit(
     version: &str,
     abbrechen_bei_trennung: bool,
 ) {
-    let wire = Arc::new(Wire {
-        out: Mutex::new(Box::new(output)),
-        next_id: AtomicU64::new(1),
-        pending: Mutex::new(HashMap::new()),
-    });
-    let inbox = spawn_reader(input, wire.clone());
+    let wire = Arc::new(Wire::new(output));
+    // Antworten auf eigene Rückfragen stellt der Lese-Thread direkt zu; alles
+    // andere kommt hier an. Am Ende der Verbindung werden wartende Rückfragen
+    // gelöst, sonst hinge ein Auftrag für immer an einer Freigabe.
+    let (tx, inbox) = channel();
+    jsonrpc::spawn_reader(input, &wire.peer, Some(tx));
     // `--mode plan` (bzw. `-s planning`) heißt: jede Sitzung startet im Modus
     // PLAN; umgesetzt wird dann mit der Standard-Strategie.
     let (start_mode, strategy) = if matches!(strategy, RunStrategy::Planning(_)) {
@@ -318,35 +315,6 @@ fn serve_mit(
     }
 }
 
-/// Liest Zeilen vom Editor. Antworten auf eigene Anfragen gehen direkt an den
-/// Wartenden; alles andere in die zurückgegebene Warteschlange. Am Ende der
-/// Verbindung werden wartende Rückfragen gelöst (Sender fallen weg → `Err`),
-/// sonst hinge ein Auftrag für immer an einer Freigabe.
-fn spawn_reader(input: impl BufRead + Send + 'static, wire: Arc<Wire>) -> Receiver<Value> {
-    let (tx, rx) = channel();
-    std::thread::spawn(move || {
-        for line in input.lines() {
-            let Ok(line) = line else { break };
-            let Ok(msg) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            if msg.get("method").is_none() {
-                if let Some(id) = msg["id"].as_u64() {
-                    if let Some(waiter) = wire.pending.lock().unwrap().remove(&id) {
-                        let _ = waiter.send(msg);
-                    }
-                }
-                continue;
-            }
-            if tx.send(msg).is_err() {
-                break;
-            }
-        }
-        wire.pending.lock().unwrap().clear();
-    });
-    rx
-}
-
 /// Der Freigabe-Callback einer Sitzung: fragt den Editor. „Immer erlauben"
 /// gilt für das Programm (erstes Wort) in dieser Sitzung — wie `[i]mmer` in
 /// der CLI. Bei einer Kette (`cd x && cargo build`) merkt es sich die Programme
@@ -433,7 +401,7 @@ fn run_turn(
         json!({
             "sessionId": sid,
             "toolCall": {
-                "toolCallId": format!("plan-{}", wire.next_id.load(Ordering::SeqCst)),
+                "toolCallId": format!("plan-{}", wire.peer.next_id()),
                 "title": "Plan umsetzen?",
                 "kind": "switch_mode",
                 "status": "pending",
@@ -722,6 +690,7 @@ mod tests {
     use crate::testing::FakeLlm;
     use crate::ToolRegistry;
     use std::io::{BufReader, Read};
+    use std::sync::mpsc::Sender;
 
     /// Eingabe, die der Test zeilenweise nachschiebt — so kann er auf eine
     /// Rückfrage des Agenten antworten.
@@ -1100,11 +1069,7 @@ mod tests {
     #[test]
     fn heartbeat_nur_fuer_offene_tool_aufrufe() {
         let (aus_tx, aus_rx) = channel::<Value>();
-        let wire = Arc::new(Wire {
-            out: Mutex::new(Box::new(Mitschnitt(aus_tx, Arc::default()))),
-            next_id: AtomicU64::new(1),
-            pending: Mutex::new(HashMap::new()),
-        });
+        let wire = Arc::new(Wire::new(Mitschnitt(aus_tx, Arc::default())));
         let bus = EventBus::new();
         let events = bus.subscribe();
         let forward = {
@@ -1173,11 +1138,7 @@ mod tests {
     #[test]
     fn heartbeat_trotz_dauerndem_subagent_text() {
         let (aus_tx, aus_rx) = channel::<Value>();
-        let wire = Arc::new(Wire {
-            out: Mutex::new(Box::new(Mitschnitt(aus_tx, Arc::default()))),
-            next_id: AtomicU64::new(1),
-            pending: Mutex::new(HashMap::new()),
-        });
+        let wire = Arc::new(Wire::new(Mitschnitt(aus_tx, Arc::default())));
         let bus = EventBus::new();
         let events = bus.subscribe();
         let forward = {
