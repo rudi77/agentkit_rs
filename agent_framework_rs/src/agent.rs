@@ -16,14 +16,15 @@
 //! ReAct vs. Plan-and-Execute steuert nur der System-Prompt — `strategy`.
 //! Harness: max_steps, Retries, Fehlertoleranz, Compaction, kooperatives Abbrechen.
 
+mod verlauf;
+
 use crate::background::{render_finished, Background, Finished};
 #[cfg(feature = "ctxman")]
 use crate::context::ManagedContext;
 use crate::events::*;
 use crate::llm::{Chunk, ChunkStream, Llm};
 use crate::memory::{
-    count_tokens_text, kuerze_mitte, tool_call_complete, ShortTermMemory, ABGEBROCHEN_ERGEBNIS,
-    TRUNCATE_LIMIT,
+    count_tokens_text, kuerze_mitte, tool_call_complete, ShortTermMemory, TRUNCATE_LIMIT,
 };
 use crate::planning::Plan;
 use crate::skills::Skills;
@@ -34,6 +35,7 @@ use std::collections::{BTreeMap, HashMap};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
+use verlauf::{Render, Verlauf};
 
 pub const REACT_PREAMBLE: &str =
     "Arbeite nach dem ReAct-Muster: Überlege in kurzen Schritten, was als Nächstes \
@@ -584,11 +586,7 @@ impl Agent {
     /// und Kontext nicht auseinanderlaufen. Ein aus dem Snapshot fortgesetzter
     /// Kontext hat den Verlauf bereits; dort wird nichts nachgespielt.
     pub fn adopt_history(&mut self, memory: ShortTermMemory) {
-        #[cfg(feature = "ctxman")]
-        if let Some(ctx) = &self.context {
-            ctx.replay(&memory.messages);
-        }
-        self.memory = memory;
+        self.verlauf().uebernehmen(memory);
     }
 
     /// Kompaktiert den Kontext auf Kommando (`/compact`), statt zu warten, bis
@@ -600,12 +598,9 @@ impl Agent {
     /// Entscheidung hier, weil nur `Agent` weiß, wer den Kontext führt: mit
     /// ctxman dessen GC, sonst die naive Zusammenfassung über `memory`.
     pub fn compact_now(&mut self, hint: Option<&str>) -> bool {
-        #[cfg(feature = "ctxman")]
-        if let Some(ctx) = &self.context {
-            return ctx.compact_now();
-        }
-        self.memory
-            .compact_with_hint(self.llm.as_ref(), COMPACT_KEEP_LAST, hint)
+        // Eigener Griff aufs Modell: die Sicht auf den Verlauf borgt `self` ganz.
+        let llm = Arc::clone(&self.llm);
+        self.verlauf().verdichten_jetzt(llm.as_ref(), hint)
     }
 
     /// Verwaltet ctxman den Kontext (`--ctx`)? Dann rendert **er** die
@@ -631,20 +626,8 @@ impl Agent {
     /// allein auf `memory` ließe das Modell den ganzen alten Verlauf weiter
     /// sehen.
     pub fn reset_conversation(&mut self) -> Result<(), String> {
-        let system = self
-            .memory
-            .messages
-            .iter()
-            .find(|m| m["role"] == "system")
-            .and_then(|m| m["content"].as_str())
-            .map(str::to_string);
-        self.memory = ShortTermMemory::new(system.as_deref());
         self.traced_messages = 0;
-        #[cfg(feature = "ctxman")]
-        if let Some(context) = &self.context {
-            context.reset()?;
-        }
-        Ok(())
+        self.verlauf().zuruecksetzen()
     }
 
     /// Schneidet den Gesprächsverlauf vor Zug `turn` ab (1-basiert) — die
@@ -667,11 +650,8 @@ impl Agent {
         match self.memory.rewind_to_turn(turn) {
             Some(entfernt) => {
                 self.traced_messages = 0;
-                #[cfg(feature = "ctxman")]
-                if let Some(context) = &self.context {
-                    if context.rebuild_from(&self.memory.messages).is_err() {
-                        return RewindOutcome::ContextManaged;
-                    }
+                if self.verlauf().neu_aufbauen().is_err() {
+                    return RewindOutcome::ContextManaged;
                 }
                 RewindOutcome::Done(entfernt)
             }
@@ -679,30 +659,14 @@ impl Agent {
         }
     }
 
-    /// Hängt einen Einwurf des Harness (eine User-Nachricht) an Verlauf und
-    /// ctxman-Kontext an.
-    fn einwerfen(&mut self, text: &str) {
-        self.memory.add_user(text);
-        #[cfg(feature = "ctxman")]
-        if let Some(ctx) = &self.context {
-            ctx.add_user(text);
-        }
-    }
-
-    /// Gibt jedem dieser (wegen eines Abbruchs nie ausgeführten) Tool-Aufrufe ein
-    /// Platzhalter-Ergebnis. Ohne das bliebe eine Assistant-Nachricht mit
-    /// `tool_calls` ohne `tool`-Antworten im Verlauf, und der Provider lehnte
-    /// jede Folgeanfrage der Sitzung mit HTTP 400 ab.
-    fn aufrufe_abschliessen(&mut self, tool_calls: &[Value]) {
-        for tc in tool_calls {
-            let id = tc["id"].as_str().unwrap_or("");
-            self.memory
-                .add(json!({"role": "tool", "tool_call_id": id, "content": ABGEBROCHEN_ERGEBNIS}));
+    /// Die Historie als eine Fassade über `memory` und — mit Feature `ctxman`
+    /// — den verwalteten Kontext (siehe [`verlauf`]). Jedes Schreiben in den
+    /// Verlauf geht hierüber, damit keine der beiden Senken vergessen wird.
+    fn verlauf(&mut self) -> Verlauf<'_> {
+        Verlauf {
+            memory: &mut self.memory,
             #[cfg(feature = "ctxman")]
-            if let Some(ctx) = &self.context {
-                let name = tc["function"]["name"].as_str().unwrap_or("");
-                ctx.add_tool_result(id, name, ABGEBROCHEN_ERGEBNIS);
-            }
+            context: self.context.as_ref(),
         }
     }
 
@@ -720,7 +684,8 @@ impl Agent {
     {
         for f in &fertig {
             let result = kuerze_mitte(&f.result, TRUNCATE_LIMIT);
-            self.einwerfen(&render_finished(&f.id, &f.kind, &result));
+            self.verlauf()
+                .add_user(&render_finished(&f.id, &f.kind, &result));
             on_event(AgentEvent::new(
                 BACKGROUND_RESULT,
                 EventData::BackgroundResult {
@@ -777,10 +742,7 @@ impl Agent {
         self.run.stop_background();
         // Kontext-Snapshot NACH jedem Lauf sichern (auch nach Abbruch/Fehler) —
         // damit ein Neustart genau dort weitermacht.
-        #[cfg(feature = "ctxman")]
-        if let Some(ctx) = &self.context {
-            let _ = ctx.save();
-        }
+        let _ = self.verlauf().speichern();
         result
     }
 
@@ -805,15 +767,8 @@ impl Agent {
         self.run.take_sub_geprueft();
         self.run.set_geprueft(false);
 
-        self.memory.add_user(task);
-        #[cfg(feature = "ctxman")]
-        if let Some(ctx) = &self.context {
-            ctx.add_user(task);
-        }
-        #[cfg(feature = "ctxman")]
-        let ctx_active = self.context.is_some();
-        #[cfg(not(feature = "ctxman"))]
-        let ctx_active = false;
+        self.verlauf().add_user(task);
+        let ctx_active = self.context_managed();
 
         // Selbstverifikation (verify_before_final): Dateiänderungen seit dem letzten
         // ausgeführten Check? Der Nudge wird höchstens einmal pro Lauf injiziert.
@@ -901,10 +856,9 @@ impl Agent {
             on_event(AgentEvent::new(STEP, EventData::Step { step }));
 
             // Provider-Messages: rendert ctxman (falls aktiv), sonst die rohe Historie.
-            #[cfg(feature = "ctxman")]
-            let ctx_messages: Option<Vec<Value>> = match self.context.as_ref().map(|c| c.render()) {
-                None => None,
-                Some(Ok(m)) => Some(m),
+            let ctx_messages: Option<Vec<Value>> = match self.verlauf().render() {
+                Render::Roh => None,
+                Render::Verwaltet(m) => Some(m),
                 // Die GC kann gerade nichts mehr freigeben — typisch für Helfer
                 // mit kleinem Budget, deren statischer Teil (System-Prompt,
                 // Tool-Schemas) es schon fast füllt. Das Budget ist eine
@@ -912,7 +866,7 @@ impl Agent {
                 // Schritt fragt deshalb mit dem ungekürzten Verlauf, statt den
                 // Lauf mit „(keine Antwort)" zu beenden. Ist auch der dem
                 // Modell zu groß, meldet es das selbst.
-                Some(Err(crate::context::RenderError::OverBudget(e))) => {
+                Render::UeberBudget(e) => {
                     on_event(AgentEvent::structured(
                         CTX_EVENTS,
                         json!({ "step": step, "events": [{
@@ -924,7 +878,7 @@ impl Agent {
                     ));
                     None
                 }
-                Some(Err(e)) => {
+                Render::Fehler(e) => {
                     on_event(AgentEvent::new(
                         ERROR,
                         EventData::Error {
@@ -935,24 +889,19 @@ impl Agent {
                     return "(keine Antwort)".to_string();
                 }
             };
-            #[cfg(not(feature = "ctxman"))]
-            let ctx_messages: Option<Vec<Value>> = None;
 
             // Was die Kontextverwaltung beim Rendern entschieden hat (GC,
             // Watermark), und danach der Kontext, mit dem dieser Schritt das
             // Modell fragt. Erst NACH dem Render: der GC hat dann schon gewirkt,
             // der Datensatz zeigt also genau den Stand, den das Modell sieht.
-            #[cfg(feature = "ctxman")]
-            if let Some(ctx) = &self.context {
-                let events = ctx.take_events();
-                if !events.is_empty() {
-                    on_event(AgentEvent::structured(
-                        CTX_EVENTS,
-                        json!({ "step": step, "events": events }),
-                        -1,
-                        "",
-                    ));
-                }
+            let events = self.verlauf().take_ctx_events();
+            if !events.is_empty() {
+                on_event(AgentEvent::structured(
+                    CTX_EVENTS,
+                    json!({ "step": step, "events": events }),
+                    -1,
+                    "",
+                ));
             }
             on_event(self.context_snapshot_event(-1, "", Some(step)));
 
@@ -999,11 +948,7 @@ impl Agent {
                         // mit dem Fehler. So kann die nächste Eingabe daran
                         // anknüpfen, statt dass die Antwort spurlos fehlt.
                         if let Some(text) = teiltext.filter(|t| !t.is_empty()) {
-                            self.memory.add(to_assistant_dict(Some(&text), &[]));
-                            #[cfg(feature = "ctxman")]
-                            if let Some(ctx) = &self.context {
-                                ctx.add_assistant(Some(&text), &[]);
-                            }
+                            self.verlauf().add_assistant(Some(&text), &[]);
                         }
                         on_event(AgentEvent::new(
                             ERROR,
@@ -1032,15 +977,11 @@ impl Agent {
             if abgebrochen {
                 tool_calls.retain(tool_call_complete);
             }
-            self.memory
-                .add(to_assistant_dict(content.as_deref(), &tool_calls));
-            #[cfg(feature = "ctxman")]
-            if let Some(ctx) = &self.context {
-                ctx.add_assistant(content.as_deref(), &tool_calls);
-            }
+            self.verlauf()
+                .add_assistant(content.as_deref(), &tool_calls);
 
             if abgebrochen {
-                self.aufrufe_abschliessen(&tool_calls);
+                self.verlauf().aufrufe_abschliessen(&tool_calls);
                 on_event(AgentEvent::new(
                     CANCELLED,
                     EventData::Cancelled {
@@ -1082,7 +1023,7 @@ impl Agent {
                 }
                 if truncated && !abgeschnitten_nudged && step < self.max_steps {
                     abgeschnitten_nudged = true;
-                    self.einwerfen(ABGESCHNITTEN_NUDGE);
+                    self.verlauf().add_user(ABGESCHNITTEN_NUDGE);
                     continue;
                 }
                 // Wiederholt wird der Einwurf nur, solange seit der letzten
@@ -1100,7 +1041,7 @@ impl Agent {
                     && step < self.max_steps
                 {
                     verify_nudges += 1;
-                    self.einwerfen(VERIFY_NUDGE);
+                    self.verlauf().add_user(VERIFY_NUDGE);
                     continue;
                 }
                 // Abschluss OHNE eine einzige Datei-Änderung. Der Einwurf kommt
@@ -1113,7 +1054,7 @@ impl Agent {
                     && step < self.max_steps
                 {
                     keine_aenderung_nudges += 1;
-                    self.einwerfen(KEINE_AENDERUNG_NUDGE);
+                    self.verlauf().add_user(KEINE_AENDERUNG_NUDGE);
                     continue;
                 }
                 let text = content.unwrap_or_default();
@@ -1121,7 +1062,7 @@ impl Agent {
                 return text;
             }
             if stopped(cancel) {
-                self.aufrufe_abschliessen(&tool_calls);
+                self.verlauf().aufrufe_abschliessen(&tool_calls);
                 on_event(AgentEvent::new(
                     CANCELLED,
                     EventData::Cancelled {
@@ -1294,12 +1235,7 @@ impl Agent {
                     )
                     .with_call_id(id.clone()),
                 );
-                self.memory
-                    .add(json!({"role": "tool", "tool_call_id": id, "content": result}));
-                #[cfg(feature = "ctxman")]
-                if let Some(ctx) = &self.context {
-                    ctx.add_tool_result(id, name, &result);
-                }
+                self.verlauf().add_tool_result(id, name, &result);
             }
 
             // Delegations-Einwurf NACH den Tool-Ergebnissen: die `tool`-Nachrichten
@@ -1308,11 +1244,11 @@ impl Agent {
             // Nörgeln und würde selbst Kontext kosten.
             if kann_delegieren && !delegate_nudged && dateien_gelesen >= DELEGATE_READ_THRESHOLD {
                 delegate_nudged = true;
-                self.einwerfen(DELEGATE_NUDGE);
+                self.verlauf().add_user(DELEGATE_NUDGE);
             }
             if wiederholt && !wiederholung_nudged {
                 wiederholung_nudged = true;
-                self.einwerfen(WIEDERHOLUNG_NUDGE);
+                self.verlauf().add_user(WIEDERHOLUNG_NUDGE);
             }
         }
 
@@ -1546,9 +1482,8 @@ impl Agent {
             self.traced_tools = fingerabdruck;
             payload["tools"] = json!(schemas);
         }
-        #[cfg(feature = "ctxman")]
-        if let Some(ctx) = &self.context {
-            payload["ctx"] = ctx.segment_details();
+        if let Some(details) = self.verlauf().segment_details() {
+            payload["ctx"] = details;
         }
         AgentEvent::structured(CONTEXT_SNAPSHOT, payload, task_id, source)
     }
