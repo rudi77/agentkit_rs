@@ -83,16 +83,25 @@ cargo test --manifest-path agentkit_viz/Cargo.toml --features "work graph"
 node --check agentkit_viz/src/assets/app.js   # das Frontend — kein Rust-Test sieht es
 cargo test --manifest-path agentkit_app/Cargo.toml --no-default-features --features "viz work graph"  # the wiring
 
-# lint (per crate, with the features CI lints; add `-- -D warnings` as CI does)
+# lint (per crate; add `-- -D warnings` as CI does). CI lints twice wherever a
+# feature list is given: once with default features (the `cfg(not(feature))` branches)
+# and once with the list below.
+cargo clippy --manifest-path agent_framework_rs/Cargo.toml --all-targets
 cargo clippy --manifest-path agent_framework_rs/Cargo.toml --all-targets --features "tui pdf ctxman tiktoken"
 cargo clippy --manifest-path ctxman_rs/Cargo.toml --all-targets --all-features
+cargo clippy --manifest-path agentkit_swarm/Cargo.toml --all-targets
 cargo clippy --manifest-path agentkit_swarm/Cargo.toml --all-targets --features "openai ctxman"
 cargo clippy --manifest-path agentkit_graph/Cargo.toml --all-targets
+cargo clippy --manifest-path agentkit_work/Cargo.toml --all-targets
 cargo clippy --manifest-path agentkit_work/Cargo.toml --all-targets --features "openai ctxman"
+cargo clippy --manifest-path agentkit_viz/Cargo.toml --all-targets
 cargo clippy --manifest-path agentkit_viz/Cargo.toml --all-targets --features "work graph"
+cargo clippy --manifest-path agentkit_app/Cargo.toml --all-targets
 cargo clippy --manifest-path agentkit_app/Cargo.toml --all-targets --features "tui pdf ctxman tiktoken graph work viz"
 cargo fmt --manifest-path <crate>/Cargo.toml
 ```
+
+CI additionally runs a Windows job (release feature combination built, tests of agent_framework_rs and agentkit_app).
 
 No test in either crate touches the network. agentkit tests script `FakeLlm` (`src/testing.rs`); ctxman's `tests/orchestration.rs` reads as the behavioral spec and `tests/golden/` holds byte-exact conformance fixtures from the C# original — **never regenerate the golden fixtures to make a test pass**; a byte diff there means the render pipeline changed behavior.
 

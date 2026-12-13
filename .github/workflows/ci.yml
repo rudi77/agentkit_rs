@@ -30,8 +30,11 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        # `tests`/`builds`: eine Argumentliste je Zeile (alles hinter
-        # `--manifest-path <crate>/Cargo.toml`), jede mit `--locked`.
+        # `tests`/`builds`/`clippy_args`: eine Argumentliste je Zeile (alles hinter
+        # `--manifest-path <crate>/Cargo.toml`), `tests`/`builds` jede mit
+        # `--locked`. Bei `clippy_args` ergibt jede Zeile einen Lauf; die leere
+        # Zeile ist der Lauf mit Default-Features (lintet die
+        # `cfg(not(feature = …))`-Zweige), die zweite der mit der Feature-Liste.
         include:
           - crate: agent_framework_rs
             tests: |
@@ -39,7 +42,9 @@ jobs:
               --locked --no-default-features --features ctxman
               --locked --no-default-features --features tui
             builds: ""
-            clippy_args: --features "tui pdf ctxman tiktoken"
+            clippy_args: |
+
+              --features "tui pdf ctxman tiktoken"
             fmt: true
             clippy_deny: true
           - crate: ctxman_rs
@@ -55,7 +60,9 @@ jobs:
               --locked
             builds: |
               --locked --features "openai ctxman"
-            clippy_args: --features "openai ctxman"
+            clippy_args: |
+
+              --features "openai ctxman"
             fmt: true
             clippy_deny: true
           - crate: agentkit_graph
@@ -70,7 +77,9 @@ jobs:
               --locked
             builds: |
               --locked --features "openai ctxman"
-            clippy_args: --features "openai ctxman"
+            clippy_args: |
+
+              --features "openai ctxman"
             fmt: true
             clippy_deny: true
           - crate: agentkit_viz
@@ -78,7 +87,9 @@ jobs:
               --locked
               --locked --features "work graph"
             builds: ""
-            clippy_args: --features "work graph"
+            clippy_args: |
+
+              --features "work graph"
             fmt: true
             clippy_deny: true
           - crate: agentkit_app
@@ -89,7 +100,9 @@ jobs:
               --locked --no-default-features --features "viz work graph"
               --locked --features "tui pdf ctxman tiktoken graph work viz"
             builds: ""
-            clippy_args: --features "tui pdf ctxman tiktoken graph work viz"
+            clippy_args: |
+
+              --features "tui pdf ctxman tiktoken graph work viz"
             fmt: true
             clippy_deny: true
     steps:
@@ -155,21 +168,27 @@ jobs:
         shell: bash
         env:
           MANIFEST: ${{ matrix.crate }}/Cargo.toml
-          CLIPPY_ARGS: ${{ matrix.clippy_args }}
+          LINES: ${{ matrix.clippy_args }}
           DENY: ${{ matrix.clippy_deny }}
         run: |
           set -euo pipefail
           deny=()
           [ "$DENY" = "true" ] && deny=(-- -D warnings)
-          # Wie bei den Tests: `eval` hält `--features "a b"` als EIN Argument.
-          eval "extra=($CLIPPY_ARGS)"
-          cargo clippy --manifest-path "$MANIFEST" --locked --all-targets "${extra[@]}" "${deny[@]}"
+          # Wie bei den Tests: `eval` hält `--features "a b"` als EIN Argument;
+          # ein leerer Wert ergibt genau einen Lauf ohne Zusatzargumente.
+          while IFS= read -r line; do
+            eval "extra=($line)"
+            echo "::group::cargo clippy ${extra[*]}"
+            cargo clippy --manifest-path "$MANIFEST" --locked --all-targets "${extra[@]}" "${deny[@]}"
+            echo "::endgroup::"
+          done <<< "${LINES%$'\n'}"
 
   # Windows-Binaries werden ausgeliefert und es gibt `cfg(windows)`-Code: die
   # Release-Kombination wird hier gebaut und die Tests laufen vor dem Tag.
   windows:
     name: Windows
     runs-on: windows-latest
+    timeout-minutes: 45
     steps:
       - uses: actions/checkout@v4
 
