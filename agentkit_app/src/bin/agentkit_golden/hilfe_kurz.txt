@@ -1,0 +1,36 @@
+agentkit <VERSION> — Claude-Code-artiges CLI/TUI für den agentkit-Agenten
+
+AUFRUF:
+  agentkit [OPTIONEN] [AUFTRAG …]
+
+BETRIEBSARTEN:
+  agentkit "Frage"        One-shot: Auftrag ausführen, Antwort streamen
+  agentkit                 interaktive Session (REPL); /help zeigt die Befehle
+  agentkit --tui           interaktives Terminal-UI (nur mit Feature `tui`)
+  agentkit work SUB        langes Vorhaben, überlebt den Prozess: `agentkit work --help`
+  agentkit viz             einen mit --trace geschriebenen Lauf im Browser ansehen
+  agentkit config          Konfiguration prüfen (show|path|init)
+
+HÄUFIGE OPTIONEN:
+  -w, --workspace DIR   Sandbox-/Arbeitsverzeichnis (Default: .)
+  -y, --yes             Shell-Befehle ohne Rückfrage ausführen
+  --mode M              nachfragen | auto (= -y) | plan (erst planen, dann freigeben)
+  -s, --strategy S      react (Default) | plan_execute (planen, dann Schritt für Schritt)
+  -c, --continue        jüngste Sitzung dieses Projekts fortsetzen
+  --resume              Sitzung aus der Liste auswählen
+  --model NAME          Modell überschreiben
+  --provider P          auto | azure | openai | anthropic | demo (Default: auto)
+  --demo                Demo-Modus erzwingen (netzfrei, ohne API-Key)
+  -p, --print           One-shot: nur die finale Antwort auf stdout (für Pipes)
+  --format T            text | json | stream-json
+  -f, --file DATEI      Datei als Kontext mitgeben (mehrfach möglich)
+  --dry-run             zerstörerische Schreibvorgänge blockieren
+  --trace DIR           Ereignisstrom mitschreiben — Grundlage für `agentkit viz`
+  --upgrade [X.Y.Z]     Selbst-Update (Feature `upgrade`)
+  -h, --help / -V, --version
+
+Kontext-Management, Gedächtnis (Wissensgraph), Sub-Agenten und Sitzungen laufen
+ohne Option mit.
+
+ALLES WEITERE: `agentkit --help all` — sämtliche Optionen, Unterkommandos (graph,
+skills, plugins, mcp-serve, acp, run, …), die Unix-Werkzeug-Optionen und Exit-Codes.

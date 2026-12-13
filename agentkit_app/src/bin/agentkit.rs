@@ -8685,4 +8685,552 @@ done"#;
 
         assert_eq!(built.agent.tools.names(), ["mcp__srv__a"]);
     }
+
+    // ------------------------------------------- Vertrag der Kommandozeile
+    //
+    // Eingefroren vor dem Zerlegen dieser Datei: Hilfe, Completions und
+    // Parser müssen danach byte- bzw. feldgenau dasselbe liefern. Die
+    // Fixtures stammen einmalig aus der gebauten Binary und werden nie
+    // neu erzeugt, um einen Test grün zu machen.
+
+    /// Ersetzt die Versionsnummer im Kopf der Hilfe, damit ein Versions-Bump
+    /// die Fixtures nicht bricht.
+    fn ohne_version(text: &str) -> String {
+        text.replacen(&format!("agentkit {VERSION} "), "agentkit <VERSION> ", 1)
+    }
+
+    /// Vergleicht byte-genau und nennt die erste abweichende Zeile — ein
+    /// `assert_eq!` über 11 KB Text wäre unlesbar.
+    fn pruefe_golden(fixture: &str, ist: &str, soll: &str) {
+        // `.gitattributes` legt für `.txt` keine Zeilenenden fest; ein
+        // Windows-Checkout mit `core.autocrlf` liefert die Fixture mit CRLF.
+        let soll = soll.replace("\r\n", "\n");
+        if ist == soll {
+            return;
+        }
+        let (mut ist_z, mut soll_z) = (ist.split('\n'), soll.split('\n'));
+        for nr in 1.. {
+            match (ist_z.next(), soll_z.next()) {
+                (Some(a), Some(b)) if a == b => continue,
+                (a, b) => panic!(
+                    "{fixture} weicht in Zeile {nr} ab:\n  ist:  {a:?}\n  soll: {b:?}\n\
+                     Ist die Änderung gewollt, ist das eine Verhaltensänderung der CLI."
+                ),
+            }
+        }
+    }
+
+    // `println!` hängt ein `\n` an: die Fixture ist genau das, was die
+    // Binary auf stdout schreibt.
+    #[test]
+    fn golden_hilfe_kurz() {
+        pruefe_golden(
+            "hilfe_kurz.txt",
+            &ohne_version(&format!("{}\n", cli_help_kurz())),
+            include_str!("agentkit_golden/hilfe_kurz.txt"),
+        );
+    }
+
+    #[test]
+    fn golden_hilfe_alle() {
+        pruefe_golden(
+            "hilfe_alle.txt",
+            &ohne_version(&format!("{}\n", cli_help_text())),
+            include_str!("agentkit_golden/hilfe_alle.txt"),
+        );
+    }
+
+    #[test]
+    fn golden_viz_hilfe() {
+        pruefe_golden(
+            "viz_hilfe.txt",
+            &format!("{VIZ_HELP}\n"),
+            include_str!("agentkit_golden/viz_hilfe.txt"),
+        );
+    }
+
+    /// `emit_completions` druckt die Skripte mit `print!`, also ohne Zusatz.
+    #[test]
+    fn golden_completions() {
+        for (fixture, ist, soll) in [
+            (
+                "completions_bash.txt",
+                COMPLETIONS_BASH,
+                include_str!("agentkit_golden/completions_bash.txt"),
+            ),
+            (
+                "completions_zsh.txt",
+                COMPLETIONS_ZSH,
+                include_str!("agentkit_golden/completions_zsh.txt"),
+            ),
+            (
+                "completions_fish.txt",
+                COMPLETIONS_FISH,
+                include_str!("agentkit_golden/completions_fish.txt"),
+            ),
+            (
+                "completions_powershell.txt",
+                COMPLETIONS_PWSH,
+                include_str!("agentkit_golden/completions_powershell.txt"),
+            ),
+        ] {
+            pruefe_golden(fixture, ist, soll);
+        }
+    }
+
+    /// Der Inhalt eines Feldes als Debug-Text. `Args` hat kein `Debug`, und
+    /// der Vertrag soll nicht an einer Ableitung im Produktivcode hängen.
+    fn feld(a: &Args, name: &str) -> String {
+        match name {
+            "prompt" => format!("{:?}", a.prompt),
+            "workspace" => format!("{:?}", a.workspace),
+            "strategy" => format!("{:?}", a.strategy),
+            "run_strategy" => match a.run_strategy {
+                RunStrategy::Direct(s) => format!("Direct({s:?})"),
+                RunStrategy::PlanExecute(_) => "PlanExecute".to_string(),
+                RunStrategy::Planning(_) => "Planning".to_string(),
+            },
+            "agents" => format!("{:?}", a.agents),
+            "agents_only" => format!("{:?}", a.agents_only),
+            "sub_rules" => format!("{:?}", a.sub_rules),
+            "verify" => format!("{:?}", a.verify),
+            "shell_timeout" => format!("{:?}", a.shell_timeout),
+            "demo" => format!("{:?}", a.demo),
+            "no_subagents" => format!("{:?}", a.no_subagents),
+            "no_swarm" => format!("{:?}", a.no_swarm),
+            "project_instructions" => format!("{:?}", a.project_instructions),
+            "yes" => format!("{:?}", a.yes),
+            "steps" => format!("{:?}", a.steps),
+            "no_color" => format!("{:?}", a.no_color),
+            "print_mode" => format!("{:?}", a.print_mode),
+            "tui" => format!("{:?}", a.tui),
+            "repl" => format!("{:?}", a.repl),
+            "dry_run" => format!("{:?}", a.dry_run),
+            "max_context" => format!("{:?}", a.max_context),
+            "json_retries" => format!("{:?}", a.json_retries),
+            "mcp_config" => format!("{:?}", a.mcp_config),
+            "mcp_enable" => format!("{:?}", a.mcp_enable),
+            "no_mcp" => format!("{:?}", a.no_mcp),
+            "system" => format!("{:?}", a.system),
+            "session" => format!("{:?}", a.session),
+            "continue_last" => format!("{:?}", a.continue_last),
+            "notify" => format!("{:?}", a.notify),
+            "reasoning_effort" => format!("{:?}", a.reasoning_effort),
+            "resume" => format!("{:?}", a.resume),
+            "ctx" => format!("{:?}", a.ctx),
+            "no_ctx" => format!("{:?}", a.no_ctx),
+            "ctx_budget" => format!("{:?}", a.ctx_budget),
+            "ctx_policy" => format!("{:?}", a.ctx_policy),
+            "ctx_compaction_model" => format!("{:?}", a.ctx_compaction_model),
+            "graph" => format!("{:?}", a.graph),
+            "graph_readonly" => format!("{:?}", a.graph_readonly),
+            "consolidate" => format!("{:?}", a.consolidate),
+            "no_graph" => format!("{:?}", a.no_graph),
+            "graph_scope" => format!("{:?}", a.graph_scope),
+            "protect_paths" => format!("{:?}", a.protect_paths),
+            "allow_read" => format!("{:?}", a.allow_read),
+            "add_dirs" => format!("{:?}", a.add_dirs),
+            "token_limit" => format!("{:?}", a.token_limit),
+            "hooks" => format!("{:?}", a.hooks),
+            "schema" => format!("{:?}", a.schema),
+            "jobs" => format!("{:?}", a.jobs),
+            "output" => format!("{:?}", a.output),
+            "quiet" => format!("{:?}", a.quiet),
+            other => panic!("feld(): unbekanntes Feld {other}"),
+        }
+    }
+
+    /// Feldname → erwarteter Debug-Text.
+    type Felder = &'static [(&'static str, &'static str)];
+
+    /// argv → erwartete Felder (Debug-Text). Je Option mindestens ein Fall;
+    /// Optionen, deren Feld schon ein älterer Test prüft, stehen in
+    /// `ANDERSWO_GEPRUEFT`.
+    #[rustfmt::skip]
+    const PARSER_FAELLE: &[(&[&str], Felder)] = &[
+        (&["-w", "d", "x"], &[("workspace", r#""d""#), ("prompt", r#""x""#)]),
+        // Die letzte Angabe gewinnt.
+        (&["-w", "a", "--workspace", "b"], &[("workspace", r#""b""#)]),
+        // Ein `--` direkt hinter einer Option mit Wert ist deren Wert, kein Trenner.
+        (&["-w", "--", "x"], &[("workspace", r#""--""#), ("prompt", r#""x""#)]),
+        (&["-y", "--mode", "nachfragen"], &[("yes", "false"), ("run_strategy", "Direct(React)")]),
+        (&["-s", "plan_execute"], &[("strategy", "React"), ("run_strategy", "PlanExecute")]),
+        (&["--strategy", "plain"], &[("strategy", "Plain"), ("run_strategy", "Direct(Plain)")]),
+        (&["-s", "planning"], &[("strategy", "React"), ("run_strategy", "Planning")]),
+        // Ein unbekannter Strategiewert fällt still auf ReAct zurück.
+        (&["-s", "unsinn"], &[("strategy", "React"), ("run_strategy", "Direct(React)")]),
+        (&["--plan"], &[("strategy", "Plan"), ("run_strategy", "Direct(Plan)")]),
+        (&["--plain"], &[("strategy", "Plain"), ("run_strategy", "Direct(Plain)")]),
+        (&["-s", "plan", "--react"], &[("strategy", "React"), ("run_strategy", "Direct(React)")]),
+        (&["--agents", "a;b"], &[("agents", r#"Some("a;b")"#)]),
+        (&["--agents-only"], &[("agents_only", "true")]),
+        (&["--sub-rules", "Kurz fassen."], &[("sub_rules", r#"Some("Kurz fassen.")"#)]),
+        (&["--verify"], &[("verify", "true")]),
+        (&["--shell-timeout", "30"], &[("shell_timeout", "30")]),
+        (&["--demo"], &[("demo", "true")]),
+        // `=` an einer Option ohne Wert: der Wert wird Auftragstext.
+        (&["--demo=ja"], &[("demo", "true"), ("prompt", r#""ja""#)]),
+        (&["--no-subagents"], &[("no_subagents", "true")]),
+        (&["--no-swarm"], &[("no_swarm", "true")]),
+        (&["--no-project-instructions"], &[("project_instructions", "false")]),
+        (&["-y"], &[("yes", "true")]),
+        (&["--yes"], &[("yes", "true")]),
+        (&["--steps"], &[("steps", "true")]),
+        (&["--no-color"], &[("no_color", "true")]),
+        (&["--print"], &[("print_mode", "true")]),
+        (&["--tui"], &[("tui", "true")]),
+        (&["--repl"], &[("repl", "true")]),
+        (&["--dry-run"], &[("dry_run", "true")]),
+        (&["--max-context", "5000"], &[("max_context", "5000")]),
+        (&["--json-retries", "7"], &[("json_retries", "7")]),
+        (&["--mcp-config", "m.json"], &[("mcp_config", r#"Some("m.json")"#)]),
+        // Mehrfach angebbar; ein leerer Name zählt nicht.
+        (&["--mcp", "a", "--mcp", "", "--mcp", "b"], &[("mcp_enable", r#"["a", "b"]"#)]),
+        (&["--no-mcp"], &[("no_mcp", "true")]),
+        (&["--session", "s.json"], &[("session", r#"Some("s.json")"#), ("resume", "false")]),
+        (&["--reasoning-effort", " high "], &[("reasoning_effort", r#"Some("high")"#)]),
+        (&["--notify"], &[("notify", "true")]),
+        (&["--continue"], &[("continue_last", "true")]),
+        (&["-c"], &[("continue_last", "true")]),
+        // `--resume` nimmt optional einen Pfad — nur, wenn das nächste Token
+        // nicht mit `-` beginnt.
+        (&["--resume"], &[("resume", "true"), ("session", "None")]),
+        (&["--resume", "s.json", "x"], &[("resume", "false"), ("session", r#"Some("s.json")"#), ("prompt", r#""x""#)]),
+        (&["--resume=s.json"], &[("resume", "false"), ("session", r#"Some("s.json")"#)]),
+        (&["--resume", "-p", "x"], &[("resume", "true"), ("print_mode", "true"), ("prompt", r#""x""#)]),
+        (&["--resume", "--", "-x"], &[("resume", "true"), ("session", "None"), ("prompt", r#""-x""#)]),
+        (&["--ctx", "c"], &[("ctx", r#"Some("c")"#)]),
+        (&["--no-ctx"], &[("no_ctx", "true")]),
+        (&["--ctx-budget", "5"], &[("ctx_budget", "5")]),
+        (&["--ctx-policy", "p.json"], &[("ctx_policy", r#"Some("p.json")"#)]),
+        (&["--ctx-compaction-model", "klein"], &[("ctx_compaction_model", r#"Some("klein")"#)]),
+        (&["--graph", "g"], &[("graph", r#"Some("g")"#)]),
+        (&["--graph-readonly"], &[("graph_readonly", "true")]),
+        (&["--no-graph"], &[("no_graph", "true")]),
+        (&["--consolidate"], &[("consolidate", "true")]),
+        (&["--graph-scope", "S-1"], &[("graph_scope", r#"Some("S-1")"#)]),
+        (&["--protect-paths", " a, ,b "], &[("protect_paths", r#"["a", "b"]"#)]),
+        (&["--allow-read", "r1", "--allow-read", "", "--allow-read", "r2"], &[("allow_read", r#"["r1", "r2"]"#)]),
+        (&["--add-dir", "a", "--add-dir", "b"], &[("add_dirs", r#"["a", "b"]"#)]),
+        (&["--token-limit", "10"], &[("token_limit", "Some(10)")]),
+        // 0 heißt „kein Limit".
+        (&["--token-limit", "0"], &[("token_limit", "None")]),
+        (&["--hooks", "h.json"], &[("hooks", r#"Some("h.json")"#)]),
+        (&["--schema", "s.json"], &[("schema", r#"Some("s.json")"#)]),
+        (&["--jobs", "3"], &[("jobs", "3")]),
+        (&["-j0", "x"], &[("jobs", "1"), ("prompt", r#""x""#)]),
+        (&["--output", "o.txt"], &[("output", r#"Some("o.txt")"#)]),
+        (&["--quiet"], &[("quiet", "true")]),
+        (&["--system", "Sei knapp."], &[("system", r#"Some("Sei knapp.")"#)]),
+        // Eine nicht lesbare Datei ist nur eine Warnung auf stderr.
+        (&["--system-file", "agentkit_vertrag_gibt_es_nicht.txt"], &[("system", "None")]),
+        // Negative Zahlen sind Auftragstext, auch mit Nachkommastellen.
+        (&["rechne", "-1.5", "mal", "2"], &[("prompt", r#""rechne -1.5 mal 2""#)]),
+    ];
+
+    /// Optionen, deren Feld ein älterer Test schon prüft (in Klammern der
+    /// Test). Sie hier noch einmal aufzuführen, wäre ein Duplikat.
+    const ANDERSWO_GEPRUEFT: &[&str] = &[
+        "--workspace",  // parse_flag_equals_is_applied
+        "--skills",     // mehrfaches_skills_flag_wird_verkettet
+        "--memory",     // hilfe_bewirbt_memory_und_strategie_kurzformen_nicht
+        "--provider",   // unbekannter_provider_bricht_ab
+        "--max-steps",  // ungueltige_werte_brechen_ab
+        "--format",     // ungueltige_werte_brechen_ab, unix_werkzeug_flags_werden_gelesen
+        "--model",      // model_name_aus_der_config_setzt_anbieter_und_modell
+        "--trace",      // ohne_trace_flag_wird_kein_trace_angefordert
+        "--usage-file", // usage_file_flag_wird_gelesen
+        "--tools",      // unix_werkzeug_flags_werden_gelesen
+        "--check",
+        "--each",
+        "-j",
+        "--patch",
+        "--cache",
+        "--timeout",
+        "-f",
+        "--file",
+        "-o",
+        "-q",
+        "-p",        // parse_double_dash_prompt_starting_with_dash
+        "--profile", // skills_flag_ersetzt_profilwert_statt_anzuhaengen
+        "--ws",      // parser_vertrag_fehlermeldungen (nur der Fehlerfall: ein
+                     // gespeicherter Workspace läge im echten Benutzerverzeichnis)
+    ];
+
+    #[test]
+    fn parser_vertrag_felder() {
+        for (argv, erwartet) in PARSER_FAELLE {
+            let a = Args::try_parse_with(&v(argv), None)
+                .unwrap_or_else(|e| panic!("{argv:?} abgelehnt: {e}"));
+            for (name, soll) in *erwartet {
+                assert_eq!(feld(&a, name), *soll, "{argv:?} → Feld {name}");
+            }
+        }
+    }
+
+    /// Jede Option des Parsers hat einen Fall — sonst wüchse der Parser
+    /// unbemerkt am Vertrag vorbei.
+    #[test]
+    fn parser_vertrag_deckt_jede_option_ab() {
+        let mit_fall: std::collections::BTreeSet<&str> = PARSER_FAELLE
+            .iter()
+            .flat_map(|(argv, _)| argv.iter())
+            .map(|t| t.split('=').next().unwrap())
+            .chain(ANDERSWO_GEPRUEFT.iter().copied())
+            .collect();
+        let ohne: Vec<&&str> = OPTIONEN_MIT_WERT
+            .iter()
+            .chain(OPTIONEN_OHNE_WERT)
+            .filter(|o| !mit_fall.contains(**o))
+            .collect();
+        assert!(ohne.is_empty(), "ohne Vertragsfall: {ohne:?}");
+    }
+
+    /// Der Wortlaut der Fehler gehört zum Vertrag: `parse_with` gibt ihn mit
+    /// Exit 3 auf stderr aus.
+    #[test]
+    fn parser_vertrag_fehlermeldungen() {
+        const HINWEIS: &str = " (Gehört der Text zum Auftrag, ein `--` davor setzen.)";
+        let faelle: &[(&[&str], String)] = &[
+            (
+                &["--dry-rnu", "x"],
+                format!("Unbekannte Option --dry-rnu. Meintest du --dry-run?{HINWEIS}"),
+            ),
+            (
+                &["--protect-path", "a"],
+                format!("Unbekannte Option --protect-path. Meintest du --protect-paths?{HINWEIS}"),
+            ),
+            (
+                &["--voellig-anders"],
+                format!("Unbekannte Option --voellig-anders.{HINWEIS}"),
+            ),
+            (&["-x"], format!("Unbekannte Option -x.{HINWEIS}")),
+            // `-j` mit angehängtem Wert gilt nur für eine nicht negative Zahl.
+            (&["-j-1"], format!("Unbekannte Option -j-1.{HINWEIS}")),
+            // Meta-Optionen fängt `main` vor dem Parser ab; hier sind sie fremd.
+            (&["-h"], format!("Unbekannte Option -h.{HINWEIS}")),
+            (&["x", "-w"], "Option -w braucht einen Wert.".into()),
+            (&["--mode"], "Option --mode braucht einen Wert.".into()),
+            (&["--ws"], "Option --ws braucht einen Wert.".into()),
+            (
+                &["--max-steps", "abc"],
+                "--max-steps: »abc« ist keine gültige Zahl.".into(),
+            ),
+            (
+                &["--max-steps", "-5"],
+                "--max-steps: »-5« ist keine gültige Zahl.".into(),
+            ),
+            (&["-j", "abc"], "-j: »abc« ist keine gültige Zahl.".into()),
+            (
+                &["--jobs", "-2"],
+                "--jobs: »-2« ist keine gültige Zahl.".into(),
+            ),
+            (
+                &["--token-limit", "-1"],
+                "--token-limit: »-1« ist keine gültige Zahl.".into(),
+            ),
+            (
+                &["--timeout", "bald"],
+                "--timeout: ungültige Dauer »bald« (z. B. 90, 30s, 5m, 1h).".into(),
+            ),
+            (
+                &["--timeout", "0"],
+                "--timeout: ungültige Dauer »0« (z. B. 90, 30s, 5m, 1h).".into(),
+            ),
+            (
+                &["--format", "xml"],
+                "--format: unbekanntes Format »xml« — gültig: text, json, stream-json.".into(),
+            ),
+            (
+                &["--provider", "opnai"],
+                "Unbekannter Anbieter »opnai« — gültig: auto, azure, openai, anthropic, demo."
+                    .into(),
+            ),
+            (
+                &["--mode", "planning"],
+                "--mode 'planning' unbekannt (nachfragen | auto | plan).".into(),
+            ),
+            (
+                &["--reasoning-effort", " "],
+                "--reasoning-effort braucht eine Stufe".into(),
+            ),
+            (
+                &["--ws", "a/b"],
+                "--ws: Ungültiger Workspace-Name 'a/b' — erlaubt sind Buchstaben, Ziffern, \
+                 '-', '_' und '.'."
+                    .into(),
+            ),
+        ];
+        for (argv, soll) in faelle {
+            assert_eq!(&parse_fehler(argv), soll, "{argv:?}");
+        }
+    }
+
+    /// `--system-file` liest den Prompt aus der Datei.
+    #[test]
+    fn parser_vertrag_system_file() {
+        let dir = std::env::temp_dir().join(format!("agentkit_vertrag_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let datei = dir.join("system.txt");
+        std::fs::write(&datei, "Aus der Datei.\n").unwrap();
+        let a = Args::parse(&v(&[
+            "--system",
+            "T",
+            "--system-file",
+            datei.to_str().unwrap(),
+        ]));
+        assert_eq!(a.system.as_deref(), Some("Aus der Datei.\n"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Die Wörter eines Textes, die wie eine Option aussehen.
+    fn options_woerter(text: &str) -> std::collections::BTreeSet<String> {
+        text.split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
+            .filter(|w| w.len() > 1 && w.starts_with('-') && !w.trim_start_matches('-').is_empty())
+            .map(str::to_string)
+            .collect()
+    }
+
+    /// Der Text zwischen `von` und dem nächsten `bis` dahinter.
+    fn abschnitt<'a>(text: &'a str, von: &str, bis: &str) -> &'a str {
+        let start = text.find(von).expect(von) + von.len();
+        let ende = text[start..].find(bis).expect(bis);
+        &text[start..start + ende]
+    }
+
+    /// fish nennt Optionen als `-s X` und `-l NAME`.
+    fn fish_optionen() -> std::collections::BTreeSet<String> {
+        let mut out = std::collections::BTreeSet::new();
+        for zeile in COMPLETIONS_FISH.lines() {
+            let w: Vec<&str> = zeile.split_whitespace().collect();
+            if !zeile.starts_with("complete -c agentkit") {
+                continue;
+            }
+            for paar in w.windows(2) {
+                match paar[0] {
+                    "-s" => out.insert(format!("-{}", paar[1])),
+                    "-l" => out.insert(format!("--{}", paar[1])),
+                    _ => false,
+                };
+            }
+        }
+        out
+    }
+
+    /// Welche Parser-Option fehlt heute in welcher Sicht. Die Listen sind
+    /// gemessen und gelten in beide Richtungen: eine neue Lücke macht den
+    /// Test rot, eine geschlossene auch (dann die Liste hier kürzen).
+    #[test]
+    fn abweichungs_inventar_optionen() {
+        // Fehlt in allen vier Completions.
+        const COMPLETIONS_LUECKE: &[&str] = &[
+            "--add-dir",
+            "--agents-only",
+            "--allow-read",
+            "--graph-scope",
+            "--protect-paths",
+            "--sub-rules",
+            "--usage-file",
+            "--ws",
+        ];
+        let erwartet: &[(&str, &[&str], &[&str])] = &[
+            (
+                "--help all",
+                &[
+                    // Widerspruch: angenommen, aber nirgends erklärt.
+                    "--agents-only",
+                    "--graph-scope",
+                    "--protect-paths",
+                    "--sub-rules",
+                    // Bewusst (siehe Doku an `cli_help_text`).
+                    "--memory",
+                    "--plain",
+                    "--plan",
+                    "--react",
+                ],
+                &[],
+            ),
+            ("bash", COMPLETIONS_LUECKE, &[]),
+            ("zsh", COMPLETIONS_LUECKE, &[]),
+            (
+                "fish",
+                COMPLETIONS_LUECKE,
+                &["--consolidate", "--mode", "--no-ctx", "--no-graph"],
+            ),
+            ("powershell", COMPLETIONS_LUECKE, &[]),
+        ];
+        let sichten = [
+            options_woerter(&cli_help_text()),
+            options_woerter(abschnitt(COMPLETIONS_BASH, "opts=\"", "\"")),
+            options_woerter(abschnitt(COMPLETIONS_ZSH, "\n    opts=(", "\n    )")),
+            fish_optionen(),
+            options_woerter(abschnitt(COMPLETIONS_PWSH, "$opts = @(", "\n    )")),
+        ];
+        let alle: Vec<&str> = OPTIONEN_MIT_WERT
+            .iter()
+            .chain(OPTIONEN_OHNE_WERT)
+            .chain(META_OPTIONEN)
+            .copied()
+            .collect();
+        for ((sicht, gemeinsam, eigen), woerter) in erwartet.iter().zip(&sichten) {
+            let mut soll: Vec<&str> = gemeinsam.iter().chain(eigen.iter()).copied().collect();
+            soll.sort_unstable();
+            let mut ist: Vec<&str> = alle
+                .iter()
+                .copied()
+                .filter(|o| !woerter.contains(*o))
+                .collect();
+            ist.sort_unstable();
+            assert_eq!(ist, soll, "fehlende Optionen in {sicht}");
+        }
+    }
+
+    /// Dasselbe für die Verben, die `main` vor dem Parsen abfängt.
+    #[test]
+    fn abweichungs_inventar_verben() {
+        const VERBEN: &[&str] = &[
+            "completions",
+            "read-pdf",
+            "config",
+            "work",
+            "viz",
+            "graph",
+            "workspace",
+            "skills",
+            "plugins",
+            "mcp-serve",
+            "acp",
+            "run",
+        ];
+        let zeile = |text: &'static str, marke: &str| {
+            text.lines()
+                .find(|z| z.contains(marke))
+                .unwrap_or_else(|| panic!("{marke}"))
+                .split(|c: char| !(c.is_alphanumeric() || c == '-'))
+                .collect::<std::collections::BTreeSet<&str>>()
+        };
+        let fish: std::collections::BTreeSet<&str> = COMPLETIONS_FISH
+            .lines()
+            .filter(|z| z.contains("__fish_use_subcommand"))
+            .filter_map(|z| z.split(" -a ").nth(1)?.split_whitespace().next())
+            .collect();
+        let hilfe = cli_help_text();
+        let fehlt = |hat: &dyn Fn(&str) -> bool| -> Vec<&str> {
+            VERBEN.iter().copied().filter(|verb| !hat(verb)).collect()
+        };
+        let bash = zeile(COMPLETIONS_BASH, "compgen -W \"completions");
+        let zsh = zeile(COMPLETIONS_ZSH, "'1:verb:(");
+        let pwsh = zeile(COMPLETIONS_PWSH, "'completions',");
+        let leer: Vec<&str> = Vec::new();
+        assert_eq!(
+            fehlt(&|verb| hilfe.contains(&format!("agentkit {verb} "))),
+            leer,
+            "--help all"
+        );
+        assert_eq!(fehlt(&|verb| bash.contains(verb)), leer, "bash");
+        assert_eq!(fehlt(&|verb| zsh.contains(verb)), leer, "zsh");
+        assert_eq!(fehlt(&|verb| pwsh.contains(verb)), leer, "powershell");
+        // Widerspruch: fish bietet `graph` nicht an.
+        assert_eq!(fehlt(&|verb| fish.contains(verb)), vec!["graph"], "fish");
+    }
 }
