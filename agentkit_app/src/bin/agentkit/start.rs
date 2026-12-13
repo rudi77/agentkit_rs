@@ -2,7 +2,7 @@
 //! des Wissensgraphen. Den Agenten bauen die Einstiege weiterhin selbst.
 
 use super::args::Args;
-use super::{apply_reasoning_effort, use_configured_model};
+use super::aufbau::{apply_reasoning_effort, use_configured_model};
 
 /// Kommandozeile (samt Profil eines eigenen Befehls) → fertige [`Args`], mit
 /// Reasoning-Effort in der Umgebung und aufgelöstem Modell-Eintrag aus der
