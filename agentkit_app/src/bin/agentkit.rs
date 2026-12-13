@@ -3439,12 +3439,7 @@ fn build_full_agent(args: &Args, pal: Pal, hub: Arc<McpHub>, approve: Option<App
         shell_timeout: args.shell_timeout,
         dry_run: args.dry_run,
         extra_tools: extras.build(),
-        // Mit Kontext-Management bekommt JEDER Helfer (Sub-Agent, Schwarm-Mitglied) einen
-        // eigenen, nicht persistenten Kontext. Ohne das hätte der Orchestrator
-        // sein Kontext-Management und die Helfer nicht — die Arbeit, die den
-        // Kontext wirklich aufbläht, machen aber sie. Enger als das Budget des
-        // Haupt-Agenten: ein Helfer erledigt eine abgegrenzte Aufgabe.
-        helper_ctx_budget: ctx_aktiv(args).then(|| (args.ctx_budget / 3).max(8_000)),
+        helper_ctx_budget: helper_ctx_budget(args),
         project_instructions: args.project_instructions,
     };
     let (mut agent, plan, skills, roles, mut mcp_base, coding) =
@@ -3702,6 +3697,15 @@ fn ctx_aktiv(args: &Args) -> bool {
 #[cfg(not(feature = "ctxman"))]
 fn ctx_aktiv(_args: &Args) -> bool {
     false
+}
+
+/// Mit Kontext-Management bekommt JEDER Helfer (Sub-Agent, Schwarm-Mitglied) einen
+/// eigenen, nicht persistenten Kontext. Ohne das hätte der Orchestrator
+/// sein Kontext-Management und die Helfer nicht — die Arbeit, die den
+/// Kontext wirklich aufbläht, machen aber sie. Enger als das Budget des
+/// Haupt-Agenten: ein Helfer erledigt eine abgegrenzte Aufgabe.
+fn helper_ctx_budget(args: &Args) -> Option<u32> {
+    ctx_aktiv(args).then(|| (args.ctx_budget / 3).max(8_000))
 }
 
 /// Klinkt ctxman als Context-Manager ein (`--ctx DIR`, Feature `ctxman`) — die
@@ -5969,7 +5973,8 @@ fn launch_tui(args: &Args) -> std::io::Result<()> {
             ask_approval: !args.yes,
             mcp_config: args.mcp_config.clone(),
             mcp_enable: args.mcp_enable.clone(),
-            no_mcp: args.no_mcp,
+            // `--tools none`: wie im CLI auch keine MCP-Server starten.
+            no_mcp: args.no_mcp || args.tools_none(),
             system: args.system.clone(),
             tool_system: agentkit_app::tool_system(!args.no_swarm, graph_active(args)),
             ctx: tui_ctx.0,
@@ -5991,6 +5996,11 @@ fn launch_tui(args: &Args) -> std::io::Result<()> {
                 .as_deref()
                 .and_then(open_trace)
                 .map(|sink| sink.writer),
+            dry_run: args.dry_run,
+            verify: args.verify,
+            shell_timeout: args.shell_timeout,
+            helper_ctx_budget: helper_ctx_budget(args),
+            tools: args.tools.clone(),
         })
     }
     #[cfg(not(feature = "tui"))]

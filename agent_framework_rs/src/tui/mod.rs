@@ -145,6 +145,18 @@ pub struct TuiConfig {
     pub project_instructions: bool,
     /// Trace-Schreiber (`--trace DIR`) für `agentkit viz`.
     pub trace: Option<Arc<crate::trace::TraceWriter>>,
+    /// `--dry-run`, siehe [`CodingAgentConfig::dry_run`].
+    pub dry_run: bool,
+    /// `--verify`, siehe [`CodingAgentConfig::verify`].
+    pub verify: bool,
+    /// `--shell-timeout` in Sekunden, siehe [`CodingAgentConfig::shell_timeout`].
+    pub shell_timeout: u64,
+    /// Siehe [`CodingAgentConfig::helper_ctx_budget`].
+    pub helper_ctx_budget: Option<u32>,
+    /// `--tools none|LISTE`: nur diese Werkzeuge (`None` = alle). `read_only`
+    /// ist eine Schreib- und Ausführungssperre — still verworfen schriebe der
+    /// Agent trotzdem.
+    pub tools: Option<String>,
 }
 
 impl Default for TuiConfig {
@@ -185,6 +197,11 @@ impl Default for TuiConfig {
             session: None,
             project_instructions: true,
             trace: None,
+            dry_run: false,
+            verify: false,
+            shell_timeout: 120,
+            helper_ctx_budget: None,
+            tools: None,
         }
     }
 }
@@ -221,8 +238,11 @@ pub fn run(cfg: TuiConfig) -> std::io::Result<()> {
         let (cfg, approval_mode) = (cfg.clone(), approval_mode.clone());
         thread::spawn(move || {
             let hub = build_mcp_hub(&cfg);
-            let (mut agent, model_label, mcp_base, mut notes, coding, model) =
+            let (mut agent, model_label, mut mcp_base, mut notes, coding, model) =
                 build_agent(&cfg, approval_mode, req_tx, hub.clone());
+            if let Some(auswahl) = &cfg.tools {
+                notes.extend(restrict_tools(&mut agent, &mut mcp_base, auswahl));
+            }
             if let Some(pfad) = &cfg.session {
                 notes.push(load_session(&mut agent, pfad));
             }
@@ -333,20 +353,24 @@ fn load_session(agent: &mut Agent, pfad: &str) -> (String, Color) {
     )
 }
 
-/// Baut den Agenten: voller Coding-Agent (echter LLM) oder schlanker Demo-Agent.
-fn build_agent(
-    cfg: &TuiConfig,
-    approval_mode: Arc<AtomicBool>,
-    req_tx: Sender<ApprovalReq>,
-    hub: Arc<McpHub>,
-) -> (
+/// Rückgabe von [`build_agent`] — eigener Alias, weil das Tupel sonst clippys
+/// `type_complexity`-Lint auslöst.
+type BuiltAgent = (
     Agent,
     String,
     ToolRegistry,
     Vec<(String, Color)>,
     Option<crate::CodingTools>,
     Arc<crate::SwitchLlm>,
-) {
+);
+
+/// Baut den Agenten: voller Coding-Agent (echter LLM) oder schlanker Demo-Agent.
+fn build_agent(
+    cfg: &TuiConfig,
+    approval_mode: Arc<AtomicBool>,
+    req_tx: Sender<ApprovalReq>,
+    hub: Arc<McpHub>,
+) -> BuiltAgent {
     let mut notes: Vec<(String, Color)> = Vec::new();
     let benannt =
         !cfg.force_demo && matches!(cfg.provider.as_str(), "azure" | "openai" | "anthropic");
@@ -406,29 +430,15 @@ fn build_agent(
         })
     };
 
-    let acfg = CodingAgentConfig {
-        workspace: &cfg.workspace,
-        strategy: cfg.strategy,
-        max_steps: cfg.max_steps,
-        skills: cfg.skills.as_deref(),
-        agents: cfg.agents.as_deref(),
-        agents_only: cfg.agents_only,
-        protect_paths: &cfg.protect_paths,
-        allow_read: &cfg.allow_read,
-        sub_rules: cfg.sub_rules.as_deref(),
-        memory: cfg.memory.as_deref(),
-        subagents: cfg.subagents,
-        system: cfg.system.as_deref(),
-        tool_system: cfg.tool_system.as_deref(),
-        verify: false,
-        shell_timeout: 120,
-        dry_run: false,
-        extra_tools: cfg.extra_tools.clone(),
-        helper_ctx_budget: None,
-        project_instructions: cfg.project_instructions,
-    };
     let (mut agent, _plan, _skills, _roles, mut mcp_base, coding) =
-        build_coding_agent(llm.clone(), &acfg, approve, hub);
+        build_coding_agent(llm.clone(), &coding_config(cfg), approve, hub);
+    // Die Sperre setzt `build_coding_agent` — hier nur die Meldung, wie im CLI.
+    if cfg.dry_run {
+        notes.push((
+            "Dry-Run aktiv — zerstörerische Schreibvorgänge werden blockiert.".to_string(),
+            Color::Yellow,
+        ));
+    }
     agent.turn_context = Some(crate::add_dir_turn_context(
         coding.clone(),
         cfg.turn_context.clone(),
@@ -450,6 +460,62 @@ fn build_agent(
         context.set_fact_listener(listener.clone());
     }
     (agent, label, mcp_base, notes, Some(coding), model)
+}
+
+/// `--tools`: wie im CLI nur die genannten Werkzeuge, im Agenten UND in der
+/// Basis, aus der das MCP-Panel neu verdrahtet. Liefert eine Notiz für
+/// unbekannte Namen.
+fn restrict_tools(
+    agent: &mut Agent,
+    mcp_base: &mut ToolRegistry,
+    auswahl: &str,
+) -> Option<(String, Color)> {
+    let keep = if auswahl.trim().eq_ignore_ascii_case("none") {
+        Vec::new()
+    } else {
+        crate::parse_tools_field(Some(auswahl)).unwrap_or_default()
+    };
+    let vorhanden = agent.tools.names();
+    let unbekannt: Vec<&str> = keep
+        .iter()
+        .filter(|n| !vorhanden.contains(n))
+        .map(String::as_str)
+        .collect();
+    let behalten = |n: &str| keep.iter().any(|k| k == n);
+    agent.tools.retain(behalten);
+    mcp_base.retain(behalten);
+    (!unbekannt.is_empty()).then(|| {
+        (
+            format!("--tools: unbekannt und ignoriert: {}", unbekannt.join(", ")),
+            Color::Yellow,
+        )
+    })
+}
+
+/// Die Konfiguration des Coding-Agenten aus der des TUI. Eigene Funktion,
+/// damit sie ohne Terminal und ohne echtes LLM prüfbar ist.
+fn coding_config(cfg: &TuiConfig) -> CodingAgentConfig<'_> {
+    CodingAgentConfig {
+        workspace: &cfg.workspace,
+        strategy: cfg.strategy,
+        max_steps: cfg.max_steps,
+        skills: cfg.skills.as_deref(),
+        agents: cfg.agents.as_deref(),
+        agents_only: cfg.agents_only,
+        protect_paths: &cfg.protect_paths,
+        allow_read: &cfg.allow_read,
+        sub_rules: cfg.sub_rules.as_deref(),
+        memory: cfg.memory.as_deref(),
+        subagents: cfg.subagents,
+        system: cfg.system.as_deref(),
+        tool_system: cfg.tool_system.as_deref(),
+        verify: cfg.verify,
+        shell_timeout: cfg.shell_timeout,
+        dry_run: cfg.dry_run,
+        extra_tools: cfg.extra_tools.clone(),
+        helper_ctx_budget: cfg.helper_ctx_budget,
+        project_instructions: cfg.project_instructions,
+    }
 }
 
 #[cfg(feature = "ctxman")]
@@ -2895,6 +2961,85 @@ mod tests {
         let mem = &app.agent.as_ref().unwrap().memory;
         assert_eq!(mem.messages.len(), 1);
         assert_eq!(mem.messages[0]["content"], "Testsystem");
+    }
+
+    /// Baut den Coding-Agenten genau so, wie es das TUI tut — mit einem
+    /// Skript-LLM statt des echten Anbieters.
+    fn tui_coding_agent(cfg: &TuiConfig) -> (Agent, ToolRegistry) {
+        let llm = Arc::new(crate::testing::FakeLlm::new(vec![]));
+        let approve: ApproveFn = Arc::new(|_| true);
+        let (agent, _, _, _, mcp_base, _) =
+            build_coding_agent(llm, &coding_config(cfg), approve, Arc::new(McpHub::empty()));
+        (agent, mcp_base)
+    }
+
+    fn tui_test_workspace(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("agentkit_tui_{name}_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn tui_reicht_dry_run_verify_und_shell_timeout_durch() {
+        let dir = tui_test_workspace("dryrun");
+        let cfg = TuiConfig {
+            workspace: dir.to_str().unwrap().to_string(),
+            subagents: false,
+            project_instructions: false,
+            dry_run: true,
+            verify: true,
+            shell_timeout: 900,
+            helper_ctx_budget: Some(12_000),
+            ..TuiConfig::default()
+        };
+
+        let acfg = coding_config(&cfg);
+        assert!(acfg.dry_run && acfg.verify);
+        assert_eq!(acfg.shell_timeout, 900);
+        assert_eq!(acfg.helper_ctx_budget, Some(12_000));
+
+        let (agent, mcp_base) = tui_coding_agent(&cfg);
+        assert!(agent.verify_before_final);
+        let args = serde_json::json!({"path": "neu.txt", "content": "hallo"});
+        let antwort = agent.tools.call("write_file", args.clone()).unwrap();
+        assert!(antwort.starts_with("[dry-run]"), "{antwort}");
+        // Auch die Basis, aus der das MCP-Panel neu verdrahtet, bleibt gesperrt.
+        let antwort = mcp_base.call("write_file", args).unwrap();
+        assert!(antwort.starts_with("[dry-run]"), "{antwort}");
+        assert!(!dir.join("neu.txt").exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn tui_tools_auswahl_entfernt_schreibende_werkzeuge() {
+        let dir = tui_test_workspace("tools");
+        let cfg = TuiConfig {
+            workspace: dir.to_str().unwrap().to_string(),
+            subagents: false,
+            project_instructions: false,
+            ..TuiConfig::default()
+        };
+        let (mut agent, mut mcp_base) = tui_coding_agent(&cfg);
+        assert!(agent.tools.has("write_file") && agent.tools.has("run_shell"));
+
+        let notiz = restrict_tools(&mut agent, &mut mcp_base, "read_only,gibtsnicht");
+        // `read_only` ist kein Werkzeugname, sondern die Kurzform — wie im CLI
+        // gilt das nur allein; in einer Liste ist es unbekannt.
+        assert!(notiz.is_some());
+        for reg in [&agent.tools, &mcp_base] {
+            assert!(!reg.has("write_file") && !reg.has("run_shell"));
+        }
+
+        let (mut agent, mut mcp_base) = tui_coding_agent(&cfg);
+        restrict_tools(&mut agent, &mut mcp_base, "read_only");
+        for reg in [&agent.tools, &mcp_base] {
+            assert!(reg.has("read_file") && !reg.has("write_file") && !reg.has("run_shell"));
+        }
+
+        let (mut agent, mut mcp_base) = tui_coding_agent(&cfg);
+        assert!(restrict_tools(&mut agent, &mut mcp_base, "none").is_none());
+        assert!(agent.tools.names().is_empty() && mcp_base.names().is_empty());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]

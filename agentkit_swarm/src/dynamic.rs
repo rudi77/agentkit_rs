@@ -100,8 +100,9 @@ pub struct SwarmToolConfig {
     pub run: RunHandle,
     /// Geteiltes LLM aller Mitglieder.
     pub llm: Arc<dyn Llm>,
-    /// Die Sandbox-Tools des Orchestrators — dieselbe Instanz für alle Mitglieder;
-    /// darin stecken Workspace, Freigabe-Callback und Shell-Timeout.
+    /// Die Sandbox-Tools des Orchestrators — jedes Mitglied bekommt einen Klon mit
+    /// eigenem Lauf-Kontext; darin stecken Workspace, Freigabe-Callback und
+    /// Shell-Timeout.
     pub coding: CodingTools,
     /// Skills-Verzeichnis des Frontends; Mitglieder fordern es per `skills: true` an.
     pub skills: Option<Skills>,
@@ -438,12 +439,19 @@ fn build_member(
         .filter(|n| !n.is_empty())
         .and_then(|name| cfg.roles.iter().find(|r| r.name == name));
 
+    // Eigener Lauf-Kontext je Mitglied: `run_shell` & Co. lesen daraus den
+    // Stop-Knopf, und der muss der des Actors sein, den der Schwarm beim Ende
+    // setzt. Mit dem Handle des Orchestrators hielt ein laufender Shell-Befehl
+    // das Herunterfahren bis zu seinem Timeout auf. Ein Abbruch des
+    // Orchestrators erreicht das Mitglied weiterhin — über `join_with_cancel`.
+    let run = RunHandle::new();
+    let coding = cfg.coding.clone().with_run_handle(run.clone());
     let mut reg = ToolRegistry::new();
     match member_tools(spec, role) {
-        None => cfg.coding.register(&mut reg, None),
+        None => coding.register(&mut reg, None),
         Some(names) => {
             let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-            cfg.coding.register(&mut reg, Some(&refs));
+            coding.register(&mut reg, Some(&refs));
         }
     }
     cfg.mcp.register_enabled(&mut reg);
@@ -496,6 +504,7 @@ fn build_member(
         .strategy(strategy)
         .max_steps(cfg.limits.max_steps)
         .token_budget(HELPER_TOKEN_BUDGET)
+        .run_handle(run)
         .build();
     #[cfg(feature = "ctxman")]
     {

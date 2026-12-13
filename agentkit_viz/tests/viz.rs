@@ -161,6 +161,35 @@ fn hintergrund_ergebnis_in_zeitleiste_und_kontext() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// Der Planning Mode schreibt `planning`-Zeilen; früher fielen sie auf
+/// `Unbekannt` und zeigten nur „(unbekannter Ereignistyp)". Zusatzfelder einer
+/// neueren Version und fehlende Listen dürfen das Lesen nicht brechen.
+#[test]
+fn planung_steht_lesbar_im_verlauf() {
+    let dir = tmp("planung");
+    let pfad = dir.join("trace-1-1.jsonl");
+    let zeilen = [zeile(
+        1,
+        "",
+        "planning",
+        json!({"planning": {
+            "approach": "klein anfangen",
+            "steps": [{"id": "s1", "step": "lesen", "neu": true}, {"id": "s2", "step": "bauen", "depends_on": ["s1"]}],
+            "zusatz": 1
+        }}),
+    )];
+    std::fs::write(&pfad, format!("{}\n", zeilen.join("\n"))).unwrap();
+    let mut reader = TraceReader::open(&pfad);
+    let mut state = TraceState::new();
+    state.extend(reader.read_new().unwrap().events);
+
+    assert_eq!(
+        state.timeline()[0].label,
+        "Planung mit 2 Schritt(en): klein anfangen"
+    );
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 // ------------------------------------------------------------------ Lesen
 
 /// Der Leser holt beim zweiten Aufruf NUR das, was seither dazugekommen ist —

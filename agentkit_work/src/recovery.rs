@@ -560,7 +560,8 @@ fn recover_matching(
     //
     // `HumanApproval` mit `verification == None` ist der NORMALE, legitim
     // wartende Fall (das ist der ganze Sinn des Gates) — wird hier bewusst
-    // NICHT angefasst.
+    // NICHT angefasst. Dasselbe gilt für `IndependentAgent`, solange sein
+    // Prüf-Item noch offen ist (siehe unten).
     let snapshot = store.snapshot();
     let awaiting: Vec<(WorkItemId, AttemptId, VerificationPolicy)> = snapshot
         .items
@@ -613,7 +614,18 @@ fn recover_matching(
                 // (Befund des Code-Reviews): ein hand-editiertes Journal oder
                 // ein künftiger zweiter Erzeuger dürfte kein Item für immer
                 // in der Schwebe lassen, das kein `HumanApproval` erwartet.
-                if !matches!(policy, VerificationPolicy::HumanApproval) {
+                //
+                // Ein Item mit noch offenem Prüf-Item wartet dagegen legitim
+                // (`IndependentAgent`, #144): das Urteil kommt, sobald das
+                // Prüf-Item läuft. Freigabe würde den erfolgreichen Versuch
+                // verwerfen und beim nächsten Versuch ein weiteres Prüf-Item
+                // anlegen. Ohne offenes Prüf-Item (Absturz vor dem Anlegen,
+                // Prüf-Item endgültig gescheitert, ohne Urteil beendet oder
+                // nie lauffähig) käme nie eines — dann bleibt es bei der
+                // Freigabe.
+                if !matches!(policy, VerificationPolicy::HumanApproval)
+                    && !has_open_review_item(&snapshot, &item_id)
+                {
                     store.submit(WorkEvent::WorkItemReleased {
                         item: item_id.clone(),
                         reason: "Prozess mitten in der automatisierten Prüfung abgestürzt — \
@@ -623,13 +635,34 @@ fn recover_matching(
                     })?;
                     report.released_items.push(item_id);
                 }
-                // HumanApproval (oder — praktisch unerreichbar — None):
-                // legitim wartend, nicht anfassen.
+                // HumanApproval, IndependentAgent mit offenem Prüf-Item (oder
+                // — praktisch unerreichbar — None): legitim wartend, nicht
+                // anfassen.
             }
         }
     }
 
     Ok(report)
+}
+
+/// Gibt es ein Prüf-Item zu `item_id`, das noch ein Urteil abgeben kann?
+/// Das heißt: es läuft gerade (bei [`recover`] mit noch gültigem Lease
+/// möglich), oder der Scheduler würde es einplanen (`state::ready_items` —
+/// dieselbe Prüfung statt einer Kopie). Ein `Pending`-Prüf-Item mit
+/// erschöpften Versuchen (`max_attempts` aus einem Budget von 0) läuft nie
+/// mehr und zählt deshalb NICHT als offen.
+fn has_open_review_item(snapshot: &crate::state::WorkState, item_id: &str) -> bool {
+    snapshot
+        .items
+        .values()
+        .filter(|it| it.verifies.as_deref() == Some(item_id))
+        .any(|it| {
+            it.status == WorkItemStatus::Running
+                || snapshot
+                    .ready_items(&it.run_id)
+                    .iter()
+                    .any(|ready| ready.id == it.id)
+        })
 }
 
 #[cfg(test)]
