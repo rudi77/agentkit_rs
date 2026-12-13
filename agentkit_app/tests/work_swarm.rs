@@ -446,6 +446,69 @@ fn zeitueberschreitung_wird_als_limit_klassifiziert_nicht_als_fehler() {
     std::fs::remove_dir_all(&ws).ok();
 }
 
+/// Ctrl-C während eines Schwarm-Versuchs beendet auch einen LAUFENDEN Befehl
+/// eines Mitglieds (#143). Die Vorlagen sind lesend, `run_shell` haben sie
+/// nicht — aber die `git_*`-Tools starten genauso einen Kindprozess und lesen
+/// denselben Stop-Knopf. Vorher bekamen die Mitglieder `CodingTools` ohne
+/// Lauf-Kontext; das Herunterfahren wartete auf das git-Timeout (30 s).
+///
+/// Den hängenden Befehl erzeugt ein FIFO als `.git/index`: `git status` blockiert
+/// beim Öffnen, bis ein Schreiber kommt — also nie. `#[cfg(unix)]`, weil es
+/// `mkfifo` nur dort gibt.
+#[test]
+#[cfg(unix)]
+fn ctrl_c_beendet_laufenden_befehl_eines_mitglieds() {
+    let ws = workspace("ctrl_c");
+    let git_init = std::process::Command::new("git")
+        .args(["init", "-q", &ws])
+        .status()
+        .expect("git fehlt");
+    assert!(git_init.success());
+    let index = std::path::Path::new(&ws).join(".git").join("index");
+    let _ = std::fs::remove_file(&index);
+    let mkfifo = std::process::Command::new("mkfifo")
+        .arg(&index)
+        .status()
+        .expect("mkfifo fehlt");
+    assert!(mkfifo.success());
+
+    let llm = PerAgentLlm::new(vec![(
+        "explorer-a",
+        vec![
+            vec![Chunk::tool(0, "g1", "git_status", "{}")],
+            vec![Chunk::text("fertig")],
+        ],
+    )]);
+    let cancel = new_cancel();
+    let executor = SwarmWorkExecutor {
+        llm,
+        approve: allow_all(),
+        cancel: cancel.clone(),
+        dry_run: false,
+        shell_timeout: 30,
+        project_instructions: false,
+    };
+    let store = Arc::new(WorkStore::in_memory());
+    let pkg = package(swarm_item("discovery"), &ws);
+
+    let flipper = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    let start = std::time::Instant::now();
+    let result = executor.execute(&pkg, tool_ctx(&ws), store, &mut |_ev| {});
+    let dauer = start.elapsed();
+    flipper.join().unwrap();
+
+    assert_eq!(result.as_deref(), Ok("(abgebrochen)"), "{result:?}");
+    assert!(
+        dauer < std::time::Duration::from_secs(15),
+        "Ctrl-C wartete {dauer:?} auf den laufenden Befehl eines Mitglieds"
+    );
+
+    std::fs::remove_dir_all(&ws).ok();
+}
+
 // -------------------------------------------------------- DispatchingExecutor
 
 fn single_agent_executor(answer: &'static str) -> CodingAgentExecutor {
