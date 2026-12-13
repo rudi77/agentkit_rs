@@ -33,8 +33,8 @@ cargo fmt
 
 cargo run --example react_fake --no-default-features
 cargo run --bin bench --release --no-default-features  # framework-overhead microbenchmarks
-# the `agentkit` and `tui` binaries live in ../agentkit_app (see below):
-cargo run --manifest-path ../agentkit_app/Cargo.toml --bin tui --features tui
+# the `agentkit` binary lives in ../agentkit_app (see below):
+cargo run --manifest-path ../agentkit_app/Cargo.toml --features tui -- --tui
 # (the Rust-vs-Python comparison script benchmarks/compare.py lives in the fsod repo)
 ```
 
@@ -45,7 +45,7 @@ Tests live in one file, `tests/integration.rs`, and use `FakeLlm` from `src/test
 | Feature | Default | Effect |
 |---|---|---|
 | `openai` | **yes** | real Azure/OpenAI path via `ureq` (sync HTTP, SSE parsed line-by-line). Without it the whole core builds with zero HTTP/TLS deps. |
-| `tui` | no | `ratatui` terminal UI; gates `src/tui.rs` and the `tui` binary. crossterm comes re-exported via `ratatui::crossterm` — do not add a second crossterm dependency. |
+| `tui` | no | `ratatui` terminal UI; gates `src/tui.rs` (`agentkit --tui`). crossterm comes re-exported via `ratatui::crossterm` — do not add a second crossterm dependency. |
 | `pdf` | no | `read_pdf` tool + `agentkit read-pdf` subcommand via `pdf-extract`. |
 | `ctxman` | no | full context management via the sibling crate `../ctxman_rs` (path dependency): `src/context.rs` (`ManagedContext`), the `expand_context_ref` tool, snapshot resume, `--ctx DIR`/`--no-ctx`/`--ctx-budget N`/`--ctx-policy FILE`/`--ctx-compaction-model NAME` (CLI and TUI; wired via `attach_managed_context` / `attach_ephemeral_context` in `src/app.rs`). The executable turns it on by default; this library never does on its own. |
 | `tiktoken` | no | provider-accurate token counting for ctxman (`tokenizer: "o200k"` becomes the policy default and actually selects the counter). Implies `ctxman`. |

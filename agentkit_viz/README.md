@@ -234,8 +234,6 @@ deshalb ohne Server testbar (`tests/viz.rs`).
   inkrementeller Leser — und der gehört nach `agentkit_work`, nicht hierher.
 - **Aus älteren Traces bleibt der Kontext fremder Agenten unvollständig**
   (siehe oben, „rekonstruiert").
-- **Das eigenständige `tui`-Binary schreibt keinen Trace** — dafür gibt es
-  `agentkit --tui --trace DIR`, das den Bus des TUI mitschreiben lässt.
 
 ## Was bewusst fehlt
 

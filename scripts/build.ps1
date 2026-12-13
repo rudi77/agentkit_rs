@@ -222,15 +222,6 @@ $buildArgs = @('build', '--manifest-path', $AppManifest, '--bin', 'agentkit', '-
 if (-not $Dev) { $buildArgs += '--release' }
 Invoke-Checked 'Build agentkit' $buildArgs
 
-# Das separate `tui`-Binary ist eine Entwickler-Bequemlichkeit; der reguläre Weg
-# ins TUI ist `agentkit --tui`. Nur bauen, wenn das Feature überhaupt da ist.
-if ($HasTui) {
-    Write-Info "Baue 'tui'…"
-    $tuiArgs = @('build', '--manifest-path', $AppManifest, '--bin', 'tui', '--features', $Features)
-    if (-not $Dev) { $tuiArgs += '--release' }
-    Invoke-Checked 'Build tui' $tuiArgs
-}
-
 if (-not (Test-Path $Exe)) { throw "Binary nicht gefunden: $Exe" }
 $sizeMb = [math]::Round((Get-Item $Exe).Length / 1MB, 1)
 Write-Ok "$Exe ($sizeMb MB)"
