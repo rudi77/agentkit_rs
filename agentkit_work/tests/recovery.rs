@@ -1198,3 +1198,30 @@ fn automated_tests_item_wird_trotz_fremdem_offenem_pruef_item_freigegeben() {
         WorkItemStatus::Pending
     );
 }
+
+/// Nacharbeit zu #144: ein `Pending`-Prüf-Item, dessen Versuche schon beim
+/// Anlegen erschöpft sind (`max_attempts` kommt aus dem Projektbudget, das
+/// `work budget --max-attempts 0` auf 0 setzen kann), plant der Scheduler nie
+/// ein (`ready_items`). Es kann kein Urteil mehr abgeben — `W-1` darf nicht
+/// über Neustarts hinweg darauf warten, sondern wird wie bisher freigegeben.
+#[test]
+fn independent_agent_item_mit_nie_lauffaehigem_pruef_item_wird_freigegeben() {
+    let store = WorkStore::in_memory();
+    independent_agent_awaiting(&store);
+    store
+        .submit(WorkEvent::WorkItemCreated {
+            item: review_item("W-2", 2, 0),
+        })
+        .unwrap();
+
+    let report = recover_all(&store, 5_000).unwrap();
+
+    assert_eq!(report.released_items, vec!["W-1".to_string()]);
+    let state = store.snapshot();
+    assert_eq!(state.items["W-1"].status, WorkItemStatus::Pending);
+    assert_eq!(state.items["W-1"].attempt_count, 0);
+    assert_eq!(state.items["W-2"].status, WorkItemStatus::Pending);
+
+    let nochmal = recover_all(&store, 6_000).unwrap();
+    assert_eq!(nochmal, agentkit_work::RecoveryReport::default());
+}

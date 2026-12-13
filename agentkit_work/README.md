@@ -412,12 +412,13 @@ statt sie zu verwerfen — gilt auch für die Verifikation:
    `Pending` ohne `attempt_count`-Erhöhung (derselbe Grundsatz wie bei jedem anderen unterbrochenen
    Versuch). Bei `HumanApproval` ist `verification == None` dagegen der NORMALE, legitim wartende
    Fall — Recovery fasst ihn nicht an. Dasselbe gilt für `IndependentAgent`, solange ein Prüf-Item
-   mit `verifies` auf dieses Item noch offen ist (weder `Completed` noch `Failed` noch `Canceled`):
-   das Urteil kommt, sobald das Prüf-Item läuft; eine Freigabe würde den erfolgreichen Versuch
-   verwerfen und beim nächsten Versuch ein weiteres Prüf-Item anlegen (#144). Gibt es kein offenes
-   Prüf-Item — Absturz vor dem Anlegen, Prüf-Item endgültig gescheitert oder ohne Urteil beendet —,
-   käme nie ein Urteil; dann gibt Recovery das Item wie bei `AutomatedTests` für einen neuen Versuch
-   frei.
+   mit `verifies` auf dieses Item noch ein Urteil abgeben kann — es läuft gerade, oder der Scheduler
+   würde es einplanen (`state::ready_items`, also `Pending` mit verbleibenden Versuchen): das Urteil
+   kommt, sobald das Prüf-Item läuft; eine Freigabe würde den erfolgreichen Versuch verwerfen und
+   beim nächsten Versuch ein weiteres Prüf-Item anlegen (#144). Gibt es kein solches Prüf-Item —
+   Absturz vor dem Anlegen, Prüf-Item endgültig gescheitert, ohne Urteil beendet oder mit schon
+   beim Anlegen erschöpften Versuchen (Budget `--max-attempts 0`) —, käme nie ein Urteil; dann gibt
+   Recovery das Item wie bei `AutomatedTests` für einen neuen Versuch frei.
 2. **Zwischen `VerificationApproved`/`VerificationRejected` und dem folgenden
    `WorkItemCompleted`/`WorkItemFailed`.** Recovery holt den fehlenden zweiten Schritt nach — ein
    genehmigter Versuch wird `Completed`, ein abgelehnter durchläuft

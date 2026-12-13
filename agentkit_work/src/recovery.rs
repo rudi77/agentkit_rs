@@ -620,8 +620,9 @@ fn recover_matching(
                 // Prüf-Item läuft. Freigabe würde den erfolgreichen Versuch
                 // verwerfen und beim nächsten Versuch ein weiteres Prüf-Item
                 // anlegen. Ohne offenes Prüf-Item (Absturz vor dem Anlegen,
-                // Prüf-Item endgültig gescheitert oder ohne Urteil beendet)
-                // käme nie eines — dann bleibt es bei der Freigabe.
+                // Prüf-Item endgültig gescheitert, ohne Urteil beendet oder
+                // nie lauffähig) käme nie eines — dann bleibt es bei der
+                // Freigabe.
                 if !matches!(policy, VerificationPolicy::HumanApproval)
                     && !has_open_review_item(&snapshot, &item_id)
                 {
@@ -645,17 +646,23 @@ fn recover_matching(
 }
 
 /// Gibt es ein Prüf-Item zu `item_id`, das noch ein Urteil abgeben kann?
-/// Nach dem ersten und zweiten Rundgang von [`recover_matching`] ist jedes
-/// Prüf-Item mit verbleibenden Versuchen wieder `Pending`; `Failed` heißt
-/// hier also endgültig gescheitert.
+/// Das heißt: es läuft gerade (bei [`recover`] mit noch gültigem Lease
+/// möglich), oder der Scheduler würde es einplanen (`state::ready_items` —
+/// dieselbe Prüfung statt einer Kopie). Ein `Pending`-Prüf-Item mit
+/// erschöpften Versuchen (`max_attempts` aus einem Budget von 0) läuft nie
+/// mehr und zählt deshalb NICHT als offen.
 fn has_open_review_item(snapshot: &crate::state::WorkState, item_id: &str) -> bool {
-    snapshot.items.values().any(|it| {
-        it.verifies.as_deref() == Some(item_id)
-            && !matches!(
-                it.status,
-                WorkItemStatus::Completed | WorkItemStatus::Failed | WorkItemStatus::Canceled
-            )
-    })
+    snapshot
+        .items
+        .values()
+        .filter(|it| it.verifies.as_deref() == Some(item_id))
+        .any(|it| {
+            it.status == WorkItemStatus::Running
+                || snapshot
+                    .ready_items(&it.run_id)
+                    .iter()
+                    .any(|ready| ready.id == it.id)
+        })
 }
 
 #[cfg(test)]
