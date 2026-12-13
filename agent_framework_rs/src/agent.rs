@@ -924,7 +924,7 @@ impl Agent {
                         CTX_EVENTS,
                         json!({ "step": step, "events": [{
                             "event_type": "render_over_budget",
-                            "detail": e,
+                            "payload": { "detail": e },
                         }] }),
                         -1,
                         "",
