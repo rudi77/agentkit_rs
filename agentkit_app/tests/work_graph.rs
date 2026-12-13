@@ -12,14 +12,14 @@ use std::sync::{Arc, Mutex};
 
 use agentkit::llm::Chunk;
 use agentkit::testing::FakeLlm;
-use agentkit::{new_cancel, ApproveFn};
+use agentkit::{new_cancel, ApproveFn, EventData};
 use agentkit_app::work_graph::with_attempt_evidence;
 use agentkit_app::{GraphAccess, GraphStore, WorkGraphAdapter};
 use agentkit_graph::{GraphLayer, SELF_SOURCE};
 use agentkit_work::{
     AgentExecutor, AgentWorkPackage, CodingAgentExecutor, ExecutorKind, GraphGateway,
-    VerificationPolicy, WorkItem, WorkItemKind, WorkItemStatus, WorkStore, WorkSubmission,
-    WorkToolCtx,
+    ProjectStatus, RunStatus, VerificationPolicy, WorkBudget, WorkEvent, WorkItem, WorkItemKind,
+    WorkItemStatus, WorkProject, WorkRun, WorkStore, WorkSubmission, WorkToolCtx,
 };
 
 const DATEI_INHALT: &str = "Die Konstante MAX_RETRY steht auf fuenf Versuche.\n";
@@ -60,9 +60,62 @@ fn item() -> WorkItem {
     }
 }
 
+/// Ein Work-Store, in dem Versuch `A-1` von Item `W-1` läuft — `work_claim`
+/// journalt die Claim-IDs an diesem Versuch.
+fn work_store() -> Arc<WorkStore> {
+    let store = WorkStore::in_memory();
+    let events = [
+        WorkEvent::ProjectCreated {
+            project: WorkProject {
+                id: "demo".into(),
+                title: "Demo".into(),
+                objective: "Testen".into(),
+                workspace: ".".into(),
+                status: ProjectStatus::Active,
+                created_at_ms: 0,
+                budget: WorkBudget::default(),
+                git_isolation: false,
+            },
+        },
+        WorkEvent::RunStarted {
+            run: WorkRun {
+                id: "R-1".into(),
+                project_id: "demo".into(),
+                status: RunStatus::Running,
+                started_at_ms: 0,
+                completed_at_ms: None,
+                base_revision: None,
+                base_branch: None,
+                completion_reason: None,
+            },
+        },
+        WorkEvent::WorkItemCreated {
+            item: WorkItem {
+                status: WorkItemStatus::Pending,
+                ..item()
+            },
+        },
+        WorkEvent::WorkItemClaimed {
+            item: "W-1".into(),
+            agent: "worker-1".into(),
+            attempt: "A-1".into(),
+            lease_expires_ms: u64::MAX,
+            at_ms: 0,
+        },
+    ];
+    for event in events {
+        store.submit(event).unwrap();
+    }
+    Arc::new(store)
+}
+
 /// Lässt einen Versuch `notiz.txt` lesen und dann `claims` (JSON-Array) über
-/// `work_claim` melden; gibt Graph und Gateway nach dem Versuch zurück.
-fn versuch_mit_aussagen(name: &str, claims: &str) -> (Arc<GraphStore>, Arc<dyn GraphGateway>) {
+/// `work_claim` melden; gibt Graph, Gateway und die Antwort von `work_claim`
+/// nach dem Versuch zurück.
+fn versuch_mit_aussagen(
+    name: &str,
+    claims: &str,
+) -> (Arc<GraphStore>, Arc<dyn GraphGateway>, String) {
     let ws = workspace(name);
     let store = Arc::new(GraphStore::in_memory());
     let gateway: Arc<dyn GraphGateway> = Arc::new(WorkGraphAdapter {
@@ -119,11 +172,18 @@ fn versuch_mit_aussagen(name: &str, claims: &str) -> (Arc<GraphStore>, Arc<dyn G
         gateway: Some(gateway.clone()),
         verifies: None,
     };
+    let mut antwort = String::new();
     executor
-        .execute(&pkg, ctx, Arc::new(WorkStore::in_memory()), &mut |_| {})
+        .execute(&pkg, ctx, work_store(), &mut |ev| {
+            if let EventData::ToolResult { name, result } = &ev.data {
+                if name == "work_claim" {
+                    antwort = result.clone();
+                }
+            }
+        })
         .expect("der Versuch läuft durch");
     std::fs::remove_dir_all(&ws).ok();
-    (store, gateway)
+    (store, gateway, antwort)
 }
 
 /// Der Promotionsschritt nach bestandener Policy: alle Claims des Versuchs.
@@ -153,7 +213,7 @@ fn ebene(store: &GraphStore, subject: &str) -> GraphLayer {
 
 #[test]
 fn erfundene_aussage_mit_erfundener_belegstelle_wird_nicht_kanonisch() {
-    let (store, gateway) = versuch_mit_aussagen(
+    let (store, gateway, _) = versuch_mit_aussagen(
         "erfunden",
         r#"[{"subject":"Mond","predicate":"besteht aus","object":"Käse",
              "excerpt":"Der Mond besteht nachweislich aus Käse."}]"#,
@@ -177,7 +237,7 @@ fn erfundene_aussage_mit_erfundener_belegstelle_wird_nicht_kanonisch() {
 
 #[test]
 fn aussage_mit_belegstelle_aus_dem_versuch_wird_kanonisch() {
-    let (store, gateway) = versuch_mit_aussagen(
+    let (store, gateway, _) = versuch_mit_aussagen(
         "belegt",
         r#"[{"subject":"MAX_RETRY","predicate":"steht auf","object":"fuenf",
              "excerpt":"Konstante MAX_RETRY steht auf fuenf Versuche"},
@@ -188,4 +248,46 @@ fn aussage_mit_belegstelle_aus_dem_versuch_wird_kanonisch() {
     assert_eq!(ebene(&store, "MAX_RETRY"), GraphLayer::Canonical);
     // Dieselbe Promotion lässt die unbelegte Nachbaraussage vorläufig.
     assert_ne!(ebene(&store, "Mond"), GraphLayer::Canonical);
+}
+
+/// `work_claim` sagt dem Modell je Aussage, ob sie belegt ist — wie
+/// `"evidence"` bei `graph_remember` —, damit es noch im selben Versuch
+/// nachbessern kann.
+#[test]
+fn work_claim_meldet_je_aussage_ob_sie_belegt_ist() {
+    let (store, _, antwort) = versuch_mit_aussagen(
+        "rueckmeldung",
+        r#"[{"subject":"MAX_RETRY","predicate":"steht auf","object":"fuenf",
+             "excerpt":"Konstante MAX_RETRY steht auf fuenf Versuche"},
+            {"subject":"Mond","predicate":"besteht aus","object":"Käse",
+             "excerpt":"Der Mond besteht nachweislich aus Käse."}]"#,
+    );
+    let index = store.snapshot();
+    let id_von = |name: &str| {
+        let entity = &index
+            .entities()
+            .find(|e| e.canonical_name == name)
+            .unwrap()
+            .id;
+        index
+            .claims()
+            .find(|c| &c.subject == entity)
+            .unwrap()
+            .id
+            .clone()
+    };
+    let (belegt, unbelegt) = (id_von("MAX_RETRY"), id_von("Mond"));
+
+    let zeile = antwort.lines().last().unwrap_or_default();
+    let json: serde_json::Value =
+        serde_json::from_str(zeile).unwrap_or_else(|e| panic!("{e}: {antwort}"));
+    assert_eq!(json["evidence"][&belegt], true, "{antwort}");
+    assert_eq!(json["evidence"][&unbelegt], false, "{antwort}");
+    assert!(
+        json["hint"]
+            .as_str()
+            .unwrap_or_default()
+            .contains("wörtliches Zitat"),
+        "{antwort}"
+    );
 }

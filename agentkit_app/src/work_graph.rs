@@ -36,9 +36,18 @@
 //! gilt dieselbe Regel wie bei `graph_remember`: Quellentyp `work_item` (und
 //! damit promotbar) nur, wenn die Belegstelle wörtlich in einem Tool-Ergebnis
 //! DIESES Versuchs steht; sonst [`SELF_SOURCE`] mit denselben übrigen Feldern.
-//! Das Buch dafür hängt [`with_attempt_evidence`] an die Registry jedes
-//! Work-Agenten — ein eigenes je Versuch, sodass ein Versuch sich nicht mit
-//! den Ergebnissen eines anderen belegen kann.
+//! Das Buch dafür hängt [`watch_attempt`] an die Registry jedes Work-Agenten
+//! bzw. Schwarm-Mitglieds, ein eigenes je Registry.
+//!
+//! Was das NICHT leistet: Geprüft wird nur, dass das Zitat wörtlich vorkommt,
+//! nicht, dass es das Tripel stützt. Zeuge ist auch, was das Modell selbst
+//! erzeugen kann (`run_shell` mit `echo`, Schreib-Quittungen, `grep` auf
+//! selbst Geschriebenes), und über `read_file` lassen sich Artefakte anderer
+//! Versuche zitieren. Die Prüfung ist eine Hürde gegen freies Erfinden, kein
+//! Wahrheitsbeweis — wichtig, weil Work-Läufe oft unbeaufsichtigt laufen.
+//! Ergebnisse von Sub-Agenten (`task`) und `swarm` sind nicht zitierbar.
+//! Aussagen, die ein älteres Binary schon mit `work_item` angelegt hat, werden
+//! nicht nachgeprüft.
 
 use std::cell::RefCell;
 use std::sync::Arc;
@@ -49,59 +58,119 @@ use agentkit_graph::{
     GraphWriteCommand, SourceDraft, SELF_SOURCE,
 };
 use agentkit_work::{ClaimText, GraphGateway, WorkProvenance};
+use serde_json::json;
+
+/// Was während eines `work_claim`-Aufrufs gilt: das Buch des Versuchs und,
+/// von `record_claims` gefüllt, je festgehaltener Aussage, ob sie belegt ist.
+struct ClaimScope {
+    evidence: GraphEvidence,
+    verdicts: Vec<(String, bool)>,
+}
 
 thread_local! {
-    /// Das Belegbuch des Versuchs, dessen `work_claim` gerade auf diesem
+    /// Der [`ClaimScope`] des `work_claim`-Aufrufs, der gerade auf diesem
     /// Thread läuft. Ein Thread-Local statt eines Felds am Adapter: der
     /// Adapter ist EIN Objekt für alle Versuche und Worker-Threads, und der
     /// Port (`GraphGateway::record_claims`) trägt kein Buch — `work_claim`
     /// ruft den Adapter aber synchron aus seinem Tool-Aufruf heraus, also auf
-    /// dem Thread, auf dem der Wrapper aus [`with_attempt_evidence`] das Buch
+    /// dem Thread, auf dem der Wrapper aus [`watch_attempt`] den Scope
     /// gesetzt hat.
-    static ATTEMPT_EVIDENCE: RefCell<Option<GraphEvidence>> = const { RefCell::new(None) };
+    static CLAIM_SCOPE: RefCell<Option<ClaimScope>> = const { RefCell::new(None) };
 }
 
-/// Setzt das Buch für die Dauer eines `work_claim`-Aufrufs und stellt den
+/// Setzt den Scope für die Dauer eines `work_claim`-Aufrufs und stellt den
 /// vorigen Stand auch dann wieder her, wenn das Tool panikt.
-struct EvidenceScope(Option<GraphEvidence>);
+struct ScopeGuard(Option<ClaimScope>);
 
-impl EvidenceScope {
+impl ScopeGuard {
     fn enter(evidence: &GraphEvidence) -> Self {
-        EvidenceScope(ATTEMPT_EVIDENCE.replace(Some(evidence.clone())))
+        ScopeGuard(CLAIM_SCOPE.replace(Some(ClaimScope {
+            evidence: evidence.clone(),
+            verdicts: Vec::new(),
+        })))
+    }
+
+    /// Die Urteile, die `record_claims` in diesem Aufruf eingetragen hat.
+    fn verdicts(&self) -> Vec<(String, bool)> {
+        CLAIM_SCOPE.with_borrow_mut(|scope| {
+            scope
+                .as_mut()
+                .map(|scope| std::mem::take(&mut scope.verdicts))
+                .unwrap_or_default()
+        })
     }
 }
 
-impl Drop for EvidenceScope {
+impl Drop for ScopeGuard {
     fn drop(&mut self) {
-        ATTEMPT_EVIDENCE.set(self.0.take());
+        CLAIM_SCOPE.set(self.0.take());
     }
 }
 
 /// Ob `excerpt` im Buch des laufenden Versuchs wörtlich vorkommt. Ohne Buch
-/// (z. B. ein Schwarm-Mitglied mit eigener Registry) belegt nichts.
+/// (eine Registry ohne [`watch_attempt`]) belegt nichts.
 fn attempt_confirms(excerpt: &str) -> bool {
-    ATTEMPT_EVIDENCE.with_borrow(|evidence| {
-        evidence
+    CLAIM_SCOPE.with_borrow(|scope| {
+        scope
             .as_ref()
-            .is_some_and(|evidence| evidence.confirms(excerpt))
+            .is_some_and(|scope| scope.evidence.confirms(excerpt))
     })
 }
 
-/// Hängt vor `inner` ein eigenes Belegbuch an die Registry jedes
-/// Work-Agenten: es schneidet die Tools mit, die zu diesem Zeitpunkt schon
-/// registriert sind (Coding-Tools; `work_*` zählt nicht, siehe
-/// `agentkit_graph`), und steht `work_claim` während seines Aufrufs zur
-/// Verfügung. Die Work-Tools registriert der Executor VOR dieser Closure.
+fn note_verdict(claim_id: &str, belegt: bool) {
+    CLAIM_SCOPE.with_borrow_mut(|scope| {
+        if let Some(scope) = scope {
+            scope.verdicts.push((claim_id.to_string(), belegt));
+        }
+    });
+}
+
+/// Hängt ein eigenes Belegbuch an `registry`: es schneidet die Tools mit, die
+/// JETZT registriert sind (Coding-Tools; `work_*` zählt nicht, siehe
+/// `agentkit_graph`), steht `work_claim` während seines Aufrufs zur
+/// Verfügung, und `work_claim` meldet dem Modell je Aussage, ob sie belegt
+/// ist. Aufzurufen nach Coding- und Work-Tools; ohne `work_claim` in der
+/// Registry (kein Graph) bleibt es beim Mitschnitt.
+pub fn watch_attempt(registry: &mut ToolRegistry) {
+    let evidence = GraphEvidence::default();
+    evidence.watch(registry);
+    registry.wrap("work_claim", |claim| {
+        Arc::new(move |args| {
+            let scope = ScopeGuard::enter(&evidence);
+            let result = claim(args)?;
+            Ok(with_verdicts(result, &scope.verdicts()))
+        })
+    });
+}
+
+/// Hängt an die Antwort von `work_claim` an, welche Aussagen belegt sind —
+/// dieselbe Rückmeldung wie `"evidence"` bei `graph_remember`, damit das
+/// Modell eine unbelegte Aussage noch im selben Versuch nachbessern kann.
+fn with_verdicts(result: String, verdicts: &[(String, bool)]) -> String {
+    // Eine Fehlermeldung bleibt unverändert: das Modell soll nicht lesen,
+    // eine Aussage sei festgehalten, deren Aufruf gescheitert ist.
+    if verdicts.is_empty() || result.starts_with("ERROR") {
+        return result;
+    }
+    let evidence: serde_json::Map<String, serde_json::Value> = verdicts
+        .iter()
+        .map(|(id, belegt)| (id.clone(), json!(belegt)))
+        .collect();
+    let mut out = json!({ "evidence": evidence });
+    if verdicts.iter().any(|(_, belegt)| !belegt) {
+        out["hint"] = json!(
+            "unbelegte Aussagen bleiben vorläufig und werden nicht dauerhaft: 'excerpt' muss \
+             ein wörtliches Zitat aus einem Tool-Ergebnis dieses Versuchs sein"
+        );
+    }
+    format!("{result}\n{out}")
+}
+
+/// Die [`ExtraTools`] eines Work-Agenten: erst [`watch_attempt`], dann
+/// `inner`. Die Work-Tools registriert der Executor VOR dieser Closure.
 pub fn with_attempt_evidence(inner: Option<ExtraTools>) -> ExtraTools {
     Arc::new(move |registry: &mut ToolRegistry, ctx: &ExtraToolCtx| {
-        let evidence = GraphEvidence::default();
-        evidence.watch(registry);
-        registry.wrap("work_claim", |claim| {
-            Arc::new(move |args| {
-                let _scope = EvidenceScope::enter(&evidence);
-                claim(args)
-            })
-        });
+        watch_attempt(registry);
         if let Some(inner) = &inner {
             inner(registry, ctx);
         }
@@ -160,12 +229,13 @@ impl GraphGateway for WorkGraphAdapter {
                     .any(|source| source.is_foreign())
             })
         };
+        let candidates: Vec<&String> = claim_ids.iter().filter(|id| !unbelegt(id)).collect();
         let mut promoted = 0usize;
         let mut failures = Vec::new();
-        for claim_id in claim_ids.iter().filter(|id| !unbelegt(id)) {
+        for claim_id in &candidates {
             match self.store.submit(
                 GraphWriteCommand::PromoteClaim {
-                    claim_id: claim_id.clone(),
+                    claim_id: (*claim_id).clone(),
                 },
                 &self.access,
             ) {
@@ -177,8 +247,8 @@ impl GraphGateway for WorkGraphAdapter {
             Ok(promoted)
         } else {
             Err(format!(
-                "{promoted}/{} Claim(s) promotet — Fehler: {}",
-                claim_ids.len(),
+                "{promoted}/{} belegte(n) Claim(s) promotet — Fehler: {}",
+                candidates.len(),
                 failures.join("; ")
             ))
         }
@@ -214,7 +284,11 @@ impl GraphGateway for WorkGraphAdapter {
                 .store
                 .submit(GraphWriteCommand::RecordClaim(draft), &access)
             {
-                Ok(receipt) => ids.push(receipt.claim_id.unwrap_or_default()),
+                Ok(receipt) => {
+                    let id = receipt.claim_id.unwrap_or_default();
+                    note_verdict(&id, belegt);
+                    ids.push(id);
+                }
                 Err(e) => return Err(e.to_string()),
             }
         }

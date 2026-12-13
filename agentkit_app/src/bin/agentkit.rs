@@ -8303,6 +8303,97 @@ mod tests {
         std::fs::remove_dir_all(&ws_dir).ok();
     }
 
+    /// #142: Mit Graph hängt `work_frontend_tools` das Belegbuch des Versuchs
+    /// ein — sonst bliebe jede Aussage eines Work-Agenten unbelegt und nie
+    /// promotbar. Geprüft am Ergebnis: eine aus einem Tool-Ergebnis zitierte
+    /// Aussage bekommt die fremde Quelle `work_item`.
+    #[cfg(all(feature = "work", feature = "graph"))]
+    #[test]
+    fn work_agent_bekommt_ein_belegbuch_fuer_work_claim() {
+        use agentkit::testing::FakeLlm;
+        use agentkit::{ExtraToolCtx, RunHandle};
+
+        let graph_dir =
+            std::env::temp_dir().join(format!("agentkit_bin_work_belege_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&graph_dir);
+        std::fs::create_dir_all(&graph_dir).unwrap();
+        let (extra_tools, graph_gateway) = work_frontend_tools(
+            true,
+            Some(graph_dir.to_str().unwrap()),
+            false,
+            None,
+            None,
+            &v(&["run", "demo"]),
+        );
+        let ws_dir = std::env::temp_dir().join(format!(
+            "agentkit_bin_work_belege_ws_{}",
+            std::process::id()
+        ));
+
+        // Dieselbe Reihenfolge wie im Executor: Coding-Tools, Work-Tools,
+        // dann die Frontend-Tools.
+        let mut reg = ToolRegistry::new();
+        reg.add_arc(
+            "read_file",
+            "liest eine Datei",
+            serde_json::json!({"type": "object"}),
+            Arc::new(|_| Ok("Die Konstante MAX_RETRY steht auf fuenf Versuche.".to_string())),
+        );
+        agentkit_work::register_work_tools(
+            &mut reg,
+            Arc::new(agentkit_work::WorkStore::in_memory()),
+            agentkit_work::WorkToolCtx {
+                run_id: "R-1".to_string(),
+                work_item_id: "W-1".to_string(),
+                attempt_id: "A-1".to_string(),
+                agent_id: "worker-1".to_string(),
+                max_attempts: 3,
+                artifacts_dir: PathBuf::from("artefakte"),
+                submission: Arc::new(std::sync::Mutex::new(None)),
+                project_id: "demo".to_string(),
+                repository_revision: None,
+                gateway: graph_gateway,
+                verifies: None,
+            },
+        );
+        let run = RunHandle::new();
+        let llm: Arc<dyn Llm> = Arc::new(FakeLlm::new(vec![]));
+        let mcp = Arc::new(McpHub::empty());
+        let coding = CodingTools::new(ws_dir.to_str().unwrap(), false);
+        extra_tools.expect("mit Graph gibt es Tools")(
+            &mut reg,
+            &ExtraToolCtx {
+                run: &run,
+                llm: &llm,
+                coding: &coding,
+                mcp: &mcp,
+                skills: None,
+                roles: &[],
+                dry_run: false,
+                helper_ctx_budget: None,
+            },
+        );
+
+        reg.call("read_file", serde_json::json!({"path": "notiz.txt"}))
+            .unwrap();
+        reg.call(
+            "work_claim",
+            serde_json::json!({"claims": [{
+                "subject": "MAX_RETRY", "predicate": "steht auf", "object": "fuenf",
+                "excerpt": "Konstante MAX_RETRY steht auf fuenf Versuche"
+            }]}),
+        )
+        .unwrap();
+
+        let graph = agentkit_app::GraphStore::open(graph_dir.to_str().unwrap()).unwrap();
+        let index = graph.snapshot();
+        let typen: Vec<&str> = index.sources().map(|s| s.source_type.as_str()).collect();
+        assert_eq!(typen, vec!["work_item"]);
+
+        std::fs::remove_dir_all(&graph_dir).ok();
+        std::fs::remove_dir_all(&ws_dir).ok();
+    }
+
     /// Ein transienter Modellfehler in einem Schwarm-Mitglied oder Sub-Agenten
     /// darf den Lauf des Orchestrators nicht als API-Fehler abstempeln — sonst
     /// verwirft `classify_outcome` ein gültiges Ergebnis (Exit 2, leeres stdout).

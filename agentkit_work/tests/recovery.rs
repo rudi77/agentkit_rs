@@ -1225,3 +1225,69 @@ fn independent_agent_item_mit_nie_lauffaehigem_pruef_item_wird_freigegeben() {
     let nochmal = recover_all(&store, 6_000).unwrap();
     assert_eq!(nochmal, agentkit_work::RecoveryReport::default());
 }
+
+/// Ein Graph, der nur die ERSTE Claim-ID promotet und den Rest bewusst
+/// vorläufig lässt — wie der Adapter in agentkit_app eine Aussage ohne
+/// geprüften Beleg (#142).
+struct PartialGraph;
+
+impl GraphGateway for PartialGraph {
+    fn recall(&self, _query: &str) -> Option<String> {
+        None
+    }
+
+    fn record_claims(
+        &self,
+        _prov: &WorkProvenance,
+        _claims: &[ClaimText],
+    ) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+
+    fn promote(&self, claim_ids: &[String]) -> Result<usize, String> {
+        Ok(claim_ids.len().min(1))
+    }
+}
+
+/// Lässt der Graph Aussagen vorläufig, ist der Promotionsschritt trotzdem
+/// abgeschlossen (`ClaimsPromoted`, kein erneuter Versuch beim Resume) — aber
+/// die Laufzeit sagt, wie viele nicht dauerhaft wurden.
+#[test]
+fn vorlaeufig_gelassene_aussagen_werden_gemeldet_und_nicht_erneut_versucht() {
+    let store = WorkStore::in_memory();
+    setup_project_and_run(&store);
+    store
+        .submit(WorkEvent::WorkItemCreated {
+            item: item_with_policy(
+                "W-1",
+                1,
+                agentkit_work::VerificationPolicy::AutomatedTests {
+                    command: "true".into(),
+                },
+            ),
+        })
+        .unwrap();
+    succeed_up_to_attempt_finished(&store, "W-1", "A-1");
+    store
+        .submit(WorkEvent::ClaimsRecorded {
+            attempt: "A-1".into(),
+            claim_ids: vec!["C-1".to_string(), "C-2".to_string(), "C-3".to_string()],
+            at_ms: 90,
+        })
+        .unwrap();
+    store
+        .submit(WorkEvent::WorkItemCompleted {
+            item: "W-1".into(),
+            attempt: "A-1".into(),
+            at_ms: 200,
+        })
+        .unwrap();
+
+    let gw: Arc<dyn GraphGateway> = Arc::new(PartialGraph);
+    let warnings = recover_pending_promotions(&store, Some(&gw), 5_000);
+
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("2 von 3"), "{warnings:?}");
+    assert!(store.snapshot().items["W-1"].claims_promoted);
+    assert!(recover_pending_promotions(&store, Some(&gw), 6_000).is_empty());
+}

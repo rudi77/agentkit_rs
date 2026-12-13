@@ -104,12 +104,17 @@ andere Ereignis.
 
 **Promotbar ist nur eine belegte Aussage.** Tripel und `excerpt` schreibt das Modell; der Adapter
 in `agentkit_app/src/work_graph.rs` gibt einer Aussage deshalb nur dann eine fremde Quelle
-(`work_item`), wenn ihr `excerpt` wörtlich in einem Tool-Ergebnis desselben Versuchs steht
-(dieselbe Prüfung wie `graph_remember`, ein eigenes Belegbuch je Versuch). Ohne Treffer wird sie
-als eigene Aussage des Modells (`agent_turn`) festgehalten; die Promotion nach bestandener
-Verifikation überspringt sie, ohne dass das als Fehlschlag zählt. Dieses Crate bleibt davon
-unberührt — die Prüfung lebt ganz im Adapter. Grenze: Schwarm-Mitglieder (`SwarmWorkExecutor`)
-bauen ihre Registry selbst und haben kein Belegbuch; ihre Aussagen bleiben unbelegt.
+(`work_item`), wenn ihr `excerpt` wörtlich in einem Tool-Ergebnis desselben Agenten bzw.
+Schwarm-Mitglieds steht (dieselbe Prüfung wie `graph_remember`, ein eigenes Belegbuch je Registry);
+`work_claim` meldet dem Modell je Aussage, ob sie belegt ist. Ohne Treffer wird sie als eigene
+Aussage des Modells (`agent_turn`) festgehalten; die Promotion nach bestandener Verifikation lässt
+sie vorläufig, ohne dass das als Fehlschlag zählt. Geprüft wird nur das wörtliche Vorkommen, kein
+inhaltlicher Bezug zum Tripel. Zeuge ist auch, was das Modell selbst erzeugen kann (`run_shell`
+mit `echo`, Schreib-Quittungen, `grep` auf selbst Geschriebenes), und per `read_file` lassen sich
+Artefakte anderer Versuche zitieren — eine Hürde gegen freies Erfinden, kein Wahrheitsbeweis, und
+Work-Läufe laufen oft unbeaufsichtigt. Ergebnisse von Sub-Agenten (`task`) und `swarm` sind nicht
+zitierbar; Aussagen, die ein älteres Binary mit `work_item` angelegt hat, werden nicht nachgeprüft.
+Dieses Crate kennt die Prüfung nicht — sie lebt ganz im Adapter.
 
 **Der Recall landet im Auftragstext, nicht als eigenes Kontext-Segment.** Der Runner ruft
 `gateway.recall(...)` mit Titel und Beschreibung des Items, NACHDEM `AgentWorkPackage::build` das
@@ -457,7 +462,11 @@ stderr-Zeile in der CLI). Drei Aufrufer: der Runner selbst (`AutomatedTests`, `I
 `recovery::recover_pending_promotions` — letzteres schließt zwei weitere Absturzlücken, siehe unten.
 Der Adapter in `agentkit_app/src/work_graph.rs` setzt `promote` über
 `agentkit_graph::GraphWriteCommand::PromoteClaim` um; ohne Promotionsziel (`--graph-readonly`) ist
-das ein sofortiger, weicher Fehlschlag, kein Absturz.
+das ein sofortiger, weicher Fehlschlag, kein Absturz. `ClaimsPromoted` heißt
+„Promotionsschritt abgeschlossen", nicht „alle kanonisch": liefert `promote` weniger als die Zahl
+der IDs (der Adapter lässt unbelegte Aussagen vorläufig), wird trotzdem journalt — ein neuer
+Versuch brächte kein anderes Urteil — und die Laufzeit meldet „k von n Aussage(n) nicht promotet"
+auf demselben Weg wie eine Warnung.
 
 ### Plan freigeben: `work run --mode plan`
 
