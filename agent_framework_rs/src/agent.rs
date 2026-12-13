@@ -796,7 +796,6 @@ impl Agent {
         let mut pruefpflicht = Pruefpflicht::neu(self.verify_before_final, self.run.clone());
 
         self.verlauf().add_user(task);
-        let ctx_active = self.context_managed();
 
         // Delegations-Einwurf: nur sinnvoll, wenn es auch ein `task`-Tool gibt.
         // Kein eigener Schalter — die Registry weiß es bereits, und ein Sub-Agent
@@ -810,20 +809,15 @@ impl Agent {
         let mut wiederholungen: HashMap<(String, String), (u64, usize)> = HashMap::new();
         let mut wiederholung_nudged = false;
 
-        // Vom Provider gemessene Prompt-Größe des letzten Calls (0 = unbekannt
-        // bzw. seit der letzten Kompaktierung nicht neu gemessen). Die Tool-
-        // Schemas stecken darin, lassen sich aber durch keine Kompaktierung
-        // verkleinern — sie werden abgezogen, sonst verdichtete ein Agent mit
-        // vielen (MCP-)Tools in jedem Schritt.
-        let mut gemessen: u64 = 0;
-        // Ab dieser Verlaufslänge darf wieder kompaktiert werden (siehe
-        // [`COMPACT_PAUSE`]); 0 = der erste Versuch ist immer frei.
-        let mut naechste_kompaktierung = 0usize;
-        let schema_tokens = self
-            .tools
-            .schemas()
-            .map(|s| count_tokens_text(&serde_json::to_string(s).unwrap_or_default()))
-            .unwrap_or(0);
+        let mut stand = Laufstand {
+            gemessen: 0,
+            naechste_kompaktierung: 0,
+            schema_tokens: self
+                .tools
+                .schemas()
+                .map(|s| count_tokens_text(&serde_json::to_string(s).unwrap_or_default()))
+                .unwrap_or(0),
+        };
 
         for step in 1..=self.max_steps {
             if stopped(cancel) {
@@ -836,161 +830,17 @@ impl Agent {
                 pruefpflicht.fremd_geaendert();
             }
 
-            // Harness: Kontext klein halten. Mit ManagedContext übernimmt ctxman das
-            // (Watermarks/GC beim Rendern) — die naive Compaction bleibt dann aus.
-            // Maßgeblich ist die Schätzung ODER die gemessene Größe, je nachdem,
-            // was größer ist: Zeichen/4 unterschätzt Code deutlich. Der Auftrag
-            // dieses Laufs bleibt dabei wörtlich erhalten.
-            let gemessen_verlauf = (gemessen as usize).saturating_sub(schema_tokens);
-            if !ctx_active
-                && self.memory.messages.len() >= naechste_kompaktierung
-                && self.memory.tokens().max(gemessen_verlauf) > self.token_budget
-            {
-                if self.memory.compact_keeping_task(
-                    self.llm.as_ref(),
-                    COMPACT_KEEP_LAST,
-                    None,
-                    Some(task),
-                ) {
-                    gemessen = 0;
-                    // Der Verlauf ist umgeschrieben: der nächste Kontext-Datensatz
-                    // muss ihn ganz schicken. Auf die Länge allein ist kein Verlass —
-                    // wächst der verdichtete Verlauf vor dem nächsten Datensatz wieder
-                    // über die alte Länge, hängte der Betrachter sonst an Falsches an.
-                    self.traced_messages = 0;
-                }
-                // Auch nach einem Fehlschlag: ein Zusammenfassungs-Call, der
-                // gerade gescheitert ist, scheitert im nächsten Schritt wieder.
-                naechste_kompaktierung = self.memory.messages.len() + COMPACT_PAUSE;
-            }
-
-            on_event(AgentEvent::new(STEP, EventData::Step { step }));
-
-            // Provider-Messages: rendert ctxman (falls aktiv), sonst die rohe Historie.
-            let ctx_messages: Option<Vec<Value>> = match self.verlauf().render() {
-                Render::Roh => None,
-                Render::Verwaltet(m) => Some(m),
-                // Die GC kann gerade nichts mehr freigeben — typisch für Helfer
-                // mit kleinem Budget, deren statischer Teil (System-Prompt,
-                // Tool-Schemas) es schon fast füllt. Das Budget ist eine
-                // selbst gesetzte Grenze, nicht das Fenster des Modells: dieser
-                // Schritt fragt deshalb mit dem ungekürzten Verlauf, statt den
-                // Lauf mit „(keine Antwort)" zu beenden. Ist auch der dem
-                // Modell zu groß, meldet es das selbst.
-                Render::UeberBudget(e) => {
-                    on_event(AgentEvent::structured(
-                        CTX_EVENTS,
-                        json!({ "step": step, "events": [{
-                            "event_type": "render_over_budget",
-                            "payload": { "detail": e },
-                        }] }),
-                        -1,
-                        "",
-                    ));
-                    None
-                }
-                Render::Fehler(e) => {
-                    on_event(AgentEvent::new(
-                        ERROR,
-                        EventData::Error {
-                            name: None,
-                            error: format!("ctxman-Render fehlgeschlagen: {e}"),
-                        },
-                    ));
-                    return KEINE_ANTWORT.to_string();
-                }
-            };
-
-            // Was die Kontextverwaltung beim Rendern entschieden hat (GC,
-            // Watermark), und danach der Kontext, mit dem dieser Schritt das
-            // Modell fragt. Erst NACH dem Render: der GC hat dann schon gewirkt,
-            // der Datensatz zeigt also genau den Stand, den das Modell sieht.
-            let events = self.verlauf().take_ctx_events();
-            if !events.is_empty() {
-                on_event(AgentEvent::structured(
-                    CTX_EVENTS,
-                    json!({ "step": step, "events": events }),
-                    -1,
-                    "",
-                ));
-            }
-            on_event(self.context_snapshot_event(-1, "", Some(step)));
-
-            let request_messages: &[Value] =
-                ctx_messages.as_deref().unwrap_or(&self.memory.messages);
-
-            // 1) Modell streamen; Text-Deltas als Events; tool_calls rekonstruieren.
-            //    Sowohl ein fehlgeschlagener Verbindungsaufbau als auch ein mitten
-            //    im Stream abgerissener Strom enden hier: ERROR-Event + Abbruch des
-            //    Laufs. Beides ist ein Modell-/Netzfehler, kein Ergebnis. Ein Abriss
-            //    MITTEN im Stream wird vorher bis zu [`MAX_STREAM_ABRISSE`]-mal
-            //    wiederholt; eine Ablehnung (refusal) oder ein Inhaltsfilter
-            //    (content_filter) wäre beim nächsten Versuch dieselbe und geht
-            //    sofort durch. `teiltext` ist `Some` ⇔ der Fehler kam MITTEN im
-            //    Stream; es trägt den bis dahin gestreamten Text.
-            let mut abrisse = 0u32;
-            let antwort = loop {
-                let versuch = self
-                    .stream_with_retry(request_messages, cancel)
-                    .map_err(|e| (e, None))
-                    .and_then(|s| {
-                        consume_stream(s, || stopped(cancel), &mut on_event)
-                            .map_err(|(e, text)| (e, Some(text)))
-                    });
-                match versuch {
-                    Ok(a) => break a,
-                    Err((e, teiltext)) => {
-                        let nochmal = teiltext.is_some()
-                            && abrisse < MAX_STREAM_ABRISSE
-                            && !e.contains("refusal")
-                            && !e.contains("content_filter")
-                            && warte_abbrechbar(
-                                Duration::from_millis(
-                                    self.retry_backoff_ms.saturating_mul(1u64 << abrisse),
-                                ),
-                                cancel,
-                            );
-                        if nochmal {
-                            abrisse += 1;
-                            continue;
-                        }
-                        // Was der Nutzer schon gelesen hat, bleibt im Verlauf —
-                        // als Text, nie als Ergebnis: der Lauf endet trotzdem
-                        // mit dem Fehler. So kann die nächste Eingabe daran
-                        // anknüpfen, statt dass die Antwort spurlos fehlt.
-                        if let Some(text) = teiltext.filter(|t| !t.is_empty()) {
-                            self.verlauf().add_assistant(Some(&text), &[]);
-                        }
-                        on_event(AgentEvent::new(
-                            ERROR,
-                            EventData::Error {
-                                name: None,
-                                error: e,
-                            },
-                        ));
-                        return KEINE_ANTWORT.to_string();
-                    }
-                }
-            };
-            let Antwort {
+            // 1) Modell fragen. Ein Fehler beendet den Lauf (das ERROR ist schon
+            //    gemeldet); die Antwort steht danach bereits im Verlauf.
+            let ModellAntwort {
                 content,
-                mut tool_calls,
+                tool_calls,
                 truncated,
-                input_tokens,
-            } = antwort;
-            if let Some(n) = input_tokens {
-                gemessen = n;
-            }
-            // Ein Abbruch mitten im Stream lässt den letzten Tool-Aufruf mit
-            // halben Argumenten zurück. Der gehört nicht in den Verlauf — der
-            // bereits gestreamte Text dagegen schon.
-            let abgebrochen = stopped(cancel);
-            if abgebrochen {
-                tool_calls.retain(tool_call_complete);
-            }
-            self.verlauf()
-                .add_assistant(content.as_deref(), &tool_calls);
-
+                abgebrochen,
+            } = match self.modell_zug(task, step, cancel, &mut stand, &mut on_event) {
+                Ok(antwort) => antwort,
+                Err(ergebnis) => return ergebnis,
+            };
             if abgebrochen {
                 return self.abbrechen("mitten im Stream".to_string(), &tool_calls, &mut on_event);
             }
@@ -1157,6 +1007,206 @@ impl Agent {
         let msg = MAX_STEPS_ERREICHT.to_string();
         on_event(AgentEvent::new(FINAL, EventData::Final(msg.clone())));
         msg
+    }
+
+    /// Harness: Kontext klein halten, bevor das Modell gefragt wird.
+    ///
+    /// Mit ManagedContext übernimmt ctxman das (Watermarks/GC beim Rendern) —
+    /// die naive Compaction bleibt dann aus. Maßgeblich ist die Schätzung ODER
+    /// die gemessene Größe, je nachdem, was größer ist: Zeichen/4 unterschätzt
+    /// Code deutlich. Der Auftrag dieses Laufs bleibt dabei wörtlich erhalten.
+    fn kontext_klein_halten(&mut self, task: &str, stand: &mut Laufstand) {
+        let gemessen_verlauf = (stand.gemessen as usize).saturating_sub(stand.schema_tokens);
+        if !self.context_managed()
+            && self.memory.messages.len() >= stand.naechste_kompaktierung
+            && self.memory.tokens().max(gemessen_verlauf) > self.token_budget
+        {
+            if self.memory.compact_keeping_task(
+                self.llm.as_ref(),
+                COMPACT_KEEP_LAST,
+                None,
+                Some(task),
+            ) {
+                stand.gemessen = 0;
+                // Der Verlauf ist umgeschrieben: der nächste Kontext-Datensatz
+                // muss ihn ganz schicken. Auf die Länge allein ist kein Verlass —
+                // wächst der verdichtete Verlauf vor dem nächsten Datensatz wieder
+                // über die alte Länge, hängte der Betrachter sonst an Falsches an.
+                self.traced_messages = 0;
+            }
+            // Auch nach einem Fehlschlag: ein Zusammenfassungs-Call, der
+            // gerade gescheitert ist, scheitert im nächsten Schritt wieder.
+            stand.naechste_kompaktierung = self.memory.messages.len() + COMPACT_PAUSE;
+        }
+    }
+
+    /// Der Modell-Zug eines Schritts: Kontext klein halten, STEP melden,
+    /// rendern, das Modell fragen, die Antwort in den Verlauf schreiben.
+    ///
+    /// `Err` trägt das Ergebnis des ganzen Laufs ([`KEINE_ANTWORT`]; das ERROR
+    /// ist dann schon gemeldet). Ein Abbruch mitten im Stream ist ein `Ok` mit
+    /// `abgebrochen` — was daraus folgt, entscheidet der Aufrufer; der halbe
+    /// letzte Tool-Aufruf ist dann schon entfernt.
+    fn modell_zug<F>(
+        &mut self,
+        task: &str,
+        step: usize,
+        cancel: Option<&Cancel>,
+        stand: &mut Laufstand,
+        on_event: &mut F,
+    ) -> Result<ModellAntwort, String>
+    where
+        F: FnMut(AgentEvent),
+    {
+        self.kontext_klein_halten(task, stand);
+
+        on_event(AgentEvent::new(STEP, EventData::Step { step }));
+
+        // Provider-Messages: rendert ctxman (falls aktiv), sonst die rohe Historie.
+        let ctx_messages: Option<Vec<Value>> = match self.verlauf().render() {
+            Render::Roh => None,
+            Render::Verwaltet(m) => Some(m),
+            // Die GC kann gerade nichts mehr freigeben — typisch für Helfer
+            // mit kleinem Budget, deren statischer Teil (System-Prompt,
+            // Tool-Schemas) es schon fast füllt. Das Budget ist eine
+            // selbst gesetzte Grenze, nicht das Fenster des Modells: dieser
+            // Schritt fragt deshalb mit dem ungekürzten Verlauf, statt den
+            // Lauf mit „(keine Antwort)" zu beenden. Ist auch der dem
+            // Modell zu groß, meldet es das selbst.
+            Render::UeberBudget(e) => {
+                on_event(AgentEvent::structured(
+                    CTX_EVENTS,
+                    json!({ "step": step, "events": [{
+                        "event_type": "render_over_budget",
+                        "payload": { "detail": e },
+                    }] }),
+                    -1,
+                    "",
+                ));
+                None
+            }
+            Render::Fehler(e) => {
+                on_event(AgentEvent::new(
+                    ERROR,
+                    EventData::Error {
+                        name: None,
+                        error: format!("ctxman-Render fehlgeschlagen: {e}"),
+                    },
+                ));
+                return Err(KEINE_ANTWORT.to_string());
+            }
+        };
+
+        // Was die Kontextverwaltung beim Rendern entschieden hat (GC,
+        // Watermark), und danach der Kontext, mit dem dieser Schritt das
+        // Modell fragt. Erst NACH dem Render: der GC hat dann schon gewirkt,
+        // der Datensatz zeigt also genau den Stand, den das Modell sieht.
+        let events = self.verlauf().take_ctx_events();
+        if !events.is_empty() {
+            on_event(AgentEvent::structured(
+                CTX_EVENTS,
+                json!({ "step": step, "events": events }),
+                -1,
+                "",
+            ));
+        }
+        on_event(self.context_snapshot_event(-1, "", Some(step)));
+
+        let request_messages: &[Value] = ctx_messages.as_deref().unwrap_or(&self.memory.messages);
+        let antwort = match self.modell_fragen(request_messages, cancel, on_event) {
+            Ok(antwort) => antwort,
+            Err((e, teiltext)) => {
+                // Was der Nutzer schon gelesen hat, bleibt im Verlauf — als
+                // Text, nie als Ergebnis: der Lauf endet trotzdem mit dem
+                // Fehler. So kann die nächste Eingabe daran anknüpfen, statt
+                // dass die Antwort spurlos fehlt.
+                if let Some(text) = teiltext.filter(|t| !t.is_empty()) {
+                    self.verlauf().add_assistant(Some(&text), &[]);
+                }
+                on_event(AgentEvent::new(
+                    ERROR,
+                    EventData::Error {
+                        name: None,
+                        error: e,
+                    },
+                ));
+                return Err(KEINE_ANTWORT.to_string());
+            }
+        };
+        let Antwort {
+            content,
+            mut tool_calls,
+            truncated,
+            input_tokens,
+        } = antwort;
+        if let Some(n) = input_tokens {
+            stand.gemessen = n;
+        }
+        // Ein Abbruch mitten im Stream lässt den letzten Tool-Aufruf mit
+        // halben Argumenten zurück. Der gehört nicht in den Verlauf — der
+        // bereits gestreamte Text dagegen schon.
+        let abgebrochen = stopped(cancel);
+        if abgebrochen {
+            tool_calls.retain(tool_call_complete);
+        }
+        self.verlauf()
+            .add_assistant(content.as_deref(), &tool_calls);
+        Ok(ModellAntwort {
+            content,
+            tool_calls,
+            truncated,
+            abgebrochen,
+        })
+    }
+
+    /// Streamt eine Modell-Antwort; Text-Deltas gehen als Events hinaus, die
+    /// tool_calls werden rekonstruiert.
+    ///
+    /// Sowohl ein fehlgeschlagener Verbindungsaufbau als auch ein mitten im
+    /// Stream abgerissener Strom enden mit `Err` — beides ist ein Modell-/
+    /// Netzfehler, kein Ergebnis. Ein Abriss MITTEN im Stream wird vorher bis
+    /// zu [`MAX_STREAM_ABRISSE`]-mal wiederholt; eine Ablehnung (refusal) oder
+    /// ein Inhaltsfilter (content_filter) wäre beim nächsten Versuch dieselbe
+    /// und geht sofort durch. Der Teiltext im `Err` ist `Some` ⇔ der Fehler
+    /// kam MITTEN im Stream; er trägt den bis dahin gestreamten Text.
+    fn modell_fragen<F>(
+        &self,
+        messages: &[Value],
+        cancel: Option<&Cancel>,
+        on_event: &mut F,
+    ) -> Result<Antwort, (String, Option<String>)>
+    where
+        F: FnMut(AgentEvent),
+    {
+        let mut abrisse = 0u32;
+        loop {
+            let versuch = self
+                .stream_with_retry(messages, cancel)
+                .map_err(|e| (e, None))
+                .and_then(|s| {
+                    consume_stream(s, || stopped(cancel), on_event)
+                        .map_err(|(e, text)| (e, Some(text)))
+                });
+            match versuch {
+                Ok(a) => return Ok(a),
+                Err((e, teiltext)) => {
+                    let nochmal = teiltext.is_some()
+                        && abrisse < MAX_STREAM_ABRISSE
+                        && !e.contains("refusal")
+                        && !e.contains("content_filter")
+                        && warte_abbrechbar(
+                            Duration::from_millis(
+                                self.retry_backoff_ms.saturating_mul(1u64 << abrisse),
+                            ),
+                            cancel,
+                        );
+                    if !nochmal {
+                        return Err((e, teiltext));
+                    }
+                    abrisse += 1;
+                }
+            }
+        }
     }
 
     /// Führt die geparsten `(id, name, args)`-Tool-Calls aus -> Liste von
@@ -1423,6 +1473,32 @@ fn inhalt_hash(text: &str) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut h);
     h.finish()
+}
+
+/// Was ein Lauf über seine Schritte hinweg mitführt. Jeder Lauf beginnt
+/// frisch (`drive_inner`).
+struct Laufstand {
+    /// Vom Provider gemessene Prompt-Größe des letzten Calls (0 = unbekannt
+    /// bzw. seit der letzten Kompaktierung nicht neu gemessen).
+    gemessen: u64,
+    /// Ab dieser Verlaufslänge darf wieder kompaktiert werden (siehe
+    /// [`COMPACT_PAUSE`]); 0 = der erste Versuch ist immer frei.
+    naechste_kompaktierung: usize,
+    /// Größe der Tool-Schemas. Sie stecken in `gemessen`, lassen sich aber
+    /// durch keine Kompaktierung verkleinern — sie werden abgezogen, sonst
+    /// verdichtete ein Agent mit vielen (MCP-)Tools in jedem Schritt.
+    schema_tokens: usize,
+}
+
+/// Ergebnis eines Modell-Zugs (siehe [`Agent::modell_zug`]); steht bereits im
+/// Verlauf.
+struct ModellAntwort {
+    content: Option<String>,
+    tool_calls: Vec<Value>,
+    /// An der Ausgabegrenze abgeschnitten ([`Chunk::truncated`]).
+    truncated: bool,
+    /// Der Stop-Knopf war nach dem Stream gedrückt.
+    abgebrochen: bool,
 }
 
 /// Eine vollständig empfangene Modell-Antwort (siehe [`consume_stream`]).
