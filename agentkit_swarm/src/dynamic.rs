@@ -25,13 +25,14 @@
 
 use crate::completion::{CompletionPolicy, CompletionReason, SwarmResult};
 use crate::events::SwarmEvent;
+use crate::member::build_member_tools;
 use crate::runtime::{SwarmBuilder, DEFAULT_MAX_HOPS};
 use agentkit::coding::{CodingTools, HELPER_TOKEN_BUDGET, READ_ONLY_TOOLS};
 use agentkit::events::{AgentEvent, EventBus, EventData, TOOL_RESULT};
 use agentkit::llm::Llm;
 use agentkit::{
-    is_likely_destructive, parse_tools_field, strategy_from_str, truncate, Agent, AgentRole,
-    McpHub, RunHandle, Skills, Strategy, ToolRegistry, SKILL_SYSTEM, SUBAGENT_MAX_STEPS,
+    parse_tools_field, strategy_from_str, truncate, Agent, AgentRole, McpHub, RunHandle, Skills,
+    Strategy, ToolRegistry, SKILL_SYSTEM, SUBAGENT_MAX_STEPS,
 };
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -439,39 +440,32 @@ fn build_member(
         .filter(|n| !n.is_empty())
         .and_then(|name| cfg.roles.iter().find(|r| r.name == name));
 
-    // Eigener Lauf-Kontext je Mitglied: `run_shell` & Co. lesen daraus den
-    // Stop-Knopf, und der muss der des Actors sein, den der Schwarm beim Ende
-    // setzt. Mit dem Handle des Orchestrators hielt ein laufender Shell-Befehl
-    // das Herunterfahren bis zu seinem Timeout auf. Ein Abbruch des
-    // Orchestrators erreicht das Mitglied weiterhin — über `join_with_cancel`.
-    let run = RunHandle::new();
-    let coding = cfg.coding.clone().with_run_handle(run.clone());
-    let mut reg = ToolRegistry::new();
-    match member_tools(spec, role) {
-        None => coding.register(&mut reg, None),
-        Some(names) => {
-            let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-            coding.register(&mut reg, Some(&refs));
-        }
-    }
-    cfg.mcp.register_enabled(&mut reg);
-    // Frontend-Tools des Erzeugers (heute: der Wissensgraph) — VOR `dry_run_blocking`,
-    // damit auch sie geblockt werden, wenn der Orchestrator trocken läuft.
-    if let Some(extra) = &cfg.extra_member_tools {
-        extra(&mut reg, id);
-    }
-
+    // Eigener Lauf-Kontext je Mitglied (siehe `build_member_tools`): ein Abbruch
+    // des Orchestrators erreicht das Mitglied über `join_with_cancel`.
     let mut system = member_system(spec, id, role, peers, ergebnis_schema);
-    if spec.skills {
-        if let Some(skills) = &cfg.skills {
-            skills.register(&mut reg);
-            system.push_str("\n\n");
-            system.push_str(SKILL_SYSTEM);
-        }
-    }
-    if cfg.dry_run {
-        reg = reg.dry_run_blocking(is_likely_destructive);
-    }
+    let tools = member_tools(spec, role);
+    #[allow(unused_mut)]
+    let mut member = build_member_tools(
+        &cfg.coding,
+        tools.as_deref(),
+        |reg| {
+            cfg.mcp.register_enabled(reg);
+            // Frontend-Tools des Erzeugers (heute: der Wissensgraph) — VOR
+            // `dry_run_blocking`, damit auch sie geblockt werden, wenn der
+            // Orchestrator trocken läuft.
+            if let Some(extra) = &cfg.extra_member_tools {
+                extra(reg, id);
+            }
+            if spec.skills {
+                if let Some(skills) = &cfg.skills {
+                    skills.register(reg);
+                    system.push_str("\n\n");
+                    system.push_str(SKILL_SYSTEM);
+                }
+            }
+        },
+        cfg.dry_run,
+    );
 
     let strategy = match spec
         .strategie
@@ -494,17 +488,16 @@ fn build_member(
     #[cfg(feature = "ctxman")]
     if let Some(ctx) = &kontext {
         let _ = ctx.set_system(&system);
-        ctx.register_tool(&mut reg);
+        ctx.register_tool(&mut member.registry);
     }
 
     #[allow(unused_mut)]
-    let mut agent = Agent::builder(cfg.llm.clone())
-        .tools(reg)
+    let mut agent = member
+        .into_builder(cfg.llm.clone())
         .system(&system)
         .strategy(strategy)
         .max_steps(cfg.limits.max_steps)
         .token_budget(HELPER_TOKEN_BUDGET)
-        .run_handle(run)
         .build();
     #[cfg(feature = "ctxman")]
     {

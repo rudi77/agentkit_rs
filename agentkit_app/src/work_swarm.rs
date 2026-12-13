@@ -26,11 +26,12 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentkit::{
-    builtin_roles, is_likely_destructive, Agent, AgentEvent, ApproveFn, Cancel, CodingTools,
-    EventBus, EventData, Llm, RunHandle, Strategy, ToolRegistry, CODING_TOKEN_BUDGET, TOOL_RESULT,
+    builtin_roles, AgentEvent, ApproveFn, Cancel, CodingTools, EventBus, EventData, Llm, Strategy,
+    CODING_TOKEN_BUDGET, TOOL_RESULT,
 };
 use agentkit_swarm::{
-    forward_swarm_events, CompletionPolicy, CompletionReason, SwarmBuilder, SwarmLimits,
+    build_member_tools, forward_swarm_events, CompletionPolicy, CompletionReason, SwarmBuilder,
+    SwarmLimits,
 };
 use agentkit_work::{
     register_work_tools, AgentExecutor, AgentWorkPackage, CodingAgentExecutor, ExecutorKind,
@@ -252,42 +253,36 @@ impl AgentExecutor for SwarmWorkExecutor {
                 .find(|r| r.name == member.role)
                 .expect("Vorlagen referenzieren ausschließlich eingebaute Rollen");
 
-            // Eigener Lauf-Kontext je Mitglied: die Kindprozesse der Coding-Tools
-            // (`git_*`, Hooks) lesen daraus den Stop-Knopf ihres Actors, den der
-            // Schwarm beim Ende und bei Ctrl-C setzt. Ohne ihn wartete das
-            // Herunterfahren auf das Timeout eines laufenden Befehls.
-            let run = RunHandle::new();
-            let member_coding = coding.clone().with_run_handle(run.clone());
-            let mut reg = ToolRegistry::new();
-            match &role.tools {
-                None => member_coding.register(&mut reg, None),
-                Some(names) => {
-                    let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-                    member_coding.register(&mut reg, Some(&refs));
-                }
-            }
-            // Work-Tools DIREKT in die Registry jedes Mitglieds — derselbe
-            // Weg wie `SwarmToolConfig::extra_member_tools`
-            // (`agentkit_app::lib::FrontendTools::build`): ein
-            // dynamisch/hier gebautes Schwarm-Mitglied baut seine Registry
-            // von Grund auf und erbt nichts vom Aufrufer. Ohne das könnte
-            // kein Mitglied sein Ergebnis über `work_artifact`/`work_submit`
-            // abliefern (siehe Auftrag im Konzept — „ohne das ist Phase 6
-            // wertlos"). `agent_id` bekommt den Mitgliedsnamen angehängt, damit
-            // Provenance (`work_claim`) den wirklichen Autor zeigt, nicht nur
-            // den einen Worker-Prozess.
-            let mut member_ctx = ctx.clone();
-            member_ctx.agent_id = format!("{}:{}", ctx.agent_id, member.id);
-            register_work_tools(&mut reg, store.clone(), member_ctx);
-            // Ein eigenes Belegbuch je Mitglied, wie beim Einzelagenten —
-            // sonst wäre keine Aussage eines Schwarm-Items je promotbar
-            // (`work_graph`-Moduldoku).
-            #[cfg(feature = "graph")]
-            crate::work_graph::watch_attempt(&mut reg);
-
-            if self.dry_run {
-                reg = reg.dry_run_blocking(is_likely_destructive);
-            }
+            // Eigener Lauf-Kontext je Mitglied (siehe `build_member_tools`): die
+            // Kindprozesse der Coding-Tools (`git_*`, Hooks) lesen daraus den
+            // Stop-Knopf ihres Actors, den der Schwarm beim Ende und bei Ctrl-C
+            // setzt. Ohne ihn wartete das Herunterfahren auf das Timeout eines
+            // laufenden Befehls.
+            let member_tools = build_member_tools(
+                &coding,
+                role.tools.as_deref(),
+                |reg| {
+                    // Work-Tools DIREKT in die Registry jedes Mitglieds — derselbe
+                    // Weg wie `SwarmToolConfig::extra_member_tools`
+                    // (`agentkit_app::lib::FrontendTools::build`): ein
+                    // dynamisch/hier gebautes Schwarm-Mitglied baut seine Registry
+                    // von Grund auf und erbt nichts vom Aufrufer. Ohne das könnte
+                    // kein Mitglied sein Ergebnis über `work_artifact`/`work_submit`
+                    // abliefern (siehe Auftrag im Konzept — „ohne das ist Phase 6
+                    // wertlos"). `agent_id` bekommt den Mitgliedsnamen angehängt,
+                    // damit Provenance (`work_claim`) den wirklichen Autor zeigt,
+                    // nicht nur den einen Worker-Prozess.
+                    let mut member_ctx = ctx.clone();
+                    member_ctx.agent_id = format!("{}:{}", ctx.agent_id, member.id);
+                    register_work_tools(reg, store.clone(), member_ctx);
+                    // Ein eigenes Belegbuch je Mitglied, wie beim Einzelagenten —
+                    // sonst wäre keine Aussage eines Schwarm-Items je promotbar
+                    // (`work_graph`-Moduldoku).
+                    #[cfg(feature = "graph")]
+                    crate::work_graph::watch_attempt(reg);
+                },
+                self.dry_run,
+            );
 
             // "Deine Agent-ID ist '…'" — dieselbe Zeile wie
             // `agentkit_swarm::dynamic::member_system`: das Modell kennt
@@ -299,13 +294,12 @@ impl AgentExecutor for SwarmWorkExecutor {
                 "{MEMBER_PROTOCOL}\n\nDeine Agent-ID ist '{}'.\n\n{}",
                 member.id, role.system
             );
-            let agent = Agent::builder(self.llm.clone())
-                .tools(reg)
+            let agent = member_tools
+                .into_builder(self.llm.clone())
                 .system(&system)
                 .strategy(Strategy::React)
                 .max_steps(pkg.max_steps as usize)
                 .token_budget(CODING_TOKEN_BUDGET)
-                .run_handle(run)
                 .build();
             builder = builder.agent(member.id, agent);
         }

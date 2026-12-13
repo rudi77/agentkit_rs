@@ -46,6 +46,7 @@ pub mod demo;
 pub mod documents;
 pub mod events;
 pub mod hooks;
+mod jsonrpc;
 pub mod llm;
 pub mod mcp;
 pub mod mcp_server;
