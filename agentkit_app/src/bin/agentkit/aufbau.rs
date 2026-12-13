@@ -15,7 +15,8 @@ use agentkit::{
 
 use super::args::Args;
 use super::freigabe::{confirm_shell, Permissions};
-use super::{load_schema, model_from_label, start, Pal, BUILT_MODEL};
+use super::pipe::{load_schema, model_from_label};
+use super::{start, Pal, BUILT_MODEL};
 
 /// Legt `--hooks FILE` als `AGENTKIT_HOOKS` in die Umgebung — daraus lesen
 /// alle Bauwege der Coding-Tools (siehe `agentkit::hooks`).

@@ -12,8 +12,9 @@ use agentkit::{
 };
 
 use super::freigabe::{FREIGABE_LAEUFT, STDERR_ZEILE};
+use super::pipe::run_usage;
 use super::render::Renderer;
-use super::{run_usage, Pal, CURRENT_CANCEL, INT_COUNT};
+use super::{Pal, CURRENT_CANCEL, INT_COUNT};
 
 // ------------------------------------------------------------------ Ausführen
 

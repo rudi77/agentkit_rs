@@ -5,7 +5,8 @@ use std::io::{IsTerminal, Write};
 
 use agentkit::{render_steps, AgentEvent, EventData};
 
-use super::{out_line, Pal};
+use super::pipe::out_line;
+use super::Pal;
 
 // ---------------------------------------------------------- Benachrichtigung
 
