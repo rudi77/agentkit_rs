@@ -1,0 +1,43 @@
+# PowerShell-Vervollständigung für agentkit.
+# Einbinden:  agentkit completions powershell | Out-String | Invoke-Expression
+# Dauerhaft:  agentkit completions powershell >> $PROFILE
+Register-ArgumentCompleter -Native -CommandName agentkit -ScriptBlock {
+    param($wordToComplete, $commandAst, $cursorPosition)
+    $opts = @(
+        'completions','read-pdf','config','work','viz','graph','workspace','skills','plugins','mcp-serve','acp','run','-w','--workspace','-s','--strategy','--skills','--agents','--memory','--session','-c','--continue','--resume','--model','--reasoning-effort','--notify',
+        '--provider','--demo','--max-steps','--mode','--plan','--plain','--react','--no-subagents','--no-swarm','--no-project-instructions',
+        '-y','--yes','--steps','--no-color','-p','--print','--tui','--repl','--format',
+        '--dry-run','--verify','--shell-timeout','--max-context','--json-retries',
+        '--ctx','--no-ctx','--ctx-budget','--ctx-policy','--ctx-compaction-model','--graph','--graph-readonly','--no-graph','--consolidate','--trace','--token-limit','--hooks',
+        '--mcp-config','--mcp','--no-mcp',
+        '--system','--system-file','--profile','--upgrade','-h','--help','-V','--version',
+        '--tools','--check','--schema','--each','-j','--jobs','--patch','--cache','--timeout',
+        '-f','--file','-o','--output','-q','--quiet'
+    )
+    $tokens = $commandAst.CommandElements
+    # Bei nachfolgendem Leerzeichen ist $wordToComplete leer -> das vorherige Wort ist das
+    # LETZTE Element; beim Teilwort das VORLETZTE. Sonst greift die Werte-Completion nicht.
+    if ([string]::IsNullOrEmpty($wordToComplete)) {
+        $prev = if ($tokens.Count -ge 1) { $tokens[$tokens.Count - 1].ToString() } else { '' }
+    } else {
+        $prev = if ($tokens.Count -ge 2) { $tokens[$tokens.Count - 2].ToString() } else { '' }
+    }
+    $values = switch ($prev) {
+        'completions' { @('bash','zsh','fish','powershell') }
+        'config'      { @('show','path','init') }
+        'work'        { @('create','list','run','resume','status','items','events','watch','budget','pause','retry','approve','reject') }
+        'viz'         { @('--trace','--trace-file','--work','--graph','--port','--open') }
+        'skills'      { @('list','install','remove','pack','help') }
+        'plugins'     { @('list','install','remove','enable','disable','pack','help') }
+        'acp'         { @('--listen','--connect','--dir') }
+        '-s'          { @('react','plan','plain') }
+        '--strategy'  { @('react','plan','plain','planning','plan_execute') }
+        '--provider'  { @('auto','azure','openai','anthropic','demo') }
+        '--format'    { @('text','json','stream-json') }
+        '--tools'     { @('none','read_only') }
+        default       { $opts }
+    }
+    $values | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
+        [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
+    }
+}
