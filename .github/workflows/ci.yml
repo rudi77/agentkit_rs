@@ -37,8 +37,9 @@ jobs:
             tests: |
               --locked --no-default-features
               --locked --no-default-features --features ctxman
+              --locked --no-default-features --features tui
             builds: ""
-            clippy_args: ""
+            clippy_args: --features "tui pdf ctxman tiktoken"
             fmt: true
             clippy_deny: true
           - crate: ctxman_rs
@@ -54,7 +55,7 @@ jobs:
               --locked
             builds: |
               --locked --features "openai ctxman"
-            clippy_args: ""
+            clippy_args: --features "openai ctxman"
             fmt: true
             clippy_deny: true
           - crate: agentkit_graph
@@ -69,7 +70,7 @@ jobs:
               --locked
             builds: |
               --locked --features "openai ctxman"
-            clippy_args: ""
+            clippy_args: --features "openai ctxman"
             fmt: true
             clippy_deny: true
           - crate: agentkit_viz
@@ -77,7 +78,7 @@ jobs:
               --locked
               --locked --features "work graph"
             builds: ""
-            clippy_args: ""
+            clippy_args: --features "work graph"
             fmt: true
             clippy_deny: true
           - crate: agentkit_app
@@ -86,9 +87,9 @@ jobs:
               --locked --no-default-features --features graph
               --locked --no-default-features --features work
               --locked --no-default-features --features "viz work graph"
-            builds: |
-              --locked --features "tui pdf ctxman tiktoken"
-            clippy_args: ""
+              --locked --features "tui pdf ctxman tiktoken graph work viz"
+            builds: ""
+            clippy_args: --features "tui pdf ctxman tiktoken graph work viz"
             fmt: true
             clippy_deny: true
     steps:
@@ -160,8 +161,32 @@ jobs:
           set -euo pipefail
           deny=()
           [ "$DENY" = "true" ] && deny=(-- -D warnings)
-          # shellcheck disable=SC2086
-          cargo clippy --manifest-path "$MANIFEST" --locked --all-targets $CLIPPY_ARGS "${deny[@]}"
+          # Wie bei den Tests: `eval` hält `--features "a b"` als EIN Argument.
+          eval "extra=($CLIPPY_ARGS)"
+          cargo clippy --manifest-path "$MANIFEST" --locked --all-targets "${extra[@]}" "${deny[@]}"
+
+  # Windows-Binaries werden ausgeliefert und es gibt `cfg(windows)`-Code: die
+  # Release-Kombination wird hier gebaut und die Tests laufen vor dem Tag.
+  windows:
+    name: Windows
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust-Toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Build (Release-Kombination)
+        shell: bash
+        run: cargo build --manifest-path agentkit_app/Cargo.toml --locked --bin agentkit --features "tui pdf ctxman tiktoken graph work viz"
+
+      - name: Tests agent_framework_rs
+        shell: bash
+        run: cargo test --manifest-path agent_framework_rs/Cargo.toml --locked --no-default-features
+
+      - name: Tests agentkit_app
+        shell: bash
+        run: cargo test --manifest-path agentkit_app/Cargo.toml --locked --no-default-features --features "viz work graph"
 
   # Das viz-Frontend wird per `include_str!` eingebettet — ein Syntaxfehler
   # darin fällt in KEINEM Rust-Test auf, die Seite bliebe einfach leer.
