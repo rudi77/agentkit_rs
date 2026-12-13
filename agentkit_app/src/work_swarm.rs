@@ -27,7 +27,7 @@ use std::time::Duration;
 
 use agentkit::{
     builtin_roles, is_likely_destructive, Agent, AgentEvent, ApproveFn, Cancel, CodingTools,
-    EventBus, EventData, Llm, Strategy, ToolRegistry, CODING_TOKEN_BUDGET, TOOL_RESULT,
+    EventBus, EventData, Llm, RunHandle, Strategy, ToolRegistry, CODING_TOKEN_BUDGET, TOOL_RESULT,
 };
 use agentkit_swarm::{
     forward_swarm_events, CompletionPolicy, CompletionReason, SwarmBuilder, SwarmLimits,
@@ -252,12 +252,18 @@ impl AgentExecutor for SwarmWorkExecutor {
                 .find(|r| r.name == member.role)
                 .expect("Vorlagen referenzieren ausschließlich eingebaute Rollen");
 
+            // Eigener Lauf-Kontext je Mitglied: die Kindprozesse der Coding-Tools
+            // (`git_*`, Hooks) lesen daraus den Stop-Knopf ihres Actors, den der
+            // Schwarm beim Ende und bei Ctrl-C setzt. Ohne ihn wartete das
+            // Herunterfahren auf das Timeout eines laufenden Befehls.
+            let run = RunHandle::new();
+            let member_coding = coding.clone().with_run_handle(run.clone());
             let mut reg = ToolRegistry::new();
             match &role.tools {
-                None => coding.register(&mut reg, None),
+                None => member_coding.register(&mut reg, None),
                 Some(names) => {
                     let refs: Vec<&str> = names.iter().map(String::as_str).collect();
-                    coding.register(&mut reg, Some(&refs));
+                    member_coding.register(&mut reg, Some(&refs));
                 }
             }
             // Work-Tools DIREKT in die Registry jedes Mitglieds — derselbe
@@ -294,6 +300,7 @@ impl AgentExecutor for SwarmWorkExecutor {
                 .strategy(Strategy::React)
                 .max_steps(pkg.max_steps as usize)
                 .token_budget(CODING_TOKEN_BUDGET)
+                .run_handle(run)
                 .build();
             builder = builder.agent(member.id, agent);
         }
