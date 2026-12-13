@@ -268,6 +268,12 @@ fn main() -> std::io::Result<()> {
         project_instructions: !has("--no-project-instructions"),
         // Mitschnitt für `agentkit viz` gibt es über `agentkit --tui --trace DIR`.
         trace: None,
+        // Die bisherigen Festwerte — dieses Binary kennt die Optionen nicht.
+        dry_run: false,
+        verify: false,
+        shell_timeout: 120,
+        helper_ctx_budget: None,
+        tools: None,
     };
 
     agentkit::tui::run(cfg)
