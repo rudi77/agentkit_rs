@@ -1528,6 +1528,205 @@ mod tests {
         assert!(start.elapsed() < Duration::from_secs(5));
     }
 
+    /// Eine frische, leere Mitschnitt-Datei für die Zeilen, die ein
+    /// Attrappen-Server empfängt.
+    #[cfg(unix)]
+    fn mitschnitt_datei(name: &str) -> std::path::PathBuf {
+        let pfad =
+            std::env::temp_dir().join(format!("agentkit_mcp_{name}_{}.jsonl", std::process::id()));
+        std::fs::write(&pfad, "").unwrap();
+        pfad
+    }
+
+    /// Charakterisierung des Drahtformats des Clients: die exakten Zeilen von
+    /// Handshake (`initialize`, `notifications/initialized`, `tools/list`) und
+    /// `tools/call` — Schlüssel alphabetisch, kompakt, `id` fortlaufend ab 1.
+    /// Der Attrappen-Server schreibt jede empfangene Zeile in eine Datei
+    /// (`read -r` behielte ein `\r`, die Zeile endet also auf genau `\n`) und
+    /// endet mit dem EOF auf stdin, wenn der Client verworfen wird.
+    #[test]
+    #[cfg(unix)]
+    fn client_sendet_exakt_diese_zeilen() {
+        let datei = mitschnitt_datei("gesendet");
+        let skript = r#"while IFS= read -r l; do
+  printf '%s\n' "$l" >> "$1"
+  case "$l" in
+    *'"method":"initialize"'*) printf '{"jsonrpc":"2.0","id":1,"result":{}}\n';;
+    *'"method":"tools/list"'*) printf '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo"}]}}\n';;
+    *'"method":"tools/call"'*) printf '{"jsonrpc":"2.0","id":3,"result":{"content":[{"type":"text","text":"ok"}]}}\n';;
+  esac
+done"#;
+        let pfad = datei.to_string_lossy().to_string();
+        let client =
+            MCPClient::connect("sh", &["-c", skript, "sh", &pfad], None).expect("Handshake");
+        let mut reg = ToolRegistry::new();
+        client.register(&mut reg, "mcp__t__", &BTreeSet::from(["echo".to_string()]));
+        assert_eq!(
+            reg.call("mcp__t__echo", json!({"text": "hi"})).unwrap(),
+            "ok"
+        );
+        drop(reg);
+        drop(client);
+        let empfangen = std::fs::read_to_string(&datei).unwrap();
+        std::fs::remove_file(&datei).ok();
+        assert_eq!(
+            empfangen,
+            concat!(
+                r#"{"id":1,"jsonrpc":"2.0","method":"initialize","params":{"capabilities":{},"clientInfo":{"name":"agentkit-rs","version":"0.1.0"},"protocolVersion":"2024-11-05"}}"#,
+                "\n",
+                r#"{"jsonrpc":"2.0","method":"notifications/initialized","params":{}}"#,
+                "\n",
+                r#"{"id":2,"jsonrpc":"2.0","method":"tools/list","params":{}}"#,
+                "\n",
+                r#"{"id":3,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"text":"hi"},"name":"echo"}}"#,
+                "\n",
+            )
+        );
+    }
+
+    /// Eine Antwort, die erst nach Ablauf der Frist eintrifft, landet nicht beim
+    /// nächsten Aufruf: der erkennt seine Antwort an der eigenen `id`.
+    #[test]
+    #[cfg(unix)]
+    fn spaete_antwort_vergiftet_den_naechsten_aufruf_nicht() {
+        let inner = fake_server(
+            r#"read -r l; sleep 2; printf '{"jsonrpc":"2.0","id":1,"result":"spaet"}\n'
+read -r l; printf '{"jsonrpc":"2.0","id":2,"result":"richtig"}\n'"#,
+        );
+        let err = inner
+            .rpc("erst", json!({}), Duration::from_millis(300))
+            .unwrap_err();
+        assert!(err.starts_with(TIMEOUT_MARKER), "{err}");
+        let out = inner
+            .rpc("dann", json!({}), Duration::from_secs(10))
+            .expect("Antwort");
+        assert_eq!(out, "richtig");
+    }
+
+    /// Ein Request des Servers an den Client (`method` UND `id`) wird
+    /// übergangen und nicht beantwortet: zwischen den beiden Requests des
+    /// Clients steht in der Mitschrift des Servers keine weitere Zeile.
+    #[test]
+    #[cfg(unix)]
+    fn server_request_wird_ignoriert_und_nicht_beantwortet() {
+        let datei = mitschnitt_datei("server_request");
+        let inner = fake_server(&format!(
+            r#"read -r l; printf '%s\n' "$l" >> '{p}'
+printf '{{"jsonrpc":"2.0","id":99,"method":"roots/list"}}\n{{"jsonrpc":"2.0","id":1,"result":"eins"}}\n'
+read -r l; printf '%s\n' "$l" >> '{p}'
+printf '{{"jsonrpc":"2.0","id":2,"result":"zwei"}}\n'"#,
+            p = datei.display()
+        ));
+        assert_eq!(
+            inner.rpc("a", json!({}), Duration::from_secs(10)).unwrap(),
+            "eins"
+        );
+        assert_eq!(
+            inner.rpc("b", json!({}), Duration::from_secs(10)).unwrap(),
+            "zwei"
+        );
+        let empfangen = std::fs::read_to_string(&datei).unwrap();
+        std::fs::remove_file(&datei).ok();
+        assert_eq!(
+            empfangen,
+            concat!(
+                r#"{"id":1,"jsonrpc":"2.0","method":"a","params":{}}"#,
+                "\n",
+                r#"{"id":2,"jsonrpc":"2.0","method":"b","params":{}}"#,
+                "\n",
+            )
+        );
+    }
+
+    /// IST-Verhalten, kein Soll: eine Server-Nachricht mit `method` und
+    /// zufällig derselben `id` wie der offene Request gilt heute als dessen
+    /// Antwort (erkannt wird nur an der `id`; ohne `result` wird sie zu
+    /// `null`). AP A3 übernimmt bewusst die Regel aus `acp.rs` (Antwort =
+    /// ohne `method`) und ändert diesen Test dann mit.
+    #[test]
+    #[cfg(unix)]
+    fn ist_server_request_mit_gleicher_id_gilt_faelschlich_als_antwort() {
+        let inner = fake_server(
+            r#"read -r l; printf '{"jsonrpc":"2.0","id":1,"method":"sampling/createMessage","params":{}}\n{"jsonrpc":"2.0","id":1,"result":"echt"}\n'; cat >/dev/null"#,
+        );
+        let out = inner
+            .rpc("tools/list", json!({}), Duration::from_secs(10))
+            .expect("Antwort");
+        assert_eq!(out, Value::Null);
+    }
+
+    /// Die Frist-Meldung in ihrer exakten Form: Marker, ganze Sekunden der
+    /// Frist (abgerundet — unter einer Sekunde steht `0s`) und der Methodenname.
+    #[test]
+    #[cfg(unix)]
+    fn frist_meldung_exakt() {
+        // `cat` liest bis zum EOF, also bis `inner` verworfen wird.
+        let inner = fake_server("cat >/dev/null");
+        assert_eq!(
+            inner
+                .rpc("tools/list", json!({}), Duration::from_millis(300))
+                .unwrap_err(),
+            "MCP-Timeout nach 0s bei 'tools/list'"
+        );
+        assert_eq!(
+            inner
+                .rpc("tools/call", json!({}), Duration::from_secs(1))
+                .unwrap_err(),
+            "MCP-Timeout nach 1s bei 'tools/call'"
+        );
+    }
+
+    /// Geschlossene Verbindung, exakt: ob es beim Schreiben (stdin des Servers
+    /// zu, Prozess lebt noch) oder beim Lesen (Server beendet sich nach dem
+    /// Request) auffällt — `rpc` meldet beides gleich.
+    #[test]
+    #[cfg(unix)]
+    fn geschlossene_verbindung_meldung_exakt() {
+        let stdin_zu = fake_server("exec 0<&-; sleep 1");
+        // Bis das `exec` gelaufen ist, könnte der Schreibversuch noch im
+        // Pipe-Puffer landen; dann fiele es beim Lesen auf (dieselbe Meldung).
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(
+            stdin_zu
+                .rpc("a", json!({}), Duration::from_secs(10))
+                .unwrap_err(),
+            CLOSED
+        );
+        assert_eq!(CLOSED, "MCP-Server hat die Verbindung geschlossen");
+
+        let beendet = fake_server("read -r l");
+        assert_eq!(
+            beendet
+                .rpc("a", json!({}), Duration::from_secs(10))
+                .unwrap_err(),
+            "MCP-Server hat die Verbindung geschlossen"
+        );
+    }
+
+    /// IST: scheitert das Schreiben der `notifications/initialized` im
+    /// Handshake, kommt — anders als bei `rpc` — der rohe I/O-Fehlertext
+    /// durch. Der Server schließt seine stdin, bevor er `initialize`
+    /// beantwortet; der Schreibversuch danach trifft also eine zu Pipe. Die
+    /// Pause davor wartet ab, bis kein gleichzeitig startender Prozess eines
+    /// anderen Tests das Lese-Ende mehr kurz geerbt hält (zwischen `fork` und
+    /// `exec`) — sonst landete die Zeile im Pipe-Puffer und es fiele erst beim
+    /// Lesen auf.
+    #[test]
+    #[cfg(unix)]
+    fn schreibfehler_der_benachrichtigung_meldet_den_io_fehler() {
+        let err = MCPClient::connect(
+            "sh",
+            &[
+                "-c",
+                r#"read -r l; exec 0<&-; sleep 1; printf '{"jsonrpc":"2.0","id":1,"result":{}}\n'"#,
+            ],
+            None,
+        )
+        .err()
+        .expect("Handshake muss scheitern");
+        assert_eq!(err, "Broken pipe (os error 32)");
+    }
+
     /// Die Handshakes laufen parallel: drei Server, die je eine Sekunde
     /// brauchen, kosten zusammen etwa eine — nicht drei. Und die Reihenfolge
     /// der Server bleibt die der Deklaration (das Panel zeigt sie so).
