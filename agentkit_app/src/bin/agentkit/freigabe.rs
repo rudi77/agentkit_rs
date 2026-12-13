@@ -7,7 +7,8 @@ use std::sync::{Arc, Mutex};
 
 use agentkit::coding::ApproveFn;
 
-use super::{notify, Pal};
+use super::render::notify;
+use super::Pal;
 
 /// Die Freigabe-Policy ohne Rückfrage-Kanal: `-y` und die dauerhafte
 /// Allowlist aus `config.json` gelten, alles andere wird abgelehnt.
