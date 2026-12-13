@@ -140,7 +140,8 @@ impl Peer {
 /// `inbound`, ohne `inbound` werden sie verworfen. Ungültige Zeilen werden
 /// übersprungen.
 ///
-/// Endet mit der Eingabe (oder wenn `inbound` niemand mehr liest) und weckt
+/// Endet mit der Eingabe (oder wenn `inbound` niemand mehr liest oder der
+/// letzte [`Peer`] verworfen ist) und weckt
 /// dann alle Wartenden mit [`RpcError::Closed`] — sonst hinge eine Anfrage
 /// für immer an einer Gegenseite, die nicht mehr da ist.
 pub(crate) fn spawn_reader(
@@ -152,6 +153,12 @@ pub(crate) fn spawn_reader(
     std::thread::spawn(move || {
         for line in input.lines() {
             let Ok(line) = line else { break };
+            // Kein `Peer` mehr da: niemand kann noch fragen oder antworten.
+            // Aufhören zu lesen schließt die Eingabe — ein Server, der weiter
+            // schreibt, endet daran, statt bis zum Prozessende mitzulaufen.
+            if Arc::strong_count(&pending) == 1 {
+                break;
+            }
             let Ok(msg) = serde_json::from_str::<Value>(&line) else {
                 continue;
             };
@@ -303,5 +310,27 @@ mod tests {
             Err(RpcError::Closed)
         );
         assert!(start.elapsed() < Duration::from_secs(5));
+    }
+
+    /// Ist der letzte `Peer` verworfen, hört der Lese-Thread mit der nächsten
+    /// Zeile auf und gibt die Eingabe frei — bei einem Kindprozess schließt
+    /// das dessen stdout, statt es bis zum Prozessende leerzulesen.
+    #[test]
+    fn leser_endet_wenn_kein_peer_mehr_lebt() {
+        let (peer, ein, _aus) = leitung();
+        drop(peer);
+        let start = Instant::now();
+        // Solange der Leser lebt, nimmt der Kanal Zeilen an; nach seinem Ende
+        // ist der Empfänger weg und `send` schlägt fehl.
+        while ein
+            .send(zeile(json!({"jsonrpc": "2.0", "method": "x"})))
+            .is_ok()
+        {
+            assert!(
+                start.elapsed() < Duration::from_secs(5),
+                "Lese-Thread läuft ohne Peer weiter"
+            );
+            std::thread::sleep(Duration::from_millis(5));
+        }
     }
 }
