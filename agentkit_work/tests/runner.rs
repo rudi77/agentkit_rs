@@ -844,7 +844,7 @@ fn abgebrochener_versuch_und_lease_recovery_hinterlassen_denselben_zustand() {
     run_to_completion(&store, "R-1", &executor, &cfg(&ws), &cancel, &mut |_| {}).unwrap();
 
     // W-2: claimt, dann läuft das Lease ab, ohne dass je ein Versuch endet —
-    // `recovery::recover` räumt das über den Lease-Ablauf-Pfad auf.
+    // `recovery::recover_all` räumt das über den Lease-Ablauf-Pfad auf.
     store
         .submit(WorkEvent::WorkItemClaimed {
             item: "W-2".into(),
@@ -854,7 +854,7 @@ fn abgebrochener_versuch_und_lease_recovery_hinterlassen_denselben_zustand() {
             at_ms: 0,
         })
         .unwrap();
-    recovery::recover(&store, 5_000).unwrap();
+    recovery::recover_all(&store, 5_000).unwrap();
 
     let state = store.snapshot();
     let item1 = &state.items["W-1"];

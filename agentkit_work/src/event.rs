@@ -143,8 +143,8 @@ pub enum WorkEvent {
     /// `WorkItemCompleted`/`WorkItemFailed`/`WorkItemReleased`) — solange das
     /// Item wartet, bleibt es die einzige Quelle, welcher Versuch geprüft
     /// wird (`WorkToolCtx`/CLI `approve`/`reject` lesen `attempt` darüber).
-    /// `state::expired_leases` und `recovery::recover_matching` schließen
-    /// dieses Lease trotzdem strukturell von jedem Zeitablauf aus — ein
+    /// `recovery::recover_matching` schließt dieses Lease trotzdem
+    /// strukturell von jedem Zeitablauf aus — ein
     /// wartendes Human-Gate darf nicht durch eine Lease-Frist zerstört werden.
     WorkItemSubmittedForVerification {
         item: WorkItemId,
