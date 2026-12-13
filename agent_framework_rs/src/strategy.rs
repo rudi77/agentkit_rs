@@ -21,7 +21,9 @@
 //! `"(max_steps erreicht)"` werden verbatim durchgereicht — agentkit-swarm und
 //! agentkit-work klassifizieren daran.
 
-use crate::agent::{Agent, Cancel, Strategy};
+use crate::agent::{
+    stopped, Agent, Cancel, Strategy, ABGEBROCHEN, KEINE_ANTWORT, MAX_STEPS_ERREICHT,
+};
 use crate::cli::extract_json;
 use crate::events::{AgentEvent, EventBus, EventData, DONE, FINAL, PLAN, PLANNING};
 use crate::planning::{PlanningOutput, Step};
@@ -267,10 +269,7 @@ pub fn revise_plan_task(task: &str, plan: &str, feedback: &str) -> String {
 
 /// Ist der Rückgabetext eines Laufs eine der Sentinel-Antworten des Loops?
 fn is_sentinel(text: &str) -> bool {
-    matches!(
-        text,
-        "(abgebrochen)" | "(keine Antwort)" | "(max_steps erreicht)"
-    )
+    matches!(text, ABGEBROCHEN | KEINE_ANTWORT | MAX_STEPS_ERREICHT)
 }
 
 /// Publiziert den aktuellen Plan-Stand als PLAN-Event mit leerer `source` —
@@ -394,7 +393,7 @@ fn run_plan_execute(
         max = params.max_plan_steps
     );
     let plan_answer = run_phase(agent, &plan_prompt, bus, task_id, cancel, "plan");
-    if plan_answer == "(abgebrochen)" {
+    if plan_answer == ABGEBROCHEN {
         agent.max_steps = original_max_steps;
         publish_root_done(bus, task_id, &plan_answer);
         return plan_answer;
@@ -416,8 +415,8 @@ fn run_plan_execute(
     let mut replans = 0;
     let mut i = 0;
     while i < steps.len() {
-        if cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::SeqCst)) {
-            outcome = Some("(abgebrochen)".to_string());
+        if stopped(cancel) {
+            outcome = Some(ABGEBROCHEN.to_string());
             break;
         }
         let total = steps.len();
@@ -447,7 +446,7 @@ fn run_plan_execute(
         );
         agent.max_steps = params.step_max_steps;
         let mut step_answer = agent.run_on_bus(&step_prompt, bus, task_id, cancel, &source);
-        if step_answer == "(abgebrochen)" {
+        if step_answer == ABGEBROCHEN {
             outcome = Some(step_answer);
             break;
         }
@@ -481,7 +480,7 @@ fn run_plan_execute(
                     cancel,
                     &format!("reflexion {}/{}", i + 1, total),
                 );
-                if verdict == "(abgebrochen)" {
+                if verdict == ABGEBROCHEN {
                     outcome = Some(verdict);
                     break;
                 }
@@ -512,7 +511,7 @@ fn run_plan_execute(
                     cancel,
                     &format!("nacharbeit {}/{}", i + 1, total),
                 );
-                if step_answer == "(abgebrochen)" {
+                if step_answer == ABGEBROCHEN {
                     outcome = Some(step_answer.clone());
                     break;
                 }
@@ -564,7 +563,7 @@ fn run_plan_execute(
                 cancel,
                 &format!("umplanung {}/{}", replans + 1, params.max_replans),
             );
-            if verdict == "(abgebrochen)" {
+            if verdict == ABGEBROCHEN {
                 outcome = Some(verdict);
                 break;
             }

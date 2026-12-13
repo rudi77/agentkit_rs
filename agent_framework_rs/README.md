@@ -113,7 +113,11 @@ sonst:
   mitten im Stream: der schon gestreamte Text bleibt im Verlauf, ein Tool-Aufruf mit
   abgeschnittenen Argumenten fällt weg, ein vollständiger, aber nicht mehr ausgeführter
   bekommt `(abgebrochen — kein Ergebnis geliefert)` — sonst lehnte der Provider jede
-  Folgeanfrage der Sitzung mit HTTP 400 ab.
+  Folgeanfrage der Sitzung mit HTTP 400 ab. Den Abbruch melden vier Stellen im Loop
+  (vor einem Schritt, mitten im Stream, beim Warten auf Hintergrund-Sub-Agenten, vor
+  einem Tool-Aufruf); das `cancelled`-Ereignis und den Sentinel `(abgebrochen)` baut
+  dabei nur `Agent::abbrechen`. Die drei Sentinels stehen als Konstanten in
+  `src/agent.rs`; ihre Werte sind Vertrag mit Frontends, agentkit-swarm und agentkit-work.
 - **Kindprozesse von Tools und Hooks erben kein stdin; Windows bevorzugt `pwsh`.**
   `run_with_timeout` setzt stdin auf null — im ACP-/MCP-Server-Modus wäre es sonst die
   Protokoll-Pipe (PowerShell wartet dort nach `-Command` auf ein EOF, das nie kommt).

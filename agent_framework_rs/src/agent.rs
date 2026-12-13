@@ -172,6 +172,15 @@ mehrfach mit identischen Argumenten gemacht und jedes Mal dasselbe Ergebnis beko
 Eine weitere Wiederholung bringt nichts Neues. Überlege, was dir das Ergebnis sagt, \
 und wechsle den Ansatz.";
 
+/// Rückgabe eines abgebrochenen Laufs (Stop-Knopf). Die drei Sentinels sind
+/// Vertrag: Frontends, agentkit-swarm und agentkit-work klassifizieren einen
+/// Lauf an genau diesen Strings — der Wert ändert sich nie beiläufig.
+pub(crate) const ABGEBROCHEN: &str = "(abgebrochen)";
+/// Rückgabe eines Laufs, den ein Modell- oder Netzfehler beendet hat.
+pub(crate) const KEINE_ANTWORT: &str = "(keine Antwort)";
+/// Rückgabe eines Laufs, der sein Schrittbudget ohne finale Antwort aufgebraucht hat.
+pub(crate) const MAX_STEPS_ERREICHT: &str = "(max_steps erreicht)";
+
 /// Strategie = nur ein anderes System-Prompt-Preamble.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Strategy {
@@ -698,6 +707,27 @@ impl Agent {
         !fertig.is_empty()
     }
 
+    /// Beendet den Lauf wegen des Stop-Knopfs: schließt die `offen`en
+    /// Tool-Aufrufe mit einem Platzhalter ab, meldet CANCELLED mit `wo` und
+    /// liefert [`ABGEBROCHEN`].
+    ///
+    /// Die eine Stelle, die das Abbruch-Ereignis baut. OB abgebrochen ist,
+    /// entscheidet der Aufrufer — die Wartestelle etwa reagiert auf das Ende
+    /// des Wartens, nicht auf die Flagge. Erst die Platzhalter, dann das
+    /// Ereignis: wer beim CANCELLED den Verlauf ansieht, findet ihn schon
+    /// geschlossen.
+    fn abbrechen<F>(&mut self, wo: String, offen: &[Value], on_event: &mut F) -> String
+    where
+        F: FnMut(AgentEvent),
+    {
+        self.verlauf().aufrufe_abschliessen(offen);
+        on_event(AgentEvent::new(
+            CANCELLED,
+            EventData::Cancelled { where_: wo },
+        ));
+        ABGEBROCHEN.to_string()
+    }
+
     fn build_system(system: Option<&str>, strategy: Strategy) -> Option<String> {
         let parts: Vec<&str> = [strategy.preamble(), system.unwrap_or("")]
             .into_iter()
@@ -810,13 +840,7 @@ impl Agent {
 
         for step in 1..=self.max_steps {
             if stopped(cancel) {
-                on_event(AgentEvent::new(
-                    CANCELLED,
-                    EventData::Cancelled {
-                        where_: format!("vor Schritt {step}"),
-                    },
-                ));
-                return "(abgebrochen)".to_string();
+                return self.abbrechen(format!("vor Schritt {step}"), &[], &mut on_event);
             }
 
             // Inzwischen fertige Hintergrund-Sub-Agenten einspielen — an der
@@ -886,7 +910,7 @@ impl Agent {
                             error: format!("ctxman-Render fehlgeschlagen: {e}"),
                         },
                     ));
-                    return "(keine Antwort)".to_string();
+                    return KEINE_ANTWORT.to_string();
                 }
             };
 
@@ -957,7 +981,7 @@ impl Agent {
                                 error: e,
                             },
                         ));
-                        return "(keine Antwort)".to_string();
+                        return KEINE_ANTWORT.to_string();
                     }
                 }
             };
@@ -981,14 +1005,7 @@ impl Agent {
                 .add_assistant(content.as_deref(), &tool_calls);
 
             if abgebrochen {
-                self.verlauf().aufrufe_abschliessen(&tool_calls);
-                on_event(AgentEvent::new(
-                    CANCELLED,
-                    EventData::Cancelled {
-                        where_: "mitten im Stream".to_string(),
-                    },
-                ));
-                return "(abgebrochen)".to_string();
+                return self.abbrechen("mitten im Stream".to_string(), &tool_calls, &mut on_event);
             }
 
             // 2) Keine Tools mehr -> fertig. Ausnahme: verify_before_final verlangt
@@ -1009,13 +1026,11 @@ impl Agent {
                 }
                 if self.run.background_open() {
                     let Some(fertig) = self.run.wait_background(cancel) else {
-                        on_event(AgentEvent::new(
-                            CANCELLED,
-                            EventData::Cancelled {
-                                where_: "beim Warten auf Hintergrund-Sub-Agenten".to_string(),
-                            },
-                        ));
-                        return "(abgebrochen)".to_string();
+                        return self.abbrechen(
+                            "beim Warten auf Hintergrund-Sub-Agenten".to_string(),
+                            &[],
+                            &mut on_event,
+                        );
                     };
                     self.hintergrund_melden(fertig, &mut on_event);
                     unverified_changes = true;
@@ -1062,14 +1077,7 @@ impl Agent {
                 return text;
             }
             if stopped(cancel) {
-                self.verlauf().aufrufe_abschliessen(&tool_calls);
-                on_event(AgentEvent::new(
-                    CANCELLED,
-                    EventData::Cancelled {
-                        where_: "vor Tool-Aufruf".to_string(),
-                    },
-                ));
-                return "(abgebrochen)".to_string();
+                return self.abbrechen("vor Tool-Aufruf".to_string(), &tool_calls, &mut on_event);
             }
 
             // 3) Tools ausführen — mehrere Tool-Calls (optional) nebenläufig,
@@ -1252,7 +1260,7 @@ impl Agent {
             }
         }
 
-        let msg = "(max_steps erreicht)".to_string();
+        let msg = MAX_STEPS_ERREICHT.to_string();
         on_event(AgentEvent::new(FINAL, EventData::Final(msg.clone())));
         msg
     }
