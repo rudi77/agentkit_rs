@@ -1,0 +1,34 @@
+agentkit viz — den Ereignisstrom eines Laufs im Browser ansehen (localhost)
+
+AUFRUF:
+  agentkit viz [OPTIONEN]
+
+OPTIONEN:
+  -w, --workspace DIR   Arbeitsverzeichnis (Default: .); bestimmt die Defaults
+                        von --trace und --work
+  --trace DIR           Wurzel der Trace-Dateien (Default:
+                        <workspace>/.agentkit/trace). Gesucht wird REKURSIV:
+                        jede `trace-*.jsonl` darunter ist eine Sitzung, und ihr
+                        Pfad relativ zu DIR ist ihr Name. Damit zeigt ein
+                        Betrachter über einer Benchmark-Ergebniswurzel jeden
+                        Task als eigene Sitzung
+  --trace-file FILE     eine BESTIMMTE Trace-Datei statt der jüngsten
+  --work DIR            Wurzel der Work-Projekte für den Work-Reiter
+                        (Default: <workspace>/.agentkit/work). Wie --graph
+                        meist überflüssig: liegt neben dem Trace-Verzeichnis
+                        der Sitzung ein `work`, gewinnt das
+  --graph DIR           Verzeichnis des Wissensgraphen für den Graph-Reiter.
+                        Meist überflüssig: liegt neben dem Trace-Verzeichnis
+                        der Sitzung ein `graph`, nimmt der Betrachter das von
+                        selbst (`.agentkit/trace` → `.agentkit/graph`). Diese
+                        Angabe greift nur, wenn es dort keinen gibt
+  --port N              Port (Default: 7878; 0 = freien Port wählen lassen)
+  --open                die Adresse gleich im Browser öffnen
+  -h, --help            diese Hilfe
+
+Den Trace erzeugt der Lauf selbst: `agentkit --trace .agentkit/trace "…"`.
+
+ACHTUNG: Der Betrachter liefert den Trace unredigiert aus — Dateiinhalte,
+Shell-Ausgaben, Modellantworten, also möglicherweise Geheimnisse. Er bindet
+deshalb ausschließlich an 127.0.0.1, und jede Anfrage braucht das Token aus
+der beim Start ausgegebenen URL. Er ist rein lesend.
