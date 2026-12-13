@@ -773,6 +773,8 @@ pub struct McpHub {
     pub shadow_warnings: Vec<String>,
     /// Siehe [`McpHub::on_tool_result`].
     result_listener: Mutex<Option<ToolResultListener>>,
+    /// Siehe [`McpHub::enable_dry_run`].
+    dry_run: AtomicBool,
 }
 
 /// Bekommt Namen und Ergebnis jedes erfolgreichen MCP-Tool-Aufrufs.
@@ -900,6 +902,7 @@ impl McpHub {
             servers,
             shadow_warnings: Vec::new(),
             result_listener: Mutex::new(None),
+            dry_run: AtomicBool::new(false),
         }
     }
 
@@ -1015,7 +1018,21 @@ impl McpHub {
     pub fn rewire(&self, agent: &mut Agent, base: &ToolRegistry) {
         let mut reg = base.clone();
         self.register_enabled(&mut reg);
+        // Die Basis ist schon gesperrt, die eben eingeklinkten MCP-Tools nicht.
+        // Erneutes Sperren ändert an bereits gesperrten Tools nichts.
+        if self.dry_run.load(Ordering::Relaxed) {
+            reg = reg.dry_run_blocking(crate::is_likely_destructive);
+        }
         agent.tools = reg;
+    }
+
+    /// Lässt jedes künftige [`rewire`] die zerstörerischen Tools sperren wie
+    /// `--dry-run` beim Start ([`crate::build_coding_agent`] ruft das). Hier
+    /// statt in REPL und TUI, damit kein Frontend beim Umschalten daran denken
+    /// muss. Einmal an, bleibt an: teilen sich Agenten mit und ohne Dry-Run
+    /// einen Hub, soll im Zweifel gesperrt werden, nicht ausgeführt.
+    pub fn enable_dry_run(&self) {
+        self.dry_run.store(true, Ordering::Relaxed);
     }
 
     pub fn find(&self, name: &str) -> Option<&McpServer> {

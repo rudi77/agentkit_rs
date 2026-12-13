@@ -279,6 +279,11 @@ impl AgentExecutor for SwarmWorkExecutor {
             let mut member_ctx = ctx.clone();
             member_ctx.agent_id = format!("{}:{}", ctx.agent_id, member.id);
             register_work_tools(&mut reg, store.clone(), member_ctx);
+            // Ein eigenes Belegbuch je Mitglied, wie beim Einzelagenten —
+            // sonst wäre keine Aussage eines Schwarm-Items je promotbar
+            // (`work_graph`-Moduldoku).
+            #[cfg(feature = "graph")]
+            crate::work_graph::watch_attempt(&mut reg);
 
             if self.dry_run {
                 reg = reg.dry_run_blocking(is_likely_destructive);
