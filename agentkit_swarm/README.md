@@ -167,7 +167,9 @@ Gesamtlaufzeit gibt es ab Werk nicht, siehe „Completion & Limits"), höchstens
 Abschluss-Vorschläge je Mitglied und so viele Loop-Schritte je Nachricht wie ein
 Sub-Agent (`SUBAGENT_MAX_STEPS`). **Keine Rekursion:** die
 Registry eines Mitglieds entsteht von Grund auf aus den Coding-Tools und enthält weder
-`swarm` noch `task` — dieselbe Invariante wie bei agentkits Sub-Agenten. Alle Mitglieder
+`swarm` noch `task` — dieselbe Invariante wie bei agentkits Sub-Agenten. Gebaut wird sie
+mit `build_member_tools` (`src/member.rs`): Coding-Tools mit eigenem Run-Handle, dann
+MCP, Frontend-Tools und Skills, zuletzt `--dry-run`. Alle Mitglieder
 teilen sich **einen** Workspace; der `read_only`-Default ist die Antwort darauf.
 
 Lauffähig ohne Netz: `cargo run --example dynamic_swarm`.
@@ -200,6 +202,7 @@ Dieses Crate ist **kein Port** — es gibt kein Python-/C#-Gegenstück, das Desi
 - **`read_only` als Tool-Default der Mitglieder** — Abweichung von agentkits Rollen-Semantik, wo „kein `tools`-Feld" *alle* Tools bedeutet. Ein vom Modell erfundener Agent soll Schreibrechte nur bekommen, wenn sie ausdrücklich verlangt wurden; eine benannte Rolle bringt weiterhin ihre eigene Teilmenge mit.
 - **`SwarmResult` bleibt serde-frei.** Das `swarm`-Tool formatiert sein Ergebnis-JSON selbst. Ein `Serialize` auf den Laufzeit-Typen hätte heute genau einen Nutzer und würde sie an ein Ausgabeformat binden.
 - **`SwarmToolConfig::extra_member_tools` statt Vererbung der Orchestrator-Registry.** Ein dynamisch erzeugtes Mitglied baut seine Registry in `build_member` von Grund auf aus `CodingTools` — das ist die Nicht-Rekursions-Invariante (kein `swarm`, kein `task` in Mitgliedern) und bleibt so. Damit erbt ein Mitglied aber auch die *Frontend*-Tools des Erzeugers nicht, und mit dem Wissensgraphen (`agentkit-graph`) gab es erstmals eine Fähigkeit, die genau dort hingehört: ein Schwarm, dessen Erzeuger ein gemeinsames Gedächtnis hat, dessen Mitglieder aber nicht, ist das Gegenteil von dem, wofür ein Schwarm da ist. Die Naht ist deshalb eine Closure `(&mut ToolRegistry, &str)` — der Schwarm weiß nicht, was registriert wird, genauso wenig wie agentkit den Schwarm kennt. Die Agent-ID geht mit, damit ein Tool den echten Autor kennt (dasselbe Prinzip wie `from` bei `swarm_send`); aufgerufen wird sie VOR `dry_run_blocking`, damit `--dry-run` auch für sie gilt.
+- **`build_member_tools` als öffentliche Baufunktion, und nur für die Registry.** Mitglieder entstehen an zwei Stellen: im `swarm`-Tool und im Schwarm-Executor von agentkit-work (`agentkit_app/src/work_swarm.rs`). Beide brauchen je Mitglied einen eigenen `RunHandle`, der an die Coding-Tools UND an den Agent-Builder geht — ein abweichender Handle am Agenten hieß, dass das Ende des Schwarms einen laufenden Shell-Befehl nicht beendet (#143). Die Funktion gibt den Handle deshalb nicht heraus, sondern nur zusammen mit der Registry über `MemberTools::into_builder`. Alles andere — woher die Tool-Teilmenge kommt, System-Prompt, Strategie, Budgets, ctxman — unterscheidet sich zwischen den beiden Erbauern bewusst und bleibt bei ihnen. Die Registry ist ein offenes Feld, weil das `swarm`-Tool unter `ctxman` nach dem Dry-Run noch `expand_context_ref` registriert.
 - **Eine eigene Testdatei `tests/dynamic.rs`** (statt alles in `integration.rs`): sie bringt mit `PerAgentLlm` ein eigenes Test-Modell mit, das je Agent-ID skriptet — `FakeLlm` zählt Turns global, was bei nebenläufigen Actors nicht deterministisch ist. Erkannt wird der Fragesteller an der Zeile „Deine Agent-ID ist '…'" aus seinem System-Prompt; das braucht **keine** Test-Naht im Produktivcode.
 
 ## Nicht im Umfang

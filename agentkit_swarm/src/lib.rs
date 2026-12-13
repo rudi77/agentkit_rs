@@ -51,6 +51,7 @@ pub mod dynamic;
 pub mod error;
 pub mod events;
 pub mod mailbox;
+pub mod member;
 pub mod message;
 pub mod runtime;
 pub mod supervisor;
@@ -69,6 +70,7 @@ pub use dynamic::{
 pub use error::SwarmError;
 pub use events::{SwarmEvent, SwarmEventBus};
 pub use mailbox::DEFAULT_MAILBOX_CAPACITY;
+pub use member::{build_member_tools, MemberTools};
 pub use message::{
     AgentCommand, AgentId, DeliveryResult, MessageKind, Recipient, SwarmMessage, RUNTIME_SENDER,
 };
