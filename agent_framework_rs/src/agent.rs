@@ -623,13 +623,6 @@ impl Agent {
         }
     }
 
-    /// Würde ein Rewind gerade gelingen? Gleiche Prüfung wie
-    /// [`Agent::rewind_to_turn`], nur ohne etwas zu ändern — damit ein Frontend
-    /// vor einer Fork-Sicherung wissen kann, ob der Schnitt danach klappt.
-    pub fn rewind_check(&self) -> RewindOutcome {
-        RewindOutcome::Done(0)
-    }
-
     /// Vergisst die Unterhaltung (`/reset`): Kurzzeitgedächtnis leer, der
     /// System-Prompt bleibt — und mit aktivem ctxman dessen Kontext ebenso.
     ///

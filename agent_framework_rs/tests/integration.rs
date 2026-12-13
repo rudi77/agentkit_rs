@@ -890,7 +890,6 @@ fn agent_rewind_kuerzt_ohne_ctxman() {
         .add(agentkit::to_assistant_dict(Some("a"), &[]));
     agent.memory.add_user("zweite frage");
 
-    assert_eq!(agent.rewind_check(), agentkit::RewindOutcome::Done(0));
     assert_eq!(
         agent.rewind_to_turn(2),
         agentkit::RewindOutcome::Done(1),
@@ -4229,7 +4228,6 @@ mod ctxman_integration {
             .build();
         agent.run("erste Frage");
         agent.run("zweite Frage mit Irrweg");
-        assert_eq!(agent.rewind_check(), agentkit::RewindOutcome::Done(0));
 
         assert_eq!(agent.rewind_to_turn(2), agentkit::RewindOutcome::Done(2));
         let rendered =

@@ -2566,17 +2566,6 @@ pub(crate) fn run_with_timeout(
     }))
 }
 
-/// Bequemer Helfer: registriert die Coding-Tools in einer (neuen) ToolRegistry.
-pub fn coding_tools(
-    registry: Option<ToolRegistry>,
-    workspace: &str,
-    approval: bool,
-) -> ToolRegistry {
-    let mut registry = registry.unwrap_or_default();
-    CodingTools::new(workspace, approval).register(&mut registry, None);
-    registry
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -102,14 +102,12 @@ pub use planning::{Plan, PlanningOutput, PlanningStep, Step};
 #[cfg(feature = "pdf")]
 pub use coding::extract_pdf_text;
 pub use coding::{
-    coding_system, coding_tools, ApproveFn, CodingTools, Guardrails, CODING_TOKEN_BUDGET,
-    HELPER_TOKEN_BUDGET, READ_ONLY_TOOLS,
+    coding_system, ApproveFn, CodingTools, Guardrails, CODING_TOKEN_BUDGET, HELPER_TOKEN_BUDGET,
+    READ_ONLY_TOOLS,
 };
 
 // Skills
-pub use skills::{
-    body_after_frontmatter, parse_frontmatter, skills_tools, SkillInfo, Skills, SKILL_SYSTEM,
-};
+pub use skills::{body_after_frontmatter, parse_frontmatter, SkillInfo, Skills, SKILL_SYSTEM};
 
 // Sub-Agents — ein Sub-Agent ist ein normaler `Agent`, nur als Tool registriert
 pub use subagents::add_subagent;

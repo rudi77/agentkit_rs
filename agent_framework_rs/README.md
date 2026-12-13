@@ -38,6 +38,10 @@ sonst:
   kein Index, keine Embeddings: gelesen und gesucht wird mit `read_file` und `grep`. Das
   Layout ist ein OKF-Bundle, damit dieselben Werkzeuge wie für den Wissensgraphen darauf
   arbeiten. Siehe „Dokumente auswerten — `doc_ingest`".
+- **Keine Komfort-Helfer `coding_tools` und `skills_tools`.** Sie registrierten
+  `CodingTools` bzw. `Skills` in einer frischen `ToolRegistry`. Niemand rief sie auf:
+  die Executable baut über `build_coding_agent`, Bibliotheksnutzer nehmen
+  `CodingTools::register` und `Skills::register` direkt.
 - **MCP-Kommandos unter Windows über `PATHEXT`** (`src/mcp.rs`). `"command": "npx"`
   startet dort `npx.cmd`: ein Name ohne Endung wird wie in der Shell über `PATH` und
   `PATHEXT` gesucht (nur `.com`, `.exe`, `.bat`, `.cmd`; ein `PATH` im `env`-Block des
