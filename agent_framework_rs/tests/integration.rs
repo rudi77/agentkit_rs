@@ -7828,3 +7828,33 @@ fn dry_run_sperrt_mcp_tools_nach_rewire() {
         .unwrap();
     assert_eq!(lesen, "AUSGEFÜHRT");
 }
+
+// #148: eine `--tools`-Auswahl muss auch für MCP-Tools gelten, die erst zur
+// Laufzeit eingeschaltet werden. Die Basis, aus der `McpHub::rewire` neu
+// verdrahtet, enthält keine MCP-Tools — ohne den Filter im Hub kamen beim
+// Umschalten alle Tools des Servers zurück.
+#[cfg(unix)]
+#[test]
+fn tools_auswahl_gilt_fuer_mcp_tools_nach_rewire() {
+    let hub = agentkit::McpHub::connect(vec![notiz_mcp_server("notiz")], |_| false, true);
+    assert!(hub.servers[0].is_connected(), "{:?}", hub.servers[0].error);
+    let mut agent = Agent::builder(Arc::new(FakeLlm::new(vec![]))).build();
+    let mut mcp_base = hub.apply(&mut agent);
+
+    // So wenden die Frontends `--tools` an: Agent, Basis und Hub.
+    let keep = ["mcp__notiz__read_note".to_string()];
+    let behalten = move |n: &str| keep.iter().any(|k| k == n);
+    agent.tools.retain(&behalten);
+    mcp_base.retain(&behalten);
+    hub.retain_tools(behalten);
+
+    hub.set_enabled("notiz", true).unwrap();
+    hub.rewire(&mut agent, &mcp_base);
+
+    assert!(
+        !agent.tools.has("mcp__notiz__write_note"),
+        "nicht ausgewähltes MCP-Tool nach rewire wieder da: {:?}",
+        agent.tools.names()
+    );
+    assert!(agent.tools.has("mcp__notiz__read_note"));
+}
