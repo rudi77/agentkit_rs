@@ -832,26 +832,6 @@ fn work_item_completed_und_failed_sind_auch_aus_awaiting_verification_erlaubt() 
 }
 
 #[test]
-fn expired_leases_schliesst_ein_wartendes_item_strukturell_aus() {
-    let mut state = WorkState::default();
-    project_and_run(&mut state);
-    state
-        .apply(&WorkEvent::WorkItemCreated {
-            item: item("W-1", 1, 5, vec![]),
-        })
-        .unwrap();
-    submit_for_verification(&mut state, "W-1", "A-1");
-    // Lease existiert weiterhin (siehe event.rs), seine Ablauffrist liegt
-    // längst in der Vergangenheit — trotzdem darf `expired_leases` es nicht
-    // melden.
-    assert!(state.leases.contains_key("W-1"));
-    assert!(
-        state.expired_leases(u64::MAX).is_empty(),
-        "ein wartendes Item darf nie als 'abgelaufen' gelten"
-    );
-}
-
-#[test]
 fn verification_approved_und_rejected_haengen_am_versuch() {
     let mut state = WorkState::default();
     project_and_run(&mut state);

@@ -396,9 +396,8 @@ Anders als `WorkItemCompleted`/`WorkItemFailed`/`WorkItemReleased` entfernt
 `WorkItemSubmittedForVerification` das Lease NICHT: solange ein Item wartet, ist das Lease der Weg,
 den zugehörigen Versuch wiederzufinden (CLI `approve`/`reject`, der Recovery-Lückenschluss unten).
 Damit ein tagelang legitim wartendes `HumanApproval`-Gate nie durch einen Zeitablauf zerstört wird,
-schließen `state::expired_leases` und `recovery::recover_matching` Leases von
-`AwaitingVerification`-Items STRUKTURELL aus — unabhängig von `expires_at_ms` und unabhängig davon,
-ob `recover` oder das großzügigere `recover_all` läuft.
+schließt `recovery::recover_matching` Leases von `AwaitingVerification`-Items STRUKTURELL aus —
+unabhängig von `expires_at_ms`, auch beim großzügigen `recover_all`, das sonst jedes Lease freigibt.
 
 ### Absturz-Lücken, die Recovery schließt
 
@@ -427,8 +426,8 @@ statt sie zu verwerfen — gilt auch für die Verifikation:
    einmal versucht — oder ein vorheriger Versuch ist am Gateway gescheitert (journalt bei einem
    Fehlschlag bewusst nichts, siehe oben). `recover_pending_promotions` erkennt das rein am Item
    (`Completed`, Policy `!= None`, `claims_promoted == false`), unabhängig von jedem Lease, und
-   versucht die Promotion erneut. Bewusst eine EIGENE Funktion, nicht in `recover`/`recover_all`
-   verdrahtet: die beiden bräuchten sonst ein `GraphGateway`-Argument, das ihre bestehenden,
+   versucht die Promotion erneut. Bewusst eine EIGENE Funktion, nicht in `recover_all`
+   verdrahtet: es bräuchte sonst ein `GraphGateway`-Argument, das seine bestehenden,
    graph-unabhängigen Aufrufer nicht betrifft — `agentkit work run`/`resume` ruft sie direkt NACH
    `recover_all` auf, nur wenn ein Graph angebunden ist.
 

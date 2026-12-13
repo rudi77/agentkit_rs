@@ -39,17 +39,11 @@ pub struct RecoveryReport {
     pub interrupted_attempts: Vec<AttemptId>,
 }
 
-/// Räumt jedes Lease auf, dessen Ablaufzeit erreicht oder überschritten ist
-/// (`state::expired_leases`-Kriterium). Sicher, mehrfach aufzurufen: sobald
-/// ein Lease freigegeben ist, verschwindet es aus dem Zustand und taucht bei
-/// einem erneuten Aufruf nicht mehr auf — ein leerer Report ist dann das
-/// korrekte, idempotente Ergebnis.
-pub fn recover(store: &WorkStore, now_ms: u64) -> Result<RecoveryReport, WorkError> {
-    recover_matching(store, now_ms, |lease| lease.expires_at_ms <= now_ms)
-}
-
-/// Wie [`recover`], gibt aber JEDES vorhandene Lease frei — unabhängig davon,
-/// ob es schon abgelaufen ist.
+/// Gibt JEDES vorhandene Lease frei — unabhängig davon, ob es schon
+/// abgelaufen ist. Sicher, mehrfach aufzurufen: sobald ein Lease freigegeben
+/// ist, verschwindet es aus dem Zustand und taucht bei einem erneuten Aufruf
+/// nicht mehr auf — ein leerer Report ist dann das korrekte, idempotente
+/// Ergebnis.
 ///
 /// Das ist nur beim Start eines Laufs richtig, und nur, weil alle Worker in
 /// EINEM Prozess leben (`work.lock` verbietet einen zweiten). Ein Lease, das
@@ -83,8 +77,8 @@ pub fn recover_all(store: &WorkStore, now_ms: u64) -> Result<RecoveryReport, Wor
 ///    dieser Rundgang bekommt so bei jedem Resume automatisch einen neuen
 ///    Versuch.
 ///
-/// Bewusst eine EIGENE Funktion statt in `recover`/`recover_all` verdrahtet:
-/// die beiden bräuchten sonst ein `GraphGateway`-Argument, das ihre 25+
+/// Bewusst eine EIGENE Funktion statt in `recover_all` verdrahtet: es
+/// bräuchte sonst ein `GraphGateway`-Argument, das seine 25+
 /// bestehenden Aufrufer (Lease-Recovery, komplett graph-unabhängig) nicht
 /// beträfe. Der Aufrufer (CLI `work run`/`resume`) ruft diese Funktion direkt
 /// NACH `recover_all` auf, nur wenn ein Graph angebunden ist.
@@ -341,8 +335,8 @@ pub(crate) fn finish_failed_attempt(
     Ok(!exhausted)
 }
 
-/// Gemeinsamer Kern von [`recover`] und [`recover_all`]: welche Leases
-/// betroffen sind, entscheidet allein das `include`-Prädikat.
+/// Kern von [`recover_all`]: welche Leases betroffen sind, entscheidet allein
+/// das `include`-Prädikat.
 ///
 /// Reihenfolge ist deterministisch: `leases` liegt in einer `BTreeMap`
 /// (Schlüssel = Item-ID), Iteration folgt also immer derselben Ordnung.
@@ -359,10 +353,9 @@ fn recover_matching(
         // Phase 5a: ein Item in `AwaitingVerification` behält sein Lease
         // bewusst (siehe event.rs), damit sich der wartende Versuch
         // wiederfinden lässt — genau DESHALB darf kein Zeitablauf es
-        // anfassen. Gilt für `recover` UND `recover_all` gleichermaßen: bei
-        // `recover_all` wäre das `include`-Prädikat allein (`|_| true`) sonst
-        // gerade das, was ein tagelang legitim wartendes Human-Gate zerstören
-        // würde.
+        // anfassen. Bei `recover_all` wäre das `include`-Prädikat allein
+        // (`|_| true`) sonst gerade das, was ein tagelang legitim wartendes
+        // Human-Gate zerstören würde.
         .filter(|lease| !snapshot.is_awaiting_verification(&lease.work_item_id))
         .cloned()
         .collect();
@@ -518,8 +511,7 @@ fn recover_matching(
     // Prüfung wäre es (und alles, was von ihm abhängt) für immer
     // "endgültig blockiert" (`state::blocked_by`), obwohl `max_attempts`
     // noch nicht ausgeschöpft ist — genau der Absturz, den diese Runtime
-    // überleben soll. Gilt für `recover` UND `recover_all` gleichermaßen:
-    // das ist kein Lease-Ablauf-Fall, sondern ein halb geschriebener
+    // überleben soll. Das ist kein Lease-Ablauf-Fall, sondern ein halb geschriebener
     // Fehlschlag, unabhängig davon, wie lange er schon zurückliegt.
     let snapshot = store.snapshot();
     let stuck: Vec<WorkItemId> = snapshot
@@ -646,9 +638,8 @@ fn recover_matching(
 }
 
 /// Gibt es ein Prüf-Item zu `item_id`, das noch ein Urteil abgeben kann?
-/// Das heißt: es läuft gerade (bei [`recover`] mit noch gültigem Lease
-/// möglich), oder der Scheduler würde es einplanen (`state::ready_items` —
-/// dieselbe Prüfung statt einer Kopie). Ein `Pending`-Prüf-Item mit
+/// Das heißt: es läuft gerade (`Running`), oder der Scheduler würde es
+/// einplanen (`state::ready_items` — dieselbe Prüfung statt einer Kopie). Ein `Pending`-Prüf-Item mit
 /// erschöpften Versuchen (`max_attempts` aus einem Budget von 0) läuft nie
 /// mehr und zählt deshalb NICHT als offen.
 fn has_open_review_item(snapshot: &crate::state::WorkState, item_id: &str) -> bool {
