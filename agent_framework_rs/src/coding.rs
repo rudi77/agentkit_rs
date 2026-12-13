@@ -1085,8 +1085,13 @@ impl CodingTools {
         // Die Quelle relativ zum Workspace — das Modell nennt dieselbe Datei
         // mal absolut, mal relativ, und beides muss als dieselbe Quelle gelten.
         // Außerhalb (eine `--allow-read`-Wurzel) bleibt es beim Pfad, wie er kam.
-        let quelle_name = if quelle.starts_with(&self.inner.workspace) {
-            rel_str(&quelle, &self.inner.workspace)
+        // Verglichen wird der KANONISCHE Pfad: der Workspace ist kanonisiert,
+        // ein absolut genannter Pfad nicht — über einen Symlink auf den
+        // Workspace oder einen Windows-Kurznamen (`RUNNER~1`) gälte dieselbe
+        // Datei sonst als außerhalb und ihr Bundle als fremd.
+        let quelle_real = kanonisch(&quelle).unwrap_or_else(|| quelle.clone());
+        let quelle_name = if quelle_real.starts_with(&self.inner.workspace) {
+            rel_str(&quelle_real, &self.inner.workspace)
         } else {
             normalize_source(path)
         };
