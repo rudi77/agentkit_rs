@@ -1,6 +1,6 @@
 //! Gemeinsame Options-Prüfung der Kommandozeilen dieses Crates.
 //!
-//! Zwei Parser teilen sich das: der Hauptparser in `bin/agentkit/main.rs` (nur die
+//! Zwei Parser teilen sich das: der Hauptparser in `bin/agentkit/args.rs` (nur die
 //! Meldung samt Vorschlag) und das `viz`-Verb (zusätzlich die ganze Prüfung,
 //! weil es seine Optionen nur nachschlägt statt sie in einer Schleife zu
 //! verbrauchen). Ohne die Prüfung liefe ein Tippfehler wie

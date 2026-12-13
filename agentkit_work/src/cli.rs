@@ -3,7 +3,7 @@
 //! Analog zu `agentkit::cli` fürs Haupt-CLI: die Logik liegt komplett hier,
 //! damit `agentkit_app` (Schritt 7) nur noch Argumente durchreicht und ein
 //! dünnes Wiring-Crate bleibt. Argument-Parsing ist handgeschrieben, im
-//! selben Stil wie `Args::parse` in `agentkit_app/src/bin/agentkit/main.rs`:
+//! selben Stil wie `Args::parse` in `agentkit_app/src/bin/agentkit/args.rs`:
 //! `--flag=wert` wird in zwei Tokens aufgespalten, danach ein einfacher
 //! Werte-/Schalter-/Positionsargument-Scan je Unterkommando.
 //!
