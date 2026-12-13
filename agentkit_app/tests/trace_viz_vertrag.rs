@@ -63,13 +63,10 @@ const ALLE_VARIANTEN: &[&str] = &[
 /// (`TraceWriter::write_event` überspringt `text_delta`: ein Ereignis je Token).
 const NICHT_GESCHRIEBEN: &[&str] = &["text_delta"];
 
-/// BEKANNTE LÜCKE: der Betrachter hat keinen Spiegel für `EventData::Planning`
-/// (Modus PLAN), die Zeile kommt als `TraceData::Unbekannt` an. Der Test hält
-/// das fest, statt es zu verstecken; ist die Lücke im Betrachter geschlossen,
-/// schlägt `bekannte_luecken_sind_noch_offen` an und der Eintrag gehört hier
-/// gestrichen, die Prüfung in `jede_variante_kommt_beim_betrachter_an` auf
-/// Feldwerte erweitert.
-const BEKANNTE_LUECKEN: &[&str] = &["planning"];
+/// Varianten, die der Betrachter (noch) nicht spiegelt und die deshalb als
+/// `TraceData::Unbekannt` ankommen. Leer: eine neue Kern-Variante ohne Spiegel
+/// gehört hier mit Begründung eingetragen, statt still zu verschwinden.
+const BEKANNTE_LUECKEN: &[&str] = &[];
 
 /// Ein Ereignis je Variante plus die Zusatz-Datensätze (`Structured` mit den
 /// `kind`s, die der Kern an anderer Stelle definiert und der Betrachter als
@@ -317,6 +314,14 @@ fn jede_variante_kommt_beim_betrachter_an() {
                 assert_eq!(p.len(), q.len(), "{ctx}: Schrittzahl");
                 assert_eq!((&p[0].step, &p[0].status), (&q[0].step, &q[0].status));
             }
+            (EventData::Planning(p), TraceData::Planning(q)) => {
+                assert_eq!(q.approach, p.approach, "{ctx}: approach");
+                assert_eq!(q.steps.len(), p.steps.len(), "{ctx}: Schrittzahl");
+                assert_eq!(
+                    (&q.steps[0].id, &q.steps[0].step),
+                    (&p.steps[0].id, &p.steps[0].step)
+                );
+            }
             (EventData::Final(t), TraceData::Final(u)) => assert_eq!(t, u),
             (EventData::Cancelled { where_ }, TraceData::Cancelled { where_: w }) => {
                 assert_eq!(w, where_)
@@ -362,25 +367,6 @@ fn nur_bekannte_luecken_fallen_auf_unbekannt() {
             BEKANNTE_LUECKEN.contains(name),
             "Variante {name}: Unbekannt-Status weicht von BEKANNTE_LUECKEN ab \
              (Format im Kern und Spiegel im Betrachter laufen auseinander)"
-        );
-    }
-}
-
-#[test]
-fn bekannte_luecken_sind_noch_offen() {
-    // Eigener Test mit klarem Namen: wird er rot, ist die Lücke geschlossen und
-    // die Liste veraltet — kein Fehler im Produktcode.
-    let (geschrieben, gelesen) = rundlauf();
-    for luecke in BEKANNTE_LUECKEN {
-        let gel = geschrieben
-            .iter()
-            .zip(&gelesen)
-            .find(|((n, _), _)| n == luecke)
-            .map(|(_, g)| g)
-            .expect("Lücke kommt in den Fällen vor");
-        assert!(
-            matches!(gel.data, TraceData::Unbekannt(_)),
-            "Lücke {luecke} ist geschlossen: aus BEKANNTE_LUECKEN streichen"
         );
     }
 }

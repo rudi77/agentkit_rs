@@ -38,7 +38,10 @@ pub mod swarm;
 pub mod trace;
 
 pub use api::{ApiCtx, ApiError};
-pub use model::{agent_label, AgentKind, PlanStep, TraceData, TraceEvent, TraceLine};
+pub use model::{
+    agent_label, AgentKind, PlanStep, PlanningOutput, PlanningStep, TraceData, TraceEvent,
+    TraceLine,
+};
 pub use project::{AgentView, ContextView, TimelineEntry, TraceState, CONTEXT_SNAPSHOT_KIND};
 pub use server::{default_trace_dir, default_work_root, open_browser, VizConfig, VizServer};
 pub use swarm::{DeadLetterView, ProposalView, SwarmMessageView, SwarmView};
