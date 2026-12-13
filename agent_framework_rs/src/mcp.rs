@@ -4,7 +4,7 @@
 //! Pythons Variante braucht eine asyncio-Schleife im Hintergrund-Thread; in Rust
 //! genügt eine **synchrone** stdio-Session: der stdio-Transport ist
 //! zeilengetrenntes JSON-RPC, das sich direkt über `std::process` lesen/schreiben
-//! lässt. Eine `Mutex`-geschützte Session macht `call_tool` thread-safe (parallele
+//! lässt. Eine `Mutex`-geschützte Session macht Tool-Aufrufe thread-safe (parallele
 //! Tool-Calls), ohne async-Runtime.
 
 use crate::agent::Agent;
@@ -94,8 +94,7 @@ fn timeout_from_env(var: &str, default: Duration) -> Duration {
 }
 
 /// Das Call-Timeout für `tools/call`, jedes Mal frisch aus der Umgebung gelesen
-/// (`AGENTKIT_MCP_CALL_TIMEOUT`) — EINE Stelle statt einer Kopie in `call_tool`
-/// und in der `register`-Closure.
+/// (`AGENTKIT_MCP_CALL_TIMEOUT`) — EINE Stelle statt einer Kopie je Aufrufer.
 fn call_timeout() -> Duration {
     timeout_from_env("AGENTKIT_MCP_CALL_TIMEOUT", CALL_TIMEOUT)
 }
@@ -380,15 +379,6 @@ impl MCPClient {
 
     pub fn schemas(&self) -> Vec<Value> {
         mcp_tools_to_schemas(&self.tools)
-    }
-
-    pub fn call_tool(&self, name: &str, args: Value) -> Result<String, String> {
-        let result = self.inner.rpc(
-            "tools/call",
-            json!({"name": name, "arguments": args}),
-            call_timeout(),
-        )?;
-        Ok(mcp_text(&result))
     }
 
     /// Klinkt die Server-Tools in eine ToolRegistry ein (namespaced), aber nur jene,

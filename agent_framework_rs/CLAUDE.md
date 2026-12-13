@@ -32,7 +32,6 @@ cargo clippy --all-targets
 cargo fmt
 
 cargo run --example react_fake --no-default-features
-cargo run --example parallel_subagents --no-default-features
 cargo run --bin bench --release --no-default-features  # framework-overhead microbenchmarks
 # the `agentkit` and `tui` binaries live in ../agentkit_app (see below):
 cargo run --manifest-path ../agentkit_app/Cargo.toml --bin tui --features tui
