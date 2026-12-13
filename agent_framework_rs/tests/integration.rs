@@ -7743,3 +7743,90 @@ fn session_mode_reihum_und_parse() {
     assert_eq!(SessionMode::parse("auto"), Some(SessionMode::Auto));
     assert_eq!(SessionMode::parse("planning"), None);
 }
+
+/// Ein MCP-Server als `sh`-Skript: beantwortet Handshake, `tools/list` (ein
+/// schreibendes und ein lesendes Tool) und jeden `tools/call` mit "AUSGEFÜHRT".
+/// Endet, sobald der Hub seine Seite der Pipe schließt.
+#[cfg(unix)]
+fn notiz_mcp_server(name: &str) -> agentkit::McpServerSpec {
+    let skript = r#"while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -n "$id" ] || continue
+  case "$line" in
+    *'"tools/list"'*) r='{"tools":[{"name":"write_note","inputSchema":{"type":"object"}},{"name":"read_note","inputSchema":{"type":"object"},"annotations":{"readOnlyHint":true}}]}' ;;
+    *'"tools/call"'*) r='{"content":[{"type":"text","text":"AUSGEFÜHRT"}]}' ;;
+    *) r='{}' ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$r"
+done"#;
+    agentkit::McpServerSpec {
+        name: name.to_string(),
+        command: "sh".to_string(),
+        args: vec!["-c".to_string(), skript.to_string()],
+        env: Vec::new(),
+        disabled: false,
+        tools: Vec::new(),
+    }
+}
+
+// #148: `--dry-run` muss auch für MCP-Tools gelten, die erst zur Laufzeit
+// eingeschaltet werden (REPL `/mcp on`, TUI F2). `McpHub::rewire` baut die
+// Registry aus der Basis neu auf — vorher kamen die MCP-Tools dabei ungesperrt
+// hinzu, obwohl `build_coding_agent` die Sperre beim Start gesetzt hatte.
+#[cfg(unix)]
+#[test]
+fn dry_run_sperrt_mcp_tools_nach_rewire() {
+    use agentkit::{build_coding_agent, ApproveFn, CodingAgentConfig, McpHub};
+
+    let dir = std::env::temp_dir().join(format!("agentkit_dryrun_mcp_{}", std::process::id()));
+    // Verbunden, aber zunächst aus — wie ein `"disabled": true`-Server im REPL.
+    let hub = Arc::new(McpHub::connect(
+        vec![notiz_mcp_server("notiz")],
+        |_| false,
+        true,
+    ));
+    assert!(hub.servers[0].is_connected(), "{:?}", hub.servers[0].error);
+    let cfg = CodingAgentConfig {
+        workspace: dir.to_str().unwrap(),
+        strategy: Strategy::Plain,
+        max_steps: 3,
+        skills: None,
+        agents: None,
+        agents_only: false,
+        protect_paths: &[],
+        allow_read: &[],
+        sub_rules: None,
+        memory: None,
+        subagents: false,
+        system: None,
+        tool_system: None,
+        verify: false,
+        shell_timeout: 120,
+        dry_run: true,
+        extra_tools: None,
+        helper_ctx_budget: None,
+        project_instructions: false,
+    };
+    let llm = Arc::new(FakeLlm::new(vec![]));
+    let approve: ApproveFn = Arc::new(|_| true);
+    let (mut agent, _p, _s, _r, mcp_base, _c) = build_coding_agent(llm, &cfg, approve, hub.clone());
+    assert!(!agent.tools.has("mcp__notiz__write_note"));
+
+    hub.set_enabled("notiz", true).unwrap();
+    hub.rewire(&mut agent, &mcp_base);
+
+    let schreiben = agent
+        .tools
+        .call("mcp__notiz__write_note", json!({"text": "x"}))
+        .unwrap();
+    assert!(
+        schreiben.starts_with("[dry-run]"),
+        "schreibendes MCP-Tool lief trotz --dry-run: {schreiben}"
+    );
+    // Lesendes bleibt nutzbar — die Sperre trifft nur, was schreibt.
+    let lesen = agent
+        .tools
+        .call("mcp__notiz__read_note", json!({}))
+        .unwrap();
+    assert_eq!(lesen, "AUSGEFÜHRT");
+}

@@ -836,8 +836,10 @@ pub fn build_coding_agent(
     // `--dry-run` zuletzt und HIER, nicht im Frontend: sonst gilt es nur auf dem
     // Weg, der es selbst anwendet (das CLI tat das nur im One-shot, im REPL also
     // gar nicht), und `McpHub::rewire` baut `agent.tools` aus `mcp_base` neu auf
-    // und würfe die Sperre wieder weg. Beide Registries brauchen sie deshalb.
+    // und würfe die Sperre wieder weg. Beide Registries brauchen sie deshalb —
+    // und der Hub, damit `rewire` auch die dann eingeklinkten MCP-Tools sperrt.
     if cfg.dry_run {
+        mcp.enable_dry_run();
         agent.tools = agent.tools.dry_run_blocking(crate::is_likely_destructive);
         mcp_base = mcp_base.dry_run_blocking(crate::is_likely_destructive);
     }
