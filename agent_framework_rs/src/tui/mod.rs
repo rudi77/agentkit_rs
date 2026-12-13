@@ -333,20 +333,24 @@ fn load_session(agent: &mut Agent, pfad: &str) -> (String, Color) {
     )
 }
 
-/// Baut den Agenten: voller Coding-Agent (echter LLM) oder schlanker Demo-Agent.
-fn build_agent(
-    cfg: &TuiConfig,
-    approval_mode: Arc<AtomicBool>,
-    req_tx: Sender<ApprovalReq>,
-    hub: Arc<McpHub>,
-) -> (
+/// Rückgabe von [`build_agent`] — eigener Alias, weil das Tupel sonst clippys
+/// `type_complexity`-Lint auslöst.
+type BuiltAgent = (
     Agent,
     String,
     ToolRegistry,
     Vec<(String, Color)>,
     Option<crate::CodingTools>,
     Arc<crate::SwitchLlm>,
-) {
+);
+
+/// Baut den Agenten: voller Coding-Agent (echter LLM) oder schlanker Demo-Agent.
+fn build_agent(
+    cfg: &TuiConfig,
+    approval_mode: Arc<AtomicBool>,
+    req_tx: Sender<ApprovalReq>,
+    hub: Arc<McpHub>,
+) -> BuiltAgent {
     let mut notes: Vec<(String, Color)> = Vec::new();
     let benannt =
         !cfg.force_demo && matches!(cfg.provider.as_str(), "azure" | "openai" | "anthropic");
