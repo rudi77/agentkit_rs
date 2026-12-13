@@ -4158,7 +4158,7 @@ mod ctxman_integration {
             );
             if let EventData::Structured { kind, payload } = &ev.data {
                 gemeldet |= kind == agentkit::CTX_EVENTS
-                    && payload["events"][0]["type"] == "render_over_budget";
+                    && payload["events"][0]["event_type"] == "render_over_budget";
             }
         }
         assert!(gemeldet, "der Ausweichschritt steht im Ereignisstrom");
