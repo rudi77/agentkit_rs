@@ -241,7 +241,7 @@ pub fn run(cfg: TuiConfig) -> std::io::Result<()> {
             let (mut agent, model_label, mut mcp_base, mut notes, coding, model) =
                 build_agent(&cfg, approval_mode, req_tx, hub.clone());
             if let Some(auswahl) = &cfg.tools {
-                notes.extend(restrict_tools(&mut agent, &mut mcp_base, auswahl));
+                notes.extend(restrict_tools(&mut agent, &mut mcp_base, &hub, auswahl));
             }
             if let Some(pfad) = &cfg.session {
                 notes.push(load_session(&mut agent, pfad));
@@ -462,12 +462,14 @@ fn build_agent(
     (agent, label, mcp_base, notes, Some(coding), model)
 }
 
-/// `--tools`: wie im CLI nur die genannten Werkzeuge, im Agenten UND in der
-/// Basis, aus der das MCP-Panel neu verdrahtet. Liefert eine Notiz für
-/// unbekannte Namen.
+/// `--tools`: wie im CLI nur die genannten Werkzeuge — im Agenten, in der
+/// Basis und im Hub, weil das MCP-Panel aus der MCP-freien Basis plus den
+/// aktiven Servern neu verdrahtet; ohne den Filter im Hub kämen die MCP-Tools
+/// beim ersten Umschalten alle zurück. Liefert eine Notiz für unbekannte Namen.
 fn restrict_tools(
     agent: &mut Agent,
     mcp_base: &mut ToolRegistry,
+    hub: &McpHub,
     auswahl: &str,
 ) -> Option<(String, Color)> {
     let keep = if auswahl.trim().eq_ignore_ascii_case("none") {
@@ -481,15 +483,17 @@ fn restrict_tools(
         .filter(|n| !vorhanden.contains(n))
         .map(String::as_str)
         .collect();
-    let behalten = |n: &str| keep.iter().any(|k| k == n);
-    agent.tools.retain(behalten);
-    mcp_base.retain(behalten);
-    (!unbekannt.is_empty()).then(|| {
+    let notiz = (!unbekannt.is_empty()).then(|| {
         (
             format!("--tools: unbekannt und ignoriert: {}", unbekannt.join(", ")),
             Color::Yellow,
         )
-    })
+    });
+    let behalten = move |n: &str| keep.iter().any(|k| k == n);
+    agent.tools.retain(&behalten);
+    mcp_base.retain(&behalten);
+    hub.retain_tools(behalten);
+    notiz
 }
 
 /// Die Konfiguration des Coding-Agenten aus der des TUI. Eigene Funktion,
@@ -3022,7 +3026,12 @@ mod tests {
         let (mut agent, mut mcp_base) = tui_coding_agent(&cfg);
         assert!(agent.tools.has("write_file") && agent.tools.has("run_shell"));
 
-        let notiz = restrict_tools(&mut agent, &mut mcp_base, "read_only,gibtsnicht");
+        let notiz = restrict_tools(
+            &mut agent,
+            &mut mcp_base,
+            &McpHub::empty(),
+            "read_only,gibtsnicht",
+        );
         // `read_only` ist kein Werkzeugname, sondern die Kurzform — wie im CLI
         // gilt das nur allein; in einer Liste ist es unbekannt.
         assert!(notiz.is_some());
@@ -3031,14 +3040,60 @@ mod tests {
         }
 
         let (mut agent, mut mcp_base) = tui_coding_agent(&cfg);
-        restrict_tools(&mut agent, &mut mcp_base, "read_only");
+        restrict_tools(&mut agent, &mut mcp_base, &McpHub::empty(), "read_only");
         for reg in [&agent.tools, &mcp_base] {
             assert!(reg.has("read_file") && !reg.has("write_file") && !reg.has("run_shell"));
         }
 
         let (mut agent, mut mcp_base) = tui_coding_agent(&cfg);
-        assert!(restrict_tools(&mut agent, &mut mcp_base, "none").is_none());
+        assert!(restrict_tools(&mut agent, &mut mcp_base, &McpHub::empty(), "none").is_none());
         assert!(agent.tools.names().is_empty() && mcp_base.names().is_empty());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #148: `--tools` gilt auch nach dem Umschalten im MCP-Panel (F2). Ein
+    /// MCP-Server als `sh`-Skript, der zwei Tools anbietet, zunächst aus.
+    #[cfg(unix)]
+    #[test]
+    fn tui_tools_auswahl_gilt_nach_mcp_umschalten() {
+        let skript = r#"while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -n "$id" ] || continue
+  case "$line" in
+    *'"tools/list"'*) r='{"tools":[{"name":"a","inputSchema":{"type":"object"}},{"name":"b","inputSchema":{"type":"object"}}]}' ;;
+    *) r='{}' ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$r"
+done"#;
+        let spec = crate::McpServerSpec {
+            name: "srv".to_string(),
+            command: "sh".to_string(),
+            args: vec!["-c".to_string(), skript.to_string()],
+            env: Vec::new(),
+            disabled: false,
+            tools: Vec::new(),
+        };
+        let hub = Arc::new(McpHub::connect(vec![spec], |_| false, true));
+        assert!(hub.servers[0].is_connected(), "{:?}", hub.servers[0].error);
+        let dir = tui_test_workspace("tools_mcp");
+        let cfg = TuiConfig {
+            workspace: dir.to_str().unwrap().to_string(),
+            subagents: false,
+            project_instructions: false,
+            ..TuiConfig::default()
+        };
+        let llm = Arc::new(crate::testing::FakeLlm::new(vec![]));
+        let approve: ApproveFn = Arc::new(|_| true);
+        let (mut agent, _, _, _, mut mcp_base, _) =
+            build_coding_agent(llm, &coding_config(&cfg), approve, hub.clone());
+
+        restrict_tools(&mut agent, &mut mcp_base, &hub, "read_file,mcp__srv__a");
+        hub.set_enabled("srv", true).unwrap();
+        hub.rewire(&mut agent, &mcp_base);
+
+        let mut namen = agent.tools.names();
+        namen.sort();
+        assert_eq!(namen, ["mcp__srv__a", "read_file"]);
         std::fs::remove_dir_all(&dir).ok();
     }
 

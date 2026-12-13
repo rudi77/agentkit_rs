@@ -3270,9 +3270,11 @@ fn restrict_tools(built: &mut Built, auswahl: &str) {
                 .join(", ")
         );
     }
-    let behalten = |n: &str| keep.iter().any(|k| k == n);
-    built.agent.tools.retain(behalten);
-    built.mcp_base.retain(behalten);
+    let behalten = move |n: &str| keep.iter().any(|k| k == n);
+    built.agent.tools.retain(&behalten);
+    built.mcp_base.retain(&behalten);
+    // Die Basis hat keine MCP-Tools — `/mcp on|off` brächte sonst alle zurück.
+    built.hub.retain_tools(behalten);
 }
 
 static TOOLS_GEWARNT: AtomicBool = AtomicBool::new(false);
@@ -8537,5 +8539,52 @@ mod tests {
             pruefe(&["--port=0", "--open"]).unwrap(),
             v(&["--port", "0", "--open"])
         );
+    }
+
+    /// #148: `--tools` gilt auch nach `/mcp on|off`. Ein MCP-Server als
+    /// `sh`-Skript, der zwei Tools anbietet, zunächst aus.
+    #[cfg(unix)]
+    #[test]
+    fn tools_auswahl_gilt_nach_mcp_umschalten() {
+        let skript = r#"while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -n "$id" ] || continue
+  case "$line" in
+    *'"tools/list"'*) r='{"tools":[{"name":"a","inputSchema":{"type":"object"}},{"name":"b","inputSchema":{"type":"object"}}]}' ;;
+    *) r='{}' ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$r"
+done"#;
+        let spec = agentkit::McpServerSpec {
+            name: "srv".to_string(),
+            command: "sh".to_string(),
+            args: vec!["-c".to_string(), skript.to_string()],
+            env: Vec::new(),
+            disabled: false,
+            tools: Vec::new(),
+        };
+        let hub = Arc::new(McpHub::connect(vec![spec], |_| false, true));
+        assert!(hub.servers[0].is_connected(), "{:?}", hub.servers[0].error);
+        let llm: Arc<dyn Llm> = Arc::new(agentkit::testing::FakeLlm::new(vec![]));
+        let mut agent = Agent::builder(llm.clone()).build();
+        let mcp_base = hub.apply(&mut agent);
+        let mut built = Built {
+            agent,
+            plan: Plan::new(),
+            skills: None,
+            roles: Vec::new(),
+            hub: hub.clone(),
+            mcp_base,
+            model_label: "test".to_string(),
+            model: Arc::new(agentkit::SwitchLlm::new(llm, "test")),
+            perms: Arc::new(Mutex::new(Permissions::default())),
+            coding: None,
+        };
+
+        restrict_tools(&mut built, "mcp__srv__a");
+        hub.set_enabled("srv", true).unwrap();
+        hub.rewire(&mut built.agent, &built.mcp_base);
+
+        assert_eq!(built.agent.tools.names(), ["mcp__srv__a"]);
     }
 }
