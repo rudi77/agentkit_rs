@@ -1238,6 +1238,139 @@ fn agent_run_on_bus_emits_done() {
     assert!(seen.iter().all(|e| e.task_id == 7));
 }
 
+// ------------------------------------- Ereignisfolge eines Laufs (Charakterisierung)
+//
+// Die folgenden Tests schreiben die GANZE Ereignisfolge eines Laufs fest — Typ
+// und tragende Daten in Reihenfolge. Frontends, Trace und Betrachter lesen genau
+// diesen Strom; ein Umbau des Loops muss ihn unverändert lassen.
+
+/// Kurzform eines Ereignisses für den Vergleich ganzer Folgen. Kontext-Datensätze
+/// tragen nur Schritt und Zähler, ctxman-Ereignisse nur ihre Typen — ihr übriger
+/// Inhalt hat eigene Tests.
+fn kurzform(ev: &AgentEvent) -> String {
+    let id = &ev.call_id;
+    match &ev.data {
+        EventData::Step { step } => format!("step {step}"),
+        EventData::TextDelta(t) => format!("text_delta {t}"),
+        EventData::ToolCall { name, args } => format!("tool_call [{id}] {name} {args}"),
+        EventData::ToolResult { name, result } => format!("tool_result [{id}] {name} {result}"),
+        EventData::Error { name, error } => {
+            format!("error [{id}] {} {error}", name.as_deref().unwrap_or("-"))
+        }
+        EventData::Final(t) => format!("final {t}"),
+        EventData::Cancelled { where_ } => format!("cancelled {where_}"),
+        EventData::Structured { kind, payload } if kind == agentkit::CONTEXT_SNAPSHOT => format!(
+            "context_snapshot step={} von={} gesamt={}",
+            payload
+                .get("step")
+                .map_or("ende".to_string(), Value::to_string),
+            payload["messages_from"],
+            payload["messages_total"]
+        ),
+        EventData::Structured { kind, payload } if kind == agentkit::CTX_EVENTS => {
+            let typen: Vec<&str> = payload["events"]
+                .as_array()
+                .into_iter()
+                .flatten()
+                .filter_map(|e| e["event_type"].as_str())
+                .collect();
+            format!("ctx_events step={} {}", payload["step"], typen.join(","))
+        }
+        EventData::Done => "done".to_string(),
+        andere => format!("{} {andere:?}", ev.etype),
+    }
+}
+
+/// Alle bisher publizierten Ereignisse in Kurzform. Prüft nebenbei den Umschlag:
+/// jedes Ereignis des Laufs trägt `task_id` und `source` des Aufrufs.
+fn kurzfolge(
+    rx: &std::sync::mpsc::Receiver<AgentEvent>,
+    task_id: i64,
+    source: &str,
+) -> Vec<String> {
+    rx.try_iter()
+        .map(|ev| {
+            assert_eq!(ev.task_id, task_id, "{ev:?}");
+            assert_eq!(ev.source, source, "{ev:?}");
+            kurzform(&ev)
+        })
+        .collect()
+}
+
+#[test]
+fn ereignisfolge_eines_laufs_mit_tool_zug() {
+    let mut agent = agent_with_tool();
+    let bus = EventBus::new();
+    let rx = bus.subscribe();
+    let antwort = agent.run_on_bus("Was ist 2+3?", &bus, 7, None, "lead");
+
+    assert_eq!(antwort, "Das Ergebnis ist 5.");
+    assert_eq!(
+        kurzfolge(&rx, 7, "lead"),
+        [
+            "step 1",
+            "context_snapshot step=1 von=0 gesamt=1",
+            r#"tool_call [c1] add {"a":2,"b":3}"#,
+            "tool_result [c1] add 5",
+            "step 2",
+            "context_snapshot step=2 von=1 gesamt=3",
+            "text_delta Das Ergebnis ",
+            "text_delta ist 5.",
+            "final Das Ergebnis ist 5.",
+            "context_snapshot step=ende von=3 gesamt=4",
+            "done",
+        ]
+    );
+}
+
+/// Zwei Aufrufe in EINEM Zug, nebenläufig ausgeführt: erst alle `tool_call`,
+/// dann alle `tool_result` — beide in der Reihenfolge, in der das Modell sie
+/// vergab, nicht in der, in der die Threads fertig werden.
+#[test]
+fn ereignisfolge_mit_zwei_parallelen_aufrufen() {
+    let mut reg = ToolRegistry::new();
+    reg.add(
+        "doppelt",
+        "Verdoppelt x.",
+        json!({"type":"object","properties":{"x":{"type":"integer"}}}),
+        |args: Value| Ok((args["x"].as_i64().unwrap_or(0) * 2).to_string()),
+    );
+    let llm = Arc::new(FakeLlm::new(vec![
+        vec![
+            Chunk::tool(0, "p0", "doppelt", r#"{"x":1}"#),
+            Chunk::tool(1, "p1", "doppelt", r#"{"x":2}"#),
+        ],
+        vec![Chunk::text("2 und 4")],
+    ]));
+    let mut agent = Agent::builder(llm)
+        .tools(reg)
+        .strategy(Strategy::Plain)
+        .parallel_tools(true)
+        .build();
+    let bus = EventBus::new();
+    let rx = bus.subscribe();
+    let antwort = agent.run_on_bus("verdopple", &bus, -1, None, "");
+
+    assert_eq!(antwort, "2 und 4");
+    assert_eq!(
+        kurzfolge(&rx, -1, ""),
+        [
+            "step 1",
+            "context_snapshot step=1 von=0 gesamt=1",
+            r#"tool_call [p0] doppelt {"x":1}"#,
+            r#"tool_call [p1] doppelt {"x":2}"#,
+            "tool_result [p0] doppelt 2",
+            "tool_result [p1] doppelt 4",
+            "step 2",
+            "context_snapshot step=2 von=1 gesamt=4",
+            "text_delta 2 und 4",
+            "final 2 und 4",
+            "context_snapshot step=ende von=4 gesamt=5",
+            "done",
+        ]
+    );
+}
+
 /// Der Verbrauch, den der Provider am Stream-Ende meldet, wird je Modell-Call
 /// genau einmal als `token_usage`-Event weitergereicht — und landet so im
 /// Trace in der Form `{"token_usage": {...}}`, die agentkit-viz liest.
@@ -4247,6 +4380,296 @@ mod ctxman_integration {
         assert!(!gesehen.contains("Irrweg"), "{gesehen}");
         assert_eq!(agent.rewind_to_turn(9), agentkit::RewindOutcome::NoSuchTurn);
     }
+
+    fn add_registry() -> ToolRegistry {
+        let mut reg = ToolRegistry::new();
+        reg.add(
+            "add",
+            "Addiert zwei Zahlen.",
+            json!({"type":"object","properties":{"a":{"type":"integer"},"b":{"type":"integer"}}}),
+            |args: Value| {
+                Ok((args["a"].as_i64().unwrap_or(0) + args["b"].as_i64().unwrap_or(0)).to_string())
+            },
+        );
+        reg
+    }
+
+    /// Dieselbe Folge wie `ereignisfolge_eines_laufs_mit_tool_zug`, mit
+    /// verwaltetem Kontext: je Schritt kommen die ctxman-Ereignisse VOR dem
+    /// Kontext-Datensatz dazu.
+    #[test]
+    fn ereignisfolge_mit_verwaltetem_kontext() {
+        let llm = Arc::new(FakeLlm::new(vec![
+            vec![Chunk::tool(0, "c1", "add", r#"{"a":2,"b":3}"#)],
+            vec![Chunk::text("Das Ergebnis "), Chunk::text("ist 5.")],
+        ]));
+        let ctx = ManagedContext::ephemeral(50_000, llm.clone()).unwrap();
+        let mut agent = Agent::builder(llm)
+            .tools(add_registry())
+            .strategy(Strategy::Plain)
+            .managed_context(ctx)
+            .build();
+        let bus = EventBus::new();
+        let rx = bus.subscribe();
+        let antwort = agent.run_on_bus("Was ist 2+3?", &bus, 7, None, "lead");
+
+        assert_eq!(antwort, "Das Ergebnis ist 5.");
+        assert_eq!(
+            kurzfolge(&rx, 7, "lead"),
+            [
+                "step 1",
+                "ctx_events step=1 segment_appended,render_served",
+                "context_snapshot step=1 von=0 gesamt=1",
+                r#"tool_call [c1] add {"a":2,"b":3}"#,
+                "tool_result [c1] add 5",
+                "step 2",
+                "ctx_events step=2 segment_appended,segment_appended,render_served",
+                "context_snapshot step=2 von=1 gesamt=3",
+                "text_delta Das Ergebnis ",
+                "text_delta ist 5.",
+                "final Das Ergebnis ist 5.",
+                "context_snapshot step=ende von=3 gesamt=4",
+                "done",
+            ]
+        );
+    }
+
+    /// Rolle je Nachricht plus die `tool_call_id`s, die sie trägt: `>id` für
+    /// einen Aufruf einer Assistant-Nachricht, `<id` für die Antwort darauf.
+    fn gerippe(messages: &[Value]) -> Vec<String> {
+        messages
+            .iter()
+            .map(|m| {
+                let mut s = m["role"].as_str().unwrap_or("?").to_string();
+                if let Some(id) = m["tool_call_id"].as_str() {
+                    s.push_str(&format!(" <{id}"));
+                }
+                for tc in m["tool_calls"].as_array().into_iter().flatten() {
+                    s.push_str(&format!(" >{}", tc["id"].as_str().unwrap_or("")));
+                }
+                s
+            })
+            .collect()
+    }
+
+    /// Was das Modell über ctxman sieht und was der Spiegel `memory` hält, hat
+    /// dieselbe Gestalt. Gibt das gemeinsame Gerippe zurück.
+    fn assert_gleichlauf(agent: &Agent) -> Vec<String> {
+        let verwaltet = agent
+            .context
+            .as_ref()
+            .expect("Agent ohne verwalteten Kontext")
+            .messages()
+            .expect("Render muss gelingen");
+        let spiegel = gerippe(&agent.memory.messages);
+        assert_eq!(
+            gerippe(&verwaltet),
+            spiegel,
+            "ctxman und memory laufen auseinander:\nctxman: {verwaltet:#?}\nmemory: {:#?}",
+            agent.memory.messages
+        );
+        spiegel
+    }
+
+    #[test]
+    fn gleichlauf_nach_tool_zug() {
+        let llm = Arc::new(FakeLlm::new(vec![
+            vec![Chunk::tool(0, "c1", "add", r#"{"a":2,"b":3}"#)],
+            vec![Chunk::text("5")],
+        ]));
+        let ctx = ManagedContext::ephemeral(50_000, llm.clone()).unwrap();
+        let mut agent = Agent::builder(llm)
+            .tools(add_registry())
+            .system("Testsystem")
+            .strategy(Strategy::Plain)
+            .managed_context(ctx)
+            .build();
+        assert_eq!(agent.run("rechne"), "5");
+        assert_eq!(
+            assert_gleichlauf(&agent),
+            ["system", "user", "assistant >c1", "tool <c1", "assistant"]
+        );
+    }
+
+    /// Der Prüfpflicht-Einwurf landet als User-Nachricht in BEIDEN Verläufen.
+    #[test]
+    fn gleichlauf_nach_pruefpflicht_einwurf() {
+        let llm = Arc::new(FakeLlm::new(vec![
+            vec![Chunk::tool(0, "c1", "write_file", r#"{"path":"a.txt"}"#)],
+            vec![Chunk::text("Fertig.")],
+            vec![Chunk::tool(0, "c2", "run_shell", r#"{"command":"pytest"}"#)],
+            vec![Chunk::text("Fertig nach Check.")],
+        ]));
+        let ctx = ManagedContext::ephemeral(50_000, llm.clone()).unwrap();
+        let mut agent = Agent::builder(llm)
+            .tools(verify_registry())
+            .system("Testsystem")
+            .strategy(Strategy::Plain)
+            .verify_before_final(true)
+            .managed_context(ctx)
+            .build();
+        assert_eq!(agent.run("ändere a.txt"), "Fertig nach Check.");
+        assert_eq!(
+            assert_gleichlauf(&agent),
+            [
+                "system",
+                "user",
+                "assistant >c1",
+                "tool <c1",
+                "assistant",
+                "user",
+                "assistant >c2",
+                "tool <c2",
+                "assistant"
+            ]
+        );
+        let verwaltet = agent.context.as_ref().unwrap().messages().unwrap();
+        assert_eq!(verwaltet[5]["content"], agentkit::agent::VERIFY_NUDGE);
+        assert_eq!(verify_einwuerfe(&agent), 1);
+    }
+
+    /// Nach einem Abbruch mitten im Stream trägt auch der verwaltete Kontext
+    /// das Platzhalter-Ergebnis — vom Loop selbst, nicht erst von der Heilung
+    /// beim Rendern.
+    #[test]
+    fn gleichlauf_nach_abbruch_mit_offenen_aufrufen() {
+        let cancel = new_cancel();
+        let llm = Arc::new(AbbruchImStreamLlm {
+            cancel: cancel.clone(),
+            inner: FakeLlm::new(vec![vec![]]),
+        });
+        let ctx = ManagedContext::ephemeral(50_000, llm.clone()).unwrap();
+        let mut agent = Agent::builder(llm)
+            .tools(add_registry())
+            .system("Testsystem")
+            .strategy(Strategy::Plain)
+            .managed_context(ctx)
+            .build();
+        assert_eq!(
+            agent.run_cb("erste", Some(&cancel), |_| {}),
+            "(abgebrochen)"
+        );
+        // Vor dem ersten Render, der heilen würde.
+        let segmente = agent.context.as_ref().unwrap().segment_details();
+        assert!(
+            segmente["segments"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|s| s["kind"] == "tool_result" && s["tool_call_id"] == "c1"),
+            "{segmente:#}"
+        );
+        assert_eq!(
+            assert_gleichlauf(&agent),
+            ["system", "user", "assistant >c1", "tool <c1"]
+        );
+        let verwaltet = agent.context.as_ref().unwrap().messages().unwrap();
+        assert_eq!(
+            verwaltet[3]["content"],
+            "(abgebrochen — kein Ergebnis geliefert)"
+        );
+    }
+
+    /// Abbruch beim Warten auf einen Hintergrund-Sub-Agenten: genauer
+    /// Ereignistext, Rückgabe und Folge. Ergänzt `warten_auf_hintergrund_ist_abbrechbar`
+    /// um einen Auslöser ohne Zeitannahme: Der Stop-Knopf fällt erst, wenn die
+    /// Antwort „Ich warte." im verwalteten Kontext steht. Der Loop trägt sie dort
+    /// erst NACH seiner Abbruchprüfung hinter dem Stream ein und hängt danach im
+    /// Warten — der Sub-Agent antwortet nie von selbst.
+    #[test]
+    fn abbruch_beim_warten_auf_hintergrund_text_und_folge() {
+        let (_nie, gate) = std::sync::mpsc::channel();
+        let sub = gated_sub_llm("zu spät", gate);
+        let orch_llm = Arc::new(FakeLlm::new(vec![
+            vec![Chunk::tool(0, "t1", "task", BG_TASK)],
+            vec![Chunk::text("Ich warte.")],
+        ]));
+        let dir =
+            std::env::temp_dir().join(format!("agentkit_bg_ctx_warten_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let run = agentkit::RunHandle::new();
+        let mut reg = ToolRegistry::new();
+        agentkit::add_task_tool(
+            &mut reg,
+            agentkit::TaskToolConfig {
+                run: run.clone(),
+                llm: sub,
+                coding: CodingTools::new(dir.to_str().unwrap(), false),
+                roles: agentkit::builtin_roles(),
+                mcp: Arc::new(agentkit::McpHub::empty()),
+                dry_run: false,
+                helper_ctx_budget: None,
+                shared_preamble: None,
+            },
+        );
+        let ctx = ManagedContext::ephemeral(50_000, orch_llm.clone()).unwrap();
+        let beobachter = ctx.clone();
+        let mut agent = Agent::builder(orch_llm)
+            .tools(reg)
+            .strategy(Strategy::Plain)
+            .max_steps(10)
+            .run_handle(run)
+            .managed_context(ctx)
+            .build();
+
+        let cancel = new_cancel();
+        let stopp = cancel.clone();
+        let wache = std::thread::spawn(move || {
+            let start = std::time::Instant::now();
+            let angekommen = || {
+                beobachter.segment_details()["segments"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .any(|s| s["kind"] == "assistant_msg" && s["preview"] == "Ich warte.")
+            };
+            while !angekommen() {
+                assert!(
+                    start.elapsed() < std::time::Duration::from_secs(20),
+                    "die Antwort kam nie im verwalteten Kontext an"
+                );
+                std::thread::yield_now();
+            }
+            stopp.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        let bus = EventBus::new();
+        let rx = bus.subscribe();
+        let antwort = agent.run_on_bus("los", &bus, -1, Some(&cancel), "");
+        wache.join().unwrap();
+
+        assert_eq!(antwort, "(abgebrochen)");
+        // Nur die Ereignisse des Orchestrators: wie weit der (blockierte)
+        // Sub-Agent kam, ist Thread-Timing.
+        let folge: Vec<String> = rx
+            .try_iter()
+            .filter(|e| e.source.is_empty())
+            .map(|e| kurzform(&e))
+            // Vom Ergebnis des `task`-Tools nur der erste Satz: der Rest ist
+            // Text des Tools, nicht des Loops.
+            .map(|s| match s.find(". ") {
+                Some(i) if s.starts_with("tool_result") => s[..=i].to_string(),
+                _ => s,
+            })
+            .collect();
+        assert_eq!(
+            folge,
+            [
+                "step 1",
+                "ctx_events step=1 segment_appended,render_served",
+                "context_snapshot step=1 von=0 gesamt=1",
+                r#"tool_call [t1] task {"prompt":"erkunde","run_in_background":true,"subagent_type":"explorer"}"#,
+                "tool_result [t1] task Sub-Agent bg-1 (explorer) läuft im Hintergrund.",
+                "step 2",
+                "ctx_events step=2 segment_appended,segment_appended,render_served",
+                "context_snapshot step=2 von=1 gesamt=3",
+                "text_delta Ich warte.",
+                "cancelled beim Warten auf Hintergrund-Sub-Agenten",
+                "context_snapshot step=ende von=3 gesamt=4",
+                "done",
+            ]
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
 
 /// Ein panickendes Tool darf einen Bus-Konsumenten nicht ewig blockieren.
@@ -7077,6 +7500,104 @@ fn einwurf_wiederholt_sich_ohne_jeden_lauf() {
     );
 }
 
+/// `edit_file` setzt die Prüfpflicht genauso wie `write_file`.
+#[test]
+fn edit_file_setzt_die_pruefpflicht() {
+    let mut reg = verify_registry();
+    reg.add(
+        "edit_file",
+        "Ändert eine Datei.",
+        json!({"type":"object","properties":{"path":{"type":"string"}}}),
+        |_| Ok("geändert".to_string()),
+    );
+    let turns = vec![
+        vec![Chunk::tool(0, "c1", "edit_file", r#"{"path":"a.txt"}"#)],
+        vec![Chunk::text("Fertig.")],
+        vec![Chunk::tool(0, "c2", "run_shell", r#"{"command":"pytest"}"#)],
+        vec![Chunk::text("Fertig nach Check.")],
+    ];
+    let mut agent = Agent::builder(Arc::new(FakeLlm::new(turns)))
+        .tools(reg)
+        .strategy(Strategy::Plain)
+        .verify_before_final(true)
+        .build();
+    assert_eq!(agent.run("ändere a.txt"), "Fertig nach Check.");
+    assert_eq!(verify_einwuerfe(&agent), 1);
+}
+
+/// Ein Schreibaufruf mit kaputten Argumenten wird nicht ausgeführt und zählt
+/// deshalb nicht als Änderung: keine Prüfpflicht, dafür der Einwurf für einen
+/// Abschluss ganz ohne Änderung.
+#[test]
+fn nicht_ausgefuehrter_schreibaufruf_zaehlt_nicht() {
+    let turns = vec![
+        vec![Chunk::tool(0, "c1", "write_file", r#"{"path": "#)],
+        vec![Chunk::text("Fertig.")],
+        vec![Chunk::text("Nichts geändert.")],
+    ];
+    let mut agent = Agent::builder(Arc::new(FakeLlm::new(turns)))
+        .tools(verify_registry())
+        .strategy(Strategy::Plain)
+        .verify_before_final(true)
+        .build();
+    assert_eq!(agent.run("ändere a.txt"), "Nichts geändert.");
+    assert_eq!(verify_einwuerfe(&agent), 0);
+    let keine_aenderung = agent
+        .memory
+        .messages
+        .iter()
+        .filter(|m| m["content"] == agentkit::agent::KEINE_AENDERUNG_NUDGE)
+        .count();
+    assert_eq!(keine_aenderung, 1);
+}
+
+/// Ein stummer Lauf (Exit 0 ohne jede Ausgabe) gilt nicht als grün: der
+/// Einwurf wiederholt sich bis zur Obergrenze — anders als nach einem grünen
+/// Lauf mit Ausgabe (`einwurf_wiederholt_sich_nicht_nach_gruenem_lauf`).
+#[test]
+fn stummer_lauf_bremst_die_wiederholung_nicht() {
+    let mut reg = ToolRegistry::new();
+    reg.add(
+        "write_file",
+        "Schreibt eine Datei.",
+        json!({"type":"object","properties":{"path":{"type":"string"}}}),
+        |_| Ok("geschrieben".to_string()),
+    );
+    reg.add(
+        "run_shell",
+        "Führt einen Befehl aus.",
+        json!({"type":"object","properties":{"command":{"type":"string"}}}),
+        |_| {
+            Ok(format!(
+                "exit=0\n--- STDOUT ---\n\n--- STDERR ---\n{}",
+                agentkit::coding::STUMM_HINWEIS
+            ))
+        },
+    );
+    let mut turns = vec![
+        vec![Chunk::tool(0, "c1", "write_file", r#"{"path":"a.txt"}"#)],
+        vec![Chunk::tool(
+            0,
+            "c2",
+            "run_shell",
+            r#"{"command":"python3 mein_check.py"}"#,
+        )],
+    ];
+    for _ in 0..=agentkit::agent::MAX_VERIFY_NUDGES {
+        turns.push(vec![Chunk::text("Fertig.")]);
+    }
+    let mut agent = Agent::builder(Arc::new(FakeLlm::new(turns)))
+        .tools(reg)
+        .strategy(Strategy::Plain)
+        .verify_before_final(true)
+        .build();
+    assert_eq!(agent.run("ändere a.txt"), "Fertig.");
+    assert_eq!(
+        verify_einwuerfe(&agent),
+        agentkit::agent::MAX_VERIFY_NUDGES as usize
+    );
+}
+
 /// Die Gegenprobe: Eine Rolle MIT Schreibzugriff kann den geprüften Stand
 /// verändert haben — nach ihr verlangt der Abschluss einen neuen Check.
 #[test]
@@ -7280,6 +7801,246 @@ fn abbruch_im_stream_hinterlaesst_keine_offenen_tool_aufrufe() {
     assert_eq!(agent.run_cb("zweite", Some(&cancel), |_| {}), "weiter");
     let seen = llm.inner.seen_messages.lock().unwrap();
     assert_tool_calls_gepaart(seen.last().unwrap());
+}
+
+/// Abbruch an der Schrittgrenze: Das Tool aus Schritt 1 drückt selbst den
+/// Stop-Knopf, der Loop hält vor Schritt 2 an. Ereignistext und Rückgabe sind
+/// Vertrag (agentkit-swarm und -work werten den Sentinel aus).
+#[test]
+fn abbruch_vor_schritt_n_ereignisfolge() {
+    let cancel = new_cancel();
+    let stopp = cancel.clone();
+    let mut reg = ToolRegistry::new();
+    reg.add("stopp", "Hält an.", json!({"type": "object"}), move |_| {
+        stopp.store(true, std::sync::atomic::Ordering::SeqCst);
+        Ok("angehalten".to_string())
+    });
+    let llm = Arc::new(FakeLlm::new(vec![
+        vec![Chunk::tool(0, "s1", "stopp", "{}")],
+        vec![Chunk::text("darf nicht kommen")],
+    ]));
+    let mut agent = Agent::builder(llm.clone())
+        .tools(reg)
+        .strategy(Strategy::Plain)
+        .build();
+    let bus = EventBus::new();
+    let rx = bus.subscribe();
+
+    assert_eq!(
+        agent.run_on_bus("los", &bus, -1, Some(&cancel), ""),
+        "(abgebrochen)"
+    );
+    assert_eq!(
+        kurzfolge(&rx, -1, ""),
+        [
+            "step 1",
+            "context_snapshot step=1 von=0 gesamt=1",
+            "tool_call [s1] stopp {}",
+            "tool_result [s1] stopp angehalten",
+            "cancelled vor Schritt 2",
+            "context_snapshot step=ende von=1 gesamt=3",
+            "done",
+        ]
+    );
+    assert_eq!(llm.calls(), 1);
+}
+
+/// Abbruch mitten im Stream: der Text bleibt, der halbe Aufruf fällt weg, der
+/// vollständige bekommt ein Platzhalter-Ergebnis — die Nachrichtenfolge exakt.
+/// `tool_call`-Ereignisse gibt es keine: kein Aufruf wurde ausgeführt.
+#[test]
+fn abbruch_mitten_im_stream_ereignisfolge_und_verlauf() {
+    let cancel = new_cancel();
+    let llm = Arc::new(AbbruchImStreamLlm {
+        cancel: cancel.clone(),
+        inner: FakeLlm::new(vec![vec![]]),
+    });
+    let mut reg = ToolRegistry::new();
+    reg.add("add", "Addiert.", json!({"type": "object"}), |_| {
+        Ok("darf nicht laufen".to_string())
+    });
+    let mut agent = Agent::builder(llm)
+        .tools(reg)
+        .strategy(Strategy::Plain)
+        .build();
+    let bus = EventBus::new();
+    let rx = bus.subscribe();
+
+    assert_eq!(
+        agent.run_on_bus("erste", &bus, -1, Some(&cancel), ""),
+        "(abgebrochen)"
+    );
+    assert_eq!(
+        kurzfolge(&rx, -1, ""),
+        [
+            "step 1",
+            "context_snapshot step=1 von=0 gesamt=1",
+            "text_delta Ich lege los.",
+            "cancelled mitten im Stream",
+            "context_snapshot step=ende von=1 gesamt=3",
+            "done",
+        ]
+    );
+    assert_eq!(
+        Value::Array(agent.memory.messages.clone()),
+        json!([
+            {"role": "user", "content": "erste"},
+            {"role": "assistant", "content": "Ich lege los.", "tool_calls": [
+                {"id": "c1", "type": "function",
+                 "function": {"name": "add", "arguments": "{\"a\":2,\"b\":3}"}}
+            ]},
+            {"role": "tool", "tool_call_id": "c1",
+             "content": "(abgebrochen — kein Ergebnis geliefert)"},
+        ])
+    );
+}
+
+/// Ein LLM, dessen Verbindungsaufbau scheitert und das dabei selbst den
+/// Stop-Knopf drückt — so liegt der Abbruch sicher VOR dem Backoff.
+struct FehlerMitStoppLlm {
+    cancel: agentkit::Cancel,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl agentkit::Llm for FehlerMitStoppLlm {
+    fn complete(&self, _m: &[Value], _t: Option<&[Value]>) -> Result<agentkit::Message, String> {
+        unreachable!("keine Kompaktierung in diesem Test")
+    }
+
+    fn stream(
+        &self,
+        _m: &[Value],
+        _t: Option<&[Value]>,
+    ) -> Result<agentkit::llm::ChunkStream, String> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        self.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        Err("HTTP 503: überlastet".to_string())
+    }
+}
+
+/// Ist-Verhalten: Ein Abbruch während des Backoffs nach einem gescheiterten
+/// Verbindungsaufbau endet als Fehler — `"(keine Antwort)"` mit ERROR und OHNE
+/// `cancelled`. Kein weiterer Versuch.
+#[test]
+fn abbruch_im_backoff_des_verbindungsaufbaus_endet_als_fehler() {
+    let cancel = new_cancel();
+    let llm = Arc::new(FehlerMitStoppLlm {
+        cancel: cancel.clone(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    // Ein langer Backoff: würde der Abbruch ignoriert, hinge der Test spürbar.
+    let mut agent = Agent::builder(llm.clone())
+        .strategy(Strategy::Plain)
+        .retry_backoff_ms(5_000)
+        .build();
+    let bus = EventBus::new();
+    let rx = bus.subscribe();
+
+    assert_eq!(
+        agent.run_on_bus("los", &bus, -1, Some(&cancel), ""),
+        "(keine Antwort)"
+    );
+    assert_eq!(
+        kurzfolge(&rx, -1, ""),
+        [
+            "step 1",
+            "context_snapshot step=1 von=0 gesamt=1",
+            "error [] - HTTP 503: überlastet",
+            "context_snapshot step=ende von=1 gesamt=1",
+            "done",
+        ]
+    );
+    assert_eq!(llm.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+/// Ein Stream, der nach einem Textstück abreißt und beim Verwerfen den
+/// Stop-Knopf drückt — der Abbruch fällt damit genau in den Backoff vor dem
+/// Wiederholen des Abrisses.
+struct AbrissMitStopp {
+    cancel: agentkit::Cancel,
+    chunks: std::vec::IntoIter<Result<Chunk, String>>,
+}
+
+impl Iterator for AbrissMitStopp {
+    type Item = Result<Chunk, String>;
+    fn next(&mut self) -> Option<Self::Item> {
+        self.chunks.next()
+    }
+}
+
+impl Drop for AbrissMitStopp {
+    fn drop(&mut self) {
+        self.cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    }
+}
+
+struct AbrissMitStoppLlm {
+    cancel: agentkit::Cancel,
+    calls: std::sync::atomic::AtomicUsize,
+}
+
+impl agentkit::Llm for AbrissMitStoppLlm {
+    fn complete(&self, _m: &[Value], _t: Option<&[Value]>) -> Result<agentkit::Message, String> {
+        unreachable!("keine Kompaktierung in diesem Test")
+    }
+
+    fn stream(
+        &self,
+        _m: &[Value],
+        _t: Option<&[Value]>,
+    ) -> Result<agentkit::llm::ChunkStream, String> {
+        self.calls.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        Ok(Box::new(AbrissMitStopp {
+            cancel: self.cancel.clone(),
+            chunks: vec![
+                Ok(Chunk::text("halb")),
+                Err("Stream-Lesefehler: connection reset".to_string()),
+            ]
+            .into_iter(),
+        }))
+    }
+}
+
+/// Ist-Verhalten: Ein Abbruch während des Backoffs nach einem Abriss MITTEN im
+/// Stream endet ebenfalls als Fehler — `"(keine Antwort)"`, ERROR, kein
+/// `cancelled`; der schon gestreamte Text bleibt im Verlauf.
+#[test]
+fn abbruch_im_backoff_nach_stream_abriss_endet_als_fehler() {
+    let cancel = new_cancel();
+    let llm = Arc::new(AbrissMitStoppLlm {
+        cancel: cancel.clone(),
+        calls: std::sync::atomic::AtomicUsize::new(0),
+    });
+    let mut agent = Agent::builder(llm.clone())
+        .strategy(Strategy::Plain)
+        .retry_backoff_ms(5_000)
+        .build();
+    let bus = EventBus::new();
+    let rx = bus.subscribe();
+
+    assert_eq!(
+        agent.run_on_bus("los", &bus, -1, Some(&cancel), ""),
+        "(keine Antwort)"
+    );
+    assert_eq!(
+        kurzfolge(&rx, -1, ""),
+        [
+            "step 1",
+            "context_snapshot step=1 von=0 gesamt=1",
+            "text_delta halb",
+            "error [] - Stream-Lesefehler: connection reset",
+            "context_snapshot step=ende von=1 gesamt=2",
+            "done",
+        ]
+    );
+    assert_eq!(llm.calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    assert_eq!(
+        Value::Array(agent.memory.messages.clone()),
+        json!([
+            {"role": "user", "content": "los"},
+            {"role": "assistant", "content": "halb"},
+        ])
+    );
 }
 
 /// Eine Sitzungsdatei, die ein früherer Abbruch kaputt gespeichert hat, wird
