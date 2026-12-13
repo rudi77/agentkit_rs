@@ -37,7 +37,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -47,6 +47,7 @@ use crate::agent::{new_cancel, Agent, Cancel};
 use crate::app::SessionMode;
 use crate::coding::ApproveFn;
 use crate::events::{AgentEvent, EventBus, EventData, DONE};
+use crate::jsonrpc::{self, Peer, RpcError};
 use crate::memory::truncate;
 use crate::strategy::{
     is_plan, planned_task, revise_plan_task, run_with_strategy, PlanningParams, RunStrategy,
@@ -71,51 +72,47 @@ const TOOL_HEARTBEAT: Duration = Duration::from_secs(30);
 /// Freigabe-Callback, der beim Editor nachfragt.
 pub type AgentFactory = Arc<dyn Fn(&str, ApproveFn) -> Result<Agent, String> + Send + Sync>;
 
-/// Die Leitung zum Editor: schreiben (unter einem Lock, weil Auftrags-Threads
-/// und Hauptschleife gleichzeitig senden) und auf Antworten eigener Anfragen
-/// warten.
+/// Die Leitung zum Editor: schreiben (Auftrags-Threads und Hauptschleife
+/// senden gleichzeitig) und auf Antworten eigener Anfragen warten.
 struct Wire {
-    out: Mutex<Box<dyn Write + Send>>,
-    next_id: AtomicU64,
-    pending: Mutex<HashMap<u64, Sender<Value>>>,
+    peer: Peer,
 }
 
 impl Wire {
+    fn new(out: impl Write + Send + 'static) -> Self {
+        Wire {
+            peer: Peer::new(out),
+        }
+    }
+
     fn send(&self, msg: &Value) {
-        let mut out = self.out.lock().unwrap();
         // Ein geschlossener stdout heißt: der Editor ist weg. Dann gibt es
         // niemanden mehr, dem ein Fehler zu melden wäre.
-        let _ = writeln!(out, "{msg}").and_then(|()| out.flush());
+        let _ = self.peer.send(msg);
     }
 
     fn respond(&self, id: &Value, result: Value) {
-        self.send(&json!({"jsonrpc": "2.0", "id": id, "result": result}));
+        self.send(&jsonrpc::result_msg(id, result));
     }
 
     fn error(&self, id: &Value, code: i64, message: &str) {
-        self.send(
-            &json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}}),
-        );
+        self.send(&jsonrpc::error_msg(id, code, message));
     }
 
     fn notify(&self, method: &str, params: Value) {
-        self.send(&json!({"jsonrpc": "2.0", "method": method, "params": params}));
+        self.send(&jsonrpc::notification(method, params));
     }
 
     /// Eine eigene Anfrage an den Editor — blockiert, bis die Antwort kommt.
     /// `Err`, wenn die Verbindung vorher endet.
     fn request(&self, method: &str, params: Value) -> Result<Value, String> {
-        let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        let (tx, rx) = channel();
-        self.pending.lock().unwrap().insert(id, tx);
-        self.send(&json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params}));
-        let antwort = rx
-            .recv()
-            .map_err(|_| "Verbindung geschlossen".to_string())?;
-        match antwort.get("error") {
-            Some(e) => Err(e.to_string()),
-            None => Ok(antwort["result"].clone()),
-        }
+        self.peer
+            .request(method, params, None)
+            .map_err(|e| match e {
+                RpcError::Remote(e) => e.to_string(),
+                // Ohne Frist gibt es kein `Timeout`.
+                RpcError::Closed | RpcError::Timeout => "Verbindung geschlossen".to_string(),
+            })
     }
 }
 
@@ -188,12 +185,12 @@ fn serve_mit(
     version: &str,
     abbrechen_bei_trennung: bool,
 ) {
-    let wire = Arc::new(Wire {
-        out: Mutex::new(Box::new(output)),
-        next_id: AtomicU64::new(1),
-        pending: Mutex::new(HashMap::new()),
-    });
-    let inbox = spawn_reader(input, wire.clone());
+    let wire = Arc::new(Wire::new(output));
+    // Antworten auf eigene Rückfragen stellt der Lese-Thread direkt zu; alles
+    // andere kommt hier an. Am Ende der Verbindung werden wartende Rückfragen
+    // gelöst, sonst hinge ein Auftrag für immer an einer Freigabe.
+    let (tx, inbox) = channel();
+    jsonrpc::spawn_reader(input, &wire.peer, Some(tx));
     // `--mode plan` (bzw. `-s planning`) heißt: jede Sitzung startet im Modus
     // PLAN; umgesetzt wird dann mit der Standard-Strategie.
     let (start_mode, strategy) = if matches!(strategy, RunStrategy::Planning(_)) {
@@ -318,35 +315,6 @@ fn serve_mit(
     }
 }
 
-/// Liest Zeilen vom Editor. Antworten auf eigene Anfragen gehen direkt an den
-/// Wartenden; alles andere in die zurückgegebene Warteschlange. Am Ende der
-/// Verbindung werden wartende Rückfragen gelöst (Sender fallen weg → `Err`),
-/// sonst hinge ein Auftrag für immer an einer Freigabe.
-fn spawn_reader(input: impl BufRead + Send + 'static, wire: Arc<Wire>) -> Receiver<Value> {
-    let (tx, rx) = channel();
-    std::thread::spawn(move || {
-        for line in input.lines() {
-            let Ok(line) = line else { break };
-            let Ok(msg) = serde_json::from_str::<Value>(&line) else {
-                continue;
-            };
-            if msg.get("method").is_none() {
-                if let Some(id) = msg["id"].as_u64() {
-                    if let Some(waiter) = wire.pending.lock().unwrap().remove(&id) {
-                        let _ = waiter.send(msg);
-                    }
-                }
-                continue;
-            }
-            if tx.send(msg).is_err() {
-                break;
-            }
-        }
-        wire.pending.lock().unwrap().clear();
-    });
-    rx
-}
-
 /// Der Freigabe-Callback einer Sitzung: fragt den Editor. „Immer erlauben"
 /// gilt für das Programm (erstes Wort) in dieser Sitzung — wie `[i]mmer` in
 /// der CLI. Bei einer Kette (`cd x && cargo build`) merkt es sich die Programme
@@ -433,7 +401,7 @@ fn run_turn(
         json!({
             "sessionId": sid,
             "toolCall": {
-                "toolCallId": format!("plan-{}", wire.next_id.load(Ordering::SeqCst)),
+                "toolCallId": format!("plan-{}", wire.peer.next_id()),
                 "title": "Plan umsetzen?",
                 "kind": "switch_mode",
                 "status": "pending",
@@ -722,6 +690,7 @@ mod tests {
     use crate::testing::FakeLlm;
     use crate::ToolRegistry;
     use std::io::{BufReader, Read};
+    use std::sync::mpsc::Sender;
 
     /// Eingabe, die der Test zeilenweise nachschiebt — so kann er auf eine
     /// Rückfrage des Agenten antworten.
@@ -1100,11 +1069,7 @@ mod tests {
     #[test]
     fn heartbeat_nur_fuer_offene_tool_aufrufe() {
         let (aus_tx, aus_rx) = channel::<Value>();
-        let wire = Arc::new(Wire {
-            out: Mutex::new(Box::new(Mitschnitt(aus_tx, Arc::default()))),
-            next_id: AtomicU64::new(1),
-            pending: Mutex::new(HashMap::new()),
-        });
+        let wire = Arc::new(Wire::new(Mitschnitt(aus_tx, Arc::default())));
         let bus = EventBus::new();
         let events = bus.subscribe();
         let forward = {
@@ -1173,11 +1138,7 @@ mod tests {
     #[test]
     fn heartbeat_trotz_dauerndem_subagent_text() {
         let (aus_tx, aus_rx) = channel::<Value>();
-        let wire = Arc::new(Wire {
-            out: Mutex::new(Box::new(Mitschnitt(aus_tx, Arc::default()))),
-            next_id: AtomicU64::new(1),
-            pending: Mutex::new(HashMap::new()),
-        });
+        let wire = Arc::new(Wire::new(Mitschnitt(aus_tx, Arc::default())));
         let bus = EventBus::new();
         let events = bus.subscribe();
         let forward = {
@@ -1228,6 +1189,218 @@ mod tests {
         bus.publish(AgentEvent::new(DONE, EventData::Done));
         drop(bus);
         assert_eq!(forward.join().unwrap(), None);
+    }
+
+    /// Ausgabe, die der Test als rohe Zeilen mitliest (inkl. `\n`) — für den
+    /// exakten Vergleich der Bytes, die über den Draht gehen.
+    struct Rohschnitt(Sender<String>, Vec<u8>);
+    impl Write for Rohschnitt {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.1.extend_from_slice(buf);
+            while let Some(pos) = self.1.iter().position(|b| *b == b'\n') {
+                let zeile: Vec<u8> = self.1.drain(..=pos).collect();
+                let _ = self.0.send(String::from_utf8(zeile).unwrap());
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// Ein Agent, der `ls` per `shell` ausführen will (mit Freigabe-Rückfrage)
+    /// und danach „Fertig." sagt.
+    fn ls_agent() -> AgentFactory {
+        Arc::new(|_cwd: &str, approve: ApproveFn| {
+            let llm = Arc::new(FakeLlm::new(vec![
+                vec![Chunk::tool(0, "c1", "shell", r#"{"command":"ls"}"#)],
+                vec![Chunk::text("Fertig.")],
+            ]));
+            let mut reg = ToolRegistry::new();
+            reg.add(
+                "shell",
+                "Shell.",
+                json!({"type": "object"}),
+                move |a: Value| {
+                    let cmd = a["command"].as_str().unwrap_or("");
+                    Ok(if approve(cmd) { "a b c" } else { "ABGELEHNT" }.to_string())
+                },
+            );
+            Ok(Agent::new(llm, reg))
+        })
+    }
+
+    /// Startet [`serve`] über stdio-artige Kanäle: Eingabe zeilenweise
+    /// nachschiebbar, Ausgabe als rohe Zeilen.
+    fn roh_starten(
+        factory: AgentFactory,
+    ) -> (
+        Sender<Vec<u8>>,
+        Receiver<String>,
+        std::thread::JoinHandle<()>,
+    ) {
+        let (ein_tx, ein_rx) = channel::<Vec<u8>>();
+        let (aus_tx, aus_rx) = channel::<String>();
+        let input = BufReader::new(Kanal(ein_rx, Vec::new()));
+        let output = Rohschnitt(aus_tx, Vec::new());
+        let server = std::thread::spawn(move || {
+            serve(factory, RunStrategy::default(), input, output, "1.0")
+        });
+        (ein_tx, aus_rx, server)
+    }
+
+    /// Legt `sitzung-1` an und startet darin den Auftrag mit `id` 3.
+    fn sitzung_mit_auftrag(ein: &Sender<Vec<u8>>, aus: &Receiver<String>) {
+        ein.send(
+            b"{\"jsonrpc\":\"2.0\",\"id\":2,\"method\":\"session/new\",\"params\":{\"cwd\":\"/p\",\"mcpServers\":[]}}\n".to_vec(),
+        )
+        .unwrap();
+        let neu: Value =
+            serde_json::from_str(&aus.recv_timeout(Duration::from_secs(10)).unwrap()).unwrap();
+        assert_eq!(neu["result"]["sessionId"], "sitzung-1");
+        ein.send(
+            b"{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"session/prompt\",\"params\":{\"sessionId\":\"sitzung-1\",\"prompt\":[{\"type\":\"text\",\"text\":\"los\"}]}}\n".to_vec(),
+        )
+        .unwrap();
+    }
+
+    /// Liest rohe Zeilen, bis eine mit `praefix` beginnt; gibt sie und alle
+    /// Zeilen davor zurück.
+    fn roh_bis(aus: &Receiver<String>, praefix: &str) -> (String, Vec<String>) {
+        let mut davor = Vec::new();
+        loop {
+            let zeile = aus.recv_timeout(Duration::from_secs(10)).unwrap();
+            if zeile.starts_with(praefix) {
+                return (zeile, davor);
+            }
+            davor.push(zeile);
+        }
+    }
+
+    const FREIGABE_FRAGE: &str = concat!(
+        r#"{"id":1,"jsonrpc":"2.0","method":"session/request_permission","params":{"options":["#,
+        r#"{"kind":"allow_once","name":"Erlauben","optionId":"allow_once"},"#,
+        r#"{"kind":"allow_always","name":"Immer erlauben (ls)","optionId":"allow_always"},"#,
+        r#"{"kind":"reject_once","name":"Ablehnen","optionId":"reject_once"}],"#,
+        r#""sessionId":"sitzung-1","toolCall":{"kind":"execute","rawInput":{"command":"ls"},"#,
+        r#""status":"pending","title":"Shell: ls","toolCallId":"freigabe-1"}}}"#,
+        "\n"
+    );
+
+    /// Charakterisierung des Drahtformats: Result-Antwort, Fehlerantwort,
+    /// `session/update`-Benachrichtigung und die eigene Anfrage
+    /// `session/request_permission` — Schlüssel alphabetisch, kompakt, genau
+    /// ein `\n`. Die Antwort auf die Rückfrage wird über ihre `id` zugeordnet;
+    /// eine Antwort mit fremder `id` geht ins Leere.
+    #[test]
+    fn drahtformat_von_antwort_fehler_update_und_rueckfrage() {
+        let (ein, aus, server) = roh_starten(ls_agent());
+        let naechste = || aus.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        ein.send(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"initialize\",\"params\":{\"protocolVersion\":1}}\n".to_vec())
+            .unwrap();
+        assert_eq!(
+            naechste(),
+            concat!(
+                r#"{"id":1,"jsonrpc":"2.0","result":{"agentCapabilities":{"loadSession":false,"#,
+                r#""promptCapabilities":{"audio":false,"embeddedContext":true,"image":false}},"#,
+                r#""agentInfo":{"name":"agentkit","version":"1.0"},"authMethods":[],"protocolVersion":1}}"#,
+                "\n"
+            )
+        );
+        ein.send(b"{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"gibtsnicht\"}\n".to_vec())
+            .unwrap();
+        assert_eq!(
+            naechste(),
+            "{\"error\":{\"code\":-32601,\"message\":\"unbekannte Methode 'gibtsnicht'\"},\"id\":9,\"jsonrpc\":\"2.0\"}\n"
+        );
+
+        sitzung_mit_auftrag(&ein, &aus);
+        // Tool-Ankündigung (Weiterleiter-Thread) und Rückfrage (Agent-Thread)
+        // haben keine feste Reihenfolge.
+        let (frage, mut gesehen) = roh_bis(&aus, r#"{"id":1,"jsonrpc":"2.0","method":"#);
+        assert_eq!(frage, FREIGABE_FRAGE);
+        ein.send(b"{\"jsonrpc\":\"2.0\",\"id\":999,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"reject_once\"}}}\n".to_vec())
+            .unwrap();
+        ein.send(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"result\":{\"outcome\":{\"outcome\":\"selected\",\"optionId\":\"allow_once\"}}}\n".to_vec())
+            .unwrap();
+        let (antwort, danach) = roh_bis(&aus, r#"{"id":3,"#);
+        gesehen.extend(danach);
+        assert_eq!(
+            antwort,
+            "{\"id\":3,\"jsonrpc\":\"2.0\",\"result\":{\"stopReason\":\"end_turn\"}}\n"
+        );
+        let erwartet = [
+            concat!(
+                r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sitzung-1","update":"#,
+                r#"{"content":[{"content":{"text":"a b c","type":"text"},"type":"content"}],"#,
+                r#""sessionUpdate":"tool_call_update","status":"completed","toolCallId":"c1"}}}"#,
+                "\n"
+            ),
+            concat!(
+                r#"{"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"sitzung-1","update":"#,
+                r#"{"content":{"text":"Fertig.","type":"text"},"sessionUpdate":"agent_message_chunk"}}}"#,
+                "\n"
+            ),
+        ];
+        for zeile in erwartet {
+            assert!(
+                gesehen.iter().any(|g| g == zeile),
+                "fehlt: {zeile}\nin: {gesehen:#?}"
+            );
+        }
+        drop(ein);
+        server.join().unwrap();
+    }
+
+    /// Leere, nur aus Leerraum bestehende, kaputte und Nicht-Objekt-Zeilen
+    /// sowie Antworten ohne wartende Anfrage überspringt der Agent still — kein
+    /// Parse-Fehler wie beim MCP-Server, keine Antwort.
+    #[test]
+    fn ungueltige_und_leere_eingabezeilen_werden_uebersprungen() {
+        let (ein, aus, server) = roh_starten(ls_agent());
+        ein.send(
+            concat!(
+                "\n",
+                "   \n",
+                "{kaputt\n",
+                "[1,2]\n",
+                r#"{"jsonrpc":"2.0","id":42,"result":{}}"#,
+                "\n",
+                r#"{"jsonrpc":"2.0","id":1,"method":"authenticate","params":{}}"#,
+                "\n",
+            )
+            .as_bytes()
+            .to_vec(),
+        )
+        .unwrap();
+        drop(ein);
+        server.join().unwrap();
+        let zeilen: Vec<String> = aus.try_iter().collect();
+        assert_eq!(zeilen, ["{\"id\":1,\"jsonrpc\":\"2.0\",\"result\":{}}\n"]);
+    }
+
+    /// Reißt die Verbindung ab, während eine Freigabe-Rückfrage offen ist,
+    /// gilt die Freigabe als verweigert: das Tool läuft ohne Ausführung weiter,
+    /// und über stdio wird der Auftrag noch zu Ende geführt.
+    #[test]
+    fn verbindungsabbruch_bei_offener_rueckfrage_gilt_als_abgelehnt() {
+        let (ein, aus, server) = roh_starten(ls_agent());
+        sitzung_mit_auftrag(&ein, &aus);
+        let (frage, _) = roh_bis(&aus, r#"{"id":1,"jsonrpc":"2.0","method":"#);
+        assert_eq!(frage, FREIGABE_FRAGE);
+        drop(ein);
+        let (antwort, gesehen) = roh_bis(&aus, r#"{"id":3,"#);
+        assert_eq!(
+            antwort,
+            "{\"id\":3,\"jsonrpc\":\"2.0\",\"result\":{\"stopReason\":\"end_turn\"}}\n"
+        );
+        assert!(
+            gesehen.iter().any(|g| g.contains(r#""text":"ABGELEHNT""#)
+                && g.contains(r#""sessionUpdate":"tool_call_update""#)),
+            "{gesehen:#?}"
+        );
+        server.join().unwrap();
     }
 
     #[test]

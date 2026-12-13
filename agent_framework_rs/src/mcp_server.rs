@@ -20,6 +20,7 @@ use std::io::{BufRead, Write};
 
 use serde_json::{json, Value};
 
+use crate::jsonrpc::{self, error_msg, result_msg};
 use crate::tools::{ToolEffect, ToolRegistry};
 
 /// Protokollversion, wenn der Client keine nennt.
@@ -39,8 +40,7 @@ pub fn serve(
             continue;
         }
         if let Some(antwort) = handle_line(registry, &line, version) {
-            writeln!(output, "{antwort}")?;
-            output.flush()?;
+            jsonrpc::write_line(&mut output, &antwort)?;
         }
     }
     Ok(())
@@ -50,7 +50,13 @@ pub fn serve(
 fn handle_line(registry: &ToolRegistry, line: &str, version: &str) -> Option<Value> {
     let msg: Value = match serde_json::from_str(line) {
         Ok(v) => v,
-        Err(e) => return Some(error(&Value::Null, -32700, &format!("Parse-Fehler: {e}"))),
+        Err(e) => {
+            return Some(error_msg(
+                &Value::Null,
+                -32700,
+                &format!("Parse-Fehler: {e}"),
+            ))
+        }
     };
     // Ohne `id` ist es eine Benachrichtigung (`notifications/initialized`,
     // `notifications/cancelled`) — darauf wird nie geantwortet.
@@ -65,9 +71,15 @@ fn handle_line(registry: &ToolRegistry, line: &str, version: &str) -> Option<Val
         "ping" => json!({}),
         "tools/list" => json!({"tools": list_tools(registry)}),
         "tools/call" => call_tool(registry, params),
-        other => return Some(error(&id, -32601, &format!("unbekannte Methode '{other}'"))),
+        other => {
+            return Some(error_msg(
+                &id,
+                -32601,
+                &format!("unbekannte Methode '{other}'"),
+            ))
+        }
     };
-    Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+    Some(result_msg(&id, result))
 }
 
 /// Die Registry als MCP-Tool-Liste. Die deklarierte Wirkung wird zur
@@ -117,10 +129,6 @@ fn call_tool(registry: &ToolRegistry, params: &Value) -> Value {
         }
     };
     json!({"content": [{"type": "text", "text": text}], "isError": is_error})
-}
-
-fn error(id: &Value, code: i64, message: &str) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
 #[cfg(test)]
@@ -192,5 +200,70 @@ mod tests {
         serve(&registry(), "{kaputt\n".as_bytes(), &mut raw, "1").unwrap();
         let v: Value = serde_json::from_slice(&raw).unwrap();
         assert_eq!(v["error"]["code"], -32700);
+    }
+
+    /// Rohe Ausgabe von [`serve`] für rohe Eingabezeilen — die Bytes, die über
+    /// den Draht gehen, ohne Umweg über `Value`.
+    fn roh(input: &str) -> String {
+        let mut out = Vec::new();
+        serve(&registry(), input.as_bytes(), &mut out, "9.9.9").unwrap();
+        String::from_utf8(out).unwrap()
+    }
+
+    /// Charakterisierung des Drahtformats: Schlüssel alphabetisch (serde_json
+    /// ohne `preserve_order`), kompakt, je Antwort genau ein `\n`. Ein Umbau
+    /// der Nachrichten-Erzeugung darf an diesen Bytes nichts ändern.
+    #[test]
+    fn result_antworten_exakt_auf_dem_draht() {
+        let out = roh(concat!(
+            r#"{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":"b","method":"tools/call","params":{"name":"add","arguments":{"a":2,"b":3}}}"#,
+            "\n",
+        ));
+        assert_eq!(
+            out,
+            concat!(
+                r#"{"id":1,"jsonrpc":"2.0","result":{"capabilities":{"tools":{}},"protocolVersion":"2025-03-26","serverInfo":{"name":"agentkit","version":"9.9.9"}}}"#,
+                "\n",
+                r#"{"id":"b","jsonrpc":"2.0","result":{"content":[{"text":"5","type":"text"}],"isError":false}}"#,
+                "\n",
+            )
+        );
+    }
+
+    #[test]
+    fn unbekannte_methode_exakt_auf_dem_draht() {
+        assert_eq!(
+            roh("{\"jsonrpc\":\"2.0\",\"id\":3,\"method\":\"resources/list\"}\n"),
+            "{\"error\":{\"code\":-32601,\"message\":\"unbekannte Methode 'resources/list'\"},\"id\":3,\"jsonrpc\":\"2.0\"}\n"
+        );
+    }
+
+    /// Kaputtes JSON bekommt -32700 mit `"id":null`; die Meldung trägt den
+    /// Text des JSON-Parsers.
+    #[test]
+    fn kaputtes_json_exakt_auf_dem_draht() {
+        assert_eq!(
+            roh("{kaputt\n"),
+            "{\"error\":{\"code\":-32700,\"message\":\"Parse-Fehler: key must be a string at line 1 column 2\"},\"id\":null,\"jsonrpc\":\"2.0\"}\n"
+        );
+    }
+
+    /// Leere und nur aus Leerraum bestehende Zeilen sowie Benachrichtigungen
+    /// (ohne `id`) erzeugen keine einzige Ausgabezeile.
+    #[test]
+    fn leerzeilen_und_benachrichtigungen_bleiben_stumm() {
+        let out = roh(concat!(
+            "\n",
+            "   \n",
+            r#"{"jsonrpc":"2.0","method":"notifications/initialized"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","method":"gibtsnicht"}"#,
+            "\n",
+            r#"{"jsonrpc":"2.0","id":7,"method":"ping"}"#,
+            "\n",
+        ));
+        assert_eq!(out, "{\"id\":7,\"jsonrpc\":\"2.0\",\"result\":{}}\n");
     }
 }

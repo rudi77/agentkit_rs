@@ -18,6 +18,7 @@ use agentkit::llm::{chunk_stream, Chunk, ChunkStream, Llm, Message};
 use agentkit::testing::FakeLlm;
 use agentkit::{
     Agent, AgentRole, EventBus, EventData, McpHub, RunHandle, Skills, Strategy, ToolRegistry,
+    REACT_PREAMBLE, SKILL_SYSTEM,
 };
 use agentkit_swarm::{add_swarm_tool, SwarmLimits, SwarmToolConfig};
 use serde_json::{json, Value};
@@ -36,6 +37,9 @@ struct PerAgentLlm {
     /// Nutzer-Nachrichten je Agent — für Assertions darüber, was ein Mitglied
     /// tatsächlich ZUGESTELLT bekommen hat (nicht nur, was verschickt wurde).
     inbox: Mutex<HashMap<String, Vec<String>>>,
+    /// Namen der angebotenen Werkzeuge (sortiert) beim ERSTEN Aufruf je Agent —
+    /// das, was ein Mitglied an Fähigkeiten zu sehen bekommt.
+    tools: Mutex<HashMap<String, Vec<String>>>,
 }
 
 impl PerAgentLlm {
@@ -49,6 +53,7 @@ impl PerAgentLlm {
             ),
             systems: Mutex::new(HashMap::new()),
             inbox: Mutex::new(HashMap::new()),
+            tools: Mutex::new(HashMap::new()),
         })
     }
 
@@ -71,6 +76,16 @@ impl PerAgentLlm {
             .cloned()
             .unwrap_or_default()
     }
+
+    /// Die Werkzeugnamen, die einem Mitglied beim ersten Aufruf angeboten wurden.
+    fn tools_of(&self, id: &str) -> Vec<String> {
+        self.tools
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .unwrap_or_default()
+    }
 }
 
 /// Zieht die Agent-ID aus dem System-Prompt (`dynamic.rs` schreibt sie dort hin).
@@ -87,7 +102,7 @@ impl Llm for PerAgentLlm {
         })
     }
 
-    fn stream(&self, messages: &[Value], _tools: Option<&[Value]>) -> Result<ChunkStream, String> {
+    fn stream(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<ChunkStream, String> {
         let system = messages
             .iter()
             .find(|m| m["role"] == "system")
@@ -101,6 +116,19 @@ impl Llm for PerAgentLlm {
             .unwrap()
             .entry(id.clone())
             .or_insert_with(|| system.to_string());
+        self.tools
+            .lock()
+            .unwrap()
+            .entry(id.clone())
+            .or_insert_with(|| {
+                let mut namen: Vec<String> = tools
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+                    .collect();
+                namen.sort();
+                namen
+            });
         // Jede NEUE Nutzer-Nachricht mitschreiben — der Verlauf wächst pro Zug,
         // die letzte ist die gerade zugestellte.
         if let Some(letzte) = messages
@@ -1853,6 +1881,464 @@ fn abbruch_des_orchestrators_beendet_laufenden_shell_befehl_eines_mitglieds() {
     );
     let ergebnis = swarm_result(&rx.try_iter().collect::<Vec<_>>());
     assert!(ergebnis.contains("abgebrochen"), "{ergebnis}");
+
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+// ------------------------------------- Was ein Mitglied sieht (Charakterisierung)
+//
+// Diese Tests halten fest, was ein Mitglied beim ERSTEN Modellaufruf sieht:
+// den System-Prompt (exakter Text) und die Namen der angebotenen Werkzeuge
+// (sortiert). Die Erwartungswerte sind am Ist gemessen. Sie laufen bewusst nur
+// über die öffentliche Schnittstelle (`add_swarm_tool`/`SwarmToolConfig`), damit
+// ein Umbau des Mitgliederbaus sie unverändert bestehen muss.
+
+/// Wörtliche Kopie des Mitgliedsprotokolls aus `src/dynamic.rs` (dort privat).
+/// Ändert sich das Protokoll, ist dieser Test bewusst mitzuziehen.
+const PROTOKOLL: &str = "Du bist Mitglied eines Agenten-Schwarms. Eingehende \
+Nachrichten erreichen dich im Format [SWARM MESSAGE]; deine Werkzeuge dafür:\n\
+- swarm_peers: mit wem du direkt reden darfst\n\
+- swarm_send: Nachricht an einen Nachbarn (fire-and-forget; die Antwort kommt später als \
+neue Nachricht bei dir an)\n\
+- swarm_reply: dem Absender der Nachricht antworten, die du gerade bearbeitest\n\
+- swarm_broadcast: an alle Nachbarn\n\
+- swarm_propose: den Schwarm-Auftrag als erledigt vorschlagen (mit dem ERGEBNIS als Text)\n\
+- swarm_vote: über einen fremden Vorschlag abstimmen\n\
+Regeln: Antworte nie ins Leere — wer etwas von dir wollte, bekommt eine Antwort per \
+swarm_reply. AUSNAHME ist die Initialaufgabe (Absender 'runtime'): die kommt von der Laufzeit, \
+dort gibt es niemanden zum Antworten — verteile sie stattdessen mit swarm_send/swarm_broadcast \
+an deine Nachbarn. Meldet ein Send \
+'limit_erreicht', ist das Nachrichtenbudget aufgebraucht: schließe dann mit swarm_propose ab, \
+Vorschläge und Stimmen zählen nicht gegen das Limit.\n\
+Sparsam arbeiten: Finde Stellen mit glob_files/grep und lies mit read_file nur, was du \
+wirklich brauchst — dein Gedächtnis bleibt über ALLE Nachrichten hinweg erhalten, jede \
+gelesene Datei belastet also jeden weiteren Zug. Und was du verschickst, landet im Kontext \
+deiner Nachbarn: schicke Befunde KOMPAKT (Pfade mit Zeilen, Kernaussagen), niemals ganze \
+Dateiinhalte.\n\
+ZUM ABSCHLUSS: Ein Vorschlag ist das Ergebnis des GANZEN Auftrags, nicht dein Anteil daran. \
+Fehlt dir ein Teil, weil ihn ein anderes Mitglied bearbeitet, hol ihn dir mit swarm_send und \
+WARTE auf die Antwort. Nur der Text des angenommenen Vorschlags wird zurückgegeben; alles, was \
+nicht darin steht, ist verloren. Liegt bereits ein fremder Vorschlag vor, PRÜFE ihn und stimme \
+mit swarm_vote darüber ab, statt einen konkurrierenden einzureichen.\n\
+ABSTIMMEN heißt PRÜFEN, nicht durchwinken: swarm_vote kennt 'approve' true UND false. Deckt der \
+Vorschlag den Auftrag ab und hält deiner Perspektive stand, stimme zu. Lehne ab, wenn Felder \
+leer sind, Aussagen ohne Fundstelle dastehen oder deine Perspektive fehlt — und schreib in den \
+'comment' KONKRET, was fehlt. Eine Ablehnung ist kein Affront, sondern der Grund, warum ein \
+Schwarm besser wird als ein einzelner Agent.\n\
+WIRD DEIN VORSCHLAG ABGELEHNT, bekommst du die Begründung als Nachricht: arbeite die Einwände \
+ein, hol fehlende Teile bei den zuständigen Mitgliedern und reiche mit swarm_propose einen \
+ÜBERARBEITETEN Vorschlag ein. Ein abgelehnter Vorschlag ist keine Sackgasse, sondern die \
+nächste Runde.";
+
+/// Generischer Mitglieds-Prompt ohne `system` und ohne `rolle` (Kopie aus `src/dynamic.rs`).
+const GENERISCH: &str = "Erledige deinen Teil des Schwarm-Auftrags gründlich und knapp und \
+arbeite konstruktiv mit den anderen Mitgliedern zusammen. Liefere Ergebnisse als kompakte \
+Zusammenfassung, nicht als Materialsammlung.";
+
+/// Nachbarschafts-Satz eines Solo-Mitglieds.
+const OHNE_NACHBARN: &str = "niemandem (du kannst nur empfangen sowie vorschlagen/abstimmen)";
+
+/// Die Default-Teilmenge eines Mitglieds ohne Werkzeugangabe (ohne Feature `pdf`).
+const LESEND: &[&str] = &[
+    "git_diff",
+    "git_log",
+    "git_show",
+    "git_status",
+    "glob_files",
+    "grep",
+    "list_files",
+    "read_file",
+];
+
+/// Die Peer-Werkzeuge, die die Laufzeit jedem Mitglied NACH dem Bau gibt.
+const SCHWARM: &[&str] = &[
+    "swarm_broadcast",
+    "swarm_peers",
+    "swarm_propose",
+    "swarm_reply",
+    "swarm_send",
+    "swarm_vote",
+];
+
+/// Sortierte Namensliste aus mehreren Teillisten.
+fn namen(teile: &[&[&str]]) -> Vec<String> {
+    let mut out: Vec<String> = teile
+        .iter()
+        .flat_map(|t| t.iter().map(|s| s.to_string()))
+        .collect();
+    out.sort();
+    out
+}
+
+/// Erwarteter Prompt eines Solo-Mitglieds `a`: Präambel der Strategie (leer bei
+/// `plain`), Protokoll, Identität, eigener Teil.
+fn erwarteter_prompt(praeambel: &str, eigen: &str) -> String {
+    let kopf = if praeambel.is_empty() {
+        String::new()
+    } else {
+        format!("{praeambel}\n\n")
+    };
+    format!(
+        "{kopf}{PROTOKOLL}\n\nDeine Agent-ID ist 'a'. Du kannst direkt reden mit: \
+         {OHNE_NACHBARN}.\n\n{eigen}"
+    )
+}
+
+/// Was das Solo-Mitglied `a` beim ersten Modellaufruf sieht. Es schlägt sofort
+/// vor (Quorum 0), der Schwarm endet also ohne Wartezeit. `anpassen` bekommt
+/// den Workspace, damit ein Fall dort Skills ablegen kann.
+fn erste_sicht(
+    name: &str,
+    anpassen: impl FnOnce(&mut SwarmToolConfig, &str),
+    mut mitglied: Value,
+) -> (String, Vec<String>) {
+    let ws = workspace(name);
+    let llm = PerAgentLlm::new(vec![(
+        "a",
+        vec![
+            vec![Chunk::tool(
+                0,
+                "p1",
+                "swarm_propose",
+                r#"{"proposal":"gesehen"}"#,
+            )],
+            vec![Chunk::text("fertig")],
+        ],
+    )]);
+    let mut cfg = config(llm.clone(), &ws);
+    anpassen(&mut cfg, &ws);
+    let reg = registry(cfg);
+    mitglied["id"] = json!("a");
+    let out = call_swarm(
+        &reg,
+        json!({"auftrag": "Sieh nach.", "agenten": [mitglied]}),
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["status"],
+        "konsens",
+        "{out}"
+    );
+    std::fs::remove_dir_all(&ws).ok();
+    (llm.system_of("a"), llm.tools_of("a"))
+}
+
+/// Ohne Werkzeugangabe: nur lesend. Der MCP-Hub der Konfiguration ist leer —
+/// deshalb erscheint auch kein `mcp__…`-Werkzeug.
+#[test]
+fn sicht_mitglied_ohne_werkzeugangabe() {
+    let (system, tools) = erste_sicht("sicht_default", |_, _| {}, json!({}));
+    assert_eq!(system, erwarteter_prompt(REACT_PREAMBLE, GENERISCH));
+    assert_eq!(tools, namen(&[LESEND, SCHWARM]));
+}
+
+/// Eine Rolle bringt Prompt, Werkzeuge und Strategie mit (`plain`: keine Präambel).
+#[test]
+fn sicht_mitglied_mit_rolle() {
+    let (system, tools) = erste_sicht(
+        "sicht_rolle",
+        |cfg, _| {
+            cfg.roles = vec![AgentRole {
+                name: "kritiker".to_string(),
+                description: "Zerlegt Vorschläge.".to_string(),
+                system: "Du bist ein gnadenloser Kritiker.".to_string(),
+                tools: Some(vec!["read_file".to_string()]),
+                strategy: Strategy::Plain,
+            }];
+        },
+        json!({"rolle": "kritiker"}),
+    );
+    assert_eq!(
+        system,
+        erwarteter_prompt("", "Du bist ein gnadenloser Kritiker.")
+    );
+    assert_eq!(tools, namen(&[&["read_file"], SCHWARM]));
+}
+
+#[test]
+fn sicht_mitglied_mit_werkzeugliste() {
+    let (system, tools) = erste_sicht(
+        "sicht_liste",
+        |_, _| {},
+        json!({"tools": "read_file, list_files"}),
+    );
+    assert_eq!(system, erwarteter_prompt(REACT_PREAMBLE, GENERISCH));
+    assert_eq!(tools, namen(&[&["list_files", "read_file"], SCHWARM]));
+}
+
+/// Alle Coding-Werkzeuge dieses Builds (ohne Feature `pdf`).
+const ALLE: &[&str] = &[
+    "doc_ingest",
+    "edit_file",
+    "git_diff",
+    "git_log",
+    "git_show",
+    "git_status",
+    "glob_files",
+    "grep",
+    "list_files",
+    "read_file",
+    "run_shell",
+    "write_file",
+];
+
+#[test]
+fn sicht_mitglied_mit_alle() {
+    let (system, tools) = erste_sicht("sicht_alle", |_, _| {}, json!({"tools": "alle"}));
+    assert_eq!(system, erwarteter_prompt(REACT_PREAMBLE, GENERISCH));
+    assert_eq!(tools, namen(&[ALLE, SCHWARM]));
+}
+
+/// Ein Werkzeug für `extra_member_tools`, das nur antwortet.
+fn notiz_werkzeug() -> agentkit_swarm::ExtraMemberTools {
+    Arc::new(|reg: &mut ToolRegistry, _id: &str| {
+        reg.add(
+            "notiz",
+            "Testtool: hält einen Text fest.",
+            json!({"type": "object", "properties": {"text": {"type": "string"}}}),
+            |_args: Value| Ok("notiert".to_string()),
+        );
+    })
+}
+
+/// `extra_member_tools` ergänzt die Werkzeuge, nicht den Prompt.
+#[test]
+fn sicht_mitglied_mit_extra_member_tools() {
+    let (system, tools) = erste_sicht(
+        "sicht_extra",
+        |cfg, _| cfg.extra_member_tools = Some(notiz_werkzeug()),
+        json!({}),
+    );
+    assert_eq!(system, erwarteter_prompt(REACT_PREAMBLE, GENERISCH));
+    assert_eq!(tools, namen(&[LESEND, &["notiz"], SCHWARM]));
+}
+
+/// `skills: true` hängt den Skill-Hinweis ans ENDE des Prompts und gibt die
+/// beiden Skill-Werkzeuge dazu.
+#[test]
+fn sicht_mitglied_mit_skills() {
+    let (system, tools) = erste_sicht(
+        "sicht_skills",
+        |cfg, ws| {
+            let dir = std::path::Path::new(ws).join("skills").join("recherche");
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(
+                dir.join("SKILL.md"),
+                "---\nname: recherche\ndescription: Wie man sauber recherchiert.\n---\n\nErst lesen.\n",
+            )
+            .unwrap();
+            cfg.skills = Some(Skills::new(
+                std::path::Path::new(ws).join("skills").to_str().unwrap(),
+            ));
+        },
+        json!({"skills": true}),
+    );
+    assert_eq!(
+        system,
+        format!(
+            "{}\n\n{SKILL_SYSTEM}",
+            erwarteter_prompt(REACT_PREAMBLE, GENERISCH)
+        )
+    );
+    assert_eq!(
+        tools,
+        namen(&[LESEND, &["list_skills", "read_skill"], SCHWARM])
+    );
+}
+
+/// `dry_run` entfernt kein Werkzeug — das Mitglied sieht dieselbe Liste wie ohne.
+#[test]
+fn sicht_mitglied_unter_dry_run() {
+    let (system, tools) = erste_sicht(
+        "sicht_dryrun",
+        |cfg, _| cfg.dry_run = true,
+        json!({"tools": "alle"}),
+    );
+    assert_eq!(system, erwarteter_prompt(REACT_PREAMBLE, GENERISCH));
+    assert_eq!(tools, namen(&[ALLE, SCHWARM]));
+}
+
+/// Wie [`run_with_events`], aber mit einer fertigen Konfiguration (für `dry_run`
+/// und `extra_member_tools`).
+fn run_cfg_with_events(
+    spec: Value,
+    mut cfg: SwarmToolConfig,
+) -> (String, Vec<agentkit::AgentEvent>) {
+    let run = RunHandle::new();
+    cfg.run = run.clone();
+    let mut tools = ToolRegistry::new();
+    add_swarm_tool(&mut tools, cfg);
+    let llm = Arc::new(FakeLlm::new(vec![
+        vec![Chunk::tool(0, "s1", "swarm", &spec.to_string())],
+        vec![Chunk::text("Der Schwarm ist fertig.")],
+    ]));
+    let mut agent = Agent::builder(llm)
+        .tools(tools)
+        .strategy(Strategy::Plain)
+        .retry_backoff_ms(0)
+        .run_handle(run)
+        .build();
+    let bus = EventBus::new();
+    let rx = bus.subscribe();
+    agent.run_on_bus("Los.", &bus, 0, None, "");
+    let events: Vec<_> = rx.try_iter().collect();
+    (swarm_result(&events), events)
+}
+
+/// Ein Solo-Mitglied ruft erst `werkzeug` auf und schlägt dann vor.
+fn solo_ruft(werkzeug: &str, args: Value) -> Arc<PerAgentLlm> {
+    PerAgentLlm::new(vec![(
+        "a",
+        vec![
+            vec![Chunk::tool(0, "w1", werkzeug, &args.to_string())],
+            vec![Chunk::tool(
+                0,
+                "p1",
+                "swarm_propose",
+                r#"{"proposal":"versucht"}"#,
+            )],
+            vec![Chunk::text("fertig")],
+        ],
+    )])
+}
+
+/// Unter `dry_run` liefert ein schreibendes Coding-Werkzeug den Dry-Run-Text,
+/// und die Datei entsteht nicht.
+#[test]
+fn dry_run_sperrt_schreibendes_werkzeug_mit_dry_run_text() {
+    let ws = workspace("dryrun_text");
+    let llm = solo_ruft(
+        "write_file",
+        json!({"path": "gesperrt.txt", "content": "hallo"}),
+    );
+    let mut cfg = config(llm, &ws);
+    cfg.dry_run = true;
+    let (out, events) = run_cfg_with_events(
+        json!({"auftrag": "Schreib.", "agenten": [{"id": "a", "tools": "alle"}]}),
+        cfg,
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["status"],
+        "konsens",
+        "{out}"
+    );
+    let ergebnis = tool_result_of(&events, "a", "write_file");
+    assert!(
+        ergebnis.starts_with("[dry-run] 'write_file' NICHT ausgeführt"),
+        "{ergebnis}"
+    );
+    assert!(!std::path::Path::new(&ws).join("gesperrt.txt").exists());
+
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+/// Gemessenes Ist zur Reihenfolge: `extra_member_tools` werden VOR der
+/// Dry-Run-Sperre registriert. Ein schreibendes Extra-Werkzeug (Name nach der
+/// Heuristik `is_likely_destructive`) ist unter `dry_run` deshalb gesperrt —
+/// sein Körper läuft nie.
+#[test]
+fn dry_run_sperrt_auch_schreibende_extra_werkzeuge() {
+    let ws = workspace("dryrun_extra");
+    let aufrufe = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let zaehler = aufrufe.clone();
+    let llm = solo_ruft("write_notiz", json!({"text": "geheim"}));
+    let mut cfg = config(llm, &ws);
+    cfg.dry_run = true;
+    cfg.extra_member_tools = Some(Arc::new(move |reg: &mut ToolRegistry, _id: &str| {
+        let zaehler = zaehler.clone();
+        reg.add(
+            "write_notiz",
+            "Testtool: schreibt eine Notiz.",
+            json!({"type": "object", "properties": {"text": {"type": "string"}}}),
+            move |_args: Value| {
+                zaehler.fetch_add(1, Ordering::SeqCst);
+                Ok("geschrieben".to_string())
+            },
+        );
+    }));
+    let (out, events) = run_cfg_with_events(
+        json!({"auftrag": "Notiere.", "agenten": [{"id": "a"}]}),
+        cfg,
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["status"],
+        "konsens",
+        "{out}"
+    );
+    let ergebnis = tool_result_of(&events, "a", "write_notiz");
+    assert!(
+        ergebnis.starts_with("[dry-run] 'write_notiz' NICHT ausgeführt"),
+        "{ergebnis}"
+    );
+    assert_eq!(
+        aufrufe.load(Ordering::SeqCst),
+        0,
+        "Extra-Werkzeug lief trotz dry_run"
+    );
+
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+/// Gemessenes Ist zur Reihenfolge, Gegenstück: die Peer-Werkzeuge gibt die
+/// Laufzeit dem Mitglied erst NACH dem Bau, also nach der Dry-Run-Sperre.
+/// `swarm_send` fiele unter die Heuristik („send"), bleibt aber benutzbar —
+/// sonst könnte ein trocken laufender Schwarm nicht reden.
+#[test]
+fn dry_run_laesst_die_peer_werkzeuge_frei() {
+    let ws = workspace("dryrun_peer");
+    let llm = PerAgentLlm::new(vec![
+        (
+            "a",
+            vec![
+                vec![Chunk::tool(
+                    0,
+                    "s1",
+                    "swarm_send",
+                    r#"{"to":"b","content":"trocken zugestellt"}"#,
+                )],
+                // msg-2 ist der Send, der Vorschlag also msg-3.
+                vec![Chunk::tool(
+                    0,
+                    "p1",
+                    "swarm_propose",
+                    r#"{"proposal":"fertig"}"#,
+                )],
+                vec![Chunk::text("eingereicht")],
+            ],
+        ),
+        (
+            "b",
+            vec![
+                vec![Chunk::text("gelesen")],
+                vec![Chunk::tool(
+                    0,
+                    "v1",
+                    "swarm_vote",
+                    r#"{"proposal_id":"msg-3","approve":true}"#,
+                )],
+                vec![Chunk::text("zugestimmt")],
+            ],
+        ),
+    ]);
+    let mut cfg = config(llm.clone(), &ws);
+    cfg.dry_run = true;
+    let mut spec = kette_spec("Redet und schließt ab.");
+    spec["max_laufzeit_s"] = json!(5);
+    let (out, events) = run_cfg_with_events(spec, cfg);
+
+    let send = tool_result_of(&events, "a", "swarm_send");
+    assert!(!send.starts_with("[dry-run]"), "{send}");
+    assert!(
+        llm.inbox_of("b")
+            .iter()
+            .any(|m| m.contains("trocken zugestellt")),
+        "{:?}",
+        llm.inbox_of("b")
+    );
+    assert_eq!(
+        serde_json::from_str::<Value>(&out).unwrap()["status"],
+        "konsens",
+        "{out}"
+    );
 
     std::fs::remove_dir_all(&ws).ok();
 }
