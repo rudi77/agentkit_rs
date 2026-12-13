@@ -20,6 +20,7 @@ use std::io::{BufRead, Write};
 
 use serde_json::{json, Value};
 
+use crate::jsonrpc::{self, error_msg, result_msg};
 use crate::tools::{ToolEffect, ToolRegistry};
 
 /// Protokollversion, wenn der Client keine nennt.
@@ -39,8 +40,7 @@ pub fn serve(
             continue;
         }
         if let Some(antwort) = handle_line(registry, &line, version) {
-            writeln!(output, "{antwort}")?;
-            output.flush()?;
+            jsonrpc::write_line(&mut output, &antwort)?;
         }
     }
     Ok(())
@@ -50,7 +50,13 @@ pub fn serve(
 fn handle_line(registry: &ToolRegistry, line: &str, version: &str) -> Option<Value> {
     let msg: Value = match serde_json::from_str(line) {
         Ok(v) => v,
-        Err(e) => return Some(error(&Value::Null, -32700, &format!("Parse-Fehler: {e}"))),
+        Err(e) => {
+            return Some(error_msg(
+                &Value::Null,
+                -32700,
+                &format!("Parse-Fehler: {e}"),
+            ))
+        }
     };
     // Ohne `id` ist es eine Benachrichtigung (`notifications/initialized`,
     // `notifications/cancelled`) — darauf wird nie geantwortet.
@@ -65,9 +71,15 @@ fn handle_line(registry: &ToolRegistry, line: &str, version: &str) -> Option<Val
         "ping" => json!({}),
         "tools/list" => json!({"tools": list_tools(registry)}),
         "tools/call" => call_tool(registry, params),
-        other => return Some(error(&id, -32601, &format!("unbekannte Methode '{other}'"))),
+        other => {
+            return Some(error_msg(
+                &id,
+                -32601,
+                &format!("unbekannte Methode '{other}'"),
+            ))
+        }
     };
-    Some(json!({"jsonrpc": "2.0", "id": id, "result": result}))
+    Some(result_msg(&id, result))
 }
 
 /// Die Registry als MCP-Tool-Liste. Die deklarierte Wirkung wird zur
@@ -117,10 +129,6 @@ fn call_tool(registry: &ToolRegistry, params: &Value) -> Value {
         }
     };
     json!({"content": [{"type": "text", "text": text}], "isError": is_error})
-}
-
-fn error(id: &Value, code: i64, message: &str) -> Value {
-    json!({"jsonrpc": "2.0", "id": id, "error": {"code": code, "message": message}})
 }
 
 #[cfg(test)]
