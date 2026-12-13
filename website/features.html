@@ -436,7 +436,7 @@ agentkit acp --connect 10.8.0.5:7777 --dir my-project</code></pre>
       <img src="assets/blog/ctx-token-history.png" alt="Token history chart in the viewer&#x27;s context tab: the context size rises with each request, drops after cleanup events marked as triangles, and a dotted line shows the size the provider reported." loading="lazy">
       <figcaption>Figure 9. The token history in the context tab. The solid line is the locally computed context size, the dotted line the size the provider reported; triangles mark cleanup events, and the dashed horizontal lines are the thresholds. The viewer's labels are German.</figcaption>
     </figure>
-    <p>The viewer reads traces during a run or afterwards. It can also discover traces under a benchmark results directory. Trace writing is supported in the CLI, the REPL and <code>agentkit --tui</code>; the separate <code>tui</code> binary does not write traces.</p>
+    <p>The viewer reads traces during a run or afterwards. It can also discover traces under a benchmark results directory. Trace writing is supported in the CLI, the REPL and <code>agentkit --tui</code>.</p>
     <p>The server listens on <code>127.0.0.1</code>, checks a random startup token and offers read-only endpoints. Trace content is not redacted and may include files and tool output. Inspect it before sharing a trace with someone else.</p>
 
     <h2 id="providers">Models and build options</h2>

@@ -39,7 +39,7 @@ default = ["openai", "upgrade"]
 # Echter LLM-Pfad (Azure/OpenAI). Wird an alle Bibliotheken durchgereicht, die ihn
 # kennen — `?` macht das Feature optional (agentkit-work fehlt ohne `work` ganz).
 openai = ["agentkit/openai", "agentkit-swarm/openai", "agentkit-work?/openai"]
-# Interaktives Terminal-UI (`agentkit --tui`, Binary `tui`).
+# Interaktives Terminal-UI (`agentkit --tui`).
 tui = ["agentkit/tui"]
 # `read_pdf`-Tool + `agentkit read-pdf`.
 pdf = ["agentkit/pdf"]
@@ -72,7 +72,7 @@ lto = true
 codegen-units = 1
 strip = "symbols"
 
-# Nur die gemeinsame Verdrahtung beider Binaries (swarm-Tool + Prompt-Fragment).
+# Nur die gemeinsame Verdrahtung des Binaries (swarm-Tool + Prompt-Fragment).
 [lib]
 name = "agentkit_app"
 path = "src/lib.rs"
@@ -81,9 +81,3 @@ path = "src/lib.rs"
 [[bin]]
 name = "agentkit"
 path = "src/bin/agentkit.rs"
-
-# Interaktives Terminal-UI. Baut nur mit Feature `tui` (sonst fehlt ratatui).
-[[bin]]
-name = "tui"
-path = "src/bin/tui.rs"
-required-features = ["tui"]

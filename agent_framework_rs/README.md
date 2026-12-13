@@ -863,7 +863,7 @@ ein Editor einen eigenen Modus.
 #### Skills und Plugins installieren: `agentkit skills …`, `agentkit plugins …`
 
 Installierte Skills lädt jeder Lauf mit, ohne `--skills`. Das gilt für REPL, One-shot,
-`--tui`, das `tui`-Binary, `acp` und `mcp-serve`.
+`--tui`, `acp` und `mcp-serve`.
 
 ```bash
 agentkit skills install fehlersuche       # aus dem Release-Paket agentkit-skills.json
@@ -1339,7 +1339,7 @@ ist zeilengetrenntes JSON-RPC über eine `Mutex`-geschützte Session.
 
 ## TUI — interaktives Terminal-UI
 
-Ein vollwertiges Terminal-UI für den Agenten (Binary `tui`, Feature `tui`). Es ist
+Ein vollwertiges Terminal-UI für den Agenten (`agentkit --tui`, Feature `tui`). Es ist
 **nur ein weiterer Consumer** des bestehenden Event-Stroms: Der Agent läuft in einem
 Worker-Thread und ruft `run_on_bus`; das UI abonniert den `EventBus` und rendert
 Schritte, Tool-Calls und gestreamte Tokens live. `Esc` setzt den kooperativen
@@ -1356,15 +1356,14 @@ einen **In-TUI-Dialog**; mit **Shift-Tab** (oder `Ctrl-Tab`) schaltet man reihum
 *Nachfragen*, *Auto-Freigabe* und *Plan* um — wie der Permission-Mode in der Claude-Code-CLI
 (Modus PLAN: siehe „Bewusste Unterschiede zu Python").
 
-Die Binaries liegen in [`../agentkit_app`](../agentkit_app) (siehe oben), das UI selbst
+Die Executable liegt in [`../agentkit_app`](../agentkit_app) (siehe oben), das UI selbst
 in `src/tui.rs` dieses Crates:
 
 ```bash
-cargo run --manifest-path ../agentkit_app/Cargo.toml --bin tui --features tui                        # mit Azure/OpenAI (Default)
-cargo run --manifest-path ../agentkit_app/Cargo.toml --bin tui --no-default-features --features tui  # nur Demo-Modus (kein Netz)
-cargo run --manifest-path ../agentkit_app/Cargo.toml --bin tui --features tui -- --demo              # Demo-Modus erzwingen
-cargo run --manifest-path ../agentkit_app/Cargo.toml --bin tui --features tui -- --help              # Optionen & Tasten
-# oder über die Haupt-Executable:
+cargo run --manifest-path ../agentkit_app/Cargo.toml --features tui -- --tui                        # mit Azure/OpenAI (Default)
+cargo run --manifest-path ../agentkit_app/Cargo.toml --no-default-features --features tui -- --tui  # nur Demo-Modus (kein Netz)
+cargo run --manifest-path ../agentkit_app/Cargo.toml --features tui -- --tui --demo                 # Demo-Modus erzwingen
+# oder die installierte Executable:
 agentkit --tui -w . --skills ./skills
 ```
 

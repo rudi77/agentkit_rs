@@ -1,7 +1,6 @@
 # agentkit-app
 
-Die installierbare Executable **`agentkit`** (CLI, REPL, TUI, Unix-Filter) — plus das
-Binary `tui`. Dieses Crate enthält **keine Fachlogik**: es parst Argumente, rendert den
+Die installierbare Executable **`agentkit`** (CLI, REPL, TUI, Unix-Filter). Dieses Crate enthält **keine Fachlogik**: es parst Argumente, rendert den
 Event-Strom und verdrahtet die Bibliotheken.
 
 ## Warum es dieses Crate gibt
@@ -40,7 +39,7 @@ cargo install --path agentkit_app --bin agentkit --features "tui pdf ctxman tikt
 | Feature | Default | Wirkung |
 |---|---|---|
 | `openai` | **ja** | echter Azure/OpenAI-Pfad (an beide Bibliotheken durchgereicht) |
-| `tui` | nein | `agentkit --tui` und das Binary `tui` (zieht `ratatui`) |
+| `tui` | nein | `agentkit --tui` (zieht `ratatui`) |
 | `pdf` | nein | `read_pdf`-Tool + `agentkit read-pdf` |
 | `ctxman` | nein | Context-Management (`--ctx DIR`), an beide Bibliotheken durchgereicht |
 | `tiktoken` | nein | provider-genaue Token-Zählung; impliziert `ctxman` |
@@ -65,6 +64,6 @@ entscheidet sich für Unwinding.
 | Coding-Agent-Aufbau (gemeinsam für CLI und TUI) | `agentkit::app::build_coding_agent` |
 | Terminal-UI | `agentkit::tui` |
 | Schwarm-Laufzeit und das `swarm`-Tool | `../agentkit_swarm/src/` |
-| Argument-Parsing, CLI-Renderer, Verdrahtung | `src/bin/agentkit.rs`, `src/bin/tui.rs` |
+| Argument-Parsing, CLI-Renderer, Verdrahtung | `src/bin/agentkit.rs` |
 | Installierbare Skills und Plugins (`agentkit skills\|plugins …`, Mitladen in beiden Binaries) | `src/packages.rs` |
 | Das erste Skill-Paket (Release-Asset `agentkit-skills.json`) | `skills/` |
