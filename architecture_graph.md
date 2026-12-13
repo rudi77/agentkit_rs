@@ -55,7 +55,6 @@
 - `tools.rs`
 - `context.rs` *(cfg(feature="ctxman"))*
 - `tui.rs` *(cfg(feature="tui"))*
-- `subagents.rs`
 - `roles.rs`
 - `trace.rs`
 

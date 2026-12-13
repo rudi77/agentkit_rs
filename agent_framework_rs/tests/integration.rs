@@ -8,7 +8,7 @@ use agentkit::events::{DONE, FINAL, TEXT_DELTA, TOOL_CALL, TOOL_RESULT};
 use agentkit::llm::Chunk;
 use agentkit::mcp::mcp_tools_to_schemas;
 use agentkit::testing::FakeLlm;
-use agentkit::{add_subagent, new_cancel, AgentEvent, EventBus, EventData, Strategy};
+use agentkit::{new_cancel, AgentEvent, EventBus, EventData, Strategy};
 use agentkit::{
     Agent, CodingTools, LongTermMemory, Plan, ShortTermMemory, Skills, Step, ToolRegistry,
 };
@@ -1561,25 +1561,31 @@ fn parallel_tools_preserve_order_and_pairing() {
     }
 }
 
-#[test]
-fn add_subagent_registers_delegate_tool() {
-    let mut orch = ToolRegistry::new();
-    let sub_llm = Arc::new(FakeLlm::new(vec![vec![Chunk::text("Steckbrief Wien")]]));
-    add_subagent(
-        &mut orch,
-        "delegate",
-        "Delegiert einen Auftrag.",
-        sub_llm,
-        None,
-        Some("Recherche."),
-        Strategy::Plain,
-        None,
+/// Orchestrator-Registry mit dem `task`-Tool und der einen Rolle `delegate`
+/// (System-Prompt "Recherche.", ohne Coding-Tools) — der Weg, über den die
+/// Executable Sub-Agenten wirklich startet.
+fn delegate_registry(sub_llm: Arc<FakeLlm>, run: &agentkit::RunHandle) -> ToolRegistry {
+    let mut reg = ToolRegistry::new();
+    agentkit::add_task_tool(
+        &mut reg,
+        agentkit::TaskToolConfig {
+            run: run.clone(),
+            llm: sub_llm,
+            coding: CodingTools::new(".", false),
+            roles: vec![agentkit::AgentRole {
+                name: "delegate".into(),
+                description: "Delegiert.".into(),
+                system: "Recherche.".into(),
+                tools: Some(vec![]),
+                strategy: Strategy::Plain,
+            }],
+            mcp: Arc::new(agentkit::McpHub::empty()),
+            dry_run: false,
+            helper_ctx_budget: None,
+            shared_preamble: None,
+        },
     );
-    assert!(orch.has("delegate"));
-    assert_eq!(
-        orch.call("delegate", json!({"auftrag":"Wien"})).unwrap(),
-        "Steckbrief Wien"
-    );
+    reg
 }
 
 /// Jeder Agent, der auf einem Bus läuft, legt am Ende seinen Kontext daneben —
@@ -1593,24 +1599,21 @@ fn jeder_agent_legt_seinen_kontext_auf_den_bus() {
     let q = bus.subscribe();
 
     let sub_llm = Arc::new(FakeLlm::new(vec![vec![Chunk::text("Steckbrief Wien")]]));
-    let mut orch_tools = ToolRegistry::new();
-    add_subagent(
-        &mut orch_tools,
-        "delegate",
-        "Delegiert.",
-        sub_llm,
-        None,
-        Some("Recherche."),
-        Strategy::Plain,
-        Some(bus.clone()),
-    );
+    let run = agentkit::RunHandle::new();
+    let orch_tools = delegate_registry(sub_llm, &run);
     let orch_llm = Arc::new(FakeLlm::new(vec![
-        vec![Chunk::tool(0, "d0", "delegate", "{\"auftrag\": \"Wien\"}")],
+        vec![Chunk::tool(
+            0,
+            "d0",
+            "task",
+            "{\"prompt\": \"Wien\", \"subagent_type\": \"delegate\"}",
+        )],
         vec![Chunk::text("fertig")],
     ]));
     let mut orchestrator = Agent::builder(orch_llm)
         .tools(orch_tools)
         .strategy(Strategy::Plain)
+        .run_handle(run)
         .build();
     orchestrator.run_on_bus("Vergleiche Wien.", &bus, -1, None, "");
 
@@ -1762,25 +1765,22 @@ fn subagent_forwards_events_to_shared_bus() {
     let q = bus.subscribe();
 
     let sub_llm = Arc::new(FakeLlm::new(vec![vec![Chunk::text("Steckbrief Wien")]]));
-    let mut orch_tools = ToolRegistry::new();
-    add_subagent(
-        &mut orch_tools,
-        "delegate",
-        "Delegiert.",
-        sub_llm,
-        None,
-        Some("Recherche."),
-        Strategy::Plain,
-        Some(bus.clone()),
-    );
+    let run = agentkit::RunHandle::new();
+    let orch_tools = delegate_registry(sub_llm, &run);
 
     let orch_llm = Arc::new(FakeLlm::new(vec![
-        vec![Chunk::tool(0, "d0", "delegate", "{\"auftrag\": \"Wien\"}")],
+        vec![Chunk::tool(
+            0,
+            "d0",
+            "task",
+            "{\"prompt\": \"Wien\", \"subagent_type\": \"delegate\"}",
+        )],
         vec![Chunk::text("Tabelle fertig")],
     ]));
     let mut orchestrator = Agent::builder(orch_llm)
         .tools(orch_tools)
         .strategy(Strategy::Plain)
+        .run_handle(run)
         .build();
     let final_answer = orchestrator.run_on_bus("Vergleiche Wien.", &bus, -1, None, "");
 
@@ -1810,7 +1810,7 @@ fn subagent_forwards_events_to_shared_bus() {
     assert_eq!(
         tool_results[0].data,
         EventData::ToolResult {
-            name: "delegate".into(),
+            name: "task".into(),
             result: "Steckbrief Wien".into()
         }
     );

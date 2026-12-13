@@ -91,11 +91,6 @@ path = "src/bin/bench.rs"
 name = "react_fake"
 path = "examples/react_fake.rs"
 
-# Beispiel: paralleler Orchestrator mit Sub-Agents (FakeLlm).
-[[example]]
-name = "parallel_subagents"
-path = "examples/parallel_subagents.rs"
-
 # Beispiel: Coding-Swarm — ein Software-Dev-Team als Orchestrator + Rollen-Sub-Agents
 # (FakeLlm, offline; die Rollen kommen aus examples/coding_swarm/roles).
 [[example]]

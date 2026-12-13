@@ -1555,7 +1555,7 @@ impl Agent {
 
     /// Führt DIESEN (frisch gebauten) Agenten als **Sub-Agent** für `task` aus und
     /// gibt seine finale Antwort zurück — das gemeinsame „ein Agent als Tool"-Verhalten
-    /// hinter `add_subagent` und dem `task`-Tool. Ein Sub-Agent ist kein eigener Typ,
+    /// hinter dem `task`-Tool. Ein Sub-Agent ist kein eigener Typ,
     /// sondern ein ganz normaler [`Agent`]; nur der Aufrufweg unterscheidet sich:
     ///
     /// - ohne `bus`: wie [`Agent::run`] — der Aufrufer sieht nur das Ergebnis —,

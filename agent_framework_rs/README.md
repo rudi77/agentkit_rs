@@ -20,7 +20,6 @@ sonst:
 | **Coding-Tools** | `src/coding.rs` | `coding.py` — `CodingTools` mit Sandbox + Approval; `glob_files`/`grep` (read-only Suche), `READ_ONLY_TOOLS`-Teilmenge, `register(only)` |
 | **Skills** | `src/skills.rs` | `skills.py` — `Skills` + `list_skills`/`read_skill`, progressive disclosure, `body_after_frontmatter` |
 | **Planning** | `src/planning.rs` | `planning.py` — `Plan` + `update_plan` |
-| **Sub-Agents** | `src/subagents.rs` | `subagents.py` — `add_subagent` (Funktion, kein eigener Typ: ein Sub-Agent *ist* ein `Agent`) |
 | **Rollen / task-Tool** | `src/roles.rs` | `roles.py` — `AgentRole`, `builtin_roles` (explorer/reviewer/tester/general), `add_task_tool`, `load_roles_from_dir` (Claude-Code-Stil) |
 | **Events** | `src/events.rs` | `events.py` — `AgentEvent` + `EventBus` (mpsc-Kanäle) |
 | **Memory** | `src/memory.rs` | `memory.py` — `ShortTermMemory` + `LongTermMemory` |
@@ -38,6 +37,10 @@ sonst:
   kein Index, keine Embeddings: gelesen und gesucht wird mit `read_file` und `grep`. Das
   Layout ist ein OKF-Bundle, damit dieselben Werkzeuge wie für den Wissensgraphen darauf
   arbeiten. Siehe „Dokumente auswerten — `doc_ingest`".
+- **Kein `add_subagent` (`subagents.py`).** Das Original registriert einen Sub-Agenten
+  als Tool einer Registry; hier fehlt die Funktion, weil sie keinen Aufrufer hatte.
+  Sub-Agenten laufen über das `task`-Tool und Rollen (`src/roles.rs`); ein Sub-Agent
+  ist ein normaler `Agent` und wird über `Agent::run_as_subagent` ausgeführt.
 - **Keine Komfort-Helfer `coding_tools` und `skills_tools`.** Sie registrierten
   `CodingTools` bzw. `Skills` in einer frischen `ToolRegistry`. Niemand rief sie auf:
   die Executable baut über `build_coding_agent`, Bibliotheksnutzer nehmen
@@ -698,7 +701,6 @@ cargo test --no-default-features          # Tests ohne Netz/TLS-Abhängigkeiten
 cargo test --no-default-features --features ctxman   # inkl. ctxman-Integration
 cargo build                               # mit Feature `openai` (ureq + rustls)
 cargo run --example react_fake --no-default-features
-cargo run --example parallel_subagents --no-default-features
 cargo run --example coding_swarm --no-default-features
 ```
 
@@ -1191,7 +1193,7 @@ Benchmarks in [`../agent_benchmarks`](../agent_benchmarks/README.md) (SWE-bench 
 Terminal-Bench 2.0, Aider Polyglot) via `AGENTKIT_SWARM=1`. Eine Offline-Demo der
 kompletten Verdrahtung: `cargo run --example coding_swarm --no-default-features`. Das
 README diskutiert auch die Alternativen (deterministische Pipeline, fester Peer-Schwarm
-via `add_subagent`) und wann welche Form die richtige ist.
+in eigenem Code) und wann welche Form die richtige ist.
 
 ### Beispiel: GitHub Action — Review und Issue-Fix im Workflow
 
