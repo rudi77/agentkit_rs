@@ -2,3 +2,5 @@
 *.sh text eol=lf
 # Golden-Fixtures der CLI werden byte-genau verglichen — auch unter Windows LF.
 agentkit_app/src/bin/agentkit/golden/** text eol=lf
+# Per include_str! eingebettet: ein CRLF-Checkout änderte die Ausgabe von `agentkit completions`.
+agentkit_app/src/bin/agentkit/completions/** text eol=lf

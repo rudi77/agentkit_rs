@@ -40,6 +40,12 @@ use agentkit::{
 use agentkit_app::acp_netz;
 use agentkit_app::packages::Kind;
 
+mod completions;
+mod hilfe;
+
+use completions::emit_completions;
+use hilfe::{cli_help_kurz, cli_help_text};
+
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
 // --- Globaler Ctrl-C-Zustand: der Handler setzt den Stop-Knopf des laufenden Tasks.
@@ -6846,540 +6852,12 @@ fn emit_pdf_text(_path: Option<&str>) -> std::io::Result<()> {
     std::process::exit(ExitCode::GeneralError.code());
 }
 
-// ------------------------------------------------------------ Shell-Completions
-
-/// `agentkit completions <shell>` — gibt ein Vervollständigungs-Skript auf stdout aus, das
-/// in die jeweilige Shell eingebunden wird (siehe README/INSTALL). Unbekannte/fehlende
-/// Shell ⇒ Hinweis auf stderr und Exit 3.
-fn emit_completions(shell: Option<&str>) -> std::io::Result<()> {
-    let script = match shell.map(|s| s.to_lowercase()) {
-        Some(ref s) if s == "bash" => COMPLETIONS_BASH,
-        Some(ref s) if s == "zsh" => COMPLETIONS_ZSH,
-        Some(ref s) if s == "fish" => COMPLETIONS_FISH,
-        Some(ref s) if s == "powershell" || s == "pwsh" => COMPLETIONS_PWSH,
-        other => {
-            eprintln!(
-                "Nutzung: agentkit completions <bash|zsh|fish|powershell>{}",
-                other
-                    .map(|s| format!("\n[ERROR] unbekannte Shell: {s}"))
-                    .unwrap_or_default()
-            );
-            std::process::exit(ExitCode::ContextError.code());
-        }
-    };
-    print!("{script}");
-    Ok(())
-}
-
-/// Gemeinsame Optionsliste (für die bash-`compgen`-Vervollständigung).
-const COMPLETIONS_BASH: &str = r#"# bash-Vervollständigung für agentkit.
-# Einbinden:  source <(agentkit completions bash)
-# Dauerhaft:  agentkit completions bash > /etc/bash_completion.d/agentkit
-_agentkit() {
-    local cur prev opts
-    cur="${COMP_WORDS[COMP_CWORD]}"
-    prev="${COMP_WORDS[COMP_CWORD-1]}"
-    opts="-w --workspace -s --strategy --skills --agents --memory --session -c --continue --resume --model --reasoning-effort --notify \
---provider --demo \
---max-steps --mode --plan --plain --react --no-subagents --no-swarm --no-project-instructions \
--y --yes --steps --no-color -p --print \
---tui --repl --format --dry-run --verify --shell-timeout --max-context --json-retries \
---ctx --no-ctx --ctx-budget --ctx-policy --ctx-compaction-model --graph --graph-readonly --no-graph --consolidate --trace --token-limit --hooks \
---mcp-config --mcp --no-mcp \
---system --system-file --profile --upgrade -h --help -V --version \
---tools --check --schema --each -j --jobs --patch --cache --timeout -f --file -o --output -q --quiet"
-    # Erstes Wort: auch die Verben `completions`/`read-pdf`/`config`/`work` anbieten.
-    if [ "$COMP_CWORD" -eq 1 ]; then
-        COMPREPLY=( $(compgen -W "completions read-pdf config work viz graph workspace skills plugins mcp-serve acp run $opts" -- "$cur") )
-        return 0
-    fi
-    case "$prev" in
-        completions) COMPREPLY=( $(compgen -W "bash zsh fish powershell" -- "$cur") ); return 0;;
-        read-pdf) COMPREPLY=( $(compgen -f -- "$cur") ); return 0;;
-        config) COMPREPLY=( $(compgen -W "show path init" -- "$cur") ); return 0;;
-        work) COMPREPLY=( $(compgen -W "create list run resume status items events watch budget pause retry approve reject" -- "$cur") ); return 0;;
-        viz) COMPREPLY=( $(compgen -W "--trace --trace-file --work --graph --port --open" -- "$cur") ); return 0;;
-        skills) COMPREPLY=( $(compgen -W "list install remove pack help" -- "$cur") ); return 0;;
-        plugins) COMPREPLY=( $(compgen -W "list install remove enable disable pack help" -- "$cur") ); return 0;;
-        acp) COMPREPLY=( $(compgen -W "--listen --connect --dir $opts" -- "$cur") ); return 0;;
-        -s|--strategy) COMPREPLY=( $(compgen -W "react plan plain planning plan_execute" -- "$cur") ); return 0;;
-        --provider) COMPREPLY=( $(compgen -W "auto azure openai anthropic demo" -- "$cur") ); return 0;;
-        --format) COMPREPLY=( $(compgen -W "text json stream-json" -- "$cur") ); return 0;;
-        --tools) COMPREPLY=( $(compgen -W "none read_only read_file,grep,glob_files" -- "$cur") ); return 0;;
-        run) COMPREPLY=( $(compgen -W "$(agentkit run 2>/dev/null)" -- "$cur") ); return 0;;
-        --cache) COMPREPLY=( $(compgen -d -- "$cur") ); return 0;;
-        --schema|-f|--file|-o|--output) COMPREPLY=( $(compgen -f -- "$cur") ); return 0;;
-        -w|--workspace|--skills|--agents|--ctx|--graph|--trace|--trace-file|--work) COMPREPLY=( $(compgen -d -- "$cur") ); return 0;;
-        --memory|--session|--mcp-config|--system-file|--profile|--ctx-policy) COMPREPLY=( $(compgen -f -- "$cur") ); return 0;;
-    esac
-    if [[ "$cur" == -* ]]; then
-        COMPREPLY=( $(compgen -W "$opts" -- "$cur") )
-    else
-        COMPREPLY=( $(compgen -f -- "$cur") )
-    fi
-}
-complete -F _agentkit agentkit
-"#;
-
-const COMPLETIONS_ZSH: &str = r#"#compdef agentkit
-# zsh-Vervollständigung für agentkit.
-# Einbinden:  agentkit completions zsh > "${fpath[1]}/_agentkit"  (dann `compinit`)
-_agentkit() {
-    local -a opts
-    # Wort direkt nach `work` -> dessen Unterkommandos anbieten (analog zum
-    # bash-`case "$prev"`); alles andere fällt auf die normale Options-/
-    # Datei-Vervollständigung unten durch.
-    local prev="${words[CURRENT-1]}"
-    if [[ "$prev" == "work" ]]; then
-        _values 'work-unterkommando' create list run resume status items events watch budget pause retry approve reject
-        return
-    fi
-    if [[ "$prev" == "viz" ]]; then
-        _values 'viz-option' --trace --trace-file --work --graph --port --open
-        return
-    fi
-    if [[ "$prev" == "acp" ]]; then
-        _values 'acp-option' --listen --connect --dir
-        return
-    fi
-    if [[ "$prev" == "graph" ]]; then
-        _values 'graph-unterkommando' status list show forget merge rename doctor trust promote
-        return
-    fi
-    opts=(
-        '1:verb:(completions read-pdf config work viz graph workspace skills plugins mcp-serve acp run)'
-        '-w[Arbeitsverzeichnis]:dir:_files -/'
-        '--workspace[Arbeitsverzeichnis]:dir:_files -/'
-        '-s[Strategie]:strategy:(react plan plain)'
-        '--strategy[Strategie]:strategy:(react plan plain planning plan_execute)'
-        '--skills[Skills-Verzeichnis]:dir:_files -/'
-        '--agents[Custom-Rollen-Verzeichnis]:dir:_files -/'
-        '--memory[Langzeitgedächtnis (JSONL)]:file:_files'
-        '--session[Session-Datei (Resume)]:file:_files'
-        '--model[Modell überschreiben]:name:'
-        '--reasoning-effort[Denktiefe für OpenAI und Azure]:stufe:'
-        '--notify[Glocke/Desktop-Meldung bei langen Läufen]'
-        '(-c --continue)'{-c,--continue}'[jüngste Sitzung dieses Projekts fortsetzen]'
-        '--resume[Sitzung aus der Liste auswählen]'
-        '--provider[LLM-Anbieter]:provider:(auto azure openai anthropic demo)'
-        '--demo[Demo-Modus erzwingen]'
-        '--max-steps[Max. Loop-Schritte]:n:'
-        '--plan[Plan-Strategie]'
-        '--mode[Sitzungs-Modus]:mode:(nachfragen auto plan)'
-        '--plain[Plain-Strategie]'
-        '--react[ReAct-Strategie]'
-        '--no-subagents[task-Tool deaktivieren]'
-        '--no-swarm[swarm-Tool deaktivieren]'
-        '--no-project-instructions[AGENTS.md nicht laden]'
-        '-y[Shell ohne Rückfrage]'
-        '--yes[Shell ohne Rückfrage]'
-        '--steps[Schritt-Grenzen anzeigen]'
-        '--no-color[Farbe aus]'
-        '-p[Nur finale Antwort]'
-        '--print[Nur finale Antwort]'
-        '--tui[Terminal-UI]'
-        '--repl[Interaktive Session]'
-        '--format[Ausgabeformat]:format:(text json stream-json)'
-        '--tools[Werkzeuge (none oder Liste)]:tools:(none read_only)'
-        '--check[Ja/Nein-Prüfung als Exit-Code]'
-        '--schema[Antwort nach JSON-Schema]:file:_files'
-        '--each[Jede stdin-Zeile ein Auftrag]'
-        '(-j --jobs)'{-j,--jobs}'[Parallele Aufträge mit --each]:n:'
-        '--patch[Unified Diff statt Schreiben]'
-        '--cache[Ergebnis-Cache]:dir:_files -/'
-        '--timeout[Laufzeit-Obergrenze]:dauer:'
-        '*'{-f,--file}'[Datei als Kontext]:file:_files'
-        '(-o --output)'{-o,--output}'[Resultat in Datei]:file:_files'
-        '(-q --quiet)'{-q,--quiet}'[stderr stumm]'
-        '--dry-run[Schreibvorgänge blockieren]'
-        '--verify[Vor dem Abschluss selbst verifizieren]'
-        '--shell-timeout[Timeout für run_shell (Sekunden)]:n:'
-        '--ctx[Kontext-Management-Verzeichnis]:dir:_files -/'
-        '--no-ctx[kein Kontext-Management in diesem Lauf]'
-        '--ctx-budget[Kontext-Budget (Tokens)]:n:'
-        '--ctx-policy[Kontext-Policy (JSON)]:file:_files'
-        '--ctx-compaction-model[Modell für die Verdichtung]:name:'
-        '--graph[Wissensgraph-Verzeichnis]:dir:_files -/'
-        '--graph-readonly[Graph nur lesen]'
-        '--no-graph[kein Gedächtnis in diesem Lauf]'
-        '--consolidate[am Sitzungsende Aussagen aus dem Verlauf bilden]'
-        '--trace[Ereignisstrom als NDJSON mitschreiben]:dir:_files -/'
-        '--token-limit[Abbruch ab N gemessenen Tokens]:n:'
-        '--hooks[Hook-Datei (JSON)]:file:_files'
-        '--max-context[Kontext-Limit (Tokens)]:n:'
-        '--json-retries[JSON-Versuche]:n:'
-        '--mcp-config[MCP-Config]:file:_files'
-        '--mcp[MCP-Server-Allowlist]:name:'
-        '--no-mcp[MCP aus]'
-        '--system[Zusatz-System-Prompt]:text:'
-        '--system-file[System-Prompt-Datei]:file:_files'
-        '--profile[Config-Bündel (JSON)]:file:_files'
-        '--upgrade[Selbst-Update]::version:'
-        '-h[Hilfe]'
-        '--help[Hilfe]'
-        '-V[Version]'
-        '--version[Version]'
-        '*:Auftrag:_files'
-    )
-    _arguments -s $opts
-}
-_agentkit "$@"
-"#;
-
-const COMPLETIONS_FISH: &str = r#"# fish-Vervollständigung für agentkit.
-# Einbinden:  agentkit completions fish > ~/.config/fish/completions/agentkit.fish
-complete -c agentkit -f
-complete -c agentkit -n '__fish_use_subcommand' -a completions -d 'Shell-Vervollständigung ausgeben'
-complete -c agentkit -n '__fish_use_subcommand' -a read-pdf -d 'PDF-Text extrahieren (kein LLM)'
-complete -c agentkit -n '__fish_use_subcommand' -a config -d 'Konfiguration pruefen/anlegen'
-complete -c agentkit -n '__fish_use_subcommand' -a work -d 'Arbeits-Runtime (Feature `work`)'
-complete -c agentkit -n '__fish_use_subcommand' -a viz -d 'Trace im Browser ansehen (Feature `viz`)'
-complete -c agentkit -n '__fish_use_subcommand' -a workspace -d 'gespeicherte Workspaces verwalten'
-complete -c agentkit -n '__fish_use_subcommand' -a skills -d 'Skills installieren/verwalten'
-complete -c agentkit -n '__fish_use_subcommand' -a plugins -d 'Plugins installieren/verwalten'
-complete -c agentkit -n '__fish_use_subcommand' -a mcp-serve -d 'agentkit als MCP-Server (stdio)'
-complete -c agentkit -n '__fish_use_subcommand' -a acp -d 'agentkit als ACP-Agent für Editoren'
-complete -c agentkit -n '__fish_use_subcommand' -a run -d 'Eigenen Befehl ausführen'
-complete -c agentkit -n '__fish_seen_subcommand_from run' -a '(agentkit run 2>/dev/null)'
-complete -c agentkit -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish powershell'
-complete -c agentkit -n '__fish_seen_subcommand_from skills' -a 'list install remove pack help'
-complete -c agentkit -n '__fish_seen_subcommand_from plugins' -a 'list install remove enable disable pack help'
-complete -c agentkit -n '__fish_seen_subcommand_from config' -a 'show path init'
-complete -c agentkit -n '__fish_seen_subcommand_from work' -a 'create list run resume status items events watch budget pause retry approve reject'
-complete -c agentkit -n '__fish_seen_subcommand_from viz' -a '--trace --trace-file --work --graph --port --open'
-complete -c agentkit -n '__fish_seen_subcommand_from acp' -a '--listen --connect --dir'
-complete -c agentkit -s w -l workspace -r -d 'Arbeitsverzeichnis'
-complete -c agentkit -s s -l strategy -x -a 'react plan plain' -d 'Strategie'
-complete -c agentkit -l skills -r -d 'Skills-Verzeichnis'
-complete -c agentkit -l agents -r -d 'Custom-Rollen-Verzeichnis'
-complete -c agentkit -l memory -r -d 'Langzeitgedächtnis (JSONL)'
-complete -c agentkit -l session -r -d 'Session-Datei (Resume)'
-complete -c agentkit -s c -l continue -d 'Jüngste Sitzung fortsetzen'
-complete -c agentkit -l resume -d 'Sitzung aus der Liste auswählen'
-complete -c agentkit -l model -x -d 'Modell überschreiben'
-complete -c agentkit -l notify -d 'Meldung bei langen Läufen'
-complete -c agentkit -l provider -x -a 'auto azure openai anthropic demo' -d 'LLM-Anbieter'
-complete -c agentkit -l demo -d 'Demo-Modus erzwingen'
-complete -c agentkit -l max-steps -x -d 'Max. Loop-Schritte'
-complete -c agentkit -l plan -d 'Plan-Strategie'
-complete -c agentkit -l plain -d 'Plain-Strategie'
-complete -c agentkit -l react -d 'ReAct-Strategie'
-complete -c agentkit -l no-subagents -d 'task-Tool deaktivieren'
-complete -c agentkit -l no-swarm -d 'swarm-Tool deaktivieren'
-complete -c agentkit -l no-project-instructions -d 'AGENTS.md nicht laden'
-complete -c agentkit -s y -l yes -d 'Shell ohne Rückfrage'
-complete -c agentkit -l steps -d 'Schritt-Grenzen anzeigen'
-complete -c agentkit -l no-color -d 'Farbe aus'
-complete -c agentkit -s p -l print -d 'Nur finale Antwort'
-complete -c agentkit -l tui -d 'Terminal-UI'
-complete -c agentkit -l repl -d 'Interaktive Session'
-complete -c agentkit -l format -x -a 'text json stream-json' -d 'Ausgabeformat'
-complete -c agentkit -l reasoning-effort -x -d 'Denktiefe für OpenAI und Azure'
-complete -c agentkit -l tools -x -a 'none read_only' -d 'Werkzeuge (none oder Liste)'
-complete -c agentkit -l check -d 'Ja/Nein-Prüfung als Exit-Code'
-complete -c agentkit -l schema -r -d 'Antwort nach JSON-Schema'
-complete -c agentkit -l each -d 'Jede stdin-Zeile ein Auftrag'
-complete -c agentkit -s j -l jobs -x -d 'Parallele Aufträge mit --each'
-complete -c agentkit -l patch -d 'Unified Diff statt Schreiben'
-complete -c agentkit -l cache -r -d 'Ergebnis-Cache'
-complete -c agentkit -l timeout -x -d 'Laufzeit-Obergrenze'
-complete -c agentkit -s f -l file -r -d 'Datei als Kontext'
-complete -c agentkit -s o -l output -r -d 'Resultat in Datei'
-complete -c agentkit -s q -l quiet -d 'stderr stumm'
-complete -c agentkit -l dry-run -d 'Schreibvorgänge blockieren'
-complete -c agentkit -l verify -d 'Vor dem Abschluss selbst verifizieren'
-complete -c agentkit -l shell-timeout -x -d 'Timeout für run_shell (Sekunden)'
-complete -c agentkit -l ctx -r -d 'Kontext-Management-Verzeichnis'
-complete -c agentkit -l ctx-budget -x -d 'Kontext-Budget (Tokens)'
-complete -c agentkit -l ctx-policy -r -d 'Kontext-Policy (JSON)'
-complete -c agentkit -l ctx-compaction-model -x -d 'Modell für die Verdichtung'
-complete -c agentkit -l graph -r -d 'Wissensgraph-Verzeichnis'
-complete -c agentkit -l graph-readonly -d 'Graph nur lesen'
-complete -c agentkit -l trace -r -d 'Ereignisstrom als NDJSON mitschreiben'
-complete -c agentkit -l token-limit -x -d 'Abbruch ab N gemessenen Tokens'
-complete -c agentkit -l hooks -r -d 'Hook-Datei (JSON)'
-complete -c agentkit -l max-context -x -d 'Kontext-Limit (Tokens)'
-complete -c agentkit -l json-retries -x -d 'JSON-Versuche'
-complete -c agentkit -l mcp-config -r -d 'MCP-Config'
-complete -c agentkit -l mcp -x -d 'MCP-Server-Allowlist'
-complete -c agentkit -l no-mcp -d 'MCP aus'
-complete -c agentkit -l system -x -d 'Zusatz-System-Prompt'
-complete -c agentkit -l system-file -r -d 'System-Prompt-Datei'
-complete -c agentkit -l profile -r -d 'Config-Bündel (JSON)'
-complete -c agentkit -l upgrade -x -d 'Selbst-Update (optional: Zielversion)'
-complete -c agentkit -s h -l help -d 'Hilfe'
-complete -c agentkit -s V -l version -d 'Version'
-"#;
-
-const COMPLETIONS_PWSH: &str = r#"# PowerShell-Vervollständigung für agentkit.
-# Einbinden:  agentkit completions powershell | Out-String | Invoke-Expression
-# Dauerhaft:  agentkit completions powershell >> $PROFILE
-Register-ArgumentCompleter -Native -CommandName agentkit -ScriptBlock {
-    param($wordToComplete, $commandAst, $cursorPosition)
-    $opts = @(
-        'completions','read-pdf','config','work','viz','graph','workspace','skills','plugins','mcp-serve','acp','run','-w','--workspace','-s','--strategy','--skills','--agents','--memory','--session','-c','--continue','--resume','--model','--reasoning-effort','--notify',
-        '--provider','--demo','--max-steps','--mode','--plan','--plain','--react','--no-subagents','--no-swarm','--no-project-instructions',
-        '-y','--yes','--steps','--no-color','-p','--print','--tui','--repl','--format',
-        '--dry-run','--verify','--shell-timeout','--max-context','--json-retries',
-        '--ctx','--no-ctx','--ctx-budget','--ctx-policy','--ctx-compaction-model','--graph','--graph-readonly','--no-graph','--consolidate','--trace','--token-limit','--hooks',
-        '--mcp-config','--mcp','--no-mcp',
-        '--system','--system-file','--profile','--upgrade','-h','--help','-V','--version',
-        '--tools','--check','--schema','--each','-j','--jobs','--patch','--cache','--timeout',
-        '-f','--file','-o','--output','-q','--quiet'
-    )
-    $tokens = $commandAst.CommandElements
-    # Bei nachfolgendem Leerzeichen ist $wordToComplete leer -> das vorherige Wort ist das
-    # LETZTE Element; beim Teilwort das VORLETZTE. Sonst greift die Werte-Completion nicht.
-    if ([string]::IsNullOrEmpty($wordToComplete)) {
-        $prev = if ($tokens.Count -ge 1) { $tokens[$tokens.Count - 1].ToString() } else { '' }
-    } else {
-        $prev = if ($tokens.Count -ge 2) { $tokens[$tokens.Count - 2].ToString() } else { '' }
-    }
-    $values = switch ($prev) {
-        'completions' { @('bash','zsh','fish','powershell') }
-        'config'      { @('show','path','init') }
-        'work'        { @('create','list','run','resume','status','items','events','watch','budget','pause','retry','approve','reject') }
-        'viz'         { @('--trace','--trace-file','--work','--graph','--port','--open') }
-        'skills'      { @('list','install','remove','pack','help') }
-        'plugins'     { @('list','install','remove','enable','disable','pack','help') }
-        'acp'         { @('--listen','--connect','--dir') }
-        '-s'          { @('react','plan','plain') }
-        '--strategy'  { @('react','plan','plain','planning','plan_execute') }
-        '--provider'  { @('auto','azure','openai','anthropic','demo') }
-        '--format'    { @('text','json','stream-json') }
-        '--tools'     { @('none','read_only') }
-        default       { $opts }
-    }
-    $values | Where-Object { $_ -like "$wordToComplete*" } | ForEach-Object {
-        [System.Management.Automation.CompletionResult]::new($_, $_, 'ParameterValue', $_)
-    }
-}
-"#;
-
-/// Der vollständige Hilfetext (`agentkit --help all`) — als Funktion statt eines
-/// direkt gedruckten String-Literals, damit ein Test prüfen kann, dass neue
-/// Abschnitte (z. B. `work`) wirklich drin stehen, ohne stdout mitschneiden zu müssen.
-///
-/// `--memory` und die Strategie-Kurzformen `--react`/`--plan`/`--plain` stehen
-/// bewusst nicht mehr hier: der Parser nimmt sie weiter an, aber das Gedächtnis
-/// ist der Wissensgraph, und `--plan` wird zu leicht mit `--mode plan` verwechselt.
-fn cli_help_text() -> String {
-    format!(
-        "agentkit {VERSION} — Claude-Code-artiges CLI/TUI für den agentkit-Agenten\n\n\
-         AUFRUF:\n  agentkit [OPTIONEN] [AUFTRAG …]\n\n\
-         BETRIEBSARTEN:\n  \
-           agentkit \"Frage\"        One-shot: Auftrag ausführen, Antwort streamen\n  \
-           agentkit                 interaktive Session (REPL)\n  \
-           agentkit --tui           interaktives Terminal-UI (nur mit Feature `tui`)\n  \
-           agentkit config          Konfiguration prüfen (show|path|init) — ~/.agentkit/config.json\n  \
-           agentkit completions SH  Shell-Completion ausgeben (bash|zsh|fish|powershell)\n  \
-           agentkit read-pdf FILE   PDF-Text extrahieren auf stdout (kein LLM; Feature `pdf`)\n  \
-           agentkit work SUB        Arbeits-Runtime (Feature `work`): Vorhaben in Work Items\n  \
-                                    zerlegen und abarbeiten — überlebt den Prozess. SUB ist eins\n  \
-                                    von create|list|run|resume|status|items|events|watch|budget|\n  \
-                                    pause|retry|approve|reject. Details: `agentkit work --help`\n  \
-           agentkit viz             Ereignisstrom eines Laufs im Browser ansehen (Feature `viz`):\n  \
-                                    Agenten, Verlauf, Kontext, Schwarm-Verkehr, Graph und Work.\n  \
-                                    Braucht einen mit `--trace DIR` geschriebenen Trace.\n  \
-                                    Details: `agentkit viz --help`\n  \
-           agentkit graph SUB       Das Gedächtnis ansehen und pflegen (Feature `graph`): status|\n  \
-                                    list|show|forget|merge|rename|doctor|trust|promote --user.\n  \
-                                    Details: `agentkit graph --help`\n  \
-           agentkit workspace       gespeicherte Workspaces: list | show NAME | delete NAME\n  \
-           agentkit skills SUB      Skills installieren: list | install NAME|PFAD|--all |\n  \
-                                    remove NAME | pack DIR. Installierte Skills (~/.agentkit/\n  \
-                                    skills) lädt jeder Lauf mit, außer unter --tools\n  \
-           agentkit plugins SUB     Plugins (Skills, Befehle, Rollen; nur Text): list | install\n  \
-                                    NAME|PFAD|--all | remove | enable | disable NAME | pack DIR.\n  \
-                                    Z. B. `agentkit plugins install dokumente`, dann\n  \
-                                    `agentkit run dokumente`\n  \
-           agentkit mcp-serve       agentkit als MCP-Server auf stdio (für Claude Code, Cursor, …):\n  \
-                                    Tool `agentkit` delegiert einen Auftrag; mit --expose-tools\n  \
-                                    zusätzlich die Werkzeuge selbst. Optionen wie unten (-w, -y, …)\n  \
-           agentkit acp             agentkit als Agent für Editoren mit Agent Client Protocol\n  \
-                                    (z. B. Zed); Shell-Freigaben fragt der Editor. Über stdio, oder\n  \
-                                    auf einem anderen Rechner: dort `acp --listen ADDR:PORT -w WURZEL`,\n  \
-                                    beim Editor `acp --connect HOST:PORT [--dir PFAD]`\n  \
-           agentkit run NAME        eigener Befehl aus ~/.agentkit/commands/NAME.md (Frontmatter =\n  \
-                                    Einstellungen wie --profile, Text = System-Prompt) oder aus\n  \
-                                    einem Plugin. Als Symlink (`ln -s agentkit NAME`) geht auch\n  \
-                                    `cat log | NAME`; `agentkit run NAME acp` für Editoren\n\n\
-         UNIX-PIPE:\n  \
-           stdin  = Kontext (per Pipe), wird an die Query angehängt\n  \
-           stdout = nur das finale Resultat (bei Pipe/--format json/--print)\n  \
-           stderr = Status, Tool-Spur, ReAct-Gedanken, Fehler\n  \
-           Exit:  0 Erfolg · 1 Laufzeit · 2 API/Netz · 3 Kontext/Prompt · 4 Format · 124 Timeout\n\n\
-         UNIX-WERKZEUG:\n  \
-           --tools none|LISTE    none = reiner Modell-Aufruf ohne Werkzeuge (schnell, billig,\n  \
-                                 ohne Rückfrage); LISTE = nur diese Werkzeuge, z. B.\n  \
-                                 read_file,grep oder read_only\n  \
-           --check               Ja/Nein-Prüfung: Exit 0 = ja, 1 = nein; Begründung auf stderr\n  \
-           --schema FILE         Antwort als JSON nach JSON-Schema; wo möglich erzwingt der\n  \
-                                 Anbieter die Struktur, sonst prüft agentkit und wiederholt\n  \
-           --each                jede stdin-Zeile ein eigener Auftrag ({{}} im Prompt = die Zeile),\n  \
-                                 Ergebnisse als JSONL in Eingabe-Reihenfolge\n  \
-           -j, --jobs N          mit --each: N Aufträge gleichzeitig (Default: 1)\n  \
-           --patch               auf einer Kopie arbeiten, Unified Diff auf stdout (git apply)\n  \
-           --cache DIR           Ergebnis bei gleichem Auftrag/Modell/Format wiederverwenden\n  \
-           --timeout DAUER       Obergrenze der Laufzeit (90, 30s, 5m, 1h) -> sonst Exit 124\n  \
-           -f, --file DATEI      Datei mit Namen als Kontext (mehrfach möglich)\n  \
-           -o, --output DATEI    Resultat in DATEI statt auf stdout\n  \
-           -q, --quiet           stderr komplett stumm; Shell nur per -y/allow-Liste\n\n\
-         OPTIONEN:\n  \
-           -w, --workspace DIR   Sandbox-/Arbeitsverzeichnis (Default: .)\n  \
-           -s, --strategy S      react | plan | plain | plan_execute (Default: react)\n  \
-                                 plan_execute: erst planen, dann je Schritt ein\n  \
-                                 ReAct-Durchlauf mit kurzer Erledigt-Prüfung;\n  \
-                                 erweist sich der Plan als nicht zielführend,\n  \
-                                 wird der Rest umgeplant (begrenzt, s. Profil)\n  \
-           --mode M              nachfragen | auto (= -y) | plan: erst nur einen\n  \
-                                 Plan erstellen (nur lesende Werkzeuge); im REPL/TUI\n  \
-                                 danach umsetzen, anpassen oder verwerfen\n  \
-           --skills DIR          Skills-Verzeichnis aktivieren (SKILL.md-Ordner);\n  \
-                                 mehrfach angebbar, wird intern mit `;` verkettet\n  \
-           --agents DIR          Custom-Sub-Agenten aus *.md laden (subagent_type);\n  \
-                                 mehrere Verzeichnisse mit `;`, das letzte gewinnt\n  \
-           --session FILE        Verlauf laden/speichern — Resume über Prozessgrenzen\n  \
-           --reasoning-effort STUFE  Denktiefe für OpenAI/Azure, z. B. low, medium, high (modellabhängig)\n  \
-           --model NAME          Modell wählen: ein Name aus \"models\" in config.json\n  \
-                                 (Anbieter + Modell) oder ein roher Modellname\n  \
-           --notify              Glocke/Desktop-Meldung bei langen Läufen\n  \
-           -c, --continue        jüngste Sitzung dieses Projekts fortsetzen\n  \
-           --resume              Sitzung aus der Liste auswählen\n  \
-           --ctx DIR             Zustand des Kontext-Managements (ctxman) in DIR statt am\n  \
-                                 Default-Ort. Es ist ohne Flag an (Feature `ctxman`):\n  \
-                                 Watermarks/GC, expand_context_ref; mit Sitzung liegt der\n  \
-                                 Zustand in ~/.agentkit/ctx/<projekt>/<sitzung> und wird mit\n  \
-                                 ihr fortgesetzt, ohne Sitzung lebt er nur für den Lauf\n  \
-           --no-ctx              kein Kontext-Management in diesem Lauf (dauerhaft: \"ctx\":\n  \
-                                 false in config.json oder im Profil). Aus ist es auch mit\n  \
-                                 --tools: eine Stufe mit eigener Werkzeugauswahl ist ein Filter\n  \
-           --ctx-budget N        Kontext-Budget B in Tokens für --ctx (Default: 100000)\n  \
-           --ctx-policy FILE     partielles Policy-Overlay (JSON) für --ctx: Watermarks,\n  \
-                                 kinds-TTLs, tokenizer (heuristic|o200k|cl100k), max_share, …\n  \
-           --ctx-compaction-model NAME  separates (günstiges) LLM nur für Compaction/\n  \
-                                 Fact-Extraction (Azure-Deployment- bzw. OpenAI-Modellname)\n  \
-           --graph DIR           Projekt-Bundle des Gedächtnisses an anderem Ort. Ohne\n  \
-                                 Angabe: <workspace>/.agentkit/graph, angelegt beim ersten\n  \
-                                 Merken. Dazu das Benutzer-Wissen in ~/.agentkit/graph.\n  \
-                                 Tools: graph_search/-neighbors/-evidence/-remember/\n  \
-                                 -promote/-retract; Recall vor jedem Auftrag (Feature `graph`)\n  \
-           --graph-readonly      Gedächtnis nur lesen (kein graph_remember/-promote/-retract)\n  \
-           --no-graph            kein Gedächtnis in diesem Lauf (dauerhaft: \"graph\": false\n  \
-                                 in config.json oder im Profil)\n  \
-           --consolidate         am Sitzungsende EIN zusätzlicher Modellaufruf, der aus dem\n  \
-                                 Verlauf Aussagen bildet; dauerhaft wird nur, was ein\n  \
-                                 Tool-Ergebnis belegt (immer an: \"graph_consolidate\": true\n  \
-                                 in config.json). Erst ab fünf Tool-Aufrufen.\n  \
-           --allow-read DIR      zusätzliche NUR-LESBARE Sandbox-Wurzel (mehrfach möglich);\n  \
-                                 KEIN -w — die Schreib-Sandbox bleibt eng, nur read_file/\n  \
-                                 glob_files/grep dürfen dorthin\n  \
-           --add-dir DIR         zusätzliches Arbeitsverzeichnis neben dem Workspace (mehrfach\n  \
-                                 möglich): Lesen UND Schreiben erlaubt. Relative Pfade der\n  \
-                                 Tools und run_shell bleiben im Workspace (-w). Im REPL/TUI\n  \
-                                 auch zur Laufzeit: /add-dir <pfad>\n  \
-           --ws NAME             gespeicherten Workspace laden: sein Ordner wird der Workspace\n  \
-                                 (wie -w), seine Zusatzverzeichnisse kommen dazu. Speichern\n  \
-                                 in einer Sitzung: /workspace save NAME; danach führt\n  \
-                                 /add-dir den Eintrag nach. Verwalten: agentkit workspace\n  \
-                                 [list | show NAME | delete NAME]\n  \
-           --trace DIR           kompletten Ereignisstrom als NDJSON nach DIR mitschreiben\n  \
-                                 (z. B. .agentkit/trace) — Datengrundlage für `agentkit viz`.\n  \
-                                 ACHTUNG: enthält Dateiinhalte, Shell-Ausgaben und Modell-\n  \
-                                 antworten unredigiert, also möglicherweise Geheimnisse\n  \
-           --usage-file DATEI    nach einem One-shot-Lauf (auch -p, --each, --patch) nur den\n  \
-                                 gemessenen Token-Verbrauch als JSON nach DATEI schreiben:\n  \
-                                 Modell, input/cached_input/output_tokens, alle Agenten\n  \
-                                 zusammen. Ohne Inhalte — für Kostenabrechnung ohne Trace.\n  \
-                                 Untergrenze: Kompaktierungs-Calls fehlen. Endet der Lauf vor\n  \
-                                 dem Schreiben, fehlt die Datei (eine alte wird gelöscht)\n  \
-           --provider P          auto | azure | openai | anthropic | demo (Default: auto)\n  \
-           --demo                Demo-Modus erzwingen (netzfrei)\n  \
-           --max-steps N         Max. Loop-Schritte (Default: 600)\n  \
-           --token-limit N       Auftrag abbrechen, sobald die gemessenen Tokens (ein + aus,\n  \
-                                 alle Agenten zusammen) N übersteigen (Exit 1)\n  \
-           --hooks FILE          Hook-Datei (JSON): Shell-Kommandos vor/nach Coding-Tools,\n  \
-                                 Exit 2 blockiert bzw. meldet zurück. Zusätzlich wird\n  \
-                                 ~/.agentkit/hooks.json immer geladen\n  \
-           --verify              vor der finalen Antwort einen ausgeführten Check verlangen\n  \
-           --shell-timeout N     Timeout je run_shell-Befehl in Sekunden (Default: 120)\n  \
-           --no-subagents        das 'task'-Tool deaktivieren\n  \
-           --no-swarm            das 'swarm'-Tool (dynamische Agenten-Schwärme) deaktivieren\n  \
-           --no-project-instructions  AGENTS.md nicht laden (weder Prompt noch Leitplanken)\n  \
-           -y, --yes             Shell-Befehle ohne Rückfrage ausführen\n  \
-           --steps               Schritt-Grenzen anzeigen\n  \
-           --no-color            Farbausgabe aus\n  \
-           -p, --print           One-shot: nur finale Antwort ausgeben\n  \
-           --format T            text | json | stream-json (json: erzwingt + validiert\n  \
-                                 strukturierten Output; stream-json: jedes Ereignis als\n  \
-                                 JSON-Zeile auf stdout, zum Schluss ein result-Datensatz)\n  \
-           --dry-run             zerstörerische Schreibvorgänge blockieren (nur stderr-Log)\n  \
-           --max-context N       Kontext-Limit in Tokens (Default: 128000) -> sonst Exit 3\n  \
-           --json-retries N      Versuche für gültiges JSON (Default: 3) -> sonst Exit 4\n  \
-           --mcp-config FILE     MCP-Server aus .mcp.json laden (sonst Auto-Discovery)\n  \
-           --mcp NAME            nur diesen MCP-Server aktiv (mehrfach möglich)\n  \
-           --no-mcp              MCP komplett deaktivieren\n  \
-           --system TEXT         agenten-spezifischer Zusatz-System-Prompt (Pipe-Stage)\n  \
-           --system-file FILE    System-Prompt aus Datei (überschreibt --system)\n  \
-           --profile FILE        Config-Bündel (JSON) je Agent; explizite Flags gewinnen\n  \
-           --tui                 Terminal-UI (nur mit Feature `tui`)\n  \
-           --repl                interaktive Session erzwingen (auch bei gepiptem stdin; scriptbar)\n  \
-           --upgrade [X.Y.Z]     Selbst-Update (Feature `upgrade`): ohne Angabe die neueste\n  \
-                                 Release-Version, mit Angabe (auch `vX.Y.Z`) genau diese —\n  \
-                                 auch ein Downgrade. Ersetzt die laufende Binary\n  \
-           -h, --help / -V, --version\n\n\
-         HUMAN-IN-THE-LOOP: Im REPL/TUI stellt der Agent eine Rückfrage einfach als Antwort und\n  \
-           beendet seinen Zug; deine nächste Eingabe beantwortet sie, und er macht mit vollem\n  \
-           Gesprächsverlauf weiter — kein Sonderwerkzeug nötig. `--repl` macht die Session scriptbar\n  \
-           (Kommandos + Folge-Antworten via stdin).\n\n\
-         MCP: .mcp.json im Format {{\"mcpServers\": {{name: {{command, args, env, disabled}}}}}}.\n  \
-           Tools erscheinen namespaced als mcp__<server>__<tool>. Im REPL/TUI live umschaltbar.\n\n\
-         LLM-AUSWAHL (ohne --demo): AZURE_OPENAI_* -> Azure, OPENAI_API_KEY oder OPENAI_BASE_URL\n  \
-           -> OpenAI(-kompatibel), sonst Demo. Lokale Server (Ollama, LM Studio, vLLM, …):\n  \
-           OPENAI_BASE_URL=http://localhost:11434/v1 + OPENAI_MODEL setzen; API-Key optional."
-    )
-}
-
-/// Die Kurzfassung für `agentkit --help`: Betriebsarten und die Optionen des
-/// Alltags. Alles Weitere steht in [`cli_help_text`] (`agentkit --help all`).
-fn cli_help_kurz() -> String {
-    format!(
-        "agentkit {VERSION} — Claude-Code-artiges CLI/TUI für den agentkit-Agenten\n\n\
-         AUFRUF:\n  agentkit [OPTIONEN] [AUFTRAG …]\n\n\
-         BETRIEBSARTEN:\n  \
-           agentkit \"Frage\"        One-shot: Auftrag ausführen, Antwort streamen\n  \
-           agentkit                 interaktive Session (REPL); /help zeigt die Befehle\n  \
-           agentkit --tui           interaktives Terminal-UI (nur mit Feature `tui`)\n  \
-           agentkit work SUB        langes Vorhaben, überlebt den Prozess: `agentkit work --help`\n  \
-           agentkit viz             einen mit --trace geschriebenen Lauf im Browser ansehen\n  \
-           agentkit config          Konfiguration prüfen (show|path|init)\n\n\
-         HÄUFIGE OPTIONEN:\n  \
-           -w, --workspace DIR   Sandbox-/Arbeitsverzeichnis (Default: .)\n  \
-           -y, --yes             Shell-Befehle ohne Rückfrage ausführen\n  \
-           --mode M              nachfragen | auto (= -y) | plan (erst planen, dann freigeben)\n  \
-           -s, --strategy S      react (Default) | plan_execute (planen, dann Schritt für Schritt)\n  \
-           -c, --continue        jüngste Sitzung dieses Projekts fortsetzen\n  \
-           --resume              Sitzung aus der Liste auswählen\n  \
-           --model NAME          Modell überschreiben\n  \
-           --provider P          auto | azure | openai | anthropic | demo (Default: auto)\n  \
-           --demo                Demo-Modus erzwingen (netzfrei, ohne API-Key)\n  \
-           -p, --print           One-shot: nur die finale Antwort auf stdout (für Pipes)\n  \
-           --format T            text | json | stream-json\n  \
-           -f, --file DATEI      Datei als Kontext mitgeben (mehrfach möglich)\n  \
-           --dry-run             zerstörerische Schreibvorgänge blockieren\n  \
-           --trace DIR           Ereignisstrom mitschreiben — Grundlage für `agentkit viz`\n  \
-           --upgrade [X.Y.Z]     Selbst-Update (Feature `upgrade`)\n  \
-           -h, --help / -V, --version\n\n\
-         Kontext-Management, Gedächtnis (Wissensgraph), Sub-Agenten und Sitzungen laufen\n\
-         ohne Option mit.\n\n\
-         ALLES WEITERE: `agentkit --help all` — sämtliche Optionen, Unterkommandos (graph,\n\
-         skills, plugins, mcp-serve, acp, run, …), die Unix-Werkzeug-Optionen und Exit-Codes."
-    )
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::completions::{
+        COMPLETIONS_BASH, COMPLETIONS_FISH, COMPLETIONS_PWSH, COMPLETIONS_ZSH,
+    };
 
     fn v(xs: &[&str]) -> Vec<String> {
         xs.iter().map(|s| s.to_string()).collect()
@@ -8051,15 +7529,6 @@ mod tests {
 
     // ---------------------------------------------------------- work (Schritt 7/8)
 
-    /// Der Hilfetext muss den `work`-Abschnitt tragen — sonst weiß niemand ohne
-    /// `--features work`-Build, dass es das Verb gibt.
-    #[test]
-    fn cli_help_text_enthaelt_work_abschnitt() {
-        let text = cli_help_text();
-        assert!(text.contains("agentkit work"));
-        assert!(text.contains("agentkit work --help"));
-    }
-
     /// Das `viz`-Verb muss in der Hilfe stehen und seinen eigenen Hilfetext
     /// haben — er ist auch OHNE Feature `viz` einkompiliert, damit
     /// `agentkit viz --help` überall dasselbe erklärt.
@@ -8074,26 +7543,6 @@ mod tests {
         // wird unredigiert ausgeliefert.
         assert!(VIZ_HELP.contains("127.0.0.1"));
         assert!(VIZ_HELP.contains("Token"));
-    }
-
-    /// Alle vier Shell-Completion-Skripte müssen auch das Verb `viz` kennen.
-    #[test]
-    fn alle_completions_kennen_das_verb_viz() {
-        for (name, script) in [
-            ("bash", COMPLETIONS_BASH),
-            ("zsh", COMPLETIONS_ZSH),
-            ("fish", COMPLETIONS_FISH),
-            ("powershell", COMPLETIONS_PWSH),
-        ] {
-            assert!(
-                script.contains("viz"),
-                "{name}-Completion kennt 'viz' nicht"
-            );
-            assert!(
-                script.contains("--trace-file"),
-                "{name}-Completion kennt '--trace-file' nicht"
-            );
-        }
     }
 
     /// Die Netz-Optionen von `acp` stehen in der Hilfe und in allen vier
@@ -8113,62 +7562,6 @@ mod tests {
         }
     }
 
-    /// Alle vier Shell-Completion-Skripte müssen das Verb `work` kennen — sonst
-    /// tippt niemand `agentkit work …` per Tab fertig, obwohl es das Verb gibt.
-    #[test]
-    fn alle_completions_kennen_das_verb_work() {
-        for (name, script) in [
-            ("bash", COMPLETIONS_BASH),
-            ("zsh", COMPLETIONS_ZSH),
-            ("fish", COMPLETIONS_FISH),
-            ("powershell", COMPLETIONS_PWSH),
-        ] {
-            assert!(
-                script.contains("work"),
-                "{name}-Completion kennt 'work' nicht"
-            );
-        }
-    }
-
-    /// Phase 8 (Observability): alle vier Completion-Generatoren müssen auch
-    /// das neue `work watch`-Unterkommando anbieten, sonst tippt niemand es
-    /// per Tab fertig, obwohl es existiert.
-    #[test]
-    fn alle_completions_kennen_das_unterkommando_watch() {
-        for (name, script) in [
-            ("bash", COMPLETIONS_BASH),
-            ("zsh", COMPLETIONS_ZSH),
-            ("fish", COMPLETIONS_FISH),
-            ("powershell", COMPLETIONS_PWSH),
-        ] {
-            assert!(
-                script.contains("watch"),
-                "{name}-Completion kennt das Unterkommando 'watch' nicht"
-            );
-        }
-    }
-
-    /// Der Hilfetext muss `--upgrade` erwähnen — sonst weiß niemand ohne
-    /// Blick in den Quellcode, dass es den Selbst-Update gibt.
-    #[test]
-    fn cli_help_text_enthaelt_upgrade_option() {
-        assert!(cli_help_text().contains("--upgrade"));
-    }
-
-    /// Die Kurzhilfe (`agentkit --help`) muss den Weg zur vollständigen nennen
-    /// und `--upgrade` tragen — der Release-Smoke-Test sucht es in `--help`.
-    #[test]
-    fn kurzhilfe_verweist_auf_die_vollstaendige() {
-        let kurz = cli_help_kurz();
-        assert!(kurz.contains("agentkit --help all"));
-        assert!(kurz.contains("--upgrade"));
-        assert!(kurz.contains("agentkit work --help"));
-        assert!(
-            kurz.lines().count() < cli_help_text().lines().count() / 3,
-            "die Kurzhilfe soll kurz bleiben"
-        );
-    }
-
     /// Angenommen, aber nicht mehr beworben: `--memory` und die Kurzformen.
     #[test]
     fn hilfe_bewirbt_memory_und_strategie_kurzformen_nicht() {
@@ -8183,23 +7576,6 @@ mod tests {
                 .as_deref(),
             Some("m.jsonl")
         );
-    }
-
-    /// Alle vier Shell-Completion-Skripte müssen `--upgrade` kennen — sonst
-    /// tippt niemand es per Tab fertig, obwohl die Option existiert.
-    #[test]
-    fn alle_completions_kennen_die_option_upgrade() {
-        for (name, script) in [
-            ("bash", COMPLETIONS_BASH),
-            ("zsh", COMPLETIONS_ZSH),
-            ("fish", COMPLETIONS_FISH),
-            ("powershell", COMPLETIONS_PWSH),
-        ] {
-            assert!(
-                script.contains("upgrade"),
-                "{name}-Completion kennt 'upgrade' nicht"
-            );
-        }
     }
 
     // Das Verhalten OHNE Feature `work` (Exit 1, deutsche Meldung auf stderr)
@@ -8693,15 +8069,9 @@ done"#;
     // Fixtures stammen einmalig aus der gebauten Binary und werden nie
     // neu erzeugt, um einen Test grün zu machen.
 
-    /// Ersetzt die Versionsnummer im Kopf der Hilfe, damit ein Versions-Bump
-    /// die Fixtures nicht bricht.
-    fn ohne_version(text: &str) -> String {
-        text.replacen(&format!("agentkit {VERSION} "), "agentkit <VERSION> ", 1)
-    }
-
     /// Vergleicht byte-genau und nennt die erste abweichende Zeile — ein
     /// `assert_eq!` über 11 KB Text wäre unlesbar.
-    fn pruefe_golden(fixture: &str, ist: &str, soll: &str) {
+    pub(super) fn pruefe_golden(fixture: &str, ist: &str, soll: &str) {
         // `.gitattributes` legt für `.txt` keine Zeilenenden fest; ein
         // Windows-Checkout mit `core.autocrlf` liefert die Fixture mit CRLF.
         let soll = soll.replace("\r\n", "\n");
@@ -8720,26 +8090,6 @@ done"#;
         }
     }
 
-    // `println!` hängt ein `\n` an: die Fixture ist genau das, was die
-    // Binary auf stdout schreibt.
-    #[test]
-    fn golden_hilfe_kurz() {
-        pruefe_golden(
-            "hilfe_kurz.txt",
-            &ohne_version(&format!("{}\n", cli_help_kurz())),
-            include_str!("golden/hilfe_kurz.txt"),
-        );
-    }
-
-    #[test]
-    fn golden_hilfe_alle() {
-        pruefe_golden(
-            "hilfe_alle.txt",
-            &ohne_version(&format!("{}\n", cli_help_text())),
-            include_str!("golden/hilfe_alle.txt"),
-        );
-    }
-
     #[test]
     fn golden_viz_hilfe() {
         pruefe_golden(
@@ -8747,35 +8097,6 @@ done"#;
             &format!("{VIZ_HELP}\n"),
             include_str!("golden/viz_hilfe.txt"),
         );
-    }
-
-    /// `emit_completions` druckt die Skripte mit `print!`, also ohne Zusatz.
-    #[test]
-    fn golden_completions() {
-        for (fixture, ist, soll) in [
-            (
-                "completions_bash.txt",
-                COMPLETIONS_BASH,
-                include_str!("golden/completions_bash.txt"),
-            ),
-            (
-                "completions_zsh.txt",
-                COMPLETIONS_ZSH,
-                include_str!("golden/completions_zsh.txt"),
-            ),
-            (
-                "completions_fish.txt",
-                COMPLETIONS_FISH,
-                include_str!("golden/completions_fish.txt"),
-            ),
-            (
-                "completions_powershell.txt",
-                COMPLETIONS_PWSH,
-                include_str!("golden/completions_powershell.txt"),
-            ),
-        ] {
-            pruefe_golden(fixture, ist, soll);
-        }
     }
 
     /// Der Inhalt eines Feldes als Debug-Text. `Args` hat kein `Debug`, und
