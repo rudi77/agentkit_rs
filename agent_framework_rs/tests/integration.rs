@@ -2473,6 +2473,28 @@ fn doc_ingest_ist_bei_unveraenderter_quelle_ein_no_op() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Der absolute Pfad einer Quelle kann anders geschrieben sein als der
+/// (kanonisierte) Workspace und trotzdem denselben Ort meinen — hier über
+/// einen Symlink auf den Workspace, unter Windows genügt ein Kurzname im Pfad.
+/// Es bleibt dieselbe Quelle: kein „fremdes Bundle", nichts neu geschrieben.
+#[test]
+#[cfg(unix)]
+fn doc_ingest_erkennt_die_quelle_auch_ueber_einen_symlink_auf_den_workspace() {
+    let (dir, _) = doc_ingest_sandbox("docingest_link", "# 1 A\n\nEins.\n\n# 2 B\n\nZwei.\n");
+    let link = dir.with_extension("link");
+    std::fs::remove_file(&link).ok();
+    std::os::unix::fs::symlink(&dir, &link).unwrap();
+    let tools = CodingTools::new(link.to_str().unwrap(), false);
+    tools.doc_ingest("vertrag.md", None).unwrap();
+
+    let absolut = link.join("vertrag.md");
+    let out = tools.doc_ingest(absolut.to_str().unwrap(), None).unwrap();
+    assert!(out.contains("bereits zerlegt und unverändert"), "{out}");
+
+    std::fs::remove_file(&link).ok();
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Ersetzt der Nutzer die Quelle unter gleichem Namen, entsteht das Bundle neu:
 /// keine liegengebliebenen alten Abschnitte, fremde Dateien daneben bleiben,
 /// und das Ergebnis sagt, dass früher Gelesenes nicht mehr gilt.
