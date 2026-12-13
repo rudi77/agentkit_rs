@@ -5869,7 +5869,7 @@ fn emit_pdf_text(_path: Option<&str>) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::args::{META_OPTIONEN, OPTIONEN_MIT_WERT, OPTIONEN_OHNE_WERT};
+    use crate::args::{Sicht, META_OPTIONEN, OPTIONEN};
     use crate::completions::{
         COMPLETIONS_BASH, COMPLETIONS_FISH, COMPLETIONS_PWSH, COMPLETIONS_ZSH,
     };
@@ -6810,6 +6810,11 @@ done"#;
             "--usage-file",
             "--ws",
         ];
+        let versteckt: Vec<&str> = OPTIONEN
+            .iter()
+            .filter(|o| matches!(o.sicht, Sicht::Versteckt))
+            .flat_map(|o| o.namen.iter().copied())
+            .collect();
         let erwartet: &[(&str, &[&str], &[&str])] = &[
             (
                 "--help all",
@@ -6819,13 +6824,9 @@ done"#;
                     "--graph-scope",
                     "--protect-paths",
                     "--sub-rules",
-                    // Bewusst (siehe Doku an `cli_help_text`).
-                    "--memory",
-                    "--plain",
-                    "--plan",
-                    "--react",
                 ],
-                &[],
+                // Bewusst (siehe Doku an `cli_help_text`).
+                &versteckt,
             ),
             ("bash", COMPLETIONS_LUECKE, &[]),
             ("zsh", COMPLETIONS_LUECKE, &[]),
@@ -6843,11 +6844,10 @@ done"#;
             fish_optionen(),
             options_woerter(abschnitt(COMPLETIONS_PWSH, "$opts = @(", "\n    )")),
         ];
-        let alle: Vec<&str> = OPTIONEN_MIT_WERT
+        let alle: Vec<&str> = OPTIONEN
             .iter()
-            .chain(OPTIONEN_OHNE_WERT)
-            .chain(META_OPTIONEN)
-            .copied()
+            .flat_map(|o| o.namen.iter().copied())
+            .chain(META_OPTIONEN.iter().copied())
             .collect();
         for ((sicht, gemeinsam, eigen), woerter) in erwartet.iter().zip(&sichten) {
             let mut soll: Vec<&str> = gemeinsam.iter().chain(eigen.iter()).copied().collect();
