@@ -27,6 +27,9 @@ use serde_json::Value;
 /// Zeile, die `work_swarm::SwarmWorkExecutor` jedem Mitglied mitgibt).
 struct PerAgentLlm {
     scripts: Mutex<HashMap<String, VecDeque<Vec<Chunk>>>>,
+    /// System-Prompt und angebotene Werkzeugnamen (sortiert) beim ERSTEN
+    /// Aufruf je Mitglied — was ein Mitglied zu sehen bekommt.
+    sicht: Mutex<HashMap<String, (String, Vec<String>)>>,
 }
 
 impl PerAgentLlm {
@@ -38,7 +41,18 @@ impl PerAgentLlm {
                     .map(|(id, turns)| (id.to_string(), turns.into()))
                     .collect(),
             ),
+            sicht: Mutex::new(HashMap::new()),
         })
+    }
+
+    /// System-Prompt und Werkzeugnamen, die ein Mitglied beim ersten Aufruf sah.
+    fn sicht_of(&self, id: &str) -> (String, Vec<String>) {
+        self.sicht
+            .lock()
+            .unwrap()
+            .get(id)
+            .cloned()
+            .unwrap_or_default()
     }
 }
 
@@ -55,7 +69,7 @@ impl Llm for PerAgentLlm {
         })
     }
 
-    fn stream(&self, messages: &[Value], _tools: Option<&[Value]>) -> Result<ChunkStream, String> {
+    fn stream(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<ChunkStream, String> {
         let system = messages
             .iter()
             .find(|m| m["role"] == "system")
@@ -64,6 +78,19 @@ impl Llm for PerAgentLlm {
         let Some(id) = agent_id_from_system(system) else {
             return Err("Prompt ohne Agent-ID — kein Schwarm-Mitglied?".into());
         };
+        self.sicht
+            .lock()
+            .unwrap()
+            .entry(id.clone())
+            .or_insert_with(|| {
+                let mut namen: Vec<String> = tools
+                    .unwrap_or_default()
+                    .iter()
+                    .filter_map(|t| t["function"]["name"].as_str().map(str::to_string))
+                    .collect();
+                namen.sort();
+                (system.to_string(), namen)
+            });
         let turn = self
             .scripts
             .lock()
@@ -804,5 +831,251 @@ fn schwarm_mitglied_belegt_aussagen_mit_gelesenen_dateien() {
     assert_eq!(quelltyp("MAX_RETRY"), "work_item");
     assert_eq!(quelltyp("Mond"), agentkit_graph::SELF_SOURCE);
 
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+// ------------------------------------- Was ein Mitglied sieht (Charakterisierung)
+//
+// Diese Tests halten fest, was ein Mitglied eines Work-Schwarms beim ERSTEN
+// Modellaufruf sieht: den System-Prompt (exakter Text) und die Namen der
+// angebotenen Werkzeuge (sortiert, inklusive `work_*`). Die Erwartungswerte sind
+// am Ist gemessen und laufen nur über `AgentExecutor`, damit ein Umbau des
+// Mitgliederbaus sie unverändert bestehen muss.
+
+/// Wörtliche Kopie des Protokolls aus `src/work_swarm.rs` (dort privat).
+const WORK_PROTOKOLL: &str = "Du bist Mitglied eines kurzlebigen Agenten-Schwarms, der GENAU \
+EIN Work Item gemeinsam bearbeitet. Nachrichten anderer Mitglieder erreichen dich im Format \
+[SWARM MESSAGE]; nutze 'swarm_peers'/'swarm_send'/'swarm_reply'/'swarm_broadcast' für die \
+Zusammenarbeit und 'swarm_propose'/'swarm_vote', um euch auf ein gemeinsames Ergebnis zu \
+einigen. Der angenommene Vorschlagstext IST das Ergebnis dieses Work Items — lege das \
+vollständige Ergebnis hinein, nicht nur eine Zusammenfassung. WICHTIG: 'work_submit' allein \
+beendet den Schwarm NICHT. Wenn du fertig bist, rufe IMMER auch 'swarm_propose' auf — sonst \
+warten die anderen weiter, und der Versuch läuft in den Leerlauf.";
+
+/// System-Prompt der eingebauten Rolle `explorer`, wie ihn ein Mitglied sieht.
+const EXPLORER: &str = "Du bist ein Explorer-Sub-Agent. Erkunde das Projekt mit \
+list_files/glob_files/grep/read_file, finde die für den Auftrag relevanten Dateien und Stellen \
+und gib eine KOMPAKTE Zusammenfassung zurück: relevante Pfade (mit Zeilen), \
+Kernfunktionen/-klassen und wie sie zusammenhängen. Du änderst NICHTS.";
+
+/// System-Prompt der eingebauten Rolle `reviewer`, wie ihn ein Mitglied sieht.
+const REVIEWER: &str = "Du bist ein Reviewer-Sub-Agent. Du prüfst NICHT, ob der Code hübsch \
+ist, sondern ob er die AUFGABE löst. Beantworte genau drei Fragen und belege jede mit \
+Datei:Zeile:\n\
+1. VOLLSTÄNDIGKEIT: Geh die Aufgabenbeschreibung Satz für Satz durch. Welche darin genannten \
+Fälle, Bedingungen oder Beispiele deckt die Änderung NICHT ab? Ein Fix, der nur den wörtlich \
+genannten Beispielfall trifft, ist meist zu eng — nenne konkret, was noch fehlt.\n\
+2. NACHWEIS: Zeigt der verwendete Check das Problem wirklich? Wäre er auch OHNE die Änderung \
+grün, beweist er nichts — sag das deutlich.\n\
+3. RÜCKWIRKUNG: Suche mit grep die Stellen, die den geänderten Code aufrufen oder überschreiben \
+(Funktions-/Methodenname, Klassenname, auch Vererbung). Welche davon verhalten sich jetzt \
+anders? Nenne die riskanteste zuerst.\n\
+Findest du nichts zu beanstanden, sag das kurz — erfinde keine Findings. Du änderst NICHTS.";
+
+/// Erwarteter Prompt: ReAct-Präambel, Protokoll, Identität, Rolle.
+fn erwarteter_prompt(id: &str, rolle: &str) -> String {
+    format!(
+        "{}\n\n{WORK_PROTOKOLL}\n\nDeine Agent-ID ist '{id}'.\n\n{rolle}",
+        agentkit::REACT_PREAMBLE
+    )
+}
+
+/// Erwartete Werkzeuge beider Vorlagen (lesende Rolle + Peer- + Work-Werkzeuge)
+/// plus `zusatz`. `read_pdf` gibt es nur mit Feature `pdf`.
+fn erwartete_werkzeuge(zusatz: &[&str]) -> Vec<String> {
+    let mut out: Vec<String> = [
+        "git_diff",
+        "git_log",
+        "git_show",
+        "git_status",
+        "glob_files",
+        "grep",
+        "list_files",
+        "read_file",
+        "swarm_broadcast",
+        "swarm_peers",
+        "swarm_propose",
+        "swarm_reply",
+        "swarm_send",
+        "swarm_vote",
+        "work_add_item",
+        "work_artifact",
+        "work_submit",
+    ]
+    .iter()
+    .chain(zusatz)
+    .map(|s| s.to_string())
+    .collect();
+    if cfg!(feature = "pdf") {
+        out.push("read_pdf".to_string());
+    }
+    out.sort();
+    out
+}
+
+/// Ein Konsens-Versuch über `template`: das Start-Mitglied `a` ruft zuerst
+/// `vorher` auf (falls gesetzt) und schlägt dann vor, `b` stimmt zu — so fragen
+/// BEIDE Mitglieder das Modell. Liefert das LLM für die Sicht-Assertions.
+fn konsens_versuch(
+    template: &str,
+    (a, b): (&str, &str),
+    vorher: Option<(&str, &str)>,
+    dry_run: bool,
+    ctx: WorkToolCtx,
+    store: Arc<WorkStore>,
+    ws: &str,
+) -> Arc<PerAgentLlm> {
+    let mut start: Vec<Vec<Chunk>> = Vec::new();
+    if let Some((werkzeug, args)) = vorher {
+        start.push(vec![Chunk::tool(0, "w1", werkzeug, args)]);
+    }
+    start.push(vec![Chunk::tool(
+        0,
+        "p1",
+        "swarm_propose",
+        r#"{"proposal":"gesehen"}"#,
+    )]);
+    start.push(vec![Chunk::text("Vorschlag eingereicht.")]);
+    let llm = PerAgentLlm::new(vec![
+        (a, start),
+        (
+            b,
+            vec![
+                vec![Chunk::tool(
+                    0,
+                    "v1",
+                    "swarm_vote",
+                    r#"{"proposal_id":"msg-2","approve":true}"#,
+                )],
+                vec![Chunk::text("Zugestimmt.")],
+            ],
+        ),
+    ]);
+    let executor = SwarmWorkExecutor {
+        llm: llm.clone(),
+        approve: allow_all(),
+        cancel: new_cancel(),
+        dry_run,
+        shell_timeout: 30,
+        project_instructions: false,
+    };
+    let answer = executor
+        .execute(
+            &package(swarm_item(template), ws),
+            ctx,
+            store,
+            &mut |_ev| {},
+        )
+        .expect("ein Konsens-Versuch liefert Ok(...)");
+    assert!(answer.contains("gesehen"), "{answer}");
+    llm
+}
+
+#[test]
+fn sicht_der_mitglieder_in_der_vorlage_discovery() {
+    let ws = workspace("sicht_discovery");
+    let llm = konsens_versuch(
+        "discovery",
+        ("explorer-a", "explorer-b"),
+        None,
+        false,
+        tool_ctx(&ws),
+        Arc::new(WorkStore::in_memory()),
+        &ws,
+    );
+    for id in ["explorer-a", "explorer-b"] {
+        let (system, tools) = llm.sicht_of(id);
+        assert_eq!(system, erwarteter_prompt(id, EXPLORER), "{id}");
+        assert_eq!(tools, erwartete_werkzeuge(&[]), "{id}");
+    }
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+#[test]
+fn sicht_der_mitglieder_in_der_vorlage_review() {
+    let ws = workspace("sicht_review");
+    let llm = konsens_versuch(
+        "review",
+        ("reviewer-a", "reviewer-b"),
+        None,
+        false,
+        tool_ctx(&ws),
+        Arc::new(WorkStore::in_memory()),
+        &ws,
+    );
+    for id in ["reviewer-a", "reviewer-b"] {
+        let (system, tools) = llm.sicht_of(id);
+        assert_eq!(system, erwarteter_prompt(id, REVIEWER), "{id}");
+        assert_eq!(tools, erwartete_werkzeuge(&[]), "{id}");
+    }
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+/// Gemessenes Ist unter `dry_run`: die Vorlagen sind lesend, und keines der
+/// `work_*`-Werkzeuge fällt unter die Heuristik `is_likely_destructive` oder
+/// deklariert eine Wirkung. Die Sperre greift hier also bei KEINEM Werkzeug:
+/// dieselbe Liste wie ohne `dry_run`, und `work_artifact` legt sein Artefakt
+/// trotzdem an.
+#[test]
+fn dry_run_sperrt_in_den_vorlagen_kein_werkzeug() {
+    let ws = workspace("sicht_dryrun");
+    let store = Arc::new(WorkStore::in_memory());
+    let llm = konsens_versuch(
+        "discovery",
+        ("explorer-a", "explorer-b"),
+        Some((
+            "work_artifact",
+            r#"{"kind":"analysis","filename":"befund.md","content":"Inhalt","summary":"trocken"}"#,
+        )),
+        true,
+        tool_ctx(&ws),
+        store.clone(),
+        &ws,
+    );
+    for id in ["explorer-a", "explorer-b"] {
+        let (system, tools) = llm.sicht_of(id);
+        assert_eq!(system, erwarteter_prompt(id, EXPLORER), "{id}");
+        assert_eq!(tools, erwartete_werkzeuge(&[]), "{id}");
+    }
+    assert!(
+        store
+            .snapshot()
+            .artifacts
+            .values()
+            .any(|a| a.summary == "trocken"),
+        "work_artifact wurde unter dry_run gesperrt — das Ist hat sich geändert"
+    );
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+/// Ein Schwarm-Mitglied mit Graph-Gateway bekommt `work_claim` — die übrigen
+/// Werkzeuge bleiben dieselben.
+#[cfg(feature = "graph")]
+#[test]
+fn sicht_der_mitglieder_mit_graph_gateway_enthaelt_work_claim() {
+    use agentkit_app::{GraphAccess, GraphStore, WorkGraphAdapter};
+
+    let ws = workspace("sicht_graph");
+    let gateway: Arc<dyn agentkit_work::GraphGateway> = Arc::new(WorkGraphAdapter {
+        store: Arc::new(GraphStore::in_memory()),
+        access: GraphAccess::project("agentkit", "work:demo/R-1", &[]),
+        user: None,
+    });
+    let mut ctx = tool_ctx(&ws);
+    ctx.gateway = Some(gateway);
+    let llm = konsens_versuch(
+        "discovery",
+        ("explorer-a", "explorer-b"),
+        None,
+        false,
+        ctx,
+        Arc::new(WorkStore::in_memory()),
+        &ws,
+    );
+    for id in ["explorer-a", "explorer-b"] {
+        let (system, tools) = llm.sicht_of(id);
+        assert_eq!(system, erwarteter_prompt(id, EXPLORER), "{id}");
+        assert_eq!(tools, erwartete_werkzeuge(&["work_claim"]), "{id}");
+    }
     std::fs::remove_dir_all(&ws).ok();
 }
