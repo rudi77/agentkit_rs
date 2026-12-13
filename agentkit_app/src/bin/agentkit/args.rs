@@ -4,7 +4,7 @@ use agentkit::{
     run_strategy_from_str, strategy_from_str, ExitCode, OutputFormat, RunStrategy, Strategy,
 };
 
-use super::PLUGIN_DIR_KEY;
+use super::verben::PLUGIN_DIR_KEY;
 
 #[derive(Clone)]
 pub(super) struct Args {
