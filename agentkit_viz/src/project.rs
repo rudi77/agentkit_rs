@@ -435,6 +435,11 @@ pub fn label_of(data: &TraceData) -> String {
             None => format!("Fehler: {}", kurz(error, 80)),
         },
         TraceData::Plan(steps) => format!("Plan mit {} Schritt(en)", steps.len()),
+        TraceData::Planning(p) => format!(
+            "Planung mit {} Schritt(en): {}",
+            p.steps.len(),
+            kurz(&p.approach, 80)
+        ),
         TraceData::Final(t) => kurz(t, 100),
         TraceData::Cancelled { where_ } => format!("abgebrochen ({where_})"),
         TraceData::BackgroundResult { id, kind, result } => {

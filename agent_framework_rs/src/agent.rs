@@ -923,8 +923,8 @@ impl Agent {
                     on_event(AgentEvent::structured(
                         CTX_EVENTS,
                         json!({ "step": step, "events": [{
-                            "type": "render_over_budget",
-                            "detail": e,
+                            "event_type": "render_over_budget",
+                            "payload": { "detail": e },
                         }] }),
                         -1,
                         "",

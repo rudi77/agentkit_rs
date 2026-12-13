@@ -74,6 +74,9 @@ pub enum TraceData {
         error: String,
     },
     Plan(Vec<PlanStep>),
+    /// Ergebnis des nicht-ausführenden Planning Mode (Spiegel von
+    /// `agentkit::planning::PlanningOutput`).
+    Planning(PlanningOutput),
     Final(String),
     Cancelled {
         where_: String,
@@ -116,6 +119,28 @@ pub struct TokenUsage {
 pub struct PlanStep {
     pub step: String,
     pub status: String,
+}
+
+/// Spiegel von `agentkit::planning::PlanningOutput`. Listen sind `default`,
+/// weil der Kern sie ebenfalls so liest — ein Plan ohne Regeln ist gültig.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanningOutput {
+    pub approach: String,
+    #[serde(default)]
+    pub constraints: Vec<String>,
+    #[serde(default)]
+    pub rules: Vec<String>,
+    #[serde(default)]
+    pub steps: Vec<PlanningStep>,
+}
+
+/// Spiegel von `agentkit::planning::PlanningStep`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PlanningStep {
+    pub id: String,
+    pub step: String,
+    #[serde(default)]
+    pub depends_on: Vec<String>,
 }
 
 impl TraceEvent {

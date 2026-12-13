@@ -3270,9 +3270,11 @@ fn restrict_tools(built: &mut Built, auswahl: &str) {
                 .join(", ")
         );
     }
-    let behalten = |n: &str| keep.iter().any(|k| k == n);
-    built.agent.tools.retain(behalten);
-    built.mcp_base.retain(behalten);
+    let behalten = move |n: &str| keep.iter().any(|k| k == n);
+    built.agent.tools.retain(&behalten);
+    built.mcp_base.retain(&behalten);
+    // Die Basis hat keine MCP-Tools — `/mcp on|off` brächte sonst alle zurück.
+    built.hub.retain_tools(behalten);
 }
 
 static TOOLS_GEWARNT: AtomicBool = AtomicBool::new(false);
@@ -3439,12 +3441,7 @@ fn build_full_agent(args: &Args, pal: Pal, hub: Arc<McpHub>, approve: Option<App
         shell_timeout: args.shell_timeout,
         dry_run: args.dry_run,
         extra_tools: extras.build(),
-        // Mit Kontext-Management bekommt JEDER Helfer (Sub-Agent, Schwarm-Mitglied) einen
-        // eigenen, nicht persistenten Kontext. Ohne das hätte der Orchestrator
-        // sein Kontext-Management und die Helfer nicht — die Arbeit, die den
-        // Kontext wirklich aufbläht, machen aber sie. Enger als das Budget des
-        // Haupt-Agenten: ein Helfer erledigt eine abgegrenzte Aufgabe.
-        helper_ctx_budget: ctx_aktiv(args).then(|| (args.ctx_budget / 3).max(8_000)),
+        helper_ctx_budget: helper_ctx_budget(args),
         project_instructions: args.project_instructions,
     };
     let (mut agent, plan, skills, roles, mut mcp_base, coding) =
@@ -3702,6 +3699,15 @@ fn ctx_aktiv(args: &Args) -> bool {
 #[cfg(not(feature = "ctxman"))]
 fn ctx_aktiv(_args: &Args) -> bool {
     false
+}
+
+/// Mit Kontext-Management bekommt JEDER Helfer (Sub-Agent, Schwarm-Mitglied) einen
+/// eigenen, nicht persistenten Kontext. Ohne das hätte der Orchestrator
+/// sein Kontext-Management und die Helfer nicht — die Arbeit, die den
+/// Kontext wirklich aufbläht, machen aber sie. Enger als das Budget des
+/// Haupt-Agenten: ein Helfer erledigt eine abgegrenzte Aufgabe.
+fn helper_ctx_budget(args: &Args) -> Option<u32> {
+    ctx_aktiv(args).then(|| (args.ctx_budget / 3).max(8_000))
 }
 
 /// Klinkt ctxman als Context-Manager ein (`--ctx DIR`, Feature `ctxman`) — die
@@ -5969,7 +5975,8 @@ fn launch_tui(args: &Args) -> std::io::Result<()> {
             ask_approval: !args.yes,
             mcp_config: args.mcp_config.clone(),
             mcp_enable: args.mcp_enable.clone(),
-            no_mcp: args.no_mcp,
+            // `--tools none`: wie im CLI auch keine MCP-Server starten.
+            no_mcp: args.no_mcp || args.tools_none(),
             system: args.system.clone(),
             tool_system: agentkit_app::tool_system(!args.no_swarm, graph_active(args)),
             ctx: tui_ctx.0,
@@ -5991,6 +5998,11 @@ fn launch_tui(args: &Args) -> std::io::Result<()> {
                 .as_deref()
                 .and_then(open_trace)
                 .map(|sink| sink.writer),
+            dry_run: args.dry_run,
+            verify: args.verify,
+            shell_timeout: args.shell_timeout,
+            helper_ctx_budget: helper_ctx_budget(args),
+            tools: args.tools.clone(),
         })
     }
     #[cfg(not(feature = "tui"))]
@@ -6769,6 +6781,13 @@ fn work_frontend_tools(
             "[WARN] --graph ignoriert — Binary ohne Feature `graph` gebaut \
              (cargo build --features graph)."
         );
+    }
+    // Mit Graph braucht `work_claim` das Belegbuch des Versuchs, sonst bleibt
+    // jede Aussage unbelegt und nicht promotbar (`work_graph`-Moduldoku).
+    #[cfg(feature = "graph")]
+    if graph_gateway.is_some() {
+        let tools = agentkit_app::work_graph::with_attempt_evidence(extras.build());
+        return (Some(tools), graph_gateway);
     }
     (extras.build(), graph_gateway)
 }
@@ -8286,6 +8305,97 @@ mod tests {
         std::fs::remove_dir_all(&ws_dir).ok();
     }
 
+    /// #142: Mit Graph hängt `work_frontend_tools` das Belegbuch des Versuchs
+    /// ein — sonst bliebe jede Aussage eines Work-Agenten unbelegt und nie
+    /// promotbar. Geprüft am Ergebnis: eine aus einem Tool-Ergebnis zitierte
+    /// Aussage bekommt die fremde Quelle `work_item`.
+    #[cfg(all(feature = "work", feature = "graph"))]
+    #[test]
+    fn work_agent_bekommt_ein_belegbuch_fuer_work_claim() {
+        use agentkit::testing::FakeLlm;
+        use agentkit::{ExtraToolCtx, RunHandle};
+
+        let graph_dir =
+            std::env::temp_dir().join(format!("agentkit_bin_work_belege_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&graph_dir);
+        std::fs::create_dir_all(&graph_dir).unwrap();
+        let (extra_tools, graph_gateway) = work_frontend_tools(
+            true,
+            Some(graph_dir.to_str().unwrap()),
+            false,
+            None,
+            None,
+            &v(&["run", "demo"]),
+        );
+        let ws_dir = std::env::temp_dir().join(format!(
+            "agentkit_bin_work_belege_ws_{}",
+            std::process::id()
+        ));
+
+        // Dieselbe Reihenfolge wie im Executor: Coding-Tools, Work-Tools,
+        // dann die Frontend-Tools.
+        let mut reg = ToolRegistry::new();
+        reg.add_arc(
+            "read_file",
+            "liest eine Datei",
+            serde_json::json!({"type": "object"}),
+            Arc::new(|_| Ok("Die Konstante MAX_RETRY steht auf fuenf Versuche.".to_string())),
+        );
+        agentkit_work::register_work_tools(
+            &mut reg,
+            Arc::new(agentkit_work::WorkStore::in_memory()),
+            agentkit_work::WorkToolCtx {
+                run_id: "R-1".to_string(),
+                work_item_id: "W-1".to_string(),
+                attempt_id: "A-1".to_string(),
+                agent_id: "worker-1".to_string(),
+                max_attempts: 3,
+                artifacts_dir: PathBuf::from("artefakte"),
+                submission: Arc::new(std::sync::Mutex::new(None)),
+                project_id: "demo".to_string(),
+                repository_revision: None,
+                gateway: graph_gateway,
+                verifies: None,
+            },
+        );
+        let run = RunHandle::new();
+        let llm: Arc<dyn Llm> = Arc::new(FakeLlm::new(vec![]));
+        let mcp = Arc::new(McpHub::empty());
+        let coding = CodingTools::new(ws_dir.to_str().unwrap(), false);
+        extra_tools.expect("mit Graph gibt es Tools")(
+            &mut reg,
+            &ExtraToolCtx {
+                run: &run,
+                llm: &llm,
+                coding: &coding,
+                mcp: &mcp,
+                skills: None,
+                roles: &[],
+                dry_run: false,
+                helper_ctx_budget: None,
+            },
+        );
+
+        reg.call("read_file", serde_json::json!({"path": "notiz.txt"}))
+            .unwrap();
+        reg.call(
+            "work_claim",
+            serde_json::json!({"claims": [{
+                "subject": "MAX_RETRY", "predicate": "steht auf", "object": "fuenf",
+                "excerpt": "Konstante MAX_RETRY steht auf fuenf Versuche"
+            }]}),
+        )
+        .unwrap();
+
+        let graph = agentkit_app::GraphStore::open(graph_dir.to_str().unwrap()).unwrap();
+        let index = graph.snapshot();
+        let typen: Vec<&str> = index.sources().map(|s| s.source_type.as_str()).collect();
+        assert_eq!(typen, vec!["work_item"]);
+
+        std::fs::remove_dir_all(&graph_dir).ok();
+        std::fs::remove_dir_all(&ws_dir).ok();
+    }
+
     /// Ein transienter Modellfehler in einem Schwarm-Mitglied oder Sub-Agenten
     /// darf den Lauf des Orchestrators nicht als API-Fehler abstempeln — sonst
     /// verwirft `classify_outcome` ein gültiges Ergebnis (Exit 2, leeres stdout).
@@ -8527,5 +8637,52 @@ mod tests {
             pruefe(&["--port=0", "--open"]).unwrap(),
             v(&["--port", "0", "--open"])
         );
+    }
+
+    /// #148: `--tools` gilt auch nach `/mcp on|off`. Ein MCP-Server als
+    /// `sh`-Skript, der zwei Tools anbietet, zunächst aus.
+    #[cfg(unix)]
+    #[test]
+    fn tools_auswahl_gilt_nach_mcp_umschalten() {
+        let skript = r#"while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -n "$id" ] || continue
+  case "$line" in
+    *'"tools/list"'*) r='{"tools":[{"name":"a","inputSchema":{"type":"object"}},{"name":"b","inputSchema":{"type":"object"}}]}' ;;
+    *) r='{}' ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$r"
+done"#;
+        let spec = agentkit::McpServerSpec {
+            name: "srv".to_string(),
+            command: "sh".to_string(),
+            args: vec!["-c".to_string(), skript.to_string()],
+            env: Vec::new(),
+            disabled: false,
+            tools: Vec::new(),
+        };
+        let hub = Arc::new(McpHub::connect(vec![spec], |_| false, true));
+        assert!(hub.servers[0].is_connected(), "{:?}", hub.servers[0].error);
+        let llm: Arc<dyn Llm> = Arc::new(agentkit::testing::FakeLlm::new(vec![]));
+        let mut agent = Agent::builder(llm.clone()).build();
+        let mcp_base = hub.apply(&mut agent);
+        let mut built = Built {
+            agent,
+            plan: Plan::new(),
+            skills: None,
+            roles: Vec::new(),
+            hub: hub.clone(),
+            mcp_base,
+            model_label: "test".to_string(),
+            model: Arc::new(agentkit::SwitchLlm::new(llm, "test")),
+            perms: Arc::new(Mutex::new(Permissions::default())),
+            coding: None,
+        };
+
+        restrict_tools(&mut built, "mcp__srv__a");
+        hub.set_enabled("srv", true).unwrap();
+        hub.rewire(&mut built.agent, &built.mcp_base);
+
+        assert_eq!(built.agent.tools.names(), ["mcp__srv__a"]);
     }
 }

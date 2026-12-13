@@ -446,6 +446,69 @@ fn zeitueberschreitung_wird_als_limit_klassifiziert_nicht_als_fehler() {
     std::fs::remove_dir_all(&ws).ok();
 }
 
+/// Ctrl-C während eines Schwarm-Versuchs beendet auch einen LAUFENDEN Befehl
+/// eines Mitglieds (#143). Die Vorlagen sind lesend, `run_shell` haben sie
+/// nicht — aber die `git_*`-Tools starten genauso einen Kindprozess und lesen
+/// denselben Stop-Knopf. Vorher bekamen die Mitglieder `CodingTools` ohne
+/// Lauf-Kontext; das Herunterfahren wartete auf das git-Timeout (30 s).
+///
+/// Den hängenden Befehl erzeugt ein FIFO als `.git/index`: `git status` blockiert
+/// beim Öffnen, bis ein Schreiber kommt — also nie. `#[cfg(unix)]`, weil es
+/// `mkfifo` nur dort gibt.
+#[test]
+#[cfg(unix)]
+fn ctrl_c_beendet_laufenden_befehl_eines_mitglieds() {
+    let ws = workspace("ctrl_c");
+    let git_init = std::process::Command::new("git")
+        .args(["init", "-q", &ws])
+        .status()
+        .expect("git fehlt");
+    assert!(git_init.success());
+    let index = std::path::Path::new(&ws).join(".git").join("index");
+    let _ = std::fs::remove_file(&index);
+    let mkfifo = std::process::Command::new("mkfifo")
+        .arg(&index)
+        .status()
+        .expect("mkfifo fehlt");
+    assert!(mkfifo.success());
+
+    let llm = PerAgentLlm::new(vec![(
+        "explorer-a",
+        vec![
+            vec![Chunk::tool(0, "g1", "git_status", "{}")],
+            vec![Chunk::text("fertig")],
+        ],
+    )]);
+    let cancel = new_cancel();
+    let executor = SwarmWorkExecutor {
+        llm,
+        approve: allow_all(),
+        cancel: cancel.clone(),
+        dry_run: false,
+        shell_timeout: 30,
+        project_instructions: false,
+    };
+    let store = Arc::new(WorkStore::in_memory());
+    let pkg = package(swarm_item("discovery"), &ws);
+
+    let flipper = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_millis(500));
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+    });
+    let start = std::time::Instant::now();
+    let result = executor.execute(&pkg, tool_ctx(&ws), store, &mut |_ev| {});
+    let dauer = start.elapsed();
+    flipper.join().unwrap();
+
+    assert_eq!(result.as_deref(), Ok("(abgebrochen)"), "{result:?}");
+    assert!(
+        dauer < std::time::Duration::from_secs(15),
+        "Ctrl-C wartete {dauer:?} auf den laufenden Befehl eines Mitglieds"
+    );
+
+    std::fs::remove_dir_all(&ws).ok();
+}
+
 // -------------------------------------------------------- DispatchingExecutor
 
 fn single_agent_executor(answer: &'static str) -> CodingAgentExecutor {
@@ -645,6 +708,101 @@ fn abgeliefertes_ergebnis_ueberlebt_einen_schwarm_ohne_konsens() {
         submission.lock().unwrap().is_some(),
         "der Executor darf die Submission nur sehen, nicht verbrauchen"
     );
+
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+/// #142: Auch ein Schwarm-Mitglied hat ein eigenes Belegbuch. Eine Aussage,
+/// deren Belegstelle aus einer gelesenen Datei stammt, bekommt die fremde
+/// Quelle `work_item` (promotbar); eine erfundene bleibt `agent_turn`.
+#[cfg(feature = "graph")]
+#[test]
+fn schwarm_mitglied_belegt_aussagen_mit_gelesenen_dateien() {
+    use agentkit_app::{GraphAccess, GraphStore, WorkGraphAdapter};
+
+    let ws = workspace("belege");
+    std::fs::write(
+        std::path::Path::new(&ws).join("notiz.txt"),
+        "Die Konstante MAX_RETRY steht auf fuenf Versuche.\n",
+    )
+    .unwrap();
+    let graph = Arc::new(GraphStore::in_memory());
+    let gateway: Arc<dyn agentkit_work::GraphGateway> = Arc::new(WorkGraphAdapter {
+        store: graph.clone(),
+        access: GraphAccess::project("agentkit", "work:demo/R-1", &[]),
+        user: None,
+    });
+    let llm = PerAgentLlm::new(vec![
+        (
+            "explorer-a",
+            vec![
+                vec![Chunk::tool(0, "r1", "read_file", r#"{"path":"notiz.txt"}"#)],
+                vec![Chunk::tool(
+                    0,
+                    "c1",
+                    "work_claim",
+                    r#"{"claims":[
+                        {"subject":"MAX_RETRY","predicate":"steht auf","object":"fuenf",
+                         "excerpt":"Konstante MAX_RETRY steht auf fuenf Versuche"},
+                        {"subject":"Mond","predicate":"besteht aus","object":"Käse",
+                         "excerpt":"Der Mond besteht nachweislich aus Käse."}]}"#,
+                )],
+                vec![Chunk::tool(
+                    0,
+                    "p1",
+                    "swarm_propose",
+                    r#"{"proposal":"Befund steht"}"#,
+                )],
+                vec![Chunk::text("Vorschlag eingereicht.")],
+            ],
+        ),
+        (
+            "explorer-b",
+            vec![
+                vec![Chunk::tool(
+                    0,
+                    "v1",
+                    "swarm_vote",
+                    r#"{"proposal_id":"msg-2","approve":true}"#,
+                )],
+                vec![Chunk::text("Zugestimmt.")],
+            ],
+        ),
+    ]);
+    let executor = SwarmWorkExecutor {
+        llm,
+        approve: allow_all(),
+        cancel: new_cancel(),
+        dry_run: false,
+        shell_timeout: 30,
+        project_instructions: false,
+    };
+    let mut ctx = tool_ctx(&ws);
+    ctx.gateway = Some(gateway);
+    let result = executor.execute(
+        &package(swarm_item("discovery"), &ws),
+        ctx,
+        Arc::new(WorkStore::in_memory()),
+        &mut |_ev| {},
+    );
+    assert!(result.is_ok(), "{}", result.unwrap_err());
+
+    let index = graph.snapshot();
+    let quelltyp = |name: &str| {
+        let entity = &index
+            .entities()
+            .find(|e| e.canonical_name == name)
+            .unwrap_or_else(|| panic!("keine Entity '{name}'"))
+            .id;
+        let claim = index.claims().find(|c| &c.subject == entity).unwrap();
+        index
+            .source(&claim.source_ids[0])
+            .unwrap()
+            .source_type
+            .clone()
+    };
+    assert_eq!(quelltyp("MAX_RETRY"), "work_item");
+    assert_eq!(quelltyp("Mond"), agentkit_graph::SELF_SOURCE);
 
     std::fs::remove_dir_all(&ws).ok();
 }

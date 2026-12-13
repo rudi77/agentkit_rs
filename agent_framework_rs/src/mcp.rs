@@ -773,7 +773,14 @@ pub struct McpHub {
     pub shadow_warnings: Vec<String>,
     /// Siehe [`McpHub::on_tool_result`].
     result_listener: Mutex<Option<ToolResultListener>>,
+    /// Siehe [`McpHub::enable_dry_run`].
+    dry_run: AtomicBool,
+    /// Siehe [`McpHub::retain_tools`].
+    tool_filter: Mutex<Option<ToolFilter>>,
 }
+
+/// Entscheidet je Tool-Name, ob das Tool bleibt (siehe [`McpHub::retain_tools`]).
+type ToolFilter = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// Bekommt Namen und Ergebnis jedes erfolgreichen MCP-Tool-Aufrufs.
 pub type ToolResultListener = Arc<dyn Fn(&str, &str) + Send + Sync>;
@@ -900,6 +907,8 @@ impl McpHub {
             servers,
             shadow_warnings: Vec::new(),
             result_listener: Mutex::new(None),
+            dry_run: AtomicBool::new(false),
+            tool_filter: Mutex::new(None),
         }
     }
 
@@ -1015,7 +1024,36 @@ impl McpHub {
     pub fn rewire(&self, agent: &mut Agent, base: &ToolRegistry) {
         let mut reg = base.clone();
         self.register_enabled(&mut reg);
+        // Vor der Dry-Run-Sperre: das Ergebnis ist dasselbe (die Sperre behält
+        // jeden Namen), so wird aber nur gesperrt, was bleibt.
+        if let Some(keep) = self.tool_filter.lock().unwrap().clone() {
+            reg.retain(|n| keep(n));
+        }
+        // Die Basis ist schon gesperrt, die eben eingeklinkten MCP-Tools nicht.
+        // Erneutes Sperren ändert an bereits gesperrten Tools nichts.
+        if self.dry_run.load(Ordering::Relaxed) {
+            reg = reg.dry_run_blocking(crate::is_likely_destructive);
+        }
         agent.tools = reg;
+    }
+
+    /// Lässt jedes künftige [`rewire`] die zerstörerischen Tools sperren wie
+    /// `--dry-run` beim Start ([`crate::build_coding_agent`] ruft das). Hier
+    /// statt in REPL und TUI, damit kein Frontend beim Umschalten daran denken
+    /// muss. Einmal an, bleibt an: teilen sich Agenten mit und ohne Dry-Run
+    /// einen Hub, soll im Zweifel gesperrt werden, nicht ausgeführt.
+    pub fn enable_dry_run(&self) {
+        self.dry_run.store(true, Ordering::Relaxed);
+    }
+
+    /// Lässt jedes künftige [`rewire`] nur die Tools behalten, für die `keep`
+    /// `true` liefert — die `--tools`-Auswahl, die das Frontend beim Start auf
+    /// Agent und Basis anwendet. Die Basis enthält keine MCP-Tools; ohne den
+    /// Filter brächte das erste Umschalten alle Tools der aktiven Server zurück.
+    /// Das Frontend übergibt dieselbe Entscheidung, die es selbst anwendet, damit
+    /// es keine zweite Kopie der Regeln gibt.
+    pub fn retain_tools(&self, keep: impl Fn(&str) -> bool + Send + Sync + 'static) {
+        *self.tool_filter.lock().unwrap() = Some(Arc::new(keep));
     }
 
     pub fn find(&self, name: &str) -> Option<&McpServer> {

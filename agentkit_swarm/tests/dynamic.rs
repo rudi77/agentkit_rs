@@ -1749,3 +1749,110 @@ fn die_initialaufgabe_wird_keinem_agenten_zugeschrieben() {
 
     std::fs::remove_dir_all(&ws).ok();
 }
+
+// ------------------------------------------------- laufende Shell-Befehle (#143)
+
+/// Ein Mitglied, das `sleep 30` startet — mit einem Shell-Timeout weit darüber,
+/// damit nur ein Abbruch den Befehl vor dem Ende beenden kann.
+fn schlaefer() -> Arc<PerAgentLlm> {
+    PerAgentLlm::new(vec![(
+        "a",
+        vec![
+            vec![Chunk::tool(
+                0,
+                "c1",
+                "run_shell",
+                &json!({"command": "sleep 30"}).to_string(),
+            )],
+            vec![Chunk::text("ausgeschlafen")],
+        ],
+    )])
+}
+
+/// Konfiguration mit großzügigem Shell-Timeout (120 s statt 30 s).
+fn config_mit_langer_shell(llm: Arc<dyn Llm>, ws: &str) -> SwarmToolConfig {
+    SwarmToolConfig {
+        coding: CodingTools::with_approve(ws, true, Arc::new(|_: &str| true), 120),
+        ..config(llm, ws)
+    }
+}
+
+// `#[cfg(unix)]` wie `cancel_beendet_laufenden_shell_befehl_sofort` in agentkit:
+// `sleep` und das Beenden des Prozessbaums sind dort nur unter Unix belegt.
+/// Das Ende des Schwarms (hier: die Laufzeitgrenze) muss einen laufenden
+/// Shell-Befehl eines Mitglieds beenden. Vorher las `run_shell` den Stop-Knopf
+/// aus den `CodingTools` des Erzeugers statt aus dem Actor des Mitglieds — das
+/// Herunterfahren wartete, bis der Befehl von selbst fertig war.
+#[test]
+#[cfg(unix)]
+fn schwarm_ende_beendet_laufenden_shell_befehl_eines_mitglieds() {
+    let ws = workspace("shell_ende");
+    let reg = registry(config_mit_langer_shell(schlaefer(), &ws));
+
+    let started = Instant::now();
+    let out = call_swarm(
+        &reg,
+        json!({"auftrag": "Schlaf.", "max_laufzeit_s": 1,
+               "agenten": [{"id": "a", "tools": "run_shell"}]}),
+    );
+    let dauer = started.elapsed();
+
+    let v: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(v["status"], "laufzeitlimit", "{out}");
+    assert!(
+        dauer < Duration::from_secs(15),
+        "Schwarm-Ende wartete {dauer:?} auf den Shell-Befehl des Mitglieds"
+    );
+
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+/// Ein Abbruch des Orchestrators erreicht auch den laufenden Shell-Befehl eines
+/// Mitglieds — über den Abbruch des Schwarms, nicht über einen geteilten Handle.
+#[test]
+#[cfg(unix)]
+fn abbruch_des_orchestrators_beendet_laufenden_shell_befehl_eines_mitglieds() {
+    let ws = workspace("shell_abbruch");
+    let spec = json!({"auftrag": "Schlaf.", "max_laufzeit_s": 60,
+                      "agenten": [{"id": "a", "tools": "run_shell"}]});
+    let run = RunHandle::new();
+    let mut cfg = config_mit_langer_shell(schlaefer(), &ws);
+    cfg.run = run.clone();
+    let mut tools = ToolRegistry::new();
+    add_swarm_tool(&mut tools, cfg);
+    let llm = Arc::new(FakeLlm::new(vec![
+        vec![Chunk::tool(0, "s1", "swarm", &spec.to_string())],
+        vec![Chunk::text("Der Schwarm ist fertig.")],
+    ]));
+    let mut agent = Agent::builder(llm)
+        .tools(tools)
+        .strategy(Strategy::Plain)
+        .retry_backoff_ms(0)
+        .run_handle(run)
+        .build();
+
+    let cancel = agentkit::new_cancel();
+    let flipper = {
+        let cancel = cancel.clone();
+        std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(500));
+            cancel.store(true, Ordering::SeqCst);
+        })
+    };
+
+    let bus = EventBus::new();
+    let rx = bus.subscribe();
+    let started = Instant::now();
+    agent.run_on_bus("Los.", &bus, 0, Some(&cancel), "");
+    let dauer = started.elapsed();
+    flipper.join().unwrap();
+
+    assert!(
+        dauer < Duration::from_secs(15),
+        "Abbruch wartete {dauer:?} auf den Shell-Befehl des Mitglieds"
+    );
+    let ergebnis = swarm_result(&rx.try_iter().collect::<Vec<_>>());
+    assert!(ergebnis.contains("abgebrochen"), "{ergebnis}");
+
+    std::fs::remove_dir_all(&ws).ok();
+}

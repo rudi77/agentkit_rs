@@ -182,8 +182,10 @@ pub enum WorkEvent {
         reason: String,
         at_ms: u64,
     },
-    /// Die Claim-IDs aller Versuche eines Items wurden nach bestandener
-    /// Verifikation in den Canonical Graph promotet (§11, Phase 5b) — reine
+    /// Der Promotionsschritt für die Claim-IDs aller Versuche eines Items ist
+    /// nach bestandener Verifikation abgeschlossen (§11, Phase 5b). Das heißt
+    /// NICHT, dass jede ID kanonisch wurde: was der Graph vorläufig lässt
+    /// (z. B. ohne geprüften Beleg), steht trotzdem in `claim_ids`. Reine
     /// Buchführung am Item (`WorkItem::claims_promoted`), setzt nur das Flag,
     /// mutiert sonst nichts. Wird NUR journalt, wenn die Promotion wirklich
     /// gelungen ist (`graph::promote_after_completion`) — ein Fehlschlag

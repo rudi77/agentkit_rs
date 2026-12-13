@@ -934,3 +934,360 @@ fn recover_pending_promotions_ohne_gateway_ist_ein_no_op() {
     assert!(warnings.is_empty());
     assert!(!store.snapshot().items["W-1"].claims_promoted);
 }
+
+// ------------------------------- #144: IndependentAgent mit offenem Prüf-Item
+
+/// Bringt `W-1` (Policy `IndependentAgent`) bis in den Zustand, den
+/// `runner::record_success` nach einem erfolgreichen Versuch hinterlässt:
+/// `AwaitingVerification` mit Lease auf `A-1`. Das Prüf-Item legt der
+/// Aufrufer selbst an (oder bewusst nicht).
+fn independent_agent_awaiting(store: &WorkStore) {
+    setup_project_and_run(store);
+    store
+        .submit(WorkEvent::WorkItemCreated {
+            item: item_with_policy(
+                "W-1",
+                1,
+                agentkit_work::VerificationPolicy::IndependentAgent,
+            ),
+        })
+        .unwrap();
+    succeed_up_to_attempt_finished(store, "W-1", "A-1");
+    store
+        .submit(WorkEvent::WorkItemSubmittedForVerification {
+            item: "W-1".into(),
+            attempt: "A-1".into(),
+            at_ms: 100,
+        })
+        .unwrap();
+}
+
+/// Das Prüf-Item, wie `runner::spawn_review_item` es anlegt — für die
+/// Recovery zählt nur die Verknüpfung über `verifies` und die fehlende
+/// eigene Policy.
+fn review_item(id: &str, seq: u64, max_attempts: u32) -> WorkItem {
+    let mut it = item(id, seq);
+    it.kind = WorkItemKind::Review;
+    it.priority = 9;
+    it.verifies = Some("W-1".into());
+    it.max_attempts = max_attempts;
+    it
+}
+
+fn review_items_for(state: &agentkit_work::WorkState, reviewed: &str) -> usize {
+    state
+        .items
+        .values()
+        .filter(|it| it.verifies.as_deref() == Some(reviewed))
+        .count()
+}
+
+/// Kern von #144: `W-1` wartet legitim auf das noch offene Prüf-Item `W-2`.
+/// Zwei Neustarts hintereinander dürfen die geleistete Arbeit nicht
+/// zurückwerfen — sonst legt der nächste Versuch ein weiteres Prüf-Item an.
+#[test]
+fn independent_agent_item_mit_offenem_pruef_item_wartet_ueber_zwei_neustarts_weiter() {
+    let store = WorkStore::in_memory();
+    independent_agent_awaiting(&store);
+    store
+        .submit(WorkEvent::WorkItemCreated {
+            item: review_item("W-2", 2, 3),
+        })
+        .unwrap();
+
+    let erster = recover_all(&store, 5_000).unwrap();
+    let zweiter = recover_all(&store, 6_000).unwrap();
+
+    assert_eq!(erster, agentkit_work::RecoveryReport::default());
+    assert_eq!(zweiter, agentkit_work::RecoveryReport::default());
+    let state = store.snapshot();
+    assert_eq!(
+        state.items["W-1"].status,
+        WorkItemStatus::AwaitingVerification
+    );
+    assert_eq!(state.items["W-1"].attempt_count, 0);
+    assert_eq!(
+        state.leases["W-1"].attempt_id, "A-1",
+        "der geprüfte Versuch bleibt über das Lease auffindbar"
+    );
+    assert_eq!(state.attempts["A-1"].status, AttemptStatus::Succeeded);
+    assert_eq!(state.items["W-2"].status, WorkItemStatus::Pending);
+    assert_eq!(review_items_for(&state, "W-1"), 1);
+}
+
+/// Auch ein Prüf-Item, dessen eigener Versuch beim Absturz noch LIEF, ist
+/// offen: der erste Rundgang gibt es frei (`Pending`), danach muss `W-1`
+/// weiter darauf warten.
+#[test]
+fn independent_agent_item_wartet_auch_wenn_das_pruef_item_beim_absturz_lief() {
+    let store = WorkStore::in_memory();
+    independent_agent_awaiting(&store);
+    store
+        .submit(WorkEvent::WorkItemCreated {
+            item: review_item("W-2", 2, 3),
+        })
+        .unwrap();
+    claim(&store, "W-2", "A-2", 1_000);
+
+    let report = recover_all(&store, 5_000).unwrap();
+
+    assert_eq!(report.released_items, vec!["W-2".to_string()]);
+    assert_eq!(report.interrupted_attempts, vec!["A-2".to_string()]);
+    let state = store.snapshot();
+    assert_eq!(state.items["W-2"].status, WorkItemStatus::Pending);
+    assert_eq!(
+        state.items["W-1"].status,
+        WorkItemStatus::AwaitingVerification
+    );
+    assert_eq!(review_items_for(&state, "W-1"), 1);
+
+    let nochmal = recover_all(&store, 6_000).unwrap();
+    assert_eq!(nochmal, agentkit_work::RecoveryReport::default());
+}
+
+/// Gegenfall (a): Absturz zwischen `WorkItemSubmittedForVerification` und dem
+/// Anlegen des Prüf-Items. Ohne Prüf-Item käme nie ein Urteil — `W-1` wird
+/// wie bisher für einen neuen Versuch freigegeben (der dann sein Prüf-Item
+/// anlegt), ohne `attempt_count` zu erhöhen.
+#[test]
+fn independent_agent_item_ohne_pruef_item_wird_freigegeben() {
+    let store = WorkStore::in_memory();
+    independent_agent_awaiting(&store);
+
+    let report = recover_all(&store, 5_000).unwrap();
+
+    assert_eq!(report.released_items, vec!["W-1".to_string()]);
+    let state = store.snapshot();
+    assert_eq!(state.items["W-1"].status, WorkItemStatus::Pending);
+    assert_eq!(state.items["W-1"].attempt_count, 0);
+    assert!(state.leases.is_empty());
+
+    let nochmal = recover_all(&store, 6_000).unwrap();
+    assert_eq!(nochmal, agentkit_work::RecoveryReport::default());
+}
+
+/// Gegenfall (b): das Prüf-Item ist endgültig gescheitert, ohne ein Urteil
+/// abzugeben. Es kommt keines mehr — `W-1` wird wie bisher freigegeben statt
+/// für immer zu warten.
+#[test]
+fn independent_agent_item_mit_endgueltig_gescheitertem_pruef_item_wird_freigegeben() {
+    let store = WorkStore::in_memory();
+    independent_agent_awaiting(&store);
+    store
+        .submit(WorkEvent::WorkItemCreated {
+            item: review_item("W-2", 2, 1),
+        })
+        .unwrap();
+    fail_without_release(&store, "W-2", "A-2");
+    assert_eq!(store.snapshot().items["W-2"].attempt_count, 1);
+
+    let report = recover_all(&store, 5_000).unwrap();
+
+    assert_eq!(report.released_items, vec!["W-1".to_string()]);
+    let state = store.snapshot();
+    assert_eq!(state.items["W-1"].status, WorkItemStatus::Pending);
+    assert_eq!(state.items["W-1"].attempt_count, 0);
+    assert_eq!(state.items["W-2"].status, WorkItemStatus::Failed);
+
+    let nochmal = recover_all(&store, 6_000).unwrap();
+    assert_eq!(nochmal, agentkit_work::RecoveryReport::default());
+}
+
+/// Gegenfall (b'): ein gescheitertes Prüf-Item mit verbleibenden Versuchen
+/// gibt der zweite Rundgang frei — es ist damit wieder offen, `W-1` wartet.
+#[test]
+fn independent_agent_item_wartet_wenn_das_pruef_item_noch_versuche_hat() {
+    let store = WorkStore::in_memory();
+    independent_agent_awaiting(&store);
+    store
+        .submit(WorkEvent::WorkItemCreated {
+            item: review_item("W-2", 2, 3),
+        })
+        .unwrap();
+    fail_without_release(&store, "W-2", "A-2");
+
+    let report = recover_all(&store, 5_000).unwrap();
+
+    assert_eq!(report.released_items, vec!["W-2".to_string()]);
+    let state = store.snapshot();
+    assert_eq!(state.items["W-2"].status, WorkItemStatus::Pending);
+    assert_eq!(
+        state.items["W-1"].status,
+        WorkItemStatus::AwaitingVerification
+    );
+}
+
+/// Gegenfall (b''): das Prüf-Item ist `Completed`, ohne dass ein Urteil
+/// journalt wurde (Absturz vor der „kein Urteil"-Erkennung des Runners).
+/// Auch dann kommt keines mehr — `W-1` wird freigegeben.
+#[test]
+fn independent_agent_item_mit_abgeschlossenem_pruef_item_ohne_urteil_wird_freigegeben() {
+    let store = WorkStore::in_memory();
+    independent_agent_awaiting(&store);
+    store
+        .submit(WorkEvent::WorkItemCreated {
+            item: review_item("W-2", 2, 3),
+        })
+        .unwrap();
+    claim(&store, "W-2", "A-2", 1_000);
+    store
+        .submit(WorkEvent::AttemptFinished {
+            attempt: "A-2".into(),
+            status: AttemptStatus::Succeeded,
+            summary: Some("geprüft".into()),
+            failure: None,
+            steps: 1,
+            tool_calls: 0,
+            at_ms: 150,
+        })
+        .unwrap();
+    store
+        .submit(WorkEvent::WorkItemCompleted {
+            item: "W-2".into(),
+            attempt: "A-2".into(),
+            at_ms: 150,
+        })
+        .unwrap();
+
+    let report = recover_all(&store, 5_000).unwrap();
+
+    assert_eq!(report.released_items, vec!["W-1".to_string()]);
+    assert_eq!(
+        store.snapshot().items["W-1"].status,
+        WorkItemStatus::Pending
+    );
+}
+
+/// Gegenfall (c): ein Prüf-Item, das auf ein ANDERES Item zeigt, hält ein
+/// `AutomatedTests`-Item nicht fest — Absturz mitten in der Prüfung wird wie
+/// bisher freigegeben, auch wenn irgendwo im Lauf ein offenes Prüf-Item steht.
+#[test]
+fn automated_tests_item_wird_trotz_fremdem_offenem_pruef_item_freigegeben() {
+    let store = WorkStore::in_memory();
+    setup_project_and_run(&store);
+    store
+        .submit(WorkEvent::WorkItemCreated {
+            item: item_with_policy(
+                "W-1",
+                1,
+                agentkit_work::VerificationPolicy::AutomatedTests {
+                    command: "cargo --version".into(),
+                },
+            ),
+        })
+        .unwrap();
+    let mut fremd = review_item("W-9", 9, 3);
+    fremd.verifies = Some("W-8".into());
+    store
+        .submit(WorkEvent::WorkItemCreated { item: fremd })
+        .unwrap();
+    succeed_up_to_attempt_finished(&store, "W-1", "A-1");
+    store
+        .submit(WorkEvent::WorkItemSubmittedForVerification {
+            item: "W-1".into(),
+            attempt: "A-1".into(),
+            at_ms: 100,
+        })
+        .unwrap();
+
+    let report = recover_all(&store, 5_000).unwrap();
+
+    assert_eq!(report.released_items, vec!["W-1".to_string()]);
+    assert_eq!(
+        store.snapshot().items["W-1"].status,
+        WorkItemStatus::Pending
+    );
+}
+
+/// Nacharbeit zu #144: ein `Pending`-Prüf-Item, dessen Versuche schon beim
+/// Anlegen erschöpft sind (`max_attempts` kommt aus dem Projektbudget, das
+/// `work budget --max-attempts 0` auf 0 setzen kann), plant der Scheduler nie
+/// ein (`ready_items`). Es kann kein Urteil mehr abgeben — `W-1` darf nicht
+/// über Neustarts hinweg darauf warten, sondern wird wie bisher freigegeben.
+#[test]
+fn independent_agent_item_mit_nie_lauffaehigem_pruef_item_wird_freigegeben() {
+    let store = WorkStore::in_memory();
+    independent_agent_awaiting(&store);
+    store
+        .submit(WorkEvent::WorkItemCreated {
+            item: review_item("W-2", 2, 0),
+        })
+        .unwrap();
+
+    let report = recover_all(&store, 5_000).unwrap();
+
+    assert_eq!(report.released_items, vec!["W-1".to_string()]);
+    let state = store.snapshot();
+    assert_eq!(state.items["W-1"].status, WorkItemStatus::Pending);
+    assert_eq!(state.items["W-1"].attempt_count, 0);
+    assert_eq!(state.items["W-2"].status, WorkItemStatus::Pending);
+
+    let nochmal = recover_all(&store, 6_000).unwrap();
+    assert_eq!(nochmal, agentkit_work::RecoveryReport::default());
+}
+
+/// Ein Graph, der nur die ERSTE Claim-ID promotet und den Rest bewusst
+/// vorläufig lässt — wie der Adapter in agentkit_app eine Aussage ohne
+/// geprüften Beleg (#142).
+struct PartialGraph;
+
+impl GraphGateway for PartialGraph {
+    fn recall(&self, _query: &str) -> Option<String> {
+        None
+    }
+
+    fn record_claims(
+        &self,
+        _prov: &WorkProvenance,
+        _claims: &[ClaimText],
+    ) -> Result<Vec<String>, String> {
+        Ok(Vec::new())
+    }
+
+    fn promote(&self, claim_ids: &[String]) -> Result<usize, String> {
+        Ok(claim_ids.len().min(1))
+    }
+}
+
+/// Lässt der Graph Aussagen vorläufig, ist der Promotionsschritt trotzdem
+/// abgeschlossen (`ClaimsPromoted`, kein erneuter Versuch beim Resume) — aber
+/// die Laufzeit sagt, wie viele nicht dauerhaft wurden.
+#[test]
+fn vorlaeufig_gelassene_aussagen_werden_gemeldet_und_nicht_erneut_versucht() {
+    let store = WorkStore::in_memory();
+    setup_project_and_run(&store);
+    store
+        .submit(WorkEvent::WorkItemCreated {
+            item: item_with_policy(
+                "W-1",
+                1,
+                agentkit_work::VerificationPolicy::AutomatedTests {
+                    command: "true".into(),
+                },
+            ),
+        })
+        .unwrap();
+    succeed_up_to_attempt_finished(&store, "W-1", "A-1");
+    store
+        .submit(WorkEvent::ClaimsRecorded {
+            attempt: "A-1".into(),
+            claim_ids: vec!["C-1".to_string(), "C-2".to_string(), "C-3".to_string()],
+            at_ms: 90,
+        })
+        .unwrap();
+    store
+        .submit(WorkEvent::WorkItemCompleted {
+            item: "W-1".into(),
+            attempt: "A-1".into(),
+            at_ms: 200,
+        })
+        .unwrap();
+
+    let gw: Arc<dyn GraphGateway> = Arc::new(PartialGraph);
+    let warnings = recover_pending_promotions(&store, Some(&gw), 5_000);
+
+    assert_eq!(warnings.len(), 1, "{warnings:?}");
+    assert!(warnings[0].contains("2 von 3"), "{warnings:?}");
+    assert!(store.snapshot().items["W-1"].claims_promoted);
+    assert!(recover_pending_promotions(&store, Some(&gw), 6_000).is_empty());
+}
