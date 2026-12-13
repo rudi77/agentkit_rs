@@ -1,0 +1,468 @@
+//! Darstellung auf dem Terminal: die Spur eines Laufs, die gestreamte Antwort
+//! als Markdown und die Benachrichtigung nach langen Läufen.
+
+use std::io::{IsTerminal, Write};
+
+use agentkit::{render_steps, AgentEvent, EventData};
+
+use super::pipe::out_line;
+use super::Pal;
+
+// ---------------------------------------------------------- Benachrichtigung
+
+/// Meldet sich, wenn ein langer Auftrag fertig ist oder eine Freigabe wartet —
+/// damit man nebenher etwas anderes tun kann.
+///
+/// Zwei Wege, beide ohne zusätzliche Abhängigkeit:
+/// die Terminal-Glocke (`\x07`, funktioniert überall) und die OSC-9-Sequenz,
+/// die moderne Terminals (Windows Terminal, iTerm2, WezTerm, Kitty) in eine
+/// Desktop-Benachrichtigung übersetzen. Terminals, die OSC 9 nicht kennen,
+/// verschlucken die Sequenz stillschweigend.
+///
+/// Geht auf **stderr**: stdout gehört im Pipe-Modus der Antwort. Und nur, wenn
+/// stderr ein Terminal ist — in einer Logdatei wären Steuerzeichen nur Müll.
+pub(super) fn notify(text: &str, an: bool) {
+    if !an || !std::io::stderr().is_terminal() {
+        return;
+    }
+    eprint!("\x07\x1b]9;{text}\x07");
+    let _ = std::io::stderr().flush();
+}
+
+/// Ab wann ein Lauf als „lang" gilt und eine Meldung rechtfertigt. Darunter
+/// steht der Mensch ohnehin davor, und ein Piepsen wäre nur lästig.
+pub(super) const NOTIFY_AFTER: std::time::Duration = std::time::Duration::from_secs(20);
+
+// ------------------------------------------------------- Markdown im Terminal
+
+/// Zeilenweise Markdown-Auszeichnung mit ANSI-Codes.
+///
+/// Warum zeilenweise und nicht als Block: der REPL streamt die Antwort Token
+/// für Token: ein Block ließe sich erst am Ende rendern, und der gestreamte
+/// Rohtext stünde dann doppelt da. Der Puffer hier gibt eine Zeile frei,
+/// sobald ihr `\n` kommt — Überschriften, Aufzählungen, `**fett**`,
+/// `` `code` `` und Code-Fences greifen alle auf Zeilenebene. Tabellen bleiben
+/// roh: ausrichten ließe sich nur der ganze Block.
+pub(super) struct MarkdownStream {
+    pal: Pal,
+    /// Angefangene, noch nicht abgeschlossene Zeile.
+    rest: String,
+    /// Innerhalb eines ```-Blocks? Dann wird nicht inline ausgezeichnet.
+    im_fence: bool,
+}
+
+impl MarkdownStream {
+    pub(super) fn new(pal: Pal) -> Self {
+        MarkdownStream {
+            pal,
+            rest: String::new(),
+            im_fence: false,
+        }
+    }
+
+    /// Nimmt ein Stück Stream und gibt zurück, was davon fertig ausgezeichnet
+    /// ist (inklusive Zeilenumbrüche). Angefangene Zeilen bleiben im Puffer.
+    fn push(&mut self, chunk: &str) -> String {
+        self.rest.push_str(chunk);
+        let mut out = String::new();
+        while let Some(pos) = self.rest.find('\n') {
+            let zeile: String = self.rest.drain(..=pos).collect();
+            out.push_str(&self.style_line(zeile.trim_end_matches('\n')));
+            out.push('\n');
+        }
+        out
+    }
+
+    /// Gibt den Rest ohne abschließendes `\n` frei (Ende der Antwort).
+    fn flush(&mut self) -> String {
+        if self.rest.is_empty() {
+            return String::new();
+        }
+        let zeile = std::mem::take(&mut self.rest);
+        self.style_line(&zeile)
+    }
+
+    fn style_line(&mut self, zeile: &str) -> String {
+        let p = self.pal;
+        let trimmed = zeile.trim_start();
+
+        // Fence-Grenzen schalten den Modus um und werden selbst dezent gesetzt.
+        if trimmed.starts_with("```") {
+            self.im_fence = !self.im_fence;
+            let tag = trimmed.trim_start_matches('`').trim();
+            return if self.im_fence && !tag.is_empty() {
+                format!("{}▏ {tag}{}", p.gray, p.reset)
+            } else {
+                format!("{}▏{}", p.gray, p.reset)
+            };
+        }
+        if self.im_fence {
+            return format!("{}▏ {zeile}{}", p.cyan, p.reset);
+        }
+
+        let einzug = &zeile[..zeile.len() - trimmed.len()];
+
+        // Überschrift: Rauten weg, fett.
+        if let Some(rest) = trimmed.strip_prefix('#') {
+            let titel = rest.trim_start_matches('#').trim();
+            return format!("{einzug}{}{}{}", p.bold, titel, p.reset);
+        }
+        // Aufzählung: Marker zu einem Punkt vereinheitlichen.
+        for marker in ["- ", "* ", "+ "] {
+            if let Some(rest) = trimmed.strip_prefix(marker) {
+                return format!("{einzug}{}•{} {}", p.cyan, p.reset, self.inline(rest));
+            }
+        }
+        format!("{einzug}{}", self.inline(trimmed))
+    }
+
+    /// `**fett**` und `` `code` `` auszeichnen; alles andere bleibt stehen.
+    fn inline(&self, s: &str) -> String {
+        let p = self.pal;
+        let mit_code = umschliessen(s, "`", p.cyan, p.reset);
+        umschliessen(&mit_code, "**", p.bold, p.reset)
+    }
+}
+
+/// Ersetzt paarweise `marker`-Vorkommen durch `an`…`aus`. Ein einzelnes,
+/// unpaariges Vorkommen bleibt unangetastet — sonst würde ein Sternchen im
+/// Fließtext den Rest der Zeile einfärben.
+fn umschliessen(s: &str, marker: &str, an: &str, aus: &str) -> String {
+    let teile: Vec<&str> = s.split(marker).collect();
+    if teile.len() < 3 {
+        return s.to_string();
+    }
+    let mut out = String::with_capacity(s.len());
+    for (i, teil) in teile.iter().enumerate() {
+        if i > 0 {
+            // Ungerade Indizes sind der Inhalt zwischen einem Markerpaar.
+            let innen = i % 2 == 1;
+            let paar_vollstaendig = i + 1 < teile.len();
+            if innen && paar_vollstaendig {
+                out.push_str(an);
+            } else if innen {
+                out.push_str(marker); // unpaarig: wörtlich stehen lassen
+            } else {
+                out.push_str(aus);
+            }
+        }
+        out.push_str(teil);
+    }
+    out
+}
+
+// ----------------------------------------------------------------- Rendering
+
+/// Wie [`agentkit::one_line`], aber für den Tool-Trace: Umbrüche werden zu `↵`
+/// (statt zu Leerzeichen) und die Kürzung nennt die Zeilenzahl. Kein dritter
+/// Kürzungs-Helfer nötig — einer von beiden reicht immer.
+pub(super) fn abbrev(value: &str, limit: usize) -> String {
+    let s: String = value
+        .chars()
+        .map(|c| if c == '\n' { '↵' } else { c })
+        .collect();
+    if s.chars().count() > limit {
+        let head: String = s.chars().take(limit).collect();
+        format!("{head}… ({} Z.)", s.chars().count())
+    } else {
+        s
+    }
+}
+
+/// Tool-Argumente als `k=v, …` (Objekt) oder kompaktes JSON.
+fn fmt_args(args: &serde_json::Value) -> String {
+    match args.as_object() {
+        Some(map) => map
+            .iter()
+            .map(|(k, v)| {
+                let val = match v.as_str() {
+                    Some(s) => s.to_string(),
+                    None => v.to_string(),
+                };
+                format!("{k}={}", abbrev(&val, 60))
+            })
+            .collect::<Vec<_>>()
+            .join(", "),
+        None => abbrev(&args.to_string(), 60),
+    }
+}
+
+/// Übersetzt `AgentEvent`s in farbige Terminal-Ausgabe.
+///
+/// `to_stderr` lenkt die gesamte Spur (inkl. gestreamter Token) auf stderr — so
+/// bleibt stdout für das reine Resultat frei, wenn die Ausgabe gepipt wird, im
+/// JSON- oder `--print`-Modus läuft.
+pub(super) struct Renderer {
+    pub(super) show_steps: bool,
+    pub(super) quiet: bool,
+    pub(super) streaming: bool,
+    pub(super) pal: Pal,
+    pub(super) to_stderr: bool,
+    /// Zeichnet die gestreamte Antwort als Markdown aus (`None` = roh
+    /// durchreichen). Aus, sobald die Ausgabe kein Terminal ist oder Farben
+    /// abgeschaltet sind — in einer Pipe wären ANSI-Codes nur Ballast.
+    pub(super) md: Option<MarkdownStream>,
+    /// Wartezeichen auf stderr, solange noch nichts kam. Aus bei `--each`:
+    /// parallele Läufe würden sich um dieselbe Zeile streiten.
+    pub(super) spinner: bool,
+    /// `--format stream-json`: jedes Ereignis als JSON-Zeile auf stdout
+    /// (bzw. `-o`) statt als Terminal-Spur.
+    pub(super) stream_json: bool,
+}
+
+impl Renderer {
+    /// Eine Zeile auf den gewählten Strom.
+    fn put(&self, s: &str) {
+        if self.to_stderr {
+            eprintln!("{s}");
+        } else {
+            println!("{s}");
+        }
+    }
+
+    /// Rohtext ohne Zeilenumbruch (Streaming) auf den gewählten Strom, sofort geflusht.
+    fn put_raw(&self, s: &str) {
+        if self.to_stderr {
+            eprint!("{s}");
+            let _ = std::io::stderr().flush();
+        } else {
+            print!("{s}");
+            let _ = std::io::stdout().flush();
+        }
+    }
+
+    fn end_stream(&mut self) {
+        if self.streaming {
+            // Angefangene Schlusszeile noch ausgeben, bevor der Umbruch kommt.
+            if let Some(md) = self.md.as_mut() {
+                let rest = md.flush();
+                if !rest.is_empty() {
+                    self.put_raw(&rest);
+                }
+            }
+            self.put("");
+            self.streaming = false;
+        }
+    }
+
+    pub(super) fn handle(&mut self, ev: &AgentEvent) {
+        if self.stream_json {
+            emit_event_json(ev);
+            return;
+        }
+        if self.quiet {
+            if let EventData::Error { error, .. } = &ev.data {
+                // Die Herkunft der expliziten Denktiefe auch ohne Ablaufspur melden.
+                // Provider-Antworten bleiben im stillen Modus ausgeblendet.
+                if let Some(line) = error.lines().next_back() {
+                    if matches!(
+                        line,
+                        "Explizite Denktiefe aus --reasoning-effort abgelehnt."
+                            | "Explizite Denktiefe aus OPENAI_REASONING_EFFORT abgelehnt."
+                    ) {
+                        eprintln!("[ERROR] {line}");
+                    }
+                }
+            }
+            return;
+        }
+        let p = self.pal;
+        let src = ev.source.as_str();
+
+        // TEXT_DELTA zuerst (höchste Frequenz): nur der Haupt-Agent streamt Token.
+        if let EventData::TextDelta(t) = &ev.data {
+            if !src.is_empty() {
+                return;
+            }
+            // Geht die fertige Antwort ohnehin sauber nach stdout, wird sie hier
+            // NICHT auch noch live auf stderr mitgeschrieben — sonst steht sie
+            // zweimal im Terminal. Bei `--format json` sah das aus wie zwei
+            // JSON-Dokumente hintereinander, also wie eine kaputte Ausgabe,
+            // obwohl stdout allein immer gültig war. Der Tool-Trace (`--steps`)
+            // bleibt davon unberührt.
+            if self.to_stderr {
+                return;
+            }
+            self.streaming = true;
+            match self.md.as_mut() {
+                Some(md) => {
+                    let fertig = md.push(t);
+                    if !fertig.is_empty() {
+                        self.put_raw(&fertig);
+                    }
+                }
+                None => self.put_raw(t),
+            }
+            return;
+        }
+
+        // Tag für (auch parallele) Sub-Agenten.
+        let tag = if src.is_empty() {
+            String::new()
+        } else {
+            let label = src.split(':').next().unwrap_or(src);
+            format!("{}[{label}]{} ", p.gray, p.reset)
+        };
+
+        match &ev.data {
+            EventData::Step { step } => {
+                if self.show_steps {
+                    self.end_stream();
+                    self.put(&format!("{tag}{}— Schritt {step} —{}", p.gray, p.reset));
+                }
+            }
+            EventData::ToolCall { name, args } => {
+                self.end_stream();
+                self.put(&format!(
+                    "{tag}{}⏺ {}{name}{}{}({}){}",
+                    p.cyan,
+                    p.bold,
+                    p.reset,
+                    p.gray,
+                    fmt_args(args),
+                    p.reset
+                ));
+            }
+            EventData::ToolResult { name: _, result } => {
+                self.end_stream();
+                self.print_result(result, &tag);
+            }
+            EventData::Plan(steps) => {
+                self.end_stream();
+                self.put(&format!("{}📋 Plan{}", p.magenta, p.reset));
+                for line in render_steps(steps, "\n").lines() {
+                    self.put(&format!("{}   {line}{}", p.magenta, p.reset));
+                }
+            }
+            EventData::Planning(plan) => {
+                self.end_stream();
+                self.put(&format!("{}📋 Ausführungsplan{}", p.magenta, p.reset));
+                for line in plan.render().lines() {
+                    self.put(&format!("{}   {line}{}", p.magenta, p.reset));
+                }
+            }
+            EventData::Error { name, error } => {
+                self.end_stream();
+                let n = name.as_deref().unwrap_or("?");
+                self.put(&format!(
+                    "{tag}{}✖ Fehler in {n}: {error}{}",
+                    p.red, p.reset
+                ));
+            }
+            EventData::Cancelled { where_ } => {
+                self.end_stream();
+                self.put(&format!("{}⛔ abgebrochen ({where_}){}", p.yellow, p.reset));
+            }
+            EventData::BackgroundResult { id, kind, result } => {
+                self.end_stream();
+                self.put(&format!(
+                    "{tag}{}⇠ Hintergrund-Ergebnis {id} ({kind}) eingespielt{}",
+                    p.cyan, p.reset
+                ));
+                self.print_result(result, &tag);
+            }
+            EventData::Final(_) => self.end_stream(),
+            // `Structured` ist Nutzlast für Konsumenten, die `kind` kennen
+            // (Trace, Betrachter) — bewusst NICHTS fürs Terminal: wer sie
+            // schickt, legt daneben schon die menschenlesbare Zeile auf den Bus
+            // (so macht es agentkit-swarm), und eine zweite Zeile mit rohem JSON
+            // wäre dieselbe Information ein zweites Mal.
+            EventData::Structured { .. } => {}
+            // Verbrauch fasst `run_task` zusammen und meldet ihn am Ende EINMAL.
+            EventData::TokenUsage(_) => {}
+            // TextDelta wurde oben bereits behandelt (früher Return).
+            EventData::TextDelta(_) | EventData::Done | EventData::None => {}
+        }
+    }
+
+    fn print_result(&self, result: &str, tag: &str) {
+        let p = self.pal;
+        let lines: Vec<&str> = if result.is_empty() {
+            vec!["(leer)"]
+        } else {
+            result.lines().collect()
+        };
+        let max_lines = 6;
+        for line in lines.iter().take(max_lines) {
+            self.put(&format!(
+                "{tag}{}  ⎿ {}{}",
+                p.gray,
+                abbrev(line, 100),
+                p.reset
+            ));
+        }
+        if lines.len() > max_lines {
+            self.put(&format!(
+                "{tag}{}  ⎿ …(+{} Zeilen){}",
+                p.gray,
+                lines.len() - max_lines,
+                p.reset
+            ));
+        }
+    }
+}
+
+/// Ein Ereignis als JSON-Zeile (`--format stream-json`). Dieselbe
+/// Serialisierung wie im Trace (`agentkit::trace`), nur ungekürzt und mit
+/// `text_delta` — wer live mitliest, will die Tokens.
+fn emit_event_json(ev: &AgentEvent) {
+    let data = serde_json::to_value(&ev.data).unwrap_or(serde_json::Value::Null);
+    let line = serde_json::json!({"type": ev.etype, "source": ev.source, "data": data});
+    if let Err(e) = out_line(&line.to_string()) {
+        eprintln!("[WARN] Ereignis nicht schreibbar: {e}");
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// Der Markdown-Strom gibt Zeilen erst frei, wenn ihr `\n` da ist — sonst
+    /// ließe sich eine Zeile nicht auszeichnen. Der Rest bleibt gepuffert.
+    #[test]
+    fn markdown_stream_gibt_ganze_zeilen_frei() {
+        let mut md = MarkdownStream::new(Pal::plain());
+        assert_eq!(md.push("Hallo"), "", "angefangene Zeile bleibt im Puffer");
+        assert_eq!(md.push(" Welt\nzweite"), "Hallo Welt\n");
+        assert_eq!(md.flush(), "zweite");
+        assert_eq!(md.flush(), "", "Puffer ist danach leer");
+    }
+
+    #[test]
+    fn markdown_stream_zeichnet_zeilen_aus() {
+        let p = Pal::color();
+        let mut md = MarkdownStream::new(p);
+        // Überschrift: Rauten weg, fett.
+        let out = md.push("## Titel\n");
+        assert!(out.contains(p.bold) && out.contains("Titel"), "{out:?}");
+        assert!(!out.contains('#'));
+        // Aufzählung: Marker wird zum Punkt, Einzug bleibt.
+        let out = md.push("  - erster\n");
+        assert!(out.starts_with("  "), "{out:?}");
+        assert!(out.contains('•') && out.contains("erster"));
+    }
+
+    #[test]
+    fn markdown_stream_faerbt_code_fences() {
+        let p = Pal::color();
+        let mut md = MarkdownStream::new(p);
+        md.push("```rust\n");
+        // Im Fence: keine Inline-Auszeichnung, dafür der Balken.
+        let out = md.push("let x = **kein_fett**;\n");
+        assert!(out.contains('▏'), "{out:?}");
+        assert!(out.contains("**kein_fett**"), "im Code nicht auszeichnen");
+        md.push("```\n");
+        // Nach dem Fence wieder normal.
+        let out = md.push("**fett**\n");
+        assert!(out.contains(p.bold) && !out.contains("**"), "{out:?}");
+    }
+
+    /// Ein einzelnes Sternchen oder Backtick im Fließtext darf nicht den Rest
+    /// der Zeile einfärben.
+    #[test]
+    fn markdown_stream_laesst_unpaarige_marker_stehen() {
+        let mut md = MarkdownStream::new(Pal::plain());
+        assert_eq!(md.push("2 ** 8 ist viel\n"), "2 ** 8 ist viel\n");
+        assert_eq!(md.push("ein ` Backtick\n"), "ein ` Backtick\n");
+    }
+}

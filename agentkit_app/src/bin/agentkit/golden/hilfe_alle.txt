@@ -1,0 +1,181 @@
+agentkit <VERSION> — Claude-Code-artiges CLI/TUI für den agentkit-Agenten
+
+AUFRUF:
+  agentkit [OPTIONEN] [AUFTRAG …]
+
+BETRIEBSARTEN:
+  agentkit "Frage"        One-shot: Auftrag ausführen, Antwort streamen
+  agentkit                 interaktive Session (REPL)
+  agentkit --tui           interaktives Terminal-UI (nur mit Feature `tui`)
+  agentkit config          Konfiguration prüfen (show|path|init) — ~/.agentkit/config.json
+  agentkit completions SH  Shell-Completion ausgeben (bash|zsh|fish|powershell)
+  agentkit read-pdf FILE   PDF-Text extrahieren auf stdout (kein LLM; Feature `pdf`)
+  agentkit work SUB        Arbeits-Runtime (Feature `work`): Vorhaben in Work Items
+  zerlegen und abarbeiten — überlebt den Prozess. SUB ist eins
+  von create|list|run|resume|status|items|events|watch|budget|
+  pause|retry|approve|reject. Details: `agentkit work --help`
+  agentkit viz             Ereignisstrom eines Laufs im Browser ansehen (Feature `viz`):
+  Agenten, Verlauf, Kontext, Schwarm-Verkehr, Graph und Work.
+  Braucht einen mit `--trace DIR` geschriebenen Trace.
+  Details: `agentkit viz --help`
+  agentkit graph SUB       Das Gedächtnis ansehen und pflegen (Feature `graph`): status|
+  list|show|forget|merge|rename|doctor|trust|promote --user.
+  Details: `agentkit graph --help`
+  agentkit workspace       gespeicherte Workspaces: list | show NAME | delete NAME
+  agentkit skills SUB      Skills installieren: list | install NAME|PFAD|--all |
+  remove NAME | pack DIR. Installierte Skills (~/.agentkit/
+  skills) lädt jeder Lauf mit, außer unter --tools
+  agentkit plugins SUB     Plugins (Skills, Befehle, Rollen; nur Text): list | install
+  NAME|PFAD|--all | remove | enable | disable NAME | pack DIR.
+  Z. B. `agentkit plugins install dokumente`, dann
+  `agentkit run dokumente`
+  agentkit mcp-serve       agentkit als MCP-Server auf stdio (für Claude Code, Cursor, …):
+  Tool `agentkit` delegiert einen Auftrag; mit --expose-tools
+  zusätzlich die Werkzeuge selbst. Optionen wie unten (-w, -y, …)
+  agentkit acp             agentkit als Agent für Editoren mit Agent Client Protocol
+  (z. B. Zed); Shell-Freigaben fragt der Editor. Über stdio, oder
+  auf einem anderen Rechner: dort `acp --listen ADDR:PORT -w WURZEL`,
+  beim Editor `acp --connect HOST:PORT [--dir PFAD]`
+  agentkit run NAME        eigener Befehl aus ~/.agentkit/commands/NAME.md (Frontmatter =
+  Einstellungen wie --profile, Text = System-Prompt) oder aus
+  einem Plugin. Als Symlink (`ln -s agentkit NAME`) geht auch
+  `cat log | NAME`; `agentkit run NAME acp` für Editoren
+
+UNIX-PIPE:
+  stdin  = Kontext (per Pipe), wird an die Query angehängt
+  stdout = nur das finale Resultat (bei Pipe/--format json/--print)
+  stderr = Status, Tool-Spur, ReAct-Gedanken, Fehler
+  Exit:  0 Erfolg · 1 Laufzeit · 2 API/Netz · 3 Kontext/Prompt · 4 Format · 124 Timeout
+
+UNIX-WERKZEUG:
+  --tools none|LISTE    none = reiner Modell-Aufruf ohne Werkzeuge (schnell, billig,
+  ohne Rückfrage); LISTE = nur diese Werkzeuge, z. B.
+  read_file,grep oder read_only
+  --check               Ja/Nein-Prüfung: Exit 0 = ja, 1 = nein; Begründung auf stderr
+  --schema FILE         Antwort als JSON nach JSON-Schema; wo möglich erzwingt der
+  Anbieter die Struktur, sonst prüft agentkit und wiederholt
+  --each                jede stdin-Zeile ein eigener Auftrag ({} im Prompt = die Zeile),
+  Ergebnisse als JSONL in Eingabe-Reihenfolge
+  -j, --jobs N          mit --each: N Aufträge gleichzeitig (Default: 1)
+  --patch               auf einer Kopie arbeiten, Unified Diff auf stdout (git apply)
+  --cache DIR           Ergebnis bei gleichem Auftrag/Modell/Format wiederverwenden
+  --timeout DAUER       Obergrenze der Laufzeit (90, 30s, 5m, 1h) -> sonst Exit 124
+  -f, --file DATEI      Datei mit Namen als Kontext (mehrfach möglich)
+  -o, --output DATEI    Resultat in DATEI statt auf stdout
+  -q, --quiet           stderr komplett stumm; Shell nur per -y/allow-Liste
+
+OPTIONEN:
+  -w, --workspace DIR   Sandbox-/Arbeitsverzeichnis (Default: .)
+  -s, --strategy S      react | plan | plain | plan_execute (Default: react)
+  plan_execute: erst planen, dann je Schritt ein
+  ReAct-Durchlauf mit kurzer Erledigt-Prüfung;
+  erweist sich der Plan als nicht zielführend,
+  wird der Rest umgeplant (begrenzt, s. Profil)
+  --mode M              nachfragen | auto (= -y) | plan: erst nur einen
+  Plan erstellen (nur lesende Werkzeuge); im REPL/TUI
+  danach umsetzen, anpassen oder verwerfen
+  --skills DIR          Skills-Verzeichnis aktivieren (SKILL.md-Ordner);
+  mehrfach angebbar, wird intern mit `;` verkettet
+  --agents DIR          Custom-Sub-Agenten aus *.md laden (subagent_type);
+  mehrere Verzeichnisse mit `;`, das letzte gewinnt
+  --session FILE        Verlauf laden/speichern — Resume über Prozessgrenzen
+  --reasoning-effort STUFE  Denktiefe für OpenAI/Azure, z. B. low, medium, high (modellabhängig)
+  --model NAME          Modell wählen: ein Name aus "models" in config.json
+  (Anbieter + Modell) oder ein roher Modellname
+  --notify              Glocke/Desktop-Meldung bei langen Läufen
+  -c, --continue        jüngste Sitzung dieses Projekts fortsetzen
+  --resume              Sitzung aus der Liste auswählen
+  --ctx DIR             Zustand des Kontext-Managements (ctxman) in DIR statt am
+  Default-Ort. Es ist ohne Flag an (Feature `ctxman`):
+  Watermarks/GC, expand_context_ref; mit Sitzung liegt der
+  Zustand in ~/.agentkit/ctx/<projekt>/<sitzung> und wird mit
+  ihr fortgesetzt, ohne Sitzung lebt er nur für den Lauf
+  --no-ctx              kein Kontext-Management in diesem Lauf (dauerhaft: "ctx":
+  false in config.json oder im Profil). Aus ist es auch mit
+  --tools: eine Stufe mit eigener Werkzeugauswahl ist ein Filter
+  --ctx-budget N        Kontext-Budget B in Tokens für --ctx (Default: 100000)
+  --ctx-policy FILE     partielles Policy-Overlay (JSON) für --ctx: Watermarks,
+  kinds-TTLs, tokenizer (heuristic|o200k|cl100k), max_share, …
+  --ctx-compaction-model NAME  separates (günstiges) LLM nur für Compaction/
+  Fact-Extraction (Azure-Deployment- bzw. OpenAI-Modellname)
+  --graph DIR           Projekt-Bundle des Gedächtnisses an anderem Ort. Ohne
+  Angabe: <workspace>/.agentkit/graph, angelegt beim ersten
+  Merken. Dazu das Benutzer-Wissen in ~/.agentkit/graph.
+  Tools: graph_search/-neighbors/-evidence/-remember/
+  -promote/-retract; Recall vor jedem Auftrag (Feature `graph`)
+  --graph-readonly      Gedächtnis nur lesen (kein graph_remember/-promote/-retract)
+  --no-graph            kein Gedächtnis in diesem Lauf (dauerhaft: "graph": false
+  in config.json oder im Profil)
+  --consolidate         am Sitzungsende EIN zusätzlicher Modellaufruf, der aus dem
+  Verlauf Aussagen bildet; dauerhaft wird nur, was ein
+  Tool-Ergebnis belegt (immer an: "graph_consolidate": true
+  in config.json). Erst ab fünf Tool-Aufrufen.
+  --allow-read DIR      zusätzliche NUR-LESBARE Sandbox-Wurzel (mehrfach möglich);
+  KEIN -w — die Schreib-Sandbox bleibt eng, nur read_file/
+  glob_files/grep dürfen dorthin
+  --add-dir DIR         zusätzliches Arbeitsverzeichnis neben dem Workspace (mehrfach
+  möglich): Lesen UND Schreiben erlaubt. Relative Pfade der
+  Tools und run_shell bleiben im Workspace (-w). Im REPL/TUI
+  auch zur Laufzeit: /add-dir <pfad>
+  --ws NAME             gespeicherten Workspace laden: sein Ordner wird der Workspace
+  (wie -w), seine Zusatzverzeichnisse kommen dazu. Speichern
+  in einer Sitzung: /workspace save NAME; danach führt
+  /add-dir den Eintrag nach. Verwalten: agentkit workspace
+  [list | show NAME | delete NAME]
+  --trace DIR           kompletten Ereignisstrom als NDJSON nach DIR mitschreiben
+  (z. B. .agentkit/trace) — Datengrundlage für `agentkit viz`.
+  ACHTUNG: enthält Dateiinhalte, Shell-Ausgaben und Modell-
+  antworten unredigiert, also möglicherweise Geheimnisse
+  --usage-file DATEI    nach einem One-shot-Lauf (auch -p, --each, --patch) nur den
+  gemessenen Token-Verbrauch als JSON nach DATEI schreiben:
+  Modell, input/cached_input/output_tokens, alle Agenten
+  zusammen. Ohne Inhalte — für Kostenabrechnung ohne Trace.
+  Untergrenze: Kompaktierungs-Calls fehlen. Endet der Lauf vor
+  dem Schreiben, fehlt die Datei (eine alte wird gelöscht)
+  --provider P          auto | azure | openai | anthropic | demo (Default: auto)
+  --demo                Demo-Modus erzwingen (netzfrei)
+  --max-steps N         Max. Loop-Schritte (Default: 600)
+  --token-limit N       Auftrag abbrechen, sobald die gemessenen Tokens (ein + aus,
+  alle Agenten zusammen) N übersteigen (Exit 1)
+  --hooks FILE          Hook-Datei (JSON): Shell-Kommandos vor/nach Coding-Tools,
+  Exit 2 blockiert bzw. meldet zurück. Zusätzlich wird
+  ~/.agentkit/hooks.json immer geladen
+  --verify              vor der finalen Antwort einen ausgeführten Check verlangen
+  --shell-timeout N     Timeout je run_shell-Befehl in Sekunden (Default: 120)
+  --no-subagents        das 'task'-Tool deaktivieren
+  --no-swarm            das 'swarm'-Tool (dynamische Agenten-Schwärme) deaktivieren
+  --no-project-instructions  AGENTS.md nicht laden (weder Prompt noch Leitplanken)
+  -y, --yes             Shell-Befehle ohne Rückfrage ausführen
+  --steps               Schritt-Grenzen anzeigen
+  --no-color            Farbausgabe aus
+  -p, --print           One-shot: nur finale Antwort ausgeben
+  --format T            text | json | stream-json (json: erzwingt + validiert
+  strukturierten Output; stream-json: jedes Ereignis als
+  JSON-Zeile auf stdout, zum Schluss ein result-Datensatz)
+  --dry-run             zerstörerische Schreibvorgänge blockieren (nur stderr-Log)
+  --max-context N       Kontext-Limit in Tokens (Default: 128000) -> sonst Exit 3
+  --json-retries N      Versuche für gültiges JSON (Default: 3) -> sonst Exit 4
+  --mcp-config FILE     MCP-Server aus .mcp.json laden (sonst Auto-Discovery)
+  --mcp NAME            nur diesen MCP-Server aktiv (mehrfach möglich)
+  --no-mcp              MCP komplett deaktivieren
+  --system TEXT         agenten-spezifischer Zusatz-System-Prompt (Pipe-Stage)
+  --system-file FILE    System-Prompt aus Datei (überschreibt --system)
+  --profile FILE        Config-Bündel (JSON) je Agent; explizite Flags gewinnen
+  --tui                 Terminal-UI (nur mit Feature `tui`)
+  --repl                interaktive Session erzwingen (auch bei gepiptem stdin; scriptbar)
+  --upgrade [X.Y.Z]     Selbst-Update (Feature `upgrade`): ohne Angabe die neueste
+  Release-Version, mit Angabe (auch `vX.Y.Z`) genau diese —
+  auch ein Downgrade. Ersetzt die laufende Binary
+  -h, --help / -V, --version
+
+HUMAN-IN-THE-LOOP: Im REPL/TUI stellt der Agent eine Rückfrage einfach als Antwort und
+  beendet seinen Zug; deine nächste Eingabe beantwortet sie, und er macht mit vollem
+  Gesprächsverlauf weiter — kein Sonderwerkzeug nötig. `--repl` macht die Session scriptbar
+  (Kommandos + Folge-Antworten via stdin).
+
+MCP: .mcp.json im Format {"mcpServers": {name: {command, args, env, disabled}}}.
+  Tools erscheinen namespaced als mcp__<server>__<tool>. Im REPL/TUI live umschaltbar.
+
+LLM-AUSWAHL (ohne --demo): AZURE_OPENAI_* -> Azure, OPENAI_API_KEY oder OPENAI_BASE_URL
+  -> OpenAI(-kompatibel), sonst Demo. Lokale Server (Ollama, LM Studio, vLLM, …):
+  OPENAI_BASE_URL=http://localhost:11434/v1 + OPENAI_MODEL setzen; API-Key optional.
