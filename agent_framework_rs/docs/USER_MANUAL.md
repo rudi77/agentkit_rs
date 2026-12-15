@@ -881,6 +881,40 @@ bindet.
 - **Secrets:** Lege API-Keys in `.env` (nicht einchecken) oder in Umgebungsvariablen — nie in
   Skripte/Prompts. Bedenke: `run_shell` kann alles, was deine Shell kann.
 
+### Wer entscheidet, ob ein Shell-Befehl läuft
+
+Mehrere Stellen können einen `run_shell`-Aufruf sperren oder freigeben. Sie werden in dieser
+Reihenfolge geprüft; die erste, die entscheidet, gewinnt:
+
+| # | Stelle | Wirkung | Wo gesetzt |
+|---|---|---|---|
+| 1 | `pre_tool`-Hook mit Exit 2 | sperrt | `~/.agentkit/hooks.json`, `--hooks FILE` ([Hooks](#hooks)) |
+| 2 | `deny` in `AGENTS.md` | sperrt — **auch mit `-y`** | Frontmatter der globalen oder der Projekt-`AGENTS.md` ([Leitplanken](#leitplanken-denyallow)) |
+| 3 | `--protect-paths` | sperrt Schreibwege auf geschützte Dateien | Kommandozeile |
+| 4 | `allow` in `AGENTS.md` | gibt frei | Frontmatter; das `allow` der **Projekt**-Datei gilt erst nach Bestätigung (siehe unten) |
+| 5 | `-y` / `--mode auto` | gibt alles frei | Kommandozeile; im REPL/TUI auch der Modus-Wechsel. Wird nie gespeichert |
+| 6 | Allowlist je Programm | gibt frei | `allow` in `config.json`, `AGENTKIT_ALLOW`, Antwort `[d]auerhaft`, `/permissions allow`; für die Sitzung: Antwort `[i]mmer` |
+| 7 | Rückfrage | du entscheidest | REPL über stdin, TUI per Dialog, bei `agentkit acp` der Editor |
+
+- **`-y` und `--mode auto` sind dasselbe.** `--mode` kennt daneben `nachfragen` (der Default)
+  und `plan`.
+- **Ohne Rückfrage-Kanal** (`-q`, `--each`, `agentkit mcp-serve`) entfällt
+  Stufe 7: was bis dahin nicht freigegeben ist, wird abgelehnt.
+- **Das `allow` einer Projekt-`AGENTS.md`** stammt aus dem Repository, nicht von dir. Beim
+  ersten interaktiven Start fragt agentkit einmal, ob die Liste gelten soll; `agentkit config
+  trust` im Projektverzeichnis bestätigt sie ohne Lauf. Die Bestätigung gilt für genau diese
+  Liste in diesem Verzeichnis — ändert sie sich, wird neu gefragt. In nicht interaktiven Läufen
+  bleibt eine unbestätigte Liste wirkungslos, und eine Zeile auf stderr sagt das.
+
+**`--dry-run` oder `--patch`?** Beide zeigen, was ein Auftrag täte, bevor etwas geschieht:
+
+- `--patch` arbeitet auf einer **Kopie des Workspace** und gibt die Änderungen als Unified
+  Diff aus. Der Agent führt alles wirklich aus und kann sein Ergebnis prüfen; du wendest den
+  Diff selbst an. Erfasst ist nur, was im Workspace liegt.
+- `--dry-run` **blockiert** zerstörerische Werkzeuge und protokolliert den Versuch. Das wirkt
+  auch auf Werkzeuge ohne Dateibezug, etwa MCP-Server, die `--patch` nicht einfängt. Der Agent
+  sieht dafür keine Wirkung seiner Schritte und kann nichts prüfen.
+
 ### Hooks
 
 Hooks sind Shell-Kommandos, die agentkit **vor** oder **nach** einem Werkzeug-Aufruf
