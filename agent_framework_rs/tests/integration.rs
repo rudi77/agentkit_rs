@@ -438,7 +438,6 @@ fn ein_eigener_system_prompt_ersetzt_den_eingebauten() {
             agents_only: false,
             protect_paths: &[],
             allow_read: &[],
-            sub_rules: None,
             memory: None,
             subagents: true,
             system,
@@ -511,7 +510,6 @@ fn system_prompt_fuer(ws: &str, project_instructions: bool) -> String {
         agents_only: false,
         protect_paths: &[],
         allow_read: &[],
-        sub_rules: None,
         memory: None,
         subagents: false,
         system: None,
@@ -569,7 +567,6 @@ fn agents_laedt_mehrere_verzeichnisse_und_das_letzte_gewinnt() {
         agents_only: false,
         protect_paths: &[],
         allow_read: &[],
-        sub_rules: None,
         memory: None,
         subagents: true,
         system: None,
@@ -1715,7 +1712,6 @@ fn delegate_registry(sub_llm: Arc<FakeLlm>, run: &agentkit::RunHandle) -> ToolRe
             mcp: Arc::new(agentkit::McpHub::empty()),
             dry_run: false,
             helper_ctx_budget: None,
-            shared_preamble: None,
         },
     );
     reg
@@ -2409,7 +2405,6 @@ fn task_tool_registers_and_runs_subagent() {
             mcp: std::sync::Arc::new(agentkit::McpHub::empty()),
             dry_run: false,
             helper_ctx_budget: None,
-            shared_preamble: None,
         },
     );
     assert!(reg.has("task"));
@@ -2469,7 +2464,6 @@ fn task_tool_propagates_dry_run_to_subagent() {
             mcp: std::sync::Arc::new(agentkit::McpHub::empty()),
             dry_run: true,
             helper_ctx_budget: None,
-            shared_preamble: None,
         },
     );
     reg.call(
@@ -2815,7 +2809,6 @@ fn interactive_followup_question_continues_with_history() {
         agents_only: false,
         protect_paths: &[],
         allow_read: &[],
-        sub_rules: None,
         memory: None,
         subagents: false,
         system: None,
@@ -3558,7 +3551,6 @@ fn extra_tools_landen_in_agent_und_mcp_base() {
         agents_only: false,
         protect_paths: &[],
         allow_read: &[],
-        sub_rules: None,
         memory: None,
         subagents: true,
         system: None,
@@ -4621,7 +4613,6 @@ mod ctxman_integration {
                 mcp: Arc::new(agentkit::McpHub::empty()),
                 dry_run: false,
                 helper_ctx_budget: None,
-                shared_preamble: None,
             },
         );
         let ctx = ManagedContext::ephemeral(50_000, orch_llm.clone()).unwrap();
@@ -4767,7 +4758,6 @@ fn subagents_get_the_coding_budget_not_the_builder_default() {
             mcp: std::sync::Arc::new(agentkit::McpHub::empty()),
             dry_run: false,
             helper_ctx_budget: None,
-            shared_preamble: None,
         },
     );
     let out = reg
@@ -5052,7 +5042,6 @@ fn delegations_hinweis_haengt_am_task_tool() {
             agents_only: false,
             protect_paths: &[],
             allow_read: &[],
-            sub_rules: None,
             memory: None,
             subagents,
             system: None,
@@ -7194,7 +7183,6 @@ fn orchestrator(
             mcp: Arc::new(agentkit::McpHub::empty()),
             dry_run: false,
             helper_ctx_budget: None,
-            shared_preamble: None,
         },
     );
     extra(&mut reg);
@@ -8576,7 +8564,6 @@ fn dry_run_sperrt_mcp_tools_nach_rewire() {
         agents_only: false,
         protect_paths: &[],
         allow_read: &[],
-        sub_rules: None,
         memory: None,
         subagents: false,
         system: None,

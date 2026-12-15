@@ -94,8 +94,6 @@ pub struct TuiConfig {
     pub agents: Option<String>,
     /// `--agents-only`: geladene Rollen ERSETZEN die eingebauten.
     pub agents_only: bool,
-    /// `--sub-rules`: Laufregeln für jeden Sub-Agenten.
-    pub sub_rules: Option<String>,
     /// `--protect-paths`: schreibgeschützte Pfadmuster.
     pub protect_paths: Vec<String>,
     /// `--allow-read`: zusätzliche NUR-LESBARE Sandbox-Wurzeln.
@@ -174,7 +172,6 @@ impl Default for TuiConfig {
             allow_read: Vec::new(),
             add_dirs: Vec::new(),
             workspace_name: None,
-            sub_rules: None,
             memory: None,
             subagents: true,
             max_steps: 160,
@@ -508,7 +505,6 @@ fn coding_config(cfg: &TuiConfig) -> CodingAgentConfig<'_> {
         agents_only: cfg.agents_only,
         protect_paths: &cfg.protect_paths,
         allow_read: &cfg.allow_read,
-        sub_rules: cfg.sub_rules.as_deref(),
         memory: cfg.memory.as_deref(),
         subagents: cfg.subagents,
         system: cfg.system.as_deref(),

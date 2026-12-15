@@ -337,6 +337,9 @@ beendet die Optionen (danach ist alles wörtlicher Auftrag, auch wenn es mit `-`
 | `-s, --strategy S` | `react` \| `plan` \| `plain` \| `plan_execute` (Default `react`) |
 | `--skills DIR` | Skills-Verzeichnis aktivieren (Ordner mit `SKILL.md`) |
 | `--agents DIR` | eigene Sub-Agenten-Rollen aus `*.md` laden |
+| `--agents-only` | die Rollen aus `--agents` **ersetzen** die eingebauten, statt sie zu ergänzen |
+| `--protect-paths LISTE` | kommagetrennte Pfadmuster für Dateien, die der Agent nicht ändern darf — siehe [Sicherheit](#13-sicherheit) |
+| `--graph-scope NAME` | Arbeits-Scope im Wissensgraphen: Läufe mit demselben Namen sehen ihre vorläufigen Notizen gegenseitig (ohne Angabe: Name der `--session`-Datei, sonst je Prozess ein eigener) |
 | `--session FILE` | Verlauf laden/speichern — eine Sitzung überlebt Prozess-Neustarts (One-shot-Ketten, REPL und TUI) |
 | `--ctx DIR` | ctxman-Kontext-Management aktivieren (Feature `ctxman`): Watermarks/GC, `expand_context_ref`, Snapshot-Resume in DIR |
 | `--ctx-budget N` | Kontext-Budget in Tokens für `--ctx` (Default 100000) |
@@ -855,6 +858,13 @@ bindet.
   `--allow-read` lässt bloß `read_file` an dasselbe heran, statt dich zu zwingen, `-w` (und damit
   die **Schreib**-Sandbox) über den ganzen Quellbaum aufzuziehen. Symlinks, die aus einer
   Lese-Wurzel herausführen, werden abgelehnt.
+- **Schreibgeschützte Pfade:** `--protect-paths 'tests/**,*.lock'` nennt kommagetrennte
+  Pfadmuster. `write_file` und `edit_file` lehnen **bestehende** Dateien ab, die darauf
+  passen — für den Haupt-Agenten und jeden Sub-Agenten; neue Dateien anzulegen bleibt erlaubt.
+  Gedacht für Dateien, die ein Auftrag nicht ändern darf (etwa Tests, gegen die später geprüft
+  wird). `run_shell` weist die naheliegenden Schreibwege auf solche Dateien ebenfalls ab
+  (Umleitung, `tee`, `sed -i`, `cp`/`mv`, Schreiben aus einem eingebetteten Skript); das ist
+  eine Heuristik und kein vollständiger Schutz. Lesen und Ausführen bleiben möglich.
 - **Freigabe für Shell-Befehle:** `run_shell` fragt standardmäßig **vor jeder Ausführung** nach
   (im REPL über stdin, im TUI per Dialog). `--yes`/`-y` erlaubt automatisch — nur nutzen, wenn
   du dem Auftrag und der Umgebung vertraust (z. B. in einer isolierten CI). Für eine dauerhafte,
@@ -870,6 +880,40 @@ bindet.
   Abschnitt [Hooks](#hooks) unten.
 - **Secrets:** Lege API-Keys in `.env` (nicht einchecken) oder in Umgebungsvariablen — nie in
   Skripte/Prompts. Bedenke: `run_shell` kann alles, was deine Shell kann.
+
+### Wer entscheidet, ob ein Shell-Befehl läuft
+
+Mehrere Stellen können einen `run_shell`-Aufruf sperren oder freigeben. Sie werden in dieser
+Reihenfolge geprüft; die erste, die entscheidet, gewinnt:
+
+| # | Stelle | Wirkung | Wo gesetzt |
+|---|---|---|---|
+| 1 | `pre_tool`-Hook mit Exit 2 | sperrt | `~/.agentkit/hooks.json`, `--hooks FILE` ([Hooks](#hooks)) |
+| 2 | `deny` in `AGENTS.md` | sperrt — **auch mit `-y`** | Frontmatter der globalen oder der Projekt-`AGENTS.md` ([Leitplanken](#leitplanken-denyallow)) |
+| 3 | `--protect-paths` | sperrt Schreibwege auf geschützte Dateien | Kommandozeile |
+| 4 | `allow` in `AGENTS.md` | gibt frei | Frontmatter; das `allow` der **Projekt**-Datei gilt erst nach Bestätigung (siehe unten) |
+| 5 | `-y` / `--mode auto` | gibt alles frei | Kommandozeile; im REPL/TUI auch der Modus-Wechsel. Wird nie gespeichert |
+| 6 | Allowlist je Programm | gibt frei | `allow` in `config.json`, `AGENTKIT_ALLOW`, Antwort `[d]auerhaft`, `/permissions allow`; für die Sitzung: Antwort `[i]mmer` |
+| 7 | Rückfrage | du entscheidest | REPL über stdin, TUI per Dialog, bei `agentkit acp` der Editor |
+
+- **`-y` und `--mode auto` sind dasselbe.** `--mode` kennt daneben `nachfragen` (der Default)
+  und `plan`.
+- **Ohne Rückfrage-Kanal** (`-q`, `--each`, `agentkit mcp-serve`) entfällt
+  Stufe 7: was bis dahin nicht freigegeben ist, wird abgelehnt.
+- **Das `allow` einer Projekt-`AGENTS.md`** stammt aus dem Repository, nicht von dir. Beim
+  ersten interaktiven Start fragt agentkit einmal, ob die Liste gelten soll; `agentkit config
+  trust` im Projektverzeichnis bestätigt sie ohne Lauf. Die Bestätigung gilt für genau diese
+  Liste in diesem Verzeichnis — ändert sie sich, wird neu gefragt. In nicht interaktiven Läufen
+  bleibt eine unbestätigte Liste wirkungslos, und eine Zeile auf stderr sagt das.
+
+**`--dry-run` oder `--patch`?** Beide zeigen, was ein Auftrag täte, bevor etwas geschieht:
+
+- `--patch` arbeitet auf einer **Kopie des Workspace** und gibt die Änderungen als Unified
+  Diff aus. Der Agent führt alles wirklich aus und kann sein Ergebnis prüfen; du wendest den
+  Diff selbst an. Erfasst ist nur, was im Workspace liegt.
+- `--dry-run` **blockiert** zerstörerische Werkzeuge und protokolliert den Versuch. Das wirkt
+  auch auf Werkzeuge ohne Dateibezug, etwa MCP-Server, die `--patch` nicht einfängt. Der Agent
+  sieht dafür keine Wirkung seiner Schritte und kann nichts prüfen.
 
 ### Hooks
 

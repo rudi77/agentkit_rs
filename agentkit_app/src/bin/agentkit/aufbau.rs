@@ -522,7 +522,6 @@ fn build_full_agent(args: &Args, pal: Pal, hub: Arc<McpHub>, approve: Option<App
         agents_only: args.agents_only,
         protect_paths: &args.protect_paths,
         allow_read: &args.allow_read,
-        sub_rules: args.sub_rules.as_deref(),
         memory: args.memory.as_deref(),
         subagents: !args.no_subagents,
         system: args.system.as_deref(),

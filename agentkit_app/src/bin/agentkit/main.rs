@@ -647,7 +647,6 @@ fn launch_tui(args: &Args) -> std::io::Result<()> {
             allow_read: args.allow_read.clone(),
             add_dirs: args.add_dirs.clone(),
             workspace_name: args.ws_name.clone(),
-            sub_rules: args.sub_rules.clone(),
             memory: args.memory.clone(),
             subagents: !args.no_subagents,
             max_steps: args.max_steps,
@@ -872,16 +871,7 @@ mod tests {
     #[test]
     fn abweichungs_inventar_optionen() {
         // Fehlt in allen vier Completions.
-        const COMPLETIONS_LUECKE: &[&str] = &[
-            "--add-dir",
-            "--agents-only",
-            "--allow-read",
-            "--graph-scope",
-            "--protect-paths",
-            "--sub-rules",
-            "--usage-file",
-            "--ws",
-        ];
+        const COMPLETIONS_LUECKE: &[&str] = &["--add-dir", "--allow-read", "--usage-file", "--ws"];
         let versteckt: Vec<&str> = OPTIONEN
             .iter()
             .filter(|o| matches!(o.sicht, Sicht::Versteckt))
@@ -894,13 +884,7 @@ mod tests {
         let erwartet: &[(&str, &[&str], &[&str])] = &[
             (
                 "--help all",
-                &[
-                    // Widerspruch: angenommen, aber nirgends erklärt.
-                    "--agents-only",
-                    "--graph-scope",
-                    "--protect-paths",
-                    "--sub-rules",
-                ],
+                &[],
                 // Bewusst (siehe Doku an `cli_help_text`).
                 &versteckt,
             ),

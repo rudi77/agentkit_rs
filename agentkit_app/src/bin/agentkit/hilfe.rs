@@ -86,6 +86,8 @@ pub(super) fn cli_help_text() -> String {
                                  mehrfach angebbar, wird intern mit `;` verkettet\n  \
            --agents DIR          Custom-Sub-Agenten aus *.md laden (subagent_type);\n  \
                                  mehrere Verzeichnisse mit `;`, das letzte gewinnt\n  \
+           --agents-only         die Rollen aus --agents ERSETZEN die eingebauten, statt sie\n  \
+                                 zu ergänzen (ohne --agents wirkungslos)\n  \
            --session FILE        Verlauf laden/speichern — Resume über Prozessgrenzen\n  \
            --reasoning-effort STUFE  Denktiefe für OpenAI/Azure, z. B. low, medium, high (modellabhängig)\n  \
            --model NAME          Modell wählen: ein Name aus \"models\" in config.json\n  \
@@ -118,9 +120,15 @@ pub(super) fn cli_help_text() -> String {
                                  Verlauf Aussagen bildet; dauerhaft wird nur, was ein\n  \
                                  Tool-Ergebnis belegt (immer an: \"graph_consolidate\": true\n  \
                                  in config.json). Erst ab fünf Tool-Aufrufen.\n  \
+           --graph-scope NAME    Name des Arbeits-Scopes im Gedächtnis; Läufe mit demselben\n  \
+                                 Namen sehen ihre vorläufigen Notizen gegenseitig. Ohne\n  \
+                                 Angabe: Name der --session-Datei, sonst je Prozess ein eigener\n  \
            --allow-read DIR      zusätzliche NUR-LESBARE Sandbox-Wurzel (mehrfach möglich);\n  \
                                  KEIN -w — die Schreib-Sandbox bleibt eng, nur read_file/\n  \
                                  glob_files/grep dürfen dorthin\n  \
+           --protect-paths LISTE  Pfadmuster (kommagetrennt, z. B. 'tests/**,*.lock'), die\n  \
+                                 write_file/edit_file für bestehende Dateien ablehnen — auch\n  \
+                                 für Sub-Agenten; run_shell nur über naheliegende Schreibwege\n  \
            --add-dir DIR         zusätzliches Arbeitsverzeichnis neben dem Workspace (mehrfach\n  \
                                  möglich): Lesen UND Schreiben erlaubt. Relative Pfade der\n  \
                                  Tools und run_shell bleiben im Workspace (-w). Im REPL/TUI\n  \

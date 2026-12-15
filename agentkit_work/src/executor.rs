@@ -422,7 +422,6 @@ impl AgentExecutor for CodingAgentExecutor {
             agents_only: false,
             protect_paths: &self.protect_paths,
             allow_read: &allow_read,
-            sub_rules: None,
             memory: None,
             subagents: true,
             system: Some(&system),

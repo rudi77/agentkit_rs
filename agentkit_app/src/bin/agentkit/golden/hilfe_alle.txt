@@ -78,6 +78,8 @@ OPTIONEN:
   mehrfach angebbar, wird intern mit `;` verkettet
   --agents DIR          Custom-Sub-Agenten aus *.md laden (subagent_type);
   mehrere Verzeichnisse mit `;`, das letzte gewinnt
+  --agents-only         die Rollen aus --agents ERSETZEN die eingebauten, statt sie
+  zu ergänzen (ohne --agents wirkungslos)
   --session FILE        Verlauf laden/speichern — Resume über Prozessgrenzen
   --reasoning-effort STUFE  Denktiefe für OpenAI/Azure, z. B. low, medium, high (modellabhängig)
   --model NAME          Modell wählen: ein Name aus "models" in config.json
@@ -110,9 +112,15 @@ OPTIONEN:
   Verlauf Aussagen bildet; dauerhaft wird nur, was ein
   Tool-Ergebnis belegt (immer an: "graph_consolidate": true
   in config.json). Erst ab fünf Tool-Aufrufen.
+  --graph-scope NAME    Name des Arbeits-Scopes im Gedächtnis; Läufe mit demselben
+  Namen sehen ihre vorläufigen Notizen gegenseitig. Ohne
+  Angabe: Name der --session-Datei, sonst je Prozess ein eigener
   --allow-read DIR      zusätzliche NUR-LESBARE Sandbox-Wurzel (mehrfach möglich);
   KEIN -w — die Schreib-Sandbox bleibt eng, nur read_file/
   glob_files/grep dürfen dorthin
+  --protect-paths LISTE  Pfadmuster (kommagetrennt, z. B. 'tests/**,*.lock'), die
+  write_file/edit_file für bestehende Dateien ablehnen — auch
+  für Sub-Agenten; run_shell nur über naheliegende Schreibwege
   --add-dir DIR         zusätzliches Arbeitsverzeichnis neben dem Workspace (mehrfach
   möglich): Lesen UND Schreiben erlaubt. Relative Pfade der
   Tools und run_shell bleiben im Workspace (-w). Im REPL/TUI
