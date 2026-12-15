@@ -160,7 +160,11 @@ pub(super) fn cli_help_text() -> String {
            --verify              vor der finalen Antwort einen ausgeführten Check verlangen\n  \
            --shell-timeout N     Timeout je run_shell-Befehl in Sekunden (Default: 120)\n  \
            --no-subagents        das 'task'-Tool deaktivieren\n  \
-           --no-swarm            das 'swarm'-Tool (dynamische Agenten-Schwärme) deaktivieren\n  \
+           --swarm               das 'swarm'-Tool dazugeben: der Agent kann zur Laufzeit\n  \
+                                 einen Schwarm aus mehreren Agenten bilden (dauerhaft:\n  \
+                                 \"swarm\": true in config.json oder im Profil)\n  \
+           --no-swarm            das 'swarm'-Tool nicht dazugeben (der Default; hebt die\n  \
+                                 Config auf)\n  \
            --no-project-instructions  AGENTS.md nicht laden (weder Prompt noch Leitplanken)\n  \
            -y, --yes             Shell-Befehle ohne Rückfrage ausführen\n  \
            --steps               Schritt-Grenzen anzeigen\n  \

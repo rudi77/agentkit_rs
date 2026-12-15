@@ -139,7 +139,8 @@ jobs:
           echo "ok: ctxman aktiv"
 
       # Das `swarm`-Tool (dynamische Agenten-Schwärme aus agentkit-swarm) muss in
-      # BEIDEN Varianten im Werkzeugkasten stehen. `/tools` baut den Agenten und
+      # BEIDEN Varianten mit `--swarm` im Werkzeugkasten stehen — und ohne fehlen
+      # (Opt-in, #127). `/tools` baut den Agenten und
       # listet die Registry, ohne das Modell zu befragen — der Dummy-Key sorgt nur
       # dafür, dass nicht der Demo-Modus greift (der hat keinen Coding-Agenten).
       - name: swarm-Tool ist enthalten
@@ -149,11 +150,14 @@ jobs:
           OPENAI_MODEL: gpt-4o
         run: |
           set -e
-          mkdir -p swarm-smoke
-          out="$(printf '/tools\n/exit\n' | ./staging/${{ matrix.asset }} --repl -w swarm-smoke 2>&1)"
+          mkdir -p tools-smoke
+          out="$(printf '/tools\n/exit\n' | ./staging/${{ matrix.asset }} --swarm --repl -w tools-smoke 2>&1)"
           echo "$out"
           echo "$out" | grep -q "swarm" || { echo "FEHLER: kein swarm-Tool im Build"; exit 1; }
-          echo "ok: swarm-Tool aktiv"
+          echo "ok: swarm-Tool mit --swarm aktiv"
+          aus="$(printf '/tools\n/exit\n' | ./staging/${{ matrix.asset }} --repl -w tools-smoke 2>&1)"
+          if echo "$aus" | grep -q "swarm"; then echo "FEHLER: swarm-Tool ohne --swarm aktiv"; exit 1; fi
+          echo "ok: swarm-Tool ohne --swarm aus"
 
       # Der Wissensgraph (agentkit-graph) muss in BEIDEN Varianten drin sein: ohne das
       # Feature quittiert `--graph` nur mit einer Warnung. `/tools` listet die Registry,

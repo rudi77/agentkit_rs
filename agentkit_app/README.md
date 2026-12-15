@@ -24,7 +24,10 @@ der Agent gebaut wird. Sie steht samt Prompt-Fragment in `src/lib.rs`
 Funktionen.
 
 Ergebnis: `agentkit`, `agentkit --repl` und `agentkit --tui` können zur Laufzeit
-Agenten-Schwärme erzeugen. `--no-swarm` schaltet es ab. Im Demo-Modus (ohne
+Agenten-Schwärme erzeugen — auf Wunsch: `--swarm` (oder `"swarm": true` in `config.json`
+bzw. im Profil) gibt das Tool dazu, ohne das ist es aus. Der Grund ist der Preis: Schema
+und Erklärung des Tools gehen in jedem Modellaufruf mit, auch wenn nie ein Schwarm entsteht
+(`swarm_enabled` in `src/lib.rs`). `--no-swarm` hebt die Config für einen Lauf auf. Im Demo-Modus (ohne
 LLM-Zugang) gibt es keinen Coding-Agenten und damit auch kein `swarm`-Tool — dieselbe
 Grenze gilt dort schon fürs `task`-Tool.
 

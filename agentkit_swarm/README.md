@@ -100,11 +100,12 @@ Deadlock-frei by construction: alle Sendepfade sind `try_send` (blockieren nie),
 Der Schnellstart oben ist die *statische* Variante: der Schwarm steht im Rust-Code. Mit
 `add_swarm_tool` bekommt ein ganz normaler agentkit-Agent stattdessen **ein Tool**, mit dem
 er sich seinen Schwarm zur Laufzeit selbst baut — Mitglieder, System-Prompts, Tool-Zugriff,
-Topologie und Quorum kommen aus dem Modell. In der Executable ist das ab Werk verdrahtet:
+Topologie und Quorum kommen aus dem Modell. In der Executable ist das verdrahtet und wird auf
+Wunsch zugeschaltet (das Schema des Tools kostet sonst in jedem Modellaufruf Tokens):
 
 ```bash
-agentkit --tui        # der Agent im TUI kann jetzt Schwärme erzeugen
-agentkit --no-swarm   # … oder eben nicht
+agentkit --swarm --tui   # der Agent im TUI kann jetzt Schwärme erzeugen
+agentkit --tui           # ohne --swarm gibt es das Tool nicht (dauerhaft an: "swarm": true in config.json)
 ```
 
 Verdrahtung als Bibliothek (siehe `../agentkit_app/src/lib.rs`):

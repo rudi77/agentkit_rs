@@ -656,7 +656,10 @@ fn launch_tui(args: &Args) -> std::io::Result<()> {
             // `--tools none`: wie im CLI auch keine MCP-Server starten.
             no_mcp: args.no_mcp || args.tools_none(),
             system: args.system.clone(),
-            tool_system: agentkit_app::tool_system(!args.no_swarm, graph_active(args)),
+            tool_system: agentkit_app::tool_system(
+                agentkit_app::swarm_enabled(args.swarm),
+                graph_active(args),
+            ),
             ctx: tui_ctx.0,
             ctx_ephemeral: tui_ctx.1,
             ctx_budget: args.ctx_budget,

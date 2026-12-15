@@ -405,7 +405,7 @@ pub(super) fn run_work_cmd(rest: &[String]) -> std::io::Result<()> {
     let cancel = new_cancel();
     *CURRENT_CANCEL.lock().unwrap() = Some(cancel.clone());
 
-    // Die drei globalen Frontend-Flags (`--no-swarm`, `--graph DIR`,
+    // Die globalen Frontend-Flags (`--swarm`/`--no-swarm`, `--graph DIR`,
     // `--graph-readonly`) kennt `agentkit_work::cli` nicht — sie würden dort
     // als unbekannte Option abgewiesen. Deshalb hier herausziehen, BEVOR der
     // Rest weitergereicht wird. Warum das im Binary passiert und nicht im
@@ -429,7 +429,7 @@ pub(super) fn run_work_cmd(rest: &[String]) -> std::io::Result<()> {
     #[cfg(not(feature = "graph"))]
     let (graph_dir, graph_key): (Option<String>, Option<String>) = (flags.graph_dir.clone(), None);
     let (extra_tools, graph_gateway) = work_frontend_tools(
-        flags.no_swarm,
+        agentkit_app::swarm_enabled(flags.swarm),
         graph_dir.as_deref(),
         flags.graph_readonly,
         flags.graph_scope.as_deref(),
@@ -458,7 +458,7 @@ pub(super) fn run_work_cmd(rest: &[String]) -> std::io::Result<()> {
         extra_tools,
         cancel,
         graph: graph_gateway,
-        build_executor: Some(work_build_executor(flags.no_swarm)),
+        build_executor: Some(work_build_executor(flags.swarm == Some(false))),
         trace: trace.map(|sink| sink.writer),
         // Dieselbe Zusammensetzung wie bei einem normalen Lauf: der Prompt des
         // Aufrufers plus die Fragmente der aktiven Frontend-Tools. Ohne das
@@ -466,7 +466,7 @@ pub(super) fn run_work_cmd(rest: &[String]) -> std::io::Result<()> {
         // er sie in der Hand hält.
         system_extra: agentkit_app::system_with_extras(
             flags.system.as_deref(),
-            !flags.no_swarm,
+            agentkit_app::swarm_enabled(flags.swarm),
             // Das AUFGELÖSTE Verzeichnis: das Gedächtnis ist auch ohne Flag an.
             cfg!(feature = "graph") && graph_dir.is_some(),
         ),
@@ -860,7 +860,11 @@ pub(super) fn run_upgrade_cmd(gewuenscht: Option<&str>) -> std::io::Result<()> {
 struct WorkFrontendFlags {
     /// Alles Übrige — geht unverändert an `agentkit_work::cli::dispatch`.
     rest: Vec<String>,
-    no_swarm: bool,
+    /// `--swarm`/`--no-swarm`; `None` = nicht gesagt. Das `swarm`-Tool der
+    /// Item-Agenten ist Opt-in wie im normalen Lauf; der Schwarm-EXECUTOR
+    /// (`"executor": {"swarm": …}` am Item) bleibt verfügbar, solange nicht
+    /// ausdrücklich `--no-swarm` gesetzt ist — ihn verlangt das Item selbst.
+    swarm: Option<bool>,
     graph_dir: Option<String>,
     graph_readonly: bool,
     /// `--no-graph`: Work-Items laufen ohne Gedächtnis.
@@ -888,7 +892,7 @@ struct WorkFrontendFlags {
 fn extract_frontend_flags(argv: &[String]) -> WorkFrontendFlags {
     let mut flags = WorkFrontendFlags {
         rest: Vec::with_capacity(argv.len()),
-        no_swarm: false,
+        swarm: None,
         graph_dir: None,
         graph_readonly: false,
         no_graph: false,
@@ -903,7 +907,8 @@ fn extract_frontend_flags(argv: &[String]) -> WorkFrontendFlags {
     let mut it = argv.iter().cloned();
     while let Some(a) = it.next() {
         match a.as_str() {
-            "--no-swarm" => flags.no_swarm = true,
+            "--swarm" => flags.swarm = Some(true),
+            "--no-swarm" => flags.swarm = Some(false),
             "--graph" => flags.graph_dir = it.next(),
             "--graph-readonly" => flags.graph_readonly = true,
             "--no-graph" => flags.no_graph = true,
@@ -960,7 +965,7 @@ fn extract_frontend_flags(argv: &[String]) -> WorkFrontendFlags {
 #[cfg(feature = "work")]
 #[cfg_attr(not(feature = "graph"), allow(unused_variables))]
 fn work_frontend_tools(
-    no_swarm: bool,
+    swarm: bool,
     graph_dir: Option<&str>,
     graph_readonly: bool,
     graph_scope: Option<&str>,
@@ -973,7 +978,7 @@ fn work_frontend_tools(
     #[allow(unused_mut)]
     #[cfg_attr(not(feature = "graph"), allow(clippy::needless_update))]
     let mut extras = agentkit_app::FrontendTools {
-        swarm: !no_swarm,
+        swarm,
         ..Default::default()
     };
     #[cfg(feature = "graph")]
@@ -1112,7 +1117,7 @@ mod tests {
             "--steps",
         ])));
         assert_eq!(flags.rest, v(&["run", "demo", "--steps"]));
-        assert!(flags.no_swarm);
+        assert_eq!(flags.swarm, Some(false));
         assert_eq!(flags.graph_dir.as_deref(), Some("g"));
         assert!(flags.graph_readonly);
         assert_eq!(flags.trace_dir.as_deref(), Some(".agentkit/trace"));

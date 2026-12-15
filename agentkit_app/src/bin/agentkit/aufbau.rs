@@ -511,7 +511,8 @@ fn build_full_agent(args: &Args, pal: Pal, hub: Arc<McpHub>, approve: Option<App
         .graph
         .as_ref()
         .and_then(agentkit_app::graph_fact_listener);
-    let werkzeug_doku = agentkit_app::tool_system(!args.no_swarm, graph_active(args));
+    let werkzeug_doku =
+        agentkit_app::tool_system(agentkit_app::swarm_enabled(args.swarm), graph_active(args));
     let (skills, agents) = with_installed(args);
     let cfg = CodingAgentConfig {
         workspace: &args.workspace,
@@ -608,7 +609,7 @@ pub(super) fn frontend_tools(args: &Args) -> agentkit_app::FrontendTools {
     #[allow(unused_mut)]
     #[cfg_attr(not(feature = "graph"), allow(clippy::needless_update))]
     let mut extras = agentkit_app::FrontendTools {
-        swarm: !args.no_swarm,
+        swarm: agentkit_app::swarm_enabled(args.swarm),
         ..Default::default()
     };
     #[cfg(feature = "graph")]

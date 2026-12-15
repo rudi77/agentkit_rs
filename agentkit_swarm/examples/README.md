@@ -91,12 +91,12 @@ Paralleles Schreiben ist nur sicher, solange die Zuständigkeiten disjunkt sind
 ## Und aus der Executable heraus?
 
 Für einen Schwarm muss man nichts in Rust schreiben: `agentkit` hat das
-`swarm`-Tool ab Werk verdrahtet, der Agent baut sich seinen Schwarm zur Laufzeit
+`swarm`-Tool verdrahtet (zuschalten mit `--swarm`), der Agent baut sich seinen Schwarm zur Laufzeit
 selbst (Mitglieder, Topologie, Quorum). `dynamic_swarm.rs` zeigt die Verdrahtung
 als Bibliothek, der [README](../README.md#dynamischer-schwarm-zur-laufzeit--das-swarm-tool)
 das Spezifikationsformat:
 
 ```bash
-agentkit --tui        # der Agent kann jetzt Schwärme erzeugen
-agentkit --no-swarm   # … oder eben nicht
+agentkit --swarm --tui   # der Agent kann jetzt Schwärme erzeugen
+agentkit --tui           # ohne --swarm gibt es das Tool nicht
 ```

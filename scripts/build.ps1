@@ -371,7 +371,7 @@ Write-Host "  Features: $Features"
 Write-Host ''
 if ($HasTui) {
     Write-Host '  TUI starten     : ' -NoNewline; Write-Host "$Exe --tui" -ForegroundColor White
-    Write-Host '  (Schwarm ist ab Werk an; --no-swarm schaltet ihn aus.)'
+    Write-Host '  (Das swarm-Tool ist aus; --swarm schaltet es zu.)'
 }
 Write-Host '  Werkzeuge sehen : ' -NoNewline; Write-Host "$Exe --repl" -ForegroundColor White
 if ($HasGraph) {
