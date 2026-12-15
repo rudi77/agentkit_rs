@@ -4,11 +4,11 @@
 Register-ArgumentCompleter -Native -CommandName agentkit -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
     $opts = @(
-        'completions','read-pdf','config','work','viz','graph','workspace','skills','plugins','mcp-serve','acp','run','-w','--workspace','-s','--strategy','--skills','--agents','--session','-c','--continue','--resume','--model','--reasoning-effort','--notify',
+        'completions','read-pdf','config','work','viz','graph','workspace','skills','plugins','mcp-serve','acp','run','-w','--workspace','-s','--strategy','--skills','--agents','--agents-only','--sub-rules','--session','-c','--continue','--resume','--model','--reasoning-effort','--notify',
         '--provider','--demo','--max-steps','--mode','--no-subagents','--no-swarm','--no-project-instructions',
         '-y','--yes','--steps','--no-color','-p','--print','--tui','--repl','--format',
         '--dry-run','--verify','--shell-timeout','--max-context','--json-retries',
-        '--ctx','--no-ctx','--ctx-budget','--ctx-policy','--ctx-compaction-model','--graph','--graph-readonly','--no-graph','--consolidate','--trace','--token-limit','--hooks',
+        '--ctx','--no-ctx','--ctx-budget','--ctx-policy','--ctx-compaction-model','--graph','--graph-readonly','--no-graph','--consolidate','--graph-scope','--protect-paths','--trace','--token-limit','--hooks',
         '--mcp-config','--mcp','--no-mcp',
         '--system','--system-file','--profile','--upgrade','-h','--help','-V','--version',
         '--tools','--check','--schema','--each','-j','--jobs','--patch','--cache','--timeout',

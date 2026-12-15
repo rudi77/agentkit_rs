@@ -872,16 +872,7 @@ mod tests {
     #[test]
     fn abweichungs_inventar_optionen() {
         // Fehlt in allen vier Completions.
-        const COMPLETIONS_LUECKE: &[&str] = &[
-            "--add-dir",
-            "--agents-only",
-            "--allow-read",
-            "--graph-scope",
-            "--protect-paths",
-            "--sub-rules",
-            "--usage-file",
-            "--ws",
-        ];
+        const COMPLETIONS_LUECKE: &[&str] = &["--add-dir", "--allow-read", "--usage-file", "--ws"];
         let versteckt: Vec<&str> = OPTIONEN
             .iter()
             .filter(|o| matches!(o.sicht, Sicht::Versteckt))
@@ -894,13 +885,7 @@ mod tests {
         let erwartet: &[(&str, &[&str], &[&str])] = &[
             (
                 "--help all",
-                &[
-                    // Widerspruch: angenommen, aber nirgends erklärt.
-                    "--agents-only",
-                    "--graph-scope",
-                    "--protect-paths",
-                    "--sub-rules",
-                ],
+                &[],
                 // Bewusst (siehe Doku an `cli_help_text`).
                 &versteckt,
             ),

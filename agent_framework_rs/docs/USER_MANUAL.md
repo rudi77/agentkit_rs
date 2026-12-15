@@ -337,6 +337,10 @@ beendet die Optionen (danach ist alles wörtlicher Auftrag, auch wenn es mit `-`
 | `-s, --strategy S` | `react` \| `plan` \| `plain` \| `plan_execute` (Default `react`) |
 | `--skills DIR` | Skills-Verzeichnis aktivieren (Ordner mit `SKILL.md`) |
 | `--agents DIR` | eigene Sub-Agenten-Rollen aus `*.md` laden |
+| `--agents-only` | die Rollen aus `--agents` **ersetzen** die eingebauten, statt sie zu ergänzen |
+| `--sub-rules TEXT` | wenige Sätze, die jeder Sub-Agent dieses Laufs zusätzlich zu seinem Auftrag bekommt (Sprache, gesperrte Pfade, verlangte Prüfung) |
+| `--protect-paths LISTE` | kommagetrennte Pfadmuster für Dateien, die der Agent nicht ändern darf — siehe [Sicherheit](#13-sicherheit) |
+| `--graph-scope NAME` | Arbeits-Scope im Wissensgraphen: Läufe mit demselben Namen sehen ihre vorläufigen Notizen gegenseitig (ohne Angabe: Name der `--session`-Datei, sonst je Prozess ein eigener) |
 | `--session FILE` | Verlauf laden/speichern — eine Sitzung überlebt Prozess-Neustarts (One-shot-Ketten, REPL und TUI) |
 | `--ctx DIR` | ctxman-Kontext-Management aktivieren (Feature `ctxman`): Watermarks/GC, `expand_context_ref`, Snapshot-Resume in DIR |
 | `--ctx-budget N` | Kontext-Budget in Tokens für `--ctx` (Default 100000) |
@@ -855,6 +859,13 @@ bindet.
   `--allow-read` lässt bloß `read_file` an dasselbe heran, statt dich zu zwingen, `-w` (und damit
   die **Schreib**-Sandbox) über den ganzen Quellbaum aufzuziehen. Symlinks, die aus einer
   Lese-Wurzel herausführen, werden abgelehnt.
+- **Schreibgeschützte Pfade:** `--protect-paths 'tests/**,*.lock'` nennt kommagetrennte
+  Pfadmuster. `write_file` und `edit_file` lehnen **bestehende** Dateien ab, die darauf
+  passen — für den Haupt-Agenten und jeden Sub-Agenten; neue Dateien anzulegen bleibt erlaubt.
+  Gedacht für Dateien, die ein Auftrag nicht ändern darf (etwa Tests, gegen die später geprüft
+  wird). `run_shell` weist die naheliegenden Schreibwege auf solche Dateien ebenfalls ab
+  (Umleitung, `tee`, `sed -i`, `cp`/`mv`, Schreiben aus einem eingebetteten Skript); das ist
+  eine Heuristik und kein vollständiger Schutz. Lesen und Ausführen bleiben möglich.
 - **Freigabe für Shell-Befehle:** `run_shell` fragt standardmäßig **vor jeder Ausführung** nach
   (im REPL über stdin, im TUI per Dialog). `--yes`/`-y` erlaubt automatisch — nur nutzen, wenn
   du dem Auftrag und der Umgebung vertraust (z. B. in einer isolierten CI). Für eine dauerhafte,
