@@ -349,6 +349,12 @@ impl Args {
                 }
                 continue;
             };
+            if let Some(ersatz) = abkuendigung(&opt.id) {
+                eprintln!(
+                    "[WARN] {} ist abgekündigt und entfällt in einer späteren Version — {ersatz}",
+                    opt.namen[0]
+                );
+            }
             let wert = match opt.wert {
                 Wert::Ohne => None,
                 Wert::Pflicht => Some(
@@ -785,6 +791,20 @@ pub(super) fn meta_option_pos(argv: &[String], flag: &str) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+/// Der Ersatz für eine abgekündigte Option, `None` für alle anderen. Der
+/// Parser nimmt sie weiter an und warnt damit auf stderr (#125, #126).
+fn abkuendigung(id: &OptId) -> Option<&'static str> {
+    match id {
+        OptId::Memory => {
+            Some("das Gedächtnis ist der Wissensgraph (ohne Option aktiv, Tool `graph_remember`).")
+        }
+        OptId::Plan => Some("stattdessen `-s plan`; `--mode plan` ist etwas anderes."),
+        OptId::Plain => Some("stattdessen `-s plain`."),
+        OptId::React => Some("stattdessen `-s react` (der Default)."),
+        _ => None,
+    }
 }
 
 /// Zahlenwert einer Option — ein Tippfehler ist ein Fehler, kein Default.
@@ -1233,6 +1253,21 @@ mod tests {
         ));
         assert!(!Args::parse(&v(&["--tools", "read_file", "x"])).tools_none());
         assert!(!Args::parse(&v(&["x"])).tools_none());
+    }
+
+    /// Genau die versteckten Optionen sind abgekündigt: wer eine Option aus
+    /// der Hilfe nimmt, muss dem Nutzer auch den Ersatz nennen — und umgekehrt
+    /// warnt keine beworbene Option.
+    #[test]
+    fn genau_die_versteckten_optionen_sind_abgekuendigt() {
+        for opt in OPTIONEN {
+            assert_eq!(
+                abkuendigung(&opt.id).is_some(),
+                matches!(opt.sicht, Sicht::Versteckt),
+                "{}",
+                opt.namen[0]
+            );
+        }
     }
 
     #[test]

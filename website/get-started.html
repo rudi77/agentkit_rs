@@ -220,7 +220,7 @@ ls src/*.rs | agentkit --each -j 4 --tools read_file "Summarize {} in one senten
     <p>Managed context is on without a flag. It can move large tool results out of the prompt and summarize older material. When you work in a saved session, its state is stored with your user configuration and resumes with <code>--continue</code>; a single task without a session keeps the state only for that run. <code>--ctx DIR</code> chooses the state directory yourself, and <code>--no-ctx</code> turns managed context off for one run.</p>
 <pre><code>agentkit --ctx .agentkit/ctx --repl
 agentkit --no-ctx "Summarize README.md."</code></pre>
-    <p>The optional <code>--memory FILE</code> supplies a JSONL recall file. For reusable claims with sources and visibility rules, use the graph instead of treating the entire conversation as project knowledge.</p>
+    <p>For reusable claims with sources and visibility rules, use the graph instead of treating the entire conversation as project knowledge.</p>
     <h3>Save and retrieve project knowledge</h3>
     <p>The knowledge graph is also on without a flag. The agent stores findings in <code>.agentkit/graph</code> inside your workspace; the directory appears when the first finding is recorded. Before each task, agentkit adds matching findings to the request.</p>
 <pre><code>agentkit --repl
