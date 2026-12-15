@@ -95,7 +95,8 @@ OPTIONEN:
   --no-ctx              kein Kontext-Management in diesem Lauf (dauerhaft: "ctx":
   false in config.json oder im Profil). Aus ist es auch mit
   --tools: eine Stufe mit eigener Werkzeugauswahl ist ein Filter
-  --ctx-budget N        Kontext-Budget B in Tokens für --ctx (Default: 100000)
+  --ctx-budget N        Budget des Kontext-Managements in Tokens (Default: 100000):
+  daran richten sich Auslagern und Verdichten aus (kein Abbruchkriterium)
   --ctx-policy FILE     partielles Policy-Overlay (JSON) für --ctx: Watermarks,
   kinds-TTLs, tokenizer (heuristic|o200k|cl100k), max_share, …
   --ctx-compaction-model NAME  separates (günstiges) LLM nur für Compaction/
@@ -143,7 +144,7 @@ OPTIONEN:
   --provider P          auto | azure | openai | anthropic | demo (Default: auto)
   --demo                Demo-Modus erzwingen (netzfrei)
   --max-steps N         Max. Loop-Schritte (Default: 600)
-  --token-limit N       Auftrag abbrechen, sobald die gemessenen Tokens (ein + aus,
+  --token-limit N       Verbrauchs-Budget: abbrechen, sobald die gemessenen Tokens (ein + aus,
   alle Agenten zusammen) N übersteigen (Exit 1)
   --hooks FILE          Hook-Datei (JSON): Shell-Kommandos vor/nach Coding-Tools,
   Exit 2 blockiert bzw. meldet zurück. Zusätzlich wird
@@ -161,7 +162,8 @@ OPTIONEN:
   strukturierten Output; stream-json: jedes Ereignis als
   JSON-Zeile auf stdout, zum Schluss ein result-Datensatz)
   --dry-run             zerstörerische Schreibvorgänge blockieren (nur stderr-Log)
-  --max-context N       Kontext-Limit in Tokens (Default: 128000) -> sonst Exit 3
+  --max-context N       Obergrenze für den Auftrag samt stdin und -f-Dateien in Tokens
+  (Default: 128000), vor dem Lauf geschätzt -> sonst Exit 3
   --json-retries N      Versuche für gültiges JSON (Default: 3) -> sonst Exit 4
   --mcp-config FILE     MCP-Server aus .mcp.json laden (sonst Auto-Discovery)
   --mcp NAME            nur diesen MCP-Server aktiv (mehrfach möglich)

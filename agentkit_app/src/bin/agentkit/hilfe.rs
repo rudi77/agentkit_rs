@@ -103,7 +103,8 @@ pub(super) fn cli_help_text() -> String {
            --no-ctx              kein Kontext-Management in diesem Lauf (dauerhaft: \"ctx\":\n  \
                                  false in config.json oder im Profil). Aus ist es auch mit\n  \
                                  --tools: eine Stufe mit eigener Werkzeugauswahl ist ein Filter\n  \
-           --ctx-budget N        Kontext-Budget B in Tokens für --ctx (Default: 100000)\n  \
+           --ctx-budget N        Budget des Kontext-Managements in Tokens (Default: 100000):\n  \
+                                 daran richten sich Auslagern und Verdichten aus (kein Abbruchkriterium)\n  \
            --ctx-policy FILE     partielles Policy-Overlay (JSON) für --ctx: Watermarks,\n  \
                                  kinds-TTLs, tokenizer (heuristic|o200k|cl100k), max_share, …\n  \
            --ctx-compaction-model NAME  separates (günstiges) LLM nur für Compaction/\n  \
@@ -151,7 +152,7 @@ pub(super) fn cli_help_text() -> String {
            --provider P          auto | azure | openai | anthropic | demo (Default: auto)\n  \
            --demo                Demo-Modus erzwingen (netzfrei)\n  \
            --max-steps N         Max. Loop-Schritte (Default: 600)\n  \
-           --token-limit N       Auftrag abbrechen, sobald die gemessenen Tokens (ein + aus,\n  \
+           --token-limit N       Verbrauchs-Budget: abbrechen, sobald die gemessenen Tokens (ein + aus,\n  \
                                  alle Agenten zusammen) N übersteigen (Exit 1)\n  \
            --hooks FILE          Hook-Datei (JSON): Shell-Kommandos vor/nach Coding-Tools,\n  \
                                  Exit 2 blockiert bzw. meldet zurück. Zusätzlich wird\n  \
@@ -169,7 +170,8 @@ pub(super) fn cli_help_text() -> String {
                                  strukturierten Output; stream-json: jedes Ereignis als\n  \
                                  JSON-Zeile auf stdout, zum Schluss ein result-Datensatz)\n  \
            --dry-run             zerstörerische Schreibvorgänge blockieren (nur stderr-Log)\n  \
-           --max-context N       Kontext-Limit in Tokens (Default: 128000) -> sonst Exit 3\n  \
+           --max-context N       Obergrenze für den Auftrag samt stdin und -f-Dateien in Tokens\n  \
+                                 (Default: 128000), vor dem Lauf geschätzt -> sonst Exit 3\n  \
            --json-retries N      Versuche für gültiges JSON (Default: 3) -> sonst Exit 4\n  \
            --mcp-config FILE     MCP-Server aus .mcp.json laden (sonst Auto-Discovery)\n  \
            --mcp NAME            nur diesen MCP-Server aktiv (mehrfach möglich)\n  \

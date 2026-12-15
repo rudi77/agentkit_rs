@@ -342,12 +342,12 @@ beendet die Optionen (danach ist alles wörtlicher Auftrag, auch wenn es mit `-`
 | `--graph-scope NAME` | Arbeits-Scope im Wissensgraphen: Läufe mit demselben Namen sehen ihre vorläufigen Notizen gegenseitig (ohne Angabe: Name der `--session`-Datei, sonst je Prozess ein eigener) |
 | `--session FILE` | Verlauf laden/speichern — eine Sitzung überlebt Prozess-Neustarts (One-shot-Ketten, REPL und TUI) |
 | `--ctx DIR` | ctxman-Kontext-Management aktivieren (Feature `ctxman`): Watermarks/GC, `expand_context_ref`, Snapshot-Resume in DIR |
-| `--ctx-budget N` | Kontext-Budget in Tokens für `--ctx` (Default 100000) |
+| `--ctx-budget N` | Budget des Kontext-Managements in Tokens (Default 100000) — siehe [Die drei Token-Grenzen](#die-drei-token-grenzen) |
 | `--provider P` | `auto` \| `azure` \| `openai` \| `anthropic` \| `demo` (Default `auto`) |
 | `--demo` | Demo-Modus erzwingen (netzfrei) |
 | `--max-steps N` | max. Schleifen-Schritte (Default 600) |
 | `--hooks FILE` | Hook-Datei (JSON) laden — Shell-Kommandos vor/nach den Coding-Werkzeugen (siehe [Hooks](#hooks)); `~/.agentkit/hooks.json` wird immer geladen |
-| `--token-limit N` | Auftrag abbrechen, sobald die **gemessenen** Tokens (Ein- + Ausgabe, alle Agenten zusammen) N übersteigen → Exit 1 |
+| `--token-limit N` | Verbrauchs-Budget: Auftrag abbrechen, sobald die **gemessenen** Tokens (Ein- + Ausgabe, alle Agenten zusammen) N übersteigen → Exit 1 |
 | `--no-subagents` | das `task`-Werkzeug deaktivieren |
 | `-y, --yes` | Shell-Befehle ohne Rückfrage ausführen |
 | `--steps` | Schritt-Grenzen anzeigen |
@@ -365,7 +365,7 @@ beendet die Optionen (danach ist alles wörtlicher Auftrag, auch wenn es mit `-`
 | `-o, --output DATEI` | Resultat in DATEI statt auf stdout |
 | `-q, --quiet` | stderr komplett stumm |
 | `--dry-run` | zerstörerische Schreib-/MCP-Aktionen blockieren (nur auf stderr protokollieren) |
-| `--max-context N` | Kontext-Limit in Tokens (Default 128000) → sonst Exit 3 |
+| `--max-context N` | Obergrenze für den Auftrag samt stdin und `-f`-Dateien in Tokens (Default 128000), vor dem Lauf geschätzt → sonst Exit 3 |
 | `--json-retries N` | Versuche für gültiges JSON (Default 3) → sonst Exit 4 |
 | `--mcp-config FILE` | MCP-Server aus `.mcp.json` laden (sonst Auto-Discovery) |
 | `--mcp NAME` | nur diesen MCP-Server aktiv (mehrfach möglich = Allowlist) |
@@ -379,6 +379,21 @@ beendet die Optionen (danach ist alles wörtlicher Auftrag, auch wenn es mit `-`
 
 Vollständige, immer aktuelle Liste: `agentkit --help all` (`agentkit --help` zeigt nur die
 häufigsten Optionen).
+
+### Die drei Token-Grenzen
+
+Drei Optionen begrenzen Tokens. Sie messen Verschiedenes und greifen zu verschiedenen Zeiten:
+
+| Option | Default | Was gemessen wird | Wann | Bei Überschreitung |
+|---|---|---|---|---|
+| `--max-context N` | 128000 | der Auftrag eines One-shot-Laufs: Prompt, stdin und `-f`-Dateien (geschätzt) | einmal, vor dem ersten Modellaufruf | Exit 3, nichts läuft |
+| `--ctx-budget N` | 100000 | der Verlauf, den das Kontext-Management führt | laufend | kein Abbruchkriterium: große Werkzeug-Ergebnisse werden ausgelagert, älterer Verlauf wird verdichtet |
+| `--token-limit N` | aus | der gemessene Verbrauch (Ein- und Ausgabe, alle Agenten zusammen) | laufend | Exit 1 |
+
+`--max-context` schützt davor, eine zu große Eingabe überhaupt abzuschicken, `--ctx-budget`
+hält einen langen Lauf im Fenster des Modells, und `--token-limit` deckelt die Kosten. Die
+ersten beiden werden getrennt gesetzt; `--max-context` kennt das Budget nicht. Für die
+Laufzeit gibt es daneben `--max-steps`, `--timeout` und `--shell-timeout`.
 
 ---
 
