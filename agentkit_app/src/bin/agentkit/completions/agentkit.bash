@@ -5,7 +5,7 @@ _agentkit() {
     local cur prev opts
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    opts="-w --workspace -s --strategy --skills --agents --agents-only --sub-rules --session -c --continue --resume --model --reasoning-effort --notify \
+    opts="-w --workspace -s --strategy --skills --agents --agents-only --session -c --continue --resume --model --reasoning-effort --notify \
 --provider --demo \
 --max-steps --mode --no-subagents --no-swarm --no-project-instructions \
 -y --yes --steps --no-color -p --print \

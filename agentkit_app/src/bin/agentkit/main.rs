@@ -647,7 +647,6 @@ fn launch_tui(args: &Args) -> std::io::Result<()> {
             allow_read: args.allow_read.clone(),
             add_dirs: args.add_dirs.clone(),
             workspace_name: args.ws_name.clone(),
-            sub_rules: args.sub_rules.clone(),
             memory: args.memory.clone(),
             subagents: !args.no_subagents,
             max_steps: args.max_steps,

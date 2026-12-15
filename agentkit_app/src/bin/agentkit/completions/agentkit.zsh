@@ -32,7 +32,6 @@ _agentkit() {
         '--skills[Skills-Verzeichnis]:dir:_files -/'
         '--agents[Custom-Rollen-Verzeichnis]:dir:_files -/'
         '--agents-only[Rollen aus --agents ersetzen die eingebauten]'
-        '--sub-rules[Regeln für jeden Sub-Agenten]:text:'
         '--session[Session-Datei (Resume)]:file:_files'
         '--model[Modell überschreiben]:name:'
         '--reasoning-effort[Denktiefe für OpenAI und Azure]:stufe:'

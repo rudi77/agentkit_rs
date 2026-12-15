@@ -338,7 +338,6 @@ beendet die Optionen (danach ist alles wörtlicher Auftrag, auch wenn es mit `-`
 | `--skills DIR` | Skills-Verzeichnis aktivieren (Ordner mit `SKILL.md`) |
 | `--agents DIR` | eigene Sub-Agenten-Rollen aus `*.md` laden |
 | `--agents-only` | die Rollen aus `--agents` **ersetzen** die eingebauten, statt sie zu ergänzen |
-| `--sub-rules TEXT` | wenige Sätze, die jeder Sub-Agent dieses Laufs zusätzlich zu seinem Auftrag bekommt (Sprache, gesperrte Pfade, verlangte Prüfung) |
 | `--protect-paths LISTE` | kommagetrennte Pfadmuster für Dateien, die der Agent nicht ändern darf — siehe [Sicherheit](#13-sicherheit) |
 | `--graph-scope NAME` | Arbeits-Scope im Wissensgraphen: Läufe mit demselben Namen sehen ihre vorläufigen Notizen gegenseitig (ohne Angabe: Name der `--session`-Datei, sonst je Prozess ein eigener) |
 | `--session FILE` | Verlauf laden/speichern — eine Sitzung überlebt Prozess-Neustarts (One-shot-Ketten, REPL und TUI) |

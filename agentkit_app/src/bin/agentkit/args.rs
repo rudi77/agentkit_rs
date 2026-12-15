@@ -24,8 +24,6 @@ pub(super) struct Args {
     /// könnte den Schlüssel auch setzen; es bekäme damit nur, was `skills`
     /// ohnehin erlaubt, nämlich ein anderes Skill-Verzeichnis.
     pub(super) plugin_dir: Option<String>,
-    /// `--sub-rules TEXT`: wenige Sätze, die für jeden Sub-Agenten gelten.
-    pub(super) sub_rules: Option<String>,
     pub(super) memory: Option<String>,
     pub(super) provider: String,
     pub(super) demo: bool,
@@ -241,7 +239,6 @@ impl Args {
             agents: None,
             agents_only: false,
             plugin_dir: None,
-            sub_rules: None,
             memory: None,
             // Default aus der Umgebung (gespeist u. a. aus `"provider"` in
             // `~/.agentkit/config.json`); `--provider` überschreibt ihn weiterhin.
@@ -385,7 +382,6 @@ impl Args {
                 }
                 OptId::Agents => a.agents = Some(v),
                 OptId::AgentsOnly => a.agents_only = true,
-                OptId::SubRules => a.sub_rules = Some(v),
                 OptId::Memory => a.memory = Some(v),
                 OptId::Provider => a.provider = v,
                 OptId::MaxSteps => a.max_steps = parse_zahl(arg, &v)?,
@@ -592,7 +588,6 @@ enum OptId {
     Skills,
     Agents,
     AgentsOnly,
-    SubRules,
     Memory,
     Provider,
     MaxSteps,
@@ -687,7 +682,6 @@ pub(super) const OPTIONEN: &[Opt] = &[
     Opt { id: OptId::Skills, namen: &["--skills"], wert: Pflicht, sicht: Hilfe, werte: &[] },
     Opt { id: OptId::Agents, namen: &["--agents"], wert: Pflicht, sicht: Hilfe, werte: &[] },
     Opt { id: OptId::AgentsOnly, namen: &["--agents-only"], wert: Ohne, sicht: Hilfe, werte: &[] },
-    Opt { id: OptId::SubRules, namen: &["--sub-rules"], wert: Pflicht, sicht: Hilfe, werte: &[] },
     Opt { id: OptId::Memory, namen: &["--memory"], wert: Pflicht, sicht: Versteckt, werte: &[] },
     Opt { id: OptId::Provider, namen: &["--provider"], wert: Pflicht, sicht: Hilfe, werte: PROVIDER },
     Opt { id: OptId::MaxSteps, namen: &["--max-steps"], wert: Pflicht, sicht: Hilfe, werte: &[] },
@@ -1519,7 +1513,6 @@ mod tests {
             },
             "agents" => format!("{:?}", a.agents),
             "agents_only" => format!("{:?}", a.agents_only),
-            "sub_rules" => format!("{:?}", a.sub_rules),
             "verify" => format!("{:?}", a.verify),
             "shell_timeout" => format!("{:?}", a.shell_timeout),
             "demo" => format!("{:?}", a.demo),
@@ -1591,7 +1584,6 @@ mod tests {
         (&["-s", "plan", "--react"], &[("strategy", "React"), ("run_strategy", "Direct(React)")]),
         (&["--agents", "a;b"], &[("agents", r#"Some("a;b")"#)]),
         (&["--agents-only"], &[("agents_only", "true")]),
-        (&["--sub-rules", "Kurz fassen."], &[("sub_rules", r#"Some("Kurz fassen.")"#)]),
         (&["--verify"], &[("verify", "true")]),
         (&["--shell-timeout", "30"], &[("shell_timeout", "30")]),
         (&["--demo"], &[("demo", "true")]),

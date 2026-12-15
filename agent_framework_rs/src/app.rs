@@ -305,21 +305,6 @@ pub struct CodingAgentConfig<'a> {
     /// lesen. `allow_read` lässt `read_file` nur an das heran, was die Shell
     /// längst durfte.
     pub allow_read: &'a [String],
-    /// `--sub-rules TEXT`: WENIGE Sätze, die für jeden Sub-Agenten dieses Laufs
-    /// gelten und die der Orchestrator nicht vergessen können soll (Sprache,
-    /// gesperrte Pfade, verlangte Verifikation).
-    ///
-    /// Bewusst NICHT der System-Prompt des Laufs. Der ist für den Orchestrator
-    /// geschrieben und enthält Anweisungen zu Werkzeugen, die ein Sub-Agent
-    /// nicht hat — [`crate::coding::coding_system`] mit `delegierend = true`
-    /// sagt „delegiere die Erkundung an einen 'explorer'-Sub-Agenten", und
-    /// Sub-Agenten haben `task` per Invariante nie. Ein geerbter Lauf-Prompt
-    /// wäre also in Teilen eine Aufforderung zu Unmöglichem.
-    ///
-    /// Die Mission selbst gehört weiterhin in den `prompt` des `task`-Aufrufs:
-    /// Der Orchestrator weiß, was DIESER Helfer wissen muss, ein statischer
-    /// Block weiß es nicht. Dieses Feld trägt nur, was unabhängig davon gilt.
-    pub sub_rules: Option<&'a str>,
     pub memory: Option<&'a str>,
     pub subagents: bool,
     /// DIE Arbeitsanweisung (`--system`/`--system-file`/`--profile`). Ist sie
@@ -788,7 +773,6 @@ pub fn build_coding_agent(
                 mcp: mcp.clone(),
                 dry_run: cfg.dry_run,
                 helper_ctx_budget: cfg.helper_ctx_budget,
-                shared_preamble: cfg.sub_rules.map(str::to_string),
             },
         );
     }

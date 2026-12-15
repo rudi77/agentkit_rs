@@ -444,21 +444,6 @@ pub struct TaskToolConfig {
     /// Gesetzt, wenn das Frontend `--ctx` aktiviert hat — dann bekommt JEDER
     /// Sub-Agent seinen eigenen, nicht persistenten Kontext.
     pub helper_ctx_budget: Option<u32>,
-    /// WENIGE Sätze, die für jeden Sub-Agenten dieses Laufs gelten
-    /// (`--sub-rules`, siehe [`crate::CodingAgentConfig::sub_rules`]).
-    ///
-    /// Der Anlass: Im Benchmark-Lauf 2026-08-08 arbeitete der Orchestrator in
-    /// 81 von 81 Läufen auf Englisch, seine Sub-Agenten antworteten in 26–48 %
-    /// der Aufrufe deutsch — die Regel stand im Auftrag des Orchestrators, und
-    /// der reicht an der Delegationsgrenze nicht weiter, was er nicht
-    /// ausdrücklich mitschreibt.
-    ///
-    /// Bewusst NICHT der System-Prompt des Laufs: Der ist für den Orchestrator
-    /// geschrieben und verweist auf Werkzeuge, die ein Sub-Agent nicht hat
-    /// (`task` etwa hat er per Invariante nie). Und bewusst klein — die Mission
-    /// selbst gehört in den `prompt` des Aufrufs, wo der Orchestrator sie an
-    /// DIESEN Helfer anpassen kann.
-    pub shared_preamble: Option<String>,
 }
 
 pub fn add_task_tool(registry: &mut ToolRegistry, cfg: TaskToolConfig) {
@@ -470,13 +455,7 @@ pub fn add_task_tool(registry: &mut ToolRegistry, cfg: TaskToolConfig) {
         mcp,
         dry_run,
         helper_ctx_budget,
-        shared_preamble,
     } = cfg;
-    let shared_preamble = Arc::new(
-        shared_preamble
-            .map(|s| s.trim().to_string())
-            .filter(|s| !s.is_empty()),
-    );
     // Ohne Feature `ctxman` gibt es keinen Helfer-Kontext — das Feld bleibt Teil
     // der Konfiguration (die Frontends setzen es unabhängig vom Feature).
     #[cfg(not(feature = "ctxman"))]
@@ -596,13 +575,6 @@ der Lauf wartet dann, bis es da ist.",
                 .filter(|s| !s.trim().is_empty())
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| entry.system.clone());
-            // Die Regeln des Laufs stehen VOR der Rolle — und auch vor einem
-            // Ad-hoc-`system`: Wer delegiert, darf die Rolle bestimmen, nicht
-            // die Spielregeln aushebeln (siehe `TaskToolConfig::shared_preamble`).
-            let system = match shared_preamble.as_ref() {
-                Some(regeln) => format!("{regeln}\n\n---\n\n{system}"),
-                None => system,
-            };
 
             // Coding-Tool-Teilmenge der Rolle + die gerade aktiven MCP-Server-Tools.
             let mut reg = entry.registry.clone();
@@ -893,7 +865,6 @@ mod tests {
                 mcp: Arc::new(McpHub::empty()),
                 dry_run: false,
                 helper_ctx_budget: None,
-                shared_preamble: None,
             },
         );
         let out = reg

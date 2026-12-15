@@ -80,8 +80,6 @@ OPTIONEN:
   mehrere Verzeichnisse mit `;`, das letzte gewinnt
   --agents-only         die Rollen aus --agents ERSETZEN die eingebauten, statt sie
   zu ergänzen (ohne --agents wirkungslos)
-  --sub-rules TEXT      wenige Sätze, die jeder Sub-Agent dieses Laufs zusätzlich zu
-  seinem Auftrag bekommt (Sprache, gesperrte Pfade, Prüfung)
   --session FILE        Verlauf laden/speichern — Resume über Prozessgrenzen
   --reasoning-effort STUFE  Denktiefe für OpenAI/Azure, z. B. low, medium, high (modellabhängig)
   --model NAME          Modell wählen: ein Name aus "models" in config.json

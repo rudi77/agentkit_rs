@@ -88,8 +88,6 @@ pub(super) fn cli_help_text() -> String {
                                  mehrere Verzeichnisse mit `;`, das letzte gewinnt\n  \
            --agents-only         die Rollen aus --agents ERSETZEN die eingebauten, statt sie\n  \
                                  zu ergänzen (ohne --agents wirkungslos)\n  \
-           --sub-rules TEXT      wenige Sätze, die jeder Sub-Agent dieses Laufs zusätzlich zu\n  \
-                                 seinem Auftrag bekommt (Sprache, gesperrte Pfade, Prüfung)\n  \
            --session FILE        Verlauf laden/speichern — Resume über Prozessgrenzen\n  \
            --reasoning-effort STUFE  Denktiefe für OpenAI/Azure, z. B. low, medium, high (modellabhängig)\n  \
            --model NAME          Modell wählen: ein Name aus \"models\" in config.json\n  \
