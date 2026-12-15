@@ -7,8 +7,9 @@ use super::VERSION;
 /// Abschnitte (z. B. `work`) wirklich drin stehen, ohne stdout mitschneiden zu müssen.
 ///
 /// `--memory` und die Strategie-Kurzformen `--react`/`--plan`/`--plain` stehen
-/// bewusst nicht mehr hier: der Parser nimmt sie weiter an, aber das Gedächtnis
-/// ist der Wissensgraph, und `--plan` wird zu leicht mit `--mode plan` verwechselt.
+/// bewusst nicht mehr hier: der Parser nimmt sie weiter an und warnt (siehe
+/// `abkuendigung` in `args.rs`), aber das Gedächtnis ist der Wissensgraph,
+/// und `--plan` wird zu leicht mit `--mode plan` verwechselt.
 pub(super) fn cli_help_text() -> String {
     format!(
         "agentkit {VERSION} — Claude-Code-artiges CLI/TUI für den agentkit-Agenten\n\n\

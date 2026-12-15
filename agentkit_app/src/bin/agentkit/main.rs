@@ -887,6 +887,10 @@ mod tests {
             .filter(|o| matches!(o.sicht, Sicht::Versteckt))
             .flat_map(|o| o.namen.iter().copied())
             .collect();
+        let fish_luecke: Vec<&str> = ["--consolidate", "--mode", "--no-ctx", "--no-graph"]
+            .into_iter()
+            .chain(versteckt.iter().copied())
+            .collect();
         let erwartet: &[(&str, &[&str], &[&str])] = &[
             (
                 "--help all",
@@ -900,14 +904,11 @@ mod tests {
                 // Bewusst (siehe Doku an `cli_help_text`).
                 &versteckt,
             ),
-            ("bash", COMPLETIONS_LUECKE, &[]),
-            ("zsh", COMPLETIONS_LUECKE, &[]),
-            (
-                "fish",
-                COMPLETIONS_LUECKE,
-                &["--consolidate", "--mode", "--no-ctx", "--no-graph"],
-            ),
-            ("powershell", COMPLETIONS_LUECKE, &[]),
+            // Abgekündigte Optionen bietet auch keine Completion mehr an.
+            ("bash", COMPLETIONS_LUECKE, &versteckt),
+            ("zsh", COMPLETIONS_LUECKE, &versteckt),
+            ("fish", COMPLETIONS_LUECKE, &fish_luecke),
+            ("powershell", COMPLETIONS_LUECKE, &versteckt),
         ];
         let sichten = [
             options_woerter(&cli_help_text()),

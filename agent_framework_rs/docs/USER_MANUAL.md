@@ -23,7 +23,7 @@ nichts über die interne Bibliothek wissen. Alles hier bezieht sich auf das Komm
 8. [Strategien: react, plan, plain, plan_execute](#8-strategien)
 9. [Sub-Agenten und Rollen (`task`, `--agents`)](#9-sub-agenten-und-rollen)
 10. [Skills (`--skills`)](#10-skills)
-11. [Gedächtnis (`--memory`)](#11-gedächtnis)
+11. [Gedächtnis (Wissensgraph, `--session`, `--ctx`)](#11-gedächtnis)
 12. [MCP: externe Werkzeug-Server](#12-mcp-externe-werkzeug-server)
 13. [Sicherheit](#13-sicherheit)
 14. [Workflows bauen — das Kochbuch](#14-workflows-bauen--das-kochbuch)
@@ -237,7 +237,7 @@ Optionen. Die eingebauten Werkzeuge:
 | `git_status` / `git_diff` / `git_log` / `git_show` | git read-only: Status, Diffs, Historie, Commits des Workspace (z. B. für PR-Reviews — siehe `examples/pr_review`) | nein |
 | `update_plan` | einen Arbeitsplan mit Schritten führen/aktualisieren | nein |
 | `list_skills` / `read_skill` | verfügbare Skills auflisten / laden (nur mit `--skills`) | nein |
-| `remember` / `recall` | Fakten ins Langzeitgedächtnis schreiben/abrufen (nur mit `--memory`) | nein |
+| `graph_search` / `graph_remember` u. a. | im Wissensgraphen suchen / eine Beobachtung festhalten (ohne `--no-graph`; siehe [Gedächtnis](#11-gedächtnis)) | nein |
 | `task` | eine Teilaufgabe an einen Sub-Agenten delegieren (nur mit Sub-Agenten) | – |
 
 \* Alle Schreib-/Ausführ-Werkzeuge laufen **in einer Sandbox** (siehe
@@ -335,10 +335,8 @@ beendet die Optionen (danach ist alles wörtlicher Auftrag, auch wenn es mit `-`
 | `[AUFTRAG …]` | die Aufgabe (mehrere Wörter erlaubt) |
 | `-w, --workspace DIR` | Sandbox-/Arbeitsverzeichnis (Default `.`) |
 | `-s, --strategy S` | `react` \| `plan` \| `plain` \| `plan_execute` (Default `react`) |
-| `--plan` / `--plain` / `--react` | Kurzform für die Strategie |
 | `--skills DIR` | Skills-Verzeichnis aktivieren (Ordner mit `SKILL.md`) |
 | `--agents DIR` | eigene Sub-Agenten-Rollen aus `*.md` laden |
-| `--memory FILE` | Langzeitgedächtnis (JSONL) für `remember`/`recall` |
 | `--session FILE` | Verlauf laden/speichern — eine Sitzung überlebt Prozess-Neustarts (One-shot-Ketten, REPL und TUI) |
 | `--ctx DIR` | ctxman-Kontext-Management aktivieren (Feature `ctxman`): Watermarks/GC, `expand_context_ref`, Snapshot-Resume in DIR |
 | `--ctx-budget N` | Kontext-Budget in Tokens für `--ctx` (Default 100000) |
@@ -539,14 +537,25 @@ steht in [Abschnitt 12](#12-mcp-externe-werkzeug-server).
 
 - **Kurzzeitgedächtnis** ist die laufende Unterhaltung (im REPL/TUI erhalten; per `/reset`
   leeren). Bei sehr langen Sitzungen wird älterer Verlauf automatisch verdichtet.
-- **Langzeitgedächtnis** aktivierst du mit `--memory FILE` (eine JSONL-Datei). Dann hat der
-  Agent die Werkzeuge `remember` (Fakt speichern) und `recall` (Fakten abrufen). Die Datei
-  überdauert Sessions — nützlich, um Präferenzen oder Projektfakten festzuhalten.
+- **Langzeitgedächtnis** ist der **Wissensgraph** — ohne Option an. Der Agent hält mit
+  `graph_remember` Beobachtungen fest und sucht mit `graph_search`; vor jedem Auftrag
+  stellt agentkit außerdem von selbst einen kleinen Ausschnitt des passenden Wissens
+  voran. Das Projekt-Wissen liegt in `<workspace>/.agentkit/graph` (entsteht erst, wenn
+  zum ersten Mal etwas gemerkt wird), dazu kommt das benutzerweite Wissen. Es überdauert
+  Sessions — nützlich, um Präferenzen oder Projektfakten festzuhalten.
 
 ```bash
-agentkit --memory ./mem.jsonl "Merke dir: unser Standard-Konto für Bürobedarf ist SKR03 4930."
-agentkit --memory ./mem.jsonl "Auf welches Konto buche ich Bürobedarf?"
+agentkit "Merke dir: unser Standard-Konto für Bürobedarf ist SKR03 4930."
+agentkit "Auf welches Konto buche ich Bürobedarf?"
+agentkit graph status          # ansehen und pflegen: list, show, forget, merge, rename, doctor
+agentkit --graph ./data/graph  # Projekt-Wissen an anderem Ort
+agentkit --no-graph            # aus für diesen Lauf ("graph": false in config.json: dauerhaft)
 ```
+
+  Die frühere Option `--memory FILE` (JSONL, Werkzeuge `remember`/`recall`) ist
+  **abgekündigt**: sie wirkt noch, warnt aber auf stderr und entfällt in einer späteren
+  Version. Dasselbe gilt für die Strategie-Kurzformen `--plan`/`--plain`/`--react` —
+  schreibe `-s plan`, `-s plain` bzw. `-s react`.
 
 - **Session-Persistenz** aktivierst du mit `--session FILE`: der Verlauf wird nach jedem
   Auftrag gespeichert und beim Start geladen — ein Absturz oder Neustart kostet höchstens
@@ -561,8 +570,8 @@ agentkit --session s.json "Und wo würdest du zuerst refactorn?"   # kennt die A
 - **Volles Kontext-Management für lange Läufe** bietet `--ctx DIR` (Feature `ctxman`,
   Build mit `--features ctxman`): große Werkzeug-Ergebnisse werden verlustfrei
   ausgelagert (der Agent holt sie per `expand_context_ref` bei Bedarf zurück), bei
-  Kontext-Druck wird intelligent verdichtet (dauerhafte Fakten landen vorher im
-  `--memory`-Format), und der komplette Kontext überlebt als Snapshot in DIR jeden
+  Kontext-Druck wird intelligent verdichtet (dauerhafte Fakten landen vorher als
+  JSONL in `DIR/facts.jsonl`), und der komplette Kontext überlebt als Snapshot in DIR jeden
   Neustart.
 
 ---

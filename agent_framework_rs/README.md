@@ -749,7 +749,7 @@ agentkit config show                 # Konfiguration prüfen (~/.agentkit/config
 ```
 
 Wichtige Optionen (wie die Python-CLI): `-w/--workspace`, `-s/--strategy react|plan|plain|plan_execute`,
-`--skills DIR`, `--agents DIR` (Custom-Rollen als `*.md`), `--memory FILE`,
+`--skills DIR`, `--agents DIR` (Custom-Rollen als `*.md`),
 `--session FILE` (Verlauf laden/speichern — Resume über Prozessgrenzen),
 `--ctx DIR`/`--ctx-budget N` (ctxman-Kontext-Management, Feature `ctxman`),
 `--provider auto|azure|openai|anthropic|demo`, `--max-steps N`, `--token-limit N`, `--no-subagents`,
@@ -1287,7 +1287,7 @@ der Rust-Port aus [`../ctxman_rs`](../ctxman_rs) das Kontext-Management
 
 ```bash
 cargo install --path ../agentkit_app --bin agentkit --features "pdf tui ctxman tiktoken"
-agentkit --ctx .agentkit-ctx --memory notizen.jsonl "Reviewe main..HEAD, Datei für Datei."
+agentkit --ctx .agentkit-ctx "Reviewe main..HEAD, Datei für Datei."
 agentkit --ctx .agentkit-ctx --ctx-policy policy.json --ctx-compaction-model gpt-5.4-nano --tui
 ```
 
@@ -1388,9 +1388,9 @@ cargo run --manifest-path ../agentkit_app/Cargo.toml --features tui -- --tui --d
 agentkit --tui -w . --skills ./skills
 ```
 
-Optionen wie im CLI: `-w/--workspace`, `--skills`, `--agents`, `--memory`,
+Optionen wie im CLI: `-w/--workspace`, `--skills`, `--agents`,
 `--no-subagents`, `--max-steps`, `-y/--yes` (Freigabe initial auf AUTO), `--mode
-nachfragen|auto|plan` (Startmodus), `--plan`/`--plain`
+nachfragen|auto|plan` (Startmodus), `-s/--strategy`
 sowie `--ctx DIR`/`--ctx-budget N`/`--ctx-policy FILE`/`--ctx-compaction-model NAME`
 (ctxman-Kontext-Management, Feature `ctxman` — beim Start bestätigt eine Verlaufs-Notiz
 die Aktivierung samt Tokenizer; bei Resume weist sie auf die eingefrorene Policy hin).

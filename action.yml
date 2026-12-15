@@ -50,7 +50,7 @@ inputs:
     description: Abbruch, sobald die gemessenen Tokens diese Zahl übersteigen. Leer = kein Limit.
     default: ""
   extra-args:
-    description: Weitere agentkit-Optionen, z. B. "--plan --no-swarm".
+    description: Weitere agentkit-Optionen, z. B. "--verify --no-swarm".
     default: ""
   comment:
     description: >-
