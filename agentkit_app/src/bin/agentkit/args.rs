@@ -989,8 +989,11 @@ fn apply_profile_value(a: &mut Args, v: &serde_json::Value) {
     if let Some(x) = b("swarm") {
         a.swarm = Some(x);
     }
-    if let Some(x) = b("no_swarm") {
-        a.swarm = Some(!x);
+    // Nur `true` wirkt: `"no_swarm": false` heißt „nicht abschalten", nicht
+    // „zuschalten" — sonst könnte ein Plugin-Befehl, der nur `no_swarm`
+    // setzen darf (`packages::COMMAND_KEYS`), das Opt-in-Tool einschalten.
+    if b("no_swarm") == Some(true) {
+        a.swarm = Some(false);
     }
     if let Some(x) = b("no_project_instructions") {
         a.project_instructions = !x;
@@ -1270,6 +1273,32 @@ mod tests {
                 opt.namen[0]
             );
         }
+    }
+
+    /// Das `swarm`-Tool ist Opt-in. Ein Befehl oder Profil darf es mit
+    /// `"swarm": true` zuschalten und mit `"no_swarm": true` abschalten —
+    /// `"no_swarm": false` schaltet NICHT zu: diesen Schlüssel darf auch ein
+    /// Plugin-Befehl setzen, `swarm` nicht.
+    #[test]
+    fn profil_schluessel_no_swarm_schaltet_nur_ab() {
+        let mit = |profil: serde_json::Value, argv: &[&str]| {
+            Args::try_parse_with(&v(argv), Some(&profil)).unwrap().swarm
+        };
+        assert_eq!(mit(serde_json::json!({"no_swarm": false}), &["x"]), None);
+        assert_eq!(
+            mit(serde_json::json!({"no_swarm": true}), &["x"]),
+            Some(false)
+        );
+        assert_eq!(mit(serde_json::json!({"swarm": true}), &["x"]), Some(true));
+        // Ein ausdrückliches Flag gewinnt über das Profil.
+        assert_eq!(
+            mit(serde_json::json!({"swarm": true}), &["--no-swarm", "x"]),
+            Some(false)
+        );
+        assert_eq!(
+            mit(serde_json::json!({"no_swarm": true}), &["--swarm", "x"]),
+            Some(true)
+        );
     }
 
     #[test]
