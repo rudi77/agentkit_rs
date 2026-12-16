@@ -2,6 +2,7 @@
 //! als Markdown und die Benachrichtigung nach langen Läufen.
 
 use std::io::{IsTerminal, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use agentkit::{render_steps, AgentEvent, EventData};
 
@@ -402,13 +403,18 @@ impl Renderer {
     }
 }
 
-/// Ein Ereignis als JSON-Zeile (`--format stream-json`). Dieselbe
-/// Serialisierung wie im Trace (`agentkit::trace`), nur ungekürzt und mit
-/// `text_delta` — wer live mitliest, will die Tokens.
+/// Ein Ereignis als JSON-Zeile (`--format stream-json`): die Zeile des Trace
+/// (`agentkit::trace::stream_json_line`) samt `type`, ungekürzt und mit
+/// `text_delta`.
 fn emit_event_json(ev: &AgentEvent) {
-    let data = serde_json::to_value(&ev.data).unwrap_or(serde_json::Value::Null);
-    let line = serde_json::json!({"type": ev.etype, "source": ev.source, "data": data});
-    if let Err(e) = out_line(&line.to_string()) {
+    // Ein Zähler je Prozess: `--each` schreibt alle Aufträge in denselben
+    // stdout, `seq` ordnet also die Zeilen dieses Stroms.
+    static SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = SEQ.fetch_add(1, Ordering::Relaxed) + 1;
+    let Some(line) = agentkit::trace::stream_json_line(seq, ev) else {
+        return;
+    };
+    if let Err(e) = out_line(&line) {
         eprintln!("[WARN] Ereignis nicht schreibbar: {e}");
     }
 }

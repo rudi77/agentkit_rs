@@ -57,6 +57,11 @@ pub const MAX_TEXT_CHARS: usize = 8_000;
 /// nichts anderes als ein Ereignis mit [`crate::EventData::Structured`].
 #[derive(Serialize)]
 struct TraceLine<'a> {
+    /// Nur in der stream-json-Zeile ([`stream_json_line`]) gesetzt und dort
+    /// gleich `etype` — der Name, unter dem Skripte den Ereignistyp schon immer
+    /// lesen. Die Trace-Datei trägt das Feld nicht.
+    #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
+    typ: Option<&'a str>,
     schema_version: &'static str,
     seq: u64,
     at_ms: u64,
@@ -140,32 +145,10 @@ impl TraceWriter {
         if ev.etype == TEXT_DELTA {
             return;
         }
-        let mut data = match serde_json::to_value(&ev.data) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("[WARN] Trace-Ereignis nicht serialisierbar: {e}");
-                return;
-            }
-        };
-        shorten(&mut data);
         let mut inner = self.inner.lock().unwrap();
         inner.seq += 1;
-        let line = TraceLine {
-            schema_version: SCHEMA_VERSION,
-            seq: inner.seq,
-            at_ms: now_ms(),
-            task_id: ev.task_id,
-            source: &ev.source,
-            call_id: &ev.call_id,
-            etype: ev.etype,
-            data,
-        };
-        let json = match serde_json::to_string(&line) {
-            Ok(json) => json,
-            Err(e) => {
-                eprintln!("[WARN] Trace-Zeile nicht serialisierbar: {e}");
-                return;
-            }
+        let Some(json) = line_json(inner.seq, ev, false) else {
+            return;
         };
         if let Err(e) = writeln!(inner.file, "{json}").and_then(|()| inner.file.flush()) {
             eprintln!(
@@ -174,6 +157,48 @@ impl TraceWriter {
             );
         }
     }
+}
+
+/// Die eine Stelle, an der aus einem Ereignis eine Zeile wird — für die
+/// Trace-Datei (`stream == false`: Texte gekürzt, kein `type`) und für
+/// `--format stream-json` (`stream == true`: ungekürzt, mit `type`).
+fn line_json(seq: u64, ev: &AgentEvent, stream: bool) -> Option<String> {
+    let mut data = match serde_json::to_value(&ev.data) {
+        Ok(v) => v,
+        Err(e) => {
+            eprintln!("[WARN] Ereignis nicht serialisierbar: {e}");
+            return None;
+        }
+    };
+    if !stream {
+        shorten(&mut data);
+    }
+    let line = TraceLine {
+        typ: stream.then_some(ev.etype),
+        schema_version: SCHEMA_VERSION,
+        seq,
+        at_ms: now_ms(),
+        task_id: ev.task_id,
+        source: &ev.source,
+        call_id: &ev.call_id,
+        etype: ev.etype,
+        data,
+    };
+    match serde_json::to_string(&line) {
+        Ok(json) => Some(json),
+        Err(e) => {
+            eprintln!("[WARN] Ereignis-Zeile nicht serialisierbar: {e}");
+            None
+        }
+    }
+}
+
+/// Ein Ereignis als Zeile für `--format stream-json`: die Trace-Zeile mit
+/// allen ihren Feldern, zusätzlich `type` (gleich `etype`), ungekürzt und auch
+/// für `text_delta` — wer live mitliest, will die Tokens. `seq` zählt der
+/// Aufrufer, weil er auch die Reihenfolge der Ausgabe bestimmt.
+pub fn stream_json_line(seq: u64, ev: &AgentEvent) -> Option<String> {
+    line_json(seq, ev, true)
 }
 
 /// Kürzt jeden zu langen String im Ereignis rekursiv — mit Vermerk der
@@ -206,4 +231,64 @@ fn now_ms() -> u64 {
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::events::{EventData, TOOL_RESULT};
+
+    fn ergebnis(text: &str) -> AgentEvent {
+        AgentEvent::with_meta(
+            TOOL_RESULT,
+            EventData::ToolResult {
+                name: "read_file".to_string(),
+                result: text.to_string(),
+            },
+            7,
+            "delegate:Wien".to_string(),
+        )
+    }
+
+    /// Die stream-json-Zeile ist die Trace-Zeile plus `type`: ein Skript, das
+    /// bisher `type`/`source`/`data` las, findet sie weiter, und ein Leser des
+    /// Trace-Formats findet alle seine Felder.
+    #[test]
+    fn stream_zeile_ist_die_trace_zeile_plus_type() {
+        let ev = ergebnis("Inhalt");
+        let strom: Value = serde_json::from_str(&stream_json_line(3, &ev).unwrap()).unwrap();
+        let mut trace: Value = serde_json::from_str(&line_json(3, &ev, false).unwrap()).unwrap();
+
+        assert_eq!(strom["type"], TOOL_RESULT);
+        assert!(
+            trace.get("type").is_none(),
+            "die Trace-Datei bleibt, wie sie ist"
+        );
+        assert_eq!(strom["schema_version"], SCHEMA_VERSION);
+        assert_eq!(strom["seq"], 3);
+        assert_eq!(strom["task_id"], 7);
+        assert_eq!(strom["source"], "delegate:Wien");
+        assert_eq!(strom["etype"], TOOL_RESULT);
+        assert_eq!(strom["data"]["tool_result"]["result"], "Inhalt");
+
+        // Bis auf `type` und die Uhrzeit sind beide Zeilen gleich.
+        let mut ohne_type = strom.clone();
+        ohne_type.as_object_mut().unwrap().remove("type");
+        trace["at_ms"] = ohne_type["at_ms"].clone();
+        assert_eq!(ohne_type, trace);
+    }
+
+    /// Wer live mitliest, bekommt die Tokens und den ganzen Text — gekürzt und
+    /// ohne `text_delta` ist nur die Datei.
+    #[test]
+    fn stream_zeile_ist_ungekuerzt_und_kennt_text_delta() {
+        let riesig = "x".repeat(MAX_TEXT_CHARS * 2);
+        let strom: Value =
+            serde_json::from_str(&stream_json_line(1, &ergebnis(&riesig)).unwrap()).unwrap();
+        assert_eq!(strom["data"]["tool_result"]["result"], riesig.as_str());
+
+        let delta = AgentEvent::new(TEXT_DELTA, EventData::TextDelta("To".to_string()));
+        let strom: Value = serde_json::from_str(&stream_json_line(2, &delta).unwrap()).unwrap();
+        assert_eq!(strom["type"], TEXT_DELTA);
+    }
 }
