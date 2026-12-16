@@ -135,7 +135,7 @@ fn load_command(path: &Path) -> Result<serde_json::Value, String> {
 /// den System-Prompt. `true`/`false` und Zahlen werden typisiert, `mcp` und
 /// `allow_read` sind Komma-Listen, relative `schema`/`system_file`-Pfade
 /// gelten relativ zur Befehlsdatei — der Befehl läuft ja aus jedem Verzeichnis.
-fn command_profile(text: &str, base: &Path) -> serde_json::Value {
+pub(super) fn command_profile(text: &str, base: &Path) -> serde_json::Value {
     let mut map = serde_json::Map::new();
     for (key, value) in agentkit::parse_frontmatter(text) {
         let v = match key.as_str() {

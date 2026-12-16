@@ -174,7 +174,7 @@ OPTIONEN:
   --no-mcp              MCP komplett deaktivieren
   --system TEXT         agenten-spezifischer Zusatz-System-Prompt (Pipe-Stage)
   --system-file FILE    System-Prompt aus Datei (überschreibt --system)
-  --profile FILE        Config-Bündel (JSON) je Agent; explizite Flags gewinnen
+  --profile FILE        Config-Bündel je Agent (JSON oder Befehlsdatei .md); Flags gewinnen
   --tui                 Terminal-UI (nur mit Feature `tui`)
   --repl                interaktive Session erzwingen (auch bei gepiptem stdin; scriptbar)
   --upgrade [X.Y.Z]     Selbst-Update (Feature `upgrade`): ohne Angabe die neueste

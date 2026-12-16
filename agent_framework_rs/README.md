@@ -825,7 +825,7 @@ agentkit -p "Fasse zusammen" < bericht.txt > ergebnis.txt
 | `-p`/`--print` | One-shot: nur die finale Antwort auf `stdout`. |
 | `--system <TEXT>` | System-Prompt; ERSETZT den eingebauten vollständig. |
 | `--system-file <FILE>` | Wie `--system`, aber aus Datei (überschreibt `--system`). |
-| `--profile <FILE>` | **Config-Bündel je Agent** (JSON) — siehe unten. Explizite Flags gewinnen. |
+| `--profile <FILE>` | **Config-Bündel je Agent** (JSON oder Befehlsdatei `.md`) — siehe unten. Explizite Flags gewinnen. |
 
 ### Unix-Werkzeug: `--tools`, `--check`, `--schema`, `--each` & Co.
 
@@ -964,6 +964,8 @@ Skill-Paket liegt in [`../agentkit_app/skills`](../agentkit_app/skills).
 Damit jede Stage einer Pipe *ein* eigenes Config-Bündel bekommt (eigener System-Prompt,
 Tools/Skills, MCP-Server, Strategie …), statt vieler Einzel-Flags, liest `--profile FILE`
 eine JSON-Datei. **Explizite CLI-Flags überschreiben** die Profilwerte (Profil = Basis).
+Endet die Datei auf `.md`, wird sie stattdessen wie eine Befehlsdatei für `agentkit run NAME`
+gelesen (Frontmatter = Einstellungen, Text = System-Prompt); eine Datei taugt so für beides.
 
 ```jsonc
 // extractor.json — eine spezialisierte Pipe-Stage
