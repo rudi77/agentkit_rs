@@ -182,7 +182,7 @@ pub(super) fn cli_help_text() -> String {
            --no-mcp              MCP komplett deaktivieren\n  \
            --system TEXT         agenten-spezifischer Zusatz-System-Prompt (Pipe-Stage)\n  \
            --system-file FILE    System-Prompt aus Datei (überschreibt --system)\n  \
-           --profile FILE        Config-Bündel (JSON) je Agent; explizite Flags gewinnen\n  \
+           --profile FILE        Config-Bündel je Agent (JSON oder Befehlsdatei .md); Flags gewinnen\n  \
            --tui                 Terminal-UI (nur mit Feature `tui`)\n  \
            --repl                interaktive Session erzwingen (auch bei gepiptem stdin; scriptbar)\n  \
            --upgrade [X.Y.Z]     Selbst-Update (Feature `upgrade`): ohne Angabe die neueste\n  \

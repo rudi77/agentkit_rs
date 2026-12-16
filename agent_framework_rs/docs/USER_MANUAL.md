@@ -373,7 +373,7 @@ beendet die Optionen (danach ist alles wörtlicher Auftrag, auch wenn es mit `-`
 | `--no-mcp` | MCP komplett deaktivieren |
 | `--system TEXT` | System-Prompt; ERSETZT den eingebauten vollständig (Persona je Stufe) |
 | `--system-file FILE` | System-Prompt aus Datei (überschreibt `--system`) |
-| `--profile FILE` | Config-Bündel (JSON) je Agent; explizite Flags gewinnen |
+| `--profile FILE` | Config-Bündel je Agent (JSON oder Befehlsdatei `.md`); explizite Flags gewinnen |
 | `--tui` | Terminal-UI starten (Feature `tui`) |
 | `--repl` | interaktive Session erzwingen (auch bei gepiptem stdin) — scriptbare Sitzung inkl. Folge-Antworten auf Rückfragen via stdin |
 | `-h, --help` / `-V, --version` | Hilfe / Version |
@@ -1218,6 +1218,25 @@ cat src.rs \
 ```
 
 So wird jede Pipe-Stufe zu einem klar definierten, wiederverwendbaren Agenten.
+
+**Dasselbe als Befehlsdatei.** Endet die Datei auf `.md`, liest `--profile` sie wie einen
+eigenen Befehl für `agentkit run NAME`: Der Frontmatter trägt die Einstellungen mit denselben
+Schlüsseln, der Text darunter ist der System-Prompt. Eine Datei taugt damit für beides, als
+Profil einer Pipe-Stufe und als Befehl unter `<config_dir>/commands/`.
+
+```markdown
+---
+strategy: plain
+format: json
+no_subagents: true
+max_steps: 80
+---
+Du extrahierst Struktur. Antworte NUR mit gültigem JSON.
+```
+
+Zwei Unterschiede zur JSON-Schreibweise: `mcp` und `allow_read` sind Komma-Listen, und
+relative Pfade in `schema` und `system_file` gelten relativ zur Datei, nicht zum
+Arbeitsverzeichnis. JSON-Profile bleiben gültig.
 
 ---
 

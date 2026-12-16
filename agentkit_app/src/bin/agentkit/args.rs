@@ -880,10 +880,15 @@ pub(super) fn normalize_args(argv: &[String]) -> Vec<String> {
     out
 }
 
-/// Eine **Profil-Datei** (JSON) auf die Args anwenden — ein Config-Bündel je Agent, damit
+/// Eine **Profil-Datei** auf die Args anwenden — ein Config-Bündel je Agent, damit
 /// eine Pipe-Stage mit `--profile stage.json "…"` auskommt statt vieler Einzel-Flags.
 /// Bewusst dependency-frei über `serde_json::Value` geparst. Explizite CLI-Flags werden
 /// NACH diesem Aufruf verarbeitet und überschreiben die Profilwerte.
+///
+/// Zwei Schreibweisen, dieselben Schlüssel: JSON, oder — bei der Endung `.md` —
+/// eine Befehlsdatei wie für `agentkit run NAME` (Frontmatter = Einstellungen,
+/// Text = System-Prompt). So ist die Befehlsdatei das eine Format für beides;
+/// JSON-Profile bleiben lesbar.
 ///
 /// Erkannte Felder (alle optional):
 /// `system` (Text) / `system_file` (Pfad), `workspace`, `skills`, `agents`, `memory`,
@@ -902,11 +907,20 @@ fn apply_profile(a: &mut Args, path: &str) {
             return;
         }
     };
-    let v: serde_json::Value = match serde_json::from_str(&text) {
-        Ok(v) => v,
-        Err(e) => {
-            eprintln!("[WARN] --profile kein gültiges JSON ({path}): {e}");
-            return;
+    let datei = std::path::Path::new(path);
+    let ist_befehl = datei
+        .extension()
+        .is_some_and(|e| e.eq_ignore_ascii_case("md"));
+    let v: serde_json::Value = if ist_befehl {
+        let base = datei.parent().unwrap_or(std::path::Path::new("."));
+        super::verben::command_profile(&text, base)
+    } else {
+        match serde_json::from_str(&text) {
+            Ok(v) => v,
+            Err(e) => {
+                eprintln!("[WARN] --profile kein gültiges JSON ({path}): {e}");
+                return;
+            }
         }
     };
     apply_profile_value(a, &v);
@@ -1118,6 +1132,37 @@ pub(super) fn nimm_option(rest: &mut Vec<String>, name: &str) -> Result<Option<S
 mod tests {
     use super::*;
     use crate::tests::v;
+
+    /// `--profile` nimmt auch eine Befehlsdatei (`.md`): Frontmatter sind die
+    /// Einstellungen, der Text ist der System-Prompt — dieselbe Datei wie für
+    /// `agentkit run NAME`. Ein Flag schlägt auch dieses Profil.
+    #[test]
+    fn profile_nimmt_eine_befehlsdatei() {
+        let dir = std::env::temp_dir().join(format!("agentkit_prof_md_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let profil = dir.join("stufe.md");
+        std::fs::write(
+            &profil,
+            "---\nmax_steps: 7\nno_subagents: true\n---\nDu bist die Prüf-Stufe.\n",
+        )
+        .unwrap();
+
+        let a = Args::parse(&v(&["--profile", profil.to_str().unwrap(), "frage"]));
+        assert_eq!(a.system.as_deref(), Some("Du bist die Prüf-Stufe."));
+        assert_eq!(a.max_steps, 7);
+        assert!(a.no_subagents);
+
+        let mit_flag = Args::parse(&v(&[
+            "--profile",
+            profil.to_str().unwrap(),
+            "--max-steps",
+            "3",
+            "frage",
+        ]));
+        assert_eq!(mit_flag.max_steps, 3);
+
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 
     /// `--skills` ist mehrfach angebbar und verkettet dann mit `;`.
     #[test]
