@@ -285,7 +285,7 @@ agentkit "Fasse zusammen" < bericht.txt > ergebnis.txt
 | `--schema FILE` | Antwort als JSON nach JSON-Schema, sonst Wiederholung, am Ende Exit 4 |
 | `--each`, `-j N` | jede stdin-Zeile ein Auftrag (`{}` = die Zeile), N parallel, JSONL in Eingabe-Reihenfolge |
 | `--patch` | auf einer Kopie arbeiten, Unified Diff auf stdout |
-| `--format stream-json` | jedes Ereignis als JSON-Zeile, zum Schluss ein `result`-Datensatz |
+| `--format stream-json` | jedes Ereignis als JSON-Zeile mit den Feldern der Trace-Zeile (`schema_version`, `seq`, `at_ms`, `task_id`, `source`, `etype`, `data`) und zusätzlich `type`; zum Schluss ein `result`-Datensatz |
 | `--cache DIR` | gleiches Ergebnis ohne neuen Modell-Aufruf (am besten mit `--tools none`) |
 | `--timeout DAUER` | Obergrenze der Laufzeit (`90`, `30s`, `5m`), danach Exit 124 |
 | `-f DATEI` | Datei mit Namen als Kontext, mehrfach möglich |
