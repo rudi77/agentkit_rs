@@ -33,7 +33,7 @@ Zwei vollständige Workflows zum Kopieren nach `.github/workflows/`:
 | `allow-shell` | `"true"` | `run_shell` ohne Rückfrage (`-y`); im Runner fragt niemand nach |
 | `max-steps` | `100` | Obergrenze der Loop-Schritte |
 | `token-limit` | leer | Abbruch ab N gemessenen Tokens (Kostenbremse) |
-| `extra-args` | leer | weitere Optionen, z. B. `--verify --no-swarm` |
+| `extra-args` | leer | weitere Optionen, z. B. `--verify --no-subagents` |
 | `comment` | `"false"` | Antwort als Kommentar an PR/Issue |
 | `version` | `latest` | Release-Tag, z. B. `v0.31.0` |
 

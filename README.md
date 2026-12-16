@@ -30,7 +30,7 @@ Der ACP-Agent kann auch auf einem anderen Rechner laufen (`agentkit acp --listen
 `agentkit acp --connect` beim Editor).
 
 Kurze Auswahlregel: ein klarer Auftrag in wenigen Minuten → `agentkit`; mehrere
-Perspektiven in einer kurzen Zusammenarbeit → das `swarm`-Tool; mehrere
+Perspektiven in einer kurzen Zusammenarbeit → das `swarm`-Tool (`agentkit --swarm`); mehrere
 Arbeitsschritte, lange Laufzeit oder Wiederaufnahme → `agentkit work`.
 
 Wann lohnt ein Schwarm — und wann tun es Sub-Agenten oder eine Pipeline? Die

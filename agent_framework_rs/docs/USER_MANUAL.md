@@ -349,6 +349,7 @@ beendet die Optionen (danach ist alles wörtlicher Auftrag, auch wenn es mit `-`
 | `--hooks FILE` | Hook-Datei (JSON) laden — Shell-Kommandos vor/nach den Coding-Werkzeugen (siehe [Hooks](#hooks)); `~/.agentkit/hooks.json` wird immer geladen |
 | `--token-limit N` | Verbrauchs-Budget: Auftrag abbrechen, sobald die **gemessenen** Tokens (Ein- + Ausgabe, alle Agenten zusammen) N übersteigen → Exit 1 |
 | `--no-subagents` | das `task`-Werkzeug deaktivieren |
+| `--swarm` | das `swarm`-Tool dazugeben: der Agent kann zur Laufzeit einen Schwarm aus mehreren Agenten bilden. Ohne die Option ist es aus, weil sein Schema in jedem Modellaufruf Tokens kostet; dauerhaft an mit `"swarm": true` in `config.json` oder im Profil, `--no-swarm` hebt das für einen Lauf auf |
 | `-y, --yes` | Shell-Befehle ohne Rückfrage ausführen |
 | `--steps` | Schritt-Grenzen anzeigen |
 | `--no-color` | Farbausgabe aus (auch via `NO_COLOR`-Umgebungsvariable) |

@@ -44,13 +44,22 @@ pub use work_swarm::{DispatchingExecutor, SwarmWorkExecutor};
 /// Ein Ja/Nein-Schalter aus `<config_dir>/config.json` — `None`, wenn er dort
 /// nicht steht (oder kein Wahrheitswert ist). Für die Schalter, die ein
 /// Verhalten dauerhaft an- oder abstellen: `"graph"`, `"ctx"`,
-/// `"graph_consolidate"`.
+/// `"graph_consolidate"`, `"swarm"`.
 pub fn config_bool(key: &str) -> Option<bool> {
     agentkit::config::config_path()
         .and_then(|path| std::fs::read_to_string(path).ok())
         .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())?
         .get(key)?
         .as_bool()
+}
+
+/// Ist das `swarm`-Tool in diesem Lauf an? Es ist Opt-in: sein Schema und
+/// seine Erklärung im System-Prompt kosten in JEDEM Modellaufruf Tokens, auch
+/// wenn nie ein Schwarm entsteht. `flag` ist `--swarm` (`Some(true)`) bzw.
+/// `--no-swarm` (`Some(false)`); ohne Angabe gilt `"swarm": true` aus
+/// `<config_dir>/config.json`, sonst aus.
+pub fn swarm_enabled(flag: Option<bool>) -> bool {
+    flag.unwrap_or_else(|| config_bool("swarm") == Some(true))
 }
 
 /// Die [`ExtraTools`]-Closure für `CodingAgentConfig`/`TuiConfig`: registriert
@@ -619,6 +628,14 @@ pub fn system_with_extras(system: Option<&str>, swarm: bool, graph: bool) -> Opt
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Eine ausdrückliche Angabe gewinnt in beide Richtungen — die Config
+    /// (hier nicht gelesen) entscheidet nur, wenn nichts gesagt wurde.
+    #[test]
+    fn swarm_flag_schlaegt_die_config() {
+        assert!(swarm_enabled(Some(true)));
+        assert!(!swarm_enabled(Some(false)));
+    }
 
     #[test]
     fn system_with_swarm_kombiniert_beide_teile() {

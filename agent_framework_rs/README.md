@@ -753,7 +753,7 @@ Wichtige Optionen (wie die Python-CLI): `-w/--workspace`, `-s/--strategy react|p
 `--session FILE` (Verlauf laden/speichern — Resume über Prozessgrenzen),
 `--ctx DIR`/`--ctx-budget N` (ctxman-Kontext-Management, Feature `ctxman`),
 `--provider auto|azure|openai|anthropic|demo`, `--max-steps N`, `--token-limit N`, `--no-subagents`,
-`--no-swarm` (dynamische Agenten-Schwärme abschalten — siehe
+`--swarm` (dynamische Agenten-Schwärme zuschalten — siehe
 [`../agentkit_swarm`](../agentkit_swarm/README.md#dynamischer-schwarm-zur-laufzeit--das-swarm-tool)),
 `-y/--yes` (Shell ohne Rückfrage), `--steps`, `--no-color`, `-p/--print`, für MCP
 `--mcp-config FILE`, `--mcp NAME` (mehrfach) und `--no-mcp` (siehe **MCP** unten), sowie

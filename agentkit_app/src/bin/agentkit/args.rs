@@ -33,8 +33,10 @@ pub(super) struct Args {
     /// Timeout (Sekunden) für run_shell (`--shell-timeout`, Default 120).
     pub(super) shell_timeout: u64,
     pub(super) no_subagents: bool,
-    /// Das `swarm`-Tool abschalten (`--no-swarm`).
-    pub(super) no_swarm: bool,
+    /// Das `swarm`-Tool: `--swarm` schaltet es an, `--no-swarm` aus. `None`
+    /// heißt „nicht gesagt" — dann entscheidet `"swarm"` in config.json,
+    /// sonst ist es aus (siehe [`agentkit_app::swarm_enabled`]).
+    pub(super) swarm: Option<bool>,
     /// Projekt-Instruktionen (`AGENTS.md`) laden (`--no-project-instructions`
     /// setzt es auf `false`) — siehe
     /// [`agentkit::CodingAgentConfig::project_instructions`].
@@ -248,7 +250,7 @@ impl Args {
             verify: false,
             shell_timeout: 120,
             no_subagents: false,
-            no_swarm: false,
+            swarm: None,
             project_instructions: true,
             yes: false,
             steps: false,
@@ -402,7 +404,8 @@ impl Args {
                 OptId::React => a.set_strategy("react"),
                 OptId::Demo => a.demo = true,
                 OptId::NoSubagents => a.no_subagents = true,
-                OptId::NoSwarm => a.no_swarm = true,
+                OptId::Swarm => a.swarm = Some(true),
+                OptId::NoSwarm => a.swarm = Some(false),
                 OptId::NoProjectInstructions => a.project_instructions = false,
                 OptId::Yes => a.yes = true,
                 OptId::Steps => a.steps = true,
@@ -599,6 +602,7 @@ enum OptId {
     React,
     Demo,
     NoSubagents,
+    Swarm,
     NoSwarm,
     NoProjectInstructions,
     Yes,
@@ -694,6 +698,7 @@ pub(super) const OPTIONEN: &[Opt] = &[
     Opt { id: OptId::React, namen: &["--react"], wert: Ohne, sicht: Versteckt, werte: &[] },
     Opt { id: OptId::Demo, namen: &["--demo"], wert: Ohne, sicht: Hilfe, werte: &[] },
     Opt { id: OptId::NoSubagents, namen: &["--no-subagents"], wert: Ohne, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::Swarm, namen: &["--swarm"], wert: Ohne, sicht: Hilfe, werte: &[] },
     Opt { id: OptId::NoSwarm, namen: &["--no-swarm"], wert: Ohne, sicht: Hilfe, werte: &[] },
     Opt { id: OptId::NoProjectInstructions, namen: &["--no-project-instructions"], wert: Ohne, sicht: Hilfe, werte: &[] },
     Opt { id: OptId::Yes, namen: &["-y", "--yes"], wert: Ohne, sicht: Hilfe, werte: &[] },
@@ -981,8 +986,14 @@ fn apply_profile_value(a: &mut Args, v: &serde_json::Value) {
     if let Some(x) = b("no_subagents") {
         a.no_subagents = x;
     }
-    if let Some(x) = b("no_swarm") {
-        a.no_swarm = x;
+    if let Some(x) = b("swarm") {
+        a.swarm = Some(x);
+    }
+    // Nur `true` wirkt: `"no_swarm": false` heißt „nicht abschalten", nicht
+    // „zuschalten" — sonst könnte ein Plugin-Befehl, der nur `no_swarm`
+    // setzen darf (`packages::COMMAND_KEYS`), das Opt-in-Tool einschalten.
+    if b("no_swarm") == Some(true) {
+        a.swarm = Some(false);
     }
     if let Some(x) = b("no_project_instructions") {
         a.project_instructions = !x;
@@ -1264,6 +1275,32 @@ mod tests {
         }
     }
 
+    /// Das `swarm`-Tool ist Opt-in. Ein Befehl oder Profil darf es mit
+    /// `"swarm": true` zuschalten und mit `"no_swarm": true` abschalten —
+    /// `"no_swarm": false` schaltet NICHT zu: diesen Schlüssel darf auch ein
+    /// Plugin-Befehl setzen, `swarm` nicht.
+    #[test]
+    fn profil_schluessel_no_swarm_schaltet_nur_ab() {
+        let mit = |profil: serde_json::Value, argv: &[&str]| {
+            Args::try_parse_with(&v(argv), Some(&profil)).unwrap().swarm
+        };
+        assert_eq!(mit(serde_json::json!({"no_swarm": false}), &["x"]), None);
+        assert_eq!(
+            mit(serde_json::json!({"no_swarm": true}), &["x"]),
+            Some(false)
+        );
+        assert_eq!(mit(serde_json::json!({"swarm": true}), &["x"]), Some(true));
+        // Ein ausdrückliches Flag gewinnt über das Profil.
+        assert_eq!(
+            mit(serde_json::json!({"swarm": true}), &["--no-swarm", "x"]),
+            Some(false)
+        );
+        assert_eq!(
+            mit(serde_json::json!({"no_swarm": true}), &["--swarm", "x"]),
+            Some(true)
+        );
+    }
+
     #[test]
     fn parse_duration_versteht_einheiten() {
         use std::time::Duration;
@@ -1517,7 +1554,7 @@ mod tests {
             "shell_timeout" => format!("{:?}", a.shell_timeout),
             "demo" => format!("{:?}", a.demo),
             "no_subagents" => format!("{:?}", a.no_subagents),
-            "no_swarm" => format!("{:?}", a.no_swarm),
+            "swarm" => format!("{:?}", a.swarm),
             "project_instructions" => format!("{:?}", a.project_instructions),
             "yes" => format!("{:?}", a.yes),
             "steps" => format!("{:?}", a.steps),
@@ -1590,7 +1627,9 @@ mod tests {
         // `=` an einer Option ohne Wert: der Wert wird Auftragstext.
         (&["--demo=ja"], &[("demo", "true"), ("prompt", r#""ja""#)]),
         (&["--no-subagents"], &[("no_subagents", "true")]),
-        (&["--no-swarm"], &[("no_swarm", "true")]),
+        (&["--swarm"], &[("swarm", "Some(true)")]),
+        (&["--no-swarm"], &[("swarm", "Some(false)")]),
+        (&["--swarm", "--no-swarm"], &[("swarm", "Some(false)")]),
         (&["--no-project-instructions"], &[("project_instructions", "false")]),
         (&["-y"], &[("yes", "true")]),
         (&["--yes"], &[("yes", "true")]),

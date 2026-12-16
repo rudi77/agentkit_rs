@@ -152,7 +152,11 @@ OPTIONEN:
   --verify              vor der finalen Antwort einen ausgeführten Check verlangen
   --shell-timeout N     Timeout je run_shell-Befehl in Sekunden (Default: 120)
   --no-subagents        das 'task'-Tool deaktivieren
-  --no-swarm            das 'swarm'-Tool (dynamische Agenten-Schwärme) deaktivieren
+  --swarm               das 'swarm'-Tool dazugeben: der Agent kann zur Laufzeit
+  einen Schwarm aus mehreren Agenten bilden (dauerhaft:
+  "swarm": true in config.json oder im Profil)
+  --no-swarm            das 'swarm'-Tool nicht dazugeben (der Default; hebt die
+  Config auf)
   --no-project-instructions  AGENTS.md nicht laden (weder Prompt noch Leitplanken)
   -y, --yes             Shell-Befehle ohne Rückfrage ausführen
   --steps               Schritt-Grenzen anzeigen
