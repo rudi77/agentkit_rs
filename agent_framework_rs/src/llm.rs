@@ -220,6 +220,9 @@ mod anthropic;
 pub use anthropic::{anthropic_from_env, AnthropicLlm, ANTHROPIC_DEFAULT_MODEL};
 
 #[cfg(feature = "openai")]
+mod responses;
+
+#[cfg(feature = "openai")]
 mod openai {
     //! Echter OpenAI/Azure-Pfad über `ureq` (synchron, SSE zeilenweise geparst).
 
@@ -266,6 +269,9 @@ mod openai {
         /// Gesetzt, sobald der Endpunkt Function-Tools nur ohne Reasoning annimmt
         /// (siehe [`needs_no_reasoning`]); ab dann geht `reasoning_effort: "none"` mit.
         no_reasoning: AtomicBool,
+        /// Spricht `url` die Responses API (`…/responses`) statt Chat Completions?
+        /// Siehe [`OpenAiLlm::with_responses_api`].
+        responses_api: bool,
         /// Einmal gebaut und wiederverwendet — der Agent hält den Verbindungs-Pool,
         /// ein neuer je Request würde für jeden Modell-Call neu TLS aushandeln.
         agent: ureq::Agent,
@@ -281,6 +287,7 @@ mod openai {
                 response_format: None,
                 reasoning_effort: None,
                 no_reasoning: AtomicBool::new(false),
+                responses_api: false,
                 agent: http_agent(),
             }
         }
@@ -321,6 +328,24 @@ mod openai {
             self
         }
 
+        /// Schaltet auf die Responses API um (`…/v1/responses`, siehe
+        /// `llm/responses.rs`): dieselbe API-Wurzel, `/chat/completions` wird zu
+        /// `/responses`. Nur für [`OpenAiLlm::openai`] und
+        /// [`OpenAiLlm::compatible`]; eine Azure-Deployment-URL bleibt unverändert
+        /// beim Chat-Format (deren Responses-Pfad ist nicht abgebildet).
+        pub fn with_responses_api(mut self) -> Self {
+            if let Some(base) = self.url.strip_suffix("/chat/completions") {
+                self.url = format!("{base}/responses");
+                self.responses_api = true;
+            }
+            self
+        }
+
+        /// Spricht dieses LLM die Responses API? Für die Statuszeile.
+        pub fn uses_responses_api(&self) -> bool {
+            self.responses_api
+        }
+
         /// Kurzform für strikten JSON-Mode (`{"type":"json_object"}`).
         pub fn json_mode(self) -> Self {
             self.with_response_format(json!({"type": "json_object"}))
@@ -348,6 +373,22 @@ mod openai {
         }
 
         fn body(&self, messages: &[Value], tools: Option<&[Value]>, stream: bool) -> Value {
+            let effort = match &self.reasoning_effort {
+                Some((effort, _)) => Some(effort.as_str()),
+                None => {
+                    (tools.is_some() && self.no_reasoning.load(Ordering::Relaxed)).then_some("none")
+                }
+            };
+            if self.responses_api {
+                return responses::body(
+                    &self.model,
+                    messages,
+                    tools,
+                    effort,
+                    self.response_format.as_ref(),
+                    stream,
+                );
+            }
             let mut body = json!({
                 "model": self.model,
                 "messages": messages,
@@ -356,10 +397,8 @@ mod openai {
                 body["tools"] = json!(t);
                 body["tool_choice"] = json!("auto");
             }
-            if let Some((effort, _)) = &self.reasoning_effort {
+            if let Some(effort) = effort {
                 body["reasoning_effort"] = json!(effort);
-            } else if tools.is_some() && self.no_reasoning.load(Ordering::Relaxed) {
-                body["reasoning_effort"] = json!("none");
             }
             if let Some(fmt) = &self.response_format {
                 body["response_format"] = fmt.clone();
@@ -560,6 +599,8 @@ mod openai {
                 let body = resp.into_string().unwrap_or_default();
                 let attribution = effort_source
                     .filter(|_| matches!(code, 400 | 422) && body.contains("reasoning_effort"));
+                // Vor dem Kürzen prüfen: der Ausweg steht am Ende der Meldung.
+                let wants_responses_api = code == 400 && body.contains("/v1/responses");
                 let body: String = body.chars().take(300).collect();
                 let hint = match code {
                     429 => " (Rate-Limit)",
@@ -567,6 +608,13 @@ mod openai {
                     _ => "",
                 };
                 let mut message = format!("HTTP {code}{hint}{retry_after}: {body}");
+                // Vor der Herkunftszeile: der stille Modus (`-p`) zeigt nur die letzte.
+                if wants_responses_api {
+                    message.push_str(
+                        "\nTipp: Der Endpunkt verlangt dafür die Responses API — \
+                         --wire-api responses (oder OPENAI_WIRE_API=responses).",
+                    );
+                }
                 if let Some(source) = attribution {
                     message.push_str(&format!("\nExplizite Denktiefe aus {source} abgelehnt."));
                 }
@@ -580,6 +628,9 @@ mod openai {
         fn complete(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<Message, String> {
             let resp = self.send(messages, tools, false)?;
             let v: Value = resp.into_json().map_err(|e| e.to_string())?;
+            if self.responses_api {
+                return responses::message(&v);
+            }
             let msg = &v["choices"][0]["message"];
             Ok(Message {
                 content: msg["content"].as_str().map(String::from),
@@ -593,7 +644,11 @@ mod openai {
             tools: Option<&[Value]>,
         ) -> Result<ChunkStream, String> {
             let resp = self.send(messages, tools, true)?;
-            Ok(sse_chunks(BufReader::new(resp.into_reader()).lines()))
+            let lines = BufReader::new(resp.into_reader()).lines();
+            if self.responses_api {
+                return Ok(responses::sse_chunks(lines));
+            }
+            Ok(sse_chunks(lines))
         }
     }
 
@@ -614,19 +669,44 @@ mod openai {
     /// Mit `OPENAI_BASE_URL` zeigt derselbe Pfad auf einen **lokalen
     /// OpenAI-kompatiblen Server** (Ollama, LM Studio, vLLM, llama.cpp, …),
     /// z. B. `http://localhost:11434/v1`. Der API-Key ist dann optional.
+    ///
+    /// `OPENAI_WIRE_API=responses` schaltet auf die Responses API um
+    /// (`--wire-api` setzt dieselbe Variable); leer oder `chat` = Chat
+    /// Completions wie bisher, alles andere ist ein Fehler.
     pub fn openai_from_env() -> Result<OpenAiLlm, String> {
+        let responses = wire_api_from_env()?;
         let model = std::env::var("OPENAI_MODEL").unwrap_or_else(|_| "gpt-4o-mini".to_string());
-        if let Ok(base) = std::env::var("OPENAI_BASE_URL") {
-            if !base.trim().is_empty() {
+        let llm = match std::env::var("OPENAI_BASE_URL") {
+            Ok(base) if !base.trim().is_empty() => {
                 let key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
-                return Ok(
-                    OpenAiLlm::compatible(base.trim(), &key, &model).with_env_reasoning_effort()
-                );
+                OpenAiLlm::compatible(base.trim(), &key, &model)
             }
+            _ => {
+                let key = std::env::var("OPENAI_API_KEY")
+                    .map_err(|_| "OPENAI_API_KEY fehlt".to_string())?;
+                OpenAiLlm::openai(&key, &model)
+            }
+        };
+        let llm = llm.with_env_reasoning_effort();
+        Ok(if responses {
+            llm.with_responses_api()
+        } else {
+            llm
+        })
+    }
+
+    /// `OPENAI_WIRE_API` → `true` = Responses API. Ein Tippfehler ist ein
+    /// Fehler: still beim Chat-Format zu landen, hieße den 400 erneut zu sehen.
+    fn wire_api_from_env() -> Result<bool, String> {
+        let wert = std::env::var("OPENAI_WIRE_API").unwrap_or_default();
+        match wert.trim().to_lowercase().as_str() {
+            "" | "chat" => Ok(false),
+            "responses" => Ok(true),
+            _ => Err(format!(
+                "OPENAI_WIRE_API: unbekannter Wert »{}« (chat | responses)",
+                wert.trim()
+            )),
         }
-        let key =
-            std::env::var("OPENAI_API_KEY").map_err(|_| "OPENAI_API_KEY fehlt".to_string())?;
-        Ok(OpenAiLlm::openai(&key, &model).with_env_reasoning_effort())
     }
 
     #[cfg(test)]
@@ -641,6 +721,56 @@ mod openai {
             assert_eq!(llm.url, "http://localhost:11434/v1/chat/completions");
             assert_eq!(llm.model, "llama3.1");
             assert!(llm.api_key.is_empty() && !llm.azure);
+        }
+
+        /// Die Responses API hängt `/responses` an dieselbe API-Wurzel; eine
+        /// Azure-Deployment-URL bleibt beim Chat-Format.
+        #[test]
+        fn responses_api_url_und_body() {
+            let llm = OpenAiLlm::compatible("https://x.example/openai/v1/", "k", "m")
+                .with_responses_api();
+            assert_eq!(llm.url, "https://x.example/openai/v1/responses");
+            assert!(llm.uses_responses_api());
+            let llm = OpenAiLlm::openai("k", "m").with_responses_api();
+            assert_eq!(llm.url, "https://api.openai.com/v1/responses");
+            let llm =
+                OpenAiLlm::azure("https://a.example", "k", "d", "2024-10-21").with_responses_api();
+            assert!(!llm.uses_responses_api() && llm.url.contains("/chat/completions"));
+
+            // Denktiefe und `none` nach dem Tools-400 gehen als `reasoning.effort`.
+            let mut llm = OpenAiLlm::openai("k", "m").with_responses_api();
+            let tools = [json!({"type": "function", "function": {"name": "t"}})];
+            assert!(llm.body(&[], Some(&tools), true).get("reasoning").is_none());
+            llm.no_reasoning.store(true, Ordering::Relaxed);
+            assert_eq!(
+                llm.body(&[], Some(&tools), true)["reasoning"]["effort"],
+                "none"
+            );
+            llm.set_reasoning_effort(Some("high"), "--reasoning-effort");
+            let b = llm.body(&[], Some(&tools), true);
+            assert_eq!(b["reasoning"]["effort"], "high");
+            assert_eq!(b["store"], false);
+            assert!(b.get("reasoning_effort").is_none() && b.get("stream_options").is_none());
+        }
+
+        /// Der Tools-400 von Chat Completions nennt den Ausweg; die Herkunft
+        /// der Denktiefe bleibt die letzte Zeile (der stille Modus liest nur sie).
+        #[test]
+        fn tools_400_schlaegt_responses_api_vor() {
+            let body = r#"{"error":{"message":"Function tools with reasoning_effort are not supported for m in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'."}}"#;
+            let resp = ureq::Response::new(400, "Bad Request", body).unwrap();
+            let msg = describe_error_with_effort_source(
+                ureq::Error::Status(400, resp),
+                Some("--reasoning-effort"),
+            );
+            let zeilen: Vec<&str> = msg.lines().collect();
+            assert!(zeilen[1].contains("--wire-api responses"), "{msg}");
+            assert_eq!(
+                *zeilen.last().unwrap(),
+                "Explizite Denktiefe aus --reasoning-effort abgelehnt."
+            );
+            let resp = ureq::Response::new(400, "Bad Request", "x").unwrap();
+            assert!(!describe_error(ureq::Error::Status(400, resp)).contains("--wire-api"));
         }
 
         /// Der letzte Chunk mit `include_usage` hat leere `choices` und trägt

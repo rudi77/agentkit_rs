@@ -103,6 +103,7 @@ Ausprobieren, aber nicht „intelligent“. Für echte Arbeit brauchst du **Azur
 | `OPENAI_MODEL` | Modellname (Default `gpt-4o-mini`) |
 | `OPENAI_REASONING_EFFORT` | Optionale Denktiefe für OpenAI/Azure Chat Completions. `--reasoning-effort` hat Vorrang. |
 | `OPENAI_BASE_URL` | aktiviert einen lokalen/kompatiblen Server (z. B. `http://localhost:11434/v1`); API-Key dann optional |
+| `OPENAI_WIRE_API` | Leitungsformat des OpenAI-Pfads: `chat` (Default, `/chat/completions`) oder `responses` (`/responses`). `--wire-api` hat Vorrang. Gilt nicht für den Azure-Pfad (`AZURE_OPENAI_*`). |
 | `AZURE_OPENAI_API_KEY` | aktiviert den Azure-Pfad |
 | `AZURE_OPENAI_ENDPOINT` | Azure-Endpoint-URL |
 | `AZURE_OPENAI_DEPLOYMENT` | Name des Azure-Deployments |
@@ -156,6 +157,15 @@ Stufen verfügbar sind, hängt vom Deployment ab. Bei `OPENAI_REASONING_EFFORT`
 werden Leerzeichen am Rand entfernt. Ein leerer Wert gilt als ungesetzt.
 Das CLI-Flag hat Vorrang. Lehnt der Endpunkt die explizite Denktiefe ab,
 nennt der Fehler die Quelle. Die Anfrage wird ohne Wechsel der Denktiefe beendet.
+
+Manche Reasoning-Modelle nehmen Werkzeuge zusammen mit einer Denktiefe nur über die
+**Responses API** an; Chat Completions antwortet dann mit HTTP 400 („… use
+/v1/responses …"), und agentkit schlägt im Fehler `--wire-api responses` vor. Mit
+`--wire-api responses` (oder `OPENAI_WIRE_API=responses`) schickt der OpenAI-Pfad an
+`<OPENAI_BASE_URL>/responses` statt an `/chat/completions`; die Statuszeile zeigt dann
+`» Modell: openai/responses:<modell> …`. Jede Anfrage trägt `store: false` — der Anbieter
+bewahrt nichts serverseitig auf. Die Reasoning-Items des Modells gehen deshalb nicht in
+den nächsten Schritt mit; Text, Tool-Aufrufe und Tool-Ergebnisse schon. Umgeschaltet wird nie automatisch.
 
 **Provider-Wahl** über `--provider`:
 

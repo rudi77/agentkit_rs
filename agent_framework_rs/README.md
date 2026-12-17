@@ -645,6 +645,19 @@ sonst:
   eingebaut: serverseitige Modell-Fallbacks — eine Ablehnung (`refusal`) endet als
   Fehler mit Hinweis auf `--model`, weil ein Fallback mitten im Stream bereits
   gemeldete Tool-Aufrufe zurücknehmen müsste, was der Loop nicht kann.
+- **Responses API als zweites Leitungsformat des OpenAI-Pfads** (`src/llm/responses.rs`,
+  `OPENAI_WIRE_API=responses` bzw. `--wire-api responses`, kein Python-Pendant). Manche
+  Reasoning-Modelle nehmen Function-Tools mit Denktiefe nur über `/v1/responses` an;
+  Chat Completions antwortet dann mit HTTP 400. Ausdrücklich zu wählen (Default `chat`,
+  kein stilles Umschalten); der 400 nennt den Ausweg. Wie beim Anthropic-Adapter bleibt
+  der Verlauf im Chat-Format, übersetzt wird nur an der Leitung: führende
+  System-Nachrichten → `instructions`, spätere → `developer`-Nachricht an ihrer Stelle,
+  Tool-Aufrufe/-Ergebnisse → `function_call`/`function_call_output`, Tools flach mit
+  `strict: false`, Denktiefe → `reasoning.effort`. Immer `store: false`: der Anbieter
+  soll Anfragen und Antworten nicht serverseitig aufbewahren. Reasoning-Items werden
+  deshalb verworfen statt verschlüsselt zurückgespielt (dafür fehlte im Verlauf der
+  Platz; ein Merkspeicher wie bei Anthropic wäre Zustand ohne gemessenen Nutzen). Nur
+  `openai`/`compatible`; die Azure-Deployment-URL (`--provider azure`) bleibt Chat.
 - **Gemessener Token-Verbrauch als Ereignis** (`Usage` in `src/llm.rs`, Ereignistyp
   `token_usage`, kein Python-Pendant). Der Provider meldet am Stream-Ende, was ein Call
   gekostet hat (OpenAI/Azure über `stream_options.include_usage`, Anthropic über

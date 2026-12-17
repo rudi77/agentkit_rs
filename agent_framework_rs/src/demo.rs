@@ -78,14 +78,7 @@ fn select(
                     if let Some(fmt) = openai_format {
                         llm = llm.with_response_format(fmt.clone());
                     }
-                    let model =
-                        std::env::var("OPENAI_MODEL").unwrap_or_else(|_| "gpt-4o-mini".into());
-                    let label = match std::env::var("OPENAI_BASE_URL") {
-                        Ok(base) if !base.trim().is_empty() => {
-                            format!("openai:{model} @ {}", base.trim())
-                        }
-                        _ => format!("openai:{model}"),
-                    };
+                    let label = openai_label(&llm);
                     return (
                         Arc::new(llm.with_cli_reasoning_effort(reasoning_effort)),
                         label,
@@ -137,14 +130,7 @@ pub fn build_llm_provider(
                 if let Some(fmt) = fmt {
                     llm = llm.with_response_format(fmt);
                 }
-                let model = std::env::var("OPENAI_MODEL").unwrap_or_else(|_| "gpt-4o-mini".into());
-                // Lokale OpenAI-kompatible Server im Label kenntlich machen.
-                let label = match std::env::var("OPENAI_BASE_URL") {
-                    Ok(base) if !base.trim().is_empty() => {
-                        format!("openai:{model} @ {}", base.trim())
-                    }
-                    _ => format!("openai:{model}"),
-                };
+                let label = openai_label(&llm);
                 Ok((
                     Arc::new(llm.with_cli_reasoning_effort(reasoning_effort)),
                     label,
@@ -195,6 +181,24 @@ pub fn switch_model(
         .map_err(|e| format!("»{name}« ({}) ist nicht nutzbar: {e}", entry.provider))?;
     switch.set(llm, label.clone());
     Ok(label)
+}
+
+/// Anzeigename des OpenAI-Pfads: `openai:<modell>`; ein eigener Endpunkt
+/// (lokaler Server, Gateway) mit ` @ <url>`. Die Responses API steht im
+/// Anbieterteil (`openai/responses:<modell>`) — so bleibt der Modellname hinter
+/// dem ersten `:` und vor ` @ `, wo die Verbrauchsdatei ihn liest.
+#[cfg(feature = "openai")]
+fn openai_label(llm: &crate::OpenAiLlm) -> String {
+    let model = std::env::var("OPENAI_MODEL").unwrap_or_else(|_| "gpt-4o-mini".into());
+    let provider = if llm.uses_responses_api() {
+        "openai/responses"
+    } else {
+        "openai"
+    };
+    match std::env::var("OPENAI_BASE_URL") {
+        Ok(base) if !base.trim().is_empty() => format!("{provider}:{model} @ {}", base.trim()),
+        _ => format!("{provider}:{model}"),
+    }
 }
 
 /// Anzeigename des Anthropic-Pfads (`anthropic:<modell>`) — für Titelzeile und
