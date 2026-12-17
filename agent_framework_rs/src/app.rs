@@ -958,12 +958,16 @@ pub fn compaction_llm_from_env(name: &str) -> Result<Arc<dyn Llm>, String> {
             &endpoint, &key, name, &version,
         )));
     }
+    // Dasselbe Leitungsformat wie das Agent-LLM: ein Modell, das Tools nur über
+    // die Responses API annimmt, verlangt sie meist auch hier.
     if let Some(base) = get("OPENAI_BASE_URL") {
         let key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
-        return Ok(Arc::new(crate::OpenAiLlm::compatible(&base, &key, name)));
+        let llm = crate::OpenAiLlm::compatible(&base, &key, name);
+        return Ok(Arc::new(llm.with_wire_api(crate::WireApi::from_env()?)));
     }
     if let Some(key) = get("OPENAI_API_KEY") {
-        return Ok(Arc::new(crate::OpenAiLlm::openai(&key, name)));
+        let llm = crate::OpenAiLlm::openai(&key, name);
+        return Ok(Arc::new(llm.with_wire_api(crate::WireApi::from_env()?)));
     }
     if let Some(key) = get("ANTHROPIC_API_KEY") {
         let mut llm = crate::AnthropicLlm::new(&key, name);

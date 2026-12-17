@@ -653,9 +653,9 @@ sonst:
   der Verlauf im Chat-Format, übersetzt wird nur an der Leitung: führende
   System-Nachrichten → `instructions`, spätere → `developer`-Nachricht an ihrer Stelle,
   Tool-Aufrufe/-Ergebnisse → `function_call`/`function_call_output`, Tools flach mit
-  `strict: false`, Denktiefe → `reasoning.effort`. Immer `store: false`: der Anbieter
-  soll Anfragen und Antworten nicht serverseitig aufbewahren. Reasoning-Items werden
-  deshalb verworfen statt verschlüsselt zurückgespielt (dafür fehlte im Verlauf der
+  `strict: false`, Denktiefe → `reasoning.effort`. Immer `store: false`, damit die
+  Responses API Anfrage und Antwort nicht als Zustand ablegt (weitere Aufbewahrung oder
+  Protokollierung regeln Anbieter und Konto). Reasoning-Items werden deshalb verworfen statt verschlüsselt zurückgespielt (dafür fehlte im Verlauf der
   Platz; ein Merkspeicher wie bei Anthropic wäre Zustand ohne gemessenen Nutzen). Nur
   `openai`/`compatible`; die Azure-Deployment-URL (`--provider azure`) bleibt Chat.
 - **Gemessener Token-Verbrauch als Ereignis** (`Usage` in `src/llm.rs`, Ereignistyp

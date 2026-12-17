@@ -163,8 +163,9 @@ Manche Reasoning-Modelle nehmen Werkzeuge zusammen mit einer Denktiefe nur über
 /v1/responses …"), und agentkit schlägt im Fehler `--wire-api responses` vor. Mit
 `--wire-api responses` (oder `OPENAI_WIRE_API=responses`) schickt der OpenAI-Pfad an
 `<OPENAI_BASE_URL>/responses` statt an `/chat/completions`; die Statuszeile zeigt dann
-`» Modell: openai/responses:<modell> …`. Jede Anfrage trägt `store: false` — der Anbieter
-bewahrt nichts serverseitig auf. Die Reasoning-Items des Modells gehen deshalb nicht in
+`» Modell: openai/responses:<modell> …`. agentkit schickt jede Anfrage an die Responses API
+mit `store: false`. Ob und wie lange der Anbieter darüber hinaus Daten aufbewahrt oder
+protokolliert, hängt vom Anbieter und vom Konto ab. Die Reasoning-Items des Modells gehen nicht in
 den nächsten Schritt mit; Text, Tool-Aufrufe und Tool-Ergebnisse schon. Umgeschaltet wird nie automatisch.
 
 **Provider-Wahl** über `--provider`:

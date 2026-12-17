@@ -394,10 +394,15 @@ mod openai {
         /// `llm/responses.rs`). Nur für [`OpenAiLlm::openai`] und
         /// [`OpenAiLlm::compatible`]; eine Azure-Deployment-URL bleibt
         /// unverändert beim Chat-Format (deren Responses-Pfad ist nicht abgebildet).
+        /// Umkehrbar: [`WireApi::Chat`] stellt die Chat-URL wieder her.
         pub fn with_wire_api(mut self, wire: WireApi) -> Self {
-            if wire == WireApi::Responses {
-                if let Some(base) = self.url.strip_suffix(CHAT_PATH) {
-                    self.url = format!("{base}{RESPONSES_PATH}");
+            let (von, nach) = match wire {
+                WireApi::Responses => (CHAT_PATH, RESPONSES_PATH),
+                WireApi::Chat => (RESPONSES_PATH, CHAT_PATH),
+            };
+            if self.wire != wire {
+                if let Some(base) = self.url.strip_suffix(von) {
+                    self.url = format!("{base}{nach}");
                     self.wire = wire;
                 }
             }
@@ -547,7 +552,13 @@ mod openai {
     /// Erkennt an der Meldung aus [`describe_error`] den 400er „Function tools
     /// with reasoning_effort are not supported … in /v1/chat/completions".
     fn needs_no_reasoning(error: &str) -> bool {
-        error.starts_with("HTTP 400") && error.contains("reasoning_effort")
+        error.starts_with("HTTP 400") && names_effort(error)
+    }
+
+    /// Nennt eine Fehlermeldung die Denktiefe? Chat Completions schreibt
+    /// `reasoning_effort`, die Responses API `reasoning.effort`.
+    fn names_effort(text: &str) -> bool {
+        text.contains("reasoning_effort") || text.contains("reasoning.effort")
     }
 
     /// Ein SSE-`data:`-Payload -> [`Chunk`]. `None` für alles, was kein
@@ -696,8 +707,8 @@ mod openai {
                     .map(|s| format!(", Retry-After: {s}s"))
                     .unwrap_or_default();
                 let body = resp.into_string().unwrap_or_default();
-                let attribution = effort_source
-                    .filter(|_| matches!(code, 400 | 422) && body.contains("reasoning_effort"));
+                let attribution =
+                    effort_source.filter(|_| matches!(code, 400 | 422) && names_effort(&body));
                 // Vor dem Kürzen prüfen: der Ausweg steht am Ende der Meldung.
                 let wants_responses_api =
                     hint_responses && code == 400 && body.contains("/v1/responses");
@@ -872,6 +883,39 @@ mod openai {
                 WireApi::parse("response"),
                 Err("OPENAI_WIRE_API: unbekannter Wert »response« (chat | responses)".into())
             );
+        }
+
+        /// Hin und zurück: Chat nach Responses stellt URL und Format wieder her.
+        #[test]
+        fn wire_api_umkehrbar() {
+            let llm = OpenAiLlm::compatible("https://x.example/v1", "k", "m")
+                .with_wire_api(WireApi::Responses)
+                .with_wire_api(WireApi::Chat);
+            assert_eq!(llm.url, "https://x.example/v1/chat/completions");
+            assert_eq!(llm.wire, WireApi::Chat);
+            let llm = llm
+                .with_wire_api(WireApi::Responses)
+                .with_wire_api(WireApi::Responses);
+            assert_eq!(llm.url, "https://x.example/v1/responses");
+        }
+
+        /// Die Responses API nennt die Denktiefe `reasoning.effort`: auch dann
+        /// greift der `none`-Rückfall und die Herkunftszeile.
+        #[test]
+        fn reasoning_punkt_effort_wird_erkannt() {
+            let body = r#"{"error":{"message":"Unsupported value for reasoning.effort with function tools.","param":"reasoning.effort"}}"#;
+            assert!(needs_no_reasoning(&format!("HTTP 400: {body}")));
+            let resp = ureq::Response::new(400, "Bad Request", body).unwrap();
+            let msg = describe_error_with_effort_source(
+                ureq::Error::Status(400, resp),
+                Some("OPENAI_REASONING_EFFORT"),
+                false,
+            );
+            assert!(
+                msg.ends_with("Explizite Denktiefe aus OPENAI_REASONING_EFFORT abgelehnt."),
+                "{msg}"
+            );
+            assert!(!needs_no_reasoning("HTTP 400: reasoning summary invalid"));
         }
 
         /// Das Label nennt Leitungsformat und eigene API-Wurzel; der
