@@ -421,12 +421,7 @@ impl Args {
                     // `stream_json` gilt als Schreibweise von `stream-json`,
                     // die Meldung nennt nur die eine.
                     let norm = v.trim().to_lowercase().replace('_', "-");
-                    if !opt.werte.contains(&norm.as_str()) {
-                        return Err(format!(
-                            "--format: unbekanntes Format »{v}« — gültig: {}.",
-                            opt.werte.join(", ")
-                        ));
-                    }
+                    pruefe_wert(opt, &v, &norm, "unbekanntes Format")?;
                     a.set_format(&v)
                 }
                 OptId::DryRun => a.dry_run = true,
@@ -449,12 +444,7 @@ impl Args {
                 }
                 OptId::WireApi => {
                     let norm = v.trim().to_lowercase();
-                    if !opt.werte.contains(&norm.as_str()) {
-                        return Err(format!(
-                            "--wire-api: unbekannter Wert »{v}« — gültig: {}.",
-                            opt.werte.join(", ")
-                        ));
-                    }
+                    pruefe_wert(opt, &v, &norm, "unbekannter Wert")?;
                     a.wire_api = Some(norm);
                 }
                 OptId::Notify => a.notify = true,
@@ -769,6 +759,19 @@ pub(super) const OPTIONEN: &[Opt] = &[
     Opt { id: OptId::SystemFile, namen: &["--system-file"], wert: Pflicht, sicht: Hilfe, werte: &[] },
     Opt { id: OptId::Profile, namen: &["--profile"], wert: Pflicht, sicht: Hilfe, werte: &[] },
 ];
+
+/// Prüft den normalisierten Wert `norm` gegen `opt.werte`; die Meldung nennt
+/// den Wert, wie er eingegeben wurde (`roh`), und alle gültigen.
+fn pruefe_wert(opt: &Opt, roh: &str, norm: &str, was: &str) -> Result<(), String> {
+    if opt.werte.contains(&norm) {
+        return Ok(());
+    }
+    Err(format!(
+        "{}: {was} »{roh}« — gültig: {}.",
+        opt.namen[0],
+        opt.werte.join(", ")
+    ))
+}
 
 /// Die Zeile zu einem Optionsnamen (`None`: keine Option des Hauptparsers).
 fn finde(name: &str) -> Option<&'static Opt> {

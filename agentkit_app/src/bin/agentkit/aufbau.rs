@@ -64,9 +64,18 @@ pub(super) fn apply_reasoning_effort(args: &Args) {
 
 /// `--wire-api` schlägt `OPENAI_WIRE_API` aus Umgebung, `.env` und Config —
 /// und gilt so auch für Sub-Agenten, `/model` und gestartete Prozesse.
+///
+/// Ein ungültiger Wert aus der Umgebung beendet den Prozess (Exit 3), einmal
+/// hier statt beim Bauen des LLM: die automatische Anbieterwahl landete sonst
+/// beim nächsten Anbieter oder im Demo-Modus.
 pub(super) fn apply_wire_api(args: &Args) {
     if let Some(wire) = &args.wire_api {
         std::env::set_var("OPENAI_WIRE_API", wire);
+    }
+    #[cfg(feature = "openai")]
+    if let Err(e) = agentkit::WireApi::from_env() {
+        eprintln!("[ERROR] {e}");
+        std::process::exit(agentkit::ExitCode::ContextError.code());
     }
 }
 

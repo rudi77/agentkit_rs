@@ -22,12 +22,16 @@
 //! - **Tools ohne `strict`.** Strikte Schemas verlangten `required` für jedes
 //!   Feld und `additionalProperties: false` — die Werkzeug-Schemas erfüllen das
 //!   nicht, also ausdrücklich `strict: false`.
+//! - **Ablehnungen (`refusal`) sind Text**, im Stream wie ohne: der Nutzer
+//!   sieht die Begründung des Modells als Antwort.
 
 use std::collections::HashSet;
 
-use serde_json::{json, Value};
+use serde::Deserialize;
+use serde_json::{json, Map, Value};
 
-use super::{Chunk, ChunkStream, Delta, Message, ToolCallDelta, Usage};
+use super::openai::{error_in_stream, CONTENT_FILTER_ERROR};
+use super::{text_of, Chunk, ChunkStream, Message, Usage};
 
 /// Request-Body der Responses API aus Verlauf und Tools im Chat-Format.
 /// `effort` = `reasoning.effort` (auch `"none"`), `response_format` = das
@@ -66,19 +70,23 @@ pub(super) fn body(
 }
 
 /// Chat-Tool `{"type":"function","function":{…}}` → flaches Responses-Tool.
+/// Ohne Beschreibung fehlt das Feld ganz (statt `null`).
 fn convert_tool(t: &Value) -> Value {
     let f = &t["function"];
-    json!({
-        "type": "function",
-        "name": f["name"],
-        "description": f["description"],
-        "parameters": if f["parameters"].is_object() {
-            f["parameters"].clone()
-        } else {
-            json!({"type": "object", "properties": {}})
-        },
-        "strict": false,
-    })
+    let mut out = Map::new();
+    out.insert("type".into(), json!("function"));
+    out.insert("name".into(), f["name"].clone());
+    if !f["description"].is_null() {
+        out.insert("description".into(), f["description"].clone());
+    }
+    let parameters = if f["parameters"].is_object() {
+        f["parameters"].clone()
+    } else {
+        json!({"type": "object", "properties": {}})
+    };
+    out.insert("parameters".into(), parameters);
+    out.insert("strict".into(), json!(false));
+    Value::Object(out)
 }
 
 /// Chat-`response_format` → `text.format`: `json_schema` trägt Name, Schema
@@ -93,33 +101,61 @@ fn convert_format(fmt: &Value) -> Value {
     }
 }
 
-/// Der Text einer Chat-Nachricht — `content` als String oder Liste von Teilen.
-fn text_of(m: &Value) -> String {
-    match &m["content"] {
-        Value::String(s) => s.clone(),
-        Value::Array(parts) => parts
-            .iter()
-            .filter_map(|p| p["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => String::new(),
-    }
+/// Inhalt einer User-Nachricht: ein String bleibt ein String; Teile werden
+/// übersetzt (`text` → `input_text`, `image_url` → `input_image`). Unbekannte
+/// Teile gehen unverändert mit — dann nennt die API sie, statt dass sie still
+/// verschwinden.
+fn user_content(m: &Value) -> Value {
+    let Value::Array(parts) = &m["content"] else {
+        return json!(text_of(m));
+    };
+    let parts = parts
+        .iter()
+        .map(|p| match p["type"].as_str() {
+            Some("text") => json!({"type": "input_text", "text": p["text"]}),
+            Some("image_url") => {
+                let bild = &p["image_url"];
+                let mut out = json!({
+                    "type": "input_image",
+                    "image_url": bild["url"].as_str().or(bild.as_str()),
+                });
+                if let Some(detail) = bild["detail"].as_str() {
+                    out["detail"] = json!(detail);
+                }
+                out
+            }
+            _ => p.clone(),
+        })
+        .collect();
+    Value::Array(parts)
 }
 
 /// Verlauf (Chat-Format) → `(instructions, input)`.
 fn convert_messages(messages: &[Value]) -> (String, Vec<Value>) {
     let mut system: Vec<String> = Vec::new();
     let mut input: Vec<Value> = Vec::new();
+    // Nicht `input.is_empty()`: eine leere User-Nachricht am Anfang erzeugt
+    // trotzdem ein Item, und erst danach kommende System-Nachrichten gehören
+    // an ihre Stelle im Verlauf.
+    let mut seen_non_system = false;
     for m in messages {
-        match m["role"].as_str().unwrap_or("") {
-            "system" if input.is_empty() => {
+        let role = m["role"].as_str().unwrap_or("");
+        if role != "system" {
+            seen_non_system = true;
+        }
+        match role {
+            "system" => {
                 let t = text_of(m);
-                if !t.is_empty() {
+                if t.is_empty() {
+                    continue;
+                }
+                if seen_non_system {
+                    input.push(json!({"role": "developer", "content": t}));
+                } else {
                     system.push(t);
                 }
             }
-            "system" => input.push(json!({"role": "developer", "content": text_of(m)})),
-            "user" => input.push(json!({"role": "user", "content": text_of(m)})),
+            "user" => input.push(json!({"role": "user", "content": user_content(m)})),
             "assistant" => {
                 let t = text_of(m);
                 if !t.is_empty() {
@@ -146,10 +182,16 @@ fn convert_messages(messages: &[Value]) -> (String, Vec<Value>) {
 }
 
 /// Antwort ohne Streaming → [`Message`] (Text + Tool-Aufrufe im Chat-Format).
-/// Reasoning-Items fallen weg (siehe Moduldoku).
+/// Reasoning-Items fallen weg (siehe Moduldoku). Wie im Stream: Ablehnungen
+/// sind Text, der Inhaltsfilter ist ein Fehler. Eine an der Ausgabegrenze
+/// abgeschnittene Antwort (`max_output_tokens`) kommt als Text zurück —
+/// [`Message`] hat kein Feld dafür, und Chat Completions verfährt ebenso.
 pub(super) fn message(v: &Value) -> Result<Message, String> {
     if !v["error"].is_null() {
-        return Err(error_text(&v["error"]));
+        return Err(error_in_stream(&v["error"]));
+    }
+    if v["incomplete_details"]["reason"] == "content_filter" {
+        return Err(CONTENT_FILTER_ERROR.to_string());
     }
     let mut text = String::new();
     let mut tool_calls = Vec::new();
@@ -157,8 +199,10 @@ pub(super) fn message(v: &Value) -> Result<Message, String> {
         match item["type"].as_str() {
             Some("message") => {
                 for part in item["content"].as_array().into_iter().flatten() {
-                    if part["type"] == "output_text" {
-                        text.push_str(part["text"].as_str().unwrap_or(""));
+                    match part["type"].as_str() {
+                        Some("output_text") => text.push_str(part["text"].as_str().unwrap_or("")),
+                        Some("refusal") => text.push_str(part["refusal"].as_str().unwrap_or("")),
+                        _ => {}
                     }
                 }
             }
@@ -176,17 +220,6 @@ pub(super) fn message(v: &Value) -> Result<Message, String> {
     })
 }
 
-/// Ein Fehlerobjekt (`response.error` oder das `error`-Ereignis) → Meldung.
-/// Bewusst OHNE `HTTP <code>`-Präfix: wie beim Chat-Stream gilt ein Fehler
-/// mitten im Stream als Abriss, den der Loop wiederholt.
-fn error_text(e: &Value) -> String {
-    format!(
-        "Fehler im Stream ({}): {}",
-        e["code"].as_str().or(e["type"].as_str()).unwrap_or("?"),
-        e["message"].as_str().unwrap_or("")
-    )
-}
-
 /// Verbrauch aus `response.usage`. `None`, wenn er fehlt.
 fn parse_usage(u: &Value) -> Option<Usage> {
     Some(Usage {
@@ -198,85 +231,130 @@ fn parse_usage(u: &Value) -> Option<Usage> {
     })
 }
 
+/// Die Felder eines SSE-Ereignisses, die der Adapter liest. Bewusst kein
+/// `Value`: `response.created`/`.completed` und `output_item.done` tragen die
+/// ganze Antwort mit, die hier nur übersprungen statt aufgebaut wird.
+#[derive(Deserialize)]
+struct Event {
+    #[serde(rename = "type", default)]
+    kind: String,
+    #[serde(default)]
+    output_index: usize,
+    /// `Value`, nicht `String`: ein Ereignis mit anderem `delta`-Typ soll nicht
+    /// das ganze Ereignis unlesbar machen.
+    #[serde(default)]
+    delta: Value,
+    arguments: Option<String>,
+    item: Option<Item>,
+    response: Option<ResponseInfo>,
+    /// Beim `error`-Ereignis: flach (`code`, `message`) oder als `error`-Objekt.
+    code: Option<String>,
+    message: Option<String>,
+    #[serde(default)]
+    error: Value,
+}
+
+#[derive(Deserialize)]
+struct Item {
+    #[serde(rename = "type", default)]
+    kind: String,
+    call_id: Option<String>,
+    name: Option<String>,
+    arguments: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct ResponseInfo {
+    #[serde(default)]
+    usage: Value,
+    #[serde(default)]
+    error: Value,
+    #[serde(default)]
+    incomplete_details: Value,
+}
+
 /// Zustand eines laufenden Responses-Streams.
 #[derive(Default)]
 struct StreamState {
-    /// `output_index` der Tool-Aufrufe, deren Argumente schon als Deltas kamen —
-    /// für die anderen trägt erst `…arguments.done` den Text.
-    args_streamed: HashSet<usize>,
+    /// `output_index` der Tool-Aufrufe, deren Argumente schon gemeldet sind.
+    /// Sie kommen als Deltas, nur in `…arguments.done` oder nur im Item
+    /// (`output_item.added`/`.done`) — gemeldet wird je Aufruf genau einmal.
+    args_sent: HashSet<usize>,
     finished: bool,
 }
 
-/// Ein Tool-Aufruf-Fragment; `index` ist der `output_index` des Items, damit
-/// der Loop die Fragmente je Aufruf zusammensetzt (Reasoning-Items belegen
-/// Indizes dazwischen, das stört die Sortierung nicht).
-fn tool_chunk(index: usize, id: Option<&str>, name: Option<&str>, args: Option<&str>) -> Chunk {
-    Chunk {
-        delta: Delta {
-            content: None,
-            tool_calls: vec![ToolCallDelta {
-                index,
-                id: id.map(String::from),
-                name: name.map(String::from),
-                arguments: args.map(String::from),
-            }],
-        },
-        usage: None,
-        truncated: false,
-    }
-}
-
 impl StreamState {
-    /// Ein SSE-Ereignis verarbeiten. `Ok(Some)` = ein Chunk für den Loop.
-    fn handle(&mut self, ev: &Value) -> Result<Option<Chunk>, String> {
-        let index = ev["output_index"].as_u64().unwrap_or(0) as usize;
-        match ev["type"].as_str().unwrap_or("") {
-            "response.output_text.delta" => Ok(ev["delta"].as_str().map(Chunk::text)),
-            "response.output_item.added" => {
-                let item = &ev["item"];
-                Ok((item["type"] == "function_call").then(|| {
-                    tool_chunk(index, item["call_id"].as_str(), item["name"].as_str(), None)
-                }))
+    /// Ein SSE-Ereignis verarbeiten. `Ok(Some)` = ein Chunk für den Loop. Der
+    /// `index` der Tool-Fragmente ist der `output_index` des Items
+    /// (Reasoning-Items belegen Indizes dazwischen, das stört die Sortierung nicht).
+    fn handle(&mut self, ev: Event) -> Result<Option<Chunk>, String> {
+        let index = ev.output_index;
+        match ev.kind.as_str() {
+            "response.output_text.delta" | "response.refusal.delta" => {
+                Ok(ev.delta.as_str().map(Chunk::text))
+            }
+            "response.output_item.added" | "response.output_item.done" => {
+                let Some(item) = ev.item.filter(|i| i.kind == "function_call") else {
+                    return Ok(None);
+                };
+                let args = item.arguments.as_deref().filter(|a| !a.is_empty());
+                let args = args.filter(|_| self.args_sent.insert(index));
+                // `.done` wiederholt Kopf und Argumente; nur Neues melden.
+                if ev.kind == "response.output_item.done" && args.is_none() {
+                    return Ok(None);
+                }
+                Ok(Some(Chunk::tool_delta(
+                    index,
+                    item.call_id.as_deref(),
+                    item.name.as_deref(),
+                    args,
+                )))
             }
             "response.function_call_arguments.delta" => {
-                self.args_streamed.insert(index);
-                Ok(Some(tool_chunk(index, None, None, ev["delta"].as_str())))
+                self.args_sent.insert(index);
+                Ok(Some(Chunk::tool_delta(
+                    index,
+                    None,
+                    None,
+                    ev.delta.as_str(),
+                )))
             }
-            "response.function_call_arguments.done" if !self.args_streamed.contains(&index) => Ok(
-                Some(tool_chunk(index, None, None, ev["arguments"].as_str())),
-            ),
+            "response.function_call_arguments.done" if self.args_sent.insert(index) => Ok(Some(
+                Chunk::tool_delta(index, None, None, ev.arguments.as_deref()),
+            )),
             "response.completed" => {
                 self.finished = true;
+                let usage = ev.response.and_then(|r| parse_usage(&r.usage));
                 Ok(Some(Chunk {
-                    usage: parse_usage(&ev["response"]["usage"]),
+                    usage,
                     ..Chunk::default()
                 }))
             }
             "response.incomplete" => {
                 self.finished = true;
-                let r = &ev["response"];
-                if r["incomplete_details"]["reason"] == "content_filter" {
-                    // Marker `content_filter`: Vertrag mit `agent.rs`, wie beim Chat-Format.
-                    return Err(
-                        "Der Inhaltsfilter des Anbieters hat die Antwort abgeschnitten \
-                         (content_filter) — sie ist unvollständig. Auftrag umformulieren oder \
-                         anderes Modell wählen."
-                            .to_string(),
-                    );
+                let r = ev.response.ok_or("response.incomplete ohne response")?;
+                if r.incomplete_details["reason"] == "content_filter" {
+                    return Err(CONTENT_FILTER_ERROR.to_string());
                 }
                 Ok(Some(Chunk {
-                    usage: parse_usage(&r["usage"]),
+                    usage: parse_usage(&r.usage),
                     truncated: true,
                     ..Chunk::default()
                 }))
             }
             "response.failed" => {
                 self.finished = true;
-                Err(error_text(&ev["response"]["error"]))
+                let error = ev.response.map(|r| r.error).unwrap_or_default();
+                Err(error_in_stream(&error))
             }
             "error" => {
                 self.finished = true;
-                Err(error_text(ev))
+                let error = if ev.error.is_object() {
+                    ev.error
+                } else {
+                    json!({"code": ev.code, "message": ev.message})
+                };
+                Err(error_in_stream(&error))
             }
             _ => Ok(None),
         }
@@ -299,10 +377,10 @@ pub(super) fn sse_chunks(
                 let Some(payload) = line.strip_prefix("data:") else {
                     continue;
                 };
-                let Ok(ev) = serde_json::from_str::<Value>(payload.trim()) else {
+                let Ok(ev) = serde_json::from_str::<Event>(payload.trim()) else {
                     continue;
                 };
-                match state.handle(&ev) {
+                match state.handle(ev) {
                     Ok(Some(chunk)) => return Some(Ok(chunk)),
                     Ok(None) => continue,
                     Err(e) => return Some(Err(e)),
@@ -325,6 +403,7 @@ pub(super) fn sse_chunks(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::llm::ToolCallDelta;
 
     fn tool(name: &str) -> Value {
         json!({"type": "function", "function": {
@@ -555,5 +634,145 @@ mod tests {
         let out = chunks_aus(&[json!({"type": "response.incomplete", "response": {
             "incomplete_details": {"reason": "content_filter"}}})]);
         assert!(out[0].as_ref().unwrap_err().contains("content_filter"));
+    }
+
+    /// Ohne Beschreibung kein `description: null` im Tool.
+    #[test]
+    fn tool_ohne_beschreibung_hat_kein_feld() {
+        let t = json!({"type": "function", "function": {"name": "n"}});
+        let b = body("m", &[], Some(&[t]), None, None, false);
+        assert!(b["tools"][0].get("description").is_none());
+        assert_eq!(b["tools"][0]["parameters"]["type"], "object");
+    }
+
+    /// Bild-Teile werden zu `input_image`, Text-Teile zu `input_text`;
+    /// Unbekanntes geht unverändert mit statt still zu verschwinden.
+    #[test]
+    fn user_teile_werden_uebersetzt_nicht_verworfen() {
+        let m = json!({"role": "user", "content": [
+            {"type": "text", "text": "Was zeigt das?"},
+            {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA", "detail": "low"}},
+            {"type": "input_audio", "input_audio": {"data": "x"}},
+        ]});
+        let b = body("m", &[m], None, None, None, false);
+        assert_eq!(
+            b["input"][0]["content"],
+            json!([
+                {"type": "input_text", "text": "Was zeigt das?"},
+                {"type": "input_image", "image_url": "data:image/png;base64,AAAA", "detail": "low"},
+                {"type": "input_audio", "input_audio": {"data": "x"}},
+            ])
+        );
+    }
+
+    /// Führend heißt: vor der ersten Nicht-System-Nachricht — auch wenn
+    /// diese leer ist. Leere System-Nachrichten fallen weg.
+    #[test]
+    fn fuehrende_system_nachrichten_und_leere_developer() {
+        let b = body(
+            "m",
+            &[
+                json!({"role": "system", "content": "A"}),
+                json!({"role": "system", "content": ""}),
+                json!({"role": "user", "content": ""}),
+                json!({"role": "system", "content": "B"}),
+                json!({"role": "system", "content": ""}),
+            ],
+            None,
+            None,
+            None,
+            false,
+        );
+        assert_eq!(b["instructions"], "A");
+        assert_eq!(
+            b["input"],
+            json!([
+                {"role": "user", "content": ""},
+                {"role": "developer", "content": "B"},
+            ])
+        );
+    }
+
+    /// Ohne Stream wie im Stream: Ablehnung = Text, Inhaltsfilter = Fehler
+    /// mit dem Marker, an dem der Loop die Wiederholung unterlässt.
+    #[test]
+    fn complete_ablehnung_und_inhaltsfilter() {
+        let v = json!({"status": "completed", "output": [{"type": "message", "content": [
+            {"type": "refusal", "refusal": "Dabei helfe ich nicht."}]}]});
+        assert_eq!(
+            message(&v).unwrap().content.as_deref(),
+            Some("Dabei helfe ich nicht.")
+        );
+        let v = json!({"status": "incomplete", "incomplete_details": {"reason": "content_filter"},
+                       "output": []});
+        assert_eq!(message(&v).unwrap_err(), CONTENT_FILTER_ERROR);
+        // An der Ausgabegrenze: der Text kommt an (wie bei Chat Completions).
+        let v = json!({"status": "incomplete", "incomplete_details": {"reason": "max_output_tokens"},
+                       "output": [{"type": "message", "content": [
+                           {"type": "output_text", "text": "Anf"}]}]});
+        assert_eq!(message(&v).unwrap().content.as_deref(), Some("Anf"));
+    }
+
+    #[test]
+    fn stream_ablehnung_ist_text() {
+        let out = chunks_aus(&[
+            json!({"type": "response.refusal.delta", "output_index": 0, "delta": "Nein."}),
+            json!({"type": "response.completed", "response": {}}),
+        ]);
+        assert_eq!(
+            out[0].as_ref().unwrap().delta.content.as_deref(),
+            Some("Nein.")
+        );
+    }
+
+    /// Ein Tool-Aufruf, dessen Argumente nur im Item stehen (keine
+    /// Argument-Ereignisse), kommt vollständig an — und genau einmal.
+    #[test]
+    fn argumente_nur_im_item() {
+        let item = json!({"type": "function_call", "call_id": "c", "name": "n",
+                          "arguments": "{\"a\":1}"});
+        // Nur `.done` trägt den Aufruf.
+        let out = chunks_aus(&[
+            json!({"type": "response.output_item.done", "output_index": 3, "item": item}),
+            json!({"type": "response.completed", "response": {}}),
+        ]);
+        let tc = &out[0].as_ref().unwrap().delta.tool_calls[0];
+        assert_eq!(
+            (
+                tc.index,
+                tc.id.as_deref(),
+                tc.name.as_deref(),
+                tc.arguments.as_deref()
+            ),
+            (3, Some("c"), Some("n"), Some("{\"a\":1}"))
+        );
+        assert_eq!(out.len(), 2);
+
+        // Schon `added` trägt die Argumente: `.done` und das Argument-Ende
+        // melden sie nicht noch einmal.
+        let out = chunks_aus(&[
+            json!({"type": "response.output_item.added", "output_index": 0, "item": item}),
+            json!({"type": "response.function_call_arguments.done", "output_index": 0,
+                   "arguments": "{\"a\":1}"}),
+            json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
+            json!({"type": "response.completed", "response": {}}),
+        ]);
+        let args: String = out
+            .iter()
+            .flat_map(|c| c.as_ref().unwrap().delta.tool_calls.clone())
+            .filter_map(|t| t.arguments)
+            .collect();
+        assert_eq!(args, "{\"a\":1}");
+    }
+
+    /// Das `error`-Ereignis kommt flach oder mit `error`-Objekt.
+    #[test]
+    fn error_ereignis_mit_objekt() {
+        let out = chunks_aus(&[json!({"type": "error", "error": {
+            "type": "server_error", "code": "x", "message": "weg"}})]);
+        assert_eq!(
+            out[0].as_ref().unwrap_err(),
+            "Fehler im Stream (server_error): weg"
+        );
     }
 }
