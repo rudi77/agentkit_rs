@@ -82,6 +82,9 @@ OPTIONEN:
   zu ergänzen (ohne --agents wirkungslos)
   --session FILE        Verlauf laden/speichern — Resume über Prozessgrenzen
   --reasoning-effort STUFE  Denktiefe für OpenAI/Azure, z. B. low, medium, high (modellabhängig)
+  --wire-api FORMAT     chat | responses: Leitungsformat des Anbieters openai
+  (Default chat; responses = /v1/responses, z. B. für
+  Tools mit Denktiefe). Auch OPENAI_WIRE_API
   --model NAME          Modell wählen: ein Name aus "models" in config.json
   (Anbieter + Modell) oder ein roher Modellname
   --notify              Glocke/Desktop-Meldung bei langen Läufen

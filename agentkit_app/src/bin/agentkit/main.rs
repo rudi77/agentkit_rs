@@ -874,7 +874,13 @@ mod tests {
     #[test]
     fn abweichungs_inventar_optionen() {
         // Fehlt in allen vier Completions.
-        const COMPLETIONS_LUECKE: &[&str] = &["--add-dir", "--allow-read", "--usage-file", "--ws"];
+        const COMPLETIONS_LUECKE: &[&str] = &[
+            "--add-dir",
+            "--allow-read",
+            "--usage-file",
+            "--wire-api",
+            "--ws",
+        ];
         let versteckt: Vec<&str> = OPTIONEN
             .iter()
             .filter(|o| matches!(o.sicht, Sicht::Versteckt))
