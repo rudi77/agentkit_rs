@@ -2,15 +2,16 @@
 //! des Wissensgraphen. Den Agenten bauen die Einstiege weiterhin selbst.
 
 use super::args::Args;
-use super::aufbau::{apply_reasoning_effort, use_configured_model};
+use super::aufbau::{apply_reasoning_effort, apply_wire_api, use_configured_model};
 
 /// Kommandozeile (samt Profil eines eigenen Befehls) → fertige [`Args`], mit
-/// Reasoning-Effort in der Umgebung und aufgelöstem Modell-Eintrag aus der
-/// Config. Was danach kommt (`-q`, Graph-Wahl, Hooks), unterscheidet sich je
-/// Einstieg und bleibt beim Aufrufer.
+/// Reasoning-Effort und Leitungsformat in der Umgebung und aufgelöstem
+/// Modell-Eintrag aus der Config. Was danach kommt (`-q`, Graph-Wahl, Hooks),
+/// unterscheidet sich je Einstieg und bleibt beim Aufrufer.
 pub(super) fn args_aus_argv(argv: &[String], command: Option<&serde_json::Value>) -> Args {
     let mut args = Args::parse_with(argv, command);
     apply_reasoning_effort(&args);
+    apply_wire_api(&args);
     use_configured_model(&mut args, &agentkit::configured_models());
     args
 }

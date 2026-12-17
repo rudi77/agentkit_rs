@@ -90,6 +90,9 @@ pub(super) fn cli_help_text() -> String {
                                  zu ergänzen (ohne --agents wirkungslos)\n  \
            --session FILE        Verlauf laden/speichern — Resume über Prozessgrenzen\n  \
            --reasoning-effort STUFE  Denktiefe für OpenAI/Azure, z. B. low, medium, high (modellabhängig)\n  \
+           --wire-api FORMAT     chat | responses: Leitungsformat des Anbieters openai\n  \
+                                 (Default chat; responses = /v1/responses, z. B. für\n  \
+                                 Tools mit Denktiefe). Auch OPENAI_WIRE_API\n  \
            --model NAME          Modell wählen: ein Name aus \"models\" in config.json\n  \
                                  (Anbieter + Modell) oder ein roher Modellname\n  \
            --notify              Glocke/Desktop-Meldung bei langen Läufen\n  \
