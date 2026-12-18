@@ -470,19 +470,19 @@ impl SwarmHandle {
         // Wann kam zuletzt IRGENDEIN Schwarm-Event? Grundlage der Leerlauf-Erkennung.
         let mut letzte_regung = Instant::now();
         let reason = loop {
-            // Abbruch und Laufzeit bei JEDEM Durchlauf prüfen, nicht nur im
-            // Timeout-Zweig: `recv_timeout` läuft nur ab, wenn 100 ms lang KEIN
-            // Event kommt. Unter anhaltendem Verkehr (z. B. einer Welle von
-            // Proposals, die budgetfrei zugestellt werden) gibt es diese Pause
-            // nie — die Schranken griffen dann nicht und der Schwarm liefe
-            // unbegrenzt weiter, trotz gesetztem Stop-Knopf und `max_runtime`.
-            // Abbruch vor Laufzeit: ein extern gestoppter Schwarm soll `Stopped`
-            // melden, nicht zufällig ein Limit.
+            // User cancellation takes precedence over the runtime limit.
+            // Neither can wait for a quiet event queue.
             if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
                 break Some(CompletionReason::Stopped);
             }
             if self.deadline.is_some_and(|d| Instant::now() >= d) {
                 break Some(CompletionReason::MaxRuntimeReached);
+            }
+            // Other actors can keep the queue busy indefinitely. Check
+            // before receiving so shutdown can still count queued turns.
+            if let Some(agent) = find_failed_actor(&self.handles) {
+                failed = Some(agent);
+                break None;
             }
             match self.events_rx.recv_timeout(Duration::from_millis(100)) {
                 Ok(SwarmEvent::SwarmCompleted { reason }) => break Some(reason),
@@ -517,10 +517,6 @@ impl SwarmHandle {
                     // diese Bedingung fälschlich "untätig".
                     if offen <= 0 && letzte_regung.elapsed() >= self.max_idle {
                         break Some(CompletionReason::Idle);
-                    }
-                    if let Some(agent) = find_failed_actor(&self.handles) {
-                        failed = Some(agent);
-                        break None;
                     }
                 }
                 // Unerreichbar (wir halten den Bus) — defensiv beenden.
@@ -640,5 +636,47 @@ impl SwarmHandle {
             proposals: std::mem::take(&mut *self.proposals.lock().unwrap()),
             required_approvals: self.required_approvals,
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use agentkit::llm::Chunk;
+    use agentkit::testing::FakeLlm;
+    use agentkit::ToolRegistry;
+    use serde_json::json;
+
+    #[test]
+    fn actor_panic_is_detected_before_a_queued_completion() {
+        let mut tools = ToolRegistry::new();
+        tools.add("fail", "", json!({}), |_| panic!("actor crashed"));
+        let llm = FakeLlm::new(vec![vec![Chunk::tool(0, "a", "fail", "{}")]]);
+        let agent = Agent::builder(Arc::new(llm)).tools(tools).build();
+        let handle = SwarmBuilder::new("busy")
+            .agent("worker", agent)
+            .build()
+            .unwrap()
+            .start()
+            .unwrap();
+        handle.send_initial("worker", "run").unwrap();
+
+        // Wait for the actual crash, then queue a terminal event. The monitor
+        // cannot reach a receive timeout before consuming that event.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while !handle.handles[0].1.is_finished() {
+            assert!(Instant::now() < deadline, "worker did not exit");
+            std::thread::yield_now();
+        }
+        handle.swarm_bus.publish(SwarmEvent::SwarmCompleted {
+            reason: CompletionReason::Idle,
+        });
+        assert_eq!(
+            handle.join().reason,
+            CompletionReason::ActorFailure {
+                agent: "worker".into(),
+                error: "actor crashed".into(),
+            }
+        );
     }
 }
