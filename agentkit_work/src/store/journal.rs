@@ -28,20 +28,35 @@ pub const SCHEMA_VERSION: &str = "1";
 /// Dateiname des Journals innerhalb des Projektverzeichnisses.
 pub const JOURNAL_FILE: &str = "work.jsonl";
 
-#[derive(Debug, Serialize, Deserialize)]
-struct EventLine {
-    schema_version: String,
+/// Write side of one line. Borrows its payload: a snapshot line used to clone
+/// the whole `WorkState` just to serialize it. The field order is the journal's
+/// line format.
+#[derive(Serialize)]
+struct EventLine<'a> {
+    schema_version: &'static str,
     seq: u64,
     at: u64,
-    event: WorkEvent,
+    event: &'a WorkEvent,
 }
 
-#[derive(Debug, Serialize, Deserialize)]
-struct SnapshotLine {
-    schema_version: String,
+#[derive(Serialize)]
+struct SnapshotLine<'a> {
+    schema_version: &'static str,
     seq: u64,
     at: u64,
-    snapshot: WorkState,
+    snapshot: &'a WorkState,
+}
+
+/// Read side: a line carries an `event` or a `snapshot` next to the shared
+/// header. Parsed in one pass, without building a `serde_json::Value` first.
+#[derive(Deserialize)]
+struct ParsedLine {
+    schema_version: String,
+    seq: u64,
+    #[serde(rename = "at")]
+    _at: u64,
+    event: Option<WorkEvent>,
+    snapshot: Option<WorkState>,
 }
 
 /// Eine geparste Zeile — entweder ein Ereignis oder ein Snapshot.
@@ -236,10 +251,10 @@ impl Journal {
     /// hinterlässt keinen Zustand im Speicher (siehe `store/mod.rs::submit`).
     pub fn append(&mut self, seq: u64, at: u64, event: &WorkEvent) -> Result<(), WorkError> {
         let line = EventLine {
-            schema_version: SCHEMA_VERSION.to_string(),
+            schema_version: SCHEMA_VERSION,
             seq,
             at,
-            event: event.clone(),
+            event,
         };
         let json = serde_json::to_string(&line)
             .map_err(|e| WorkError::Journal(format!("nicht serialisierbar: {e}")))?;
@@ -261,10 +276,10 @@ impl Journal {
         state: &WorkState,
     ) -> Result<(), WorkError> {
         let line = SnapshotLine {
-            schema_version: SCHEMA_VERSION.to_string(),
+            schema_version: SCHEMA_VERSION,
             seq,
             at,
-            snapshot: state.clone(),
+            snapshot: state,
         };
         let json = serde_json::to_string(&line)
             .map_err(|e| WorkError::Journal(format!("nicht serialisierbar: {e}")))?;
@@ -319,10 +334,10 @@ impl Journal {
             let mut file =
                 File::create(&tmp).map_err(|e| WorkError::Io(format!("{}: {e}", tmp.display())))?;
             let line = SnapshotLine {
-                schema_version: SCHEMA_VERSION.to_string(),
+                schema_version: SCHEMA_VERSION,
                 seq,
                 at,
-                snapshot: state.clone(),
+                snapshot: state,
             };
             let json = serde_json::to_string(&line)
                 .map_err(|e| WorkError::Journal(format!("nicht serialisierbar: {e}")))?;
@@ -367,34 +382,55 @@ enum LineError {
     Broken(String),
 }
 
-/// Ein Zeilen-Objekt hat entweder ein `event`- oder ein `snapshot`-Feld — beide
-/// tragen `schema_version`/`seq`/`at` gemeinsam, deshalb wird erst generisch in
-/// `serde_json::Value` geparst und dann anhand des vorhandenen Feldes entschieden.
+/// Parses one line in a single typed pass. Only a failed parse looks at the
+/// header again, so that an unknown `schema_version` is reported as such even
+/// when the rest of the line does not fit this version's types.
 fn parse_line(raw: &str) -> Result<Line, LineError> {
-    let value: serde_json::Value = serde_json::from_str(raw)
-        .map_err(|e| LineError::Truncated(format!("kein gültiges JSON: {e}")))?;
-    let schema_version = value
-        .get("schema_version")
-        .and_then(|v| v.as_str())
-        .ok_or_else(|| LineError::Broken("Feld 'schema_version' fehlt".to_string()))?;
-    if schema_version != SCHEMA_VERSION {
-        return Err(LineError::Broken(format!(
-            "schema_version '{schema_version}' unbekannt (erwartet '{SCHEMA_VERSION}')"
-        )));
+    let parsed = match serde_json::from_str::<ParsedLine>(raw) {
+        Ok(parsed) => parsed,
+        Err(e) if e.is_data() => return Err(data_error(raw, &e)),
+        Err(e) => return Err(LineError::Truncated(format!("not valid JSON: {e}"))),
+    };
+    if parsed.schema_version != SCHEMA_VERSION {
+        return Err(unknown_version(&parsed.schema_version));
     }
-    if value.get("snapshot").is_some() {
-        let line: SnapshotLine =
-            serde_json::from_value(value).map_err(|e| LineError::Broken(e.to_string()))?;
-        Ok(Line::Snapshot(line.seq, line.snapshot))
-    } else if value.get("event").is_some() {
-        let line: EventLine =
-            serde_json::from_value(value).map_err(|e| LineError::Broken(e.to_string()))?;
-        Ok(Line::Event(line.seq, line.event))
-    } else {
-        Err(LineError::Broken(
-            "weder 'event' noch 'snapshot' vorhanden".to_string(),
-        ))
+    match parsed {
+        ParsedLine {
+            seq,
+            snapshot: Some(snapshot),
+            ..
+        } => Ok(Line::Snapshot(seq, snapshot)),
+        ParsedLine {
+            seq,
+            event: Some(event),
+            ..
+        } => Ok(Line::Event(seq, event)),
+        _ => Err(LineError::Broken(
+            "neither 'event' nor 'snapshot' present".to_string(),
+        )),
     }
+}
+
+/// Valid JSON that does not fit [`ParsedLine`]: name the schema version first,
+/// because a newer writer may well have changed the shape of its lines.
+fn data_error(raw: &str, parse_error: &serde_json::Error) -> LineError {
+    #[derive(Deserialize)]
+    struct Header {
+        schema_version: String,
+    }
+    match serde_json::from_str::<Header>(raw) {
+        Ok(header) if header.schema_version != SCHEMA_VERSION => {
+            unknown_version(&header.schema_version)
+        }
+        Ok(_) => LineError::Broken(parse_error.to_string()),
+        Err(_) => LineError::Broken("field 'schema_version' missing".to_string()),
+    }
+}
+
+fn unknown_version(found: &str) -> LineError {
+    LineError::Broken(format!(
+        "schema_version '{found}' unknown (expected '{SCHEMA_VERSION}')"
+    ))
 }
 
 #[cfg(test)]
@@ -464,5 +500,73 @@ mod tests {
         let data = format!("{broken}\n{valid}\n");
         let result = read_replay(Path::new(JOURNAL_FILE), data.as_bytes());
         assert!(matches!(result, Err(WorkError::Journal(_))));
+    }
+    fn error_of(raw: &str) -> LineError {
+        match parse_line(raw) {
+            Ok(_) => panic!("line must not parse: {raw}"),
+            Err(e) => e,
+        }
+    }
+
+    #[test]
+    fn written_lines_parse_back_to_what_was_written() {
+        let event = WorkEvent::CheckpointCreated { seq: 7, at_ms: 3 };
+        let mut state = WorkState::default();
+        state.seq = 7;
+        let event_json = serde_json::to_string(&EventLine {
+            schema_version: SCHEMA_VERSION,
+            seq: 7,
+            at: 3,
+            event: &event,
+        })
+        .unwrap();
+        let snapshot_json = serde_json::to_string(&SnapshotLine {
+            schema_version: SCHEMA_VERSION,
+            seq: 8,
+            at: 4,
+            snapshot: &state,
+        })
+        .unwrap();
+
+        // The journal's documented line shape: header fields first.
+        assert!(event_json.starts_with(r#"{"schema_version":"1","seq":7,"at":3,"event":"#));
+        assert!(snapshot_json.starts_with(r#"{"schema_version":"1","seq":8,"at":4,"snapshot":"#));
+        assert!(matches!(
+            parse_line(&event_json),
+            Ok(Line::Event(
+                7,
+                WorkEvent::CheckpointCreated { seq: 7, at_ms: 3 }
+            ))
+        ));
+        let Ok(Line::Snapshot(8, parsed)) = parse_line(&snapshot_json) else {
+            panic!("snapshot line must parse back");
+        };
+        assert_eq!(parsed, state);
+    }
+
+    #[test]
+    fn an_unknown_schema_version_is_named_even_if_the_body_does_not_fit() {
+        let raw = r#"{"schema_version":"2","seq":1,"at":0,"event":{"kind":"from_the_future"}}"#;
+        let LineError::Broken(msg) = error_of(raw) else {
+            panic!("expected a broken line, not a truncated one");
+        };
+        assert!(msg.contains("schema_version '2'"), "{msg}");
+    }
+
+    #[test]
+    fn invalid_json_is_truncated_but_a_missing_header_is_broken() {
+        assert!(matches!(
+            error_of("{\"schema_version\":\"1\",\"se"),
+            LineError::Truncated(_)
+        ));
+        assert!(matches!(error_of("not json"), LineError::Truncated(_)));
+        assert!(matches!(
+            error_of(r#"{"seq":1,"at":0,"event":{}}"#),
+            LineError::Broken(_)
+        ));
+        assert!(matches!(
+            error_of(r#"{"schema_version":"1","seq":1,"at":0}"#),
+            LineError::Broken(_)
+        ));
     }
 }
