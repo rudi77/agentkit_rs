@@ -86,18 +86,18 @@ pub fn token_laden_oder_anlegen() -> Result<String, String> {
     Ok(token)
 }
 
-/// 256 Bit aus der Zufallsquelle des Betriebssystems: `RandomState` wird von
-/// der Standardbibliothek damit geimpft (wie `agentkit_graph::trust`).
+/// Encode 32 random bytes from the OS in the existing token format.
+/// RandomState reuses a thread-local seed across successive calls.
 fn neues_token() -> String {
-    use std::hash::{BuildHasher, Hasher};
-    (0..4)
-        .map(|_| {
-            let wert = std::collections::hash_map::RandomState::new()
-                .build_hasher()
-                .finish();
-            format!("{wert:016x}")
-        })
-        .collect()
+    use std::fmt::Write as _;
+
+    let mut bytes = [0u8; 32];
+    getrandom::getrandom(&mut bytes).expect("OS randomness unavailable for the ACP token");
+    let mut token = String::with_capacity(bytes.len() * 2);
+    for byte in bytes {
+        write!(token, "{byte:02x}").unwrap();
+    }
+    token
 }
 
 /// Vergleich ohne frühen Ausstieg: die Dauer verrät nicht, wie viele Zeichen
@@ -362,6 +362,16 @@ mod tests {
         let dir = vorspann_pruefen(&mut server, "geheim").unwrap();
         assert_eq!(dir.as_deref(), Some("projekt"));
         assert_eq!(server.gesendet()["ok"], true);
+    }
+
+    #[test]
+    fn generated_token_round_trips_through_the_handshake() {
+        let token = neues_token();
+        assert!(token.bytes().all(|b| b.is_ascii_hexdigit()));
+        let mut client = Leitung::mit("{\"ok\":true}\n");
+        vorspann_senden(&mut client, &token, None).unwrap();
+        let mut server = Leitung(Cursor::new(client.1), Vec::new());
+        assert_eq!(vorspann_pruefen(&mut server, &token).unwrap(), None);
     }
 
     /// Ein falsches Token wird abgewiesen, und die Brücke reicht den Grund
