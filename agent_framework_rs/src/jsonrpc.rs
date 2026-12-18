@@ -66,7 +66,8 @@ struct Pending {
 /// Die eine Seite einer JSON-RPC-Leitung: schreibt (unter einem Lock, weil
 /// mehrere Threads senden dürfen) und stellt eigene Anfragen.
 pub(crate) struct Peer {
-    out: Mutex<Box<dyn Write + Send>>,
+    /// `None` once [`Peer::close`] dropped the writer.
+    out: Mutex<Option<Box<dyn Write + Send>>>,
     next_id: AtomicU64,
     /// Geteilt mit dem Lese-Thread — nur das, nicht der ganze `Peer`: hielte
     /// der Lese-Thread den Schreiber am Leben, sähe ein Kindprozess nach dem
@@ -77,14 +78,24 @@ pub(crate) struct Peer {
 impl Peer {
     pub(crate) fn new(out: impl Write + Send + 'static) -> Self {
         Peer {
-            out: Mutex::new(Box::new(out)),
+            out: Mutex::new(Some(Box::new(out))),
             next_id: AtomicU64::new(1),
             pending: Arc::default(),
         }
     }
 
     pub(crate) fn send(&self, msg: &Value) -> io::Result<()> {
-        write_line(&mut *self.out.lock().unwrap(), msg)
+        match self.out.lock().unwrap().as_mut() {
+            Some(out) => write_line(out, msg),
+            None => Err(io::ErrorKind::BrokenPipe.into()),
+        }
+    }
+
+    /// Drops the writer. For a child process that closes its stdin, the
+    /// signal to shut down; later sends fail, so requests end with
+    /// [`RpcError::Closed`].
+    pub(crate) fn close(&self) {
+        *self.out.lock().unwrap() = None;
     }
 
     /// Die `id`, die die nächste eigene Anfrage bekommt.
@@ -332,5 +343,39 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Writer that raises a flag when it is dropped, i.e. when the pipe it
+    /// stands for would be closed.
+    struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+    impl Write for DropFlag {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// `close` releases the writer, and later requests fail at once instead of
+    /// waiting for their deadline.
+    #[test]
+    fn close_drops_the_writer_and_fails_later_requests() {
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let peer = Peer::new(DropFlag(dropped.clone()));
+        peer.close();
+        assert!(dropped.load(Ordering::SeqCst));
+        let start = Instant::now();
+        assert_eq!(
+            peer.request("a", json!({}), Some(Duration::from_secs(30))),
+            Err(RpcError::Closed)
+        );
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(peer.send(&notification("x", json!({}))).is_err());
     }
 }
