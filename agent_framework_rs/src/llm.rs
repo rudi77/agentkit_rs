@@ -304,6 +304,125 @@ fn text_of(m: &Value) -> String {
     }
 }
 
+/// Was ein Anbieter-Handler aus einem SSE-Ereignis macht.
+#[cfg(feature = "openai")]
+enum SseStep {
+    /// Nichts für den Loop (Keep-Alive-artige oder unbekannte Ereignisse).
+    Skip,
+    /// Ein Chunk, der Stream läuft weiter.
+    Chunk(Chunk),
+    /// Der Stream ist zu Ende: erst der Chunk, dann der Fehler, beide
+    /// optional. Ein Endfehler nach dem Verbrauchs-Chunk, damit
+    /// `--usage-file` auch einen am Ende abgelehnten Aufruf zählt.
+    End {
+        chunk: Option<Chunk>,
+        error: Option<String>,
+    },
+}
+
+/// Die eine SSE-Schleife aller HTTP-Adapter: Zeilen lesen, `data:`-Payloads
+/// als `E` parsen, an `handle` geben, das Ende erkennen.
+///
+/// - `event:`-, Kommentar- (`:`) und Leerzeilen werden übersprungen, ebenso
+///   ein leerer `data:`-Payload (Keep-Alive); der Ereignistyp steht bei allen
+///   Anbietern auch im JSON.
+/// - `end_marker`: ein Payload, der den Stream ohne JSON beendet (Chat:
+///   `[DONE]`). `end_name` nennt das erwartete Schluss-Ereignis in der
+///   Meldung, wenn der Stream ohne es endet — dann war er abgeschnitten, und
+///   das muss als Fehler heraus, nicht als Dateiende.
+/// - Ein `data:`-Payload, der kein JSON oder nicht von der erwarteten Form
+///   ist, ist ein Stream-Fehler. Überspringen hieße, einen Teil der Antwort
+///   still zu verlieren. Die Meldung nennt nur den Ereignistyp, nie den Inhalt.
+/// - Lesefehler beenden den Stream.
+#[cfg(feature = "openai")]
+fn sse_event_stream<E, H>(
+    mut lines: impl Iterator<Item = std::io::Result<String>> + Send + 'static,
+    end_marker: Option<&'static str>,
+    end_name: &'static str,
+    mut handle: H,
+) -> ChunkStream
+where
+    E: serde::de::DeserializeOwned,
+    H: FnMut(E) -> SseStep + Send + 'static,
+{
+    let mut finished = false;
+    let mut pending_error: Option<String> = None;
+    Box::new(std::iter::from_fn(move || loop {
+        if let Some(e) = pending_error.take() {
+            return Some(Err(e));
+        }
+        if finished {
+            return None;
+        }
+        let step = match lines.next() {
+            Some(Ok(line)) => {
+                let Some(payload) = line.strip_prefix("data:").map(str::trim) else {
+                    continue;
+                };
+                if payload.is_empty() {
+                    continue;
+                }
+                if end_marker == Some(payload) {
+                    SseStep::End {
+                        chunk: None,
+                        error: None,
+                    }
+                } else {
+                    match serde_json::from_str::<E>(payload) {
+                        Ok(ev) => handle(ev),
+                        Err(_) => SseStep::End {
+                            chunk: None,
+                            error: Some(unreadable_event(payload)),
+                        },
+                    }
+                }
+            }
+            Some(Err(e)) => SseStep::End {
+                chunk: None,
+                error: Some(format!("Stream-Lesefehler: {e}")),
+            },
+            None => SseStep::End {
+                chunk: None,
+                error: Some(format!("Stream endete ohne '{end_name}' — abgeschnitten")),
+            },
+        };
+        match step {
+            SseStep::Skip => continue,
+            SseStep::Chunk(chunk) => return Some(Ok(chunk)),
+            SseStep::End { chunk, error } => {
+                finished = true;
+                match chunk {
+                    Some(chunk) => {
+                        pending_error = error;
+                        return Some(Ok(chunk));
+                    }
+                    None => return error.map(Err),
+                }
+            }
+        }
+    }))
+}
+
+/// Meldung für einen unlesbaren `data:`-Payload. Nennt höchstens den
+/// Ereignistyp aus dem JSON, und den nur als kurzes Token — nie Inhalt, der
+/// kann Nutzerdaten tragen.
+#[cfg(feature = "openai")]
+fn unreadable_event(payload: &str) -> String {
+    let Ok(v) = serde_json::from_str::<Value>(payload) else {
+        return "Stream-Ereignis ist kein gültiges JSON — Stream abgebrochen".to_string();
+    };
+    let kind = v["type"]
+        .as_str()
+        .filter(|t| {
+            !t.is_empty()
+                && t.len() <= 64
+                && t.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+        })
+        .unwrap_or("?");
+    format!("Stream-Ereignis ({kind}) hat eine unerwartete Form — Stream abgebrochen")
+}
+
 #[cfg(feature = "openai")]
 mod anthropic;
 #[cfg(feature = "openai")]
@@ -714,43 +833,22 @@ mod openai {
     ///
     /// Zeilen der Form `data: {json}` (das Leerzeichen ist laut SSE optional,
     /// manche kompatiblen Server lassen es weg); `data: [DONE]` beendet den
-    /// Strom. Endet er OHNE `[DONE]` (Lesefehler oder stilles EOF), war er
-    /// abgeschnitten — das muss als Fehler heraus, nicht als Dateiende.
+    /// Strom. Lesen, Ende und Fehler regelt [`sse_event_stream`].
     fn sse_chunks(
-        mut lines: impl Iterator<Item = std::io::Result<String>> + Send + 'static,
+        lines: impl Iterator<Item = std::io::Result<String>> + Send + 'static,
     ) -> ChunkStream {
-        let mut finished = false;
-        Box::new(std::iter::from_fn(move || loop {
-            if finished {
-                return None;
-            }
-            match lines.next() {
-                Some(Ok(line)) => {
-                    let Some(payload) = line.strip_prefix("data:").map(str::trim) else {
-                        continue;
-                    };
-                    if payload == "[DONE]" {
-                        finished = true;
-                        return None;
-                    }
-                    let Ok(v) = serde_json::from_str::<Value>(payload) else {
-                        continue;
-                    };
-                    if let Some(e) = stream_error(&v) {
-                        finished = true;
-                        return Some(Err(e));
-                    }
-                    return Some(Ok(delta_chunk(&v)));
-                }
-                Some(Err(e)) => return Some(Err(format!("Stream-Lesefehler: {e}"))),
-                None => {
-                    finished = true;
-                    return Some(Err(
-                        "Stream endete ohne '[DONE]' — abgeschnitten".to_string()
-                    ));
-                }
-            }
-        }))
+        sse_event_stream(
+            lines,
+            Some("[DONE]"),
+            "[DONE]",
+            |v: Value| match stream_error(&v) {
+                Some(e) => SseStep::End {
+                    chunk: None,
+                    error: Some(e),
+                },
+                None => SseStep::Chunk(delta_chunk(&v)),
+            },
+        )
     }
 
     fn delta_chunk(v: &Value) -> Chunk {
@@ -1333,6 +1431,57 @@ mod openai {
             let d =
                 parse_delta(r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#).unwrap();
             assert!(!d.truncated);
+        }
+
+        /// Kommentar-, `event:`-, Leerzeilen und leere `data:`-Payloads bleiben
+        /// Keep-Alives; ein `data:`-Payload ohne gültiges JSON bricht den Stream
+        /// ab, auch wenn danach ein sauberes `[DONE]` kommt. Die Meldung nennt
+        /// den Inhalt nicht.
+        #[test]
+        fn chat_stream_malformed_payload_is_error() {
+            let out = chunks_aus(&[
+                ": keep-alive",
+                "event: chunk",
+                "data: ",
+                r#"data: {"choices":[{"delta":{"content":"A"}}]}"#,
+                "",
+                "data: {kaputt-geheim",
+                "",
+                "data: [DONE]",
+            ]);
+            assert_eq!(out.len(), 2);
+            assert_eq!(out[0].as_ref().unwrap().delta.content.as_deref(), Some("A"));
+            let err = out[1].as_ref().unwrap_err();
+            assert!(err.contains("kein gültiges JSON"), "{err}");
+            assert!(!err.contains("geheim"), "{err}");
+            // JSON in falscher Form: der Typ erscheint nur als kurzes Token.
+            let err = unreadable_event(r#"{"type": "geheimer Text mit Leerzeichen"}"#);
+            assert!(err.contains("(?)") && !err.contains("geheim"), "{err}");
+        }
+
+        /// Ein Lesefehler beendet den Stream: genau ein Fehler, danach nichts.
+        #[test]
+        fn read_error_ends_stream() {
+            let lines: Vec<std::io::Result<String>> = vec![
+                Err(std::io::Error::other("weg")),
+                Ok(r#"data: {"choices":[{"delta":{"content":"spaet"}}]}"#.to_string()),
+                Ok("data: [DONE]".to_string()),
+            ];
+            let mut stream = sse_chunks(lines.into_iter());
+            assert!(stream
+                .next()
+                .unwrap()
+                .unwrap_err()
+                .contains("Stream-Lesefehler"));
+            assert!(stream.next().is_none());
+        }
+
+        /// Ohne `[DONE]` war der Stream abgeschnitten — ein Fehler, kein Ende.
+        #[test]
+        fn end_without_marker_is_truncation_error() {
+            let out = chunks_aus(&[r#"data: {"choices":[{"delta":{"content":"A"}}]}"#]);
+            assert_eq!(out.len(), 2);
+            assert!(out[1].as_ref().unwrap_err().contains("ohne '[DONE]'"));
         }
     }
 }

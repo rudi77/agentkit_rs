@@ -35,7 +35,10 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 
 use super::openai::{describe_error, http_agent};
-use super::{text_of, Chunk, ChunkStream, Delta, Llm, Message, ToolCallDelta, Usage};
+use super::{
+    sse_event_stream, text_of, Chunk, ChunkStream, Delta, Llm, Message, SseStep, ToolCallDelta,
+    Usage,
+};
 
 /// Modell, wenn `ANTHROPIC_MODEL` nicht gesetzt ist.
 pub const ANTHROPIC_DEFAULT_MODEL: &str = "claude-opus-5";
@@ -181,47 +184,29 @@ impl Llm for AnthropicLlm {
     fn stream(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<ChunkStream, String> {
         let body = self.body(messages, tools, true);
         let resp = self.request().send_json(body).map_err(describe_error)?;
-        let mut lines = BufReader::new(resp.into_reader()).lines();
+        let lines = BufReader::new(resp.into_reader()).lines();
         let mut state = StreamState {
             replay: self.replay.clone(),
             ..StreamState::default()
         };
-        let iter = std::iter::from_fn(move || loop {
-            if state.finished {
-                return None;
-            }
-            match lines.next() {
-                Some(Ok(line)) => {
-                    // SSE: `event: …` und `data: {json}`; der Typ steht auch
-                    // im JSON, die `event:`-Zeile ist daher entbehrlich.
-                    let Some(payload) = line.strip_prefix("data:") else {
-                        continue;
-                    };
-                    let Ok(ev) = serde_json::from_str::<Value>(payload.trim()) else {
-                        continue;
-                    };
-                    match state.handle(&ev) {
-                        Ok(Some(chunk)) => return Some(Ok(chunk)),
-                        Ok(None) => continue,
-                        Err(e) => {
-                            state.finished = true;
-                            return Some(Err(e));
-                        }
-                    }
+        Ok(sse_event_stream(
+            lines,
+            None,
+            "message_stop",
+            move |ev: Value| {
+                // Das Ende steht am Ereignistyp: `message_stop` oder ein Fehler.
+                let stop = ev["type"] == "message_stop";
+                match state.handle(&ev) {
+                    Err(e) => SseStep::End {
+                        chunk: None,
+                        error: Some(e),
+                    },
+                    Ok(chunk) if stop => SseStep::End { chunk, error: None },
+                    Ok(Some(chunk)) => SseStep::Chunk(chunk),
+                    Ok(None) => SseStep::Skip,
                 }
-                Some(Err(e)) => {
-                    state.finished = true;
-                    return Some(Err(format!("Stream-Lesefehler: {e}")));
-                }
-                None => {
-                    state.finished = true;
-                    return Some(Err(
-                        "Stream endete ohne 'message_stop' — abgeschnitten".to_string()
-                    ));
-                }
-            }
-        });
-        Ok(Box::new(iter))
+            },
+        ))
     }
 }
 
@@ -434,7 +419,6 @@ struct StreamState {
     usage: Usage,
     stop_reason: Option<String>,
     stop_details: Value,
-    finished: bool,
     replay: Arc<Mutex<HashMap<String, Value>>>,
 }
 
@@ -536,7 +520,6 @@ impl StreamState {
                 Ok(None)
             }
             "message_stop" => {
-                self.finished = true;
                 if self.stop_reason.as_deref() == Some("refusal") {
                     return Err(refusal_error(&self.stop_details));
                 }
@@ -855,5 +838,30 @@ mod tests {
         // Ohne beides kein leeres `output_config`.
         let b = AnthropicLlm::new("k", "claude-opus-5").body(&msgs, None, true);
         assert!(b.get("output_config").is_none());
+    }
+
+    /// Ein unlesbarer `data:`-Payload bricht den Stream ab, statt still
+    /// übersprungen zu werden — auch vor einem sauberen `message_stop`.
+    #[test]
+    fn unreadable_stream_event_is_error() {
+        let sse = [
+            r#"{"type":"message_start","message":{"usage":{"input_tokens":7,"output_tokens":1}}}"#,
+            "{kaputt",
+            r#"{"type":"message_stop"}"#,
+        ]
+        .iter()
+        .map(|d| format!("event: content_block_delta\ndata: {d}\n\n"))
+        .collect::<String>();
+        let (root, server) = crate::llm::test_server::serve_once("text/event-stream", sse);
+        let llm =
+            AnthropicLlm::new("k", "claude-opus-5").with_base_url(root.trim_end_matches("/v1"));
+        let out: Vec<_> = llm
+            .stream(&[json!({"role": "user", "content": "hi"})], None)
+            .unwrap()
+            .collect();
+        server.join().unwrap();
+        assert_eq!(out.len(), 1);
+        let err = out[0].as_ref().unwrap_err();
+        assert!(err.contains("kein gültiges JSON"), "{err}");
     }
 }
