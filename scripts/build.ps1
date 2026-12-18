@@ -152,7 +152,7 @@ $BuildProfile = if ($Dev) { 'debug' } else { 'release' }
 # in ~/.cargo/config.toml oder $env:CARGO_TARGET_DIR verschiebt es aus dem Repo
 # heraus (üblich, wenn mehrere Crates ohne gemeinsamen Workspace sonst jede
 # Abhängigkeit mehrfach bauen). Ein fest angenommener Pfad wäre dann falsch.
-$TargetRoot = (cargo metadata --no-deps --format-version 1 --manifest-path $AppManifest |
+$TargetRoot = (cargo metadata --locked --no-deps --format-version 1 --manifest-path $AppManifest |
     ConvertFrom-Json).target_directory
 if ($LASTEXITCODE -ne 0 -or -not $TargetRoot) {
     throw 'cargo metadata lieferte kein target_directory'
@@ -166,21 +166,21 @@ Write-Info "Variante '$Variant' | Features: $Features | Profil: $BuildProfile"
 if ($Test) {
     Write-Info 'Tests (offline, ohne Netz)…'
     Invoke-Checked 'agentkit-Tests' @(
-        'test', '--manifest-path', (Join-Path $RepoRoot 'agent_framework_rs\Cargo.toml'),
+        'test', '--locked', '--manifest-path', (Join-Path $RepoRoot 'agent_framework_rs\Cargo.toml'),
         '--no-default-features')
     Invoke-Checked 'agentkit-swarm-Tests' @(
-        'test', '--manifest-path', (Join-Path $RepoRoot 'agentkit_swarm\Cargo.toml'))
+        'test', '--locked', '--manifest-path', (Join-Path $RepoRoot 'agentkit_swarm\Cargo.toml'))
     if ($HasCtxman) {
         Invoke-Checked 'ctxman-Tests' @(
-            'test', '--manifest-path', (Join-Path $RepoRoot 'ctxman_rs\Cargo.toml'))
+            'test', '--locked', '--manifest-path', (Join-Path $RepoRoot 'ctxman_rs\Cargo.toml'))
     }
     if ($HasGraph) {
         Invoke-Checked 'agentkit-graph-Tests' @(
-            'test', '--manifest-path', (Join-Path $RepoRoot 'agentkit_graph\Cargo.toml'))
+            'test', '--locked', '--manifest-path', (Join-Path $RepoRoot 'agentkit_graph\Cargo.toml'))
     }
     if ($HasWork) {
         Invoke-Checked 'agentkit-work-Tests' @(
-            'test', '--manifest-path', (Join-Path $RepoRoot 'agentkit_work\Cargo.toml'))
+            'test', '--locked', '--manifest-path', (Join-Path $RepoRoot 'agentkit_work\Cargo.toml'))
     }
     if ($HasViz) {
         # Die Work- und Graph-Reiter des Betrachters hängen an dessen eigenen
@@ -188,7 +188,7 @@ if ($Test) {
         $vizFeatures = @()
         if ($HasWork) { $vizFeatures += 'work' }
         if ($HasGraph) { $vizFeatures += 'graph' }
-        $vizTest = @('test', '--manifest-path', (Join-Path $RepoRoot 'agentkit_viz\Cargo.toml'))
+        $vizTest = @('test', '--locked', '--manifest-path', (Join-Path $RepoRoot 'agentkit_viz\Cargo.toml'))
         if ($vizFeatures) { $vizTest += @('--features', ($vizFeatures -join ' ')) }
         Invoke-Checked 'agentkit-viz-Tests' $vizTest
     }
@@ -198,7 +198,7 @@ if ($Test) {
     if ($HasGraph) { $appFeatures += 'graph' }
     if ($HasWork) { $appFeatures += 'work' }
     if ($HasViz) { $appFeatures += 'viz' }
-    $appTest = @('test', '--manifest-path', $AppManifest, '--no-default-features')
+    $appTest = @('test', '--locked', '--manifest-path', $AppManifest, '--no-default-features')
     if ($appFeatures) { $appTest += @('--features', ($appFeatures -join ' ')) }
     Invoke-Checked 'agentkit_app-Tests' $appTest
     Write-Ok 'alle Testsuiten grün'
@@ -210,7 +210,7 @@ if ($Lint) {
     Write-Info 'clippy…'
     foreach ($crate in @('agent_framework_rs', 'agentkit_swarm', 'agentkit_graph', 'agentkit_work', 'agentkit_app')) {
         Invoke-Checked "clippy ($crate)" @(
-            'clippy', '--manifest-path', (Join-Path $RepoRoot "$crate\Cargo.toml"), '--all-targets')
+            'clippy', '--locked', '--manifest-path', (Join-Path $RepoRoot "$crate\Cargo.toml"), '--all-targets')
     }
     Write-Ok 'clippy sauber'
 }
@@ -218,7 +218,7 @@ if ($Lint) {
 # ---------------------------------------------------------------------- Bauen
 
 Write-Info "Baue 'agentkit'…"
-$buildArgs = @('build', '--manifest-path', $AppManifest, '--bin', 'agentkit', '--features', $Features)
+$buildArgs = @('build', '--locked', '--manifest-path', $AppManifest, '--bin', 'agentkit', '--features', $Features)
 if (-not $Dev) { $buildArgs += '--release' }
 Invoke-Checked 'Build agentkit' $buildArgs
 
@@ -357,7 +357,7 @@ if (-not $SkipSmoke) { Invoke-Smoke } else { Write-Warn2 'Rauchtests übersprung
 if ($Install) {
     Write-Info 'cargo install in den PATH…'
     Invoke-Checked 'cargo install' @(
-        'install', '--path', (Join-Path $RepoRoot 'agentkit_app'),
+        'install', '--locked', '--path', (Join-Path $RepoRoot 'agentkit_app'),
         '--bin', 'agentkit', '--features', $Features, '--force')
     Write-Ok "installiert nach $(Join-Path $env:USERPROFILE '.cargo\bin\agentkit.exe')"
 }

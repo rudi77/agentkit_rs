@@ -42,7 +42,7 @@ install_rust() {
     else
         info "Baue Rust-Executable 'agentkit' ohne Terminal-UI (cargo install)…"
     fi
-    cargo install --path "$RUST_DIR" --bin agentkit "${features[@]}" --force
+    cargo install --locked --path "$RUST_DIR" --bin agentkit "${features[@]}" --force
     ok "agentkit installiert nach: ${CARGO_HOME:-$HOME/.cargo}/bin/agentkit"
     warn "Liegt \$HOME/.cargo/bin im PATH? Sonst hinzufügen: export PATH=\"\$HOME/.cargo/bin:\$PATH\""
     install_completions

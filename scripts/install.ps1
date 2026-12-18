@@ -38,12 +38,13 @@ function Install-Rust {
     # Nur das TUI ist optional, das ist der einzige Unterschied zwischen 'voll' und 'cli'.
     if ($NoTui) {
         Write-Info "Baue Rust-Executable 'agentkit' ohne Terminal-UI (cargo install)…"
-        cargo install --path $RustDir --bin agentkit --features "pdf ctxman tiktoken graph work viz" --force
+        cargo install --locked --path $RustDir --bin agentkit --features "pdf ctxman tiktoken graph work viz" --force
     } else {
         Write-Info "Baue Rust-Executable 'agentkit' mit Terminal-UI (cargo install)…"
-        cargo install --path $RustDir --bin agentkit --features "tui pdf ctxman tiktoken graph work viz" --force
+        cargo install --locked --path $RustDir --bin agentkit --features "tui pdf ctxman tiktoken graph work viz" --force
     }
-    Write-Ok "agentkit installiert (üblicherweise nach %USERPROFILE%\.cargo\bin\agentkit.exe)."
+    if ($LASTEXITCODE -ne 0) { throw "cargo install failed (exit code $LASTEXITCODE)." }
+    Write-Ok "Installed agentkit (usually in %USERPROFILE%\.cargo\bin\agentkit.exe)."
     Write-Warn2 "Liegt %USERPROFILE%\.cargo\bin im PATH? (rustup richtet das normalerweise ein)"
     Install-Completions
 }

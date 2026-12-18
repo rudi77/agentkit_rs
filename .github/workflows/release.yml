@@ -99,7 +99,7 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Build
-        run: cargo build --release --manifest-path agentkit_app/Cargo.toml --bin agentkit --features "${{ matrix.features }}"
+        run: cargo build --locked --release --manifest-path agentkit_app/Cargo.toml --bin agentkit --features "${{ matrix.features }}"
 
       - name: Binary einsammeln
         shell: bash
@@ -334,10 +334,10 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Tests (Default-Features)
-        run: cargo test --manifest-path ctxman_rs/Cargo.toml
+        run: cargo test --locked --manifest-path ctxman_rs/Cargo.toml
 
       - name: Tests (Feature http)
-        run: cargo test --manifest-path ctxman_rs/Cargo.toml --features http
+        run: cargo test --locked --manifest-path ctxman_rs/Cargo.toml --features http
 
       # `cargo package` verifiziert das Crate (baut es aus dem Archiv neu) und
       # erzeugt ctxman_rs/target/package/ctxman-<version>.crate.
@@ -364,10 +364,10 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Tests (offline, Default-Features)
-        run: cargo test --manifest-path agentkit_swarm/Cargo.toml
+        run: cargo test --locked --manifest-path agentkit_swarm/Cargo.toml
 
       - name: Build (Features openai + ctxman)
-        run: cargo build --manifest-path agentkit_swarm/Cargo.toml --features "openai ctxman"
+        run: cargo build --locked --manifest-path agentkit_swarm/Cargo.toml --features "openai ctxman"
 
   # agentkit_work — die persistente Arbeits-Runtime. Wie der Schwarm: kein Binary,
   # kein `cargo package` (Pfad-Abhängigkeit auf agentkit); hier laufen die
@@ -383,13 +383,13 @@ jobs:
         uses: dtolnay/rust-toolchain@stable
 
       - name: Tests (offline, Default-Features)
-        run: cargo test --manifest-path agentkit_work/Cargo.toml
+        run: cargo test --locked --manifest-path agentkit_work/Cargo.toml
 
       - name: Build (Features openai + ctxman)
-        run: cargo build --manifest-path agentkit_work/Cargo.toml --features "openai ctxman"
+        run: cargo build --locked --manifest-path agentkit_work/Cargo.toml --features "openai ctxman"
 
       - name: Verdrahtung im Binary-Crate
-        run: cargo test --manifest-path agentkit_app/Cargo.toml --no-default-features --features work
+        run: cargo test --locked --manifest-path agentkit_app/Cargo.toml --no-default-features --features work
 
   # Sammelt alle Binaries und hängt sie an den Release — bei Tag-Pushes und bei
   # manuellen Läufen mit gesetztem `tag`-Input (dann erzeugt die Action den Tag).
