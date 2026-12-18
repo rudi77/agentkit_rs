@@ -1898,6 +1898,15 @@ fn run_mit_dry_run_blockiert_ein_destruktives_tool_und_erreicht_den_executor() {
 
 // ----------------------------------------------------- Workspace-Warnung
 
+// Windows can expand an 8.3 temp path when the CLI resolves the workspace.
+fn assert_workspace_warning(err: &str, a: &std::path::Path, b: &std::path::Path) {
+    assert!(err.contains("WARNUNG"), "{err}");
+    for path in [a, b] {
+        let resolved = path.canonicalize().unwrap().display().to_string();
+        assert!(err.contains(&resolved), "missing {resolved} in {err}");
+    }
+}
+
 /// Befund 3 des Security-Reviews: `-w`/`--dir` dienen bei `run` nur zum
 /// AUFFINDEN des Projekts, ausgeführt wird immer im PERSISTIERTEN
 /// `project.workspace` — das ist gewollt, aber bisher stumm. Verschiebt sich
@@ -1945,11 +1954,7 @@ fn abweichender_workspace_zwischen_aufruf_und_persistiertem_projekt_warnt_auf_st
         ]),
         deps_with(llm),
     );
-    assert!(err.contains("WARNUNG"), "{err}");
-    assert!(
-        err.contains(&ws_a_str) && err.contains(&ws_b_str),
-        "Warnung soll BEIDE Pfade nennen: {err}"
-    );
+    assert_workspace_warning(&err, &ws_a, &ws_b);
 
     std::fs::remove_dir_all(&ws_a).ok();
     std::fs::remove_dir_all(&ws_b).ok();
@@ -2355,8 +2360,7 @@ fn workspace_warnung_feuert_zuverlaessig_gegen_den_kanonisierten_persistierten_p
         ]),
         deps_with(llm),
     );
-    assert!(err.contains("WARNUNG"), "{err}");
-    assert!(err.contains(&ws_a_str) && err.contains(&ws_b_str), "{err}");
+    assert_workspace_warning(&err, &ws_a, &ws_b);
 
     std::fs::remove_dir_all(&ws_a).ok();
     std::fs::remove_dir_all(&ws_b).ok();
