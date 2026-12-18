@@ -312,12 +312,13 @@ impl Args {
         // respektieren (GNU/POSIX): so greifen `--workspace=/tmp` und Prompts, die mit
         // `-` beginnen (`agentkit -- "-n als Text"`).
         let norm = normalize_args(argv);
-        // Profil ZUERST anwenden (Basis), damit explizite Flags danach gewinnen.
+        // Apply profiles first. Validate their timeout only if no later value overrides it.
+        let mut profile_timeout = None;
         if let Some(v) = base {
-            apply_profile_value(&mut a, v);
+            apply_profile_value(&mut a, v, &mut profile_timeout);
         }
         if let Some(path) = find_flag_value(&norm, "--profile") {
-            apply_profile(&mut a, &path);
+            apply_profile(&mut a, &path, &mut profile_timeout);
         }
         let mut prompt: Vec<String> = Vec::new();
         let mut it = norm.iter().peekable();
@@ -514,6 +515,11 @@ impl Args {
                 // Bereits vor der Schleife angewandt — hier nur den Wert konsumieren.
                 OptId::Profile => {}
             }
+        }
+        if let (None, Some(value)) = (a.timeout, profile_timeout) {
+            a.timeout = Some(parse_duration(&value).ok_or_else(|| {
+                format!("Invalid profile timeout '{value}'. Try 90, 30s, 5m or 1h.")
+            })?);
         }
         a.prompt = prompt.join(" ");
         // Ohne Werkzeuge gibt es nichts zu planen und nichts zu begründen: ein
@@ -825,8 +831,8 @@ fn parse_jobs(s: &str) -> usize {
     s.trim().parse::<usize>().unwrap_or(1).max(1)
 }
 
-/// Dauer für `--timeout`: Sekunden (auch mit Nachkommastellen) oder mit
-/// Einheit `s`/`m`/`h` wie bei `timeout(1)`. `None` bei Unsinn oder 0.
+/// Parse a timeout in seconds (including fractions), minutes or hours.
+/// Reject values outside the range of nonzero durations after rounding.
 fn parse_duration(s: &str) -> Option<std::time::Duration> {
     let s = s.trim();
     let (zahl, faktor) = match s.char_indices().last()? {
@@ -836,7 +842,9 @@ fn parse_duration(s: &str) -> Option<std::time::Duration> {
         _ => (s, 1.0),
     };
     let secs = zahl.trim().parse::<f64>().ok()? * faktor;
-    (secs.is_finite() && secs > 0.0).then(|| std::time::Duration::from_secs_f64(secs))
+    std::time::Duration::try_from_secs_f64(secs)
+        .ok()
+        .filter(|duration| !duration.is_zero())
 }
 
 /// `--format`-Wert -> [`OutputFormat`] (unbekannt => Text).
@@ -887,26 +895,17 @@ pub(super) fn normalize_args(argv: &[String]) -> Vec<String> {
     out
 }
 
-/// Eine **Profil-Datei** auf die Args anwenden — ein Config-Bündel je Agent, damit
-/// eine Pipe-Stage mit `--profile stage.json "…"` auskommt statt vieler Einzel-Flags.
-/// Bewusst dependency-frei über `serde_json::Value` geparst. Explizite CLI-Flags werden
-/// NACH diesem Aufruf verarbeitet und überschreiben die Profilwerte.
+/// Apply a JSON or Markdown profile before processing explicit CLI flags.
+/// As in `agentkit run NAME`, Markdown front matter supplies the settings
+/// and the body supplies the system prompt.
 ///
-/// Zwei Schreibweisen, dieselben Schlüssel: JSON, oder — bei der Endung `.md` —
-/// eine Befehlsdatei wie für `agentkit run NAME` (Frontmatter = Einstellungen,
-/// Text = System-Prompt). So ist die Befehlsdatei das eine Format für beides;
-/// JSON-Profile bleiben lesbar.
-///
-/// Erkannte Felder (alle optional):
-/// `system` (Text) / `system_file` (Pfad), `workspace`, `skills`, `agents`, `memory`,
-/// `provider`, `strategy` (react|plan|plain|planning|plan_execute), `strategy_params`
-/// (Objekt: `max_plan_steps`, `plan_max_steps`, `step_max_steps`, `reflect`,
-/// `max_rework_per_step`, `max_replans` — nur für `plan_execute`), `max_steps`,
-/// `no_subagents`,
-/// `no_project_instructions`, `demo`, `format` (text|json), `dry_run`,
-/// `mcp_config`, `mcp` (Liste), `no_mcp`, `tools`, `schema`, `check`, `timeout`,
-/// `cache`, `model`.
-fn apply_profile(a: &mut Args, path: &str) {
+/// Optional fields include `system` (text), `system_file` (path), `workspace`,
+/// `skills`, `agents`, `memory`, `provider`, `strategy` (react|plan|plain|planning|plan_execute),
+/// `max_steps`, `no_subagents`, `no_project_instructions`, `demo`, `format` (text|json),
+/// `dry_run`, `mcp_config`, `mcp` (list), `no_mcp`, `tools`, `schema`, `check`, `timeout`,
+/// `cache` and `model`. For `plan_execute`, `strategy_params` accepts `max_plan_steps`,
+/// `plan_max_steps`, `step_max_steps`, `reflect`, `max_rework_per_step` and `max_replans`.
+fn apply_profile(a: &mut Args, path: &str, timeout: &mut Option<String>) {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) => {
@@ -930,12 +929,12 @@ fn apply_profile(a: &mut Args, path: &str) {
             }
         }
     };
-    apply_profile_value(a, &v);
+    apply_profile_value(a, &v, timeout);
 }
 
-/// Wendet ein bereits geparstes Profil an — gemeinsam für `--profile FILE` und
-/// eigene Befehle (`~/.agentkit/commands/NAME.md`).
-fn apply_profile_value(a: &mut Args, v: &serde_json::Value) {
+/// Apply settings from a custom command or `--profile FILE`. Keep the raw
+/// timeout separately so a later profile or CLI flag can override it.
+fn apply_profile_value(a: &mut Args, v: &serde_json::Value, timeout: &mut Option<String>) {
     let s = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
     let b = |k: &str| v.get(k).and_then(|x| x.as_bool());
 
@@ -1071,10 +1070,8 @@ fn apply_profile_value(a: &mut Args, v: &serde_json::Value) {
         a.model = Some(x);
     }
     match v.get("timeout") {
-        Some(serde_json::Value::Number(n)) => {
-            a.timeout = n.as_f64().and_then(|f| parse_duration(&f.to_string()))
-        }
-        Some(serde_json::Value::String(t)) => a.timeout = parse_duration(t),
+        Some(serde_json::Value::Number(n)) => *timeout = Some(n.to_string()),
+        Some(serde_json::Value::String(t)) => *timeout = Some(t.clone()),
         _ => {}
     }
     if let Some(x) = s("session") {
@@ -1351,6 +1348,35 @@ mod tests {
             mit(serde_json::json!({"no_swarm": true}), &["--swarm", "x"]),
             Some(true)
         );
+    }
+
+    #[test]
+    fn timeout_must_fit_a_nonzero_duration() {
+        for value in ["1e30", "1e16h", "1e-12", "NaN", "inf", "-1"] {
+            let error = parse_fehler(&["--timeout", value, "task"]);
+            assert!(
+                error.contains("--timeout") && error.contains(value),
+                "{error}"
+            );
+        }
+        let args = Args::parse(&v(&["--timeout=1e-9", "task"]));
+        assert_eq!(args.timeout, Some(std::time::Duration::from_nanos(1)));
+    }
+
+    #[test]
+    fn validate_only_the_effective_profile_timeout() {
+        let valid = serde_json::json!({"timeout": 1.5});
+        let args = Args::try_parse_with(&[], Some(&valid)).unwrap();
+        assert_eq!(args.timeout, Some(std::time::Duration::from_millis(1500)));
+
+        for value in [serde_json::json!(1e30), serde_json::json!("1e-12")] {
+            let profile = serde_json::json!({"timeout": value});
+            let error = Args::try_parse_with(&[], Some(&profile)).err().unwrap();
+            assert!(error.contains("timeout"), "{error}");
+
+            let args = Args::try_parse_with(&v(&["--timeout", "2s"]), Some(&profile)).unwrap();
+            assert_eq!(args.timeout, Some(std::time::Duration::from_secs(2)));
+        }
     }
 
     #[test]
