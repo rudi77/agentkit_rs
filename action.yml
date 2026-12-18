@@ -1,7 +1,7 @@
 name: agentkit
 description: >-
-  Führt den agentkit-Coding-Agenten im Workflow aus — Reviews, Issue-Fixes,
-  Wartungsaufgaben. Ein statisches Binary, kein Python, keine Container.
+  Run the agentkit coding agent for reviews, issue fixes and maintenance.
+  The Linux binary requires glibc. No Python or container runtime is required.
 author: rudi77
 branding:
   icon: cpu
