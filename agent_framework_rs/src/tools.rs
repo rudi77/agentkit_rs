@@ -31,6 +31,39 @@ pub enum ToolEffect {
     Destructive,
 }
 
+/// How a tool participates in verification, independently of its dry-run effect.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VerificationRole {
+    /// Count a call as a change that needs verification.
+    Write,
+    /// A dedicated check. Report failures as errors or nonzero shell exits.
+    Check,
+    /// Interpret the command and result like `run_shell`.
+    Shell,
+    /// Ignore this tool, even if its name has a built-in role.
+    Ignore,
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct VerificationRoles(HashMap<String, VerificationRole>);
+
+impl VerificationRoles {
+    pub(crate) fn is_active_override(&self, name: &str) -> bool {
+        self.0
+            .get(name)
+            .is_some_and(|&role| role != VerificationRole::Ignore)
+    }
+
+    pub(crate) fn resolve(&self, name: &str) -> VerificationRole {
+        // Preserve the defaults even for manually registered tools.
+        self.0.get(name).copied().unwrap_or(match name {
+            "write_file" | "edit_file" => VerificationRole::Write,
+            "run_shell" => VerificationRole::Shell,
+            _ => VerificationRole::Ignore,
+        })
+    }
+}
+
 /// Hält Schemas (fürs Modell) und Funktionen (für die Ausführung).
 #[derive(Clone, Default)]
 pub struct ToolRegistry {
@@ -38,6 +71,7 @@ pub struct ToolRegistry {
     fns: HashMap<String, ToolFn>,
     /// Deklarierte Wirkung je Tool-Name (siehe [`ToolEffect`]).
     effects: HashMap<String, ToolEffect>,
+    pub(crate) verification: VerificationRoles,
 }
 
 impl ToolRegistry {
@@ -102,6 +136,12 @@ impl ToolRegistry {
         self.effects.get(name).copied()
     }
 
+    /// Override a tool's role for `verify_before_final`. This does not grant
+    /// permission to run the tool or change its dry-run classification.
+    pub fn declare_verification(&mut self, name: &str, role: VerificationRole) {
+        self.verification.0.insert(name.to_string(), role);
+    }
+
     /// Ersetzt die Funktion eines registrierten Tools durch eine Hülle um die
     /// bisherige (Schema und Deklaration bleiben). No-op für unbekannte Namen.
     pub fn wrap(&mut self, name: &str, wrapper: impl FnOnce(ToolFn) -> ToolFn) {
@@ -122,6 +162,7 @@ impl ToolRegistry {
             .retain(|s| s["function"]["name"].as_str().is_some_and(&keep));
         self.fns.retain(|name, _| keep(name));
         self.effects.retain(|name, _| keep(name));
+        self.verification.0.retain(|name, _| keep(name));
     }
 
     pub fn names(&self) -> Vec<String> {
@@ -153,6 +194,7 @@ impl ToolRegistry {
             schemas: self.schemas.clone(),
             fns: HashMap::with_capacity(self.fns.len()),
             effects: self.effects.clone(),
+            verification: self.verification.clone(),
         };
         for (name, f) in &self.fns {
             let blocked = match self.effect(name) {
@@ -198,4 +240,24 @@ pub fn is_likely_destructive(name: &str) -> bool {
     lower
         .split('_')
         .any(|segment| MARKERS.iter().any(|m| segment.starts_with(m)))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn verification_overrides_follow_the_registry() {
+        use VerificationRole::{Ignore, Shell};
+
+        let mut tools = ToolRegistry::new();
+        tools.declare_verification("run_shell", Ignore);
+        tools.declare_verification("exec", Shell);
+        let mut filtered = tools.dry_run_blocking(|_| true);
+        assert_eq!(filtered.verification.resolve("run_shell"), Ignore);
+        assert_eq!(filtered.verification.resolve("exec"), Shell);
+        filtered.retain(|name| name != "exec");
+        assert_eq!(filtered.verification.resolve("exec"), Ignore);
+        assert_eq!(tools.verification.resolve("exec"), Shell);
+    }
 }
