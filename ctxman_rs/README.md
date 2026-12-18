@@ -147,13 +147,26 @@ und werden byte-genau reproduziert (Konformanz-Orakel, Spec §4.6/I4).
 - **Summary-Kürzung** (200 Zeichen + „…") zählt Unicode-Zeichen statt UTF-16-Code-Units;
   die Token-Heuristik zählt wie C# UTF-16-Code-Units (`encode_utf16`).
 - **Zeit** als Unix-Millis (`i64`) mit injizierbarer Clock statt `DateTimeOffset`.
-- **Tool-Paarung im Provider-Adapter**: Beide Adapter stellen vor der Ausgabe her, dass die
-  Antwort unmittelbar auf ihren Aufruf folgt (`tool_calls` → `role: tool` bei OpenAI,
-  `tool_use` → `tool_result`-Blöcke in der nächsten Nachricht bei Anthropic). Der Planer
-  sortiert nur nach `seq` (I4) — das genügt nicht, wenn der Host eine verwaiste Unit heilt
-  (I5) und das Platzhalter-Ergebnis die höchste `seq` bekommt. Ohne die Paarung lehnt der
-  Provider den ganzen Request ab (bei agentkit: 10 von 64 Polyglot-Tasks, jedes Mal ein
-  Totalausfall). Verlustfrei — eine Antwort ohne Aufruf bleibt an ihrem Platz.
+
+## Fixes shared with the C# implementation
+
+[Upstream commit 41a0324](https://github.com/rudi77/ctxman/commit/41a03242672404a09f2e2b4bafbf36dc15fb8200)
+adopted five fixes identified during the Rust port:
+
+- Externalizing a segment charges the summary's token count, releasing budget.
+- Compaction keeps live and externalized members of each unit together. A pin
+  protects the entire unit, including the tool call and its result.
+- The summary has the user role so the next model request includes it.
+- Popping a frame charges the tokens of the returned segment.
+- Both provider adapters pair a tool result with its call, even when the host
+  supplies a missing result later. Sorting by sequence number alone can put
+  unrelated messages between them.
+
+The Anthropic adapter uses the same summary and fact extraction prompts as
+`CompactionPrompts.cs`. Each summary carries forward earlier findings, and a
+window without durable facts may produce an empty fact list. The adapter
+rejects responses truncated at `max_tokens`. Both prompts receive the tool
+name when available, for example `[tool_call: run_shell]`.
 
 ## Tests
 
