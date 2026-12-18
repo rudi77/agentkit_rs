@@ -168,8 +168,8 @@ Denktiefe. Ohne ausdrücklich gesetzte Denktiefe versucht agentkit zuerst wie bi
 `reasoning_effort: "none"` und wechselt nur, wenn auch das am selben 400 scheitert. Sub-Agenten, die dasselbe Modell
 nutzen, wechseln mit; ein Sub-Agent mit eigenem Modell entscheidet beim eigenen 400 selbst.
 Mit `--wire-api chat` (oder `OPENAI_WIRE_API=chat`) bleibt es beim Fehler, der
-`--wire-api responses` vorschlägt; ebenso auf dem Azure-Pfad, der nur Chat Completions
-spricht. Mit
+`--wire-api responses` vorschlägt. Der Azure-Pfad spricht nur Chat Completions: dort
+wechselt agentkit nie und schlägt die Responses API auch nicht vor. Mit
 `--wire-api responses` (oder `OPENAI_WIRE_API=responses`) schickt der OpenAI-Pfad an
 `<OPENAI_BASE_URL>/responses` statt an `/chat/completions`; die Statuszeile zeigt dann
 `» Modell: openai/responses:<modell> …`. agentkit schickt jede Anfrage an die Responses API
