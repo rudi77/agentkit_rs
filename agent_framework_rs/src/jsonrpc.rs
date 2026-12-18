@@ -61,6 +61,9 @@ pub(crate) enum RpcError {
 struct Pending {
     waiters: HashMap<u64, Sender<Value>>,
     closed: bool,
+    /// Lines that were not JSON, skipped by the reader: how many, and the
+    /// first one (cut short) as a clue for the error text of a failed request.
+    invalid: Option<(usize, String)>,
 }
 
 /// Die eine Seite einer JSON-RPC-Leitung: schreibt (unter einem Lock, weil
@@ -90,6 +93,13 @@ impl Peer {
     /// Die `id`, die die nächste eigene Anfrage bekommt.
     pub(crate) fn next_id(&self) -> u64 {
         self.next_id.load(Ordering::SeqCst)
+    }
+
+    /// How many lines the other side wrote that were not JSON (the reader
+    /// skips them), with the first one cut to 80 characters. `None` if there
+    /// was none.
+    pub(crate) fn invalid_lines(&self) -> Option<(usize, String)> {
+        self.pending.lock().unwrap().invalid.clone()
     }
 
     /// Eine eigene Anfrage — blockiert bis zur Antwort mit derselben `id`,
@@ -134,16 +144,15 @@ impl Peer {
     }
 }
 
-/// Liest Zeilen der Gegenseite auf einem eigenen Thread. Eine Antwort (ohne
-/// `method`) geht an die wartende Anfrage mit ihrer `id`, ohne Wartenden ins
-/// Leere; Anfragen und Benachrichtigungen der Gegenseite gehen nach
-/// `inbound`, ohne `inbound` werden sie verworfen. Ungültige Zeilen werden
-/// übersprungen.
+/// Reads the other side's lines on a thread of its own. A response (no
+/// `method`) goes to the request waiting with its `id`, or nowhere if nobody
+/// waits; requests and notifications of the other side go to `inbound`, and
+/// are dropped without it. A line that is not JSON is skipped and counted
+/// (see [`Peer::invalid_lines`]); blank lines are skipped silently.
 ///
-/// Endet mit der Eingabe (oder wenn `inbound` niemand mehr liest oder der
-/// letzte [`Peer`] verworfen ist) und weckt
-/// dann alle Wartenden mit [`RpcError::Closed`] — sonst hinge eine Anfrage
-/// für immer an einer Gegenseite, die nicht mehr da ist.
+/// Ends with the input (or when `inbound` has no reader left, or the last
+/// [`Peer`] is dropped) and then wakes all waiters with [`RpcError::Closed`]
+/// — otherwise a request would hang forever on a peer that is gone.
 pub(crate) fn spawn_reader(
     input: impl BufRead + Send + 'static,
     peer: &Peer,
@@ -160,6 +169,14 @@ pub(crate) fn spawn_reader(
                 break;
             }
             let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+                if !line.trim().is_empty() {
+                    pending
+                        .lock()
+                        .unwrap()
+                        .invalid
+                        .get_or_insert_with(|| (0, line.chars().take(80).collect()))
+                        .0 += 1;
+                }
                 continue;
             };
             if msg.get("method").is_none() {
@@ -332,5 +349,23 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Lines that are not JSON are counted with the first one cut short; blank
+    /// lines do not count, and valid answers still arrive.
+    #[test]
+    fn invalid_lines_are_counted() {
+        let (peer, ein, aus) = leitung();
+        assert_eq!(peer.invalid_lines(), None);
+        let peer2 = peer.clone();
+        let own = std::thread::spawn(move || peer2.request("a", json!({}), None));
+        let id = aus.recv_timeout(Duration::from_secs(10)).unwrap()["id"].clone();
+        let long = "x".repeat(200);
+        ein.send(format!("\n{long}\nnot json either\n").into_bytes())
+            .unwrap();
+        ein.send(zeile(json!({"jsonrpc": "2.0", "id": id, "result": 1})))
+            .unwrap();
+        assert_eq!(own.join().unwrap(), Ok(json!(1)));
+        assert_eq!(peer.invalid_lines(), Some((2, "x".repeat(80))));
     }
 }
