@@ -44,7 +44,7 @@ Structured { kind: String, payload: serde_json::Value },
 
 **Der Viewer ist ein eigenes Crate**, das nichts in den Kern zurückspiegelt. Hexagonal: Domäne (Trace-Modell, Projektionen) kennt weder HTTP noch Dateisystem; Adapter außen (`fs`-Leser, HTTP-Server).
 
-**Eine neue Dependency, bewusst und eingehegt:** `tiny_http` im Viz-Crate (synchron, kein tokio, kein TLS). Ein HTTP/1.1-Server mit SSE von Hand ist machbar, aber ~250 Zeilen Fehlerquelle für ein Debug-Werkzeug. Die Dependency landet **nie** im Kern und **nie** in den Release-Binaries — das Viz-Crate hängt an einem eigenen Feature.
+**One new dependency, deliberate and contained:** `tiny_http` in the viz crate (synchronous, no tokio, no TLS). A hand-written HTTP/1.1 server with SSE is feasible, but ~250 lines of error-prone code for a debugging tool. The dependency **never** lands in the core, and it sits behind its own feature (`viz`). The release binaries do build `viz` (both variants, see `.github/workflows/release.yml`), so `tiny_http` is part of them.
 
 ## Sicherheit — ausdrücklich, weil es hier wehtut
 
