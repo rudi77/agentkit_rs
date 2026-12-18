@@ -29,7 +29,7 @@ use serde_json::Value;
 
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyCode, KeyEvent, KeyModifiers, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
 };
 use ratatui::crossterm::execute;
 use ratatui::style::Color;
@@ -1092,6 +1092,13 @@ impl App {
                     if paste.is_some() {
                         continue;
                     }
+                    // A selection must be drawn before a separate Enter can confirm it.
+                    if self.pending.is_some()
+                        && key.code == KeyCode::Enter
+                        && (key.kind != KeyEventKind::Press || tasten.len() != 1)
+                    {
+                        continue;
+                    }
                     self.on_key(key.code, key.modifiers);
                     dirty = true;
                     if self.should_quit {
@@ -1462,8 +1469,7 @@ impl App {
                 };
             }
             // A prompt can arrive while the user is still typing, even just before Enter.
-            KeyCode::Enter if !self.approval_armed => self.approval_armed = true,
-            KeyCode::Enter => match self.approval_sel {
+            KeyCode::Enter if self.approval_armed => match self.approval_sel {
                 0 => self.answer_approval(true),
                 1 => {
                     self.set_mode(crate::SessionMode::Auto);
@@ -1472,7 +1478,10 @@ impl App {
                 }
                 _ => self.answer_approval(false),
             },
-            KeyCode::Char(_) => self.approval_armed = false,
+            KeyCode::Char(_) => {
+                self.approval_armed = false;
+                self.approval_sel = 0;
+            }
             _ => {}
         }
     }
@@ -3685,7 +3694,20 @@ done"#;
         app.on_key(KeyCode::Enter, KeyModifiers::NONE);
         assert!(app.pending.is_some());
         assert_eq!(app.mode(), crate::SessionMode::Ask);
-        app.on_key(KeyCode::Enter, KeyModifiers::NONE);
+        let enter = Event::Key(taste(KeyCode::Enter));
+        app.on_events(&[Event::Key(taste(KeyCode::Up)), enter.clone()]);
+        assert!(app.pending.is_some());
+        let mut repeat = taste(KeyCode::Enter);
+        repeat.kind = KeyEventKind::Repeat;
+        app.on_events(&[Event::Key(repeat)]);
+        assert!(app.pending.is_some());
+        render_to_string(&mut app, 50, 8);
+        app.on_events(&[enter.clone()]);
+        assert!(app.pending.is_some());
+        render_to_string(&mut app, 80, 24);
+        app.on_key(KeyCode::Up, KeyModifiers::NONE);
+        render_to_string(&mut app, 80, 24);
+        app.on_events(&[enter]);
         assert!(rx.try_recv().unwrap());
         assert_eq!(app.mode(), crate::SessionMode::Ask);
     }
