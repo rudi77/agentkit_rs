@@ -56,21 +56,12 @@ impl ContextSession {
         })
     }
 
-    /// Schreibt den Snapshot als JSON-Datei (pretty — Diff-freundlich; die I4-Byte-Stabilität
-    /// gilt für den Render-Output, nicht für Snapshots).
+    /// Atomically save a readable JSON snapshot. The byte stability
+    /// guarantee applies to rendered output, not snapshots.
     pub fn save_to_file(&self, path: &Path) -> Result<(), CtxmanError> {
         let json = serde_json::to_string_pretty(&self.snapshot())
             .map_err(|e| CtxmanError::Snapshot(e.to_string()))?;
-        // Temp-Datei im selben Verzeichnis + Rename: ein Absturz mitten im Schreiben darf
-        // den einzigen Snapshot nicht zerstören — sonst scheitert der nächste Start hart.
-        let mut temp = path.as_os_str().to_owned();
-        temp.push(format!(".tmp-{}", std::process::id()));
-        let temp = std::path::PathBuf::from(temp);
-        std::fs::write(&temp, json)?;
-        if let Err(err) = std::fs::rename(&temp, path) {
-            let _ = std::fs::remove_file(&temp);
-            return Err(err.into());
-        }
+        crate::storage::fs::write_atomic(path, json.as_bytes())?;
         Ok(())
     }
 
@@ -80,5 +71,29 @@ impl ContextSession {
         let snapshot: SessionSnapshot =
             serde_json::from_str(&json).map_err(|e| CtxmanError::Snapshot(e.to_string()))?;
         ContextSession::from_snapshot(snapshot, services)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::PolicyConfig;
+
+    #[test]
+    fn snapshot_does_not_reuse_another_writers_temp_file() {
+        let policy = PolicyConfig::default_policy();
+        let session = ContextSession::new(policy, CtxmanServices::default());
+        let dir = std::env::temp_dir().join(format!("ctxman-{}", session.session().id()));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("session.json");
+        let other = dir.join(format!("session.json.tmp-{}", std::process::id()));
+        std::fs::write(&other, "in progress").unwrap();
+
+        session.save_to_file(&path).unwrap();
+        let services = CtxmanServices::default();
+        let loaded = ContextSession::load_from_file(&path, services).unwrap();
+        assert_eq!(loaded.session().id(), session.session().id());
+        assert_eq!(std::fs::read_to_string(other).unwrap(), "in progress");
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }
