@@ -91,8 +91,8 @@ pub use llm::{Chunk, Delta, Llm, Message, SwitchLlm, ToolCallDelta, Usage};
 // Memory
 pub use memory::{count_tokens_text, one_line, truncate, LongTermMemory, ShortTermMemory};
 pub use sessions::{
-    context_dir_for, latest_session, list_sessions, new_session_path, relatives_alter,
-    sweep_context_dirs, SessionInfo,
+    context_dir_for, free_fork_path, latest_session, list_sessions, new_session_path,
+    relatives_alter, sweep_context_dirs, SessionInfo,
 };
 
 // Planning
@@ -119,10 +119,10 @@ pub use roles::{
 // Gemeinsame Frontend-Bausteine (CLI + TUI)
 pub use app::{
     add_dir_turn_context, build_coding_agent, context_report, fmt_count, fmt_pct, fmt_tokens,
-    fmt_usage, klaere_projekt_allow, load_dotenv, load_project_instructions,
-    load_project_instructions_in, plan_with_bus_updates, render_steps, trust_project_allow_in,
-    CodingAgentConfig, ContextReport, ContextSegment, ExtraToolCtx, ExtraTools,
-    ProjectInstructions, SessionMode, PROJECT_INSTRUCTIONS,
+    fmt_usage, init_project_instructions, klaere_projekt_allow, load_dotenv,
+    load_project_instructions, load_project_instructions_in, plan_with_bus_updates, render_steps,
+    trust_project_allow_in, CodingAgentConfig, ContextReport, ContextSegment, ExtraToolCtx,
+    ExtraTools, InitOutcome, ProjectInstructions, SessionMode, PROJECT_INSTRUCTIONS,
 };
 
 // Benutzer-Konfiguration (~/.agentkit/config.json)

@@ -56,8 +56,8 @@ use self::input::{
 use self::markdown::{
     args_kurz, bericht_zeilen, context_lines, ergebnis_kurz, error_line, help_lines,
     nachrichten_zeilen, note_line, plan_fortschritt_line, plan_lines, render_markdown_block,
-    shell_output_lines, step_line, tool_line, toolcall_lines, toolresult_lines, user_lines,
-    ToolStatus,
+    session_lines, shell_output_lines, step_line, tool_line, toolcall_lines, toolresult_lines,
+    turn_lines, user_lines, ToolStatus,
 };
 use self::render::{draw_app, APPROVAL_CHOICES};
 use self::theme::{bold, fg, Theme, ThemeKind};
@@ -2064,6 +2064,11 @@ impl App {
             "export" => self.handle_export(&rest),
             "compact" => self.handle_compact(&rest),
             "add-dir" | "workspace" => self.handle_workspace(&kopf, &rest),
+            "undo" => self.handle_undo(&rest),
+            "rewind" | "fork" => self.handle_rewind(&kopf, &rest),
+            "sessions" => self.show_sessions(),
+            "permissions" | "perms" => self.show_permissions(),
+            "init" => self.handle_init(),
             _ => {
                 let Some(cmd) = self.extra_commands.iter().find(|c| c.name == kopf) else {
                     return false;
@@ -2315,6 +2320,192 @@ impl App {
             Err(e) => (format!("Export fehlgeschlagen: {e}"), self.theme.error),
         };
         self.push(note_line(&text, farbe));
+    }
+
+    /// `/undo` takes back the file changes of the file tools, newest first.
+    /// Shell side effects are not tracked and not claimed.
+    fn handle_undo(&mut self, rest: &[&str]) {
+        let t = self.theme;
+        // A running turn may write a file right now; undoing under its feet
+        // would race with it.
+        if self.running.is_some() {
+            self.push(note_line(
+                "A run is in progress — /undo works between turns.",
+                t.warning,
+            ));
+            return;
+        }
+        let Some(coding) = self.coding.clone() else {
+            self.push(note_line(
+                "No file tools in this session — nothing to undo.",
+                t.muted,
+            ));
+            return;
+        };
+        if coding.checkpoint_count() == 0 {
+            self.push(note_line("No file change to undo.", t.muted));
+            return;
+        }
+        match rest.first().copied() {
+            Some("all" | "alle") => {
+                while let Some(msg) = coding.undo_last() {
+                    self.push(note_line(&format!("✓ {msg}"), t.success));
+                }
+            }
+            Some("list" | "liste") => {
+                self.push(note_line("Can be undone (newest first):", t.accent));
+                for path in coding.checkpoint_paths() {
+                    self.push(note_line(&format!("  {path}"), t.cyan));
+                }
+            }
+            _ => {
+                if let Some(msg) = coding.undo_last() {
+                    self.push(note_line(&format!("✓ {msg}"), t.success));
+                }
+                let left = coding.checkpoint_count();
+                if left > 0 {
+                    self.push(note_line(
+                        &format!("{left} more change(s) can be undone (/undo all)"),
+                        t.muted,
+                    ));
+                }
+            }
+        }
+    }
+
+    /// `/rewind` and `/fork`: go back in the conversation. Without argument
+    /// both list the turns; `<n>` cuts the history before turn n. The
+    /// scrollback above stays visible, only the model's context shrinks.
+    fn handle_rewind(&mut self, kopf: &str, rest: &[&str]) {
+        let t = self.theme;
+        if self.running.is_some() {
+            self.push(note_line(
+                &format!("A run is in progress — /{kopf} works between turns."),
+                t.warning,
+            ));
+            return;
+        }
+        let Some(agent) = self.agent.as_mut() else {
+            self.push(note_line("The agent is not ready yet.", t.warning));
+            return;
+        };
+        let Some(arg) = rest.first() else {
+            let texts: Vec<String> = agent
+                .memory
+                .turn_starts()
+                .iter()
+                .map(|&i| crate::memory::content(&agent.memory.messages[i]).to_string())
+                .collect();
+            if texts.is_empty() {
+                self.push(note_line("(no turns in the history yet)", t.muted));
+            } else {
+                self.push_lines(turn_lines(&texts, &t));
+                self.push(note_line(
+                    &format!("/{kopf} <n> goes back to before turn n"),
+                    t.muted,
+                ));
+            }
+            return;
+        };
+        let Ok(turn) = arg.parse::<usize>() else {
+            self.push(note_line(
+                &format!("Usage: /{kopf} [<turn-number>]"),
+                t.warning,
+            ));
+            return;
+        };
+        let fork_to = (kopf == "fork").then(|| match rest.get(1) {
+            Some(p) => p.to_string(),
+            None => crate::free_fork_path(turn),
+        });
+        let outcome = rewind_agent(agent, turn, fork_to.as_deref());
+        match outcome {
+            Ok(done) => {
+                if let Some(path) = &done.saved_to {
+                    self.push(note_line(
+                        &format!("✓ Previous branch saved: {path}"),
+                        t.success,
+                    ));
+                }
+                self.push(note_line(
+                    &format!(
+                        "✓ Back before turn {turn} ({} messages dropped, {} left)",
+                        done.removed, done.left
+                    ),
+                    t.success,
+                ));
+                if done.context_rebuild_failed {
+                    self.push(note_line(
+                        "The history is cut, but the managed context could not be rebuilt. \
+                         /fork saved the old branch; otherwise restart with --no-ctx.",
+                        t.warning,
+                    ));
+                }
+                self.refresh_ctx_usage();
+                // Write the shortened history now, else the next start would
+                // load the old one again.
+                self.save_session();
+            }
+            Err(msg) => self.push(note_line(&msg, t.warning)),
+        }
+    }
+
+    fn show_sessions(&mut self) {
+        let sessions = crate::list_sessions(&self.workspace_dir);
+        if sessions.is_empty() {
+            self.push(note_line(
+                "(no saved sessions for this project yet)",
+                self.theme.muted,
+            ));
+        } else {
+            self.push_lines(session_lines(&sessions, &self.theme));
+            self.push(note_line(
+                "Resume: agentkit --continue (latest) or --resume",
+                self.theme.muted,
+            ));
+        }
+        if let Some(path) = self.session.clone() {
+            self.push(note_line(&format!("Current: {path}"), self.theme.muted));
+        }
+    }
+
+    /// `/permissions` is read-only here: the approval mode and the persistent
+    /// allow list of `config.json`. The list is read once at startup, so
+    /// editing it takes effect on the next start.
+    fn show_permissions(&mut self) {
+        let t = self.theme;
+        self.push(note_line(self.mode().describe(), t.accent));
+        let allow = crate::config::allow_liste();
+        if allow.is_empty() {
+            self.push(note_line(
+                "Every shell command that is not covered by the mode is asked for one by one.",
+                t.muted,
+            ));
+        } else {
+            let progs: Vec<String> = allow.into_iter().collect();
+            self.push(note_line(
+                &format!("Allowed without asking (config.json): {}", progs.join(", ")),
+                t.cyan,
+            ));
+        }
+    }
+
+    fn handle_init(&mut self) {
+        let t = self.theme;
+        match crate::init_project_instructions(&self.workspace_dir) {
+            Ok(crate::InitOutcome::Created(path)) => self.push(note_line(
+                &format!("✓ {} created — fill it in and restart.", path.display()),
+                t.success,
+            )),
+            Ok(crate::InitOutcome::Exists(path)) => self.push(note_line(
+                &format!("{} already exists — nothing changed.", path.display()),
+                t.warning,
+            )),
+            Err(e) => self.push(note_line(
+                &format!("Creating the file failed: {e}"),
+                t.error,
+            )),
+        }
     }
 
     fn show_context(&mut self, rest: &[&str]) {
@@ -2725,6 +2916,53 @@ impl App {
 pub(crate) fn fmt_dauer(seit: Instant) -> String {
     let s = seit.elapsed().as_secs();
     format!("{}:{:02}", s / 60, s % 60)
+}
+
+/// What a successful `/rewind` or `/fork` did, for display.
+struct RewindDone {
+    saved_to: Option<String>,
+    removed: usize,
+    left: usize,
+    context_rebuild_failed: bool,
+}
+
+/// Cuts `agent` back to before `turn` (1-based); with `fork_to` the old branch
+/// is saved to that file first. Check first, write second: the branch file is
+/// only written when the cut will succeed, else a file would stay behind for a
+/// rewind that never happened. `Err` is a message for the user.
+fn rewind_agent(
+    agent: &mut Agent,
+    turn: usize,
+    fork_to: Option<&str>,
+) -> Result<RewindDone, String> {
+    if turn == 0 || turn > agent.memory.turn_starts().len() {
+        return Err(format!(
+            "Turn {turn} does not exist — /rewind lists the turns."
+        ));
+    }
+    let saved_to = match fork_to {
+        Some(path) => {
+            agent
+                .memory
+                .save(path)
+                .map_err(|e| format!("Saving the branch failed, nothing changed: {e}"))?;
+            Some(path.to_string())
+        }
+        None => None,
+    };
+    let before = agent.memory.messages.len();
+    let context_rebuild_failed = match agent.rewind_to_turn(turn) {
+        crate::RewindOutcome::Done(_) => false,
+        crate::RewindOutcome::ContextManaged => true,
+        crate::RewindOutcome::NoSuchTurn => return Err("Rewind not executed.".to_string()),
+    };
+    let left = agent.memory.messages.len();
+    Ok(RewindDone {
+        saved_to,
+        removed: before - left,
+        left,
+        context_rebuild_failed,
+    })
 }
 
 /// Bewegt eine Panel-Auswahl um `delta` (±1), begrenzt auf `[0, len-1]`.
@@ -4472,5 +4710,170 @@ done"#;
         assert!(app.shell_running.is_none());
         let text: String = app.lines.iter().map(text_of).collect::<Vec<_>>().join("\n");
         assert!(text.contains("Shell abgebrochen: $ cargo test"), "{text}");
+    }
+
+    fn all_text(app: &App) -> String {
+        app.lines.iter().map(text_of).collect::<Vec<_>>().join("\n")
+    }
+
+    /// An app whose agent has `turns` user turns (with an answer each).
+    fn app_mit_zuegen(turns: usize) -> App {
+        let mut app = app_bereit();
+        let agent = app.agent.as_mut().unwrap();
+        agent.memory = crate::ShortTermMemory::new(Some("sys"));
+        for n in 1..=turns {
+            agent.memory.add_user(&format!("frage {n}"));
+            agent
+                .memory
+                .add(serde_json::json!({"role": "assistant", "content": format!("antwort {n}")}));
+        }
+        app
+    }
+
+    fn tmp_dir(name: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("agentkit_tui_{name}_{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[test]
+    fn tui_slash_paritaet_befehle_sind_registriert_und_lokal() {
+        let mut app = app_bereit();
+        for name in ["undo", "rewind", "fork", "sessions", "permissions", "init"] {
+            assert!(
+                autocomplete::BUILTIN_SLASH.iter().any(|s| s.name == name),
+                "/{name} fehlt in BUILTIN_SLASH"
+            );
+        }
+        // Nothing here may reach the model; `init` is left out, it writes a file.
+        for cmd in ["/undo", "/rewind", "/fork", "/sessions", "/permissions"] {
+            assert!(app.handle_slash(cmd), "{cmd} wurde nicht lokal beantwortet");
+        }
+    }
+
+    #[test]
+    fn tui_undo_nimmt_die_letzte_datei_aenderung_zurueck() {
+        let mut app = app_bereit();
+        let ws = tmp_dir("undo");
+        let coding = crate::CodingTools::new(ws.to_str().unwrap(), false);
+        std::fs::write(ws.join("a.txt"), "alt").unwrap();
+        coding.write_file("a.txt", "neu").unwrap();
+        coding.write_file("b.txt", "frisch").unwrap();
+        app.coding = Some(coding.clone());
+
+        assert!(app.handle_slash("/undo list"));
+        assert_eq!(coding.checkpoint_count(), 2, "list must not undo");
+
+        assert!(app.handle_slash("/undo"));
+        assert!(!ws.join("b.txt").exists(), "new file removed again");
+        assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "neu");
+
+        assert!(app.handle_slash("/undo all"));
+        assert_eq!(std::fs::read_to_string(ws.join("a.txt")).unwrap(), "alt");
+        assert_eq!(coding.checkpoint_count(), 0);
+
+        assert!(app.handle_slash("/undo"));
+        assert!(all_text(&app).contains("No file change to undo."));
+        std::fs::remove_dir_all(&ws).ok();
+    }
+
+    #[test]
+    fn tui_undo_wartet_auf_das_ende_des_laufs() {
+        let (mut app, _done_tx) = app_mit_laufendem_auftrag();
+        let ws = tmp_dir("undo_busy");
+        let coding = crate::CodingTools::new(ws.to_str().unwrap(), false);
+        coding.write_file("a.txt", "x").unwrap();
+        app.coding = Some(coding.clone());
+
+        assert!(app.handle_slash("/undo"));
+        assert_eq!(coding.checkpoint_count(), 1, "nothing undone during a run");
+        assert!(ws.join("a.txt").exists());
+        std::fs::remove_dir_all(&ws).ok();
+    }
+
+    #[test]
+    fn tui_rewind_listet_und_kuerzt_den_verlauf() {
+        let mut app = app_mit_zuegen(3);
+
+        assert!(app.handle_slash("/rewind"));
+        let text = all_text(&app);
+        assert!(
+            text.contains("frage 1") && text.contains("frage 3"),
+            "{text}"
+        );
+        assert_eq!(app.agent.as_ref().unwrap().memory.messages.len(), 7);
+
+        assert!(app.handle_slash("/rewind 2"));
+        let mem = &app.agent.as_ref().unwrap().memory;
+        // system + turn 1 (user + assistant)
+        assert_eq!(mem.messages.len(), 3);
+        assert_eq!(mem.turn_starts().len(), 1);
+        assert!(all_text(&app).contains("Back before turn 2"));
+    }
+
+    #[test]
+    fn tui_rewind_auf_unbekannten_zug_aendert_nichts() {
+        let mut app = app_mit_zuegen(2);
+        for cmd in ["/rewind 0", "/rewind 3", "/rewind abc"] {
+            assert!(app.handle_slash(cmd));
+            assert_eq!(
+                app.agent.as_ref().unwrap().memory.messages.len(),
+                5,
+                "{cmd}"
+            );
+        }
+    }
+
+    #[test]
+    fn tui_fork_sichert_den_alten_ast_vor_dem_kuerzen() {
+        let mut app = app_mit_zuegen(3);
+        let dir = tmp_dir("fork");
+        let file = dir.join("ast.json");
+
+        assert!(app.handle_slash(&format!("/fork 2 {}", file.display())));
+
+        let saved = crate::ShortTermMemory::load(file.to_str().unwrap()).unwrap();
+        assert_eq!(saved.messages.len(), 7, "the old branch is complete");
+        assert_eq!(app.agent.as_ref().unwrap().memory.messages.len(), 3);
+
+        // A turn that does not exist writes no file.
+        let other = dir.join("nie.json");
+        assert!(app.handle_slash(&format!("/fork 9 {}", other.display())));
+        assert!(!other.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn tui_rewind_waehrend_des_laufs_wird_abgelehnt() {
+        let (mut app, _done_tx) = app_mit_laufendem_auftrag();
+        assert!(app.handle_slash("/rewind 1"));
+        assert!(all_text(&app).contains("A run is in progress"));
+    }
+
+    #[test]
+    fn tui_init_legt_agents_md_an_und_ueberschreibt_nichts() {
+        let mut app = app_bereit();
+        let ws = tmp_dir("init");
+        app.workspace_dir = ws.to_str().unwrap().to_string();
+        let file = ws.join(crate::PROJECT_INSTRUCTIONS);
+
+        assert!(app.handle_slash("/init"));
+        let created = std::fs::read_to_string(&file).unwrap();
+        assert!(created.contains("Guardrails"), "{created}");
+
+        std::fs::write(&file, "meins").unwrap();
+        assert!(app.handle_slash("/init"));
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "meins");
+        assert!(all_text(&app).contains("already exists"));
+        std::fs::remove_dir_all(&ws).ok();
+    }
+
+    #[test]
+    fn tui_permissions_zeigt_den_modus() {
+        let mut app = app_bereit();
+        app.set_mode(crate::SessionMode::Auto);
+        assert!(app.handle_slash("/permissions"));
+        assert!(all_text(&app).contains(crate::SessionMode::Auto.describe()));
     }
 }
