@@ -25,12 +25,7 @@ use super::{fmt_dauer, App, Overlay, AKTIV_MAX};
 /// Maximale sichtbare Zeilen im schwebenden Autocomplete-Popup.
 const POPUP_MAX_ROWS: usize = 8;
 
-/// Optionen im interaktiven Shell-Freigabe-Dialog.
-pub const APPROVAL_CHOICES: &[(&str, &str)] = &[
-    ("j", "Ausführen (einmalig)"),
-    ("a", "Auto-Modus für diese Sitzung aktivieren & ausführen"),
-    ("n", "Ablehnen (Esc)"),
-];
+pub const APPROVAL_CHOICES: &[&str] = &["Run once", "Auto for this session and run", "Reject"];
 
 /// Zeichnet einen kompletten Frame des Antigravity-Cockpits.
 pub fn draw_app(app: &mut App, f: &mut Frame) {
@@ -41,8 +36,8 @@ pub fn draw_app(app: &mut App, f: &mut Frame) {
 
     let input_lay = app.input.layout(input_avail(area.width));
     let input_h = if app.pending.is_some() {
-        // Freigabe-Karte statt Eingabezeile: Befehl + 3 Auswahlzeilen + Rahmen.
-        8u16.min(area.height.saturating_sub(4))
+        // Reserve room for the wrapped command above the choices.
+        (area.height / 2).max(8).min(area.height.saturating_sub(4))
     } else {
         (input_lay.rows.len().min(8) as u16 + 2).min(area.height.saturating_sub(4))
     };
@@ -71,9 +66,13 @@ pub fn draw_app(app: &mut App, f: &mut Frame) {
         draw_composer(app, f, chunks[3], input_lay);
     }
     draw_status_footer(app, f, chunks[4]);
+    // Keyboard focus is on the approval card, even when an overlay was open.
+    if app.pending.is_some() {
+        return;
+    }
 
     // Schwebendes Autocomplete-Popup direkt über dem Composer.
-    if app.pending.is_none() && app.overlay.is_none() {
+    if app.overlay.is_none() {
         if let Some(popup) = &app.popup {
             draw_autocomplete_popup(app, f, popup, chunks[3]);
         }
@@ -488,49 +487,16 @@ fn draw_composer(app: &App, f: &mut Frame, area: Rect, lay: InputLayout) {
 
 // ------------------------------------------------------------ Freigabe-Karte
 
-fn draw_approval_card(app: &App, f: &mut Frame, area: Rect) {
+fn draw_approval_card(app: &mut App, f: &mut Frame, area: Rect) {
     let t = &app.theme;
     let Some((cmd, _)) = &app.pending else {
         return;
     };
-
-    let mut lines: Vec<Line<'static>> = vec![
-        Line::from(vec![
-            Span::styled("  $ ", bold(t.warning)),
-            Span::styled(
-                format!(
-                    " {} ",
-                    one_line(cmd, usize::from(area.width).saturating_sub(10))
-                ),
-                Style::default().fg(t.text).bg(t.surface_code),
-            ),
-        ]),
-        Line::default(),
-    ];
-
-    for (idx, (key, label)) in APPROVAL_CHOICES.iter().enumerate() {
-        let selected = idx == app.approval_sel;
-        let ptr = if selected { "  ❯ " } else { "    " };
-        let row_style = if selected {
-            Style::default()
-                .fg(t.text)
-                .bg(t.surface_select)
-                .add_modifier(Modifier::BOLD)
-        } else {
-            fg(t.text_dim)
-        };
-        let key_col = match *key {
-            "j" => t.success,
-            "a" => t.warning,
-            _ => t.error,
-        };
-        lines.push(Line::from(vec![
-            Span::styled(ptr, bold(t.accent)),
-            Span::styled(format!("[{key}] "), bold(key_col)),
-            Span::styled((*label).to_string(), row_style),
-        ]));
-    }
-
+    let hint = if app.approval_armed {
+        " Enter confirm · ↑↓ select · Esc reject "
+    } else {
+        " Enter select · ↑↓ choose · Esc reject "
+    };
     let block = Block::default()
         .borders(Borders::ALL)
         .border_type(BorderType::Rounded)
@@ -538,14 +504,45 @@ fn draw_approval_card(app: &App, f: &mut Frame, area: Rect) {
             " ⚠ Shell-Freigabe erforderlich ",
             bold(t.warning),
         ))
-        .title_bottom(Line::from(Span::styled(
-            " ↑↓ wählen · Enter bestätigen · j / a / n ",
-            fg(t.muted),
-        )))
+        .title_bottom(Span::styled(hint, fg(t.muted)))
         .border_style(fg(t.warning))
         .style(Style::default().bg(t.surface_popup));
 
-    f.render_widget(Paragraph::new(lines).block(block), area);
+    // Keep the choices visible while paging through the wrapped command.
+    let inner = block.inner(area);
+    let height = inner.height.saturating_sub(APPROVAL_CHOICES.len() as u16);
+    if height == 0 || inner.width == 0 {
+        f.render_widget(block, area);
+        return;
+    }
+    let command = Paragraph::new(cmd.as_str())
+        .style(fg(t.text).bg(t.surface_code))
+        .wrap(Wrap { trim: false });
+    let rows = command.line_count(inner.width);
+    let pages = rows.div_ceil(usize::from(height)).max(1);
+    app.approval_page = app.approval_page.min((pages - 1) as u16);
+    let block = if pages > 1 {
+        let page = usize::from(app.approval_page) + 1;
+        block.title_top(Line::from(format!(" PgUp/PgDn {page}/{pages} ")).right_aligned())
+    } else {
+        block
+    };
+    f.render_widget(block, area);
+    let offset = app.approval_page.saturating_mul(height);
+    f.render_widget(
+        command.scroll((offset, 0)),
+        Rect::new(inner.x, inner.y, inner.width, height),
+    );
+    for (idx, label) in APPROVAL_CHOICES.iter().enumerate() {
+        let selected = app.approval_armed && idx == app.approval_sel;
+        let line = if selected {
+            Line::styled(format!(" ❯ {label}"), bold(t.accent).bg(t.surface_select))
+        } else {
+            Line::styled(format!("   {label}"), fg(t.text_dim))
+        };
+        let y = inner.y + height + idx as u16;
+        f.render_widget(line, Rect::new(inner.x, y, inner.width, 1));
+    }
 }
 
 // ---------------------------------------------------------- Cockpit-Fußzeile
