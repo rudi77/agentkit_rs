@@ -710,13 +710,12 @@ sonst:
   *in* `build_coding_agent`, und eine `ToolRegistry` lässt sich nicht mit einer zweiten
   verschmelzen. Der Aufruf sitzt vor `mcp.apply`, damit das Tool automatisch Teil der
   MCP-freien Basis-Registry ist und ein `/mcp`-Toggle überlebt.
-- **Context-Management über ctxman (Feature `ctxman`, `--ctx DIR`).** Ersetzt die naive
-  Compaction durch das volle ctxman-Modell aus `../ctxman_rs`: Watermarks (soft ⇒ Minor GC
-  mit verlustfreier Externalisierung großer Tool-Ergebnisse in einen Blob Store, hard ⇒
-  LLM-Compaction mit vorgelagerter Fact-Promotion), das `expand_context_ref`-Tool (Page
-  Fault) und Snapshot-Persistenz des kompletten Kontexts. Promotete Fakten landen als
-  JSONL im `LongTermMemory`-Format (mit `--memory` direkt in der `recall`-Datei). Siehe
-  `src/context.rs`.
+- **Managed context with ctxman** (feature `ctxman`, `--ctx DIR`). The
+  [ctxman library](../ctxman_rs) can move large tool results into a blob
+  store and let the model fetch them with `expand_context_ref`. It can also
+  summarize older context and promote facts before replacing the source
+  segments. Persistent sessions store a snapshot and write promoted facts
+  to `DIR/facts.jsonl` by default. See [the adapter](src/context.rs).
 
 ## In 12 Zeilen (ohne Netz, FakeLlm)
 
@@ -786,17 +785,18 @@ agentkit --demo "3 + 4"              # Demo-Modus erzwingen (kein Key nötig)
 agentkit config show                 # Konfiguration prüfen (~/.agentkit/config.json)
 ```
 
-Wichtige Optionen (wie die Python-CLI): `-w/--workspace`, `-s/--strategy react|plan|plain|plan_execute`,
-`--skills DIR`, `--agents DIR` (Custom-Rollen als `*.md`),
-`--session FILE` (Verlauf laden/speichern — Resume über Prozessgrenzen),
-`--ctx DIR`/`--ctx-budget N` (ctxman-Kontext-Management, Feature `ctxman`),
-`--provider auto|azure|openai|openai/responses|anthropic|demo` (`openai/responses`: fest Responses API, `--wire-api chat` dazu = Fehler), `--max-steps N`, `--token-limit N`, `--no-subagents`,
-`--swarm` (dynamische Agenten-Schwärme zuschalten — siehe
-[`../agentkit_swarm`](../agentkit_swarm/README.md#dynamischer-schwarm-zur-laufzeit--das-swarm-tool)),
-`-y/--yes` (Shell ohne Rückfrage), `--steps`, `--no-color`, `-p/--print`, für MCP
-`--mcp-config FILE`, `--mcp NAME` (mehrfach) und `--no-mcp` (siehe **MCP** unten), sowie
-für per-Agent-Config `--system TEXT`, `--system-file FILE` und `--profile FILE`
-(Config-Bündel je Pipe-Stage — siehe **Pro-Agent-Config** unten).
+Common options include `-w/--workspace`, `-s/--strategy` (`react` or `plan_execute`),
+`--skills DIR`, `--agents DIR` (custom roles in `*.md` files), `--session FILE`
+(save and resume history across processes), `--ctx DIR` and `--ctx-budget N`
+(managed context with the `ctxman` feature). Use `--tools none` for text-only tasks.
+Choose a provider with `--provider auto|azure|openai|openai/responses|anthropic|demo`.
+The `openai/responses` provider requires the Responses API and rejects `--wire-api chat`.
+Set limits with `--max-steps N` and `--token-limit N`. Use `--no-subagents` to
+disable delegation or `--swarm` to enable [dynamic swarms](../agentkit_swarm/README.md#dynamischer-schwarm-zur-laufzeit--das-swarm-tool).
+Other options include `-y/--yes` (skip approval prompts), `--steps`, `--no-color`,
+`-p/--print`, `--mcp-config FILE`, `--mcp NAME` (repeatable), `--no-mcp`,
+`--system TEXT`, `--system-file FILE` and `--profile FILE` (settings for one pipeline stage).
+
 Slash-Befehle in der Session: `/help /clear /reset /plan /tools /skills /agents /export /context /model /compact
 /sessions /rewind /fork /mcp /exit`.
 `Ctrl-C` bricht die laufende Aufgabe kooperativ ab (zweimal = beenden).
@@ -871,7 +871,7 @@ Diese Optionen machen agentkit zu einem Baustein wie `grep`, `jq` oder `xargs`.
 
 | Option | Wirkung |
 |---|---|
-| `--tools none` | Reiner Modell-Aufruf: keine Werkzeuge, keine MCP-Server, keine Projekt-Instruktionen, keine Rückfrage, Strategie `plain`. Das ist die schnelle und billige Variante für Filter wie Übersetzen oder Zusammenfassen. |
+| `--tools none` | Run a text filter without coding tools, MCP servers or project instructions. Omit `--ctx DIR` as well, since it can register `expand_context_ref`. |
 | `--tools LISTE` | Nur diese Werkzeuge, zum Beispiel `read_file,grep,glob_files` oder `read_only`. Die Schreibweise ist dieselbe wie bei Rollen, Claude-Code-Namen (`Read`, `Grep`) werden übersetzt. Unbekannte Namen stehen als Warnung auf stderr. |
 | `--check` | Ja/Nein-Prüfung. Exit `0` heißt Ja, Exit `1` heißt Nein, die Begründung steht auf stderr, stdout bleibt leer wie bei `grep -q`. Intern ist es ein festes Schema `{ergebnis, begruendung}`. |
 | `--schema FILE` | Antwort als JSON nach einem JSON-Schema. Erfüllt das Schema die Regeln der Anbieter (jedes Objekt `additionalProperties: false`, alle Felder in `required`, keine Zahlen- oder Längengrenzen), erzwingt der Anbieter die Struktur selbst: OpenAI/Azure über `response_format` (`json_schema`, strikt), Anthropic über `output_config.format`. Sonst prüft agentkit die Antwort (`src/schema.rs`) und wiederholt sie bis zu `--json-retries` Mal, jeweils mit den Verstößen als Rückmeldung. Gelingt das nicht, endet der Lauf mit Exit `4`. |
@@ -1010,7 +1010,6 @@ gelesen (Frontmatter = Einstellungen, Text = System-Prompt); eine Datei taugt so
 {
   "system": "Du extrahierst Struktur. Antworte NUR mit gültigem JSON, keine Prosa.",
   // "system_file": "prompts/extractor.md",   // Alternative: Prompt aus Datei
-  "strategy": "plain",           // react | plan | plain | plan_execute
   // nur für plan_execute (alle optional): Feintuning des Phasen-Treibers
   // "strategy_params": { "max_plan_steps": 12, "plan_max_steps": 4,
   //                      "step_max_steps": 20, "reflect": true,
@@ -1023,7 +1022,6 @@ gelesen (Frontmatter = Einstellungen, Text = System-Prompt); eine Datei taugt so
   "no_mcp":   false,
   "no_subagents": false,
   "workspace": ".",
-  "memory":   "./mem/extractor.jsonl",
   "max_steps": 80,
   "format":   "json",            // text | json | stream-json
   "dry_run":  false,
@@ -1042,14 +1040,12 @@ cat src/lib.rs \
  | agentkit -p --profile agents/writer.json    "Schreibe einen Markdown-Report"
 ```
 
-Wichtig: `--system`/`--system-file`/`profile.system` **ERSETZEN** den eingebauten
-System-Prompt — dein Text ist dann der ganze Prompt, ohne Coding-Anleitung, ohne
-Shell-Hinweis, ohne Sub-Agenten-Block und ohne den Prosateil der `AGENTS.md` (deren
-Leitplanken bleiben — sie beschreiben das Werkzeug, nicht die Arbeitsweise). Es gibt genau einen
-System-Prompt, und du entscheidest, ob es der eingebaute oder deiner ist. Für reine
-LLM-Transform-Stages ist das genau richtig (kombiniert mit `"strategy": "plain"`);
-brauchst du dort Werkzeuge, schreib die nötigen Hinweise selbst hinein — etwa welche
-Shell dich erwartet.
+An explicit system prompt (`--system`, `--system-file` or the profile's `system`
+field) replaces the built-in coding instructions, shell hints, subagent guidance
+and prose from `AGENTS.md`. Tool guardrails still apply. For text transformations,
+use `"tools": "none"` in the profile or `--tools none` on the command line.
+Leave the context directory unset to keep `expand_context_ref` out of the tool list.
+If the stage needs tools, describe how to use them in the prompt.
 
 Die übrigen Optionen (`--workspace`, `--provider`, `--skills`, `--agents`,
 `--max-steps`, `--no-subagents`, `-y`, `--steps`, `--no-color`, `--demo`, `--tui`) sind
@@ -1130,11 +1126,10 @@ agentkit completions powershell | Out-String | Invoke-Expression
 agentkit completions powershell >> $PROFILE
 ```
 
-Vervollständigt werden Flags samt Werten (`--strategy` → `react|plan|plain|plan_execute`,
-`--provider` → `auto|azure|openai|openai/responses|anthropic|demo`, `--format` → `text|json`) sowie Datei-/
-Verzeichnispfade für `-w/--workspace`, `--skills`, `--profile`, `--mcp-config` etc. Die
-`install.sh`/`install.ps1`-Skripte richten die passende Completion beim Rust-Build
-automatisch ein (best effort).
+The scripts suggest options, values and paths for flags such as
+`--workspace`, `--skills`, `--profile` and `--mcp-config`. Suggestions vary
+by shell. The `install.sh` and `install.ps1` scripts try to set up completions
+during the Rust build.
 
 ### PDF lesen — `read-pdf` (Feature `pdf`)
 
@@ -1273,11 +1268,12 @@ verlustbehaftet und wirft irgendwann Relevantes weg. Mit dem Feature `ctxman` ü
 der Rust-Port aus [`../ctxman_rs`](../ctxman_rs) das Kontext-Management
 (`--ctx DIR`, Budget via `--ctx-budget N`):
 
-- **Watermarks statt harter Grenze:** bei 60 % des Budgets externalisiert ein **Minor GC**
-  große Tool-Ergebnisse verlustfrei in einen Blob Store (im Kontext bleibt Summary +
-  Referenz); bei 80 % läuft ein **Major GC** — LLM-Compaction mit vorgelagerter
-  **Fact-Promotion** (dauerhafte Fakten landen als JSONL im `LongTermMemory`-Format;
-  mit `--memory FILE` direkt in der `recall`-Datei).
+- **Watermarks.** By default, minor collection starts at 60% of the budget.
+  It moves large tool results into a blob store and leaves a summary and
+  reference in the context. At 80%, major collection summarizes older content.
+  With `--ctx DIR`, promoted facts go to `DIR/facts.jsonl` in the
+  `LongTermMemory` format by default. The deprecated `--memory FILE` option
+  redirects those writes to the legacy file used by `recall`.
 - **Page Fault:** über das Tool `expand_context_ref` holt sich das Modell ausgelagerte
   Inhalte bei Bedarf vollständig zurück.
 - **Snapshot-Resume:** der komplette Kontext (inkl. Blob-Referenzen) liegt als
