@@ -949,9 +949,9 @@ mod tests {
     /// Eine Endpunkt-Identität (Zugangsdaten/Query-String) trennt den
     /// Cache-Schlüssel; ohne sie bleibt er wie bisher.
     #[test]
-    fn cache_key_trennt_nur_mit_identitaet() {
+    fn cache_key_changes_only_with_identity() {
         let args = Args::parse(&[]);
-        let ohne = job_cache_key(&args, "openai:m @ http://h/v1", None, None, "t");
+        let plain = job_cache_key(&args, "openai:m @ http://h/v1", None, None, "t");
         let a = job_cache_key(
             &args,
             "openai:m @ http://h/v1",
@@ -966,9 +966,9 @@ mod tests {
             None,
             "t",
         );
-        assert_ne!(ohne, a);
+        assert_ne!(plain, a);
         assert_ne!(a, b);
-        let bisher = agentkit::cache_key(&[
+        let previous = agentkit::cache_key(&[
             "agentkit-cache-v1",
             "openai:m @ http://h/v1",
             args.system.as_deref().unwrap_or(""),
@@ -978,6 +978,6 @@ mod tests {
             "",
             "t",
         ]);
-        assert_eq!(ohne, bisher);
+        assert_eq!(plain, previous);
     }
 }

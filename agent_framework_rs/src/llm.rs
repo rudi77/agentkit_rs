@@ -458,6 +458,9 @@ mod openai {
         /// Ein Query-String in `base_url` (`…/v1?x=1`) bleibt erhalten und
         /// steht in der Request-URL hinter dem Pfad.
         pub fn compatible(base_url: &str, api_key: &str, model: &str) -> Self {
+            // Ein Fragment geht nie auf die Leitung; dahinter angehängt
+            // verschluckte es den Pfad.
+            let base_url = base_url.split('#').next().unwrap_or(base_url);
             let (root, query) = match base_url.split_once('?') {
                 Some((root, query)) if !query.is_empty() => (root, format!("?{query}")),
                 Some((root, _)) => (root, String::new()),
@@ -833,7 +836,16 @@ mod openai {
                 }
                 message
             }
-            other => format!("Netzwerkfehler: {other}"),
+            // Nicht `{other}`: ureq hängt die volle URL an, samt Zugangsdaten
+            // und Query-String der Basis-URL.
+            ureq::Error::Transport(t) => format!(
+                "Netzwerkfehler ({}){}{}",
+                t.kind(),
+                t.message().map(|m| format!(": {m}")).unwrap_or_default(),
+                t.url()
+                    .map(|u| format!(" — {}", crate::config::url_for_display(u.as_str())))
+                    .unwrap_or_default()
+            ),
         }
     }
 
@@ -1078,6 +1090,27 @@ mod openai {
             let llm = OpenAiLlm::compatible("http://h/v1/", "", "m");
             assert_eq!(llm.endpoint(), "http://h/v1/chat/completions");
             assert_eq!(responses(llm).endpoint(), "http://h/v1/responses");
+        }
+
+        /// Ein Fragment fällt weg, allein wie hinter dem Query-String.
+        #[test]
+        fn base_url_fragment_is_dropped() {
+            let llm = OpenAiLlm::compatible("http://h/v1#f", "", "m");
+            assert_eq!(llm.endpoint(), "http://h/v1/chat/completions");
+            assert_eq!(responses(llm).endpoint(), "http://h/v1/responses");
+            let llm = OpenAiLlm::compatible("http://h/v1?x=1#f", "", "m");
+            assert_eq!(llm.endpoint(), "http://h/v1/chat/completions?x=1");
+            assert_eq!(responses(llm).endpoint(), "http://h/v1/responses?x=1");
+        }
+
+        /// Ein Netzwerkfehler nennt die URL ohne Zugangsdaten und Query-String.
+        #[test]
+        fn transport_error_hides_userinfo_and_query() {
+            // Port 1 auf localhost: Verbindung abgelehnt, ohne Netz.
+            let llm = OpenAiLlm::compatible("http://u:geheim@127.0.0.1:1/v1?token=t", "", "m");
+            let err = llm.complete(&ask(), None).unwrap_err();
+            assert!(err.starts_with("Netzwerkfehler"), "{err}");
+            assert!(!err.contains("geheim") && !err.contains("token"), "{err}");
         }
 
         /// Das Label zeigt weder Zugangsdaten noch Query-String.

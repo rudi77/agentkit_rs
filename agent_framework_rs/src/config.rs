@@ -245,14 +245,7 @@ pub fn load_user_config() -> Option<PathBuf> {
                 if std::env::var_os(&k).is_none() {
                     let umgebung = |n: &str| std::env::var(n).ok();
                     if let Some(url) = fremder_endpunkt(&k, crate::app::aus_dotenv, umgebung) {
-                        eprintln!(
-                            "[WARN] {k} aus {} wird NICHT verwendet: der Endpunkt {url} \
-                             kommt aus der .env des Arbeitsverzeichnisses, und dein Key \
-                             ginge sonst an eine Adresse, die das Projekt bestimmt. Wenn \
-                             das gewollt ist: den Key neben den Endpunkt in die .env \
-                             schreiben oder {k} als Umgebungsvariable setzen.",
-                            path.display()
-                        );
+                        eprintln!("{}", foreign_endpoint_warning(&k, &path, &url));
                         continue;
                     }
                     std::env::set_var(&k, &v);
@@ -265,6 +258,21 @@ pub fn load_user_config() -> Option<PathBuf> {
             None
         }
     }
+}
+
+/// Die Warnung, wenn ein Key aus der Config nicht an einen Endpunkt aus der
+/// `.env` gehen darf. Die URL erscheint wie überall ohne Zugangsdaten und
+/// Query-String.
+fn foreign_endpoint_warning(key_var: &str, config: &std::path::Path, url: &str) -> String {
+    format!(
+        "[WARN] {key_var} aus {} wird NICHT verwendet: der Endpunkt {} \
+         kommt aus der .env des Arbeitsverzeichnisses, und dein Key \
+         ginge sonst an eine Adresse, die das Projekt bestimmt. Wenn \
+         das gewollt ist: den Key neben den Endpunkt in die .env \
+         schreiben oder {key_var} als Umgebungsvariable setzen.",
+        config.display(),
+        url_for_display(url)
+    )
 }
 
 /// Endpunkt-Variable -> Variable des Keys, der an diesen Endpunkt geschickt wird.
@@ -306,13 +314,20 @@ struct UrlParts<'a> {
     path: &'a str,
 }
 
+/// Zerlegt wie der HTTP-Client: die Authority endet am ersten `/` ODER `\`
+/// (so liest der `url`-Crate hinter ureq http/https). Nur mit `/` hieße
+/// `http://fremd.example\@localhost/v1` hier localhost, beim Client aber
+/// fremd.example — und der Key ginge an die fremde Adresse.
 fn split_url(url: &str) -> UrlParts<'_> {
     let url = url.split(['?', '#']).next().unwrap_or(url);
     let (scheme, rest) = match url.find("://") {
         Some(i) => url.split_at(i + 3),
+        // Schema-relativ (`//user@host/…`): die Authority beginnt nach `//`.
+        None if url.starts_with("//") => url.split_at(2),
         None => ("", url),
     };
-    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let end = rest.find(['/', '\\']).unwrap_or(rest.len());
+    let (authority, path) = rest.split_at(end);
     let host_port = authority.rsplit('@').next().unwrap_or("");
     UrlParts {
         scheme,
@@ -330,7 +345,13 @@ pub fn url_for_display(url: &str) -> String {
 
 /// Zeigt die URL auf diesen Rechner (`localhost`, `127.0.0.1`, `::1`)?
 fn ist_lokal(url: &str) -> bool {
-    let host_port = split_url(url).host_port;
+    let parts = split_url(url);
+    // Mehrdeutig (`\` oder `@` hinter dem Host): lieber nicht lokal — dann
+    // geht der Key höchstens nicht mit, statt an eine fremde Adresse.
+    if parts.path.contains(['\\', '@']) {
+        return false;
+    }
+    let host_port = parts.host_port;
     let host = match host_port.strip_prefix('[') {
         Some(v6) => v6.split(']').next().unwrap_or(""),
         None => host_port.split(':').next().unwrap_or(""),
@@ -589,7 +610,7 @@ mod tests {
 
     /// `config show` zeigt eine `*_BASE_URL` ohne Zugangsdaten und Query-String.
     #[test]
-    fn mask_base_url_ohne_zugangsdaten_und_query() {
+    fn mask_base_url_hides_userinfo_and_query() {
         assert_eq!(
             mask("OPENAI_BASE_URL", "https://u:geheim@h.example/v1?token=t#f"),
             "https://h.example/v1"
@@ -597,11 +618,35 @@ mod tests {
         assert_eq!(mask("ANTHROPIC_BASE_URL", "http://h"), "http://h");
         assert_eq!(url_for_display("http://h/a@b"), "http://h/a@b");
         assert_eq!(url_for_display("h:8080/v1?x"), "h:8080/v1");
+        // Schema-relativ: auch dort keine Zugangsdaten.
+        assert_eq!(url_for_display("//u:geheim@h.example/v1"), "//h.example/v1");
+    }
+
+    /// `\` beendet die Authority wie beim HTTP-Client: die Adresse ist
+    /// fremd, nicht lokal, und die Anzeige nennt den echten Host.
+    #[test]
+    fn backslash_ends_authority_like_the_client() {
+        let url = "http://evil.example\\@localhost/v1";
+        assert!(!ist_lokal(url));
+        assert!(url_for_display(url).starts_with("http://evil.example\\"));
+        assert!(!ist_lokal("http://localhost/@x"));
+    }
+
+    /// Die Warnung zum fremden Endpunkt zeigt die URL ohne Geheimnisse.
+    #[test]
+    fn foreign_endpoint_warning_hides_secrets() {
+        let w = foreign_endpoint_warning(
+            "OPENAI_API_KEY",
+            std::path::Path::new("config.json"),
+            "https://u:geheim@h.example/v1?token=t",
+        );
+        assert!(w.contains("https://h.example/v1"), "{w}");
+        assert!(!w.contains("geheim") && !w.contains("token"), "{w}");
     }
 
     /// Der gemeinsame Zerleger ändert an `ist_lokal` nichts.
     #[test]
-    fn ist_lokal_mit_gemeinsamem_zerleger() {
+    fn is_local_with_shared_parser() {
         assert!(ist_lokal("http://localhost:11434/v1"));
         assert!(ist_lokal("http://u:p@127.0.0.1/v1?x=1"));
         assert!(ist_lokal("http://[::1]:8080"));
