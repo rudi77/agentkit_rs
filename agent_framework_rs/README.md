@@ -461,17 +461,22 @@ sonst:
   erkennt. `general` und Rollen ohne `tools:` bekommen weiter alle. Ein unbekannter
   `subagent_type` ist ein weicher Fehler mit der Liste der gültigen Typen, kein stiller
   `general`. Frontmatter wird auch hinter einem UTF-8-BOM oder Leerzeilen erkannt.
-- **Selbstverifikation `--verify`** (`AgentBuilder::verify_before_final`, kein
-  Python-Pendant). Will das Modell nach `write_file`/`edit_file` abschließen, ohne
-  danach einen `run_shell`-Check ausgeführt zu haben, injiziert der Loop einmalig
-  `VERIFY_NUDGE` als User-Nachricht und läuft weiter, statt zu beenden. Motiviert
-  von den Agent-Benchmarks (`../agent_benchmarks`): dominantes Fehlermuster dort
-  waren unverifizierte „Fertig"-Meldungen. Default aus; interaktiv (TUI) immer aus.
-  Die Buchführung dafür (offene Pflicht, grüner Lauf seit der letzten Änderung,
-  Schreibvorgänge, Zahl der Einwürfe, Signale aus Delegation und Hintergrund,
-  Auswertung der Shell-Ergebnisse) steht im eigenen Struct `Pruefpflicht`
-  (`src/agent/pruefpflicht.rs`) statt als lose Variablen im Loop; die Werkzeugnamen
-  sind dort feste Konstanten.
+- **Verification with `--verify`** (`AgentBuilder::verify_before_final`, Rust only).
+  After `write_file` or `edit_file` the agent asks for a check before finishing.
+  A successful test command via `run_shell` counts. A directory listing does
+  not. The agent can repeat the reminder up to three times in total, never on
+  the last step. Verification is off by default.
+  To use other tools, import `agentkit::tools::VerificationRole` and call
+  `tools.declare_verification("apply_patch", VerificationRole::Write)` or
+  `tools.declare_verification("lint", VerificationRole::Check)`. Dedicated checks
+  should return a nonempty result on success and report failure with `Err`,
+  `ERROR:` or a nonzero `exit=` status. Use `Shell` for a tool with the same
+  command and result format as `run_shell`, or `Ignore` to remove a built-in role.
+  In a batch using a custom write, check or shell role, a check counts only
+  if it runs sequentially after the last write. With built-in roles alone,
+  the original behavior applies and a successful test in the same batch
+  counts regardless of order. Dry-run placeholders never count as checks.
+  These settings do not change dry-run permissions.
 - **Delegation als Default statt Selbst-Lesen** (kein Python-Pendant), auf zwei Ebenen:
   1. Der Coding-Prompt ist keine Konstante mehr, sondern `coding::coding_system(delegierend)`.
      Mit vorhandenem `task`-Tool ersetzt die delegierende Orientierungsregel die alte
