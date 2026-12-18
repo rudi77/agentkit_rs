@@ -488,6 +488,11 @@ sonst:
   nur seine finale Antwort kommt zurück. Der Preis ist ehrlich zu nennen — in Summe mehr
   Tokens und mehr parallele Anfragen; auf einem knapp bemessenen Deployment steigt dadurch
   der Rate-Limit-Druck.
+- **Distinct sub-agent sources.** Python labels each helper with its role and the
+  first 24 characters of its normalized prompt. Rust keeps the first such label
+  on an event bus and numbers collisions (e.g. `explorer:[2]Read only`). This keeps
+  context snapshots and token counts separate in traces for both synchronous and
+  background tasks. The number is independent of the background job ID.
 - **Hintergrund-Sub-Agenten** (`task` mit `run_in_background: true`, `src/background.rs`,
   kein Python-Pendant). Der Aufruf kehrt sofort mit einer ID zurück (`bg-1`, …), der
   Sub-Agent läuft in einem eigenen Thread, und sein Ergebnis landet in einer Mailbox des
