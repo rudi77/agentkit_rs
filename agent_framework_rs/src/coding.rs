@@ -49,17 +49,13 @@ const FUNDSTELLE: &str = "Nenne bei jeder Aussage aus dem Dokument die Fundstell
      bzw. Zeilen aus dem Kopf des Abschnitts (pages/lines) — und schreib nichts, was dort \
      nicht steht.";
 
-/// Liest eine Datei für `grep` — oder `None`, wenn sie zu groß oder binär ist.
-///
-/// Erst der Kopf, dann der Rest: die Binär-Erkennung braucht nur die ersten paar
-/// Kilobyte, und eine 1,9-MB-PNG (Assets liegen nicht in `IGNORE`) soll nicht
-/// komplett in den Speicher wandern, nur um danach verworfen zu werden. Kriterium
-/// wie bei `grep -I`: ein NUL-Byte im Kopf. Ohne das lieferte `grep` Treffer aus
-/// `.so`/`.png`-Dateien, die als Zeichensalat in der Historie landen.
-fn read_searchable(path: &Path) -> Option<Vec<u8>> {
+/// Count size skips separately so `grep` can report incomplete searches.
+/// A NUL in the header identifies binary files without reading the whole file.
+fn read_searchable(path: &Path, oversized: &mut usize) -> Option<Vec<u8>> {
     use std::io::Read;
     let mut file = std::fs::File::open(path).ok()?;
     if file.metadata().ok()?.len() > GREP_MAX_FILE_BYTES {
+        *oversized += 1;
         return None;
     }
     let mut bytes = vec![0u8; BINARY_SNIFF_BYTES];
@@ -870,7 +866,8 @@ impl CodingTools {
         Ok(out)
     }
 
-    /// Durchsucht Dateiinhalte per Regex; liefert `pfad:zeile: text` je Treffer.
+    /// Return regex matches as `path:line: text`, preceded by a count of any
+    /// files skipped for size before the search stopped.
     pub fn grep(
         &self,
         pattern: &str,
@@ -900,7 +897,8 @@ impl CodingTools {
             root.clone()
         };
         let mut hits: Vec<String> = Vec::new();
-        for file in &files {
+        let mut oversized = 0;
+        'files: for file in &files {
             // Pro Datei, weil das Lesen großer Treffermengen der teure Teil ist.
             if stopped(cancel.as_ref()) {
                 return Ok(CANCELLED_RESULT.to_string());
@@ -908,7 +906,7 @@ impl CodingTools {
             if !glob_match(glob, &rel_str(file, &glob_basis)) {
                 continue;
             }
-            let Some(bytes) = read_searchable(file) else {
+            let Some(bytes) = read_searchable(file, &mut oversized) else {
                 continue;
             };
             let text = String::from_utf8_lossy(&bytes);
@@ -918,13 +916,16 @@ impl CodingTools {
                     let snippet: String = line.trim().chars().take(200).collect();
                     hits.push(format!("{rel}:{}: {snippet}", i + 1));
                     if hits.len() >= limit {
-                        return Ok(format!(
-                            "{}\n…(abgeschnitten bei {limit} Treffern)",
-                            hits.join("\n")
-                        ));
+                        hits.push(format!("…(match limit: {limit})"));
+                        break 'files;
                     }
                 }
             }
+        }
+        // Keep the warning visible even if the context truncates a long result.
+        if oversized > 0 {
+            let mib = GREP_MAX_FILE_BYTES / (1024 * 1024);
+            hits.insert(0, format!("(Skipped files over {mib} MiB: {oversized})"));
         }
         Ok(if hits.is_empty() {
             "(keine Treffer)".to_string()
@@ -2939,6 +2940,39 @@ mod tests {
             assert_eq!(ct.read_file(abs.to_str().unwrap()).unwrap(), "a");
         }
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn grep_reports_an_oversized_file_instead_of_no_matches() {
+        let dir = temp_ws("grep_size");
+        let ct = CodingTools::new(dir.to_str().unwrap(), false);
+        std::fs::File::create(dir.join("large.txt"))
+            .unwrap()
+            .set_len(GREP_MAX_FILE_BYTES + 1)
+            .unwrap();
+
+        let result = ct.grep("needle", "large.txt", "**/*", 10).unwrap();
+        assert_eq!(result, "(Skipped files over 2 MiB: 1)");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn grep_counts_only_oversized_candidates_before_the_hit_limit() {
+        let dir = temp_ws("grep_limit");
+        let ct = CodingTools::new(dir.to_str().unwrap(), false);
+        for name in ["a.txt", "b.txt", "c.log", "z.txt"] {
+            std::fs::File::create(dir.join(name))
+                .unwrap()
+                .set_len(GREP_MAX_FILE_BYTES + 1)
+                .unwrap();
+        }
+        std::fs::write(dir.join("d.txt"), b"\0needle").unwrap();
+        std::fs::write(dir.join("e.txt"), "needle").unwrap();
+
+        let result = ct.grep("needle", ".", "**/*.txt", 1).unwrap();
+        assert_eq!(result.lines().next(), Some("(Skipped files over 2 MiB: 2)"));
+        assert!(result.contains("e.txt:1: needle"), "{result}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
