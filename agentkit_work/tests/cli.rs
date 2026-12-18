@@ -8,7 +8,9 @@ use std::sync::{Arc, Mutex};
 
 use agentkit::testing::FakeLlm;
 use agentkit::{new_cancel, Chunk, ExitCode, Llm};
-use agentkit_work::{dispatch_with_io, ClaimText, GraphGateway, WorkCliDeps, WorkProvenance};
+use agentkit_work::{
+    dispatch_with_io, ClaimText, GraphGateway, LlmBuilder, WorkCliDeps, WorkProvenance,
+};
 use serde_json::{json, Value};
 
 /// Test-Doppelgänger für [`GraphGateway`] (Duplikat-Begründung siehe
@@ -63,7 +65,7 @@ fn args(parts: &[&str]) -> Vec<String> {
 /// Tests keine Aufräum-Logik für die Closure brauchen (der Prozess endet
 /// nach dem Testlauf ohnehin).
 fn deps_with(llm: Arc<dyn Llm>) -> WorkCliDeps<'static> {
-    let f: &'static dyn Fn(&str, bool) -> Result<Arc<dyn Llm>, String> =
+    let f: &'static LlmBuilder<'static> =
         Box::leak(Box::new(move |_p: &str, _demo: bool| Ok(llm.clone())));
     WorkCliDeps {
         llm: f,
@@ -3441,11 +3443,10 @@ fn run_baut_das_llm_vor_der_sperre() {
         .join("work.lock");
     let gesperrt = Arc::new(std::sync::Mutex::new(None));
     let merker = gesperrt.clone();
-    let f: &'static dyn Fn(&str, bool) -> Arc<dyn Llm> =
-        Box::leak(Box::new(move |_p: &str, _demo: bool| {
-            *merker.lock().unwrap() = Some(lock.exists());
-            Arc::new(FakeLlm::new(vec![])) as Arc<dyn Llm>
-        }));
+    let f: &'static LlmBuilder<'static> = Box::leak(Box::new(move |_p: &str, _demo: bool| {
+        *merker.lock().unwrap() = Some(lock.exists());
+        Ok(Arc::new(FakeLlm::new(vec![])) as Arc<dyn Llm>)
+    }));
     let mut deps = deps_stub();
     deps.llm = f;
     let _ = run_cli(
