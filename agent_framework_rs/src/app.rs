@@ -948,6 +948,20 @@ pub fn compaction_llm_from_env(name: &str) -> Result<Arc<dyn Llm>, String> {
     compaction_llm_with(name, |k| std::env::var(k).ok())
 }
 
+/// Wie [`compaction_llm_from_env`], aber mit dem Anbieter des Agent-LLM:
+/// bei `openai/responses` spricht auch die Kompaktierung fest die Responses
+/// API über den OpenAI-Pfad (ohne Tools bliebe `auto` sonst bei Chat).
+#[cfg(all(feature = "ctxman", feature = "openai"))]
+pub fn compaction_llm_for_provider(name: &str, provider: &str) -> Result<Arc<dyn Llm>, String> {
+    compaction_llm_with_provider(name, provider, |k| std::env::var(k).ok())
+}
+
+/// Ohne Feature `openai`: wie [`compaction_llm_from_env`].
+#[cfg(all(feature = "ctxman", not(feature = "openai")))]
+pub fn compaction_llm_for_provider(name: &str, _provider: &str) -> Result<Arc<dyn Llm>, String> {
+    compaction_llm_from_env(name)
+}
+
 /// Wie [`compaction_llm_from_env`], die Umgebung aber über `env` gelesen —
 /// so prüfbar ohne die Prozess-Umgebung zu ändern.
 #[cfg(all(feature = "ctxman", feature = "openai"))]
@@ -955,8 +969,29 @@ fn compaction_llm_with(
     name: &str,
     env: impl Fn(&str) -> Option<String>,
 ) -> Result<Arc<dyn Llm>, String> {
+    compaction_llm_with_provider(name, "auto", env)
+}
+
+#[cfg(all(feature = "ctxman", feature = "openai"))]
+fn compaction_llm_with_provider(
+    name: &str,
+    provider: &str,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Arc<dyn Llm>, String> {
     // Platzhalter (`<…>`) zählen wie in `config.rs` als unbesetzt.
     let get = |k: &str| env(k).filter(|v| !v.trim().is_empty() && !v.contains('<'));
+    if provider == "openai/responses" {
+        crate::WireApi::from_setting(&env("OPENAI_WIRE_API").unwrap_or_default())?
+            .check_responses_provider()?;
+        let llm = if let Some(base) = get("OPENAI_BASE_URL") {
+            crate::OpenAiLlm::compatible(&base, &env("OPENAI_API_KEY").unwrap_or_default(), name)
+        } else if let Some(key) = get("OPENAI_API_KEY") {
+            crate::OpenAiLlm::openai(&key, name)
+        } else {
+            return Err("OPENAI_API_KEY fehlt".to_string());
+        };
+        return Ok(Arc::new(llm.with_wire_api(crate::WireApi::Responses)?));
+    }
     // Dasselbe Leitungsformat wie das Agent-LLM: ein Modell, das Tools nur über
     // die Responses API annimmt, verlangt sie meist auch hier.
     // Erst in den OpenAI-/Azure-Zweigen gelesen: ein ungültiger Wert soll
@@ -1332,6 +1367,39 @@ mod tests {
             _ => None,
         };
         assert!(compaction_llm_with("m", env).is_err());
+    }
+
+    /// Anbieter `openai/responses`: die Kompaktierung nimmt den OpenAI-Pfad
+    /// auf `/responses`, auch wenn Azure-Keys gesetzt sind; `chat` ist ein Fehler.
+    #[cfg(all(feature = "ctxman", feature = "openai"))]
+    #[test]
+    fn compaction_follows_openai_responses_provider() {
+        use crate::llm::test_server::serve_once;
+        let reply = serde_json::json!({"output": [{"type": "message",
+            "content": [{"type": "output_text", "text": "kurz"}]}]});
+        let (root, server) = serve_once("application/json", reply.to_string());
+        let env = |k: &str| match k {
+            "AZURE_OPENAI_ENDPOINT" => Some("https://a.example".to_string()),
+            "AZURE_OPENAI_API_KEY" => Some("k".to_string()),
+            "OPENAI_BASE_URL" => Some(root.clone()),
+            "OPENAI_API_KEY" => Some("k".to_string()),
+            _ => None,
+        };
+        let llm = compaction_llm_with_provider("m", "openai/responses", env).unwrap();
+        let ask = [serde_json::json!({"role": "user", "content": "x"})];
+        assert_eq!(
+            llm.complete(&ask, None).unwrap().content.as_deref(),
+            Some("kurz")
+        );
+        let (path, _) = server.join().unwrap();
+        assert_eq!(path, "/v1/responses");
+
+        let env = |k: &str| match k {
+            "OPENAI_API_KEY" => Some("k".to_string()),
+            "OPENAI_WIRE_API" => Some("chat".to_string()),
+            _ => None,
+        };
+        assert!(compaction_llm_with_provider("m", "openai/responses", env).is_err());
     }
 
     /// Ein ungültiges `OPENAI_WIRE_API` stört eine reine Anthropic-

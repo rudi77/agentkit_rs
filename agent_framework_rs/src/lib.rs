@@ -157,7 +157,8 @@ pub use llm::{
 // Context-Management (Feature `ctxman`)
 #[cfg(feature = "ctxman")]
 pub use app::{
-    attach_ephemeral_context, attach_managed_context, compaction_llm_from_env, AttachedContextInfo,
+    attach_ephemeral_context, attach_managed_context, compaction_llm_for_provider,
+    compaction_llm_from_env, AttachedContextInfo,
 };
 #[cfg(feature = "ctxman")]
 pub use context::{ManagedContext, ManagedContextConfig, RenderError, SegmentStat};

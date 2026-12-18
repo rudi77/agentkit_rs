@@ -110,6 +110,9 @@ fn select(
     (Arc::new(DemoLlm), "demo (kein Netz)".to_string())
 }
 
+/// Die ausdrücklich benennbaren Anbieter, die [`build_llm_provider`] baut.
+pub const NAMED_PROVIDERS: [&str; 4] = ["azure", "openai", "openai/responses", "anthropic"];
+
 /// Baut das LLM eines AUSDRÜCKLICH benannten Anbieters (`azure`, `openai`,
 /// `openai/responses`, `anthropic`) aus der Umgebung — ohne Rückfall auf einen anderen. `Err`
 /// nennt, was dem Anbieter fehlt.
@@ -135,10 +138,9 @@ pub fn build_llm_provider(
                 ))
             }
             "openai" | "openai/responses" => {
-                let mut llm = if provider == "openai" {
-                    crate::openai_from_env()?
-                } else {
-                    crate::openai_responses_from_env()?
+                let mut llm = match provider {
+                    "openai" => crate::openai_from_env()?,
+                    _ => crate::openai_responses_from_env()?,
                 };
                 if let Some(fmt) = fmt {
                     llm = llm.with_response_format(fmt);

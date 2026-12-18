@@ -1,7 +1,8 @@
 //! Leitungsformat je Modell-Eintrag: `openai/responses` spricht die Responses
 //! API, `openai` bleibt bei Chat Completions (Auto), `/model` wechselt den
 //! Endpunkt mit. Eigene Test-Binary, weil die Prozess-Umgebung gesetzt wird
-//! (`switch_model` liest sie) — kein anderer Test läuft im selben Prozess.
+//! (`switch_model` liest sie). Tests einer Binary laufen parallel: wer die
+//! Umgebung ändert, hält [`EnvGuard`] und stellt sie am Ende wieder her.
 
 #![cfg(feature = "openai")]
 
@@ -68,6 +69,33 @@ fn read_request(sock: &mut std::net::TcpStream) -> (String, Value) {
     (path, serde_json::from_slice(&payload).unwrap())
 }
 
+/// Serialisiert Tests, die die Prozess-Umgebung ändern, und stellt die
+/// genannten Variablen beim Drop auf ihren alten Stand zurück.
+struct EnvGuard {
+    saved: Vec<(&'static str, Option<String>)>,
+    _lock: std::sync::MutexGuard<'static, ()>,
+}
+
+impl EnvGuard {
+    fn new(vars: &[&'static str]) -> Self {
+        static LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+        let lock = LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved = vars.iter().map(|&k| (k, std::env::var(k).ok())).collect();
+        EnvGuard { saved, _lock: lock }
+    }
+}
+
+impl Drop for EnvGuard {
+    fn drop(&mut self) {
+        for (k, v) in &self.saved {
+            match v {
+                Some(v) => std::env::set_var(k, v),
+                None => std::env::remove_var(k),
+            }
+        }
+    }
+}
+
 fn entry(name: &str, provider: &str, model: &str) -> agentkit::ModelEntry {
     agentkit::ModelEntry {
         name: name.into(),
@@ -78,6 +106,13 @@ fn entry(name: &str, provider: &str, model: &str) -> agentkit::ModelEntry {
 
 #[test]
 fn model_entry_carries_wire_format() {
+    let _env = EnvGuard::new(&[
+        "OPENAI_BASE_URL",
+        "OPENAI_API_KEY",
+        "OPENAI_WIRE_API",
+        "OPENAI_REASONING_EFFORT",
+        "OPENAI_MODEL",
+    ]);
     let (root, server) = serve(3);
     std::env::set_var("OPENAI_BASE_URL", &root);
     std::env::remove_var("OPENAI_API_KEY");

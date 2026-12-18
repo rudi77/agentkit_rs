@@ -1269,7 +1269,8 @@ mod openai {
 
     const RESPONSES_NOT_CHAT: &str = "Anbieter openai/responses spricht die Responses API — \
         --wire-api chat bzw. OPENAI_WIRE_API=chat passt nicht dazu. Entweder den Wert \
-        weglassen oder --provider openai";
+        weglassen oder Anbieter openai wählen (--provider openai bzw. \"provider\": \"openai\" \
+        im models-Eintrag)";
 
     #[cfg(test)]
     mod tests {

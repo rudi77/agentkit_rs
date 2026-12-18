@@ -376,11 +376,7 @@ fn build_agent(
     hub: Arc<McpHub>,
 ) -> BuiltAgent {
     let mut notes: Vec<(String, Color)> = Vec::new();
-    let benannt = !cfg.force_demo
-        && matches!(
-            cfg.provider.as_str(),
-            "azure" | "openai" | "openai/responses" | "anthropic"
-        );
+    let benannt = !cfg.force_demo && crate::demo::NAMED_PROVIDERS.contains(&cfg.provider.as_str());
     let gebaut = benannt
         .then(|| crate::demo::build_llm_provider(&cfg.provider, None, None))
         .and_then(|r| {
@@ -569,7 +565,7 @@ fn attach_ctx_notes(
         }
     }
     match cfg.ctx_compaction_model.as_deref() {
-        Some(name) => match crate::app::compaction_llm_from_env(name) {
+        Some(name) => match crate::app::compaction_llm_for_provider(name, &cfg.provider) {
             Ok(cllm) => {
                 mc.compaction_llm = Some(cllm);
                 mc.compaction_model_label = Some(name.to_string());

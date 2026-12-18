@@ -80,29 +80,16 @@ pub(super) fn apply_wire_api(args: &Args) {
 #[cfg(feature = "openai")]
 pub(super) fn exit_on_wire_api_error(provider: &str) {
     let set = |k: &str| std::env::var(k).is_ok();
-    let azure = match provider {
-        "azure" => true,
-        "openai" => false,
-        "openai/responses" => {
-            let checked =
-                agentkit::WireApi::from_env().and_then(agentkit::WireApi::check_responses_provider);
-            if let Err(e) = checked {
-                eprintln!("[ERROR] {e}");
-                std::process::exit(agentkit::ExitCode::ContextError.code());
-            }
-            return;
-        }
+    let wire = agentkit::WireApi::from_env();
+    let checked = match provider {
+        "azure" => wire.and_then(agentkit::WireApi::check_azure),
+        "openai" => wire.map(|_| ()),
+        "openai/responses" => wire.and_then(agentkit::WireApi::check_responses_provider),
         "anthropic" | "demo" => return,
         // auto: Azure -> OpenAI -> Anthropic -> Demo.
-        _ if set("AZURE_OPENAI_API_KEY") => true,
-        _ if set("OPENAI_API_KEY") || set("OPENAI_BASE_URL") => false,
+        _ if set("AZURE_OPENAI_API_KEY") => wire.and_then(agentkit::WireApi::check_azure),
+        _ if set("OPENAI_API_KEY") || set("OPENAI_BASE_URL") => wire.map(|_| ()),
         _ => return,
-    };
-    let wire = agentkit::WireApi::from_env();
-    let checked = if azure {
-        wire.and_then(agentkit::WireApi::check_azure)
-    } else {
-        wire.map(|_| ())
     };
     if let Err(e) = checked {
         eprintln!("[ERROR] {e}");
@@ -166,10 +153,7 @@ pub(super) fn build_llm(
     #[cfg(feature = "openai")]
     exit_on_wire_api_error(provider);
     #[cfg(feature = "openai")]
-    if matches!(
-        provider,
-        "azure" | "openai" | "openai/responses" | "anthropic"
-    ) {
+    if agentkit::demo::NAMED_PROVIDERS.contains(&provider) {
         match agentkit::demo::build_llm_provider(provider, schema, reasoning_effort) {
             Ok(gebaut) => return gebaut,
             Err(e) => melde_provider_rueckfall(provider, &e),
@@ -194,10 +178,7 @@ fn melde_provider_rueckfall(provider: &str, grund: &str) {
 /// Was dem AUSDRÜCKLICH gewählten Anbieter fehlt — `None`, wenn er nutzbar
 /// ist oder keiner verlangt wurde (`auto`, `demo`).
 pub(super) fn provider_luecke(provider: &str) -> Option<String> {
-    if !matches!(
-        provider,
-        "azure" | "openai" | "openai/responses" | "anthropic"
-    ) {
+    if !agentkit::demo::NAMED_PROVIDERS.contains(&provider) {
         return None;
     }
     #[cfg(feature = "openai")]
@@ -895,7 +876,7 @@ fn attach_ctx(
     }
     // Separates Compaction-LLM; scheitert der Bau, übernimmt sichtbar das Agent-LLM.
     match args.ctx_compaction_model.as_deref() {
-        Some(name) => match agentkit::compaction_llm_from_env(name) {
+        Some(name) => match agentkit::compaction_llm_for_provider(name, &args.provider) {
             Ok(cllm) => {
                 cfg.compaction_llm = Some(cllm);
                 cfg.compaction_model_label = Some(name.to_string());
