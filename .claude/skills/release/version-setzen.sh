@@ -85,7 +85,7 @@ if [[ "$ist" != "$(sort <<< "$erwartet")" ]]; then
   exit 1
 fi
 fremd="$(git diff -U0 HEAD -- | grep -E '^[-+][^-+]' | tr -d '\r' \
-  | grep -vxE "-version = \"${alt//./\\.}\"|\+version = \"${neu//./\\.}\"" || true)"
+  | grep -vxE -e "-version = \"${alt//./\\.}\"|\+version = \"${neu//./\\.}\"" || true)"
 if [[ -n "$fremd" ]]; then
   echo "Geänderte Zeilen, die keine Versionszeile sind:" >&2
   echo "$fremd" >&2
