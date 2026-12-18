@@ -1037,6 +1037,123 @@ fn independent_agent_item_wartet_auch_wenn_das_pruef_item_beim_absturz_lief() {
     assert_eq!(nochmal, agentkit_work::RecoveryReport::default());
 }
 
+#[test]
+fn resume_finishes_the_reviewer_after_a_recorded_approval() {
+    let store = WorkStore::in_memory();
+    independent_agent_awaiting(&store);
+    store
+        .submit(WorkEvent::WorkItemCreated {
+            item: review_item("W-2", 2, 3),
+        })
+        .unwrap();
+    claim(&store, "W-2", "A-2", 1_000);
+    store
+        .submit(WorkEvent::VerificationApproved {
+            item: "W-1".into(),
+            attempt: "A-1".into(),
+            by: "agent-1".into(),
+            reason: Some("Tests passed".into()),
+            at_ms: 200,
+        })
+        .unwrap();
+
+    let report = recover_all(&store, 5_000).unwrap();
+    assert_eq!(report, agentkit_work::RecoveryReport::default());
+    let state = store.snapshot();
+    assert_eq!(state.items["W-1"].status, WorkItemStatus::Completed);
+    assert_eq!(state.items["W-2"].status, WorkItemStatus::Completed);
+    assert_eq!(state.attempts["A-2"].status, AttemptStatus::Succeeded);
+    assert!(state.leases.is_empty());
+    assert_eq!(recover_all(&store, 6_000).unwrap(), report);
+}
+
+#[test]
+fn resume_keeps_only_the_new_review_after_a_retry() {
+    let store = WorkStore::in_memory();
+    independent_agent_awaiting(&store);
+    store
+        .submit(WorkEvent::WorkItemCreated {
+            item: review_item("W-2", 2, 3),
+        })
+        .unwrap();
+    store
+        .submit(WorkEvent::WorkItemClaimed {
+            item: "W-2".into(),
+            agent: "agent-2".into(),
+            attempt: "A-9".into(),
+            lease_expires_ms: 1_000,
+            at_ms: 100,
+        })
+        .unwrap();
+    store
+        .submit(WorkEvent::VerificationRejected {
+            item: "W-1".into(),
+            attempt: "A-1".into(),
+            by: "agent-2".into(),
+            reason: "Missing test".into(),
+            at_ms: 200,
+        })
+        .unwrap();
+    store
+        .submit(WorkEvent::WorkItemFailed {
+            item: "W-1".into(),
+            attempt: "A-1".into(),
+            at_ms: 200,
+        })
+        .unwrap();
+    store
+        .submit(WorkEvent::WorkItemReleased {
+            item: "W-1".into(),
+            reason: "Retry".into(),
+            at_ms: 200,
+        })
+        .unwrap();
+
+    // Another worker finishes the retry before the first reviewer exits.
+    succeed_up_to_attempt_finished(&store, "W-1", "A-10");
+    store
+        .submit(WorkEvent::WorkItemSubmittedForVerification {
+            item: "W-1".into(),
+            attempt: "A-10".into(),
+            at_ms: 300,
+        })
+        .unwrap();
+    store
+        .submit(WorkEvent::WorkItemCreated {
+            item: review_item("W-3", 3, 3),
+        })
+        .unwrap();
+
+    let report = recover_all(&store, 5_000).unwrap();
+    assert_eq!(report, agentkit_work::RecoveryReport::default());
+    let state = store.snapshot();
+    assert_eq!(state.items["W-2"].status, WorkItemStatus::Completed);
+    assert_eq!(state.leases["W-1"].attempt_id, "A-10");
+    assert!(state.attempts["A-10"].verification.is_none());
+    let ready = state.ready_items("R-1");
+    assert_eq!(ready.len(), 1);
+    assert_eq!(ready[0].id, "W-3");
+
+    // Reusing the worker ID must not reuse its earlier verdict.
+    store
+        .submit(WorkEvent::WorkItemClaimed {
+            item: "W-3".into(),
+            agent: "agent-2".into(),
+            attempt: "A-11".into(),
+            lease_expires_ms: 7_000,
+            at_ms: 6_000,
+        })
+        .unwrap();
+    let interrupted = recover_all(&store, 8_000).unwrap();
+    assert_eq!(interrupted.released_items, vec!["W-3"]);
+    assert_eq!(interrupted.interrupted_attempts, vec!["A-11"]);
+    let state = store.snapshot();
+    assert_eq!(state.items["W-3"].status, WorkItemStatus::Pending);
+    assert_eq!(state.attempts["A-11"].status, AttemptStatus::Interrupted);
+    assert_eq!(state.leases["W-1"].attempt_id, "A-10");
+    assert_eq!(recover_all(&store, 9_000).unwrap(), report);
+}
+
 /// Gegenfall (a): Absturz zwischen `WorkItemSubmittedForVerification` und dem
 /// Anlegen des Prüf-Items. Ohne Prüf-Item käme nie ein Urteil — `W-1` wird
 /// wie bisher für einen neuen Versuch freigegeben (der dann sein Prüf-Item
