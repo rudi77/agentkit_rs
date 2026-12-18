@@ -10,9 +10,9 @@
 //! Draht ergibt sich aus `serde_json` (ohne `preserve_order` alphabetisch).
 
 use std::collections::HashMap;
-use std::io::{self, BufRead, Write};
+use std::io::{self, BufRead, Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{channel, RecvTimeoutError, Sender};
+use std::sync::mpsc::{channel, RecvTimeoutError, Sender, SyncSender};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -134,32 +134,62 @@ impl Peer {
     }
 }
 
-/// Liest Zeilen der Gegenseite auf einem eigenen Thread. Eine Antwort (ohne
-/// `method`) geht an die wartende Anfrage mit ihrer `id`, ohne Wartenden ins
-/// Leere; Anfragen und Benachrichtigungen der Gegenseite gehen nach
-/// `inbound`, ohne `inbound` werden sie verworfen. Ungültige Zeilen werden
-/// übersprungen.
+/// Longest accepted line, including its line break. Real messages are far
+/// smaller (a large tool result is the biggest); the cap only stops a peer that
+/// never sends a newline from growing the line buffer until the process dies.
+const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
+
+/// Reads the next line into `buf` (cleared first, line break kept). `Ok(false)`
+/// at the end of the input, `InvalidData` when the line is longer than `max`
+/// bytes — at most `max + 1` bytes are ever buffered.
+fn read_bounded_line(input: &mut impl BufRead, buf: &mut Vec<u8>, max: usize) -> io::Result<bool> {
+    buf.clear();
+    let read = input.by_ref().take(max as u64 + 1).read_until(b'\n', buf)?;
+    if read == 0 {
+        return Ok(false);
+    }
+    if buf.len() > max {
+        return Err(io::Error::new(io::ErrorKind::InvalidData, "line too long"));
+    }
+    Ok(true)
+}
+
+/// Reads lines of the other side on a thread of its own. A response (no
+/// `method`) goes to the request waiting with its `id`, or nowhere when nobody
+/// waits; requests and notifications of the other side go to `inbound`, without
+/// `inbound` they are dropped. Invalid lines are skipped. A bounded `inbound`
+/// holds the reader back while it is full, so a flooding peer is slowed down
+/// instead of filling memory.
 ///
-/// Endet mit der Eingabe (oder wenn `inbound` niemand mehr liest oder der
-/// letzte [`Peer`] verworfen ist) und weckt
-/// dann alle Wartenden mit [`RpcError::Closed`] — sonst hinge eine Anfrage
-/// für immer an einer Gegenseite, die nicht mehr da ist.
+/// Ends with the input, on a line longer than [`MAX_LINE_BYTES`] (treated like
+/// a broken connection), when nobody reads `inbound` any more, or when the last
+/// [`Peer`] is dropped, and then wakes every waiter with [`RpcError::Closed`] —
+/// otherwise a request would hang forever on a peer that is gone.
 pub(crate) fn spawn_reader(
     input: impl BufRead + Send + 'static,
     peer: &Peer,
-    inbound: Option<Sender<Value>>,
+    inbound: Option<SyncSender<Value>>,
+) {
+    spawn_reader_limited(input, peer, inbound, MAX_LINE_BYTES);
+}
+
+fn spawn_reader_limited(
+    mut input: impl BufRead + Send + 'static,
+    peer: &Peer,
+    inbound: Option<SyncSender<Value>>,
+    max_line: usize,
 ) {
     let pending = peer.pending.clone();
     std::thread::spawn(move || {
-        for line in input.lines() {
-            let Ok(line) = line else { break };
+        let mut line = Vec::new();
+        while let Ok(true) = read_bounded_line(&mut input, &mut line, max_line) {
             // Kein `Peer` mehr da: niemand kann noch fragen oder antworten.
             // Aufhören zu lesen schließt die Eingabe — ein Server, der weiter
             // schreibt, endet daran, statt bis zum Prozessende mitzulaufen.
             if Arc::strong_count(&pending) == 1 {
                 break;
             }
-            let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+            let Ok(msg) = serde_json::from_slice::<Value>(&line) else {
                 continue;
             };
             if msg.get("method").is_none() {
@@ -332,5 +362,80 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// A line over the cap ends the reader like a closed connection: the
+    /// waiting request wakes with `Closed`, and the reader stops after at most
+    /// `max + 1` bytes of that line instead of buffering it whole.
+    #[test]
+    fn overlong_line_closes_the_connection() {
+        let (ein_tx, ein_rx) = channel();
+        let (aus_tx, aus_rx) = channel();
+        let peer = Arc::new(Peer::new(Zeilen(aus_tx, Vec::new())));
+        spawn_reader_limited(BufReader::new(Kanal(ein_rx, Vec::new())), &peer, None, 64);
+        let peer2 = peer.clone();
+        let wartend = std::thread::spawn(move || peer2.request("a", json!({}), None));
+        aus_rx.recv_timeout(Duration::from_secs(10)).unwrap();
+        // No newline, ever: only the cap ends this line.
+        ein_tx.send(vec![b'x'; 65]).unwrap();
+        assert_eq!(wartend.join().unwrap(), Err(RpcError::Closed));
+        assert_eq!(
+            peer.request("b", json!({}), Some(Duration::from_secs(30))),
+            Err(RpcError::Closed)
+        );
+    }
+
+    /// The cap counts the line break, and a line at the cap is still delivered.
+    #[test]
+    fn line_at_the_cap_is_read() {
+        let mut input = BufReader::new(&b"12345\n123456\nabc"[..]);
+        let mut buf = Vec::new();
+        assert!(read_bounded_line(&mut input, &mut buf, 6).unwrap());
+        assert_eq!(buf, b"12345\n");
+        let err = read_bounded_line(&mut input, &mut buf, 6).unwrap_err();
+        assert_eq!(err.kind(), io::ErrorKind::InvalidData);
+        // The unterminated rest at the end of the input is a line too.
+        let mut input = BufReader::new(&b"abc"[..]);
+        assert!(read_bounded_line(&mut input, &mut buf, 6).unwrap());
+        assert_eq!(buf, b"abc");
+        assert!(!read_bounded_line(&mut input, &mut buf, 6).unwrap());
+    }
+
+    /// With a bounded inbound queue a flooding peer blocks the reader instead
+    /// of growing the queue: a response behind the flood is not delivered until
+    /// the queue is drained, and then every message arrives in order.
+    #[test]
+    fn full_inbound_queue_holds_the_reader_back() {
+        let (ein_tx, ein_rx) = channel();
+        let (aus_tx, aus_rx) = channel();
+        let (inbound, inbox) = std::sync::mpsc::sync_channel(2);
+        let peer = Arc::new(Peer::new(Zeilen(aus_tx, Vec::new())));
+        spawn_reader(
+            BufReader::new(Kanal(ein_rx, Vec::new())),
+            &peer,
+            Some(inbound),
+        );
+        let peer2 = peer.clone();
+        let wartend = std::thread::spawn(move || peer2.request("a", json!({}), None));
+        let id = aus_rx.recv_timeout(Duration::from_secs(10)).unwrap()["id"].clone();
+
+        let mut input: Vec<u8> = (0..6)
+            .flat_map(|n| zeile(json!({"jsonrpc": "2.0", "method": "x", "params": n})))
+            .collect();
+        input.extend(zeile(json!({"jsonrpc": "2.0", "id": id, "result": "ok"})));
+        ein_tx.send(input).unwrap();
+
+        // Two messages fit, the third blocks the reader in `send`.
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!wartend.is_finished(), "reader ran past a full queue");
+
+        let seen: Vec<i64> = (0..6)
+            .map(|_| {
+                let msg = inbox.recv_timeout(Duration::from_secs(10)).unwrap();
+                msg["params"].as_i64().unwrap()
+            })
+            .collect();
+        assert_eq!(seen, [0, 1, 2, 3, 4, 5]);
+        assert_eq!(wartend.join().unwrap(), Ok(json!("ok")));
     }
 }
