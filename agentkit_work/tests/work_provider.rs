@@ -140,10 +140,22 @@ fn run_prefers_flag_then_environment_then_auto() {
     std::env::set_var("AGENTKIT_PROVIDER", "opnai");
     assert_rejected(provider_of_run("unknown_env", &[]), "opnai");
 
+    // `--demo`: the provider is irrelevant, a bad env value must not stop it.
+    assert_eq!(
+        provider_of_run("demo_env", &["--demo"]).provider.as_deref(),
+        Some("demo")
+    );
+
     std::env::remove_var("AGENTKIT_PROVIDER");
     assert_rejected(
         provider_of_run("unknown_flag", &["--provider", "antropic"]),
         "antropic",
+    );
+    assert_eq!(
+        provider_of_run("demo_flag", &["--provider", "antropic", "--demo"])
+            .provider
+            .as_deref(),
+        Some("demo")
     );
 
     match previous {

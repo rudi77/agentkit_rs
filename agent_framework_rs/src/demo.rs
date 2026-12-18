@@ -113,6 +113,31 @@ fn select(
 /// Die ausdrücklich benennbaren Anbieter, die [`build_llm_provider`] baut.
 pub const NAMED_PROVIDERS: [&str; 4] = ["azure", "openai", "openai/responses", "anthropic"];
 
+/// All providers `--provider` and `AGENTKIT_PROVIDER` accept, in the order of
+/// the main CLI: `auto`, the [`NAMED_PROVIDERS`], `demo`.
+pub const PROVIDERS: [&str; 6] = [
+    "auto",
+    "azure",
+    "openai",
+    "openai/responses",
+    "anthropic",
+    "demo",
+];
+
+/// Trims and lowercases a provider value and checks it against [`PROVIDERS`].
+/// `Err` is the user-visible message of the main CLI.
+pub fn parse_provider(value: &str) -> Result<String, String> {
+    let provider = value.trim().to_lowercase();
+    if PROVIDERS.contains(&provider.as_str()) {
+        Ok(provider)
+    } else {
+        Err(format!(
+            "Unbekannter Anbieter »{provider}« — gültig: {}.",
+            PROVIDERS.join(", ")
+        ))
+    }
+}
+
 /// Baut das LLM eines AUSDRÜCKLICH benannten Anbieters (`azure`, `openai`,
 /// `openai/responses`, `anthropic`) aus der Umgebung — ohne Rückfall auf einen anderen. `Err`
 /// nennt, was dem Anbieter fehlt.
@@ -357,6 +382,26 @@ fn parse_city(text: &str) -> Option<String> {
 mod tests {
     use super::*;
     use crate::{Agent, Strategy};
+
+    #[test]
+    fn providers_are_auto_named_demo() {
+        assert_eq!(PROVIDERS[0], "auto");
+        assert_eq!(PROVIDERS[1..5], NAMED_PROVIDERS);
+        assert_eq!(PROVIDERS[5], "demo");
+    }
+
+    #[test]
+    fn parse_provider_normalizes_and_rejects() {
+        assert_eq!(parse_provider(" OpenAI ").as_deref(), Ok("openai"));
+        assert_eq!(
+            parse_provider("opnai"),
+            Err(
+                "Unbekannter Anbieter »opnai« — gültig: auto, azure, openai, \
+                 openai/responses, anthropic, demo."
+                    .to_string()
+            )
+        );
+    }
 
     #[test]
     fn addition_is_parsed() {

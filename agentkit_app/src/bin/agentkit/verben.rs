@@ -23,7 +23,7 @@ use agentkit::coding::ApproveFn;
 use agentkit::new_cancel;
 
 #[cfg(feature = "work")]
-use super::aufbau::{build_llm, provider_luecke};
+use super::aufbau::{build_llm, exit_if_provider_missing};
 #[cfg(feature = "work")]
 use super::ausfuehren::open_trace;
 #[cfg(feature = "work")]
@@ -455,14 +455,7 @@ pub(super) fn run_work_cmd(rest: &[String]) -> std::io::Result<()> {
     // otherwise the automatic selection (e.g. Azure) would silently get the
     // work. Runs before `WorkStore::open`, so no `work.lock` is left behind.
     let llm_builder = |provider: &str, demo: bool| {
-        if let Some(reason) = (!demo).then(|| provider_luecke(provider)).flatten() {
-            eprintln!(
-                "[ERROR] Anbieter »{provider}« ist nicht eingerichtet: {reason}.\n        \
-                 Einrichten: agentkit config init — oder ausdrücklich --demo für den \
-                 Demo-Modus."
-            );
-            std::process::exit(ExitCode::ContextError.code());
-        }
+        exit_if_provider_missing(provider, demo);
         build_llm(provider, demo, None, None).0
     };
     let deps = agentkit_work::cli::WorkCliDeps {

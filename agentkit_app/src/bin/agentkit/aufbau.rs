@@ -196,6 +196,20 @@ pub(super) fn provider_luecke(provider: &str) -> Option<String> {
     }
 }
 
+/// Headless abort: a named provider that is not set up ends the run with
+/// `ContextError` instead of silently falling back (automatic selection or
+/// demo). No-op with `demo` or when the provider is usable.
+pub(super) fn exit_if_provider_missing(provider: &str, demo: bool) {
+    if let Some(reason) = (!demo).then(|| provider_luecke(provider)).flatten() {
+        eprintln!(
+            "[ERROR] Anbieter »{provider}« ist nicht eingerichtet: {reason}.\n        \
+             Einrichten: agentkit config init — oder ausdrücklich --demo für den \
+             Demo-Modus."
+        );
+        std::process::exit(agentkit::ExitCode::ContextError.code());
+    }
+}
+
 /// Läuft der Auftrag ohne Menschen davor? Dann wäre eine Demo-Antwort mit
 /// Exit 0 ein stiller Fehler in der Pipeline statt einer Einstiegshilfe.
 pub(super) fn ist_headless(args: &Args, stdin_is_tty: bool, stdout_is_tty: bool) -> bool {
