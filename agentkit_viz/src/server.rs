@@ -143,9 +143,9 @@ impl VizServer {
         let url = request.url().to_string();
         let (pfad, roh_query) = url.split_once('?').unwrap_or((url.as_str(), ""));
         let query = Query::parse(roh_query);
-        // Das Token ZUERST: ein Aufrufer ohne Zugang soll den Server nicht
-        // dazu bringen können, das Dateisystem anzufassen.
-        let antwort = if query.get("t").as_deref() != Some(self.token.as_str()) {
+        // Check the token FIRST: a caller without access must not be able to
+        // make the server touch the file system.
+        let antwort = if !token_matches(query.get("t").as_deref(), &self.token) {
             text(
                 403,
                 "Zugriff nur mit dem Token aus der Start-URL. Der Trace enthält \
@@ -402,6 +402,24 @@ fn header(name: &str, value: &str) -> Header {
     Header::from_bytes(name.as_bytes(), value.as_bytes()).expect("feste Header sind gültig")
 }
 
+/// Compares a presented token with the expected one without stopping at the
+/// first differing byte, so the response time does not reveal how much of a
+/// guess was right. The length is not secret (fixed at 32 hex digits).
+fn token_matches(given: Option<&str>, expected: &str) -> bool {
+    let Some(given) = given else {
+        return false;
+    };
+    let (given, expected) = (given.as_bytes(), expected.as_bytes());
+    if given.len() != expected.len() {
+        return false;
+    }
+    let diff = given
+        .iter()
+        .zip(expected)
+        .fold(0u8, |acc, (a, b)| acc | (a ^ b));
+    std::hint::black_box(diff) == 0
+}
+
 /// Ein Zufalls-Token für die URL.
 ///
 /// Aus `RandomState` statt aus einer Krypto-Crate: dessen Seed kommt vom
@@ -575,6 +593,30 @@ mod tests {
         assert_eq!(listed.len(), 1);
         assert!(selectable_session(trace, &listed));
         assert!(!selectable_session(link, &listed));
+    }
+
+    #[test]
+    fn token_matches_only_the_exact_token() {
+        let expected = "0123456789abcdef0123456789abcdef";
+        assert!(token_matches(Some(expected), expected));
+        assert!(!token_matches(None, expected));
+        assert!(!token_matches(Some(""), expected));
+        assert!(!token_matches(
+            Some("0123456789abcdef0123456789abcdee"),
+            expected
+        ));
+        assert!(!token_matches(
+            Some("1123456789abcdef0123456789abcdef"),
+            expected
+        ));
+        assert!(!token_matches(
+            Some("0123456789abcdef0123456789abcde"),
+            expected
+        ));
+        assert!(!token_matches(
+            Some("0123456789abcdef0123456789abcdef0"),
+            expected
+        ));
     }
 
     #[test]
