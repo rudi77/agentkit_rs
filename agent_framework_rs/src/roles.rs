@@ -586,32 +586,24 @@ der Lauf wartet dann, bis es da ist.",
             if dry_run {
                 reg = reg.dry_run_blocking(crate::is_likely_destructive);
             }
-            // Eigener, nicht persistenter ctxman-Kontext je Sub-Agent: hält seine
-            // Anfragen klein (Externalisierung großer Tool-Ergebnisse), ohne dass
-            // parallele Sub-Agenten sich einen Snapshot teilen müssten. Scheitert
-            // der Aufbau, läuft der Sub-Agent wie bisher — ein fehlender Kontext
-            // ist kein Grund, die Teilaufgabe abzubrechen.
-            #[cfg(feature = "ctxman")]
-            let kontext = helper_ctx_budget
-                .and_then(|b| crate::ManagedContext::ephemeral(b, llm.clone()).ok());
-            // Das `expand_context_ref`-Tool muss VOR dem Bau in die Registry —
-            // der Agent kopiert sie beim Bauen.
-            #[cfg(feature = "ctxman")]
-            if let Some(ctx) = &kontext {
-                let _ = ctx.set_system(&system);
-                ctx.register_tool(&mut reg);
-            }
-            let mut sub = Agent::builder(llm.clone())
+            let builder = Agent::builder(llm.clone())
                 .tools(reg)
                 .system(&system)
                 .strategy(entry.strategy)
                 .max_steps(SUBAGENT_MAX_STEPS)
-                .token_budget(HELPER_TOKEN_BUDGET)
-                .build();
+                .token_budget(HELPER_TOKEN_BUDGET);
+            // Attach each helper's own context before build() so the builder installs
+            // the full system prompt (including the strategy) and expand_context_ref.
             #[cfg(feature = "ctxman")]
-            {
-                sub.context = kontext;
-            }
+            let builder = {
+                let context = helper_ctx_budget
+                    .and_then(|b| crate::ManagedContext::ephemeral(b, llm.clone()).ok());
+                match context {
+                    Some(ctx) => builder.managed_context(ctx),
+                    None => builder,
+                }
+            };
+            let mut sub = builder.build();
 
             // Ein Sub-Agent ist ein normaler Agent — als Tool ausgeführt. Bus/Stop
             // kommen aus dem Lauf-Kontext des Orchestrators (live, nicht zur
@@ -847,6 +839,55 @@ mod tests {
             namen,
             ["mcp__doku__search", "mcp__repo__update_view", "run_shell"]
         );
+    }
+
+    #[cfg(feature = "ctxman")]
+    #[test]
+    fn managed_helper_receives_strategy_preamble_and_context_tool() {
+        use crate::agent::PLAN_PREAMBLE;
+        use crate::llm::{chunk_stream, Chunk, ChunkStream, Message};
+
+        struct Probe;
+
+        impl Llm for Probe {
+            fn complete(&self, _: &[Value], _: Option<&[Value]>) -> Result<Message, String> {
+                unreachable!()
+            }
+
+            fn stream(
+                &self,
+                messages: &[Value],
+                tools: Option<&[Value]>,
+            ) -> Result<ChunkStream, String> {
+                assert_eq!(messages[0]["role"], "system");
+                let expected = format!("{PLAN_PREAMBLE}\n\nRole instructions");
+                assert_eq!(messages[0]["content"], expected);
+                // A fallback to plain history would also have the right prompt.
+                assert!(tools
+                    .unwrap()
+                    .iter()
+                    .any(|tool| tool["function"]["name"] == "expand_context_ref"));
+                Ok(chunk_stream(vec![Chunk::text("done")]))
+            }
+        }
+
+        let mut role = AgentRole::new("probe", "Test helper", "Role instructions", None);
+        role.strategy = Strategy::Plan;
+        let mut reg = ToolRegistry::new();
+        add_task_tool(
+            &mut reg,
+            TaskToolConfig {
+                run: RunHandle::new(),
+                llm: Arc::new(Probe),
+                coding: CodingTools::new(".", false),
+                roles: vec![role],
+                mcp: Arc::new(McpHub::empty()),
+                dry_run: false,
+                helper_ctx_budget: Some(100_000),
+            },
+        );
+        let args = json!({"prompt": "test", "subagent_type": "probe"});
+        assert_eq!(reg.call("task", args).unwrap(), "done");
     }
 
     /// Ein unbekannter `subagent_type` ist ein weicher Fehler mit der Liste
