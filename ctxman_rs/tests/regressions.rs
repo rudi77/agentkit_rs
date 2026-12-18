@@ -250,3 +250,51 @@ fn floats_in_tool_defs_rendern_ohne_panic_und_stabil() {
     assert_eq!(first.canonical_json, second.canonical_json);
     assert_eq!(first.cache_prefix_hash, second.cache_prefix_hash);
 }
+
+#[test]
+fn minor_gc_advances_the_version_once_for_multiple_segments() {
+    let mut policy = small_policy(1000);
+    policy.externalize_threshold_tokens = 1;
+    let ticks = AtomicUsize::new(0);
+    let services = CtxmanServices {
+        clock: Box::new(move || ticks.fetch_add(1, Ordering::SeqCst) as i64),
+        ..Default::default()
+    };
+    let mut session = ContextSession::new(policy, services);
+    for text in ["first result", "second result"] {
+        session
+            .append_segment(AppendRequest::inline("tool_result", Some(Role::User), text))
+            .unwrap();
+    }
+
+    let before = session.session().context_version();
+    let updated = session.session().updated_at();
+    assert_eq!(session.run_minor_gc().unwrap().externalized.len(), 2);
+    assert_eq!(session.session().context_version(), before + 1);
+    assert!(session.session().updated_at() > updated);
+
+    let updated = session.session().updated_at();
+    assert!(session.run_minor_gc().unwrap().is_empty());
+    assert_eq!(session.session().context_version(), before + 1);
+    assert_eq!(session.session().updated_at(), updated);
+}
+
+#[test]
+fn major_gc_advances_the_version_only_when_compaction_succeeds() {
+    let (mut session, _) = session_with(ScriptedModel {
+        summary: "summary",
+        failures: 1,
+        compaction_calls: AtomicUsize::new(0),
+    });
+    let before = session.session().context_version();
+    assert!(session.run_major_gc().is_err());
+    assert_eq!(session.session().context_version(), before);
+
+    let report = session.run_major_gc().unwrap();
+    assert_eq!(report.compacted_source_ids.len(), 2);
+    assert_eq!(session.session().context_version(), before + 1);
+
+    let next = session.run_major_gc().unwrap();
+    assert!(next.summary_segment_id.is_none());
+    assert_eq!(session.session().context_version(), before + 1);
+}
