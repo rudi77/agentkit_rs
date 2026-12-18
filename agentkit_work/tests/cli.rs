@@ -3593,3 +3593,231 @@ fn run_force_with_failing_llm_builder_keeps_existing_lock() {
         "work.lock changed"
     );
 }
+
+// ------------------------------------------------------- cancel / add-items
+
+/// Creates a project with two items (`W-1`, `W-2`; `W-2` depends on `W-1`)
+/// and returns `(project id, work dir of the project)`.
+fn create_project_with_two_items(ws: &std::path::Path) -> (String, std::path::PathBuf) {
+    let ws_str = ws.to_string_lossy().to_string();
+    let items_path = ws.join("items.json");
+    std::fs::write(
+        &items_path,
+        json!([
+            {"title": "First", "description": "First step.", "kind": "implementation"},
+            {"title": "Second", "description": "Second step.", "kind": "implementation",
+             "depends_on": ["W-1"]}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let (code, out, err) = run_cli(
+        &args(&[
+            "create",
+            "--title",
+            "CancelDemo",
+            "--objective",
+            "Goal",
+            "-w",
+            &ws_str,
+            "--items",
+            &items_path.to_string_lossy(),
+        ]),
+        deps_stub(),
+    );
+    assert_eq!(code, ExitCode::Success, "stderr: {err}");
+    let project_id = out.trim().to_string();
+    let dir = ws.join(".agentkit").join("work").join(&project_id);
+    (project_id, dir)
+}
+
+/// Writes `items` to `<ws>/more.json` and runs `add-items` with it.
+fn run_add_items(
+    ws: &std::path::Path,
+    project_id: &str,
+    items: Value,
+) -> (ExitCode, String, String) {
+    let more = ws.join("more.json");
+    std::fs::write(&more, items.to_string()).unwrap();
+    run_cli(
+        &args(&[
+            "add-items",
+            project_id,
+            "--items",
+            &more.to_string_lossy(),
+            "-w",
+            &ws.to_string_lossy(),
+        ]),
+        deps_stub(),
+    )
+}
+
+#[test]
+fn cancel_ends_the_run_and_cancels_every_open_item() {
+    let ws = tmp_dir("cancel_ok");
+    let ws_str = ws.to_string_lossy().to_string();
+    let (project_id, dir) = create_project_with_two_items(&ws);
+
+    let (code, out, err) = run_cli(&args(&["cancel", &project_id, "-w", &ws_str]), deps_stub());
+    assert_eq!(code, ExitCode::Success, "stderr: {err}");
+    assert!(out.contains("2 open item(s) canceled"), "{out}");
+
+    let state = agentkit_work::WorkStore::open(&dir).unwrap().snapshot();
+    let run = &state.runs["R-1"];
+    assert_eq!(run.status, agentkit_work::model::RunStatus::Canceled);
+    assert_eq!(
+        run.completion_reason,
+        Some(agentkit_work::model::CompletionReason::Canceled)
+    );
+    for id in ["W-1", "W-2"] {
+        assert_eq!(
+            state.items[id].status,
+            agentkit_work::WorkItemStatus::Canceled,
+            "{id}"
+        );
+    }
+
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+#[test]
+fn cancel_twice_is_refused_with_exit_1() {
+    let ws = tmp_dir("cancel_twice");
+    let ws_str = ws.to_string_lossy().to_string();
+    let (project_id, _dir) = create_project_with_two_items(&ws);
+    let (code, _out, err) = run_cli(&args(&["cancel", &project_id, "-w", &ws_str]), deps_stub());
+    assert_eq!(code, ExitCode::Success, "stderr: {err}");
+
+    let (code, _out, err) = run_cli(&args(&["cancel", &project_id, "-w", &ws_str]), deps_stub());
+    assert_eq!(code, ExitCode::GeneralError);
+    assert!(err.contains("already canceled"), "{err}");
+
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+#[test]
+fn cancel_fails_while_another_store_holds_the_project_lock() {
+    let ws = tmp_dir("cancel_locked");
+    let ws_str = ws.to_string_lossy().to_string();
+    let (project_id, dir) = create_project_with_two_items(&ws);
+
+    // A live `work run` holds the same exclusive store; here the test does.
+    let holder = agentkit_work::WorkStore::open(&dir).unwrap();
+    let (code, _out, _err) = run_cli(&args(&["cancel", &project_id, "-w", &ws_str]), deps_stub());
+    assert_eq!(code, ExitCode::GeneralError);
+    assert_eq!(
+        holder.snapshot().runs["R-1"].status,
+        agentkit_work::model::RunStatus::Running,
+        "a refused cancel must not touch the run"
+    );
+
+    drop(holder);
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+#[test]
+fn run_refuses_a_canceled_run() {
+    let ws = tmp_dir("cancel_then_run");
+    let ws_str = ws.to_string_lossy().to_string();
+    let (project_id, dir) = create_project_with_two_items(&ws);
+    let (code, _out, err) = run_cli(&args(&["cancel", &project_id, "-w", &ws_str]), deps_stub());
+    assert_eq!(code, ExitCode::Success, "stderr: {err}");
+
+    let (code, _out, err) = run_cli(
+        &args(&["run", &project_id, "-w", &ws_str, "-y"]),
+        deps_stub(),
+    );
+    assert_eq!(code, ExitCode::GeneralError);
+    assert!(err.contains("was canceled"), "{err}");
+    let state = agentkit_work::WorkStore::open(&dir).unwrap().snapshot();
+    assert_eq!(
+        state.runs["R-1"].status,
+        agentkit_work::model::RunStatus::Canceled
+    );
+
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+#[test]
+fn add_items_appends_to_an_existing_run_and_may_depend_on_existing_items() {
+    let ws = tmp_dir("add_items_ok");
+    let (project_id, dir) = create_project_with_two_items(&ws);
+
+    let (code, out, err) = run_add_items(
+        &ws,
+        &project_id,
+        json!([
+            {"title": "Third", "description": "Third step.", "kind": "implementation",
+             "depends_on": ["W-2"], "priority": 7},
+            {"title": "Fourth", "description": "Fourth step.", "kind": "review",
+             "depends_on": ["W-3"]}
+        ]),
+    );
+    assert_eq!(code, ExitCode::Success, "stderr: {err}");
+    assert!(out.contains("Added 2 item(s) to run 'R-1'"), "{out}");
+
+    let state = agentkit_work::WorkStore::open(&dir).unwrap().snapshot();
+    assert_eq!(state.items.len(), 4);
+    let third = &state.items["W-3"];
+    assert_eq!(third.run_id, "R-1");
+    assert_eq!(third.dependencies, vec!["W-2".to_string()]);
+    assert_eq!(third.priority, 7);
+    assert_eq!(state.items["W-4"].dependencies, vec!["W-3".to_string()]);
+
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+#[test]
+fn add_items_with_an_unknown_dependency_is_refused_with_exit_1() {
+    let ws = tmp_dir("add_items_bad_dep");
+    let (project_id, dir) = create_project_with_two_items(&ws);
+
+    let (code, _out, err) = run_add_items(
+        &ws,
+        &project_id,
+        json!([{"title": "Orphan", "description": "Needs a ghost.", "kind": "implementation",
+                "depends_on": ["W-9"]}]),
+    );
+    assert_eq!(code, ExitCode::GeneralError);
+    assert!(err.contains("W-9"), "{err}");
+    let state = agentkit_work::WorkStore::open(&dir).unwrap().snapshot();
+    assert_eq!(state.items.len(), 2);
+
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+#[test]
+fn add_items_to_a_canceled_run_is_refused() {
+    let ws = tmp_dir("add_items_canceled");
+    let ws_str = ws.to_string_lossy().to_string();
+    let (project_id, dir) = create_project_with_two_items(&ws);
+    let (code, _out, err) = run_cli(&args(&["cancel", &project_id, "-w", &ws_str]), deps_stub());
+    assert_eq!(code, ExitCode::Success, "stderr: {err}");
+
+    let (code, _out, err) = run_add_items(
+        &ws,
+        &project_id,
+        json!([{"title": "Late", "description": "Too late.", "kind": "implementation"}]),
+    );
+    assert_eq!(code, ExitCode::GeneralError);
+    assert!(err.contains("already canceled"), "{err}");
+    let state = agentkit_work::WorkStore::open(&dir).unwrap().snapshot();
+    assert_eq!(state.items.len(), 2);
+
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+#[test]
+fn add_items_without_the_items_flag_is_refused() {
+    let ws = tmp_dir("add_items_no_flag");
+    let ws_str = ws.to_string_lossy().to_string();
+    let (project_id, _dir) = create_project_with_two_items(&ws);
+    let (code, _out, err) = run_cli(
+        &args(&["add-items", &project_id, "-w", &ws_str]),
+        deps_stub(),
+    );
+    assert_eq!(code, ExitCode::GeneralError);
+    assert!(err.contains("--items"), "{err}");
+
+    std::fs::remove_dir_all(&ws).ok();
+}
