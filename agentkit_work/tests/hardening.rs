@@ -201,6 +201,50 @@ fn work_submit_im_letzten_schritt_zaehlt_trotz_max_steps_sentinel() {
     std::fs::remove_dir_all(&ws).ok();
 }
 
+#[test]
+fn literal_cancel_text_is_an_answer_in_both_execution_strategies() {
+    for strategy in ["react", "plan_execute"] {
+        let ws = tmp_dir(strategy);
+        let store = Arc::new(WorkStore::in_memory());
+        setup(&store, WorkBudget::default());
+        store
+            .submit(WorkEvent::WorkItemCreated {
+                item: item("W-1", 1, VerificationPolicy::None),
+            })
+            .unwrap();
+
+        let mut executor = coding_executor(false, false);
+        executor.strategy = agentkit::run_strategy_from_str(strategy);
+        let mut turns = Vec::new();
+        if strategy == "plan_execute" {
+            turns.push(vec![Chunk::text(r#"["One step"]"#)]);
+            // The same text in a step must not end the run before reflection.
+            turns.push(vec![Chunk::text("(abgebrochen)")]);
+            turns.push(vec![Chunk::text("ERLEDIGT")]);
+        }
+        turns.push(vec![Chunk::text("(abgebrochen)")]);
+        let expected_calls = turns.len();
+        let llm = Arc::new(FakeLlm::new(turns));
+        executor.llm = llm.clone();
+        let outcome = run_to_completion(
+            &store,
+            "R-1",
+            &executor,
+            &cfg(&ws),
+            &executor.cancel,
+            &mut |_| {},
+        )
+        .unwrap();
+
+        assert_eq!(outcome.reason, CompletionReason::AllItemsDone);
+        assert_eq!(llm.calls(), expected_calls);
+        let state = store.snapshot();
+        let attempt = state.attempts.values().next().unwrap();
+        assert_eq!(attempt.summary.as_deref(), Some("(abgebrochen)"));
+        std::fs::remove_dir_all(&ws).ok();
+    }
+}
+
 // ------------------------------------------- Prüfkommando des Modells
 
 fn store_with_agent_item() -> Arc<WorkStore> {
