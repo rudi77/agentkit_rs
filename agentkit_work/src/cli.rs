@@ -220,8 +220,8 @@ Unterkommandos:
       <W-ID> --reason TEXT' verwirft die Items und lässt mit der Begründung
       neu zerlegen — danach jeweils 'work run' erneut. Wirkt nur beim ersten
       Lauf eines Projekts. --mode auto entspricht -y.
-      --provider wählt den Anbieter (auto | azure | openai | anthropic |
-      demo). Ohne --provider gilt AGENTKIT_PROVIDER (auch aus .env oder
+      --provider wählt den Anbieter (auto | azure | openai |
+      openai/responses | anthropic | demo). Ohne --provider gilt AGENTKIT_PROVIDER (auch aus .env oder
       'provider' in ~/.agentkit/config.json), sonst 'auto'.
       --dry-run blockiert JEDE schreibende Aktion des Work-Agenten (u. a.
       'write_file', 'edit_file', 'run_shell' sowie dieselben Tools in
@@ -1402,14 +1402,20 @@ fn cmd_list(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitCo
 
 // -------------------------------------------------------------- run/resume
 
-/// Die Anbieter, die `--provider` bzw. `AGENTKIT_PROVIDER` kennt — dieselbe
-/// Liste wie in der Haupt-CLI (`agentkit_app`, `args.rs`).
-const PROVIDERS: &[&str] = &["auto", "azure", "openai", "anthropic", "demo"];
+/// Die Anbieter, die `--provider` bzw. `AGENTKIT_PROVIDER` kennt — in der
+/// Reihenfolge der Haupt-CLI (`agentkit_app`, `args.rs`): `auto`, die benannten
+/// Anbieter aus [`agentkit::demo::NAMED_PROVIDERS`], `demo`.
+fn known_providers() -> Vec<&'static str> {
+    let mut all = vec!["auto"];
+    all.extend(agentkit::demo::NAMED_PROVIDERS);
+    all.push("demo");
+    all
+}
 
 /// Anbieter für `work run/resume`: `--provider`, sonst `AGENTKIT_PROVIDER`
 /// (die Haupt-CLI hat `.env` und `~/.agentkit/config.json` vor dem
 /// `work`-Dispatch schon in die Umgebung geladen), sonst `auto`. Wie in der
-/// Haupt-CLI getrimmt, klein geschrieben und gegen [`PROVIDERS`] geprüft —
+/// Haupt-CLI getrimmt, klein geschrieben und gegen [`known_providers`] geprüft —
 /// sonst liefe Projektinhalt still an einen nicht gewählten Anbieter.
 /// Ein leerer Umgebungswert gilt als nicht gesetzt.
 fn resolve_provider(flag: Option<String>, env: Option<String>) -> Result<String, String> {
@@ -1419,10 +1425,11 @@ fn resolve_provider(flag: Option<String>, env: Option<String>) -> Result<String,
         .unwrap_or_else(|| "auto".to_string())
         .trim()
         .to_lowercase();
-    if !PROVIDERS.contains(&provider.as_str()) {
+    let known = known_providers();
+    if !known.contains(&provider.as_str()) {
         return Err(format!(
             "Unbekannter Anbieter »{provider}« — gültig: {}.",
-            PROVIDERS.join(", ")
+            known.join(", ")
         ));
     }
     Ok(provider)

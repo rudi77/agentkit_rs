@@ -94,6 +94,12 @@ fn run_nimmt_flag_vor_umgebung_vor_auto() {
         Some("anthropic")
     );
 
+    std::env::set_var("AGENTKIT_PROVIDER", "openai/responses");
+    assert_eq!(
+        provider_of_run("responses", &[]).0.as_deref(),
+        Some("openai/responses")
+    );
+
     std::env::set_var("AGENTKIT_PROVIDER", "");
     assert_eq!(provider_of_run("leer", &[]).0.as_deref(), Some("auto"));
 
@@ -101,7 +107,10 @@ fn run_nimmt_flag_vor_umgebung_vor_auto() {
     let (gebaut, err) = provider_of_run("unbekannt", &[]);
     assert_eq!(gebaut, None, "unbekannter Anbieter darf kein LLM bauen");
     assert!(
-        err.contains("Unbekannter Anbieter »opnai«"),
+        err.contains(
+            "Unbekannter Anbieter »opnai« — gültig: auto, azure, openai, openai/responses, \
+             anthropic, demo."
+        ),
         "stderr: {err}"
     );
 
