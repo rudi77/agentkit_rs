@@ -449,11 +449,12 @@ sonst:
 - **Invalid UTF-8** (`src/coding.rs`). Unlike Python's lossy reads, `read_file`
   (including line ranges) and `edit_file` both return a soft `ERROR:` for invalid
   UTF-8. This prevents a read and rewrite from silently replacing original bytes.
-- **`edit_file`/`read_file` über das Original hinaus** (`src/coding.rs`). `edit_file`
-  findet ein `old` mit `\n` auch in einer CRLF-Datei, setzt `new` mit den Zeilenenden der
-  Datei ein und schreibt atomar (Temp-Datei + `rename`, Rechte bleiben). `read_file` kennt
-  `von`/`bis` (nur `bis` = die ersten Zeilen); der Hinweis „bereits gelesen" gilt je
-  gelesenem Bereich.
+- **`edit_file`/`read_file` beyond the original** (`src/coding.rs`). `edit_file`
+  also finds an `old` containing `\n` in a CRLF file, inserts `new` with the file's line
+  endings and writes atomically (temp file + `rename`, permissions kept). The optional
+  `replace_all` argument replaces every occurrence of `old` instead of failing on a
+  repeated one (an empty `old` is rejected then). `read_file` knows `von`/`bis` (`bis`
+  alone = the first lines); the "already read" hint applies per range read.
 - **Eingeschränkte Rollen bekommen nur lesende MCP-Tools** (`src/roles.rs`). Eine Rolle
   mit Tool-Auswahl (`explorer`, `reviewer`, `tester`, Custom-Rollen mit `tools:`) erhält
   MCP-Tools nach der Regel von `--dry-run`: ausgeschlossen ist, was der Server als
