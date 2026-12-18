@@ -2636,15 +2636,15 @@ fn kill_tree(child: &mut std::process::Child) {
 /// Starts a shell child the way every agent-run command is started: no
 /// inherited stdin, piped stdout/stderr, its own process group on Unix.
 fn spawn_piped(cmd: &mut Command) -> Result<std::process::Child, String> {
-    // Kein geerbtes stdin: im ACP-/MCP-Server-Modus ist das die Protokoll-Pipe —
-    // das Kind könnte JSON-RPC-Bytes daraus stehlen, und PowerShell wartet bei
-    // umgeleitetem stdin nach `-Command` auf ein EOF, das nie kommt.
+    // No inherited stdin: in ACP/MCP server mode that is the protocol pipe, so
+    // the child could steal JSON-RPC bytes from it, and PowerShell with
+    // redirected stdin waits after `-Command` for an EOF that never comes.
     cmd.stdin(std::process::Stdio::null());
     cmd.stdout(std::process::Stdio::piped());
     cmd.stderr(std::process::Stdio::piped());
-    // Eigene Prozessgruppe, damit `kill_tree` den ganzen Baum trifft. Folge:
-    // ein Ctrl-C im Terminal erreicht das Kind nicht mehr direkt — es endet
-    // über den Stop-Knopf (`cancel`), den der Ctrl-C-Handler setzt.
+    // Own process group so `kill_tree` hits the whole tree. Consequence: a
+    // Ctrl-C in the terminal no longer reaches the child directly; it ends via
+    // the stop button (`cancel`) that the Ctrl-C handler sets.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(cmd, 0);
     cmd.spawn().map_err(|e| e.to_string())
