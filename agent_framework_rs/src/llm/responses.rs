@@ -32,7 +32,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use super::openai::{error_in_stream, CONTENT_FILTER_ERROR};
-use super::{text_of, Chunk, ChunkStream, Message, Usage};
+use super::{sse_event_stream, text_of, Chunk, ChunkStream, Message, SseStep, Usage};
 
 /// Request-Body der Responses API aus Verlauf und Tools im Chat-Format.
 /// `effort` = `reasoning.effort` (auch `"none"`), `response_format` = das
@@ -246,27 +246,78 @@ fn parse_usage(u: &Value) -> Option<Usage> {
 struct Event {
     #[serde(rename = "type", default)]
     kind: String,
+    /// Lesen nur die Tool-Ereignisse; ein anderer Typ in einem übergangenen
+    /// Ereignis soll den Stream nicht abbrechen.
     #[serde(default)]
-    output_index: usize,
+    output_index: Value,
     /// `Value`, nicht `String`: ein Ereignis mit anderem `delta`-Typ soll nicht
     /// das ganze Ereignis unlesbar machen.
     #[serde(default)]
     delta: Value,
-    item: Option<Item>,
+    /// Nur Kopf des Items (Typ, ID, Name); gelesen bei `output_item.added`.
+    /// Kein Objekt (in einem übergangenen Ereignis) = `None`, kein Abbruch.
+    #[serde(default, deserialize_with = "item_head")]
+    item: Option<ItemHead>,
     response: Option<ResponseInfo>,
     /// Beim `error`-Ereignis: flach (`code`, `message`) oder als `error`-Objekt.
-    code: Option<String>,
-    message: Option<String>,
+    #[serde(default)]
+    code: Value,
+    #[serde(default)]
+    message: Value,
     #[serde(default)]
     error: Value,
 }
 
+/// Der Kopf eines Output-Items. Bewusst ohne `content`/`arguments`: bei
+/// `output_item.done` stünde dort die ganze Antwort. `Value`, damit ein
+/// anderer Feldtyp das Ereignis nicht unlesbar macht.
 #[derive(Deserialize)]
-struct Item {
+struct ItemHead {
     #[serde(rename = "type", default)]
-    kind: String,
-    call_id: Option<String>,
-    name: Option<String>,
+    kind: Value,
+    #[serde(default)]
+    call_id: Value,
+    #[serde(default)]
+    name: Value,
+}
+
+/// `item` als [`ItemHead`], wenn es ein Objekt ist; alles andere wird
+/// übersprungen (ohne es aufzubauen) und ergibt `None`.
+fn item_head<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ItemHead>, D::Error> {
+    use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
+    struct HeadVisitor;
+    impl<'de> Visitor<'de> for HeadVisitor {
+        type Value = Option<ItemHead>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("ein Item")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            ItemHead::deserialize(de::value::MapAccessDeserializer::new(map)).map(Some)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+    }
+    d.deserialize_any(HeadVisitor)
 }
 
 #[derive(Deserialize)]
@@ -279,99 +330,111 @@ struct ResponseInfo {
     incomplete_details: Value,
 }
 
-/// Zustand eines laufenden Responses-Streams.
-#[derive(Default)]
-struct StreamState {
-    /// Fehler, der nach dem Verbrauchs-Chunk kommt: so zählt `--usage-file`
-    /// auch einen am Ende abgelehnten Aufruf.
-    pending_error: Option<String>,
-    finished: bool,
-}
-
-impl StreamState {
-    /// Ein SSE-Ereignis verarbeiten. `Ok(Some)` = ein Chunk für den Loop.
-    ///
-    /// Tool-Aufrufe im normalen Ablauf: Kopf (ID, Name) aus
-    /// `response.output_item.added`, Argumente aus
-    /// `response.function_call_arguments.delta`. Die `.done`-Ereignisse
-    /// wiederholen nur, was schon kam, und fallen weg. Der `index` der
-    /// Tool-Fragmente ist der `output_index` des Items (Reasoning-Items belegen
-    /// Indizes dazwischen, das stört die Sortierung nicht).
-    fn handle(&mut self, ev: Event) -> Result<Option<Chunk>, String> {
-        let index = ev.output_index;
-        match ev.kind.as_str() {
-            "response.output_text.delta" | "response.refusal.delta" => {
-                Ok(ev.delta.as_str().map(Chunk::text))
+/// Ein SSE-Ereignis verarbeiten.
+///
+/// Tool-Aufrufe im normalen Ablauf: Kopf (ID, Name) aus
+/// `response.output_item.added`, Argumente aus
+/// `response.function_call_arguments.delta`. Die `.done`-Ereignisse
+/// wiederholen nur, was schon kam, und fallen weg. Der `index` der
+/// Tool-Fragmente ist der `output_index` des Items (Reasoning-Items belegen
+/// Indizes dazwischen, das stört die Sortierung nicht).
+fn handle(ev: Event) -> SseStep {
+    let end = |chunk: Option<Chunk>, error: Option<String>| SseStep::End { chunk, error };
+    let is_tool_event = matches!(
+        ev.kind.as_str(),
+        "response.output_item.added" | "response.function_call_arguments.delta"
+    );
+    // Ein falscher Index hängte Argumente an den falschen Tool-Aufruf; fehlt
+    // er, ist es wie bisher Platz 0.
+    let index = match &ev.output_index {
+        Value::Null => 0,
+        v => match v.as_u64() {
+            Some(i) => i as usize,
+            None if is_tool_event => {
+                let error = format!(
+                    "Stream-Ereignis ({}) hat einen ungültigen output_index — Stream abgebrochen",
+                    ev.kind
+                );
+                return end(None, Some(error));
             }
-            "response.output_item.added" => {
-                let Some(item) = ev.item else {
-                    return Ok(None);
-                };
-                if item.kind != "function_call" {
-                    return Ok(None);
-                }
-                let (id, name) = (item.call_id.as_deref(), item.name.as_deref());
-                Ok(Some(Chunk::tool_delta(index, id, name, None)))
+            None => 0,
+        },
+    };
+    match ev.kind.as_str() {
+        "response.output_text.delta" | "response.refusal.delta" => match ev.delta.as_str() {
+            Some(text) => SseStep::Chunk(Chunk::text(text)),
+            None => SseStep::Skip,
+        },
+        "response.output_item.added" => {
+            let Some(item) = &ev.item else {
+                return SseStep::Skip;
+            };
+            if item.kind != "function_call" {
+                return SseStep::Skip;
             }
-            "response.function_call_arguments.delta" => match ev.delta.as_str() {
-                Some(delta) if !delta.is_empty() => {
-                    Ok(Some(Chunk::tool_delta(index, None, None, Some(delta))))
-                }
-                _ => Ok(None),
-            },
-            "response.completed" => {
-                self.finished = true;
-                let usage = ev.response.and_then(|r| parse_usage(&r.usage));
-                Ok(Some(Chunk {
+            let (id, name) = (item.call_id.as_str(), item.name.as_str());
+            SseStep::Chunk(Chunk::tool_delta(index, id, name, None))
+        }
+        "response.function_call_arguments.delta" => match ev.delta.as_str() {
+            Some(delta) if !delta.is_empty() => {
+                SseStep::Chunk(Chunk::tool_delta(index, None, None, Some(delta)))
+            }
+            _ => SseStep::Skip,
+        },
+        "response.completed" => {
+            let usage = ev.response.and_then(|r| parse_usage(&r.usage));
+            end(
+                Some(Chunk {
                     usage,
                     ..Chunk::default()
-                }))
+                }),
+                None,
+            )
+        }
+        "response.incomplete" => {
+            let Some(r) = ev.response else {
+                return end(None, Some("response.incomplete ohne response".to_string()));
+            };
+            let usage = parse_usage(&r.usage);
+            if r.incomplete_details["reason"] == "content_filter" {
+                return error_after(usage, CONTENT_FILTER_ERROR.to_string());
             }
-            "response.incomplete" => {
-                self.finished = true;
-                let r = ev.response.ok_or("response.incomplete ohne response")?;
-                let usage = parse_usage(&r.usage);
-                if r.incomplete_details["reason"] == "content_filter" {
-                    return self.error_after(usage, CONTENT_FILTER_ERROR.to_string());
-                }
-                Ok(Some(Chunk {
+            end(
+                Some(Chunk {
                     usage,
                     truncated: true,
                     ..Chunk::default()
-                }))
-            }
-            "response.failed" => {
-                self.finished = true;
-                let r = ev.response.ok_or("response.failed ohne response")?;
-                self.error_after(parse_usage(&r.usage), error_in_stream(&r.error))
-            }
-            "error" => {
-                self.finished = true;
-                let error = if ev.error.is_object() {
-                    ev.error
-                } else {
-                    json!({"code": ev.code, "message": ev.message})
-                };
-                Err(error_in_stream(&error))
-            }
-            _ => Ok(None),
+                }),
+                None,
+            )
         }
+        "response.failed" => {
+            let Some(r) = ev.response else {
+                return end(None, Some("response.failed ohne response".to_string()));
+            };
+            error_after(parse_usage(&r.usage), error_in_stream(&r.error))
+        }
+        "error" => {
+            let error = if ev.error.is_object() {
+                ev.error
+            } else {
+                json!({"code": ev.code, "message": ev.message})
+            };
+            end(None, Some(error_in_stream(&error)))
+        }
+        _ => SseStep::Skip,
     }
+}
 
-    /// Ein Endfehler; trägt das Ereignis Verbrauch, kommt der zuerst.
-    fn error_after(
-        &mut self,
-        usage: Option<Usage>,
-        error: String,
-    ) -> Result<Option<Chunk>, String> {
-        let Some(usage) = usage else {
-            return Err(error);
-        };
-        self.pending_error = Some(error);
-        Ok(Some(Chunk {
+/// Ein Endfehler; trägt das Ereignis Verbrauch, kommt der als Chunk zuerst —
+/// so zählt `--usage-file` auch einen am Ende abgelehnten Aufruf.
+fn error_after(usage: Option<Usage>, error: String) -> SseStep {
+    SseStep::End {
+        chunk: usage.map(|usage| Chunk {
             usage: Some(usage),
             ..Chunk::default()
-        }))
+        }),
+        error: Some(error),
     }
 }
 
@@ -379,42 +442,9 @@ impl StreamState {
 /// die `event:`-Zeilen sind entbehrlich. Endet der Strom ohne
 /// `response.completed`/`.incomplete`, war er abgeschnitten — ein Fehler.
 pub(super) fn sse_chunks(
-    mut lines: impl Iterator<Item = std::io::Result<String>> + Send + 'static,
+    lines: impl Iterator<Item = std::io::Result<String>> + Send + 'static,
 ) -> ChunkStream {
-    let mut state = StreamState::default();
-    Box::new(std::iter::from_fn(move || loop {
-        if let Some(e) = state.pending_error.take() {
-            return Some(Err(e));
-        }
-        if state.finished {
-            return None;
-        }
-        match lines.next() {
-            Some(Ok(line)) => {
-                let Some(payload) = line.strip_prefix("data:") else {
-                    continue;
-                };
-                let Ok(ev) = serde_json::from_str::<Event>(payload.trim()) else {
-                    continue;
-                };
-                match state.handle(ev) {
-                    Ok(Some(chunk)) => return Some(Ok(chunk)),
-                    Ok(None) => continue,
-                    Err(e) => return Some(Err(e)),
-                }
-            }
-            Some(Err(e)) => {
-                state.finished = true;
-                return Some(Err(format!("Stream-Lesefehler: {e}")));
-            }
-            None => {
-                state.finished = true;
-                return Some(Err(
-                    "Stream endete ohne 'response.completed' — abgeschnitten".to_string(),
-                ));
-            }
-        }
-    }))
+    sse_event_stream(lines, None, "response.completed", handle)
 }
 
 #[cfg(test)]
@@ -780,6 +810,64 @@ mod tests {
                 {"role": "developer", "content": "D"},
                 {"role": "user", "content": "U"},
             ])
+        );
+    }
+
+    /// Ein unlesbarer `data:`-Payload ist ein Fehler, kein übersprungenes
+    /// Ereignis — auch wenn danach ein sauberes Ende kommt.
+    #[test]
+    fn malformed_payload_is_error() {
+        let completed = json!({"type": "response.completed", "response": {}});
+        for (bad, expected) in [
+            ("{nicht json", "kein gültiges JSON"),
+            (
+                r#"{"type": "response.completed", "response": "x"}"#,
+                "(response.completed) hat eine unerwartete Form",
+            ),
+        ] {
+            let lines: Vec<std::io::Result<String>> = vec![
+                Ok("event: response.output_text.delta".to_string()),
+                Ok(format!("data: {bad}")),
+                Ok(String::new()),
+                Ok(format!("data: {completed}")),
+            ];
+            let out: Vec<_> = sse_chunks(lines.into_iter()).collect();
+            assert_eq!(out.len(), 1, "{bad}");
+            let err = out[0].as_ref().unwrap_err();
+            assert!(err.contains(expected), "{err}");
+        }
+    }
+
+    /// Ein übergangenes Ereignis mit Feldern anderen Typs bricht nichts ab.
+    #[test]
+    fn ignored_event_with_other_field_types_is_skipped() {
+        let out = chunks_from(&[
+            json!({"type": "response.other", "output_index": "x", "item": 3,
+                   "code": 5, "message": []}),
+            json!({"type": "response.completed", "response": {}}),
+        ]);
+        assert_eq!(out.len(), 1);
+        assert!(out[0].is_ok());
+    }
+
+    /// Ein Tool-Ereignis mit nicht-numerischem `output_index` ist ein Fehler,
+    /// statt die Argumente an Platz 0 zu hängen.
+    #[test]
+    fn tool_event_with_bad_output_index_is_error() {
+        let out = chunks_from(&[
+            json!({"type": "response.output_item.added", "output_index": 0,
+                   "item": {"type": "function_call", "call_id": "c0", "name": "a"}}),
+            json!({"type": "response.function_call_arguments.delta",
+                   "output_index": "1", "delta": "{}"}),
+            json!({"type": "response.completed", "response": {}}),
+        ]);
+        assert_eq!(out.len(), 2);
+        let err = out[1].as_ref().unwrap_err();
+        assert!(
+            err.contains(
+                "(response.function_call_arguments.delta) hat einen ungültigen output_index"
+            ),
+            "{err}"
         );
     }
 }
