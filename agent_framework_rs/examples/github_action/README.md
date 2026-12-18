@@ -31,6 +31,7 @@ Zwei vollständige Workflows zum Kopieren nach `.github/workflows/`:
 | `anthropic-api-key`, `openai-api-key`, `openai-base-url`, `azure-openai-*` | leer | Zugangsdaten; nur ausgefüllte werden weitergegeben |
 | `workspace` | `.` | Sandbox des Agenten |
 | `allow-shell` | `"true"` | `run_shell` ohne Rückfrage (`-y`); im Runner fragt niemand nach |
+| `scrub-env` | `"false"` | `run_shell` and MCP servers do not inherit the provider keys (`AGENTKIT_SCRUB_ENV`) |
 | `max-steps` | `100` | Obergrenze der Loop-Schritte |
 | `token-limit` | leer | Abbruch ab N gemessenen Tokens (Kostenbremse) |
 | `extra-args` | leer | weitere Optionen, z. B. `--verify --no-subagents` |
@@ -47,6 +48,14 @@ Outputs: `result` (die Antwort) und `exit-code` (`0` ok, `1` Laufzeit, `2` API/N
   Shell-Code in den Runner schmuggeln. Was er dem **Modell** sagt, ist eine andere Frage:
   Mit `allow-shell: "true"` darf der Agent Befehle ausführen. Deshalb löst `issue-fix.yml`
   nur über ein Label aus, das allein Mitglieder mit Schreibrecht setzen können.
+- **The provider keys sit in the environment of the step.** By default `run_shell` and MCP
+  servers inherit them, so a prompt injection from issue or PR text can read them with `env` and
+  carry them to the model, the trace and the job log. With `scrub-env: "true"` these child
+  processes no longer get `AZURE_OPENAI_API_KEY`, `OPENAI_API_KEY` and `ANTHROPIC_API_KEY`. It is
+  not the default because a project's own tests may need the same keys; set it when you combine
+  `allow-shell: "true"` with text from outside in the prompt.
+  It is hygiene, not a sandbox: on Linux a shell child can still read the agent's own
+  environment through `/proc`.
 - **Keine Secrets für fremde Forks.** `pull_request` bekommt bei Forks keine Secrets, und das
   ist richtig so. Niemals auf `pull_request_target` umstellen und dabei den Fork-Code
   auschecken.
