@@ -179,6 +179,37 @@ impl Inner {
             })
     }
 
+    /// Follow opaque cursors in server order. All pages share the original
+    /// timeout so even a stream of distinct cursors cannot stall startup.
+    fn list_tools(&self, timeout: Duration) -> Result<Vec<Value>, String> {
+        let start = std::time::Instant::now();
+        let mut remaining = timeout;
+        let mut tools = Vec::new();
+        let mut seen = BTreeSet::new();
+        let mut params = json!({});
+        loop {
+            let mut page = self.rpc("tools/list", params, remaining)?;
+            let batch = page
+                .get_mut("tools")
+                .and_then(Value::as_array_mut)
+                .ok_or("MCP tools/list: expected a tools array")?;
+            tools.append(batch);
+            let cursor = match page.get("nextCursor") {
+                None | Some(Value::Null) => return Ok(tools),
+                Some(Value::String(cursor)) => cursor,
+                _ => return Err("MCP tools/list: invalid nextCursor".into()),
+            };
+            if !seen.insert(cursor.clone()) {
+                return Err("MCP tools/list: repeated nextCursor".into());
+            }
+            params = json!({ "cursor": cursor });
+            remaining = timeout.saturating_sub(start.elapsed());
+            if remaining.is_zero() {
+                return Err(format!("{TIMEOUT_MARKER} during tools/list pagination"));
+            }
+        }
+    }
+
     /// Eine JSON-RPC-Notification (ohne Antwort).
     fn notify(&self, method: &str, params: Value) -> Result<(), String> {
         let sess = self.session.lock().unwrap();
@@ -310,14 +341,9 @@ impl MCPClient {
             )
             .map_err(mit_kaltstart_hinweis)?;
         inner.notify("notifications/initialized", json!({}))?;
-        let listed = inner
-            .rpc("tools/list", json!({}), handshake_timeout)
+        let tools = inner
+            .list_tools(handshake_timeout)
             .map_err(mit_kaltstart_hinweis)?;
-        let tools = listed
-            .get("tools")
-            .and_then(Value::as_array)
-            .cloned()
-            .unwrap_or_default();
 
         Ok(MCPClient { inner, tools })
     }
@@ -1530,6 +1556,50 @@ done"#;
                 "\n",
             )
         );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn connect_follows_opaque_cursors_even_across_empty_pages() {
+        let script = r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{}}';;
+    *'"method":"notifications/initialized"'*) ;;
+    *'"method":"tools/list","params":{}'*) echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"first"}],"nextCursor":" a+/= "}}';;
+    *'"method":"tools/list","params":{"cursor":" a+/= "}'*) echo '{"jsonrpc":"2.0","id":3,"result":{"tools":[],"nextCursor":"last"}}';;
+    *'"method":"tools/list","params":{"cursor":"last"}'*) echo '{"jsonrpc":"2.0","id":4,"result":{"tools":[{"name":"second"}]}}';;
+    *) exit 1;;
+  esac
+done"#;
+        let client = MCPClient::connect("sh", &["-c", script], None).unwrap();
+        let names: Vec<_> = client.tools.iter().map(tool_name).collect();
+        assert_eq!(names, ["first", "second"]);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn list_tools_rejects_cursor_cycles() {
+        let inner = fake_server(
+            r#"for pair in 1:a 2:b 3:a; do
+  read -r line || exit 1
+  printf '{"jsonrpc":"2.0","id":%s,"result":{"tools":[],"nextCursor":"%s"}}\n' "${pair%:*}" "${pair#*:}"
+done"#,
+        );
+        let err = inner.list_tools(Duration::from_secs(5)).unwrap_err();
+        assert!(err.contains("repeated nextCursor"));
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn list_tools_propagates_later_page_errors() {
+        let inner = fake_server(
+            r#"read -r line
+echo '{"jsonrpc":"2.0","id":1,"result":{"tools":[{"name":"first"}],"nextCursor":"more"}}'
+read -r line
+echo '{"jsonrpc":"2.0","id":2,"error":{"code":-32602,"message":"invalid cursor"}}'"#,
+        );
+        let err = inner.list_tools(Duration::from_secs(5)).unwrap_err();
+        assert!(err.contains("invalid cursor"));
     }
 
     /// Eine Antwort, die erst nach Ablauf der Frist eintrifft, landet nicht beim
