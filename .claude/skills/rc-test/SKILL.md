@@ -21,12 +21,9 @@ Dieser Skill wird nach jedem Durchlauf nachgezogen, siehe „Pflege“ am Ende.
   Abschnitt 5 ist der feste Sockel, nicht das ganze Programm.
 - **Offene PRs:** `gh pr list`. Für jeden entscheiden lassen, ob er in den
   Kandidaten gehört. Nichts stillschweigend draußen lassen.
-- **Version:** steht in `agentkit_app/Cargo.toml` und
-  `agent_framework_rs/Cargo.toml`, dazu in sechs Lockfiles (`agentkit_app`,
-  `agent_framework_rs`, `agentkit_graph`, `agentkit_swarm`, `agentkit_viz`,
-  `agentkit_work`). Der Commit heißt `release: vX.Y.Z-rc.N` (stabil: `release: vX.Y.Z`) und geht direkt auf
-  `main`; danach der Tag gleichen Namens. Taggen und Pushen nur auf
-  ausdrücklichen Auftrag.
+- **Version, Commit, Tag:** Skill `release`. Er setzt die Version, legt
+  Commit und Tag `vX.Y.Z-rc.N` auf `main` an und prüft Build und Assets.
+  Taggen und Pushen nur auf ausdrücklichen Auftrag.
 
 ## 2. Build abwarten
 
