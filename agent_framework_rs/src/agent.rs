@@ -539,9 +539,8 @@ pub struct Agent {
     /// (exponentieller Backoff gegen Rate-Limits/transiente Netzfehler). Tests
     /// setzen 0, damit Fehlerpfade nicht künstlich langsam werden.
     pub retry_backoff_ms: u64,
-    /// Selbstverifikation: Will das Modell nach Datei-Änderungen (write_file/edit_file)
-    /// abschließen, ohne danach einen Check (run_shell) ausgeführt zu haben, wird
-    /// einmalig [`VERIFY_NUDGE`] injiziert und der Loop fortgesetzt statt beendet.
+    /// Ask for verification after writes, up to three times per run.
+    /// No reminder is sent on the final step. See [`MAX_VERIFY_NUDGES`].
     pub verify_before_final: bool,
     /// Optionaler ctxman-Kontext (Feature `ctxman`): ist er gesetzt, rendert ER die
     /// Provider-Messages (Watermarks/GC/Externalisierung statt naiver Compaction);
@@ -793,6 +792,7 @@ impl Agent {
         self.run.set(bus, cancel.cloned());
         self.run.reset_background();
         let mut pruefpflicht = Pruefpflicht::neu(self.verify_before_final, self.run.clone());
+        pruefpflicht.roles = self.tools.verification.clone();
 
         self.verlauf().add_user(task);
 
@@ -1126,11 +1126,25 @@ impl Agent {
         // beobachtete Auslöser.
         stand.dateien_gelesen += ausgefuehrt().filter(|n| *n == "read_file").count();
 
+        // Keep the original batch semantics for built-ins. When a custom
+        // role is used, only a serial check after the last write counts.
+        let roles = &pruefpflicht.roles;
+        let custom = schrieb_selbst && ausgefuehrt().any(|name| roles.is_active_override(name));
+        let checks_from = if !custom {
+            0
+        } else if self.parallel_tools {
+            aufrufe.len()
+        } else {
+            aufrufe
+                .iter()
+                .rposition(|a| a.fehler.is_none() && pruefpflicht.is_write(&a.name))
+                .map_or(0, |i| i + 1)
+        };
         let results = self.execute_tools(aufrufe);
         pruefpflicht.nach_delegation(schrieb_selbst);
         let mut wiederholt = false;
 
-        for (aufruf, (result, err)) in aufrufe.iter().zip(results) {
+        for (i, (aufruf, (result, err))) in aufrufe.iter().zip(results).enumerate() {
             let Aufruf { id, name, args, .. } = aufruf;
             if let Some(error) = err {
                 on_event(
@@ -1144,7 +1158,9 @@ impl Agent {
                     .with_call_id(id.clone()),
                 );
             }
-            pruefpflicht.werkzeug_ergebnis(name, args, &result);
+            if i >= checks_from {
+                pruefpflicht.werkzeug_ergebnis(name, args, &result);
+            }
             wiederholt |= stand.wiederholung_zaehlen(name, args, &result);
             // Anfang UND Ende behalten: bei Test- und Build-Ausgaben steht das
             // Entscheidende am Schluss.
@@ -1707,9 +1723,8 @@ impl AgentBuilder {
         self.retry_backoff_ms = ms;
         self
     }
-    /// Selbstverifikation vor der finalen Antwort: Nach write_file/edit_file ohne
-    /// anschließenden run_shell-Check wird statt des Abschlusses einmalig
-    /// [`VERIFY_NUDGE`] injiziert. Default: aus (Verhalten wie bisher).
+    /// Prompt for verification after writes. Disabled by default.
+    /// See [`ToolRegistry::declare_verification`] for custom tools.
     pub fn verify_before_final(mut self, on: bool) -> Self {
         self.verify_before_final = on;
         self
@@ -1812,6 +1827,91 @@ impl AgentBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn custom_tools_require_a_successful_check_after_a_write() {
+        use crate::tools::VerificationRole;
+
+        let mut tools = ToolRegistry::new();
+        tools.add("patch", "", json!({}), |_| Ok("saved".into()));
+        tools.add("lint", "", json!({}), |args| {
+            if args["ok"] == true {
+                Ok("clean".into())
+            } else {
+                Ok("ERROR: lint".into())
+            }
+        });
+        tools.declare_verification("patch", VerificationRole::Write);
+        tools.declare_verification("lint", VerificationRole::Check);
+        let llm = Arc::new(crate::testing::FakeLlm::new(vec![
+            vec![Chunk::tool(0, "a", "patch", "{}")],
+            vec![Chunk::tool(0, "b", "lint", "{}")],
+            vec![Chunk::text("premature")],
+            vec![Chunk::tool(0, "c", "lint", r#"{"ok":true}"#)],
+            vec![Chunk::text("verified")],
+        ]));
+        let mut agent = Agent::builder(llm.clone())
+            .tools(tools)
+            .verify_before_final(true)
+            .build();
+        assert_eq!(agent.run("fix"), "verified");
+        let seen = llm.seen_messages.lock().unwrap();
+        assert_eq!(seen[3].last().unwrap()["content"], VERIFY_NUDGE);
+    }
+
+    #[test]
+    fn custom_roles_require_ordered_checks_but_builtin_batches_keep_their_defaults() {
+        use crate::tools::VerificationRole;
+
+        let mut tools = ToolRegistry::new();
+        tools.add("patch", "", json!({}), |_| Ok("saved".into()));
+        tools.add("write_file", "", json!({}), |_| Ok("saved".into()));
+        tools.add("lint", "", json!({}), |_| Ok("clean".into()));
+        tools.add("run_shell", "", json!({}), |_| Ok("exit=0\nok".into()));
+        tools.declare_verification("patch", VerificationRole::Write);
+        tools.declare_verification("lint", VerificationRole::Check);
+        for (first, second, parallel, expected) in [
+            ("lint", "patch", false, false),
+            ("patch", "lint", false, true),
+            ("patch", "lint", true, false),
+            ("patch", "run_shell", true, false),
+            ("write_file", "lint", true, false),
+            // Registered but unused overrides must not change these batches.
+            ("write_file", "run_shell", true, true),
+            ("run_shell", "write_file", false, true),
+        ] {
+            let args = r#"{"command":"cargo test"}"#;
+            let calls = vec![
+                Chunk::tool(0, "a", first, args),
+                Chunk::tool(1, "b", second, args),
+            ];
+            let turns = vec![calls, vec![Chunk::text("done")]];
+            let llm = Arc::new(crate::testing::FakeLlm::new(turns));
+            let mut agent = Agent::builder(llm)
+                .tools(tools.clone())
+                .parallel_tools(parallel)
+                .build();
+            agent.run("fix");
+            assert_eq!(agent.run_handle().geprueft(), expected);
+        }
+    }
+
+    #[test]
+    fn blocked_shell_alias_cannot_verify_a_change() {
+        let mut tools = ToolRegistry::new();
+        tools.add("exec", "", json!({}), |_| Ok("exit=0\nok".into()));
+        tools.declare_verification("exec", crate::tools::VerificationRole::Shell);
+        let args = r#"{"command":"cargo test"}"#;
+        let llm = Arc::new(crate::testing::FakeLlm::new(vec![
+            vec![Chunk::tool(0, "a", "exec", args)],
+            vec![Chunk::text("done")],
+        ]));
+        let mut agent = Agent::builder(llm)
+            .tools(tools.dry_run_blocking(|_| true))
+            .build();
+        agent.run("check");
+        assert!(!agent.run_handle().geprueft());
+    }
 
     #[test]
     fn parallel_tasks_with_the_same_prefix_keep_distinct_contexts() {
