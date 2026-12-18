@@ -1260,6 +1260,7 @@ enum AttemptResult {
     Finished {
         response: Result<String, String>,
         submission: Option<WorkSubmission>,
+        literal_cancel: bool,
     },
     /// Die Vorgänger dieses Items lassen sich nicht konfliktfrei
     /// zusammenführen — der Versuch scheitert, BEVOR ein Agent auf einem
@@ -1446,6 +1447,7 @@ fn execute_attempt(
 
     let mut steps: u32 = 0;
     let mut tool_calls: u32 = 0;
+    let mut literal_cancel = false;
     let mut last_renew_ms = claim.claimed_at_ms;
     let mut lease_error: Option<WorkError> = None;
     let heartbeat_ms = cfg.heartbeat_secs.saturating_mul(1000);
@@ -1458,6 +1460,11 @@ fn execute_attempt(
             match ev.etype {
                 agentkit::STEP => steps += 1,
                 agentkit::TOOL_CALL => tool_calls += 1,
+                // A real stop emits CANCELLED without a root FINAL. Ignore
+                // phase and helper answers, which belong to other sources.
+                agentkit::FINAL if ev.source.is_empty() => {
+                    literal_cancel = ev.text() == Some("(abgebrochen)");
+                }
                 _ => {}
             }
             let now = now_ms();
@@ -1499,6 +1506,7 @@ fn execute_attempt(
         result: AttemptResult::Finished {
             response,
             submission,
+            literal_cancel,
         },
         steps,
         tool_calls,
@@ -1550,6 +1558,7 @@ fn record_attempt(
         AttemptResult::Finished {
             response: Ok(answer),
             submission,
+            literal_cancel,
         } => {
             match submission {
                 // Ein Versuch, der seine eigenen Akzeptanzkriterien als NICHT
@@ -1605,12 +1614,9 @@ fn record_attempt(
                     executor,
                     on_progress,
                 )?,
-                // Die Sentinels des Kerns entscheiden NUR, wenn keine Submission
-                // vorliegt. Früher standen sie an erster Stelle: ein Agent, der
-                // 'work_submit' in seinem letzten erlaubten Schritt rief, endete
-                // mit "(max_steps erreicht)" — und die Laufzeit verwarf seine
-                // fertige, als erfüllt gemeldete Arbeit.
-                None if answer == "(abgebrochen)" => {
+                // A submission wins over any sentinel, even on the last step.
+                // Keep bare cancellation sentinels for executors without events.
+                None if answer == "(abgebrochen)" && !literal_cancel => {
                     record_interrupted(store, meta, on_progress)?;
                     AttemptOutcome::Interrupted
                 }
