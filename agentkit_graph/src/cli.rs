@@ -326,18 +326,18 @@ fn trust(cli: &GraphCli, out: &mut dyn Write) -> Result<(), String> {
     .map_err(io)
 }
 
-/// Was an einem Bundle nicht stimmt. Liest nur.
+/// Check the bundle without writing to it.
 fn findings(dir: &std::path::Path, label: &str) -> Vec<String> {
     let index = match GraphStore::open_read_only(dir) {
         Ok(index) => index,
-        Err(e) => return vec![format!("{label}: nicht lesbar — {e}")],
+        Err(e) => return vec![format!("{label}: cannot read bundle — {e}")],
     };
     let mut out = Vec::new();
     for claim in index.claims() {
         for endpoint in [&claim.subject, &claim.object] {
             if index.entity(endpoint).is_none() {
                 out.push(format!(
-                    "{label}: {} zeigt auf die fehlende Entity {endpoint}",
+                    "{label}: {} references missing entity {endpoint}",
                     claim.id
                 ));
             }
@@ -345,7 +345,7 @@ fn findings(dir: &std::path::Path, label: &str) -> Vec<String> {
         for source in &claim.source_ids {
             if index.source(source).is_none() {
                 out.push(format!(
-                    "{label}: {} nennt die fehlende Quelle {source}",
+                    "{label}: {} references missing source {source}",
                     claim.id
                 ));
             }
@@ -356,37 +356,65 @@ fn findings(dir: &std::path::Path, label: &str) -> Vec<String> {
             .filter(|n| index.claim(n).is_none())
         {
             out.push(format!(
-                "{label}: {} ist ersetzt durch {newer}, das es nicht gibt",
+                "{label}: {} is superseded by missing claim {newer}",
                 claim.id
             ));
         }
         if (claim.status == ClaimStatus::Retracted) != claim.retracted.is_some() {
             out.push(format!(
-                "{label}: {} — Status und Rückzugsvermerk passen nicht zusammen",
+                "{label}: {} — status and retraction record disagree",
                 claim.id
             ));
         }
     }
-    // Reste eines abgebrochenen Commits.
+    if let Err(e) = inspect_bundle_files(dir, label, &mut out) {
+        out.push(format!("{label}: cannot inspect {}: {e}", dir.display()));
+    }
+    out
+}
+
+/// Report interrupted commits and graph data hidden from read-only clients
+/// by a missing root index. Empty layers and nested indexes are harmless.
+fn inspect_bundle_files(
+    dir: &std::path::Path,
+    label: &str,
+    out: &mut Vec<String>,
+) -> std::io::Result<()> {
+    if !dir.try_exists()? {
+        return Ok(());
+    }
     let mut pending = vec![dir.to_path_buf()];
     while let Some(current) = pending.pop() {
-        for entry in std::fs::read_dir(&current).into_iter().flatten().flatten() {
+        for entry in std::fs::read_dir(&current)? {
+            let entry = entry?;
             let path = entry.path();
-            let name = entry.file_name().to_string_lossy().to_string();
-            let Ok(meta) = std::fs::symlink_metadata(&path) else {
-                continue;
-            };
-            if meta.is_dir() {
+            let kind = entry.file_type()?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if kind.is_dir() {
                 pending.push(path);
             } else if name.starts_with("graph.lock") || name.contains(".tmp-") {
                 out.push(format!(
-                    "{label}: {} liegt noch da — läuft dort ein Prozess, oder ist einer abgestürzt?",
+                    "{label}: {} remains from a running or interrupted commit",
                     path.display()
                 ));
             }
         }
     }
-    out
+
+    // The store skips OKF when the root index is missing. Ask the reader
+    // directly so unrelated Markdown does not count as graph data.
+    let index = dir.join(crate::BUNDLE_INDEX);
+    if !index.try_exists()? {
+        let records = crate::okf::bundle::load(dir).map_err(std::io::Error::other)?;
+        if !records.is_empty() {
+            out.push(format!(
+                "{label}: found graph records but {} is missing",
+                index.display()
+            ));
+        }
+    }
+    Ok(())
 }
 
 fn doctor(cli: &GraphCli, out: &mut dyn Write) -> Result<(), String> {
