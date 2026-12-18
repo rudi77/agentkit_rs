@@ -22,17 +22,26 @@ diese Punkte dem Nutzer nennen und bestätigen lassen:
 - **Was hinein soll.** `gh pr list` zeigt offene PRs; für jeden entscheiden
   lassen, ob er vorher gemergt wird. Was seit dem letzten Tag neu ist:
   `git log --oneline --merges <letzter-tag>..origin/main`.
-- **Stabil nur nach bestandenem Kandidaten.** Der stabile Tag kommt auf einen
-  Stand, dessen Kandidat mit `rc-test` „kann raus“ bekommen hat.
-  `git diff --stat <letzter-rc>..origin/main` darf außer den Versionsdateien
-  nichts zeigen. Zeigt er mehr, erst einen neuen Kandidaten.
+- **Stabil nur nach bestandenem Kandidaten.** Der stabile Tag kommt auf den
+  Stand eines Kandidaten, der mit `rc-test` „kann raus“ bekommen hat.
+  `git diff <letzter-rc> origin/main -- . ':!website' ':!.claude'` muss leer
+  sein, bevor die Version gesetzt wird. Ist er es nicht, erst einen neuen
+  Kandidaten.
 
 Dann den Zustand prüfen:
 
-- Lokaler `main` gleich `origin/main`, Arbeitsverzeichnis sauber.
-- CI auf dem Stand grün:
-  `gh run list --branch main --workflow ci.yml -L 1`. Ein roter oder
-  laufender Lauf ist kein Stand für einen Tag.
+```
+git fetch origin --tags
+git switch main && git merge --ff-only origin/main
+git branch --show-current                   # main
+git status --short                          # leer
+git rev-parse HEAD origin/main              # zweimal derselbe Commit
+git tag -l vX.Y.Z-rc.N; git ls-remote --tags origin vX.Y.Z-rc.N   # beide leer
+gh run list --workflow ci.yml --commit "$(git rev-parse HEAD)"
+```
+
+Der CI-Lauf für genau diesen Commit muss grün sein. Ein roter, laufender oder
+fehlender Lauf ist kein Stand für einen Tag.
 
 ## 2. Version setzen
 
@@ -54,32 +63,41 @@ Checkout, `git diff --stat` muss trotzdem 8 Dateien und 9 Zeilen zeigen.
 
 Der Release-Commit geht ohne PR direkt auf `main`; er enthält nur die acht
 Dateien. Commit und Tag mit derselben Identität wie die übrigen Commits des
-Auftraggebers (siehe `CLAUDE.md`).
+Auftraggebers (siehe `CLAUDE.md`). Jeder Schritt nur, wenn der vorige gelang:
 
 ```
-git commit -am "release: vX.Y.Z-rc.N"
-git push origin main
-git tag -a vX.Y.Z-rc.N -m "release: vX.Y.Z-rc.N"
-git push origin vX.Y.Z-rc.N
+git commit -m "release: vX.Y.Z-rc.N" -- agentkit_app/Cargo.toml agent_framework_rs/Cargo.toml '*/Cargo.lock' \
+  && git push origin main \
+  && git tag -a vX.Y.Z-rc.N -m "release: vX.Y.Z-rc.N" \
+  && git push origin vX.Y.Z-rc.N
 ```
 
-- Erst `main`, dann den Tag pushen. Der Push auf `main` startet auch `ci.yml`
-  und `pages.yml` (die Website wird mit dem unveränderten Stand neu
-  veröffentlicht).
-- Ist `main` inzwischen weitergezogen, nicht rebasen und neu pushen, sondern
-  zurück zu Abschnitt 1: der Inhalt des Releases hat sich geändert.
+- Erst `main`, dann den Tag. Der Push auf `main` startet `ci.yml`; `pages.yml`
+  läuft nur bei Änderungen unter `website/`.
+- Wird der Push auf `main` abgewiesen (inzwischen weitergezogen): nicht
+  rebasen und erneut pushen, sondern den lokalen Release-Commit verwerfen und
+  zurück zu Abschnitt 1, denn der Inhalt des Releases hat sich geändert.
 - Kann aus der Umgebung kein Tag gepusht werden: Release-Workflow per Hand
   starten, `gh workflow run release.yml -f tag=vX.Y.Z-rc.N --ref main`. Die
-  Release-Action legt Tag und Release dann selbst an.
+  Action legt den Tag auf den Commit, auf dem `main` beim Start steht.
+  Unmittelbar davor `git ls-remote origin refs/heads/main` gegen den
+  Release-Commit prüfen, danach `git ls-remote --tags origin vX.Y.Z-rc.N`:
+  der Tag muss auf den Release-Commit zeigen. Zwischen beiden kann ein
+  fremder Merge landen; dann ist der Release falsch und der Nutzer
+  entscheidet. Existiert der Tag schon, legt der Workflow keinen Release an,
+  obwohl er grün endet.
 
 ## 4. Build abwarten
 
 Der Tag startet `.github/workflows/release.yml`:
 
 ```
-gh run list --workflow release.yml -L 1
+gh run list --workflow release.yml --branch vX.Y.Z-rc.N
 gh run watch <id> --exit-status
 ```
+
+Bei einem Tag-Push heißt der Lauf nach dem Tag (`--branch`). Nach einem
+Dispatch stattdessen `--event workflow_dispatch` und den Commit prüfen.
 
 Im Hintergrund warten, nicht in einer Schleife abfragen. Erwartet sind acht
 grüne Jobs: `build voll` und `build cli` je für Linux und Windows,

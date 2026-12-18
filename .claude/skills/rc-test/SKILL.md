@@ -25,12 +25,11 @@ Dieser Skill wird nach jedem Durchlauf nachgezogen, siehe „Pflege“ am Ende.
   Commit und Tag `vX.Y.Z-rc.N` auf `main` an und prüft Build und Assets.
   Taggen und Pushen nur auf ausdrücklichen Auftrag.
 
-## 2. Build abwarten
+## 2. Build und Assets
 
-Der Tag startet `.github/workflows/release.yml`. Mit `gh run watch <id>
---exit-status` im Hintergrund warten, nicht in einer Schleife abfragen. Erwartet
-sind acht grüne Jobs und acht Assets, darunter `agentkit-skills.json` und
-`agentkit-plugins.json`.
+Liegen beim Skill `release` (Abschnitte 4 und 5): acht grüne Jobs, acht
+Assets, Pre-Release-Status. Hat jemand anderes getaggt, diese Prüfung dort
+einmal nachholen, bevor installiert wird.
 
 ## 3. Installieren
 
