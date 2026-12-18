@@ -287,7 +287,13 @@ pub fn run(cfg: TuiConfig) -> std::io::Result<()> {
     Ok(())
 }
 
+/// Läuft das Vollbild-TUI gerade? Dann darf niemand auf stderr schreiben
+/// (siehe den Wechsel zur Responses API in `llm.rs`).
+pub(crate) static TERMINAL_ACTIVE: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
 fn init_terminal() -> DefaultTerminal {
+    TERMINAL_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
     let terminal = ratatui::init();
     let _ = execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture);
     terminal
@@ -302,6 +308,7 @@ pub fn restore_terminal() {
         DisableBracketedPaste
     );
     ratatui::restore();
+    TERMINAL_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Baut den MCP-Hub aus der TUI-Config (leer bei `--no-mcp` oder fehlender Config).

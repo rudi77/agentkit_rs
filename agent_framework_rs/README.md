@@ -650,8 +650,9 @@ sonst:
   Reasoning-Modelle nehmen Function-Tools mit Denktiefe nur über `/v1/responses` an;
   Chat Completions antwortet dann mit HTTP 400. Default `chat`; ohne ausdrückliche Wahl
   (`OPENAI_WIRE_API` leer) schaltet der erste solche 400 das LLM-Objekt für den Rest des
-  Laufs auf die Responses API um (`[INFO]`-Zeile auf stderr, Wiederholung mit derselben
-  Denktiefe). Mit `chat` ausdrücklich gewählt und auf dem Azure-Pfad kein Wechsel; der 400
+  Laufs auf die Responses API um (`WireApi::Auto`; `[INFO]`-Zeile auf stderr, außer im
+  Vollbild-TUI; Wiederholung mit derselben Denktiefe). Ohne ausdrückliche Denktiefe kommt
+  zuerst die alte Wiederholung mit `none`, der Wechsel erst, wenn auch sie scheitert. Mit `chat` ausdrücklich gewählt und auf dem Azure-Pfad kein Wechsel; der 400
   nennt dann den Ausweg. Wie beim Anthropic-Adapter bleibt
   der Verlauf im Chat-Format, übersetzt wird nur an der Leitung: führende
   System-Nachrichten → `instructions`, spätere → `developer`-Nachricht an ihrer Stelle,

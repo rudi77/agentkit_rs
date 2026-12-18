@@ -959,21 +959,21 @@ fn compaction_llm_with(
     let get = |k: &str| env(k).filter(|v| !v.trim().is_empty() && !v.contains('<'));
     // Dasselbe Leitungsformat wie das Agent-LLM: ein Modell, das Tools nur über
     // die Responses API annimmt, verlangt sie meist auch hier.
-    let wire = env("OPENAI_WIRE_API").unwrap_or_default();
+    let wire = crate::WireApi::from_setting(&env("OPENAI_WIRE_API").unwrap_or_default())?;
     if let (Some(endpoint), Some(key)) = (get("AZURE_OPENAI_ENDPOINT"), get("AZURE_OPENAI_API_KEY"))
     {
         let version = get("AZURE_OPENAI_API_VERSION").unwrap_or_else(|| "2024-10-21".to_string());
         let llm = crate::OpenAiLlm::azure(&endpoint, &key, name, &version);
-        return Ok(Arc::new(llm.with_env_wire_api(&wire)?));
+        return Ok(Arc::new(llm.with_wire_api(wire)?));
     }
     if let Some(base) = get("OPENAI_BASE_URL") {
         let key = env("OPENAI_API_KEY").unwrap_or_default();
         let llm = crate::OpenAiLlm::compatible(&base, &key, name);
-        return Ok(Arc::new(llm.with_env_wire_api(&wire)?));
+        return Ok(Arc::new(llm.with_wire_api(wire)?));
     }
     if let Some(key) = get("OPENAI_API_KEY") {
         let llm = crate::OpenAiLlm::openai(&key, name);
-        return Ok(Arc::new(llm.with_env_wire_api(&wire)?));
+        return Ok(Arc::new(llm.with_wire_api(wire)?));
     }
     if let Some(key) = get("ANTHROPIC_API_KEY") {
         let mut llm = crate::AnthropicLlm::new(&key, name);
