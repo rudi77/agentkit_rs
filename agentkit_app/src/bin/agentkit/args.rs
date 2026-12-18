@@ -1354,7 +1354,10 @@ mod tests {
     fn timeout_must_fit_a_nonzero_duration() {
         for value in ["1e30", "1e16h", "1e-12", "NaN", "inf", "-1"] {
             let error = parse_fehler(&["--timeout", value, "task"]);
-            assert!(error.contains("--timeout") && error.contains(value), "{error}");
+            assert!(
+                error.contains("--timeout") && error.contains(value),
+                "{error}"
+            );
         }
         let args = Args::parse(&v(&["--timeout=1e-9", "task"]));
         assert_eq!(args.timeout, Some(std::time::Duration::from_nanos(1)));
