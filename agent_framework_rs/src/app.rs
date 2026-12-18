@@ -813,23 +813,25 @@ pub fn build_coding_agent(
     }
     let mut agent = builder.build();
 
-    // Aktive MCP-Tools einklinken; `mcp_base` (Coding + Plan + Skills + task, OHNE MCP)
-    // ist die Grundlage, aus der ein Frontend beim Umschalten neu verdrahtet.
-    let mut mcp_base = mcp.apply(&mut agent);
-
-    // `--dry-run` zuletzt und HIER, nicht im Frontend: sonst gilt es nur auf dem
-    // Weg, der es selbst anwendet (das CLI tat das nur im One-shot, im REPL also
-    // gar nicht), und `McpHub::rewire` baut `agent.tools` aus `mcp_base` neu auf
-    // und würfe die Sperre wieder weg. Beide Registries brauchen sie deshalb —
-    // und der Hub, damit `rewire` auch die dann eingeklinkten MCP-Tools sperrt.
-    if cfg.dry_run {
-        mcp.enable_dry_run();
-        agent.tools = agent.tools.dry_run_blocking(crate::is_likely_destructive);
-        mcp_base = mcp_base.dry_run_blocking(crate::is_likely_destructive);
-    }
-
+    let mcp_base = attach_mcp_tools(&mut agent, &mcp, cfg.dry_run);
     (agent, plan, skills, roles, mcp_base, coding)
 }
+
+/// Attach enabled MCP tools and return the base registry for later toggles.
+/// Both demo and coding agents need the dry-run policy on their current tools,
+/// the saved base and the hub that can register new tools at runtime.
+pub fn attach_mcp_tools(agent: &mut Agent, hub: &McpHub, dry_run: bool) -> ToolRegistry {
+    let mut base = hub.apply(agent);
+    if dry_run {
+        hub.enable_dry_run();
+        agent.tools = agent.tools.dry_run_blocking(crate::is_likely_destructive);
+        base = base.dry_run_blocking(crate::is_likely_destructive);
+    }
+    base
+}
+
+/// Startup notice for interactive sessions, including the demo fallback.
+pub const DRY_RUN_NOTICE: &str = "Dry-run active. Destructive tool calls are blocked.";
 
 /// Stellt jedem Auftrag die zusätzlichen Arbeitsverzeichnisse voran
 /// (`--add-dir`, `/add-dir`) — davor steht, was `inner` liefert (der Recall
