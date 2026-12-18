@@ -68,12 +68,19 @@ fn mcp_text(result: &Value) -> String {
     text
 }
 
-/// Longest tool name accepted from a server (the OpenAI function-name limit,
-/// which also has to hold the `mcp__<server>__` prefix).
+/// Longest tool name accepted from a server (the OpenAI function-name limit).
+/// The `mcp__<server>__` prefix is added on top, so a name at the limit can
+/// still exceed it once registered; that case is not handled here.
 const MAX_TOOL_NAME_CHARS: usize = 64;
 
 /// Longest tool description kept; the text is sent to the model on every call.
 const MAX_TOOL_DESCRIPTION_CHARS: usize = 4096;
+
+/// Only characters the OpenAI API accepts in a function name.
+fn is_function_name_part(s: &str) -> bool {
+    s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
 
 /// Keeps what a server announces fit for the function schema: a tool whose name
 /// is empty, too long or has characters outside `[A-Za-z0-9_-]` is dropped (the
@@ -86,9 +93,7 @@ fn sanitize_tools(tools: Vec<Value>) -> Vec<Value> {
             let name = tool_name(t);
             !name.is_empty()
                 && name.chars().count() <= MAX_TOOL_NAME_CHARS
-                && name
-                    .chars()
-                    .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+                && is_function_name_part(name)
         })
         .map(|mut t| {
             if let Some(Value::String(d)) = t.get_mut("description") {
@@ -651,11 +656,7 @@ pub fn load_mcp_config(path: &str) -> Result<Vec<McpServerSpec>, String> {
         // OpenAI-API. Ein Name mit Leerzeichen/Sonderzeichen erzeugt einen
         // Function-Namen, den die API ablehnt — ohne diese Prüfung scheitert das
         // erst spät (beim ersten Tool-Call) und unverständlich.
-        if name.is_empty()
-            || !name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        {
+        if name.is_empty() || !is_function_name_part(name) {
             return Err(format!(
                 "{path}: ungültiger MCP-Servername '{name}' — erlaubt sind nur \
                  Buchstaben, Ziffern, '_' und '-'"
