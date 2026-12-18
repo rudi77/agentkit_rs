@@ -3702,7 +3702,7 @@ done"#;
         app.on_events(&[Event::Key(repeat)]);
         assert!(app.pending.is_some());
         render_to_string(&mut app, 50, 8);
-        app.on_events(&[enter.clone()]);
+        app.on_events(std::slice::from_ref(&enter));
         assert!(app.pending.is_some());
         render_to_string(&mut app, 80, 24);
         app.on_key(KeyCode::Up, KeyModifiers::NONE);
