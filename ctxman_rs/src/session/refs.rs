@@ -11,9 +11,9 @@ use crate::domain::{Role, SegmentState};
 use crate::error::CtxmanError;
 use crate::events::types;
 
-/// Ergebnis eines Page Fault (Spec §3.4): der expandierte Inhalt plus die ID des neu
-/// angehängten `ref_expansion`-Segments. `content` ist genau das, was im Segment steht —
-/// bei einem Blob über 1 MiB also der gekürzte Inhalt samt Hinweis, wie viel fehlt.
+/// The returned content exactly matches the new `ref_expansion` segment.
+/// For blobs over 1 MiB, use [`ContextSession::expand_ref_page`] to read
+/// the complete text across multiple calls without a truncation notice.
 #[derive(Debug, Clone, PartialEq)]
 pub struct ExpandOutcome {
     pub content: String,
@@ -28,10 +28,57 @@ pub struct ExpandOutcome {
 const DEFAULT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
 
 impl ContextSession {
-    /// Expandiert ein externalisiertes Segment (Page Fault, Spec §3.4). Nur ein
-    /// externalisiertes Segment mit noch vorhandenem Blob lässt sich expandieren;
-    /// evicted/compacted oder gesweepter Blob ⇒ [`CtxmanError::RefGone`] mit Restinformation.
+    /// Expand an externalized segment once. Evicted or compacted segments and
+    /// missing blobs return [`CtxmanError::RefGone`] with the remaining details.
     pub fn expand_ref(&mut self, segment_id: Ulid) -> Result<ExpandOutcome, CtxmanError> {
+        let (mut content, content_type) = self.read_ref(segment_id)?;
+        // Fit the legacy single-shot response before recording any mutations.
+        // Keep the existing truncation notice for callers of this API.
+        let total = content.len();
+        if total > MAX_INLINE_CONTENT_BYTES {
+            let mut cut = MAX_INLINE_CONTENT_BYTES - 256; // Leave room for the notice.
+            while !content.is_char_boundary(cut) {
+                cut -= 1;
+            }
+            content.truncate(cut);
+            content.push_str(&format!(
+                "\n[gekürzt: {cut} von {total} Bytes expandiert, {} Bytes fehlen — Inline-Limit 1 MiB]",
+                total - cut
+            ));
+        }
+        self.append_expansion(segment_id, content, content_type)
+    }
+
+    /// Expand one page of decoded UTF-8 text. The offset and page size count
+    /// bytes, not characters. Use the returned offset to continue at the next
+    /// character. An invalid range never changes the session or its event log.
+    pub fn expand_ref_page(
+        &mut self,
+        segment_id: Ulid,
+        offset: usize,
+        max_bytes: usize,
+    ) -> Result<(ExpandOutcome, Option<usize>), CtxmanError> {
+        let (text, content_type) = self.read_ref(segment_id)?;
+        let invalid = || {
+            std::io::Error::new(
+                std::io::ErrorKind::InvalidInput,
+                "Invalid expansion offset or page too small for the next UTF-8 character",
+            )
+        };
+        let rest = text.get(offset..).ok_or_else(invalid)?;
+        let mut size = rest.len().min(max_bytes).min(MAX_INLINE_CONTENT_BYTES);
+        while !rest.is_char_boundary(size) {
+            size -= 1;
+        }
+        if max_bytes == 0 || (size == 0 && !text.is_empty()) {
+            return Err(invalid().into());
+        }
+        let next = (size < rest.len()).then_some(offset + size);
+        let page = self.append_expansion(segment_id, rest[..size].to_owned(), content_type)?;
+        Ok((page, next))
+    }
+
+    fn read_ref(&self, segment_id: Ulid) -> Result<(String, String), CtxmanError> {
         let segment = self.segment(segment_id)?;
 
         let expandable = segment.state() == SegmentState::Externalized
@@ -53,29 +100,20 @@ impl ContextSession {
             .expect("expandable ⇒ blob_ref vorhanden")
             .clone();
         let bytes = self.services.blob_store.get(&blob_ref.key)?;
-        let mut content = String::from_utf8_lossy(&bytes).into_owned();
-        // Die Expansion wird inline angehängt und unterliegt damit dem 1-MiB-Limit (§4.3).
-        // VOR jeder Mutation kürzen: sonst scheiterte der Append erst nach
-        // `mark_referenced` und `ref_expanded` — und gerade die großen Inhalte des
-        // Blob-Pfads wären nie zurückholbar.
-        let total = content.len();
-        if total > MAX_INLINE_CONTENT_BYTES {
-            let mut cut = MAX_INLINE_CONTENT_BYTES - 256; // Platz für den Hinweis
-            while !content.is_char_boundary(cut) {
-                cut -= 1;
-            }
-            content.truncate(cut);
-            content.push_str(&format!(
-                "\n[gekürzt: {cut} von {total} Bytes expandiert, {} Bytes fehlen — Inline-Limit 1 MiB]",
-                total - cut
-            ));
-        }
         let content_type = if blob_ref.content_type.trim().is_empty() {
             DEFAULT_CONTENT_TYPE.to_string()
         } else {
             blob_ref.content_type.clone()
         };
+        Ok((String::from_utf8_lossy(&bytes).into_owned(), content_type))
+    }
 
+    fn append_expansion(
+        &mut self,
+        segment_id: Ulid,
+        content: String,
+        content_type: String,
+    ) -> Result<ExpandOutcome, CtxmanError> {
         let now = (self.services.clock)();
         let current_turn = self.session.current_turn();
 
@@ -108,5 +146,50 @@ impl ContextSession {
             content_type,
             expansion_segment_id,
         })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::domain::PolicyConfig;
+    use crate::CtxmanServices;
+
+    #[test]
+    fn expansion_pages_preserve_utf8_and_reject_bad_offsets_before_mutation() {
+        let mut session =
+            ContextSession::new(PolicyConfig::default_policy(), CtxmanServices::default());
+        let text = format!("{}💡end", "x".repeat(MAX_INLINE_CONTENT_BYTES - 1));
+        let id = session
+            .append_segment(AppendRequest {
+                content: AppendContent::Blob {
+                    content: text.as_bytes().to_vec(),
+                    content_type: "text/plain".into(),
+                    summary: Some("summary".into()),
+                },
+                ..AppendRequest::inline("tool_result", Some(Role::User), "")
+            })
+            .unwrap();
+
+        let events = session.events().len();
+        let version = session.session().context_version();
+        for (offset, size) in [
+            (MAX_INLINE_CONTENT_BYTES, 10),
+            (MAX_INLINE_CONTENT_BYTES - 1, 3),
+            (usize::MAX, 10),
+            (0, 0),
+        ] {
+            assert!(session.expand_ref_page(id, offset, size).is_err());
+        }
+        assert_eq!(session.segments().len(), 1);
+        assert_eq!(session.events().len(), events);
+        assert_eq!(session.session().context_version(), version);
+
+        let (first, next) = session.expand_ref_page(id, 0, usize::MAX).unwrap();
+        assert_eq!(next, Some(MAX_INLINE_CONTENT_BYTES - 1));
+        let (last, end) = session.expand_ref_page(id, next.unwrap(), 10).unwrap();
+        assert_eq!(end, None);
+        assert_eq!(last.content, "💡end");
+        assert_eq!(first.content + &last.content, text);
     }
 }
