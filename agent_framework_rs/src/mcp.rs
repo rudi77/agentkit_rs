@@ -328,16 +328,72 @@ fn find_with_extension(
         .find(|candidate| candidate.is_file())
 }
 
-/// Persistente Verbindung zu EINEM MCP-Server (stdio-Transport).
+/// Protocol versions this client can speak. The `initialize` request offers the
+/// first entry; a server may answer with another version, and the client must then
+/// end the connection unless it supports that one (MCP lifecycle spec).
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05"];
+
+/// What the server announced in its `InitializeResult`.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ServerHandshake {
+    /// Negotiated `protocolVersion`; `None` when the server omitted it.
+    protocol_version: Option<String>,
+    /// `capabilities` object; `Null` when the server omitted it.
+    capabilities: Value,
+    /// `serverInfo` object; `Null` when the server omitted it.
+    server_info: Value,
+}
+
+impl ServerHandshake {
+    /// Reads an `InitializeResult`. Lenient on purpose: a missing `protocolVersion`
+    /// or `capabilities` is accepted (not every server fills them in); only a
+    /// version that is present and unsupported ends the connection.
+    fn parse(result: &Value) -> Result<Self, String> {
+        let protocol_version = match result.get("protocolVersion") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(v)) if SUPPORTED_PROTOCOL_VERSIONS.contains(&v.as_str()) => {
+                Some(v.clone())
+            }
+            Some(other) => {
+                let offered = other
+                    .as_str()
+                    .map_or_else(|| other.to_string(), str::to_string);
+                return Err(format!(
+                    "MCP server uses unsupported protocol version '{offered}' \
+                     (supported: {})",
+                    SUPPORTED_PROTOCOL_VERSIONS.join(", ")
+                ));
+            }
+        };
+        Ok(ServerHandshake {
+            protocol_version,
+            capabilities: result.get("capabilities").cloned().unwrap_or(Value::Null),
+            server_info: result.get("serverInfo").cloned().unwrap_or(Value::Null),
+        })
+    }
+
+    /// `false` only when the server sent a `capabilities` object without `tools`:
+    /// it then declares that it has none, and `tools/list` is skipped. Without a
+    /// `capabilities` object the server says nothing, so the client asks as before.
+    fn offers_tools(&self) -> bool {
+        match &self.capabilities {
+            Value::Object(caps) => caps.contains_key("tools"),
+            _ => true,
+        }
+    }
+}
+
+/// Persistent connection to ONE MCP server (stdio transport).
 #[derive(Clone)]
 pub struct MCPClient {
     inner: Arc<Inner>,
-    /// rohe MCP-Tool-Definitionen
+    /// raw MCP tool definitions
     pub tools: Vec<Value>,
+    handshake: ServerHandshake,
 }
 
 impl MCPClient {
-    /// Startet den Server-Prozess und führt den Protokoll-Handshake aus.
+    /// Starts the server process and runs the protocol handshake.
     pub fn connect(
         command: &str,
         args: &[&str],
@@ -359,23 +415,48 @@ impl MCPClient {
         // Handshake: initialize -> initialized -> tools/list.
         let handshake_timeout =
             timeout_from_env("AGENTKIT_MCP_HANDSHAKE_TIMEOUT", HANDSHAKE_TIMEOUT);
-        inner
+        let init_result = inner
             .rpc(
                 "initialize",
                 json!({
-                    "protocolVersion": "2024-11-05",
+                    "protocolVersion": SUPPORTED_PROTOCOL_VERSIONS[0],
                     "capabilities": {},
                     "clientInfo": {"name": "agentkit-rs", "version": "0.1.0"},
                 }),
                 handshake_timeout,
             )
             .map_err(mit_kaltstart_hinweis)?;
+        let handshake = ServerHandshake::parse(&init_result)?;
         inner.notify("notifications/initialized", json!({}))?;
-        let tools = inner
-            .list_tools(handshake_timeout)
-            .map_err(mit_kaltstart_hinweis)?;
+        let tools = if handshake.offers_tools() {
+            inner
+                .list_tools(handshake_timeout)
+                .map_err(mit_kaltstart_hinweis)?
+        } else {
+            Vec::new()
+        };
 
-        Ok(MCPClient { inner, tools })
+        Ok(MCPClient {
+            inner,
+            tools,
+            handshake,
+        })
+    }
+
+    /// The protocol version the server answered `initialize` with (always one of
+    /// [`SUPPORTED_PROTOCOL_VERSIONS`]); `None` when it did not name one.
+    pub fn protocol_version(&self) -> Option<&str> {
+        self.handshake.protocol_version.as_deref()
+    }
+
+    /// The server's `capabilities` object from `InitializeResult` (`Null` if absent).
+    pub fn server_capabilities(&self) -> &Value {
+        &self.handshake.capabilities
+    }
+
+    /// The server's `serverInfo` object from `InitializeResult` (`Null` if absent).
+    pub fn server_info(&self) -> &Value {
+        &self.handshake.server_info
     }
 
     /// Komfort: verbindet anhand einer [`McpServerSpec`] (Config-Eintrag).
@@ -1843,5 +1924,108 @@ printf '{{"jsonrpc":"2.0","id":2,"result":"zwei"}}\n'"#,
         let namen: Vec<&str> = hub.servers.iter().map(|s| s.name()).collect();
         assert_eq!(namen, ["a", "b", "c"]);
         assert!(hub.servers.iter().all(|s| s.error.is_some()));
+    }
+
+    #[test]
+    fn handshake_parse_keeps_the_announced_fields() {
+        let hs = ServerHandshake::parse(&json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "demo", "version": "1.2"},
+        }))
+        .unwrap();
+        assert_eq!(hs.protocol_version.as_deref(), Some("2024-11-05"));
+        assert_eq!(hs.capabilities, json!({"tools": {}}));
+        assert_eq!(hs.server_info["name"], "demo");
+        assert!(hs.offers_tools());
+    }
+
+    #[test]
+    fn handshake_parse_rejects_an_unsupported_version() {
+        let err = ServerHandshake::parse(&json!({"protocolVersion": "2025-11-25"})).unwrap_err();
+        assert_eq!(
+            err,
+            "MCP server uses unsupported protocol version '2025-11-25' (supported: 2024-11-05)"
+        );
+        let err = ServerHandshake::parse(&json!({"protocolVersion": 20241105})).unwrap_err();
+        assert!(
+            err.contains("unsupported protocol version '20241105'"),
+            "{err}"
+        );
+    }
+
+    /// Lenient: an empty result (what many hand-written servers send) still connects
+    /// and keeps asking for tools, as before the result was evaluated.
+    #[test]
+    fn handshake_parse_accepts_missing_version_and_capabilities() {
+        let hs = ServerHandshake::parse(&json!({})).unwrap();
+        assert_eq!(hs, ServerHandshake::default());
+        assert!(hs.offers_tools());
+        let hs = ServerHandshake::parse(&json!({"protocolVersion": null})).unwrap();
+        assert_eq!(hs.protocol_version, None);
+    }
+
+    #[test]
+    fn handshake_without_tools_capability_skips_tool_listing() {
+        let no_tools = ServerHandshake::parse(&json!({"capabilities": {"prompts": {}}})).unwrap();
+        assert!(!no_tools.offers_tools());
+        let empty = ServerHandshake::parse(&json!({"capabilities": {}})).unwrap();
+        assert!(!empty.offers_tools());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn connect_rejects_a_server_with_an_unsupported_protocol_version() {
+        let script = r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}}}}';;
+    *) exit 1;;
+  esac
+done"#;
+        let err = MCPClient::connect("sh", &["-c", script], None)
+            .err()
+            .expect("handshake must fail");
+        assert!(
+            err.contains("unsupported protocol version '2025-11-25'"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn connect_stores_the_initialize_result() {
+        let script = r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"demo"}}}';;
+    *'"method":"tools/list"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo"}]}}';;
+  esac
+done"#;
+        let client = MCPClient::connect("sh", &["-c", script], None).unwrap();
+        assert_eq!(client.protocol_version(), Some("2024-11-05"));
+        assert_eq!(
+            client.server_capabilities(),
+            &json!({"tools": {"listChanged": false}})
+        );
+        assert_eq!(client.server_info(), &json!({"name": "demo"}));
+        assert_eq!(client.tools.len(), 1);
+    }
+
+    /// The server declares capabilities without `tools`: no `tools/list` goes out
+    /// (this server dies on one, which would fail the handshake) and the tool list
+    /// stays empty.
+    #[test]
+    #[cfg(unix)]
+    fn connect_skips_tools_list_when_the_server_declares_no_tools() {
+        let script = r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"prompts":{}}}}';;
+    *'"method":"notifications/initialized"'*) ;;
+    *) exit 1;;
+  esac
+done"#;
+        let client = MCPClient::connect("sh", &["-c", script], None).unwrap();
+        assert!(client.tools.is_empty());
+        assert!(client.schemas().is_empty());
+        assert_eq!(client.server_capabilities(), &json!({"prompts": {}}));
     }
 }
