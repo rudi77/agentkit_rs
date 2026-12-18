@@ -17,8 +17,7 @@
 //! Der Prüfwert ist FNV, kein kryptografischer MAC; er muss nur verhindern,
 //! dass ein Fremder ein Zeichen ERFINDET, nicht dass er eines kopiert.
 
-use std::collections::hash_map::RandomState;
-use std::hash::{BuildHasher, Hasher};
+use std::fmt::Write as _;
 use std::path::Path;
 
 use crate::error::GraphError;
@@ -42,30 +41,33 @@ const GITIGNORE: &str = "\
 *
 ";
 
-/// 64 Bit aus der Zufallsquelle des Betriebssystems: `RandomState` wird von
-/// der Standardbibliothek damit geimpft. Spart eine Dependency.
-fn random_hex() -> String {
-    format!("{:016x}", RandomState::new().build_hasher().finish())
+/// Keep the on-disk hex encoding for both keys and nonces.
+fn random_hex<const N: usize>() -> Result<String, getrandom::Error> {
+    let mut bytes = [0u8; N];
+    getrandom::getrandom(&mut bytes)?;
+    let mut hex = String::with_capacity(N * 2);
+    for byte in bytes {
+        write!(hex, "{byte:02x}").unwrap();
+    }
+    Ok(hex)
 }
 
-/// Ein neuer Schlüssel für einen Benutzer.
+/// Generate a new user key from 32 random bytes supplied by the OS.
+///
+/// # Panics
+/// Panics if OS randomness is unavailable.
 pub fn new_key() -> String {
-    format!(
-        "{}{}{}{}",
-        random_hex(),
-        random_hex(),
-        random_hex(),
-        random_hex()
-    )
+    random_hex::<32>().expect("OS randomness unavailable for the graph key")
 }
 
 fn mac(key: &str, nonce: &str) -> String {
     content_hash(&format!("{key}|{nonce}|{key}"))
 }
 
-/// Zeichnet das Bundle in `dir` mit `key`.
+/// Sign the bundle in `dir` with `key`.
 pub fn sign(dir: &Path, key: &str) -> Result<(), GraphError> {
-    let nonce = random_hex();
+    let nonce = random_hex::<8>()
+        .map_err(|e| GraphError::Io(format!("cannot generate graph nonce: {e}")))?;
     write_file_atomic(
         &dir.join(OWNER_FILE),
         &format!("{nonce} {}\n", mac(key, &nonce)),
@@ -91,6 +93,16 @@ pub fn is_signed(dir: &Path, key: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn keys_and_nonces_keep_their_hex_format() {
+        let key = new_key();
+        let nonce = random_hex::<8>().unwrap();
+        assert_eq!(key.len(), 64);
+        assert_eq!(nonce.len(), 16);
+        assert!(key.bytes().all(|b| b.is_ascii_hexdigit()));
+        assert!(nonce.bytes().all(|b| b.is_ascii_hexdigit()));
+    }
 
     #[test]
     fn ein_zeichen_gilt_nur_unter_dem_schluessel_der_es_gesetzt_hat() {

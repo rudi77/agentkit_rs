@@ -42,6 +42,7 @@ dependencies = [
  "agentkit-viz",
  "agentkit-work",
  "ctrlc",
+ "getrandom 0.2.17",
  "rustyline",
  "serde_json",
  "ureq",
@@ -52,6 +53,7 @@ name = "agentkit-graph"
 version = "0.1.0"
 dependencies = [
  "agentkit",
+ "getrandom 0.2.17",
  "serde",
  "serde_json",
 ]
