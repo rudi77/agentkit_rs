@@ -85,9 +85,10 @@ pub struct TuiConfig {
     /// siehe [`crate::strategy`]); `strategy` bleibt das Preamble der Läufe.
     pub run_strategy: crate::RunStrategy,
     pub force_demo: bool,
-    /// `azure` | `openai` | `anthropic` legt den Anbieter fest (`--provider`,
-    /// oder ein per `--model NAME` gewählter Eintrag); alles andere wählt
-    /// automatisch.
+    /// `azure` | `openai` | `openai/responses` | `anthropic` legt den Anbieter
+    /// fest (`--provider`, oder ein per `--model NAME` gewählter Eintrag); alles
+    /// andere wählt automatisch. `openai/responses` spricht fest die Responses
+    /// API; ein ausdrückliches `--wire-api chat` dazu ist ein Fehler.
     pub provider: String,
     pub workspace: String,
     pub skills: Option<String>,
@@ -376,8 +377,7 @@ fn build_agent(
     hub: Arc<McpHub>,
 ) -> BuiltAgent {
     let mut notes: Vec<(String, Color)> = Vec::new();
-    let benannt =
-        !cfg.force_demo && matches!(cfg.provider.as_str(), "azure" | "openai" | "anthropic");
+    let benannt = !cfg.force_demo && crate::demo::NAMED_PROVIDERS.contains(&cfg.provider.as_str());
     let gebaut = benannt
         .then(|| crate::demo::build_llm_provider(&cfg.provider, None, None))
         .and_then(|r| {
@@ -566,7 +566,7 @@ fn attach_ctx_notes(
         }
     }
     match cfg.ctx_compaction_model.as_deref() {
-        Some(name) => match crate::app::compaction_llm_from_env(name) {
+        Some(name) => match crate::app::compaction_llm_for_provider(name, &cfg.provider) {
             Ok(cllm) => {
                 mc.compaction_llm = Some(cllm);
                 mc.compaction_model_label = Some(name.to_string());

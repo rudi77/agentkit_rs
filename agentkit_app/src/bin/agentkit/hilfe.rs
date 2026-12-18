@@ -152,7 +152,7 @@ pub(super) fn cli_help_text() -> String {
                                  zusammen. Ohne Inhalte — für Kostenabrechnung ohne Trace.\n  \
                                  Untergrenze: Kompaktierungs-Calls fehlen. Endet der Lauf vor\n  \
                                  dem Schreiben, fehlt die Datei (eine alte wird gelöscht)\n  \
-           --provider P          auto | azure | openai | anthropic | demo (Default: auto)\n  \
+           --provider P          auto | azure | openai | openai/responses | anthropic | demo (Default: auto)\n  \
            --demo                Demo-Modus erzwingen (netzfrei)\n  \
            --max-steps N         Max. Loop-Schritte (Default: 600)\n  \
            --token-limit N       Verbrauchs-Budget: abbrechen, sobald die gemessenen Tokens (ein + aus,\n  \
@@ -225,7 +225,7 @@ pub(super) fn cli_help_kurz() -> String {
            -c, --continue        jüngste Sitzung dieses Projekts fortsetzen\n  \
            --resume              Sitzung aus der Liste auswählen\n  \
            --model NAME          Modell überschreiben\n  \
-           --provider P          auto | azure | openai | anthropic | demo (Default: auto)\n  \
+           --provider P          auto | azure | openai | openai/responses | anthropic | demo (Default: auto)\n  \
            --demo                Demo-Modus erzwingen (netzfrei, ohne API-Key)\n  \
            -p, --print           One-shot: nur die finale Antwort auf stdout (für Pipes)\n  \
            --format T            text | json | stream-json\n  \

@@ -13,7 +13,7 @@ documentation in `website/`, or blog posts, read
 This includes page titles, excerpts and navigation. Read
 [website/README.md](website/README.md) for the site workflow. Keep editorial rules
 in the guide rather than duplicating them here. The public website and blog use
-English; contributor guidance remains German.
+English; for all other text see "Language convention" below.
 
 ## Repository layout
 
@@ -45,7 +45,13 @@ How they connect:
 
 ## Language convention (repo-wide)
 
-**User-visible repository text is German**: doc comments, inline comments, system prompts, tool descriptions, CLI output, READMEs, and commit messages. Identifiers and types are English. English exceptions are `agent_benchmarks/prompts/` (benchmark system prompts) and the public website and blog under `website/` (see the editorial guide).
+**The repository moves to English, step by step.** Older text is still German; it is not translated in bulk.
+
+- **New text is English:** doc comments, inline comments, CLI output, READMEs, skills, docs, commit messages, pull-request and issue texts. Identifiers and types were always English.
+- **Touched text becomes English:** when a change edits a German passage (a comment, a doc block, the messages of a function, a README section, a skill section), translate that passage in the same change. Leave untouched passages as they are; a file may be mixed for a while.
+- **Asserted output:** a CLI message or help text that an existing test asserts (golden files, exact-message asserts) is translated together with its test. Changing an existing test needs the maintainer's approval, so say so in the pull request.
+- **Prompts:** system prompts and tool descriptions steer the model. Translate them only in a change that is about them, and check the agent's behaviour afterwards.
+- `website/` (editorial guide) and `agent_benchmarks/prompts/` are English already.
 
 ## Build and test
 
@@ -80,7 +86,7 @@ cargo test --manifest-path agentkit_app/Cargo.toml --no-default-features --featu
 # agentkit_viz — offline; the server tests bind 127.0.0.1 on an OS-chosen port
 cargo test --manifest-path agentkit_viz/Cargo.toml
 cargo test --manifest-path agentkit_viz/Cargo.toml --features "work graph"
-node --check agentkit_viz/src/assets/app.js   # das Frontend — kein Rust-Test sieht es
+node --check agentkit_viz/src/assets/app.js   # the frontend — no Rust test sees it
 cargo test --manifest-path agentkit_app/Cargo.toml --no-default-features --features "viz work graph"  # the wiring
 
 # lint (per crate; add `-- -D warnings` as CI does). CI lints twice wherever a
@@ -116,7 +122,7 @@ make smoke            # smoke runs of all three benchmarks
 
 ## Conventions shared by all crates
 
-- **Issue tracking runs through the GitHub project.** All issues, feature requests and bugs are tracked in ["Projekt agentkit"](https://github.com/users/rudi77/projects/6). Create new issues with `gh issue create --repo rudi77/agentkit_rs --project "Projekt agentkit"` so they land on the board; issue texts are German (language convention). A `refactoring` label exists besides the GitHub defaults.
+- **Issue tracking runs through the GitHub project.** All issues, feature requests and bugs are tracked in ["Projekt agentkit"](https://github.com/users/rudi77/projects/6). Create new issues with `gh issue create --repo rudi77/agentkit_rs --project "Projekt agentkit"` so they land on the board; issue texts are English (language convention). A `refactoring` label exists besides the GitHub defaults.
 - **The repository is public.** So are the website, commit messages and pull-request texts. Do not write anything specific to one machine into them: local user paths, host names, names of cloud resources, or details of a network setup. Use placeholders and neutral wording ("over a VPN", "a test document"). Shell scripts stay on LF line endings (`.gitattributes`), because a Windows checkout with `core.autocrlf` would otherwise break them under bash.
 - **Coding guidelines are binding.** `CODING_GUIDELINES.md` at the repo root defines the design principles for all Rust code: simplicity first, abstraction only with ≥2 real users (rule of three), single responsibility per module/function, no over-engineering (YAGNI), why-comments only, measured performance claims, offline testability. Read it before writing or reviewing code; its review checklist applies to every change.
 - **Synchronous, no async runtime.** No tokio anywhere; HTTP goes through `ureq` behind optional features (`openai` in agentkit, `http` in ctxman). ctxman's sync traits (`CompactionModel`, `PromotionSink`, `BlobStore`) exist because of this agentkit convention — keep new I/O interfaces synchronous.

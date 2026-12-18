@@ -38,7 +38,7 @@ _agentkit() {
         '--notify[Glocke/Desktop-Meldung bei langen Läufen]'
         '(-c --continue)'{-c,--continue}'[jüngste Sitzung dieses Projekts fortsetzen]'
         '--resume[Sitzung aus der Liste auswählen]'
-        '--provider[LLM-Anbieter]:provider:(auto azure openai anthropic demo)'
+        '--provider[LLM-Anbieter]:provider:(auto azure openai openai/responses anthropic demo)'
         '--demo[Demo-Modus erzwingen]'
         '--max-steps[Max. Loop-Schritte]:n:'
         '--mode[Sitzungs-Modus]:mode:(nachfragen auto plan)'

@@ -777,7 +777,7 @@ Wichtige Optionen (wie die Python-CLI): `-w/--workspace`, `-s/--strategy react|p
 `--skills DIR`, `--agents DIR` (Custom-Rollen als `*.md`),
 `--session FILE` (Verlauf laden/speichern — Resume über Prozessgrenzen),
 `--ctx DIR`/`--ctx-budget N` (ctxman-Kontext-Management, Feature `ctxman`),
-`--provider auto|azure|openai|anthropic|demo`, `--max-steps N`, `--token-limit N`, `--no-subagents`,
+`--provider auto|azure|openai|openai/responses|anthropic|demo` (`openai/responses`: fest Responses API, `--wire-api chat` dazu = Fehler), `--max-steps N`, `--token-limit N`, `--no-subagents`,
 `--swarm` (dynamische Agenten-Schwärme zuschalten — siehe
 [`../agentkit_swarm`](../agentkit_swarm/README.md#dynamischer-schwarm-zur-laufzeit--das-swarm-tool)),
 `-y/--yes` (Shell ohne Rückfrage), `--steps`, `--no-color`, `-p/--print`, für MCP
@@ -1002,7 +1002,7 @@ gelesen (Frontmatter = Einstellungen, Text = System-Prompt); eine Datei taugt so
   // "strategy_params": { "max_plan_steps": 12, "plan_max_steps": 4,
   //                      "step_max_steps": 20, "reflect": true,
   //                      "max_rework_per_step": 1, "max_replans": 2 },
-  "provider": "azure",           // auto | azure | openai | demo
+  "provider": "azure",           // auto | azure | openai | openai/responses | anthropic | demo
   "skills":   "./skills/extract",
   "agents":   "./roles/extract", // Custom-Sub-Agent-Rollen (*.md)
   "mcp_config": "./mcp/git.json",
@@ -1118,7 +1118,7 @@ agentkit completions powershell >> $PROFILE
 ```
 
 Vervollständigt werden Flags samt Werten (`--strategy` → `react|plan|plain|plan_execute`,
-`--provider` → `auto|azure|openai|anthropic|demo`, `--format` → `text|json`) sowie Datei-/
+`--provider` → `auto|azure|openai|openai/responses|anthropic|demo`, `--format` → `text|json`) sowie Datei-/
 Verzeichnispfade für `-w/--workspace`, `--skills`, `--profile`, `--mcp-config` etc. Die
 `install.sh`/`install.ps1`-Skripte richten die passende Completion beim Rust-Build
 automatisch ein (best effort).
