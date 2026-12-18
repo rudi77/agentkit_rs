@@ -32,7 +32,7 @@ use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
 use super::openai::{error_in_stream, CONTENT_FILTER_ERROR};
-use super::{text_of, Chunk, ChunkStream, Message, Usage};
+use super::{sse_event_stream, text_of, Chunk, ChunkStream, Message, SseStep, Usage};
 
 /// Request-Body der Responses API aus Verlauf und Tools im Chat-Format.
 /// `effort` = `reasoning.effort` (auch `"none"`), `response_format` = das
@@ -379,42 +379,13 @@ impl StreamState {
 /// die `event:`-Zeilen sind entbehrlich. Endet der Strom ohne
 /// `response.completed`/`.incomplete`, war er abgeschnitten — ein Fehler.
 pub(super) fn sse_chunks(
-    mut lines: impl Iterator<Item = std::io::Result<String>> + Send + 'static,
+    lines: impl Iterator<Item = std::io::Result<String>> + Send + 'static,
 ) -> ChunkStream {
     let mut state = StreamState::default();
-    Box::new(std::iter::from_fn(move || loop {
-        if let Some(e) = state.pending_error.take() {
-            return Some(Err(e));
-        }
-        if state.finished {
-            return None;
-        }
-        match lines.next() {
-            Some(Ok(line)) => {
-                let Some(payload) = line.strip_prefix("data:") else {
-                    continue;
-                };
-                let Ok(ev) = serde_json::from_str::<Event>(payload.trim()) else {
-                    continue;
-                };
-                match state.handle(ev) {
-                    Ok(Some(chunk)) => return Some(Ok(chunk)),
-                    Ok(None) => continue,
-                    Err(e) => return Some(Err(e)),
-                }
-            }
-            Some(Err(e)) => {
-                state.finished = true;
-                return Some(Err(format!("Stream-Lesefehler: {e}")));
-            }
-            None => {
-                state.finished = true;
-                return Some(Err(
-                    "Stream endete ohne 'response.completed' — abgeschnitten".to_string(),
-                ));
-            }
-        }
-    }))
+    sse_event_stream(lines, None, "response.completed", move |ev: Event| {
+        let result = state.handle(ev);
+        SseStep::from_handled(result, state.finished, state.pending_error.take())
+    })
 }
 
 #[cfg(test)]
@@ -781,5 +752,30 @@ mod tests {
                 {"role": "user", "content": "U"},
             ])
         );
+    }
+
+    /// Ein unlesbarer `data:`-Payload ist ein Fehler, kein übersprungenes
+    /// Ereignis — auch wenn danach ein sauberes Ende kommt.
+    #[test]
+    fn malformed_payload_is_error() {
+        let completed = json!({"type": "response.completed", "response": {}});
+        for (bad, expected) in [
+            ("{nicht json", "kein gültiges JSON"),
+            (
+                r#"{"type": "response.output_text.delta", "output_index": "x"}"#,
+                "(response.output_text.delta) hat eine unerwartete Form",
+            ),
+        ] {
+            let lines: Vec<std::io::Result<String>> = vec![
+                Ok("event: response.output_text.delta".to_string()),
+                Ok(format!("data: {bad}")),
+                Ok(String::new()),
+                Ok(format!("data: {completed}")),
+            ];
+            let out: Vec<_> = sse_chunks(lines.into_iter()).collect();
+            assert_eq!(out.len(), 1, "{bad}");
+            let err = out[0].as_ref().unwrap_err();
+            assert!(err.contains(expected), "{err}");
+        }
     }
 }
