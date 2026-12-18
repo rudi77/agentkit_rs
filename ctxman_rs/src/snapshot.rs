@@ -3,6 +3,7 @@
 //! sie sind content-addressed im Blob Store (Spec §2.6) und werden über denselben Store
 //! wieder aufgelöst.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 use serde::{Deserialize, Serialize};
@@ -12,11 +13,19 @@ use crate::error::CtxmanError;
 use crate::events::Event;
 use crate::session::{ContextSession, CtxmanServices};
 
+/// Layout version written by this build. Bump it whenever the snapshot layout changes in a
+/// way an older build cannot read; [`ContextSession::from_snapshot`] rejects anything newer.
+pub const SNAPSHOT_SCHEMA_VERSION: u32 = 1;
+
 /// Serialisierbarer Gesamtzustand einer [`ContextSession`] (ohne Dienste und ohne das
 /// Event-Log — Events sind ein Abhol-Puffer, kein Zustand; `next_event_seq` bleibt erhalten,
 /// damit die Event-Monotonie (Spec §6) über Snapshots hinweg gilt).
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SessionSnapshot {
+    /// Layout version. A file written before this field existed reads as 0; its layout is
+    /// the same as version 1.
+    #[serde(default)]
+    pub schema_version: u32,
     pub session: Session,
     pub segments: Vec<Segment>,
     pub frames: Vec<Frame>,
@@ -28,6 +37,7 @@ impl ContextSession {
     /// Erstellt einen Snapshot des vollständigen Zustands.
     pub fn snapshot(&self) -> SessionSnapshot {
         SessionSnapshot {
+            schema_version: SNAPSHOT_SCHEMA_VERSION,
             session: self.session.clone(),
             segments: self.segments.clone(),
             frames: self.frames.clone(),
@@ -42,18 +52,27 @@ impl ContextSession {
         snapshot: SessionSnapshot,
         services: CtxmanServices,
     ) -> Result<Self, CtxmanError> {
+        if snapshot.schema_version > SNAPSHOT_SCHEMA_VERSION {
+            return Err(CtxmanError::Snapshot(format!(
+                "snapshot schema version {} is newer than the supported version {}",
+                snapshot.schema_version, SNAPSHOT_SCHEMA_VERSION
+            )));
+        }
         for segment in &snapshot.segments {
             segment.validate_invariants()?; // Spec §2.2 I2
         }
-        Ok(ContextSession {
+        let mut session = ContextSession {
             session: snapshot.session,
             segments: snapshot.segments,
+            segment_index: HashMap::new(),
             frames: snapshot.frames,
             next_seq: snapshot.next_seq,
             next_event_seq: snapshot.next_event_seq,
             event_log: Vec::<Event>::new(),
             services,
-        })
+        };
+        session.reindex_segments();
+        Ok(session)
     }
 
     /// Atomically save a readable JSON snapshot. The byte stability

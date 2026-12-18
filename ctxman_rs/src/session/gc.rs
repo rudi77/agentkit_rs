@@ -43,6 +43,7 @@ impl ContextSession {
     /// Phase 2 (Externalisierung) mit Blob-Writes, Phasen 1+3 als Evictions; Events je Phase.
     /// I/O (Blob-Puts) läuft VOR der ersten Mutation — ein Fehler lässt die Session unverändert.
     pub fn run_minor_gc(&mut self) -> Result<MinorGcReport, CtxmanError> {
+        self.ensure_active()?;
         let plan = minor::plan_full(
             &self.segments,
             self.session.policy(),
@@ -121,6 +122,7 @@ impl ContextSession {
     /// `compaction_summary`-Segment an der ältesten Fenster-Seq, Quellen → compacted (I3).
     /// Ohne konfiguriertes [`crate::compaction::CompactionModel`] ⇒ Fehler.
     pub fn run_major_gc(&mut self) -> Result<MajorGcReport, CtxmanError> {
+        self.ensure_active()?;
         let policy = self.session.policy().clone();
 
         // Spec §3.3: Compaction-Fenster berechnen (I/O-frei, deterministisch).
@@ -217,7 +219,7 @@ impl ContextSession {
             )
         };
         let summary_segment = Segment::create_live(draft, &summary_content);
-        self.segments.push(summary_segment);
+        self.push_segment(summary_segment);
 
         self.record_event(
             types::COMPACTION_COMPLETED,

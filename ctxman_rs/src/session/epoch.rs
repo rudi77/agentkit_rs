@@ -29,6 +29,7 @@ impl ContextSession {
         &mut self,
         new_static: Vec<StaticSegmentSpec>,
     ) -> Result<EpochDiffOutcome, CtxmanError> {
+        self.ensure_active()?;
         // Spec §4.3: Inline-Content über 1 MiB ⇒ Fehler (vor jeder Mutation).
         for spec in &new_static {
             if spec.content.len() > 1_048_576 {
@@ -65,6 +66,7 @@ impl ContextSession {
 
         // Alte Static-Region hart entfernen (C#: RemoveRange) und neue anlegen (seq 0..n).
         self.segments.retain(|s| s.region() != Region::Static);
+        self.reindex_segments();
         for (seq, spec) in new_static.into_iter().enumerate() {
             let mut draft = SegmentDraft::new(
                 Ulid::new(),
@@ -77,8 +79,7 @@ impl ContextSession {
             );
             draft.source = spec.source;
             draft.tokens = self.services.token_counter.count(&spec.content);
-            self.segments
-                .push(Segment::create_live(draft, &spec.content));
+            self.push_segment(Segment::create_live(draft, &spec.content));
         }
 
         self.session.bump_static_epoch(now);

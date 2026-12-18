@@ -31,6 +31,7 @@ impl ContextSession {
     /// Expand an externalized segment once. Evicted or compacted segments and
     /// missing blobs return [`CtxmanError::RefGone`] with the remaining details.
     pub fn expand_ref(&mut self, segment_id: Ulid) -> Result<ExpandOutcome, CtxmanError> {
+        self.ensure_active()?;
         let (mut content, content_type) = self.read_ref(segment_id)?;
         // Fit the legacy single-shot response before recording any mutations.
         // Keep the existing truncation notice for callers of this API.
@@ -58,6 +59,7 @@ impl ContextSession {
         offset: usize,
         max_bytes: usize,
     ) -> Result<(ExpandOutcome, Option<usize>), CtxmanError> {
+        self.ensure_active()?;
         let (text, content_type) = self.read_ref(segment_id)?;
         let invalid = || {
             std::io::Error::new(
