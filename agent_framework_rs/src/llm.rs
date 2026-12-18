@@ -390,13 +390,10 @@ mod openai {
 
     /// Wickelt einen OpenAI-kompatiblen Endpunkt + Modell/Deployment.
     pub struct OpenAiLlm {
-        /// API-Wurzel (z. B. `https://api.openai.com/v1`); `None` bei Azure,
-        /// dessen Deployment-URL fest auf Chat Completions zeigt.
-        root: Option<String>,
-        /// Die Request-URL. Bei OpenAI/kompatibel immer `root` + Pfad des
-        /// Leitungsformats, gesetzt nur über [`OpenAiLlm::with_wire_api`] und die
-        /// Konstruktoren (bleibt als Feld, weil Tests die volle URL lesen).
-        url: String,
+        /// OpenAI/kompatibel: die API-Wurzel (z. B. `https://api.openai.com/v1`),
+        /// den Pfad des Leitungsformats hängt [`OpenAiLlm::endpoint`] an. Azure:
+        /// die vollständige Deployment-URL (nur Chat Completions).
+        base: String,
         api_key: String,
         /// Azure verlangt den Key im Header `api-key`, OpenAI in `Authorization`.
         azure: bool,
@@ -417,11 +414,10 @@ mod openai {
     }
 
     impl OpenAiLlm {
-        fn new(root: Option<String>, url: String, api_key: &str, model: &str) -> Self {
+        fn new(base: String, azure: bool, api_key: &str, model: &str) -> Self {
             OpenAiLlm {
-                azure: root.is_none(),
-                root,
-                url,
+                base,
+                azure,
                 api_key: api_key.to_string(),
                 model: model.to_string(),
                 response_format: None,
@@ -444,9 +440,8 @@ mod openai {
         /// Server verlangen meist keinen); dann wird kein `Authorization`-Header
         /// gesendet.
         pub fn compatible(base_url: &str, api_key: &str, model: &str) -> Self {
-            let root = base_url.trim_end_matches('/');
-            let url = format!("{root}{CHAT_PATH}");
-            Self::new(Some(root.to_string()), url, api_key, model)
+            let root = base_url.trim_end_matches('/').to_string();
+            Self::new(root, false, api_key, model)
         }
 
         /// Azure-OpenAI: vollständige Deployment-URL inkl. `api-version`.
@@ -455,7 +450,7 @@ mod openai {
             let url = format!(
                 "{base}/openai/deployments/{deployment}/chat/completions?api-version={api_version}"
             );
-            Self::new(None, url, api_key, deployment)
+            Self::new(url, true, api_key, deployment)
         }
 
         /// Setzt das `response_format` (Structured Outputs / JSON-Mode). Builder-Stil.
@@ -464,17 +459,23 @@ mod openai {
             self
         }
 
-        /// Wählt das Leitungsformat: die Request-URL ist die API-Wurzel plus
-        /// `/chat/completions` bzw. `/responses` (siehe `llm/responses.rs`).
-        /// Azure kennt nur Chat — dort ist [`WireApi::Responses`] ein Fehler.
+        /// Wählt das Leitungsformat (siehe `llm/responses.rs`). Azure kennt nur
+        /// Chat — dort ist [`WireApi::Responses`] ein Fehler.
         pub fn with_wire_api(mut self, wire: WireApi) -> Result<Self, String> {
-            let Some(root) = &self.root else {
+            if self.azure {
                 wire.check_azure()?;
-                return Ok(self);
-            };
-            self.url = format!("{root}{}", wire.path());
+            }
             self.wire = wire;
             Ok(self)
+        }
+
+        /// Die Request-URL: API-Wurzel plus `/chat/completions` bzw.
+        /// `/responses`; bei Azure die Deployment-URL.
+        fn endpoint(&self) -> String {
+            if self.azure {
+                return self.base.clone();
+            }
+            format!("{}{}", self.base, self.wire.path())
         }
 
         /// Anzeigename für Titel- und Statuszeile: `azure:<deployment>`,
@@ -483,17 +484,17 @@ mod openai {
         /// so bleibt der Modellname hinter dem ersten `:` und vor ` @ `, wo die
         /// Verbrauchsdatei ihn liest.
         pub fn label(&self) -> String {
-            let Some(root) = &self.root else {
+            if self.azure {
                 return format!("azure:{}", self.model);
-            };
+            }
             let provider = match self.wire {
                 WireApi::Chat => "openai",
                 WireApi::Responses => "openai/responses",
             };
-            if root == OPENAI_API_ROOT {
+            if self.base == OPENAI_API_ROOT {
                 format!("{provider}:{}", self.model)
             } else {
-                format!("{provider}:{} @ {root}", self.model)
+                format!("{provider}:{} @ {}", self.model, self.base)
             }
         }
 
@@ -604,7 +605,7 @@ mod openai {
         fn request(&self) -> ureq::Request {
             let req = self
                 .agent
-                .post(&self.url)
+                .post(&self.endpoint())
                 .set("Content-Type", "application/json");
             if self.azure {
                 req.set("api-key", &self.api_key)
@@ -880,7 +881,7 @@ mod openai {
         #[test]
         fn compatible_builds_local_url() {
             let llm = OpenAiLlm::compatible("http://localhost:11434/v1/", "", "llama3.1");
-            assert_eq!(llm.url, "http://localhost:11434/v1/chat/completions");
+            assert_eq!(llm.endpoint(), "http://localhost:11434/v1/chat/completions");
             assert_eq!(llm.model, "llama3.1");
             assert!(llm.api_key.is_empty() && !llm.azure);
         }
@@ -899,15 +900,17 @@ mod openai {
                 "k",
                 "m",
             ));
-            assert_eq!(llm.url, "https://x.example/openai/v1/responses");
+            assert_eq!(llm.endpoint(), "https://x.example/openai/v1/responses");
             assert_eq!(llm.wire, WireApi::Responses);
             let llm = responses(OpenAiLlm::openai("k", "m"));
-            assert_eq!(llm.url, "https://api.openai.com/v1/responses");
+            assert_eq!(llm.endpoint(), "https://api.openai.com/v1/responses");
             let azure = || OpenAiLlm::azure("https://a.example", "k", "d", "2024-10-21");
             let err = azure().with_wire_api(WireApi::Responses).err().unwrap();
             assert!(err.contains("Azure-Pfad"), "{err}");
             let llm = azure().with_wire_api(WireApi::Chat).unwrap();
-            assert!(llm.url.contains("/openai/deployments/d/chat/completions"));
+            assert!(llm
+                .endpoint()
+                .contains("/openai/deployments/d/chat/completions"));
 
             // Denktiefe und `none` nach dem Tools-400 gehen als `reasoning.effort`.
             let mut llm = responses(OpenAiLlm::openai("k", "m"));
@@ -971,10 +974,10 @@ mod openai {
             let llm = responses(OpenAiLlm::compatible("https://x.example/v1", "k", "m"))
                 .with_wire_api(WireApi::Chat)
                 .unwrap();
-            assert_eq!(llm.url, "https://x.example/v1/chat/completions");
+            assert_eq!(llm.endpoint(), "https://x.example/v1/chat/completions");
             assert_eq!(llm.wire, WireApi::Chat);
             let llm = responses(responses(llm));
-            assert_eq!(llm.url, "https://x.example/v1/responses");
+            assert_eq!(llm.endpoint(), "https://x.example/v1/responses");
         }
 
         /// Die Responses API nennt die Denktiefe `reasoning.effort`: auch dann
