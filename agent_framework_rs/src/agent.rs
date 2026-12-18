@@ -492,9 +492,8 @@ pub fn to_assistant_dict(content: Option<&str>, tool_calls: &[Value]) -> Value {
     d
 }
 
-/// Quelle/Label eines als Tool laufenden Sub-Agenten: `"<name>:<Auftrag>"`, wobei
-/// der Auftrag auf eine Zeile normalisiert und auf 24 Zeichen gekürzt wird. So
-/// bleiben (auch parallel laufende) Sub-Agenten im Event-Strom unterscheidbar.
+/// Base label for a sub-agent, with whitespace normalized and the task
+/// shortened to 24 characters. The event bus disambiguates collisions.
 pub fn subagent_source(name: &str, task: &str) -> String {
     let label: String = task
         .split_whitespace()
@@ -1397,16 +1396,10 @@ impl Agent {
         AgentEvent::structured(CONTEXT_SNAPSHOT, payload, task_id, source)
     }
 
-    /// Führt DIESEN (frisch gebauten) Agenten als **Sub-Agent** für `task` aus und
-    /// gibt seine finale Antwort zurück — das gemeinsame „ein Agent als Tool"-Verhalten
-    /// hinter dem `task`-Tool. Ein Sub-Agent ist kein eigener Typ,
-    /// sondern ein ganz normaler [`Agent`]; nur der Aufrufweg unterscheidet sich:
-    ///
-    /// - ohne `bus`: wie [`Agent::run`] — der Aufrufer sieht nur das Ergebnis —,
-    ///   aber MIT `cancel`: sonst wäre ein Sub-Agent ohne Bus nicht anhaltbar.
-    /// - mit `bus`: [`Agent::run_on_bus`] mit `source = subagent_source(name, task)`,
-    ///   damit die Events des Sub-Agenten live (und bei Parallelität unterscheidbar)
-    ///   im selben Strom landen.
+    /// Run this fresh agent for a `task` call and return its final answer.
+    /// Without a bus, only the answer is visible and cancellation still works.
+    /// With a bus, [`Agent::run_on_bus`] publishes all events for this
+    /// invocation under one unique source, including the final snapshot.
     pub fn run_as_subagent(
         &mut self,
         task: &str,
@@ -1417,7 +1410,7 @@ impl Agent {
         match bus {
             None => self.run_with_events(task, cancel, |_| {}),
             Some(bus) => {
-                let source = subagent_source(name, task);
+                let source = bus.reserve_subagent_source(subagent_source(name, task));
                 self.run_on_bus(task, bus, -1, cancel, &source)
             }
         }
@@ -1819,6 +1812,63 @@ impl AgentBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parallel_tasks_with_the_same_prefix_keep_distinct_contexts() {
+        let bus = EventBus::new();
+        let events = bus.subscribe();
+        let run = RunHandle::new();
+        run.set(Some(bus), None);
+        let mut tools = ToolRegistry::new();
+        let replies = vec![vec![Chunk::text("ok")]; 4];
+        crate::add_task_tool(
+            &mut tools,
+            crate::TaskToolConfig {
+                run: run.clone(),
+                llm: Arc::new(crate::testing::FakeLlm::new(replies)),
+                coding: crate::CodingTools::new(".", false),
+                roles: crate::builtin_roles(),
+                mcp: Arc::new(crate::McpHub::empty()),
+                dry_run: false,
+                helper_ctx_budget: None,
+            },
+        );
+        let tools = &tools;
+        std::thread::scope(|scope| {
+            for i in 0..4 {
+                scope.spawn(move || {
+                    let args = json!({
+                        "prompt": format!("Read only the repository file {i}"),
+                        "subagent_type": "explorer",
+                        "run_in_background": i < 2,
+                    });
+                    tools.call("task", args).unwrap();
+                });
+            }
+        });
+        while run.background_open() {
+            run.wait_background(None).unwrap();
+        }
+
+        let mut snapshots = HashMap::new();
+        let mut completed = Vec::new();
+        for event in events.try_iter() {
+            assert!(event.source.starts_with("explorer:"));
+            match event.data {
+                EventData::Structured { kind, .. } if kind == CONTEXT_SNAPSHOT => {
+                    *snapshots.entry(event.source).or_insert(0) += 1;
+                }
+                EventData::Done => completed.push(event.source),
+                _ => {}
+            }
+        }
+        assert_eq!(completed.len(), 4);
+        for source in completed {
+            // One model step and the final snapshot for each helper.
+            assert_eq!(snapshots.remove(&source), Some(2));
+        }
+        assert!(snapshots.is_empty());
+    }
 
     /// Pinnt den String-Vertrag zwischen `llm.rs::describe_error` und
     /// [`retry_after_ms`]. Ohne diesen Test würde eine Umformulierung der
