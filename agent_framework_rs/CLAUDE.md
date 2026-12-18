@@ -19,7 +19,7 @@ The crate ships the library (including `src/tui.rs`, the whole UI). The `agentki
 
 ## Language convention
 
-**Everything user-visible is German**: doc comments, inline comments, system prompts, tool descriptions, CLI output, README/docs, and commit messages. Identifiers and types are English. Match this — a new tool description in English would be out of place.
+See the root `CLAUDE.md`, "Language convention": new and touched text is English, older German text is translated when it is changed, identifiers are English. System prompts and tool descriptions are translated only in a change that is about them.
 
 ## Build, test, run
 

@@ -1,102 +1,102 @@
 ---
 name: pr-abschluss
-description: Eine fertige Änderung bis zum gemergten Pull Request bringen — PR anlegen, von unabhängigen Agenten reviewen lassen, Befunde beheben, CI abwarten, in der richtigen Reihenfolge mergen. Verwenden, wenn ein oder mehrere PRs erzeugt, reviewt oder gemergt werden sollen.
+description: Bring a finished change all the way to a merged pull request — create the PR, have independent agents review it, fix findings, wait for CI, merge in the right order. Use when one or more PRs are to be created, reviewed or merged.
 ---
 
-# Pull Request abschließen
+# Finishing a pull request
 
-Der Ablauf bringt eine Änderung von „lokal fertig“ bis „auf `main`“. Was davon
-der Auftrag deckt, entscheidet der Nutzer: ein Tag, ein Merge nach `main` und
-alles, was die Website veröffentlicht, brauchen seinen ausdrücklichen Auftrag.
+The flow takes a change from "done locally" to "on `main`". The user decides
+which part of it the task covers: a tag, a merge to `main` and anything that
+publishes the website need their explicit request.
 
-## 1. Vor dem PR
+## 1. Before the PR
 
-Diese Fragen stellt später der Reviewer. Sie vorher selbst zu beantworten spart
-eine Runde:
+The reviewer will ask these questions later. Answering them yourself first
+saves a round:
 
-- **Was ging bisher, und geht es noch?** Bei jeder Änderung an einer Regel
-  (Suche, Auflösung, Reihenfolge, Filter) die Fälle aufschreiben, die vorher
-  funktionierten, und prüfen, ob sie sich ändern.
-- **Schlägt der neue Test ohne die Änderung fehl?** Und läuft er unter Linux?
-  Die CI ist Linux, das Dateisystem dort unterscheidet Groß- und
-  Kleinschreibung.
-- **Prüfskripte:** einmal mit absichtlich kaputter Eingabe starten. Ein
-  Skript, das im Fehlerfall „ok“ meldet, ist schlechter als keines.
-- **Öffentliches Repo:** den Diff auf lokale Pfade, Hostnamen und Angaben zum
-  Netz des Rechners durchsehen (siehe `CLAUDE.md`).
-- **Abhängigkeiten zwischen Branches:** Doku zu einem Feature gehört in
-  denselben PR oder wird erst nach dessen Merge geschrieben. Die Website geht
-  mit dem Merge nach `main` live.
+- **What worked before, and does it still work?** For every change to a rule
+  (search, resolution, order, filter), write down the cases that worked
+  before and check whether they change.
+- **Does the new test fail without the change?** And does it run on Linux?
+  CI is Linux, and the file system there is case-sensitive.
+- **Check scripts:** run them once with deliberately broken input. A script
+  that reports "ok" on failure is worse than none.
+- **Public repo:** go through the diff for local paths, host names and
+  details about the machine's network (see `CLAUDE.md`).
+- **Dependencies between branches:** documentation for a feature belongs in
+  the same PR or is written only after that PR is merged. The website goes
+  live with the merge to `main`.
 
-Dann: `cargo fmt`, Tests und Clippy für jedes berührte Crate (Befehle in
-`CLAUDE.md`), bei Änderungen am Agent-Kern auch die abhängigen Crates.
+Then: `cargo fmt`, tests and Clippy for every touched crate (commands in
+`CLAUDE.md`); for changes to the agent core, also the dependent crates.
 
-## 2. PR anlegen
+## 2. Create the PR
 
-- Ein Thema je PR, Branch von `origin/main`.
-- Titel und Text deutsch. Der Text hat die Abschnitte „Worum es geht“,
-  „Änderung“, „Tests“ und „Nicht geprüft“. Unter „Tests“ steht nur, was
-  wirklich gelaufen ist.
-- `gh pr create --base main --head <branch>`. Verweist ein PR auf einen
-  anderen, die Nummer erst eintragen, wenn es sie gibt.
+- One topic per PR, branch from `origin/main`.
+- Title and text in English. The text has the sections "Why", "Change",
+  "Tests" and "Not checked". "Tests" lists only what actually ran.
+- `gh pr create --base main --head <branch>`. If a PR refers to another one,
+  enter the number only once it exists.
 
-## 3. Unabhängiges Review
+## 3. Independent review
 
-Je Art von Änderung ein frischer Agent (Code, Dokumentation, Skripte), alle
-gleichzeitig gestartet. Ein Agent bekommt den Code, nicht die eigene
-Einschätzung dazu. In jeden Auftrag gehört:
+One fresh agent per kind of change (code, documentation, scripts), all
+started at the same time. An agent gets the code, not your own assessment of
+it. Every task includes:
 
-- **Nur lesen.** Nichts ändern, committen, pushen oder auf GitHub kommentieren.
-- **Wie er an den Inhalt kommt:** `git fetch origin`, dann `gh pr diff <N>` und
-  `git show origin/<branch>:<pfad>`. Das Arbeitsverzeichnis wechselt
-  währenddessen den Branch.
-- **Woran er misst:** die Absicht aus `gh pr view <N>`, dazu `CLAUDE.md` und
-  `CODING_GUIDELINES.md`; für die Website `website/EDITORIAL_GUIDE.md`.
-- **Wonach er sucht**, konkret für diesen PR: Fälle, die vorher gingen;
-  übersehene Aufrufpfade; Sicherheitsfolgen; ob die Tests ohne die Änderung
-  fehlschlagen; bei Doku jede technische Aussage gegen den Code.
-- **Form der Befunde:** Datei und Zeile, was falsch ist, ein konkretes
-  Szenario, und ob es durch Lesen oder Ausführen bestätigt ist. Echte Fehler
-  getrennt von Kleinigkeiten. Kein Auffüllen.
-- **Aufräumen:** Testdateien nur in einem temporären Verzeichnis außerhalb des
-  Repos anlegen und am Ende entfernen; was liegen bleibt, im Bericht nennen.
+- **Read only.** Change, commit, push or comment on GitHub nothing.
+- **How it gets the content:** `git fetch origin`, then `gh pr diff <N>` and
+  `git show origin/<branch>:<path>`. The working directory switches branches
+  in the meantime.
+- **What it measures against:** the intent from `gh pr view <N>`, plus
+  `CLAUDE.md` and `CODING_GUIDELINES.md`; for the website
+  `website/EDITORIAL_GUIDE.md`.
+- **What it looks for**, specifically for this PR: cases that worked before;
+  overlooked call paths; security consequences; whether the tests fail
+  without the change; for documentation, every technical claim against the
+  code.
+- **Form of the findings:** file and line, what is wrong, a concrete
+  scenario, and whether it is confirmed by reading or by running. Real bugs
+  separate from minor points. No padding.
+- **Cleanup:** create test files only in a temporary directory outside the
+  repo and remove them at the end; name anything left behind in the report.
 
-Codex prüft jeden PR von selbst und nach jedem Push erneut. Vor dem Merge beide
-Stellen lesen; `gh` setzt `{owner}` und `{repo}` selbst ein:
+Codex reviews every PR on its own and again after every push. Before the
+merge, read both places; `gh` fills in `{owner}` and `{repo}` itself:
 
 ```
-gh api repos/{owner}/{repo}/issues/<N>/comments   # Zusammenfassung: Status, commit_sha, has_any_findings
-gh api repos/{owner}/{repo}/pulls/<N>/comments    # die Befunde an den Zeilen
+gh api repos/{owner}/{repo}/issues/<N>/comments   # summary: status, commit_sha, has_any_findings
+gh api repos/{owner}/{repo}/pulls/<N>/comments    # the findings on the lines
 ```
 
-Eine leere Liste an der zweiten Stelle heißt nur dann „keine Befunde“, wenn die
-Zusammenfassung an der ersten den Stand `completed` für den aktuellen Commit
-nennt. Sonst läuft das Review noch.
+An empty list at the second place means "no findings" only if the summary at
+the first one reports the state `completed` for the current commit.
+Otherwise the review is still running.
 
-## 4. Befunde beheben
+## 4. Fix findings
 
-- Jeden echten Befund beheben oder begründet ablehnen. Zu jedem behobenen
-  Fehler ein Test, der ihn gefangen hätte, wo das mit vertretbarem Aufwand geht.
-- Ein Befund, der Code auf `main` betrifft und nicht den PR, wird gemeldet und
-  nicht nebenbei mitgeändert.
-- Nach dem Push die CI abwarten: `gh pr checks <N> --watch`. Erst dann den
-  nächsten Branch anfassen.
+- Fix every real finding or reject it with a reason. For every fixed bug, add
+  a test that would have caught it, where that is possible with reasonable
+  effort.
+- A finding that concerns code on `main` and not the PR is reported and not
+  changed along the way.
+- After the push, wait for CI: `gh pr checks <N> --watch`. Only then touch
+  the next branch.
 
-## 5. Mergen
+## 5. Merge
 
-- Reihenfolge nach Abhängigkeit: zuerst, worauf andere aufbauen; Doku zuletzt.
-- Vor jedem Merge `gh pr view <N> --json mergeable` prüfen; nach jedem Merge
-  ändert sich die Basis der übrigen.
-- `gh pr merge <N> --merge`. Den eigenen PR kann man nicht approven, GitHub
-  lehnt das ab.
-- Danach `main` holen und die Tests der berührten Crates auf dem gemergten
-  Stand laufen lassen; den Lauf der CI auf `main` und, bei Änderungen unter
-  `website/`, den Pages-Lauf ansehen.
+- Order by dependency: first what others build on; documentation last.
+- Before every merge, check `gh pr view <N> --json mergeable`; after every
+  merge, the base of the remaining PRs changes.
+- `gh pr merge <N> --merge`. You cannot approve your own PR; GitHub rejects
+  that.
+- Afterwards, pull `main` and run the tests of the touched crates on the
+  merged state; look at the CI run on `main` and, for changes under
+  `website/`, the Pages run.
 
-## 6. Bericht
+## 6. Report
 
-Zuerst in einem Satz, was gemergt ist. Dann je PR, was das Review gefunden hat
-und was daraus wurde, und eine nummerierte Liste dessen, was offen bleibt:
-nicht Geprüftes, abgelehnte Befunde, liegengebliebene Branches oder Dateien.
-Offene Punkte aus früheren Berichten bleiben in der Liste, bis sie erledigt
-sind.
+First, in one sentence, what is merged. Then, per PR, what the review found
+and what came of it, and a numbered list of what remains open: things not
+checked, rejected findings, leftover branches or files. Open points from
+earlier reports stay in the list until they are done.
