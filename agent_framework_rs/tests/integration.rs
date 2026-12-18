@@ -3598,6 +3598,36 @@ mod ctxman_integration {
     use super::*;
     use agentkit::{ManagedContext, ManagedContextConfig};
 
+    #[test]
+    fn compaction_prompt_includes_tool_name_and_structured_instructions() {
+        let dir = std::env::temp_dir().join(format!("agentkit_ctxtoolname_{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let llm = Arc::new(FakeLlm::new(vec![]));
+        let mut cfg = ManagedContextConfig::new(dir.clone());
+        cfg.budget_tokens = 100_000;
+        cfg.compaction_llm = Some(llm.clone());
+        let ctx = ManagedContext::new(cfg, Arc::new(FakeLlm::new(vec![]))).unwrap();
+
+        ctx.add_user("Run the tests");
+        ctx.add_assistant(
+            None,
+            &[json!({
+                "id": "call_1",
+                "type": "function",
+                "function": {"name": "run_shell", "arguments": "{\"cmd\":\"cargo test\"}"}
+            })],
+        );
+        ctx.add_tool_result("call_1", "run_shell", "12 passed");
+        ctx.add_assistant(Some("Done"), &[]);
+        assert!(ctx.compact_now());
+
+        let requests = llm.seen_completes.lock().unwrap();
+        let prompt = requests[0][0]["content"].as_str().unwrap();
+        assert!(prompt.contains("[tool_call: run_shell]"), "{prompt}");
+        assert!(prompt.contains("FEHLVERSUCHE:"), "{prompt}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// Ein Coding-Agent liest eine Datei und arbeitet mehrere Züge daran. Mit der
     /// TTL der Spec-Default-Policy (2 Züge) war der Inhalt dann längst weg — und
     /// der Agent las dieselbe Datei erneut.
