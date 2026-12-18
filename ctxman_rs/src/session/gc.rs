@@ -111,6 +111,8 @@ impl ContextSession {
             report.unit_evicted.push(unit.clone());
         }
 
+        // All phases of one non-empty collection share a single version.
+        self.session.increment_version(now);
         Ok(report)
     }
 
@@ -224,6 +226,7 @@ impl ContextSession {
             now,
         );
 
+        self.session.increment_version(now);
         Ok(MajorGcReport {
             summary_segment_id: Some(summary_segment_id),
             compacted_source_ids: frozen_window_ids,
