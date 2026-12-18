@@ -19,7 +19,7 @@ HÄUFIGE OPTIONEN:
   -c, --continue        jüngste Sitzung dieses Projekts fortsetzen
   --resume              Sitzung aus der Liste auswählen
   --model NAME          Modell überschreiben
-  --provider P          auto | azure | openai | anthropic | demo (Default: auto)
+  --provider P          auto | azure | openai | openai/responses | anthropic | demo (Default: auto)
   --demo                Demo-Modus erzwingen (netzfrei, ohne API-Key)
   -p, --print           One-shot: nur die finale Antwort auf stdout (für Pipes)
   --format T            text | json | stream-json

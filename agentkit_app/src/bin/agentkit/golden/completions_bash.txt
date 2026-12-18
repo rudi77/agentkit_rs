@@ -29,7 +29,7 @@ _agentkit() {
         plugins) COMPREPLY=( $(compgen -W "list install remove enable disable pack help" -- "$cur") ); return 0;;
         acp) COMPREPLY=( $(compgen -W "--listen --connect --dir $opts" -- "$cur") ); return 0;;
         -s|--strategy) COMPREPLY=( $(compgen -W "react plan plain planning plan_execute" -- "$cur") ); return 0;;
-        --provider) COMPREPLY=( $(compgen -W "auto azure openai anthropic demo" -- "$cur") ); return 0;;
+        --provider) COMPREPLY=( $(compgen -W "auto azure openai openai/responses anthropic demo" -- "$cur") ); return 0;;
         --format) COMPREPLY=( $(compgen -W "text json stream-json" -- "$cur") ); return 0;;
         --tools) COMPREPLY=( $(compgen -W "none read_only read_file,grep,glob_files" -- "$cur") ); return 0;;
         run) COMPREPLY=( $(compgen -W "$(agentkit run 2>/dev/null)" -- "$cur") ); return 0;;

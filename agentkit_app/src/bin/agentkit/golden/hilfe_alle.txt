@@ -144,7 +144,7 @@ OPTIONEN:
   zusammen. Ohne Inhalte — für Kostenabrechnung ohne Trace.
   Untergrenze: Kompaktierungs-Calls fehlen. Endet der Lauf vor
   dem Schreiben, fehlt die Datei (eine alte wird gelöscht)
-  --provider P          auto | azure | openai | anthropic | demo (Default: auto)
+  --provider P          auto | azure | openai | openai/responses | anthropic | demo (Default: auto)
   --demo                Demo-Modus erzwingen (netzfrei)
   --max-steps N         Max. Loop-Schritte (Default: 600)
   --token-limit N       Verbrauchs-Budget: abbrechen, sobald die gemessenen Tokens (ein + aus,

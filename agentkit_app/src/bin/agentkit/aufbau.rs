@@ -83,6 +83,15 @@ pub(super) fn exit_on_wire_api_error(provider: &str) {
     let azure = match provider {
         "azure" => true,
         "openai" => false,
+        "openai/responses" => {
+            let checked =
+                agentkit::WireApi::from_env().and_then(agentkit::WireApi::check_responses_provider);
+            if let Err(e) = checked {
+                eprintln!("[ERROR] {e}");
+                std::process::exit(agentkit::ExitCode::ContextError.code());
+            }
+            return;
+        }
         "anthropic" | "demo" => return,
         // auto: Azure -> OpenAI -> Anthropic -> Demo.
         _ if set("AZURE_OPENAI_API_KEY") => true,
@@ -132,7 +141,7 @@ pub(super) fn apply_model_override(args: &Args) {
     };
     match args.provider.as_str() {
         "azure" => std::env::set_var("AZURE_OPENAI_DEPLOYMENT", name),
-        "openai" => std::env::set_var("OPENAI_MODEL", name),
+        "openai" | "openai/responses" => std::env::set_var("OPENAI_MODEL", name),
         "anthropic" => std::env::set_var("ANTHROPIC_MODEL", name),
         _ => {
             std::env::set_var("AZURE_OPENAI_DEPLOYMENT", name);
@@ -157,7 +166,10 @@ pub(super) fn build_llm(
     #[cfg(feature = "openai")]
     exit_on_wire_api_error(provider);
     #[cfg(feature = "openai")]
-    if matches!(provider, "azure" | "openai" | "anthropic") {
+    if matches!(
+        provider,
+        "azure" | "openai" | "openai/responses" | "anthropic"
+    ) {
         match agentkit::demo::build_llm_provider(provider, schema, reasoning_effort) {
             Ok(gebaut) => return gebaut,
             Err(e) => melde_provider_rueckfall(provider, &e),
@@ -182,7 +194,10 @@ fn melde_provider_rueckfall(provider: &str, grund: &str) {
 /// Was dem AUSDRÜCKLICH gewählten Anbieter fehlt — `None`, wenn er nutzbar
 /// ist oder keiner verlangt wurde (`auto`, `demo`).
 pub(super) fn provider_luecke(provider: &str) -> Option<String> {
-    if !matches!(provider, "azure" | "openai" | "anthropic") {
+    if !matches!(
+        provider,
+        "azure" | "openai" | "openai/responses" | "anthropic"
+    ) {
         return None;
     }
     #[cfg(feature = "openai")]
@@ -190,6 +205,7 @@ pub(super) fn provider_luecke(provider: &str) -> Option<String> {
         match provider {
             "azure" => agentkit::azure_from_env().err(),
             "openai" => agentkit::openai_from_env().err(),
+            "openai/responses" => agentkit::openai_responses_from_env().err(),
             _ => agentkit::anthropic_from_env().err(),
         }
     }

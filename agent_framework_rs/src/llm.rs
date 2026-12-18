@@ -242,7 +242,7 @@ impl Llm for SwitchLlm {
 }
 
 #[cfg(feature = "openai")]
-pub use openai::{azure_from_env, openai_from_env, OpenAiLlm, WireApi};
+pub use openai::{azure_from_env, openai_from_env, openai_responses_from_env, OpenAiLlm, WireApi};
 
 /// Lokaler Pseudo-Server für Tests der HTTP-Adapter: nimmt genau einen
 /// Request an, antwortet mit `body` und liefert Request-Pfad und JSON-Body.
@@ -553,6 +553,15 @@ mod openai {
             match self {
                 WireApi::Chat | WireApi::Auto => Ok(()),
                 WireApi::Responses => Err(AZURE_ONLY_CHAT.to_string()),
+            }
+        }
+
+        /// Anbieter `openai/responses` ist fest auf der Responses API: ein
+        /// ausdrückliches `chat` ist ein Widerspruch, kein stilles Überstimmen.
+        pub fn check_responses_provider(self) -> Result<(), String> {
+            match self {
+                WireApi::Chat => Err(RESPONSES_NOT_CHAT.to_string()),
+                WireApi::Responses | WireApi::Auto => Ok(()),
             }
         }
 
@@ -1249,6 +1258,18 @@ mod openai {
         };
         llm.with_env_reasoning_effort().with_wire_api(wire)
     }
+
+    /// Anbieter `openai/responses`: der OpenAI-Pfad wie [`openai_from_env`],
+    /// aber fest auf der Responses API. Ein ausdrückliches `chat` aus
+    /// `OPENAI_WIRE_API`/`--wire-api` widerspricht dem und ist ein Fehler.
+    pub fn openai_responses_from_env() -> Result<OpenAiLlm, String> {
+        WireApi::from_env()?.check_responses_provider()?;
+        openai_from_env()?.with_wire_api(WireApi::Responses)
+    }
+
+    const RESPONSES_NOT_CHAT: &str = "Anbieter openai/responses spricht die Responses API — \
+        --wire-api chat bzw. OPENAI_WIRE_API=chat passt nicht dazu. Entweder den Wert \
+        weglassen oder --provider openai";
 
     #[cfg(test)]
     mod tests {

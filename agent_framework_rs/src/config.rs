@@ -36,7 +36,7 @@ use serde_json::Value;
 /// muss nur noch die Azure-Werte eintragen.
 pub const CONFIG_TEMPLATE: &str = r#"{
   "//": "agentkit-Konfiguration. Trage unten deine Azure-OpenAI-Werte ein.",
-  "//provider": "auto | azure | openai | anthropic | demo  (auto: Azure, sonst OpenAI, sonst Anthropic, sonst Demo)",
+  "//provider": "auto | azure | openai | openai/responses | anthropic | demo  (openai/responses: OpenAI-Abschnitt, fest Responses API; auto: Azure, sonst OpenAI, sonst Anthropic, sonst Demo)",
   "provider": "auto",
 
   "azure": {
@@ -59,7 +59,7 @@ pub const CONFIG_TEMPLATE: &str = r#"{
     "model": ""
   },
 
-  "//models": "Benannte Modelle fuer --model NAME und /model NAME, z. B. {\"schnell\": {\"provider\": \"openai\", \"model\": \"gpt-4o-mini\"}}. provider: azure | openai | anthropic; model: Modellname (bei azure das Deployment). Die Zugangsdaten kommen aus den Abschnitten oben.",
+  "//models": "Benannte Modelle fuer --model NAME und /model NAME, z. B. {\"schnell\": {\"provider\": \"openai\", \"model\": \"gpt-4o-mini\"}}. provider: azure | openai | openai/responses | anthropic (openai/responses = OpenAI-Abschnitt, fest auf der Responses API, z. B. {\"sol\": {\"provider\": \"openai/responses\", \"model\": \"gpt-6.2-sol\"}}); model: Modellname (bei azure das Deployment). Die Zugangsdaten kommen aus den Abschnitten oben.",
   "models": {},
 
   "//env": "Beliebige weitere Umgebungsvariablen fuer agentkit und MCP-Server.",
@@ -173,7 +173,7 @@ pub fn config_env_pairs(cfg: &Value) -> Vec<(String, String)> {
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct ModelEntry {
     pub name: String,
-    /// `azure`, `openai` oder `anthropic`; die Zugangsdaten bleiben die des
+    /// `azure`, `openai`, `openai/responses` oder `anthropic`; die Zugangsdaten bleiben die des
     /// Anbieter-Abschnitts.
     pub provider: String,
     /// Modellname, bei Azure das Deployment.
@@ -186,7 +186,7 @@ impl ModelEntry {
     pub fn apply_env(&self) {
         let var = match self.provider.as_str() {
             "azure" => "AZURE_OPENAI_DEPLOYMENT",
-            "openai" => "OPENAI_MODEL",
+            "openai" | "openai/responses" => "OPENAI_MODEL",
             "anthropic" => "ANTHROPIC_MODEL",
             // Ein unbekannter Anbieter scheitert beim Bauen mit klarer Meldung.
             _ => return,

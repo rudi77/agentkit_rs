@@ -79,3 +79,40 @@ fn azure_with_responses_exits_3() {
     ];
     assert_exit_3(&run("azure", &env, &args), "Azure-Pfad");
 }
+
+/// Anbieter `openai/responses` ist fest auf der Responses API: ein
+/// ausdrückliches `--wire-api chat` dazu bricht ab statt still zu überstimmen.
+#[test]
+fn openai_responses_with_wire_api_chat_exits_3() {
+    let env = [("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")];
+    let args = [
+        "--provider",
+        "openai/responses",
+        "--wire-api",
+        "chat",
+        "-p",
+        "hallo",
+    ];
+    assert_exit_3(&run("responses_chat", &env, &args), "openai/responses");
+}
+
+/// Derselbe Widerspruch über einen Modell-Eintrag der Config (`--model sol`).
+#[test]
+fn model_entry_openai_responses_with_wire_api_chat_exits_3() {
+    let dir = std::env::temp_dir().join(format!("agentkit_wire_api_home_{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(
+        dir.join("config.json"),
+        r#"{"models": {"sol": {"provider": "openai/responses", "model": "m-sol"}}}"#,
+    )
+    .unwrap();
+    let home = dir.to_string_lossy().to_string();
+    let env = [
+        ("OPENAI_BASE_URL", "http://127.0.0.1:9/v1"),
+        ("AGENTKIT_HOME", home.as_str()),
+    ];
+    let args = ["--model", "sol", "--wire-api", "chat", "-p", "hallo"];
+    let o = run("model_entry", &env, &args);
+    std::fs::remove_dir_all(&dir).ok();
+    assert_exit_3(&o, "openai/responses");
+}

@@ -376,8 +376,11 @@ fn build_agent(
     hub: Arc<McpHub>,
 ) -> BuiltAgent {
     let mut notes: Vec<(String, Color)> = Vec::new();
-    let benannt =
-        !cfg.force_demo && matches!(cfg.provider.as_str(), "azure" | "openai" | "anthropic");
+    let benannt = !cfg.force_demo
+        && matches!(
+            cfg.provider.as_str(),
+            "azure" | "openai" | "openai/responses" | "anthropic"
+        );
     let gebaut = benannt
         .then(|| crate::demo::build_llm_provider(&cfg.provider, None, None))
         .and_then(|r| {

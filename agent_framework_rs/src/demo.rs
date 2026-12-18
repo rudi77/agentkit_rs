@@ -111,7 +111,7 @@ fn select(
 }
 
 /// Baut das LLM eines AUSDRÜCKLICH benannten Anbieters (`azure`, `openai`,
-/// `anthropic`) aus der Umgebung — ohne Rückfall auf einen anderen. `Err`
+/// `openai/responses`, `anthropic`) aus der Umgebung — ohne Rückfall auf einen anderen. `Err`
 /// nennt, was dem Anbieter fehlt.
 #[cfg_attr(not(feature = "openai"), allow(unused_variables))]
 pub fn build_llm_provider(
@@ -134,8 +134,12 @@ pub fn build_llm_provider(
                     label,
                 ))
             }
-            "openai" => {
-                let mut llm = crate::openai_from_env()?;
+            "openai" | "openai/responses" => {
+                let mut llm = if provider == "openai" {
+                    crate::openai_from_env()?
+                } else {
+                    crate::openai_responses_from_env()?
+                };
                 if let Some(fmt) = fmt {
                     llm = llm.with_response_format(fmt);
                 }
@@ -153,7 +157,7 @@ pub fn build_llm_provider(
                 Ok((Arc::new(llm), anthropic_label()))
             }
             _ => Err(format!(
-                "unbekannter Anbieter »{provider}« (azure | openai | anthropic)"
+                "unbekannter Anbieter »{provider}« (azure | openai | openai/responses | anthropic)"
             )),
         }
     }
