@@ -131,14 +131,16 @@ pub(crate) fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
-/// Internes Kommando an einen Actor — Laufzeit-Ebene, für das LLM unsichtbar.
+/// Internal command to an actor: runtime level, invisible to the LLM.
+///
+/// There is no per-turn cancel command: the runtime cancels a running turn
+/// through the shared cancel flag (`SwarmToolContext::cancel`) and then sends
+/// `Shutdown`.
 #[derive(Debug)]
 pub enum AgentCommand {
-    /// Fachliche Nachricht zustellen (der Actor verarbeitet sie als einen Turn).
+    /// Deliver a domain message (the actor processes it as one turn).
     Deliver(SwarmMessage),
-    /// Den gerade laufenden Turn kooperativ abbrechen (der Actor lebt weiter).
-    CancelCurrentTurn,
-    /// Actor beenden; verbleibende Mailbox-Nachrichten werden zu Dead Letters.
+    /// Stop the actor; remaining mailbox messages become dead letters.
     Shutdown,
 }
 
@@ -206,5 +208,19 @@ mod tests {
         assert!(prompt.contains("`comment`"));
         assert!(!prompt.contains("swarm_reply"));
         assert!(!prompt.contains("swarm_propose"));
+    }
+
+    /// Compile-time guard: `AgentCommand` has exactly these two variants. A
+    /// third variant (e.g. a dead `CancelCurrentTurn` nobody sends) breaks this
+    /// exhaustive match.
+    #[test]
+    fn agent_command_has_only_deliver_and_shutdown() {
+        fn kind(command: &AgentCommand) -> &'static str {
+            match command {
+                AgentCommand::Deliver(_) => "deliver",
+                AgentCommand::Shutdown => "shutdown",
+            }
+        }
+        assert_eq!(kind(&AgentCommand::Shutdown), "shutdown");
     }
 }
