@@ -1,4 +1,5 @@
-//! MCP tools over synchronous stdio.
+//! MCP tools over synchronous stdio, or over Streamable HTTP (feature `mcp-http`,
+//! see `mcp_http.rs`).
 //!
 //! The agent loop uses the same tool interface for local tools and MCP servers.
 //! Each server has its own session that exchanges newline-delimited JSON-RPC
@@ -165,10 +166,19 @@ struct Session {
     _child: Child,
 }
 
+/// How a server is reached.
+enum Link {
+    /// Child process on stdio. The mutex holds each call from sending to the
+    /// answer: exactly one request is in flight (parallel requests would be
+    /// issue #11).
+    Stdio(Mutex<Session>),
+    /// Streamable HTTP by URL (feature `mcp-http`).
+    #[cfg(feature = "mcp-http")]
+    Http(crate::mcp_http::HttpSession),
+}
+
 struct Inner {
-    /// Der Mutex hält jeden Aufruf vom Senden bis zur Antwort: es ist immer
-    /// genau ein Request im Flug (parallele Requests wären Issue #11).
-    session: Mutex<Session>,
+    link: Link,
 }
 
 impl Inner {
@@ -181,10 +191,10 @@ impl Inner {
         let peer = Peer::new(stdin);
         jsonrpc::spawn_reader(BufReader::new(stdout), &peer, None);
         Ok(Inner {
-            session: Mutex::new(Session {
+            link: Link::Stdio(Mutex::new(Session {
                 peer,
                 _child: child,
-            }),
+            })),
         })
     }
 
@@ -192,21 +202,26 @@ impl Inner {
     /// höchstens aber `timeout`). Die Frist gilt für den GANZEN Request —
     /// Notifications des Servers verlängern sie nicht.
     fn rpc(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
-        let sess = self.session.lock().unwrap();
-        // Ein toter Server fällt je nach Timing beim Schreiben (EPIPE) oder erst
-        // beim Lesen auf — `Peer` meldet beides als `Closed`.
-        sess.peer
-            .request(method, params, Some(timeout))
-            .map_err(|e| match e {
-                RpcError::Closed => CLOSED.to_string(),
-                RpcError::Timeout => {
-                    format!(
-                        "{TIMEOUT_MARKER} nach {}s bei '{method}'",
-                        timeout.as_secs()
-                    )
-                }
-                RpcError::Remote(err) => err.to_string(),
-            })
+        let reply = match &self.link {
+            Link::Stdio(session) => {
+                let sess = session.lock().unwrap();
+                // A dead server shows up, depending on timing, when writing (EPIPE) or
+                // only when reading; `Peer` reports both as `Closed`.
+                sess.peer.request(method, params, Some(timeout))
+            }
+            #[cfg(feature = "mcp-http")]
+            Link::Http(http) => http.request(method, params, timeout),
+        };
+        reply.map_err(|e| match e {
+            RpcError::Closed => CLOSED.to_string(),
+            RpcError::Timeout => {
+                format!(
+                    "{TIMEOUT_MARKER} nach {}s bei '{method}'",
+                    timeout.as_secs()
+                )
+            }
+            RpcError::Remote(err) => err.to_string(),
+        })
     }
 
     /// Follow opaque cursors in server order. All pages share the original
@@ -242,10 +257,16 @@ impl Inner {
 
     /// Eine JSON-RPC-Notification (ohne Antwort).
     fn notify(&self, method: &str, params: Value) -> Result<(), String> {
-        let sess = self.session.lock().unwrap();
-        sess.peer
-            .send(&jsonrpc::notification(method, params))
-            .map_err(|e| e.to_string())
+        match &self.link {
+            Link::Stdio(session) => {
+                let sess = session.lock().unwrap();
+                sess.peer
+                    .send(&jsonrpc::notification(method, params))
+                    .map_err(|e| e.to_string())
+            }
+            #[cfg(feature = "mcp-http")]
+            Link::Http(http) => http.notify(method, params),
+        }
     }
 }
 
@@ -328,7 +349,7 @@ fn find_with_extension(
         .find(|candidate| candidate.is_file())
 }
 
-/// Persistente Verbindung zu EINEM MCP-Server (stdio-Transport).
+/// Persistent connection to ONE MCP server (stdio or Streamable HTTP).
 #[derive(Clone)]
 pub struct MCPClient {
     inner: Arc<Inner>,
@@ -354,16 +375,26 @@ impl MCPClient {
             }
         }
         let child = cmd.spawn().map_err(|e| e.to_string())?;
-        let inner = Arc::new(Inner::start(child)?);
+        MCPClient::handshake(Arc::new(Inner::start(child)?), "2024-11-05")
+    }
 
-        // Handshake: initialize -> initialized -> tools/list.
+    /// Connects to a server by URL (Streamable HTTP) and runs the handshake.
+    /// `headers` go on every request, for example `Authorization`.
+    #[cfg(feature = "mcp-http")]
+    pub fn connect_http(url: &str, headers: &[(String, String)]) -> Result<Self, String> {
+        let link = Link::Http(crate::mcp_http::HttpSession::new(url, headers));
+        MCPClient::handshake(Arc::new(Inner { link }), crate::mcp_http::PROTOCOL_VERSION)
+    }
+
+    /// Handshake: initialize -> initialized -> tools/list.
+    fn handshake(inner: Arc<Inner>, protocol_version: &str) -> Result<Self, String> {
         let handshake_timeout =
             timeout_from_env("AGENTKIT_MCP_HANDSHAKE_TIMEOUT", HANDSHAKE_TIMEOUT);
         inner
             .rpc(
                 "initialize",
                 json!({
-                    "protocolVersion": "2024-11-05",
+                    "protocolVersion": protocol_version,
                     "capabilities": {},
                     "clientInfo": {"name": "agentkit-rs", "version": "0.1.0"},
                 }),
@@ -380,6 +411,17 @@ impl MCPClient {
 
     /// Komfort: verbindet anhand einer [`McpServerSpec`] (Config-Eintrag).
     pub fn connect_spec(spec: &McpServerSpec) -> Result<Self, String> {
+        if let Some(url) = spec.url() {
+            // For a URL server `env` holds the request headers.
+            #[cfg(feature = "mcp-http")]
+            return MCPClient::connect_http(url, &spec.env);
+            #[cfg(not(feature = "mcp-http"))]
+            return Err(format!(
+                "'{}' is a URL server, but this build has no HTTP MCP transport \
+                 (Cargo feature `mcp-http`)",
+                crate::config::url_for_display(url)
+            ));
+        }
         let args: Vec<&str> = spec.args.iter().map(String::as_str).collect();
         let env_ref = if spec.env.is_empty() {
             None
@@ -474,6 +516,10 @@ fn declared_effect(tool: &Value) -> Option<ToolEffect> {
 #[derive(Clone, Debug)]
 pub struct McpServerSpec {
     pub name: String,
+    /// The program to start, or, for a server reached over Streamable HTTP, its
+    /// `http(s)://` URL (see [`McpServerSpec::url`]). For a URL server `args`
+    /// stays empty and `env` holds the HTTP request headers instead of
+    /// environment variables.
     pub command: String,
     pub args: Vec<String>,
     pub env: Vec<(String, String)>,
@@ -483,6 +529,16 @@ pub struct McpServerSpec {
     /// heißt "alle Tools des Servers" — ein Server mit Dutzenden Tools (Azure-MCP:
     /// 70) muss nicht alle in die Registry bringen, siehe [`aktive_tools`].
     pub tools: Vec<String>,
+}
+
+impl McpServerSpec {
+    /// The URL of a server reached over Streamable HTTP (`"url"` in `.mcp.json`),
+    /// `None` for a child-process server. A program name never starts with a
+    /// URL scheme, so `command` can carry both without a new field.
+    pub fn url(&self) -> Option<&str> {
+        let c = self.command.as_str();
+        (c.starts_with("http://") || c.starts_with("https://")).then_some(c)
+    }
 }
 
 /// Ermittelt aus dem Tool-Angebot eines Servers und seiner Allowlist die aktiven
@@ -545,7 +601,10 @@ fn tool_names_of(tools: &[Value]) -> Vec<String> {
 /// bleiben unerwähnt: dort ändert sich nichts, was zu prüfen wäre.
 fn shadow_warnings(user: &[McpServerSpec], project: &[McpServerSpec]) -> Vec<String> {
     let zeile = |s: &McpServerSpec| {
-        if s.args.is_empty() {
+        // A URL may carry a token in its query string: never print it.
+        if let Some(url) = s.url() {
+            crate::config::url_for_display(url)
+        } else if s.args.is_empty() {
             s.command.clone()
         } else {
             format!("{} {}", s.command, s.args.join(" "))
@@ -626,11 +685,32 @@ pub fn load_mcp_config(path: &str) -> Result<Vec<McpServerSpec>, String> {
                  Buchstaben, Ziffern, '_' und '-'"
             ));
         }
-        let command = v
-            .get("command")
-            .and_then(Value::as_str)
-            .ok_or_else(|| format!("{path}: Server '{name}' ohne 'command'"))?
-            .to_string();
+        let url = v.get("url").and_then(Value::as_str);
+        let transport = v.get("type").and_then(Value::as_str);
+        if transport == Some("sse") {
+            return Err(format!(
+                "{path}: server '{name}': the legacy HTTP+SSE transport (\"type\": \"sse\") \
+                 is not supported; use Streamable HTTP (\"url\")"
+            ));
+        }
+        let command = match (url, v.get("command").and_then(Value::as_str)) {
+            (Some(_), Some(_)) => {
+                return Err(format!(
+                    "{path}: server '{name}' has both 'command' and 'url'"
+                ))
+            }
+            (Some(url), None) => {
+                if !(url.starts_with("http://") || url.starts_with("https://")) {
+                    return Err(format!(
+                        "{path}: server '{name}': 'url' must start with http:// or https://"
+                    ));
+                }
+                url.to_string()
+            }
+            (None, Some(command)) => command.to_string(),
+            (None, None) => return Err(format!("{path}: Server '{name}' ohne 'command'")),
+        };
+        // URL servers: `headers` take the place of `args` and `env`.
         let args = v
             .get("args")
             .and_then(Value::as_array)
@@ -641,7 +721,7 @@ pub fn load_mcp_config(path: &str) -> Result<Vec<McpServerSpec>, String> {
             })
             .unwrap_or_default();
         let env = v
-            .get("env")
+            .get(if url.is_some() { "headers" } else { "env" })
             .and_then(Value::as_object)
             .map(|o| {
                 o.iter()
@@ -1843,5 +1923,123 @@ printf '{{"jsonrpc":"2.0","id":2,"result":"zwei"}}\n'"#,
         let namen: Vec<&str> = hub.servers.iter().map(|s| s.name()).collect();
         assert_eq!(namen, ["a", "b", "c"]);
         assert!(hub.servers.iter().all(|s| s.error.is_some()));
+    }
+
+    fn write_config(tag: &str, json: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir().join(format!("agentkit_mcp_{tag}_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(".mcp.json");
+        std::fs::write(&path, json).unwrap();
+        path
+    }
+
+    /// A `"url"` entry becomes a URL server; `headers` land in `env`.
+    #[test]
+    fn config_url_entry_becomes_url_server_with_headers() {
+        let path = write_config(
+            "urlentry",
+            r#"{"mcpServers": {"hosted": {
+                "url": "https://example.invalid/mcp",
+                "headers": {"Authorization": "Bearer t"},
+                "tools": ["a"]
+            }, "local": {"command": "uvx"}}}"#,
+        );
+        let specs = load_mcp_config(path.to_str().unwrap()).unwrap();
+        let hosted = specs.iter().find(|s| s.name == "hosted").unwrap();
+        assert_eq!(hosted.url(), Some("https://example.invalid/mcp"));
+        assert_eq!(
+            hosted.env,
+            vec![("Authorization".to_string(), "Bearer t".to_string())]
+        );
+        assert_eq!(hosted.tools, ["a"]);
+        assert_eq!(
+            specs.iter().find(|s| s.name == "local").unwrap().url(),
+            None
+        );
+        std::fs::remove_dir_all(path.parent().unwrap()).ok();
+    }
+
+    #[test]
+    fn config_rejects_bad_url_entries() {
+        for (tag, entry, needle) in [
+            ("both", r#"{"command": "x", "url": "http://h/mcp"}"#, "both"),
+            ("scheme", r#"{"url": "ftp://h/mcp"}"#, "http://"),
+            ("sse", r#"{"type": "sse", "url": "http://h/sse"}"#, "legacy"),
+        ] {
+            let path = write_config(tag, &format!(r#"{{"mcpServers": {{"s": {entry}}}}}"#));
+            let err = load_mcp_config(path.to_str().unwrap()).unwrap_err();
+            assert!(err.contains(needle), "{tag}: {err}");
+            std::fs::remove_dir_all(path.parent().unwrap()).ok();
+        }
+    }
+
+    /// Without the feature a URL server fails with a clear message instead of
+    /// trying to start the URL as a program.
+    #[test]
+    #[cfg(not(feature = "mcp-http"))]
+    fn url_server_without_feature_reports_it() {
+        let mut s = spec("hosted", "https://example.invalid/mcp?token=secret");
+        s.env = vec![("Authorization".to_string(), "x".to_string())];
+        let err = MCPClient::connect_spec(&s).err().unwrap();
+        assert!(err.contains("mcp-http"), "{err}");
+        assert!(!err.contains("secret"), "{err}");
+    }
+
+    /// Full path over HTTP: handshake, tools/list, and a tools/call answered as
+    /// an event stream that starts with a server notification.
+    #[test]
+    #[cfg(feature = "mcp-http")]
+    fn http_server_handshake_and_tool_call() {
+        use crate::mcp_http::tests::{mock_server, Reply};
+        let (url, log) = mock_server(|seen| {
+            let id = seen.body["id"].clone();
+            let json = |result: Value| {
+                Reply(
+                    "200 OK",
+                    vec![("Content-Type", "application/json".into())],
+                    json!({"jsonrpc": "2.0", "id": id, "result": result}).to_string(),
+                )
+            };
+            match seen.body["method"].as_str().unwrap() {
+                "initialize" => json(json!({"protocolVersion": "2025-03-26"})),
+                "notifications/initialized" => Reply("202 Accepted", vec![], String::new()),
+                "tools/list" => json(json!({"tools": [{"name": "echo"}]})),
+                _ => {
+                    let note = json!({"jsonrpc": "2.0", "method": "notifications/message"});
+                    let done = json!({"jsonrpc": "2.0", "id": id, "result": {
+                        "content": [{"type": "text", "text": "pong"}]}});
+                    Reply(
+                        "200 OK",
+                        vec![("Content-Type", "text/event-stream".into())],
+                        format!("data: {note}\n\ndata: {done}\n\n"),
+                    )
+                }
+            }
+        });
+        let mut s = spec("hosted", &url);
+        s.env = vec![("X-Api-Key".to_string(), "k".to_string())];
+        let client = MCPClient::connect_spec(&s).expect("handshake over HTTP");
+        assert_eq!(tool_names_of(&client.tools), ["echo"]);
+        let mut reg = ToolRegistry::new();
+        client.register(&mut reg, "mcp__h__", &BTreeSet::from(["echo".to_string()]));
+        assert_eq!(reg.call("mcp__h__echo", json!({})).unwrap(), "pong");
+
+        let seen = log.lock().unwrap();
+        assert_eq!(seen[0].body["params"]["protocolVersion"], "2025-03-26");
+        assert!(seen.iter().all(|r| r.header("x-api-key") == Some("k")));
+    }
+
+    /// The shadow warning names a URL server without its query string (token).
+    #[test]
+    fn shadow_warning_hides_url_query() {
+        let user = [spec("hosted", "https://a.example/mcp?token=one")];
+        let project = [spec("hosted", "https://b.example/mcp?token=two")];
+        let warnings = shadow_warnings(&user, &project);
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains("https://b.example/mcp"),
+            "{warnings:?}"
+        );
+        assert!(!warnings[0].contains("token"), "{warnings:?}");
     }
 }
