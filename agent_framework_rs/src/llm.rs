@@ -237,43 +237,63 @@ pub(crate) mod test_server {
         content_type: &'static str,
         body: String,
     ) -> (String, std::thread::JoinHandle<(String, Value)>) {
+        let (root, handle) = serve(vec![(200, content_type, body)]);
+        let handle = std::thread::spawn(move || handle.join().unwrap().remove(0));
+        (root, handle)
+    }
+
+    /// Wie [`serve_once`], aber nacheinander je eine Verbindung pro Antwort
+    /// `(status, content_type, body)`; liefert Pfad und Body jedes Requests.
+    pub(crate) fn serve(
+        replies: Vec<(u16, &'static str, String)>,
+    ) -> (String, std::thread::JoinHandle<Vec<(String, Value)>>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
         let handle = std::thread::spawn(move || {
-            let (mut sock, _) = listener.accept().unwrap();
-            let mut request = Vec::new();
-            let mut buf = [0u8; 4096];
-            let (head, rest) = loop {
-                let n = sock.read(&mut buf).unwrap();
-                request.extend_from_slice(&buf[..n]);
-                let text = String::from_utf8_lossy(&request).to_string();
-                if let Some(pos) = text.find("\r\n\r\n") {
-                    break (text[..pos].to_string(), request[pos + 4..].to_vec());
-                }
-            };
-            let len: usize = head
-                .lines()
-                .find_map(|l| {
-                    l.to_lowercase()
-                        .strip_prefix("content-length:")
-                        .map(|v| v.trim().parse().unwrap())
+            replies
+                .into_iter()
+                .map(|(status, content_type, body)| {
+                    let (mut sock, _) = listener.accept().unwrap();
+                    let (path, payload) = read_request(&mut sock);
+                    write!(
+                        sock,
+                        "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                        body.len()
+                    )
+                    .unwrap();
+                    (path, payload)
                 })
-                .unwrap();
-            let mut payload = rest;
-            while payload.len() < len {
-                let n = sock.read(&mut buf).unwrap();
-                payload.extend_from_slice(&buf[..n]);
-            }
-            write!(
-                sock,
-                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            )
-            .unwrap();
-            let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
-            (path, serde_json::from_slice(&payload).unwrap())
+                .collect()
         });
         (format!("http://127.0.0.1:{port}/v1"), handle)
+    }
+
+    fn read_request(sock: &mut std::net::TcpStream) -> (String, Value) {
+        let mut request = Vec::new();
+        let mut buf = [0u8; 4096];
+        let (head, rest) = loop {
+            let n = sock.read(&mut buf).unwrap();
+            request.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&request).to_string();
+            if let Some(pos) = text.find("\r\n\r\n") {
+                break (text[..pos].to_string(), request[pos + 4..].to_vec());
+            }
+        };
+        let len: usize = head
+            .lines()
+            .find_map(|l| {
+                l.to_lowercase()
+                    .strip_prefix("content-length:")
+                    .map(|v| v.trim().parse().unwrap())
+            })
+            .unwrap();
+        let mut payload = rest;
+        while payload.len() < len {
+            let n = sock.read(&mut buf).unwrap();
+            payload.extend_from_slice(&buf[..n]);
+        }
+        let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+        (path, serde_json::from_slice(&payload).unwrap())
     }
 }
 
@@ -406,8 +426,16 @@ mod openai {
         /// Gesetzt, sobald der Endpunkt Function-Tools nur ohne Reasoning annimmt
         /// (siehe [`needs_no_reasoning`]); ab dann geht `reasoning_effort: "none"` mit.
         no_reasoning: AtomicBool,
-        /// Leitungsformat; siehe [`OpenAiLlm::with_wire_api`].
+        /// Leitungsformat; siehe [`OpenAiLlm::with_wire_api`]. Das wirksame
+        /// liefert [`OpenAiLlm::wire`].
         wire: WireApi,
+        /// Darf ein Chat-Request auf den 400 „… use /v1/responses …" hin auf
+        /// die Responses API wechseln? Nur ohne ausdrückliche Wahl des
+        /// Leitungsformats (siehe [`OpenAiLlm::with_env_wire_api`]).
+        auto_responses: bool,
+        /// Gesetzt, sobald gewechselt wurde; gilt dann für den Rest des Laufs
+        /// und für alle, die dieses LLM teilen (Sub-Agenten).
+        switched_to_responses: AtomicBool,
         /// Einmal gebaut und wiederverwendet — der Agent hält den Verbindungs-Pool,
         /// ein neuer je Request würde für jeden Modell-Call neu TLS aushandeln.
         agent: ureq::Agent,
@@ -424,6 +452,8 @@ mod openai {
                 reasoning_effort: None,
                 no_reasoning: AtomicBool::new(false),
                 wire: WireApi::Chat,
+                auto_responses: false,
+                switched_to_responses: AtomicBool::new(false),
                 agent: http_agent(),
             }
         }
@@ -469,13 +499,31 @@ mod openai {
             Ok(self)
         }
 
+        /// Wählt das Leitungsformat aus dem Wert von `OPENAI_WIRE_API` (leer =
+        /// nicht gesetzt). Ohne ausdrückliche Wahl darf der OpenAI-Pfad auf den
+        /// Tools-400 hin selbst zur Responses API wechseln; mit `chat` nicht.
+        pub(crate) fn with_env_wire_api(self, value: &str) -> Result<Self, String> {
+            let mut llm = self.with_wire_api(WireApi::parse(value)?)?;
+            llm.auto_responses = !llm.azure && value.trim().is_empty();
+            Ok(llm)
+        }
+
+        /// Das wirksame Leitungsformat: nach einem Wechsel die Responses API.
+        fn wire(&self) -> WireApi {
+            if self.switched_to_responses.load(Ordering::Relaxed) {
+                WireApi::Responses
+            } else {
+                self.wire
+            }
+        }
+
         /// Die Request-URL: API-Wurzel plus `/chat/completions` bzw.
         /// `/responses`; bei Azure die Deployment-URL.
         fn endpoint(&self) -> String {
             if self.azure {
                 return self.base.clone();
             }
-            format!("{}{}", self.base, self.wire.path())
+            format!("{}{}", self.base, self.wire().path())
         }
 
         /// Anzeigename für Titel- und Statuszeile: `azure:<deployment>`,
@@ -487,7 +535,7 @@ mod openai {
             if self.azure {
                 return format!("azure:{}", self.model);
             }
-            let provider = match self.wire {
+            let provider = match self.wire() {
                 WireApi::Chat => "openai",
                 WireApi::Responses => "openai/responses",
             };
@@ -531,7 +579,7 @@ mod openai {
                     (tools.is_some() && self.no_reasoning.load(Ordering::Relaxed)).then_some("none")
                 }
             };
-            if self.wire == WireApi::Responses {
+            if self.wire() == WireApi::Responses {
                 return responses::body(
                     &self.model,
                     messages,
@@ -577,7 +625,7 @@ mod openai {
             let effort_source = self.reasoning_effort.as_ref().map(|(_, source)| *source);
             // Wer schon die Responses API spricht, braucht den Hinweis darauf
             // nicht; Azure kann sie hier nicht (siehe `WireApi::check_azure`).
-            let hint_responses = !self.azure && self.wire == WireApi::Chat;
+            let hint_responses = !self.azure && self.wire() == WireApi::Chat;
             let post = || {
                 self.request()
                     .send_json(self.body(messages, tools, stream))
@@ -589,6 +637,10 @@ mod openai {
             // LLM — jeder, der noch OHNE den Parameter gesendet hat, darf wiederholen.
             let had = self.no_reasoning.load(Ordering::Relaxed);
             match post() {
+                Err(e) if hint_responses && self.auto_responses && e.contains(RESPONSES_TIP) => {
+                    self.switch_to_responses();
+                    post()
+                }
                 Err(e)
                     if effort_source.is_none()
                         && tools.is_some()
@@ -599,6 +651,18 @@ mod openai {
                     post()
                 }
                 other => other,
+            }
+        }
+
+        /// Wechselt auf die Responses API und sagt es einmal auf stderr —
+        /// parallele Läufe, die denselben 400 sahen, wechseln still mit.
+        fn switch_to_responses(&self) {
+            if !self.switched_to_responses.swap(true, Ordering::Relaxed) {
+                eprintln!(
+                    "[INFO] Der Endpunkt verlangt für Tools mit Denktiefe die Responses API — \
+                     für diesen Lauf umgeschaltet. Dauerhaft: --wire-api responses \
+                     (oder OPENAI_WIRE_API=responses)."
+                );
             }
         }
 
@@ -761,6 +825,11 @@ mod openai {
         describe_error_with_effort_source(e, None, false)
     }
 
+    /// Hinweis beim 400 „… use /v1/responses …"; [`OpenAiLlm::send`] erkennt
+    /// daran auch, wann es selbst umschalten darf.
+    const RESPONSES_TIP: &str = "Tipp: Der Endpunkt verlangt dafür die Responses API — \
+         --wire-api responses (oder OPENAI_WIRE_API=responses).";
+
     /// `hint_responses`: beim 400 „… use /v1/responses …" auf `--wire-api
     /// responses` hinweisen (nur sinnvoll, solange Chat Completions läuft).
     fn describe_error_with_effort_source(
@@ -789,10 +858,8 @@ mod openai {
                 let mut message = format!("HTTP {code}{hint}{retry_after}: {body}");
                 // Vor der Herkunftszeile: der stille Modus (`-p`) zeigt nur die letzte.
                 if wants_responses_api {
-                    message.push_str(
-                        "\nTipp: Der Endpunkt verlangt dafür die Responses API — \
-                         --wire-api responses (oder OPENAI_WIRE_API=responses).",
-                    );
+                    message.push('\n');
+                    message.push_str(RESPONSES_TIP);
                 }
                 if let Some(source) = attribution {
                     message.push_str(&format!("\nExplizite Denktiefe aus {source} abgelehnt."));
@@ -807,7 +874,7 @@ mod openai {
         fn complete(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<Message, String> {
             let resp = self.send(messages, tools, false)?;
             let v: Value = resp.into_json().map_err(|e| e.to_string())?;
-            if self.wire == WireApi::Responses {
+            if self.wire() == WireApi::Responses {
                 return responses::message(&v);
             }
             let msg = &v["choices"][0]["message"];
@@ -824,7 +891,7 @@ mod openai {
         ) -> Result<ChunkStream, String> {
             let resp = self.send(messages, tools, true)?;
             let lines = BufReader::new(resp.into_reader()).lines();
-            if self.wire == WireApi::Responses {
+            if self.wire() == WireApi::Responses {
                 return Ok(responses::sse_chunks(lines));
             }
             Ok(sse_chunks(lines))
@@ -842,7 +909,7 @@ mod openai {
             &get("AZURE_OPENAI_DEPLOYMENT")?,
             &std::env::var("AZURE_OPENAI_API_VERSION").unwrap_or_else(|_| "2024-10-21".to_string()),
         );
-        llm.with_wire_api(WireApi::from_env()?)
+        llm.with_env_wire_api(&std::env::var("OPENAI_WIRE_API").unwrap_or_default())
             .map(OpenAiLlm::with_env_reasoning_effort)
     }
 
@@ -856,7 +923,8 @@ mod openai {
     /// (`--wire-api` setzt dieselbe Variable); leer oder `chat` = Chat
     /// Completions wie bisher, alles andere ist ein Fehler.
     pub fn openai_from_env() -> Result<OpenAiLlm, String> {
-        let wire = WireApi::from_env()?;
+        let wire = std::env::var("OPENAI_WIRE_API").unwrap_or_default();
+        WireApi::parse(&wire)?;
         let model = std::env::var("OPENAI_MODEL").unwrap_or_else(|_| "gpt-4o-mini".to_string());
         let llm = match std::env::var("OPENAI_BASE_URL") {
             Ok(base) if !base.trim().is_empty() => {
@@ -869,7 +937,7 @@ mod openai {
                 OpenAiLlm::openai(&key, &model)
             }
         };
-        llm.with_env_reasoning_effort().with_wire_api(wire)
+        llm.with_env_reasoning_effort().with_env_wire_api(&wire)
     }
 
     #[cfg(test)]
@@ -1022,7 +1090,7 @@ mod openai {
             );
         }
 
-        use crate::llm::test_server::serve_once;
+        use crate::llm::test_server::{serve, serve_once};
 
         fn ask() -> [Value; 1] {
             [json!({"role": "user", "content": "Hallo"})]
@@ -1225,6 +1293,107 @@ mod openai {
             let d =
                 parse_delta(r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#).unwrap();
             assert!(!d.truncated);
+        }
+
+        const TOOLS_400: &str = r#"{"error":{"message":"Function tools with reasoning_effort are not supported for m in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'."}}"#;
+
+        fn tools() -> [Value; 1] {
+            [serde_json::json!({"type": "function", "function": {"name": "t", "parameters": {}}})]
+        }
+
+        /// Ohne ausdrückliche Wahl schaltet der Tools-400 auf die Responses API
+        /// um: derselbe Aufruf noch einmal an `/responses`, mit der
+        /// ursprünglichen Denktiefe; der nächste geht gleich dorthin.
+        #[test]
+        fn tools_400_switches_to_responses_api() {
+            let completed =
+                r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"R"}]}]}"#;
+            let sse = format!(
+                "data: {}\n\n",
+                r#"{"type":"response.completed","response":{}}"#
+            );
+            let sse = format!(
+                "data: {}\n\n{sse}",
+                r#"{"type":"response.output_text.delta","delta":"S"}"#
+            );
+            let (root, server) = serve(vec![
+                (400, "application/json", TOOLS_400.to_string()),
+                (200, "application/json", completed.to_string()),
+                (200, "text/event-stream", sse),
+            ]);
+            let llm = OpenAiLlm::compatible(&root, "", "m")
+                .with_cli_reasoning_effort(Some("high"))
+                .with_env_wire_api("")
+                .unwrap();
+            let reply = llm.complete(&ask(), Some(&tools())).unwrap();
+            assert_eq!(reply.content.as_deref(), Some("R"));
+            assert!(
+                llm.label().starts_with("openai/responses:m"),
+                "{}",
+                llm.label()
+            );
+            assert_eq!(stream_text_with_tools(&llm), "S");
+            let requests = server.join().unwrap();
+            let paths: Vec<&str> = requests.iter().map(|(p, _)| p.as_str()).collect();
+            assert_eq!(
+                paths,
+                ["/v1/chat/completions", "/v1/responses", "/v1/responses"]
+            );
+            assert_eq!(requests[1].1["reasoning"]["effort"], "high");
+            assert_eq!(requests[2].1["stream"], true);
+        }
+
+        /// Auch ein gestreamter Aufruf wechselt beim ersten 400.
+        #[test]
+        fn tools_400_switches_streaming_call() {
+            let sse = format!(
+                "data: {}\n\ndata: {}\n\n",
+                r#"{"type":"response.output_text.delta","delta":"S"}"#,
+                r#"{"type":"response.completed","response":{}}"#
+            );
+            let (root, server) = serve(vec![
+                (400, "application/json", TOOLS_400.to_string()),
+                (200, "text/event-stream", sse),
+            ]);
+            let llm = OpenAiLlm::compatible(&root, "", "m")
+                .with_env_wire_api("")
+                .unwrap();
+            assert_eq!(stream_text_with_tools(&llm), "S");
+            let requests = server.join().unwrap();
+            assert_eq!(requests[0].0, "/v1/chat/completions");
+            assert_eq!(requests[1].0, "/v1/responses");
+        }
+
+        /// Ausdrücklich `chat` gewählt oder Azure: kein Wechsel, der 400
+        /// bleibt der Fehler mit dem Hinweis wie bisher.
+        #[test]
+        fn tools_400_without_switch_for_explicit_chat_and_azure() {
+            let (root, server) = serve(vec![(400, "application/json", TOOLS_400.to_string())]);
+            let llm = OpenAiLlm::compatible(&root, "", "m")
+                .with_cli_reasoning_effort(Some("high"))
+                .with_env_wire_api("chat")
+                .unwrap();
+            let err = llm.complete(&ask(), Some(&tools())).unwrap_err();
+            assert!(err.contains("--wire-api responses"), "{err}");
+            assert_eq!(server.join().unwrap().len(), 1);
+            assert!(llm.label().starts_with("openai:m"));
+
+            let (root, server) = serve(vec![(400, "application/json", TOOLS_400.to_string())]);
+            let llm = OpenAiLlm::azure(root.trim_end_matches("/v1"), "k", "d", "v")
+                .with_cli_reasoning_effort(Some("high"))
+                .with_env_wire_api("")
+                .unwrap();
+            assert!(llm.complete(&ask(), Some(&tools())).is_err());
+            let requests = server.join().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0].0.contains("/chat/completions"));
+        }
+
+        fn stream_text_with_tools(llm: &OpenAiLlm) -> String {
+            llm.stream(&ask(), Some(&tools()))
+                .unwrap()
+                .filter_map(|c| c.unwrap().delta.content)
+                .collect()
         }
     }
 }
