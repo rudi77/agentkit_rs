@@ -70,3 +70,4 @@ entscheidet sich für Unwinding.
 | Argument-Parsing, CLI-Renderer, Verdrahtung | `src/bin/agentkit/` (Einstieg `main.rs`) |
 | Installierbare Skills und Plugins (`agentkit skills\|plugins …`, Mitladen in beiden Binaries) | `src/packages.rs` |
 | Das erste Skill-Paket (Release-Asset `agentkit-skills.json`) | `skills/` |
+| The `coding` plugin (release asset `agentkit-plugins.json`; copies of the skills in `skills/`, switched on and off as a group) | `plugins/coding/` |

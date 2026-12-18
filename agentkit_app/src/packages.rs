@@ -1035,8 +1035,31 @@ fn install_cmd(
             kind.label(),
             target.display()
         ));
+        if kind == Kind::Plugins {
+            out.extend(flat_duplicates_note(root, name, &items[name]));
+        }
     }
     Ok(out.join("\n"))
+}
+
+/// A plugin's skills that are also installed flat under `<root>/skills` load in
+/// every run, so disabling the plugin would not switch them off. Only a hint:
+/// removing what the user installed is their call.
+fn flat_duplicates_note(root: &Path, plugin: &str, files: &Files) -> Option<String> {
+    let flat = entries(&root.join(Kind::Skills.dir()));
+    let dups: Vec<&str> = files
+        .keys()
+        .filter_map(|rel| rel.strip_prefix("skills/")?.strip_suffix("/SKILL.md"))
+        .filter(|skill| flat.iter().any(|f| f == skill))
+        .collect();
+    (!dups.is_empty()).then(|| {
+        format!(
+            "Note: {} also installed flat (<config_dir>/skills). The flat copies load in \
+             every run, even when plugin `{plugin}` is disabled. Remove a flat copy \
+             with: agentkit skills remove NAME",
+            dups.join(", ")
+        )
+    })
 }
 
 #[cfg(test)]
@@ -1459,6 +1482,109 @@ mod tests {
         )
         .unwrap_err();
         assert!(e.contains("enthält skills"), "{e}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    fn repo_path(rel: &str) -> PathBuf {
+        Path::new(env!("CARGO_MANIFEST_DIR"))
+            .parent()
+            .unwrap()
+            .join(rel)
+    }
+
+    /// The release packs the coding plugin next to `dokumente` into one
+    /// `agentkit-plugins.json`; `plugins install NAME` picks either from it.
+    #[test]
+    fn coding_plugin_packs_into_one_asset_with_dokumente() {
+        let args: Vec<String> = [
+            "pack",
+            "agent_framework_rs/examples/dokumente/plugin",
+            "agentkit_app/plugins/coding",
+        ]
+        .iter()
+        .map(|d| match *d {
+            "pack" => d.to_string(),
+            rel => repo_path(rel).to_string_lossy().into_owned(),
+        })
+        .collect();
+        let text = dispatch(Kind::Plugins, &args, None, None).unwrap();
+        let items = parse_pack(&text, Kind::Plugins).unwrap();
+        assert_eq!(
+            items.keys().map(String::as_str).collect::<Vec<_>>(),
+            ["coding", "dokumente"]
+        );
+        let coding = &items["coding"];
+        assert!(coding.contains_key("commands/coding.md"));
+        for skill in [
+            "commit-nachricht",
+            "diff-review",
+            "fehlersuche",
+            "tests-schreiben",
+        ] {
+            assert!(
+                coding.contains_key(&format!("skills/{skill}/SKILL.md")),
+                "{skill}"
+            );
+        }
+    }
+
+    /// Until the flat pack is retired, the plugin ships copies of its skills.
+    /// A copy that drifted would give users a different skill depending on the
+    /// way they installed it.
+    #[test]
+    fn coding_plugin_skills_equal_the_flat_pack() {
+        let flat = read_local(Kind::Skills, &repo_path("agentkit_app/skills")).unwrap();
+        let plugin = read_local(Kind::Plugins, &repo_path("agentkit_app/plugins/coding")).unwrap();
+        for (name, files) in &flat {
+            for (rel, text) in files {
+                let copy = &plugin["coding"][&format!("skills/{name}/{rel}")];
+                assert_eq!(
+                    copy.replace("\r\n", "\n"),
+                    text.replace("\r\n", "\n"),
+                    "{name}/{rel}"
+                );
+            }
+        }
+    }
+
+    /// Installing the plugin on top of flat-installed skills names the
+    /// duplicates; without duplicates the output stays as it was.
+    #[test]
+    fn plugin_install_notes_flat_duplicates() {
+        let root = tmp("flat-duplicates");
+        let plugin_dir = repo_path("agentkit_app/plugins/coding")
+            .to_string_lossy()
+            .into_owned();
+        let install_plugin = || {
+            dispatch(
+                Kind::Plugins,
+                &["install".to_string(), plugin_dir.clone()],
+                Some(&root),
+                None,
+            )
+            .unwrap()
+        };
+        assert!(!install_plugin().contains("Note:"));
+
+        let flat = repo_path("agentkit_app/skills")
+            .to_string_lossy()
+            .into_owned();
+        dispatch(
+            Kind::Skills,
+            &["install".to_string(), flat],
+            Some(&root),
+            None,
+        )
+        .unwrap();
+        let out = install_plugin();
+        assert!(
+            out.contains("Note: commit-nachricht, diff-review, fehlersuche, tests-schreiben"),
+            "{out}"
+        );
+        assert!(
+            root.join("skills/fehlersuche/SKILL.md").is_file(),
+            "flat copies are kept"
+        );
         std::fs::remove_dir_all(&root).ok();
     }
 }

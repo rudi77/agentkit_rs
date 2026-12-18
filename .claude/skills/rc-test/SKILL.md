@@ -84,7 +84,7 @@ Dazu von Hand:
 
 - **cli-Variante:** `--version`, und `--tui` muss mit „kein TUI“ abweisen.
 - **`pack`:** `agentkit skills pack agentkit_app/skills` und `plugins pack
-  agent_framework_rs/examples/dokumente/plugin` mit den Release-Assets
+  agent_framework_rs/examples/dokumente/plugin agentkit_app/plugins/coding` mit den Release-Assets
   vergleichen. Unter Windows weichen Dateien mit CRLF im Checkout ab; das ist
   der Checkout, kein Fehler von `pack`.
 - **MCP-Server:** `printf '/mcp\n/exit\n' | agentkit --repl --no-graph` muss

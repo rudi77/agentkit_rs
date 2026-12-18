@@ -46,12 +46,12 @@ name: release
 # Beispiele (accounts_payable, pr_review inkl. ADO-Reviewer-Skript, coding_swarm,
 # logwatch, win_triage, …) zum Entpacken neben einer installierten Binary.
 #
-# Dazu kommen `agentkit-skills.json` (Coding-Skills aus agentkit_app/skills) und
-# `agentkit-plugins.json` (Plugin `dokumente` aus
-# agent_framework_rs/examples/dokumente/plugin) — die Pakete, aus denen
-# `agentkit skills install NAME` bzw. `agentkit plugins install NAME` über
-# `releases/latest/download/…` installieren. Gebaut mit `agentkit … pack`,
-# geprüft auf jeder Variante.
+# Also attached: `agentkit-skills.json` (coding skills from agentkit_app/skills)
+# and `agentkit-plugins.json` (plugins `dokumente` from
+# agent_framework_rs/examples/dokumente/plugin and `coding` from
+# agentkit_app/plugins/coding), the packages that `agentkit skills install NAME`
+# and `agentkit plugins install NAME` fetch from `releases/latest/download/…`.
+# Built with `agentkit … pack`, checked on every variant.
 on:
   push:
     tags:
@@ -291,7 +291,7 @@ jobs:
           export AGENTKIT_HOME="$PWD/pakete-smoke"
           mkdir -p pakete
           "$bin" skills pack agentkit_app/skills > pakete/agentkit-skills.json
-          "$bin" plugins pack agent_framework_rs/examples/dokumente/plugin > pakete/agentkit-plugins.json
+          "$bin" plugins pack agent_framework_rs/examples/dokumente/plugin agentkit_app/plugins/coding > pakete/agentkit-plugins.json
           "$bin" skills install pakete/agentkit-skills.json
           "$bin" plugins install pakete/agentkit-plugins.json
           # Erst einsammeln, dann prüfen: `bin | grep -q` könnte unter pipefail
@@ -301,7 +301,9 @@ jobs:
           befehle="$("$bin" run </dev/null)"
           echo "$skills" | grep -q "^fehlersuche" || { echo "FEHLER: Skill fehlt"; exit 1; }
           echo "$plugins" | grep -q "^dokumente .*\[an\]" || { echo "FEHLER: Plugin fehlt"; exit 1; }
+          echo "$plugins" | grep -q "^coding .*\[an\]" || { echo "ERROR: plugin coding missing"; exit 1; }
           echo "$befehle" | grep -qx "dokumente" || { echo "FEHLER: Befehl dokumente fehlt"; exit 1; }
+          echo "$befehle" | grep -qx "coding" || { echo "ERROR: command coding missing"; exit 1; }
           echo "ok: Skills und Plugins installierbar"
 
       - name: Artefakt hochladen

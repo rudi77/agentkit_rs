@@ -139,3 +139,61 @@ fn ein_plugin_befehl_mit_freigabe_einstellung_laeuft_nicht() {
     assert!(stderr(&out).contains("nicht erlaubt"), "{}", stderr(&out));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// The coding plugin as the release ships it: packed together with
+/// `dokumente`, installed from the pack, its command runs the coding agent,
+/// and disabling the plugin takes command and skills away together.
+#[test]
+fn coding_plugin_packs_installs_runs_and_switches_off() {
+    let dir = tmp("coding-plugin");
+    let home = dir.join("home");
+    let pack = agentkit(
+        &home,
+        &[
+            "plugins",
+            "pack",
+            &repo("agent_framework_rs/examples/dokumente/plugin"),
+            &repo("agentkit_app/plugins/coding"),
+        ],
+    );
+    assert!(pack.status.success(), "{}", stderr(&pack));
+    let datei = dir.join("agentkit-plugins.json");
+    std::fs::write(&datei, &pack.stdout).unwrap();
+
+    let install = agentkit(&home, &["plugins", "install", datei.to_str().unwrap()]);
+    assert!(install.status.success(), "{}", stderr(&install));
+    let liste = stdout(&agentkit(&home, &["plugins", "list"]));
+    assert!(liste.contains("coding 1.0.0 [an]"), "{liste}");
+    assert!(liste.contains("Befehle: coding"), "{liste}");
+    assert!(liste.contains("diff-review"), "{liste}");
+    for name in [
+        "commit-nachricht",
+        "diff-review",
+        "fehlersuche",
+        "tests-schreiben",
+    ] {
+        assert!(home
+            .join("plugins/coding/skills")
+            .join(name)
+            .join("SKILL.md")
+            .is_file());
+    }
+    assert!(!home.join("skills").exists(), "no flat skills installed");
+
+    let run = agentkit(&home, &["run", "coding", "-p", "--demo", "x"]);
+    assert!(run.status.success(), "{}", stderr(&run));
+
+    assert!(agentkit(&home, &["plugins", "disable", "coding"])
+        .status
+        .success());
+    assert!(!stdout(&agentkit(&home, &["run"]))
+        .lines()
+        .any(|l| l == "coding"));
+    let aus = agentkit(&home, &["run", "coding", "-p", "--demo", "x"]);
+    assert!(
+        stderr(&aus).contains("unbekannter Befehl"),
+        "{}",
+        stderr(&aus)
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
