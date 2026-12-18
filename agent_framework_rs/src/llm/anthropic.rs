@@ -843,7 +843,7 @@ mod tests {
     /// Ein unlesbarer `data:`-Payload bricht den Stream ab, statt still
     /// übersprungen zu werden — auch vor einem sauberen `message_stop`.
     #[test]
-    fn stream_unlesbares_ereignis_ist_fehler() {
+    fn unreadable_stream_event_is_error() {
         let sse = [
             r#"{"type":"message_start","message":{"usage":{"input_tokens":7,"output_tokens":1}}}"#,
             "{kaputt",

@@ -1356,6 +1356,7 @@ mod openai {
         fn read_error_ends_stream() {
             let lines: Vec<std::io::Result<String>> = vec![
                 Err(std::io::Error::other("weg")),
+                Ok(r#"data: {"choices":[{"delta":{"content":"spaet"}}]}"#.to_string()),
                 Ok("data: [DONE]".to_string()),
             ];
             let mut stream = sse_chunks(lines.into_iter());

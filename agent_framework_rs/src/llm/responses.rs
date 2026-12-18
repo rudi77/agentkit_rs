@@ -254,9 +254,10 @@ struct Event {
     /// das ganze Ereignis unlesbar machen.
     #[serde(default)]
     delta: Value,
-    /// `Value` aus demselben Grund; gelesen nur bei `output_item.added`.
-    #[serde(default)]
-    item: Value,
+    /// Nur Kopf des Items (Typ, ID, Name); gelesen bei `output_item.added`.
+    /// Kein Objekt (in einem übergangenen Ereignis) = `None`, kein Abbruch.
+    #[serde(default, deserialize_with = "item_head")]
+    item: Option<ItemHead>,
     response: Option<ResponseInfo>,
     /// Beim `error`-Ereignis: flach (`code`, `message`) oder als `error`-Objekt.
     #[serde(default)]
@@ -265,6 +266,58 @@ struct Event {
     message: Value,
     #[serde(default)]
     error: Value,
+}
+
+/// Der Kopf eines Output-Items. Bewusst ohne `content`/`arguments`: bei
+/// `output_item.done` stünde dort die ganze Antwort. `Value`, damit ein
+/// anderer Feldtyp das Ereignis nicht unlesbar macht.
+#[derive(Deserialize)]
+struct ItemHead {
+    #[serde(rename = "type", default)]
+    kind: Value,
+    #[serde(default)]
+    call_id: Value,
+    #[serde(default)]
+    name: Value,
+}
+
+/// `item` als [`ItemHead`], wenn es ein Objekt ist; alles andere wird
+/// übersprungen (ohne es aufzubauen) und ergibt `None`.
+fn item_head<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<ItemHead>, D::Error> {
+    use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor};
+    struct HeadVisitor;
+    impl<'de> Visitor<'de> for HeadVisitor {
+        type Value = Option<ItemHead>;
+        fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
+            f.write_str("ein Item")
+        }
+        fn visit_map<A: MapAccess<'de>>(self, map: A) -> Result<Self::Value, A::Error> {
+            ItemHead::deserialize(de::value::MapAccessDeserializer::new(map)).map(Some)
+        }
+        fn visit_seq<A: SeqAccess<'de>>(self, mut seq: A) -> Result<Self::Value, A::Error> {
+            while seq.next_element::<IgnoredAny>()?.is_some() {}
+            Ok(None)
+        }
+        fn visit_bool<E>(self, _: bool) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_i64<E>(self, _: i64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_u64<E>(self, _: u64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_f64<E>(self, _: f64) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_str<E>(self, _: &str) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+        fn visit_unit<E>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+    }
+    d.deserialize_any(HeadVisitor)
 }
 
 #[derive(Deserialize)]
@@ -286,19 +339,40 @@ struct ResponseInfo {
 /// Tool-Fragmente ist der `output_index` des Items (Reasoning-Items belegen
 /// Indizes dazwischen, das stört die Sortierung nicht).
 fn handle(ev: Event) -> SseStep {
-    let index = ev.output_index.as_u64().unwrap_or(0) as usize;
     let end = |chunk: Option<Chunk>, error: Option<String>| SseStep::End { chunk, error };
+    let is_tool_event = matches!(
+        ev.kind.as_str(),
+        "response.output_item.added" | "response.function_call_arguments.delta"
+    );
+    // Ein falscher Index hängte Argumente an den falschen Tool-Aufruf; fehlt
+    // er, ist es wie bisher Platz 0.
+    let index = match &ev.output_index {
+        Value::Null => 0,
+        v => match v.as_u64() {
+            Some(i) => i as usize,
+            None if is_tool_event => return end(
+                None,
+                Some(format!(
+                    "Stream-Ereignis ({}) hat einen ungültigen output_index — Stream abgebrochen",
+                    ev.kind
+                )),
+            ),
+            None => 0,
+        },
+    };
     match ev.kind.as_str() {
         "response.output_text.delta" | "response.refusal.delta" => match ev.delta.as_str() {
             Some(text) => SseStep::Chunk(Chunk::text(text)),
             None => SseStep::Skip,
         },
         "response.output_item.added" => {
-            let item = &ev.item;
-            if item["type"] != "function_call" {
+            let Some(item) = &ev.item else {
+                return SseStep::Skip;
+            };
+            if item.kind != "function_call" {
                 return SseStep::Skip;
             }
-            let (id, name) = (item["call_id"].as_str(), item["name"].as_str());
+            let (id, name) = (item.call_id.as_str(), item.name.as_str());
             SseStep::Chunk(Chunk::tool_delta(index, id, name, None))
         }
         "response.function_call_arguments.delta" => match ev.delta.as_str() {
@@ -774,5 +848,26 @@ mod tests {
         ]);
         assert_eq!(out.len(), 1);
         assert!(out[0].is_ok());
+    }
+
+    /// Ein Tool-Ereignis mit nicht-numerischem `output_index` ist ein Fehler,
+    /// statt die Argumente an Platz 0 zu hängen.
+    #[test]
+    fn tool_event_with_bad_output_index_is_error() {
+        let out = chunks_from(&[
+            json!({"type": "response.output_item.added", "output_index": 0,
+                   "item": {"type": "function_call", "call_id": "c0", "name": "a"}}),
+            json!({"type": "response.function_call_arguments.delta",
+                   "output_index": "1", "delta": "{}"}),
+            json!({"type": "response.completed", "response": {}}),
+        ]);
+        assert_eq!(out.len(), 2);
+        let err = out[1].as_ref().unwrap_err();
+        assert!(
+            err.contains(
+                "(response.function_call_arguments.delta) hat einen ungültigen output_index"
+            ),
+            "{err}"
+        );
     }
 }
