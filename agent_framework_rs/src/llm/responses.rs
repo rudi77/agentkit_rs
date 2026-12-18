@@ -350,13 +350,13 @@ fn handle(ev: Event) -> SseStep {
         Value::Null => 0,
         v => match v.as_u64() {
             Some(i) => i as usize,
-            None if is_tool_event => return end(
-                None,
-                Some(format!(
+            None if is_tool_event => {
+                let error = format!(
                     "Stream-Ereignis ({}) hat einen ungültigen output_index — Stream abgebrochen",
                     ev.kind
-                )),
-            ),
+                );
+                return end(None, Some(error));
+            }
             None => 0,
         },
     };
