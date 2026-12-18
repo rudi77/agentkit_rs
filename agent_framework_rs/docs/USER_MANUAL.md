@@ -163,7 +163,7 @@ Manche Reasoning-Modelle nehmen Werkzeuge zusammen mit einer Denktiefe nur über
 /v1/responses …"). Ist das Leitungsformat nicht ausdrücklich gewählt (weder
 `--wire-api` noch `OPENAI_WIRE_API`), schaltet agentkit dann für den Rest des Laufs selbst
 auf die Responses API um, meldet das einmal mit einer `[INFO]`-Zeile auf stderr (im
-Vollbild-TUI nur über die Statuszeile) und wiederholt die Anfrage dort mit derselben
+Vollbild-TUI still) und wiederholt die Anfrage dort mit derselben
 Denktiefe. Ohne ausdrücklich gesetzte Denktiefe versucht agentkit zuerst wie bisher
 `reasoning_effort: "none"` und wechselt nur, wenn auch das am selben 400 scheitert. Sub-Agenten, die dasselbe Modell
 nutzen, wechseln mit; ein Sub-Agent mit eigenem Modell entscheidet beim eigenen 400 selbst.

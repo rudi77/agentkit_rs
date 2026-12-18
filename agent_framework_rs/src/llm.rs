@@ -690,7 +690,7 @@ mod openai {
         /// parallele Läufe, die denselben 400 sahen, wechseln still mit.
         fn switch_to_responses(&self) {
             // Im Vollbild-TUI zerschösse eine stderr-Zeile die Anzeige; dort
-            // zeigt die Statuszeile den Wechsel (`openai/responses:`).
+            // bleibt der Wechsel still (die Statuszeile ist ein fester Text).
             #[cfg(feature = "tui")]
             let quiet = crate::tui::TERMINAL_ACTIVE.load(Ordering::Relaxed);
             #[cfg(not(feature = "tui"))]
