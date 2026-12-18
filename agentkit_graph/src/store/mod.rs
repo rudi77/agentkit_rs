@@ -13,10 +13,9 @@
 //! unveränderlichen Snapshot. Ein Schreiber blockiert damit **keinen** laufenden
 //! Read, und ein langer Read blockiert keinen Schreiber.
 //!
-//! Der Commit ist synchron: erst das OKF-Bundle auf der Platte (dauerhaft),
-//! dann der Tausch (sichtbar). Scheitert der Bundle-Commit, bleibt der alte
-//! Snapshot stehen und keine ID ist verbraucht — es gibt keinen Zustand, der
-//! im Speicher gilt, aber nicht auf der Platte steht.
+//! Publish the in-memory snapshot only after the bundle commit succeeds.
+//! A partial write leaves the previous snapshot visible. The next writer
+//! reloads the surviving documents before allocating any more IDs.
 //!
 //! Mehrere Prozesse dürfen dasselbe Bundle offen haben. Geschrieben wird
 //! unter einer Sperre je Commit, und davor gleicht der Schreiber seinen Stand
@@ -121,6 +120,17 @@ fn observed_ids(index: &GraphIndex) -> IdCounters {
         ids.observe(&op);
     }
     ids
+}
+
+/// Invalidate every writer's cached snapshot before changing any documents.
+/// A failed commit can leave new IDs on disk even if the final stamp fails.
+fn invalidate_stamp(root: &Path) -> Result<(), GraphError> {
+    let path = root.join(lock::STAMP_FILE);
+    match std::fs::remove_file(&path) {
+        Ok(()) => Ok(()),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(GraphError::Io(format!("{}: {e}", path.display()))),
+    }
 }
 
 impl GraphStore {
@@ -386,8 +396,7 @@ impl GraphStore {
         let current = self.snapshot();
         let revision = current.revision() + 1;
 
-        // Auf einer Kopie der Zähler arbeiten: schlägt der Bundle-Commit fehl,
-        // sind keine IDs verbraucht.
+        // Publish counters together with the new snapshot.
         let mut next_ids = writer.ids.clone();
         let (ops, receipt) = apply(&current, command, access, revision, &mut next_ids)?;
         if ops.is_empty() {
@@ -399,15 +408,8 @@ impl GraphStore {
 
         let next = current.with_ops(&ops, revision);
         if let Some(root) = &self.path {
-            if let Err(e) = okf::bundle::commit(root, &current, &next, &ops) {
-                // Ein halber Commit kann Dokumente hinterlassen haben. Der
-                // neue Stempel wird bewusst NICHT übernommen: so lädt beim
-                // nächsten Schreiben jeder Store neu, dieser eingeschlossen.
-                let _ = lock::write_stamp(root, current.revision());
-                return Err(e);
-            }
-            // Der Stempel zuletzt — erst er macht den Commit für andere
-            // Stores sichtbar (siehe `open`).
+            invalidate_stamp(root)?;
+            okf::bundle::commit(root, &current, &next, &ops)?;
             writer.stamp = lock::write_stamp(root, revision)?;
         }
         writer.ids = next_ids;
@@ -427,7 +429,9 @@ impl GraphStore {
         // Ohne `index.md` gibt es das Bundle noch nicht (`open_lazy`) — dann
         // entsteht es hier, mit denselben Prüfungen wie in `open`.
         let created = !root.join(BUNDLE_INDEX).exists();
-        if stamp != writer.stamp || created {
+        // Two empty stamps do not imply matching snapshots. A reader may
+        // have opened the bundle halfway through an interrupted commit.
+        if stamp.is_empty() || stamp != writer.stamp || created {
             let index = Self::load_or_create(root)?;
             if let (true, Some(key)) = (created, &self.owner_key) {
                 crate::trust::sign(root, key)?;
@@ -462,6 +466,7 @@ impl GraphStore {
         let mut next = replay(edit(&current, revision)?);
         next.set_revision(revision);
         if let Some(root) = &self.path {
+            invalidate_stamp(root)?;
             okf::bundle::rebuild(root, &next)?;
             writer.stamp = lock::write_stamp(root, revision)?;
         }
