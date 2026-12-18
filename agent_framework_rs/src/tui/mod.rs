@@ -2470,8 +2470,8 @@ impl App {
     }
 
     /// `/permissions` is read-only here: the approval mode and the persistent
-    /// allow list of `config.json`. The list is read once at startup, so
-    /// editing it takes effect on the next start.
+    /// allow list (`AGENTKIT_ALLOW`, filled from `config.json`). Project
+    /// guardrails and approvals given during the session are not listed.
     fn show_permissions(&mut self) {
         let t = self.theme;
         self.push(note_line(self.mode().describe(), t.accent));
@@ -2484,7 +2484,10 @@ impl App {
         } else {
             let progs: Vec<String> = allow.into_iter().collect();
             self.push(note_line(
-                &format!("Allowed without asking (config.json): {}", progs.join(", ")),
+                &format!(
+                    "Persistent allow list (AGENTKIT_ALLOW): {}",
+                    progs.join(", ")
+                ),
                 t.cyan,
             ));
         }
@@ -2942,6 +2945,11 @@ fn rewind_agent(
     }
     let saved_to = match fork_to {
         Some(path) => {
+            if std::path::Path::new(path).exists() {
+                return Err(format!(
+                    "{path} already exists — not overwriting an earlier branch, nothing changed."
+                ));
+            }
             agent
                 .memory
                 .save(path)
@@ -4841,6 +4849,21 @@ done"#;
         let other = dir.join("nie.json");
         assert!(app.handle_slash(&format!("/fork 9 {}", other.display())));
         assert!(!other.exists());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn tui_fork_ueberschreibt_keine_vorhandene_datei() {
+        let mut app = app_mit_zuegen(3);
+        let dir = tmp_dir("fork-exists");
+        let file = dir.join("ast.json");
+        std::fs::write(&file, "earlier branch").unwrap();
+
+        assert!(app.handle_slash(&format!("/fork 2 {}", file.display())));
+
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "earlier branch");
+        assert_eq!(app.agent.as_ref().unwrap().memory.messages.len(), 7);
+        assert!(all_text(&app).contains("already exists"));
         std::fs::remove_dir_all(&dir).ok();
     }
 

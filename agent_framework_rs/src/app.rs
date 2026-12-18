@@ -416,10 +416,15 @@ pub fn init_project_instructions(workspace: &str) -> Result<InitOutcome, String>
         .create_new(true)
         .open(&path)
     {
-        Ok(mut file) => file
-            .write_all(PROJECT_INSTRUCTIONS_TEMPLATE.as_bytes())
-            .map(|()| InitOutcome::Created(path))
-            .map_err(|e| e.to_string()),
+        Ok(mut file) => match file.write_all(PROJECT_INSTRUCTIONS_TEMPLATE.as_bytes()) {
+            Ok(()) => Ok(InitOutcome::Created(path)),
+            Err(e) => {
+                // No half-written file: a later /init would call it "exists".
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+                Err(e.to_string())
+            }
+        },
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(InitOutcome::Exists(path)),
         Err(e) => Err(e.to_string()),
     }
