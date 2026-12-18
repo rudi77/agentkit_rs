@@ -10,7 +10,7 @@
 use crate::events::{SwarmEvent, SwarmEventBus};
 use crate::message::{AgentId, DeliveryResult, MessageKind, SwarmMessage};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -97,77 +97,58 @@ pub struct SwarmResult {
     pub required_approvals: usize,
 }
 
-/// Globales Nachrichtenbudget (`max_messages`) — geteilt über alle Agenten,
-/// damit kein zentraler Router im Nachrichtenpfad nötig ist.
+/// Shared delivery budget. A refund and a late rejection must agree on
+/// whether a slot is available, so the count and flag share one lock.
 pub(crate) struct MessageBudget {
-    count: AtomicUsize,
     max: usize,
-    exhausted: AtomicBool,
+    state: Mutex<BudgetState>,
+}
+
+#[derive(Default)]
+struct BudgetState {
+    used: usize,
+    exhausted: bool,
 }
 
 impl MessageBudget {
     pub fn new(max: usize) -> Self {
         MessageBudget {
-            count: AtomicUsize::new(0),
             max,
-            exhausted: AtomicBool::new(false),
+            state: Mutex::new(BudgetState::default()),
         }
     }
 
-    /// Eine Zustellung verbrauchen; `false` = Limit erschöpft. CAS-Schleife
-    /// statt `fetch_add`, damit ein abgewiesener Versuch keinen Zählerstand
-    /// hinterlässt — der Zähler zählt akzeptierte Zustellungen, nicht Versuche.
+    /// Reserve a slot before delivery. A rejected attempt costs nothing.
     pub fn try_consume(&self) -> bool {
-        let mut current = self.count.load(Ordering::SeqCst);
-        loop {
-            if current >= self.max {
-                return false;
-            }
-            match self.count.compare_exchange(
-                current,
-                current + 1,
-                Ordering::SeqCst,
-                Ordering::SeqCst,
-            ) {
-                Ok(_) => return true,
-                Err(actual) => current = actual,
-            }
+        let mut state = self.state.lock().unwrap();
+        if state.used >= self.max {
+            return false;
         }
+        state.used += 1;
+        true
     }
 
-    /// Verbrauch einer FEHLgeschlagenen Zustellung zurückgeben: das Budget
-    /// zählt erfolgreiche Zustellungen — ein retrybarer `postfach_voll`-Send
-    /// darf `max_messages` nicht aufzehren. Nur nach erfolgreichem
-    /// [`try_consume`] aufrufen.
-    ///
-    /// Löscht auch die Erschöpft-Flagge: mit der Erstattung ist wieder ein
-    /// Platz frei. Sonst reichte ein Sender, der zwischen `try_consume` und
-    /// `refund` eines anderen am Limit abprallte, um den Schwarm mit
-    /// `MessageLimitReached` zu beenden, obwohl noch Budget da ist.
+    /// Return a reservation when delivery fails, e.g. on a full mailbox.
     pub fn refund(&self) {
-        self.count.fetch_sub(1, Ordering::SeqCst);
-        self.exhausted.store(false, Ordering::SeqCst);
+        let mut state = self.state.lock().unwrap();
+        state.used -= 1;
+        state.exhausted = false;
     }
 
-    /// Vermerkt, dass eine Zustellung am Limit gescheitert ist.
     pub fn mark_exhausted(&self) {
-        self.exhausted.store(true, Ordering::SeqCst);
+        // Another sender may have refunded a slot since try_consume failed.
+        let mut state = self.state.lock().unwrap();
+        state.exhausted = state.used >= self.max;
     }
 
-    /// Ist mindestens eine Zustellung am Limit gescheitert?
-    ///
-    /// Das Limit ist eine BREMSE, kein Not-Aus: der Monitor beendet den Schwarm
-    /// daraufhin nicht sofort, sondern erst, wenn die bereits zugestellte Arbeit
-    /// abgearbeitet ist (siehe [`crate::SwarmHandle::join`]). `swarm_propose` und
-    /// `swarm_vote` sind budgetfrei — der Schwarm kann also auch am erschöpften
-    /// Limit noch per Konsens abschließen, statt seine Arbeit wegzuwerfen.
+    /// A rejected send stops the swarm only after pending work drains.
+    /// Proposals and votes are free and can still complete the swarm.
     pub fn exhausted(&self) -> bool {
-        self.exhausted.load(Ordering::SeqCst)
+        self.state.lock().unwrap().exhausted
     }
 
-    /// Erfolgreich verbrauchte Zustellungen.
     pub fn used(&self) -> usize {
-        self.count.load(Ordering::SeqCst)
+        self.state.lock().unwrap().used
     }
 }
 
@@ -461,5 +442,20 @@ mod tests {
         budget.refund();
         assert!(!budget.exhausted(), "es ist wieder Budget frei");
         assert!(budget.try_consume());
+    }
+
+    #[test]
+    fn late_limit_report_cannot_undo_a_refund() {
+        let budget = MessageBudget::new(1);
+        assert!(budget.try_consume());
+        assert!(!budget.try_consume());
+
+        // The first delivery fails before the second sender reports the limit.
+        budget.refund();
+        budget.mark_exhausted();
+        assert!(!budget.exhausted());
+        assert_eq!(budget.used(), 0);
+        assert!(budget.try_consume());
+        assert!(!budget.exhausted());
     }
 }
