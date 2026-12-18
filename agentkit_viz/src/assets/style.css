@@ -35,7 +35,11 @@ h2 { font-size: 12px; margin: 0 0 .5rem; color: var(--dim); text-transform: uppe
 h3 { font-size: 13px; margin: 1rem 0 .35rem; }
 .dim { color: var(--dim); }
 .status { margin-left: auto; display: flex; align-items: center; gap: 1rem; }
-.live { color: var(--dim); cursor: pointer; }
+/* Long trace names must share the space left by the navigation. */
+header .status, #laeufe { min-width: 0; }
+#laeufe select { max-width: 100%; }
+#lauf { white-space: nowrap; overflow: hidden; text-overflow: ellipsis; }
+.live { flex: none; color: var(--dim); cursor: pointer; }
 
 nav { display: flex; gap: .25rem; }
 nav button {
@@ -51,6 +55,16 @@ aside {
   position: sticky; top: 41px; max-height: calc(100vh - 41px); overflow: auto;
 }
 section { flex: 1; padding: 1rem 1.25rem; min-width: 0; }
+
+@media (max-width: 60rem) {
+  header { flex-wrap: wrap; gap: .5rem 1rem; position: static; }
+  nav { flex-wrap: wrap; }
+  aside { top: 0; }
+}
+@media (max-width: 46rem) {
+  main { display: block; }
+  aside { width: auto; position: static; max-height: 12rem; }
+}
 
 #agenten { list-style: none; margin: 0; padding: 0; }
 #agenten li {
@@ -149,8 +163,8 @@ button.link:hover { text-decoration: underline; }
 .panel { background: var(--bg2); border: 1px solid var(--bg3); border-radius: 6px; padding: .7rem .9rem; margin-bottom: .8rem; min-width: 0; }
 .panel > h3 { margin: 0 0 .2rem; }
 .erklaerung { color: var(--dim); font-size: 12px; margin: 0 0 .6rem; max-width: 70rem; }
-.zweispaltig { display: grid; grid-template-columns: repeat(auto-fit, minmax(26rem, 1fr)); gap: .8rem; margin-bottom: .8rem; }
-.zweispaltig > .panel { margin-bottom: 0; }
+.zweispaltig { display: grid; grid-template-columns: repeat(auto-fit, minmax(min(26rem, 100%), 1fr)); gap: .8rem; margin-bottom: .8rem; }
+.zweispaltig > .panel { margin-bottom: 0; overflow-wrap: anywhere; }
 
 .kennzahlen { display: grid; grid-template-columns: repeat(auto-fit, minmax(10.5rem, 1fr)); gap: .6rem; margin: .4rem 0 .8rem; }
 .kachel { background: var(--bg2); border: 1px solid var(--bg3); border-radius: 6px; padding: .5rem .7rem; }
