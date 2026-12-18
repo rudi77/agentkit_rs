@@ -323,7 +323,15 @@ fn diamant_sieht_alle_vorgaenger_und_die_integration_mergt_nichts_widerspruechli
     add(&store, "W-4", &["W-2", "W-3"]);
 
     let executor = PerItem::new(vec![
-        ("W-1", vec![write("a.txt", "von A\n")]),
+        (
+            "W-1",
+            vec![Box::new(|ws| {
+                // Keep the final checkout independent of the user's core.autocrlf setting.
+                std::fs::write(ws.join(".gitattributes"), "a.txt text eol=lf\n").unwrap();
+                std::fs::write(ws.join("a.txt"), "von A\n").unwrap();
+                Ok(())
+            })],
+        ),
         ("W-2", vec![expect_then_write(&["a.txt"], "b.txt")]),
         ("W-3", vec![expect_then_write(&["a.txt"], "c.txt")]),
         (
