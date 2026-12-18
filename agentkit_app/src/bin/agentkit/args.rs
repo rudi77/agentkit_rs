@@ -420,8 +420,8 @@ impl Args {
                 OptId::Format => {
                     // `stream_json` gilt als Schreibweise von `stream-json`,
                     // die Meldung nennt nur die eine.
-                    let norm = v.trim().to_lowercase().replace('_', "-");
-                    pruefe_wert(opt, &v, &norm, "unbekanntes Format")?;
+                    let normalized = v.trim().to_lowercase().replace('_', "-");
+                    check_value(opt, &v, &normalized, "unbekanntes Format")?;
                     a.set_format(&v)
                 }
                 OptId::DryRun => a.dry_run = true,
@@ -443,9 +443,9 @@ impl Args {
                     a.reasoning_effort = Some(v.trim().to_owned());
                 }
                 OptId::WireApi => {
-                    let norm = v.trim().to_lowercase();
-                    pruefe_wert(opt, &v, &norm, "unbekannter Wert")?;
-                    a.wire_api = Some(norm);
+                    let normalized = v.trim().to_lowercase();
+                    check_value(opt, &v, &normalized, "unbekannter Wert")?;
+                    a.wire_api = Some(normalized);
                 }
                 OptId::Notify => a.notify = true,
                 OptId::Continue => a.continue_last = true,
@@ -760,14 +760,14 @@ pub(super) const OPTIONEN: &[Opt] = &[
     Opt { id: OptId::Profile, namen: &["--profile"], wert: Pflicht, sicht: Hilfe, werte: &[] },
 ];
 
-/// Prüft den normalisierten Wert `norm` gegen `opt.werte`; die Meldung nennt
-/// den Wert, wie er eingegeben wurde (`roh`), und alle gültigen.
-fn pruefe_wert(opt: &Opt, roh: &str, norm: &str, was: &str) -> Result<(), String> {
-    if opt.werte.contains(&norm) {
+/// Prüft den normalisierten Wert `normalized` gegen `opt.werte`; die Meldung nennt
+/// den Wert, wie er eingegeben wurde (`raw`), und alle gültigen.
+fn check_value(opt: &Opt, raw: &str, normalized: &str, what: &str) -> Result<(), String> {
+    if opt.werte.contains(&normalized) {
         return Ok(());
     }
     Err(format!(
-        "{}: {was} »{roh}« — gültig: {}.",
+        "{}: {what} »{raw}« — gültig: {}.",
         opt.namen[0],
         opt.werte.join(", ")
     ))
@@ -1518,7 +1518,7 @@ mod tests {
 
     /// Ein Tippfehler im Leitungsformat fällt nicht still auf `chat` zurück.
     #[test]
-    fn unbekanntes_wire_api_bricht_ab() {
+    fn unknown_wire_api_is_rejected() {
         let e = parse_fehler(&["--wire-api", "response", "x"]);
         assert_eq!(
             e,

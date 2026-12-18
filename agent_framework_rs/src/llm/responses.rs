@@ -28,8 +28,6 @@
 //! - **Ablehnungen (`refusal`) sind Text**, im Stream wie ohne: der Nutzer
 //!   sieht die Begründung des Modells als Antwort.
 
-use std::collections::HashSet;
-
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
@@ -118,12 +116,12 @@ fn user_content(m: &Value) -> Value {
         .map(|p| match p["type"].as_str() {
             Some("text") => json!({"type": "input_text", "text": p["text"]}),
             Some("image_url") => {
-                let bild = &p["image_url"];
+                let image = &p["image_url"];
                 let mut out = json!({
                     "type": "input_image",
-                    "image_url": bild["url"].as_str().or(bild.as_str()),
+                    "image_url": image["url"].as_str().or(image.as_str()),
                 });
-                if let Some(detail) = bild["detail"].as_str() {
+                if let Some(detail) = image["detail"].as_str() {
                     out["detail"] = json!(detail);
                 }
                 out
@@ -254,7 +252,6 @@ struct Event {
     /// das ganze Ereignis unlesbar machen.
     #[serde(default)]
     delta: Value,
-    arguments: Option<String>,
     item: Option<Item>,
     response: Option<ResponseInfo>,
     /// Beim `error`-Ereignis: flach (`code`, `message`) oder als `error`-Objekt.
@@ -270,7 +267,6 @@ struct Item {
     kind: String,
     call_id: Option<String>,
     name: Option<String>,
-    arguments: Option<String>,
 }
 
 #[derive(Deserialize)]
@@ -283,18 +279,9 @@ struct ResponseInfo {
     incomplete_details: Value,
 }
 
-/// Zustand eines laufenden Responses-Streams. Je Tool-Aufruf (`output_index`)
-/// kommen Kopf (ID, Name) und Argumente auf verschiedenen Wegen: im Item
-/// (`output_item.added`/`.done`), als Deltas oder nur in `…arguments.done`.
-/// Gemeldet wird jedes Stück genau einmal.
+/// Zustand eines laufenden Responses-Streams.
 #[derive(Default)]
 struct StreamState {
-    /// Kopf schon gemeldet.
-    head_sent: HashSet<usize>,
-    /// Argumente laufen als Deltas ein (mindestens ein nicht-leeres).
-    args_streaming: HashSet<usize>,
-    /// Argumente vollständig gemeldet — spätere Deltas oder Wiederholungen fallen weg.
-    args_complete: HashSet<usize>,
     /// Fehler, der nach dem Verbrauchs-Chunk kommt: so zählt `--usage-file`
     /// auch einen am Ende abgelehnten Aufruf.
     pending_error: Option<String>,
@@ -302,42 +289,36 @@ struct StreamState {
 }
 
 impl StreamState {
-    /// Ein SSE-Ereignis verarbeiten. `Ok(Some)` = ein Chunk für den Loop. Der
-    /// `index` der Tool-Fragmente ist der `output_index` des Items
-    /// (Reasoning-Items belegen Indizes dazwischen, das stört die Sortierung nicht).
+    /// Ein SSE-Ereignis verarbeiten. `Ok(Some)` = ein Chunk für den Loop.
+    ///
+    /// Tool-Aufrufe im normalen Ablauf: Kopf (ID, Name) aus
+    /// `response.output_item.added`, Argumente aus
+    /// `response.function_call_arguments.delta`. Die `.done`-Ereignisse
+    /// wiederholen nur, was schon kam, und fallen weg. Der `index` der
+    /// Tool-Fragmente ist der `output_index` des Items (Reasoning-Items belegen
+    /// Indizes dazwischen, das stört die Sortierung nicht).
     fn handle(&mut self, ev: Event) -> Result<Option<Chunk>, String> {
         let index = ev.output_index;
         match ev.kind.as_str() {
             "response.output_text.delta" | "response.refusal.delta" => {
                 Ok(ev.delta.as_str().map(Chunk::text))
             }
-            "response.output_item.added" | "response.output_item.done" => {
-                let Some(item) = ev.item.filter(|i| i.kind == "function_call") else {
+            "response.output_item.added" => {
+                let Some(item) = ev.item else {
                     return Ok(None);
                 };
-                Ok(self.item_chunk(index, &item))
-            }
-            "response.function_call_arguments.delta" => {
-                let delta = ev.delta.as_str().filter(|d| !d.is_empty());
-                let Some(delta) = delta.filter(|_| !self.args_complete.contains(&index)) else {
-                    return Ok(None);
-                };
-                self.args_streaming.insert(index);
-                Ok(Some(Chunk::tool_delta(index, None, None, Some(delta))))
-            }
-            "response.function_call_arguments.done" => {
-                // Kamen Deltas, sind die Argumente damit vollständig.
-                let neu = !self.args_streaming.contains(&index);
-                if !self.args_complete.insert(index) || !neu {
+                if item.kind != "function_call" {
                     return Ok(None);
                 }
-                Ok(Some(Chunk::tool_delta(
-                    index,
-                    None,
-                    None,
-                    ev.arguments.as_deref(),
-                )))
+                let (id, name) = (item.call_id.as_deref(), item.name.as_deref());
+                Ok(Some(Chunk::tool_delta(index, id, name, None)))
             }
+            "response.function_call_arguments.delta" => match ev.delta.as_str() {
+                Some(delta) if !delta.is_empty() => {
+                    Ok(Some(Chunk::tool_delta(index, None, None, Some(delta))))
+                }
+                _ => Ok(None),
+            },
             "response.completed" => {
                 self.finished = true;
                 let usage = ev.response.and_then(|r| parse_usage(&r.usage));
@@ -375,27 +356,6 @@ impl StreamState {
             }
             _ => Ok(None),
         }
-    }
-
-    /// Kopf und, falls noch nicht da, vollständige Argumente aus einem
-    /// `function_call`-Item. `None`, wenn das Item nichts Neues trägt.
-    fn item_chunk(&mut self, index: usize, item: &Item) -> Option<Chunk> {
-        let head = self.head_sent.insert(index);
-        let args = item
-            .arguments
-            .as_deref()
-            .filter(|a| !a.is_empty())
-            .filter(|_| !self.args_streaming.contains(&index))
-            .filter(|_| self.args_complete.insert(index));
-        if !head && args.is_none() {
-            return None;
-        }
-        let (id, name) = if head {
-            (item.call_id.as_deref(), item.name.as_deref())
-        } else {
-            (None, None)
-        };
-        Some(Chunk::tool_delta(index, id, name, args))
     }
 
     /// Ein Endfehler; trägt das Ereignis Verbrauch, kommt der zuerst.
@@ -470,7 +430,7 @@ mod tests {
     }
 
     /// Ein synthetischer Verlauf mit einer Tool-Runde.
-    fn verlauf() -> Vec<Value> {
+    fn history() -> Vec<Value> {
         vec![
             json!({"role": "system", "content": "Sei knapp."}),
             json!({"role": "user", "content": "Lies a.txt"}),
@@ -485,9 +445,9 @@ mod tests {
     }
 
     #[test]
-    fn request_hat_store_false_flache_tools_und_reasoning() {
+    fn request_has_store_false_flat_tools_and_reasoning() {
         let tools = [tool("read_file")];
-        let b = body("m", &verlauf(), Some(&tools), Some("high"), None, true);
+        let b = body("m", &history(), Some(&tools), Some("high"), None, true);
         assert_eq!(b["store"], false);
         assert_eq!(b["model"], "m");
         assert_eq!(b["stream"], true);
@@ -508,8 +468,8 @@ mod tests {
     }
 
     #[test]
-    fn verlauf_wird_zu_instructions_und_input_items() {
-        let b = body("m", &verlauf(), None, None, None, false);
+    fn history_becomes_instructions_and_input_items() {
+        let b = body("m", &history(), None, None, None, false);
         assert_eq!(b["instructions"], "Sei knapp.");
         assert_eq!(
             b["input"],
@@ -525,7 +485,7 @@ mod tests {
     }
 
     #[test]
-    fn response_format_wird_zu_text_format() {
+    fn response_format_becomes_text_format() {
         let fmt = crate::schema::openai_response_format(&json!({"type": "object"}));
         let b = body("m", &[], None, None, Some(&fmt), false);
         assert_eq!(
@@ -547,7 +507,7 @@ mod tests {
     /// Antwort ohne Streaming: Text + Tool-Aufruf im Chat-Format; das
     /// Reasoning-Item fällt weg. Hin und zurück ergibt denselben Input.
     #[test]
-    fn complete_antwort_und_function_call_rundreise() {
+    fn complete_reply_and_function_call_round_trip() {
         let v = json!({"output": [
             {"type": "reasoning", "id": "rs_1", "summary": []},
             {"type": "message", "role": "assistant",
@@ -562,11 +522,11 @@ mod tests {
             vec![json!({"id": "call_9", "type": "function",
                         "function": {"name": "read_file", "arguments": "{\"pfad\":\"b.txt\"}"}})]
         );
-        let verlauf = vec![
+        let history = vec![
             json!({"role": "assistant", "content": m.content, "tool_calls": m.tool_calls}),
             json!({"role": "tool", "tool_call_id": "call_9", "content": "inhalt"}),
         ];
-        let b = body("m", &verlauf, None, None, None, false);
+        let b = body("m", &history, None, None, None, false);
         assert_eq!(
             b["input"],
             json!([
@@ -580,7 +540,7 @@ mod tests {
         assert!(message(&json!({"error": {"code": "server_error", "message": "x"}})).is_err());
     }
 
-    fn chunks_aus(events: &[Value]) -> Vec<Result<Chunk, String>> {
+    fn chunks_from(events: &[Value]) -> Vec<Result<Chunk, String>> {
         let mut lines: Vec<std::io::Result<String>> = Vec::new();
         for ev in events {
             lines.push(Ok(format!("event: {}", ev["type"].as_str().unwrap())));
@@ -593,8 +553,8 @@ mod tests {
     /// Text, ein Tool-Aufruf mit geteilten Argumenten und der Verbrauch samt
     /// Cache-Anteil — dieselben providerneutralen Chunks wie beim Chat-Format.
     #[test]
-    fn stream_text_tool_aufruf_und_verbrauch() {
-        let out = chunks_aus(&[
+    fn stream_text_tool_call_and_usage() {
+        let out = chunks_from(&[
             json!({"type": "response.created", "response": {}}),
             json!({"type": "response.output_item.added", "output_index": 0,
                    "item": {"type": "reasoning", "id": "rs_1"}}),
@@ -609,6 +569,9 @@ mod tests {
                    "delta": "\"a.txt\"}"}),
             json!({"type": "response.function_call_arguments.done", "output_index": 2,
                    "arguments": "{\"pfad\":\"a.txt\"}"}),
+            json!({"type": "response.output_item.done", "output_index": 2,
+                   "item": {"type": "function_call", "call_id": "call_1", "name": "read_file",
+                            "arguments": "{\"pfad\":\"a.txt\"}"}}),
             json!({"type": "response.completed", "response": {"usage": {
                 "input_tokens": 120, "output_tokens": 30,
                 "input_tokens_details": {"cached_tokens": 100}}}}),
@@ -637,25 +600,9 @@ mod tests {
         assert!(chunks.iter().all(|c| !c.truncated));
     }
 
-    /// Kamen die Argumente nicht als Deltas, trägt `.done` sie.
     #[test]
-    fn argumente_nur_in_done() {
-        let out = chunks_aus(&[
-            json!({"type": "response.output_item.added", "output_index": 0,
-                   "item": {"type": "function_call", "call_id": "c", "name": "n"}}),
-            json!({"type": "response.function_call_arguments.done", "output_index": 0,
-                   "arguments": "{}"}),
-            json!({"type": "response.completed", "response": {}}),
-        ]);
-        assert_eq!(out.len(), 3);
-        let c = out[1].as_ref().unwrap();
-        assert_eq!(c.delta.tool_calls[0].arguments.as_deref(), Some("{}"));
-        assert!(out[2].as_ref().unwrap().usage.is_none());
-    }
-
-    #[test]
-    fn fehler_ereignisse_und_abriss_sind_fehler() {
-        let out = chunks_aus(&[
+    fn error_events_and_cutoff_are_errors() {
+        let out = chunks_from(&[
             json!({"type": "response.output_text.delta", "delta": "Teil"}),
             json!({"type": "response.failed", "response": {"error": {
                 "code": "server_error", "message": "kaputt"}}}),
@@ -666,7 +613,7 @@ mod tests {
             "Fehler im Stream (server_error): kaputt"
         );
 
-        let out = chunks_aus(&[json!({"type": "error", "code": "rate_limit_exceeded",
+        let out = chunks_from(&[json!({"type": "error", "code": "rate_limit_exceeded",
                                       "message": "zu viel"})]);
         assert_eq!(out.len(), 1);
         assert_eq!(
@@ -675,27 +622,27 @@ mod tests {
         );
 
         // Ohne Schluss-Ereignis war der Stream abgeschnitten.
-        let out = chunks_aus(&[json!({"type": "response.output_text.delta", "delta": "x"})]);
+        let out = chunks_from(&[json!({"type": "response.output_text.delta", "delta": "x"})]);
         assert!(out[1].as_ref().unwrap_err().contains("abgeschnitten"));
     }
 
     #[test]
-    fn incomplete_meldet_abgeschnitten_oder_inhaltsfilter() {
-        let out = chunks_aus(&[json!({"type": "response.incomplete", "response": {
+    fn incomplete_reports_truncation_or_content_filter() {
+        let out = chunks_from(&[json!({"type": "response.incomplete", "response": {
             "incomplete_details": {"reason": "max_output_tokens"},
             "usage": {"input_tokens": 5, "output_tokens": 9}}})]);
         let c = out[0].as_ref().unwrap();
         assert!(c.truncated);
         assert_eq!(c.usage.unwrap().output_tokens, 9);
 
-        let out = chunks_aus(&[json!({"type": "response.incomplete", "response": {
+        let out = chunks_from(&[json!({"type": "response.incomplete", "response": {
             "incomplete_details": {"reason": "content_filter"}}})]);
         assert!(out[0].as_ref().unwrap_err().contains("content_filter"));
     }
 
     /// Ohne Beschreibung kein `description: null` im Tool.
     #[test]
-    fn tool_ohne_beschreibung_hat_kein_feld() {
+    fn tool_without_description_has_no_field() {
         let t = json!({"type": "function", "function": {"name": "n"}});
         let b = body("m", &[], Some(&[t]), None, None, false);
         assert!(b["tools"][0].get("description").is_none());
@@ -705,7 +652,7 @@ mod tests {
     /// Bild-Teile werden zu `input_image`, Text-Teile zu `input_text`;
     /// Unbekanntes geht unverändert mit statt still zu verschwinden.
     #[test]
-    fn user_teile_werden_uebersetzt_nicht_verworfen() {
+    fn user_parts_are_translated_not_dropped() {
         let m = json!({"role": "user", "content": [
             {"type": "text", "text": "Was zeigt das?"},
             {"type": "image_url", "image_url": {"url": "data:image/png;base64,AAAA", "detail": "low"}},
@@ -725,7 +672,7 @@ mod tests {
     /// Führend heißt: vor der ersten Nicht-System-Nachricht — auch wenn
     /// diese leer ist. Leere System-Nachrichten fallen weg.
     #[test]
-    fn fuehrende_system_nachrichten_und_leere_developer() {
+    fn leading_system_messages_and_empty_developer() {
         let b = body(
             "m",
             &[
@@ -753,7 +700,7 @@ mod tests {
     /// Ohne Stream wie im Stream: Ablehnung = Text, Inhaltsfilter = Fehler
     /// mit dem Marker, an dem der Loop die Wiederholung unterlässt.
     #[test]
-    fn complete_ablehnung_und_inhaltsfilter() {
+    fn complete_refusal_and_content_filter() {
         let v = json!({"status": "completed", "output": [{"type": "message", "content": [
             {"type": "refusal", "refusal": "Dabei helfe ich nicht."}]}]});
         assert_eq!(
@@ -771,8 +718,8 @@ mod tests {
     }
 
     #[test]
-    fn stream_ablehnung_ist_text() {
-        let out = chunks_aus(&[
+    fn stream_refusal_is_text() {
+        let out = chunks_from(&[
             json!({"type": "response.refusal.delta", "output_index": 0, "delta": "Nein."}),
             json!({"type": "response.completed", "response": {}}),
         ]);
@@ -782,50 +729,10 @@ mod tests {
         );
     }
 
-    /// Ein Tool-Aufruf, dessen Argumente nur im Item stehen (keine
-    /// Argument-Ereignisse), kommt vollständig an — und genau einmal.
-    #[test]
-    fn argumente_nur_im_item() {
-        let item = json!({"type": "function_call", "call_id": "c", "name": "n",
-                          "arguments": "{\"a\":1}"});
-        // Nur `.done` trägt den Aufruf.
-        let out = chunks_aus(&[
-            json!({"type": "response.output_item.done", "output_index": 3, "item": item}),
-            json!({"type": "response.completed", "response": {}}),
-        ]);
-        let tc = &out[0].as_ref().unwrap().delta.tool_calls[0];
-        assert_eq!(
-            (
-                tc.index,
-                tc.id.as_deref(),
-                tc.name.as_deref(),
-                tc.arguments.as_deref()
-            ),
-            (3, Some("c"), Some("n"), Some("{\"a\":1}"))
-        );
-        assert_eq!(out.len(), 2);
-
-        // Schon `added` trägt die Argumente: `.done` und das Argument-Ende
-        // melden sie nicht noch einmal.
-        let out = chunks_aus(&[
-            json!({"type": "response.output_item.added", "output_index": 0, "item": item}),
-            json!({"type": "response.function_call_arguments.done", "output_index": 0,
-                   "arguments": "{\"a\":1}"}),
-            json!({"type": "response.output_item.done", "output_index": 0, "item": item}),
-            json!({"type": "response.completed", "response": {}}),
-        ]);
-        let args: String = out
-            .iter()
-            .flat_map(|c| c.as_ref().unwrap().delta.tool_calls.clone())
-            .filter_map(|t| t.arguments)
-            .collect();
-        assert_eq!(args, "{\"a\":1}");
-    }
-
     /// Das `error`-Ereignis kommt flach oder mit `error`-Objekt.
     #[test]
-    fn error_ereignis_mit_objekt() {
-        let out = chunks_aus(&[json!({"type": "error", "error": {
+    fn error_event_with_object() {
+        let out = chunks_from(&[json!({"type": "error", "error": {
             "type": "server_error", "code": "x", "message": "weg"}})]);
         assert_eq!(
             out[0].as_ref().unwrap_err(),
@@ -833,74 +740,9 @@ mod tests {
         );
     }
 
-    /// Die Argumente je Aufruf, zusammengesetzt wie im Loop (`index` → Text).
-    fn args_je_aufruf(out: &[Result<Chunk, String>]) -> std::collections::BTreeMap<usize, String> {
-        let mut m = std::collections::BTreeMap::new();
-        for c in out.iter().filter_map(|c| c.as_ref().ok()) {
-            for tc in &c.delta.tool_calls {
-                let e: &mut String = m.entry(tc.index).or_default();
-                e.push_str(tc.arguments.as_deref().unwrap_or(""));
-            }
-        }
-        m
-    }
-
-    /// Zwei verschränkte Aufrufe, gemischt geliefert: der eine mit vollen
-    /// Argumenten schon in `added` und danach trotzdem Deltas, der andere mit
-    /// einem leeren Delta vor den vollen Argumenten in `.done`. Jeder kommt
-    /// genau einmal und vollständig an.
-    #[test]
-    fn gemischte_argumente_zweier_aufrufe() {
-        let a = json!({"type": "function_call", "call_id": "a", "name": "n",
-                       "arguments": "{\"x\":1}"});
-        let b = json!({"type": "function_call", "call_id": "b", "name": "n"});
-        let out = chunks_aus(&[
-            json!({"type": "response.output_item.added", "output_index": 0, "item": a}),
-            json!({"type": "response.output_item.added", "output_index": 1, "item": b}),
-            json!({"type": "response.function_call_arguments.delta", "output_index": 0,
-                   "delta": "{\"x\":"}),
-            json!({"type": "response.function_call_arguments.delta", "output_index": 1,
-                   "delta": ""}),
-            json!({"type": "response.function_call_arguments.delta", "output_index": 0,
-                   "delta": "1}"}),
-            json!({"type": "response.function_call_arguments.done", "output_index": 1,
-                   "arguments": "{\"y\":2}"}),
-            json!({"type": "response.function_call_arguments.done", "output_index": 0,
-                   "arguments": "{\"x\":1}"}),
-            json!({"type": "response.output_item.done", "output_index": 0, "item": a}),
-            json!({"type": "response.completed", "response": {}}),
-        ]);
-        let args = args_je_aufruf(&out);
-        assert_eq!(args[&0], "{\"x\":1}");
-        assert_eq!(args[&1], "{\"y\":2}");
-    }
-
-    /// Argumente als Deltas, Kopf nur in `output_item.done` (kein `added`):
-    /// ID und Name kommen trotzdem an, die Argumente nicht doppelt.
-    #[test]
-    fn kopf_nur_in_item_done() {
-        let out = chunks_aus(&[
-            json!({"type": "response.function_call_arguments.delta", "output_index": 2,
-                   "delta": "{}"}),
-            json!({"type": "response.function_call_arguments.done", "output_index": 2,
-                   "arguments": "{}"}),
-            json!({"type": "response.output_item.done", "output_index": 2, "item": {
-                "type": "function_call", "call_id": "c", "name": "n", "arguments": "{}"}}),
-            json!({"type": "response.completed", "response": {}}),
-        ]);
-        let tcs: Vec<ToolCallDelta> = out
-            .iter()
-            .flat_map(|c| c.as_ref().unwrap().delta.tool_calls.clone())
-            .collect();
-        assert!(tcs
-            .iter()
-            .any(|t| t.id.as_deref() == Some("c") && t.name.as_deref() == Some("n")));
-        assert_eq!(args_je_aufruf(&out)[&2], "{}");
-    }
-
     /// Endfehler mit Verbrauch: erst der Verbrauch, dann der Fehler.
     #[test]
-    fn verbrauch_vor_endfehler() {
+    fn usage_before_final_error() {
         let usage = json!({"input_tokens": 10, "output_tokens": 2});
         for ev in [
             json!({"type": "response.incomplete", "response": {
@@ -908,7 +750,7 @@ mod tests {
             json!({"type": "response.failed", "response": {
                 "error": {"code": "server_error", "message": "weg"}, "usage": usage}}),
         ] {
-            let out = chunks_aus(&[ev]);
+            let out = chunks_from(&[ev]);
             assert_eq!(out.len(), 2);
             assert_eq!(out[0].as_ref().unwrap().usage.unwrap().input_tokens, 10);
             assert!(out[1].is_err());
@@ -917,7 +759,7 @@ mod tests {
 
     /// Eine ausdrückliche `developer`-Nachricht bleibt an ihrer Stelle; leere fallen weg.
     #[test]
-    fn developer_nachricht_bleibt_an_ihrer_stelle() {
+    fn developer_message_keeps_its_place() {
         let b = body(
             "m",
             &[

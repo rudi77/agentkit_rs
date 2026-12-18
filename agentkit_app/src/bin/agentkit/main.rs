@@ -191,9 +191,6 @@ fn main() -> std::io::Result<()> {
     // `Args::parse` laufen, weil die Work-CLI eine eigene, unabhängige
     // Argument-Grammatik hat (siehe `agentkit_work::cli`) statt der von `Args`.
     if argv.first().map(String::as_str) == Some("work") {
-        // Work-Items bauen ihr LLM selbst; ein Tippfehler im Leitungsformat
-        // soll auch hier nicht still zur automatischen Anbieterwahl führen.
-        aufbau::wire_api_pruefen_oder_beenden();
         return run_work_cmd(&argv[1..]);
     }
 
@@ -313,6 +310,10 @@ fn main() -> std::io::Result<()> {
         }
         // Vor dem Lückentest: `--model` liefert z. B. das Azure-Deployment.
         apply_model_override(&args);
+        #[cfg(feature = "openai")]
+        if !args.demo {
+            aufbau::exit_on_wire_api_error(&args.provider);
+        }
         let luecke = (!args.demo)
             .then(|| provider_luecke(&args.provider))
             .flatten();

@@ -945,29 +945,35 @@ pub fn attach_ephemeral_context(
 /// die Aufrufer fallen dann sichtbar auf das Agent-LLM zurück.
 #[cfg(all(feature = "ctxman", feature = "openai"))]
 pub fn compaction_llm_from_env(name: &str) -> Result<Arc<dyn Llm>, String> {
+    compaction_llm_with(name, |k| std::env::var(k).ok())
+}
+
+/// Wie [`compaction_llm_from_env`], die Umgebung aber über `env` gelesen —
+/// so prüfbar ohne die Prozess-Umgebung zu ändern.
+#[cfg(all(feature = "ctxman", feature = "openai"))]
+fn compaction_llm_with(
+    name: &str,
+    env: impl Fn(&str) -> Option<String>,
+) -> Result<Arc<dyn Llm>, String> {
     // Platzhalter (`<…>`) zählen wie in `config.rs` als unbesetzt.
-    let get = |k: &str| {
-        std::env::var(k)
-            .ok()
-            .filter(|v| !v.trim().is_empty() && !v.contains('<'))
-    };
+    let get = |k: &str| env(k).filter(|v| !v.trim().is_empty() && !v.contains('<'));
+    // Dasselbe Leitungsformat wie das Agent-LLM: ein Modell, das Tools nur über
+    // die Responses API annimmt, verlangt sie meist auch hier.
+    let wire = || crate::WireApi::parse(&env("OPENAI_WIRE_API").unwrap_or_default());
     if let (Some(endpoint), Some(key)) = (get("AZURE_OPENAI_ENDPOINT"), get("AZURE_OPENAI_API_KEY"))
     {
         let version = get("AZURE_OPENAI_API_VERSION").unwrap_or_else(|| "2024-10-21".to_string());
-        return Ok(Arc::new(crate::OpenAiLlm::azure(
-            &endpoint, &key, name, &version,
-        )));
+        let llm = crate::OpenAiLlm::azure(&endpoint, &key, name, &version);
+        return Ok(Arc::new(llm.with_wire_api(wire()?)?));
     }
-    // Dasselbe Leitungsformat wie das Agent-LLM: ein Modell, das Tools nur über
-    // die Responses API annimmt, verlangt sie meist auch hier.
     if let Some(base) = get("OPENAI_BASE_URL") {
-        let key = std::env::var("OPENAI_API_KEY").unwrap_or_default();
+        let key = env("OPENAI_API_KEY").unwrap_or_default();
         let llm = crate::OpenAiLlm::compatible(&base, &key, name);
-        return Ok(Arc::new(llm.with_wire_api(crate::WireApi::from_env()?)));
+        return Ok(Arc::new(llm.with_wire_api(wire()?)?));
     }
     if let Some(key) = get("OPENAI_API_KEY") {
         let llm = crate::OpenAiLlm::openai(&key, name);
-        return Ok(Arc::new(llm.with_wire_api(crate::WireApi::from_env()?)));
+        return Ok(Arc::new(llm.with_wire_api(wire()?)?));
     }
     if let Some(key) = get("ANTHROPIC_API_KEY") {
         let mut llm = crate::AnthropicLlm::new(&key, name);
@@ -1286,6 +1292,45 @@ fn ctxman_report(agent: &Agent, ctx: &crate::ManagedContext) -> ContextReport {
 mod tests {
     use super::*;
     use crate::config::fremder_endpunkt;
+
+    /// Das Compaction-LLM spricht dasselbe Leitungsformat wie das Agent-LLM
+    /// (`OPENAI_WIRE_API`); Azure lehnt `responses` ab, ein Tippfehler auch.
+    #[cfg(all(feature = "ctxman", feature = "openai"))]
+    #[test]
+    fn compaction_llm_follows_wire_api() {
+        use crate::llm::test_server::serve_once;
+        let reply = serde_json::json!({"output": [{"type": "message",
+            "content": [{"type": "output_text", "text": "kurz"}]}]});
+        let (root, server) = serve_once("application/json", reply.to_string());
+        let env = |k: &str| match k {
+            "OPENAI_BASE_URL" => Some(root.clone()),
+            "OPENAI_WIRE_API" => Some("responses".to_string()),
+            _ => None,
+        };
+        let llm = compaction_llm_with("m", env).unwrap();
+        let ask = [serde_json::json!({"role": "user", "content": "x"})];
+        assert_eq!(
+            llm.complete(&ask, None).unwrap().content.as_deref(),
+            Some("kurz")
+        );
+        let (path, body) = server.join().unwrap();
+        assert_eq!(path, "/v1/responses");
+        assert_eq!(body["model"], "m");
+
+        let env = |k: &str| match k {
+            "AZURE_OPENAI_ENDPOINT" => Some("https://a.example".to_string()),
+            "AZURE_OPENAI_API_KEY" => Some("k".to_string()),
+            "OPENAI_WIRE_API" => Some("responses".to_string()),
+            _ => None,
+        };
+        assert!(compaction_llm_with("m", env).is_err());
+        let env = |k: &str| match k {
+            "OPENAI_API_KEY" => Some("k".to_string()),
+            "OPENAI_WIRE_API" => Some("respones".to_string()),
+            _ => None,
+        };
+        assert!(compaction_llm_with("m", env).is_err());
+    }
 
     /// Eine `.env` setzt weiter beliebige Projekt-Variablen — nur nicht die,
     /// die Code starten oder Rückfragen abschalten.

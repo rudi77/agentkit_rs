@@ -59,16 +59,20 @@ fn select(
         #[cfg(feature = "openai")]
         {
             if std::env::var("AZURE_OPENAI_API_KEY").is_ok() {
-                if let Ok(mut llm) = crate::azure_from_env() {
-                    if let Some(fmt) = openai_format {
-                        llm = llm.with_response_format(fmt.clone());
+                match crate::azure_from_env() {
+                    Ok(mut llm) => {
+                        if let Some(fmt) = openai_format {
+                            llm = llm.with_response_format(fmt.clone());
+                        }
+                        let label = llm.label();
+                        return (
+                            Arc::new(llm.with_cli_reasoning_effort(reasoning_effort)),
+                            label,
+                        );
                     }
-                    let dep =
-                        std::env::var("AZURE_OPENAI_DEPLOYMENT").unwrap_or_else(|_| "?".into());
-                    return (
-                        Arc::new(llm.with_cli_reasoning_effort(reasoning_effort)),
-                        format!("azure:{dep}"),
-                    );
+                    // Eingerichtet, aber unbrauchbar (z. B. --wire-api responses):
+                    // nicht kommentarlos beim nächsten Anbieter landen.
+                    Err(e) => eprintln!("[WARN] Azure-Pfad übersprungen: {e}"),
                 }
             }
             // OPENAI_BASE_URL allein reicht: lokale OpenAI-kompatible Server
@@ -124,10 +128,10 @@ pub fn build_llm_provider(
                 if let Some(fmt) = fmt {
                     llm = llm.with_response_format(fmt);
                 }
-                let dep = std::env::var("AZURE_OPENAI_DEPLOYMENT").unwrap_or_else(|_| "?".into());
+                let label = llm.label();
                 Ok((
                     Arc::new(llm.with_cli_reasoning_effort(reasoning_effort)),
-                    format!("azure:{dep}"),
+                    label,
                 ))
             }
             "openai" => {

@@ -657,7 +657,8 @@ sonst:
   Responses API Anfrage und Antwort nicht als Zustand ablegt (weitere Aufbewahrung oder
   Protokollierung regeln Anbieter und Konto). Reasoning-Items werden deshalb verworfen statt verschlüsselt zurückgespielt (dafür fehlte im Verlauf der
   Platz; ein Merkspeicher wie bei Anthropic wäre Zustand ohne gemessenen Nutzen). Nur
-  `openai`/`compatible`; die Azure-Deployment-URL (`--provider azure`) bleibt Chat.
+  `openai`/`compatible`; die Azure-Deployment-URL (`--provider azure`) spricht nur Chat —
+  mit `responses` bricht der Start mit Exit 3 ab statt still Chat zu senden.
 - **Gemessener Token-Verbrauch als Ereignis** (`Usage` in `src/llm.rs`, Ereignistyp
   `token_usage`, kein Python-Pendant). Der Provider meldet am Stream-Ende, was ein Call
   gekostet hat (OpenAI/Azure über `stream_options.include_usage`, Anthropic über
