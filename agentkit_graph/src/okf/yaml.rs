@@ -328,7 +328,8 @@ fn is_plain_safe(s: &str, context: Context) -> bool {
     if PLAIN_UNSAFE_FIRST.contains(&first) {
         return false;
     }
-    if s.contains(": ") || s.contains(" #") || s.contains('\n') {
+    // A trailing colon turns a plain block sequence item into a mapping key.
+    if s.ends_with(':') || s.contains(": ") || s.contains(" #") || s.contains('\n') {
         return false;
     }
     let lower = s.to_ascii_lowercase();
@@ -1128,6 +1129,18 @@ mod tests {
         let text = format!("x: [{}]", eintraege.join(", "));
         let parsed = parse_document(&text).expect("flache Geschwister sind keine Tiefe");
         assert_eq!(parsed[0].1.as_seq().map(<[YamlValue]>::len), Some(500));
+    }
+
+    #[test]
+    fn block_sequence_keeps_a_trailing_colon_as_text() {
+        // A nested sequence forces block notation.
+        let items = YamlValue::seq([
+            YamlValue::str("Note:"),
+            YamlValue::seq([YamlValue::str("next")]),
+        ]);
+        let pairs = vec![("items".to_string(), items)];
+        assert!(emit_document(&pairs).contains("- 'Note:'"));
+        roundtrip(pairs);
     }
 
     /// Struktur-Zeichen in einem Flow-Container. Unquotiert würde
