@@ -7,6 +7,7 @@
 use std::time::Duration;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::text::Span;
 
 /// Obergrenze für einen Event-Schwung — deckelt den Speicher. Ein größeres Paste
 /// kommt dann als mehrere Schwünge an; [`PASTE_NACHLAUF`] zieht sie wieder zusammen.
@@ -333,26 +334,41 @@ impl InputBuffer {
         }
     }
 
-    /// Bricht den Text hart an `avail` Spalten um. Eine logische Zeile, die die
-    /// Breite exakt füllt, bekommt eine leere Folgezeile — dort muss der Cursor
-    /// stehen können (Index == Zeilenlänge), sonst zeigte er ins Nichts.
+    /// Hard-wraps the text at `avail` terminal columns (a wide CJK or emoji
+    /// character takes two). A logical line that fills the width exactly gets an
+    /// empty continuation row — the cursor must be able to stand there (index ==
+    /// line length), otherwise it would point at nothing. `cursor_col` counts
+    /// columns, not chars.
     pub fn layout(&self, avail: usize) -> InputLayout {
         let avail = avail.max(1);
         let mut rows: Vec<String> = Vec::new();
         let (mut cursor_row, mut cursor_col) = (0, 0);
         let mut start = 0;
         for line in self.chars.split(|&c| c == '\n') {
-            let len = line.len();
-            if (start..=start + len).contains(&self.cursor) {
-                let col = self.cursor - start;
-                cursor_row = rows.len() + col / avail;
-                cursor_col = col % avail;
+            let mut row = String::new();
+            let mut row_w = 0;
+            for i in 0..=line.len() {
+                let w = line.get(i).map_or(0, |&c| column_width(c));
+                // A char that does not fit starts the next row; an empty row
+                // takes it anyway (a char wider than the field cannot loop).
+                if row_w > 0 && row_w + w > avail {
+                    rows.push(std::mem::take(&mut row));
+                    row_w = 0;
+                }
+                if start + i == self.cursor {
+                    cursor_row = rows.len();
+                    cursor_col = row_w;
+                }
+                let Some(&c) = line.get(i) else { break };
+                row.push(c);
+                row_w += w;
+                if row_w >= avail {
+                    rows.push(std::mem::take(&mut row));
+                    row_w = 0;
+                }
             }
-            for r in 0..=len / avail {
-                let b = ((r + 1) * avail).min(len);
-                rows.push(line[r * avail..b].iter().collect());
-            }
-            start += len + 1;
+            rows.push(row);
+            start += line.len() + 1;
         }
         InputLayout {
             rows,
@@ -360,6 +376,11 @@ impl InputBuffer {
             cursor_col,
         }
     }
+}
+
+/// Terminal columns of one char (0 for combining marks, 2 for wide glyphs).
+fn column_width(c: char) -> usize {
+    Span::raw(c.encode_utf8(&mut [0; 4]) as &str).width()
 }
 
 /// Verlauf abgeschickter Prompts für `↑`/`↓`-Navigation (inkl. Sicherung des
