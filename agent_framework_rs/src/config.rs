@@ -295,12 +295,42 @@ pub(crate) fn fremder_endpunkt(
     umgebung(endpunkt_var).filter(|url| !ist_lokal(url))
 }
 
+/// Die Teile einer URL, die `ist_lokal` und `url_for_display` brauchen.
+struct UrlParts<'a> {
+    /// `http://` o. ä., leer ohne Schema.
+    scheme: &'a str,
+    /// Host und Port, hinter dem LETZTEN `@` der Authority:
+    /// `http://localhost@fremd.example` meint fremd.example.
+    host_port: &'a str,
+    /// Der Pfad bis vor `?`/`#`.
+    path: &'a str,
+}
+
+fn split_url(url: &str) -> UrlParts<'_> {
+    let url = url.split(['?', '#']).next().unwrap_or(url);
+    let (scheme, rest) = match url.find("://") {
+        Some(i) => url.split_at(i + 3),
+        None => ("", url),
+    };
+    let (authority, path) = rest.split_at(rest.find('/').unwrap_or(rest.len()));
+    let host_port = authority.rsplit('@').next().unwrap_or("");
+    UrlParts {
+        scheme,
+        host_port,
+        path,
+    }
+}
+
+/// Eine URL zum Anzeigen: ohne Zugangsdaten (`user:pass@`), Query-String
+/// und Fragment — beides kann Geheimnisse tragen (Token als Parameter).
+pub fn url_for_display(url: &str) -> String {
+    let p = split_url(url);
+    format!("{}{}{}", p.scheme, p.host_port, p.path)
+}
+
 /// Zeigt die URL auf diesen Rechner (`localhost`, `127.0.0.1`, `::1`)?
 fn ist_lokal(url: &str) -> bool {
-    let rest = url.split_once("://").map_or(url, |(_, r)| r);
-    let authority = rest.split(['/', '?', '#']).next().unwrap_or("");
-    // Hinter dem LETZTEN `@`: `http://localhost@fremd.example` meint fremd.example.
-    let host_port = authority.rsplit('@').next().unwrap_or("");
+    let host_port = split_url(url).host_port;
     let host = match host_port.strip_prefix('[') {
         Some(v6) => v6.split(']').next().unwrap_or(""),
         None => host_port.split(':').next().unwrap_or(""),
@@ -540,7 +570,7 @@ pub fn config_status() -> Vec<String> {
 /// Eine `*_BASE_URL` erscheint ohne Zugangsdaten und Query-String.
 fn mask(var: &str, val: &str) -> String {
     if var.ends_with("_BASE_URL") {
-        return crate::llm::url_for_display(val);
+        return url_for_display(val);
     }
     if !var.ends_with("_KEY") {
         return val.to_string();
@@ -551,4 +581,31 @@ fn mask(var: &str, val: &str) -> String {
     }
     let tail: String = val.chars().skip(n - 4).collect();
     format!("{}{tail} ({n} Zeichen)", "*".repeat(8))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `config show` zeigt eine `*_BASE_URL` ohne Zugangsdaten und Query-String.
+    #[test]
+    fn mask_base_url_ohne_zugangsdaten_und_query() {
+        assert_eq!(
+            mask("OPENAI_BASE_URL", "https://u:geheim@h.example/v1?token=t#f"),
+            "https://h.example/v1"
+        );
+        assert_eq!(mask("ANTHROPIC_BASE_URL", "http://h"), "http://h");
+        assert_eq!(url_for_display("http://h/a@b"), "http://h/a@b");
+        assert_eq!(url_for_display("h:8080/v1?x"), "h:8080/v1");
+    }
+
+    /// Der gemeinsame Zerleger ändert an `ist_lokal` nichts.
+    #[test]
+    fn ist_lokal_mit_gemeinsamem_zerleger() {
+        assert!(ist_lokal("http://localhost:11434/v1"));
+        assert!(ist_lokal("http://u:p@127.0.0.1/v1?x=1"));
+        assert!(ist_lokal("http://[::1]:8080"));
+        assert!(!ist_lokal("http://localhost@fremd.example/v1"));
+        assert!(!ist_lokal("https://h.example?localhost"));
+    }
 }
