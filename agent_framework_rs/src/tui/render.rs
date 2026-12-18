@@ -31,6 +31,8 @@ pub const APPROVAL_CHOICES: &[&str] = &["Run once", "Auto for this session and r
 pub fn draw_app(app: &mut App, f: &mut Frame) {
     let area = f.area();
     if area.width < 12 || area.height < 6 {
+        app.approval_armed = false;
+        app.approval_sel = 0;
         return;
     }
 
@@ -492,10 +494,16 @@ fn draw_approval_card(app: &mut App, f: &mut Frame, area: Rect) {
     let Some((cmd, _)) = &app.pending else {
         return;
     };
+    if area.height < 6 || area.width < 42 {
+        app.approval_armed = false;
+        app.approval_sel = 0;
+        f.render_widget(Paragraph::new("Resize to review or Esc to reject"), area);
+        return;
+    }
     let hint = if app.approval_armed {
         " Enter confirm · ↑↓ select · Esc reject "
     } else {
-        " Enter select · ↑↓ choose · Esc reject "
+        " ↑ Run once · ↓ Auto · Esc reject "
     };
     let block = Block::default()
         .borders(Borders::ALL)
@@ -511,10 +519,6 @@ fn draw_approval_card(app: &mut App, f: &mut Frame, area: Rect) {
     // Keep the choices visible while paging through the wrapped command.
     let inner = block.inner(area);
     let height = inner.height.saturating_sub(APPROVAL_CHOICES.len() as u16);
-    if height == 0 || inner.width == 0 {
-        f.render_widget(block, area);
-        return;
-    }
     let command = Paragraph::new(cmd.as_str())
         .style(fg(t.text).bg(t.surface_code))
         .wrap(Wrap { trim: false });
