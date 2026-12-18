@@ -2,7 +2,7 @@
 //! No-Op) plus `run_major_gc`-Orchestrierung mit Fake-CompactionModel (Promotion VOR
 //! Compaction, Events, Fehlersemantik — Spec §3.3).
 
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use ctxman::compaction::{CompactionModel, CompactionRequest, CompactionResult};
 use ctxman::domain::{
@@ -144,7 +144,7 @@ struct FakeCompactionModel {
     fact_summary: String,
     compaction_summary: String,
     fail_on_fact_extraction: bool,
-    requests: Mutex<Vec<CompactionRequest>>,
+    requests: Arc<Mutex<Vec<CompactionRequest>>>,
 }
 
 impl FakeCompactionModel {
@@ -153,7 +153,7 @@ impl FakeCompactionModel {
             fact_summary: fact.to_string(),
             compaction_summary: compaction.to_string(),
             fail_on_fact_extraction: false,
-            requests: Mutex::new(Vec::new()),
+            requests: Arc::default(),
         }
     }
 }
@@ -251,10 +251,7 @@ fn run_major_gc_promotet_vor_compaction_und_kompaktiert() {
         ]
     );
 
-    // Render nach Compaction: Quellen unsichtbar (I3); das Summary-Segment zählt zum Budget
-    // UND ist als User-Message sichtbar. Bewusste Abweichung vom C#-Original (dort role =
-    // None ⇒ kein Message-Coalescing): ein unsichtbares Summary wäre de facto reine
-    // Löschung — das Modell soll den komprimierten Verlauf ja weiterhin sehen.
+    // The summary counts towards the budget and remains visible as a user message.
     let out = session
         .render(ctxman::RenderOptions {
             provider: "openai".to_string(),
@@ -458,4 +455,64 @@ fn run_major_gc_ohne_model_liefert_fehler() {
         session.run_major_gc(),
         Err(CtxmanError::Compaction(_))
     ));
+}
+
+#[test]
+fn empty_summary_keeps_sources_live_and_never_promotes_on_retry() {
+    let model = FakeCompactionModel::new("durable fact", "   ");
+    let (mut session, sink) = session_with_model(small_policy(100, 1.0), model);
+    session
+        .append_segments(vec![
+            AppendRequest::inline("user_msg", Some(Role::User), "first"),
+            AppendRequest::inline("assistant_msg", Some(Role::Assistant), "second"),
+        ])
+        .unwrap();
+    session.drain_events();
+
+    for _ in 0..2 {
+        assert!(matches!(
+            session.run_major_gc(),
+            Err(CtxmanError::Compaction(_))
+        ));
+        assert!(sink.facts().is_empty());
+        assert!(session.drain_events().is_empty());
+        assert_eq!(session.segments().len(), 2);
+        assert!(session
+            .segments()
+            .iter()
+            .all(|s| s.state() == SegmentState::Live));
+    }
+}
+
+#[test]
+fn both_compaction_and_fact_extraction_receive_the_tool_name() {
+    let model = FakeCompactionModel::new("", "summary");
+    let requests = model.requests.clone();
+    let (mut session, _) = session_with_model(small_policy(100, 1.0), model);
+    session
+        .append_segments(vec![
+            AppendRequest {
+                tool_call_id: Some("c1".into()),
+                source: Some("run_shell".into()),
+                ..AppendRequest::inline("tool_call", Some(Role::Assistant), r#"{"cmd":"ls"}"#)
+            },
+            AppendRequest {
+                tool_call_id: Some("c1".into()),
+                ..AppendRequest::inline("tool_result", Some(Role::Tool), "a.txt")
+            },
+            AppendRequest::inline("user_msg", Some(Role::User), "continue"),
+        ])
+        .unwrap();
+
+    session.run_major_gc().unwrap();
+    let seen = requests.lock().unwrap();
+    assert_eq!(seen.len(), 2);
+    for request in seen.iter() {
+        let call = request
+            .window
+            .iter()
+            .find(|w| w.kind.as_deref() == Some("tool_call"))
+            .unwrap();
+        assert_eq!(call.label().as_deref(), Some("[tool_call: run_shell]"));
+    }
 }
