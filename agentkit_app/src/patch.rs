@@ -127,43 +127,40 @@ impl Worktree {
         &self.copy
     }
 
-    /// Der Patch von Original zu Kopie, plus Hinweise zu Dateien, die sich
-    /// nicht als Text darstellen ließen (binär oder kein UTF-8).
+    /// Return a Git patch and warnings for binary or non-UTF-8 content.
     pub fn diff(&self) -> io::Result<(String, Vec<String>)> {
-        let mut paths: BTreeSet<String> = self.files.clone();
-        let mut neu: Vec<String> = walk(&self.copy, &self.copy)
+        let mut paths = self.files.clone();
+        let mut added: Vec<String> = walk(&self.copy, &self.copy)
             .into_iter()
             .filter(|p| !self.files.contains(p))
             .collect();
         if self.git {
-            // Build-Ausgaben, die der Agent beim Testen erzeugt hat, gehören
-            // nicht in den Patch: Git entscheidet nach den Regeln des Originals.
-            let ignoriert = git_ignored(&self.original, &neu);
-            neu.retain(|p| !ignoriert.contains(p));
+            // Use the original repository's ignore rules for new build output.
+            let ignored = git_ignored(&self.original, &added);
+            added.retain(|p| !ignored.contains(p));
         }
-        paths.extend(neu);
+        paths.extend(added);
 
         let mut patch = String::new();
-        let mut hinweise = Vec::new();
+        let mut warnings = Vec::new();
         for rel in &paths {
-            let alt = read_opt(&self.original.join(rel))?;
-            let neu = read_opt(&self.copy.join(rel))?;
-            if alt == neu {
+            let old = read_file(&self.original.join(rel))?;
+            let new = read_file(&self.copy.join(rel))?;
+            if old.bytes == new.bytes {
+                if old.mode != new.mode {
+                    patch.push_str(&diff_header(rel, old.mode, new.mode));
+                }
                 continue;
             }
-            let text = |b: &Option<Vec<u8>>| -> Result<Option<String>, ()> {
-                match b {
-                    None => Ok(None),
-                    Some(bytes) if bytes.contains(&0) => Err(()),
-                    Some(bytes) => String::from_utf8(bytes.clone()).map(Some).map_err(|_| ()),
+            match (old.text(), new.text()) {
+                (Ok(a), Ok(b)) => {
+                    patch.push_str(&diff_header(rel, old.mode, new.mode));
+                    append_hunks(&mut patch, rel, a, b);
                 }
-            };
-            match (text(&alt), text(&neu)) {
-                (Ok(a), Ok(b)) => patch.push_str(&unified_diff(rel, a.as_deref(), b.as_deref())),
-                _ => hinweise.push(format!("{rel}: Binärdatei geändert — nicht im Patch")),
+                _ => warnings.push(format!("{rel}: changed binary file omitted from patch")),
             }
         }
-        Ok((patch, hinweise))
+        Ok((patch, warnings))
     }
 }
 
@@ -178,11 +175,49 @@ impl Drop for Worktree {
     }
 }
 
-fn read_opt(path: &Path) -> io::Result<Option<Vec<u8>>> {
+const REGULAR_MODE: &str = "100644";
+
+#[derive(Default)]
+struct PatchFile {
+    // A missing file and an empty file both have zero bytes.
+    mode: Option<&'static str>,
+    bytes: Vec<u8>,
+}
+
+impl PatchFile {
+    fn text(&self) -> Result<Option<&str>, ()> {
+        if self.mode.is_none() {
+            return Ok(None);
+        }
+        if self.bytes.contains(&0) {
+            return Err(());
+        }
+        std::str::from_utf8(&self.bytes).map(Some).map_err(|_| ())
+    }
+}
+
+fn read_file(path: &Path) -> io::Result<PatchFile> {
     match std::fs::symlink_metadata(path) {
-        Ok(m) if m.is_file() => std::fs::read(path).map(Some),
-        Ok(_) => Ok(None),
-        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(None),
+        Ok(meta) if meta.is_file() => {
+            #[cfg(unix)]
+            let mode = {
+                use std::os::unix::fs::MetadataExt;
+                // Git tracks only the owner execute bit for regular files.
+                if meta.mode() & 0o100 != 0 {
+                    "100755"
+                } else {
+                    REGULAR_MODE
+                }
+            };
+            #[cfg(not(unix))]
+            let mode = REGULAR_MODE;
+            Ok(PatchFile {
+                mode: Some(mode),
+                bytes: std::fs::read(path)?,
+            })
+        }
+        Ok(_) => Ok(PatchFile::default()),
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(PatchFile::default()),
         Err(e) => Err(e),
     }
 }
@@ -286,31 +321,46 @@ enum Op {
     Ins,
 }
 
-/// Unified Diff EINER Datei im Git-Format (`a/`/`b/`-Präfixe, `/dev/null` für
-/// neue und gelöschte Dateien). `None` heißt „existiert nicht". Leer, wenn
-/// beide Seiten gleich sind.
+/// Generate a text patch with the default regular-file mode.
+/// `None` means the file does not exist.
 pub fn unified_diff(path: &str, old: Option<&str>, new: Option<&str>) -> String {
     if old == new {
         return String::new();
     }
-    let a: Vec<&str> = old
-        .map(|t| t.split_inclusive('\n').collect())
-        .unwrap_or_default();
-    let b: Vec<&str> = new
-        .map(|t| t.split_inclusive('\n').collect())
-        .unwrap_or_default();
+    let mut out = diff_header(path, old.map(|_| REGULAR_MODE), new.map(|_| REGULAR_MODE));
+    append_hunks(&mut out, path, old, new);
+    out
+}
+
+fn diff_header(path: &str, old: Option<&str>, new: Option<&str>) -> String {
     let mut out = format!("diff --git a/{path} b/{path}\n");
     match (old, new) {
-        (None, _) => out.push_str(&format!(
-            "new file mode 100644\n--- /dev/null\n+++ b/{path}\n"
-        )),
-        (_, None) => out.push_str(&format!(
-            "deleted file mode 100644\n--- a/{path}\n+++ /dev/null\n"
-        )),
+        (None, Some(mode)) => out.push_str(&format!("new file mode {mode}\n")),
+        (Some(mode), None) => out.push_str(&format!("deleted file mode {mode}\n")),
+        (Some(a), Some(b)) if a != b => {
+            out.push_str(&format!("old mode {a}\nnew mode {b}\n"));
+        }
+        _ => {}
+    }
+    out
+}
+
+fn append_hunks(out: &mut String, path: &str, old: Option<&str>, new: Option<&str>) {
+    // Git needs only a mode header to create or remove an empty file.
+    let a = old.unwrap_or_default();
+    let b = new.unwrap_or_default();
+    if a == b {
+        return;
+    }
+    match (old, new) {
+        (None, _) => out.push_str(&format!("--- /dev/null\n+++ b/{path}\n")),
+        (_, None) => out.push_str(&format!("--- a/{path}\n+++ /dev/null\n")),
         _ => out.push_str(&format!("--- a/{path}\n+++ b/{path}\n")),
     }
+    let a: Vec<_> = a.split_inclusive('\n').collect();
+    let b: Vec<_> = b.split_inclusive('\n').collect();
     let ops = diff_ops(&a, &b);
-    // Position (alt, neu) VOR jeder Operation — daraus kommen die Hunk-Köpfe.
+    // Hunk headers use the line positions before each operation.
     let mut pos = Vec::with_capacity(ops.len() + 1);
     let (mut i, mut j) = (0usize, 0usize);
     for op in &ops {
@@ -331,8 +381,7 @@ pub fn unified_diff(path: &str, old: Option<&str>, new: Option<&str>) -> String 
     while c < changes.len() {
         let start = changes[c].saturating_sub(CONTEXT);
         let mut last = changes[c];
-        // Änderungen, zwischen denen höchstens 2×CONTEXT gleiche Zeilen
-        // liegen, teilen sich einen Hunk (wie bei diff -u).
+        // Merge hunks when their context lines overlap or touch.
         while c + 1 < changes.len() && changes[c + 1] <= last + 2 * CONTEXT + 1 {
             c += 1;
             last = changes[c];
@@ -362,7 +411,6 @@ pub fn unified_diff(path: &str, old: Option<&str>, new: Option<&str>) -> String 
             }
         }
     }
-    out
 }
 
 /// Kürzeste Edit-Folge (Myers, O((N+M)·D)). Gemeinsamer Anfang und Ende
@@ -492,6 +540,68 @@ mod tests {
         drop(tree);
         assert!(root.is_dir());
         std::fs::remove_dir(root).unwrap();
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
+    fn empty_files_have_only_git_mode_headers() {
+        assert_eq!(
+            unified_diff("empty", None, Some("")),
+            "diff --git a/empty b/empty\nnew file mode 100644\n"
+        );
+        assert_eq!(
+            unified_diff("empty", Some(""), None),
+            "diff --git a/empty b/empty\ndeleted file mode 100644\n"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn git_apply_preserves_executable_modes_and_empty_files() {
+        use std::os::unix::fs::PermissionsExt;
+
+        let ws = reserve_root(&std::env::temp_dir(), u64::from(std::process::id())).unwrap();
+        let write = |path: PathBuf, text: &str, mode| {
+            std::fs::write(&path, text).unwrap();
+            std::fs::set_permissions(path, std::fs::Permissions::from_mode(mode)).unwrap();
+        };
+        write(ws.join("script"), "same\n", 0o644);
+        write(ws.join("edited"), "before\n", 0o755);
+        write(ws.join("removed"), "", 0o755);
+        write(ws.join("other"), "same\n", 0o644);
+        let tree = Worktree::create(&ws).unwrap();
+        write(tree.path().join("script"), "same\n", 0o700);
+        write(tree.path().join("edited"), "after\n", 0o644);
+        std::fs::remove_file(tree.path().join("removed")).unwrap();
+        write(tree.path().join("added"), "", 0o755);
+        write(tree.path().join("other"), "same\n", 0o651);
+
+        let (patch, warnings) = tree.diff().unwrap();
+        assert!(warnings.is_empty());
+        assert!(!patch.contains("a/other"));
+        assert!(patch.contains("old mode 100644\nnew mode 100755\n"));
+        assert!(patch.contains("old mode 100755\nnew mode 100644\n--- a/edited\n"));
+        assert!(patch.contains("new file mode 100755\n"));
+        assert!(patch.contains("deleted file mode 100755\n"));
+
+        let diff = tree.root.join("changes.diff");
+        std::fs::write(&diff, patch).unwrap();
+        let applied = Command::new("git")
+            .current_dir(&ws)
+            .arg("apply")
+            .arg(&diff)
+            .output()
+            .unwrap();
+        assert!(applied.status.success(), "{applied:?}");
+        for name in ["script", "edited", "added"] {
+            let actual = ws.join(name);
+            let expected = tree.path().join(name);
+            let mode = |p: &Path| p.metadata().unwrap().permissions().mode() & 0o100;
+            assert_eq!(mode(&actual), mode(&expected), "{name}");
+            let contents = std::fs::read(expected).unwrap();
+            assert_eq!(std::fs::read(actual).unwrap(), contents, "{name}");
+        }
+        assert!(!ws.join("removed").exists());
         std::fs::remove_dir_all(ws).unwrap();
     }
 
