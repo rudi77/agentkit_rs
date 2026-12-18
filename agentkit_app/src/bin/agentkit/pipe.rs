@@ -330,7 +330,9 @@ fn run_job(args: &Args, pal: Pal, task: &str, env: &JobEnv) -> JobResult {
         // Cache: erst jetzt steht das Modell fest — es gehört zum Schlüssel.
         if attempt == 1 {
             if let Some(dir) = args.cache.as_deref() {
-                let key = job_cache_key(args, &built.model_label, schema, task);
+                let identity = agentkit::Llm::cache_identity(&*built.model);
+                let key =
+                    job_cache_key(args, &built.model_label, identity.as_deref(), schema, task);
                 if let Some(hit) = agentkit::cache_load(Path::new(dir), &key) {
                     if env.interactive {
                         eprintln!("{}» Cache-Treffer ({dir}){}", pal.gray, pal.reset);
@@ -518,13 +520,14 @@ fn finish_job(
 fn job_cache_key(
     args: &Args,
     model: &str,
+    identity: Option<&str>,
     schema: Option<&serde_json::Value>,
     task: &str,
 ) -> String {
     let schema = schema.map(|s| s.to_string()).unwrap_or_default();
     let strategy = format!("{:?}", args.strategy);
     let format = format!("{:?}/{}", args.format, args.check);
-    agentkit::cache_key(&[
+    let mut parts = vec![
         "agentkit-cache-v1",
         model,
         args.system.as_deref().unwrap_or(""),
@@ -533,7 +536,14 @@ fn job_cache_key(
         &format,
         &schema,
         task,
-    ])
+    ];
+    // Das Label verschweigt Zugangsdaten und Query-String der Basis-URL;
+    // unterscheiden sich zwei Endpunkte nur darin, trennt sie erst diese
+    // Identität. Ohne sie bleiben bestehende Cache-Einträge gültig.
+    if let Some(identity) = identity {
+        parts.push(identity);
+    }
+    agentkit::cache_key(&parts)
 }
 
 /// Schreibt das finale Resultat (getrimmt, eine abschließende Zeile) auf stdout
@@ -934,5 +944,40 @@ mod tests {
             fehlschlag_meldung("(abgebrochen)", false, false),
             "[ERROR] Lauf ohne Ergebnis beendet (abgebrochen)."
         );
+    }
+
+    /// Eine Endpunkt-Identität (Zugangsdaten/Query-String) trennt den
+    /// Cache-Schlüssel; ohne sie bleibt er wie bisher.
+    #[test]
+    fn cache_key_changes_only_with_identity() {
+        let args = Args::parse(&[]);
+        let plain = job_cache_key(&args, "openai:m @ http://h/v1", None, None, "t");
+        let a = job_cache_key(
+            &args,
+            "openai:m @ http://h/v1",
+            Some("http://h/v1?k=a"),
+            None,
+            "t",
+        );
+        let b = job_cache_key(
+            &args,
+            "openai:m @ http://h/v1",
+            Some("http://h/v1?k=b"),
+            None,
+            "t",
+        );
+        assert_ne!(plain, a);
+        assert_ne!(a, b);
+        let previous = agentkit::cache_key(&[
+            "agentkit-cache-v1",
+            "openai:m @ http://h/v1",
+            args.system.as_deref().unwrap_or(""),
+            args.tools.as_deref().unwrap_or("*"),
+            &format!("{:?}", args.strategy),
+            &format!("{:?}/{}", args.format, args.check),
+            "",
+            "t",
+        ]);
+        assert_eq!(plain, previous);
     }
 }
