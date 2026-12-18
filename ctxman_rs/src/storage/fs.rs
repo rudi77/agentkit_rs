@@ -1,12 +1,50 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, Read, Write};
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use super::{content_key, is_blob_key, BlobInfo, BlobStore};
 use crate::domain::BlobRef;
 use crate::error::CtxmanError;
 
-/// Laufende Nummer für Temp-Dateinamen (siehe [`FileSystemBlobStore::put`]).
-static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+/// Publish a complete blob or snapshot. Each writer owns its sibling
+/// file, including when multiple threads write the same destination.
+pub(crate) fn write_atomic(path: &Path, content: &[u8]) -> io::Result<()> {
+    let temp = path.with_file_name(format!(".ctxman-{}.tmp", ulid::Ulid::new()));
+    let mut options = OpenOptions::new();
+    let mut file = options.write(true).create_new(true).open(&temp)?;
+    let write = || {
+        file.write_all(content)?;
+        file.sync_all()?;
+        drop(file);
+        fs::rename(&temp, path)
+    };
+    let result = write();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+/// A previous write may have left a truncated or corrupt blob under this
+/// key. Compare in bounded chunks instead of allocating a second copy.
+fn matches_content(path: &Path, content: &[u8]) -> io::Result<bool> {
+    let mut file = match File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == io::ErrorKind::NotFound => return Ok(false),
+        Err(err) => return Err(err),
+    };
+    if file.metadata()?.len() != content.len() as u64 {
+        return Ok(false);
+    }
+    let mut buffer = [0; 8192];
+    for chunk in content.chunks(buffer.len()) {
+        file.read_exact(&mut buffer[..chunk.len()])?;
+        if &buffer[..chunk.len()] != chunk {
+            return Ok(false);
+        }
+    }
+    Ok(true)
+}
 
 /// Content-adressierter Filesystem-Store (Port von `FileSystemBlobStore.cs`, ohne
 /// Tenant-Präfix): Key = sha256 (lowercase hex) des Inhalts, Ablage unter `{root}/{key}`.
@@ -33,24 +71,8 @@ impl BlobStore for FileSystemBlobStore {
         let key = content_key(content);
         let target = self.path_for(&key);
 
-        // Dedup: vorhandenes Blob nicht erneut schreiben (§7.1, immutable). Schreiben über
-        // eine Temp-Datei + Rename, damit nie ein halb geschriebener Blob adressierbar ist.
-        if !target.exists() {
-            // Der Temp-Name braucht neben der PID einen laufenden Zähler: zwei Threads, die
-            // denselben Inhalt schreiben, kämen sonst auf denselben Pfad — der eine räumt ihn
-            // dem anderen unter den Füßen weg, und ein Put scheitert, obwohl beide dasselbe
-            // wollten. Content-addressed heißt, dass genau das der Normalfall ist (Dedup).
-            let pid = std::process::id();
-            let n = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
-            let temp = self.root.join(format!("{key}.tmp-{pid}-{n}"));
-            std::fs::write(&temp, content)?;
-            match std::fs::rename(&temp, &target) {
-                Ok(()) => {}
-                Err(err) => {
-                    let _ = std::fs::remove_file(&temp);
-                    return Err(err.into());
-                }
-            }
+        if !matches_content(&target, content)? {
+            write_atomic(&target, content)?;
         }
 
         Ok(BlobRef {
@@ -133,4 +155,27 @@ fn modified_millis(meta: &std::fs::Metadata, _path: &Path) -> i64 {
         .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
         .map(|d| d.as_millis() as i64)
         .unwrap_or(0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn put_repairs_truncated_and_same_length_corruption() {
+        let dir = std::env::temp_dir().join(format!("ctxman-{}", ulid::Ulid::new()));
+        let store = FileSystemBlobStore::new(&dir);
+        let content = vec![42; 9000];
+        let key = store.put(&content, "test").unwrap().key;
+        let path = dir.join(&key);
+        let mut damaged = content.clone();
+        damaged[8999] = 0;
+        for bad in [&damaged[..10], &damaged[..]] {
+            fs::write(&path, bad).unwrap();
+            assert_eq!(store.put(&content, "test").unwrap().key, key);
+            assert_eq!(store.get(&key).unwrap(), content);
+        }
+        assert_eq!(fs::read_dir(&dir).unwrap().count(), 1);
+        fs::remove_dir_all(dir).unwrap();
+    }
 }
