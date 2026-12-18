@@ -3533,3 +3533,59 @@ fn run_and_resume_with_failing_llm_builder_exit_context_error_without_lock() {
         assert_eq!(before, after, "{verb}: store changed");
     }
 }
+
+/// `run --force` with a failing LLM builder: the stale `work.lock` stays
+/// untouched — the lock is only taken over after the builder succeeded.
+#[test]
+fn run_force_with_failing_llm_builder_keeps_existing_lock() {
+    /// Removes the workspace also when an assertion fails.
+    struct RemoveOnDrop(std::path::PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let ws = RemoveOnDrop(tmp_dir("llm_error_force"));
+    let ws_str = ws.0.to_string_lossy().to_string();
+    let (code, out, err) = run_cli(
+        &args(&[
+            "create",
+            "--title",
+            "Failing LLM force",
+            "--objective",
+            "Synthetic project.",
+            "-w",
+            &ws_str,
+        ]),
+        deps_stub(),
+    );
+    assert_eq!(code, ExitCode::Success, "stderr: {err}");
+    let project_id = out.trim().to_string();
+    let lock =
+        ws.0.join(".agentkit")
+            .join("work")
+            .join(&project_id)
+            .join("work.lock");
+    let lock_bytes = b"stale lock from a crashed run".to_vec();
+    std::fs::write(&lock, &lock_bytes).unwrap();
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    let counter = calls.clone();
+    let f: &'static LlmBuilder<'static> = Box::leak(Box::new(move |_p: &str, _demo: bool| {
+        counter.fetch_add(1, Ordering::SeqCst);
+        Err("synthetic setup error".to_string())
+    }));
+    let mut deps = deps_stub();
+    deps.llm = f;
+    let (code, _out, err) = run_cli(
+        &args(&["run", &project_id, "-w", &ws_str, "-y", "--force"]),
+        deps,
+    );
+    assert_eq!(calls.load(Ordering::SeqCst), 1, "stderr: {err}");
+    assert_eq!(code, ExitCode::ContextError, "stderr: {err}");
+    assert_eq!(
+        std::fs::read(&lock).expect("work.lock removed"),
+        lock_bytes,
+        "work.lock changed"
+    );
+}

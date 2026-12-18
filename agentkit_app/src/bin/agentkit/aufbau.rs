@@ -92,17 +92,16 @@ pub(super) fn exit_on_wire_api_error(provider: &str) {
 pub(super) fn wire_api_error(provider: &str) -> Result<(), String> {
     let set = |k: &str| std::env::var(k).is_ok();
     let wire = agentkit::WireApi::from_env();
-    let checked = match provider {
+    match provider {
         "azure" => wire.and_then(agentkit::WireApi::check_azure),
         "openai" => wire.map(|_| ()),
         "openai/responses" => wire.and_then(agentkit::WireApi::check_responses_provider),
-        "anthropic" | "demo" => return Ok(()),
+        "anthropic" | "demo" => Ok(()),
         // auto: Azure -> OpenAI -> Anthropic -> Demo.
         _ if set("AZURE_OPENAI_API_KEY") => wire.and_then(agentkit::WireApi::check_azure),
         _ if set("OPENAI_API_KEY") || set("OPENAI_BASE_URL") => wire.map(|_| ()),
-        _ => return Ok(()),
-    };
-    checked.map_err(|e| e.to_string())
+        _ => Ok(()),
+    }
 }
 
 /// `--model NAME` mit einem Namen aus dem `models`-Block der `config.json`:
