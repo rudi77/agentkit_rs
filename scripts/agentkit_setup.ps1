@@ -231,7 +231,7 @@ function Install-FromSource {
     }
 
     Write-Info "Baue agentkit ($Label, Features: $Features) — das dauert ein paar Minuten …"
-    cargo build --release --manifest-path (Join-Path $rustDir 'Cargo.toml') --bin agentkit --features "$Features"
+    cargo build --locked --release --manifest-path (Join-Path $rustDir 'Cargo.toml') --bin agentkit --features "$Features"
     if ($LASTEXITCODE -ne 0) { throw "cargo build fehlgeschlagen." }
 
     Copy-Item -Force (Join-Path $rustDir 'target\release\agentkit.exe') $ExePath
