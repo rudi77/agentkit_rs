@@ -91,6 +91,10 @@ pub(crate) struct PendingPromotion {
 pub struct ContextSession {
     pub(crate) session: Session,
     pub(crate) segments: Vec<Segment>,
+    /// Segment id -> position in `segments`. Derived state, never serialized: every
+    /// mutation of `segments` goes through [`ContextSession::push_segment`] or
+    /// [`ContextSession::reindex_segments`], which keep it in step.
+    pub(crate) segment_index: HashMap<Ulid, usize>,
     pub(crate) frames: Vec<Frame>,
     pub(crate) next_seq: i64,
     pub(crate) next_event_seq: i64,
@@ -105,6 +109,7 @@ impl ContextSession {
         ContextSession {
             session: Session::new(Ulid::new(), None, policy, now),
             segments: Vec::new(),
+            segment_index: HashMap::new(),
             frames: Vec::new(),
             next_seq: 0,
             next_event_seq: 0,
@@ -156,11 +161,13 @@ impl ContextSession {
 
     /// Pinnt ein Segment (Spec §4.3). Static-Segment ⇒ Fehler (I1).
     pub fn pin(&mut self, segment_id: Ulid) -> Result<(), CtxmanError> {
+        self.ensure_active()?;
         self.segment_mut(segment_id)?.pin()
     }
 
     /// Entfernt den Pin (Spec §4.3). Static-Segment ⇒ Fehler (I1).
     pub fn unpin(&mut self, segment_id: Ulid) -> Result<(), CtxmanError> {
+        self.ensure_active()?;
         self.segment_mut(segment_id)?.unpin()
     }
 
@@ -239,7 +246,7 @@ impl ContextSession {
     /// steuern ihre `summary` bei — ihr Inhalt liegt im Blob Store, nicht im Segment.
     pub(crate) fn window_items(&self, ids: &[Ulid]) -> Vec<WindowItem> {
         ids.iter()
-            .filter_map(|id| self.segments.iter().find(|s| s.id() == *id))
+            .filter_map(|id| self.segment(*id).ok())
             .map(WindowItem::from_segment)
             .collect()
     }
@@ -322,17 +329,44 @@ impl ContextSession {
     // ---- Interne Helfer ----
 
     pub(crate) fn segment_mut(&mut self, id: Ulid) -> Result<&mut Segment, CtxmanError> {
-        self.segments
-            .iter_mut()
-            .find(|s| s.id() == id)
-            .ok_or(CtxmanError::SegmentNotFound { id })
+        let index = *self
+            .segment_index
+            .get(&id)
+            .ok_or(CtxmanError::SegmentNotFound { id })?;
+        Ok(&mut self.segments[index])
     }
 
     pub(crate) fn segment(&self, id: Ulid) -> Result<&Segment, CtxmanError> {
-        self.segments
+        let index = *self
+            .segment_index
+            .get(&id)
+            .ok_or(CtxmanError::SegmentNotFound { id })?;
+        Ok(&self.segments[index])
+    }
+
+    /// The only way to add a segment: keeps `segment_index` in step with `segments`.
+    pub(crate) fn push_segment(&mut self, segment: Segment) {
+        self.segment_index.insert(segment.id(), self.segments.len());
+        self.segments.push(segment);
+    }
+
+    /// Rebuilds `segment_index` after `segments` was replaced or shrunk (a removal shifts
+    /// the positions of everything behind it).
+    pub(crate) fn reindex_segments(&mut self) {
+        self.segment_index = self
+            .segments
             .iter()
-            .find(|s| s.id() == id)
-            .ok_or(CtxmanError::SegmentNotFound { id })
+            .enumerate()
+            .map(|(index, segment)| (segment.id(), index))
+            .collect();
+    }
+
+    /// An archived session accepts no further mutation (spec §4.3).
+    pub(crate) fn ensure_active(&self) -> Result<(), CtxmanError> {
+        if self.session.status() == SessionStatus::Archived {
+            return Err(CtxmanError::SessionArchived);
+        }
+        Ok(())
     }
 
     /// IDs aller offenen Frames (Spec §2.5).

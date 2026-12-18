@@ -45,6 +45,8 @@ pub enum CtxmanError {
     Promotion(String),
     /// Snapshot-Serialisierung/-Deserialisierung fehlgeschlagen.
     Snapshot(String),
+    /// The session is archived (spec §4.3): it accepts no further mutation.
+    SessionArchived,
     /// I/O-Fehler (Blob Store, Snapshot-Dateien).
     Io(std::io::Error),
 }
@@ -99,6 +101,9 @@ impl std::fmt::Display for CtxmanError {
             CtxmanError::Compaction(msg) => write!(f, "Compaction fehlgeschlagen: {msg}"),
             CtxmanError::Promotion(msg) => write!(f, "Promotion fehlgeschlagen: {msg}"),
             CtxmanError::Snapshot(msg) => write!(f, "Snapshot-Fehler: {msg}"),
+            CtxmanError::SessionArchived => {
+                write!(f, "Session is archived and accepts no further changes (spec §4.3)")
+            }
             CtxmanError::Io(err) => write!(f, "I/O-Fehler: {err}"),
         }
     }
