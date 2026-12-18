@@ -40,7 +40,7 @@ pub mod state;
 pub mod store;
 pub mod tools;
 
-pub use cli::{dispatch, dispatch_with_io, WorkCliDeps};
+pub use cli::{dispatch, dispatch_with_io, LlmBuilder, WorkCliDeps};
 pub use error::WorkError;
 pub use event::{WorkEvent, AUTOMATED_TESTS_BY, HUMAN_BY};
 pub use executor::{AgentExecutor, AgentWorkPackage, CodingAgentExecutor};

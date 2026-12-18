@@ -55,14 +55,20 @@ use crate::store::{WorkStore, JOURNAL_FILE, LOCK_FILE};
 /// auslöst.
 pub type ExecutorBuilder = Box<dyn Fn(CodingAgentExecutor) -> Box<dyn AgentExecutor>>;
 
+/// Builds the LLM for `work run`/`resume` from provider name and demo switch;
+/// `Err` carries a user-facing message (see [`WorkCliDeps::llm`]).
+pub type LlmBuilder<'a> = dyn Fn(&str, bool) -> Result<Arc<dyn Llm>, String> + 'a;
+
 /// Was das Frontend beisteuern muss, damit die Work-CLI arbeiten kann. Das
 /// Crate baut selbst kein LLM und kennt keine Provider-Flags — dieselbe
 /// Trennung wie beim Executor-Port in `executor.rs`.
 pub struct WorkCliDeps<'a> {
-    /// Baut das LLM aus Provider-Name und Demo-Schalter — im Binary ist das
-    /// `build_llm` (das dort zusätzlich ein Anzeige-Label liefert, das hier
-    /// nicht gebraucht wird).
-    pub llm: &'a dyn Fn(&str, bool) -> Arc<dyn Llm>,
+    /// Builds the LLM from provider name and demo switch — in the binary this
+    /// wraps `build_llm`. `Err(message)` (e.g. provider not set up, wire-api
+    /// conflict) makes `work run`/`resume` print `[ERROR] {message}` (the
+    /// binary's wording, unchanged for the user) and
+    /// return `ExitCode::ContextError`, before anything is locked.
+    pub llm: &'a LlmBuilder<'a>,
     /// Freigabe-Callback für `run_shell` (im Binary: `-y` bzw. die
     /// Rückfrage). `work run -y` überschreibt das lokal mit "immer erlauben".
     pub approve: ApproveFn,
@@ -1563,9 +1569,15 @@ fn cmd_run(
         );
         return ExitCode::GeneralError;
     }
-    // LLM vor `WorkStore::open`: ein Konfigurationsfehler (z. B. Leitungsformat)
-    // beendet den Prozess — danach bliebe sonst `work.lock` zurück.
-    let llm = (deps.llm)(&provider, demo);
+    // LLM before `WorkStore::open`: a configuration error returns here, before
+    // the store (and its `work.lock`) is touched.
+    let llm = match (deps.llm)(&provider, demo) {
+        Ok(llm) => llm,
+        Err(e) => {
+            let _ = writeln!(err, "[ERROR] {e}");
+            return ExitCode::ContextError;
+        }
+    };
     // Befund 1 des Code-Reviews: `--force` übernimmt eine zurückgebliebene
     // `work.lock` gewaltsam — der Ausweg, wenn ein früherer Prozess durch
     // `SIGKILL`/Absturz gestorben ist, ohne sie selbst zu entfernen. Kein

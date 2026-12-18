@@ -79,21 +79,28 @@ pub(super) fn apply_wire_api(args: &Args) {
 /// eingerichtet") und in [`build_llm`] (auch für `agentkit work`).
 #[cfg(feature = "openai")]
 pub(super) fn exit_on_wire_api_error(provider: &str) {
+    if let Err(e) = wire_api_error(provider) {
+        eprintln!("[ERROR] {e}");
+        std::process::exit(agentkit::ExitCode::ContextError.code());
+    }
+}
+
+/// The check behind [`exit_on_wire_api_error`], without exiting: `Err` carries
+/// the message (without the `[ERROR]` prefix). Used by `agentkit work`, whose
+/// library reports the error itself.
+#[cfg(feature = "openai")]
+pub(super) fn wire_api_error(provider: &str) -> Result<(), String> {
     let set = |k: &str| std::env::var(k).is_ok();
     let wire = agentkit::WireApi::from_env();
-    let checked = match provider {
+    match provider {
         "azure" => wire.and_then(agentkit::WireApi::check_azure),
         "openai" => wire.map(|_| ()),
         "openai/responses" => wire.and_then(agentkit::WireApi::check_responses_provider),
-        "anthropic" | "demo" => return,
+        "anthropic" | "demo" => Ok(()),
         // auto: Azure -> OpenAI -> Anthropic -> Demo.
         _ if set("AZURE_OPENAI_API_KEY") => wire.and_then(agentkit::WireApi::check_azure),
         _ if set("OPENAI_API_KEY") || set("OPENAI_BASE_URL") => wire.map(|_| ()),
-        _ => return,
-    };
-    if let Err(e) = checked {
-        eprintln!("[ERROR] {e}");
-        std::process::exit(agentkit::ExitCode::ContextError.code());
+        _ => Ok(()),
     }
 }
 
@@ -200,13 +207,22 @@ pub(super) fn provider_luecke(provider: &str) -> Option<String> {
 /// `ContextError` instead of silently falling back (automatic selection or
 /// demo). No-op with `demo` or when the provider is usable.
 pub(super) fn exit_if_provider_missing(provider: &str, demo: bool) {
-    if let Some(reason) = (!demo).then(|| provider_luecke(provider)).flatten() {
-        eprintln!(
-            "[ERROR] Anbieter »{provider}« ist nicht eingerichtet: {reason}.\n        \
+    if let Err(e) = provider_missing_error(provider, demo) {
+        eprintln!("[ERROR] {e}");
+        std::process::exit(agentkit::ExitCode::ContextError.code());
+    }
+}
+
+/// The check behind [`exit_if_provider_missing`], without exiting: `Err`
+/// carries the message (without the `[ERROR]` prefix). Used by `agentkit work`.
+pub(super) fn provider_missing_error(provider: &str, demo: bool) -> Result<(), String> {
+    match (!demo).then(|| provider_luecke(provider)).flatten() {
+        Some(reason) => Err(format!(
+            "Anbieter »{provider}« ist nicht eingerichtet: {reason}.\n        \
              Einrichten: agentkit config init — oder ausdrücklich --demo für den \
              Demo-Modus."
-        );
-        std::process::exit(agentkit::ExitCode::ContextError.code());
+        )),
+        None => Ok(()),
     }
 }
 

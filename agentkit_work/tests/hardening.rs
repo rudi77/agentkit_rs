@@ -12,10 +12,10 @@ use agentkit::testing::FakeLlm;
 use agentkit::{new_cancel, AgentEvent, Chunk, ExitCode, Llm, ToolRegistry};
 use agentkit_work::{
     dispatch_with_io, register_work_tools, run_to_completion, AgentExecutor, AgentWorkPackage,
-    AttemptVerification, CodingAgentExecutor, CompletionReason, ExecutorKind, ProjectStatus,
-    RunStatus, RunnerConfig, VerificationPolicy, WorkBudget, WorkCliDeps, WorkEvent, WorkItem,
-    WorkItemKind, WorkItemStatus, WorkProgress, WorkProject, WorkRun, WorkStore, WorkSubmission,
-    WorkToolCtx, JOURNAL_FILE,
+    AttemptVerification, CodingAgentExecutor, CompletionReason, ExecutorKind, LlmBuilder,
+    ProjectStatus, RunStatus, RunnerConfig, VerificationPolicy, WorkBudget, WorkCliDeps, WorkEvent,
+    WorkItem, WorkItemKind, WorkItemStatus, WorkProgress, WorkProject, WorkRun, WorkStore,
+    WorkSubmission, WorkToolCtx, JOURNAL_FILE,
 };
 use serde_json::json;
 
@@ -557,8 +557,8 @@ fn item_agent_kann_das_journal_nicht_mit_write_file_ueberschreiben() {
     let ws = tmp_dir("journal_schutz");
     let ws_str = ws.to_string_lossy().to_string();
     let run_cli = |argv: &[&str], llm: Arc<dyn Llm>| {
-        let f: &'static dyn Fn(&str, bool) -> Arc<dyn Llm> =
-            Box::leak(Box::new(move |_p: &str, _demo: bool| llm.clone()));
+        let f: &'static LlmBuilder<'static> =
+            Box::leak(Box::new(move |_p: &str, _demo: bool| Ok(llm.clone())));
         let deps = WorkCliDeps {
             llm: f,
             approve: Arc::new(|_: &str| false),

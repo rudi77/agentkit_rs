@@ -16,9 +16,9 @@ use agentkit::testing::FakeLlm;
 use agentkit::{new_cancel, AgentEvent, ExitCode, Llm};
 use agentkit_work::{
     dispatch_with_io, run_to_completion, AgentExecutor, AgentWorkPackage, CompletionReason,
-    ExecutorKind, FailureKind, ProjectStatus, RunStatus, RunnerConfig, VerificationPolicy,
-    WorkBudget, WorkCliDeps, WorkEvent, WorkItem, WorkItemKind, WorkItemStatus, WorkProject,
-    WorkRun, WorkStore, WorkSubmission, WorkToolCtx,
+    ExecutorKind, FailureKind, LlmBuilder, ProjectStatus, RunStatus, RunnerConfig,
+    VerificationPolicy, WorkBudget, WorkCliDeps, WorkEvent, WorkItem, WorkItemKind, WorkItemStatus,
+    WorkProject, WorkRun, WorkStore, WorkSubmission, WorkToolCtx,
 };
 
 // ------------------------------------------------------------------ Helfer
@@ -581,8 +581,8 @@ fn create_mit_git_isolation_lehnt_einen_losgeloesten_head_ab() {
     let ws = dir.to_string_lossy().to_string();
 
     let llm: Arc<dyn Llm> = Arc::new(FakeLlm::new(vec![]));
-    let f: &'static dyn Fn(&str, bool) -> Arc<dyn Llm> =
-        Box::leak(Box::new(move |_p: &str, _demo: bool| llm.clone()));
+    let f: &'static LlmBuilder<'static> =
+        Box::leak(Box::new(move |_p: &str, _demo: bool| Ok(llm.clone())));
     let deps = WorkCliDeps {
         llm: f,
         approve: Arc::new(|_: &str| false),

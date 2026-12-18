@@ -214,8 +214,14 @@ fn work_run_with_unconfigured_named_provider_exits_3() {
         "work store missing: {}",
         work_dir.display()
     );
+    let project_dir = work_dir.join(&project_id);
     assert!(
-        !work_dir.join("work.lock").exists(),
+        project_dir.is_dir(),
+        "project dir missing: {}",
+        project_dir.display()
+    );
+    assert!(
+        !project_dir.join("work.lock").exists(),
         "work.lock left behind"
     );
 }
