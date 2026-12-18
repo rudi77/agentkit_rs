@@ -723,6 +723,9 @@ fn render_result(result: &SwarmResult) -> String {
                  'max_nachrichten'."
             );
         }
+        CompletionReason::MaxRuntimeReached if result.proposals.iter().any(|p| p.accepted) => {
+            out["hinweis"] = json!("The runtime limit ended the grace period after consensus.");
+        }
         CompletionReason::MaxRuntimeReached => {
             out["hinweis"] = json!(
                 "Die Laufzeitgrenze wurde erreicht, ohne dass ein Vorschlag angenommen wurde. \
@@ -1048,6 +1051,28 @@ fn peers_of(edges: &[(String, String)], id: &str) -> Vec<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn runtime_limit_after_consensus_reports_the_accepted_proposal() {
+        let result = SwarmResult {
+            reason: CompletionReason::MaxRuntimeReached,
+            messages_sent: 1,
+            dead_letters: vec![],
+            turns: Default::default(),
+            proposals: vec![crate::ProposalOutcome {
+                id: "p".into(),
+                from: "worker".into(),
+                approvals: vec![],
+                accepted: true,
+            }],
+            required_approvals: 0,
+        };
+        let report: Value = serde_json::from_str(&render_result(&result)).unwrap();
+        assert_eq!(report["status"], "laufzeitlimit");
+        assert_eq!(report["abstimmung"]["vorschlaege"][0]["angenommen"], true);
+        let hint = report["hinweis"].as_str().unwrap();
+        assert!(hint.contains("after consensus"));
+    }
 
     fn mesh(n: usize) -> SwarmSpec {
         let agenten: Vec<Value> = (0..n).map(|i| json!({"id": format!("a{i}")})).collect();
