@@ -34,9 +34,8 @@ Dann: `cargo fmt`, Tests und Clippy für jedes berührte Crate (Befehle in
 ## 2. PR anlegen
 
 - Ein Thema je PR, Branch von `origin/main`.
-- Titel und Text deutsch. Der Text hat die Abschnitte „Worum es geht“,
-  „Änderung“, „Tests“ und „Nicht geprüft“. Unter „Tests“ steht nur, was
-  wirklich gelaufen ist.
+- Title and text in English. The text has the sections "Why", "Change",
+  "Tests" and "Not checked". "Tests" lists only what actually ran.
 - `gh pr create --base main --head <branch>`. Verweist ein PR auf einen
   anderen, die Nummer erst eintragen, wenn es sie gibt.
 

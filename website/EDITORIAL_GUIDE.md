@@ -19,9 +19,9 @@ Der Blog liegt unter `website/blog/`. Technische Referenzen und interne
 Planungsdokumente behalten ihren jeweiligen Zweck; sie werden nicht bei jeder
 Website-Änderung automatisch umgeschrieben.
 
-Die öffentlichen Seiten und Blogbeiträge bleiben **Englisch**, solange der
-Auftrag keine andere Sprache verlangt. Dieser Leitfaden und interne Hinweise
-sind Deutsch. Namen von APIs, Flags, Dateien und Ereignissen bleiben unverändert.
+Public pages and blog posts stay **English** unless the task asks for another
+language. Internal notes follow the language convention in the root `CLAUDE.md`.
+Names of APIs, flags, files and events stay unchanged.
 Verwende im veröffentlichten Text die Projektschreibweise `agentkit`.
 
 Die Leseanweisung ist in der Root-`AGENTS.md` und der Root-`CLAUDE.md` verankert.

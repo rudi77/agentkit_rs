@@ -33,7 +33,7 @@ Der Grundsatz über allem: **Einfachheit ist ein Feature.** Der beste Code ist d
 
 ## 5. Lesbarkeit und Dokumentation
 
-- Sprachkonvention gilt: **alles Benutzer-Sichtbare auf Deutsch**, Identifier englisch (siehe `CLAUDE.md`).
+- Language convention: new and touched text in English, identifiers English; older German text is translated when it is changed (see `CLAUDE.md`).
 - Kommentare erklären das **Warum und die Invariante**, nie das Was. Vorbild aus `agent.rs`: „Wird zu Beginn jedes Laufs überschrieben; ein explizites Zurücksetzen ist unnötig, da …" — das ist ein guter Kommentar, weil der Code allein diese Begründung nicht zeigen kann.
 - Doc-Comments an öffentlichen APIs dokumentieren **Verhalten und Kontrakte**: Fehlerkontrakt, Event-Reihenfolge, Randfälle. Nicht die Signatur in Prosa wiederholen.
 - Code liest sich wie der umgebende Code: gleiche Kommentardichte, gleiche Idiome, gleiche Namensgebung.
