@@ -48,6 +48,9 @@ impl HttpSession {
     pub(crate) fn new(url: &str, headers: &[(String, String)]) -> Self {
         let agent = ureq::AgentBuilder::new()
             .timeout_connect(CONNECT_TIMEOUT)
+            // No redirects: they would replay the configured headers (API keys)
+            // to wherever the server points, even to plain http.
+            .redirects(0)
             .build();
         HttpSession {
             agent,
@@ -69,7 +72,7 @@ impl HttpSession {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         let resp = self.post(&msg, timeout)?;
-        // The session id may arrive on any response; the handshake's wins.
+        // The session id normally arrives on `initialize`; the latest one seen is used.
         if let Some(sid) = resp.header("mcp-session-id") {
             self.state.lock().unwrap().session_id = Some(sid.to_string());
         }
@@ -128,6 +131,11 @@ impl HttpSession {
             req = req.set(name, value);
         }
         match req.send_string(&msg.to_string()) {
+            // `redirects(0)` hands a 3xx back as a response, not as an error.
+            Ok(resp) if resp.status() >= 300 => Err(RpcError::Remote(json!({
+                "code": -32000,
+                "message": format!("HTTP {}: redirects are not followed", resp.status()),
+            }))),
             Ok(resp) => Ok(resp),
             Err(ureq::Error::Status(code, resp)) => {
                 let body = resp.into_string().unwrap_or_default();
@@ -413,5 +421,34 @@ pub(crate) mod tests {
             .request("tools/list", json!({}), Duration::from_millis(300))
             .unwrap_err();
         assert_eq!(err, RpcError::Timeout);
+    }
+
+    /// A redirect is not followed: it would replay the configured headers
+    /// (API keys) to whatever address the server names.
+    #[test]
+    fn redirect_is_not_followed() {
+        let (target, target_log) = mock_server(|_| {
+            Reply(
+                "200 OK",
+                vec![],
+                r#"{"jsonrpc":"2.0","id":1,"result":{}}"#.into(),
+            )
+        });
+        let (url, _) = mock_server(move |_| {
+            Reply(
+                "307 Temporary Redirect",
+                vec![("Location", target.clone())],
+                String::new(),
+            )
+        });
+        let session = HttpSession::new(&url, &[("X-Api-Key".into(), "k".into())]);
+        let err = session
+            .request("tools/list", json!({}), Duration::from_secs(5))
+            .unwrap_err();
+        match err {
+            RpcError::Remote(e) => assert!(e["message"].as_str().unwrap().contains("HTTP 307")),
+            other => panic!("unexpected: {other:?}"),
+        }
+        assert!(target_log.lock().unwrap().is_empty());
     }
 }

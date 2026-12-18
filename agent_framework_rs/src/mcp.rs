@@ -601,7 +601,10 @@ fn tool_names_of(tools: &[Value]) -> Vec<String> {
 /// bleiben unerwähnt: dort ändert sich nichts, was zu prüfen wäre.
 fn shadow_warnings(user: &[McpServerSpec], project: &[McpServerSpec]) -> Vec<String> {
     let zeile = |s: &McpServerSpec| {
-        if s.args.is_empty() {
+        // A URL may carry a token in its query string: never print it.
+        if let Some(url) = s.url() {
+            crate::config::url_for_display(url)
+        } else if s.args.is_empty() {
             s.command.clone()
         } else {
             format!("{} {}", s.command, s.args.join(" "))
@@ -2024,5 +2027,19 @@ printf '{{"jsonrpc":"2.0","id":2,"result":"zwei"}}\n'"#,
         let seen = log.lock().unwrap();
         assert_eq!(seen[0].body["params"]["protocolVersion"], "2025-03-26");
         assert!(seen.iter().all(|r| r.header("x-api-key") == Some("k")));
+    }
+
+    /// The shadow warning names a URL server without its query string (token).
+    #[test]
+    fn shadow_warning_hides_url_query() {
+        let user = [spec("hosted", "https://a.example/mcp?token=one")];
+        let project = [spec("hosted", "https://b.example/mcp?token=two")];
+        let warnings = shadow_warnings(&user, &project);
+        assert_eq!(warnings.len(), 1);
+        assert!(
+            warnings[0].contains("https://b.example/mcp"),
+            "{warnings:?}"
+        );
+        assert!(!warnings[0].contains("token"), "{warnings:?}");
     }
 }
