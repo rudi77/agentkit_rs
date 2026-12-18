@@ -521,6 +521,25 @@ impl GraphStore {
         }
         Ok(())
     }
+
+    /// Moves every document of the bundle in `dir` that cannot be read out of
+    /// the bundle (renamed to `<name>.md.broken`, see
+    /// [`okf::bundle::quarantine_broken_documents`]) and returns the new paths.
+    /// Opt-in repair for `agentkit graph doctor --repair`; opening a bundle
+    /// with such a document still fails. Other stores reload on their next
+    /// commit because the stamp is invalidated.
+    pub fn quarantine_broken_documents(dir: impl AsRef<Path>) -> Result<Vec<PathBuf>, GraphError> {
+        let root = dir.as_ref();
+        if !root.join(BUNDLE_INDEX).exists() {
+            return Ok(Vec::new());
+        }
+        let _lock = CommitLock::acquire(root)?;
+        let moved = okf::bundle::quarantine_broken_documents(root)?;
+        if !moved.is_empty() {
+            invalidate_stamp(root)?;
+        }
+        Ok(moved)
+    }
 }
 
 impl std::fmt::Debug for GraphStore {

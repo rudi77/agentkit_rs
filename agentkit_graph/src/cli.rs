@@ -27,7 +27,10 @@ Aufruf:
   agentkit graph forget <ID>         Aussage ENDGÜLTIG löschen
   agentkit graph merge <VON> <NACH>  Entity VON in Entity NACH zusammenführen
   agentkit graph rename <ID> <NAME>  Entity umbenennen (alter Name bleibt Alias)
-  agentkit graph doctor              Bundles auf Unstimmigkeiten prüfen
+  agentkit graph doctor [--repair]   Check the bundles for inconsistencies and
+                                     list every unreadable document. --repair
+                                     renames those to <name>.md.broken (asks
+                                     first; nothing is deleted).
   agentkit graph trust               Das Projekt-Bundle als eigenes bestätigen
                                      (für ein geklontes Repository mit Graph)
   agentkit graph promote --user <ID> Bestätigte Aussage des Projekts ins
@@ -75,7 +78,8 @@ pub fn dispatch(args: &[String], cli: &mut GraphCli, out: &mut dyn Write) -> Res
         ["forget", id] => forget(id, cli, out),
         ["merge", from, into] => merge(from, into, cli, out),
         ["rename", id, name @ ..] if !name.is_empty() => rename(id, &name.join(" "), cli, out),
-        ["doctor"] => doctor(cli, out),
+        ["doctor"] => doctor(cli, false, out),
+        ["doctor", "--repair"] => doctor(cli, true, out),
         ["trust"] => trust(cli, out),
         ["promote", "--user", id] => promote_to_user(id, cli, out),
         [] => Err(format!("Unterkommando fehlt.\n\n{HELP}")),
@@ -330,7 +334,18 @@ fn trust(cli: &GraphCli, out: &mut dyn Write) -> Result<(), String> {
 fn findings(dir: &std::path::Path, label: &str) -> Vec<String> {
     let index = match GraphStore::open_read_only(dir) {
         Ok(index) => index,
-        Err(e) => return vec![format!("{label}: cannot read bundle — {e}")],
+        // `load` stops at the first bad document; list all of them so one
+        // repair round is enough.
+        Err(e) => {
+            let broken = crate::okf::bundle::broken_documents(dir).unwrap_or_default();
+            if broken.is_empty() {
+                return vec![format!("{label}: cannot read bundle — {e}")];
+            }
+            return broken
+                .iter()
+                .map(|(_, e)| format!("{label}: cannot read bundle — {e}"))
+                .collect();
+        }
     };
     let mut out = Vec::new();
     for claim in index.claims() {
@@ -417,7 +432,45 @@ fn inspect_bundle_files(
     Ok(())
 }
 
-fn doctor(cli: &GraphCli, out: &mut dyn Write) -> Result<(), String> {
+/// Quarantines the unreadable documents of both bundles after one question
+/// that names them all.
+fn quarantine(cli: &mut GraphCli, out: &mut dyn Write) -> Result<(), String> {
+    let mut bundles = vec![("Projekt", cli.project_dir.clone())];
+    bundles.extend(cli.user_dir.clone().map(|dir| ("Benutzer", dir)));
+    let mut broken = Vec::new();
+    for (label, dir) in &bundles {
+        // Same rule as `GraphStore::quarantine_broken_documents`: without an
+        // index the directory is not a bundle, so nothing is named or moved.
+        if !dir.join(crate::BUNDLE_INDEX).exists() {
+            continue;
+        }
+        for (path, _) in crate::okf::bundle::broken_documents(dir).unwrap_or_default() {
+            broken.push(format!("{label}: {}", path.display()));
+        }
+    }
+    if broken.is_empty() {
+        return writeln!(out, "No unreadable documents.").map_err(io);
+    }
+    ask(
+        cli,
+        &format!(
+            "Rename these unreadable documents to <name>.md.broken? Their entities and \
+             claims leave the graph until the files are restored.\n{}",
+            broken.join("\n")
+        ),
+    )?;
+    for (_, dir) in &bundles {
+        for moved in GraphStore::quarantine_broken_documents(dir).map_err(|e| e.to_string())? {
+            writeln!(out, "Quarantined: {}", moved.display()).map_err(io)?;
+        }
+    }
+    Ok(())
+}
+
+fn doctor(cli: &mut GraphCli, repair: bool, out: &mut dyn Write) -> Result<(), String> {
+    if repair {
+        quarantine(cli, out)?;
+    }
     let mut all = findings(&cli.project_dir, "Projekt");
     if let Some(dir) = &cli.user_dir {
         all.extend(findings(dir, "Benutzer"));

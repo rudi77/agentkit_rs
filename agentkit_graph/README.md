@@ -244,10 +244,19 @@ jeder Sitzung wieder. Drei Regeln folgen daraus:
 
 ## Verlernen
 
-Das Modell zieht zurück, der Mensch löscht. `agentkit graph forget <ID>` entfernt eine
-Aussage endgültig, `merge` führt zwei Entities zusammen, `rename` benennt um, `doctor`
-prüft die Bundles auf Unstimmigkeiten. Diese Eingriffe fragen nach, laufen nur an
-einem Terminal und schreiben das Bundle vollständig neu (`GraphStore::rewrite`).
+The model retracts, the human deletes. `agentkit graph forget <ID>` removes a claim for
+good, `merge` joins two entities, `rename` renames one, and `doctor` checks the bundles
+for inconsistencies. These interventions ask first, run only at a terminal and rewrite
+the whole bundle (`GraphStore::rewrite`).
+
+Opening a bundle stays strict: one unreadable document (empty, truncated, invalid
+frontmatter) makes `load` fail with its path, so nothing is silently dropped from the
+graph. `doctor` lists every such document, not just the first. `doctor --repair` is the
+opt-in way out: after one question that names the files, it renames each to
+`<name>.md.broken` (`.broken.2`, … if that name exists) under the commit lock. Nothing is
+deleted, and renaming a file back undoes it. The entities and claims of a quarantined
+document leave the graph, so `doctor` may then report claims that point at missing
+entities.
 
 `graph_retract` setzt einen Claim auf `retracted` und hält am Datensatz fest, wer ihn
 wann und warum zurückgezogen hat. Er bleibt, wo er ist, und über `graph_evidence`
