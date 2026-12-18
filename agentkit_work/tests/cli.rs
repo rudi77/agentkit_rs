@@ -3413,3 +3413,44 @@ fn mode_mit_unbekanntem_wert_wird_abgelehnt() {
     assert!(err.contains("--mode 'planning' unbekannt"), "{err}");
     std::fs::remove_dir_all(&ws).ok();
 }
+
+/// Das LLM entsteht, bevor `run` die Sperre nimmt: ein Konfigurationsfehler
+/// beim Aufbau (der den Prozess beendet) lässt keine `work.lock` zurück.
+#[test]
+fn run_baut_das_llm_vor_der_sperre() {
+    let ws = tmp_dir("llm_vor_sperre");
+    let ws_str = ws.to_string_lossy().to_string();
+    let (code, out, err) = run_cli(
+        &args(&[
+            "create",
+            "--title",
+            "LlmVorSperre",
+            "--objective",
+            "Ziel.",
+            "-w",
+            &ws_str,
+        ]),
+        deps_stub(),
+    );
+    assert_eq!(code, ExitCode::Success, "stderr: {err}");
+    let project_id = out.trim().to_string();
+    let lock = ws
+        .join(".agentkit")
+        .join("work")
+        .join(&project_id)
+        .join("work.lock");
+    let gesperrt = Arc::new(std::sync::Mutex::new(None));
+    let merker = gesperrt.clone();
+    let f: &'static dyn Fn(&str, bool) -> Arc<dyn Llm> =
+        Box::leak(Box::new(move |_p: &str, _demo: bool| {
+            *merker.lock().unwrap() = Some(lock.exists());
+            Arc::new(FakeLlm::new(vec![])) as Arc<dyn Llm>
+        }));
+    let mut deps = deps_stub();
+    deps.llm = f;
+    let _ = run_cli(
+        &args(&["run", &project_id, "-w", &ws_str, "--format", "json"]),
+        deps,
+    );
+    assert_eq!(*gesperrt.lock().unwrap(), Some(false));
+}

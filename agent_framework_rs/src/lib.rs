@@ -150,14 +150,15 @@ pub use mcp::{
 
 #[cfg(feature = "openai")]
 pub use llm::{
-    anthropic_from_env, azure_from_env, openai_from_env, AnthropicLlm, OpenAiLlm, WireApi,
-    ANTHROPIC_DEFAULT_MODEL,
+    anthropic_from_env, azure_from_env, openai_from_env, openai_responses_from_env, AnthropicLlm,
+    OpenAiLlm, WireApi, ANTHROPIC_DEFAULT_MODEL,
 };
 
 // Context-Management (Feature `ctxman`)
 #[cfg(feature = "ctxman")]
 pub use app::{
-    attach_ephemeral_context, attach_managed_context, compaction_llm_from_env, AttachedContextInfo,
+    attach_ephemeral_context, attach_managed_context, compaction_llm_for_provider,
+    compaction_llm_from_env, AttachedContextInfo,
 };
 #[cfg(feature = "ctxman")]
 pub use context::{ManagedContext, ManagedContextConfig, RenderError, SegmentStat};

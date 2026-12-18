@@ -183,6 +183,9 @@ den nächsten Schritt mit; Text, Tool-Aufrufe und Tool-Ergebnisse schon.
   Server (`OPENAI_API_KEY` **oder** `OPENAI_BASE_URL` gesetzt), sonst Anthropic
   (`ANTHROPIC_API_KEY`), sonst Demo.
 - `azure` / `openai` / `anthropic`: erzwingt den jeweiligen Pfad (`openai` deckt auch lokale Server ab).
+- `openai/responses`: der OpenAI-Pfad (dieselben `OPENAI_*`-Werte), fest auf der Responses API —
+  wie `openai` mit `--wire-api responses`. `--wire-api chat` bzw. `OPENAI_WIRE_API=chat` dazu
+  bricht mit Exit 3 ab.
 - `demo`: erzwingt den netzfreien Demo-Modus (auch via `--demo`).
 
 > Wichtig: `.env` wird aus dem **aktuellen Verzeichnis** geladen. Rufst du agentkit aus einem
@@ -1206,7 +1209,7 @@ und mit `--profile FILE` laden. **Explizite CLI-Flags überschreiben** die Profi
   "system": "Du extrahierst Struktur. Antworte NUR mit gültigem JSON.",
   // "system_file": "prompts/extractor.md",   // Alternative
   "strategy": "plain",           // react | plan | plain
-  "provider": "azure",           // auto | azure | openai | anthropic | demo
+  "provider": "azure",           // auto | azure | openai | openai/responses | anthropic | demo
   "format":   "json",            // text | json
   "workspace": ".",
   "skills":   "./skills/extract",
@@ -1453,12 +1456,18 @@ einen Namen:
 "models": {
   "schnell": { "provider": "openai",    "model": "gpt-4o-mini" },
   "gross":   { "provider": "anthropic", "model": "claude-opus-5" },
-  "firma":   { "provider": "azure",     "model": "mein-deployment" }
+  "firma":   { "provider": "azure",     "model": "mein-deployment" },
+  "sol":     { "provider": "openai/responses", "model": "gpt-6.2-sol" }
 }
 ```
 
-`provider` ist `azure`, `openai` oder `anthropic`, `model` der Modellname (bei Azure
-das Deployment). Die Zugangsdaten kommen weiter aus dem Abschnitt des Anbieters.
+`provider` ist `azure`, `openai`, `openai/responses` oder `anthropic`, `model` der
+Modellname (bei Azure das Deployment). `openai/responses` nutzt den OpenAI-Abschnitt und
+spricht immer die Responses API: `--model sol` und `/model sol` brauchen kein
+`--wire-api`, `/model` wechselt das Leitungsformat mit dem Eintrag. Ein `openai`-Eintrag
+bleibt beim Leitungsformat aus `--wire-api`/`OPENAI_WIRE_API` (ohne Angabe automatisch);
+ein ausdrückliches `chat` zusammen mit einem `openai/responses`-Eintrag bricht mit Exit 3 ab
+(beim Start) bzw. lässt `/model` mit Meldung beim bisherigen Modell. Die Zugangsdaten kommen weiter aus dem Abschnitt des Anbieters.
 `agentkit --model gross` startet dann mit Anbieter und Modell dieses Eintrags; ein
 Name, der nicht unter `models` steht, bleibt wie bisher der rohe Modellname für den
 gewählten Anbieter.

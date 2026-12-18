@@ -250,7 +250,7 @@ Setup-Skript legt sie an; von Hand geht es mit `agentkit config init`.
 
 ```jsonc
 {
-  "provider": "auto",                  // auto | azure | openai | anthropic | demo
+  "provider": "auto",                  // auto | azure | openai | openai/responses | anthropic | demo
   "azure": {
     "endpoint": "https://<DEINE-RESSOURCE>.openai.azure.com",
     "api_key": "<DEIN-AZURE-API-KEY>",
@@ -261,7 +261,8 @@ Setup-Skript legt sie an; von Hand geht es mit `agentkit config init`.
   "anthropic": { "api_key": "", "model": "" },   // model leer = claude-opus-5
   "models": {                          // benannte Modelle für --model NAME und /model NAME
     "schnell": { "provider": "openai", "model": "gpt-4o-mini" },
-    "gross": { "provider": "anthropic", "model": "claude-opus-5" }
+    "gross": { "provider": "anthropic", "model": "claude-opus-5" },
+    "sol": { "provider": "openai/responses", "model": "gpt-6.2-sol" }  // fest Responses API
   },
   "env": {},                           // beliebige weitere Umgebungsvariablen
   "allow": []                          // Programme ohne Shell-Rückfrage, z. B. ["docker", "git"]
@@ -272,7 +273,8 @@ Nur die drei Azure-Werte müssen eingetragen werden. **Platzhalter in spitzen Kl
 werden ignoriert** — eine unausgefüllte Datei führt zum netzfreien Demo-Modus, nicht zu
 einem 401 vom Endpunkt.
 
-`models` gibt Modellen einen Namen: `provider` (`azure`, `openai` oder `anthropic`) und
+`models` gibt Modellen einen Namen: `provider` (`azure`, `openai`, `openai/responses` =
+OpenAI-Abschnitt fest auf der Responses API, oder `anthropic`) und
 `model` (bei Azure das Deployment); die Zugangsdaten kommen aus dem Abschnitt des
 Anbieters. `agentkit --model gross` startet mit diesem Eintrag, `/model gross` wechselt
 in der laufenden Sitzung (REPL und TUI) dorthin, `/model` allein zeigt die Auswahl.

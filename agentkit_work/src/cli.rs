@@ -1573,6 +1573,9 @@ fn cmd_run(
         );
         return ExitCode::GeneralError;
     }
+    // LLM vor `WorkStore::open`: ein Konfigurationsfehler (z. B. Leitungsformat)
+    // beendet den Prozess — danach bliebe sonst `work.lock` zurück.
+    let llm = (deps.llm)(&provider, demo);
     // Befund 1 des Code-Reviews: `--force` übernimmt eine zurückgebliebene
     // `work.lock` gewaltsam — der Ausweg, wenn ein früherer Prozess durch
     // `SIGKILL`/Absturz gestorben ist, ohne sie selbst zu entfernen. Kein
@@ -1780,7 +1783,6 @@ fn cmd_run(
         }
     }
 
-    let llm = (deps.llm)(&provider, demo);
     let approve: ApproveFn = if yes {
         Arc::new(|_: &str| true)
     } else if budget.max_parallel_agents > 1 {
