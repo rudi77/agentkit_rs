@@ -3455,3 +3455,81 @@ fn run_baut_das_llm_vor_der_sperre() {
     );
     assert_eq!(*gesperrt.lock().unwrap(), Some(false));
 }
+
+/// Every file below `dir` with its content.
+fn snapshot(dir: &std::path::Path) -> std::collections::BTreeMap<String, Vec<u8>> {
+    let mut files = std::collections::BTreeMap::new();
+    let mut stack = vec![dir.to_path_buf()];
+    while let Some(d) = stack.pop() {
+        for entry in std::fs::read_dir(&d).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                stack.push(path);
+            } else {
+                let content = std::fs::read(&path).unwrap();
+                files.insert(path.to_string_lossy().to_string(), content);
+            }
+        }
+    }
+    files
+}
+
+/// An `llm` builder that returns `Err`: `run` and `resume` report the message,
+/// exit with `ContextError`, print nothing on stdout and leave the store as it was.
+#[test]
+fn run_and_resume_with_failing_llm_builder_exit_context_error_without_lock() {
+    /// Removes the workspace also when an assertion fails.
+    struct RemoveOnDrop(std::path::PathBuf);
+    impl Drop for RemoveOnDrop {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+    let ws = RemoveOnDrop(tmp_dir("llm_error"));
+    let ws_str = ws.0.to_string_lossy().to_string();
+    let (code, out, err) = run_cli(
+        &args(&[
+            "create",
+            "--title",
+            "Failing LLM",
+            "--objective",
+            "Synthetic project.",
+            "-w",
+            &ws_str,
+        ]),
+        deps_stub(),
+    );
+    assert_eq!(code, ExitCode::Success, "stderr: {err}");
+    let project_id = out.trim().to_string();
+    let before = snapshot(&ws.0);
+
+    let calls = Arc::new(AtomicUsize::new(0));
+    for verb in ["run", "resume"] {
+        let counter = calls.clone();
+        let f: &'static LlmBuilder<'static> = Box::leak(Box::new(move |_p: &str, _demo: bool| {
+            counter.fetch_add(1, Ordering::SeqCst);
+            Err("synthetic setup error".to_string())
+        }));
+        let mut deps = deps_stub();
+        deps.llm = f;
+        let before_calls = calls.load(Ordering::SeqCst);
+        let (code, out, err) = run_cli(&args(&[verb, &project_id, "-w", &ws_str, "-y"]), deps);
+        assert_eq!(
+            calls.load(Ordering::SeqCst),
+            before_calls + 1,
+            "{verb}: llm builder not called; stderr: {err}"
+        );
+        assert_eq!(code, ExitCode::ContextError, "{verb} stderr: {err}");
+        assert!(out.is_empty(), "{verb} stdout: {out}");
+        assert!(
+            err.contains("[ERROR] synthetic setup error"),
+            "{verb} stderr: {err}"
+        );
+        let after = snapshot(&ws.0);
+        assert!(
+            !after.keys().any(|p| p.ends_with("work.lock")),
+            "{verb}: work.lock left behind"
+        );
+        assert_eq!(before, after, "{verb}: store changed");
+    }
+}
