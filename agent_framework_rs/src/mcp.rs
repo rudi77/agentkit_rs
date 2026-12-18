@@ -1,11 +1,12 @@
-//! MCP-Anbindung — Tools über das Model Context Protocol statt aus lokalem Code.
+//! MCP tools over synchronous stdio.
 //!
-//! Derselbe Agent-Loop, nur kommen Schema & Ausführung von einem MCP-Server.
-//! Pythons Variante braucht eine asyncio-Schleife im Hintergrund-Thread; in Rust
-//! genügt eine **synchrone** stdio-Session: der stdio-Transport ist
-//! zeilengetrenntes JSON-RPC, das sich direkt über `std::process` lesen/schreiben
-//! lässt. Eine `Mutex`-geschützte Session macht Tool-Aufrufe thread-safe (parallele
-//! Tool-Calls), ohne async-Runtime.
+//! The agent loop uses the same tool interface for local tools and MCP servers.
+//! Each server has its own session that exchanges newline-delimited JSON-RPC
+//! messages via `std::process` without an async runtime.
+//!
+//! `Inner::rpc` holds the session mutex from sending a request until it receives
+//! a reply or returns an error. Threads can safely share a session, but calls
+//! to the same server run one at a time. Different servers can run in parallel.
 
 use crate::agent::Agent;
 use crate::jsonrpc::{self, Peer, RpcError};
