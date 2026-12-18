@@ -1417,9 +1417,8 @@ fn known_providers() -> Vec<&'static str> {
 /// `work`-Dispatch schon in die Umgebung geladen), sonst `auto`. Wie in der
 /// Haupt-CLI getrimmt, klein geschrieben und gegen [`known_providers`] geprüft —
 /// sonst liefe Projektinhalt still an einen nicht gewählten Anbieter.
-/// Ein leerer Umgebungswert gilt als nicht gesetzt.
+/// Ein leerer Wert ist wie in der Haupt-CLI ein unbekannter Anbieter.
 fn resolve_provider(flag: Option<String>, env: Option<String>) -> Result<String, String> {
-    let env = env.filter(|v| !v.trim().is_empty());
     let provider = flag
         .or(env)
         .unwrap_or_else(|| "auto".to_string())

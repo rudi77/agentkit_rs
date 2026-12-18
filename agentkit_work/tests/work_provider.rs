@@ -1,6 +1,6 @@
-//! Anbieterwahl von `work run`: `--provider`, sonst `AGENTKIT_PROVIDER`, sonst
-//! `auto`. Eigene Test-Binary, weil der Test die Prozess-Umgebung ändert —
-//! genau ein Test hier, also kein paralleler Zugriff auf die Variable.
+//! Provider choice of `work run`: `--provider`, else `AGENTKIT_PROVIDER`, else
+//! `auto`. Own test binary because the test changes the process environment —
+//! exactly one test here, so no parallel access to the variable.
 
 use std::sync::{Arc, Mutex};
 
@@ -12,15 +12,9 @@ fn args(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|s| s.to_string()).collect()
 }
 
-/// Deps, deren `llm`-Closure den übergebenen Anbieter aufzeichnet.
-fn deps_recording(seen: Arc<Mutex<Vec<String>>>) -> WorkCliDeps<'static> {
-    let f: &'static dyn Fn(&str, bool) -> Arc<dyn Llm> =
-        Box::leak(Box::new(move |p: &str, _demo: bool| {
-            seen.lock().unwrap().push(p.to_string());
-            Arc::new(FakeLlm::new(vec![])) as Arc<dyn Llm>
-        }));
+fn deps(llm: &dyn Fn(&str, bool) -> Arc<dyn Llm>) -> WorkCliDeps<'_> {
     WorkCliDeps {
-        llm: f,
+        llm,
         approve: Arc::new(|_: &str| false),
         extra_tools: None,
         cancel: new_cancel(),
@@ -34,7 +28,7 @@ fn deps_recording(seen: Arc<Mutex<Vec<String>>>) -> WorkCliDeps<'static> {
     }
 }
 
-fn run_cli(argv: &[String], deps: WorkCliDeps<'static>) -> (ExitCode, String, String) {
+fn run_cli(argv: &[String], deps: WorkCliDeps<'_>) -> (ExitCode, String, String) {
     let mut out = Vec::new();
     let mut err = Vec::new();
     let code = dispatch_with_io(argv, deps, &mut out, &mut err);
@@ -45,9 +39,16 @@ fn run_cli(argv: &[String], deps: WorkCliDeps<'static>) -> (ExitCode, String, St
     )
 }
 
-/// Legt ein frisches Vorhaben an und ruft `work run` mit `extra` auf; liefert
-/// den Anbieter, mit dem die `llm`-Closure gebaut wurde (`None` = nicht gebaut).
-fn provider_of_run(name: &str, extra: &[&str]) -> (Option<String>, String) {
+/// Result of one `work run`: the provider the `llm` closure was built with
+/// (`None` = not built), the exit code and stderr.
+struct RunOutcome {
+    provider: Option<String>,
+    code: ExitCode,
+    err: String,
+}
+
+/// Creates a fresh project and calls `work run` with `extra`.
+fn provider_of_run(name: &str, extra: &[&str]) -> RunOutcome {
     let ws = std::env::temp_dir().join(format!(
         "agentkit_work_provider_{name}_{}",
         std::process::id()
@@ -55,7 +56,11 @@ fn provider_of_run(name: &str, extra: &[&str]) -> (Option<String>, String) {
     let _ = std::fs::remove_dir_all(&ws);
     std::fs::create_dir_all(&ws).unwrap();
     let ws_str = ws.to_string_lossy().to_string();
-    let seen = Arc::new(Mutex::new(Vec::new()));
+    let seen = Mutex::new(Vec::new());
+    let record = |p: &str, _demo: bool| {
+        seen.lock().unwrap().push(p.to_string());
+        Arc::new(FakeLlm::new(vec![])) as Arc<dyn Llm>
+    };
     let (code, out, err) = run_cli(
         &args(&[
             "create",
@@ -66,55 +71,82 @@ fn provider_of_run(name: &str, extra: &[&str]) -> (Option<String>, String) {
             "-w",
             &ws_str,
         ]),
-        deps_recording(seen.clone()),
+        deps(&record),
     );
     assert_eq!(code, ExitCode::Success, "stderr: {err}");
     let project_id = out.trim().to_string();
     let mut argv = vec!["run", project_id.as_str(), "-w", ws_str.as_str(), "-y"];
     argv.extend_from_slice(extra);
-    let (_code, _out, err) = run_cli(&args(&argv), deps_recording(seen.clone()));
+    let (code, _out, err) = run_cli(&args(&argv), deps(&record));
     let _ = std::fs::remove_dir_all(&ws);
-    let first = seen.lock().unwrap().first().cloned();
-    (first, err)
+    let provider = seen.lock().unwrap().first().cloned();
+    RunOutcome {
+        provider,
+        code,
+        err,
+    }
+}
+
+fn assert_rejected(outcome: RunOutcome, value: &str) {
+    assert_eq!(
+        outcome.provider, None,
+        "unknown provider must not build an LLM"
+    );
+    assert_eq!(
+        outcome.code,
+        ExitCode::GeneralError,
+        "stderr: {}",
+        outcome.err
+    );
+    let expected = format!(
+        "[FEHLER] Unbekannter Anbieter »{value}« — gültig: auto, azure, openai, \
+         openai/responses, anthropic, demo."
+    );
+    assert!(outcome.err.contains(&expected), "stderr: {}", outcome.err);
 }
 
 #[test]
-fn run_nimmt_flag_vor_umgebung_vor_auto() {
-    let vorher = std::env::var("AGENTKIT_PROVIDER").ok();
+fn run_prefers_flag_then_environment_then_auto() {
+    let previous = std::env::var("AGENTKIT_PROVIDER").ok();
 
     std::env::remove_var("AGENTKIT_PROVIDER");
-    assert_eq!(provider_of_run("ohne", &[]).0.as_deref(), Some("auto"));
+    assert_eq!(
+        provider_of_run("unset", &[]).provider.as_deref(),
+        Some("auto")
+    );
 
     std::env::set_var("AGENTKIT_PROVIDER", " OpenAI ");
-    assert_eq!(provider_of_run("env", &[]).0.as_deref(), Some("openai"));
+    assert_eq!(
+        provider_of_run("env", &[]).provider.as_deref(),
+        Some("openai")
+    );
     assert_eq!(
         provider_of_run("flag", &["--provider", "anthropic"])
-            .0
+            .provider
             .as_deref(),
         Some("anthropic")
     );
 
     std::env::set_var("AGENTKIT_PROVIDER", "openai/responses");
     assert_eq!(
-        provider_of_run("responses", &[]).0.as_deref(),
+        provider_of_run("responses", &[]).provider.as_deref(),
         Some("openai/responses")
     );
 
-    std::env::set_var("AGENTKIT_PROVIDER", "");
-    assert_eq!(provider_of_run("leer", &[]).0.as_deref(), Some("auto"));
+    // Blank like in the main CLI: unknown provider, no fallback to `auto`.
+    std::env::set_var("AGENTKIT_PROVIDER", "  ");
+    assert_rejected(provider_of_run("blank", &[]), "");
 
     std::env::set_var("AGENTKIT_PROVIDER", "opnai");
-    let (gebaut, err) = provider_of_run("unbekannt", &[]);
-    assert_eq!(gebaut, None, "unbekannter Anbieter darf kein LLM bauen");
-    assert!(
-        err.contains(
-            "Unbekannter Anbieter »opnai« — gültig: auto, azure, openai, openai/responses, \
-             anthropic, demo."
-        ),
-        "stderr: {err}"
+    assert_rejected(provider_of_run("unknown_env", &[]), "opnai");
+
+    std::env::remove_var("AGENTKIT_PROVIDER");
+    assert_rejected(
+        provider_of_run("unknown_flag", &["--provider", "antropic"]),
+        "antropic",
     );
 
-    match vorher {
+    match previous {
         Some(v) => std::env::set_var("AGENTKIT_PROVIDER", v),
         None => std::env::remove_var("AGENTKIT_PROVIDER"),
     }
