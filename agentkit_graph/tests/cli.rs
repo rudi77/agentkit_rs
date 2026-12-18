@@ -247,3 +247,56 @@ fn falsche_aufrufe_nennen_die_hilfe() {
         );
     }
 }
+
+#[test]
+fn doctor_reports_missing_root_index_without_repairing_it() {
+    let env = Umgebung::neu("missing_index");
+    let project = env.projekt();
+    let claim = lerne(&project, "A", "uses", "B");
+    let index = project.join(BUNDLE_INDEX);
+    let backup = env.wurzel.join("backup");
+    std::fs::rename(&index, &backup).unwrap();
+
+    let (result, output) = env.graph(&["doctor"], true);
+    assert!(result.is_err());
+    assert!(output.contains(BUNDLE_INDEX), "{output}");
+    assert!(output.contains("graph records"), "{output}");
+    assert!(!index.exists());
+
+    std::fs::rename(backup, index).unwrap();
+    let snapshot = GraphStore::open_read_only(project).unwrap();
+    assert!(snapshot.claim(&claim).is_some());
+}
+
+#[test]
+fn doctor_allows_empty_layers_and_legacy_journals() {
+    let env = Umgebung::neu("empty_layers");
+    env.ok(&["doctor"]);
+    assert!(!env.projekt().exists());
+    let scope = env.projekt().join("working").join("session");
+    std::fs::create_dir_all(&scope).unwrap();
+    std::fs::write(scope.join(BUNDLE_INDEX), "Session").unwrap();
+    std::fs::write(scope.join("log.md"), "Log").unwrap();
+    std::fs::write(scope.join("notes.md"), "Notes").unwrap();
+    let foreign = "---\ntype: thing\ntitle: Notes\n---\n\nNotes\n";
+    std::fs::write(scope.join("foreign.md"), foreign).unwrap();
+    std::fs::create_dir_all(env.benutzer()).unwrap();
+    std::fs::write(env.benutzer().join(agentkit_graph::JOURNAL_FILE), "").unwrap();
+    env.ok(&["doctor"]);
+    assert!(!env.projekt().join(BUNDLE_INDEX).exists());
+    assert!(!env.benutzer().join(BUNDLE_INDEX).exists());
+
+    std::fs::write(scope.join("entity.md"), "").unwrap();
+    let (result, output) = env.graph(&["doctor"], true);
+    assert!(result.is_err());
+    assert!(output.contains("entity.md"), "{output}");
+}
+
+#[test]
+fn doctor_reports_a_file_in_place_of_the_bundle_directory() {
+    let env = Umgebung::neu("invalid_directory");
+    std::fs::write(env.projekt(), "File").unwrap();
+    let (result, output) = env.graph(&["doctor"], true);
+    assert!(result.is_err());
+    assert!(output.contains("cannot inspect"), "{output}");
+}
