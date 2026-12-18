@@ -103,6 +103,7 @@ Ausprobieren, aber nicht „intelligent“. Für echte Arbeit brauchst du **Azur
 | `OPENAI_MODEL` | Modellname (Default `gpt-4o-mini`) |
 | `OPENAI_REASONING_EFFORT` | Optionale Denktiefe für OpenAI/Azure Chat Completions. `--reasoning-effort` hat Vorrang. |
 | `OPENAI_BASE_URL` | aktiviert einen lokalen/kompatiblen Server (z. B. `http://localhost:11434/v1`); API-Key dann optional |
+| `OPENAI_WIRE_API` | Leitungsformat des OpenAI-Pfads: `chat` (Default, `/chat/completions`) oder `responses` (`/responses`). `--wire-api` hat Vorrang. Ein anderer Wert bricht mit Exit 3 ab — aber nur, wenn der Lauf den OpenAI- oder Azure-Pfad baut; `--demo` und `--provider anthropic` stört er nicht. Der Azure-Pfad (`AZURE_OPENAI_*`) kennt nur `chat`: mit `responses` bricht er ebenfalls mit Exit 3 ab. |
 | `AZURE_OPENAI_API_KEY` | aktiviert den Azure-Pfad |
 | `AZURE_OPENAI_ENDPOINT` | Azure-Endpoint-URL |
 | `AZURE_OPENAI_DEPLOYMENT` | Name des Azure-Deployments |
@@ -156,6 +157,17 @@ Stufen verfügbar sind, hängt vom Deployment ab. Bei `OPENAI_REASONING_EFFORT`
 werden Leerzeichen am Rand entfernt. Ein leerer Wert gilt als ungesetzt.
 Das CLI-Flag hat Vorrang. Lehnt der Endpunkt die explizite Denktiefe ab,
 nennt der Fehler die Quelle. Die Anfrage wird ohne Wechsel der Denktiefe beendet.
+
+Manche Reasoning-Modelle nehmen Werkzeuge zusammen mit einer Denktiefe nur über die
+**Responses API** an; Chat Completions antwortet dann mit HTTP 400 („… use
+/v1/responses …"), und agentkit schlägt im Fehler `--wire-api responses` vor (nicht auf
+dem Azure-Pfad, der nur Chat Completions spricht). Mit
+`--wire-api responses` (oder `OPENAI_WIRE_API=responses`) schickt der OpenAI-Pfad an
+`<OPENAI_BASE_URL>/responses` statt an `/chat/completions`; die Statuszeile zeigt dann
+`» Modell: openai/responses:<modell> …`. agentkit schickt jede Anfrage an die Responses API
+mit `store: false`. Ob und wie lange der Anbieter darüber hinaus Daten aufbewahrt oder
+protokolliert, hängt vom Anbieter und vom Konto ab. Die Reasoning-Items des Modells gehen nicht in
+den nächsten Schritt mit; Text, Tool-Aufrufe und Tool-Ergebnisse schon. Umgeschaltet wird nie automatisch.
 
 **Provider-Wahl** über `--provider`:
 

@@ -75,6 +75,9 @@ pub(super) struct Args {
     /// statt ein zweites Modell-Konzept einzuführen.
     pub(super) model: Option<String>,
     pub(super) reasoning_effort: Option<String>,
+    /// `--wire-api chat|responses`: Leitungsformat des OpenAI-Pfads. Wird wie
+    /// die Denktiefe auf die Umgebung abgebildet (`OPENAI_WIRE_API`).
+    pub(super) wire_api: Option<String>,
     /// `--resume`: die Sitzungen dieses Projekts auflisten und auswählen lassen.
     /// Nimmt bewusst KEINEN Pfad — dafür gibt es `--session <datei>`.
     pub(super) resume: bool,
@@ -269,6 +272,7 @@ impl Args {
             session: None,
             model: None,
             reasoning_effort: None,
+            wire_api: None,
             notify: false,
             continue_last: false,
             resume: false,
@@ -416,13 +420,8 @@ impl Args {
                 OptId::Format => {
                     // `stream_json` gilt als Schreibweise von `stream-json`,
                     // die Meldung nennt nur die eine.
-                    let norm = v.trim().to_lowercase().replace('_', "-");
-                    if !opt.werte.contains(&norm.as_str()) {
-                        return Err(format!(
-                            "--format: unbekanntes Format »{v}« — gültig: {}.",
-                            opt.werte.join(", ")
-                        ));
-                    }
+                    let normalized = v.trim().to_lowercase().replace('_', "-");
+                    check_value(opt, &v, &normalized, "unbekanntes Format")?;
                     a.set_format(&v)
                 }
                 OptId::DryRun => a.dry_run = true,
@@ -442,6 +441,11 @@ impl Args {
                         return Err("--reasoning-effort braucht eine Stufe".into());
                     }
                     a.reasoning_effort = Some(v.trim().to_owned());
+                }
+                OptId::WireApi => {
+                    let normalized = v.trim().to_lowercase();
+                    check_value(opt, &v, &normalized, "unbekannter Wert")?;
+                    a.wire_api = Some(normalized);
                 }
                 OptId::Notify => a.notify = true,
                 OptId::Continue => a.continue_last = true,
@@ -621,6 +625,7 @@ enum OptId {
     Session,
     Model,
     ReasoningEffort,
+    WireApi,
     Notify,
     Continue,
     Resume,
@@ -717,6 +722,7 @@ pub(super) const OPTIONEN: &[Opt] = &[
     Opt { id: OptId::Session, namen: &["--session"], wert: Pflicht, sicht: Hilfe, werte: &[] },
     Opt { id: OptId::Model, namen: &["--model"], wert: Pflicht, sicht: Hilfe, werte: &[] },
     Opt { id: OptId::ReasoningEffort, namen: &["--reasoning-effort"], wert: Pflicht, sicht: Hilfe, werte: &[] },
+    Opt { id: OptId::WireApi, namen: &["--wire-api"], wert: Pflicht, sicht: Hilfe, werte: &["chat", "responses"] },
     Opt { id: OptId::Notify, namen: &["--notify"], wert: Ohne, sicht: Hilfe, werte: &[] },
     Opt { id: OptId::Continue, namen: &["--continue", "-c"], wert: Ohne, sicht: Hilfe, werte: &[] },
     Opt { id: OptId::Resume, namen: &["--resume"], wert: Optional, sicht: Hilfe, werte: &[] },
@@ -753,6 +759,19 @@ pub(super) const OPTIONEN: &[Opt] = &[
     Opt { id: OptId::SystemFile, namen: &["--system-file"], wert: Pflicht, sicht: Hilfe, werte: &[] },
     Opt { id: OptId::Profile, namen: &["--profile"], wert: Pflicht, sicht: Hilfe, werte: &[] },
 ];
+
+/// Prüft den normalisierten Wert `normalized` gegen `opt.werte`; die Meldung nennt
+/// den Wert, wie er eingegeben wurde (`raw`), und alle gültigen.
+fn check_value(opt: &Opt, raw: &str, normalized: &str, what: &str) -> Result<(), String> {
+    if opt.werte.contains(&normalized) {
+        return Ok(());
+    }
+    Err(format!(
+        "{}: {what} »{raw}« — gültig: {}.",
+        opt.namen[0],
+        opt.werte.join(", ")
+    ))
+}
 
 /// Die Zeile zu einem Optionsnamen (`None`: keine Option des Hauptparsers).
 fn finde(name: &str) -> Option<&'static Opt> {
@@ -1497,6 +1516,16 @@ mod tests {
         );
     }
 
+    /// Ein Tippfehler im Leitungsformat fällt nicht still auf `chat` zurück.
+    #[test]
+    fn unknown_wire_api_is_rejected() {
+        let e = parse_fehler(&["--wire-api", "response", "x"]);
+        assert_eq!(
+            e,
+            "--wire-api: unbekannter Wert »response« — gültig: chat, responses."
+        );
+    }
+
     /// Die Tabelle darf dem Parser nicht davonlaufen: jeder Name ist bekannt
     /// und steht nur einmal da, genau die mit Pflichtwert verlangen einen,
     /// eine Option ohne Wert lässt das nächste Token als Auftrag stehen, und
@@ -1618,6 +1647,7 @@ mod tests {
             "continue_last" => format!("{:?}", a.continue_last),
             "notify" => format!("{:?}", a.notify),
             "reasoning_effort" => format!("{:?}", a.reasoning_effort),
+            "wire_api" => format!("{:?}", a.wire_api),
             "resume" => format!("{:?}", a.resume),
             "ctx" => format!("{:?}", a.ctx),
             "no_ctx" => format!("{:?}", a.no_ctx),
@@ -1692,6 +1722,7 @@ mod tests {
         (&["--no-mcp"], &[("no_mcp", "true")]),
         (&["--session", "s.json"], &[("session", r#"Some("s.json")"#), ("resume", "false")]),
         (&["--reasoning-effort", " high "], &[("reasoning_effort", r#"Some("high")"#)]),
+        (&["--wire-api", " Responses "], &[("wire_api", r#"Some("responses")"#)]),
         (&["--notify"], &[("notify", "true")]),
         (&["--continue"], &[("continue_last", "true")]),
         (&["-c"], &[("continue_last", "true")]),

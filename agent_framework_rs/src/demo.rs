@@ -59,37 +59,39 @@ fn select(
         #[cfg(feature = "openai")]
         {
             if std::env::var("AZURE_OPENAI_API_KEY").is_ok() {
-                if let Ok(mut llm) = crate::azure_from_env() {
-                    if let Some(fmt) = openai_format {
-                        llm = llm.with_response_format(fmt.clone());
+                match crate::azure_from_env() {
+                    Ok(mut llm) => {
+                        if let Some(fmt) = openai_format {
+                            llm = llm.with_response_format(fmt.clone());
+                        }
+                        let label = llm.label();
+                        return (
+                            Arc::new(llm.with_cli_reasoning_effort(reasoning_effort)),
+                            label,
+                        );
                     }
-                    let dep =
-                        std::env::var("AZURE_OPENAI_DEPLOYMENT").unwrap_or_else(|_| "?".into());
-                    return (
-                        Arc::new(llm.with_cli_reasoning_effort(reasoning_effort)),
-                        format!("azure:{dep}"),
-                    );
+                    // Eingerichtet, aber unbrauchbar (z. B. --wire-api responses):
+                    // nicht kommentarlos beim nächsten Anbieter landen.
+                    Err(e) => eprintln!("[WARN] Azure-Pfad übersprungen: {e}"),
                 }
             }
             // OPENAI_BASE_URL allein reicht: lokale OpenAI-kompatible Server
             // (Ollama, LM Studio, vLLM, …) brauchen keinen API-Key.
             if std::env::var("OPENAI_API_KEY").is_ok() || std::env::var("OPENAI_BASE_URL").is_ok() {
-                if let Ok(mut llm) = crate::openai_from_env() {
-                    if let Some(fmt) = openai_format {
-                        llm = llm.with_response_format(fmt.clone());
-                    }
-                    let model =
-                        std::env::var("OPENAI_MODEL").unwrap_or_else(|_| "gpt-4o-mini".into());
-                    let label = match std::env::var("OPENAI_BASE_URL") {
-                        Ok(base) if !base.trim().is_empty() => {
-                            format!("openai:{model} @ {}", base.trim())
+                match crate::openai_from_env() {
+                    Ok(mut llm) => {
+                        if let Some(fmt) = openai_format {
+                            llm = llm.with_response_format(fmt.clone());
                         }
-                        _ => format!("openai:{model}"),
-                    };
-                    return (
-                        Arc::new(llm.with_cli_reasoning_effort(reasoning_effort)),
-                        label,
-                    );
+                        let label = llm.label();
+                        return (
+                            Arc::new(llm.with_cli_reasoning_effort(reasoning_effort)),
+                            label,
+                        );
+                    }
+                    // Eingerichtet, aber unbrauchbar (z. B. Tippfehler in
+                    // OPENAI_WIRE_API): nicht kommentarlos beim nächsten Anbieter landen.
+                    Err(e) => eprintln!("[WARN] OpenAI-Pfad übersprungen: {e}"),
                 }
             }
             // Anthropic hinter Azure/OpenAI: wer beides eingerichtet hat, soll
@@ -126,10 +128,10 @@ pub fn build_llm_provider(
                 if let Some(fmt) = fmt {
                     llm = llm.with_response_format(fmt);
                 }
-                let dep = std::env::var("AZURE_OPENAI_DEPLOYMENT").unwrap_or_else(|_| "?".into());
+                let label = llm.label();
                 Ok((
                     Arc::new(llm.with_cli_reasoning_effort(reasoning_effort)),
-                    format!("azure:{dep}"),
+                    label,
                 ))
             }
             "openai" => {
@@ -137,14 +139,7 @@ pub fn build_llm_provider(
                 if let Some(fmt) = fmt {
                     llm = llm.with_response_format(fmt);
                 }
-                let model = std::env::var("OPENAI_MODEL").unwrap_or_else(|_| "gpt-4o-mini".into());
-                // Lokale OpenAI-kompatible Server im Label kenntlich machen.
-                let label = match std::env::var("OPENAI_BASE_URL") {
-                    Ok(base) if !base.trim().is_empty() => {
-                        format!("openai:{model} @ {}", base.trim())
-                    }
-                    _ => format!("openai:{model}"),
-                };
+                let label = llm.label();
                 Ok((
                     Arc::new(llm.with_cli_reasoning_effort(reasoning_effort)),
                     label,

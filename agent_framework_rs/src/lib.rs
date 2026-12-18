@@ -150,7 +150,7 @@ pub use mcp::{
 
 #[cfg(feature = "openai")]
 pub use llm::{
-    anthropic_from_env, azure_from_env, openai_from_env, AnthropicLlm, OpenAiLlm,
+    anthropic_from_env, azure_from_env, openai_from_env, AnthropicLlm, OpenAiLlm, WireApi,
     ANTHROPIC_DEFAULT_MODEL,
 };
 

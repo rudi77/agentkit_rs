@@ -310,6 +310,10 @@ fn main() -> std::io::Result<()> {
         }
         // Vor dem Lückentest: `--model` liefert z. B. das Azure-Deployment.
         apply_model_override(&args);
+        #[cfg(feature = "openai")]
+        if !args.demo {
+            aufbau::exit_on_wire_api_error(&args.provider);
+        }
         let luecke = (!args.demo)
             .then(|| provider_luecke(&args.provider))
             .flatten();
@@ -874,7 +878,13 @@ mod tests {
     #[test]
     fn abweichungs_inventar_optionen() {
         // Fehlt in allen vier Completions.
-        const COMPLETIONS_LUECKE: &[&str] = &["--add-dir", "--allow-read", "--usage-file", "--ws"];
+        const COMPLETIONS_LUECKE: &[&str] = &[
+            "--add-dir",
+            "--allow-read",
+            "--usage-file",
+            "--wire-api",
+            "--ws",
+        ];
         let versteckt: Vec<&str> = OPTIONEN
             .iter()
             .filter(|o| matches!(o.sicht, Sicht::Versteckt))

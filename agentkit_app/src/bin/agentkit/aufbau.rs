@@ -62,6 +62,45 @@ pub(super) fn apply_reasoning_effort(args: &Args) {
     }
 }
 
+/// `--wire-api` schlägt `OPENAI_WIRE_API` aus Umgebung, `.env` und Config —
+/// und gilt so auch für Sub-Agenten, `/model` und gestartete Prozesse.
+pub(super) fn apply_wire_api(args: &Args) {
+    if let Some(wire) = &args.wire_api {
+        std::env::set_var("OPENAI_WIRE_API", wire);
+    }
+}
+
+/// Ein ungültiges `OPENAI_WIRE_API` — oder `responses` auf dem Azure-Pfad —
+/// beendet den Prozess (Exit 3), aber nur, wenn das LLM den OpenAI- oder
+/// Azure-Pfad nimmt. Sonst landete die automatische Auswahl still beim
+/// nächsten Anbieter oder im Demo-Modus. Welcher Pfad: wie
+/// [`agentkit::demo::build_llm_for_cli`] — Azure, sobald sein Key gesetzt ist.
+/// Läuft vor dem Lückentest des Hauptpfads (sonst hieße der Fehler „nicht
+/// eingerichtet") und in [`build_llm`] (auch für `agentkit work`).
+#[cfg(feature = "openai")]
+pub(super) fn exit_on_wire_api_error(provider: &str) {
+    let set = |k: &str| std::env::var(k).is_ok();
+    let azure = match provider {
+        "azure" => true,
+        "openai" => false,
+        "anthropic" | "demo" => return,
+        // auto: Azure -> OpenAI -> Anthropic -> Demo.
+        _ if set("AZURE_OPENAI_API_KEY") => true,
+        _ if set("OPENAI_API_KEY") || set("OPENAI_BASE_URL") => false,
+        _ => return,
+    };
+    let wire = agentkit::WireApi::from_env();
+    let checked = if azure {
+        wire.and_then(agentkit::WireApi::check_azure)
+    } else {
+        wire.map(|_| ())
+    };
+    if let Err(e) = checked {
+        eprintln!("[ERROR] {e}");
+        std::process::exit(agentkit::ExitCode::ContextError.code());
+    }
+}
+
 /// `--model NAME` mit einem Namen aus dem `models`-Block der `config.json`:
 /// der Eintrag bestimmt Anbieter UND Modell. Jeder andere Name bleibt, was er
 /// war — der rohe Modellname für den gewählten Anbieter.
@@ -115,6 +154,8 @@ pub(super) fn build_llm(
     if force_demo || provider == "demo" {
         return agentkit::demo::build_llm(true);
     }
+    #[cfg(feature = "openai")]
+    exit_on_wire_api_error(provider);
     #[cfg(feature = "openai")]
     if matches!(provider, "azure" | "openai" | "anthropic") {
         match agentkit::demo::build_llm_provider(provider, schema, reasoning_effort) {

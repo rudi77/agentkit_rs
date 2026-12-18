@@ -35,7 +35,7 @@ use std::sync::{Arc, Mutex};
 use serde_json::{json, Value};
 
 use super::openai::{describe_error, http_agent};
-use super::{Chunk, ChunkStream, Delta, Llm, Message, ToolCallDelta, Usage};
+use super::{text_of, Chunk, ChunkStream, Delta, Llm, Message, ToolCallDelta, Usage};
 
 /// Modell, wenn `ANTHROPIC_MODEL` nicht gesetzt ist.
 pub const ANTHROPIC_DEFAULT_MODEL: &str = "claude-opus-5";
@@ -304,20 +304,6 @@ fn convert_tools(tools: &[Value]) -> Vec<Value> {
         last["cache_control"] = json!({"type": "ephemeral"});
     }
     out
-}
-
-/// Der Text einer OpenAI-Nachricht — `content` als String oder als Liste von
-/// Text-Teilen.
-fn text_of(m: &Value) -> String {
-    match &m["content"] {
-        Value::String(s) => s.clone(),
-        Value::Array(parts) => parts
-            .iter()
-            .filter_map(|p| p["text"].as_str())
-            .collect::<Vec<_>>()
-            .join("\n"),
-        _ => String::new(),
-    }
 }
 
 /// Verlauf (OpenAI-Format) → `(system, messages)` der Messages API.
