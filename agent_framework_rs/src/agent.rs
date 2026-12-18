@@ -1226,7 +1226,16 @@ impl Agent {
                     .iter()
                     .map(|aufruf| scope.spawn(|| run_one(aufruf)))
                     .collect();
-                handles.into_iter().map(|h| h.join().unwrap()).collect()
+                handles
+                    .into_iter()
+                    .map(|handle| {
+                        handle.join().unwrap_or_else(|_| {
+                            // Never send a worker's panic payload to the model.
+                            let error = "Tool panicked".to_string();
+                            (format!("ERROR: {error}"), Some(error))
+                        })
+                    })
+                    .collect()
             })
         } else {
             aufrufe.iter().map(run_one).collect()
@@ -1911,6 +1920,49 @@ mod tests {
             .build();
         agent.run("check");
         assert!(!agent.run_handle().geprueft());
+    }
+
+    #[test]
+    fn parallel_tool_panic_preserves_call_ids_and_completes_the_run() {
+        let mut tools = ToolRegistry::new();
+        tools.add("broken", "", json!({}), |_| panic!("private details"));
+        tools.add("healthy", "", json!({}), |_| Ok("ok".into()));
+        let llm = Arc::new(crate::testing::FakeLlm::new(vec![
+            vec![
+                Chunk::tool(0, "a", "broken", "{}"),
+                Chunk::tool(1, "b", "healthy", "{}"),
+            ],
+            vec![Chunk::text("finished")],
+        ]));
+        let mut agent = Agent::builder(llm.clone())
+            .tools(tools)
+            .parallel_tools(true)
+            .build();
+        let bus = EventBus::new();
+        let events = bus.subscribe();
+        assert_eq!(agent.run_on_bus("run", &bus, 1, None, ""), "finished");
+
+        let events: Vec<_> = events
+            .try_iter()
+            .filter(|ev| matches!(ev.etype, ERROR | TOOL_RESULT | DONE))
+            .map(|ev| (ev.etype, ev.call_id))
+            .collect();
+        assert_eq!(
+            events,
+            [
+                (ERROR, "a".into()),
+                (TOOL_RESULT, "a".into()),
+                (TOOL_RESULT, "b".into()),
+                (DONE, String::new()),
+            ]
+        );
+        let seen = llm.seen_messages.lock().unwrap();
+        let results: Vec<_> = seen[1].iter().filter(|m| m["role"] == "tool").collect();
+        assert_eq!(results.len(), 2);
+        assert_eq!(results[0]["tool_call_id"], "a");
+        assert_eq!(results[0]["content"], "ERROR: Tool panicked");
+        assert_eq!(results[1]["tool_call_id"], "b");
+        assert_eq!(results[1]["content"], "ok");
     }
 
     #[test]
