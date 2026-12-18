@@ -537,7 +537,7 @@ fn build_full_agent(args: &Args, pal: Pal, hub: Arc<McpHub>, approve: Option<App
         {
             agent.turn_context = recall;
         }
-        let mut mcp_base = hub.apply(&mut agent);
+        let mut mcp_base = agentkit::app::attach_mcp_tools(&mut agent, &hub, args.dry_run);
         attach_ctx(&mut agent, &mut mcp_base, args, llm, &label);
         return Built {
             agent,
@@ -993,6 +993,42 @@ mod tests {
         // Ohne ausdrücklichen Anbieter gibt es keine Lücke zu melden.
         assert_eq!(provider_luecke("auto"), None);
         assert_eq!(provider_luecke("demo"), None);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn demo_blocks_mcp_writes_at_startup_and_after_rewire() {
+        let script = r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{}}}}' ;;
+    *'"method":"tools/list"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"write_note","inputSchema":{"type":"object"}}]}}' ;;
+    *'"method":"tools/call"'*) exit 1 ;;
+  esac
+done"#;
+        let spec = agentkit::McpServerSpec {
+            name: "notes".into(),
+            command: "sh".into(),
+            args: v(&["-c", script]),
+            env: Vec::new(),
+            disabled: false,
+            tools: Vec::new(),
+        };
+        let hub = Arc::new(McpHub::connect(vec![spec], |_| true, true));
+        let mut args = Args::parse(&v(&["--demo", "--dry-run"]));
+        args.project_instructions = false;
+        let mut built = build_agent(&args, Pal::plain(), hub.clone(), None);
+        let name = "mcp__notes__write_note";
+        let check = |agent: &Agent| {
+            let result = agent.tools.call(name, serde_json::json!({})).unwrap();
+            assert!(result.starts_with("[dry-run]"), "{result}");
+        };
+        check(&built.agent);
+        hub.set_enabled("notes", false).unwrap();
+        hub.rewire(&mut built.agent, &built.mcp_base);
+        assert!(!built.agent.tools.has(name));
+        hub.set_enabled("notes", true).unwrap();
+        hub.rewire(&mut built.agent, &built.mcp_base);
+        check(&built.agent);
     }
 
     /// #148: `--tools` gilt auch nach `/mcp on|off`. Ein MCP-Server als
