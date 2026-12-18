@@ -364,3 +364,13 @@ fn doctor_repair_on_a_healthy_bundle_changes_nothing_and_asks_nothing() {
     assert!(output.contains("No unreadable documents"), "{output}");
     assert!(output.contains("Keine Auffälligkeiten"), "{output}");
 }
+
+#[test]
+fn doctor_repair_ignores_a_directory_without_bundle_index() {
+    let env = Umgebung::neu("repair_no_index");
+    let (one, two) = plant_empty_documents(&env.projekt());
+    // Doctor itself may still report the missing index; only the repair is checked.
+    let (_, output) = env.graph(&["doctor", "--repair"], false);
+    assert!(output.contains("No unreadable documents"), "{output}");
+    assert!(one.exists() && two.exists());
+}

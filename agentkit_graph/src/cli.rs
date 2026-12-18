@@ -439,6 +439,11 @@ fn quarantine(cli: &mut GraphCli, out: &mut dyn Write) -> Result<(), String> {
     bundles.extend(cli.user_dir.clone().map(|dir| ("Benutzer", dir)));
     let mut broken = Vec::new();
     for (label, dir) in &bundles {
+        // Same rule as `GraphStore::quarantine_broken_documents`: without an
+        // index the directory is not a bundle, so nothing is named or moved.
+        if !dir.join(crate::BUNDLE_INDEX).exists() {
+            continue;
+        }
         for (path, _) in crate::okf::bundle::broken_documents(dir).unwrap_or_default() {
             broken.push(format!("{label}: {}", path.display()));
         }
