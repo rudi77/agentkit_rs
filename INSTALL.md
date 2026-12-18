@@ -136,6 +136,14 @@ Feature-Satz:
 | `agentkit-cli-windows-x86_64.exe` | Windows | `pdf ctxman tiktoken graph work viz` | **Skripte, Pipelines, CI** — ohne `ratatui`, schlanker |
 | `agentkit-cli-linux-x86_64`       | Linux   | `pdf ctxman tiktoken graph work viz` | dito |
 
+Every release also carries a `SHA256SUMS` file with the SHA-256 of each asset. The setup
+script (`scripts/agentkit_setup.ps1`) and the GitHub Action (`action.yml`) verify their
+download against it and abort on a mismatch; a release without that file only produces a
+warning. To check a manual download: `sha256sum -c --ignore-missing SHA256SUMS`. For
+reproducible installs pin a release tag (`-Version v0.11.0`, Action input `version`) instead
+of `latest`. The file lives in the same release as the binaries, so it guards against a
+corrupted or tampered download, not against a compromised release.
+
 Seit v0.13.1 enthalten alle Varianten das volle **Context-Management** (`ctxman`):
 Watermark-GC, verlustfreie Auslagerung großer Tool-Ergebnisse (`expand_context_ref`)
 und Snapshot-Resume über Prozessgrenzen. Es ist ohne Flag an: mit einer Sitzung liegt
