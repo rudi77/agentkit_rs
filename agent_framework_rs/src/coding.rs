@@ -39,6 +39,9 @@ pub const READ_ONLY_TOOLS: &[&str] = &[
 /// Code-Workspace praktisch nie Quelltext (Dumps, Modelle, Build-Artefakte).
 const GREP_MAX_FILE_BYTES: u64 = 2 * 1024 * 1024;
 
+/// Range reads also validate and fingerprint the entire file.
+const READ_FILE_MAX_BYTES: u64 = 8 * 1024 * 1024;
+
 /// So viel wird für die Binär-Erkennung vorab gelesen.
 const BINARY_SNIFF_BYTES: usize = 8000;
 
@@ -934,6 +937,7 @@ impl CodingTools {
         })
     }
 
+    /// Only regular files up to 8 MiB can be read or edited.
     /// Invalid UTF-8 is a soft tool error. A lossy copy could corrupt the
     /// original bytes if the model passes it back to `write_file`.
     pub fn read_file(&self, path: &str) -> Result<String, String> {
@@ -976,28 +980,28 @@ impl CodingTools {
         };
         let start = start.max(1);
         let ende = bis.unwrap_or(usize::MAX).max(start);
-        let zeilen: Vec<&str> = voll.lines().collect();
-        // Das Gedächtnis gilt je BEREICH: wer erst 1–50 und dann 200–250 liest,
-        // hat den zweiten Ausschnitt noch nie gesehen — „lies oben nach" wäre
-        // dort eine falsche Auskunft.
-        let bereich = format!("{path}:{start}-{}", ende.min(zeilen.len()));
-        let hinweis = self.vermerke_lesen(&bereich, &voll);
-        if start > zeilen.len() {
+        // A file of short lines could otherwise allocate millions of slices.
+        let line_count = voll.lines().count();
+        let ende = ende.min(line_count);
+        let bereich = format!("{path}:{start}-{ende}");
+        if start > line_count {
+            let hinweis = self.vermerke_lesen(&bereich, &voll);
             return Ok(format!(
                 "(Datei hat nur {} Zeilen, ab {start} kommt nichts mehr){hinweis}",
-                zeilen.len()
+                line_count
             ));
         }
-        let ende = ende.min(zeilen.len());
-        let ausschnitt: String = zeilen[start - 1..ende]
-            .iter()
-            .enumerate()
-            .map(|(i, z)| format!("{:>6}\t{z}\n", start + i))
-            .collect();
-        Ok(format!(
-            "{ausschnitt}(Zeilen {start}–{ende} von {}){hinweis}",
-            zeilen.len()
-        ))
+        use std::fmt::Write;
+        let mut output = String::new();
+        for (i, line) in voll.lines().enumerate().take(ende).skip(start - 1) {
+            writeln!(output, "{:>6}\t{line}", i + 1).unwrap();
+            if output.len() as u64 > READ_FILE_MAX_BYTES {
+                return Err("Numbered output exceeds 8 MiB. Request fewer lines.".into());
+            }
+        }
+        let hinweis = self.vermerke_lesen(&bereich, &voll);
+        write!(output, "(Zeilen {start}–{ende} von {line_count}){hinweis}").unwrap();
+        Ok(output)
     }
 
     /// Merkt sich, dass `path` mit diesem Inhalt gelesen wurde, und meldet
@@ -1208,10 +1212,16 @@ impl CodingTools {
                 "ERROR: '{snippet}…' kommt {count}× vor — bitte eindeutiger machen."
             ));
         }
-        self.checkpoint(&p, path);
-        // Atomar: ein direktes `fs::write` kürzt die Datei zuerst auf null — bei
-        // vollem Datenträger oder einem Kill blieb sie abgeschnitten zurück.
-        crate::config::write_atomic(&p, &text.replacen(old, new, 1)).map_err(|e| e.to_string())?;
+        let edited = text.replacen(old, new, 1);
+        // Checkpoint the exact input of the edit, without another unbounded read.
+        let previous = if text.len() <= CHECKPOINT_MAX_BYTES {
+            Vorzustand::Inhalt(text)
+        } else {
+            Vorzustand::NichtGesichert
+        };
+        self.store_checkpoint(path, previous);
+        // A direct write could leave a truncated file if the disk fills up.
+        crate::config::write_atomic(&p, &edited).map_err(|e| e.to_string())?;
         Ok(format!("{path} geändert."))
     }
 
@@ -1355,10 +1365,14 @@ impl CodingTools {
                 Err(_) => Vorzustand::NichtGesichert,
             },
         };
+        self.store_checkpoint(anzeige, vorher);
+    }
+
+    fn store_checkpoint(&self, path: &str, previous: Vorzustand) {
         let mut cps = self.checkpoints.lock().unwrap();
         cps.push(Checkpoint {
-            pfad: anzeige.to_string(),
-            vorher,
+            pfad: path.to_string(),
+            vorher: previous,
         });
         trim_checkpoints(&mut cps);
     }
@@ -2326,10 +2340,33 @@ du zum Prüfen einen eigenen Test, lege ihn unter einem NICHT geschützten Namen
     )
 }
 
-/// Keep decoding failures separate from I/O errors and from real file
-/// content, which may itself start with `ERROR:`.
 fn read_utf8(path: &Path) -> Result<Option<String>, String> {
-    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    // Opening a FIFO can block before a single byte is read.
+    let metadata = std::fs::metadata(path).map_err(|e| e.to_string())?;
+    if !metadata.is_file() {
+        return Err("Expected a regular file.".into());
+    }
+    let limit = READ_FILE_MAX_BYTES;
+    if metadata.len() > limit {
+        return Err(format!("File exceeds the {limit}-byte limit."));
+    }
+    let file = std::fs::File::open(path).map_err(|e| e.to_string())?;
+    read_bounded_utf8(file, limit)
+}
+
+/// A file can grow after the metadata check. Probe one extra byte so an edit
+/// never replaces a file with a truncated prefix. Invalid UTF-8 stays distinct
+/// from I/O errors and from real file content starting with `ERROR:`.
+fn read_bounded_utf8(reader: impl std::io::Read, limit: u64) -> Result<Option<String>, String> {
+    use std::io::Read;
+    let mut bytes = Vec::new();
+    reader
+        .take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|e| e.to_string())?;
+    if bytes.len() as u64 > limit {
+        return Err(format!("File exceeds the {limit}-byte limit."));
+    }
     Ok(String::from_utf8(bytes).ok())
 }
 
@@ -2972,6 +3009,75 @@ mod tests {
         let result = ct.grep("needle", ".", "**/*.txt", 1).unwrap();
         assert_eq!(result.lines().next(), Some("(Skipped files over 2 MiB: 2)"));
         assert!(result.contains("e.txt:1: needle"), "{result}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn bounded_read_rejects_growth_instead_of_returning_a_prefix() {
+        let exact = read_bounded_utf8(&b"abcd"[..], 4).unwrap();
+        assert_eq!(exact.as_deref(), Some("abcd"));
+        let mut growing = &b"abcdef"[..];
+        assert!(read_bounded_utf8(&mut growing, 4).is_err());
+        assert_eq!(growing, b"f");
+    }
+
+    #[test]
+    fn oversized_files_are_neither_cached_nor_edited() {
+        let dir = temp_ws("read_size");
+        let ct = CodingTools::new(dir.to_str().unwrap(), false);
+        let path = dir.join("large.txt");
+        std::fs::write(&path, "old").unwrap();
+        let size = READ_FILE_MAX_BYTES + 1;
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&path)
+            .unwrap()
+            .set_len(size)
+            .unwrap();
+
+        assert!(ct.read_file("large.txt").is_err());
+        assert!(ct.read_file_range("large.txt", None, Some(1)).is_err());
+        assert!(ct.gelesen.lock().unwrap().is_empty());
+        assert!(ct.edit_file("large.txt", "old", "new").is_err());
+        assert_eq!(ct.checkpoint_count(), 0);
+        assert_eq!(std::fs::metadata(&path).unwrap().len(), size);
+        assert!(std::fs::read(&path).unwrap().starts_with(b"old"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn numbered_output_is_bounded_even_for_many_empty_lines() {
+        let dir = temp_ws("read_lines");
+        let ct = CodingTools::new(dir.to_str().unwrap(), false);
+        let lines = READ_FILE_MAX_BYTES as usize / 8 + 1;
+        std::fs::write(dir.join("lines.txt"), "\n".repeat(lines)).unwrap();
+        assert!(ct.read_file_range("lines.txt", Some(1), None).is_err());
+        assert!(ct.gelesen.lock().unwrap().is_empty());
+        let first = ct.read_file_range("lines.txt", None, Some(1)).unwrap();
+        assert!(first.starts_with("     1\t\n"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn read_and_edit_reject_a_fifo_without_waiting_for_a_writer() {
+        let dir = temp_ws("read_fifo");
+        let ct = CodingTools::new(dir.to_str().unwrap(), false);
+        let status = Command::new("mkfifo")
+            .arg(dir.join("pipe"))
+            .status()
+            .unwrap();
+        assert!(status.success());
+
+        // A regression must fail this test without hanging the test runner.
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            assert!(ct.read_file("pipe").is_err());
+            assert!(ct.read_file_range("pipe", None, Some(1)).is_err());
+            assert!(ct.edit_file("pipe", "old", "new").is_err());
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
         std::fs::remove_dir_all(&dir).ok();
     }
 
