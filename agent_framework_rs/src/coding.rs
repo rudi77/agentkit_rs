@@ -933,11 +933,11 @@ impl CodingTools {
         })
     }
 
+    /// Invalid UTF-8 is a soft tool error. A lossy copy could corrupt the
+    /// original bytes if the model passes it back to `write_file`.
     pub fn read_file(&self, path: &str) -> Result<String, String> {
         let p = self.safe_read(path)?;
-        // Wie Python (`errors="replace"`): ungültiges UTF-8 nicht als Fehler werten.
-        let bytes = std::fs::read(&p).map_err(|e| e.to_string())?;
-        Ok(String::from_utf8_lossy(&bytes).into_owned())
+        Ok(read_utf8(&p)?.unwrap_or_else(|| invalid_utf8(path)))
     }
 
     /// [`CodingTools::read_file`] mit optionalem Zeilenfenster und einem
@@ -962,7 +962,10 @@ impl CodingTools {
         von: Option<usize>,
         bis: Option<usize>,
     ) -> Result<String, String> {
-        let voll = self.read_file(path)?;
+        let p = self.safe_read(path)?;
+        let Some(voll) = read_utf8(&p)? else {
+            return Ok(invalid_utf8(path));
+        };
 
         // Nur 'bis' heißt „die ersten `bis` Zeilen" — vorher fiel es unter den
         // Tisch und es kam die ganze Datei.
@@ -1175,7 +1178,9 @@ impl CodingTools {
         if let Some(muster) = self.ist_geschuetzt(path) {
             return Ok(gesperrt_hinweis(path, &muster));
         }
-        let text = std::fs::read_to_string(&p).map_err(|e| e.to_string())?;
+        let Some(text) = read_utf8(&p)? else {
+            return Ok(invalid_utf8(path));
+        };
         let snippet: String = old.chars().take(50).collect();
         // Das Modell schreibt `\n`; in einer CRLF-Datei fand ein mehrzeiliges
         // `old` deshalb nie etwas, und ein eingesetztes `new` mischte die
@@ -2314,6 +2319,17 @@ du zum Prüfen einen eigenen Test, lege ihn unter einem NICHT geschützten Namen
     )
 }
 
+/// Keep decoding failures separate from I/O errors and from real file
+/// content, which may itself start with `ERROR:`.
+fn read_utf8(path: &Path) -> Result<Option<String>, String> {
+    let bytes = std::fs::read(path).map_err(|e| e.to_string())?;
+    Ok(String::from_utf8(bytes).ok())
+}
+
+fn invalid_utf8(path: &str) -> String {
+    format!("ERROR: {path} is not valid UTF-8. Use an encoding-aware tool to preserve its bytes.")
+}
+
 /// Liegt der Pfad in einem `.git`-Verzeichnis (oder ist er die `.git`-Datei
 /// eines Worktrees)?
 ///
@@ -2908,6 +2924,37 @@ mod tests {
             assert_eq!(ct.read_file(abs.to_str().unwrap()).unwrap(), "a");
         }
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn invalid_utf8_is_a_soft_error_even_for_a_valid_line_range() {
+        let dir = temp_ws("read_non_utf8");
+        let ct = CodingTools::new(dir.to_str().unwrap(), false);
+        std::fs::write(dir.join("a.txt"), b"valid\nGr\xfcne\n").unwrap();
+
+        let error = ct.read_file("a.txt").unwrap();
+        assert!(error.starts_with("ERROR:") && error.contains("UTF-8"));
+        assert_eq!(ct.read_file_range("a.txt", None, None).unwrap(), error);
+        let first = ct.read_file_range("a.txt", Some(1), Some(1)).unwrap();
+        assert_eq!(first, error);
+        assert!(ct.gelesen.lock().unwrap().is_empty());
+        assert!(ct.read_file("missing.txt").is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn edit_rejects_invalid_utf8_before_checkpoint_or_write() {
+        let dir = temp_ws("edit_non_utf8");
+        let ct = CodingTools::new(dir.to_str().unwrap(), false);
+        let original: &[u8] = b"old\nGr\xfcne\n";
+        std::fs::write(dir.join("a.txt"), original).unwrap();
+
+        let error = ct.edit_file("a.txt", "old", "new").unwrap();
+        assert!(error.starts_with("ERROR:") && error.contains("UTF-8"));
+        assert_eq!(std::fs::read(dir.join("a.txt")).unwrap(), original);
+        assert_eq!(ct.checkpoint_count(), 0);
+        assert!(ct.edit_file("missing.txt", "old", "new").is_err());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// `edit_file` in einer CRLF-Datei: ein `old` mit `\n` wird gefunden, und
