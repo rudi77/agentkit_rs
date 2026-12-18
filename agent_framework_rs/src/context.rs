@@ -113,12 +113,10 @@ fn major_then_minor(s: &mut ContextSession) -> bool {
 /// den Kürzungshinweis.
 const MAX_INLINE_BYTES: usize = 1_048_576 - 256;
 
-/// Hängt Segmente an und kürzt dabei zu großen Inline-Inhalt sichtbar, statt den
-/// ganzen Batch am 1-MiB-Limit scheitern zu lassen: ein verschluckter Append ließe
-/// die Nachricht lautlos verschwinden (oder ein Tool-Ergebnis später als
-/// „abgebrochen" erscheinen). Der Blob-Pfad wäre hier keine Hilfe — sein Inhalt
-/// käme über `expand_context_ref` am selben Limit nicht mehr zurück.
-fn append_fitted(s: &mut ContextSession, mut reqs: Vec<AppendRequest>) {
+/// Preserve the existing visible truncation for oversized inline messages.
+/// The add_* methods cannot return errors, so remember a failed batch until
+/// reset. Rendering or saving a partial history would silently lose messages.
+fn append_fitted(ctx: &ManagedContext, mut reqs: Vec<AppendRequest>) {
     for req in &mut reqs {
         if let AppendContent::Inline(content) = &mut req.content {
             let total = content.len();
@@ -134,7 +132,14 @@ fn append_fitted(s: &mut ContextSession, mut reqs: Vec<AppendRequest>) {
             }
         }
     }
-    let _ = s.append_segments(reqs);
+    let mut session = ctx.session.lock().unwrap();
+    let mut error = ctx.append_error.lock().unwrap();
+    if error.is_some() {
+        return;
+    }
+    if let Err(e) = session.append_segments(reqs) {
+        *error = Some(format!("Failed to append to managed context: {e}"));
+    }
 }
 
 impl ManagedContextConfig {
@@ -233,6 +238,8 @@ pub struct SegmentStat {
 #[derive(Clone)]
 pub struct ManagedContext {
     session: Arc<Mutex<ContextSession>>,
+    // Always lock the session first. All clones observe the same failure.
+    append_error: Arc<Mutex<Option<String>>>,
     snapshot_path: PathBuf,
     /// true ⇔ die Session wurde aus einem Snapshot fortgesetzt (dann gilt die
     /// damals eingefrorene Policy, nicht die beim Start übergebene).
@@ -358,6 +365,7 @@ impl ManagedContext {
             snapshot_path,
             resumed,
             abgeholt: Arc::default(),
+            append_error: Arc::default(),
             tokenizer,
             fact_listener,
             services,
@@ -383,6 +391,7 @@ impl ManagedContext {
                 .map(str::to_string);
             let policy = s.session().policy().clone();
             *s = ContextSession::new(policy, (self.services)()?);
+            *self.append_error.lock().unwrap() = None;
             system
         };
         self.abgeholt.lock().unwrap().clear();
@@ -439,6 +448,7 @@ impl ManagedContext {
             resumed: false,
             tokenizer,
             abgeholt: Arc::default(),
+            append_error: Arc::default(),
         })
     }
 
@@ -486,9 +496,8 @@ impl ManagedContext {
 
     /// Hängt die User-Nachricht (den Auftrag) an.
     pub fn add_user(&self, text: &str) {
-        let mut s = self.session.lock().unwrap();
         append_fitted(
-            &mut s,
+            self,
             vec![AppendRequest::inline("user_msg", Some(Role::User), text)],
         );
     }
@@ -519,8 +528,7 @@ impl ManagedContext {
         if reqs.is_empty() {
             return;
         }
-        let mut s = self.session.lock().unwrap();
-        append_fitted(&mut s, reqs);
+        append_fitted(self, reqs);
     }
 
     /// Spielt einen bereits vorhandenen Verlauf (Provider-Messages, wie ihn
@@ -642,8 +650,7 @@ impl ManagedContext {
                 });
             }
         }
-        let mut s = self.session.lock().unwrap();
-        append_fitted(&mut s, reqs);
+        append_fitted(self, reqs);
     }
 
     /// Rendert die Provider-Messages für den nächsten Modell-Call (OpenAI-Format)
@@ -660,6 +667,9 @@ impl ManagedContext {
     /// Lauf zu beenden.
     pub fn render(&self) -> Result<Vec<Value>, RenderError> {
         let mut s = self.session.lock().unwrap();
+        if let Some(error) = self.append_error.lock().unwrap().as_ref() {
+            return Err(RenderError::Failed(error.clone()));
+        }
         let opts = |advance: bool| RenderOptions {
             provider: "openai".to_string(),
             scope: RenderScope::Path,
@@ -853,38 +863,63 @@ impl ManagedContext {
         (stats, budget)
     }
 
-    /// Page Fault: holt ein externalisiertes Segment zurück. Weiche Fehler
-    /// (`ERROR: …`), damit sich das Modell selbst korrigiert.
+    /// Expand a reference once and return soft errors (`ERROR: …`).
+    /// The registered tool uses smaller pages so it can also reveal the tail.
     pub fn expand(&self, segment_id: &str) -> String {
+        self.expand_at(segment_id, None)
+    }
+
+    fn expand_at(&self, segment_id: &str, offset: Option<usize>) -> String {
         let Ok(id) = segment_id.trim().parse::<ulid::Ulid>() else {
-            return format!("ERROR: ungültige segment_id: {segment_id}");
+            return format!("ERROR: invalid segment_id: {segment_id}");
         };
         let mut s = self.session.lock().unwrap();
-        match s.expand_ref(id) {
-            Ok(out) => out.content,
+        // A tool response must fit the agent's own truncation limit, including
+        // the cursor. Keep the public single-shot API's existing 1 MiB limit.
+        let result = match offset {
+            Some(start) => s.expand_ref_page(id, start, crate::memory::TRUNCATE_LIMIT - 128),
+            None => s.expand_ref(id).map(|out| (out, None)),
+        };
+        match result {
+            Ok((out, None)) => out.content,
+            Ok((out, Some(next))) => format!(
+                "{}\n[Continue with expand_context_ref(segment_id=\"{id}\", offset={next})]",
+                out.content
+            ),
             Err(CtxmanError::RefGone { summary, .. }) => format!(
-                "ERROR: Inhalt nicht mehr verfügbar (evicted/kompaktiert). \
-                 Verbliebene Zusammenfassung: {}",
-                summary.unwrap_or_else(|| "(keine)".to_string())
+                "ERROR: content no longer available (evicted or compacted). \
+                 Remaining summary: {}",
+                summary.unwrap_or_else(|| "(none)".to_string())
             ),
             Err(e) => format!("ERROR: {e}"),
         }
     }
 
-    /// Bietet dem Agenten das `expand_context_ref`-Tool an (Page Fault, Spec §3.4).
+    /// Register `expand_context_ref` with an optional UTF-8 byte offset.
     pub fn register_tool(&self, registry: &mut ToolRegistry) {
         let me = self.clone();
         registry.add(
             "expand_context_ref",
-            "Holt einen ausgelagerten Kontext-Abschnitt vollständig zurück. Nutze die \
-             segment_id aus dem Hinweis '[content externalized — expand_context_ref(...)]'.",
-            json!({"type": "object",
-                   "properties": {"segment_id": {"type": "string",
-                       "description": "Die Segment-ID aus dem Externalisierungs-Hinweis."}},
-                   "required": ["segment_id"]}),
+            "Read an externalized context segment. Use the segment_id from the reference \
+             and the offset from the continuation notice to read further pages.",
+            json!({
+                "type": "object",
+                "properties": {
+                    "segment_id": {"type": "string"},
+                    "offset": {"type": "integer", "minimum": 0, "description": "UTF-8 byte index"}
+                },
+                "required": ["segment_id"]
+            }),
             move |args: Value| {
                 let sid = args.get("segment_id").and_then(Value::as_str).unwrap_or("");
-                Ok(me.expand(sid))
+                let offset = match args.get("offset") {
+                    None => 0,
+                    Some(v) => match v.as_u64().and_then(|n| usize::try_from(n).ok()) {
+                        Some(n) => n,
+                        None => return Ok("ERROR: offset must be a non-negative integer".into()),
+                    },
+                };
+                Ok(me.expand_at(sid, Some(offset)))
             },
         );
     }
@@ -896,10 +931,13 @@ impl ManagedContext {
     /// Zweig schriebe jeder Helfer-Turn eine `snapshot.json` ins aktuelle
     /// Verzeichnis.
     pub fn save(&self) -> Result<(), String> {
+        let s = self.session.lock().unwrap();
+        if let Some(error) = self.append_error.lock().unwrap().as_ref() {
+            return Err(error.clone());
+        }
         if self.snapshot_path.as_os_str().is_empty() {
             return Ok(());
         }
-        let s = self.session.lock().unwrap();
         s.save_to_file(&self.snapshot_path)
             .map_err(|e| e.to_string())
     }
@@ -1139,6 +1177,43 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
     use crate::testing::FakeLlm;
+
+    #[test]
+    fn append_failure_blocks_render_and_save_until_reset() {
+        let ctx = ManagedContext::ephemeral(50_000, Arc::new(FakeLlm::new(vec![]))).unwrap();
+        let other = ctx.clone();
+        let invalid = AppendRequest::inline("system_prompt", Some(Role::System), "forbidden");
+        append_fitted(&ctx, vec![invalid]);
+        assert!(matches!(other.render(), Err(RenderError::Failed(_))));
+        assert!(other.save().is_err());
+        other.reset().unwrap();
+        ctx.add_user("hello");
+        assert!(ctx.messages().is_ok());
+    }
+
+    #[test]
+    fn expansion_tool_returns_a_cursor_before_the_agent_truncates_the_page() {
+        let ctx = ManagedContext::ephemeral(50_000, Arc::new(FakeLlm::new(vec![]))).unwrap();
+        let mut tools = ToolRegistry::new();
+        ctx.register_tool(&mut tools);
+        let prefix = "x".repeat(crate::memory::TRUNCATE_LIMIT - 129);
+        let request = AppendRequest {
+            content: AppendContent::Blob {
+                content: format!("{prefix}💡end").into_bytes(),
+                content_type: "text/plain".into(),
+                summary: Some("summary".into()),
+            },
+            ..AppendRequest::inline("tool_result", Some(Role::User), "")
+        };
+        let id = ctx.session.lock().unwrap().append_segment(request).unwrap();
+        let mut args = json!({"segment_id": id.to_string()});
+        let first = tools.call("expand_context_ref", args.clone()).unwrap();
+        assert!(first.starts_with(&prefix));
+        assert!(first.contains(&format!("offset={}", prefix.len())));
+        assert!(first.len() <= crate::memory::TRUNCATE_LIMIT);
+        args["offset"] = json!(prefix.len());
+        assert_eq!(tools.call("expand_context_ref", args).unwrap(), "💡end");
+    }
 
     fn temp_dir(name: &str) -> PathBuf {
         let dir = std::env::temp_dir().join(format!("agentkit_ctx_{name}_{}", std::process::id()));
