@@ -29,7 +29,7 @@ use serde_json::Value;
 
 use ratatui::crossterm::event::{
     self, DisableBracketedPaste, DisableMouseCapture, EnableBracketedPaste, EnableMouseCapture,
-    Event, KeyCode, KeyEvent, KeyModifiers, MouseEventKind,
+    Event, KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseEventKind,
 };
 use ratatui::crossterm::execute;
 use ratatui::style::Color;
@@ -725,6 +725,8 @@ pub(crate) struct App {
     pub allow_anzahl: usize,
     pub pending: Option<ApprovalReq>,
     pub approval_sel: usize,
+    pub approval_armed: bool,
+    pub approval_page: u16,
 
     pub input: InputBuffer,
     pub history: PromptHistory,
@@ -827,6 +829,8 @@ impl App {
             allow_anzahl: crate::config::allow_liste().len(),
             pending: None,
             approval_sel: 0,
+            approval_armed: false,
+            approval_page: 0,
             input: InputBuffer::default(),
             history: PromptHistory::default(),
             paste_bis: None,
@@ -1086,6 +1090,13 @@ impl App {
             match event {
                 Event::Key(key) if ist_tastendruck(key) => {
                     if paste.is_some() {
+                        continue;
+                    }
+                    // A selection must be drawn before a separate Enter can confirm it.
+                    if self.pending.is_some()
+                        && key.code == KeyCode::Enter
+                        && (key.kind != KeyEventKind::Press || tasten.len() != 1)
+                    {
                         continue;
                     }
                     self.on_key(key.code, key.modifiers);
@@ -1446,26 +1457,31 @@ impl App {
     fn on_approval_key(&mut self, code: KeyCode) {
         let n = APPROVAL_CHOICES.len();
         match code {
-            KeyCode::Up => self.approval_sel = self.approval_sel.saturating_sub(1),
-            KeyCode::Down => self.approval_sel = (self.approval_sel + 1).min(n - 1),
-            KeyCode::Enter => match self.approval_sel {
+            KeyCode::Esc => self.answer_approval(false),
+            KeyCode::PageUp => self.approval_page = self.approval_page.saturating_sub(1),
+            KeyCode::PageDown => self.approval_page = self.approval_page.saturating_add(1),
+            KeyCode::Up | KeyCode::Down => {
+                self.approval_armed = true;
+                self.approval_sel = if code == KeyCode::Up {
+                    self.approval_sel.saturating_sub(1)
+                } else {
+                    (self.approval_sel + 1).min(n - 1)
+                };
+            }
+            // A prompt can arrive while the user is still typing, even just before Enter.
+            KeyCode::Enter if self.approval_armed => match self.approval_sel {
                 0 => self.answer_approval(true),
                 1 => {
                     self.set_mode(crate::SessionMode::Auto);
-                    self.set_toast("Auto-Modus aktiviert");
+                    self.set_toast("Auto mode enabled");
                     self.answer_approval(true);
                 }
                 _ => self.answer_approval(false),
             },
-            KeyCode::Char('j') | KeyCode::Char('J') | KeyCode::Char('y') | KeyCode::Char('Y') => {
-                self.answer_approval(true)
+            KeyCode::Char(_) => {
+                self.approval_armed = false;
+                self.approval_sel = 0;
             }
-            KeyCode::Char('a') | KeyCode::Char('A') => {
-                self.set_mode(crate::SessionMode::Auto);
-                self.set_toast("Auto-Modus aktiviert");
-                self.answer_approval(true);
-            }
-            KeyCode::Char('n') | KeyCode::Char('N') | KeyCode::Esc => self.answer_approval(false),
             _ => {}
         }
     }
@@ -1591,6 +1607,8 @@ impl App {
     fn answer_approval(&mut self, ok: bool) {
         if let Some((cmd, resp)) = self.pending.take() {
             self.approval_sel = 0;
+            self.approval_armed = false;
+            self.approval_page = 0;
             let _ = resp.send(ok);
             let short: String = cmd.chars().take(60).collect();
             let (text, color) = if ok {
@@ -2418,12 +2436,11 @@ impl App {
         }
         if let Ok((cmd, resp)) = self.approval_rx.try_recv() {
             self.end_assistant();
-            self.push(note_line(
-                &format!("⚠ Freigabe nötig — [j]a / [a]uto / [n]ein: {cmd}"),
-                self.theme.warning,
-            ));
+            self.push(note_line("⚠ Shell approval requested", self.theme.warning));
+            for line in cmd.split('\n') {
+                self.push(note_line(line, self.theme.warning));
+            }
             self.pending = Some((cmd, resp));
-            self.approval_sel = 0;
             self.follow = true;
             true
         } else {
@@ -3664,6 +3681,53 @@ done"#;
             .collect();
         assert!(keys.len() >= PASTE_MIN_MIT_ENTER);
         assert_eq!(coalesce_paste(&keys, false), Some(text.to_string()));
+    }
+
+    #[test]
+    fn typing_cannot_approve_a_shell_command_or_enable_auto_mode() {
+        let mut app = app_bereit();
+        let (tx, rx) = mpsc::channel();
+        app.pending = Some(("cargo test".into(), tx));
+        for c in "jJyYaAnN".chars() {
+            app.on_key(KeyCode::Char(c), KeyModifiers::NONE);
+        }
+        app.on_key(KeyCode::Enter, KeyModifiers::NONE);
+        assert!(app.pending.is_some());
+        assert_eq!(app.mode(), crate::SessionMode::Ask);
+        let enter = Event::Key(taste(KeyCode::Enter));
+        app.on_events(&[Event::Key(taste(KeyCode::Up)), enter.clone()]);
+        assert!(app.pending.is_some());
+        let mut repeat = taste(KeyCode::Enter);
+        repeat.kind = KeyEventKind::Repeat;
+        app.on_events(&[Event::Key(repeat)]);
+        assert!(app.pending.is_some());
+        render_to_string(&mut app, 50, 8);
+        app.on_events(std::slice::from_ref(&enter));
+        assert!(app.pending.is_some());
+        render_to_string(&mut app, 80, 24);
+        app.on_key(KeyCode::Up, KeyModifiers::NONE);
+        render_to_string(&mut app, 80, 24);
+        app.on_events(&[enter]);
+        assert!(rx.try_recv().unwrap());
+        assert_eq!(app.mode(), crate::SessionMode::Ask);
+    }
+
+    #[test]
+    fn approval_preserves_line_breaks_and_pages_through_long_commands() {
+        let mut app = app_bereit();
+        let (tx, rx) = mpsc::channel();
+        let cmd = format!("first\n{}\nlast", "x".repeat(400));
+        app.pending = Some((cmd, tx));
+        let first = render_to_string(&mut app, 50, 20);
+        assert!(first.contains("first"));
+        assert!(!first.contains("last"));
+        for _ in 0..10 {
+            app.on_key(KeyCode::PageDown, KeyModifiers::NONE);
+        }
+        let last = render_to_string(&mut app, 50, 20);
+        assert!(last.contains("last"), "{last}");
+        app.on_key(KeyCode::Esc, KeyModifiers::NONE);
+        assert!(!rx.try_recv().unwrap());
     }
 
     #[test]
