@@ -19,6 +19,9 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, RwLock};
 
+mod shells;
+use shells::BackgroundShells;
+
 /// Read-only-Teilmenge der Coding-Tools (kein write/edit/run_shell). Praktisch für
 /// Sub-Agenten-Rollen, die nur erkunden oder begutachten dürfen (siehe `roles.rs`).
 /// Die git-Tools gehören dazu: ein `reviewer` braucht Diffs und Historie, ohne dafür
@@ -482,6 +485,13 @@ pub struct CodingTools {
     /// Schwarm-Mitglied, Work-Item-Agent — registriert seine Tools mit
     /// denselben Hooks.
     hooks: Arc<Hooks>,
+    /// Background shells (`shell_start`/`shell_output`/`shell_stop`), shared by
+    /// all clones like `checkpoints`: a sub-agent can poll a server its parent
+    /// started. Dropping the last clone kills what still runs.
+    shells: Arc<Mutex<BackgroundShells>>,
+    /// Register the background-shell tools? Off by default: the tool list the
+    /// model sees stays as it was.
+    background_shells: bool,
 }
 
 impl CodingTools {
@@ -523,7 +533,17 @@ impl CodingTools {
             read_roots: Arc::new(Vec::new()),
             add_dirs: Arc::new(RwLock::new(Vec::new())),
             hooks: Arc::new(Hooks::default()),
+            shells: Arc::new(Mutex::new(BackgroundShells::default())),
+            background_shells: false,
         }
+    }
+
+    /// Adds the background-shell tools `shell_start`, `shell_output` and
+    /// `shell_stop` to [`register`](Self::register). Call it BEFORE `register()`,
+    /// like [`Self::with_hooks`].
+    pub fn with_background_shells(mut self, on: bool) -> Self {
+        self.background_shells = on;
+        self
     }
 
     /// Setzt die Hooks (siehe [`crate::hooks`]). Wie [`Self::with_guardrails`]
@@ -1414,13 +1434,16 @@ impl CodingTools {
         })
     }
 
-    pub fn run_shell(&self, command: &str) -> Result<String, String> {
-        // Leitplanken VOR dem Freigabe-Callback: `-y` lebt im Callback, eine
-        // Sperre, die er aufheben könnte, wäre keine. Weiches `Ok(...)` wie bei
-        // der Ablehnung durch den Menschen — das Modell soll sich korrigieren,
-        // nicht der Lauf abbrechen.
+    /// Guardrails, protected paths and the approval callback for a shell
+    /// command. `Some(text)` = refused, `text` is the soft tool result.
+    /// Shared by `run_shell` and `shell_start`.
+    fn shell_vorpruefung(&self, command: &str) -> Option<String> {
+        // Guardrails BEFORE the approval callback: `-y` lives in the callback,
+        // and a block it could lift would be no block. The refusal is a soft
+        // result, like a refusal by the human: the model should correct itself,
+        // the run should not abort.
         if let Some(regel) = self.guardrails.verbietet(command) {
-            return Ok(format!(
+            return Some(format!(
                 "ABGELEHNT durch eine Leitplanke der Projekt-Instruktionen: »{regel}«. \
                  Diese Sperre gilt auch mit --yes — such einen anderen Weg."
             ));
@@ -1429,7 +1452,7 @@ impl CodingTools {
         // `write_file`/`edit_file` bloß eine Umleitung (siehe
         // `shell_schreibt_geschuetztes`).
         if let Some(pfad) = self.shell_schreibt_geschuetztes(command) {
-            return Ok(format!(
+            return Some(format!(
                 "ERROR: Dieses Kommando schreibt auf {pfad}, und dieser Pfad ist in \
 diesem Lauf gesperrt — auch über die Shell. Lesen und Ausführen bleibt erlaubt \
 (z. B. Tests dort laufen lassen). Ändere den Quellcode, der das gewünschte \
@@ -1440,7 +1463,14 @@ Verhalten herstellt."
             && !self.guardrails.erlaubt(command)
             && !(self.inner.approve)(command)
         {
-            return Ok("ABGELEHNT vom Benutzer.".to_string());
+            return Some("ABGELEHNT vom Benutzer.".to_string());
+        }
+        None
+    }
+
+    pub fn run_shell(&self, command: &str) -> Result<String, String> {
+        if let Some(refused) = self.shell_vorpruefung(command) {
+            return Ok(refused);
         }
         let mut cmd = shell_command(command);
         cmd.current_dir(&self.inner.workspace);
@@ -1712,6 +1742,51 @@ Verhalten herstellt."
                     me.run_shell(command)
                 },
             );
+        }
+        if self.background_shells {
+            if want("shell_start") {
+                let me = self.clone();
+                registry.add(
+                    "shell_start",
+                    "Starts a long-running shell command (dev server, watcher, slow build) in \
+                     the background and returns its id at once. Same sandbox and approval as \
+                     run_shell. Read its output with shell_output, end it with shell_stop.",
+                    json!({"type": "object", "properties": {"command": {"type": "string"}},
+                           "required": ["command"]}),
+                    move |args: Value| {
+                        let command = args.get("command").and_then(Value::as_str).unwrap_or("");
+                        me.shell_start(command)
+                    },
+                );
+            }
+            if want("shell_output") {
+                let me = self.clone();
+                registry.add(
+                    "shell_output",
+                    "Shows whether a background shell still runs (or its exit code) and the \
+                     output it produced since the last call.",
+                    json!({"type": "object", "properties": {"id": {"type": "string"}},
+                           "required": ["id"]}),
+                    move |args: Value| {
+                        let id = args.get("id").and_then(Value::as_str).unwrap_or("");
+                        me.shell_output(id)
+                    },
+                );
+            }
+            if want("shell_stop") {
+                let me = self.clone();
+                registry.add(
+                    "shell_stop",
+                    "Stops a background shell together with the processes it started and \
+                     returns the rest of its output.",
+                    json!({"type": "object", "properties": {"id": {"type": "string"}},
+                           "required": ["id"]}),
+                    move |args: Value| {
+                        let id = args.get("id").and_then(Value::as_str).unwrap_or("");
+                        me.shell_stop(id)
+                    },
+                );
+            }
         }
 
         // Nur die Namen, die DIESER Aufruf registriert hat — eine Registry kann
@@ -2558,6 +2633,23 @@ fn kill_tree(child: &mut std::process::Child) {
     let _ = child.wait();
 }
 
+/// Starts a shell child the way every agent-run command is started: no
+/// inherited stdin, piped stdout/stderr, its own process group on Unix.
+fn spawn_piped(cmd: &mut Command) -> Result<std::process::Child, String> {
+    // Kein geerbtes stdin: im ACP-/MCP-Server-Modus ist das die Protokoll-Pipe —
+    // das Kind könnte JSON-RPC-Bytes daraus stehlen, und PowerShell wartet bei
+    // umgeleitetem stdin nach `-Command` auf ein EOF, das nie kommt.
+    cmd.stdin(std::process::Stdio::null());
+    cmd.stdout(std::process::Stdio::piped());
+    cmd.stderr(std::process::Stdio::piped());
+    // Eigene Prozessgruppe, damit `kill_tree` den ganzen Baum trifft. Folge:
+    // ein Ctrl-C im Terminal erreicht das Kind nicht mehr direkt — es endet
+    // über den Stop-Knopf (`cancel`), den der Ctrl-C-Handler setzt.
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(cmd, 0);
+    cmd.spawn().map_err(|e| e.to_string())
+}
+
 /// Führt ein Kommando mit Timeout und kooperativem Abbruch aus.
 ///
 /// Deshalb bleibt das `Child` hier und wandert nicht in einen Warte-Thread: nur so
@@ -2580,18 +2672,7 @@ pub(crate) fn run_with_timeout(
 ) -> Result<RunOutcome, String> {
     use std::time::{Duration, Instant};
 
-    // Kein geerbtes stdin: im ACP-/MCP-Server-Modus ist das die Protokoll-Pipe —
-    // das Kind könnte JSON-RPC-Bytes daraus stehlen, und PowerShell wartet bei
-    // umgeleitetem stdin nach `-Command` auf ein EOF, das nie kommt.
-    cmd.stdin(std::process::Stdio::null());
-    cmd.stdout(std::process::Stdio::piped());
-    cmd.stderr(std::process::Stdio::piped());
-    // Eigene Prozessgruppe, damit `kill_tree` den ganzen Baum trifft. Folge:
-    // ein Ctrl-C im Terminal erreicht das Kind nicht mehr direkt — es endet
-    // über den Stop-Knopf (`cancel`), den der Ctrl-C-Handler setzt.
-    #[cfg(unix)]
-    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-    let mut child = cmd.spawn().map_err(|e| e.to_string())?;
+    let mut child = spawn_piped(&mut cmd)?;
 
     let (out_reader, out_buf) = drain(child.stdout.take());
     let (err_reader, err_buf) = drain(child.stderr.take());
