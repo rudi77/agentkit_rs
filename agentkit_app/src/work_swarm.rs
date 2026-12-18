@@ -44,14 +44,18 @@ use agentkit_work::{
 /// ein kurzes, dupliziertes Prompt-Fragment ist hier die schmalere Lösung als
 /// eine neue öffentliche Konstante in einem fremden Crate nur für diesen
 /// einen Aufrufer (Guidelines §2/§4).
-const MEMBER_PROTOCOL: &str = "Du bist Mitglied eines kurzlebigen Agenten-Schwarms, der GENAU \
-EIN Work Item gemeinsam bearbeitet. Nachrichten anderer Mitglieder erreichen dich im Format \
-[SWARM MESSAGE]; nutze 'swarm_peers'/'swarm_send'/'swarm_reply'/'swarm_broadcast' für die \
-Zusammenarbeit und 'swarm_propose'/'swarm_vote', um euch auf ein gemeinsames Ergebnis zu \
-einigen. Der angenommene Vorschlagstext IST das Ergebnis dieses Work Items — lege das \
-vollständige Ergebnis hinein, nicht nur eine Zusammenfassung. WICHTIG: 'work_submit' allein \
-beendet den Schwarm NICHT. Wenn du fertig bist, rufe IMMER auch 'swarm_propose' auf — sonst \
-warten die anderen weiter, und der Versuch läuft in den Leerlauf.";
+const MEMBER_PROTOCOL: &str = "You and one peer share one work item. Incoming messages \
+start with [SWARM MESSAGE]. Use 'swarm_peers', 'swarm_send', 'swarm_reply' and \
+'swarm_broadcast' to coordinate.\n\
+If you received the initial task from 'runtime', share the task and acceptance criteria \
+with your peer. Gather their findings and call 'work_submit', then 'swarm_propose' with \
+the full joint result. 'work_submit' alone does not end the swarm. If your peer rejects \
+your proposal, address their objections, update the submission and propose again.\n\
+If your peer asks for help, return your findings with 'swarm_reply' and end your turn. \
+On a peer proposal, review the result and call 'swarm_vote' using its message ID as \
+'proposal_id'. Set 'approve' to true only for a complete and correct result. Otherwise \
+vote false and explain what is missing in 'comment'. End your turn after voting. \
+Do not submit a competing proposal.";
 
 /// Leerlauf-Grenze eines Work-Schwarms: so lange darf NICHTS geschehen, bevor
 /// der Schwarm als untätig gilt.
