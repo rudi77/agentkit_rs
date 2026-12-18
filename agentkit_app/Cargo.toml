@@ -22,6 +22,7 @@ agentkit-work = { path = "../agentkit_work", default-features = false, optional 
 # Beobachtungs-Werkzeug (`agentkit viz`) — optional; zieht als Einziges einen
 # HTTP-Server (tiny_http, synchron, kein TLS) und bleibt deshalb hinter `viz`.
 agentkit-viz = { path = "../agentkit_viz", default-features = false, optional = true }
+getrandom = "0.2.17"
 serde_json = "1"
 # Kooperativer Ctrl-C-Abbruch (Stop-Knopf) im CLI.
 ctrlc = "3"
