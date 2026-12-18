@@ -220,6 +220,9 @@ Unterkommandos:
       <W-ID> --reason TEXT' verwirft die Items und lässt mit der Begründung
       neu zerlegen — danach jeweils 'work run' erneut. Wirkt nur beim ersten
       Lauf eines Projekts. --mode auto entspricht -y.
+      --provider wählt den Anbieter (auto | azure | openai | anthropic |
+      demo). Ohne --provider gilt AGENTKIT_PROVIDER (auch aus .env oder
+      'provider' in ~/.agentkit/config.json), sonst 'auto'.
       --dry-run blockiert JEDE schreibende Aktion des Work-Agenten (u. a.
       'write_file', 'edit_file', 'run_shell' sowie dieselben Tools in
       Sub-Agenten/Schwarm) — die Tool-Schemas bleiben sichtbar, nur die
@@ -1399,6 +1402,32 @@ fn cmd_list(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitCo
 
 // -------------------------------------------------------------- run/resume
 
+/// Die Anbieter, die `--provider` bzw. `AGENTKIT_PROVIDER` kennt — dieselbe
+/// Liste wie in der Haupt-CLI (`agentkit_app`, `args.rs`).
+const PROVIDERS: &[&str] = &["auto", "azure", "openai", "anthropic", "demo"];
+
+/// Anbieter für `work run/resume`: `--provider`, sonst `AGENTKIT_PROVIDER`
+/// (die Haupt-CLI hat `.env` und `~/.agentkit/config.json` vor dem
+/// `work`-Dispatch schon in die Umgebung geladen), sonst `auto`. Wie in der
+/// Haupt-CLI getrimmt, klein geschrieben und gegen [`PROVIDERS`] geprüft —
+/// sonst liefe Projektinhalt still an einen nicht gewählten Anbieter.
+/// Ein leerer Umgebungswert gilt als nicht gesetzt.
+fn resolve_provider(flag: Option<String>, env: Option<String>) -> Result<String, String> {
+    let env = env.filter(|v| !v.trim().is_empty());
+    let provider = flag
+        .or(env)
+        .unwrap_or_else(|| "auto".to_string())
+        .trim()
+        .to_lowercase();
+    if !PROVIDERS.contains(&provider.as_str()) {
+        return Err(format!(
+            "Unbekannter Anbieter »{provider}« — gültig: {}.",
+            PROVIDERS.join(", ")
+        ));
+    }
+    Ok(provider)
+}
+
 /// Arbeitet einen Lauf ab: Store öffnen, erst `recovery::recover_all` (und
 /// dessen Report melden), dann `runner::run_to_completion` mit einem
 /// `CodingAgentExecutor`. Gilt für `run` UND `resume` — beide rufen diese
@@ -1453,9 +1482,16 @@ fn cmd_run(
     // ohne das Verhalten zu ändern.
     let locate_workspace = workspace_of(&flags);
     let dir_override = dir_override_of(&flags);
-    let provider = flags
-        .value(&["--provider"])
-        .unwrap_or_else(|| "auto".to_string());
+    let provider = match resolve_provider(
+        flags.value(&["--provider"]),
+        std::env::var("AGENTKIT_PROVIDER").ok(),
+    ) {
+        Ok(p) => p,
+        Err(e) => {
+            let _ = writeln!(err, "[FEHLER] {e}");
+            return ExitCode::GeneralError;
+        }
+    };
     let demo = flags.has(&["--demo"]);
     let show_steps = flags.has(&["--steps"]);
     let mut yes = flags.has(&["-y", "--yes"]);
