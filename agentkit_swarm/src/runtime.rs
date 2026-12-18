@@ -431,7 +431,8 @@ impl SwarmHandle {
     /// versprochene `Stopped` überholen.
     pub fn stop(self) -> SwarmResult {
         // Ein Stop des Nutzers klingt nicht aus — Sofortigkeit ist dort der Zweck.
-        self.shutdown(Some(CompletionReason::Stopped), None, HashMap::new(), 0)
+        let reason = Some(CompletionReason::Stopped);
+        self.shutdown(reason, None, HashMap::new(), 0, None)
     }
 
     /// Wartet auf das Ende des Schwarms (Konsens, Limit, Laufzeit, Fehler)
@@ -453,6 +454,18 @@ impl SwarmHandle {
         self.monitor(Some(cancel))
     }
 
+    /// Keep the same stop conditions while waiting for the last turns to finish.
+    /// User cancellation takes precedence over the runtime limit.
+    fn interruption(&self, cancel: Option<&Cancel>) -> Option<CompletionReason> {
+        if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
+            Some(CompletionReason::Stopped)
+        } else if self.deadline.is_some_and(|d| Instant::now() >= d) {
+            Some(CompletionReason::MaxRuntimeReached)
+        } else {
+            None
+        }
+    }
+
     /// Der gemeinsame Monitor-Loop von [`join`](Self::join) und
     /// [`join_with_cancel`](Self::join_with_cancel).
     fn monitor(self, cancel: Option<&Cancel>) -> SwarmResult {
@@ -470,13 +483,8 @@ impl SwarmHandle {
         // Wann kam zuletzt IRGENDEIN Schwarm-Event? Grundlage der Leerlauf-Erkennung.
         let mut letzte_regung = Instant::now();
         let reason = loop {
-            // User cancellation takes precedence over the runtime limit.
-            // Neither can wait for a quiet event queue.
-            if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
-                break Some(CompletionReason::Stopped);
-            }
-            if self.deadline.is_some_and(|d| Instant::now() >= d) {
-                break Some(CompletionReason::MaxRuntimeReached);
+            if let Some(reason) = self.interruption(cancel) {
+                break Some(reason);
             }
             // Other actors can keep the queue busy indefinitely. Check
             // before receiving so shutdown can still count queued turns.
@@ -523,41 +531,44 @@ impl SwarmHandle {
                 Err(RecvTimeoutError::Disconnected) => break Some(CompletionReason::Stopped),
             }
         };
-        self.shutdown(reason, failed, turns, laufend)
+        self.shutdown(reason, failed, turns, laufend, cancel)
     }
 
-    /// Lässt bereits laufende Turns zu Ende laufen (höchstens [`QUIESCE_GRACE`]).
-    ///
-    /// Zählt weiter mit, was fertig wird — die Turn-Statistik im Ergebnis soll die
-    /// Arbeit zeigen, die tatsächlich geleistet wurde, nicht die zum Zeitpunkt des
-    /// Konsens zufällig schon gemeldete.
-    fn quiesce(&self, turns: &mut HashMap<AgentId, usize>, mut laufend: i64) {
-        // `laufend` kommt aus der Bilanz des Monitors (begonnen minus fertig) —
-        // ein Stille-Detektor ginge hier nicht: während ein Mitglied im
-        // LLM-Stream hängt, kommt KEIN Schwarm-Event, er hielte den laufenden
-        // Turn also für beendet.
-        //
-        // Gezählt werden LAUFENDE Turns, nicht zugestellte Nachrichten: was beim
-        // Abschluss noch ungelesen in einer Mailbox liegt, beginnt keinen Turn
-        // mehr (siehe `actor_loop`) und darf das Ausklingen nicht aufhalten.
-        let deadline = Instant::now() + QUIESCE_GRACE;
-        while Instant::now() < deadline {
-            match self.events_rx.recv_timeout(Duration::from_millis(100)) {
+    /// Wait only for turns that have started. New messages are rejected after
+    /// completion. The grace period cannot override a stop or a runtime limit.
+    fn quiesce(
+        &self,
+        turns: &mut HashMap<AgentId, usize>,
+        mut laufend: i64,
+        cancel: Option<&Cancel>,
+    ) -> Option<CompletionReason> {
+        let grace = Instant::now() + QUIESCE_GRACE;
+        let deadline = self.deadline.map_or(grace, |end| end.min(grace));
+        loop {
+            let remaining = deadline.saturating_duration_since(Instant::now());
+            let wait = remaining.min(Duration::from_millis(100));
+            let event = self.events_rx.recv_timeout(wait);
+            // A stop can race the last completion. Count that turn, but check
+            // the stop before removing it from the running set. An empty
+            // queue with no running turns must not change the outcome.
+            let interrupted = self.interruption(cancel).filter(|_| laufend > 0);
+            match event {
                 Ok(SwarmEvent::TurnCompleted { agent, .. }) => {
                     *turns.entry(agent).or_insert(0) += 1;
                     laufend -= 1;
                 }
-                // Ein Actor, der seine Nachricht unmittelbar VOR dem Abschluss
-                // entnommen hat, meldet den Turn erst jetzt — er zählt mit.
+                // A turn that started just before consensus may report it late.
                 Ok(SwarmEvent::TurnStarted { .. }) => laufend += 1,
                 Ok(_) => {}
-                // Erst hier entscheiden: die Event-Queue ist nachweislich leer,
-                // `laufend` also aktuell und nicht bloß noch nicht eingelesen.
-                Err(RecvTimeoutError::Timeout) if laufend <= 0 => return,
+                Err(RecvTimeoutError::Timeout) if laufend <= 0 => break,
                 Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return,
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            if interrupted.is_some() || Instant::now() >= grace {
+                return interrupted;
             }
         }
+        None
     }
 
     /// Gemeinsames Herunterfahren für `join` und `stop`. `reason = None` heißt:
@@ -565,11 +576,12 @@ impl SwarmHandle {
     /// Fehlerdetails liefert erst das Joinen der Threads.
     fn shutdown(
         mut self,
-        reason: Option<CompletionReason>,
+        mut reason: Option<CompletionReason>,
         failed: Option<AgentId>,
         mut turns: HashMap<AgentId, usize>,
         // Gerade laufende Turns — Bilanz des Monitors.
         laufend: i64,
+        cancel: Option<&Cancel>,
     ) -> SwarmResult {
         // Shutdown-Sequenz, Reihenfolge bewusst:
         // 0. Abschluss vermerken: ab hier nimmt der Schwarm keine fachlichen
@@ -582,7 +594,7 @@ impl SwarmHandle {
             reason,
             Some(CompletionReason::Consensus { .. }) | Some(CompletionReason::MessageLimitReached)
         ) {
-            self.quiesce(&mut turns, laufend);
+            reason = self.quiesce(&mut turns, laufend, cancel).or(reason);
         }
         // 1. Stop-Flag — kein Actor beginnt einen neuen Turn.
         self.stop.store(true, Ordering::SeqCst);
@@ -678,5 +690,75 @@ mod tests {
                 error: "actor crashed".into(),
             }
         );
+    }
+
+    fn consensus_with_running_tool() -> SwarmHandle {
+        let run = agentkit::RunHandle::new();
+        let member = run.clone();
+        let (started, ready) = std::sync::mpsc::channel();
+        let mut tools = ToolRegistry::new();
+        tools.add("wait", "", json!({}), move |_| {
+            let cancel = member.cancel().unwrap();
+            started.send(()).unwrap();
+            let limit = Instant::now() + Duration::from_secs(5);
+            while !cancel.load(Ordering::SeqCst) && Instant::now() < limit {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            Ok("done".into())
+        });
+        let llm = FakeLlm::new(vec![
+            vec![Chunk::tool(0, "p", "swarm_propose", r#"{"proposal":"ok"}"#)],
+            vec![Chunk::tool(0, "w", "wait", "{}")],
+            vec![Chunk::text("done")],
+        ]);
+        let agent = Agent::builder(Arc::new(llm))
+            .tools(tools)
+            .run_handle(run)
+            .build();
+        let handle = SwarmBuilder::new("grace")
+            .agent("worker", agent)
+            .completion(CompletionPolicy::Consensus {
+                required_approvals: 0,
+            })
+            .build()
+            .unwrap()
+            .start()
+            .unwrap();
+        handle.send_initial("worker", "run").unwrap();
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        handle
+    }
+
+    #[test]
+    fn cancellation_interrupts_a_turn_after_consensus() {
+        let handle = consensus_with_running_tool();
+        let events = handle.events();
+        let completed = handle.completed.clone();
+        let cancel = new_cancel();
+        let signal = cancel.clone();
+        let join = std::thread::spawn(move || handle.join_with_cancel(&cancel));
+
+        // Wait until the monitor has accepted consensus. A cancellation
+        // before that point only tests the regular monitor loop.
+        let limit = Instant::now() + Duration::from_secs(5);
+        while !completed.load(Ordering::SeqCst) {
+            assert!(Instant::now() < limit, "consensus was never reached");
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        signal.store(true, Ordering::SeqCst);
+        let result = join.join().unwrap();
+        assert_eq!(result.reason, CompletionReason::Stopped);
+        assert_eq!(result.turns.get("worker"), Some(&1));
+        let stopped = |e| matches!(e, SwarmEvent::TurnCompleted { success: false, .. });
+        assert!(events.try_iter().any(stopped));
+    }
+
+    #[test]
+    fn grace_period_cannot_extend_the_runtime_limit() {
+        let mut handle = consensus_with_running_tool();
+        handle.deadline = Some(Instant::now() + Duration::from_millis(250));
+        let result = handle.join();
+        assert_eq!(result.reason, CompletionReason::MaxRuntimeReached);
+        assert_eq!(result.turns.get("worker"), Some(&1));
     }
 }
