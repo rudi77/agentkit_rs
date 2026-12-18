@@ -21,19 +21,15 @@ Dieser Skill wird nach jedem Durchlauf nachgezogen, siehe „Pflege“ am Ende.
   Abschnitt 5 ist der feste Sockel, nicht das ganze Programm.
 - **Offene PRs:** `gh pr list`. Für jeden entscheiden lassen, ob er in den
   Kandidaten gehört. Nichts stillschweigend draußen lassen.
-- **Version:** steht in `agentkit_app/Cargo.toml` und
-  `agent_framework_rs/Cargo.toml`, dazu in sechs Lockfiles (`agentkit_app`,
-  `agent_framework_rs`, `agentkit_graph`, `agentkit_swarm`, `agentkit_viz`,
-  `agentkit_work`). Der Commit heißt `release: vX.Y.Z-rc.N` (stabil: `release: vX.Y.Z`) und geht direkt auf
-  `main`; danach der Tag gleichen Namens. Taggen und Pushen nur auf
-  ausdrücklichen Auftrag.
+- **Version, commit, tag:** skill `release`. It sets the version, creates
+  commit and tag `vX.Y.Z-rc.N` on `main` and checks build and assets. Tag and
+  push only on an explicit request.
 
-## 2. Build abwarten
+## 2. Build and assets
 
-Der Tag startet `.github/workflows/release.yml`. Mit `gh run watch <id>
---exit-status` im Hintergrund warten, nicht in einer Schleife abfragen. Erwartet
-sind acht grüne Jobs und acht Assets, darunter `agentkit-skills.json` und
-`agentkit-plugins.json`.
+Belong to the skill `release` (sections 4 and 5): eight green jobs, eight
+assets, pre-release status. If someone else tagged, run that check once
+before installing.
 
 ## 3. Installieren
 
