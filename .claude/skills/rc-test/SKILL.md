@@ -21,15 +21,15 @@ Dieser Skill wird nach jedem Durchlauf nachgezogen, siehe „Pflege“ am Ende.
   Abschnitt 5 ist der feste Sockel, nicht das ganze Programm.
 - **Offene PRs:** `gh pr list`. Für jeden entscheiden lassen, ob er in den
   Kandidaten gehört. Nichts stillschweigend draußen lassen.
-- **Version, Commit, Tag:** Skill `release`. Er setzt die Version, legt
-  Commit und Tag `vX.Y.Z-rc.N` auf `main` an und prüft Build und Assets.
-  Taggen und Pushen nur auf ausdrücklichen Auftrag.
+- **Version, commit, tag:** skill `release`. It sets the version, creates
+  commit and tag `vX.Y.Z-rc.N` on `main` and checks build and assets. Tag and
+  push only on an explicit request.
 
-## 2. Build und Assets
+## 2. Build and assets
 
-Liegen beim Skill `release` (Abschnitte 4 und 5): acht grüne Jobs, acht
-Assets, Pre-Release-Status. Hat jemand anderes getaggt, diese Prüfung dort
-einmal nachholen, bevor installiert wird.
+Belong to the skill `release` (sections 4 and 5): eight green jobs, eight
+assets, pre-release status. If someone else tagged, run that check once
+before installing.
 
 ## 3. Installieren
 

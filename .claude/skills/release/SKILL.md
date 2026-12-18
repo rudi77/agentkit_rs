@@ -1,69 +1,68 @@
 ---
 name: release
-description: Einen agentkit-Release veröffentlichen — Release-Kandidat (vX.Y.Z-rc.N) oder stabilen Release (vX.Y.Z). Version setzen, Commit und Tag auf main, Release-Workflow abwarten, Release und Assets prüfen, danach rc-test anstoßen. Verwenden, wenn ein RC oder Release gebaut, getaggt oder veröffentlicht werden soll.
+description: Publish an agentkit release — a release candidate (vX.Y.Z-rc.N) or a stable release (vX.Y.Z). Set the version, commit and tag on main, wait for the release workflow, check the release and its assets, then hand over to rc-test. Use when an RC or release is to be built, tagged or published.
 ---
 
-# Release veröffentlichen
+# Publish a release
 
-Ein Tag ist öffentlich und bleibt. Der Ablauf macht deshalb vor dem Tag alles
-prüfbar und danach nichts mehr rückgängig. Getestet wird ein Kandidat mit dem
-Skill `rc-test`; dieser Skill bringt ihn dorthin und macht aus einem
-bestandenen Kandidaten den stabilen Release.
+A tag is public and stays. So the flow makes everything checkable before the
+tag and undoes nothing after it. A candidate is tested with the skill
+`rc-test`; this skill gets it there and turns a candidate that passed into the
+stable release.
 
-## 1. Vorher klären
+## 1. Clarify first
 
-Taggen und Pushen nur auf ausdrücklichen Auftrag. Vor dem ersten Schreibschritt
-diese Punkte dem Nutzer nennen und bestätigen lassen:
+Tag and push only on an explicit request. Before the first write step, name
+these points to the user and get them confirmed:
 
-- **Kandidat oder stabil, und welche Nummer.** Letzte Tags:
-  `git tag --sort=-creatordate | head -5`. Der nächste Kandidat zählt `rc.N`
-  hoch; eine neue Minor-Version beginnt mit `rc.1`. „Einen Release bauen“
-  meint meist den stabilen Tag; im Zweifel fragen.
-- **Was hinein soll.** `gh pr list` zeigt offene PRs; für jeden entscheiden
-  lassen, ob er vorher gemergt wird. Was seit dem letzten Tag neu ist:
-  `git log --oneline --merges <letzter-tag>..origin/main`.
-- **Stabil nur nach bestandenem Kandidaten.** Der stabile Tag kommt auf den
-  Stand eines Kandidaten, der mit `rc-test` „kann raus“ bekommen hat.
-  `git diff <letzter-rc> origin/main -- . ':!website' ':!.claude'` muss leer
-  sein, bevor die Version gesetzt wird. Ist er es nicht, erst einen neuen
-  Kandidaten.
+- **Candidate or stable, and which number.** Latest tags:
+  `git tag --sort=-creatordate | head -5`. The next candidate counts `rc.N`
+  up; a new minor version starts at `rc.1`. "Build a release" usually means
+  the stable tag; ask when in doubt.
+- **What goes in.** `gh pr list` shows open PRs; let the user decide for each
+  whether it is merged first. What is new since the last tag:
+  `git log --oneline --merges <last-tag>..origin/main`.
+- **Stable only after a passed candidate.** The stable tag goes on the state
+  of a candidate that got "can ship" from `rc-test`.
+  `git diff <last-rc> origin/main -- . ':!website' ':!.claude'` must be empty
+  before the version is set. If it is not, tag a new candidate first.
 
-Dann den Zustand prüfen:
+Then check the state:
 
 ```
 git fetch origin --tags
 git switch main && git merge --ff-only origin/main
 git branch --show-current                   # main
-git status --short                          # leer
-git rev-parse HEAD origin/main              # zweimal derselbe Commit
-git tag -l vX.Y.Z-rc.N; git ls-remote --tags origin vX.Y.Z-rc.N   # beide leer
+git status --short                          # empty
+git rev-parse HEAD origin/main              # the same commit twice
+git tag -l vX.Y.Z-rc.N; git ls-remote --tags origin vX.Y.Z-rc.N   # both empty
 gh run list --workflow ci.yml --commit "$(git rev-parse HEAD)"
 ```
 
-Der CI-Lauf für genau diesen Commit muss grün sein. Ein roter, laufender oder
-fehlender Lauf ist kein Stand für einen Tag.
+The CI run for exactly this commit must be green. A red, running or missing
+run is no state for a tag.
 
-## 2. Version setzen
+## 2. Set the version
 
 ```
-bash .claude/skills/release/set-version.sh X.Y.Z-rc.N   # oder X.Y.Z
+bash .claude/skills/release/set-version.sh X.Y.Z-rc.N   # or X.Y.Z
 ```
 
-Das Skript ändert die Version in `agentkit_app/Cargo.toml`,
-`agent_framework_rs/Cargo.toml` und den sechs Lockfiles (`agentkit_app`,
+The script changes the version in `agentkit_app/Cargo.toml`,
+`agent_framework_rs/Cargo.toml` and the six lockfiles (`agentkit_app`,
 `agent_framework_rs`, `agentkit_graph`, `agentkit_swarm`, `agentkit_viz`,
-`agentkit_work`). Es bricht ab, wenn nicht genau neun Zeilen in acht Dateien
-wechseln oder ein Lockfile nicht mehr zu seinem Manifest passt. Es committet
-nichts.
+`agentkit_work`). It aborts and restores the files when not exactly nine
+lines in eight files change or a lockfile no longer matches its manifest. It
+commits nothing.
 
-Unter Windows meldet git danach „LF will be replaced by CRLF“; das ist der
-Checkout, `git diff --stat` muss trotzdem 8 Dateien und 9 Zeilen zeigen.
+On Windows git then reports "LF will be replaced by CRLF"; that is the
+checkout, `git diff --stat` must still show 8 files and 9 lines.
 
-## 3. Commit, Push, Tag
+## 3. Commit, push, tag
 
-Der Release-Commit geht ohne PR direkt auf `main`; er enthält nur die acht
-Dateien. Commit und Tag mit derselben Identität wie die übrigen Commits des
-Auftraggebers (siehe `CLAUDE.md`). Jeder Schritt nur, wenn der vorige gelang:
+The release commit goes to `main` directly, without a PR; it contains only
+the eight files. Commit and tag with the same identity as the requester's
+other commits (see `CLAUDE.md`). Each step only if the previous one succeeded:
 
 ```
 git commit -m "release: vX.Y.Z-rc.N" -- agentkit_app/Cargo.toml agent_framework_rs/Cargo.toml '*/Cargo.lock' \
@@ -72,83 +71,80 @@ git commit -m "release: vX.Y.Z-rc.N" -- agentkit_app/Cargo.toml agent_framework_
   && git push origin vX.Y.Z-rc.N
 ```
 
-- Erst `main`, dann den Tag. Der Push auf `main` startet `ci.yml`; `pages.yml`
-  läuft nur bei Änderungen unter `website/`.
-- Wird der Push auf `main` abgewiesen (inzwischen weitergezogen): nicht
-  rebasen und erneut pushen, sondern den lokalen Release-Commit verwerfen und
-  zurück zu Abschnitt 1, denn der Inhalt des Releases hat sich geändert.
-- Kann aus der Umgebung kein Tag gepusht werden: Release-Workflow per Hand
-  starten, `gh workflow run release.yml -f tag=vX.Y.Z-rc.N --ref main`. Die
-  Action legt den Tag auf den Commit, auf dem `main` beim Start steht.
-  Unmittelbar davor `git ls-remote origin refs/heads/main` gegen den
-  Release-Commit prüfen, danach `git ls-remote --tags origin vX.Y.Z-rc.N`:
-  der Tag muss auf den Release-Commit zeigen. Zwischen beiden kann ein
-  fremder Merge landen; dann ist der Release falsch und der Nutzer
-  entscheidet. Existiert der Tag schon, legt der Workflow keinen Release an,
-  obwohl er grün endet.
+- First `main`, then the tag. The push to `main` starts `ci.yml`; `pages.yml`
+  runs only for changes under `website/`.
+- If the push to `main` is rejected (main moved on): do not rebase and push
+  again. Drop the local release commit and go back to section 1, because the
+  content of the release has changed.
+- If no tag can be pushed from the environment: start the release workflow by
+  hand, `gh workflow run release.yml -f tag=vX.Y.Z-rc.N --ref main`. The
+  action puts the tag on the commit `main` points to when it starts. Right
+  before, check `git ls-remote origin refs/heads/main` against the release
+  commit; afterwards `git ls-remote --tags origin vX.Y.Z-rc.N` must point to
+  the release commit. A foreign merge can land in between; then the release
+  is wrong and the user decides. If the tag exists already, the workflow ends
+  green without creating a release.
 
-## 4. Build abwarten
+## 4. Wait for the build
 
-Der Tag startet `.github/workflows/release.yml`:
+The tag starts `.github/workflows/release.yml`:
 
 ```
 gh run list --workflow release.yml --branch vX.Y.Z-rc.N
 gh run watch <id> --exit-status
 ```
 
-Bei einem Tag-Push heißt der Lauf nach dem Tag (`--branch`). Nach einem
-Dispatch stattdessen `--event workflow_dispatch` und den Commit prüfen.
+For a tag push the run is named after the tag (`--branch`). After a dispatch
+use `--event workflow_dispatch` instead and check the commit.
 
-Im Hintergrund warten, nicht in einer Schleife abfragen. Erwartet sind acht
-grüne Jobs: `build voll` und `build cli` je für Linux und Windows,
+Wait in the background, do not poll in a loop. Expected are eight green jobs:
+`build voll` and `build cli` for Linux and Windows each,
 `ctxman_rs (Tests + Paket)`, `agentkit_swarm (Tests)`, `agentkit_work (Tests)`
-und `GitHub Release`.
+and `GitHub Release`.
 
-Schlägt ein Job fehl, bleibt der Tag stehen. Kein Tag wird verschoben oder
-gelöscht ohne ausdrücklichen Auftrag. Die Ursache per PR beheben, dann den
-nächsten Kandidaten taggen.
+If a job fails, the tag stays. No tag is moved or deleted without an explicit
+request. Fix the cause with a PR, then tag the next candidate.
 
-## 5. Release prüfen
+## 5. Check the release
 
 ```
 gh release view vX.Y.Z-rc.N --json isPrerelease,assets,body
 ```
 
-- **Acht Assets:** `agentkit-linux-x86_64`, `agentkit-windows-x86_64.exe`,
+- **Eight assets:** `agentkit-linux-x86_64`, `agentkit-windows-x86_64.exe`,
   `agentkit-cli-linux-x86_64`, `agentkit-cli-windows-x86_64.exe`,
   `agentkit-examples.zip`, `agentkit-skills.json`, `agentkit-plugins.json`,
   `ctxman-<version>.crate`.
-- **Pre-Release:** ein Kandidat muss `isPrerelease: true` sein, ein stabiler
-  Release `false`. Nur der stabile wird `latest`, und von dort installieren
-  `agentkit skills install NAME`, `plugins install NAME` und das Setup-Skript.
-- **Release-Notes:** GitHub erzeugt sie aus den gemergten PRs. Prüfen, dass
-  die erwarteten PRs darin stehen. Den Text nur auf Wunsch ändern.
+- **Pre-release:** a candidate must be `isPrerelease: true`, a stable release
+  `false`. Only the stable one becomes `latest`, and `agentkit skills install
+  NAME`, `plugins install NAME` and the setup script install from there.
+- **Release notes:** GitHub generates them from the merged PRs. Check that the
+  expected PRs are listed. Change the text only on request.
 
-## 6. Danach
+## 6. Afterwards
 
-- **Kandidat:** Skill `rc-test` mit diesem Tag. Erst sein Urteil entscheidet
-  über den stabilen Release.
-- **Stabil:** Die Website nennt den neuen Stand nicht von selbst. Ein
-  Website-PR („Stand von vX.Y.Z“) braucht einen eigenen Auftrag, weil `main`
-  die Website sofort veröffentlicht (Skill `pr-abschluss`). Den Skill `rc-test`
-  nach dem Durchlauf nachziehen, wie er es selbst verlangt.
+- **Candidate:** skill `rc-test` with this tag. Its verdict decides about the
+  stable release.
+- **Stable:** the website does not mention the new version by itself. A
+  website PR ("state of vX.Y.Z") needs its own request, because `main`
+  publishes the website at once (skill `pr-abschluss`). Update the skill
+  `rc-test` after its run, as it asks for itself.
 
-## 7. Bericht
+## 7. Report
 
-1. Tag, Commit und Link zum Release.
-2. Workflow-Lauf mit Ergebnis der acht Jobs.
-3. Assets und Pre-Release-Status, wie beobachtet.
-4. Was nicht geprüft wurde, mit Grund.
-5. Nächster Schritt: `rc-test` für einen Kandidaten, Website-PR für einen
-   stabilen Release.
+1. Tag, commit and link to the release.
+2. Workflow run with the result of the eight jobs.
+3. Assets and pre-release status, as observed.
+4. What was not checked, with the reason.
+5. Next step: `rc-test` for a candidate, website PR for a stable release.
 
-## Pflege
+## Upkeep
 
-Nach jedem Release, bevor die Sitzung endet:
+After each release, before the session ends:
 
-- Ändert sich `release.yml` (Jobs, Assets, Auslöser), Abschnitt 4 und 5 und
-  die erwarteten Zahlen hier nachziehen.
-- Kommt ein Crate mit eigener Version oder eigenem Lockfile dazu, Liste und
-  erwartete Zahlen in `set-version.sh` anpassen.
-- Neue Falle: in den Abschnitt, in dem sie auftrat, mit dem Kennzeichen, an
-  dem man sie erkennt.
+- If `release.yml` changes (jobs, assets, triggers), update sections 4 and 5
+  and the expected numbers here.
+- If a crate with its own version or lockfile is added, update the list and
+  the expected numbers in `set-version.sh`.
+- New pitfall: add it to the section where it occurred, with the sign that
+  identifies it.
