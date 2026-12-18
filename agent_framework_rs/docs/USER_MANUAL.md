@@ -20,7 +20,7 @@ nichts über die interne Bibliothek wissen. Alles hier bezieht sich auf das Komm
 5. [Die Werkzeuge des Agenten](#5-die-werkzeuge-des-agenten)
 6. [Der Unix-Filter-Vertrag: stdin, stdout, stderr, Exit-Codes](#6-der-unix-filter-vertrag)
 7. [Optionen-Referenz](#7-optionen-referenz)
-8. [Strategien: react, plan, plain, plan_execute](#8-strategien)
+8. [Strategies and tool access](#8-strategien)
 9. [Sub-Agenten und Rollen (`task`, `--agents`)](#9-sub-agenten-und-rollen)
 10. [Skills (`--skills`)](#10-skills)
 11. [Gedächtnis (Wissensgraph, `--session`, `--ctx`)](#11-gedächtnis)
@@ -302,7 +302,7 @@ agentkit "Fasse zusammen" < bericht.txt > ergebnis.txt
 
 | Option | Wirkung |
 |---|---|
-| `--tools none` | reiner Modell-Aufruf ohne Werkzeuge: schnell, billig, ohne Rückfrage |
+| `--tools none` | For a text-only model call, also omit `--ctx DIR` (see [section 8](#8-strategien)). |
 | `--tools LISTE` | nur diese Werkzeuge, z. B. `read_file,grep` oder `read_only` |
 | `--check` | Ja/Nein-Prüfung: Exit 0 = Ja, 1 = Nein, Begründung auf stderr |
 | `--schema FILE` | Antwort als JSON nach JSON-Schema, sonst Wiederholung, am Ende Exit 4 |
@@ -357,7 +357,7 @@ beendet die Optionen (danach ist alles wörtlicher Auftrag, auch wenn es mit `-`
 |---|---|
 | `[AUFTRAG …]` | die Aufgabe (mehrere Wörter erlaubt) |
 | `-w, --workspace DIR` | Sandbox-/Arbeitsverzeichnis (Default `.`) |
-| `-s, --strategy S` | `react` \| `plan` \| `plain` \| `plan_execute` (Default `react`) |
+| `-s, --strategy S` | Use `react` (default) or `plan_execute` for multi-step execution. See [section 8](#8-strategien). |
 | `--skills DIR` | Skills-Verzeichnis aktivieren (Ordner mit `SKILL.md`) |
 | `--agents DIR` | eigene Sub-Agenten-Rollen aus `*.md` laden |
 | `--agents-only` | die Rollen aus `--agents` **ersetzen** die eingebauten, statt sie zu ergänzen |
@@ -378,7 +378,7 @@ beendet die Optionen (danach ist alles wörtlicher Auftrag, auch wenn es mit `-`
 | `--no-color` | Farbausgabe aus (auch via `NO_COLOR`-Umgebungsvariable) |
 | `-p, --print` | One-shot: nur die finale Antwort ausgeben (Spur unterdrücken) |
 | `--format T` | `text` \| `json` \| `stream-json` — `json` erzwingt + validiert strukturierten Output, `stream-json` gibt jedes Ereignis als JSON-Zeile aus |
-| `--tools none\|LISTE` | keine Werkzeuge (reiner Modell-Aufruf) bzw. nur die genannten |
+| `--tools none\|LISTE` | Disable tools or select a list. See [section 8](#8-strategien) for the `--ctx DIR` exception. |
 | `--check` | Ja/Nein-Prüfung als Exit-Code (0 = Ja, 1 = Nein), Begründung auf stderr |
 | `--schema FILE` | Antwort als JSON nach JSON-Schema |
 | `--each` / `-j N` | jede stdin-Zeile ein Auftrag, N parallel, JSONL auf stdout |
@@ -423,26 +423,24 @@ Laufzeit gibt es daneben `--max-steps`, `--timeout` und `--shell-timeout`.
 
 ## 8. Strategien
 
-Die Strategie steuert, **wie** der Agent denkt:
+For coding and research, start with the default `react` strategy. The model
+can call tools and use their results to decide what to do next.
 
-- **`react`** (Default) — „Reasoning + Acting“: das Modell denkt sichtbar, ruft Werkzeuge auf,
-  wertet Ergebnisse aus, wiederholt. Beste Wahl für **offene Aufgaben** und Coding.
-- **`plan`** — erstellt zuerst einen expliziten Plan (Schrittliste) und arbeitet ihn ab. Gut
-  für **mehrstufige, klar strukturierte** Aufgaben; der Plan ist im REPL via `/plan` sichtbar.
-- **`plain`** — kein spezielles Denk-Gerüst: das Modell antwortet möglichst direkt. Beste Wahl
-  für **reine Transformationen** (Text → JSON, Zusammenfassen, Klassifizieren) in Pipelines,
-  wo du kein Werkzeug-Herumprobieren willst.
-- **`plan_execute`** — die einzige Strategie mit **eigenem Ausführungspfad** (die drei oberen
-  ändern nur das Denk-Gerüst im System-Prompt): erst eine Plan-Phase, dann je Schritt ein
-  voller ReAct-Durchlauf mit eigenem Schritt-Budget, nach jedem Schritt eine kurze
-  Erledigt-Prüfung mit maximal einer Nacharbeit. Der Plan-Fortschritt ist live sichtbar
-  (Plan-Anzeige in CLI/TUI), die Phasen erscheinen wie Sub-Agenten-Streams. Beste Wahl für
-  **lange, mehrstufige Aufträge**, bei denen ein einzelner Durchlauf den Faden verliert.
-  Liefert das Modell keinen brauchbaren Plan, läuft der Auftrag automatisch wie `react`.
-  Feintuning im Profil über `strategy_params` (siehe Abschnitt zu `--profile`).
+- To **plan and execute** a longer task, use `-s plan_execute`. The agent
+  creates a plan, runs each step with its own budget and checks the result.
+  The CLI and TUI show progress. If the model cannot produce a usable plan,
+  the agent falls back to `react`. Configure step budgets and checks with
+  `strategy_params` in a profile.
+- To **review a plan before execution**, use `--mode plan`. In a one-shot
+  run this prints the plan and stops.
+- To **transform text without tool calls**, use `--tools none` and leave
+  the context directory unset. This also omits the strategy preamble.
+  An explicit `--ctx DIR` or a `ctx` path in a profile can add the
+  `expand_context_ref` tool to retrieve stored content.
 
-Faustregel für Workflows: **Transformationsstufen → `plain`**, Coding/Recherche → `react`,
-lange mehrstufige Aufträge → `plan_execute`.
+For compatibility, the parser accepts the strategy values `plan` and `plain`.
+They only change the system prompt. The former asks for a numbered plan and
+the latter omits the preamble. Neither restricts which tools the model can call.
 
 ---
 
@@ -471,7 +469,6 @@ ab (schlanker, wenn du keine Delegation willst).
 name: security
 description: Sicht auf Sicherheitslücken; nur lesend.
 tools: read_only
-strategy: plain
 ---
 Du bist ein Security-Reviewer. Prüfe den Code auf Injection, unsichere Deserialisierung,
 Secrets im Klartext … und liefere konkrete Findings mit Datei:Zeile.
@@ -594,10 +591,11 @@ agentkit --graph ./data/graph  # Projekt-Wissen an anderem Ort
 agentkit --no-graph            # aus für diesen Lauf ("graph": false in config.json: dauerhaft)
 ```
 
-  Die frühere Option `--memory FILE` (JSONL, Werkzeuge `remember`/`recall`) ist
-  **abgekündigt**: sie wirkt noch, warnt aber auf stderr und entfällt in einer späteren
-  Version. Dasselbe gilt für die Strategie-Kurzformen `--plan`/`--plain`/`--react` —
-  schreibe `-s plan`, `-s plain` bzw. `-s react`.
+  The CLI still accepts the deprecated `--memory FILE` option for existing
+  JSONL workflows using `remember` and `recall`. New workflows should use
+  the knowledge graph. This option and the old `--plan`, `--plain` and
+  `--react` flags print a warning on stderr. See [section 8](#8-strategien)
+  for strategy and tool selection.
 
 - **Session-Persistenz** aktivierst du mit `--session FILE`: der Verlauf wird nach jedem
   Auftrag gespeichert und beim Start geladen — ein Absturz oder Neustart kostet höchstens
@@ -1052,11 +1050,11 @@ foreach ($f in Get-ChildItem .\inbox -Filter *.txt) {
     $dir = Join-Path $OutDir $f.BaseName
     New-Item -ItemType Directory -Force $dir | Out-Null
     $text = Get-Content $f.FullName -Raw
-    # Stufe 1: Zusammenfassung
-    $text | agentkit -p --strategy plain "Fasse zusammen." | Set-Content (Join-Path $dir '1_summary.txt') -Encoding utf8
-    # Stufe 2: Klassifizierung als JSON
+    # Summarize the input without tool calls.
+    $text | agentkit -p --tools none "Fasse zusammen." | Set-Content (Join-Path $dir '1_summary.txt') -Encoding utf8
+    # Classify the summary as JSON.
     Get-Content (Join-Path $dir '1_summary.txt') -Raw |
-        agentkit -p --format json --system 'Antworte NUR mit {"prioritaet":"hoch|mittel|niedrig"}.' "Priorisiere." |
+        agentkit -p --tools none --format json --system 'Antworte NUR mit {"prioritaet":"hoch|mittel|niedrig"}.' "Priorisiere." |
         Set-Content (Join-Path $dir '2_priority.json') -Encoding utf8
 }
 ```
@@ -1064,8 +1062,8 @@ foreach ($f in Get-ChildItem .\inbox -Filter *.txt) {
 # Bash
 for f in inbox/*.txt; do
   name="$(basename "${f%.*}")"; dir="out/$name"; mkdir -p "$dir"
-  agentkit -p --strategy plain "Fasse zusammen." < "$f" > "$dir/1_summary.txt"
-  agentkit -p --format json --system 'Antworte NUR mit {"prioritaet":"hoch|mittel|niedrig"}.' \
+  agentkit -p --tools none "Fasse zusammen." < "$f" > "$dir/1_summary.txt"
+  agentkit -p --tools none --format json --system 'Antworte NUR mit {"prioritaet":"hoch|mittel|niedrig"}.' \
     "Priorisiere." < "$dir/1_summary.txt" > "$dir/2_priority.json"
 done
 ```
@@ -1158,14 +1156,14 @@ foreach ($f in Get-ChildItem $InboxDir -Filter *.txt) {
     New-Item -ItemType Directory -Force $dir | Out-Null
     $text = Get-Content $f.FullName -Raw
 
-    # Stufe 1 (Agent, plain): JSON-Klassifikation
-    $json = $text | agentkit -p --strategy plain --format json --system $classify "Klassifiziere dieses Ticket."
+    # Classify each ticket as JSON without tool calls.
+    $json = $text | agentkit -p --tools none --format json --system $classify "Klassifiziere dieses Ticket."
     if ($LASTEXITCODE -ne 0) { Write-Warning "$($f.Name): Klassifikation fehlgeschlagen"; continue }
     $json | Set-Content (Join-Path $dir 'klass.json') -Encoding utf8
     $obj = $json | ConvertFrom-Json
 
-    # Stufe 2 (Agent, plain): Antwortentwurf
-    $text | agentkit -p --strategy plain --system "Formuliere eine freundliche erste Antwort (max. 5 Sätze)." `
+    # Draft a reply from the ticket text.
+    $text | agentkit -p --tools none --system "Formuliere eine freundliche erste Antwort (max. 5 Sätze)." `
         "Entwirf eine Antwort." | Set-Content (Join-Path $dir 'antwort.txt') -Encoding utf8
 
     $rows += [pscustomobject]@{ Ticket = $f.BaseName; Kategorie = $obj.kategorie; Prio = $obj.prioritaet; Kurz = $obj.kurzfassung }
@@ -1186,7 +1184,7 @@ CLASSIFY='Antworte NUR mit JSON {"kategorie":"bug|frage|feature|abrechnung","pri
 mkdir -p out
 for f in tickets/*.txt; do
   name="$(basename "${f%.*}")"; mkdir -p "out/$name"
-  agentkit -p --strategy plain --format json --system "$CLASSIFY" "Klassifiziere." < "$f" > "out/$name/klass.json"
+  agentkit -p --tools none --format json --system "$CLASSIFY" "Klassifiziere." < "$f" > "out/$name/klass.json"
   jq -r '"\(.prioritaet)\t\(.kategorie)\t\(.kurzfassung)"' "out/$name/klass.json"
 done | sort > out/uebersicht.tsv
 echo "Fertig -> out/"
@@ -1208,13 +1206,11 @@ und mit `--profile FILE` laden. **Explizite CLI-Flags überschreiben** die Profi
 {
   "system": "Du extrahierst Struktur. Antworte NUR mit gültigem JSON.",
   // "system_file": "prompts/extractor.md",   // Alternative
-  "strategy": "plain",           // react | plan | plain
   "provider": "azure",           // auto | azure | openai | openai/responses | anthropic | demo
   "format":   "json",            // text | json
   "workspace": ".",
   "skills":   "./skills/extract",
   "agents":   "./roles/extract",
-  "memory":   "./mem/extractor.jsonl",
   "mcp_config": "./mcp/git.json",
   "mcp":      ["git"],
   "no_mcp":   false,
@@ -1222,7 +1218,7 @@ und mit `--profile FILE` laden. **Explizite CLI-Flags überschreiben** die Profi
   "max_steps": 80,
   "token_limit": 200000,          // Abbruch ab N gemessenen Tokens
   "hooks":    "./hooks/lint.json", // Hook-Datei wie --hooks
-  "tools":    "read_only",        // none | Liste — wie --tools
+  "tools":    "none",             // Extract data from stdin without tools.
   "schema":   "./schemas/x.json", // wie --schema
   "check":    false,              // wie --check
   "cache":    "./.cache/agentkit",// wie --cache
@@ -1249,7 +1245,7 @@ Profil einer Pipe-Stufe und als Befehl unter `<config_dir>/commands/`.
 
 ```markdown
 ---
-strategy: plain
+tools: none
 format: json
 no_subagents: true
 max_steps: 80
@@ -1664,9 +1660,10 @@ teile sie auf, oder erhöhe `--max-context` (falls dein Modell mehr kann).
 
 **`agentkit read-pdf`/`completions` sagt „kein PDF-Support“.** Mit `--features pdf` neu bauen.
 
-**Der Agent will ein Werkzeug nutzen, das ich nicht will.** Für reine Transformationen
-`--strategy plain` verwenden und im System-Prompt „nutze keine Werkzeuge“ vorgeben; oder mit
-`--no-subagents` die Delegation abschalten.
+**How do I prevent tool calls?** Use `--tools none` and omit `--ctx DIR`
+(including any `ctx` path in the profile) to keep `expand_context_ref` disabled.
+To allow specific tools, pass a list such as `--tools read_file,grep`.
+Use `--no-subagents` to disable delegation alone.
 
 **Windows PowerShell vs. pwsh.** Nutze möglichst **PowerShell 7+ (`pwsh`)** — dort ist die
 Standard-Dateikodierung UTF-8, und `-Form` (Multipart-Upload) ist verfügbar.
