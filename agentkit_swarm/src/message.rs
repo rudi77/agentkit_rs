@@ -105,6 +105,14 @@ impl SwarmMessage {
                  mit `swarm_send` bzw. `swarm_broadcast` an deine Nachbarn (`swarm_peers` \
                  listet sie) und schließe am Ende mit `swarm_propose` ab.",
             );
+        } else if self.kind == MessageKind::Proposal {
+            out.push_str(&format!(
+                "\n\nReview this proposal. Call `swarm_vote` with `proposal_id` set to '{}' and \
+                 `approve` set to true only if the result is complete and correct. Otherwise \
+                 set `approve` to false and explain the required changes in `comment`. \
+                 End your turn after voting. Do not submit a competing proposal.",
+                self.id
+            ));
         } else {
             out.push_str(
                 "\n\nHinweis: Mit `swarm_reply` antwortest du dem Absender; \
@@ -169,5 +177,34 @@ impl DeliveryResult {
     /// Lohnt ein späterer neuer Versuch? (Für das Status-JSON an das Modell.)
     pub fn retryable(&self) -> bool {
         matches!(self, DeliveryResult::MailboxFull)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn proposal_requests_a_vote_on_the_message_id() {
+        let message = SwarmMessage {
+            id: "msg-42".into(),
+            swarm_id: "test".into(),
+            from: "explorer-a".into(),
+            to: Recipient::Broadcast,
+            kind: MessageKind::Proposal,
+            content: "The result refers to msg-17.".into(),
+            reply_to: None,
+            correlation_id: None,
+            created_at: 0,
+            hop_count: 0,
+        };
+        let prompt = message.render_prompt();
+        assert!(prompt.contains(&message.content));
+        assert!(prompt.contains("`swarm_vote` with `proposal_id` set to 'msg-42'"));
+        assert!(prompt.contains("`approve` set to true"));
+        assert!(prompt.contains("`approve` to false"));
+        assert!(prompt.contains("`comment`"));
+        assert!(!prompt.contains("swarm_reply"));
+        assert!(!prompt.contains("swarm_propose"));
     }
 }
