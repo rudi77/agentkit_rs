@@ -382,6 +382,9 @@ fn main() -> std::io::Result<()> {
         spinner: true,
         stream_json: false,
     };
+    if args.dry_run {
+        eprintln!("[INFO] {}", agentkit::app::DRY_RUN_NOTICE);
+    }
     println!("{}", banner(&args, pal));
     if let Some(path) = args.session.as_deref() {
         load_session(&mut agent, path);

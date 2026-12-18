@@ -399,13 +399,16 @@ fn build_agent(
     let model = Arc::new(crate::SwitchLlm::new(llm, label.clone()));
     let llm: Arc<dyn crate::Llm> = model.clone();
 
+    if cfg.dry_run {
+        notes.push((crate::app::DRY_RUN_NOTICE.to_string(), Color::Yellow));
+    }
     if label.starts_with("demo") {
         let mut agent = Agent::builder(llm.clone())
             .tools(demo_tools())
             .strategy(cfg.strategy)
             .max_steps(cfg.max_steps)
             .build();
-        let mut mcp_base = hub.apply(&mut agent);
+        let mut mcp_base = crate::app::attach_mcp_tools(&mut agent, &hub, cfg.dry_run);
         notes.extend(attach_ctx_notes(
             &mut agent,
             &mut mcp_base,
@@ -436,13 +439,6 @@ fn build_agent(
 
     let (mut agent, _plan, _skills, _roles, mut mcp_base, coding) =
         build_coding_agent(llm.clone(), &coding_config(cfg), approve, hub);
-    // Die Sperre setzt `build_coding_agent` — hier nur die Meldung, wie im CLI.
-    if cfg.dry_run {
-        notes.push((
-            "Dry-Run aktiv — zerstörerische Schreibvorgänge werden blockiert.".to_string(),
-            Color::Yellow,
-        ));
-    }
     agent.turn_context = Some(crate::add_dir_turn_context(
         coding.clone(),
         cfg.turn_context.clone(),
@@ -3001,6 +2997,27 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("agentkit_tui_{name}_{}", std::process::id()));
         std::fs::create_dir_all(&dir).unwrap();
         dir
+    }
+
+    #[test]
+    fn demo_tui_reports_dry_run_and_keeps_it_on_rewire() {
+        for dry_run in [false, true] {
+            let cfg = TuiConfig {
+                force_demo: true,
+                dry_run,
+                ..TuiConfig::default()
+            };
+            let hub = Arc::new(McpHub::empty());
+            let mode = Arc::new(AtomicBool::new(true));
+            let (mut agent, _, mut base, notes, _, _) =
+                build_agent(&cfg, mode, mpsc::channel().0, hub.clone());
+            let announced = notes.iter().any(|(s, _)| s == crate::app::DRY_RUN_NOTICE);
+            assert_eq!(announced, dry_run);
+            base.add("write_note", "", Value::Null, |_| Ok("ran".into()));
+            hub.rewire(&mut agent, &base);
+            let result = agent.tools.call("write_note", Value::Null).unwrap();
+            assert_eq!(result.starts_with("[dry-run]"), dry_run);
+        }
     }
 
     #[test]

@@ -153,3 +153,13 @@ fn demo_one_shot_exit_0_antwort_auf_stdout() {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn repl_announces_dry_run_on_stderr() {
+    let dir = tmp("repl_dry_run");
+    let o = agentkit(&dir, &["--demo", "--repl", "--dry-run"]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stderr(&o).contains("[INFO] Dry-run active"));
+    assert!(!stdout(&o).contains("[INFO] Dry-run active"));
+    std::fs::remove_dir_all(&dir).ok();
+}
