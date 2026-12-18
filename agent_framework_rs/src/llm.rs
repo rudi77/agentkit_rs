@@ -300,8 +300,8 @@ enum SseStep {
     Skip,
     /// Ein Chunk, der Stream läuft weiter.
     Chunk(Chunk),
-    /// Der Stream ist zu Ende: erst der Chunk, dann der Fehler (je falls
-    /// vorhanden). Ein Endfehler nach dem Verbrauchs-Chunk, damit
+    /// Der Stream ist zu Ende: erst der Chunk, dann der Fehler, beide
+    /// optional. Ein Endfehler nach dem Verbrauchs-Chunk, damit
     /// `--usage-file` auch einen am Ende abgelehnten Aufruf zählt.
     End {
         chunk: Option<Chunk>,
@@ -309,36 +309,12 @@ enum SseStep {
     },
 }
 
-#[cfg(feature = "openai")]
-impl SseStep {
-    /// Übersetzt das Ergebnis eines zustandsbehafteten Handlers
-    /// (`handle` von Anthropic und Responses): `finished` und ein vorgemerkter
-    /// Fehler kommen aus dessen Zustand. Ein `Err` beendet den Stream immer.
-    fn from_handled(
-        result: Result<Option<Chunk>, String>,
-        finished: bool,
-        pending_error: Option<String>,
-    ) -> Self {
-        match result {
-            Err(e) => SseStep::End {
-                chunk: None,
-                error: Some(e),
-            },
-            Ok(chunk) if finished || pending_error.is_some() => SseStep::End {
-                chunk,
-                error: pending_error,
-            },
-            Ok(Some(chunk)) => SseStep::Chunk(chunk),
-            Ok(None) => SseStep::Skip,
-        }
-    }
-}
-
 /// Die eine SSE-Schleife aller HTTP-Adapter: Zeilen lesen, `data:`-Payloads
 /// als `E` parsen, an `handle` geben, das Ende erkennen.
 ///
-/// - `event:`-, Kommentar- (`:`) und Leerzeilen werden übersprungen; der
-///   Ereignistyp steht bei allen Anbietern auch im JSON.
+/// - `event:`-, Kommentar- (`:`) und Leerzeilen werden übersprungen, ebenso
+///   ein leerer `data:`-Payload (Keep-Alive); der Ereignistyp steht bei allen
+///   Anbietern auch im JSON.
 /// - `end_marker`: ein Payload, der den Stream ohne JSON beendet (Chat:
 ///   `[DONE]`). `end_name` nennt das erwartete Schluss-Ereignis in der
 ///   Meldung, wenn der Stream ohne es endet — dann war er abgeschnitten, und
@@ -360,8 +336,6 @@ where
 {
     let mut finished = false;
     let mut pending_error: Option<String> = None;
-    // Der Name aus der letzten `event:`-Zeile, nur für die Fehlermeldung.
-    let mut event_name = String::new();
     Box::new(std::iter::from_fn(move || loop {
         if let Some(e) = pending_error.take() {
             return Some(Err(e));
@@ -371,16 +345,12 @@ where
         }
         let step = match lines.next() {
             Some(Ok(line)) => {
-                if let Some(name) = line.strip_prefix("event:") {
-                    event_name = name.trim().to_string();
-                    continue;
-                }
                 let Some(payload) = line.strip_prefix("data:").map(str::trim) else {
-                    if line.is_empty() {
-                        event_name.clear();
-                    }
                     continue;
                 };
+                if payload.is_empty() {
+                    continue;
+                }
                 if end_marker == Some(payload) {
                     SseStep::End {
                         chunk: None,
@@ -391,7 +361,7 @@ where
                         Ok(ev) => handle(ev),
                         Err(_) => SseStep::End {
                             chunk: None,
-                            error: Some(unreadable_event(payload, &event_name)),
+                            error: Some(unreadable_event(payload)),
                         },
                     }
                 }
@@ -422,29 +392,24 @@ where
     }))
 }
 
-/// Meldung für einen unlesbaren `data:`-Payload. Nennt den Ereignistyp (aus
-/// dem JSON, sonst aus der `event:`-Zeile), nie den Inhalt — der kann
-/// Nutzerdaten tragen.
+/// Meldung für einen unlesbaren `data:`-Payload. Nennt höchstens den
+/// Ereignistyp aus dem JSON, und den nur als kurzes Token — nie Inhalt, der
+/// kann Nutzerdaten tragen.
 #[cfg(feature = "openai")]
-fn unreadable_event(payload: &str, event_name: &str) -> String {
-    match serde_json::from_str::<Value>(payload) {
-        Ok(v) => format!(
-            "Stream-Ereignis ({}) hat eine unerwartete Form — Stream abgebrochen",
-            v["type"].as_str().unwrap_or(if event_name.is_empty() {
-                "?"
-            } else {
-                event_name
-            })
-        ),
-        Err(_) => format!(
-            "Stream-Ereignis ({}) ist kein gültiges JSON — Stream abgebrochen",
-            if event_name.is_empty() {
-                "?"
-            } else {
-                event_name
-            }
-        ),
-    }
+fn unreadable_event(payload: &str) -> String {
+    let Ok(v) = serde_json::from_str::<Value>(payload) else {
+        return "Stream-Ereignis ist kein gültiges JSON — Stream abgebrochen".to_string();
+    };
+    let kind = v["type"]
+        .as_str()
+        .filter(|t| {
+            !t.is_empty()
+                && t.len() <= 64
+                && t.chars()
+                    .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '_')
+        })
+        .unwrap_or("?");
+    format!("Stream-Ereignis ({kind}) hat eine unerwartete Form — Stream abgebrochen")
 }
 
 #[cfg(feature = "openai")]
@@ -1360,37 +1325,54 @@ mod openai {
             assert!(!d.truncated);
         }
 
-        fn lines(raw: &[&str]) -> impl Iterator<Item = std::io::Result<String>> + Send + 'static {
-            raw.iter()
-                .map(|l| Ok(l.to_string()))
-                .collect::<Vec<_>>()
-                .into_iter()
-        }
-
-        /// Kommentar-, `event:`- und Leerzeilen bleiben Keep-Alives; ein
-        /// `data:`-Payload ohne gültiges JSON bricht den Stream ab, auch wenn
-        /// danach ein sauberes `[DONE]` kommt. Die Meldung nennt den Inhalt nicht.
+        /// Kommentar-, `event:`-, Leerzeilen und leere `data:`-Payloads bleiben
+        /// Keep-Alives; ein `data:`-Payload ohne gültiges JSON bricht den Stream
+        /// ab, auch wenn danach ein sauberes `[DONE]` kommt. Die Meldung nennt
+        /// den Inhalt nicht.
         #[test]
         fn chat_stream_malformed_payload_is_error() {
-            let out: Vec<_> = sse_chunks(lines(&[
+            let out = chunks_aus(&[
                 ": keep-alive",
                 "event: chunk",
+                "data: ",
                 r#"data: {"choices":[{"delta":{"content":"A"}}]}"#,
                 "",
-                "event: chunk",
                 "data: {kaputt-geheim",
                 "",
                 "data: [DONE]",
-            ]))
-            .collect();
+            ]);
             assert_eq!(out.len(), 2);
             assert_eq!(out[0].as_ref().unwrap().delta.content.as_deref(), Some("A"));
             let err = out[1].as_ref().unwrap_err();
-            assert!(
-                err.contains("kein gültiges JSON") && err.contains("(chunk)"),
-                "{err}"
-            );
+            assert!(err.contains("kein gültiges JSON"), "{err}");
             assert!(!err.contains("geheim"), "{err}");
+            // JSON in falscher Form: der Typ erscheint nur als kurzes Token.
+            let err = unreadable_event(r#"{"type": "geheimer Text mit Leerzeichen"}"#);
+            assert!(err.contains("(?)") && !err.contains("geheim"), "{err}");
+        }
+
+        /// Ein Lesefehler beendet den Stream: genau ein Fehler, danach nichts.
+        #[test]
+        fn read_error_ends_stream() {
+            let lines: Vec<std::io::Result<String>> = vec![
+                Err(std::io::Error::other("weg")),
+                Ok("data: [DONE]".to_string()),
+            ];
+            let mut stream = sse_chunks(lines.into_iter());
+            assert!(stream
+                .next()
+                .unwrap()
+                .unwrap_err()
+                .contains("Stream-Lesefehler"));
+            assert!(stream.next().is_none());
+        }
+
+        /// Ohne `[DONE]` war der Stream abgeschnitten — ein Fehler, kein Ende.
+        #[test]
+        fn end_without_marker_is_truncation_error() {
+            let out = chunks_aus(&[r#"data: {"choices":[{"delta":{"content":"A"}}]}"#]);
+            assert_eq!(out.len(), 2);
+            assert!(out[1].as_ref().unwrap_err().contains("ohne '[DONE]'"));
         }
     }
 }

@@ -582,7 +582,9 @@ sonst:
      eine SSE-Schleife (`llm::sse_event_stream`); ein `data:`-Payload, der kein
      JSON oder nicht von der erwarteten Form ist, bricht den Stream ab (Meldung
      mit Ereignistyp, nie mit Inhalt; wird wie ein Abriss wiederholt) statt
-     still übersprungen zu werden.
+     still übersprungen zu werden. Ein leerer `data:`-Payload gilt als Keep-Alive. Ein
+     Lesefehler beendet jetzt auch im Chat-Pfad den Stream (vorher las der
+     Chat-Pfad danach weiter).
   5. *Wiederholungs-Einwurf* (`WIEDERHOLUNG_NUDGE`): liefert derselbe Tool-Aufruf
      (gleicher Name, gleiche Argumente) dreimal in Folge dasselbe Ergebnis, kommt
      einmal je Lauf ein Einwurf. Ein geändertes Ergebnis setzt die Zählung zurück.

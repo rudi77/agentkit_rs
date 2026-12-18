@@ -194,8 +194,17 @@ impl Llm for AnthropicLlm {
             None,
             "message_stop",
             move |ev: Value| {
-                let result = state.handle(&ev);
-                SseStep::from_handled(result, state.finished, None)
+                // Das Ende steht am Ereignistyp: `message_stop` oder ein Fehler.
+                let stop = ev["type"] == "message_stop";
+                match state.handle(&ev) {
+                    Err(e) => SseStep::End {
+                        chunk: None,
+                        error: Some(e),
+                    },
+                    Ok(chunk) if stop => SseStep::End { chunk, error: None },
+                    Ok(Some(chunk)) => SseStep::Chunk(chunk),
+                    Ok(None) => SseStep::Skip,
+                }
             },
         ))
     }
@@ -410,7 +419,6 @@ struct StreamState {
     usage: Usage,
     stop_reason: Option<String>,
     stop_details: Value,
-    finished: bool,
     replay: Arc<Mutex<HashMap<String, Value>>>,
 }
 
@@ -512,7 +520,6 @@ impl StreamState {
                 Ok(None)
             }
             "message_stop" => {
-                self.finished = true;
                 if self.stop_reason.as_deref() == Some("refusal") {
                     return Err(refusal_error(&self.stop_details));
                 }
@@ -855,9 +862,6 @@ mod tests {
         server.join().unwrap();
         assert_eq!(out.len(), 1);
         let err = out[0].as_ref().unwrap_err();
-        assert!(
-            err.contains("(content_block_delta) ist kein gültiges JSON"),
-            "{err}"
-        );
+        assert!(err.contains("kein gültiges JSON"), "{err}");
     }
 }
