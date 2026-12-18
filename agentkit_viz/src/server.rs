@@ -186,9 +186,8 @@ impl VizServer {
                     .unwrap_or_default();
                 Some((p.clone(), name))
             }
-            // Ein relativer Pfad UNTERHALB der Wurzel, nie ein absoluter und
-            // nie einer mit `..` — sonst wäre `run=` ein Leseloch.
-            (None, Some(name)) if ist_sitzungspfad(name) => {
+            // Only allow the wider range of names for traces we actually listed.
+            (None, Some(name)) if selectable_session(name, &self.dateien) => {
                 Some((self.cfg.trace_dir.join(name), name.to_string()))
             }
             (None, _) => match &self.sitzung {
@@ -441,6 +440,21 @@ pub fn open_browser(url: &str) {
     }
 }
 
+fn selectable_session(name: &str, listed: &[TraceFileInfo]) -> bool {
+    if ist_sitzungspfad(name) {
+        return true;
+    }
+    // A listed run may contain spaces, plus signs and parentheses. Keep
+    // rejecting drive prefixes, separators and Windows aliases of "." or "..".
+    name.split('/').all(|part| {
+        !part.is_empty()
+            && !part.ends_with([' ', '.'])
+            && part.chars().all(|c| {
+                c.is_alphanumeric() || matches!(c, '-' | '_' | '.' | ' ' | '+' | '(' | ')')
+            })
+    }) && listed.iter().any(|file| file.name == name)
+}
+
 /// Ist `name` ein sicherer Sitzungsname, also ein RELATIVER Pfad unterhalb der
 /// Trace-Wurzel?
 ///
@@ -522,4 +536,56 @@ fn nachbar_verzeichnis(trace_datei: &Path, name: &str) -> Option<PathBuf> {
 /// Sitzung und war keine; ein leerer Reiter ist die ehrlichere Antwort.
 pub fn work_default_passt(trace_dir: &Path, workspace: &str) -> bool {
     trace_dir == default_trace_dir(workspace)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn run_query_selects_a_listed_session_with_spaces_and_punctuation() {
+        let query = Query::parse("run=job+%281%29%2Ftrace-C%2B%2B.jsonl");
+        let run = query.get("run").unwrap();
+        let listed = [TraceFileInfo {
+            name: "job (1)/trace-C++.jsonl".into(),
+            bytes: 0,
+            modified_ms: 0,
+        }];
+        assert!(selectable_session(&run, &listed));
+        assert!(!selectable_session(&run, &[]));
+        assert!(selectable_session("trace-1.jsonl", &[]));
+        assert!(!ist_dateiname("job (1)"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn only_regular_traces_are_offered_for_selection() {
+        use std::fs;
+        use std::os::unix::fs::symlink;
+
+        let dir = std::env::temp_dir().join(format!("viz-listed-{}", std::process::id()));
+        fs::create_dir(&dir).unwrap();
+        let trace = "trace-C++.jsonl";
+        let link = "trace-link (1).jsonl";
+        fs::write(dir.join(trace), b"").unwrap();
+        symlink(trace, dir.join(link)).unwrap();
+        let listed = list_traces(&dir);
+        fs::remove_dir_all(&dir).unwrap();
+
+        assert_eq!(listed.len(), 1);
+        assert!(selectable_session(trace, &listed));
+        assert!(!selectable_session(link, &listed));
+    }
+
+    #[test]
+    fn listed_names_cannot_override_path_boundaries() {
+        for name in [".. /a", "x/../a", "/a", "x//a", "C:/a", r"x\a"] {
+            let listed = [TraceFileInfo {
+                name: name.into(),
+                bytes: 0,
+                modified_ms: 0,
+            }];
+            assert!(!selectable_session(name, &listed), "{name}");
+        }
+    }
 }
