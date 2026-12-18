@@ -296,6 +296,15 @@ impl WorkState {
                 it.updated_at_ms = *at_ms;
                 self.leases.remove(item);
             }
+            WorkEvent::WorkItemAttemptsExtended {
+                item,
+                extra_attempts,
+                at_ms,
+            } => {
+                let it = self.item_mut(item)?;
+                it.max_attempts = it.max_attempts.saturating_add(*extra_attempts);
+                it.updated_at_ms = *at_ms;
+            }
             WorkEvent::CheckpointCreated { .. } => {
                 // Reine Journal-Markierung — der Store kompaktiert, die Domäne
                 // hat hier nichts zu tun.
