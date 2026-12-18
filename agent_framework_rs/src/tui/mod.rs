@@ -2648,6 +2648,12 @@ impl App {
                 }
             }
             EventData::TokenUsage(u) => self.usage.add(&u),
+            EventData::Structured { kind, payload } if kind == crate::CONNECT_RETRY => {
+                if let Some(line) = crate::connect_retry_line(&payload) {
+                    self.end_assistant();
+                    self.push(note_line(&format!("⟳ {line}"), self.theme.warning));
+                }
+            }
             EventData::Structured { .. } | EventData::None => {}
         }
     }

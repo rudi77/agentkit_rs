@@ -112,6 +112,7 @@ Ausprobieren, aber nicht „intelligent“. Für echte Arbeit brauchst du **Azur
 | `ANTHROPIC_MODEL` | Modellname (Default `claude-opus-5`) |
 | `ANTHROPIC_EFFORT` | optional: Denktiefe `low` \| `medium` \| `high` \| `xhigh` \| `max` |
 | `ANTHROPIC_BASE_URL` | optional: Proxy/Gateway statt `https://api.anthropic.com` |
+| `AGENTKIT_CONNECT_RETRY` | optional: seconds a model call keeps retrying while the connection itself fails (no HTTP answer, e.g. a VPN switch). Default off: three attempts, then exit 2. With a value, the gap between attempts grows up to 30 s, each pause prints a `[WAIT]` line on stderr (also with `-p`), and the stop button still works. Once the time is used up the run ends as before (exit 2). Provider replies (429, 5xx) keep their three attempts. |
 
 **Anthropic** läuft über die native Messages API, nicht über einen OpenAI-Umweg: der
 wiederholte Teil des Verlaufs wird aus dem Prompt-Cache gelesen (in der Bilanzzeile als
