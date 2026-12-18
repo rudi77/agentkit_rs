@@ -365,21 +365,33 @@ pub enum VerificationPolicy {
   `CompletionReason::AwaitingVerification` an (CLI-Exit ≠ 0 — der Auftrag ist nicht erledigt) und
   nennt genau die wartenden Items samt Freigabebefehl.
 
-Gesetzt wird die Policy nur beim Anlegen über die CLI: `agentkit work create --verify-command "…"`
-setzt `AutomatedTests` für jedes Item aus `--items`, das keine eigene Angabe trägt; die
-`--items`-Datei selbst kennt ein Feld `verification` (`"none"`, `{"automated_tests": "…"}`,
-`"human_approval"`, `"independent_agent"`) je Eintrag. `work_add_item` (das Tool des ausführenden
-Agenten) kann über `verify_command` ebenfalls `AutomatedTests` setzen — ohne das prüfte niemand
-ein zur Laufzeit erzeugtes Folge-Item nach. `work_add_item` lehnt dabei ein Kommando ab, das so
-nie laufen kann (Shell-Syntax wie `&&`, `$(…)`, Anführungszeichen; ein Programm, das nicht im
-`PATH` liegt) — als weicher Fehler, damit der Planer es beim Anlegen korrigiert statt der Lauf
-später daran scheitert. Ein Kommando vom MODELL ist aber kein Kommando vom
-Bediener (siehe „Ein Prüfkommando des Modells braucht eine Freigabe" oben). Ein vom
-Scheduler automatisch angelegtes Prüf-Item zählt außerdem NICHT als "echter Projektfortschritt"
-(`scheduler::decide`, `has_real_progress`) — dieselbe Ausnahme wie bei einem Planungs-Item: sonst
-würde ein geprüftes Item, dessen Versuche komplett ausgeschöpft sind (`Failed`), den Lauf trotzdem
-als `AllItemsDone` melden, nur weil sein eigenes, automatisch erzeugtes Prüf-Item erfolgreich
-abgeschlossen hat.
+**Choosing `verification` for `--items`.** The CLI sets the policy when you create the project.
+Each entry in the `--items` file can set `verification` to `"none"`, `{"automated_tests": "…"}`,
+`"human_approval"` or `"independent_agent"`. The command `agentkit work create --verify-command "…"`
+sets `AutomatedTests` for every entry that omits `verification`. An explicit `"none"` overrides
+this default.
+
+The `acceptance_criteria` guide the agent. The runner fails an attempt if the final
+`work_submit` reports `"met": false` for any criterion, but it does not check whether the
+agent covered every criterion or assessed it correctly. Set `verification` to require
+a test command, an independent review or human approval.
+
+Use `work_claim` to record claims. The runtime attempts promotion automatically after the
+item passes verification and completes. With `"verification": "none"`, claims stay in the
+working graph. Promotion also requires verified supporting evidence and a writable graph
+target. There is no `work_promote` tool.
+
+For follow-up items created at runtime, the agent can set `AutomatedTests` by passing
+`verify_command` to `work_add_item`. Otherwise these items receive no automatic checks.
+The tool rejects shell syntax such as `&&`, `$(…)` or quotes and programs missing from
+`PATH`. It returns a recoverable error so the planner can correct the command when creating
+the item. A command proposed by the model requires approval even if it passes these checks
+(see the section on approval for model-generated commands above).
+
+Like planning items, review items created by the scheduler do not count as project progress
+(`scheduler::decide`, `has_real_progress`). Otherwise a successful review item could cause
+the run to report `AllItemsDone` even if the item under review exhausted all attempts
+and ended in `Failed`.
 
 ### Neuer Zustand `AwaitingVerification`, bewusst KEIN `Verified`
 
