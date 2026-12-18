@@ -19,22 +19,52 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
-/// MCP-Tool-Ergebnis -> Text fürs Modell.
+/// Render MCP blocks in order without passing binary payloads to the model.
+fn mcp_block(block: &Value) -> String {
+    let kind = block["type"].as_str().unwrap_or("unknown");
+    let mime = block["mimeType"].as_str().unwrap_or("unknown");
+    match kind {
+        "text" => block["text"].as_str().unwrap_or_default().to_owned(),
+        "image" => format!("[Image: {mime}]"),
+        "audio" => format!("[Audio: {mime}]"),
+        "resource_link" => {
+            let uri = block["uri"].as_str().unwrap_or("unknown");
+            let name = block["name"].as_str().unwrap_or("Resource");
+            format!("[{name}: {uri}]")
+        }
+        "resource" => {
+            let resource = &block["resource"];
+            let uri = resource["uri"].as_str().unwrap_or("unknown");
+            let mime = resource["mimeType"].as_str().unwrap_or("unknown");
+            match resource["text"].as_str() {
+                Some(text) => format!("[Resource: {uri}]\n{text}"),
+                None => format!("[Resource: {uri} ({mime})]"),
+            }
+        }
+        _ => format!("[Unsupported MCP content: {kind}]"),
+    }
+}
+
 fn mcp_text(result: &Value) -> String {
-    if let Some(arr) = result.get("content").and_then(Value::as_array) {
-        let parts: Vec<String> = arr
+    let mut parts: Vec<String> = match result.get("content") {
+        Some(Value::Array(blocks)) => blocks.iter().map(mcp_block).collect(),
+        Some(other) => vec![other.to_string()],
+        None => Vec::new(),
+    };
+    if let Some(data) = result.get("structuredContent").filter(|v| !v.is_null()) {
+        // Servers often include the same JSON as a text block for older clients.
+        let already_present = parts
             .iter()
-            .filter(|c| c.get("type").and_then(Value::as_str) == Some("text"))
-            .filter_map(|c| c.get("text").and_then(Value::as_str).map(String::from))
-            .collect();
-        if !parts.is_empty() {
-            return parts.join("\n");
+            .any(|s| serde_json::from_str::<Value>(s).ok().as_ref() == Some(data));
+        if !already_present {
+            parts.push(data.to_string());
         }
     }
-    result
-        .get("content")
-        .map(|c| c.to_string())
-        .unwrap_or_default()
+    let text = parts.join("\n");
+    if result["isError"] == true {
+        return format!("ERROR: {text}");
+    }
+    text
 }
 
 /// MCP-Tool-Definitionen -> OpenAI-Tool-Schemas.
@@ -1083,6 +1113,51 @@ impl McpHub {
 mod tests {
     use super::*;
     use std::time::Instant;
+
+    #[test]
+    fn tool_errors_are_visible_even_without_text() {
+        let result = json!({
+            "isError": true,
+            "content": [{"type": "text", "text": "Missing file"}]
+        });
+        assert_eq!(mcp_text(&result), "ERROR: Missing file");
+        let error = json!({"isError": true, "structuredContent": {"code": 42}});
+        assert_eq!(mcp_text(&error), r#"ERROR: {"code":42}"#);
+    }
+
+    #[test]
+    fn mixed_tool_content_preserves_order_without_binary_payloads() {
+        let result = json!({"content": [
+            {"type": "text", "text": "Preview"},
+            {"type": "image", "mimeType": "image/png", "data": "AAAA"},
+            {"type": "audio", "mimeType": "audio/wav", "data": "AAAA"},
+            {"type": "resource_link", "uri": "file:///a", "name": "source"},
+            {"type": "resource", "resource": {"uri": "file:///b", "text": "body"}},
+            {"type": "resource", "resource": {
+                "uri": "file:///c", "blob": "AAAA", "mimeType": "application/pdf"
+            }},
+            {"type": "future", "data": "AAAA"}
+        ]});
+        assert_eq!(
+            mcp_text(&result),
+            concat!(
+                "Preview\n[Image: image/png]\n[Audio: audio/wav]\n[source: file:///a]\n",
+                "[Resource: file:///b]\nbody\n[Resource: file:///c (application/pdf)]\n",
+                "[Unsupported MCP content: future]"
+            )
+        );
+    }
+
+    #[test]
+    fn structured_tool_content_appears_once_alongside_text() {
+        let mut result = json!({
+            "content": [{"type": "text", "text": "Count"}],
+            "structuredContent": {"n": 2}
+        });
+        assert_eq!(mcp_text(&result), "Count\n{\"n\":2}");
+        result["content"][0]["text"] = json!(r#"{ "n": 2 }"#);
+        assert_eq!(mcp_text(&result), r#"{ "n": 2 }"#);
+    }
 
     fn spec(name: &str, command: &str) -> McpServerSpec {
         McpServerSpec {
