@@ -30,6 +30,10 @@ if [[ "$old_version" == "$new_version" ]]; then
   echo "Version is already $new_version." >&2
   exit 1
 fi
+if [[ -n "$(git tag -l "v$new_version")" ]]; then
+  echo "Tag v$new_version exists already — pick the next number." >&2
+  exit 1
+fi
 
 crates=(agentkit_app agent_framework_rs agentkit_graph agentkit_swarm agentkit_viz agentkit_work)
 manifests=(agentkit_app/Cargo.toml agent_framework_rs/Cargo.toml)

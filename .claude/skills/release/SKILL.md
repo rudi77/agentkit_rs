@@ -27,13 +27,13 @@ these points to the user and get them confirmed:
   `git diff <last-rc> origin/main -- . ':!website' ':!.claude'` must be empty
   before the version is set. If it is not, tag a new candidate first.
 
-Then check the state:
+Then check the state. Work in a checkout where `main` is free: the primary
+checkout with a clean tree, or a dedicated worktree on `main`
+(`git switch main` fails while `main` is checked out in another worktree).
 
 ```
 git fetch origin --tags
-git switch main && git merge --ff-only origin/main
-git branch --show-current                   # main
-git status --short                          # empty
+git switch main && git merge --ff-only origin/main && git status --short   # empty
 git rev-parse HEAD origin/main              # the same commit twice
 git tag -l vX.Y.Z-rc.N; git ls-remote --tags origin vX.Y.Z-rc.N   # both empty
 gh run list --workflow ci.yml --commit "$(git rev-parse HEAD)"
@@ -48,15 +48,11 @@ run is no state for a tag.
 bash .claude/skills/release/set-version.sh X.Y.Z-rc.N   # or X.Y.Z
 ```
 
-The script changes the version in `agentkit_app/Cargo.toml`,
-`agent_framework_rs/Cargo.toml` and the six lockfiles (`agentkit_app`,
-`agent_framework_rs`, `agentkit_graph`, `agentkit_swarm`, `agentkit_viz`,
-`agentkit_work`). It aborts and restores the files when not exactly nine
-lines in eight files change or a lockfile no longer matches its manifest. It
-commits nothing.
-
-On Windows git then reports "LF will be replaced by CRLF"; that is the
-checkout, `git diff --stat` must still show 8 files and 9 lines.
+The script changes the version in the two manifests and the lockfiles of the
+crates listed in its `crates` array; that array is the only list. It aborts
+and restores the files when anything but the expected version lines changes
+or a lockfile no longer matches its manifest. It commits nothing. On Windows
+git reports "LF will be replaced by CRLF"; that is the checkout.
 
 ## 3. Commit, push, tag
 
@@ -65,7 +61,9 @@ the eight files. Commit and tag with the same identity as the requester's
 other commits (see `CLAUDE.md`). Each step only if the previous one succeeded:
 
 ```
-git commit -m "release: vX.Y.Z-rc.N" -- agentkit_app/Cargo.toml agent_framework_rs/Cargo.toml '*/Cargo.lock' \
+git commit -m "release: vX.Y.Z-rc.N" -- agentkit_app/Cargo.toml agent_framework_rs/Cargo.toml \
+    agentkit_app/Cargo.lock agent_framework_rs/Cargo.lock agentkit_graph/Cargo.lock \
+    agentkit_swarm/Cargo.lock agentkit_viz/Cargo.lock agentkit_work/Cargo.lock \
   && git push origin main \
   && git tag -a vX.Y.Z-rc.N -m "release: vX.Y.Z-rc.N" \
   && git push origin vX.Y.Z-rc.N
@@ -74,8 +72,10 @@ git commit -m "release: vX.Y.Z-rc.N" -- agentkit_app/Cargo.toml agent_framework_
 - First `main`, then the tag. The push to `main` starts `ci.yml`; `pages.yml`
   runs only for changes under `website/`.
 - If the push to `main` is rejected (main moved on): do not rebase and push
-  again. Drop the local release commit and go back to section 1, because the
-  content of the release has changed.
+  again. The chain stopped before `git tag`, so only the local release commit
+  exists; drop it with `git reset --hard origin/main` after `git fetch origin`
+  (the tree was clean before the script, so nothing else is lost) and go back
+  to section 1, because the content of the release has changed.
 - If no tag can be pushed from the environment: start the release workflow by
   hand, `gh workflow run release.yml -f tag=vX.Y.Z-rc.N --ref main`. The
   action puts the tag on the commit `main` points to when it starts. Right
@@ -144,7 +144,7 @@ After each release, before the session ends:
 
 - If `release.yml` changes (jobs, assets, triggers), update sections 4 and 5
   and the expected numbers here.
-- If a crate with its own version or lockfile is added, update the list and
-  the expected numbers in `set-version.sh`.
+- If a crate with its own version or lockfile is added, update `crates` and
+  `expected` in `set-version.sh` and the file list of the commit in section 3.
 - New pitfall: add it to the section where it occurred, with the sign that
   identifies it.
