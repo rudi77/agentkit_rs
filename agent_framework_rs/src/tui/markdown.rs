@@ -987,24 +987,28 @@ pub fn is_table_separator(s: &str) -> bool {
     t.contains('-') && t.chars().all(|c| matches!(c, '|' | '-' | ':' | ' '))
 }
 
-fn split_row(s: &str) -> Vec<String> {
+fn split_row(s: &str) -> Vec<(&str, usize)> {
     let t = s.trim();
     let t = t.strip_prefix('|').unwrap_or(t);
     let t = t.strip_suffix('|').unwrap_or(t);
-    t.split('|').map(|c| c.trim().to_string()).collect()
+    // Measure each cell once using the same terminal widths as the renderer.
+    t.split('|')
+        .map(str::trim)
+        .map(|cell| (cell, Span::raw(cell).width()))
+        .collect()
 }
 
-/// Rendert eine Markdown-Tabelle als ausgerichtete Box im Antigravity-Stil.
+/// Align Markdown table borders and cells by terminal column.
 fn render_table(rows: &[&str], theme: &Theme) -> Vec<Line<'static>> {
-    let cells: Vec<Vec<String>> = rows.iter().map(|r| split_row(r)).collect();
+    let cells: Vec<_> = rows.iter().map(|r| split_row(r)).collect();
     let cols = cells.iter().map(|r| r.len()).max().unwrap_or(0);
     if cols == 0 {
         return Vec::new();
     }
     let mut width = vec![0usize; cols];
     for row in &cells {
-        for (c, cell) in row.iter().enumerate() {
-            width[c] = width[c].max(cell.chars().count());
+        for (c, &(_, used)) in row.iter().enumerate() {
+            width[c] = width[c].max(used);
         }
     }
 
@@ -1017,12 +1021,12 @@ fn render_table(rows: &[&str], theme: &Theme) -> Vec<Line<'static>> {
         Line::from(Span::styled(s, fg(theme.border)))
     };
 
-    let data_row = |row: &[String], header: bool| -> Line<'static> {
+    let data_row = |row: &[(&str, usize)], header: bool| -> Line<'static> {
         let mut spans: Vec<Span<'static>> = Vec::new();
         spans.push(Span::styled("│", fg(theme.border)));
         for (c, w) in width.iter().enumerate() {
-            let raw = row.get(c).map(String::as_str).unwrap_or("");
-            let padded = format!(" {raw:<w$} ", w = *w);
+            let (raw, used) = row.get(c).copied().unwrap_or_default();
+            let padded = format!(" {raw}{:pad$} ", "", pad = w - used);
             let style = if header {
                 bold(theme.accent)
             } else if c == 0 {
@@ -1181,4 +1185,27 @@ fn find_close(chars: &[char], start: usize, delim: &[char]) -> Option<usize> {
         i += 1;
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn wide_cells_expand_the_table_and_align_the_header() {
+        let md = "| A | B |\n|---|---|\n| 界 | 😀 |";
+        let lines = render_markdown_block(md, &Theme::default());
+        assert_eq!(lines[0].spans[0].content, "┌────┬────┐");
+        assert_eq!(lines[1].spans[1].content, " A  ");
+        assert!(lines.iter().all(|line| line.width() == 11));
+    }
+
+    #[test]
+    fn combining_marks_and_missing_cells_preserve_column_widths() {
+        let md = "| AB | C |\n|---|---|\n| e\u{301} |";
+        let lines = render_markdown_block(md, &Theme::default());
+        assert_eq!(lines[3].spans[1].content, " e\u{301}  ");
+        assert_eq!(lines[3].spans[3].content, "   ");
+        assert!(lines.iter().all(|line| line.width() == 10));
+    }
 }
