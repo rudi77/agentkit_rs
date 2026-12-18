@@ -980,16 +980,20 @@ fn compaction_llm_with_provider(
 ) -> Result<Arc<dyn Llm>, String> {
     // Platzhalter (`<…>`) zählen wie in `config.rs` als unbesetzt.
     let get = |k: &str| env(k).filter(|v| !v.trim().is_empty() && !v.contains('<'));
+    // OpenAI-Pfad: eigene Basis-URL (kompatibler Server) oder api.openai.com.
+    let openai = || {
+        get("OPENAI_BASE_URL")
+            .map(|base| {
+                let key = env("OPENAI_API_KEY").unwrap_or_default();
+                crate::OpenAiLlm::compatible(&base, &key, name)
+            })
+            .or_else(|| get("OPENAI_API_KEY").map(|key| crate::OpenAiLlm::openai(&key, name)))
+    };
+    // Fester Anbieter: kein Azure, immer Responses API.
     if provider == "openai/responses" {
         crate::WireApi::from_setting(&env("OPENAI_WIRE_API").unwrap_or_default())?
             .check_responses_provider()?;
-        let llm = if let Some(base) = get("OPENAI_BASE_URL") {
-            crate::OpenAiLlm::compatible(&base, &env("OPENAI_API_KEY").unwrap_or_default(), name)
-        } else if let Some(key) = get("OPENAI_API_KEY") {
-            crate::OpenAiLlm::openai(&key, name)
-        } else {
-            return Err("OPENAI_API_KEY fehlt".to_string());
-        };
+        let llm = openai().ok_or_else(|| "OPENAI_API_KEY fehlt".to_string())?;
         return Ok(Arc::new(llm.with_wire_api(crate::WireApi::Responses)?));
     }
     // Dasselbe Leitungsformat wie das Agent-LLM: ein Modell, das Tools nur über
@@ -1003,13 +1007,7 @@ fn compaction_llm_with_provider(
         let llm = crate::OpenAiLlm::azure(&endpoint, &key, name, &version);
         return Ok(Arc::new(llm.with_wire_api(wire()?)?));
     }
-    if let Some(base) = get("OPENAI_BASE_URL") {
-        let key = env("OPENAI_API_KEY").unwrap_or_default();
-        let llm = crate::OpenAiLlm::compatible(&base, &key, name);
-        return Ok(Arc::new(llm.with_wire_api(wire()?)?));
-    }
-    if let Some(key) = get("OPENAI_API_KEY") {
-        let llm = crate::OpenAiLlm::openai(&key, name);
+    if let Some(llm) = openai() {
         return Ok(Arc::new(llm.with_wire_api(wire()?)?));
     }
     if let Some(key) = get("ANTHROPIC_API_KEY") {

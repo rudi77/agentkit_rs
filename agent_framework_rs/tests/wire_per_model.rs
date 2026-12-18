@@ -12,8 +12,9 @@ use std::sync::Arc;
 use agentkit::testing::FakeLlm;
 use serde_json::{json, Value};
 
-/// Lokaler Server: beantwortet `n` Verbindungen je nach Pfad im Chat- oder
-/// Responses-Format und liefert Pfad und Modell jedes Requests.
+/// Lokaler Server: beantwortet `n` Verbindungen und liefert Pfad und Modell
+/// jedes Requests. `/responses` antwortet; Chat Completions lehnt mit dem 400
+/// ab, der auf `/v1/responses` verweist — Auto wechselt darauf, Chat nicht.
 fn serve(n: usize) -> (String, std::thread::JoinHandle<Vec<(String, String)>>) {
     let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     let port = listener.local_addr().unwrap().port();
@@ -22,16 +23,17 @@ fn serve(n: usize) -> (String, std::thread::JoinHandle<Vec<(String, String)>>) {
             .map(|_| {
                 let (mut sock, _) = listener.accept().unwrap();
                 let (path, body) = read_request(&mut sock);
-                let reply = if path.ends_with("/responses") {
-                    json!({"output": [{"type": "message",
-                        "content": [{"type": "output_text", "text": "ok"}]}]})
+                let (status, reply) = if path.ends_with("/responses") {
+                    let ok = json!({"output": [{"type": "message",
+                        "content": [{"type": "output_text", "text": "ok"}]}]});
+                    ("200 OK", ok.to_string())
                 } else {
-                    json!({"choices": [{"message": {"role": "assistant", "content": "ok"}}]})
-                }
-                .to_string();
+                    let wants = r#"{"error":{"message":"Not supported in /v1/chat/completions. Use /v1/responses."}}"#;
+                    ("400 Bad Request", wants.to_string())
+                };
                 write!(
                     sock,
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
+                    "HTTP/1.1 {status}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{reply}",
                     reply.len()
                 )
                 .unwrap();
@@ -113,7 +115,7 @@ fn model_entry_carries_wire_format() {
         "OPENAI_REASONING_EFFORT",
         "OPENAI_MODEL",
     ]);
-    let (root, server) = serve(3);
+    let (root, server) = serve(4);
     std::env::set_var("OPENAI_BASE_URL", &root);
     std::env::remove_var("OPENAI_API_KEY");
     std::env::remove_var("OPENAI_WIRE_API");
@@ -130,7 +132,8 @@ fn model_entry_carries_wire_format() {
     assert!(label.starts_with("openai/responses:m-sol"), "{label}");
     agentkit::Llm::complete(&switch, &ask, None).unwrap();
 
-    // Eintrag `openai`: bleibt Auto, also zuerst Chat Completions.
+    // Eintrag `openai`: bleibt Auto — zuerst Chat Completions, nach dem 400
+    // derselbe Request auf der Responses API.
     let label = agentkit::demo::switch_model(&switch, &models, "terra", None).unwrap();
     assert!(label.starts_with("openai:m-terra"), "{label}");
     agentkit::Llm::complete(&switch, &ask, None).unwrap();
@@ -144,16 +147,24 @@ fn model_entry_carries_wire_format() {
         [
             ("/v1/responses".to_string(), "m-sol".to_string()),
             ("/v1/chat/completions".to_string(), "m-terra".to_string()),
+            ("/v1/responses".to_string(), "m-terra".to_string()),
             ("/v1/responses".to_string(), "m-sol".to_string()),
         ]
     );
 
-    // Ausdrückliches `chat` widerspricht `openai/responses`: kein Wechsel.
+    // `openai` mit ausdrücklichem `chat` bleibt erlaubt.
     std::env::set_var("OPENAI_WIRE_API", "chat");
+    assert!(agentkit::demo::switch_model(&switch, &models, "terra", None).is_ok());
+    // Ausdrückliches `chat` widerspricht `openai/responses`: kein Wechsel —
+    // Label und `OPENAI_MODEL` bleiben beim bisherigen Modell.
     let e = agentkit::demo::switch_model(&switch, &models, "sol", None).unwrap_err();
     assert!(e.contains("openai/responses"), "{e}");
-    // `openai` mit ausdrücklichem `chat` bleibt erlaubt.
-    assert!(agentkit::demo::switch_model(&switch, &models, "terra", None).is_ok());
+    assert!(
+        switch.label().starts_with("openai:m-terra"),
+        "{}",
+        switch.label()
+    );
+    assert_eq!(std::env::var("OPENAI_MODEL").unwrap(), "m-terra");
 }
 
 /// Die Config-Vorlage bleibt gültiges JSON und nennt den neuen Anbieter.

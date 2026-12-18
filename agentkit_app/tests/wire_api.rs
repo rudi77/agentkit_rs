@@ -116,3 +116,19 @@ fn model_entry_openai_responses_with_wire_api_chat_exits_3() {
     std::fs::remove_dir_all(&dir).ok();
     assert_exit_3(&o, "openai/responses");
 }
+
+/// Das TUI prüft vor dem Terminal: derselbe Widerspruch endet mit Exit 3,
+/// statt das Terminal zu übernehmen.
+#[cfg(feature = "tui")]
+#[test]
+fn tui_openai_responses_with_wire_api_chat_exits_3() {
+    let env = [("OPENAI_BASE_URL", "http://127.0.0.1:9/v1")];
+    let args = [
+        "--tui",
+        "--provider",
+        "openai/responses",
+        "--wire-api",
+        "chat",
+    ];
+    assert_exit_3(&run("tui", &env, &args), "openai/responses");
+}

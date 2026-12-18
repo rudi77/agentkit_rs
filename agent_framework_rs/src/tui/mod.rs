@@ -85,9 +85,10 @@ pub struct TuiConfig {
     /// siehe [`crate::strategy`]); `strategy` bleibt das Preamble der Läufe.
     pub run_strategy: crate::RunStrategy,
     pub force_demo: bool,
-    /// `azure` | `openai` | `anthropic` legt den Anbieter fest (`--provider`,
-    /// oder ein per `--model NAME` gewählter Eintrag); alles andere wählt
-    /// automatisch.
+    /// `azure` | `openai` | `openai/responses` | `anthropic` legt den Anbieter
+    /// fest (`--provider`, oder ein per `--model NAME` gewählter Eintrag); alles
+    /// andere wählt automatisch. `openai/responses` spricht fest die Responses
+    /// API; ein ausdrückliches `--wire-api chat` dazu ist ein Fehler.
     pub provider: String,
     pub workspace: String,
     pub skills: Option<String>,

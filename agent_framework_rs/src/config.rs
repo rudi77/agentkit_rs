@@ -184,14 +184,20 @@ impl ModelEntry {
     /// Setzt das Modell in die Variable, aus der der Anbieter es liest — der
     /// Weg, den auch `--model` und die Anbieter-Abschnitte der Config gehen.
     pub fn apply_env(&self) {
-        let var = match self.provider.as_str() {
-            "azure" => "AZURE_OPENAI_DEPLOYMENT",
-            "openai" | "openai/responses" => "OPENAI_MODEL",
-            "anthropic" => "ANTHROPIC_MODEL",
-            // Ein unbekannter Anbieter scheitert beim Bauen mit klarer Meldung.
-            _ => return,
-        };
-        std::env::set_var(var, &self.model);
+        if let Some(var) = self.model_var() {
+            std::env::set_var(var, &self.model);
+        }
+    }
+
+    /// Die Variable, aus der der Anbieter das Modell liest; `None` bei einem
+    /// unbekannten Anbieter — der scheitert beim Bauen mit klarer Meldung.
+    pub fn model_var(&self) -> Option<&'static str> {
+        match self.provider.as_str() {
+            "azure" => Some("AZURE_OPENAI_DEPLOYMENT"),
+            "openai" | "openai/responses" => Some("OPENAI_MODEL"),
+            "anthropic" => Some("ANTHROPIC_MODEL"),
+            _ => None,
+        }
     }
 }
 

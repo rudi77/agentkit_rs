@@ -601,6 +601,11 @@ fn launch_tui(args: &Args) -> std::io::Result<()> {
         // Das TUI baut sein LLM aus der Umgebung — `--model` muss dort stehen,
         // bevor es startet, sonst liefe das Standardmodell des Anbieters.
         apply_model_override(args);
+        // Vor dem Terminal: Leitungsformat-Konflikt beendet mit Exit 3.
+        #[cfg(feature = "openai")]
+        if !args.demo {
+            aufbau::exit_on_wire_api_error(&args.provider);
+        }
         // Dieselbe Entscheidung wie im CLI (siehe `ctx_ziel`).
         #[cfg(feature = "ctxman")]
         let tui_ctx = match ctx_ziel(args) {
