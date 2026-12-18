@@ -161,6 +161,8 @@ pub fn dispatch_with_io(
         "events" => cmd_events(rest, out, err),
         "watch" => cmd_watch(rest, &deps, out, err),
         "pause" => cmd_pause(rest, out, err),
+        "cancel" => cmd_cancel(rest, out, err),
+        "add-items" => cmd_add_items(rest, out, err),
         "retry" => cmd_retry(rest, out, err),
         "budget" => cmd_budget(rest, out, err),
         "approve" => cmd_approve(rest, &deps, out, err),
@@ -280,6 +282,25 @@ Unterkommandos:
       Markiert einen NICHT laufenden Lauf als pausiert. Einen laufenden
       Vordergrundprozess kann das MVP NICHT prozessübergreifend stoppen (kein
       PID-Tracking) — dafür ist Ctrl-C im laufenden Prozess da.
+
+  cancel <projekt-id> [-w DIR] [--dir DIR]
+      Cancels the latest run: every open item (pending, running, failed,
+      awaiting_verification) becomes 'canceled' for good, the run ends as
+      'canceled'. A canceled run cannot be resumed; 'run', 'retry' and
+      'approve' refuse it. Needs the project lock, so it fails while a
+      'work run' is alive on the project (stop that one with Ctrl-C first);
+      it works on a crashed run once its stale 'work.lock' is gone. Exit 1
+      for a run that is already completed or canceled. Git worktrees of
+      items that were running stay as they are (see README).
+
+  add-items <projekt-id> --items DATEI [--verify-command \"<befehl>\"]
+         [-w DIR] [--dir DIR]
+      Appends the items of an '--items' file (format below) to the latest
+      run of an existing project. 'depends_on' may name any item of the
+      project, existing ones or earlier entries of the same file. Refuses a
+      completed or canceled run. An invalid entry stops the command; entries
+      before it have already been created (same as 'create --items'). Items
+      can only be added, not edited or deleted.
 
   retry <work-item-id> -p <projekt-id>
       Setzt ein gescheitertes Item mit verbleibenden Versuchen zurück auf
@@ -1670,6 +1691,16 @@ fn cmd_run(
 
     warn_workspace_mismatch(err, &locate_workspace, &project.workspace);
 
+    // A canceled run is final (`work cancel`); running it again would only
+    // end in a misleading `blocked`.
+    if snapshot.runs.get(&run_id).map(|r| r.status) == Some(RunStatus::Canceled) {
+        let _ = writeln!(
+            err,
+            "[ERROR] Run '{run_id}' of project '{project_id}' was canceled and cannot be resumed."
+        );
+        return ExitCode::GeneralError;
+    }
+
     if plan_mode {
         match crate::runner::ensure_reviewed_plan_item(&store, &run_id) {
             Ok(Some(_)) => {}
@@ -3025,6 +3056,130 @@ fn cmd_pause(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitC
             ExitCode::GeneralError
         }
     }
+}
+
+// ------------------------------------------------------------------ cancel
+
+/// Cancels the latest run of a project (`RunCanceled`, which cascades to every
+/// open item, see `state::apply`). The exclusive project lock taken by
+/// `open_project` is the cross-process guard: while a `work run` is alive the
+/// open fails, so no live worker can be pulled from under its feet.
+fn cmd_cancel(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitCode {
+    let flags = match parse_flags_checked("cancel", args, &["-w", "--workspace", "--dir"], &[], err)
+    {
+        Ok(f) => f,
+        Err(code) => return code,
+    };
+    let Some(project_id) = flags.positionals.first().cloned() else {
+        let _ = writeln!(err, "[ERROR] Usage: agentkit work cancel <project-id>");
+        return ExitCode::GeneralError;
+    };
+    let workspace = workspace_of(&flags);
+    let dir_override = dir_override_of(&flags);
+    let root = work_root(&workspace, dir_override.as_deref());
+    let Some(store) = open_project(&root, &project_id, err) else {
+        return ExitCode::GeneralError;
+    };
+    let before = store.snapshot();
+    let Some(run_id) = latest_run_id(&before) else {
+        let _ = writeln!(err, "[ERROR] Project '{project_id}' has no run.");
+        return ExitCode::GeneralError;
+    };
+    let status = before.runs[&run_id].status;
+    if matches!(status, RunStatus::Completed | RunStatus::Canceled) {
+        let _ = writeln!(
+            err,
+            "[ERROR] Run '{run_id}' is already {} and cannot be canceled.",
+            run_status_str(status)
+        );
+        return ExitCode::GeneralError;
+    }
+
+    if let Err(e) = store.submit(WorkEvent::RunCanceled {
+        run: run_id.clone(),
+        at_ms: now_ms(),
+    }) {
+        report_work_error(err, &e);
+        return ExitCode::GeneralError;
+    }
+    let canceled_in = |state: &WorkState| {
+        state
+            .items
+            .values()
+            .filter(|i| i.run_id == run_id && i.status == WorkItemStatus::Canceled)
+            .count()
+    };
+    let newly_canceled = canceled_in(&store.snapshot()) - canceled_in(&before);
+    let _ = writeln!(
+        out,
+        "Run '{run_id}' canceled ({newly_canceled} open item(s) canceled)."
+    );
+    ExitCode::Success
+}
+
+// --------------------------------------------------------------- add-items
+
+/// Appends the items of an `--items` file to the latest run of an existing
+/// project. Items can only be added: edit and delete would need new journal
+/// events, which the CLI does not invent on its own.
+fn cmd_add_items(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitCode {
+    let flags = match parse_flags_checked(
+        "add-items",
+        args,
+        &["-w", "--workspace", "--dir", "--items", "--verify-command"],
+        &[],
+        err,
+    ) {
+        Ok(f) => f,
+        Err(code) => return code,
+    };
+    let Some(project_id) = flags.positionals.first().cloned() else {
+        let _ = writeln!(
+            err,
+            "[ERROR] Usage: agentkit work add-items <project-id> --items FILE"
+        );
+        return ExitCode::GeneralError;
+    };
+    let Some(items_path) = flags.value(&["--items"]) else {
+        let _ = writeln!(err, "[ERROR] --items FILE is required.");
+        return ExitCode::GeneralError;
+    };
+    let default_policy = match flags.value(&["--verify-command"]) {
+        Some(cmd) if !cmd.trim().is_empty() => VerificationPolicy::AutomatedTests {
+            command: cmd.trim().to_string(),
+        },
+        _ => VerificationPolicy::None,
+    };
+    let workspace = workspace_of(&flags);
+    let dir_override = dir_override_of(&flags);
+    let root = work_root(&workspace, dir_override.as_deref());
+    let Some(store) = open_project(&root, &project_id, err) else {
+        return ExitCode::GeneralError;
+    };
+    let before = store.snapshot();
+    let Some(run_id) = latest_run_id(&before) else {
+        let _ = writeln!(err, "[ERROR] Project '{project_id}' has no run.");
+        return ExitCode::GeneralError;
+    };
+    let status = before.runs[&run_id].status;
+    // A finished run keeps its final status; new pending items would
+    // contradict it.
+    if matches!(status, RunStatus::Completed | RunStatus::Canceled) {
+        let _ = writeln!(
+            err,
+            "[ERROR] Run '{run_id}' is already {}: items cannot be added to it.",
+            run_status_str(status)
+        );
+        return ExitCode::GeneralError;
+    }
+
+    if let Err(msg) = load_items_file(&store, &run_id, &items_path, &default_policy) {
+        let _ = writeln!(err, "[ERROR] {msg}");
+        return ExitCode::GeneralError;
+    }
+    let added = store.snapshot().items.len() - before.items.len();
+    let _ = writeln!(out, "Added {added} item(s) to run '{run_id}'.");
+    ExitCode::Success
 }
 
 // ------------------------------------------------------------------- retry
