@@ -335,6 +335,33 @@ pub(crate) fn finish_failed_attempt(
     Ok(!exhausted)
 }
 
+// The reviewer can crash after work_verdict but before work_submit. Its worker
+// ID can be reused, and a rejected author may already have started a new attempt
+// in parallel. Match the last author attempt preceding this review's claim.
+fn review_verdict_recorded(snapshot: &crate::state::WorkState, lease: &WorkLease) -> bool {
+    use crate::model::id_order;
+
+    let Some(reviewed) = snapshot
+        .items
+        .get(&lease.work_item_id)
+        .and_then(|item| item.verifies.as_ref())
+    else {
+        return false;
+    };
+    let review_seq = id_order(&lease.attempt_id);
+    let verdict = snapshot
+        .attempts
+        .values()
+        .filter(|a| &a.work_item_id == reviewed && id_order(&a.id) < review_seq)
+        .max_by_key(|a| id_order(&a.id))
+        .and_then(|a| a.verification.as_ref());
+    matches!(
+        verdict,
+        Some(AttemptVerification::Approved { by, .. } | AttemptVerification::Rejected { by, .. })
+            if by == &lease.agent_id
+    )
+}
+
 /// Kern von [`recover_all`]: welche Leases betroffen sind, entscheidet allein
 /// das `include`-Prädikat.
 ///
@@ -396,6 +423,23 @@ fn recover_matching(
                 .get(&lease.attempt_id)
                 .map(|a| a.tool_calls)
                 .unwrap_or(0);
+            if review_verdict_recorded(&snapshot, &lease) {
+                store.submit(WorkEvent::AttemptFinished {
+                    attempt: lease.attempt_id.clone(),
+                    status: AttemptStatus::Succeeded,
+                    summary: Some("Review verdict recorded before interruption.".to_string()),
+                    failure: None,
+                    steps,
+                    tool_calls,
+                    at_ms: now_ms,
+                })?;
+                store.submit(WorkEvent::WorkItemCompleted {
+                    item: lease.work_item_id,
+                    attempt: lease.attempt_id,
+                    at_ms: now_ms,
+                })?;
+                continue;
+            }
             interrupt_attempt(
                 store,
                 InterruptedAttempt {
