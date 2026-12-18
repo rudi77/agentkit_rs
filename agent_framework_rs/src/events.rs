@@ -45,6 +45,29 @@ pub const CONTEXT_SNAPSHOT: &str = "context_snapshot";
 /// GC-Entscheidungen im Trace sichtbar, nicht nur in `<ctx>/events.jsonl`.
 pub const CTX_EVENTS: &str = "ctx_events";
 
+/// `kind` of the record the agent publishes before every pause after a failed
+/// connection to the model (only with [`crate::Agent::connect_retry_budget`]
+/// set). Payload: `failures`, `wait_ms` (the pause that starts now),
+/// `elapsed_ms` (since the first failure), `budget_ms` and `error`. A `kind`,
+/// not a new event type - the `type` strings are a contract; the CLI and the
+/// TUI show the record as one line.
+pub const CONNECT_RETRY: &str = "connect_retry";
+
+/// The one status line for a [`CONNECT_RETRY`] payload (CLI and TUI share it):
+/// that the connection failed, how long the next pause is and how much of the
+/// budget is gone. `None` for a payload of another shape.
+pub fn connect_retry_line(payload: &Value) -> Option<String> {
+    let secs = |key: &str| Some(payload.get(key)?.as_u64()? as f64 / 1000.0);
+    Some(format!(
+        "model connection failed ({}x), retrying in {:.1}s; {:.0}s of {:.0}s used: {}",
+        payload.get("failures")?.as_u64()?,
+        secs("wait_ms")?,
+        secs("elapsed_ms")?,
+        secs("budget_ms")?,
+        payload.get("error")?.as_str()?,
+    ))
+}
+
 /// Die Nutzlast eines Events. Ersetzt Pythons dynamisches `data: Any` durch eine
 /// typisierte Variante — die `type`-Strings bleiben dieselben.
 ///

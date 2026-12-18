@@ -577,6 +577,31 @@ pub fn allow_liste() -> std::collections::BTreeSet<String> {
         .unwrap_or_default()
 }
 
+/// Environment variable with the connect-retry budget in seconds.
+pub const CONNECT_RETRY_ENV: &str = "AGENTKIT_CONNECT_RETRY";
+
+/// The connect-retry budget from `AGENTKIT_CONNECT_RETRY` (whole seconds, see
+/// [`crate::Agent::connect_retry_budget`]); unset, empty or `0` = off.
+///
+/// An unreadable value also means off, but says so on stderr: a typo must not
+/// silently leave a long run without the protection that was asked for.
+pub fn connect_retry_budget() -> std::time::Duration {
+    connect_retry_budget_from(std::env::var(CONNECT_RETRY_ENV).ok().as_deref())
+}
+
+fn connect_retry_budget_from(value: Option<&str>) -> std::time::Duration {
+    let Some(v) = value.map(str::trim).filter(|v| !v.is_empty()) else {
+        return std::time::Duration::ZERO;
+    };
+    match v.parse::<u64>() {
+        Ok(secs) => std::time::Duration::from_secs(secs),
+        Err(_) => {
+            eprintln!("[WARN] {CONNECT_RETRY_ENV}={v:?} is not a number of seconds; ignored");
+            std::time::Duration::ZERO
+        }
+    }
+}
+
 /// Zeilen für `agentkit config show`: pro Variable Herkunft und (maskierter) Wert.
 /// Keys werden nie im Klartext ausgegeben — die Ausgabe soll teilbar sein.
 pub fn config_status() -> Vec<String> {
@@ -690,5 +715,29 @@ mod tests {
         assert!(ist_lokal("http://[::1]:8080"));
         assert!(!ist_lokal("http://localhost@fremd.example/v1"));
         assert!(!ist_lokal("https://h.example?localhost"));
+    }
+
+    /// Seconds in, budget out; anything unusable means off (never a panic).
+    #[test]
+    fn connect_retry_budget_is_parsed_from_seconds() {
+        use std::time::Duration;
+        assert_eq!(
+            connect_retry_budget_from(Some("300")),
+            Duration::from_secs(300)
+        );
+        assert_eq!(
+            connect_retry_budget_from(Some(" 90 ")),
+            Duration::from_secs(90)
+        );
+        for off in [
+            None,
+            Some(""),
+            Some("  "),
+            Some("0"),
+            Some("5m"),
+            Some("-1"),
+        ] {
+            assert_eq!(connect_retry_budget_from(off), Duration::ZERO, "{off:?}");
+        }
     }
 }
