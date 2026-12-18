@@ -316,10 +316,13 @@ Unterkommandos:
   'depends_on' darf nur auf vorher in derselben Datei stehende Items
   verweisen (deren ID 'W-1', 'W-2', … in Anlegereihenfolge, 1-basiert nach
   Position in der Datei) — ein Verweis nach vorn wird abgelehnt.
-  'verification' ist optional (Default 'none', oder '--verify-command', falls
-  gesetzt): \"none\" | {\"automated_tests\": \"<befehl>\"} | \"human_approval\" |
-  \"independent_agent\" (legt nach einem erfolgreichen Versuch automatisch ein
-  Prüf-Item mit Rolle 'reviewer' an, siehe README-Abschnitt 'Verifikation').
+  'acceptance_criteria' guide the agent. Set 'verification' to require a
+  separate check. Only verified items can promote claims automatically.
+  'verification' accepts \"none\", {\"automated_tests\": \"<command>\"},
+  \"human_approval\" or \"independent_agent\". The last option creates a review
+  item with the 'reviewer' role after a successful attempt (see README).
+  If omitted, 'verification' uses '--verify-command' when set, otherwise
+  \"none\". With \"none\", claims remain in the working graph.
   'executor' ist optional (Default \"single_agent\"): \"single_agent\" |
   {\"swarm\": \"<vorlage>\"} — welche Vorlagen ein Frontend kennt (z. B.
   'discovery', 'review'), steht in dessen eigener Doku, nicht hier; ohne

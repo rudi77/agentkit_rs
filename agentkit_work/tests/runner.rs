@@ -1947,6 +1947,87 @@ fn scheiternde_promotion_bricht_den_lauf_nicht_ab() {
     std::fs::remove_dir_all(&ws).ok();
 }
 
+fn record_claim_and_succeed() -> Step {
+    Box::new(|pkg, ctx, store, on_event| {
+        let mut tools = ToolRegistry::new();
+        register_work_tools(&mut tools, store.clone(), ctx.clone());
+        let args = json!({"claims": [{"subject": "X", "predicate": "causes", "object": "Y"}]});
+        let result = tools.call("work_claim", args).unwrap();
+        assert!(!result.starts_with("ERROR"), "{result}");
+        succeed("Recorded a claim.")(pkg, ctx, store, on_event)
+    })
+}
+
+#[test]
+fn only_unverified_items_with_recorded_claims_get_a_progress_note() {
+    let ws = tmp_dir("unverified_claims");
+    let store = Arc::new(WorkStore::in_memory());
+    setup(&store, WorkBudget::default());
+    for item in [item("W-1", 1, vec![], 3), item("W-2", 2, vec!["W-1"], 3)] {
+        store.submit(WorkEvent::WorkItemCreated { item }).unwrap();
+    }
+
+    let executor = ScriptedExecutor::new(vec![record_claim_and_succeed(), succeed("No claims.")]);
+    let gateway = Arc::new(FakeGraph::default());
+    let mut cfg = cfg(&ws);
+    cfg.graph = Some(gateway.clone());
+    let cancel = new_cancel();
+    let mut notes = Vec::new();
+    let outcome = run_to_completion(&store, "R-1", &executor, &cfg, &cancel, &mut |ev| {
+        if let WorkProgress::Note(msg) = ev {
+            notes.push(msg);
+        }
+    })
+    .unwrap();
+
+    assert_eq!(outcome.reason, CompletionReason::AllItemsDone);
+    assert_eq!(notes.len(), 1, "{notes:?}");
+    assert!(notes[0].contains("W-1"));
+    assert!(notes[0].contains("without verification"));
+    assert!(notes[0].contains("working graph"));
+    assert!(gateway.promoted.lock().unwrap().is_empty());
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+#[test]
+fn resume_does_not_promote_claims_after_a_denied_model_command() {
+    let ws = tmp_dir("denied_claims");
+    let gateway = Arc::new(FakeGraph::default());
+    let mut cfg = cfg(&ws);
+    cfg.graph = Some(gateway.clone());
+    {
+        let store = Arc::new(WorkStore::open(&ws).unwrap());
+        setup(&store, WorkBudget::default());
+        let policy = agentkit_work::VerificationPolicy::AutomatedTests {
+            command: "cargo --version".into(),
+        };
+        store
+            .submit(WorkEvent::WorkItemAddedByAgent {
+                item: item_with_policy("W-1", 1, vec![], 3, policy),
+                attempt: "A-0".into(),
+            })
+            .unwrap();
+        // ScriptedExecutor uses the default denial for model commands.
+        let executor = ScriptedExecutor::new(vec![record_claim_and_succeed()]);
+        let cancel = new_cancel();
+        let outcome =
+            run_to_completion(&store, "R-1", &executor, &cfg, &cancel, &mut |_| {}).unwrap();
+        assert_eq!(outcome.reason, CompletionReason::AllItemsDone);
+        let state = store.snapshot();
+        assert_eq!(state.attempts["A-1"].verification, None);
+        assert!(!state.attempts["A-1"].claim_ids.is_empty());
+    }
+
+    let store = WorkStore::open(&ws).unwrap();
+    recovery::recover_all(&store, now_ms()).unwrap();
+    let warnings = recovery::recover_pending_promotions(&store, cfg.graph.as_ref(), now_ms());
+    assert!(warnings.is_empty(), "{warnings:?}");
+    assert!(gateway.promoted.lock().unwrap().is_empty());
+    assert!(!store.snapshot().items["W-1"].claims_promoted);
+    drop(store);
+    std::fs::remove_dir_all(&ws).ok();
+}
+
 #[test]
 fn item_mit_verification_policy_none_promotet_nichts() {
     let ws = tmp_dir("none_policy_no_promotion");
