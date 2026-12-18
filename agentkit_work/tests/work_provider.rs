@@ -6,13 +6,13 @@ use std::sync::{Arc, Mutex};
 
 use agentkit::testing::FakeLlm;
 use agentkit::{new_cancel, ExitCode, Llm};
-use agentkit_work::{dispatch_with_io, WorkCliDeps};
+use agentkit_work::{dispatch_with_io, LlmBuilder, WorkCliDeps};
 
 fn args(parts: &[&str]) -> Vec<String> {
     parts.iter().map(|s| s.to_string()).collect()
 }
 
-fn deps(llm: &dyn Fn(&str, bool) -> Arc<dyn Llm>) -> WorkCliDeps<'_> {
+fn deps<'a>(llm: &'a LlmBuilder<'a>) -> WorkCliDeps<'a> {
     WorkCliDeps {
         llm,
         approve: Arc::new(|_: &str| false),
@@ -59,7 +59,7 @@ fn provider_of_run(name: &str, extra: &[&str]) -> RunOutcome {
     let seen = Mutex::new(Vec::new());
     let record = |p: &str, _demo: bool| {
         seen.lock().unwrap().push(p.to_string());
-        Arc::new(FakeLlm::new(vec![])) as Arc<dyn Llm>
+        Ok(Arc::new(FakeLlm::new(vec![])) as Arc<dyn Llm>)
     };
     let (code, out, err) = run_cli(
         &args(&[

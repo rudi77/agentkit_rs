@@ -22,8 +22,10 @@ use agentkit::coding::ApproveFn;
 #[cfg(feature = "work")]
 use agentkit::new_cancel;
 
+#[cfg(all(feature = "work", feature = "openai"))]
+use super::aufbau::wire_api_error;
 #[cfg(feature = "work")]
-use super::aufbau::{build_llm, exit_if_provider_missing};
+use super::aufbau::{build_llm, provider_missing_error};
 #[cfg(feature = "work")]
 use super::ausfuehren::open_trace;
 #[cfg(feature = "work")]
@@ -453,10 +455,15 @@ pub(super) fn run_work_cmd(rest: &[String]) -> std::io::Result<()> {
 
     // A named provider that is not set up aborts like the headless main CLI;
     // otherwise the automatic selection (e.g. Azure) would silently get the
-    // work. Runs before `WorkStore::open`, so no `work.lock` is left behind.
-    let llm_builder = |provider: &str, demo: bool| {
-        exit_if_provider_missing(provider, demo);
-        build_llm(provider, demo, None, None).0
+    // work. Errors go back as `Err`; `agentkit_work::cli` reports them and
+    // exits with `ContextError` before it opens the store.
+    let llm_builder = |provider: &str, demo: bool| -> Result<Arc<dyn agentkit::Llm>, String> {
+        provider_missing_error(provider, demo)?;
+        #[cfg(feature = "openai")]
+        if !demo {
+            wire_api_error(provider)?;
+        }
+        Ok(build_llm(provider, demo, None, None).0)
     };
     let deps = agentkit_work::cli::WorkCliDeps {
         llm: &llm_builder,
@@ -1204,8 +1211,9 @@ mod tests {
     fn agentkit_work_help_zeigt_unterkommandos() {
         use agentkit::testing::FakeLlm;
 
-        let llm_builder =
-            |_provider: &str, _demo: bool| -> Arc<dyn Llm> { Arc::new(FakeLlm::new(vec![])) };
+        let llm_builder = |_provider: &str, _demo: bool| -> Result<Arc<dyn Llm>, String> {
+            Ok(Arc::new(FakeLlm::new(vec![])))
+        };
         let deps = agentkit_work::cli::WorkCliDeps {
             llm: &llm_builder,
             approve: Arc::new(|_: &str| true),

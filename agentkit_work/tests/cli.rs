@@ -63,8 +63,8 @@ fn args(parts: &[&str]) -> Vec<String> {
 /// Tests keine Aufräum-Logik für die Closure brauchen (der Prozess endet
 /// nach dem Testlauf ohnehin).
 fn deps_with(llm: Arc<dyn Llm>) -> WorkCliDeps<'static> {
-    let f: &'static dyn Fn(&str, bool) -> Arc<dyn Llm> =
-        Box::leak(Box::new(move |_p: &str, _demo: bool| llm.clone()));
+    let f: &'static dyn Fn(&str, bool) -> Result<Arc<dyn Llm>, String> =
+        Box::leak(Box::new(move |_p: &str, _demo: bool| Ok(llm.clone())));
     WorkCliDeps {
         llm: f,
         approve: Arc::new(|_: &str| false),
