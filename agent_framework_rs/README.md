@@ -554,6 +554,14 @@ sonst:
   Ein HTTP-4xx außer 408/429 (falscher Key, unbekanntes Modell, zu großer Kontext) wird
   gar nicht wiederholt — er wäre beim nächsten Versuch derselbe; erkannt am `HTTP <code>`
   am Anfang des Fehlertexts (`agent::wiederholbar`, derselbe String-Vertrag).
+  The one exception is a context overflow (HTTP 400/413 naming `context_length_exceeded`,
+  "maximum context length", "context window" or "prompt is too long";
+  `agent::ist_kontext_ueberlauf`): the loop compacts the history once, ignoring the
+  `COMPACT_PAUSE` and the budget check, and asks again. If the call still fails, or the
+  summary call fails, the run ends with `"(keine Antwort)"` as before. Not with ctxman,
+  whose GC owns the history size. Stored `tool_calls.arguments` are capped as well:
+  string values over `TRUNCATE_LIMIT` characters are cut in the history copy only
+  (`memory::kuerze_tool_call`); the tool still receives the full arguments.
 - **Harness für lange Läufe** (kein Python-Pendant). Mehrere Stellen, an denen ein langer
   Lauf vorher still Genauigkeit verlor oder komplett scheiterte:
   1. *Kompaktierung* (`ShortTermMemory::compact_keeping_task`). Eine frühere Notiz geht
