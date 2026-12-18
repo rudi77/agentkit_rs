@@ -54,6 +54,8 @@ Outputs: `result` (die Antwort) und `exit-code` (`0` ok, `1` Laufzeit, `2` API/N
   processes no longer get `AZURE_OPENAI_API_KEY`, `OPENAI_API_KEY` and `ANTHROPIC_API_KEY`. It is
   not the default because a project's own tests may need the same keys; set it when you combine
   `allow-shell: "true"` with text from outside in the prompt.
+  It is hygiene, not a sandbox: on Linux a shell child can still read the agent's own
+  environment through `/proc`.
 - **Keine Secrets für fremde Forks.** `pull_request` bekommt bei Forks keine Secrets, und das
   ist richtig so. Niemals auf `pull_request_target` umstellen und dabei den Fork-Code
   auschecken.
