@@ -72,16 +72,21 @@ const TOOL_HEARTBEAT: Duration = Duration::from_secs(30);
 /// Freigabe-Callback, der beim Editor nachfragt.
 pub type AgentFactory = Arc<dyn Fn(&str, ApproveFn) -> Result<Agent, String> + Send + Sync>;
 
-/// Die Leitung zum Editor: schreiben (Auftrags-Threads und Hauptschleife
-/// senden gleichzeitig) und auf Antworten eigener Anfragen warten.
+/// A permission dialog can require a human decision. Allow five minutes,
+/// even if the editor keeps the connection open without answering.
+const EDITOR_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Prompt threads and the main loop share the connection to the editor.
 struct Wire {
     peer: Peer,
+    request_timeout: Duration,
 }
 
 impl Wire {
     fn new(out: impl Write + Send + 'static) -> Self {
         Wire {
             peer: Peer::new(out),
+            request_timeout: EDITOR_REQUEST_TIMEOUT,
         }
     }
 
@@ -103,15 +108,15 @@ impl Wire {
         self.send(&jsonrpc::notification(method, params));
     }
 
-    /// Eine eigene Anfrage an den Editor — blockiert, bis die Antwort kommt.
-    /// `Err`, wenn die Verbindung vorher endet.
+    /// A timeout denies shell permission or leaves the plan pending.
+    /// The peer drops late replies without closing other sessions.
     fn request(&self, method: &str, params: Value) -> Result<Value, String> {
         self.peer
-            .request(method, params, None)
+            .request(method, params, Some(self.request_timeout))
             .map_err(|e| match e {
                 RpcError::Remote(e) => e.to_string(),
-                // Ohne Frist gibt es kein `Timeout`.
-                RpcError::Closed | RpcError::Timeout => "Verbindung geschlossen".to_string(),
+                RpcError::Closed => "Editor connection closed".to_string(),
+                RpcError::Timeout => format!("Editor request timed out: {method}"),
             })
     }
 }
@@ -726,6 +731,62 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    // Bound the test itself in case a request starts waiting indefinitely again.
+    fn with_silent_editor(check: impl FnOnce(Arc<Wire>) + Send + 'static) {
+        let (output, messages) = channel();
+        let mut wire = Wire::new(Mitschnitt(output, Arc::default()));
+        wire.request_timeout = Duration::from_millis(20);
+        let (finished, done) = channel();
+        let worker = std::thread::spawn(move || {
+            check(Arc::new(wire));
+            finished.send(()).unwrap();
+        });
+        done.recv_timeout(Duration::from_secs(5)).unwrap();
+        worker.join().unwrap();
+        assert!(messages
+            .try_iter()
+            .any(|m| m["method"] == "session/request_permission"));
+    }
+
+    #[test]
+    fn unanswered_shell_permission_is_denied() {
+        with_silent_editor(|wire| {
+            let mode = Arc::new(Mutex::new(SessionMode::Ask));
+            let approve = permission_asker(wire, "s1".into(), mode);
+            assert!(!approve("ls"));
+        });
+    }
+
+    #[test]
+    fn unanswered_plan_permission_keeps_the_plan_pending() {
+        with_silent_editor(|wire| {
+            let plan = r#"{"approach":"inspect","steps":[{"id":"a","step":"list files"}]}"#;
+            let llm = Arc::new(FakeLlm::new(vec![vec![Chunk::text(plan)]]));
+            let mut agent = Agent::new(llm, ToolRegistry::new());
+            let session = Session {
+                agent: Mutex::new(None),
+                cancel: Mutex::new(None),
+                mode: Arc::new(Mutex::new(SessionMode::Plan)),
+                pending_plan: Mutex::new(None),
+            };
+            let stop = run_turn(
+                &mut agent,
+                "inspect files",
+                "s1",
+                &new_cancel(),
+                &RunStrategy::default(),
+                &wire,
+                &session,
+            )
+            .unwrap();
+            assert_eq!(stop, "end_turn");
+            assert_eq!(*session.mode.lock().unwrap(), SessionMode::Plan);
+            let (task, pending) = session.pending_plan.into_inner().unwrap().unwrap();
+            assert_eq!(task, "inspect files");
+            assert!(pending.contains("list files"));
+        });
     }
 
     /// Ein ganzer Zug wie mit Zed: Sitzung anlegen, Auftrag, Tool-Aufruf mit
