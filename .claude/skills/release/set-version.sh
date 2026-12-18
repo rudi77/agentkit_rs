@@ -1,12 +1,12 @@
 #!/usr/bin/env bash
 # Setzt die agentkit-Version in den zwei Cargo.toml und den sechs Lockfiles.
-# Aufruf aus der Repo-Wurzel: bash .claude/skills/release/version-setzen.sh 0.34.0-rc.2
+# Aufruf aus der Repo-Wurzel: bash .claude/skills/release/set-version.sh 0.34.0-rc.2
 # Ändert nur Dateien, committet nichts. Scheitert eine Prüfung, stellt es die
 # acht Dateien wieder her und endet mit Exit 1.
 set -euo pipefail
 
-neu="${1:-}"
-if [[ ! "$neu" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
+new_version="${1:-}"
+if [[ ! "$new_version" =~ ^[0-9]+\.[0-9]+\.[0-9]+(-rc\.[0-9]+)?$ ]]; then
   echo "Aufruf: $0 X.Y.Z oder X.Y.Z-rc.N (ohne führendes v)" >&2
   exit 2
 fi
@@ -20,75 +20,75 @@ if ! git diff --quiet HEAD --; then
   exit 1
 fi
 
-alt="$(grep -m1 '^version' agentkit_app/Cargo.toml | cut -d'"' -f2)"
-alt_lib="$(grep -m1 '^version' agent_framework_rs/Cargo.toml | cut -d'"' -f2)"
-if [[ "$alt" != "$alt_lib" ]]; then
-  echo "agentkit_app ($alt) und agent_framework_rs ($alt_lib) haben verschiedene Versionen." >&2
+old_version="$(grep -m1 '^version' agentkit_app/Cargo.toml | cut -d'"' -f2)"
+lib_version="$(grep -m1 '^version' agent_framework_rs/Cargo.toml | cut -d'"' -f2)"
+if [[ "$old_version" != "$lib_version" ]]; then
+  echo "agentkit_app ($old_version) und agent_framework_rs ($lib_version) haben verschiedene Versionen." >&2
   exit 1
 fi
-if [[ "$alt" == "$neu" ]]; then
-  echo "Version ist schon $neu." >&2
+if [[ "$old_version" == "$new_version" ]]; then
+  echo "Version ist schon $new_version." >&2
   exit 1
 fi
 
 crates=(agentkit_app agent_framework_rs agentkit_graph agentkit_swarm agentkit_viz agentkit_work)
-manifeste=(agentkit_app/Cargo.toml agent_framework_rs/Cargo.toml)
-dateien=("${manifeste[@]}")
-for c in "${crates[@]}"; do dateien+=("$c/Cargo.lock"); done
+manifests=(agentkit_app/Cargo.toml agent_framework_rs/Cargo.toml)
+files=("${manifests[@]}")
+for c in "${crates[@]}"; do files+=("$c/Cargo.lock"); done
 
 # Bis alle Prüfungen bestanden sind, stellt jeder Abbruch den Stand von HEAD
 # wieder her (der Baum war oben sauber, es geht also nichts verloren).
-fertig=0
-aufraeumen() {
-  for f in "${dateien[@]}"; do rm -f "$f.neu"; done
-  if [[ $fertig -eq 0 ]]; then
-    git checkout HEAD -- "${dateien[@]}"
+finished=0
+restore_on_abort() {
+  for f in "${files[@]}"; do rm -f "$f.tmp"; done
+  if [[ $finished -eq 0 ]]; then
+    git checkout HEAD -- "${files[@]}"
     echo "Abgebrochen — die acht Dateien sind wieder auf dem Stand von HEAD." >&2
   fi
 }
-trap aufraeumen EXIT
+trap restore_on_abort EXIT
 
 # Ein CRLF-Checkout behält sein \r; verglichen wird ohne.
 # Cargo.toml: nur die erste version-Zeile (die des [package]-Abschnitts).
-for f in "${manifeste[@]}"; do
-  awk -v alt="$alt" -v neu="$neu" '
-    { z = $0; cr = ""; if (sub(/\r$/, "", z)) cr = "\r" }
-    !done && z == "version = \"" alt "\"" { print "version = \"" neu "\"" cr; done = 1; next }
+for f in "${manifests[@]}"; do
+  awk -v from="$old_version" -v to="$new_version" '
+    { line = $0; cr = ""; if (sub(/\r$/, "", line)) cr = "\r" }
+    !done && line == "version = \"" from "\"" { print "version = \"" to "\"" cr; done = 1; next }
     { print }
-  ' "$f" > "$f.neu"
-  mv "$f.neu" "$f"
+  ' "$f" > "$f.tmp"
+  mv "$f.tmp" "$f"
 done
 
 # Lockfiles: die version-Zeile direkt unter name = "agentkit" bzw. "agentkit-app".
 for c in "${crates[@]}"; do
   f="$c/Cargo.lock"
-  awk -v alt="$alt" -v neu="$neu" '
-    { z = $0; cr = ""; if (sub(/\r$/, "", z)) cr = "\r" }
-    z == "name = \"agentkit\"" || z == "name = \"agentkit-app\"" { print; nimm = 1; next }
-    nimm && z == "version = \"" alt "\"" { print "version = \"" neu "\"" cr; nimm = 0; next }
-    { nimm = 0; print }
-  ' "$f" > "$f.neu"
-  mv "$f.neu" "$f"
+  awk -v from="$old_version" -v to="$new_version" '
+    { line = $0; cr = ""; if (sub(/\r$/, "", line)) cr = "\r" }
+    line == "name = \"agentkit\"" || line == "name = \"agentkit-app\"" { print; take_next = 1; next }
+    take_next && line == "version = \"" from "\"" { print "version = \"" to "\"" cr; take_next = 0; next }
+    { take_next = 0; print }
+  ' "$f" > "$f.tmp"
+  mv "$f.tmp" "$f"
 done
 
 # Genau diese acht Dateien, je Datei die erwartete Zahl, und jede geänderte
 # Zeile ist eine version-Zeile mit alter bzw. neuer Nummer.
-erwartet="$(printf '%s\n' \
+expected="$(printf '%s\n' \
   "1 1 agent_framework_rs/Cargo.lock" "1 1 agent_framework_rs/Cargo.toml" \
   "2 2 agentkit_app/Cargo.lock" "1 1 agentkit_app/Cargo.toml" \
   "1 1 agentkit_graph/Cargo.lock" "1 1 agentkit_swarm/Cargo.lock" \
   "1 1 agentkit_viz/Cargo.lock" "1 1 agentkit_work/Cargo.lock")"
-ist="$(git diff --numstat HEAD -- | awk '{print $1, $2, $3}' | sort)"
-if [[ "$ist" != "$(sort <<< "$erwartet")" ]]; then
+actual="$(git diff --numstat HEAD -- | awk '{print $1, $2, $3}' | sort)"
+if [[ "$actual" != "$(sort <<< "$expected")" ]]; then
   echo "Unerwartete Änderung — erwartet 9 Zeilen in 8 Dateien:" >&2
   git diff --numstat HEAD -- >&2
   exit 1
 fi
-fremd="$(git diff -U0 HEAD -- | grep -E '^[-+][^-+]' | tr -d '\r' \
-  | grep -vxE -e "-version = \"${alt//./\\.}\"|\+version = \"${neu//./\\.}\"" || true)"
-if [[ -n "$fremd" ]]; then
+foreign="$(git diff -U0 HEAD -- | grep -E '^[-+][^-+]' | tr -d '\r' \
+  | grep -vxE -e "-version = \"${old_version//./\\.}\"|\+version = \"${new_version//./\\.}\"" || true)"
+if [[ -n "$foreign" ]]; then
   echo "Geänderte Zeilen, die keine Versionszeile sind:" >&2
-  echo "$fremd" >&2
+  echo "$foreign" >&2
   exit 1
 fi
 
@@ -102,5 +102,5 @@ for c in "${crates[@]}"; do
   fi
 done
 
-fertig=1
-echo "Version $alt -> $neu: 9 Zeilen in 8 Dateien, Lockfiles passen."
+finished=1
+echo "Version $old_version -> $new_version: 9 Zeilen in 8 Dateien, Lockfiles passen."

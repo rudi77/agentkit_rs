@@ -46,7 +46,7 @@ fehlender Lauf ist kein Stand für einen Tag.
 ## 2. Version setzen
 
 ```
-bash .claude/skills/release/version-setzen.sh X.Y.Z-rc.N   # oder X.Y.Z
+bash .claude/skills/release/set-version.sh X.Y.Z-rc.N   # oder X.Y.Z
 ```
 
 Das Skript ändert die Version in `agentkit_app/Cargo.toml`,
@@ -149,6 +149,6 @@ Nach jedem Release, bevor die Sitzung endet:
 - Ändert sich `release.yml` (Jobs, Assets, Auslöser), Abschnitt 4 und 5 und
   die erwarteten Zahlen hier nachziehen.
 - Kommt ein Crate mit eigener Version oder eigenem Lockfile dazu, Liste und
-  erwartete Zahlen in `version-setzen.sh` anpassen.
+  erwartete Zahlen in `set-version.sh` anpassen.
 - Neue Falle: in den Abschnitt, in dem sie auftrat, mit dem Kennzeichen, an
   dem man sie erkennt.
