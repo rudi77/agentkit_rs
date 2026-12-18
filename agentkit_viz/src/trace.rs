@@ -13,7 +13,7 @@
 //! Der Leser fasst die Datei NIE an (kein Reparieren, kein Anlegen) — dieselbe
 //! Regel wie bei `WorkStore::open_read_only`.
 
-use std::fs::File;
+use std::fs::{File, Metadata};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
@@ -161,29 +161,45 @@ fn sitzungsname(wurzel: &Path, datei: &Path) -> Option<String> {
     (!teile.is_empty()).then(|| teile.join("/"))
 }
 
-/// Was ein [`TraceReader::read_new`] geliefert hat.
+/// Events delivered by [`TraceReader::read_new`].
 #[derive(Debug, Default)]
 pub struct Nachschub {
     pub events: Vec<TraceEvent>,
-    /// true ⇔ der Leser hat WIEDER BEI NULL angefangen, weil die Datei kürzer
-    /// wurde als der bisherige Stand (gekürzt oder ersetzt). Dann sind die
-    /// Ereignisse der GANZE Inhalt, nicht ein Nachschlag — wer sie an einen
-    /// vorhandenen Zustand hängt, hätte sonst jedes davon doppelt.
+    /// Discard the previous projection after truncation or replacement.
+    /// These events start a new trace, even if the file size stayed the same.
     pub neu_begonnen: bool,
 }
 
-/// Liest eine Trace-Datei fortschreitend.
+fn was_replaced(previous: &Metadata, current: &Metadata) -> bool {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if previous.dev() != current.dev() || previous.ino() != current.ino() {
+            return true;
+        }
+    }
+    // Creation time also helps with reused inodes. Modification time would
+    // restart the reader on every append.
+    let times = (previous.created(), current.created());
+    matches!(times, (Ok(a), Ok(b)) if a != b)
+}
+
+/// Incrementally reads complete lines from one trace path.
+///
+/// Unix readers compare the device and inode. Elsewhere, replacement detection
+/// relies on a change in creation time. If that timestamp is unavailable or
+/// preserved (e.g. by Windows file tunneling), an equal-size replacement can
+/// go unnoticed. Equal-size rewrites in place retain the cached result.
 pub struct TraceReader {
     path: PathBuf,
-    /// Bytes, bis zu denen VOLLSTÄNDIGE Zeilen gelesen wurden.
+    last_file: Option<Metadata>,
+    /// A failed read cannot yet tell the caller to discard its old projection.
+    pending_restart: bool,
+    /// Byte offset just past the last complete line.
     offset: u64,
-    /// Zeilen, die syntaktisch kaputt waren und übersprungen wurden. Wird
-    /// gezählt und ausgewiesen, statt still verschluckt zu werden.
+    /// Number of malformed lines skipped in this trace.
     skipped: u64,
-    /// Der letzte harte Inhaltsfehler samt der Dateilänge, bei der er auftrat.
-    /// Ein solcher Fehler rückt den Offset nicht vor; ohne diesen Merker läse
-    /// und parste JEDE Anfrage (mehrere pro Sekunde) den ganzen Rest erneut,
-    /// nur um denselben Fehler wiederzufinden.
+    /// Reuse a hard content error only for the same file at the same length.
     fehler_bei: Option<(u64, TraceError)>,
 }
 
@@ -191,6 +207,8 @@ impl TraceReader {
     pub fn open(path: impl Into<PathBuf>) -> TraceReader {
         TraceReader {
             path: path.into(),
+            last_file: None,
+            pending_restart: false,
             offset: 0,
             skipped: 0,
             fehler_bei: None,
@@ -205,39 +223,47 @@ impl TraceReader {
         self.skipped
     }
 
-    /// Liest alle Zeilen, die seit dem letzten Aufruf VOLLSTÄNDIG dazugekommen
-    /// sind. Eine fehlende Datei ist kein Fehler (leeres Ergebnis) — der
-    /// Betrachter darf vor dem ersten Lauf laufen.
+    fn batch(&mut self, events: Vec<TraceEvent>) -> Nachschub {
+        Nachschub {
+            events,
+            neu_begonnen: std::mem::take(&mut self.pending_restart),
+        }
+    }
+
+    /// Return newly completed lines. A missing file yields an empty batch
+    /// so the viewer can start before the first run.
     pub fn read_new(&mut self) -> Result<Nachschub, TraceError> {
         let mut file = match File::open(&self.path) {
             Ok(f) => f,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Nachschub::default()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+                return Ok(self.batch(Vec::new()));
+            }
             Err(e) => return Err(TraceError::Io(format!("{}: {e}", self.path.display()))),
         };
-        let len = file
+        // Use the opened handle for both identity and length. The path may
+        // already refer to a different file by the time we read its metadata.
+        let metadata = file
             .metadata()
-            .map_err(|e| TraceError::Io(format!("{}: {e}", self.path.display())))?
-            .len();
-        // Kürzer als der Stand: die Datei wurde gekürzt oder ersetzt — von vorn
-        // lesen. Der Aufrufer MUSS seinen bisherigen Zustand wegwerfen, sonst
-        // steht danach alles doppelt darin (siehe `Nachschub::neu_begonnen`).
-        let neu_begonnen = len < self.offset;
-        if neu_begonnen {
+            .map_err(|e| TraceError::Io(format!("{}: {e}", self.path.display())))?;
+        let len = metadata.len();
+        if len < self.offset
+            || self
+                .last_file
+                .as_ref()
+                .is_some_and(|previous| was_replaced(previous, &metadata))
+        {
             self.offset = 0;
             self.skipped = 0;
+            self.fehler_bei = None;
+            self.pending_restart = true;
         }
-        // Unverändert seit dem letzten Inhaltsfehler: derselbe Fehler, ohne
-        // die Datei noch einmal zu lesen. Erst Wachstum (oder Kürzen) kann
-        // etwas ändern.
+        self.last_file = Some(metadata);
         match &self.fehler_bei {
             Some((bei, fehler)) if *bei == len => return Err(fehler.clone()),
             _ => self.fehler_bei = None,
         }
         if len == self.offset {
-            return Ok(Nachschub {
-                events: Vec::new(),
-                neu_begonnen,
-            });
+            return Ok(self.batch(Vec::new()));
         }
         file.seek(SeekFrom::Start(self.offset))
             .map_err(|e| TraceError::Io(format!("{}: {e}", self.path.display())))?;
@@ -248,10 +274,7 @@ impl TraceReader {
         // Nur bis zum letzten Zeilenumbruch: alles danach ist eine Zeile, die
         // der Schreiber gerade erst anfängt (siehe Moduldoku).
         let Some(ende) = buf.iter().rposition(|b| *b == b'\n') else {
-            return Ok(Nachschub {
-                events: Vec::new(),
-                neu_begonnen,
-            });
+            return Ok(self.batch(Vec::new()));
         };
         let text = match std::str::from_utf8(&buf[..=ende]) {
             Ok(text) => text,
@@ -285,10 +308,7 @@ impl TraceReader {
         }
         self.skipped += skipped;
         self.offset += ende as u64 + 1;
-        Ok(Nachschub {
-            events: out,
-            neu_begonnen,
-        })
+        Ok(self.batch(out))
     }
 }
 
