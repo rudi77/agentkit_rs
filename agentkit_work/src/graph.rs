@@ -79,20 +79,13 @@ pub trait GraphGateway: Send + Sync {
     fn promote(&self, claim_ids: &[String]) -> Result<usize, String>;
 }
 
-/// Promotet die Claim-IDs ALLER Versuche eines Items über `gateway`, wenn das
-/// Item wirklich eine Verifikation durchlaufen hat (`policy != None`) — bei
-/// `VerificationPolicy::None` gab es nie eine Prüfung, die etwas zu
-/// promotieren rechtfertigt, und ohne angebundenen Graphen (`gateway ==
-/// None`) gibt es nichts zu tun. Journalt `WorkEvent::ClaimsPromoted` NUR bei
-/// Erfolg — ein Fehlschlag journalt nichts, damit ein späterer Resume
-/// (`recovery::recover_pending_promotions`) automatisch einen neuen Versuch
-/// bekommt, statt für immer unpromotet zu bleiben.
+/// Promote claims from all attempts of a verified item through the graph
+/// gateway. For unverified items, only report why recorded claims stay in
+/// the working graph. Callers display the returned note as progress.
 ///
-/// Gibt bei einem Fehlschlag eine Meldung zurück, die der Aufrufer als
-/// Warnung anzeigt (Runner: `WorkProgress::Note`; CLI: stderr) — dieselbe
-/// Haltung wie beim Graph-Schreiben der Konsolidierung in agentkit_graph: ein nicht
-/// schreibbarer oder nicht erreichbarer Graph darf bereits abgeschlossene
-/// Arbeit nicht entwerten, der Lauf bricht deshalb NICHT ab.
+/// Journal `WorkEvent::ClaimsPromoted` only on success. A failure leaves
+/// the item completed and allows `recovery::recover_pending_promotions`
+/// to retry on resume.
 pub(crate) fn promote_after_completion(
     store: &WorkStore,
     gateway: Option<&Arc<dyn GraphGateway>>,
@@ -101,7 +94,17 @@ pub(crate) fn promote_after_completion(
     at_ms: u64,
 ) -> Option<String> {
     if matches!(policy, VerificationPolicy::None) {
-        return None;
+        let recorded = store
+            .snapshot()
+            .attempts
+            .values()
+            .any(|a| a.work_item_id == item_id && !a.claim_ids.is_empty());
+        return recorded.then(|| {
+            format!(
+                "Item '{item_id}' completed without verification. Its claims remain in the \
+                 working graph."
+            )
+        });
     }
     let gateway = gateway?;
 
