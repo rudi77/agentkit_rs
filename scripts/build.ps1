@@ -218,7 +218,7 @@ if ($Lint) {
 # ---------------------------------------------------------------------- Bauen
 
 Write-Info "Baue 'agentkit'…"
-$buildArgs = @('build', '--manifest-path', $AppManifest, '--bin', 'agentkit', '--features', $Features)
+$buildArgs = @('build', '--locked', '--manifest-path', $AppManifest, '--bin', 'agentkit', '--features', $Features)
 if (-not $Dev) { $buildArgs += '--release' }
 Invoke-Checked 'Build agentkit' $buildArgs
 
@@ -357,7 +357,7 @@ if (-not $SkipSmoke) { Invoke-Smoke } else { Write-Warn2 'Rauchtests übersprung
 if ($Install) {
     Write-Info 'cargo install in den PATH…'
     Invoke-Checked 'cargo install' @(
-        'install', '--path', (Join-Path $RepoRoot 'agentkit_app'),
+        'install', '--locked', '--path', (Join-Path $RepoRoot 'agentkit_app'),
         '--bin', 'agentkit', '--features', $Features, '--force')
     Write-Ok "installiert nach $(Join-Path $env:USERPROFILE '.cargo\bin\agentkit.exe')"
 }
