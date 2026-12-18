@@ -280,6 +280,18 @@ pub struct ExtraToolCtx<'a> {
 /// `Arc` statt Referenz, damit [`crate::tui::TuiConfig`] ohne Lifetime auskommt.
 pub type ExtraTools = Arc<dyn Fn(&mut ToolRegistry, &ExtraToolCtx) + Send + Sync>;
 
+/// Opt-in for the background-shell tools (`shell_start`, `shell_output`,
+/// `shell_stop`): `AGENTKIT_BACKGROUND_SHELLS=1` (or `true`). Read from the
+/// environment like `AGENTKIT_HOOKS`, so every build path (CLI, TUI, work
+/// runner) behaves the same without a new flag. Off by default: the tool list
+/// the model sees stays unchanged.
+fn background_shells_enabled() -> bool {
+    matches!(
+        std::env::var("AGENTKIT_BACKGROUND_SHELLS").as_deref(),
+        Ok("1") | Ok("true")
+    )
+}
+
 /// Konfiguration des vollen Coding-Agenten (gemeinsam von CLI und TUI befüllt).
 pub struct CodingAgentConfig<'a> {
     pub workspace: &'a str,
@@ -679,7 +691,8 @@ pub fn build_coding_agent(
         // Aus der Umgebung statt aus `cfg`: so bekommt jeder Bauweg (CLI, TUI,
         // Work-Runner) dieselben Hooks, ohne dass jeder sie durchreichen muss —
         // dasselbe Muster wie `AGENTKIT_ALLOW`.
-        .with_hooks(crate::Hooks::from_env());
+        .with_hooks(crate::Hooks::from_env())
+        .with_background_shells(background_shells_enabled());
     let mut tools = ToolRegistry::new();
     coding.register(&mut tools, None);
 
