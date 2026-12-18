@@ -28,12 +28,46 @@ const SKIP_DIRS: &[&str] = &[
 /// Kontextzeilen je Hunk — wie `diff -u` und `git diff`.
 const CONTEXT: usize = 3;
 
-/// Eine Arbeitskopie des Workspaces in einem Temp-Verzeichnis. Wird beim
-/// Drop wieder gelöscht.
+fn create_private_dir(path: &Path) -> io::Result<()> {
+    let builder = &mut std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::DirBuilderExt;
+        builder.mode(0o700);
+    }
+    builder.create(path)
+}
+
+fn reserve_root(parent: &Path, nonce: u64) -> io::Result<PathBuf> {
+    // The nonce spreads names out. Only an exclusive mkdir grants ownership.
+    for attempt in 0..128 {
+        let root = parent.join(format!("agentkit-patch-{nonce:016x}-{attempt}"));
+        match create_private_dir(&root) {
+            Ok(()) => return Ok(root),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(e),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "No free patch directory",
+    ))
+}
+
+#[cfg(unix)]
+fn identity(path: &Path) -> io::Result<(u64, u64)> {
+    use std::os::unix::fs::MetadataExt;
+    let meta = std::fs::symlink_metadata(path)?;
+    Ok((meta.dev(), meta.ino()))
+}
+
+/// A temporary workspace copy. Drop also cleans up partially copied trees.
 pub struct Worktree {
     original: PathBuf,
     copy: PathBuf,
     root: PathBuf,
+    #[cfg(unix)]
+    root_id: (u64, u64),
     /// Liegt der Workspace in einem Git-Repo? Dann bestimmt Git, welche
     /// Dateien dazugehören (`.gitignore` gilt), sonst [`SKIP_DIRS`].
     git: bool,
@@ -41,50 +75,51 @@ pub struct Worktree {
 }
 
 impl Worktree {
-    /// Kopiert den Workspace. Im Git-Repo genau die Dateien, die Git kennt
-    /// oder nicht ignoriert (`ls-files -co --exclude-standard`) — so bleibt ein
-    /// `target/` mit Gigabytes draußen. Symlinks werden nicht kopiert.
+    /// Copy regular files into a private worktree. In Git repositories, only
+    /// include tracked and non-ignored files (`ls-files -co --exclude-standard`).
     pub fn create(workspace: &Path) -> io::Result<Worktree> {
+        use std::hash::BuildHasher;
         let original = workspace.canonicalize()?;
         let (git, files) = match git_files(&original) {
             Some(files) => (true, files),
             None => (false, walk(&original, &original)),
         };
-        let stamp = std::time::SystemTime::now()
-            .duration_since(std::time::UNIX_EPOCH)
-            .map(|d| d.as_millis())
-            .unwrap_or(0);
-        let root =
-            std::env::temp_dir().join(format!("agentkit-patch-{}-{stamp}", std::process::id()));
+        let nonce = std::collections::hash_map::RandomState::new().hash_one(std::process::id());
+        let root = reserve_root(&std::env::temp_dir(), nonce)?;
         let name = original
             .file_name()
             .map(|n| n.to_os_string())
             .unwrap_or_else(|| "ws".into());
-        let copy = root.join(name);
-        std::fs::create_dir_all(&copy)?;
-        let mut kopiert = BTreeSet::new();
-        for rel in &files {
-            let src = original.join(rel);
+        let tree = Worktree {
+            original,
+            copy: root.join(name),
+            #[cfg(unix)]
+            root_id: identity(&root)?,
+            root,
+            git,
+            files: BTreeSet::new(),
+        };
+        create_private_dir(&tree.copy)?;
+        tree.copy_files(files)
+    }
+
+    fn copy_files(mut self, files: BTreeSet<String>) -> io::Result<Self> {
+        for rel in files {
+            let src = self.original.join(&rel);
             let Ok(meta) = std::fs::symlink_metadata(&src) else {
-                continue; // gelistet, aber gelöscht (Git-Index kennt noch)
+                continue; // The index may still list a deleted file.
             };
             if !meta.is_file() {
                 continue;
             }
-            let dst = copy.join(rel);
+            let dst = self.copy.join(&rel);
             if let Some(parent) = dst.parent() {
                 std::fs::create_dir_all(parent)?;
             }
             std::fs::copy(&src, &dst)?;
-            kopiert.insert(rel.clone());
+            self.files.insert(rel);
         }
-        Ok(Worktree {
-            original,
-            copy,
-            root,
-            git,
-            files: kopiert,
-        })
+        Ok(self)
     }
 
     /// Pfad der Kopie — dorthin zeigt der Workspace des Agenten.
@@ -134,6 +169,11 @@ impl Worktree {
 
 impl Drop for Worktree {
     fn drop(&mut self) {
+        // Skip cleanup if the root was replaced before this check.
+        #[cfg(unix)]
+        if identity(&self.root).ok() != Some(self.root_id) {
+            return;
+        }
         let _ = std::fs::remove_dir_all(&self.root);
     }
 }
@@ -416,6 +456,44 @@ fn myers(a: &[&str], b: &[&str]) -> Vec<Op> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn worktree_is_private_and_cleans_up_after_copy_errors() {
+        let ws = reserve_root(&std::env::temp_dir(), u64::from(std::process::id())).unwrap();
+        let occupied = reserve_root(&ws, 42).unwrap();
+        std::fs::write(occupied.join("keep"), "original").unwrap();
+        assert_ne!(reserve_root(&ws, 42).unwrap(), occupied);
+        let tree = Worktree::create(&ws).unwrap();
+        let root = tree.root.clone();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            for path in [root.as_path(), tree.path()] {
+                assert_eq!(path.metadata().unwrap().mode() & 0o077, 0);
+            }
+        }
+        // A directory at the destination makes copy fail even when running as root.
+        std::fs::write(ws.join("file"), "data").unwrap();
+        std::fs::create_dir(tree.path().join("file")).unwrap();
+        assert!(tree.copy_files(BTreeSet::from(["file".into()])).is_err());
+        assert!(!root.exists());
+        assert_eq!(std::fs::read(occupied.join("keep")).unwrap(), b"original");
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn worktree_skips_a_replaced_root() {
+        let ws = reserve_root(&std::env::temp_dir(), u64::from(std::process::id())).unwrap();
+        let tree = Worktree::create(&ws).unwrap();
+        let root = tree.root.clone();
+        std::fs::rename(&root, ws.join("moved")).unwrap();
+        create_private_dir(&root).unwrap();
+        drop(tree);
+        assert!(root.is_dir());
+        std::fs::remove_dir(root).unwrap();
+        std::fs::remove_dir_all(ws).unwrap();
+    }
 
     #[test]
     fn gleiche_inhalte_ergeben_keinen_diff() {

@@ -29,7 +29,7 @@
 //! man vertraut, ist gefährlicher als eine ehrliche Warnung.
 
 use std::fs::{File, OpenOptions};
-use std::io::Write as _;
+use std::io::{self, Write as _};
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::time::{SystemTime, UNIX_EPOCH};
@@ -91,28 +91,46 @@ pub struct TraceWriter {
     inner: Mutex<Inner>,
 }
 
+fn create_trace(dir: &Path, start: u64) -> io::Result<(PathBuf, File)> {
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    // Keep the existing filename format even when several runs start in one millisecond.
+    for stamp in start..start.saturating_add(128) {
+        let path = dir.join(format!("trace-{}-{stamp}.jsonl", std::process::id()));
+        match options.open(&path) {
+            Ok(file) => return Ok((path, file)),
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(io::Error::new(e.kind(), format!("{}: {e}", path.display()))),
+        }
+    }
+    Err(io::Error::new(
+        io::ErrorKind::AlreadyExists,
+        "No free trace filename",
+    ))
+}
+
 impl TraceWriter {
-    /// Legt `dir` an, schreibt dort eine `.gitignore` mit `*` und öffnet eine
-    /// neue Trace-Datei `trace-<pid>-<zeit>.jsonl`. Warnt auf stderr, was in der
-    /// Datei landen wird (siehe Moduldoku).
-    ///
-    /// Bewusst je Lauf eine EIGENE Datei statt einer angehängten: zwei parallel
-    /// laufende Agenten im selben Verzeichnis würden sich sonst die Sequenz
-    /// überschreiben, und der Betrachter könnte Läufe nicht trennen.
+    /// Create a separate trace for each run, with owner-only access on Unix.
+    /// Warn on stderr about sensitive content and add a wildcard `.gitignore`
+    /// only if there is no existing ignore file.
     pub fn create(dir: &Path) -> std::io::Result<TraceWriter> {
         std::fs::create_dir_all(dir)?;
-        // Dieselbe Idee wie beim Work-Journal: was hier liegt, gehört nie in ein
-        // Repository. Ein bestehendes `.gitignore` wird nicht überschrieben.
-        let gitignore = dir.join(".gitignore");
-        if !gitignore.exists() {
-            std::fs::write(&gitignore, "*\n")?;
+        // Never truncate an existing ignore file or follow a dangling symlink.
+        match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(dir.join(".gitignore"))
+        {
+            Ok(mut file) => file.write_all(b"*\n")?,
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+            Err(e) => return Err(e),
         }
-        let path = dir.join(format!("trace-{}-{}.jsonl", std::process::id(), now_ms()));
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(&path)
-            .map_err(|e| std::io::Error::new(e.kind(), format!("{}: {e}", path.display())))?;
+        let (path, file) = create_trace(dir, now_ms())?;
         eprintln!(
             "[WARN] Trace aktiv: {} — die Datei enthält ALLES, was der Agent liest und \
              schreibt (Dateiinhalte, Shell-Ausgaben, Modellantworten), also möglicherweise \
@@ -237,6 +255,36 @@ fn now_ms() -> u64 {
 mod tests {
     use super::*;
     use crate::events::{EventData, TOOL_RESULT};
+
+    #[test]
+    fn simultaneous_traces_are_private_and_preserve_existing_files() {
+        use std::hash::BuildHasher;
+        let nonce = std::collections::hash_map::RandomState::new().hash_one(std::process::id());
+        let dir = std::env::temp_dir().join(format!("agentkit-trace-test-{nonce:x}"));
+        std::fs::create_dir(&dir).unwrap();
+        let ignore = dir.join(".gitignore");
+        std::fs::write(&ignore, "keep").unwrap();
+        let existing = dir.join(format!("trace-{}-42.jsonl", std::process::id()));
+        std::fs::write(&existing, "original").unwrap();
+        let open = || create_trace(&dir, 42).unwrap().0;
+        let (first, second) = std::thread::scope(|s| {
+            let other = s.spawn(open);
+            (open(), other.join().unwrap())
+        });
+        assert_ne!(first, second);
+        assert_ne!(first, existing);
+        assert_ne!(second, existing);
+        assert_eq!(std::fs::read_to_string(existing).unwrap(), "original");
+        let trace = TraceWriter::create(&dir).unwrap();
+        assert_eq!(std::fs::read_to_string(ignore).unwrap(), "keep");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            assert_eq!(trace.path().metadata().unwrap().mode() & 0o177, 0);
+        }
+        drop(trace);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     fn ergebnis(text: &str) -> AgentEvent {
         AgentEvent::with_meta(
