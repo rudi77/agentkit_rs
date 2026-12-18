@@ -392,8 +392,8 @@ let outcome = session.archive()?;   // outcome.fact_promoted: hat die Senke etwa
 
 An archived session is read-only: `append_segment(s)`, `pop_frame`, `bump_static_epoch`,
 `run_minor_gc`, `run_major_gc`, `pin`/`unpin` and `expand_ref(_page)` return
-`CtxmanError::SessionArchived` and change nothing. `render` and the read accessors keep
-working. `push_frame` returns no `Result` and is not guarded.
+`CtxmanError::SessionArchived` and change nothing. Read accessors keep working; `render`
+is not guarded either (it still advances the turn and may evict under the emergency watermark), as is `push_frame` (no `Result`).
 
 Der Snapshot enthält Session, Segmente, Frames und die Zähler — **nicht** die Blob-Inhalte:
 die liegen content-addressed (sha256) im `BlobStore`. Mit dem `FileSystemBlobStore`
