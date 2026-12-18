@@ -917,6 +917,13 @@ bindet.
   Abschnitt [Hooks](#hooks) unten.
 - **Secrets:** Lege API-Keys in `.env` (nicht einchecken) oder in Umgebungsvariablen — nie in
   Skripte/Prompts. Bedenke: `run_shell` kann alles, was deine Shell kann.
+- **Keys in child processes:** `run_shell` and MCP servers inherit the full environment by
+  default, so `run_shell("env")` hands `AZURE_OPENAI_API_KEY`, `OPENAI_API_KEY` and
+  `ANTHROPIC_API_KEY` to the model, the trace and the session. With `AGENTKIT_SCRUB_ENV=1` (or
+  `true`) these children no longer get those three variables; a key that an MCP server's own
+  `env` sets explicitly is kept. Off by default because a project's own tests may need the same
+  keys. Hooks and `!` in the TUI run commands you wrote and are not scrubbed. A key under any
+  other variable name, or in a file, is not recognised.
 
 ### Wer entscheidet, ob ein Shell-Befehl läuft
 
