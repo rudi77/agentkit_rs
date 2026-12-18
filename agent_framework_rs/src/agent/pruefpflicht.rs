@@ -1,31 +1,23 @@
-//! Die Buchführung der Prüfpflicht (`verify_before_final`) eines Laufs.
+//! Track the verification obligation for one agent run.
 //!
-//! Wer Dateien ändert, soll vor der finalen Antwort einen Check sehen, der
-//! etwas beweist ([`VERIFY_NUDGE`]); wer gar nichts ändert, soll das
-//! ausdrücklich sagen ([`KEINE_AENDERUNG_NUDGE`]). Dafür zählt der Loop
-//! Schreibaufrufe, wertet Shell-Ergebnisse aus und nimmt Signale aus
-//! Delegation und Hintergrund-Sub-Agenten auf. Dieser Zustand und seine
-//! Übergänge stehen hier an einem Ort; `drive_inner` meldet nur, was
-//! geschah, und fragt vor dem Abschluss, welcher Einwurf fällig ist.
+//! The registry supplies each tool's role. Writes require a later check
+//! before the agent can finish without a [`VERIFY_NUDGE`]. If there were
+//! no writes, [`KEINE_AENDERUNG_NUDGE`] asks the agent to make that clear.
+//! Delegated work and background results can also reopen the obligation.
 //!
-//! Die Übergänge laufen auch OHNE Schalter: `geprueft` im [`RunHandle`]
-//! liest das `task`-Tool, wenn dieser Lauf ein Sub-Agent war — gleich, ob
-//! der Sub-Agent selbst Einwürfe bekommt. Der Schalter wirkt nur auf die
-//! Einwürfe.
-//!
-//! Die Werkzeugnamen sind bewusst fest verdrahtet (siehe Issue #4: sie am
-//! Tool zu deklarieren wäre eine neue Fähigkeit, kein Umbau).
+//! Even when reminders are disabled, the orchestrator reads the helper's
+//! verification status via [`RunHandle`].
 
 use super::{RunHandle, KEINE_AENDERUNG_NUDGE, MAX_VERIFY_NUDGES, VERIFY_NUDGE};
 use crate::coding::{shell_fehlgeschlagen, shell_hat_verworfen, shell_ist_pruefung, STUMM_HINWEIS};
+use crate::tools::{VerificationRole, VerificationRoles};
 use serde_json::Value;
 
-/// Werkzeuge, deren Aufruf als eigene Datei-Änderung zählt.
-const SCHREIBENDE_WERKZEUGE: [&str; 2] = ["write_file", "edit_file"];
-/// Das Werkzeug, dessen Ergebnis die Pflicht einlösen oder wiederherstellen kann.
+#[cfg(test)]
 const SHELL_WERKZEUG: &str = "run_shell";
 
 pub(super) struct Pruefpflicht {
+    pub(super) roles: VerificationRoles,
     /// `verify_before_final`: dürfen Einwürfe kommen?
     aktiv: bool,
     /// Trägt `geprueft` für das `task`-Tool des Orchestrators.
@@ -51,6 +43,7 @@ impl Pruefpflicht {
         run.take_sub_geprueft();
         run.set_geprueft(false);
         Self {
+            roles: VerificationRoles::default(),
             aktiv,
             run,
             offen: false,
@@ -70,6 +63,10 @@ impl Pruefpflicht {
         self.offen = true;
     }
 
+    pub(super) fn is_write(&self, name: &str) -> bool {
+        self.roles.resolve(name) == VerificationRole::Write
+    }
+
     /// Bucht die Aufrufe eines Zugs, BEVOR sie laufen; liefert, ob darunter
     /// ein eigener Schreibaufruf war. `namen` sind nur die Aufrufe, die
     /// wirklich ausgeführt werden (kaputte Argumente zählen nicht).
@@ -81,7 +78,7 @@ impl Pruefpflicht {
     pub(super) fn vor_ausfuehrung<'a>(&mut self, namen: impl IntoIterator<Item = &'a str>) -> bool {
         let mut schrieb_selbst = false;
         for name in namen {
-            if SCHREIBENDE_WERKZEUGE.contains(&name) {
+            if self.is_write(name) {
                 self.offen = true;
                 self.gruen_seit_aenderung = false;
                 schrieb_selbst = true;
@@ -119,11 +116,24 @@ impl Pruefpflicht {
         }
     }
 
-    /// Wertet das Ergebnis eines ausgeführten Aufrufs aus; zählt nur für die
-    /// Shell.
+    /// Dedicated checks report their own success. Shell tools additionally
+    /// need a plausible test command and can invalidate a previous check.
     pub(super) fn werkzeug_ergebnis(&mut self, name: &str, args: &Value, result: &str) {
-        if name != SHELL_WERKZEUG {
+        if result.starts_with("[dry-run]") {
             return;
+        }
+        match self.roles.resolve(name) {
+            VerificationRole::Check => {
+                let success = !result.trim().is_empty() && !shell_fehlgeschlagen(result);
+                self.gruen_seit_aenderung = success;
+                if success {
+                    self.offen = false;
+                    self.run.set_geprueft(true);
+                }
+                return;
+            }
+            VerificationRole::Shell => {}
+            _ => return,
         }
         let fehlgeschlagen = shell_fehlgeschlagen(result);
         // Stumm zählt nicht als grün: `python3 foo_test.py` ohne
