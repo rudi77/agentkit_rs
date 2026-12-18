@@ -1,0 +1,7 @@
+{
+  "name": "coding",
+  "version": "1.0.0",
+  "description": "Coding skills as a group: commit messages, diff review, debugging and writing tests. Command: agentkit run coding.",
+  "license": "MIT",
+  "homepage": "https://github.com/rudi77/agentkit_rs/tree/main/agentkit_app/plugins/coding"
+}

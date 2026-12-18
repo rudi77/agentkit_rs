@@ -931,6 +931,7 @@ agentkit skills install ./mein-skill      # Ordner mit SKILL.md, Ordner voller S
 agentkit skills list | remove NAME | pack DIR…
 
 agentkit plugins install dokumente        # aus agentkit-plugins.json
+agentkit plugins install coding           # the coding skills as a group, also from agentkit-plugins.json
 agentkit plugins list | remove NAME | enable NAME | disable NAME | pack DIR…
 agentkit run dokumente                    # der Befehl, den das Plugin mitbringt
 ```
