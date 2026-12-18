@@ -655,3 +655,42 @@ fn commit_scheitert_laesst_den_snapshot_unveraendert() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+fn empty_graph_document_reports_its_path() {
+    let dir = tmp_dir("empty_document");
+    let store = GraphStore::open(&dir).unwrap();
+    store.submit(claim("A", "uses", "B"), &access()).unwrap();
+    std::fs::write(dir.join("notes.md"), "").unwrap();
+    assert_eq!(GraphStore::open_read_only(&dir).unwrap().claim_count(), 1);
+
+    let path = dir.join("working/session-run-1/a.md");
+    assert!(path.is_file());
+    std::fs::write(&path, "").unwrap();
+    let err = GraphStore::open(&dir).unwrap_err();
+    assert!(matches!(err, GraphError::Okf(_)));
+    assert!(err.to_string().contains("a.md"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn failed_stamp_does_not_reuse_ids() {
+    let dir = tmp_dir("stamp_failure");
+    let writer = GraphStore::open(&dir).unwrap();
+    writer.submit(claim("A", "uses", "B"), &access()).unwrap();
+    let other = GraphStore::open(&dir).unwrap();
+
+    // Only the final stamp fails, after both new documents are on disk.
+    let blocker = dir.join(format!("graph.stamp.tmp-{}", std::process::id()));
+    std::fs::create_dir(&blocker).unwrap();
+    assert!(writer.submit(claim("C", "uses", "D"), &access()).is_err());
+    assert_eq!(writer.revision(), 1);
+    std::fs::remove_dir(&blocker).unwrap();
+
+    let receipt = other.submit(claim("E", "uses", "F"), &access()).unwrap();
+    assert_eq!(receipt.revision, 3);
+    let restored = GraphStore::open_read_only(&dir).unwrap();
+    assert_eq!(restored.claim_count(), 3);
+    assert_eq!(restored.entity_count(), 6);
+    std::fs::remove_dir_all(&dir).ok();
+}
