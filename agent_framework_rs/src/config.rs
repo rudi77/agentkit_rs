@@ -537,7 +537,11 @@ pub fn config_status() -> Vec<String> {
 }
 
 /// Maskiert Geheimnisse: von einem `*_KEY` bleiben nur die letzten vier Zeichen stehen.
+/// Eine `*_BASE_URL` erscheint ohne Zugangsdaten und Query-String.
 fn mask(var: &str, val: &str) -> String {
+    if var.ends_with("_BASE_URL") {
+        return crate::llm::url_for_display(val);
+    }
     if !var.ends_with("_KEY") {
         return val.to_string();
     }

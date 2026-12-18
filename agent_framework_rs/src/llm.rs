@@ -222,6 +222,20 @@ impl Llm for SwitchLlm {
     }
 }
 
+/// Eine URL zum Anzeigen: ohne Zugangsdaten (`user:pass@`) und ohne
+/// Query-String — beides kann Geheimnisse tragen (Token als Parameter).
+pub fn url_for_display(url: &str) -> String {
+    let url = url.split(['?', '#']).next().unwrap_or(url);
+    let Some((scheme, rest)) = url.split_once("://") else {
+        return url.to_string();
+    };
+    let host_end = rest.find('/').unwrap_or(rest.len());
+    match rest[..host_end].rfind('@') {
+        Some(at) => format!("{scheme}://{}", &rest[at + 1..]),
+        None => url.to_string(),
+    }
+}
+
 #[cfg(feature = "openai")]
 pub use openai::{azure_from_env, openai_from_env, OpenAiLlm, WireApi};
 
@@ -394,6 +408,9 @@ mod openai {
         /// den Pfad des Leitungsformats hängt [`OpenAiLlm::endpoint`] an. Azure:
         /// die vollständige Deployment-URL (nur Chat Completions).
         base: String,
+        /// Der Query-String der OpenAI-/kompatiblen API-Wurzel (ohne `?`); er
+        /// gehört HINTER den Pfad des Leitungsformats.
+        query: Option<String>,
         api_key: String,
         /// Azure verlangt den Key im Header `api-key`, OpenAI in `Authorization`.
         azure: bool,
@@ -417,6 +434,7 @@ mod openai {
         fn new(base: String, azure: bool, api_key: &str, model: &str) -> Self {
             OpenAiLlm {
                 base,
+                query: None,
                 azure,
                 api_key: api_key.to_string(),
                 model: model.to_string(),
@@ -439,9 +457,22 @@ mod openai {
         /// noch `/chat/completions`. Ein leerer `api_key` ist erlaubt (lokale
         /// Server verlangen meist keinen); dann wird kein `Authorization`-Header
         /// gesendet.
+        ///
+        /// Ein Query-String in `base_url` (`…/v1?x=1`) bleibt erhalten und
+        /// steht in der Request-URL hinter dem Pfad.
         pub fn compatible(base_url: &str, api_key: &str, model: &str) -> Self {
-            let root = base_url.trim_end_matches('/').to_string();
-            Self::new(root, false, api_key, model)
+            let (root, query) = match base_url.split_once('?') {
+                Some((root, query)) => (root, Some(query.to_string())),
+                None => (base_url, None),
+            };
+            let mut llm = Self::new(
+                root.trim_end_matches('/').to_string(),
+                false,
+                api_key,
+                model,
+            );
+            llm.query = query;
+            llm
         }
 
         /// Azure-OpenAI: vollständige Deployment-URL inkl. `api-version`.
@@ -475,12 +506,16 @@ mod openai {
             if self.azure {
                 return self.base.clone();
             }
-            format!("{}{}", self.base, self.wire.path())
+            match &self.query {
+                Some(query) => format!("{}{}?{query}", self.base, self.wire.path()),
+                None => format!("{}{}", self.base, self.wire.path()),
+            }
         }
 
         /// Anzeigename für Titel- und Statuszeile: `azure:<deployment>`,
         /// `openai:<modell>`, ein eigener Endpunkt mit ` @ <api-wurzel>`. Die
-        /// Responses API steht im Anbieterteil (`openai/responses:<modell>`) —
+        /// Zugangsdaten und Query-String der URL zeigt er nie (siehe
+        /// [`url_for_display`]). Die Responses API steht im Anbieterteil (`openai/responses:<modell>`) —
         /// so bleibt der Modellname hinter dem ersten `:` und vor ` @ `, wo die
         /// Verbrauchsdatei ihn liest.
         pub fn label(&self) -> String {
@@ -494,7 +529,11 @@ mod openai {
             if self.base == OPENAI_API_ROOT {
                 format!("{provider}:{}", self.model)
             } else {
-                format!("{provider}:{} @ {}", self.model, self.base)
+                format!(
+                    "{provider}:{} @ {}",
+                    self.model,
+                    url_for_display(&self.base)
+                )
             }
         }
 
@@ -1020,6 +1059,32 @@ mod openai {
                 OpenAiLlm::azure("https://a.example", "k", "dep", "2024-10-21").label(),
                 "azure:dep"
             );
+        }
+
+        /// Ein Query-String der API-Wurzel steht hinter dem Pfad, ein `/` davor
+        /// fällt weg — bei beiden Leitungsformaten.
+        #[test]
+        fn base_url_with_query_keeps_it_behind_the_path() {
+            for base in ["http://h/v1?x=1&y=2", "http://h/v1/?x=1&y=2"] {
+                let llm = OpenAiLlm::compatible(base, "", "m");
+                assert_eq!(llm.endpoint(), "http://h/v1/chat/completions?x=1&y=2");
+                assert_eq!(responses(llm).endpoint(), "http://h/v1/responses?x=1&y=2");
+            }
+            let llm = OpenAiLlm::compatible("http://h/v1/", "", "m");
+            assert_eq!(llm.endpoint(), "http://h/v1/chat/completions");
+            assert_eq!(responses(llm).endpoint(), "http://h/v1/responses");
+        }
+
+        /// Das Label zeigt weder Zugangsdaten noch Query-String.
+        #[test]
+        fn label_hides_userinfo_and_query() {
+            let llm = OpenAiLlm::compatible("https://user:secret@h.example/v1?token=t", "", "m");
+            assert_eq!(llm.label(), "openai:m @ https://h.example/v1");
+            assert_eq!(
+                url_for_display("http://u@h:8080/v1/?a=1#f"),
+                "http://h:8080/v1/"
+            );
+            assert_eq!(url_for_display("http://h/a@b"), "http://h/a@b");
         }
 
         use crate::llm::test_server::serve_once;

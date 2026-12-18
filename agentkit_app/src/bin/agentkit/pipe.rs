@@ -524,7 +524,7 @@ fn job_cache_key(
     let schema = schema.map(|s| s.to_string()).unwrap_or_default();
     let strategy = format!("{:?}", args.strategy);
     let format = format!("{:?}/{}", args.format, args.check);
-    agentkit::cache_key(&[
+    let mut parts = vec![
         "agentkit-cache-v1",
         model,
         args.system.as_deref().unwrap_or(""),
@@ -533,7 +533,16 @@ fn job_cache_key(
         &format,
         &schema,
         task,
-    ])
+    ];
+    // Das Modell-Label zeigt die Basis-URL ohne Zugangsdaten und Query-String.
+    // Unterscheiden sich zwei Endpunkte nur darin, trennt sie erst die volle
+    // URL; nur dann geht sie (gehasht) in den Schlüssel, sonst bleiben
+    // bestehende Cache-Einträge gültig.
+    let base = std::env::var("OPENAI_BASE_URL").unwrap_or_default();
+    if agentkit::llm::url_for_display(&base) != base {
+        parts.push(&base);
+    }
+    agentkit::cache_key(&parts)
 }
 
 /// Schreibt das finale Resultat (getrimmt, eine abschließende Zeile) auf stdout
