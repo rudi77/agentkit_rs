@@ -110,7 +110,7 @@ pub fn list_traces(dir: &Path) -> Vec<TraceFileInfo> {
                 }
                 continue;
             }
-            if !ist_trace_datei(&pfad) {
+            if !typ.is_file() || !ist_trace_datei(&pfad) {
                 continue;
             }
             let Some(name) = sitzungsname(dir, &pfad) else {
