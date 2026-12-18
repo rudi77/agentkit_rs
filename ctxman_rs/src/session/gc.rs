@@ -188,13 +188,23 @@ impl ContextSession {
             now,
         );
 
-        // Spec §3.3: neues compaction_summary-Segment (Working) an der ältesten Source-Seq —
-        // chronologische Kontinuität; die seq wird bewusst WIEDERVERWENDET (non-unique).
-        // Rolle User statt None: der Planner überspringt rollenlose Working-Segmente
-        // (nicht message-render-fähig) — ohne Rolle wäre die Zusammenfassung im
-        // Provider-Request unsichtbar und die Compaction de facto reine Löschung.
+        // A summary belongs to its sources' frame, even when a child is active.
+        // Mixed windows stay at the root so popping one frame cannot discard
+        // another frame's content. Only the frozen sources are compacted.
+        let mut frame_id = self.segment(frozen_window_ids[0])?.frame_id();
+        for id in &frozen_window_ids {
+            let source = self.segment_mut(*id)?;
+            if source.frame_id() != frame_id {
+                frame_id = None;
+            }
+            source.compact(None)?;
+        }
+
+        // Reuse the oldest source sequence and give the summary a user role
+        // so the planner includes it in provider messages.
         let summary_segment_id = Ulid::new();
         let draft = SegmentDraft {
+            frame_id,
             tokens: summary_tokens,
             ..SegmentDraft::new(
                 summary_segment_id,
@@ -208,12 +218,6 @@ impl ContextSession {
         };
         let summary_segment = Segment::create_live(draft, &summary_content);
         self.segments.push(summary_segment);
-
-        // Spec §3.3: Source-Segmente → compacted (Soft-Delete, I3). Nur die eingefrorenen
-        // Fenster-Segmente werden angefasst — keine neu angefügten.
-        for id in &frozen_window_ids {
-            self.segment_mut(*id)?.compact(None)?;
-        }
 
         self.record_event(
             types::COMPACTION_COMPLETED,
