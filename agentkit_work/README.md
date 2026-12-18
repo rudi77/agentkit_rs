@@ -210,6 +210,14 @@ Rücksprung nach `Pending`, ohne Backoff-Schlaf — bei einem Worker laufen ande
 Was vom Retry-Konzept wirklich zählt, ist drin: die **vorherige Fehlerursache steht im nächsten
 Arbeitspaket** (§12).
 
+**The way out of a `blocked` run is `retry --extra-attempts N`.** An item that used up its
+attempts ends the run as `blocked`; `budget --max-attempts` only applies to items created later,
+and a plain `retry` refuses an exhausted item. `agentkit work retry <item> -p <project>
+--extra-attempts N` journals `WorkItemAttemptsExtended` (only `max_attempts` grows, `attempt_count`
+stays) and then the usual `WorkItemReleased`; a following `agentkit work run` continues the run.
+A distinct event, because `WorkItemReleased` is also written by recovery, where the limit must not
+move. Without the flag nothing changes.
+
 **Ein unterbrochener Versuch zählt nicht gegen `max_attempts`.** Ein gekillter Prozess ist kein
 fachlicher Fehlversuch. Deshalb `WorkItemReleased` statt `WorkItemFailed` — die Regel steht genau
 einmal im Code (`recovery::interrupt_attempt`) und wird von Runner und Recovery gemeinsam benutzt.
