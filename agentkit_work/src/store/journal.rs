@@ -501,6 +501,7 @@ mod tests {
         let result = read_replay(Path::new(JOURNAL_FILE), data.as_bytes());
         assert!(matches!(result, Err(WorkError::Journal(_))));
     }
+
     fn error_of(raw: &str) -> LineError {
         match parse_line(raw) {
             Ok(_) => panic!("line must not parse: {raw}"),
