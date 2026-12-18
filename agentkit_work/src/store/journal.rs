@@ -1,26 +1,18 @@
-//! Das Journal: eine JSONL-Datei, eine Zeile pro Ereignis (oder ein Snapshot
-//! zur Checkpoint-Markierung). Anders als agentkit_graph, dessen Journal je
-//! Datensatz einen Op journalt, journalt agentkit-work das ganze [`WorkEvent`]
-//! — die Domäne ist Fortschritt, keine Wissensbasis, und die Ereignisse selbst
-//! sind der lesbare Audit-Trail (§14 im Originaldokument).
+//! JSON Lines audit log, one [`WorkEvent`] or checkpoint per line.
+//!
+//! The events expose the history of the run for inspection and debugging.
 //!
 //! ```json
 //! {"schema_version":"1","seq":42,"at":1690000000000,"event":{"kind":"work_item_claimed", …}}
 //! {"schema_version":"1","seq":43,"at":1690000000123,"snapshot":{ "...WorkState..." }}
 //! ```
 //!
-//! Ein `WorkStore::checkpoint` HÄNGT eine Snapshot-Zeile an ([`Journal::append_snapshot`])
-//! — die Historie bleibt vollständig erhalten, im Journal können deshalb
-//! MEHRERE Snapshot-Zeilen stehen. Nur die LETZTE zählt beim Öffnen als Basis:
-//! [`Journal::open`] überspringt alles davor (es steckt bereits in ihr) und
-//! wendet nur die Ereignis-Zeilen NACH ihr über `apply` an — Wiederaufnahme
-//! bleibt damit O(1) zur Anzahl der Ereignisse seit dem letzten Checkpoint,
-//! nicht O(n) zur gesamten Journallänge. [`Journal::rewrite`] existiert
-//! weiterhin, wird aber nur noch für die ECHTE Kompaktierung benutzt (siehe
-//! dort) — sie kürzt das Journal wirklich, im Gegensatz zum Checkpoint.
+//! A checkpoint appends a full state without erasing the audit trail.
+//! Opening a journal validates every line, but only the last snapshot and
+//! subsequent events are needed for replay. Only compaction rewrites history.
 
 use std::fs::{File, OpenOptions};
-use std::io::Write as _;
+use std::io::{BufRead, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
@@ -56,6 +48,62 @@ struct SnapshotLine {
 enum Line {
     Event(u64, WorkEvent),
     Snapshot(u64, WorkState),
+}
+
+#[derive(Default)]
+struct Replay {
+    lines: u64,
+    pending: Vec<Line>,
+    truncate_at: Option<u64>,
+    needs_newline: bool,
+}
+
+// Check even superseded records for corruption. A checkpoint replaces the
+// replay prefix, so those decoded records can be dropped immediately.
+fn read_replay(path: &Path, mut input: impl BufRead) -> Result<Replay, WorkError> {
+    let io_error = |e| WorkError::Io(format!("{}: {e}", path.display()));
+    let mut replay = Replay::default();
+    let mut raw = String::new();
+    let mut offset = 0u64;
+    let mut number = 0u64;
+    loop {
+        raw.clear();
+        let bytes = input.read_line(&mut raw).map_err(io_error)?;
+        if bytes == 0 {
+            break;
+        }
+        let start = offset;
+        offset += bytes as u64;
+        number += 1;
+        replay.needs_newline = !raw.ends_with('\n');
+        if raw.trim().is_empty() {
+            continue;
+        }
+        match parse_line(&raw) {
+            Ok(line) => {
+                replay.lines += 1;
+                if matches!(line, Line::Snapshot(..)) {
+                    replay.pending.clear();
+                }
+                replay.pending.push(line);
+            }
+            Err(LineError::Truncated(msg)) if input.fill_buf().map_err(io_error)?.is_empty() => {
+                eprintln!(
+                    "agentkit-work: discarding incomplete final line in {}: {msg}",
+                    path.display()
+                );
+                replay.truncate_at = Some(start);
+                break;
+            }
+            Err(LineError::Truncated(msg)) | Err(LineError::Broken(msg)) => {
+                return Err(WorkError::Journal(format!(
+                    "{}, line {number}: {msg}",
+                    path.display()
+                )));
+            }
+        }
+    }
+    Ok(replay)
 }
 
 pub(crate) struct Journal {
@@ -103,11 +151,7 @@ impl Journal {
         Ok(state)
     }
 
-    /// Gemeinsamer Kern von [`Self::open`]/[`Self::open_read_only`].
-    /// `allow_fs_mutation` schaltet die beiden schreibenden Nebenwirkungen
-    /// frei (Projektverzeichnis anlegen, abgeschnittene letzte Zeile auf der
-    /// Platte kürzen) — beide sind für einen Leser verboten, siehe
-    /// [`Self::open_read_only`].
+    /// Only the writer may create directories or repair a torn journal tail.
     fn open_impl(
         path: &Path,
         allow_fs_mutation: bool,
@@ -125,115 +169,41 @@ impl Journal {
         let mut lines = 0u64;
         let mut events_replayed = 0u64;
         if path.exists() {
-            let content = std::fs::read_to_string(path)
-                .map_err(|e| WorkError::Io(format!("{}: {e}", path.display())))?;
-            let raw_lines: Vec<&str> = content.lines().collect();
-            let mut parsed: Vec<Line> = Vec::with_capacity(raw_lines.len());
-            let mut truncated_tail = false;
-            for (idx, raw) in raw_lines.iter().enumerate() {
-                if raw.trim().is_empty() {
-                    continue;
-                }
-                match parse_line(raw) {
-                    Ok(line) => parsed.push(line),
-                    // Eine abgeschnittene LETZTE Zeile ist ein Absturz mitten im
-                    // `append` (Prozess stirbt zwischen write und flush) — sie
-                    // wird verworfen. Nur EIN kaputtes JSON-Dokument zählt als
-                    // "abgeschnitten"; eine unbekannte schema_version bleibt
-                    // IMMER ein harter Fehler, auch auf der letzten Zeile — sie
-                    // ist syntaktisch vollständig, aber bewusst inkompatibel.
-                    Err(LineError::Truncated(msg)) if idx == raw_lines.len() - 1 => {
-                        eprintln!(
-                            "agentkit-work: abgeschnittene letzte Journal-Zeile in {} wird verworfen: {msg}",
-                            path.display()
-                        );
-                        truncated_tail = true;
-                    }
-                    Err(LineError::Truncated(msg)) | Err(LineError::Broken(msg)) => {
-                        return Err(WorkError::Journal(format!(
-                            "{}, Zeile {}: {msg}",
-                            path.display(),
-                            idx + 1
-                        )));
-                    }
+            let io_error = |e| WorkError::Io(format!("{}: {e}", path.display()));
+            let file = File::open(path).map_err(io_error)?;
+            // A live writer can keep appending while a read-only client parses.
+            let len = file.metadata().map_err(io_error)?.len();
+            let replay = read_replay(path, BufReader::new(file.take(len)))?;
+            if allow_fs_mutation {
+                // Truncate only the damaged suffix. A complete final record
+                // without a newline needs a separator before the next append.
+                if let Some(keep) = replay.truncate_at {
+                    OpenOptions::new()
+                        .write(true)
+                        .open(path)
+                        .and_then(|file| file.set_len(keep))
+                        .map_err(io_error)?;
+                } else if replay.needs_newline {
+                    OpenOptions::new()
+                        .append(true)
+                        .open(path)
+                        .and_then(|mut file| file.write_all(b"\n"))
+                        .map_err(io_error)?;
                 }
             }
 
-            if truncated_tail && allow_fs_mutation {
-                // "wird beim nächsten Schreiben überschrieben" heißt konkret: die
-                // kaputten Bytes JETZT abschneiden. Ohne das würde ein späteres
-                // `append` hinter den Datenmüll schreiben, statt ihn zu ersetzen
-                // (Anhängen öffnet die Datei im Append-Modus, nicht am Ende der
-                // letzten GÜLTIGEN Zeile). Nur der schreibende Pfad darf das:
-                // ein sperrfreier Leser (`allow_fs_mutation == false`) verwirft
-                // die Zeile ausschließlich in seiner eigenen Projektion (`parsed`
-                // enthält sie ohnehin schon nicht) und rührt die Datei nicht an —
-                // sonst könnte ein Leser einem GERADE schreibenden Prozess
-                // (dessen `append` noch läuft) die Datei unter der Feder wegziehen.
-                //
-                // Per `set_len` auf den Anfang der kaputten Zeile, NICHT durch
-                // Neuschreiben der ganzen Datei: ein Absturz mitten im
-                // Neuschreiben hätte die gültigen Zeilen davor mitgerissen — die
-                // Reparatur darf nie mehr riskieren als die eine Zeile, die sie
-                // entfernt. Der Versatz ist exakt, weil die letzte Zeile ein
-                // Teilstück von `content` ist.
-                let last = raw_lines[raw_lines.len() - 1];
-                let keep = last.as_ptr() as usize - content.as_ptr() as usize;
-                OpenOptions::new()
-                    .write(true)
-                    .open(path)
-                    .and_then(|file| file.set_len(keep as u64))
-                    .map_err(|e| WorkError::Io(format!("{}: {e}", path.display())))?;
-            } else if allow_fs_mutation && !content.is_empty() && !content.ends_with('\n') {
-                // Die letzte Zeile ist vollständig, ihr fehlt aber der Umbruch
-                // (Absturz zwischen Zeile und Umbruch — ein Journal aus der Zeit,
-                // als beides noch zwei Schreibvorgänge waren, siehe
-                // `append_raw`). Ohne Ergänzung klebte das nächste `append`
-                // direkt daran: zwei Dokumente in EINER Zeile, und sobald eine
-                // weitere folgt, eine kaputte Zeile mitten im Journal — ein
-                // harter Fehler bei jedem künftigen Öffnen.
-                OpenOptions::new()
-                    .append(true)
-                    .open(path)
-                    .and_then(|mut file| file.write_all(b"\n"))
-                    .map_err(|e| WorkError::Io(format!("{}: {e}", path.display())))?;
-            }
-
-            lines = parsed.len() as u64;
-
-            // Nur AB der LETZTEN Snapshot-Zeile wiederherstellen: alles davor
-            // steckt bereits in ihr (siehe Moduldoku) — erneutes `apply`
-            // darauf wäre nicht nur verschwendete Arbeit, sondern liefe für
-            // ein `WorkItemCreated`/`RunStarted`/… mit einer ID, die der
-            // Snapshot schon enthält, direkt in die Duplikat-Ablehnung in
-            // `state::apply`. Ohne diesen Sprung würde jeder von
-            // `WorkStore::checkpoint` angehängte Snapshot (er ERSETZT das
-            // Journal nicht mehr, siehe `append_snapshot`) das Öffnen mit der
-            // Zeit linear zur GESAMTEN Journallänge verlangsamen statt — wie
-            // gefordert — O(1) zu bleiben.
-            let last_snapshot_idx = parsed
-                .iter()
-                .rposition(|line| matches!(line, Line::Snapshot(..)));
-            for (idx, line) in parsed.into_iter().enumerate() {
-                if last_snapshot_idx.is_some_and(|snap_idx| idx < snap_idx) {
-                    continue;
-                }
+            lines = replay.lines;
+            for line in replay.pending {
                 match line {
                     Line::Snapshot(seq, snapshot) => {
                         state = snapshot;
                         state.seq = seq;
                     }
                     Line::Event(seq, event) => {
-                        // Der Store vergibt `seq` streng aufsteigend. Eine
-                        // Zeile, die nicht hinter ihrem Vorgänger liegt, hat
-                        // nicht der Store geschrieben (von Hand oder von einem
-                        // Agenten angehängt, zwei Schreiber nach `--force`) —
-                        // ihrem Inhalt ist nicht zu trauen.
+                        // Duplicate or out-of-order events cannot come from a single writer.
                         if seq <= state.seq {
                             return Err(WorkError::Journal(format!(
-                                "{}: Ereignis mit seq {seq} folgt auf seq {} — die \
-                                 Sequenznummern müssen aufsteigen, diese Zeile stammt nicht \
-                                 vom Store",
+                                "{}: event with seq {seq} follows seq {}. Expected increasing IDs.",
                                 path.display(),
                                 state.seq
                             )));
@@ -424,5 +394,75 @@ fn parse_line(raw: &str) -> Result<Line, LineError> {
         Err(LineError::Broken(
             "weder 'event' noch 'snapshot' vorhanden".to_string(),
         ))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{RunStatus, WorkRun};
+    use serde_json::json;
+
+    #[test]
+    fn replay_keeps_only_the_last_checkpoint_and_its_tail() {
+        let mut state = WorkState::default();
+        let mut lines = Vec::new();
+        let mut snapshot_records = 0;
+        for n in 1..=32 {
+            let event = WorkEvent::RunStarted {
+                run: WorkRun {
+                    id: format!("R-{n}"),
+                    project_id: "sample".into(),
+                    status: RunStatus::Running,
+                    started_at_ms: 0,
+                    completed_at_ms: None,
+                    base_revision: None,
+                    base_branch: None,
+                    completion_reason: None,
+                },
+            };
+            state.apply(&event).unwrap();
+            state.seq = 2 * n;
+            snapshot_records += state.record_count();
+            let start = json!({"schema_version":"1", "seq": 2 * n - 1, "at":0, "event":event});
+            let snap = json!({"schema_version":"1", "seq":state.seq, "at":0, "snapshot":state});
+            lines.push(start.to_string());
+            lines.push(snap.to_string());
+        }
+        let event = WorkEvent::CheckpointCreated { seq: 65, at_ms: 0 };
+        let tail = json!({"schema_version":"1", "seq":65, "at":0, "event":event});
+        lines.push(tail.to_string());
+
+        let data = lines.join("\n");
+        let replay = read_replay(Path::new(JOURNAL_FILE), data.as_bytes()).unwrap();
+        assert_eq!(snapshot_records, 528);
+        assert_eq!(replay.lines, 65);
+        let [Line::Snapshot(64, last), Line::Event(65, _)] = replay.pending.as_slice() else {
+            panic!("expected only the final checkpoint and one event");
+        };
+        assert_eq!(last.record_count(), 32);
+        assert_eq!(last, &state);
+        assert!(replay.needs_newline);
+    }
+
+    #[test]
+    fn truncated_tail_starts_after_all_valid_bytes_including_blank_lines() {
+        let event = WorkEvent::CheckpointCreated { seq: 1, at_ms: 0 };
+        let line = json!({"schema_version":"1", "seq":1, "at":0, "event":event, "note":"é"});
+        let valid = format!("{line}\r\n \r\n");
+        let data = format!("{valid}{{");
+        let replay = read_replay(Path::new(JOURNAL_FILE), data.as_bytes()).unwrap();
+        assert_eq!(replay.lines, 1);
+        assert_eq!(replay.truncate_at, Some(valid.len() as u64));
+    }
+
+    #[test]
+    fn a_later_checkpoint_cannot_hide_a_corrupt_snapshot() {
+        let state = WorkState::default();
+        let valid = json!({"schema_version":"1", "seq":2, "at":0, "snapshot":state});
+        let broken = json!({"schema_version":"1", "seq":1, "at":0, "snapshot":{}});
+        let data = format!("{broken}\n{valid}\n");
+        let result = read_replay(Path::new(JOURNAL_FILE), data.as_bytes());
+        assert!(matches!(result, Err(WorkError::Journal(_))));
     }
 }
