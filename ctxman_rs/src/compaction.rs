@@ -2,6 +2,7 @@
 //! des Agents auf (Non-Goal N1) — es ist ein separates, günstiges Modell, das ausschließlich
 //! für Summarization und Fact-Extraction eingesetzt wird.
 
+use crate::domain::Segment;
 use crate::error::CtxmanError;
 
 /// Prompt-Template der Compaction-Summarization (Spec §3.3 Schritt 2; Policy-Default).
@@ -9,13 +10,38 @@ pub const DEFAULT_TEMPLATE_ID: &str = "default-v1";
 /// Prompt-Template der Promotion-Fact-Extraction (Spec §3.3 Schritt 1).
 pub const FACT_EXTRACTION_TEMPLATE_ID: &str = "fact-extraction-v1";
 
-/// Ein einzelnes Element der Fenster-Sammlung, die kompaktiert werden soll.
-/// `content` ist Segment-Inhalt oder Summary (nie leer — Aufrufer filtert evicted);
-/// `kind` dient dem Prompt als Kontext-Hinweis (Spec §2.2, offenes Vokabular).
+/// A segment in the compaction window (spec §3.3). Externalized segments
+/// contribute their summary because the full content lives in the blob store.
 #[derive(Debug, Clone, PartialEq)]
 pub struct WindowItem {
     pub content: String,
     pub kind: Option<String>,
+    /// Logical origin of the segment, e.g. the tool name for a tool call.
+    pub source: Option<String>,
+}
+
+impl WindowItem {
+    pub fn from_segment(segment: &Segment) -> Self {
+        Self {
+            content: segment
+                .content()
+                .or(segment.summary())
+                .unwrap_or_default()
+                .to_string(),
+            kind: Some(segment.kind().to_string()),
+            source: segment.source().map(str::to_string),
+        }
+    }
+
+    /// Include the tool name so the model can distinguish calls with identical arguments.
+    pub fn label(&self) -> Option<String> {
+        match (&self.kind, &self.source) {
+            (Some(kind), Some(source)) => Some(format!("[{kind}: {source}]")),
+            (Some(kind), None) => Some(format!("[{kind}]")),
+            (None, Some(source)) => Some(format!("[{source}]")),
+            (None, None) => None,
+        }
+    }
 }
 
 /// Eingabe für [`CompactionModel::summarize`]. Trägt das Segment-Fenster zusammen mit der

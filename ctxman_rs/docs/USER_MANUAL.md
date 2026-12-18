@@ -274,21 +274,22 @@ Der Host steuert, wann GC läuft — `render` liefert die Empfehlung (`recommend
 3. **TTL-Eviction auf Unit-Ebene:** Units, deren definierte TTLs alle überschritten sind →
    evicted (beide Segmente). Pinned/Static blockiert die ganze Unit.
 
-**Major GC** (`run_major_gc()`, Spec §3.3) — LLM-gestützt, braucht ein konfiguriertes
-`CompactionModel` (+ `PromotionSink`, wenn Fakten anfallen):
+**Major GC** (`run_major_gc()`, spec §3.3) requires a `CompactionModel` and,
+when there are durable facts to store, a `PromotionSink`.
 
-1. **Promotion (zwingend zuerst):** Fact-Extraction über das Compaction-Fenster; extrahierte
-   Fakten gehen an den `PromotionSink` (Webhook, Long-Term-Memory, …). Schlägt sie fehl,
-   wird **nichts** kompaktiert — Faktenverlust ist strukturell ausgeschlossen.
-2. **Compaction:** das Fenster (älteste nicht-gepinnte Working-Units bis `max_share` des
-   Budgets) wird zu einem `compaction_summary`-Segment zusammengefasst, das die
-   `seq`-Position der ältesten Quelle übernimmt (Chronologie bleibt). Quellen → compacted.
-   Das Fenster ist **unit-atomar über Live- UND externalisierte Segmente** — der live
-   `tool_call` einer Unit mit externalisiertem `tool_result` wird nie allein kompaktiert
-   (sonst verwaiste die `role: tool`-Message im Render); ein Pin schützt die ganze Unit.
-   Das Summary-Segment trägt `role: user` — bewusste Abweichung vom C#-Original (dort
-   rollenlos und damit im Message-Rendering unsichtbar): das Modell soll den
-   komprimierten Verlauf weiterhin sehen.
+1. **Prepare the summary.** Select the oldest unpinned working units within
+   `max_share` of the budget. The window includes live and externalized segments
+   together, so a tool call stays with its result. A pin protects the entire unit.
+   `WindowItem::label` gives the model the segment kind and source, for example
+   `[tool_call: run_shell]`. An empty or whitespace-only summary returns
+   `CtxmanError::Compaction` before any facts are written. The Anthropic HTTP
+   adapter also rejects responses cut short by `max_tokens`.
+2. **Promote facts.** Extract durable facts from the same window and write them
+   to the sink. An empty fact response skips the write. If extraction or writing
+   fails, the original segments remain available.
+3. **Replace the window.** Mark the sources as compacted and insert a
+   `compaction_summary` at the oldest source sequence number. The user role
+   makes the summary visible in subsequent model requests.
 
 **Emergency** (automatisch in `render`, Spec §3.1): ab 0,95·B läuft synchron eine I/O-freie
 Notfall-Collection (nur Phasen 1+3 — kein Blob-Write, kein LLM-Call im Hot Path). Reicht
