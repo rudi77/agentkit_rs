@@ -71,7 +71,7 @@ use verben::{
 use aufbau::{ctx_ziel, CtxZiel};
 
 #[cfg(feature = "tui")]
-use aufbau::{frontend_tools, helper_ctx_budget, with_installed};
+use aufbau::{frontend_tools, helper_ctx_budget, swarm_active, with_installed};
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -657,10 +657,7 @@ fn launch_tui(args: &Args) -> std::io::Result<()> {
             // `--tools none`: wie im CLI auch keine MCP-Server starten.
             no_mcp: args.no_mcp || args.tools_none(),
             system: args.system.clone(),
-            tool_system: agentkit_app::tool_system(
-                agentkit_app::swarm_enabled(args.swarm),
-                graph_active(args),
-            ),
+            tool_system: agentkit_app::tool_system(swarm_active(args), graph_active(args)),
             ctx: tui_ctx.0,
             ctx_ephemeral: tui_ctx.1,
             ctx_budget: args.ctx_budget,

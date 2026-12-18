@@ -579,8 +579,7 @@ fn build_full_agent(args: &Args, pal: Pal, hub: Arc<McpHub>, approve: Option<App
         .graph
         .as_ref()
         .and_then(agentkit_app::graph_fact_listener);
-    let werkzeug_doku =
-        agentkit_app::tool_system(agentkit_app::swarm_enabled(args.swarm), graph_active(args));
+    let werkzeug_doku = agentkit_app::tool_system(swarm_active(args), graph_active(args));
     let (skills, agents) = with_installed(args);
     let cfg = CodingAgentConfig {
         workspace: &args.workspace,
@@ -667,6 +666,14 @@ pub(super) fn graph_session_end(_args: &Args, _pal: Pal, _agent: &Agent) {}
 #[cfg(feature = "graph")]
 static GRAPH_GEMELDET: AtomicBool = AtomicBool::new(false);
 
+/// Is the `swarm` tool on in this run? `--no-subagents` wins over `--swarm` and
+/// `"swarm": true` in config.json: the flag promises a run without delegation,
+/// and a swarm is delegation. Without this the agent just delegated through
+/// `swarm` instead of `task` (benchmark report, round 4: 309 `swarm_*` calls).
+pub(super) fn swarm_active(args: &Args) -> bool {
+    !args.no_subagents && agentkit_app::swarm_enabled(args.swarm)
+}
+
 /// Baut das Frontend-Tool-Bündel: Schwarm-Tool und (mit `--graph DIR`) die
 /// Graph-Tools.
 ///
@@ -677,7 +684,7 @@ pub(super) fn frontend_tools(args: &Args) -> agentkit_app::FrontendTools {
     #[allow(unused_mut)]
     #[cfg_attr(not(feature = "graph"), allow(clippy::needless_update))]
     let mut extras = agentkit_app::FrontendTools {
-        swarm: agentkit_app::swarm_enabled(args.swarm),
+        swarm: swarm_active(args),
         ..Default::default()
     };
     #[cfg(feature = "graph")]
@@ -974,6 +981,18 @@ mod tests {
         use_configured_model(&mut roh, &models);
         assert_eq!(roh.provider, "openai");
         assert_eq!(roh.model.as_deref(), Some("gpt-5"));
+    }
+
+    /// `--no-subagents` removes the `swarm` tool even when `--swarm` asks for it,
+    /// and the system-prompt addendum that explains the tool goes with it.
+    #[test]
+    fn no_subagents_overrides_swarm() {
+        let both = Args::parse(&v(&["--swarm", "--no-subagents", "x"]));
+        assert!(!swarm_active(&both));
+        assert!(!frontend_tools(&both).swarm);
+        let only_swarm = Args::parse(&v(&["--swarm", "x"]));
+        assert!(swarm_active(&only_swarm));
+        assert!(frontend_tools(&only_swarm).swarm);
     }
 
     /// Demo-Rückfall nur vor einem Menschen: jede Form von Pipe oder
