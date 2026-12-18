@@ -109,6 +109,22 @@ pub fn recover_pending_promotions(
 
     let mut warnings = Vec::new();
     for (item_id, policy) in pending {
+        // A denied model command leaves the configured policy intact. Require
+        // the final attempt's approval only for these model-supplied commands,
+        // preserving recovery for operator items in older journals.
+        if snapshot.is_agent_added(&item_id)
+            && matches!(policy, VerificationPolicy::AutomatedTests { .. })
+        {
+            let verdict = snapshot
+                .attempts
+                .values()
+                .filter(|a| a.work_item_id == item_id)
+                .max_by_key(|a| crate::model::id_order(&a.id))
+                .and_then(|a| a.verification.as_ref());
+            if !matches!(verdict, Some(AttemptVerification::Approved { .. })) {
+                continue;
+            }
+        }
         if let Some(msg) =
             crate::graph::promote_after_completion(store, Some(gateway), &item_id, &policy, now_ms)
         {
