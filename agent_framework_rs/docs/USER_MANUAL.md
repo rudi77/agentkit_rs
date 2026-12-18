@@ -102,7 +102,7 @@ Ausprobieren, aber nicht „intelligent“. Für echte Arbeit brauchst du **Azur
 | `OPENAI_API_KEY` | aktiviert den OpenAI-Pfad |
 | `OPENAI_MODEL` | Modellname (Default `gpt-4o-mini`) |
 | `OPENAI_REASONING_EFFORT` | Optionale Denktiefe für OpenAI/Azure Chat Completions. `--reasoning-effort` hat Vorrang. |
-| `OPENAI_BASE_URL` | aktiviert einen lokalen/kompatiblen Server (z. B. `http://localhost:11434/v1`); API-Key dann optional |
+| `OPENAI_BASE_URL` | aktiviert einen lokalen/kompatiblen Server (z. B. `http://localhost:11434/v1`); API-Key dann optional. Ein Query-String (`…/v1?x=1`) bleibt erhalten und steht hinter dem Pfad (`…/v1/chat/completions?x=1`). Statuszeile und `agentkit config show` zeigen die URL ohne Zugangsdaten (`user:pass@`) und ohne Query-String. |
 | `OPENAI_WIRE_API` | Leitungsformat des OpenAI-Pfads: `chat` (Default, `/chat/completions`) oder `responses` (`/responses`). `--wire-api` hat Vorrang. Ein anderer Wert bricht mit Exit 3 ab — aber nur, wenn der Lauf den OpenAI- oder Azure-Pfad baut; `--demo` und `--provider anthropic` stört er nicht. Der Azure-Pfad (`AZURE_OPENAI_*`) kennt nur `chat`: mit `responses` bricht er ebenfalls mit Exit 3 ab. |
 | `AZURE_OPENAI_API_KEY` | aktiviert den Azure-Pfad |
 | `AZURE_OPENAI_ENDPOINT` | Azure-Endpoint-URL |
