@@ -45,6 +45,7 @@ Tests live in one file, `tests/integration.rs`, and use `FakeLlm` from `src/test
 | Feature | Default | Effect |
 |---|---|---|
 | `openai` | **yes** | real Azure/OpenAI path via `ureq` (sync HTTP, SSE parsed line-by-line). Without it the whole core builds with zero HTTP/TLS deps. |
+| `mcp-http` | via `openai` | MCP servers by URL (Streamable HTTP, `"url"` + `"headers"` in `.mcp.json`) in `src/mcp_http.rs`, over the same optional `ureq`. `openai` enables it; alone it adds HTTP to the stdio-only core. A URL server is stored in `McpServerSpec::command` (`McpServerSpec::url()` tells it apart) with its headers in `env`, because a new struct field would break the literal specs in existing tests. Without the feature a URL entry fails with a message. |
 | `tui` | no | `ratatui` terminal UI; gates `src/tui.rs` (`agentkit --tui`). crossterm comes re-exported via `ratatui::crossterm` — do not add a second crossterm dependency. |
 | `pdf` | no | `read_pdf` tool + `agentkit read-pdf` subcommand via `pdf-extract`. |
 | `ctxman` | no | full context management via the sibling crate `../ctxman_rs` (path dependency): `src/context.rs` (`ManagedContext`), the `expand_context_ref` tool, snapshot resume, `--ctx DIR`/`--no-ctx`/`--ctx-budget N`/`--ctx-policy FILE`/`--ctx-compaction-model NAME` (CLI and TUI; wired via `attach_managed_context` / `attach_ephemeral_context` in `src/app.rs`). The executable turns it on by default; this library never does on its own. |

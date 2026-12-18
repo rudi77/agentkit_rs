@@ -38,7 +38,11 @@ ulid = { version = "1", optional = true }
 default = ["openai"]
 # Echter LLM-Pfad (Azure/OpenAI) über ureq. Ohne dieses Feature baut der Kern
 # (inkl. FakeLlm + Benchmarks) ganz ohne HTTP-/TLS-Abhängigkeiten.
-openai = ["dep:ureq"]
+openai = ["mcp-http"]
+# MCP-Server per URL (Streamable HTTP, `"url"` in .mcp.json) über ureq. Eigenes
+# Feature, damit der Offline-Kern ohne HTTP-/TLS-Abhängigkeiten baut; `openai`
+# schaltet es mit ein, weil es dieselbe ureq-Abhängigkeit nutzt.
+mcp-http = ["dep:ureq"]
 # Interaktives Terminal-UI (`agentkit --tui`, Binary in ../agentkit_app). Hält den Kern
 # schlank: Standard-Build zieht kein ratatui. Ohne `openai` läuft das TUI im
 # Demo-Modus (eingebauter, netzfreier LLM); mit `openai` zusätzlich Azure/OpenAI.
