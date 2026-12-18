@@ -1,71 +1,71 @@
-# Coding-Guidelines
+# Coding Guidelines
 
-Verbindliche Leitlinien für alle Rust-Crates in diesem Repo (`agent_framework_rs`, `ctxman_rs`). Sie ergänzen die technischen Konventionen in `CLAUDE.md` (Sprache, Build, Sync-ohne-Async, Offline-Default) um die **Gestaltungsprinzipien**: Wie soll Code hier aussehen?
+Binding guidelines for all Rust crates in this repo (`agent_framework_rs`, `ctxman_rs`). They add the **design principles** to the technical conventions in `CLAUDE.md` (language, build, sync without async, offline default): what should code look like here?
 
-Der Grundsatz über allem: **Einfachheit ist ein Feature.** Der beste Code ist der, der gar nicht geschrieben wird; der zweitbeste der, den man in einem Durchgang von oben nach unten lesen und verstehen kann.
+The principle above everything: **Simplicity is a feature.** The best code is the code that is never written; the second best is code you can read and understand in one pass from top to bottom.
 
-## 1. Einfachheit zuerst
+## 1. Simplicity first
 
-- Direkter, prozeduraler Code schlägt Indirektion. Eine Funktion, die ihren Ablauf sichtbar macht, ist besser als drei Schichten, die ihn verstecken.
-- Kein Design-Pattern um des Patterns willen. Positivbeispiel im Repo: `Strategy` ist bewusst **nur ein System-Prompt-Preamble** (`src/agent.rs`), kein eigener Execution-Pfad mit Trait-Hierarchie — obwohl man das „sauber abstrahieren" könnte.
-- Wer zwischen einer cleveren und einer langweiligen Lösung wählt, nimmt die langweilige.
+- Direct, procedural code beats indirection. A function that makes its flow visible is better than three layers that hide it.
+- No design pattern for the pattern's sake. Positive example in the repo: `Strategy` is deliberately **only a system prompt preamble** (`src/agent.rs`), not a separate execution path with a trait hierarchy — even though one could "abstract it cleanly".
+- When choosing between a clever and a boring solution, take the boring one.
 
-## 2. Abstraktion nur bei nachgewiesenem Bedarf
+## 2. Abstraction only on proven need
 
-- **Rule of Three:** Abstrahiert wird beim dritten konkreten Nutzer, nicht beim ersten geahnten.
-- Ein Trait braucht **mindestens zwei reale Implementierungen**, um zu existieren. Vorbilder: `Llm` (OpenAI + `FakeLlm`), ctxmans `CompactionModel`/`BlobStore`. Ein Trait mit einer Implementierung „für später" wird zurückgebaut zu einem konkreten Typ.
-- Wenn abstrahiert wird, dann an der **schmalsten Stelle**: kleine, synchrone Traits mit wenigen Methoden — nicht breite Interfaces, die alles durchreichen.
-- Generics nur, wenn sie echten Nutzen bringen (z. B. `FnMut(AgentEvent)`-Sinks). Im Zweifel konkrete Typen.
+- **Rule of Three:** Abstract at the third concrete user, not at the first imagined one.
+- A trait needs **at least two real implementations** to exist. Models: `Llm` (OpenAI + `FakeLlm`), ctxman's `CompactionModel`/`BlobStore`. A trait with one implementation "for later" is reduced back to a concrete type.
+- When abstracting, do it at the **narrowest point**: small, synchronous traits with few methods — not broad interfaces that pass everything through.
+- Generics only when they bring real benefit (e.g. `FnMut(AgentEvent)` sinks). When in doubt, concrete types.
 
 ## 3. Single Responsibility
 
-- **Ein Modul = ein Thema, eine Funktion = ein Schritt.** Faustregel: Lässt sich eine Funktion nicht in einem Satz ohne „und" beschreiben, wird sie geteilt.
-- Orchestrierende Funktionen (wie `Agent::drive_inner`) rufen benannte Schritte auf, statt Fachlogik inline zu tragen. Die laufende Entzerrung von `agent.rs` (Epic [#6](https://github.com/rudi77/agentkit_rs/issues/6)) ist der Maßstab: Streaming, Tool-Ausführung, Historien-Buchführung und Abbruchprüfung sind je ein eigener, testbarer Schritt.
-- SRP heißt hier **nicht** „für jede Verantwortung eine neue Datei/Struct-Hierarchie": Eine private Funktion im selben Modul ist die bevorzugte erste Stufe der Trennung. Erst wenn ein Thema wächst, bekommt es ein eigenes Modul.
-- Keine dogmatischen Zeilenzahl-Grenzen. Kriterium ist: Kann man den Block isoliert verstehen und testen?
+- **One module = one topic, one function = one step.** Rule of thumb: if a function cannot be described in one sentence without "and", it gets split.
+- Orchestrating functions (like `Agent::drive_inner`) call named steps instead of carrying domain logic inline. The ongoing untangling of `agent.rs` (Epic [#6](https://github.com/rudi77/agentkit_rs/issues/6)) is the yardstick: streaming, tool execution, history bookkeeping and cancellation check are each a separate, testable step.
+- SRP here does **not** mean "a new file/struct hierarchy for every responsibility": a private function in the same module is the preferred first stage of separation. Only when a topic grows does it get its own module.
+- No dogmatic line-count limits. The criterion is: can the block be understood and tested in isolation?
 
-## 4. Kein Over-Engineering (YAGNI)
+## 4. No over-engineering (YAGNI)
 
-- Keine Konfigurierbarkeit ohne konkreten zweiten Anwendungsfall. Jede Builder-Option, jedes Flag muss ein reales Bedürfnis abdecken — nicht ein hypothetisches.
-- Keine neuen Dependencies ohne Not. Der Offline-/Zero-TLS-Default beider Crates ist ein Feature; jede Dependency muss ihn respektieren (optionales Feature-Gate) und ihren Platz verdienen.
-- Keine async Runtime, keine Channels/Threads „auf Vorrat" — Nebenläufigkeit nur dort, wo sie heute gebraucht wird (`std::thread::scope` für parallele Tools ist das Muster).
-- Fehlerbehandlung im richtigen Maß: weiche Fehler als Werte (`Ok("ERROR: …")`), harte als `Err` — keine eigenen Error-Trait-Hierarchien, solange `String`/kleine Enums reichen.
+- No configurability without a concrete second use case. Every builder option, every flag must cover a real need — not a hypothetical one.
+- No new dependencies without necessity. The offline/zero-TLS default of both crates is a feature; every dependency must respect it (optional feature gate) and earn its place.
+- No async runtime, no channels/threads "in stock" — concurrency only where it is needed today (`std::thread::scope` for parallel tools is the pattern).
+- Error handling in the right measure: soft errors as values (`Ok("ERROR: …")`), hard ones as `Err` — no custom error trait hierarchies as long as `String`/small enums suffice.
 
-## 5. Lesbarkeit und Dokumentation
+## 5. Readability and documentation
 
 - Language convention: new and touched text in English, identifiers English; older German text is translated when it is changed (see `CLAUDE.md`).
-- Kommentare erklären das **Warum und die Invariante**, nie das Was. Vorbild aus `agent.rs`: „Wird zu Beginn jedes Laufs überschrieben; ein explizites Zurücksetzen ist unnötig, da …" — das ist ein guter Kommentar, weil der Code allein diese Begründung nicht zeigen kann.
-- Doc-Comments an öffentlichen APIs dokumentieren **Verhalten und Kontrakte**: Fehlerkontrakt, Event-Reihenfolge, Randfälle. Nicht die Signatur in Prosa wiederholen.
-- Code liest sich wie der umgebende Code: gleiche Kommentardichte, gleiche Idiome, gleiche Namensgebung.
+- Comments explain the **why and the invariant**, never the what. Model from `agent.rs`: "Wird zu Beginn jedes Laufs überschrieben; ein explizites Zurücksetzen ist unnötig, da …" ("Overwritten at the start of every run; an explicit reset is unnecessary because …") — that is a good comment, because the code alone cannot show this reasoning.
+- Doc comments on public APIs document **behavior and contracts**: error contract, event order, edge cases. Do not repeat the signature in prose.
+- Code reads like the surrounding code: same comment density, same idioms, same naming.
 
-## 6. Wartbarkeit
+## 6. Maintainability
 
-- **Port-Treue:** agentkit ist ein strukturelles 1:1-Port des Python-Originals, ctxman des C#-Services. Vor jedem Umbau das Gegenstück prüfen; Abweichungen bewusst treffen und im jeweiligen README („Bewusste Unterschiede …") dokumentieren — nie stillschweigend divergieren.
-- **Verhaltenskontrakte sind API:** Exit-Codes, Event-Typ-Strings, das Stream-/Stdin-Verhalten der CLI, ctxmans Golden Fixtures. Sie werden nie beiläufig geändert; die Benchmark-Harness und die Frontends hängen daran.
-- Änderungen klein und einzeln nachvollziehbar halten: ein Refactoring-Schritt pro Commit, Verhalten und Umbau nie im selben Commit mischen.
+- **Port fidelity:** agentkit is a structural 1:1 port of the Python original, ctxman of the C# service. Before every rework, check the counterpart; make deviations deliberately and document them in the respective README ("Bewusste Unterschiede …", i.e. deliberate differences) — never diverge silently.
+- **Behavior contracts are API:** exit codes, event type strings, the stream/stdin behavior of the CLI, ctxman's golden fixtures. They are never changed in passing; the benchmark harness and the frontends depend on them.
+- Keep changes small and individually traceable: one refactoring step per commit, never mix behavior and rework in the same commit.
 
 ## 7. Performance
 
-- **Messen vor Optimieren.** Es gibt ein `bench`-Binary (`cargo run --bin bench --release --no-default-features`) — spekulative Optimierungen ohne Messung werden nicht gemerged.
-- Aber Grundhygiene kostet nichts: keine unnötigen Klone in heißen Pfaden, `Arc` statt Kopie wo geteilt wird (`ToolFn` ist das Muster), Allokationen aus Schleifen ziehen, wenn es die Lesbarkeit nicht verschlechtert.
-- Lesbarkeit schlägt Mikro-Optimierung. Eine Optimierung, die den Code verkompliziert, braucht eine Messung, die sie rechtfertigt — als Kommentar oder im Commit dokumentiert.
+- **Measure before optimizing.** There is a `bench` binary (`cargo run --bin bench --release --no-default-features`) — speculative optimizations without measurement are not merged.
+- But basic hygiene costs nothing: no unnecessary clones in hot paths, `Arc` instead of a copy where things are shared (`ToolFn` is the pattern), pull allocations out of loops when it does not worsen readability.
+- Readability beats micro-optimization. An optimization that complicates the code needs a measurement that justifies it — documented as a comment or in the commit.
 
-## 8. Testbarkeit
+## 8. Testability
 
-- **Jede neue Fähigkeit ist offline testbar** — in agentkit über geskriptete `FakeLlm`-Sequenzen (`src/testing.rs`), in ctxman über die Orchestrations-/Golden-Tests. Kein Test berührt das Netz; das bleibt so.
-- Ein Test prüft **ein Verhalten** und ist als Spezifikation lesbar. `ctxman_rs/tests/orchestration.rs` ist das Vorbild: Wer die Tests liest, kennt das Soll-Verhalten.
-- Testbarkeit ist der eine legitime Grund, eine Abstraktion früher einzuziehen als Regel 2 erlaubt — aber über die **vorhandenen Nähte** (`Llm`-Trait, `FakeLlm`, Event-Sink), nicht über neue Mock-Frameworks oder zusätzliche Indirektion im Produktivcode.
-- Golden Fixtures werden **nie regeneriert, um einen Test grün zu machen** — ein Byte-Diff dort bedeutet eine Verhaltensänderung, die verstanden werden muss.
+- **Every new capability is testable offline** — in agentkit via scripted `FakeLlm` sequences (`src/testing.rs`), in ctxman via the orchestration/golden tests. No test touches the network; that stays so.
+- A test checks **one behavior** and is readable as a specification. `ctxman_rs/tests/orchestration.rs` is the model: whoever reads the tests knows the intended behavior.
+- Testability is the one legitimate reason to introduce an abstraction earlier than rule 2 allows — but via the **existing seams** (`Llm` trait, `FakeLlm`, event sink), not via new mock frameworks or extra indirection in production code.
+- Golden fixtures are **never regenerated to make a test green** — a byte diff there means a behavior change that must be understood.
 
-## Review-Checkliste
+## Review checklist
 
-Vor jedem Merge kurz prüfen:
+Check briefly before every merge:
 
-1. Könnte das mit **weniger** Code/Abstraktion genauso gut funktionieren?
-2. Hat jede neue Abstraktion heute ≥ 2 reale Nutzer (oder den Testbarkeits-Grund aus Regel 8)?
-3. Beschreibt sich jede neue/geänderte Funktion in einem Satz ohne „und"?
-4. Sind Warum-Kommentare da, wo der Code eine Invariante nicht selbst zeigen kann?
-5. Python-/C#-Gegenstück geprüft, Abweichung dokumentiert?
-6. Verhaltenskontrakte (Events, Exit-Codes, Fixtures) unangetastet?
-7. Offline-Tests (`--no-default-features` bzw. ctxman-Tests) grün, neue Fähigkeit mit `FakeLlm` abgedeckt?
-8. Performance-Behauptungen gemessen statt vermutet?
+1. Could this work just as well with **less** code/abstraction?
+2. Does every new abstraction have ≥ 2 real users today (or the testability reason from rule 8)?
+3. Does every new/changed function describe itself in one sentence without "and"?
+4. Are why-comments present where the code cannot show an invariant itself?
+5. Python/C# counterpart checked, deviation documented?
+6. Behavior contracts (events, exit codes, fixtures) untouched?
+7. Offline tests (`--no-default-features` or the ctxman tests) green, new capability covered with `FakeLlm`?
+8. Performance claims measured instead of assumed?

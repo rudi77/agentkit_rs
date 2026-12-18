@@ -86,7 +86,7 @@ cargo test --manifest-path agentkit_app/Cargo.toml --no-default-features --featu
 # agentkit_viz — offline; the server tests bind 127.0.0.1 on an OS-chosen port
 cargo test --manifest-path agentkit_viz/Cargo.toml
 cargo test --manifest-path agentkit_viz/Cargo.toml --features "work graph"
-node --check agentkit_viz/src/assets/app.js   # das Frontend — kein Rust-Test sieht es
+node --check agentkit_viz/src/assets/app.js   # the frontend — no Rust test sees it
 cargo test --manifest-path agentkit_app/Cargo.toml --no-default-features --features "viz work graph"  # the wiring
 
 # lint (per crate; add `-- -D warnings` as CI does). CI lints twice wherever a

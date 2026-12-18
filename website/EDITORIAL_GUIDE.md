@@ -1,345 +1,345 @@
-# Redaktionsleitfaden für AgentKit-Wiki und Blog
+# Editorial guide for the AgentKit wiki and blog
 
-Dieser Leitfaden beschreibt, wie die öffentliche AgentKit-Dokumentation und der
-Blog geschrieben werden. Er hält die Arbeitsweise der gemeinsam überarbeiteten
-Website fest. Ziel ist, dass Leser einen technischen Zusammenhang verstehen,
-eine passende Funktion auswählen und ein Beispiel selbst nachvollziehen können.
+This guide describes how the public AgentKit documentation and the blog are
+written. It records the way of working of the jointly revised website. The
+goal is that readers understand a technical relationship, choose a suitable
+feature and can reproduce an example themselves.
 
-## 1. Geltungsbereich und verpflichtende Lektüre
+## 1. Scope and mandatory reading
 
-**Lies diesen Leitfaden vollständig, bevor du Wiki-Inhalte aktualisierst oder
-einen Blogbeitrag entwirfst, schreibst oder überarbeitest.** Er gilt auch für
-Übersichten, Vorschautexte, Seitentitel, Beschreibungen und Inhaltsverzeichnisse.
-Prüfe den fertigen Text anschließend anhand der Checkliste am Ende.
+**Read this guide in full before you update wiki content or draft, write or
+revise a blog post.** It also applies to overviews, preview texts, page titles,
+descriptions and tables of contents. Afterwards, check the finished text
+against the checklist at the end.
 
-Mit „Wiki“ ist hier die öffentliche Dokumentation unter `website/` gemeint:
-Startseite, Funktionsübersicht, Architektur, Designprinzipien und Einstieg.
-Für separat beauftragte Wiki-Inhalte gelten dieselben redaktionellen Regeln.
-Der Blog liegt unter `website/blog/`. Technische Referenzen und interne
-Planungsdokumente behalten ihren jeweiligen Zweck; sie werden nicht bei jeder
-Website-Änderung automatisch umgeschrieben.
+"Wiki" here means the public documentation under `website/`: home page,
+feature overview, architecture, design principles and getting started.
+Separately requested wiki content follows the same editorial rules.
+The blog lives under `website/blog/`. Technical references and internal
+planning documents keep their respective purpose; they are not rewritten
+automatically with every website change.
 
 Public pages and blog posts stay **English** unless the task asks for another
 language. Internal notes follow the language convention in the root `CLAUDE.md`.
 Names of APIs, flags, files and events stay unchanged.
-Verwende im veröffentlichten Text die Projektschreibweise `agentkit`.
+In published text, use the project spelling `agentkit`.
 
-Die Leseanweisung ist in der Root-`AGENTS.md` und der Root-`CLAUDE.md` verankert.
-Sie ist eine Arbeitsanweisung für Assistenten, die diese Dateien beachten;
-ein Markdown-Dokument allein kann das Verhalten beliebiger Werkzeuge nicht
-technisch erzwingen. Die redaktionellen Regeln werden nur hier gepflegt.
+The reading instruction is anchored in the root `AGENTS.md` and the root `CLAUDE.md`.
+It is a working instruction for assistants that follow these files;
+a Markdown document alone cannot technically enforce the behavior of arbitrary
+tools. The editorial rules are maintained only here.
 
-## 2. Zielgruppe und Erklärhaltung
+## 2. Audience and explanatory stance
 
-Schreibe für technisch interessierte Leser, die mit Dateien, Befehlen und
-grundlegenden Programmierkonzepten umgehen können, aber AgentKit noch nicht
-kennen. Setze Kenntnisse der internen Crates, des Actor-Modells, von MCP oder
-der Kontextverwaltung nicht voraus.
+Write for technically interested readers who can handle files, commands and
+basic programming concepts but do not know AgentKit yet. Do not assume
+knowledge of the internal crates, the actor model, MCP or context
+management.
 
-Eine Einführung beginnt bei einer nachvollziehbaren Aufgabe: eine Funktion
-verstehen, einen Testfehler untersuchen oder eine längere Arbeit wieder aufnehmen.
-Erst wenn klar ist, was dabei passiert, bekommt der Leser die internen Namen.
-Eine Rust-Implementierungsanalyse darf mehr voraussetzen, muss dieses Vorwissen
-aber am Anfang benennen.
+An introduction starts with a task the reader can follow: understanding a
+function, investigating a test failure or resuming a longer piece of work.
+Only once it is clear what happens does the reader get the internal names.
+A Rust implementation analysis may assume more, but must name this prior
+knowledge at the start.
 
-Die Leitfrage beim Schreiben lautet: **Was muss der Leser an dieser Stelle
-wissen, damit der nächste Schritt verständlich wird?** Beantworte diese Frage
-im Text, statt Leser von Begriff zu Begriff zu schicken.
+The guiding question while writing is: **What does the reader need to know at
+this point so that the next step makes sense?** Answer this question in the
+text instead of sending readers from term to term.
 
-## 3. Schreibstil
+## 3. Writing style
 
-### Ton und Wortwahl
+### Tone and word choice
 
-- Schreibe sachlich, zugänglich und wie ein Kollege, der einen Ablauf erklärt.
-- Verwende konkrete Verben: Der Agent liest eine Datei, das Tool liefert Text,
-  der Worker speichert einen Versuch. Benenne jeweils den handelnden Teil.
-- Nutze kurze bis mittellange Sätze. Ein längerer Satz ist sinnvoll, wenn er
-  einen Zusammenhang verständlich erklärt; Kürze ist kein Selbstzweck.
-- Entwickle pro Absatz einen Hauptgedanken. Verbinde Absätze über ihre Inhalte.
-- Nutze direkte Ansprache für Anleitungen. Ein zurückhaltendes „we“ passt zu
-  einem gemeinsam durchgeführten Beispiel. Erfinde keine persönlichen Erlebnisse,
-  Messungen oder Autorenerfahrungen.
-- Führe Fachbegriffe bei ihrer ersten Verwendung ein. Erkläre beispielsweise
-  ein Artefakt als Ergebnisdatei für spätere Arbeitsschritte und einen Quorumwert
-  als die benötigte Zahl von Stimmen.
-- Beschreibe Gründe, Folgen und relevante Grenzen einer Entscheidung.
-  Ordne Vermutungen ausdrücklich als Vermutungen ein.
+- Write factually, accessibly and like a colleague explaining a process.
+- Use concrete verbs: the agent reads a file, the tool returns text, the
+  worker stores an attempt. Name the acting part each time.
+- Use short to medium-length sentences. A longer sentence makes sense when it
+  explains a relationship clearly; brevity is not an end in itself.
+- Develop one main idea per paragraph. Connect paragraphs through their content.
+- Use direct address for instructions. A restrained "we" fits an example
+  worked through together. Do not invent personal experiences,
+  measurements or author experiences.
+- Introduce technical terms at their first use. For example, explain an
+  artifact as a result file for later work steps and a quorum value as the
+  required number of votes.
+- Describe the reasons, consequences and relevant limits of a decision.
+  Mark assumptions explicitly as assumptions.
 
-### Was vermieden werden soll
+### What to avoid
 
-- Werbesprache wie „revolutionary“, „seamless“, „powerful“ oder „blazing fast“,
-  wenn keine konkrete, belegte Aussage dahintersteht.
-- Selbstlob wie „boring on purpose“, „that's the whole story“ oder „honestly,
-  that's all there is to it“. Solche Sätze ersetzen keine Erklärung.
-- Wiederkehrende Gegensatzformeln wie „not X, but Y“, „X, not Y“ oder
-  „This isn't about X. It's about Y.“ Erkläre Unterschiede direkt am Verhalten.
-- Ketten aus Abstraktionen wie „watermark-driven, byte-stable, actor-based
-  orchestration“ ohne vorher eingeführte Begriffe und ein Beispiel.
-- Künstlich abgehackte Sätze, rhetorische Fragen mit sofortiger Kurzantwort und
-  immer gleiche Dreiergruppen oder Schlussformeln.
-- Unbelegte Absolutheiten: „always safe“, „no failure is possible“, „every crate
-  is offline by default“, „the only extension point“.
-- Vorsichtshinweise, die nur hypothetische Risiken aufzählen. Erläutere Grenzen
-  dort, wo sie die Nutzung oder Interpretation tatsächlich beeinflussen.
+- Marketing language such as "revolutionary", "seamless", "powerful" or "blazing fast"
+  when no concrete, supported statement stands behind it.
+- Self-praise such as "boring on purpose", "that's the whole story" or "honestly,
+  that's all there is to it". Such sentences do not replace an explanation.
+- Recurring contrast formulas such as "not X, but Y", "X, not Y" or
+  "This isn't about X. It's about Y." Explain differences directly through behavior.
+- Chains of abstractions such as "watermark-driven, byte-stable, actor-based
+  orchestration" without previously introduced terms and an example.
+- Artificially chopped sentences, rhetorical questions with an immediate short
+  answer, and always the same groups of three or closing formulas.
+- Unsupported absolutes: "always safe", "no failure is possible", "every crate
+  is offline by default", "the only extension point".
+- Caution notes that only list hypothetical risks. Explain limits
+  where they actually affect use or interpretation.
 
-Es geht um die Verständlichkeit des gesamten Textes. Das mechanische Ersetzen
-einzelner verdächtig klingender Wörter reicht dafür nicht aus.
+What matters is the clarity of the whole text. Mechanically replacing
+individual suspicious-sounding words is not enough.
 
-### Vorher und nachher
+### Before and after
 
-**Zu abstrakt:**
+**Too abstract:**
 
 > ctxman provides watermark-driven garbage collection with content-addressed
 > externalization and byte-stable rendering.
 
-**Erklärend:**
+**Explanatory:**
 
 > Reading many files adds more text to the next model request. ctxman can save
 > large tool results outside the prompt and leave a reference in their place.
 > The agent can retrieve the saved content when it needs it again.
 
-Danach können die Begriffe „externalization“ und die konkreten Schwellenwerte
-eingeführt werden, sofern sie für diesen Abschnitt gebraucht werden.
+After that, the term "externalization" and the concrete thresholds can be
+introduced, if this section needs them.
 
-**Zu pauschal:**
+**Too sweeping:**
 
 > The agent can die; the work state doesn't.
 
-**Nachvollziehbar:**
+**Traceable:**
 
 > The work runtime records completed items and active attempts in a journal.
 > After an interruption, it uses those records to determine what remains to
 > be done. Changes already made by an interrupted command may still be present.
 
-## 4. Aufbau einer Erklärung
+## 4. Structure of an explanation
 
-Als Ausgangspunkt eignet sich diese Reihenfolge:
+This order is a good starting point:
 
-1. **Aufgabe oder Problem:** Was möchte jemand erreichen?
-2. **Benötigter Begriff:** Welche Idee muss dafür verstanden werden?
-3. **Konkreter Ablauf:** Wer tut was, und welche Information geht wohin?
-4. **Beispiel und Grafik:** Eine kleine Eingabe, ein Befehl oder Code, dazu
-   möglichst ein Diagramm oder Screenshot (siehe Abschnitt 7).
-5. **Ergebnis:** Was entsteht, und was lässt sich daraus schließen?
-6. **Folgen und Grenzen:** Wann hilft das, welche Kosten oder Einschränkungen
-   sind relevant?
-7. **Weiterführung:** Ein gezielter Link zum nächsten Schritt oder zur Quelle.
+1. **Task or problem:** What does someone want to achieve?
+2. **Required concept:** Which idea must be understood for it?
+3. **Concrete flow:** Who does what, and which information goes where?
+4. **Example and graphic:** A small input, a command or code, plus
+   ideally a diagram or screenshot (see section 7).
+5. **Result:** What is produced, and what can be concluded from it?
+6. **Consequences and limits:** When does this help, which costs or restrictions
+   are relevant?
+7. **Further reading:** A targeted link to the next step or to the source.
 
-Diese Reihenfolge ist eine Hilfe, keine obligatorische Folge von sieben
-Zwischenüberschriften. Bei kleinen Änderungen genügen wenige Absätze. Schreibe
-Übergänge nur dort, wo sie erklären, weshalb das nächste Thema folgt.
+This order is an aid, not a mandatory sequence of seven
+subheadings. For small changes, a few paragraphs are enough. Write
+transitions only where they explain why the next topic follows.
 
-## 5. Aufbau der Wiki-Seiten
+## 5. Structure of the wiki pages
 
-Jede Seite beantwortet eine eigene Leserfrage. Vermeide, auf allen Seiten
-denselben vollständigen Funktionskatalog zu wiederholen.
+Each page answers its own reader question. Avoid repeating the same complete
+feature catalog on every page.
 
-| Seitentyp | Leserfrage | Aufbau |
+| Page type | Reader question | Structure |
 |---|---|---|
-| Startseite | Was ist AgentKit, und wo beginne ich? | Konkrete Tätigkeit erklären, einen kleinen Einstieg zeigen, passende Vertiefungen anbieten. |
-| Einstieg | Wie bekomme ich einen ersten Lauf zum Funktionieren? | Voraussetzungen, Installation, Demo, Modellkonfiguration, erste Datei, Ergebnis, typische Fehler, optionale Erweiterungen. |
-| Funktionsübersicht | Welche Fähigkeit brauche ich für meine Aufgabe? | Nach Aufgaben gliedern; pro Funktion Zweck, kleines Beispiel, Aktivierung und wichtige Grenzen erklären. |
-| Architektur | Wie läuft eine Anfrage durch das System? | Modell-/Tool-Ablauf zuerst, dann Ereignisse und Integration; Crate-Namen und Abhängigkeiten anschließend als Orientierung. |
-| Designprinzipien | Warum ist es so implementiert? | Entscheidung an einem Beispiel erklären, Gründe und Tradeoffs nennen, Beitrag zur Wartbarkeit beschreiben. |
+| Home page | What is AgentKit, and where do I start? | Explain a concrete activity, show a small entry point, offer suitable deeper pages. |
+| Getting started | How do I get a first run working? | Prerequisites, installation, demo, model configuration, first file, result, typical errors, optional extensions. |
+| Feature overview | Which capability do I need for my task? | Organize by tasks; per feature, explain purpose, small example, activation and important limits. |
+| Architecture | How does a request flow through the system? | Model/tool flow first, then events and integration; crate names and dependencies afterwards as orientation. |
+| Design principles | Why is it implemented this way? | Explain the decision with an example, name reasons and tradeoffs, describe the contribution to maintainability. |
 
-Längere Seiten erhalten ein Inhaltsverzeichnis mit funktionierenden Ankern.
-Überschriften sollen Inhalt oder Tätigkeit benennen, etwa „Registering tools“
-oder „Manage a growing conversation“. Bestehende Anker bleiben auch dann
-erreichbar, wenn Überschriften neu formuliert werden.
+Longer pages get a table of contents with working anchors.
+Headings should name content or activity, such as "Registering tools"
+or "Manage a growing conversation". Existing anchors stay
+reachable even when headings are reworded.
 
-Ein Einstieg führt zunächst einen einfachen Weg vollständig durch. Erweiterungen
-wie Graph, Swarm und Work folgen erst danach. Eine minimale Anleitung muss nicht
-jede Option zeigen; die vollständige Referenz wird passend verlinkt.
+A getting-started page first walks through one simple path completely. Extensions
+such as Graph, Swarm and Work follow only afterwards. A minimal guide does not
+need to show every option; the full reference is linked where appropriate.
 
-## 6. Aufbau eines Blogbeitrags
+## 6. Structure of a blog post
 
-Ein Blogbeitrag entwickelt einen technischen Zusammenhang ausführlicher als die
-Funktionsübersicht. Er hat eine klare Fragestellung und ein durchgehendes Beispiel.
+A blog post develops a technical relationship in more depth than the
+feature overview. It has a clear question and a continuous example.
 
-### Empfohlenes Gerüst
+### Recommended skeleton
 
-1. **Präziser Titel:** Beschreibt, was Leser verstehen werden. Keine künstlichen
-   Zeitversprechen wie „everything in five minutes“.
-2. **Metadaten:** Tatsächliches Veröffentlichungsdatum, bei inhaltlicher
-   Überarbeitung zusätzlich Änderungsdatum; relevante Version, wenn geprüft.
-3. **Einstieg:** Eine konkrete Situation und der Zusammenhang, den der Artikel
-   daran erklärt. Umfang und vorausgesetztes Wissen kurz benennen.
-4. **Orientierung:** Bei längeren Artikeln ein Inhaltsverzeichnis.
-5. **Grundmechanismus:** Den einfachsten Ablauf vollständig erklären.
-6. **Durchgeführtes Beispiel:** Eingabe, Verarbeitung und Ergebnis zusammenhalten.
-7. **Vertiefung:** Erst danach Implementierungsdetails, Varianten und verwandte
-   Komponenten einführen. Immer auf das erklärte Beispiel zurückbeziehen.
-8. **Einordnung:** Nutzen, Aufwand, Grenzen und offene Fragen konkret benennen.
-9. **Abschluss:** Die gewonnenen Erkenntnisse knapp zusammenführen und passende
-   nächste Schritte verlinken. Keine neuen Themen und keine pauschalen Versprechen.
+1. **Precise title:** Describes what readers will understand. No artificial
+   time promises such as "everything in five minutes".
+2. **Metadata:** Actual publication date, plus a revision date for substantive
+   revisions; relevant version, if checked.
+3. **Introduction:** A concrete situation and the relationship the article
+   explains with it. Briefly name scope and assumed knowledge.
+4. **Orientation:** A table of contents for longer articles.
+5. **Basic mechanism:** Explain the simplest flow completely.
+6. **Worked example:** Keep input, processing and result together.
+7. **Deeper dive:** Only then introduce implementation details, variants and related
+   components. Always relate back to the explained example.
+8. **Assessment:** Name benefit, effort, limits and open questions concretely.
+9. **Conclusion:** Briefly bring together the insights gained and link suitable
+   next steps. No new topics and no sweeping promises.
 
-Der vorhandene Artikel
+The existing article
 [`Following a task through the agent loop`](blog/anatomy-of-an-agent-loop.html)
-zeigt dieses Vorgehen: Tool-Anfrage, Rückgabe des Ergebnisses, ausführbarer
-Rust-Code, Übertragung auf Dateiänderungen und anschließend Kontext sowie
-Zusammenarbeit. Er ist ein redaktionelles Beispiel, keine unveränderliche
-Vorlage für jeden künftigen Artikel.
+shows this approach: tool request, return of the result, runnable
+Rust code, transfer to file changes, and then context and
+collaboration. It is an editorial example, not an unchangeable
+template for every future article.
 
-Ein Beitrag über Kontextverwaltung braucht nicht erneut alle Crates vorzustellen.
-Verlinke bereits erklärte Grundlagen. Versprich Folgeartikel nur, wenn sie
-tatsächlich geplant und Teil des Auftrags sind. Lesezeiten nur verwenden, wenn
-sie aus dem aktuellen Text plausibel ermittelt wurden; sonst weglassen.
+A post about context management does not need to introduce all crates again.
+Link foundations that are already explained. Promise follow-up articles only if they
+are actually planned and part of the task. Use reading times only if
+they were plausibly derived from the current text; otherwise leave them out.
 
-## 7. Code, Befehle, Tabellen und Diagramme
+## 7. Code, commands, tables and diagrams
 
-### Beispiele müssen nachvollziehbar sein
+### Examples must be reproducible
 
-- Voraussetzungen nennen: installierte Programme, Modellzugang, Features,
-  Arbeitsverzeichnis und benötigte Eingabedateien.
-- Bash und PowerShell getrennt kennzeichnen, sobald die Syntax unterschiedlich
-  ist. Ein Windows-Pfad gehört nicht unkommentiert in ein allgemeines Beispiel.
-- Platzhalter ausdrücklich benennen und erklären, womit sie ersetzt werden.
-- Vollständige Beispiele mit Manifest, Imports und Startbefehl bereitstellen
-  oder diese direkt verlinken. Auszüge und Pseudocode als solche kennzeichnen.
-- Nach dem Beispiel erwartetes Ergebnis und Bedeutung erklären. Ausgabe nur
-  als tatsächlich beobachtet bezeichnen, wenn das Beispiel ausgeführt wurde.
-- JSON muss ohne erklärende Kommentare kopierbar sein; kommentierte Formate
-  ausdrücklich als JSONC oder schematische Darstellung kennzeichnen.
-- Demo und Fake-Modell vom echten Modell unterscheiden. Ein geskripteter
-  Tool-Aufruf belegt das Verhalten der Runtime für diese Sequenz, keine
-  Fähigkeit eines realen Modells, das richtige Tool auszuwählen.
-- Prüfungen passend zum Beispiel durchführen. Keine echten Modellaufrufe oder
-  kostenpflichtigen Aktionen allein für eine unnötige Dokumentationsprüfung.
+- Name prerequisites: installed programs, model access, features,
+  working directory and required input files.
+- Label Bash and PowerShell separately as soon as the syntax differs.
+  A Windows path does not belong uncommented in a general example.
+- Name placeholders explicitly and explain what to replace them with.
+- Provide complete examples with manifest, imports and start command,
+  or link them directly. Mark excerpts and pseudocode as such.
+- After the example, explain the expected result and its meaning. Describe output
+  as actually observed only if the example was run.
+- JSON must be copyable without explanatory comments; mark commented formats
+  explicitly as JSONC or as a schematic representation.
+- Distinguish the demo and fake model from the real model. A scripted
+  tool call proves the runtime's behavior for this sequence, not the
+  ability of a real model to choose the right tool.
+- Run checks that fit the example. No real model calls or
+  paid actions just for an unnecessary documentation check.
 
-### Grafiken als festen Bestandteil der Erklärung nutzen
+### Use graphics as an integral part of the explanation
 
-Grafiken sind ein wichtiges Element der Website und sollen aktiv eingesetzt
-werden. Viele Leser verstehen einen Ablauf oder Aufbau schneller über ein Bild
-als über mehrere Absätze. Prüfe deshalb bei jedem erklärten Konzept, ob ein
-Diagramm oder Screenshot es besser zeigt. Seiten und Beiträge über Architektur,
-Abläufe oder Zusammenarbeit von Komponenten enthalten in der Regel mindestens
-eine Grafik.
+Graphics are an important element of the website and should be used actively.
+Many readers understand a flow or structure faster through an image
+than through several paragraphs. So for every concept you explain, check
+whether a diagram or screenshot shows it better. Pages and posts about architecture,
+flows or collaboration of components usually contain at least
+one graphic.
 
-Wähle die Grafikart nach der Frage, die sie beantworten soll:
+Choose the kind of graphic by the question it should answer:
 
-| Leserfrage | Passende Grafik |
+| Reader question | Suitable graphic |
 |---|---|
-| Womit spricht das System, wer ruft es auf? | Systemdiagramm (Kontext) |
-| Welche Teile gibt es, wer nutzt wen? | Komponentendiagramm |
-| In welcher Reihenfolge laufen Nachrichten? | Sequenzdiagramm |
-| Wie sieht das Ergebnis tatsächlich aus? | Screenshot eines echten Laufs |
+| What does the system talk to, who calls it? | System diagram (context) |
+| Which parts exist, who uses whom? | Component diagram |
+| In which order do messages flow? | Sequence diagram |
+| What does the result actually look like? | Screenshot of a real run |
 
-Grafik und Text ergänzen sich: Der Fließtext erklärt Gründe und Folgen, die
-Grafik zeigt Struktur und Reihenfolge. Eine Grafik ersetzt den erklärenden
-Absatz nicht, und ein Absatz soll nicht nur beschreiben, was die Grafik bereits
-zeigt.
+Graphic and text complement each other: the running text explains reasons and consequences,
+the graphic shows structure and order. A graphic does not replace the explanatory
+paragraph, and a paragraph should not merely describe what the graphic already
+shows.
 
-Regeln für jede Grafik:
+Rules for every graphic:
 
-- Pfeile beschriften: „requests“, „returns“ oder „depends on“. Ein Diagramm
-  mit falscher Pfeilrichtung ist irreführender als ein klarer Absatz.
-- Eine nummerierte Bildunterschrift erläutert, was dargestellt und was
-  vereinfacht oder weggelassen wurde.
-- Jede Aussage der Grafik wird wie Text am Code geprüft (Abschnitt 8).
-- Wenige Elemente pro Grafik; lieber zwei einfache Diagramme als ein
-  überladenes.
-- Screenshots zeigen echte Läufe und werden nicht nachbearbeitet, außer zum
-  Zuschneiden.
+- Label arrows: "requests", "returns" or "depends on". A diagram
+  with the wrong arrow direction is more misleading than a clear paragraph.
+- A numbered caption explains what is shown and what was
+  simplified or left out.
+- Every statement of the graphic is checked against the code like text (section 8).
+- Few elements per graphic; better two simple diagrams than one
+  overloaded one.
+- Screenshots show real runs and are not edited, except for
+  cropping.
 
-Technisch werden Diagramme als Inline-SVG in die Seite geschrieben. Die Klassen
+Technically, diagrams are written into the page as inline SVG. The classes
 in `assets/style.css` (`svg.figure-svg`, `box`, `box-accent`, `box-teal`,
-`arrow`, `arrow-dash`, `lifeline`, `frame` u. a.) sorgen dafür, dass sie dem
-Hell- und Dunkelmodus folgen. Vorlagen stehen in `architecture.html` und in den
-Blogbeiträgen. Screenshots gehören nach `assets/`. Einfache `<pre>`-Diagramme
-sind für kleine Skizzen weiterhin möglich. Führe für Grafiken keine neue
-Build-Abhängigkeit ein.
+`arrow`, `arrow-dash`, `lifeline`, `frame` and others) make them follow
+light and dark mode. Templates are in `architecture.html` and in the
+blog posts. Screenshots belong in `assets/`. Simple `<pre>` diagrams
+remain possible for small sketches. Do not introduce a new
+build dependency for graphics.
 
-Tabellen eignen sich für echte Vergleiche: Situation, passende Funktion,
-zusätzlicher Nutzen. Listen eignen sich für Schritte oder kurze Referenzen.
-Der erklärende Zusammenhang bleibt Fließtext.
+Tables suit real comparisons: situation, suitable feature,
+additional benefit. Lists suit steps or short references.
+The explanatory relationship stays running text.
 
-## 8. Sachliche Genauigkeit und Quellen
+## 8. Factual accuracy and sources
 
-Prüfe Aussagen gegen die aktuelle Implementierung und ihre Konfiguration.
-Ältere Wiki-Seiten, Kommentare und Planungsdokumente können veraltet sein.
-Nutze CodeGraph zur Code-Orientierung, wenn das Repository indexiert ist.
-Unterscheide implementiertes Verhalten, geplante Funktionen und Vermutungen.
+Check statements against the current implementation and its configuration.
+Older wiki pages, comments and planning documents can be outdated.
+Use CodeGraph for code orientation if the repository is indexed.
+Distinguish implemented behavior, planned features and assumptions.
 
-Besonders prüfbedürftig sind:
+Statements that especially need checking:
 
-- Standardwerte gegenüber harten Obergrenzen und vom Nutzer gesetzten Werten;
-- Offline-Testbarkeit gegenüber Standardbuilds und Release-Features;
-- direkte, optionale und indirekte Abhängigkeiten;
-- Dateitool-Grenzen gegenüber Shell- und MCP-Prozessen;
-- Wiederaufnahme gespeicherten Zustands gegenüber Rücknahme externer Effekte;
-- Abstimmung, Selbstprüfung und unabhängige Verifikation;
-- verlustfrei gespeicherte Originale gegenüber möglicherweise verlustbehafteter
-  Zusammenfassung.
+- default values versus hard upper limits and values set by the user;
+- offline testability versus default builds and release features;
+- direct, optional and indirect dependencies;
+- file tool limits versus shell and MCP processes;
+- resuming stored state versus undoing external effects;
+- voting, self-checking and independent verification;
+- losslessly stored originals versus possibly lossy
+  summaries.
 
-Performance-Aussagen nennen Messaufbau, Vergleich, Version beziehungsweise
-Stand und die Grenzen der Aussage. Framework-Overhead mit einem Fake-Modell
-belegt weder die Latenz noch die Erfolgsquote einer realen Coding-Aufgabe.
-Übernimm keine alten Zahlen ungeprüft in einen neuen Beitrag.
+Performance statements name the measurement setup, comparison, version or
+state, and the limits of the statement. Framework overhead with a fake model
+proves neither the latency nor the success rate of a real coding task.
+Do not carry old numbers into a new post without checking them.
 
-Verlinke die passende Quelldatei, Referenz oder Messung unmittelbar am
-zugehörigen Abschnitt. Verwende für lokale Website-Seiten relative Links.
-Aktuelle Anleitungen können auf `main` zeigen; eine historische Analyse sollte
-bei Bedarf einen konkreten Commit oder Tag referenzieren.
+Link the matching source file, reference or measurement directly at the
+related section. Use relative links for local website pages.
+Current guides can point to `main`; a historical analysis should
+reference a specific commit or tag where needed.
 
-## 9. Redaktionelle Referenzen
+## 9. Editorial references
 
-Die vom Nutzer genannten Artikel dienen als Orientierung für die didaktische
-Vorgehensweise:
+The articles named by the user serve as orientation for the didactic
+approach:
 
 - [The Big LLM Architecture Comparison](https://magazine.sebastianraschka.com/p/the-big-llm-architecture-comparison)
 - [The State of LLM Reasoning Model Inference](https://magazine.sebastianraschka.com/p/state-of-llm-reasoning-and-inference-scaling)
 
-Relevant sind der schrittweise Aufbau, früh erklärte Grundlagen, konkrete
-Beispiele, vergleichbare Gegenüberstellungen und die Einordnung von Ergebnissen.
-Formulierungen und Beispiele für AgentKit werden eigenständig geschrieben.
-Die Artikel sind keine Belege für AgentKit-Funktionen. Ihre erneute Lektüre ist
-bei Routineänderungen nicht erforderlich; dieser Leitfaden enthält die dauerhaft
-anzuwendenden Regeln.
+What matters is the step-by-step structure, foundations explained early, concrete
+examples, comparable side-by-side comparisons and the assessment of results.
+Wording and examples for AgentKit are written independently.
+The articles are not evidence for AgentKit features. Rereading them is
+not required for routine changes; this guide contains the rules that apply
+permanently.
 
-## 10. Arbeitsablauf und Abnahme
+## 10. Workflow and acceptance
 
-### Vor dem Schreiben
+### Before writing
 
-1. Diesen Leitfaden und `website/README.md` lesen.
-2. Betroffene Seiten samt Links und Vorschautexten lesen.
-3. Leserfrage, benötigtes Vorwissen und ein tragendes Beispiel festlegen.
-4. Technische Aussagen, Optionen und Zahlen am aktuellen Stand prüfen.
+1. Read this guide and `website/README.md`.
+2. Read the affected pages including links and preview texts.
+3. Set the reader question, required prior knowledge and one carrying example.
+4. Check technical statements, options and numbers against the current state.
 
-### Beim Überarbeiten
+### When revising
 
-Den Inhalt bei Bedarf neu ordnen, statt nur Sätze zu glätten. Fachliche Details
-erhalten oder gezielt in eine verlinkte Referenz verschieben. Umfang nach der
-Leserfrage bemessen; weder notwendige Zwischenschritte kürzen noch jeden Absatz
-zu einem vollständigen Grundlagenkurs ausbauen.
+Reorder the content where needed instead of only smoothing sentences. Keep technical details
+or move them deliberately into a linked reference. Size the scope by the
+reader question; neither cut necessary intermediate steps nor expand every paragraph
+into a complete foundations course.
 
-Bei Blogänderungen `<title>`, Meta-Beschreibung, sichtbaren Titel und Vorschautexte
-in `blog/index.html` und `index.html` abgleichen. Veröffentlichungsdatum erhalten;
-bei substanzieller Überarbeitung das tatsächliche Änderungsdatum ergänzen.
-Vorhandene URLs und Abschnittsanker erhalten. Bei einer unumgänglichen
-Umbenennung Weiterleitungen beziehungsweise kompatible Anker vorsehen.
+For blog changes, align `<title>`, meta description, visible title and preview texts
+in `blog/index.html` and `index.html`. Keep the publication date;
+for a substantial revision, add the actual revision date.
+Keep existing URLs and section anchors. For an unavoidable
+rename, provide redirects or compatible anchors.
 
-### Checkliste vor der Abgabe
+### Checklist before handing in
 
-- [ ] Der Text beantwortet eine konkrete Leserfrage.
-- [ ] Fachbegriffe werden eingeführt, bevor sie zum Verständnis nötig sind.
-- [ ] Absätze erklären Abläufe und Gründe; Merkmalslisten ersetzen sie nicht.
-- [ ] Der Ton ist natürlich und präzise, ohne Werbeformeln und Gegensatz-Slogans.
-- [ ] Konzepte, Abläufe und Strukturen werden, wo es hilft, mit Grafiken erklärt;
-  jede Grafik hat beschriftete Pfeile und eine Bildunterschrift.
-- [ ] Beispiele nennen Voraussetzungen, Eingaben, Startbefehl und Ergebnis.
-- [ ] Fakten, Versionsangaben und Zahlen wurden geprüft; Unsicherheit ist benannt.
-- [ ] Quellenlinks führen zur passenden Referenz oder Implementierung.
-- [ ] Titel, Beschreibung, Inhaltsverzeichnis und Vorschautexte passen zusammen.
-- [ ] Lokale Links und Fragmente funktionieren; bestehende Anker bleiben erhalten.
-- [ ] HTML-Struktur ist gültig; jede Seite hat genau eine Hauptüberschrift.
-- [ ] Betroffene Seiten wurden in breiter und schmaler Ansicht angesehen;
-  lange Befehle und Tabellen erzeugen keinen seitlichen Seitenüberlauf.
-- [ ] Kopierbare Beispiele wurden angemessen geprüft; nicht ausgeführte Beispiele
-  werden nicht als getestet ausgegeben.
-- [ ] Der Abschlussbericht nennt Änderungen, Prüfungen und verbleibende Grenzen.
+- [ ] The text answers a concrete reader question.
+- [ ] Technical terms are introduced before they are needed for understanding.
+- [ ] Paragraphs explain flows and reasons; feature lists do not replace them.
+- [ ] The tone is natural and precise, without marketing formulas and contrast slogans.
+- [ ] Concepts, flows and structures are explained with graphics where it helps;
+  every graphic has labeled arrows and a caption.
+- [ ] Examples name prerequisites, inputs, start command and result.
+- [ ] Facts, version information and numbers were checked; uncertainty is named.
+- [ ] Source links lead to the matching reference or implementation.
+- [ ] Title, description, table of contents and preview texts fit together.
+- [ ] Local links and fragments work; existing anchors are kept.
+- [ ] HTML structure is valid; every page has exactly one main heading.
+- [ ] Affected pages were viewed in wide and narrow view;
+  long commands and tables cause no horizontal page overflow.
+- [ ] Copyable examples were checked appropriately; examples that were not run
+  are not presented as tested.
+- [ ] The final report names changes, checks and remaining limits.
 
-Für reine Rechtschreibkorrekturen reichen gezielte Prüfungen. Neue ausführbare
-Beispiele und größere Umbauten benötigen entsprechend gründlichere Kontrolle.
-Die technische Anleitung für Vorschau und Veröffentlichung steht in
-[`README.md`](README.md). Eine Textüberarbeitung ist keine automatische
-Aufforderung zum Veröffentlichen; beachte den jeweiligen Auftrag.
+For pure spelling fixes, targeted checks are enough. New runnable
+examples and larger reworks need correspondingly more thorough checking.
+The technical guide for preview and publishing is in
+[`README.md`](README.md). A text revision is not an automatic
+request to publish; follow the respective task.
