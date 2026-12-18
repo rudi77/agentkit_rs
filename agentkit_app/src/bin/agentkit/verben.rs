@@ -451,9 +451,9 @@ pub(super) fn run_work_cmd(rest: &[String]) -> std::io::Result<()> {
     let perms = Arc::new(Mutex::new(Permissions::aus_umgebung(false)));
     let approve: ApproveFn = Arc::new(move |cmd: &str| confirm_shell(cmd, pal, false, &perms));
 
-    // Ein benannter, aber nicht eingerichteter Anbieter bricht ab wie die
-    // Haupt-CLI headless — sonst bekäme die automatische Auswahl (z. B. Azure)
-    // still die Arbeit. Läuft vor `WorkStore::open`, also ohne `work.lock`.
+    // A named provider that is not set up aborts like the headless main CLI;
+    // otherwise the automatic selection (e.g. Azure) would silently get the
+    // work. Runs before `WorkStore::open`, so no `work.lock` is left behind.
     let llm_builder = |provider: &str, demo: bool| {
         if let Some(reason) = (!demo).then(|| provider_luecke(provider)).flatten() {
             eprintln!(

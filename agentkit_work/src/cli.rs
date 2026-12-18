@@ -1402,9 +1402,9 @@ fn cmd_list(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitCo
 
 // -------------------------------------------------------------- run/resume
 
-/// Die Anbieter, die `--provider` bzw. `AGENTKIT_PROVIDER` kennt — in der
-/// Reihenfolge der Haupt-CLI (`agentkit_app`, `args.rs`): `auto`, die benannten
-/// Anbieter aus [`agentkit::demo::NAMED_PROVIDERS`], `demo`.
+/// The providers `--provider` and `AGENTKIT_PROVIDER` accept, in the order of
+/// the main CLI (`agentkit_app`, `args.rs`): `auto`, the named providers from
+/// [`agentkit::demo::NAMED_PROVIDERS`], `demo`.
 fn known_providers() -> Vec<&'static str> {
     let mut all = vec!["auto"];
     all.extend(agentkit::demo::NAMED_PROVIDERS);
@@ -1412,12 +1412,12 @@ fn known_providers() -> Vec<&'static str> {
     all
 }
 
-/// Anbieter für `work run/resume`: `--provider`, sonst `AGENTKIT_PROVIDER`
-/// (die Haupt-CLI hat `.env` und `~/.agentkit/config.json` vor dem
-/// `work`-Dispatch schon in die Umgebung geladen), sonst `auto`. Wie in der
-/// Haupt-CLI getrimmt, klein geschrieben und gegen [`known_providers`] geprüft —
-/// sonst liefe Projektinhalt still an einen nicht gewählten Anbieter.
-/// Ein leerer Wert ist wie in der Haupt-CLI ein unbekannter Anbieter.
+/// Provider for `work run/resume`: `--provider`, else `AGENTKIT_PROVIDER` (the
+/// main CLI has loaded `.env` and `~/.agentkit/config.json` into the
+/// environment before the `work` dispatch), else `auto`. Trimmed, lowercased
+/// and checked against [`known_providers`] like in the main CLI; otherwise
+/// project content could silently go to a provider nobody chose. A blank value
+/// is an unknown provider, as in the main CLI.
 fn resolve_provider(flag: Option<String>, env: Option<String>) -> Result<String, String> {
     let provider = flag
         .or(env)
