@@ -131,6 +131,42 @@ pub const BUILTIN_SLASH: &[SlashSpec] = &[
         needs_arg: false,
     },
     SlashSpec {
+        name: "undo",
+        args: "[all|list]",
+        desc: "Undo the last file change (all: every one, list: show them)",
+        needs_arg: false,
+    },
+    SlashSpec {
+        name: "rewind",
+        args: "[<n>]",
+        desc: "List the turns; /rewind <n> goes back to before turn n",
+        needs_arg: false,
+    },
+    SlashSpec {
+        name: "fork",
+        args: "[<n> [file]]",
+        desc: "Like /rewind, but saves the current branch to a file first",
+        needs_arg: false,
+    },
+    SlashSpec {
+        name: "sessions",
+        args: "",
+        desc: "List the saved sessions of this project",
+        needs_arg: false,
+    },
+    SlashSpec {
+        name: "permissions",
+        args: "",
+        desc: "Show the approval mode and the persistent allow list",
+        needs_arg: false,
+    },
+    SlashSpec {
+        name: "init",
+        args: "",
+        desc: "Create a skeleton AGENTS.md (project instructions)",
+        needs_arg: false,
+    },
+    SlashSpec {
         name: "reset",
         args: "",
         desc: "Unterhaltung beim Agenten zurücksetzen",

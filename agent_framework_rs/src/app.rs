@@ -370,6 +370,66 @@ pub struct CodingAgentConfig<'a> {
 /// hat — still wirkt hier nichts mehr.
 pub const PROJECT_INSTRUCTIONS: &str = "AGENTS.md";
 
+/// Skeleton for a new project-instructions file (`/init`). Questions only, no
+/// generated content: what makes a project is for the human to say, an invented
+/// description would be worse than an empty one.
+const PROJECT_INSTRUCTIONS_TEMPLATE: &str = "# Project instructions for coding agents\n\n\
+     This file is appended to the system prompt on every start in this directory.\n\
+     Keep it short; it costs context in every turn.\n\n\
+     ## What is this?\n\n\
+     (One or two sentences: purpose of the project, language, layout.)\n\n\
+     ## Build and test\n\n\
+     (The commands that really work, e.g. `cargo test`, `npm test`.)\n\n\
+     ## Conventions\n\n\
+     (What the agent must respect: style, language of comments, forbidden paths.)\n\n\
+     ## Guardrails\n\n\
+     A front matter at the VERY TOP of this file sets hard rules for `run_shell`.\n\
+     `deny` rejects a command without asking, even with `-y`; `allow` skips the\n\
+     question. Entries are separated by commas, a pattern may have several words.\n\
+     To activate it, move these four lines to the top of the file:\n\n\
+     ```\n\
+     ---\n\
+     deny: git push, npm publish\n\
+     allow: cargo, ls, git status\n\
+     ---\n\
+     ```\n";
+
+/// Result of [`init_project_instructions`].
+#[derive(Debug, PartialEq, Eq)]
+pub enum InitOutcome {
+    /// The file was written.
+    Created(std::path::PathBuf),
+    /// The file was already there and is untouched.
+    Exists(std::path::PathBuf),
+}
+
+/// `/init`: writes the [`PROJECT_INSTRUCTIONS`] skeleton into `workspace`.
+///
+/// An existing file is never overwritten: `create_new` makes the existence
+/// check and the write one atomic step, so a file that appears in between is
+/// not clobbered either.
+pub fn init_project_instructions(workspace: &str) -> Result<InitOutcome, String> {
+    use std::io::Write;
+    let path = std::path::Path::new(workspace).join(PROJECT_INSTRUCTIONS);
+    match std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&path)
+    {
+        Ok(mut file) => match file.write_all(PROJECT_INSTRUCTIONS_TEMPLATE.as_bytes()) {
+            Ok(()) => Ok(InitOutcome::Created(path)),
+            Err(e) => {
+                // No half-written file: a later /init would call it "exists".
+                drop(file);
+                let _ = std::fs::remove_file(&path);
+                Err(e.to_string())
+            }
+        },
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(InitOutcome::Exists(path)),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// Die geladenen Projekt-Instruktionen: Prosa für den Prompt, Leitplanken für
 /// die Policy.
 ///
@@ -1556,5 +1616,32 @@ mod tests {
         assert!(pruefe("https://fremd.example/v1", false).is_none());
         // Variablen ohne Endpunkt-Bezug sind nie betroffen.
         assert!(fremder_endpunkt("OPENAI_MODEL", |_| true, |_| Some("https://x".into())).is_none());
+    }
+
+    #[test]
+    fn init_creates_the_skeleton_once_and_never_overwrites() {
+        let dir = std::env::temp_dir().join(format!("agentkit_init_{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let ws = dir.to_str().unwrap();
+        let file = dir.join(PROJECT_INSTRUCTIONS);
+
+        assert_eq!(
+            init_project_instructions(ws).unwrap(),
+            InitOutcome::Created(file.clone())
+        );
+        let text = std::fs::read_to_string(&file).unwrap();
+        assert!(text.starts_with("# Project instructions"), "{text}");
+
+        std::fs::write(&file, "mine").unwrap();
+        assert_eq!(
+            init_project_instructions(ws).unwrap(),
+            InitOutcome::Exists(file.clone())
+        );
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "mine");
+
+        // A workspace that does not exist is an error, not a panic.
+        assert!(init_project_instructions(dir.join("gone").to_str().unwrap()).is_err());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

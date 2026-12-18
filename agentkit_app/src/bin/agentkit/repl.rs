@@ -99,50 +99,23 @@ fn handle_undo(rest: &[&str], ctx: &ReplCtx) {
     }
 }
 
-/// `/init` — legt ein Grundgerüst für die Projekt-Instruktionen an.
-///
-/// Nur ein Gerüst mit Fragen, kein generierter Inhalt: was ein Projekt
-/// ausmacht, weiß der Mensch — eine erfundene Beschreibung wäre schlimmer als
-/// eine leere. Eine vorhandene Datei wird NICHT überschrieben.
+/// `/init` — creates a skeleton for the project instructions; an existing file
+/// is never overwritten (see [`agentkit::init_project_instructions`]).
 fn handle_init(workspace: &str, pal: Pal) {
-    let pfad = std::path::Path::new(workspace).join(agentkit::PROJECT_INSTRUCTIONS);
-    if pfad.exists() {
-        println!(
-            "{}{} gibt es schon — nichts geändert.{}",
-            pal.yellow,
-            pfad.display(),
-            pal.reset
-        );
-        return;
-    }
-    let vorlage = "# Projekt-Instruktionen für Coding-Agenten\n\n\
-         Diese Datei wird bei jedem Start in diesem Verzeichnis an den System-Prompt\n\
-         angehängt. Halte sie kurz — sie kostet in jedem Zug Kontext.\n\n\
-         ## Was ist das hier?\n\n\
-         (Ein bis zwei Sätze: Zweck des Projekts, Sprache, Aufbau.)\n\n\
-         ## Bauen und Testen\n\n\
-         (Die Befehle, die wirklich laufen — z. B. `cargo test`, `npm test`.)\n\n\
-         ## Konventionen\n\n\
-         (Was der Agent beachten muss: Stil, Sprache der Kommentare, verbotene Pfade.)\n\n\
-         ## Leitplanken\n\n\
-         Ein Frontmatter GANZ OBEN in dieser Datei setzt harte Regeln für `run_shell`.\n\
-         `deny` lehnt einen Befehl ab, ohne zu fragen — auch mit `-y`; `allow` spart die\n\
-         Rückfrage. Getrennt wird am Komma, ein Muster darf mehrere Wörter haben.\n\
-         Zum Aktivieren die vier Zeilen an den Anfang der Datei verschieben:\n\n\
-         ```\n\
-         ---\n\
-         deny: git push, npm publish\n\
-         allow: cargo, ls, git status\n\
-         ---\n\
-         ```\n";
-    match std::fs::write(&pfad, vorlage) {
-        Ok(()) => println!(
-            "{}✓ {} angelegt — ausfüllen und neu starten.{}",
+    match agentkit::init_project_instructions(workspace) {
+        Ok(agentkit::InitOutcome::Created(path)) => println!(
+            "{}✓ {} created — fill it in and restart.{}",
             pal.green,
-            pfad.display(),
+            path.display(),
             pal.reset
         ),
-        Err(e) => println!("{}Anlegen fehlgeschlagen: {e}{}", pal.red, pal.reset),
+        Ok(agentkit::InitOutcome::Exists(path)) => println!(
+            "{}{} already exists — nothing changed.{}",
+            pal.yellow,
+            path.display(),
+            pal.reset
+        ),
+        Err(e) => println!("{}Creating the file failed: {e}{}", pal.red, pal.reset),
     }
 }
 
@@ -996,7 +969,7 @@ fn handle_rewind(head: &str, rest: &[&str], agent: &mut Agent, ctx: &ReplCtx) {
     if fork {
         let path = match rest.get(1) {
             Some(p) => p.to_string(),
-            None => freier_ast_pfad(turn),
+            None => agentkit::free_fork_path(turn),
         };
         if let Err(e) = agent.memory.save(&path) {
             println!(
@@ -1036,23 +1009,6 @@ fn handle_rewind(head: &str, rest: &[&str], agent: &mut Agent, ctx: &ReplCtx) {
             pal.yellow, pal.reset
         ),
     }
-}
-
-/// Ein noch freier Dateiname für den gesicherten Ast von `/fork`. Ohne die
-/// Kollisionsprüfung überschriebe ein zweiter Fork am selben Zug den ersten —
-/// bei einem Befehl, dessen ganzer Zweck das Bewahren des alten Astes ist.
-fn freier_ast_pfad(turn: usize) -> String {
-    let kandidat = format!("agentkit-ast-zug{turn}.json");
-    if !std::path::Path::new(&kandidat).exists() {
-        return kandidat;
-    }
-    for n in 2..100 {
-        let kandidat = format!("agentkit-ast-zug{turn}-{n}.json");
-        if !std::path::Path::new(&kandidat).exists() {
-            return kandidat;
-        }
-    }
-    kandidat
 }
 
 /// `/mcp` — MCP-Server auflisten bzw. für den Agenten ein-/ausschalten, sowie
