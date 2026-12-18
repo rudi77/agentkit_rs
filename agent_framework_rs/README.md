@@ -648,8 +648,11 @@ sonst:
 - **Responses API als zweites Leitungsformat des OpenAI-Pfads** (`src/llm/responses.rs`,
   `OPENAI_WIRE_API=responses` bzw. `--wire-api responses`, kein Python-Pendant). Manche
   Reasoning-Modelle nehmen Function-Tools mit Denktiefe nur über `/v1/responses` an;
-  Chat Completions antwortet dann mit HTTP 400. Ausdrücklich zu wählen (Default `chat`,
-  kein stilles Umschalten); der 400 nennt den Ausweg. Wie beim Anthropic-Adapter bleibt
+  Chat Completions antwortet dann mit HTTP 400. Default `chat`; ohne ausdrückliche Wahl
+  (`OPENAI_WIRE_API` leer) schaltet der erste solche 400 das LLM-Objekt für den Rest des
+  Laufs auf die Responses API um (`[INFO]`-Zeile auf stderr, Wiederholung mit derselben
+  Denktiefe). Mit `chat` ausdrücklich gewählt und auf dem Azure-Pfad kein Wechsel; der 400
+  nennt dann den Ausweg. Wie beim Anthropic-Adapter bleibt
   der Verlauf im Chat-Format, übersetzt wird nur an der Leitung: führende
   System-Nachrichten → `instructions`, spätere → `developer`-Nachricht an ihrer Stelle,
   Tool-Aufrufe/-Ergebnisse → `function_call`/`function_call_output`, Tools flach mit
