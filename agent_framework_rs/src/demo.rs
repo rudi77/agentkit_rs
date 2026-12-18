@@ -110,8 +110,11 @@ fn select(
     (Arc::new(DemoLlm), "demo (kein Netz)".to_string())
 }
 
+/// Die ausdrücklich benennbaren Anbieter, die [`build_llm_provider`] baut.
+pub const NAMED_PROVIDERS: [&str; 4] = ["azure", "openai", "openai/responses", "anthropic"];
+
 /// Baut das LLM eines AUSDRÜCKLICH benannten Anbieters (`azure`, `openai`,
-/// `anthropic`) aus der Umgebung — ohne Rückfall auf einen anderen. `Err`
+/// `openai/responses`, `anthropic`) aus der Umgebung — ohne Rückfall auf einen anderen. `Err`
 /// nennt, was dem Anbieter fehlt.
 #[cfg_attr(not(feature = "openai"), allow(unused_variables))]
 pub fn build_llm_provider(
@@ -122,40 +125,31 @@ pub fn build_llm_provider(
     #[cfg(feature = "openai")]
     {
         let fmt = schema.map(crate::schema::openai_response_format);
-        match provider {
-            "azure" => {
-                let mut llm = crate::azure_from_env()?;
-                if let Some(fmt) = fmt {
-                    llm = llm.with_response_format(fmt);
-                }
-                let label = llm.label();
-                Ok((
-                    Arc::new(llm.with_cli_reasoning_effort(reasoning_effort)),
-                    label,
-                ))
-            }
-            "openai" => {
-                let mut llm = crate::openai_from_env()?;
-                if let Some(fmt) = fmt {
-                    llm = llm.with_response_format(fmt);
-                }
-                let label = llm.label();
-                Ok((
-                    Arc::new(llm.with_cli_reasoning_effort(reasoning_effort)),
-                    label,
-                ))
-            }
+        let mut llm = match provider {
+            "azure" => crate::azure_from_env()?,
+            "openai" => crate::openai_from_env()?,
+            "openai/responses" => crate::openai_responses_from_env()?,
             "anthropic" => {
                 let mut llm = crate::anthropic_from_env()?;
                 if let Some(s) = schema {
                     llm = llm.with_output_schema(s.clone());
                 }
-                Ok((Arc::new(llm), anthropic_label()))
+                return Ok((Arc::new(llm), anthropic_label()));
             }
-            _ => Err(format!(
-                "unbekannter Anbieter »{provider}« (azure | openai | anthropic)"
-            )),
+            _ => {
+                return Err(format!(
+                "unbekannter Anbieter »{provider}« (azure | openai | openai/responses | anthropic)"
+            ))
+            }
+        };
+        if let Some(fmt) = fmt {
+            llm = llm.with_response_format(fmt);
         }
+        let label = llm.label();
+        Ok((
+            Arc::new(llm.with_cli_reasoning_effort(reasoning_effort)),
+            label,
+        ))
     }
     #[cfg(not(feature = "openai"))]
     {
@@ -185,9 +179,18 @@ pub fn switch_model(
             format!("»{name}« unbekannt — zur Auswahl: {}", namen.join(", "))
         });
     };
+    // Scheitert der Bau, gilt wieder das bisherige Modell — auch in der Umgebung.
+    let previous = entry.model_var().map(|var| (var, std::env::var_os(var)));
     entry.apply_env();
-    let (llm, label) = build_llm_provider(&entry.provider, None, reasoning_effort)
-        .map_err(|e| format!("»{name}« ({}) ist nicht nutzbar: {e}", entry.provider))?;
+    let (llm, label) =
+        build_llm_provider(&entry.provider, None, reasoning_effort).map_err(|e| {
+            match &previous {
+                Some((var, Some(value))) => std::env::set_var(var, value),
+                Some((var, None)) => std::env::remove_var(var),
+                None => {}
+            }
+            format!("»{name}« ({}) ist nicht nutzbar: {e}", entry.provider)
+        })?;
     switch.set(llm, label.clone());
     Ok(label)
 }

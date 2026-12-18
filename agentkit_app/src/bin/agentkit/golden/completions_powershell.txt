@@ -32,7 +32,7 @@ Register-ArgumentCompleter -Native -CommandName agentkit -ScriptBlock {
         'acp'         { @('--listen','--connect','--dir') }
         '-s'          { @('react','plan','plain') }
         '--strategy'  { @('react','plan','plain','planning','plan_execute') }
-        '--provider'  { @('auto','azure','openai','anthropic','demo') }
+        '--provider'  { @('auto','azure','openai','openai/responses','anthropic','demo') }
         '--format'    { @('text','json','stream-json') }
         '--tools'     { @('none','read_only') }
         default       { $opts }

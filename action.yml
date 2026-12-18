@@ -15,7 +15,7 @@ inputs:
     description: Arbeitsverzeichnis (Sandbox) des Agenten.
     default: "."
   provider:
-    description: "auto | azure | openai | anthropic | demo"
+    description: "auto | azure | openai | openai/responses | anthropic | demo"
     default: auto
   model:
     description: Modellname (bzw. Azure-Deployment). Leer = Default des Anbieters.

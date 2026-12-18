@@ -566,7 +566,14 @@ impl Args {
 /// Die Anbieter, die `--provider` (bzw. `AGENTKIT_PROVIDER`, Profil) kennt.
 /// Geprüft wird erst nach der Schleife, weil auch Umgebung und Profil den
 /// Wert setzen.
-const PROVIDER: &[&str] = &["auto", "azure", "openai", "anthropic", "demo"];
+const PROVIDER: &[&str] = &[
+    "auto",
+    "azure",
+    "openai",
+    "openai/responses",
+    "anthropic",
+    "demo",
+];
 
 /// Ob einer Option ein Wert folgt.
 enum Wert {
@@ -1877,7 +1884,7 @@ mod tests {
             ),
             (
                 &["--provider", "opnai"],
-                "Unbekannter Anbieter »opnai« — gültig: auto, azure, openai, anthropic, demo."
+                "Unbekannter Anbieter »opnai« — gültig: auto, azure, openai, openai/responses, anthropic, demo."
                     .into(),
             ),
             (
