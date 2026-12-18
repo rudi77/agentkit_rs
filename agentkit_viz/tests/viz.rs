@@ -1715,3 +1715,123 @@ fn antworten_tragen_schutz_header() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+fn replace_trace(path: &Path, contents: &[u8]) {
+    let next = path.with_extension("next");
+    std::fs::write(&next, contents).unwrap();
+    #[cfg(windows)]
+    let created = std::fs::metadata(path).unwrap().created().unwrap();
+    std::fs::rename(next, path).unwrap();
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::FileTimesExt;
+        // Set this after the rename to avoid Windows file tunneling and
+        // make the test independent of the filesystem's clock resolution.
+        let earlier = created - std::time::Duration::from_secs(60);
+        let times = std::fs::FileTimes::new().set_created(earlier);
+        std::fs::File::options()
+            .write(true)
+            .open(path)
+            .unwrap()
+            .set_times(times)
+            .unwrap();
+    }
+}
+
+#[test]
+fn same_size_replacement_restarts_once_and_keeps_appends_incremental() {
+    let dir = tmp("replace_equal");
+    let path = dir.join("trace-1.jsonl");
+    let old = format!("bad\n{}\n", zeile(1, "", "done", json!("old")));
+    let new = format!("   \n{}\n", zeile(2, "", "done", json!("new")));
+    assert_eq!(old.len(), new.len());
+    std::fs::write(&path, old).unwrap();
+    let mut reader = TraceReader::open(&path);
+    assert_eq!(reader.read_new().unwrap().events[0].seq, 1);
+    assert_eq!(reader.skipped(), 1);
+
+    replace_trace(&path, new.as_bytes());
+    let replacement = reader.read_new().unwrap();
+    assert!(replacement.neu_begonnen);
+    assert_eq!(replacement.events.len(), 1);
+    assert_eq!(replacement.events[0].seq, 2);
+    assert_eq!(reader.skipped(), 0);
+
+    let mut file = std::fs::OpenOptions::new()
+        .append(true)
+        .open(&path)
+        .unwrap();
+    writeln!(file, "{}", zeile(3, "", "done", json!("end"))).unwrap();
+    drop(file);
+    let appended = reader.read_new().unwrap();
+    assert!(!appended.neu_begonnen);
+    assert_eq!(appended.events.len(), 1);
+    assert_eq!(appended.events[0].seq, 3);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn same_size_replacement_invalidates_cached_content_errors() {
+    use agentkit_viz::TraceError;
+
+    let dir = tmp("replace_error");
+    let path = dir.join("trace-1.jsonl");
+    let good = format!("{}\n", zeile(1, "", "done", json!("ok")));
+    let wrong = good.replace("\"schema_version\":\"1\"", "\"schema_version\":\"9\"");
+    std::fs::write(&path, wrong).unwrap();
+    let mut reader = TraceReader::open(&path);
+    let err = reader.read_new().unwrap_err();
+    assert!(matches!(err, TraceError::Schema(_)));
+
+    let mut invalid = good.as_bytes().to_vec();
+    invalid[0] = 0xff;
+    replace_trace(&path, &invalid);
+    let err = reader.read_new().unwrap_err();
+    assert!(matches!(err, TraceError::Io(_)));
+
+    replace_trace(&path, good.as_bytes());
+    assert_eq!(reader.read_new().unwrap().events[0].seq, 1);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn restart_survives_an_error_until_the_next_successful_read() {
+    let dir = tmp("replace_retry");
+    let path = dir.join("trace-1.jsonl");
+    let good = format!("{}\n", zeile(1, "", "done", json!("ok")));
+    std::fs::write(&path, &good).unwrap();
+    let mut reader = TraceReader::open(&path);
+    assert_eq!(reader.read_new().unwrap().events.len(), 1);
+
+    let mut invalid = good.as_bytes().to_vec();
+    invalid[0] = 0xff;
+    replace_trace(&path, &invalid);
+    assert!(reader.read_new().is_err());
+    assert!(reader.read_new().is_err());
+    std::fs::write(&path, format!("{good}\n")).unwrap();
+    let recovered = reader.read_new().unwrap();
+    assert!(recovered.neu_begonnen);
+    assert_eq!(recovered.events.len(), 1);
+    assert!(!reader.read_new().unwrap().neu_begonnen);
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn missing_file_reports_a_pending_restart_once() {
+    let dir = tmp("replace_missing");
+    let path = dir.join("trace-1.jsonl");
+    let mut reader = TraceReader::open(&path);
+    assert!(!reader.read_new().unwrap().neu_begonnen);
+    let good = format!("{}\n", zeile(1, "", "done", json!("ok")));
+    std::fs::write(&path, good).unwrap();
+    assert_eq!(reader.read_new().unwrap().events.len(), 1);
+
+    std::fs::write(&path, [0xff, b'\n']).unwrap();
+    assert!(reader.read_new().is_err());
+    std::fs::remove_file(&path).unwrap();
+    let missing = reader.read_new().unwrap();
+    assert!(missing.neu_begonnen);
+    assert!(missing.events.is_empty());
+    assert!(!reader.read_new().unwrap().neu_begonnen);
+    std::fs::remove_dir_all(dir).unwrap();
+}
