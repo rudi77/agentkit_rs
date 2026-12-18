@@ -446,6 +446,9 @@ sonst:
   abgeschaltet), und `write_file`/`edit_file` schreiben nicht unter `.git/`. Teil von `READ_ONLY_TOOLS`, damit die `reviewer`-/`explorer`-Rollen
   Diffs und Historie sehen, ohne `run_shell`-Freigaben zu brauchen. Grundlage des
   PR-Review-Beispiels (`examples/pr_review`).
+- **Invalid UTF-8** (`src/coding.rs`). Unlike Python's lossy reads, `read_file`
+  (including line ranges) and `edit_file` both return a soft `ERROR:` for invalid
+  UTF-8. This prevents a read and rewrite from silently replacing original bytes.
 - **`edit_file`/`read_file` über das Original hinaus** (`src/coding.rs`). `edit_file`
   findet ein `old` mit `\n` auch in einer CRLF-Datei, setzt `new` mit den Zeilenenden der
   Datei ein und schreibt atomar (Temp-Datei + `rename`, Rechte bleiben). `read_file` kennt
