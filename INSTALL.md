@@ -140,7 +140,7 @@ Every release also carries a `SHA256SUMS` file with the SHA-256 of each asset. T
 script (`scripts/agentkit_setup.ps1`) and the GitHub Action (`action.yml`) verify their
 download against it and abort on a mismatch; a release without that file only produces a
 warning. To check a manual download: `sha256sum -c --ignore-missing SHA256SUMS`. For
-reproducible installs pin a release tag (`-Version v0.11.0`, Action input `version`) instead
+reproducible installs pin a release tag (`-Version <tag>`, Action input `version`) instead
 of `latest`. The file lives in the same release as the binaries, so it guards against a
 corrupted or tampered download, not against a compromised release.
 
