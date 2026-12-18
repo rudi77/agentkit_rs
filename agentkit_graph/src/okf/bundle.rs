@@ -334,7 +334,7 @@ pub fn load(root: &Path) -> Result<Vec<GraphOp>, GraphError> {
     // stehen (siehe Schreibreihenfolge in `commit`), das ist kein Widerspruch.
     let mut candidates: Vec<(std::path::PathBuf, GraphOp)> = Vec::new();
     for path in &files {
-        for op in load_file(path)? {
+        for op in load_file(root, path)? {
             candidates.push((path.clone(), op));
         }
     }
@@ -413,12 +413,9 @@ fn collect_md_files(dir: &Path, out: &mut Vec<std::path::PathBuf>) -> Result<(),
     Ok(())
 }
 
-/// Liest EINE Datei; `Ok(vec![])`, wenn es gar kein OKF-Dokument dieses
-/// Crates ist (kein Frontmatter, oder Frontmatter ohne `agentkit`-Block — ein
-/// fremdes OKF-Dokument im selben Verzeichnis ist kein Fehler). Ein
-/// VORHANDENER, aber kaputter `agentkit`-Block bzw. ungültiges YAML ist ein
-/// harter Fehler mit Dateipfad in der Meldung.
-fn load_file(path: &Path) -> Result<Vec<GraphOp>, GraphError> {
+/// Ignore foreign Markdown, but report a truncated document in a graph layer
+/// or invalid frontmatter with the offending path.
+fn load_file(root: &Path, path: &Path) -> Result<Vec<GraphOp>, GraphError> {
     let text = match std::fs::read_to_string(path) {
         Ok(text) => text,
         // Dasselbe Fenster wie in `collect_md_files`: eine Promotion schreibt
@@ -428,6 +425,14 @@ fn load_file(path: &Path) -> Result<Vec<GraphOp>, GraphError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(GraphError::Io(format!("{}: {e}", path.display()))),
     };
+    if text.trim().is_empty()
+        && (path.starts_with(root.join("working")) || path.starts_with(root.join("canonical")))
+    {
+        return Err(GraphError::Okf(format!(
+            "{}: empty graph document",
+            path.display()
+        )));
+    }
     let Some((fm_text, _)) = markdown::split_frontmatter(&text) else {
         return Ok(Vec::new());
     };
@@ -949,7 +954,7 @@ fn render_log(episodes: &[(&Arc<GraphEpisode>, String)]) -> String {
 }
 
 // ---------------------------------------------------------------------------
-// Atomares Schreiben — Temp-Datei + Rename, wie `store/journal.rs:160-201`
+// Sync the temporary file before publishing it by rename.
 // ---------------------------------------------------------------------------
 
 pub(crate) fn write_file_atomic(path: &Path, content: &str) -> Result<(), GraphError> {
@@ -968,7 +973,7 @@ pub(crate) fn write_file_atomic(path: &Path, content: &str) -> Result<(), GraphE
         let mut file = std::fs::File::create(&tmp)
             .map_err(|e| GraphError::Io(format!("{}: {e}", tmp.display())))?;
         file.write_all(content.as_bytes())
-            .and_then(|()| file.flush())
+            .and_then(|()| file.sync_all())
             .map_err(|e| GraphError::Io(format!("{}: {e}", tmp.display())))?;
         // Handle schließt hier am Scope-Ende — unter Windows schlägt das
         // Umbenennen sonst fehl (siehe `journal.rs::rewrite`).
