@@ -12,10 +12,13 @@ schon gesagt hat. Zwei agentkit-Fähigkeiten, die ein klassischer Unix-Filter ni
 | | |
 |---|---|
 | **`--skills ./skills`** | Fachwissen je Logtyp (IIS, PostgreSQL, Event-Log), **on demand geladen**. Im Kontext liegt permanent nur der schlanke Index; die ausführliche Anleitung holt der Agent erst mit `read_skill()`, wenn er sie braucht — *progressive disclosure*. |
-| **`--memory state/known.jsonl`** | Ein **Langzeitgedächtnis** (JSONL), das den Prozess überlebt. Über `recall` fragt der Agent: kenne ich das schon? |
+| **`--memory state/known.jsonl` (deprecated)** | The comparison step calls `recall` to check findings against records from earlier runs. |
 
-Ein klassischer Filter ist zustandslos — er kann gar nicht wissen, was er gestern gesagt hat.
-Genau das ist hier der Unterschied.
+This example still needs the legacy JSONL file. The script writes new records to
+it after comparing the findings. The CLI warns on stderr when it sees
+`--memory`. For new workflows, use the knowledge graph with `graph_remember`
+and `graph_search`. Removing the flag here would also require changing the
+comparison prompt and the code that updates the file.
 
 ## Der Beweis
 
@@ -198,9 +201,7 @@ logwatch/
 
 - [`win_triage`](../win_triage/README.md) zeigt Fan-out über parallele Agenten und `--dry-run`
   als Sicherheitsnetz — auf Windows-Event-Logs.
-- Das [Accounts-Payable-Demo](../accounts_payable/README.md) zeigt dieselbe Komposition über
-  Dokumente; die [interaktive Variante](../accounts_payable_interactive/README.md) lässt einen
-  Orchestrator-Agenten dazulernen — dort über einen **Wissensgraphen in Dateien**, hier über
-  agentkits **eingebautes Langzeitgedächtnis**.
-- `--skills`, `--memory` und die Exit-Codes sind allgemeine agentkit-Fähigkeiten — siehe
-  [Benutzerhandbuch](../../docs/USER_MANUAL.md).
+- The [accounts payable example](../accounts_payable/README.md) applies a
+  similar pipeline to documents.
+- For skills, exit codes and the default knowledge graph, see the
+  [user manual](../../docs/USER_MANUAL.md).
