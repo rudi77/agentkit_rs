@@ -382,21 +382,21 @@ pub fn init_user_config() -> Result<(PathBuf, bool), String> {
     Ok((path, true))
 }
 
-/// Trägt `prog` dauerhaft in die `allow`-Liste von `~/.agentkit/config.json` ein.
-/// Gibt `(Pfad, true)` zurück, wenn der Eintrag neu war.
-///
-/// Der Round-Trip über `serde_json::Value` sortiert die Schlüssel alphabetisch neu
-/// (serde_json ohne `preserve_order`), der Inhalt inklusive der `//`-Kommentarschlüssel
-/// bleibt dabei aber vollständig erhalten.
+/// Add `prog` to the user configuration and return the path and whether
+/// the entry was new. JSON serialization sorts keys but preserves all
+/// values, including the comment keys.
 pub fn add_allow_entry(prog: &str) -> Result<(PathBuf, bool), String> {
     let path = config_path().ok_or("kein Benutzerverzeichnis gefunden (USERPROFILE/HOME)")?;
-    if !path.exists() {
-        if let Some(dir) = path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+    let text = match std::fs::read_to_string(&path) {
+        Ok(text) => text,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => {
+            if let Some(dir) = path.parent() {
+                std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
+            }
+            CONFIG_TEMPLATE.to_string()
         }
-        std::fs::write(&path, CONFIG_TEMPLATE).map_err(|e| format!("{}: {e}", path.display()))?;
-    }
-    let text = std::fs::read_to_string(&path).map_err(|e| format!("{}: {e}", path.display()))?;
+        Err(err) => return Err(format!("{}: {err}", path.display())),
+    };
     let mut cfg: Value = serde_json::from_str(&text)
         .map_err(|e| format!("{} ist kein gültiges JSON: {e}", path.display()))?;
     // Nur ein Objekt kennt einen `allow`-Schlüssel — `Value`s `IndexMut` würde bei jedem
@@ -484,35 +484,50 @@ pub fn trust_project_allow(config: &std::path::Path, key: &str) -> Result<(), St
     write_atomic(config, &neu).map_err(|e| fehler(&e))
 }
 
-/// Schreibt `content` so nach `path`, dass dort nie eine halbe Datei steht:
-/// erst in eine Temp-Datei im selben Verzeichnis, dann `rename`.
-///
-/// Ein direktes `fs::write` kürzt das Ziel zuerst auf null — ein Kill oder
-/// Absturz mitten im Schreiben hinterließ abgeschnittenes JSON, und die
-/// Sitzung bzw. die Config (mit den Zugangsdaten) war danach nicht mehr ladbar.
-/// Dasselbe Verzeichnis, weil `rename` nur innerhalb eines Dateisystems
-/// atomar ist.
+/// Write to an exclusive sibling file before replacing the target. Keeping
+/// both paths on the same filesystem allows an atomic rename and protects
+/// existing session or configuration data if the write is interrupted.
 pub(crate) fn write_atomic(path: &std::path::Path, content: &str) -> std::io::Result<()> {
-    // Einem Symlink folgen (Config aus einem Dotfiles-Repo): `rename` ersetzte
-    // sonst den Link selbst durch eine gewöhnliche Datei.
-    let ziel = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
-    let mut name = ziel.file_name().unwrap_or_default().to_os_string();
-    name.push(format!(".tmp-{}", std::process::id()));
-    let tmp = ziel.with_file_name(name);
-    let schreiben = || {
-        std::fs::write(&tmp, content)?;
-        // Die Rechte der bestehenden Datei übernehmen — eine auf 0600 gesetzte
-        // Config darf durch das Umbenennen nicht wieder für alle lesbar werden.
-        if let Ok(meta) = std::fs::metadata(&ziel) {
-            std::fs::set_permissions(&tmp, meta.permissions())?;
-        }
-        std::fs::rename(&tmp, &ziel)
-    };
-    let ergebnis = schreiben();
-    if ergebnis.is_err() {
-        let _ = std::fs::remove_file(&tmp);
+    use std::fs::{self, OpenOptions};
+    use std::io::{ErrorKind, Write};
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
+
+    // Follow an existing dotfile symlink rather than replacing it.
+    let target = fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    let mut options = OpenOptions::new();
+    options.write(true).create_new(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
     }
-    ergebnis
+    // Never truncate a sibling writer's file or reuse a stale one.
+    let (temp, mut file) = loop {
+        let n = NEXT_TEMP.fetch_add(1, Ordering::Relaxed);
+        let mut name = target.file_name().unwrap_or_default().to_os_string();
+        name.push(format!(".tmp-{}-{n}", std::process::id()));
+        let temp = target.with_file_name(name);
+        match options.open(&temp) {
+            Ok(file) => break (temp, file),
+            Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) => return Err(err),
+        }
+    };
+    let write = || {
+        file.write_all(content.as_bytes())?;
+        if let Ok(meta) = fs::metadata(&target) {
+            file.set_permissions(meta.permissions())?;
+        }
+        drop(file);
+        fs::rename(&temp, &target)
+    };
+    let result = write();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
 }
 
 /// Das erste Wort eines Shell-Befehls — der Schlüssel jeder Freigabe-Regel.
@@ -613,6 +628,23 @@ fn mask(var: &str, val: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn atomic_saves_do_not_overwrite_another_writers_temp_file() {
+        let pid = std::process::id();
+        let dir = std::env::temp_dir().join(format!("agentkit-save-{pid}"));
+        std::fs::create_dir(&dir).unwrap();
+        let path = dir.join("config.json");
+        let other = dir.join(format!("config.json.tmp-{pid}"));
+        std::fs::write(&other, "in progress").unwrap();
+
+        write_atomic(&path, CONFIG_TEMPLATE).unwrap();
+        write_atomic(&path, "{}").unwrap();
+        assert_eq!(std::fs::read_to_string(path).unwrap(), "{}");
+        assert_eq!(std::fs::read_to_string(other).unwrap(), "in progress");
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 2);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
 
     /// `config show` zeigt eine `*_BASE_URL` ohne Zugangsdaten und Query-String.
     #[test]
