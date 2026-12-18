@@ -10,6 +10,7 @@
 
 use serde::Serialize;
 use serde_json::Value;
+use std::collections::HashSet;
 use std::sync::mpsc::{channel, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 
@@ -195,6 +196,9 @@ impl AgentEvent {
 #[derive(Clone, Default)]
 pub struct EventBus {
     subscribers: Arc<Mutex<Vec<Sender<AgentEvent>>>>,
+    // Trace readers group by source even after DONE. Keep names reserved
+    // for the lifetime of the bus, including all its clones.
+    subagent_sources: Arc<Mutex<HashSet<String>>>,
     /// Optionaler Mitschnitt (`--trace DIR`). Sitzt am BUS, nicht an einem
     /// einzelnen Consumer: sonst hinge der Trace daran, dass ein bestimmtes
     /// Frontend gerade zuhört — Ereignisse nach dem Abschluss-DONE (Nachzügler
@@ -211,8 +215,27 @@ impl EventBus {
     /// Ein Bus, der jedes Ereignis zusätzlich als NDJSON mitschreibt.
     pub fn with_trace(trace: Arc<crate::trace::TraceWriter>) -> Self {
         EventBus {
-            subscribers: Arc::new(Mutex::new(Vec::new())),
             trace: Some(trace),
+            ..Self::default()
+        }
+    }
+
+    /// Keep the role before ':' for ACP and put the counter near the front
+    /// so the TUI can show it even when it clips a long prompt.
+    pub(crate) fn reserve_subagent_source(&self, base: String) -> String {
+        let mut used = self.subagent_sources.lock().unwrap();
+        if used.insert(base.clone()) {
+            return base;
+        }
+        let (role, prompt) = base.split_once(':').unwrap_or((&base, ""));
+        let mut id = used.len() + 1;
+        loop {
+            let source = format!("{role}:[{id}]{prompt}");
+            // A prompt may itself start with a counter.
+            if used.insert(source.clone()) {
+                return source;
+            }
+            id += 1;
         }
     }
 
