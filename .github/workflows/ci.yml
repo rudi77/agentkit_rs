@@ -108,7 +108,7 @@ jobs:
             fmt: true
             clippy_deny: true
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Rust-Toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -119,7 +119,7 @@ jobs:
       # Lockfiles: die Crates hängen per Pfad voneinander ab, eine Änderung im
       # Kern invalidiert also auch den Cache des Binary-Crates.
       - name: Cargo-Cache
-        uses: actions/cache@v4
+        uses: actions/cache@v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -191,7 +191,7 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
 
       - name: Rust-Toolchain
         uses: dtolnay/rust-toolchain@stable
@@ -214,5 +214,5 @@ jobs:
     name: viz-Frontend (node --check)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
       - run: node --check agentkit_viz/src/assets/app.js
