@@ -192,7 +192,7 @@ fn run_planning(
     agent.tools = saved_tools;
     agent.max_steps = original_max_steps;
     if is_sentinel(&answer) {
-        publish_root_done(bus, task_id, &answer);
+        publish_root_done(bus, task_id, None);
         return answer;
     }
     let result = extract_json(&answer)
@@ -210,7 +210,7 @@ fn run_planning(
         }
         None => NO_PLAN.to_string(),
     };
-    publish_root_done(bus, task_id, &final_text);
+    publish_root_done(bus, task_id, Some(&final_text));
     final_text
 }
 
@@ -284,10 +284,9 @@ fn publish_plan(bus: &EventBus, task_id: i64, steps: &[Step]) {
     ));
 }
 
-/// Schließt den Lauf auf Root-Ebene ab: FINAL nur für echte Antworten (der
-/// Loop selbst schickt bei Abbruch auch keins), DONE immer.
-fn publish_root_done(bus: &EventBus, task_id: i64, final_text: &str) {
-    if !is_sentinel(final_text) {
+/// Only a real answer gets a root FINAL. Even a canceled run must send DONE.
+fn publish_root_done(bus: &EventBus, task_id: i64, answer: Option<&str>) {
+    if let Some(final_text) = answer {
         bus.publish(AgentEvent::with_meta(
             FINAL,
             EventData::Final(final_text.to_string()),
@@ -393,9 +392,13 @@ fn run_plan_execute(
         max = params.max_plan_steps
     );
     let plan_answer = run_phase(agent, &plan_prompt, bus, task_id, cancel, "plan");
-    if plan_answer == ABGEBROCHEN {
+    // A model can quote the cancellation sentinel in any phase. Only the
+    // stop flag can turn that text into an actual interruption.
+    let interrupted = |text: &str| text == ABGEBROCHEN && stopped(cancel);
+    let failed = |s: &str| interrupted(s) || matches!(s, KEINE_ANTWORT | MAX_STEPS_ERREICHT);
+    if interrupted(&plan_answer) {
         agent.max_steps = original_max_steps;
-        publish_root_done(bus, task_id, &plan_answer);
+        publish_root_done(bus, task_id, None);
         return plan_answer;
     }
 
@@ -446,7 +449,7 @@ fn run_plan_execute(
         );
         agent.max_steps = params.step_max_steps;
         let mut step_answer = agent.run_on_bus(&step_prompt, bus, task_id, cancel, &source);
-        if step_answer == ABGEBROCHEN {
+        if interrupted(&step_answer) {
             outcome = Some(step_answer);
             break;
         }
@@ -457,7 +460,7 @@ fn run_plan_execute(
         // werden ersetzt — die billigste Stelle für eine Kurskorrektur, weil
         // hier ohnehin schon geprüft wird.
         let mut neuer_rest: Option<Vec<Step>> = None;
-        if params.reflect && !is_sentinel(&step_answer) {
+        if params.reflect && !failed(&step_answer) {
             let mut rework = 0;
             while rework < params.max_rework_per_step {
                 agent.max_steps = REFLECT_MAX_STEPS;
@@ -480,7 +483,7 @@ fn run_plan_execute(
                     cancel,
                     &format!("reflexion {}/{}", i + 1, total),
                 );
-                if verdict == ABGEBROCHEN {
+                if interrupted(&verdict) {
                     outcome = Some(verdict);
                     break;
                 }
@@ -511,7 +514,7 @@ fn run_plan_execute(
                     cancel,
                     &format!("nacharbeit {}/{}", i + 1, total),
                 );
-                if step_answer == ABGEBROCHEN {
+                if interrupted(&step_answer) {
                     outcome = Some(step_answer.clone());
                     break;
                 }
@@ -524,7 +527,7 @@ fn run_plan_execute(
         // Budget erschöpft oder keine Antwort: Schritt als gescheitert
         // markieren und weitermachen — spätere Schritte scheitern nicht
         // automatisch mit, und der Abschluss benennt den Rest ehrlich.
-        steps[i].status = if is_sentinel(&step_answer) {
+        steps[i].status = if failed(&step_answer) {
             "failed".to_string()
         } else {
             "done".to_string()
@@ -563,12 +566,12 @@ fn run_plan_execute(
                 cancel,
                 &format!("umplanung {}/{}", replans + 1, params.max_replans),
             );
-            if verdict == ABGEBROCHEN {
+            if interrupted(&verdict) {
                 outcome = Some(verdict);
                 break;
             }
             // WEITER, ein Sentinel oder Unparsebares: Plan bleibt stehen.
-            if !is_sentinel(&verdict) {
+            if !failed(&verdict) {
                 if let Some(rest) = parse_plan(&verdict, params.max_plan_steps) {
                     replans += 1;
                     steps.truncate(i + 1);
@@ -598,6 +601,7 @@ fn run_plan_execute(
         }
     };
     agent.max_steps = original_max_steps;
-    publish_root_done(bus, task_id, &final_text);
+    let answer = (!failed(&final_text)).then_some(final_text.as_str());
+    publish_root_done(bus, task_id, answer);
     final_text
 }
