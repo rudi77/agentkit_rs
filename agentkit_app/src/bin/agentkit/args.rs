@@ -521,14 +521,7 @@ impl Args {
         if a.tools_none() {
             a.set_strategy("plain");
         }
-        a.provider = a.provider.trim().to_lowercase();
-        if !PROVIDER.contains(&a.provider.as_str()) {
-            return Err(format!(
-                "Unbekannter Anbieter »{}« — gültig: {}.",
-                a.provider,
-                PROVIDER.join(", ")
-            ));
-        }
+        a.provider = agentkit::demo::parse_provider(&a.provider)?;
         if let Some(name) = a.ws_name.clone() {
             a.lade_workspace(&name)?;
         }
@@ -562,18 +555,6 @@ impl Args {
         Ok(())
     }
 }
-
-/// Die Anbieter, die `--provider` (bzw. `AGENTKIT_PROVIDER`, Profil) kennt.
-/// Geprüft wird erst nach der Schleife, weil auch Umgebung und Profil den
-/// Wert setzen.
-const PROVIDER: &[&str] = &[
-    "auto",
-    "azure",
-    "openai",
-    "openai/responses",
-    "anthropic",
-    "demo",
-];
 
 /// Ob einer Option ein Wert folgt.
 enum Wert {
@@ -699,7 +680,7 @@ pub(super) const OPTIONEN: &[Opt] = &[
     Opt { id: OptId::Agents, namen: &["--agents"], wert: Pflicht, sicht: Hilfe, werte: &[] },
     Opt { id: OptId::AgentsOnly, namen: &["--agents-only"], wert: Ohne, sicht: Hilfe, werte: &[] },
     Opt { id: OptId::Memory, namen: &["--memory"], wert: Pflicht, sicht: Versteckt, werte: &[] },
-    Opt { id: OptId::Provider, namen: &["--provider"], wert: Pflicht, sicht: Hilfe, werte: PROVIDER },
+    Opt { id: OptId::Provider, namen: &["--provider"], wert: Pflicht, sicht: Hilfe, werte: &agentkit::demo::PROVIDERS },
     Opt { id: OptId::MaxSteps, namen: &["--max-steps"], wert: Pflicht, sicht: Hilfe, werte: &[] },
     Opt { id: OptId::Verify, namen: &["--verify"], wert: Ohne, sicht: Hilfe, werte: &[] },
     Opt { id: OptId::ShellTimeout, namen: &["--shell-timeout"], wert: Pflicht, sicht: Hilfe, werte: &[] },

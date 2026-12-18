@@ -52,7 +52,7 @@ mod verben;
 use args::{meta_option_pos, Args};
 use aufbau::{
     apply_hooks_flag, apply_model_override, build_agent, build_mcp_hub, graph_active,
-    graph_session_end, ist_headless, provider_luecke, resolve_graph, Built,
+    graph_session_end, ist_headless, resolve_graph, Built,
 };
 use ausfuehren::open_trace;
 use completions::emit_completions;
@@ -314,19 +314,8 @@ fn main() -> std::io::Result<()> {
         if !args.demo {
             aufbau::exit_on_wire_api_error(&args.provider);
         }
-        let luecke = (!args.demo)
-            .then(|| provider_luecke(&args.provider))
-            .flatten();
-        if let Some(grund) = luecke {
-            if ist_headless(&args, stdin_is_tty, std::io::stdout().is_terminal()) {
-                eprintln!(
-                    "[ERROR] Anbieter »{}« ist nicht eingerichtet: {grund}.\n        \
-                     Einrichten: agentkit config init — oder ausdrücklich --demo für den \
-                     Demo-Modus.",
-                    args.provider
-                );
-                std::process::exit(ExitCode::ContextError.code());
-            }
+        if ist_headless(&args, stdin_is_tty, std::io::stdout().is_terminal()) {
+            aufbau::exit_if_provider_missing(&args.provider, args.demo);
         }
         if let Some(path) = args.usage_file.as_deref() {
             // Eine Datei eines früheren Laufs darf nicht als dieser gelten:

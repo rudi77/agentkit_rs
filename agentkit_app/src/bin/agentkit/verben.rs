@@ -23,7 +23,7 @@ use agentkit::coding::ApproveFn;
 use agentkit::new_cancel;
 
 #[cfg(feature = "work")]
-use super::aufbau::build_llm;
+use super::aufbau::{build_llm, exit_if_provider_missing};
 #[cfg(feature = "work")]
 use super::ausfuehren::open_trace;
 #[cfg(feature = "work")]
@@ -451,7 +451,13 @@ pub(super) fn run_work_cmd(rest: &[String]) -> std::io::Result<()> {
     let perms = Arc::new(Mutex::new(Permissions::aus_umgebung(false)));
     let approve: ApproveFn = Arc::new(move |cmd: &str| confirm_shell(cmd, pal, false, &perms));
 
-    let llm_builder = |provider: &str, demo: bool| build_llm(provider, demo, None, None).0;
+    // A named provider that is not set up aborts like the headless main CLI;
+    // otherwise the automatic selection (e.g. Azure) would silently get the
+    // work. Runs before `WorkStore::open`, so no `work.lock` is left behind.
+    let llm_builder = |provider: &str, demo: bool| {
+        exit_if_provider_missing(provider, demo);
+        build_llm(provider, demo, None, None).0
+    };
     let deps = agentkit_work::cli::WorkCliDeps {
         llm: &llm_builder,
         approve,

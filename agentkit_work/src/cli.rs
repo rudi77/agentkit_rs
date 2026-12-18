@@ -220,6 +220,10 @@ Unterkommandos:
       <W-ID> --reason TEXT' verwirft die Items und lässt mit der Begründung
       neu zerlegen — danach jeweils 'work run' erneut. Wirkt nur beim ersten
       Lauf eines Projekts. --mode auto entspricht -y.
+      --provider selects the provider (auto | azure | openai |
+      openai/responses | anthropic | demo), for 'run' and 'resume'. Without
+      --provider, AGENTKIT_PROVIDER applies (also from .env or 'provider' in
+      ~/.agentkit/config.json), else 'auto'.
       --dry-run blockiert JEDE schreibende Aktion des Work-Agenten (u. a.
       'write_file', 'edit_file', 'run_shell' sowie dieselben Tools in
       Sub-Agenten/Schwarm) — die Tool-Schemas bleiben sichtbar, nur die
@@ -1399,6 +1403,15 @@ fn cmd_list(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitCo
 
 // -------------------------------------------------------------- run/resume
 
+/// Provider for `work run/resume`: `--provider`, else `AGENTKIT_PROVIDER` (the
+/// main CLI has loaded `.env` and `~/.agentkit/config.json` into the
+/// environment before the `work` dispatch), else `auto`; checked like in the
+/// main CLI ([`agentkit::demo::parse_provider`]), so project content never
+/// silently goes to a provider nobody chose.
+fn resolve_provider(flag: Option<String>, env: Option<String>) -> Result<String, String> {
+    agentkit::demo::parse_provider(&flag.or(env).unwrap_or_else(|| "auto".to_string()))
+}
+
 /// Arbeitet einen Lauf ab: Store öffnen, erst `recovery::recover_all` (und
 /// dessen Report melden), dann `runner::run_to_completion` mit einem
 /// `CodingAgentExecutor`. Gilt für `run` UND `resume` — beide rufen diese
@@ -1453,10 +1466,23 @@ fn cmd_run(
     // ohne das Verhalten zu ändern.
     let locate_workspace = workspace_of(&flags);
     let dir_override = dir_override_of(&flags);
-    let provider = flags
-        .value(&["--provider"])
-        .unwrap_or_else(|| "auto".to_string());
     let demo = flags.has(&["--demo"]);
+    // With `--demo` the provider is irrelevant: a bad flag or env value must
+    // not stop the demo run.
+    let provider = if demo {
+        "demo".to_string()
+    } else {
+        match resolve_provider(
+            flags.value(&["--provider"]),
+            std::env::var("AGENTKIT_PROVIDER").ok(),
+        ) {
+            Ok(p) => p,
+            Err(e) => {
+                let _ = writeln!(err, "[FEHLER] {e}");
+                return ExitCode::GeneralError;
+            }
+        }
+    };
     let show_steps = flags.has(&["--steps"]);
     let mut yes = flags.has(&["-y", "--yes"]);
     // `--mode` wie beim Einzelagenten: `auto` = `-y`, `plan` = die Zerlegung
