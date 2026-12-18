@@ -1879,11 +1879,17 @@ fn pdf_sections(_path: &Path) -> Result<Vec<crate::documents::Section>, String> 
 }
 
 fn default_approve(command: &str) -> bool {
+    // Lock before displaying the command. Locking only for read_line lets
+    // another parallel tool print its prompt and consume this answer.
+    prompt_shell(command, std::io::stdin().lock())
+}
+
+fn prompt_shell(command: &str, mut input: impl std::io::BufRead) -> bool {
     use std::io::{self, Write};
     print!("\n⚠️  Shell ausführen?\n  {command}\n[j/N] ");
     io::stdout().flush().ok();
     let mut ans = String::new();
-    if io::stdin().read_line(&mut ans).is_err() {
+    if input.read_line(&mut ans).is_err() {
         return false;
     }
     matches!(ans.trim().to_lowercase().as_str(), "j" | "ja" | "y" | "yes")
@@ -2575,6 +2581,15 @@ pub(crate) fn run_with_timeout(
 mod tests {
     use super::*;
     use std::process::Stdio;
+
+    #[test]
+    fn each_shell_prompt_consumes_only_its_own_answer() {
+        let mut answers = &b"yes\nno\n"[..];
+        assert!(prompt_shell("first", &mut answers));
+        assert!(!prompt_shell("second", &mut answers));
+        assert!(answers.is_empty());
+        assert!(!prompt_shell("eof", &mut answers));
+    }
 
     /// Ein Kind, das stdin bis EOF liest, darf nicht hängen: `run_with_timeout`
     /// muss ein geerbtes oder vom Aufrufer gesetztes stdin durch null ersetzen.
