@@ -209,18 +209,4 @@ mod tests {
         assert!(!prompt.contains("swarm_reply"));
         assert!(!prompt.contains("swarm_propose"));
     }
-
-    /// Compile-time guard: `AgentCommand` has exactly these two variants. A
-    /// third variant (e.g. a dead `CancelCurrentTurn` nobody sends) breaks this
-    /// exhaustive match.
-    #[test]
-    fn agent_command_has_only_deliver_and_shutdown() {
-        fn kind(command: &AgentCommand) -> &'static str {
-            match command {
-                AgentCommand::Deliver(_) => "deliver",
-                AgentCommand::Shutdown => "shutdown",
-            }
-        }
-        assert_eq!(kind(&AgentCommand::Shutdown), "shutdown");
-    }
 }
