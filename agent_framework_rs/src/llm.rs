@@ -168,6 +168,12 @@ pub trait Llm: Send + Sync {
     /// Derselbe Call streamend -> Iterator über Chunks (Deltas).
     fn stream(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<ChunkStream, String>;
 
+    /// Ein Anzeigename, der sich seit dem Bau geändert hat (z. B. nach dem
+    /// Wechsel zur Responses API); `None` = der beim Bau gemeldete gilt.
+    fn label_override(&self) -> Option<String> {
+        None
+    }
+
     /// Was den Endpunkt über das Label hinaus unterscheidet, für den
     /// `--cache`-Schlüssel: das Label zeigt Zugangsdaten und Query-String der
     /// URL nicht. `None`, wenn das Label den Endpunkt schon eindeutig nennt.
@@ -199,13 +205,11 @@ impl SwitchLlm {
         *self.ziel.write().unwrap_or_else(|e| e.into_inner()) = (llm, label.into());
     }
 
-    /// Anzeigename des aktiven Modells.
+    /// Anzeigename des aktiven Modells — der aktuelle, falls das Modell
+    /// seinen seit dem Bau geändert hat.
     pub fn label(&self) -> String {
-        self.ziel
-            .read()
-            .unwrap_or_else(|e| e.into_inner())
-            .1
-            .clone()
+        let ziel = self.ziel.read().unwrap_or_else(|e| e.into_inner());
+        ziel.0.label_override().unwrap_or_else(|| ziel.1.clone())
     }
 
     // Den `Arc` herausklonen statt die Sperre über den Aufruf zu halten: ein
@@ -226,6 +230,10 @@ impl Llm for SwitchLlm {
 
     fn stream(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<ChunkStream, String> {
         self.aktuell().stream(messages, tools)
+    }
+
+    fn label_override(&self) -> Option<String> {
+        Some(self.label())
     }
 
     fn cache_identity(&self) -> Option<String> {
@@ -250,41 +258,70 @@ pub(crate) mod test_server {
     ) -> (String, std::thread::JoinHandle<(String, Value)>) {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let port = listener.local_addr().unwrap().port();
+        let handle = std::thread::spawn(move || answer(&listener, 200, content_type, &body));
+        (format!("http://127.0.0.1:{port}/v1"), handle)
+    }
+
+    /// Wie [`serve_once`], aber nacheinander je eine Verbindung pro Antwort
+    /// `(status, content_type, body)`; liefert Pfad und Body jedes Requests.
+    pub(crate) fn serve(
+        replies: Vec<(u16, &'static str, String)>,
+    ) -> (String, std::thread::JoinHandle<Vec<(String, Value)>>) {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = listener.local_addr().unwrap().port();
         let handle = std::thread::spawn(move || {
-            let (mut sock, _) = listener.accept().unwrap();
-            let mut request = Vec::new();
-            let mut buf = [0u8; 4096];
-            let (head, rest) = loop {
-                let n = sock.read(&mut buf).unwrap();
-                request.extend_from_slice(&buf[..n]);
-                let text = String::from_utf8_lossy(&request).to_string();
-                if let Some(pos) = text.find("\r\n\r\n") {
-                    break (text[..pos].to_string(), request[pos + 4..].to_vec());
-                }
-            };
-            let len: usize = head
-                .lines()
-                .find_map(|l| {
-                    l.to_lowercase()
-                        .strip_prefix("content-length:")
-                        .map(|v| v.trim().parse().unwrap())
-                })
-                .unwrap();
-            let mut payload = rest;
-            while payload.len() < len {
-                let n = sock.read(&mut buf).unwrap();
-                payload.extend_from_slice(&buf[..n]);
-            }
-            write!(
-                sock,
-                "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\n\r\n{body}",
-                body.len()
-            )
-            .unwrap();
-            let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
-            (path, serde_json::from_slice(&payload).unwrap())
+            replies
+                .into_iter()
+                .map(|(status, content_type, body)| answer(&listener, status, content_type, &body))
+                .collect()
         });
         (format!("http://127.0.0.1:{port}/v1"), handle)
+    }
+
+    /// Nimmt eine Verbindung an, liest den Request und antwortet.
+    fn answer(
+        listener: &std::net::TcpListener,
+        status: u16,
+        content_type: &str,
+        body: &str,
+    ) -> (String, Value) {
+        let (mut sock, _) = listener.accept().unwrap();
+        let request = read_request(&mut sock);
+        write!(
+            sock,
+            "HTTP/1.1 {status} X\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+            body.len()
+        )
+        .unwrap();
+        request
+    }
+
+    pub(crate) fn read_request(sock: &mut std::net::TcpStream) -> (String, Value) {
+        let mut request = Vec::new();
+        let mut buf = [0u8; 4096];
+        let (head, rest) = loop {
+            let n = sock.read(&mut buf).unwrap();
+            request.extend_from_slice(&buf[..n]);
+            let text = String::from_utf8_lossy(&request).to_string();
+            if let Some(pos) = text.find("\r\n\r\n") {
+                break (text[..pos].to_string(), request[pos + 4..].to_vec());
+            }
+        };
+        let len: usize = head
+            .lines()
+            .find_map(|l| {
+                l.to_lowercase()
+                    .strip_prefix("content-length:")
+                    .map(|v| v.trim().parse().unwrap())
+            })
+            .unwrap();
+        let mut payload = rest;
+        while payload.len() < len {
+            let n = sock.read(&mut buf).unwrap();
+            payload.extend_from_slice(&buf[..n]);
+        }
+        let path = head.split_whitespace().nth(1).unwrap_or("").to_string();
+        (path, serde_json::from_slice(&payload).unwrap())
     }
 }
 
@@ -475,6 +512,10 @@ mod openai {
         /// `POST …/responses` (`llm/responses.rs`), z. B. für Modelle, die
         /// Tools mit Denktiefe nur dort annehmen.
         Responses,
+        /// Nicht ausdrücklich gewählt: Chat Completions, bis der Endpunkt auf
+        /// Tools mit Denktiefe mit dem 400 „… use /v1/responses …" antwortet —
+        /// dann für den Rest des Laufs die Responses API (nicht auf Azure).
+        Auto,
     }
 
     impl WireApi {
@@ -492,23 +533,32 @@ mod openai {
             }
         }
 
-        /// Aus `OPENAI_WIRE_API`; fehlt die Variable, `chat`.
+        /// Wie [`WireApi::parse`], aber leer = [`WireApi::Auto`]: der Wert einer
+        /// Einstellung, die auch fehlen darf.
+        pub fn from_setting(value: &str) -> Result<Self, String> {
+            if value.trim().is_empty() {
+                return Ok(WireApi::Auto);
+            }
+            Self::parse(value)
+        }
+
+        /// Aus `OPENAI_WIRE_API`; fehlt die Variable oder ist sie leer, `Auto`.
         pub fn from_env() -> Result<Self, String> {
-            Self::parse(&std::env::var("OPENAI_WIRE_API").unwrap_or_default())
+            Self::from_setting(&std::env::var("OPENAI_WIRE_API").unwrap_or_default())
         }
 
         /// Der Azure-Pfad (Deployment-URL) spricht nur Chat Completions. Mit
         /// `responses` gewählt ist das ein Fehler, kein stilles Chat.
         pub fn check_azure(self) -> Result<(), String> {
             match self {
-                WireApi::Chat => Ok(()),
+                WireApi::Chat | WireApi::Auto => Ok(()),
                 WireApi::Responses => Err(AZURE_ONLY_CHAT.to_string()),
             }
         }
 
         fn path(self) -> &'static str {
             match self {
-                WireApi::Chat => CHAT_PATH,
+                WireApi::Chat | WireApi::Auto => CHAT_PATH,
                 WireApi::Responses => RESPONSES_PATH,
             }
         }
@@ -537,10 +587,15 @@ mod openai {
         response_format: Option<Value>,
         reasoning_effort: Option<(String, &'static str)>,
         /// Gesetzt, sobald der Endpunkt Function-Tools nur ohne Reasoning annimmt
-        /// (siehe [`needs_no_reasoning`]); ab dann geht `reasoning_effort: "none"` mit.
+        /// (siehe [`Failure::names_effort_400`]); ab dann geht `reasoning_effort: "none"` mit.
         no_reasoning: AtomicBool,
-        /// Leitungsformat; siehe [`OpenAiLlm::with_wire_api`].
+        /// Gewähltes Leitungsformat; siehe [`OpenAiLlm::with_wire_api`]. Das
+        /// wirksame liefert [`OpenAiLlm::wire`].
         wire: WireApi,
+        /// Nur bei [`WireApi::Auto`]: gesetzt, sobald auf die Responses API
+        /// gewechselt wurde; gilt dann für den Rest des Laufs und für alle, die
+        /// dieses LLM teilen (Sub-Agenten).
+        switched_to_responses: AtomicBool,
         /// Einmal gebaut und wiederverwendet — der Agent hält den Verbindungs-Pool,
         /// ein neuer je Request würde für jeden Modell-Call neu TLS aushandeln.
         agent: ureq::Agent,
@@ -558,6 +613,7 @@ mod openai {
                 reasoning_effort: None,
                 no_reasoning: AtomicBool::new(false),
                 wire: WireApi::Chat,
+                switched_to_responses: AtomicBool::new(false),
                 agent: http_agent(),
             }
         }
@@ -620,13 +676,34 @@ mod openai {
             Ok(self)
         }
 
+        /// Das wirksame Leitungsformat: `Chat` oder `Responses`, bei `Auto`
+        /// je nachdem, ob schon gewechselt wurde.
+        fn wire(&self) -> WireApi {
+            match self.wire {
+                WireApi::Auto if self.switched_to_responses.load(Ordering::Relaxed) => {
+                    WireApi::Responses
+                }
+                WireApi::Auto => WireApi::Chat,
+                wire => wire,
+            }
+        }
+
         /// Die Request-URL: API-Wurzel plus `/chat/completions` bzw.
         /// `/responses`; bei Azure die Deployment-URL.
+        #[cfg(test)]
         fn endpoint(&self) -> String {
             if self.azure {
                 return self.base.clone();
             }
-            format!("{}{}{}", self.base, self.wire.path(), self.query)
+            self.endpoint_for(self.wire())
+        }
+
+        /// Die Request-URL für ein bestimmtes (wirksames) Leitungsformat.
+        fn endpoint_for(&self, wire: WireApi) -> String {
+            if self.azure {
+                return self.base.clone();
+            }
+            format!("{}{}{}", self.base, wire.path(), self.query)
         }
 
         /// Anzeigename für Titel- und Statuszeile: `azure:<deployment>`,
@@ -639,9 +716,9 @@ mod openai {
             if self.azure {
                 return format!("azure:{}", self.model);
             }
-            let provider = match self.wire {
-                WireApi::Chat => "openai",
+            let provider = match self.wire() {
                 WireApi::Responses => "openai/responses",
+                _ => "openai",
             };
             if self.base == OPENAI_API_ROOT {
                 format!("{provider}:{}", self.model)
@@ -680,14 +757,34 @@ mod openai {
                 .map(|effort| (effort.to_owned(), source));
         }
 
+        #[cfg(test)]
         fn body(&self, messages: &[Value], tools: Option<&[Value]>, stream: bool) -> Value {
-            let effort = match &self.reasoning_effort {
-                Some((effort, _)) => Some(effort.as_str()),
-                None => {
-                    (tools.is_some() && self.no_reasoning.load(Ordering::Relaxed)).then_some("none")
-                }
-            };
-            if self.wire == WireApi::Responses {
+            let wire = self.wire();
+            self.body_for(wire, self.effort_for(wire, tools), messages, tools, stream)
+        }
+
+        /// Die Denktiefe, die ein Versuch im Format `wire` mitschickt: die
+        /// ausdrückliche, sonst `none`, sobald der Endpunkt Tools nur ohne
+        /// Reasoning annahm — außer nach dem automatischen Wechsel zur
+        /// Responses API: das `none` galt Chat Completions.
+        fn effort_for(&self, wire: WireApi, tools: Option<&[Value]>) -> Option<&str> {
+            if let Some((effort, _)) = &self.reasoning_effort {
+                return Some(effort.as_str());
+            }
+            let auto_switched = self.wire == WireApi::Auto && wire == WireApi::Responses;
+            (tools.is_some() && self.no_reasoning.load(Ordering::Relaxed) && !auto_switched)
+                .then_some("none")
+        }
+
+        fn body_for(
+            &self,
+            wire: WireApi,
+            effort: Option<&str>,
+            messages: &[Value],
+            tools: Option<&[Value]>,
+            stream: bool,
+        ) -> Value {
+            if wire == WireApi::Responses {
                 return responses::body(
                     &self.model,
                     messages,
@@ -721,47 +818,115 @@ mod openai {
             body
         }
 
-        /// Schickt den Request. Lehnt der Endpunkt Tools wegen Reasoning ab,
-        /// einmal mit `reasoning_effort: "none"` wiederholen und es sich merken.
-        /// Nicht vorab senden: Modelle ohne Reasoning lehnen den Parameter ab.
+        /// Schickt den Request und liefert ihn mit dem Leitungsformat, in dem
+        /// er ging — die Antwort ist in genau diesem zu lesen, auch wenn ein
+        /// paralleler Lauf (Sub-Agent) das LLM inzwischen umgeschaltet hat.
+        ///
+        /// Lehnt der Endpunkt Tools wegen Reasoning ab, einmal mit
+        /// `reasoning_effort: "none"` wiederholen und es sich merken. Nicht
+        /// vorab senden: Modelle ohne Reasoning lehnen den Parameter ab.
+        ///
+        /// Bei [`WireApi::Auto`] und dem 400 „… use /v1/responses …" auf einen
+        /// Chat-Request: zur Responses API wechseln — sofort, wenn der Request
+        /// schon eine ausdrückliche Denktiefe oder `none` trug, sonst erst nach
+        /// der Wiederholung mit `none`, wenn auch sie an demselben 400 scheitert.
         fn send(
             &self,
             messages: &[Value],
             tools: Option<&[Value]>,
             stream: bool,
-        ) -> Result<ureq::Response, String> {
-            let effort_source = self.reasoning_effort.as_ref().map(|(_, source)| *source);
+        ) -> Result<(ureq::Response, WireApi), String> {
+            let explicit = self.reasoning_effort.as_ref().map(|(_, source)| *source);
+            let wire = self.wire();
+            let effort = self.effort_for(wire, tools);
             // Wer schon die Responses API spricht, braucht den Hinweis darauf
             // nicht; Azure kann sie hier nicht (siehe `WireApi::check_azure`).
-            let hint_responses = !self.azure && self.wire == WireApi::Chat;
-            let post = || {
-                self.request()
-                    .send_json(self.body(messages, tools, stream))
-                    .map_err(|error| {
-                        describe_error_with_effort_source(error, effort_source, hint_responses)
-                    })
+            let hint_responses = !self.azure && wire == WireApi::Chat;
+            let may_switch = hint_responses && self.wire == WireApi::Auto;
+            let attempt = |effort: Option<&str>| {
+                self.post(wire, effort, messages, tools, stream)
+                    .map(|r| (r, wire))
             };
-            // Vor dem Senden lesen: parallele Läufe (Sub-Agenten) teilen sich das
-            // LLM — jeder, der noch OHNE den Parameter gesendet hat, darf wiederholen.
-            let had = self.no_reasoning.load(Ordering::Relaxed);
-            match post() {
-                Err(e)
-                    if effort_source.is_none()
-                        && tools.is_some()
-                        && !had
-                        && needs_no_reasoning(&e) =>
-                {
-                    self.no_reasoning.store(true, Ordering::Relaxed);
-                    post()
-                }
-                other => other,
+            let describe = |f: Failure| f.describe(explicit, hint_responses);
+            let failure = match attempt(effort) {
+                Ok(ok) => return Ok(ok),
+                Err(f) => f,
+            };
+            let wants = failure.wants_responses();
+            let none_helps = explicit.is_none()
+                && tools.is_some()
+                && effort != Some("none")
+                && (failure.names_effort_400() || (may_switch && wants));
+            if none_helps {
+                self.no_reasoning.store(true, Ordering::Relaxed);
+                return match attempt(Some("none")) {
+                    Ok(ok) => Ok(ok),
+                    Err(f) if may_switch && f.wants_responses() => {
+                        self.switch_and_retry(messages, tools, stream)
+                    }
+                    Err(f) => Err(describe(f)),
+                };
+            }
+            if may_switch && wants {
+                return self.switch_and_retry(messages, tools, stream);
+            }
+            Err(describe(failure))
+        }
+
+        /// Ein HTTP-Versuch im Format `wire` mit der Denktiefe `effort`.
+        fn post(
+            &self,
+            wire: WireApi,
+            effort: Option<&str>,
+            messages: &[Value],
+            tools: Option<&[Value]>,
+            stream: bool,
+        ) -> Result<ureq::Response, Failure> {
+            self.request(wire)
+                .send_json(self.body_for(wire, effort, messages, tools, stream))
+                .map_err(Failure::from)
+        }
+
+        /// Wechselt zur Responses API und wiederholt den Request dort einmal,
+        /// mit der ursprünglichen Denktiefe. Ein Fehler danach trägt weder den
+        /// Hinweis auf `--wire-api` noch die Herkunft der Denktiefe — beides
+        /// galt dem Chat-Request.
+        fn switch_and_retry(
+            &self,
+            messages: &[Value],
+            tools: Option<&[Value]>,
+            stream: bool,
+        ) -> Result<(ureq::Response, WireApi), String> {
+            self.switch_to_responses();
+            let wire = WireApi::Responses;
+            let effort = self.effort_for(wire, tools);
+            self.post(wire, effort, messages, tools, stream)
+                .map(|r| (r, wire))
+                .map_err(|f| f.describe(None, false))
+        }
+
+        /// Wechselt auf die Responses API und sagt es einmal auf stderr —
+        /// parallele Läufe, die denselben 400 sahen, wechseln still mit.
+        fn switch_to_responses(&self) {
+            // Im Vollbild-TUI zerschösse eine stderr-Zeile die Anzeige; dort
+            // bleibt der Wechsel still (die Statuszeile ist ein fester Text).
+            #[cfg(feature = "tui")]
+            let quiet = crate::tui::TERMINAL_ACTIVE.load(Ordering::Relaxed);
+            #[cfg(not(feature = "tui"))]
+            let quiet = false;
+            if !self.switched_to_responses.swap(true, Ordering::Relaxed) && !quiet {
+                eprintln!(
+                    "[INFO] Der Endpunkt verlangt für Tools mit Denktiefe die Responses API — \
+                     für diesen Lauf umgeschaltet. Dauerhaft: --wire-api responses \
+                     (oder OPENAI_WIRE_API=responses)."
+                );
             }
         }
 
-        fn request(&self) -> ureq::Request {
+        fn request(&self, wire: WireApi) -> ureq::Request {
             let req = self
                 .agent
-                .post(&self.endpoint())
+                .post(&self.endpoint_for(wire))
                 .set("Content-Type", "application/json");
             if self.azure {
                 req.set("api-key", &self.api_key)
@@ -773,8 +938,105 @@ mod openai {
         }
     }
 
-    /// Erkennt an der Meldung aus [`describe_error`] den 400er „Function tools
-    /// with reasoning_effort are not supported … in /v1/chat/completions".
+    /// Ein gescheiterter HTTP-Versuch, einmal ausgelesen: Status, `Retry-After`
+    /// und Body für Entscheidung UND Meldung.
+    enum Failure {
+        Status {
+            code: u16,
+            retry_after: Option<String>,
+            body: String,
+        },
+        /// Geboxt: `ureq::Error` ist groß, der Fehlerweg selten.
+        Other(Box<ureq::Error>),
+    }
+
+    impl From<ureq::Error> for Failure {
+        fn from(e: ureq::Error) -> Self {
+            match e {
+                ureq::Error::Status(code, resp) => Failure::Status {
+                    code,
+                    retry_after: resp.header("Retry-After").map(String::from),
+                    body: resp.into_string().unwrap_or_default(),
+                },
+                other => Failure::Other(Box::new(other)),
+            }
+        }
+    }
+
+    /// Ein Fehler ohne HTTP-Status (Verbindung, DNS, Timeout): Art, Meldung
+    /// und die URL ohne Zugangsdaten und Query-String.
+    fn describe_transport(e: ureq::Error) -> String {
+        match e {
+            ureq::Error::Transport(t) => format!(
+                "Netzwerkfehler ({}){}{}",
+                t.kind(),
+                t.message().map(|m| format!(": {m}")).unwrap_or_default(),
+                t.url()
+                    .map(|u| format!(" — {}", crate::config::url_for_display(u.as_str())))
+                    .unwrap_or_default()
+            ),
+            // Ein Status-Fehler wird in `Failure::from` schon ausgelesen.
+            ureq::Error::Status(code, _) => format!("HTTP {code}"),
+        }
+    }
+
+    impl Failure {
+        /// Der 400 von Chat Completions, der auf `/v1/responses` verweist.
+        fn wants_responses(&self) -> bool {
+            matches!(self, Failure::Status { code: 400, body, .. } if body.contains("/v1/responses"))
+        }
+
+        /// Der 400 „Function tools with reasoning_effort are not supported …".
+        fn names_effort_400(&self) -> bool {
+            matches!(self, Failure::Status { code: 400, body, .. } if names_effort(body))
+        }
+
+        /// `effort_source`: woher eine ausdrückliche Denktiefe kam (für die
+        /// Herkunftszeile). `hint_responses`: beim 400 „… use /v1/responses …"
+        /// auf `--wire-api responses` hinweisen (nur, solange Chat läuft).
+        fn describe(self, effort_source: Option<&str>, hint_responses: bool) -> String {
+            // Vor dem Kürzen prüfen: der Ausweg steht am Ende der Meldung.
+            let wants_responses_api = hint_responses && self.wants_responses();
+            let (code, retry_after, body) = match self {
+                Failure::Status {
+                    code,
+                    retry_after,
+                    body,
+                } => (code, retry_after, body),
+                // Nicht `{other}`: ureq hängt die volle URL an, samt
+                // Zugangsdaten und Query-String der Basis-URL.
+                Failure::Other(other) => return describe_transport(*other),
+            };
+            let attribution =
+                effort_source.filter(|_| matches!(code, 400 | 422) && names_effort(&body));
+            let retry_after = retry_after
+                .map(|s| format!(", Retry-After: {s}s"))
+                .unwrap_or_default();
+            let body: String = body.chars().take(300).collect();
+            let hint = match code {
+                429 => " (Rate-Limit)",
+                500..=599 => " (Server-Fehler, transient)",
+                _ => "",
+            };
+            let mut message = format!("HTTP {code}{hint}{retry_after}: {body}");
+            // Vor der Herkunftszeile: der stille Modus (`-p`) zeigt nur die letzte.
+            if wants_responses_api {
+                message.push_str(
+                    "\nTipp: Der Endpunkt verlangt dafür die Responses API — \
+                     --wire-api responses (oder OPENAI_WIRE_API=responses).",
+                );
+            }
+            if let Some(source) = attribution {
+                message.push_str(&format!("\nExplizite Denktiefe aus {source} abgelehnt."));
+            }
+            message
+        }
+    }
+
+    /// Erkennt an einer Fehlermeldung den 400er „Function tools with
+    /// reasoning_effort are not supported …" (nur noch für Tests; `send`
+    /// entscheidet am vollen Body, siehe [`Failure::names_effort_400`]).
+    #[cfg(test)]
     fn needs_no_reasoning(error: &str) -> bool {
         error.starts_with("HTTP 400") && names_effort(error)
     }
@@ -896,58 +1158,20 @@ mod openai {
         describe_error_with_effort_source(e, None, false)
     }
 
-    /// `hint_responses`: beim 400 „… use /v1/responses …" auf `--wire-api
-    /// responses` hinweisen (nur sinnvoll, solange Chat Completions läuft).
+    /// Wie [`Failure::describe`], direkt aus einem `ureq`-Fehler.
     fn describe_error_with_effort_source(
         e: ureq::Error,
         effort_source: Option<&str>,
         hint_responses: bool,
     ) -> String {
-        match e {
-            ureq::Error::Status(code, resp) => {
-                let retry_after = resp
-                    .header("Retry-After")
-                    .map(|s| format!(", Retry-After: {s}s"))
-                    .unwrap_or_default();
-                let body = resp.into_string().unwrap_or_default();
-                let attribution =
-                    effort_source.filter(|_| matches!(code, 400 | 422) && names_effort(&body));
-                // Vor dem Kürzen prüfen: der Ausweg steht am Ende der Meldung.
-                let wants_responses_api =
-                    hint_responses && code == 400 && body.contains("/v1/responses");
-                let body: String = body.chars().take(300).collect();
-                let hint = match code {
-                    429 => " (Rate-Limit)",
-                    500..=599 => " (Server-Fehler, transient)",
-                    _ => "",
-                };
-                let mut message = format!("HTTP {code}{hint}{retry_after}: {body}");
-                // Vor der Herkunftszeile: der stille Modus (`-p`) zeigt nur die letzte.
-                if wants_responses_api {
-                    message.push_str(
-                        "\nTipp: Der Endpunkt verlangt dafür die Responses API — \
-                         --wire-api responses (oder OPENAI_WIRE_API=responses).",
-                    );
-                }
-                if let Some(source) = attribution {
-                    message.push_str(&format!("\nExplizite Denktiefe aus {source} abgelehnt."));
-                }
-                message
-            }
-            // Nicht `{other}`: ureq hängt die volle URL an, samt Zugangsdaten
-            // und Query-String der Basis-URL.
-            ureq::Error::Transport(t) => format!(
-                "Netzwerkfehler ({}){}{}",
-                t.kind(),
-                t.message().map(|m| format!(": {m}")).unwrap_or_default(),
-                t.url()
-                    .map(|u| format!(" — {}", crate::config::url_for_display(u.as_str())))
-                    .unwrap_or_default()
-            ),
-        }
+        Failure::from(e).describe(effort_source, hint_responses)
     }
 
     impl Llm for OpenAiLlm {
+        fn label_override(&self) -> Option<String> {
+            (self.wire == WireApi::Auto && self.wire() == WireApi::Responses).then(|| self.label())
+        }
+
         /// Die volle API-Wurzel, wie der Client sie nutzt — nur wenn das
         /// Label davon etwas verschweigt (Zugangsdaten, Query-String).
         fn cache_identity(&self) -> Option<String> {
@@ -959,9 +1183,9 @@ mod openai {
         }
 
         fn complete(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<Message, String> {
-            let resp = self.send(messages, tools, false)?;
+            let (resp, wire) = self.send(messages, tools, false)?;
             let v: Value = resp.into_json().map_err(|e| e.to_string())?;
-            if self.wire == WireApi::Responses {
+            if wire == WireApi::Responses {
                 return responses::message(&v);
             }
             let msg = &v["choices"][0]["message"];
@@ -976,9 +1200,9 @@ mod openai {
             messages: &[Value],
             tools: Option<&[Value]>,
         ) -> Result<ChunkStream, String> {
-            let resp = self.send(messages, tools, true)?;
+            let (resp, wire) = self.send(messages, tools, true)?;
             let lines = BufReader::new(resp.into_reader()).lines();
-            if self.wire == WireApi::Responses {
+            if wire == WireApi::Responses {
                 return Ok(responses::sse_chunks(lines));
             }
             Ok(sse_chunks(lines))
@@ -1228,7 +1452,7 @@ mod openai {
                 .is_none());
         }
 
-        use crate::llm::test_server::serve_once;
+        use crate::llm::test_server::{serve, serve_once};
 
         fn ask() -> [Value; 1] {
             [json!({"role": "user", "content": "Hallo"})]
@@ -1431,6 +1655,285 @@ mod openai {
             let d =
                 parse_delta(r#"{"choices":[{"delta":{},"finish_reason":"tool_calls"}]}"#).unwrap();
             assert!(!d.truncated);
+        }
+
+        const TOOLS_400: &str = r#"{"error":{"message":"Function tools with reasoning_effort are not supported for m in /v1/chat/completions. To use function tools, use /v1/responses or set reasoning_effort to 'none'."}}"#;
+
+        fn tools() -> [Value; 1] {
+            [serde_json::json!({"type": "function", "function": {"name": "t", "parameters": {}}})]
+        }
+
+        /// Ohne ausdrückliche Wahl schaltet der Tools-400 auf die Responses API
+        /// um: derselbe Aufruf noch einmal an `/responses`, mit der
+        /// ursprünglichen Denktiefe; der nächste geht gleich dorthin.
+        #[test]
+        fn tools_400_switches_to_responses_api() {
+            let completed =
+                r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"R"}]}]}"#;
+            let sse = format!(
+                "data: {}\n\n",
+                r#"{"type":"response.completed","response":{}}"#
+            );
+            let sse = format!(
+                "data: {}\n\n{sse}",
+                r#"{"type":"response.output_text.delta","delta":"S"}"#
+            );
+            let (root, server) = serve(vec![
+                (400, "application/json", TOOLS_400.to_string()),
+                (200, "application/json", completed.to_string()),
+                (200, "text/event-stream", sse),
+            ]);
+            let llm = OpenAiLlm::compatible(&root, "", "m")
+                .with_cli_reasoning_effort(Some("high"))
+                .with_wire_api(WireApi::Auto)
+                .unwrap();
+            let reply = llm.complete(&ask(), Some(&tools())).unwrap();
+            assert_eq!(reply.content.as_deref(), Some("R"));
+            assert!(
+                llm.label().starts_with("openai/responses:m"),
+                "{}",
+                llm.label()
+            );
+            assert_eq!(stream_text_with_tools(&llm), "S");
+            let requests = server.join().unwrap();
+            let paths: Vec<&str> = requests.iter().map(|(p, _)| p.as_str()).collect();
+            assert_eq!(
+                paths,
+                ["/v1/chat/completions", "/v1/responses", "/v1/responses"]
+            );
+            assert_eq!(requests[1].1["reasoning"]["effort"], "high");
+            assert_eq!(requests[2].1["stream"], true);
+        }
+
+        /// Ohne ausdrückliche Denktiefe zuerst die alte Wiederholung mit
+        /// `none`; erst wenn auch sie am selben 400 scheitert, der Wechsel —
+        /// dort ohne `none`. Gilt auch für einen gestreamten Aufruf.
+        #[test]
+        fn tools_400_without_effort_tries_none_first() {
+            let sse = format!(
+                "data: {}\n\ndata: {}\n\n",
+                r#"{"type":"response.output_text.delta","delta":"S"}"#,
+                r#"{"type":"response.completed","response":{}}"#
+            );
+            let (root, server) = serve(vec![
+                (400, "application/json", TOOLS_400.to_string()),
+                (400, "application/json", TOOLS_400.to_string()),
+                (200, "text/event-stream", sse),
+            ]);
+            let llm = OpenAiLlm::compatible(&root, "", "m")
+                .with_wire_api(WireApi::Auto)
+                .unwrap();
+            assert_eq!(stream_text_with_tools(&llm), "S");
+            let requests = server.join().unwrap();
+            let paths: Vec<&str> = requests.iter().map(|(p, _)| p.as_str()).collect();
+            assert_eq!(
+                paths,
+                [
+                    "/v1/chat/completions",
+                    "/v1/chat/completions",
+                    "/v1/responses"
+                ]
+            );
+            assert_eq!(requests[1].1["reasoning_effort"], "none");
+            assert!(requests[2].1.get("reasoning").is_none());
+
+            // Klappt die Wiederholung mit `none`, bleibt es bei Chat.
+            let reply = r#"{"choices":[{"message":{"content":"C"}}]}"#;
+            let (root, server) = serve(vec![
+                (400, "application/json", TOOLS_400.to_string()),
+                (200, "application/json", reply.to_string()),
+            ]);
+            let llm = OpenAiLlm::compatible(&root, "", "m")
+                .with_wire_api(WireApi::Auto)
+                .unwrap();
+            assert_eq!(
+                llm.complete(&ask(), Some(&tools()))
+                    .unwrap()
+                    .content
+                    .as_deref(),
+                Some("C")
+            );
+            assert_eq!(server.join().unwrap()[1].0, "/v1/chat/completions");
+            assert!(llm.label().starts_with("openai:m"));
+        }
+
+        /// Scheitert der Request nach dem Wechsel, nennt der Fehler weder
+        /// `--wire-api` noch die Herkunft der Denktiefe.
+        #[test]
+        fn error_after_switch_has_no_stale_hints() {
+            let (root, server) = serve(vec![
+                (400, "application/json", TOOLS_400.to_string()),
+                (
+                    400,
+                    "application/json",
+                    r#"{"error":"reasoning.effort x"}"#.to_string(),
+                ),
+            ]);
+            let llm = OpenAiLlm::compatible(&root, "", "m")
+                .with_cli_reasoning_effort(Some("high"))
+                .with_wire_api(WireApi::Auto)
+                .unwrap();
+            let err = llm.complete(&ask(), Some(&tools())).unwrap_err();
+            server.join().unwrap();
+            assert!(
+                !err.contains("--wire-api") && !err.contains("Explizite Denktiefe"),
+                "{err}"
+            );
+        }
+
+        /// Leer heißt `Auto`, ausdrücklich `chat` bleibt `Chat`.
+        #[test]
+        fn wire_api_setting_empty_is_auto() {
+            assert_eq!(WireApi::from_setting(" "), Ok(WireApi::Auto));
+            assert_eq!(WireApi::from_setting("chat"), Ok(WireApi::Chat));
+            assert!(WireApi::from_setting("x").is_err());
+        }
+
+        /// Ausdrücklich `chat` gewählt oder Azure: kein Wechsel, der 400
+        /// bleibt der Fehler mit dem Hinweis wie bisher.
+        #[test]
+        fn tools_400_without_switch_for_explicit_chat_and_azure() {
+            let (root, server) = serve(vec![(400, "application/json", TOOLS_400.to_string())]);
+            let llm = OpenAiLlm::compatible(&root, "", "m")
+                .with_cli_reasoning_effort(Some("high"))
+                .with_wire_api(WireApi::Chat)
+                .unwrap();
+            let err = llm.complete(&ask(), Some(&tools())).unwrap_err();
+            assert!(err.contains("--wire-api responses"), "{err}");
+            assert_eq!(server.join().unwrap().len(), 1);
+            assert!(llm.label().starts_with("openai:m"));
+
+            let (root, server) = serve(vec![(400, "application/json", TOOLS_400.to_string())]);
+            let llm = OpenAiLlm::azure(root.trim_end_matches("/v1"), "k", "d", "v")
+                .with_cli_reasoning_effort(Some("high"))
+                .with_wire_api(WireApi::Auto)
+                .unwrap();
+            assert!(llm.complete(&ask(), Some(&tools())).is_err());
+            let requests = server.join().unwrap();
+            assert_eq!(requests.len(), 1);
+            assert!(requests[0].0.contains("/chat/completions"));
+        }
+
+        fn stream_text_with_tools(llm: &OpenAiLlm) -> String {
+            llm.stream(&ask(), Some(&tools()))
+                .unwrap()
+                .filter_map(|c| c.unwrap().delta.content)
+                .collect()
+        }
+
+        /// Ein Chat-Request, der vor dem Wechsel losging, wird als Chat gelesen,
+        /// auch wenn ein paralleler Lauf das LLM inzwischen umgeschaltet hat.
+        #[test]
+        fn in_flight_chat_request_survives_parallel_switch() {
+            use crate::llm::test_server::read_request;
+            use std::io::Write;
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let root = format!(
+                "http://127.0.0.1:{}/v1",
+                listener.local_addr().unwrap().port()
+            );
+            let llm = std::sync::Arc::new(
+                OpenAiLlm::compatible(&root, "", "m")
+                    .with_cli_reasoning_effort(Some("high"))
+                    .with_wire_api(WireApi::Auto)
+                    .unwrap(),
+            );
+            let reply = |sock: &mut std::net::TcpStream, status: u16, body: &str| {
+                write!(
+                    sock,
+                    "HTTP/1.1 {status} X\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                    body.len()
+                )
+                .unwrap();
+            };
+            // B: Chat-Request ohne Tools, Antwort erst nach dem Wechsel.
+            let b = {
+                let llm = llm.clone();
+                std::thread::spawn(move || llm.complete(&ask(), None))
+            };
+            let (mut sock_b, _) = listener.accept().unwrap();
+            assert_eq!(read_request(&mut sock_b).0, "/v1/chat/completions");
+            // A: Tools mit Denktiefe -> 400 -> Wechsel -> Responses.
+            let a = {
+                let llm = llm.clone();
+                std::thread::spawn(move || llm.complete(&ask(), Some(&tools())))
+            };
+            let (mut sock, _) = listener.accept().unwrap();
+            read_request(&mut sock);
+            reply(&mut sock, 400, TOOLS_400);
+            let (mut sock, _) = listener.accept().unwrap();
+            assert_eq!(read_request(&mut sock).0, "/v1/responses");
+            reply(
+                &mut sock,
+                200,
+                r#"{"output":[{"type":"message","content":[{"type":"output_text","text":"R"}]}]}"#,
+            );
+            assert_eq!(a.join().unwrap().unwrap().content.as_deref(), Some("R"));
+            reply(
+                &mut sock_b,
+                200,
+                r#"{"choices":[{"message":{"content":"C"}}]}"#,
+            );
+            assert_eq!(b.join().unwrap().unwrap().content.as_deref(), Some("C"));
+        }
+
+        /// Nach dem Wechsel löst ein weiterer passender 400 keinen zweiten
+        /// Wechsel samt Wiederholung aus: der Request ging schon als Responses.
+        #[test]
+        fn no_second_switch_after_responses_request() {
+            let (root, server) = serve(vec![
+                (400, "application/json", TOOLS_400.to_string()),
+                (200, "application/json", r#"{"output":[]}"#.to_string()),
+                (400, "application/json", TOOLS_400.to_string()),
+            ]);
+            let llm = OpenAiLlm::compatible(&root, "", "m")
+                .with_cli_reasoning_effort(Some("high"))
+                .with_wire_api(WireApi::Auto)
+                .unwrap();
+            llm.complete(&ask(), Some(&tools())).unwrap();
+            assert!(llm.complete(&ask(), Some(&tools())).is_err());
+            assert_eq!(server.join().unwrap().len(), 3);
+        }
+
+        /// Trug der Request schon `none`, wechselt der passende 400 direkt —
+        /// ohne erneute Wiederholung mit `none`.
+        #[test]
+        fn request_with_none_switches_directly() {
+            let (root, server) = serve(vec![
+                (400, "application/json", TOOLS_400.to_string()),
+                (200, "application/json", r#"{"output":[]}"#.to_string()),
+            ]);
+            let llm = OpenAiLlm::compatible(&root, "", "m")
+                .with_wire_api(WireApi::Auto)
+                .unwrap();
+            llm.no_reasoning.store(true, Ordering::Relaxed);
+            llm.complete(&ask(), Some(&tools())).unwrap();
+            let requests = server.join().unwrap();
+            assert_eq!(requests[0].1["reasoning_effort"], "none");
+            assert_eq!(requests[1].0, "/v1/responses");
+        }
+
+        /// Die Hülle (`SwitchLlm`) meldet nach dem Wechsel das neue Label.
+        #[test]
+        fn switch_llm_label_follows_switch() {
+            let (root, server) = serve(vec![
+                (400, "application/json", TOOLS_400.to_string()),
+                (200, "application/json", r#"{"output":[]}"#.to_string()),
+            ]);
+            let llm = OpenAiLlm::compatible(&root, "", "m")
+                .with_cli_reasoning_effort(Some("high"))
+                .with_wire_api(WireApi::Auto)
+                .unwrap();
+            let label = llm.label();
+            let wrapper = crate::SwitchLlm::new(std::sync::Arc::new(llm), label);
+            assert!(wrapper.label().starts_with("openai:m"));
+            wrapper.complete(&ask(), Some(&tools())).unwrap();
+            server.join().unwrap();
+            assert!(
+                wrapper.label().starts_with("openai/responses:m"),
+                "{}",
+                wrapper.label()
+            );
         }
 
         /// Kommentar-, `event:`-, Leerzeilen und leere `data:`-Payloads bleiben

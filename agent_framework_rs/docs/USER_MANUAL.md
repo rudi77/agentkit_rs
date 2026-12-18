@@ -160,14 +160,22 @@ nennt der Fehler die Quelle. Die Anfrage wird ohne Wechsel der Denktiefe beendet
 
 Manche Reasoning-Modelle nehmen Werkzeuge zusammen mit einer Denktiefe nur über die
 **Responses API** an; Chat Completions antwortet dann mit HTTP 400 („… use
-/v1/responses …"), und agentkit schlägt im Fehler `--wire-api responses` vor (nicht auf
-dem Azure-Pfad, der nur Chat Completions spricht). Mit
+/v1/responses …"). Ist das Leitungsformat nicht ausdrücklich gewählt (weder
+`--wire-api` noch `OPENAI_WIRE_API`), schaltet agentkit dann für den Rest des Laufs selbst
+auf die Responses API um, meldet das einmal mit einer `[INFO]`-Zeile auf stderr (im
+Vollbild-TUI still) und wiederholt die Anfrage dort mit derselben
+Denktiefe. Ohne ausdrücklich gesetzte Denktiefe versucht agentkit zuerst wie bisher
+`reasoning_effort: "none"` und wechselt nur, wenn auch das am selben 400 scheitert. Sub-Agenten, die dasselbe Modell
+nutzen, wechseln mit; ein Sub-Agent mit eigenem Modell entscheidet beim eigenen 400 selbst.
+Mit `--wire-api chat` (oder `OPENAI_WIRE_API=chat`) bleibt es beim Fehler, der
+`--wire-api responses` vorschlägt. Der Azure-Pfad spricht nur Chat Completions: dort
+wechselt agentkit nie und schlägt die Responses API auch nicht vor. Mit
 `--wire-api responses` (oder `OPENAI_WIRE_API=responses`) schickt der OpenAI-Pfad an
 `<OPENAI_BASE_URL>/responses` statt an `/chat/completions`; die Statuszeile zeigt dann
 `» Modell: openai/responses:<modell> …`. agentkit schickt jede Anfrage an die Responses API
 mit `store: false`. Ob und wie lange der Anbieter darüber hinaus Daten aufbewahrt oder
 protokolliert, hängt vom Anbieter und vom Konto ab. Die Reasoning-Items des Modells gehen nicht in
-den nächsten Schritt mit; Text, Tool-Aufrufe und Tool-Ergebnisse schon. Umgeschaltet wird nie automatisch.
+den nächsten Schritt mit; Text, Tool-Aufrufe und Tool-Ergebnisse schon.
 
 **Provider-Wahl** über `--provider`:
 

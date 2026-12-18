@@ -959,7 +959,9 @@ fn compaction_llm_with(
     let get = |k: &str| env(k).filter(|v| !v.trim().is_empty() && !v.contains('<'));
     // Dasselbe Leitungsformat wie das Agent-LLM: ein Modell, das Tools nur über
     // die Responses API annimmt, verlangt sie meist auch hier.
-    let wire = || crate::WireApi::parse(&env("OPENAI_WIRE_API").unwrap_or_default());
+    // Erst in den OpenAI-/Azure-Zweigen gelesen: ein ungültiger Wert soll
+    // eine reine Anthropic-Kompaktierung nicht verhindern.
+    let wire = || crate::WireApi::from_setting(&env("OPENAI_WIRE_API").unwrap_or_default());
     if let (Some(endpoint), Some(key)) = (get("AZURE_OPENAI_ENDPOINT"), get("AZURE_OPENAI_API_KEY"))
     {
         let version = get("AZURE_OPENAI_API_VERSION").unwrap_or_else(|| "2024-10-21".to_string());
@@ -1330,6 +1332,19 @@ mod tests {
             _ => None,
         };
         assert!(compaction_llm_with("m", env).is_err());
+    }
+
+    /// Ein ungültiges `OPENAI_WIRE_API` stört eine reine Anthropic-
+    /// Kompaktierung nicht: gelesen wird es nur im OpenAI-/Azure-Zweig.
+    #[cfg(all(feature = "ctxman", feature = "openai"))]
+    #[test]
+    fn anthropic_compaction_ignores_invalid_wire_api() {
+        let env = |k: &str| match k {
+            "ANTHROPIC_API_KEY" => Some("k".to_string()),
+            "OPENAI_WIRE_API" => Some("respones".to_string()),
+            _ => None,
+        };
+        assert!(compaction_llm_with("m", env).is_ok());
     }
 
     /// Eine `.env` setzt weiter beliebige Projekt-Variablen — nur nicht die,
