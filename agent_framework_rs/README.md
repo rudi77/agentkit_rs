@@ -1386,6 +1386,24 @@ Die Server-Tools erscheinen **namespaced** als `mcp__<server>__<tool>` (keine Ko
 mit lokalen Tools). Auto-Discovery sucht `.mcp.json` (dann `mcp.json`) im Workspace und
 CWD; ein expliziter Pfad geht via `--mcp-config FILE`.
 
+**Servers reached by URL** (Streamable HTTP) use `"url"` instead of `"command"`;
+static request headers (for example a token) go into `"headers"`. The transport is
+the Cargo feature `mcp-http`, which the default `openai` feature switches on (same
+`ureq` dependency). A build without it reports a URL entry as unsupported instead of
+trying to start the URL as a program.
+
+```jsonc
+{ "mcpServers": { "hosted": { "url": "https://example.com/mcp",
+                              "headers": { "Authorization": "Bearer <token>" } } } }
+```
+
+Not supported yet: the legacy HTTP+SSE transport (`"type": "sse"`, rejected with a
+message), the optional server-to-client `GET` stream, `DELETE` of the session on
+close, OAuth, resources and prompts. Header values are sent as written (no
+environment expansion) and never printed. A URL server answers each request as one
+JSON body or as an event stream; server requests and notifications in it are dropped
+unanswered, as on stdio.
+
 Pro Server lässt sich zusätzlich ein **Tool-Filter** setzen: `"tools": ["a", "b"]` ist
 eine Allowlist — fehlt sie oder ist sie leer, sind alle Tools des Servers aktiv. Ein
 Eintrag, den der Server gar nicht anbietet (Tippfehler), fällt beim Start als `[WARN]`
