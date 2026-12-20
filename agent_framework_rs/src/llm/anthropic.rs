@@ -61,6 +61,7 @@ pub struct AnthropicLlm {
     model: String,
     /// `output_config.effort` (`low` … `max`); `None` = Default des Modells.
     effort: Option<String>,
+    max_tokens: Option<u64>,
     /// `output_config.format` (Structured Outputs, `--schema`); `None` = freie Antwort.
     output_format: Option<Value>,
     /// Adaptives Denken anfordern? Aus für Modelle, die es nicht kennen (Haiku).
@@ -84,6 +85,7 @@ impl AnthropicLlm {
             api_key: api_key.to_string(),
             model: model.to_string(),
             effort: None,
+            max_tokens: None,
             output_format: None,
             // Haiku kennt kein adaptives Denken — die Anfrage würde abgelehnt.
             thinking: !model.contains("haiku"),
@@ -116,9 +118,14 @@ impl AnthropicLlm {
         let replay = self.replay.lock().unwrap();
         let (system, msgs) = convert_messages(messages, &replay);
         drop(replay);
+        let default_limit = if stream {
+            MAX_TOKENS_STREAM
+        } else {
+            MAX_TOKENS_COMPLETE
+        };
         let mut body = json!({
             "model": self.model,
-            "max_tokens": if stream { MAX_TOKENS_STREAM } else { MAX_TOKENS_COMPLETE },
+            "max_tokens": self.max_tokens.unwrap_or(default_limit),
             "messages": msgs,
         });
         if !system.is_empty() {
@@ -165,6 +172,10 @@ impl AnthropicLlm {
 }
 
 impl Llm for AnthropicLlm {
+    fn cache_identity(&self) -> Option<String> {
+        self.max_tokens.map(|n| json!([self.url, n]).to_string())
+    }
+
     fn complete(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<Message, String> {
         let body = self.body(messages, tools, false);
         let resp = self.request().send_json(body).map_err(describe_error)?;
@@ -554,9 +565,14 @@ fn append(block: &mut Value, key: &str, text: &str) {
     block[key] = Value::String(alt + text);
 }
 
-/// Baut einen Anthropic-LLM aus der Umgebung: `ANTHROPIC_API_KEY` (Pflicht),
-/// `ANTHROPIC_MODEL` (Default [`ANTHROPIC_DEFAULT_MODEL`]), optional
-/// `ANTHROPIC_BASE_URL` und `ANTHROPIC_EFFORT`.
+pub(super) fn max_tokens_from_env() -> Result<Option<u64>, String> {
+    const KEY: &str = "ANTHROPIC_MAX_TOKENS";
+    super::token_limit(KEY, &std::env::var(KEY).unwrap_or_default())
+}
+
+/// Requires `ANTHROPIC_API_KEY`. Optional settings are `ANTHROPIC_MODEL`
+/// (default [`ANTHROPIC_DEFAULT_MODEL`]), `ANTHROPIC_BASE_URL`,
+/// `ANTHROPIC_EFFORT` and `ANTHROPIC_MAX_TOKENS`.
 pub fn anthropic_from_env() -> Result<AnthropicLlm, String> {
     let get = |k: &str| {
         std::env::var(k)
@@ -567,6 +583,7 @@ pub fn anthropic_from_env() -> Result<AnthropicLlm, String> {
     let key = get("ANTHROPIC_API_KEY").ok_or_else(|| "ANTHROPIC_API_KEY fehlt".to_string())?;
     let model = get("ANTHROPIC_MODEL").unwrap_or_else(|| ANTHROPIC_DEFAULT_MODEL.to_string());
     let mut llm = AnthropicLlm::new(&key, &model);
+    llm.max_tokens = max_tokens_from_env()?;
     if let Some(base) = get("ANTHROPIC_BASE_URL") {
         llm = llm.with_base_url(&base);
     }
@@ -579,6 +596,19 @@ pub fn anthropic_from_env() -> Result<AnthropicLlm, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn token_override_applies_to_stream_and_completion() {
+        let mut llm = AnthropicLlm::new("k", "m");
+        assert_eq!(llm.body(&[], None, true)["max_tokens"], MAX_TOKENS_STREAM);
+        assert_eq!(llm.body(&[], None, false)["max_tokens"], MAX_TOKENS_COMPLETE);
+        assert!(llm.cache_identity().is_none());
+
+        llm.max_tokens = Some(512);
+        assert_eq!(llm.body(&[], None, true)["max_tokens"], 512);
+        assert_eq!(llm.body(&[], None, false)["max_tokens"], 512);
+        assert!(llm.cache_identity().is_some());
+    }
 
     fn feed(state: &mut StreamState, events: &[Value]) -> Vec<Result<Option<Chunk>, String>> {
         events.iter().map(|e| state.handle(e)).collect()
