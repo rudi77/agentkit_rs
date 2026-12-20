@@ -22,6 +22,8 @@ use agentkit::coding::ApproveFn;
 #[cfg(feature = "work")]
 use agentkit::new_cancel;
 
+#[cfg(feature = "work")]
+use super::args::extract_frontend_flags;
 #[cfg(all(feature = "work", feature = "openai"))]
 use super::aufbau::wire_api_error;
 #[cfg(feature = "work")]
@@ -867,95 +869,6 @@ pub(super) fn run_upgrade_cmd(gewuenscht: Option<&str>) -> std::io::Result<()> {
     }
 }
 
-/// Die Flags eines `work`-Aufrufs, die das FRONTEND kennt und
-/// `agentkit_work::cli` nicht (dort wären sie unbekannte Optionen).
-#[cfg(feature = "work")]
-struct WorkFrontendFlags {
-    /// Alles Übrige — geht unverändert an `agentkit_work::cli::dispatch`.
-    rest: Vec<String>,
-    /// `--swarm`/`--no-swarm`; `None` = nicht gesagt. Das `swarm`-Tool der
-    /// Item-Agenten ist Opt-in wie im normalen Lauf; der Schwarm-EXECUTOR
-    /// (`"executor": {"swarm": …}` am Item) bleibt verfügbar, solange nicht
-    /// ausdrücklich `--no-swarm` gesetzt ist — ihn verlangt das Item selbst.
-    swarm: Option<bool>,
-    graph_dir: Option<String>,
-    graph_readonly: bool,
-    /// `--no-graph`: Work-Items laufen ohne Gedächtnis.
-    no_graph: bool,
-    /// `--no-ctx`: Work-Items laufen ohne Kontext-Management.
-    no_ctx: bool,
-    trace_dir: Option<String>,
-    /// Zusätzlicher System-Prompt der Item-Agenten (`--system`/`--system-file`).
-    system: Option<String>,
-    /// Kontext-Management für die Item-Agenten (`--ctx DIR`).
-    ctx: Option<String>,
-    ctx_budget: Option<u32>,
-    /// Arbeits-Scope des Graphen (`--graph-scope ID`) — siehe `graph_run_id`.
-    graph_scope: Option<String>,
-    /// Schreibgeschützte Pfade (`--protect-paths`) für JEDEN Item-Agenten.
-    /// Muss hier durch: Ein Work-Lauf baut je Versuch einen frischen Agenten,
-    /// und eine Sperre, die nur der Einzelagenten-Pfad kennt, gälte dort nicht.
-    protect_paths: Vec<String>,
-}
-
-/// Zieht die Frontend-Flags aus `argv` heraus. `argv` muss bereits durch
-/// [`normalize_args`] gelaufen sein (`--graph=DIR` -> zwei Tokens), sonst
-/// würde `--graph=DIR` nicht erkannt.
-#[cfg(feature = "work")]
-fn extract_frontend_flags(argv: &[String]) -> WorkFrontendFlags {
-    let mut flags = WorkFrontendFlags {
-        rest: Vec::with_capacity(argv.len()),
-        swarm: None,
-        graph_dir: None,
-        graph_readonly: false,
-        no_graph: false,
-        no_ctx: false,
-        trace_dir: None,
-        system: None,
-        ctx: None,
-        ctx_budget: None,
-        graph_scope: None,
-        protect_paths: Vec::new(),
-    };
-    let mut it = argv.iter().cloned();
-    while let Some(a) = it.next() {
-        match a.as_str() {
-            "--swarm" => flags.swarm = Some(true),
-            "--no-swarm" => flags.swarm = Some(false),
-            "--graph" => flags.graph_dir = it.next(),
-            "--graph-readonly" => flags.graph_readonly = true,
-            "--no-graph" => flags.no_graph = true,
-            "--no-ctx" => flags.no_ctx = true,
-            "--graph-scope" => flags.graph_scope = it.next(),
-            "--protect-paths" => {
-                flags.protect_paths = it
-                    .next()
-                    .map(|v| {
-                        v.split(',')
-                            .map(str::trim)
-                            .filter(|s| !s.is_empty())
-                            .map(str::to_string)
-                            .collect()
-                    })
-                    .unwrap_or_default()
-            }
-            "--trace" => flags.trace_dir = it.next(),
-            // Wie im übrigen CLI: `--system-file` sticht `--system`, wenn
-            // beides angegeben ist (letzter gewinnt, weil er später zuweist).
-            "--ctx" => flags.ctx = it.next(),
-            "--ctx-budget" => flags.ctx_budget = it.next().and_then(|v| v.parse().ok()),
-            "--system" => flags.system = it.next(),
-            "--system-file" => match it.next().map(std::fs::read_to_string) {
-                Some(Ok(s)) => flags.system = Some(s),
-                Some(Err(e)) => eprintln!("[WARN] --system-file nicht lesbar: {e}"),
-                None => eprintln!("[WARN] --system-file ohne Pfad"),
-            },
-            _ => flags.rest.push(a),
-        }
-    }
-    flags
-}
-
 /// Baut die [`agentkit_app::FrontendTools`] für einen `work`-Lauf — dieselben
 /// Fähigkeiten wie ein normaler Agentenlauf (Schwarm an, Graph optional über
 /// `--graph DIR`), nur direkt aus den drei Flags statt aus `Args`, weil die
@@ -1139,6 +1052,60 @@ mod tests {
         let ohne = extract_frontend_flags(&args::normalize_args(&v(&["run", "demo"])));
         assert_eq!(ohne.rest, v(&["run", "demo"]));
         assert!(ohne.trace_dir.is_none());
+    }
+
+    #[cfg(feature = "work")]
+    #[test]
+    fn work_frontend_options_match_args_and_pass_other_tokens_through() {
+        let mut argv = v(&[
+            "--no-swarm",
+            "--swarm",
+            "--graph=g",
+            "--graph-readonly",
+            "--graph-scope",
+            "scope",
+            "--no-graph",
+            "--ctx=state",
+            "--ctx-budget",
+            "5000",
+            "--no-ctx",
+            "--trace=out",
+            "--system",
+            "--no-swarm",
+            "--protect-paths= a, ,b ",
+        ]);
+        let parsed = Args::parse(&argv);
+        let rest = v(&["run", "project", "--provider", "demo", "--unknown", "-y"]);
+        argv.extend(rest.clone());
+        let flags = extract_frontend_flags(&args::normalize_args(&argv));
+        assert_eq!(flags.rest, rest);
+        assert_eq!(flags.swarm, parsed.swarm);
+        assert_eq!(flags.graph_dir, parsed.graph);
+        assert_eq!(flags.graph_readonly, parsed.graph_readonly);
+        assert_eq!(flags.graph_scope, parsed.graph_scope);
+        assert_eq!(flags.no_graph, parsed.no_graph);
+        assert_eq!(flags.ctx, parsed.ctx);
+        assert_eq!(flags.ctx_budget, Some(parsed.ctx_budget));
+        assert_eq!(flags.no_ctx, parsed.no_ctx);
+        assert_eq!(flags.trace_dir, parsed.trace);
+        assert_eq!(flags.system, parsed.system);
+        assert_eq!(flags.protect_paths, parsed.protect_paths);
+    }
+
+    #[cfg(feature = "work")]
+    #[test]
+    fn work_keeps_its_lenient_frontend_value_handling() {
+        let flags = extract_frontend_flags(&v(&[
+            "run",
+            "--ctx-budget",
+            "invalid",
+            "--system",
+            "keep",
+            "--system-file",
+        ]));
+        assert_eq!(flags.rest, v(&["run"]));
+        assert_eq!(flags.ctx_budget, None);
+        assert_eq!(flags.system.as_deref(), Some("keep"));
     }
 
     /// Der Befehl eines Plugins nennt sein Plugin, und `Args` übernimmt es —
