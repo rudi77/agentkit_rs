@@ -43,6 +43,13 @@ inputs:
       "true" = run_shell ohne Rückfrage (-y). Im Runner fragt niemand nach —
       ohne das lehnt der Agent jeden Shell-Befehl ab.
     default: "true"
+  scrub-env:
+    description: >-
+      "true" = run_shell and MCP servers do not inherit the provider API keys
+      (AGENTKIT_SCRUB_ENV). Recommended together with allow-shell "true":
+      otherwise a prompt injection can read the keys with `env`. Off by default
+      because a project's own tests may need the same keys.
+    default: "false"
   max-steps:
     description: Maximale Schritte des Agenten-Loops.
     default: "100"
@@ -135,6 +142,7 @@ runs:
         PROVIDER: ${{ inputs.provider }}
         MODEL: ${{ inputs.model }}
         ALLOW_SHELL: ${{ inputs.allow-shell }}
+        AGENTKIT_SCRUB_ENV: ${{ inputs.scrub-env }}
         MAX_STEPS: ${{ inputs.max-steps }}
         TOKEN_LIMIT: ${{ inputs.token-limit }}
         EXTRA_ARGS: ${{ inputs.extra-args }}

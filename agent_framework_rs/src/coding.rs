@@ -2205,12 +2205,16 @@ fn seg_match(pat: &str, s: &str) -> bool {
     p[pi..].iter().all(|ch| *ch == '*')
 }
 
-/// Ein Shell-Kommando plattformübergreifend: PowerShell auf Windows (`pwsh`,
-/// falls installiert, sonst Windows PowerShell), sonst bash. Geteilt von
-/// `run_shell` und den Hooks ([`crate::hooks`]) — beide sollen dieselbe Shell
-/// sprechen, sonst bräuchte ein Hook-Skript eine andere Syntax als ein Befehl
-/// des Agenten.
+/// All model-directed shells use this builder, including background commands.
 pub(crate) fn shell_command(command: &str) -> Command {
+    let mut cmd = user_shell_command(command);
+    scrub_provider_keys(&mut cmd);
+    cmd
+}
+
+/// User-authored hooks and TUI commands keep the original environment.
+/// Use PowerShell on Windows (prefer `pwsh`), otherwise bash.
+pub(crate) fn user_shell_command(command: &str) -> Command {
     if cfg!(windows) {
         // `-NonInteractive`: nie auf eine Eingabe warten, die niemand tätigt.
         let mut c = Command::new(if pwsh_available() {
@@ -2224,6 +2228,35 @@ pub(crate) fn shell_command(command: &str) -> Command {
         let mut c = Command::new("bash");
         c.args(["-c", command]);
         c
+    }
+}
+
+/// Environment variables that carry a provider credential. Only these are
+/// scrubbed: the list is what agentkit itself reads (`config.rs` `MAPPING`).
+const PROVIDER_KEY_VARS: [&str; 3] = [
+    "AZURE_OPENAI_API_KEY",
+    "OPENAI_API_KEY",
+    "ANTHROPIC_API_KEY",
+];
+
+/// Opt-in: with `AGENTKIT_SCRUB_ENV=1` (or `true`) a child process that the
+/// model can steer (`run_shell`, MCP servers) does not inherit the provider
+/// keys. Without it, `run_shell("env")` hands the keys to the model, the trace
+/// and the session, and every MCP server inherits them. Off by default because
+/// a project's own tests may need the same keys. Hooks and the TUI `!` command
+/// run user-written commands and are not scrubbed.
+pub(crate) fn scrub_provider_keys(cmd: &mut Command) {
+    scrub_provider_keys_if(cmd, std::env::var("AGENTKIT_SCRUB_ENV").ok().as_deref());
+}
+
+/// The decision of [`scrub_provider_keys`] with the switch value passed in, so
+/// it is testable without `set_var` (the environment is process-global).
+fn scrub_provider_keys_if(cmd: &mut Command, switch: Option<&str>) {
+    let on = switch.is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"));
+    if on {
+        for var in PROVIDER_KEY_VARS {
+            cmd.env_remove(var);
+        }
     }
 }
 
@@ -2669,6 +2702,92 @@ pub(crate) fn run_with_timeout(
 mod tests {
     use super::*;
     use std::process::Stdio;
+
+    fn env_of(cmd: &Command, var: &str) -> Option<Option<String>> {
+        cmd.get_envs()
+            .find(|(k, _)| *k == std::ffi::OsStr::new(var))
+            .map(|(_, v)| v.map(|v| v.to_string_lossy().into_owned()))
+    }
+
+    /// Off by default: without the switch the child keeps every variable, so a
+    /// project whose own tests need the provider keys is not broken.
+    #[test]
+    fn provider_keys_stay_without_the_scrub_switch() {
+        for switch in [None, Some(""), Some("0"), Some("false")] {
+            let mut cmd = Command::new("true");
+            cmd.env("OPENAI_API_KEY", "dummy");
+            scrub_provider_keys_if(&mut cmd, switch);
+            assert_eq!(
+                env_of(&cmd, "OPENAI_API_KEY"),
+                Some(Some("dummy".to_string())),
+                "switch {switch:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn scrub_switch_removes_exactly_the_provider_keys() {
+        for switch in ["1", "true", "TRUE", " 1 "] {
+            let mut cmd = Command::new("true");
+            cmd.env("OTHER_VAR", "kept");
+            scrub_provider_keys_if(&mut cmd, Some(switch));
+            for var in [
+                "AZURE_OPENAI_API_KEY",
+                "OPENAI_API_KEY",
+                "ANTHROPIC_API_KEY",
+            ] {
+                assert_eq!(env_of(&cmd, var), Some(None), "{var}, switch {switch:?}");
+            }
+            assert_eq!(env_of(&cmd, "OTHER_VAR"), Some(Some("kept".to_string())));
+            // Not a credential: the endpoint is left alone.
+            assert_eq!(env_of(&cmd, "AZURE_OPENAI_ENDPOINT"), None);
+        }
+    }
+
+    #[test]
+    fn only_model_directed_shells_scrub_keys() {
+        // Isolate the switch from other tests in this process.
+        if std::env::var("AGENTKIT_SCRUB_ENV").as_deref() != Ok("1") {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("coding::tests::only_model_directed_shells_scrub_keys")
+                .env("AGENTKIT_SCRUB_ENV", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let model = shell_command("echo ok");
+        let user = user_shell_command("echo ok");
+        for key in PROVIDER_KEY_VARS {
+            assert_eq!(env_of(&model, key), Some(None));
+            assert_eq!(env_of(&user, key), None);
+        }
+    }
+
+    /// End to end through a real shell: the child must not see the key after the
+    /// scrub, and must see it without.
+    #[test]
+    fn shell_child_does_not_see_a_scrubbed_provider_key() {
+        let echo = if cfg!(windows) {
+            "Write-Output \"key=[$env:ANTHROPIC_API_KEY]\""
+        } else {
+            "echo \"key=[$ANTHROPIC_API_KEY]\""
+        };
+        let run = |switch: Option<&str>| {
+            let mut cmd = shell_command(echo);
+            cmd.env("ANTHROPIC_API_KEY", "dummy-secret");
+            scrub_provider_keys_if(&mut cmd, switch);
+            match run_with_timeout(cmd, 30, None) {
+                Ok(RunOutcome::Done(out)) => String::from_utf8_lossy(&out.stdout).into_owned(),
+                _ => panic!("shell did not finish"),
+            }
+        };
+        assert!(run(None).contains("key=[dummy-secret]"));
+        let scrubbed = run(Some("1"));
+        assert!(scrubbed.contains("key=[]"), "{scrubbed}");
+        assert!(!scrubbed.contains("dummy-secret"));
+    }
 
     #[test]
     fn each_shell_prompt_consumes_only_its_own_answer() {

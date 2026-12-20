@@ -348,6 +348,9 @@ impl MCPClient {
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
+        // Before the configured env, so a key the user passes to a server
+        // explicitly still reaches it.
+        crate::coding::scrub_provider_keys(&mut cmd);
         if let Some(env) = env {
             for (k, v) in env {
                 cmd.env(k, v);
