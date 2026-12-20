@@ -206,36 +206,29 @@ impl Inner {
         })
     }
 
-    /// Ein JSON-RPC-Request mit Antwort (blockierend bis zur passenden `id`,
-    /// höchstens aber `timeout`). Die Frist gilt für den GANZEN Request —
-    /// Notifications des Servers verlängern sie nicht.
+    /// Server notifications do not extend the request deadline.
     fn rpc(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
         let sess = self.session.lock().unwrap();
-        // The session mutex allows one request in flight, so this is its id.
-        let id = sess.peer.next_id();
-        // Ein toter Server fällt je nach Timing beim Schreiben (EPIPE) oder erst
-        // beim Lesen auf — `Peer` meldet beides als `Closed`.
-        sess.peer
-            .request(method, params, Some(timeout))
-            .map_err(|e| match e {
-                RpcError::Closed => CLOSED.to_string(),
-                RpcError::Timeout => {
-                    // Tell the server to stop the late work (MCP cancellation).
-                    // `initialize` must never be cancelled, and the server may
-                    // already be gone, so the send is best effort.
-                    if method != "initialize" {
-                        let _ = sess.peer.send(&jsonrpc::notification(
-                            "notifications/cancelled",
-                            json!({"requestId": id, "reason": "timeout"}),
-                        ));
-                    }
-                    format!(
-                        "{TIMEOUT_MARKER} nach {}s bei '{method}'",
-                        timeout.as_secs()
-                    )
-                }
-                RpcError::Remote(err) => err.to_string(),
-            })
+        let peer = &sess.peer;
+        peer.request_with_timeout_handler(method, params, Some(timeout), |id| {
+            // The server might already be gone. Never cancel initialization.
+            if method != "initialize" {
+                let _ = peer.send(&jsonrpc::notification(
+                    "notifications/cancelled",
+                    json!({"requestId": id, "reason": "timeout"}),
+                ));
+            }
+        })
+        .map_err(|e| match e {
+            RpcError::Closed => CLOSED.to_string(),
+            RpcError::Timeout => {
+                format!(
+                    "{TIMEOUT_MARKER} nach {}s bei '{method}'",
+                    timeout.as_secs()
+                )
+            }
+            RpcError::Remote(err) => err.to_string(),
+        })
     }
 
     /// Follow opaque cursors in server order. All pages share the original

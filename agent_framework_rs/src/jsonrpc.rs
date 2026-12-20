@@ -112,6 +112,18 @@ impl Peer {
         params: Value,
         frist: Option<Duration>,
     ) -> Result<Value, RpcError> {
+        self.request_with_timeout_handler(method, params, frist, |_| {})
+    }
+
+    /// The handler gets the id allocated for this request, after its waiter
+    /// has been removed. Peeking at the counter would race with other senders.
+    pub(crate) fn request_with_timeout_handler(
+        &self,
+        method: &str,
+        params: Value,
+        frist: Option<Duration>,
+        on_timeout: impl FnOnce(u64),
+    ) -> Result<Value, RpcError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = channel();
         {
@@ -133,6 +145,7 @@ impl Peer {
                     // Austragen, damit eine späte Antwort ins Leere geht statt
                     // an einen Kanal, den niemand mehr liest.
                     self.pending.lock().unwrap().waiters.remove(&id);
+                    on_timeout(id);
                     return Err(RpcError::Timeout);
                 }
                 Err(RecvTimeoutError::Disconnected) => return Err(RpcError::Closed),
@@ -377,5 +390,17 @@ mod tests {
         );
         assert!(start.elapsed() < Duration::from_secs(5));
         assert!(peer.send(&notification("x", json!({}))).is_err());
+    }
+
+    #[test]
+    fn timeout_handler_gets_the_id_on_the_wire() {
+        let (peer, _input, output) = leitung();
+        let mut cancelled = None;
+        let result = peer.request_with_timeout_handler("a", json!({}), Some(Duration::ZERO), |id| {
+            cancelled = Some(id);
+        });
+        assert_eq!(result, Err(RpcError::Timeout));
+        let sent = output.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(cancelled, sent["id"].as_u64());
     }
 }
