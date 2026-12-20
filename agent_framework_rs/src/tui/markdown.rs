@@ -546,6 +546,43 @@ pub fn nachrichten_zeilen(messages: &[Value], theme: &Theme) -> Vec<Line<'static
         .collect()
 }
 
+/// One row per saved session of the project (`/sessions`), newest first.
+pub fn session_lines(sessions: &[crate::SessionInfo], theme: &Theme) -> Vec<Line<'static>> {
+    let mut out = vec![Line::from(vec![
+        Span::styled("  ✦ ", bold(theme.accent)),
+        Span::styled("Sessions of this project", bold(theme.text)),
+    ])];
+    for (n, s) in sessions.iter().enumerate() {
+        let turns = if s.turns == 1 { "turn " } else { "turns" };
+        out.push(Line::from(vec![
+            Span::styled(format!("   {:>3}  ", n + 1), fg(theme.muted)),
+            Span::styled(
+                format!("{:<14} ", crate::relatives_alter(s.modified)),
+                fg(theme.text_dim),
+            ),
+            Span::styled(format!("{:>3} {turns}  ", s.turns), fg(theme.cyan)),
+            Span::styled(s.title.clone(), fg(theme.text)),
+        ]));
+    }
+    out
+}
+
+/// One row per user turn of the conversation (`/rewind`, `/fork`): the
+/// 1-based turn number and the start of the user message.
+pub fn turn_lines(turn_texts: &[String], theme: &Theme) -> Vec<Line<'static>> {
+    let mut out = vec![Line::from(vec![
+        Span::styled("  ✦ ", bold(theme.accent)),
+        Span::styled("Turns", bold(theme.text)),
+    ])];
+    for (n, text) in turn_texts.iter().enumerate() {
+        out.push(Line::from(vec![
+            Span::styled(format!("   {:>3}  ", n + 1), fg(theme.cyan)),
+            Span::styled(einzeilig(text, 90), fg(theme.text)),
+        ]));
+    }
+    out
+}
+
 /// Kürzt Text auf eine Zeile: Zeilenumbrüche werden zu „⏎", zu langes gekappt.
 pub fn einzeilig(text: &str, max: usize) -> String {
     let flach: String = text
@@ -1207,5 +1244,32 @@ mod tests {
         assert_eq!(lines[3].spans[1].content, " e\u{301}  ");
         assert_eq!(lines[3].spans[3].content, "   ");
         assert!(lines.iter().all(|line| line.width() == 10));
+    }
+
+    #[test]
+    fn session_and_turn_lists_show_one_row_per_entry() {
+        let theme = Theme::default();
+        let text = |lines: &[Line]| -> Vec<String> {
+            lines
+                .iter()
+                .map(|l| l.spans.iter().map(|s| s.content.as_ref()).collect())
+                .collect()
+        };
+
+        let sessions = vec![crate::SessionInfo {
+            path: "a.json".into(),
+            modified: std::time::SystemTime::now(),
+            turns: 1,
+            title: "fix the build".to_string(),
+        }];
+        let rows = text(&session_lines(&sessions, &theme));
+        assert_eq!(rows.len(), 2);
+        assert!(rows[1].contains("1 turn") && rows[1].contains("fix the build"));
+
+        let turns = vec!["first\nline two".to_string(), "second".to_string()];
+        let rows = text(&turn_lines(&turns, &theme));
+        assert_eq!(rows.len(), 3);
+        assert!(rows[1].contains("1  first⏎line two"), "{}", rows[1]);
+        assert!(rows[2].contains("2  second"));
     }
 }

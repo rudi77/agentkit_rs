@@ -126,6 +126,24 @@ fn sweep_in(sessions: &Path, ctx: &Path) -> usize {
     entfernt
 }
 
+/// A file name for the branch that `/fork` saves before rewinding to `turn`
+/// that does not exist yet in the current directory. Without the collision
+/// check a second fork at the same turn would overwrite the first one, in a
+/// command whose whole purpose is to keep the old branch.
+pub fn free_fork_path(turn: usize) -> String {
+    let candidate = format!("agentkit-ast-zug{turn}.json");
+    if !Path::new(&candidate).exists() {
+        return candidate;
+    }
+    for n in 2..100 {
+        let candidate = format!("agentkit-ast-zug{turn}-{n}.json");
+        if !Path::new(&candidate).exists() {
+            return candidate;
+        }
+    }
+    candidate
+}
+
 /// Alle Sitzungen dieses Projekts, **neueste zuerst**.
 pub fn list_sessions(workspace: &str) -> Vec<SessionInfo> {
     let Some(dir) = project_dir(workspace) else {
