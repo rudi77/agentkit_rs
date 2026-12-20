@@ -386,16 +386,22 @@ pub fn broken_documents(root: &Path) -> Result<Vec<(std::path::PathBuf, GraphErr
         .collect())
 }
 
-/// Renames every document [`load`] would reject to `<name>.md.broken` (or
+/// Renames confirmed documents still rejected by [`load`] to `<name>.md.broken` (or
 /// `.broken.2`, … when that name is taken) and returns the new paths. The
 /// extension takes the file out of the scan without deleting anything;
 /// renaming it back undoes the step. The caller holds the commit lock.
-pub fn quarantine_broken_documents(root: &Path) -> Result<Vec<std::path::PathBuf>, GraphError> {
+pub fn quarantine_broken_documents(
+    root: &Path,
+    confirmed: &BTreeSet<std::path::PathBuf>,
+) -> Result<Vec<std::path::PathBuf>, GraphError> {
     let mut moved = Vec::new();
     for (path, _) in broken_documents(root)? {
+        if !confirmed.contains(&path) {
+            continue;
+        }
         let mut target = path.with_extension("md.broken");
         let mut n = 2;
-        while target.exists() {
+        while target.exists() || target.is_symlink() {
             target = path.with_extension(format!("md.broken.{n}"));
             n += 1;
         }

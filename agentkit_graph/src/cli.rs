@@ -438,14 +438,21 @@ fn quarantine(cli: &mut GraphCli, out: &mut dyn Write) -> Result<(), String> {
     let mut bundles = vec![("Projekt", cli.project_dir.clone())];
     bundles.extend(cli.user_dir.clone().map(|dir| ("Benutzer", dir)));
     let mut broken = Vec::new();
+    let mut repairs = Vec::new();
     for (label, dir) in &bundles {
         // Same rule as `GraphStore::quarantine_broken_documents`: without an
         // index the directory is not a bundle, so nothing is named or moved.
         if !dir.join(crate::BUNDLE_INDEX).exists() {
             continue;
         }
-        for (path, _) in crate::okf::bundle::broken_documents(dir).unwrap_or_default() {
+        let documents = crate::okf::bundle::broken_documents(dir).map_err(|e| e.to_string())?;
+        let mut paths = std::collections::BTreeSet::new();
+        for (path, _) in documents {
             broken.push(format!("{label}: {}", path.display()));
+            paths.insert(path);
+        }
+        if !paths.is_empty() {
+            repairs.push((dir, paths));
         }
     }
     if broken.is_empty() {
@@ -459,8 +466,9 @@ fn quarantine(cli: &mut GraphCli, out: &mut dyn Write) -> Result<(), String> {
             broken.join("\n")
         ),
     )?;
-    for (_, dir) in &bundles {
-        for moved in GraphStore::quarantine_broken_documents(dir).map_err(|e| e.to_string())? {
+    for (dir, paths) in repairs {
+        let moved = GraphStore::quarantine_broken_documents(dir, &paths);
+        for moved in moved.map_err(|e| e.to_string())? {
             writeln!(out, "Quarantined: {}", moved.display()).map_err(io)?;
         }
     }

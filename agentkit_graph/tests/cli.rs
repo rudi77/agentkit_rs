@@ -374,3 +374,33 @@ fn doctor_repair_ignores_a_directory_without_bundle_index() {
     assert!(output.contains("No unreadable documents"), "{output}");
     assert!(one.exists() && two.exists());
 }
+
+#[test]
+fn repair_only_moves_confirmed_documents_that_are_still_broken() {
+    let env = Umgebung::neu("repair_race");
+    lerne(&env.projekt(), "A", "uses", "B");
+    let (one, two) = plant_empty_documents(&env.projekt());
+    let late = one.with_file_name("late.md");
+    let mut confirm = |question: &str| {
+        assert!(question.contains("one.md") && question.contains("two.md"));
+        std::fs::write(&one, "Repaired while waiting for confirmation").unwrap();
+        std::fs::write(&late, "").unwrap();
+        true
+    };
+    let mut out = Vec::new();
+    let result = dispatch(
+        &["doctor".into(), "--repair".into()],
+        &mut GraphCli {
+            project_dir: env.projekt(),
+            user_dir: None,
+            human: Actor::human("dana"),
+            owner_key: Some(env.schluessel.clone()),
+            confirm: &mut confirm,
+        },
+        &mut out,
+    );
+    assert!(one.exists() && late.exists());
+    assert!(two.with_extension("md.broken").exists());
+    assert!(result.is_err());
+    assert!(String::from_utf8(out).unwrap().contains("late.md"));
+}
