@@ -56,7 +56,14 @@ struct ParsedLine {
     #[serde(rename = "at")]
     _at: u64,
     event: Option<WorkEvent>,
+    #[serde(default, deserialize_with = "present_snapshot")]
     snapshot: Option<WorkState>,
+}
+
+// A missing snapshot allows an event. An explicit null is a corrupt
+// checkpoint, even if the same line also includes a valid event.
+fn present_snapshot<'de, D: serde::Deserializer<'de>>(d: D) -> Result<Option<WorkState>, D::Error> {
+    WorkState::deserialize(d).map(Some)
 }
 
 /// Eine geparste Zeile — entweder ein Ereignis oder ein Snapshot.
@@ -387,9 +394,11 @@ enum LineError {
 /// when the rest of the line does not fit this version's types.
 fn parse_line(raw: &str) -> Result<Line, LineError> {
     let parsed = match serde_json::from_str::<ParsedLine>(raw) {
-        Ok(parsed) => parsed,
-        Err(e) if e.is_data() => return Err(data_error(raw, &e)),
-        Err(e) => return Err(LineError::Truncated(format!("not valid JSON: {e}"))),
+        // Serde also accepts positional arrays for structs. Journal records
+        // have always required a JSON object with a named schema version.
+        Ok(parsed) if raw.trim_start().starts_with('{') => parsed,
+        Ok(_) => return Err(LineError::Broken("expected a journal object".to_string())),
+        Err(e) => return Err(line_error(raw, &e)),
     };
     if parsed.schema_version != SCHEMA_VERSION {
         return Err(unknown_version(&parsed.schema_version));
@@ -411,19 +420,17 @@ fn parse_line(raw: &str) -> Result<Line, LineError> {
     }
 }
 
-/// Valid JSON that does not fit [`ParsedLine`]: name the schema version first,
-/// because a newer writer may well have changed the shape of its lines.
-fn data_error(raw: &str, parse_error: &serde_json::Error) -> LineError {
-    #[derive(Deserialize)]
-    struct Header {
-        schema_version: String,
-    }
-    match serde_json::from_str::<Header>(raw) {
-        Ok(header) if header.schema_version != SCHEMA_VERSION => {
-            unknown_version(&header.schema_version)
-        }
-        Ok(_) => LineError::Broken(parse_error.to_string()),
-        Err(_) => LineError::Broken("field 'schema_version' missing".to_string()),
+/// A typed parser can fail on a field before reaching a torn tail. Check
+/// syntax separately on the error path only, before deciding to truncate.
+fn line_error(raw: &str, parse_error: &serde_json::Error) -> LineError {
+    let value = match serde_json::from_str::<serde_json::Value>(raw) {
+        Ok(value) => value,
+        Err(e) => return LineError::Truncated(format!("not valid JSON: {e}")),
+    };
+    match value.get("schema_version").and_then(|v| v.as_str()) {
+        Some(version) if version != SCHEMA_VERSION => unknown_version(version),
+        Some(_) => LineError::Broken(parse_error.to_string()),
+        None => LineError::Broken("field 'schema_version' missing".to_string()),
     }
 }
 
@@ -552,6 +559,24 @@ mod tests {
             panic!("expected a broken line, not a truncated one");
         };
         assert!(msg.contains("schema_version '2'"), "{msg}");
+    }
+
+    #[test]
+    fn a_null_snapshot_must_not_fall_back_to_an_event() {
+        let line = json!({
+            "schema_version": SCHEMA_VERSION,
+            "seq": 7,
+            "at": 3,
+            "event": WorkEvent::CheckpointCreated { seq: 7, at_ms: 3 },
+            "snapshot": null
+        });
+        assert!(matches!(error_of(&line.to_string()), LineError::Broken(_)));
+    }
+
+    #[test]
+    fn a_field_error_does_not_hide_a_torn_tail() {
+        let raw = r#"{"schema_version":"1","seq":"wrong","event":"#;
+        assert!(matches!(error_of(raw), LineError::Truncated(_)));
     }
 
     #[test]
