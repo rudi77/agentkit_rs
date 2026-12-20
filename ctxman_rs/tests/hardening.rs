@@ -152,3 +152,33 @@ fn lookup_works_after_restoring_a_snapshot() {
         Err(CtxmanError::SegmentNotFound { id }) if id == missing
     ));
 }
+
+#[test]
+fn archived_render_cannot_change_the_turn_or_record_events() {
+    let mut session = new_session();
+    user(&mut session, "hello");
+    session.archive().unwrap();
+    let turn = session.session().current_turn();
+    let events = session.events().len();
+
+    for turn_advance in [true, false] {
+        let result = session.render(ctxman::RenderOptions {
+            turn_advance,
+            ..Default::default()
+        });
+        assert!(matches!(result, Err(CtxmanError::SessionArchived)));
+    }
+    assert_eq!(session.session().current_turn(), turn);
+    assert_eq!(session.events().len(), events);
+}
+
+#[test]
+fn snapshot_cannot_shadow_another_segment_with_the_same_id() {
+    let mut session = new_session();
+    user(&mut session, "hello");
+    let mut snapshot = session.snapshot();
+    snapshot.segments.push(snapshot.segments[0].clone());
+
+    let result = ContextSession::from_snapshot(snapshot, CtxmanServices::default());
+    assert!(matches!(result, Err(CtxmanError::Snapshot(_))));
+}

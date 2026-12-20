@@ -72,6 +72,10 @@ impl ContextSession {
             services,
         };
         session.reindex_segments();
+        // A duplicate would leave a renderable segment unreachable by id.
+        if session.segment_index.len() != session.segments.len() {
+            return Err(CtxmanError::Snapshot("duplicate segment id".into()));
+        }
         Ok(session)
     }
 

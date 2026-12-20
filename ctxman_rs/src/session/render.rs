@@ -54,6 +54,8 @@ impl ContextSession {
     /// Rendert den aktuellen Context deterministisch (Spec §4.6, I3–I5) und führt die
     /// Watermark-Aktionen des Hot Path aus (Spec §3.1).
     pub fn render(&mut self, options: RenderOptions) -> Result<RenderOutput, CtxmanError> {
+        // Even a render without turn advancement records events and can evict segments.
+        self.ensure_active()?;
         let adapter = adapter_for(&options.provider)
             .ok_or_else(|| CtxmanError::UnknownProvider(options.provider.clone()))?;
 
