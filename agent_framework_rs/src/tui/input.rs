@@ -347,25 +347,32 @@ impl InputBuffer {
         for line in self.chars.split(|&c| c == '\n') {
             let mut row = String::new();
             let mut row_w = 0;
-            for i in 0..=line.len() {
-                let w = line.get(i).map_or(0, |&c| column_width(c));
-                // A char that does not fit starts the next row; an empty row
-                // takes it anyway (a char wider than the field cannot loop).
+            // Match the terminal renderer: accents and joined emoji belong to
+            // the same cell(s) as their base, even at the right margin.
+            let span = Span::raw(line.iter().collect::<String>());
+            let mut index = start;
+            for glyph in span.styled_graphemes(ratatui::style::Style::default()) {
+                let w = Span::raw(glyph.symbol).width();
                 if row_w > 0 && row_w + w > avail {
                     rows.push(std::mem::take(&mut row));
                     row_w = 0;
                 }
-                if start + i == self.cursor {
+                let next = index + glyph.symbol.chars().count();
+                if (index..next).contains(&self.cursor) {
                     cursor_row = rows.len();
                     cursor_col = row_w;
                 }
-                let Some(&c) = line.get(i) else { break };
-                row.push(c);
+                index = next;
+                row.push_str(glyph.symbol);
                 row_w += w;
                 if row_w >= avail {
                     rows.push(std::mem::take(&mut row));
                     row_w = 0;
                 }
+            }
+            if self.cursor == index {
+                cursor_row = rows.len();
+                cursor_col = row_w;
             }
             rows.push(row);
             start += line.len() + 1;
@@ -376,11 +383,6 @@ impl InputBuffer {
             cursor_col,
         }
     }
-}
-
-/// Terminal columns of one char (0 for combining marks, 2 for wide glyphs).
-fn column_width(c: char) -> usize {
-    Span::raw(c.encode_utf8(&mut [0; 4]) as &str).width()
 }
 
 /// Verlauf abgeschickter Prompts für `↑`/`↓`-Navigation (inkl. Sicherung des
@@ -456,6 +458,23 @@ impl PromptHistory {
         } else {
             self.pos = None;
             Some(std::mem::take(&mut self.draft))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_keeps_combining_marks_and_joined_emoji_on_their_base_row() {
+        let mut input = InputBuffer::default();
+        for glyph in ["e\u{301}", "👩\u{200d}💻"] {
+            input.set_text(&format!("{glyph}x"));
+            let layout = input.layout(Span::raw(glyph).width());
+            assert_eq!(layout.rows[0], glyph);
+            assert_eq!(layout.rows[1], "x");
+            assert_eq!(layout.cursor_row, layout.rows.len() - 1);
         }
     }
 }
