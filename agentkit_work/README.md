@@ -31,6 +31,8 @@ agentkit work run graceful-swarm-shutdown -y --parallel 4   # … mit bis zu vie
 agentkit work status graceful-swarm-shutdown      # Was ist offen? Was blockiert?
 agentkit work watch graceful-swarm-shutdown       # Live-Ansicht in einem ZWEITEN Terminal
 agentkit work resume graceful-swarm-shutdown      # nach Absturz oder Pause weiter
+agentkit work add-items graceful-swarm-shutdown --items more.json   # Items nachlegen
+agentkit work cancel graceful-swarm-shutdown      # Lauf endgültig abbrechen
 ```
 
 Ablage, komplett unter dem Workspace:
@@ -1019,6 +1021,14 @@ Müll für jeden nachgeschalteten Konsumenten.
   laufenden Items liegen; der nächste Versuch übernimmt sie.
 - **`work pause` wirkt nur auf einen nicht laufenden Lauf.** Einen laufenden Vordergrund-Run
   pausiert man mit Ctrl-C; prozessübergreifendes Pausieren bräuchte Polling.
+- **`work cancel` and `work add-items` (items can only be added).** `cancel` journals
+  `RunCanceled` for the latest run: every open item becomes `Canceled` for good, `run` refuses the
+  run afterwards. It takes the project lock like every writer, so it fails while a `work run` is
+  alive instead of pulling workers from under it; stop that run with Ctrl-C first. Worktrees of
+  items that were running stay behind (see "Ein Worktree bleibt liegen"). `add-items` appends the
+  entries of an `--items` file to the latest run through the same loader as `create --items`
+  (`depends_on` may also name existing items); a completed or canceled run refuses it. Editing or
+  deleting an item has no CLI verb: it would need new journal events, so it is not built yet.
 - **Kein `fsync` beim Anhängen.** Das Journal wird geschrieben und geflusht, aber nicht
   synchronisiert — ein Stromausfall kann die letzte Zeile abschneiden. Jede Zeile entsteht samt
   Umbruch in EINEM Schreibvorgang; eine abgeschnittene letzte Zeile wird beim Öffnen erkannt und

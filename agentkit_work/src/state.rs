@@ -363,7 +363,18 @@ impl WorkState {
                     .map(|i| i.id.clone())
                     .collect();
                 for id in canceled {
-                    self.leases.remove(&id);
+                    // After a crash the lease may still point to a running
+                    // attempt. Once canceled, recovery will never see it.
+                    let Some(lease) = self.leases.remove(&id) else {
+                        continue;
+                    };
+                    let Some(attempt) = self.attempts.get_mut(&lease.attempt_id) else {
+                        continue;
+                    };
+                    if attempt.status == crate::model::AttemptStatus::Running {
+                        attempt.status = crate::model::AttemptStatus::Interrupted;
+                        attempt.finished_at_ms = Some(*at_ms);
+                    }
                 }
             }
             WorkEvent::ClaimsRecorded {
