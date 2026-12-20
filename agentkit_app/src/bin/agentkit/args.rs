@@ -359,16 +359,10 @@ impl Args {
                     opt.namen[0]
                 );
             }
-            let wert = match opt.wert {
-                Wert::Ohne => None,
-                Wert::Pflicht => Some(
-                    it.next()
-                        .cloned()
-                        .ok_or_else(|| format!("Option {arg} braucht einen Wert."))?,
-                ),
-                // Das nächste Token gehört nur dazu, wenn es kein weiteres Flag ist.
-                Wert::Optional => it.next_if(|s| !s.starts_with('-')).cloned(),
-            };
+            let wert = opt.take_value(&mut it);
+            if matches!(opt.wert, Wert::Pflicht) && wert.is_none() {
+                return Err(format!("Option {arg} braucht einen Wert."));
+            }
             let hat_wert = wert.is_some();
             // Bei `Wert::Pflicht` ist `wert` immer gesetzt; `v` erspart das
             // Auspacken in jedem Arm.
@@ -469,14 +463,7 @@ impl Args {
                 OptId::NoGraph => a.no_graph = true,
                 OptId::Consolidate => a.consolidate = true,
                 OptId::GraphScope => a.graph_scope = Some(v),
-                OptId::ProtectPaths => {
-                    a.protect_paths = v
-                        .split(',')
-                        .map(str::trim)
-                        .filter(|s| !s.is_empty())
-                        .map(str::to_string)
-                        .collect()
-                }
+                OptId::ProtectPaths => a.protect_paths = parse_protect_paths(&v),
                 OptId::AllowRead => {
                     if !v.is_empty() {
                         a.allow_read.push(v);
@@ -508,10 +495,7 @@ impl Args {
                 OptId::Output => a.output = Some(v),
                 OptId::Quiet => a.quiet = true,
                 OptId::System => a.system = Some(v),
-                OptId::SystemFile => match std::fs::read_to_string(&v) {
-                    Ok(s) => a.system = Some(s),
-                    Err(e) => eprintln!("[WARN] --system-file nicht lesbar: {e}"),
-                },
+                OptId::SystemFile => load_system_file(&mut a.system, &v),
                 // Bereits vor der Schleife angewandt — hier nur den Wert konsumieren.
                 OptId::Profile => {}
             }
@@ -671,6 +655,37 @@ pub(super) struct Opt {
     werte: &'static [&'static str],
 }
 
+impl Opt {
+    /// Share arity and token consumption. The caller decides how to report
+    /// missing values because the main CLI and work have different contracts.
+    fn take_value(
+        &self,
+        it: &mut std::iter::Peekable<std::slice::Iter<'_, String>>,
+    ) -> Option<String> {
+        match self.wert {
+            Wert::Ohne => None,
+            Wert::Pflicht => it.next().cloned(),
+            Wert::Optional => it.next_if(|s| !s.starts_with('-')).cloned(),
+        }
+    }
+}
+
+fn parse_protect_paths(value: &str) -> Vec<String> {
+    value
+        .split(',')
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_string)
+        .collect()
+}
+
+fn load_system_file(system: &mut Option<String>, path: &str) {
+    match std::fs::read_to_string(path) {
+        Ok(text) => *system = Some(text),
+        Err(e) => eprintln!("[WARN] --system-file nicht lesbar: {e}"),
+    }
+}
+
 use Sicht::{Hilfe, Versteckt};
 use Wert::{Ohne, Optional, Pflicht};
 
@@ -770,6 +785,67 @@ fn check_value(opt: &Opt, raw: &str, normalized: &str, what: &str) -> Result<(),
 /// Die Zeile zu einem Optionsnamen (`None`: keine Option des Hauptparsers).
 fn finde(name: &str) -> Option<&'static Opt> {
     OPTIONEN.iter().find(|o| o.namen.contains(&name))
+}
+
+/// Options consumed by the executable before dispatch to `agentkit_work`.
+#[cfg(feature = "work")]
+#[derive(Default)]
+pub(super) struct WorkFrontendFlags {
+    pub(super) rest: Vec<String>,
+    /// Only explicit `--no-swarm` also disables the item-level swarm executor.
+    pub(super) swarm: Option<bool>,
+    pub(super) graph_dir: Option<String>,
+    pub(super) graph_readonly: bool,
+    pub(super) no_graph: bool,
+    pub(super) no_ctx: bool,
+    pub(super) trace_dir: Option<String>,
+    pub(super) system: Option<String>,
+    pub(super) ctx: Option<String>,
+    pub(super) ctx_budget: Option<u32>,
+    pub(super) graph_scope: Option<String>,
+    /// Applied to every fresh agent built for an item attempt.
+    pub(super) protect_paths: Vec<String>,
+}
+
+/// Extract frontend flags from normalized work arguments. Only the selected
+/// options consume values here. Keep everything else in order for the work
+/// parser, including options it will reject.
+#[cfg(feature = "work")]
+pub(super) fn extract_frontend_flags(argv: &[String]) -> WorkFrontendFlags {
+    let mut flags = WorkFrontendFlags {
+        rest: Vec::with_capacity(argv.len()),
+        ..Default::default()
+    };
+    let mut it = argv.iter().peekable();
+    while let Some(arg) = it.next() {
+        let Some(opt) = finde(arg) else {
+            flags.rest.push(arg.clone());
+            continue;
+        };
+        let mut value = || opt.take_value(&mut it);
+        match opt.id {
+            OptId::Swarm => flags.swarm = Some(true),
+            OptId::NoSwarm => flags.swarm = Some(false),
+            OptId::Graph => flags.graph_dir = value(),
+            OptId::GraphReadonly => flags.graph_readonly = true,
+            OptId::NoGraph => flags.no_graph = true,
+            OptId::NoCtx => flags.no_ctx = true,
+            OptId::GraphScope => flags.graph_scope = value(),
+            OptId::ProtectPaths => {
+                flags.protect_paths = parse_protect_paths(&value().unwrap_or_default())
+            }
+            OptId::Trace => flags.trace_dir = value(),
+            OptId::Ctx => flags.ctx = value(),
+            OptId::CtxBudget => flags.ctx_budget = value().and_then(|v| v.parse().ok()),
+            OptId::System => flags.system = value(),
+            OptId::SystemFile => match value() {
+                Some(path) => load_system_file(&mut flags.system, &path),
+                None => eprintln!("[WARN] --system-file ohne Pfad"),
+            },
+            _ => flags.rest.push(arg.clone()),
+        }
+    }
+    flags
 }
 
 /// Prozess-Kommandos, die `main` vor dem Parsen abfängt.
