@@ -218,22 +218,20 @@ function Install-FromRelease {
     try {
         Invoke-WebRequest -Uri $url -OutFile $tmp -UseBasicParsing
     } catch {
-        # Releases bis v0.10.0 kannten nur ein Windows-Asset, und zwar unter altem Namen.
-        # Wer eine solche Version pinnt, soll nicht ins Leere laufen.
-        $legacy = 'agentkit-rust-windows-x86_64.exe'
-        if (-not $NoTui) {
-            try {
-                Write-Warn2 "$Asset nicht gefunden — versuche $legacy (Release vor v0.11.0) …"
-                Invoke-WebRequest -Uri (Get-AssetUrl $legacy) -OutFile $tmp -UseBasicParsing
-                Move-Item -Force $tmp $ExePath
-                Write-Ok "Installiert: $ExePath"
-                return
-            } catch { }
+        # Older Windows releases used a different asset name. Only a missing
+        # asset warrants a fallback. Both names share the verification path.
+        if ($NoTui -or -not $_.Exception.Response -or [int]$_.Exception.Response.StatusCode -ne 404) {
+            Remove-Item $tmp -ErrorAction SilentlyContinue
+            throw
         }
-        Remove-Item $tmp -ErrorAction SilentlyContinue
-        throw "Download fehlgeschlagen ($url): $($_.Exception.Message)`n" +
-              "  Gibt es ein Release mit diesem Asset? Sonst aus dem Quellcode bauen:`n" +
-              "  & ([scriptblock]::Create((irm https://raw.githubusercontent.com/$Repo/main/scripts/agentkit_setup.ps1))) -FromSource"
+        $Asset = 'agentkit-rust-windows-x86_64.exe'
+        Write-Warn2 "Trying the legacy asset $Asset (releases before v0.11.0)."
+        try {
+            Invoke-WebRequest -Uri (Get-AssetUrl $Asset) -OutFile $tmp -UseBasicParsing
+        } catch {
+            Remove-Item $tmp -ErrorAction SilentlyContinue
+            throw
+        }
     }
     try {
         Confirm-AssetChecksum $tmp $Asset

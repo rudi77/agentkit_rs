@@ -100,10 +100,11 @@ runs:
         # Verify the download against the release's SHA256SUMS before it runs.
         # Releases that predate the file (HTTP 404) only get a warning; any other
         # failure to fetch it, a missing entry or a mismatch aborts.
-        status="$(curl -sSL --retry 3 -o "$dir/SHA256SUMS" -w '%{http_code}' "$base/SHA256SUMS" || true)"
+        status="$(curl -sSL --retry 3 -o "$dir/SHA256SUMS" -w '%{http_code}' "$base/SHA256SUMS")"
         if [ "$status" = "200" ]; then
           expected="$(awk -v a="$asset" '{ n = $2; sub(/^\*/, "", n) } n == a { print $1; exit }' "$dir/SHA256SUMS")"
-          actual="$(sha256sum "$dir/$exe" | cut -d' ' -f1)"
+          # Reading stdin avoids the escape prefix for Windows paths with backslashes.
+          actual="$(sha256sum < "$dir/$exe" | cut -d' ' -f1)"
           if [ -z "$expected" ]; then
             echo "::error::SHA256SUMS of the release has no entry for $asset."
             exit 1

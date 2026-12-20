@@ -84,3 +84,22 @@ fn setup_script_verifies_the_download_before_it_installs_it() {
         "the examples archive is verified too"
     );
 }
+
+#[test]
+fn legacy_setup_download_uses_the_same_verification_path() {
+    let ps1 = repo_file("scripts/agentkit_setup.ps1");
+    let fallback = pos(&ps1, "agentkit-rust-windows-x86_64.exe");
+    let verify = pos(&ps1, "Confirm-AssetChecksum $tmp $Asset");
+    let first_install = pos(&ps1, "Move-Item -Force $tmp $ExePath");
+    assert!(fallback < verify && verify < first_install);
+}
+
+#[test]
+fn action_propagates_checksum_transfer_errors() {
+    let yml = repo_file("action.yml");
+    let fetch = yml
+        .lines()
+        .find(|line| line.contains("curl") && line.contains("SHA256SUMS"))
+        .unwrap();
+    assert!(!fetch.contains("|| true"));
+}
