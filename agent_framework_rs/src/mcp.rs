@@ -345,10 +345,12 @@ struct ServerHandshake {
 }
 
 impl ServerHandshake {
-    /// Reads an `InitializeResult`. Lenient on purpose: a missing `protocolVersion`
-    /// or `capabilities` is accepted (not every server fills them in); only a
-    /// version that is present and unsupported ends the connection.
+    /// Legacy servers can omit `protocolVersion` and `capabilities` or send
+    /// null for either. The result itself must still be an object.
     fn parse(result: &Value) -> Result<Self, String> {
+        if !result.is_object() {
+            return Err("MCP initialize result must be an object".to_string());
+        }
         let protocol_version = match result.get("protocolVersion") {
             None | Some(Value::Null) => None,
             Some(Value::String(v)) if SUPPORTED_PROTOCOL_VERSIONS.contains(&v.as_str()) => {
@@ -372,14 +374,10 @@ impl ServerHandshake {
         })
     }
 
-    /// `false` only when the server sent a `capabilities` object without `tools`:
-    /// it then declares that it has none, and `tools/list` is skipped. Without a
-    /// `capabilities` object the server says nothing, so the client asks as before.
+    /// An explicit capability requires an object, even if it is empty.
+    /// Only servers without capabilities get the legacy fallback.
     fn offers_tools(&self) -> bool {
-        match &self.capabilities {
-            Value::Object(caps) => caps.contains_key("tools"),
-            _ => true,
-        }
+        self.capabilities.is_null() || self.capabilities["tools"].is_object()
     }
 }
 
@@ -443,8 +441,7 @@ impl MCPClient {
         })
     }
 
-    /// The protocol version the server answered `initialize` with (always one of
-    /// [`SUPPORTED_PROTOCOL_VERSIONS`]); `None` when it did not name one.
+    /// The supported protocol version returned by `initialize`, or `None` when omitted.
     pub fn protocol_version(&self) -> Option<&str> {
         self.handshake.protocol_version.as_deref()
     }
@@ -2027,5 +2024,16 @@ done"#;
         assert!(client.tools.is_empty());
         assert!(client.schemas().is_empty());
         assert_eq!(client.server_capabilities(), &json!({"prompts": {}}));
+    }
+
+    #[test]
+    fn malformed_initialize_result_cannot_enable_tool_listing() {
+        for result in [json!(null), json!([]), json!("ok")] {
+            assert!(ServerHandshake::parse(&result).is_err());
+        }
+        for caps in [json!({"tools": false}), json!({"tools": null}), json!([])] {
+            let hs = ServerHandshake::parse(&json!({"capabilities": caps})).unwrap();
+            assert!(!hs.offers_tools());
+        }
     }
 }
