@@ -61,7 +61,7 @@ pub(crate) enum RpcError {
 struct Pending {
     waiters: HashMap<u64, Sender<Value>>,
     closed: bool,
-    /// Lines that were not JSON, skipped by the reader: how many, and the
+    /// Invalid protocol lines skipped by the reader: how many, and the
     /// first one (cut short) as a clue for the error text of a failed request.
     invalid: Option<(usize, String)>,
 }
@@ -95,7 +95,7 @@ impl Peer {
         self.next_id.load(Ordering::SeqCst)
     }
 
-    /// How many lines the other side wrote that were not JSON (the reader
+    /// How many invalid protocol lines the other side wrote (the reader
     /// skips them), with the first one cut to 80 characters. `None` if there
     /// was none.
     pub(crate) fn invalid_lines(&self) -> Option<(usize, String)> {
@@ -147,7 +147,7 @@ impl Peer {
 /// Reads the other side's lines on a thread of its own. A response (no
 /// `method`) goes to the request waiting with its `id`, or nowhere if nobody
 /// waits; requests and notifications of the other side go to `inbound`, and
-/// are dropped without it. A line that is not JSON is skipped and counted
+/// are dropped without it. Invalid protocol lines are skipped and counted
 /// (see [`Peer::invalid_lines`]); blank lines are skipped silently.
 ///
 /// Ends with the input (or when `inbound` has no reader left, or the last
@@ -168,7 +168,14 @@ pub(crate) fn spawn_reader(
             if Arc::strong_count(&pending) == 1 {
                 break;
             }
-            let Ok(msg) = serde_json::from_str::<Value>(&line) else {
+            // Some servers log JSON on stdout. A log entry can share a request
+            // id, but it must never consume the waiter for the real reply.
+            let parsed = serde_json::from_str::<Value>(&line).ok();
+            let Some(msg) = parsed.filter(|msg| {
+                msg.get("method").is_some()
+                    || (msg.get("id").is_some()
+                        && (msg.get("result").is_some() != msg.get("error").is_some()))
+            }) else {
                 if !line.trim().is_empty() {
                     pending
                         .lock()
@@ -367,5 +374,18 @@ mod tests {
             .unwrap();
         assert_eq!(own.join().unwrap(), Ok(json!(1)));
         assert_eq!(peer.invalid_lines(), Some((2, "x".repeat(80))));
+    }
+
+    #[test]
+    fn json_log_with_a_matching_id_does_not_consume_the_reply() {
+        let (peer, input, output) = leitung();
+        let other = peer.clone();
+        let call = std::thread::spawn(move || other.request("a", json!({}), None));
+        let id = output.recv_timeout(Duration::from_secs(10)).unwrap()["id"].clone();
+        input.send(zeile(json!({"id": id, "log": "busy"}))).unwrap();
+        input.send(zeile(result_msg(&id, json!("ok")))).unwrap();
+        drop(input);
+        assert_eq!(call.join().unwrap(), Ok(json!("ok")));
+        assert_eq!(peer.invalid_lines().unwrap().0, 1);
     }
 }
