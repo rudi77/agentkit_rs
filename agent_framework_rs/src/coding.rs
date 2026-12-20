@@ -1176,6 +1176,18 @@ impl CodingTools {
     }
 
     pub fn edit_file(&self, path: &str, old: &str, new: &str) -> Result<String, String> {
+        self.edit_file_replace(path, old, new, false)
+    }
+
+    /// `edit_file` with the choice the tool schema exposes: with `replace_all`
+    /// every occurrence of `old` is replaced, otherwise `old` must be unique.
+    pub fn edit_file_replace(
+        &self,
+        path: &str,
+        old: &str,
+        new: &str,
+        replace_all: bool,
+    ) -> Result<String, String> {
         let p = self.safe_write(path)?;
         if liegt_in_git_dir(p.strip_prefix(&self.inner.workspace).unwrap_or(&p)) {
             return Ok(git_dir_hinweis(path));
@@ -1203,16 +1215,30 @@ impl CodingTools {
             (old.to_string(), new.to_string())
         };
         let (old, new) = (old.as_str(), new.as_str());
+        // An empty `old` matches between every character; replacing "all" of
+        // those would scramble the file, so it is not a valid pattern here.
+        if replace_all && old.is_empty() {
+            return Ok("ERROR: with replace_all, old must not be empty.".to_string());
+        }
         let count = text.matches(old).count();
         if count == 0 {
             return Ok(format!("ERROR: '{snippet}…' nicht in {path} gefunden."));
         }
-        if count > 1 {
+        if count > 1 && !replace_all {
             return Ok(format!(
-                "ERROR: '{snippet}…' kommt {count}× vor — bitte eindeutiger machen."
+                "ERROR: '{snippet}…' kommt {count}× vor — bitte eindeutiger machen. \
+                 Or pass replace_all=true to replace every occurrence."
             ));
         }
-        let edited = text.replacen(old, new, 1);
+        // A short pattern can expand a small input by several orders of magnitude.
+        // Check the normalized byte lengths before allocating or checkpointing.
+        let growth = new.len().saturating_sub(old.len()).saturating_mul(count);
+        if replace_all && text.len().saturating_add(growth) as u64 > READ_FILE_MAX_BYTES {
+            return Ok(format!(
+                "ERROR: replace_all would exceed the {READ_FILE_MAX_BYTES}-byte file limit."
+            ));
+        }
+        let edited = text.replace(old, new);
         // Checkpoint the exact input of the edit, without another unbounded read.
         let previous = if text.len() <= CHECKPOINT_MAX_BYTES {
             Vorzustand::Inhalt(text)
@@ -1222,6 +1248,9 @@ impl CodingTools {
         self.store_checkpoint(path, previous);
         // A direct write could leave a truncated file if the disk fills up.
         crate::config::write_atomic(&p, &edited).map_err(|e| e.to_string())?;
+        if replace_all && count > 1 {
+            return Ok(format!("{path} geändert: {count} occurrences replaced."));
+        }
         Ok(format!("{path} geändert."))
     }
 
@@ -1690,13 +1719,18 @@ Verhalten herstellt."
                 json!({"type": "object", "properties": {
                     "path": {"type": "string"},
                     "old": {"type": "string", "description": "Zu ersetzender Text (eindeutig)."},
-                    "new": {"type": "string", "description": "Neuer Text."}},
+                    "new": {"type": "string", "description": "Neuer Text."},
+                    "replace_all": {"type": "boolean", "description": "Replace every occurrence of old instead of requiring it to be unique (default false)."}},
                  "required": ["path", "old", "new"]}),
                 move |args: Value| {
                     let path = args.get("path").and_then(Value::as_str).unwrap_or("");
                     let old = args.get("old").and_then(Value::as_str).unwrap_or("");
                     let new = args.get("new").and_then(Value::as_str).unwrap_or("");
-                    me.edit_file(path, old, new)
+                    let replace_all = args
+                        .get("replace_all")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    me.edit_file_replace(path, old, new, replace_all)
                 },
             );
         }
@@ -3247,6 +3281,110 @@ mod tests {
         assert!(
             kopf.contains("     3\t3") && !kopf.contains("     4\t4"),
             "{kopf}"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn replace_all_rejects_oversized_output_without_mutating_the_file() {
+        let dir = temp_ws("replace_all_limit");
+        let ct = CodingTools::new(dir.to_str().unwrap(), false);
+        let path = dir.join("a.txt");
+        let original = "x".repeat(4096);
+        std::fs::write(&path, &original).unwrap();
+        let new = "z".repeat(READ_FILE_MAX_BYTES as usize / original.len() + 1);
+        let result = ct.edit_file_replace("a.txt", "x", &new, true).unwrap();
+        assert!(result.starts_with("ERROR:") && result.contains("limit"));
+        assert_eq!(ct.checkpoint_count(), 0);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `replace_all` replaces every occurrence in one call; without it a
+    /// repeated `old` stays a soft error that names the way out.
+    #[test]
+    fn edit_file_replace_all_ersetzt_jedes_vorkommen() {
+        let dir = temp_ws("replace_all");
+        let ct = CodingTools::new(dir.to_str().unwrap(), false);
+        std::fs::write(dir.join("a.txt"), "x y x z x\n").unwrap();
+
+        let abgelehnt = ct.edit_file_replace("a.txt", "x", "q", false).unwrap();
+        assert!(abgelehnt.contains("kommt 3× vor"), "{abgelehnt}");
+        assert!(abgelehnt.contains("replace_all"), "{abgelehnt}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "x y x z x\n"
+        );
+
+        let ok = ct.edit_file_replace("a.txt", "x", "q", true).unwrap();
+        assert!(ok.contains("3 occurrences"), "{ok}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("a.txt")).unwrap(),
+            "q y q z q\n"
+        );
+        // One checkpoint holds the state before the edit, so an undo is complete.
+        assert_eq!(ct.checkpoint_count(), 1);
+
+        // A single hit and a miss behave as without the flag.
+        assert!(ct
+            .edit_file_replace("a.txt", "y", "w", true)
+            .unwrap()
+            .contains("geändert."));
+        assert!(ct
+            .edit_file_replace("a.txt", "fehlt", "w", true)
+            .unwrap()
+            .contains("nicht in a.txt gefunden"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An empty `old` would match between every character: with `replace_all`
+    /// it is rejected and the file stays untouched.
+    #[test]
+    fn edit_file_replace_all_lehnt_leeres_old_ab() {
+        let dir = temp_ws("replace_all_leer");
+        let ct = CodingTools::new(dir.to_str().unwrap(), false);
+        std::fs::write(dir.join("a.txt"), "abc\n").unwrap();
+
+        let out = ct.edit_file_replace("a.txt", "", "-", true).unwrap();
+        assert!(out.starts_with("ERROR:") && out.contains("empty"), "{out}");
+        assert_eq!(std::fs::read_to_string(dir.join("a.txt")).unwrap(), "abc\n");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The CRLF tolerance holds for `replace_all` too, and the tool takes the
+    /// flag as an optional boolean argument.
+    #[test]
+    fn edit_file_tool_nimmt_replace_all_und_behaelt_crlf() {
+        let dir = temp_ws("replace_all_tool");
+        let ct = CodingTools::new(dir.to_str().unwrap(), false);
+        std::fs::write(dir.join("c.txt"), "a\r\nb\r\na\r\nb\r\n").unwrap();
+        let mut registry = ToolRegistry::new();
+        ct.register(&mut registry, Some(&["edit_file"]));
+
+        let schema = registry
+            .schemas()
+            .unwrap()
+            .iter()
+            .find(|t| t["function"]["name"] == "edit_file")
+            .expect("edit_file registered");
+        let params = &schema["function"]["parameters"];
+        assert_eq!(params["properties"]["replace_all"]["type"], "boolean");
+        assert!(!params["required"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|r| r == "replace_all"));
+
+        let out = registry
+            .call(
+                "edit_file",
+                json!({"path": "c.txt", "old": "a\nb", "new": "x\ny", "replace_all": true}),
+            )
+            .unwrap();
+        assert!(out.contains("2 occurrences"), "{out}");
+        assert_eq!(
+            std::fs::read_to_string(dir.join("c.txt")).unwrap(),
+            "x\r\ny\r\nx\r\ny\r\n"
         );
         std::fs::remove_dir_all(&dir).ok();
     }
