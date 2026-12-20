@@ -1197,6 +1197,12 @@ mod openai {
             if wire == WireApi::Responses {
                 return responses::message(&v);
             }
+            // Same contract as the stream: an `error` object in a 200 body or
+            // `finish_reason: "content_filter"` is a failure, not an empty answer
+            // (a dropped compaction summary would otherwise look like success).
+            if let Some(e) = stream_error(&v) {
+                return Err(e);
+            }
             let msg = &v["choices"][0]["message"];
             Ok(Message {
                 content: msg["content"].as_str().map(String::from),
@@ -1506,6 +1512,39 @@ mod openai {
             let (path, body) = server.join().unwrap();
             assert_eq!(path, "/v1/chat/completions");
             assert_eq!(body["messages"][0]["content"], "Hallo");
+        }
+
+        /// Chat Completions `complete`: an `error` payload in a 200 body is an
+        /// error, as in the stream (it was an empty message before).
+        #[test]
+        fn complete_chat_error_payload_is_an_error() {
+            let reply = json!({"error": {"type": "server_error", "message": "overloaded"}});
+            let (root, server) = serve_once("application/json", reply.to_string());
+            let llm = OpenAiLlm::compatible(&root, "", "m");
+            let err = llm.complete(&ask(), None).unwrap_err();
+            server.join().unwrap();
+            assert!(
+                err.contains("server_error") && err.contains("overloaded"),
+                "{err}"
+            );
+            // No `HTTP <code>` prefix: the caller treats it as retryable, like a
+            // stream break.
+            assert!(!err.starts_with("HTTP "), "{err}");
+        }
+
+        /// Chat Completions `complete`: `finish_reason: "content_filter"` is an
+        /// error carrying the `content_filter` marker, even with partial content.
+        #[test]
+        fn complete_chat_content_filter_is_an_error() {
+            let reply = json!({"choices": [{
+                "message": {"content": "Der Anfang"},
+                "finish_reason": "content_filter",
+            }]});
+            let (root, server) = serve_once("application/json", reply.to_string());
+            let llm = OpenAiLlm::compatible(&root, "", "m");
+            let err = llm.complete(&ask(), None).unwrap_err();
+            server.join().unwrap();
+            assert!(err.contains("content_filter"), "{err}");
         }
 
         fn stream_text(llm: &OpenAiLlm) -> String {
