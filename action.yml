@@ -90,13 +90,35 @@ runs:
           *) echo "::error::agentkit gibt es für $RUNNER_OS nicht als Binary (nur Linux und Windows)."; exit 1 ;;
         esac
         if [ "$VERSION" = "latest" ]; then
-          url="https://github.com/$REPO/releases/latest/download/$asset"
+          base="https://github.com/$REPO/releases/latest/download"
         else
-          url="https://github.com/$REPO/releases/download/$VERSION/$asset"
+          base="https://github.com/$REPO/releases/download/$VERSION"
         fi
         dir="$RUNNER_TEMP/agentkit-bin"
         mkdir -p "$dir"
-        curl -fsSL --retry 3 -o "$dir/$exe" "$url"
+        curl -fsSL --retry 3 -o "$dir/$exe" "$base/$asset"
+        # Verify the download against the release's SHA256SUMS before it runs.
+        # Releases that predate the file (HTTP 404) only get a warning; any other
+        # failure to fetch it, a missing entry or a mismatch aborts.
+        status="$(curl -sSL --retry 3 -o "$dir/SHA256SUMS" -w '%{http_code}' "$base/SHA256SUMS")"
+        if [ "$status" = "200" ]; then
+          expected="$(awk -v a="$asset" '{ n = $2; sub(/^\*/, "", n) } n == a { print $1; exit }' "$dir/SHA256SUMS")"
+          # Reading stdin avoids the escape prefix for Windows paths with backslashes.
+          actual="$(sha256sum < "$dir/$exe" | cut -d' ' -f1)"
+          if [ -z "$expected" ]; then
+            echo "::error::SHA256SUMS of the release has no entry for $asset."
+            exit 1
+          fi
+          if [ "$expected" != "$actual" ]; then
+            echo "::error::Checksum mismatch for $asset (expected $expected, got $actual)."
+            exit 1
+          fi
+        elif [ "$status" = "404" ]; then
+          echo "::warning::This release has no SHA256SUMS; the download is not verified."
+        else
+          echo "::error::Could not fetch SHA256SUMS (HTTP $status)."
+          exit 1
+        fi
         chmod +x "$dir/$exe"
         echo "$dir" >> "$GITHUB_PATH"
         "$dir/$exe" --version
