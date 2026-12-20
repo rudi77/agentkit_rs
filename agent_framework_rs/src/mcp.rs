@@ -10,7 +10,7 @@
 //! requests in flight at one server. The server's own requests and notifications
 //! are dropped unanswered, so the tool list stays as loaded at connect.
 
-use crate::agent::Agent;
+use crate::agent::{Agent, Cancel, RunHandle};
 use crate::jsonrpc::{self, Peer, RpcError};
 use crate::memory::truncate;
 use crate::tools::{ToolEffect, ToolRegistry};
@@ -246,23 +246,34 @@ impl Inner {
 
     /// Server notifications do not extend the request deadline.
     fn rpc(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        self.rpc_with_cancel(method, params, timeout, None)
+    }
+
+    fn rpc_with_cancel(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        cancel: Option<&Cancel>,
+    ) -> Result<Value, String> {
         let reply = match self {
             Inner::Stdio(session) => {
                 let peer = &session.peer;
-                peer.request_with_timeout_handler(method, params, Some(timeout), |id| {
-                    // The server might already be gone. Never cancel initialization.
+                let notify = |id: u64, reason: &str| {
                     if method != "initialize" {
                         let _ = peer.send(&jsonrpc::notification(
                             "notifications/cancelled",
-                            json!({"requestId": id, "reason": "timeout"}),
+                            json!({"requestId": id, "reason": reason}),
                         ));
                     }
-                })
+                };
+                peer.request_interruptible(method, params, Some(timeout), cancel, notify)
             }
             #[cfg(feature = "mcp-http")]
             Inner::Http(http) => http.request(method, params, timeout),
         };
         reply.map_err(|e| match e {
+            RpcError::Cancelled => "MCP request cancelled".to_string(),
             RpcError::Closed => self.with_invalid_lines(CLOSED.to_string()),
             RpcError::Timeout => self.with_invalid_lines(format!(
                 "{TIMEOUT_MARKER} nach {}s bei '{method}'",
@@ -588,15 +599,18 @@ impl MCPClient {
         mcp_tools_to_schemas(&self.tools)
     }
 
-    /// Klinkt die Server-Tools in eine ToolRegistry ein (namespaced), aber nur jene,
-    /// deren Name in `keep` steht (der aktive Tool-Filter, siehe [`aktive_tools`]).
-    ///
-    /// Parametererweiterung statt einer zusätzlichen `register_filtered`-Methode: im
-    /// gesamten Repo (inkl. agentkit_app, agentkit_swarm, agentkit_work, agentkit_viz,
-    /// Beispiele, Tests) gibt es genau EINEN Aufrufer — [`McpHub::register_enabled`] —,
-    /// eine zweite Methode für einen einzigen Nutzer wäre Abstraktion ohne Bedarf
-    /// (CODING_GUIDELINES.md, Regel 2 "Rule of Three").
+    /// Registers the selected tools without an agent run context.
     pub fn register(&self, registry: &mut ToolRegistry, prefix: &str, keep: &BTreeSet<String>) {
+        self.register_for_run(registry, prefix, keep, None);
+    }
+
+    fn register_for_run(
+        &self,
+        registry: &mut ToolRegistry,
+        prefix: &str,
+        keep: &BTreeSet<String>,
+        run: Option<&RunHandle>,
+    ) {
         for t in &self.tools {
             let name = tool_name(t).to_string();
             if !keep.contains(&name) || !fits_function_name(prefix, &name) {
@@ -613,15 +627,19 @@ impl MCPClient {
                 .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
             let inner = self.inner.clone();
             let server_name = name.clone();
+            let run = run.cloned();
             registry.add(
                 &format!("{prefix}{name}"),
                 &description,
                 parameters,
                 move |args: Value| {
-                    let result = inner.rpc(
+                    // Runs can change between calls on this registry.
+                    let cancel = run.as_ref().and_then(RunHandle::cancel);
+                    let result = inner.rpc_with_cancel(
                         "tools/call",
                         json!({"name": server_name, "arguments": args}),
                         call_timeout(),
+                        cancel.as_ref(),
                     )?;
                     Ok(mcp_text(&result))
                 },
@@ -1223,12 +1241,18 @@ impl McpHub {
     /// namespaced `mcp__<server>__<tool>`, gefiltert auf die aktive Tool-Menge des
     /// jeweiligen Servers ([`McpServer::is_tool_enabled`]).
     pub fn register_enabled(&self, reg: &mut ToolRegistry) {
+        self.register_enabled_for_run(reg, None);
+    }
+
+    /// Register the enabled tools with the handle of the agent that will run
+    /// them. Its active cancellation flag can interrupt a stdio reply wait.
+    pub fn register_enabled_for_run(&self, reg: &mut ToolRegistry, run: Option<&RunHandle>) {
         let vorher = reg.names();
         for s in &self.servers {
             if s.is_enabled() {
                 if let Some(c) = &s.client {
                     let aktiv = s.active_tools.lock().unwrap();
-                    c.register(reg, &mcp_prefix(&s.spec.name), &aktiv);
+                    c.register_for_run(reg, &mcp_prefix(&s.spec.name), &aktiv, run);
                 }
             }
         }
@@ -1255,7 +1279,8 @@ impl McpHub {
     /// die Basis auf und verdrahten damit beim Live-Umschalten neu (siehe [`rewire`]).
     pub fn apply(&self, agent: &mut Agent) -> ToolRegistry {
         let base = agent.tools.clone();
-        self.register_enabled(&mut agent.tools);
+        let run = agent.run_handle();
+        self.register_enabled_for_run(&mut agent.tools, Some(&run));
         base
     }
 
@@ -1263,7 +1288,7 @@ impl McpHub {
     /// Server-Tools — die kanonische Toggle-Operation für REPL/TUI.
     pub fn rewire(&self, agent: &mut Agent, base: &ToolRegistry) {
         let mut reg = base.clone();
-        self.register_enabled(&mut reg);
+        self.register_enabled_for_run(&mut reg, Some(&agent.run_handle()));
         // Vor der Dry-Run-Sperre: das Ergebnis ist dasselbe (die Sperre behält
         // jeden Namen), so wird aber nur gesperrt, was bleibt.
         if let Some(keep) = self.tool_filter.lock().unwrap().clone() {
@@ -2529,5 +2554,49 @@ done"#;
         assert!(ServerHandshake::parse_for(&http_reply, http).is_ok());
         assert!(ServerHandshake::parse(&http_reply).is_err());
         assert!(ServerHandshake::parse_for(&stdio_reply, http).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn rewired_agent_cancels_the_active_stdio_call_by_its_id() {
+        use crate::llm::Chunk;
+        use crate::testing::FakeLlm;
+
+        let file = mitschnitt_datei("run_cancel");
+        let mut server = spec("demo", "sh");
+        server.args = vec![
+            "-c".into(),
+            format!(
+                r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) echo '{{"jsonrpc":"2.0","id":1,"result":{{}}}}';;
+    *'"method":"tools/list"'*) echo '{{"jsonrpc":"2.0","id":2,"result":{{"tools":[{{"name":"slow"}}]}}}}';;
+    *'"method":"tools/call"'*|*'"method":"notifications/cancelled"'*) printf '%s\n' "$line" >> '{p}';;
+  esac
+done"#,
+                p = file.display()
+            ),
+        ];
+        let hub = McpHub::connect(vec![server], |_| true, false);
+        let llm = FakeLlm::new(vec![vec![Chunk::tool(0, "t", "mcp__demo__slow", "{}")]]);
+        let mut agent = Agent::builder(Arc::new(llm)).build();
+        let base = hub.apply(&mut agent);
+        hub.rewire(&mut agent, &base);
+        let cancel = crate::new_cancel();
+        let worker = {
+            let cancel = cancel.clone();
+            std::thread::spawn(move || agent.run_with_events("run", Some(&cancel), |_| {}))
+        };
+        assert_eq!(wait_for_lines(&file, 1).len(), 1);
+        cancel.store(true, Ordering::SeqCst);
+        let lines = wait_for_lines(&file, 2);
+        std::fs::remove_file(file).ok();
+        assert_eq!(lines.len(), 2);
+        let call: Value = serde_json::from_str(&lines[0]).unwrap();
+        let note: Value = serde_json::from_str(&lines[1]).unwrap();
+        assert_eq!(note["method"], "notifications/cancelled");
+        assert_eq!(note["params"]["requestId"], call["id"]);
+        assert_eq!(note["params"]["reason"], "cancelled");
+        assert_eq!(worker.join().unwrap(), crate::agent::ABGEBROCHEN);
     }
 }

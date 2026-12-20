@@ -25,7 +25,7 @@
 
 use crate::completion::{CompletionPolicy, CompletionReason, SwarmResult};
 use crate::events::SwarmEvent;
-use crate::member::build_member_tools;
+use crate::member::build_member_tools_for_run;
 use crate::runtime::{SwarmBuilder, DEFAULT_MAX_HOPS};
 use agentkit::coding::{CodingTools, HELPER_TOKEN_BUDGET, READ_ONLY_TOOLS};
 use agentkit::events::{AgentEvent, EventBus, EventData, TOOL_RESULT};
@@ -445,11 +445,11 @@ fn build_member(
     let mut system = member_system(spec, id, role, peers, ergebnis_schema);
     let tools = member_tools(spec, role);
     #[allow(unused_mut)]
-    let mut member = build_member_tools(
+    let mut member = build_member_tools_for_run(
         &cfg.coding,
         tools.as_deref(),
-        |reg| {
-            cfg.mcp.register_enabled(reg);
+        |reg, run| {
+            cfg.mcp.register_enabled_for_run(reg, Some(run));
             // Frontend-Tools des Erzeugers (heute: der Wissensgraph) — VOR
             // `dry_run_blocking`, damit auch sie geblockt werden, wenn der
             // Orchestrator trocken läuft.

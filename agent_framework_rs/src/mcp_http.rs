@@ -106,6 +106,7 @@ impl HttpSession {
             .map(|_| ())
             .map_err(|e| match e {
                 RpcError::Closed => "MCP server closed the connection".to_string(),
+                RpcError::Cancelled => "MCP request cancelled".to_string(),
                 RpcError::Timeout => "MCP timeout while sending a notification".to_string(),
                 RpcError::Remote(e) => e.to_string(),
             })

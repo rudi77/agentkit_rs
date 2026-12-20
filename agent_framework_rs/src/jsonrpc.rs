@@ -9,6 +9,7 @@
 //! Die Nachrichten bauen immer dieselben Schlüssel; die Reihenfolge auf dem
 //! Draht ergibt sich aus `serde_json` (ohne `preserve_order` alphabetisch).
 
+use crate::agent::{stopped, Cancel};
 use std::collections::HashMap;
 use std::io::{self, BufRead, Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
@@ -49,6 +50,8 @@ pub(crate) enum RpcError {
     Closed,
     /// Die Frist ist abgelaufen; eine spätere Antwort wird verworfen.
     Timeout,
+    /// The caller stopped this request while the connection was still usable.
+    Cancelled,
     /// Die Gegenseite hat mit einem `error`-Objekt geantwortet.
     Remote(Value),
 }
@@ -134,6 +137,21 @@ impl Peer {
         frist: Option<Duration>,
         on_timeout: impl FnOnce(u64),
     ) -> Result<Value, RpcError> {
+        self.request_interruptible(method, params, frist, None, |id, _| on_timeout(id))
+    }
+
+    /// The cancellation flag belongs to a single call, never to the shared peer.
+    pub(crate) fn request_interruptible(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Option<Duration>,
+        cancel: Option<&Cancel>,
+        on_interrupt: impl FnOnce(u64, &str),
+    ) -> Result<Value, RpcError> {
+        if stopped(cancel) {
+            return Err(RpcError::Cancelled);
+        }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = channel();
         {
@@ -147,23 +165,38 @@ impl Peer {
             self.pending.lock().unwrap().waiters.remove(&id);
             return Err(RpcError::Closed);
         }
-        let antwort = match frist {
-            None => rx.recv().map_err(|_| RpcError::Closed)?,
-            Some(frist) => match rx.recv_timeout(frist) {
-                Ok(antwort) => antwort,
-                Err(RecvTimeoutError::Timeout) => {
-                    // Austragen, damit eine späte Antwort ins Leere geht statt
-                    // an einen Kanal, den niemand mehr liest.
-                    self.pending.lock().unwrap().waiters.remove(&id);
-                    on_timeout(id);
-                    return Err(RpcError::Timeout);
-                }
+        let start = std::time::Instant::now();
+        let reply = loop {
+            let remaining = timeout.map(|limit| limit.saturating_sub(start.elapsed()));
+            let wait = match (remaining, cancel) {
+                (Some(left), Some(_)) => left.min(Duration::from_millis(50)),
+                (None, Some(_)) => Duration::from_millis(50),
+                (Some(left), None) => left,
+                (None, None) => break rx.recv().map_err(|_| RpcError::Closed)?,
+            };
+            match rx.recv_timeout(wait) {
+                Ok(reply) => break reply,
                 Err(RecvTimeoutError::Disconnected) => return Err(RpcError::Closed),
-            },
+                Err(RecvTimeoutError::Timeout) => {
+                    let (error, reason) = if stopped(cancel) {
+                        (RpcError::Cancelled, "cancelled")
+                    } else if timeout.is_some_and(|limit| start.elapsed() >= limit) {
+                        (RpcError::Timeout, "timeout")
+                    } else {
+                        continue;
+                    };
+                    // Release the waiters lock before sending any notification.
+                    let pending = self.pending.lock().unwrap().waiters.remove(&id);
+                    if pending.is_some() {
+                        on_interrupt(id, reason);
+                    }
+                    return Err(error);
+                }
+            }
         };
-        match antwort.get("error") {
+        match reply.get("error") {
             Some(e) => Err(RpcError::Remote(e.clone())),
-            None => Ok(antwort.get("result").cloned().unwrap_or(Value::Null)),
+            None => Ok(reply.get("result").cloned().unwrap_or(Value::Null)),
         }
     }
 }
@@ -566,5 +599,44 @@ mod tests {
             .collect();
         assert_eq!(seen, [0, 1, 2, 3, 4, 5]);
         assert_eq!(wartend.join().unwrap(), Ok(json!("ok")));
+    }
+
+    #[test]
+    fn cancellation_removes_only_its_waiter_and_ignores_the_late_reply() {
+        let (peer, input, output) = leitung();
+        let cancel = crate::new_cancel();
+        let call = {
+            let peer = peer.clone();
+            let cancel = cancel.clone();
+            std::thread::spawn(move || {
+                let mut interrupted = None;
+                let result = peer.request_interruptible(
+                    "first",
+                    json!({}),
+                    Some(Duration::from_secs(10)),
+                    Some(&cancel),
+                    |id, reason| interrupted = Some((id, reason.to_string())),
+                );
+                (result, interrupted)
+            })
+        };
+        let first = output.recv_timeout(Duration::from_secs(5)).unwrap();
+        let other = peer.clone();
+        let second = std::thread::spawn(move || {
+            other.request("second", json!({}), Some(Duration::from_secs(10)))
+        });
+        let next = output.recv_timeout(Duration::from_secs(5)).unwrap();
+        cancel.store(true, Ordering::SeqCst);
+        let (result, interrupted) = call.join().unwrap();
+        assert_eq!(result, Err(RpcError::Cancelled));
+        let (id, reason) = interrupted.unwrap();
+        assert_eq!(first["id"], id);
+        assert_eq!(reason, "cancelled");
+        assert_eq!(peer.pending.lock().unwrap().waiters.len(), 1);
+        for (request, answer) in [(first, "late"), (next, "ok")] {
+            let response = result_msg(&request["id"], json!(answer));
+            input.send(zeile(response)).unwrap();
+        }
+        assert_eq!(second.join().unwrap(), Ok(json!("ok")));
     }
 }
