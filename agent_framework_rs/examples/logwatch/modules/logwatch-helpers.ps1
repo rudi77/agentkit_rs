@@ -6,8 +6,8 @@
       1. Welche Zeilen sind NEU?   -> Zeilen-Offset je Datei in state/offsets.json (wie `tail -f`).
       2. Welcher Logtyp ist das?   -> Erkennung am Kopf/Namen der Datei.
 
-    Alles andere — was davon eine Anomalie ist, was schon gemeldet wurde, was Rauschen ist —
-    ist Urteilsarbeit und gehört dem Agenten (mit --skills und --memory).
+    Agents classify the current log and compare findings with earlier reports.
+    PowerShell selects candidates and records new reports after comparison.
 #>
 
 # --- .env laden (Werte aus Datei haben Vorrang) --------------------------------------
@@ -120,16 +120,28 @@ function Remove-LogComments {
     @($Lines | Where-Object { $_ -and -not $_.StartsWith('#') })
 }
 
-# --- Ins Langzeitgedächtnis schreiben ------------------------------------------------
-# Das Format ist das von agentkits LongTermMemory (src/memory.rs): eine JSON-Zeile je
-# Eintrag mit `text` und `tags`. Beim nächsten agentkit-Start wird die Datei geladen, und
-# `recall` findet darin per Stichwort-Überlappung.
-#
-# WARUM schreibt die Pipeline und nicht der Agent? Weil `recall` innerhalb EINES Laufs
-# sofort sieht, was `remember` gerade geschrieben hat. Ein Agent, der pro Befund erst merkt
-# und dann abfragt, findet seine eigenen frischen Einträge und hält alles für „schon
-# bekannt“ — genau das ist beim ersten Entwurf dieses Beispiels passiert. Urteilen ist
-# Sache des Agenten; Buch führen ist deterministisch und gehört hierher.
+# Match the previous recall tool's top three by shared words in the text and tags.
+# Use the stable signature as the query. The model decides whether a match is relevant.
+function Get-ComparisonInput {
+    param([string]$MemoryPath, [object[]]$Befunde)
+
+    $history = @()
+    if (Test-Path -LiteralPath $MemoryPath) {
+        $history = @(Get-Content -LiteralPath $MemoryPath | ForEach-Object { $_ | ConvertFrom-Json })
+    }
+    foreach ($finding in $Befunde) {
+        $terms = @($finding.signatur -split '\s+' | Where-Object { $_ } | Sort-Object -Unique)
+        $matchesByScore = foreach ($record in $history) {
+            $words = @($record.text -split '\s+') + @($record.tags)
+            $score = @($terms | Where-Object { $words -contains $_ }).Count
+            if ($score -gt 0) { [pscustomobject]@{ score = $score; text = $record.text } }
+        }
+        $prior = @($matchesByScore | Sort-Object score -Descending -Stable | Select-Object -First 3 -ExpandProperty text)
+        [pscustomobject]@{ finding = $finding; prior = $prior }
+    }
+}
+
+# Keep the original text + tags JSONL format so earlier runs remain searchable.
 function Add-ToMemory {
     param([string]$MemoryPath, [object[]]$Befunde, [string]$Datum)
 
@@ -143,8 +155,7 @@ function Add-ToMemory {
         $ausgang = if ($b.ausgang) { " Ausgang: $($b.ausgang)." } else { '' }
         $text = "GEMELDET am ${Datum}: $($b.signatur) — $($b.was)$ausgang Bereits berichtet, nicht erneut melden."
 
-        # Tags = die Wörter der Signatur. `recall` bewertet über Stichwort-Überlappung von
-        # Text UND Tags — die Signaturwörter sind damit der Schlüssel zum Wiederfinden.
+        # Tags also match signatures whose words have punctuation attached in the text.
         $tags = @($b.signatur -split '[^\w\./]+' | Where-Object { $_.Length -gt 2 } | ForEach-Object { $_.ToLower() })
 
         $eintrag = [pscustomobject]@{ text = $text; tags = $tags }
@@ -154,9 +165,7 @@ function Add-ToMemory {
     return $n
 }
 
-# --- Bekanntes Rauschen einmalig ins Gedächtnis säen ----------------------------------
-# Damit der allererste Lauf nicht das halbe Internet-Grundrauschen meldet. Diese Einträge
-# stehen so auch in den Skills — hier landen sie im Gedächtnis, damit `recall` sie findet.
+# Seed common background noise once so the first comparison has examples.
 function Initialize-NoiseMemory {
     param([string]$MemoryPath)
     if (Test-Path $MemoryPath) { return 0 }
