@@ -300,3 +300,107 @@ fn doctor_reports_a_file_in_place_of_the_bundle_directory() {
     assert!(result.is_err());
     assert!(output.contains("cannot inspect"), "{output}");
 }
+
+/// Two empty graph documents next to a healthy claim; returns their paths.
+fn plant_empty_documents(project: &Path) -> (PathBuf, PathBuf) {
+    let working = project.join("working").join("zz-scope");
+    let canonical = project.join("canonical").join("zz-scope");
+    std::fs::create_dir_all(&working).unwrap();
+    std::fs::create_dir_all(&canonical).unwrap();
+    let (one, two) = (working.join("one.md"), canonical.join("two.md"));
+    std::fs::write(&one, "").unwrap();
+    std::fs::write(&two, "").unwrap();
+    (one, two)
+}
+
+#[test]
+fn doctor_lists_every_unreadable_document_and_open_stays_strict() {
+    let env = Umgebung::neu("list_broken");
+    lerne(&env.projekt(), "A", "uses", "B");
+    let (one, two) = plant_empty_documents(&env.projekt());
+
+    let (result, output) = env.graph(&["doctor"], true);
+    assert!(result.is_err());
+    assert!(output.contains("one.md"), "{output}");
+    assert!(output.contains("two.md"), "{output}");
+
+    // Opening must still refuse the bundle; only `doctor --repair` may act.
+    assert!(GraphStore::open_read_only(env.projekt()).is_err());
+    assert!(one.exists() && two.exists());
+}
+
+#[test]
+fn doctor_repair_quarantines_unreadable_documents_after_confirmation() {
+    let env = Umgebung::neu("repair_broken");
+    let claim = lerne(&env.projekt(), "A", "uses", "B");
+    let (one, two) = plant_empty_documents(&env.projekt());
+    // An earlier quarantine file must not be overwritten.
+    let earlier = one.with_extension("md.broken");
+    std::fs::write(&earlier, "earlier").unwrap();
+
+    // Declined: nothing moves.
+    let (result, _) = env.graph(&["doctor", "--repair"], false);
+    assert!(result.is_err());
+    assert!(one.exists() && two.exists());
+
+    let output = env.ok(&["doctor", "--repair"]);
+    assert!(output.contains("Quarantined"), "{output}");
+    assert!(!one.exists() && !two.exists());
+    assert_eq!(std::fs::read_to_string(&earlier).unwrap(), "earlier");
+    assert!(one.with_extension("md.broken.2").exists());
+    assert!(two.with_extension("md.broken").exists());
+
+    let index = GraphStore::open_read_only(env.projekt()).unwrap();
+    assert!(index.claim(&claim).is_some());
+    assert!(env.ok(&["doctor"]).contains("Keine Auffälligkeiten"));
+}
+
+#[test]
+fn doctor_repair_on_a_healthy_bundle_changes_nothing_and_asks_nothing() {
+    let env = Umgebung::neu("repair_healthy");
+    lerne(&env.projekt(), "A", "uses", "B");
+    let (result, output) = env.graph(&["doctor", "--repair"], false);
+    result.unwrap();
+    assert!(output.contains("No unreadable documents"), "{output}");
+    assert!(output.contains("Keine Auffälligkeiten"), "{output}");
+}
+
+#[test]
+fn doctor_repair_ignores_a_directory_without_bundle_index() {
+    let env = Umgebung::neu("repair_no_index");
+    let (one, two) = plant_empty_documents(&env.projekt());
+    // Doctor itself may still report the missing index; only the repair is checked.
+    let (_, output) = env.graph(&["doctor", "--repair"], false);
+    assert!(output.contains("No unreadable documents"), "{output}");
+    assert!(one.exists() && two.exists());
+}
+
+#[test]
+fn repair_only_moves_confirmed_documents_that_are_still_broken() {
+    let env = Umgebung::neu("repair_race");
+    lerne(&env.projekt(), "A", "uses", "B");
+    let (one, two) = plant_empty_documents(&env.projekt());
+    let late = one.with_file_name("late.md");
+    let mut confirm = |question: &str| {
+        assert!(question.contains("one.md") && question.contains("two.md"));
+        std::fs::write(&one, "Repaired while waiting for confirmation").unwrap();
+        std::fs::write(&late, "").unwrap();
+        true
+    };
+    let mut out = Vec::new();
+    let result = dispatch(
+        &["doctor".into(), "--repair".into()],
+        &mut GraphCli {
+            project_dir: env.projekt(),
+            user_dir: None,
+            human: Actor::human("dana"),
+            owner_key: Some(env.schluessel.clone()),
+            confirm: &mut confirm,
+        },
+        &mut out,
+    );
+    assert!(one.exists() && late.exists());
+    assert!(two.with_extension("md.broken").exists());
+    assert!(result.is_err());
+    assert!(String::from_utf8(out).unwrap().contains("late.md"));
+}

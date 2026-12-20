@@ -369,6 +369,49 @@ pub fn load(root: &Path) -> Result<Vec<GraphOp>, GraphError> {
     Ok(result)
 }
 
+/// Every document [`load`] would reject, with its error, sorted by path.
+///
+/// `load` stays strict and stops at the first bad document; this lets
+/// `agentkit graph doctor` report all of them at once. An error of the scan
+/// itself (an unreadable directory) is returned as `Err`.
+pub fn broken_documents(root: &Path) -> Result<Vec<(std::path::PathBuf, GraphError)>, GraphError> {
+    let mut files = Vec::new();
+    if root.exists() {
+        collect_md_files(root, &mut files)?;
+    }
+    files.sort();
+    Ok(files
+        .into_iter()
+        .filter_map(|path| load_file(root, &path).err().map(|e| (path, e)))
+        .collect())
+}
+
+/// Renames confirmed documents still rejected by [`load`] to `<name>.md.broken` (or
+/// `.broken.2`, … when that name is taken) and returns the new paths. The
+/// extension takes the file out of the scan without deleting anything;
+/// renaming it back undoes the step. The caller holds the commit lock.
+pub fn quarantine_broken_documents(
+    root: &Path,
+    confirmed: &BTreeSet<std::path::PathBuf>,
+) -> Result<Vec<std::path::PathBuf>, GraphError> {
+    let mut moved = Vec::new();
+    for (path, _) in broken_documents(root)? {
+        if !confirmed.contains(&path) {
+            continue;
+        }
+        let mut target = path.with_extension("md.broken");
+        let mut n = 2;
+        while target.exists() || target.is_symlink() {
+            target = path.with_extension(format!("md.broken.{n}"));
+            n += 1;
+        }
+        std::fs::rename(&path, &target)
+            .map_err(|e| GraphError::Io(format!("{}: {e}", path.display())))?;
+        moved.push(target);
+    }
+    Ok(moved)
+}
+
 fn op_identity(op: &GraphOp) -> (u8, String, u64) {
     match op {
         GraphOp::Source(s) => (0, s.id.clone(), s.created_revision),

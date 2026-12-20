@@ -521,6 +521,25 @@ impl GraphStore {
         }
         Ok(())
     }
+
+    /// Moves only confirmed documents that still cannot be read out of
+    /// the bundle (renamed to `<name>.md.broken`, see
+    /// [`okf::bundle::quarantine_broken_documents`]) and returns the new paths.
+    /// Opt-in repair for `agentkit graph doctor --repair`; opening a bundle
+    /// with such a document still fails. Other stores reload on their next
+    /// commit because the stamp is invalidated.
+    pub(crate) fn quarantine_broken_documents(
+        root: &Path,
+        confirmed: &std::collections::BTreeSet<PathBuf>,
+    ) -> Result<Vec<PathBuf>, GraphError> {
+        if !root.join(BUNDLE_INDEX).exists() {
+            return Ok(Vec::new());
+        }
+        let _lock = CommitLock::acquire(root)?;
+        // Even a partial repair must invalidate cached snapshots.
+        invalidate_stamp(root)?;
+        okf::bundle::quarantine_broken_documents(root, confirmed)
+    }
 }
 
 impl std::fmt::Debug for GraphStore {
