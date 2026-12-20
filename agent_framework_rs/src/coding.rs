@@ -1230,6 +1230,14 @@ impl CodingTools {
                  Or pass replace_all=true to replace every occurrence."
             ));
         }
+        // A short pattern can expand a small input by several orders of magnitude.
+        // Check the normalized byte lengths before allocating or checkpointing.
+        let growth = new.len().saturating_sub(old.len()).saturating_mul(count);
+        if replace_all && text.len().saturating_add(growth) as u64 > READ_FILE_MAX_BYTES {
+            return Ok(format!(
+                "ERROR: replace_all would exceed the {READ_FILE_MAX_BYTES}-byte file limit."
+            ));
+        }
         let edited = text.replace(old, new);
         // Checkpoint the exact input of the edit, without another unbounded read.
         let previous = if text.len() <= CHECKPOINT_MAX_BYTES {
@@ -3274,6 +3282,21 @@ mod tests {
             kopf.contains("     3\t3") && !kopf.contains("     4\t4"),
             "{kopf}"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn replace_all_rejects_oversized_output_without_mutating_the_file() {
+        let dir = temp_ws("replace_all_limit");
+        let ct = CodingTools::new(dir.to_str().unwrap(), false);
+        let path = dir.join("a.txt");
+        let original = "x".repeat(4096);
+        std::fs::write(&path, &original).unwrap();
+        let new = "z".repeat(READ_FILE_MAX_BYTES as usize / original.len() + 1);
+        let result = ct.edit_file_replace("a.txt", "x", &new, true).unwrap();
+        assert!(result.starts_with("ERROR:") && result.contains("limit"));
+        assert_eq!(ct.checkpoint_count(), 0);
+        assert_eq!(std::fs::read_to_string(path).unwrap(), original);
         std::fs::remove_dir_all(&dir).ok();
     }
 
