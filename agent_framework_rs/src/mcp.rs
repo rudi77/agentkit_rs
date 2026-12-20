@@ -162,7 +162,28 @@ struct Session {
     /// hängender Server unbegrenzt, und zwar unter dem Session-Mutex: alle
     /// anderen MCP-Aufrufe standen mit still.
     peer: Peer,
-    _child: Child,
+    child: Child,
+}
+
+/// How long a server gets to exit after its stdin is closed before it is killed.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+/// Orderly stdio shutdown (MCP lifecycle): close stdin, wait a bounded time,
+/// then kill. `Child::drop` neither waits nor kills, so without this every
+/// server that ignores EOF on stdin would be orphaned, also when the handshake
+/// fails after the spawn.
+impl Drop for Session {
+    fn drop(&mut self) {
+        self.peer.close();
+        let deadline = std::time::Instant::now() + SHUTDOWN_GRACE;
+        while matches!(self.child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
 }
 
 struct Inner {
@@ -181,32 +202,33 @@ impl Inner {
         let peer = Peer::new(stdin);
         jsonrpc::spawn_reader(BufReader::new(stdout), &peer, None);
         Ok(Inner {
-            session: Mutex::new(Session {
-                peer,
-                _child: child,
-            }),
+            session: Mutex::new(Session { peer, child }),
         })
     }
 
-    /// Ein JSON-RPC-Request mit Antwort (blockierend bis zur passenden `id`,
-    /// höchstens aber `timeout`). Die Frist gilt für den GANZEN Request —
-    /// Notifications des Servers verlängern sie nicht.
+    /// Server notifications do not extend the request deadline.
     fn rpc(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
         let sess = self.session.lock().unwrap();
-        // Ein toter Server fällt je nach Timing beim Schreiben (EPIPE) oder erst
-        // beim Lesen auf — `Peer` meldet beides als `Closed`.
-        sess.peer
-            .request(method, params, Some(timeout))
-            .map_err(|e| match e {
-                RpcError::Closed => CLOSED.to_string(),
-                RpcError::Timeout => {
-                    format!(
-                        "{TIMEOUT_MARKER} nach {}s bei '{method}'",
-                        timeout.as_secs()
-                    )
-                }
-                RpcError::Remote(err) => err.to_string(),
-            })
+        let peer = &sess.peer;
+        peer.request_with_timeout_handler(method, params, Some(timeout), |id| {
+            // The server might already be gone. Never cancel initialization.
+            if method != "initialize" {
+                let _ = peer.send(&jsonrpc::notification(
+                    "notifications/cancelled",
+                    json!({"requestId": id, "reason": "timeout"}),
+                ));
+            }
+        })
+        .map_err(|e| match e {
+            RpcError::Closed => CLOSED.to_string(),
+            RpcError::Timeout => {
+                format!(
+                    "{TIMEOUT_MARKER} nach {}s bei '{method}'",
+                    timeout.as_secs()
+                )
+            }
+            RpcError::Remote(err) => err.to_string(),
+        })
     }
 
     /// Follow opaque cursors in server order. All pages share the original
@@ -1921,6 +1943,109 @@ printf '{{"jsonrpc":"2.0","id":2,"result":"zwei"}}\n'"#,
         let namen: Vec<&str> = hub.servers.iter().map(|s| s.name()).collect();
         assert_eq!(namen, ["a", "b", "c"]);
         assert!(hub.servers.iter().all(|s| s.error.is_some()));
+    }
+
+    /// Waits until `path` holds `lines` lines (the fake server writes them
+    /// asynchronously to the client's calls).
+    #[cfg(unix)]
+    fn wait_for_lines(path: &std::path::Path, lines: usize) -> Vec<String> {
+        let start = Instant::now();
+        loop {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            if text.lines().count() >= lines || start.elapsed() > Duration::from_secs(10) {
+                return text.lines().map(str::to_owned).collect();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A timed-out request is followed by `notifications/cancelled` with its
+    /// `id`, so the server can stop the late work.
+    #[test]
+    #[cfg(unix)]
+    fn timeout_sends_cancelled_notification() {
+        let file = mitschnitt_datei("cancelled");
+        let inner = fake_server(&format!(
+            r#"read -r l; printf '%s\n' "$l" >> '{p}'
+read -r l; printf '%s\n' "$l" >> '{p}'"#,
+            p = file.display()
+        ));
+        let err = inner
+            .rpc("tools/call", json!({}), Duration::from_millis(200))
+            .unwrap_err();
+        assert!(err.starts_with(TIMEOUT_MARKER), "{err}");
+        let received = wait_for_lines(&file, 2);
+        std::fs::remove_file(&file).ok();
+        assert_eq!(
+            received[1..],
+            [
+                r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"reason":"timeout","requestId":1}}"#
+            ]
+        );
+    }
+
+    /// The MCP lifecycle forbids cancelling `initialize`: after its timeout
+    /// the server sees nothing but the request itself.
+    #[test]
+    #[cfg(unix)]
+    fn initialize_timeout_is_not_cancelled() {
+        let file = mitschnitt_datei("initialize");
+        let inner = fake_server(&format!(
+            r#"while IFS= read -r l; do printf '%s\n' "$l" >> '{p}'; done"#,
+            p = file.display()
+        ));
+        inner
+            .rpc("initialize", json!({}), Duration::from_millis(200))
+            .unwrap_err();
+        // Dropping closes stdin, the loop ends, and the drop waits for the exit.
+        drop(inner);
+        let received = std::fs::read_to_string(&file).unwrap();
+        std::fs::remove_file(&file).ok();
+        assert_eq!(received.lines().count(), 1, "{received}");
+    }
+
+    /// Dropping the session closes the server's stdin: a server that exits on
+    /// EOF is reaped well within the grace period.
+    #[test]
+    #[cfg(unix)]
+    fn drop_closes_stdin_and_waits_for_the_server() {
+        let file = mitschnitt_datei("eof");
+        let inner = fake_server(&format!(
+            r#"cat >/dev/null; echo exited >> '{p}'"#,
+            p = file.display()
+        ));
+        let start = Instant::now();
+        drop(inner);
+        assert!(start.elapsed() < SHUTDOWN_GRACE);
+        // The drop waited for the exit, so the line is there without polling.
+        let written = std::fs::read_to_string(&file).unwrap();
+        std::fs::remove_file(&file).ok();
+        assert_eq!(written.trim(), "exited");
+    }
+
+    /// A server that ignores the closed stdin is killed after the grace
+    /// period instead of being left behind as an orphan.
+    #[test]
+    #[cfg(unix)]
+    fn drop_kills_a_server_that_ignores_eof() {
+        let file = mitschnitt_datei("pid");
+        let inner = fake_server(&format!(
+            r#"echo $$ >> '{p}'; exec sleep 30"#,
+            p = file.display()
+        ));
+        let pid = wait_for_lines(&file, 1).remove(0);
+        std::fs::remove_file(&file).ok();
+        let alive = || {
+            Command::new("kill")
+                .args(["-0", &pid])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(alive(), "fake server not running");
+        drop(inner);
+        assert!(!alive(), "server survived the drop");
     }
 
     #[test]
