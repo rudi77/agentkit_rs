@@ -1792,6 +1792,20 @@ impl App {
         self.history.push(&task);
 
         if self.is_busy() {
+            // A queued undo or rewind would target a different history by
+            // the time it runs. Reject it before it enters the type-ahead queue.
+            let command = task
+                .strip_prefix('/')
+                .and_then(|s| s.split_whitespace().next())
+                .unwrap_or_default()
+                .to_ascii_lowercase();
+            if matches!(command.as_str(), "undo" | "rewind" | "fork") {
+                self.push(note_line(
+                    &format!("A run is in progress — /{command} works between turns."),
+                    self.theme.warning,
+                ));
+                return;
+            }
             self.push(note_line(
                 &format!(
                     "⏳ vorgemerkt ({}): {}",
@@ -2328,7 +2342,7 @@ impl App {
         let t = self.theme;
         // A running turn may write a file right now; undoing under its feet
         // would race with it.
-        if self.running.is_some() {
+        if self.is_busy() {
             self.push(note_line(
                 "A run is in progress — /undo works between turns.",
                 t.warning,
@@ -2346,21 +2360,21 @@ impl App {
             self.push(note_line("No file change to undo.", t.muted));
             return;
         }
-        match rest.first().copied() {
-            Some("all" | "alle") => {
+        match rest {
+            ["all" | "alle"] => {
                 while let Some(msg) = coding.undo_last() {
-                    self.push(note_line(&format!("✓ {msg}"), t.success));
+                    self.push(note_line(&msg, t.text));
                 }
             }
-            Some("list" | "liste") => {
+            ["list" | "liste"] => {
                 self.push(note_line("Can be undone (newest first):", t.accent));
                 for path in coding.checkpoint_paths() {
                     self.push(note_line(&format!("  {path}"), t.cyan));
                 }
             }
-            _ => {
+            [] => {
                 if let Some(msg) = coding.undo_last() {
-                    self.push(note_line(&format!("✓ {msg}"), t.success));
+                    self.push(note_line(&msg, t.text));
                 }
                 let left = coding.checkpoint_count();
                 if left > 0 {
@@ -2370,6 +2384,7 @@ impl App {
                     ));
                 }
             }
+            _ => self.push(note_line("Usage: /undo [all|list]", t.warning)),
         }
     }
 
@@ -2378,7 +2393,7 @@ impl App {
     /// scrollback above stays visible, only the model's context shrinks.
     fn handle_rewind(&mut self, kopf: &str, rest: &[&str]) {
         let t = self.theme;
-        if self.running.is_some() {
+        if self.is_busy() {
             self.push(note_line(
                 &format!("A run is in progress — /{kopf} works between turns."),
                 t.warning,
@@ -2407,6 +2422,10 @@ impl App {
             }
             return;
         };
+        if kopf == "rewind" && rest.len() > 1 {
+            self.push(note_line("Usage: /rewind [<turn-number>]", t.warning));
+            return;
+        }
         let Ok(turn) = arg.parse::<usize>() else {
             self.push(note_line(
                 &format!("Usage: /{kopf} [<turn-number>]"),
@@ -2415,12 +2434,16 @@ impl App {
             return;
         };
         let fork_to = (kopf == "fork").then(|| match rest.get(1) {
-            Some(p) => p.to_string(),
+            Some(_) => rest[1..].join(" "),
             None => crate::free_fork_path(turn),
         });
         let outcome = rewind_agent(agent, turn, fork_to.as_deref());
         match outcome {
             Ok(done) => {
+                // Never execute a plan from the discarded branch.
+                self.pending_plan = None;
+                self.planning_task = None;
+                self.plan_schritte.clear();
                 if let Some(path) = &done.saved_to {
                     self.push(note_line(
                         &format!("✓ Previous branch saved: {path}"),
@@ -4898,5 +4921,45 @@ done"#;
         app.set_mode(crate::SessionMode::Auto);
         assert!(app.handle_slash("/permissions"));
         assert!(all_text(&app).contains(crate::SessionMode::Auto.describe()));
+    }
+
+    #[test]
+    fn busy_submit_never_queues_history_changes() {
+        let (mut app, _done_tx) = app_mit_laufendem_auftrag();
+        for cmd in ["/UNDO all", "/rewind 1", "/fork 1"] {
+            app.input.insert_str(cmd);
+            app.submit();
+            assert!(app.queue.is_empty(), "{cmd} was queued");
+        }
+        assert!(all_text(&app).contains("A run is in progress"));
+    }
+
+    #[test]
+    fn invalid_undo_arguments_keep_the_checkpoint() {
+        let mut app = app_bereit();
+        let ws = tmp_dir("undo_invalid");
+        let coding = crate::CodingTools::new(ws.to_str().unwrap(), false);
+        coding.write_file("a.txt", "keep").unwrap();
+        app.coding = Some(coding.clone());
+        for cmd in ["/undo lsit", "/undo all extra"] {
+            assert!(app.handle_slash(cmd));
+            assert_eq!(coding.checkpoint_count(), 1);
+            assert!(ws.join("a.txt").exists());
+        }
+        std::fs::remove_dir_all(&ws).ok();
+    }
+
+    #[test]
+    fn rewind_clears_the_pending_plan_and_saves_the_shortened_session() {
+        let mut app = app_mit_zuegen(2);
+        let dir = tmp_dir("rewind_session");
+        let file = dir.join("session.json");
+        app.session = Some(file.to_str().unwrap().to_string());
+        app.pending_plan = Some(("task".to_string(), "old plan".to_string()));
+        assert!(app.handle_slash("/rewind 2"));
+        assert!(app.pending_plan.is_none());
+        let saved = crate::ShortTermMemory::load(file.to_str().unwrap()).unwrap();
+        assert_eq!(saved.turn_starts().len(), 1);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
