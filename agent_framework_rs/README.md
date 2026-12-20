@@ -561,7 +561,9 @@ sonst:
   summary call fails, the run ends with `"(keine Antwort)"` as before. Not with ctxman,
   whose GC owns the history size. Stored `tool_calls.arguments` are capped as well:
   string values over `TRUNCATE_LIMIT` characters are cut in the history copy only
-  (`memory::kuerze_tool_call`); the tool still receives the full arguments.
+  (`memory::kuerze_tool_call`). If the serialized arguments still exceed twice that
+  limit, the history keeps a JSON object with a `truncated_arguments` excerpt.
+  The tool still receives the full arguments.
 - **Harness für lange Läufe** (kein Python-Pendant). Mehrere Stellen, an denen ein langer
   Lauf vorher still Genauigkeit verlor oder komplett scheiterte:
   1. *Kompaktierung* (`ShortTermMemory::compact_keeping_task`). Eine frühere Notiz geht

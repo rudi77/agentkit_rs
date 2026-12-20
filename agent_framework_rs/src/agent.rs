@@ -952,10 +952,9 @@ impl Agent {
     /// Der Modell-Zug eines Schritts: Kontext klein halten, STEP melden,
     /// rendern, das Modell fragen, die Antwort in den Verlauf schreiben.
     ///
-    /// `Err` trägt das Ergebnis des ganzen Laufs ([`KEINE_ANTWORT`]; das ERROR
-    /// ist dann schon gemeldet). Ein Abbruch mitten im Stream ist ein `Ok` mit
-    /// `abgebrochen` — was daraus folgt, entscheidet der Aufrufer; der halbe
-    /// letzte Tool-Aufruf ist dann schon entfernt.
+    /// `Err` carries the final failure or cancellation sentinel after the
+    /// corresponding event. A mid-stream cancellation returns `Ok` with
+    /// `abgebrochen` set and the incomplete tool call already removed.
     fn modell_zug<F>(
         &mut self,
         task: &str,
@@ -1034,6 +1033,11 @@ impl Agent {
             && !stopped(cancel)
             && self.kompaktieren(task, stand)
         {
+            // The summary is a blocking model call. Stop may have been pressed
+            // while it was in flight, before the next request can be sent.
+            if stopped(cancel) {
+                return Err(self.abbrechen("during emergency compaction".into(), &[], on_event));
+            }
             antwort = self.modell_fragen(&self.memory.messages, cancel, on_event);
         }
         let antwort = match antwort {
@@ -2119,6 +2123,38 @@ mod tests {
         ] {
             assert!(wiederholbar(transient), "{transient}");
         }
+    }
+
+    #[test]
+    fn cancellation_during_emergency_compaction_stops_the_retry() {
+        use crate::llm::Message;
+
+        struct StopOnSummary(Cancel);
+
+        impl Llm for StopOnSummary {
+            fn complete(&self, _: &[Value], _: Option<&[Value]>) -> Result<Message, String> {
+                self.0.store(true, Ordering::Relaxed);
+                Ok(Message {
+                    content: Some("summary".into()),
+                    tool_calls: Vec::new(),
+                })
+            }
+
+            fn stream(&self, _: &[Value], _: Option<&[Value]>) -> Result<ChunkStream, String> {
+                assert!(!self.0.load(Ordering::Relaxed), "retried after stop");
+                Err("HTTP 400: context_length_exceeded".into())
+            }
+        }
+
+        let cancel = new_cancel();
+        let mut agent = Agent::builder(Arc::new(StopOnSummary(cancel.clone())))
+            .retry_backoff_ms(0)
+            .build();
+        for _ in 0..COMPACT_KEEP_LAST {
+            agent.memory.add_user("previous");
+        }
+        let result = agent.run_with_events("next", Some(&cancel), |_| {});
+        assert_eq!(result, ABGEBROCHEN);
     }
 
     /// The overflow detector reads the same `"HTTP <code>"` prefix as
