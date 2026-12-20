@@ -1443,7 +1443,6 @@ Verhalten herstellt."
             return Ok("ABGELEHNT vom Benutzer.".to_string());
         }
         let mut cmd = shell_command(command);
-        scrub_provider_keys(&mut cmd);
         cmd.current_dir(&self.inner.workspace);
 
         // Timeout + Stop-Knopf: der laufende Befehl wird bei Abbruch sofort
@@ -2172,12 +2171,16 @@ fn seg_match(pat: &str, s: &str) -> bool {
     p[pi..].iter().all(|ch| *ch == '*')
 }
 
-/// Ein Shell-Kommando plattformübergreifend: PowerShell auf Windows (`pwsh`,
-/// falls installiert, sonst Windows PowerShell), sonst bash. Geteilt von
-/// `run_shell` und den Hooks ([`crate::hooks`]) — beide sollen dieselbe Shell
-/// sprechen, sonst bräuchte ein Hook-Skript eine andere Syntax als ein Befehl
-/// des Agenten.
+/// All model-directed shells use this builder, including background commands.
 pub(crate) fn shell_command(command: &str) -> Command {
+    let mut cmd = user_shell_command(command);
+    scrub_provider_keys(&mut cmd);
+    cmd
+}
+
+/// User-authored hooks and TUI commands keep the original environment.
+/// Use PowerShell on Windows (prefer `pwsh`), otherwise bash.
+pub(crate) fn user_shell_command(command: &str) -> Command {
     if cfg!(windows) {
         // `-NonInteractive`: nie auf eine Eingabe warten, die niemand tätigt.
         let mut c = Command::new(if pwsh_available() {
@@ -2704,6 +2707,27 @@ mod tests {
             assert_eq!(env_of(&cmd, "OTHER_VAR"), Some(Some("kept".to_string())));
             // Not a credential: the endpoint is left alone.
             assert_eq!(env_of(&cmd, "AZURE_OPENAI_ENDPOINT"), None);
+        }
+    }
+
+    #[test]
+    fn only_model_directed_shells_scrub_keys() {
+        // Isolate the switch from other tests in this process.
+        if std::env::var("AGENTKIT_SCRUB_ENV").as_deref() != Ok("1") {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("coding::tests::only_model_directed_shells_scrub_keys")
+                .env("AGENTKIT_SCRUB_ENV", "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let model = shell_command("echo ok");
+        let user = user_shell_command("echo ok");
+        for key in PROVIDER_KEY_VARS {
+            assert_eq!(env_of(&model, key), Some(None));
+            assert_eq!(env_of(&user, key), None);
         }
     }
 

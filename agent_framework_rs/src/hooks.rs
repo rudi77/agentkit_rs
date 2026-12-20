@@ -44,7 +44,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::agent::RunHandle;
-use crate::coding::{run_with_timeout, shell_command, RunOutcome};
+use crate::coding::{run_with_timeout, user_shell_command, RunOutcome};
 use crate::tools::ToolFn;
 
 /// Umgebungsvariable mit dem Pfad einer zusätzlichen Hook-Datei (`--hooks`).
@@ -193,7 +193,7 @@ impl Hook {
     }
 
     fn run(&self, ctx: &HookCtx, event: &str, result: Option<&str>) -> Outcome {
-        let mut cmd = shell_command(&self.command);
+        let mut cmd = user_shell_command(&self.command);
         cmd.current_dir(ctx.workspace)
             .env("AGENTKIT_HOOK_EVENT", event)
             .env("AGENTKIT_TOOL", ctx.tool)

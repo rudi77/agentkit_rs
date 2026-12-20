@@ -1867,7 +1867,7 @@ impl App {
         let cmd_owned = cmd.to_string();
         let (tx, rx) = mpsc::channel();
         thread::spawn(move || {
-            let mut proc = crate::coding::shell_command(&cmd_owned);
+            let mut proc = crate::coding::user_shell_command(&cmd_owned);
             proc.current_dir(&workspace);
             let outcome = match crate::coding::run_with_timeout(proc, 3600, Some(&cancel_thread)) {
                 Ok(crate::coding::RunOutcome::Done(out)) => {
