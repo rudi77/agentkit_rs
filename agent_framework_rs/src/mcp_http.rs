@@ -137,14 +137,11 @@ impl HttpSession {
                 "message": format!("HTTP {}: redirects are not followed", resp.status()),
             }))),
             Ok(resp) => Ok(resp),
-            Err(ureq::Error::Status(code, resp)) => {
-                let body = resp.into_string().unwrap_or_default();
-                let body: String = body.chars().take(300).collect();
-                Err(RpcError::Remote(json!({
-                    "code": -32000,
-                    "message": format!("HTTP {code}: {body}"),
-                })))
-            }
+            // Server error pages may echo credentials or the full request URL.
+            Err(ureq::Error::Status(code, _)) => Err(RpcError::Remote(json!({
+                "code": -32000,
+                "message": format!("HTTP {code}"),
+            }))),
             Err(ureq::Error::Transport(t)) => {
                 if is_timeout(&t) {
                     Err(RpcError::Timeout)
@@ -152,11 +149,7 @@ impl HttpSession {
                     // `Display` would append the full URL, which may carry a token.
                     Err(RpcError::Remote(json!({
                         "code": -32000,
-                        "message": format!(
-                            "network error ({}){}",
-                            t.kind(),
-                            t.message().map(|m| format!(": {m}")).unwrap_or_default()
-                        ),
+                        "message": format!("network error ({})", t.kind()),
                     })))
                 }
             }
@@ -186,9 +179,11 @@ fn pick_response(msg: Value, id: u64) -> Option<Value> {
         Value::Array(items) => items,
         other => vec![other],
     };
-    items
-        .into_iter()
-        .find(|m| m.get("method").is_none() && m.get("id") == Some(&json!(id)))
+    items.into_iter().find(|m| {
+        m.get("method").is_none()
+            && m.get("id") == Some(&json!(id))
+            && (m.get("result").is_some() != m.get("error").is_some())
+    })
 }
 
 fn read_json(reader: impl Read, id: u64) -> Result<Value, RpcError> {
@@ -408,6 +403,22 @@ pub(crate) mod tests {
             RpcError::Remote(e) => assert!(e["message"].as_str().unwrap().contains("HTTP 500")),
             other => panic!("unexpected: {other:?}"),
         }
+    }
+
+    #[test]
+    fn http_errors_do_not_echo_request_secrets() {
+        let (url, _) = mock_server(|_| Reply("403 Forbidden", vec![], "secret".into()));
+        let session = HttpSession::new(&format!("{url}?token=secret"), &[]);
+        let err = session
+            .request("tools/list", json!({}), Duration::from_secs(5))
+            .unwrap_err();
+        assert!(!format!("{err:?}").contains("secret"));
+    }
+
+    #[test]
+    fn unrelated_json_with_matching_id_is_not_a_response() {
+        let body = r#"[{"id":3,"log":"busy"},{"id":3,"result":42}]"#;
+        assert_eq!(read_json(body.as_bytes(), 3).unwrap()["result"], 42);
     }
 
     #[test]
