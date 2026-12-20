@@ -13,16 +13,11 @@
                                        die Anleitung holt der Agent erst per read_skill().
                                        Seine einzige Frage: „Was steht in diesen Zeilen?“
 
-      2. Abgleich  --memory state/…    Ein LANGZEITGEDÄCHTNIS (JSONL), das den Lauf überlebt.
-                   (sieht das Log      Der Agent fragt per `recall`: kenne ich das schon?
-                    NICHT)             Seine einzige Frage: „Neu — oder schon gemeldet?“
+      2. Compare    PowerShell selects up to three prior records for each signature.
+                    The second agent sees those candidates and the findings, with no tools.
 
-      3. Merken    (PowerShell)        Die neuen Befunde werden ins Gedächtnis geschrieben.
-                                       Deterministisch, kein Modell.
-
-    Warum die Trennung? Ein einzelner Agent, der beides tut, scheitert daran, dass `recall`
-    innerhalb EINES Laufs sofort sieht, was `remember` gerade geschrieben hat — er findet seine
-    eigenen frischen Einträge und hält alles für „schon bekannt“. Ein Werkzeug, eine Aufgabe.
+      3. Record     PowerShell appends new findings to known.jsonl only after comparison.
+                    This keeps a finding from matching its own freshly written record.
 
     Ergebnis: Beim ZWEITEN Lauf über dieselben Daten meldet er NICHTS mehr — er weiß, dass er
     es schon gesagt hat. Neu ist nur, was wirklich neu ist. Genau das macht ihn benutzbar.
@@ -121,14 +116,13 @@ function Invoke-Watch {
     }
 
     # ---------------------------------------------------------------- Stufe 1: Analyse
-    # Dieser Agent hat --skills, aber KEIN --memory. Er weiß nichts von früher und soll
-    # nichts davon wissen: seine einzige Frage ist „was steht in diesen Zeilen?“.
+    # Limit the first agent to the two skill tools. It has no access to earlier findings.
     $auftragA = "Logtyp: $logtyp. Datei: $($slice.datei). Analysiere die Logzeilen aus stdin. " +
     "Lade zuerst den passenden Skill und melde ALLE Auffaelligkeiten mit stabiler Signatur."
 
     $argsA = @('--provider', $Provider, '--format', 'json', '--no-subagents', '--steps', '--no-color',
         '--max-steps', '20', '--workspace', $StateDir,
-        '--skills', $skills,
+        '--skills', $skills, '--tools', 'list_skills,read_skill', '--no-mcp',
         '--system-file', (Join-Path $prompts '10_analyze.md'), $auftragA)
 
     $logA = Join-Path $StateDir "trace_${stamm}_1_analyse.log"
@@ -148,19 +142,17 @@ function Invoke-Watch {
     }
 
     # ---------------------------------------------------------------- Stufe 2: Abgleich
-    # Dieser Agent hat --memory (also `recall`), sieht aber das Log NICHT. Seine einzige
-    # Frage: neu oder schon gemeldet? Er schreibt NICHT ins Gedächtnis — das macht die
-    # Pipeline unten, damit `recall` nicht die eigenen frischen Einträge findet.
-    $auftragB = "Hier sind die Befunde des Analyse-Agenten. Entscheide fuer jeden per recall, " +
-    "ob er neu ist oder bereits gemeldet wurde. Nutze KEIN remember."
+    # Freeze the candidate set before comparison. Only the script can update the ledger.
+    $comparison = @(Get-ComparisonInput -MemoryPath $memory -Befunde $befunde)
+    $auftragB = "Compare each finding with its prior records from stdin. Return the requested JSON."
 
     $argsB = @('--provider', $Provider, '--format', 'json', '--no-subagents', '--steps', '--no-color',
         '--max-steps', '30', '--workspace', $StateDir,
-        '--memory', $memory,
+        '--tools', 'none',
         '--system-file', (Join-Path $prompts '20_dedup.md'), $auftragB)
 
     $logB = Join-Path $StateDir "trace_${stamm}_2_abgleich.log"
-    $jsonB = ($befunde | ConvertTo-Json -Depth 6) | & $ak @argsB 2> $logB
+    $jsonB = (ConvertTo-Json -InputObject $comparison -Depth 8) | & $ak @argsB 2> $logB
     if ($LASTEXITCODE -ne 0) { Write-Fail "Abgleich fehlgeschlagen (Exit $LASTEXITCODE) — siehe $logB"; return -1 }
     try { $r = $jsonB | ConvertFrom-Json } catch { Write-Fail 'Abgleich: kein gültiges JSON.'; return -1 }
 
@@ -188,8 +180,7 @@ function Invoke-Watch {
     }
 
     # --- Stufe 3: Persistenz (deterministisch, kein Modell) ---
-    # Nur die NEUEN Befunde wandern ins Gedächtnis. Beim nächsten Lauf findet `recall` sie
-    # dort — und der Abgleich-Agent schweigt.
+    # Only new findings become candidates for later runs.
     $gemerkt = Add-ToMemory -MemoryPath $memory -Befunde $neu -Datum (Get-Date -Format 'yyyy-MM-dd')
     if ($gemerkt -gt 0) { Write-Step ("Stufe 3 — {0} Befund(e) ins Gedächtnis geschrieben." -f $gemerkt) }
 

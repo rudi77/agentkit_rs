@@ -7,18 +7,13 @@ Ein Wachhund, der jede Nacht dieselbe Katze anbellt, wird ignoriert. Und ein ign
 Wachhund ist nutzlos.
 
 `logwatch` ist ein agentkit-Filter, der **nur meldet, was neu ist** — weil er sich merkt, was er
-schon gesagt hat. Zwei agentkit-Fähigkeiten, die ein klassischer Unix-Filter nicht hat:
+schon gesagt hat.
 
-| | |
-|---|---|
-| **`--skills ./skills`** | Fachwissen je Logtyp (IIS, PostgreSQL, Event-Log), **on demand geladen**. Im Kontext liegt permanent nur der schlanke Index; die ausführliche Anleitung holt der Agent erst mit `read_skill()`, wenn er sie braucht — *progressive disclosure*. |
-| **`--memory state/known.jsonl` (deprecated)** | The comparison step calls `recall` to check findings against records from earlier runs. |
-
-This example still needs the legacy JSONL file. The script writes new records to
-it after comparing the findings. The CLI warns on stderr when it sees
-`--memory`. For new workflows, use the knowledge graph with `graph_remember`
-and `graph_search`. Removing the flag here would also require changing the
-comparison prompt and the code that updates the file.
+The analysis agent loads the right log skill on demand with `list_skills` and
+`read_skill`. PowerShell compares signatures against `state/known.jsonl` and
+passes candidate records to the second agent. The second agent decides which
+findings to report. Only PowerShell writes to the ledger. Existing JSONL files
+continue to work without conversion.
 
 ## Der Beweis
 
@@ -50,48 +45,21 @@ weil er im Gedächtnis nachsieht und feststellt: *das habe ich bereits berichtet
 
 Das ist der Unterschied zwischen „Muster gesehen" und „verstanden, was sich geändert hat".
 
-## Der Aufbau: drei Stufen, jede mit genau einer Aufgabe
+## Three separate stages
 
-```
-neue Zeilen seit letztem Lauf   ← PowerShell rechnet den Offset aus (wie `tail -f`).
-        │                          Deterministisch. Kein Modell.
-        ▼
-┌──────────────────────────────────────────────────┐
-│ Stufe 1 — ANALYSE     --skills, KEIN Gedächtnis  │   „Was steht in diesen Zeilen?"
-│ Lädt den passenden Skill, findet Auffälligkeiten,│   Weiß nichts von früher — und soll
-│ vergibt je eine STABILE Signatur.                │   auch nichts davon wissen.
-└───────────────────────┬──────────────────────────┘
-                        │  befunde[] (JSON)
-                        ▼
-┌──────────────────────────────────────────────────┐
-│ Stufe 2 — ABGLEICH    --memory, sieht kein Log   │   „Neu — oder schon gemeldet?"
-│ Fragt je Signatur per `recall` das Gedächtnis.   │   Kennt die Logzeilen nicht und
-│ Erkennt Verschlechterungen von Bekanntem.        │   braucht sie nicht.
-└───────────────────────┬──────────────────────────┘
-                        │  neu[] / bereits_bekannt[]
-                        ▼
-   Stufe 3 — MERKEN     PowerShell schreibt die NEUEN Befunde ins Gedächtnis (JSONL).
-                        Deterministisch. Kein Modell.
-```
+1. **Analyze.** The first agent sees new log lines and can only load skills.
+   It assigns a stable signature to each finding.
+2. **Compare.** For each signature, PowerShell selects up to three earlier
+   records by counting distinct words shared with their text and tags.
+   The second agent receives these records and the findings over stdin.
+   It runs with `--tools none`, so it cannot change the history.
+3. **Record.** Once comparison finishes, PowerShell appends only new findings.
+   Writing sooner could cause a finding to match itself on the first run.
 
-### Warum drei Stufen? Weil zwei Aufgaben in einem Agenten schiefgingen
-
-Der erste Entwurf war **ein** Agent, der beides tat: analysieren *und* Buch führen (`recall`
-vor dem Melden, `remember` danach). Er scheiterte reproduzierbar — und zwar auf lehrreiche Weise:
-
-> **`recall` sieht innerhalb eines Laufs sofort, was `remember` gerade geschrieben hat.**
-
-agentkits `LongTermMemory` hält die Einträge in einem geteilten Speicher; ein `remember` ist für
-das nächste `recall` **desselben Laufs** sichtbar. Der Agent merkte sich pro Befund erst den
-Eintrag, fragte dann ab, fand seinen eigenen frischen Eintrag — und schloss: *„kenne ich schon"*.
-Ergebnis: Im allerersten Lauf, mit **leerem** Gedächtnis, meldete er alles als „bereits bekannt".
-
-Die Lehre ist nicht „das Modell ist dumm", sondern **ein Werkzeug, eine Aufgabe**. Analysieren
-und Buch führen sind zwei Jobs. Getrennt macht jeder Agent seinen Job zuverlässig, und das
-Schreiben ist ohnehin deterministisch — es gehört gar nicht in ein Modell.
-
-Deshalb gilt hier: **Der Agent urteilt (`recall`), die Pipeline führt Buch.** Wer das Beispiel
-abwandelt, sollte diese Trennung nicht aufheben.
+The knowledge graph is useful for general agent memory. This example needs a
+deterministic record of reports, including the demo's initial noise entries.
+The graph CLI has no direct insert command, and asking a model to call
+`graph_remember` would put the model in charge of recording reports.
 
 ### Die Signatur — der Dreh- und Angelpunkt
 
@@ -103,14 +71,11 @@ Der **Ausgang** (`abgewehrt (404)` / `erfolgreich (200)`) steht bewusst **nicht*
 sondern in einem eigenen Feld. Denn er kann sich ändern — und genau diese Änderung ist die
 Nachricht.
 
-Die Signaturwörter landen als **Tags** im Gedächtnis. agentkits `recall` bewertet über
-Stichwort-Überlappung von Text *und* Tags (`src/memory.rs`) — die Signatur ist damit der
-Schlüssel, unter dem der Befund wiedergefunden wird.
+## Run
 
-## Ausführen
-
-Voraussetzung: agentkit gebaut (`cargo build --release` in `agent_framework_rs`) und
-LLM-Credentials in einer `.env` (`AZURE_OPENAI_*` oder `OPENAI_API_KEY`).
+Use PowerShell 7 and an installed agentkit binary, or build it from the repository root
+with `cargo build --release --manifest-path agentkit_app/Cargo.toml`. Configure
+LLM credentials in `.env` (`AZURE_OPENAI_*` or `OPENAI_API_KEY`).
 
 ```powershell
 .\Invoke-LogWatch.ps1 -Demo         # die volle Beweiskette (setzt das Gedächtnis zurück)
@@ -156,9 +121,8 @@ Das ist der Punkt von *progressive disclosure*: Drei Skills liegen im Ordner, ab
   ein Alarmsignal reicht das; wer **exakte** Zahlen braucht, zählt sie deterministisch in
   PowerShell und reicht sie dem Agenten mit — dasselbe Prinzip wie sonst überall hier: Fakten
   ausrechnen, Urteil dem Modell.
-- **`recall` arbeitet mit Stichwort-Überlappung**, nicht mit Embeddings (bewusst — siehe
-  `src/memory.rs`). Es findet, was Wörter teilt. Deshalb sind stabile, wortreiche Signaturen
-  wichtig; ein kryptisches `E500-A17` würde nicht wiedergefunden.
+- **Keyword matching can miss a related record.** Only three candidates per
+  signature reach the comparison step. Use consistent, descriptive signatures.
 - **Der Filter kann übervorsichtig werden.** Ein als Rauschen gemerkter Eintrag wird nie wieder
   gemeldet. Das Gedächtnis ist eine schlichte JSONL-Datei — man kann und soll hineinsehen und
   Zeilen löschen, wenn er etwas zu Unrecht stummgeschaltet hat.
@@ -166,6 +130,7 @@ Das ist der Punkt von *progressive disclosure*: Drei Skills liegen im Ordner, ab
 ## Tests
 
 ```powershell
+pwsh -File .\tests\Test-Comparison.ps1   # candidate ranking and JSON shape
 pwsh -File .\tests\Test-LogWatch.ps1     # 17 Prüfungen, offline, ohne LLM
 ```
 
@@ -186,7 +151,7 @@ logwatch/
   modules/logwatch-helpers.ps1  # Offsets, Logtyp-Erkennung, Gedächtnis-Schreiben (JSONL)
   prompts/
     10_analyze.md               # Stufe 1: --skills, KEIN Gedächtnis
-    20_dedup.md                 # Stufe 2: --memory (nur recall), sieht das Log nicht
+    20_dedup.md                 # Stage 2: findings and prior records, no tools
   skills/
     iis-logs/SKILL.md           # je Logtyp: was ist Rauschen, was ist Alarm
     postgres-logs/SKILL.md
@@ -194,6 +159,7 @@ logwatch/
   fixtures/                     # Tag 1, Tag 2 (mit Verschlechterung), PostgreSQL
   tools/Build-Fixtures.ps1      # erzeugt die Beispiel-Logs
   tests/Test-LogWatch.ps1       # offline, kein LLM
+  tests/Test-Comparison.ps1     # offline, no LLM
   state/                        # known.jsonl (Gedächtnis) + offsets.json (generiert)
 ```
 
