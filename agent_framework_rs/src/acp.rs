@@ -121,6 +121,7 @@ impl Wire {
             .map_err(|e| match e {
                 RpcError::Remote(e) => e.to_string(),
                 RpcError::Closed => "Editor connection closed".to_string(),
+                RpcError::Cancelled => "Editor request cancelled".to_string(),
                 RpcError::Timeout => format!("Editor request timed out: {method}"),
             })
     }

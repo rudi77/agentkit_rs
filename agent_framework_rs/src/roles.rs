@@ -382,9 +382,9 @@ fn build_registry(coding: &CodingTools, only: Option<&[String]>) -> ToolRegistry
 /// die Deklaration des Servers gewinnt, nur Undeklariertes fällt an die
 /// Namens-Heuristik. Lesende Tools ohne Annotation (Doku-Suche u. ä.) bleiben
 /// damit verfügbar.
-fn register_mcp_read_only(mcp: &McpHub, reg: &mut ToolRegistry) {
+fn register_mcp_read_only(mcp: &McpHub, reg: &mut ToolRegistry, run: &RunHandle) {
     let eigene = reg.names();
-    mcp.register_enabled(reg);
+    mcp.register_enabled_for_run(reg, Some(run));
     drop_writing_tools(reg, &eigene);
 }
 
@@ -576,17 +576,19 @@ der Lauf wartet dann, bis es da ist.",
                 .map(|s| s.to_string())
                 .unwrap_or_else(|| entry.system.clone());
 
-            // Coding-Tool-Teilmenge der Rolle + die gerade aktiven MCP-Server-Tools.
+            // Background tasks have a separate stop flag from the parent.
+            let sub_run = RunHandle::new();
             let mut reg = entry.registry.clone();
             if entry.restricted {
-                register_mcp_read_only(&mcp, &mut reg);
+                register_mcp_read_only(&mcp, &mut reg, &sub_run);
             } else {
-                mcp.register_enabled(&mut reg);
+                mcp.register_enabled_for_run(&mut reg, Some(&sub_run));
             }
             if dry_run {
                 reg = reg.dry_run_blocking(crate::is_likely_destructive);
             }
             let builder = Agent::builder(llm.clone())
+                .run_handle(sub_run)
                 .tools(reg)
                 .system(&system)
                 .strategy(entry.strategy)

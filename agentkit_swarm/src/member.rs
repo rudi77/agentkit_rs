@@ -46,6 +46,16 @@ pub fn build_member_tools(
     extra: impl FnOnce(&mut ToolRegistry),
     dry_run: bool,
 ) -> MemberTools {
+    build_member_tools_for_run(coding, tools, |reg, _| extra(reg), dry_run)
+}
+
+/// Extra tools such as MCP must use the member's handle, not the caller's.
+pub(crate) fn build_member_tools_for_run(
+    coding: &CodingTools,
+    tools: Option<&[String]>,
+    extra: impl FnOnce(&mut ToolRegistry, &RunHandle),
+    dry_run: bool,
+) -> MemberTools {
     let run = RunHandle::new();
     let coding = coding.clone().with_run_handle(run.clone());
     let mut registry = ToolRegistry::new();
@@ -56,7 +66,7 @@ pub fn build_member_tools(
             coding.register(&mut registry, Some(&refs));
         }
     }
-    extra(&mut registry);
+    extra(&mut registry, &run);
     if dry_run {
         registry = registry.dry_run_blocking(is_likely_destructive);
     }
