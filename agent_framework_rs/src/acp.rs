@@ -37,7 +37,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{channel, Receiver, RecvTimeoutError};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -75,6 +75,11 @@ pub type AgentFactory = Arc<dyn Fn(&str, ApproveFn) -> Result<Agent, String> + S
 /// A permission dialog can require a human decision. Allow five minutes,
 /// even if the editor keeps the connection open without answering.
 const EDITOR_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
+
+/// Messages of the editor that may wait for the main loop. When the queue is
+/// full the reader thread blocks, so an editor that floods requests is slowed
+/// down through the pipe instead of filling memory.
+const INBOX_CAPACITY: usize = 256;
 
 /// Prompt threads and the main loop share the connection to the editor.
 struct Wire {
@@ -194,7 +199,7 @@ fn serve_mit(
     // Antworten auf eigene Rückfragen stellt der Lese-Thread direkt zu; alles
     // andere kommt hier an. Am Ende der Verbindung werden wartende Rückfragen
     // gelöst, sonst hinge ein Auftrag für immer an einer Freigabe.
-    let (tx, inbox) = channel();
+    let (tx, inbox) = sync_channel(INBOX_CAPACITY);
     jsonrpc::spawn_reader(input, &wire.peer, Some(tx));
     // `--mode plan` (bzw. `-s planning`) heißt: jede Sitzung startet im Modus
     // PLAN; umgesetzt wird dann mit der Standard-Strategie.
@@ -620,6 +625,16 @@ fn forward_events_with_heartbeat(
             _ => {}
         }
     }
+    // A call still open here never got a result (the run was aborted): close it,
+    // or the editor shows it as running forever.
+    for id in offen {
+        update(json!({
+            "sessionUpdate": "tool_call_update",
+            "toolCallId": id,
+            "status": "failed",
+            "content": [{"type": "content", "content": {"type": "text", "text": "Run ended before the tool call finished."}}],
+        }));
+    }
     letzter_fehler
 }
 
@@ -695,6 +710,7 @@ mod tests {
     use crate::testing::FakeLlm;
     use crate::ToolRegistry;
     use std::io::{BufReader, Read};
+    use std::sync::mpsc::channel;
     use std::sync::mpsc::Sender;
 
     /// Eingabe, die der Test zeilenweise nachschiebt — so kann er auf eine
@@ -1250,6 +1266,46 @@ mod tests {
         bus.publish(AgentEvent::new(DONE, EventData::Done));
         drop(bus);
         assert_eq!(forward.join().unwrap(), None);
+    }
+
+    /// A run that ends with a tool call still open (aborted before the result)
+    /// must not leave it `in_progress` in the editor: it gets a terminal
+    /// `failed` update.
+    #[test]
+    fn open_tool_call_is_closed_when_the_run_ends() {
+        let (aus_tx, aus_rx) = channel::<Value>();
+        let wire = Arc::new(Wire::new(Mitschnitt(aus_tx, Arc::default())));
+        let bus = EventBus::new();
+        let events = bus.subscribe();
+        let forward = {
+            let wire = wire.clone();
+            std::thread::spawn(move || {
+                forward_events_with_heartbeat(events, &wire, "s1", Duration::from_secs(60))
+            })
+        };
+        bus.publish(
+            AgentEvent::new(
+                crate::events::TOOL_CALL,
+                EventData::ToolCall {
+                    name: "task".into(),
+                    args: json!({"prompt": "x"}),
+                },
+            )
+            .with_call_id("t1"),
+        );
+        bus.publish(AgentEvent::new(DONE, EventData::Done));
+        drop(bus);
+        assert_eq!(forward.join().unwrap(), None);
+
+        let updates: Vec<Value> = aus_rx
+            .try_iter()
+            .map(|m| m["params"]["update"].clone())
+            .collect();
+        assert_eq!(updates.len(), 2, "{updates:?}");
+        assert_eq!(updates[0]["sessionUpdate"], "tool_call");
+        assert_eq!(updates[1]["sessionUpdate"], "tool_call_update");
+        assert_eq!(updates[1]["toolCallId"], "t1");
+        assert_eq!(updates[1]["status"], "failed");
     }
 
     /// Ausgabe, die der Test als rohe Zeilen mitliest (inkl. `\n`) — für den

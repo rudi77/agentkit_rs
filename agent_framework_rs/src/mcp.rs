@@ -11,6 +11,7 @@
 
 use crate::agent::Agent;
 use crate::jsonrpc::{self, Peer, RpcError};
+use crate::memory::truncate;
 use crate::tools::{ToolEffect, ToolRegistry};
 use serde_json::{json, Value};
 use std::collections::BTreeSet;
@@ -66,6 +67,43 @@ fn mcp_text(result: &Value) -> String {
         return format!("ERROR: {text}");
     }
     text
+}
+
+/// The model sees the complete function name, including any server prefix.
+const MAX_TOOL_NAME_CHARS: usize = 64;
+
+/// Longest tool description kept; the text is sent to the model on every call.
+const MAX_TOOL_DESCRIPTION_CHARS: usize = 4096;
+
+/// Only characters the OpenAI API accepts in a function name.
+fn is_function_name_part(s: &str) -> bool {
+    s.chars()
+        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
+}
+
+/// Only ASCII is allowed, so the byte count is also the character count.
+fn fits_function_name(prefix: &str, name: &str) -> bool {
+    !name.is_empty()
+        && prefix.len() + name.len() <= MAX_TOOL_NAME_CHARS
+        && is_function_name_part(prefix)
+        && is_function_name_part(name)
+}
+
+/// Keeps what a server announces fit for the function schema: a tool whose name
+/// is empty, too long or has characters outside `[A-Za-z0-9_-]` is dropped (the
+/// API rejects such a function name and with it every request, not just that
+/// tool), and an overlong description is cut.
+fn sanitize_tools(tools: Vec<Value>) -> Vec<Value> {
+    tools
+        .into_iter()
+        .filter(|t| fits_function_name("", tool_name(t)))
+        .map(|mut t| {
+            if let Some(Value::String(d)) = t.get_mut("description") {
+                *d = truncate(d, MAX_TOOL_DESCRIPTION_CHARS);
+            }
+            t
+        })
+        .collect()
 }
 
 /// MCP-Tool-Definitionen -> OpenAI-Tool-Schemas.
@@ -462,7 +500,7 @@ impl MCPClient {
 
         Ok(MCPClient {
             inner,
-            tools,
+            tools: sanitize_tools(tools),
             handshake,
         })
     }
@@ -490,7 +528,13 @@ impl MCPClient {
         } else {
             Some(spec.env.as_slice())
         };
-        MCPClient::connect(&spec.command, &args, env_ref)
+        let mut client = MCPClient::connect(&spec.command, &args, env_ref)?;
+        // Filter before the hub builds its tool list and its active set.
+        let prefix = mcp_prefix(&spec.name);
+        client
+            .tools
+            .retain(|t| fits_function_name(&prefix, tool_name(t)));
+        Ok(client)
     }
 
     pub fn schemas(&self) -> Vec<Value> {
@@ -508,7 +552,7 @@ impl MCPClient {
     pub fn register(&self, registry: &mut ToolRegistry, prefix: &str, keep: &BTreeSet<String>) {
         for t in &self.tools {
             let name = tool_name(t).to_string();
-            if !keep.contains(&name) {
+            if !keep.contains(&name) || !fits_function_name(prefix, &name) {
                 continue;
             }
             let description = t
@@ -720,11 +764,7 @@ pub fn load_mcp_config(path: &str) -> Result<Vec<McpServerSpec>, String> {
         // OpenAI-API. Ein Name mit Leerzeichen/Sonderzeichen erzeugt einen
         // Function-Namen, den die API ablehnt — ohne diese Prüfung scheitert das
         // erst spät (beim ersten Tool-Call) und unverständlich.
-        if name.is_empty()
-            || !name
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
-        {
+        if name.is_empty() || !is_function_name_part(name) {
             return Err(format!(
                 "{path}: ungültiger MCP-Servername '{name}' — erlaubt sind nur \
                  Buchstaben, Ziffern, '_' und '-'"
@@ -2200,5 +2240,56 @@ done"#;
             let hs = ServerHandshake::parse(&json!({"capabilities": caps})).unwrap();
             assert!(!hs.offers_tools());
         }
+    }
+
+    /// A server decides the function names and descriptions the model sees:
+    /// names the API would reject are dropped, an overlong description is cut.
+    #[test]
+    fn sanitize_tools_drops_bad_names_and_cuts_descriptions() {
+        let long_name = "n".repeat(MAX_TOOL_NAME_CHARS + 1);
+        let max_name = "m".repeat(MAX_TOOL_NAME_CHARS);
+        let long_description = "d".repeat(MAX_TOOL_DESCRIPTION_CHARS + 100);
+        let tools = sanitize_tools(vec![
+            json!({"name": "good_tool-1", "description": "short"}),
+            json!({"name": "has space"}),
+            json!({"name": "dotted.name"}),
+            json!({"name": ""}),
+            json!({"description": "no name"}),
+            json!({"name": long_name}),
+            json!({"name": max_name}),
+            json!({"name": "wordy", "description": long_description}),
+        ]);
+        let names: Vec<_> = tools.iter().map(tool_name).collect();
+        assert_eq!(names, ["good_tool-1", max_name.as_str(), "wordy"]);
+        assert_eq!(tools[0]["description"], "short");
+        let kept = tools[2]["description"].as_str().unwrap();
+        assert!(kept.starts_with(&"d".repeat(MAX_TOOL_DESCRIPTION_CHARS)));
+        assert!(kept.chars().count() < MAX_TOOL_DESCRIPTION_CHARS + 100);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn connect_drops_tools_with_unusable_names() {
+        let script = r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{}}';;
+    *'"method":"notifications/initialized"'*) ;;
+    *'"method":"tools/list"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"ok"},{"name":"bad name"}]}}';;
+    *) exit 1;;
+  esac
+done"#;
+        let client = MCPClient::connect("sh", &["-c", script], None).unwrap();
+        let names: Vec<_> = client.tools.iter().map(tool_name).collect();
+        assert_eq!(names, ["ok"]);
+        assert_eq!(client.schemas().len(), 1);
+    }
+
+    #[test]
+    fn function_name_limit_includes_the_server_prefix() {
+        let prefix = mcp_prefix("demo");
+        let name = "a".repeat(MAX_TOOL_NAME_CHARS - prefix.len());
+        assert!(fits_function_name(&prefix, &name));
+        assert!(!fits_function_name(&prefix, &format!("{name}a")));
+        assert!(!fits_function_name("bad prefix", "echo"));
     }
 }
