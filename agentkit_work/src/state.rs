@@ -296,6 +296,19 @@ impl WorkState {
                 it.updated_at_ms = *at_ms;
                 self.leases.remove(item);
             }
+            WorkEvent::WorkItemAttemptsExtended {
+                item,
+                extra_attempts,
+                at_ms,
+            } => {
+                let it = self.item_mut(item)?;
+                it.max_attempts = it
+                    .max_attempts
+                    .checked_add(*extra_attempts)
+                    .filter(|&limit| limit > it.max_attempts)
+                    .ok_or_else(|| WorkError::Invalid("Invalid attempt limit increase".into()))?;
+                it.updated_at_ms = *at_ms;
+            }
             WorkEvent::CheckpointCreated { .. } => {
                 // Reine Journal-Markierung — der Store kompaktiert, die Domäne
                 // hat hier nichts zu tun.
@@ -304,7 +317,10 @@ impl WorkState {
                 self.run_mut(run)?.status = RunStatus::Paused;
             }
             WorkEvent::RunResumed { run, .. } => {
-                self.run_mut(run)?.status = RunStatus::Running;
+                let r = self.run_mut(run)?;
+                r.status = RunStatus::Running;
+                r.completed_at_ms = None;
+                r.completion_reason = None;
             }
             WorkEvent::RunCompleted { run, reason, at_ms } => {
                 let r = self.run_mut(run)?;

@@ -1,8 +1,8 @@
 //! `WorkEvent` — der einzige Mutator des Zustands.
 //!
-//! Jede Zeile im Journal ist eines dieser 22 Ereignisse (siehe Plan
-//! „Journal-Format“). Es gibt bewusst **kein** `WorkItemReady` (Readiness ist
-//! eine abgeleitete Sicht, `state::ready_items`) und **kein** eigenes
+//! Every journal line is one of these 23 events (see the plan, "Journal
+//! format"). There is deliberately **no** `WorkItemReady` (readiness is a
+//! derived view, `state::ready_items`) and **no** separate
 //! `WorkItemStarted`/`WorkItemCanceled`:
 //!
 //! - `WorkItemClaimed` schaltet das Item direkt auf `Running` — es gibt kein
@@ -105,6 +105,17 @@ pub enum WorkEvent {
     WorkItemReleased {
         item: WorkItemId,
         reason: String,
+        at_ms: u64,
+    },
+    /// The attempt limit of one item was raised by `extra_attempts` (`agentkit
+    /// work retry --extra-attempts N`). Only `max_attempts` changes — no status
+    /// change, `attempt_count` stays; the item returns to `Pending` through a
+    /// separate `WorkItemReleased`. A distinct event instead of a new field on
+    /// `WorkItemReleased`: a release also happens on recovery, where the limit
+    /// must not move.
+    WorkItemAttemptsExtended {
+        item: WorkItemId,
+        extra_attempts: u32,
         at_ms: u64,
     },
     /// Reine Journal-Markierung für eine Kompaktierung — mutiert keinen

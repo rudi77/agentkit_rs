@@ -281,9 +281,16 @@ Unterkommandos:
       Vordergrundprozess kann das MVP NICHT prozessübergreifend stoppen (kein
       PID-Tracking) — dafür ist Ctrl-C im laufenden Prozess da.
 
-  retry <work-item-id> -p <projekt-id>
-      Setzt ein gescheitertes Item mit verbleibenden Versuchen zurück auf
-      'pending'.
+  retry <work-item-id> -p <projekt-id> [--extra-attempts N]
+      Resets a failed item with attempts left to 'pending'. A failed item whose
+      attempts are used up is refused, unless --extra-attempts N (N >= 1)
+      raises its attempt limit by N first (journals
+      'WorkItemAttemptsExtended'). That is the way out of a run that ended
+      'blocked' because of such an item: retry it with --extra-attempts, then
+      call 'agentkit work run <projekt-id>' again. The project budget
+      (--max-attempts) only applies to items created later. Once Git
+      integration has started, retries are refused: resolve conflicts
+      manually instead.
 
   budget <projekt-id> [-w DIR] [--dir DIR] [--max-wall-time SEKUNDEN]
          [--max-items N] [--max-attempts N] [--max-steps N]
@@ -694,33 +701,24 @@ fn git_item_display(
     Some((branch, commit))
 }
 
-/// Hinweis für `status`/`watch` (Befund 1 der Handprobe): das Repository
-/// steht gerade auf einem Item-Branch DIESES Projekts, obwohl kein Lauf mehr
-/// aktiv ist — der Fußabdruck eines abgestürzten Prozesses. `run`/`resume`
-/// räumen das selbst auf, aber erst beim nächsten Start (siehe `cmd_run`);
-/// zwischendurch ruft der Nutzer oft öfter `status`/`watch` auf (genau der
-/// Grund für das sperrfreie Lesen aus Phase 8) und soll den Zustand nicht
-/// erst beim nächsten Lauf erfahren.
+/// Hint for `status`/`watch` (finding 1 of the hands-on test): the repository
+/// is on an item branch of THIS project although no run is active any more —
+/// the footprint of a crashed process. `run`/`resume` clean this up
+/// themselves, but only at the next start (see `cmd_run`); in between the
+/// user often calls `status`/`watch` (the very reason for the lock-free
+/// reading from phase 8) and should not have to wait for the next run to
+/// learn the state.
 ///
-/// `None`, wenn Git-Isolation aus ist, gerade wirklich ein Versuch läuft
-/// (nicht abgelaufenes Lease — dann ist ein Item-Branch der normale, aktive
-/// Zustand, kein Hinweis nötig), oder der aktuelle Branch gar kein
-/// Item-Branch DIESES Projekts ist. Ein FREMDER Branch (kein
-/// `work/<projekt-id>/…`) ist absichtlich KEIN Hinweis: das kann eine
-/// bewusste Entscheidung des Nutzers sein (siehe `cmd_run`s Warnung, nicht
-/// Korrektur, für genau diesen Fall) — `status` soll nicht bei jedem
-/// manuellen Checkout aufblinken.
+/// `None` if git isolation is off, an attempt really is running (lease not
+/// expired — then an item branch is the normal, active state and needs no
+/// hint), or the current branch is not an item branch of THIS project at all.
+/// A FOREIGN branch (not `work/<project-id>/…`) is deliberately NOT a hint:
+/// it can be a deliberate choice of the user (see the warning, not
+/// correction, in `cmd_run` for exactly this case) — `status` should not
+/// flash up on every manual checkout.
 ///
-/// Bewusst NICHT `WorkRun::status != Running` als Kriterium (Befund des
-/// Code-Reviews): `RunStatus` wechselt nur über `RunPaused`/`RunCompleted`/
-/// `RunCanceled`, die alle in `runner::finish_run` journalt werden — auf
-/// GENAU dem Pfad, den ein SIGKILL nie erreicht. Ein abgestürzter Lauf steht
-/// also für immer auf `Running`, selbst wenn kein Prozess mehr lebt — dieses
-/// Kriterium hätte den Hinweis exakt im Absturzfall unterdrückt, für den er
-/// gedacht ist. `running_item_info`s Lease (`RunningItemInfo::
-/// lease_remaining_secs`, negativ heißt abgelaufen — siehe dessen Doku) ist
-/// das Kriterium, das diese Laufzeit selbst zur Unterscheidung "läuft noch
-/// wirklich" von "toter Prozess" benutzt (`recovery::recover_all`).
+/// A SIGKILL bypasses `runner::finish_run`, so a crashed run can remain
+/// `Running` indefinitely. Check the lease instead of the run status.
 fn git_stray_item_branch_note(
     project: &WorkProject,
     running: Option<&RunningItemInfo>,
@@ -3033,7 +3031,14 @@ fn cmd_retry(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitC
     let flags = match parse_flags_checked(
         "retry",
         args,
-        &["-p", "--project", "-w", "--workspace", "--dir"],
+        &[
+            "-p",
+            "--project",
+            "-w",
+            "--workspace",
+            "--dir",
+            "--extra-attempts",
+        ],
         &[],
         err,
     ) {
@@ -3043,9 +3048,21 @@ fn cmd_retry(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitC
     let Some(item_id) = flags.positionals.first().cloned() else {
         let _ = writeln!(
             err,
-            "[FEHLER] Nutzung: agentkit work retry <work-item-id> -p <projekt-id>"
+            "[FEHLER] Nutzung: agentkit work retry <work-item-id> -p <projekt-id> \
+             [--extra-attempts N]"
         );
         return ExitCode::GeneralError;
+    };
+    let extra_attempts = match parse_opt::<u32>(&flags, "--extra-attempts") {
+        Ok(Some(0)) => {
+            let _ = writeln!(err, "[FEHLER] --extra-attempts must be at least 1.");
+            return ExitCode::GeneralError;
+        }
+        Ok(n) => n,
+        Err(e) => {
+            let _ = writeln!(err, "[FEHLER] {e}");
+            return ExitCode::GeneralError;
+        }
     };
     let Some(project_id) = flags.value(&["-p", "--project"]) else {
         let _ = writeln!(err, "[FEHLER] -p <projekt-id> ist erforderlich.");
@@ -3074,15 +3091,46 @@ fn cmd_retry(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitC
         );
         return ExitCode::GeneralError;
     }
-    if item.attempt_count >= item.max_attempts {
+    // Integration is a one-shot runtime merge. Releasing it would schedule
+    // an ordinary agent, and retrying an earlier item would skip its merge.
+    if snapshot
+        .items
+        .values()
+        .any(|it| it.run_id == item.run_id && it.kind == WorkItemKind::Integration)
+    {
         let _ = writeln!(
             err,
-            "[FEHLER] Work Item '{item_id}' hat seine {} Versuche ausgeschöpft — ein Retry ohne \
-             Erhöhung von max_attempts wäre sinnlos. Lege stattdessen ein neues Work Item an \
-             (z. B. über den Agenten mit 'work_add_item').",
+            "[ERROR] Git integration has already started. Resolve merge conflicts manually."
+        );
+        return ExitCode::GeneralError;
+    }
+    if item.attempt_count >= item.max_attempts && extra_attempts.is_none() {
+        let _ = writeln!(
+            err,
+            "[FEHLER] Work Item '{item_id}' has used up its {} attempts. Retry it with \
+             '--extra-attempts N' to raise its limit, or add a new work item instead (e.g. \
+             through the agent with 'work_add_item').",
             item.max_attempts
         );
         return ExitCode::GeneralError;
+    }
+    // Raise the limit BEFORE the release: a crash in between leaves a `Failed`
+    // item with attempts left, which `recovery::recover_all` releases on the
+    // next run (the same gap as between `WorkItemFailed` and its release).
+    if let Some(extra_attempts) = extra_attempts {
+        if let Err(e) = store.submit(WorkEvent::WorkItemAttemptsExtended {
+            item: item_id.clone(),
+            extra_attempts,
+            at_ms: now_ms(),
+        }) {
+            report_work_error(err, &e);
+            return ExitCode::GeneralError;
+        }
+        let _ = writeln!(
+            out,
+            "Work Item '{item_id}': attempt limit raised by {extra_attempts} to {}.",
+            store.snapshot().items[&item_id].max_attempts
+        );
     }
 
     match store.submit(WorkEvent::WorkItemReleased {
