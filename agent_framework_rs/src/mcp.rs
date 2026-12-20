@@ -4,9 +4,10 @@
 //! Each server has its own session that exchanges newline-delimited JSON-RPC
 //! messages via `std::process` without an async runtime.
 //!
-//! `Inner::rpc` holds the session mutex from sending a request until it receives
-//! a reply or returns an error. Threads can safely share a session, but calls
-//! to the same server run one at a time. Different servers can run in parallel.
+//! A session has no lock around a request: `Inner::rpc` only waits for its own
+//! reply, which the reader thread routes by `id`, so threads can have several
+//! requests in flight at one server. The server's own requests and notifications
+//! are dropped unanswered, so the tool list stays as loaded at connect.
 
 use crate::agent::Agent;
 use crate::jsonrpc::{self, Peer, RpcError};
@@ -155,12 +156,12 @@ const CLOSED: &str = "MCP-Server hat die Verbindung geschlossen";
 /// unbemerkt auseinanderlaufen (z. B. bei einer künftigen Umformulierung).
 const TIMEOUT_MARKER: &str = "MCP-Timeout";
 
-struct Session {
-    /// Leitung zum Server. Ihr Lese-Thread liest stdout statt eines direkten
-    /// `read_line`: nur so lässt sich das Warten überhaupt begrenzen —
-    /// `ChildStdout` kennt portabel kein Lese-Timeout. Ohne das blockierte ein
-    /// hängender Server unbegrenzt, und zwar unter dem Session-Mutex: alle
-    /// anderen MCP-Aufrufe standen mit still.
+struct Inner {
+    /// Line to the server. A thread of its own reads stdout instead of a direct
+    /// `read_line`: only that makes waiting limitable at all — `ChildStdout`
+    /// has no portable read timeout. No lock is held while waiting: requests
+    /// from several threads are in flight at once, the reader matches the
+    /// replies by `id`.
     peer: Peer,
     child: Child,
 }
@@ -172,7 +173,7 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 /// then kill. `Child::drop` neither waits nor kills, so without this every
 /// server that ignores EOF on stdin would be orphaned, also when the handshake
 /// fails after the spawn.
-impl Drop for Session {
+impl Drop for Inner {
     fn drop(&mut self) {
         self.peer.close();
         let deadline = std::time::Instant::now() + SHUTDOWN_GRACE;
@@ -186,12 +187,6 @@ impl Drop for Session {
     }
 }
 
-struct Inner {
-    /// Der Mutex hält jeden Aufruf vom Senden bis zur Antwort: es ist immer
-    /// genau ein Request im Flug (parallele Requests wären Issue #11).
-    session: Mutex<Session>,
-}
-
 impl Inner {
     /// Übernimmt einen gestarteten Server-Prozess: stdin wird zur Leitung,
     /// stdout liest ein eigener Thread. Server-Requests und Notifications
@@ -201,15 +196,12 @@ impl Inner {
         let stdout = child.stdout.take().ok_or("kein stdout")?;
         let peer = Peer::new(stdin);
         jsonrpc::spawn_reader(BufReader::new(stdout), &peer, None);
-        Ok(Inner {
-            session: Mutex::new(Session { peer, child }),
-        })
+        Ok(Inner { peer, child })
     }
 
     /// Server notifications do not extend the request deadline.
     fn rpc(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
-        let sess = self.session.lock().unwrap();
-        let peer = &sess.peer;
+        let peer = &self.peer;
         peer.request_with_timeout_handler(method, params, Some(timeout), |id| {
             // The server might already be gone. Never cancel initialization.
             if method != "initialize" {
@@ -220,15 +212,25 @@ impl Inner {
             }
         })
         .map_err(|e| match e {
-            RpcError::Closed => CLOSED.to_string(),
-            RpcError::Timeout => {
-                format!(
-                    "{TIMEOUT_MARKER} nach {}s bei '{method}'",
-                    timeout.as_secs()
-                )
-            }
+            RpcError::Closed => self.with_invalid_lines(CLOSED.to_string()),
+            RpcError::Timeout => self.with_invalid_lines(format!(
+                "{TIMEOUT_MARKER} nach {}s bei '{method}'",
+                timeout.as_secs()
+            )),
             RpcError::Remote(err) => err.to_string(),
         })
+    }
+
+    /// Appends what the reader skipped to an error about a silent server: a
+    /// server that prints a banner or broken JSON on stdout otherwise looks
+    /// like one that just does not answer.
+    fn with_invalid_lines(&self, msg: String) -> String {
+        match self.peer.invalid_lines() {
+            Some((count, first)) => format!(
+                "{msg} (the server wrote {count} stdout line(s) that are not JSON-RPC, first: {first:?})"
+            ),
+            None => msg,
+        }
     }
 
     /// Follow opaque cursors in server order. All pages share the original
@@ -264,8 +266,7 @@ impl Inner {
 
     /// Eine JSON-RPC-Notification (ohne Antwort).
     fn notify(&self, method: &str, params: Value) -> Result<(), String> {
-        let sess = self.session.lock().unwrap();
-        sess.peer
+        self.peer
             .send(&jsonrpc::notification(method, params))
             .map_err(|e| e.to_string())
     }
@@ -1688,6 +1689,42 @@ mod tests {
             std::env::temp_dir().join(format!("agentkit_mcp_{name}_{}.jsonl", std::process::id()));
         std::fs::write(&pfad, "").unwrap();
         pfad
+    }
+
+    /// Two requests at once to one server: the server answers only after it has
+    /// read both, and in reverse order. Before the session lock was gone the
+    /// second request was never sent, so the first one timed out.
+    #[test]
+    #[cfg(unix)]
+    fn requests_to_one_server_run_in_parallel() {
+        let inner = Arc::new(fake_server(
+            r#"read -r a; read -r b
+printf '{"jsonrpc":"2.0","id":2,"result":{"n":2}}\n{"jsonrpc":"2.0","id":1,"result":{"n":1}}\n'; sleep 2"#,
+        ));
+        let call = |method: &'static str| {
+            let inner = inner.clone();
+            std::thread::spawn(move || inner.rpc(method, json!({}), Duration::from_secs(5)))
+        };
+        let first = call("a");
+        // The ids follow the order of sending; wait so that "a" is request 1.
+        std::thread::sleep(Duration::from_millis(200));
+        let second = call("b");
+        assert_eq!(first.join().unwrap().unwrap()["n"], 1);
+        assert_eq!(second.join().unwrap().unwrap()["n"], 2);
+    }
+
+    /// A server that prints non-JSON on stdout and never answers: the timeout
+    /// error says what was skipped, so the cause is not invisible.
+    #[test]
+    #[cfg(unix)]
+    fn timeout_error_names_skipped_stdout_lines() {
+        let inner = fake_server(r#"printf 'npm WARN banner\n'; sleep 2"#);
+        let err = inner
+            .rpc("tools/list", json!({}), Duration::from_millis(500))
+            .unwrap_err();
+        assert!(err.starts_with(TIMEOUT_MARKER), "{err}");
+        assert!(err.contains("1 stdout line(s)"), "{err}");
+        assert!(err.contains("npm WARN banner"), "{err}");
     }
 
     /// Charakterisierung des Drahtformats des Clients: die exakten Zeilen von
