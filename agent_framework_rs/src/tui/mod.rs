@@ -3583,6 +3583,43 @@ done"#;
     }
 
     #[test]
+    fn input_layout_wraps_by_terminal_columns() {
+        // Each CJK char is two columns wide: five fit into ten columns.
+        let text = "\u{4f60}".repeat(6);
+        let lay = buf(&text, 6).layout(10);
+        assert_eq!(lay.rows.len(), 2);
+        assert_eq!(lay.rows[0].chars().count(), 5);
+        assert_eq!(lay.rows[1].chars().count(), 1);
+        assert_eq!((lay.cursor_row, lay.cursor_col), (1, 2));
+        // A wide char that does not fit the rest of the row starts the next one.
+        let lay = buf("abcd\u{4f60}\u{4f60}", 4).layout(5);
+        assert_eq!(lay.rows, vec!["abcd", "\u{4f60}\u{4f60}"]);
+        assert_eq!((lay.cursor_row, lay.cursor_col), (1, 0));
+        // A char wider than the field still lands in a row (no endless loop).
+        let lay = buf("\u{4f60}", 1).layout(1);
+        assert_eq!(lay.rows, vec!["\u{4f60}".to_string(), String::new()]);
+        assert_eq!((lay.cursor_row, lay.cursor_col), (1, 0));
+    }
+
+    #[test]
+    fn transcript_follows_the_tail_past_65535_wrapped_rows() {
+        let mut app = app_bereit();
+        app.show_welcome = false;
+        // A `scroll as u16` cast wraps here and shows rows from the middle.
+        app.lines = (0..70_000)
+            .map(|i| Line::raw(format!("row-{i:05}")))
+            .collect();
+        let out = render_to_string(&mut app, 40, 12);
+        assert!(out.contains("row-69999"), "tail of the transcript missing");
+        assert!(!out.contains("row-04464"), "wrapped offset shows old rows");
+        // Scrolled up by a few rows: still the right window, not a wrapped one.
+        app.follow = false;
+        app.scroll_by(-3);
+        let out = render_to_string(&mut app, 40, 12);
+        assert!(out.contains("row-69996"));
+    }
+
+    #[test]
     fn highlight_json_pretty_breaks_and_indents() {
         let t = Theme::default();
         let v = serde_json::json!({"a": 1, "b": [true, null]});

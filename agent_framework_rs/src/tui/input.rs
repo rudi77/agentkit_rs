@@ -7,6 +7,7 @@
 use std::time::Duration;
 
 use ratatui::crossterm::event::{KeyCode, KeyEvent, KeyEventKind, KeyModifiers};
+use ratatui::text::Span;
 
 /// Obergrenze für einen Event-Schwung — deckelt den Speicher. Ein größeres Paste
 /// kommt dann als mehrere Schwünge an; [`PASTE_NACHLAUF`] zieht sie wieder zusammen.
@@ -333,26 +334,48 @@ impl InputBuffer {
         }
     }
 
-    /// Bricht den Text hart an `avail` Spalten um. Eine logische Zeile, die die
-    /// Breite exakt füllt, bekommt eine leere Folgezeile — dort muss der Cursor
-    /// stehen können (Index == Zeilenlänge), sonst zeigte er ins Nichts.
+    /// Hard-wraps the text at `avail` terminal columns (a wide CJK or emoji
+    /// character takes two). A logical line that fills the width exactly gets an
+    /// empty continuation row — the cursor must be able to stand there (index ==
+    /// line length), otherwise it would point at nothing. `cursor_col` counts
+    /// columns, not chars.
     pub fn layout(&self, avail: usize) -> InputLayout {
         let avail = avail.max(1);
         let mut rows: Vec<String> = Vec::new();
         let (mut cursor_row, mut cursor_col) = (0, 0);
         let mut start = 0;
         for line in self.chars.split(|&c| c == '\n') {
-            let len = line.len();
-            if (start..=start + len).contains(&self.cursor) {
-                let col = self.cursor - start;
-                cursor_row = rows.len() + col / avail;
-                cursor_col = col % avail;
+            let mut row = String::new();
+            let mut row_w = 0;
+            // Match the terminal renderer: accents and joined emoji belong to
+            // the same cell(s) as their base, even at the right margin.
+            let span = Span::raw(line.iter().collect::<String>());
+            let mut index = start;
+            for glyph in span.styled_graphemes(ratatui::style::Style::default()) {
+                let w = Span::raw(glyph.symbol).width();
+                if row_w > 0 && row_w + w > avail {
+                    rows.push(std::mem::take(&mut row));
+                    row_w = 0;
+                }
+                let next = index + glyph.symbol.chars().count();
+                if (index..next).contains(&self.cursor) {
+                    cursor_row = rows.len();
+                    cursor_col = row_w;
+                }
+                index = next;
+                row.push_str(glyph.symbol);
+                row_w += w;
+                if row_w >= avail {
+                    rows.push(std::mem::take(&mut row));
+                    row_w = 0;
+                }
             }
-            for r in 0..=len / avail {
-                let b = ((r + 1) * avail).min(len);
-                rows.push(line[r * avail..b].iter().collect());
+            if self.cursor == index {
+                cursor_row = rows.len();
+                cursor_col = row_w;
             }
-            start += len + 1;
+            rows.push(row);
+            start += line.len() + 1;
         }
         InputLayout {
             rows,
@@ -435,6 +458,23 @@ impl PromptHistory {
         } else {
             self.pos = None;
             Some(std::mem::take(&mut self.draft))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn layout_keeps_combining_marks_and_joined_emoji_on_their_base_row() {
+        let mut input = InputBuffer::default();
+        for glyph in ["e\u{301}", "👩\u{200d}💻"] {
+            input.set_text(&format!("{glyph}x"));
+            let layout = input.layout(Span::raw(glyph).width());
+            assert_eq!(layout.rows[0], glyph);
+            assert_eq!(layout.rows[1], "x");
+            assert_eq!(layout.cursor_row, layout.rows.len() - 1);
         }
     }
 }
