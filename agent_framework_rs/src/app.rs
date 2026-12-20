@@ -864,6 +864,7 @@ pub fn build_coding_agent(
         .max_steps(cfg.max_steps)
         .token_budget(crate::CODING_TOKEN_BUDGET)
         .verify_before_final(cfg.verify)
+        .connect_retry_budget(crate::config::connect_retry_budget())
         .run_handle(run);
     if let Some(s) = skills.clone() {
         builder = builder.skills(s);

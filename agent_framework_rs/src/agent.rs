@@ -314,6 +314,20 @@ fn wiederholbar(error: &str) -> bool {
     !matches!(code, Some(c) if (400..500).contains(&c) && c != 408 && c != 429)
 }
 
+/// Did the connection itself fail (no HTTP spoken)?
+///
+/// Reads the `"Netzwerkfehler"` prefix that `llm.rs::describe_transport` puts
+/// on every error without an HTTP status (connect, DNS, timeout) - the same
+/// string contract as [`wiederholbar`] and [`retry_after_ms`]. Foreign `Llm`
+/// implementations without that prefix keep the old behavior.
+fn is_connect_error(error: &str) -> bool {
+    error.starts_with("Netzwerkfehler")
+}
+
+/// Upper bound for a single pause after a connect error: the growing gap
+/// should bridge an outage, not oversleep its end by minutes.
+const CONNECT_PAUSE_MAX: Duration = Duration::from_secs(30);
+
 /// Kooperativer Stop-Knopf (Pendant zu Pythons `threading.Event`).
 pub type Cancel = Arc<AtomicBool>;
 
@@ -539,6 +553,11 @@ pub struct Agent {
     /// (exponentieller Backoff gegen Rate-Limits/transiente Netzfehler). Tests
     /// setzen 0, damit Fehlerpfade nicht künstlich langsam werden.
     pub retry_backoff_ms: u64,
+    /// How long a single model call keeps retrying while the connection itself
+    /// fails (no HTTP status, e.g. a VPN switch). `Duration::ZERO` (default) =
+    /// off: a connect failure is then retried like any other transient error,
+    /// three attempts in total. Needs `retry_backoff_ms > 0`, like every wait.
+    pub connect_retry_budget: Duration,
     /// Ask for verification after writes, up to three times per run.
     /// No reminder is sent on the final step. See [`MAX_VERIFY_NUDGES`].
     pub verify_before_final: bool,
@@ -1055,7 +1074,7 @@ impl Agent {
         let mut abrisse = 0u32;
         loop {
             let versuch = self
-                .stream_with_retry(messages, cancel)
+                .stream_with_retry(messages, cancel, on_event)
                 .map_err(|e| (e, None))
                 .and_then(|s| {
                     consume_stream(s, || stopped(cancel), on_event)
@@ -1242,25 +1261,40 @@ impl Agent {
         }
     }
 
-    /// Retry bei transienten Fehlern beim Aufbau des Streams — mit exponentiellem
-    /// Backoff (`retry_backoff_ms`, verdoppelt pro Versuch) gegen Rate-Limits (429)
-    /// und kurze Netz-Aussetzer. Nennt der Provider ein `Retry-After`, gewinnt
-    /// dieses (siehe [`retry_after_ms`]). Das Warten läuft in kleinen Schritten,
-    /// damit der Stop-Knopf auch währenddessen greift.
-    fn stream_with_retry(
+    /// Retry on transient errors while opening the stream - with exponential
+    /// backoff (`retry_backoff_ms`, doubled per attempt) against rate limits (429)
+    /// and short network blips. A provider `Retry-After` wins over it (see
+    /// [`retry_after_ms`]). Waiting happens in small steps so the stop button
+    /// works meanwhile.
+    ///
+    /// With [`Agent::connect_retry_budget`] set, a connect error (see
+    /// [`is_connect_error`]) does not count against the three attempts: it is
+    /// retried with a growing gap (at most [`CONNECT_PAUSE_MAX`]) until the total
+    /// time since the first such error is used up. Every pause reports a
+    /// `structured` event with `kind` [`CONNECT_RETRY`].
+    fn stream_with_retry<F: FnMut(AgentEvent)>(
         &self,
         messages: &[Value],
         cancel: Option<&Cancel>,
+        on_event: &mut F,
     ) -> Result<ChunkStream, String> {
         let tools = self.tools.schemas();
         let mut last = "stream fehlgeschlagen".to_string();
-        for attempt in 0..3u32 {
-            // `retry_backoff_ms == 0` heißt weiterhin "gar nicht warten" — darauf
-            // beruhen die Tests, und weder ein `Retry-After` noch die prozessweite
-            // Sperre dürfen das aushebeln.
+        // Attempts used up by a reply from the provider (or a foreign error);
+        // connect errors do not count here while the connect budget is on.
+        let mut attempt = 0u32;
+        let mut outage_since: Option<Instant> = None;
+        let mut connect_failures = 0u32;
+        while attempt < 3 {
+            // `retry_backoff_ms == 0` still means "do not wait at all" - the tests
+            // rely on it, and neither a `Retry-After` nor the process-wide lock
+            // may undo it.
             if self.retry_backoff_ms > 0 {
+                // A connect pause replaces the local backoff, but another agent
+                // may have received a Retry-After while we were asleep.
+                let after_connect = outage_since.filter(|_| is_connect_error(&last));
                 let mut warten = Duration::ZERO;
-                if attempt > 0 {
+                if attempt > 0 && after_connect.is_none() {
                     let backoff = self.retry_backoff_ms.saturating_mul(1u64 << (attempt - 1));
                     warten = match retry_after_ms(&last) {
                         // Ein Fenster jenseits der Obergrenze: weitere Versuche
@@ -1283,7 +1317,15 @@ impl Agent {
                 if let Some(rest) = rate_limit_remaining() {
                     warten = warten.max(rest);
                 }
+                if let Some(since) = after_connect {
+                    warten = warten.min(self.connect_retry_budget.saturating_sub(since.elapsed()));
+                }
                 if !warten.is_zero() && !warte_abbrechbar(warten, cancel) {
+                    return Err(last);
+                }
+                // The last pause can use up the entire budget. Starting a new
+                // connection here would add another full transport timeout.
+                if after_connect.is_some_and(|since| since.elapsed() >= self.connect_retry_budget) {
                     return Err(last);
                 }
             }
@@ -1301,6 +1343,40 @@ impl Agent {
                         }
                     }
                     last = e;
+                    if !self.connect_retry_budget.is_zero()
+                        && self.retry_backoff_ms > 0
+                        && is_connect_error(&last)
+                    {
+                        let since = *outage_since.get_or_insert_with(Instant::now);
+                        connect_failures += 1;
+                        let remaining = self.connect_retry_budget.saturating_sub(since.elapsed());
+                        if remaining.is_zero() {
+                            return Err(last);
+                        }
+                        let growing = self
+                            .retry_backoff_ms
+                            .saturating_mul(1u64 << (connect_failures - 1).min(10));
+                        let pause = Duration::from_millis(growing)
+                            .min(CONNECT_PAUSE_MAX)
+                            .min(remaining);
+                        on_event(AgentEvent::structured(
+                            CONNECT_RETRY,
+                            json!({
+                                "failures": connect_failures,
+                                "wait_ms": pause.as_millis() as u64,
+                                "elapsed_ms": since.elapsed().as_millis() as u64,
+                                "budget_ms": self.connect_retry_budget.as_millis() as u64,
+                                "error": last,
+                            }),
+                            -1,
+                            "",
+                        ));
+                        if !warte_abbrechbar(pause, cancel) {
+                            return Err(last);
+                        }
+                        continue;
+                    }
+                    attempt += 1;
                 }
             }
         }
@@ -1671,6 +1747,7 @@ pub struct AgentBuilder {
     token_budget: usize,
     parallel_tools: bool,
     retry_backoff_ms: u64,
+    connect_retry_budget: Duration,
     verify_before_final: bool,
     plan: Option<Plan>,
     long_term: Option<LongTermMemory>,
@@ -1692,6 +1769,7 @@ impl AgentBuilder {
             token_budget: 8000,
             parallel_tools: true,
             retry_backoff_ms: 500,
+            connect_retry_budget: Duration::ZERO,
             verify_before_final: false,
             plan: None,
             long_term: None,
@@ -1730,6 +1808,13 @@ impl AgentBuilder {
     /// Basis-Wartezeit (ms) zwischen Stream-Retries (0 = kein Backoff, z. B. in Tests).
     pub fn retry_backoff_ms(mut self, ms: u64) -> Self {
         self.retry_backoff_ms = ms;
+        self
+    }
+    /// Total time one model call may keep retrying a failing connection
+    /// (see [`Agent::connect_retry_budget`]). Provider replies keep their own,
+    /// shorter retry; `Duration::ZERO` (default) keeps today's behavior.
+    pub fn connect_retry_budget(mut self, budget: Duration) -> Self {
+        self.connect_retry_budget = budget;
         self
     }
     /// Prompt for verification after writes. Disabled by default.
@@ -1820,6 +1905,7 @@ impl AgentBuilder {
             token_budget: self.token_budget,
             parallel_tools: self.parallel_tools,
             retry_backoff_ms: self.retry_backoff_ms,
+            connect_retry_budget: self.connect_retry_budget,
             verify_before_final: self.verify_before_final,
             #[cfg(feature = "ctxman")]
             context: self.context,

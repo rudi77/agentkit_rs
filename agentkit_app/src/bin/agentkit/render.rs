@@ -251,6 +251,16 @@ impl Renderer {
             emit_event_json(ev);
             return;
         }
+        if let EventData::Structured { kind, payload } = &ev.data {
+            if kind == agentkit::CONNECT_RETRY {
+                // Also in quiet mode: a run that stays silent for minutes looks
+                // hung. Always stderr, so stdout stays clean.
+                if let Some(line) = agentkit::connect_retry_line(payload) {
+                    eprintln!("[WAIT] {line}");
+                }
+                return;
+            }
+        }
         if self.quiet {
             if let EventData::Error { error, .. } = &ev.data {
                 // Die Herkunft der expliziten Denktiefe auch ohne Ablaufspur melden.
