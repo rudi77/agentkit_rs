@@ -601,7 +601,10 @@ mod tests {
     fn token_override_applies_to_stream_and_completion() {
         let mut llm = AnthropicLlm::new("k", "m");
         assert_eq!(llm.body(&[], None, true)["max_tokens"], MAX_TOKENS_STREAM);
-        assert_eq!(llm.body(&[], None, false)["max_tokens"], MAX_TOKENS_COMPLETE);
+        assert_eq!(
+            llm.body(&[], None, false)["max_tokens"],
+            MAX_TOKENS_COMPLETE
+        );
         assert!(llm.cache_identity().is_none());
 
         llm.max_tokens = Some(512);
