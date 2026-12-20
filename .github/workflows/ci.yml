@@ -196,6 +196,13 @@ jobs:
       - name: Rust-Toolchain
         uses: dtolnay/rust-toolchain@stable
 
+      - name: Logwatch offline tests
+        shell: pwsh
+        working-directory: agent_framework_rs/examples/logwatch
+        run: |
+          ./tests/Test-LogWatch.ps1
+          ./tests/Test-Comparison.ps1
+
       - name: Build (Release-Kombination)
         shell: bash
         run: cargo build --manifest-path agentkit_app/Cargo.toml --locked --bin agentkit --features "tui pdf ctxman tiktoken graph work viz"
