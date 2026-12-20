@@ -342,7 +342,9 @@ fn run_job(args: &Args, pal: Pal, task: &str, env: &JobEnv) -> JobResult {
                 cache_key = Some(key);
             }
         }
-        // Resume: gespeicherten Verlauf laden (auch je JSON-Retry — derselbe Stand).
+        // Resume: load the saved history. Every JSON retry loads it again; the
+        // file still holds the original state then, because an attempt that
+        // is going to be retried does not save (see `will_retry` below).
         if let Some(path) = args.session.as_deref() {
             load_session(&mut agent, path);
         }
@@ -378,6 +380,14 @@ fn run_job(args: &Args, pal: Pal, task: &str, env: &JobEnv) -> JobResult {
             Some(f) => format!("{task}\n\n{f}"),
             None => task.to_string(),
         };
+        // drive() normally saves ctxman after each run. A retry would then
+        // resume the rejected turn even though the session JSON is unchanged.
+        #[cfg(feature = "ctxman")]
+        let save_snapshot = agent
+            .context
+            .as_mut()
+            .filter(|_| attempt < attempts)
+            .map(agentkit::ManagedContext::defer_snapshot);
         let (agent, final_, hard_error, usage) = run_task(
             agent,
             &prompt,
@@ -398,53 +408,50 @@ fn run_job(args: &Args, pal: Pal, task: &str, env: &JobEnv) -> JobResult {
                 pal.reset
             );
         }
-        // Verlauf sichern, BEVOR der Exit-Code fällt — auch ein Fehl-Lauf ist Verlauf.
-        if let Some(path) = args.session.as_deref() {
-            save_session(&agent, path);
+        let timed_out = TIMED_OUT.load(Ordering::SeqCst);
+        // Hard errors (model unreachable) / sentinels -> direct exit code.
+        let outcome = classify_outcome(&final_, hard_error);
+        // A stage that answers in a structured format is a filter in a
+        // pipeline: valid JSON (matching the schema) ends the job, anything
+        // else is retried, this time with the reason.
+        let validated = (structured && !timed_out && outcome.is_none())
+            .then(|| validate_structured(schema, &final_));
+        // Save the history BEFORE the exit code falls: a failed run is history
+        // too. Not when this attempt is retried: the retry starts from the
+        // original session state and must not see this attempt's history.
+        let will_retry = attempt < attempts && matches!(validated, Some(Err(_)));
+        if !will_retry {
+            #[cfg(feature = "ctxman")]
+            if let Some(save) = save_snapshot {
+                if let Err(e) = save() {
+                    eprintln!("[WARN] Could not save the context snapshot: {e}");
+                }
+            }
+            if let Some(path) = args.session.as_deref() {
+                save_session(&agent, path);
+            }
         }
-        // Eine Stufe, die strukturiert antwortet, ist ein Filter in einer
-        // Pipeline und kann denselben Auftrag mehrfach stellen — dort wird
-        // nicht konsolidiert.
+        // A stage that answers in a structured format may be asked the same
+        // task several times: no consolidation there.
         if !structured {
             graph_session_end(args, pal, &agent);
         }
-        if TIMED_OUT.load(Ordering::SeqCst) {
+        if timed_out {
             return JobResult::failed(ExitCode::Timeout, total);
         }
-        // Harte Fehler (Modell unerreichbar) / Sentinels -> direkter Exit-Code.
-        if let Some(code) = classify_outcome(&final_, hard_error) {
+        if let Some(code) = outcome {
             eprintln!("{}", fehlschlag_meldung(&final_, hard_error, args.check));
             return JobResult::failed(code, total);
         }
 
-        let output = if structured {
-            // Gültiges JSON (und passend zum Schema) -> fertig; sonst nächster
-            // Versuch, diesmal mit dem Grund.
-            let Some(clean) = extract_json(&final_) else {
-                feedback = Some(
-                    "Deine letzte Antwort war kein gültiges JSON. Antworte NUR mit dem JSON."
-                        .to_string(),
-                );
+        let output = match validated {
+            Some(Ok(clean)) => clean,
+            Some(Err(rueckmeldung)) => {
+                feedback = Some(rueckmeldung);
                 last_final = final_;
                 continue;
-            };
-            if let Some(s) = schema {
-                let value: serde_json::Value =
-                    serde_json::from_str(&clean).unwrap_or(serde_json::Value::Null);
-                if let Err(fehler) = agentkit::schema::validate(s, &value) {
-                    eprintln!("[INFO] Antwort verletzt das Schema: {}", fehler.join("; "));
-                    feedback = Some(format!(
-                        "Deine letzte Antwort verletzte das JSON-Schema:\n- {}\n\
-                         Antworte erneut, diesmal passend zum Schema.",
-                        fehler.join("\n- ")
-                    ));
-                    last_final = final_;
-                    continue;
-                }
             }
-            clean
-        } else {
-            final_.trim_end().to_string()
+            None => final_.trim_end().to_string(),
         };
 
         if let (Some(dir), Some(key)) = (args.cache.as_deref(), cache_key.as_deref()) {
@@ -463,6 +470,29 @@ fn run_job(args: &Args, pal: Pal, task: &str, env: &JobEnv) -> JobResult {
         last_final.chars().take(200).collect::<String>()
     );
     JobResult::failed(ExitCode::FormatError, total)
+}
+
+/// Checks a structured answer: valid JSON that matches the schema (if any).
+/// `Ok` carries the cleaned JSON, `Err` the feedback for the next attempt.
+fn validate_structured(schema: Option<&serde_json::Value>, final_: &str) -> Result<String, String> {
+    let Some(clean) = extract_json(final_) else {
+        return Err(
+            "Deine letzte Antwort war kein gültiges JSON. Antworte NUR mit dem JSON.".to_string(),
+        );
+    };
+    if let Some(s) = schema {
+        let value: serde_json::Value =
+            serde_json::from_str(&clean).unwrap_or(serde_json::Value::Null);
+        if let Err(fehler) = agentkit::schema::validate(s, &value) {
+            eprintln!("[INFO] Antwort verletzt das Schema: {}", fehler.join("; "));
+            return Err(format!(
+                "Deine letzte Antwort verletzte das JSON-Schema:\n- {}\n\
+                 Antworte erneut, diesmal passend zum Schema.",
+                fehler.join("\n- ")
+            ));
+        }
+    }
+    Ok(clean)
 }
 
 /// Die stderr-Zeile zu einem Lauf, der OHNE Ergebnis endete.

@@ -924,6 +924,16 @@ impl ManagedContext {
         );
     }
 
+    /// Disable automatic snapshot writes on this handle. Call the returned
+    /// function once to persist the shared session, or drop it to leave the
+    /// previous snapshot untouched. Other handles keep their own save paths.
+    /// This lets a one-shot caller validate a result before committing a turn.
+    pub fn defer_snapshot(&mut self) -> impl FnOnce() -> Result<(), String> + 'static {
+        let writer = self.clone();
+        self.snapshot_path.clear();
+        move || writer.save()
+    }
+
     /// Persistiert den kompletten Kontext als Snapshot (Resume beim nächsten Start).
     ///
     /// No-op für einen [`ephemeral`](Self::ephemeral)-Kontext: der hat kein

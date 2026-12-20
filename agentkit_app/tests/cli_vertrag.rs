@@ -163,3 +163,87 @@ fn repl_announces_dry_run_on_stderr() {
     assert!(!stdout(&o).contains("[INFO] Dry-run active"));
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// JSON retry with `--session`: every attempt starts from the original session
+/// state. The demo model never answers in JSON, so both attempts fail and the
+/// file ends up with the original history plus the LAST attempt only.
+#[test]
+fn json_retry_with_session_starts_from_original_state() {
+    let dir = tmp("json_retry_session");
+    let session = dir.join("session.json");
+    let session = session.to_str().unwrap();
+
+    let o = agentkit(&dir, &["--demo", "-p", "first", "--session", session]);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let user_messages = |path: &str| -> Vec<String> {
+        let text = std::fs::read_to_string(path).expect("session file");
+        let doc: serde_json::Value = serde_json::from_str(&text).expect("session json");
+        let list = doc.get("messages").unwrap_or(&doc);
+        list.as_array()
+            .expect("message list")
+            .iter()
+            .filter(|m| m["role"] == "user")
+            .map(|m| m["content"].as_str().unwrap_or_default().to_string())
+            .collect()
+    };
+    assert_eq!(user_messages(session).len(), 1);
+
+    let o = agentkit(
+        &dir,
+        &[
+            "--demo",
+            "--format",
+            "json",
+            "--json-retries",
+            "2",
+            "--session",
+            session,
+            "-p",
+            "second",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(4), "{}", stderr(&o));
+    let users = user_messages(session);
+    assert_eq!(users.len(), 2, "original + last attempt only: {users:?}");
+    assert!(users[0].contains("first"), "{users:?}");
+    assert!(
+        users[1].contains("second") && users[1].contains("kein gültiges JSON"),
+        "the last attempt carries the retry feedback: {users:?}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[cfg(feature = "ctxman")]
+#[test]
+fn json_retry_keeps_rejected_turns_out_of_the_context_snapshot() {
+    let dir = tmp("json_retry_ctx");
+    let o = agentkit(
+        &dir,
+        &[
+            "--demo",
+            "--ctx",
+            "context",
+            "--session",
+            "session.json",
+            "--format",
+            "json",
+            "--json-retries",
+            "2",
+            "-p",
+            "snapshot retry marker",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(4), "{}", stderr(&o));
+    let bytes = std::fs::read(dir.join("context/snapshot.json")).unwrap();
+    let snapshot: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let users: Vec<_> = snapshot["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["kind"] == "user_msg")
+        .map(|s| s["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(users.len(), 1, "{users:?}");
+    assert!(users[0].contains("kein gültiges JSON"), "{users:?}");
+    std::fs::remove_dir_all(&dir).ok();
+}
