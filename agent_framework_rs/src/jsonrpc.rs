@@ -396,9 +396,10 @@ mod tests {
     fn timeout_handler_gets_the_id_on_the_wire() {
         let (peer, _input, output) = leitung();
         let mut cancelled = None;
-        let result = peer.request_with_timeout_handler("a", json!({}), Some(Duration::ZERO), |id| {
-            cancelled = Some(id);
-        });
+        let result =
+            peer.request_with_timeout_handler("a", json!({}), Some(Duration::ZERO), |id| {
+                cancelled = Some(id);
+            });
         assert_eq!(result, Err(RpcError::Timeout));
         let sent = output.recv_timeout(Duration::from_secs(10)).unwrap();
         assert_eq!(cancelled, sent["id"].as_u64());
