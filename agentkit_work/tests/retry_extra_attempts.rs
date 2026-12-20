@@ -344,3 +344,73 @@ fn retry_rejects_zero_and_invalid_extra_attempts() {
 
     std::fs::remove_dir_all(&ws).ok();
 }
+
+#[test]
+fn attempt_limit_must_increase_by_the_full_requested_amount() {
+    let mut state = state_with_failed_item(1, 1);
+    for extra_attempts in [0, u32::MAX] {
+        let result = state.apply(&WorkEvent::WorkItemAttemptsExtended {
+            item: "W-1".into(),
+            extra_attempts,
+            at_ms: 5,
+        });
+        assert!(matches!(result, Err(WorkError::Invalid(_))));
+        assert_eq!(state.items["W-1"].max_attempts, 1);
+    }
+}
+
+#[test]
+fn retry_cannot_turn_a_failed_runtime_merge_into_agent_work() {
+    let ws = tmp_dir("merge_conflict");
+    let ws_str = ws.to_string_lossy().to_string();
+    let (code, out, err) = run_cli(&args(&[
+        "create",
+        "--title",
+        "Integration",
+        "--objective",
+        "goal",
+        "-w",
+        &ws_str,
+    ]));
+    assert_eq!(code, ExitCode::Success, "{err}");
+    let project_id = out.trim();
+    let dir = ws.join(".agentkit").join("work").join(project_id);
+    let store = WorkStore::open(&dir).unwrap();
+    let mut merge = item("W-1", 1, &[], 1);
+    merge.kind = WorkItemKind::Integration;
+    store
+        .submit(WorkEvent::WorkItemCreated { item: merge })
+        .unwrap();
+    store
+        .submit(WorkEvent::WorkItemClaimed {
+            item: "W-1".into(),
+            agent: "runtime".into(),
+            attempt: "A-1".into(),
+            lease_expires_ms: 999_999_999,
+            at_ms: 0,
+        })
+        .unwrap();
+    store
+        .submit(WorkEvent::WorkItemFailed {
+            item: "W-1".into(),
+            attempt: "A-1".into(),
+            at_ms: 1,
+        })
+        .unwrap();
+    let before = store.snapshot();
+    drop(store);
+    let (code, _, err) = run_cli(&args(&[
+        "retry",
+        "W-1",
+        "-p",
+        project_id,
+        "-w",
+        &ws_str,
+        "--extra-attempts",
+        "1",
+    ]));
+    assert_eq!(code, ExitCode::GeneralError);
+    assert!(err.contains("Git integration"), "{err}");
+    assert_eq!(WorkStore::open(&dir).unwrap().snapshot(), before);
+    std::fs::remove_dir_all(&ws).ok();
+}

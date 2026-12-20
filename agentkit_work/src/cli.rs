@@ -288,7 +288,9 @@ Unterkommandos:
       'WorkItemAttemptsExtended'). That is the way out of a run that ended
       'blocked' because of such an item: retry it with --extra-attempts, then
       call 'agentkit work run <projekt-id>' again. The project budget
-      (--max-attempts) only applies to items created later.
+      (--max-attempts) only applies to items created later. Once Git
+      integration has started, retries are refused: resolve conflicts
+      manually instead.
 
   budget <projekt-id> [-w DIR] [--dir DIR] [--max-wall-time SEKUNDEN]
          [--max-items N] [--max-attempts N] [--max-steps N]
@@ -715,16 +717,8 @@ fn git_item_display(
 /// correction, in `cmd_run` for exactly this case) — `status` should not
 /// flash up on every manual checkout.
 ///
-/// Deliberately NOT `WorkRun::status != Running` as the criterion (finding of
-/// the code review): `RunStatus` changes only through `RunPaused`/
-/// `RunCompleted` (and `RunCanceled`, which has no producer yet), which
-/// `runner::finish_run` journals — on EXACTLY the path a SIGKILL never
-/// reaches. A crashed run therefore stays `Running` forever, even when no
-/// process lives any more — that criterion would have suppressed the hint in
-/// exactly the crash case it is meant for. The lease of `running_item_info`
-/// (`RunningItemInfo::lease_remaining_secs`, negative means expired — see its
-/// docs) is the criterion this runtime itself uses to tell "still really
-/// running" from "dead process" (`recovery::recover_all`).
+/// A SIGKILL bypasses `runner::finish_run`, so a crashed run can remain
+/// `Running` indefinitely. Check the lease instead of the run status.
 fn git_stray_item_branch_note(
     project: &WorkProject,
     running: Option<&RunningItemInfo>,
@@ -3097,6 +3091,19 @@ fn cmd_retry(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitC
         );
         return ExitCode::GeneralError;
     }
+    // Integration is a one-shot runtime merge. Releasing it would schedule
+    // an ordinary agent, and retrying an earlier item would skip its merge.
+    if snapshot
+        .items
+        .values()
+        .any(|it| it.run_id == item.run_id && it.kind == WorkItemKind::Integration)
+    {
+        let _ = writeln!(
+            err,
+            "[ERROR] Git integration has already started. Resolve merge conflicts manually."
+        );
+        return ExitCode::GeneralError;
+    }
     if item.attempt_count >= item.max_attempts && extra_attempts.is_none() {
         let _ = writeln!(
             err,
@@ -3122,7 +3129,7 @@ fn cmd_retry(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitC
         let _ = writeln!(
             out,
             "Work Item '{item_id}': attempt limit raised by {extra_attempts} to {}.",
-            item.max_attempts.saturating_add(extra_attempts)
+            store.snapshot().items[&item_id].max_attempts
         );
     }
 

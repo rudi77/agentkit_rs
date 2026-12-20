@@ -273,7 +273,13 @@ pub fn run_to_completion(
     // einen Lauf, der immer wieder kurz angehalten und fortgesetzt wird.
     let started_at_ms = run.started_at_ms;
 
-    if run.status == RunStatus::Paused {
+    // A retry can make a previously blocked run runnable again. Publish
+    // the transition before assigning work so watch sees a live run.
+    if run.status == RunStatus::Paused
+        || (run.status == RunStatus::Completed
+            && run.completion_reason == Some(CompletionReason::Blocked)
+            && !snapshot.ready_items(run_id).is_empty())
+    {
         store.submit(WorkEvent::RunResumed {
             run: run_id.to_string(),
             at_ms: now_ms(),
