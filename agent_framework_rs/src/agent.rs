@@ -1599,7 +1599,7 @@ struct Laufstand {
     kann_delegieren: bool,
     dateien_gelesen: usize,
     delegate_nudged: bool,
-    /// (Tool, Argumente) -> (Hash des letzten Ergebnisses, wie oft in Folge gleich).
+    /// Each (tool, arguments) pair tracks its last result hash and repeat count.
     wiederholungen: HashMap<(String, String), (u64, usize)>,
     wiederholung_nudged: bool,
 }
@@ -1621,8 +1621,9 @@ impl Laufstand {
         }
     }
 
-    /// Zählt, wie oft `name(args)` in Folge dasselbe `result` lieferte; `true`
-    /// ab [`WIEDERHOLUNG_SCHWELLE`].
+    /// Returns `true` once the same call has produced the same result
+    /// [`WIEDERHOLUNG_SCHWELLE`] times. Other calls leave this count alone.
+    /// A different result for this call starts a new count at one.
     fn wiederholung_zaehlen(&mut self, name: &str, args: &Value, result: &str) -> bool {
         let hash = inhalt_hash(result);
         let zaehler = self

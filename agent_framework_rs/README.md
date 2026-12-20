@@ -622,9 +622,10 @@ sonst:
      still übersprungen zu werden. Ein leerer `data:`-Payload gilt als Keep-Alive. Ein
      Lesefehler beendet jetzt auch im Chat-Pfad den Stream (vorher las der
      Chat-Pfad danach weiter).
-  5. *Wiederholungs-Einwurf* (`WIEDERHOLUNG_NUDGE`): liefert derselbe Tool-Aufruf
-     (gleicher Name, gleiche Argumente) dreimal in Folge dasselbe Ergebnis, kommt
-     einmal je Lauf ein Einwurf. Ein geändertes Ergebnis setzt die Zählung zurück.
+  5. *Repetition reminder* (`WIEDERHOLUNG_NUDGE`). The agent tracks each tool name
+     and argument combination separately. Three identical results for the same call
+     trigger a reminder at most once per run, even if other calls occur in between.
+     A changed result starts a new count for that call at one.
 - **Session-Persistenz (`--session FILE`).** Der Verlauf wird nach jedem Auftrag als JSON
   gespeichert und beim Start geladen — Resume über Prozessgrenzen für One-shot-Ketten,
   REPL und TUI (`ShortTermMemory::save`/`load`). Geschrieben wird atomar (Temp-Datei +
