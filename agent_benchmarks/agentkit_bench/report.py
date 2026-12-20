@@ -41,7 +41,9 @@ def swebench_rows() -> list[dict]:
         rows.append({
             "benchmark": "SWE-bench Lite",
             "run_id": run.name,
-            "model": meta.get("openai_model") or meta.get("model_name", "?"),
+            "model": (
+                meta.get("anthropic_model") or meta.get("openai_model") or meta.get("model_name", "?")
+            ),
             "n": n,
             "score": f"resolved: {resolved}" if resolved else f"Patches: {n_patch}/{n}",
         })

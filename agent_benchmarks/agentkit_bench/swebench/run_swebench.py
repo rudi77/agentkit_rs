@@ -15,6 +15,7 @@ from __future__ import annotations
 import argparse
 import datetime
 import json
+import os
 import platform
 import re
 import shlex
@@ -291,7 +292,7 @@ def run_instance_docker(inst: dict, args: argparse.Namespace) -> tuple[dict, dic
     iid = inst["instance_id"]
     image = image_for(iid)
     plat = "linux/amd64" if platform.machine() not in ("x86_64", "AMD64") else None
-    env = agentkit_container_env() | {"SWE_TASK": render_task(inst)}
+    env = agentkit_container_env(args.provider) | {"SWE_TASK": render_task(inst)}
     mounts = []
     if bench_trace_enabled() or bench_graph_enabled():
         mounts.append((results_dir("swebench", args.run_id) / iid, OUT_MOUNT))
@@ -363,7 +364,7 @@ def run_instance_local(inst: dict, args: argparse.Namespace) -> tuple[dict, dict
         ):
             subprocess.run(cmd, check=True, capture_output=True, text=True, timeout=600)
         env = {
-            **agentkit_container_env(),
+            **agentkit_container_env(args.provider),
             "SWE_TASK": render_task(inst),
             "HOME": str(Path.home()),
             "PATH": "/usr/local/bin:/usr/bin:/bin",
@@ -440,14 +441,19 @@ def main() -> int:
     ap.add_argument("--gold", action="store_true",
                     help="Gold-Patches statt Agent — Sanity-Check der Eval-Pipeline")
     ap.add_argument("--provider", default=agentkit_provider(),
-                    help="auto|azure|openai|demo (demo = offline Plumbing-Test)")
+                    help="auto|azure|openai|anthropic|demo (demo = offline plumbing test)")
     ap.add_argument("--run-id",
                     default=datetime.datetime.now().strftime("%Y%m%d-%H%M%S"))
     ap.add_argument("--task-timeout", type=int, default=1800, help="Sekunden pro Instanz")
     ap.add_argument("--cleanup-images", action="store_true",
                     help="Per-Instance-Image nach dem Lauf löschen (spart Disk)")
-    ap.add_argument("--model-name", default=bench_model_name())
+    ap.add_argument("--model-name")
     args = ap.parse_args()
+    if args.model_name is None:
+        args.model_name = bench_model_name(args.provider)
+    native = args.provider == "anthropic"
+    if native and not args.gold and not os.environ.get("ANTHROPIC_API_KEY", "").strip():
+        ap.error("The native Anthropic arm requires ANTHROPIC_API_KEY")
 
     out = results_dir("swebench", args.run_id)
     preds_path = out / "preds.jsonl"
@@ -470,8 +476,9 @@ def main() -> int:
         "mode": args.mode,
         "provider": args.provider,
         "model_name": args.model_name,
-        "openai_model": __import__("os").environ.get("OPENAI_MODEL", ""),
-        "base_url_set": bool(__import__("os").environ.get("OPENAI_BASE_URL")),
+        "openai_model": "" if native else os.environ.get("OPENAI_MODEL", ""),
+        "anthropic_model": os.environ.get("ANTHROPIC_MODEL", "") if native else "",
+        "base_url_set": bool(os.environ.get("ANTHROPIC_BASE_URL" if native else "OPENAI_BASE_URL")),
         "max_steps": args.max_steps,
         "gold": args.gold,
         "started_at": datetime.datetime.now().isoformat(),

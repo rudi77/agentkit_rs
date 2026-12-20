@@ -1,18 +1,13 @@
-"""Zentrale Konfiguration des Benchmark-Harness.
+"""Benchmark configuration from the environment and agent_benchmarks/.env.
 
-Alles läuft über Env-Vars (geladen aus agent_benchmarks/.env, siehe
-.env.example). Der Env-Contract entspricht exakt dem, was agentkit selbst
-liest (agent_framework_rs/src/llm.rs::openai_from_env / azure_from_env):
+The task agent uses the same variables as the native Rust providers:
 
   OPENAI_API_KEY, OPENAI_MODEL, OPENAI_BASE_URL   -> --provider openai
   AZURE_OPENAI_ENDPOINT/-API_KEY/-DEPLOYMENT/...  -> --provider azure
+  ANTHROPIC_API_KEY, ANTHROPIC_MODEL, ...         -> --provider anthropic
 
-Besonderheit Container-Netzwerk: Läuft ein LiteLLM-Proxy auf dem Host
-(OPENAI_BASE_URL=http://localhost:4000/v1), ist "localhost" aus einem
-Task-Container heraus der Container selbst. container_base_url() schreibt
-die URL deshalb auf eine container-sichtbare Adresse um
-(host.docker.internal auf Docker Desktop, sonst die Docker-Bridge-Gateway-IP).
-Override: BENCH_CONTAINER_BASE_URL.
+container_base_url() rewrites a host-local OpenAI proxy URL for Docker.
+Set BENCH_CONTAINER_BASE_URL to override the automatic gateway address.
 """
 
 from __future__ import annotations
@@ -37,7 +32,6 @@ PASSTHROUGH_KEYS = [
     "AZURE_OPENAI_API_KEY",
     "AZURE_OPENAI_DEPLOYMENT",
     "AZURE_OPENAI_API_VERSION",
-    "AGENTKIT_PROVIDER",
     "AGENTKIT_MAX_STEPS",
 ]
 
@@ -77,11 +71,31 @@ def container_base_url() -> str | None:
     return url.replace("localhost", host).replace("127.0.0.1", host)
 
 
-def agentkit_container_env() -> dict[str, str]:
-    """Env-Block für agentkit-Aufrufe *innerhalb* von Task-Containern."""
-    env = {k: v for k in PASSTHROUGH_KEYS if (v := os.environ.get(k))}
-    if url := container_base_url():
-        env["OPENAI_BASE_URL"] = url
+def agentkit_container_env(
+    provider: str | None = None, *, model_name: str | None = None
+) -> dict[str, str]:
+    """Use the effective CLI provider and any Harbor -m provider/model override."""
+    provider = provider or agentkit_provider()
+    model = model_name.split("/", 1)[-1] if model_name else None
+    if provider == "anthropic":
+        # The host may also have an upstream key for LiteLLM. Only an explicit
+        # native run needs that key in the task container.
+        keys = (
+            "ANTHROPIC_API_KEY", "ANTHROPIC_MODEL", "ANTHROPIC_BASE_URL",
+            "ANTHROPIC_EFFORT", "AGENTKIT_MAX_STEPS",
+        )
+        env = {k: v for k in keys if (v := os.environ.get(k))}
+        if model:
+            env["ANTHROPIC_MODEL"] = model
+    else:
+        env = {k: v for k in PASSTHROUGH_KEYS if (v := os.environ.get(k))}
+        if url := container_base_url():
+            env["OPENAI_BASE_URL"] = url
+        if model:
+            env["OPENAI_MODEL"] = model
+            if provider == "azure":
+                env["AZURE_OPENAI_DEPLOYMENT"] = model
+    env["AGENTKIT_PROVIDER"] = provider
     return env
 
 
@@ -336,11 +350,14 @@ def graph_addendum_path() -> Path:
     return ROOT / "prompts" / "graph_addendum.md"
 
 
-def bench_model_name() -> str:
-    """model_name_or_path in den SWE-bench-Predictions."""
+def bench_model_name(provider: str | None = None) -> str:
+    """SWE-bench prediction label, independent of other configured providers."""
     if name := os.environ.get("BENCH_MODEL_NAME"):
         return name
-    model = os.environ.get("OPENAI_MODEL", "unknown-model")
+    if (provider or agentkit_provider()) == "anthropic":
+        model = os.environ.get("ANTHROPIC_MODEL", "").strip() or "anthropic-default"
+    else:
+        model = os.environ.get("OPENAI_MODEL", "unknown-model")
     return f"agentkit-{model}"
 
 
