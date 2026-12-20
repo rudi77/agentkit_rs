@@ -13,9 +13,8 @@ funktioniert in jedem glibc/musl/alpine-Image ohne weitere Abhängigkeiten.
 Alternativ zieht er es von AGENTKIT_BINARY_URL (für Cloud-Executors ohne
 Host-Dateizugriff).
 
-Provider-Konfiguration kommt aus dem Host-Env (OPENAI_*/AZURE_*, siehe
-config.py); OPENAI_BASE_URL wird für die Container-Sicht umgeschrieben,
-damit ein lokaler LiteLLM-Proxy erreichbar bleibt.
+Provider settings come from the host environment (see config.py).
+Only the native Anthropic arm forwards ANTHROPIC_* to task containers.
 """
 
 from __future__ import annotations
@@ -240,15 +239,7 @@ class AgentkitAgent(BaseInstalledAgent):
         environment: BaseEnvironment,
         context: AgentContext,
     ) -> None:
-        env = agentkit_container_env()
-        # `harbor run -m provider/modell` überschreibt das Modell — beim
-        # Azure-Provider heißt das Deployment (Modellvergleiche ohne .env-Edit:
-        # `harbor run -m azure/<deployment> ...`).
-        if self.model_name:
-            model = self.model_name.split("/", 1)[-1]
-            env["OPENAI_MODEL"] = model
-            if agentkit_provider() == "azure":
-                env["AZURE_OPENAI_DEPLOYMENT"] = model
+        env = agentkit_container_env(model_name=self.model_name)
 
         # Tatsachen über DIESE Umgebung gehören in den AUFTRAG, nicht in den
         # System-Prompt (dort steht, wie der Agent arbeitet — für jeden Lauf

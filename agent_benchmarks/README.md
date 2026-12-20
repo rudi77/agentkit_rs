@@ -19,7 +19,7 @@ Aktuelle Ergebnisse: siehe [`BENCHMARK_REPORT.md`](BENCHMARK_REPORT.md).
 
 - Docker, Rust-Toolchain (`rustup`), [uv](https://docs.astral.sh/uv/), x86_64-Host
   (ARM geht per `--platform linux/amd64`-Emulation, nur langsamer)
-- API-Zugang: OpenAI, Azure OpenAI **oder** beliebige Modelle via LiteLLM-Proxy
+- API access through OpenAI, Azure OpenAI, native Anthropic or a LiteLLM proxy
 
 ## Schnellstart
 
@@ -54,12 +54,30 @@ agentkit liest exakt diese Env-Vars (`agent_framework_rs/src/llm.rs`):
 | LiteLLM-Proxy | `OPENAI_BASE_URL=http://localhost:4000/v1`, `OPENAI_API_KEY=$LITELLM_MASTER_KEY`, `OPENAI_MODEL=bench-model` |
 | direkt OpenAI | `OPENAI_API_KEY`, `OPENAI_MODEL` (Base-URL leer) |
 | Azure | `AZURE_OPENAI_ENDPOINT/-API_KEY/-DEPLOYMENT` + `AGENTKIT_PROVIDER=azure` |
+| Native Anthropic | `AGENTKIT_PROVIDER=anthropic`, `ANTHROPIC_API_KEY`, optionally `ANTHROPIC_MODEL`, `ANTHROPIC_EFFORT`, `ANTHROPIC_BASE_URL` |
 | offline | `AGENTKIT_PROVIDER=demo` (Plumbing-Tests, keine Kosten) |
 
 Läuft der Proxy auf dem Host, schreibt `config.py::container_base_url()` die
 URL automatisch auf eine container-sichtbare Adresse um (Docker Desktop:
 `host.docker.internal`, Linux: Bridge-Gateway). Bei Custom-Netzwerken
 `BENCH_CONTAINER_BASE_URL` auf die Host-LAN-IP setzen.
+
+### Native Anthropic comparison
+
+Supply the key through the host environment. Pin `ANTHROPIC_MODEL` and use a
+fresh run ID for each comparison so SWE-bench does not resume a different arm.
+The following example makes paid calls for **one** SWE-bench task. A single
+task checks the setup and cannot establish a strategy winner.
+
+```bash
+make AGENTKIT_PROVIDER=anthropic SWEBENCH_LIMIT=1 RUN_ID=anthropic-$(date +%s) swebench-smoke
+```
+
+The same provider setting works with `tb-hello`, `tb-smoke` and `polyglot-smoke`.
+Harbor's `-m anthropic/<model>` overrides the model within this arm. A custom
+`ANTHROPIC_BASE_URL` must be reachable from the task container. The native
+arm forwards the Anthropic key to the task agent, so use a dedicated key
+and run only trusted tasks. Other arms keep the Anthropic key on the host.
 
 ## SWE-bench-Auswertung
 
