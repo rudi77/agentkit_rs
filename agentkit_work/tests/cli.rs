@@ -3821,3 +3821,61 @@ fn add_items_without_the_items_flag_is_refused() {
 
     std::fs::remove_dir_all(&ws).ok();
 }
+
+#[test]
+fn pause_cannot_reopen_a_canceled_run() {
+    let ws = tmp_dir("cancel_then_pause");
+    let ws_str = ws.to_string_lossy().to_string();
+    let (project_id, dir) = create_project_with_two_items(&ws);
+    let (code, _, err) = run_cli(&args(&["cancel", &project_id, "-w", &ws_str]), deps_stub());
+    assert_eq!(code, ExitCode::Success, "{err}");
+    let (code, _, err) = run_cli(&args(&["pause", &project_id, "-w", &ws_str]), deps_stub());
+    assert_eq!(code, ExitCode::GeneralError, "{err}");
+    let state = agentkit_work::WorkStore::open(&dir).unwrap().snapshot();
+    assert_eq!(state.runs["R-1"].status, agentkit_work::RunStatus::Canceled);
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+#[test]
+fn cancel_interrupts_an_attempt_left_running_after_a_crash() {
+    let ws = tmp_dir("cancel_after_crash");
+    let ws_str = ws.to_string_lossy().to_string();
+    let (project_id, dir) = create_project_with_two_items(&ws);
+    let store = agentkit_work::WorkStore::open(&dir).unwrap();
+    store
+        .submit(agentkit_work::WorkEvent::WorkItemClaimed {
+            item: "W-1".into(),
+            agent: "worker-1".into(),
+            attempt: "A-1".into(),
+            lease_expires_ms: 999_999_999,
+            at_ms: 0,
+        })
+        .unwrap();
+    drop(store);
+    let (code, _, err) = run_cli(&args(&["cancel", &project_id, "-w", &ws_str]), deps_stub());
+    assert_eq!(code, ExitCode::Success, "{err}");
+    let state = agentkit_work::WorkStore::open(&dir).unwrap().snapshot();
+    let attempt = &state.attempts["A-1"];
+    assert_eq!(
+        attempt.status,
+        agentkit_work::model::AttemptStatus::Interrupted
+    );
+    assert_eq!(attempt.finished_at_ms, state.runs["R-1"].completed_at_ms);
+    assert!(state.leases.is_empty());
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+#[test]
+fn cancel_rejects_ambiguous_targets_before_writing() {
+    let ws = tmp_dir("cancel_invalid_target");
+    let ws_str = ws.to_string_lossy().to_string();
+    let (project_id, dir) = create_project_with_two_items(&ws);
+    for extra in ["another-project", "--dir"] {
+        let argv = args(&["cancel", &project_id, "-w", &ws_str, extra]);
+        let (code, _, err) = run_cli(&argv, deps_stub());
+        assert_eq!(code, ExitCode::GeneralError, "{err}");
+    }
+    let state = agentkit_work::WorkStore::open(&dir).unwrap().snapshot();
+    assert_eq!(state.runs["R-1"].status, agentkit_work::RunStatus::Running);
+    std::fs::remove_dir_all(&ws).ok();
+}

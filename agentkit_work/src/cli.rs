@@ -278,11 +278,6 @@ Unterkommandos:
       Terminal (z. B. eine Pipe), verhält sich 'watch' ebenfalls wie ein
       einmaliges 'status': kein ANSI-Redraw in eine Pipe.
 
-  pause <projekt-id>
-      Markiert einen NICHT laufenden Lauf als pausiert. Einen laufenden
-      Vordergrundprozess kann das MVP NICHT prozessübergreifend stoppen (kein
-      PID-Tracking) — dafür ist Ctrl-C im laufenden Prozess da.
-
   cancel <projekt-id> [-w DIR] [--dir DIR]
       Cancels the latest run: every open item (pending, running, failed,
       awaiting_verification) becomes 'canceled' for good, the run ends as
@@ -301,6 +296,11 @@ Unterkommandos:
       completed or canceled run. An invalid entry stops the command; entries
       before it have already been created (same as 'create --items'). Items
       can only be added, not edited or deleted.
+
+  pause <projekt-id>
+      Markiert einen NICHT laufenden Lauf als pausiert. Einen laufenden
+      Vordergrundprozess kann das MVP NICHT prozessübergreifend stoppen (kein
+      PID-Tracking) — dafür ist Ctrl-C im laufenden Prozess da.
 
   retry <work-item-id> -p <projekt-id>
       Setzt ein gescheitertes Item mit verbleibenden Versuchen zurück auf
@@ -427,9 +427,10 @@ fn parse_flags(
             continue;
         }
         if value_flags.contains(&a.as_str()) {
-            if let Some(v) = it.next() {
-                values.insert(a.clone(), v.clone());
-            }
+            let Some(v) = it.next() else {
+                return Err(format!("Missing value for '{a}' in 'work {cmd}'."));
+            };
+            values.insert(a.clone(), v.clone());
         } else if switch_flags.contains(&a.as_str()) {
             switches.insert(a.clone());
         } else if a.starts_with('-') && a.len() > 1 {
@@ -3042,6 +3043,16 @@ fn cmd_pause(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitC
         return ExitCode::GeneralError;
     }
 
+    // Pausing a terminal run would let resume and add-items reopen it.
+    if matches!(run.status, RunStatus::Completed | RunStatus::Canceled) {
+        let _ = writeln!(
+            err,
+            "[ERROR] Run '{run_id}' is already {} and cannot be paused.",
+            run_status_str(run.status)
+        );
+        return ExitCode::GeneralError;
+    }
+
     match store.submit(WorkEvent::RunPaused {
         run: run_id.clone(),
         reason: "manuell pausiert (work pause)".to_string(),
@@ -3070,14 +3081,14 @@ fn cmd_cancel(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Exit
         Ok(f) => f,
         Err(code) => return code,
     };
-    let Some(project_id) = flags.positionals.first().cloned() else {
+    let [project_id] = flags.positionals.as_slice() else {
         let _ = writeln!(err, "[ERROR] Usage: agentkit work cancel <project-id>");
         return ExitCode::GeneralError;
     };
     let workspace = workspace_of(&flags);
     let dir_override = dir_override_of(&flags);
     let root = work_root(&workspace, dir_override.as_deref());
-    let Some(store) = open_project(&root, &project_id, err) else {
+    let Some(store) = open_project(&root, project_id, err) else {
         return ExitCode::GeneralError;
     };
     let before = store.snapshot();
@@ -3133,7 +3144,7 @@ fn cmd_add_items(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> E
         Ok(f) => f,
         Err(code) => return code,
     };
-    let Some(project_id) = flags.positionals.first().cloned() else {
+    let [project_id] = flags.positionals.as_slice() else {
         let _ = writeln!(
             err,
             "[ERROR] Usage: agentkit work add-items <project-id> --items FILE"
@@ -3153,7 +3164,7 @@ fn cmd_add_items(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> E
     let workspace = workspace_of(&flags);
     let dir_override = dir_override_of(&flags);
     let root = work_root(&workspace, dir_override.as_deref());
-    let Some(store) = open_project(&root, &project_id, err) else {
+    let Some(store) = open_project(&root, project_id, err) else {
         return ExitCode::GeneralError;
     };
     let before = store.snapshot();
