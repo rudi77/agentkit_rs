@@ -240,7 +240,7 @@ Installiert wird nach `~/.agentkit/skills/` bzw. `~/.agentkit/plugins/`. Der Dow
 nur aus dem eigenen GitHub-Release, mit demselben Vertrauensanker wie `--upgrade`. Ein lokaler
 Ordner oder eine Paketdatei geht ebenso (`agentkit skills install ./ordner`). Plugins enthalten
 nur Text: Skills, Befehle und Rollen. Ein Plugin mit Hooks oder MCP-Servern wird abgelehnt.
-If you already installed the coding skills flat and add the `coding` plugin, the flat copies stay (they load in every run). `plugins install` names the duplicates; `agentkit skills remove NAME` removes them.
+If you already installed the coding skills flat and add the `coding` plugin, the flat copies remain active by default even if you disable the plugin. Plugin commands use their own installed skills. `plugins install` names the duplicates. Use `agentkit skills remove NAME` to remove a flat copy.
 Details stehen in [agent_framework_rs/README.md](agent_framework_rs/README.md) im Abschnitt
 „Skills und Plugins installieren".
 

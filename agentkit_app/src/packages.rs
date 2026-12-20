@@ -1042,20 +1042,19 @@ fn install_cmd(
     Ok(out.join("\n"))
 }
 
-/// A plugin's skills that are also installed flat under `<root>/skills` load in
-/// every run, so disabling the plugin would not switch them off. Only a hint:
-/// removing what the user installed is their call.
+/// Disabling a plugin leaves its flat copies active in ordinary runs.
+/// Only a hint: removing what the user installed is their call.
 fn flat_duplicates_note(root: &Path, plugin: &str, files: &Files) -> Option<String> {
-    let flat = entries(&root.join(Kind::Skills.dir()));
+    let flat = root.join(Kind::Skills.dir());
     let dups: Vec<&str> = files
         .keys()
         .filter_map(|rel| rel.strip_prefix("skills/")?.strip_suffix("/SKILL.md"))
-        .filter(|skill| flat.iter().any(|f| f == skill))
+        .filter(|skill| valid_name(skill) && flat.join(skill).join("SKILL.md").is_file())
         .collect();
     (!dups.is_empty()).then(|| {
         format!(
-            "Note: {} also installed flat (<config_dir>/skills). The flat copies load in \
-             every run, even when plugin `{plugin}` is disabled. Remove a flat copy \
+            "Note: {} also installed flat (<config_dir>/skills). Flat copies stay active by \
+             default even when plugin `{plugin}` is disabled. Remove a flat copy \
              with: agentkit skills remove NAME",
             dups.join(", ")
         )
@@ -1545,6 +1544,14 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn empty_skill_directory_is_not_an_installed_duplicate() {
+        let root = tmp("empty-flat-directory");
+        std::fs::create_dir_all(root.join("skills/auswerten")).unwrap();
+        assert!(flat_duplicates_note(&root, "doku", &plugin()).is_none());
+        std::fs::remove_dir_all(&root).ok();
     }
 
     /// Installing the plugin on top of flat-installed skills names the
