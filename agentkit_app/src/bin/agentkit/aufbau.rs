@@ -385,7 +385,8 @@ fn build_bare_agent(args: &Args, pal: Pal) -> Built {
     let mut builder = Agent::builder(llm.clone())
         .tools(ToolRegistry::new())
         .strategy(Strategy::Plain)
-        .max_steps(args.max_steps);
+        .max_steps(args.max_steps)
+        .connect_retry_budget(agentkit::config::connect_retry_budget());
     if let Some(sys) = args
         .system
         .as_deref()

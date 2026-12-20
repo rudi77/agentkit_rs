@@ -564,6 +564,19 @@ sonst:
   (`memory::kuerze_tool_call`). If the serialized arguments still exceed twice that
   limit, the history keeps a JSON object with a `truncated_arguments` excerpt.
   The tool still receives the full arguments.
+- **Connect errors can be retried longer, opt-in.** A failing connection (no HTTP answer,
+  error text starts with `Netzwerkfehler`, e.g. after a VPN switch) used up the three
+  attempts in about 65 s and ended the run. With `AgentBuilder::connect_retry_budget` (CLI
+  and TUI: `AGENTKIT_CONNECT_RETRY=<seconds>`) such errors no longer count against the three
+  attempts: they are retried with a gap that doubles from `retry_backoff_ms` up to 30 s,
+  until the budget since the first failure is used up; then the run ends as before
+  (`"(keine Antwort)"`, exit 2). Provider replies keep their own three attempts, and
+  `retry_backoff_ms = 0` still means "never wait". Every pause publishes a `structured`
+  event with `kind` `connect_retry` (`events::CONNECT_RETRY`; no new event type, the
+  `type` strings stay a contract) that the CLI prints as a `[WAIT]` line on stderr and the TUI
+  as a note line. Deliberately off by default: a long wait changes how CI and benchmark runs
+  behave on an outage. Streams that break mid-answer keep their separate, short retry
+  (`MAX_STREAM_ABRISSE`). Sub-agents and swarm members do not get the budget.
 - **Harness für lange Läufe** (kein Python-Pendant). Mehrere Stellen, an denen ein langer
   Lauf vorher still Genauigkeit verlor oder komplett scheiterte:
   1. *Kompaktierung* (`ShortTermMemory::compact_keeping_task`). Eine frühere Notiz geht

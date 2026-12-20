@@ -328,3 +328,4 @@ Endpunkt ohne Key, kommt der Key nur für `localhost` aus der `config.json`. Ein
 | `ANTHROPIC_BASE_URL`        | optional: Proxy/Gateway statt `https://api.anthropic.com` |
 | `ANTHROPIC_EFFORT`          | optional: `low` \| `medium` \| `high` \| `xhigh` \| `max` |
 | `AGENTKIT_ALLOW`            | kommagetrennte Programme ohne `run_shell`-Rückfrage, z. B. `docker,git` |
+| `AGENTKIT_CONNECT_RETRY`    | optional: seconds to keep retrying a failing connection to the model (e.g. `300`); default off |
