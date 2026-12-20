@@ -25,7 +25,8 @@ use crate::context::ManagedContext;
 use crate::events::*;
 use crate::llm::{Chunk, ChunkStream, Llm};
 use crate::memory::{
-    count_tokens_text, kuerze_mitte, tool_call_complete, ShortTermMemory, TRUNCATE_LIMIT,
+    count_tokens_text, kuerze_mitte, kuerze_tool_call, tool_call_complete, ShortTermMemory,
+    TRUNCATE_LIMIT,
 };
 use crate::planning::Plan;
 use crate::skills::Skills;
@@ -327,6 +328,32 @@ fn is_connect_error(error: &str) -> bool {
 /// Upper bound for a single pause after a connect error: the growing gap
 /// should bridge an outage, not oversleep its end by minutes.
 const CONNECT_PAUSE_MAX: Duration = Duration::from_secs(30);
+
+/// Does this error say the request was too big for the model's context window?
+///
+/// [`wiederholbar`] rightly refuses to retry it unchanged, but unlike a bad key
+/// it can be fixed by shrinking the history. Same string contract as
+/// [`wiederholbar`]: `llm.rs::describe_error` starts every status error with
+/// `"HTTP <code>"` and keeps the start of the response body. The markers are the
+/// ones the providers use: `context_length_exceeded` and "maximum context
+/// length" (OpenAI, Azure), "context window" and "prompt is too long"
+/// (Anthropic-style gateways). Anything else, including a foreign `Llm`
+/// implementation with its own wording, is not recognised and ends the run as
+/// before.
+fn ist_kontext_ueberlauf(error: &str) -> bool {
+    if !(error.starts_with("HTTP 400") || error.starts_with("HTTP 413")) {
+        return false;
+    }
+    let error = error.to_lowercase();
+    [
+        "context_length_exceeded",
+        "maximum context length",
+        "context window",
+        "prompt is too long",
+    ]
+    .iter()
+    .any(|marker| error.contains(marker))
+}
 
 /// Kooperativer Stop-Knopf (Pendant zu Pythons `threading.Event`).
 pub type Cancel = Arc<AtomicBool>;
@@ -914,32 +941,39 @@ impl Agent {
             && self.memory.messages.len() >= stand.naechste_kompaktierung
             && self.memory.tokens().max(gemessen_verlauf) > self.token_budget
         {
-            if self.memory.compact_keeping_task(
-                self.llm.as_ref(),
-                COMPACT_KEEP_LAST,
-                None,
-                Some(task),
-            ) {
-                stand.gemessen = 0;
-                // Der Verlauf ist umgeschrieben: der nächste Kontext-Datensatz
-                // muss ihn ganz schicken. Auf die Länge allein ist kein Verlass —
-                // wächst der verdichtete Verlauf vor dem nächsten Datensatz wieder
-                // über die alte Länge, hängte der Betrachter sonst an Falsches an.
-                self.traced_messages = 0;
-            }
-            // Auch nach einem Fehlschlag: ein Zusammenfassungs-Call, der
-            // gerade gescheitert ist, scheitert im nächsten Schritt wieder.
-            stand.naechste_kompaktierung = self.memory.messages.len() + COMPACT_PAUSE;
+            self.kompaktieren(task, stand);
         }
+    }
+
+    /// One compaction attempt, shared by the budget check and the emergency
+    /// path after a context overflow. `true` = the history was rewritten.
+    fn kompaktieren(&mut self, task: &str, stand: &mut Laufstand) -> bool {
+        let verdichtet = self.memory.compact_keeping_task(
+            self.llm.as_ref(),
+            COMPACT_KEEP_LAST,
+            None,
+            Some(task),
+        );
+        if verdichtet {
+            stand.gemessen = 0;
+            // The history was rewritten: the next context record has to send
+            // all of it. The length alone is not reliable: if the compacted
+            // history grows past its old length before the next record, the
+            // viewer would append to the wrong state.
+            self.traced_messages = 0;
+        }
+        // Also after a failure: a summary call that has just failed fails again
+        // in the next step.
+        stand.naechste_kompaktierung = self.memory.messages.len() + COMPACT_PAUSE;
+        verdichtet
     }
 
     /// Der Modell-Zug eines Schritts: Kontext klein halten, STEP melden,
     /// rendern, das Modell fragen, die Antwort in den Verlauf schreiben.
     ///
-    /// `Err` trägt das Ergebnis des ganzen Laufs ([`KEINE_ANTWORT`]; das ERROR
-    /// ist dann schon gemeldet). Ein Abbruch mitten im Stream ist ein `Ok` mit
-    /// `abgebrochen` — was daraus folgt, entscheidet der Aufrufer; der halbe
-    /// letzte Tool-Aufruf ist dann schon entfernt.
+    /// `Err` carries the final failure or cancellation sentinel after the
+    /// corresponding event. A mid-stream cancellation returns `Ok` with
+    /// `abgebrochen` set and the incomplete tool call already removed.
     fn modell_zug<F>(
         &mut self,
         task: &str,
@@ -1006,7 +1040,26 @@ impl Agent {
         on_event(self.context_snapshot_event(-1, "", Some(step)));
 
         let request_messages: &[Value] = ctx_messages.as_deref().unwrap_or(&self.memory.messages);
-        let antwort = match self.modell_fragen(request_messages, cancel, on_event) {
+        let mut antwort = self.modell_fragen(request_messages, cancel, on_event);
+        // The model refused the request as too big (HTTP 400): compact once,
+        // ignoring the pause and the budget check, and ask again. Not with
+        // ctxman: its GC owns the size of the history, and `request_messages`
+        // is then not `self.memory.messages`. Not after a mid-stream error
+        // (`Some(teiltext)`): that is no overflow reply.
+        let ueberlauf = matches!(&antwort, Err((e, None)) if ist_kontext_ueberlauf(e));
+        if ueberlauf
+            && !self.context_managed()
+            && !stopped(cancel)
+            && self.kompaktieren(task, stand)
+        {
+            // The summary is a blocking model call. Stop may have been pressed
+            // while it was in flight, before the next request can be sent.
+            if stopped(cancel) {
+                return Err(self.abbrechen("during emergency compaction".into(), &[], on_event));
+            }
+            antwort = self.modell_fragen(&self.memory.messages, cancel, on_event);
+        }
+        let antwort = match antwort {
             Ok(antwort) => antwort,
             Err((e, teiltext)) => {
                 // Was der Nutzer schon gelesen hat, bleibt im Verlauf — als
@@ -1042,8 +1095,9 @@ impl Agent {
         if abgebrochen {
             tool_calls.retain(tool_call_complete);
         }
+        let gespeichert: Vec<Value> = tool_calls.iter().map(kuerze_tool_call).collect();
         self.verlauf()
-            .add_assistant(content.as_deref(), &tool_calls);
+            .add_assistant(content.as_deref(), &gespeichert);
         Ok(ModellAntwort {
             content,
             tool_calls,
@@ -2154,6 +2208,60 @@ mod tests {
             "irgendein Fehler einer fremden Llm-Implementierung",
         ] {
             assert!(wiederholbar(transient), "{transient}");
+        }
+    }
+
+    #[test]
+    fn cancellation_during_emergency_compaction_stops_the_retry() {
+        use crate::llm::Message;
+
+        struct StopOnSummary(Cancel);
+
+        impl Llm for StopOnSummary {
+            fn complete(&self, _: &[Value], _: Option<&[Value]>) -> Result<Message, String> {
+                self.0.store(true, Ordering::Relaxed);
+                Ok(Message {
+                    content: Some("summary".into()),
+                    tool_calls: Vec::new(),
+                })
+            }
+
+            fn stream(&self, _: &[Value], _: Option<&[Value]>) -> Result<ChunkStream, String> {
+                assert!(!self.0.load(Ordering::Relaxed), "retried after stop");
+                Err("HTTP 400: context_length_exceeded".into())
+            }
+        }
+
+        let cancel = new_cancel();
+        let mut agent = Agent::builder(Arc::new(StopOnSummary(cancel.clone())))
+            .retry_backoff_ms(0)
+            .build();
+        for _ in 0..COMPACT_KEEP_LAST {
+            agent.memory.add_user("previous");
+        }
+        let result = agent.run_with_events("next", Some(&cancel), |_| {});
+        assert_eq!(result, ABGEBROCHEN);
+    }
+
+    /// The overflow detector reads the same `"HTTP <code>"` prefix as
+    /// [`wiederholbar`], plus a marker from the kept start of the body.
+    #[test]
+    fn kontext_ueberlauf_wird_erkannt() {
+        for ueberlauf in [
+            "HTTP 400: {\"error\":{\"code\":\"context_length_exceeded\"}}",
+            "HTTP 400: This model's maximum context length is 128000 tokens",
+            "HTTP 400: prompt is too long: 250000 tokens > 200000 maximum",
+            "HTTP 413: exceeds the context window",
+        ] {
+            assert!(ist_kontext_ueberlauf(ueberlauf), "{ueberlauf}");
+        }
+        for anderes in [
+            "HTTP 400: unknown parameter 'foo'",
+            "HTTP 401: context_length_exceeded",
+            "HTTP 429 (Rate-Limit), Retry-After: 30s: context window",
+            "Netzwerkfehler: context_length_exceeded",
+        ] {
+            assert!(!ist_kontext_ueberlauf(anderes), "{anderes}");
         }
     }
 

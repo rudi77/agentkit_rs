@@ -8658,3 +8658,219 @@ fn tools_auswahl_gilt_fuer_mcp_tools_nach_rewire() {
     );
     assert!(agent.tools.has("mcp__notiz__read_note"));
 }
+
+/// Scripted `Llm` for the context-overflow tests: the first `errors.len()`
+/// `stream` calls fail with these messages, later calls go to the inner
+/// `FakeLlm`. `complete` (the compaction summary) can be made to fail.
+struct OverflowLlm {
+    inner: FakeLlm,
+    errors: Vec<String>,
+    stream_calls: std::sync::atomic::AtomicUsize,
+    summary_fails: bool,
+}
+
+impl OverflowLlm {
+    fn new(errors: &[&str], turns: Vec<Vec<Chunk>>, summary_fails: bool) -> Arc<Self> {
+        Arc::new(OverflowLlm {
+            inner: FakeLlm::new(turns),
+            errors: errors.iter().map(|e| e.to_string()).collect(),
+            stream_calls: std::sync::atomic::AtomicUsize::new(0),
+            summary_fails,
+        })
+    }
+
+    fn stream_calls(&self) -> usize {
+        self.stream_calls.load(std::sync::atomic::Ordering::SeqCst)
+    }
+}
+
+impl agentkit::Llm for OverflowLlm {
+    fn complete(&self, m: &[Value], t: Option<&[Value]>) -> Result<agentkit::Message, String> {
+        if self.summary_fails {
+            self.inner.complete(m, t).ok();
+            return Err("HTTP 429 (Rate-Limit)".to_string());
+        }
+        self.inner.complete(m, t)
+    }
+    fn stream(
+        &self,
+        m: &[Value],
+        t: Option<&[Value]>,
+    ) -> Result<agentkit::llm::ChunkStream, String> {
+        let n = self
+            .stream_calls
+            .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+        match self.errors.get(n) {
+            Some(e) => Err(e.clone()),
+            None => self.inner.stream(m, t),
+        }
+    }
+}
+
+const KONTEXT_UEBERLAUF: &str = "HTTP 400: {\"error\":{\"code\":\"context_length_exceeded\",\
+    \"message\":\"This model's maximum context length is 128000 tokens.\"}}";
+
+/// An agent with a long history, so that a compaction has something to do.
+fn agent_mit_langem_verlauf(llm: Arc<OverflowLlm>) -> Agent {
+    let mut agent = Agent::builder(llm)
+        .strategy(Strategy::Plain)
+        .retry_backoff_ms(0)
+        .build();
+    for i in 0..10 {
+        agent.memory.add_user(&format!("frueherer Auftrag {i}"));
+    }
+    agent
+}
+
+/// An HTTP 400 for a too large context used to end the run at once. Now the
+/// loop compacts the history once and asks again.
+#[test]
+fn kontext_ueberlauf_kompaktiert_einmal_und_fragt_erneut() {
+    let llm = OverflowLlm::new(
+        &[KONTEXT_UEBERLAUF],
+        vec![vec![Chunk::text("fertig")]],
+        false,
+    );
+    let mut agent = agent_mit_langem_verlauf(llm.clone());
+    let vorher = agent.memory.messages.len();
+
+    assert_eq!(agent.run("jetzt"), "fertig");
+
+    assert_eq!(llm.stream_calls(), 2, "ein Fehlversuch, eine Wiederholung");
+    assert_eq!(llm.inner.complete_calls(), 1, "genau eine Kompaktierung");
+    let zweite_anfrage = &llm.inner.seen_messages.lock().unwrap()[0];
+    assert!(
+        zweite_anfrage.len() < vorher,
+        "Anfrage nach Kompaktierung nicht kleiner: {} >= {vorher}",
+        zweite_anfrage.len()
+    );
+    assert!(zweite_anfrage.iter().any(|m| m["content"]
+        .as_str()
+        .unwrap_or("")
+        .starts_with("Bisheriger Verlauf")));
+    // The task of this run survives the emergency compaction word for word.
+    assert!(zweite_anfrage.iter().any(|m| m["content"] == "jetzt"));
+}
+
+/// Still too big after the compaction: no second compaction, no loop. The run
+/// ends with the error, as it did before.
+#[test]
+fn kontext_ueberlauf_nach_kompaktierung_beendet_den_lauf() {
+    let llm = OverflowLlm::new(
+        &[KONTEXT_UEBERLAUF, KONTEXT_UEBERLAUF],
+        vec![vec![Chunk::text("nie erreicht")]],
+        false,
+    );
+    let mut agent = agent_mit_langem_verlauf(llm.clone());
+    let mut fehler = String::new();
+    let out = agent.run_cb("jetzt", None, |ev| {
+        if let EventData::Error { error, .. } = ev.data {
+            fehler = error;
+        }
+    });
+    assert_eq!(out, "(keine Antwort)");
+    assert!(fehler.contains("context_length_exceeded"), "{fehler}");
+    assert_eq!(llm.stream_calls(), 2);
+    assert_eq!(llm.inner.complete_calls(), 1);
+}
+
+/// A failed summary call leaves the history alone and the run ends with the
+/// overflow error, without a second model call.
+#[test]
+fn kontext_ueberlauf_ohne_zusammenfassung_beendet_den_lauf() {
+    let llm = OverflowLlm::new(
+        &[KONTEXT_UEBERLAUF],
+        vec![vec![Chunk::text("nie erreicht")]],
+        true,
+    );
+    let mut agent = agent_mit_langem_verlauf(llm.clone());
+    let vorher = agent.memory.messages.len();
+    assert_eq!(agent.run("jetzt"), "(keine Antwort)");
+    assert_eq!(llm.stream_calls(), 1);
+    // The history only gained the task of this run.
+    assert_eq!(agent.memory.messages.len(), vorher + 1);
+}
+
+/// Other final 400 errors (bad request, not a size problem) are not
+/// answered with a compaction.
+#[test]
+fn anderer_400_loest_keine_notkompaktierung_aus() {
+    let llm = OverflowLlm::new(
+        &["HTTP 400: unknown parameter 'foo'"],
+        vec![vec![Chunk::text("nie erreicht")]],
+        false,
+    );
+    let mut agent = agent_mit_langem_verlauf(llm.clone());
+    assert_eq!(agent.run("jetzt"), "(keine Antwort)");
+    assert_eq!(llm.stream_calls(), 1);
+    assert_eq!(llm.inner.complete_calls(), 0);
+}
+
+/// A huge tool call argument is cut in the stored history (still valid JSON,
+/// so the provider accepts it), while the tool receives the full value.
+#[test]
+fn grosse_tool_argumente_werden_im_verlauf_gekuerzt() {
+    let gross = "x".repeat(40_000);
+    let args = json!({"content": gross, "path": "a.txt"}).to_string();
+    let llm = Arc::new(FakeLlm::new(vec![
+        vec![Chunk::tool(0, "w1", "write", &args)],
+        vec![Chunk::text("fertig")],
+    ]));
+    let erhalten = Arc::new(std::sync::Mutex::new(0usize));
+    let mut tools = ToolRegistry::new();
+    let erhalten_im_tool = erhalten.clone();
+    tools.add("write", "Schreibt.", json!({"type": "object"}), move |a| {
+        *erhalten_im_tool.lock().unwrap() = a["content"].as_str().unwrap_or("").len();
+        Ok("ok".to_string())
+    });
+    let mut agent = Agent::builder(llm)
+        .tools(tools)
+        .strategy(Strategy::Plain)
+        .build();
+    assert_eq!(agent.run("schreibe"), "fertig");
+
+    assert_eq!(
+        *erhalten.lock().unwrap(),
+        40_000,
+        "Tool bekam gekürzte Args"
+    );
+    let gespeichert = agent
+        .memory
+        .messages
+        .iter()
+        .find_map(|m| m["tool_calls"][0]["function"]["arguments"].as_str())
+        .expect("Tool-Aufruf im Verlauf");
+    assert!(gespeichert.len() < 20_000, "{} Zeichen", gespeichert.len());
+    let v: Value = serde_json::from_str(gespeichert).expect("Argumente bleiben gültiges JSON");
+    assert_eq!(v["path"], "a.txt");
+    assert!(v["content"].as_str().unwrap().contains("ausgelassen"));
+}
+
+/// Arguments that do not parse (a call cut off at the output limit) are
+/// wrapped, so the history still carries valid JSON.
+#[test]
+fn abgeschnittene_grosse_tool_argumente_bleiben_gueltiges_json() {
+    let args = format!("{{\"content\": \"{}", "y".repeat(40_000));
+    let llm = Arc::new(FakeLlm::new(vec![
+        vec![Chunk::tool(0, "w1", "write", &args)],
+        vec![Chunk::text("fertig")],
+    ]));
+    let mut tools = ToolRegistry::new();
+    tools.add("write", "Schreibt.", json!({"type": "object"}), |_| {
+        Ok("ok".to_string())
+    });
+    let mut agent = Agent::builder(llm)
+        .tools(tools)
+        .strategy(Strategy::Plain)
+        .build();
+    agent.run("schreibe");
+    let gespeichert = agent
+        .memory
+        .messages
+        .iter()
+        .find_map(|m| m["tool_calls"][0]["function"]["arguments"].as_str())
+        .expect("Tool-Aufruf im Verlauf");
+    assert!(gespeichert.len() < 20_000);
+    let v: Value = serde_json::from_str(gespeichert).expect("gültiges JSON");
+    assert!(v["truncated_arguments"].is_string());
+}

@@ -52,6 +52,51 @@ pub fn kuerze_mitte(text: &str, limit: usize) -> String {
 /// und `tree`-Ausgaben sieht (statt nach ~500 Tokens abzubrechen).
 pub const TRUNCATE_LIMIT: usize = 16000;
 
+/// Copy of a tool call for the history, with oversized `arguments` shortened.
+///
+/// Only tool results were capped before, so one huge `write_file` call stayed
+/// in the history in full for the rest of the run. The call that is executed
+/// is not touched, only the copy that is stored. The result stays valid JSON,
+/// because providers reject history entries with broken arguments: a string
+/// value over [`TRUNCATE_LIMIT`] characters is cut with [`kuerze_mitte`];
+/// malformed arguments and large collections that still exceed twice this
+/// limit are wrapped as `{"truncated_arguments": "…"}`.
+pub(crate) fn kuerze_tool_call(tc: &Value) -> Value {
+    let Some(args) = tc["function"]["arguments"].as_str() else {
+        return tc.clone();
+    };
+    if args.chars().count() <= TRUNCATE_LIMIT {
+        return tc.clone();
+    }
+    let kurz = serde_json::from_str::<Value>(args)
+        .ok()
+        .map(|mut v| {
+            kuerze_strings(&mut v);
+            v.to_string()
+        })
+        // Leave room for field names and metadata alongside a clipped file.
+        // Many small entries can still overflow without a per-call bound.
+        .filter(|s| s.chars().count() <= 2 * TRUNCATE_LIMIT)
+        .unwrap_or_else(|| {
+            // A control character can grow to six characters when JSON-escaped.
+            let excerpt = kuerze_mitte(args, TRUNCATE_LIMIT / 4);
+            json!({ "truncated_arguments": excerpt }).to_string()
+        });
+    let mut kopie = tc.clone();
+    kopie["function"]["arguments"] = Value::String(kurz);
+    kopie
+}
+
+/// Cuts every string value in `v` to [`TRUNCATE_LIMIT`] characters.
+fn kuerze_strings(v: &mut Value) {
+    match v {
+        Value::String(s) => *s = kuerze_mitte(s, TRUNCATE_LIMIT),
+        Value::Array(a) => a.iter_mut().for_each(kuerze_strings),
+        Value::Object(o) => o.values_mut().for_each(kuerze_strings),
+        _ => {}
+    }
+}
+
 /// Anfang der Notiz, die eine Kompaktierung hinterlässt — zugleich das
 /// Erkennungszeichen, an dem die nächste Kompaktierung sie wiederfindet.
 const COMPACT_NOTE: &str = "Bisheriger Verlauf (komprimiert):\n";
@@ -507,5 +552,23 @@ impl LongTermMemory {
         );
         registry.declare("remember", crate::tools::ToolEffect::Destructive);
         registry.declare("recall", crate::tools::ToolEffect::ReadOnly);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn many_small_arguments_are_bounded_in_the_history_copy() {
+        let args = json!({"lines": vec!["abc"; TRUNCATE_LIMIT]}).to_string();
+        let call = json!({"function": {"arguments": args}});
+        let stored = kuerze_tool_call(&call);
+        let text = stored["function"]["arguments"].as_str().unwrap();
+
+        assert!(text.chars().count() <= 2 * TRUNCATE_LIMIT);
+        let parsed: Value = serde_json::from_str(text).unwrap();
+        assert!(parsed["truncated_arguments"].is_string());
+        assert_eq!(call["function"]["arguments"], args);
     }
 }
