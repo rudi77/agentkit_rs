@@ -4,9 +4,10 @@
 //! Each server has its own session that exchanges newline-delimited JSON-RPC
 //! messages via `std::process` without an async runtime.
 //!
-//! `Inner::rpc` holds the session mutex from sending a request until it receives
-//! a reply or returns an error. Threads can safely share a session, but calls
-//! to the same server run one at a time. Different servers can run in parallel.
+//! A session has no lock around a request: `Inner::rpc` only waits for its own
+//! reply, which the reader thread routes by `id`, so threads can have several
+//! requests in flight at one server. The server's own requests and notifications
+//! are dropped unanswered, so the tool list stays as loaded at connect.
 
 use crate::agent::Agent;
 use crate::jsonrpc::{self, Peer, RpcError};
@@ -193,20 +194,35 @@ const CLOSED: &str = "MCP-Server hat die Verbindung geschlossen";
 /// unbemerkt auseinanderlaufen (z. B. bei einer künftigen Umformulierung).
 const TIMEOUT_MARKER: &str = "MCP-Timeout";
 
-struct Session {
-    /// Leitung zum Server. Ihr Lese-Thread liest stdout statt eines direkten
-    /// `read_line`: nur so lässt sich das Warten überhaupt begrenzen —
-    /// `ChildStdout` kennt portabel kein Lese-Timeout. Ohne das blockierte ein
-    /// hängender Server unbegrenzt, und zwar unter dem Session-Mutex: alle
-    /// anderen MCP-Aufrufe standen mit still.
+struct Inner {
+    /// Line to the server. A thread of its own reads stdout instead of a direct
+    /// `read_line`: only that makes waiting limitable at all — `ChildStdout`
+    /// has no portable read timeout. No lock is held while waiting: requests
+    /// from several threads are in flight at once, the reader matches the
+    /// replies by `id`.
     peer: Peer,
-    _child: Child,
+    child: Child,
 }
 
-struct Inner {
-    /// Der Mutex hält jeden Aufruf vom Senden bis zur Antwort: es ist immer
-    /// genau ein Request im Flug (parallele Requests wären Issue #11).
-    session: Mutex<Session>,
+/// How long a server gets to exit after its stdin is closed before it is killed.
+const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+/// Orderly stdio shutdown (MCP lifecycle): close stdin, wait a bounded time,
+/// then kill. `Child::drop` neither waits nor kills, so without this every
+/// server that ignores EOF on stdin would be orphaned, also when the handshake
+/// fails after the spawn.
+impl Drop for Inner {
+    fn drop(&mut self) {
+        self.peer.close();
+        let deadline = std::time::Instant::now() + SHUTDOWN_GRACE;
+        while matches!(self.child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        if !matches!(self.child.try_wait(), Ok(Some(_))) {
+            let _ = self.child.kill();
+            let _ = self.child.wait();
+        }
+    }
 }
 
 impl Inner {
@@ -218,33 +234,41 @@ impl Inner {
         let stdout = child.stdout.take().ok_or("kein stdout")?;
         let peer = Peer::new(stdin);
         jsonrpc::spawn_reader(BufReader::new(stdout), &peer, None);
-        Ok(Inner {
-            session: Mutex::new(Session {
-                peer,
-                _child: child,
-            }),
+        Ok(Inner { peer, child })
+    }
+
+    /// Server notifications do not extend the request deadline.
+    fn rpc(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
+        let peer = &self.peer;
+        peer.request_with_timeout_handler(method, params, Some(timeout), |id| {
+            // The server might already be gone. Never cancel initialization.
+            if method != "initialize" {
+                let _ = peer.send(&jsonrpc::notification(
+                    "notifications/cancelled",
+                    json!({"requestId": id, "reason": "timeout"}),
+                ));
+            }
+        })
+        .map_err(|e| match e {
+            RpcError::Closed => self.with_invalid_lines(CLOSED.to_string()),
+            RpcError::Timeout => self.with_invalid_lines(format!(
+                "{TIMEOUT_MARKER} nach {}s bei '{method}'",
+                timeout.as_secs()
+            )),
+            RpcError::Remote(err) => err.to_string(),
         })
     }
 
-    /// Ein JSON-RPC-Request mit Antwort (blockierend bis zur passenden `id`,
-    /// höchstens aber `timeout`). Die Frist gilt für den GANZEN Request —
-    /// Notifications des Servers verlängern sie nicht.
-    fn rpc(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
-        let sess = self.session.lock().unwrap();
-        // Ein toter Server fällt je nach Timing beim Schreiben (EPIPE) oder erst
-        // beim Lesen auf — `Peer` meldet beides als `Closed`.
-        sess.peer
-            .request(method, params, Some(timeout))
-            .map_err(|e| match e {
-                RpcError::Closed => CLOSED.to_string(),
-                RpcError::Timeout => {
-                    format!(
-                        "{TIMEOUT_MARKER} nach {}s bei '{method}'",
-                        timeout.as_secs()
-                    )
-                }
-                RpcError::Remote(err) => err.to_string(),
-            })
+    /// Appends what the reader skipped to an error about a silent server: a
+    /// server that prints a banner or broken JSON on stdout otherwise looks
+    /// like one that just does not answer.
+    fn with_invalid_lines(&self, msg: String) -> String {
+        match self.peer.invalid_lines() {
+            Some((count, first)) => format!(
+                "{msg} (the server wrote {count} stdout line(s) that are not JSON-RPC, first: {first:?})"
+            ),
+            None => msg,
+        }
     }
 
     /// Follow opaque cursors in server order. All pages share the original
@@ -280,8 +304,7 @@ impl Inner {
 
     /// Eine JSON-RPC-Notification (ohne Antwort).
     fn notify(&self, method: &str, params: Value) -> Result<(), String> {
-        let sess = self.session.lock().unwrap();
-        sess.peer
+        self.peer
             .send(&jsonrpc::notification(method, params))
             .map_err(|e| e.to_string())
     }
@@ -366,16 +389,70 @@ fn find_with_extension(
         .find(|candidate| candidate.is_file())
 }
 
-/// Persistente Verbindung zu EINEM MCP-Server (stdio-Transport).
+/// Protocol versions this client can speak. The `initialize` request offers the
+/// first entry; a server may answer with another version, and the client must then
+/// end the connection unless it supports that one (MCP lifecycle spec).
+const SUPPORTED_PROTOCOL_VERSIONS: &[&str] = &["2024-11-05"];
+
+/// What the server announced in its `InitializeResult`.
+#[derive(Clone, Debug, Default, PartialEq)]
+struct ServerHandshake {
+    /// Negotiated `protocolVersion`; `None` when the server omitted it.
+    protocol_version: Option<String>,
+    /// `capabilities` object; `Null` when the server omitted it.
+    capabilities: Value,
+    /// `serverInfo` object; `Null` when the server omitted it.
+    server_info: Value,
+}
+
+impl ServerHandshake {
+    /// Legacy servers can omit `protocolVersion` and `capabilities` or send
+    /// null for either. The result itself must still be an object.
+    fn parse(result: &Value) -> Result<Self, String> {
+        if !result.is_object() {
+            return Err("MCP initialize result must be an object".to_string());
+        }
+        let protocol_version = match result.get("protocolVersion") {
+            None | Some(Value::Null) => None,
+            Some(Value::String(v)) if SUPPORTED_PROTOCOL_VERSIONS.contains(&v.as_str()) => {
+                Some(v.clone())
+            }
+            Some(other) => {
+                let offered = other
+                    .as_str()
+                    .map_or_else(|| other.to_string(), str::to_string);
+                return Err(format!(
+                    "MCP server uses unsupported protocol version '{offered}' \
+                     (supported: {})",
+                    SUPPORTED_PROTOCOL_VERSIONS.join(", ")
+                ));
+            }
+        };
+        Ok(ServerHandshake {
+            protocol_version,
+            capabilities: result.get("capabilities").cloned().unwrap_or(Value::Null),
+            server_info: result.get("serverInfo").cloned().unwrap_or(Value::Null),
+        })
+    }
+
+    /// An explicit capability requires an object, even if it is empty.
+    /// Only servers without capabilities get the legacy fallback.
+    fn offers_tools(&self) -> bool {
+        self.capabilities.is_null() || self.capabilities["tools"].is_object()
+    }
+}
+
+/// Persistent connection to ONE MCP server (stdio transport).
 #[derive(Clone)]
 pub struct MCPClient {
     inner: Arc<Inner>,
-    /// rohe MCP-Tool-Definitionen
+    /// raw MCP tool definitions
     pub tools: Vec<Value>,
+    handshake: ServerHandshake,
 }
 
 impl MCPClient {
-    /// Startet den Server-Prozess und führt den Protokoll-Handshake aus.
+    /// Starts the server process and runs the protocol handshake.
     pub fn connect(
         command: &str,
         args: &[&str],
@@ -397,26 +474,47 @@ impl MCPClient {
         // Handshake: initialize -> initialized -> tools/list.
         let handshake_timeout =
             timeout_from_env("AGENTKIT_MCP_HANDSHAKE_TIMEOUT", HANDSHAKE_TIMEOUT);
-        inner
+        let init_result = inner
             .rpc(
                 "initialize",
                 json!({
-                    "protocolVersion": "2024-11-05",
+                    "protocolVersion": SUPPORTED_PROTOCOL_VERSIONS[0],
                     "capabilities": {},
                     "clientInfo": {"name": "agentkit-rs", "version": "0.1.0"},
                 }),
                 handshake_timeout,
             )
             .map_err(mit_kaltstart_hinweis)?;
+        let handshake = ServerHandshake::parse(&init_result)?;
         inner.notify("notifications/initialized", json!({}))?;
-        let tools = inner
-            .list_tools(handshake_timeout)
-            .map_err(mit_kaltstart_hinweis)?;
+        let tools = if handshake.offers_tools() {
+            inner
+                .list_tools(handshake_timeout)
+                .map_err(mit_kaltstart_hinweis)?
+        } else {
+            Vec::new()
+        };
 
         Ok(MCPClient {
             inner,
             tools: sanitize_tools(tools),
+            handshake,
         })
+    }
+
+    /// The supported protocol version returned by `initialize`, or `None` when omitted.
+    pub fn protocol_version(&self) -> Option<&str> {
+        self.handshake.protocol_version.as_deref()
+    }
+
+    /// The server's `capabilities` object from `InitializeResult` (`Null` if absent).
+    pub fn server_capabilities(&self) -> &Value {
+        &self.handshake.capabilities
+    }
+
+    /// The server's `serverInfo` object from `InitializeResult` (`Null` if absent).
+    pub fn server_info(&self) -> &Value {
+        &self.handshake.server_info
     }
 
     /// Komfort: verbindet anhand einer [`McpServerSpec`] (Config-Eintrag).
@@ -1630,6 +1728,42 @@ mod tests {
         pfad
     }
 
+    /// Two requests at once to one server: the server answers only after it has
+    /// read both, and in reverse order. Before the session lock was gone the
+    /// second request was never sent, so the first one timed out.
+    #[test]
+    #[cfg(unix)]
+    fn requests_to_one_server_run_in_parallel() {
+        let inner = Arc::new(fake_server(
+            r#"read -r a; read -r b
+printf '{"jsonrpc":"2.0","id":2,"result":{"n":2}}\n{"jsonrpc":"2.0","id":1,"result":{"n":1}}\n'; sleep 2"#,
+        ));
+        let call = |method: &'static str| {
+            let inner = inner.clone();
+            std::thread::spawn(move || inner.rpc(method, json!({}), Duration::from_secs(5)))
+        };
+        let first = call("a");
+        // The ids follow the order of sending; wait so that "a" is request 1.
+        std::thread::sleep(Duration::from_millis(200));
+        let second = call("b");
+        assert_eq!(first.join().unwrap().unwrap()["n"], 1);
+        assert_eq!(second.join().unwrap().unwrap()["n"], 2);
+    }
+
+    /// A server that prints non-JSON on stdout and never answers: the timeout
+    /// error says what was skipped, so the cause is not invisible.
+    #[test]
+    #[cfg(unix)]
+    fn timeout_error_names_skipped_stdout_lines() {
+        let inner = fake_server(r#"printf 'npm WARN banner\n'; sleep 2"#);
+        let err = inner
+            .rpc("tools/list", json!({}), Duration::from_millis(500))
+            .unwrap_err();
+        assert!(err.starts_with(TIMEOUT_MARKER), "{err}");
+        assert!(err.contains("1 stdout line(s)"), "{err}");
+        assert!(err.contains("npm WARN banner"), "{err}");
+    }
+
     /// Charakterisierung des Drahtformats des Clients: die exakten Zeilen von
     /// Handshake (`initialize`, `notifications/initialized`, `tools/list`) und
     /// `tools/call` — Schlüssel alphabetisch, kompakt, `id` fortlaufend ab 1.
@@ -1886,6 +2020,223 @@ printf '{{"jsonrpc":"2.0","id":2,"result":"zwei"}}\n'"#,
         let namen: Vec<&str> = hub.servers.iter().map(|s| s.name()).collect();
         assert_eq!(namen, ["a", "b", "c"]);
         assert!(hub.servers.iter().all(|s| s.error.is_some()));
+    }
+
+    /// Waits until `path` holds `lines` lines (the fake server writes them
+    /// asynchronously to the client's calls).
+    #[cfg(unix)]
+    fn wait_for_lines(path: &std::path::Path, lines: usize) -> Vec<String> {
+        let start = Instant::now();
+        loop {
+            let text = std::fs::read_to_string(path).unwrap_or_default();
+            if text.lines().count() >= lines || start.elapsed() > Duration::from_secs(10) {
+                return text.lines().map(str::to_owned).collect();
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    /// A timed-out request is followed by `notifications/cancelled` with its
+    /// `id`, so the server can stop the late work.
+    #[test]
+    #[cfg(unix)]
+    fn timeout_sends_cancelled_notification() {
+        let file = mitschnitt_datei("cancelled");
+        let inner = fake_server(&format!(
+            r#"read -r l; printf '%s\n' "$l" >> '{p}'
+read -r l; printf '%s\n' "$l" >> '{p}'"#,
+            p = file.display()
+        ));
+        let err = inner
+            .rpc("tools/call", json!({}), Duration::from_millis(200))
+            .unwrap_err();
+        assert!(err.starts_with(TIMEOUT_MARKER), "{err}");
+        let received = wait_for_lines(&file, 2);
+        std::fs::remove_file(&file).ok();
+        assert_eq!(
+            received[1..],
+            [
+                r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"reason":"timeout","requestId":1}}"#
+            ]
+        );
+    }
+
+    /// The MCP lifecycle forbids cancelling `initialize`: after its timeout
+    /// the server sees nothing but the request itself.
+    #[test]
+    #[cfg(unix)]
+    fn initialize_timeout_is_not_cancelled() {
+        let file = mitschnitt_datei("initialize");
+        let inner = fake_server(&format!(
+            r#"while IFS= read -r l; do printf '%s\n' "$l" >> '{p}'; done"#,
+            p = file.display()
+        ));
+        inner
+            .rpc("initialize", json!({}), Duration::from_millis(200))
+            .unwrap_err();
+        // Dropping closes stdin, the loop ends, and the drop waits for the exit.
+        drop(inner);
+        let received = std::fs::read_to_string(&file).unwrap();
+        std::fs::remove_file(&file).ok();
+        assert_eq!(received.lines().count(), 1, "{received}");
+    }
+
+    /// Dropping the session closes the server's stdin: a server that exits on
+    /// EOF is reaped well within the grace period.
+    #[test]
+    #[cfg(unix)]
+    fn drop_closes_stdin_and_waits_for_the_server() {
+        let file = mitschnitt_datei("eof");
+        let inner = fake_server(&format!(
+            r#"cat >/dev/null; echo exited >> '{p}'"#,
+            p = file.display()
+        ));
+        let start = Instant::now();
+        drop(inner);
+        assert!(start.elapsed() < SHUTDOWN_GRACE);
+        // The drop waited for the exit, so the line is there without polling.
+        let written = std::fs::read_to_string(&file).unwrap();
+        std::fs::remove_file(&file).ok();
+        assert_eq!(written.trim(), "exited");
+    }
+
+    /// A server that ignores the closed stdin is killed after the grace
+    /// period instead of being left behind as an orphan.
+    #[test]
+    #[cfg(unix)]
+    fn drop_kills_a_server_that_ignores_eof() {
+        let file = mitschnitt_datei("pid");
+        let inner = fake_server(&format!(
+            r#"echo $$ >> '{p}'; exec sleep 30"#,
+            p = file.display()
+        ));
+        let pid = wait_for_lines(&file, 1).remove(0);
+        std::fs::remove_file(&file).ok();
+        let alive = || {
+            Command::new("kill")
+                .args(["-0", &pid])
+                .stderr(Stdio::null())
+                .status()
+                .unwrap()
+                .success()
+        };
+        assert!(alive(), "fake server not running");
+        drop(inner);
+        assert!(!alive(), "server survived the drop");
+    }
+
+    #[test]
+    fn handshake_parse_keeps_the_announced_fields() {
+        let hs = ServerHandshake::parse(&json!({
+            "protocolVersion": "2024-11-05",
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "demo", "version": "1.2"},
+        }))
+        .unwrap();
+        assert_eq!(hs.protocol_version.as_deref(), Some("2024-11-05"));
+        assert_eq!(hs.capabilities, json!({"tools": {}}));
+        assert_eq!(hs.server_info["name"], "demo");
+        assert!(hs.offers_tools());
+    }
+
+    #[test]
+    fn handshake_parse_rejects_an_unsupported_version() {
+        let err = ServerHandshake::parse(&json!({"protocolVersion": "2025-11-25"})).unwrap_err();
+        assert_eq!(
+            err,
+            "MCP server uses unsupported protocol version '2025-11-25' (supported: 2024-11-05)"
+        );
+        let err = ServerHandshake::parse(&json!({"protocolVersion": 20241105})).unwrap_err();
+        assert!(
+            err.contains("unsupported protocol version '20241105'"),
+            "{err}"
+        );
+    }
+
+    /// Lenient: an empty result (what many hand-written servers send) still connects
+    /// and keeps asking for tools, as before the result was evaluated.
+    #[test]
+    fn handshake_parse_accepts_missing_version_and_capabilities() {
+        let hs = ServerHandshake::parse(&json!({})).unwrap();
+        assert_eq!(hs, ServerHandshake::default());
+        assert!(hs.offers_tools());
+        let hs = ServerHandshake::parse(&json!({"protocolVersion": null})).unwrap();
+        assert_eq!(hs.protocol_version, None);
+    }
+
+    #[test]
+    fn handshake_without_tools_capability_skips_tool_listing() {
+        let no_tools = ServerHandshake::parse(&json!({"capabilities": {"prompts": {}}})).unwrap();
+        assert!(!no_tools.offers_tools());
+        let empty = ServerHandshake::parse(&json!({"capabilities": {}})).unwrap();
+        assert!(!empty.offers_tools());
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn connect_rejects_a_server_with_an_unsupported_protocol_version() {
+        let script = r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2025-11-25","capabilities":{"tools":{}}}}';;
+    *) exit 1;;
+  esac
+done"#;
+        let err = MCPClient::connect("sh", &["-c", script], None)
+            .err()
+            .expect("handshake must fail");
+        assert!(
+            err.contains("unsupported protocol version '2025-11-25'"),
+            "{err}"
+        );
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn connect_stores_the_initialize_result() {
+        let script = r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"demo"}}}';;
+    *'"method":"tools/list"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo"}]}}';;
+  esac
+done"#;
+        let client = MCPClient::connect("sh", &["-c", script], None).unwrap();
+        assert_eq!(client.protocol_version(), Some("2024-11-05"));
+        assert_eq!(
+            client.server_capabilities(),
+            &json!({"tools": {"listChanged": false}})
+        );
+        assert_eq!(client.server_info(), &json!({"name": "demo"}));
+        assert_eq!(client.tools.len(), 1);
+    }
+
+    /// The server declares capabilities without `tools`: no `tools/list` goes out
+    /// (this server dies on one, which would fail the handshake) and the tool list
+    /// stays empty.
+    #[test]
+    #[cfg(unix)]
+    fn connect_skips_tools_list_when_the_server_declares_no_tools() {
+        let script = r#"while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"protocolVersion":"2024-11-05","capabilities":{"prompts":{}}}}';;
+    *'"method":"notifications/initialized"'*) ;;
+    *) exit 1;;
+  esac
+done"#;
+        let client = MCPClient::connect("sh", &["-c", script], None).unwrap();
+        assert!(client.tools.is_empty());
+        assert!(client.schemas().is_empty());
+        assert_eq!(client.server_capabilities(), &json!({"prompts": {}}));
+    }
+
+    #[test]
+    fn malformed_initialize_result_cannot_enable_tool_listing() {
+        for result in [json!(null), json!([]), json!("ok")] {
+            assert!(ServerHandshake::parse(&result).is_err());
+        }
+        for caps in [json!({"tools": false}), json!({"tools": null}), json!([])] {
+            let hs = ServerHandshake::parse(&json!({"capabilities": caps})).unwrap();
+            assert!(!hs.offers_tools());
+        }
     }
 
     /// A server decides the function names and descriptions the model sees:

@@ -61,12 +61,16 @@ pub(crate) enum RpcError {
 struct Pending {
     waiters: HashMap<u64, Sender<Value>>,
     closed: bool,
+    /// Invalid protocol lines skipped by the reader: how many, and the
+    /// first one (cut short) as a clue for the error text of a failed request.
+    invalid: Option<(usize, String)>,
 }
 
 /// Die eine Seite einer JSON-RPC-Leitung: schreibt (unter einem Lock, weil
 /// mehrere Threads senden dürfen) und stellt eigene Anfragen.
 pub(crate) struct Peer {
-    out: Mutex<Box<dyn Write + Send>>,
+    /// `None` once [`Peer::close`] dropped the writer.
+    out: Mutex<Option<Box<dyn Write + Send>>>,
     next_id: AtomicU64,
     /// Geteilt mit dem Lese-Thread — nur das, nicht der ganze `Peer`: hielte
     /// der Lese-Thread den Schreiber am Leben, sähe ein Kindprozess nach dem
@@ -77,19 +81,36 @@ pub(crate) struct Peer {
 impl Peer {
     pub(crate) fn new(out: impl Write + Send + 'static) -> Self {
         Peer {
-            out: Mutex::new(Box::new(out)),
+            out: Mutex::new(Some(Box::new(out))),
             next_id: AtomicU64::new(1),
             pending: Arc::default(),
         }
     }
 
     pub(crate) fn send(&self, msg: &Value) -> io::Result<()> {
-        write_line(&mut *self.out.lock().unwrap(), msg)
+        match self.out.lock().unwrap().as_mut() {
+            Some(out) => write_line(out, msg),
+            None => Err(io::ErrorKind::BrokenPipe.into()),
+        }
+    }
+
+    /// Drops the writer. For a child process that closes its stdin, the
+    /// signal to shut down; later sends fail, so requests end with
+    /// [`RpcError::Closed`].
+    pub(crate) fn close(&self) {
+        *self.out.lock().unwrap() = None;
     }
 
     /// Die `id`, die die nächste eigene Anfrage bekommt.
     pub(crate) fn next_id(&self) -> u64 {
         self.next_id.load(Ordering::SeqCst)
+    }
+
+    /// How many invalid protocol lines the other side wrote (the reader
+    /// skips them), with the first one cut to 80 characters. `None` if there
+    /// was none.
+    pub(crate) fn invalid_lines(&self) -> Option<(usize, String)> {
+        self.pending.lock().unwrap().invalid.clone()
     }
 
     /// Eine eigene Anfrage — blockiert bis zur Antwort mit derselben `id`,
@@ -100,6 +121,18 @@ impl Peer {
         method: &str,
         params: Value,
         frist: Option<Duration>,
+    ) -> Result<Value, RpcError> {
+        self.request_with_timeout_handler(method, params, frist, |_| {})
+    }
+
+    /// The handler gets the id allocated for this request, after its waiter
+    /// has been removed. Peeking at the counter would race with other senders.
+    pub(crate) fn request_with_timeout_handler(
+        &self,
+        method: &str,
+        params: Value,
+        frist: Option<Duration>,
+        on_timeout: impl FnOnce(u64),
     ) -> Result<Value, RpcError> {
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let (tx, rx) = channel();
@@ -122,6 +155,7 @@ impl Peer {
                     // Austragen, damit eine späte Antwort ins Leere geht statt
                     // an einen Kanal, den niemand mehr liest.
                     self.pending.lock().unwrap().waiters.remove(&id);
+                    on_timeout(id);
                     return Err(RpcError::Timeout);
                 }
                 Err(RecvTimeoutError::Disconnected) => return Err(RpcError::Closed),
@@ -157,7 +191,7 @@ fn read_bounded_line(input: &mut impl BufRead, buf: &mut Vec<u8>, max: usize) ->
 /// Reads lines of the other side on a thread of its own. A response (no
 /// `method`) goes to the request waiting with its `id`, or nowhere when nobody
 /// waits; requests and notifications of the other side go to `inbound`, without
-/// `inbound` they are dropped. Invalid lines are skipped. A bounded `inbound`
+/// `inbound` they are dropped. Invalid lines are skipped and counted. A bounded `inbound`
 /// holds the reader back while it is full, so a flooding peer is slowed down
 /// instead of filling memory.
 ///
@@ -189,7 +223,24 @@ fn spawn_reader_limited(
             if Arc::strong_count(&pending) == 1 {
                 break;
             }
-            let Ok(msg) = serde_json::from_slice::<Value>(&line) else {
+            // Some servers log JSON on stdout. A log entry can share a request
+            // id, but it must never consume the waiter for the real reply.
+            let parsed = serde_json::from_slice::<Value>(&line).ok();
+            let Some(msg) = parsed.filter(|msg| {
+                msg.get("method").is_some()
+                    || (msg.get("id").is_some()
+                        && (msg.get("result").is_some() != msg.get("error").is_some()))
+            }) else {
+                let text = String::from_utf8_lossy(&line);
+                let line = text.trim_end_matches(['\r', '\n']);
+                if !line.trim().is_empty() {
+                    pending
+                        .lock()
+                        .unwrap()
+                        .invalid
+                        .get_or_insert_with(|| (0, line.chars().take(80).collect()))
+                        .0 += 1;
+                }
                 continue;
             };
             if msg.get("method").is_none() {
@@ -362,6 +413,84 @@ mod tests {
             );
             std::thread::sleep(Duration::from_millis(5));
         }
+    }
+
+    /// Writer that raises a flag when it is dropped, i.e. when the pipe it
+    /// stands for would be closed.
+    struct DropFlag(Arc<std::sync::atomic::AtomicBool>);
+    impl Write for DropFlag {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+    impl Drop for DropFlag {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// `close` releases the writer, and later requests fail at once instead of
+    /// waiting for their deadline.
+    #[test]
+    fn close_drops_the_writer_and_fails_later_requests() {
+        let dropped = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let peer = Peer::new(DropFlag(dropped.clone()));
+        peer.close();
+        assert!(dropped.load(Ordering::SeqCst));
+        let start = Instant::now();
+        assert_eq!(
+            peer.request("a", json!({}), Some(Duration::from_secs(30))),
+            Err(RpcError::Closed)
+        );
+        assert!(start.elapsed() < Duration::from_secs(5));
+        assert!(peer.send(&notification("x", json!({}))).is_err());
+    }
+
+    #[test]
+    fn timeout_handler_gets_the_id_on_the_wire() {
+        let (peer, _input, output) = leitung();
+        let mut cancelled = None;
+        let result =
+            peer.request_with_timeout_handler("a", json!({}), Some(Duration::ZERO), |id| {
+                cancelled = Some(id);
+            });
+        assert_eq!(result, Err(RpcError::Timeout));
+        let sent = output.recv_timeout(Duration::from_secs(10)).unwrap();
+        assert_eq!(cancelled, sent["id"].as_u64());
+    }
+
+    /// Lines that are not JSON are counted with the first one cut short; blank
+    /// lines do not count, and valid answers still arrive.
+    #[test]
+    fn invalid_lines_are_counted() {
+        let (peer, ein, aus) = leitung();
+        assert_eq!(peer.invalid_lines(), None);
+        let peer2 = peer.clone();
+        let own = std::thread::spawn(move || peer2.request("a", json!({}), None));
+        let id = aus.recv_timeout(Duration::from_secs(10)).unwrap()["id"].clone();
+        let long = "x".repeat(200);
+        ein.send(format!("\n{long}\nnot json either\n").into_bytes())
+            .unwrap();
+        ein.send(zeile(json!({"jsonrpc": "2.0", "id": id, "result": 1})))
+            .unwrap();
+        assert_eq!(own.join().unwrap(), Ok(json!(1)));
+        assert_eq!(peer.invalid_lines(), Some((2, "x".repeat(80))));
+    }
+
+    #[test]
+    fn json_log_with_a_matching_id_does_not_consume_the_reply() {
+        let (peer, input, output) = leitung();
+        let other = peer.clone();
+        let call = std::thread::spawn(move || other.request("a", json!({}), None));
+        let id = output.recv_timeout(Duration::from_secs(10)).unwrap()["id"].clone();
+        input.send(zeile(json!({"id": id, "log": "busy"}))).unwrap();
+        input.send(zeile(result_msg(&id, json!("ok")))).unwrap();
+        drop(input);
+        assert_eq!(call.join().unwrap(), Ok(json!("ok")));
+        assert_eq!(peer.invalid_lines().unwrap().0, 1);
     }
 
     /// A line over the cap ends the reader like a closed connection: the
