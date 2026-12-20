@@ -68,9 +68,7 @@ fn mcp_text(result: &Value) -> String {
     text
 }
 
-/// Longest tool name accepted from a server (the OpenAI function-name limit).
-/// The `mcp__<server>__` prefix is added on top, so a name at the limit can
-/// still exceed it once registered; that case is not handled here.
+/// The model sees the complete function name, including any server prefix.
 const MAX_TOOL_NAME_CHARS: usize = 64;
 
 /// Longest tool description kept; the text is sent to the model on every call.
@@ -82,6 +80,14 @@ fn is_function_name_part(s: &str) -> bool {
         .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-')
 }
 
+/// Only ASCII is allowed, so the byte count is also the character count.
+fn fits_function_name(prefix: &str, name: &str) -> bool {
+    !name.is_empty()
+        && prefix.len() + name.len() <= MAX_TOOL_NAME_CHARS
+        && is_function_name_part(prefix)
+        && is_function_name_part(name)
+}
+
 /// Keeps what a server announces fit for the function schema: a tool whose name
 /// is empty, too long or has characters outside `[A-Za-z0-9_-]` is dropped (the
 /// API rejects such a function name and with it every request, not just that
@@ -89,12 +95,7 @@ fn is_function_name_part(s: &str) -> bool {
 fn sanitize_tools(tools: Vec<Value>) -> Vec<Value> {
     tools
         .into_iter()
-        .filter(|t| {
-            let name = tool_name(t);
-            !name.is_empty()
-                && name.chars().count() <= MAX_TOOL_NAME_CHARS
-                && is_function_name_part(name)
-        })
+        .filter(|t| fits_function_name("", tool_name(t)))
         .map(|mut t| {
             if let Some(Value::String(d)) = t.get_mut("description") {
                 *d = truncate(d, MAX_TOOL_DESCRIPTION_CHARS);
@@ -426,7 +427,13 @@ impl MCPClient {
         } else {
             Some(spec.env.as_slice())
         };
-        MCPClient::connect(&spec.command, &args, env_ref)
+        let mut client = MCPClient::connect(&spec.command, &args, env_ref)?;
+        // Filter before the hub builds its tool list and its active set.
+        let prefix = mcp_prefix(&spec.name);
+        client
+            .tools
+            .retain(|t| fits_function_name(&prefix, tool_name(t)));
+        Ok(client)
     }
 
     pub fn schemas(&self) -> Vec<Value> {
@@ -444,7 +451,7 @@ impl MCPClient {
     pub fn register(&self, registry: &mut ToolRegistry, prefix: &str, keep: &BTreeSet<String>) {
         for t in &self.tools {
             let name = tool_name(t).to_string();
-            if !keep.contains(&name) {
+            if !keep.contains(&name) || !fits_function_name(prefix, &name) {
                 continue;
             }
             let description = t
@@ -1921,5 +1928,14 @@ done"#;
         let names: Vec<_> = client.tools.iter().map(tool_name).collect();
         assert_eq!(names, ["ok"]);
         assert_eq!(client.schemas().len(), 1);
+    }
+
+    #[test]
+    fn function_name_limit_includes_the_server_prefix() {
+        let prefix = mcp_prefix("demo");
+        let name = "a".repeat(MAX_TOOL_NAME_CHARS - prefix.len());
+        assert!(fits_function_name(&prefix, &name));
+        assert!(!fits_function_name(&prefix, &format!("{name}a")));
+        assert!(!fits_function_name("bad prefix", "echo"));
     }
 }
