@@ -9,17 +9,20 @@
 //! registered after [`CodingTools::with_background_shells`](super::CodingTools::with_background_shells).
 
 use super::{drain, kill_tree, shell_command, spawn_piped, teile_ausgabe, Ausgabe};
-use super::{CodingTools, SHELL_OUTPUT_BUDGET};
+use super::{CodingTools, LESER_FRIST, SHELL_OUTPUT_BUDGET};
 use std::process::Child;
 use std::sync::{Arc, Mutex};
+use std::thread::JoinHandle;
 
 /// Running shells per tool set. A hard limit instead of a queue: a model that
 /// starts shells in a loop gets told to stop one first.
 const MAX_RUNNING: usize = 8;
 
 struct BackgroundShell {
+    id: usize,
     command: String,
     child: Child,
+    readers: Option<[JoinHandle<()>; 2]>,
     out: Arc<Mutex<Ausgabe>>,
     err: Arc<Mutex<Ausgabe>>,
 }
@@ -42,6 +45,19 @@ impl BackgroundShell {
         line.chars().take(60).collect()
     }
 
+    /// The child can exit before the readers have copied the last bytes.
+    /// As in run_shell, bound the wait in case a descendant keeps a pipe open.
+    fn finish_reading(&mut self) {
+        use std::time::Instant;
+
+        if let Some(readers) = self.readers.take() {
+            let deadline = Instant::now() + LESER_FRIST;
+            while !readers.iter().all(JoinHandle::is_finished) && Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(2));
+            }
+        }
+    }
+
     /// Output since the previous call, formatted like a `run_shell` result.
     /// Taking the buffers empties them, so every poll shows only what is new.
     fn take_output(&self) -> String {
@@ -60,6 +76,7 @@ impl BackgroundShell {
 /// the agent that started it. A hard `process::exit` skips this.
 #[derive(Default)]
 pub(super) struct BackgroundShells {
+    last_id: usize,
     jobs: Vec<BackgroundShell>,
 }
 
@@ -81,27 +98,39 @@ impl CodingTools {
             return Ok(refused);
         }
         let mut shells = self.shells.lock().unwrap();
-        let ended = shells.jobs.iter_mut().filter_map(|j| j.exit_code()).count();
-        if shells.jobs.len() - ended >= MAX_RUNNING {
-            return Ok(format!(
-                "ERROR: {MAX_RUNNING} background shells are already running. \
-                 Stop one with shell_stop first."
-            ));
-        }
+        // Bound exited jobs too: each can retain two large output buffers.
+        // Evict the oldest finished job only after the new spawn succeeds.
+        let reclaim = if shells.jobs.len() >= MAX_RUNNING {
+            let Some(i) = shells.jobs.iter_mut().position(|j| j.exit_code().is_some()) else {
+                return Ok(format!(
+                    "ERROR: {MAX_RUNNING} background shells are already running. \
+                     Stop one with shell_stop first."
+                ));
+            };
+            Some(i)
+        } else {
+            None
+        };
         let mut cmd = shell_command(command);
         cmd.current_dir(&self.inner.workspace);
         let mut child = spawn_piped(&mut cmd)?;
-        let (_, out) = drain(child.stdout.take());
-        let (_, err) = drain(child.stderr.take());
+        let (stdout, out) = drain(child.stdout.take());
+        let (stderr, err) = drain(child.stderr.take());
+        if let Some(i) = reclaim {
+            shells.jobs.remove(i);
+        }
+        shells.last_id += 1;
+        let id = shells.last_id;
         shells.jobs.push(BackgroundShell {
+            id,
             command: command.to_string(),
             child,
+            readers: Some([stdout, stderr]),
             out,
             err,
         });
         Ok(format!(
-            "started shell-{}. Poll it with shell_output, end it with shell_stop.",
-            shells.jobs.len()
+            "started shell-{id}. Poll it with shell_output, end it with shell_stop."
         ))
     }
 
@@ -113,7 +142,10 @@ impl CodingTools {
         };
         let state = match job.exit_code() {
             None => "running".to_string(),
-            Some(code) => format!("exited, exit={code}"),
+            Some(code) => {
+                job.finish_reading();
+                format!("exited, exit={code}")
+            }
         };
         Ok(format!(
             "{id} `{}`: {state}\n{}",
@@ -136,6 +168,7 @@ impl CodingTools {
                 "stopped".to_string()
             }
         };
+        job.finish_reading();
         Ok(format!(
             "{id} `{}`: {state}\n{}",
             job.label(),
@@ -147,7 +180,7 @@ impl CodingTools {
 /// `shell-N` -> the N-th started shell.
 fn find<'a>(shells: &'a mut BackgroundShells, id: &str) -> Option<&'a mut BackgroundShell> {
     let n: usize = id.strip_prefix("shell-")?.parse().ok()?;
-    shells.jobs.get_mut(n.checked_sub(1)?)
+    shells.jobs.iter_mut().find(|job| job.id == n)
 }
 
 fn unknown(id: &str) -> String {
@@ -245,6 +278,24 @@ mod tests {
         // A second stop must not signal the already reaped process again.
         let twice = t.shell_stop("shell-1").unwrap();
         assert!(twice.contains("had already exited"), "{twice}");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn finished_jobs_are_evicted_without_reusing_ids() {
+        let t = tools("evict");
+        t.shell_start(long_running()).unwrap();
+        for n in 2..=MAX_RUNNING + 1 {
+            let id = format!("shell-{n}");
+            let started = t.shell_start("echo final").unwrap();
+            assert!(started.starts_with(&format!("started {id}.")), "{started}");
+            let seen = poll_until(&t, &id, |s| s.contains("exited"));
+            assert!(seen.contains("--- STDOUT ---\nfinal"), "{seen}");
+        }
+        assert_eq!(t.shells.lock().unwrap().jobs.len(), MAX_RUNNING);
+        assert!(t.shell_output("shell-1").unwrap().contains(": running"));
+        assert!(t.shell_output("shell-2").unwrap().starts_with("ERROR:"));
+        assert!(t.shell_output("shell-3").unwrap().contains("exited"));
     }
 
     #[test]

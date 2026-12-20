@@ -656,7 +656,9 @@ sonst:
   `shell_start` goes through the same guardrails, protected paths and approval as `run_shell`.
   Off by default so the tool list the model sees stays unchanged; switched by an environment
   variable instead of a flag for the same reason as `AGENTKIT_HOOKS`: every build path reads
-  it, and the CLI help and completions stay as they are. At most 8 shells run per tool set.
+  it, and the CLI help and completions stay as they are. Each tool set keeps up to 8 shells.
+  Starting another evicts the oldest finished shell and its unread output. If all 8 are
+  running, stop one first. Shell IDs are never reused within a tool set.
   The table is shared by all clones of `CodingTools` (a sub-agent can poll its parent's
   server); when the last clone is dropped, still-running shells are killed. A hard
   `process::exit` (second Ctrl-C, `--timeout` watchdog) skips that. Hooks and `--dry-run`
