@@ -654,7 +654,7 @@ fn tool_kind(name: &str) -> &'static str {
         | "git_show" | "read_skill" | "list_skills" | "recall" => "read",
         "grep" | "glob_files" => "search",
         "write_file" | "edit_file" => "edit",
-        "run_shell" => "execute",
+        "run_shell" | "shell_start" => "execute",
         "update_plan" => "think",
         _ => "other",
     }

@@ -663,6 +663,20 @@ sonst:
   Klon (Sub-Agenten, Schwarm, Work). Übergeben wird über `AGENTKIT_HOOKS` statt über
   `CodingAgentConfig`: jeder Bauweg liest dieselbe Umgebung, genau wie bei `AGENTKIT_ALLOW`.
   Nie aus dem Repository geladen: ein Hook führt Code ohne Rückfrage aus.
+- **Background shells** (`src/coding/shells.rs`, opt-in, no Python counterpart). With
+  `AGENTKIT_BACKGROUND_SHELLS=1` the coding tools add `shell_start` (a long-running command such
+  as a dev server or watcher; returns `shell-N` at once), `shell_output` (running or exit code,
+  plus only the output since the last call) and `shell_stop` (kills the whole process tree).
+  `shell_start` goes through the same guardrails, protected paths and approval as `run_shell`.
+  Off by default so the tool list the model sees stays unchanged; switched by an environment
+  variable instead of a flag for the same reason as `AGENTKIT_HOOKS`: every build path reads
+  it, and the CLI help and completions stay as they are. Each tool set keeps up to 8 shells.
+  Starting another evicts the oldest finished shell and its unread output. If all 8 are
+  running, stop one first. Shell IDs are never reused within a tool set.
+  The table is shared by all clones of `CodingTools` (a sub-agent can poll its parent's
+  server); when the last clone is dropped, still-running shells are killed. A hard
+  `process::exit` (second Ctrl-C, `--timeout` watchdog) skips that. Hooks and `--dry-run`
+  treat the three tools like any other coding tool.
 - **Native Anthropic-Anbindung** (`AnthropicLlm` in `src/llm/anthropic.rs`, `--provider
   anthropic`, kein Python-Pendant). Kein OpenAI-Shim, sondern die Messages API direkt —
   weil erst sie drei Dinge liefert, auf die ein Agent-Loop angewiesen ist: Prompt-Caching
