@@ -212,3 +212,38 @@ fn json_retry_with_session_starts_from_original_state() {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[cfg(feature = "ctxman")]
+#[test]
+fn json_retry_keeps_rejected_turns_out_of_the_context_snapshot() {
+    let dir = tmp("json_retry_ctx");
+    let o = agentkit(
+        &dir,
+        &[
+            "--demo",
+            "--ctx",
+            "context",
+            "--session",
+            "session.json",
+            "--format",
+            "json",
+            "--json-retries",
+            "2",
+            "-p",
+            "snapshot retry marker",
+        ],
+    );
+    assert_eq!(o.status.code(), Some(4), "{}", stderr(&o));
+    let bytes = std::fs::read(dir.join("context/snapshot.json")).unwrap();
+    let snapshot: serde_json::Value = serde_json::from_slice(&bytes).unwrap();
+    let users: Vec<_> = snapshot["segments"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|s| s["kind"] == "user_msg")
+        .map(|s| s["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(users.len(), 1, "{users:?}");
+    assert!(users[0].contains("kein gültiges JSON"), "{users:?}");
+    std::fs::remove_dir_all(&dir).ok();
+}

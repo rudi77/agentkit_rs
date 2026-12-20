@@ -380,6 +380,14 @@ fn run_job(args: &Args, pal: Pal, task: &str, env: &JobEnv) -> JobResult {
             Some(f) => format!("{task}\n\n{f}"),
             None => task.to_string(),
         };
+        // drive() normally saves ctxman after each run. A retry would then
+        // resume the rejected turn even though the session JSON is unchanged.
+        #[cfg(feature = "ctxman")]
+        let save_snapshot = agent
+            .context
+            .as_mut()
+            .filter(|_| attempt < attempts)
+            .map(agentkit::ManagedContext::defer_snapshot);
         let (agent, final_, hard_error, usage) = run_task(
             agent,
             &prompt,
@@ -413,6 +421,12 @@ fn run_job(args: &Args, pal: Pal, task: &str, env: &JobEnv) -> JobResult {
         // original session state and must not see this attempt's history.
         let will_retry = attempt < attempts && matches!(validated, Some(Err(_)));
         if !will_retry {
+            #[cfg(feature = "ctxman")]
+            if let Some(save) = save_snapshot {
+                if let Err(e) = save() {
+                    eprintln!("[WARN] Could not save the context snapshot: {e}");
+                }
+            }
             if let Some(path) = args.session.as_deref() {
                 save_session(&agent, path);
             }
