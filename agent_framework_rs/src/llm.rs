@@ -244,6 +244,30 @@ impl Llm for SwitchLlm {
 #[cfg(feature = "openai")]
 pub use openai::{azure_from_env, openai_from_env, openai_responses_from_env, OpenAiLlm, WireApi};
 
+#[cfg(feature = "openai")]
+fn token_limit(name: &str, raw: &str) -> Result<Option<u64>, String> {
+    let raw = raw.trim();
+    if raw.is_empty() {
+        return Ok(None);
+    }
+    raw.parse::<u64>()
+        .ok()
+        .filter(|&n| n > 0)
+        .map(Some)
+        .ok_or_else(|| format!("{name} must be a positive integer"))
+}
+
+/// Check only the selected provider before automatic selection can fall
+/// through to a different provider on invalid request settings.
+#[cfg(feature = "openai")]
+pub fn validate_request_env(provider: &str) -> Result<(), String> {
+    match provider {
+        "azure" | "openai" | "openai/responses" => openai::RequestOptions::from_env().map(|_| ()),
+        "anthropic" => anthropic::max_tokens_from_env().map(|_| ()),
+        _ => Ok(()),
+    }
+}
+
 /// Lokaler Pseudo-Server für Tests der HTTP-Adapter: nimmt genau einen
 /// Request an, antwortet mit `body` und liefert Request-Pfad und JSON-Body.
 #[cfg(all(test, feature = "openai"))]
@@ -577,6 +601,65 @@ mod openai {
         (AZURE_OPENAI_*, --provider azure) nicht abgebildet. Entweder --wire-api chat \
         oder --provider openai mit OPENAI_BASE_URL auf die /openai/v1-Wurzel des Endpunkts";
 
+    #[derive(Debug, Default, PartialEq, serde::Serialize)]
+    pub(super) struct RequestOptions {
+        max_output_tokens: Option<u64>,
+        temperature: Option<f64>,
+        parallel_tool_calls: Option<bool>,
+    }
+
+    impl RequestOptions {
+        pub(super) fn from_env() -> Result<Self, String> {
+            Self::parse(
+                &std::env::var("OPENAI_MAX_OUTPUT_TOKENS").unwrap_or_default(),
+                &std::env::var("OPENAI_TEMPERATURE").unwrap_or_default(),
+                &std::env::var("OPENAI_PARALLEL_TOOL_CALLS").unwrap_or_default(),
+            )
+        }
+
+        fn parse(limit: &str, temp: &str, parallel: &str) -> Result<Self, String> {
+            let temperature = match temp.trim() {
+                "" => None,
+                value => Some(
+                    value
+                        .parse::<f64>()
+                        .ok()
+                        .filter(|t| (0.0..=2.0).contains(t))
+                        .ok_or("OPENAI_TEMPERATURE must be between 0 and 2")?,
+                ),
+            };
+            let parallel_tool_calls = match parallel.trim().to_ascii_lowercase().as_str() {
+                "" => None,
+                "true" | "1" => Some(true),
+                "false" | "0" => Some(false),
+                _ => return Err("OPENAI_PARALLEL_TOOL_CALLS must be true, false, 1 or 0".into()),
+            };
+            Ok(Self {
+                max_output_tokens: token_limit("OPENAI_MAX_OUTPUT_TOKENS", limit)?,
+                temperature,
+                parallel_tool_calls,
+            })
+        }
+
+        fn apply(&self, body: &mut Value, wire: WireApi) {
+            if let Some(limit) = self.max_output_tokens {
+                let key = match wire {
+                    WireApi::Responses => "max_output_tokens",
+                    _ => "max_completion_tokens",
+                };
+                body[key] = json!(limit);
+            }
+            if let Some(t) = self.temperature {
+                body["temperature"] = json!(t);
+            }
+            // Compaction and other tool-free requests must omit tool options.
+            let has_tools = body["tools"].as_array().is_some_and(|t| !t.is_empty());
+            if let Some(parallel) = self.parallel_tool_calls.filter(|_| has_tools) {
+                body["parallel_tool_calls"] = json!(parallel);
+            }
+        }
+    }
+
     /// Wickelt einen OpenAI-kompatiblen Endpunkt + Modell/Deployment.
     pub struct OpenAiLlm {
         /// OpenAI/kompatibel: die API-Wurzel (z. B. `https://api.openai.com/v1`),
@@ -594,6 +677,7 @@ mod openai {
         /// OpenAI/Azure Structured-Outputs- bzw. JSON-Mode-Erzwingung). Wird, falls
         /// gesetzt, unverändert in den Request-Body übernommen.
         response_format: Option<Value>,
+        request_options: RequestOptions,
         reasoning_effort: Option<(String, &'static str)>,
         /// Gesetzt, sobald der Endpunkt Function-Tools nur ohne Reasoning annimmt
         /// (siehe [`Failure::names_effort_400`]); ab dann geht `reasoning_effort: "none"` mit.
@@ -619,6 +703,7 @@ mod openai {
                 api_key: api_key.to_string(),
                 model: model.to_string(),
                 response_format: None,
+                request_options: RequestOptions::default(),
                 reasoning_effort: None,
                 no_reasoning: AtomicBool::new(false),
                 wire: WireApi::Chat,
@@ -745,10 +830,11 @@ mod openai {
             self.with_response_format(json!({"type": "json_object"}))
         }
 
-        fn with_env_reasoning_effort(mut self) -> Self {
+        fn with_env_settings(mut self) -> Result<Self, String> {
             let effort = std::env::var("OPENAI_REASONING_EFFORT").ok();
             self.set_reasoning_effort(effort.as_deref(), "OPENAI_REASONING_EFFORT");
-            self
+            self.request_options = RequestOptions::from_env()?;
+            Ok(self)
         }
 
         /// Setzt die Denktiefe aus dem CLI-Flag, falls es angegeben wurde.
@@ -794,7 +880,7 @@ mod openai {
             stream: bool,
         ) -> Value {
             if wire == WireApi::Responses {
-                return responses::body(
+                let mut body = responses::body(
                     &self.model,
                     messages,
                     tools,
@@ -802,6 +888,8 @@ mod openai {
                     self.response_format.as_ref(),
                     stream,
                 );
+                self.request_options.apply(&mut body, wire);
+                return body;
             }
             let mut body = json!({
                 "model": self.model,
@@ -824,6 +912,7 @@ mod openai {
                 // (ab 2024-09) und die gängigen lokalen Server verstehen sie.
                 body["stream_options"] = json!({"include_usage": true});
             }
+            self.request_options.apply(&mut body, wire);
             body
         }
 
@@ -1181,9 +1270,12 @@ mod openai {
             (self.wire == WireApi::Auto && self.wire() == WireApi::Responses).then(|| self.label())
         }
 
-        /// Die volle API-Wurzel, wie der Client sie nutzt — nur wenn das
-        /// Label davon etwas verschweigt (Zugangsdaten, Query-String).
+        /// Keep legacy cache keys for default requests. Explicit options
+        /// can change the answer even if the label and prompt stay identical.
         fn cache_identity(&self) -> Option<String> {
+            if self.request_options != RequestOptions::default() {
+                return Some(json!([self.base, self.query, self.request_options]).to_string());
+            }
             if self.azure {
                 return None;
             }
@@ -1235,8 +1327,7 @@ mod openai {
             &get("AZURE_OPENAI_DEPLOYMENT")?,
             &std::env::var("AZURE_OPENAI_API_VERSION").unwrap_or_else(|_| "2024-10-21".to_string()),
         );
-        llm.with_wire_api(WireApi::from_env()?)
-            .map(OpenAiLlm::with_env_reasoning_effort)
+        llm.with_wire_api(WireApi::from_env()?)?.with_env_settings()
     }
 
     /// Baut einen Standard-OpenAI-LLM (`OPENAI_API_KEY`, optional `OPENAI_MODEL`).
@@ -1262,7 +1353,7 @@ mod openai {
                 OpenAiLlm::openai(&key, &model)
             }
         };
-        llm.with_env_reasoning_effort().with_wire_api(wire)
+        llm.with_wire_api(wire)?.with_env_settings()
     }
 
     /// Anbieter `openai/responses`: der OpenAI-Pfad wie [`openai_from_env`],
@@ -1281,6 +1372,55 @@ mod openai {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn optional_request_values_are_validated_without_mutating_the_environment() {
+            let blank = RequestOptions::parse(" ", "", " ").unwrap();
+            assert_eq!(blank, RequestOptions::default());
+            for limit in ["0", "-1", "1.5", "18446744073709551616"] {
+                assert!(RequestOptions::parse(limit, "", "").is_err());
+            }
+            for temp in ["-0.1", "2.01", "NaN", "inf", "warm"] {
+                assert!(RequestOptions::parse("", temp, "").is_err());
+            }
+            assert!(RequestOptions::parse("", "", "maybe").is_err());
+            for temp in ["0", "2"] {
+                let opts = RequestOptions::parse(" 42 ", temp, " TRUE ").unwrap();
+                assert_eq!(opts.max_output_tokens, Some(42));
+                assert_eq!(opts.parallel_tool_calls, Some(true));
+            }
+        }
+
+        #[test]
+        fn request_options_follow_the_effective_wire_for_every_call() {
+            let tools = [json!({"type": "function", "function": {"name": "t"}})];
+            let mut llm = OpenAiLlm::openai("k", "m");
+            let default = llm.body(&[], Some(&tools), true);
+            assert!(default.get("max_completion_tokens").is_none());
+            assert!(default.get("temperature").is_none());
+            assert!(default.get("parallel_tool_calls").is_none());
+            assert!(llm.cache_identity().is_none());
+
+            llm.request_options = RequestOptions::parse("512", "0.25", "false").unwrap();
+            assert!(llm.cache_identity().is_some());
+            for wire in [WireApi::Chat, WireApi::Responses] {
+                for stream in [false, true] {
+                    let body = llm.body_for(wire, None, &[], Some(&tools), stream);
+                    assert_eq!(body["temperature"], 0.25);
+                    assert_eq!(body["parallel_tool_calls"], false);
+                    assert!(body.get("max_tokens").is_none());
+                    if wire == WireApi::Chat {
+                        assert_eq!(body["max_completion_tokens"], 512);
+                        assert!(body.get("max_output_tokens").is_none());
+                    } else {
+                        assert_eq!(body["max_output_tokens"], 512);
+                        assert!(body.get("max_completion_tokens").is_none());
+                    }
+                    let bare = llm.body_for(wire, None, &[], None, stream);
+                    assert!(bare.get("parallel_tool_calls").is_none());
+                }
+            }
+        }
 
         /// `compatible()` hängt genau `/chat/completions` an die Base-URL an
         /// (Schrägstrich am Ende wird toleriert) und merkt sich Modell + Key.

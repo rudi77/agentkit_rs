@@ -102,6 +102,9 @@ Ausprobieren, aber nicht „intelligent“. Für echte Arbeit brauchst du **Azur
 | `OPENAI_API_KEY` | aktiviert den OpenAI-Pfad |
 | `OPENAI_MODEL` | Modellname (Default `gpt-4o-mini`) |
 | `OPENAI_REASONING_EFFORT` | Optionale Denktiefe für OpenAI/Azure Chat Completions. `--reasoning-effort` hat Vorrang. |
+| `OPENAI_MAX_OUTPUT_TOKENS` | Positive integer for OpenAI and Azure. Chat Completions sends `max_completion_tokens`, Responses sends `max_output_tokens`. Older compatible servers may only accept `max_tokens`. |
+| `OPENAI_TEMPERATURE` | Number from 0 to 2 for OpenAI and Azure. Only set this for models that support it. |
+| `OPENAI_PARALLEL_TOOL_CALLS` | `true` or `false` (also `1` or `0`) for OpenAI and Azure requests with tools. This controls the model's response, independently of local tool execution. |
 | `OPENAI_BASE_URL` | aktiviert einen lokalen/kompatiblen Server (z. B. `http://localhost:11434/v1`); API-Key dann optional. Ein Query-String (`…/v1?x=1`) bleibt erhalten und steht hinter dem Pfad (`…/v1/chat/completions?x=1`). Statuszeile und `agentkit config show` zeigen die URL ohne Zugangsdaten (`user:pass@`) und ohne Query-String. |
 | `OPENAI_WIRE_API` | Leitungsformat des OpenAI-Pfads: `chat` (Default, `/chat/completions`) oder `responses` (`/responses`). `--wire-api` hat Vorrang. Ein anderer Wert bricht mit Exit 3 ab — aber nur, wenn der Lauf den OpenAI- oder Azure-Pfad baut; `--demo` und `--provider anthropic` stört er nicht. Der Azure-Pfad (`AZURE_OPENAI_*`) kennt nur `chat`: mit `responses` bricht er ebenfalls mit Exit 3 ab. |
 | `AZURE_OPENAI_API_KEY` | aktiviert den Azure-Pfad |
@@ -111,6 +114,7 @@ Ausprobieren, aber nicht „intelligent“. Für echte Arbeit brauchst du **Azur
 | `ANTHROPIC_API_KEY` | aktiviert den Anthropic-Pfad (native Messages API) |
 | `ANTHROPIC_MODEL` | Modellname (Default `claude-opus-5`) |
 | `ANTHROPIC_EFFORT` | optional: Denktiefe `low` \| `medium` \| `high` \| `xhigh` \| `max` |
+| `ANTHROPIC_MAX_TOKENS` | Positive integer overriding both Messages API defaults (64,000 for streaming and 16,000 for non-streaming requests such as compaction). |
 | `ANTHROPIC_BASE_URL` | optional: Proxy/Gateway statt `https://api.anthropic.com` |
 | `AGENTKIT_CONNECT_RETRY` | optional: seconds a model call keeps retrying while the connection itself fails (no HTTP answer, e.g. a VPN switch). Default off: three attempts, then exit 2. With a value, the gap between attempts grows up to 30 s, each pause prints a `[WAIT]` line on stderr (also with `-p`), and the stop button still works. Once the time is used up the run ends as before (exit 2). Provider replies (429, 5xx) keep their three attempts. |
 

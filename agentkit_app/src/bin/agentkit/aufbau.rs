@@ -70,13 +70,8 @@ pub(super) fn apply_wire_api(args: &Args) {
     }
 }
 
-/// Ein ungültiges `OPENAI_WIRE_API` — oder `responses` auf dem Azure-Pfad —
-/// beendet den Prozess (Exit 3), aber nur, wenn das LLM den OpenAI- oder
-/// Azure-Pfad nimmt. Sonst landete die automatische Auswahl still beim
-/// nächsten Anbieter oder im Demo-Modus. Welcher Pfad: wie
-/// [`agentkit::demo::build_llm_for_cli`] — Azure, sobald sein Key gesetzt ist.
-/// Läuft vor dem Lückentest des Hauptpfads (sonst hieße der Fehler „nicht
-/// eingerichtet") und in [`build_llm`] (auch für `agentkit work`).
+/// Fail before provider auto-selection could silently switch providers
+/// or fall back to demo on a bad wire format or request option.
 #[cfg(feature = "openai")]
 pub(super) fn exit_on_wire_api_error(provider: &str) {
     if let Err(e) = wire_api_error(provider) {
@@ -91,17 +86,21 @@ pub(super) fn exit_on_wire_api_error(provider: &str) {
 #[cfg(feature = "openai")]
 pub(super) fn wire_api_error(provider: &str) -> Result<(), String> {
     let set = |k: &str| std::env::var(k).is_ok();
-    let wire = agentkit::WireApi::from_env();
-    match provider {
-        "azure" => wire.and_then(agentkit::WireApi::check_azure),
-        "openai" => wire.map(|_| ()),
-        "openai/responses" => wire.and_then(agentkit::WireApi::check_responses_provider),
-        "anthropic" | "demo" => Ok(()),
-        // auto: Azure -> OpenAI -> Anthropic -> Demo.
-        _ if set("AZURE_OPENAI_API_KEY") => wire.and_then(agentkit::WireApi::check_azure),
-        _ if set("OPENAI_API_KEY") || set("OPENAI_BASE_URL") => wire.map(|_| ()),
-        _ => Ok(()),
+    let selected = match provider {
+        "auto" if set("AZURE_OPENAI_API_KEY") => "azure",
+        "auto" if set("OPENAI_API_KEY") || set("OPENAI_BASE_URL") => "openai",
+        "auto" if set("ANTHROPIC_API_KEY") => "anthropic",
+        other => other,
+    };
+    match selected {
+        "azure" => agentkit::WireApi::from_env()?.check_azure()?,
+        "openai" => {
+            agentkit::WireApi::from_env()?;
+        }
+        "openai/responses" => agentkit::WireApi::from_env()?.check_responses_provider()?,
+        _ => {}
     }
+    agentkit::llm::validate_request_env(selected)
 }
 
 /// `--model NAME` mit einem Namen aus dem `models`-Block der `config.json`:
