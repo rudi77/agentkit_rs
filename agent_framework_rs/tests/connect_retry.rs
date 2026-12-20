@@ -232,3 +232,15 @@ fn status_line_names_failure_count_wait_and_budget() {
     );
     assert_eq!(connect_retry_line(&serde_json::json!({})), None);
 }
+
+#[test]
+fn connect_pause_cannot_start_a_retry_after_the_budget_expires() {
+    let llm = ScriptedFailures::new(vec![CONNECT_ERROR]);
+    let mut agent = agent(llm.clone(), 500, Duration::from_millis(10));
+
+    let (out, _, error) = run_collecting(&mut agent, None);
+
+    assert_eq!(out, "(keine Antwort)");
+    assert_eq!(error, CONNECT_ERROR);
+    assert_eq!(llm.calls(), 1);
+}

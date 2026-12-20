@@ -1285,15 +1285,16 @@ impl Agent {
         let mut attempt = 0u32;
         let mut outage_since: Option<Instant> = None;
         let mut connect_failures = 0u32;
-        // After a connect pause, do not wait the regular backoff on top.
-        let mut already_waited = false;
         while attempt < 3 {
             // `retry_backoff_ms == 0` still means "do not wait at all" - the tests
             // rely on it, and neither a `Retry-After` nor the process-wide lock
             // may undo it.
-            if self.retry_backoff_ms > 0 && !std::mem::take(&mut already_waited) {
+            if self.retry_backoff_ms > 0 {
+                // A connect pause replaces the local backoff, but another agent
+                // may have received a Retry-After while we were asleep.
+                let after_connect = outage_since.filter(|_| is_connect_error(&last));
                 let mut warten = Duration::ZERO;
-                if attempt > 0 {
+                if attempt > 0 && after_connect.is_none() {
                     let backoff = self.retry_backoff_ms.saturating_mul(1u64 << (attempt - 1));
                     warten = match retry_after_ms(&last) {
                         // Ein Fenster jenseits der Obergrenze: weitere Versuche
@@ -1316,7 +1317,15 @@ impl Agent {
                 if let Some(rest) = rate_limit_remaining() {
                     warten = warten.max(rest);
                 }
+                if let Some(since) = after_connect {
+                    warten = warten.min(self.connect_retry_budget.saturating_sub(since.elapsed()));
+                }
                 if !warten.is_zero() && !warte_abbrechbar(warten, cancel) {
+                    return Err(last);
+                }
+                // The last pause can use up the entire budget. Starting a new
+                // connection here would add another full transport timeout.
+                if after_connect.is_some_and(|since| since.elapsed() >= self.connect_retry_budget) {
                     return Err(last);
                 }
             }
@@ -1365,7 +1374,6 @@ impl Agent {
                         if !warte_abbrechbar(pause, cancel) {
                             return Err(last);
                         }
-                        already_waited = true;
                         continue;
                     }
                     attempt += 1;
