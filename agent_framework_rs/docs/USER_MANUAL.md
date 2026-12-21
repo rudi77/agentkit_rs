@@ -602,8 +602,11 @@ agentkit --no-graph            # aus für diesen Lauf ("graph": false in config.
   `--memory FILE` option (a JSONL file read and written by the `remember` and
   `recall` tools) has been removed, as have the strategy flags `--react`,
   `--plan` and `--plain`. The CLI rejects them like any unknown option
-  (exit code 3). Use `-s react` or `-s plan_execute` instead of the strategy
-  flags, see [section 8](#8-strategien); `--mode plan` is a different feature.
+  (exit code 3). The strategy flags map one to one to strategy values with
+  the same behaviour: `--plan` → `-s plan` (asks for a numbered plan, only the
+  prompt preamble changes), `--plain` → `-s plain`, `--react` → `-s react`.
+  `-s plan_execute` is a different driver and `--mode plan` a different
+  feature, see [section 8](#8-strategien).
 
 - **Session-Persistenz** aktivierst du mit `--session FILE`: der Verlauf wird nach jedem
   Auftrag gespeichert und beim Start geladen — ein Absturz oder Neustart kostet höchstens

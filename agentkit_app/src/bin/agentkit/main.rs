@@ -165,6 +165,9 @@ fn main() -> std::io::Result<()> {
     // Versions-Argument ist nur das UNMITTELBAR folgende Token, wenn es nicht
     // mit `-` beginnt (sonst wäre `agentkit --upgrade --dry-run` mehrdeutig).
     if let Some(pos) = meta_option_pos(&argv, "--upgrade") {
+        if let Err(e) = args::check_option_names(&argv) {
+            args::exit_usage_error(&e);
+        }
         let gewuenscht = argv
             .get(pos + 1)
             .filter(|a| !a.starts_with('-'))
@@ -802,7 +805,11 @@ mod tests {
             ("fish", COMPLETIONS_FISH.to_string()),
             ("powershell", COMPLETIONS_PWSH.to_string()),
         ] {
-            let woerter = options_woerter(&text);
+            let mut woerter = options_woerter(&text);
+            // fish names long options as `-l NAME`.
+            if name == "fish" {
+                woerter.extend(fish_optionen());
+            }
             for option in ["--memory", "--react", "--plain", "--plan"] {
                 assert!(!woerter.contains(option), "{name} still offers '{option}'");
             }

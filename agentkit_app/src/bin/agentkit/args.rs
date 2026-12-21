@@ -184,8 +184,8 @@ impl Args {
     /// Setzt BEIDE Strategie-Felder aus einem Konfigurationswert: das Preamble
     /// (`strategy`) und den Ausführungs-Treiber (`run_strategy`). Eine Stelle
     /// für Flag und Profil, damit die zwei Felder nicht auseinanderlaufen —
-    /// z. B. muss ein explizites `-s react` ein `"strategy": "plan_execute"`
-    /// aus dem Profil vollständig überstimmen.
+    /// e.g. an explicit `-s react` must fully override a profile's
+    /// `"strategy": "plan_execute"`.
     fn set_strategy(&mut self, value: &str) {
         self.strategy = strategy_from_str(value);
         self.run_strategy = run_strategy_from_str(value);
@@ -221,10 +221,7 @@ impl Args {
     /// Exit 3 — ein Tippfehler in `--dry-run` darf nicht zu einem Lauf OHNE
     /// den Schutz führen, den der Nutzer verlangt hat.
     pub(super) fn parse_with(argv: &[String], base: Option<&serde_json::Value>) -> Args {
-        Args::try_parse_with(argv, base).unwrap_or_else(|e| {
-            eprintln!("[ERROR] {e}\n        Alle Optionen: agentkit --help");
-            std::process::exit(ExitCode::ContextError.code());
-        })
+        Args::try_parse_with(argv, base).unwrap_or_else(|e| exit_usage_error(&e))
     }
 
     /// Wie `parse`, mit einem Basis-Profil darunter — ein eigener Befehl
@@ -340,7 +337,7 @@ impl Args {
                 if arg.starts_with("-j") && arg[2..].parse::<usize>().is_ok() {
                     // `-j8` wie bei make/xargs, ohne Leerzeichen.
                     a.jobs = parse_jobs(&arg[2..]);
-                } else if arg.starts_with('-') && arg.len() > 1 && arg.parse::<f64>().is_err() {
+                } else if is_unknown_option(arg) {
                     // Abbruch statt Warnung: wer `--dry-rnu` tippt, bekäme sonst
                     // einen Lauf OHNE den verlangten Schutz — und Exit 0. Ein
                     // einzelnes `-` und negative Zahlen (`rechne -5 + 3`) bleiben
@@ -829,6 +826,49 @@ fn unbekannte_option(option: &str) -> String {
         .collect();
     let meldung = agentkit_app::optionen::unbekannte_option(option, &bekannte);
     format!("{meldung} (Gehört der Text zum Auftrag, ein `--` davor setzen.)")
+}
+
+/// Print a command-line error and exit with 3, the parser's exit code.
+pub(super) fn exit_usage_error(e: &str) -> ! {
+    eprintln!("[ERROR] {e}\n        Alle Optionen: agentkit --help");
+    std::process::exit(ExitCode::ContextError.code());
+}
+
+/// Check the option names of a raw `argv` the way [`Args::try_parse_with`]
+/// does: every option before `--` must be known, and an option that needs a
+/// value must get one. Process commands that run before the parser
+/// (`--upgrade`) call this first, so a bad command line fails with the
+/// parser's error instead of running them (`--memory --upgrade` once made
+/// `--upgrade` a file name; after #125 it would have started an update).
+pub(super) fn check_option_names(argv: &[String]) -> Result<(), String> {
+    let argv = normalize_args(argv);
+    let mut it = argv.iter().take_while(|a| *a != "--").peekable();
+    while let Some(arg) = it.next() {
+        if META_OPTIONEN.contains(&arg.as_str()) {
+            continue;
+        }
+        match finde(arg) {
+            Some(opt) if matches!(opt.wert, Pflicht) => {
+                if it.next().is_none() {
+                    return Err(format!("Option {arg} braucht einen Wert."));
+                }
+            }
+            Some(opt) if matches!(opt.wert, Optional) => {
+                it.next_if(|s| !s.starts_with('-'));
+            }
+            Some(_) => {}
+            None if is_unknown_option(arg) => return Err(unbekannte_option(arg)),
+            None => {}
+        }
+    }
+    Ok(())
+}
+
+/// A token that looks like an option but is none — the same rule as in
+/// [`Args::try_parse_with`]: `-j8`, a lone `-` and negative numbers are not.
+fn is_unknown_option(arg: &str) -> bool {
+    let jobs = arg.starts_with("-j") && arg[2..].parse::<usize>().is_ok();
+    !jobs && arg.starts_with('-') && arg.len() > 1 && arg.parse::<f64>().is_err()
 }
 
 /// Wo steht `flag` als OPTION im rohen `argv` — also vor `--` und nicht als
@@ -1633,6 +1673,30 @@ mod tests {
         assert!(nimm_option(&mut rest, "--dir").is_err());
     }
 
+    /// A command line the parser rejects never reaches `--upgrade`: the
+    /// parser's error wins. `--upgrade [VERSION]` alone stays valid.
+    #[test]
+    fn upgrade_needs_a_valid_command_line() {
+        let ok = |xs: &[&str]| check_option_names(&v(xs));
+        assert!(ok(&["--upgrade"]).is_ok());
+        assert!(ok(&["--upgrade", "0.34.0"]).is_ok());
+        assert!(ok(&[
+            "--upgrade",
+            "v0.34.0",
+            "--demo",
+            "-j8",
+            "--workspace=d",
+            "--",
+            "--bogus"
+        ])
+        .is_ok());
+        assert!(ok(&["--resume", "--upgrade"]).is_ok());
+        let e = ok(&["--memory", "--upgrade", "--demo"]).unwrap_err();
+        assert!(e.starts_with("Unbekannte Option --memory"), "{e}");
+        assert!(ok(&["--upgrade", "--dry-rnu"]).is_err());
+        assert!(ok(&["--upgrade", "-w"]).is_err());
+    }
+
     /// `-h`/`-V`/`--upgrade` gelten nur als Option — nicht hinter `--` und
     /// nicht als Wert einer anderen Option.
     #[test]
@@ -1732,6 +1796,8 @@ mod tests {
         (&["-s", "unsinn"], &[("strategy", "React"), ("run_strategy", "Direct(React)")]),
         // `plan` is no longer advertised, but still parsed.
         (&["-s", "plan"], &[("strategy", "Plan"), ("run_strategy", "Direct(Plan)")]),
+        // The last strategy wins, preamble and driver alike.
+        (&["-s", "plan", "-s", "react"], &[("strategy", "React"), ("run_strategy", "Direct(React)")]),
         (&["--agents", "a;b"], &[("agents", r#"Some("a;b")"#)]),
         (&["--agents-only"], &[("agents_only", "true")]),
         (&["--verify"], &[("verify", "true")]),

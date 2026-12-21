@@ -19,11 +19,12 @@ _agentkit() {
         _values 'acp-option' --listen --connect --dir
         return
     fi
-    if [[ "$prev" == "graph" ]]; then
+    # Only as the verb: after `-w graph`, `graph` is a directory name.
+    if [[ "$prev" == "graph" && $CURRENT -eq 3 ]]; then
         _values 'graph-unterkommando' status list show forget merge rename doctor trust promote
         return
     fi
-    if [[ "$prev" == "doctor" ]]; then
+    if [[ "$prev" == "doctor" && $CURRENT -eq 4 && "${words[2]}" == "graph" ]]; then
         _values 'doctor-option' --repair
         return
     fi
@@ -31,8 +32,8 @@ _agentkit() {
         '1:verb:(completions read-pdf config work viz graph workspace skills plugins mcp-serve acp run)'
         '-w[Arbeitsverzeichnis]:dir:_files -/'
         '--workspace[Arbeitsverzeichnis]:dir:_files -/'
-        '-s[Strategie]:strategy:(react plan_execute)'
-        '--strategy[Strategie]:strategy:(react plan_execute)'
+        '-s[Strategy]:strategy:(react plan_execute)'
+        '--strategy[Strategy]:strategy:(react plan_execute)'
         '--skills[Skills-Verzeichnis]:dir:_files -/'
         '--agents[Custom-Rollen-Verzeichnis]:dir:_files -/'
         '--agents-only[Rollen aus --agents ersetzen die eingebauten]'
