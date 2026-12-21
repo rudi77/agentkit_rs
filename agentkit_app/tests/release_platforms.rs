@@ -230,6 +230,35 @@ fn release_workflow_builds_and_checks_the_musl_target() {
 }
 
 #[test]
+fn release_workflow_checks_the_sandbox_in_the_musl_build() {
+    // #292: Landlock goes through libc syscall wrappers; the musl build must
+    // enforce `--sandbox` too. Fails only where the runner kernel has Landlock.
+    let yml = repo_file(".github/workflows/release.yml");
+    let check = pos(&yml, "name: musl binary enforces the sandbox");
+    assert!(pos(&yml, "name: Build") < check);
+    let step = &yml[check..];
+    let step = &step[..step.find("- name:").unwrap_or(step.len())];
+    assert!(step.contains("matrix.target == 'x86_64-unknown-linux-musl'"));
+    assert!(step.contains("--sandbox --demo"));
+    assert!(step.contains("/sys/kernel/security/lsm"));
+    assert!(step.contains("exit 1"));
+}
+
+#[test]
+fn cli_upgrade_keeps_a_musl_build_on_the_musl_asset() {
+    // #292: `agentkit --upgrade` must pass the libc of its own build to the
+    // asset choice; `fuehre_upgrade_aus` would pick the glibc asset on musl.
+    let src = repo_file("agentkit_app/src/bin/agentkit/verben.rs");
+    // The variant with the `upgrade` feature; the other one only refuses.
+    let start = pos(&src, "fn run_upgrade_cmd(gewuenscht");
+    let body = &src[start..];
+    let body = &body[..body.find("\n}\n").expect("end of run_upgrade_cmd")];
+    assert!(body.contains(r#"cfg!(target_env = "musl")"#));
+    assert!(body.contains("upgrade::upgrade_with_libc("));
+    assert!(!body.contains("fuehre_upgrade_aus("));
+}
+
+#[test]
 fn action_keeps_the_glibc_asset() {
     // #292: the Action stays on the glibc asset; the musl assets are for
     // manual downloads (e.g. Alpine).

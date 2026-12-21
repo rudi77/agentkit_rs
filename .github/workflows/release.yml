@@ -201,6 +201,24 @@ jobs:
             "/agentkit/${{ matrix.asset }}" --demo "Was ist 17 + 25?"
           echo "ok: static, starts on Alpine"
 
+      # The Landlock sandbox (`sandbox` feature) must also work in the musl
+      # build: `--sandbox` probes Landlock at start and exits 3 if it cannot
+      # be enforced. Run on the host, whose kernel is the one that matters; a
+      # runner kernel without Landlock only gives a warning, not a failure.
+      - name: musl binary enforces the sandbox
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        shell: bash
+        run: |
+          lsm="$(cat /sys/kernel/security/lsm 2>/dev/null || true)"
+          echo "LSMs: $lsm"
+          if ./staging/${{ matrix.asset }} --sandbox --demo "Was ist 2 + 2?" </dev/null; then
+            echo "ok: --sandbox starts in the musl build"
+          elif echo "$lsm" | grep -q landlock; then
+            echo "ERROR: kernel has Landlock, but the musl build cannot enforce --sandbox"; exit 1
+          else
+            echo "::warning::runner kernel without Landlock, musl --sandbox not checked"
+          fi
+
       # ctxman muss enthalten sein: ohne das Feature quittiert `--ctx` nur mit
       # einer Warnung — genau die darf nicht auftauchen, und der Snapshot muss da sein.
       - name: ctxman ist enthalten

@@ -128,10 +128,9 @@ git tag v0.11.0
 git push origin v0.11.0
 ```
 
-Pro Plattform gibt es **zwei Varianten** — derselbe Agent-Kern, nur ein anderer
-Feature-Satz:
+Each platform has **two variants**: the same agent core, only a different feature set:
 
-| Datei | Plattform | Features | Wofür |
+| File | Platform | Features | Use |
 |---|---|---|---|
 | `agentkit-windows-x86_64.exe`     | Windows | `tui pdf ctxman tiktoken graph work viz sandbox` | interactive daily use (incl. `agentkit --tui`) |
 | `agentkit-linux-x86_64`           | Linux   | `tui pdf ctxman tiktoken graph work viz sandbox` | same |
@@ -157,10 +156,14 @@ example, with BusyBox `wget` and `sha256sum` (no `curl` needed):
 ```sh
 asset=agentkit-cli-linux-x86_64-musl
 base=https://github.com/rudi77/agentkit_rs/releases/latest/download
-wget -q "$base/$asset" && wget -q "$base/SHA256SUMS"
-grep -E "[ *]$asset\$" SHA256SUMS | sha256sum -c -
-chmod +x "$asset" && mv "$asset" /usr/local/bin/agentkit
+wget -q "$base/$asset" && wget -q "$base/SHA256SUMS" &&
+  grep -E "[ *]$asset\$" SHA256SUMS > "$asset.sha256" &&
+  sha256sum -c "$asset.sha256" &&
+  chmod +x "$asset" && mv "$asset" /usr/local/bin/agentkit
 ```
+
+The chain stops at the first failing step: a download without a line in `SHA256SUMS` or
+with a wrong checksum is never made executable or installed.
 
 The GitHub Action (`action.yml`) keeps the glibc file for Linux runners.
 
