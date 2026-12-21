@@ -389,6 +389,35 @@ pub fn abort_merge(workspace: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The change from `from` to `to` as text: a `--stat` summary, then the
+/// patch. For the verifier of a git-isolated item, which does not see the
+/// item branch otherwise. External diff drivers and textconv filters are
+/// off: the text must come from Git itself, not from a program the
+/// repository configures.
+pub fn diff(workspace: &str, from: &str, to: &str) -> Result<String, String> {
+    let output = run(
+        workspace,
+        &[
+            "diff",
+            "--no-color",
+            "--no-ext-diff",
+            "--no-textconv",
+            "--stat",
+            "--patch",
+            from,
+            to,
+        ],
+    )?;
+    if output.status.success() {
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
+    } else {
+        Err(format!(
+            "diff {from}..{to} not available: {}",
+            shortest_line(&output.stderr)
+        ))
+    }
+}
+
 /// Dateien mit ungelöstem Merge-Konflikt (`git diff --name-only
 /// --diff-filter=U`) — nur während eines laufenden, noch nicht
 /// abgebrochenen Konflikts aussagekräftig.

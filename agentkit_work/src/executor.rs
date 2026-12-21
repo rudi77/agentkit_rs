@@ -370,12 +370,17 @@ impl PeerReviewRequest {
     /// does not contain it. The journal stores artifact paths relative to the
     /// project directory (`artifacts/W-1/A-1/…`); the brief names them below
     /// `artifacts_dir` so that `read_file` finds them from the workspace.
+    ///
+    /// `diff` is the change of the item branch under Git isolation, already
+    /// formatted and capped by the runner; `None` without Git isolation,
+    /// where the attempt has no branch of its own to compare.
     pub fn build(
         state: &WorkState,
         pkg: &AgentWorkPackage,
         attempt_id: &str,
         author_summary: &str,
         artifacts_dir: &std::path::Path,
+        diff: Option<&str>,
     ) -> Self {
         let item = &pkg.item;
         let mut prompt = String::new();
@@ -419,6 +424,14 @@ impl PeerReviewRequest {
                 let path = artifact_path_below(artifacts_dir, &artifact.rel_path);
                 writeln!(prompt, "- `{path}`: {}", artifact.summary).unwrap();
             }
+            prompt.push('\n');
+        }
+        if let Some(diff) = diff {
+            prompt.push_str(
+                "## Changes of this attempt\n\nYour workspace holds these changes; the diff \
+                 shows which lines the item changed.\n\n",
+            );
+            prompt.push_str(diff);
             prompt.push('\n');
         }
         write!(

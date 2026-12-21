@@ -1211,6 +1211,41 @@ impl GitAttemptCtx {
         }
     }
 
+    /// The command that shows what this item's branch changes against its
+    /// starting point (the base revision with the finished predecessors
+    /// merged in), so the predecessors' own changes stay out. `None` without
+    /// Git isolation.
+    fn diff_command(&self) -> Option<String> {
+        match self {
+            GitAttemptCtx::Active(a) => Some(format!("git diff {} {}", a.start_point, a.branch)),
+            GitAttemptCtx::Inactive => None,
+        }
+    }
+
+    /// What a verifier gets about the code of this item: the diff of
+    /// [`Self::diff_command`] as a Markdown block, capped at
+    /// [`REVIEW_DIFF_MAX_BYTES`]. Called after the commit of a successful
+    /// attempt. `None` without Git isolation: then the verifier reads the
+    /// shared workspace, which holds the changes. A failing `git diff` gives
+    /// a note instead of an error: the verifier still has the artifacts, and
+    /// an attempt that already succeeded must not fail over its review aid.
+    fn review_diff(&self) -> Option<String> {
+        let GitAttemptCtx::Active(a) = self else {
+            return None;
+        };
+        let command = self.diff_command()?;
+        Some(
+            match crate::git::diff(&a.workspace, &a.start_point, &a.branch) {
+                Ok(text) => format_review_diff(&command, &text),
+                Err(e) => format!(
+                    "The diff of branch `{}` is not available: {e}. Judge the result from the \
+                     artifacts.\n",
+                    a.branch
+                ),
+            },
+        )
+    }
+
     /// Stagt und committet — Aufrufer ist [`record_success`], NACH dem
     /// zugrundeliegenden Agenten-Versuch, aber VOR jeder Verifikationspolicy:
     /// der Commit gehört zum Versuch selbst, unabhängig davon, was eine
@@ -1250,6 +1285,61 @@ impl GitAttemptCtx {
             return Ok(());
         };
         crate::git::remove_worktree(&a.repo_workspace, &a.worktree)
+    }
+}
+
+/// Upper bound for the diff text a verifier gets ([`format_review_diff`]).
+/// The brief of an independent review is journaled as the review item's
+/// description, and both briefs go to a model: a diff of a mass rename or a
+/// generated file must not blow up either. 32 KiB keeps an ordinary change
+/// whole; the cut names the command for the full diff.
+const REVIEW_DIFF_MAX_BYTES: usize = 32 * 1024;
+
+/// Formats the diff of an item branch for a verifier: the command that made
+/// it, then the text in a fenced block, cut at a line end below
+/// [`REVIEW_DIFF_MAX_BYTES`].
+fn format_review_diff(command: &str, diff: &str) -> String {
+    if diff.trim().is_empty() {
+        return format!(
+            "`{command}` is empty: the item branch changes no tracked file against its \
+             starting point.\n"
+        );
+    }
+    let shown = truncate_at_line(diff, REVIEW_DIFF_MAX_BYTES);
+    // A fence longer than any backtick run in the diff, so a Markdown file
+    // in the change cannot close the block early.
+    let longest_run = shown.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest_run.max(2) + 1);
+    let mut out = format!(
+        "`{command}` (the item branch against its starting point: the base revision with the \
+         branches of finished predecessors merged in):\n\n{fence}diff\n{}\n{fence}\n",
+        shown.trim_end_matches('\n')
+    );
+    if shown.len() < diff.len() {
+        writeln!(
+            out,
+            "\nThe diff is cut: {} of {} bytes shown. The full diff is `{command}`.",
+            shown.len(),
+            diff.len()
+        )
+        .unwrap();
+    }
+    out
+}
+
+/// The longest prefix of `text` up to `max` bytes that ends at a line end;
+/// a first line longer than `max` is cut at a character boundary instead.
+fn truncate_at_line(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    match text[..end].rfind('\n') {
+        Some(newline) => &text[..=newline],
+        None => &text[..end],
     }
 }
 
@@ -1969,15 +2059,29 @@ fn record_success(
     match policy {
         VerificationPolicy::None => unreachable!("oben schon behandelt"),
         VerificationPolicy::HumanApproval => {
+            // Under Git isolation the change is only on the item branch; the
+            // operator's working tree does not show it.
+            let changes = meta
+                .git
+                .diff_command()
+                .map(|command| format!(" Changes: '{command}'."))
+                .unwrap_or_default();
             on_progress(WorkProgress::Note(format!(
                 "Item '{}': Versuch erfolgreich, wartet jetzt auf manuelle Freigabe \
-                 ('agentkit work approve|reject {} -p <projekt-id>').",
+                 ('agentkit work approve|reject {} -p <projekt-id>').{changes}",
                 meta.item_id, meta.item_id
             )));
             Ok(AttemptOutcome::AwaitingVerification)
         }
         VerificationPolicy::IndependentAgent => {
-            let review_id = spawn_review_item(store, &meta.item_id, &meta.attempt_id, meta.at_ms)?;
+            let diff = meta.git.review_diff();
+            let review_id = spawn_review_item(
+                store,
+                &meta.item_id,
+                &meta.attempt_id,
+                meta.at_ms,
+                diff.as_deref(),
+            )?;
             on_progress(WorkProgress::Note(format!(
                 "Item '{}': Versuch erfolgreich, unabhängige Prüfung '{review_id}' wurde \
                  angelegt.",
@@ -2159,12 +2263,14 @@ fn run_peer_review(
     executor: &dyn AgentExecutor,
     on_progress: &mut dyn FnMut(WorkProgress),
 ) -> Result<CheckOutcome, WorkError> {
+    let diff = meta.git.review_diff();
     let req = PeerReviewRequest::build(
         &store.snapshot(),
         pkg,
         &meta.attempt_id,
         summary,
         &meta.artifacts_dir,
+        diff.as_deref(),
     );
     // Same reading as for the author's attempt (`execute_attempt`): a root
     // FINAL "(abgebrochen)" is a literal model answer, not a stop.
@@ -2294,11 +2400,17 @@ fn record_git_commit(
 /// WÖRTLICH sowie die Artefaktpfade DIESES Versuchs — ausdrücklich OHNE den
 /// Gesprächsverlauf des Autors (§26 Phase 6): der Prüfer soll die Kriterien
 /// anhand der Artefakte beurteilen, nicht die Arbeit noch einmal machen.
+///
+/// `diff` is the change of the item branch under Git isolation
+/// ([`GitAttemptCtx::review_diff`]). The review item is not isolated itself
+/// and runs in the operator's workspace, where the unmerged branch is not
+/// checked out; without the diff the reviewer would judge code it cannot see.
 fn spawn_review_item(
     store: &Arc<WorkStore>,
     item_id: &WorkItemId,
     attempt_id: &AttemptId,
     at_ms: u64,
+    diff: Option<&str>,
 ) -> Result<WorkItemId, WorkError> {
     let snapshot = store.snapshot();
     let reviewed = snapshot
@@ -2314,10 +2426,13 @@ fn spawn_review_item(
         .map(|p| p.budget.max_attempts_per_item)
         .unwrap_or_else(|| WorkBudget::default().max_attempts_per_item);
 
+    // A `GitCommit` artifact names a branch, not a file `read_file` could
+    // open; the diff section below covers it.
     let mut artifacts: Vec<_> = snapshot
         .artifacts
         .values()
         .filter(|a| &a.attempt_id == attempt_id)
+        .filter(|a| a.kind != ArtifactKind::GitCommit)
         .collect();
     artifacts.sort_by_key(|a| id_order(&a.id));
 
@@ -2355,6 +2470,15 @@ fn spawn_review_item(
             )
             .unwrap();
         }
+        description.push('\n');
+    }
+    if let Some(diff) = diff {
+        description.push_str(
+            "### Code changes of the reviewed attempt\n\nThe item works under Git isolation: \
+             its code is committed on its own branch, not in your workspace, which shows the \
+             state without these changes. Judge the code from this diff.\n\n",
+        );
+        description.push_str(diff);
         description.push('\n');
     }
     description.push_str(
@@ -2867,5 +2991,48 @@ mod tests {
         }
         std::fs::remove_dir(&a).unwrap();
         std::fs::remove_dir(&b).unwrap();
+    }
+
+    /// #305: a diff over the cap is cut at a line end and names the
+    /// command for the full diff; one under the cap stays whole.
+    #[test]
+    fn review_diff_is_cut_at_a_line_end_over_the_cap() {
+        let line = "+0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n";
+        let big = line.repeat(REVIEW_DIFF_MAX_BYTES / line.len() + 10);
+        let out = format_review_diff("git diff a b", &big);
+        let shown = truncate_at_line(&big, REVIEW_DIFF_MAX_BYTES);
+        assert!(shown.len() <= REVIEW_DIFF_MAX_BYTES);
+        assert!(shown.ends_with('\n'), "cut inside a line");
+        assert!(
+            out.contains(&format!("{} of {} bytes shown", shown.len(), big.len())),
+            "{out}"
+        );
+        assert!(out.contains("The full diff is `git diff a b`."));
+
+        let small = format_review_diff("git diff a b", "+one line\n");
+        assert!(small.contains("+one line"));
+        assert!(!small.contains("cut"), "{small}");
+    }
+
+    /// #305: a first line longer than the cap is cut at a character
+    /// boundary, never inside a multi-byte character.
+    #[test]
+    fn review_diff_cut_respects_character_boundaries() {
+        let text = "\u{e4}".repeat(REVIEW_DIFF_MAX_BYTES);
+        let shown = truncate_at_line(&text, REVIEW_DIFF_MAX_BYTES + 1);
+        assert_eq!(shown.len(), REVIEW_DIFF_MAX_BYTES);
+    }
+
+    /// #305: a diff of a Markdown file with a code fence cannot close the
+    /// block early; an empty diff says so instead of an empty block.
+    #[test]
+    fn review_diff_fence_outlasts_backticks_and_empty_diff_is_named() {
+        let out = format_review_diff("git diff a b", "+```rust\n+fn x() {}\n+```\n");
+        assert!(out.contains("````diff\n"), "{out}");
+        assert!(out.trim_end().ends_with("````"), "{out}");
+
+        let empty = format_review_diff("git diff a b", "");
+        assert!(empty.contains("is empty"), "{empty}");
+        assert!(!empty.contains("```"));
     }
 }
