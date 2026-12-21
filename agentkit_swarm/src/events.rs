@@ -51,6 +51,9 @@ pub enum SwarmEvent {
         agent: AgentId,
         message_id: String,
         success: bool,
+        /// The per-turn timeout (`SwarmBuilder::turn_timeout`) cancelled this
+        /// turn. Always `false` without a timeout.
+        timed_out: bool,
     },
     ProposalCreated {
         message: SwarmMessage,

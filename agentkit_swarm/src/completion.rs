@@ -9,6 +9,7 @@
 
 use crate::events::{SwarmEvent, SwarmEventBus};
 use crate::message::{AgentId, DeliveryResult, MessageKind, SwarmMessage};
+use agentkit::{AgentEvent, EventBus, EventData};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -34,6 +35,19 @@ pub enum CompletionReason {
     },
     MessageLimitReached,
     MaxRuntimeReached,
+    /// The input plus output tokens of all members, their helpers included,
+    /// reached [`SwarmBuilder::max_tokens`](crate::SwarmBuilder::max_tokens).
+    /// `used` may exceed `limit`: calls already in flight still report.
+    TokenLimitReached {
+        used: u64,
+        limit: u64,
+    },
+    /// The model calls of all members, their helpers included, reached
+    /// [`SwarmBuilder::max_model_calls`](crate::SwarmBuilder::max_model_calls).
+    ModelCallLimitReached {
+        used: u64,
+        limit: u64,
+    },
     /// Der Schwarm hat eine Weile nichts mehr getan: nichts in Arbeit, keine
     /// Events. Das ist der HÄNGE-SCHUTZ an Stelle einer Gesamtlaufzeit.
     ///
@@ -152,6 +166,142 @@ impl MessageBudget {
     }
 }
 
+impl CompletionReason {
+    /// A token or model-call limit, as opposed to every other reason.
+    pub(crate) fn is_usage_limit(&self) -> bool {
+        matches!(
+            self,
+            CompletionReason::TokenLimitReached { .. }
+                | CompletionReason::ModelCallLimitReached { .. }
+        )
+    }
+}
+
+/// Optional limits on the model usage of the whole swarm, counted from the
+/// `token_usage` and `step` events on the swarm's agent bus.
+///
+/// Counted on the bus and not per member, because a member's helpers (the
+/// `task` tool) publish their events there too and cost the same. The other
+/// side: a bus shared with agents outside the swarm counts their calls as
+/// well, which stops the swarm early rather than late.
+///
+/// Unlike [`MessageBudget`] this is a hard stop: once a limit is reached the
+/// monitor ends the swarm and cancels running turns, because letting them
+/// finish would spend exactly what the limit is there to cap.
+pub(crate) struct UsageBudget {
+    events: Receiver<AgentEvent>,
+    max_tokens: Option<u64>,
+    max_model_calls: Option<u64>,
+    tokens: u64,
+    /// Model calls per event `source`: every agent on the bus (member or
+    /// helper) runs under a source of its own.
+    calls: HashMap<String, SourceCalls>,
+}
+
+/// The model calls of one event source. A provider that reports no usage
+/// emits no `token_usage`; its calls are known only from its steps.
+#[derive(Default)]
+struct SourceCalls {
+    /// One per `token_usage` event (streamed or `complete()` call), sent
+    /// when the call has finished.
+    reported: u64,
+    /// One per `step` event, sent before the step's model call.
+    steps: u64,
+    /// The last step's model call may still be running: no event that
+    /// follows its response has arrived yet.
+    open: bool,
+}
+
+impl SourceCalls {
+    /// Calls that have started: at least one per step.
+    fn started(&self) -> u64 {
+        self.reported.max(self.steps)
+    }
+
+    /// Calls known to be finished. Without usage reports a step's call is
+    /// finished once the response produced a tool call, a final answer, an
+    /// error or the end of the run.
+    fn finished(&self) -> u64 {
+        self.reported.max(self.steps - u64::from(self.open))
+    }
+}
+
+impl UsageBudget {
+    /// Subscribes to `bus`; called before any member starts, so no call is
+    /// missed. `None` without a limit: an unread subscription would only
+    /// collect every event of the run. `EventBus` has no unsubscribe: on a
+    /// bus that outlives the swarm the subscription's sender stays behind,
+    /// and every later event is still cloned for it once.
+    pub fn new(
+        bus: &EventBus,
+        max_tokens: Option<u64>,
+        max_model_calls: Option<u64>,
+    ) -> Option<Self> {
+        if max_tokens.is_none() && max_model_calls.is_none() {
+            return None;
+        }
+        Some(UsageBudget {
+            events: bus.subscribe(),
+            max_tokens,
+            max_model_calls,
+            tokens: 0,
+            calls: HashMap::new(),
+        })
+    }
+
+    /// `true` if a limit is 0: reached before any call.
+    pub fn zero(&self) -> bool {
+        self.max_tokens == Some(0) || self.max_model_calls == Some(0)
+    }
+
+    /// Counts the events published so far and returns the first limit
+    /// reached. Reached means `used >= limit`, the rule of agentkit-work's
+    /// budgets, so a limit of 0 is reached without any call.
+    pub fn check(&mut self) -> Option<CompletionReason> {
+        for event in self.events.try_iter() {
+            let source = self.calls.entry(event.source).or_default();
+            match (event.etype, &event.data) {
+                (agentkit::TOKEN_USAGE, EventData::TokenUsage(usage)) => {
+                    source.reported = source.reported.saturating_add(1);
+                    self.tokens = self
+                        .tokens
+                        .saturating_add(usage.input_tokens)
+                        .saturating_add(usage.output_tokens);
+                }
+                (agentkit::STEP, _) => {
+                    source.steps = source.steps.saturating_add(1);
+                    source.open = true;
+                }
+                (
+                    agentkit::TOOL_CALL
+                    | agentkit::FINAL
+                    | agentkit::ERROR
+                    | agentkit::CANCELLED
+                    | agentkit::DONE,
+                    _,
+                ) => source.open = false,
+                _ => {}
+            }
+        }
+        if let Some(limit) = self.max_tokens.filter(|&limit| self.tokens >= limit) {
+            return Some(CompletionReason::TokenLimitReached {
+                used: self.tokens,
+                limit,
+            });
+        }
+        // Reached once the finished calls make the limit, or once more calls
+        // have started than it allows (several members at once). Counted per
+        // source, so members with and without usage reports add up.
+        let limit = self.max_model_calls?;
+        let started: u64 = self.calls.values().map(SourceCalls::started).sum();
+        let finished: u64 = self.calls.values().map(SourceCalls::finished).sum();
+        (finished >= limit || started > limit).then_some(CompletionReason::ModelCallLimitReached {
+            used: started,
+            limit,
+        })
+    }
+}
+
 /// Der CompletionActor-Loop: sammelt Proposals und Votes, publiziert bei
 /// erreichtem Quorum `SwarmCompleted` und beendet sich. `recv_timeout` statt
 /// `recv`, damit das Stop-Flag auch ohne weitere Nachrichten greift.
@@ -210,7 +360,11 @@ pub(crate) fn completion_loop(rx: Receiver<SwarmMessage>, setup: CompletionSetup
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        if let Some(msg) = eingang {
+        // An expired vote window decides before anything that arrived after
+        // its deadline: a late withdrawal must not undo a decision that was
+        // already due. The late message is dropped like one after the decision.
+        let window_expired = frist.is_some_and(|f| Instant::now() >= f);
+        if let Some(msg) = eingang.filter(|_| !window_expired) {
             match msg.kind {
                 MessageKind::Proposal => {
                     // Quorum 0 ist ohne Votes erfüllt — das Proposal schließt den
@@ -267,22 +421,39 @@ pub(crate) fn completion_loop(rx: Receiver<SwarmMessage>, setup: CompletionSetup
                         .ok()
                         .and_then(|v| v["zustimmung"].as_bool())
                         .unwrap_or(false);
-                    if approve && !entry.1.contains(&msg.from) {
-                        entry.1.push(msg.from.clone());
-                        if let Some(p) = protokoll
-                            .lock()
-                            .unwrap()
+                    // A member's latest vote on a proposal counts: a rejection
+                    // after an approval withdraws it. Possible only until the
+                    // decision; after `SwarmCompleted` this loop is gone.
+                    let had_approved = entry.1.contains(&msg.from);
+                    if approve != had_approved {
+                        let mut protokoll = protokoll.lock().unwrap();
+                        let outcome = protokoll
                             .iter_mut()
-                            .find(|p| Some(&p.id) == msg.correlation_id.as_ref())
-                        {
-                            p.approvals.push(msg.from.clone());
+                            .find(|p| Some(&p.id) == msg.correlation_id.as_ref());
+                        if approve {
+                            entry.1.push(msg.from.clone());
+                            if let Some(p) = outcome {
+                                p.approvals.push(msg.from.clone());
+                            }
+                        } else {
+                            entry.1.retain(|a| a != &msg.from);
+                            if let Some(p) = outcome {
+                                p.approvals.retain(|a| a != &msg.from);
+                            }
                         }
                     }
                     waehler.insert(msg.from.clone());
-                    // Quorum erreicht: NICHT sofort abschließen, sondern die
-                    // Abstimmungsfrist starten (siehe `vote_window`).
-                    if entry.1.len() >= required_approvals && frist.is_none() {
-                        frist = Some(Instant::now() + vote_window);
+                    // Quorum reached: do NOT complete at once, start the vote
+                    // window instead (see `vote_window`). A withdrawal that
+                    // leaves no proposal at quorum stops the window; the next
+                    // approval to reach quorum starts a new one.
+                    if proposals
+                        .values()
+                        .any(|(_, a)| a.len() >= required_approvals)
+                    {
+                        frist.get_or_insert_with(|| Instant::now() + vote_window);
+                    } else {
+                        frist = None;
                     }
                 }
                 // Andere Arten landen hier nicht (Tools senden nur Proposal/Vote
@@ -444,6 +615,195 @@ mod tests {
         assert!(budget.try_consume());
     }
 
+    fn vote(id: &str, from: &str, proposal: &str, approve: bool) -> SwarmMessage {
+        let mut msg = nachricht(id, from, MessageKind::Vote, Some(proposal));
+        msg.content = format!(r#"{{"zustimmung":{approve}}}"#);
+        msg
+    }
+
+    /// Runs the completion loop with quorum 1 and the given vote window.
+    /// Returns the completion reason (`None` if none within `wait`) and the
+    /// proposal record.
+    fn decide(
+        input: Vec<SwarmMessage>,
+        member_count: usize,
+        vote_window: Duration,
+        wait: Duration,
+    ) -> (Option<CompletionReason>, Vec<ProposalOutcome>) {
+        let input = input.into_iter().map(|m| (Duration::ZERO, m)).collect();
+        let (reason, record, _) = decide_timed(input, member_count, vote_window, wait);
+        (reason, record)
+    }
+
+    /// Like `decide`, but each message is sent after its delay (counted from
+    /// the previous send). Also returns the time from the first send to the
+    /// completion.
+    fn decide_timed(
+        input: Vec<(Duration, SwarmMessage)>,
+        member_count: usize,
+        vote_window: Duration,
+        wait: Duration,
+    ) -> (
+        Option<CompletionReason>,
+        Vec<ProposalOutcome>,
+        Option<Duration>,
+    ) {
+        let (tx, rx) = sync_channel(16);
+        let bus = SwarmEventBus::new();
+        let events = bus.subscribe();
+        let stop = Arc::new(AtomicBool::new(false));
+        let record = Arc::new(Mutex::new(Vec::new()));
+        let setup = CompletionSetup {
+            policy: CompletionPolicy::Consensus {
+                required_approvals: 1,
+            },
+            stop: stop.clone(),
+            swarm_bus: bus,
+            dead_letters: Arc::new(Mutex::new(Vec::new())),
+            protokoll: record.clone(),
+            vote_window,
+            member_count,
+        };
+        let thread = std::thread::spawn(move || completion_loop(rx, setup));
+        let started = Instant::now();
+        for (delay, msg) in input {
+            std::thread::sleep(delay);
+            tx.send(msg).unwrap();
+        }
+        let (reason, elapsed) = match events.recv_timeout(wait) {
+            Ok(SwarmEvent::SwarmCompleted { reason }) => (Some(reason), Some(started.elapsed())),
+            _ => (None, None),
+        };
+        stop.store(true, Ordering::SeqCst);
+        thread.join().unwrap();
+        let record = record.lock().unwrap().clone();
+        (reason, record, elapsed)
+    }
+
+    /// A rejection after an approval withdraws it: the proposal falls below
+    /// quorum and the vote window must not decide for it.
+    #[test]
+    fn withdrawn_approval_does_not_complete_the_swarm() {
+        let (reason, record) = decide(
+            vec![
+                nachricht("msg-2", "a", MessageKind::Proposal, None),
+                vote("msg-3", "b", "msg-2", true),
+                vote("msg-4", "b", "msg-2", false),
+            ],
+            3,
+            Duration::from_millis(100),
+            Duration::from_millis(600),
+        );
+        assert_eq!(reason, None);
+        assert!(record[0].approvals.is_empty(), "{record:?}");
+    }
+
+    /// Approving again after a withdrawal restores the approval, and the
+    /// vote window starts anew with the reapproval: the decision comes a
+    /// full window after it, not at the first window's deadline.
+    #[test]
+    fn approval_after_withdrawal_counts_again() {
+        let window = Duration::from_millis(400);
+        let later = Duration::from_millis(250);
+        let (reason, record, elapsed) = decide_timed(
+            vec![
+                (
+                    Duration::ZERO,
+                    nachricht("msg-2", "a", MessageKind::Proposal, None),
+                ),
+                (Duration::ZERO, vote("msg-3", "b", "msg-2", true)),
+                (later, vote("msg-4", "b", "msg-2", false)),
+                (Duration::ZERO, vote("msg-5", "b", "msg-2", true)),
+            ],
+            3,
+            window,
+            Duration::from_secs(5),
+        );
+        // First window would end at 400 ms; the restarted one at 650 ms.
+        let elapsed = elapsed.expect("no decision");
+        assert!(
+            elapsed >= later + window - Duration::from_millis(50),
+            "decided after {elapsed:?}: the window did not restart"
+        );
+        match reason {
+            Some(CompletionReason::Consensus {
+                proposal,
+                approvals,
+            }) => {
+                assert_eq!(proposal.id, "msg-2");
+                assert_eq!(approvals, 1);
+            }
+            other => panic!("expected consensus, got {other:?}"),
+        }
+        assert_eq!(record[0].approvals, vec!["b".to_string()]);
+        assert!(record[0].accepted);
+    }
+
+    /// A withdrawal that arrives after the vote window expired cannot undo
+    /// the decision that was already due.
+    #[test]
+    fn withdrawal_after_the_deadline_does_not_undo_the_decision() {
+        let (reason, record, _) = decide_timed(
+            vec![
+                (
+                    Duration::ZERO,
+                    nachricht("msg-2", "a", MessageKind::Proposal, None),
+                ),
+                (Duration::ZERO, vote("msg-3", "b", "msg-2", true)),
+                // Window 30 ms, withdrawal at 70 ms: inside the loop's 100 ms
+                // receive wait, after the deadline.
+                (
+                    Duration::from_millis(70),
+                    vote("msg-4", "b", "msg-2", false),
+                ),
+            ],
+            3,
+            Duration::from_millis(30),
+            Duration::from_secs(5),
+        );
+        match reason {
+            Some(CompletionReason::Consensus { proposal, .. }) => {
+                assert_eq!(proposal.id, "msg-2");
+            }
+            other => panic!("expected consensus, got {other:?}"),
+        }
+        assert_eq!(record[0].approvals, vec!["b".to_string()]);
+    }
+
+    /// A member moves its approval to a rival proposal: the withdrawn
+    /// approval no longer counts towards the winner.
+    #[test]
+    fn moved_approval_changes_the_winner() {
+        let (reason, record) = decide(
+            vec![
+                nachricht("msg-2", "a", MessageKind::Proposal, None),
+                nachricht("msg-3", "b", MessageKind::Proposal, None),
+                vote("msg-4", "c", "msg-2", true),
+                vote("msg-5", "d", "msg-2", true),
+                vote("msg-6", "c", "msg-2", false),
+                vote("msg-7", "c", "msg-3", true),
+                vote("msg-8", "e", "msg-3", true),
+            ],
+            // Six members: not everyone answers, the window decides.
+            6,
+            Duration::from_millis(200),
+            Duration::from_secs(5),
+        );
+        match reason {
+            Some(CompletionReason::Consensus {
+                proposal,
+                approvals,
+            }) => {
+                assert_eq!(proposal.id, "msg-3");
+                assert_eq!(approvals, 2);
+            }
+            other => panic!("expected consensus, got {other:?}"),
+        }
+        let first = record.iter().find(|p| p.id == "msg-2").unwrap();
+        assert_eq!(first.approvals, vec!["d".to_string()]);
+        assert!(!first.accepted);
+    }
+
     #[test]
     fn late_limit_report_cannot_undo_a_refund() {
         let budget = MessageBudget::new(1);
@@ -457,5 +817,155 @@ mod tests {
         assert_eq!(budget.used(), 0);
         assert!(budget.try_consume());
         assert!(!budget.exhausted());
+    }
+
+    fn publish_usage(bus: &EventBus, input: u64, output: u64) {
+        bus.publish(AgentEvent::new(
+            agentkit::TOKEN_USAGE,
+            EventData::TokenUsage(agentkit::Usage {
+                input_tokens: input,
+                output_tokens: output,
+                cached_input_tokens: input / 2,
+            }),
+        ));
+    }
+
+    fn publish_step(bus: &EventBus, step: usize) {
+        bus.publish(AgentEvent::new(agentkit::STEP, EventData::Step { step }));
+    }
+
+    #[test]
+    fn usage_budget_without_limits_does_not_subscribe() {
+        assert!(UsageBudget::new(&EventBus::new(), None, None).is_none());
+    }
+
+    #[test]
+    fn token_limit_counts_input_plus_output_tokens() {
+        let bus = EventBus::new();
+        let mut budget = UsageBudget::new(&bus, Some(100), None).unwrap();
+        publish_usage(&bus, 60, 30);
+        assert_eq!(budget.check(), None, "90 tokens are below the limit");
+        publish_usage(&bus, 5, 5);
+        assert_eq!(
+            budget.check(),
+            Some(CompletionReason::TokenLimitReached {
+                used: 100,
+                limit: 100
+            })
+        );
+    }
+
+    #[test]
+    fn model_call_limit_counts_reported_calls() {
+        let bus = EventBus::new();
+        let mut budget = UsageBudget::new(&bus, None, Some(2)).unwrap();
+        for step in 1..=2 {
+            publish_step(&bus, step);
+            assert_eq!(budget.check(), None, "step {step} may still make its call");
+            publish_usage(&bus, 1, 1);
+        }
+        assert_eq!(
+            budget.check(),
+            Some(CompletionReason::ModelCallLimitReached { used: 2, limit: 2 })
+        );
+    }
+
+    #[test]
+    fn model_call_limit_counts_steps_of_a_provider_without_usage() {
+        let bus = EventBus::new();
+        let mut budget = UsageBudget::new(&bus, None, Some(2)).unwrap();
+        publish_step(&bus, 1);
+        publish_step(&bus, 2);
+        assert_eq!(budget.check(), None, "two calls are within the limit");
+        publish_step(&bus, 3);
+        assert_eq!(
+            budget.check(),
+            Some(CompletionReason::ModelCallLimitReached { used: 3, limit: 2 })
+        );
+    }
+
+    fn publish_from(bus: &EventBus, source: &str, etype: &'static str, data: EventData) {
+        bus.publish(AgentEvent::with_meta(etype, data, 1, source.to_string()));
+    }
+
+    #[test]
+    fn model_call_limit_is_reached_by_finished_calls_without_usage() {
+        // Two steps of a provider without usage reports, the second ends in
+        // a final answer: two calls are finished, the limit of 2 is reached
+        // without waiting for a third step.
+        let bus = EventBus::new();
+        let mut budget = UsageBudget::new(&bus, None, Some(2)).unwrap();
+        publish_from(&bus, "a", agentkit::STEP, EventData::Step { step: 1 });
+        publish_from(
+            &bus,
+            "a",
+            agentkit::TOOL_CALL,
+            EventData::ToolCall {
+                name: "t".into(),
+                args: serde_json::json!({}),
+            },
+        );
+        publish_from(&bus, "a", agentkit::STEP, EventData::Step { step: 2 });
+        assert_eq!(budget.check(), None, "the second call is still running");
+        publish_from(&bus, "a", agentkit::FINAL, EventData::Final("x".into()));
+        assert_eq!(
+            budget.check(),
+            Some(CompletionReason::ModelCallLimitReached { used: 2, limit: 2 })
+        );
+    }
+
+    #[test]
+    fn model_calls_of_sources_with_and_without_usage_add_up() {
+        // Source a reports usage: two streams and a compaction. Source b
+        // reports none: two finished steps. Five calls in all.
+        let bus = EventBus::new();
+        let mut budget = UsageBudget::new(&bus, None, Some(5)).unwrap();
+        for step in 1..=2 {
+            publish_from(&bus, "a", agentkit::STEP, EventData::Step { step });
+            publish_from(
+                &bus,
+                "a",
+                agentkit::TOKEN_USAGE,
+                EventData::TokenUsage(agentkit::Usage::default()),
+            );
+        }
+        publish_from(
+            &bus,
+            "a",
+            agentkit::TOKEN_USAGE,
+            EventData::TokenUsage(agentkit::Usage::default()),
+        );
+        publish_from(&bus, "b", agentkit::STEP, EventData::Step { step: 1 });
+        publish_from(&bus, "b", agentkit::STEP, EventData::Step { step: 2 });
+        assert_eq!(budget.check(), None, "b's second call is still running");
+        publish_from(&bus, "b", agentkit::DONE, EventData::Done);
+        assert_eq!(
+            budget.check(),
+            Some(CompletionReason::ModelCallLimitReached { used: 5, limit: 5 })
+        );
+    }
+
+    #[test]
+    fn a_zero_limit_is_reached_without_any_call() {
+        let bus = EventBus::new();
+        let mut budget = UsageBudget::new(&bus, Some(0), Some(5)).unwrap();
+        assert_eq!(
+            budget.check(),
+            Some(CompletionReason::TokenLimitReached { used: 0, limit: 0 })
+        );
+    }
+
+    #[test]
+    fn the_token_limit_is_reported_before_the_model_call_limit() {
+        let bus = EventBus::new();
+        let mut budget = UsageBudget::new(&bus, Some(10), Some(1)).unwrap();
+        publish_usage(&bus, 10, 0);
+        assert_eq!(
+            budget.check(),
+            Some(CompletionReason::TokenLimitReached {
+                used: 10,
+                limit: 10
+            })
+        );
     }
 }

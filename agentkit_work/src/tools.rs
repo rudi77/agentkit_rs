@@ -438,6 +438,11 @@ pub fn register_work_tools(tools: &mut ToolRegistry, store: Arc<WorkStore>, ctx:
     let s = store.clone();
     let (run_id, max_attempts) = (ctx.run_id.clone(), ctx.max_attempts);
     let adding_attempt = ctx.attempt_id.clone();
+    // Items must be created in the model's call order: with parallel tool
+    // calls, whichever call ran first took the next ID and, with
+    // `--max-items`, the last free slot, so a later planned item could win
+    // over an earlier one.
+    tools.declare_sequential("work_add_item");
     tools.add_typed(
         "work_add_item",
         "Legt ein neues Work Item im laufenden Vorhaben an. Nur benutzen, wenn während \
