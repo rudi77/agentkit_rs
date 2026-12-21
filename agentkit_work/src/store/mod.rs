@@ -28,7 +28,7 @@ use crate::model::now_ms;
 use crate::state::WorkState;
 use journal::Journal;
 
-pub use journal::JOURNAL_FILE;
+pub use journal::{MigrationReport, JOURNAL_FILE, MIGRATION_BACKUP_PATTERN};
 
 /// `open` compacts the journal only when the file is at least this large AND
 /// at least [`REWRITE_FACTOR`] times the size of the one snapshot line a
@@ -166,6 +166,11 @@ impl WorkStore {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, WorkError> {
         let dir_path = dir.as_ref().to_path_buf();
         acquire_lock(&dir_path)?;
+        // Holding the lock means no runner is alive: a request file is left
+        // from one that was killed. Without this, `work pause`/`work cancel`
+        // would take a later lock holder for a runner and leave a request
+        // nobody reads (#297).
+        crate::control::remove_stale(&dir_path);
         Self::open_locked(dir_path.clone()).map_err(|e| {
             let _ = std::fs::remove_file(dir_path.join(LOCK_FILE));
             e
@@ -233,6 +238,31 @@ impl WorkStore {
     pub fn open_read_only(dir: impl AsRef<Path>) -> Result<WorkState, WorkError> {
         let journal_path = dir.as_ref().join(JOURNAL_FILE);
         Journal::open_read_only(&journal_path)
+    }
+
+    /// Upgrades the journal in `dir` from an older `schema_version` to the
+    /// current `SCHEMA_VERSION` (`agentkit work migrate`). Takes the project lock
+    /// like every writer, so it never rewrites the journal of a live run, and
+    /// releases it again. A current journal is left alone; an unknown version
+    /// is an error and changes nothing. See `journal::migrate` for the backup
+    /// and the checks before the file is replaced.
+    pub fn migrate(dir: impl AsRef<Path>) -> Result<MigrationReport, WorkError> {
+        let dir = dir.as_ref();
+        let journal_path = dir.join(JOURNAL_FILE);
+        if !journal_path.is_file() {
+            return Err(WorkError::NotFound(format!(
+                "no journal at '{}'",
+                journal_path.display()
+            )));
+        }
+        acquire_lock(dir)?;
+        // Same as `open`: holding the lock means no runner is alive, so a
+        // request file is left from a killed one. Left in place, `work
+        // cancel` would report success to nobody during the migration.
+        crate::control::remove_stale(dir);
+        let result = journal::migrate(&journal_path);
+        let _ = std::fs::remove_file(dir.join(LOCK_FILE));
+        result
     }
 
     /// Entfernt eine vorhandene Sperrdatei ohne sie zu prüfen — der Ausweg für

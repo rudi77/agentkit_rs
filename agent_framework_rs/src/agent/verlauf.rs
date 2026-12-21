@@ -15,7 +15,7 @@
 
 #[cfg(feature = "ctxman")]
 use crate::context::{ManagedContext, RenderError};
-use crate::llm::Llm;
+use crate::llm::{Llm, Usage};
 use crate::memory::{ShortTermMemory, ABGEBROCHEN_ERGEBNIS};
 use serde_json::{json, Value};
 
@@ -108,6 +108,16 @@ impl Verlauf<'_> {
         #[cfg(feature = "ctxman")]
         if let Some(ctx) = self.context {
             return ctx.take_events();
+        }
+        Vec::new()
+    }
+
+    /// Usage of the managed context's compaction and fact-extraction calls
+    /// since the last call — empty without a managed context.
+    pub(super) fn take_ctx_usage(&self) -> Vec<Usage> {
+        #[cfg(feature = "ctxman")]
+        if let Some(ctx) = self.context {
+            return ctx.take_usage();
         }
         Vec::new()
     }

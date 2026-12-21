@@ -248,7 +248,7 @@ fn release_workflow_checks_the_sandbox_in_the_musl_build() {
 fn cli_upgrade_keeps_a_musl_build_on_the_musl_asset() {
     // #292: `agentkit --upgrade` must pass the libc of its own build to the
     // asset choice; `fuehre_upgrade_aus` would pick the glibc asset on musl.
-    let src = repo_file("agentkit_app/src/bin/agentkit/verben.rs");
+    let src = repo_file("agentkit_app/src/bin/agentkit/verben.rs").replace("\r\n", "\n");
     // The variant with the `upgrade` feature; the other one only refuses.
     let start = pos(&src, "fn run_upgrade_cmd(gewuenscht");
     let body = &src[start..];

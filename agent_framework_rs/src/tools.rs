@@ -8,7 +8,7 @@
 
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Eine Tool-Funktion: nimmt die geparsten Argumente (JSON-Objekt) und liefert
@@ -72,11 +72,37 @@ pub struct ToolRegistry {
     /// Deklarierte Wirkung je Tool-Name (siehe [`ToolEffect`]).
     effects: HashMap<String, ToolEffect>,
     pub(crate) verification: VerificationRoles,
+    /// The hub can serve several workspaces. Each registry keeps its own
+    /// policy for MCP tools added later, including after a live toggle.
+    pub(crate) workspace_hooks: Option<crate::WorkspaceHooks>,
+    /// Tools whose calls run in call order (see [`ToolRegistry::declare_sequential`]).
+    sequential: HashSet<String>,
+    /// Called when the agent's conversation is reset, rewound or compacted
+    /// (see [`ToolRegistry::on_context_reset`]).
+    context_resets: Vec<ContextReset>,
 }
+
+/// A callback for [`ToolRegistry::on_context_reset`].
+pub type ContextReset = Arc<dyn Fn() + Send + Sync>;
 
 impl ToolRegistry {
     pub fn new() -> Self {
         ToolRegistry::default()
+    }
+
+    /// Registers `f` to run whenever the agent that owns this registry
+    /// resets, rewinds or compacts its conversation: for tool state that
+    /// assumes the model still sees earlier results (nested `AGENTS.md`).
+    /// Clones of the registry share the callbacks.
+    pub fn on_context_reset(&mut self, f: ContextReset) {
+        self.context_resets.push(f);
+    }
+
+    /// Runs the callbacks of [`ToolRegistry::on_context_reset`].
+    pub(crate) fn context_reset(&self) {
+        for f in &self.context_resets {
+            f();
+        }
     }
 
     /// Tool programmatisch registrieren (z. B. aus MCP, Memory, Planning, Skills).
@@ -136,6 +162,19 @@ impl ToolRegistry {
         self.effects.get(name).copied()
     }
 
+    /// Mark a tool as order-sensitive: a model response that calls it runs
+    /// all of its tool calls one after another, in call order, even with
+    /// `parallel_tools` on. For tools whose calls in one response must not
+    /// race, e.g. a vote followed by its withdrawal.
+    pub fn declare_sequential(&mut self, name: &str) {
+        self.sequential.insert(name.to_string());
+    }
+
+    /// Whether [`ToolRegistry::declare_sequential`] marked this tool.
+    pub fn is_sequential(&self, name: &str) -> bool {
+        self.sequential.contains(name)
+    }
+
     /// Override a tool's role for `verify_before_final`. This does not grant
     /// permission to run the tool or change its dry-run classification.
     pub fn declare_verification(&mut self, name: &str, role: VerificationRole) {
@@ -163,6 +202,7 @@ impl ToolRegistry {
         self.fns.retain(|name, _| keep(name));
         self.effects.retain(|name, _| keep(name));
         self.verification.0.retain(|name, _| keep(name));
+        self.sequential.retain(|name| keep(name));
     }
 
     pub fn names(&self) -> Vec<String> {
@@ -195,6 +235,9 @@ impl ToolRegistry {
             fns: HashMap::with_capacity(self.fns.len()),
             effects: self.effects.clone(),
             verification: self.verification.clone(),
+            workspace_hooks: self.workspace_hooks.clone(),
+            sequential: self.sequential.clone(),
+            context_resets: self.context_resets.clone(),
         };
         for (name, f) in &self.fns {
             let blocked = match self.effect(name) {

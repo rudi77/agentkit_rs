@@ -23,7 +23,7 @@ use crate::background::{render_finished, Background, Finished};
 #[cfg(feature = "ctxman")]
 use crate::context::ManagedContext;
 use crate::events::*;
-use crate::llm::{Chunk, ChunkStream, Llm};
+use crate::llm::{Chunk, ChunkStream, Llm, Message, MeteredReply, Usage};
 use crate::memory::{
     count_tokens_text, kuerze_mitte, kuerze_tool_call, tool_call_complete, ShortTermMemory,
     TRUNCATE_LIMIT,
@@ -274,7 +274,8 @@ fn warte_abbrechbar(dauer: Duration, cancel: Option<&Cancel>) -> bool {
         std::thread::sleep(schritt);
         geschlafen += schritt;
     }
-    true
+    // A stop pressed during the last step must not start another request.
+    !stopped(cancel)
 }
 
 /// Die vom Provider genannte Wartezeit aus einer Fehlermeldung, in Millisekunden.
@@ -328,6 +329,79 @@ fn is_connect_error(error: &str) -> bool {
 /// Upper bound for a single pause after a connect error: the growing gap
 /// should bridge an outage, not oversleep its end by minutes.
 const CONNECT_PAUSE_MAX: Duration = Duration::from_secs(30);
+
+/// Default base pause between retries; doubles per attempt. The agent's
+/// [`Agent::retry_backoff_ms`] starts here, and the providers' non-streaming
+/// `complete()` uses it as is (see `retry_request`).
+pub(crate) const DEFAULT_RETRY_BACKOFF_MS: u64 = 500;
+
+/// Sends one non-streaming provider request with the retry rules of the stream
+/// path: at most three attempts, only errors [`wiederholbar`] accepts, the
+/// provider's `Retry-After` over the doubled `backoff_ms`, and the process-wide
+/// rate-limit gate before every attempt. The gate is checked again after each
+/// pause: another agent may have received a `Retry-After` meanwhile. A
+/// `Retry-After` this request reports also locks all other agents, as in
+/// [`Agent::stream_with_retry`].
+///
+/// Why in the provider and not in the callers: compaction, fact extraction and
+/// graph consolidation each make one `complete()` call and decide on their own
+/// what a failure means (the loop pauses compaction after one). Retrying here,
+/// below them, keeps one failed summary at three attempts instead of
+/// multiplying attempts per layer. Two limits of that count: one attempt is one
+/// `send` call, and a provider's `send` may issue its own fallback requests
+/// inside it (after a matching 400 the OpenAI path repeats the request without
+/// reasoning or over the Responses API), so three attempts can mean more HTTP
+/// requests. And a context overflow after a failed
+/// budget compaction triggers the loop's emergency compaction, which makes its
+/// own summary call with its own three attempts.
+///
+/// `send` covers only opening the request: an error in a 200 body is final.
+/// The stream path differs there: the loop retries a stream that breaks
+/// mid-answer (`MAX_STREAM_ABRISSE`), because it can resend the whole request.
+///
+/// Unlike the stream path there is no stop button and no connect budget: the
+/// callers block anyway and pass no [`Cancel`]. `backoff_ms == 0` = no waiting
+/// at all, like `retry_backoff_ms == 0` (tests).
+#[cfg(feature = "openai")]
+pub(crate) fn retry_request<T>(
+    backoff_ms: u64,
+    mut send: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
+    let mut last = String::new();
+    for attempt in 0..3u32 {
+        if backoff_ms > 0 {
+            let mut wait = Duration::ZERO;
+            if attempt > 0 {
+                let backoff = backoff_ms.saturating_mul(1u64 << (attempt - 1));
+                wait = match retry_after_ms(&last) {
+                    // Beyond the cap further attempts are futile; no gate either.
+                    Some(ms) if ms > RETRY_AFTER_MAX_MS => return Err(last),
+                    Some(ms) => Duration::from_millis(ms.max(backoff)),
+                    None => Duration::from_millis(backoff),
+                };
+            }
+            if let Some(rest) = rate_limit_remaining() {
+                wait = wait.max(rest);
+            }
+            std::thread::sleep(wait);
+            // Another agent may have closed the gate while this one slept.
+            while let Some(rest) = rate_limit_remaining() {
+                std::thread::sleep(rest);
+            }
+        }
+        match send() {
+            Ok(value) => return Ok(value),
+            Err(e) if !wiederholbar(&e) => return Err(e),
+            Err(e) => {
+                if let Some(ms) = retry_after_ms(&e).filter(|&ms| ms <= RETRY_AFTER_MAX_MS) {
+                    rate_limit_pause(ms);
+                }
+                last = e;
+            }
+        }
+    }
+    Err(last)
+}
 
 /// Does this error say the request was too big for the model's context window?
 ///
@@ -601,6 +675,11 @@ pub struct Agent {
     /// jeden zu tun ist (ACP: der Editor schließt die Verbindung). Der Kern
     /// ruft sie nie von sich aus auf.
     pub on_session_end: Option<SessionEndFn>,
+    /// The `user_prompt` and `stop` hooks of this agent's turns, run by
+    /// [`crate::run_with_strategy`]. `None` = none; [`crate::build_coding_agent`]
+    /// sets them when a hook file is loaded. Sub-agents, swarm members and
+    /// work items keep `None`: they have no turns of a user.
+    pub hooks: Option<crate::hooks::WorkspaceHooks>,
     /// Geteilter Lauf-Kontext (aktiver Bus/Cancel) — von Tools wie `task` gelesen.
     run: RunHandle,
     /// Wie viele Nachrichten schon als Kontext-Datensatz auf dem Bus lagen
@@ -613,6 +692,57 @@ pub struct Agent {
     /// sie sind oft der größte feste Posten und blieben sonst in jedem Schritt
     /// erneut im Trace stehen.
     traced_tools: u64,
+    /// Usage of the agent's own `complete()` calls (compaction of `memory`)
+    /// that is not on the bus yet; see [`Agent::complete_usage_melden`].
+    complete_usage: Vec<Usage>,
+}
+
+/// Wraps the model for a compaction of `memory` and keeps the usage of every
+/// `complete()` call made through it, so the agent can emit it as
+/// `token_usage`. Streams pass through: their usage already arrives in chunks.
+struct UsageMeter<'a> {
+    llm: &'a dyn Llm,
+    seen: Mutex<Vec<Usage>>,
+}
+
+impl<'a> UsageMeter<'a> {
+    fn new(llm: &'a dyn Llm) -> Self {
+        UsageMeter {
+            llm,
+            seen: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn into_usage(self) -> Vec<Usage> {
+        self.seen.into_inner().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Llm for UsageMeter<'_> {
+    fn complete(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<Message, String> {
+        self.complete_with_usage(messages, tools).0
+    }
+
+    fn complete_with_usage(&self, messages: &[Value], tools: Option<&[Value]>) -> MeteredReply {
+        let (reply, usage) = self.llm.complete_with_usage(messages, tools);
+        // Also for a failed reply: the provider billed it.
+        if let Some(u) = usage {
+            self.seen.lock().unwrap_or_else(|e| e.into_inner()).push(u);
+        }
+        (reply, usage)
+    }
+
+    fn stream(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<ChunkStream, String> {
+        self.llm.stream(messages, tools)
+    }
+
+    fn label_override(&self) -> Option<String> {
+        self.llm.label_override()
+    }
+
+    fn cache_identity(&self) -> Option<String> {
+        self.llm.cache_identity()
+    }
 }
 
 impl Agent {
@@ -655,7 +785,14 @@ impl Agent {
     pub fn compact_now(&mut self, hint: Option<&str>) -> bool {
         // Eigener Griff aufs Modell: die Sicht auf den Verlauf borgt `self` ganz.
         let llm = Arc::clone(&self.llm);
-        self.verlauf().verdichten_jetzt(llm.as_ref(), hint)
+        let meter = UsageMeter::new(llm.as_ref());
+        let compacted = self.verlauf().verdichten_jetzt(&meter, hint);
+        // No event sink here: the next run emits it (see `complete_usage`).
+        self.complete_usage.extend(meter.into_usage());
+        if compacted {
+            self.tools.context_reset();
+        }
+        compacted
     }
 
     /// Verwaltet ctxman den Kontext (`--ctx`)? Dann rendert **er** die
@@ -682,6 +819,7 @@ impl Agent {
     /// sehen.
     pub fn reset_conversation(&mut self) -> Result<(), String> {
         self.traced_messages = 0;
+        self.tools.context_reset();
         self.verlauf().zuruecksetzen()
     }
 
@@ -705,6 +843,7 @@ impl Agent {
         match self.memory.rewind_to_turn(turn) {
             Some(entfernt) => {
                 self.traced_messages = 0;
+                self.tools.context_reset();
                 if self.verlauf().neu_aufbauen().is_err() {
                     return RewindOutcome::ContextManaged;
                 }
@@ -806,12 +945,15 @@ impl Agent {
         task: &str,
         cancel: Option<&Cancel>,
         bus: Option<EventBus>,
-        on_event: F,
+        mut on_event: F,
     ) -> String
     where
         F: FnMut(AgentEvent),
     {
-        let result = self.drive_inner(task, cancel, bus, on_event);
+        let result = self.drive_inner(task, cancel, bus, &mut on_event);
+        // Usage of calls after the last step's report (e.g. fact extraction
+        // after the final answer) still belongs to this run.
+        self.complete_usage_melden(&mut on_event);
         // Wer jetzt noch im Hintergrund läuft, wird nicht mehr gelesen — ein
         // regulär beendeter Lauf hat vorher auf alle gewartet, übrig bleiben nur
         // die eines Abbruchs, Fehlers oder erschöpften Budgets.
@@ -945,17 +1087,28 @@ impl Agent {
         }
     }
 
+    /// Emits the usage of finished `complete()` calls (compaction, fact
+    /// extraction) as `token_usage`, one event per call — the same event a
+    /// stream emits, so totals and `--usage-file` count both.
+    fn complete_usage_melden<F: FnMut(AgentEvent)>(&mut self, on_event: &mut F) {
+        let mut usage = std::mem::take(&mut self.complete_usage);
+        usage.extend(self.verlauf().take_ctx_usage());
+        for u in usage {
+            on_event(AgentEvent::new(TOKEN_USAGE, EventData::TokenUsage(u)));
+        }
+    }
+
     /// One compaction attempt, shared by the budget check and the emergency
     /// path after a context overflow. `true` = the history was rewritten.
     fn kompaktieren(&mut self, task: &str, stand: &mut Laufstand) -> bool {
-        let verdichtet = self.memory.compact_keeping_task(
-            self.llm.as_ref(),
-            COMPACT_KEEP_LAST,
-            None,
-            Some(task),
-        );
+        let meter = UsageMeter::new(self.llm.as_ref());
+        let verdichtet =
+            self.memory
+                .compact_keeping_task(&meter, COMPACT_KEEP_LAST, None, Some(task));
+        self.complete_usage.extend(meter.into_usage());
         if verdichtet {
             stand.gemessen = 0;
+            self.tools.context_reset();
             // The history was rewritten: the next context record has to send
             // all of it. The length alone is not reliable: if the compacted
             // history grows past its old length before the next record, the
@@ -1037,7 +1190,13 @@ impl Agent {
                 "",
             ));
         }
+        self.complete_usage_melden(on_event);
         on_event(self.context_snapshot_event(-1, "", Some(step)));
+        // A listener may press stop on that usage (`--token-limit`): then no
+        // further billable request goes out.
+        if stopped(cancel) {
+            return Err(self.abbrechen("before the model call".into(), &[], on_event));
+        }
 
         let request_messages: &[Value] = ctx_messages.as_deref().unwrap_or(&self.memory.messages);
         let mut antwort = self.modell_fragen(request_messages, cancel, on_event);
@@ -1052,6 +1211,7 @@ impl Agent {
             && !stopped(cancel)
             && self.kompaktieren(task, stand)
         {
+            self.complete_usage_melden(on_event);
             // The summary is a blocking model call. Stop may have been pressed
             // while it was in flight, before the next request can be sent.
             if stopped(cancel) {
@@ -1293,7 +1453,12 @@ impl Agent {
             }
         };
 
-        if self.parallel_tools && aufrufe.len() > 1 {
+        // An order-sensitive tool in the batch makes the whole batch run in
+        // call order (see `ToolRegistry::declare_sequential`).
+        let parallel = self.parallel_tools
+            && aufrufe.len() > 1
+            && !aufrufe.iter().any(|a| tools.is_sequential(&a.name));
+        if parallel {
             std::thread::scope(|scope| {
                 let handles: Vec<_> = aufrufe
                     .iter()
@@ -1319,7 +1484,10 @@ impl Agent {
     /// backoff (`retry_backoff_ms`, doubled per attempt) against rate limits (429)
     /// and short network blips. A provider `Retry-After` wins over it (see
     /// [`retry_after_ms`]). Waiting happens in small steps so the stop button
-    /// works meanwhile.
+    /// works meanwhile. With `retry_backoff_ms > 0` the process-wide rate-limit
+    /// gate is checked before every attempt and again after each pause, as in
+    /// `retry_request`: another agent may have received a `Retry-After`
+    /// meanwhile. `retry_backoff_ms == 0` skips all waiting, the gate included.
     ///
     /// With [`Agent::connect_retry_budget`] set, a connect error (see
     /// [`is_connect_error`]) does not count against the three attempts: it is
@@ -1376,6 +1544,20 @@ impl Agent {
                 }
                 if !warten.is_zero() && !warte_abbrechbar(warten, cancel) {
                     return Err(last);
+                }
+                // Another agent may have closed the gate while this one slept:
+                // wait again while it is active, same stop button and connect
+                // budget as the pause above.
+                while let Some(mut rest) = rate_limit_remaining() {
+                    if let Some(since) = after_connect {
+                        rest = rest.min(self.connect_retry_budget.saturating_sub(since.elapsed()));
+                    }
+                    if rest.is_zero() {
+                        break;
+                    }
+                    if !warte_abbrechbar(rest, cancel) {
+                        return Err(last);
+                    }
                 }
                 // The last pause can use up the entire budget. Starting a new
                 // connection here would add another full transport timeout.
@@ -1823,7 +2005,7 @@ impl AgentBuilder {
             max_steps: 12,
             token_budget: 8000,
             parallel_tools: true,
-            retry_backoff_ms: 500,
+            retry_backoff_ms: DEFAULT_RETRY_BACKOFF_MS,
             connect_retry_budget: Duration::ZERO,
             verify_before_final: false,
             plan: None,
@@ -1967,9 +2149,11 @@ impl AgentBuilder {
             memory,
             turn_context: None,
             on_session_end: None,
+            hooks: None,
             run: self.run_handle.unwrap_or_default(),
             traced_messages: 0,
             traced_tools: 0,
+            complete_usage: Vec::new(),
         }
     }
 }
@@ -1977,6 +2161,36 @@ impl AgentBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Serializes the tests that close the process-wide rate-limit gate: run
+    /// in parallel, one test's window disturbs the other's timing assertions.
+    static GATE_TESTS: Mutex<()> = Mutex::new(());
+
+    /// Held by a gate test. Waits for an open gate when taken and again when
+    /// dropped, so a window closed by a helper thread late in one test does
+    /// not reach the next one.
+    struct GateTestGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    fn wait_for_open_gate() {
+        while let Some(rest) = rate_limit_remaining() {
+            std::thread::sleep(rest);
+        }
+    }
+
+    impl Drop for GateTestGuard {
+        fn drop(&mut self) {
+            // Helper threads close the gate about 10 ms into a test; give a
+            // late one a moment before waiting the window out.
+            std::thread::sleep(Duration::from_millis(20));
+            wait_for_open_gate();
+        }
+    }
+
+    fn gate_tests_lock() -> GateTestGuard {
+        let guard = GATE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        wait_for_open_gate();
+        GateTestGuard(guard)
+    }
 
     #[test]
     fn custom_tools_require_a_successful_check_after_a_write() {
@@ -2061,6 +2275,45 @@ mod tests {
             .build();
         agent.run("check");
         assert!(!agent.run_handle().geprueft());
+    }
+
+    #[test]
+    fn sequential_tool_runs_its_batch_in_call_order() {
+        use std::sync::Mutex;
+
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut tools = ToolRegistry::new();
+        let slow_order = order.clone();
+        tools.add("slow", "", json!({}), move |_| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            slow_order.lock().unwrap().push("slow");
+            Ok("ok".into())
+        });
+        let fast_order = order.clone();
+        tools.add("fast", "", json!({}), move |_| {
+            fast_order.lock().unwrap().push("fast");
+            Ok("ok".into())
+        });
+        for (sequential, expected) in [(false, ["fast", "slow"]), (true, ["slow", "fast"])] {
+            let mut tools = tools.clone();
+            if sequential {
+                tools.declare_sequential("fast");
+            }
+            order.lock().unwrap().clear();
+            let llm = Arc::new(crate::testing::FakeLlm::new(vec![
+                vec![
+                    Chunk::tool(0, "a", "slow", "{}"),
+                    Chunk::tool(1, "b", "fast", "{}"),
+                ],
+                vec![Chunk::text("done")],
+            ]));
+            let mut agent = Agent::builder(llm)
+                .tools(tools)
+                .parallel_tools(true)
+                .build();
+            agent.run("go");
+            assert_eq!(*order.lock().unwrap(), expected, "sequential={sequential}");
+        }
     }
 
     #[test]
@@ -2274,6 +2527,7 @@ mod tests {
     /// hier würde die übrigen Tests ausbremsen.
     #[test]
     fn rate_limit_sperre_waechst_nur() {
+        let _gate = gate_tests_lock();
         rate_limit_pause(50);
         let nach_50 = RATE_LIMIT_UNTIL_MS.load(Ordering::SeqCst);
         assert!(rate_limit_remaining().is_some_and(|d| d <= Duration::from_millis(50)));
@@ -2292,5 +2546,165 @@ mod tests {
     fn obergrenze_deckt_das_uebliche_azure_fenster() {
         assert!(retry_after_ms("… Retry-After: 30s: …").unwrap() <= RETRY_AFTER_MAX_MS);
         assert!(retry_after_ms("… Retry-After: 300s: …").unwrap() > RETRY_AFTER_MAX_MS);
+    }
+
+    /// Calls `retry_request` with scripted results and counts the attempts.
+    #[cfg(feature = "openai")]
+    fn scripted_request(backoff_ms: u64, results: &[&str]) -> (Result<String, String>, usize) {
+        let mut attempts = 0;
+        let result = retry_request(backoff_ms, || {
+            let r = results[attempts];
+            attempts += 1;
+            match r.strip_prefix("ok:") {
+                Some(value) => Ok(value.to_string()),
+                None => Err(r.to_string()),
+            }
+        });
+        (result, attempts)
+    }
+
+    /// Non-streaming requests use the stream path's retry classes: transient
+    /// errors up to three attempts, a final 4xx at once.
+    #[cfg(feature = "openai")]
+    #[test]
+    fn retry_request_retries_only_transient_errors() {
+        let (result, attempts) =
+            scripted_request(0, &["HTTP 503: busy", "Netzwerkfehler: reset", "ok:answer"]);
+        assert_eq!((result.as_deref(), attempts), (Ok("answer"), 3));
+
+        let (result, attempts) = scripted_request(0, &["HTTP 401: bad key", "ok:never"]);
+        assert_eq!(
+            (result.unwrap_err().as_str(), attempts),
+            ("HTTP 401: bad key", 1)
+        );
+
+        let (result, attempts) =
+            scripted_request(0, &["HTTP 500: a", "HTTP 502: b", "HTTP 503: c"]);
+        assert_eq!((result.unwrap_err().as_str(), attempts), ("HTTP 503: c", 3));
+    }
+
+    /// The gate is shared both ways. Another (simulated) request closes it
+    /// before the first attempt: this request waits. Another request closes it
+    /// during this request's backoff: the check after the pause catches it.
+    /// This request's own `Retry-After` closes it for the others. A window
+    /// beyond the cap ends at once. Tiny windows: the gate is process-wide.
+    #[cfg(feature = "openai")]
+    #[test]
+    fn retry_request_shares_the_rate_limit_gate() {
+        let _gate = gate_tests_lock();
+        // Closed by someone else before the first attempt.
+        rate_limit_pause(60);
+        let start = Instant::now();
+        let (result, attempts) = scripted_request(1, &["ok:answer"]);
+        assert_eq!((result.as_deref(), attempts), (Ok("answer"), 1));
+        assert!(
+            start.elapsed() >= Duration::from_millis(55),
+            "{:?}",
+            start.elapsed()
+        );
+
+        // Closed by someone else while this request sleeps its 150 ms backoff.
+        // The long backoff leaves the helper thread room to be scheduled late.
+        let mut sent: Vec<Instant> = Vec::new();
+        let result = retry_request(150, || {
+            sent.push(Instant::now());
+            if sent.len() == 1 {
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_millis(10));
+                    rate_limit_pause(300);
+                });
+                Err("HTTP 503: busy".to_string())
+            } else {
+                Ok("answer".to_string())
+            }
+        });
+        assert_eq!(result.as_deref(), Ok("answer"));
+        let gap = sent[1] - sent[0];
+        assert!(gap >= Duration::from_millis(250), "{gap:?}");
+
+        // This request's own Retry-After is seen by another thread.
+        let seen = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(20));
+            rate_limit_remaining().is_some()
+        });
+        let (result, attempts) = scripted_request(
+            1,
+            &[
+                "HTTP 429 (Rate-Limit), Retry-After: 0.08s: slow down",
+                "ok:answer",
+            ],
+        );
+        assert_eq!((result.as_deref(), attempts), (Ok("answer"), 2));
+        assert!(seen.join().unwrap(), "gate not visible to other requests");
+
+        let (result, attempts) = scripted_request(
+            1,
+            &["HTTP 429 (Rate-Limit), Retry-After: 300s: x", "ok:never"],
+        );
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
+    }
+
+    /// A stop pressed during the last sleep step of a wait still counts: the
+    /// caller must not start another provider request afterwards.
+    #[test]
+    fn a_stop_during_the_last_wait_step_is_seen() {
+        let cancel = new_cancel();
+        let setter = {
+            let cancel = cancel.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(5));
+                cancel.store(true, Ordering::Relaxed);
+            })
+        };
+        // One 40 ms step: the stop arrives while it sleeps.
+        assert!(!warte_abbrechbar(Duration::from_millis(40), Some(&cancel)));
+        setter.join().unwrap();
+    }
+
+    /// The stream path re-checks the shared gate after its backoff, like
+    /// `retry_request`: another agent closes the gate while this one sleeps its
+    /// 150 ms backoff, so the second attempt waits for the gate instead of
+    /// sending at once. Small window: the gate is process-wide.
+    #[test]
+    fn stream_with_retry_rechecks_the_gate_after_its_backoff() {
+        let _gate = gate_tests_lock();
+        use crate::llm::Message;
+
+        struct GateDuringBackoff {
+            sent: Mutex<Vec<Instant>>,
+            inner: crate::testing::FakeLlm,
+        }
+
+        impl Llm for GateDuringBackoff {
+            fn complete(&self, m: &[Value], t: Option<&[Value]>) -> Result<Message, String> {
+                self.inner.complete(m, t)
+            }
+
+            fn stream(&self, m: &[Value], t: Option<&[Value]>) -> Result<ChunkStream, String> {
+                let mut sent = self.sent.lock().unwrap();
+                sent.push(Instant::now());
+                if sent.len() == 1 {
+                    std::thread::spawn(|| {
+                        std::thread::sleep(Duration::from_millis(10));
+                        rate_limit_pause(300);
+                    });
+                    return Err("HTTP 503: busy".to_string());
+                }
+                self.inner.stream(m, t)
+            }
+        }
+
+        let llm = Arc::new(GateDuringBackoff {
+            sent: Mutex::new(Vec::new()),
+            inner: crate::testing::FakeLlm::new(vec![vec![Chunk::text("answer")]]),
+        });
+        let mut agent = Agent::builder(llm.clone()).retry_backoff_ms(150).build();
+
+        assert_eq!(agent.run("hi"), "answer");
+        let sent = llm.sent.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        let gap = sent[1] - sent[0];
+        assert!(gap >= Duration::from_millis(250), "{gap:?}");
     }
 }
