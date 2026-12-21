@@ -63,7 +63,7 @@ eine eigene Vorlage ([`agent_benchmarks/.env.example`](agent_benchmarks/.env.exa
 
 ## GitHub Action
 
-agentkit läuft auch als Schritt in einem Workflow — etwa für PR-Reviews oder Issue-Fixes:
+agentkit also runs as a step in a workflow, for example for PR reviews or issue fixes:
 
 ```yaml
 - uses: actions/checkout@v4
@@ -75,7 +75,10 @@ agentkit läuft auch als Schritt in einem Workflow — etwa für PR-Reviews oder
     prompt: "Reviewe die Änderungen dieses Pull Requests."
 ```
 
-Inputs, Beispiel-Workflows und Sicherheitshinweise:
+The shell is off by default (`allow-shell: "false"`) and the provider keys are kept from the
+commands the agent runs (`scrub-env: "true"`, effective with the first agentkit release after
+v0.33.0). A workflow that lets the agent run tests or builds
+sets `allow-shell: "true"`. Inputs, example workflows and security notes:
 [`agent_framework_rs/examples/github_action`](agent_framework_rs/examples/github_action/).
 
 ## Entwicklung
