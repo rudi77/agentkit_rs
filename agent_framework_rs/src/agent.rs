@@ -316,6 +316,20 @@ fn wiederholbar(error: &str) -> bool {
     !matches!(code, Some(c) if (400..500).contains(&c) && c != 408 && c != 429)
 }
 
+/// Match status codes and provider error kinds, never a word in the request
+/// or in the free-form explanation of an unrelated failure.
+fn overloaded(error: &str) -> bool {
+    if let Some(status) = error.strip_prefix("HTTP ") {
+        return matches!(status.split([' ', ':', ',']).next(), Some("429" | "529"));
+    }
+    let kind = error
+        .strip_prefix("Fehler im Stream (")
+        .or_else(|| error.strip_prefix("Anthropic-Fehler ("))
+        .and_then(|s| s.split_once("): "))
+        .map_or(error, |(kind, _)| kind);
+    crate::llm::overload_kind(kind)
+}
+
 /// Did the connection itself fail (no HTTP spoken)?
 ///
 /// Reads the `"Netzwerkfehler"` prefix that `llm.rs::describe_transport` puts
@@ -1255,16 +1269,9 @@ impl Agent {
         })
     }
 
-    /// Streamt eine Modell-Antwort; Text-Deltas gehen als Events hinaus, die
-    /// tool_calls werden rekonstruiert.
-    ///
-    /// Sowohl ein fehlgeschlagener Verbindungsaufbau als auch ein mitten im
-    /// Stream abgerissener Strom enden mit `Err` — beides ist ein Modell-/
-    /// Netzfehler, kein Ergebnis. Ein Abriss MITTEN im Stream wird vorher bis
-    /// zu [`MAX_STREAM_ABRISSE`]-mal wiederholt; eine Ablehnung (refusal) oder
-    /// ein Inhaltsfilter (content_filter) wäre beim nächsten Versuch dieselbe
-    /// und geht sofort durch. Der Teiltext im `Err` ist `Some` ⇔ der Fehler
-    /// kam MITTEN im Stream; er trägt den bis dahin gestreamten Text.
+    /// Stream one answer. A setup failure has no partial text. A broken
+    /// stream carries the text already shown, even when it is empty.
+    /// Once any chunk arrives, all retries stay on that model for this step.
     fn modell_fragen<F>(
         &self,
         messages: &[Value],
@@ -1275,17 +1282,37 @@ impl Agent {
         F: FnMut(AgentEvent),
     {
         let mut abrisse = 0u32;
+        let mut model = self.llm.as_ref();
+        let models = self.llm.stream_fallbacks();
+        let mut remaining = models.iter();
+        let mut started = false;
         loop {
+            let can_switch = !started && remaining.len() > 0;
             let versuch = self
-                .stream_with_retry(messages, cancel, on_event)
+                .stream_with_retry(model, can_switch, messages, cancel, on_event)
                 .map_err(|e| (e, None))
                 .and_then(|s| {
-                    consume_stream(s, || stopped(cancel), on_event)
+                    consume_stream(s, &mut started, || stopped(cancel), on_event)
                         .map_err(|(e, text)| (e, Some(text)))
                 });
             match versuch {
                 Ok(a) => return Ok(a),
                 Err((e, teiltext)) => {
+                    if !started && overloaded(&e) && !stopped(cancel) {
+                        if let Some((label, next)) = remaining.next() {
+                            on_event(AgentEvent::structured(
+                                MODEL_FALLBACK,
+                                json!({"model": label}),
+                                -1,
+                                "",
+                            ));
+                            if stopped(cancel) {
+                                return Err((e, teiltext));
+                            }
+                            model = next.as_ref();
+                            continue;
+                        }
+                    }
                     let nochmal = teiltext.is_some()
                         && abrisse < MAX_STREAM_ABRISSE
                         && !e.contains("refusal")
@@ -1485,6 +1512,8 @@ impl Agent {
     /// `structured` event with `kind` [`CONNECT_RETRY`].
     fn stream_with_retry<F: FnMut(AgentEvent)>(
         &self,
+        model: &dyn Llm,
+        can_switch: bool,
         messages: &[Value],
         cancel: Option<&Cancel>,
         on_event: &mut F,
@@ -1554,7 +1583,7 @@ impl Agent {
                     return Err(last);
                 }
             }
-            match self.llm.stream(messages, tools) {
+            match model.stream(messages, tools) {
                 Ok(s) => return Ok(s),
                 // Ein 401 oder 400 ist beim nächsten Versuch dasselbe — warten
                 // verzögert nur die Fehlermeldung.
@@ -1566,6 +1595,9 @@ impl Agent {
                         if ms <= RETRY_AFTER_MAX_MS {
                             rate_limit_pause(ms);
                         }
+                    }
+                    if can_switch && overloaded(&e) {
+                        return Err(e);
                     }
                     last = e;
                     if !self.connect_retry_budget.is_zero()
@@ -1882,6 +1914,7 @@ struct Antwort {
 /// Incomplete calls must never run. A cooperative stop ends the stream normally.
 fn consume_stream<F: FnMut(AgentEvent)>(
     stream: ChunkStream,
+    started: &mut bool,
     mut should_stop: impl FnMut() -> bool,
     on_event: &mut F,
 ) -> Result<Antwort, (String, String)> {
@@ -1909,6 +1942,7 @@ fn consume_stream<F: FnMut(AgentEvent)>(
             Ok(chunk) => chunk,
             Err(e) => return Err((e, content)),
         };
+        *started = true;
         truncated |= abgeschnitten;
         if let Some(usage) = usage {
             input_tokens = Some(usage.input_tokens);

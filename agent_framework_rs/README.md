@@ -760,10 +760,28 @@ sonst:
   If a compaction changes the history, the prefix no longer matches: the answer goes out
   rebuilt from the history, and stale blocks that still slip through are dropped by the
   API (`prefix_mismatch_behavior: "drop_block"`) instead of the request being rejected.
-  Depends on the `openai` feature (same `ureq`), in `auto` behind Azure and OpenAI. Not
-  built in: server-side model fallbacks. A refusal ends as an error with a hint to
-  `--model`, because a fallback mid-stream would have to take back tool calls already
-  reported, which the loop cannot do.
+  Depends on the `openai` feature (same `ureq`), in `auto` behind Azure and OpenAI.
+  A refusal ends as an error with a hint to `--model`.
+- **Model fallback on overload** (Rust agent loop, opt-in). Set an ordered,
+  comma-separated list of model IDs in `OPENAI_FALLBACK_MODELS` (also for
+  Responses and compatible servers) or `ANTHROPIC_FALLBACK_MODELS`. Azure uses
+  deployment names in `AZURE_OPENAI_FALLBACK_DEPLOYMENTS`. For example,
+  `OPENAI_FALLBACK_MODELS=backup-a,backup-b` tries those models in that order.
+  Empty entries, duplicates and the primary are skipped. The CLI builders keep
+  the provider, credentials, wire selection, schema and explicit request options.
+  Each model has its own adapter state, including Anthropic thinking blocks.
+  Library implementations can supply alternatives through `Llm::stream_fallbacks`.
+
+  Each step starts with the primary. HTTP 429 or 529 while opening the stream,
+  or a first stream error of kind `overloaded`, `overloaded_error`,
+  `rate_limit_error` or `rate_limit_exceeded`, advances to the next model.
+  The shared rate-limit gate still applies. The last model keeps the usual retry
+  policy. Any successful chunk, even an empty delta, pins retries to that model
+  for the rest of the answer. Non-streaming calls such as compaction stay on
+  their configured model. A `model_fallback` structured event names each
+  alternative before the request. Usage totals still cover all models under the
+  primary label. A job that switches models skips the `--cache` write, so its
+  result can never be served as a primary-model answer.
 - **Responses API als zweites Leitungsformat des OpenAI-Pfads** (`src/llm/responses.rs`,
   `OPENAI_WIRE_API=responses` bzw. `--wire-api responses`, kein Python-Pendant). Manche
   Reasoning-Modelle nehmen Function-Tools mit Denktiefe nur über `/v1/responses` an;
@@ -1005,7 +1023,7 @@ Diese Optionen machen agentkit zu einem Baustein wie `grep`, `jq` oder `xargs`.
 | `-j N` / `--jobs N` | Mit `--each` laufen N Aufträge gleichzeitig. `--token-limit` und `--timeout` gelten für den ganzen Lauf. |
 | `--patch` | Der Agent arbeitet auf einer Kopie des Workspaces. Auf stdout steht ein Unified Diff für `git apply`, die Antwort des Agenten geht auf stderr, das Original bleibt unberührt. Im Git-Repo wird kopiert, was Git kennt oder nicht ignoriert. `run_shell` läuft in der Kopie, ist aber keine Sandbox. |
 | `--format stream-json` | Jedes Ereignis steht als eigene JSON-Zeile auf stdout. Die Zeile hat die Felder der Trace-Zeile (`schema_version`, `seq`, `at_ms`, `task_id`, `source`, `call_id` bei Tool-Ereignissen, `etype`, `data`) und zusätzlich `type`, das gleich `etype` ist. Anders als die Trace-Datei ist sie ungekürzt und enthält `text_delta`. Zum Schluss folgt ein `{"type": "result", "exit", "result", "usage"}`. |
-| `--cache DIR` | Bei gleichem Modell, Zusatz-Prompt, Werkzeugen, Format, Schema und Auftrag kommt das gespeicherte Ergebnis, ohne dass das Modell erneut gefragt wird. Gespeichert werden nur erfolgreiche Läufe. Mit Werkzeugen sieht der Cache den Stand des Workspaces nicht, am besten passt er zu `--tools none`. |
+| `--cache DIR` | Reuse successful results for the same model, prompt, tools, strategy, format, schema and task. Jobs that use a fallback model skip the write. Best with `--tools none`, since the key excludes workspace state. |
 | `--timeout DAUER` | Obergrenze der Laufzeit (`90`, `30s`, `5m`, `1h`). Danach wird der Lauf abgebrochen und endet mit Exit `124` wie bei `timeout(1)`. Reagiert er nach zwei Sekunden nicht, endet der Prozess hart. |
 | `-f DATEI` | Datei mit Namen als Kontext (`--- Datei: NAME ---`), mehrfach möglich. |
 | `-o DATEI` | Das Resultat geht in DATEI statt auf stdout. Die Datei wird erst beim ersten Schreiben angelegt, ein gescheiterter Lauf lässt sie also unverändert. |

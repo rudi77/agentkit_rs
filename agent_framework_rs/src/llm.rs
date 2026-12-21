@@ -10,6 +10,7 @@
 //! Das macht den Agent-Loop testbar (FakeLlm) und hält ihn vom HTTP-Code getrennt.
 
 use serde_json::Value;
+use std::sync::Arc;
 
 /// Ein fragmentierter Tool-Call aus einem Streaming-Delta (pro `index` zusammenzusetzen).
 #[derive(Debug, Clone, Default)]
@@ -203,6 +204,16 @@ pub trait Llm: Send + Sync {
     /// Derselbe Call streamend -> Iterator über Chunks (Deltas).
     fn stream(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<ChunkStream, String>;
 
+    /// Ordered alternatives for the agent to try on overload before the first
+    /// chunk. Labels must be safe to display. The agent starts each step on
+    /// the primary and never follows a fallback's own list. Report overload
+    /// as an error starting with HTTP 429 or HTTP 529, or as the exact
+    /// string `overloaded`, `overloaded_error`, `rate_limit_error` or
+    /// `rate_limit_exceeded`. A successful chunk ends fallback eligibility.
+    fn stream_fallbacks(&self) -> Vec<(String, Arc<dyn Llm>)> {
+        Vec::new()
+    }
+
     /// Ein Anzeigename, der sich seit dem Bau geändert hat (z. B. nach dem
     /// Wechsel zur Responses API); `None` = der beim Bau gemeldete gilt.
     fn label_override(&self) -> Option<String> {
@@ -271,6 +282,10 @@ impl Llm for SwitchLlm {
         self.aktuell().stream(messages, tools)
     }
 
+    fn stream_fallbacks(&self) -> Vec<(String, Arc<dyn Llm>)> {
+        self.aktuell().stream_fallbacks()
+    }
+
     fn label_override(&self) -> Option<String> {
         Some(self.label())
     }
@@ -282,6 +297,24 @@ impl Llm for SwitchLlm {
 
 #[cfg(feature = "openai")]
 pub use openai::{azure_from_env, openai_from_env, openai_responses_from_env, OpenAiLlm, WireApi};
+
+pub(crate) fn overload_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "overloaded" | "overloaded_error" | "rate_limit_error" | "rate_limit_exceeded"
+    )
+}
+
+#[cfg(feature = "openai")]
+fn fallback_names(primary: &str, list: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for name in list.split(',').map(str::trim) {
+        if !name.is_empty() && name != primary && !names.iter().any(|n| n == name) {
+            names.push(name.to_owned());
+        }
+    }
+    names
+}
 
 #[cfg(feature = "openai")]
 fn token_limit(name: &str, raw: &str) -> Result<Option<u64>, String> {
@@ -640,7 +673,7 @@ mod openai {
         (AZURE_OPENAI_*, --provider azure) nicht abgebildet. Entweder --wire-api chat \
         oder --provider openai mit OPENAI_BASE_URL auf die /openai/v1-Wurzel des Endpunkts";
 
-    #[derive(Debug, Default, PartialEq, serde::Serialize)]
+    #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
     pub(super) struct RequestOptions {
         max_output_tokens: Option<u64>,
         temperature: Option<f64>,
@@ -701,6 +734,7 @@ mod openai {
 
     /// Wickelt einen OpenAI-kompatiblen Endpunkt + Modell/Deployment.
     pub struct OpenAiLlm {
+        fallbacks: Vec<(String, Arc<dyn Llm>)>,
         /// OpenAI/kompatibel: die API-Wurzel (z. B. `https://api.openai.com/v1`),
         /// den Pfad des Leitungsformats hängt [`OpenAiLlm::endpoint`] an. Azure:
         /// die vollständige Deployment-URL (nur Chat Completions).
@@ -739,8 +773,40 @@ mod openai {
     }
 
     impl OpenAiLlm {
+        /// Apply the CLI fallback list after schema, wire and effort selection.
+        pub(crate) fn with_env_fallbacks(mut self) -> Self {
+            let key = if self.azure {
+                "AZURE_OPENAI_FALLBACK_DEPLOYMENTS"
+            } else {
+                "OPENAI_FALLBACK_MODELS"
+            };
+            for name in fallback_names(&self.model, &std::env::var(key).unwrap_or_default()) {
+                let mut other = if self.azure {
+                    match azure_for_deployment(Some(&name)) {
+                        Ok(llm) => llm,
+                        Err(e) => {
+                            eprintln!("[WARN] Skipping fallback deployment: {e}");
+                            continue;
+                        }
+                    }
+                } else {
+                    let mut llm = Self::new(self.base.clone(), false, &self.api_key, &name);
+                    llm.query.clone_from(&self.query);
+                    llm
+                };
+                other.wire = self.wire;
+                other.request_options = self.request_options.clone();
+                other.response_format.clone_from(&self.response_format);
+                other.reasoning_effort.clone_from(&self.reasoning_effort);
+                other.reasoning_summary.clone_from(&self.reasoning_summary);
+                self.fallbacks.push((other.label(), Arc::new(other)));
+            }
+            self
+        }
+
         fn new(base: String, azure: bool, api_key: &str, model: &str) -> Self {
             OpenAiLlm {
+                fallbacks: Vec::new(),
                 base,
                 query: String::new(),
                 azure,
@@ -1225,12 +1291,17 @@ mod openai {
             .then(|| CONTENT_FILTER_ERROR.to_string())
     }
 
-    /// Ein Fehlerobjekt (`type`/`code`, `message`) mitten im Stream → Meldung,
-    /// für Chat Completions und die Responses API gleich.
+    /// Keep a specific overload code even if the outer type is generic.
+    /// The error prefix is part of the stream retry contract.
     pub(super) fn error_in_stream(e: &Value) -> String {
+        let code = e["code"].as_str();
+        let kind = code
+            .filter(|c| overload_kind(c))
+            .or(e["type"].as_str())
+            .or(code);
         format!(
             "Fehler im Stream ({}): {}",
-            e["type"].as_str().or(e["code"].as_str()).unwrap_or("?"),
+            kind.unwrap_or("?"),
             e["message"].as_str().unwrap_or("")
         )
     }
@@ -1327,6 +1398,10 @@ mod openai {
     }
 
     impl Llm for OpenAiLlm {
+        fn stream_fallbacks(&self) -> Vec<(String, Arc<dyn Llm>)> {
+            self.fallbacks.clone()
+        }
+
         fn label_override(&self) -> Option<String> {
             (self.wire == WireApi::Auto && self.wire() == WireApi::Responses).then(|| self.label())
         }
@@ -1396,11 +1471,15 @@ mod openai {
     /// `OPENAI_WIRE_API=responses` (auch über `--wire-api`) ist hier ein Fehler:
     /// der Azure-Pfad spricht nur Chat Completions.
     pub fn azure_from_env() -> Result<OpenAiLlm, String> {
+        azure_for_deployment(None)
+    }
+
+    fn azure_for_deployment(deployment: Option<&str>) -> Result<OpenAiLlm, String> {
         let get = |k: &str| std::env::var(k).map_err(|_| format!("env-Variable {k} fehlt"));
         let llm = OpenAiLlm::azure(
             &get("AZURE_OPENAI_ENDPOINT")?,
             &get("AZURE_OPENAI_API_KEY")?,
-            &get("AZURE_OPENAI_DEPLOYMENT")?,
+            &deployment.map_or_else(|| get("AZURE_OPENAI_DEPLOYMENT"), |d| Ok(d.to_owned()))?,
             &std::env::var("AZURE_OPENAI_API_VERSION").unwrap_or_else(|_| "2024-10-21".to_string()),
         );
         llm.with_wire_api(WireApi::from_env()?)?.with_env_settings()

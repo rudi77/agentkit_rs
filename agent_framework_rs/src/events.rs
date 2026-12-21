@@ -54,6 +54,10 @@ pub const CTX_EVENTS: &str = "ctx_events";
 /// TUI show the record as one line.
 pub const CONNECT_RETRY: &str = "connect_retry";
 
+/// Emitted before trying another model on overload. `model` is the next
+/// model's display label. No provider response body is included.
+pub const MODEL_FALLBACK: &str = "model_fallback";
+
 /// The one status line for a [`CONNECT_RETRY`] payload (CLI and TUI share it):
 /// that the connection failed, how long the next pause is and how much of the
 /// budget is gone. `None` for a payload of another shape.

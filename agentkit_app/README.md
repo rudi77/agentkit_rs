@@ -31,6 +31,14 @@ und Erklärung des Tools gehen in jedem Modellaufruf mit, auch wenn nie ein Schw
 LLM-Zugang) gibt es keinen Coding-Agenten und damit auch kein `swarm`-Tool — dieselbe
 Grenze gilt dort schon fürs `task`-Tool.
 
+## Model fallback
+
+Set `OPENAI_FALLBACK_MODELS`, `ANTHROPIC_FALLBACK_MODELS` or
+`AZURE_OPENAI_FALLBACK_DEPLOYMENTS` to an ordered, comma-separated list of
+alternatives on the same provider. The CLI and TUI can switch on overload
+only before the first chunk. Jobs that switch skip the `--cache` write.
+See the [user manual](../agent_framework_rs/docs/USER_MANUAL.md#3-llm-zugang-einrichten).
+
 ## Bauen, testen, installieren
 
 ```bash

@@ -117,7 +117,25 @@ Ausprobieren, aber nicht „intelligent“. Für echte Arbeit brauchst du **Azur
 | `ANTHROPIC_EFFORT` | optional: Denktiefe `low` \| `medium` \| `high` \| `xhigh` \| `max` |
 | `ANTHROPIC_MAX_TOKENS` | Positive integer overriding both Messages API defaults (64,000 for streaming and 16,000 for non-streaming requests such as compaction). |
 | `ANTHROPIC_BASE_URL` | optional: Proxy/Gateway statt `https://api.anthropic.com` |
+| `OPENAI_FALLBACK_MODELS` | Ordered model IDs for OpenAI, Responses or a compatible server, separated by commas. |
+| `AZURE_OPENAI_FALLBACK_DEPLOYMENTS` | Ordered Azure deployment names on the same endpoint, separated by commas. |
+| `ANTHROPIC_FALLBACK_MODELS` | Ordered Anthropic model IDs, separated by commas. |
 | `AGENTKIT_CONNECT_RETRY` | optional: seconds a model call keeps retrying while the connection itself fails (no HTTP answer, e.g. a VPN switch). Default off: three attempts, then exit 2. With a value, the gap between attempts grows up to 30 s, each pause prints a `[WAIT]` line on stderr (also with `-p`), and the stop button still works. Once the time is used up the run ends as before (exit 2). Provider replies (429, 5xx) keep their three attempts. |
+
+**Model fallback is off by default.** To enable it, set the variable for your
+provider in the environment or the `env` section of `config.json`, for example
+`{"env":{"OPENAI_FALLBACK_MODELS":"backup-a,backup-b"}}`. Use raw IDs that
+support the same request options as the primary. Empty entries, repeated IDs
+and the primary ID are ignored.
+
+Each step starts with the primary. On HTTP 429, HTTP 529 or a provider overload
+or rate-limit error before the first chunk, agentkit tries the next model in
+order. The process-wide rate-limit pause still applies. After the first chunk,
+retries stay with that model. A refusal, invalid request or connection failure
+does not trigger a switch. The CLI and TUI announce each attempt, and traces
+and stream JSON record a `model_fallback` event. Usage totals include all
+attempts under the primary model name. Jobs that switch skip the result cache
+write. Non-streaming requests such as compaction keep their configured model.
 
 **Anthropic** läuft über die native Messages API, nicht über einen OpenAI-Umweg: der
 wiederholte Teil des Verlaufs wird aus dem Prompt-Cache gelesen (in der Bilanzzeile als

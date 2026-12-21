@@ -76,7 +76,7 @@ pub(super) fn run_mcp_serve(
                 spinner: false,
                 stream_json: false,
             };
-            let (_, final_, hard_error, _) = run_task(
+            let (_, final_, hard_error, _, _) = run_task(
                 agent,
                 &task,
                 &mut renderer,

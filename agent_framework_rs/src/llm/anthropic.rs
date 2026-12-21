@@ -56,6 +56,7 @@ const MAX_TOKENS_COMPLETE: u64 = 16_000;
 
 /// Anthropic-LLM über die Messages API.
 pub struct AnthropicLlm {
+    fallbacks: Vec<(String, Arc<dyn Llm>)>,
     url: String,
     api_key: String,
     model: String,
@@ -82,6 +83,7 @@ impl AnthropicLlm {
     /// Standard-Endpunkt `https://api.anthropic.com`.
     pub fn new(api_key: &str, model: &str) -> Self {
         AnthropicLlm {
+            fallbacks: Vec::new(),
             url: "https://api.anthropic.com/v1/messages".to_string(),
             api_key: api_key.to_string(),
             model: model.to_string(),
@@ -112,6 +114,21 @@ impl AnthropicLlm {
     /// Einschränkungen der API erfüllen (siehe [`crate::schema::native_compatible`]).
     pub fn with_output_schema(mut self, schema: Value) -> Self {
         self.output_format = Some(json!({"type": "json_schema", "schema": schema}));
+        self
+    }
+
+    pub(crate) fn with_env_fallbacks(mut self) -> Self {
+        let list = std::env::var("ANTHROPIC_FALLBACK_MODELS").unwrap_or_default();
+        for name in super::fallback_names(&self.model, &list) {
+            // Each model needs its own thinking-block replay cache.
+            let mut other = Self::new(&self.api_key, &name);
+            other.url.clone_from(&self.url);
+            other.effort.clone_from(&self.effort);
+            other.max_tokens = self.max_tokens;
+            other.output_format.clone_from(&self.output_format);
+            self.fallbacks
+                .push((format!("anthropic:{name}"), Arc::new(other)));
+        }
         self
     }
 
@@ -178,6 +195,10 @@ impl AnthropicLlm {
 }
 
 impl Llm for AnthropicLlm {
+    fn stream_fallbacks(&self) -> Vec<(String, Arc<dyn Llm>)> {
+        self.fallbacks.clone()
+    }
+
     fn cache_identity(&self) -> Option<String> {
         self.max_tokens.map(|n| json!([self.url, n]).to_string())
     }

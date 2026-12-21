@@ -282,7 +282,7 @@ fn repl_dispatch(user: &str, agent: &mut Agent, renderer: &mut Renderer, ctx: &R
     let vorher = agentkit::context_report(agent).total;
     let start = std::time::Instant::now();
     let taken = std::mem::replace(agent, build_dummy());
-    let (back, final_text, _hard, usage) = run_task(
+    let (back, final_text, _hard, usage, _) = run_task(
         taken,
         &prompt,
         renderer,
