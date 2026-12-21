@@ -102,7 +102,8 @@ jobs: `build voll` and `build cli` for each of the five platforms (runners
 `ubuntu-latest`, `windows-latest`, `ubuntu-24.04-arm`, `macos-15-intel`,
 `macos-15`) and for the static musl build (`ubuntu-latest, musl`),
 `ctxman_rs (Tests + Paket)`, `agentkit_swarm (Tests)`, `agentkit_work (Tests)`
-and `GitHub Release`.
+and `GitHub Release`. In the last job, check that `Attest release assets`
+succeeded before publication.
 
 If a job fails, the tag stays. No tag is moved or deleted without an explicit
 request. Fix the cause with a PR, then tag the next candidate.
@@ -130,6 +131,20 @@ gh release view vX.Y.Z-rc.N --json isPrerelease,assets,body
   refuse a download that does not match `SHA256SUMS`. Spot-check it:
   `gh release download vX.Y.Z-rc.N -p SHA256SUMS -p agentkit-skills.json`,
   then `grep agentkit-skills.json SHA256SUMS | sha256sum -c -`.
+- **Build provenance:** GitHub stores the attestation separately, so the
+  release still has eighteen assets. Verify both files from the checksum
+  check against the expected release commit for a tag push or a manual
+  dispatch. Replace `<commit>` with its full SHA.
+
+  ```bash
+  commit='<commit>'
+  for file in SHA256SUMS agentkit-skills.json; do
+    gh attestation verify "$file" --repo rudi77/agentkit_rs \
+      --signer-workflow rudi77/agentkit_rs/.github/workflows/release.yml \
+      --source-digest "$commit" || exit 1
+  done
+  ```
+
 - **Pre-release:** a candidate must be `isPrerelease: true`, a stable release
   `false`. Only the stable one becomes `latest`, and `agentkit skills install
   NAME`, `plugins install NAME` and the setup script install from there.

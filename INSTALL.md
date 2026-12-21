@@ -190,7 +190,8 @@ if (-not $line) { throw 'SHA256SUMS has no entry for agentkit_setup.ps1' }
 if ((Get-FileHash -Algorithm SHA256 agentkit_setup.ps1).Hash -ne $line.Line.Split(' ')[0]) { throw 'checksum mismatch' }
 ```
 
-Then start the local copy (`.\agentkit_setup.ps1`).
+To [verify the origin of the script](#verify-build-provenance), check the downloaded
+file before starting the local copy (`.\agentkit_setup.ps1`).
 
 Seit v0.13.1 enthalten alle Varianten das volle **Context-Management** (`ctxman`):
 Watermark-GC, verlustfreie Auslagerung großer Tool-Ergebnisse (`expand_context_ref`)
@@ -275,6 +276,32 @@ curl -fsSL -o /tmp/agentkit-examples.zip \
   https://github.com/rudi77/agentkit_rs/releases/latest/download/agentkit-examples.zip
 unzip /tmp/agentkit-examples.zip -d ~/agentkit   # -> ~/agentkit/examples/…
 ```
+
+### Verify build provenance
+
+Someone who can replace a release asset could also replace its checksum. The
+[release workflow](.github/workflows/release.yml) publishes a signed build
+attestation to GitHub before uploading the files. It links the digest of each
+asset, including `SHA256SUMS`, to the workflow and source commit. GitHub stores
+the attestation separately from the release downloads.
+
+Use an authenticated [GitHub CLI](https://cli.github.com/manual/gh_attestation_verify)
+in the download directory. Replace `agentkit-linux-x86_64` with the file you
+downloaded, for example `agentkit_setup.ps1`. Run this before executing the file.
+
+```sh
+gh attestation verify agentkit-linux-x86_64 --repo rudi77/agentkit_rs --signer-workflow rudi77/agentkit_rs/.github/workflows/release.yml
+```
+
+Success means the release workflow attested these exact bytes. To require a
+specific version, add `--source-digest <commit>` with the full commit SHA you
+trust for that release. This also works for manual releases, where the workflow
+can run on a branch before it creates the tag. A valid attestation still relies
+on the integrity of the source and build workflow.
+
+If verification fails, stop before installing. Older releases may have no
+attestation. This check is manual. The setup script, GitHub Action and
+`agentkit --upgrade` keep their checksum checks and do not verify attestations.
 
 ---
 

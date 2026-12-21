@@ -44,6 +44,8 @@ systems without glibc, Windows x86_64, macOS Intel/Apple Silicon; with and witho
 are attached to every
 [GitHub release](https://github.com/rudi77/agentkit_rs/releases). Details and all
 ways (setup script, `cargo install`, install scripts) are in [INSTALL.md](INSTALL.md).
+Before running a downloaded binary or setup script, you can
+[verify its build provenance](INSTALL.md#verify-build-provenance) with the GitHub CLI.
 
 Fastest way on Windows:
 
