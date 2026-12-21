@@ -391,6 +391,21 @@ pub struct WorkBudget {
     pub max_attempts_per_item: u32,
     pub max_steps_per_attempt: u32,
     pub max_parallel_agents: u32,
+    /// Limit on the input plus output tokens of all attempts of the project,
+    /// summed from the `token_usage` events the executor reports
+    /// ([`WorkState::usage_totals`](crate::WorkState::usage_totals)).
+    /// Checked before each attempt starts, so an attempt in flight may end
+    /// above it. `#[serde(default)]` keeps older journals readable.
+    #[serde(default)]
+    pub max_tokens: Option<u64>,
+    /// Limit on the model calls of all attempts of the project: one
+    /// `token_usage` event is one call. Checked like `max_tokens`.
+    #[serde(default)]
+    pub max_model_calls: Option<u64>,
+    /// Limit on the tool calls of all attempts of the project
+    /// (`WorkAttempt::tool_calls`). Checked like `max_tokens`.
+    #[serde(default)]
+    pub max_tool_calls: Option<u64>,
 }
 
 impl Default for WorkBudget {
@@ -401,6 +416,9 @@ impl Default for WorkBudget {
             max_attempts_per_item: 3,
             max_steps_per_attempt: 40,
             max_parallel_agents: 1,
+            max_tokens: None,
+            max_model_calls: None,
+            max_tool_calls: None,
         }
     }
 }
@@ -551,6 +569,44 @@ pub struct WorkAttempt {
     /// Grund wie bei `WorkItem::verification_policy`.
     #[serde(default)]
     pub verification: Option<AttemptVerification>,
+    /// Model usage of this attempt (`WorkEvent::AttemptUsageRecorded`).
+    /// Zero for an attempt without model calls and for one whose process
+    /// died before the end: its usage was never journaled.
+    #[serde(default)]
+    pub usage: AttemptUsage,
+}
+
+/// Model usage of one attempt, summed from the `token_usage` events of its
+/// agents (one event per model call, streamed or `complete()`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AttemptUsage {
+    pub model_calls: u64,
+    /// All input tokens, cached ones included.
+    pub input_tokens: u64,
+    pub output_tokens: u64,
+    /// The part of `input_tokens` served from the prompt cache.
+    pub cached_input_tokens: u64,
+}
+
+impl AttemptUsage {
+    /// Adds one model call with its reported usage.
+    pub fn add_call(&mut self, usage: &agentkit::Usage) {
+        self.model_calls = self.model_calls.saturating_add(1);
+        self.input_tokens = self.input_tokens.saturating_add(usage.input_tokens);
+        self.output_tokens = self.output_tokens.saturating_add(usage.output_tokens);
+        self.cached_input_tokens = self
+            .cached_input_tokens
+            .saturating_add(usage.cached_input_tokens);
+    }
+
+    /// The tokens `WorkBudget::max_tokens` counts: input plus output.
+    pub fn tokens(&self) -> u64 {
+        self.input_tokens.saturating_add(self.output_tokens)
+    }
+
+    pub fn is_empty(&self) -> bool {
+        *self == AttemptUsage::default()
+    }
 }
 
 /// Ein Artefakt, das ein Versuch abgelegt hat. Liegt bewusst im Workspace

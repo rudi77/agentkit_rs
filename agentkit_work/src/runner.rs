@@ -18,16 +18,16 @@ use std::fmt::Write as _;
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Mutex};
 
-use agentkit::{AgentEvent, Cancel};
+use agentkit::{AgentEvent, Cancel, EventData};
 
 use crate::error::WorkError;
 use crate::event::{WorkEvent, AUTOMATED_TESTS_BY};
 use crate::executor::{AgentExecutor, AgentWorkPackage};
 use crate::graph::GraphGateway;
 use crate::model::{
-    id_order, item_branch_name, now_ms, ArtifactKind, AttemptId, AttemptStatus, CompletionReason,
-    ExecutorKind, FailureInfo, FailureKind, RunStatus, VerificationPolicy, WorkArtifact,
-    WorkBudget, WorkItem, WorkItemId, WorkItemKind, WorkItemStatus,
+    id_order, item_branch_name, now_ms, ArtifactKind, AttemptId, AttemptStatus, AttemptUsage,
+    CompletionReason, ExecutorKind, FailureInfo, FailureKind, RunStatus, VerificationPolicy,
+    WorkArtifact, WorkBudget, WorkItem, WorkItemId, WorkItemKind, WorkItemStatus,
 };
 use crate::scheduler::{self, Decision};
 use crate::state::WorkState;
@@ -1261,6 +1261,7 @@ struct ExecutedAttempt {
     result: AttemptResult,
     steps: u32,
     tool_calls: u32,
+    usage: AttemptUsage,
 }
 
 enum AttemptResult {
@@ -1406,6 +1407,7 @@ fn execute_attempt(
                 result: AttemptResult::MergeConflict(reason),
                 steps: 0,
                 tool_calls: 0,
+                usage: AttemptUsage::default(),
             });
         }
     };
@@ -1456,6 +1458,7 @@ fn execute_attempt(
 
     let mut steps: u32 = 0;
     let mut tool_calls: u32 = 0;
+    let mut usage = AttemptUsage::default();
     let mut literal_cancel = false;
     let mut last_renew_ms = claim.claimed_at_ms;
     let mut lease_error: Option<WorkError> = None;
@@ -1469,6 +1472,11 @@ fn execute_attempt(
             match ev.etype {
                 agentkit::STEP => steps += 1,
                 agentkit::TOOL_CALL => tool_calls += 1,
+                agentkit::TOKEN_USAGE => {
+                    if let EventData::TokenUsage(u) = &ev.data {
+                        usage.add_call(u);
+                    }
+                }
                 // A real stop emits CANCELLED without a root FINAL. Ignore
                 // phase and helper answers, which belong to other sources.
                 agentkit::FINAL if ev.source.is_empty() => {
@@ -1519,6 +1527,7 @@ fn execute_attempt(
         },
         steps,
         tool_calls,
+        usage,
     })
 }
 
@@ -1539,9 +1548,20 @@ fn record_attempt(
         result,
         steps,
         tool_calls,
+        usage,
     } = executed;
     let item_id = &claim.item_id;
     let attempt_id = &claim.attempt_id;
+    // Before the outcome, so the usage is journaled whatever the outcome
+    // is: spent tokens count against the budget, also those of a failed or
+    // interrupted attempt.
+    if !usage.is_empty() {
+        store.submit(WorkEvent::AttemptUsageRecorded {
+            attempt: attempt_id.clone(),
+            usage,
+            at_ms: now_ms(),
+        })?;
+    }
     let is_planning = pkg.item.kind == WorkItemKind::Planning;
 
     let meta = AttemptOutcomeMeta {
