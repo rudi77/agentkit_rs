@@ -1835,3 +1835,64 @@ fn missing_file_reports_a_pending_restart_once() {
     assert!(!reader.read_new().unwrap().neu_begonnen);
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+/// A member's latest vote counts, as in `SwarmResult`: a withdrawal moves the
+/// member from the approvals to the rejections, a reapproval moves it back.
+#[test]
+fn latest_vote_per_member_counts_in_the_swarm_view() {
+    let dir = tmp("swarm_withdrawal");
+    let pfad = dir.join("trace-1-1.jsonl");
+    let vote = |seq: u64, von: &str, ja: bool| {
+        zeile(
+            seq,
+            von,
+            "structured",
+            json!({"structured": {"kind": "swarm_event", "payload": {"vote_submitted": {"message": {
+                "id": format!("v{seq}"), "swarm_id": "s1", "from": von, "to": "broadcast",
+                "kind": "vote", "content": json!({"zustimmung": ja}).to_string(),
+                "reply_to": null, "correlation_id": "msg-1", "created_at": 1, "hop_count": 0
+            }}}}}),
+        )
+    };
+    let vorschlag = zeile(
+        1,
+        "a",
+        "structured",
+        json!({"structured": {"kind": "swarm_event", "payload": {"proposal_created": {"message": {
+            "id": "msg-1", "swarm_id": "s1", "from": "a", "to": "broadcast",
+            "kind": "proposal", "content": "done", "reply_to": null,
+            "correlation_id": null, "created_at": 1, "hop_count": 0
+        }}}}}),
+    );
+    let ergebnis = zeile(
+        6,
+        "",
+        "structured",
+        json!({"structured": {"kind": "swarm_result", "payload": {
+            "reason": "idle", "messages_sent": 0, "dead_letters": [], "turns": {},
+            "proposals": [{"id": "msg-1", "from": "a", "approvals": ["c"], "accepted": false}],
+            "required_approvals": 2
+        }}}),
+    );
+    std::fs::write(
+        &pfad,
+        format!(
+            "{vorschlag}\n{}\n{}\n{}\n{}\n{ergebnis}\n",
+            vote(2, "b", true),
+            vote(3, "b", false),
+            vote(4, "c", false),
+            vote(5, "c", true)
+        ),
+    )
+    .unwrap();
+    let mut reader = TraceReader::open(&pfad);
+    let mut state = TraceState::new();
+    state.extend(reader.read_new().unwrap().events);
+
+    let s = state.swarm();
+    assert_eq!(s.proposals.len(), 1);
+    assert_eq!(s.proposals[0].approvals, vec!["c"], "b withdrew");
+    assert_eq!(s.proposals[0].rejections, vec!["b"], "c approved again");
+
+    let _ = std::fs::remove_dir_all(&dir);
+}

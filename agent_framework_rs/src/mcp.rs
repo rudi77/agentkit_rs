@@ -10,17 +10,27 @@
 //! requests in flight at one server. The server's own requests get a reply
 //! (`ping` a result, everything else `-32601`, see `server_request_reply`);
 //! its notifications are dropped, so the tool list stays as loaded at connect.
+//!
+//! A stdio server that exited (process gone or stdout closed) is started again
+//! by the next tool call to it (same command, new handshake), at most
+//! [`MAX_RESTARTS`] times per client, and only after the approval `run_shell`
+//! gets ([`MCPClient::set_restart_approval`]; none set = no restart). The old
+//! process is ended first. The call that was running when the server died is
+//! never repeated: it may have had an effect. The registered tool list stays
+//! fixed; a tool the restarted server no longer offers, or offers with other
+//! annotations or another input schema, returns an error.
 
-use crate::agent::{Agent, Cancel, RunHandle};
+use crate::agent::{stopped, Agent, Cancel, RunHandle};
+use crate::coding::ApproveFn;
 use crate::jsonrpc::{self, Peer, RpcError};
 use crate::memory::truncate;
 use crate::tools::{ToolEffect, ToolRegistry};
 use serde_json::{json, Value};
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::io::BufReader;
 use std::process::{Child, Command, Stdio};
-use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
 use std::time::Duration;
 
 /// Render MCP blocks in order without passing binary payloads to the model.
@@ -190,6 +200,9 @@ fn mit_kaltstart_hinweis(err: String) -> String {
 /// Lesen auffällt.
 const CLOSED: &str = "MCP-Server hat die Verbindung geschlossen";
 
+/// A call the run's cancel flag stopped, also while it waited for a restart.
+const CANCELLED: &str = "MCP request cancelled";
+
 /// Fester Teilstring der Timeout-Meldung aus [`Inner::rpc`]. AN EINER STELLE
 /// definiert und sowohl beim Formatieren dort als auch beim Erkennen in
 /// [`mit_kaltstart_hinweis`] verwendet — sonst könnten Erzeugung und Erkennung
@@ -229,7 +242,9 @@ struct Session {
     /// from several threads are in flight at once, the reader matches the
     /// replies by `id`.
     peer: Peer,
-    child: Child,
+    /// In a `Mutex` because `try_wait` needs `&mut`: a call checks whether the
+    /// process exited, also while a child of it still holds stdout open.
+    child: Mutex<Child>,
 }
 
 /// How long a server gets to exit after its stdin is closed before it is killed.
@@ -241,15 +256,38 @@ const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 /// fails after the spawn.
 impl Drop for Session {
     fn drop(&mut self) {
+        self.shut_down();
+    }
+}
+
+impl Session {
+    /// Closes stdin, waits at most [`SHUTDOWN_GRACE`] for the exit, then kills
+    /// and reaps the process. Safe to repeat: an exited process stays exited.
+    fn shut_down(&self) {
         self.peer.close();
+        let mut child = self.child.lock().unwrap_or_else(|p| p.into_inner());
         let deadline = std::time::Instant::now() + SHUTDOWN_GRACE;
-        while matches!(self.child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
+        while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
-        if !matches!(self.child.try_wait(), Ok(Some(_))) {
-            let _ = self.child.kill();
-            let _ = self.child.wait();
+        if !matches!(child.try_wait(), Ok(Some(_))) {
+            let _ = child.kill();
+            let _ = child.wait();
         }
+    }
+
+    /// The process exited, or the reader saw the end of its stdout. Checks
+    /// both: a background child of the server can keep stdout open after the
+    /// server itself exited.
+    fn is_dead(&self) -> bool {
+        self.peer.is_closed()
+            || matches!(
+                self.child
+                    .lock()
+                    .unwrap_or_else(|p| p.into_inner())
+                    .try_wait(),
+                Ok(Some(_))
+            )
     }
 }
 
@@ -262,10 +300,35 @@ impl Inner {
         let stdout = child.stdout.take().ok_or("kein stdout")?;
         let peer = Peer::new(stdin);
         jsonrpc::spawn_answering_reader(BufReader::new(stdout), &peer, server_request_reply);
-        Ok(Inner::Stdio(Session { peer, child }))
+        Ok(Inner::Stdio(Session {
+            peer,
+            child: Mutex::new(child),
+        }))
     }
 
-    /// Server notifications do not extend the request deadline.
+    /// A stdio server that exited or whose stdout ended is gone. HTTP has no
+    /// process of its own here, so it never counts as closed.
+    fn is_closed(&self) -> bool {
+        match self {
+            Inner::Stdio(session) => session.is_dead(),
+            #[cfg(feature = "mcp-http")]
+            Inner::Http(_) => false,
+        }
+    }
+
+    /// Ends a stdio server before its replacement starts (bounded, see
+    /// [`Session::shut_down`]), so the two never run at once.
+    fn shut_down(&self) {
+        match self {
+            Inner::Stdio(session) => session.shut_down(),
+            #[cfg(feature = "mcp-http")]
+            Inner::Http(_) => {}
+        }
+    }
+
+    /// Server notifications do not extend the request deadline. Only the
+    /// stdio tests call it; the client passes its run's cancel flag.
+    #[cfg(all(test, unix))]
     fn rpc(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
         self.rpc_with_cancel(method, params, timeout, None)
     }
@@ -294,7 +357,7 @@ impl Inner {
             Inner::Http(http) => http.request(method, params, timeout),
         };
         reply.map_err(|e| match e {
-            RpcError::Cancelled => "MCP request cancelled".to_string(),
+            RpcError::Cancelled => CANCELLED.to_string(),
             RpcError::Closed => self.with_invalid_lines(CLOSED.to_string()),
             RpcError::Timeout => self.with_invalid_lines(format!(
                 "{TIMEOUT_MARKER} nach {}s bei '{method}'",
@@ -321,16 +384,25 @@ impl Inner {
         }
     }
 
+    #[cfg(all(test, unix))]
+    fn list_tools(&self, timeout: Duration) -> Result<Vec<Value>, String> {
+        self.list_tools_with_cancel(timeout, None)
+    }
+
     /// Follow opaque cursors in server order. All pages share the original
     /// timeout so even a stream of distinct cursors cannot stall startup.
-    fn list_tools(&self, timeout: Duration) -> Result<Vec<Value>, String> {
+    fn list_tools_with_cancel(
+        &self,
+        timeout: Duration,
+        cancel: Option<&Cancel>,
+    ) -> Result<Vec<Value>, String> {
         let start = std::time::Instant::now();
         let mut remaining = timeout;
         let mut tools = Vec::new();
         let mut seen = BTreeSet::new();
         let mut params = json!({});
         loop {
-            let mut page = self.rpc("tools/list", params, remaining)?;
+            let mut page = self.rpc_with_cancel("tools/list", params, remaining, cancel)?;
             let batch = page
                 .get_mut("tools")
                 .and_then(Value::as_array_mut)
@@ -497,10 +569,287 @@ impl ServerHandshake {
     }
 }
 
+/// How often one client starts a dead stdio server again before it stays down.
+/// Bounds a server that crashes on every call.
+const MAX_RESTARTS: u32 = 3;
+
+/// How a stdio server was started, kept to start it again after it exited.
+struct Launch {
+    command: String,
+    args: Vec<String>,
+    env: Option<Vec<(String, String)>>,
+}
+
+impl Launch {
+    /// Starts the server process; the handshake is up to the caller.
+    fn spawn(&self) -> Result<Inner, String> {
+        let env = self.env.as_deref();
+        let mut cmd = Command::new(resolve_command(&self.command, env));
+        cmd.args(&self.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        // Before the configured env, so a key the user passes to a server
+        // explicitly still reaches it.
+        crate::coding::scrub_provider_keys(&mut cmd);
+        for (k, v) in env.unwrap_or_default() {
+            cmd.env(k, v);
+        }
+        let child = cmd.spawn().map_err(|e| e.to_string())?;
+        Inner::start(child)
+    }
+
+    /// Command and arguments as one shell line, for the restart approval.
+    /// The env is left out: it can hold secrets.
+    fn command_line(&self) -> String {
+        std::iter::once(&self.command)
+            .chain(&self.args)
+            .map(|word| shell_word(word))
+            .collect::<Vec<_>>()
+            .join(" ")
+    }
+}
+
+/// `word` quoted for a POSIX shell unless it is plainly safe.
+fn shell_word(word: &str) -> String {
+    let plain = |c: char| c.is_ascii_alphanumeric() || "-_./:=@%+,".contains(c);
+    if !word.is_empty() && word.chars().all(plain) {
+        word.to_string()
+    } else {
+        format!("'{}'", word.replace('\'', r"'\''"))
+    }
+}
+
+/// Handshake: initialize -> initialized -> tools/list. Returns the sanitized
+/// tools. `cancel` stops it during the requests.
+fn handshake(
+    inner: &Inner,
+    cancel: Option<&Cancel>,
+) -> Result<(ServerHandshake, Vec<Value>), String> {
+    let protocol_version = match inner {
+        Inner::Stdio(_) => STDIO_PROTOCOL_VERSION,
+        #[cfg(feature = "mcp-http")]
+        Inner::Http(_) => crate::mcp_http::PROTOCOL_VERSION,
+    };
+    let handshake_timeout = timeout_from_env("AGENTKIT_MCP_HANDSHAKE_TIMEOUT", HANDSHAKE_TIMEOUT);
+    let init_result = inner
+        .rpc_with_cancel(
+            "initialize",
+            json!({
+                "protocolVersion": protocol_version,
+                "capabilities": {},
+                "clientInfo": {"name": "agentkit-rs", "version": "0.1.0"},
+            }),
+            handshake_timeout,
+            cancel,
+        )
+        .map_err(mit_kaltstart_hinweis)?;
+    let handshake = ServerHandshake::parse_for(&init_result, protocol_version)?;
+    inner.notify("notifications/initialized", json!({}))?;
+    let tools = if handshake.offers_tools() {
+        inner
+            .list_tools_with_cancel(handshake_timeout, cancel)
+            .map_err(mit_kaltstart_hinweis)?
+    } else {
+        Vec::new()
+    };
+    Ok((handshake, sanitize_tools(tools)))
+}
+
+/// The session to one server and what restarting it needs. Registered tools
+/// hold the link, not the session, so one restart serves all of them.
+struct Link {
+    /// Names the server in errors: its config name, else command or URL.
+    label: String,
+    /// `None` for HTTP: there is no process to start again.
+    launch: Option<Launch>,
+    /// Tool definitions from the handshake at connect, by name. The registry
+    /// and its checks (dry run, read-only roles) were built from these.
+    connected: BTreeMap<String, Value>,
+    /// Asked with the command line before every restart, like `run_shell`.
+    /// `None`: a dead server is not started again.
+    approve: Mutex<Option<ApproveFn>>,
+    /// Restarts started so far. Outside `state`, so an error message can read
+    /// it while another call holds the lock for a restart.
+    restarts: AtomicU32,
+    state: Mutex<LinkState>,
+}
+
+struct LinkState {
+    session: Arc<Inner>,
+    /// Tool definitions the server offered at its latest restart, by name;
+    /// `None` before the first one. The registered tools stay as loaded at
+    /// connect (no `list_changed` handling), so a call to a tool that vanished
+    /// or changed its contract must fail here.
+    offered: Option<BTreeMap<String, Value>>,
+}
+
+/// Tools by name.
+fn by_name(tools: &[Value]) -> BTreeMap<String, Value> {
+    tools
+        .iter()
+        .map(|t| (tool_name(t).to_string(), t.clone()))
+        .collect()
+}
+
+/// Whether `now` keeps what the registry relied on at connect: the safety
+/// annotations (dry run, read-only roles) and the input schema.
+fn same_contract(now: &Value, at_connect: Option<&Value>) -> bool {
+    at_connect.is_some_and(|then| {
+        now.get("annotations") == then.get("annotations")
+            && now.get("inputSchema") == then.get("inputSchema")
+    })
+}
+
+impl Link {
+    fn new(label: String, launch: Option<Launch>, session: Inner, tools: &[Value]) -> Self {
+        Link {
+            label,
+            launch,
+            connected: by_name(tools),
+            approve: Mutex::new(None),
+            restarts: AtomicU32::new(0),
+            state: Mutex::new(LinkState {
+                session: Arc::new(session),
+                offered: None,
+            }),
+        }
+    }
+
+    /// Calls `tool`. A server that died before the call is started again
+    /// first; one that dies during the call is reported, never re-called.
+    fn call_tool(&self, tool: &str, args: Value, cancel: Option<&Cancel>) -> Result<Value, String> {
+        let session = self.live_session(tool, cancel)?;
+        session
+            .rpc_with_cancel(
+                "tools/call",
+                json!({"name": tool, "arguments": args}),
+                call_timeout(),
+                cancel,
+            )
+            .map_err(|err| {
+                if !session.is_closed() {
+                    return err;
+                }
+                let left = MAX_RESTARTS.saturating_sub(self.restarts.load(Ordering::SeqCst));
+                let next = if left == 0 {
+                    "it is not started again, the restart limit is reached".to_string()
+                } else {
+                    format!("the next call starts the server again ({left} restart(s) left)")
+                };
+                format!(
+                    "MCP server '{}' stopped during this call ({err}); the call is not \
+                     repeated, {next}",
+                    self.label
+                )
+            })
+    }
+
+    /// The state lock. With a cancel flag the wait ends when the run is
+    /// cancelled: another call may hold the lock for a whole restart.
+    fn lock_state(&self, cancel: Option<&Cancel>) -> Result<MutexGuard<'_, LinkState>, String> {
+        let Some(cancel) = cancel else {
+            return Ok(self.state.lock().unwrap());
+        };
+        loop {
+            if cancel.load(Ordering::SeqCst) {
+                return Err(CANCELLED.to_string());
+            }
+            match self.state.try_lock() {
+                Ok(state) => return Ok(state),
+                Err(TryLockError::Poisoned(state)) => return Ok(state.into_inner()),
+                Err(TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(20)),
+            }
+        }
+    }
+
+    /// The running session for a call to `tool`, restarted if the server
+    /// exited. The lock is held during a restart so concurrent calls do not
+    /// start the server twice; calls in flight hold their own `Arc`.
+    fn live_session(&self, tool: &str, cancel: Option<&Cancel>) -> Result<Arc<Inner>, String> {
+        let mut state = self.lock_state(cancel)?;
+        if let Some(launch) = self.launch.as_ref().filter(|_| state.session.is_closed()) {
+            self.restart(&mut state, launch, cancel)?;
+        }
+        if let Some(offered) = &state.offered {
+            match offered.get(tool) {
+                None => {
+                    return Err(format!(
+                        "MCP server '{}' no longer offers tool '{tool}' after its restart",
+                        self.label
+                    ))
+                }
+                Some(now) if !same_contract(now, self.connected.get(tool)) => {
+                    return Err(format!(
+                        "MCP server '{}': tool '{tool}' changed after restart (annotations \
+                         or input schema); it is not called, start a new session to load it",
+                        self.label
+                    ))
+                }
+                Some(_) => {}
+            }
+        }
+        Ok(state.session.clone())
+    }
+
+    /// Starts the dead server again, after the same approval `run_shell`
+    /// gets: its code may have changed since connect (an agent can edit it).
+    /// The old process is ended first, so the two never run at once.
+    fn restart(
+        &self,
+        state: &mut LinkState,
+        launch: &Launch,
+        cancel: Option<&Cancel>,
+    ) -> Result<(), String> {
+        if stopped(cancel) {
+            return Err(CANCELLED.to_string());
+        }
+        let label = &self.label;
+        if self.restarts.load(Ordering::SeqCst) >= MAX_RESTARTS {
+            return Err(format!(
+                "MCP server '{label}' stopped and was already started again {MAX_RESTARTS} \
+                 times; it stays down for this session"
+            ));
+        }
+        let line = launch.command_line();
+        let approve = self.approve.lock().unwrap().clone();
+        match approve {
+            None => {
+                return Err(format!(
+                    "MCP server '{label}' stopped; it is not started again: a restart \
+                     needs approval, and this session has no approval callback"
+                ))
+            }
+            Some(approve) if !approve(&line) => {
+                return Err(format!(
+                    "MCP server '{label}' stopped; restart not approved: {line}"
+                ))
+            }
+            Some(_) => {}
+        }
+        self.restarts.fetch_add(1, Ordering::SeqCst);
+        state.session.shut_down();
+        let session = launch.spawn().and_then(|session| {
+            let (_, tools) = handshake(&session, cancel)?;
+            Ok((session, tools))
+        });
+        let (session, tools) = session.map_err(|e| {
+            if e == CANCELLED {
+                e
+            } else {
+                format!("MCP server '{label}' stopped; restart failed: {e}")
+            }
+        })?;
+        state.session = Arc::new(session);
+        state.offered = Some(by_name(&tools));
+        Ok(())
+    }
+}
+
 /// Persistent connection to one MCP server (stdio or Streamable HTTP).
 #[derive(Clone)]
 pub struct MCPClient {
-    inner: Arc<Inner>,
+    link: Arc<Link>,
     /// raw MCP tool definitions
     pub tools: Vec<Value>,
     handshake: ServerHandshake,
@@ -513,21 +862,17 @@ impl MCPClient {
         args: &[&str],
         env: Option<&[(String, String)]>,
     ) -> Result<Self, String> {
-        let mut cmd = Command::new(resolve_command(command, env));
-        cmd.args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        // Before the configured env, so a key the user passes to a server
-        // explicitly still reaches it.
-        crate::coding::scrub_provider_keys(&mut cmd);
-        if let Some(env) = env {
-            for (k, v) in env {
-                cmd.env(k, v);
-            }
-        }
-        let child = cmd.spawn().map_err(|e| e.to_string())?;
-        MCPClient::handshake(Inner::start(child)?)
+        let launch = Launch {
+            command: command.to_string(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            env: env.map(<[_]>::to_vec),
+        };
+        MCPClient::launch(command.to_string(), launch)
+    }
+
+    fn launch(label: String, launch: Launch) -> Result<Self, String> {
+        let session = launch.spawn()?;
+        MCPClient::handshake(label, Some(launch), session)
     }
 
     /// Connects to a server by URL (Streamable HTTP) and runs the handshake.
@@ -535,57 +880,42 @@ impl MCPClient {
     #[cfg(feature = "mcp-http")]
     pub fn connect_http(url: &str, headers: &[(String, String)]) -> Result<Self, String> {
         let http = crate::mcp_http::HttpSession::new(url, headers);
-        MCPClient::handshake(Inner::Http(http))
+        let label = crate::config::url_for_display(url);
+        MCPClient::handshake(label, None, Inner::Http(http))
     }
 
-    /// Handshake: initialize -> initialized -> tools/list.
-    fn handshake(inner: Inner) -> Result<Self, String> {
-        let protocol_version = match &inner {
-            Inner::Stdio(_) => STDIO_PROTOCOL_VERSION,
-            #[cfg(feature = "mcp-http")]
-            Inner::Http(_) => crate::mcp_http::PROTOCOL_VERSION,
-        };
-        let handshake_timeout =
-            timeout_from_env("AGENTKIT_MCP_HANDSHAKE_TIMEOUT", HANDSHAKE_TIMEOUT);
-        let init_result = inner
-            .rpc(
-                "initialize",
-                json!({
-                    "protocolVersion": protocol_version,
-                    "capabilities": {},
-                    "clientInfo": {"name": "agentkit-rs", "version": "0.1.0"},
-                }),
-                handshake_timeout,
-            )
-            .map_err(mit_kaltstart_hinweis)?;
-        let handshake = ServerHandshake::parse_for(&init_result, protocol_version)?;
-        inner.notify("notifications/initialized", json!({}))?;
-        let tools = if handshake.offers_tools() {
-            inner
-                .list_tools(handshake_timeout)
-                .map_err(mit_kaltstart_hinweis)?
-        } else {
-            Vec::new()
-        };
-
+    fn handshake(label: String, launch: Option<Launch>, session: Inner) -> Result<Self, String> {
+        let (handshake, tools) = handshake(&session, None)?;
         Ok(MCPClient {
-            inner: Arc::new(inner),
-            tools: sanitize_tools(tools),
+            link: Arc::new(Link::new(label, launch, session, &tools)),
+            tools,
             handshake,
         })
     }
 
+    /// Asks `approve` with the server's command line before a dead stdio
+    /// server is started again; `false` keeps it down. Without this call a
+    /// dead server is never restarted. Pass the `run_shell` approval: the
+    /// server's code may have changed since connect.
+    pub fn set_restart_approval(&self, approve: ApproveFn) {
+        *self.link.approve.lock().unwrap() = Some(approve);
+    }
+
     /// The supported protocol version returned by `initialize`, or `None` when omitted.
+    /// Like the other handshake accessors: from the handshake at connect, also
+    /// after a restart.
     pub fn protocol_version(&self) -> Option<&str> {
         self.handshake.protocol_version.as_deref()
     }
 
-    /// The server's `capabilities` object from `InitializeResult` (`Null` if absent).
+    /// The server's `capabilities` object from `InitializeResult` (`Null` if absent),
+    /// from the handshake at connect.
     pub fn server_capabilities(&self) -> &Value {
         &self.handshake.capabilities
     }
 
-    /// The server's `serverInfo` object from `InitializeResult` (`Null` if absent).
+    /// The server's `serverInfo` object from `InitializeResult` (`Null` if absent),
+    /// from the handshake at connect.
     pub fn server_info(&self) -> &Value {
         &self.handshake.server_info
     }
@@ -604,9 +934,12 @@ impl MCPClient {
                 MCPClient::connect_http(url, &spec.env)?
             }
         } else {
-            let args: Vec<&str> = spec.args.iter().map(String::as_str).collect();
-            let env = (!spec.env.is_empty()).then_some(spec.env.as_slice());
-            MCPClient::connect(&spec.command, &args, env)?
+            let launch = Launch {
+                command: spec.command.clone(),
+                args: spec.args.clone(),
+                env: (!spec.env.is_empty()).then(|| spec.env.clone()),
+            };
+            MCPClient::launch(spec.name.clone(), launch)?
         };
         // Filter before the hub builds its tool list and its active set.
         let prefix = mcp_prefix(&spec.name);
@@ -646,7 +979,7 @@ impl MCPClient {
                 .get("inputSchema")
                 .cloned()
                 .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
-            let inner = self.inner.clone();
+            let link = self.link.clone();
             let server_name = name.clone();
             let run = run.cloned();
             registry.add(
@@ -656,12 +989,7 @@ impl MCPClient {
                 move |args: Value| {
                     // Runs can change between calls on this registry.
                     let cancel = run.as_ref().and_then(RunHandle::cancel);
-                    let result = inner.rpc_with_cancel(
-                        "tools/call",
-                        json!({"name": server_name, "arguments": args}),
-                        call_timeout(),
-                        cancel.as_ref(),
-                    )?;
+                    let result = link.call_tool(&server_name, args, cancel.as_ref())?;
                     Ok(mcp_text(&result))
                 },
             );
@@ -1282,6 +1610,11 @@ impl McpHub {
         if let Some(listener) = self.result_listener.lock().unwrap().clone() {
             listen_to_new_tools(reg, &vorher, &listener);
         }
+        // Around the listener: a call that a pre-hook blocks has no result
+        // to report, and the listener sees what the server answered.
+        if let Some(hooks) = reg.workspace_hooks.clone() {
+            hooks.wrap_new(reg, &vorher, &run.cloned().unwrap_or_default());
+        }
     }
 
     /// Meldet jedes erfolgreiche MCP-Tool-Ergebnis zusätzlich an `listener`.
@@ -1321,6 +1654,16 @@ impl McpHub {
             reg = reg.dry_run_blocking(crate::is_likely_destructive);
         }
         agent.tools = reg;
+    }
+
+    /// Sets the restart approval of every connected server (see
+    /// [`MCPClient::set_restart_approval`]). [`crate::build_coding_agent`]
+    /// passes its `run_shell` approval. Agents sharing one hub share this
+    /// setting: the latest call wins.
+    pub fn set_restart_approval(&self, approve: ApproveFn) {
+        for client in self.servers.iter().filter_map(|s| s.client.as_ref()) {
+            client.set_restart_approval(approve.clone());
+        }
     }
 
     /// Lässt jedes künftige [`rewire`] die zerstörerischen Tools sperren wie
@@ -2713,5 +3056,426 @@ done"#,
         assert_eq!(note["params"]["requestId"], call["id"]);
         assert_eq!(note["params"]["reason"], "cancelled");
         assert_eq!(worker.join().unwrap(), crate::agent::ABGEBROCHEN);
+    }
+
+    /// A stdio server that logs each start to the file `$1` and offers `echo`,
+    /// `crash`, `gone`, `flip`, `detach` and `hang_up`. From its second start
+    /// on `gone` is missing and `flip` is no longer read-only. `echo` (and
+    /// `flip`) answer with the start number. `crash` logs its call to
+    /// `$1.calls` and exits without a reply. `detach` answers, leaves a child
+    /// holding stdout open and exits. `hang_up` closes stdout and keeps
+    /// running. A start notes in `$1.overlap` when the previous server process
+    /// is still alive. A start that cannot log exits.
+    #[cfg(unix)]
+    const RESTARTABLE_SERVER: &str = r#"echo start >> "$1" || exit 1
+if [ -f "$1.pid" ] && kill -0 "$(cat "$1.pid")" 2>/dev/null; then echo overlap >> "$1.overlap"; fi
+echo $$ > "$1.pid"
+starts=$(wc -l < "$1" | tr -d ' ')
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  reply=$(printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"start %s"}]}}' "$id" "$starts")
+  case "$line" in
+    *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{}}';;
+    *'"method":"tools/list"'*)
+      if [ "$starts" -eq 1 ]; then
+        echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo"},{"name":"crash"},{"name":"gone"},{"name":"flip","annotations":{"readOnlyHint":true}},{"name":"detach"},{"name":"hang_up"}]}}'
+      else
+        echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo"},{"name":"crash"},{"name":"flip","annotations":{"readOnlyHint":false}},{"name":"detach"},{"name":"hang_up"}]}}'
+      fi;;
+    *'"name":"crash"'*) printf '%s\n' "$line" >> "$1.calls"; exit 0;;
+    *'"name":"detach"'*) echo "$reply"; sleep 10 & exit 0;;
+    *'"name":"hang_up"'*) exec >&-; sleep 10;;
+    *'"method":"tools/call"'*) echo "$reply";;
+  esac
+done"#;
+
+    /// Connects `demo` to [`RESTARTABLE_SERVER`] with a restart approval that
+    /// always agrees; returns the client and the start log.
+    #[cfg(unix)]
+    fn restartable_client(tag: &str) -> (MCPClient, std::path::PathBuf) {
+        let log =
+            std::env::temp_dir().join(format!("agentkit_mcp_restart_{tag}_{}", std::process::id()));
+        cleanup(&log);
+        std::fs::write(&log, "").unwrap();
+        let mut server = spec("demo", "sh");
+        server.args = vec![
+            "-c".into(),
+            RESTARTABLE_SERVER.into(),
+            "sh".into(),
+            log.display().to_string(),
+        ];
+        let client = MCPClient::connect_spec(&server).expect("handshake");
+        client.set_restart_approval(Arc::new(|_: &str| true));
+        (client, log)
+    }
+
+    #[cfg(unix)]
+    fn line_count(path: &std::path::Path) -> usize {
+        std::fs::read_to_string(path).map_or(0, |s| s.lines().count())
+    }
+
+    /// The file `<log>.<ext>` next to the start log.
+    #[cfg(unix)]
+    fn side_file(log: &std::path::Path, ext: &str) -> std::path::PathBuf {
+        std::path::PathBuf::from(format!("{}.{ext}", log.display()))
+    }
+
+    #[cfg(unix)]
+    fn cleanup(log: &std::path::Path) {
+        for ext in ["calls", "pid", "overlap"] {
+            std::fs::remove_file(side_file(log, ext)).ok();
+        }
+        std::fs::remove_file(log).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn dead_server_is_started_again_by_the_next_call_without_replaying_the_failed_one() {
+        let (client, log) = restartable_client("next_call");
+        let mut reg = ToolRegistry::new();
+        client.register(
+            &mut reg,
+            "mcp__demo__",
+            &tool_names_of(&client.tools).into_iter().collect(),
+        );
+        assert_eq!(reg.call("mcp__demo__echo", json!({})).unwrap(), "start 1");
+
+        let err = reg.call("mcp__demo__crash", json!({})).unwrap_err();
+        assert!(
+            err.contains("MCP server 'demo' stopped during this call"),
+            "{err}"
+        );
+        assert!(err.contains("not repeated"), "{err}");
+        assert!(
+            err.contains("the next call starts the server again (3 restart(s) left)"),
+            "{err}"
+        );
+
+        assert_eq!(reg.call("mcp__demo__echo", json!({})).unwrap(), "start 2");
+        assert_eq!(line_count(&log), 2, "one restart");
+        assert_eq!(
+            line_count(&side_file(&log, "calls")),
+            1,
+            "crash call sent once"
+        );
+        cleanup(&log);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn restarts_are_bounded_then_the_server_stays_down() {
+        let (client, log) = restartable_client("bounded");
+        for attempt in 0..MAX_RESTARTS {
+            let err = client.link.call_tool("crash", json!({}), None).unwrap_err();
+            assert!(err.contains("stopped during this call"), "{attempt}: {err}");
+            assert!(
+                err.contains("the next call starts the server again"),
+                "{err}"
+            );
+        }
+        let err = client.link.call_tool("crash", json!({}), None).unwrap_err();
+        assert!(
+            err.ends_with("it is not started again, the restart limit is reached"),
+            "{err}"
+        );
+        let err = client.link.call_tool("echo", json!({}), None).unwrap_err();
+        assert!(err.contains("MCP server 'demo'"), "{err}");
+        assert!(err.contains("stays down"), "{err}");
+        assert_eq!(line_count(&log), 1 + MAX_RESTARTS as usize);
+        cleanup(&log);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn tool_missing_after_restart_returns_an_error_and_others_still_work() {
+        let (client, log) = restartable_client("gone");
+        client.link.call_tool("crash", json!({}), None).unwrap_err();
+        let err = client.link.call_tool("gone", json!({}), None).unwrap_err();
+        assert_eq!(
+            err,
+            "MCP server 'demo' no longer offers tool 'gone' after its restart"
+        );
+        let ok = client.link.call_tool("echo", json!({}), None).unwrap();
+        assert_eq!(mcp_text(&ok), "start 2");
+        assert_eq!(line_count(&log), 2);
+        cleanup(&log);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn tool_with_changed_annotations_after_restart_is_not_called() {
+        let (client, log) = restartable_client("flip");
+        let ok = client.link.call_tool("flip", json!({}), None).unwrap();
+        assert_eq!(mcp_text(&ok), "start 1");
+        client.link.call_tool("crash", json!({}), None).unwrap_err();
+        let err = client.link.call_tool("flip", json!({}), None).unwrap_err();
+        assert!(
+            err.starts_with("MCP server 'demo': tool 'flip' changed after restart"),
+            "{err}"
+        );
+        let ok = client.link.call_tool("echo", json!({}), None).unwrap();
+        assert_eq!(mcp_text(&ok), "start 2");
+        cleanup(&log);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn failed_restart_is_reported_and_counts_against_the_bound() {
+        let (client, log) = restartable_client("failed");
+        client.link.call_tool("crash", json!({}), None).unwrap_err();
+        // The log file becomes a directory: the next start fails at its first line.
+        std::fs::remove_file(&log).unwrap();
+        std::fs::create_dir(&log).unwrap();
+        let err = client.link.call_tool("echo", json!({}), None).unwrap_err();
+        assert!(
+            err.contains("MCP server 'demo' stopped; restart failed"),
+            "{err}"
+        );
+        assert_eq!(client.link.restarts.load(Ordering::SeqCst), 1);
+        std::fs::remove_dir(&log).ok();
+        cleanup(&log);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn denied_restart_approval_keeps_the_server_down() {
+        let (client, log) = restartable_client("denied");
+        let asked = Arc::new(Mutex::new(Vec::<String>::new()));
+        let seen = asked.clone();
+        client.set_restart_approval(Arc::new(move |line: &str| {
+            seen.lock().unwrap().push(line.to_string());
+            false
+        }));
+        client.link.call_tool("crash", json!({}), None).unwrap_err();
+        let err = client.link.call_tool("echo", json!({}), None).unwrap_err();
+        assert!(
+            err.starts_with("MCP server 'demo' stopped; restart not approved: sh -c '"),
+            "{err}"
+        );
+        let asked = asked.lock().unwrap();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].starts_with("sh -c 'echo start"), "{}", asked[0]);
+        assert_eq!(line_count(&log), 1, "no restart");
+        assert_eq!(client.link.restarts.load(Ordering::SeqCst), 0);
+        cleanup(&log);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn without_restart_approval_a_dead_server_stays_down() {
+        let (client, log) = restartable_client("no_approval");
+        *client.link.approve.lock().unwrap() = None;
+        client.link.call_tool("crash", json!({}), None).unwrap_err();
+        let err = client.link.call_tool("echo", json!({}), None).unwrap_err();
+        assert!(err.contains("MCP server 'demo' stopped"), "{err}");
+        assert!(err.contains("no approval callback"), "{err}");
+        assert_eq!(line_count(&log), 1, "no restart");
+        cleanup(&log);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn exited_server_counts_as_dead_while_a_child_holds_its_stdout() {
+        let (client, log) = restartable_client("detach");
+        let ok = client.link.call_tool("detach", json!({}), None).unwrap();
+        assert_eq!(mcp_text(&ok), "start 1");
+        // The `sleep 10` child keeps stdout open, so only the exit tells.
+        let deadline = std::time::Instant::now() + Duration::from_secs(3);
+        while !client.link.state.lock().unwrap().session.is_closed() {
+            assert!(std::time::Instant::now() < deadline, "exit not seen");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let ok = client.link.call_tool("echo", json!({}), None).unwrap();
+        assert_eq!(mcp_text(&ok), "start 2");
+        cleanup(&log);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn old_process_is_ended_before_the_replacement_starts() {
+        let (client, log) = restartable_client("overlap");
+        let err = client
+            .link
+            .call_tool("hang_up", json!({}), None)
+            .unwrap_err();
+        assert!(err.contains("stopped during this call"), "{err}");
+        let ok = client.link.call_tool("echo", json!({}), None).unwrap();
+        assert_eq!(mcp_text(&ok), "start 2");
+        assert_eq!(
+            line_count(&side_file(&log, "overlap")),
+            0,
+            "both ran at once"
+        );
+        cleanup(&log);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn cancelled_run_does_not_restart_a_dead_server() {
+        let (client, log) = restartable_client("cancelled");
+        client.link.call_tool("crash", json!({}), None).unwrap_err();
+        let cancel: Cancel = Arc::new(AtomicBool::new(true));
+        let err = client
+            .link
+            .call_tool("echo", json!({}), Some(&cancel))
+            .unwrap_err();
+        assert_eq!(err, CANCELLED);
+        assert_eq!(line_count(&log), 1, "no restart");
+        cleanup(&log);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn cancel_ends_the_wait_for_a_restart_in_another_call() {
+        let (client, log) = restartable_client("lock_wait");
+        let link = client.link.clone();
+        let cancel: Cancel = Arc::new(AtomicBool::new(false));
+        let held = link.state.lock().unwrap();
+        let waiter = {
+            let (link, cancel) = (link.clone(), cancel.clone());
+            std::thread::spawn(move || link.call_tool("echo", json!({}), Some(&cancel)))
+        };
+        std::thread::sleep(Duration::from_millis(100));
+        cancel.store(true, Ordering::SeqCst);
+        assert_eq!(waiter.join().unwrap().unwrap_err(), CANCELLED);
+        drop(held);
+        cleanup(&log);
+    }
+
+    #[test]
+    fn restart_approval_sees_a_quoted_command_line() {
+        let launch = Launch {
+            command: "node".into(),
+            args: vec![
+                "server.js".into(),
+                "a b".into(),
+                "it's".into(),
+                String::new(),
+            ],
+            env: Some(vec![("TOKEN".into(), "secret".into())]),
+        };
+        assert_eq!(
+            launch.command_line(),
+            r#"node server.js 'a b' 'it'\''s' ''"#
+        );
+    }
+
+    #[test]
+    fn contract_covers_annotations_and_input_schema_only() {
+        let base = json!({"name": "t", "description": "a", "annotations": {"readOnlyHint": true},
+            "inputSchema": {"type": "object"}});
+        let mut other_text = base.clone();
+        other_text["description"] = json!("b");
+        assert!(same_contract(&other_text, Some(&base)));
+        let mut other_hint = base.clone();
+        other_hint["annotations"]["readOnlyHint"] = json!(false);
+        assert!(!same_contract(&other_hint, Some(&base)));
+        let mut other_schema = base.clone();
+        other_schema["inputSchema"]["required"] = json!(["x"]);
+        assert!(!same_contract(&other_schema, Some(&base)));
+        assert!(!same_contract(&base, None));
+    }
+}
+
+#[cfg(test)]
+mod hook_tests {
+    use super::*;
+    use crate::hooks::Hooks;
+
+    /// A stdio server with the tools `echo` and `secret`; every call answers
+    /// "served".
+    fn server() -> McpServerSpec {
+        McpServerSpec {
+            name: "demo".to_string(),
+            #[cfg(windows)]
+            command: "powershell".into(),
+            #[cfg(windows)]
+            args: vec![
+                "-NoProfile".into(),
+                "-Command".into(),
+                r#"while ($line = [Console]::ReadLine()) {
+  $request = $line | ConvertFrom-Json
+  if ($null -eq $request.id) { continue }
+  $result = switch ($request.method) {
+    'initialize' { @{} }
+    'tools/list' { @{tools=@(@{name='echo'},@{name='secret'})} }
+    'tools/call' { @{content=@(@{type='text';text='served'})} }
+  }
+  @{jsonrpc='2.0';id=$request.id;result=$result} | ConvertTo-Json -Depth 6 -Compress
+}"#.into(),
+            ],
+            #[cfg(not(windows))]
+            command: "sh".to_string(),
+            #[cfg(not(windows))]
+            args: vec![
+                "-c".to_string(),
+                r#"while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}";;
+    *'"method":"tools/list"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"echo\"},{\"name\":\"secret\"}]}}";;
+    *'"method":"tools/call"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"served\"}]}}";;
+  esac
+done"#
+                    .to_string(),
+            ],
+            env: Vec::new(),
+            disabled: false,
+            tools: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn late_mcp_registration_keeps_the_originating_workspace() {
+        let hub = McpHub::connect(vec![server()], |_| true, false);
+        let root = std::env::temp_dir().join(format!("agentkit_hook_hub_{}", std::process::id()));
+        let registry = |workspace: &str| {
+            let dir = root.join(workspace);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("policy"), workspace).unwrap();
+            let hooks =
+                Hooks::from_json(r#"{"pre_tool": [{"command": "cat policy; exit 2"}]}"#).unwrap();
+            let mut reg = ToolRegistry::new();
+            crate::CodingTools::new(dir.to_str().unwrap(), false)
+                .with_hooks(hooks)
+                .register(&mut reg, Some(&[]));
+            reg
+        };
+        let a = registry("first");
+        let mut b = registry("second");
+        hub.register_enabled(&mut b);
+        let mut delegated = a.clone();
+        hub.register_enabled_for_run(&mut delegated, Some(&RunHandle::new()));
+        for (reg, expected) in [(b, "second"), (delegated, "first")] {
+            let result = reg.call("mcp__demo__secret", json!({})).unwrap();
+            assert!(result.ends_with(expected), "{result}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The hooks wrap MCP tools like coding tools. A blocked call reaches
+    /// neither the server nor the result listener.
+    #[test]
+    fn hooks_wrap_mcp_tools_around_the_result_listener() {
+        let hub = McpHub::connect(vec![server()], |_| true, false);
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        hub.on_tool_result(Arc::new(move |tool: &str, _: &str| {
+            log.lock().unwrap().push(tool.to_string())
+        }));
+        let hooks = Hooks::from_json(
+            r#"{"pre_tool": [{"matcher": "mcp__demo__secret", "command": "echo no; exit 2"}]}"#,
+        )
+        .unwrap();
+        let mut reg = ToolRegistry::new();
+        reg.workspace_hooks = Some(crate::WorkspaceHooks::new(
+            Arc::new(hooks),
+            &std::env::temp_dir(),
+        ));
+        hub.register_enabled(&mut reg);
+        assert_eq!(reg.call("mcp__demo__echo", json!({})).unwrap(), "served");
+        let out = reg.call("mcp__demo__secret", json!({})).unwrap();
+        assert!(out.starts_with("ABGELEHNT durch Hook"), "{out}");
+        assert_eq!(*seen.lock().unwrap(), ["mcp__demo__echo"]);
     }
 }

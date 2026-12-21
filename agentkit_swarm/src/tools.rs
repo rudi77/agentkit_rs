@@ -311,8 +311,10 @@ pub(crate) fn register_swarm_tools(tools: &mut ToolRegistry, ctx: Arc<SwarmToolC
     let c = ctx;
     tools.add_typed(
         "swarm_vote",
-        "Stimmt über den Abschluss-Vorschlag eines ANDEREN Mitglieds ab (vorschlag_id aus der \
-         Proposal-Nachricht). Über den eigenen Vorschlag kannst du nicht abstimmen.",
+        "Votes on another member's completion proposal (proposal_id = the id of the proposal \
+         message). You cannot vote on your own proposal. Until the swarm has decided, a new \
+         vote on the same proposal replaces your earlier one: approve=false withdraws an \
+         earlier approval.",
         json!({
             "type": "object",
             "properties": {
@@ -434,4 +436,8 @@ pub(crate) fn register_swarm_tools(tools: &mut ToolRegistry, ctx: Arc<SwarmToolC
             .to_string()
         },
     );
+    // A member's latest vote counts, so votes from one response (e.g. an
+    // approval and its withdrawal) must reach the CompletionActor in call
+    // order, not in the order parallel tool threads happen to finish.
+    tools.declare_sequential("swarm_vote");
 }

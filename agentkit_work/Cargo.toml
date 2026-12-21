@@ -33,6 +33,9 @@ agentkit-work = { path = ".", features = ["test-support"] }
 default = []
 openai = ["agentkit/openai"]
 ctxman = ["agentkit/ctxman"]
+# Lets the tests enforce `--sandbox` on Linux (CI); a release build gets the
+# sandbox through agentkit_app's own `sandbox` feature.
+sandbox = ["agentkit/sandbox"]
 # Schaltet Test-Fixtures frei, die auch Integrationstests (`tests/*.rs`)
 # erreichen müssen (siehe `git::init_repo_with_commit`) — nie im Default-Build.
 test-support = []

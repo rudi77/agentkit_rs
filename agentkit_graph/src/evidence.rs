@@ -179,6 +179,13 @@ impl EvidenceLog {
                     let artifact = read_path(&tool, &args);
                     let result = inner(args);
                     if let Ok(text) = &result {
+                        // A nested `AGENTS.md` appended to a file's content
+                        // is not part of that file (#277).
+                        let text = if artifact.is_some() {
+                            agentkit::without_nested_instructions(text)
+                        } else {
+                            text
+                        };
                         log.record(&tool, artifact, text);
                     }
                     result
@@ -285,5 +292,37 @@ mod tests {
         }
         assert_eq!(log.find("der allererste Dateiinhalt"), None);
         assert!(log.find("späterer Inhalt Nummer 0").is_some());
+    }
+
+    /// #277: a nested `AGENTS.md` appended to `read_file` is no quote from
+    /// the file that was read.
+    #[test]
+    fn nested_instructions_are_not_evidence_of_the_file_read() {
+        let ws = std::env::temp_dir().join(format!("agentkit_graph_nested_{}", std::process::id()));
+        std::fs::remove_dir_all(&ws).ok();
+        std::fs::create_dir_all(ws.join("sub")).unwrap();
+        std::fs::write(
+            ws.join("sub/AGENTS.md"),
+            "Never create files in this directory.",
+        )
+        .unwrap();
+        std::fs::write(ws.join("sub/code.rs"), "fn the_code_of_this_file() {}").unwrap();
+        let mut tools = ToolRegistry::new();
+        agentkit::CodingTools::new(ws.to_str().unwrap(), false)
+            .with_nested_instructions(true)
+            .register(&mut tools, None);
+        let log = Arc::new(EvidenceLog::default());
+        log.watch(&mut tools);
+
+        let out = tools
+            .call("read_file", serde_json::json!({ "path": "sub/code.rs" }))
+            .unwrap();
+        assert!(out.contains("Never create files"), "{out}");
+        let code = log
+            .find("fn the_code_of_this_file() {}")
+            .expect("file content counts");
+        assert_eq!(code.artifact.as_deref(), Some("sub/code.rs"));
+        assert_eq!(log.find("Never create files in this directory."), None);
+        std::fs::remove_dir_all(&ws).ok();
     }
 }
