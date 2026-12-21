@@ -506,6 +506,8 @@ jobs:
     runs-on: ubuntu-latest
     permissions:
       contents: write
+      id-token: write
+      attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -540,15 +542,16 @@ jobs:
           path: artifacts
           merge-multiple: true
 
-      # Beispiele als installierbares Paket: neben eine Binary entpacken, fertig.
-      # Unversionierter Asset-Name, damit der `releases/latest/download/…`-Pfad
-      # (Setup-Skript, INSTALL.md) funktioniert; die Version steht IM Archiv.
-      - name: Beispiele paketieren
+      # Keep the download URL stable and record the version inside the archive.
+      # Pass the tag as data, never as shell code in the signing job.
+      - name: Package examples
         if: startsWith(github.ref, 'refs/tags/') || steps.tag.outputs.exists == 'false'
         shell: bash
+        env:
+          RELEASE_TAG: ${{ steps.tag.outputs.tag }}
         run: |
           cd agent_framework_rs
-          echo "${{ steps.tag.outputs.tag }}" > examples/VERSION
+          printf '%s\n' "$RELEASE_TAG" > examples/VERSION
           zip -r "../artifacts/agentkit-examples.zip" examples \
             -x "examples/**/__pycache__/*"
           unzip -l "../artifacts/agentkit-examples.zip" | tail -3
@@ -575,6 +578,14 @@ jobs:
           sha256sum -- * > "$RUNNER_TEMP/SHA256SUMS"
           mv "$RUNNER_TEMP/SHA256SUMS" SHA256SUMS
           cat SHA256SUMS
+
+      # Sign the exact upload set, including SHA256SUMS. A failed attestation
+      # must stop publication, including on a manually dispatched release.
+      - name: Attest release assets
+        if: startsWith(github.ref, 'refs/tags/') || steps.tag.outputs.exists == 'false'
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6 # v4.2.2
+        with:
+          subject-path: artifacts/*
 
       # Beim Branch-Push wird nur released, wenn der Tag noch nicht existiert —
       # sonst würde jeder weitere Push denselben Release anfassen.
