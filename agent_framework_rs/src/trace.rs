@@ -99,6 +99,13 @@ fn create_trace(dir: &Path, start: u64) -> io::Result<(PathBuf, File)> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Without delete sharing, cleanup cannot unlink a live trace between viewer polls.
+        const FILE_SHARE_READ_WRITE: u32 = 0x3;
+        options.share_mode(FILE_SHARE_READ_WRITE);
+    }
     // Keep the existing filename format even when several runs start in one millisecond.
     for stamp in start..start.saturating_add(128) {
         let path = dir.join(format!("trace-{}-{stamp}.jsonl", std::process::id()));
@@ -116,6 +123,7 @@ fn create_trace(dir: &Path, start: u64) -> io::Result<(PathBuf, File)> {
 
 impl TraceWriter {
     /// Create a separate trace for each run, with owner-only access on Unix.
+    /// On Windows the trace cannot be deleted or renamed until the writer closes.
     /// Warn on stderr about sensitive content and add a wildcard `.gitignore`
     /// only if there is no existing ignore file.
     pub fn create(dir: &Path) -> std::io::Result<TraceWriter> {
@@ -255,6 +263,17 @@ fn now_ms() -> u64 {
 mod tests {
     use super::*;
     use crate::events::{EventData, TOOL_RESULT};
+
+    #[cfg(windows)]
+    #[test]
+    fn active_trace_stays_readable_during_cleanup() {
+        let (path, mut file) = create_trace(&std::env::temp_dir(), now_ms()).unwrap();
+        file.write_all(b"{}\n").unwrap();
+        assert!(std::fs::remove_file(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}\n");
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn simultaneous_traces_are_private_and_preserve_existing_files() {
