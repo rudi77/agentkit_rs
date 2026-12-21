@@ -47,7 +47,7 @@ use crate::{
 
 use self::autocomplete::{
     collect_git_diff, compute_popup, detect_git_branch, scan_workspace_files, shorten_workspace,
-    AutocompletePopup, PopupKind,
+    AutocompletePopup, PopupKind, BUILTIN_SLASH, TUI_ALIASES,
 };
 use self::input::{
     coalesce_paste, ist_altgr_zeichen, ist_tastendruck, InputBuffer, PromptHistory, MAX_BURST,
@@ -134,6 +134,9 @@ pub struct TuiConfig {
     pub turn_context: Option<crate::TurnContext>,
     /// Slash-Befehle, die das Frontend mitbringt (siehe [`TuiCommand`]).
     pub extra_commands: Vec<TuiCommand>,
+    /// Custom slash commands that send a prompt (`commands/*.md`); a built-in
+    /// or frontend command of the same name wins.
+    pub prompt_commands: Vec<crate::PromptCommand>,
     /// Siehe [`crate::FactListener`] — nur mit `--ctx` wirksam.
     pub fact_listener: Option<crate::FactListener>,
     /// Läuft nach dem Schließen des TUI mit dem Agenten in seinem Schlusszustand.
@@ -193,6 +196,7 @@ impl Default for TuiConfig {
             extra_tools: None,
             turn_context: None,
             extra_commands: Vec::new(),
+            prompt_commands: Vec::new(),
             fact_listener: None,
             on_exit: None,
             session: None,
@@ -281,6 +285,7 @@ pub fn run(cfg: TuiConfig) -> std::io::Result<()> {
         app.run_strategy = cfg.run_strategy;
     }
     app.extra_commands = cfg.extra_commands.clone();
+    app.set_prompt_commands(cfg.prompt_commands.clone());
     app.workspace_name = cfg.workspace_name.clone();
 
     let result = app.run(terminal);
@@ -758,6 +763,8 @@ pub(crate) struct App {
     pub session: Option<String>,
     pub run_strategy: crate::RunStrategy,
     pub extra_commands: Vec<TuiCommand>,
+    /// Custom slash commands, without the ones a built-in shadows.
+    pub prompt_commands: Vec<crate::PromptCommand>,
     pub coding: Option<crate::CodingTools>,
     pub workspace_dir: String,
     pub workspace_short: String,
@@ -861,6 +868,7 @@ impl App {
             session: None,
             run_strategy: crate::RunStrategy::default(),
             extra_commands: Vec::new(),
+            prompt_commands: Vec::new(),
             coding: None,
             workspace_dir: ".".to_string(),
             workspace_short: ".".to_string(),
@@ -1598,7 +1606,7 @@ impl App {
             self.workspace_files = Some(scan_workspace_files(&self.workspace_dir));
         }
         let files = self.workspace_files.as_deref().unwrap_or(&[]);
-        self.popup = compute_popup(&before, &self.extra_commands, files);
+        self.popup = compute_popup(&before, &self.extra_commands, &self.prompt_commands, files);
     }
 
     fn open_mcp_overlay(&mut self) {
@@ -1773,10 +1781,23 @@ impl App {
         }
     }
 
+    /// [`Self::plan_flow_for`] for typed text — the form the older tests use.
+    #[cfg(test)]
     fn plan_flow(&mut self, task: String) -> Option<(String, crate::RunStrategy)> {
+        self.plan_flow_for(task, false)
+    }
+
+    /// Answers a pending plan or starts a task (PLAN mode plans it).
+    /// `from_command` = `task` is a custom command's prompt, which never
+    /// approves a pending plan (see [`crate::plan_reply_to`]).
+    fn plan_flow_for(
+        &mut self,
+        task: String,
+        from_command: bool,
+    ) -> Option<(String, crate::RunStrategy)> {
         let planning = crate::RunStrategy::Planning(crate::PlanningParams::default());
         if let Some((original, plan)) = self.pending_plan.take() {
-            return match crate::plan_reply(&task) {
+            return match crate::plan_reply_to(&task, from_command) {
                 crate::PlanReply::Execute { auto } => {
                     self.set_mode(if auto {
                         crate::SessionMode::Auto
@@ -1862,6 +1883,10 @@ impl App {
         if task.starts_with('/') && self.handle_slash(&task) {
             return;
         }
+        let (task, from_command) = match self.expand_prompt_command(&task) {
+            Some(prompt) => (prompt, true),
+            None => (task, false),
+        };
 
         let Some(agent) = self.agent.take() else {
             self.push(note_line(
@@ -1870,7 +1895,7 @@ impl App {
             ));
             return;
         };
-        let Some((task, strategy)) = self.plan_flow(task) else {
+        let Some((task, strategy)) = self.plan_flow_for(task, from_command) else {
             self.agent = Some(agent);
             return;
         };
@@ -2006,6 +2031,33 @@ impl App {
         }
     }
 
+    /// Keeps the custom commands no built-in or frontend command shadows and
+    /// says once which ones were dropped.
+    fn set_prompt_commands(&mut self, commands: Vec<crate::PromptCommand>) {
+        let extra = &self.extra_commands;
+        let (kept, warnings) = crate::drop_shadowed(commands, |name| {
+            TUI_ALIASES.contains(&name)
+                || BUILTIN_SLASH.iter().any(|s| s.name == name)
+                || extra.iter().any(|c| c.name == name)
+        });
+        self.prompt_commands = kept;
+        for w in warnings {
+            self.push(note_line(&w, self.theme.warning));
+        }
+    }
+
+    /// `/name args` of a custom command becomes its prompt; `None` for any
+    /// other input. Runs after [`Self::handle_slash`], so a built-in wins even
+    /// for a name `set_prompt_commands` let through.
+    fn expand_prompt_command(&mut self, task: &str) -> Option<String> {
+        let (cmd, args) = crate::find_prompt_command(&self.prompt_commands, task)?;
+        let (prompt, notice) = (cmd.prompt(args), cmd.settings_notice());
+        if let Some(notice) = notice {
+            self.push(note_line(&notice, self.theme.muted));
+        }
+        Some(prompt)
+    }
+
     /// Lokale Slash-Befehle des TUI. `true` = erledigt, nicht ans Modell geben.
     fn handle_slash(&mut self, task: &str) -> bool {
         let mut teile = task[1..].split_whitespace();
@@ -2014,7 +2066,7 @@ impl App {
         match kopf.as_str() {
             "context" | "ctx" => self.show_context(&rest),
             "help" => {
-                let lines = help_lines(&self.extra_commands, &self.theme);
+                let lines = help_lines(&self.extra_commands, &self.prompt_commands, &self.theme);
                 self.push_lines(lines);
             }
             "keybindings" | "keys" => {
@@ -5030,5 +5082,131 @@ done"#;
         let saved = crate::ShortTermMemory::load(file.to_str().unwrap()).unwrap();
         assert_eq!(saved.turn_starts().len(), 1);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    fn prompt_cmd(name: &str, template: &str) -> crate::PromptCommand {
+        crate::PromptCommand {
+            name: name.to_string(),
+            help: format!("custom {name}"),
+            template: template.to_string(),
+            ignored_settings: Vec::new(),
+        }
+    }
+
+    fn transcript(app: &App) -> String {
+        app.lines.iter().map(text_of).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn custom_command_sends_its_prompt_to_the_agent() {
+        let mut app = app_bereit();
+        let mut review = prompt_cmd("review", "Review $ARGUMENTS for bugs.");
+        review.ignored_settings = vec!["model".to_string()];
+        app.set_prompt_commands(vec![review]);
+
+        app.start_task("/review src/lib.rs".to_string());
+
+        let running = app.running.take().expect("the command starts a run");
+        let agent = running
+            .done
+            .recv_timeout(Duration::from_secs(10))
+            .expect("run ends");
+        let users: Vec<&str> = agent
+            .memory
+            .messages
+            .iter()
+            .filter(|m| m["role"] == "user")
+            .filter_map(|m| m["content"].as_str())
+            .collect();
+        assert_eq!(users, vec!["Review src/lib.rs for bugs."]);
+        let shown = transcript(&app);
+        assert!(shown.contains("/review src/lib.rs"), "{shown}");
+        assert!(shown.contains("settings (model)"), "{shown}");
+    }
+
+    #[test]
+    fn builtin_and_frontend_commands_shadow_custom_ones() {
+        let (_tx, approval_rx) = mpsc::channel();
+        let mut app = App::leer(Arc::new(AtomicBool::new(true)), approval_rx);
+        app.extra_commands = vec![TuiCommand {
+            name: "graph".to_string(),
+            help: String::new(),
+            run: Arc::new(|_: &[&str]| "graph".to_string()),
+        }];
+        app.set_prompt_commands(vec![
+            prompt_cmd("help", "x"),
+            prompt_cmd("ctx", "x"),
+            prompt_cmd("graph", "x"),
+            prompt_cmd("review", "y"),
+        ]);
+        let names: Vec<&str> = app
+            .prompt_commands
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect();
+        assert_eq!(names, vec!["review"]);
+        let shown = transcript(&app);
+        for name in ["/help", "/ctx", "/graph"] {
+            assert!(
+                shown.contains(&format!("Custom command {name} is hidden")),
+                "{shown}"
+            );
+        }
+        // The built-in still answers locally.
+        assert!(app.handle_slash("/help"));
+    }
+
+    #[test]
+    fn help_and_popup_list_custom_commands() {
+        let mut app = app_bereit();
+        app.set_prompt_commands(vec![
+            prompt_cmd("review", "Review $ARGUMENTS"),
+            prompt_cmd("explain", "Explain."),
+        ]);
+        assert!(app.handle_slash("/help"));
+        let shown = transcript(&app);
+        assert!(shown.contains("Custom commands"), "{shown}");
+        assert!(
+            shown.contains("/review") && shown.contains("custom review"),
+            "{shown}"
+        );
+
+        let popup = compute_popup("/rev", &[], &app.prompt_commands, &[]).unwrap();
+        assert_eq!(popup.items[0].label, "/review");
+        assert_eq!(popup.items[0].insert, "/review ");
+        assert!(popup.items[0].complete_only);
+        let popup = compute_popup("/expl", &[], &app.prompt_commands, &[]).unwrap();
+        assert_eq!(popup.items[0].insert, "/explain");
+        assert!(!popup.items[0].complete_only);
+    }
+
+    #[test]
+    fn a_custom_command_never_approves_a_pending_plan() {
+        let mut app = app_bereit();
+        app.set_mode(crate::SessionMode::Ask);
+        app.set_prompt_commands(vec![prompt_cmd("go", "1")]);
+        app.pending_plan = Some(("Fix the parser".to_string(), "a: read".to_string()));
+
+        app.start_task("/go".to_string());
+
+        assert_eq!(app.mode(), crate::SessionMode::Ask, "no auto approval");
+        assert!(!transcript(&app).contains("Plan freigegeben"));
+        assert_eq!(app.planning_task.as_deref(), Some("Fix the parser"));
+        assert!(app.pending_plan.is_none());
+        if let Some(running) = app.running.take() {
+            running.done.recv_timeout(Duration::from_secs(10)).ok();
+        }
+    }
+
+    #[test]
+    fn the_popup_puts_the_exact_name_first_and_leaves_aliases_alone() {
+        let custom = vec![prompt_cmd("un", "x"), prompt_cmd("quit-now", "y")];
+        let popup = compute_popup("/un", &[], &custom, &[]).unwrap();
+        assert_eq!(popup.items[0].label, "/un");
+        assert!(popup.items.iter().any(|i| i.label == "/undo"));
+        assert!(compute_popup("/quit", &[], &custom, &[]).is_none());
+        assert!(compute_popup("/ctx", &[], &custom, &[]).is_none());
+        let popup = compute_popup("/qu", &[], &custom, &[]).unwrap();
+        assert_eq!(popup.items[0].label, "/quit-now");
     }
 }

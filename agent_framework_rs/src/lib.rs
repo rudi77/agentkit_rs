@@ -54,6 +54,7 @@ mod mcp_http;
 pub mod mcp_server;
 pub mod memory;
 pub mod planning;
+pub mod prompt_commands;
 pub mod roles;
 pub mod sandbox;
 pub mod schema;
@@ -112,6 +113,11 @@ pub use coding::{
 
 // Skills
 pub use skills::{body_after_frontmatter, parse_frontmatter, SkillInfo, Skills, SKILL_SYSTEM};
+
+// Custom slash commands of REPL and TUI
+pub use prompt_commands::{
+    drop_shadowed, find_prompt_command, plan_reply_to, printable_line, PromptCommand,
+};
 
 // Sub-Agent-Rollen + task-Tool (Claude-Code-Stil)
 pub use roles::{
