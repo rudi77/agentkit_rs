@@ -5,11 +5,16 @@
 //! cannot be started with it. Here the child stays in a table owned by the
 //! [`CodingTools`](super::CodingTools) instance (shared by all its clones). It
 //! lives in its own process group like every `run_shell` child, so
-//! [`kill_tree`] ends the whole tree. Opt-in: the three tools are only
-//! registered after [`CodingTools::with_background_shells`](super::CodingTools::with_background_shells).
+//! [`kill_tree`] ends the whole tree. On top of that its tree is tied to a
+//! [`Lifeline`] (Job Object on Windows, guard process on Unix), so it also ends
+//! when agentkit exits by force. Opt-in: the three tools are only registered
+//! after [`CodingTools::with_background_shells`](super::CodingTools::with_background_shells).
+
+mod lifeline;
 
 use super::{drain, kill_tree, shell_command, spawn_piped, teile_ausgabe, Ausgabe};
 use super::{CodingTools, LESER_FRIST, SHELL_OUTPUT_BUDGET};
+use lifeline::{spawn_tied, Lifeline};
 use std::process::Child;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;
@@ -25,6 +30,8 @@ struct BackgroundShell {
     readers: Option<[JoinHandle<()>; 2]>,
     out: Arc<Mutex<Ausgabe>>,
     err: Arc<Mutex<Ausgabe>>,
+    /// Dropped with the job: ends what is left of its process tree.
+    lifeline: Lifeline,
 }
 
 impl BackgroundShell {
@@ -73,7 +80,8 @@ impl BackgroundShell {
 
 /// The table of background shells. Dropping the last owner (the last
 /// `CodingTools` clone) kills what still runs: a dev server must not outlive
-/// the agent that started it. A hard `process::exit` skips this.
+/// the agent that started it. A hard `process::exit` skips this `Drop`; then
+/// the operating system closes each job's [`Lifeline`], which ends its tree.
 #[derive(Default)]
 pub(super) struct BackgroundShells {
     last_id: usize,
@@ -114,7 +122,7 @@ impl CodingTools {
         let mut cmd = shell_command(command);
         cmd.current_dir(&self.inner.workspace);
         self.sandbox_shell(&mut cmd)?;
-        let mut child = spawn_piped(&mut cmd)?;
+        let (mut child, lifeline) = spawn_tied(&mut cmd)?;
         let (stdout, out) = drain(child.stdout.take());
         let (stderr, err) = drain(child.stderr.take());
         if let Some(i) = reclaim {
@@ -129,6 +137,7 @@ impl CodingTools {
             readers: Some([stdout, stderr]),
             out,
             err,
+            lifeline,
         });
         Ok(format!(
             "started shell-{id}. Poll it with shell_output, end it with shell_stop."
@@ -156,7 +165,8 @@ impl CodingTools {
     }
 
     /// `shell_stop`: end the whole process tree, return what is left of its
-    /// output. An already ended shell is only reported, not signalled.
+    /// output. An already ended shell is not signalled; cutting its lifeline
+    /// still ends what it left running (`server &`).
     pub(super) fn shell_stop(&self, id: &str) -> Result<String, String> {
         let mut shells = self.shells.lock().unwrap();
         let Some(job) = find(&mut shells, id) else {
@@ -169,6 +179,7 @@ impl CodingTools {
                 "stopped".to_string()
             }
         };
+        job.lifeline.cut();
         job.finish_reading();
         Ok(format!(
             "{id} `{}`: {state}\n{}",
@@ -368,5 +379,166 @@ mod tests {
         assert!(alive(pid));
         drop(t);
         assert!(!alive(pid), "shell {pid} outlived its tools");
+    }
+
+    /// A shell command that starts a long-running grandchild, prints its pid
+    /// and exits. The grandchild's parent is then gone: `taskkill /T` no longer
+    /// finds it, and `Drop` skips the shell because it no longer runs.
+    #[cfg(any(windows, target_os = "linux"))]
+    fn orphan_grandchild() -> &'static str {
+        if cfg!(windows) {
+            "(Start-Process -PassThru -WindowStyle Hidden -FilePath ping \
+             -ArgumentList '-n','120','127.0.0.1').Id"
+        } else {
+            "sleep 120 >/dev/null 2>&1 & echo $!"
+        }
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn first_pid(text: &str) -> Option<u32> {
+        text.lines().find_map(|line| line.trim().parse().ok())
+    }
+
+    /// Starts [`orphan_grandchild`] as `shell-1`, waits until the shell has
+    /// exited and returns the pid of the grandchild, which still runs.
+    #[cfg(any(windows, target_os = "linux"))]
+    fn start_orphan(t: &CodingTools) -> u32 {
+        t.shell_start(orphan_grandchild()).unwrap();
+        let seen = poll_until(t, "shell-1", |s| {
+            s.contains("exited, exit=0") && first_pid(s).is_some()
+        });
+        let pid = first_pid(&seen).unwrap();
+        assert!(grandchild_alive(pid), "grandchild {pid} did not start");
+        pid
+    }
+
+    /// `tasklist` in CSV form: the quoted pid appears only if the process
+    /// exists, whatever the system language.
+    #[cfg(windows)]
+    fn grandchild_alive(pid: u32) -> bool {
+        let out = std::process::Command::new("tasklist")
+            .args(["/NH", "/FO", "CSV", "/FI", &format!("PID eq {pid}")])
+            .stdin(std::process::Stdio::null())
+            .stderr(std::process::Stdio::null())
+            .output()
+            .unwrap();
+        String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
+    }
+
+    /// A killed orphan may stay a zombie until init reaps it; that counts as dead.
+    #[cfg(target_os = "linux")]
+    fn grandchild_alive(pid: u32) -> bool {
+        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
+            stat.rsplit_once(") ")
+                .is_some_and(|(_, rest)| !rest.starts_with(['Z', 'X']))
+        })
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    fn ends_soon(pid: u32) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(15);
+        while Instant::now() < deadline {
+            if !grandchild_alive(pid) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        false
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn dropping_the_tools_kills_an_orphaned_grandchild() {
+        let t = tools("orphan_drop");
+        let pid = start_orphan(&t);
+        drop(t);
+        assert!(ends_soon(pid), "grandchild {pid} outlived its tools");
+    }
+
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn stopping_an_exited_shell_kills_what_it_left_running() {
+        let t = tools("orphan_stop");
+        let pid = start_orphan(&t);
+        let stopped = t.shell_stop("shell-1").unwrap();
+        assert!(stopped.contains("had already exited"), "{stopped}");
+        assert!(ends_soon(pid), "grandchild {pid} outlived shell_stop");
+    }
+
+    /// Set by [`forced_exit_kills_shell_descendants`] for its child process.
+    #[cfg(any(windows, target_os = "linux"))]
+    const HELPER_WORKSPACE: &str = "AGENTKIT_TEST_LIFELINE_WORKSPACE";
+
+    /// Not a test of its own: the child process of
+    /// [`forced_exit_kills_shell_descendants`]. Without its variable it does nothing.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    #[ignore = "helper process of forced_exit_kills_shell_descendants"]
+    fn forced_exit_helper() {
+        let Some(ws) = std::env::var_os(HELPER_WORKSPACE) else {
+            return;
+        };
+        let t = CodingTools::new(ws.to_str().unwrap(), false).with_background_shells(true);
+        let pid = start_orphan(&t);
+        println!("GRANDCHILD {pid}");
+        // Killed from outside long before this ends, so `t` is never dropped.
+        std::thread::sleep(Duration::from_secs(60));
+    }
+
+    /// A hard kill of agentkit (TerminateProcess, SIGKILL) runs no `Drop`.
+    /// The operating system closes the lifeline, which must end the tree.
+    #[cfg(any(windows, target_os = "linux"))]
+    #[test]
+    fn forced_exit_kills_shell_descendants() {
+        use std::io::BufRead;
+
+        struct KillOnDrop(std::process::Child);
+        impl Drop for KillOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let mut helper = KillOnDrop(
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "coding::shells::tests::forced_exit_helper",
+                    "--exact",
+                    "--ignored",
+                    "--nocapture",
+                    "--test-threads=1",
+                ])
+                .env(HELPER_WORKSPACE, workspace("forced"))
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::piped())
+                .stderr(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let stdout = helper.0.stdout.take().unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            for line in std::io::BufReader::new(stdout)
+                .lines()
+                .map_while(Result::ok)
+            {
+                // libtest prints the test name on the same line first.
+                if let Some((_, pid)) = line.split_once("GRANDCHILD ") {
+                    let _ = tx.send(pid.trim().parse::<u32>().ok());
+                    return;
+                }
+            }
+        });
+        let pid = rx
+            .recv_timeout(Duration::from_secs(60))
+            .expect("helper reported no grandchild")
+            .expect("helper printed no pid");
+        assert!(grandchild_alive(pid), "grandchild {pid} did not start");
+        drop(helper);
+        assert!(
+            ends_soon(pid),
+            "grandchild {pid} outlived the forced exit of its agent"
+        );
     }
 }
