@@ -274,7 +274,8 @@ fn warte_abbrechbar(dauer: Duration, cancel: Option<&Cancel>) -> bool {
         std::thread::sleep(schritt);
         geschlafen += schritt;
     }
-    true
+    // A stop pressed during the last step must not start another request.
+    !stopped(cancel)
 }
 
 /// Die vom Provider genannte Wartezeit aus einer Fehlermeldung, in Millisekunden.
@@ -1397,9 +1398,10 @@ impl Agent {
     /// backoff (`retry_backoff_ms`, doubled per attempt) against rate limits (429)
     /// and short network blips. A provider `Retry-After` wins over it (see
     /// [`retry_after_ms`]). Waiting happens in small steps so the stop button
-    /// works meanwhile. The process-wide rate-limit gate is checked before every
-    /// attempt and again after each pause, as in `retry_request`: another agent
-    /// may have received a `Retry-After` meanwhile.
+    /// works meanwhile. With `retry_backoff_ms > 0` the process-wide rate-limit
+    /// gate is checked before every attempt and again after each pause, as in
+    /// `retry_request`: another agent may have received a `Retry-After`
+    /// meanwhile. `retry_backoff_ms == 0` skips all waiting, the gate included.
     ///
     /// With [`Agent::connect_retry_budget`] set, a connect error (see
     /// [`is_connect_error`]) does not count against the three attempts: it is
@@ -2520,6 +2522,23 @@ mod tests {
         );
         assert!(result.is_err());
         assert_eq!(attempts, 1);
+    }
+
+    /// A stop pressed during the last sleep step of a wait still counts: the
+    /// caller must not start another provider request afterwards.
+    #[test]
+    fn a_stop_during_the_last_wait_step_is_seen() {
+        let cancel = new_cancel();
+        let setter = {
+            let cancel = cancel.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(5));
+                cancel.store(true, Ordering::Relaxed);
+            })
+        };
+        // One 40 ms step: the stop arrives while it sleeps.
+        assert!(!warte_abbrechbar(Duration::from_millis(40), Some(&cancel)));
+        setter.join().unwrap();
     }
 
     /// The stream path re-checks the shared gate after its backoff, like
