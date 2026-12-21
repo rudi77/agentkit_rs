@@ -1637,12 +1637,21 @@ trying to start the URL as a program.
 ```
 
 Not supported yet: the legacy HTTP+SSE transport (`"type": "sse"`, rejected with a
-message), the optional server-to-client `GET` stream, `DELETE` of the session on
-close, OAuth, resources and prompts. Header values are sent as written (no
+message), the optional server-to-client `GET` stream, resuming a broken event stream
+(`Last-Event-ID`), OAuth, resources and prompts. Header values are sent as written (no
 environment expansion) and never printed. A URL server answers each request as one
-JSON body or as an event stream; server requests and notifications in it are dropped
-unanswered. On stdio the client answers server requests: `ping` with `{}`, every
-other request with `-32601` ("Method not found"); notifications are dropped.
+JSON body or as an event stream. The client answers server requests on both
+transports the same way: `ping` with `{}`, every other request with `-32601` ("Method
+not found"); notifications are dropped. Over HTTP the answer to a request inside an
+event stream is a `POST` of its own, sent in the background while the stream is read
+on, within the call's timeout (at most 8 answers in flight per session, more are
+dropped). When the last handle on a URL server's session is gone (every clone of its
+`MCPClient` and every tool it registered in a `ToolRegistry`), the client ends the
+session with `DELETE` and the `Mcp-Session-Id`, waiting at most 2 seconds per server,
+connect included; a `405` (the server does not let clients end sessions) and any
+error are ignored. A session the server already ended gets no `DELETE`, nor does one
+whose process exits without unwinding (for example the `agentkit --timeout` watchdog
+or a second Ctrl-C); the server then ends it on its own expiry.
 
 Pro Server lässt sich zusätzlich ein **Tool-Filter** setzen: `"tools": ["a", "b"]` ist
 eine Allowlist — fehlt sie oder ist sie leer, sind alle Tools des Servers aktiv. Ein
