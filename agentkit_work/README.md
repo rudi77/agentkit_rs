@@ -927,12 +927,22 @@ The preview lists eligible local branches without changing Git or the journal. T
 command takes the project lock and checks again. It considers only completed writing items
 from the latest run. A failed integration leaves every branch available for manual conflict
 resolution, even if some items merged before the conflict. Cleanup skips missing branches,
-so you can run it again.
+so you can run it again. A missing option value, including `--format --dry-run`, stops
+cleanup before it opens the project. Use `--format text` (the default) or `--format json`.
+
+Two storage roots can assign the same project ID. When the runtime creates an item branch,
+it records the canonical project directory in the local Git setting
+`branch.<name>.agentkit-owner`. A run refuses to reuse a branch marked for another directory.
+Cleanup keeps branches with a different or missing marker, including branches created by
+older versions. Use the same `--dir` as for `work create`. Git removes the marker when
+it deletes the branch.
 
 Cleanup keeps branches checked out in any worktree, symbolic refs, branches tracking an
-upstream and tips outside the base branch's history. Before deleting any branch, it checks
-that the base also contains every recorded Git commit for each candidate, including retries.
-If that check fails, cleanup stops. Otherwise it uses `git branch -d` for each candidate.
+upstream and tips outside the base branch's history. It checks all tips and recorded Git
+commits, including retries, against the same base commit. A missing recorded commit stops
+cleanup before any deletion. Before each `git branch -d`, cleanup rechecks the checkout,
+base commit, item tip and owner. Git checks the merge against the full local base ref even
+if a tag has the same name or the checkout changes.
 With `--format json`, `branches` lists the proposed or deleted names, `dry_run` distinguishes
 the two, and `skipped` gives reasons for retained branches. A deletion error returns exit
 code 1 and leaves earlier deletions in place.

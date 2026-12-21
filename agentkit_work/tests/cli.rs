@@ -4175,6 +4175,127 @@ mod cleanup {
     }
 
     #[test]
+    fn missing_option_values_never_consume_dry_run() {
+        let (ws, id) = repo(false);
+        for flag in ["--format", "-w", "--workspace", "--dir"] {
+            let (code, _, err) = cleanup(&ws, &id, &[flag, "--dry-run", "--format", "json"]);
+            assert_eq!(code, ExitCode::GeneralError, "{flag}: {err}");
+            assert!(err.contains("Missing value"), "{err}");
+        }
+        let (code, _, _) = cleanup(&ws, &id, &["--format=invalid"]);
+        assert_eq!(code, ExitCode::GeneralError);
+        let name = item_branch_name(&id, "W-1");
+        assert_eq!(git_output(&ws, &["branch", "--list", &name]), name);
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
+    fn repeat_cleanup_preserves_another_stores_pending_no_change_item() {
+        let (ws, id) = repo(false);
+        let (code, _, err) = cleanup(&ws, &id, &[]);
+        assert_eq!(code, ExitCode::Success, "{err}");
+
+        let root = ws.join(".agentkit/other store");
+        let items = ws.join(".agentkit/items.json");
+        std::fs::write(
+            &items,
+            json!([
+                {"title":"Inspect", "description":"No edits", "kind":"implementation"},
+                {"title":"Wait", "description":"Wait for approval", "kind":"implementation",
+                 "depends_on":["W-1"], "verification":"human_approval"}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let workspace = ws.to_str().unwrap();
+        let other = root.to_str().unwrap();
+        let (code, out, err) = run_cli(
+            &args(&[
+                "create",
+                "--title",
+                &id,
+                "--objective",
+                "Second project",
+                "-w",
+                workspace,
+                "--dir",
+                other,
+                "--git-isolation",
+                "--items",
+                items.to_str().unwrap(),
+            ]),
+            deps_stub(),
+        );
+        assert_eq!(code, ExitCode::Success, "{err}");
+        assert_eq!(out.trim(), id);
+        let script = ["first", "second"]
+            .into_iter()
+            .flat_map(|key| {
+                [
+                    vec![Chunk::tool(
+                        0,
+                        key,
+                        "work_submit",
+                        r#"{"summary":"No changes","criteria":[]}"#,
+                    )],
+                    vec![Chunk::text("Done")],
+                ]
+            })
+            .collect();
+        let run = args(&[
+            "run", &id, "-w", workspace, "--dir", other, "--format", "json",
+        ]);
+        let (code, out, err) = run_cli(&run, deps_with(Arc::new(FakeLlm::new(script))));
+        assert_eq!(code, ExitCode::GeneralError, "{err}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&out).unwrap()["reason"],
+            "awaiting_verification"
+        );
+        let name = item_branch_name(&id, "W-1");
+        let (code, out, err) = cleanup(&ws, &id, &[]);
+        assert_eq!(code, ExitCode::Success, "{err}");
+        let doc: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(doc["branches"], json!([]));
+        assert!(doc["skipped"][&name]
+            .as_str()
+            .unwrap()
+            .contains("project directory"));
+        assert_eq!(git_output(&ws, &["branch", "--list", &name]), name);
+
+        let (code, _, err) = run_cli(
+            &args(&["approve", "W-2", "-p", &id, "-w", workspace, "--dir", other]),
+            deps_stub(),
+        );
+        assert_eq!(code, ExitCode::Success, "{err}");
+        let (code, _, err) = run_cli(&run, deps_stub());
+        assert_eq!(code, ExitCode::Success, "{err}");
+        let (code, out, err) = cleanup(&ws, &id, &["--dir", other]);
+        assert_eq!(code, ExitCode::Success, "{err}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&out).unwrap()["branches"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
+    fn cleanup_preserves_a_recreated_branch_without_an_owner() {
+        let (ws, id) = repo(false);
+        let name = item_branch_name(&id, "W-1");
+        git_output(&ws, &["branch", "-d", &name]);
+        git_output(&ws, &["branch", &name]);
+        let (code, out, err) = cleanup(&ws, &id, &[]);
+        assert_eq!(code, ExitCode::Success, "{err}");
+        let doc: Value = serde_json::from_str(&out).unwrap();
+        assert!(doc["skipped"][&name].is_string());
+        assert_eq!(git_output(&ws, &["branch", "--list", &name]), name);
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
     fn preview_and_cleanup_preserve_commit_provenance_and_unrelated_refs() {
         let (ws, id) = repo(false);
         let project = ws.join(".agentkit/work").join(&id);

@@ -293,8 +293,9 @@ Unterkommandos:
       After successful Git integration, delete merged local item branches
       for the latest run. Run from the project workspace with the recorded
       base branch checked out. --dry-run lists candidates without deleting
-      them. Branches in use, tracking an upstream or containing unmerged
-      work are kept. Recorded commit IDs remain available in Git history.
+      them. Cleanup keeps branches without a matching project directory,
+      branches in use, upstream-tracking branches and unmerged work.
+      Recorded commit IDs remain available in Git history.
 
   add-items <projekt-id> --items DATEI [--verify-command \"<befehl>\"]
          [-w DIR] [--dir DIR]
@@ -461,9 +462,21 @@ fn parse_flags(
             continue;
         }
         if value_flags.contains(&a.as_str()) {
-            let Some(v) = it.next() else {
+            // A missing value must never swallow cleanup's --dry-run switch,
+            // even if a repeated option would overwrite the bogus value.
+            let Some(v) = it
+                .next()
+                .filter(|v| cmd != "cleanup" || (!v.trim().is_empty() && !v.starts_with('-')))
+            else {
                 return Err(format!("Missing value for '{a}' in 'work {cmd}'."));
             };
+            if cmd == "cleanup"
+                && a == "--format"
+                && !v.eq_ignore_ascii_case("json")
+                && !v.eq_ignore_ascii_case("text")
+            {
+                return Err("Expected 'json' or 'text' for 'work cleanup --format'.".into());
+            }
             values.insert(a.clone(), v.clone());
         } else if switch_flags.contains(&a.as_str()) {
             switches.insert(a.clone());
@@ -3270,18 +3283,22 @@ fn cmd_cleanup(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Exi
         store.snapshot()
     };
     let mut skipped = BTreeMap::new();
-    let branches = match cleanup_candidates(&state, project_id, &workspace, &mut skipped) {
-        Ok(branches) => branches,
-        Err(e) => {
-            let _ = writeln!(err, "[ERROR] {e}");
-            return ExitCode::GeneralError;
-        }
-    };
+    let project_dir = root.join(project_id);
+    let (base, branches) =
+        match cleanup_candidates(&state, project_id, &workspace, &project_dir, &mut skipped) {
+            Ok(plan) => plan,
+            Err(e) => {
+                let _ = writeln!(err, "[ERROR] {e}");
+                return ExitCode::GeneralError;
+            }
+        };
     let mut result = ExitCode::Success;
     let mut done = Vec::new();
-    for branch in branches {
+    for (branch, tip) in branches {
         if !dry_run {
-            if let Err(e) = crate::git::delete_merged_branch(&workspace, &branch) {
+            if let Err(e) =
+                crate::git::delete_merged_branch(&workspace, &base, &branch, &tip, &project_dir)
+            {
                 let _ = writeln!(err, "[ERROR] {e}");
                 skipped.insert(branch, "deletion failed");
                 result = ExitCode::GeneralError;
@@ -3313,8 +3330,9 @@ fn cleanup_candidates(
     state: &WorkState,
     project_id: &str,
     workspace: &str,
+    project_dir: &Path,
     skipped: &mut BTreeMap<String, &'static str>,
-) -> Result<Vec<String>, String> {
+) -> Result<(crate::git::CleanupBase, BTreeMap<String, String>), String> {
     let project = state
         .project
         .as_ref()
@@ -3345,7 +3363,8 @@ fn cleanup_candidates(
         .base_branch
         .as_deref()
         .ok_or("Run has no recorded base branch.")?;
-    let tips = crate::git::cleanup_tips(workspace, base)?;
+    let target = crate::git::cleanup_base(workspace, base)?;
+    let tips = crate::git::cleanup_tips(workspace, "refs/heads/work/")?;
     let mut branches = BTreeMap::new();
     for item in state.items.values().filter(|i| {
         i.run_id == run_id && i.status == WorkItemStatus::Completed && i.kind.writes_workspace()
@@ -3358,11 +3377,18 @@ fn cleanup_candidates(
             skipped.insert(branch, "checked out, symbolic or tracking an upstream");
             continue;
         };
-        if !crate::git::commit_is_merged(workspace, tip)? {
+        if !crate::git::owns_branch(workspace, &branch, project_dir)? {
+            skipped.insert(
+                branch,
+                "missing or different project directory in branch configuration",
+            );
+            continue;
+        }
+        if !target.contains(workspace, tip)? {
             skipped.insert(branch, "tip is not merged into the base branch");
             continue;
         }
-        branches.insert(branch, tip.as_str());
+        branches.insert(branch, tip.clone());
     }
     // A retry can leave several commits. A moved branch tip alone
     // does not prove that the base still retains every recorded ID.
@@ -3372,20 +3398,20 @@ fn cleanup_candidates(
         .filter(|a| a.kind == ArtifactKind::GitCommit)
     {
         let branch = item_branch_name(project_id, &artifact.work_item_id);
-        let Some(&tip) = branches.get(&branch) else {
+        let Some(tip) = branches.get(&branch) else {
             continue;
         };
         let commit = artifact
             .commit_id
             .as_deref()
             .ok_or_else(|| format!("Missing commit ID for '{branch}'."))?;
-        if commit != tip && !crate::git::commit_is_merged(workspace, commit)? {
+        if commit != tip && !target.contains(workspace, commit)? {
             return Err(format!(
                 "Recorded commit '{commit}' for '{branch}' is missing from '{base}'."
             ));
         }
     }
-    Ok(branches.into_keys().collect())
+    Ok((target, branches))
 }
 
 // --------------------------------------------------------------- add-items
