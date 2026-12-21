@@ -55,7 +55,10 @@ sonst:
 - **Serving skills over MCP** (`src/mcp_server.rs`, Rust only).
   `mcp_server::serve_with_skills` accepts a tool registry and an optional
   `&Skills`. With a skill source, it snapshots Markdown resources and prompt
-  templates at startup. Existing callers of `serve` still offer tools only.
+  templates at startup. It checks each open file against its selected root
+  and skips files whose location it cannot verify. Before substituting
+  arguments, it checks that the JSON reply fits the client's 32 MiB line
+  limit. Existing callers of `serve` still offer tools only.
   The executable opts in with
   [`mcp-serve --expose-skills --skills DIR`](docs/USER_MANUAL.md#agentkit-selbst-als-mcp-server).
 - **MCP-Kommandos unter Windows über `PATHEXT`** (`src/mcp.rs`). `"command": "npx"`

@@ -124,10 +124,10 @@ fn handle_line(
             let Some(doc) = docs.iter().find(|d| params["name"] == d.info.name) else {
                 return invalid("Unknown prompt name");
             };
-            match doc.render(params.get("arguments")) {
-                Ok(prompt) => prompt,
-                Err(message) => return invalid(message),
-            }
+            return Some(
+                doc.prompt_reply(id, params.get("arguments"))
+                    .unwrap_or_else(|message| error_msg(id, -32602, message)),
+            );
         }
         (other, _) => {
             return Some(error_msg(
@@ -144,6 +144,25 @@ struct Document {
     uri: String,
     info: SkillInfo,
     text: String,
+}
+
+// Measure escaping with the same serializer as the wire protocol, without
+// allocating a second copy of a potentially large argument.
+fn json_bytes(value: &impl serde::Serialize) -> usize {
+    struct Counter(usize);
+    impl Write for Counter {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0 = self.0.saturating_add(buf.len());
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+    let mut counter = Counter(0);
+    serde_json::to_writer(&mut counter, value).unwrap();
+    counter.0
 }
 
 // Encode the name as one URI segment. Lookups compare the published URI
@@ -175,20 +194,39 @@ impl Document {
         prompt
     }
 
-    fn render(&self, arguments: Option<&Value>) -> Result<Value, &'static str> {
+    fn prompt_reply(&self, id: &Value, arguments: Option<&Value>) -> Result<Value, &'static str> {
+        const MARKER: &str = "$ARGUMENTS";
         let body = body_after_frontmatter(&self.text);
+        let count = body.matches(MARKER).count();
         let argument = match arguments {
             None => "",
             Some(Value::Object(args)) if args.is_empty() => "",
-            Some(Value::Object(args)) if args.len() == 1 && body.contains("$ARGUMENTS") => args
+            Some(Value::Object(args)) if args.len() == 1 && count > 0 => args
                 .get("arguments")
                 .and_then(Value::as_str)
                 .ok_or("Expected a string named 'arguments'")?,
             _ => return Err("Invalid prompt arguments"),
         };
-        Ok(json!({"description": self.info.description, "messages": [{
-            "role": "user", "content": {"type": "text", "text": body.replace("$ARGUMENTS", argument)}
-        }]}))
+        let mut reply = result_msg(
+            id,
+            json!({"description": self.info.description, "messages": [{
+                "role": "user", "content": {"type": "text", "text": ""}
+            }]}),
+        );
+        // The envelope includes the text quotes. Each marker is plain ASCII.
+        // Check the entire line before allocating the expanded string.
+        let literal = json_bytes(&body) - 2 - count * MARKER.len();
+        let expansion = count.saturating_mul(json_bytes(&argument) - 2);
+        let bytes = json_bytes(&reply)
+            .saturating_add(literal)
+            .saturating_add(expansion)
+            .saturating_add(1);
+        if bytes > jsonrpc::MAX_LINE_BYTES {
+            return Err("Prompt reply exceeds the 32 MiB stdio limit");
+        }
+        reply["result"]["messages"][0]["content"]["text"] =
+            Value::String(body.replace(MARKER, argument));
+        Ok(reply)
     }
 }
 

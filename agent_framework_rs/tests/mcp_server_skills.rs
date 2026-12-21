@@ -124,3 +124,29 @@ fn empty_catalog_skips_invalid_documents_and_links_outside_the_root() {
     #[cfg(unix)]
     fs::remove_dir_all(outside).unwrap();
 }
+
+#[test]
+fn oversized_prompt_expansions_fail_without_interrupting_the_session() {
+    let path = root("expansion");
+    fs::write(path.join("one/SKILL.md"), "$ARGUMENTS".repeat(100)).unwrap();
+    let request = |id, arg: &str| json!({"id":id, "method":"prompts/get", "params":{"name":"one","arguments":{"arguments":arg}}});
+    let replies = dialog(
+        &Skills::new(path.to_str().unwrap()),
+        &[
+            request(1, &"x".repeat(1024 * 1024)),
+            // Each NUL needs six bytes on the wire, even though it fits in one byte in memory.
+            request(2, &"\0".repeat(64 * 1024)),
+            request(3, "ok"),
+        ],
+    );
+    assert_eq!(replies.len(), 3);
+    for reply in &replies[..2] {
+        assert_eq!(reply["error"]["code"], -32602);
+        assert!(reply.get("result").is_none());
+    }
+    assert_eq!(
+        replies[2]["result"]["messages"][0]["content"]["text"],
+        "ok".repeat(100)
+    );
+    fs::remove_dir_all(path).unwrap();
+}

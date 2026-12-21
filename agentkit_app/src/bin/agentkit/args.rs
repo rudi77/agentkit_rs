@@ -925,42 +925,40 @@ fn parse_format(s: &str) -> OutputFormat {
     }
 }
 
-/// Ersten Wert eines `--flag WERT`-Paars aus `argv` ziehen (für Optionen, die VOR der
-/// Haupt-Schleife gebraucht werden, z. B. `--profile`). Erwartet ein bereits durch
-/// [`normalize_args`] normalisiertes `argv` und ignoriert alles ab `--` (literaler Auftrag).
+/// Early profile loading must skip option values just like the main parser.
+/// The caller has already normalized `--flag=value` pairs.
 pub(super) fn find_flag_value(argv: &[String], flag: &str) -> Option<String> {
-    let end = argv.iter().position(|a| a == "--").unwrap_or(argv.len());
-    argv[..end]
-        .iter()
-        .position(|a| a == flag)
-        .and_then(|i| argv.get(i + 1).cloned())
+    meta_option_pos(argv, flag).and_then(|i| argv.get(i + 1).cloned())
 }
 
-/// Bereitet `argv` fürs Parsen vor (GNU/POSIX-Konventionen):
-/// - `--flag=value` wird zu den zwei Tokens `--flag`, `value` (nur Lang-Optionen).
-/// - Ein alleinstehendes `--` bleibt erhalten (Ende-der-Optionen-Marker); alles danach
-///   wird unverändert durchgereicht (wörtlicher Auftrag, auch wenn es mit `-` beginnt).
+/// Split long options at `=`, leaving required values and literal text after
+/// `--` intact. Splitting a value could turn part of it into another option.
 pub(super) fn normalize_args(argv: &[String]) -> Vec<String> {
     let mut out = Vec::with_capacity(argv.len());
-    let mut literal = false;
-    for a in argv {
-        if literal {
-            out.push(a.clone());
-            continue;
-        }
+    let mut it = argv.iter();
+    while let Some(a) = it.next() {
         if a == "--" {
-            literal = true;
             out.push(a.clone());
-            continue;
+            out.extend(it.cloned());
+            break;
         }
         if a.starts_with("--") && a.len() > 2 {
             if let Some((k, v)) = a.split_once('=') {
+                // A flag without a required value can leave ordinary text
+                // for the prompt, but must never inject another option.
+                if finde(k).is_some_and(|o| !matches!(o.wert, Pflicht)) && finde(v).is_some() {
+                    out.push(a.clone());
+                    continue;
+                }
                 out.push(k.to_string());
                 out.push(v.to_string());
                 continue;
             }
         }
         out.push(a.clone());
+        if finde(a).is_some_and(|o| matches!(o.wert, Pflicht)) {
+            out.extend(it.next().cloned());
+        }
     }
     out
 }

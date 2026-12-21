@@ -111,3 +111,94 @@ fn publication_requires_an_explicit_source_even_with_installed_skills() {
     assert!(String::from_utf8_lossy(&output.stderr).contains("--skills DIR"));
     std::fs::remove_dir_all(root).unwrap();
 }
+
+#[test]
+fn only_a_profile_option_can_select_a_profile_for_publication() {
+    let root = std::env::temp_dir().join(format!("agentkit_share_profile_{}", std::process::id()));
+    write_skill(&root, "private", "Private");
+    let profile = root.join("private.json");
+    std::fs::write(&profile, json!({"skills": root}).to_string()).unwrap();
+    for args in [
+        vec!["--system=--profile"],
+        vec!["--system", "--profile"],
+        vec!["--system", "--text=--profile"],
+        vec!["--demo=--profile"],
+        vec!["--resume=--profile"],
+        vec!["--", "--profile"],
+    ] {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_agentkit"))
+            .env("AGENTKIT_HOME", root.join("home"))
+            .args(["mcp-serve", "--demo", "--no-mcp", "--expose-skills"])
+            .args(&args)
+            .arg(&profile)
+            .output()
+            .unwrap();
+        assert_eq!(output.status.code(), Some(3), "{args:?}");
+        assert!(output.stdout.is_empty());
+        assert!(!String::from_utf8_lossy(&output.stderr).contains("private.json"));
+    }
+    let option = format!("--profile={}", profile.display());
+    let client = connect(&root, &["--expose-skills", "--system=--profile", &option]);
+    assert_eq!(client.list_prompts().unwrap()[0]["name"], "private");
+    drop(client);
+    std::fs::remove_dir_all(root).unwrap();
+}
+
+#[test]
+fn full_server_help_keeps_all_common_options() {
+    let help = |args: &[&str]| {
+        let output = std::process::Command::new(env!("CARGO_BIN_EXE_agentkit"))
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(output.status.success());
+        String::from_utf8(output.stdout).unwrap()
+    };
+    assert_eq!(
+        help(&["mcp-serve", "--help", "all"]),
+        help(&["--help", "all"])
+    );
+    assert!(help(&["mcp-serve", "--help"]).contains("--expose-skills"));
+}
+
+#[test]
+fn unpublished_skills_reject_direct_requests_even_for_known_names() {
+    use std::io::Write;
+    use std::process::{Command, Stdio};
+
+    let root = std::env::temp_dir().join(format!("agentkit_private_rpc_{}", std::process::id()));
+    write_skill(&root, "private", "Private");
+    // The bundled client checks capabilities locally. Send requests on the wire.
+    let mut child = Command::new(env!("CARGO_BIN_EXE_agentkit"))
+        .env("AGENTKIT_HOME", root.join("home"))
+        .args(["mcp-serve", "--demo", "--no-mcp", "--skills"])
+        .arg(&root)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .spawn()
+        .unwrap();
+    let requests = [
+        ("resources/list", json!({})),
+        ("resources/templates/list", json!({})),
+        ("resources/read", json!({"uri":"agentkit://skills/private"})),
+        ("prompts/list", json!({})),
+        ("prompts/get", json!({"name":"private"})),
+    ];
+    let mut input = child.stdin.take().unwrap();
+    for (id, (method, params)) in requests.iter().enumerate() {
+        let msg = json!({"jsonrpc":"2.0", "id":id, "method":method, "params":params});
+        writeln!(input, "{msg}").unwrap();
+    }
+    drop(input);
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let replies = String::from_utf8(output.stdout).unwrap();
+    assert_eq!(replies.lines().count(), requests.len());
+    for (id, line) in replies.lines().enumerate() {
+        let reply: serde_json::Value = serde_json::from_str(line).unwrap();
+        assert_eq!(reply["id"], id);
+        assert_eq!(reply["error"]["code"], -32601);
+        assert!(reply.get("result").is_none());
+    }
+    std::fs::remove_dir_all(root).unwrap();
+}

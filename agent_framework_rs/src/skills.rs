@@ -8,6 +8,7 @@
 use crate::tools::ToolRegistry;
 use serde_json::{json, Value};
 use std::collections::HashSet;
+use std::fs::File;
 use std::path::{Path, PathBuf};
 
 pub const SKILL_SYSTEM: &str =
@@ -266,6 +267,71 @@ pub struct Skills {
     dirs: Vec<PathBuf>,
 }
 
+// A directory or SKILL.md can be replaced after canonicalization. Check the
+// open file and read through that same handle, skipping unverifiable files.
+fn read_shared_file(root: &Path, path: &Path) -> Option<String> {
+    let file = File::open(path).ok()?;
+    if !file.metadata().ok()?.is_file() || !opened_path(&file)?.starts_with(root) {
+        return None;
+    }
+    std::io::read_to_string(file).ok()
+}
+
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn opened_path(file: &File) -> Option<PathBuf> {
+    use std::os::fd::AsRawFd;
+    std::fs::read_link(format!("/proc/self/fd/{}", file.as_raw_fd())).ok()
+}
+
+#[cfg(windows)]
+fn opened_path(file: &File) -> Option<PathBuf> {
+    use std::os::windows::ffi::OsStringExt;
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+    #[link(name = "kernel32")]
+    extern "system" {
+        fn GetFinalPathNameByHandleW(
+            handle: RawHandle,
+            path: *mut u16,
+            len: u32,
+            flags: u32,
+        ) -> u32;
+    }
+    // Zero flags give the normalized DOS path used by Path::canonicalize.
+    let mut buf = vec![0u16; 32768];
+    // SAFETY: the borrowed file keeps the handle alive and the length is in UTF-16 units.
+    let len = unsafe {
+        GetFinalPathNameByHandleW(file.as_raw_handle(), buf.as_mut_ptr(), buf.len() as u32, 0)
+    } as usize;
+    (len > 0 && len < buf.len()).then(|| std::ffi::OsString::from_wide(&buf[..len]).into())
+}
+
+#[cfg(target_os = "macos")]
+fn opened_path(file: &File) -> Option<PathBuf> {
+    use std::os::fd::AsRawFd;
+    use std::os::unix::ffi::OsStrExt;
+    extern "C" {
+        fn fcntl(fd: i32, cmd: i32, ...) -> i32;
+    }
+    const F_GETPATH: i32 = 50;
+    let mut buf = [0u8; 1024];
+    // SAFETY: F_GETPATH writes at most PATH_MAX bytes for the borrowed descriptor.
+    if unsafe { fcntl(file.as_raw_fd(), F_GETPATH, buf.as_mut_ptr()) } == -1 {
+        return None;
+    }
+    let end = buf.iter().position(|&b| b == 0)?;
+    Some(std::ffi::OsStr::from_bytes(&buf[..end]).into())
+}
+
+#[cfg(not(any(
+    windows,
+    target_os = "linux",
+    target_os = "android",
+    target_os = "macos"
+)))]
+fn opened_path(_: &File) -> Option<PathBuf> {
+    None
+}
+
 impl Skills {
     /// Erschließt Skills aus einem oder mehreren Wurzelverzeichnissen. Mehrere
     /// Verzeichnisse werden mit `;` getrennt — bewusst nicht `:`, das würde einen
@@ -335,7 +401,7 @@ impl Skills {
                     if !path.starts_with(root) {
                         continue;
                     }
-                    let Ok(text) = std::fs::read_to_string(path) else {
+                    let Some(text) = read_shared_file(root, &path) else {
                         continue;
                     };
                     text
@@ -463,6 +529,25 @@ mod tests {
     /// Tests voneinander, die PID trennt parallele Testläufe.
     fn temp_dir(tag: &str) -> PathBuf {
         std::env::temp_dir().join(format!("agentkit_skillsrs_{tag}_{}", std::process::id()))
+    }
+
+    #[test]
+    fn publication_checks_the_open_file_against_the_selected_root() {
+        let dir = temp_dir("published");
+        write_skill(&dir, "public", "name: example", "Shared");
+        write_skill(&dir, "private", "name: other", "Private");
+        let root = dir.join("public").canonicalize().unwrap();
+        let path = root.join("SKILL.md").canonicalize().unwrap();
+        let outside = dir.join("private/SKILL.md");
+        assert!(read_shared_file(&root, &path).unwrap().contains("Shared"));
+        assert!(read_shared_file(&root, &outside).is_none());
+        #[cfg(unix)]
+        {
+            std::fs::remove_file(&path).unwrap();
+            std::os::unix::fs::symlink(outside, &path).unwrap();
+            assert!(read_shared_file(&root, &path).is_none());
+        }
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

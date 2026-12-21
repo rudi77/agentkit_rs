@@ -246,7 +246,7 @@ impl Peer {
 /// Longest accepted line, including its line break. Real messages are far
 /// smaller (a large tool result is the biggest); the cap only stops a peer that
 /// never sends a newline from growing the line buffer until the process dies.
-const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
+pub(crate) const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
 
 /// Reads the next line into `buf` (cleared first, line break kept). `Ok(false)`
 /// at the end of the input, `InvalidData` when the line is longer than `max`

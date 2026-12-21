@@ -848,13 +848,20 @@ Neither request runs the skill, calls a model or requires `--expose-tools`.
 | `prompts/get` with `{"name":"review","arguments":{"arguments":"the patch"}}` | One user message containing `Review the patch.` Omitted arguments expand to empty text. |
 
 Prompt messages omit front matter and leave `${CLAUDE_SKILL_DIR}` literal.
-Inspect the text before adding it to a conversation. Only share trusted
-directories. The server uses the `--skills` directories (repeatable) or the
-profile's `skills` setting and skips files that resolve outside their root.
+Inspect the text before adding it to a conversation. If a `prompts/get`
+reply would exceed 32 MiB after JSON escaping, the server returns `-32602`
+before expanding the prompt. You can retry with a shorter argument.
+
+Only share trusted directories. The server uses the `--skills` directories
+(repeatable) or the selected profile's `skills` setting. It checks the open
+file against its root before reading. This check uses Windows file handles,
+`/proc/self/fd` on Linux and Android, or `F_GETPATH` on macOS. Files whose
+location cannot be verified are skipped, including on unsupported platforms.
 The first folder or skill name wins on duplicates. Automatically installed
 skills, command profiles and graph documents are never added to this catalog
 implicitly. Both lists are single pages. Restart the server to refresh them.
-Without `--expose-skills`, the server advertises tools only.
+Without `--expose-skills`, the server advertises tools only and rejects
+resource and prompt requests with `-32601` (method not found).
 
 ### agentkit im Editor (ACP)
 
