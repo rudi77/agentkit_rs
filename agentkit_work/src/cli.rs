@@ -36,7 +36,7 @@ use serde_json::{json, Value};
 
 use crate::error::WorkError;
 use crate::event::{WorkEvent, HUMAN_BY};
-use crate::executor::{AgentExecutor, CodingAgentExecutor};
+use crate::executor::{AgentExecutor, AgentWorkPackage, AttemptEvents, CodingAgentExecutor};
 use crate::graph::GraphGateway;
 use crate::model::{
     id_order, is_item_branch_of, item_branch_name, now_ms, slug, ArtifactKind, CompletionReason,
@@ -48,6 +48,7 @@ use crate::runner::{run_to_completion, RunOutcome, RunnerConfig, WorkProgress};
 use crate::scheduler::{self, Decision};
 use crate::state::WorkState;
 use crate::store::{WorkStore, JOURNAL_FILE, LOCK_FILE};
+use crate::tools::WorkToolCtx;
 
 /// Baut den tatsächlich verwendeten Executor aus dem Einzelagenten-Executor
 /// (siehe [`WorkCliDeps::build_executor`]) — eigener Alias, weil der volle
@@ -112,13 +113,7 @@ pub struct WorkCliDeps<'a> {
     /// Vom Frontend derzeit nicht gesetzt — existiert nur, damit die Kette zu
     /// `CodingAgentExecutor`/`CodingAgentConfig` durchreicht.
     pub allow_read: Vec<String>,
-    /// Mitschnitt des Ereignisstroms (`--trace DIR`) — `None` ohne das Flag.
-    ///
-    /// Ein Work-Lauf hat keinen `EventBus`, an dem der Trace sonst hängt
-    /// (`agentkit::EventBus::with_trace`): der Runner reicht die `AgentEvent`s
-    /// als `WorkProgress::Agent` durch einen Callback. Hier ist deshalb die
-    /// Naht — sonst wäre ein Work-Lauf im Betrachter blind, und genau dafür
-    /// ist der Betrachter gebaut.
+    /// Optional NDJSON sink. Only traced attempts request agent manifests.
     pub trace: Option<Arc<TraceWriter>>,
 }
 
@@ -1893,27 +1888,20 @@ fn cmd_run(
         graph: deps.graph.clone(),
     };
 
+    let executor: Box<dyn AgentExecutor> = match &deps.trace {
+        Some(trace) => Box::new(TracingExecutor {
+            executor,
+            trace: trace.clone(),
+        }),
+        None => executor,
+    };
     let outcome = run_to_completion(
         &store,
         &run_id,
         executor.as_ref(),
         &runner_cfg,
         &deps.cancel,
-        &mut |p| {
-            // Der Mitschnitt VOR der Anzeige: was auf stderr landet, hängt an
-            // `--steps`, was in den Trace geht, nicht.
-            if let Some(trace) = &deps.trace {
-                if let WorkProgress::Agent {
-                    item,
-                    attempt,
-                    event,
-                } = &p
-                {
-                    trace.write_event(&mit_item(event, &format!("{item}#{attempt}")));
-                }
-            }
-            render_progress(err, p, show_steps)
-        },
+        &mut |p| render_progress(err, p, show_steps),
     );
 
     match outcome {
@@ -1933,6 +1921,39 @@ fn cmd_run(
             report_work_error(err, &e);
             ExitCode::GeneralError
         }
+    }
+}
+
+/// Attach the trace to each attempt without changing the executor fields
+/// or requiring ordinary progress consumers to handle trace records.
+struct TracingExecutor {
+    executor: Box<dyn AgentExecutor>,
+    trace: Arc<TraceWriter>,
+}
+
+impl AgentExecutor for TracingExecutor {
+    fn execute(
+        &self,
+        pkg: &AgentWorkPackage,
+        ctx: WorkToolCtx,
+        store: Arc<WorkStore>,
+        progress: &mut dyn FnMut(&AgentEvent),
+    ) -> Result<String, String> {
+        let tag = format!("{}#{}", pkg.item.id, pkg.item.attempt_count + 1);
+        let write = |ev: &AgentEvent| self.trace.write_event(&mit_item(ev, &tag));
+        self.executor.execute_with_events(
+            pkg,
+            ctx,
+            store,
+            AttemptEvents {
+                progress,
+                trace: Some(&write),
+            },
+        )
+    }
+
+    fn approve_verify_command(&self, command: &str) -> Result<(), String> {
+        self.executor.approve_verify_command(command)
     }
 }
 

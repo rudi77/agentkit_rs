@@ -4113,3 +4113,75 @@ fn mode_plan_never_runs_items_of_a_failed_plan() {
 
     std::fs::remove_dir_all(&ws).ok();
 }
+
+#[test]
+fn direct_work_trace_includes_delegated_tools_without_counting_them_twice() {
+    let ws = tmp_dir("delegated_trace");
+    let workspace = ws.to_str().unwrap();
+    let items = ws.join("items.json");
+    std::fs::write(
+        &items,
+        r#"[{"title":"Inspect","description":"Inspect files","kind":"implementation"}]"#,
+    )
+    .unwrap();
+    let (code, out, err) = run_cli(
+        &args(&[
+            "create",
+            "--title",
+            "Trace",
+            "--objective",
+            "Inspect",
+            "-w",
+            workspace,
+            "--items",
+            items.to_str().unwrap(),
+        ]),
+        deps_stub(),
+    );
+    assert_eq!(code, ExitCode::Success, "{err}");
+    let project = out.trim();
+    let model = FakeLlm::new(vec![
+        vec![Chunk::tool(
+            0,
+            "parent",
+            "task",
+            r#"{"subagent_type":"explorer","prompt":"Inspect"}"#,
+        )],
+        vec![Chunk::tool(0, "child", "list_files", "{}")],
+        vec![Chunk::text("Inspected")],
+        vec![Chunk::text("(abgebrochen)")],
+    ]);
+    let mut deps = deps_with(Arc::new(model));
+    let writer = Arc::new(agentkit::TraceWriter::create(&ws.join("trace")).unwrap());
+    deps.trace = Some(writer.clone());
+    let (code, _, err) = run_cli(&args(&["run", project, "-w", workspace]), deps);
+    assert_eq!(code, ExitCode::Success, "{err}");
+    let text = std::fs::read_to_string(writer.path()).unwrap();
+    drop(writer);
+    let state =
+        agentkit_work::WorkStore::open_read_only(ws.join(".agentkit/work").join(project)).unwrap();
+    std::fs::remove_dir_all(&ws).unwrap();
+    let attempt = state.attempts.values().next().unwrap();
+    assert_eq!((attempt.steps, attempt.tool_calls), (2, 1));
+    let lines: Vec<Value> = text
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    let helper: Vec<_> = lines
+        .iter()
+        .filter(|l| l["source"].as_str().unwrap().starts_with("W-1#1/explorer:"))
+        .collect();
+    assert_eq!(helper[0]["data"]["structured"]["kind"], "run_manifest");
+    let id = helper[0]["run_id"].as_u64().unwrap();
+    assert!(helper.iter().all(|l| l["run_id"] == id));
+    assert_ne!(lines[0]["run_id"], id);
+    assert!(helper.iter().any(|l| l["call_id"] == "child"
+        && l["etype"] == "tool_result"
+        && l["duration_ms"].is_u64()));
+    assert!(helper
+        .iter()
+        .any(|l| l["data"]["structured"]["kind"] == "run_outcome"));
+    let root = lines.last().unwrap();
+    assert_eq!(root["source"], "W-1#1");
+    assert_eq!(root["data"]["structured"]["payload"]["outcome"], "success");
+}

@@ -385,10 +385,16 @@ Look at `data.structured.kind` and `data.structured.payload` on lines with
 `etype: "structured"`. Each `run_manifest` identifies the starting `model`,
 `strategy`, `ctxman` and `dry_run` settings, available `tools`, `role_dirs` and
 `skill_dirs`. The corresponding `run_outcome` gives the total `duration_ms`,
-`outcome` and `exit_code`. The agent reports `success` (0), `cancelled` or
-`max_steps` (1), or `api_error` (2). The CLI may still reject an answer during
-format or schema validation. Use `source` and `task_id` to follow one agent
-or strategy phase when several runs share a trace.
+`outcome` and `exit_code`. The agent reports `success` (0), `cancelled`,
+`max_steps` or `invalid_plan` (1), or `api_error` (2). A model can quote the
+cancellation marker in a successful answer. In planning mode, the model
+call can succeed while the root run rejects its output as an invalid plan.
+The CLI may still reject an answer during format or schema validation.
+
+Group lines within a trace by their top-level `run_id` to pair each manifest
+with its outcome and tool calls. Each helper and strategy phase has its own
+ID. Parallel jobs such as `--each -j 2` can share both `task_id` and `source`.
+Run IDs are local to the process and may repeat in another trace file.
 
 On `tool_result` lines, read the top-level `duration_ms` for the individual
 call. Subtracting timestamps would include waits for other calls in the batch.

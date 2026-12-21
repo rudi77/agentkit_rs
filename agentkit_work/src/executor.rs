@@ -282,6 +282,30 @@ impl AgentWorkPackage {
     }
 }
 
+/// A trace may include helper events that are outside the attempt's
+/// progress stream. Keep them out of its step and tool-call accounting.
+pub struct AttemptEvents<'a> {
+    pub progress: &'a mut dyn FnMut(&AgentEvent),
+    pub trace: Option<&'a dyn Fn(&AgentEvent)>,
+}
+
+impl AttemptEvents<'_> {
+    pub fn publish(&mut self, event: &AgentEvent) {
+        if let Some(trace) = self.trace {
+            trace(event);
+        }
+        (self.progress)(event);
+    }
+
+    pub fn bus(&self) -> EventBus {
+        if self.trace.is_some() {
+            EventBus::with_run_manifests()
+        } else {
+            EventBus::new()
+        }
+    }
+}
+
 /// Führt einen Versuch aus. Zwei Implementierungen: [`CodingAgentExecutor`]
 /// (echter agentkit-Agent) und der Test-Doppelgänger in den Tests.
 ///
@@ -301,6 +325,18 @@ pub trait AgentExecutor: Sync {
         store: Arc<WorkStore>,
         on_event: &mut dyn FnMut(&AgentEvent),
     ) -> Result<String, String>;
+
+    /// Executors with a bus can opt into manifests when a trace is attached.
+    /// Other executors keep their ordinary callback contract.
+    fn execute_with_events(
+        &self,
+        pkg: &AgentWorkPackage,
+        ctx: WorkToolCtx,
+        store: Arc<WorkStore>,
+        mut events: AttemptEvents<'_>,
+    ) -> Result<String, String> {
+        self.execute(pkg, ctx, store, &mut |ev| events.publish(ev))
+    }
 
     /// Darf die Laufzeit ein Prüfkommando ausführen, das das MODELL über
     /// `work_add_item` gesetzt hat? `Err(grund)` heißt: nicht ausführen. Der
@@ -376,6 +412,24 @@ impl AgentExecutor for CodingAgentExecutor {
         ctx: WorkToolCtx,
         store: Arc<WorkStore>,
         on_event: &mut dyn FnMut(&AgentEvent),
+    ) -> Result<String, String> {
+        self.execute_with_events(
+            pkg,
+            ctx,
+            store,
+            AttemptEvents {
+                progress: on_event,
+                trace: None,
+            },
+        )
+    }
+
+    fn execute_with_events(
+        &self,
+        pkg: &AgentWorkPackage,
+        ctx: WorkToolCtx,
+        store: Arc<WorkStore>,
+        mut events: AttemptEvents<'_>,
     ) -> Result<String, String> {
         // System-Prompt: Work-Tool-Hinweise, dann (falls bekannt) der
         // Rollen-Prompt aus `item.required_role`, dann der Zusatz des
@@ -478,7 +532,16 @@ impl AgentExecutor for CodingAgentExecutor {
             // `work run` lehnt sie ab; wer die Bibliothek direkt nutzt, bekommt
             // den Direktlauf statt eines Versuchs, der nie abgeschlossen wird.
             RunStrategy::Direct(_) | RunStrategy::Planning(_) => {
-                agent.run_with_trace_events(&task, Some(&cancel), |ev| on_event(&ev))
+                if let Some(trace) = events.trace {
+                    agent.run_with_trace_events(&task, Some(&cancel), |ev| {
+                        trace(&ev);
+                        if ev.source.is_empty() {
+                            (events.progress)(&ev);
+                        }
+                    })
+                } else {
+                    agent.run_cb(&task, Some(&cancel), |ev| (events.progress)(&ev))
+                }
             }
             RunStrategy::PlanExecute(_) => {
                 // Der Phasen-Treiber spricht einen `EventBus`, der Runner hört
@@ -503,7 +566,7 @@ impl AgentExecutor for CodingAgentExecutor {
                     }
                 }
                 let guard = ReleaseOnDrop(agent.run_handle());
-                let bus = EventBus::with_run_manifests();
+                let bus = events.bus();
                 let rx = bus.subscribe();
                 std::thread::scope(|s| {
                     let handle = s.spawn(move || {
@@ -511,7 +574,7 @@ impl AgentExecutor for CodingAgentExecutor {
                         run_with_strategy(&mut agent, &task, &bus, -1, Some(&cancel), &strategy)
                     });
                     for ev in rx {
-                        on_event(&ev);
+                        events.publish(&ev);
                     }
                     handle
                         .join()

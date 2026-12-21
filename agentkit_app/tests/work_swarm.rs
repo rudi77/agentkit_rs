@@ -1083,3 +1083,90 @@ fn sicht_der_mitglieder_mit_graph_gateway_enthaelt_work_claim() {
     }
     std::fs::remove_dir_all(&ws).ok();
 }
+
+#[test]
+fn dispatcher_only_requests_member_manifests_for_traced_attempts() {
+    use agentkit::{AgentEvent, EventData, RUN_MANIFEST, RUN_OUTCOME};
+    use agentkit_work::executor::AttemptEvents;
+
+    let ws = workspace("member_manifests");
+    for traced in [false, true] {
+        let llm = PerAgentLlm::new(vec![
+            (
+                "explorer-a",
+                vec![
+                    vec![Chunk::tool(
+                        0,
+                        "p",
+                        "swarm_propose",
+                        r#"{"proposal":"done"}"#,
+                    )],
+                    vec![Chunk::text("Proposed")],
+                ],
+            ),
+            (
+                "explorer-b",
+                vec![
+                    vec![Chunk::tool(
+                        0,
+                        "v",
+                        "swarm_vote",
+                        r#"{"proposal_id":"msg-2","approve":true}"#,
+                    )],
+                    vec![Chunk::text("Approved")],
+                ],
+            ),
+        ]);
+        let dispatcher = DispatchingExecutor {
+            single: single_agent_executor("unused"),
+            swarm: Some(SwarmWorkExecutor {
+                llm,
+                approve: allow_all(),
+                cancel: new_cancel(),
+                dry_run: false,
+                shell_timeout: 30,
+                project_instructions: false,
+            }),
+        };
+        let pkg = package(swarm_item("discovery"), &ws);
+        let store = Arc::new(WorkStore::in_memory());
+        let boundaries = std::cell::RefCell::new(Vec::new());
+        let observe = |ev: &AgentEvent| {
+            if let EventData::Structured { kind, .. } = &ev.data {
+                if matches!(kind.as_str(), RUN_MANIFEST | RUN_OUTCOME) {
+                    boundaries
+                        .borrow_mut()
+                        .push((ev.run_id.unwrap(), kind.clone()));
+                }
+            }
+        };
+        if traced {
+            dispatcher
+                .execute_with_events(
+                    &pkg,
+                    tool_ctx(&ws),
+                    store,
+                    AttemptEvents {
+                        progress: &mut |_| {},
+                        trace: Some(&observe),
+                    },
+                )
+                .unwrap();
+            let records = boundaries.into_inner();
+            assert!(records.len() >= 4);
+            for (id, kind) in &records {
+                if kind == RUN_MANIFEST {
+                    assert!(records
+                        .iter()
+                        .any(|(other, k)| other == id && k == RUN_OUTCOME));
+                }
+            }
+        } else {
+            dispatcher
+                .execute(&pkg, tool_ctx(&ws), store, &mut |ev| observe(ev))
+                .unwrap();
+            assert!(boundaries.into_inner().is_empty());
+        }
+    }
+    std::fs::remove_dir_all(&ws).unwrap();
+}

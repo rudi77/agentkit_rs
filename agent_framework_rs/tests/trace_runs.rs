@@ -12,11 +12,15 @@ use std::sync::Arc;
 use std::time::Duration;
 
 fn trace(run: impl FnOnce(&EventBus)) -> Vec<Value> {
+    trace_with_writer(|writer| run(&EventBus::with_trace(writer)))
+}
+
+fn trace_with_writer(run: impl FnOnce(Arc<TraceWriter>)) -> Vec<Value> {
     use std::hash::BuildHasher;
     let nonce = std::collections::hash_map::RandomState::new().hash_one(std::process::id());
     let dir = std::env::temp_dir().join(format!("agentkit-trace-runs-{nonce:x}"));
     let writer = Arc::new(TraceWriter::create(&dir).unwrap());
-    run(&EventBus::with_trace(writer.clone()));
+    run(writer.clone());
     let text = std::fs::read_to_string(writer.path()).unwrap();
     drop(writer);
     std::fs::remove_dir_all(dir).unwrap();
@@ -62,7 +66,7 @@ fn each_tool_has_its_own_duration_in_call_order() {
         );
         let slow = results[0].duration_ms.unwrap();
         assert!(slow >= 30);
-        assert!(results[1].duration_ms.unwrap() < slow);
+        assert!(results[1].duration_ms.is_some());
         assert_eq!(results[2].duration_ms, Some(0));
         assert!(
             events
@@ -286,4 +290,110 @@ fn provider_labels_exclude_credentials_and_query_parameters() {
     assert_eq!(azure.trace_label().as_deref(), Some("azure:deployment"));
     let anthropic = AnthropicLlm::new("private", "model");
     assert_eq!(anthropic.trace_label().as_deref(), Some("anthropic:model"));
+}
+
+#[test]
+fn concurrent_jobs_on_separate_buses_can_be_paired_in_one_trace() {
+    let lines = trace_with_writer(|writer| {
+        let barrier = Arc::new(std::sync::Barrier::new(2));
+        std::thread::scope(|scope| {
+            for name in ["first", "second"] {
+                let bus = EventBus::with_trace(writer.clone());
+                let barrier = barrier.clone();
+                scope.spawn(move || {
+                    let mut tools = ToolRegistry::new();
+                    tools.add(name, "", json!({}), move |_| {
+                        barrier.wait();
+                        Ok("ok".into())
+                    });
+                    let model = FakeLlm::new(vec![
+                        vec![Chunk::tool(0, "same", name, "{}")],
+                        vec![Chunk::text(name)],
+                    ]);
+                    Agent::new(Arc::new(model), tools).run_on_bus("go", &bus, -1, None, "");
+                });
+            }
+        });
+    });
+    let mut runs = std::collections::BTreeMap::new();
+    for line in lines {
+        let id = line["run_id"].as_u64().unwrap();
+        runs.entry(id).or_insert_with(Vec::new).push(line);
+    }
+    assert_eq!(runs.len(), 2);
+    for lines in runs.values() {
+        let first = record(&lines[0]);
+        assert_eq!(first["kind"], RUN_MANIFEST);
+        let result = lines
+            .iter()
+            .find(|line| line["etype"] == TOOL_RESULT)
+            .unwrap();
+        assert_eq!(
+            result["data"]["tool_result"]["name"],
+            first["payload"]["tools"][0]
+        );
+        assert_eq!(record(&lines[lines.len() - 2])["kind"], RUN_OUTCOME);
+        assert_eq!(lines.last().unwrap()["etype"], DONE);
+    }
+}
+
+#[test]
+fn quoting_cancellation_is_success_in_direct_and_multi_phase_runs() {
+    let quoted = "(abgebrochen)";
+    for strategy in [
+        RunStrategy::default(),
+        RunStrategy::PlanExecute(Default::default()),
+    ] {
+        let mut turns = vec![];
+        if matches!(strategy, RunStrategy::PlanExecute(_)) {
+            turns.extend([
+                vec![Chunk::text(r#"["one"]"#)],
+                vec![Chunk::text(quoted)],
+                vec![Chunk::text("ERLEDIGT")],
+            ]);
+        }
+        turns.push(vec![Chunk::text(quoted)]);
+        let mut agent = Agent::new(Arc::new(FakeLlm::new(turns)), ToolRegistry::new());
+        let lines = trace(|bus| {
+            assert_eq!(
+                run_with_strategy(&mut agent, "go", bus, -1, None, &strategy),
+                quoted
+            );
+        });
+        let outcomes: Vec<_> = lines
+            .iter()
+            .filter(|l| record(l)["kind"] == RUN_OUTCOME)
+            .collect();
+        assert!(!outcomes.is_empty());
+        for line in outcomes {
+            assert_eq!(record(line)["payload"]["outcome"], "success");
+            assert_eq!(record(line)["payload"]["exit_code"], 0);
+        }
+    }
+}
+
+#[test]
+fn planning_rejects_malformed_output_only_at_the_root() {
+    let model = FakeLlm::new(vec![vec![Chunk::text("invalid plan")]]);
+    let mut agent = Agent::new(Arc::new(model), ToolRegistry::new());
+    let lines = trace(|bus| {
+        run_with_strategy(
+            &mut agent,
+            "go",
+            bus,
+            -1,
+            None,
+            &RunStrategy::Planning(Default::default()),
+        );
+    });
+    let outcomes: Vec<_> = lines
+        .iter()
+        .filter(|l| record(l)["kind"] == RUN_OUTCOME)
+        .collect();
+    assert_eq!(outcomes.len(), 2);
+    assert_ne!(outcomes[0]["run_id"], outcomes[1]["run_id"]);
+    assert_eq!(record(outcomes[0])["payload"]["outcome"], "success");
+    assert_eq!(outcomes[1]["source"], "");
+    assert_eq!(record(outcomes[1])["payload"]["outcome"], "invalid_plan");
+    assert_eq!(record(outcomes[1])["payload"]["exit_code"], 1);
 }

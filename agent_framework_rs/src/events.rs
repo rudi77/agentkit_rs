@@ -194,6 +194,9 @@ pub struct AgentEvent {
     /// since run start (`final`, `done`). Zero includes sub-millisecond calls.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub duration_ms: Option<u64>,
+    /// Process-local identity shared by events of one traced agent invocation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<u64>,
 }
 
 impl AgentEvent {
@@ -209,6 +212,7 @@ impl AgentEvent {
             source,
             call_id: String::new(),
             duration_ms: None,
+            run_id: None,
         }
     }
 
@@ -265,6 +269,7 @@ pub struct EventBus {
     /// eigene Verdrahtung.
     trace: Option<Arc<crate::trace::TraceWriter>>,
     run_manifests: bool,
+    run_id: Option<u64>,
 }
 
 impl EventBus {
@@ -289,8 +294,21 @@ impl EventBus {
         }
     }
 
-    pub(crate) fn run_manifests(&self) -> bool {
-        self.run_manifests
+    /// Separate buses can write to one trace (parallel CLI jobs). A clone
+    /// keeps its own ID so helpers cannot overwrite their parent's identity.
+    pub(crate) fn for_run(&self) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            run_id: self
+                .run_manifests
+                .then(|| NEXT.fetch_add(1, Ordering::Relaxed)),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn run_id(&self) -> Option<u64> {
+        self.run_id
     }
 
     /// Keep the role before ':' for ACP and put the counter near the front
@@ -330,7 +348,8 @@ impl EventBus {
     }
 
     /// Event an alle aktuellen Subscriber verteilen (und mitschreiben).
-    pub fn publish(&self, event: AgentEvent) {
+    pub fn publish(&self, mut event: AgentEvent) {
+        event.run_id = event.run_id.or(self.run_id);
         if let Some(trace) = &self.trace {
             trace.write_event(&event);
         }

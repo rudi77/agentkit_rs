@@ -848,12 +848,16 @@ sonst:
   All three use a monotonic clock. The existing `data` payloads stay unchanged.
   The CLI consumes the root `done` event before it reaches stdout.
 - **Run manifests** (Rust only). `EventBus::with_trace` publishes two structured
-  records per run, including sub-agents and strategy phases. Match them by
-  `task_id`, `source` and sequence order. `run_manifest` records the starting
+  records per run, including sub-agents and strategy phases. Match records
+  within a trace by the top-level `run_id`. Each invocation gets its own ID,
+  even when parallel jobs share a `task_id` and `source`.
+  `run_manifest` records the starting
   model or deployment label (`null` for an unlabelled model), strategy, active
   `ctxman` and `dry_run` flags, sorted tool names and configured role and skill
   directories. `run_outcome` precedes `done` and records elapsed milliseconds,
-  the agent outcome and its numeric exit code. CLI output validation happens
+  the agent outcome and its numeric exit code. Quoting the cancellation
+  marker in an answer does not cancel a run. A planning-only run without
+  a valid plan reports `invalid_plan` (1). CLI output validation happens
   later. Forwarders such as the work runner can request these records with
   `EventBus::with_run_manifests` or `Agent::run_with_trace_events`. Plain buses
   and callbacks keep their existing event sequence.
@@ -1062,7 +1066,7 @@ Diese Optionen machen agentkit zu einem Baustein wie `grep`, `jq` oder `xargs`.
 | `--each` | Jede nicht leere stdin-Zeile ist ein eigener Auftrag. `{}` im Prompt wird durch die Zeile ersetzt, ohne `{}` hängt sie als Kontext an. Auf stdout steht JSONL in Eingabe-Reihenfolge, je Zeile `index`, `input`, `exit`, `result` und `usage`. Der Exit-Code ist `0`, wenn alle Zeilen gelangen, sonst der Code der ersten fehlgeschlagenen. |
 | `-j N` / `--jobs N` | Mit `--each` laufen N Aufträge gleichzeitig. `--token-limit` und `--timeout` gelten für den ganzen Lauf. |
 | `--patch` | Der Agent arbeitet auf einer Kopie des Workspaces. Auf stdout steht ein Unified Diff für `git apply`, die Antwort des Agenten geht auf stderr, das Original bleibt unberührt. Im Git-Repo wird kopiert, was Git kennt oder nicht ignoriert. `run_shell` läuft in der Kopie, ist aber keine Sandbox. |
-| `--format stream-json` | Print one unabridged JSON line per event, including `text_delta`. Each line uses the trace fields (`schema_version`, `seq`, `at_ms`, `task_id`, `source`, `etype`, `data` and, when available, `call_id` and `duration_ms`) plus `type`, equal to `etype`. The last line has type `result` with `exit`, `result` and `usage`. |
+| `--format stream-json` | Print one unabridged JSON line per event, including `text_delta`. Each line uses the trace fields (`schema_version`, `seq`, `at_ms`, `task_id`, `source`, `etype`, `data` and, when available, `run_id`, `call_id` and `duration_ms`) plus `type`, equal to `etype`. The last line has type `result` with `exit`, `result` and `usage`. |
 | `--cache DIR` | Reuse successful results for the same model, prompt, tools, strategy, format, schema and task. Jobs that use a fallback model skip the write. Best with `--tools none`, since the key excludes workspace state. |
 | `--timeout DAUER` | Obergrenze der Laufzeit (`90`, `30s`, `5m`, `1h`). Danach wird der Lauf abgebrochen und endet mit Exit `124` wie bei `timeout(1)`. Reagiert er nach zwei Sekunden nicht, endet der Prozess hart. |
 | `-f DATEI` | Datei mit Namen als Kontext (`--- Datei: NAME ---`), mehrfach möglich. |

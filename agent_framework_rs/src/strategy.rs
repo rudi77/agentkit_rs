@@ -217,11 +217,19 @@ fn run_planning(
             && saved_tools.effect(name) == Some(crate::tools::ToolEffect::ReadOnly)
     });
     let root = BusRun::start(agent, bus, task_id, "", RunStrategy::Planning(params));
+    let bus = root.bus();
     let answer = agent.run_on_bus(&prompt, bus, task_id, cancel, "planung");
     agent.tools = saved_tools;
     agent.max_steps = original_max_steps;
     if is_sentinel(&answer) {
-        root.finish(&answer);
+        // Preserve the driver's return value. Quoted cancellation text is
+        // unusable as a plan, but no stop was requested.
+        let failure = if answer == ABGEBROCHEN && !stopped(cancel) {
+            NO_PLAN
+        } else {
+            &answer
+        };
+        root.finish(Some(failure));
         return answer;
     }
     let result = extract_json(&answer)
@@ -240,7 +248,7 @@ fn run_planning(
         None => NO_PLAN.to_string(),
     };
     root.publish_final(&final_text);
-    root.finish(&final_text);
+    root.finish((final_text == NO_PLAN).then_some(NO_PLAN));
     final_text
 }
 
@@ -380,6 +388,7 @@ fn run_plan_execute(
     params: PlanExecuteParams,
 ) -> String {
     let root = BusRun::start(agent, bus, task_id, "", RunStrategy::PlanExecute(params));
+    let bus = root.bus();
     let original_max_steps = agent.max_steps;
 
     // ---- Plan-Phase -------------------------------------------------------
@@ -411,7 +420,7 @@ fn run_plan_execute(
     let failed = |s: &str| interrupted(s) || matches!(s, KEINE_ANTWORT | MAX_STEPS_ERREICHT);
     if interrupted(&plan_answer) {
         agent.max_steps = original_max_steps;
-        root.finish(&plan_answer);
+        root.finish(Some(&plan_answer));
         return plan_answer;
     }
 
@@ -613,9 +622,10 @@ fn run_plan_execute(
         }
     };
     agent.max_steps = original_max_steps;
-    if !failed(&final_text) {
+    let failure = failed(&final_text).then_some(final_text.as_str());
+    if failure.is_none() {
         root.publish_final(&final_text);
     }
-    root.finish(&final_text);
+    root.finish(failure);
     final_text
 }

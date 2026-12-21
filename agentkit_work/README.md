@@ -40,10 +40,16 @@ is configured, `work run` and `work resume` show each switch on stderr with
 the work item ID if you pass `--steps`. Traces record switches even when
 `--steps` is off.
 
-With `--trace DIR`, each agent run has a `run_manifest` and a `run_outcome`.
-The trace prefixes the source with the work item and attempt, for example
-`W-1#2` or `W-1#2/explorer-a`. The outcome describes the agent invocation.
-Verification and the work item decision follow separately.
+With `--trace DIR`, match each `run_manifest` to its `run_outcome` by the
+top-level `run_id`. This includes helpers started by `task` or `swarm` in
+direct attempts. Their tool timings appear in the trace and leave the
+parent's step and tool counts unchanged. The source includes the work item
+and attempt, for example `W-1#2` or `W-1#2/explorer-a`. Verification and
+the work item decision follow the agent outcome.
+
+Without a trace, progress callbacks receive no run manifests or outcomes.
+Library callers can provide a trace callback through `AttemptEvents` in
+`AgentExecutor::execute_with_events`.
 
 Ablage, komplett unter dem Workspace:
 
