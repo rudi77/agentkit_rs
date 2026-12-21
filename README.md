@@ -76,7 +76,8 @@ agentkit also runs as a step in a workflow, for example for PR reviews or issue 
 ```
 
 The shell is off by default (`allow-shell: "false"`) and the provider keys are kept from the
-commands the agent runs (`scrub-env: "true"`). A workflow that lets the agent run tests or builds
+commands the agent runs (`scrub-env: "true"`, effective with the first agentkit release after
+v0.33.0). A workflow that lets the agent run tests or builds
 sets `allow-shell: "true"`. Inputs, example workflows and security notes:
 [`agent_framework_rs/examples/github_action`](agent_framework_rs/examples/github_action/).
 
