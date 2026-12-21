@@ -40,7 +40,7 @@ fn is_pinned(session: &ContextSession, id: Ulid) -> bool {
 fn archived_session_rejects_every_mutation_and_stays_unchanged() {
     let mut session = new_session();
     let id = user(&mut session, "hello");
-    let frame = session.push_frame("sub");
+    let frame = session.push_frame("sub").unwrap();
     session.archive().unwrap();
     let version = session.session().context_version();
     let segments = session.segments().len();
@@ -181,4 +181,23 @@ fn snapshot_cannot_shadow_another_segment_with_the_same_id() {
 
     let result = ContextSession::from_snapshot(snapshot, CtxmanServices::default());
     assert!(matches!(result, Err(CtxmanError::Snapshot(_))));
+}
+
+#[test]
+fn push_frame_on_archived_session_returns_session_archived_and_changes_nothing() {
+    let mut session = new_session();
+    let open = session.push_frame("sub").unwrap();
+    session.archive().unwrap();
+    let frames: Vec<Ulid> = session.frames().iter().map(|f| f.id()).collect();
+    let version = session.session().context_version();
+    let events = session.events().len();
+
+    let result = session.push_frame("late");
+
+    assert!(matches!(result, Err(CtxmanError::SessionArchived)));
+    let after: Vec<Ulid> = session.frames().iter().map(|f| f.id()).collect();
+    assert_eq!(after, frames);
+    assert!(after.contains(&open));
+    assert_eq!(session.session().context_version(), version);
+    assert_eq!(session.events().len(), events);
 }

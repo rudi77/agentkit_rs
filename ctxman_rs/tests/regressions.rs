@@ -315,13 +315,13 @@ fn framed_session() -> ContextSession {
 #[test]
 fn major_gc_keeps_a_summary_in_its_source_frame_until_pop() {
     let mut session = framed_session();
-    let parent = session.push_frame("parent");
+    let parent = session.push_frame("parent").unwrap();
     for text in ["first", "second"] {
         session
             .append_segment(AppendRequest::inline("user_msg", Some(Role::User), text))
             .unwrap();
     }
-    let child = session.push_frame("child");
+    let child = session.push_frame("child").unwrap();
     let id = session.run_major_gc().unwrap().summary_segment_id.unwrap();
     let summary = session.segments().iter().find(|s| s.id() == id).unwrap();
     assert_eq!(summary.frame_id(), Some(parent));
@@ -345,7 +345,7 @@ fn major_gc_keeps_a_summary_in_its_source_frame_until_pop() {
 fn major_gc_preserves_root_scope_for_mixed_windows() {
     let mut session = framed_session();
     for label in ["parent", "child"] {
-        session.push_frame(label);
+        session.push_frame(label).unwrap();
         session
             .append_segment(AppendRequest::inline("user_msg", Some(Role::User), label))
             .unwrap();

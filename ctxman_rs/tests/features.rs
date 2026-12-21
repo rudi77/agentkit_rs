@@ -64,7 +64,7 @@ fn frame_scope_zeigt_dem_subagenten_nur_seinen_eigenen_kontext() {
     })
     .unwrap();
 
-    let frame = s.push_frame("subagent");
+    let frame = s.push_frame("subagent").unwrap();
     s.append_segment(AppendRequest::inline(
         "user_msg",
         Some(Role::User),
@@ -644,7 +644,7 @@ fn ein_snapshot_uebersteht_den_neustart_mit_frame_und_blob() {
                 ..Default::default()
             },
         );
-        let frame_id = s.push_frame("subagent");
+        let frame_id = s.push_frame("subagent").unwrap();
         let segment_id = s
             .append_segment(AppendRequest::inline(
                 "tool_result",

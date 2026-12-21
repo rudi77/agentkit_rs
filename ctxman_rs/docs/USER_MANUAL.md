@@ -317,7 +317,7 @@ bestmöglichen Restinformation (`summary`, `origin`).
 Subagent-Aufrufe werden als Stack-Frames abgebildet (Spec §2.5):
 
 ```rust
-let frame = session.push_frame("research_subtask");
+let frame = session.push_frame("research_subtask")?;
 // … Subagent arbeitet: alle Appends landen automatisch in diesem Frame …
 
 // Isolierte Subagent-Sicht: Static + gepinnte Root-Segmente + Segmente des Tip-Frames.
@@ -390,11 +390,10 @@ archiviert (retrybar, nichts wurde mutiert); ein zweiter Aufruf ist ein No-op.
 let outcome = session.archive()?;   // outcome.fact_promoted: hat die Senke etwas bekommen?
 ```
 
-An archived session is read-only: `append_segment(s)`, `pop_frame`, `bump_static_epoch`,
+An archived session is read-only: `append_segment(s)`, `push_frame`, `pop_frame`, `bump_static_epoch`,
 `run_minor_gc`, `run_major_gc`, `pin`/`unpin`, `expand_ref(_page)` and `render` return
 `CtxmanError::SessionArchived` and change nothing. Even with `turn_advance: false`, a
-render could evict segments. Read accessors keep working. The infallible `push_frame`
-remains unguarded and should only be called on active sessions.
+render could evict segments. Read accessors keep working.
 
 Der Snapshot enthält Session, Segmente, Frames und die Zähler — **nicht** die Blob-Inhalte:
 die liegen content-addressed (sha256) im `BlobStore`. Mit dem `FileSystemBlobStore`
