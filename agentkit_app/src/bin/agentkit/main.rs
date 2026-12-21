@@ -811,6 +811,24 @@ mod tests {
         }
     }
 
+    /// `--sandbox` (#255) and `checkpoints purge` (#256) are in the help and
+    /// in all four completion scripts, although `--sandbox` is not in OPTIONEN.
+    #[test]
+    fn help_and_completions_know_sandbox_and_checkpoints() {
+        for (name, text) in [
+            ("hilfe", cli_help_text().as_str()),
+            ("bash", COMPLETIONS_BASH),
+            ("zsh", COMPLETIONS_ZSH),
+            ("fish", COMPLETIONS_FISH),
+            ("powershell", COMPLETIONS_PWSH),
+        ] {
+            for word in ["sandbox", "checkpoints", "purge", "--all"] {
+                assert!(text.contains(word), "{name} lacks '{word}'");
+            }
+        }
+        assert!(cli_help_text().contains("\"persist_undo\": true"));
+    }
+
     /// Removed in #125/#126: neither help nor any completion script offers
     /// `--memory` or the strategy short forms (the parser rejects them, see
     /// `removed_options_are_unknown` in `args.rs`).
