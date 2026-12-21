@@ -252,11 +252,12 @@ agentkit run dokumente                 # start document mode (also available in 
 agentkit skills list                   # see also plugins list, remove NAME and disable NAME
 ```
 
-When you specify a name or `--all`, agentkit downloads the package and `SHA256SUMS`
-from its latest stable GitHub release over TLS. It checks the SHA-256 of the entire
-package before reading the JSON. If either transfer fails, the checksum file or
-entry is missing, the entry is malformed or the hash differs, nothing is installed
-or replaced. This also applies to older releases without `SHA256SUMS`.
+When you specify a name or `--all`, agentkit asks the GitHub API for the latest
+stable release tag once. It downloads the package and `SHA256SUMS` over TLS
+using that same tag, even if a new release appears between requests. It checks
+the SHA-256 of the entire package before reading the JSON. If the lookup or a
+download fails, the checksum entry is missing or malformed, or the hash differs,
+nothing is installed or replaced. Older releases without `SHA256SUMS` also fail.
 
 An existing local directory or package file takes precedence. For example,
 `agentkit skills install ./folder` works offline without a release checksum.

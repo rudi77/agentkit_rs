@@ -148,6 +148,19 @@ pub fn latest_api_url(repo: &str) -> String {
     format!("https://api.github.com/repos/{repo}/releases/latest")
 }
 
+/// Returns the API's raw tag. Validate it with [`normalisiere_tag`] or
+/// [`ziel_tag`] before using it in a download URL.
+pub(crate) fn latest_release_tag(net: &dyn Netz) -> Result<String, String> {
+    let url = latest_api_url(REPO);
+    if !url.starts_with("https://api.github.com/") {
+        return Err(format!(
+            "Internal error: {url} does not point to api.github.com."
+        ));
+    }
+    let body = net.text(&url)?;
+    tag_aus_release_json(&body).ok_or_else(|| "GitHub response lacks a valid `tag_name`.".into())
+}
+
 /// Der einzige I/O-Port des Moduls: HTTP-Text/-Bytes abrufen. Zwei reale
 /// Implementierungen — [`UreqNetz`] (Feature `upgrade`) und `FakeNetz` in den
 /// Tests dieses Moduls — rechtfertigen den Trait an dieser schmalen Stelle.
@@ -504,16 +517,16 @@ fn sha256_hex(_bytes: &[u8]) -> Result<String, String> {
     Err("This build has no SHA-256 support (feature `upgrade`).".to_string())
 }
 
-/// Both binary and package downloads require a matching entry in the
-/// release's `SHA256SUMS`. Callers supply the tagged or latest release URL.
+/// Check the bytes against `SHA256SUMS` from the same tag as the asset.
 pub(crate) fn verify_checksum(
     net: &dyn Netz,
-    sums_url: &str,
+    tag: &str,
     asset: &str,
     bytes: &[u8],
 ) -> Result<(), String> {
+    let sums_url = download_url(REPO, tag, CHECKSUM_FILE);
     let sums = net
-        .text(sums_url)
+        .text(&sums_url)
         .map_err(|e| format!("Could not fetch {CHECKSUM_FILE} from {sums_url}: {e}."))?;
     let expected = expected_checksum(&sums, asset)?;
     let actual = sha256_hex(bytes)?;
@@ -584,19 +597,7 @@ pub fn fuehre_upgrade_aus(
         Some(_) => None,
         None => {
             eprintln!("Suche neueste Version …");
-            let api_url = latest_api_url(REPO);
-            // Struktureller Selbstschutz gegen eine künftige Änderung an
-            // `latest_api_url`: ohne diese Domain würde `netz.text` nie aufgerufen.
-            if !api_url.starts_with("https://api.github.com/") {
-                return Err(format!(
-                    "Interner Fehler: URL {api_url} zeigt nicht auf api.github.com."
-                ));
-            }
-            let body = netz.text(&api_url)?;
-            Some(
-                tag_aus_release_json(&body)
-                    .ok_or_else(|| "Antwort von GitHub enthält kein `tag_name`.".to_string())?,
-            )
+            Some(latest_release_tag(netz)?)
         }
     };
 
@@ -631,8 +632,7 @@ pub fn fuehre_upgrade_aus(
     // Before anything touches the disk: an unverified download is never
     // written, run (`--version` below) or installed.
     eprintln!("Checking {asset} against {CHECKSUM_FILE} …");
-    let sums_url = download_url(REPO, &ziel_tag_str, CHECKSUM_FILE);
-    verify_checksum(netz, &sums_url, asset, &bytes)
+    verify_checksum(netz, &ziel_tag_str, asset, &bytes)
         .map_err(|e| format!("{e} Upgrade aborted. The running binary is unchanged."))?;
 
     let eltern = eigener_pfad
