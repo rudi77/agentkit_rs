@@ -267,22 +267,39 @@ pub(crate) fn completion_loop(rx: Receiver<SwarmMessage>, setup: CompletionSetup
                         .ok()
                         .and_then(|v| v["zustimmung"].as_bool())
                         .unwrap_or(false);
-                    if approve && !entry.1.contains(&msg.from) {
-                        entry.1.push(msg.from.clone());
-                        if let Some(p) = protokoll
-                            .lock()
-                            .unwrap()
+                    // A member's latest vote on a proposal counts: a rejection
+                    // after an approval withdraws it. Possible only until the
+                    // decision; after `SwarmCompleted` this loop is gone.
+                    let had_approved = entry.1.contains(&msg.from);
+                    if approve != had_approved {
+                        let mut protokoll = protokoll.lock().unwrap();
+                        let outcome = protokoll
                             .iter_mut()
-                            .find(|p| Some(&p.id) == msg.correlation_id.as_ref())
-                        {
-                            p.approvals.push(msg.from.clone());
+                            .find(|p| Some(&p.id) == msg.correlation_id.as_ref());
+                        if approve {
+                            entry.1.push(msg.from.clone());
+                            if let Some(p) = outcome {
+                                p.approvals.push(msg.from.clone());
+                            }
+                        } else {
+                            entry.1.retain(|a| a != &msg.from);
+                            if let Some(p) = outcome {
+                                p.approvals.retain(|a| a != &msg.from);
+                            }
                         }
                     }
                     waehler.insert(msg.from.clone());
                     // Quorum erreicht: NICHT sofort abschließen, sondern die
-                    // Abstimmungsfrist starten (siehe `vote_window`).
-                    if entry.1.len() >= required_approvals && frist.is_none() {
-                        frist = Some(Instant::now() + vote_window);
+                    // Abstimmungsfrist starten (siehe `vote_window`). A
+                    // withdrawal that leaves no proposal at quorum stops the
+                    // window; the next approval to reach quorum starts a new one.
+                    if proposals
+                        .values()
+                        .any(|(_, a)| a.len() >= required_approvals)
+                    {
+                        frist.get_or_insert_with(|| Instant::now() + vote_window);
+                    } else {
+                        frist = None;
                     }
                 }
                 // Andere Arten landen hier nicht (Tools senden nur Proposal/Vote
@@ -442,6 +459,131 @@ mod tests {
         budget.refund();
         assert!(!budget.exhausted(), "es ist wieder Budget frei");
         assert!(budget.try_consume());
+    }
+
+    fn vote(id: &str, from: &str, proposal: &str, approve: bool) -> SwarmMessage {
+        let mut msg = nachricht(id, from, MessageKind::Vote, Some(proposal));
+        msg.content = format!(r#"{{"zustimmung":{approve}}}"#);
+        msg
+    }
+
+    /// Runs the completion loop with quorum 1 and the given vote window.
+    /// Returns the completion reason (`None` if none within `wait`) and the
+    /// proposal record.
+    fn decide(
+        input: Vec<SwarmMessage>,
+        member_count: usize,
+        vote_window: Duration,
+        wait: Duration,
+    ) -> (Option<CompletionReason>, Vec<ProposalOutcome>) {
+        let (tx, rx) = sync_channel(16);
+        for msg in input {
+            tx.send(msg).unwrap();
+        }
+        let bus = SwarmEventBus::new();
+        let events = bus.subscribe();
+        let stop = Arc::new(AtomicBool::new(false));
+        let record = Arc::new(Mutex::new(Vec::new()));
+        let setup = CompletionSetup {
+            policy: CompletionPolicy::Consensus {
+                required_approvals: 1,
+            },
+            stop: stop.clone(),
+            swarm_bus: bus,
+            dead_letters: Arc::new(Mutex::new(Vec::new())),
+            protokoll: record.clone(),
+            vote_window,
+            member_count,
+        };
+        let thread = std::thread::spawn(move || completion_loop(rx, setup));
+        let reason = match events.recv_timeout(wait) {
+            Ok(SwarmEvent::SwarmCompleted { reason }) => Some(reason),
+            _ => None,
+        };
+        stop.store(true, Ordering::SeqCst);
+        thread.join().unwrap();
+        let record = record.lock().unwrap().clone();
+        (reason, record)
+    }
+
+    /// A rejection after an approval withdraws it: the proposal falls below
+    /// quorum and the vote window must not decide for it.
+    #[test]
+    fn withdrawn_approval_does_not_complete_the_swarm() {
+        let (reason, record) = decide(
+            vec![
+                nachricht("msg-2", "a", MessageKind::Proposal, None),
+                vote("msg-3", "b", "msg-2", true),
+                vote("msg-4", "b", "msg-2", false),
+            ],
+            3,
+            Duration::from_millis(100),
+            Duration::from_millis(600),
+        );
+        assert_eq!(reason, None);
+        assert!(record[0].approvals.is_empty(), "{record:?}");
+    }
+
+    /// Approving again after a withdrawal restores the approval.
+    #[test]
+    fn approval_after_withdrawal_counts_again() {
+        let (reason, record) = decide(
+            vec![
+                nachricht("msg-2", "a", MessageKind::Proposal, None),
+                vote("msg-3", "b", "msg-2", true),
+                vote("msg-4", "b", "msg-2", false),
+                vote("msg-5", "b", "msg-2", true),
+            ],
+            3,
+            Duration::from_millis(100),
+            Duration::from_secs(5),
+        );
+        match reason {
+            Some(CompletionReason::Consensus {
+                proposal,
+                approvals,
+            }) => {
+                assert_eq!(proposal.id, "msg-2");
+                assert_eq!(approvals, 1);
+            }
+            other => panic!("expected consensus, got {other:?}"),
+        }
+        assert_eq!(record[0].approvals, vec!["b".to_string()]);
+        assert!(record[0].accepted);
+    }
+
+    /// A member moves its approval to a rival proposal: the withdrawn
+    /// approval no longer counts towards the winner.
+    #[test]
+    fn moved_approval_changes_the_winner() {
+        let (reason, record) = decide(
+            vec![
+                nachricht("msg-2", "a", MessageKind::Proposal, None),
+                nachricht("msg-3", "b", MessageKind::Proposal, None),
+                vote("msg-4", "c", "msg-2", true),
+                vote("msg-5", "d", "msg-2", true),
+                vote("msg-6", "c", "msg-2", false),
+                vote("msg-7", "c", "msg-3", true),
+                vote("msg-8", "e", "msg-3", true),
+            ],
+            // Six members: not everyone answers, the window decides.
+            6,
+            Duration::from_millis(200),
+            Duration::from_secs(5),
+        );
+        match reason {
+            Some(CompletionReason::Consensus {
+                proposal,
+                approvals,
+            }) => {
+                assert_eq!(proposal.id, "msg-3");
+                assert_eq!(approvals, 2);
+            }
+            other => panic!("expected consensus, got {other:?}"),
+        }
+        let first = record.iter().find(|p| p.id == "msg-2").unwrap();
+        assert_eq!(first.approvals, vec!["d".to_string()]);
+        assert!(!first.accepted);
     }
 
     #[test]
