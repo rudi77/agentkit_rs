@@ -82,21 +82,35 @@ fn only_one_build_job_uploads_the_packages() {
 }
 
 #[test]
-fn action_downloads_a_cli_asset_the_release_builds() {
+fn action_downloads_the_cli_asset_of_its_runner_platform() {
+    // Each `case` branch maps a `$RUNNER_OS/$RUNNER_ARCH` pattern to an asset;
+    // the asset must be the one `agentkit --upgrade` picks for that platform
+    // (cli variant), so a swapped or wrong mapping fails here.
     let yml = repo_file("action.yml");
     let matrix = matrix_assets();
-    let mut found = 0;
+    let mut seen = BTreeSet::new();
     for line in yml.lines() {
-        let Some((_, rest)) = line.split_once("asset=") else {
+        let Some((pattern, rest)) = line.trim().split_once(") ") else {
+            continue;
+        };
+        let Some(rest) = rest.trim().strip_prefix("asset=") else {
             continue;
         };
         let asset = rest.split(';').next().unwrap().trim();
-        assert!(asset.starts_with("agentkit-cli-"), "{asset}");
+        let (os, arch) = match pattern {
+            "Linux/X64" => ("linux", "x86_64"),
+            "Linux/ARM64" => ("linux", "aarch64"),
+            // Windows has only an x86_64 asset; Windows on Arm runs it emulated.
+            "Windows/*" => ("windows", "x86_64"),
+            "macOS/X64" => ("macos", "x86_64"),
+            "macOS/ARM64" => ("macos", "aarch64"),
+            other => panic!("unexpected runner pattern `{other}` in action.yml"),
+        };
+        assert_eq!(Ok(asset), asset_name(os, arch, false), "{pattern}");
         assert!(matrix.iter().any(|a| a == asset), "{asset} not built");
-        found += 1;
+        assert!(seen.insert(pattern), "duplicate pattern {pattern}");
     }
-    assert_eq!(found, 5, "Linux x64/ARM64, Windows, macOS x64/ARM64");
-    assert!(yml.contains("macOS/ARM64") && yml.contains("Linux/ARM64"));
+    assert_eq!(seen.len(), 5, "Linux x64/ARM64, Windows, macOS x64/ARM64");
 }
 
 #[test]

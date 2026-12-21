@@ -27,8 +27,7 @@ const QUELLCODE_HINWEIS: &str = "Install from source instead: `cargo install \
      --path agentkit_app --bin agentkit --features \"tui pdf ctxman tiktoken graph work viz sandbox\"`.";
 
 /// The platforms with release assets, for the error message of [`asset_name`].
-const PLATTFORMEN: &str =
-    "linux/x86_64, linux/aarch64, windows/x86_64, macos/x86_64, macos/aarch64";
+const PLATFORMS: &str = "linux/x86_64, linux/aarch64, windows/x86_64, macos/x86_64, macos/aarch64";
 
 /// Picks the unversioned release asset name for platform and variant.
 ///
@@ -52,7 +51,7 @@ pub fn asset_name(os: &str, arch: &str, mit_tui: bool) -> Result<&'static str, S
         ("macos", "aarch64", true) => Ok("agentkit-macos-aarch64"),
         ("macos", "aarch64", false) => Ok("agentkit-cli-macos-aarch64"),
         _ => Err(format!(
-            "No release asset for platform \"{os}/{arch}\" (assets exist for {PLATTFORMEN}). \
+            "No release asset for platform \"{os}/{arch}\" (assets exist for {PLATFORMS}). \
              {QUELLCODE_HINWEIS}"
         )),
     }

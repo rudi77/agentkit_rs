@@ -2,10 +2,10 @@ name: release
 
 # Builds standalone agentkit executables for Linux (x86_64, aarch64), Windows
 # (x86_64) and macOS (x86_64, aarch64) on every version tag (e.g. v0.11.0) and
-# attaches them to the GitHub release. Manuell auslösbar via
-# "Run workflow": ohne `tag`-Input nur Artefakte; mit `tag`-Input (z. B. v0.12.0)
-# legt die Release-Action Tag + Release auf dem gewählten Ref selbst an — für
-# Umgebungen, aus denen kein Tag gepusht werden kann.
+# attaches them to the GitHub release. Can be started by hand via "Run workflow":
+# without the `tag` input it only builds artifacts; with `tag` (e.g. v0.12.0) the
+# release action creates tag and release on the chosen ref itself, for
+# environments that cannot push a tag.
 #
 # Two variants per platform — the same agent core, only a different feature set:
 #
