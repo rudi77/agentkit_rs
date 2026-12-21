@@ -9,10 +9,13 @@
 //! Kanal zurück. Mit einem Worker ist der Ablauf derselbe wie vor der
 //! Parallelität, nur dass der Versuch in einem eigenen Thread läuft.
 //!
-//! Kein Daemon, kein eigener Thread für den Heartbeat — der läuft im
-//! Event-Callback des laufenden Agenten (bewusste Plan-Entscheidung: ein
-//! Agent, der keine Events mehr produziert, ist genau der Fall, den das Lease
-//! abdecken soll).
+//! No daemon and no built-in scheduler: a run ends when it is done, blocked,
+//! out of budget or waiting for approval, and an external scheduler (cron, a
+//! systemd timer, the Windows Task Scheduler) starts `agentkit work run` again
+//! on its next tick; recipes are in the README section "Running on a
+//! schedule". No thread of its own for the heartbeat either; it runs in the
+//! event callback of the running agent (deliberate plan decision: an agent
+//! that stops producing events is exactly the case the lease has to cover).
 
 use std::fmt::Write as _;
 use std::sync::atomic::Ordering;

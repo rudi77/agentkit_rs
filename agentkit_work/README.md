@@ -1012,6 +1012,174 @@ Datei), verhält sich `watch` ebenfalls wie ein einmaliges `status`: ein Prozess
 umgeleitet ist, soll nicht endlos ANSI-Escape-Sequenzen in diese Senke schreiben — das wäre reiner
 Müll für jeden nachgeschalteten Konsumenten.
 
+## Running on a schedule
+
+agentkit-work has **no daemon and no built-in scheduler**, on purpose. `agentkit work run` already
+ends by itself when the run is done, blocked, out of budget or waiting for `work approve`;
+the state lives in the journal, not in the process. So a recurring job needs only an external
+scheduler that starts `agentkit work run` on each tick: cron, a systemd timer or the Windows Task
+Scheduler. Each of them already has what a resident process would have to build again (start at
+boot, catch up a missed tick, logging, stop, one instance at a time). A built-in cron parser would
+also add a dependency (a cron crate brings nine new packages into this crate's lock file) for
+behaviour the decision on #93 did not enable.
+
+### Two patterns
+
+**Resume one project.** Create the project once by hand; every tick continues it:
+
+```bash
+agentkit work create --title "Nightly audit" --objective "…"   # once; prints the id, e.g. nightly-audit
+agentkit work run nightly-audit -y                             # on every tick
+```
+
+Each start first recovers what a crashed or killed process left behind (expired leases, pending
+promotions, a stranded item branch), then works on. A run that is already finished or blocked ends
+again at once with the same result. The `--max-wall-time` budget counts from the run's first
+start, not from the tick; once it is used up, every tick ends with `budget` until you raise it with
+`agentkit work budget <id> --max-wall-time …`.
+
+**New project per tick.** `work create` prints only the project id on stdout (with
+`--format json`: `{"project_id":…,"run_id":"R-1","dir":…}`). An id already taken gets a suffix
+(`nightly-audit-2`, …), so every tick works in its own directory under `.agentkit/work/`; old ones
+stay until you delete them.
+
+```sh
+#!/bin/sh
+# nightly-audit.sh: one new project per tick
+set -eu
+cd /path/to/repo
+id=$(agentkit work create --title "Nightly audit" --objective "…" --max-wall-time 3600)
+exec agentkit work run "$id" -y </dev/null
+```
+
+### Rules for unattended runs
+
+- **`-y` is required.** Nobody is there to answer an approval prompt. `-y` approves every shell
+  command of the item agents, so run the job in a checkout that exists for it, and bound it with a
+  budget (`--max-wall-time`, `--max-attempts`, `--max-items` on `create`, or `work budget` later).
+- **Working directory = the workspace.** The project lives under `<workspace>/.agentkit/work/<id>/`
+  and `work run` looks for it relative to the working directory (or `-w <workspace>`). A `.env` is
+  read from the working directory too.
+- **Keys come from the configuration, never from the schedule.** Put them into
+  `~/.agentkit/config.json` of the account the job runs as (Windows:
+  `%USERPROFILE%\.agentkit\config.json`; `agentkit config show` checks it), or into a `.env` in the
+  workspace. Do not write keys into a crontab, a unit file (`Environment=`) or a task definition:
+  those are readable by more people and tools (`systemctl show`, `schtasks /Query /V`) than the
+  config file. `AGENTKIT_HOME` and `--provider` are not secrets and may stay there.
+- **Never `--force` from a timer.** `--force` removes `work.lock` without checking that its owner
+  is dead; that stays a decision for a person.
+- **Stop with SIGINT, not SIGTERM.** agentkit treats SIGINT (Ctrl-C) as a clean stop: running
+  attempts are journaled as interrupted and `work.lock` is released. SIGTERM, SIGKILL and
+  "end task" stop the process without cleanup and leave `work.lock` behind, so the next tick fails
+  until someone removes it.
+
+### Overlap and exit codes
+
+`work.lock` refuses a second writer on the same project: the second `work run` exits with `1` and
+`[FEHLER] gesperrt: Sperrdatei '…' existiert bereits (angelegt von PID …)` on stderr. It does not
+protect anything across projects: with one project per tick, two overlapping ticks would work on
+the same workspace at the same time. So keep overlap out at the scheduler (each recipe below does);
+then a lock error only appears when something is really wrong (a crashed process left the lock
+behind, or someone runs the project by hand at the same time) and an alert is what you want. Look
+with `agentkit work status <id>` first; use `--force` by hand only when no `agentkit work` process
+runs on the project any more.
+
+For the same reason there is no separate exit code for "locked". Exit codes of `work run`:
+
+| Code | Meaning |
+|---|---|
+| `0` | every item is done |
+| `1` | anything else: blocked, budget used up, waiting for `work approve`, stopped with SIGINT, project locked, other errors |
+| `3` | the model provider is not set up (before the project is touched) |
+
+A scheduler that alerts on a non-zero exit therefore also alerts when a run waits for a person,
+which is intended.
+
+### cron
+
+```cron
+# m h dom mon dow  command
+0 2 * * *  cd /path/to/repo && flock -n -E 0 /tmp/agentkit-nightly-audit.lock /usr/local/bin/agentkit work run nightly-audit -y </dev/null >>/path/to/logs/nightly-audit.log 2>&1
+```
+
+cron starts the next tick even if the previous one still runs; `flock -n` skips it instead, and
+`-E 0` makes that skip exit with `0`, so it does not look like a failure. cron has a short `PATH`,
+hence the full path of the binary. A tick missed while the machine was off is not caught up (use
+`anacron` or a systemd timer for that).
+
+### systemd service and timer
+
+User units (`~/.config/systemd/user/`); `%h` is the home directory, so `~/.agentkit/config.json`
+is found.
+
+`agentkit-nightly-audit.service`:
+
+```ini
+[Unit]
+Description=agentkit work run nightly-audit
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/path/to/repo
+ExecStart=%h/.local/bin/agentkit work run nightly-audit -y
+# Clean stop, see "Stop with SIGINT" above.
+KillSignal=SIGINT
+TimeoutStopSec=10min
+```
+
+`agentkit-nightly-audit.timer`:
+
+```ini
+[Unit]
+Description=Nightly agentkit work run
+
+[Timer]
+OnCalendar=*-*-* 02:00
+# Catch up a tick missed while the machine was off, once, at the next boot.
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now agentkit-nightly-audit.timer
+systemctl --user list-timers                          # next and last tick
+journalctl --user -u agentkit-nightly-audit.service   # output of the runs
+loginctl enable-linger "$USER"                        # run even when the user is not logged in
+```
+
+The timer does not start the service again while it is still active, so ticks never overlap. Use
+`TimeoutStopSec` to give running attempts time to end; after it, systemd sends SIGKILL and
+`work.lock` stays behind. Limit the run time with the work budget rather than `RuntimeMaxSec=`.
+
+### Windows Task Scheduler
+
+PowerShell:
+
+```powershell
+$action   = New-ScheduledTaskAction -Execute "C:\path\to\agentkit.exe" `
+              -Argument "work run nightly-audit -y" -WorkingDirectory "C:\path\to\repo"
+$trigger  = New-ScheduledTaskTrigger -Daily -At 2am
+$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew `
+              -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
+Register-ScheduledTask -TaskName "agentkit nightly-audit" -Action $action -Trigger $trigger -Settings $settings
+```
+
+Or as one `schtasks` line (no catch-up of a missed tick; the default 72-hour limit applies):
+
+```bat
+schtasks /Create /TN "agentkit nightly-audit" /SC DAILY /ST 02:00 /TR "cmd /c cd /d C:\path\to\repo && C:\path\to\agentkit.exe work run nightly-audit -y >> C:\path\to\logs\nightly-audit.log 2>&1"
+```
+
+`-MultipleInstances IgnoreNew` (also the `schtasks` default) skips a tick while the last one still
+runs; `-StartWhenAvailable` catches up a missed one. `-ExecutionTimeLimit` of zero turns off the
+time limit, because the scheduler ends an overrunning task without cleanup; bound the run with the
+work budget instead. Registered like this, the task runs only while the user is logged on; to run
+it without a logon, register it with the account's credentials (`-User`/`-Password`) and start it
+once by hand (`Start-ScheduledTask`) to check that it finds the config.
+
 ## Grenzen des heutigen Stands
 
 - **`--dry-run` gilt auch für Work-Läufe.** `agentkit work run <projekt-id> --dry-run` reicht das
