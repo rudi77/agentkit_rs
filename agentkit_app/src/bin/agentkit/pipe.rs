@@ -789,27 +789,45 @@ pub(super) fn run_patch(
             return ExitCode::GeneralError;
         }
     };
-    let unvollstaendig = !hinweise.is_empty();
-    for h in hinweise {
-        eprintln!("[WARN] {h}");
+    finish_patch(&patch, &hinweise, pal, print_result_stdout)
+}
+
+/// Final `--patch` step: warn about omitted changes, write the patch via
+/// `write`, and pick the exit code. Issue #86: an omitted binary or non-UTF-8
+/// change makes the patch incomplete, so the run fails with exit 1. A failed
+/// write keeps its own code.
+fn finish_patch(
+    patch: &str,
+    omitted: &[String],
+    pal: Pal,
+    write: impl FnOnce(&str) -> ExitCode,
+) -> ExitCode {
+    for note in omitted {
+        eprintln!("[WARN] {note}");
     }
-    let code = if patch.is_empty() {
+    let code = if !patch.is_empty() {
+        write(patch)
+    } else if omitted.is_empty() {
         eprintln!("{}» keine Änderungen{}", pal.gray, pal.reset);
         ExitCode::Success
     } else {
-        print_result_stdout(&patch)
+        eprintln!(
+            "{}» patch is empty: all changes were binary or non-UTF-8 files and were omitted{}",
+            pal.gray, pal.reset
+        );
+        ExitCode::Success
     };
-    let final_code = patch_exit_code(code, unvollstaendig);
+    let final_code = patch_exit_code(code, !omitted.is_empty());
     if final_code != code {
         eprintln!(
-            "[ERROR] --patch: patch is incomplete (binary file changes omitted); exit code 1"
+            "[ERROR] --patch: patch is incomplete (binary or non-UTF-8 file changes omitted)"
         );
     }
     final_code
 }
 
-/// Issue #86: ein ausgelassener Binärdatei-Change macht den Patch unvollständig →
-/// Exit 1. Ein schon gescheiterter Lauf behält seinen Code (2/3 nicht maskieren).
+/// Issue #86: an omitted binary change makes the patch incomplete -> exit 1.
+/// A run that already failed keeps its code (do not mask other errors).
 fn patch_exit_code(code: ExitCode, binary_omitted: bool) -> ExitCode {
     if binary_omitted && code == ExitCode::Success {
         ExitCode::GeneralError
@@ -871,7 +889,7 @@ mod tests {
     use crate::tests::v;
 
     #[test]
-    fn patch_exit_code_ohne_hinweise_unveraendert() {
+    fn patch_exit_code_without_omissions_is_unchanged() {
         assert_eq!(patch_exit_code(ExitCode::Success, false), ExitCode::Success);
         assert_eq!(
             patch_exit_code(ExitCode::ApiError, false),
@@ -880,7 +898,7 @@ mod tests {
     }
 
     #[test]
-    fn patch_exit_code_binaer_ausgelassen_ergibt_1() {
+    fn patch_exit_code_with_binary_omitted_is_1() {
         assert_eq!(
             patch_exit_code(ExitCode::Success, true),
             ExitCode::GeneralError
@@ -888,7 +906,7 @@ mod tests {
     }
 
     #[test]
-    fn patch_exit_code_maskiert_fehlercodes_nicht() {
+    fn patch_exit_code_does_not_mask_error_codes() {
         assert_eq!(
             patch_exit_code(ExitCode::ApiError, true),
             ExitCode::ApiError
@@ -896,6 +914,50 @@ mod tests {
         assert_eq!(
             patch_exit_code(ExitCode::ContextError, true),
             ExitCode::ContextError
+        );
+    }
+
+    #[test]
+    fn finish_patch_writes_patch_and_maps_exit_code() {
+        let omitted = vec!["image.bin: changed binary file omitted from patch".to_string()];
+        let mut written = Vec::new();
+
+        // Clean patch: written, exit 0.
+        let code = finish_patch("+a\n", &[], Pal::plain(), |p| {
+            written.push(p.to_string());
+            ExitCode::Success
+        });
+        assert_eq!(code, ExitCode::Success);
+        // Partial patch: still written, but exit 1.
+        let code = finish_patch("+b\n", &omitted, Pal::plain(), |p| {
+            written.push(p.to_string());
+            ExitCode::Success
+        });
+        assert_eq!(code, ExitCode::GeneralError);
+        assert_eq!(written, ["+a\n", "+b\n"]);
+    }
+
+    #[test]
+    fn finish_patch_empty_patch_exit_code_depends_on_omissions() {
+        let omitted = vec!["image.bin: changed binary file omitted from patch".to_string()];
+        let no_write = |_: &str| -> ExitCode { panic!("empty patch must not be written") };
+        assert_eq!(
+            finish_patch("", &[], Pal::plain(), no_write),
+            ExitCode::Success
+        );
+        // Binary-only edit: nothing to write, but the patch is incomplete.
+        assert_eq!(
+            finish_patch("", &omitted, Pal::plain(), no_write),
+            ExitCode::GeneralError
+        );
+    }
+
+    #[test]
+    fn finish_patch_keeps_write_error() {
+        let omitted = vec!["x.bin: changed binary file omitted from patch".to_string()];
+        assert_eq!(
+            finish_patch("+a\n", &omitted, Pal::plain(), |_| ExitCode::ApiError),
+            ExitCode::ApiError
         );
     }
 

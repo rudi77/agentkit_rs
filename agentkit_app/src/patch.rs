@@ -721,24 +721,22 @@ mod tests {
     }
 
     #[test]
-    fn binaere_aenderung_ergibt_hinweis() {
-        let ws = std::env::temp_dir().join(format!("agentkit_patch_bin_{}", std::process::id()));
-        std::fs::remove_dir_all(&ws).ok();
-        std::fs::create_dir_all(&ws).unwrap();
-        std::fs::write(ws.join("bild.bin"), [0u8, 159, 146, 150]).unwrap();
-        std::fs::write(ws.join("a.txt"), "eins\n").unwrap();
+    fn binary_change_yields_omission_warning() {
+        let ws = reserve_root(&std::env::temp_dir(), u64::from(std::process::id())).unwrap();
+        std::fs::write(ws.join("image.bin"), [0u8, 159, 146, 150]).unwrap();
+        std::fs::write(ws.join("a.txt"), "one\n").unwrap();
 
         let wt = Worktree::create(&ws).unwrap();
-        std::fs::write(wt.path().join("bild.bin"), [0u8, 255, 1, 2]).unwrap();
-        std::fs::write(wt.path().join("a.txt"), "zwei\n").unwrap();
+        std::fs::write(wt.path().join("image.bin"), [0u8, 255, 1, 2]).unwrap();
+        std::fs::write(wt.path().join("a.txt"), "two\n").unwrap();
 
-        let (patch, hinweise) = wt.diff().unwrap();
-        assert_eq!(hinweise.len(), 1, "{hinweise:?}");
-        assert!(hinweise[0].contains("bild.bin"), "{hinweise:?}");
-        assert!(hinweise[0].contains("omitted from patch"), "{hinweise:?}");
-        assert!(!patch.contains("bild.bin"), "{patch}");
-        assert!(patch.contains("+zwei"), "{patch}");
+        let (patch, warnings) = wt.diff().unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("image.bin"), "{warnings:?}");
+        assert!(warnings[0].contains("omitted from patch"), "{warnings:?}");
+        assert!(!patch.contains("image.bin"), "{patch}");
+        assert!(patch.contains("+two"), "{patch}");
         drop(wt);
-        std::fs::remove_dir_all(&ws).ok();
+        std::fs::remove_dir_all(ws).unwrap();
     }
 }
