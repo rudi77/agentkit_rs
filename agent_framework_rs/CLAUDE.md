@@ -26,6 +26,7 @@ See the root `CLAUDE.md`, "Language convention": new and touched text is English
 ```bash
 cargo test --no-default-features         # tests — no HTTP/TLS deps needed, always run this
 cargo test --no-default-features --features ctxman  # includes the ctxman integration tests
+cargo test --no-default-features --features web     # web_fetch: resolver, HTML-to-text, blocked local server
 cargo test --no-default-features skills  # single test / filter by substring
 cargo build                              # default features = `openai` (pulls ureq + rustls)
 cargo clippy --all-targets
@@ -50,9 +51,10 @@ Tests live in one file, `tests/integration.rs`, and use `FakeLlm` from `src/test
 | `pdf` | no | `read_pdf` tool + `agentkit read-pdf` subcommand via `pdf-extract`. |
 | `ctxman` | no | full context management via the sibling crate `../ctxman_rs` (path dependency): `src/context.rs` (`ManagedContext`), the `expand_context_ref` tool, snapshot resume, `--ctx DIR`/`--no-ctx`/`--ctx-budget N`/`--ctx-policy FILE`/`--ctx-compaction-model NAME` (CLI and TUI; wired via `attach_managed_context` / `attach_ephemeral_context` in `src/app.rs`). The executable turns it on by default; this library never does on its own. |
 | `tiktoken` | no | provider-accurate token counting for ctxman (`tokenizer: "o200k"` becomes the policy default and actually selects the counter). Implies `ctxman`. |
+| `web` | no | built-in `web_fetch` tool (`src/coding/web.rs`) over the same optional `ureq`. Building it in does not switch it on: `CodingTools::with_web_fetch`, set by `build_coding_agent` from `AGENTKIT_WEB_FETCH=1` (`"web_fetch": true` in config.json maps onto it; a project `.env` cannot set it). SSRF guard = a ureq `Resolver` that drops non-public addresses on every connect, redirect hops and literal IPs included; no env proxy, no cookies. agentkit_app turns the feature on by default. |
 | `sandbox` | no | opt-in write sandbox for `run_shell` and background shells (`--sandbox` / `AGENTKIT_SANDBOX=1`) via `landlock`, a `cfg(target_os = "linux")` dependency: other targets pull nothing, and a requested sandbox fails at start. See `src/sandbox.rs`. |
 
-Release binaries and `cargo install` use `--features "tui pdf ctxman tiktoken sandbox"`.
+Release binaries and `cargo install` use `--features "tui pdf ctxman tiktoken sandbox"`, plus `web` through agentkit_app's default features.
 
 ## Architecture
 

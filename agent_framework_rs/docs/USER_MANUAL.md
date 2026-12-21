@@ -262,6 +262,7 @@ Optionen. Die eingebauten Werkzeuge:
 | `write_file` | Datei schreiben/überschreiben | ja* |
 | `edit_file` | replace a unique text section (`replace_all`: every occurrence) | ja* |
 | `run_shell` | Shell-Befehl ausführen (PowerShell auf Windows — `pwsh`, falls installiert —, sonst bash) | **ja** |
+| `web_fetch` | fetch one public `http(s)://` URL with GET and return its text (HTML as plain text). Opt-in: only with `AGENTKIT_WEB_FETCH=1` or `"web_fetch": true` in `config.json`; see [Sicherheit](#13-sicherheit) | **yes** |
 | `git_status` / `git_diff` / `git_log` / `git_show` | git read-only: Status, Diffs, Historie, Commits des Workspace (z. B. für PR-Reviews — siehe `examples/pr_review`) | nein |
 | `update_plan` | einen Arbeitsplan mit Schritten führen/aktualisieren | nein |
 | `list_skills` / `read_skill` | verfügbare Skills auflisten / laden (nur mit `--skills`) | nein |
@@ -927,6 +928,18 @@ bindet.
 - **Hooks:** eigene Shell-Kommandos vor und nach jedem Datei-/Shell-/Git-Werkzeug — für
   Formatter und Linter nach jeder Änderung oder eine Policy vor jedem Befehl. Details im
   Abschnitt [Hooks](#hooks) unten.
+- **Web access (`web_fetch`, opt-in):** off by default. With `AGENTKIT_WEB_FETCH=1` or
+  `"web_fetch": true` in `config.json` the agent gets the `web_fetch` tool: one GET of a
+  public `http://` or `https://` URL. Each fetch asks for approval like a shell command (shown
+  as `web_fetch <url>`; `-y` or `allow: ["web_fetch"]` skip the question), and `--dry-run`
+  blocks it. Addresses in local or private networks (loopback, `10.x`, `192.168.x`,
+  `169.254.x` with cloud metadata services, IPv6 local ranges and IPv4 addresses hidden in
+  IPv6 forms) are refused, also when a public server redirects there or a host name resolves
+  there; no proxy from the environment, no cookies, no credentials. At most 2 MB are read and
+  100000 characters returned; only text, HTML, JSON and XML are shown. The result is marked as
+  untrusted external content: a web page can contain instructions aimed at the agent, so
+  combine web access with `-y` only in a run whose other tools you would also give to a
+  stranger's text.
 - **Write sandbox for shell commands (`--sandbox`, Linux):** `run_shell` and the background
   shells can otherwise write anywhere your user may write. With `--sandbox` (or
   `AGENTKIT_SANDBOX=1`) the kernel (Landlock) lets these commands, and everything they start,
@@ -1791,6 +1804,7 @@ Standard-Dateikodierung UTF-8, und `-Form` (Multipart-Upload) ist verfügbar.
 | `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT`, `AZURE_OPENAI_API_VERSION` | Azure-Zugang |
 | `NO_COLOR` | Farbausgabe global abschalten |
 | `AGENTKIT_ACP_TOKEN` | Token für `agentkit acp --listen` / `--connect` (sonst `~/.agentkit/acp-token`) |
+| `AGENTKIT_WEB_FETCH` | `1` switches on the `web_fetch` tool for this run (`"web_fetch": true` in `config.json` for every run); a project `.env` cannot set it |
 
 ### Unterbefehle
 

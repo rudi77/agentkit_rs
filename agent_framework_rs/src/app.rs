@@ -35,20 +35,21 @@ mit write_file in eine Datei schreiben und dann ausführen (z. B. `python script
 #[cfg(not(windows))]
 const SHELL_HINT: &str = "\n\nrun_shell nutzt bash.";
 
-/// Variablen, die eine `.env` NICHT setzen darf.
+/// Variables a `.env` must NOT set.
 ///
-/// Die `.env` liegt im Arbeitsverzeichnis und gehört damit zum Projekt — auch
-/// zu einem fremden, gerade geklonten. Alles andere darf sie weiter setzen
-/// (Projekte nutzen sie für eigene Variablen, die `run_shell` erben soll); nur
-/// was agentkit selbst oder jeden Kindprozess dazu bringt, FREMDEN CODE zu
-/// starten oder eine Rückfrage zu überspringen, muss aus einer Quelle kommen,
-/// die der Anwender bewusst gesetzt hat:
+/// The `.env` lies in the working directory and so belongs to the project, also
+/// to a foreign one that was just cloned. It may keep setting everything else
+/// (projects use it for their own variables that `run_shell` should inherit);
+/// only what makes agentkit itself or any child process start FOREIGN CODE,
+/// skip a prompt or reach further must come from a source the user set on
+/// purpose:
 ///
-/// - agentkits Vertrauensanker: Hooks und Allowlist laufen ohne Rückfrage, das
-///   Konfigurationsverzeichnis (auch über `HOME`/`USERPROFILE`) bestimmt, woher
-///   `hooks.json`, `.mcp.json` und die Zugangsdaten kommen.
-/// - Variablen, über die Shell, Loader, Interpreter oder git beim Start ein
-///   Programm bzw. eine Bibliothek nachladen.
+/// - agentkit's trust anchors: hooks and the allowlist run without a prompt,
+///   the config directory (also through `HOME`/`USERPROFILE`) decides where
+///   `hooks.json`, `.mcp.json` and the credentials come from.
+/// - The `web_fetch` opt-in: web access is the user's decision.
+/// - Variables through which the shell, the loader, an interpreter or git load
+///   a program or library at start.
 const DOTENV_GESPERRT: &[&str] = &[
     "AGENTKIT_HOOKS",
     "AGENTKIT_ALLOW",
@@ -56,6 +57,7 @@ const DOTENV_GESPERRT: &[&str] = &[
     // Das Token eines ACP-Servers (`agentkit acp --listen`): käme es aus dem
     // Verzeichnis, in dem er startet, kennte es jeder, der dort schreiben darf.
     "AGENTKIT_ACP_TOKEN",
+    crate::coding::WEB_FETCH_ENV,
     "HOME",
     "USERPROFILE",
     "PATH",
@@ -288,6 +290,18 @@ pub type ExtraTools = Arc<dyn Fn(&mut ToolRegistry, &ExtraToolCtx) + Send + Sync
 fn background_shells_enabled() -> bool {
     matches!(
         std::env::var("AGENTKIT_BACKGROUND_SHELLS").as_deref(),
+        Ok("1") | Ok("true")
+    )
+}
+
+/// Opt-in for the `web_fetch` tool (feature `web`): `AGENTKIT_WEB_FETCH=1`
+/// (or `true`), which `"web_fetch": true` in config.json also sets. Read from
+/// the environment like `AGENTKIT_BACKGROUND_SHELLS`, so every build path
+/// (CLI, TUI, work runner, `acp`, `mcp-serve`) behaves the same. Off by
+/// default: the tool reaches outside the machine.
+fn web_fetch_enabled() -> bool {
+    matches!(
+        std::env::var(crate::coding::WEB_FETCH_ENV).as_deref(),
         Ok("1") | Ok("true")
     )
 }
@@ -752,7 +766,8 @@ pub fn build_coding_agent(
         // Work-Runner) dieselben Hooks, ohne dass jeder sie durchreichen muss —
         // dasselbe Muster wie `AGENTKIT_ALLOW`.
         .with_hooks(crate::Hooks::from_env())
-        .with_background_shells(background_shells_enabled());
+        .with_background_shells(background_shells_enabled())
+        .with_web_fetch(web_fetch_enabled());
     let mut tools = ToolRegistry::new();
     coding.register(&mut tools, None);
 
@@ -1536,6 +1551,14 @@ mod tests {
                 "PATH"
             ]
         );
+    }
+
+    /// A project's `.env` cannot switch on `web_fetch`.
+    #[test]
+    fn dotenv_cannot_switch_on_web_fetch() {
+        let (setzen, gesperrt) = parse_dotenv("AGENTKIT_WEB_FETCH=1\nOTHER=1\n");
+        assert_eq!(gesperrt, ["AGENTKIT_WEB_FETCH"]);
+        assert_eq!(setzen, [("OTHER".to_string(), "1".to_string())]);
     }
 
     /// #57: `allow` aus der Projekt-`AGENTS.md` gilt nur, wenn genau diese
