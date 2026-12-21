@@ -8,6 +8,12 @@
 //! `Mcp-Session-Id` the server hands out on `initialize` and the negotiated
 //! protocol version go back on every later request.
 //!
+//! A `404 Not Found` to a request that carried the `Mcp-Session-Id` means the
+//! server ended the session (MCP spec: the client must start a new one). It
+//! marks this session expired ([`HttpSession::is_expired`]); `mcp.rs` then
+//! starts a fresh one ([`HttpSession::renewed`]) with a new `initialize`
+//! before the next call. A `404` without a session id stays a plain error.
+//!
 //! Not implemented: the optional `GET` stream for server-initiated messages,
 //! stream resumption, `DELETE` of the session on close, OAuth. Static headers
 //! (for example `Authorization`) come from the `.mcp.json` entry.
@@ -15,7 +21,7 @@
 use crate::jsonrpc::RpcError;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
 use std::time::Duration;
 
@@ -24,6 +30,10 @@ use std::time::Duration;
 pub(crate) const PROTOCOL_VERSION: &str = "2025-03-26";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Error message of the request that got the `404` ending the session. Lets
+/// `mcp.rs` tell that request apart from other failures on the same session.
+pub(crate) const SESSION_ENDED: &str = "HTTP 404: the server ended the MCP session";
 
 /// Upper bound for one response (JSON body or whole event stream), so a
 /// misbehaving server cannot make us buffer without limit.
@@ -43,6 +53,9 @@ pub(crate) struct HttpSession {
     headers: Vec<(String, String)>,
     next_id: AtomicU64,
     state: Mutex<State>,
+    /// Set once the server answered `404` to a request with our session id.
+    /// Never cleared: a new session is a new `HttpSession`.
+    expired: AtomicBool,
 }
 
 impl HttpSession {
@@ -59,7 +72,20 @@ impl HttpSession {
             headers: headers.to_vec(),
             next_id: AtomicU64::new(1),
             state: Mutex::new(State::default()),
+            expired: AtomicBool::new(false),
         }
+    }
+
+    /// A new session to the same URL with the same headers, without session
+    /// id or negotiated version: ready for a fresh `initialize`.
+    pub(crate) fn renewed(&self) -> Self {
+        HttpSession::new(&self.url, &self.headers)
+    }
+
+    /// Whether the server ended this session (`404` to a request that carried
+    /// its `Mcp-Session-Id`).
+    pub(crate) fn is_expired(&self) -> bool {
+        self.expired.load(Ordering::SeqCst)
     }
 
     /// One request with a response, bounded by `timeout` for the whole exchange
@@ -120,7 +146,7 @@ impl HttpSession {
             .timeout(timeout)
             .set("Content-Type", "application/json")
             .set("Accept", "application/json, text/event-stream");
-        {
+        let sent_session_id = {
             let state = self.state.lock().unwrap();
             if let Some(sid) = &state.session_id {
                 req = req.set("Mcp-Session-Id", sid);
@@ -128,7 +154,8 @@ impl HttpSession {
             if let Some(v) = &state.protocol_version {
                 req = req.set("MCP-Protocol-Version", v);
             }
-        }
+            state.session_id.is_some()
+        };
         for (name, value) in &self.headers {
             req = req.set(name, value);
         }
@@ -139,6 +166,13 @@ impl HttpSession {
                 "message": format!("HTTP {}: redirects are not followed", resp.status()),
             }))),
             Ok(resp) => Ok(resp),
+            Err(ureq::Error::Status(404, _)) if sent_session_id => {
+                self.expired.store(true, Ordering::SeqCst);
+                Err(RpcError::Remote(json!({
+                    "code": -32000,
+                    "message": SESSION_ENDED,
+                })))
+            }
             // Server error pages may echo credentials or the full request URL.
             Err(ureq::Error::Status(code, _)) => Err(RpcError::Remote(json!({
                 "code": -32000,
@@ -463,5 +497,81 @@ pub(crate) mod tests {
             other => panic!("unexpected: {other:?}"),
         }
         assert!(target_log.lock().unwrap().is_empty());
+    }
+
+    /// Answers `initialize` with session `sess-1`, everything else with `404`.
+    fn ending_server() -> (String, Arc<Mutex<Vec<Seen>>>) {
+        mock_server(|seen| {
+            match seen.body["method"].as_str().unwrap() {
+            "initialize" => Reply(
+                "200 OK",
+                vec![
+                    ("Content-Type", "application/json".into()),
+                    ("Mcp-Session-Id", "sess-1".into()),
+                ],
+                json!({"jsonrpc":"2.0","id":seen.body["id"],"result":{"protocolVersion":"2025-03-26"}})
+                    .to_string(),
+            ),
+            _ => Reply("404 Not Found", vec![], "no such session at /mcp?token=x".into()),
+        }
+        })
+    }
+
+    #[test]
+    fn not_found_with_a_session_id_expires_the_session() {
+        let (url, _) = ending_server();
+        let session = HttpSession::new(&url, &[]);
+        session
+            .request("initialize", json!({}), Duration::from_secs(5))
+            .unwrap();
+        assert!(!session.is_expired());
+        let err = session
+            .request("tools/list", json!({}), Duration::from_secs(5))
+            .unwrap_err();
+        assert!(session.is_expired());
+        match err {
+            RpcError::Remote(e) => assert_eq!(
+                e["message"], "HTTP 404: the server ended the MCP session",
+                "no server text or URL in the error"
+            ),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    /// Without a session id a `404` says nothing about a session.
+    #[test]
+    fn not_found_without_a_session_id_is_a_plain_error() {
+        let (url, _) = ending_server();
+        let session = HttpSession::new(&url, &[]);
+        let err = session
+            .request("tools/list", json!({}), Duration::from_secs(5))
+            .unwrap_err();
+        assert!(!session.is_expired());
+        match err {
+            RpcError::Remote(e) => assert_eq!(e["message"], "HTTP 404"),
+            other => panic!("unexpected: {other:?}"),
+        }
+    }
+
+    #[test]
+    fn renewed_session_starts_without_session_id_but_keeps_the_headers() {
+        let (url, log) = ending_server();
+        let session = HttpSession::new(&url, &[("X-Api-Key".into(), "k".into())]);
+        session
+            .request("initialize", json!({}), Duration::from_secs(5))
+            .unwrap();
+        session
+            .request("tools/list", json!({}), Duration::from_secs(5))
+            .unwrap_err();
+        let fresh = session.renewed();
+        assert!(!fresh.is_expired());
+        fresh
+            .request("initialize", json!({}), Duration::from_secs(5))
+            .unwrap();
+        let seen = log.lock().unwrap();
+        assert_eq!(seen[1].header("mcp-session-id"), Some("sess-1"));
+        assert_eq!(seen[2].header("mcp-session-id"), None);
+        assert_eq!(seen[2].header("mcp-protocol-version"), None);
+        assert_eq!(seen[2].header("x-api-key"), Some("k"));
     }
 }

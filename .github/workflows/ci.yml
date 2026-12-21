@@ -42,10 +42,11 @@ jobs:
               --locked --no-default-features --features ctxman
               --locked --no-default-features --features tui
               --locked --no-default-features --features sandbox
+              --locked --no-default-features --features web
             builds: ""
             clippy_args: |
               --locked
-              --locked --features "tui pdf ctxman tiktoken sandbox"
+              --locked --features "tui pdf ctxman tiktoken sandbox web"
             fmt: true
             clippy_deny: true
           - crate: ctxman_rs

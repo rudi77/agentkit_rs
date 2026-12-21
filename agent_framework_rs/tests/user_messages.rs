@@ -4,6 +4,32 @@ use serde_json::json;
 use std::sync::{atomic::Ordering, Arc};
 
 #[test]
+fn rejected_corrections_never_reach_recall_or_history() {
+    let llm = Arc::new(FakeLlm::new(vec![vec![Chunk::text("draft")]]));
+    let mut agent = Agent::new(llm.clone(), ToolRegistry::new());
+    let hooks =
+        agentkit::Hooks::from_json(r#"{"user_prompt":[{"command":"echo refused; exit 2"}]}"#)
+            .unwrap();
+    agent.hooks = Some(agentkit::WorkspaceHooks::new(
+        Arc::new(hooks),
+        &std::env::temp_dir(),
+    ));
+    agent.turn_context = Some(Arc::new(|_| panic!("rejected input reached recall")));
+    let run = agent.run_handle();
+    let cancel = new_cancel();
+    let mut reason = None;
+    let answer = agent.run_with_events("start", Some(&cancel), |ev| match ev.data {
+        EventData::Step { step: 1 } => run.inject_user_message("blocked").unwrap(),
+        EventData::Cancelled { where_ } => reason = Some(where_),
+        _ => {}
+    });
+    assert_eq!(answer, "(abgebrochen)");
+    assert!(reason.unwrap().contains("refused"));
+    assert_eq!(llm.calls(), 1);
+    assert_eq!(agent.memory.messages.last().unwrap()["content"], "draft");
+}
+
+#[test]
 fn compaction_keeps_the_entire_new_batch_verbatim() {
     let llm = Arc::new(FakeLlm::new(vec![
         vec![Chunk::text(&"draft".repeat(200))],

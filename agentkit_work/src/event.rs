@@ -1,6 +1,6 @@
 //! `WorkEvent` — der einzige Mutator des Zustands.
 //!
-//! Every journal line is one of these 23 events (see the plan, "Journal
+//! Every journal line is one of these 26 events (see the plan, "Journal
 //! format"). There is deliberately **no** `WorkItemReady` (readiness is a
 //! derived view, `state::ready_items`) and **no** separate
 //! `WorkItemStarted`/`WorkItemCanceled`:
@@ -19,8 +19,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    AttemptId, AttemptStatus, CompletionReason, FailureInfo, RunId, WorkArtifact, WorkBudget,
-    WorkItem, WorkItemId, WorkProject, WorkRun,
+    AttemptId, AttemptStatus, AttemptUsage, CompletionReason, FailureInfo, RunId, WorkArtifact,
+    WorkBudget, WorkItem, WorkItemId, WorkProject, WorkRun,
 };
 
 /// `by`-Wert der Laufzeit für eine automatisierte Prüfung (`VerificationPolicy::
@@ -30,6 +30,13 @@ pub const AUTOMATED_TESTS_BY: &str = "automated_tests";
 /// `by`-Wert der Laufzeit für eine menschliche Freigabe/Ablehnung (`agentkit
 /// work approve|reject`) — dieselbe Begründung wie [`AUTOMATED_TESTS_BY`].
 pub const HUMAN_BY: &str = "human";
+/// `by` value of the runtime for a peer review (`VerificationPolicy::PeerReview`);
+/// same reasoning as [`AUTOMATED_TESTS_BY`].
+pub const PEER_REVIEW_BY: &str = "peer_review";
+/// `by` value of the approval of a `VerificationPolicy::Composite` once all of
+/// its checks passed. A rejection names the check that rejected
+/// ([`AUTOMATED_TESTS_BY`] or [`PEER_REVIEW_BY`]).
+pub const COMPOSITE_BY: &str = "composite";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
@@ -85,6 +92,18 @@ pub enum WorkEvent {
         tool_calls: u32,
         at_ms: u64,
     },
+    /// The usage of an attempt (`WorkAttempt::usage`: model usage and tool
+    /// calls), journaled once as soon as its agent ends, before its outcome,
+    /// and only when it is not zero. A distinct event instead of new fields
+    /// on `AttemptFinished`: that event is written in several places
+    /// (recovery, verification, integration) that have no usage, and only
+    /// after a verification that can take long. Replaces the attempt's usage,
+    /// does not add to it.
+    AttemptUsageRecorded {
+        attempt: AttemptId,
+        usage: AttemptUsage,
+        at_ms: u64,
+    },
     /// Das Item ist fertig: `Running` → `Completed`.
     WorkItemCompleted {
         item: WorkItemId,
@@ -118,6 +137,25 @@ pub enum WorkEvent {
         extra_attempts: u32,
         at_ms: u64,
     },
+    /// The operator changed the text of an item (`agentkit work edit-item`):
+    /// each `Some` field replaces the old value, `None` keeps it. Only
+    /// `Pending` and `Failed` items accept it (`WorkState::check_editable`):
+    /// a running or waiting attempt already works from the old text, a done
+    /// item is history. The next work package reads the new text.
+    WorkItemEdited {
+        item: WorkItemId,
+        title: Option<String>,
+        description: Option<String>,
+        acceptance_criteria: Option<Vec<String>>,
+        at_ms: u64,
+    },
+    /// The operator deleted an item (`agentkit work delete-item`). A
+    /// tombstone, not an erasure: the item moves to
+    /// `WorkState::deleted_items`, its attempts and artifacts stay where they
+    /// are, and the earlier events of the item stay in the journal. Scheduling
+    /// and every item list see only `WorkState::items`, so the item is gone
+    /// from both. The rules are in `WorkState::check_deletable`.
+    WorkItemDeleted { item: WorkItemId, at_ms: u64 },
     /// Reine Journal-Markierung für eine Kompaktierung — mutiert keinen
     /// Domänenzustand, nur der Store reagiert darauf.
     CheckpointCreated { seq: u64, at_ms: u64 },
@@ -172,6 +210,12 @@ pub enum WorkEvent {
     /// `work_verdict`, Phase 5b): in JEDEM Fall setzt die Laufzeit es aus dem
     /// Ausführungskontext, nie ein Modellargument. `reason` ist die optionale
     /// Notiz aus `agentkit work approve --reason`.
+    ///
+    /// Synchronous checks add two `by` values: [`PEER_REVIEW_BY`] for a
+    /// `VerificationPolicy::PeerReview` (reason: the reviewer's text above
+    /// its verdict line, if any) and [`COMPOSITE_BY`] for a
+    /// `VerificationPolicy::Composite` whose checks all passed (reason: one
+    /// line `<by>: <note>` per check, in list order).
     VerificationApproved {
         item: WorkItemId,
         attempt: AttemptId,
@@ -186,6 +230,8 @@ pub enum WorkEvent {
     /// derselbe Mechanismus wie ein regulärer fachlicher Fehlschlag (siehe
     /// `recovery::finish_failed_attempt`). `reason` ist hier PFLICHT: er landet
     /// im nächsten Arbeitspaket unter den vorherigen Fehlversuchen (§12).
+    /// A rejected synchronous check sets `by` to the check that rejected
+    /// ([`AUTOMATED_TESTS_BY`] or [`PEER_REVIEW_BY`]), also inside a composite.
     VerificationRejected {
         item: WorkItemId,
         attempt: AttemptId,

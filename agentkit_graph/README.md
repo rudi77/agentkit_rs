@@ -245,9 +245,18 @@ jeder Sitzung wieder. Drei Regeln folgen daraus:
 ## Verlernen
 
 The model retracts, the human deletes. `agentkit graph forget <ID>` removes a claim for
-good, `merge` joins two entities, `rename` renames one, and `doctor` checks the bundles
-for inconsistencies. These interventions ask first, run only at a terminal and rewrite
-the whole bundle (`GraphStore::rewrite`).
+good; given an entity ID (`E-…`) it removes the entity with every claim that has it as
+subject or object. Either way, sources and other entities that nothing else uses go
+too, and `superseded_by` links to a deleted claim are cleared. `forget` first lists the
+claims, entities and sources that go; `forget <ID> --dry-run` prints only that list
+and changes nothing in the graph, so it also works without a terminal. If the graph
+changes while the question is open so that the deletion would take anything else than
+listed, `forget` deletes nothing and has to be run again. `merge` joins two entities
+and `rename` renames one. `forget`, `merge` and `rename` ask first, run only at a
+terminal and rewrite the whole bundle (`GraphStore::rewrite`). There is no tool for
+them: deleting stays with the human. `doctor` checks the bundles for inconsistencies
+and changes nothing; `doctor --repair` asks first and renames unreadable documents
+instead of deleting them.
 
 Opening a bundle stays strict: one unreadable document (empty, truncated, invalid
 frontmatter) makes `load` fail with its path, so nothing is silently dropped from the
@@ -613,6 +622,42 @@ uv run --with pyyaml python /pfad/zu/okf-skills/skills/validate/scripts/okf_vali
 ```
 
 Erwartet: `✓ conformant — no issues`, Exit-Code 0.
+
+## Seed search benchmark
+
+Run the offline benchmark from the repository root in release mode. Ordinary
+tests check the fixture and percentile calculation without timing the large graphs.
+
+```bash
+cargo test --manifest-path agentkit_graph/Cargo.toml --locked --release \
+    --test seed_search_scale -- --ignored --nocapture
+```
+
+Each synthetic snapshot has two claims per entity. About 90% of entities
+are visible. About 70% have an 8–20 word description and a third have an
+extra alias. The same 100 fixed-seed text queries run at each size after
+five warm-up searches. Every fourth query includes a visible entity's name.
+Snapshot and query construction stay outside the timers.
+
+The benchmark reports nearest-rank p50 and p95 in milliseconds. Each
+`search` includes seed selection, traversal, ranking and budgeting.
+`find_seeds` runs separately, so its percentiles can exceed those of
+`search` under varying load.
+
+Two release runs on Windows x86-64 (Ryzen 9 3900X, rustc 1.100.1) gave
+the following p50 / p95 times in milliseconds. Other builds were active
+on the machine, so the numbers reflect variable load.
+
+| Entities | `find_seeds` run 1 | `search` run 1 | `find_seeds` run 2 | `search` run 2 |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 6.93 / 9.84 | 7.23 / 10.57 | 6.63 / 9.24 | 7.07 / 9.81 |
+| 10,000 | 72.61 / 98.06 | 72.82 / 103.34 | 95.79 / 173.38 | 96.44 / 153.74 |
+| 50,000 | 427.97 / 618.04 | 426.83 / 681.55 | 359.95 / 507.13 | 359.98 / 518.02 |
+
+At 10,000 entities, full search exceeded the proposed 50 ms p95 threshold
+in both runs. Seed selection alone took nearly as long as full search at
+the median. These results justify evaluating an inverted index for this
+workload. The current implementation still scans the graph.
 
 ## Einsatz im Schwarm
 
