@@ -190,10 +190,41 @@ still.
 Repos, und Domänenfunktionen bekommen `now_ms` übergeben statt die Systemuhr zu lesen — nur so
 sind Leases ohne `sleep` testbar. Kein `Clock`-Trait: er hätte genau eine Implementierung.
 
-**Budget without tokens and cost** (§17). `max_wall_time_secs`, `max_work_items`,
-`max_attempts_per_item`, `max_steps_per_attempt`, `max_parallel_agents`, `retry_backoff_secs`. The
-core's `Llm` trait does not expose token usage, and `rust_decimal` is not a dependency. A budget
-that cannot be measured would be a lie.
+**Budget with tokens and calls, without cost** (§17). `max_wall_time_secs`, `max_work_items`,
+`max_attempts_per_item`, `max_steps_per_attempt`, `max_parallel_agents`, `retry_backoff_secs`, and
+since [#284](https://github.com/rudi77/agentkit_rs/issues/284) the optional `max_tokens`,
+`max_model_calls` and `max_tool_calls` (`create`/`budget --max-tokens N --max-model-calls N
+--max-tool-calls N`; a journal without them reads as "no limit").
+
+- **What counts.** The runner sums the `token_usage` events of each attempt — one event per model
+  call, streamed or `complete()` (compaction, fact extraction) — and counts its `tool_call`
+  events, whatever their `source`. The executor runs every strategy on an event bus, so the events
+  of helper agents (`task` tool) reach the runner and count too. `max_tokens` counts input plus
+  output tokens; cached input tokens count in full, because they are part of `input_tokens`. A
+  model call is one `token_usage` event, but at least one per agent step: a provider that reports
+  no usage still counts its model calls (one per step), though no tokens.
+- **Where it is kept.** An attempt's usage (tokens, model calls, tool calls) is journaled once, as
+  `AttemptUsageRecorded` as soon as its agent ends, before the lease check, the verification and
+  the outcome, and only when it is not zero. A separate event instead of new fields on
+  `AttemptFinished`: that event is written in several places (recovery, verification,
+  integration) that have no usage, and only after a verification that can take long. Failed and
+  interrupted attempts count: their tokens were spent. If writing the usage fails, the run notes
+  it and still records the outcome. An attempt whose process died while its agent was still
+  working counts nothing — its usage was never journaled.
+- **Per project, checked between attempts.** The limits count all attempts of the project
+  (`WorkState::usage_totals`) and are checked in `scheduler::decide` right after the wall time,
+  before an item is chosen: `used >= limit` pauses the run with `BudgetExceeded`, like the wall
+  time. The runner checks them once more under the journal's writer lock when it claims the
+  item, because a parallel attempt may journal usage in between. An attempt already running is not stopped, so a run may end above a limit by the usage of
+  its last attempts (with `--parallel N`, of up to N). A limit of 0 lets no attempt start. The
+  way out is the same as for the wall time: `agentkit work budget <projekt-id> --max-tokens N`,
+  then `agentkit work run` again.
+- **No cost limit (`max_cost`).** A monetary limit needs a price source and an accounting policy
+  (price per model, cached versus uncached input, currency); agentkit has neither, and an
+  invented price would make the limit a lie. The token limit is the measurable part of it.
+
+`status` and `watch` show tokens, model and tool calls against their limits (JSON: `tokens`,
+`model_calls`, `tool_calls`; in `watch` under `budget_usage` together with the limits).
 
 **A budget change is its own event, `BudgetUpdated`, not a second
 `ProjectCreated`.** An earlier draft let `agentkit work run --max-steps` change
@@ -231,8 +262,9 @@ other attempts run, the coordinator wakes at the due time to give the retry a fr
 item that awaits `approve`/`reject` comes first: then the run pauses as before and releases the
 project lock, which `work approve`/`work reject` need; the waiting retry goes on with the next
 `work run`.
-`max_attempts` stays the only limit; the wait only delays an attempt. One fixed policy per project,
-not per item: an item has no budget fields of its own, and a per-item setting has no caller yet.
+The delay leaves each item's `max_attempts` unchanged. If a failed attempt exhausts a project
+budget, the run pauses before waiting for a retry. The same backoff policy applies to all items
+in the project.
 
 **The way out of a `blocked` run is `retry --extra-attempts N`.** An item that used up its
 attempts ends the run as `blocked`; `budget --max-attempts` only applies to items created later,
@@ -966,12 +998,12 @@ Allowlist ohnehin der Normalfall.
 
 ### Bewusst nicht gelöst in dieser Phase
 
-- **Kein gemeinsamer Modell-Scheduler, kein Token-Budget.** Jeder Agent wiederholt ein Rate-Limit
-  (HTTP 429) für sich mit Backoff. Das trägt bei kleinem N und wird bei großem zum Engpass. Wie
-  groß „groß" ist, ist nicht gemessen: geprüft ist der Ablauf offline in `tests/parallel.rs` und
-  über die Executable mit dem Demo-Modell, nicht mit einem echten Modell. Wanduhrzeit,
-  429-Antworten und Integrationskonflikte unter echter Last (`--parallel 1` gegen `--parallel 4`)
-  hat bisher niemand verglichen.
+- **No shared model scheduler.** Each agent retries a rate limit (HTTP 429) on its own with
+  backoff; the token budget limits the total, not the rate. That holds for a small N and becomes
+  the bottleneck for a large one. How large "large" is has not been measured: the flow is checked
+  offline in `tests/parallel.rs` and through the executable with the demo model, not with a real
+  model. Nobody has yet compared wall-clock time, 429 responses and integration conflicts under
+  real load (`--parallel 1` against `--parallel 4`).
 - **Konflikte zeigen sich erst bei der Integration.** Zwei parallele Items, die dieselbe Stelle
   ändern, mergen einzeln sauber und kollidieren am Ende des Laufs; der Lauf endet dann `Blocked`.
   Mit mehr parallelen Branches wird das wahrscheinlicher. Dagegen stehen heute nur die
@@ -1276,7 +1308,7 @@ register it with the account's credentials (`-User`/`-Password`) and start it on
   Umbenennen (`sync_all`) — dort stünde sonst das ganze Journal auf dem Spiel.
 - **Die Planungsvorlage steht im Code.** Sobald ein zweiter Planungsstil gebraucht wird, gehört
   sie in Daten (`WorkProject`/`RunnerConfig`) statt in weitere Zweige im Runner.
-- **Kein Token-/Kostenbudget** (siehe oben).
+- **No cost budget** (see "Budget with tokens and calls, without cost" above).
 
 ## Tests
 
@@ -1316,6 +1348,13 @@ Worktrees, ein Konflikt bei der Integration, und was Abbruch, harter Fehler und 
 mit laufenden Versuchen machen. `hardening.rs` hält die Härtungen fest: Freigabe für
 Prüfkommandos des Modells, Schutz von Journal und Sperre, Submission vor Sentinel, das Item-Budget
 in `work_add_item` und die Absturzfälle des Journals.
+
+`budgets.rs` covers the token, model-call and tool-call budgets through the real CLI and executor
+with usage-reporting `FakeLlm` streams: a reached limit pauses the run before the next attempt,
+attempts each below a limit add up to it, raising a limit lets the run continue, a limit of 0
+starts nothing, limits not reached do not stop a run, the usage of a helper agent (`task` tool)
+counts, a provider without usage still counts model calls, `status`/`watch`/`budget` show the
+values, and older journals still load.
 
 `git.rs` hat eigene Unit-Tests (legen ein echtes `git init`-Repo in einem Temp-Verzeichnis an,
 committen mit der Laufzeit-Identität, mergen und lassen Merges bewusst konfliktieren) — offline

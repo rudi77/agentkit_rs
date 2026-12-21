@@ -47,10 +47,10 @@ pub use executor::{AgentExecutor, AgentWorkPackage, CodingAgentExecutor};
 pub use graph::{ClaimText, GraphGateway, WorkProvenance};
 pub use model::{
     id_order, item_branch_name, now_ms, slug, ArtifactId, ArtifactKind, AttemptId, AttemptStatus,
-    AttemptVerification, CompletionReason, ExecutorKind, FailureInfo, FailureKind, ProjectId,
-    ProjectStatus, RunId, RunStatus, VerificationPolicy, WorkArtifact, WorkAttempt, WorkBudget,
-    WorkItem, WorkItemId, WorkItemKind, WorkItemStatus, WorkLease, WorkProject, WorkRun,
-    RETRY_BACKOFF_CAP_SECS,
+    AttemptUsage, AttemptVerification, CompletionReason, ExecutorKind, FailureInfo, FailureKind,
+    ProjectId, ProjectStatus, RunId, RunStatus, VerificationPolicy, WorkArtifact, WorkAttempt,
+    WorkBudget, WorkItem, WorkItemId, WorkItemKind, WorkItemStatus, WorkLease, WorkProject,
+    WorkRun, RETRY_BACKOFF_CAP_SECS,
 };
 pub use recovery::{recover_all, recover_pending_promotions, RecoveryReport};
 pub use runner::{
@@ -58,6 +58,6 @@ pub use runner::{
     WorkProgress,
 };
 pub use scheduler::{decide, Decision};
-pub use state::{PlanShape, WorkState};
+pub use state::{PlanShape, UsageTotals, WorkState};
 pub use store::{WorkStore, JOURNAL_FILE};
 pub use tools::{register_work_tools, CriterionCheck, WorkSubmission, WorkToolCtx, WORK_SYSTEM};

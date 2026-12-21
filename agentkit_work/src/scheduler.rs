@@ -153,6 +153,9 @@ pub fn decide(
             ));
         }
     }
+    if let Some(msg) = usage_limit_reached(state, budget) {
+        return Decision::BudgetExhausted(msg);
+    }
     // `max_work_items` is deliberately not checked here: it limits the
     // creation of items (`WorkState::item_limit_exceeded`), not their
     // execution. A run exactly at its limit must still execute its items.
@@ -358,8 +361,8 @@ pub fn retry_delay_ms(base_secs: u64, failed_attempts: u32) -> u64 {
 /// Derived from the journal instead of stored: the anchor is the end of the
 /// failed attempt, so an item released long after that end by a human
 /// (`work retry`, `work reject`) is due at once, and a journal written before
-/// the backoff existed needs no new field. `max_attempts` stays the only
-/// limit; the wait only delays an attempt.
+/// the backoff existed needs no new field. The delay leaves the item's
+/// attempt limit and the project budget checks unchanged.
 pub fn retry_due_ms(state: &WorkState, item: &WorkItem, budget: &WorkBudget) -> Option<u64> {
     if budget.retry_backoff_secs == 0
         || item.status != WorkItemStatus::Pending
@@ -406,4 +409,34 @@ pub fn next_retry_due_ms(
         .filter_map(|it| retry_due_ms(state, it, budget))
         .filter(|&due| due > now_ms)
         .min()
+}
+
+/// The first of `max_tokens`, `max_model_calls`, `max_tool_calls` the project
+/// has reached, as the pause reason. Reached means `used >= limit`, the same
+/// rule as the wall time: a limit of 0 lets no attempt start. Also checked
+/// by the runner under the journal's writer lock right before a claim
+/// (`runner::claim_attempt`), because a parallel attempt may journal usage
+/// between this decision and the claim.
+pub(crate) fn usage_limit_reached(state: &WorkState, budget: &WorkBudget) -> Option<String> {
+    let used = state.usage_totals();
+    [
+        ("max_tokens", budget.max_tokens, used.tokens, "tokens"),
+        (
+            "max_model_calls",
+            budget.max_model_calls,
+            used.model_calls,
+            "model calls",
+        ),
+        (
+            "max_tool_calls",
+            budget.max_tool_calls,
+            used.tool_calls,
+            "tool calls",
+        ),
+    ]
+    .into_iter()
+    .find_map(|(name, limit, used, unit)| {
+        let limit = limit?;
+        (used >= limit).then(|| format!("{name} ({limit}) reached: the project used {used} {unit}"))
+    })
 }

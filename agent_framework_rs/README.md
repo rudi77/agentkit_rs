@@ -726,6 +726,30 @@ sonst:
   code (closing that window needs a hand-written `CreateProcess` with
   `PROC_THREAD_ATTRIBUTE_JOB_LIST`). Hooks and `--dry-run`
   treat the three tools like any other coding tool.
+- **Built-in `web_fetch`** (`src/coding/web.rs`, feature `web`, opt-in, no Python counterpart,
+  #270). With `AGENTKIT_WEB_FETCH=1` (or `"web_fetch": true` in config.json; a project `.env`
+  cannot set it) the coding tools add `web_fetch`: one GET of a public `http://`/`https://`
+  URL, returned as text. It goes through the guardrails and the approval like `run_shell`, as
+  the command `web_fetch <url>` (shell separators and `$<>` percent-encoded, so the approval
+  path sees one command with the program `web_fetch`), and is declared destructive, so
+  `--dry-run` blocks it and read-only roles do not get it. SSRF guard: a custom ureq resolver
+  drops every non-public address (loopback, private, link-local incl. cloud metadata, CGN,
+  multicast, documentation and benchmark nets, IPv6 outside `2000::/3`, `2001::/23`,
+  IPv4-mapped/compatible, NAT64, 6to4 forms); ureq connects only to what it returns, also for
+  literal IPs, so DNS rebinding is refused before a connection. Redirects are followed by
+  `web_fetch`, not by ureq: each target is checked again (ureq would send `user:pw@` of a
+  target as Basic auth), only targets on the approved host are followed (at most 5), and a
+  redirect to another host is returned to the model as a note. No proxy from the environment
+  (it would bypass the resolver), no cookies, no credentials. Limits: connect 10 s, 30 s for
+  the whole fetch incl. redirects and body, 35 s overall wait (ureq has no DNS deadline; the
+  stop button ends the wait), 2 MB body after gzip decoding, text cut so the result fits
+  `TRUNCATE_LIMIT` (the agent loop would otherwise cut its middle). Control characters are
+  removed. Shown are only `text/*`, JSON and XML (incl. `+json`/`+xml`); other types give one
+  line with the size.
+  HTML becomes text through a small hand-written converter (`src/coding/web/html.rs`: drops
+  script/style bodies, block elements become lines, links keep their target, common character
+  references decoded); `html2text` would add 15 crates. Every result starts with a line that
+  marks it as untrusted external content. Non-UTF-8 bodies are decoded lossily.
 - **Write sandbox for shell commands** (`src/sandbox.rs`, feature `sandbox`, opt-in with
   `--sandbox` or `AGENTKIT_SANDBOX=1`, Linux only, no Python counterpart, #87). Landlock lets
   the `run_shell` and background-shell children write only beneath the workspace, the
@@ -857,6 +881,7 @@ let mut agent = agentkit::Agent::new(llm, tools);
 ```bash
 cargo test --no-default-features          # Tests ohne Netz/TLS-Abhängigkeiten
 cargo test --no-default-features --features ctxman   # inkl. ctxman-Integration
+cargo test --no-default-features --features web      # web_fetch (offline; local addresses must be refused)
 cargo build                               # mit Feature `openai` (ureq + rustls)
 cargo run --example react_fake --no-default-features
 cargo run --example coding_swarm --no-default-features
