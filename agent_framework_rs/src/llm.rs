@@ -10,6 +10,7 @@
 //! Das macht den Agent-Loop testbar (FakeLlm) und hält ihn vom HTTP-Code getrennt.
 
 use serde_json::Value;
+use std::sync::Arc;
 
 /// Ein fragmentierter Tool-Call aus einem Streaming-Delta (pro `index` zusammenzusetzen).
 #[derive(Debug, Clone, Default)]
@@ -25,6 +26,10 @@ pub struct ToolCallDelta {
 pub struct Delta {
     pub content: Option<String>,
     pub tool_calls: Vec<ToolCallDelta>,
+    /// A piece of the model's visible thinking (see
+    /// [`crate::AgentEvent::thinking_text`]). Display only: the loop never
+    /// writes it into the history.
+    pub thinking: Option<String>,
 }
 
 /// Token-Verbrauch EINES Modell-Calls, wie der Provider ihn meldet.
@@ -78,10 +83,22 @@ impl Chunk {
         Chunk {
             delta: Delta {
                 content: Some(s.to_string()),
-                tool_calls: Vec::new(),
+                ..Delta::default()
             },
             usage: None,
             truncated: false,
+        }
+    }
+
+    /// A chunk with a piece of the model's thinking (provider adapters,
+    /// tests, fake models).
+    pub fn thinking(s: &str) -> Self {
+        Chunk {
+            delta: Delta {
+                thinking: Some(s.to_string()),
+                ..Delta::default()
+            },
+            ..Chunk::default()
         }
     }
 
@@ -107,6 +124,7 @@ impl Chunk {
                     name: name.map(String::from),
                     arguments: arguments.map(String::from),
                 }],
+                thinking: None,
             },
             usage: None,
             truncated: false,
@@ -159,14 +177,49 @@ pub fn chunk_stream(chunks: Vec<Chunk>) -> ChunkStream {
     Box::new(chunks.into_iter().map(Ok))
 }
 
+/// The result of [`Llm::complete_with_usage`]: the reply (or its error) and
+/// the usage the provider reported for the call, if any.
+pub type MeteredReply = (Result<Message, String>, Option<Usage>);
+
 /// Der einzige Draht zum Modell. `Send + Sync`, damit Agenten über Threads laufen
 /// können (Worker-Threads, parallele Sub-Agents).
 pub trait Llm: Send + Sync {
     /// Ein Call -> EINE fertige `Message` (mit `content` und `tool_calls`).
     fn complete(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<Message, String>;
 
+    /// Like [`Llm::complete`], plus the usage the provider reported for this
+    /// call. Compaction and fact extraction call this, so their tokens reach
+    /// the same `token_usage` events and totals as streamed calls.
+    ///
+    /// The usage stands next to the result, not inside it: a reply the
+    /// provider answered and billed can still be an error (content filter,
+    /// refusal), and its tokens count as well.
+    ///
+    /// Default: `complete()` without usage, for models that report none.
+    /// Wrappers must forward it, or the usage of the wrapped model is lost.
+    fn complete_with_usage(&self, messages: &[Value], tools: Option<&[Value]>) -> MeteredReply {
+        (self.complete(messages, tools), None)
+    }
+
     /// Derselbe Call streamend -> Iterator über Chunks (Deltas).
     fn stream(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<ChunkStream, String>;
+
+    /// Mutable routers return the current target for one agent step. The
+    /// agent reads its fallback list and sends all retries through that same
+    /// target. Fixed models can use the default and be called directly.
+    fn stream_snapshot(&self) -> Option<Arc<dyn Llm>> {
+        None
+    }
+
+    /// Ordered alternatives for the agent to try on overload before the first
+    /// chunk. Labels must be safe to display. The agent starts each step on
+    /// the primary and never follows a fallback's own list. Report overload
+    /// as an error starting with HTTP 429 or HTTP 529, or as the exact
+    /// string `overloaded`, `overloaded_error`, `rate_limit_error` or
+    /// `rate_limit_exceeded`. A successful chunk ends fallback eligibility.
+    fn stream_fallbacks(&self) -> Vec<(String, Arc<dyn Llm>)> {
+        Vec::new()
+    }
 
     /// Ein Anzeigename, der sich seit dem Bau geändert hat (z. B. nach dem
     /// Wechsel zur Responses API); `None` = der beim Bau gemeldete gilt.
@@ -200,7 +253,8 @@ impl SwitchLlm {
         }
     }
 
-    /// Ersetzt das Ziel; ein gerade laufender Aufruf endet noch auf dem alten.
+    /// Change the target for future calls. A streaming agent step keeps its
+    /// original target and fallback list through retries and compaction.
     pub fn set(&self, llm: std::sync::Arc<dyn Llm>, label: impl Into<String>) {
         *self.ziel.write().unwrap_or_else(|e| e.into_inner()) = (llm, label.into());
     }
@@ -228,8 +282,21 @@ impl Llm for SwitchLlm {
         self.aktuell().complete(messages, tools)
     }
 
+    fn complete_with_usage(&self, messages: &[Value], tools: Option<&[Value]>) -> MeteredReply {
+        self.aktuell().complete_with_usage(messages, tools)
+    }
+
     fn stream(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<ChunkStream, String> {
         self.aktuell().stream(messages, tools)
+    }
+
+    fn stream_snapshot(&self) -> Option<Arc<dyn Llm>> {
+        let target = self.aktuell();
+        Some(target.stream_snapshot().unwrap_or(target))
+    }
+
+    fn stream_fallbacks(&self) -> Vec<(String, Arc<dyn Llm>)> {
+        self.aktuell().stream_fallbacks()
     }
 
     fn label_override(&self) -> Option<String> {
@@ -243,6 +310,24 @@ impl Llm for SwitchLlm {
 
 #[cfg(feature = "openai")]
 pub use openai::{azure_from_env, openai_from_env, openai_responses_from_env, OpenAiLlm, WireApi};
+
+pub(crate) fn overload_kind(kind: &str) -> bool {
+    matches!(
+        kind,
+        "overloaded" | "overloaded_error" | "rate_limit_error" | "rate_limit_exceeded"
+    )
+}
+
+#[cfg(feature = "openai")]
+fn fallback_names(primary: &str, list: &str) -> Vec<String> {
+    let mut names = Vec::new();
+    for name in list.split(',').map(str::trim) {
+        if !name.is_empty() && name != primary && !names.iter().any(|n| n == name) {
+            names.push(name.to_owned());
+        }
+    }
+    names
+}
 
 #[cfg(feature = "openai")]
 fn token_limit(name: &str, raw: &str) -> Result<Option<u64>, String> {
@@ -601,7 +686,7 @@ mod openai {
         (AZURE_OPENAI_*, --provider azure) nicht abgebildet. Entweder --wire-api chat \
         oder --provider openai mit OPENAI_BASE_URL auf die /openai/v1-Wurzel des Endpunkts";
 
-    #[derive(Debug, Default, PartialEq, serde::Serialize)]
+    #[derive(Clone, Debug, Default, PartialEq, serde::Serialize)]
     pub(super) struct RequestOptions {
         max_output_tokens: Option<u64>,
         temperature: Option<f64>,
@@ -662,6 +747,7 @@ mod openai {
 
     /// Wickelt einen OpenAI-kompatiblen Endpunkt + Modell/Deployment.
     pub struct OpenAiLlm {
+        fallbacks: Vec<(String, Arc<dyn Llm>)>,
         /// OpenAI/kompatibel: die API-Wurzel (z. B. `https://api.openai.com/v1`),
         /// den Pfad des Leitungsformats hängt [`OpenAiLlm::endpoint`] an. Azure:
         /// die vollständige Deployment-URL (nur Chat Completions).
@@ -679,6 +765,11 @@ mod openai {
         response_format: Option<Value>,
         request_options: RequestOptions,
         reasoning_effort: Option<(String, &'static str)>,
+        /// `reasoning.summary` for the Responses API (`OPENAI_REASONING_SUMMARY`,
+        /// e.g. `auto`). Opt-in: some accounts must be verified before they may
+        /// request summaries and get a 400 otherwise. Not part of
+        /// [`Llm::cache_identity`]: it changes what is shown, not the answer.
+        reasoning_summary: Option<String>,
         /// Gesetzt, sobald der Endpunkt Function-Tools nur ohne Reasoning annimmt
         /// (siehe [`Failure::names_effort_400`]); ab dann geht `reasoning_effort: "none"` mit.
         no_reasoning: AtomicBool,
@@ -695,8 +786,40 @@ mod openai {
     }
 
     impl OpenAiLlm {
+        /// Apply the CLI fallback list after schema, wire and effort selection.
+        pub(crate) fn with_env_fallbacks(mut self) -> Self {
+            let key = if self.azure {
+                "AZURE_OPENAI_FALLBACK_DEPLOYMENTS"
+            } else {
+                "OPENAI_FALLBACK_MODELS"
+            };
+            for name in fallback_names(&self.model, &std::env::var(key).unwrap_or_default()) {
+                let mut other = if self.azure {
+                    match azure_for_deployment(Some(&name)) {
+                        Ok(llm) => llm,
+                        Err(e) => {
+                            eprintln!("[WARN] Skipping fallback deployment: {e}");
+                            continue;
+                        }
+                    }
+                } else {
+                    let mut llm = Self::new(self.base.clone(), false, &self.api_key, &name);
+                    llm.query.clone_from(&self.query);
+                    llm
+                };
+                other.wire = self.wire;
+                other.request_options = self.request_options.clone();
+                other.response_format.clone_from(&self.response_format);
+                other.reasoning_effort.clone_from(&self.reasoning_effort);
+                other.reasoning_summary.clone_from(&self.reasoning_summary);
+                self.fallbacks.push((other.label(), Arc::new(other)));
+            }
+            self
+        }
+
         fn new(base: String, azure: bool, api_key: &str, model: &str) -> Self {
             OpenAiLlm {
+                fallbacks: Vec::new(),
                 base,
                 query: String::new(),
                 azure,
@@ -705,6 +828,7 @@ mod openai {
                 response_format: None,
                 request_options: RequestOptions::default(),
                 reasoning_effort: None,
+                reasoning_summary: None,
                 no_reasoning: AtomicBool::new(false),
                 wire: WireApi::Chat,
                 switched_to_responses: AtomicBool::new(false),
@@ -833,6 +957,10 @@ mod openai {
         fn with_env_settings(mut self) -> Result<Self, String> {
             let effort = std::env::var("OPENAI_REASONING_EFFORT").ok();
             self.set_reasoning_effort(effort.as_deref(), "OPENAI_REASONING_EFFORT");
+            self.reasoning_summary = std::env::var("OPENAI_REASONING_SUMMARY")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
             self.request_options = RequestOptions::from_env()?;
             Ok(self)
         }
@@ -888,6 +1016,9 @@ mod openai {
                     self.response_format.as_ref(),
                     stream,
                 );
+                if let Some(summary) = self.reasoning_summary.as_ref().filter(|_| stream) {
+                    body["reasoning"]["summary"] = json!(summary);
+                }
                 self.request_options.apply(&mut body, wire);
                 return body;
             }
@@ -1173,12 +1304,17 @@ mod openai {
             .then(|| CONTENT_FILTER_ERROR.to_string())
     }
 
-    /// Ein Fehlerobjekt (`type`/`code`, `message`) mitten im Stream → Meldung,
-    /// für Chat Completions und die Responses API gleich.
+    /// Keep a specific overload code even if the outer type is generic.
+    /// The error prefix is part of the stream retry contract.
     pub(super) fn error_in_stream(e: &Value) -> String {
+        let code = e["code"].as_str();
+        let kind = code
+            .filter(|c| overload_kind(c))
+            .or(e["type"].as_str())
+            .or(code);
         format!(
             "Fehler im Stream ({}): {}",
-            e["type"].as_str().or(e["code"].as_str()).unwrap_or("?"),
+            kind.unwrap_or("?"),
             e["message"].as_str().unwrap_or("")
         )
     }
@@ -1230,10 +1366,19 @@ mod openai {
             delta: Delta {
                 content: delta["content"].as_str().map(String::from),
                 tool_calls,
+                thinking: chat_reasoning(delta),
             },
             usage: parse_usage(&v["usage"]),
             truncated: v["choices"][0]["finish_reason"] == "length",
         }
+    }
+
+    /// Compatible servers use either spelling and may send both fields.
+    fn chat_reasoning(delta: &Value) -> Option<String> {
+        ["reasoning_content", "reasoning"]
+            .iter()
+            .find_map(|key| delta[*key].as_str().filter(|s| !s.is_empty()))
+            .map(String::from)
     }
 
     /// Das `usage`-Objekt eines OpenAI-Chunks (kommt mit `include_usage` im
@@ -1266,6 +1411,10 @@ mod openai {
     }
 
     impl Llm for OpenAiLlm {
+        fn stream_fallbacks(&self) -> Vec<(String, Arc<dyn Llm>)> {
+            self.fallbacks.clone()
+        }
+
         fn label_override(&self) -> Option<String> {
             (self.wire == WireApi::Auto && self.wire() == WireApi::Responses).then(|| self.label())
         }
@@ -1284,25 +1433,37 @@ mod openai {
         }
 
         fn complete(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<Message, String> {
-            let (resp, wire) =
-                crate::agent::retry_request(crate::agent::DEFAULT_RETRY_BACKOFF_MS, || {
-                    self.send(messages, tools, false)
-                })?;
-            let v: Value = resp.into_json().map_err(|e| e.to_string())?;
+            self.complete_with_usage(messages, tools).0
+        }
+
+        fn complete_with_usage(&self, messages: &[Value], tools: Option<&[Value]>) -> MeteredReply {
+            let sent = crate::agent::retry_request(crate::agent::DEFAULT_RETRY_BACKOFF_MS, || {
+                self.send(messages, tools, false)
+            });
+            let (resp, wire) = match sent {
+                Ok(sent) => sent,
+                Err(e) => return (Err(e), None),
+            };
+            let v: Value = match resp.into_json() {
+                Ok(v) => v,
+                Err(e) => return (Err(e.to_string()), None),
+            };
             if wire == WireApi::Responses {
-                return responses::message(&v);
+                return (responses::message(&v), responses::parse_usage(&v["usage"]));
             }
+            let usage = parse_usage(&v["usage"]);
             // Same contract as the stream: an `error` object in a 200 body or
             // `finish_reason: "content_filter"` is a failure, not an empty answer
             // (a dropped compaction summary would otherwise look like success).
             if let Some(e) = stream_error(&v) {
-                return Err(e);
+                return (Err(e), usage);
             }
             let msg = &v["choices"][0]["message"];
-            Ok(Message {
+            let reply = Message {
                 content: msg["content"].as_str().map(String::from),
                 tool_calls: msg["tool_calls"].as_array().cloned().unwrap_or_default(),
-            })
+            };
+            (Ok(reply), usage)
         }
 
         fn stream(
@@ -1323,11 +1484,15 @@ mod openai {
     /// `OPENAI_WIRE_API=responses` (auch über `--wire-api`) ist hier ein Fehler:
     /// der Azure-Pfad spricht nur Chat Completions.
     pub fn azure_from_env() -> Result<OpenAiLlm, String> {
+        azure_for_deployment(None)
+    }
+
+    fn azure_for_deployment(deployment: Option<&str>) -> Result<OpenAiLlm, String> {
         let get = |k: &str| std::env::var(k).map_err(|_| format!("env-Variable {k} fehlt"));
         let llm = OpenAiLlm::azure(
             &get("AZURE_OPENAI_ENDPOINT")?,
             &get("AZURE_OPENAI_API_KEY")?,
-            &get("AZURE_OPENAI_DEPLOYMENT")?,
+            &deployment.map_or_else(|| get("AZURE_OPENAI_DEPLOYMENT"), |d| Ok(d.to_owned()))?,
             &std::env::var("AZURE_OPENAI_API_VERSION").unwrap_or_else(|_| "2024-10-21".to_string()),
         );
         llm.with_wire_api(WireApi::from_env()?)?.with_env_settings()
@@ -1657,6 +1822,58 @@ mod openai {
             assert_eq!(body["messages"][0]["content"], "Hallo");
         }
 
+        /// `complete_with_usage` reads the usage of both reply shapes, in the
+        /// same fields the stream reads.
+        #[test]
+        fn complete_with_usage_reads_usage_of_both_wires() {
+            let reply = json!({
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": "R"}]}],
+                "usage": {"input_tokens": 30, "output_tokens": 4, "input_tokens_details": {"cached_tokens": 20}},
+            });
+            let (root, server) = serve_once("application/json", reply.to_string());
+            let llm = responses(OpenAiLlm::compatible(&root, "", "m"));
+            let (msg, usage) = llm.complete_with_usage(&ask(), None);
+            let msg = msg.unwrap();
+            server.join().unwrap();
+            assert_eq!(msg.content.as_deref(), Some("R"));
+            assert_eq!(
+                usage,
+                Some(Usage {
+                    input_tokens: 30,
+                    output_tokens: 4,
+                    cached_input_tokens: 20,
+                })
+            );
+
+            let reply = json!({
+                "choices": [{"message": {"content": "C"}}],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 7, "prompt_tokens_details": {"cached_tokens": 100}},
+            });
+            let (root, server) = serve_once("application/json", reply.to_string());
+            let llm = OpenAiLlm::compatible(&root, "", "m");
+            let (msg, usage) = llm.complete_with_usage(&ask(), None);
+            let msg = msg.unwrap();
+            server.join().unwrap();
+            assert_eq!(msg.content.as_deref(), Some("C"));
+            assert_eq!(
+                usage,
+                Some(Usage {
+                    input_tokens: 120,
+                    output_tokens: 7,
+                    cached_input_tokens: 100,
+                })
+            );
+
+            // A server without usage: no usage, no error.
+            let reply = json!({"choices": [{"message": {"content": "C"}}]});
+            let (root, server) = serve_once("application/json", reply.to_string());
+            let llm = OpenAiLlm::compatible(&root, "", "m");
+            let (msg, usage) = llm.complete_with_usage(&ask(), None);
+            assert!(msg.is_ok());
+            server.join().unwrap();
+            assert_eq!(usage, None);
+        }
+
         /// `complete` retries a transient status like the stream path does.
         #[test]
         fn complete_retries_transient_status() {
@@ -1704,6 +1921,28 @@ mod openai {
             let err = llm.complete(&ask(), None).unwrap_err();
             server.join().unwrap();
             assert!(err.contains("content_filter"), "{err}");
+        }
+
+        /// A filtered reply is an error, but its usage still comes back.
+        #[test]
+        fn complete_with_usage_keeps_usage_of_a_filtered_reply() {
+            let reply = json!({
+                "choices": [{"message": {"content": "Der Anfang"}, "finish_reason": "content_filter"}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 3},
+            });
+            let (root, server) = serve_once("application/json", reply.to_string());
+            let llm = OpenAiLlm::compatible(&root, "", "m");
+            let (reply, usage) = llm.complete_with_usage(&ask(), None);
+            server.join().unwrap();
+            assert!(reply.unwrap_err().contains("content_filter"));
+            assert_eq!(
+                usage,
+                Some(Usage {
+                    input_tokens: 50,
+                    output_tokens: 3,
+                    cached_input_tokens: 0,
+                })
+            );
         }
 
         fn stream_text(llm: &OpenAiLlm) -> String {
@@ -2205,6 +2444,42 @@ mod openai {
             let out = chunks_aus(&[r#"data: {"choices":[{"delta":{"content":"A"}}]}"#]);
             assert_eq!(out.len(), 2);
             assert!(out[1].as_ref().unwrap_err().contains("ohne '[DONE]'"));
+        }
+
+        /// Compatible servers send reasoning as `reasoning_content` or
+        /// `reasoning`; both become thinking, never answer text.
+        #[test]
+        fn chat_reasoning_fields_become_thinking() {
+            let c = parse_delta(r#"{"choices":[{"delta":{"reasoning_content":"hm"}}]}"#).unwrap();
+            assert_eq!(c.delta.thinking.as_deref(), Some("hm"));
+            assert!(c.delta.content.is_none());
+            let c = parse_delta(r#"{"choices":[{"delta":{"reasoning_content":"","reasoning":"so","content":"A"}}]}"#).unwrap();
+            assert_eq!(c.delta.content.as_deref(), Some("A"));
+            assert_eq!(c.delta.thinking.as_deref(), Some("so"));
+            let c = parse_delta(r#"{"choices":[{"delta":{"content":"A"}}]}"#).unwrap();
+            assert!(c.delta.thinking.is_none());
+        }
+
+        /// `OPENAI_REASONING_SUMMARY` asks the Responses API for summaries,
+        /// next to an effort if there is one; Chat Completions never gets it.
+        #[test]
+        fn reasoning_summary_goes_only_to_the_responses_api() {
+            let mut llm = responses(OpenAiLlm::openai("k", "m"));
+            assert!(llm.body(&[], None, true).get("reasoning").is_none());
+            llm.reasoning_summary = Some("auto".into());
+            assert!(llm.body(&[], None, false).get("reasoning").is_none());
+            assert_eq!(
+                llm.body(&[], None, true)["reasoning"],
+                json!({"summary": "auto"})
+            );
+            llm.set_reasoning_effort(Some("high"), "--reasoning-effort");
+            assert_eq!(
+                llm.body(&[], None, true)["reasoning"],
+                json!({"effort": "high", "summary": "auto"})
+            );
+            let mut chat = OpenAiLlm::openai("k", "m");
+            chat.reasoning_summary = Some("auto".into());
+            assert!(chat.body(&[], None, true).get("reasoning").is_none());
         }
     }
 }
