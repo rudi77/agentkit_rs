@@ -104,7 +104,7 @@ pub fn draw_app(app: &mut App, f: &mut Frame) {
 /// Berechnet die benötigte Höhe der Live-Aktivitätszone direkt über dem Composer.
 fn activity_height(app: &App) -> u16 {
     let mut h = 0u16;
-    if app.running.is_some() || app.starting.is_some() || app.shell_running.is_some() {
+    if app.is_busy() {
         h += 1; // Spinner-Zeile
         if !app.aktiv.is_empty() {
             h += 1 + app.aktiv.len().min(AKTIV_MAX) as u16; // "Sub-Agenten (N)" + Zeilen
@@ -170,6 +170,12 @@ fn draw_header(app: &App, f: &mut Frame, area: Rect) {
         None if app.starting.is_some() => {
             right.push(Span::styled(
                 format!("{spinner} startet …"),
+                bold(t.warning),
+            ));
+        }
+        None if app.mcp_retry.is_some() => {
+            right.push(Span::styled(
+                format!("{spinner} MCP retry …"),
                 bold(t.warning),
             ));
         }
@@ -384,6 +390,15 @@ fn draw_activity(app: &App, f: &mut Frame, area: Rect) {
             format!("  {spinner} Initialisiere Agent & Werkzeuge …"),
             bold(t.accent),
         )));
+    } else if let Some(retry) = &app.mcp_retry {
+        let status_txt = if retry.cancelled {
+            format!("  {spinner} MCP handshake finishes in the background …")
+        } else {
+            format!("  {spinner} Connecting MCP servers again …")
+        };
+        let left = vec![Span::styled(status_txt, bold(t.warning))];
+        let right = vec![Span::styled("Esc cancel  ", fg(t.muted))];
+        lines.push(split_left_right(left, right, usize::from(area.width)));
     }
 
     // Laufende Sub-Agenten / Schwarm-Mitglieder als ruhiger Baum.
@@ -462,7 +477,7 @@ fn draw_composer(app: &App, f: &mut Frame, area: Rect, lay: InputLayout) {
         t.cyan
     } else if app.plan_mode {
         t.violet
-    } else if app.running.is_some() || app.shell_running.is_some() {
+    } else if app.running.is_some() || app.shell_running.is_some() || app.mcp_retry.is_some() {
         t.border
     } else {
         t.border_active
@@ -485,7 +500,7 @@ fn draw_composer(app: &App, f: &mut Frame, area: Rect, lay: InputLayout) {
     if app.input.is_empty() {
         let placeholder = if app.pending_plan.is_some() {
             "Plan freigeben: [1] auto · [2] mit Rückfrage · [n] verwerfen · oder Feedback …"
-        } else if app.running.is_some() || app.starting.is_some() || app.shell_running.is_some() {
+        } else if app.is_busy() {
             "Nächsten Auftrag vormerken (Enter) oder Esc zum Abbrechen …"
         } else if app.plan_mode {
             "Aufgabe zum Planen beschreiben (Shift+Tab verlässt Plan-Modus) …"

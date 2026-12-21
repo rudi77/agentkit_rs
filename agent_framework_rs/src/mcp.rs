@@ -1337,9 +1337,11 @@ pub struct McpServer {
     /// read would allocate and sort the list again. A server connected by a
     /// retry keeps its names in `late`.
     tool_names: Vec<String>,
-    /// Whether the start configuration wanted this server on. A retry that
-    /// connects it switches it on only then.
-    wanted: bool,
+    /// Whether this server should be on: the start configuration's choice,
+    /// until the user switches it ([`McpHub::set_enabled`]). A retry that
+    /// connects it switches it on only then, and the retry before a run
+    /// skips it otherwise. Atomic like `enabled`.
+    wanted: AtomicBool,
     /// The session of a retry that connected the server after a failed start.
     /// Set at most once, so readers get plain references like for `client`.
     late: OnceLock<LateConnect>,
@@ -1380,6 +1382,10 @@ pub struct McpRetry {
     /// From [`McpHub::retry_before_run`]: its tools are there for the run
     /// that starts now, not only from the next turn.
     pub before_run: bool,
+    /// How many of its tools the agent gets after the rewire: its `tools`
+    /// allowlist and the hub's tool filter ([`McpHub::retain_tools`]) applied.
+    /// 0 unless connected and switched on.
+    pub tools: usize,
 }
 
 impl McpRetry {
@@ -1392,6 +1398,10 @@ impl McpRetry {
     pub fn message(&self) -> String {
         let name = &self.server;
         match &self.outcome {
+            Ok(true) if self.tools == 0 => format!(
+                "MCP server '{name}' connected on retry, but none of its tools is active \
+                 (tool allowlist or tool filter)."
+            ),
             Ok(true) if self.before_run => format!(
                 "MCP server '{name}' connected on retry; its tools are available in this run."
             ),
@@ -1464,16 +1474,32 @@ impl McpServer {
         self.enabled.store(on, Ordering::Relaxed);
     }
 
-    /// Whether [`McpHub::retry_before_run`] would try this server: not
-    /// connected, wanted by the start configuration, not tried before a run
-    /// yet, below the bound and no retry running.
+    /// Whether [`McpHub::retry_before_run`] would try this server: failed at
+    /// start, not connected, wanted on, not tried before a run yet, below the
+    /// bound and no retry running.
     fn due_before_run(&self) -> bool {
         let retry = self.retry.lock().unwrap();
-        !self.is_connected()
-            && self.wanted
+        self.due_before_run_locked(&retry)
+    }
+
+    fn due_before_run_locked(&self, retry: &RetryState) -> bool {
+        self.error.is_some()
+            && !self.is_connected()
+            && self.wanted.load(Ordering::Relaxed)
             && !retry.before_run_used
             && !retry.running
             && retry.attempts < MAX_CONNECT_RETRIES
+    }
+
+    /// Checks [`McpServer::due_before_run`] and marks the retry before a run
+    /// used under one lock, so two callers never both take it.
+    fn take_before_run(&self) -> bool {
+        let mut retry = self.retry.lock().unwrap();
+        let due = self.due_before_run_locked(&retry);
+        if due {
+            retry.before_run_used = true;
+        }
+        due
     }
 
     /// Takes the next retry slot. `Err` when the server is connected, a retry
@@ -1504,8 +1530,15 @@ impl McpServer {
     /// Connects again after a claimed slot ([`McpServer::claim_retry`]) and
     /// stores the result. On success the server joins with the same rules as
     /// at start: active set from the allowlist, on only when it was wanted.
-    fn reconnect(&self, approve: Option<&ApproveFn>) -> Result<bool, String> {
+    ///
+    /// `approval` is the hub's restart approval. It is read only after the
+    /// handshake and held while the client is stored, so a
+    /// [`McpHub::set_restart_approval`] during the handshake either is seen
+    /// here or finds the client already stored. Lock order: approval, then
+    /// `retry`.
+    fn reconnect(&self, approval: &Mutex<Option<ApproveFn>>) -> Result<bool, String> {
         let result = MCPClient::connect_spec(&self.spec);
+        let approve = approval.lock().unwrap();
         let mut retry = self.retry.lock().unwrap();
         retry.running = false;
         let client = match result {
@@ -1524,7 +1557,7 @@ impl McpServer {
                 return Err(e);
             }
         };
-        if let Some(approve) = approve {
+        if let Some(approve) = approve.as_ref() {
             client.set_restart_approval(approve.clone());
         }
         let tool_names = tool_names_of(&client.tools);
@@ -1533,8 +1566,18 @@ impl McpServer {
         retry.error = None;
         // Only one retry runs at a time (`running`), so the cell is empty here.
         let _ = self.late.set(LateConnect { client, tool_names });
-        self.set(self.wanted);
-        Ok(self.wanted)
+        let on = self.wanted.load(Ordering::Relaxed);
+        self.set(on);
+        Ok(on)
+    }
+
+    /// A retry's handshake panicked: frees the slot it claimed.
+    fn retry_crashed(&self) -> String {
+        let e = "connect crashed (panic in the handshake)".to_string();
+        let mut retry = self.retry.lock().unwrap_or_else(|p| p.into_inner());
+        retry.running = false;
+        retry.error = Some(e.clone());
+        e
     }
 }
 
@@ -1684,7 +1727,7 @@ impl McpHub {
                 error,
                 active_tools: Mutex::new(aktiv),
                 tool_names: angeboten,
-                wanted: want,
+                wanted: AtomicBool::new(want),
                 late: OnceLock::new(),
                 retry: Mutex::new(RetryState::default()),
             });
@@ -1832,14 +1875,18 @@ impl McpHub {
     /// passes its `run_shell` approval. Agents sharing one hub share this
     /// setting: the latest call wins.
     pub fn set_restart_approval(&self, approve: ApproveFn) {
+        // Held while the clients get it, see `McpServer::reconnect`.
+        let mut current = self.restart_approval.lock().unwrap();
         for client in self.servers.iter().filter_map(McpServer::connection) {
             client.set_restart_approval(approve.clone());
         }
-        *self.restart_approval.lock().unwrap() = Some(approve);
+        *current = Some(approve);
     }
 
     /// Tries again to connect the server `name`, or with `None` every server
-    /// that is not connected, in parallel like [`McpHub::connect`]. For the
+    /// that failed at start and is not connected, in parallel like
+    /// [`McpHub::connect`]. A server the start did not try (not wanted and
+    /// `connect_all` off) is not a retry and is left alone. For the
     /// explicit `/mcp retry` of REPL and TUI: the user's command is the
     /// approval, as the start of agentkit is for the first connect. At most
     /// [`MAX_CONNECT_RETRIES`] attempts per server and session; a running
@@ -1852,9 +1899,21 @@ impl McpHub {
                 let s = self
                     .find(name)
                     .ok_or_else(|| format!("unknown MCP server '{name}'"))?;
+                if s.is_connected() {
+                    return Err(format!("MCP server '{name}' is already connected"));
+                }
+                if s.error.is_none() {
+                    return Err(format!(
+                        "MCP server '{name}' was not started in this session; nothing to retry"
+                    ));
+                }
                 vec![s]
             }
-            None => self.servers.iter().filter(|s| !s.is_connected()).collect(),
+            None => self
+                .servers
+                .iter()
+                .filter(|s| s.error.is_some() && !s.is_connected())
+                .collect(),
         };
         Ok(self.reconnect_all(&servers, false))
     }
@@ -1879,8 +1938,7 @@ impl McpHub {
         };
         let mut approved = Vec::new();
         let mut results = Vec::new();
-        for s in self.servers.iter().filter(|s| s.due_before_run()) {
-            s.retry.lock().unwrap().before_run_used = true;
+        for s in self.servers.iter().filter(|s| s.take_before_run()) {
             let line = s
                 .spec
                 .url()
@@ -1891,6 +1949,7 @@ impl McpHub {
                     server: s.name().to_string(),
                     outcome: Err(format!("retry not approved: {line}")),
                     before_run: true,
+                    tools: 0,
                 }),
                 _ => approved.push(s),
             }
@@ -1901,27 +1960,50 @@ impl McpHub {
 
     /// Runs one retry per server in parallel, results in server order.
     fn reconnect_all(&self, servers: &[&McpServer], before_run: bool) -> Vec<McpRetry> {
-        let approve = self.restart_approval.lock().unwrap().clone();
-        std::thread::scope(|scope| {
+        let approval = &self.restart_approval;
+        let results: Vec<(&McpServer, Result<bool, String>)> = std::thread::scope(|scope| {
             let handles: Vec<_> = servers
                 .iter()
+                // Claimed here, so only a claimed slot can reach the panic
+                // path below.
                 .map(|s| {
-                    let approve = approve.as_ref();
-                    scope.spawn(move || s.claim_retry().and_then(|()| s.reconnect(approve)))
+                    s.claim_retry()
+                        .map(|()| scope.spawn(move || s.reconnect(approval)))
                 })
                 .collect();
             servers
                 .iter()
                 .zip(handles)
-                .map(|(s, h)| McpRetry {
-                    server: s.name().to_string(),
-                    outcome: h.join().unwrap_or_else(|_| {
-                        Err("connect crashed (panic in the handshake)".to_string())
-                    }),
-                    before_run,
+                .map(|(s, handle)| {
+                    let outcome =
+                        handle.and_then(|h| h.join().unwrap_or_else(|_| Err(s.retry_crashed())));
+                    (*s, outcome)
                 })
                 .collect()
-        })
+        });
+        let filter = self.tool_filter.lock().unwrap().clone();
+        results
+            .into_iter()
+            .map(|(s, outcome)| McpRetry {
+                server: s.name().to_string(),
+                tools: match outcome {
+                    Ok(true) => s
+                        .active_tools
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .filter(|t| {
+                            filter.as_ref().map_or(true, |keep| {
+                                keep(&format!("{}{t}", mcp_prefix(&s.spec.name)))
+                            })
+                        })
+                        .count(),
+                    _ => 0,
+                },
+                outcome,
+                before_run,
+            })
+            .collect()
     }
 
     /// Lässt jedes künftige [`rewire`] die zerstörerischen Tools sperren wie
@@ -1959,6 +2041,8 @@ impl McpHub {
             return Err(format!("'{name}' ist nicht verbunden{why}"));
         }
         s.set(on);
+        // The user's choice now decides whether a retry switches it on.
+        s.wanted.store(on, Ordering::Relaxed);
         Ok(on)
     }
 
@@ -3746,6 +3830,7 @@ done"#;
                 server: "late".to_string(),
                 outcome: Err("retry not approved: agentkit-test-no-such-mcp-server-331".into()),
                 before_run: true,
+                tools: 0,
             }]
         );
         assert!(!hub.retry_before_run_due(), "not asked again");
@@ -3771,6 +3856,7 @@ done"#;
             server: "git".to_string(),
             outcome,
             before_run,
+            tools: 2,
         };
         assert_eq!(
             retry(Ok(true), false).message(),
@@ -3789,6 +3875,69 @@ done"#;
             retry(Err("boom".into()), false).message(),
             "MCP server 'git' is still not connected: boom"
         );
+        let none_active = McpRetry {
+            tools: 0,
+            ..retry(Ok(true), false)
+        };
+        assert_eq!(
+            none_active.message(),
+            "MCP server 'git' connected on retry, but none of its tools is active (tool \
+             allowlist or tool filter)."
+        );
+    }
+
+    #[test]
+    fn retry_leaves_servers_the_start_did_not_try() {
+        let server = spec("idle", "agentkit-test-no-such-mcp-server-331");
+        let hub = McpHub::connect(vec![server], |_| false, false);
+        assert!(hub.servers[0].error.is_none() && !hub.servers[0].is_connected());
+        assert!(hub.retry(None).unwrap().is_empty());
+        assert_eq!(
+            hub.retry(Some("idle")).unwrap_err(),
+            "MCP server 'idle' was not started in this session; nothing to retry"
+        );
+        let (yes, lines, _) = approval_log();
+        hub.set_restart_approval(yes);
+        assert!(!hub.retry_before_run_due());
+        assert!(hub.retry_before_run().is_empty());
+        assert!(lines.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn switching_a_failed_server_off_keeps_it_off() {
+        let hub = hub_with_missing_server(true);
+        hub.set_enabled("late", false).unwrap();
+        let (yes, lines, _) = approval_log();
+        hub.set_restart_approval(yes);
+        assert!(!hub.retry_before_run_due(), "the user switched it off");
+        assert!(hub.retry_before_run().is_empty());
+        assert!(lines.lock().unwrap().is_empty());
+    }
+
+    #[test]
+    fn a_crashed_handshake_frees_its_retry_slot() {
+        let hub = hub_with_missing_server(true);
+        let s = &hub.servers[0];
+        s.claim_retry().unwrap();
+        assert!(s.claim_retry().unwrap_err().contains("already running"));
+        let e = s.retry_crashed();
+        assert_eq!(s.last_error(), Some(e));
+        s.claim_retry().unwrap();
+    }
+
+    #[test]
+    fn retry_before_run_is_taken_once_by_concurrent_callers() {
+        let hub = hub_with_missing_server(true);
+        let (yes, lines, _) = approval_log();
+        hub.set_restart_approval(yes);
+        let taken: usize = std::thread::scope(|scope| {
+            let handles: Vec<_> = (0..4)
+                .map(|_| scope.spawn(|| hub.retry_before_run().len()))
+                .collect();
+            handles.into_iter().map(|h| h.join().unwrap()).sum()
+        });
+        assert_eq!(taken, 1);
+        assert_eq!(lines.lock().unwrap().len(), 1);
     }
 
     /// A stdio server that exits before the handshake until the file `$1.ready`
@@ -3839,6 +3988,7 @@ done"#;
         std::fs::remove_file(&ready).ok();
         assert_eq!(results.len(), 1);
         assert_eq!(results[0].outcome, Ok(true), "{:?}", results[0]);
+        assert_eq!(results[0].tools, 1, "allowlist [a]");
 
         let s = &hub.servers[0];
         assert!(s.is_connected() && s.is_enabled());
@@ -3868,8 +4018,8 @@ done"#;
         );
 
         assert_eq!(
-            hub.retry(Some("late")).unwrap()[0].outcome,
-            Err("MCP server 'late' is connected".to_string())
+            hub.retry(Some("late")).unwrap_err(),
+            "MCP server 'late' is already connected"
         );
         assert!(hub.retry(None).unwrap().is_empty());
         hub.set_tool_enabled("late", "b", true).unwrap();
@@ -3884,8 +4034,22 @@ done"#;
         let results = hub.retry(None).unwrap();
         std::fs::remove_file(&ready).ok();
         assert_eq!(results[0].outcome, Ok(false));
+        assert_eq!(results[0].tools, 0);
         assert!(hub.servers[0].is_connected() && !hub.servers[0].is_enabled());
         hub.set_enabled("late", true).unwrap();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn server_switched_off_after_a_failed_start_stays_off_after_its_retry() {
+        let (server, ready) = late_server("user_off", &[]);
+        let hub = McpHub::connect(vec![server], |_| true, true);
+        hub.set_enabled("late", false).unwrap();
+        std::fs::write(&ready, "").unwrap();
+        let results = hub.retry(None).unwrap();
+        std::fs::remove_file(&ready).ok();
+        assert_eq!(results[0].outcome, Ok(false));
+        assert!(hub.servers[0].is_connected() && !hub.servers[0].is_enabled());
     }
 
     #[test]

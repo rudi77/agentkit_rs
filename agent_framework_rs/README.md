@@ -1526,18 +1526,24 @@ has no tool list, so no call can reach it and no call starts it. It connects aga
 two ways, both before a run and never during one, so a run's tool list stays fixed:
 
 - **Explicitly:** `/mcp retry [<name>]` in the REPL and the TUI (TUI panel: `r`), for the
-  named server or every server that is not connected. The user's command is the approval.
+  named server or every server that failed at start and is not connected. The user's
+  command is the approval. A server the start did not try (library hub built without
+  `connect_all`) is not retried.
 - **Once before the next run:** when the user starts a task, every server that failed
-  at start and that the start configuration wanted on gets one retry, after the same
-  approval as a restart (command line shown, `-y` and the allow list apply; URL servers
-  start no local code and are not asked for). Without an approval callback nothing is
-  tried.
+  at start and that is meant to be on (the start configuration wanted it and the user did
+  not switch it off with `/mcp off`) gets one retry, after the same approval as a restart
+  (command line shown, `-y` and the allow list apply; URL servers start no local code and
+  are not asked for). Without an approval callback nothing is tried. The task's prompt and
+  strategy (plan mode) are fixed before the retry, so an answer to its approval cannot
+  change them. Esc or Ctrl+C (TUI), Ctrl-C (REPL) during the retry cancels the task; the
+  handshake itself runs to its end.
 
 Both count against one bound of three retries per server and session. A server that
 connects joins with the same rules as at start: its `tools` allowlist applies, and it is
-switched on only if the start configuration wanted it; the frontend rewires the agent,
-so its tools are there from the next turn (with the retry before a run: in that run) and
-a line tells the user. Nothing is replayed: no call to a never-connected server was ever
+switched on only if it is meant to be on; the frontend rewires the agent, so its tools are
+there from the next turn (with the retry before a run: in that run) and a line tells the
+user, or says that none of its tools is active when the allowlist or the tool filter
+leaves none. Nothing is replayed: no call to a never-connected server was ever
 sent. Library users call `McpHub::retry` and `McpHub::retry_before_run` and rewire
 afterwards; `McpServer::connection` and `McpServer::last_error` give the current state,
 while the fields `client` and `error` keep the result of the start. One-shot runs,

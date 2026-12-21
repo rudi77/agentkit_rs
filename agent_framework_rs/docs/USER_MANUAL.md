@@ -659,10 +659,12 @@ live. In the TUI, **F2** opens the MCP panel.
 
 A server that failed to start (command missing, crash or timeout in the handshake) can be
 connected again without restarting agentkit: `/mcp retry [<name>]` in the REPL or the TUI
-(TUI panel: `r` on the selected server). Before the next task each such server also gets one
-automatic retry, after the same approval as a shell command. At most three retries per
-server and session; a server that connects is used from the next turn on, and agentkit tells
-you so.
+(TUI panel: `r` on the selected server). Before the next task, each such server that is
+meant to be on (not `"disabled"`, inside an `--mcp` list, not switched off with `/mcp off`)
+also gets one automatic retry, after the same approval as a shell command; without an
+approval prompt (demo mode) there is none. Esc or Ctrl+C during that retry cancels the
+task. At most three retries per server and session; a server that connects is used from
+the next turn on, and agentkit tells you so.
 
 ### Tool-Filter: nur einen Teil der Werkzeuge eines Servers laden
 

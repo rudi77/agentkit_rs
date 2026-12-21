@@ -3,6 +3,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
 use agentkit::coding::CodingTools;
@@ -16,7 +17,7 @@ use super::ausfuehren::{build_dummy, run_task, TokenBudget, TraceSink};
 use super::freigabe::{handle_permissions, Permissions};
 use super::render::{abbrev, notify, Renderer, NOTIFY_AFTER};
 use super::sitzung::{print_sessions, save_session};
-use super::Pal;
+use super::{Pal, CURRENT_CANCEL, INT_COUNT};
 
 /// `/add-dir` und `/workspace` — die Logik liegt in [`agentkit::workspaces`]
 /// (geteilt mit dem TUI), hier werden nur die Zeilen gezeigt.
@@ -279,8 +280,9 @@ fn repl_dispatch(user: &str, agent: &mut Agent, renderer: &mut Renderer, ctx: &R
         return true;
     };
     // Before the run, so its tool list stays fixed while it runs.
-    let retried = ctx.hub.retry_before_run();
-    report_mcp_retries(&retried, agent, ctx.hub, ctx.mcp_base, pal);
+    if ctx.hub.retry_before_run_due() && !repl_retry_before_run(agent, ctx) {
+        return true;
+    }
     // Agent kurz herausnehmen, auf dem Worker laufen lassen, zurückholen.
     let vorher = agentkit::context_report(agent).total;
     let start = std::time::Instant::now();
@@ -1119,6 +1121,24 @@ fn handle_mcp(rest: &[&str], agent: &mut Agent, hub: &McpHub, mcp_base: &ToolReg
             pal.yellow, pal.reset
         ),
     }
+}
+
+/// The MCP retry before a run ([`McpHub::retry_before_run`]), stoppable with
+/// Ctrl-C like the run itself: the handshake cannot be interrupted and runs to
+/// its end, but the task then does not start. `false` = cancelled.
+fn repl_retry_before_run(agent: &mut Agent, ctx: &ReplCtx) -> bool {
+    let cancel = agentkit::new_cancel();
+    *CURRENT_CANCEL.lock().unwrap() = Some(cancel.clone());
+    let retried = ctx.hub.retry_before_run();
+    *CURRENT_CANCEL.lock().unwrap() = None;
+    report_mcp_retries(&retried, agent, ctx.hub, ctx.mcp_base, ctx.pal);
+    if !cancel.load(Ordering::Relaxed) {
+        return true;
+    }
+    // As after a cancelled run: the next Ctrl-C at the prompt counts as the first.
+    INT_COUNT.store(0, Ordering::SeqCst);
+    println!("{}⏸ Task cancelled.{}", ctx.pal.yellow, ctx.pal.reset);
+    false
 }
 
 /// Prints the results of MCP connect retries and rewires the agent when a
