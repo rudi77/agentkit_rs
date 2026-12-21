@@ -23,7 +23,7 @@ use crate::background::{render_finished, Background, Finished};
 #[cfg(feature = "ctxman")]
 use crate::context::ManagedContext;
 use crate::events::*;
-use crate::llm::{Chunk, ChunkStream, Llm, Message, Usage};
+use crate::llm::{Chunk, ChunkStream, Llm, Message, MeteredReply, Usage};
 use crate::memory::{
     count_tokens_text, kuerze_mitte, kuerze_tool_call, tool_call_complete, ShortTermMemory,
     TRUNCATE_LIMIT,
@@ -714,19 +714,16 @@ impl<'a> UsageMeter<'a> {
 
 impl Llm for UsageMeter<'_> {
     fn complete(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<Message, String> {
-        self.complete_with_usage(messages, tools).map(|(m, _)| m)
+        self.complete_with_usage(messages, tools).0
     }
 
-    fn complete_with_usage(
-        &self,
-        messages: &[Value],
-        tools: Option<&[Value]>,
-    ) -> Result<(Message, Option<Usage>), String> {
-        let (reply, usage) = self.llm.complete_with_usage(messages, tools)?;
+    fn complete_with_usage(&self, messages: &[Value], tools: Option<&[Value]>) -> MeteredReply {
+        let (reply, usage) = self.llm.complete_with_usage(messages, tools);
+        // Also for a failed reply: the provider billed it.
         if let Some(u) = usage {
             self.seen.lock().unwrap_or_else(|e| e.into_inner()).push(u);
         }
-        Ok((reply, usage))
+        (reply, usage)
     }
 
     fn stream(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<ChunkStream, String> {
@@ -1183,6 +1180,11 @@ impl Agent {
         }
         self.complete_usage_melden(on_event);
         on_event(self.context_snapshot_event(-1, "", Some(step)));
+        // A listener may press stop on that usage (`--token-limit`): then no
+        // further billable request goes out.
+        if stopped(cancel) {
+            return Err(self.abbrechen("before the model call".into(), &[], on_event));
+        }
 
         let request_messages: &[Value] = ctx_messages.as_deref().unwrap_or(&self.memory.messages);
         let mut antwort = self.modell_fragen(request_messages, cancel, on_event);

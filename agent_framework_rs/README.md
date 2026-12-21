@@ -778,12 +778,15 @@ sonst:
   Agent), im TUI (Titelzeile) und in der CLI (Bilanzzeile, `--token-limit N` bricht
   kooperativ über den Stop-Knopf ab; `--usage-file DATEI` schreibt die Summe als JSON). Ein Ereignistyp statt `structured`, weil jedes
   Frontend ihn auswertet. Bewusst **keine** Kostenschätzung in Geld: die bräuchte eine
-  Preistabelle, die beim nächsten Preisschritt falsch wäre. Die nicht gestreamten
-  `complete()`-Calls (Kompaktierung, Fact-Extraction) zählen mit: sie laufen über
-  `Llm::complete_with_usage` (Default: kein Verbrauch, für Modelle ohne Angabe), und der
-  Agent meldet ihren Verbrauch als dasselbe `token_usage`-Ereignis — im Schritt der
-  Kompaktierung, ein `/compact` zwischen zwei Läufen im nächsten Lauf. Das Ereignis
-  unterscheidet sie nicht von Stream-Calls; das Format bleibt unverändert.
+  Preistabelle, die beim nächsten Preisschritt falsch wäre. Non-streamed `complete()`
+  calls (compaction, fact extraction) count too: they go through
+  `Llm::complete_with_usage` (default: no usage, for models that report none), also for
+  a reply that ends in an error (content filter, refusal). The agent emits their usage
+  as the same `token_usage` event, in the step of the compaction; a `/compact` between
+  two runs is reported by the next run. The event does not tell them apart from stream
+  calls and carries no model: with `--ctx-compaction-model`, the compaction model's
+  tokens are summed with the agent model's, and `--usage-file` names only the agent
+  model.
 - **Schema-Prüfung ohne Abhängigkeit** (`src/schema.rs`, kein Python-Pendant). `--schema`
   und `--check` der CLI prüfen die Antwort gegen die Teilmenge von JSON Schema, die
   Extraktions-Schemas tatsächlich nutzen (`type`, `enum`, `const`, `properties`,
@@ -974,7 +977,7 @@ Diese Optionen machen agentkit zu einem Baustein wie `grep`, `jq` oder `xargs`.
 | `--timeout DAUER` | Obergrenze der Laufzeit (`90`, `30s`, `5m`, `1h`). Danach wird der Lauf abgebrochen und endet mit Exit `124` wie bei `timeout(1)`. Reagiert er nach zwei Sekunden nicht, endet der Prozess hart. |
 | `-f DATEI` | Datei mit Namen als Kontext (`--- Datei: NAME ---`), mehrfach möglich. |
 | `-o DATEI` | Das Resultat geht in DATEI statt auf stdout. Die Datei wird erst beim ersten Schreiben angelegt, ein gescheiterter Lauf lässt sie also unverändert. |
-| `--usage-file DATEI` | Nach dem Lauf steht in DATEI nur der gemessene Token-Verbrauch als JSON: `{"model", "input_tokens", "cached_input_tokens", "output_tokens"}`, alle Agenten und Wiederholungen zusammen (bei `--each` alle Zeilen). Ohne Inhalte, anders als `--trace` — für Kostenabrechnung, wo kein Trace entstehen soll. Gilt für One-shot, `-p`, `--each` und `--patch`, nicht für REPL/TUI. `model` ist das tatsächlich gebaute Modell (auch aus Umgebung oder `.env`). Die Summe ist eine Untergrenze: nicht gestreamte Kompaktierungs-Calls fehlen. Eine vorhandene Datei wird zu Beginn gelöscht; endet der Lauf vor dem Schreiben (auch bei `--timeout` wird noch geschrieben), fehlt sie. |
+| `--usage-file DATEI` | Nach dem Lauf steht in DATEI nur der gemessene Token-Verbrauch als JSON: `{"model", "input_tokens", "cached_input_tokens", "output_tokens"}`, alle Agenten und Wiederholungen zusammen (bei `--each` alle Zeilen). Ohne Inhalte, anders als `--trace` — für Kostenabrechnung, wo kein Trace entstehen soll. Gilt für One-shot, `-p`, `--each` und `--patch`, nicht für REPL/TUI. `model` ist das tatsächlich gebaute Modell (auch aus Umgebung oder `.env`). Kompaktierungs- und Fact-Extraction-Calls zählen mit; ein eigenes Kompaktierungsmodell (`--ctx-compaction-model`) steht dabei nicht getrennt, seine Tokens zählen unter `model`. Eine vorhandene Datei wird zu Beginn gelöscht; endet der Lauf vor dem Schreiben (auch bei `--timeout` wird noch geschrieben), fehlt sie. |
 | `-q` | stderr ist komplett stumm, der Exit-Code trägt die Information. Shell-Befehle laufen nur mit `-y` oder über die allow-Liste, weil niemand eine Rückfrage sähe. |
 
 ```bash

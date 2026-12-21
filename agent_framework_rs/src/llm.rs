@@ -159,6 +159,10 @@ pub fn chunk_stream(chunks: Vec<Chunk>) -> ChunkStream {
     Box::new(chunks.into_iter().map(Ok))
 }
 
+/// The result of [`Llm::complete_with_usage`]: the reply (or its error) and
+/// the usage the provider reported for the call, if any.
+pub type MeteredReply = (Result<Message, String>, Option<Usage>);
+
 /// Der einzige Draht zum Modell. `Send + Sync`, damit Agenten über Threads laufen
 /// können (Worker-Threads, parallele Sub-Agents).
 pub trait Llm: Send + Sync {
@@ -169,14 +173,14 @@ pub trait Llm: Send + Sync {
     /// call. Compaction and fact extraction call this, so their tokens reach
     /// the same `token_usage` events and totals as streamed calls.
     ///
+    /// The usage stands next to the result, not inside it: a reply the
+    /// provider answered and billed can still be an error (content filter,
+    /// refusal), and its tokens count as well.
+    ///
     /// Default: `complete()` without usage, for models that report none.
     /// Wrappers must forward it, or the usage of the wrapped model is lost.
-    fn complete_with_usage(
-        &self,
-        messages: &[Value],
-        tools: Option<&[Value]>,
-    ) -> Result<(Message, Option<Usage>), String> {
-        self.complete(messages, tools).map(|m| (m, None))
+    fn complete_with_usage(&self, messages: &[Value], tools: Option<&[Value]>) -> MeteredReply {
+        (self.complete(messages, tools), None)
     }
 
     /// Derselbe Call streamend -> Iterator über Chunks (Deltas).
@@ -242,11 +246,7 @@ impl Llm for SwitchLlm {
         self.aktuell().complete(messages, tools)
     }
 
-    fn complete_with_usage(
-        &self,
-        messages: &[Value],
-        tools: Option<&[Value]>,
-    ) -> Result<(Message, Option<Usage>), String> {
+    fn complete_with_usage(&self, messages: &[Value], tools: Option<&[Value]>) -> MeteredReply {
         self.aktuell().complete_with_usage(messages, tools)
     }
 
@@ -1306,34 +1306,37 @@ mod openai {
         }
 
         fn complete(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<Message, String> {
-            self.complete_with_usage(messages, tools).map(|(m, _)| m)
+            self.complete_with_usage(messages, tools).0
         }
 
-        fn complete_with_usage(
-            &self,
-            messages: &[Value],
-            tools: Option<&[Value]>,
-        ) -> Result<(Message, Option<Usage>), String> {
-            let (resp, wire) =
-                crate::agent::retry_request(crate::agent::DEFAULT_RETRY_BACKOFF_MS, || {
-                    self.send(messages, tools, false)
-                })?;
-            let v: Value = resp.into_json().map_err(|e| e.to_string())?;
+        fn complete_with_usage(&self, messages: &[Value], tools: Option<&[Value]>) -> MeteredReply {
+            let sent = crate::agent::retry_request(crate::agent::DEFAULT_RETRY_BACKOFF_MS, || {
+                self.send(messages, tools, false)
+            });
+            let (resp, wire) = match sent {
+                Ok(sent) => sent,
+                Err(e) => return (Err(e), None),
+            };
+            let v: Value = match resp.into_json() {
+                Ok(v) => v,
+                Err(e) => return (Err(e.to_string()), None),
+            };
             if wire == WireApi::Responses {
-                return responses::message(&v).map(|m| (m, responses::parse_usage(&v["usage"])));
+                return (responses::message(&v), responses::parse_usage(&v["usage"]));
             }
+            let usage = parse_usage(&v["usage"]);
             // Same contract as the stream: an `error` object in a 200 body or
             // `finish_reason: "content_filter"` is a failure, not an empty answer
             // (a dropped compaction summary would otherwise look like success).
             if let Some(e) = stream_error(&v) {
-                return Err(e);
+                return (Err(e), usage);
             }
             let msg = &v["choices"][0]["message"];
             let reply = Message {
                 content: msg["content"].as_str().map(String::from),
                 tool_calls: msg["tool_calls"].as_array().cloned().unwrap_or_default(),
             };
-            Ok((reply, parse_usage(&v["usage"])))
+            (Ok(reply), usage)
         }
 
         fn stream(
@@ -1698,7 +1701,8 @@ mod openai {
             });
             let (root, server) = serve_once("application/json", reply.to_string());
             let llm = responses(OpenAiLlm::compatible(&root, "", "m"));
-            let (msg, usage) = llm.complete_with_usage(&ask(), None).unwrap();
+            let (msg, usage) = llm.complete_with_usage(&ask(), None);
+            let msg = msg.unwrap();
             server.join().unwrap();
             assert_eq!(msg.content.as_deref(), Some("R"));
             assert_eq!(
@@ -1716,7 +1720,8 @@ mod openai {
             });
             let (root, server) = serve_once("application/json", reply.to_string());
             let llm = OpenAiLlm::compatible(&root, "", "m");
-            let (msg, usage) = llm.complete_with_usage(&ask(), None).unwrap();
+            let (msg, usage) = llm.complete_with_usage(&ask(), None);
+            let msg = msg.unwrap();
             server.join().unwrap();
             assert_eq!(msg.content.as_deref(), Some("C"));
             assert_eq!(
@@ -1732,7 +1737,8 @@ mod openai {
             let reply = json!({"choices": [{"message": {"content": "C"}}]});
             let (root, server) = serve_once("application/json", reply.to_string());
             let llm = OpenAiLlm::compatible(&root, "", "m");
-            let (_, usage) = llm.complete_with_usage(&ask(), None).unwrap();
+            let (msg, usage) = llm.complete_with_usage(&ask(), None);
+            assert!(msg.is_ok());
             server.join().unwrap();
             assert_eq!(usage, None);
         }
@@ -1784,6 +1790,28 @@ mod openai {
             let err = llm.complete(&ask(), None).unwrap_err();
             server.join().unwrap();
             assert!(err.contains("content_filter"), "{err}");
+        }
+
+        /// A filtered reply is an error, but its usage still comes back.
+        #[test]
+        fn complete_with_usage_keeps_usage_of_a_filtered_reply() {
+            let reply = json!({
+                "choices": [{"message": {"content": "Der Anfang"}, "finish_reason": "content_filter"}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 3},
+            });
+            let (root, server) = serve_once("application/json", reply.to_string());
+            let llm = OpenAiLlm::compatible(&root, "", "m");
+            let (reply, usage) = llm.complete_with_usage(&ask(), None);
+            server.join().unwrap();
+            assert!(reply.unwrap_err().contains("content_filter"));
+            assert_eq!(
+                usage,
+                Some(Usage {
+                    input_tokens: 50,
+                    output_tokens: 3,
+                    cached_input_tokens: 0,
+                })
+            );
         }
 
         fn stream_text(llm: &OpenAiLlm) -> String {

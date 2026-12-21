@@ -186,14 +186,28 @@ impl CompactionModel for LlmCompactionModel {
         };
         let (reply, usage) = self
             .llm
-            .complete_with_usage(&[json!({"role": "user", "content": prompt})], None)
-            .map_err(CtxmanError::Compaction)?;
+            .complete_with_usage(&[json!({"role": "user", "content": prompt})], None);
+        // Also for a failed reply: the provider billed it.
         if let Some(usage) = usage {
-            self.usage.lock().unwrap().push(usage);
+            record_usage(&self.usage, usage);
         }
+        let reply = reply.map_err(CtxmanError::Compaction)?;
         Ok(CompactionResult {
             summary: reply.content.unwrap_or_default().trim().to_string(),
         })
+    }
+}
+
+/// Keeps `usage` for [`ManagedContext::take_usage`]. Bounded like the event
+/// buffer for callers that never take it; past the bound the two oldest
+/// entries are merged, so the total stays exact and only the per-call split
+/// of the oldest calls is lost.
+fn record_usage(buffer: &Mutex<Vec<Usage>>, usage: Usage) {
+    let mut buffer = buffer.lock().unwrap();
+    buffer.push(usage);
+    if buffer.len() > MAX_ABGEHOLT {
+        let oldest = buffer.remove(0);
+        buffer[0].add(&oldest);
     }
 }
 
@@ -793,6 +807,10 @@ impl ManagedContext {
     /// The usage of the compaction and fact-extraction calls since the last
     /// call, one entry per model call that reported usage; takes it. The agent
     /// emits each as a `token_usage` event, like the usage of a stream.
+    ///
+    /// The usage carries no model: with a separate compaction model
+    /// (`compaction_llm`), its tokens are counted with those of the agent's
+    /// model, and `--usage-file` names only the agent's model.
     pub fn take_usage(&self) -> Vec<Usage> {
         std::mem::take(&mut *self.usage.lock().unwrap())
     }
@@ -1170,6 +1188,29 @@ fn frozen_tokenizer(snapshot_path: &PathBuf) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Past the bound the oldest entries merge: fewer entries, same total.
+    #[test]
+    fn usage_buffer_is_bounded_and_keeps_the_total() {
+        let buffer = Mutex::new(Vec::new());
+        let one = Usage {
+            input_tokens: 3,
+            output_tokens: 2,
+            cached_input_tokens: 1,
+        };
+        for _ in 0..MAX_ABGEHOLT + 10 {
+            record_usage(&buffer, one);
+        }
+        let buffer = buffer.into_inner().unwrap();
+        assert_eq!(buffer.len(), MAX_ABGEHOLT);
+        let mut total = Usage::default();
+        buffer.iter().for_each(|u| total.add(u));
+        let n = (MAX_ABGEHOLT + 10) as u64;
+        assert_eq!(total.input_tokens, 3 * n);
+        assert_eq!(total.output_tokens, 2 * n);
+        assert_eq!(total.cached_input_tokens, n);
+        assert_eq!(buffer[1], one, "only the oldest entries merge");
+    }
 
     /// Die Naht für Frontends: ein promoteter Fakt geht in die Fakten-Datei
     /// UND an den Zuhörer — ohne Zuhörer nur in die Datei, wie bisher.

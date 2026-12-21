@@ -5,7 +5,9 @@
 use agentkit::events::TOKEN_USAGE;
 use agentkit::llm::Chunk;
 use agentkit::testing::FakeLlm;
-use agentkit::{Agent, AgentEvent, EventData, Llm, Strategy, SwitchLlm, ToolRegistry, Usage};
+use agentkit::{
+    new_cancel, Agent, AgentEvent, EventData, Llm, Strategy, SwitchLlm, ToolRegistry, Usage,
+};
 use serde_json::json;
 use std::sync::Arc;
 
@@ -125,6 +127,38 @@ fn manual_compaction_usage_is_emitted_by_the_next_run() {
     assert!(!second.contains(&COMPACTION), "reported twice: {second:?}");
 }
 
+/// A stop pressed on compaction usage (`--token-limit`) holds back the next
+/// model request: the compaction's step sends none.
+#[test]
+fn stop_on_compaction_usage_prevents_the_next_request() {
+    let turns: Vec<Vec<Chunk>> = (0..6)
+        .map(|i| {
+            vec![
+                Chunk::tool(0, &format!("c{i}"), "noop", "{}"),
+                Chunk::usage(50_000, 10, 0),
+            ]
+        })
+        .collect();
+    let llm = Arc::new(FakeLlm::new(turns).with_complete_usage(COMPACTION));
+    let mut agent = Agent::builder(llm.clone())
+        .tools(noop_tools())
+        .strategy(Strategy::Plain)
+        .token_budget(10_000)
+        .build();
+    let cancel = new_cancel();
+    let stop = cancel.clone();
+    let mut streams_at_stop = None;
+    let probe = llm.clone();
+    agent.run_cb("work", Some(&cancel), |ev: AgentEvent| {
+        if matches!(ev.data, EventData::TokenUsage(u) if u == COMPACTION) {
+            stop.store(true, std::sync::atomic::Ordering::SeqCst);
+            streams_at_stop.get_or_insert(probe.calls());
+        }
+    });
+    let at_stop = streams_at_stop.expect("no compaction usage reported");
+    assert_eq!(llm.calls(), at_stop, "a request went out after the stop");
+}
+
 /// A model without usage on `complete()` adds no `token_usage` event.
 #[test]
 fn compaction_without_reported_usage_adds_no_event() {
@@ -146,10 +180,9 @@ fn compaction_without_reported_usage_adds_no_event() {
 fn switch_llm_forwards_complete_usage() {
     let inner = Arc::new(FakeLlm::new(vec![]).with_complete_usage(COMPACTION));
     let switch = SwitchLlm::new(inner, "fake");
-    let (reply, usage) = switch
-        .complete_with_usage(&[json!({"role": "user", "content": "x"})], None)
-        .unwrap();
-    assert!(reply.content.is_some());
+    let (reply, usage) =
+        switch.complete_with_usage(&[json!({"role": "user", "content": "x"})], None);
+    assert!(reply.unwrap().content.is_some());
     assert_eq!(usage, Some(COMPACTION));
 }
 
@@ -182,7 +215,20 @@ mod ctxman {
         let _ = ctx.messages();
 
         let calls = compaction_llm.complete_calls();
-        assert!(calls >= 1, "no compaction ran");
+        let prompts: Vec<String> = compaction_llm
+            .seen_completes
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|m| m[0]["content"].as_str().unwrap_or("").to_string())
+            .collect();
+        // Fact extraction uses its own prompt (see `LlmCompactionModel`).
+        let facts = prompts
+            .iter()
+            .filter(|p| p.starts_with("Extrahiere"))
+            .count();
+        assert!(facts >= 1, "no fact extraction ran");
+        assert!(calls > facts, "no summary ran");
         assert_eq!(ctx.take_usage(), vec![COMPACTION; calls]);
         assert!(ctx.take_usage().is_empty());
         std::fs::remove_dir_all(&dir).ok();

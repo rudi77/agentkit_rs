@@ -5,7 +5,7 @@
 //! Events und Sub-Agents deterministisch testen — und die Benchmarks messen reinen
 //! Framework-Overhead statt Netzwerklatenz.
 
-use crate::llm::{chunk_stream, Chunk, ChunkStream, Llm, Message, Usage};
+use crate::llm::{chunk_stream, Chunk, ChunkStream, Llm, Message, MeteredReply, Usage};
 use serde_json::Value;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -69,13 +69,8 @@ impl Llm for FakeLlm {
         })
     }
 
-    fn complete_with_usage(
-        &self,
-        messages: &[Value],
-        tools: Option<&[Value]>,
-    ) -> Result<(Message, Option<Usage>), String> {
-        self.complete(messages, tools)
-            .map(|m| (m, self.complete_usage))
+    fn complete_with_usage(&self, messages: &[Value], tools: Option<&[Value]>) -> MeteredReply {
+        (self.complete(messages, tools), self.complete_usage)
     }
 
     fn stream(&self, messages: &[Value], _tools: Option<&[Value]>) -> Result<ChunkStream, String> {

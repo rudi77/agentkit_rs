@@ -36,8 +36,8 @@ use serde_json::{json, Value};
 
 use super::openai::{describe_error, http_agent};
 use super::{
-    sse_event_stream, text_of, Chunk, ChunkStream, Delta, Llm, Message, SseStep, ToolCallDelta,
-    Usage,
+    sse_event_stream, text_of, Chunk, ChunkStream, Delta, Llm, Message, MeteredReply, SseStep,
+    ToolCallDelta, Usage,
 };
 
 /// Modell, wenn `ANTHROPIC_MODEL` nicht gesetzt ist.
@@ -178,23 +178,23 @@ impl Llm for AnthropicLlm {
     }
 
     fn complete(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<Message, String> {
-        self.complete_with_usage(messages, tools).map(|(m, _)| m)
+        self.complete_with_usage(messages, tools).0
     }
 
-    fn complete_with_usage(
-        &self,
-        messages: &[Value],
-        tools: Option<&[Value]>,
-    ) -> Result<(Message, Option<Usage>), String> {
+    fn complete_with_usage(&self, messages: &[Value], tools: Option<&[Value]>) -> MeteredReply {
         let body = self.body(messages, tools, false);
-        let resp = crate::agent::retry_request(crate::agent::DEFAULT_RETRY_BACKOFF_MS, || {
+        let sent = crate::agent::retry_request(crate::agent::DEFAULT_RETRY_BACKOFF_MS, || {
             self.request()
                 .send_json(body.clone())
                 .map_err(describe_error)
-        })?;
-        let v: Value = resp.into_json().map_err(|e| e.to_string())?;
+        });
+        let v: Value = match sent.and_then(|resp| resp.into_json().map_err(|e| e.to_string())) {
+            Ok(v) => v,
+            Err(e) => return (Err(e), None),
+        };
+        let usage = v["usage"].is_object().then(|| usage_of(&v["usage"]));
         if v["stop_reason"] == "refusal" {
-            return Err(refusal_error(&v["stop_details"]));
+            return (Err(refusal_error(&v["stop_details"])), usage);
         }
         let blocks = v["content"].as_array().cloned().unwrap_or_default();
         let (text, tool_calls) = openai_view(&blocks);
@@ -203,7 +203,7 @@ impl Llm for AnthropicLlm {
             content: Some(text),
             tool_calls,
         };
-        Ok((reply, v["usage"].is_object().then(|| usage_of(&v["usage"]))))
+        (Ok(reply), usage)
     }
 
     fn stream(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<ChunkStream, String> {
@@ -524,8 +524,8 @@ struct StreamState {
 /// An Anthropic `usage` object as [`Usage`]; missing fields count as 0.
 fn usage_of(u: &Value) -> Usage {
     let n = |k: &str| u[k].as_u64().unwrap_or(0);
-    // `input_tokens` ist nur der ungecachte Rest; die Summe aller drei ist der
-    // ganze Prompt.
+    // `input_tokens` is only the uncached rest; the sum of all three is the
+    // whole prompt.
     Usage {
         input_tokens: n("input_tokens")
             + n("cache_creation_input_tokens")
@@ -1144,9 +1144,9 @@ mod tests {
             crate::llm::test_server::serve(vec![(200, "application/json", reply.to_string())]);
         let llm =
             AnthropicLlm::new("k", "claude-opus-5").with_base_url(root.trim_end_matches("/v1"));
-        let (answer, usage) = llm
-            .complete_with_usage(&[json!({"role": "user", "content": "a"})], None)
-            .unwrap();
+        let (answer, usage) =
+            llm.complete_with_usage(&[json!({"role": "user", "content": "a"})], None);
+        let answer = answer.unwrap();
         server.join().unwrap();
         assert_eq!(answer.content.as_deref(), Some("Done."));
         assert_eq!(
@@ -1157,6 +1157,22 @@ mod tests {
                 cached_input_tokens: 100,
             })
         );
+    }
+
+    /// A refusal is an error, but its usage still comes back.
+    #[test]
+    fn complete_with_usage_keeps_usage_of_a_refusal() {
+        let reply = json!({"stop_reason": "refusal", "stop_details": {"category": "cyber"},
+            "content": [], "usage": {"input_tokens": 9, "output_tokens": 0}});
+        let (root, server) =
+            crate::llm::test_server::serve(vec![(200, "application/json", reply.to_string())]);
+        let llm =
+            AnthropicLlm::new("k", "claude-opus-5").with_base_url(root.trim_end_matches("/v1"));
+        let (answer, usage) =
+            llm.complete_with_usage(&[json!({"role": "user", "content": "a"})], None);
+        server.join().unwrap();
+        assert!(answer.is_err());
+        assert_eq!(usage.map(|u| u.input_tokens), Some(9));
     }
 
     /// A final status (400) is not retried in `complete` either.
