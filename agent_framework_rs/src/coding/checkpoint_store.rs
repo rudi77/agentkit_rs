@@ -408,15 +408,36 @@ fn acquire_lock(dir: &Path) -> Result<File, String> {
         .truncate(false)
         .open(dir.join(LOCK_FILE))
         .map_err(|e| at(&e))?;
-    match file.try_lock() {
-        Ok(()) => {
-            let _ = file.set_modified(SystemTime::now());
-            Ok(file)
+    // Retry a held lock for a short, bounded time. Why: on Unix the lock
+    // belongs to the open file description, not to the handle. A child
+    // process forked at the same moment (by this process, e.g. a shell tool)
+    // inherits the descriptor and keeps the lock until its `exec` closes it
+    // (CLOEXEC acts only at exec). So right after the holder drops its
+    // handle, the lock can still look held for a moment. A real second
+    // agentkit process holds it far longer than the window.
+    let mut tries = 0;
+    loop {
+        match file.try_lock() {
+            Ok(()) => {
+                let _ = file.set_modified(SystemTime::now());
+                return Ok(file);
+            }
+            Err(std::fs::TryLockError::WouldBlock) if tries < LOCK_RETRIES => {
+                tries += 1;
+                std::thread::sleep(LOCK_RETRY_DELAY);
+            }
+            Err(std::fs::TryLockError::WouldBlock) => {
+                return Err(at(&"in use by another agentkit process"))
+            }
+            Err(std::fs::TryLockError::Error(e)) => return Err(at(&e)),
         }
-        Err(std::fs::TryLockError::WouldBlock) => Err(at(&"in use by another agentkit process")),
-        Err(std::fs::TryLockError::Error(e)) => Err(at(&e)),
     }
 }
+
+/// How often [`acquire_lock`] retries a held lock, and the pause between
+/// tries: about 1 s in total.
+const LOCK_RETRIES: u32 = 20;
+const LOCK_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 /// Does another handle (another process) hold the lock of `dir`? An error
 /// other than "no lock file" counts as held: the sweep must not guess.
@@ -840,6 +861,19 @@ mod tests {
         assert_eq!(second.checkpoint_count(), 1, "undo stays in memory");
         assert!(entry_files(&d.store).is_empty());
         drop(first);
+    }
+
+    #[test]
+    fn a_lock_released_within_the_retry_window_is_taken() {
+        let d = dirs("lock_retry");
+        std::fs::create_dir_all(&d.store).unwrap();
+        let holder = acquire_lock(&d.store).unwrap();
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(LOCK_RETRY_DELAY * 3);
+            drop(holder);
+        });
+        assert!(acquire_lock(&d.store).is_ok());
+        release.join().unwrap();
     }
 
     #[test]
