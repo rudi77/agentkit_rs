@@ -31,6 +31,10 @@ pub(crate) const PROTOCOL_VERSION: &str = "2025-03-26";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
+/// Error message of the request that got the `404` ending the session. Lets
+/// `mcp.rs` tell that request apart from other failures on the same session.
+pub(crate) const SESSION_ENDED: &str = "HTTP 404: the server ended the MCP session";
+
 /// Upper bound for one response (JSON body or whole event stream), so a
 /// misbehaving server cannot make us buffer without limit.
 const MAX_RESPONSE_BYTES: u64 = 16 * 1024 * 1024;
@@ -166,7 +170,7 @@ impl HttpSession {
                 self.expired.store(true, Ordering::SeqCst);
                 Err(RpcError::Remote(json!({
                     "code": -32000,
-                    "message": "HTTP 404: the server ended the MCP session",
+                    "message": SESSION_ENDED,
                 })))
             }
             // Server error pages may echo credentials or the full request URL.

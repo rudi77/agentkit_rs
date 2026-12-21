@@ -1525,10 +1525,13 @@ a request that carried its `Mcp-Session-Id`, gets a new session the same way: th
 call to one of its tools first runs a fresh `initialize` on the same URL with the same
 headers. The call that got the `404` returns an error and is never sent again. No
 approval is asked, since no local code runs. The bound (three new sessions per server
-and session), the fixed tool list and the cancel behaviour are those of a stdio restart.
-Any other HTTP error, and a `404` without a session id, stays a plain error of that call.
-Redirects are still not followed, and errors carry only the status, never the URL or the
-server's error page.
+and agentkit session), the fixed tool list and the cancel behaviour are those of a stdio
+restart; a run cancelled while the new session is negotiated sends no call. Any other
+HTTP error, also one that reaches a call in flight on the ended session, and a `404`
+without a session id, stays a plain error of that call. Redirects are still not
+followed, and errors carry only the status, never the URL or the server's error page.
+Errors name a URL server by its configured name; `MCPClient::connect_http` without a
+name uses scheme and host only, since a hosted server's path can carry a credential.
 
 A server whose first connect failed (command missing, crash or timeout in the handshake)
 has no tool list, so no call can reach it and no call starts it. It connects again in
