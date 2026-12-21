@@ -672,6 +672,14 @@ pub(crate) struct ShellRunning {
     pub started: Instant,
 }
 
+/// An MCP connect retry on its own thread: the handshake can take as long as
+/// the handshake timeout, the UI must not wait for it.
+struct McpRetryRunning {
+    /// The retry before a run: an empty result is no news then.
+    before_run: bool,
+    done: Receiver<Result<Vec<crate::McpRetry>, String>>,
+}
+
 pub(crate) struct Startup {
     agent: Agent,
     model_label: String,
@@ -789,6 +797,8 @@ pub(crate) struct App {
     pub mcp_sel: usize,
     pub mcp_dirty: bool,
     pub mcp_tool_sel: Option<usize>,
+    /// A running MCP connect retry (`/mcp retry`, or the one before a run).
+    mcp_retry: Option<McpRetryRunning>,
 
     /// Antigravity-UI-Zustände: Theme, Willkommens-Banner, Tipps, Popups, Modals.
     pub theme: Theme,
@@ -886,6 +896,7 @@ impl App {
             mcp_base: ToolRegistry::new(),
             mcp_sel: 0,
             mcp_dirty: false,
+            mcp_retry: None,
             mcp_tool_sel: None,
             theme: Theme::default(),
             show_welcome: true,
@@ -1013,6 +1024,7 @@ impl App {
             dirty |= self.drain_approvals();
             dirty |= self.reclaim_agent();
             dirty |= self.reclaim_shell();
+            dirty |= self.reclaim_mcp_retry();
 
             // Abgelaufenen Toast aufräumen.
             if self
@@ -1377,7 +1389,10 @@ impl App {
     }
 
     fn is_busy(&self) -> bool {
-        self.running.is_some() || self.starting.is_some() || self.shell_running.is_some()
+        self.running.is_some()
+            || self.starting.is_some()
+            || self.shell_running.is_some()
+            || self.mcp_retry.is_some()
     }
 
     fn on_ctrl_c(&mut self) {
@@ -1658,6 +1673,7 @@ impl App {
             KeyCode::Up => self.mcp_sel = mcp_move_sel(self.mcp_sel, n, -1),
             KeyCode::Down => self.mcp_sel = mcp_move_sel(self.mcp_sel, n, 1),
             KeyCode::Char(' ') => self.toggle_selected_mcp(),
+            KeyCode::Char('r') => self.retry_selected_mcp(),
             KeyCode::Enter | KeyCode::Right => {
                 let verbunden = self
                     .hub
@@ -1710,6 +1726,30 @@ impl App {
         }
     }
 
+    /// `r` in the MCP panel: retries the selected server between runs; while
+    /// a run is in progress the retry would change the tools of sub-agents
+    /// it spawns, so it waits like a queued `/mcp retry`.
+    fn retry_selected_mcp(&mut self) {
+        let Some(name) = self
+            .hub
+            .servers
+            .get(self.mcp_sel)
+            .map(|s| s.name().to_string())
+        else {
+            return;
+        };
+        let command = format!("/mcp retry {name}");
+        if self.is_busy() {
+            self.push(note_line(
+                &format!("⏳ queued ({}): {command}", self.queue.len() + 1),
+                self.theme.muted,
+            ));
+            self.queue.push_back(command);
+        } else {
+            self.start_mcp_retry(Some(name), false);
+        }
+    }
+
     fn toggle_selected_mcp_tool(&mut self, sel: usize) {
         let Some(server) = self.hub.servers.get(self.mcp_sel) else {
             return;
@@ -1730,6 +1770,74 @@ impl App {
             }
             Err(e) => self.push(note_line(&format!("MCP: {e}"), self.theme.error)),
         }
+    }
+
+    /// Connects MCP servers that are not connected again on a worker thread:
+    /// `name` or all, or with `before_run` the retry before a run
+    /// ([`McpHub::retry_before_run`]). The result arrives in
+    /// [`App::reclaim_mcp_retry`].
+    fn start_mcp_retry(&mut self, name: Option<String>, before_run: bool) {
+        let hub = self.hub.clone();
+        let (tx, rx) = mpsc::channel();
+        thread::spawn(move || {
+            let result = if before_run {
+                Ok(hub.retry_before_run())
+            } else {
+                hub.retry(name.as_deref())
+            };
+            let _ = tx.send(result);
+        });
+        if !before_run {
+            self.push(note_line(
+                "Connecting MCP servers again …",
+                self.theme.muted,
+            ));
+        }
+        self.mcp_retry = Some(McpRetryRunning {
+            before_run,
+            done: rx,
+        });
+    }
+
+    /// Shows the result of an MCP connect retry once it is there. A server
+    /// that connected joins the main agent now, between runs.
+    fn reclaim_mcp_retry(&mut self) -> bool {
+        let Some(retry) = self.mcp_retry.as_ref() else {
+            return false;
+        };
+        let result = match retry.done.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err("the MCP retry thread crashed".to_string())
+            }
+        };
+        let before_run = retry.before_run;
+        self.mcp_retry = None;
+        match result {
+            Ok(results) if results.is_empty() && !before_run => {
+                self.push(note_line(
+                    "All MCP servers are connected.",
+                    self.theme.muted,
+                ));
+            }
+            Ok(results) => {
+                if results.iter().any(crate::McpRetry::connected) {
+                    self.rewire_or_mark_dirty();
+                }
+                for r in results {
+                    let color = if r.connected() {
+                        self.theme.success
+                    } else {
+                        self.theme.error
+                    };
+                    self.push(note_line(&r.message(), color));
+                }
+            }
+            Err(e) => self.push(note_line(&format!("MCP: {e}"), self.theme.error)),
+        }
+        self.start_queued();
+        true
     }
 
     fn rewire_or_mark_dirty(&mut self) {
@@ -1847,6 +1955,13 @@ impl App {
     }
 
     fn start_task(&mut self, task: String) {
+        // A task for the agent first gets the retry before a run; it starts
+        // once that is done, with the tool list fixed for the whole run.
+        if !task.starts_with(['/', '!']) && self.hub.retry_before_run_due() {
+            self.queue.push_front(task);
+            self.start_mcp_retry(None, true);
+            return;
+        }
         self.end_assistant();
         self.push(Line::default());
         self.push_lines(user_lines(&task, &self.theme));
@@ -1986,7 +2101,7 @@ impl App {
     }
 
     fn start_queued(&mut self) {
-        while self.running.is_none() && self.shell_running.is_none() {
+        while self.running.is_none() && self.shell_running.is_none() && self.mcp_retry.is_none() {
             let Some(task) = self.queue.pop_front() else {
                 break;
             };
@@ -2041,9 +2156,11 @@ impl App {
             "exit" | "quit" => {
                 self.should_quit = true;
             }
-            "mcp" => {
-                self.open_mcp_overlay();
-            }
+            "mcp" => match rest.as_slice() {
+                ["retry"] => self.start_mcp_retry(None, false),
+                ["retry", name] => self.start_mcp_retry(Some(name.to_string()), false),
+                _ => self.open_mcp_overlay(),
+            },
             "diff" => {
                 self.open_diff_overlay();
             }
@@ -5030,5 +5147,103 @@ done"#;
         let saved = crate::ShortTermMemory::load(file.to_str().unwrap()).unwrap();
         assert_eq!(saved.turn_starts().len(), 1);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    // #331: `/mcp retry` and the retry before a run.
+
+    fn hub_mit_fehlendem_server() -> Arc<McpHub> {
+        let spec = crate::McpServerSpec {
+            name: "late".to_string(),
+            command: "agentkit-test-no-such-mcp-server-331".to_string(),
+            args: Vec::new(),
+            env: Vec::new(),
+            disabled: false,
+            tools: Vec::new(),
+        };
+        Arc::new(McpHub::connect(vec![spec], |_| true, true))
+    }
+
+    /// Polls like the event loop until the MCP retry thread has answered.
+    fn warte_auf_mcp_retry(app: &mut App) {
+        let start = Instant::now();
+        while !app.reclaim_mcp_retry() {
+            assert!(start.elapsed() < Duration::from_secs(20), "retry hangs");
+            thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    fn alle_zeilen(app: &App) -> String {
+        app.lines.iter().map(text_of).collect::<Vec<_>>().join("\n")
+    }
+
+    #[test]
+    fn mcp_retry_command_reports_a_server_that_stays_down() {
+        let mut app = app_bereit();
+        app.hub = hub_mit_fehlendem_server();
+        app.input.insert_str("/mcp retry late");
+        app.submit();
+        assert!(app.is_busy() && app.overlay.is_none());
+
+        app.input.insert_str("/context");
+        app.submit();
+        assert_eq!(app.queue.len(), 1, "input waits for the retry");
+
+        warte_auf_mcp_retry(&mut app);
+        assert!(!app.is_busy() && app.queue.is_empty());
+        let text = alle_zeilen(&app);
+        assert!(text.contains("Connecting MCP servers again"), "{text}");
+        assert!(
+            text.contains("MCP server 'late' is still not connected:"),
+            "{text}"
+        );
+    }
+
+    #[test]
+    fn mcp_retry_without_failed_servers_says_so_and_unknown_names_fail() {
+        let mut app = app_bereit();
+        app.input.insert_str("/mcp retry");
+        app.submit();
+        warte_auf_mcp_retry(&mut app);
+        assert!(alle_zeilen(&app).contains("All MCP servers are connected."));
+
+        app.input.insert_str("/mcp retry nope");
+        app.submit();
+        warte_auf_mcp_retry(&mut app);
+        assert!(alle_zeilen(&app).contains("MCP: unknown MCP server 'nope'"));
+    }
+
+    #[test]
+    fn mcp_panel_r_retries_the_selected_server() {
+        let mut app = app_mit_offenem_mcp_panel();
+        app.hub = hub_mit_fehlendem_server();
+        app.on_mcp_key(KeyCode::Char('r'));
+        assert!(app.mcp_retry.is_some());
+        warte_auf_mcp_retry(&mut app);
+        assert!(alle_zeilen(&app).contains("MCP server 'late' is still not connected:"));
+    }
+
+    #[test]
+    fn task_starts_after_the_retry_before_run_and_only_one_is_made() {
+        let mut app = app_bereit();
+        let hub = hub_mit_fehlendem_server();
+        let gefragt = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let zaehler = gefragt.clone();
+        hub.set_restart_approval(Arc::new(move |_: &str| {
+            zaehler.fetch_add(1, Ordering::SeqCst);
+            true
+        }));
+        app.hub = hub;
+
+        app.input.insert_str("erste frage");
+        app.submit();
+        assert!(app.running.is_none(), "the run waits for the retry");
+        assert_eq!(app.queue.front().map(String::as_str), Some("erste frage"));
+
+        warte_auf_mcp_retry(&mut app);
+        assert!(app.running.is_some(), "the task started after the retry");
+        assert!(app.queue.is_empty());
+        assert_eq!(gefragt.load(Ordering::SeqCst), 1);
+        assert!(alle_zeilen(&app).contains("MCP server 'late' is still not connected:"));
+        assert!(!app.hub.retry_before_run_due(), "once per session");
     }
 }

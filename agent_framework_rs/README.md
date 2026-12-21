@@ -1486,13 +1486,15 @@ agentkit --no-mcp "…"         # MCP komplett aus
 - **Pipe/One-shot (statisch):** Ohne `--mcp` sind alle nicht als `"disabled": true`
   markierten Server aktiv. `--mcp NAME` schaltet eine **Allowlist** (nur die genannten),
   `--no-mcp` alles ab. `--dry-run` blockiert zusätzlich zerstörerische MCP-Aufrufe.
-- **REPL (live):** `/mcp` listet die Server samt Status (bei aktivem Tool-Filter als
-  `<aktiv>/<angeboten> Tools`), `/mcp on <name>` bzw. `/mcp off <name>` schaltet sie für
-  den laufenden Agenten um (ohne Neustart). `/mcp tools <name>` listet die Tools EINES
-  Servers samt Status; `/mcp on <name> <tool>` bzw. `/mcp off <name> <tool>` schaltet
-  ein einzelnes Tool um — beides wirkt sofort, ohne Reconnect.
-- **TUI (live):** **F2** öffnet das MCP-Panel — `↑↓` wählen, `Space` schalten; die
-  Titelzeile zeigt `MCP <aktiv>/<gesamt>`.
+- **REPL (live):** `/mcp` lists the servers with their state (with an active tool filter
+  as `<active>/<offered> tools`); `/mcp on <name>` and `/mcp off <name>` switch one for
+  the running agent (no restart). `/mcp tools <name>` lists the tools of ONE server with
+  their state; `/mcp on <name> <tool>` and `/mcp off <name> <tool>` switch a single tool;
+  both take effect at once, without a reconnect. `/mcp retry [<name>]` connects servers
+  that failed at start again (see below).
+- **TUI (live):** **F2** opens the MCP panel: `↑↓` select, `Space` switches, `r` retries
+  the selected server that is not connected; `/mcp retry [<name>]` does the same from the
+  input line. The title bar shows `MCP <active>/<total>`.
 
 Under the hood a shared `McpHub` holds one connection per server, set up at start;
 toggling only flips an atomic `enabled` flag per server. The main agent is rewired from
@@ -1518,6 +1520,28 @@ restarted server no longer offers, or offers with other annotations (`readOnlyHi
 tool, because dry run and read-only roles were decided from the old definition.
 `serverInfo` and `capabilities` on `MCPClient` stay those of the first handshake. URL
 servers (Streamable HTTP) are not reconnected: an expired HTTP session is not renewed.
+
+A server whose first connect failed (command missing, crash or timeout in the handshake)
+has no tool list, so no call can reach it and no call starts it. It connects again in
+two ways, both before a run and never during one, so a run's tool list stays fixed:
+
+- **Explicitly:** `/mcp retry [<name>]` in the REPL and the TUI (TUI panel: `r`), for the
+  named server or every server that is not connected. The user's command is the approval.
+- **Once before the next run:** when the user starts a task, every server that failed
+  at start and that the start configuration wanted on gets one retry, after the same
+  approval as a restart (command line shown, `-y` and the allow list apply; URL servers
+  start no local code and are not asked for). Without an approval callback nothing is
+  tried.
+
+Both count against one bound of three retries per server and session. A server that
+connects joins with the same rules as at start: its `tools` allowlist applies, and it is
+switched on only if the start configuration wanted it; the frontend rewires the agent,
+so its tools are there from the next turn (with the retry before a run: in that run) and
+a line tells the user. Nothing is replayed: no call to a never-connected server was ever
+sent. Library users call `McpHub::retry` and `McpHub::retry_before_run` and rewire
+afterwards; `McpServer::connection` and `McpServer::last_error` give the current state,
+while the fields `client` and `error` keep the result of the start. One-shot runs,
+`acp` and `mcp-serve` do not retry.
 
 ## TUI — interaktives Terminal-UI
 
