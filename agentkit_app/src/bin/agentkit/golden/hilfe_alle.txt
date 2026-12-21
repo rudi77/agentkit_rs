@@ -24,6 +24,11 @@ BETRIEBSARTEN:
   --user. doctor --repair renames unreadable documents to
   <name>.md.broken (asks first). Details: `agentkit graph --help`
   agentkit workspace       gespeicherte Workspaces: list | show NAME | delete NAME
+  agentkit checkpoints purge [--all] [-w DIR]
+  delete the stored /undo checkpoints of workspace DIR
+  (default: .), with --all those of every workspace.
+  Persistent undo is opt-in: "persist_undo": true in
+  config.json
   agentkit skills SUB      Skills installieren: list | install NAME|PFAD|--all |
   remove NAME | pack DIR. Installierte Skills (~/.agentkit/
   skills) lädt jeder Lauf mit, außer unter --tools
@@ -153,6 +158,9 @@ OPTIONEN:
   --hooks FILE          Hook-Datei (JSON): Shell-Kommandos vor/nach Coding-Tools,
   Exit 2 blockiert bzw. meldet zurück. Zusätzlich wird
   ~/.agentkit/hooks.json immer geladen
+  --sandbox             Linux only (Landlock, kernel 6.2+): shell commands may write
+  only to the workspace, --add-dir dirs and a private temp
+  dir. Exit 3 when the sandbox is unavailable
   --verify              vor der finalen Antwort einen ausgeführten Check verlangen
   --shell-timeout N     Timeout je run_shell-Befehl in Sekunden (Default: 120)
   --no-subagents        disable the 'task' tool and the 'swarm' tool (wins over

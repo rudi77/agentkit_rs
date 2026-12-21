@@ -19,6 +19,14 @@ _agentkit() {
         _values 'acp-option' --listen --connect --dir
         return
     fi
+    if [[ "$prev" == "checkpoints" ]]; then
+        _values 'checkpoints-unterkommando' purge
+        return
+    fi
+    if [[ "$prev" == "purge" && "${words[2]}" == "checkpoints" ]]; then
+        _values 'purge-option' --all -w --workspace
+        return
+    fi
     # Only as the verb: after `-w graph`, `graph` is a directory name.
     if [[ "$prev" == "graph" && $CURRENT -eq 3 ]]; then
         _values 'graph-unterkommando' status list show forget merge rename doctor trust promote
@@ -29,7 +37,7 @@ _agentkit() {
         return
     fi
     opts=(
-        '1:verb:(completions read-pdf config work viz graph workspace skills plugins mcp-serve acp run)'
+        '1:verb:(completions read-pdf config work viz graph workspace checkpoints skills plugins mcp-serve acp run)'
         '-w[Arbeitsverzeichnis]:dir:_files -/'
         '--workspace[Arbeitsverzeichnis]:dir:_files -/'
         '-s[Strategy]:strategy:(react plan_execute)'
@@ -88,6 +96,7 @@ _agentkit() {
         '--trace[Ereignisstrom als NDJSON mitschreiben]:dir:_files -/'
         '--token-limit[Abbruch ab N gemessenen Tokens]:n:'
         '--hooks[Hook-Datei (JSON)]:file:_files'
+        '--sandbox[Linux only: shell commands write only to workspace, added dirs, temp dir]'
         '--max-context[Kontext-Limit (Tokens)]:n:'
         '--json-retries[JSON-Versuche]:n:'
         '--mcp-config[MCP-Config]:file:_files'

@@ -33,6 +33,11 @@ pub(super) fn cli_help_text() -> String {
                                     --user. doctor --repair renames unreadable documents to\n  \
                                     <name>.md.broken (asks first). Details: `agentkit graph --help`\n  \
            agentkit workspace       gespeicherte Workspaces: list | show NAME | delete NAME\n  \
+           agentkit checkpoints purge [--all] [-w DIR]\n  \
+                                    delete the stored /undo checkpoints of workspace DIR\n  \
+                                    (default: .), with --all those of every workspace.\n  \
+                                    Persistent undo is opt-in: \"persist_undo\": true in\n  \
+                                    config.json\n  \
            agentkit skills SUB      Skills installieren: list | install NAME|PFAD|--all |\n  \
                                     remove NAME | pack DIR. Installierte Skills (~/.agentkit/\n  \
                                     skills) lädt jeder Lauf mit, außer unter --tools\n  \
@@ -159,6 +164,9 @@ pub(super) fn cli_help_text() -> String {
            --hooks FILE          Hook-Datei (JSON): Shell-Kommandos vor/nach Coding-Tools,\n  \
                                  Exit 2 blockiert bzw. meldet zurück. Zusätzlich wird\n  \
                                  ~/.agentkit/hooks.json immer geladen\n  \
+           --sandbox             Linux only (Landlock, kernel 6.2+): shell commands may write\n  \
+                                 only to the workspace, --add-dir dirs and a private temp\n  \
+                                 dir. Exit 3 when the sandbox is unavailable\n  \
            --verify              vor der finalen Antwort einen ausgeführten Check verlangen\n  \
            --shell-timeout N     Timeout je run_shell-Befehl in Sekunden (Default: 120)\n  \
            --no-subagents        disable the 'task' tool and the 'swarm' tool (wins over\n  \

@@ -10,13 +10,13 @@ _agentkit() {
 --max-steps --mode --no-subagents --swarm --no-swarm --no-project-instructions \
 -y --yes --steps --no-color -p --print \
 --tui --repl --format --dry-run --verify --shell-timeout --max-context --json-retries \
---ctx --no-ctx --ctx-budget --ctx-policy --ctx-compaction-model --graph --graph-readonly --no-graph --consolidate --graph-scope --protect-paths --trace --token-limit --hooks \
+--ctx --no-ctx --ctx-budget --ctx-policy --ctx-compaction-model --graph --graph-readonly --no-graph --consolidate --graph-scope --protect-paths --trace --token-limit --hooks --sandbox \
 --mcp-config --mcp --no-mcp \
 --system --system-file --profile --upgrade -h --help -V --version \
 --tools --check --schema --each -j --jobs --patch --cache --timeout -f --file -o --output -q --quiet"
     # Erstes Wort: auch die Verben `completions`/`read-pdf`/`config`/`work` anbieten.
     if [ "$COMP_CWORD" -eq 1 ]; then
-        COMPREPLY=( $(compgen -W "completions read-pdf config work viz graph workspace skills plugins mcp-serve acp run $opts" -- "$cur") )
+        COMPREPLY=( $(compgen -W "completions read-pdf config work viz graph workspace checkpoints skills plugins mcp-serve acp run $opts" -- "$cur") )
         return 0
     fi
     case "$prev" in
@@ -26,6 +26,10 @@ _agentkit() {
         work) COMPREPLY=( $(compgen -W "create list run resume status items events watch budget pause cancel add-items retry approve reject" -- "$cur") ); return 0;;
         viz) COMPREPLY=( $(compgen -W "--trace --trace-file --work --graph --port --open" -- "$cur") ); return 0;;
         skills) COMPREPLY=( $(compgen -W "list install remove pack help" -- "$cur") ); return 0;;
+        checkpoints) COMPREPLY=( $(compgen -W "purge" -- "$cur") ); return 0;;
+        purge) if [ "${COMP_WORDS[1]}" = checkpoints ]; then
+                   COMPREPLY=( $(compgen -W "--all -w --workspace" -- "$cur") ); return 0
+               fi;;
         plugins) COMPREPLY=( $(compgen -W "list install remove enable disable pack help" -- "$cur") ); return 0;;
         acp) COMPREPLY=( $(compgen -W "--listen --connect --dir $opts" -- "$cur") ); return 0;;
         # Only as the verb: after `-w graph`, `graph` is a directory name.

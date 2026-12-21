@@ -4,11 +4,11 @@
 Register-ArgumentCompleter -Native -CommandName agentkit -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
     $opts = @(
-        'completions','read-pdf','config','work','viz','graph','workspace','skills','plugins','mcp-serve','acp','run','-w','--workspace','-s','--strategy','--skills','--agents','--agents-only','--session','-c','--continue','--resume','--model','--reasoning-effort','--notify',
+        'completions','read-pdf','config','work','viz','graph','workspace','checkpoints','skills','plugins','mcp-serve','acp','run','-w','--workspace','-s','--strategy','--skills','--agents','--agents-only','--session','-c','--continue','--resume','--model','--reasoning-effort','--notify',
         '--provider','--demo','--max-steps','--mode','--no-subagents','--swarm','--no-swarm','--no-project-instructions',
         '-y','--yes','--steps','--no-color','-p','--print','--tui','--repl','--format',
         '--dry-run','--verify','--shell-timeout','--max-context','--json-retries',
-        '--ctx','--no-ctx','--ctx-budget','--ctx-policy','--ctx-compaction-model','--graph','--graph-readonly','--no-graph','--consolidate','--graph-scope','--protect-paths','--trace','--token-limit','--hooks',
+        '--ctx','--no-ctx','--ctx-budget','--ctx-policy','--ctx-compaction-model','--graph','--graph-readonly','--no-graph','--consolidate','--graph-scope','--protect-paths','--trace','--token-limit','--hooks','--sandbox',
         '--mcp-config','--mcp','--no-mcp',
         '--system','--system-file','--profile','--upgrade','-h','--help','-V','--version',
         '--tools','--check','--schema','--each','-j','--jobs','--patch','--cache','--timeout',
@@ -28,6 +28,8 @@ Register-ArgumentCompleter -Native -CommandName agentkit -ScriptBlock {
         'doctor'      { if ($prevIndex -eq 2 -and $tokens[1].ToString() -eq 'graph') { @('--repair') } else { $opts } }
         'viz'         { @('--trace','--trace-file','--work','--graph','--port','--open') }
         'skills'      { @('list','install','remove','pack','help') }
+        'checkpoints' { @('purge') }
+        'purge'       { if ($prevIndex -eq 2 -and $tokens[1].ToString() -eq 'checkpoints') { @('--all','-w','--workspace') } else { $opts } }
         'plugins'     { @('list','install','remove','enable','disable','pack','help') }
         'acp'         { @('--listen','--connect','--dir') }
         '-s'          { @('react','plan_execute') }
