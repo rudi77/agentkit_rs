@@ -649,6 +649,10 @@ pub struct Agent {
     pub max_steps: usize,
     pub token_budget: usize,
     pub parallel_tools: bool,
+    /// The history. Replacing or editing it between runs is fine for the
+    /// report of the context record (it recounts at the start of each run);
+    /// to make the next record send the whole history again, use
+    /// [`Agent::adopt_history`].
     pub memory: ShortTermMemory,
     /// Basis-Wartezeit (ms) zwischen Stream-Retries; verdoppelt sich pro Versuch
     /// (exponentieller Backoff gegen Rate-Limits/transiente Netzfehler). Tests
@@ -692,6 +696,12 @@ pub struct Agent {
     /// sie sind oft der größte feste Posten und blieben sonst in jedem Schritt
     /// erneut im Trace stehen.
     traced_tools: u64,
+    /// Token counts of the first `tallied_messages` messages, for the report
+    /// in the context record without ctxman. Starts over at the start of every
+    /// run and whenever the record sends the whole history again.
+    traced_tally: crate::app::HistoryTally,
+    /// How many messages `traced_tally` holds.
+    tallied_messages: usize,
     /// Usage of the agent's own `complete()` calls (compaction of `memory`)
     /// that is not on the bus yet; see [`Agent::complete_usage_melden`].
     complete_usage: Vec<Usage>,
@@ -771,6 +781,8 @@ impl Agent {
     /// und Kontext nicht auseinanderlaufen. Ein aus dem Snapshot fortgesetzter
     /// Kontext hat den Verlauf bereits; dort wird nichts nachgespielt.
     pub fn adopt_history(&mut self, memory: ShortTermMemory) {
+        // A new history: the next context record sends all of it.
+        self.traced_messages = 0;
         self.verlauf().uebernehmen(memory);
     }
 
@@ -791,6 +803,11 @@ impl Agent {
         self.complete_usage.extend(meter.into_usage());
         if compacted {
             self.tools.context_reset();
+            // Only unmanaged compaction rewrites the history. With ctxman
+            // the next record can still send just the new messages.
+            if !self.context_managed() {
+                self.traced_messages = 0;
+            }
         }
         compacted
     }
@@ -979,6 +996,10 @@ impl Agent {
         // nur INNERHALB dieses Laufs ausgeführt werden (nie zwischen Läufen).
         self.run.set(bus, cancel.cloned());
         self.run.reset_background();
+        // `memory` is a public field: between runs anyone may have rewritten
+        // it. One full count per run keeps the report of the context record
+        // right; within the run the history only grows or is rewritten here.
+        self.tallied_messages = 0;
         let mut pruefpflicht = Pruefpflicht::neu(self.verify_before_final, self.run.clone());
         pruefpflicht.roles = self.tools.verification.clone();
 
@@ -1703,11 +1724,25 @@ impl Agent {
             0
         };
         self.traced_messages = gesamt;
+        // Without ctxman the report counts only the messages that are new
+        // since the previous record of this run; the older ones are in the
+        // tally. With ctxman the report comes from its segments instead.
+        if !self.context_managed() {
+            if ab == 0 || self.tallied_messages > gesamt {
+                self.tallied_messages = 0;
+            }
+            if self.tallied_messages == 0 {
+                self.traced_tally = Default::default();
+            }
+            self.traced_tally
+                .add(&self.memory.messages[self.tallied_messages..]);
+            self.tallied_messages = gesamt;
+        }
         let mut payload = json!({
             "messages_from": ab,
             "messages_total": gesamt,
             "messages": &self.memory.messages[ab..],
-            "report": crate::context_report(self),
+            "report": crate::app::context_report_counted(self, &self.traced_tally),
         });
         if let Some(step) = step {
             payload["step"] = json!(step);
@@ -2158,6 +2193,8 @@ impl AgentBuilder {
             run: self.run_handle.unwrap_or_default(),
             traced_messages: 0,
             traced_tools: 0,
+            traced_tally: Default::default(),
+            tallied_messages: 0,
             complete_usage: Vec::new(),
         }
     }

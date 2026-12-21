@@ -1345,65 +1345,105 @@ fn finish_report(segments: Vec<ContextSegment>, budget: usize, managed: bool) ->
     }
 }
 
-/// Report aus der `ShortTermMemory` (Standard-Pfad ohne ctxman).
-fn memory_report(agent: &Agent) -> ContextReport {
-    // Feste Anzeige-Reihenfolge; leere Abschnitte fliegen am Ende raus.
-    let labels = [
-        "System-Prompt",
-        "Verlaufs-Zusammenfassung",
-        "User-Nachrichten",
-        "Assistant-Antworten",
-        "Tool-Aufrufe",
-        "Tool-Ergebnisse",
-        "Sonstiges",
-    ];
-    let mut sections: Vec<ContextSegment> = labels
-        .iter()
-        .map(|l| ContextSegment {
-            label: l.to_string(),
-            tokens: 0,
-            count: 0,
-            note: None,
-        })
-        .collect();
-    let mut system_seen = false;
-    for m in &agent.memory.messages {
-        let role = m.get("role").and_then(Value::as_str).unwrap_or("");
-        let content = m.get("content").and_then(Value::as_str).unwrap_or("");
-        let tokens = count_tokens_text(content);
-        let mut add = |idx: usize, tokens: usize, n: usize| {
-            sections[idx].tokens += tokens;
-            sections[idx].count += n;
-        };
-        match role {
-            // Die erste System-Message ist der Prompt; jede weitere ist eine
-            // Compaction-Notiz ("Bisheriger Verlauf (komprimiert)").
-            "system" if !system_seen => {
-                system_seen = true;
-                add(0, tokens, 1);
-            }
-            "system" => add(1, tokens, 1),
-            "user" => add(2, tokens, 1),
-            "assistant" => {
-                if !content.is_empty() {
-                    add(3, tokens, 1);
+/// Section labels of the report without ctxman, in display order. The index
+/// of a label is its slot in [`HistoryTally`].
+const MEMORY_SECTIONS: [&str; 7] = [
+    "System-Prompt",
+    "Verlaufs-Zusammenfassung",
+    "User-Nachrichten",
+    "Assistant-Antworten",
+    "Tool-Aufrufe",
+    "Tool-Ergebnisse",
+    "Sonstiges",
+];
+
+/// Token and entry counts per section of a `ShortTermMemory` history, summed
+/// message by message.
+///
+/// Counting is the expensive part of the report without ctxman: it reads
+/// every message. The per-step context record keeps one tally per agent and
+/// only adds the messages that are new since the last record (see
+/// `Agent::context_snapshot_event`), so the record no longer costs a pass over
+/// the whole history in every step (measured in #313, `bench snapshot`).
+#[derive(Default)]
+pub(crate) struct HistoryTally {
+    /// `(tokens, count)` per [`MEMORY_SECTIONS`] slot.
+    sections: [(usize, usize); MEMORY_SECTIONS.len()],
+    /// The first system message is the prompt; every later one is a
+    /// compaction note ("Bisheriger Verlauf (komprimiert)").
+    system_seen: bool,
+}
+
+impl HistoryTally {
+    /// Adds `messages` to the counts. The messages must follow the ones
+    /// already counted, in history order.
+    pub(crate) fn add(&mut self, messages: &[Value]) {
+        for m in messages {
+            let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+            let content = m.get("content").and_then(Value::as_str).unwrap_or("");
+            let tokens = count_tokens_text(content);
+            let mut add = |idx: usize, tokens: usize, n: usize| {
+                self.sections[idx].0 += tokens;
+                self.sections[idx].1 += n;
+            };
+            match role {
+                "system" if !self.system_seen => {
+                    self.system_seen = true;
+                    add(0, tokens, 1);
                 }
-                if let Some(tc) = m.get("tool_calls") {
-                    let n = tc.as_array().map_or(0, Vec::len);
-                    add(4, count_tokens_text(&tc.to_string()), n);
+                "system" => add(1, tokens, 1),
+                "user" => add(2, tokens, 1),
+                "assistant" => {
+                    if !content.is_empty() {
+                        add(3, tokens, 1);
+                    }
+                    if let Some(tc) = m.get("tool_calls") {
+                        let n = tc.as_array().map_or(0, Vec::len);
+                        add(4, count_tokens_text(&tc.to_string()), n);
+                    }
                 }
+                "tool" => add(5, tokens, 1),
+                _ => add(6, tokens, 1),
             }
-            "tool" => add(5, tokens, 1),
-            _ => add(6, tokens, 1),
         }
     }
-    // Tool-Schemas direkt hinter dem System-Prompt einsortieren.
+}
+
+/// Report from the `ShortTermMemory` (default path without ctxman).
+fn memory_report(agent: &Agent) -> ContextReport {
+    let mut tally = HistoryTally::default();
+    tally.add(&agent.memory.messages);
+    memory_report_from(agent, &tally)
+}
+
+/// The report of `agent` without ctxman, from counts over its whole history.
+fn memory_report_from(agent: &Agent, tally: &HistoryTally) -> ContextReport {
+    let mut sections =
+        MEMORY_SECTIONS
+            .iter()
+            .zip(tally.sections)
+            .map(|(label, (tokens, count))| ContextSegment {
+                label: label.to_string(),
+                tokens,
+                count,
+                note: None,
+            });
+    // Tool schemas go right after the system prompt; empty sections are left out.
     let mut segments: Vec<ContextSegment> = Vec::new();
-    let mut rest = sections.into_iter();
-    segments.extend(rest.next().filter(|s| s.count > 0));
+    segments.extend(sections.next().filter(|s| s.count > 0));
     segments.extend(schema_segment(agent));
-    segments.extend(rest.filter(|s| s.count > 0));
+    segments.extend(sections.filter(|s| s.count > 0));
     finish_report(segments, agent.token_budget, false)
+}
+
+/// [`context_report`] for the per-step context record: without ctxman it takes
+/// the counts from `tally`, which must cover the whole current history.
+pub(crate) fn context_report_counted(agent: &Agent, tally: &HistoryTally) -> ContextReport {
+    #[cfg(feature = "ctxman")]
+    if let Some(ctx) = &agent.context {
+        return ctxman_report(agent, ctx);
+    }
+    memory_report_from(agent, tally)
 }
 
 /// Report aus den ctxman-Segmenten (Feature `ctxman`, `--ctx`).
