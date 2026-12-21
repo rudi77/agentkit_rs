@@ -598,11 +598,12 @@ agentkit --graph ./data/graph  # Projekt-Wissen an anderem Ort
 agentkit --no-graph            # aus für diesen Lauf ("graph": false in config.json: dauerhaft)
 ```
 
-  The CLI still accepts the deprecated `--memory FILE` option for existing
-  JSONL workflows using `remember` and `recall`. New workflows should use
-  the knowledge graph. This option and the old `--plan`, `--plain` and
-  `--react` flags print a warning on stderr. See [section 8](#8-strategien)
-  for strategy and tool selection.
+  The knowledge graph is the only long-term memory of the CLI. The former
+  `--memory FILE` option (a JSONL file read and written by the `remember` and
+  `recall` tools) has been removed, as have the strategy flags `--react`,
+  `--plan` and `--plain`. The CLI rejects them like any unknown option
+  (exit code 3). Use `-s react` or `-s plan_execute` instead of the strategy
+  flags, see [section 8](#8-strategien); `--mode plan` is a different feature.
 
 - **Session-Persistenz** aktivierst du mit `--session FILE`: der Verlauf wird nach jedem
   Auftrag gespeichert und beim Start geladen — ein Absturz oder Neustart kostet höchstens

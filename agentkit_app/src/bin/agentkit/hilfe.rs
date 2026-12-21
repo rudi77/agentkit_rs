@@ -6,10 +6,8 @@ use super::VERSION;
 /// direkt gedruckten String-Literals, damit ein Test prüfen kann, dass neue
 /// Abschnitte (z. B. `work`) wirklich drin stehen, ohne stdout mitschneiden zu müssen.
 ///
-/// `--memory` und die Strategie-Kurzformen `--react`/`--plan`/`--plain` stehen
-/// bewusst nicht mehr hier: der Parser nimmt sie weiter an und warnt (siehe
-/// `abkuendigung` in `args.rs`), aber das Gedächtnis ist der Wissensgraph,
-/// und `--plan` wird zu leicht mit `--mode plan` verwechselt.
+/// `-s plan` and `-s plain` still parse but are not advertised: `plan` is too
+/// easily confused with `--mode plan`, and `plain` is what `--tools none` sets.
 pub(super) fn cli_help_text() -> String {
     format!(
         "agentkit {VERSION} — Claude-Code-artiges CLI/TUI für den agentkit-Agenten\n\n\
@@ -21,17 +19,19 @@ pub(super) fn cli_help_text() -> String {
            agentkit config          Konfiguration prüfen (show|path|init) — ~/.agentkit/config.json\n  \
            agentkit completions SH  Shell-Completion ausgeben (bash|zsh|fish|powershell)\n  \
            agentkit read-pdf FILE   PDF-Text extrahieren auf stdout (kein LLM; Feature `pdf`)\n  \
-           agentkit work SUB        Arbeits-Runtime (Feature `work`): Vorhaben in Work Items\n  \
-                                    zerlegen und abarbeiten — überlebt den Prozess. SUB ist eins\n  \
-                                    von create|list|run|resume|status|items|events|watch|budget|\n  \
-                                    pause|retry|approve|reject. Details: `agentkit work --help`\n  \
+           agentkit work SUB        work runtime (feature `work`): split a project into work\n  \
+                                    items and work through them — outlives the process. SUB is\n  \
+                                    one of create|list|run|resume|status|items|events|watch|\n  \
+                                    budget|pause|cancel|add-items|retry|approve|reject.\n  \
+                                    Details: `agentkit work --help`\n  \
            agentkit viz             Ereignisstrom eines Laufs im Browser ansehen (Feature `viz`):\n  \
                                     Agenten, Verlauf, Kontext, Schwarm-Verkehr, Graph und Work.\n  \
                                     Braucht einen mit `--trace DIR` geschriebenen Trace.\n  \
                                     Details: `agentkit viz --help`\n  \
-           agentkit graph SUB       Das Gedächtnis ansehen und pflegen (Feature `graph`): status|\n  \
-                                    list|show|forget|merge|rename|doctor|trust|promote --user.\n  \
-                                    Details: `agentkit graph --help`\n  \
+           agentkit graph SUB       view and maintain the memory (feature `graph`): status|list|\n  \
+                                    show|forget|merge|rename|doctor [--repair]|trust|promote\n  \
+                                    --user. doctor --repair renames unreadable documents to\n  \
+                                    <name>.md.broken (asks first). Details: `agentkit graph --help`\n  \
            agentkit workspace       gespeicherte Workspaces: list | show NAME | delete NAME\n  \
            agentkit skills SUB      Skills installieren: list | install NAME|PFAD|--all |\n  \
                                     remove NAME | pack DIR. Installierte Skills (~/.agentkit/\n  \
@@ -74,11 +74,10 @@ pub(super) fn cli_help_text() -> String {
            -q, --quiet           stderr komplett stumm; Shell nur per -y/allow-Liste\n\n\
          OPTIONEN:\n  \
            -w, --workspace DIR   Sandbox-/Arbeitsverzeichnis (Default: .)\n  \
-           -s, --strategy S      react | plan | plain | plan_execute (Default: react)\n  \
-                                 plan_execute: erst planen, dann je Schritt ein\n  \
-                                 ReAct-Durchlauf mit kurzer Erledigt-Prüfung;\n  \
-                                 erweist sich der Plan als nicht zielführend,\n  \
-                                 wird der Rest umgeplant (begrenzt, s. Profil)\n  \
+           -s, --strategy S      react | plan_execute (default: react)\n  \
+                                 plan_execute: plan first, then one ReAct pass per\n  \
+                                 step with a short done check; if the plan turns out\n  \
+                                 not to work, the rest is replanned (limited, see profile)\n  \
            --mode M              nachfragen | auto (= -y) | plan: erst nur einen\n  \
                                  Plan erstellen (nur lesende Werkzeuge); im REPL/TUI\n  \
                                  danach umsetzen, anpassen oder verwerfen\n  \
@@ -162,7 +161,8 @@ pub(super) fn cli_help_text() -> String {
                                  ~/.agentkit/hooks.json immer geladen\n  \
            --verify              vor der finalen Antwort einen ausgeführten Check verlangen\n  \
            --shell-timeout N     Timeout je run_shell-Befehl in Sekunden (Default: 120)\n  \
-           --no-subagents        das 'task'-Tool deaktivieren\n  \
+           --no-subagents        disable the 'task' tool and the 'swarm' tool (wins over\n  \
+                                 --swarm and the config)\n  \
            --swarm               das 'swarm'-Tool dazugeben: der Agent kann zur Laufzeit\n  \
                                  einen Schwarm aus mehreren Agenten bilden (dauerhaft:\n  \
                                  \"swarm\": true in config.json oder im Profil)\n  \

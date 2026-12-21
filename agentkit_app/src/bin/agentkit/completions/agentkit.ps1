@@ -25,13 +25,15 @@ Register-ArgumentCompleter -Native -CommandName agentkit -ScriptBlock {
     $values = switch ($prev) {
         'completions' { @('bash','zsh','fish','powershell') }
         'config'      { @('show','path','init') }
-        'work'        { @('create','list','run','resume','status','items','events','watch','budget','pause','retry','approve','reject') }
+        'work'        { @('create','list','run','resume','status','items','events','watch','budget','pause','cancel','add-items','retry','approve','reject') }
+        'graph'       { @('status','list','show','forget','merge','rename','doctor','trust','promote') }
+        'doctor'      { @('--repair') }
         'viz'         { @('--trace','--trace-file','--work','--graph','--port','--open') }
         'skills'      { @('list','install','remove','pack','help') }
         'plugins'     { @('list','install','remove','enable','disable','pack','help') }
         'acp'         { @('--listen','--connect','--dir') }
-        '-s'          { @('react','plan','plain') }
-        '--strategy'  { @('react','plan','plain','planning','plan_execute') }
+        '-s'          { @('react','plan_execute') }
+        '--strategy'  { @('react','plan_execute') }
         '--provider'  { @('auto','azure','openai','openai/responses','anthropic','demo') }
         '--format'    { @('text','json','stream-json') }
         '--tools'     { @('none','read_only') }

@@ -8,7 +8,7 @@ _agentkit() {
     # Datei-Vervollständigung unten durch.
     local prev="${words[CURRENT-1]}"
     if [[ "$prev" == "work" ]]; then
-        _values 'work-unterkommando' create list run resume status items events watch budget pause retry approve reject
+        _values 'work-unterkommando' create list run resume status items events watch budget pause cancel add-items retry approve reject
         return
     fi
     if [[ "$prev" == "viz" ]]; then
@@ -23,12 +23,16 @@ _agentkit() {
         _values 'graph-unterkommando' status list show forget merge rename doctor trust promote
         return
     fi
+    if [[ "$prev" == "doctor" ]]; then
+        _values 'doctor-option' --repair
+        return
+    fi
     opts=(
         '1:verb:(completions read-pdf config work viz graph workspace skills plugins mcp-serve acp run)'
         '-w[Arbeitsverzeichnis]:dir:_files -/'
         '--workspace[Arbeitsverzeichnis]:dir:_files -/'
-        '-s[Strategie]:strategy:(react plan plain)'
-        '--strategy[Strategie]:strategy:(react plan plain planning plan_execute)'
+        '-s[Strategie]:strategy:(react plan_execute)'
+        '--strategy[Strategie]:strategy:(react plan_execute)'
         '--skills[Skills-Verzeichnis]:dir:_files -/'
         '--agents[Custom-Rollen-Verzeichnis]:dir:_files -/'
         '--agents-only[Rollen aus --agents ersetzen die eingebauten]'
@@ -42,7 +46,7 @@ _agentkit() {
         '--demo[Demo-Modus erzwingen]'
         '--max-steps[Max. Loop-Schritte]:n:'
         '--mode[Sitzungs-Modus]:mode:(nachfragen auto plan)'
-        '--no-subagents[task-Tool deaktivieren]'
+        '--no-subagents[disable the task and swarm tools]'
         '--swarm[swarm-Tool dazugeben]'
         '--no-swarm[swarm-Tool nicht dazugeben (Default)]'
         '--no-project-instructions[AGENTS.md nicht laden]'

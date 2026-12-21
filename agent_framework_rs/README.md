@@ -1312,8 +1312,7 @@ der Rust-Port aus [`../ctxman_rs`](../ctxman_rs) das Kontext-Management
   It moves large tool results into a blob store and leaves a summary and
   reference in the context. At 80%, major collection summarizes older content.
   With `--ctx DIR`, promoted facts go to `DIR/facts.jsonl` in the
-  `LongTermMemory` format by default. The deprecated `--memory FILE` option
-  redirects those writes to the legacy file used by `recall`.
+  `LongTermMemory` format.
 - **Page Fault:** über das Tool `expand_context_ref` holt sich das Modell ausgelagerte
   Inhalte bei Bedarf vollständig zurück.
 - **Snapshot-Resume:** der komplette Kontext (inkl. Blob-Referenzen) liegt als
