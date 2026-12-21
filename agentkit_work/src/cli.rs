@@ -41,7 +41,7 @@ use crate::graph::GraphGateway;
 use crate::model::{
     id_order, is_item_branch_of, item_branch_name, now_ms, slug, ArtifactKind, CompletionReason,
     ExecutorKind, ProjectStatus, RunStatus, VerificationPolicy, WorkBudget, WorkItem, WorkItemId,
-    WorkItemKind, WorkItemStatus, WorkProject, WorkRun,
+    WorkItemKind, WorkItemStatus, WorkProject, WorkRun, RETRY_BACKOFF_CAP_SECS,
 };
 use crate::recovery;
 use crate::runner::{run_to_completion, RunOutcome, RunnerConfig, WorkProgress};
@@ -185,8 +185,9 @@ sie ab. Der Zustand überlebt den Prozess (Journal unter
 Unterkommandos:
   create --title T --objective O [-w DIR] [--dir DIR]
          [--max-wall-time SEKUNDEN] [--max-items N] [--max-attempts N]
-         [--max-steps N] [--max-parallel N] [--items DATEI]
-         [--verify-command \"<befehl>\"] [--git-isolation] [--format json]
+         [--max-steps N] [--max-parallel N] [--retry-backoff SECONDS]
+         [--items DATEI] [--verify-command \"<befehl>\"] [--git-isolation]
+         [--format json]
       Legt ein neues Vorhaben an und startet Lauf 'R-1'. Gibt die Projekt-ID
       aus (Kebab-Slug des Titels; bei Kollision mit '-2', '-3', … versehen).
       --verify-command setzt die Policy 'automated_tests' mit diesem Befehl
@@ -317,7 +318,7 @@ Unterkommandos:
 
   budget <projekt-id> [-w DIR] [--dir DIR] [--max-wall-time SEKUNDEN]
          [--max-items N] [--max-attempts N] [--max-steps N]
-         [--max-parallel N] [--format json]
+         [--max-parallel N] [--retry-backoff SECONDS] [--format json]
       Shows the current budget, or overwrites the given fields (only those,
       all others stay) and journals 'BudgetUpdated'. Without any flag it only
       shows, nothing is journaled. This is the way out of a run paused with
@@ -326,6 +327,12 @@ Unterkommandos:
       CREATION of planned items (work_add_item, '--items' files); the
       planning item and the review and integration items do not count. A run
       whose item count has reached it still executes its items.
+      --retry-backoff SECONDS (default 0, at most 3600) delays the automatic
+      retry of a failed attempt: the item waits SECONDS after its first
+      failed attempt, twice as long after the second, and so on, never more
+      than 3600 seconds. Other items run in the meantime; 'work run' waits
+      only when nothing else can run. A retry released by 'work retry' or
+      'work reject' long after the failed attempt starts at once.
 
   approve <work-item-id> -p <projekt-id> [--reason TEXT] [-w DIR] [--dir DIR]
       Gibt ein Item frei, das in 'awaiting_verification' auf eine manuelle
@@ -775,6 +782,7 @@ fn budget_json(b: &WorkBudget) -> Value {
         "max_attempts_per_item": b.max_attempts_per_item,
         "max_steps_per_attempt": b.max_steps_per_attempt,
         "max_parallel_agents": b.max_parallel_agents,
+        "retry_backoff_secs": b.retry_backoff_secs,
     })
 }
 
@@ -784,12 +792,13 @@ fn budget_json(b: &WorkBudget) -> Value {
 fn budget_text(b: &WorkBudget) -> String {
     let opt = |v: Option<u64>| v.map(|n| n.to_string()).unwrap_or_else(|| "-".to_string());
     format!(
-        "max_wall_time_secs={} max_work_items={} max_attempts_per_item={} max_steps_per_attempt={} max_parallel_agents={}",
+        "max_wall_time_secs={} max_work_items={} max_attempts_per_item={} max_steps_per_attempt={} max_parallel_agents={} retry_backoff_secs={}",
         opt(b.max_wall_time_secs),
         b.max_work_items.map(|n| n.to_string()).unwrap_or_else(|| "-".to_string()),
         b.max_attempts_per_item,
         b.max_steps_per_attempt,
         b.max_parallel_agents,
+        b.retry_backoff_secs,
     )
 }
 
@@ -980,6 +989,15 @@ fn apply_budget_flags(flags: &Flags, budget: &mut WorkBudget) -> Result<bool, St
         budget.max_parallel_agents = v;
         changed = true;
     }
+    if let Some(v) = parse_opt::<u64>(flags, "--retry-backoff")? {
+        if v > RETRY_BACKOFF_CAP_SECS {
+            return Err(format!(
+                "--retry-backoff must be at most {RETRY_BACKOFF_CAP_SECS} seconds."
+            ));
+        }
+        budget.retry_backoff_secs = v;
+        changed = true;
+    }
     Ok(changed)
 }
 
@@ -1017,6 +1035,7 @@ fn cmd_create(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Exit
             "--max-attempts",
             "--max-steps",
             "--max-parallel",
+            "--retry-backoff",
             "--items",
             "--verify-command",
             "--format",
@@ -2700,7 +2719,11 @@ fn sorted_ids(ids: &[WorkItemId]) -> String {
 /// `recovery::recover_all` auf). `Decision::Run(id)` heißt: nichts läuft
 /// gerade, `id` wäre das nächste, SOBALD ein Worker-Prozess läuft — reine
 /// Vorschau, `watch` selbst startet nie etwas.
-fn watch_waiting_str(decision: Option<&Decision>, running: &[RunningItemInfo]) -> String {
+fn watch_waiting_str(
+    decision: Option<&Decision>,
+    running: &[RunningItemInfo],
+    now_ms: u64,
+) -> String {
     match decision {
         None => "-".to_string(),
         Some(Decision::Done) => "abgeschlossen — alle Items fertig".to_string(),
@@ -2722,6 +2745,11 @@ fn watch_waiting_str(decision: Option<&Decision>, running: &[RunningItemInfo]) -
         Some(Decision::Run(id)) => {
             format!("bereit: {id} würde starten, sobald 'agentkit work run' läuft")
         }
+        Some(Decision::RetryBackoff { items, until_ms }) => format!(
+            "retry backoff: {} due in {}s",
+            sorted_ids(items),
+            until_ms.saturating_sub(now_ms).div_ceil(1000)
+        ),
     }
 }
 
@@ -2770,7 +2798,7 @@ fn render_watch_once(
         )),
         _ => None,
     };
-    let waiting = watch_waiting_str(decision.as_ref(), &running);
+    let waiting = watch_waiting_str(decision.as_ref(), &running, now);
     let tail_entries = read_tail_events(&dir.join(JOURNAL_FILE), tail_n).unwrap_or_default();
     let git_stray_note = git_stray_item_branch_note(project, running.first());
 
@@ -3355,6 +3383,7 @@ fn cmd_budget(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Exit
             "--max-attempts",
             "--max-steps",
             "--max-parallel",
+            "--retry-backoff",
             "--format",
         ],
         &[],

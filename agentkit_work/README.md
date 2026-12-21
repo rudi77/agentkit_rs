@@ -190,10 +190,10 @@ still.
 Repos, und Domänenfunktionen bekommen `now_ms` übergeben statt die Systemuhr zu lesen — nur so
 sind Leases ohne `sleep` testbar. Kein `Clock`-Trait: er hätte genau eine Implementierung.
 
-**Budget ohne Token und Kosten** (§17). `max_wall_time_secs`, `max_work_items`,
-`max_attempts_per_item`, `max_steps_per_attempt`, `max_parallel_agents`. Der `Llm`-Trait des Kerns
-gibt keine Token-Nutzung nach außen, und `rust_decimal` ist keine Dependency. Ein Budget, das
-nicht gemessen werden kann, wäre gelogen.
+**Budget without tokens and cost** (§17). `max_wall_time_secs`, `max_work_items`,
+`max_attempts_per_item`, `max_steps_per_attempt`, `max_parallel_agents`, `retry_backoff_secs`. The
+core's `Llm` trait does not expose token usage, and `rust_decimal` is not a dependency. A budget
+that cannot be measured would be a lie.
 
 **A budget change is its own event, `BudgetUpdated`, not a second
 `ProjectCreated`.** An earlier draft let `agentkit work run --max-steps` change
@@ -207,11 +207,25 @@ also the way out of a run paused with `BudgetExceeded` (`agentkit work budget
 <projekt-id> --max-wall-time SECONDS …`) — before, there was no command for it,
 although the runner comment at `RunPaused` promised exactly that.
 
-**Fünf Fehlerarten statt elf** (§18): `ModelFailure`, `MaxSteps`, `InvalidOutput`, `Interrupted`,
-`BudgetExceeded`. Nur diese fünf haben einen Erzeuger. Ein Retry ist `attempt_count + 1` und ein
-Rücksprung nach `Pending`, ohne Backoff-Schlaf — bei einem Worker laufen andere Items dazwischen.
-Was vom Retry-Konzept wirklich zählt, ist drin: die **vorherige Fehlerursache steht im nächsten
-Arbeitspaket** (§12).
+**Five failure kinds instead of eleven** (§18): `ModelFailure`, `MaxSteps`, `InvalidOutput`,
+`Interrupted`, `BudgetExceeded`. Only these five have a producer. A retry is `attempt_count + 1` and
+a return to `Pending`. What counts most in the retry concept is there: the **cause of the previous
+failure is in the next work package** (§12).
+
+**Exponential backoff between retries, off by default.** `retry_backoff_secs` in the project budget
+(`work create|budget --retry-backoff SECONDS`, default 0 = retry at once, at most 3600) makes an
+item wait after a failed attempt: the base after the first failure, twice as long after the second,
+and so on, never more than 3600 seconds (`scheduler::retry_delay_ms`). A failed attempt is one with
+status `Failed` or one whose verification was rejected; an interrupted attempt does not wait. The
+wait is not stored but derived from the journal (`scheduler::retry_due_ms`): due = end of the
+failed attempt + delay. So an old journal needs no new field, and an item that a human releases
+long after the failure (`work retry`, `work reject`) is due at once. The scheduler skips a waiting
+item and starts the next ready one, so one failing item does not hold back the others. When nothing
+else can run, `decide` returns `Decision::RetryBackoff` and the runner sleeps until the earliest due
+time (in steps of at most 200 ms, so Ctrl-C and the wall-time budget still act); while other
+attempts run, the coordinator wakes at the due time to give the retry a free worker slot.
+`max_attempts` stays the only limit; the wait only delays an attempt. One fixed policy per project,
+not per item: an item has no budget fields of its own, and a per-item setting has no caller yet.
 
 **The way out of a `blocked` run is `retry --extra-attempts N`.** An item that used up its
 attempts ends the run as `blocked`; `budget --max-attempts` only applies to items created later,
