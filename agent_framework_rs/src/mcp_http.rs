@@ -3,7 +3,8 @@
 //! Every JSON-RPC message is one `POST` to the server's single endpoint. The
 //! server answers either with one JSON body or with a `text/event-stream` that
 //! carries the response (and possibly server messages, which are dropped
-//! unanswered, as on stdio). A notification gets `202 Accepted`. The
+//! unanswered here; stdio answers server requests). A notification gets
+//! `202 Accepted`. The
 //! `Mcp-Session-Id` the server hands out on `initialize` and the negotiated
 //! protocol version go back on every later request.
 //!
