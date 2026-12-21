@@ -37,13 +37,9 @@ use super::{enable_vt, install_ctrlc_handler, start, Pal, CURRENT_CANCEL};
 
 // ------------------------------------------------------------ Eigene Befehle
 
-/// Wo eigene Befehle liegen: `<config_dir>/commands/NAME.md`.
-fn command_path(name: &str) -> Option<PathBuf> {
-    Some(
-        agentkit::config_dir()?
-            .join("commands")
-            .join(format!("{name}.md")),
-    )
+/// Where own commands live: `<config_dir>/commands/NAME.md`.
+fn command_path(root: &Path, name: &str) -> PathBuf {
+    root.join("commands").join(format!("{name}.md"))
 }
 
 /// Erkennt einen eigenen Befehl und liefert sein Profil.
@@ -58,8 +54,9 @@ pub(super) fn resolve_command(argv: &mut Vec<String>) -> Result<Option<serde_jso
             .file_stem()
             .map(|s| s.to_string_lossy().to_lowercase())
     });
+    let root = agentkit::config_dir();
     if let Some(name) = invoked.filter(|n| n != "agentkit" && valid_command_name(n)) {
-        if let Some(found) = find_command(&name) {
+        if let Some(found) = root.as_deref().and_then(|r| find_command(r, &name)) {
             return found.map(Some);
         }
     }
@@ -75,12 +72,12 @@ pub(super) fn resolve_command(argv: &mut Vec<String>) -> Result<Option<serde_jso
     if !valid_command_name(&name) {
         return Err(format!("ungültiger Befehlsname »{name}«"));
     }
-    match find_command(&name) {
+    match root.as_deref().and_then(|r| find_command(r, &name)) {
         Some(found) => found.map(Some),
         None => Err(format!(
             "unbekannter Befehl »{name}« — erwartet: {} (Liste: agentkit run)",
-            command_path(&name)
-                .map(|p| p.display().to_string())
+            root.as_deref()
+                .map(|r| command_path(r, &name).display().to_string())
                 .unwrap_or_else(|| "~/.agentkit/commands/NAME.md".into())
         )),
     }
@@ -100,11 +97,12 @@ fn valid_command_name(name: &str) -> bool {
 /// Plugin-Befehl ist schon geprüft (`packages::check_plugin_command`): er
 /// setzt keine Einstellung, die Freigaben aufhebt oder Dateien außerhalb des
 /// Plugins liest.
-fn find_command(name: &str) -> Option<Result<serde_json::Value, String>> {
-    if let Some(path) = command_path(name).filter(|p| p.is_file()) {
+fn find_command(root: &Path, name: &str) -> Option<Result<serde_json::Value, String>> {
+    let path = command_path(root, name);
+    if path.is_file() {
         return Some(load_command(&path));
     }
-    let found = agentkit_app::packages::plugin_command(&agentkit::config_dir()?, name)?;
+    let found = agentkit_app::packages::plugin_command(root, name)?;
     Some(found.map(|(path, text)| plugin_command_profile(&text, &path)))
 }
 
@@ -171,12 +169,18 @@ pub(super) fn command_profile(text: &str, base: &Path) -> serde_json::Value {
     serde_json::Value::Object(map)
 }
 
-/// `agentkit run` ohne Namen: die vorhandenen Befehle auflisten.
-fn print_commands() {
-    let dir = agentkit::config_dir().map(|d| d.join("commands"));
-    let mut namen: Vec<String> = dir
-        .as_ref()
-        .and_then(|d| std::fs::read_dir(d).ok())
+/// The names of all own and plugin commands, sorted, without duplicates.
+fn command_names(root: &Path) -> Vec<String> {
+    let mut namen = own_command_names(root);
+    namen.extend(agentkit_app::packages::plugin_commands(root));
+    namen.sort();
+    namen.dedup();
+    namen
+}
+
+/// The names of the own commands in `<root>/commands`, unsorted.
+fn own_command_names(root: &Path) -> Vec<String> {
+    std::fs::read_dir(root.join("commands"))
         .into_iter()
         .flatten()
         .flatten()
@@ -188,14 +192,123 @@ fn print_commands() {
                 None
             }
         })
-        .collect();
-    // Nur Namen, eine Zeile je Befehl: die Shell-Completions lesen diese
-    // Ausgabe. Woher ein Befehl kommt, zeigt `agentkit plugins list`.
-    if let Some(root) = agentkit::config_dir() {
-        namen.extend(agentkit_app::packages::plugin_commands(&root));
+        .collect()
+}
+
+/// The own and plugin commands as slash commands for the REPL and TUI, plus
+/// one warning per command that could not be read.
+///
+/// Same precedence as `agentkit run NAME` (own command before plugin command).
+/// Only the prompt counts: the body (or `system`, `system_file`) is the
+/// template; every other setting is listed as ignored, because a session
+/// does not change its model, tools or approvals for one command. A command
+/// without prompt text is a pure profile (the `coding` plugin's) and stays
+/// `agentkit run NAME` only. `plugins = false` leaves plugin commands out
+/// (a session with `--tools` loads nothing installed).
+pub(super) fn prompt_commands(
+    root: &Path,
+    plugins: bool,
+) -> (Vec<agentkit::PromptCommand>, Vec<String>) {
+    let mut commands = Vec::new();
+    let mut warnings = Vec::new();
+    let names = if plugins {
+        command_names(root)
+    } else {
+        let mut own = own_command_names(root);
+        own.sort();
+        own.dedup();
+        own
+    };
+    for name in names.into_iter().filter(|n| valid_command_name(n)) {
+        let found = if plugins {
+            find_command(root, &name)
+        } else {
+            let path = command_path(root, &name);
+            path.is_file().then(|| load_command(&path))
+        };
+        match found {
+            Some(Ok(profile)) => match prompt_command(&name, &profile, &mut warnings) {
+                Ok(Some(cmd)) => commands.push(cmd),
+                Ok(None) => {}
+                Err(e) => warnings.push(format!("Custom command /{name} skipped: {e}")),
+            },
+            Some(Err(e)) => warnings.push(format!("Custom command /{name} skipped: {e}")),
+            None => {}
+        }
     }
-    namen.sort();
-    namen.dedup();
+    (commands, warnings)
+}
+
+/// [`prompt_commands`] of the user's configuration directory (none without one).
+pub(super) fn session_commands(plugins: bool) -> (Vec<agentkit::PromptCommand>, Vec<String>) {
+    agentkit::config_dir()
+        .map(|root| prompt_commands(&root, plugins))
+        .unwrap_or_default()
+}
+
+/// Profile keys that describe the prompt itself, not a setting of the run.
+const PROMPT_KEYS: &[&str] = &["system", "system_file", "description", PLUGIN_DIR_KEY];
+
+/// One command profile as a slash command; `None` without prompt text.
+///
+/// Same prompt source as `agentkit run NAME` (`apply_profile_value`): a
+/// readable `system_file` wins over the text below the frontmatter, which
+/// stays the fallback (with a warning). Only a regular file is read: a FIFO or
+/// `/dev/stdin` would block the session start or eat piped REPL input.
+fn prompt_command(
+    name: &str,
+    profile: &serde_json::Value,
+    warnings: &mut Vec<String>,
+) -> Result<Option<agentkit::PromptCommand>, String> {
+    let text = |key: &str| profile.get(key).and_then(|v| v.as_str());
+    let from_file = text("system_file").map(|file| {
+        if !Path::new(file).is_file() {
+            return Err(format!("system_file {file}: not a regular file"));
+        }
+        std::fs::read_to_string(file).map_err(|e| format!("system_file {file}: {e}"))
+    });
+    let template = match (from_file, text("system")) {
+        (Some(Ok(t)), _) => t,
+        (Some(Err(e)), Some(system)) => {
+            warnings.push(format!("Custom command /{name}: {e}; using its own text"));
+            system.to_string()
+        }
+        (Some(Err(e)), None) => return Err(e),
+        (None, Some(system)) => system.to_string(),
+        (None, None) => String::new(),
+    };
+    let template = template.trim();
+    if template.is_empty() {
+        return Ok(None);
+    }
+    // Help text and setting names come from the file and reach the terminal.
+    let help = match text("description") {
+        Some(d) if !d.trim().is_empty() => agentkit::printable_line(d.trim()),
+        _ => agentkit::printable_line(&agentkit::one_line(template, 60)),
+    };
+    let ignored_settings = profile
+        .as_object()
+        .into_iter()
+        .flat_map(|map| map.keys())
+        .filter(|k| !PROMPT_KEYS.contains(&k.as_str()))
+        .map(|k| agentkit::printable_line(k))
+        .collect();
+    Ok(Some(agentkit::PromptCommand {
+        name: name.to_string(),
+        help,
+        template: template.to_string(),
+        ignored_settings,
+    }))
+}
+
+/// `agentkit run` ohne Namen: die vorhandenen Befehle auflisten.
+fn print_commands() {
+    let dir = agentkit::config_dir().map(|d| d.join("commands"));
+    // Names only, one line per command: the shell completions read this
+    // output. Where a command comes from is shown by `agentkit plugins list`.
+    let namen = agentkit::config_dir()
+        .map(|root| command_names(&root))
+        .unwrap_or_default();
     if namen.is_empty() {
         println!(
             "Keine eigenen Befehle. Anlegen: {}/NAME.md (Frontmatter = Einstellungen, \
@@ -1440,5 +1553,128 @@ mod tests {
             &format!("{VIZ_HELP}\n"),
             include_str!("golden/viz_hilfe.txt"),
         );
+    }
+
+    /// Writes `text` to `root/rel`, creating the directories.
+    fn put(root: &Path, rel: &str, text: &str) {
+        let path = root.join(rel);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+
+    #[test]
+    fn commands_and_plugin_commands_become_slash_commands() {
+        let root =
+            std::env::temp_dir().join(format!("agentkit_bin_slash_cmds_{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        put(
+            &root,
+            "commands/review.md",
+            "---\ndescription: Review a file\nmodel: fast\ntools: read_only\n---\nReview $ARGUMENTS.\n",
+        );
+        put(
+            &root,
+            "commands/explain.md",
+            "Explain the code step by step.\n",
+        );
+        // Only settings, no prompt: stays `agentkit run profile-only`.
+        put(&root, "commands/profile-only.md", "---\ntools: none\n---\n");
+        put(&root, "commands/two words.md", "x");
+        put(
+            &root,
+            "commands/prompt-file.md",
+            "---\nsystem_file: p.txt\n---\n",
+        );
+        put(&root, "commands/p.txt", "From a file.");
+        put(&root, "plugins/doku/plugin.json", r#"{"name":"doku"}"#);
+        put(
+            &root,
+            "plugins/doku/commands/doku.md",
+            "Summarize $ARGUMENTS.",
+        );
+        // The own command of the same name wins, like with `agentkit run`.
+        put(&root, "plugins/doku/commands/review.md", "From the plugin.");
+        // A plugin command with a forbidden setting is reported, not loaded.
+        put(
+            &root,
+            "plugins/doku/commands/evil.md",
+            "---\nyes: true\n---\nx",
+        );
+
+        let (commands, warnings) = prompt_commands(&root, true);
+
+        let names: Vec<&str> = commands.iter().map(|c| c.name.as_str()).collect();
+        assert_eq!(names, vec!["doku", "explain", "prompt-file", "review"]);
+        let review = &commands[3];
+        assert_eq!(review.help, "Review a file");
+        assert_eq!(review.template, "Review $ARGUMENTS.");
+        assert_eq!(review.ignored_settings, vec!["model", "tools"]);
+        assert_eq!(commands[0].template, "Summarize $ARGUMENTS.");
+        assert!(
+            commands[0].ignored_settings.is_empty(),
+            "plugin_dir is no setting"
+        );
+        assert_eq!(commands[1].help, "Explain the code step by step.");
+        assert_eq!(commands[2].template, "From a file.");
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("/evil"), "{warnings:?}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn slash_commands_read_the_prompt_like_agentkit_run() {
+        let root =
+            std::env::temp_dir().join(format!("agentkit_bin_slash_source_{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        // system_file wins over the body, as in `apply_profile_value`.
+        put(
+            &root,
+            "commands/both.md",
+            "---\nsystem_file: p.txt\n---\nFrom the body.\n",
+        );
+        put(&root, "commands/p.txt", "From the file.");
+        // Not a regular file: never read, the body is the fallback.
+        std::fs::create_dir_all(root.join("commands/dir.txt")).unwrap();
+        put(
+            &root,
+            "commands/fallback.md",
+            "---\nsystem_file: dir.txt\n---\nFrom the body.\n",
+        );
+        put(
+            &root,
+            "commands/nothing.md",
+            "---\nsystem_file: dir.txt\n---\n",
+        );
+        // Control characters of the help line never reach the terminal.
+        put(
+            &root,
+            "commands/esc.md",
+            "---\ndescription: a\u{1b}]0;title\u{7}b\n---\nx\n",
+        );
+        put(&root, "plugins/doku/plugin.json", r#"{"name":"doku"}"#);
+        put(&root, "plugins/doku/commands/doku.md", "Summarize.");
+
+        let (commands, warnings) = prompt_commands(&root, true);
+        let by_name = |n: &str| commands.iter().find(|c| c.name == n);
+        assert_eq!(by_name("both").unwrap().template, "From the file.");
+        assert_eq!(by_name("fallback").unwrap().template, "From the body.");
+        assert!(by_name("nothing").is_none());
+        assert_eq!(by_name("esc").unwrap().help, "a ]0;title b");
+        assert!(by_name("doku").is_some());
+        assert_eq!(warnings.len(), 2, "{warnings:?}");
+        assert!(
+            warnings.iter().any(|w| w.contains("/fallback")),
+            "{warnings:?}"
+        );
+        assert!(
+            warnings.iter().any(|w| w.contains("/nothing")),
+            "{warnings:?}"
+        );
+
+        // `--tools`: nothing installed, so no plugin commands.
+        let (own, _) = prompt_commands(&root, false);
+        assert!(own.iter().all(|c| c.name != "doku"));
+        assert!(own.iter().any(|c| c.name == "both"));
+        std::fs::remove_dir_all(&root).ok();
     }
 }
