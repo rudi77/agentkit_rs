@@ -296,9 +296,10 @@ fn background_shells_enabled() -> bool {
 
 /// Opt-in for the `web_fetch` tool (feature `web`): `AGENTKIT_WEB_FETCH=1`
 /// (or `true`), which `"web_fetch": true` in config.json also sets. Read from
-/// the environment like `AGENTKIT_BACKGROUND_SHELLS`, so every build path
-/// (CLI, TUI, work runner, `acp`, `mcp-serve`) behaves the same. Off by
-/// default: the tool reaches outside the machine.
+/// the environment like `AGENTKIT_BACKGROUND_SHELLS`, so every front end that
+/// builds its agent here behaves the same. Code that builds `CodingTools`
+/// itself (the swarm members) does not get the tool. Off by default: the tool
+/// reaches outside the machine.
 fn web_fetch_enabled() -> bool {
     matches!(
         std::env::var(crate::coding::WEB_FETCH_ENV).as_deref(),

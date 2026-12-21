@@ -729,17 +729,23 @@ sonst:
 - **Built-in `web_fetch`** (`src/coding/web.rs`, feature `web`, opt-in, no Python counterpart,
   #270). With `AGENTKIT_WEB_FETCH=1` (or `"web_fetch": true` in config.json; a project `.env`
   cannot set it) the coding tools add `web_fetch`: one GET of a public `http://`/`https://`
-  URL, returned as text. It asks for approval like `run_shell`, as the command
-  `web_fetch <url>`, and is declared destructive, so `--dry-run` blocks it and read-only roles
-  do not get it. SSRF guard: a custom ureq resolver drops every non-public address (loopback,
-  private, link-local incl. cloud metadata, CGN, multicast, documentation and benchmark nets,
-  IPv4-mapped/compatible, NAT64, 6to4 and Teredo forms); ureq connects only to what it
-  returns, on every redirect hop and for literal IPs, so DNS rebinding and redirects to local
-  addresses are refused before a connection. No proxy from the environment (it would bypass
-  the resolver), no cookies, no credentials in the URL, at most 5 redirects. Limits: connect
-  10 s, read 20 s, request 30 s, 35 s overall wait (ureq has no DNS deadline; the stop button
-  ends the wait), 2 MB body after gzip decoding, 100000 characters of text. Shown are only
-  `text/*`, JSON and XML (incl. `+json`/`+xml`); other types give one line with the size.
+  URL, returned as text. It goes through the guardrails and the approval like `run_shell`, as
+  the command `web_fetch <url>` (shell separators and `$<>` percent-encoded, so the approval
+  path sees one command with the program `web_fetch`), and is declared destructive, so
+  `--dry-run` blocks it and read-only roles do not get it. SSRF guard: a custom ureq resolver
+  drops every non-public address (loopback, private, link-local incl. cloud metadata, CGN,
+  multicast, documentation and benchmark nets, IPv6 outside `2000::/3`, `2001::/23`,
+  IPv4-mapped/compatible, NAT64, 6to4 forms); ureq connects only to what it returns, also for
+  literal IPs, so DNS rebinding is refused before a connection. Redirects are followed by
+  `web_fetch`, not by ureq: each target is checked again (ureq would send `user:pw@` of a
+  target as Basic auth), only targets on the approved host are followed (at most 5), and a
+  redirect to another host is returned to the model as a note. No proxy from the environment
+  (it would bypass the resolver), no cookies, no credentials. Limits: connect 10 s, 30 s for
+  the whole fetch incl. redirects and body, 35 s overall wait (ureq has no DNS deadline; the
+  stop button ends the wait), 2 MB body after gzip decoding, text cut so the result fits
+  `TRUNCATE_LIMIT` (the agent loop would otherwise cut its middle). Control characters are
+  removed. Shown are only `text/*`, JSON and XML (incl. `+json`/`+xml`); other types give one
+  line with the size.
   HTML becomes text through a small hand-written converter (`src/coding/web/html.rs`: drops
   script/style bodies, block elements become lines, links keep their target, common character
   references decoded); `html2text` would add 15 crates. Every result starts with a line that

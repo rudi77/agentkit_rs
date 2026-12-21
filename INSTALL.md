@@ -308,7 +308,8 @@ the release binaries): the agent may then fetch a public `http://` or `https://`
 GET and gets its text back. It is off by default; for a single run set
 `AGENTKIT_WEB_FETCH=1` instead. Each fetch asks for approval like a shell command (the
 command shown is `web_fetch <url>`; `allow: ["web_fetch"]` or `-y` skips the question).
-Local and private network addresses are refused, also after a redirect.
+Local and private network addresses are refused. Redirects are followed only on the
+approved host; a redirect to another host is reported and needs a new fetch.
 
 ```powershell
 agentkit config path     # wo liegt die Datei?

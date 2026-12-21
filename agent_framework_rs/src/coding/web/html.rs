@@ -88,7 +88,7 @@ pub(crate) fn html_to_text(html: &str) -> String {
                     out.push_link_target(&target, link_start);
                 }
             }
-        } else if SKIPPED.contains(&tag.name.as_str()) {
+        } else if SKIPPED.contains(&tag.name.as_str()) && !tag.self_closing {
             let end = format!("</{}", tag.name);
             pos = match lower[pos..].find(&end) {
                 Some(i) => {
@@ -127,6 +127,8 @@ struct Tag {
     href: Option<String>,
     /// Bytes from `<` to the closing `>` inclusive.
     len: usize,
+    /// Ends with `/>` (`<svg/>`): it has no body to skip.
+    self_closing: bool,
 }
 
 /// Reads the tag at the start of `s` (which begins with `<`). `None` if no tag
@@ -147,6 +149,7 @@ fn parse_tag(s: &str) -> Option<Tag> {
             closing: false,
             href: None,
             len: end,
+            self_closing: false,
         });
     }
     if !first.is_ascii_alphabetic() {
@@ -179,6 +182,7 @@ fn parse_tag(s: &str) -> Option<Tag> {
         closing,
         href,
         len: (i + 1).min(s.len()),
+        self_closing: i < bytes.len() && i > 0 && bytes[i - 1] == b'/',
     })
 }
 
@@ -316,7 +320,9 @@ impl Text {
 }
 
 /// Decodes `&amp; &lt; &gt; &quot; &#39; &apos; &nbsp;` and numeric character
-/// references. Anything else stays as written.
+/// references. Anything else stays as written. The `;` is looked for only in
+/// the next [`MAX_REFERENCE`] bytes: searching the whole rest made a page full
+/// of `&` quadratic.
 fn decode_entities(s: &str) -> String {
     if !s.contains('&') {
         return s.to_string();
@@ -326,9 +332,11 @@ fn decode_entities(s: &str) -> String {
     while let Some(amp) = rest.find('&') {
         out.push_str(&rest[..amp]);
         rest = &rest[amp..];
-        let decoded = rest[1..]
-            .find(';')
-            .filter(|&semi| semi <= 10)
+        // `;` is ASCII, so its byte position is a char boundary.
+        let decoded = rest.as_bytes()[1..]
+            .iter()
+            .take(MAX_REFERENCE + 1)
+            .position(|&b| b == b';')
             .and_then(|semi| entity(&rest[1..1 + semi]).map(|c| (c, semi + 2)));
         match decoded {
             Some((c, len)) => {
@@ -344,6 +352,9 @@ fn decode_entities(s: &str) -> String {
     out.push_str(rest);
     out
 }
+
+/// Longest reference name between `&` and `;` that is decoded (`#x10FFFF`).
+const MAX_REFERENCE: usize = 10;
 
 /// The character a reference name (between `&` and `;`) stands for.
 fn entity(name: &str) -> Option<char> {
@@ -421,6 +432,23 @@ mod tests {
     fn comments_doctype_and_quoted_brackets_are_no_text() {
         let html = "<!DOCTYPE html><!-- <p>hidden</p> --><p title=\"a > b\">shown</p>";
         assert_eq!(html_to_text(html), "shown");
+    }
+
+    #[test]
+    fn a_self_closing_skipped_element_keeps_the_text_after_it() {
+        assert_eq!(
+            html_to_text("<svg/><p>Article</p><svg><path/></svg><p>more</p>"),
+            "Article\nmore"
+        );
+    }
+
+    /// Linear in the input: 2 MB of `&` without any `;` took minutes before.
+    #[test]
+    fn many_ampersands_are_fast() {
+        let html = "&".repeat(2 * 1024 * 1024);
+        let start = std::time::Instant::now();
+        assert_eq!(decode_entities(&html).len(), html.len());
+        assert!(start.elapsed() < std::time::Duration::from_secs(5));
     }
 
     #[test]

@@ -931,12 +931,17 @@ bindet.
 - **Web access (`web_fetch`, opt-in):** off by default. With `AGENTKIT_WEB_FETCH=1` or
   `"web_fetch": true` in `config.json` the agent gets the `web_fetch` tool: one GET of a
   public `http://` or `https://` URL. Each fetch asks for approval like a shell command (shown
-  as `web_fetch <url>`; `-y` or `allow: ["web_fetch"]` skip the question), and `--dry-run`
-  blocks it. Addresses in local or private networks (loopback, `10.x`, `192.168.x`,
-  `169.254.x` with cloud metadata services, IPv6 local ranges and IPv4 addresses hidden in
-  IPv6 forms) are refused, also when a public server redirects there or a host name resolves
-  there; no proxy from the environment, no cookies, no credentials. At most 2 MB are read and
-  100000 characters returned; only text, HTML, JSON and XML are shown. The result is marked as
+  as `web_fetch <url>`, with `;`, `&`, `|`, `$`, `<`, `>` and backticks percent-encoded so the
+  URL stays one command; `-y`, `allow: ["web_fetch"]` in `config.json` or in the project
+  instructions skip the question, `deny: ["web_fetch"]` there blocks it even with `-y`), and
+  `--dry-run` blocks it. Addresses in local or private networks (loopback, `10.x`,
+  `192.168.x`, `169.254.x` with cloud metadata services, IPv6 outside global unicast, and IPv4
+  addresses hidden in IPv6 forms) are refused, also when a host name resolves there. Redirects
+  are followed only on the approved host (at most 5); a redirect to another host is reported
+  to the agent, which has to fetch that URL again (and so asks again). No proxy from the
+  environment, no cookies, no credentials, also not in a redirect target. At most 2 MB are
+  read, and the text is cut to fit one tool result (about 15000 characters); only text, HTML,
+  JSON and XML are shown, control characters are removed. The result is marked as
   untrusted external content: a web page can contain instructions aimed at the agent, so
   combine web access with `-y` only in a run whose other tools you would also give to a
   stranger's text.
