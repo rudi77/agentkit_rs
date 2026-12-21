@@ -41,10 +41,11 @@ jobs:
               --locked --no-default-features
               --locked --no-default-features --features ctxman
               --locked --no-default-features --features tui
+              --locked --no-default-features --features sandbox
             builds: ""
             clippy_args: |
               --locked
-              --locked --features "tui pdf ctxman tiktoken"
+              --locked --features "tui pdf ctxman tiktoken sandbox"
             fmt: true
             clippy_deny: true
           - crate: ctxman_rs
@@ -100,11 +101,11 @@ jobs:
               --locked --no-default-features --features graph
               --locked --no-default-features --features work
               --locked --no-default-features --features "viz work graph"
-              --locked --features "tui pdf ctxman tiktoken graph work viz"
+              --locked --features "tui pdf ctxman tiktoken graph work viz sandbox"
             builds: ""
             clippy_args: |
               --locked
-              --locked --features "tui pdf ctxman tiktoken graph work viz"
+              --locked --features "tui pdf ctxman tiktoken graph work viz sandbox"
             fmt: true
             clippy_deny: true
     steps:
@@ -205,7 +206,7 @@ jobs:
 
       - name: Build (Release-Kombination)
         shell: bash
-        run: cargo build --manifest-path agentkit_app/Cargo.toml --locked --bin agentkit --features "tui pdf ctxman tiktoken graph work viz"
+        run: cargo build --manifest-path agentkit_app/Cargo.toml --locked --bin agentkit --features "tui pdf ctxman tiktoken graph work viz sandbox"
 
       - name: Tests agent_framework_rs
         shell: bash

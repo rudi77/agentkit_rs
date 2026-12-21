@@ -82,11 +82,11 @@ $Repo = 'rudi77/agentkit_rs'
 # eine stillschweigend dünnere (siehe .github/workflows/release.yml).
 if ($NoTui) {
     $Asset    = 'agentkit-cli-windows-x86_64.exe'
-    $Features = 'pdf ctxman tiktoken graph work viz'
+    $Features = 'pdf ctxman tiktoken graph work viz sandbox'
     $Label    = 'ohne Terminal-UI (schlank, für Skripte/Automatisierung)'
 } else {
     $Asset    = 'agentkit-windows-x86_64.exe'
-    $Features = 'tui pdf ctxman tiktoken graph work viz'
+    $Features = 'tui pdf ctxman tiktoken graph work viz sandbox'
     $Label    = 'mit Terminal-UI'
 }
 

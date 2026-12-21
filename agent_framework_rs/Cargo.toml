@@ -34,6 +34,15 @@ ctxman = { path = "../ctxman_rs", optional = true }
 # ULID-Parsing für expand_context_ref (nur mit `ctxman`; dieselbe Version wie ctxman).
 ulid = { version = "1", optional = true }
 
+# Write sandbox for shell commands (feature `sandbox`, `--sandbox`): Linux
+# Landlock. Target-gated, so Windows/macOS builds pull nothing even with the
+# feature on.
+[target.'cfg(target_os = "linux")'.dependencies]
+landlock = { version = "0.4.8", optional = true }
+# open(2) with O_PATH | O_NOFOLLOW for the writable roots, mkdtemp, atexit.
+# Already in the tree through landlock; no new crate.
+libc = { version = "0.2.186", optional = true }
+
 [features]
 default = ["openai"]
 # Real LLM path (Azure/OpenAI) over ureq. Without this feature the core (incl.
@@ -59,6 +68,10 @@ ctxman = ["dep:ctxman", "dep:ulid"]
 # der Zeichen-Heuristik). o200k_base passt zur GPT-4o/5-Familie. Zieht `tiktoken-rs`
 # (eingebettete Daten, offline). Release-Builds aktivieren das Feature.
 tiktoken = ["ctxman", "ctxman/tiktoken"]
+# Opt-in write sandbox for `run_shell` and background shells (`--sandbox`,
+# `AGENTKIT_SANDBOX=1`): Landlock on Linux. On other targets the feature adds
+# nothing, and a requested sandbox fails with an error at start.
+sandbox = ["dep:landlock", "dep:libc"]
 
 [dev-dependencies]
 
