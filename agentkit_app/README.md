@@ -31,6 +31,24 @@ und Erklärung des Tools gehen in jedem Modellaufruf mit, auch wenn nie ein Schw
 LLM-Zugang) gibt es keinen Coding-Agenten und damit auch kein `swarm`-Tool — dieselbe
 Grenze gilt dort schon fürs `task`-Tool.
 
+## Hooks
+
+Use `--hooks FILE` or `~/.agentkit/hooks.json` to check prompts and tool calls or
+receive session and answer notifications. The same prompt policy applies in demo mode
+and on cache hits. With `--patch` the session hooks run in the copy before the diff
+is generated. See the [hooks reference](../agent_framework_rs/docs/USER_MANUAL.md#hooks)
+for exit codes, variables and examples.
+
+## Installing skills and plugins
+
+`agentkit skills install NAME` and `agentkit plugins install NAME` fetch a package
+from the latest stable release. Both named installs and `install --all` query
+the GitHub API once and use the returned tag for the package and `SHA256SUMS`.
+They require the default `upgrade` feature and a matching checksum entry.
+If verification fails, agentkit leaves existing installations untouched.
+Local directories and JSON packages work offline without this feature.
+See the [installation guide](../INSTALL.md#installing-skills-and-plugins) for examples.
+
 ## Bauen, testen, installieren
 
 ```bash
@@ -46,6 +64,7 @@ cargo install --path agentkit_app --bin agentkit --features "tui pdf ctxman tikt
 | `pdf` | nein | `read_pdf`-Tool + `agentkit read-pdf` |
 | `ctxman` | nein | Context-Management (`--ctx DIR`), an beide Bibliotheken durchgereicht |
 | `tiktoken` | nein | provider-genaue Token-Zählung; impliziert `ctxman` |
+| `web` | **yes** | built-in `web_fetch` tool; registered only when a run switches it on (`AGENTKIT_WEB_FETCH=1` or `"web_fetch": true` in config.json) |
 
 Release-Binaries: `voll` = `tui pdf ctxman tiktoken`, `cli` = `pdf ctxman tiktoken`.
 
@@ -69,5 +88,6 @@ entscheidet sich für Unwinding.
 | Schwarm-Laufzeit und das `swarm`-Tool | `../agentkit_swarm/src/` |
 | Argument-Parsing, CLI-Renderer, Verdrahtung | `src/bin/agentkit/` (Einstieg `main.rs`) |
 | Installierbare Skills und Plugins (`agentkit skills\|plugins …`, Mitladen in beiden Binaries) | `src/packages.rs` |
+| Own and plugin commands as slash commands in REPL and TUI (`/NAME args`; loading, precedence, warnings) | `src/bin/agentkit/verben.rs` (`prompt_commands`); shared rules in `agentkit::prompt_commands` |
 | Das erste Skill-Paket (Release-Asset `agentkit-skills.json`) | `skills/` |
 | The `coding` plugin (release asset `agentkit-plugins.json`; copies of the skills in `skills/`, switched on and off as a group) | `plugins/coding/` |

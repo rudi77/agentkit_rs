@@ -4,12 +4,12 @@
 use std::io::{IsTerminal, Write};
 use std::path::Path;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
+use std::time::Instant;
 
-use agentkit::{
-    new_cancel, run_with_strategy, Agent, AgentEvent, EventBus, EventData, RunStrategy,
-    TraceWriter, Usage, DONE,
-};
+use agentkit::strategy::{run_user_turn, TurnSource};
+use agentkit::{new_cancel, Agent, AgentEvent, EventBus, EventData, TraceWriter, Usage, DONE};
 
 use super::freigabe::{FREIGABE_LAEUFT, STDERR_ZEILE};
 use super::pipe::run_usage;
@@ -96,6 +96,25 @@ impl Spinner {
     }
 }
 
+/// Hidden thinking must neither clear the spinner nor postpone its next
+/// frame. The trace already receives every event directly from the bus.
+fn next_display_event(
+    events: &Receiver<AgentEvent>,
+    stream_json: bool,
+    deadline: Instant,
+) -> Result<AgentEvent, RecvTimeoutError> {
+    loop {
+        let event = events.recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
+        if stream_json || event.etype != agentkit::THINKING_DELTA {
+            return Ok(event);
+        }
+        // A busy queue can keep returning events even with a zero timeout.
+        if Instant::now() >= deadline {
+            return Err(RecvTimeoutError::Timeout);
+        }
+    }
+}
+
 /// Zählt dieses Event als HARTER Lauf-Fehler (Modell/Netz unerreichbar)?
 ///
 /// Zwei Einschränkungen, beide nötig:
@@ -161,18 +180,17 @@ impl TokenBudget {
     }
 }
 
-/// `cancel`: ein vom Aufrufer verwalteter Stop-Knopf (`--each` teilt EINEN
-/// für alle Aufträge, damit Ctrl-C, `--timeout` und das Token-Limit alle
-/// treffen). `None` = `run_task` legt einen eigenen an und hängt ihn an Ctrl-C.
+/// Run a live or cached turn. A rejected prompt returns its reason in `Err`.
+/// `--each` supplies a shared cancel flag. Other runs install their own for Ctrl-C.
 pub(super) fn run_task(
     agent: Agent,
     task: &str,
     renderer: &mut Renderer,
     trace: Option<&TraceSink>,
-    strategy: RunStrategy,
+    source: TurnSource,
     budget: &TokenBudget,
     cancel: Option<&agentkit::Cancel>,
-) -> (Agent, String, bool, Usage) {
+) -> (Agent, Result<String, String>, bool, Usage) {
     // Der Mitschnitt hängt am BUS, nicht an dieser Schleife: so landen auch
     // Nachzügler eines Sub-Agenten im Trace, die nach dem Abschluss-DONE
     // kommen und die Anzeige hier nicht mehr sieht.
@@ -192,32 +210,32 @@ pub(super) fn run_task(
     let cancel_worker = cancel.clone();
     let mut agent = agent;
     std::thread::spawn(move || {
-        let final_ = run_with_strategy(
+        let final_ = run_user_turn(
             &mut agent,
             &task_owned,
             &bus,
             -1,
             Some(&cancel_worker),
-            &strategy,
+            source,
         );
         let _ = tx.send((agent, final_));
     });
 
-    // Nur das Root-DONE (leere `source`) beendet die Anzeige; Sub-Agent-DONEs nicht.
-    //
-    // `recv_timeout` statt `recv`, damit in der Wartezeit ein Spinner laufen
-    // kann — bewusst OHNE zweiten Thread: der würde sich mit der Ausgabe des
-    // Renderers um dieselbe Zeile streiten. Der Spinner läuft nur bis zum
-    // ersten Ereignis; danach zeigt der Trace selbst den Fortschritt.
+    // Only the root DONE ends the display. Keep the spinner on the same
+    // thread as the renderer so they never write over each other.
     let mut hard_error = false;
     // Summe über ALLE Agenten dieses Auftrags (Sub-Agenten, Schwarm) — bezahlt
     // wird jeder Call, also zählt auch jeder gegen `--token-limit`.
     let mut usage = Usage::default();
     let mut spinner = Spinner::new(renderer.pal);
     loop {
-        let ev = match q.recv_timeout(Spinner::INTERVAL) {
+        let ev = match next_display_event(
+            &q,
+            renderer.stream_json,
+            Instant::now() + Spinner::INTERVAL,
+        ) {
             Ok(ev) => ev,
-            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
+            Err(RecvTimeoutError::Timeout) => {
                 if renderer.spinner {
                     spinner.tick();
                 }
@@ -265,7 +283,7 @@ pub(super) fn run_task(
         Ok(pair) => pair,
         Err(_) => {
             eprintln!("[ERROR] Der Agenten-Thread ist abgestürzt — Lauf abgebrochen.");
-            (build_dummy(), "(abgebrochen)".to_string())
+            (build_dummy(), Ok("(abgebrochen)".to_string()))
         }
     };
     if eigener_knopf {
@@ -287,6 +305,34 @@ pub(super) fn build_dummy() -> Agent {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hidden_thinking_keeps_the_spinner_deadline_and_json_gets_every_delta() {
+        let bus = EventBus::new();
+        let terminal = bus.subscribe();
+        let json = bus.subscribe();
+        let thought = AgentEvent::new(
+            agentkit::THINKING_DELTA,
+            EventData::thinking_delta("hm".into()),
+        );
+        let answer = AgentEvent::new(agentkit::TEXT_DELTA, EventData::TextDelta("ok".into()));
+        bus.publish(thought.clone());
+        bus.publish(thought.clone());
+        bus.publish(answer.clone());
+
+        assert_eq!(
+            next_display_event(&terminal, false, Instant::now()),
+            Err(RecvTimeoutError::Timeout)
+        );
+        let deadline = Instant::now() + std::time::Duration::from_secs(5);
+        assert_eq!(
+            next_display_event(&terminal, false, deadline),
+            Ok(answer.clone())
+        );
+        for expected in [thought.clone(), thought, answer] {
+            assert_eq!(next_display_event(&json, true, deadline), Ok(expected));
+        }
+    }
 
     /// Das gemeinsame Token-Budget meldet das Überschreiten genau einmal.
     #[test]

@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 // vergleichbar bleibt.
 pub const STEP: &str = "step"; // ein neuer Loop-Schritt beginnt
 pub const TEXT_DELTA: &str = "text_delta"; // ein Stück der Antwort (Streaming-Token)
+pub const THINKING_DELTA: &str = "thinking_delta"; // a piece of the model's thinking/reasoning (no Python counterpart)
 pub const TOOL_CALL: &str = "tool_call"; // Agent ruft ein Tool auf
 pub const TOOL_RESULT: &str = "tool_result"; // Ergebnis eines Tools
 pub const PLAN: &str = "plan"; // der Agent hat seinen Plan / seine Todo-Liste aktualisiert
@@ -138,6 +139,17 @@ pub enum EventData {
     None,
 }
 
+impl EventData {
+    /// Keep exhaustive matches on the public enum compatible. Thinking uses
+    /// its own event type and a structured payload so answer consumers ignore it.
+    pub fn thinking_delta(text: String) -> Self {
+        Self::Structured {
+            kind: THINKING_DELTA.into(),
+            payload: Value::String(text),
+        }
+    }
+}
+
 /// Ein typisiertes Agenten-Event (entspricht `AgentEvent` aus Python).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AgentEvent {
@@ -201,6 +213,19 @@ impl AgentEvent {
             task_id,
             source.to_string(),
         )
+    }
+
+    /// Visible thinking from this agent or a helper. It never contributes to
+    /// [`Self::text`], the final answer or the conversation history.
+    pub fn thinking_text(&self) -> Option<&str> {
+        match &self.data {
+            EventData::Structured { kind, payload }
+                if self.etype == THINKING_DELTA && kind == THINKING_DELTA =>
+            {
+                payload.as_str()
+            }
+            _ => None,
+        }
     }
 
     /// Bequemer Zugriff auf den finalen/abschließenden Text, falls vorhanden.

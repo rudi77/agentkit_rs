@@ -675,6 +675,11 @@ pub struct Agent {
     /// jeden zu tun ist (ACP: der Editor schließt die Verbindung). Der Kern
     /// ruft sie nie von sich aus auf.
     pub on_session_end: Option<SessionEndFn>,
+    /// The `user_prompt` and `stop` hooks of this agent's turns, run by
+    /// [`crate::run_with_strategy`]. `None` = none; [`crate::build_coding_agent`]
+    /// sets them when a hook file is loaded. Sub-agents, swarm members and
+    /// work items keep `None`: they have no turns of a user.
+    pub hooks: Option<crate::hooks::WorkspaceHooks>,
     /// Geteilter Lauf-Kontext (aktiver Bus/Cancel) — von Tools wie `task` gelesen.
     run: RunHandle,
     /// Wie viele Nachrichten schon als Kontext-Datensatz auf dem Bus lagen
@@ -781,10 +786,13 @@ impl Agent {
         // Eigener Griff aufs Modell: die Sicht auf den Verlauf borgt `self` ganz.
         let llm = Arc::clone(&self.llm);
         let meter = UsageMeter::new(llm.as_ref());
-        let bewegt = self.verlauf().verdichten_jetzt(&meter, hint);
+        let compacted = self.verlauf().verdichten_jetzt(&meter, hint);
         // No event sink here: the next run emits it (see `complete_usage`).
         self.complete_usage.extend(meter.into_usage());
-        bewegt
+        if compacted {
+            self.tools.context_reset();
+        }
+        compacted
     }
 
     /// Verwaltet ctxman den Kontext (`--ctx`)? Dann rendert **er** die
@@ -811,6 +819,7 @@ impl Agent {
     /// sehen.
     pub fn reset_conversation(&mut self) -> Result<(), String> {
         self.traced_messages = 0;
+        self.tools.context_reset();
         self.verlauf().zuruecksetzen()
     }
 
@@ -834,6 +843,7 @@ impl Agent {
         match self.memory.rewind_to_turn(turn) {
             Some(entfernt) => {
                 self.traced_messages = 0;
+                self.tools.context_reset();
                 if self.verlauf().neu_aufbauen().is_err() {
                     return RewindOutcome::ContextManaged;
                 }
@@ -1098,6 +1108,7 @@ impl Agent {
         self.complete_usage.extend(meter.into_usage());
         if verdichtet {
             stand.gemessen = 0;
+            self.tools.context_reset();
             // The history was rewritten: the next context record has to send
             // all of it. The length alone is not reliable: if the compacted
             // history grows past its old length before the next record, the
@@ -1875,14 +1886,11 @@ struct Antwort {
     input_tokens: Option<u64>,
 }
 
-/// Konsumiert den Streaming-Iterator: ruft `on_event` für jedes Token (TEXT_DELTA)
-/// und setzt fragmentierte tool_call-Deltas pro `index` wieder zusammen.
+/// Emit thinking and answer deltas in stream order and assemble tool calls by index.
+/// Only answer text contributes to the reply or to the partial text on error.
 ///
-/// `Err` ⇔ der Stream brach mittendrin ab — mit der Fehlermeldung und dem bis
-/// dahin gestreamten Text. Eine [`Antwort`] wird daraus bewusst nicht: eine
-/// halbe Antwort als fertige auszugeben (mit Exit 0) ist schlimmer, als den
-/// Schritt als Fehler zu melden; halbe Tool-Aufrufe fallen ganz weg. Ein
-/// Abbruch über `should_stop` ist dagegen ein reguläres Ende.
+/// A broken stream returns the error and partial text so the caller can retry.
+/// Incomplete calls must never run. A cooperative stop ends the stream normally.
 fn consume_stream<F: FnMut(AgentEvent)>(
     stream: ChunkStream,
     mut should_stop: impl FnMut() -> bool,
@@ -1916,6 +1924,14 @@ fn consume_stream<F: FnMut(AgentEvent)>(
         if let Some(usage) = usage {
             input_tokens = Some(usage.input_tokens);
             on_event(AgentEvent::new(TOKEN_USAGE, EventData::TokenUsage(usage)));
+        }
+        // Shown, never kept: the history holds only the answer. Providers
+        // that must see their thinking again keep it in their adapter.
+        if let Some(thinking) = delta.thinking.filter(|t| !t.is_empty()) {
+            on_event(AgentEvent::new(
+                THINKING_DELTA,
+                EventData::thinking_delta(thinking),
+            ));
         }
         if let Some(text) = delta.content {
             if !text.is_empty() {
@@ -2138,6 +2154,7 @@ impl AgentBuilder {
             memory,
             turn_context: None,
             on_session_end: None,
+            hooks: None,
             run: self.run_handle.unwrap_or_default(),
             traced_messages: 0,
             traced_tools: 0,

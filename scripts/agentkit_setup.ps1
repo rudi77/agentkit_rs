@@ -1,60 +1,60 @@
 <#
 .SYNOPSIS
-    agentkit-Setup für Windows — herunterladen, installieren, konfigurieren.
+    agentkit setup for Windows - download, install, configure.
 
 .DESCRIPTION
-    Ein Aufruf, drei Dinge:
+    One call, three things:
 
-      1. `agentkit.exe` aus dem GitHub-Release holen und nach
-         %LOCALAPPDATA%\Programs\agentkit\bin legen,
-      2. dieses Verzeichnis in den PATH des *Benutzers* aufnehmen (kein Admin,
-         kein Installer, keine Uninstall-/COM-Registry-Einträge — nur die
-         PATH-Variable des angemeldeten Nutzers, die `-Uninstall` wieder aufräumt),
-      3. die Konfiguration unter %USERPROFILE%\.agentkit\config.json anlegen.
+      1. fetch `agentkit.exe` from the GitHub release and put it into
+         %LOCALAPPDATA%\Programs\agentkit\bin,
+      2. add that directory to the *user* PATH (no admin, no installer, no
+         uninstall or COM registry entries - only the PATH variable of the
+         signed-in user, which `-Uninstall` cleans up again),
+      3. create the configuration at %USERPROFILE%\.agentkit\config.json.
 
-    Danach trägt der Anwender dort nur noch seine Azure-Werte ein (endpoint,
-    api_key, deployment) — `agentkit config show` prüft, ob es passt.
+    After that the user only enters the Azure values there (endpoint,
+    api_key, deployment) - `agentkit config show` checks that they fit.
 
 .PARAMETER Version
-    Release-Tag (z. B. v0.1.0) oder 'latest' (Default).
+    Release tag (e.g. v0.1.0) or 'latest' (default).
 
 .PARAMETER InstallDir
-    Zielverzeichnis (Default: %LOCALAPPDATA%\Programs\agentkit). Die Executable
-    landet in dessen Unterordner `bin`.
+    Target directory (default: %LOCALAPPDATA%\Programs\agentkit). The executable
+    goes into its subfolder `bin`.
 
 .PARAMETER NoPath
-    PATH unangetastet lassen (die Executable ist dann nur per vollem Pfad erreichbar).
+    Leave PATH untouched (the executable is then reachable only by its full path).
 
 .PARAMETER NoCompletions
-    Keine PowerShell-Vervollständigung an $PROFILE anhängen.
+    Do not append PowerShell completions to $PROFILE.
 
 .PARAMETER NoTui
-    Die schlanke Variante ohne Terminal-UI installieren (kein ratatui) — gedacht für
-    Skripte, Pipelines und CI, wo `--tui` nie startet. CLI, REPL, `--format json`,
-    Exit-Codes und `read-pdf` sind identisch; nur `--tui` weist sich selbst ab.
+    Install the slim variant without terminal UI (no ratatui) - meant for
+    scripts, pipelines and CI, where `--tui` never starts. CLI, REPL, `--format json`,
+    exit codes and `read-pdf` are identical; only `--tui` refuses to start.
 
 .PARAMETER FromSource
-    Nicht herunterladen, sondern lokal mit cargo bauen (braucht Rust; ohne Klon
-    zusätzlich git). Respektiert -NoTui.
+    Do not download; build locally with cargo instead (needs Rust; without a
+    clone also git). Respects -NoTui.
 
 .PARAMETER WithExamples
-    Zusätzlich die Beispiele (accounts_payable, pr_review inkl. ADO-Reviewer,
-    coding_swarm, …) aus dem Release nach <InstallDir>\examples entpacken.
+    Also unpack the examples (accounts_payable, pr_review incl. ADO reviewer,
+    coding_swarm, ...) from the release into <InstallDir>\examples.
 
 .PARAMETER Uninstall
-    Executable und PATH-Eintrag entfernen. Die Konfiguration bleibt erhalten.
+    Remove the executable and the PATH entry. The configuration is kept.
 
 .EXAMPLE
-    # Der Normalfall — herunterladen und ausführen:
-    irm https://raw.githubusercontent.com/rudi77/agentkit_rs/main/scripts/agentkit_setup.ps1 | iex
+    # The normal case - download and run:
+    irm https://github.com/rudi77/agentkit_rs/releases/latest/download/agentkit_setup.ps1 | iex
 
 .EXAMPLE
-    # Mit Optionen (iex kann keine Parameter durchreichen -> Scriptblock):
-    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/rudi77/agentkit_rs/main/scripts/agentkit_setup.ps1))) -Version v0.1.0
+    # With options (iex cannot pass parameters -> script block):
+    & ([scriptblock]::Create((irm https://github.com/rudi77/agentkit_rs/releases/latest/download/agentkit_setup.ps1))) -Version v0.1.0
 
 .EXAMPLE
-    # Schlanke Automatisierungs-Variante (ohne Terminal-UI):
-    & ([scriptblock]::Create((irm https://raw.githubusercontent.com/rudi77/agentkit_rs/main/scripts/agentkit_setup.ps1))) -NoTui
+    # Slim automation variant (without terminal UI):
+    & ([scriptblock]::Create((irm https://github.com/rudi77/agentkit_rs/releases/latest/download/agentkit_setup.ps1))) -NoTui
 
 .EXAMPLE
     .\scripts\agentkit_setup.ps1 -Uninstall
@@ -75,32 +75,34 @@ $ErrorActionPreference = 'Stop'
 
 $Repo = 'rudi77/agentkit_rs'
 
-# Zwei Release-Varianten, derselbe Agent-Kern — nur der Feature-Satz unterscheidet sie.
-# `pdf`, `ctxman`, `tiktoken`, `graph`, `work` und `viz` sind in BEIDEN drin; `tui` nur
-# in der vollen. $Features gilt für -FromSource und MUSS zum jeweiligen Asset passen:
-# Wer aus dem Quellcode baut, soll dieselbe Binary bekommen wie der Download, nicht
-# eine stillschweigend dünnere (siehe .github/workflows/release.yml).
+# Two release variants, the same agent core - only the feature set differs.
+# `pdf`, `ctxman`, `tiktoken`, `graph`, `work` and `viz` are in BOTH; `tui` only
+# in the full one. $Features applies to -FromSource and MUST match the asset:
+# a build from source must get the same binary as the download, not a
+# silently thinner one (see .github/workflows/release.yml).
 if ($NoTui) {
     $Asset    = 'agentkit-cli-windows-x86_64.exe'
     $Features = 'pdf ctxman tiktoken graph work viz sandbox'
-    $Label    = 'ohne Terminal-UI (schlank, für Skripte/Automatisierung)'
+    $Label    = 'without terminal UI (slim, for scripts/automation)'
 } else {
     $Asset    = 'agentkit-windows-x86_64.exe'
     $Features = 'tui pdf ctxman tiktoken graph work viz sandbox'
-    $Label    = 'mit Terminal-UI'
+    $Label    = 'with terminal UI'
 }
 
 $BinDir = Join-Path $InstallDir 'bin'
 $ExePath = Join-Path $BinDir 'agentkit.exe'
 
-function Write-Info($m) { Write-Host "» $m" -ForegroundColor Cyan }
-function Write-Ok($m)   { Write-Host "✓ $m" -ForegroundColor Green }
+# Messages stay ASCII: Windows PowerShell 5.1 reads a script without BOM in the
+# ANSI code page, so any non-ASCII character can break parsing.
+function Write-Info($m) { Write-Host "> $m" -ForegroundColor Cyan }
+function Write-Ok($m)   { Write-Host "+ $m" -ForegroundColor Green }
 function Write-Warn2($m){ Write-Host "! $m" -ForegroundColor Yellow }
 function Have($cmd)     { [bool](Get-Command $cmd -ErrorAction SilentlyContinue) }
 
 # --------------------------------------------------------------------- PATH
-# Der Benutzer-PATH (HKCU\Environment) ist die einzige Stelle, die wir anfassen —
-# das ist es, was "in den PATH aufnehmen" unter Windows heißt. Idempotent, ohne Admin.
+# The user PATH (HKCU\Environment) is the only place we touch - that is what
+# "add to PATH" means on Windows. Idempotent, no admin.
 
 function Get-UserPathEntries {
     $raw = [Environment]::GetEnvironmentVariable('Path', 'User')
@@ -111,13 +113,13 @@ function Get-UserPathEntries {
 function Add-ToUserPath($dir) {
     $entries = Get-UserPathEntries
     if ($entries -contains $dir) {
-        Write-Ok "PATH enthält bereits: $dir"
+        Write-Ok "PATH already contains: $dir"
     } else {
         $new = (@($entries) + $dir) -join ';'
         [Environment]::SetEnvironmentVariable('Path', $new, 'User')
-        Write-Ok "PATH (Benutzer) ergänzt um: $dir"
+        Write-Ok "Added to the user PATH: $dir"
     }
-    # Aktuelle Sitzung sofort nutzbar machen (sonst erst nach Neustart der Shell).
+    # Make the current session usable right away (otherwise only after a shell restart).
     if (($env:Path -split ';') -notcontains $dir) { $env:Path = "$env:Path;$dir" }
 }
 
@@ -126,52 +128,52 @@ function Remove-FromUserPath($dir) {
     if ($entries -notcontains $dir) { return }
     $new = ($entries | Where-Object { $_ -ne $dir }) -join ';'
     [Environment]::SetEnvironmentVariable('Path', $new, 'User')
-    Write-Ok "PATH-Eintrag entfernt: $dir"
+    Write-Ok "PATH entry removed: $dir"
 }
 
 # ---------------------------------------------------------------- Uninstall
 if ($Uninstall) {
-    Write-Info "Deinstalliere agentkit …"
+    Write-Info "Uninstalling agentkit ..."
     Remove-FromUserPath $BinDir
     if (Test-Path $InstallDir) {
         try {
             Remove-Item -Recurse -Force $InstallDir
-            Write-Ok "Entfernt: $InstallDir"
+            Write-Ok "Removed: $InstallDir"
         } catch {
-            Write-Warn2 "Konnte $InstallDir nicht löschen (läuft agentkit noch?): $($_.Exception.Message)"
+            Write-Warn2 "Could not delete $InstallDir (is agentkit still running?): $($_.Exception.Message)"
         }
     } else {
-        Write-Warn2 "Nicht installiert: $InstallDir"
+        Write-Warn2 "Not installed: $InstallDir"
     }
     $cfg = Join-Path $env:USERPROFILE '.agentkit'
-    if (Test-Path $cfg) { Write-Warn2 "Konfiguration bleibt erhalten: $cfg (bei Bedarf selbst löschen)" }
-    Write-Ok 'Fertig.'
+    if (Test-Path $cfg) { Write-Warn2 "Configuration kept: $cfg (delete it yourself if needed)" }
+    Write-Ok 'Done.'
     return
 }
 
-# ------------------------------------------------------------------ Vorprüfung
+# ----------------------------------------------------------------- Precheck
 if ($PSVersionTable.PSVersion.Major -lt 5) {
-    throw "PowerShell 5+ nötig (gefunden: $($PSVersionTable.PSVersion))."
+    throw "PowerShell 5+ required (found: $($PSVersionTable.PSVersion))."
 }
-# Windows PowerShell 5 spricht ohne diesen Schalter noch TLS 1.0 -> GitHub lehnt ab.
+# Without this switch Windows PowerShell 5 still speaks TLS 1.0 -> GitHub refuses.
 try { [Net.ServicePointManager]::SecurityProtocol = [Net.SecurityProtocolType]::Tls12 } catch {}
 
 New-Item -ItemType Directory -Force -Path $BinDir | Out-Null
 
-# Läuft die Executable gerade? Dann ist sie gesperrt und das Kopieren schlüge mittendrin fehl.
-# Verglichen wird der Pfad, nicht der Name: ein agentkit aus einem anderen Verzeichnis
-# (etwa ein eigener Build) sperrt diese Datei nicht. Ein Prozess, dessen Pfad sich nicht
-# lesen lässt (fremder Benutzer, 32-Bit-Shell), zählt vorsichtshalber als dieser.
+# Is the executable running? Then it is locked and the copy would fail halfway.
+# The path is compared, not the name: an agentkit from another directory
+# (e.g. an own build) does not lock this file. A process whose path cannot be
+# read (other user, 32-bit shell) counts as this one, to be safe.
 if (Test-Path $ExePath) {
     $ziel = (Resolve-Path $ExePath).Path
     $laeuft = Get-Process -Name 'agentkit' -ErrorAction SilentlyContinue |
         Where-Object { -not $_.Path -or [string]::Equals($_.Path, $ziel, [StringComparison]::OrdinalIgnoreCase) }
     if ($laeuft) {
-        throw "agentkit läuft gerade ($ziel) — bitte beenden und erneut ausführen."
+        throw "agentkit is running ($ziel) - stop it and run again."
     }
 }
 
-# ------------------------------------------------------- Executable besorgen
+# --------------------------------------------------------- Fetch executable
 function Get-AssetUrl($name) {
     if ($Version -eq 'latest') {
         return "https://github.com/$Repo/releases/latest/download/$name"
@@ -212,7 +214,7 @@ function Confirm-AssetChecksum($path, $name) {
 }
 
 function Install-FromRelease {
-    Write-Info "Lade $Asset ($Version, $Label) …"
+    Write-Info "Downloading $Asset ($Version, $Label) ..."
     $tmp = Join-Path ([IO.Path]::GetTempPath()) "agentkit-$([guid]::NewGuid()).exe"
     $url = Get-AssetUrl $Asset
     try {
@@ -239,58 +241,58 @@ function Install-FromRelease {
         Remove-Item $tmp -ErrorAction SilentlyContinue
         throw
     }
-    # Die Vorprüfung vergleicht Pfade als Text; läuft die Datei unter einer anderen
-    # Schreibweise (Kurzname, Verknüpfung), fällt die Sperre erst hier auf.
+    # The precheck compares paths as text; if the file runs under another
+    # spelling (short name, link), the lock only shows up here.
     try {
         Move-Item -Force $tmp $ExePath
     } catch {
         Remove-Item $tmp -ErrorAction SilentlyContinue
-        throw "$ExePath ließ sich nicht ersetzen — läuft agentkit gerade? Beenden und erneut ausführen. ($($_.Exception.Message))"
+        throw "Could not replace $ExePath - is agentkit running? Stop it and run again. ($($_.Exception.Message))"
     }
-    Write-Ok "Installiert: $ExePath"
+    Write-Ok "Installed: $ExePath"
 }
 
 function Install-FromSource {
-    if (-not (Have 'cargo')) { throw "cargo nicht gefunden. Rust installieren: https://rustup.rs" }
+    if (-not (Have 'cargo')) { throw "cargo not found. Install Rust: https://rustup.rs" }
 
-    # Aus einem Klon heraus (Skript liegt in <repo>\scripts\) bauen wir direkt; wird das
-    # Skript per `irm | iex` ausgeführt, gibt es kein $PSScriptRoot -> flach klonen.
+    # From a clone (the script lives in <repo>\scripts\) we build directly; when the
+    # script runs via `irm | iex`, there is no $PSScriptRoot -> shallow clone.
     $rustDir = if ($PSScriptRoot) { Join-Path (Split-Path -Parent $PSScriptRoot) 'agentkit_app' } else { $null }
     $clone = $null
     if (-not ($rustDir -and (Test-Path (Join-Path $rustDir 'Cargo.toml')))) {
-        if (-not (Have 'git')) { throw "git nicht gefunden (nötig, um die Quellen zu holen)." }
+        if (-not (Have 'git')) { throw "git not found (needed to fetch the sources)." }
         $clone = Join-Path ([IO.Path]::GetTempPath()) "agentkit-src-$([guid]::NewGuid())"
-        Write-Info "Klone $Repo …"
+        Write-Info "Cloning $Repo ..."
         git clone --depth 1 "https://github.com/$Repo.git" $clone 2>&1 | Out-Null
-        if ($LASTEXITCODE -ne 0) { throw "git clone fehlgeschlagen." }
+        if ($LASTEXITCODE -ne 0) { throw "git clone failed." }
         $rustDir = Join-Path $clone 'agentkit_app'
     }
 
-    Write-Info "Baue agentkit ($Label, Features: $Features) — das dauert ein paar Minuten …"
+    Write-Info "Building agentkit ($Label, features: $Features) - this takes a few minutes ..."
     cargo build --locked --release --manifest-path (Join-Path $rustDir 'Cargo.toml') --bin agentkit --features "$Features"
-    if ($LASTEXITCODE -ne 0) { throw "cargo build fehlgeschlagen." }
+    if ($LASTEXITCODE -ne 0) { throw "cargo build failed." }
 
     Copy-Item -Force (Join-Path $rustDir 'target\release\agentkit.exe') $ExePath
-    Write-Ok "Installiert: $ExePath"
+    Write-Ok "Installed: $ExePath"
     if ($clone) { Remove-Item -Recurse -Force $clone -ErrorAction SilentlyContinue }
 }
 
 if ($FromSource) { Install-FromSource } else { Install-FromRelease }
 
-# ------------------------------------------------------------------ Beispiele
-# Ab v0.13.0 liegt `agentkit-examples.zip` im Release; entpackt nach
-# <InstallDir>\examples (VERSION-Datei im Archiv nennt den Release-Stand).
+# ----------------------------------------------------------------- Examples
+# Since v0.13.0 the release carries `agentkit-examples.zip`; it is unpacked into
+# <InstallDir>\examples (the VERSION file in the archive names the release).
 if ($WithExamples) {
     $zipUrl = Get-AssetUrl 'agentkit-examples.zip'
     $zipTmp = Join-Path ([IO.Path]::GetTempPath()) "agentkit-examples-$([guid]::NewGuid()).zip"
-    Write-Info "Lade Beispiele ($Version) …"
+    Write-Info "Downloading examples ($Version) ..."
     try {
         Invoke-WebRequest -Uri $zipUrl -OutFile $zipTmp -UseBasicParsing
         Confirm-AssetChecksum $zipTmp 'agentkit-examples.zip'
         Expand-Archive -Path $zipTmp -DestinationPath $InstallDir -Force
-        Write-Ok "Beispiele installiert: $(Join-Path $InstallDir 'examples')"
+        Write-Ok "Examples installed: $(Join-Path $InstallDir 'examples')"
     } catch {
-        Write-Warn2 "Beispiele übersprungen ($zipUrl): $($_.Exception.Message) — gibt es das Asset erst ab v0.13.0?"
+        Write-Warn2 "Examples skipped ($zipUrl): $($_.Exception.Message) - the asset exists from v0.13.0 on."
     } finally {
         Remove-Item $zipTmp -ErrorAction SilentlyContinue
     }
@@ -298,15 +300,15 @@ if ($WithExamples) {
 
 # ---------------------------------------------------------------------- PATH
 if ($NoPath) {
-    Write-Warn2 "PATH unverändert (-NoPath). Aufruf über: $ExePath"
+    Write-Warn2 "PATH unchanged (-NoPath). Run it via: $ExePath"
 } else {
     Add-ToUserPath $BinDir
 }
 
-# -------------------------------------------------------------- Konfiguration
-# Die Vorlage kommt aus der Executable selbst (`agentkit config init`) — so gibt es
-# genau eine Quelle der Wahrheit für das Config-Format, nicht zwei.
-Write-Info "Lege die Konfiguration an …"
+# ------------------------------------------------------------ Configuration
+# The template comes from the executable itself (`agentkit config init`), so there
+# is exactly one source of truth for the config format, not two.
+Write-Info "Creating the configuration ..."
 & $ExePath config init
 $ConfigPath = (& $ExePath config path)
 
@@ -315,40 +317,40 @@ if (-not $NoCompletions) {
     $marker = '# agentkit completions (auto)'
     try {
         if ((Test-Path $PROFILE) -and (Select-String -Path $PROFILE -SimpleMatch $marker -Quiet)) {
-            Write-Ok 'PowerShell-Vervollständigung bereits eingerichtet.'
+            Write-Ok 'PowerShell completions already set up.'
         } else {
             $dir = Split-Path -Parent $PROFILE
             if (-not (Test-Path $dir)) { New-Item -ItemType Directory -Force -Path $dir | Out-Null }
             Add-Content -Path $PROFILE -Value "`n$marker"
             & $ExePath completions powershell | Add-Content -Path $PROFILE
-            Write-Ok "PowerShell-Vervollständigung an `$PROFILE angehängt (neue Shell starten)."
+            Write-Ok "PowerShell completions appended to `$PROFILE (start a new shell)."
         }
     } catch {
-        Write-Warn2 "Vervollständigung übersprungen: $($_.Exception.Message)"
+        Write-Warn2 "Completions skipped: $($_.Exception.Message)"
     }
 }
 
-# ---------------------------------------------------------------- Abschluss
+# -------------------------------------------------------------------- Finish
 $ver = (& $ExePath --version)
 Write-Host ''
-Write-Ok "$ver ist installiert — $Label."
+Write-Ok "$ver is installed - $Label."
 Write-Host ''
-Write-Host 'Noch ein Schritt — Azure-Werte eintragen:' -ForegroundColor White
+Write-Host 'One more step - enter the Azure values:' -ForegroundColor White
 Write-Host "  notepad `"$ConfigPath`"" -ForegroundColor White
-Write-Host '      endpoint    https://<deine-ressource>.openai.azure.com'
-Write-Host '      api_key     <dein Azure-API-Key>'
-Write-Host '      deployment  <dein Deployment-Name>'
+Write-Host '      endpoint    https://<your-resource>.openai.azure.com'
+Write-Host '      api_key     <your Azure API key>'
+Write-Host '      deployment  <your deployment name>'
 Write-Host ''
-Write-Host 'Danach (neue Shell, damit der PATH greift):' -ForegroundColor White
-Write-Host '  agentkit config show          # prüft die Konfiguration'
-Write-Host '  agentkit "Was ist 17 + 25?"   # One-shot'
-Write-Host '  agentkit                      # interaktive Session'
+Write-Host 'Then (in a new shell, so the PATH takes effect):' -ForegroundColor White
+Write-Host '  agentkit config show          # checks the configuration'
+Write-Host '  agentkit "What is 17 + 25?"   # one-shot'
+Write-Host '  agentkit                      # interactive session'
 if ($NoTui) {
-    Write-Host '  cat log.txt | agentkit -p "Fasse zusammen"   # als Unix-Filter (stdout = nur das Resultat)'
-    Write-Host '  (diese Variante hat kein --tui — dafür `-NoTui` weglassen)' -ForegroundColor DarkGray
+    Write-Host '  cat log.txt | agentkit -p "Summarize"   # as a Unix filter (stdout = only the result)'
+    Write-Host '  (this variant has no --tui; drop `-NoTui` to get it)' -ForegroundColor DarkGray
 } else {
-    Write-Host '  agentkit --tui                # Terminal-UI'
+    Write-Host '  agentkit --tui                # terminal UI'
 }
 Write-Host ''
-Write-Host 'Ohne Azure-Werte läuft agentkit im netzfreien Demo-Modus.' -ForegroundColor DarkGray
-Write-Host "Deinstallieren: agentkit_setup.ps1 -Uninstall" -ForegroundColor DarkGray
+Write-Host 'Without Azure values agentkit runs in the offline demo mode.' -ForegroundColor DarkGray
+Write-Host "Uninstall: agentkit_setup.ps1 -Uninstall" -ForegroundColor DarkGray
