@@ -1439,17 +1439,23 @@ im Task-Container mitgeliefertes `AGENTS.md` die Läufe nicht unvergleichbar mac
 #### `AGENTS.md` in subdirectories
 
 A subdirectory can carry its own `AGENTS.md` (for example `frontend/AGENTS.md` in a
-monorepo). It is not read at start. The first time the agent reads, lists, writes or
-edits a path below that directory, agentkit appends the file to that tool result, once.
-Several levels come outermost first. The note names the file; its rules apply below that
-directory and take precedence over the workspace `AGENTS.md` where they conflict.
+monorepo). It is not read at start. The first time the agent reads or lists a path below
+that directory, agentkit appends the file to that tool result, once. Several levels come
+outermost first. The note names the file; its rules apply below that directory and take
+precedence over the `AGENTS.md` of every enclosing directory, the workspace one included,
+where they conflict.
 
+- A first write or edit below that directory is not executed: it fails with the
+  instructions as its message, and the agent repeats it if the instructions allow it.
+- After `/clear`, a rewind or a compaction the file is shown again with the next read.
 - Only `AGENTS.md` is read, never `CLAUDE.md`.
 - `grep` and `glob_files` do not trigger it.
 - Directories such as `node_modules`, `target` or `.git` are skipped, and so are
   directories outside the workspace (`--add-dir`, `--allow-read`).
 - The front matter of a nested file is ignored: guardrails (`deny`/`allow`) come only from
   the global and the workspace file.
+- A symlink that leads out of the workspace, a file that is not a regular file and a file
+  over 8 MiB are never shown.
 - At most 4,000 characters of one file are shown; the note tells the agent where to read
   the rest.
 - It is off with `--no-project-instructions` and with an own `--system`, like the prose of

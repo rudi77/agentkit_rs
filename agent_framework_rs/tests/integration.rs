@@ -8929,3 +8929,33 @@ fn nested_agents_md_follows_the_project_instructions() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Issue #277: after `/clear` (and a rewind or compaction) the note may be
+/// gone from the context, so the next read below the directory brings it
+/// back.
+#[test]
+fn nested_agents_md_comes_back_after_a_conversation_reset() {
+    let dir = std::env::temp_dir().join(format!("agentkit_nested_reset_{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub").join("AGENTS.md"), "NESTED RULE").unwrap();
+    std::fs::write(dir.join("sub").join("a.txt"), "alpha").unwrap();
+    let mut tools = agentkit::ToolRegistry::new();
+    agentkit::CodingTools::new(dir.to_str().unwrap(), false)
+        .with_nested_instructions(true)
+        .register(&mut tools, None);
+    let mut agent = agentkit::Agent::new(Arc::new(FakeLlm::new(vec![])), tools);
+    let read = |agent: &agentkit::Agent| {
+        agent
+            .tools
+            .call("read_file", serde_json::json!({"path": "sub/a.txt"}))
+            .unwrap()
+    };
+
+    assert!(read(&agent).contains("NESTED RULE"));
+    assert!(!read(&agent).contains("NESTED RULE"));
+    agent.reset_conversation().unwrap();
+    assert!(read(&agent).contains("NESTED RULE"));
+
+    std::fs::remove_dir_all(&dir).ok();
+}

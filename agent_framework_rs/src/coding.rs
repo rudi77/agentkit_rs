@@ -21,6 +21,7 @@ use std::sync::{Arc, Mutex, RwLock};
 
 mod checkpoint_store;
 mod nested_instructions;
+pub use nested_instructions::without_nested_instructions;
 mod shells;
 #[cfg(feature = "tui")]
 pub(crate) use checkpoint_store::take_deferred_warnings;
@@ -911,15 +912,43 @@ impl CodingTools {
         })
     }
 
-    /// The nested-instructions note for a path a tool just used, or `None`.
-    /// Resolved like a read: a path that worked for the tool resolves here too.
-    fn nested_instructions_note(
+    /// The nested-instructions note for a path a reading tool just used, or
+    /// `None`. Resolved like a read: a path that worked for the tool resolves
+    /// here too. `whole_file`: the result shows the file in full, so an
+    /// `AGENTS.md` read this way is not repeated.
+    fn nested_instructions_after_read(
+        &self,
+        path: &str,
+        whole_file: bool,
+        budget: usize,
+        seen: &Mutex<std::collections::HashSet<PathBuf>>,
+    ) -> Option<String> {
+        let target = kanonisch(&self.safe_read(path).ok()?)?;
+        let dir = if target.is_dir() {
+            target.clone()
+        } else {
+            target.parent()?.to_path_buf()
+        };
+        let own = whole_file.then_some(target.as_path());
+        nested_instructions::note(&self.inner.workspace, &dir, own, budget, seen)
+    }
+
+    /// The nested-instructions note a write to `path` has to wait for, or
+    /// `None`. The target may not exist yet: its nearest existing directory
+    /// counts.
+    fn nested_instructions_before_write(
         &self,
         path: &str,
         seen: &Mutex<std::collections::HashSet<PathBuf>>,
     ) -> Option<String> {
-        let target = kanonisch(&self.safe_read(path).ok()?)?;
-        nested_instructions::note(&self.inner.workspace, &target, seen)
+        let dir = nested_instructions::existing_dir(&self.safe_write(path).ok()?)?;
+        nested_instructions::note(
+            &self.inner.workspace,
+            &dir,
+            None,
+            nested_instructions::NOTE_LIMIT,
+            seen,
+        )
     }
 
     pub fn list_files(&self, path: &str) -> Result<String, String> {
@@ -2036,6 +2065,16 @@ Verhalten herstellt."
         let seen: Option<nested_instructions::Seen> = self
             .nested_instructions
             .then(|| Arc::new(Mutex::new(std::collections::HashSet::new())));
+        if let Some(seen) = &seen {
+            // The note may be gone from the context after a reset, rewind or
+            // compaction: show it again then.
+            let seen = seen.clone();
+            registry.on_context_reset(Arc::new(move || {
+                if let Ok(mut seen) = seen.lock() {
+                    seen.clear();
+                }
+            }));
+        }
 
         // Only the names THIS call registered: a registry may already carry
         // other tools, and neither the declaration nor the hooks of this
@@ -2055,9 +2094,12 @@ Verhalten herstellt."
             // Inside the hooks: a pre-hook that blocks the call loads nothing,
             // and a post-hook sees what the model will see.
             if let Some(seen) = &seen {
-                if nested_instructions::TOOLS.contains(&name.as_str()) {
+                let n = name.as_str();
+                if nested_instructions::READ_TOOLS.contains(&n)
+                    || nested_instructions::WRITE_TOOLS.contains(&n)
+                {
                     let (me, seen) = (self.clone(), seen.clone());
-                    registry.wrap(&name, |f| nested_instructions::wrap(f, me, seen));
+                    registry.wrap(&name, |f| nested_instructions::wrap(n, f, me, seen));
                 }
             }
             if !self.hooks.is_empty() {

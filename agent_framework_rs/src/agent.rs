@@ -729,7 +729,11 @@ impl Agent {
     pub fn compact_now(&mut self, hint: Option<&str>) -> bool {
         // Eigener Griff aufs Modell: die Sicht auf den Verlauf borgt `self` ganz.
         let llm = Arc::clone(&self.llm);
-        self.verlauf().verdichten_jetzt(llm.as_ref(), hint)
+        let compacted = self.verlauf().verdichten_jetzt(llm.as_ref(), hint);
+        if compacted {
+            self.tools.context_reset();
+        }
+        compacted
     }
 
     /// Verwaltet ctxman den Kontext (`--ctx`)? Dann rendert **er** die
@@ -756,6 +760,7 @@ impl Agent {
     /// sehen.
     pub fn reset_conversation(&mut self) -> Result<(), String> {
         self.traced_messages = 0;
+        self.tools.context_reset();
         self.verlauf().zuruecksetzen()
     }
 
@@ -779,6 +784,7 @@ impl Agent {
         match self.memory.rewind_to_turn(turn) {
             Some(entfernt) => {
                 self.traced_messages = 0;
+                self.tools.context_reset();
                 if self.verlauf().neu_aufbauen().is_err() {
                     return RewindOutcome::ContextManaged;
                 }
@@ -1030,6 +1036,7 @@ impl Agent {
         );
         if verdichtet {
             stand.gemessen = 0;
+            self.tools.context_reset();
             // The history was rewritten: the next context record has to send
             // all of it. The length alone is not reliable: if the compacted
             // history grows past its old length before the next record, the
