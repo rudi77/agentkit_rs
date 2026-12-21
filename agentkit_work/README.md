@@ -35,6 +35,11 @@ agentkit work add-items graceful-swarm-shutdown --items more.json   # Items nach
 agentkit work cancel graceful-swarm-shutdown      # Lauf endgültig abbrechen
 ```
 
+When [model fallback](../agent_framework_rs/docs/USER_MANUAL.md#3-llm-zugang-einrichten)
+is configured, `work run` and `work resume` show each switch on stderr with
+the work item ID if you pass `--steps`. Traces record switches even when
+`--steps` is off.
+
 Ablage, komplett unter dem Workspace:
 
 ```text

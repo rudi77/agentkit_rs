@@ -2904,12 +2904,9 @@ impl App {
             }
             EventData::TokenUsage(u) => self.usage.add(&u),
             EventData::Structured { kind, payload } if kind == crate::MODEL_FALLBACK => {
-                if let Some(model) = payload["model"].as_str() {
+                if let Some(line) = crate::model_fallback_line(&payload) {
                     self.end_assistant();
-                    self.push(note_line(
-                        &format!("Model overloaded, trying {model}"),
-                        self.theme.warning,
-                    ));
+                    self.push(note_line(&line, self.theme.warning));
                 }
             }
             EventData::Structured { kind, payload } if kind == crate::CONNECT_RETRY => {

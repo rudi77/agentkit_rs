@@ -1202,7 +1202,8 @@ impl Agent {
         }
 
         let request_messages: &[Value] = ctx_messages.as_deref().unwrap_or(&self.memory.messages);
-        let mut antwort = self.modell_fragen(request_messages, cancel, on_event);
+        let mut stream = StepStream::new(&self.llm);
+        let mut antwort = self.modell_fragen(&mut stream, request_messages, cancel, on_event);
         // The model refused the request as too big (HTTP 400): compact once,
         // ignoring the pause and the budget check, and ask again. Not with
         // ctxman: its GC owns the size of the history, and `request_messages`
@@ -1220,7 +1221,7 @@ impl Agent {
             if stopped(cancel) {
                 return Err(self.abbrechen("during emergency compaction".into(), &[], on_event));
             }
-            antwort = self.modell_fragen(&self.memory.messages, cancel, on_event);
+            antwort = self.modell_fragen(&mut stream, &self.memory.messages, cancel, on_event);
         }
         let antwort = match antwort {
             Ok(antwort) => antwort,
@@ -1274,6 +1275,7 @@ impl Agent {
     /// Once any chunk arrives, all retries stay on that model for this step.
     fn modell_fragen<F>(
         &self,
+        stream: &mut StepStream,
         messages: &[Value],
         cancel: Option<&Cancel>,
         on_event: &mut F,
@@ -1281,25 +1283,28 @@ impl Agent {
     where
         F: FnMut(AgentEvent),
     {
-        let mut abrisse = 0u32;
-        let mut model = self.llm.as_ref();
-        let models = self.llm.stream_fallbacks();
-        let mut remaining = models.iter();
-        let mut started = false;
         loop {
-            let can_switch = !started && remaining.len() > 0;
+            let can_switch = !stream.started && stream.remaining.len() > 0;
             let versuch = self
-                .stream_with_retry(model, can_switch, messages, cancel, on_event)
+                .stream_with_retry(
+                    stream.model.as_ref(),
+                    can_switch,
+                    messages,
+                    cancel,
+                    on_event,
+                )
                 .map_err(|e| (e, None))
                 .and_then(|s| {
-                    consume_stream(s, &mut started, || stopped(cancel), on_event)
+                    consume_stream(s, &mut stream.started, || stopped(cancel), on_event)
                         .map_err(|(e, text)| (e, Some(text)))
                 });
             match versuch {
                 Ok(a) => return Ok(a),
                 Err((e, teiltext)) => {
-                    if !started && overloaded(&e) && !stopped(cancel) {
-                        if let Some((label, next)) = remaining.next() {
+                    if !stream.started && overloaded(&e) && !stopped(cancel) {
+                        if let Some((label, next)) = stream.remaining.next() {
+                            stream.model = next.stream_snapshot().unwrap_or(next);
+                            stream.disconnects = 0;
                             on_event(AgentEvent::structured(
                                 MODEL_FALLBACK,
                                 json!({"model": label}),
@@ -1309,24 +1314,24 @@ impl Agent {
                             if stopped(cancel) {
                                 return Err((e, teiltext));
                             }
-                            model = next.as_ref();
                             continue;
                         }
                     }
                     let nochmal = teiltext.is_some()
-                        && abrisse < MAX_STREAM_ABRISSE
+                        && stream.disconnects < MAX_STREAM_ABRISSE
                         && !e.contains("refusal")
                         && !e.contains("content_filter")
                         && warte_abbrechbar(
                             Duration::from_millis(
-                                self.retry_backoff_ms.saturating_mul(1u64 << abrisse),
+                                self.retry_backoff_ms
+                                    .saturating_mul(1u64 << stream.disconnects),
                             ),
                             cancel,
                         );
                     if !nochmal {
                         return Err((e, teiltext));
                     }
-                    abrisse += 1;
+                    stream.disconnects += 1;
                 }
             }
         }
@@ -1781,6 +1786,26 @@ fn inhalt_hash(text: &str) -> u64 {
     let mut h = std::collections::hash_map::DefaultHasher::new();
     text.hash(&mut h);
     h.finish()
+}
+
+/// Emergency compaction changes the prompt, but continues the same answer.
+struct StepStream {
+    model: Arc<dyn Llm>,
+    remaining: std::vec::IntoIter<(String, Arc<dyn Llm>)>,
+    started: bool,
+    disconnects: u32,
+}
+
+impl StepStream {
+    fn new(primary: &Arc<dyn Llm>) -> Self {
+        let model = primary.stream_snapshot().unwrap_or_else(|| primary.clone());
+        Self {
+            remaining: model.stream_fallbacks().into_iter(),
+            model,
+            started: false,
+            disconnects: 0,
+        }
+    }
 }
 
 /// Was ein Lauf über seine Schritte hinweg mitführt. Jeder Lauf beginnt

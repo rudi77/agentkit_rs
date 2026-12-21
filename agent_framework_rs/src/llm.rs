@@ -204,6 +204,13 @@ pub trait Llm: Send + Sync {
     /// Derselbe Call streamend -> Iterator über Chunks (Deltas).
     fn stream(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<ChunkStream, String>;
 
+    /// Mutable routers return the current target for one agent step. The
+    /// agent reads its fallback list and sends all retries through that same
+    /// target. Fixed models can use the default and be called directly.
+    fn stream_snapshot(&self) -> Option<Arc<dyn Llm>> {
+        None
+    }
+
     /// Ordered alternatives for the agent to try on overload before the first
     /// chunk. Labels must be safe to display. The agent starts each step on
     /// the primary and never follows a fallback's own list. Report overload
@@ -246,7 +253,8 @@ impl SwitchLlm {
         }
     }
 
-    /// Ersetzt das Ziel; ein gerade laufender Aufruf endet noch auf dem alten.
+    /// Change the target for future calls. A streaming agent step keeps its
+    /// original target and fallback list through retries and compaction.
     pub fn set(&self, llm: std::sync::Arc<dyn Llm>, label: impl Into<String>) {
         *self.ziel.write().unwrap_or_else(|e| e.into_inner()) = (llm, label.into());
     }
@@ -280,6 +288,11 @@ impl Llm for SwitchLlm {
 
     fn stream(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<ChunkStream, String> {
         self.aktuell().stream(messages, tools)
+    }
+
+    fn stream_snapshot(&self) -> Option<Arc<dyn Llm>> {
+        let target = self.aktuell();
+        Some(target.stream_snapshot().unwrap_or(target))
     }
 
     fn stream_fallbacks(&self) -> Vec<(String, Arc<dyn Llm>)> {

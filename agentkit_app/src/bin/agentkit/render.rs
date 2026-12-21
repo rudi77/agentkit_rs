@@ -253,8 +253,8 @@ impl Renderer {
         }
         if let EventData::Structured { kind, payload } = &ev.data {
             if kind == agentkit::MODEL_FALLBACK {
-                if let Some(model) = payload["model"].as_str() {
-                    eprintln!("[INFO] Model overloaded, trying {model}");
+                if let Some(line) = agentkit::model_fallback_line(payload) {
+                    eprintln!("[INFO] {line}");
                 }
                 return;
             }

@@ -775,12 +775,21 @@ sonst:
   Each step starts with the primary. HTTP 429 or 529 while opening the stream,
   or a first stream error of kind `overloaded`, `overloaded_error`,
   `rate_limit_error` or `rate_limit_exceeded`, advances to the next model.
-  The shared rate-limit gate still applies. The last model keeps the usual retry
-  policy. Any successful chunk, even an empty delta, pins retries to that model
-  for the rest of the answer. Non-streaming calls such as compaction stay on
-  their configured model. A `model_fallback` structured event names each
-  alternative before the request. Usage totals still cover all models under the
-  primary label. A job that switches models skips the `--cache` write, so its
+  The shared rate-limit gate still applies. Each model gets its own stream
+  retry budget. The last model keeps the usual overload retry policy.
+  `SwitchLlm` selects the primary and its alternatives together for the step.
+  A call to `set` affects the next step, even if a retry is pending. Any
+  successful chunk, including usage or an empty delta, pins the model for
+  the rest of the answer. Emergency compaction preserves that choice. The
+  non-streaming summary call still uses its separately configured model.
+  If Anthropic reports usage before a provider error, the adapter emits that
+  usage before the error. It counts toward the token limit and pins retries.
+
+  A `model_fallback` structured event names each alternative before the request.
+  The CLI and TUI display a single line with control characters replaced.
+  In `agentkit work`, use `--steps` to see these notices with the item ID.
+  Usage totals cover all models under the primary label.
+  A job that switches models skips the `--cache` write, so its
   result can never be served as a primary-model answer.
 - **Responses API als zweites Leitungsformat des OpenAI-Pfads** (`src/llm/responses.rs`,
   `OPENAI_WIRE_API=responses` bzw. `--wire-api responses`, kein Python-Pendant). Manche

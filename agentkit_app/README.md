@@ -36,7 +36,10 @@ Grenze gilt dort schon fürs `task`-Tool.
 Set `OPENAI_FALLBACK_MODELS`, `ANTHROPIC_FALLBACK_MODELS` or
 `AZURE_OPENAI_FALLBACK_DEPLOYMENTS` to an ordered, comma-separated list of
 alternatives on the same provider. The CLI and TUI can switch on overload
-only before the first chunk. Jobs that switch skip the `--cache` write.
+only before the first chunk, including a usage report. Retries after context
+compaction keep the selected model. The CLI and TUI replace control characters
+in switch notices. In `agentkit work`, add `--steps` to see notices by item.
+Jobs that switch skip the `--cache` write.
 See the [user manual](../agent_framework_rs/docs/USER_MANUAL.md#3-llm-zugang-einrichten).
 
 ## Bauen, testen, installieren

@@ -130,12 +130,21 @@ and the primary ID are ignored.
 
 Each step starts with the primary. On HTTP 429, HTTP 529 or a provider overload
 or rate-limit error before the first chunk, agentkit tries the next model in
-order. The process-wide rate-limit pause still applies. After the first chunk,
-retries stay with that model. A refusal, invalid request or connection failure
-does not trigger a switch. The CLI and TUI announce each attempt, and traces
-and stream JSON record a `model_fallback` event. Usage totals include all
-attempts under the primary model name. Jobs that switch skip the result cache
-write. Non-streaming requests such as compaction keep their configured model.
+order. Each model gets its own stream retries. The process-wide rate-limit
+pause still applies. A refusal, invalid request or connection failure does
+not trigger a switch.
+
+After the first chunk, retries stay with that model even if agentkit needs
+to compact the context. A usage report counts as a chunk. For example, if
+Anthropic reports input tokens and then signals overload, agentkit counts
+those tokens and retries on the same model. Non-streaming requests such as
+the summary itself keep their configured model.
+
+The CLI and TUI announce each switch. For `agentkit work run` and
+`agentkit work resume`, add `--steps` to see switches by work item.
+Traces and stream JSON record a `model_fallback` event. Usage totals include
+all reported tokens under the primary model name. Jobs that switch skip the
+result cache write.
 
 **Anthropic** läuft über die native Messages API, nicht über einen OpenAI-Umweg: der
 wiederholte Teil des Verlaufs wird aus dem Prompt-Cache gelesen (in der Bilanzzeile als

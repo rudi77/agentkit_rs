@@ -179,3 +179,101 @@ fn stop_on_the_switch_event_prevents_the_next_request() {
     assert!(stop.load(Ordering::SeqCst));
     assert_eq!(other.calls(), 0);
 }
+
+#[test]
+fn emergency_compaction_keeps_the_started_fallback_and_its_guard() {
+    let backup = Script::new(
+        vec![
+            Ok(vec![Ok(Chunk::text("part")), Err("disconnect".into())]),
+            Err("HTTP 400: context_length_exceeded".into()),
+            Err("HTTP 529: busy".into()),
+            Ok(vec![Ok(Chunk::text("recovered"))]),
+        ],
+        vec![],
+    );
+    let unused = Arc::new(FakeLlm::new(vec![]));
+    let primary = Script::new(vec![Err("HTTP 429".into())], vec![backup, unused.clone()]);
+    let router = Arc::new(SwitchLlm::new(primary, "primary"));
+    let summary = Arc::new(FakeLlm::new(vec![]));
+    let mut agent = agent(router.clone());
+    for i in 0..10 {
+        agent.memory.add_user(&format!("old task {i}"));
+    }
+    let answer = agent.run_with_events("task", None, |ev| {
+        if matches!(ev.data, EventData::TextDelta(_)) {
+            // The summary is a separate, non-streaming call.
+            router.set(summary.clone(), "summary");
+        }
+    });
+    assert_eq!(summary.complete_calls(), 1);
+    assert_eq!(summary.calls(), 0);
+    assert_eq!(unused.calls(), 0);
+    assert_eq!(answer, "recovered");
+}
+
+#[test]
+fn switching_the_primary_takes_effect_after_the_current_answer() {
+    let original = Script::new(
+        vec![
+            Ok(vec![Ok(Chunk::text("part")), Err("disconnect".into())]),
+            Ok(vec![Ok(Chunk::text("original"))]),
+        ],
+        vec![],
+    );
+    let replacement = Arc::new(FakeLlm::new(vec![vec![Chunk::text("replacement")]]));
+    let router = Arc::new(SwitchLlm::new(original, "original"));
+    let mut agent = agent(router.clone());
+    let answer = agent.run_with_events("task", None, |ev| {
+        if matches!(ev.data, EventData::TextDelta(ref text) if text == "part") {
+            router.set(replacement.clone(), "replacement");
+        }
+    });
+    assert_eq!(answer, "original");
+    assert_eq!(replacement.calls(), 0);
+    assert_eq!(agent.run("next task"), "replacement");
+}
+
+#[test]
+fn fallback_gets_its_own_stream_retry_budget() {
+    let broken = Ok(vec![Err("disconnect".into())]);
+    let backup = Script::new(
+        vec![
+            broken.clone(),
+            broken.clone(),
+            Ok(vec![Ok(Chunk::text("recovered"))]),
+        ],
+        vec![],
+    );
+    let primary = Script::new(
+        vec![broken.clone(), broken, Err("HTTP 429".into())],
+        vec![backup],
+    );
+    assert_eq!(agent(primary).run("task"), "recovered");
+}
+
+#[test]
+fn switching_during_backoff_keeps_the_primary_paired_with_its_fallbacks() {
+    let backup = Arc::new(FakeLlm::new(vec![vec![Chunk::text("backup")]]));
+    let original = Script::new(
+        vec![
+            Err("Netzwerkfehler: timeout".into()),
+            Err("HTTP 429".into()),
+        ],
+        vec![backup.clone()],
+    );
+    let replacement = Arc::new(FakeLlm::new(vec![vec![Chunk::text("replacement")]]));
+    let router = Arc::new(SwitchLlm::new(original, "original"));
+    let mut agent = Agent::builder(router.clone())
+        .retry_backoff_ms(1)
+        .connect_retry_budget(std::time::Duration::from_secs(10))
+        .build();
+    let answer = agent.run_with_events("task", None, |ev| {
+        if matches!(ev.data, EventData::Structured {kind, ..} if kind == agentkit::CONNECT_RETRY) {
+            router.set(replacement.clone(), "replacement");
+        }
+    });
+    assert_eq!(answer, "backup");
+    assert_eq!(backup.calls(), 1);
+    assert_eq!(replacement.calls(), 0);
+    assert_eq!(agent.run("next task"), "replacement");
+}
