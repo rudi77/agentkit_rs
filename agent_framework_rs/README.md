@@ -1477,17 +1477,29 @@ agentkit --no-mcp "…"         # MCP komplett aus
 - **TUI (live):** **F2** öffnet das MCP-Panel — `↑↓` wählen, `Space` schalten; die
   Titelzeile zeigt `MCP <aktiv>/<gesamt>`.
 
-Technisch hält ein geteilter `McpHub` die (einmal aufgebauten) stdio-Sessions; nur ein
-atomares `enabled`-Flag je Server wird umgeschaltet. Der Haupt-Agent wird dabei aus
-seiner MCP-freien Basis-Registry neu verdrahtet, neu gespawnte Sub-Agenten lesen den
-aktuellen Stand direkt. MCP bleibt **synchron** (kein async-Runtime): der stdio-Transport
-ist zeilengetrenntes JSON-RPC über eine `Mutex`-geschützte Session.
+Under the hood a shared `McpHub` holds one connection per server, set up at start;
+toggling only flips an atomic `enabled` flag per server. The main agent is rewired from
+its MCP-free base registry, newly spawned sub-agents read the current state directly. MCP
+stays **synchronous** (no async runtime): the stdio transport is line-delimited JSON-RPC,
+and a reader thread routes replies by `id`, so several requests to one server can be in
+flight at once.
 
-A stdio server that exited is started again by the next call to one of its tools: same
-command, new handshake, at most three times per server and session, then it stays down
-with an error naming it. The call that was running when the server died returns an error
-and is never repeated, since it may already have had an effect. The tool list stays as
-loaded at connect; a tool the restarted server no longer offers returns an error. URL
+A stdio server that exited (its process ended, or its stdout closed) is started again by
+the next call to one of its tools: same command, new handshake. The restart runs the
+server's command again, and that code may have changed since the start (an agent can
+edit it), so it needs the same approval as `run_shell`: the approval prompt shows the
+command line, `-y` and the persistent allow list apply as for a shell command, and a
+headless run without either keeps the server down with an error. A library user enables restarts with
+`McpHub::set_restart_approval` (`build_coding_agent` passes its `run_shell` approval);
+without it a dead server is not restarted. The old process is ended before the new one
+starts. At most three restarts per server and session, then the server stays down with
+an error naming it. A cancelled run does not wait for or start a restart. The call that
+was running when the server died returns an error and is never repeated, since it may
+already have had an effect. The tool list stays as loaded at connect: a tool the
+restarted server no longer offers, or offers with other annotations (`readOnlyHint`,
+`destructiveHint`, ...) or another input schema, returns an error naming server and
+tool, because dry run and read-only roles were decided from the old definition.
+`serverInfo` and `capabilities` on `MCPClient` stay those of the first handshake. URL
 servers (Streamable HTTP) are not reconnected: an expired HTTP session is not renewed.
 
 ## TUI — interaktives Terminal-UI

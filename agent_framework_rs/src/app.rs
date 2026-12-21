@@ -887,6 +887,10 @@ pub fn build_coding_agent(
     }
     let mut agent = builder.build();
 
+    // A dead MCP server starts its command again; that needs the same
+    // approval as `run_shell` (`-y` approves it, a headless run without it
+    // keeps the server down).
+    mcp.set_restart_approval(approve);
     let mcp_base = attach_mcp_tools(&mut agent, &mcp, cfg.dry_run);
     (agent, plan, skills, roles, mcp_base, coding)
 }
