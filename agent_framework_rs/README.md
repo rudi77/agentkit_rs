@@ -1483,6 +1483,13 @@ seiner MCP-freien Basis-Registry neu verdrahtet, neu gespawnte Sub-Agenten lesen
 aktuellen Stand direkt. MCP bleibt **synchron** (kein async-Runtime): der stdio-Transport
 ist zeilengetrenntes JSON-RPC über eine `Mutex`-geschützte Session.
 
+A stdio server that exited is started again by the next call to one of its tools: same
+command, new handshake, at most three times per server and session, then it stays down
+with an error naming it. The call that was running when the server died returns an error
+and is never repeated, since it may already have had an effect. The tool list stays as
+loaded at connect; a tool the restarted server no longer offers returns an error. URL
+servers (Streamable HTTP) are not reconnected: an expired HTTP session is not renewed.
+
 ## TUI — interaktives Terminal-UI
 
 Ein vollwertiges Terminal-UI für den Agenten (`agentkit --tui`, Feature `tui`). Es ist

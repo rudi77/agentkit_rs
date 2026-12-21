@@ -105,6 +105,12 @@ impl Peer {
         *self.out.lock().unwrap() = None;
     }
 
+    /// Whether the reader saw the end of the input (the other side exited or
+    /// closed its output). Every later request ends with [`RpcError::Closed`].
+    pub(crate) fn is_closed(&self) -> bool {
+        self.pending.lock().unwrap().closed
+    }
+
     /// Die `id`, die die nächste eigene Anfrage bekommt.
     pub(crate) fn next_id(&self) -> u64 {
         self.next_id.load(Ordering::SeqCst)

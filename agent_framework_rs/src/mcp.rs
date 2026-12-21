@@ -10,6 +10,12 @@
 //! requests in flight at one server. The server's own requests get a reply
 //! (`ping` a result, everything else `-32601`, see `server_request_reply`);
 //! its notifications are dropped, so the tool list stays as loaded at connect.
+//!
+//! A stdio server that exited is started again by the next tool call to it
+//! (same command, new handshake), at most [`MAX_RESTARTS`] times per client.
+//! The call that was running when the server died is never repeated: it may
+//! have had an effect. The registered tool list stays fixed; a tool the
+//! restarted server no longer offers returns an error.
 
 use crate::agent::{Agent, Cancel, RunHandle};
 use crate::jsonrpc::{self, Peer, RpcError};
@@ -265,6 +271,16 @@ impl Inner {
         Ok(Inner::Stdio(Session { peer, child }))
     }
 
+    /// A stdio server whose stdout ended is gone (exited or crashed). HTTP has
+    /// no process of its own here, so it never counts as closed.
+    fn is_closed(&self) -> bool {
+        match self {
+            Inner::Stdio(session) => session.peer.is_closed(),
+            #[cfg(feature = "mcp-http")]
+            Inner::Http(_) => false,
+        }
+    }
+
     /// Server notifications do not extend the request deadline.
     fn rpc(&self, method: &str, params: Value, timeout: Duration) -> Result<Value, String> {
         self.rpc_with_cancel(method, params, timeout, None)
@@ -497,10 +513,161 @@ impl ServerHandshake {
     }
 }
 
+/// How often one client starts a dead stdio server again before it stays down.
+/// Bounds a server that crashes on every call.
+const MAX_RESTARTS: u32 = 3;
+
+/// How a stdio server was started, kept to start it again after it exited.
+struct Launch {
+    command: String,
+    args: Vec<String>,
+    env: Option<Vec<(String, String)>>,
+}
+
+impl Launch {
+    /// Starts the server process; the handshake is up to the caller.
+    fn spawn(&self) -> Result<Inner, String> {
+        let env = self.env.as_deref();
+        let mut cmd = Command::new(resolve_command(&self.command, env));
+        cmd.args(&self.args)
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::null());
+        // Before the configured env, so a key the user passes to a server
+        // explicitly still reaches it.
+        crate::coding::scrub_provider_keys(&mut cmd);
+        for (k, v) in env.unwrap_or_default() {
+            cmd.env(k, v);
+        }
+        let child = cmd.spawn().map_err(|e| e.to_string())?;
+        Inner::start(child)
+    }
+}
+
+/// Handshake: initialize -> initialized -> tools/list. Returns the sanitized tools.
+fn handshake(inner: &Inner) -> Result<(ServerHandshake, Vec<Value>), String> {
+    let protocol_version = match inner {
+        Inner::Stdio(_) => STDIO_PROTOCOL_VERSION,
+        #[cfg(feature = "mcp-http")]
+        Inner::Http(_) => crate::mcp_http::PROTOCOL_VERSION,
+    };
+    let handshake_timeout = timeout_from_env("AGENTKIT_MCP_HANDSHAKE_TIMEOUT", HANDSHAKE_TIMEOUT);
+    let init_result = inner
+        .rpc(
+            "initialize",
+            json!({
+                "protocolVersion": protocol_version,
+                "capabilities": {},
+                "clientInfo": {"name": "agentkit-rs", "version": "0.1.0"},
+            }),
+            handshake_timeout,
+        )
+        .map_err(mit_kaltstart_hinweis)?;
+    let handshake = ServerHandshake::parse_for(&init_result, protocol_version)?;
+    inner.notify("notifications/initialized", json!({}))?;
+    let tools = if handshake.offers_tools() {
+        inner
+            .list_tools(handshake_timeout)
+            .map_err(mit_kaltstart_hinweis)?
+    } else {
+        Vec::new()
+    };
+    Ok((handshake, sanitize_tools(tools)))
+}
+
+/// The session to one server and what restarting it needs. Registered tools
+/// hold the link, not the session, so one restart serves all of them.
+struct Link {
+    /// Names the server in errors: its config name, else command or URL.
+    label: String,
+    /// `None` for HTTP: there is no process to start again.
+    launch: Option<Launch>,
+    state: Mutex<LinkState>,
+}
+
+struct LinkState {
+    session: Arc<Inner>,
+    restarts: u32,
+    /// Tool names the server offered at its latest restart; `None` before the
+    /// first one. The registered tools stay as loaded at connect (no
+    /// `list_changed` handling), so a call to a vanished tool must fail here.
+    offered: Option<BTreeSet<String>>,
+}
+
+impl Link {
+    fn new(label: String, launch: Option<Launch>, session: Inner) -> Self {
+        Link {
+            label,
+            launch,
+            state: Mutex::new(LinkState {
+                session: Arc::new(session),
+                restarts: 0,
+                offered: None,
+            }),
+        }
+    }
+
+    /// Calls `tool`. A server that died before the call is started again
+    /// first; one that dies during the call is reported, never re-called.
+    fn call_tool(&self, tool: &str, args: Value, cancel: Option<&Cancel>) -> Result<Value, String> {
+        let session = self.live_session(tool)?;
+        session
+            .rpc_with_cancel(
+                "tools/call",
+                json!({"name": tool, "arguments": args}),
+                call_timeout(),
+                cancel,
+            )
+            .map_err(|err| {
+                if session.is_closed() {
+                    format!(
+                        "MCP server '{}' stopped during this call ({err}); the call is not \
+                         repeated, the next call starts the server again",
+                        self.label
+                    )
+                } else {
+                    err
+                }
+            })
+    }
+
+    /// The running session for a call to `tool`, restarted if the server
+    /// exited. The lock is held during a restart so concurrent calls do not
+    /// start the server twice; calls in flight hold their own `Arc`.
+    fn live_session(&self, tool: &str) -> Result<Arc<Inner>, String> {
+        let mut state = self.state.lock().unwrap();
+        if let Some(launch) = self.launch.as_ref().filter(|_| state.session.is_closed()) {
+            if state.restarts >= MAX_RESTARTS {
+                return Err(format!(
+                    "MCP server '{}' stopped and was already started again {MAX_RESTARTS} \
+                     times; it stays down for this session",
+                    self.label
+                ));
+            }
+            state.restarts += 1;
+            let session = launch.spawn().and_then(|session| {
+                let (_, tools) = handshake(&session)?;
+                Ok((session, tools))
+            });
+            let (session, tools) = session
+                .map_err(|e| format!("MCP server '{}' stopped; restart failed: {e}", self.label))?;
+            state.session = Arc::new(session);
+            state.offered = Some(tools.iter().map(|t| tool_name(t).to_string()).collect());
+        }
+        if state.offered.as_ref().is_some_and(|o| !o.contains(tool)) {
+            return Err(format!(
+                "MCP server '{}' no longer offers tool '{tool}' after its restart",
+                self.label
+            ));
+        }
+        Ok(state.session.clone())
+    }
+}
+
 /// Persistent connection to one MCP server (stdio or Streamable HTTP).
 #[derive(Clone)]
 pub struct MCPClient {
-    inner: Arc<Inner>,
+    link: Arc<Link>,
     /// raw MCP tool definitions
     pub tools: Vec<Value>,
     handshake: ServerHandshake,
@@ -513,21 +680,17 @@ impl MCPClient {
         args: &[&str],
         env: Option<&[(String, String)]>,
     ) -> Result<Self, String> {
-        let mut cmd = Command::new(resolve_command(command, env));
-        cmd.args(args)
-            .stdin(Stdio::piped())
-            .stdout(Stdio::piped())
-            .stderr(Stdio::null());
-        // Before the configured env, so a key the user passes to a server
-        // explicitly still reaches it.
-        crate::coding::scrub_provider_keys(&mut cmd);
-        if let Some(env) = env {
-            for (k, v) in env {
-                cmd.env(k, v);
-            }
-        }
-        let child = cmd.spawn().map_err(|e| e.to_string())?;
-        MCPClient::handshake(Inner::start(child)?)
+        let launch = Launch {
+            command: command.to_string(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            env: env.map(<[_]>::to_vec),
+        };
+        MCPClient::launch(command.to_string(), launch)
+    }
+
+    fn launch(label: String, launch: Launch) -> Result<Self, String> {
+        let session = launch.spawn()?;
+        MCPClient::handshake(label, Some(launch), session)
     }
 
     /// Connects to a server by URL (Streamable HTTP) and runs the handshake.
@@ -535,42 +698,15 @@ impl MCPClient {
     #[cfg(feature = "mcp-http")]
     pub fn connect_http(url: &str, headers: &[(String, String)]) -> Result<Self, String> {
         let http = crate::mcp_http::HttpSession::new(url, headers);
-        MCPClient::handshake(Inner::Http(http))
+        let label = crate::config::url_for_display(url);
+        MCPClient::handshake(label, None, Inner::Http(http))
     }
 
-    /// Handshake: initialize -> initialized -> tools/list.
-    fn handshake(inner: Inner) -> Result<Self, String> {
-        let protocol_version = match &inner {
-            Inner::Stdio(_) => STDIO_PROTOCOL_VERSION,
-            #[cfg(feature = "mcp-http")]
-            Inner::Http(_) => crate::mcp_http::PROTOCOL_VERSION,
-        };
-        let handshake_timeout =
-            timeout_from_env("AGENTKIT_MCP_HANDSHAKE_TIMEOUT", HANDSHAKE_TIMEOUT);
-        let init_result = inner
-            .rpc(
-                "initialize",
-                json!({
-                    "protocolVersion": protocol_version,
-                    "capabilities": {},
-                    "clientInfo": {"name": "agentkit-rs", "version": "0.1.0"},
-                }),
-                handshake_timeout,
-            )
-            .map_err(mit_kaltstart_hinweis)?;
-        let handshake = ServerHandshake::parse_for(&init_result, protocol_version)?;
-        inner.notify("notifications/initialized", json!({}))?;
-        let tools = if handshake.offers_tools() {
-            inner
-                .list_tools(handshake_timeout)
-                .map_err(mit_kaltstart_hinweis)?
-        } else {
-            Vec::new()
-        };
-
+    fn handshake(label: String, launch: Option<Launch>, session: Inner) -> Result<Self, String> {
+        let (handshake, tools) = handshake(&session)?;
         Ok(MCPClient {
-            inner: Arc::new(inner),
-            tools: sanitize_tools(tools),
+            link: Arc::new(Link::new(label, launch, session)),
+            tools,
             handshake,
         })
     }
@@ -604,9 +740,12 @@ impl MCPClient {
                 MCPClient::connect_http(url, &spec.env)?
             }
         } else {
-            let args: Vec<&str> = spec.args.iter().map(String::as_str).collect();
-            let env = (!spec.env.is_empty()).then_some(spec.env.as_slice());
-            MCPClient::connect(&spec.command, &args, env)?
+            let launch = Launch {
+                command: spec.command.clone(),
+                args: spec.args.clone(),
+                env: (!spec.env.is_empty()).then(|| spec.env.clone()),
+            };
+            MCPClient::launch(spec.name.clone(), launch)?
         };
         // Filter before the hub builds its tool list and its active set.
         let prefix = mcp_prefix(&spec.name);
@@ -646,7 +785,7 @@ impl MCPClient {
                 .get("inputSchema")
                 .cloned()
                 .unwrap_or_else(|| json!({"type": "object", "properties": {}}));
-            let inner = self.inner.clone();
+            let link = self.link.clone();
             let server_name = name.clone();
             let run = run.cloned();
             registry.add(
@@ -656,12 +795,7 @@ impl MCPClient {
                 move |args: Value| {
                     // Runs can change between calls on this registry.
                     let cancel = run.as_ref().and_then(RunHandle::cancel);
-                    let result = inner.rpc_with_cancel(
-                        "tools/call",
-                        json!({"name": server_name, "arguments": args}),
-                        call_timeout(),
-                        cancel.as_ref(),
-                    )?;
+                    let result = link.call_tool(&server_name, args, cancel.as_ref())?;
                     Ok(mcp_text(&result))
                 },
             );
@@ -2713,5 +2847,135 @@ done"#,
         assert_eq!(note["params"]["requestId"], call["id"]);
         assert_eq!(note["params"]["reason"], "cancelled");
         assert_eq!(worker.join().unwrap(), crate::agent::ABGEBROCHEN);
+    }
+
+    /// A stdio server that logs each start to the file `$1` and offers
+    /// `echo`, `crash` and `gone`; from its second start on `gone` is missing.
+    /// `echo` answers with the start number, `crash` logs its call to
+    /// `$1.calls` and exits without a reply. A start that cannot log exits.
+    #[cfg(unix)]
+    const RESTARTABLE_SERVER: &str = r#"echo start >> "$1" || exit 1
+starts=$(wc -l < "$1" | tr -d ' ')
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{}}';;
+    *'"method":"tools/list"'*)
+      if [ "$starts" -eq 1 ]; then
+        echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo"},{"name":"crash"},{"name":"gone"}]}}'
+      else
+        echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo"},{"name":"crash"}]}}'
+      fi;;
+    *'"name":"crash"'*) printf '%s\n' "$line" >> "$1.calls"; exit 0;;
+    *'"method":"tools/call"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{"content":[{"type":"text","text":"start %s"}]}}\n' "$id" "$starts";;
+  esac
+done"#;
+
+    /// Connects `demo` to [`RESTARTABLE_SERVER`]; returns the client and the
+    /// start log.
+    #[cfg(unix)]
+    fn restartable_client(tag: &str) -> (MCPClient, std::path::PathBuf) {
+        let log =
+            std::env::temp_dir().join(format!("agentkit_mcp_restart_{tag}_{}", std::process::id()));
+        std::fs::write(&log, "").unwrap();
+        let _ = std::fs::remove_file(log.with_extension("calls"));
+        let mut server = spec("demo", "sh");
+        server.args = vec![
+            "-c".into(),
+            RESTARTABLE_SERVER.into(),
+            "sh".into(),
+            log.display().to_string(),
+        ];
+        (MCPClient::connect_spec(&server).expect("handshake"), log)
+    }
+
+    #[cfg(unix)]
+    fn line_count(path: &std::path::Path) -> usize {
+        std::fs::read_to_string(path).map_or(0, |s| s.lines().count())
+    }
+
+    #[cfg(unix)]
+    fn calls_log(log: &std::path::Path) -> std::path::PathBuf {
+        std::path::PathBuf::from(format!("{}.calls", log.display()))
+    }
+
+    #[cfg(unix)]
+    fn cleanup(log: &std::path::Path) {
+        std::fs::remove_file(calls_log(log)).ok();
+        std::fs::remove_file(log).ok();
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn dead_server_is_started_again_by_the_next_call_without_replaying_the_failed_one() {
+        let (client, log) = restartable_client("next_call");
+        let mut reg = ToolRegistry::new();
+        client.register(
+            &mut reg,
+            "mcp__demo__",
+            &tool_names_of(&client.tools).into_iter().collect(),
+        );
+        assert_eq!(reg.call("mcp__demo__echo", json!({})).unwrap(), "start 1");
+
+        let err = reg.call("mcp__demo__crash", json!({})).unwrap_err();
+        assert!(
+            err.contains("MCP server 'demo' stopped during this call"),
+            "{err}"
+        );
+        assert!(err.contains("not repeated"), "{err}");
+
+        assert_eq!(reg.call("mcp__demo__echo", json!({})).unwrap(), "start 2");
+        assert_eq!(line_count(&log), 2, "one restart");
+        assert_eq!(line_count(&calls_log(&log)), 1, "crash call sent once");
+        cleanup(&log);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn restarts_are_bounded_then_the_server_stays_down() {
+        let (client, log) = restartable_client("bounded");
+        for attempt in 0..=MAX_RESTARTS {
+            let err = client.link.call_tool("crash", json!({}), None).unwrap_err();
+            assert!(err.contains("stopped during this call"), "{attempt}: {err}");
+        }
+        let err = client.link.call_tool("echo", json!({}), None).unwrap_err();
+        assert!(err.contains("MCP server 'demo'"), "{err}");
+        assert!(err.contains("stays down"), "{err}");
+        assert_eq!(line_count(&log), 1 + MAX_RESTARTS as usize);
+        cleanup(&log);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn tool_missing_after_restart_returns_an_error_and_others_still_work() {
+        let (client, log) = restartable_client("gone");
+        client.link.call_tool("crash", json!({}), None).unwrap_err();
+        let err = client.link.call_tool("gone", json!({}), None).unwrap_err();
+        assert_eq!(
+            err,
+            "MCP server 'demo' no longer offers tool 'gone' after its restart"
+        );
+        let ok = client.link.call_tool("echo", json!({}), None).unwrap();
+        assert_eq!(mcp_text(&ok), "start 2");
+        assert_eq!(line_count(&log), 2);
+        cleanup(&log);
+    }
+
+    #[test]
+    #[cfg(unix)]
+    fn failed_restart_is_reported_and_counts_against_the_bound() {
+        let (client, log) = restartable_client("failed");
+        client.link.call_tool("crash", json!({}), None).unwrap_err();
+        // The log file becomes a directory: the next start fails at its first line.
+        std::fs::remove_file(&log).unwrap();
+        std::fs::create_dir(&log).unwrap();
+        let err = client.link.call_tool("echo", json!({}), None).unwrap_err();
+        assert!(
+            err.contains("MCP server 'demo' stopped; restart failed"),
+            "{err}"
+        );
+        assert_eq!(client.link.state.lock().unwrap().restarts, 1);
+        std::fs::remove_dir(&log).ok();
+        cleanup(&log);
     }
 }
