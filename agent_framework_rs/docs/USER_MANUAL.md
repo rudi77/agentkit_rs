@@ -102,6 +102,7 @@ Ausprobieren, aber nicht „intelligent“. Für echte Arbeit brauchst du **Azur
 | `OPENAI_API_KEY` | aktiviert den OpenAI-Pfad |
 | `OPENAI_MODEL` | Modellname (Default `gpt-4o-mini`) |
 | `OPENAI_REASONING_EFFORT` | Optionale Denktiefe für OpenAI/Azure Chat Completions. `--reasoning-effort` hat Vorrang. |
+| `OPENAI_REASONING_SUMMARY` | Request a reasoning summary on Responses streams. Use `auto` to let the model choose the level of detail. Unset by default because support depends on the model and account. Chat Completions ignores this setting. |
 | `OPENAI_MAX_OUTPUT_TOKENS` | Positive integer for OpenAI and Azure. Chat Completions sends `max_completion_tokens`, Responses sends `max_output_tokens`. Older compatible servers may only accept `max_tokens`. |
 | `OPENAI_TEMPERATURE` | Number from 0 to 2 for OpenAI and Azure. Only set this for models that support it. |
 | `OPENAI_PARALLEL_TOOL_CALLS` | `true` or `false` (also `1` or `0`) for OpenAI and Azure requests with tools. This controls the model's response, independently of local tool execution. |
@@ -181,6 +182,23 @@ wechselt agentkit nie und schlägt die Responses API auch nicht vor. Mit
 mit `store: false`. Ob und wie lange der Anbieter darüber hinaus Daten aufbewahrt oder
 protokolliert, hängt vom Anbieter und vom Konto ab. Die Reasoning-Items des Modells gehen nicht in
 den nächsten Schritt mit; Text, Tool-Aufrufe und Tool-Ergebnisse schon.
+
+**Viewing model thinking**
+
+Press `Ctrl+O` or `F3` in the TUI to show the main agent's thinking alongside tool
+details. ACP sends it to the editor as `agent_thought_chunk`. Both include planning
+and execution phases in `--mode plan` and `-s plan_execute`. They hide thinking
+from sub-agents and swarm members. The interactive CLI keeps its spinner running
+while the model thinks. The regular terminal output, final answer and saved
+conversation omit the thinking text.
+
+Anthropic streams request summaries when adaptive thinking is enabled. For the
+Responses API, set `OPENAI_REASONING_SUMMARY=auto` and use `--wire-api responses`.
+A model may return no summary. Some compatible servers also stream reasoning text.
+
+**Privacy.** Both `--format stream-json` and `--trace DIR` include `thinking_delta`
+events, including those from sub-agents. These events can contain sensitive text.
+Check the output before sharing it.
 
 **Provider-Wahl** über `--provider`:
 
@@ -1094,6 +1112,57 @@ you trust.
   process or ACP editor session. The deadline for `--timeout` includes `session_end`.
   A forced exit can skip or interrupt that hook. Sub-agents, swarm members and work
   items have no user turns of their own.
+
+### Language-server diagnostics (LSP)
+
+After a successful `write_file` or `edit_file`, the agent can see errors and warnings
+for the changed file in the tool result. This is off by default. Install a language
+server that publishes diagnostics over stdio and add an `lsp` block to
+`~/.agentkit/config.json` (or `$AGENTKIT_HOME/config.json`). If you override
+`AGENTKIT_HOME`, use an absolute path. An empty override disables the user
+configuration directory. LSP ignores relative configuration paths.
+
+```json
+{
+  "lsp": {
+    "rust":       {"command": ["rust-analyzer"], "extensions": ["rs"], "wait_ms": 5000},
+    "typescript": {"command": ["typescript-language-server", "--stdio"], "extensions": ["ts", "tsx"]},
+    "python":     {"command": ["pyright-langserver", "--stdio"], "extensions": ["py"]}
+  }
+}
+```
+
+- Each key supplies the document's `languageId`. List the executable and arguments
+  separately in `command`. Extensions are case-insensitive. If two entries claim the
+  same extension, the first in alphabetical order wins and agentkit warns on stderr.
+- The first matching edit starts the program in the workspace and allows up to ten
+  seconds for initialization. **Only configure trusted programs and workspaces.**
+  Servers run without an approval prompt and may run project code. **Even with
+  `--sandbox`, servers and their children can write outside the workspace.**
+  Agentkit reads server commands only from the user configuration.
+  `agentkit config show` lists them.
+  Set `AGENTKIT_SCRUB_ENV=1` to remove provider keys from the server environment.
+- `wait_ms` (default 3000, maximum 60000) limits the total wait for diagnostics
+  after each edit, including time queued behind another edit on the same server.
+  Agentkit skips diagnostics if another write has already replaced the edited text.
+  When a server publishes several lists, agentkit uses the latest matching list
+  after `settle_ms` of quiet (default 300), within the same deadline. Increase both
+  settings if checks triggered by a save arrive late.
+- After the first sync of a file, the server must include the matching document
+  version in each publication. Otherwise a late report could describe an earlier
+  edit. Servers that omit versions can time out on subsequent edits. When you
+  switch files, agentkit closes the previous document so the server can read
+  dependencies from disk after an undo or an external change.
+- Results show up to 20 errors and warnings with one-based lines and columns.
+  An empty list or hints alone produce “no errors or warnings”. A silent server
+  produces “no diagnostics within N ms”. Only push diagnostics are supported.
+  Use a [`post_tool` hook](#hooks) for a whole-project check such as `cargo check`.
+- The agent, its sub-agents and swarm members share one process per language.
+  Each work attempt has its own set. A failed server is reported once and disabled
+  for that session. The edit still succeeds. At session end, agentkit requests
+  shutdown and sends `exit`. A Windows Job Object or Unix process group also
+  stops remaining workers on shutdown or forced agent exit. Unix processes that
+  leave the group are outside this protection.
 
 ---
 

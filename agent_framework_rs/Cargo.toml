@@ -1,5 +1,6 @@
 [package]
 name = "agentkit"
+default-run = "bench"
 version = "0.34.0-rc.3"
 edition = "2021"
 rust-version = "1.75"
@@ -117,3 +118,10 @@ path = "examples/react_fake.rs"
 [[example]]
 name = "coding_swarm"
 path = "examples/coding_swarm/demo.rs"
+
+# Integration tests need a Cargo-provided executable even for --test lsp.
+[[bin]]
+name = "fake_lsp"
+path = "tests/support/fake_lsp.rs"
+test = false
+bench = false

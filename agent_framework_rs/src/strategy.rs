@@ -123,6 +123,23 @@ pub fn run_strategy_from_str(s: &str) -> RunStrategy {
 /// Prüffrage soll ein kurzer Blick sein, kein zweiter Arbeitsschritt.
 const REFLECT_MAX_STEPS: usize = 3;
 
+/// Strategy phases keep the frontend's task ID (0 in the TUI, -1 in ACP).
+/// Swarm turns have positive IDs even if a member is named "plan", and
+/// delegated tasks always carry a role and prompt separated by a colon.
+pub(crate) fn is_main_agent(source: &str, task_id: i64) -> bool {
+    if source.is_empty() {
+        return true;
+    }
+    if task_id > 0 || source.contains(':') {
+        return false;
+    }
+    matches!(source, "planung" | "plan" | "abschluss")
+        || matches!(
+            source.split_once(' '),
+            Some(("schritt" | "reflexion" | "nacharbeit" | "umplanung", _))
+        )
+}
+
 /// Check the user's prompt before adding turn context or running a strategy.
 /// Rejection emits CANCELLED with the reason and a root DONE, then returns
 /// `"(abgebrochen)"` without writing the prompt to conversation history.

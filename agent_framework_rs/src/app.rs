@@ -791,6 +791,9 @@ pub fn build_coding_agent(
         // Work-Runner) dieselben Hooks, ohne dass jeder sie durchreichen muss —
         // dasselbe Muster wie `AGENTKIT_ALLOW`.
         .with_hooks(crate::Hooks::from_env())
+        // From the user config, never from the repository: a language server
+        // starts without approval, like a hook.
+        .with_lsp(crate::lsp::Lsp::from_user_config())
         .with_background_shells(background_shells_enabled())
         .with_nested_instructions(nested)
         .with_web_fetch(web_fetch_enabled());

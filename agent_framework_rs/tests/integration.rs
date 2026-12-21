@@ -9236,6 +9236,52 @@ fn nested_agents_md_comes_back_after_a_conversation_reset() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Thinking chunks become `thinking_delta` events in stream order, before the
+/// answer, with the run's envelope. They are shown only: neither the final
+/// answer nor the history carries them.
+#[test]
+fn thinking_is_emitted_but_never_kept() {
+    let llm = Arc::new(FakeLlm::new(vec![vec![
+        Chunk::thinking("Weighing "),
+        Chunk::thinking("options."),
+        Chunk::thinking(""),
+        Chunk::text("Done."),
+    ]]));
+    let mut agent = Agent::builder(llm).strategy(Strategy::Plain).build();
+    let bus = EventBus::new();
+    let rx = bus.subscribe();
+    let answer = agent.run_on_bus("decide", &bus, 3, None, "lead");
+
+    assert_eq!(answer, "Done.");
+    let streamed: Vec<(String, String)> = rx
+        .try_iter()
+        .filter_map(|ev| {
+            assert_eq!((ev.task_id, ev.source.as_str()), (3, "lead"), "{ev:?}");
+            if ev.etype == agentkit::THINKING_DELTA {
+                assert!(ev.text().is_none());
+                let text = ev.thinking_text().expect("thinking event carries text");
+                return Some((ev.etype.to_string(), text.to_string()));
+            }
+            match ev.data {
+                EventData::TextDelta(t) => Some((ev.etype.to_string(), t)),
+                _ => None,
+            }
+        })
+        .collect();
+    let thinking = agentkit::THINKING_DELTA.to_string();
+    assert_eq!(
+        streamed,
+        [
+            (thinking.clone(), "Weighing ".to_string()),
+            (thinking, "options.".to_string()),
+            (TEXT_DELTA.to_string(), "Done.".to_string()),
+        ],
+        "empty thinking chunks are dropped"
+    );
+    let history = serde_json::to_string(&agent.memory.messages).unwrap();
+    assert!(!history.contains("Weighing"), "{history}");
+}
+
 /// Registry with one `echo` tool, for the context record tests below.
 fn echo_registry() -> ToolRegistry {
     let mut tools = ToolRegistry::new();
