@@ -48,7 +48,7 @@ use crate::recovery;
 use crate::runner::{run_to_completion, RunOutcome, RunnerConfig, WorkProgress};
 use crate::scheduler::{self, Decision};
 use crate::state::WorkState;
-use crate::store::{WorkStore, JOURNAL_FILE, LOCK_FILE};
+use crate::store::{WorkStore, JOURNAL_FILE, LOCK_FILE, MIGRATION_BACKUP_PATTERN};
 
 /// Baut den tatsächlich verwendeten Executor aus dem Einzelagenten-Executor
 /// (siehe [`WorkCliDeps::build_executor`]) — eigener Alias, weil der volle
@@ -370,9 +370,10 @@ Unterkommandos:
 
   migrate <project-id> [-w DIR] [--dir DIR] [--format json]
       Upgrades the project's journal from an older journal format
-      ('schema_version') to the one this build writes. Every other command
-      refuses an older journal and points here; an unknown (newer) version
-      is refused by all of them, this one included. Before it replaces
+      ('schema_version') to the one this build writes. Commands that load
+      the project state refuse an older journal and point here ('work list'
+      names it); an unknown (newer) version is refused, by this command
+      too. 'work events' prints the raw lines unchecked. Before it replaces
       'work.jsonl', it checks that the converted journal replays and keeps
       the old file as 'work.jsonl.pre-migrate-<unix-ms>.bak' next to it. A
       current journal is left alone (exit 0, no backup). Needs the project
@@ -1924,9 +1925,14 @@ fn cmd_run(
             .iter()
             .cloned()
             .chain(
-                [JOURNAL_FILE, LOCK_FILE, CONTROL_FILE]
-                    .iter()
-                    .map(|name| name.to_string()),
+                [
+                    JOURNAL_FILE,
+                    LOCK_FILE,
+                    CONTROL_FILE,
+                    MIGRATION_BACKUP_PATTERN,
+                ]
+                .iter()
+                .map(|name| name.to_string()),
             )
             .collect(),
         allow_read: deps.allow_read.clone(),

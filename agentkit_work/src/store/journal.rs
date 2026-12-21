@@ -51,29 +51,38 @@ type LineObject = Map<String, Value>;
 /// The registered steps. Empty: "1" is the only format that ever shipped. A
 /// format change bumps [`SCHEMA_VERSION`] and adds the step from the previous
 /// version here, e.g. `Migration { from: "1", to: "2", line: v1_to_v2 }`.
-#[cfg(not(test))]
 const MIGRATIONS: &[Migration] = &[];
 
-/// The unit tests register a synthetic older version "0", so the migration
-/// path is tested before a real second format exists.
+/// Steps only the unit tests know, searched after [`MIGRATIONS`]: a synthetic
+/// older version "0", so the migration path is tested before a real second
+/// format exists. Added to the real steps, never in place of them, so a real
+/// step also runs at the end of the synthetic chain.
 #[cfg(test)]
-const MIGRATIONS: &[Migration] = &[Migration {
+const TEST_MIGRATIONS: &[Migration] = &[Migration {
     from: "0",
     to: "1",
     line: tests::v0_to_v1,
 }];
+#[cfg(not(test))]
+const TEST_MIGRATIONS: &[Migration] = &[];
+
+fn registered() -> impl Iterator<Item = &'static Migration> + Clone {
+    MIGRATIONS.iter().chain(TEST_MIGRATIONS)
+}
 
 /// The steps from `from` to [`SCHEMA_VERSION`], or `None` without a path
 /// (unknown or newer version). Empty when `from` is current.
 fn migration_path(from: &str) -> Option<Vec<&'static Migration>> {
+    let registered = registered();
+    let count = registered.clone().count();
     let mut steps = Vec::new();
     let mut version = from;
     while version != SCHEMA_VERSION {
         // A path never needs more steps than there are: a cycle has no end.
-        if steps.len() == MIGRATIONS.len() {
+        if steps.len() == count {
             return None;
         }
-        let step = MIGRATIONS.iter().find(|m| m.from == version)?;
+        let step = registered.clone().find(|m| m.from == version)?;
         steps.push(step);
         version = step.to;
     }
@@ -82,6 +91,10 @@ fn migration_path(from: &str) -> Option<Vec<&'static Migration>> {
 
 /// Dateiname des Journals innerhalb des Projektverzeichnisses.
 pub const JOURNAL_FILE: &str = "work.jsonl";
+
+/// File name pattern of the backups `agentkit work migrate` keeps next to the journal.
+/// The work CLI protects it from the item agent like the journal itself.
+pub const MIGRATION_BACKUP_PATTERN: &str = "work.jsonl.pre-migrate-*.bak";
 
 /// Write side of one line. Borrows its payload: a snapshot line used to clone
 /// the whole `WorkState` just to serialize it. The field order is the journal's
@@ -396,7 +409,7 @@ impl Journal {
         // Forced to disk before the rename replaces the ONLY journal: without
         // `sync_all` a power loss could leave the new name on an empty file,
         // and unlike an append that loses everything, not one line.
-        write_synced(&tmp, format!("{json}\n").as_bytes())?;
+        write_synced(&tmp, format!("{json}\n").as_bytes(), None)?;
         // Altes Handle schließen, sonst schlägt das Umbenennen unter Windows fehl.
         self.file = None;
         std::fs::rename(&tmp, &self.path)
@@ -515,15 +528,15 @@ fn outdated(path: &Path, found: &str) -> WorkError {
     ))
 }
 
-/// What [`migrate`] did.
+/// What `agentkit work migrate` did ([`crate::WorkStore::migrate`]).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MigrationReport {
     /// The older versions found, sorted. Empty: the journal was current and
     /// nothing was written.
     pub from: Vec<String>,
-    /// The version every line has now ([`SCHEMA_VERSION`]).
+    /// The version every line has now (`SCHEMA_VERSION`).
     pub to: &'static str,
-    /// Lines rewritten. Current lines are kept byte for byte.
+    /// Lines rewritten. A current line keeps its content byte for byte.
     pub migrated_lines: u64,
     /// Copy of the journal as it was before; `None` when nothing was written.
     pub backup: Option<PathBuf>,
@@ -539,13 +552,21 @@ pub struct MigrationReport {
 /// like [`Journal::open_read_only`]. Then the old file is copied to a new
 /// backup next to it (never overwriting one) before the migrated journal
 /// replaces it through a synced temp file plus rename, the same way as
-/// [`Journal::rewrite`]. Lines of the current version stay byte for byte; a
-/// migrated line is written in the current writer's shape.
+/// [`Journal::rewrite`]. A current line keeps its content byte for byte; a
+/// migrated line is written in the current writer's shape. The rewritten file
+/// has one `\n` per line and no blank lines. On Unix the backup and the new
+/// journal get the permissions of the old journal.
+///
+/// Only a final line WITHOUT a newline counts as torn: the writer puts line
+/// and newline into one write, so a crash leaves a prefix that lacks the
+/// newline. Such a line is dropped even when it stops inside a multibyte
+/// character. Any other unreadable line is an error.
 pub(crate) fn migrate(path: &Path) -> Result<MigrationReport, WorkError> {
     let io_error = |e| WorkError::Io(format!("{}: {e}", path.display()));
-    let original = std::fs::read_to_string(path).map_err(io_error)?;
-    let raw_lines: Vec<&str> = original.lines().collect();
-    let last = raw_lines.iter().rposition(|l| !l.trim().is_empty());
+    let original = std::fs::read(path).map_err(io_error)?;
+    let permissions = std::fs::metadata(path).map_err(io_error)?.permissions();
+    // The last segment is empty when the file ends with a newline.
+    let segments: Vec<&[u8]> = original.split(|&b| b == b'\n').collect();
 
     let mut report = MigrationReport {
         from: Vec::new(),
@@ -556,18 +577,28 @@ pub(crate) fn migrate(path: &Path) -> Result<MigrationReport, WorkError> {
     };
     let mut from = BTreeSet::new();
     let mut torn = false;
-    let mut lines = Vec::with_capacity(raw_lines.len());
-    for (index, raw) in raw_lines.iter().enumerate() {
-        if raw.trim().is_empty() {
-            continue;
-        }
+    let mut content = Vec::with_capacity(original.len());
+    for (index, segment) in segments.iter().enumerate() {
+        let tail = index + 1 == segments.len();
         let broken = |msg: String| {
             WorkError::Journal(format!("{}, line {}: {msg}", path.display(), index + 1))
         };
+        let segment = segment.strip_suffix(b"\r").unwrap_or(segment);
+        let raw = match std::str::from_utf8(segment) {
+            Ok(raw) => raw,
+            Err(_) if tail => {
+                torn = true;
+                continue;
+            }
+            Err(e) => return Err(broken(format!("not valid UTF-8: {e}"))),
+        };
+        if raw.trim().is_empty() {
+            continue;
+        }
         let object = match serde_json::from_str::<Value>(raw) {
             Ok(Value::Object(object)) => object,
             Ok(_) => return Err(broken("expected a journal object".to_string())),
-            Err(_) if Some(index) == last => {
+            Err(_) if tail => {
                 torn = true;
                 continue;
             }
@@ -577,13 +608,14 @@ pub(crate) fn migrate(path: &Path) -> Result<MigrationReport, WorkError> {
             return Err(broken("field 'schema_version' missing".to_string()));
         };
         if version == SCHEMA_VERSION {
-            lines.push(raw.to_string());
-            continue;
+            content.extend_from_slice(segment);
+        } else {
+            let steps = migration_path(version).ok_or_else(|| broken(unknown_version(version)))?;
+            from.insert(version.to_string());
+            content.extend_from_slice(migrate_line(object, &steps).map_err(broken)?.as_bytes());
+            report.migrated_lines += 1;
         }
-        let steps = migration_path(version).ok_or_else(|| broken(unknown_version(version)))?;
-        from.insert(version.to_string());
-        lines.push(migrate_line(object, &steps).map_err(broken)?);
-        report.migrated_lines += 1;
+        content.push(b'\n');
     }
     // A current journal stays as it is; opening repairs a torn tail itself.
     if from.is_empty() {
@@ -594,9 +626,7 @@ pub(crate) fn migrate(path: &Path) -> Result<MigrationReport, WorkError> {
 
     let name = journal_name(path);
     let tmp = path.with_file_name(format!("{name}.migrate-{}", std::process::id()));
-    let mut content = lines.join("\n");
-    content.push('\n');
-    write_synced(&tmp, content.as_bytes())?;
+    write_synced(&tmp, &content, Some(&permissions))?;
     if let Err(e) = Journal::open_read_only(&tmp) {
         let _ = std::fs::remove_file(&tmp);
         return Err(WorkError::Journal(format!(
@@ -604,21 +634,34 @@ pub(crate) fn migrate(path: &Path) -> Result<MigrationReport, WorkError> {
         )));
     }
     let backup = path.with_file_name(format!("{name}.pre-migrate-{}.bak", now_ms()));
+    // `create_new` never follows a link and never overwrites an older backup.
     let saved = OpenOptions::new()
         .write(true)
         .create_new(true)
         .open(&backup)
         .and_then(|mut file| {
-            file.write_all(original.as_bytes())?;
+            restrict(&file, &permissions)?;
+            file.write_all(&original)?;
             file.sync_all()
         });
     if let Err(e) = saved {
+        // A partial backup must not look like a usable recovery copy.
+        let _ = std::fs::remove_file(&backup);
         let _ = std::fs::remove_file(&tmp);
-        return Err(WorkError::Io(format!("{}: {e}", backup.display())));
+        return Err(WorkError::Io(format!(
+            "{}: {e}; nothing changed",
+            backup.display()
+        )));
     }
     if let Err(e) = std::fs::rename(&tmp, path) {
+        // The old journal is untouched (e.g. a reader holds it open on
+        // Windows), so its copy is not needed: a retry makes a new one.
         let _ = std::fs::remove_file(&tmp);
-        return Err(io_error(e));
+        let _ = std::fs::remove_file(&backup);
+        return Err(WorkError::Io(format!(
+            "{}: {e}; nothing changed, retry once no other process has it open",
+            path.display()
+        )));
     }
     report.backup = Some(backup);
     Ok(report)
@@ -660,14 +703,41 @@ fn journal_name(path: &Path) -> String {
 }
 
 /// Writes `bytes` to a new file at `path` and forces them to disk before a
-/// rename puts the file in place of the only journal.
-fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), WorkError> {
-    File::create(path)
+/// rename puts the file in place of the only journal. An old entry at `path`
+/// (a leftover temp file, or a planted link) is removed first and the file is
+/// created new, so the write never goes through a link to another file.
+/// `like`: permissions to give the file before anything is written (Unix).
+fn write_synced(
+    path: &Path,
+    bytes: &[u8],
+    like: Option<&std::fs::Permissions>,
+) -> Result<(), WorkError> {
+    let _ = std::fs::remove_file(path);
+    OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
         .and_then(|mut file| {
+            if let Some(permissions) = like {
+                restrict(&file, permissions)?;
+            }
             file.write_all(bytes)?;
             file.sync_all()
         })
         .map_err(|e| WorkError::Io(format!("{}: {e}", path.display())))
+}
+
+/// Gives a freshly created file the permissions of the journal it copies, so
+/// a private journal does not get a readable copy. Unix only: on Windows the
+/// only bit is read-only, and a read-only journal could not be appended to.
+#[cfg(unix)]
+fn restrict(file: &File, permissions: &std::fs::Permissions) -> std::io::Result<()> {
+    file.set_permissions(permissions.clone())
+}
+
+#[cfg(not(unix))]
+fn restrict(_file: &File, _permissions: &std::fs::Permissions) -> std::io::Result<()> {
+    Ok(())
 }
 
 #[cfg(test)]
@@ -1022,7 +1092,7 @@ mod tests {
     }
 
     #[test]
-    fn migrate_waits_for_the_lock_of_a_live_writer() {
+    fn migrate_refuses_a_locked_project_without_waiting() {
         let (text, _) = v0_journal();
         let (dir, path) = project_dir("locked", &text);
         std::fs::write(dir.join(crate::store::LOCK_FILE), "1").unwrap();
@@ -1031,6 +1101,99 @@ mod tests {
             Err(WorkError::Locked(_))
         ));
         assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+    }
+
+    #[test]
+    fn migrate_names_backups_as_the_protected_pattern_says() {
+        let (text, _) = v0_journal();
+        let (_dir, path) = project_dir("backup_name", &text);
+        let backup = migrate(&path).unwrap().backup.unwrap();
+        let name = backup.file_name().unwrap().to_string_lossy().to_string();
+        let (prefix, suffix) = MIGRATION_BACKUP_PATTERN.split_once('*').unwrap();
+        assert!(name.starts_with(prefix) && name.ends_with(suffix), "{name}");
+    }
+
+    #[test]
+    fn migrate_refuses_a_complete_unreadable_final_line() {
+        // A crash never leaves the newline: this line was written whole.
+        let (older, _) = v0_journal();
+        let text = format!(
+            "{older}{}\n",
+            r#"{"schema_version":"2","seq":4,"at":1e400,"event":{}}"#
+        );
+        let (dir, path) = project_dir("complete_unreadable", &text);
+        let Err(WorkError::Journal(msg)) = migrate(&path) else {
+            panic!("expected a journal error");
+        };
+        assert!(msg.contains("line 4"), "{msg}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert!(backups(&dir).is_empty());
+    }
+
+    #[test]
+    fn migrate_drops_a_tail_torn_inside_a_multibyte_character() {
+        let (older, expected) = v0_journal();
+        let mut bytes = older.into_bytes();
+        let tail = r#"{"schema_version":"0","seq":4,"note":"é"#.as_bytes();
+        bytes.extend_from_slice(&tail[..tail.len() - 1]);
+        let dir = project_dir("torn_utf8", "").0;
+        let path = dir.join(JOURNAL_FILE);
+        std::fs::write(&path, &bytes).unwrap();
+
+        let report = migrate(&path).unwrap();
+
+        assert!(report.dropped_torn_tail);
+        assert_eq!(std::fs::read(report.backup.unwrap()).unwrap(), bytes);
+        assert_eq!(Journal::open(&path).unwrap().1, expected);
+    }
+
+    #[test]
+    fn migrate_keeps_the_content_of_current_lines_in_a_mixed_journal() {
+        let (older, _) = v0_journal();
+        let current = json!({"schema_version":"1", "seq":4, "at":5, "event":run_started("R-3"), "note":"kept"});
+        let text = format!("{older}\r\n{current}\r\n");
+        let (_dir, path) = project_dir("mixed", &text);
+
+        migrate(&path).unwrap();
+
+        let migrated = std::fs::read_to_string(&path).unwrap();
+        assert_eq!(migrated.lines().count(), 4);
+        assert!(migrated.ends_with(&format!("\n{current}\n")), "{migrated}");
+    }
+
+    #[test]
+    fn migrate_removes_a_request_file_left_by_a_killed_run() {
+        let (text, _) = v0_journal();
+        let (dir, _path) = project_dir("stale_control", &text);
+        let control = dir.join(crate::control::CONTROL_FILE);
+        std::fs::write(&control, "").unwrap();
+
+        crate::store::WorkStore::migrate(&dir).unwrap();
+
+        assert!(!control.exists());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn migrate_keeps_the_permissions_and_never_writes_through_a_planted_link() {
+        use std::os::unix::fs::PermissionsExt;
+        let (text, _) = v0_journal();
+        let (dir, path) = project_dir("unix_files", &text);
+        std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+        // The temp file name is predictable: a link there must not truncate
+        // the journal it points to.
+        let tmp = dir.join(format!("{JOURNAL_FILE}.migrate-{}", std::process::id()));
+        std::os::unix::fs::symlink(&path, &tmp).unwrap();
+
+        let report = migrate(&path).unwrap();
+
+        let backup = report.backup.unwrap();
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), text);
+        for file in [&path, &backup] {
+            let mode = std::fs::metadata(file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600, "{}", file.display());
+        }
+        assert!(!tmp.exists());
     }
 
     #[test]

@@ -28,7 +28,7 @@ use crate::model::now_ms;
 use crate::state::WorkState;
 use journal::Journal;
 
-pub use journal::{MigrationReport, JOURNAL_FILE};
+pub use journal::{MigrationReport, JOURNAL_FILE, MIGRATION_BACKUP_PATTERN};
 
 /// `open` compacts the journal only when the file is at least this large AND
 /// at least [`REWRITE_FACTOR`] times the size of the one snapshot line a
@@ -240,8 +240,8 @@ impl WorkStore {
         Journal::open_read_only(&journal_path)
     }
 
-    /// Upgrades the journal in `dir` from an older `schema_version` to
-    /// [`SCHEMA_VERSION`] (`agentkit work migrate`). Takes the project lock
+    /// Upgrades the journal in `dir` from an older `schema_version` to the
+    /// current `SCHEMA_VERSION` (`agentkit work migrate`). Takes the project lock
     /// like every writer, so it never rewrites the journal of a live run, and
     /// releases it again. A current journal is left alone; an unknown version
     /// is an error and changes nothing. See `journal::migrate` for the backup
@@ -256,6 +256,10 @@ impl WorkStore {
             )));
         }
         acquire_lock(dir)?;
+        // Same as `open`: holding the lock means no runner is alive, so a
+        // request file is left from a killed one. Left in place, `work
+        // cancel` would report success to nobody during the migration.
+        crate::control::remove_stale(dir);
         let result = journal::migrate(&journal_path);
         let _ = std::fs::remove_file(dir.join(LOCK_FILE));
         result
