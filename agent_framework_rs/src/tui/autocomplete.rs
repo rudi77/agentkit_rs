@@ -64,8 +64,8 @@ pub const BUILTIN_SLASH: &[SlashSpec] = &[
     },
     SlashSpec {
         name: "mcp",
-        args: "",
-        desc: "MCP-Server und Tools verwalten (F2)",
+        args: "[retry [name]]",
+        desc: "Manage MCP servers and tools (F2); retry connects failed servers",
         needs_arg: false,
     },
     SlashSpec {

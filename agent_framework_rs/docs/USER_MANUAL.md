@@ -677,8 +677,17 @@ agentkit --mcp git "…"     # nur den Server 'git' aktiv (Allowlist)
 agentkit --no-mcp "…"      # MCP komplett aus
 ```
 
-Im REPL: `/mcp` listet die Server, `/mcp on <name>` / `/mcp off <name>` schaltet live um. Im
-TUI öffnet **F2** das MCP-Panel.
+In the REPL, `/mcp` lists the servers and `/mcp on <name>` / `/mcp off <name>` switches one
+live. In the TUI, **F2** opens the MCP panel.
+
+A server that failed to start (command missing, crash or timeout in the handshake) can be
+connected again without restarting agentkit: `/mcp retry [<name>]` in the REPL or the TUI
+(TUI panel: `r` on the selected server). Before the next task, each such server that is
+meant to be on (not `"disabled"`, inside an `--mcp` list, not switched off with `/mcp off`)
+also gets one automatic retry, after the same approval as a shell command; without an
+approval prompt (demo mode) there is none. Esc or Ctrl+C during that retry cancels the
+task. At most three retries per server and session; a server that connects is used from
+the next turn on, and agentkit tells you so.
 
 ### Tool-Filter: nur einen Teil der Werkzeuge eines Servers laden
 
@@ -1460,7 +1469,7 @@ Arbeitsverzeichnis. JSON-Profile bleiben gültig.
 | `/export` | Verlauf anzeigen; `/export <datei>` schreibt ihn (`--json` für Rohdaten) |
 | `/rewind` | Züge auflisten; `/rewind <n>` geht vor Zug `n` zurück |
 | `/fork` | wie `/rewind`, sichert den bisherigen Ast vorher als Session-Datei |
-| `/mcp` | MCP-Server auflisten; `/mcp on\|off <name>` schaltet um; `/mcp tools <name>` listet dessen Werkzeuge, `/mcp on\|off <name> <tool>` schaltet eins davon |
+| `/mcp` | List MCP servers; `/mcp on\|off <name>` switches one; `/mcp tools <name>` lists its tools, `/mcp on\|off <name> <tool>` switches one of them; `/mcp retry [<name>]` connects servers that failed at start again |
 | `/exit` | beenden (auch `/quit`, `Ctrl-D`) |
 | `/NAME [args]` | own command from `~/.agentkit/commands/NAME.md` or an enabled plugin: sends its prompt text as a task |
 

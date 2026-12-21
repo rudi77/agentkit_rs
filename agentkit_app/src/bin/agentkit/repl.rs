@@ -3,6 +3,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
 use agentkit::coding::CodingTools;
@@ -16,7 +17,7 @@ use super::ausfuehren::{build_dummy, run_task, TokenBudget, TraceSink};
 use super::freigabe::{handle_permissions, Permissions};
 use super::render::{abbrev, notify, Renderer, NOTIFY_AFTER};
 use super::sitzung::{print_sessions, save_session};
-use super::Pal;
+use super::{Pal, CURRENT_CANCEL, INT_COUNT};
 
 /// `/add-dir` und `/workspace` — die Logik liegt in [`agentkit::workspaces`]
 /// (geteilt mit dem TUI), hier werden nur die Zeilen gezeigt.
@@ -343,6 +344,10 @@ fn repl_dispatch(
     let Some((prompt, strategy, plan_for)) = repl_plan_flow(user, from_command, ctx) else {
         return Dispatch::Remember;
     };
+    // Before the run, so its tool list stays fixed while it runs.
+    if ctx.hub.retry_before_run_due() && !repl_retry_before_run(agent, ctx) {
+        return Dispatch::Remember;
+    }
     // Agent kurz herausnehmen, auf dem Worker laufen lassen, zurückholen.
     let vorher = agentkit::context_report(agent).total;
     let start = std::time::Instant::now();
@@ -1103,21 +1108,21 @@ fn handle_rewind(head: &str, rest: &[&str], agent: &mut Agent, ctx: &ReplCtx) {
     }
 }
 
-/// `/mcp` — MCP-Server auflisten bzw. für den Agenten ein-/ausschalten, sowie
-/// (`tools`) die Tools eines Servers auflisten bzw. einzeln umschalten.
-/// `/mcp` (Liste) · `/mcp on|off <name>` · `/mcp tools <name>` ·
-/// `/mcp on|off <name> <tool>`.
+/// `/mcp`: lists the MCP servers, switches one on or off for the agent, lists
+/// or switches the tools of one, and retries servers that are not connected.
+/// `/mcp` (list) · `/mcp on|off <name>` · `/mcp tools <name>` ·
+/// `/mcp on|off <name> <tool>` · `/mcp retry [<name>]`.
 fn handle_mcp(rest: &[&str], agent: &mut Agent, hub: &McpHub, mcp_base: &ToolRegistry, pal: Pal) {
     if hub.is_empty() {
         println!(
-            "{}(keine MCP-Server — .mcp.json anlegen oder --mcp-config <datei> nutzen){}",
+            "{}(no MCP servers: create a .mcp.json or use --mcp-config <file>){}",
             pal.gray, pal.reset
         );
         return;
     }
     match rest {
         [] => {
-            println!("{}MCP-Server:{}", pal.bold, pal.reset);
+            println!("{}MCP servers:{}", pal.bold, pal.reset);
             for s in &hub.servers {
                 let (mark, col) = if s.is_enabled() {
                     ("●", pal.green)
@@ -1126,26 +1131,37 @@ fn handle_mcp(rest: &[&str], agent: &mut Agent, hub: &McpHub, mcp_base: &ToolReg
                 } else {
                     ("✖", pal.red)
                 };
-                let info = match &s.error {
-                    Some(e) => format!("nicht verbunden: {e}"),
+                let info = match s.last_error() {
+                    Some(e) => format!("not connected: {e}"),
                     None => agentkit::tool_count_label(s.active_tool_count(), s.tool_count()),
                 };
                 println!("  {}{}{} {} — {}", col, mark, pal.reset, s.name(), info);
             }
             println!(
                 "{}  /mcp on <name>  ·  /mcp off <name>  ·  /mcp tools <name>  ·  \
-                 /mcp on <name> <tool>  ·  /mcp off <name> <tool>{}",
+                 /mcp on <name> <tool>  ·  /mcp off <name> <tool>  ·  /mcp retry [<name>]{}",
                 pal.gray, pal.reset
             );
         }
+        ["retry"] | ["retry", _] => {
+            let name = rest.get(1).copied();
+            match hub.retry(name) {
+                Ok(results) if results.is_empty() => {
+                    println!("{}All MCP servers are connected.{}", pal.gray, pal.reset)
+                }
+                Ok(results) => report_mcp_retries(&results, agent, hub, mcp_base, pal),
+                Err(e) => println!("{}✖ {e}{}", pal.red, pal.reset),
+            }
+        }
         ["tools", name] => match hub.find(name) {
-            None => println!("{}✖ unbekannter MCP-Server '{name}'{}", pal.red, pal.reset),
+            None => println!("{}✖ unknown MCP server '{name}'{}", pal.red, pal.reset),
             Some(s) if !s.is_connected() => println!(
-                "{}({name} ist nicht verbunden — keine Tools verfügbar){}",
+                "{}({name} is not connected, no tools available; /mcp retry {name} tries \
+                 again){}",
                 pal.gray, pal.reset
             ),
             Some(s) => {
-                println!("{}Tools von '{name}':{}", pal.bold, pal.reset);
+                println!("{}Tools of '{name}':{}", pal.bold, pal.reset);
                 for t in s.tool_names() {
                     let (mark, col) = if s.is_tool_enabled(t) {
                         ("●", pal.green)
@@ -1166,7 +1182,7 @@ fn handle_mcp(rest: &[&str], agent: &mut Agent, hub: &McpHub, mcp_base: &ToolReg
             match hub.set_enabled(name, on) {
                 Ok(_) => {
                     hub.rewire(agent, mcp_base);
-                    let state = if on { "aktiv" } else { "aus" };
+                    let state = if on { "on" } else { "off" };
                     println!("{}✓ MCP '{name}' {state}.{}", pal.green, pal.reset);
                 }
                 Err(e) => println!("{}✖ {e}{}", pal.red, pal.reset),
@@ -1182,9 +1198,9 @@ fn handle_mcp(rest: &[&str], agent: &mut Agent, hub: &McpHub, mcp_base: &ToolReg
             match hub.set_tool_enabled(name, tool, on) {
                 Ok(()) => {
                     hub.rewire(agent, mcp_base);
-                    let state = if on { "aktiv" } else { "aus" };
+                    let state = if on { "on" } else { "off" };
                     println!(
-                        "{}✓ MCP-Tool '{name}/{tool}' {state}.{}",
+                        "{}✓ MCP tool '{name}/{tool}' {state}.{}",
                         pal.green, pal.reset
                     );
                 }
@@ -1192,9 +1208,50 @@ fn handle_mcp(rest: &[&str], agent: &mut Agent, hub: &McpHub, mcp_base: &ToolReg
             }
         }
         _ => println!(
-            "{}Nutzung: /mcp [on|off <name>] [tools <name>] [on|off <name> <tool>]{}",
+            "{}Usage: /mcp [on|off <name>] [tools <name>] [on|off <name> <tool>] \
+             [retry [<name>]]{}",
             pal.yellow, pal.reset
         ),
+    }
+}
+
+/// The MCP retry before a run ([`McpHub::retry_before_run`]), stoppable with
+/// Ctrl-C like the run itself: the handshake cannot be interrupted and runs to
+/// its end, but the task then does not start. `false` = cancelled.
+fn repl_retry_before_run(agent: &mut Agent, ctx: &ReplCtx) -> bool {
+    let cancel = agentkit::new_cancel();
+    *CURRENT_CANCEL.lock().unwrap() = Some(cancel.clone());
+    let retried = ctx.hub.retry_before_run();
+    *CURRENT_CANCEL.lock().unwrap() = None;
+    report_mcp_retries(&retried, agent, ctx.hub, ctx.mcp_base, ctx.pal);
+    if !cancel.load(Ordering::Relaxed) {
+        return true;
+    }
+    // As after a cancelled run: the next Ctrl-C at the prompt counts as the first.
+    INT_COUNT.store(0, Ordering::SeqCst);
+    println!("{}⏸ Task cancelled.{}", ctx.pal.yellow, ctx.pal.reset);
+    false
+}
+
+/// Prints the results of MCP connect retries and rewires the agent when a
+/// server connected, so its tools are there from the next run on.
+fn report_mcp_retries(
+    results: &[agentkit::McpRetry],
+    agent: &mut Agent,
+    hub: &McpHub,
+    mcp_base: &ToolRegistry,
+    pal: Pal,
+) {
+    if results.iter().any(agentkit::McpRetry::connected) {
+        hub.rewire(agent, mcp_base);
+    }
+    for r in results {
+        let (mark, col) = if r.connected() {
+            ("✓", pal.green)
+        } else {
+            ("✖", pal.red)
+        };
+        println!("{col}{mark} {}{}", r.message(), pal.reset);
     }
 }
 
@@ -1271,8 +1328,9 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "/mcp",
-        "MCP-Server auflisten/umschalten (/mcp on|off <name>); Tools eines Servers \
-         auflisten (/mcp tools <name>) oder einzeln umschalten (/mcp on|off <name> <tool>)",
+        "list or switch MCP servers (/mcp on|off <name>); list the tools of one \
+         (/mcp tools <name>) or switch one (/mcp on|off <name> <tool>); connect a \
+         server that failed again (/mcp retry [<name>])",
     ),
     ("/exit", "beenden (auch /quit, Ctrl-D)"),
 ];
