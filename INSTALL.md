@@ -139,7 +139,8 @@ Feature-Satz:
 Every release also carries a `SHA256SUMS` file with the SHA-256 of each asset. The setup
 script (`scripts/agentkit_setup.ps1`) and the GitHub Action (`action.yml`) verify their
 download against it and abort on a mismatch; a release without that file only produces a
-warning. To check a manual download: `sha256sum -c --ignore-missing SHA256SUMS`. For
+warning. `agentkit --upgrade` verifies too and also refuses a release without the file
+(see "Aktualisieren" below). To check a manual download: `sha256sum -c --ignore-missing SHA256SUMS`. For
 reproducible installs pin a release tag (`-Version <tag>`, Action input `version`) instead
 of `latest`. The file lives in the same release as the binaries, so it guards against a
 corrupted or tampered download, not against a compromised release.
@@ -219,7 +220,8 @@ unzip /tmp/agentkit-examples.zip -d ~/agentkit   # -> ~/agentkit/examples/…
 
 ```bash
 agentkit --upgrade            # neueste Release-Version installieren
-agentkit --upgrade v0.24.0    # genau diese Version (auch Downgrade); "v" ist optional
+agentkit --upgrade vX.Y.Z     # genau diese Version (auch Downgrade); "v" ist optional;
+                              # nur Releases mit SHA256SUMS (siehe Hinweis unten)
 ```
 
 Lädt das passende Release-Asset (siehe Tabelle oben) von GitHub und ersetzt die
@@ -230,9 +232,13 @@ Quellcode) ab. Liegt die installierte Binary in einem Verzeichnis, das dem eigen
 Benutzer nicht gehört (z. B. eine root-owned Systeminstallation), braucht `--upgrade`
 entsprechend erhöhte Rechte (`sudo`/Admin-Shell).
 
-> GitHub veröffentlicht keine Prüfsummen zu den Release-Assets — der Vertrauensanker
-> ist ausschließlich **TLS + die Domain `github.com`/`api.github.com`**, nicht eine
-> zusätzliche Signatur- oder Hash-Prüfung.
+> `--upgrade` checks the download against the release's `SHA256SUMS` before it runs or
+> installs it, and it is strict: a release without that file, without an entry for the
+> asset, with a malformed entry or with a different hash is not installed, and the running
+> binary stays unchanged. Releases from before `SHA256SUMS` existed therefore cannot be
+> installed with `--upgrade`; use the setup script or a manual download for them. Like the
+> setup script, this guards against a corrupted or tampered download, not against a
+> compromised release.
 
 ## Skills und Plugins nachinstallieren
 
@@ -244,10 +250,11 @@ agentkit run dokumente                 # … und starten (auch: --tui, acp)
 agentkit skills list                   # bzw. plugins list | remove NAME | disable NAME
 ```
 
-Installiert wird nach `~/.agentkit/skills/` bzw. `~/.agentkit/plugins/`. Der Download kommt
-nur aus dem eigenen GitHub-Release, mit demselben Vertrauensanker wie `--upgrade`. Ein lokaler
-Ordner oder eine Paketdatei geht ebenso (`agentkit skills install ./ordner`). Plugins enthalten
-nur Text: Skills, Befehle und Rollen. Ein Plugin mit Hooks oder MCP-Servern wird abgelehnt.
+Skills install to `~/.agentkit/skills/`, plugins to `~/.agentkit/plugins/`. The download comes
+only from agentkit's own GitHub release over TLS; unlike `--upgrade`, it is not checked
+against `SHA256SUMS`. A local folder or package file works too
+(`agentkit skills install ./folder`). Plugins contain only text: skills, commands and roles.
+A plugin with hooks or MCP servers is rejected.
 If you already installed the coding skills flat and add the `coding` plugin, the flat copies remain active by default even if you disable the plugin. Plugin commands use their own installed skills. `plugins install` names the duplicates. Use `agentkit skills remove NAME` to remove a flat copy.
 Details stehen in [agent_framework_rs/README.md](agent_framework_rs/README.md) im Abschnitt
 „Skills und Plugins installieren".

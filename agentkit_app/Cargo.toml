@@ -34,6 +34,9 @@ rustyline = { version = "17", default-features = false, features = ["with-file-h
 # Selbst-Update (`agentkit --upgrade`) — optional, derselbe TLS-Client wie
 # agentkits eigener `openai`-Pfad.
 ureq = { version = "2", optional = true, features = ["tls"] }
+# SHA-256 for `--upgrade`, which checks the download against the release's
+# `SHA256SUMS` before it runs it. Already in the tree through ctxman.
+sha2 = { version = "0.10", optional = true }
 
 [features]
 default = ["openai", "upgrade"]
@@ -57,11 +60,12 @@ work = ["dep:agentkit-work", "agentkit-viz?/work"]
 viz = ["dep:agentkit-viz"]
 # Provider-genaue Token-Zählung für ctxman.
 tiktoken = ["ctxman", "agentkit/tiktoken"]
-# Selbst-Update (`agentkit --upgrade [VERSION]`): lädt das passende
-# Release-Asset von GitHub und ersetzt die laufende Binary. Ohne das Feature
-# quittiert `--upgrade` nur mit einer Meldung; die Domänenlogik selbst
-# (Asset-/Tag-Auswahl, Versionsvergleich) bleibt ungegated und offline testbar.
-upgrade = ["dep:ureq"]
+# Self-update (`agentkit --upgrade [VERSION]`): downloads the matching release
+# asset from GitHub, checks it against the release's `SHA256SUMS` and replaces
+# the running binary. Without the feature `--upgrade` only prints a message; the
+# domain logic (asset/tag choice, version comparison, `SHA256SUMS` parsing)
+# stays ungated and testable offline.
+upgrade = ["dep:ureq", "dep:sha2"]
 
 # KEIN `panic = "abort"` (anders als agentkits eigenes Profil, das ~1 MB spart):
 # der Schwarm-Supervisor erkennt Actor-Panics über Thread-Unwinding
