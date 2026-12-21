@@ -2918,6 +2918,13 @@ fn kill_tree(child: &mut std::process::Child) {
 /// Starts a shell child the way every agent-run command is started: no
 /// inherited stdin, piped stdout/stderr, its own process group on Unix.
 fn spawn_piped(cmd: &mut Command) -> Result<std::process::Child, String> {
+    piped(cmd);
+    cmd.spawn().map_err(|e| e.to_string())
+}
+
+/// The setup of [`spawn_piped`] without the spawn, so a caller can still
+/// change the process group (background shells join their guard's group).
+fn piped(cmd: &mut Command) {
     // No inherited stdin: in ACP/MCP server mode that is the protocol pipe, so
     // the child could steal JSON-RPC bytes from it, and PowerShell with
     // redirected stdin waits after `-Command` for an EOF that never comes.
@@ -2929,7 +2936,6 @@ fn spawn_piped(cmd: &mut Command) -> Result<std::process::Child, String> {
     // the stop button (`cancel`) that the Ctrl-C handler sets.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(cmd, 0);
-    cmd.spawn().map_err(|e| e.to_string())
 }
 
 /// Führt ein Kommando mit Timeout und kooperativem Abbruch aus.

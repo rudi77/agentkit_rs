@@ -11,15 +11,26 @@
 //!   it starts is in the job too. agentkit holds the only job handle; when it
 //!   is closed, explicitly or by the kernel on any process exit, every process
 //!   in the job ends.
-//! - **Unix:** a tiny guard (`/bin/sh`) joins the shell's process group and
-//!   blocks reading one end of a socket pair; agentkit holds the other end.
-//!   When that end closes, explicitly or by the kernel on any process exit, the
-//!   read returns and the guard kills its own process group. Unlike
-//!   `PR_SET_PDEATHSIG` this does not depend on the spawning thread staying
-//!   alive, and it reaches grandchildren too. While the guard lives, the group
-//!   id cannot be reused. A descendant that leaves the group (`setsid`) is not
-//!   covered.
+//! - **Unix:** a tiny guard (`/bin/sh`) starts first as leader of a new
+//!   process group, the shell joins that group. The guard ignores catchable
+//!   signals and blocks reading one end of a socket pair; agentkit holds the
+//!   other end. When that end closes, explicitly or by the kernel on any
+//!   process exit, the read returns and the guard kills its process group.
+//!   Unlike `PR_SET_PDEATHSIG` this does not depend on the spawning thread
+//!   staying alive, and it reaches grandchildren too. While the guard lives,
+//!   the group id cannot be reused.
+//!
+//! Limits: on Unix a descendant that leaves the group (`setsid`) is not
+//! covered, and a SIGKILL to the group (`kill -KILL 0` from the shell) takes
+//! the guard with it. On Windows the shell exists, suspended and outside the
+//! job, for the moment between `CreateProcess` and `AssignProcessToJobObject`;
+//! a forced exit of agentkit exactly then leaves a suspended shell behind that
+//! has run no code. Closing that window needs `PROC_THREAD_ATTRIBUTE_JOB_LIST`
+//! and a hand-written `CreateProcess`, which std does not offer on stable.
 
+#[cfg(unix)]
+use super::piped;
+#[cfg(windows)]
 use super::{kill_tree, spawn_piped};
 use std::process::{Child, Command};
 
@@ -241,35 +252,37 @@ mod imp {
 
 #[cfg(unix)]
 mod imp {
-    use super::{kill_tree, spawn_piped, Child, Command, Lifeline};
+    use super::{piped, Child, Command, Lifeline};
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
     use std::time::{Duration, Instant};
 
-    /// Reads until EOF (agentkit closed its end or died), then kills the
-    /// guard's own process group: the shell and everything it started.
-    const GUARD_SCRIPT: &str = "read -r _; kill -KILL 0";
+    /// Ignores the catchable signals a shell may send to its own process group
+    /// (`kill 0`, job control), reads until EOF (agentkit closed its end or
+    /// died), then kills its process group: the shell and everything it started.
+    const GUARD_SCRIPT: &str =
+        "trap '' HUP INT QUIT TERM USR1 USR2 ALRM PIPE; read -r _; kill -KILL 0";
 
+    /// The guard starts first, as leader of a new process group, and the shell
+    /// joins that group. So there is no moment in which the shell runs
+    /// unguarded: if agentkit dies right after the guard started, the guard
+    /// only kills itself.
     pub(super) fn spawn_tied(cmd: &mut Command) -> Result<(Child, Lifeline), String> {
-        let mut child = spawn_piped(cmd)?;
-        match spawn_guard(&child) {
-            Ok((link, guard)) => Ok((
-                child,
-                Lifeline {
-                    link: Some(link),
-                    guard,
-                },
-            )),
+        let mut lifeline = spawn_guard().map_err(|e| format!("background shell guard: {e}"))?;
+        piped(cmd);
+        cmd.process_group(lifeline.guard.id() as i32);
+        match cmd.spawn() {
+            Ok(child) => Ok((child, lifeline)),
             Err(e) => {
-                kill_tree(&mut child);
-                Err(format!("background shell guard: {e}"))
+                lifeline.cut();
+                Err(e.to_string())
             }
         }
     }
 
-    fn spawn_guard(child: &Child) -> std::io::Result<(UnixStream, Child)> {
+    fn spawn_guard() -> std::io::Result<Lifeline> {
         // Both ends are close-on-exec: no other child inherits them. The
         // guard's end becomes its stdin; the copy here closes with `cmd`.
         let (ours, theirs) = UnixStream::pair()?;
@@ -279,21 +292,30 @@ mod imp {
             .stdin(Stdio::from(OwnedFd::from(theirs)))
             .stdout(Stdio::null())
             .stderr(Stdio::null())
-            // `spawn_piped` made the shell a group leader; the unreaped shell
-            // keeps the group alive until the guard has joined it.
-            .process_group(child.id() as i32);
+            .process_group(0);
         let guard = cmd.spawn()?;
-        Ok((ours, guard))
+        Ok(Lifeline {
+            link: Some(ours),
+            guard,
+        })
     }
 
     impl Lifeline {
-        /// Closes agentkit's end: the guard wakes up and kills the group. Waits
-        /// a bounded time for the guard, so it does not stay a zombie.
+        /// Closes agentkit's end, so the guard kills the group. The group also
+        /// gets SIGKILL from here, in case the guard is already gone: until the
+        /// guard is reaped below, its pid (= the group id) cannot be reused.
+        /// Waits a bounded time for the guard, so it does not stay a zombie.
         pub(in crate::coding::shells) fn cut(&mut self) {
             if self.link.take().is_none() {
                 return;
             }
-            let deadline = Instant::now() + Duration::from_secs(2);
+            let _ = Command::new("kill")
+                .args(["-KILL", "--", &format!("-{}", self.guard.id())])
+                .stdin(Stdio::null())
+                .stdout(Stdio::null())
+                .stderr(Stdio::null())
+                .status();
+            let deadline = Instant::now() + Duration::from_secs(5);
             while Instant::now() < deadline {
                 match self.guard.try_wait() {
                     Ok(None) => std::thread::sleep(Duration::from_millis(2)),

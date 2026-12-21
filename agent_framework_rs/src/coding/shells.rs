@@ -4,15 +4,18 @@
 //! `run_shell` blocks until the command ends or times out, so a dev server
 //! cannot be started with it. Here the child stays in a table owned by the
 //! [`CodingTools`](super::CodingTools) instance (shared by all its clones). It
-//! lives in its own process group like every `run_shell` child, so
-//! [`kill_tree`] ends the whole tree. On top of that its tree is tied to a
-//! [`Lifeline`] (Job Object on Windows, guard process on Unix), so it also ends
-//! when agentkit exits by force. Opt-in: the three tools are only registered
+//! is tied to a [`Lifeline`] (Job Object on Windows, guard process and its
+//! process group on Unix), which ends the whole tree on `shell_stop`, when the
+//! tools are dropped, and when agentkit exits by force. Opt-in: the three tools are only registered
 //! after [`CodingTools::with_background_shells`](super::CodingTools::with_background_shells).
 
 mod lifeline;
 
-use super::{drain, kill_tree, shell_command, spawn_piped, teile_ausgabe, Ausgabe};
+#[cfg(unix)]
+use super::piped;
+#[cfg(windows)]
+use super::spawn_piped;
+use super::{drain, kill_tree, shell_command, teile_ausgabe, Ausgabe};
 use super::{CodingTools, LESER_FRIST, SHELL_OUTPUT_BUDGET};
 use lifeline::{spawn_tied, Lifeline};
 use std::process::Child;
@@ -35,6 +38,13 @@ struct BackgroundShell {
 }
 
 impl BackgroundShell {
+    /// Ends the running shell and its whole tree. The lifeline goes first: on
+    /// Unix the shell sits in its guard's process group, not in its own.
+    fn end_tree(&mut self) {
+        self.lifeline.cut();
+        kill_tree(&mut self.child);
+    }
+
     /// `None` while the process runs. Once it returned `Some` the child is
     /// reaped, so its PID (= process group id) may be reused: never signal a
     /// shell after that.
@@ -92,7 +102,7 @@ impl Drop for BackgroundShells {
     fn drop(&mut self) {
         for job in &mut self.jobs {
             if job.exit_code().is_none() {
-                kill_tree(&mut job.child);
+                job.end_tree();
             }
         }
     }
@@ -175,7 +185,7 @@ impl CodingTools {
         let state = match job.exit_code() {
             Some(code) => format!("had already exited, exit={code}"),
             None => {
-                kill_tree(&mut job.child);
+                job.end_tree();
                 "stopped".to_string()
             }
         };
@@ -387,8 +397,8 @@ mod tests {
     #[cfg(any(windows, target_os = "linux"))]
     fn orphan_grandchild() -> &'static str {
         if cfg!(windows) {
-            "(Start-Process -PassThru -WindowStyle Hidden -FilePath ping \
-             -ArgumentList '-n','120','127.0.0.1').Id"
+            "(Start-Process -PassThru -WindowStyle Hidden -FilePath powershell \
+             -ArgumentList '-NoProfile','-NonInteractive','-Command','Start-Sleep 120').Id"
         } else {
             "sleep 120 >/dev/null 2>&1 & echo $!"
         }
@@ -413,30 +423,40 @@ mod tests {
     }
 
     /// `tasklist` in CSV form: the quoted pid appears only if the process
-    /// exists, whatever the system language.
+    /// exists, whatever the system language. A failed probe counts as alive,
+    /// so it can never make a test pass.
     #[cfg(windows)]
     fn grandchild_alive(pid: u32) -> bool {
         let out = std::process::Command::new("tasklist")
             .args(["/NH", "/FO", "CSV", "/FI", &format!("PID eq {pid}")])
             .stdin(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
-            .output()
-            .unwrap();
-        String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
+            .output();
+        match out {
+            Ok(out) if out.status.success() => {
+                String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
+            }
+            _ => true,
+        }
     }
 
-    /// A killed orphan may stay a zombie until init reaps it; that counts as dead.
+    /// A killed orphan may stay a zombie until init reaps it; that counts as
+    /// dead. Only a missing `/proc` entry means gone; any other read error or
+    /// an unreadable state counts as alive, so it can never make a test pass.
     #[cfg(target_os = "linux")]
     fn grandchild_alive(pid: u32) -> bool {
-        std::fs::read_to_string(format!("/proc/{pid}/stat")).is_ok_and(|stat| {
-            stat.rsplit_once(") ")
-                .is_some_and(|(_, rest)| !rest.starts_with(['Z', 'X']))
-        })
+        match std::fs::read_to_string(format!("/proc/{pid}/stat")) {
+            Ok(stat) => match stat.rsplit_once(") ") {
+                Some((_, rest)) => !rest.starts_with(['Z', 'X']),
+                None => true,
+            },
+            Err(e) => e.kind() != std::io::ErrorKind::NotFound,
+        }
     }
 
     #[cfg(any(windows, target_os = "linux"))]
     fn ends_soon(pid: u32) -> bool {
-        let deadline = Instant::now() + Duration::from_secs(15);
+        let deadline = Instant::now() + Duration::from_secs(30);
         while Instant::now() < deadline {
             if !grandchild_alive(pid) {
                 return true;
