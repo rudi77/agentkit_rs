@@ -119,8 +119,9 @@ Stelle sicher, dass `~/.cargo/bin` (Windows: `%USERPROFILE%\.cargo\bin`) im PATH
 
 On every version tag (`v*`) the workflow
 [`.github/workflows/release.yml`](.github/workflows/release.yml) builds the **Rust**
-executables for Linux (x86_64, aarch64), Windows (x86_64) and macOS (Intel x86_64, Apple
-Silicon aarch64) and attaches them to the GitHub release:
+executables for Linux (x86_64, aarch64, plus a static x86_64 build against musl), Windows
+(x86_64) and macOS (Intel x86_64, Apple Silicon aarch64) and attaches them to the GitHub
+release:
 
 ```bash
 git tag v0.11.0
@@ -142,9 +143,26 @@ Feature-Satz:
 | `agentkit-cli-macos-x86_64`       | macOS Intel | `pdf ctxman tiktoken graph work viz sandbox` | scripts, pipelines, CI |
 | `agentkit-macos-aarch64`          | macOS Apple Silicon | `tui pdf ctxman tiktoken graph work viz sandbox` | interactive daily use |
 | `agentkit-cli-macos-aarch64`      | macOS Apple Silicon | `pdf ctxman tiktoken graph work viz sandbox` | scripts, pipelines, CI |
+| `agentkit-linux-x86_64-musl`      | Linux x86_64, static (musl) | `tui pdf ctxman tiktoken graph work viz sandbox` | systems without glibc, e.g. Alpine |
+| `agentkit-cli-linux-x86_64-musl`  | Linux x86_64, static (musl) | `pdf ctxman tiktoken graph work viz sandbox` | containers without glibc, e.g. Alpine |
 
 Without a platform in the table, the file is for x86_64. The `sandbox` feature (Landlock)
 only works on Linux; on Windows and macOS a requested `--sandbox` fails at start.
+
+The other Linux binaries are linked against glibc and do not start on systems without it,
+such as Alpine containers. For those, take the `-musl` file: it is statically linked, needs
+no C library on the system and runs on any x86_64 Linux, glibc or not. On Alpine, for
+example, with BusyBox `wget` and `sha256sum` (no `curl` needed):
+
+```sh
+asset=agentkit-cli-linux-x86_64-musl
+base=https://github.com/rudi77/agentkit_rs/releases/latest/download
+wget -q "$base/$asset" && wget -q "$base/SHA256SUMS"
+grep -E "[ *]$asset\$" SHA256SUMS | sha256sum -c -
+chmod +x "$asset" && mv "$asset" /usr/local/bin/agentkit
+```
+
+The GitHub Action (`action.yml`) keeps the glibc file for Linux runners.
 
 Every release also carries a `SHA256SUMS` file with the SHA-256 of each asset. The setup
 script (`scripts/agentkit_setup.ps1`) and the GitHub Action (`action.yml`) verify their
@@ -269,7 +287,10 @@ Downloads the matching release asset (see the table above) from GitHub and repla
 running binary. It works on every platform in the table above (Linux x86_64/aarch64,
 Windows x86_64, macOS x86_64/aarch64); on any other platform `--upgrade` refuses with a
 hint to `cargo install --path agentkit_app --bin agentkit --features "..."` (build from
-source). Releases up to v0.34.0-rc.3 have no macOS or aarch64 assets, so on those
+source). A static musl build stays on the `-musl` file of its variant; a musl build on a
+platform without such a file (anything but Linux x86_64) refuses the same way. Older
+releases have no `-musl` files, so `--upgrade` from a musl build to such a version fails
+with a download error. Releases up to v0.34.0-rc.3 have no macOS or aarch64 assets, so on those
 platforms `--upgrade` to such a version fails with a download error. If the installed
 binary lives in a directory the current user does not own (e.g. a root-owned system
 install), `--upgrade` needs elevated rights (`sudo`/admin shell).

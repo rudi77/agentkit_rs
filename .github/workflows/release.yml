@@ -1,9 +1,10 @@
 name: release
 
-# Builds standalone agentkit executables for Linux (x86_64, aarch64), Windows
-# (x86_64) and macOS (x86_64, aarch64) on every version tag (e.g. v0.11.0) and
-# attaches them to the GitHub release. Can be started by hand via "Run workflow":
-# without the `tag` input it only builds artifacts; with `tag` (e.g. v0.12.0) the
+# Builds standalone agentkit executables for Linux (x86_64, aarch64, plus a
+# static x86_64 musl build), Windows (x86_64) and macOS (x86_64, aarch64) on
+# every version tag (e.g. v0.11.0) and attaches them to the GitHub release.
+# Can be started by hand via "Run workflow": without the `tag` input it only
+# builds artifacts; with `tag` (e.g. v0.12.0) the
 # release action creates tag and release on the chosen ref itself, for
 # environments that cannot push a tag.
 #
@@ -76,7 +77,9 @@ permissions:
 
 jobs:
   build:
-    name: build ${{ matrix.variant }} (${{ matrix.os }})
+    # The musl jobs run on the same runner as the glibc ones; the suffix keeps
+    # their names apart.
+    name: build ${{ matrix.variant }} (${{ matrix.os }}${{ matrix.target && ', musl' || '' }})
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -127,23 +130,52 @@ jobs:
             variant: cli
             features: "pdf ctxman tiktoken graph work viz sandbox"
             asset: agentkit-cli-macos-aarch64
+          # Static Linux x86_64 build against musl (#292): starts without glibc,
+          # e.g. in Alpine containers. Own asset names with the suffix `-musl`;
+          # the glibc assets above stay as they are. `target` switches the build
+          # to the musl target; the smoke tests below run it on the glibc host.
+          - os: ubuntu-latest
+            variant: voll
+            features: "tui pdf ctxman tiktoken graph work viz sandbox"
+            asset: agentkit-linux-x86_64-musl
+            target: x86_64-unknown-linux-musl
+          - os: ubuntu-latest
+            variant: cli
+            features: "pdf ctxman tiktoken graph work viz sandbox"
+            asset: agentkit-cli-linux-x86_64-musl
+            target: x86_64-unknown-linux-musl
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Rust-Toolchain
         uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
+      # musl target: `ring` (TLS) compiles C code, so the build needs the musl
+      # C compiler (`musl-gcc` from `musl-tools`). Rust links the result
+      # statically by default for this target.
+      - name: musl target
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        run: |
+          rustup target add x86_64-unknown-linux-musl
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends musl-tools
+
       - name: Build
-        run: cargo build --locked --release --manifest-path agentkit_app/Cargo.toml --bin agentkit --features "${{ matrix.features }}"
+        shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
+        run: cargo build --locked --release --manifest-path agentkit_app/Cargo.toml --bin agentkit --features "${{ matrix.features }}" ${TARGET:+--target "$TARGET"}
 
       - name: Binary einsammeln
         shell: bash
+        env:
+          TARGET: ${{ matrix.target }}
         run: |
           mkdir -p staging
           if [ "${{ runner.os }}" = "Windows" ]; then
             src="agentkit_app/target/release/agentkit.exe"
           else
-            src="agentkit_app/target/release/agentkit"
+            src="agentkit_app/target/${TARGET:+$TARGET/}release/agentkit"
           fi
           cp "$src" "staging/${{ matrix.asset }}"
           ls -la staging
@@ -152,6 +184,22 @@ jobs:
       - name: Smoke-Test
         shell: bash
         run: ./staging/${{ matrix.asset }} --demo "Was ist 17 + 25?"
+
+      # The musl asset exists for systems without glibc: it must be statically
+      # linked, and it must start in an Alpine container (musl, no glibc). The
+      # container gets no network and sees the binary read-only.
+      - name: musl binary is static and starts on Alpine
+        if: matrix.target == 'x86_64-unknown-linux-musl'
+        shell: bash
+        run: |
+          set -e
+          info="$(file "staging/${{ matrix.asset }}")"
+          echo "$info"
+          echo "$info" | grep -Eq "static-pie linked|statically linked" \
+            || { echo "ERROR: musl asset is not statically linked"; exit 1; }
+          docker run --rm --network none -v "$PWD/staging:/agentkit:ro" alpine:3 \
+            "/agentkit/${{ matrix.asset }}" --demo "Was ist 17 + 25?"
+          echo "ok: static, starts on Alpine"
 
       # ctxman muss enthalten sein: ohne das Feature quittiert `--ctx` nur mit
       # einer Warnung — genau die darf nicht auftauchen, und der Snapshot muss da sein.
@@ -349,10 +397,11 @@ jobs:
           if-no-files-found: error
 
       # The packages are the same on every variant; only one job uploads them
-      # (cli, Linux x86_64). Otherwise several jobs would upload an artifact of
-      # the same name, and the second upload fails.
+      # (cli, Linux x86_64, glibc; the musl job has a `target`). Otherwise
+      # several jobs would upload an artifact of the same name, and the second
+      # upload fails.
       - name: Skills- und Plugin-Pakete hochladen
-        if: matrix.variant == 'cli' && runner.os == 'Linux' && runner.arch == 'X64'
+        if: matrix.variant == 'cli' && runner.os == 'Linux' && runner.arch == 'X64' && !matrix.target
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: agentkit-pakete
