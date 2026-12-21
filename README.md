@@ -39,14 +39,15 @@ Entscheidungshilfe samt lauffähiger Beispiele (alle offline, ohne API-Key) steh
 
 ## Installation
 
-Fertige Binaries (Windows/Linux, mit und ohne TUI) hängen an jedem
-[GitHub-Release](https://github.com/rudi77/agentkit_rs/releases) — Details und alle
-Wege (Setup-Skript, `cargo install`, Install-Skripte) in [INSTALL.md](INSTALL.md).
+Prebuilt binaries (Linux x86_64/aarch64, Windows x86_64, macOS Intel/Apple Silicon;
+with and without TUI) are attached to every
+[GitHub release](https://github.com/rudi77/agentkit_rs/releases). Details and all
+ways (setup script, `cargo install`, install scripts) are in [INSTALL.md](INSTALL.md).
 
-Schnellster Weg unter Windows:
+Fastest way on Windows:
 
 ```powershell
-irm https://raw.githubusercontent.com/rudi77/agentkit_rs/main/scripts/agentkit_setup.ps1 | iex
+irm https://github.com/rudi77/agentkit_rs/releases/latest/download/agentkit_setup.ps1 | iex
 ```
 
 Ohne API-Key läuft ein netzfreier Demo-Modus:
@@ -107,9 +108,10 @@ cargo test --manifest-path ctxman_rs/Cargo.toml
 cargo test --manifest-path ctxman_rs/Cargo.toml --features http
 ```
 
-Releases baut [`.github/workflows/release.yml`](.github/workflows/release.yml) bei jedem
-`v*`-Tag: vier Binaries (Windows/Linux × voll/cli), das `ctxman`-Crate-Archiv und
-`agentkit-examples.zip` mit den kompletten Beispielen.
+[`.github/workflows/release.yml`](.github/workflows/release.yml) builds the release on
+every `v*` tag: ten binaries (Linux x86_64/aarch64, Windows x86_64, macOS x86_64/aarch64,
+each `voll`/`cli`), the `ctxman` crate archive and `agentkit-examples.zip` with all
+examples.
 
 ## Mitwirken
 

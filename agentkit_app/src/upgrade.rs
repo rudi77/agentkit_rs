@@ -21,31 +21,37 @@ use std::path::{Path, PathBuf};
 /// Das GitHub-Repository, aus dem Releases geladen werden.
 pub const REPO: &str = "rudi77/agentkit_rs";
 
-/// Gemeinsamer Hinweistext für beide Fehlerzweige von [`asset_name`] — vermeidet
-/// wörtliche Duplizierung des Quellcode-Hinweises.
-const QUELLCODE_HINWEIS: &str = "Installiere stattdessen aus dem Quellcode: `cargo install \
-     --path agentkit_app --bin agentkit --features \"tui pdf ctxman tiktoken graph work viz\"`.";
+/// Shared hint for the error branch of [`asset_name`]: build from source with
+/// the feature set of the full release variant.
+const QUELLCODE_HINWEIS: &str = "Install from source instead: `cargo install \
+     --path agentkit_app --bin agentkit --features \"tui pdf ctxman tiktoken graph work viz sandbox\"`.";
 
-/// Wählt den unversionierten Release-Asset-Namen für Plattform/Variante.
+/// The platforms with release assets, for the error message of [`asset_name`].
+const PLATFORMS: &str = "linux/x86_64, linux/aarch64, windows/x86_64, macos/x86_64, macos/aarch64";
+
+/// Picks the unversioned release asset name for platform and variant.
 ///
-/// `os`/`arch` erwarten die Strings aus `std::env::consts::OS`/`ARCH`
-/// (`"linux"`/`"windows"`, `"x86_64"`). Es gibt keine macOS- und keine
-/// aarch64-Assets — beides ist ein harter Fehler mit Hinweis auf den
-/// Quellcode-Build.
+/// `os`/`arch` expect the strings from `std::env::consts::OS`/`ARCH`
+/// (`"linux"`/`"windows"`/`"macos"`, `"x86_64"`/`"aarch64"`). The names match
+/// the `asset` entries of the build matrix in `.github/workflows/release.yml`:
+/// `agentkit-<os>-<arch>` for the full variant and `agentkit-cli-<os>-<arch>`
+/// for the variant without TUI, with `.exe` on Windows. Every other
+/// combination (e.g. Windows on aarch64) has no asset and is a hard error
+/// with a hint to build from source.
 pub fn asset_name(os: &str, arch: &str, mit_tui: bool) -> Result<&'static str, String> {
-    if arch != "x86_64" {
-        return Err(format!(
-            "Nicht unterstützte Architektur „{arch}“ — es gibt nur x86_64-Release-Assets. \
-             {QUELLCODE_HINWEIS}"
-        ));
-    }
-    match (os, mit_tui) {
-        ("linux", true) => Ok("agentkit-linux-x86_64"),
-        ("linux", false) => Ok("agentkit-cli-linux-x86_64"),
-        ("windows", true) => Ok("agentkit-windows-x86_64.exe"),
-        ("windows", false) => Ok("agentkit-cli-windows-x86_64.exe"),
+    match (os, arch, mit_tui) {
+        ("linux", "x86_64", true) => Ok("agentkit-linux-x86_64"),
+        ("linux", "x86_64", false) => Ok("agentkit-cli-linux-x86_64"),
+        ("linux", "aarch64", true) => Ok("agentkit-linux-aarch64"),
+        ("linux", "aarch64", false) => Ok("agentkit-cli-linux-aarch64"),
+        ("windows", "x86_64", true) => Ok("agentkit-windows-x86_64.exe"),
+        ("windows", "x86_64", false) => Ok("agentkit-cli-windows-x86_64.exe"),
+        ("macos", "x86_64", true) => Ok("agentkit-macos-x86_64"),
+        ("macos", "x86_64", false) => Ok("agentkit-cli-macos-x86_64"),
+        ("macos", "aarch64", true) => Ok("agentkit-macos-aarch64"),
+        ("macos", "aarch64", false) => Ok("agentkit-cli-macos-aarch64"),
         _ => Err(format!(
-            "Nicht unterstützte Plattform „{os}“ — es gibt nur Linux/Windows-Release-Assets. \
+            "No release asset for platform \"{os}/{arch}\" (assets exist for {PLATFORMS}). \
              {QUELLCODE_HINWEIS}"
         )),
     }
@@ -793,16 +799,74 @@ mod tests {
         );
     }
 
-    /// macOS hat kein Release-Asset — klare Absage statt eines falschen Downloads.
     #[test]
-    fn asset_name_lehnt_macos_ab() {
-        assert!(asset_name("macos", "x86_64", true).is_err());
+    fn asset_name_returns_macos_x86_64_tui_asset() {
+        assert_eq!(
+            asset_name("macos", "x86_64", true),
+            Ok("agentkit-macos-x86_64")
+        );
     }
 
-    /// aarch64 hat ebenfalls kein Release-Asset.
     #[test]
-    fn asset_name_lehnt_aarch64_ab() {
-        assert!(asset_name("linux", "aarch64", true).is_err());
+    fn asset_name_returns_linux_aarch64_tui_asset() {
+        assert_eq!(
+            asset_name("linux", "aarch64", true),
+            Ok("agentkit-linux-aarch64")
+        );
+    }
+
+    /// macOS (Intel and Apple Silicon) and Linux on aarch64 map to their own,
+    /// distinct, unversioned assets (#291).
+    #[test]
+    fn asset_name_maps_macos_and_aarch64() {
+        let cases = [
+            ("linux", "aarch64", true, "agentkit-linux-aarch64"),
+            ("linux", "aarch64", false, "agentkit-cli-linux-aarch64"),
+            ("macos", "x86_64", true, "agentkit-macos-x86_64"),
+            ("macos", "x86_64", false, "agentkit-cli-macos-x86_64"),
+            ("macos", "aarch64", true, "agentkit-macos-aarch64"),
+            ("macos", "aarch64", false, "agentkit-cli-macos-aarch64"),
+        ];
+        for (os, arch, tui, expected) in cases {
+            assert_eq!(asset_name(os, arch, tui), Ok(expected), "{os}/{arch}/{tui}");
+        }
+    }
+
+    /// Combinations without a release asset stay a hard error that names the
+    /// platform and points to the source build.
+    #[test]
+    fn asset_name_rejects_platforms_without_asset() {
+        for (os, arch) in [
+            ("windows", "aarch64"),
+            ("linux", "x86"),
+            ("freebsd", "x86_64"),
+            ("macos", "arm"),
+        ] {
+            let err = asset_name(os, arch, true).unwrap_err();
+            assert!(err.contains(&format!("{os}/{arch}")), "{err}");
+            assert!(err.contains("cargo install"), "{err}");
+        }
+    }
+
+    /// Every supported combination has its own asset name: a new platform must
+    /// never reuse an existing download.
+    #[test]
+    fn asset_names_are_distinct() {
+        let mut names = Vec::new();
+        for os in ["linux", "windows", "macos"] {
+            for arch in ["x86_64", "aarch64"] {
+                for tui in [true, false] {
+                    if let Ok(name) = asset_name(os, arch, tui) {
+                        names.push(name);
+                    }
+                }
+            }
+        }
+        assert_eq!(names.len(), 10);
+        let mut unique = names.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), names.len(), "{names:?}");
     }
 
     // ------------------------------------------------------- normalisiere_tag

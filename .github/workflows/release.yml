@@ -1,10 +1,11 @@
 name: release
 
-# Baut bei jedem Versions-Tag (z. B. v0.11.0) eigenständige agentkit-Executables für
-# Windows & Linux und hängt sie an den GitHub-Release. Manuell auslösbar via
-# "Run workflow": ohne `tag`-Input nur Artefakte; mit `tag`-Input (z. B. v0.12.0)
-# legt die Release-Action Tag + Release auf dem gewählten Ref selbst an — für
-# Umgebungen, aus denen kein Tag gepusht werden kann.
+# Builds standalone agentkit executables for Linux (x86_64, aarch64), Windows
+# (x86_64) and macOS (x86_64, aarch64) on every version tag (e.g. v0.11.0) and
+# attaches them to the GitHub release. Can be started by hand via "Run workflow":
+# without the `tag` input it only builds artifacts; with `tag` (e.g. v0.12.0) the
+# release action creates tag and release on the chosen ref itself, for
+# environments that cannot push a tag.
 #
 # Two variants per platform — the same agent core, only a different feature set:
 #
@@ -31,8 +32,8 @@ name: release
 #
 # `sandbox` (opt-in write sandbox for shell commands, `--sandbox`, #87) is in BOTH
 # variants too: its only dependency, `landlock`, is a Linux-only target dependency,
-# so the Windows binaries are unchanged and the Linux ones gain a small pure-Rust
-# crate without a C toolchain.
+# so the Windows and macOS binaries are unchanged and the Linux ones gain a small
+# pure-Rust crate without a C toolchain.
 #
 # `viz` (der Betrachter aus agentkit_viz: `agentkit viz` liest den `--trace`-NDJSON
 # und zeigt Kontext/Verlauf/Schwarm/Graph/Work auf localhost als JSON plus eine
@@ -98,6 +99,35 @@ jobs:
             variant: cli
             features: "pdf ctxman tiktoken graph work viz sandbox"
             asset: agentkit-cli-windows-x86_64.exe
+          # Further platforms (#291): own, unversioned asset names in the same
+          # `agentkit[-cli]-<os>-<arch>` pattern, with <os>/<arch> as in Rust's
+          # `std::env::consts::OS`/`ARCH`, so the four names above stay stable.
+          # Native runners, no cross compilation: every smoke test below runs on
+          # the target platform. Labels pinned to an OS version.
+          - os: ubuntu-24.04-arm
+            variant: voll
+            features: "tui pdf ctxman tiktoken graph work viz sandbox"
+            asset: agentkit-linux-aarch64
+          - os: ubuntu-24.04-arm
+            variant: cli
+            features: "pdf ctxman tiktoken graph work viz sandbox"
+            asset: agentkit-cli-linux-aarch64
+          - os: macos-15-intel
+            variant: voll
+            features: "tui pdf ctxman tiktoken graph work viz sandbox"
+            asset: agentkit-macos-x86_64
+          - os: macos-15-intel
+            variant: cli
+            features: "pdf ctxman tiktoken graph work viz sandbox"
+            asset: agentkit-cli-macos-x86_64
+          - os: macos-15
+            variant: voll
+            features: "tui pdf ctxman tiktoken graph work viz sandbox"
+            asset: agentkit-macos-aarch64
+          - os: macos-15
+            variant: cli
+            features: "pdf ctxman tiktoken graph work viz sandbox"
+            asset: agentkit-cli-macos-aarch64
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
@@ -319,10 +349,11 @@ jobs:
           path: staging/${{ matrix.asset }}
           if-no-files-found: error
 
-      # Die Pakete sind auf allen Varianten gleich — hochgeladen wird nur eins,
-      # sonst gäbe es vier gleichnamige Release-Assets.
+      # The packages are the same on every variant; only one job uploads them
+      # (cli, Linux x86_64). Otherwise several jobs would upload an artifact of
+      # the same name, and the second upload fails.
       - name: Skills- und Plugin-Pakete hochladen
-        if: matrix.variant == 'cli' && runner.os == 'Linux'
+        if: matrix.variant == 'cli' && runner.os == 'Linux' && runner.arch == 'X64'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7
         with:
           name: agentkit-pakete
@@ -455,10 +486,19 @@ jobs:
             -x "examples/**/__pycache__/*"
           unzip -l "../artifacts/agentkit-examples.zip" | tail -3
 
+      # The Windows setup script as a release asset, so the install docs can pipe
+      # `releases/latest/download/agentkit_setup.ps1` (covered by `SHA256SUMS`)
+      # instead of the moving `main` branch. Unversioned name, like the others.
+      - name: Publish setup script
+        if: startsWith(github.ref, 'refs/tags/') || steps.tag.outputs.exists == 'false'
+        shell: bash
+        run: cp scripts/agentkit_setup.ps1 artifacts/agentkit_setup.ps1
+
       # SHA-256 of every asset, published as `SHA256SUMS`. `action.yml` and
       # `scripts/agentkit_setup.ps1` verify their download against it before they
-      # run it. It is generated last, so it covers the examples archive too, and it
-      # is written outside `artifacts/` first so it does not list itself.
+      # run it. It is generated last, so it covers the examples archive and the
+      # setup script too, and it is written outside `artifacts/` first so it does
+      # not list itself.
       - name: Generate SHA256SUMS
         if: startsWith(github.ref, 'refs/tags/') || steps.tag.outputs.exists == 'false'
         shell: bash

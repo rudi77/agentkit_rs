@@ -97,10 +97,11 @@ gh run watch <id> --exit-status
 For a tag push the run is named after the tag (`--branch`). After a dispatch
 use `--event workflow_dispatch` instead and check the commit.
 
-Wait in the background, do not poll in a loop. Expected are eight green jobs:
-`build voll` and `build cli` for Linux and Windows each,
-`ctxman_rs (Tests + Paket)`, `agentkit_swarm (Tests)`, `agentkit_work (Tests)`
-and `GitHub Release`.
+Wait in the background, do not poll in a loop. Expected are fourteen green
+jobs: `build voll` and `build cli` for each of the five platforms (runners
+`ubuntu-latest`, `windows-latest`, `ubuntu-24.04-arm`, `macos-15-intel`,
+`macos-15`), `ctxman_rs (Tests + Paket)`, `agentkit_swarm (Tests)`,
+`agentkit_work (Tests)` and `GitHub Release`.
 
 If a job fails, the tag stays. No tag is moved or deleted without an explicit
 request. Fix the cause with a PR, then tag the next candidate.
@@ -111,10 +112,18 @@ request. Fix the cause with a PR, then tag the next candidate.
 gh release view vX.Y.Z-rc.N --json isPrerelease,assets,body
 ```
 
-- **Nine assets:** `agentkit-linux-x86_64`, `agentkit-windows-x86_64.exe`,
-  `agentkit-cli-linux-x86_64`, `agentkit-cli-windows-x86_64.exe`,
+- **Sixteen assets:** the ten binaries `agentkit-linux-x86_64`,
+  `agentkit-cli-linux-x86_64`, `agentkit-linux-aarch64`,
+  `agentkit-cli-linux-aarch64`, `agentkit-windows-x86_64.exe`,
+  `agentkit-cli-windows-x86_64.exe`, `agentkit-macos-x86_64`,
+  `agentkit-cli-macos-x86_64`, `agentkit-macos-aarch64`,
+  `agentkit-cli-macos-aarch64`, plus
   `agentkit-examples.zip`, `agentkit-skills.json`, `agentkit-plugins.json`,
-  `ctxman-<version>.crate` and `SHA256SUMS` (since v0.34.0-rc.3).
+  `ctxman-<version>.crate`, `agentkit_setup.ps1` (the install docs pipe it
+  from `releases/latest/download/`) and `SHA256SUMS` (one line per other
+  asset). Earlier releases have no `agentkit_setup.ps1`; releases before
+  v0.34.0-rc.3 have no `SHA256SUMS`; releases up to v0.34.0-rc.3 have no
+  macOS or aarch64 binaries.
 - **Checksums:** `action.yml`, the setup script and `agentkit --upgrade`
   refuse a download that does not match `SHA256SUMS`. Spot-check it:
   `gh release download vX.Y.Z-rc.N -p SHA256SUMS -p agentkit-skills.json`,
@@ -137,7 +146,7 @@ gh release view vX.Y.Z-rc.N --json isPrerelease,assets,body
 ## 7. Report
 
 1. Tag, commit and link to the release.
-2. Workflow run with the result of the eight jobs.
+2. Workflow run with the result of the fourteen jobs.
 3. Assets and pre-release status, as observed.
 4. What was not checked, with the reason.
 5. Next step: `rc-test` for a candidate, website PR for a stable release.

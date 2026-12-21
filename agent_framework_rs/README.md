@@ -949,8 +949,8 @@ Logik bleibt in diesem Crate. Mit echtem LLM ist die Executable der **volle Codi
 Schwärme), ohne Key ein netzfreier Demo-Modus:
 
 ```powershell
-# Windows, ohne Rust-Toolchain: Release-Binary holen, in den PATH legen, Config anlegen
-irm https://raw.githubusercontent.com/rudi77/agentkit_rs/main/scripts/agentkit_setup.ps1 | iex
+# Windows, no Rust toolchain: fetch the release binary, add it to PATH, create the config
+irm https://github.com/rudi77/agentkit_rs/releases/latest/download/agentkit_setup.ps1 | iex
 ```
 
 ```bash
