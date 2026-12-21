@@ -1,4 +1,4 @@
-//! MCP tools over synchronous stdio, or over Streamable HTTP (feature `mcp-http`,
+//! MCP tools and resources over synchronous stdio, or over Streamable HTTP (feature `mcp-http`,
 //! see `mcp_http.rs`).
 //!
 //! The agent loop uses the same tool interface for local tools and MCP servers.
@@ -30,6 +30,11 @@
 //! It is tried again only between runs: on the user's `/mcp retry`
 //! ([`McpHub::retry`]) and once before a run after the restart approval
 //! ([`McpHub::retry_before_run`]), at most [`MAX_CONNECT_RETRIES`] times.
+//!
+//! Resources of the servers that announce them reach the model through one
+//! extra tool, [`RESOURCE_TOOL`] (see `mcp/resource.rs`).
+
+mod resource;
 
 use crate::agent::{stopped, Agent, Cancel, RunHandle};
 use crate::coding::ApproveFn;
@@ -43,6 +48,12 @@ use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, TryLockError};
 use std::time::Duration;
+
+/// Name of the tool that lists and reads MCP resources. Registered by
+/// [`McpHub::register_enabled_for_run`] when an enabled server announces the
+/// `resources` capability. The managed context (feature `ctxman`) keeps its
+/// longer results as segments of the kind of the same name.
+pub const RESOURCE_TOOL: &str = "mcp_resource";
 
 /// Render MCP blocks in order without passing binary payloads to the model.
 fn mcp_block(block: &Value) -> String {
@@ -186,8 +197,7 @@ fn timeout_from_env(var: &str, default: Duration) -> Duration {
     parse_timeout_secs(std::env::var(var).ok().as_deref(), default)
 }
 
-/// Das Call-Timeout für `tools/call`, jedes Mal frisch aus der Umgebung gelesen
-/// (`AGENTKIT_MCP_CALL_TIMEOUT`) — EINE Stelle statt einer Kopie je Aufrufer.
+/// Tool calls and resource operations share the same timeout setting.
 fn call_timeout() -> Duration {
     timeout_from_env("AGENTKIT_MCP_CALL_TIMEOUT", CALL_TIMEOUT)
 }
@@ -429,37 +439,70 @@ impl Inner {
         self.list_tools_with_cancel(timeout, None)
     }
 
-    /// Follow opaque cursors in server order. All pages share the original
-    /// timeout so even a stream of distinct cursors cannot stall startup.
     fn list_tools_with_cancel(
         &self,
         timeout: Duration,
         cancel: Option<&Cancel>,
     ) -> Result<Vec<Value>, String> {
+        self.list_all("tools", timeout, cancel)
+    }
+
+    fn list_all(
+        &self,
+        kind: &str,
+        timeout: Duration,
+        cancel: Option<&Cancel>,
+    ) -> Result<Vec<Value>, String> {
+        let mut items = Vec::new();
+        self.list(kind, timeout, cancel, |item| {
+            items.push(item);
+            true
+        })?;
+        Ok(items)
+    }
+
+    /// Opaque cursors belong to one session. All pages share a deadline,
+    /// and a bounded consumer can stop before requesting another page.
+    fn list(
+        &self,
+        kind: &str,
+        timeout: Duration,
+        cancel: Option<&Cancel>,
+        mut visit: impl FnMut(Value) -> bool,
+    ) -> Result<(), String> {
+        let method = format!("{kind}/list");
         let start = std::time::Instant::now();
         let mut remaining = timeout;
-        let mut tools = Vec::new();
         let mut seen = BTreeSet::new();
         let mut params = json!({});
         loop {
-            let mut page = self.rpc_with_cancel("tools/list", params, remaining, cancel)?;
+            // HTTP renewal must finish tools/list even after cancellation so
+            // the next call can reuse the session. Resource pages are user work.
+            if kind == "resources" && stopped(cancel) {
+                return Err(CANCELLED.into());
+            }
+            let mut page = self.rpc_with_cancel(&method, params, remaining, cancel)?;
             let batch = page
-                .get_mut("tools")
+                .get_mut(kind)
                 .and_then(Value::as_array_mut)
-                .ok_or("MCP tools/list: expected a tools array")?;
-            tools.append(batch);
+                .ok_or_else(|| format!("MCP {method}: expected a {kind} array"))?;
+            for item in batch.drain(..) {
+                if !visit(item) {
+                    return Ok(());
+                }
+            }
             let cursor = match page.get("nextCursor") {
-                None | Some(Value::Null) => return Ok(tools),
+                None | Some(Value::Null) => return Ok(()),
                 Some(Value::String(cursor)) => cursor,
-                _ => return Err("MCP tools/list: invalid nextCursor".into()),
+                _ => return Err(format!("MCP {method}: invalid nextCursor")),
             };
             if !seen.insert(cursor.clone()) {
-                return Err("MCP tools/list: repeated nextCursor".into());
+                return Err(format!("MCP {method}: repeated nextCursor"));
             }
             params = json!({ "cursor": cursor });
             remaining = timeout.saturating_sub(start.elapsed());
             if remaining.is_zero() {
-                return Err(format!("{TIMEOUT_MARKER} during tools/list pagination"));
+                return Err(format!("{TIMEOUT_MARKER} during {method} pagination"));
             }
         }
     }
@@ -607,6 +650,12 @@ impl ServerHandshake {
     fn offers_tools(&self) -> bool {
         self.capabilities.is_null() || self.capabilities["tools"].is_object()
     }
+
+    /// Resources are used only when the server announces them; a legacy
+    /// server without capabilities gets no `resources/*` request.
+    fn offers_resources(&self) -> bool {
+        self.capabilities["resources"].is_object()
+    }
 }
 
 /// How often one client starts a dead stdio server again, or starts a new
@@ -702,6 +751,9 @@ fn handshake(
             "initialize",
             json!({
                 "protocolVersion": protocol_version,
+                // Resources, prompts and tools are server features. A client
+                // declares only what it offers itself (roots, sampling,
+                // elicitation), and this one offers none of them.
                 "capabilities": {},
                 "clientInfo": {"name": "agentkit-rs", "version": "0.1.0"},
             }),
@@ -745,11 +797,18 @@ struct Link {
 
 struct LinkState {
     session: Arc<Inner>,
+    /// A replacement session may no longer support resource requests.
+    resources: bool,
     /// Tool definitions the server offered at its latest restart, by name;
     /// `None` before the first one. The registered tools stay as loaded at
     /// connect (no `list_changed` handling), so a call to a tool that vanished
     /// or changed its contract must fail here.
     offered: Option<BTreeMap<String, Value>>,
+}
+
+enum Operation<'a> {
+    Tool(&'a str),
+    Resources,
 }
 
 /// Tools by name.
@@ -770,7 +829,13 @@ fn same_contract(now: &Value, at_connect: Option<&Value>) -> bool {
 }
 
 impl Link {
-    fn new(label: String, launch: Option<Launch>, session: Inner, tools: &[Value]) -> Self {
+    fn new(
+        label: String,
+        launch: Option<Launch>,
+        session: Inner,
+        tools: &[Value],
+        resources: bool,
+    ) -> Self {
         Link {
             label,
             launch,
@@ -779,6 +844,7 @@ impl Link {
             restarts: AtomicU32::new(0),
             state: Mutex::new(LinkState {
                 session: Arc::new(session),
+                resources,
                 offered: None,
             }),
         }
@@ -787,47 +853,58 @@ impl Link {
     /// Calls `tool`. A server that died before the call is started again
     /// first; one that dies during the call is reported, never re-called.
     fn call_tool(&self, tool: &str, args: Value, cancel: Option<&Cancel>) -> Result<Value, String> {
-        let (session, restarts_before) = self.live_session(tool, cancel)?;
-        session
-            .rpc_with_cancel(
+        self.with_session(Operation::Tool(tool), cancel, |session| {
+            session.rpc_with_cancel(
                 "tools/call",
                 json!({"name": tool, "arguments": args}),
                 call_timeout(),
                 cancel,
             )
-            .map_err(|err| {
-                if !session.ended_during(&err) {
-                    return err;
-                }
-                let restarts = self.restarts.load(Ordering::SeqCst);
-                let left = MAX_RESTARTS.saturating_sub(restarts);
-                if self.launch.is_none() {
-                    let next = if restarts > restarts_before {
-                        "another call already started a new session".to_string()
-                    } else if left == 0 {
-                        "no new session is started, the limit is reached".to_string()
-                    } else {
-                        format!("the next call starts a new session ({left} left)")
-                    };
-                    return format!(
-                        "MCP server '{}' ended the session during this call ({err}); the call \
-                         is not repeated, {next}",
-                        self.label
-                    );
-                }
+        })
+    }
+
+    /// Restart only before the operation. In particular, never forward a
+    /// cursor from one session to its replacement.
+    fn with_session<T>(
+        &self,
+        operation: Operation<'_>,
+        cancel: Option<&Cancel>,
+        request: impl FnOnce(&Inner) -> Result<T, String>,
+    ) -> Result<T, String> {
+        let (session, restarts_before) = self.live_session(operation, cancel)?;
+        request(&session).map_err(|err| {
+            if !session.ended_during(&err) {
+                return err;
+            }
+            let restarts = self.restarts.load(Ordering::SeqCst);
+            let left = MAX_RESTARTS.saturating_sub(restarts);
+            if self.launch.is_none() {
                 let next = if restarts > restarts_before {
-                    "another call already started the server again".to_string()
+                    "another call already started a new session".to_string()
                 } else if left == 0 {
-                    "it is not started again, the restart limit is reached".to_string()
+                    "no new session is started, the limit is reached".to_string()
                 } else {
-                    format!("the next call starts the server again ({left} restart(s) left)")
+                    format!("the next call starts a new session ({left} left)")
                 };
-                format!(
-                    "MCP server '{}' stopped during this call ({err}); the call is not \
-                     repeated, {next}",
+                return format!(
+                    "MCP server '{}' ended the session during this call ({err}); the call \
+                     is not repeated, {next}",
                     self.label
-                )
-            })
+                );
+            }
+            let next = if restarts > restarts_before {
+                "another call already started the server again".to_string()
+            } else if left == 0 {
+                "it is not started again, the restart limit is reached".to_string()
+            } else {
+                format!("the next call starts the server again ({left} restart(s) left)")
+            };
+            format!(
+                "MCP server '{}' stopped during this call ({err}); the call is not \
+                 repeated, {next}",
+                self.label
+            )
+        })
     }
 
     /// The state lock. With a cancel flag the wait ends when the run is
@@ -848,7 +925,7 @@ impl Link {
         }
     }
 
-    /// The running session for a call to `tool`, restarted if the server
+    /// The running session for an operation, restarted if the server
     /// exited or ended its HTTP session. The lock is held during a restart so
     /// concurrent calls do not start the server twice; calls in flight hold
     /// their own `Arc`. Also returns the restart count that belongs to the
@@ -857,7 +934,7 @@ impl Link {
     /// handshake does not watch the cancel flag, so it is checked again here.
     fn live_session(
         &self,
-        tool: &str,
+        operation: Operation<'_>,
         cancel: Option<&Cancel>,
     ) -> Result<(Arc<Inner>, u32), String> {
         let mut state = self.lock_state(cancel)?;
@@ -867,7 +944,13 @@ impl Link {
         if stopped(cancel) {
             return Err(CANCELLED.to_string());
         }
-        if let Some(offered) = &state.offered {
+        if matches!(operation, Operation::Resources) && !state.resources {
+            return Err(format!(
+                "MCP server '{}' does not offer resources",
+                self.label
+            ));
+        }
+        if let (Operation::Tool(tool), Some(offered)) = (operation, &state.offered) {
             match offered.get(tool) {
                 None => {
                     return Err(format!(
@@ -920,10 +1003,10 @@ impl Link {
             .session
             .successor(self.launch.as_ref())
             .and_then(|session| {
-                let (_, tools) = handshake(&session, cancel)?;
-                Ok((session, tools))
+                let (handshake, tools) = handshake(&session, cancel)?;
+                Ok((session, handshake.offers_resources(), tools))
             });
-        let (session, tools) = session.map_err(|e| {
+        let (session, resources, tools) = session.map_err(|e| {
             if e == CANCELLED {
                 e
             } else if self.launch.is_none() {
@@ -933,6 +1016,7 @@ impl Link {
             }
         })?;
         state.session = Arc::new(session);
+        state.resources = resources;
         state.offered = Some(by_name(&tools));
         Ok(())
     }
@@ -1006,7 +1090,13 @@ impl MCPClient {
     fn handshake(label: String, launch: Option<Launch>, session: Inner) -> Result<Self, String> {
         let (handshake, tools) = handshake(&session, None)?;
         Ok(MCPClient {
-            link: Arc::new(Link::new(label, launch, session, &tools)),
+            link: Arc::new(Link::new(
+                label,
+                launch,
+                session,
+                &tools,
+                handshake.offers_resources(),
+            )),
             tools,
             handshake,
         })
@@ -1912,24 +2002,32 @@ impl McpHub {
         Ok(hub)
     }
 
-    /// Klinkt die Tools aller AKTIVEN (verbundenen + enabled) Server in `reg` ein —
-    /// namespaced `mcp__<server>__<tool>`, gefiltert auf die aktive Tool-Menge des
-    /// jeweiligen Servers ([`McpServer::is_tool_enabled`]).
+    /// Registers enabled server tools as `mcp__<server>__<tool>` and one
+    /// shared [`RESOURCE_TOOL`] if any enabled server offers resources.
     pub fn register_enabled(&self, reg: &mut ToolRegistry) {
         self.register_enabled_for_run(reg, None);
     }
 
     /// Register the enabled tools with the handle of the agent that will run
     /// them. Its active cancellation flag can interrupt a stdio reply wait.
+    /// Enabled servers that announce the `resources` capability add
+    /// [`RESOURCE_TOOL`], independent of their `tools` allowlist.
     pub fn register_enabled_for_run(&self, reg: &mut ToolRegistry, run: Option<&RunHandle>) {
         let vorher = reg.names();
+        let mut with_resources = Vec::new();
         for s in &self.servers {
             if s.is_enabled() {
                 if let Some(c) = s.connection() {
                     let aktiv = s.active_tools.lock().unwrap();
                     c.register_for_run(reg, &mcp_prefix(&s.spec.name), &aktiv, run);
+                    if c.handshake.offers_resources() {
+                        with_resources.push((s.spec.name.clone(), c.link.clone()));
+                    }
                 }
             }
+        }
+        if !vorher.iter().any(|name| name == RESOURCE_TOOL) {
+            resource::register(reg, with_resources, run);
         }
         // Der Zuhörer hängt an den gerade registrierten Tools — und damit an
         // jeder Registry, die aus diesem Hub entsteht, auch nach `rewire`.
@@ -4489,5 +4587,384 @@ done"#;
         assert!(lines.lock().unwrap()[0].starts_with("sh -c "));
         let client = hub.servers[0].connection().unwrap();
         assert!(client.link.approve.lock().unwrap().is_some());
+    }
+
+    /// A URL server that announces `resources` (if `with_resources`) and
+    /// offers `file:///guide.md` (text) and `file:///logo.png` (binary) on
+    /// two pages; `resources/read` of anything else is a JSON-RPC error.
+    /// With `broken` every `resources/*` request answers `500`.
+    #[cfg(feature = "mcp-http")]
+    fn resource_server(
+        with_resources: bool,
+        broken: bool,
+        guide: String,
+    ) -> (String, Arc<Mutex<Vec<crate::mcp_http::tests::Seen>>>) {
+        use crate::mcp_http::tests::{mock_server, Reply};
+        mock_server(move |seen| {
+            let id = seen.body["id"].clone();
+            let reply = |body: Value| {
+                let headers = vec![("Content-Type", "application/json".to_string())];
+                Reply("200 OK", headers, body.to_string())
+            };
+            let ok = |result: Value| reply(json!({"jsonrpc": "2.0", "id": id, "result": result}));
+            let method = seen.body["method"].as_str().unwrap();
+            if broken && method.starts_with("resources/") {
+                return Reply("500 Internal Server Error", vec![], String::new());
+            }
+            match method {
+                "initialize" => {
+                    let mut caps = json!({"tools": {}});
+                    if with_resources {
+                        caps["resources"] = json!({});
+                    }
+                    ok(json!({"protocolVersion": "2025-03-26", "capabilities": caps}))
+                }
+                "notifications/initialized" => Reply("202 Accepted", vec![], String::new()),
+                "tools/list" => ok(json!({"tools": [{"name": "echo"}]})),
+                "resources/list" if seen.body["params"]["cursor"] == "p2" => ok(json!({
+                    "resources": [{"uri": "file:///logo.png", "name": "logo.png",
+                                   "mimeType": "image/png", "size": 3}]
+                })),
+                "resources/list" => ok(json!({
+                    "resources": [{"uri": "file:///guide.md", "name": "guide.md",
+                                   "mimeType": "text/markdown"}],
+                    "nextCursor": "p2"
+                })),
+                "resources/read" => match seen.body["params"]["uri"].as_str().unwrap() {
+                    "file:///guide.md" => ok(json!({"contents": [{
+                        "uri": "file:///guide.md", "mimeType": "text/markdown", "text": guide
+                    }]})),
+                    "file:///logo.png" => ok(json!({"contents": [{
+                        "uri": "file:///logo.png", "mimeType": "image/png", "blob": "QUJD"
+                    }]})),
+                    _ => reply(json!({"jsonrpc": "2.0", "id": id, "error": {
+                        "code": -32002, "message": "Resource not found"
+                    }})),
+                },
+                other => panic!("unexpected {other}"),
+            }
+        })
+    }
+
+    /// A hub with the servers `(name, url)` in this order, their tools registered.
+    #[cfg(feature = "mcp-http")]
+    fn resource_hub(servers: &[(&str, &str)]) -> (McpHub, ToolRegistry) {
+        let specs = servers.iter().map(|(name, url)| spec(name, url)).collect();
+        let hub = McpHub::connect(specs, |_| true, false);
+        let mut reg = ToolRegistry::new();
+        hub.register_enabled(&mut reg);
+        (hub, reg)
+    }
+
+    #[test]
+    #[cfg(feature = "mcp-http")]
+    fn resource_tool_lists_every_page_and_reads_text_and_binary() {
+        let (url, log) = resource_server(true, false, "# Guide".into());
+        let (hub, reg) = resource_hub(&[("docs", &url)]);
+        assert_eq!(reg.effect(RESOURCE_TOOL), Some(ToolEffect::ReadOnly));
+        assert!(reg.names().contains(&"mcp__docs__echo".to_string()));
+
+        assert_eq!(
+            reg.call(RESOURCE_TOOL, json!({})).unwrap(),
+            "server 'docs':\n\
+             - file:///guide.md (guide.md) [text/markdown]\n\
+             - file:///logo.png (logo.png) [image/png, 3 bytes]"
+        );
+        assert_eq!(
+            reg.call(RESOURCE_TOOL, json!({"uri": "file:///guide.md"}))
+                .unwrap(),
+            "[Resource: file:///guide.md (text/markdown)]\n# Guide"
+        );
+        let binary = reg
+            .call(
+                RESOURCE_TOOL,
+                json!({"server": "docs", "uri": "file:///logo.png"}),
+            )
+            .unwrap();
+        assert_eq!(
+            binary,
+            "[Resource: file:///logo.png (image/png, binary, 3 bytes; content not shown)]"
+        );
+        let missing = reg
+            .call(RESOURCE_TOOL, json!({"uri": "file:///gone"}))
+            .unwrap_err();
+        assert!(missing.contains("-32002"), "{missing}");
+
+        let seen = log.lock().unwrap();
+        let cursors: Vec<&Value> = seen
+            .iter()
+            .filter(|r| r.body["method"] == "resources/list")
+            .map(|r| &r.body["params"])
+            .collect();
+        assert_eq!(cursors, [&json!({}), &json!({"cursor": "p2"})]);
+        drop(seen);
+
+        // A switched-off server offers no resources either.
+        hub.set_enabled("docs", false).unwrap();
+        let mut off = ToolRegistry::new();
+        hub.register_enabled(&mut off);
+        assert!(off.names().is_empty(), "{:?}", off.names());
+    }
+
+    /// Without the `resources` capability there is no tool and no
+    /// `resources/*` request.
+    #[test]
+    #[cfg(feature = "mcp-http")]
+    fn resource_tool_needs_the_resources_capability() {
+        let (url, log) = resource_server(false, false, String::new());
+        let (hub, reg) = resource_hub(&[("docs", &url)]);
+        assert_eq!(reg.names(), ["mcp__docs__echo"]);
+        let client = hub.servers[0].connection().unwrap();
+        assert!(client.list_resources().is_err());
+        assert!(client.read_resource("file:///guide.md").is_err());
+        let seen = log.lock().unwrap();
+        assert!(seen
+            .iter()
+            .all(|r| !r.body["method"].as_str().unwrap().starts_with("resources/")));
+    }
+
+    #[test]
+    #[cfg(feature = "mcp-http")]
+    fn resource_client_returns_raw_pages_and_blob_only_on_request() {
+        let (url, log) = resource_server(true, false, String::new());
+        let client = hosted_client(&url);
+        assert_eq!(count(&log, "resources/list", ""), 0);
+        let items = client.list_resources().unwrap();
+        assert_eq!(items.len(), 2);
+        assert_eq!(items[0]["uri"], "file:///guide.md");
+        assert_eq!(items[1]["size"], 3);
+        assert_eq!(count(&log, "resources/read", ""), 0);
+        let contents = client.read_resource("file:///logo.png").unwrap();
+        assert_eq!(contents[0]["blob"], "QUJD");
+    }
+
+    #[test]
+    #[cfg(feature = "mcp-http")]
+    fn resource_tool_follows_live_selection_in_a_dry_run() {
+        use crate::llm::Chunk;
+        use crate::testing::FakeLlm;
+
+        let (url, _) = resource_server(true, false, "Guide text".into());
+        let (hub, _) = resource_hub(&[("docs", &url)]);
+        let llm = Arc::new(FakeLlm::new(vec![
+            vec![Chunk::tool(
+                0,
+                "r",
+                RESOURCE_TOOL,
+                r#"{"uri":"file:///guide.md"}"#,
+            )],
+            vec![Chunk::text("done")],
+        ]));
+        let mut agent = Agent::builder(llm.clone()).build();
+        let base = hub.apply(&mut agent);
+        hub.enable_dry_run();
+        hub.retain_tools(|name| name == RESOURCE_TOOL);
+        hub.set_enabled("docs", false).unwrap();
+        hub.rewire(&mut agent, &base);
+        assert!(agent.tools.names().is_empty());
+        hub.set_enabled("docs", true).unwrap();
+        hub.rewire(&mut agent, &base);
+        assert_eq!(agent.tools.names(), [RESOURCE_TOOL]);
+        assert_eq!(agent.run("Read the guide"), "done");
+        let seen = llm.seen_messages.lock().unwrap();
+        assert!(seen[1].iter().any(|m| m["role"] == "tool"
+            && m["content"]
+                .as_str()
+                .is_some_and(|s| s.ends_with("Guide text"))));
+        hub.retain_tools(|name| name != RESOURCE_TOOL);
+        hub.rewire(&mut agent, &base);
+        assert_eq!(agent.tools.names(), ["mcp__docs__echo"]);
+    }
+
+    #[test]
+    #[cfg(feature = "mcp-http")]
+    fn resource_tool_rejects_bad_selectors_before_contacting_servers() {
+        let (url, log) = resource_server(true, false, String::new());
+        let (_hub, reg) = resource_hub(&[("docs", &url)]);
+        for args in [
+            json!(null),
+            json!({"uri":42}),
+            json!({"server":""}),
+            json!({"uri":" "}),
+        ] {
+            assert!(reg.call(RESOURCE_TOOL, args).is_err());
+        }
+        assert_eq!(count(&log, "resources/list", ""), 0);
+        assert_eq!(count(&log, "resources/read", ""), 0);
+    }
+
+    #[test]
+    #[cfg(feature = "mcp-http")]
+    fn resource_list_stops_fetching_at_the_character_limit() {
+        use crate::mcp_http::tests::{mock_server, Reply};
+        let (url, log) = mock_server(|seen| {
+            let result = match seen.body["method"].as_str().unwrap() {
+                "initialize" => json!({"capabilities":{"resources":{}}}),
+                "notifications/initialized" => return Reply("202 Accepted", vec![], String::new()),
+                "resources/list" => json!({
+                    "resources":[{"name":"docs","uri":"mem:doc","description":"📖".repeat(20_000)}],
+                    "nextCursor":"more"
+                }),
+                other => panic!("unexpected {other}"),
+            };
+            Reply(
+                "200 OK",
+                vec![("Content-Type", "application/json".into())],
+                json!({"jsonrpc":"2.0","id":seen.body["id"],"result":result}).to_string(),
+            )
+        });
+        let (_hub, reg) = resource_hub(&[("docs", &url)]);
+        let text = reg.call(RESOURCE_TOOL, json!({})).unwrap();
+        assert_eq!(text.chars().count(), crate::memory::TRUNCATE_LIMIT);
+        assert!(text.ends_with("📖\n…[truncated]"));
+        assert_eq!(count(&log, "resources/list", ""), 1);
+    }
+
+    #[test]
+    #[cfg(feature = "mcp-http")]
+    fn resource_requests_recheck_capabilities_after_session_renewal() {
+        use crate::mcp_http::tests::{mock_server, Reply};
+        let first = AtomicBool::new(true);
+        let (url, log) = mock_server(move |seen| match seen.body["method"].as_str().unwrap() {
+            "initialize" => {
+                let mut headers = vec![("Content-Type", "application/json".into())];
+                let caps = if first.swap(false, Ordering::SeqCst) {
+                    headers.push(("Mcp-Session-Id", "s1".into()));
+                    json!({"resources":{}})
+                } else {
+                    json!({})
+                };
+                Reply(
+                    "200 OK",
+                    headers,
+                    json!({"jsonrpc":"2.0","id":seen.body["id"],
+                        "result":{"capabilities":caps}})
+                    .to_string(),
+                )
+            }
+            "notifications/initialized" => Reply("202 Accepted", vec![], String::new()),
+            "resources/list" => Reply("404 Not Found", vec![], String::new()),
+            other => panic!("unexpected {other}"),
+        });
+        let (_hub, reg) = resource_hub(&[("docs", &url)]);
+        let ended = reg.call(RESOURCE_TOOL, json!({})).unwrap_err();
+        assert!(ended.contains("ended the session"), "{ended}");
+        assert_eq!(count(&log, "initialize", ""), 1);
+        let err = reg
+            .call(RESOURCE_TOOL, json!({"uri":"mem:doc"}))
+            .unwrap_err();
+        assert!(err.contains("does not offer resources"), "{err}");
+        assert_eq!(count(&log, "initialize", ""), 2);
+        assert_eq!(count(&log, "resources/list", ""), 1);
+        assert_eq!(count(&log, "resources/read", ""), 0);
+    }
+
+    #[test]
+    #[cfg(feature = "mcp-http")]
+    fn long_resource_text_is_cut_below_the_tool_result_limit() {
+        let (url, _log) = resource_server(true, false, "x".repeat(40_000));
+        let (_hub, reg) = resource_hub(&[("docs", &url)]);
+        let text = reg
+            .call(RESOURCE_TOOL, json!({"uri": "file:///guide.md"}))
+            .unwrap();
+        assert!(text.starts_with("[Resource: file:///guide.md (text/markdown)]\nxxx"));
+        assert!(text.chars().count() <= crate::memory::TRUNCATE_LIMIT);
+        assert!(text.ends_with("[truncated]"), "the cut is marked");
+    }
+
+    /// With several servers a read names its server, a list covers all of
+    /// them, and a failing server gets an error line instead of failing the
+    /// whole list.
+    #[test]
+    #[cfg(feature = "mcp-http")]
+    fn resource_tool_with_several_servers() {
+        let (docs, _) = resource_server(true, false, "# Guide".into());
+        let (broken, _) = resource_server(true, true, String::new());
+        let (_hub, reg) = resource_hub(&[("broken", &broken), ("docs", &docs)]);
+
+        let all = reg.call(RESOURCE_TOOL, json!({})).unwrap();
+        assert!(all.starts_with("server 'broken':\nERROR: "), "{all}");
+        assert!(all.contains("\nserver 'docs':\n"), "{all}");
+
+        let unnamed = reg
+            .call(RESOURCE_TOOL, json!({"uri": "file:///guide.md"}))
+            .unwrap_err();
+        assert!(unnamed.contains("name the `server`"), "{unnamed}");
+        let unknown = reg
+            .call(RESOURCE_TOOL, json!({"server": "nope"}))
+            .unwrap_err();
+        assert_eq!(
+            unknown,
+            "no MCP server 'nope' offers resources; servers with resources: broken, docs"
+        );
+        assert!(reg
+            .call(RESOURCE_TOOL, json!({"server": "broken"}))
+            .is_err());
+        assert!(reg
+            .call(
+                RESOURCE_TOOL,
+                json!({"server": "docs", "uri": "file:///guide.md"})
+            )
+            .unwrap()
+            .ends_with("# Guide"));
+    }
+
+    /// The stdio path (the HTTP tests above need the `mcp-http` feature).
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn resource_tool_over_stdio() {
+        #[cfg(unix)]
+        let (shell, args, script) = (
+            "sh",
+            vec!["-c"],
+            r#"while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
+  [ -n "$id" ] || continue
+  case "$line" in
+    *'"method":"initialize"'*) r='{"capabilities":{"resources":{}}}' ;;
+    *'"method":"resources/list"'*) r='{"resources":[{"uri":"mem://note","name":"note","mimeType":"text/plain"}]}' ;;
+    *'"method":"resources/read"'*) r='{"contents":[{"uri":"mem://note","mimeType":"text/plain","text":"hello"}]}' ;;
+    *) exit 1 ;;
+  esac
+  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$r"
+done"#,
+        );
+        #[cfg(windows)]
+        let (shell, args, script) = (
+            "powershell",
+            vec!["-NoProfile", "-NonInteractive", "-Command"],
+            r#"
+while ($line = [Console]::ReadLine()) {
+    $msg = $line | ConvertFrom-Json
+    if ($null -eq $msg.id) { continue }
+    $result = switch ($msg.method) {
+        'initialize' { '{"capabilities":{"resources":{}}}' }
+        'resources/list' { '{"resources":[{"uri":"mem://note","name":"note","mimeType":"text/plain"}]}' }
+        'resources/read' { '{"contents":[{"uri":"mem://note","mimeType":"text/plain","text":"hello"}]}' }
+        default { exit 1 }
+    }
+    [Console]::WriteLine('{"jsonrpc":"2.0","id":' + $msg.id + ',"result":' + $result + '}')
+}"#,
+        );
+        let mut server = spec("mem", shell);
+        server.args = args
+            .into_iter()
+            .chain([script])
+            .map(str::to_string)
+            .collect();
+        let hub = McpHub::connect(vec![server], |_| true, false);
+        assert_eq!(hub.servers[0].last_error(), None);
+        let mut reg = ToolRegistry::new();
+        hub.register_enabled(&mut reg);
+        assert_eq!(reg.names(), [RESOURCE_TOOL]);
+        assert_eq!(
+            reg.call(RESOURCE_TOOL, json!({})).unwrap(),
+            "server 'mem':\n- mem://note (note) [text/plain]"
+        );
+        assert_eq!(
+            reg.call(RESOURCE_TOOL, json!({"uri": "mem://note"}))
+                .unwrap(),
+            "[Resource: mem://note (text/plain)]\nhello"
+        );
     }
 }

@@ -58,9 +58,7 @@ const DEFAULT_TOKENIZER: &str = "heuristic";
 /// Spec-Default-Policy (dort 2). Begründung bei der Zuweisung in `build_policy`.
 const TOOL_RESULT_TTL: u32 = 12;
 
-/// Ab dieser Inhaltslänge (Zeichen) werden `read_skill`-/`task`-Ergebnisse als
-/// eigenes Kind-Segment angehängt (siehe [`ManagedContext::add_tool_result`]) —
-/// kürzere Ergebnisse bleiben ein gewöhnliches `tool_result`.
+/// Shorter results stay in the paired `tool_result` segment.
 const SPLIT_KIND_MIN_CHARS: usize = 400;
 
 /// Konfiguration des [`ManagedContext`] (CLI/TUI: `--ctx DIR` / `--ctx-budget N` /
@@ -595,23 +593,19 @@ impl ManagedContext {
         }
     }
 
-    /// Hängt ein Tool-Ergebnis an (Gegenstück zum `tool_call` mit derselben ID).
+    /// Appends the result paired with the `tool_call` of the same ID.
     ///
-    /// Kind-Mapping (Spec §2.3, offenes Vokabular): Ergebnisse mit eigener
-    /// Lebenszyklus-Semantik — Skill-Anleitungen (`read_skill`) und
-    /// Sub-Agent-Ergebnisse (`task`) — werden ab [`SPLIT_KIND_MIN_CHARS`] Zeichen
-    /// in ZWEI Segmente zerlegt: ein kleines gepaartes `tool_result` (hält das
-    /// tool_call/tool_result-Pairing I5 intakt — der Renderer schließt Units nur
-    /// über Kind `tool_result`) plus ein eigenständiges `skill_content`- bzw.
-    /// `task`-Segment, auf das die Kind-Policy wirkt: Skills sind refetchable
-    /// (Clean-Page-Eviction nach TTL, das Modell lädt bei Bedarf per `read_skill`
-    /// nach), Sub-Agent-Ergebnisse haben TTL ∞ (teuer zu reproduzieren).
+    /// For long successful results from `read_skill`, `task` and `mcp_resource`,
+    /// a small `tool_result` closes the pair (invariant I5). A separate segment
+    /// lets the policy evict skills and resources after their TTL because the
+    /// model can fetch them again. Expensive sub-agent results have no expiry.
     pub fn add_tool_result(&self, tool_call_id: &str, tool_name: &str, content: &str) {
         let split =
             if content.chars().count() >= SPLIT_KIND_MIN_CHARS && !content.starts_with("ERROR") {
                 match tool_name {
                     "read_skill" => Some(("skill_content", true, "skill")),
                     "task" => Some(("task", false, "subagent")),
+                    crate::mcp::RESOURCE_TOOL => Some((crate::mcp::RESOURCE_TOOL, true, "mcp")),
                     _ => None,
                 }
             } else {

@@ -4057,6 +4057,52 @@ mod ctxman_integration {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A long `mcp_resource` result becomes a refetchable segment of the
+    /// `mcp_resource` kind the default policy reserves for it; the pairing
+    /// stays intact.
+    #[test]
+    fn ctx_kind_mapping_for_mcp_resources() {
+        let llm = Arc::new(FakeLlm::new(vec![
+            vec![Chunk::tool(
+                0,
+                "c1",
+                agentkit::mcp::RESOURCE_TOOL,
+                "{\"uri\":\"file:///guide.md\"}",
+            )],
+            vec![Chunk::text("done")],
+        ]));
+        let mut tools = ToolRegistry::new();
+        tools.add(
+            agentkit::mcp::RESOURCE_TOOL,
+            "Reads a resource.",
+            json!({"type":"object","properties":{},"required":[]}),
+            |_args: Value| Ok(format!("RESOURCE-TEXT {}", "r".repeat(600))),
+        );
+        let ctx = ManagedContext::ephemeral(100_000, llm.clone()).unwrap();
+        let mut agent = Agent::builder(llm.clone())
+            .tools(tools)
+            .system("test system")
+            .managed_context(ctx)
+            .retry_backoff_ms(0)
+            .build();
+        assert_eq!(agent.run("go"), "done");
+
+        let seen = llm.seen_messages.lock().unwrap();
+        let second = serde_json::to_string(&seen[1]).unwrap();
+        assert!(second.contains("[mcp_resource —") && second.contains("RESOURCE-TEXT"));
+        assert!(
+            !second.contains("abgebrochen"),
+            "pairing was open: {second}"
+        );
+        drop(seen);
+
+        let report = agentkit::context_report(&agent);
+        assert!(
+            report.segments.iter().any(|s| s.label == "MCP-Ressourcen"),
+            "mcp_resource segment missing"
+        );
+    }
+
     /// `/compact` verdichtet auch bei aktivem ctxman auf Kommando — und meldet
     /// bei einem zu kurzen Verlauf ehrlich „nichts getan". Letzteres ist die
     /// eigentliche Falle: `run_major_gc` liefert bei einem No-op-Plan ebenfalls
