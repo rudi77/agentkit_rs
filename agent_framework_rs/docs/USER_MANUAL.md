@@ -332,6 +332,8 @@ Einstellungen mit denselben Schlüsseln wie ein Profil (siehe [Profile](#16-prof
 darunter ist der System-Prompt. Aufruf mit `agentkit run NAME` oder über einen Symlink
 (`ln -s "$(which agentkit)" ~/bin/NAME`, dann `cat log | NAME`). Details stehen im
 [README](../README.md#unix-werkzeug---tools---check---schema---each--co).
+In the REPL and TUI the same file works as a slash command, `/NAME args` (see
+[section 17](#17-repl-befehle-und-tui-tasten)).
 
 ### Exit-Codes
 
@@ -1344,6 +1346,29 @@ Arbeitsverzeichnis. JSON-Profile bleiben gültig.
 | `/fork` | wie `/rewind`, sichert den bisherigen Ast vorher als Session-Datei |
 | `/mcp` | MCP-Server auflisten; `/mcp on\|off <name>` schaltet um; `/mcp tools <name>` listet dessen Werkzeuge, `/mcp on\|off <name> <tool>` schaltet eins davon |
 | `/exit` | beenden (auch `/quit`, `Ctrl-D`) |
+| `/NAME [args]` | own command from `~/.agentkit/commands/NAME.md` or an enabled plugin: sends its prompt text as a task |
+
+**Own commands as slash commands.** Every command file with prompt text (see
+[Unix-Werkzeug-Optionen](#unix-werkzeug-optionen) and [Profile](#16-profile)) is also a slash command in
+the REPL and TUI. `/review src/lib.rs` sends the text below the frontmatter as a task;
+`$ARGUMENTS` in it becomes `src/lib.rs`, and without the placeholder the arguments are appended
+after a blank line.
+
+```markdown
+---
+description: Review a file for bugs
+---
+Review $ARGUMENTS for bugs. List each finding with file and line.
+```
+
+- Only the prompt counts. The settings of the frontmatter (`model`, `tools`, `mcp`, …) do not
+  change a running session, so a command cannot widen tools or approvals halfway through. The
+  session names the skipped settings when the command runs; they apply with `agentkit run NAME`.
+- A built-in slash command wins on a name clash (`/help`, `/undo`, …). The session warns once at
+  start.
+- `/help`, Tab completion (REPL) and the `/` popup (TUI) list the own commands.
+- A command without prompt text (only settings, like the `coding` plugin's) stays
+  `agentkit run NAME` only.
 
 **`/export`** gibt den Gesprächsverlauf als Markdown aus — nach Zügen gegliedert, mit
 Tool-Aufrufen, deren Argumenten und Ergebnissen. Ohne Dateinamen erscheint eine
@@ -1716,6 +1741,10 @@ werden direkt im Fenster beantwortet, ohne das Modell zu fragen. Es ist bewusst 
 `/clear` und `/exit` haben eigene Tasten, MCP hat das F2-Panel. Alles, was nicht in der
 Liste steht, geht als normale Frage an den Agenten; ein Tippfehler wie `/toosl` wird
 also beantwortet statt abgewiesen.
+
+Own commands (`/NAME args`, see [above](#17-repl-befehle-und-tui-tasten)) work in the TUI as
+in the REPL: the `/` popup and `/help` list them, and a built-in TUI command of the same name
+wins.
 
 Auch **`--session FILE` wirkt im TUI**: der Verlauf wird beim Start geladen und nach
 jedem Zug gespeichert — eine TUI-Sitzung überlebt damit das Schließen des Fensters.

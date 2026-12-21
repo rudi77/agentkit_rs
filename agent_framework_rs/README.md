@@ -910,8 +910,8 @@ Other options include `-y/--yes` (skip approval prompts), `--steps`, `--no-color
 `-p/--print`, `--mcp-config FILE`, `--mcp NAME` (repeatable), `--no-mcp`,
 `--system TEXT`, `--system-file FILE` and `--profile FILE` (settings for one pipeline stage).
 
-Slash-Befehle in der Session: `/help /clear /reset /plan /tools /skills /agents /export /context /model /compact
-/sessions /rewind /fork /mcp /exit`.
+Slash commands in the session: `/help /clear /reset /plan /tools /skills /agents /export /context /model /compact
+/sessions /rewind /fork /mcp /exit`, plus own commands as `/NAME args` (see "Eigene Befehle").
 `Ctrl-C` bricht die laufende Aufgabe kooperativ ab (zweimal = beenden).
 
 **Konfiguration** (`agentkit config init|path|show|trust`, siehe [`src/config.rs`](src/config.rs)):
@@ -1031,6 +1031,19 @@ Komma-Listen, relative Pfade in `schema` und `system_file` gelten ab der Befehls
 `agentkit run` ohne Namen listet die vorhandenen Befehle. `agentkit run NAME acp` bzw.
 `agentkit run NAME mcp-serve` wendet das Befehlsprofil auch auf diese Server an — so bekommt
 ein Editor einen eigenen Modus.
+
+**In the REPL and TUI** every command with prompt text is also a slash command: `/NAME args`
+sends the text below the frontmatter (or `system`/`system_file`) as a task to the running
+session. `$ARGUMENTS` in the text is replaced by `args`; without the placeholder, `args` is
+appended after a blank line. Only the prompt counts: the settings of the frontmatter
+(`model`, `tools`, `mcp`, …) do not change a running session — a command can never widen its
+tools or approvals halfway through; the session says which settings it skipped. They apply
+with `agentkit run NAME`. A built-in slash command wins on a name clash (`/help`, `/undo`,
+…); the session warns once at start. Commands of enabled plugins count as well, with the same
+precedence as `agentkit run` (own command first). `/help`, Tab completion and the TUI popup
+list them. A command without prompt text (only settings, like the `coding` plugin's) stays
+`agentkit run NAME` only. The shared rules live in `src/prompt_commands.rs`; loading the
+files is the executable's job.
 
 #### Skills und Plugins installieren: `agentkit skills …`, `agentkit plugins …`
 

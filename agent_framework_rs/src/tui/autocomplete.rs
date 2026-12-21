@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use super::TuiCommand;
+use crate::PromptCommand;
 
 /// Beschreibung eines eingebauten Slash-Befehls für Autocomplete und `/help`.
 #[derive(Clone, Copy)]
@@ -244,6 +245,7 @@ impl AutocompletePopup {
 pub fn compute_popup(
     before_cursor: &str,
     extra_commands: &[TuiCommand],
+    prompt_commands: &[PromptCommand],
     workspace_files: &[String],
 ) -> Option<AutocompletePopup> {
     // 1) Slash-Befehl: nur wenn die gesamte Eingabe mit `/` beginnt und noch
@@ -251,7 +253,7 @@ pub fn compute_popup(
     if let Some(rest) = before_cursor.strip_prefix('/') {
         if !rest.contains(char::is_whitespace) {
             let query = rest.to_ascii_lowercase();
-            let items = filter_slash(&query, extra_commands);
+            let items = filter_slash(&query, extra_commands, prompt_commands);
             if !items.is_empty() {
                 return Some(AutocompletePopup {
                     kind: PopupKind::Slash,
@@ -288,9 +290,13 @@ pub fn compute_popup(
     None
 }
 
-/// Filtert eingebaute und Frontend-Slash-Befehle: Präfix-Treffer zuerst, dann
-/// Teilstring-Treffer.
-fn filter_slash(query: &str, extra_commands: &[TuiCommand]) -> Vec<PopupItem> {
+/// Filters built-in, frontend and custom slash commands: prefix matches first,
+/// then substring matches.
+fn filter_slash(
+    query: &str,
+    extra_commands: &[TuiCommand],
+    prompt_commands: &[PromptCommand],
+) -> Vec<PopupItem> {
     let mut prefix: Vec<PopupItem> = Vec::new();
     let mut contains: Vec<PopupItem> = Vec::new();
 
@@ -331,6 +337,29 @@ fn filter_slash(query: &str, extra_commands: &[TuiCommand]) -> Vec<PopupItem> {
             desc: cmd.help.clone(),
             insert: format!("/{}", cmd.name),
             complete_only: false,
+        };
+        if query.is_empty() || lower.starts_with(query) {
+            prefix.push(item);
+        } else if lower.contains(query) || cmd.help.to_ascii_lowercase().contains(query) {
+            contains.push(item);
+        }
+    }
+
+    // A command whose template takes arguments completes to `/name ` and waits
+    // for them, like a built-in with `needs_arg`.
+    for cmd in prompt_commands {
+        let lower = cmd.name.to_ascii_lowercase();
+        let takes_args = cmd.takes_arguments();
+        let item = PopupItem {
+            label: format!("/{}", cmd.name),
+            hint: if takes_args { "<args>" } else { "" }.to_string(),
+            desc: cmd.help.clone(),
+            insert: if takes_args {
+                format!("/{} ", cmd.name)
+            } else {
+                format!("/{}", cmd.name)
+            },
+            complete_only: takes_args,
         };
         if query.is_empty() || lower.starts_with(query) {
             prefix.push(item);

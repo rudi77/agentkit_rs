@@ -69,5 +69,6 @@ entscheidet sich für Unwinding.
 | Schwarm-Laufzeit und das `swarm`-Tool | `../agentkit_swarm/src/` |
 | Argument-Parsing, CLI-Renderer, Verdrahtung | `src/bin/agentkit/` (Einstieg `main.rs`) |
 | Installierbare Skills und Plugins (`agentkit skills\|plugins …`, Mitladen in beiden Binaries) | `src/packages.rs` |
+| Own and plugin commands as slash commands in REPL and TUI (`/NAME args`; loading, precedence, warnings) | `src/bin/agentkit/verben.rs` (`prompt_commands`); shared rules in `agentkit::prompt_commands` |
 | Das erste Skill-Paket (Release-Asset `agentkit-skills.json`) | `skills/` |
 | The `coding` plugin (release asset `agentkit-plugins.json`; copies of the skills in `skills/`, switched on and off as a group) | `plugins/coding/` |

@@ -121,6 +121,41 @@ fn handle_init(workspace: &str, pal: Pal) {
 
 // -------------------------------------------------------------- Slash-Befehle
 
+/// `/name args` of a custom command becomes its prompt; `None` for every
+/// other slash input. `ctx.prompt_commands` holds no name a built-in answers,
+/// so checking them before [`handle_slash`] keeps the built-in first.
+fn expand_prompt_command(user: &str, ctx: &ReplCtx) -> Option<String> {
+    let (cmd, args) = agentkit::find_prompt_command(ctx.prompt_commands, user)?;
+    if let Some(notice) = cmd.settings_notice() {
+        println!("{}{notice}{}", ctx.pal.gray, ctx.pal.reset);
+    }
+    Some(cmd.prompt(args))
+}
+
+/// Names [`handle_slash`] answers that [`COMMANDS`] does not list.
+const ALIASES: &[&str] = &["quit", "q", "perms", "ctx"];
+
+/// Whether `name` (lowercase, without `/`) is a built-in REPL command.
+fn is_builtin(name: &str) -> bool {
+    ALIASES.contains(&name)
+        || COMMANDS
+            .iter()
+            .any(|(c, _)| c.split_whitespace().next() == Some(&format!("/{name}")))
+}
+
+/// Drops the custom commands a built-in shadows and prints one warning per
+/// dropped one — called once at REPL start.
+pub(super) fn drop_shadowed_commands(
+    commands: Vec<agentkit::PromptCommand>,
+    pal: Pal,
+) -> Vec<agentkit::PromptCommand> {
+    let (kept, warnings) = agentkit::drop_shadowed(commands, is_builtin);
+    for w in warnings {
+        println!("{}{w}{}", pal.yellow, pal.reset);
+    }
+    kept
+}
+
 /// Das Eingabe-Zeichen des REPL. Eine Quelle für beide Schleifen: rustyline
 /// misst die Cursorspalte am übergebenen Prompt, ein Auseinanderlaufen mit der
 /// gepipten Variante würde den Cursor verschieben.
@@ -167,6 +202,9 @@ pub(super) struct ReplCtx<'a> {
     /// Name des Workspace dieser Sitzung (`--ws`, `/workspace save`): `/add-dir`
     /// führt dann dessen gespeicherten Stand nach.
     pub(super) ws_name: std::cell::RefCell<Option<String>>,
+    /// Custom slash commands (`commands/*.md`), without the ones a built-in
+    /// shadows (see [`drop_shadowed_commands`]).
+    pub(super) prompt_commands: &'a [agentkit::PromptCommand],
 }
 
 /// Der aktuelle Sitzungs-Modus des REPL: PLAN oder die Shell-Freigabe.
@@ -265,16 +303,23 @@ fn handle_mode(rest: &[&str], ctx: &ReplCtx) {
     }
 }
 
-/// Verarbeitet EINE REPL-Eingabe (Slash-Befehl oder Auftrag). `false` = beenden.
+/// Handles ONE REPL input (slash command, custom command or task). `false` = quit.
 fn repl_dispatch(user: &str, agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) -> bool {
     let pal = ctx.pal;
-    if user.starts_with('/') {
-        if !handle_slash(user, agent, ctx) {
-            println!("{}Tschüss.{}", pal.gray, pal.reset);
-            return false;
-        }
-        return true;
-    }
+    let expanded;
+    let user = if user.starts_with('/') {
+        let Some(prompt) = expand_prompt_command(user, ctx) else {
+            if !handle_slash(user, agent, ctx) {
+                println!("{}Tschüss.{}", pal.gray, pal.reset);
+                return false;
+            }
+            return true;
+        };
+        expanded = prompt;
+        expanded.as_str()
+    } else {
+        user
+    };
     let Some((prompt, strategy, plan_for)) = repl_plan_flow(user, ctx) else {
         return true;
     };
@@ -373,13 +418,25 @@ fn input_incomplete(input: &str) -> bool {
 /// scrollt der Verlauf weg.
 const MAX_CANDIDATES: usize = 50;
 
-/// Vervollständigt an der Cursorposition: `/befehl` am Zeilenanfang aus
-/// [`COMMANDS`], `@pfad` überall aus dem Workspace.
-///
-/// Gibt den Startindex des zu ersetzenden Stücks und die Kandidaten zurück
-/// (rustylines `Completer`-Kontrakt). Reine Funktion — deshalb testbar, ohne
-/// ein Terminal zu bauen.
+/// [`complete_with`] without custom commands — the form the older tests use.
+#[cfg(test)]
 fn complete_at(line: &str, pos: usize, workspace: &Path) -> (usize, Vec<String>) {
+    complete_with(line, pos, workspace, &[])
+}
+
+/// Completes at the cursor: `/command` at the start of the line from
+/// [`COMMANDS`] and then `custom` (the custom commands as `/name`), `@path`
+/// anywhere from the workspace.
+///
+/// Returns the start index of the piece to replace and the candidates
+/// (rustyline's `Completer` contract). A pure function, so it is testable
+/// without building a terminal.
+fn complete_with(
+    line: &str,
+    pos: usize,
+    workspace: &Path,
+    custom: &[String],
+) -> (usize, Vec<String>) {
     let bis_cursor = &line[..pos.min(line.len())];
 
     // Slash-Befehl: nur am Anfang der Eingabe und solange kein Leerzeichen kam
@@ -389,6 +446,7 @@ fn complete_at(line: &str, pos: usize, workspace: &Path) -> (usize, Vec<String>)
             let treffer = COMMANDS
                 .iter()
                 .map(|(c, _)| *c)
+                .chain(custom.iter().map(String::as_str))
                 .filter(|c| c.starts_with(bis_cursor))
                 .map(|c| format!("{c} "))
                 .collect();
@@ -449,6 +507,8 @@ struct ReplHelper {
     /// lassen sich also vervollständigen — lesen kann der Agent sie trotzdem
     /// nicht, die Grenze zieht `CodingTools::safe` beim Werkzeugaufruf.
     workspace: PathBuf,
+    /// The custom commands as `/name`, for completion.
+    custom: Vec<String>,
 }
 
 impl rustyline::validate::Validator for ReplHelper {
@@ -474,7 +534,7 @@ impl rustyline::completion::Completer for ReplHelper {
         pos: usize,
         _ctx: &rustyline::Context<'_>,
     ) -> rustyline::Result<(usize, Vec<String>)> {
-        Ok(complete_at(line, pos, &self.workspace))
+        Ok(complete_with(line, pos, &self.workspace, &self.custom))
     }
 }
 
@@ -504,6 +564,11 @@ fn repl_editor(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) {
         };
     rl.set_helper(Some(ReplHelper {
         workspace: PathBuf::from(ctx.workspace),
+        custom: ctx
+            .prompt_commands
+            .iter()
+            .map(|c| format!("/{}", c.name))
+            .collect(),
     }));
 
     // Persistente History über Sessions hinweg (Pfeiltasten, Ctrl-R).
@@ -571,7 +636,7 @@ fn handle_slash(cmd: &str, agent: &mut Agent, ctx: &ReplCtx) -> bool {
     let rest: Vec<&str> = it.collect();
     match head.as_str() {
         "exit" | "quit" | "q" => return false,
-        "help" => println!("{}", help_text(pal)),
+        "help" => println!("{}", help_text(pal, ctx.prompt_commands)),
         "graph" => println!("{}", graph_slash(ctx.graph_dir, &rest)),
         "clear" => {
             let _ = std::process::Command::new(if cfg!(windows) { "cmd" } else { "clear" })
@@ -1185,11 +1250,24 @@ const COMMANDS: &[(&str, &str)] = &[
     ("/exit", "beenden (auch /quit, Ctrl-D)"),
 ];
 
-fn help_text(p: Pal) -> String {
+fn help_text(p: Pal, custom: &[agentkit::PromptCommand]) -> String {
     let width = COMMANDS.iter().map(|(c, _)| c.len()).max().unwrap_or(0);
     let mut out = format!("{}Befehle{}\n", p.bold, p.reset);
     for (cmd, what) in COMMANDS {
         out.push_str(&format!("  {}{cmd:<width$}{}  {what}\n", p.cyan, p.reset));
+    }
+    if !custom.is_empty() {
+        out.push_str(&format!(
+            "\n{}Custom commands{} (send their prompt; /NAME args)\n",
+            p.bold, p.reset
+        ));
+    }
+    for cmd in custom {
+        let name = format!("/{}", cmd.name);
+        out.push_str(&format!(
+            "  {}{name:<width$}{}  {}\n",
+            p.cyan, p.reset, cmd.help
+        ));
     }
     out.push_str(
         "\nSonst: einfach eine Aufgabe eintippen. Ctrl-C bricht die laufende Aufgabe ab.\n\
@@ -1316,5 +1394,52 @@ mod tests {
         assert!(!input_incomplete("```rust\nfn main() {}\n```"));
         assert!(!input_incomplete("normale eingabe"));
         assert!(!input_incomplete(""));
+    }
+
+    fn prompt_cmd(name: &str) -> agentkit::PromptCommand {
+        agentkit::PromptCommand {
+            name: name.to_string(),
+            help: format!("custom {name}"),
+            template: "x".to_string(),
+            ignored_settings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn builtins_and_aliases_shadow_custom_commands() {
+        for name in [
+            "help", "exit", "quit", "q", "ctx", "perms", "context", "graph", "fork",
+        ] {
+            assert!(is_builtin(name), "{name}");
+        }
+        assert!(!is_builtin("review"));
+        assert!(
+            !is_builtin("alles"),
+            "an argument of /context alles is no command"
+        );
+        let kept =
+            drop_shadowed_commands(vec![prompt_cmd("undo"), prompt_cmd("review")], Pal::plain());
+        assert_eq!(kept, vec![prompt_cmd("review")]);
+    }
+
+    #[test]
+    fn completion_and_help_include_custom_commands() {
+        let ws = tmp_ws("custom");
+        let custom = vec!["/review".to_string(), "/rename".to_string()];
+        let (start, found) = complete_with("/re", 3, &ws, &custom);
+        assert_eq!(start, 0);
+        assert!(found.contains(&"/reset ".to_string()), "{found:?}");
+        assert!(found.contains(&"/review ".to_string()), "{found:?}");
+        assert!(found.contains(&"/rename ".to_string()), "{found:?}");
+        assert_eq!(complete_with("/revi", 5, &ws, &custom).1, vec!["/review "]);
+        std::fs::remove_dir_all(&ws).ok();
+
+        let help = help_text(Pal::plain(), &[prompt_cmd("review")]);
+        assert!(help.contains("Custom commands"), "{help}");
+        assert!(
+            help.contains("/review") && help.contains("custom review"),
+            "{help}"
+        );
+        assert!(!help_text(Pal::plain(), &[]).contains("Custom commands"));
     }
 }
