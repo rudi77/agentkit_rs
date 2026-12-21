@@ -1377,6 +1377,16 @@ der Rust-Port aus [`../ctxman_rs`](../ctxman_rs) das Kontext-Management
   externalisierbar, große Ergebnisse wandern weiter in den Blob Store und bleiben
   als Ref-Hinweis erreichbar, statt ganz zu verschwinden. Über `--ctx-policy`
   überschreibbar.
+- **TTL evictions in batches.** Between Soft and half way to Hard, agentkit
+  does not evict each expired result on the turn it expires. It waits until
+  the oldest expired segment is 4 turns past its TTL and then evicts all
+  expired ones in one Minor GC. Every eviction changes the history in the
+  middle, so the provider's prompt cache can only reuse what comes before it.
+  Measured in `tests/ctx_prefix_stability.rs`: without batching the request
+  prefix broke on 26 of 28 turns above Soft, with batching on 6 of 28. An
+  expired result stays at most 3 turns longer, never shorter. Lossless
+  externalization still runs at once. From half way to Hard on, and at Hard,
+  Emergency, `/compact` or over budget, expired segments go at once.
 - **Policy konfigurierbar (`--ctx-policy FILE`):** ein partielles JSON-Overlay über
   die Default-Policy — nur die angegebenen Felder werden überschrieben, Objekte
   rekursiv gemergt. Unbekannte Felder und inkonsistente Watermarks (soft < hard <
