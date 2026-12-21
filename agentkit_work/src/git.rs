@@ -15,7 +15,9 @@
 //! installiertes `git`-Binary reicht, und `std::process::Command` hält den
 //! C-Compiler draußen.
 
+use std::collections::HashMap;
 use std::io::Read;
+use std::path::Path;
 use std::process::{Command, Output, Stdio};
 
 /// Laufzeit-Identität für jeden Commit/Merge, den diese Runtime selbst
@@ -90,13 +92,17 @@ pub fn current_commit(workspace: &str) -> Result<String, String> {
     )
 }
 
-/// Aktueller Branch (`git rev-parse --abbrev-ref HEAD`) — liefert das
-/// wörtliche `"HEAD"`, wenn der Arbeitsbaum losgelöst (detached) ist.
+/// The local branch name, or `"HEAD"` for a detached checkout. Abbreviating
+/// HEAD would add a `heads/` prefix when a tag has the same name.
 pub fn current_branch(workspace: &str) -> Result<String, String> {
-    require_success(
-        run(workspace, &["rev-parse", "--abbrev-ref", "HEAD"])?,
-        "aktueller Branch nicht ermittelbar",
-    )
+    let output = run(workspace, &["symbolic-ref", "--quiet", "HEAD"])?;
+    if output.status.code() == Some(1) {
+        return Ok("HEAD".into());
+    }
+    let head = require_success(output, "cannot determine current branch")?;
+    head.strip_prefix("refs/heads/")
+        .map(str::to_owned)
+        .ok_or_else(|| format!("HEAD does not name a local branch: {head}"))
 }
 
 /// Ob der Arbeitsbaum sauber ist — keine offene, uncommittete Änderung
@@ -149,6 +155,137 @@ pub(crate) fn branch_exists(workspace: &str, branch: &str) -> Result<bool, Strin
     Ok(output.status.success())
 }
 
+pub(crate) struct CleanupBase {
+    name: String,
+    commit: String,
+}
+
+pub(crate) fn cleanup_base(workspace: &str, base: &str) -> Result<CleanupBase, String> {
+    let name = current_branch(workspace)?;
+    // Older journals used --abbrev-ref. Never reinterpret a literal
+    // heads/foo branch as foo while both exist.
+    let legacy_match =
+        base.strip_prefix("heads/") == Some(name.as_str()) && !branch_exists(workspace, base)?;
+    if name == "HEAD" || (name != base && !legacy_match) {
+        return Err(format!(
+            "Check out the recorded base branch '{base}' before cleanup."
+        ));
+    }
+    let commit = require_success(
+        run(
+            workspace,
+            &[
+                "show-ref",
+                "--verify",
+                "--hash",
+                &format!("refs/heads/{name}"),
+            ],
+        )?,
+        "cannot resolve the recorded base branch",
+    )?;
+    Ok(CleanupBase { name, commit })
+}
+
+/// Exclude symbolic refs, checkouts in any worktree and tracking branches.
+pub(crate) fn cleanup_tips(
+    workspace: &str,
+    pattern: &str,
+) -> Result<HashMap<String, Option<String>>, String> {
+    // Keep paths out of the output: unlike ref names, they can contain
+    // spaces and newlines.
+    let format = concat!(
+        "--format=%(refname:strip=2) ",
+        "%(if)%(symref)%(worktreepath)%(upstream)%(then)protected%(else)%(objectname)%(end)"
+    );
+    let refs = require_success(
+        run(workspace, &["for-each-ref", format, pattern])?,
+        "cannot list local branches",
+    )?;
+    Ok(refs
+        .lines()
+        .filter_map(|line| {
+            let (name, tip) = line.split_once(' ')?;
+            Some((
+                name.to_owned(),
+                (tip != "protected").then(|| tip.to_owned()),
+            ))
+        })
+        .collect())
+}
+
+impl CleanupBase {
+    pub(crate) fn contains(&self, workspace: &str, commit: &str) -> Result<bool, String> {
+        // Journal values must identify actual objects, never revision expressions.
+        if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(format!("Invalid Git commit ID '{commit}'."));
+        }
+        let output = run(
+            workspace,
+            &[
+                "--no-replace-objects",
+                "merge-base",
+                "--is-ancestor",
+                commit,
+                &self.commit,
+            ],
+        )?;
+        match output.status.code() {
+            Some(0) => Ok(true),
+            Some(1) => Ok(false),
+            _ => Err(format!(
+                "Cannot check commit '{commit}': {}",
+                shortest_line(&output.stderr)
+            )),
+        }
+    }
+}
+
+pub(crate) fn delete_merged_branch(
+    workspace: &str,
+    base: &CleanupBase,
+    branch: &str,
+    tip: &str,
+    project_dir: &Path,
+) -> Result<(), String> {
+    let tips = cleanup_tips(workspace, &format!("refs/heads/{branch}"))?;
+    if tips.get(branch).and_then(Option::as_deref) != Some(tip)
+        || !owns_branch(workspace, branch, project_dir)?
+    {
+        return Err(format!("Branch '{branch}' changed during cleanup."));
+    }
+    let current = cleanup_base(workspace, &base.name)?;
+    if current.name != base.name || current.commit != base.commit {
+        return Err(format!(
+            "Base branch '{}' changed during cleanup.",
+            base.name
+        ));
+    }
+    delete_against_base(workspace, branch, &base.name)
+}
+
+fn delete_against_base(workspace: &str, branch: &str, base: &str) -> Result<(), String> {
+    // Give -d the exact local base as a command-only upstream. Even if HEAD
+    // switches after the check, Git checks the merge against that branch.
+    require_success(
+        run(
+            workspace,
+            &[
+                "--no-replace-objects",
+                "-c",
+                &format!("branch.{branch}.remote=."),
+                "-c",
+                &format!("branch.{branch}.merge=refs/heads/{base}"),
+                "branch",
+                "-d",
+                "--",
+                branch,
+            ],
+        )?,
+        &format!("cannot delete '{branch}'"),
+    )?;
+    Ok(())
+}
+
 /// Test-Fixture: legt `branch` bei `start_point` an (falls nötig) und checkt
 /// ihn im Arbeitsbaum von `workspace` aus. So sah ein Versuch aus, BEVOR jedes
 /// Item seinen eigenen Worktree bekam — die Tests stellen damit den Fußabdruck
@@ -191,25 +328,59 @@ pub fn prune_worktrees(workspace: &str) -> Result<(), String> {
     Ok(())
 }
 
-/// Stellt sicher, dass unter `path` ein Worktree auf `branch` steht — sauber,
-/// ohne Reste eines früheren Versuchs. `path` muss absolut sein (Git löst
-/// einen relativen Pfad gegen `workspace` auf, nicht gegen das
-/// Arbeitsverzeichnis des Prozesses).
-///
-/// Drei Lagen, ein Ergebnis:
-/// - Der Worktree steht schon auf `branch` (Retry, oder ein abgestürzter
-///   Versuch hat ihn hinterlassen): uncommittete Reste werden verworfen, der
-///   letzte Commit des Branches bleibt. Verworfen, nicht aufgehoben — dieselbe
-///   Haltung wie beim Rollback eines gescheiterten Versuchs.
-/// - Unter `path` liegt etwas anderes: es wird entfernt und neu angelegt.
-/// - Nichts da: `branch` wird ausgecheckt bzw. bei `start_point` neu angelegt.
+fn project_path(dir: &Path) -> Result<String, String> {
+    dir.canonicalize()
+        .map_err(|e| format!("Cannot resolve project directory '{}': {e}", dir.display()))?
+        .into_os_string()
+        .into_string()
+        .map_err(|_| "Project directory is not valid UTF-8.".to_owned())
+}
+
+fn branch_owner(workspace: &str, branch: &str) -> Result<Option<String>, String> {
+    let key = format!("branch.{branch}.agentkit-owner");
+    let output = run(
+        workspace,
+        &["config", "--local", "--null", "--get-all", &key],
+    )?;
+    if output.status.code() == Some(1) {
+        return Ok(None);
+    }
+    let value = require_success(output, "cannot read item branch owner")?;
+    Ok(Some(value.strip_suffix('\0').unwrap_or(&value).to_owned()))
+}
+
+pub(crate) fn owns_branch(workspace: &str, branch: &str, dir: &Path) -> Result<bool, String> {
+    Ok(branch_owner(workspace, branch)? == Some(project_path(dir)?))
+}
+
+/// Prepare a clean worktree at an absolute path, discarding uncommitted
+/// changes on retries. An existing branch keeps its last commit.
 pub fn ensure_worktree(
     workspace: &str,
     path: &std::path::Path,
     branch: &str,
     start_point: &str,
 ) -> Result<(), String> {
+    ensure_project_worktree(workspace, path, branch, start_point, None)
+}
+
+pub(crate) fn ensure_project_worktree(
+    workspace: &str,
+    path: &Path,
+    branch: &str,
+    start_point: &str,
+    project_dir: Option<&Path>,
+) -> Result<(), String> {
     let _admin = worktree_admin();
+    let owner = project_dir.map(project_path).transpose()?;
+    let existing = branch_exists(workspace, branch)?;
+    if let (true, Some(expected)) = (existing, &owner) {
+        if branch_owner(workspace, branch)?.is_some_and(|actual| actual != *expected) {
+            return Err(format!(
+                "Branch '{branch}' belongs to another project directory."
+            ));
+        }
+    }
     prune_worktrees(workspace)?;
     let path_str = path.to_string_lossy().to_string();
     if path.join(".git").exists() {
@@ -224,7 +395,7 @@ pub fn ensure_worktree(
         std::fs::create_dir_all(parent)
             .map_err(|e| format!("'{}' nicht anlegbar: {e}", parent.display()))?;
     }
-    let output = if branch_exists(workspace, branch)? {
+    let output = if existing {
         run(workspace, &["worktree", "add", &path_str, branch])?
     } else {
         run(
@@ -232,14 +403,22 @@ pub fn ensure_worktree(
             &["worktree", "add", "-b", branch, &path_str, start_point],
         )?
     };
-    require_success(output, &format!("Worktree für '{branch}' nicht anlegbar"))?;
+    require_success(output, &format!("cannot create worktree for '{branch}'"))?;
+    // Branch names are shared across --dir roots. Only claim branches we
+    // created. Git removes this local config section with the branch.
+    if let (false, Some(owner)) = (existing, owner) {
+        let key = format!("branch.{branch}.agentkit-owner");
+        require_success(
+            run(workspace, &["config", "--local", &key, &owner])?,
+            "cannot record item branch owner",
+        )?;
+    }
     Ok(())
 }
 
-/// Entfernt den Worktree unter `path` samt Inhalt (`--force`: auch mit
-/// uncommitteten Resten). Der Branch bleibt bestehen — die Integration und
-/// die Nachverfolgung brauchen ihn. Ein nicht (mehr) vorhandener Worktree ist
-/// kein Fehler.
+/// Removes the worktree at `path`, including uncommitted changes. A missing
+/// worktree is harmless. The branch stays available for integration until
+/// the operator explicitly runs `work cleanup`.
 pub fn remove_worktree(workspace: &str, path: &std::path::Path) -> Result<(), String> {
     let _admin = worktree_admin();
     remove_worktree_locked(workspace, path)
@@ -535,6 +714,69 @@ mod tests {
         let ws = dir.to_string_lossy().to_string();
         init_repo_with_commit(&ws);
         dir
+    }
+
+    #[test]
+    fn cleanup_accepts_the_recorded_base_when_a_tag_has_the_same_name() {
+        let dir = tmp_repo("cleanup_tag");
+        let ws = dir.to_str().unwrap();
+        require_success(run(ws, &["tag", "main"]).unwrap(), "tag").unwrap();
+        assert_eq!(current_branch(ws).unwrap(), "main");
+        let legacy = require_success(
+            run(ws, &["rev-parse", "--abbrev-ref", "HEAD"]).unwrap(),
+            "legacy name",
+        )
+        .unwrap();
+        assert_eq!(legacy, "heads/main");
+        for name in ["main", &legacy] {
+            assert_eq!(cleanup_base(ws, name).unwrap().name, "main");
+        }
+        require_success(
+            run(ws, &["branch", "heads/main", "HEAD"]).unwrap(),
+            "literal branch",
+        )
+        .unwrap();
+        assert!(cleanup_base(ws, &legacy).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn another_project_cannot_reuse_a_marked_branch() {
+        let dir = tmp_repo("branch_owner");
+        let ws = dir.to_str().unwrap();
+        let branch = "work/demo/W-1";
+        let wt = dir.join(".agentkit/worktrees/W-1");
+        ensure_project_worktree(ws, &wt, branch, "HEAD", Some(&dir)).unwrap();
+        remove_worktree(ws, &wt).unwrap();
+        let other = dir.join(".agentkit/other");
+        std::fs::create_dir_all(&other).unwrap();
+        let err = ensure_project_worktree(ws, &wt, branch, "HEAD", Some(&other)).unwrap_err();
+        assert!(err.contains("another project directory"), "{err}");
+        assert!(owns_branch(ws, branch, &dir).unwrap());
+        assert!(!wt.exists());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn cleanup_never_uses_a_later_checkout_for_ancestry_or_deletion() {
+        let dir = tmp_repo("cleanup_checkout");
+        let ws = dir.to_str().unwrap();
+        let branch = "work/demo/W-1";
+        let wt = dir.join(".agentkit/worktrees/W-1");
+        ensure_project_worktree(ws, &wt, branch, "HEAD", Some(&dir)).unwrap();
+        std::fs::write(wt.join("later.txt"), "unmerged").unwrap();
+        let tip = commit_all(wt.to_str().unwrap(), "later").unwrap().unwrap();
+        remove_worktree(ws, &wt).unwrap();
+        let base = cleanup_base(ws, "main").unwrap();
+        ensure_item_branch(ws, "other", &tip).unwrap();
+        assert!(!base.contains(ws, &tip).unwrap());
+        let err = delete_merged_branch(ws, &base, branch, &tip, &dir).unwrap_err();
+        assert!(err.contains("recorded base"), "{err}");
+        // A checkout between the final check and Git starting must also
+        // leave this tip alone, even though it is merged into HEAD.
+        assert!(delete_against_base(ws, branch, &base.name).is_err());
+        assert!(branch_exists(ws, branch).unwrap());
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]

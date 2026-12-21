@@ -963,8 +963,8 @@ Logik bleibt in diesem Crate. Mit echtem LLM ist die Executable der **volle Codi
 Schwärme), ohne Key ein netzfreier Demo-Modus:
 
 ```powershell
-# Windows, ohne Rust-Toolchain: Release-Binary holen, in den PATH legen, Config anlegen
-irm https://raw.githubusercontent.com/rudi77/agentkit_rs/main/scripts/agentkit_setup.ps1 | iex
+# Windows, no Rust toolchain: fetch the release binary, add it to PATH, create the config
+irm https://github.com/rudi77/agentkit_rs/releases/latest/download/agentkit_setup.ps1 | iex
 ```
 
 ```bash
@@ -1497,6 +1497,20 @@ der Rust-Port aus [`../ctxman_rs`](../ctxman_rs) das Kontext-Management
   externalisierbar, große Ergebnisse wandern weiter in den Blob Store und bleiben
   als Ref-Hinweis erreichbar, statt ganz zu verschwinden. Über `--ctx-policy`
   überschreibbar.
+- **TTL evictions in batches.** Between Soft and half way to Hard, agentkit
+  does not evict each expired result on the turn it expires. It waits until
+  the oldest expired segment is 4 turns past its TTL and then evicts all
+  expired ones in one Minor GC. Every eviction changes the history in the
+  middle, so the provider's prompt cache can only reuse what comes before it.
+  Measured in `tests/ctx_prefix_stability.rs`: without batching the request
+  prefix broke on 26 of 28 turns above Soft, with batching on 6 of 28. An
+  expired result stays at most 3 turns longer, never shorter. Lossless
+  externalization still runs at once, and that GC run also evicts every
+  expired segment; a large result on every turn therefore still changes the
+  history every turn. From half way to Hard on, and at Emergency, `/compact`
+  or over budget, expired segments go at once. A turn that jumps into Hard
+  first evicts the deferred segments; the lossy Major GC runs only if the
+  context is still at Hard after that.
 - **Policy konfigurierbar (`--ctx-policy FILE`):** ein partielles JSON-Overlay über
   die Default-Policy — nur die angegebenen Felder werden überschrieben, Objekte
   rekursiv gemergt. Unbekannte Felder und inkonsistente Watermarks (soft < hard <

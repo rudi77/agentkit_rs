@@ -1182,30 +1182,23 @@ struct ActiveGitAttempt {
 }
 
 impl GitAttemptCtx {
-    /// Bereitet die Git-Isolation für EINEN Versuch vor: der Worktree des
-    /// Items wird angelegt oder — bei einem Retry bzw. nach einem Absturz —
-    /// wiederverwendet und von Resten befreit (`git::ensure_worktree`).
+    /// Prepare a clean worktree for an attempt. Persistent projects mark
+    /// new branches with their store directory so cleanup can identify them.
     ///
-    /// Der Item-Branch startet auf dem Stand seiner VORGÄNGER, nicht auf
-    /// `base_revision` allein: deren Branches ([`dependency_branches`]) werden
-    /// in Reihenfolge der Item-ID hineingemergt, mit Vorspulen. Ohne Vorgänger
-    /// bleibt es bei `base_revision`; mit genau einem steht der Branch danach
-    /// exakt auf dessen Stand. Vorher sah ein Item „Tests für W-2" den Code
-    /// von W-2 nicht — der lag bis zur Integration nur auf dessen Branch.
-    /// Das Mergen ist bei jedem Versuch dasselbe und ab dem zweiten ein No-Op;
-    /// der Rollback-Punkt ist deshalb einfach der Stand NACH dem Mergen, ohne
-    /// dass ihn jemand speichern müsste.
+    /// Merge [`dependency_branches`] in item ID order, allowing fast-forward.
+    /// With no dependencies the item starts at `base_revision`, with one it
+    /// starts at that predecessor's tip. Repeating the merges is harmless,
+    /// so the post-merge commit is the rollback point on every attempt.
     ///
-    /// Das innere `Err` ist ein Merge-Konflikt zwischen den Vorgängern: kein
-    /// Bedienungsfehler, sondern ein fachlicher Fehlschlag des Versuchs
-    /// (`FailureKind::MergeConflict`) — der Worktree ist dann wieder entfernt.
+    /// The inner error indicates a conflict between predecessors. It fails
+    /// the attempt with `FailureKind::MergeConflict` and removes the worktree.
     fn prepare(
         state: &WorkState,
         item: &WorkItem,
         project_id: &str,
         base_revision: Option<&str>,
         workspace: &str,
-        worktrees_dir: &std::path::Path,
+        store: &WorkStore,
     ) -> Result<Result<Self, String>, WorkError> {
         let project_git_isolation = state.project.as_ref().is_some_and(|p| p.git_isolation);
         if !project_git_isolation || !item.kind.writes_workspace() {
@@ -1221,11 +1214,17 @@ impl GitAttemptCtx {
         let invalid =
             |what: &str, e: String| WorkError::Invalid(format!("Item '{}': {what} — {e}", item.id));
         let branch = item_branch_name(project_id, &item.id);
-        let worktree = worktrees_dir.join(&item.id);
+        let worktree = absolute(&runtime_dir(store, workspace).join("worktrees")).join(&item.id);
         let prefix = crate::git::workspace_prefix(workspace)
             .map_err(|e| invalid("Lage des Workspace im Repository nicht ermittelbar", e))?;
-        crate::git::ensure_worktree(workspace, &worktree, &branch, start_point)
-            .map_err(|e| invalid(&format!("Worktree für '{branch}' nicht vorbereitbar"), e))?;
+        crate::git::ensure_project_worktree(
+            workspace,
+            &worktree,
+            &branch,
+            start_point,
+            store.dir(),
+        )
+        .map_err(|e| invalid(&format!("cannot prepare worktree for '{branch}'"), e))?;
         let agent_workspace = worktree.join(&prefix);
         // Ein Workspace-Unterordner ohne verfolgte Datei existiert im frisch
         // ausgecheckten Worktree noch nicht.
@@ -1699,7 +1698,7 @@ fn execute_attempt(
         &project_id,
         repository_revision.as_deref(),
         &cfg.workspace,
-        &absolute(&runtime_dir(store, &cfg.workspace).join("worktrees")),
+        store,
     )? {
         Ok(git) => git,
         Err(reason) => {

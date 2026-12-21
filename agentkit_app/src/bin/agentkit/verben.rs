@@ -333,7 +333,7 @@ pub(super) fn run_packages_cmd(kind: Kind, rest: &[String]) -> std::io::Result<(
     #[cfg(not(feature = "upgrade"))]
     let net: Option<&dyn agentkit_app::upgrade::Netz> = None;
     let root = agentkit::config_dir();
-    match agentkit_app::packages::dispatch(kind, rest, root.as_deref(), net) {
+    match agentkit_app::packages::dispatch_with_network(kind, rest, root.as_deref(), net) {
         Ok(out) => {
             println!("{out}");
             Ok(())
@@ -1013,14 +1013,17 @@ pub(super) fn run_upgrade_cmd(gewuenscht: Option<&str>) -> std::io::Result<()> {
     let mit_tui = cfg!(feature = "tui");
     let os = std::env::consts::OS;
     let arch = std::env::consts::ARCH;
+    // A static musl build stays on the musl asset (#292).
+    let musl = cfg!(target_env = "musl");
     let netz = agentkit_app::upgrade::UreqNetz;
-    match agentkit_app::upgrade::fuehre_upgrade_aus(
+    match agentkit_app::upgrade::upgrade_with_libc(
         gewuenscht,
         &netz,
         &eigener_pfad,
         mit_tui,
         os,
         arch,
+        musl,
     ) {
         Ok(meldung) => {
             eprintln!("{meldung}");
