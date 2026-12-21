@@ -2074,6 +2074,14 @@ impl AgentBuilder {
 mod tests {
     use super::*;
 
+    /// Serializes the tests that close the process-wide rate-limit gate: run
+    /// in parallel, one test's window disturbs the other's timing assertions.
+    static GATE_TESTS: Mutex<()> = Mutex::new(());
+
+    fn gate_tests_lock() -> std::sync::MutexGuard<'static, ()> {
+        GATE_TESTS.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     #[test]
     fn custom_tools_require_a_successful_check_after_a_write() {
         use crate::tools::VerificationRole;
@@ -2409,6 +2417,7 @@ mod tests {
     /// hier würde die übrigen Tests ausbremsen.
     #[test]
     fn rate_limit_sperre_waechst_nur() {
+        let _gate = gate_tests_lock();
         rate_limit_pause(50);
         let nach_50 = RATE_LIMIT_UNTIL_MS.load(Ordering::SeqCst);
         assert!(rate_limit_remaining().is_some_and(|d| d <= Duration::from_millis(50)));
@@ -2472,6 +2481,7 @@ mod tests {
     #[cfg(feature = "openai")]
     #[test]
     fn retry_request_shares_the_rate_limit_gate() {
+        let _gate = gate_tests_lock();
         // Closed by someone else before the first attempt.
         rate_limit_pause(60);
         let start = Instant::now();
@@ -2547,6 +2557,7 @@ mod tests {
     /// sending at once. Small window: the gate is process-wide.
     #[test]
     fn stream_with_retry_rechecks_the_gate_after_its_backoff() {
+        let _gate = gate_tests_lock();
         use crate::llm::Message;
 
         struct GateDuringBackoff {
