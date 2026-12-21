@@ -140,7 +140,7 @@ pub use config::{
 pub use events::{
     connect_retry_line, AgentEvent, EventBus, EventData, BACKGROUND_RESULT, CANCELLED,
     CONNECT_RETRY, CONTEXT_SNAPSHOT, CTX_EVENTS, DONE, ERROR, FINAL, PLAN, PLANNING, STEP,
-    STRUCTURED, TEXT_DELTA, TOKEN_USAGE, TOOL_CALL, TOOL_RESULT,
+    STRUCTURED, TEXT_DELTA, THINKING_DELTA, TOKEN_USAGE, TOOL_CALL, TOOL_RESULT,
 };
 
 // Trace — der Ereignisstrom eines Laufs als NDJSON (`--trace DIR`)

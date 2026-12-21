@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 // vergleichbar bleibt.
 pub const STEP: &str = "step"; // ein neuer Loop-Schritt beginnt
 pub const TEXT_DELTA: &str = "text_delta"; // ein Stück der Antwort (Streaming-Token)
+pub const THINKING_DELTA: &str = "thinking_delta"; // a piece of the model's thinking/reasoning (no Python counterpart)
 pub const TOOL_CALL: &str = "tool_call"; // Agent ruft ein Tool auf
 pub const TOOL_RESULT: &str = "tool_result"; // Ergebnis eines Tools
 pub const PLAN: &str = "plan"; // der Agent hat seinen Plan / seine Todo-Liste aktualisiert
@@ -82,6 +83,15 @@ pub enum EventData {
         step: usize,
     },
     TextDelta(String),
+    /// A piece of the model's visible thinking, streamed before or between the
+    /// answer: Anthropic `thinking_delta`, Responses API reasoning summary or
+    /// reasoning text, Chat Completions `reasoning_content`/`reasoning`.
+    ///
+    /// Display only. It never reaches the history, the final answer or
+    /// [`AgentEvent::text`]; what a provider needs to replay its thinking stays
+    /// inside the provider adapter. Emitted for sub-agents too, tagged with
+    /// their `source`, like [`EventData::TextDelta`].
+    ThinkingDelta(String),
     ToolCall {
         name: String,
         args: Value,

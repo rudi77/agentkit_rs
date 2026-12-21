@@ -542,6 +542,9 @@ fn forward_events_with_heartbeat(
                     json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": t}}),
                 );
             }
+            EventData::ThinkingDelta(t) if src.is_empty() => update(
+                json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": t}}),
+            ),
             EventData::Final(t) if src.is_empty() && !gestreamt && !t.is_empty() => {
                 update(
                     json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": t}}),
@@ -1307,6 +1310,47 @@ mod tests {
         assert_eq!(updates[1]["sessionUpdate"], "tool_call_update");
         assert_eq!(updates[1]["toolCallId"], "t1");
         assert_eq!(updates[1]["status"], "failed");
+    }
+
+    /// The main agent's thinking goes to the editor as `agent_thought_chunk`;
+    /// a helper's thinking stays out of the chat, like its text.
+    #[test]
+    fn thinking_becomes_agent_thought_chunk() {
+        let (aus_tx, aus_rx) = channel::<Value>();
+        let wire = Arc::new(Wire::new(Mitschnitt(aus_tx, Arc::default())));
+        let bus = EventBus::new();
+        let events = bus.subscribe();
+        let forward = {
+            let wire = wire.clone();
+            std::thread::spawn(move || {
+                forward_events_with_heartbeat(events, &wire, "s1", Duration::from_secs(60))
+            })
+        };
+        let thinking = |t: &str| EventData::ThinkingDelta(t.into());
+        bus.publish(AgentEvent::new(
+            crate::events::THINKING_DELTA,
+            thinking("hm"),
+        ));
+        bus.publish(AgentEvent::with_meta(
+            crate::events::THINKING_DELTA,
+            thinking("helper"),
+            -1,
+            "explorer:a".into(),
+        ));
+        bus.publish(AgentEvent::new(DONE, EventData::Done));
+        drop(bus);
+        assert_eq!(forward.join().unwrap(), None);
+
+        let updates: Vec<Value> = aus_rx
+            .try_iter()
+            .map(|m| m["params"]["update"].clone())
+            .collect();
+        assert_eq!(
+            updates,
+            [
+                json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "hm"}})
+            ]
+        );
     }
 
     /// Ausgabe, die der Test als rohe Zeilen mitliest (inkl. `\n`) — für den

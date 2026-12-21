@@ -74,7 +74,7 @@ The bookkeeping of the verify obligation (`verify_before_final`: `VERIFY_NUDGE`,
 
 ### Events decouple the loop from every frontend
 
-`src/events.rs`: the loop publishes typed `AgentEvent`s (`step`, `text_delta`, `tool_call`, `tool_result`, `plan`, `final`, `error`, `cancelled`, `done`, plus the Rust-only `structured`, `token_usage` and `background_result`). CLI, TUI and sub-agent forwarding are *just consumers* of the same stream — that is why adding a frontend never touches `agent.rs`. `EventData` is an enum (Python's `data: Any`), but the `type` strings stay identical to Python.
+`src/events.rs`: the loop publishes typed `AgentEvent`s (`step`, `text_delta`, `tool_call`, `tool_result`, `plan`, `final`, `error`, `cancelled`, `done`, plus the Rust-only `thinking_delta`, `structured`, `token_usage` and `background_result`). CLI, TUI and sub-agent forwarding are *just consumers* of the same stream — that is why adding a frontend never touches `agent.rs`. `EventData` is an enum (Python's `data: Any`), but the `type` strings stay identical to Python.
 
 `EventData::Plan` carries the structured `Vec<Step>`, not a pre-rendered string; each frontend renders it itself via `render_steps` (CLI multi-line, TUI single-line).
 

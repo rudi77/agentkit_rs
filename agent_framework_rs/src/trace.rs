@@ -148,17 +148,12 @@ impl TraceWriter {
         &self.path
     }
 
-    /// Hängt ein Ereignis als eine Zeile an und flusht.
+    /// Append and flush one line. Report failures on stderr so a full disk
+    /// cannot interrupt the run.
     ///
-    /// Fehler werden auf stderr gemeldet und dann verschluckt: der Trace ist ein
-    /// Beobachter. Eine volle Platte darf einen laufenden Auftrag nicht abbrechen.
-    ///
-    /// Einzige Ausnahme im Strom: `text_delta` wird NICHT geschrieben. Es ist
-    /// ein Ereignis PRO TOKEN, dessen Zeilen-Rahmen ein Vielfaches der Nutzlast
-    /// wiegt — und derselbe Text steht ohnehin gleich zweimal im Trace (als
-    /// `final` und im Kontext-Schnappschuss). Ein Trace darf nicht größer werden
-    /// als das Repo, das er beobachtet; das ist dieselbe Überlegung wie bei
-    /// [`MAX_TEXT_CHARS`], nur eine Ebene höher.
+    /// Skip per-token `text_delta` lines because the final answer and context
+    /// snapshot already contain that text. Keep `thinking_delta` because no
+    /// other event records it. The usual [`MAX_TEXT_CHARS`] limit applies.
     pub fn write_event(&self, ev: &AgentEvent) {
         if ev.etype == TEXT_DELTA {
             return;
@@ -338,5 +333,28 @@ mod tests {
         let delta = AgentEvent::new(TEXT_DELTA, EventData::TextDelta("To".to_string()));
         let strom: Value = serde_json::from_str(&stream_json_line(2, &delta).unwrap()).unwrap();
         assert_eq!(strom["type"], TEXT_DELTA);
+    }
+
+    /// Thinking is kept in the file, unlike `text_delta`: no other line holds it.
+    #[test]
+    fn thinking_delta_is_written() {
+        use std::hash::BuildHasher;
+        let nonce = std::collections::hash_map::RandomState::new().hash_one(std::process::id());
+        let dir = std::env::temp_dir().join(format!("agentkit-trace-thinking-{nonce:x}"));
+        let trace = TraceWriter::create(&dir).unwrap();
+        let event = AgentEvent::new(
+            crate::THINKING_DELTA,
+            EventData::ThinkingDelta("hm".to_string()),
+        );
+        let live: Value = serde_json::from_str(&stream_json_line(1, &event).unwrap()).unwrap();
+        assert_eq!(live["type"], "thinking_delta");
+        assert_eq!(live["data"]["thinking_delta"], "hm");
+        trace.write_event(&event);
+        let text = std::fs::read_to_string(trace.path()).unwrap();
+        let line: Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(line["etype"], crate::events::THINKING_DELTA);
+        assert_eq!(line["data"]["thinking_delta"], "hm");
+        drop(trace);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

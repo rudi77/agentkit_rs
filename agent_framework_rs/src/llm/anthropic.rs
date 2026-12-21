@@ -144,6 +144,11 @@ impl AnthropicLlm {
                 "type": "adaptive",
                 "block_binding": {"prefix_mismatch_behavior": "drop_block"},
             });
+            // Some models omit the text by default. Only streaming calls
+            // have a frontend to consume the summary.
+            if stream {
+                body["thinking"]["display"] = json!("summarized");
+            }
         }
         if let Some(effort) = &self.effort {
             body["output_config"]["effort"] = json!(effort);
@@ -211,6 +216,7 @@ impl Llm for AnthropicLlm {
         let resp = self.request().send_json(body).map_err(describe_error)?;
         let lines = BufReader::new(resp.into_reader()).lines();
         let mut state = StreamState {
+            show_thinking: self.thinking,
             replay: self.replay.clone(),
             prefix: prefix_hash(messages),
             ..StreamState::default()
@@ -508,6 +514,9 @@ fn push_block(out: &mut Vec<Value>, role: &str, block: Value) {
 /// Zustand eines laufenden SSE-Streams.
 #[derive(Default)]
 struct StreamState {
+    /// Only expose summaries we requested. A proxy may return thinking
+    /// even for models where adaptive thinking is disabled.
+    show_thinking: bool,
     /// Die Blöcke der Antwort, wie sie ankommen (Index = `index` des Ereignisses).
     blocks: Vec<Value>,
     /// Die Teil-JSONs der `tool_use`-Blöcke, bis `content_block_stop` sie parst.
@@ -558,6 +567,7 @@ impl StreamState {
                             name: block["name"].as_str().map(String::from),
                             arguments: None,
                         }],
+                        thinking: None,
                     },
                     usage: None,
                     truncated: false,
@@ -578,8 +588,10 @@ impl StreamState {
                         Ok(Some(Chunk::text(t)))
                     }
                     "thinking_delta" => {
-                        append(block, "thinking", d["thinking"].as_str().unwrap_or(""));
-                        Ok(None)
+                        let t = d["thinking"].as_str().unwrap_or("");
+                        append(block, "thinking", t);
+                        let visible = self.show_thinking && block["type"] == "thinking";
+                        Ok((visible && !t.is_empty()).then(|| Chunk::thinking(t)))
                     }
                     "signature_delta" => {
                         append(block, "signature", d["signature"].as_str().unwrap_or(""));
@@ -597,6 +609,7 @@ impl StreamState {
                                     name: None,
                                     arguments: Some(part.to_string()),
                                 }],
+                                thinking: None,
                             },
                             usage: None,
                             truncated: false,
@@ -1191,5 +1204,76 @@ mod tests {
         // A retry would have ended with a connect error: the server is gone.
         assert!(err.starts_with("HTTP 400"), "{err}");
         server.join().unwrap();
+    }
+
+    /// `thinking_delta` is shown as a thinking chunk (an empty one is not) and
+    /// still kept in the block that goes back on the next request.
+    #[test]
+    fn thinking_delta_is_shown_and_kept_for_replay() {
+        let mut state = StreamState {
+            show_thinking: true,
+            ..StreamState::default()
+        };
+        let out = feed(
+            &mut state,
+            &[
+                json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+                json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "Let me "}}),
+                json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": ""}}),
+                json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "check."}}),
+            ],
+        );
+        let shown: Vec<String> = out
+            .into_iter()
+            .filter_map(|r| r.unwrap())
+            .map(|c| {
+                assert!(c.delta.content.is_none() && c.delta.tool_calls.is_empty());
+                c.delta.thinking.unwrap()
+            })
+            .collect();
+        assert_eq!(shown, ["Let me ", "check."]);
+        assert_eq!(state.blocks[0]["thinking"], "Let me check.");
+    }
+
+    /// The same stream can come from a proxy regardless of the model. Only
+    /// requested summaries are visible and signatures stay in the adapter.
+    #[test]
+    fn stream_only_exposes_requested_thinking() {
+        let mut events = thinking_answer("signature", "Answer");
+        events.insert(
+            1,
+            json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "Summary"}}),
+        );
+        events.insert(
+            7,
+            json!({"type": "content_block_start", "index": 2,
+            "content_block": {"type": "redacted_thinking", "data": "opaque"}}),
+        );
+        events.insert(8, json!({"type": "content_block_stop", "index": 2}));
+        for (model, expected) in [
+            ("claude-opus-5", Some("Summary")),
+            ("claude-haiku-4-5", None),
+        ] {
+            let sse = events.iter().map(|ev| format!("data: {ev}\n\n")).collect();
+            let (root, server) = crate::llm::test_server::serve_once("text/event-stream", sse);
+            let llm = AnthropicLlm::new("k", model).with_base_url(root.trim_end_matches("/v1"));
+            let chunks = llm
+                .stream(&[json!({"role": "user", "content": "hi"})], None)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            let (_, request) = server.join().unwrap();
+            assert_eq!(chunks[0].delta.thinking.as_deref(), expected);
+            assert_eq!(chunks.len(), 2 + usize::from(expected.is_some()));
+            assert_eq!(
+                chunks[chunks.len() - 2].delta.content.as_deref(),
+                Some("Answer")
+            );
+            assert_eq!(
+                request["thinking"]["display"].as_str(),
+                expected.map(|_| "summarized")
+            );
+        }
     }
 }

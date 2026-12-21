@@ -8874,3 +8874,49 @@ fn abgeschnittene_grosse_tool_argumente_bleiben_gueltiges_json() {
     let v: Value = serde_json::from_str(gespeichert).expect("gültiges JSON");
     assert!(v["truncated_arguments"].is_string());
 }
+
+/// Thinking chunks become `thinking_delta` events in stream order, before the
+/// answer, with the run's envelope. They are shown only: neither the final
+/// answer nor the history carries them.
+#[test]
+fn thinking_is_emitted_but_never_kept() {
+    let llm = Arc::new(FakeLlm::new(vec![vec![
+        Chunk::thinking("Weighing "),
+        Chunk::thinking("options."),
+        Chunk::thinking(""),
+        Chunk::text("Done."),
+    ]]));
+    let mut agent = Agent::builder(llm).strategy(Strategy::Plain).build();
+    let bus = EventBus::new();
+    let rx = bus.subscribe();
+    let answer = agent.run_on_bus("decide", &bus, 3, None, "lead");
+
+    assert_eq!(answer, "Done.");
+    let streamed: Vec<(String, String)> = rx
+        .try_iter()
+        .filter_map(|ev| {
+            assert_eq!((ev.task_id, ev.source.as_str()), (3, "lead"), "{ev:?}");
+            if ev.etype == agentkit::THINKING_DELTA {
+                assert!(ev.text().is_none());
+            }
+            match ev.data {
+                EventData::ThinkingDelta(t) | EventData::TextDelta(t) => {
+                    Some((ev.etype.to_string(), t))
+                }
+                _ => None,
+            }
+        })
+        .collect();
+    let thinking = agentkit::THINKING_DELTA.to_string();
+    assert_eq!(
+        streamed,
+        [
+            (thinking.clone(), "Weighing ".to_string()),
+            (thinking, "options.".to_string()),
+            (TEXT_DELTA.to_string(), "Done.".to_string()),
+        ],
+        "empty thinking chunks are dropped"
+    );
+    let history = serde_json::to_string(&agent.memory.messages).unwrap();
+    assert!(!history.contains("Weighing"), "{history}");
+}

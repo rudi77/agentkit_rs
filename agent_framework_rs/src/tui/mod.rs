@@ -56,8 +56,8 @@ use self::input::{
 use self::markdown::{
     args_kurz, bericht_zeilen, context_lines, ergebnis_kurz, error_line, help_lines,
     nachrichten_zeilen, note_line, plan_fortschritt_line, plan_lines, render_markdown_block,
-    session_lines, shell_output_lines, step_line, tool_line, toolcall_lines, toolresult_lines,
-    turn_lines, user_lines, ToolStatus,
+    session_lines, shell_output_lines, step_line, thinking_lines, tool_line, toolcall_lines,
+    toolresult_lines, turn_lines, user_lines, ToolStatus,
 };
 use self::render::{draw_app, APPROVAL_CHOICES};
 use self::theme::{bold, fg, Theme, ThemeKind};
@@ -778,6 +778,13 @@ pub(crate) struct App {
     plan_schritte: Vec<String>,
     assistant_start: Option<(usize, usize)>,
     assistant_buf: String,
+    /// An intervening thought starts a new paragraph only in the detailed view.
+    detail_text_offset: usize,
+    /// Start and length of the open thinking block in `detail_lines`, and its
+    /// text so far. Thinking shows only in the detailed view (`Ctrl+O`), so the
+    /// compact transcript keeps its layout.
+    thinking_block: Option<(usize, usize)>,
+    thinking_buf: String,
 
     pub scroll: usize,
     pub follow: bool,
@@ -878,6 +885,9 @@ impl App {
             plan_schritte: Vec::new(),
             assistant_start: None,
             assistant_buf: String::new(),
+            detail_text_offset: 0,
+            thinking_block: None,
+            thinking_buf: String::new(),
             scroll: 0,
             follow: true,
             last_viewport_h: 20,
@@ -2800,6 +2810,11 @@ impl App {
                     self.stream_text(&t);
                 }
             }
+            EventData::ThinkingDelta(t) => {
+                if !fremd {
+                    self.stream_thinking(&t);
+                }
+            }
             EventData::Final(t) => {
                 let ist_plan = self.pending_plan.as_ref().is_some_and(|(_, p)| *p == t);
                 if !fremd && !ist_plan && self.assistant_start.is_none() && !t.is_empty() {
@@ -2918,7 +2933,40 @@ impl App {
         &mut self.aktiv[i]
     }
 
+    /// Appends to the open thinking block in the detailed view, or opens one.
+    ///
+    /// Only redraw a block at the tail. A sub-agent may have added lines
+    /// since the previous delta. Keep the compact answer open across thoughts
+    /// so Markdown stays intact and Final does not print the answer again.
+    fn stream_thinking(&mut self, t: &str) {
+        let len = self.detail_lines.len();
+        let start = match self.thinking_block {
+            Some((start, n)) if start + n == len => start,
+            _ => {
+                self.thinking_buf.clear();
+                len
+            }
+        };
+        self.thinking_buf.push_str(t);
+        self.detail_lines.truncate(start);
+        let lines = thinking_lines(&self.thinking_buf, &self.theme);
+        self.thinking_block = Some((start, lines.len()));
+        self.detail_lines.extend(lines);
+    }
+
+    fn end_thinking(&mut self) {
+        self.thinking_block = None;
+        self.thinking_buf.clear();
+    }
+
     fn stream_text(&mut self, t: &str) {
+        if self.thinking_block.is_some() {
+            if let Some((_, detail_start)) = &mut self.assistant_start {
+                *detail_start = self.detail_lines.len();
+                self.detail_text_offset = self.assistant_buf.len();
+            }
+        }
+        self.end_thinking();
         if self.assistant_start.is_none() {
             self.assistant_start = Some((self.lines.len(), self.detail_lines.len()));
             self.assistant_buf.clear();
@@ -2927,13 +2975,24 @@ impl App {
         self.rerender_assistant();
     }
 
-    /// Rendert die laufende Antwort im Antigravity-Stil: erste Zeile mit `✦ `,
-    /// alle Folgezeilen sauber um 4 Spalten ausgerichtet.
     fn rerender_assistant(&mut self) {
         let Some((start, detail_start)) = self.assistant_start else {
             return;
         };
-        let raw_block = render_markdown_block(&self.assistant_buf, &self.theme);
+        let block = self.answer_lines(&self.assistant_buf);
+        self.lines.truncate(start);
+        self.detail_lines.truncate(detail_start);
+        if self.detail_text_offset == 0 {
+            self.detail_lines.extend(block.iter().cloned());
+        } else {
+            let tail = self.answer_lines(&self.assistant_buf[self.detail_text_offset..]);
+            self.detail_lines.extend(tail);
+        }
+        self.lines.extend(block);
+    }
+
+    fn answer_lines(&self, text: &str) -> Vec<Line<'static>> {
+        let raw_block = render_markdown_block(text, &self.theme);
         let mut block: Vec<Line<'static>> = Vec::with_capacity(raw_block.len());
         for (i, mut line) in raw_block.into_iter().enumerate() {
             let mut spans = if i == 0 {
@@ -2944,15 +3003,14 @@ impl App {
             spans.append(&mut line.spans);
             block.push(Line::from(spans));
         }
-        self.lines.truncate(start);
-        self.detail_lines.truncate(detail_start);
-        self.detail_lines.extend(block.iter().cloned());
-        self.lines.extend(block);
+        block
     }
 
     fn end_assistant(&mut self) {
         self.assistant_start = None;
         self.assistant_buf.clear();
+        self.detail_text_offset = 0;
+        self.end_thinking();
     }
 
     fn push(&mut self, line: Line<'static>) {
@@ -4155,6 +4213,58 @@ done"#;
         app.on_mcp_key(KeyCode::Enter);
         assert_eq!(app.mcp_tool_sel, Some(0));
         assert!(!app.mcp_dirty);
+    }
+
+    /// Thinking shows only in the detailed view, as one block that grows with
+    /// each delta; the compact transcript keeps its layout. A helper's
+    /// thinking is not shown, like its text.
+    #[test]
+    fn thinking_streams_into_the_detailed_view_only() {
+        let mut app = app_bereit();
+        let (ab, detail_ab) = (app.lines.len(), app.detail_lines.len());
+        let thinking = |t: &str, source: &str| {
+            AgentEvent::with_meta(
+                crate::events::THINKING_DELTA,
+                EventData::ThinkingDelta(t.to_string()),
+                0,
+                source.to_string(),
+            )
+        };
+        app.apply_event(thinking("Let me\n", ""));
+        app.apply_event(thinking("check.", ""));
+        app.apply_event(thinking("ignored", "explorer:a"));
+        assert_eq!(app.lines.len(), ab);
+        let detail: Vec<String> = app.detail_lines[detail_ab..].iter().map(text_of).collect();
+        assert_eq!(detail, ["  ∴ Let me", "    check."]);
+
+        app.apply_event(AgentEvent::new(
+            crate::events::TEXT_DELTA,
+            EventData::TextDelta("Answer".to_string()),
+        ));
+        assert_eq!(app.lines.len(), ab + 1);
+        assert!(text_of(&app.lines[ab]).contains("Answer"));
+        assert_eq!(app.detail_lines.len(), detail_ab + 3);
+        assert!(text_of(&app.detail_lines[detail_ab + 2]).contains("Answer"));
+
+        // After the answer a new thinking block starts; the answer stays.
+        app.apply_event(thinking("again", ""));
+        assert_eq!(app.detail_lines.len(), detail_ab + 4);
+        assert!(text_of(&app.detail_lines[detail_ab + 2]).contains("Answer"));
+        assert_eq!(text_of(&app.detail_lines[detail_ab + 3]), "  ∴ again");
+        app.apply_event(AgentEvent::new(
+            crate::TEXT_DELTA,
+            EventData::TextDelta(" continued".into()),
+        ));
+        app.apply_event(thinking("last", ""));
+        app.apply_event(AgentEvent::new(
+            crate::FINAL,
+            EventData::Final("Answer continued".into()),
+        ));
+        assert_eq!(app.lines.len(), ab + 1);
+        assert!(text_of(&app.lines[ab]).contains("Answer continued"));
+        assert_eq!(app.detail_lines.len(), detail_ab + 6);
+        assert!(text_of(&app.detail_lines[detail_ab + 4]).contains("continued"));
+        assert_eq!(text_of(&app.detail_lines[detail_ab + 5]), "  ∴ last");
     }
 
     #[test]

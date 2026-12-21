@@ -25,6 +25,10 @@ pub struct ToolCallDelta {
 pub struct Delta {
     pub content: Option<String>,
     pub tool_calls: Vec<ToolCallDelta>,
+    /// A piece of the model's visible thinking (see
+    /// [`crate::EventData::ThinkingDelta`]). Display only: the loop never
+    /// writes it into the history.
+    pub thinking: Option<String>,
 }
 
 /// Token-Verbrauch EINES Modell-Calls, wie der Provider ihn meldet.
@@ -78,10 +82,22 @@ impl Chunk {
         Chunk {
             delta: Delta {
                 content: Some(s.to_string()),
-                tool_calls: Vec::new(),
+                ..Delta::default()
             },
             usage: None,
             truncated: false,
+        }
+    }
+
+    /// A chunk with a piece of the model's thinking (provider adapters,
+    /// tests, fake models).
+    pub fn thinking(s: &str) -> Self {
+        Chunk {
+            delta: Delta {
+                thinking: Some(s.to_string()),
+                ..Delta::default()
+            },
+            ..Chunk::default()
         }
     }
 
@@ -107,6 +123,7 @@ impl Chunk {
                     name: name.map(String::from),
                     arguments: arguments.map(String::from),
                 }],
+                thinking: None,
             },
             usage: None,
             truncated: false,
@@ -701,6 +718,11 @@ mod openai {
         response_format: Option<Value>,
         request_options: RequestOptions,
         reasoning_effort: Option<(String, &'static str)>,
+        /// `reasoning.summary` for the Responses API (`OPENAI_REASONING_SUMMARY`,
+        /// e.g. `auto`). Opt-in: some accounts must be verified before they may
+        /// request summaries and get a 400 otherwise. Not part of
+        /// [`Llm::cache_identity`]: it changes what is shown, not the answer.
+        reasoning_summary: Option<String>,
         /// Gesetzt, sobald der Endpunkt Function-Tools nur ohne Reasoning annimmt
         /// (siehe [`Failure::names_effort_400`]); ab dann geht `reasoning_effort: "none"` mit.
         no_reasoning: AtomicBool,
@@ -727,6 +749,7 @@ mod openai {
                 response_format: None,
                 request_options: RequestOptions::default(),
                 reasoning_effort: None,
+                reasoning_summary: None,
                 no_reasoning: AtomicBool::new(false),
                 wire: WireApi::Chat,
                 switched_to_responses: AtomicBool::new(false),
@@ -855,6 +878,10 @@ mod openai {
         fn with_env_settings(mut self) -> Result<Self, String> {
             let effort = std::env::var("OPENAI_REASONING_EFFORT").ok();
             self.set_reasoning_effort(effort.as_deref(), "OPENAI_REASONING_EFFORT");
+            self.reasoning_summary = std::env::var("OPENAI_REASONING_SUMMARY")
+                .ok()
+                .map(|s| s.trim().to_owned())
+                .filter(|s| !s.is_empty());
             self.request_options = RequestOptions::from_env()?;
             Ok(self)
         }
@@ -910,6 +937,9 @@ mod openai {
                     self.response_format.as_ref(),
                     stream,
                 );
+                if let Some(summary) = self.reasoning_summary.as_ref().filter(|_| stream) {
+                    body["reasoning"]["summary"] = json!(summary);
+                }
                 self.request_options.apply(&mut body, wire);
                 return body;
             }
@@ -1252,10 +1282,19 @@ mod openai {
             delta: Delta {
                 content: delta["content"].as_str().map(String::from),
                 tool_calls,
+                thinking: chat_reasoning(delta),
             },
             usage: parse_usage(&v["usage"]),
             truncated: v["choices"][0]["finish_reason"] == "length",
         }
+    }
+
+    /// Compatible servers use either spelling and may send both fields.
+    fn chat_reasoning(delta: &Value) -> Option<String> {
+        ["reasoning_content", "reasoning"]
+            .iter()
+            .find_map(|key| delta[*key].as_str().filter(|s| !s.is_empty()))
+            .map(String::from)
     }
 
     /// Das `usage`-Objekt eines OpenAI-Chunks (kommt mit `include_usage` im
@@ -2313,6 +2352,42 @@ mod openai {
             let out = chunks_aus(&[r#"data: {"choices":[{"delta":{"content":"A"}}]}"#]);
             assert_eq!(out.len(), 2);
             assert!(out[1].as_ref().unwrap_err().contains("ohne '[DONE]'"));
+        }
+
+        /// Compatible servers send reasoning as `reasoning_content` or
+        /// `reasoning`; both become thinking, never answer text.
+        #[test]
+        fn chat_reasoning_fields_become_thinking() {
+            let c = parse_delta(r#"{"choices":[{"delta":{"reasoning_content":"hm"}}]}"#).unwrap();
+            assert_eq!(c.delta.thinking.as_deref(), Some("hm"));
+            assert!(c.delta.content.is_none());
+            let c = parse_delta(r#"{"choices":[{"delta":{"reasoning_content":"","reasoning":"so","content":"A"}}]}"#).unwrap();
+            assert_eq!(c.delta.content.as_deref(), Some("A"));
+            assert_eq!(c.delta.thinking.as_deref(), Some("so"));
+            let c = parse_delta(r#"{"choices":[{"delta":{"content":"A"}}]}"#).unwrap();
+            assert!(c.delta.thinking.is_none());
+        }
+
+        /// `OPENAI_REASONING_SUMMARY` asks the Responses API for summaries,
+        /// next to an effort if there is one; Chat Completions never gets it.
+        #[test]
+        fn reasoning_summary_goes_only_to_the_responses_api() {
+            let mut llm = responses(OpenAiLlm::openai("k", "m"));
+            assert!(llm.body(&[], None, true).get("reasoning").is_none());
+            llm.reasoning_summary = Some("auto".into());
+            assert!(llm.body(&[], None, false).get("reasoning").is_none());
+            assert_eq!(
+                llm.body(&[], None, true)["reasoning"],
+                json!({"summary": "auto"})
+            );
+            llm.set_reasoning_effort(Some("high"), "--reasoning-effort");
+            assert_eq!(
+                llm.body(&[], None, true)["reasoning"],
+                json!({"effort": "high", "summary": "auto"})
+            );
+            let mut chat = OpenAiLlm::openai("k", "m");
+            chat.reasoning_summary = Some("auto".into());
+            assert!(chat.body(&[], None, true).get("reasoning").is_none());
         }
     }
 }
