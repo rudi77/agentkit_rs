@@ -510,7 +510,7 @@ pub(crate) mod tests {
                     reader.read_exact(&mut body).unwrap();
                     let seen = Seen {
                         headers,
-                        body: serde_json::from_slice(&body).unwrap(),
+                        body: serde_json::from_slice(&body).unwrap_or(Value::Null),
                     };
                     log.lock().unwrap().push(seen.clone());
                     let Reply(status, extra, text) = answer(&seen);
