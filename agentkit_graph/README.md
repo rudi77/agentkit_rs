@@ -245,9 +245,14 @@ jeder Sitzung wieder. Drei Regeln folgen daraus:
 ## Verlernen
 
 The model retracts, the human deletes. `agentkit graph forget <ID>` removes a claim for
-good, `merge` joins two entities, `rename` renames one, and `doctor` checks the bundles
-for inconsistencies. These interventions ask first, run only at a terminal and rewrite
-the whole bundle (`GraphStore::rewrite`).
+good; given an entity ID (`E-…`) it removes the entity with every claim that has it as
+subject or object. Either way, sources and other entities that nothing else uses go
+too, and `superseded_by` links to a deleted claim are cleared. `forget` first lists the
+claims and entities that go; `forget <ID> --dry-run` prints only that list and changes
+nothing, so it also works without a terminal. `merge` joins two entities, `rename`
+renames one, and `doctor` checks the bundles for inconsistencies. These interventions
+ask first, run only at a terminal and rewrite the whole bundle (`GraphStore::rewrite`).
+There is no tool for them: deleting stays with the human.
 
 Opening a bundle stays strict: one unreadable document (empty, truncated, invalid
 frontmatter) makes `load` fail with its path, so nothing is silently dropped from the

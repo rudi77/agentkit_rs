@@ -5,14 +5,15 @@
 //! Executable reicht nur durch — Verzeichnisse, wer der Mensch ist und wie man
 //! ihn fragt. Dadurch ist das Verb ohne Terminal testbar.
 
+use std::collections::HashSet;
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::access::GraphAccess;
 use crate::federation::{GraphFederation, USER_PREFIX};
-use crate::model::{Actor, ClaimStatus, GraphClaim, GraphLayer};
-use crate::store::{GraphIndex, GraphStore};
+use crate::model::{Actor, ClaimStatus, GraphClaim, GraphLayer, GraphRevision};
+use crate::store::{GraphIndex, GraphOp, GraphStore};
 
 pub const HELP: &str = "\
 agentkit graph — den Wissensgraphen als Mensch ansehen und pflegen
@@ -24,7 +25,11 @@ Aufruf:
                                      des Benutzer-Wissens; --all: auch
                                      Vorläufiges, Ersetztes, Zurückgezogenes)
   agentkit graph show <ID>           Eine Aussage mit ihren Quellen
-  agentkit graph forget <ID>         Aussage ENDGÜLTIG löschen
+  agentkit graph forget <ID> [--dry-run]
+                                     Delete a claim (C-…) PERMANENTLY, or an
+                                     entity (E-…) with every claim about it.
+                                     Lists what goes first; --dry-run only
+                                     lists it and changes nothing.
   agentkit graph merge <VON> <NACH>  Entity VON in Entity NACH zusammenführen
   agentkit graph rename <ID> <NAME>  Entity umbenennen (alter Name bleibt Alias)
   agentkit graph doctor [--repair]   Check the bundles for inconsistencies and
@@ -75,7 +80,8 @@ pub fn dispatch(args: &[String], cli: &mut GraphCli, out: &mut dyn Write) -> Res
             out,
         ),
         ["show", id] => show(id, cli, out),
-        ["forget", id] => forget(id, cli, out),
+        ["forget", id] => forget(id, false, cli, out),
+        ["forget", id, "--dry-run"] | ["forget", "--dry-run", id] => forget(id, true, cli, out),
         ["merge", from, into] => merge(from, into, cli, out),
         ["rename", id, name @ ..] if !name.is_empty() => rename(id, &name.join(" "), cli, out),
         ["doctor"] => doctor(cli, false, out),
@@ -243,23 +249,76 @@ fn ask(cli: &mut GraphCli, frage: &str) -> Result<(), String> {
     }
 }
 
-fn forget(id: &str, cli: &mut GraphCli, out: &mut dyn Write) -> Result<(), String> {
+/// Deletes a claim, or an entity with its claims. The listing comes from the
+/// same edit that runs afterwards, so it names exactly what goes.
+fn forget(id: &str, dry_run: bool, cli: &mut GraphCli, out: &mut dyn Write) -> Result<(), String> {
     let (store, local) = store_for(cli, id)?;
     let index = store.snapshot();
-    let claim = index
-        .claim(local)
-        .ok_or_else(|| format!("Aussage '{}' gibt es nicht", id.trim()))?;
+    let is_claim = index.claim(local).is_some();
+    if !is_claim && index.entity(local).is_none() {
+        return Err(format!("no claim or entity '{}'", id.trim()));
+    }
+    let edit = |index: &GraphIndex, revision: GraphRevision| {
+        if is_claim {
+            crate::maintain::forget_claim(index, local, revision)
+        } else {
+            crate::maintain::forget_entity(index, local, revision)
+        }
+    };
+    let after = edit(&index, index.revision()).map_err(|e| e.to_string())?;
+    let listing = removal_listing(&index, &after, prefix_of(id));
+    if dry_run {
+        return writeln!(out, "Would delete (dry run, nothing changed):\n{listing}").map_err(io);
+    }
     ask(
         cli,
         &format!(
-            "{}\nDiese Aussage ENDGÜLTIG löschen? (Zurückziehen mit Grund ließe sie als Evidenz stehen.)",
-            claim_line(&index, claim, prefix_of(id))
+            "{listing}\nDelete these records PERMANENTLY? (Retracting a claim with a reason would keep it as evidence.)"
         ),
     )?;
-    store
-        .rewrite(|index, revision| crate::maintain::forget_claim(index, local, revision))
-        .map_err(|e| e.to_string())?;
-    writeln!(out, "Gelöscht: {}.", id.trim()).map_err(io)
+    store.rewrite(edit).map_err(|e| e.to_string())?;
+    writeln!(out, "Deleted: {}.", id.trim()).map_err(io)
+}
+
+/// Claims and entities of `index` that `after` no longer contains.
+fn removal_listing(index: &GraphIndex, after: &[GraphOp], prefix: &str) -> String {
+    let mut kept_claims = HashSet::new();
+    let mut kept_entities = HashSet::new();
+    for op in after {
+        match op {
+            GraphOp::Claim(c) => kept_claims.insert(c.id.as_str()),
+            GraphOp::Entity(e) => kept_entities.insert(e.id.as_str()),
+            _ => false,
+        };
+    }
+    let claims: Vec<String> = index
+        .claims()
+        .filter(|c| !kept_claims.contains(c.id.as_str()))
+        .map(|c| format!("  {}", claim_line(index, c, prefix)))
+        .collect();
+    let entities: Vec<String> = index
+        .entities()
+        .filter(|e| !kept_entities.contains(e.id.as_str()))
+        .map(|e| {
+            format!(
+                "  [{prefix}{}] {} ({}, {}@{})",
+                e.id, e.canonical_name, e.entity_type, e.layer, e.scope
+            )
+        })
+        .collect();
+    let section = |title: &str, lines: &[String]| {
+        let mut text = format!("{title} ({}):", lines.len());
+        for line in lines {
+            text.push('\n');
+            text.push_str(line);
+        }
+        text
+    };
+    format!(
+        "{}\n{}",
+        section("Claims", &claims),
+        section("Entities", &entities)
+    )
 }
 
 fn merge(from: &str, into: &str, cli: &mut GraphCli, out: &mut dyn Write) -> Result<(), String> {
