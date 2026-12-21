@@ -5,7 +5,7 @@
 //! Events und Sub-Agents deterministisch testen — und die Benchmarks messen reinen
 //! Framework-Overhead statt Netzwerklatenz.
 
-use crate::llm::{chunk_stream, Chunk, ChunkStream, Llm, Message};
+use crate::llm::{chunk_stream, Chunk, ChunkStream, Llm, Message, Usage};
 use serde_json::Value;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Mutex;
@@ -23,6 +23,8 @@ pub struct FakeLlm {
     complete_reply: String,
     /// Anzahl der `complete()`-Aufrufe (z. B. Compaction/Fact-Extraction).
     completes: AtomicUsize,
+    /// What `complete_with_usage()` reports per call; `None` = no usage.
+    complete_usage: Option<Usage>,
 }
 
 impl FakeLlm {
@@ -34,7 +36,15 @@ impl FakeLlm {
             seen_completes: Mutex::new(Vec::new()),
             complete_reply: "komprimierte Zusammenfassung".to_string(),
             completes: AtomicUsize::new(0),
+            complete_usage: None,
         }
+    }
+
+    /// Every `complete()` call reports `usage` (via
+    /// [`Llm::complete_with_usage`]), like a provider that meters its replies.
+    pub fn with_complete_usage(mut self, usage: Usage) -> Self {
+        self.complete_usage = Some(usage);
+        self
     }
 
     /// Anzahl bisher konsumierter Turns.
@@ -57,6 +67,15 @@ impl Llm for FakeLlm {
             content: Some(self.complete_reply.clone()),
             tool_calls: Vec::new(),
         })
+    }
+
+    fn complete_with_usage(
+        &self,
+        messages: &[Value],
+        tools: Option<&[Value]>,
+    ) -> Result<(Message, Option<Usage>), String> {
+        self.complete(messages, tools)
+            .map(|m| (m, self.complete_usage))
     }
 
     fn stream(&self, messages: &[Value], _tools: Option<&[Value]>) -> Result<ChunkStream, String> {

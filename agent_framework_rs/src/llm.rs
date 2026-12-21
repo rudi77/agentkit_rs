@@ -165,6 +165,20 @@ pub trait Llm: Send + Sync {
     /// Ein Call -> EINE fertige `Message` (mit `content` und `tool_calls`).
     fn complete(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<Message, String>;
 
+    /// Like [`Llm::complete`], plus the usage the provider reported for this
+    /// call. Compaction and fact extraction call this, so their tokens reach
+    /// the same `token_usage` events and totals as streamed calls.
+    ///
+    /// Default: `complete()` without usage, for models that report none.
+    /// Wrappers must forward it, or the usage of the wrapped model is lost.
+    fn complete_with_usage(
+        &self,
+        messages: &[Value],
+        tools: Option<&[Value]>,
+    ) -> Result<(Message, Option<Usage>), String> {
+        self.complete(messages, tools).map(|m| (m, None))
+    }
+
     /// Derselbe Call streamend -> Iterator über Chunks (Deltas).
     fn stream(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<ChunkStream, String>;
 
@@ -226,6 +240,14 @@ impl SwitchLlm {
 impl Llm for SwitchLlm {
     fn complete(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<Message, String> {
         self.aktuell().complete(messages, tools)
+    }
+
+    fn complete_with_usage(
+        &self,
+        messages: &[Value],
+        tools: Option<&[Value]>,
+    ) -> Result<(Message, Option<Usage>), String> {
+        self.aktuell().complete_with_usage(messages, tools)
     }
 
     fn stream(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<ChunkStream, String> {
@@ -1284,13 +1306,21 @@ mod openai {
         }
 
         fn complete(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<Message, String> {
+            self.complete_with_usage(messages, tools).map(|(m, _)| m)
+        }
+
+        fn complete_with_usage(
+            &self,
+            messages: &[Value],
+            tools: Option<&[Value]>,
+        ) -> Result<(Message, Option<Usage>), String> {
             let (resp, wire) =
                 crate::agent::retry_request(crate::agent::DEFAULT_RETRY_BACKOFF_MS, || {
                     self.send(messages, tools, false)
                 })?;
             let v: Value = resp.into_json().map_err(|e| e.to_string())?;
             if wire == WireApi::Responses {
-                return responses::message(&v);
+                return responses::message(&v).map(|m| (m, responses::parse_usage(&v["usage"])));
             }
             // Same contract as the stream: an `error` object in a 200 body or
             // `finish_reason: "content_filter"` is a failure, not an empty answer
@@ -1299,10 +1329,11 @@ mod openai {
                 return Err(e);
             }
             let msg = &v["choices"][0]["message"];
-            Ok(Message {
+            let reply = Message {
                 content: msg["content"].as_str().map(String::from),
                 tool_calls: msg["tool_calls"].as_array().cloned().unwrap_or_default(),
-            })
+            };
+            Ok((reply, parse_usage(&v["usage"])))
         }
 
         fn stream(
@@ -1655,6 +1686,55 @@ mod openai {
             let (path, body) = server.join().unwrap();
             assert_eq!(path, "/v1/chat/completions");
             assert_eq!(body["messages"][0]["content"], "Hallo");
+        }
+
+        /// `complete_with_usage` reads the usage of both reply shapes, in the
+        /// same fields the stream reads.
+        #[test]
+        fn complete_with_usage_reads_usage_of_both_wires() {
+            let reply = json!({
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": "R"}]}],
+                "usage": {"input_tokens": 30, "output_tokens": 4, "input_tokens_details": {"cached_tokens": 20}},
+            });
+            let (root, server) = serve_once("application/json", reply.to_string());
+            let llm = responses(OpenAiLlm::compatible(&root, "", "m"));
+            let (msg, usage) = llm.complete_with_usage(&ask(), None).unwrap();
+            server.join().unwrap();
+            assert_eq!(msg.content.as_deref(), Some("R"));
+            assert_eq!(
+                usage,
+                Some(Usage {
+                    input_tokens: 30,
+                    output_tokens: 4,
+                    cached_input_tokens: 20,
+                })
+            );
+
+            let reply = json!({
+                "choices": [{"message": {"content": "C"}}],
+                "usage": {"prompt_tokens": 120, "completion_tokens": 7, "prompt_tokens_details": {"cached_tokens": 100}},
+            });
+            let (root, server) = serve_once("application/json", reply.to_string());
+            let llm = OpenAiLlm::compatible(&root, "", "m");
+            let (msg, usage) = llm.complete_with_usage(&ask(), None).unwrap();
+            server.join().unwrap();
+            assert_eq!(msg.content.as_deref(), Some("C"));
+            assert_eq!(
+                usage,
+                Some(Usage {
+                    input_tokens: 120,
+                    output_tokens: 7,
+                    cached_input_tokens: 100,
+                })
+            );
+
+            // A server without usage: no usage, no error.
+            let reply = json!({"choices": [{"message": {"content": "C"}}]});
+            let (root, server) = serve_once("application/json", reply.to_string());
+            let llm = OpenAiLlm::compatible(&root, "", "m");
+            let (_, usage) = llm.complete_with_usage(&ask(), None).unwrap();
+            server.join().unwrap();
+            assert_eq!(usage, None);
         }
 
         /// `complete` retries a transient status like the stream path does.

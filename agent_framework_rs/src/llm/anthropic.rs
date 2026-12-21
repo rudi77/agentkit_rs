@@ -178,6 +178,14 @@ impl Llm for AnthropicLlm {
     }
 
     fn complete(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<Message, String> {
+        self.complete_with_usage(messages, tools).map(|(m, _)| m)
+    }
+
+    fn complete_with_usage(
+        &self,
+        messages: &[Value],
+        tools: Option<&[Value]>,
+    ) -> Result<(Message, Option<Usage>), String> {
         let body = self.body(messages, tools, false);
         let resp = crate::agent::retry_request(crate::agent::DEFAULT_RETRY_BACKOFF_MS, || {
             self.request()
@@ -191,10 +199,11 @@ impl Llm for AnthropicLlm {
         let blocks = v["content"].as_array().cloned().unwrap_or_default();
         let (text, tool_calls) = openai_view(&blocks);
         remember_blocks(&self.replay, prefix_hash(messages), &blocks);
-        Ok(Message {
+        let reply = Message {
             content: Some(text),
             tool_calls,
-        })
+        };
+        Ok((reply, v["usage"].is_object().then(|| usage_of(&v["usage"]))))
     }
 
     fn stream(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<ChunkStream, String> {
@@ -512,20 +521,26 @@ struct StreamState {
     prefix: u64,
 }
 
+/// An Anthropic `usage` object as [`Usage`]; missing fields count as 0.
+fn usage_of(u: &Value) -> Usage {
+    let n = |k: &str| u[k].as_u64().unwrap_or(0);
+    // `input_tokens` ist nur der ungecachte Rest; die Summe aller drei ist der
+    // ganze Prompt.
+    Usage {
+        input_tokens: n("input_tokens")
+            + n("cache_creation_input_tokens")
+            + n("cache_read_input_tokens"),
+        output_tokens: n("output_tokens"),
+        cached_input_tokens: n("cache_read_input_tokens"),
+    }
+}
+
 impl StreamState {
     /// Ein SSE-Ereignis verarbeiten. `Ok(Some)` = ein Chunk für den Loop.
     fn handle(&mut self, ev: &Value) -> Result<Option<Chunk>, String> {
         match ev["type"].as_str().unwrap_or("") {
             "message_start" => {
-                let u = &ev["message"]["usage"];
-                let n = |k: &str| u[k].as_u64().unwrap_or(0);
-                // `input_tokens` ist nur der ungecachte Rest; die Summe aller
-                // drei ist der ganze Prompt.
-                self.usage.input_tokens = n("input_tokens")
-                    + n("cache_creation_input_tokens")
-                    + n("cache_read_input_tokens");
-                self.usage.cached_input_tokens = n("cache_read_input_tokens");
-                self.usage.output_tokens = n("output_tokens");
+                self.usage = usage_of(&ev["message"]["usage"]);
                 Ok(None)
             }
             "content_block_start" => {
@@ -1115,6 +1130,33 @@ mod tests {
             "earlier answer rebuilt"
         );
         assert_eq!(out[3]["content"][0]["signature"], "SIG");
+    }
+
+    /// `complete_with_usage` counts the prompt like the stream: uncached rest
+    /// plus cache writes plus cache reads.
+    #[test]
+    fn complete_with_usage_reads_usage_like_the_stream() {
+        let reply = json!({"stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "Done."}],
+            "usage": {"input_tokens": 20, "cache_creation_input_tokens": 5,
+                      "cache_read_input_tokens": 100, "output_tokens": 42}});
+        let (root, server) =
+            crate::llm::test_server::serve(vec![(200, "application/json", reply.to_string())]);
+        let llm =
+            AnthropicLlm::new("k", "claude-opus-5").with_base_url(root.trim_end_matches("/v1"));
+        let (answer, usage) = llm
+            .complete_with_usage(&[json!({"role": "user", "content": "a"})], None)
+            .unwrap();
+        server.join().unwrap();
+        assert_eq!(answer.content.as_deref(), Some("Done."));
+        assert_eq!(
+            usage,
+            Some(Usage {
+                input_tokens: 125,
+                output_tokens: 42,
+                cached_input_tokens: 100,
+            })
+        );
     }
 
     /// A final status (400) is not retried in `complete` either.

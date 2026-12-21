@@ -778,8 +778,12 @@ sonst:
   Agent), im TUI (Titelzeile) und in der CLI (Bilanzzeile, `--token-limit N` bricht
   kooperativ über den Stop-Knopf ab; `--usage-file DATEI` schreibt die Summe als JSON). Ein Ereignistyp statt `structured`, weil jedes
   Frontend ihn auswertet. Bewusst **keine** Kostenschätzung in Geld: die bräuchte eine
-  Preistabelle, die beim nächsten Preisschritt falsch wäre. Nicht erfasst sind die
-  nicht gestreamten `complete()`-Calls (Kompaktierung) — `Message` trägt keinen Verbrauch.
+  Preistabelle, die beim nächsten Preisschritt falsch wäre. Die nicht gestreamten
+  `complete()`-Calls (Kompaktierung, Fact-Extraction) zählen mit: sie laufen über
+  `Llm::complete_with_usage` (Default: kein Verbrauch, für Modelle ohne Angabe), und der
+  Agent meldet ihren Verbrauch als dasselbe `token_usage`-Ereignis — im Schritt der
+  Kompaktierung, ein `/compact` zwischen zwei Läufen im nächsten Lauf. Das Ereignis
+  unterscheidet sie nicht von Stream-Calls; das Format bleibt unverändert.
 - **Schema-Prüfung ohne Abhängigkeit** (`src/schema.rs`, kein Python-Pendant). `--schema`
   und `--check` der CLI prüfen die Antwort gegen die Teilmenge von JSON Schema, die
   Extraktions-Schemas tatsächlich nutzen (`type`, `enum`, `const`, `properties`,

@@ -22,7 +22,7 @@
 //! Provider-Messages (deterministisch gerendert von ctxman) statt
 //! `ShortTermMemory::messages`; alle Appends laufen zusätzlich hierher.
 
-use crate::llm::Llm;
+use crate::llm::{Llm, Usage};
 use crate::memory::LongTermMemory;
 use crate::tools::ToolRegistry;
 use serde_json::{json, Value};
@@ -160,6 +160,9 @@ impl ManagedContextConfig {
 /// Summarization und Fact-Extraction sind gewöhnliche `complete()`-Aufrufe.
 struct LlmCompactionModel {
     llm: Arc<dyn Llm>,
+    /// Where the usage of each call goes until the agent emits it, see
+    /// [`ManagedContext::take_usage`].
+    usage: Arc<Mutex<Vec<Usage>>>,
 }
 
 impl CompactionModel for LlmCompactionModel {
@@ -181,10 +184,13 @@ impl CompactionModel for LlmCompactionModel {
         } else {
             format!("{}\n\nVerlauf:\n{digest}", crate::memory::COMPACT_PROMPT)
         };
-        let reply = self
+        let (reply, usage) = self
             .llm
-            .complete(&[json!({"role": "user", "content": prompt})], None)
+            .complete_with_usage(&[json!({"role": "user", "content": prompt})], None)
             .map_err(CtxmanError::Compaction)?;
+        if let Some(usage) = usage {
+            self.usage.lock().unwrap().push(usage);
+        }
         Ok(CompactionResult {
             summary: reply.content.unwrap_or_default().trim().to_string(),
         })
@@ -253,6 +259,10 @@ pub struct ManagedContext {
     abgeholt: Arc<Mutex<Vec<Value>>>,
     /// Zusätzlicher Empfänger promoteter Fakten; geteilt mit der Senke.
     fact_listener: Arc<Mutex<Option<crate::FactListener>>>,
+    /// Usage of the compaction and fact-extraction calls, until the agent
+    /// emits it as `token_usage` ([`ManagedContext::take_usage`]); shared with
+    /// the compaction model of every session.
+    usage: Arc<Mutex<Vec<Usage>>>,
     /// Baut die Dienste einer Session — für die erste und für jede nach
     /// [`ManagedContext::reset`].
     services: ServiceFactory,
@@ -323,6 +333,8 @@ impl ManagedContext {
         let compaction_llm = cfg.compaction_llm.clone().unwrap_or_else(|| llm.clone());
 
         let fact_listener: Arc<Mutex<Option<crate::FactListener>>> = Arc::default();
+        let usage: Arc<Mutex<Vec<Usage>>> = Arc::default();
+        let compaction_usage = usage.clone();
         // Die Services gehören der Session. Eine Fabrik statt eines Werts, weil
         // `reset` eine FRISCHE Session braucht — mit denselben Diensten.
         let state_dir = cfg.state_dir.clone();
@@ -344,6 +356,7 @@ impl ManagedContext {
                 token_counter,
                 compaction_model: Some(Box::new(LlmCompactionModel {
                     llm: compaction_llm.clone(),
+                    usage: compaction_usage.clone(),
                 })),
                 promotion_sink: Some(Box::new(FilePromotionSink {
                     path: facts.clone(),
@@ -368,6 +381,7 @@ impl ManagedContext {
             append_error: Arc::default(),
             tokenizer,
             fact_listener,
+            usage,
             services,
         })
     }
@@ -429,12 +443,17 @@ impl ManagedContext {
         let policy = build_policy(&cfg)?;
         let tokenizer = policy.tokenizer.clone();
         let tokenizer_name = tokenizer.clone();
+        let usage: Arc<Mutex<Vec<Usage>>> = Arc::default();
+        let compaction_usage = usage.clone();
         let services: ServiceFactory = Arc::new(move || {
             Ok(CtxmanServices {
                 blob_store: Box::new(InMemoryBlobStore::new()),
                 token_counter: token_counter_for(&tokenizer_name)
                     .unwrap_or_else(|| Box::new(HeuristicTokenCounter)),
-                compaction_model: Some(Box::new(LlmCompactionModel { llm: llm.clone() })),
+                compaction_model: Some(Box::new(LlmCompactionModel {
+                    llm: llm.clone(),
+                    usage: compaction_usage.clone(),
+                })),
                 promotion_sink: None,
                 ..Default::default()
             })
@@ -444,6 +463,7 @@ impl ManagedContext {
             // Leer = nicht persistent; `save` ist dann ein No-op.
             snapshot_path: PathBuf::new(),
             fact_listener: Arc::default(),
+            usage,
             services,
             resumed: false,
             tokenizer,
@@ -768,6 +788,13 @@ impl ManagedContext {
     /// `watermark_crossed`, `render_served`, …) als JSON — entnimmt sie.
     pub fn take_events(&self) -> Vec<Value> {
         std::mem::take(&mut *self.abgeholt.lock().unwrap())
+    }
+
+    /// The usage of the compaction and fact-extraction calls since the last
+    /// call, one entry per model call that reported usage; takes it. The agent
+    /// emits each as a `token_usage` event, like the usage of a stream.
+    pub fn take_usage(&self) -> Vec<Usage> {
+        std::mem::take(&mut *self.usage.lock().unwrap())
     }
 
     /// Jedes Segment einzeln, in Render-Reihenfolge, plus Policy-Eckdaten —
