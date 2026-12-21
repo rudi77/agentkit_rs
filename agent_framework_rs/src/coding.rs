@@ -23,11 +23,17 @@ mod checkpoint_store;
 mod nested_instructions;
 pub use nested_instructions::without_nested_instructions;
 mod shells;
+#[cfg(feature = "web")]
+mod web;
 #[cfg(feature = "tui")]
 pub(crate) use checkpoint_store::take_deferred_warnings;
 pub use checkpoint_store::{purge_checkpoints, purge_workspace_checkpoints, sweep_orphans};
 use checkpoint_store::{CheckpointStore, Fingerprint};
 use shells::BackgroundShells;
+
+/// Switches `web_fetch` on for a run: `1` or `true` (see
+/// [`CodingTools::with_web_fetch`]). `"web_fetch": true` in config.json sets it.
+pub const WEB_FETCH_ENV: &str = "AGENTKIT_WEB_FETCH";
 
 /// Read-only-Teilmenge der Coding-Tools (kein write/edit/run_shell). Praktisch für
 /// Sub-Agenten-Rollen, die nur erkunden oder begutachten dürfen (siehe `roles.rs`).
@@ -548,6 +554,10 @@ pub struct CodingTools {
     /// it (see [`nested_instructions`]). Off by default; the frontends turn it
     /// on together with the workspace `AGENTS.md`.
     nested_instructions: bool,
+    /// Register `web_fetch` (feature `web`)? Off by default for the same reason
+    /// as `background_shells`, and because it reaches outside the machine.
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
+    web_fetch: bool,
     /// `--sandbox`: handles of the writable roots, opened when each root
     /// becomes known and reused for every shell (see [`crate::sandbox`]).
     /// Shared by all clones like `add_dirs`.
@@ -598,6 +608,7 @@ impl CodingTools {
             shells: Arc::new(Mutex::new(BackgroundShells::default())),
             background_shells: false,
             nested_instructions: false,
+            web_fetch: false,
             sandbox_roots,
         }
     }
@@ -614,6 +625,14 @@ impl CodingTools {
     /// `register()`, like [`Self::with_hooks`].
     pub fn with_nested_instructions(mut self, on: bool) -> Self {
         self.nested_instructions = on;
+        self
+    }
+
+    /// Adds the `web_fetch` tool to [`register`](Self::register), if the crate
+    /// is built with feature `web`; without it this does nothing. Call it
+    /// BEFORE `register()`, like [`Self::with_background_shells`].
+    pub fn with_web_fetch(mut self, on: bool) -> Self {
+        self.web_fetch = on;
         self
     }
 
@@ -2061,6 +2080,22 @@ Verhalten herstellt."
             }
         }
 
+        #[cfg(feature = "web")]
+        if self.web_fetch && want("web_fetch") {
+            let me = self.clone();
+            registry.add(
+                "web_fetch",
+                web::DESCRIPTION,
+                json!({"type": "object", "properties": {
+                    "url": {"type": "string", "description": "Absolute http:// or https:// URL."}},
+                 "required": ["url"]}),
+                move |args: Value| {
+                    let url = args.get("url").and_then(Value::as_str).unwrap_or("");
+                    me.web_fetch(url)
+                },
+            );
+        }
+
         // One set per registration = per agent: see `nested_instructions::Seen`.
         let seen: Option<nested_instructions::Seen> = self
             .nested_instructions
@@ -2953,24 +2988,25 @@ fn drain<R: std::io::Read + Send + 'static>(
     (leser, puffer)
 }
 
-/// Beendet den Kindprozess SAMT seiner eigenen Kinder.
+/// Ends the child process TOGETHER WITH its own children.
 ///
-/// `Child::kill` allein erwischt nur bash/powershell: ein darunter laufender
-/// Build oder Testlauf lief nach Timeout oder Stop-Knopf einfach weiter (#23).
-/// Unter Unix steht das Kind deshalb in einer eigenen Prozessgruppe (siehe
-/// [`run_with_timeout`]) und die ganze Gruppe bekommt SIGKILL — über das
-/// `kill`-Programm, weil `std` keinen Gruppen-Kill kennt und dafür keine
-/// Abhängigkeit dazukommen soll. Fehlt `kill` (Minimal-Container), bleibt es
-/// beim alten Verhalten; das folgende `Child::kill` läuft in jedem Fall.
+/// `Child::kill` alone only hits bash/powershell: a build or test run below it
+/// kept running after a timeout or the stop button (#23). On Unix the child
+/// therefore sits in its own process group (see [`run_with_timeout`]) and the
+/// whole group gets SIGKILL, through the `kill` program, because `std` has no
+/// group kill and no dependency should be added for it. Without `kill`
+/// (minimal container) the old behaviour stays; the `Child::kill` that follows
+/// runs in any case.
 ///
-/// Unter Windows übernimmt das `taskkill /T`: es folgt der Eltern-Kind-Kette
-/// vom Kind abwärts. Ein Enkel, dessen Elternprozess schon beendet ist, hängt
-/// nicht mehr an dieser Kette und läuft weiter — das träfe erst ein Job Object.
+/// On Windows `taskkill /T` does this: it follows the parent-child chain down
+/// from the child. A grandchild whose parent already exited is no longer on
+/// that chain and keeps running. Background shells therefore also run in a
+/// Job Object (`shells::lifeline`), which catches those too.
 fn kill_tree(child: &mut std::process::Child) {
     #[cfg(windows)]
     {
-        // Vor `Child::kill`: ist das Kind erst weg, findet `taskkill` von
-        // seiner PID aus keine Kinder mehr.
+        // Before `Child::kill`: once the child is gone, `taskkill` finds no
+        // children from its PID any more.
         let _ = Command::new("taskkill")
             .args(["/T", "/F", "/PID", &child.id().to_string()])
             .stdin(std::process::Stdio::null())
@@ -2996,6 +3032,13 @@ fn kill_tree(child: &mut std::process::Child) {
 /// Starts a shell child the way every agent-run command is started: no
 /// inherited stdin, piped stdout/stderr, its own process group on Unix.
 fn spawn_piped(cmd: &mut Command) -> Result<std::process::Child, String> {
+    piped(cmd);
+    cmd.spawn().map_err(|e| e.to_string())
+}
+
+/// The setup of [`spawn_piped`] without the spawn, so a caller can still
+/// change the process group (background shells join their guard's group).
+fn piped(cmd: &mut Command) {
     // No inherited stdin: in ACP/MCP server mode that is the protocol pipe, so
     // the child could steal JSON-RPC bytes from it, and PowerShell with
     // redirected stdin waits after `-Command` for an EOF that never comes.
@@ -3007,7 +3050,6 @@ fn spawn_piped(cmd: &mut Command) -> Result<std::process::Child, String> {
     // the stop button (`cancel`) that the Ctrl-C handler sets.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(cmd, 0);
-    cmd.spawn().map_err(|e| e.to_string())
 }
 
 /// Führt ein Kommando mit Timeout und kooperativem Abbruch aus.
