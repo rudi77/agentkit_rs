@@ -154,16 +154,18 @@ nächsten Start nur die LETZTE Snapshot-Zeile als Basis und spielt ausschließli
 danach erneut ein. Wiederaufnahme bleibt dadurch O(1) zur Anzahl der Ereignisse seit dem letzten
 Checkpoint, nicht O(n) zur gesamten Journallänge. `CheckpointCreated` bleibt als Ereignis erhalten.
 
-Ein früherer Entwurf schrieb hier über `Journal::rewrite` — dieselbe Funktion, die heute
-ausschließlich der echten Kompaktierung dient (siehe unten) — und ERSETZTE damit bei JEDEM
-Checkpoint das gesamte Journal durch die eine Snapshot-Zeile. Der Runner checkpointet nach jedem
-abgeschlossenen Work Item, also zeigte `agentkit work events` nach dem ersten Item schon nur noch
-eine einzige "snapshot"-Zeile — genau die Zeitleiste war zerstört, die dieses Kommando laut Plan
-(§14: vollständige Auditierbarkeit, Debugging, Timeline, Metriken, Replay von Fehlerfällen)
-anzeigen soll. Echte Kompaktierung — die Historie WIRD dabei bewusst aufgegeben — passiert seitdem
-nur noch an einer einzigen Stelle: `WorkStore::open`, wenn die Journallänge weit genug vor die
-Anzahl der Datensätze gelaufen ist (`REWRITE_MIN_LINES`/`REWRITE_FACTOR`). Das ist die einzige
-Stelle im Crate, an der Auditierbarkeit bewusst gegen unbegrenztes Wachstum getauscht wird.
+An earlier draft wrote through `Journal::rewrite` here — the function that today serves only real
+compaction (see below) — and so REPLACED the whole journal with the one snapshot line at EVERY
+checkpoint. The runner checkpoints after every finished work item, so after the first item
+`agentkit work events` showed a single "snapshot" line — exactly the timeline this command is meant
+to show according to the plan (§14: full auditability, debugging, timeline, metrics, replay of
+failures) was gone. Real compaction — which gives up the history on purpose — has since happened
+in one place only: `WorkStore::open`, when the journal file is at least `REWRITE_MIN_BYTES` (1 MiB)
+and at least `REWRITE_FACTOR` (2) times the size of the snapshot line a rewrite would write. The
+threshold counts bytes, not lines (#82): heartbeat lines (`LeaseRenewed`) add no record, so the
+earlier line rule made every open after one long attempt rewrite the journal. The measurement
+behind the numbers is in the comment on the constants in `src/store/mod.rs`. This is the only
+place in the crate that trades auditability for bounded growth on purpose.
 
 **`Ready` und `Blocked` sind abgeleitete Sichten, keine gespeicherten Zustände** (§6.4).
 Gespeichert werden nur `Pending | Running | Completed | Failed | Canceled`. Ein gespeichertes

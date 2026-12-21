@@ -30,12 +30,34 @@ use journal::Journal;
 
 pub use journal::JOURNAL_FILE;
 
-/// Ab wie vielen Journal-Zeilen im Verhältnis zu den Datensätzen beim Öffnen
-/// automatisch neu geschrieben wird. Faktor 2 heißt: „im Schnitt wurde jeder
-/// Datensatz einmal geändert" — darüber lohnt das Zusammenfalten, darunter ist
-/// es Verschwendung (Muster `agentkit_graph::store::REWRITE_FACTOR`).
+/// `open` compacts the journal only when the file is at least this large AND
+/// at least [`REWRITE_FACTOR`] times the size of the one snapshot line a
+/// rewrite would write. Bytes, not lines (#82): a heartbeat (`LeaseRenewed`)
+/// line adds no record, so under the old line rule (more than 256 lines and
+/// more than 2 lines per record) a single long attempt made every open rewrite
+/// and threw the history away.
+///
+/// Measured (release build, Windows, one project, items with 20 heartbeats
+/// and one checkpoint each, as the runner writes them): replay costs about
+/// 3.5 ms per MiB with snapshot lines and 6.5 ms per MiB with heartbeat lines
+/// only (8.7 MB: 28 ms, 33.8 MB: 103 ms, 133 MB: 419 ms). A rewrite costs
+/// 0.1-0.45 s, dominated by its `sync_all`. Below 1 MiB compaction saves at
+/// most a few milliseconds per open but costs that fsync and the audit
+/// history, so it waits. 1 MiB is about 6,000 heartbeats (about 170 bytes
+/// each, 50 agent hours at the default 30 s heartbeat) or about 35 items,
+/// because every checkpoint appends the full state and the file grows
+/// quadratically with the item count.
+///
+/// `pub` only so the journal tests can cross it without a magic number.
+#[doc(hidden)]
+pub const REWRITE_MIN_BYTES: u64 = 1024 * 1024;
+/// Factor 2: at least half of the file is superseded history, so a rewrite
+/// at least halves it. A large state with little history (thousands of
+/// items, few events) is never rewritten for a gain below that. Computing
+/// the exact compacted size costs one serialization of the state, about 1%
+/// of the replay in the measurement above (0.06-3.9 ms), and runs only once
+/// the file passed [`REWRITE_MIN_BYTES`].
 const REWRITE_FACTOR: u64 = 2;
-const REWRITE_MIN_LINES: u64 = 256;
 
 /// Dateiname der Sperrdatei innerhalb des Projektverzeichnisses (Befund 1 des
 /// Code-Reviews). `WorkStore` sperrt sonst nur PROZESSINTERN (`RwLock`/
@@ -143,23 +165,20 @@ impl WorkStore {
         let journal_path = dir_path.join(JOURNAL_FILE);
         let (mut journal, state, events_replayed_on_open) = Journal::open(&journal_path)?;
 
-        // Automatische Kompaktierung, wenn viele Ereignisse auf wenige
-        // Datensätze treffen — sonst wächst das Journal eines langlebigen
-        // Projekts unbegrenzt, obwohl der Zustand klein bleibt. Das ist die
-        // EINZIGE Stelle im Crate, an der Journal-Historie bewusst
-        // aufgegeben wird (siehe `Journal::rewrite`): ein `checkpoint()`
-        // HÄNGT nur noch an (siehe dort), also wächst das Journal jetzt
-        // schneller als vor der Korrektur — Faktor 2 („im Schnitt wurde
-        // jeder Datensatz einmal geändert") bleibt trotzdem die richtige
-        // Schwelle, weil ein Checkpoint je bearbeitetem Item genau EINE
-        // zusätzliche Zeile beiträgt (keinen zusätzlichen Datensatz) und die
-        // Ereignis-Zeilen je Item (Claim/Finish/Completed/…) das Verhältnis
-        // ohnehin dominieren; `REWRITE_MIN_LINES` verhindert zusätzlich, dass
-        // ein kleines, kurzlebiges Projekt überhaupt neu geschrieben wird.
-        let records = state.record_count() as u64;
-        if journal.lines() > REWRITE_MIN_LINES && journal.lines() > REWRITE_FACTOR * records.max(1)
-        {
-            journal.rewrite(state.seq, now_ms(), &state)?;
+        // Without compaction the journal of a long-lived project grows without
+        // bound while its state stays small. This is the ONLY place in the
+        // crate that gives up journal history on purpose (see
+        // `Journal::rewrite`); a `checkpoint()` only appends. Thresholds and
+        // their measurement: `REWRITE_MIN_BYTES`/`REWRITE_FACTOR`. The file
+        // size is read after `Journal::open`, so a repaired tail is counted
+        // as it is on disk.
+        let journal_bytes = std::fs::metadata(&journal_path).map_or(0, |m| m.len());
+        if journal_bytes >= REWRITE_MIN_BYTES {
+            let line = journal::snapshot_line(state.seq, now_ms(), &state)?;
+            // +1: the newline that ends every journal line.
+            if journal_bytes >= REWRITE_FACTOR * (line.len() as u64 + 1) {
+                journal.rewrite(&line)?;
+            }
         }
 
         Ok(WorkStore {

@@ -89,8 +89,8 @@ impl WorkState {
         format!("AR-{}", self.artifact_seq + 1)
     }
 
-    /// Gesamtzahl der Datensätze — Maß für den Kompaktierungs-Schwellwert des
-    /// Journals (`store::REWRITE_FACTOR`/`REWRITE_MIN_LINES`).
+    /// Total number of records. Not the journal's compaction measure; that is
+    /// the file size (`store::REWRITE_MIN_BYTES`).
     pub fn record_count(&self) -> usize {
         self.project.is_some() as usize
             + self.runs.len()
