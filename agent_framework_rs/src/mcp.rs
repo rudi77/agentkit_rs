@@ -20,6 +20,12 @@
 //! fixed; a tool the restarted server no longer offers, or offers with other
 //! annotations or another input schema, returns an error.
 //!
+//! A URL server that ended its Streamable HTTP session (`404` to a request
+//! with the session id) gets a new session the same way: the next tool call
+//! runs a fresh `initialize` on the same URL and headers first. Same bound
+//! ([`MAX_RESTARTS`]), same fixed tool list, the failed call is never
+//! repeated. No approval: no local code runs.
+//!
 //! A server whose first connect failed has no tool list, so no call starts it.
 //! It is tried again only between runs: on the user's `/mcp retry`
 //! ([`McpHub::retry`]) and once before a run after the restart approval
@@ -311,13 +317,38 @@ impl Inner {
         }))
     }
 
-    /// A stdio server that exited or whose stdout ended is gone. HTTP has no
-    /// process of its own here, so it never counts as closed.
+    /// A stdio server that exited or whose stdout ended is gone; an HTTP
+    /// session is gone once the server ended it (see `mcp_http.rs`).
     fn is_closed(&self) -> bool {
         match self {
             Inner::Stdio(session) => session.is_dead(),
             #[cfg(feature = "mcp-http")]
-            Inner::Http(_) => false,
+            Inner::Http(http) => http.is_expired(),
+        }
+    }
+
+    /// Whether the call that failed with `err` failed because the server went
+    /// away. A dead stdio server fails every call in flight; an HTTP session
+    /// ends with the one `404` that carried [`crate::mcp_http::SESSION_ENDED`],
+    /// so a concurrent `500` on the same session stays a plain error.
+    #[cfg_attr(not(feature = "mcp-http"), allow(unused_variables))]
+    fn ended_during(&self, err: &str) -> bool {
+        match self {
+            Inner::Stdio(session) => session.is_dead(),
+            #[cfg(feature = "mcp-http")]
+            Inner::Http(http) => http.is_expired() && err.contains(crate::mcp_http::SESSION_ENDED),
+        }
+    }
+
+    /// A new, not yet initialized session to the same server: `launch`
+    /// starts a new process; an HTTP session starts over on its URL and
+    /// headers.
+    fn successor(&self, launch: Option<&Launch>) -> Result<Inner, String> {
+        match (launch, self) {
+            (Some(launch), _) => launch.spawn(),
+            #[cfg(feature = "mcp-http")]
+            (None, Inner::Http(http)) => Ok(Inner::Http(http.renewed())),
+            (None, Inner::Stdio(_)) => Err("no command to start the server again".to_string()),
         }
     }
 
@@ -580,8 +611,9 @@ impl ServerHandshake {
     }
 }
 
-/// How often one client starts a dead stdio server again before it stays down.
-/// Bounds a server that crashes on every call.
+/// How often one client starts a dead stdio server again, or starts a new
+/// session to a URL server that ended its own, before it stays down. Bounds a
+/// server that crashes (or drops the session) on every call.
 const MAX_RESTARTS: u32 = 3;
 
 /// How a stdio server was started, kept to start it again after it exited.
@@ -627,6 +659,21 @@ impl Launch {
             .map(|word| shell_word(word))
             .collect::<Vec<_>>()
             .join(" ")
+    }
+}
+
+/// Scheme and host of `url`, without credentials, path, query and fragment.
+#[cfg(feature = "mcp-http")]
+fn url_origin(url: &str) -> String {
+    let shown = crate::config::url_for_display(url);
+    let host_start = match shown.find("://") {
+        Some(i) => i + 3,
+        None if shown.starts_with("//") => 2,
+        None => 0,
+    };
+    match shown[host_start..].find(['/', '\\']) {
+        Some(i) => shown[..host_start + i].to_string(),
+        None => shown,
     }
 }
 
@@ -679,9 +726,12 @@ fn handshake(
 /// The session to one server and what restarting it needs. Registered tools
 /// hold the link, not the session, so one restart serves all of them.
 struct Link {
-    /// Names the server in errors: its config name, else command or URL.
+    /// Names the server in errors: its config name, else its command, or the
+    /// scheme and host of its URL (errors reach the model; a path can carry a
+    /// credential).
     label: String,
-    /// `None` for HTTP: there is no process to start again.
+    /// `None` for HTTP: there is no process to start again; a new session
+    /// starts on the same URL instead ([`Inner::successor`]).
     launch: Option<Launch>,
     /// Tool definitions from the handshake at connect, by name. The registry
     /// and its checks (dry run, read-only roles) were built from these.
@@ -739,7 +789,7 @@ impl Link {
     /// Calls `tool`. A server that died before the call is started again
     /// first; one that dies during the call is reported, never re-called.
     fn call_tool(&self, tool: &str, args: Value, cancel: Option<&Cancel>) -> Result<Value, String> {
-        let session = self.live_session(tool, cancel)?;
+        let (session, restarts_before) = self.live_session(tool, cancel)?;
         session
             .rpc_with_cancel(
                 "tools/call",
@@ -748,11 +798,28 @@ impl Link {
                 cancel,
             )
             .map_err(|err| {
-                if !session.is_closed() {
+                if !session.ended_during(&err) {
                     return err;
                 }
-                let left = MAX_RESTARTS.saturating_sub(self.restarts.load(Ordering::SeqCst));
-                let next = if left == 0 {
+                let restarts = self.restarts.load(Ordering::SeqCst);
+                let left = MAX_RESTARTS.saturating_sub(restarts);
+                if self.launch.is_none() {
+                    let next = if restarts > restarts_before {
+                        "another call already started a new session".to_string()
+                    } else if left == 0 {
+                        "no new session is started, the limit is reached".to_string()
+                    } else {
+                        format!("the next call starts a new session ({left} left)")
+                    };
+                    return format!(
+                        "MCP server '{}' ended the session during this call ({err}); the call \
+                         is not repeated, {next}",
+                        self.label
+                    );
+                }
+                let next = if restarts > restarts_before {
+                    "another call already started the server again".to_string()
+                } else if left == 0 {
                     "it is not started again, the restart limit is reached".to_string()
                 } else {
                     format!("the next call starts the server again ({left} restart(s) left)")
@@ -784,12 +851,23 @@ impl Link {
     }
 
     /// The running session for a call to `tool`, restarted if the server
-    /// exited. The lock is held during a restart so concurrent calls do not
-    /// start the server twice; calls in flight hold their own `Arc`.
-    fn live_session(&self, tool: &str, cancel: Option<&Cancel>) -> Result<Arc<Inner>, String> {
+    /// exited or ended its HTTP session. The lock is held during a restart so
+    /// concurrent calls do not start the server twice; calls in flight hold
+    /// their own `Arc`. Also returns the restart count that belongs to the
+    /// session, so a failed call can tell whether another one already
+    /// replaced it. A run cancelled meanwhile gets no session: an HTTP
+    /// handshake does not watch the cancel flag, so it is checked again here.
+    fn live_session(
+        &self,
+        tool: &str,
+        cancel: Option<&Cancel>,
+    ) -> Result<(Arc<Inner>, u32), String> {
         let mut state = self.lock_state(cancel)?;
-        if let Some(launch) = self.launch.as_ref().filter(|_| state.session.is_closed()) {
-            self.restart(&mut state, launch, cancel)?;
+        if state.session.is_closed() {
+            self.restart(&mut state, cancel)?;
+        }
+        if stopped(cancel) {
+            return Err(CANCELLED.to_string());
         }
         if let Some(offered) = &state.offered {
             match offered.get(tool) {
@@ -809,53 +887,49 @@ impl Link {
                 Some(_) => {}
             }
         }
-        Ok(state.session.clone())
+        Ok((state.session.clone(), self.restarts.load(Ordering::SeqCst)))
     }
 
     /// Starts the dead server again, after the same approval `run_shell`
     /// gets: its code may have changed since connect (an agent can edit it).
-    /// The old process is ended first, so the two never run at once.
-    fn restart(
-        &self,
-        state: &mut LinkState,
-        launch: &Launch,
-        cancel: Option<&Cancel>,
-    ) -> Result<(), String> {
+    /// The old process is ended first, so the two never run at once. A URL
+    /// server gets a new session instead, without approval: no local code
+    /// runs, and URL and headers are the ones the user configured.
+    fn restart(&self, state: &mut LinkState, cancel: Option<&Cancel>) -> Result<(), String> {
         if stopped(cancel) {
             return Err(CANCELLED.to_string());
         }
         let label = &self.label;
         if self.restarts.load(Ordering::SeqCst) >= MAX_RESTARTS {
-            return Err(format!(
-                "MCP server '{label}' stopped and was already started again {MAX_RESTARTS} \
-                 times; it stays down for this session"
-            ));
+            return Err(if self.launch.is_none() {
+                format!(
+                    "MCP server '{label}' ended the session and already got {MAX_RESTARTS} \
+                     new ones; it stays down for this session"
+                )
+            } else {
+                format!(
+                    "MCP server '{label}' stopped and was already started again {MAX_RESTARTS} \
+                     times; it stays down for this session"
+                )
+            });
         }
-        let line = launch.command_line();
-        let approve = self.approve.lock().unwrap().clone();
-        match approve {
-            None => {
-                return Err(format!(
-                    "MCP server '{label}' stopped; it is not started again: a restart \
-                     needs approval, and this session has no approval callback"
-                ))
-            }
-            Some(approve) if !approve(&line) => {
-                return Err(format!(
-                    "MCP server '{label}' stopped; restart not approved: {line}"
-                ))
-            }
-            Some(_) => {}
+        if let Some(launch) = &self.launch {
+            self.approve_restart(launch)?;
         }
         self.restarts.fetch_add(1, Ordering::SeqCst);
         state.session.shut_down();
-        let session = launch.spawn().and_then(|session| {
-            let (_, tools) = handshake(&session, cancel)?;
-            Ok((session, tools))
-        });
+        let session = state
+            .session
+            .successor(self.launch.as_ref())
+            .and_then(|session| {
+                let (_, tools) = handshake(&session, cancel)?;
+                Ok((session, tools))
+            });
         let (session, tools) = session.map_err(|e| {
             if e == CANCELLED {
                 e
+            } else if self.launch.is_none() {
+                format!("MCP server '{label}' ended the session; a new session failed: {e}")
             } else {
                 format!("MCP server '{label}' stopped; restart failed: {e}")
             }
@@ -863,6 +937,23 @@ impl Link {
         state.session = Arc::new(session);
         state.offered = Some(by_name(&tools));
         Ok(())
+    }
+
+    /// Asks the restart approval with the server's command line.
+    fn approve_restart(&self, launch: &Launch) -> Result<(), String> {
+        let label = &self.label;
+        let line = launch.command_line();
+        let approve = self.approve.lock().unwrap().clone();
+        match approve {
+            None => Err(format!(
+                "MCP server '{label}' stopped; it is not started again: a restart \
+                 needs approval, and this session has no approval callback"
+            )),
+            Some(approve) if !approve(&line) => Err(format!(
+                "MCP server '{label}' stopped; restart not approved: {line}"
+            )),
+            Some(_) => Ok(()),
+        }
     }
 }
 
@@ -897,10 +988,20 @@ impl MCPClient {
 
     /// Connects to a server by URL (Streamable HTTP) and runs the handshake.
     /// `headers` go on every request, for example `Authorization`.
+    /// Errors name the server by scheme and host only: they reach the model
+    /// as tool results, and a hosted server's path can carry a credential.
     #[cfg(feature = "mcp-http")]
     pub fn connect_http(url: &str, headers: &[(String, String)]) -> Result<Self, String> {
+        MCPClient::connect_http_as(url_origin(url), url, headers)
+    }
+
+    #[cfg(feature = "mcp-http")]
+    fn connect_http_as(
+        label: String,
+        url: &str,
+        headers: &[(String, String)],
+    ) -> Result<Self, String> {
         let http = crate::mcp_http::HttpSession::new(url, headers);
-        let label = crate::config::url_for_display(url);
         MCPClient::handshake(label, None, Inner::Http(http))
     }
 
@@ -916,7 +1017,8 @@ impl MCPClient {
     /// Asks `approve` with the server's command line before a dead stdio
     /// server is started again; `false` keeps it down. Without this call a
     /// dead server is never restarted. Pass the `run_shell` approval: the
-    /// server's code may have changed since connect.
+    /// server's code may have changed since connect. A URL server needs none
+    /// to start a new session after the server ended the old one.
     pub fn set_restart_approval(&self, approve: ApproveFn) {
         *self.link.approve.lock().unwrap() = Some(approve);
     }
@@ -951,7 +1053,8 @@ impl MCPClient {
             ));
             #[cfg(feature = "mcp-http")]
             {
-                MCPClient::connect_http(url, &spec.env)?
+                // The config name, not the URL: a path can carry a credential.
+                MCPClient::connect_http_as(spec.name.clone(), url, &spec.env)?
             }
         } else {
             MCPClient::launch(spec.name.clone(), Launch::of(spec))?
@@ -3321,6 +3424,319 @@ done"#;
         let seen = log.lock().unwrap();
         assert_eq!(seen[0].body["params"]["protocolVersion"], "2025-03-26");
         assert!(seen.iter().all(|r| r.header("x-api-key") == Some("k")));
+    }
+
+    /// Test switches of [`session_ending_server`].
+    #[cfg(feature = "mcp-http")]
+    #[derive(Clone, Default)]
+    struct ServerHooks {
+        /// Every `initialize` after the first answers `500`.
+        renew_fails: bool,
+        /// Set when a renewal `initialize` arrives (a run cancelled meanwhile).
+        cancel_on_renew: Option<Cancel>,
+        /// `late_404` and `late_500` answer only once this is set.
+        release: Arc<AtomicBool>,
+    }
+
+    /// A URL server that numbers its sessions `s1`, `s2`, ... and offers
+    /// `echo` (answers with the session id), `end` (ends the session: `404`,
+    /// as every later request with that id gets), `boom` (`500`), and
+    /// `late_404` / `late_500` (wait for `hooks.release`, then answer `404` /
+    /// `500`).
+    #[cfg(feature = "mcp-http")]
+    fn session_ending_server(
+        hooks: ServerHooks,
+    ) -> (String, Arc<Mutex<Vec<crate::mcp_http::tests::Seen>>>) {
+        use crate::mcp_http::tests::{mock_server, Reply};
+        let sessions = AtomicU32::new(0);
+        let ended = Mutex::new(BTreeSet::<String>::new());
+        mock_server(move |seen| {
+            let ok = |result: Value, sid: Option<String>| {
+                let mut headers = vec![("Content-Type", "application/json".to_string())];
+                headers.extend(sid.map(|sid| ("Mcp-Session-Id", sid)));
+                let body = json!({"jsonrpc": "2.0", "id": seen.body["id"], "result": result});
+                Reply("200 OK", headers, body.to_string())
+            };
+            let not_found = || Reply("404 Not Found", vec![], "unknown session".into());
+            let wait_for_release = || {
+                let deadline = std::time::Instant::now() + Duration::from_secs(10);
+                while !hooks.release.load(Ordering::SeqCst) {
+                    assert!(std::time::Instant::now() < deadline, "never released");
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+            };
+            let sid = seen.header("mcp-session-id").unwrap_or("").to_string();
+            if ended.lock().unwrap().contains(&sid) {
+                return not_found();
+            }
+            match seen.body["method"].as_str().unwrap() {
+                "initialize" => {
+                    let n = sessions.fetch_add(1, Ordering::SeqCst) + 1;
+                    if n > 1 {
+                        if let Some(cancel) = &hooks.cancel_on_renew {
+                            cancel.store(true, Ordering::SeqCst);
+                        }
+                        if hooks.renew_fails {
+                            return Reply("500 Internal Server Error", vec![], String::new());
+                        }
+                    }
+                    ok(
+                        json!({"protocolVersion": "2025-03-26"}),
+                        Some(format!("s{n}")),
+                    )
+                }
+                "notifications/initialized" => Reply("202 Accepted", vec![], String::new()),
+                "tools/list" => ok(
+                    json!({"tools": (["echo", "end", "boom", "late_404", "late_500"]
+                        .map(|name| json!({"name": name})))}),
+                    None,
+                ),
+                _ => match seen.body["params"]["name"].as_str().unwrap() {
+                    "end" => {
+                        ended.lock().unwrap().insert(sid);
+                        not_found()
+                    }
+                    "boom" => Reply("500 Internal Server Error", vec![], String::new()),
+                    "late_404" => {
+                        wait_for_release();
+                        not_found()
+                    }
+                    "late_500" => {
+                        wait_for_release();
+                        Reply("500 Internal Server Error", vec![], String::new())
+                    }
+                    _ => ok(json!({"content": [{"type": "text", "text": sid}]}), None),
+                },
+            }
+        })
+    }
+
+    /// Connects `hosted` to `url` with an API key header.
+    #[cfg(feature = "mcp-http")]
+    fn hosted_client(url: &str) -> MCPClient {
+        let mut s = spec("hosted", url);
+        s.env = vec![("X-Api-Key".to_string(), "k".to_string())];
+        MCPClient::connect_spec(&s).expect("handshake over HTTP")
+    }
+
+    /// Connects `hosted` to `url` with an API key header and registers all of
+    /// its tools as `mcp__h__<tool>`.
+    #[cfg(feature = "mcp-http")]
+    fn hosted_registry(url: &str) -> ToolRegistry {
+        let client = hosted_client(url);
+        let mut reg = ToolRegistry::new();
+        client.register(
+            &mut reg,
+            "mcp__h__",
+            &tool_names_of(&client.tools).into_iter().collect(),
+        );
+        reg
+    }
+
+    #[cfg(feature = "mcp-http")]
+    fn count(log: &Mutex<Vec<crate::mcp_http::tests::Seen>>, method: &str, tool: &str) -> usize {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|r| r.body["method"] == method)
+            .filter(|r| tool.is_empty() || r.body["params"]["name"] == tool)
+            .count()
+    }
+
+    /// Waits until the server got a call to `tool` (it is then in flight).
+    #[cfg(feature = "mcp-http")]
+    fn wait_until_seen(log: &Mutex<Vec<crate::mcp_http::tests::Seen>>, tool: &str) {
+        let deadline = std::time::Instant::now() + Duration::from_secs(10);
+        while count(log, "tools/call", tool) == 0 {
+            assert!(std::time::Instant::now() < deadline, "{tool} never arrived");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// MCP spec: a `404` to a request with the session id means the session
+    /// is gone and the client starts a new one with `initialize`. The call
+    /// that got the `404` returns its error and is not sent again; no
+    /// restart approval is needed.
+    #[test]
+    #[cfg(feature = "mcp-http")]
+    fn ended_http_session_is_renewed_before_the_next_call_without_replaying_the_failed_one() {
+        let (url, log) = session_ending_server(ServerHooks::default());
+        let reg = hosted_registry(&format!("{url}/path-secret?token=secret"));
+        assert_eq!(reg.call("mcp__h__echo", json!({})).unwrap(), "s1");
+
+        let err = reg.call("mcp__h__end", json!({})).unwrap_err();
+        assert!(
+            err.starts_with("MCP server 'hosted' ended the session during this call"),
+            "{err}"
+        );
+        assert!(
+            !err.contains("path-secret") && !err.contains("127.0.0.1"),
+            "{err}"
+        );
+        assert!(err.contains("HTTP 404"), "{err}");
+        assert!(err.contains("the call is not repeated"), "{err}");
+        assert!(
+            err.contains("the next call starts a new session (3 left)"),
+            "{err}"
+        );
+        assert!(
+            !err.contains("secret") && !err.contains("unknown session"),
+            "{err}"
+        );
+
+        assert_eq!(reg.call("mcp__h__echo", json!({})).unwrap(), "s2");
+        assert_eq!(count(&log, "initialize", ""), 2);
+        assert_eq!(count(&log, "tools/call", "end"), 1, "failed call sent once");
+        let seen = log.lock().unwrap();
+        let renewal = seen
+            .iter()
+            .filter(|r| r.body["method"] == "initialize")
+            .nth(1)
+            .unwrap();
+        assert_eq!(renewal.header("mcp-session-id"), None);
+        assert!(seen.iter().all(|r| r.header("x-api-key") == Some("k")));
+    }
+
+    #[test]
+    #[cfg(feature = "mcp-http")]
+    fn http_session_renewals_are_bounded_then_the_server_stays_down() {
+        let (url, log) = session_ending_server(ServerHooks::default());
+        let reg = hosted_registry(&url);
+        for left in (0..=MAX_RESTARTS).rev() {
+            let err = reg.call("mcp__h__end", json!({})).unwrap_err();
+            let next = if left == 0 {
+                "no new session is started, the limit is reached".to_string()
+            } else {
+                format!("the next call starts a new session ({left} left)")
+            };
+            assert!(err.ends_with(&next), "{left}: {err}");
+        }
+        let err = reg.call("mcp__h__echo", json!({})).unwrap_err();
+        assert!(
+            err.contains("ended the session and already got 3 new ones; it stays down"),
+            "{err}"
+        );
+        assert_eq!(count(&log, "initialize", ""), 1 + MAX_RESTARTS as usize);
+        assert_eq!(count(&log, "tools/call", "echo"), 0);
+    }
+
+    /// Only the session signal renews: another HTTP error keeps the session.
+    #[test]
+    #[cfg(feature = "mcp-http")]
+    fn other_http_errors_keep_the_session() {
+        let (url, log) = session_ending_server(ServerHooks::default());
+        let reg = hosted_registry(&url);
+        let err = reg.call("mcp__h__boom", json!({})).unwrap_err();
+        assert!(err.contains("HTTP 500"), "{err}");
+        assert!(!err.contains("not repeated"), "{err}");
+        assert_eq!(reg.call("mcp__h__echo", json!({})).unwrap(), "s1");
+        assert_eq!(count(&log, "initialize", ""), 1);
+    }
+
+    #[test]
+    #[cfg(feature = "mcp-http")]
+    fn failed_http_renewal_is_reported_and_counts_against_the_bound() {
+        let (url, log) = session_ending_server(ServerHooks {
+            renew_fails: true,
+            ..ServerHooks::default()
+        });
+        let reg = hosted_registry(&url);
+        reg.call("mcp__h__end", json!({})).unwrap_err();
+        let err = reg.call("mcp__h__echo", json!({})).unwrap_err();
+        assert!(
+            err.contains("ended the session; a new session failed"),
+            "{err}"
+        );
+        assert!(err.contains("HTTP 500"), "{err}");
+        for _ in 1..MAX_RESTARTS {
+            reg.call("mcp__h__echo", json!({})).unwrap_err();
+        }
+        let err = reg.call("mcp__h__echo", json!({})).unwrap_err();
+        assert!(err.contains("it stays down for this session"), "{err}");
+        assert_eq!(count(&log, "initialize", ""), 1 + MAX_RESTARTS as usize);
+    }
+
+    /// Cancelled while the renewal handshake runs: the HTTP handshake does
+    /// not watch the cancel flag, so the call must not go out afterwards.
+    #[test]
+    #[cfg(feature = "mcp-http")]
+    fn cancel_during_http_renewal_sends_no_call() {
+        let cancel: Cancel = Arc::new(AtomicBool::new(false));
+        let (url, log) = session_ending_server(ServerHooks {
+            cancel_on_renew: Some(cancel.clone()),
+            ..ServerHooks::default()
+        });
+        let client = hosted_client(&url);
+        client.link.call_tool("end", json!({}), None).unwrap_err();
+        let err = client
+            .link
+            .call_tool("echo", json!({}), Some(&cancel))
+            .unwrap_err();
+        assert_eq!(err, CANCELLED);
+        assert_eq!(count(&log, "initialize", ""), 2, "renewal ran");
+        assert_eq!(count(&log, "tools/call", "echo"), 0, "no call after cancel");
+        let ok = client.link.call_tool("echo", json!({}), None).unwrap();
+        assert_eq!(mcp_text(&ok), "s2", "the renewed session stays");
+    }
+
+    /// Calls in flight on an ended session: one gets its `404` only after
+    /// another call already renewed. Its error must not promise a renewal
+    /// that already happened.
+    #[test]
+    #[cfg(feature = "mcp-http")]
+    fn late_404_after_another_call_renewed_says_so() {
+        let hooks = ServerHooks::default();
+        let (url, log) = session_ending_server(hooks.clone());
+        let client = hosted_client(&url);
+        let link = client.link.clone();
+        let late = std::thread::spawn(move || link.call_tool("late_404", json!({}), None));
+        wait_until_seen(&log, "late_404");
+        client.link.call_tool("end", json!({}), None).unwrap_err();
+        let ok = client.link.call_tool("echo", json!({}), None).unwrap();
+        assert_eq!(mcp_text(&ok), "s2");
+        hooks.release.store(true, Ordering::SeqCst);
+        let err = late.join().unwrap().unwrap_err();
+        assert!(
+            err.ends_with("the call is not repeated, another call already started a new session"),
+            "{err}"
+        );
+    }
+
+    /// Another failure on a session that a concurrent call saw end stays a
+    /// plain error: only the `404` itself reports the session end.
+    #[test]
+    #[cfg(feature = "mcp-http")]
+    fn concurrent_500_on_an_ended_session_stays_a_plain_error() {
+        let hooks = ServerHooks::default();
+        let (url, log) = session_ending_server(hooks.clone());
+        let client = hosted_client(&url);
+        let link = client.link.clone();
+        let late = std::thread::spawn(move || link.call_tool("late_500", json!({}), None));
+        wait_until_seen(&log, "late_500");
+        let err = client.link.call_tool("end", json!({}), None).unwrap_err();
+        assert!(err.contains("ended the session during this call"), "{err}");
+        hooks.release.store(true, Ordering::SeqCst);
+        let err = late.join().unwrap().unwrap_err();
+        assert!(err.contains("HTTP 500"), "{err}");
+        assert!(!err.contains("ended the session"), "{err}");
+    }
+
+    /// Without a config name the error names only scheme and host: a hosted
+    /// server's path can carry a credential, and errors reach the model.
+    #[test]
+    #[cfg(feature = "mcp-http")]
+    fn http_label_without_name_hides_the_path() {
+        assert_eq!(
+            url_origin("https://u:pw@h.example:8443/s/secret/mcp?t=1"),
+            "https://h.example:8443"
+        );
+        assert_eq!(url_origin("h.example/secret"), "h.example");
+        assert_eq!(url_origin("//h.example\\secret"), "//h.example");
+        let (url, _) = session_ending_server(ServerHooks::default());
+        let client = MCPClient::connect_http(&format!("{url}/secret"), &[]).unwrap();
+        let err = client.link.call_tool("end", json!({}), None).unwrap_err();
+        assert!(err.starts_with("MCP server 'http://127.0.0.1:"), "{err}");
+        assert!(!err.contains("secret") && !err.contains("/mcp"), "{err}");
     }
 
     /// The shadow warning names a URL server without its query string (token).
