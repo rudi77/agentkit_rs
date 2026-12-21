@@ -688,6 +688,19 @@ sonst:
   server); when the last clone is dropped, still-running shells are killed. A hard
   `process::exit` (second Ctrl-C, `--timeout` watchdog) skips that. Hooks and `--dry-run`
   treat the three tools like any other coding tool.
+- **Write sandbox for shell commands** (`src/sandbox.rs`, feature `sandbox`, opt-in with
+  `--sandbox` or `AGENTKIT_SANDBOX=1`, Linux only, no Python counterpart, #87). Landlock lets
+  the `run_shell` and background-shell children write only beneath the workspace, the
+  `--add-dir` directories, a private temp directory (`TMPDIR`, mode 0700, one per process) and
+  `/dev/null`; reading and the network stay unrestricted. The rules are built in the parent and
+  applied between fork and exec (`pre_exec`, the one `unsafe` block), so agentkit itself stays
+  unrestricted and every grandchild inherits them. Landlock ABI 3 (Linux 6.2) is a hard
+  requirement: below it truncation outside the workspace would still be possible. Requested but
+  not enforceable fails twice: `agentkit` stops at start (exit 3), and each shell command fails
+  instead of running unsandboxed. Switched by an environment variable like `AGENTKIT_HOOKS`, so
+  sub-agents, swarm members and work items get it without a new `CodingAgentConfig` field.
+  Hooks, the TUI `!` command and MCP servers are not sandboxed. `landlock` is a
+  Linux-only target dependency, so other builds pull nothing new.
 - **Native Anthropic-Anbindung** (`AnthropicLlm` in `src/llm/anthropic.rs`, `--provider
   anthropic`, kein Python-Pendant). Kein OpenAI-Shim, sondern die Messages API direkt —
   weil erst sie drei Dinge liefert, auf die ein Agent-Loop angewiesen ist: Prompt-Caching

@@ -32,6 +32,41 @@ pub(super) fn apply_hooks_flag(args: &Args) {
     }
 }
 
+/// `--sandbox` (#87, see `agentkit::sandbox`): passed on as
+/// `AGENTKIT_SANDBOX=1` like `--hooks`, so every build path of the coding tools
+/// (REPL, TUI, `work`, `acp`, `mcp-serve`) gets it. Taken out of `argv` before
+/// any verb, because the verbs parse their own grammar.
+///
+/// Not in the option table: an entry there must also appear in the help and
+/// the completions, whose golden fixtures change only with the maintainer's
+/// approval.
+///
+/// A requested sandbox (flag or variable) that cannot be enforced ends the
+/// start with exit 3, like an invalid option: never a run without it.
+pub(super) fn apply_sandbox_flag(argv: &mut Vec<String>) {
+    if take_sandbox_flag(argv) {
+        std::env::set_var(agentkit::sandbox::SANDBOX_ENV, "1");
+    }
+    if agentkit::sandbox::requested() {
+        if let Err(e) = agentkit::sandbox::check() {
+            eprintln!("[ERROR] {e}");
+            std::process::exit(agentkit::ExitCode::ContextError.code());
+        }
+    }
+}
+
+/// Removes every `--sandbox` that stands as an option; `true` if there was
+/// one. Behind `--` or as the value of another option it is prompt text and
+/// stays.
+fn take_sandbox_flag(argv: &mut Vec<String>) -> bool {
+    let mut found = false;
+    while let Some(pos) = super::args::meta_option_pos(argv, "--sandbox") {
+        argv.remove(pos);
+        found = true;
+    }
+    found
+}
+
 /// `(--skills, --agents)` samt allem Installierten (`packages::installed_dirs`).
 /// Unter `--tools` nur das Ausdrückliche: dann ist der Lauf ein Werkzeug in
 /// einer Pipeline, und ein Skill-Hinweis im Prompt würde ihn verändern —
@@ -962,6 +997,33 @@ fn attach_ctx(
 mod tests {
     use super::*;
     use crate::tests::v;
+
+    /// `--sandbox` is taken out wherever it stands as an option, also in
+    /// front of a verb's own arguments; as prompt text it stays.
+    #[test]
+    fn sandbox_flag_is_taken_only_as_an_option() {
+        let take = |argv: &[&str]| {
+            let mut argv = v(argv);
+            let found = take_sandbox_flag(&mut argv);
+            (found, argv)
+        };
+        assert_eq!(take(&["--sandbox", "-p", "x"]), (true, v(&["-p", "x"])));
+        assert_eq!(
+            take(&["work", "run", "--sandbox", "p"]),
+            (true, v(&["work", "run", "p"]))
+        );
+        assert_eq!(take(&["--sandbox", "x", "--sandbox"]), (true, v(&["x"])));
+        assert_eq!(take(&["x"]), (false, v(&["x"])));
+        assert_eq!(take(&["--", "--sandbox"]), (false, v(&["--", "--sandbox"])));
+        assert_eq!(
+            take(&["--system", "--sandbox", "x"]),
+            (false, v(&["--system", "--sandbox", "x"]))
+        );
+        // The rest still parses: the flag never reaches the option table.
+        let mut argv = v(&["--sandbox", "-w", "ws", "x"]);
+        assert!(take_sandbox_flag(&mut argv));
+        assert_eq!(Args::parse(&argv).workspace, "ws");
+    }
 
     /// `--model NAME`: ein Name aus `models` bestimmt Anbieter und Modell,
     /// jeder andere bleibt der rohe Modellname für den gewählten Anbieter.

@@ -1497,12 +1497,26 @@ Verhalten herstellt."
         None
     }
 
+    /// With `--sandbox` ([`crate::sandbox`]): the shell child may write only to
+    /// the workspace and the added directories. Read at every spawn, so a
+    /// directory added at runtime counts at once. `Err` when requested but not
+    /// enforceable: the command must not run without it.
+    fn sandbox_shell(&self, cmd: &mut Command) -> Result<(), String> {
+        if !crate::sandbox::requested() {
+            return Ok(());
+        }
+        let mut writable = vec![self.inner.workspace.clone()];
+        writable.extend(self.add_dirs());
+        crate::sandbox::restrict(cmd, &writable)
+    }
+
     pub fn run_shell(&self, command: &str) -> Result<String, String> {
         if let Some(refused) = self.shell_vorpruefung(command) {
             return Ok(refused);
         }
         let mut cmd = shell_command(command);
         cmd.current_dir(&self.inner.workspace);
+        self.sandbox_shell(&mut cmd)?;
 
         // Timeout + Stop-Knopf: der laufende Befehl wird bei Abbruch sofort
         // beendet, statt bis zum Timeout weiterzulaufen.

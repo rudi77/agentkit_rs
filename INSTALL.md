@@ -98,10 +98,10 @@ Executable ohne Laufzeitabhängigkeiten.
 
 ```bash
 # Installiert `agentkit` nach ~/.cargo/bin — derselbe Feature-Satz wie der Release
-cargo install --path agentkit_app --bin agentkit --features "tui pdf ctxman tiktoken graph work viz"
+cargo install --path agentkit_app --bin agentkit --features "tui pdf ctxman tiktoken graph work viz sandbox"
 
 # Ohne Terminal-UI (schlanker), sonst identisch
-cargo install --path agentkit_app --bin agentkit --features "pdf ctxman tiktoken graph work viz"
+cargo install --path agentkit_app --bin agentkit --features "pdf ctxman tiktoken graph work viz sandbox"
 ```
 
 > Das sind exakt die Feature-Sätze der beiden Release-Varianten (siehe Tabelle unten);
@@ -131,10 +131,10 @@ Feature-Satz:
 
 | Datei | Plattform | Features | Wofür |
 |---|---|---|---|
-| `agentkit-windows-x86_64.exe`     | Windows | `tui pdf ctxman tiktoken graph work viz` | der interaktive Alltag (inkl. `agentkit --tui`) |
-| `agentkit-linux-x86_64`           | Linux   | `tui pdf ctxman tiktoken graph work viz` | dito |
-| `agentkit-cli-windows-x86_64.exe` | Windows | `pdf ctxman tiktoken graph work viz` | **Skripte, Pipelines, CI** — ohne `ratatui`, schlanker |
-| `agentkit-cli-linux-x86_64`       | Linux   | `pdf ctxman tiktoken graph work viz` | dito |
+| `agentkit-windows-x86_64.exe`     | Windows | `tui pdf ctxman tiktoken graph work viz sandbox` | der interaktive Alltag (inkl. `agentkit --tui`) |
+| `agentkit-linux-x86_64`           | Linux   | `tui pdf ctxman tiktoken graph work viz sandbox` | dito |
+| `agentkit-cli-windows-x86_64.exe` | Windows | `pdf ctxman tiktoken graph work viz sandbox` | **Skripte, Pipelines, CI** — ohne `ratatui`, schlanker |
+| `agentkit-cli-linux-x86_64`       | Linux   | `pdf ctxman tiktoken graph work viz sandbox` | dito |
 
 Every release also carries a `SHA256SUMS` file with the SHA-256 of each asset. The setup
 script (`scripts/agentkit_setup.ps1`) and the GitHub Action (`action.yml`) verify their

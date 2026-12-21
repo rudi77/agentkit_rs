@@ -62,6 +62,9 @@ tiktoken = ["ctxman", "agentkit/tiktoken"]
 # quittiert `--upgrade` nur mit einer Meldung; die Domänenlogik selbst
 # (Asset-/Tag-Auswahl, Versionsvergleich) bleibt ungegated und offline testbar.
 upgrade = ["dep:ureq"]
+# Write sandbox for shell commands (`--sandbox`): Landlock, Linux only. On other
+# targets it adds nothing; a requested sandbox then fails at start.
+sandbox = ["agentkit/sandbox"]
 
 # KEIN `panic = "abort"` (anders als agentkits eigenes Profil, das ~1 MB spart):
 # der Schwarm-Supervisor erkennt Actor-Panics über Thread-Unwinding

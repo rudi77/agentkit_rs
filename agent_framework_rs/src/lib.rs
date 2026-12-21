@@ -55,6 +55,7 @@ pub mod mcp_server;
 pub mod memory;
 pub mod planning;
 pub mod roles;
+pub mod sandbox;
 pub mod schema;
 pub mod sessions;
 pub mod skills;

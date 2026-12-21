@@ -394,6 +394,7 @@ beendet die Optionen (danach ist alles wörtlicher Auftrag, auch wenn es mit `-`
 | `-o, --output DATEI` | Resultat in DATEI statt auf stdout |
 | `-q, --quiet` | stderr komplett stumm |
 | `--dry-run` | zerstörerische Schreib-/MCP-Aktionen blockieren (nur auf stderr protokollieren) |
+| `--sandbox` | Linux only: shell commands (`run_shell`, background shells) may write only to the workspace, the `--add-dir` directories and a private temp directory — enforced by the kernel (Landlock). Fails at start if it cannot be enforced. See [Sicherheit](#13-sicherheit). Not yet listed in `--help`. |
 | `--max-context N` | Obergrenze für den Auftrag samt stdin und `-f`-Dateien in Tokens (Default 128000), vor dem Lauf geschätzt → sonst Exit 3 |
 | `--json-retries N` | Versuche für gültiges JSON (Default 3) → sonst Exit 4 |
 | `--mcp-config FILE` | MCP-Server aus `.mcp.json` laden (sonst Auto-Discovery) |
@@ -920,6 +921,22 @@ bindet.
 - **Hooks:** eigene Shell-Kommandos vor und nach jedem Datei-/Shell-/Git-Werkzeug — für
   Formatter und Linter nach jeder Änderung oder eine Policy vor jedem Befehl. Details im
   Abschnitt [Hooks](#hooks) unten.
+- **Write sandbox for shell commands (`--sandbox`, Linux):** `run_shell` and the background
+  shells can otherwise write anywhere your user may write. With `--sandbox` (or
+  `AGENTKIT_SANDBOX=1`) the kernel (Landlock) lets these commands, and everything they start,
+  write only beneath the workspace (`-w`; in `agentkit work --git-isolation` the item's
+  worktree), the directories added with `--add-dir`/`/add-dir`, a private temp directory (set as
+  `TMPDIR`) and `/dev/null`. Everything else stays readable but not writable, including `/tmp`,
+  `/dev/shm` and your home directory. The network is not restricted. Approval works as before;
+  the sandbox limits what an approved command can do. agentkit itself, hooks, the TUI `!` command
+  and MCP servers are not sandboxed. It needs Linux 6.2 or newer with Landlock enabled and a
+  build with the `sandbox` feature (the release binaries have it). If it cannot be enforced —
+  another OS, an older kernel, a build without the feature — agentkit stops at start with an
+  error and exit 3 instead of running unsandboxed. Consequences to know: tools that write to
+  caches in your home directory (`~/.cargo`, `~/.npm`, `~/.cache`) fail unless you add those
+  directories with `--add-dir`; in a workspace that is a subdirectory of a Git repository,
+  `git add`/`git commit` fail because `.git` lies outside — add the repository root with
+  `--add-dir`; `sudo` and other setuid programs do not gain privileges.
 - **Secrets:** Lege API-Keys in `.env` (nicht einchecken) oder in Umgebungsvariablen — nie in
   Skripte/Prompts. Bedenke: `run_shell` kann alles, was deine Shell kann.
 - **Keys in child processes:** `run_shell` and MCP servers inherit the full environment by

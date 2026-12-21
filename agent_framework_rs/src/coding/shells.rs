@@ -113,6 +113,7 @@ impl CodingTools {
         };
         let mut cmd = shell_command(command);
         cmd.current_dir(&self.inner.workspace);
+        self.sandbox_shell(&mut cmd)?;
         let mut child = spawn_piped(&mut cmd)?;
         let (stdout, out) = drain(child.stdout.take());
         let (stderr, err) = drain(child.stderr.take());
