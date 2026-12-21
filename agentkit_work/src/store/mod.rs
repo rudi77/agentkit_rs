@@ -166,6 +166,11 @@ impl WorkStore {
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, WorkError> {
         let dir_path = dir.as_ref().to_path_buf();
         acquire_lock(&dir_path)?;
+        // Holding the lock means no runner is alive: a request file is left
+        // from one that was killed. Without this, `work pause`/`work cancel`
+        // would take a later lock holder for a runner and leave a request
+        // nobody reads (#297).
+        crate::control::remove_stale(&dir_path);
         Self::open_locked(dir_path.clone()).map_err(|e| {
             let _ = std::fs::remove_file(dir_path.join(LOCK_FILE));
             e

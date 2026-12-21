@@ -61,6 +61,7 @@ cargo test --manifest-path agent_framework_rs/Cargo.toml --no-default-features
 cargo test --manifest-path agent_framework_rs/Cargo.toml --no-default-features --features ctxman
 cargo test --manifest-path agent_framework_rs/Cargo.toml --no-default-features --features tui   # the TUI tests
 cargo test --manifest-path agent_framework_rs/Cargo.toml --no-default-features --features sandbox   # the Landlock shell sandbox (its enforcement tests run on Linux only)
+cargo test --manifest-path agent_framework_rs/Cargo.toml --no-default-features --features web   # the web_fetch tool (offline: local addresses must be refused)
 cargo test --manifest-path agent_framework_rs/Cargo.toml --no-default-features skills   # single test by substring
 
 # agentkit_app — the executable, full build as released
@@ -94,7 +95,7 @@ cargo test --manifest-path agentkit_app/Cargo.toml --no-default-features --featu
 # feature list is given: once with default features (the `cfg(not(feature))` branches)
 # and once with the list below.
 cargo clippy --manifest-path agent_framework_rs/Cargo.toml --all-targets
-cargo clippy --manifest-path agent_framework_rs/Cargo.toml --all-targets --features "tui pdf ctxman tiktoken sandbox"
+cargo clippy --manifest-path agent_framework_rs/Cargo.toml --all-targets --features "tui pdf ctxman tiktoken sandbox web"
 cargo clippy --manifest-path ctxman_rs/Cargo.toml --all-targets --all-features
 cargo clippy --manifest-path agentkit_swarm/Cargo.toml --all-targets
 cargo clippy --manifest-path agentkit_swarm/Cargo.toml --all-targets --features "openai ctxman"

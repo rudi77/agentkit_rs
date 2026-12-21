@@ -1,33 +1,41 @@
-//! Der Runner: arbeitet einen Lauf ab, bis er fertig, blockiert, budgetiert
-//! oder abgebrochen ist.
+//! The runner: works a run until it is done, blocked, out of budget or
+//! canceled.
 //!
-//! Ein Koordinator und bis zu `WorkBudget::max_parallel_agents` Worker. Der
-//! Koordinator ist der Thread des Aufrufers: nur er befragt den Scheduler,
-//! claimt Items und ruft `on_progress`. Jeder Versuch läuft in einem eigenen
-//! Worker-Thread (`std::thread::scope` — kein Pool, keine Runtime, kein
-//! Worker überlebt den Aufruf) und meldet Fortschritt und Ergebnis über einen
-//! Kanal zurück. Mit einem Worker ist der Ablauf derselbe wie vor der
-//! Parallelität, nur dass der Versuch in einem eigenen Thread läuft.
+//! One coordinator and up to `WorkBudget::max_parallel_agents` workers. The
+//! coordinator is the caller's thread: only it asks the scheduler, claims
+//! items and calls `on_progress`. Each attempt runs in its own worker thread
+//! (`std::thread::scope`: no pool, no runtime, no worker outlives the call)
+//! and reports progress and result back over a channel. With one worker the
+//! flow is the same as before parallelism, except that the attempt runs in a
+//! thread of its own.
 //!
-//! Kein Daemon, kein eigener Thread für den Heartbeat — der läuft im
-//! Event-Callback des laufenden Agenten (bewusste Plan-Entscheidung: ein
-//! Agent, der keine Events mehr produziert, ist genau der Fall, den das Lease
-//! abdecken soll).
+//! No daemon and no built-in scheduler: a run ends when it is done, blocked,
+//! out of budget or waiting for approval, and an external scheduler (cron, a
+//! systemd timer, the Windows Task Scheduler) starts `agentkit work run` again
+//! on its next tick; recipes are in the README section "Running on a
+//! schedule". No thread of its own for the heartbeat either; it runs in the
+//! event callback of the running agent (deliberate plan decision: an agent
+//! that stops producing events is exactly the case the lease has to cover).
 
 use std::fmt::Write as _;
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
-use agentkit::{AgentEvent, Cancel};
+use agentkit::{AgentEvent, Cancel, EventData};
 
+use crate::control::{ControlListener, ControlRequest, POLL_INTERVAL};
 use crate::error::WorkError;
-use crate::event::{WorkEvent, AUTOMATED_TESTS_BY};
-use crate::executor::{AgentExecutor, AgentWorkPackage};
+use crate::event::{WorkEvent, AUTOMATED_TESTS_BY, COMPOSITE_BY, PEER_REVIEW_BY};
+use crate::executor::{
+    artifact_path_below, parse_peer_verdict, AgentExecutor, AgentWorkPackage, PeerReviewRequest,
+    PeerVerdict,
+};
 use crate::graph::GraphGateway;
 use crate::model::{
-    id_order, item_branch_name, now_ms, ArtifactKind, AttemptId, AttemptStatus, CompletionReason,
-    ExecutorKind, FailureInfo, FailureKind, RunStatus, VerificationPolicy, WorkArtifact,
-    WorkBudget, WorkItem, WorkItemId, WorkItemKind, WorkItemStatus,
+    id_order, item_branch_name, now_ms, ArtifactKind, AttemptId, AttemptStatus, AttemptUsage,
+    CompletionReason, ExecutorKind, FailureInfo, FailureKind, RunStatus, VerificationPolicy,
+    WorkArtifact, WorkBudget, WorkItem, WorkItemId, WorkItemKind, WorkItemStatus,
 };
 use crate::scheduler::{self, Decision};
 use crate::state::WorkState;
@@ -167,7 +175,15 @@ fn create_plan_item(
     verification_policy: VerificationPolicy,
 ) -> Result<Option<WorkItemId>, WorkError> {
     let snapshot = store.snapshot();
-    if snapshot.items.values().any(|it| it.run_id == run_id) {
+    // Deleted items count as well: a run whose items the operator deleted
+    // has a plan, an empty one. Planning it anew would start model work
+    // nobody asked for.
+    if snapshot
+        .items
+        .values()
+        .chain(snapshot.deleted_items.values())
+        .any(|it| it.run_id == run_id)
+    {
         return Ok(None);
     }
     // Not checked against `max_work_items`: the limit counts the items the
@@ -241,6 +257,10 @@ fn create_plan_item(
 /// - **Abbruch** (`cancel`): die Agenten beobachten denselben Schalter und
 ///   beenden ihren Versuch selbst; jeder wird als unterbrochen journalt und
 ///   zählt nicht gegen `max_attempts`.
+/// - **Request of `work pause`/`work cancel`** from another process (#297,
+///   see `control`): the runner sets the same switch, so it stops like
+///   Ctrl-C. A pause ends in `RunPaused`, a cancel in `RunCanceled`. Only
+///   for a store with a directory; `in_memory` has nowhere to read from.
 /// - **Harter Fehler** eines Versuchs: die übrigen laufen zu Ende und werden
 ///   journalt, dann kommt der ERSTE Fehler zurück.
 /// - **Budget, Freigabe-Halt, Blockade:** der Lauf pausiert bzw. endet erst,
@@ -303,14 +323,23 @@ pub fn run_to_completion(
     // regulär und werden journalt — bezahlte Arbeit wird nicht weggeworfen.
     let mut stop: Option<Stop> = None;
     let (tx, rx) = mpsc::channel::<WorkerMessage>();
+    let mut control = ControlListener::start(store.dir());
+    // The due time of the retry backoff last announced, so a waiting run
+    // prints one note per wait, not one per poll.
+    let mut announced_backoff: Option<u64> = None;
 
     std::thread::scope(|scope| loop {
+        apply_control_request(&mut control, &mut stop, cancel, on_progress);
         if stop.is_none() && cancel.load(Ordering::SeqCst) {
             stop = Some(Stop::Canceled("Lauf durch Stop-Knopf abgebrochen"));
         }
 
         let snapshot = store.snapshot();
         let decided_seq = snapshot.seq;
+        // One clock reading for `decide` and the backoff wake-up below: a
+        // retry that becomes due between two readings would otherwise be
+        // neither started nor waited for.
+        let decided_at_ms = now_ms();
         let decision = match &stop {
             Some(_) => None,
             None => Some(scheduler::decide(
@@ -318,7 +347,7 @@ pub fn run_to_completion(
                 run_id,
                 &budget,
                 started_at_ms,
-                now_ms(),
+                decided_at_ms,
             )),
         };
 
@@ -328,9 +357,18 @@ pub fn run_to_completion(
             // Runde von `decide` muss das Item schon als laufend sehen, sonst
             // vergäbe sie es ein zweites Mal.
             let agent_id = worker_agent_id(cfg, slot);
-            let claim = match claim_attempt(store, item_id, &agent_id, cfg.lease_secs, on_progress)
-            {
-                Ok(claim) => claim,
+            let claim = match claim_attempt(
+                store,
+                item_id,
+                &agent_id,
+                &budget,
+                cfg.lease_secs,
+                on_progress,
+            ) {
+                Ok(Some(claim)) => claim,
+                // A parallel attempt journaled usage that reached a limit
+                // after `decide`: the next round of `decide` pauses the run.
+                Ok(None) => continue,
                 Err(e) => {
                     stop = Some(Stop::Failed(e));
                     continue;
@@ -347,7 +385,17 @@ pub fn run_to_completion(
                 .name(agent_id)
                 .stack_size(WORKER_STACK_BYTES)
                 .spawn_scoped(scope, move || {
-                    run_worker(store, claim, slot, budget, started_at_ms, cfg, executor, tx)
+                    run_worker(
+                        store,
+                        claim,
+                        slot,
+                        budget,
+                        started_at_ms,
+                        cfg,
+                        executor,
+                        cancel,
+                        tx,
+                    )
                 });
             if let Err(e) = spawned {
                 // Der Claim steht im Journal, läuft aber nirgends — die
@@ -365,11 +413,39 @@ pub fn run_to_completion(
             // Warten, bis ein Versuch endet — oder bis sich am Journal etwas
             // ändert, während ein Platz frei ist (ein Agent hat mit
             // `work_add_item` ein Item angelegt, das sofort laufen kann).
+            //
+            // An item in its retry backoff that becomes due while others run
+            // takes a free slot then, not only after the next attempt ends.
+            let wake_at = if stop.is_none() && !free_slots.is_empty() {
+                scheduler::next_retry_due_ms(&snapshot, run_id, &budget, decided_at_ms)
+            } else {
+                None
+            };
             loop {
-                let message = rx.recv().expect("der Koordinator hält selbst einen Sender");
+                // Poll for live requests even when workers are silent. Check
+                // the deadline on every message so progress cannot delay a retry.
+                let wait = wake_at.map_or(POLL_INTERVAL, |at| {
+                    Duration::from_millis(at.saturating_sub(now_ms())).min(POLL_INTERVAL)
+                });
+                if wait.is_zero() {
+                    break;
+                }
+                let message = match rx.recv_timeout(wait) {
+                    Ok(message) => message,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        apply_control_request(&mut control, &mut stop, cancel, on_progress);
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        unreachable!("the coordinator holds a sender itself")
+                    }
+                };
                 match message {
                     WorkerMessage::Progress(progress) => {
                         on_progress(progress);
+                        if control.due() {
+                            apply_control_request(&mut control, &mut stop, cancel, on_progress);
+                        }
                         let may_start_more = stop.is_none() && !free_slots.is_empty();
                         if may_start_more && store.snapshot().seq != decided_seq {
                             break;
@@ -429,6 +505,19 @@ pub fn run_to_completion(
                     WorkEvent::RunPaused {
                         run: run_id.to_string(),
                         reason: reason.to_string(),
+                        at_ms: now_ms(),
+                    },
+                    CompletionReason::Canceled,
+                    completed,
+                    failed,
+                    attempts_started,
+                );
+            }
+            Some(Stop::CanceledForGood) => {
+                return finish_run(
+                    store,
+                    WorkEvent::RunCanceled {
+                        run: run_id.to_string(),
                         at_ms: now_ms(),
                     },
                     CompletionReason::Canceled,
@@ -534,6 +623,24 @@ pub fn run_to_completion(
                     attempts_started,
                 );
             }
+            Decision::RetryBackoff { items, until_ms } => {
+                // Nothing runs, but the run goes on by itself once the wait
+                // is over. Sleep in short steps, so a cancel or the wall-time
+                // budget (checked by `decide`) still takes effect promptly.
+                if announced_backoff != Some(until_ms) {
+                    announced_backoff = Some(until_ms);
+                    let mut ids = items;
+                    ids.sort_by_key(|id| id_order(id));
+                    let secs = until_ms.saturating_sub(now_ms()).div_ceil(1000);
+                    on_progress(WorkProgress::Note(format!(
+                        "retry backoff: {} waiting, next retry in {secs}s.",
+                        ids.join(", ")
+                    )));
+                }
+                let wait = until_ms.saturating_sub(now_ms()).min(BACKOFF_POLL_MS);
+                std::thread::sleep(Duration::from_millis(wait));
+                continue;
+            }
             // `Run` ohne freien Platz kann nur heißen, dass im Journal ein
             // Item als laufend steht, das dieser Prozess nicht fährt — auch
             // das löst sich nicht von selbst.
@@ -562,6 +669,10 @@ pub fn run_to_completion(
     })
 }
 
+/// Longest single sleep while a run waits out a retry backoff with nothing
+/// running: the bound on how late a cancel is noticed.
+const BACKOFF_POLL_MS: u64 = 200;
+
 /// Stack eines Worker-Threads — die Größe, die der Haupt-Thread üblicherweise
 /// hat. Der Standard für neue Threads ist ein Viertel davon.
 const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
@@ -570,6 +681,9 @@ const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 enum Stop {
     /// Abbruch durch den Nutzer; der Text ist der Grund im `RunPaused`.
     Canceled(&'static str),
+    /// `work cancel` from another process: the run ends with `RunCanceled`
+    /// and cannot be resumed.
+    CanceledForGood,
     /// Ein harter Fehler (Konfiguration, Journal, Git) — er wird zurückgegeben,
     /// sobald die übrigen Versuche beendet sind.
     Failed(WorkError),
@@ -585,6 +699,38 @@ enum WorkerMessage {
         item_id: WorkItemId,
         result: Result<AttemptOutcome, WorkError>,
     },
+}
+
+/// Reason in `RunPaused` after a request of `work pause`.
+const PAUSE_REQUEST_REASON: &str = "paused by 'work pause'";
+
+/// Applies a request of `work pause`/`work cancel` (#297, see `control`):
+/// decides the stop and sets the shared stop switch, so running agents end
+/// their attempts at their next step, exactly like Ctrl-C. A hard error is
+/// never overridden; a cancel upgrades any other stop, a pause only starts
+/// one. The request stays in its file, so seeing it again changes nothing.
+fn apply_control_request(
+    control: &mut ControlListener,
+    stop: &mut Option<Stop>,
+    cancel: &Cancel,
+    on_progress: &mut dyn FnMut(WorkProgress),
+) {
+    if matches!(stop, Some(Stop::Failed(_) | Stop::CanceledForGood)) {
+        return;
+    }
+    let note = match control.poll() {
+        Some(ControlRequest::Cancel) => {
+            *stop = Some(Stop::CanceledForGood);
+            "cancel requested by 'work cancel': stopping running attempts, then canceling the run"
+        }
+        Some(ControlRequest::Pause) if stop.is_none() => {
+            *stop = Some(Stop::Canceled(PAUSE_REQUEST_REASON));
+            "pause requested by 'work pause': stopping running attempts, then pausing the run"
+        }
+        Some(ControlRequest::Pause) | None => return,
+    };
+    cancel.store(true, Ordering::SeqCst);
+    on_progress(WorkProgress::Note(note.to_string()));
 }
 
 /// Kennung des Workers auf Platz `slot`, wie sie im Journal am Versuch steht.
@@ -608,6 +754,7 @@ fn run_worker(
     started_at_ms: u64,
     cfg: &RunnerConfig,
     executor: &dyn AgentExecutor,
+    cancel: &Cancel,
     tx: mpsc::Sender<WorkerMessage>,
 ) {
     // Meldet `Done` auch dann, wenn der Versuch panict: der Koordinator
@@ -653,7 +800,17 @@ fn run_worker(
         executor,
         &mut on_progress,
     )
-    .and_then(|executed| record_attempt(store, &claim, executed, cfg, executor, &mut on_progress));
+    .and_then(|executed| {
+        record_attempt(
+            store,
+            &claim,
+            executed,
+            cfg,
+            executor,
+            cancel,
+            &mut on_progress,
+        )
+    });
     done.result = Some(result);
 }
 
@@ -1234,6 +1391,12 @@ struct AttemptOutcomeMeta<'a> {
     attempt_number: u32,
     workspace: String,
     git: &'a GitAttemptCtx,
+    /// The run's stop switch: the synchronous checks look at it between
+    /// checks and after a peer review.
+    cancel: &'a Cancel,
+    /// `WorkToolCtx::artifacts_dir` of the attempt ([`attempt_artifacts_dir`]),
+    /// for the brief of a peer review.
+    artifacts_dir: std::path::PathBuf,
 }
 
 /// Was der Claim über einen Versuch festhält — alles, was die folgenden
@@ -1284,9 +1447,10 @@ fn claim_attempt(
     store: &Arc<WorkStore>,
     item_id: &WorkItemId,
     agent_id: &str,
+    budget: &WorkBudget,
     lease_secs: u64,
     on_progress: &mut dyn FnMut(WorkProgress),
-) -> Result<ClaimedAttempt, WorkError> {
+) -> Result<Option<ClaimedAttempt>, WorkError> {
     let before = store.snapshot();
     // Nur die Referenz halten: das ganze Item (Beschreibung, Abhängigkeiten,
     // Kriterien) klonen wäre hier verschwendet, gebraucht werden nur diese
@@ -1307,7 +1471,15 @@ fn claim_attempt(
     // ID-Vergabe im Schreiber-Lock (`submit_with`), nicht aus `before`
     // (Snapshot außerhalb des Locks): Agenten anderer Versuche schreiben
     // gleichzeitig ins Journal (`work_add_item`, `work_artifact`).
-    let (_, claimed_event) = store.submit_with(move |snapshot| {
+    // The usage limits once more, under the writer lock: a parallel attempt
+    // may have journaled usage that reached one since `decide` read its
+    // snapshot. Without this check an attempt could start after the limit.
+    let mut limit_reached = false;
+    let claimed = store.submit_with(|snapshot| {
+        if scheduler::usage_limit_reached(snapshot, budget).is_some() {
+            limit_reached = true;
+            return Err(WorkError::Invalid("usage limit reached".to_string()));
+        }
         Ok(WorkEvent::WorkItemClaimed {
             item: item_id_for_claim,
             agent: agent_for_claim,
@@ -1315,7 +1487,11 @@ fn claim_attempt(
             lease_expires_ms,
             at_ms: claimed_at,
         })
-    })?;
+    });
+    if limit_reached {
+        return Ok(None);
+    }
+    let (_, claimed_event) = claimed?;
     let attempt_id: AttemptId = match claimed_event {
         WorkEvent::WorkItemClaimed { attempt, .. } => attempt,
         _ => unreachable!("submit_with liefert das gebaute Ereignis unverändert zurück"),
@@ -1326,14 +1502,14 @@ fn claim_attempt(
         attempt: attempt_number,
         max_attempts: max_attempts_before,
     });
-    Ok(ClaimedAttempt {
+    Ok(Some(ClaimedAttempt {
         item_id: item_id.clone(),
         attempt_id,
         attempt_number,
         agent_id: agent_id.to_string(),
         claimed_at_ms: claimed_at,
         items_before,
-    })
+    }))
 }
 
 /// Baut das Arbeitspaket, bereitet die Git-Isolation vor und ruft den
@@ -1410,16 +1586,7 @@ fn execute_attempt(
         }
     };
 
-    // Artefakte liegen im Projektverzeichnis des Journals. Ohne Journal
-    // (`in_memory`, z. B. Kurztests) gibt es kein solches Verzeichnis — dann
-    // ein Unterverzeichnis des Workspace, damit `work_artifact` trotzdem
-    // etwas Reales zum Schreiben hat, statt gegen `None` zu scheitern.
-    let mut artifacts_dir = match store.dir() {
-        Some(dir) => dir.join("artifacts"),
-        None => std::path::Path::new(&cfg.workspace)
-            .join(".agentkit")
-            .join("work-artifacts"),
-    };
+    let artifacts_dir = attempt_artifacts_dir(store, cfg, git.workspace().is_some());
     // Unter Git-Isolation arbeitet der Agent im Worktree seines Items. Die
     // Artefakte bleiben, wo sie sind (im Projektverzeichnis des Journals,
     // außerhalb jedes Worktrees) — der Agent bekommt sie als Lese-Wurzel und
@@ -1427,13 +1594,8 @@ fn execute_attempt(
     // mehr erreicht.
     if let Some(worktree_workspace) = git.workspace() {
         pkg.workspace = worktree_workspace.to_string();
-        artifacts_dir = absolute(&artifacts_dir);
         for (_, path, _) in &mut pkg.predecessor_artifacts {
-            let below = path.strip_prefix("artifacts/").unwrap_or(path);
-            *path = artifacts_dir
-                .join(below)
-                .to_string_lossy()
-                .replace('\\', "/");
+            *path = artifact_path_below(&artifacts_dir, path);
         }
         pkg.read_roots
             .push(artifacts_dir.to_string_lossy().to_string());
@@ -1456,6 +1618,7 @@ fn execute_attempt(
 
     let mut steps: u32 = 0;
     let mut tool_calls: u32 = 0;
+    let mut usage = AttemptUsage::default();
     let mut literal_cancel = false;
     let mut last_renew_ms = claim.claimed_at_ms;
     let mut lease_error: Option<WorkError> = None;
@@ -1469,6 +1632,11 @@ fn execute_attempt(
             match ev.etype {
                 agentkit::STEP => steps += 1,
                 agentkit::TOOL_CALL => tool_calls += 1,
+                agentkit::TOKEN_USAGE => {
+                    if let EventData::TokenUsage(u) = &ev.data {
+                        usage.add_call(u);
+                    }
+                }
                 // A real stop emits CANCELLED without a root FINAL. Ignore
                 // phase and helper answers, which belong to other sources.
                 agentkit::FINAL if ev.source.is_empty() => {
@@ -1498,6 +1666,29 @@ fn execute_attempt(
         executor.execute(&pkg, ctx, store.clone(), &mut on_event)
     };
 
+    // The usage is journaled as soon as the agent ends, before anything else
+    // can fail (lease error, verification, the outcome itself): spent tokens
+    // count against the budget whatever the outcome, also those of a failed
+    // or interrupted attempt. A step is at least one model call, so a
+    // provider that reports no usage still counts its calls.
+    usage.model_calls = usage.model_calls.max(u64::from(steps));
+    usage.tool_calls = u64::from(tool_calls);
+    if !usage.is_empty() {
+        let recorded = store.submit(WorkEvent::AttemptUsageRecorded {
+            attempt: attempt_id.clone(),
+            usage,
+            at_ms: now_ms(),
+        });
+        // Accounting must not cost the outcome: a failed write is reported,
+        // and the attempt is still recorded.
+        if let Err(e) = recorded {
+            on_progress(WorkProgress::Note(format!(
+                "Item '{item_id}': usage of attempt '{attempt_id}' not journaled ({e}); \
+                 it does not count against the budget."
+            )));
+        }
+    }
+
     // Ein Fehler beim Lease-Verlängern darf nicht stillschweigend verschwinden
     // — er hätte den Versuch aber auch nicht abbrechen dürfen (das Modell
     // durfte weiterlaufen). Deshalb erst NACH `execute` prüfen und melden.
@@ -1522,6 +1713,31 @@ fn execute_attempt(
     })
 }
 
+/// The artifact directory of an attempt, as its `work_artifact` tool gets it
+/// (`WorkToolCtx::artifacts_dir`). Artifacts live in the project directory
+/// of the journal. Without a journal (`in_memory`, e.g. short tests) there is
+/// no such directory, so a subdirectory of the workspace stands in, and
+/// `work_artifact` still has something real to write to. Under Git isolation
+/// the path is absolute: the attempt works in its worktree, which does not
+/// contain the project directory.
+fn attempt_artifacts_dir(
+    store: &WorkStore,
+    cfg: &RunnerConfig,
+    git_isolated: bool,
+) -> std::path::PathBuf {
+    let dir = match store.dir() {
+        Some(dir) => dir.join("artifacts"),
+        None => std::path::Path::new(&cfg.workspace)
+            .join(".agentkit")
+            .join("work-artifacts"),
+    };
+    if git_isolated {
+        absolute(&dir)
+    } else {
+        dir
+    }
+}
+
 /// Bewertet das Ergebnis eines ausgeführten Versuchs und journalt es:
 /// Erfolg (samt Commit und Verifikation), Fehlschlag (samt Rollback und
 /// Freigabe für einen weiteren Versuch) oder Abbruch.
@@ -1531,6 +1747,7 @@ fn record_attempt(
     executed: ExecutedAttempt,
     cfg: &RunnerConfig,
     executor: &dyn AgentExecutor,
+    cancel: &Cancel,
     on_progress: &mut dyn FnMut(WorkProgress),
 ) -> Result<AttemptOutcome, WorkError> {
     let ExecutedAttempt {
@@ -1554,6 +1771,8 @@ fn record_attempt(
         attempt_number: claim.attempt_number,
         workspace: pkg.workspace.clone(),
         git: &git,
+        cancel,
+        artifacts_dir: attempt_artifacts_dir(store, cfg, git.workspace().is_some()),
     };
     let outcome = match result {
         // Derselbe Ausgang wie beim Integrations-Item
@@ -1614,15 +1833,9 @@ fn record_attempt(
                         on_progress,
                     )?
                 }
-                Some(sub) => record_success(
-                    store,
-                    meta,
-                    sub.summary,
-                    &pkg.item.verification_policy,
-                    cfg,
-                    executor,
-                    on_progress,
-                )?,
+                Some(sub) => {
+                    record_success(store, meta, sub.summary, &pkg, cfg, executor, on_progress)?
+                }
                 // A submission wins over any sentinel, even on the last step.
                 // Keep bare cancellation sentinels for executors without events.
                 None if answer == "(abgebrochen)" && !literal_cancel => {
@@ -1640,7 +1853,7 @@ fn record_attempt(
                         store,
                         meta,
                         answer.clone(),
-                        &pkg.item.verification_policy,
+                        &pkg,
                         cfg,
                         executor,
                         on_progress,
@@ -1775,13 +1988,9 @@ fn absolute(path: &std::path::Path) -> std::path::PathBuf {
 /// späteren Prüfung) und schließt ihn dann gemäß `policy` ab (Phase 5a, §10):
 ///
 /// - `None` — wie vor Phase 5a: direkt `WorkItemCompleted`.
-/// - `AutomatedTests { command }` — `WorkItemSubmittedForVerification`, dann
-///   SOFORT und deterministisch das Kommando im Workspace des Laufs prüfen
-///   (siehe [`run_verification_command`]): Exit 0 → `VerificationApproved` +
-///   `WorkItemCompleted`; sonst → `VerificationRejected` mit der letzten
-///   Ausgabezeile als Grund, danach derselbe Mechanismus wie ein regulärer
-///   fachlicher Fehlschlag (`recovery::finish_failed_attempt`,
-///   `FailureKind::VerificationFailure`).
+/// - `AutomatedTests`, `PeerReview`, `Composite`: `WorkItemSubmittedForVerification`,
+///   then the synchronous checks right away, inside this attempt
+///   ([`run_sync_checks`]).
 /// - `HumanApproval` — `WorkItemSubmittedForVerification`, sonst nichts: der
 ///   Runner rührt das Item nicht mehr an, bis `agentkit work approve`/`reject`
 ///   entscheidet.
@@ -1791,33 +2000,38 @@ fn absolute(path: &std::path::Path) -> std::path::PathBuf {
 ///   (aufgerufen VOM Prüf-Item) entscheidet.
 fn record_success(
     store: &Arc<WorkStore>,
-    mut meta: AttemptOutcomeMeta<'_>,
+    meta: AttemptOutcomeMeta<'_>,
     mut summary: String,
-    policy: &VerificationPolicy,
+    pkg: &AgentWorkPackage,
     cfg: &RunnerConfig,
     executor: &dyn AgentExecutor,
     on_progress: &mut dyn FnMut(WorkProgress),
 ) -> Result<AttemptOutcome, WorkError> {
     let gateway = cfg.graph.as_ref();
+    let policy = &pkg.item.verification_policy;
     // Ein Prüfkommando, das das MODELL gesetzt hat (`work_add_item`), läuft
     // nur nach Freigabe und nie unter `--dry-run` — sonst wäre es ein Weg, an
     // der Freigabe von `run_shell` vorbei beliebige Programme zu starten.
     // Eines vom Bediener läuft wie bisher ohne Rückfrage. Ohne Freigabe
     // schließt das Item OHNE Prüfung ab (keine Policy, also auch keine
     // Promotion); der Grund steht in der Zusammenfassung des Versuchs und
-    // damit im Journal, nicht nur auf stderr.
-    let skipped = match policy {
-        VerificationPolicy::AutomatedTests { command }
-            if store.snapshot().is_agent_added(&meta.item_id) =>
-        {
-            executor.approve_verify_command(command).err().map(|grund| {
-                format!(
-                    "Prüfkommando '{command}' NICHT ausgeführt ({grund}) — Item ohne \
-                     maschinelle Prüfung abgeschlossen."
-                )
-            })
-        }
-        _ => None,
+    // damit im Journal, nicht nur auf stderr. The same holds for every
+    // command inside a `Composite`: one refused command skips the whole
+    // verification, as for a single `AutomatedTests`.
+    let skipped = if store.snapshot().is_agent_added(&meta.item_id) {
+        policy.sync_checks().iter().find_map(|check| match check {
+            VerificationPolicy::AutomatedTests { command } => {
+                executor.approve_verify_command(command).err().map(|grund| {
+                    format!(
+                        "Prüfkommando '{command}' NICHT ausgeführt ({grund}) — Item ohne \
+                         maschinelle Prüfung abgeschlossen."
+                    )
+                })
+            }
+            _ => None,
+        })
+    } else {
+        None
     };
     let policy = match &skipped {
         Some(note) => {
@@ -1893,6 +2107,124 @@ fn record_success(
             )));
             Ok(AttemptOutcome::AwaitingVerification)
         }
+        VerificationPolicy::AutomatedTests { .. }
+        | VerificationPolicy::PeerReview
+        | VerificationPolicy::Composite(_) => {
+            run_sync_checks(store, meta, summary, pkg, executor, gateway, on_progress)
+        }
+    }
+}
+
+/// `AgentEvent::source` of the peer reviewer's events in `WorkProgress::Agent`.
+const PEER_REVIEW_SOURCE: &str = "peer-review";
+
+/// Outcome of one synchronous check ([`run_sync_check`]).
+enum CheckOutcome {
+    /// `note` goes into the reason of the final `VerificationApproved`.
+    Passed {
+        by: &'static str,
+        note: Option<String>,
+    },
+    Rejected {
+        by: &'static str,
+        reason: String,
+    },
+    /// The run was stopped while the check ran: no verdict.
+    Interrupted,
+}
+
+/// Runs the synchronous checks of the item's policy in order
+/// ([`VerificationPolicy::sync_checks`]) on an attempt that already waits in
+/// `AwaitingVerification`. The first rejection rejects the attempt and skips
+/// the remaining checks. When all pass, ONE `VerificationApproved` follows,
+/// then `WorkItemCompleted`: an approval per check would let recovery complete
+/// a composite whose later checks never ran (it finishes every approved
+/// attempt, `recovery::recover_matching`).
+///
+/// An interruption leaves the item waiting without a verdict; the next
+/// `work run` releases it for a new attempt without counting it
+/// (`recovery`, third pass).
+fn run_sync_checks(
+    store: &Arc<WorkStore>,
+    mut meta: AttemptOutcomeMeta<'_>,
+    summary: String,
+    pkg: &AgentWorkPackage,
+    executor: &dyn AgentExecutor,
+    gateway: Option<&Arc<dyn GraphGateway>>,
+    on_progress: &mut dyn FnMut(WorkProgress),
+) -> Result<AttemptOutcome, WorkError> {
+    let policy = &pkg.item.verification_policy;
+    let mut passed: Vec<(&'static str, Option<String>)> = Vec::new();
+    for (index, check) in policy.sync_checks().iter().enumerate() {
+        // A stop between two checks: the next one must not start. Not
+        // before the first, so a single check behaves as before.
+        let outcome = if index > 0 && meta.cancel.load(Ordering::SeqCst) {
+            CheckOutcome::Interrupted
+        } else {
+            run_sync_check(store, &meta, &summary, check, pkg, executor, on_progress)?
+        };
+        match outcome {
+            CheckOutcome::Passed { by, note } => passed.push((by, note)),
+            CheckOutcome::Rejected { by, reason } => {
+                return record_verification_rejected(
+                    store,
+                    &meta.item_id,
+                    &meta.attempt_id,
+                    by,
+                    reason,
+                    on_progress,
+                );
+            }
+            CheckOutcome::Interrupted => {
+                on_progress(WorkProgress::Note(format!(
+                    "Item '{}': verification interrupted; the next 'agentkit work run' releases \
+                     the item for a new attempt.",
+                    meta.item_id
+                )));
+                return Ok(AttemptOutcome::Interrupted);
+            }
+        }
+    }
+    let (by, reason) = match (policy, passed.as_slice()) {
+        (VerificationPolicy::Composite(_), _) => {
+            let lines: Vec<String> = passed
+                .iter()
+                .map(|(by, note)| match note {
+                    Some(note) => format!("{by}: {note}"),
+                    None => format!("{by}: passed"),
+                })
+                .collect();
+            (COMPOSITE_BY, Some(lines.join("\n")))
+        }
+        (_, [(by, note)]) => (*by, note.clone()),
+        _ => unreachable!("a single check yields exactly one result"),
+    };
+    // A fresh timestamp AFTER the checks, which can take minutes: `meta.at_ms`
+    // is from before them, and reusing it would date `WorkItemCompleted`
+    // before `VerificationApproved` (code review finding).
+    let approved_at = now_ms();
+    store.submit(WorkEvent::VerificationApproved {
+        item: meta.item_id.clone(),
+        attempt: meta.attempt_id.clone(),
+        by: by.to_string(),
+        reason,
+        at_ms: approved_at,
+    })?;
+    meta.at_ms = approved_at;
+    finish_completed(store, meta, summary, policy, gateway, on_progress)
+}
+
+/// Runs ONE synchronous check: a verification command or a peer review.
+fn run_sync_check(
+    store: &Arc<WorkStore>,
+    meta: &AttemptOutcomeMeta<'_>,
+    summary: &str,
+    check: &VerificationPolicy,
+    pkg: &AgentWorkPackage,
+    executor: &dyn AgentExecutor,
+    on_progress: &mut dyn FnMut(WorkProgress),
+) -> Result<CheckOutcome, WorkError> {
+    match check {
         VerificationPolicy::AutomatedTests { command } => {
             // Ein `WorkError` hier (Kommando nicht startbar, `try_wait`
             // scheitert) ist ein KONFIGURATIONSFEHLER des Operators — kein
@@ -1904,34 +2236,103 @@ fn record_success(
             // nächsten Arbeitspaket. `?` propagiert stattdessen bis zum
             // Aufrufer von `run_to_completion` — der Lauf bricht sichtbar ab,
             // statt den Fehler stillschweigend in einen Retry umzudeuten.
-            match run_verification_command(command, &meta.workspace, VERIFY_COMMAND_TIMEOUT_SECS)? {
-                VerificationRun::Passed => {
-                    // Frischer Zeitstempel NACH dem (ggf. minutenlangen)
-                    // Prüfkommando — `meta.at_ms` stammt noch von VOR der
-                    // Prüfung; ihn hier weiterzuverwenden ließe
-                    // `WorkItemCompleted` vor `VerificationApproved` datieren
-                    // (Befund des Code-Reviews).
-                    let approved_at = now_ms();
-                    store.submit(WorkEvent::VerificationApproved {
-                        item: meta.item_id.clone(),
-                        attempt: meta.attempt_id.clone(),
-                        by: AUTOMATED_TESTS_BY.to_string(),
-                        reason: None,
-                        at_ms: approved_at,
-                    })?;
-                    meta.at_ms = approved_at;
-                    finish_completed(store, meta, summary, policy, gateway, on_progress)
-                }
-                VerificationRun::Failed(reason) => record_verification_rejected(
-                    store,
-                    &meta.item_id,
-                    &meta.attempt_id,
-                    reason,
-                    on_progress,
-                ),
-            }
+            Ok(
+                match run_verification_command(
+                    command,
+                    &meta.workspace,
+                    VERIFY_COMMAND_TIMEOUT_SECS,
+                )? {
+                    VerificationRun::Passed => CheckOutcome::Passed {
+                        by: AUTOMATED_TESTS_BY,
+                        note: None,
+                    },
+                    VerificationRun::Failed(reason) => CheckOutcome::Rejected {
+                        by: AUTOMATED_TESTS_BY,
+                        reason,
+                    },
+                },
+            )
         }
+        VerificationPolicy::PeerReview => {
+            run_peer_review(store, meta, summary, pkg, executor, on_progress)
+        }
+        // `VerificationPolicy::validate` (checked by `state::apply` for every
+        // item) admits nothing else into a composite.
+        other => Err(WorkError::Invalid(format!(
+            "'{other:?}' is no synchronous check"
+        ))),
     }
+}
+
+/// Lets a second agent review the attempt (`VerificationPolicy::PeerReview`)
+/// and reads its verdict strictly ([`parse_peer_verdict`]). The reviewer
+/// itself failing to run (`Err` from the executor) is a configuration error
+/// like a verification command that does not start: `WorkError`, the run
+/// stops visibly.
+///
+/// The reviewer's events reach `on_progress` as `WorkProgress::Agent` of the
+/// attempt, with the source `peer-review`, so trace and `--steps` show them
+/// apart from the author's.
+fn run_peer_review(
+    store: &Arc<WorkStore>,
+    meta: &AttemptOutcomeMeta<'_>,
+    summary: &str,
+    pkg: &AgentWorkPackage,
+    executor: &dyn AgentExecutor,
+    on_progress: &mut dyn FnMut(WorkProgress),
+) -> Result<CheckOutcome, WorkError> {
+    let req = PeerReviewRequest::build(
+        &store.snapshot(),
+        pkg,
+        &meta.attempt_id,
+        summary,
+        &meta.artifacts_dir,
+    );
+    // Same reading as for the author's attempt (`execute_attempt`): a root
+    // FINAL "(abgebrochen)" is a literal model answer, not a stop.
+    let mut literal_cancel = false;
+    let mut on_event = |ev: &AgentEvent| {
+        if ev.etype == agentkit::FINAL && ev.source.is_empty() {
+            literal_cancel = ev.text() == Some("(abgebrochen)");
+        }
+        let source = if ev.source.is_empty() {
+            PEER_REVIEW_SOURCE.to_string()
+        } else {
+            format!("{PEER_REVIEW_SOURCE}/{}", ev.source)
+        };
+        on_progress(WorkProgress::Agent {
+            item: meta.item_id.clone(),
+            attempt: meta.attempt_number,
+            event: AgentEvent {
+                source,
+                ..ev.clone()
+            },
+        });
+    };
+    let answer = executor.peer_review(&req, &mut on_event).map_err(|e| {
+        WorkError::Invalid(format!(
+            "peer review of item '{}' could not run: {e}",
+            meta.item_id
+        ))
+    })?;
+    // A stop must not cost the author an attempt. The run's stop switch
+    // decides, not the answer alone: a stop during the provider's retry
+    // backoff ends the reviewer with "(keine Antwort)", not with the cancel
+    // sentinel. The sentinel still counts for executors that do not share
+    // the run's switch.
+    if meta.cancel.load(Ordering::SeqCst) || (answer == "(abgebrochen)" && !literal_cancel) {
+        return Ok(CheckOutcome::Interrupted);
+    }
+    Ok(match parse_peer_verdict(&answer) {
+        PeerVerdict::Approved { reason } => CheckOutcome::Passed {
+            by: PEER_REVIEW_BY,
+            note: reason,
+        },
+        PeerVerdict::Rejected { reason } => CheckOutcome::Rejected {
+            by: PEER_REVIEW_BY,
+            reason,
+        },
+    })
 }
 
 /// Schließt einen VERIFIZIERTEN (oder gar nicht verifikationspflichtigen)
@@ -2127,18 +2528,17 @@ fn spawn_review_item(
     }
 }
 
-/// Journalt eine ABGELEHNTE automatisierte Prüfung: `VerificationRejected` an
-/// den (selbst erfolgreichen) Versuch, dann derselbe „fachlicher Fehlschlag"-
-/// Mechanismus wie [`record_failure`] — `recovery::finish_failed_attempt`
-/// erhöht `attempt_count` und gibt das Item frei, wenn noch Versuche übrig
-/// sind, genau wie bei einem regulären, nicht-verifikationsbedingten
-/// Fehlschlag. So bleibt „ist `max_attempts` erschöpft?" eine EINZIGE
-/// Entscheidung im Code, egal ob der Agent selbst scheiterte oder nur seine
-/// Prüfung.
+/// Journals a REJECTED synchronous check (`by` names the check):
+/// `VerificationRejected` on the (itself successful) attempt, then the same
+/// mechanism as any failed attempt ([`record_failure`]):
+/// `recovery::finish_failed_attempt` increments `attempt_count` and releases
+/// the item while attempts remain. So "is `max_attempts` used up?" stays ONE
+/// decision in the code, whether the agent failed or only its check.
 fn record_verification_rejected(
     store: &Arc<WorkStore>,
     item_id: &WorkItemId,
     attempt_id: &AttemptId,
+    by: &str,
     reason: String,
     on_progress: &mut dyn FnMut(WorkProgress),
 ) -> Result<AttemptOutcome, WorkError> {
@@ -2146,7 +2546,7 @@ fn record_verification_rejected(
     store.submit(WorkEvent::VerificationRejected {
         item: item_id.clone(),
         attempt: attempt_id.clone(),
-        by: AUTOMATED_TESTS_BY.to_string(),
+        by: by.to_string(),
         reason: reason.clone(),
         at_ms,
     })?;
@@ -2156,7 +2556,7 @@ fn record_verification_rejected(
         attempt_id,
         |item| {
             format!(
-                "Wiederholung {}/{} (automatisierte Prüfung abgelehnt)",
+                "Retry {}/{} ({by} rejected the result)",
                 item.attempt_count + 1,
                 item.max_attempts
             )
@@ -2166,7 +2566,7 @@ fn record_verification_rejected(
     on_progress(WorkProgress::ItemDone {
         item: item_id.clone(),
         ok: false,
-        summary: format!("Prüfung abgelehnt: {reason}"),
+        summary: format!("Verification rejected ({by}): {reason}"),
     });
     Ok(if released {
         AttemptOutcome::FailedRetryable
