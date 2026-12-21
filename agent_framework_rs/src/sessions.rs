@@ -78,6 +78,46 @@ pub fn context_dir_for(session: &Path) -> Option<PathBuf> {
 }
 
 fn context_dir_in(root: &Path, session: &Path) -> Option<PathBuf> {
+    session_state_dir_in(root, "ctx", session)
+}
+
+/// Where the persistent `/undo` stack of a session lives (opt-in,
+/// `"persist_undo": true`): `<config_dir>/checkpoints/<project>/<session>/`,
+/// laid out like [`context_dir_for`]. Never in the workspace — the entries are
+/// copies of edited files.
+pub fn checkpoint_dir_for(session: &Path) -> Option<PathBuf> {
+    session_state_dir_in(&config_dir()?, CHECKPOINTS, session)
+}
+
+/// All stored `/undo` checkpoints of every project (`checkpoints purge --all`).
+pub fn checkpoints_root() -> Option<PathBuf> {
+    Some(config_dir()?.join(CHECKPOINTS))
+}
+
+/// The stored `/undo` checkpoints of this project's sessions
+/// (`checkpoints purge`). A session file outside `sessions/` is filed under
+/// `extern-…` instead and only reached by `--all`.
+pub fn project_checkpoint_dir(workspace: &str) -> Option<PathBuf> {
+    Some(checkpoints_root()?.join(project_dir(workspace)?.file_name()?))
+}
+
+/// Like [`sweep_context_dirs`], for the stored `/undo` checkpoints: copies of
+/// edited files must not outlive the session they belong to.
+pub fn sweep_checkpoint_dirs(workspace: &str) -> usize {
+    let (Some(root), Some(sessions)) = (checkpoints_root(), project_dir(workspace)) else {
+        return 0;
+    };
+    match sessions.file_name() {
+        Some(name) => sweep_in(&sessions, &root.join(name)),
+        None => 0,
+    }
+}
+
+const CHECKPOINTS: &str = "checkpoints";
+
+/// `<root>/<kind>/<project>/<session>/` for session state that is kept next
+/// to, not inside, the session file.
+fn session_state_dir_in(root: &Path, kind: &str, session: &Path) -> Option<PathBuf> {
     let stem = session.file_stem()?.to_string_lossy().to_string();
     let voll = session
         .canonicalize()
@@ -89,7 +129,7 @@ fn context_dir_in(root: &Path, session: &Path) -> Option<PathBuf> {
         Some(p) if p == sessions => ordner.file_name()?.to_string_lossy().to_string(),
         _ => format!("extern-{:08x}", fnv1a(&ordner.to_string_lossy())),
     };
-    Some(root.join("ctx").join(projekt).join(stem))
+    Some(root.join(kind).join(projekt).join(stem))
 }
 
 /// Räumt den Kontext-Zustand von Sitzungen dieses Projekts weg, deren Datei
@@ -291,6 +331,29 @@ mod tests {
         assert!(!ctx.join("20260101-000000").exists());
         assert!(ctx.join("20260102-000000").exists());
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Stored `/undo` checkpoints sit next to the session like the context
+    /// state, in their own tree.
+    #[test]
+    fn checkpoints_have_their_own_tree_next_to_the_session() {
+        let root = Path::new("/home/u/.agentkit");
+        let session = root
+            .join("sessions")
+            .join("app-0000abcd")
+            .join("20260101-000000.json");
+        assert_eq!(
+            session_state_dir_in(root, CHECKPOINTS, &session),
+            Some(
+                root.join("checkpoints")
+                    .join("app-0000abcd")
+                    .join("20260101-000000")
+            )
+        );
+        assert_ne!(
+            session_state_dir_in(root, CHECKPOINTS, &session),
+            context_dir_in(root, &session)
+        );
     }
 
     #[test]

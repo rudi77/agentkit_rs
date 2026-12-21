@@ -140,6 +140,9 @@ pub struct TuiConfig {
     pub on_exit: Option<crate::SessionEndFn>,
     /// Sitzungsdatei (`--session`): Verlauf wird geladen und nach jedem Zug gesichert.
     pub session: Option<String>,
+    /// Where the `/undo` stack is also kept on disk (opt-in, see
+    /// [`crate::CodingTools::persist_checkpoints`]); `None` = in memory only.
+    pub undo_dir: Option<std::path::PathBuf>,
     /// Projekt-Instruktionen laden?
     pub project_instructions: bool,
     /// Trace-Schreiber (`--trace DIR`) für `agentkit viz`.
@@ -193,6 +196,7 @@ impl Default for TuiConfig {
             fact_listener: None,
             on_exit: None,
             session: None,
+            undo_dir: None,
             project_instructions: true,
             trace: None,
             dry_run: false,
@@ -453,6 +457,24 @@ fn build_agent(
     for dir in &cfg.add_dirs {
         if let Err(e) = coding.add_dir(dir) {
             notes.push((format!("--add-dir: {e} — übersprungen"), Color::Yellow));
+        }
+    }
+    if let Some(dir) = &cfg.undo_dir {
+        match coding.persist_checkpoints(dir) {
+            Ok(warnings) => {
+                notes.extend(warnings.into_iter().map(|w| (w, Color::Yellow)));
+                let n = coding.checkpoint_count();
+                if n > 0 {
+                    notes.push((
+                        format!("/undo: {n} change(s) restored from an earlier run"),
+                        Color::DarkGray,
+                    ));
+                }
+            }
+            Err(e) => notes.push((
+                format!("persist_undo: {e} — /undo stays in memory"),
+                Color::Yellow,
+            )),
         }
     }
     #[cfg(feature = "ctxman")]

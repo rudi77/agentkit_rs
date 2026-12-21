@@ -358,6 +358,14 @@ sonst:
   `-p`-Lauf mit hunderten Schreibvorgängen jede Vorversion bis zum Prozessende im
   Speicher, und dort ist `/undo` nicht einmal erreichbar. Zwei Grenzen, weil die
   Byte-Grenze wenige große Dateien bremst und die Anzahl-Grenze viele kleine.
+- **Persistent `/undo` checkpoints, opt-in** (`CodingTools::persist_checkpoints`,
+  `src/coding/checkpoint_store.rs`, no Python counterpart; decided on #88). With
+  `"persist_undo": true` in `config.json` and a session, REPL and TUI also keep the undo
+  stack in `<config_dir>/checkpoints/<project>/<session>/` (owner-only on unix, never in
+  the workspace), one JSON file per entry, written via temp file + rename. The in-memory
+  stack stays the authority: the store follows its pushes, pops and trims, so the limits
+  above hold on disk too. Broken files are skipped with a warning. `agentkit checkpoints
+  purge [--all]` deletes them; the entries are copies of edited files, `.env` included.
 - **Projekt-Instruktionen `AGENTS.md` + `/init`** (`load_project_instructions` in
   `src/app.rs`, kein Python-Pendant). Gelesen werden `~/.agentkit/AGENTS.md` (deine
   persönlichen) und `<workspace>/AGENTS.md` (die des Projekts, gewinnt); der Prosateil

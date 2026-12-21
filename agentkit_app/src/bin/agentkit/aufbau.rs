@@ -797,6 +797,57 @@ pub(super) fn resolve_graph(args: &mut Args, interaktiv: bool) {
 #[cfg(not(feature = "graph"))]
 pub(super) fn resolve_graph(_args: &mut Args, _interaktiv: bool) {}
 
+/// Where the `/undo` stack of this interactive run is also kept on disk —
+/// `None` = in memory only, exactly as without the feature.
+///
+/// Opt-in with `"persist_undo": true` in `config.json` (operator decision on
+/// #88): the entries are copies of edited files, `.env` included. Bound to the
+/// session, because only a resumed session has edits of an earlier process to
+/// undo; a run without one says so instead of silently ignoring the switch.
+pub(super) fn undo_dir(args: &Args) -> Option<PathBuf> {
+    undo_dir_for(
+        agentkit_app::config_bool("persist_undo") == Some(true),
+        args,
+    )
+}
+
+fn undo_dir_for(on: bool, args: &Args) -> Option<PathBuf> {
+    if !on {
+        return None;
+    }
+    let Some(session) = args.session.as_deref() else {
+        eprintln!("» persist_undo: this run has no session — /undo stays in memory.");
+        return None;
+    };
+    // Copies of sessions that no longer exist go with them.
+    agentkit::sweep_checkpoint_dirs(&args.workspace);
+    agentkit::checkpoint_dir_for(Path::new(session))
+}
+
+/// Turns on the persistent `/undo` stack for the REPL (the TUI does the same
+/// in its own build step) and reports what it found on stderr.
+pub(super) fn persist_undo(coding: Option<&CodingTools>, args: &Args) {
+    // Demo mode has no file tools and nothing to undo.
+    let Some(coding) = coding else {
+        return;
+    };
+    let Some(dir) = undo_dir(args) else {
+        return;
+    };
+    match coding.persist_checkpoints(&dir) {
+        Ok(warnings) => {
+            for w in warnings {
+                eprintln!("[WARN] {w}");
+            }
+            let n = coding.checkpoint_count();
+            if n > 0 {
+                eprintln!("» /undo: {n} change(s) restored from an earlier run.");
+            }
+        }
+        Err(e) => eprintln!("[WARN] persist_undo: {e} — /undo stays in memory."),
+    }
+}
+
 /// Wo der Zustand des Kontext-Managements dieses Laufs liegt.
 #[cfg(feature = "ctxman")]
 pub(super) enum CtxZiel {
@@ -962,6 +1013,17 @@ fn attach_ctx(
 mod tests {
     use super::*;
     use crate::tests::v;
+
+    /// Without `"persist_undo": true` the undo stack stays in memory, session
+    /// or not — the opt-in is the only way to get file copies on disk.
+    #[test]
+    fn undo_stays_in_memory_without_the_opt_in() {
+        let with_session = Args::parse(&v(&["--session", "s.json"]));
+        assert_eq!(undo_dir_for(false, &with_session), None);
+        assert_eq!(undo_dir_for(false, &Args::parse(&v(&[]))), None);
+        // Switched on but without a session: nothing to bind the files to.
+        assert_eq!(undo_dir_for(true, &Args::parse(&v(&[]))), None);
+    }
 
     /// `--model NAME`: ein Name aus `models` bestimmt Anbieter und Modell,
     /// jeder andere bleibt der rohe Modellname für den gewählten Anbieter.

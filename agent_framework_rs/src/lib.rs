@@ -93,8 +93,9 @@ pub use llm::{Chunk, Delta, Llm, Message, SwitchLlm, ToolCallDelta, Usage};
 // Memory
 pub use memory::{count_tokens_text, one_line, truncate, LongTermMemory, ShortTermMemory};
 pub use sessions::{
-    context_dir_for, free_fork_path, latest_session, list_sessions, new_session_path,
-    relatives_alter, sweep_context_dirs, SessionInfo,
+    checkpoint_dir_for, checkpoints_root, context_dir_for, free_fork_path, latest_session,
+    list_sessions, new_session_path, project_checkpoint_dir, relatives_alter,
+    sweep_checkpoint_dirs, sweep_context_dirs, SessionInfo,
 };
 
 // Planning
@@ -104,8 +105,8 @@ pub use planning::{Plan, PlanningOutput, PlanningStep, Step};
 #[cfg(feature = "pdf")]
 pub use coding::extract_pdf_text;
 pub use coding::{
-    coding_system, ApproveFn, CodingTools, Guardrails, CODING_TOKEN_BUDGET, HELPER_TOKEN_BUDGET,
-    READ_ONLY_TOOLS,
+    coding_system, purge_checkpoints, ApproveFn, CodingTools, Guardrails, CODING_TOKEN_BUDGET,
+    HELPER_TOKEN_BUDGET, READ_ONLY_TOOLS,
 };
 
 // Skills

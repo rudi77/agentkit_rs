@@ -19,7 +19,10 @@ use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, RwLock};
 
+mod checkpoint_store;
 mod shells;
+pub use checkpoint_store::purge_checkpoints;
+use checkpoint_store::CheckpointStore;
 use shells::BackgroundShells;
 
 /// Read-only-Teilmenge der Coding-Tools (kein write/edit/run_shell). Praktisch für
@@ -259,7 +262,10 @@ const CHECKPOINT_MAX_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 /// Wirft die ÄLTESTEN Einträge weg, bis der Stapel wieder in beide Grenzen
 /// passt. Der jüngste bleibt immer stehen — die letzte Änderung soll auch dann
 /// rücknehmbar sein, wenn sie allein die Byte-Grenze reißt.
-fn trim_checkpoints(cps: &mut Vec<Checkpoint>) {
+///
+/// Returns how many entries were dropped, so a persistent copy can delete the
+/// same ones.
+fn trim_checkpoints(cps: &mut Vec<Checkpoint>) -> usize {
     fn bytes(c: &Checkpoint) -> usize {
         match &c.vorher {
             Vorzustand::Inhalt(s) => s.len(),
@@ -267,10 +273,48 @@ fn trim_checkpoints(cps: &mut Vec<Checkpoint>) {
         }
     }
     let mut total: usize = cps.iter().map(bytes).sum();
+    let mut dropped = 0;
     while cps.len() > 1
         && (cps.len() > CHECKPOINT_MAX_ENTRIES || total > CHECKPOINT_MAX_TOTAL_BYTES)
     {
         total -= bytes(&cps.remove(0));
+        dropped += 1;
+    }
+    dropped
+}
+
+/// The `/undo` stack, plus its copy on disk when `persist_undo` is on.
+/// One lock for both, so stack and files cannot drift apart between clones.
+#[derive(Default)]
+struct UndoStack {
+    /// Oldest first.
+    entries: Vec<Checkpoint>,
+    /// `None` = in memory only (the default).
+    store: Option<CheckpointStore>,
+}
+
+impl UndoStack {
+    fn push(&mut self, cp: Checkpoint) {
+        if let Some(store) = &mut self.store {
+            store.push(&cp);
+        }
+        self.entries.push(cp);
+        self.trim();
+    }
+
+    fn trim(&mut self) {
+        let dropped = trim_checkpoints(&mut self.entries);
+        if let Some(store) = &mut self.store {
+            store.drop_oldest(dropped);
+        }
+    }
+
+    fn pop(&mut self) -> Option<Checkpoint> {
+        let cp = self.entries.pop()?;
+        if let Some(store) = &mut self.store {
+            store.drop_newest();
+        }
+        Some(cp)
     }
 }
 
@@ -430,7 +474,7 @@ pub struct CodingTools {
     /// Rücknehmbare Datei-Änderungen, jüngste zuletzt. Arc-geteilt, damit alle
     /// Klone (Sub-Agenten, Schwarm-Mitglieder) in denselben Stapel schreiben —
     /// `/undo` nimmt sonst nur die Änderungen des Haupt-Agenten zurück.
-    checkpoints: Arc<Mutex<Vec<Checkpoint>>>,
+    checkpoints: Arc<Mutex<UndoStack>>,
     /// Was dieser Agent (samt seiner Klone) schon gelesen hat: Pfad → (Länge,
     /// Prüfsumme). Grundlage des Hinweises in [`CodingTools::read_file_range`].
     /// Arc-geteilt wie `checkpoints`, damit ein Sub-Agent nicht als „hat noch
@@ -526,7 +570,7 @@ impl CodingTools {
                 approve,
             }),
             run: RunHandle::default(),
-            checkpoints: Arc::new(Mutex::new(Vec::new())),
+            checkpoints: Arc::new(Mutex::new(UndoStack::default())),
             gelesen: Arc::new(Mutex::new(std::collections::HashMap::new())),
             guardrails: Guardrails::default(),
             protected: Arc::new(Vec::new()),
@@ -1418,23 +1462,48 @@ impl CodingTools {
     }
 
     fn store_checkpoint(&self, path: &str, previous: Vorzustand) {
-        let mut cps = self.checkpoints.lock().unwrap();
-        cps.push(Checkpoint {
+        self.checkpoints.lock().unwrap().push(Checkpoint {
             pfad: path.to_string(),
             vorher: previous,
         });
-        trim_checkpoints(&mut cps);
+    }
+
+    /// Keeps the `/undo` stack in `dir` as well, so a later process that
+    /// resumes the same session can still undo these edits. Loads what `dir`
+    /// already holds underneath anything this instance recorded so far; the
+    /// usual limits apply to the whole stack, and trimming deletes the files.
+    ///
+    /// Shared by all clones like the stack itself. Returns one warning per
+    /// stored file that had to be skipped; `Err` when `dir` cannot be created
+    /// or read (the stack then stays in memory) or on a second call.
+    ///
+    /// `dir` must lie outside the workspace: the entries are copies of edited
+    /// files. The frontends pass [`crate::checkpoint_dir_for`].
+    pub fn persist_checkpoints(&self, dir: &Path) -> Result<Vec<String>, String> {
+        let mut stack = self.checkpoints.lock().unwrap();
+        // A second store would load the first one's files again as duplicates.
+        if stack.store.is_some() {
+            return Err("the undo stack is already kept on disk".to_string());
+        }
+        let (store, loaded, warnings) = CheckpointStore::open(dir)?;
+        let recorded = std::mem::replace(&mut stack.entries, loaded);
+        stack.store = Some(store);
+        stack.trim();
+        for cp in recorded {
+            stack.push(cp);
+        }
+        Ok(warnings)
     }
 
     /// Wie viele Änderungen sich zurücknehmen lassen.
     pub fn checkpoint_count(&self) -> usize {
-        self.checkpoints.lock().unwrap().len()
+        self.checkpoints.lock().unwrap().entries.len()
     }
 
     /// Die Pfade der rücknehmbaren Änderungen, jüngste zuerst.
     pub fn checkpoint_paths(&self) -> Vec<String> {
         let cps = self.checkpoints.lock().unwrap();
-        cps.iter().rev().map(|c| c.pfad.clone()).collect()
+        cps.entries.iter().rev().map(|c| c.pfad.clone()).collect()
     }
 
     /// Nimmt die jüngste Datei-Änderung zurück. Gibt eine Meldung für den
