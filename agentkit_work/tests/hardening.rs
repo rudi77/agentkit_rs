@@ -655,3 +655,47 @@ fn item_agent_kann_das_journal_nicht_mit_write_file_ueberschreiben() {
         .expect("Journal bleibt lesbar");
     std::fs::remove_dir_all(&ws).ok();
 }
+
+#[test]
+fn untraced_attempts_keep_manifests_out_of_progress() {
+    for strategy in ["react", "plan_execute"] {
+        let ws = tmp_dir(strategy);
+        let store = Arc::new(WorkStore::in_memory());
+        setup(&store, WorkBudget::default());
+        store
+            .submit(WorkEvent::WorkItemCreated {
+                item: item("W-1", 1, VerificationPolicy::None),
+            })
+            .unwrap();
+        let mut executor = coding_executor(false, false);
+        executor.strategy = agentkit::run_strategy_from_str(strategy);
+        executor.llm = Arc::new(FakeLlm::new(vec![
+            vec![Chunk::text("answer")],
+            vec![Chunk::text("fallback")],
+        ]));
+        let mut events = Vec::new();
+        run_to_completion(
+            &store,
+            "R-1",
+            &executor,
+            &cfg(&ws),
+            &executor.cancel,
+            &mut |p| {
+                if let WorkProgress::Agent { event, .. } = p {
+                    events.push(event);
+                }
+            },
+        )
+        .unwrap();
+        std::fs::remove_dir_all(&ws).unwrap();
+        assert!(events.iter().any(|ev| ev.etype == agentkit::FINAL));
+        for ev in events {
+            assert!(ev.run_id.is_none());
+            let data = serde_json::to_value(ev.data).unwrap();
+            assert!(!matches!(
+                data["structured"]["kind"].as_str(),
+                Some("run_manifest" | "run_outcome")
+            ));
+        }
+    }
+}

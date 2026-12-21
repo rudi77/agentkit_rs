@@ -60,6 +60,10 @@ impl FakeLlm {
 }
 
 impl Llm for FakeLlm {
+    fn trace_label(&self) -> Option<String> {
+        Some("fake".into())
+    }
+
     fn complete(&self, messages: &[Value], _tools: Option<&[Value]>) -> Result<Message, String> {
         self.seen_completes.lock().unwrap().push(messages.to_vec());
         self.completes.fetch_add(1, Ordering::SeqCst);

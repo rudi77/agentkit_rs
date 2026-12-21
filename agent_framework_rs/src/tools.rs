@@ -77,6 +77,9 @@ pub struct ToolRegistry {
     pub(crate) workspace_hooks: Option<crate::WorkspaceHooks>,
     /// Tools whose calls run in call order (see [`ToolRegistry::declare_sequential`]).
     sequential: HashSet<String>,
+    pub(crate) dry_run: bool,
+    pub(crate) skill_dirs: Vec<std::path::PathBuf>,
+    pub(crate) role_dirs: Vec<String>,
     /// Called when the agent's conversation is reset, rewound or compacted
     /// (see [`ToolRegistry::on_context_reset`]).
     context_resets: Vec<ContextReset>,
@@ -237,6 +240,9 @@ impl ToolRegistry {
             verification: self.verification.clone(),
             workspace_hooks: self.workspace_hooks.clone(),
             sequential: self.sequential.clone(),
+            dry_run: true,
+            skill_dirs: self.skill_dirs.clone(),
+            role_dirs: self.role_dirs.clone(),
             context_resets: self.context_resets.clone(),
         };
         for (name, f) in &self.fns {

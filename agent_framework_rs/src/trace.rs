@@ -71,6 +71,10 @@ struct TraceLine<'a> {
     /// je Schritt soll nicht um ein leeres Feld wachsen.
     #[serde(skip_serializing_if = "str::is_empty")]
     call_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_id: Option<u64>,
     etype: &'a str,
     data: Value,
 }
@@ -207,6 +211,8 @@ fn line_json(seq: u64, ev: &AgentEvent, stream: bool) -> Option<String> {
         task_id: ev.task_id,
         source: &ev.source,
         call_id: &ev.call_id,
+        duration_ms: ev.duration_ms,
+        run_id: ev.run_id,
         etype: ev.etype,
         data,
     };

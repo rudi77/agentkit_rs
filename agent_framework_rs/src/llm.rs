@@ -184,6 +184,12 @@ pub type MeteredReply = (Result<Message, String>, Option<Usage>);
 /// Der einzige Draht zum Modell. `Send + Sync`, damit Agenten über Threads laufen
 /// können (Worker-Threads, parallele Sub-Agents).
 pub trait Llm: Send + Sync {
+    /// Display label for a run manifest. Omit credentials and request options.
+    /// Custom models without a label appear as JSON null.
+    fn trace_label(&self) -> Option<String> {
+        self.label_override()
+    }
+
     /// Ein Call -> EINE fertige `Message` (mit `content` und `tool_calls`).
     fn complete(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<Message, String>;
 
@@ -1411,6 +1417,10 @@ mod openai {
     }
 
     impl Llm for OpenAiLlm {
+        fn trace_label(&self) -> Option<String> {
+            Some(self.label())
+        }
+
         fn stream_fallbacks(&self) -> Vec<(String, Arc<dyn Llm>)> {
             self.fallbacks.clone()
         }

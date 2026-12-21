@@ -401,7 +401,8 @@ agentkit "Fasse zusammen" < bericht.txt > ergebnis.txt
 | `--schema FILE` | Antwort als JSON nach JSON-Schema, sonst Wiederholung, am Ende Exit 4 |
 | `--each`, `-j N` | jede stdin-Zeile ein Auftrag (`{}` = die Zeile), N parallel, JSONL in Eingabe-Reihenfolge |
 | `--patch` | work on a copy, unified diff on stdout. If a changed binary or non-UTF-8 file is left out of the patch: partial patch on stdout, warning on stderr, exit code 1 |
-| `--format stream-json` | jedes Ereignis als JSON-Zeile mit den Feldern der Trace-Zeile (`schema_version`, `seq`, `at_ms`, `task_id`, `source`, `etype`, `data`) und zusätzlich `type`; zum Schluss ein `result`-Datensatz |
+| `--format stream-json` | Print one JSON line per event with the trace fields plus `type`. A `result` record ends the stream. |
+| `--trace DIR` | Write an NDJSON trace with a manifest and outcome for each agent run. Traces can contain private paths, file contents and model output. |
 | `--cache DIR` | gleiches Ergebnis ohne neuen Modell-Aufruf (am besten mit `--tools none`) |
 | `--timeout DAUER` | Obergrenze der Laufzeit (`90`, `30s`, `5m`), danach Exit 124 |
 | `-f DATEI` | Datei mit Namen als Kontext, mehrfach möglich |
@@ -424,6 +425,31 @@ In the REPL and TUI the same file also works as a slash command, `/NAME args` (s
 [section 17](#17-repl-befehle-und-tui-tasten)), but its text plays a different part there:
 `agentkit run NAME` uses it as the system prompt and leaves `$ARGUMENTS` as it is, `/NAME args`
 sends it as a task and fills `$ARGUMENTS`.
+
+### Reading a trace
+
+Look at `data.structured.kind` and `data.structured.payload` on lines with
+`etype: "structured"`. Each `run_manifest` identifies the starting `model`,
+`strategy`, `ctxman` and `dry_run` settings, available `tools`, `role_dirs` and
+`skill_dirs`. The corresponding `run_outcome` gives the total `duration_ms`,
+`outcome` and `exit_code`. The agent reports `success` (0), `cancelled`,
+`max_steps` or `invalid_plan` (1), or `api_error` (2). A model can quote the
+cancellation marker in a successful answer. In planning mode, the model
+call can succeed while the root run rejects its output as an invalid plan.
+The CLI may still reject an answer during format or schema validation.
+
+Group lines within a trace by their top-level `run_id` to pair each manifest
+with its outcome and tool calls. Each helper and strategy phase has its own
+ID. Parallel jobs such as `--each -j 2` can share both `task_id` and `source`.
+Run IDs are local to the process and may repeat in another trace file.
+
+On `tool_result` lines, read the top-level `duration_ms` for the individual
+call. Subtracting timestamps would include waits for other calls in the batch.
+Zero means the call took less than one millisecond or was skipped. On `final`
+and `done`, the same field measures elapsed time since the run began.
+`--format stream-json` includes the tool and answer timings even without a
+trace file. The CLI consumes the root `done` event and ends stdout with its
+own `result` record.
 
 ### Exit-Codes
 

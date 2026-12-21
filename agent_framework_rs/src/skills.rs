@@ -382,6 +382,7 @@ impl Skills {
 
     /// Bietet dem Agenten `list_skills` / `read_skill` als Tools an.
     pub fn register(&self, registry: &mut ToolRegistry) {
+        registry.skill_dirs.clone_from(&self.dirs);
         let me = self.clone();
         registry.add(
             "list_skills",

@@ -2256,7 +2256,7 @@ fn record_success(
 }
 
 /// `AgentEvent::source` of the peer reviewer's events in `WorkProgress::Agent`.
-const PEER_REVIEW_SOURCE: &str = "peer-review";
+pub(crate) const PEER_REVIEW_SOURCE: &str = "peer-review";
 
 /// Outcome of one synchronous check ([`run_sync_check`]).
 enum CheckOutcome {

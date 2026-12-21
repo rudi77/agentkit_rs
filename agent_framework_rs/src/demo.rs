@@ -295,6 +295,10 @@ impl DemoLlm {
 }
 
 impl Llm for DemoLlm {
+    fn trace_label(&self) -> Option<String> {
+        Some("demo".into())
+    }
+
     fn complete(&self, _messages: &[Value], _tools: Option<&[Value]>) -> Result<Message, String> {
         Ok(Message {
             content: Some("(komprimierte Zusammenfassung)".to_string()),

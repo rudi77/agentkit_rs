@@ -26,13 +26,14 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentkit::{
-    app::coding_tools_and_roles, AgentEvent, ApproveFn, Cancel, CodingTools, EventBus, EventData,
-    Llm, Strategy, CODING_TOKEN_BUDGET, TOOL_RESULT,
+    app::coding_tools_and_roles, AgentEvent, ApproveFn, Cancel, CodingTools, EventData, Llm,
+    Strategy, CODING_TOKEN_BUDGET, TOOL_RESULT,
 };
 use agentkit_swarm::{
     build_member_tools, forward_swarm_events, CompletionPolicy, CompletionReason, SwarmBuilder,
     SwarmLimits,
 };
+use agentkit_work::executor::AttemptEvents;
 use agentkit_work::{
     register_work_tools, AgentExecutor, AgentWorkPackage, CodingAgentExecutor, ExecutorKind,
     PeerReviewRequest, WorkStore, WorkToolCtx,
@@ -183,6 +184,24 @@ impl AgentExecutor for SwarmWorkExecutor {
         // diesem Callback) greift während der ganzen Schwarm-Laufzeit.
         on_event: &mut dyn FnMut(&AgentEvent),
     ) -> Result<String, String> {
+        self.execute_with_events(
+            pkg,
+            ctx,
+            store,
+            AttemptEvents {
+                progress: on_event,
+                trace: None,
+            },
+        )
+    }
+
+    fn execute_with_events(
+        &self,
+        pkg: &AgentWorkPackage,
+        ctx: WorkToolCtx,
+        store: Arc<WorkStore>,
+        mut events: AttemptEvents<'_>,
+    ) -> Result<String, String> {
         let template = match &pkg.item.executor {
             ExecutorKind::Swarm { template } => template.clone(),
             ExecutorKind::SingleAgent => {
@@ -233,10 +252,9 @@ impl AgentExecutor for SwarmWorkExecutor {
         // ein Schwarm-Item nie unbegrenzt läuft.
         let max_runtime_secs = swarm_item_max_runtime_secs(pkg.remaining_wall_secs);
 
-        // Der Bus, über den die Mitglieder ihre Ereignisse zurückgeben. Vor dem
-        // Start abonnieren — ein Subscriber sieht nur, was NACH ihm publiziert
-        // wird (siehe `agentkit::EventBus::subscribe`).
-        let bus = EventBus::new();
+        // Subscribe before starting the members to capture their first turn.
+        let bus = events.bus();
+        let mut on_event = |ev: &AgentEvent| events.publish(ev);
         let member_events = bus.subscribe();
 
         let mut builder = SwarmBuilder::new(&format!("work-{}-{}", pkg.item.id, ctx.attempt_id))
@@ -471,9 +489,27 @@ impl AgentExecutor for DispatchingExecutor {
         store: Arc<WorkStore>,
         on_event: &mut dyn FnMut(&AgentEvent),
     ) -> Result<String, String> {
+        self.execute_with_events(
+            pkg,
+            ctx,
+            store,
+            AttemptEvents {
+                progress: on_event,
+                trace: None,
+            },
+        )
+    }
+
+    fn execute_with_events(
+        &self,
+        pkg: &AgentWorkPackage,
+        ctx: WorkToolCtx,
+        store: Arc<WorkStore>,
+        mut events: AttemptEvents<'_>,
+    ) -> Result<String, String> {
         match (&pkg.item.executor, &self.swarm) {
             (ExecutorKind::Swarm { .. }, Some(swarm_executor)) => {
-                swarm_executor.execute(pkg, ctx, store, on_event)
+                swarm_executor.execute_with_events(pkg, ctx, store, events)
             }
             (ExecutorKind::Swarm { template }, None) => {
                 // Ehrliche Degradation statt Abbruch. Die Note-Naht dafür ist
@@ -484,7 +520,7 @@ impl AgentExecutor for DispatchingExecutor {
                 // auswertet (wie der Test dieses Moduls), sieht die Meldung
                 // immer. `agentkit_work` musste dafür nichts Neues anbieten:
                 // dieser Kanal existiert schon seit Phase 3.
-                on_event(&AgentEvent::new(
+                events.publish(&AgentEvent::new(
                     TOOL_RESULT,
                     EventData::ToolResult {
                         name: "work_dispatch".to_string(),
@@ -494,9 +530,11 @@ impl AgentExecutor for DispatchingExecutor {
                         ),
                     },
                 ));
-                self.single.execute(pkg, ctx, store, on_event)
+                self.single.execute_with_events(pkg, ctx, store, events)
             }
-            (ExecutorKind::SingleAgent, _) => self.single.execute(pkg, ctx, store, on_event),
+            (ExecutorKind::SingleAgent, _) => {
+                self.single.execute_with_events(pkg, ctx, store, events)
+            }
         }
     }
 

@@ -31,6 +31,11 @@ pub const STRUCTURED: &str = "structured"; // strukturierte Nutzlast eines Front
 pub const TOKEN_USAGE: &str = "token_usage"; // gemessener Verbrauch eines Modell-Calls (kein Python-Pendant)
 pub const BACKGROUND_RESULT: &str = "background_result"; // Ergebnis eines Hintergrund-Sub-Agenten eingespielt (kein Python-Pendant)
 
+/// Configuration at the start of a traced run, before its first step.
+pub const RUN_MANIFEST: &str = "run_manifest";
+/// Outcome and elapsed time of the same run, immediately before `done`.
+pub const RUN_OUTCOME: &str = "run_outcome";
+
 /// `kind` des Kontext-Datensatzes, den [`crate::Agent::run_on_bus`] am Ende
 /// jedes Laufs veröffentlicht: „was steht im Kontext DIESES Agenten".
 ///
@@ -187,17 +192,18 @@ pub struct AgentEvent {
     /// Leer bei allem, was nicht zu einem Tool-Aufruf gehört.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub call_id: String,
+    /// Elapsed milliseconds for one tool invocation (`tool_result`) or
+    /// since run start (`final`, `done`). Zero includes sub-millisecond calls.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// Process-local identity shared by events of one traced agent invocation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<u64>,
 }
 
 impl AgentEvent {
     pub fn new(etype: &'static str, data: EventData) -> Self {
-        AgentEvent {
-            etype,
-            data,
-            task_id: -1,
-            source: String::new(),
-            call_id: String::new(),
-        }
+        Self::with_meta(etype, data, -1, String::new())
     }
 
     pub fn with_meta(etype: &'static str, data: EventData, task_id: i64, source: String) -> Self {
@@ -207,7 +213,14 @@ impl AgentEvent {
             task_id,
             source,
             call_id: String::new(),
+            duration_ms: None,
+            run_id: None,
         }
+    }
+
+    pub(crate) fn with_duration(mut self, duration: std::time::Duration) -> Self {
+        self.duration_ms = Some(duration.as_millis() as u64);
+        self
     }
 
     /// Die Korrelations-ID setzen (Builder, damit die bestehenden
@@ -270,6 +283,8 @@ pub struct EventBus {
     /// eines Sub-Agenten) fehlten, und jedes weitere Frontend bräuchte seine
     /// eigene Verdrahtung.
     trace: Option<Arc<crate::trace::TraceWriter>>,
+    run_manifests: bool,
+    run_id: Option<u64>,
 }
 
 impl EventBus {
@@ -281,8 +296,34 @@ impl EventBus {
     pub fn with_trace(trace: Arc<crate::trace::TraceWriter>) -> Self {
         EventBus {
             trace: Some(trace),
+            ..Self::with_run_manifests()
+        }
+    }
+
+    /// Include run boundaries when a subscriber forwards events to a trace
+    /// after adding its own metadata, such as a work item and attempt ID.
+    pub fn with_run_manifests() -> Self {
+        Self {
+            run_manifests: true,
             ..Self::default()
         }
+    }
+
+    /// Separate buses can write to one trace (parallel CLI jobs). A clone
+    /// keeps its own ID so helpers cannot overwrite their parent's identity.
+    pub(crate) fn for_run(&self) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            run_id: self
+                .run_manifests
+                .then(|| NEXT.fetch_add(1, Ordering::Relaxed)),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn run_id(&self) -> Option<u64> {
+        self.run_id
     }
 
     /// Keep the role before ':' for ACP and put the counter near the front
@@ -322,7 +363,8 @@ impl EventBus {
     }
 
     /// Event an alle aktuellen Subscriber verteilen (und mitschreiben).
-    pub fn publish(&self, event: AgentEvent) {
+    pub fn publish(&self, mut event: AgentEvent) {
+        event.run_id = event.run_id.or(self.run_id);
         if let Some(trace) = &self.trace {
             trace.write_event(&event);
         }

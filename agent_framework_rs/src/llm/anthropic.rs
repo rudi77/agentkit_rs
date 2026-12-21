@@ -195,6 +195,10 @@ impl AnthropicLlm {
 }
 
 impl Llm for AnthropicLlm {
+    fn trace_label(&self) -> Option<String> {
+        Some(format!("anthropic:{}", self.model))
+    }
+
     fn stream_fallbacks(&self) -> Vec<(String, Arc<dyn Llm>)> {
         self.fallbacks.clone()
     }
