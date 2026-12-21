@@ -14,6 +14,15 @@ Für Dateistruktur, Vorschau und Veröffentlichung lies zusätzlich
 [`website/README.md`](website/README.md). Der Redaktionsleitfaden ist die zentrale
 Quelle für Schreibstil und Aufbau; pflege diese Regeln dort.
 
+## Issues
+
+One problem per issue: one bug, one feature or one measurement, small enough to
+be closed by one pull request. Several findings make several issues; link
+related ones instead of collecting them. An issue that turns out to hold more
+than one open point is split (one new issue per point, the old one closed with
+links). Details and the project board: `CLAUDE.md`, "Conventions shared by all
+crates".
+
 ## CodeGraph
 
 Wenn am Repository-Root `.codegraph/` existiert, verwende zur Orientierung im Code
