@@ -102,6 +102,7 @@ Ausprobieren, aber nicht „intelligent“. Für echte Arbeit brauchst du **Azur
 | `OPENAI_API_KEY` | aktiviert den OpenAI-Pfad |
 | `OPENAI_MODEL` | Modellname (Default `gpt-4o-mini`) |
 | `OPENAI_REASONING_EFFORT` | Optionale Denktiefe für OpenAI/Azure Chat Completions. `--reasoning-effort` hat Vorrang. |
+| `OPENAI_REASONING_SUMMARY` | Request a reasoning summary on Responses streams. Use `auto` to let the model choose the level of detail. Unset by default because support depends on the model and account. Chat Completions ignores this setting. |
 | `OPENAI_MAX_OUTPUT_TOKENS` | Positive integer for OpenAI and Azure. Chat Completions sends `max_completion_tokens`, Responses sends `max_output_tokens`. Older compatible servers may only accept `max_tokens`. |
 | `OPENAI_TEMPERATURE` | Number from 0 to 2 for OpenAI and Azure. Only set this for models that support it. |
 | `OPENAI_PARALLEL_TOOL_CALLS` | `true` or `false` (also `1` or `0`) for OpenAI and Azure requests with tools. This controls the model's response, independently of local tool execution. |
@@ -181,6 +182,23 @@ wechselt agentkit nie und schlägt die Responses API auch nicht vor. Mit
 mit `store: false`. Ob und wie lange der Anbieter darüber hinaus Daten aufbewahrt oder
 protokolliert, hängt vom Anbieter und vom Konto ab. Die Reasoning-Items des Modells gehen nicht in
 den nächsten Schritt mit; Text, Tool-Aufrufe und Tool-Ergebnisse schon.
+
+**Viewing model thinking**
+
+Press `Ctrl+O` or `F3` in the TUI to show the main agent's thinking alongside tool
+details. ACP sends it to the editor as `agent_thought_chunk`. Both include planning
+and execution phases in `--mode plan` and `-s plan_execute`. They hide thinking
+from sub-agents and swarm members. The interactive CLI keeps its spinner running
+while the model thinks. The regular terminal output, final answer and saved
+conversation omit the thinking text.
+
+Anthropic streams request summaries when adaptive thinking is enabled. For the
+Responses API, set `OPENAI_REASONING_SUMMARY=auto` and use `--wire-api responses`.
+A model may return no summary. Some compatible servers also stream reasoning text.
+
+**Privacy.** Both `--format stream-json` and `--trace DIR` include `thinking_delta`
+events, including those from sub-agents. These events can contain sensitive text.
+Check the output before sharing it.
 
 **Provider-Wahl** über `--provider`:
 

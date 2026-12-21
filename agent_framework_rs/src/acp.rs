@@ -554,6 +554,14 @@ fn forward_events_with_heartbeat(
             Err(RecvTimeoutError::Disconnected) => break,
         };
         let src = ev.source.as_str();
+        if let Some(t) = ev.thinking_text() {
+            if crate::strategy::is_main_agent(src, ev.task_id) {
+                update(
+                    json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": t}}),
+                );
+            }
+            continue;
+        }
         match &ev.data {
             // Nur der Haupt-Agent spricht in den Chat; Helfer erscheinen über
             // ihre Tool-Aufrufe.
@@ -1362,6 +1370,87 @@ mod tests {
         assert_eq!(updates[1]["sessionUpdate"], "tool_call_update");
         assert_eq!(updates[1]["toolCallId"], "t1");
         assert_eq!(updates[1]["status"], "failed");
+    }
+
+    #[test]
+    fn plan_execute_forwards_phase_thinking_and_only_the_final_answer() {
+        let (tx, rx) = channel::<Value>();
+        let wire = Arc::new(Wire::new(Mitschnitt(tx, Arc::default())));
+        let llm = FakeLlm::new(vec![
+            vec![Chunk::thinking("plan"), Chunk::text(r#"["inspect"]"#)],
+            vec![Chunk::thinking("step"), Chunk::text("notes")],
+            vec![Chunk::thinking("reflect"), Chunk::text("ERLEDIGT")],
+            vec![Chunk::thinking("summarize"), Chunk::text("answer")],
+        ]);
+        let mut agent = Agent::new(Arc::new(llm), ToolRegistry::new());
+        run_prompt(
+            &mut agent,
+            "inspect",
+            "s1",
+            &new_cancel(),
+            &RunStrategy::PlanExecute(Default::default()),
+            &wire,
+        )
+        .unwrap();
+        let chunks: Vec<_> = rx
+            .try_iter()
+            .filter_map(|m| {
+                let update = &m["params"]["update"];
+                let text = update["content"]["text"].as_str()?;
+                Some(json!([update["sessionUpdate"], text]))
+            })
+            .collect();
+        assert_eq!(
+            chunks,
+            [
+                json!(["agent_thought_chunk", "plan"]),
+                json!(["agent_thought_chunk", "step"]),
+                json!(["agent_thought_chunk", "reflect"]),
+                json!(["agent_thought_chunk", "summarize"]),
+                json!(["agent_message_chunk", "answer"]),
+            ]
+        );
+    }
+
+    /// The main agent's thinking goes to the editor as `agent_thought_chunk`;
+    /// a helper's thinking stays out of the chat, like its text.
+    #[test]
+    fn thinking_becomes_agent_thought_chunk() {
+        let (aus_tx, aus_rx) = channel::<Value>();
+        let wire = Arc::new(Wire::new(Mitschnitt(aus_tx, Arc::default())));
+        let bus = EventBus::new();
+        let events = bus.subscribe();
+        let forward = {
+            let wire = wire.clone();
+            std::thread::spawn(move || {
+                forward_events_with_heartbeat(events, &wire, "s1", Duration::from_secs(60))
+            })
+        };
+        let thinking = |t: &str| EventData::thinking_delta(t.into());
+        bus.publish(AgentEvent::new(
+            crate::events::THINKING_DELTA,
+            thinking("hm"),
+        ));
+        bus.publish(AgentEvent::with_meta(
+            crate::events::THINKING_DELTA,
+            thinking("helper"),
+            -1,
+            "explorer:a".into(),
+        ));
+        bus.publish(AgentEvent::new(DONE, EventData::Done));
+        drop(bus);
+        assert_eq!(forward.join().unwrap(), None);
+
+        let updates: Vec<Value> = aus_rx
+            .try_iter()
+            .map(|m| m["params"]["update"].clone())
+            .collect();
+        assert_eq!(
+            updates,
+            [
+                json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "hm"}})
+            ]
+        );
     }
 
     /// Ausgabe, die der Test als rohe Zeilen mitliest (inkl. `\n`) — für den

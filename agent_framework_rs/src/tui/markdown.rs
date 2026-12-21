@@ -189,6 +189,17 @@ pub fn note_line(text: &str, color: Color) -> Line<'static> {
     ])
 }
 
+/// The model's thinking in the detailed view (`Ctrl+O`): dimmed and italic,
+/// first line marked with `∴`, the rest indented under it.
+pub fn thinking_line(first: bool, theme: &Theme) -> Line<'static> {
+    let style = fg(theme.muted).add_modifier(Modifier::DIM | Modifier::ITALIC);
+    let prefix = if first { "  ∴ " } else { "    " };
+    Line::from(vec![
+        Span::styled(prefix, style),
+        Span::styled(String::new(), style),
+    ])
+}
+
 /// Schritt-Trenner im ausführlichen Verlauf (`Ctrl+O`).
 pub fn step_line(step: usize, theme: &Theme) -> Line<'static> {
     Line::from(vec![

@@ -1886,14 +1886,11 @@ struct Antwort {
     input_tokens: Option<u64>,
 }
 
-/// Konsumiert den Streaming-Iterator: ruft `on_event` für jedes Token (TEXT_DELTA)
-/// und setzt fragmentierte tool_call-Deltas pro `index` wieder zusammen.
+/// Emit thinking and answer deltas in stream order and assemble tool calls by index.
+/// Only answer text contributes to the reply or to the partial text on error.
 ///
-/// `Err` ⇔ der Stream brach mittendrin ab — mit der Fehlermeldung und dem bis
-/// dahin gestreamten Text. Eine [`Antwort`] wird daraus bewusst nicht: eine
-/// halbe Antwort als fertige auszugeben (mit Exit 0) ist schlimmer, als den
-/// Schritt als Fehler zu melden; halbe Tool-Aufrufe fallen ganz weg. Ein
-/// Abbruch über `should_stop` ist dagegen ein reguläres Ende.
+/// A broken stream returns the error and partial text so the caller can retry.
+/// Incomplete calls must never run. A cooperative stop ends the stream normally.
 fn consume_stream<F: FnMut(AgentEvent)>(
     stream: ChunkStream,
     mut should_stop: impl FnMut() -> bool,
@@ -1927,6 +1924,14 @@ fn consume_stream<F: FnMut(AgentEvent)>(
         if let Some(usage) = usage {
             input_tokens = Some(usage.input_tokens);
             on_event(AgentEvent::new(TOKEN_USAGE, EventData::TokenUsage(usage)));
+        }
+        // Shown, never kept: the history holds only the answer. Providers
+        // that must see their thinking again keep it in their adapter.
+        if let Some(thinking) = delta.thinking.filter(|t| !t.is_empty()) {
+            on_event(AgentEvent::new(
+                THINKING_DELTA,
+                EventData::thinking_delta(thinking),
+            ));
         }
         if let Some(text) = delta.content {
             if !text.is_empty() {

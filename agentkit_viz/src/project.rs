@@ -428,6 +428,7 @@ pub fn label_of(data: &TraceData) -> String {
     match data {
         TraceData::Step { step } => format!("Schritt {step}"),
         TraceData::TextDelta(t) => kurz(t, 80),
+        TraceData::ThinkingDelta(t) => format!("thinking: {}", kurz(t, 80)),
         TraceData::ToolCall { name, args } => format!("{name}({})", kurz(&args.to_string(), 60)),
         TraceData::ToolResult { name, result } => format!("{name} → {}", kurz(result, 80)),
         TraceData::Error { name, error } => match name {
