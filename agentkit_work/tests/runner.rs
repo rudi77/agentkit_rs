@@ -2851,3 +2851,94 @@ fn offene_akzeptanzkriterien_lassen_den_versuch_scheitern() {
 
     std::fs::remove_dir_all(&ws).ok();
 }
+
+#[test]
+#[ignore = "manual release benchmark, see README"]
+fn runner_checkpoint_growth() {
+    use std::fs;
+    use std::io::{BufRead, BufReader};
+    use std::time::Instant;
+
+    // Match the 20 heartbeats per attempt used to size the rewrite threshold.
+    fn attempt() -> Step {
+        Box::new(|_, ctx, _, on_event| {
+            for step in 1..=20 {
+                on_event(&step_event(step));
+            }
+            *ctx.submission.lock().unwrap() = Some(WorkSubmission {
+                summary: "Done".into(),
+                criteria: vec![],
+            });
+            Ok("Done".into())
+        })
+    }
+
+    fn snapshot_totals(path: &std::path::Path) -> (usize, usize) {
+        let mut reader = BufReader::new(fs::File::open(path).unwrap());
+        let mut line = String::new();
+        let mut count = 0;
+        let mut bytes = 0;
+        while reader.read_line(&mut line).unwrap() > 0 {
+            if line.contains(r#""snapshot":"#) {
+                count += 1;
+                bytes += line.len();
+            }
+            line.clear();
+        }
+        (count, bytes)
+    }
+
+    println!("items | snapshots | snapshot bytes | journal bytes | read-only ms | open ms | bytes after open");
+    for size in [100, 500] {
+        // A writable open can compact the file, so each sample needs a fresh run.
+        for _ in 0..3 {
+            let dir = tmp_dir("checkpoint_growth");
+            let store = Arc::new(WorkStore::open(&dir).unwrap());
+            setup(&store, WorkBudget::default());
+            for i in 1..=size {
+                store
+                    .submit(WorkEvent::WorkItemCreated {
+                        item: item(&format!("W-{i}"), i as u64, vec![], 3),
+                    })
+                    .unwrap();
+            }
+            let executor = ScriptedExecutor::new((0..size).map(|_| attempt()).collect());
+            let mut config = cfg(&dir);
+            config.heartbeat_secs = 0;
+            let outcome = run_to_completion(
+                &store,
+                "R-1",
+                &executor,
+                &config,
+                &new_cancel(),
+                &mut |_| {},
+            )
+            .unwrap();
+            assert_eq!(outcome.reason, CompletionReason::AllItemsDone);
+            assert_eq!(outcome.completed.len(), size);
+            let expected = store.snapshot();
+            assert_eq!(expected.attempts.len(), size);
+            drop(store);
+
+            let path = dir.join(agentkit_work::JOURNAL_FILE);
+            let bytes = fs::metadata(&path).unwrap().len();
+            let (snapshots, snapshot_bytes) = snapshot_totals(&path);
+
+            let start = Instant::now();
+            let read_only = WorkStore::open_read_only(&dir).unwrap();
+            let read_ms = start.elapsed().as_secs_f64() * 1e3;
+            assert_eq!(&read_only, expected.as_ref());
+
+            let start = Instant::now();
+            let reopened = WorkStore::open(&dir).unwrap();
+            let open_ms = start.elapsed().as_secs_f64() * 1e3;
+            assert_eq!(reopened.snapshot(), expected);
+            let after = fs::metadata(&path).unwrap().len();
+            println!(
+                "{size} | {snapshots} | {snapshot_bytes} | {bytes} | {read_ms:.2} | {open_ms:.2} | {after}"
+            );
+            drop(reopened);
+            fs::remove_dir_all(dir).unwrap();
+        }
+    }
+}

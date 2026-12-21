@@ -21,7 +21,7 @@ fn thinking_delta_reaches_the_viewer() {
     let writer = TraceWriter::create(&dir).expect("create trace directory");
     writer.write_event(&AgentEvent::with_meta(
         agentkit::THINKING_DELTA,
-        EventData::ThinkingDelta("Weighing options.".into()),
+        EventData::thinking_delta("Weighing options.".into()),
         7,
         "explorer:a".into(),
     ));

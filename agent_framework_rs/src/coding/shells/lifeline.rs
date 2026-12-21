@@ -1,4 +1,4 @@
-//! Ties the process tree of a background shell to a [`Lifeline`] value and to
+//! Ties the process tree of a background shell or language server to a [`Lifeline`] value and to
 //! the agentkit process itself.
 //!
 //! `kill_tree` covers a normal stop, but a forced exit of agentkit (crash,
@@ -28,16 +28,14 @@
 //! has run no code. Closing that window needs `PROC_THREAD_ATTRIBUTE_JOB_LIST`
 //! and a hand-written `CreateProcess`, which std does not offer on stable.
 
-#[cfg(unix)]
-use super::piped;
 #[cfg(windows)]
-use super::{kill_tree, spawn_piped};
+use super::kill_tree;
 use std::process::{Child, Command};
 
-/// Keeps the process tree of one background shell alive. Dropping it, or
+/// Keeps one child process tree alive. Dropping it, or
 /// calling [`Lifeline::cut`], ends every process of the tree that still runs,
 /// including grandchildren whose parent already exited.
-pub(super) struct Lifeline {
+pub(crate) struct Lifeline {
     #[cfg(windows)]
     job: Option<std::os::windows::io::OwnedHandle>,
     #[cfg(unix)]
@@ -52,16 +50,16 @@ impl Drop for Lifeline {
     }
 }
 
-/// Spawns `cmd` like [`spawn_piped`] and ties its whole process tree to the
+/// Preserves the caller's stdio setup and ties the process tree to the
 /// returned [`Lifeline`]. If the tie cannot be made, the child is killed and
-/// the error is returned: no background shell runs without a lifeline.
-pub(super) fn spawn_tied(cmd: &mut Command) -> Result<(Child, Lifeline), String> {
+/// the error is returned. No child runs without a lifeline.
+pub(crate) fn spawn_tied(cmd: &mut Command) -> Result<(Child, Lifeline), String> {
     imp::spawn_tied(cmd)
 }
 
 #[cfg(windows)]
 mod imp {
-    use super::{kill_tree, spawn_piped, Child, Command, Lifeline};
+    use super::{kill_tree, Child, Command, Lifeline};
     use std::ffi::c_void;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
     use std::os::windows::process::CommandExt;
@@ -137,16 +135,16 @@ mod imp {
     }
 
     pub(super) fn spawn_tied(cmd: &mut Command) -> Result<(Child, Lifeline), String> {
-        let job = kill_on_close_job().map_err(|e| format!("background shell job object: {e}"))?;
+        let job = kill_on_close_job().map_err(|e| format!("process job object: {e}"))?;
         // Suspended, so the shell cannot start a process before it is in the job.
         cmd.creation_flags(CREATE_SUSPENDED);
-        let mut child = spawn_piped(cmd)?;
+        let mut child = cmd.spawn().map_err(|e| e.to_string())?;
         let lifeline = Lifeline { job: Some(job) };
         if let Err(e) = join_and_resume(&lifeline, &child) {
             // Closing the job kills the child if it joined; kill it in any case.
             drop(lifeline);
             kill_tree(&mut child);
-            return Err(format!("background shell job object: {e}"));
+            return Err(format!("process job object: {e}"));
         }
         Ok((child, lifeline))
     }
@@ -244,7 +242,7 @@ mod imp {
 
     impl Lifeline {
         /// Closes the only job handle: the kernel ends every process in the job.
-        pub(in crate::coding::shells) fn cut(&mut self) {
+        pub(crate) fn cut(&mut self) {
             self.job.take();
         }
     }
@@ -252,7 +250,7 @@ mod imp {
 
 #[cfg(unix)]
 mod imp {
-    use super::{piped, Child, Command, Lifeline};
+    use super::{Child, Command, Lifeline};
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
     use std::os::unix::process::CommandExt;
@@ -270,8 +268,7 @@ mod imp {
     /// unguarded: if agentkit dies right after the guard started, the guard
     /// only kills itself.
     pub(super) fn spawn_tied(cmd: &mut Command) -> Result<(Child, Lifeline), String> {
-        let mut lifeline = spawn_guard().map_err(|e| format!("background shell guard: {e}"))?;
-        piped(cmd);
+        let mut lifeline = spawn_guard().map_err(|e| format!("process guard: {e}"))?;
         cmd.process_group(lifeline.guard.id() as i32);
         match cmd.spawn() {
             Ok(child) => Ok((child, lifeline)),
@@ -305,7 +302,7 @@ mod imp {
         /// gets SIGKILL from here, in case the guard is already gone: until the
         /// guard is reaped below, its pid (= the group id) cannot be reused.
         /// Waits a bounded time for the guard, so it does not stay a zombie.
-        pub(in crate::coding::shells) fn cut(&mut self) {
+        pub(crate) fn cut(&mut self) {
             if self.link.take().is_none() {
                 return;
             }

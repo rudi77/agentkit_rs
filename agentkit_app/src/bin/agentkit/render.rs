@@ -387,9 +387,6 @@ impl Renderer {
             EventData::Structured { .. } => {}
             // Verbrauch fasst `run_task` zusammen und meldet ihn am Ende EINMAL.
             EventData::TokenUsage(_) => {}
-            // The terminal trace keeps its layout: thinking is for the TUI
-            // (`Ctrl+O`), ACP and `--format stream-json`.
-            EventData::ThinkingDelta(_) => {}
             // TextDelta wurde oben bereits behandelt (früher Return).
             EventData::TextDelta(_) | EventData::Done | EventData::None => {}
         }

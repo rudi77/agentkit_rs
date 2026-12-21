@@ -9,12 +9,9 @@
 //! tools are dropped, and when agentkit exits by force. Opt-in: the three tools are only registered
 //! after [`CodingTools::with_background_shells`](super::CodingTools::with_background_shells).
 
-mod lifeline;
+pub(super) mod lifeline;
 
-#[cfg(unix)]
 use super::piped;
-#[cfg(windows)]
-use super::spawn_piped;
 use super::{drain, kill_tree, shell_command, teile_ausgabe, Ausgabe};
 use super::{CodingTools, LESER_FRIST, SHELL_OUTPUT_BUDGET};
 use lifeline::{spawn_tied, Lifeline};
@@ -132,6 +129,7 @@ impl CodingTools {
         let mut cmd = shell_command(command);
         cmd.current_dir(&self.inner.workspace);
         self.sandbox_shell(&mut cmd)?;
+        piped(&mut cmd);
         let (mut child, lifeline) = spawn_tied(&mut cmd)?;
         let (stdout, out) = drain(child.stdout.take());
         let (stderr, err) = drain(child.stderr.take());
