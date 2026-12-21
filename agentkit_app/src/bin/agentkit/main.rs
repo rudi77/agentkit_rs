@@ -265,9 +265,6 @@ fn main() -> std::io::Result<()> {
         && std::io::stderr().is_terminal();
     resolve_graph(&mut args, graph_fragbar);
     apply_hooks_flag(&args);
-    // One session per process here: one-shot (also `--each`), TUI or REPL.
-    // A forced exit (second Ctrl-C, `--timeout`) skips `session_end`.
-    let session_hooks = agentkit::WorkspaceHooks::from_env(&args.workspace);
     if let Some(path) = args.output.clone() {
         *OUTPUT.lock().unwrap() = Some(OutputFile { path, file: None });
     }
@@ -304,7 +301,7 @@ fn main() -> std::io::Result<()> {
             agentkit::tui::restore_terminal();
             std::process::exit(130);
         });
-        session_hooks.session_start();
+        let session_hooks = agentkit::WorkspaceHooks::start_session(&args.workspace)?;
         let result = launch_tui(&args);
         session_hooks.session_end();
         return result;
@@ -350,22 +347,25 @@ fn main() -> std::io::Result<()> {
             let _ = USAGE_FILE.set(path.to_string());
         }
         start_watchdog(args.timeout);
-        session_hooks.session_start();
-        let code = if args.each {
-            run_each(&args, pal, stdin_ctx, trace.as_ref())
-        } else if args.patch {
+        let code = if args.patch {
+            // The session belongs to the temporary copy, including both hooks.
             run_patch(&args, pal, stdin_ctx, trace.as_ref())
         } else {
-            run_oneshot(&args, pal, stdin_ctx, trace.as_ref())
+            let session_hooks = agentkit::WorkspaceHooks::start_session(&args.workspace)?;
+            let code = if args.each {
+                run_each(&args, pal, stdin_ctx, trace.as_ref())
+            } else {
+                run_oneshot(&args, pal, stdin_ctx, trace.as_ref())
+            };
+            session_hooks.session_end();
+            code
         };
-        // Ein abgelaufenes `--timeout` gewinnt: der Lauf endete deshalb, egal
-        // wie der abgebrochene Auftrag sich selbst eingeordnet hat.
+        // The deadline includes session_end, even during the watchdog grace period.
         let code = if TIMED_OUT.load(Ordering::SeqCst) {
             ExitCode::Timeout
         } else {
             code
         };
-        session_hooks.session_end();
         flush_usage_file();
         std::process::exit(code.code());
     }
@@ -454,7 +454,7 @@ fn main() -> std::io::Result<()> {
     };
     // `stdin_is_tty` kommt von oben: die Entscheidung „Skript oder Mensch"
     // gehört zum stdin-Kontrakt und wird nur EINMAL getroffen.
-    session_hooks.session_start();
+    let session_hooks = agentkit::WorkspaceHooks::start_session(&args.workspace)?;
     repl(&mut agent, &mut renderer, &ctx, stdin_is_tty);
     graph_session_end(&args, pal, &agent);
     session_hooks.session_end();

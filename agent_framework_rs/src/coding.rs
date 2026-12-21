@@ -636,16 +636,7 @@ impl CodingTools {
     /// agent (the executable's graph tools). The hooks stop with this
     /// instance's run, like the coding tools.
     pub fn apply_hooks(&self, registry: &mut ToolRegistry, before: &[String]) {
-        if self.hooks.is_empty() {
-            return;
-        }
-        for name in registry.names() {
-            if before.contains(&name) {
-                continue;
-            }
-            let (hooks, ws, run) = (&self.hooks, &self.inner.workspace, self.run.clone());
-            registry.wrap(&name, |f| hooks.wrap(&name, f, ws, run));
-        }
+        self.workspace_hooks().wrap_new(registry, before, &self.run);
     }
 
     /// Verdrahtet den Lauf-Kontext des besitzenden Agenten (siehe Feld `run`).
@@ -1812,6 +1803,7 @@ Verhalten herstellt."
     /// `only` beschränkt auf die genannten Tool-Namen (z. B. [`READ_ONLY_TOOLS`]
     /// für eine read-only-Sub-Agenten-Rolle); `None` = alle Tools.
     pub fn register(&self, registry: &mut ToolRegistry, only: Option<&[&str]>) {
+        registry.workspace_hooks = (!self.hooks.is_empty()).then(|| self.workspace_hooks());
         let want = |name: &str| only.map_or(true, |o| o.contains(&name));
         let vorher: std::collections::HashSet<String> = registry.names().into_iter().collect();
 

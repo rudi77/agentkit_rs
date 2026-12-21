@@ -391,21 +391,12 @@ pub(super) fn build_agent(
     hub: Arc<McpHub>,
     approve: Option<ApproveFn>,
 ) -> Built {
-    let mut built = if args.tools_none() {
-        build_bare_agent(args, pal)
-    } else {
-        let mut built = build_full_agent(args, pal, hub, approve);
-        if let Some(auswahl) = args.tools.as_deref() {
-            restrict_tools(&mut built, auswahl);
-        }
-        built
-    };
-    // The coding agent has its `user_prompt` and `stop` hooks already. The
-    // bare and the demo agent have no coding tools, but their turns are
-    // turns of a user all the same.
-    if built.agent.hooks.is_none() {
-        let hooks = agentkit::WorkspaceHooks::from_env(&args.workspace);
-        built.agent.hooks = (!hooks.is_empty()).then_some(hooks);
+    if args.tools_none() {
+        return build_bare_agent(args, pal);
+    }
+    let mut built = build_full_agent(args, pal, hub, approve);
+    if let Some(selection) = args.tools.as_deref() {
+        restrict_tools(&mut built, selection);
     }
     built
 }
@@ -465,6 +456,8 @@ fn build_bare_agent(args: &Args, pal: Pal) -> Built {
         builder = builder.system(sys);
     }
     let mut agent = builder.build();
+    let hooks = agentkit::WorkspaceHooks::from_env(&args.workspace);
+    agent.hooks = (!hooks.is_empty()).then_some(hooks);
     let mut mcp_base = ToolRegistry::new();
     attach_ctx(&mut agent, &mut mcp_base, args, llm, &label);
     Built {
@@ -576,22 +569,10 @@ fn build_full_agent(args: &Args, pal: Pal, hub: Arc<McpHub>, approve: Option<App
         }
     }
 
-    // Demo-Modus: schlanker, netzfreier Agent — MCP-Tools werden dennoch eingeklinkt.
+    // The demo model runs offline but can still use MCP and graph tools.
     if label.starts_with("demo") {
-        #[allow(unused_mut)]
-        let mut tools = demo_tools();
-        // Der Graph ist netzfrei und funktioniert ohne Coding-Sandbox — anders als
-        // das `swarm`-Tool gibt es hier also keinen Grund, ihn wegzulassen. Damit
-        // bleibt `--demo --graph` der Weg, die Verdrahtung ohne API-Key zu prüfen.
-        #[cfg(feature = "graph")]
-        let mut recall = None;
-        #[cfg(feature = "graph")]
-        if let Some(setup) = frontend_tools(args).graph {
-            agentkit_graph::register_federated_graph_tools(&mut tools, setup.federation());
-            recall = Some(agentkit_app::graph_turn_context(&setup));
-        }
         let mut builder = Agent::builder(llm.clone())
-            .tools(tools)
+            .tools(demo_tools())
             .strategy(args.strategy)
             .max_steps(args.max_steps);
         if let Some(sys) = args
@@ -603,10 +584,16 @@ fn build_full_agent(args: &Args, pal: Pal, hub: Arc<McpHub>, approve: Option<App
             builder = builder.system(sys);
         }
         let mut agent = builder.build();
+        let hooks = agentkit::WorkspaceHooks::from_env(&args.workspace);
         #[cfg(feature = "graph")]
-        {
-            agent.turn_context = recall;
+        if let Some(setup) = frontend_tools(args).graph {
+            let before = agent.tools.names();
+            let run = agent.run_handle();
+            agentkit_graph::register_federated_graph_tools(&mut agent.tools, setup.federation());
+            hooks.wrap_new(&mut agent.tools, &before, &run);
+            agent.turn_context = Some(agentkit_app::graph_turn_context(&setup));
         }
+        agent.hooks = (!hooks.is_empty()).then_some(hooks);
         let mut mcp_base = agentkit::app::attach_mcp_tools(&mut agent, &hub, args.dry_run);
         attach_ctx(&mut agent, &mut mcp_base, args, llm, &label);
         return Built {

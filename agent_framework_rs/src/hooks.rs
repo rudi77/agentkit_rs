@@ -7,12 +7,12 @@
 //!
 //! ```json
 //! {
-//!   "session_start": [{"command": "./log.sh start"}],
-//!   "user_prompt": [{"command": "python3 prompt_policy.py"}],
-//!   "pre_tool":  [{"matcher": "run_shell", "command": "python3 policy.py"}],
+//!   "session_start": [{"command": "~/.agentkit/log.sh start"}],
+//!   "user_prompt": [{"command": "python3 ~/.agentkit/prompt_policy.py"}],
+//!   "pre_tool":  [{"matcher": "run_shell", "command": "python3 ~/.agentkit/policy.py"}],
 //!   "post_tool": [{"matcher": "write_file|edit_file", "command": "cargo fmt", "timeout": 120}],
 //!   "stop": [{"command": "notify-send 'agentkit is done'"}],
-//!   "session_end": [{"command": "./log.sh end"}]
+//!   "session_end": [{"command": "~/.agentkit/log.sh end"}]
 //! }
 //! ```
 //!
@@ -30,9 +30,10 @@
 //! - `user_prompt` — before a turn of the user (REPL, TUI, one-shot, `acp`,
 //!   `mcp-serve`) reaches the model; gets `AGENTKIT_PROMPT`. Exit `2` blocks
 //!   the turn like a `pre_tool` hook blocks a call: the prompt does not go
-//!   into the history, and the turn ends as cancelled with the hook's output
-//!   as the reason.
-//! - `stop` — after such a turn, with its answer in `AGENTKIT_ANSWER`.
+//!   into conversation or persistent REPL history. The turn ends as cancelled
+//!   with the hook's output as the reason. Cache hits use the same check.
+//! - `stop` — after a successful answer, including a cache hit, with its
+//!   text in `AGENTKIT_ANSWER`. Failure sentinels do not trigger this hook.
 //! - `session_start` / `session_end` — when a session begins and ends.
 //!
 //! On every event exit `0` means: all right, nothing happens. Any other code
@@ -42,7 +43,9 @@
 //! only notify: they cannot block or continue anything, exit `2` only shows
 //! their output to the user. `matcher` is only allowed on the two tool events.
 //!
-//! The tool codes are the same as Claude Code's — existing hook scripts fit.
+//! Cancellation interrupts a pending policy check and prevents the prompt
+//! or tool call from proceeding. In prompt, answer and result variables,
+//! embedded NULs become U+FFFD so the shell can receive the rest of the text.
 //!
 //! **Where the hooks come from.** `<config_dir>/hooks.json` (user-wide) and
 //! the file in `AGENTKIT_HOOKS` (`--hooks FILE`). A file in the repository is
@@ -52,7 +55,7 @@
 //! **Reach.** The tool hooks hang on the coding tools ([`crate::CodingTools`])
 //! and thereby reach everyone who shares them: main agent, sub-agents, swarm
 //! members and work-item agents. The same hooks wrap the MCP tools (through
-//! [`crate::McpHub::set_hooks`]) and every tool a frontend wraps with
+//! the agent's tool registry) and every tool a frontend wraps with
 //! [`crate::CodingTools::apply_hooks`] (the executable: the graph tools).
 //! `user_prompt` and `stop` belong to the top-level turns of an agent built
 //! by [`crate::build_coding_agent`]; sub-agents, swarm members and work items
@@ -65,9 +68,9 @@ use std::sync::{Arc, Mutex};
 use regex::Regex;
 use serde_json::Value;
 
-use crate::agent::{Cancel, RunHandle};
+use crate::agent::{stopped, Cancel, RunHandle};
 use crate::coding::{run_with_timeout, user_shell_command, RunOutcome};
-use crate::tools::ToolFn;
+use crate::tools::{ToolFn, ToolRegistry};
 
 /// Umgebungsvariable mit dem Pfad einer zusätzlichen Hook-Datei (`--hooks`).
 pub const HOOKS_ENV: &str = "AGENTKIT_HOOKS";
@@ -90,13 +93,11 @@ struct Hook {
     timeout: u64,
 }
 
-/// Ausgang eines Hook-Laufs.
 enum Outcome {
     Ok,
-    /// Exit 2 — mit der Ausgabe des Hooks.
     Block(String),
-    /// Der Hook ist selbst gescheitert (anderer Exit, Timeout, nicht startbar).
     Failed(String),
+    Cancelled,
 }
 
 /// The loaded hooks, one list per event. `Default` = none.
@@ -113,8 +114,7 @@ pub struct Hooks {
 impl Hooks {
     /// Parses a hook file (format see the module doc).
     pub fn from_json(text: &str) -> Result<Hooks, String> {
-        let v: Value =
-            serde_json::from_str(text).map_err(|e| format!("kein gültiges JSON: {e}"))?;
+        let v: Value = serde_json::from_str(text).map_err(|e| format!("invalid JSON: {e}"))?;
         Ok(Hooks {
             pre: parse_list(&v, "pre_tool")?,
             post: parse_list(&v, "post_tool")?,
@@ -125,13 +125,9 @@ impl Hooks {
         })
     }
 
-    /// Lädt die benutzerweite `hooks.json` und die Datei aus [`HOOKS_ENV`].
-    /// Eine unlesbare oder fehlerhafte Datei wird auf stderr gemeldet und
-    /// übersprungen — ohne Meldung würde man sich über ausbleibende Hooks
-    /// wundern, mit Abbruch wäre ein Tippfehler im Skript-Pfad fatal.
-    ///
-    /// Each broken file is reported once per process: the session events and
-    /// every agent a session builds load the files again.
+    /// Load the user-wide `hooks.json` and the file named by [`HOOKS_ENV`].
+    /// Skip unreadable or invalid files. Report each once per process because
+    /// session events and agent builds load the same files repeatedly.
     pub fn from_env() -> Hooks {
         static REPORTED: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
         let mut hooks = Hooks::default();
@@ -143,7 +139,7 @@ impl Hooks {
                 Ok(h) => hooks.extend(h),
                 Err(e) => {
                     if REPORTED.lock().unwrap().insert(path.clone()) {
-                        eprintln!("[WARN] Hooks aus {} ignoriert: {e}", path.display());
+                        eprintln!("[WARN] Ignoring hooks from {}: {e}", path.display());
                     }
                 }
             }
@@ -173,11 +169,8 @@ impl Hooks {
         self.len() == 0
     }
 
-    /// Hüllt die Funktion des Tools `name` in seine Hooks. Ohne passenden Hook
-    /// kommt `inner` unverändert zurück.
-    ///
-    /// `run` liefert den Stop-Knopf des laufenden Auftrags: ein Hook, der
-    /// hängt, wird beim Abbruch beendet wie ein `run_shell`-Kindprozess.
+    /// Wrap matching tool calls. Cancelling a pre-hook skips the tool.
+    /// Without a matching hook the original function is returned unchanged.
     pub fn wrap(&self, name: &str, inner: ToolFn, workspace: &Path, run: RunHandle) -> ToolFn {
         let pre: Vec<Hook> = self
             .pre
@@ -205,24 +198,29 @@ impl Hooks {
                     ("AGENTKIT_TOOL_ARGS", args_json.clone()),
                 ]
             };
+            let cancel = run.cancel();
             let mut vermerke = String::new();
             for h in &pre {
-                match h.run(&workspace, run.cancel().as_ref(), &env("pre_tool")) {
+                match h.run(&workspace, cancel.as_ref(), &env("pre_tool")) {
                     Outcome::Ok => {}
                     Outcome::Block(grund) => {
                         return Ok(format!("ABGELEHNT durch Hook »{}«: {grund}", h.command));
                     }
                     Outcome::Failed(e) => vermerke.push_str(&failed_note(h, &e)),
+                    Outcome::Cancelled => return Ok("ERROR: cancelled before tool call".into()),
                 }
             }
-            // Ein harter Tool-Fehler geht unverändert durch: für ihn gibt es
-            // kein Ergebnis, das ein Post-Hook prüfen könnte.
+            // Cancellation can race with a normal exit of the last pre-hook.
+            if stopped(cancel.as_ref()) {
+                return Ok("ERROR: cancelled before tool call".into());
+            }
             let mut result = inner(args)?;
             for h in &post {
                 let mut env = env("post_tool");
                 env.push(("AGENTKIT_TOOL_RESULT", env_text(&result)));
-                match h.run(&workspace, run.cancel().as_ref(), &env) {
+                match h.run(&workspace, cancel.as_ref(), &env) {
                     Outcome::Ok => {}
+                    Outcome::Cancelled => break,
                     Outcome::Block(meldung) => {
                         result.push_str(&format!("\n\n[Hook »{}« meldet]\n{meldung}", h.command));
                     }
@@ -254,6 +252,11 @@ impl WorkspaceHooks {
 
     /// The hooks of [`Hooks::from_env`], run in `workspace`.
     pub fn from_env(workspace: &str) -> Self {
+        let workspace = if workspace.trim().is_empty() {
+            "."
+        } else {
+            workspace
+        };
         Self::new(Arc::new(Hooks::from_env()), Path::new(workspace))
     }
 
@@ -264,6 +267,28 @@ impl WorkspaceHooks {
     /// [`Hooks::wrap`] in this workspace.
     pub fn wrap(&self, name: &str, inner: ToolFn, run: RunHandle) -> ToolFn {
         self.hooks.wrap(name, inner, &self.workspace, run)
+    }
+
+    /// Wrap tools added since the snapshot. MCP and graph registries can
+    /// also belong to a demo agent without coding tools.
+    pub fn wrap_new(&self, registry: &mut ToolRegistry, before: &[String], run: &RunHandle) {
+        if self.is_empty() {
+            return;
+        }
+        for name in registry.names().into_iter().filter(|n| !before.contains(n)) {
+            registry.wrap(&name, |f| self.wrap(&name, f, run.clone()));
+        }
+    }
+
+    /// Prepare a session before any command can fail to start because the
+    /// working directory does not exist. A failed setup aborts the session.
+    pub fn start_session(workspace: &str) -> std::io::Result<Self> {
+        let hooks = Self::from_env(workspace);
+        if !hooks.is_empty() {
+            std::fs::create_dir_all(&hooks.workspace)?;
+        }
+        hooks.session_start();
+        Ok(hooks)
     }
 
     /// Runs the `session_start` hooks.
@@ -278,7 +303,7 @@ impl WorkspaceHooks {
 
     /// Runs the `user_prompt` hooks on `prompt`. `Err` carries the reason of
     /// the first hook that blocked (exit 2); the hooks after it do not run.
-    /// `cancel` ends a hanging hook like a `run_shell` child.
+    /// Cancelling a check also returns `Err` so the prompt stays out of history.
     pub fn user_prompt(&self, prompt: &str, cancel: Option<&Cancel>) -> Result<(), String> {
         let env = [
             ("AGENTKIT_HOOK_EVENT", "user_prompt".to_string()),
@@ -288,11 +313,9 @@ impl WorkspaceHooks {
             match h.run(&self.workspace, cancel, &env) {
                 Outcome::Ok => {}
                 Outcome::Block(reason) => {
-                    return Err(format!(
-                        "blocked by user_prompt hook »{}«: {reason}",
-                        h.command
-                    ));
+                    return Err(format!("blocked by user_prompt hook: {reason}"));
                 }
+                Outcome::Cancelled => return Err("cancelled during user_prompt hook".into()),
                 Outcome::Failed(e) => warn_failed("user_prompt", h, &e),
             }
         }
@@ -318,6 +341,7 @@ impl WorkspaceHooks {
                 Outcome::Block(text) => {
                     crate::coding::warn_user(&format!("{event} hook »{}«: {text}", h.command))
                 }
+                Outcome::Cancelled => break,
                 Outcome::Failed(e) => warn_failed(event, h, &e),
             }
         }
@@ -331,21 +355,27 @@ impl Hook {
 
     /// Runs the command in `workspace` with `env`; `cancel` ends it early.
     fn run(&self, workspace: &Path, cancel: Option<&Cancel>, env: &[(&str, String)]) -> Outcome {
+        if stopped(cancel) {
+            return Outcome::Cancelled;
+        }
         let mut cmd = user_shell_command(&self.command);
         cmd.current_dir(workspace);
         for (key, value) in env {
             cmd.env(key, value);
         }
-        match run_with_timeout(cmd, self.timeout, cancel) {
+        let outcome = run_with_timeout(cmd, self.timeout, cancel);
+        if stopped(cancel) {
+            return Outcome::Cancelled;
+        }
+        match outcome {
             Ok(RunOutcome::Done(out)) => {
                 let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
                 let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-                // Die Begründung steht üblicherweise auf stderr; wer sie auf
-                // stdout schreibt, soll trotzdem gehört werden.
+                // Prefer stderr, but accept a reason written to stdout too.
                 let text = if stderr.is_empty() { stdout } else { stderr };
                 match out.status.code() {
                     Some(0) => Outcome::Ok,
-                    Some(2) if text.is_empty() => Outcome::Block("(ohne Begründung)".into()),
+                    Some(2) if text.is_empty() => Outcome::Block("(no reason given)".into()),
                     Some(2) => Outcome::Block(text),
                     code => Outcome::Failed(format!(
                         "exit={} {}",
@@ -354,16 +384,23 @@ impl Hook {
                     )),
                 }
             }
-            Ok(RunOutcome::Timeout) => Outcome::Failed(format!("Timeout nach {}s", self.timeout)),
-            Ok(RunOutcome::Cancelled) => Outcome::Failed("abgebrochen".to_string()),
-            Err(e) => Outcome::Failed(format!("nicht startbar: {e}")),
+            Ok(RunOutcome::Timeout) => {
+                Outcome::Failed(format!("timed out after {}s", self.timeout))
+            }
+            Ok(RunOutcome::Cancelled) => Outcome::Cancelled,
+            Err(e) => Outcome::Failed(format!("could not start: {e}")),
         }
     }
 }
 
 /// The start of `text` that fits into an environment variable.
 fn env_text(text: &str) -> String {
-    text.chars().take(MAX_ENV_TEXT).collect()
+    // Environment strings cannot contain NUL. Keep the rest of the text
+    // visible to the policy instead of failing to spawn the command.
+    text.chars()
+        .take(MAX_ENV_TEXT)
+        .map(|c| if c == '\0' { '\u{fffd}' } else { c })
+        .collect()
 }
 
 fn failed_note(h: &Hook, e: &str) -> String {
@@ -386,13 +423,13 @@ fn parse_list(v: &Value, key: &str) -> Result<Vec<Hook>, String> {
     };
     let list = list
         .as_array()
-        .ok_or_else(|| format!("'{key}' muss eine Liste sein"))?;
+        .ok_or_else(|| format!("'{key}' must be a list"))?;
     list.iter()
         .map(|h| {
             let command = h["command"]
                 .as_str()
                 .filter(|c| !c.trim().is_empty())
-                .ok_or_else(|| format!("'{key}': Eintrag ohne 'command'"))?
+                .ok_or_else(|| format!("'{key}': entry missing 'command'"))?
                 .to_string();
             // A matcher on another event would silently match nothing or
             // everything; say so instead.
@@ -407,7 +444,7 @@ fn parse_list(v: &Value, key: &str) -> Result<Vec<Hook>, String> {
                 // treffen, nur weil der Name darin steckt.
                 Some(m) => Some(
                     Regex::new(&format!("^(?:{m})$"))
-                        .map_err(|e| format!("'{key}': ungültiger matcher '{m}': {e}"))?,
+                        .map_err(|e| format!("'{key}': invalid matcher '{m}': {e}"))?,
                 ),
             };
             let timeout = h["timeout"].as_u64().unwrap_or(DEFAULT_TIMEOUT_SECS);
@@ -594,8 +631,13 @@ mod event_tests {
     #[test]
     fn broken_user_prompt_hook_lets_the_prompt_through() {
         let ws = tmp("broken");
-        let h = hooks(json!({"user_prompt": [{"command": "exit 7"}]}), &ws);
+        let command = format!("{}; exit 7", append("ran.txt", "checked"));
+        let h = hooks(json!({"user_prompt": [{"command": command}]}), &ws);
         assert_eq!(h.user_prompt("ship it", None), Ok(()));
+        assert_eq!(
+            std::fs::read_to_string(ws.join("ran.txt")).unwrap().trim(),
+            "checked"
+        );
     }
 
     /// The notifying events run in the workspace, each with its name and

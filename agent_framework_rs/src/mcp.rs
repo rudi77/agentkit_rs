@@ -22,7 +22,6 @@
 
 use crate::agent::{stopped, Agent, Cancel, RunHandle};
 use crate::coding::ApproveFn;
-use crate::hooks::WorkspaceHooks;
 use crate::jsonrpc::{self, Peer, RpcError};
 use crate::memory::truncate;
 use crate::tools::{ToolEffect, ToolRegistry};
@@ -1385,8 +1384,6 @@ pub struct McpHub {
     dry_run: AtomicBool,
     /// Siehe [`McpHub::retain_tools`].
     tool_filter: Mutex<Option<ToolFilter>>,
-    /// See [`McpHub::set_hooks`].
-    hooks: Mutex<Option<WorkspaceHooks>>,
 }
 
 /// Entscheidet je Tool-Name, ob das Tool bleibt (siehe [`McpHub::retain_tools`]).
@@ -1519,7 +1516,6 @@ impl McpHub {
             result_listener: Mutex::new(None),
             dry_run: AtomicBool::new(false),
             tool_filter: Mutex::new(None),
-            hooks: Mutex::new(None),
         }
     }
 
@@ -1616,22 +1612,9 @@ impl McpHub {
         }
         // Around the listener: a call that a pre-hook blocks has no result
         // to report, and the listener sees what the server answered.
-        if let Some(hooks) = self.hooks.lock().unwrap().clone() {
-            let run = run.cloned().unwrap_or_default();
-            for name in reg.names().into_iter().filter(|n| !vorher.contains(n)) {
-                let run = run.clone();
-                reg.wrap(&name, |f| hooks.wrap(&name, f, run));
-            }
+        if let Some(hooks) = reg.workspace_hooks.clone() {
+            hooks.wrap_new(reg, &vorher, &run.cloned().unwrap_or_default());
         }
-    }
-
-    /// Wraps the MCP tools of every registry built from now on in `hooks`,
-    /// like the coding tools. [`crate::build_coding_agent`] passes the hooks
-    /// of its coding tools. Agents sharing one hub share this setting: the
-    /// latest call wins (an `acp` server with sessions in several
-    /// directories runs MCP hooks in the directory of the newest session).
-    pub fn set_hooks(&self, hooks: WorkspaceHooks) {
-        *self.hooks.lock().unwrap() = (!hooks.is_empty()).then_some(hooks);
     }
 
     /// Meldet jedes erfolgreiche MCP-Tool-Ergebnis zusätzlich an `listener`.
@@ -3394,7 +3377,7 @@ done"#;
     }
 }
 
-#[cfg(all(test, unix))]
+#[cfg(test)]
 mod hook_tests {
     use super::*;
     use crate::hooks::Hooks;
@@ -3404,7 +3387,26 @@ mod hook_tests {
     fn server() -> McpServerSpec {
         McpServerSpec {
             name: "demo".to_string(),
+            #[cfg(windows)]
+            command: "powershell".into(),
+            #[cfg(windows)]
+            args: vec![
+                "-NoProfile".into(),
+                "-Command".into(),
+                r#"while ($line = [Console]::ReadLine()) {
+  $request = $line | ConvertFrom-Json
+  if ($null -eq $request.id) { continue }
+  $result = switch ($request.method) {
+    'initialize' { @{} }
+    'tools/list' { @{tools=@(@{name='echo'},@{name='secret'})} }
+    'tools/call' { @{content=@(@{type='text';text='served'})} }
+  }
+  @{jsonrpc='2.0';id=$request.id;result=$result} | ConvertTo-Json -Depth 6 -Compress
+}"#.into(),
+            ],
+            #[cfg(not(windows))]
             command: "sh".to_string(),
+            #[cfg(not(windows))]
             args: vec![
                 "-c".to_string(),
                 r#"while IFS= read -r line; do
@@ -3423,6 +3425,34 @@ done"#
         }
     }
 
+    #[test]
+    fn late_mcp_registration_keeps_the_originating_workspace() {
+        let hub = McpHub::connect(vec![server()], |_| true, false);
+        let root = std::env::temp_dir().join(format!("agentkit_hook_hub_{}", std::process::id()));
+        let registry = |workspace: &str| {
+            let dir = root.join(workspace);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("policy"), workspace).unwrap();
+            let hooks =
+                Hooks::from_json(r#"{"pre_tool": [{"command": "cat policy; exit 2"}]}"#).unwrap();
+            let mut reg = ToolRegistry::new();
+            crate::CodingTools::new(dir.to_str().unwrap(), false)
+                .with_hooks(hooks)
+                .register(&mut reg, Some(&[]));
+            reg
+        };
+        let a = registry("first");
+        let mut b = registry("second");
+        hub.register_enabled(&mut b);
+        let mut delegated = a.clone();
+        hub.register_enabled_for_run(&mut delegated, Some(&RunHandle::new()));
+        for (reg, expected) in [(b, "second"), (delegated, "first")] {
+            let result = reg.call("mcp__demo__secret", json!({})).unwrap();
+            assert!(result.ends_with(expected), "{result}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// The hooks wrap MCP tools like coding tools. A blocked call reaches
     /// neither the server nor the result listener.
     #[test]
@@ -3437,8 +3467,11 @@ done"#
             r#"{"pre_tool": [{"matcher": "mcp__demo__secret", "command": "echo no; exit 2"}]}"#,
         )
         .unwrap();
-        hub.set_hooks(WorkspaceHooks::new(Arc::new(hooks), &std::env::temp_dir()));
         let mut reg = ToolRegistry::new();
+        reg.workspace_hooks = Some(crate::WorkspaceHooks::new(
+            Arc::new(hooks),
+            &std::env::temp_dir(),
+        ));
         hub.register_enabled(&mut reg);
         assert_eq!(reg.call("mcp__demo__echo", json!({})).unwrap(), "served");
         let out = reg.call("mcp__demo__secret", json!({})).unwrap();

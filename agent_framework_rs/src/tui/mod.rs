@@ -421,6 +421,8 @@ fn build_agent(
             .strategy(cfg.strategy)
             .max_steps(cfg.max_steps)
             .build();
+        let hooks = crate::WorkspaceHooks::from_env(&cfg.workspace);
+        agent.hooks = (!hooks.is_empty()).then_some(hooks);
         let mut mcp_base = crate::app::attach_mcp_tools(&mut agent, &hub, cfg.dry_run);
         notes.extend(attach_ctx_notes(
             &mut agent,

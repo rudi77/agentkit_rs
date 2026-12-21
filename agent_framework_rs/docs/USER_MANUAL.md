@@ -1017,14 +1017,19 @@ Reihenfolge geprüft; die erste, die entscheidet, gewinnt:
 
 ### Hooks
 
-Hooks are shell commands that agentkit runs at fixed points of a session: **before** or
-**after** a tool call, before your prompt reaches the model, after the agent has answered,
-and when a session begins or ends. The model does not need to know about them: formatting,
-checking or blocking happens in the tool or the turn itself.
+Hooks run shell commands when a session begins or ends, before a prompt, after an
+answer and around tool calls. For example, a prompt policy can block a request before
+the model sees it or a cached answer is returned.
+
+Hooks run without approval in the current workspace. Keep scripts in a directory you
+control. A relative path such as `./log.sh` lets the workspace supply the program.
+This Bash example assumes you installed your scripts in `~/.agentkit` and have
+Python 3, Cargo and `notify-send` available. Only run project build tools in projects
+you trust.
 
 ```json
 {
-  "session_start": [{"command": "./log.sh start"}],
+  "session_start": [{"command": "~/.agentkit/log.sh start"}],
   "user_prompt": [{"command": "python3 ~/.agentkit/prompt_policy.py"}],
   "pre_tool": [
     {"matcher": "run_shell", "command": "python3 ~/.agentkit/policy.py"}
@@ -1033,7 +1038,7 @@ checking or blocking happens in the tool or the turn itself.
     {"matcher": "write_file|edit_file", "command": "cargo fmt && cargo clippy -q", "timeout": 120}
   ],
   "stop": [{"command": "notify-send 'agentkit is done'"}],
-  "session_end": [{"command": "./log.sh end"}]
+  "session_end": [{"command": "~/.agentkit/log.sh end"}]
 }
 ```
 
@@ -1041,33 +1046,36 @@ checking or blocking happens in the tool or the turn itself.
 |---|---|---|---|
 | `pre_tool` | before a tool call | `AGENTKIT_TOOL`, `AGENTKIT_TOOL_ARGS` (JSON) | the tool does not run; the agent gets the hook's output as the reason |
 | `post_tool` | after a tool call | as `pre_tool`, plus `AGENTKIT_TOOL_RESULT` | the output is appended to the result, for example lint errors the agent then fixes |
-| `user_prompt` | before a prompt of yours reaches the model | `AGENTKIT_PROMPT` | the prompt is blocked: it does not go into the history, and the turn ends as cancelled with the hook's output as the reason (exit code 1 in a one-shot run) |
-| `stop` | after the agent has answered a prompt | `AGENTKIT_ANSWER` | the output is shown as a warning; the run does not continue |
-| `session_start` | when a session begins | — | the output is shown as a warning |
-| `session_end` | when a session ends | — | the output is shown as a warning |
+| `user_prompt` | before a model call or cache hit for a user turn | `AGENTKIT_PROMPT` | blocks the turn and reports the hook's reason (exit 1 for a one-shot run) |
+| `stop` | after an answer, including a cached answer | `AGENTKIT_ANSWER` | shows a warning |
+| `session_start` | when a session begins | — | shows a warning |
+| `session_end` | when a session ends | — | shows a warning |
 
-- Every command runs in the working directory (`-w`), in the same shell as `run_shell`
-  (bash, on Windows PowerShell), and gets `AGENTKIT_HOOK_EVENT` with the event name. Long
-  texts (tool result, prompt, answer) are cut to their first 8,000 characters.
-- **`matcher`** is a regular expression on the whole tool name and only allowed on `pre_tool`
-  and `post_tool`; without `matcher` the hook applies to every tool. A `matcher` on another
-  event makes the file invalid. `timeout` is in seconds (default: 60).
-- **Exit 0** means: all right. **Any other exit code** than 0 and 2 counts as a broken hook:
-  the tool or the prompt runs anyway. For a tool the result carries a note, for the other
-  events a warning appears on stderr (in the TUI after it closes). The tool codes are the
-  same as Claude Code's. `stop`, `session_start` and `session_end` only notify: unlike in
-  Claude Code, exit 2 from a `stop` hook does not make the agent continue.
-- A session is the REPL, the TUI, one one-shot call (also with `--each`), an `mcp-serve`
-  server and each editor session of `acp`. A forced exit (a second Ctrl-C, `--timeout`)
-  skips `session_end`. `user_prompt` and `stop` run for each prompt of these sessions,
-  including each task an `mcp-serve` client sends; work items, sub-agents and swarm members
-  have no prompts of their own and do not trigger them.
-- Loaded are `~/.agentkit/hooks.json` and the file from `--hooks FILE` (or `AGENTKIT_HOOKS`).
-  A file in the project is **not** loaded automatically: a hook runs code without approval,
-  and a foreign repository should not be able to trigger that through a file.
-- Tool hooks apply to the coding tools (files, shell, Git), the MCP tools and the graph tools
-  of the main agent, the sub-agents, the swarm members and the work items.
-  `agentkit config show` shows how many hooks are active.
+- agentkit loads `~/.agentkit/hooks.json` and the file specified by `--hooks FILE` or
+  `AGENTKIT_HOOKS`. It never searches the repository for hook files. Run
+  `agentkit config show` to see how many hooks are active.
+- Commands use the same shell as `run_shell` (Bash or Windows PowerShell).
+  agentkit creates a missing workspace for hooks. With `--patch` all hooks run in the
+  temporary copy, and the diff includes changes made by both session hooks.
+  Every hook receives `AGENTKIT_HOOK_EVENT`. Prompt, answer and result variables contain
+  the first 8,000 characters, with embedded NULs replaced by U+FFFD.
+- `matcher` is a regular expression on the whole tool name. Omit it to match every
+  supported tool. A matcher on a non-tool event invalidates the file. Tool hooks cover
+  coding, MCP and graph tools wherever available, including demo agents, sub-agents,
+  swarm members and work items. MCP hooks use the calling session's workspace.
+- Exit 0 means success. A command that fails to start, exceeds its `timeout` (default
+  60 seconds) or exits with a code other than 0 or 2 allows the operation to continue.
+  The tool result carries a note, or agentkit warns on stderr for other events.
+  Cancelling a pending prompt or pre-tool check prevents the prompt or call from proceeding.
+- Rejected prompts stay out of conversation history and the REPL history file.
+  The TUI still displays submitted input and keeps it in its in-memory input history.
+  `-p` reports the reason on stderr, ACP sends a message before returning `cancelled`,
+  and `mcp-serve` includes the reason in the tool error. A failed or cancelled turn
+  does not trigger `stop`.
+- A session spans one REPL, TUI, one-shot invocation (including `--each`), `mcp-serve`
+  process or ACP editor session. The deadline for `--timeout` includes `session_end`.
+  A forced exit can skip or interrupt that hook. Sub-agents, swarm members and work
+  items have no user turns of their own.
 
 ---
 

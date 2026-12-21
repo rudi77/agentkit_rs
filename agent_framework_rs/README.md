@@ -719,20 +719,20 @@ sonst:
   ab (eine Liste bleibt die Wahrheit), MCP-Tools aus den `readOnlyHint`/`destructiveHint`-
   Annotationen ihres Servers. Behoben ist damit der dokumentierte Fehltreffer `update_plan`,
   den `--dry-run` wegen „update" blockierte.
-- **Hooks around tools, prompts and sessions** (`src/hooks.rs`, `--hooks FILE`, no Python
-  counterpart). Shell commands from `~/.agentkit/hooks.json` or `--hooks`. `pre_tool`/`post_tool`:
-  exit 2 blocks (before) or reports back (after), the same codes as Claude Code. They hang on
-  `CodingTools` like the guardrails — a rule only for the orchestrator would be none — and so
-  reach every clone (sub-agents, swarm, work). The MCP hub (`McpHub::set_hooks`) and the
-  executable's graph tools (`CodingTools::apply_hooks`) take the same hooks, so a hook without
-  `matcher` also sees MCP and graph calls. `user_prompt` (exit 2 blocks the turn) and
-  `stop` run in `run_with_strategy` from `Agent::hooks`, which `build_coding_agent` sets and
-  the work executor clears: a work item's task is no prompt of a user. `session_start` and
-  `session_end` are fired by the executable. Unlike Claude Code, `stop` and the session events
-  only notify: exit 2 from `stop` does not continue the run, and `session_start` adds nothing
-  to the context. Passed through `AGENTKIT_HOOKS` instead of `CodingAgentConfig`: every build
-  path reads the same environment, as with `AGENTKIT_ALLOW`. Never loaded from the
-  repository: a hook runs code without approval.
+- **Hooks around tools, prompts and sessions** (`src/hooks.rs`, no Python counterpart).
+  Shell commands come from `~/.agentkit/hooks.json` or `--hooks FILE` (`AGENTKIT_HOOKS`).
+  They run without approval, so agentkit never discovers them in a repository.
+  Exit 2 blocks a `pre_tool` call or adds feedback to a `post_tool` result.
+  Each registry keeps its workspace hooks for MCP tools, including those registered by
+  sub-agents and swarm members or added after a toggle. Graph tools use the same hooks.
+  The CLI and TUI also install hooks in demo mode.
+  `strategy::run_user_turn` checks `user_prompt` before a live or cached answer.
+  A rejection or interrupted check keeps the prompt out of the conversation and the
+  persistent REPL history. Only a completed answer triggers `stop`. The work executor
+  clears `Agent::hooks` because work items have no user turns.
+  The executable runs `session_start` and `session_end` in the session workspace
+  (the temporary copy with `--patch`). These events and `stop` only notify.
+  See the [hooks reference](docs/USER_MANUAL.md#hooks) for the event variables.
 - **Background shells** (`src/coding/shells.rs`, opt-in, no Python counterpart). With
   `AGENTKIT_BACKGROUND_SHELLS=1` the coding tools add `shell_start` (a long-running command such
   as a dev server or watcher; returns `shell-N` at once), `shell_output` (running or exit code,
