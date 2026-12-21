@@ -385,6 +385,8 @@ pub enum AttemptVerification {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct WorkBudget {
     pub max_wall_time_secs: Option<u64>,
+    /// Limits the CREATION of items per run (`WorkState::item_limit_exceeded`),
+    /// not their execution: a run at the limit still executes its items.
     pub max_work_items: Option<u32>,
     pub max_attempts_per_item: u32,
     pub max_steps_per_attempt: u32,

@@ -523,16 +523,7 @@ impl WorkState {
         let planned: BTreeMap<&str, &WorkItem> = self
             .items
             .values()
-            .filter(|it| {
-                it.run_id == run_id
-                    && !matches!(
-                        it.kind,
-                        crate::model::WorkItemKind::Planning
-                            | crate::model::WorkItemKind::Integration
-                    )
-                    && it.verifies.is_none()
-                    && it.status != WorkItemStatus::Canceled
-            })
+            .filter(|it| it.run_id == run_id && is_planned_work(it))
             .map(|it| (it.id.as_str(), it))
             .collect();
 
@@ -719,6 +710,32 @@ impl WorkState {
         false
     }
 
+    /// `Some((max, count))` when creating `adding` more items in `run_id`
+    /// would push the run past the project's `max_work_items`; `count` is the
+    /// number of planned items the run has now. The one place that counts
+    /// against the limit: it limits creation only — `scheduler::decide`
+    /// executes every item that exists.
+    ///
+    /// Counted is the work of the plan ([`is_planned_work`]), so `--max-items
+    /// N` allows N planned items: the automatic planning item, review and
+    /// integration items and items of a rejected plan (`Canceled`) do not
+    /// count. Otherwise the planning item would take a slot of the plan it is
+    /// meant to create (`--max-items 1` left no room for any item), and a
+    /// rejected plan would shrink the room of the next one. Adding nothing
+    /// never exceeds the limit, even if a lowered limit is already passed.
+    pub fn item_limit_exceeded(&self, run_id: &str, adding: u32) -> Option<(u32, u32)> {
+        if adding == 0 {
+            return None;
+        }
+        let max = self.project.as_ref()?.budget.max_work_items?;
+        let count = self
+            .items
+            .values()
+            .filter(|it| it.run_id == run_id && is_planned_work(it))
+            .count() as u32;
+        (count.saturating_add(adding) > max).then_some((max, count))
+    }
+
     /// Ob ein Agent `id` über `work_add_item` angelegt hat — dann stammt auch
     /// sein Prüfkommando vom Modell und braucht eine Freigabe.
     pub fn is_agent_added(&self, id: &str) -> bool {
@@ -784,4 +801,16 @@ fn transition(item: &mut WorkItem, next: WorkItemStatus) -> Result<(), WorkError
     }
     item.status = next;
     Ok(())
+}
+
+/// Whether `it` is work of the plan: not the planning item, not an
+/// automatically created review item (`verifies`), not an integration item,
+/// not discarded (`Canceled`). The set `plan_shape` describes and
+/// `max_work_items` limits.
+fn is_planned_work(it: &WorkItem) -> bool {
+    !matches!(
+        it.kind,
+        crate::model::WorkItemKind::Planning | crate::model::WorkItemKind::Integration
+    ) && it.verifies.is_none()
+        && it.status != WorkItemStatus::Canceled
 }
