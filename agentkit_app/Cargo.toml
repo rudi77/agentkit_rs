@@ -39,7 +39,7 @@ ureq = { version = "2", optional = true, features = ["tls"] }
 sha2 = { version = "0.10", optional = true }
 
 [features]
-default = ["openai", "upgrade"]
+default = ["openai", "upgrade", "web"]
 # Echter LLM-Pfad (Azure/OpenAI). Wird an alle Bibliotheken durchgereicht, die ihn
 # kennen — `?` macht das Feature optional (agentkit-work fehlt ohne `work` ganz).
 openai = ["agentkit/openai", "agentkit-swarm/openai", "agentkit-work?/openai"]
@@ -66,6 +66,10 @@ tiktoken = ["ctxman", "agentkit/tiktoken"]
 # domain logic (asset/tag choice, version comparison, `SHA256SUMS` parsing)
 # stays ungated and testable offline.
 upgrade = ["dep:ureq", "dep:sha2"]
+# Built-in `web_fetch` tool. Built in by default, but registered only when a
+# run switches it on (`AGENTKIT_WEB_FETCH=1` or `"web_fetch": true` in
+# config.json). Uses agentkit's ureq dependency; adds no crate to the lock.
+web = ["agentkit/web"]
 # Write sandbox for shell commands (`--sandbox`): Landlock, Linux only. On other
 # targets it adds nothing; a requested sandbox then fails at start.
 sandbox = ["agentkit/sandbox"]

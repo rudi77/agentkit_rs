@@ -11,6 +11,8 @@ use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::Duration;
 
+// Move agents into the closure so their run handles release the trace
+// before Windows checks that the directory can be removed.
 fn trace(run: impl FnOnce(&EventBus)) -> Vec<Value> {
     trace_with_writer(|writer| run(&EventBus::with_trace(writer)))
 }
@@ -127,7 +129,7 @@ fn manifest_uses_live_configuration_and_outcome_precedes_done() {
         ])),
         "azure:deployment",
     );
-    let lines = trace(|bus| {
+    let lines = trace(move |bus| {
         let rx = bus.subscribe();
         agent.run_on_bus("private task", bus, 7, None, "helper");
         let events: Vec<_> = rx.try_iter().collect();
@@ -172,7 +174,7 @@ fn repeated_runs_classify_cancellation_and_step_exhaustion_separately() {
     let mut agent = Agent::new(Arc::new(FakeLlm::new(vec![])), ToolRegistry::new());
     let cancel = new_cancel();
     cancel.store(true, Ordering::Relaxed);
-    let lines = trace(|bus| {
+    let lines = trace(move |bus| {
         agent.run_on_bus("stop", bus, 1, Some(&cancel), "");
         agent.max_steps = 0;
         agent.run_on_bus("stop", bus, 2, None, "");
@@ -195,7 +197,7 @@ fn direct_fallback_keeps_one_root_manifest_around_the_plan_phase() {
         vec![Chunk::text("ok")],
     ]);
     let mut agent = Agent::new(Arc::new(fake), ToolRegistry::new());
-    let lines = trace(|bus| {
+    let lines = trace(move |bus| {
         run_with_strategy(
             &mut agent,
             "go",
@@ -354,7 +356,7 @@ fn quoting_cancellation_is_success_in_direct_and_multi_phase_runs() {
         }
         turns.push(vec![Chunk::text(quoted)]);
         let mut agent = Agent::new(Arc::new(FakeLlm::new(turns)), ToolRegistry::new());
-        let lines = trace(|bus| {
+        let lines = trace(move |bus| {
             assert_eq!(
                 run_with_strategy(&mut agent, "go", bus, -1, None, &strategy),
                 quoted
@@ -376,7 +378,7 @@ fn quoting_cancellation_is_success_in_direct_and_multi_phase_runs() {
 fn planning_rejects_malformed_output_only_at_the_root() {
     let model = FakeLlm::new(vec![vec![Chunk::text("invalid plan")]]);
     let mut agent = Agent::new(Arc::new(model), ToolRegistry::new());
-    let lines = trace(|bus| {
+    let lines = trace(move |bus| {
         run_with_strategy(
             &mut agent,
             "go",

@@ -4114,6 +4114,313 @@ fn mode_plan_never_runs_items_of_a_failed_plan() {
     std::fs::remove_dir_all(&ws).ok();
 }
 
+mod cleanup {
+    use super::*;
+    use agentkit_work::{git, item_branch_name, WorkStore};
+    use std::path::{Path, PathBuf};
+
+    fn repo(conflict: bool) -> (PathBuf, String) {
+        let ws = tmp_dir("cleanup");
+        let dir = ws.to_str().unwrap();
+        git::init_repo_with_commit(dir);
+        let id = create_projekt_mit_zwei_unabhaengigen_items(&ws);
+        std::fs::remove_file(ws.with_extension("items.json")).unwrap();
+        let mut script = write_file_and_submit_script("a.txt", "a", "c1", "First change");
+        let second = if conflict { "a.txt" } else { "b.txt" };
+        script.extend(write_file_and_submit_script(
+            second,
+            "b",
+            "c2",
+            "Second change",
+        ));
+        let (code, out, err) = run_cli(
+            &args(&["run", &id, "-w", dir, "--format", "json"]),
+            deps_with(Arc::new(FakeLlm::new(script))),
+        );
+        let result: Value = serde_json::from_str(&out).unwrap();
+        if conflict {
+            assert_eq!(code, ExitCode::GeneralError, "{err}");
+            assert_eq!(result["reason"], "blocked");
+        } else {
+            assert_eq!(code, ExitCode::Success, "{err}");
+        }
+        (ws, id)
+    }
+
+    fn git_output(ws: &Path, args: &[&str]) -> String {
+        let out = std::process::Command::new("git")
+            .current_dir(ws)
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(
+            out.status.success(),
+            "{args:?}: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        String::from_utf8(out.stdout).unwrap().trim().to_owned()
+    }
+
+    fn cleanup(ws: &Path, id: &str, extra: &[&str]) -> (ExitCode, String, String) {
+        let mut argv = args(&[
+            "cleanup",
+            id,
+            "-w",
+            ws.to_str().unwrap(),
+            "--format",
+            "json",
+        ]);
+        argv.extend(args(extra));
+        run_cli(&argv, deps_stub())
+    }
+
+    #[test]
+    fn missing_option_values_never_consume_dry_run() {
+        let (ws, id) = repo(false);
+        for flag in ["--format", "-w", "--workspace", "--dir"] {
+            let (code, _, err) = cleanup(&ws, &id, &[flag, "--dry-run", "--format", "json"]);
+            assert_eq!(code, ExitCode::GeneralError, "{flag}: {err}");
+            assert!(err.contains("Missing value"), "{err}");
+        }
+        let (code, _, _) = cleanup(&ws, &id, &["--format=invalid"]);
+        assert_eq!(code, ExitCode::GeneralError);
+        let name = item_branch_name(&id, "W-1");
+        assert_eq!(git_output(&ws, &["branch", "--list", &name]), name);
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
+    fn repeat_cleanup_preserves_another_stores_pending_no_change_item() {
+        let (ws, id) = repo(false);
+        let (code, _, err) = cleanup(&ws, &id, &[]);
+        assert_eq!(code, ExitCode::Success, "{err}");
+
+        let root = ws.join(".agentkit/other store");
+        let items = ws.join(".agentkit/items.json");
+        std::fs::write(
+            &items,
+            json!([
+                {"title":"Inspect", "description":"No edits", "kind":"implementation"},
+                {"title":"Wait", "description":"Wait for approval", "kind":"implementation",
+                 "depends_on":["W-1"], "verification":"human_approval"}
+            ])
+            .to_string(),
+        )
+        .unwrap();
+        let workspace = ws.to_str().unwrap();
+        let other = root.to_str().unwrap();
+        let (code, out, err) = run_cli(
+            &args(&[
+                "create",
+                "--title",
+                &id,
+                "--objective",
+                "Second project",
+                "-w",
+                workspace,
+                "--dir",
+                other,
+                "--git-isolation",
+                "--items",
+                items.to_str().unwrap(),
+            ]),
+            deps_stub(),
+        );
+        assert_eq!(code, ExitCode::Success, "{err}");
+        assert_eq!(out.trim(), id);
+        let script = ["first", "second"]
+            .into_iter()
+            .flat_map(|key| {
+                [
+                    vec![Chunk::tool(
+                        0,
+                        key,
+                        "work_submit",
+                        r#"{"summary":"No changes","criteria":[]}"#,
+                    )],
+                    vec![Chunk::text("Done")],
+                ]
+            })
+            .collect();
+        let run = args(&[
+            "run", &id, "-w", workspace, "--dir", other, "--format", "json",
+        ]);
+        let (code, out, err) = run_cli(&run, deps_with(Arc::new(FakeLlm::new(script))));
+        assert_eq!(code, ExitCode::GeneralError, "{err}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&out).unwrap()["reason"],
+            "awaiting_verification"
+        );
+        let name = item_branch_name(&id, "W-1");
+        let (code, out, err) = cleanup(&ws, &id, &[]);
+        assert_eq!(code, ExitCode::Success, "{err}");
+        let doc: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(doc["branches"], json!([]));
+        assert!(doc["skipped"][&name]
+            .as_str()
+            .unwrap()
+            .contains("project directory"));
+        assert_eq!(git_output(&ws, &["branch", "--list", &name]), name);
+
+        let (code, _, err) = run_cli(
+            &args(&["approve", "W-2", "-p", &id, "-w", workspace, "--dir", other]),
+            deps_stub(),
+        );
+        assert_eq!(code, ExitCode::Success, "{err}");
+        let (code, _, err) = run_cli(&run, deps_stub());
+        assert_eq!(code, ExitCode::Success, "{err}");
+        let (code, out, err) = cleanup(&ws, &id, &["--dir", other]);
+        assert_eq!(code, ExitCode::Success, "{err}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&out).unwrap()["branches"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
+    fn cleanup_preserves_a_recreated_branch_without_an_owner() {
+        let (ws, id) = repo(false);
+        let name = item_branch_name(&id, "W-1");
+        git_output(&ws, &["branch", "-d", &name]);
+        git_output(&ws, &["branch", &name]);
+        let (code, out, err) = cleanup(&ws, &id, &[]);
+        assert_eq!(code, ExitCode::Success, "{err}");
+        let doc: Value = serde_json::from_str(&out).unwrap();
+        assert!(doc["skipped"][&name].is_string());
+        assert_eq!(git_output(&ws, &["branch", "--list", &name]), name);
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
+    fn preview_and_cleanup_preserve_commit_provenance_and_unrelated_refs() {
+        let (ws, id) = repo(false);
+        let project = ws.join(".agentkit/work").join(&id);
+        let before = WorkStore::open_read_only(&project).unwrap();
+        let first = item_branch_name(&id, "W-1");
+        let second = item_branch_name(&id, "W-2");
+        let extra = item_branch_name(&id, "W-99");
+        git_output(&ws, &["tag", &first, "HEAD"]);
+        git_output(&ws, &["branch", &extra]);
+        git_output(&ws, &["branch", "work/other/W-1"]);
+        let (code, out, err) = cleanup(&ws, &id, &["--dry-run"]);
+        assert_eq!(code, ExitCode::Success, "{err}");
+        let preview: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(preview["dry_run"], true);
+        assert_eq!(preview["branches"], json!([first, second]));
+        assert_eq!(git_output(&ws, &["branch", "--list", &second]), second);
+
+        let (code, out, err) = cleanup(&ws, &id, &[]);
+        assert_eq!(code, ExitCode::Success, "{err}");
+        let actual: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(actual["dry_run"], false);
+        assert_eq!(actual["branches"], preview["branches"]);
+        assert!(git_output(&ws, &["branch", "--list", &first, &second]).is_empty());
+        assert_eq!(git_output(&ws, &["tag", "--list", &first]), first);
+        for kept in [&extra[..], "work/other/W-1"] {
+            assert_eq!(git_output(&ws, &["branch", "--list", kept]), kept);
+        }
+        let after = WorkStore::open_read_only(&project).unwrap();
+        assert_eq!(after, before);
+        assert_eq!(after.artifacts.len(), 2);
+        for artifact in after.artifacts.values() {
+            let commit = artifact.commit_id.as_deref().unwrap();
+            git_output(
+                &ws,
+                &["merge-base", "--is-ancestor", commit, "refs/heads/main"],
+            );
+            assert_eq!(git_output(&ws, &["cat-file", "-t", commit]), "commit");
+        }
+        let (code, out, err) = cleanup(&ws, &id, &[]);
+        assert_eq!(code, ExitCode::Success, "{err}");
+        assert_eq!(
+            serde_json::from_str::<Value>(&out).unwrap()["branches"],
+            json!([])
+        );
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
+    fn a_conflict_preserves_even_the_branch_merged_before_it() {
+        let (ws, id) = repo(true);
+        let (code, _, err) = cleanup(&ws, &id, &[]);
+        assert_eq!(code, ExitCode::GeneralError);
+        assert!(err.contains("successfully integrated"), "{err}");
+        for item in ["W-1", "W-2"] {
+            let name = item_branch_name(&id, item);
+            assert_eq!(git_output(&ws, &["branch", "--list", &name]), name);
+        }
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
+    fn cleanup_keeps_new_unmerged_work_and_branches_checked_out_elsewhere() {
+        let (ws, id) = repo(false);
+        let dir = ws.to_str().unwrap();
+        let first = item_branch_name(&id, "W-1");
+        let second = item_branch_name(&id, "W-2");
+        git::checkout(dir, &first).unwrap();
+        std::fs::write(ws.join("later.txt"), "keep this").unwrap();
+        let tip = git::commit_all(dir, "later work").unwrap().unwrap();
+        assert_eq!(cleanup(&ws, &id, &[]).0, ExitCode::GeneralError);
+        git::checkout(dir, "main").unwrap();
+        let linked = ws.join(".agentkit/linked");
+        git::ensure_worktree(dir, &linked, &second, "HEAD").unwrap();
+        let (code, out, err) = cleanup(&ws, &id, &[]);
+        assert_eq!(code, ExitCode::Success, "{err}");
+        let doc: Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(doc["branches"], json!([]));
+        assert!(doc["skipped"][&first]
+            .as_str()
+            .unwrap()
+            .contains("not merged"));
+        assert!(doc["skipped"][&second]
+            .as_str()
+            .unwrap()
+            .contains("checked out"));
+        assert_eq!(git_output(&ws, &["rev-parse", &first]), tip);
+        assert_eq!(git_output(&ws, &["branch", "--show-current"]), "main");
+        git::remove_worktree(dir, &linked).unwrap();
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
+    fn rewritten_history_cannot_hide_a_missing_artifact_behind_a_merged_tip() {
+        let (ws, id) = repo(false);
+        let first = item_branch_name(&id, "W-1");
+        let second = item_branch_name(&id, "W-2");
+        // Drop the second merge and move the second branch to a commit
+        // that is still reachable. Both tips now pass the merge check.
+        git::discard_changes(ws.to_str().unwrap(), "HEAD^1").unwrap();
+        git_output(&ws, &["branch", "-f", &second, "HEAD"]);
+        let (code, _, err) = cleanup(&ws, &id, &[]);
+        assert_eq!(code, ExitCode::GeneralError);
+        assert!(
+            err.contains("Recorded commit") && err.contains(&second),
+            "{err}"
+        );
+        for name in [first, second] {
+            assert_eq!(git_output(&ws, &["branch", "--list", &name]), name);
+        }
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[test]
+    fn deletion_requires_the_project_lock_but_preview_is_read_only() {
+        let (ws, id) = repo(false);
+        let store = WorkStore::open(ws.join(".agentkit/work").join(&id)).unwrap();
+        let (code, _, err) = cleanup(&ws, &id, &[]);
+        assert_eq!(code, ExitCode::GeneralError);
+        assert!(err.contains("work.lock"), "{err}");
+        assert_eq!(cleanup(&ws, &id, &["--dry-run"]).0, ExitCode::Success);
+        drop(store);
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+}
+
 #[test]
 fn direct_work_trace_includes_delegated_tools_without_counting_them_twice() {
     let ws = tmp_dir("delegated_trace");
@@ -4162,7 +4469,8 @@ fn direct_work_trace_includes_delegated_tools_without_counting_them_twice() {
         agentkit_work::WorkStore::open_read_only(ws.join(".agentkit/work").join(project)).unwrap();
     std::fs::remove_dir_all(&ws).unwrap();
     let attempt = state.attempts.values().next().unwrap();
-    assert_eq!((attempt.steps, attempt.tool_calls), (2, 1));
+    // The parent and helper each take two steps and call one tool.
+    assert_eq!((attempt.steps, attempt.tool_calls), (4, 2));
     let lines: Vec<Value> = text
         .lines()
         .map(|line| serde_json::from_str(line).unwrap())
@@ -4181,7 +4489,42 @@ fn direct_work_trace_includes_delegated_tools_without_counting_them_twice() {
     assert!(helper
         .iter()
         .any(|l| l["data"]["structured"]["kind"] == "run_outcome"));
-    let root = lines.last().unwrap();
+    let done = lines.last().unwrap();
+    assert_eq!(done["etype"], "done");
+    assert_eq!(done["source"], "W-1#1");
+    let root = &lines[lines.len() - 2];
+    assert_eq!(root["run_id"], done["run_id"]);
+    assert_eq!(root["data"]["structured"]["kind"], "run_outcome");
     assert_eq!(root["source"], "W-1#1");
     assert_eq!(root["data"]["structured"]["payload"]["outcome"], "success");
+}
+
+#[test]
+fn traced_work_keeps_peer_review_separate_from_the_author() {
+    let ws = tmp_dir("review_trace");
+    let items = ws.join("items.json");
+    std::fs::write(
+        &items,
+        r#"[{"title":"Inspect","description":"Inspect files","kind":"implementation","verification":"peer_review"}]"#,
+    )
+    .unwrap();
+    let (project, _) = create_limited_project(&ws, "Review", &["--items", items.to_str().unwrap()]);
+    let mut deps = deps_with(Arc::new(FakeLlm::new(vec![
+        vec![Chunk::text("Inspected")],
+        vec![Chunk::text("VERDICT: APPROVED")],
+    ])));
+    let writer = Arc::new(agentkit::TraceWriter::create(&ws.join("trace")).unwrap());
+    deps.trace = Some(writer.clone());
+    let (code, _, err) = run_cli(&args(&["run", &project, "-w", ws.to_str().unwrap()]), deps);
+    assert_eq!(code, ExitCode::Success, "{err}");
+    let text = std::fs::read_to_string(writer.path()).unwrap();
+    drop(writer);
+    std::fs::remove_dir_all(&ws).unwrap();
+    let sources: Vec<_> = text
+        .lines()
+        .map(|line| serde_json::from_str::<Value>(line).unwrap())
+        .filter(|event| event["etype"] == "final")
+        .map(|event| event["source"].clone())
+        .collect();
+    assert_eq!(sources, ["W-1#1", "W-1#1/peer-review"]);
 }

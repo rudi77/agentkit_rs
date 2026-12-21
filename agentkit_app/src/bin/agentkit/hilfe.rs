@@ -22,7 +22,8 @@ pub(super) fn cli_help_text() -> String {
            agentkit work SUB        work runtime (feature `work`): split a project into work\n  \
                                     items and work through them — outlives the process. SUB is\n  \
                                     one of create|list|run|resume|status|items|events|watch|\n  \
-                                    budget|pause|cancel|add-items|retry|approve|reject.\n  \
+                                    budget|pause|cancel|add-items|edit-item|delete-item|\n  \
+                                    retry|approve|reject|migrate.\n  \
                                     Details: `agentkit work --help`\n  \
            agentkit viz             Ereignisstrom eines Laufs im Browser ansehen (Feature `viz`):\n  \
                                     Agenten, Verlauf, Kontext, Schwarm-Verkehr, Graph und Work.\n  \
@@ -161,9 +162,11 @@ pub(super) fn cli_help_text() -> String {
            --max-steps N         Max. Loop-Schritte (Default: 600)\n  \
            --token-limit N       Verbrauchs-Budget: abbrechen, sobald die gemessenen Tokens (ein + aus,\n  \
                                  alle Agenten zusammen) N übersteigen (Exit 1)\n  \
-           --hooks FILE          Hook-Datei (JSON): Shell-Kommandos vor/nach Coding-Tools,\n  \
-                                 Exit 2 blockiert bzw. meldet zurück. Zusätzlich wird\n  \
-                                 ~/.agentkit/hooks.json immer geladen\n  \
+           --hooks FILE          Hook-Datei (JSON) für Shell-Kommandos bei session_start,\n  \
+                                 session_end, user_prompt und stop sowie vor und nach\n  \
+                                 Aufrufen von Coding-, MCP- und Graph-Tools. Exit 2 blockiert\n  \
+                                 Prompts oder Tool-Aufrufe. Nach einem Aufruf ergänzt Exit 2\n  \
+                                 das Ergebnis. Zusätzlich wird ~/.agentkit/hooks.json immer geladen\n  \
            --sandbox             Linux only (Landlock, kernel 6.2+): shell commands may write\n  \
                                  only to the workspace, --add-dir dirs and a private temp\n  \
                                  dir. Exit 3 when the sandbox is unavailable\n  \

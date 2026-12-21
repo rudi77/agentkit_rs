@@ -601,14 +601,14 @@ fn recover_matching(
     //    "halb geschriebene Übergang"-Fall wie beim regulären
     //    `AttemptFinished` weiter oben, nur eine Ebene später) — wird
     //    nachgeholt.
-    // 2. Bei `AutomatedTests`: das Prüfkommando löst SYNCHRON im selben
-    //    Versuch auf (siehe `runner::record_success`) — ein Item darf diesen
-    //    Zustand über einen Prozessneustart hinweg also NIE mit `verification
-    //    == None` erreichen. Taucht das doch auf, ist das der Fußabdruck
-    //    eines Absturzes MITTEN in der Prüfung; kein fachlicher Fehlschlag
-    //    (die Prüfung kam gar nicht zu einem Ergebnis), also Freigabe ohne
-    //    `attempt_count`-Erhöhung — dieselbe Regel wie bei jedem anderen
-    //    unterbrochenen Versuch.
+    // 2. For the synchronous checks (`AutomatedTests`, `PeerReview`,
+    //    `Composite`, see `VerificationPolicy::sync_checks`): they resolve
+    //    inside the same attempt (`runner::run_sync_checks`), so an item never
+    //    reaches this state across a restart with `verification == None`. If
+    //    it does, that is the trace of a crash or a stop IN THE MIDDLE of the
+    //    check; no failure on the merits (the check reached no result), so
+    //    the item is released without incrementing `attempt_count`, the same
+    //    rule as for any other interrupted attempt.
     //
     // `HumanApproval` mit `verification == None` ist der NORMALE, legitim
     // wartende Fall (das ist der ganze Sinn des Gates) — wird hier bewusst
@@ -658,8 +658,9 @@ fn recover_matching(
                 }
             }
             None => {
-                // `AutomatedTests` erreicht diesen Zweig nur nach einem
-                // Absturz mitten in der (synchron auflösenden) Prüfung.
+                // A synchronous check (`AutomatedTests`, `PeerReview`,
+                // `Composite`) reaches this branch only after a crash or a
+                // stop in the middle of the check.
                 // `None` erreicht `AwaitingVerification` nach heutigem Code
                 // gar nicht (`record_success` schließt bei `None` direkt ab,
                 // siehe dort) — bewusst trotzdem defensiv mitbehandelt
@@ -680,8 +681,8 @@ fn recover_matching(
                 {
                     store.submit(WorkEvent::WorkItemReleased {
                         item: item_id.clone(),
-                        reason: "Prozess mitten in der automatisierten Prüfung abgestürzt — \
-                                 Item für einen neuen Versuch freigegeben"
+                        reason: "Verification interrupted (crash or stop) before it reached a \
+                                 verdict; item released for a new attempt"
                             .to_string(),
                         at_ms: now_ms,
                     })?;

@@ -8,10 +8,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::Instant;
 
-use agentkit::{
-    new_cancel, run_with_strategy, Agent, AgentEvent, EventBus, EventData, RunStrategy,
-    TraceWriter, Usage, DONE,
-};
+use agentkit::strategy::{run_user_turn, TurnSource};
+use agentkit::{new_cancel, Agent, AgentEvent, EventBus, EventData, TraceWriter, Usage, DONE};
 
 use super::freigabe::{FREIGABE_LAEUFT, STDERR_ZEILE};
 use super::pipe::run_usage;
@@ -107,7 +105,7 @@ fn next_display_event(
 ) -> Result<AgentEvent, RecvTimeoutError> {
     loop {
         let event = events.recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
-        if stream_json || !matches!(event.data, EventData::ThinkingDelta(_)) {
+        if stream_json || event.etype != agentkit::THINKING_DELTA {
             return Ok(event);
         }
         // A busy queue can keep returning events even with a zero timeout.
@@ -182,18 +180,19 @@ impl TokenBudget {
     }
 }
 
-/// With no shared cancellation flag, install a fresh one for Ctrl-C.
-/// The last result flags any model fallback, including in a helper whose
+/// Run a live or cached turn. A rejected prompt returns its reason in `Err`.
+/// `--each` supplies a shared cancel flag. Other runs install their own for Ctrl-C.
+/// The last flag records any model fallback, including in a helper whose
 /// output may have contributed to the answer.
 pub(super) fn run_task(
     agent: Agent,
     task: &str,
     renderer: &mut Renderer,
     trace: Option<&TraceSink>,
-    strategy: RunStrategy,
+    source: TurnSource,
     budget: &TokenBudget,
     cancel: Option<&agentkit::Cancel>,
-) -> (Agent, String, bool, Usage, bool) {
+) -> (Agent, Result<String, String>, bool, Usage, bool) {
     // Der Mitschnitt hängt am BUS, nicht an dieser Schleife: so landen auch
     // Nachzügler eines Sub-Agenten im Trace, die nach dem Abschluss-DONE
     // kommen und die Anzeige hier nicht mehr sieht.
@@ -213,13 +212,13 @@ pub(super) fn run_task(
     let cancel_worker = cancel.clone();
     let mut agent = agent;
     std::thread::spawn(move || {
-        let final_ = run_with_strategy(
+        let final_ = run_user_turn(
             &mut agent,
             &task_owned,
             &bus,
             -1,
             Some(&cancel_worker),
-            &strategy,
+            source,
         );
         let _ = tx.send((agent, final_));
     });
@@ -291,7 +290,7 @@ pub(super) fn run_task(
         Ok(pair) => pair,
         Err(_) => {
             eprintln!("[ERROR] Der Agenten-Thread ist abgestürzt — Lauf abgebrochen.");
-            (build_dummy(), "(abgebrochen)".to_string())
+            (build_dummy(), Ok("(abgebrochen)".to_string()))
         }
     };
     if eigener_knopf {
@@ -321,7 +320,7 @@ mod tests {
         let json = bus.subscribe();
         let thought = AgentEvent::new(
             agentkit::THINKING_DELTA,
-            EventData::ThinkingDelta("hm".into()),
+            EventData::thinking_delta("hm".into()),
         );
         let answer = AgentEvent::new(agentkit::TEXT_DELTA, EventData::TextDelta("ok".into()));
         bus.publish(thought.clone());
