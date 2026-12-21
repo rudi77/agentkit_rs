@@ -50,7 +50,7 @@ pub use model::{
     AttemptUsage, AttemptVerification, CompletionReason, ExecutorKind, FailureInfo, FailureKind,
     ProjectId, ProjectStatus, RunId, RunStatus, VerificationPolicy, WorkArtifact, WorkAttempt,
     WorkBudget, WorkItem, WorkItemId, WorkItemKind, WorkItemStatus, WorkLease, WorkProject,
-    WorkRun,
+    WorkRun, RETRY_BACKOFF_CAP_SECS,
 };
 pub use recovery::{recover_all, recover_pending_promotions, RecoveryReport};
 pub use runner::{

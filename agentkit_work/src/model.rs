@@ -391,6 +391,14 @@ pub struct WorkBudget {
     pub max_attempts_per_item: u32,
     pub max_steps_per_attempt: u32,
     pub max_parallel_agents: u32,
+    /// Wait before the automatic retry of a failed attempt, in seconds: the
+    /// base delay, doubled with every further failed attempt of the same item
+    /// and never above [`RETRY_BACKOFF_CAP_SECS`] (`scheduler::retry_due_ms`).
+    /// 0 (the default) retries at once, the behaviour before this field
+    /// existed. `#[serde(default)]`, so a journal written before it still
+    /// loads and behaves as before.
+    #[serde(default)]
+    pub retry_backoff_secs: u64,
     /// Limit on the input plus output tokens of all attempts of the project,
     /// summed from the `token_usage` events the executor reports
     /// ([`WorkState::usage_totals`](crate::WorkState::usage_totals)).
@@ -408,6 +416,11 @@ pub struct WorkBudget {
     pub max_tool_calls: Option<u64>,
 }
 
+/// Upper bound of one retry wait. Also the largest accepted
+/// `--retry-backoff`: a longer wait would leave a `work run` idle for hours,
+/// which is a job for a scheduler, not for a retry.
+pub const RETRY_BACKOFF_CAP_SECS: u64 = 3600;
+
 impl Default for WorkBudget {
     fn default() -> Self {
         WorkBudget {
@@ -416,6 +429,7 @@ impl Default for WorkBudget {
             max_attempts_per_item: 3,
             max_steps_per_attempt: 40,
             max_parallel_agents: 1,
+            retry_backoff_secs: 0,
             max_tokens: None,
             max_model_calls: None,
             max_tool_calls: None,

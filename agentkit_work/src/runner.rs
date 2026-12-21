@@ -20,6 +20,7 @@
 use std::fmt::Write as _;
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 use agentkit::{AgentEvent, Cancel, EventData};
 
@@ -306,6 +307,9 @@ pub fn run_to_completion(
     // regulär und werden journalt — bezahlte Arbeit wird nicht weggeworfen.
     let mut stop: Option<Stop> = None;
     let (tx, rx) = mpsc::channel::<WorkerMessage>();
+    // The due time of the retry backoff last announced, so a waiting run
+    // prints one note per wait, not one per poll.
+    let mut announced_backoff: Option<u64> = None;
 
     std::thread::scope(|scope| loop {
         if stop.is_none() && cancel.load(Ordering::SeqCst) {
@@ -314,6 +318,10 @@ pub fn run_to_completion(
 
         let snapshot = store.snapshot();
         let decided_seq = snapshot.seq;
+        // One clock reading for `decide` and the backoff wake-up below: a
+        // retry that becomes due between two readings would otherwise be
+        // neither started nor waited for.
+        let decided_at_ms = now_ms();
         let decision = match &stop {
             Some(_) => None,
             None => Some(scheduler::decide(
@@ -321,7 +329,7 @@ pub fn run_to_completion(
                 run_id,
                 &budget,
                 started_at_ms,
-                now_ms(),
+                decided_at_ms,
             )),
         };
 
@@ -377,13 +385,36 @@ pub fn run_to_completion(
             // Warten, bis ein Versuch endet — oder bis sich am Journal etwas
             // ändert, während ein Platz frei ist (ein Agent hat mit
             // `work_add_item` ein Item angelegt, das sofort laufen kann).
+            //
+            // An item in its retry backoff that becomes due while others run
+            // takes a free slot then, not only after the next attempt ends.
+            let wake_at = if stop.is_none() && !free_slots.is_empty() {
+                scheduler::next_retry_due_ms(&snapshot, run_id, &budget, decided_at_ms)
+            } else {
+                None
+            };
             loop {
-                let message = rx.recv().expect("der Koordinator hält selbst einen Sender");
+                let message = match wake_at {
+                    None => rx.recv().expect("der Koordinator hält selbst einen Sender"),
+                    Some(at) => {
+                        let wait = Duration::from_millis(at.saturating_sub(now_ms()));
+                        match rx.recv_timeout(wait) {
+                            Ok(message) => message,
+                            Err(mpsc::RecvTimeoutError::Timeout) => break,
+                            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                                unreachable!("the coordinator holds a sender itself")
+                            }
+                        }
+                    }
+                };
                 match message {
                     WorkerMessage::Progress(progress) => {
                         on_progress(progress);
                         let may_start_more = stop.is_none() && !free_slots.is_empty();
-                        if may_start_more && store.snapshot().seq != decided_seq {
+                        // A due retry is not held up by a stream of
+                        // progress messages that keeps `recv_timeout` busy.
+                        let retry_due = wake_at.is_some_and(|at| now_ms() >= at);
+                        if may_start_more && (retry_due || store.snapshot().seq != decided_seq) {
                             break;
                         }
                     }
@@ -546,6 +577,24 @@ pub fn run_to_completion(
                     attempts_started,
                 );
             }
+            Decision::RetryBackoff { items, until_ms } => {
+                // Nothing runs, but the run goes on by itself once the wait
+                // is over. Sleep in short steps, so a cancel or the wall-time
+                // budget (checked by `decide`) still takes effect promptly.
+                if announced_backoff != Some(until_ms) {
+                    announced_backoff = Some(until_ms);
+                    let mut ids = items;
+                    ids.sort_by_key(|id| id_order(id));
+                    let secs = until_ms.saturating_sub(now_ms()).div_ceil(1000);
+                    on_progress(WorkProgress::Note(format!(
+                        "retry backoff: {} waiting, next retry in {secs}s.",
+                        ids.join(", ")
+                    )));
+                }
+                let wait = until_ms.saturating_sub(now_ms()).min(BACKOFF_POLL_MS);
+                std::thread::sleep(Duration::from_millis(wait));
+                continue;
+            }
             // `Run` ohne freien Platz kann nur heißen, dass im Journal ein
             // Item als laufend steht, das dieser Prozess nicht fährt — auch
             // das löst sich nicht von selbst.
@@ -573,6 +622,10 @@ pub fn run_to_completion(
         }
     })
 }
+
+/// Longest single sleep while a run waits out a retry backoff with nothing
+/// running: the bound on how late a cancel is noticed.
+const BACKOFF_POLL_MS: u64 = 200;
 
 /// Stack eines Worker-Threads — die Größe, die der Haupt-Thread üblicherweise
 /// hat. Der Standard für neue Threads ist ein Viertel davon.

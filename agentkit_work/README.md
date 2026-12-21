@@ -191,8 +191,8 @@ Repos, und Domänenfunktionen bekommen `now_ms` übergeben statt die Systemuhr z
 sind Leases ohne `sleep` testbar. Kein `Clock`-Trait: er hätte genau eine Implementierung.
 
 **Budget with tokens and calls, without cost** (§17). `max_wall_time_secs`, `max_work_items`,
-`max_attempts_per_item`, `max_steps_per_attempt`, `max_parallel_agents`, and since
-[#284](https://github.com/rudi77/agentkit_rs/issues/284) the optional `max_tokens`,
+`max_attempts_per_item`, `max_steps_per_attempt`, `max_parallel_agents`, `retry_backoff_secs`, and
+since [#284](https://github.com/rudi77/agentkit_rs/issues/284) the optional `max_tokens`,
 `max_model_calls` and `max_tool_calls` (`create`/`budget --max-tokens N --max-model-calls N
 --max-tool-calls N`; a journal without them reads as "no limit").
 
@@ -238,11 +238,33 @@ also the way out of a run paused with `BudgetExceeded` (`agentkit work budget
 <projekt-id> --max-wall-time SECONDS …`) — before, there was no command for it,
 although the runner comment at `RunPaused` promised exactly that.
 
-**Fünf Fehlerarten statt elf** (§18): `ModelFailure`, `MaxSteps`, `InvalidOutput`, `Interrupted`,
-`BudgetExceeded`. Nur diese fünf haben einen Erzeuger. Ein Retry ist `attempt_count + 1` und ein
-Rücksprung nach `Pending`, ohne Backoff-Schlaf — bei einem Worker laufen andere Items dazwischen.
-Was vom Retry-Konzept wirklich zählt, ist drin: die **vorherige Fehlerursache steht im nächsten
-Arbeitspaket** (§12).
+**Seven failure kinds instead of eleven** (§18): `ModelFailure`, `MaxSteps`, `InvalidOutput`,
+`Interrupted`, `BudgetExceeded`, `VerificationFailure` (a verification rejected the attempt) and
+`MergeConflict` (the integration item could not merge a branch). A retry is `attempt_count + 1` and
+a return to `Pending`. What counts most in the retry concept is there: the **cause of the previous
+failure is in the next work package** (§12).
+
+**Exponential backoff between retries, off by default.** `retry_backoff_secs` in the project budget
+(`work create|budget --retry-backoff SECONDS`, default 0 = retry at once, at most 3600) makes an
+item wait after a failed attempt: the base after the first failure, twice as long after the second,
+and so on, never more than 3600 seconds (`scheduler::retry_delay_ms`). A failed attempt is one with
+status `Failed` or one whose verification was rejected; an interrupted attempt does not wait. The
+wait is not stored but derived from the journal (`scheduler::retry_due_ms`): due = end of the
+failed attempt + delay. So an old journal needs no new field, and the wait counts from the end of
+the failed attempt, not from the release: an item that a human releases (`work retry`,
+`work reject`) waits only what is left of the delay, and is due at once when it is over. The
+scheduler skips a waiting item and starts the next ready one, so one failing item does not hold
+back the others. Exception: while a failed planning item waits, the items that agents added stay
+held as well, as they would without the wait (its retry would run first, and exclusively). When
+nothing else can run, `decide` returns `Decision::RetryBackoff` and the runner sleeps until the
+earliest due time (in steps of at most 200 ms, so Ctrl-C and the wall-time budget still act); while
+other attempts run, the coordinator wakes at the due time to give the retry a free worker slot. An
+item that awaits `approve`/`reject` comes first: then the run pauses as before and releases the
+project lock, which `work approve`/`work reject` need; the waiting retry goes on with the next
+`work run`.
+The delay leaves each item's `max_attempts` unchanged. If a failed attempt exhausts a project
+budget, the run pauses before waiting for a retry. The same backoff policy applies to all items
+in the project.
 
 **The way out of a `blocked` run is `retry --extra-attempts N`.** An item that used up its
 attempts ends the run as `blocked`; `budget --max-attempts` only applies to items created later,
