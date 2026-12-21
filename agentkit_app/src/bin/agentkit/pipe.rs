@@ -1148,8 +1148,13 @@ mod tests {
 
     #[test]
     fn image_flags_accept_repeated_paths_and_load_before_the_job() {
+        use std::io::Write;
+
         let path = std::env::temp_dir().join(format!("agentkit image {}.jpg", std::process::id()));
-        std::fs::write(&path, [0xff, 0xd8, 0xff]).unwrap();
+        std::fs::File::create_new(&path)
+            .unwrap()
+            .write_all(&[0xff, 0xd8, 0xff])
+            .unwrap();
         let name = path.to_str().unwrap();
         let args = Args::parse(&v(&[
             "--image",

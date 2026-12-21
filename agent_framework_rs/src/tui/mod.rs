@@ -5333,12 +5333,16 @@ done"#;
 
     #[test]
     fn image_command_attaches_workspace_file_only_to_next_task() {
+        use std::hash::BuildHasher;
+
         let mut app = app_bereit();
         let llm = Arc::new(crate::testing::FakeLlm::new(vec![vec![
             crate::Chunk::text("done"),
         ]]));
         app.agent = Some(Agent::new(llm.clone(), ToolRegistry::new()));
-        let dir = tmp_dir("image");
+        let nonce = std::collections::hash_map::RandomState::new().hash_one(std::process::id());
+        let dir = std::env::temp_dir().join(format!("agentkit-tui-image-{nonce:x}"));
+        std::fs::create_dir(&dir).unwrap();
         app.workspace_dir = dir.to_string_lossy().into_owned();
         std::fs::write(dir.join("a b.jpg"), [0xff, 0xd8, 0xff]).unwrap();
         assert!(app.handle_slash("/image missing"));

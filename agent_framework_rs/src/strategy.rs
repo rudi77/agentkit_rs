@@ -28,6 +28,8 @@ use crate::cli::extract_json;
 use crate::events::{AgentEvent, EventBus, EventData, PLAN, PLANNING};
 use crate::planning::{PlanningOutput, Step};
 
+const PLAN_PREFIX: &str = "Auftrag: ";
+
 /// Parameter der `plan_execute`-Strategie. Alle Werte haben Defaults, ein
 /// Profil überschreibt nur, was es nennt.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -170,6 +172,7 @@ pub fn run_with_strategy(
     strategy: &RunStrategy,
 ) -> String {
     let composed = agent.with_turn_context(task);
+    agent.prompt_images.prepend(composed.len() - task.len());
     let task = composed.as_ref();
     match strategy {
         RunStrategy::Direct(_) => agent.run_on_bus(task, bus, task_id, cancel, ""),
@@ -193,8 +196,9 @@ fn run_planning(
 ) -> String {
     let original_max_steps = agent.max_steps;
     agent.max_steps = params.plan_max_steps;
+    agent.prompt_images.prepend(PLAN_PREFIX.len());
     let prompt = format!(
-        "Auftrag: {task}\n\nErstelle NUR den minimalen Plan, der notwendig ist, \
+        "{PLAN_PREFIX}{task}\n\nErstelle NUR den minimalen Plan, der notwendig ist, \
          um diesen Auftrag erfolgreich zu erledigen. Erkunde dafür mit den \
          lesenden Werkzeugen, was du wissen musst; Änderungen sind in diesem \
          Modus nicht möglich. \
@@ -299,10 +303,16 @@ pub fn planned_task(task: &str, plan: &str) -> String {
 
 /// Auftrag für die Überarbeitung eines Plans nach einer Anmerkung.
 pub fn revise_plan_task(task: &str, plan: &str, feedback: &str) -> String {
-    format!(
-        "{task}\n\nBisheriger Plan:\n{plan}\n\nAnmerkung des Nutzers dazu: \
-         {feedback}\nÜberarbeite den Plan entsprechend."
-    )
+    revision_prompt(task, plan, feedback).0
+}
+
+/// ACP places inline images relative to the feedback in a plan revision.
+pub(crate) fn revision_prompt(task: &str, plan: &str, feedback: &str) -> (String, usize) {
+    let mut prompt = format!("{task}\n\nBisheriger Plan:\n{plan}\n\nAnmerkung des Nutzers dazu: ");
+    let start = prompt.len();
+    prompt.push_str(feedback);
+    prompt.push_str("\nÜberarbeite den Plan entsprechend.");
+    (prompt, start)
 }
 
 /// Ist der Rückgabetext eines Laufs eine der Sentinel-Antworten des Loops?
@@ -400,8 +410,9 @@ fn run_plan_execute(
     // („ansehen", „prüfen", „Review" als eigene Schritte) — 528.000
     // Eingabe-Tokens je Aufgabe gegen 185.000 mit `-s plan`, bei gleicher
     // Lösungsquote.
+    agent.prompt_images.prepend(PLAN_PREFIX.len());
     let plan_prompt = format!(
-        "Auftrag: {task}\n\n\
+        "{PLAN_PREFIX}{task}\n\n\
          Erstelle zuerst NUR einen Plan für diesen Auftrag. Erkunde dafür, wenn \
          nötig, kurz die Umgebung. Antworte am Ende ausschließlich mit einem \
          JSON-Array von höchstens {max} Schritten, jeder Schritt ein kurzer \

@@ -1612,19 +1612,56 @@ mod openai {
 
         #[test]
         fn image_data_urls_reach_chat_and_responses() {
+            use crate::{Agent, EventData, PromptImages, ToolRegistry};
+            use std::sync::Arc;
+
             let url = "data:image/jpeg;base64,/9j/";
-            let messages = [json!({"role":"user","content":[
-                {"type":"text","text":"look"},
-                {"type":"image_url","image_url":{"url":url}}
-            ]})];
-            let llm = OpenAiLlm::openai("k", "m");
-            let chat = llm.body(&messages, None, true);
-            assert_eq!(chat["messages"][0], messages[0]);
-            let responses = responses(llm).body(&messages, None, true);
-            assert_eq!(
-                responses["input"][0]["content"][1],
-                json!({"type":"input_image","image_url":url})
-            );
+            for wire in [WireApi::Chat, WireApi::Responses] {
+                let (root, server) = serve(vec![(
+                    400,
+                    "application/json",
+                    json!({"error":url}).to_string(),
+                )]);
+                let llm = OpenAiLlm::compatible(&root, "", "m")
+                    .with_wire_api(wire)
+                    .unwrap();
+                let mut agent = Agent::new(Arc::new(llm), ToolRegistry::new());
+                let mut images = PromptImages::default();
+                images
+                    .add_inline(&json!({"mimeType":"image/jpeg","data":"/9j/"}), 4)
+                    .unwrap();
+                let mut failure = None;
+                agent.with_prompt_images(images, |a| {
+                    a.run_with_events("look", None, |ev| {
+                        if let EventData::Error { error, .. } = ev.data {
+                            failure = Some(error);
+                        }
+                    })
+                });
+                let error = failure.unwrap();
+                assert!(error.starts_with("HTTP 400"), "{error}");
+                assert!(!error.contains("/9j/") && !error.contains("data:image"));
+                let (_, body) = server.join().unwrap().pop().unwrap();
+                if wire == WireApi::Chat {
+                    let user = body["messages"].as_array().unwrap().last().unwrap();
+                    assert_eq!(
+                        user["content"],
+                        json!([
+                            {"type":"text","text":"look"},
+                            {"type":"image_url","image_url":{"url":url}}
+                        ])
+                    );
+                } else {
+                    let user = body["input"].as_array().unwrap().last().unwrap();
+                    assert_eq!(
+                        user["content"],
+                        json!([
+                            {"type":"input_text","text":"look"},
+                            {"type":"input_image","image_url":url}
+                        ])
+                    );
+                }
+            }
         }
 
         /// Responses-Leitung für `compatible`/`openai` ohne Fehler.

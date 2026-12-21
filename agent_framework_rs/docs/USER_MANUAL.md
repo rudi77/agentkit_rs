@@ -279,14 +279,20 @@ agentkit --tools none --image old.png --image new.png "Compare these layouts."
   with Enter. Relative paths start in the workspace. Type paths with spaces
   without quotes. The input border shows the count. Use `/image clear` to
   remove pending attachments. F4 sends text corrections only.
-- **ACP** — Send an `image` block with `mimeType` and standard base64
-  `data` in a new `session/prompt`. Text and images keep their order.
-  Send bytes directly. AgentKit does not fetch files or URLs from image
-  blocks. Invalid images and overlapping image prompts return `-32602`.
+- **ACP** — Check `agentCapabilities.promptCapabilities.image` at
+  initialization. Demo mode reports `false`. Send an `image` block with
+  `mimeType` and standard base64 `data` in a new `session/prompt`. Text
+  and images keep their order. AgentKit never fetches image URLs or files
+  from ACP blocks. It returns `-32602` for images sent during an active turn
+  or to a text-only server, missing fields, invalid base64, unsupported or
+  mismatched signatures and inputs over the limits below.
 
 Each prompt accepts up to four images, each at most 5 MiB before base64
 encoding. AgentKit checks the signature for PNG, JPEG, GIF or WebP and
-checks the declared ACP media type. The provider decodes the image.
+checks the declared ACP media type. The provider decodes the image and
+may reject damaged files that passed the local checks. Error events for
+image requests retain the HTTP status when available and omit provider
+details that could expose the image data.
 `--max-context` estimates text only. Image tokens count toward measured
 usage when the provider reports them.
 

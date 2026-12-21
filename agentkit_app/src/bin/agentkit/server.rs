@@ -10,7 +10,8 @@ use agentkit_app::acp_netz;
 use super::args::nimm_option;
 
 use super::aufbau::{
-    apply_hooks_flag, build_agent, build_mcp_hub, graph_session_end, resolve_graph,
+    apply_hooks_flag, apply_model_override, build_agent, build_llm, build_mcp_hub,
+    graph_session_end, resolve_graph,
 };
 use super::ausfuehren::{run_task, TokenBudget};
 use super::freigabe::policy_ohne_rueckfrage;
@@ -178,6 +179,16 @@ pub(super) fn run_acp(rest: &[String], command: Option<&serde_json::Value>) -> s
     apply_hooks_flag(&args);
     let hub = build_mcp_hub(&args, false);
     let strategy = args.run_strategy;
+    // ACP initializes before the first session. Use the same offline provider
+    // selection as the session factory, including automatic fallback to demo.
+    apply_model_override(&args);
+    let (_, label) = build_llm(
+        &args.provider,
+        args.demo,
+        None,
+        args.reasoning_effort.as_deref(),
+    );
+    let images = !label.starts_with("demo");
     let factory: agentkit::acp::AgentFactory = Arc::new(
         move |cwd: &str, frage: ApproveFn| -> Result<Agent, String> {
             let mut sitzung = args.clone();
@@ -217,15 +228,19 @@ pub(super) fn run_acp(rest: &[String], command: Option<&serde_json::Value>) -> s
         if yes {
             eprintln!("[WARN] acp: -y gilt für jede Verbindung — run_shell läuft ohne Rückfrage.");
         }
-        acp_netz::lausche(listener, token, wurzel, strategy, VERSION, factory);
+        acp_netz::listen_with_images(listener, token, wurzel, strategy, VERSION, factory, images);
         return Ok(());
     }
-    agentkit::acp::serve(
+    agentkit::acp::serve_with_options(
         factory,
         strategy,
         std::io::BufReader::new(std::io::stdin()),
         std::io::stdout(),
         VERSION,
+        agentkit::acp::ServerOptions {
+            images,
+            ..Default::default()
+        },
     );
     Ok(())
 }

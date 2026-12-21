@@ -8,10 +8,9 @@
 //! der Agent per `session/request_permission` zurück — der Editor zeigt den
 //! Dialog.
 //!
-//! Das Modul kennt nur einen Leser und einen Schreiber. Über stdio ist das
-//! [`serve`]; die Executable legt dieselbe Schleife mit [`serve_netz`] auf eine
-//! TCP-Verbindung (`agentkit acp --listen`), dann läuft der Agent auf einem
-//! anderen Rechner als der Editor.
+//! The executable uses [`serve_with_options`] over stdio and TCP. It enables
+//! image prompts when a provider is configured. The text-only [`serve`] and
+//! [`serve_netz`] entry points keep their original capabilities.
 //!
 //! Each turn runs on a worker so the reader can still handle permission
 //! replies, cancellation and further `session/prompt` requests. Overlapping
@@ -50,7 +49,7 @@ use crate::events::{AgentEvent, EventBus, EventData, DONE};
 use crate::jsonrpc::{self, Peer, RpcError};
 use crate::memory::truncate;
 use crate::strategy::{
-    is_plan, planned_task, revise_plan_task, run_with_strategy, PlanningParams, RunStrategy,
+    is_plan, planned_task, revision_prompt, run_with_strategy, PlanningParams, RunStrategy,
 };
 
 /// Protokollversion (ACP zählt ganzzahlig).
@@ -184,7 +183,14 @@ pub fn serve(
     output: impl Write + Send + 'static,
     version: &str,
 ) {
-    serve_mit(factory, strategy, input, output, version, false);
+    serve_with_options(
+        factory,
+        strategy,
+        input,
+        output,
+        version,
+        ServerOptions::default(),
+    );
 }
 
 /// Wie [`serve`], aber für eine Netzverbindung: endet sie, werden laufende
@@ -201,16 +207,36 @@ pub fn serve_netz(
     output: impl Write + Send + 'static,
     version: &str,
 ) {
-    serve_mit(factory, strategy, input, output, version, true);
+    serve_with_options(
+        factory,
+        strategy,
+        input,
+        output,
+        version,
+        ServerOptions {
+            cancel_on_disconnect: true,
+            ..Default::default()
+        },
+    );
 }
 
-fn serve_mit(
+/// Settings known at initialization, before the editor creates a session.
+#[derive(Clone, Copy, Default)]
+pub struct ServerOptions {
+    /// Advertise and accept inline images only when the factory supports them.
+    pub images: bool,
+    /// Stop outstanding work if a network client disconnects.
+    pub cancel_on_disconnect: bool,
+}
+
+/// Serve a single ACP connection with explicit prompt and disconnect policies.
+pub fn serve_with_options(
     factory: AgentFactory,
     strategy: RunStrategy,
     input: impl BufRead + Send + 'static,
     output: impl Write + Send + 'static,
     version: &str,
-    abbrechen_bei_trennung: bool,
+    options: ServerOptions,
 ) {
     let wire = Arc::new(Wire::new(output));
     // Antworten auf eigene Rückfragen stellt der Lese-Thread direkt zu; alles
@@ -238,7 +264,7 @@ fn serve_mit(
                     "protocolVersion": PROTOCOL_VERSION,
                     "agentCapabilities": {
                         "loadSession": false,
-                        "promptCapabilities": {"image": true, "audio": false, "embeddedContext": true},
+                        "promptCapabilities": {"image": options.images, "audio": false, "embeddedContext": true},
                     },
                     "authMethods": [],
                     "agentInfo": {"name": "agentkit", "version": version},
@@ -275,7 +301,7 @@ fn serve_mit(
                     wire.error(&id, -32602, &format!("unbekannte Sitzung '{sid}'"));
                     continue;
                 };
-                let (task, images) = match parse_prompt(&params["prompt"]) {
+                let (task, images) = match parse_prompt(&params["prompt"], options.images) {
                     Ok(prompt) => prompt,
                     Err(error) => {
                         wire.error(&id, -32602, &error);
@@ -375,7 +401,7 @@ fn serve_mit(
             (_, None) => {}
         }
     }
-    if abbrechen_bei_trennung {
+    if options.cancel_on_disconnect {
         for session in sessions.values() {
             session.cancel();
         }
@@ -470,7 +496,8 @@ fn run_turn(
     let offen = session.pending_plan.lock().unwrap().take();
     let (original, prompt) = match offen {
         Some((original, plan)) => {
-            let prompt = revise_plan_task(&original, &plan, task);
+            let (prompt, start) = revision_prompt(&original, &plan, task);
+            agent.prompt_images.prepend(start);
             (original, prompt)
         }
         None => (task.to_string(), task.to_string()),
@@ -775,11 +802,17 @@ fn tool_kind(name: &str) -> &'static str {
     }
 }
 
-fn parse_prompt(prompt: &Value) -> Result<(String, crate::PromptImages), String> {
+fn parse_prompt(
+    prompt: &Value,
+    allow_images: bool,
+) -> Result<(String, crate::PromptImages), String> {
     let mut images = crate::PromptImages::default();
     let blocks = prompt.as_array().map(Vec::as_slice).unwrap_or_default();
     if !blocks.iter().any(|b| b["type"] == "image") {
         return Ok((prompt_text(prompt), images));
+    }
+    if !allow_images {
+        return Err("This server does not accept images. Select a vision-capable model.".into());
     }
     let mut text = String::new();
     for block in blocks {
@@ -792,7 +825,6 @@ fn parse_prompt(prompt: &Value) -> Result<(String, crate::PromptImages), String>
             text.push_str(&part);
         }
     }
-    images.set_original(&text);
     Ok((text, images))
 }
 
@@ -1902,9 +1934,21 @@ mod tests {
     fn acp_image_prompt_preserves_order_and_rejects_bad_data_without_a_run() {
         let llm = Arc::new(FakeLlm::new(vec![vec![Chunk::text("ok")]]));
         let model = llm.clone();
-        let (input, output, worker) = roh_starten(Arc::new(move |_, _| {
-            Ok(Agent::new(model.clone(), ToolRegistry::new()))
-        }));
+        let (input, rx) = channel();
+        let (tx, output) = channel();
+        let worker = std::thread::spawn(move || {
+            serve_with_options(
+                Arc::new(move |_, _| Ok(Agent::new(model.clone(), ToolRegistry::new()))),
+                RunStrategy::default(),
+                BufReader::new(Kanal(rx, Vec::new())),
+                Rohschnitt(tx, Vec::new()),
+                "1.0",
+                ServerOptions {
+                    images: true,
+                    ..Default::default()
+                },
+            )
+        });
         let send = |id: u32, method: &str, params: Value| {
             let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
             input.send(format!("{request}\n").into_bytes()).unwrap();

@@ -19,7 +19,6 @@ pub struct PromptImages {
     // ACP can interleave text and images. Offsets refer to its original
     // text, before turn context and planning instructions wrap the task.
     offsets: Vec<usize>,
-    original: String,
     task: Option<String>,
 }
 
@@ -97,8 +96,14 @@ impl PromptImages {
         Ok(())
     }
 
-    pub(crate) fn set_original(&mut self, text: &str) {
-        self.original = text.to_owned();
+    // Account for wrappers as they are composed. Searching the finished
+    // prompt would confuse a short user phrase with the same words in a plan.
+    pub(crate) fn prepend(&mut self, bytes: usize) {
+        if self.task.is_none() {
+            for offset in &mut self.offsets {
+                *offset += bytes;
+            }
+        }
     }
 
     pub(crate) fn bind(&mut self, task: &str) {
@@ -107,40 +112,73 @@ impl PromptImages {
         }
     }
 
+    // Error bodies may echo even a truncated or escaped part of the image.
+    // Keep the original error for retry decisions, but never publish its body.
+    pub(crate) fn event_error<'a>(&self, error: &'a str) -> Cow<'a, str> {
+        if self.is_empty() {
+            return Cow::Borrowed(error);
+        }
+        let status = error
+            .strip_prefix("HTTP ")
+            .and_then(|s| s.get(..3))
+            .filter(|s| s.bytes().all(|b| b.is_ascii_digit()));
+        match status {
+            Some(code) => {
+                format!("HTTP {code}: Image request failed. Provider details withheld.").into()
+            }
+            None => "Image request failed. Provider details withheld.".into(),
+        }
+    }
+
     pub(crate) fn request<'a>(&self, messages: &'a [Value]) -> Cow<'a, [Value]> {
         let Some(task) = &self.task else {
             return Cow::Borrowed(messages);
         };
         let mut out = messages.to_vec();
+        // Managed context joins adjacent user blocks with a blank line.
+        // Preserve the whole rendered message, including any corrections.
+        let location = messages.iter().enumerate().rev().find_map(|(i, m)| {
+            let text = m["content"].as_str().filter(|_| m["role"] == "user")?;
+            let (start, _) = text.rmatch_indices(task).find(|(pos, _)| {
+                let end = pos + task.len();
+                (*pos == 0 || text[..*pos].ends_with("\n\n"))
+                    && (end == text.len() || text[end..].starts_with("\n\n"))
+            })?;
+            Some((i, text, start))
+        });
+        if let Some((i, text, start)) = location {
+            out[i]["content"] = self.parts(text, Some((start, task.len())));
+        } else if let Some(user) = out
+            .iter_mut()
+            .rfind(|m| m["role"] == "user" && m["content"].is_string())
+        {
+            // Compaction can remove the planning turn. Keep the images
+            // before the current instructions without replaying the old task.
+            user["content"] = self.parts(user["content"].as_str().unwrap(), None);
+        } else {
+            let i = out.iter().take_while(|m| m["role"] == "system").count();
+            out.insert(i, json!({"role":"user","content":self.parts("", None)}));
+        }
+        Cow::Owned(out)
+    }
+
+    fn parts(&self, text: &str, task: Option<(usize, usize)>) -> Value {
         let mut parts = Vec::new();
-        let start = task.rfind(&self.original);
         let mut cursor = 0;
         for (i, url) in self.urls.iter().enumerate() {
-            let pos = start
-                .zip(self.offsets.get(i))
-                .map_or(task.len(), |(s, offset)| s + offset);
+            let pos = task.map_or(0, |(start, len)| {
+                start + self.offsets.get(i).copied().unwrap_or(len)
+            });
             if pos > cursor {
-                parts.push(json!({"type": "text", "text": &task[cursor..pos]}));
+                parts.push(json!({"type": "text", "text": &text[cursor..pos]}));
             }
             parts.push(json!({"type": "image_url", "image_url": {"url": url.as_ref()}}));
             cursor = pos;
         }
-        if cursor < task.len() {
-            parts.push(json!({"type": "text", "text": &task[cursor..]}));
+        if cursor < text.len() {
+            parts.push(json!({"type": "text", "text": &text[cursor..]}));
         }
-        // GC can replace the original task with a summary during a long
-        // run. Keep the visual input available even in that case.
-        if let Some(user) = out
-            .iter_mut()
-            .rfind(|m| m["role"] == "user" && m["content"] == *task)
-        {
-            user["content"] = Value::Array(parts);
-        } else {
-            let mut user = json!({"role": "user"});
-            user["content"] = Value::Array(parts);
-            out.push(user);
-        }
-        Cow::Owned(out)
+        Value::Array(parts)
     }
 }
 
@@ -232,7 +270,10 @@ mod tests {
 
     #[test]
     fn local_images_use_signatures_and_standard_base64() {
+        use std::io::{Seek, Write};
+
         let path = std::env::temp_dir().join(format!("image-{}.dat", std::process::id()));
+        let mut file = std::fs::File::create_new(&path).unwrap();
         for (bytes, expected) in [
             (
                 b"\x89PNG\r\n\x1a\n".as_slice(),
@@ -242,7 +283,9 @@ mod tests {
             (b"GIF89a", "image/gif;base64,R0lGODlh"),
             (b"RIFF1234WEBP", "image/webp;base64,UklGRjEyMzRXRUJQ"),
         ] {
-            std::fs::write(&path, bytes).unwrap();
+            file.rewind().unwrap();
+            file.set_len(0).unwrap();
+            file.write_all(bytes).unwrap();
             let mut images = PromptImages::default();
             images.add_file(&path).unwrap();
             assert_eq!(images.urls[0].as_ref(), format!("data:{expected}"));
@@ -252,16 +295,103 @@ mod tests {
             );
         }
         let mut images = PromptImages::default();
-        std::fs::write(&path, b"text").unwrap();
+        file.rewind().unwrap();
+        file.write_all(b"text").unwrap();
         assert!(images.add_file(&path).is_err());
-        std::fs::File::create(&path)
-            .unwrap()
-            .set_len(MAX_BYTES as u64 + 1)
-            .unwrap();
+        file.set_len(MAX_BYTES as u64 + 1).unwrap();
+        drop(file);
         assert!(images.add_file(&path).unwrap_err().contains("5 MiB"));
         std::fs::remove_file(&path).unwrap();
         assert!(images.add_file(&path).is_err());
         assert!(images.is_empty());
+    }
+
+    #[test]
+    fn images_are_removed_when_the_callback_unwinds() {
+        let llm = Arc::new(FakeLlm::new(vec![vec![Chunk::text("next")]]));
+        let mut agent = Agent::new(llm.clone(), ToolRegistry::new());
+        let mut images = PromptImages::default();
+        images
+            .add_inline(&json!({"mimeType":"image/png","data":PNG}), 0)
+            .unwrap();
+        let panic = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            agent.with_prompt_images(images, |a| {
+                a.run_with_events("look", None, |_| panic!("callback failed"))
+            })
+        }));
+        assert!(panic.is_err());
+        assert_eq!(agent.run("unrelated"), "next");
+        assert!(!format!("{:?}", llm.seen_messages.lock().unwrap()).contains(PNG));
+    }
+
+    #[cfg(feature = "ctxman")]
+    #[test]
+    fn images_preserve_an_immediate_correction_in_managed_context() {
+        let llm = Arc::new(FakeLlm::new(vec![vec![Chunk::text("ok")]]));
+        let mut agent = Agent::new(llm.clone(), ToolRegistry::new());
+        agent.context = Some(crate::ManagedContext::ephemeral(100_000, llm.clone()).unwrap());
+        let mut images = PromptImages::default();
+        images
+            .add_inline(&json!({"mimeType":"image/png","data":PNG}), 4)
+            .unwrap();
+        let handle = agent.run_handle();
+        handle.prepare_input(None, agent.max_steps);
+        handle.inject_user_message("wait").unwrap();
+        agent.with_prompt_images(images, |a| a.run("edit"));
+        let seen = llm.seen_messages.lock().unwrap();
+        let users: Vec<_> = seen[0].iter().filter(|m| m["role"] == "user").collect();
+        assert_eq!(users.len(), 1);
+        let parts = &users[0]["content"];
+        assert_eq!(parts[0]["text"], "edit");
+        assert_eq!(parts[1]["type"], "image_url");
+        assert_eq!(parts[2]["text"], "\n\nwait");
+    }
+
+    #[test]
+    fn images_do_not_repeat_compacted_planning_instructions() {
+        let mut images = PromptImages::default();
+        images
+            .add_inline(&json!({"mimeType":"image/png","data":PNG}), 2)
+            .unwrap();
+        images.bind("Only make a plan");
+        let messages = [
+            json!({"role":"system","content":"Summary"}),
+            json!({"role":"user","content":"Execute step two"}),
+            json!({"role":"assistant","content":null,"tool_calls":[]}),
+            json!({"role":"tool","content":"result"}),
+        ];
+        let request = images.request(&messages);
+        assert_eq!(request.len(), messages.len());
+        assert_eq!(&request[2..], &messages[2..]);
+        assert_eq!(request[1]["content"][0]["type"], "image_url");
+        assert_eq!(request[1]["content"][1]["text"], "Execute step two");
+        assert!(!format!("{request:?}").contains("Only make a plan"));
+    }
+
+    #[test]
+    fn images_follow_turn_context_and_precede_the_actual_plan_text() {
+        let llm = Arc::new(FakeLlm::new(vec![vec![Chunk::text("[]")]]));
+        let mut agent = Agent::new(llm.clone(), ToolRegistry::new());
+        agent.turn_context = Some(Arc::new(|_| Some("Plan 📋".into())));
+        let mut images = PromptImages::default();
+        images
+            .add_inline(&json!({"mimeType":"image/png","data":PNG}), 0)
+            .unwrap();
+        agent.with_prompt_images(images, |a| {
+            crate::run_with_strategy(
+                a,
+                "Plan",
+                &crate::EventBus::new(),
+                -1,
+                None,
+                &crate::RunStrategy::Planning(Default::default()),
+            )
+        });
+        let seen = llm.seen_messages.lock().unwrap();
+        let parts = &seen[0].last().unwrap()["content"];
+        assert!(parts[0]["text"].as_str().unwrap().ends_with("Plan 📋\n\n"));
+        assert_eq!(parts[1]["type"], "image_url");
+        assert!(parts[2]["text"].as_str().unwrap().starts_with("Plan\n\n"));
     }
 
     #[test]
@@ -280,7 +410,6 @@ mod tests {
         images
             .add_inline(&json!({"mimeType":"image/png","data":PNG}), 0)
             .unwrap();
-        images.set_original("look");
         let answer = agent.with_prompt_images(images, |a| a.run("look"));
         assert_eq!(answer, "done");
         assert!(!format!("{:?}", agent.memory.messages).contains(PNG));

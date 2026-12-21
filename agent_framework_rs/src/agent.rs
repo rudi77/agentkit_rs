@@ -773,7 +773,7 @@ pub struct Agent {
     /// Usage of the agent's own `complete()` calls (compaction of `memory`)
     /// that is not on the bus yet; see [`Agent::complete_usage_melden`].
     complete_usage: Vec<Usage>,
-    prompt_images: crate::PromptImages,
+    pub(crate) prompt_images: crate::PromptImages,
 }
 
 /// Wraps the model for a compaction of `memory` and keeps the usage of every
@@ -849,9 +849,9 @@ impl Agent {
         run: impl FnOnce(&mut Self) -> T,
     ) -> T {
         let previous = std::mem::replace(&mut self.prompt_images, images);
-        let result = run(self);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(self)));
         self.prompt_images = previous;
-        result
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
 
     pub(crate) fn with_turn_context<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
@@ -1358,7 +1358,7 @@ impl Agent {
                     ERROR,
                     EventData::Error {
                         name: None,
-                        error: e,
+                        error: self.prompt_images.event_error(&e).into_owned(),
                     },
                 ));
                 return Err(KEINE_ANTWORT.to_string());
@@ -1751,7 +1751,7 @@ impl Agent {
                                 "wait_ms": pause.as_millis() as u64,
                                 "elapsed_ms": since.elapsed().as_millis() as u64,
                                 "budget_ms": self.connect_retry_budget.as_millis() as u64,
-                                "error": last,
+                                "error": self.prompt_images.event_error(&last),
                             }),
                             -1,
                             "",

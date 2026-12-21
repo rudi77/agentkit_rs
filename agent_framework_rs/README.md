@@ -33,7 +33,11 @@ sonst:
   Rust callers can load files with `PromptImages::add_file` and wrap a run
   with `Agent::with_prompt_images`. Only the provider request gets image
   blocks. The text history stays usable for context management, session
-  files and traces without copying image data into them.
+  files and traces without copying image data into them. If a provider
+  rejects an image request, error events omit its response body because
+  it may quote the attachment. ACP library users can opt in with
+  `acp::serve_with_options` and `ServerOptions.images`. The original
+  `serve` and `serve_netz` entry points remain text-only.
 
 - **`doc_ingest` — große Dokumente als Abschnitte (`src/documents.rs`).** Das Original
   kennt kein Pendant. Das Tool zerlegt ein PDF (Feature `pdf`), Markdown oder Text an
@@ -421,8 +425,10 @@ sonst:
   to the current run. **Enter** queues a separate task for later. The TUI starts
   those tasks in order without overwriting an unfinished draft. `/undo`,
   `/rewind` and `/fork` only work between turns. The REPL waits for the current
-  run to finish. In ACP, another `session/prompt` for the same session joins
-  the active run. A `user_message_chunk` marks each delivered correction.
+  run to finish. In ACP, another text prompt for the same session joins
+  the active run. Send images only at the start of a new turn. An overlapping
+  `session/prompt` containing an image returns `-32602`.
+  A `user_message_chunk` marks each delivered correction.
   Each accepted request gets its own reply with the shared stop reason or
   error. A worker panic ends that session and requires a new `session/new`.
   Switching into or out of Plan does not replace a running worker's tools.
@@ -1055,7 +1061,8 @@ agentkit --tools none --image before.png --image after.png "What moved?"
 Use a vision-capable model with Chat Completions, Responses or Anthropic
 Messages. Attach up to four PNG, JPEG, GIF or WebP files of up to 5 MiB
 each. In the TUI, enter `/image PATH` before your question. ACP clients
-can send inline image blocks. Images apply to one turn and bypass
+can send inline image blocks when the server advertises image support.
+Demo mode accepts text only. Images apply to one turn and bypass
 `--cache`. See [Image input](docs/USER_MANUAL.md#image-input) for details.
 
 ### Pipe-Parameter
