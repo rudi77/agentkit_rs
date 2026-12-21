@@ -20,6 +20,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, RwLock};
 
 mod checkpoint_store;
+mod git_visible;
 mod nested_instructions;
 pub use nested_instructions::without_nested_instructions;
 mod shells;
@@ -30,6 +31,7 @@ pub(crate) use checkpoint_store::take_deferred_warnings;
 pub(crate) use checkpoint_store::warn_user;
 pub use checkpoint_store::{purge_checkpoints, purge_workspace_checkpoints, sweep_orphans};
 use checkpoint_store::{CheckpointStore, Fingerprint};
+use git_visible::{git_visible, GitVisible, Visibility};
 use shells::BackgroundShells;
 
 /// Switches `web_fetch` on for a run: `1` or `true` (see
@@ -946,6 +948,26 @@ impl CodingTools {
         })
     }
 
+    /// The candidate files of `glob_files` and `grep` below `root`.
+    ///
+    /// Inside a Git work tree only what Git does not ignore (`.gitignore` at
+    /// every level, `.git/info/exclude`, the global excludes file; tracked
+    /// files stay visible even if a pattern matches them), because build output
+    /// and vendored trees drown the hits and cost minutes on large trees. Git
+    /// itself answers ([`git_visible`]) instead of a parser of our own: nested
+    /// rules, negation and anchoring are easy to get subtly wrong. Without Git,
+    /// outside a work tree or with `include_ignored`, the walk is unfiltered as
+    /// before; the fixed [`IGNORE`] folders are skipped either way.
+    fn search_files(&self, root: &Path, include_ignored: bool) -> Vec<PathBuf> {
+        let cancel = self.run.cancel();
+        let git = if include_ignored || root.is_file() {
+            None
+        } else {
+            git_visible(root, cancel.as_ref())
+        };
+        walk_files(root, cancel.as_ref(), git.as_ref())
+    }
+
     /// The nested-instructions note for a path a reading tool just used, or
     /// `None`. Resolved like a read: a path that worked for the tool resolves
     /// here too. `whole_file`: the result shows the file in full, so an
@@ -1000,14 +1022,26 @@ impl CodingTools {
         })
     }
 
-    /// Findet Dateien per Glob-Muster (z. B. `**/*.py`) relativ zum Verzeichnis.
-    /// Read-only; Ignore-Ordner (`.git`, `node_modules`, …) werden übersprungen.
+    /// Find files by glob pattern (e.g. `**/*.py`) relative to the directory.
+    /// Read-only; skips the fixed [`IGNORE`] folders and, inside a Git work
+    /// tree, every file Git ignores (see [`CodingTools::search_files`]).
     pub fn glob_files(&self, pattern: &str, path: &str, limit: usize) -> Result<String, String> {
+        self.glob_files_in(pattern, path, limit, false)
+    }
+
+    /// [`CodingTools::glob_files`]; `include_ignored` also lists files Git ignores.
+    fn glob_files_in(
+        &self,
+        pattern: &str,
+        path: &str,
+        limit: usize,
+        include_ignored: bool,
+    ) -> Result<String, String> {
         let root = self.safe_read(path)?;
         let ws = &self.inner.workspace;
         let cancel = self.run.cancel();
         let mut matches: Vec<String> = Vec::new();
-        let files = walk_files(&root, cancel.as_ref());
+        let files = self.search_files(&root, include_ignored);
         if stopped(cancel.as_ref()) {
             return Ok(CANCELLED_RESULT.to_string());
         }
@@ -1035,13 +1069,26 @@ impl CodingTools {
     }
 
     /// Return regex matches as `path:line: text`, preceded by a count of any
-    /// files skipped for size before the search stopped.
+    /// files skipped for size before the search stopped. Searches the same
+    /// files as [`CodingTools::glob_files`]: files Git ignores are skipped.
     pub fn grep(
         &self,
         pattern: &str,
         path: &str,
         glob: &str,
         limit: usize,
+    ) -> Result<String, String> {
+        self.grep_in(pattern, path, glob, limit, false)
+    }
+
+    /// [`CodingTools::grep`]; `include_ignored` also searches files Git ignores.
+    fn grep_in(
+        &self,
+        pattern: &str,
+        path: &str,
+        glob: &str,
+        limit: usize,
+        include_ignored: bool,
     ) -> Result<String, String> {
         let rx = match regex::Regex::new(pattern) {
             Ok(r) => r,
@@ -1050,7 +1097,7 @@ impl CodingTools {
         let root = self.safe_read(path)?;
         let ws = &self.inner.workspace;
         let cancel = self.run.cancel();
-        let mut files = walk_files(&root, cancel.as_ref());
+        let mut files = self.search_files(&root, include_ignored);
         if stopped(cancel.as_ref()) {
             return Ok(CANCELLED_RESULT.to_string());
         }
@@ -1437,19 +1484,10 @@ impl CodingTools {
                 Err(e) => return Ok(format!("ERROR: {e}")),
             }
         };
-        let mut cmd = Command::new("git");
-        // Die Repo-Konfiguration ist Inhalt des Workspace, also nicht
-        // vertrauenswürdig — und diese Tools laufen ohne Rückfrage. Alles, was
-        // git von dort als PROGRAMM starten würde, wird deshalb abgeschaltet:
-        // `core.fsmonitor` (läuft bei `git status`), der Pager, und in
-        // `git_diff`/`git_show` externe Diff- und Textconv-Treiber.
-        cmd.arg("-C")
-            .arg(&repo)
-            .args(["-c", "color.ui=false"])
-            .args(["-c", "core.fsmonitor=false", "-c", "core.pager=cat"])
-            .args(args);
+        let mut cmd = hardened_git(&repo);
+        cmd.args(args);
         let cancel = self.run.cancel();
-        match run_with_timeout(cmd, 30, cancel.as_ref()) {
+        match run_with_timeout(cmd, GIT_TIMEOUT_SECS, cancel.as_ref()) {
             Ok(RunOutcome::Done(out)) => {
                 if out.status.success() {
                     let stdout = String::from_utf8_lossy(&out.stdout);
@@ -1842,15 +1880,18 @@ Verhalten herstellt."
             let me = self.clone();
             registry.add(
                 "glob_files",
-                "Findet Dateien per Glob-Muster (z. B. '**/*.py'). Read-only, keine Rückfrage.",
+                "Find files by glob pattern (e.g. '**/*.py'). Inside a Git repository, \
+                 files ignored by Git (.gitignore) are skipped. Read-only, no approval.",
                 json!({"type": "object", "properties": {
-                    "pattern": {"type": "string", "description": "Glob-Muster, z. B. '**/*.py' oder 'src/*.ts'."},
-                    "path": {"type": "string", "description": "Startverzeichnis (Default '.')."}},
+                    "pattern": {"type": "string", "description": "Glob pattern, e.g. '**/*.py' or 'src/*.ts'."},
+                    "path": {"type": "string", "description": "Start directory (default '.')."},
+                    "include_ignored": {"type": "boolean", "description": "Also list files ignored by Git (default false)."}},
                  "required": ["pattern"]}),
                 move |args: Value| {
                     let pattern = args.get("pattern").and_then(Value::as_str).unwrap_or("**/*");
                     let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
-                    me.glob_files(pattern, path, 200)
+                    let include_ignored = args.get("include_ignored").and_then(Value::as_bool);
+                    me.glob_files_in(pattern, path, 200, include_ignored.unwrap_or(false))
                 },
             );
         }
@@ -1858,17 +1899,20 @@ Verhalten herstellt."
             let me = self.clone();
             registry.add(
                 "grep",
-                "Durchsucht Dateiinhalte per Regex und gibt 'pfad:zeile: text' zurück. Read-only.",
+                "Search file contents by regex and return 'path:line: text'. Inside a \
+                 Git repository, files ignored by Git (.gitignore) are skipped. Read-only.",
                 json!({"type": "object", "properties": {
-                    "pattern": {"type": "string", "description": "Regex-Suchmuster."},
-                    "path": {"type": "string", "description": "Startverzeichnis (Default '.')."},
-                    "glob": {"type": "string", "description": "Auf diese Dateien beschränken, z. B. '**/*.py'."}},
+                    "pattern": {"type": "string", "description": "Regex search pattern."},
+                    "path": {"type": "string", "description": "Start directory (default '.')."},
+                    "glob": {"type": "string", "description": "Only these files, e.g. '**/*.py'."},
+                    "include_ignored": {"type": "boolean", "description": "Also search files ignored by Git (default false)."}},
                  "required": ["pattern"]}),
                 move |args: Value| {
                     let pattern = args.get("pattern").and_then(Value::as_str).unwrap_or("");
                     let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
                     let glob = args.get("glob").and_then(Value::as_str).unwrap_or("**/*");
-                    me.grep(pattern, path, glob, 200)
+                    let include_ignored = args.get("include_ignored").and_then(Value::as_bool);
+                    me.grep_in(pattern, path, glob, 200, include_ignored.unwrap_or(false))
                 },
             );
         }
@@ -2500,31 +2544,37 @@ fn anzeige_pfad(file: &Path, ws: &Path) -> String {
     }
 }
 
-/// Sammelt alle Dateien unter `root` rekursiv; steigt nicht in Ignore-Ordner ab.
+/// Collect every file below `root` recursively; never enters an ignored folder.
 ///
-/// Ist `root` selbst eine Datei, ist sie das Ergebnis. Ohne diesen Fall lief
-/// `read_dir` auf einer Datei in einen Fehler, die Liste blieb leer, und `grep`
-/// meldete „(keine Treffer)" — für JEDE Suche in einer einzelnen Datei. In einem
-/// SWE-bench-Lauf über 25 Aufgaben waren das 136 von 659 grep-Aufrufen (21 %),
-/// alle mit demselben falschen Ergebnis: nicht bloß nutzlos, sondern eine falsche
-/// negative Auskunft, auf die das Modell seine nächsten Schritte stützte
-/// (typisch: statt fünf Trefferzeilen die ganze Datei per `read_file`).
+/// If `root` is a file itself, it is the result. Without this case `read_dir`
+/// failed on the file, the list stayed empty and `grep` reported "no matches"
+/// for EVERY search in a single file. In one SWE-bench run over 25 tasks that
+/// was 136 of 659 grep calls (21 %), all with the same wrong result: not just
+/// useless but a false negative the model based its next steps on (typically
+/// reading the whole file with `read_file` instead of five matching lines).
 ///
-/// Symlinks werden übersprungen (`entry.file_type()` statt `is_dir`/`is_file`,
-/// denn nur Ersteres folgt dem Link NICHT): ein Link nach außen würde sonst fremde
-/// Dateien in glob/grep spülen, und ein Zyklus (`a -> ..`) ließe den Walk endlos
-/// laufen. `file_type()` kommt zudem meist ohne zusätzlichen Syscall aus — der Typ
-/// steht schon im `readdir`-Eintrag.
+/// Symlinks are skipped (`entry.file_type()` instead of `is_dir`/`is_file`,
+/// because only the former does NOT follow the link): a link to the outside
+/// would pull foreign files into glob/grep, and a cycle (`a -> ..`) would make
+/// the walk endless. `file_type()` also mostly needs no extra syscall, the type
+/// is already in the `readdir` entry.
 ///
-/// Bricht ab, sobald `cancel` gesetzt ist (Prüfung je Verzeichnis); das Ergebnis
-/// ist dann unvollständig, der Aufrufer muss `stopped` selbst prüfen.
-fn walk_files(root: &Path, cancel: Option<&Cancel>) -> Vec<PathBuf> {
+/// With `git`, a file is kept only if Git lists it, and a folder is entered
+/// only if a listed file lies below it, so ignored trees are pruned unread.
+/// A listed folder with a `.git` entry (a nested repository or a submodule,
+/// which Git lists as one entry) is walked unfiltered, as before this filter
+/// existed. A listed folder without one is a tracked file replaced by a folder
+/// in the work tree; below it the filter stays on.
+///
+/// Stops as soon as `cancel` is set (checked per directory); the result is
+/// then incomplete, the caller must check `stopped` itself.
+fn walk_files(root: &Path, cancel: Option<&Cancel>, git: Option<&GitVisible>) -> Vec<PathBuf> {
     if root.is_file() {
         return vec![root.to_path_buf()];
     }
     let mut out = Vec::new();
-    let mut stack = vec![root.to_path_buf()];
-    while let Some(dir) = stack.pop() {
+    let mut stack = vec![(root.to_path_buf(), git)];
+    while let Some((dir, git)) = stack.pop() {
         if stopped(cancel) {
             break;
         }
@@ -2539,14 +2589,41 @@ fn walk_files(root: &Path, cancel: Option<&Cancel>) -> Vec<PathBuf> {
             let Ok(kind) = entry.file_type() else {
                 continue;
             };
+            let below = match git.map(|g| g.verdict(&p, root)) {
+                None => None,
+                Some(Visibility::Listed) if !kind.is_dir() || p.join(".git").exists() => None,
+                Some(Visibility::Listed | Visibility::OnPath) => git,
+                Some(Visibility::Hidden) => continue,
+            };
             if kind.is_dir() {
-                stack.push(p);
+                stack.push((p, below));
             } else if kind.is_file() {
                 out.push(p);
             }
         }
     }
     out
+}
+
+/// Deadline of every git child of the coding tools.
+const GIT_TIMEOUT_SECS: u64 = 30;
+
+/// `git -C <repo>` that cannot start a program from the repository's own
+/// configuration.
+///
+/// That configuration is workspace content, so it is untrusted, and the
+/// callers (the `git_*` tools, the Git filter of `glob_files`/`grep`) run
+/// without approval. So everything Git would start from there is switched
+/// off: `core.fsmonitor` (runs on `git status`) and the pager; `git_diff` and
+/// `git_show` also disable external diff and textconv drivers in their own
+/// arguments.
+fn hardened_git(repo: &Path) -> Command {
+    let mut cmd = Command::new("git");
+    cmd.arg("-C")
+        .arg(repo)
+        .args(["-c", "color.ui=false"])
+        .args(["-c", "core.fsmonitor=false", "-c", "core.pager=cat"]);
+    cmd
 }
 
 /// Gehört `p` zu den Ordnern/Dateien, die [`walk_files`] überspringt?
@@ -2970,6 +3047,8 @@ impl Ausgabe {
     }
 
     fn into_bytes(self) -> Vec<u8> {
+        // `output_was_cut` relies on this layout: the marker only follows a
+        // full head and comes before a full tail.
         let mut out = self.kopf;
         if self.verworfen > 0 {
             out.extend_from_slice(
@@ -2979,6 +3058,14 @@ impl Ausgabe {
         out.extend(self.ende);
         out
     }
+}
+
+/// Did [`Ausgabe`] drop the middle of this output? Only then is it longer
+/// than head and tail together (head, marker, tail). For callers that parse the
+/// whole output, such as a file listing, where a missing middle would mean
+/// missing entries.
+fn output_was_cut(bytes: &[u8]) -> bool {
+    bytes.len() > AUSGABE_KOPF_BYTES + AUSGABE_ENDE_BYTES
 }
 
 /// Liest eine Pipe des Kindprozesses in einen geteilten, gedeckelten Puffer.

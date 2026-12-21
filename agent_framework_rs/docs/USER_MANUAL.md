@@ -83,7 +83,7 @@ agentkit --version
 agentkit --demo "Was ist 17 + 25?"     # netzfreier Demo-Modus, kein API-Key nötig
 ```
 
-Fertige Release-Binaries (Windows & Linux) hängen an den GitHub-Releases; siehe `INSTALL.md`.
+Prebuilt release binaries (Linux, Windows, macOS) are attached to the GitHub releases; see `INSTALL.md`.
 
 > **Features:** `pdf` schaltet das `read-pdf`-Kommando und das `read_pdf`-Werkzeug frei; `tui`
 > das Terminal-UI. Ohne diese Features fehlen die jeweiligen Funktionen.
@@ -255,8 +255,8 @@ Optionen. Die eingebauten Werkzeuge:
 | Werkzeug | Was es tut | Rückfrage? |
 |---|---|---|
 | `list_files` | Verzeichnisinhalt auflisten | nein |
-| `glob_files` | Dateien per Muster finden (`**/*.py`) | nein |
-| `grep` | Dateiinhalte per Regex durchsuchen (`pfad:zeile: text`) | nein |
+| `glob_files` | Find files by pattern (`**/*.py`). Inside a Git repository, files Git ignores (`.gitignore`) are skipped; `include_ignored: true` lists them too. | nein |
+| `grep` | Search file contents by regex (`path:line: text`). Skips the same files as `glob_files`; `include_ignored: true` searches them too. | nein |
 | `read_file` | Textdatei lesen; mit `von`/`bis` nur diesen Zeilenbereich (nummeriert). Ein erneutes Lesen derselben unveränderten Datei wird im Ergebnis vermerkt. | nein |
 | `read_pdf` | Text aus einer PDF extrahieren (Feature `pdf`) | nein |
 | `write_file` | Datei schreiben/überschreiben | ja* |

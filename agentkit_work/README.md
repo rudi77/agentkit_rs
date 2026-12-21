@@ -153,13 +153,13 @@ ohne diesen Preis: ein `RwLock<Arc<WorkState>>` für die Leser, ein `Mutex` für
 Schreiber, ein Append-only-Journal auf der Platte. Das Konzept nennt das Event-Log in §14 ohnehin
 als die nachvollziehbare Wahrheit — der Zustand ist die Projektion, nicht umgekehrt.
 
-**Ein Checkpoint ist eine ANGEHÄNGTE Snapshot-Zeile**, keine eigene Entität (§15). Zwei Wahrheiten
-— eine Checkpoint-Tabelle *und* ein Event-Log — können auseinanderlaufen. Stattdessen schreibt
-`WorkStore::checkpoint` den vollen Zustand als eine `snapshot`-Zeile über `Journal::append_snapshot`
-ans Ende des Journals — die Historie bleibt vollständig erhalten, `Journal::open` nimmt beim
-nächsten Start nur die LETZTE Snapshot-Zeile als Basis und spielt ausschließlich die Ereignisse
-danach erneut ein. Wiederaufnahme bleibt dadurch O(1) zur Anzahl der Ereignisse seit dem letzten
-Checkpoint, nicht O(n) zur gesamten Journallänge. `CheckpointCreated` bleibt als Ereignis erhalten.
+**A checkpoint appends one full snapshot to the journal** (§15). Keeping checkpoints
+and events in one file prevents a separate checkpoint table from drifting out of
+sync. `WorkStore::checkpoint` advances the sequence number and appends the state
+as a single `snapshot` line. On open, the store validates every line, including
+superseded snapshots, then applies only the events after the last snapshot.
+Even with no events left to apply, validation time grows with the size of the
+journal. See the [runner measurements](#measuring-checkpoint-growth-320).
 
 An earlier draft wrote through `Journal::rewrite` here — the function that today serves only real
 compaction (see below) — and so REPLACED the whole journal with the one snapshot line at EVERY
@@ -925,12 +925,10 @@ vergiften; die Diagnose steht ohnehin im Journal (`FailureInfo` am Attempt) und 
 abgelegten Artefakten, nicht im Arbeitsbaum. Der nächste Versuch desselben Items (Retry) startet
 dadurch garantiert sauber vom selben Startpunkt.
 
-**Nach dem Versuch** wird der Worktree entfernt (`git worktree remove --force`), sobald für das
-Item kein weiterer Versuch unmittelbar ansteht — ein Worktree ist eine volle Arbeitskopie samt
-Build-Verzeichnis und soll nicht liegen bleiben. Der Branch bleibt: die Integration mergt ihn, die
-Provenance verweist auf ihn. Stehen bleibt der Worktree nur nach einem Fehlschlag mit verbleibenden
-Versuchen und nach einem Abbruch; der nächste Versuch übernimmt ihn bereinigt und spart sich den
-Checkout.
+**After an attempt**, the runtime removes the worktree and its build directory with
+`git worktree remove --force`. After an interruption or a failure with retries left, it
+keeps the worktree so the next attempt can clean and reuse it. The branch stays available
+for integration and inspection until you run `agentkit work cleanup`.
 
 **Ein hart beendeter Prozess** (SIGKILL, Stromausfall, Absturz — in der Praxis auch das zweite,
 ERZWUNGENE Ctrl-C dieses Programms) lässt die Worktrees der gerade laufenden Items liegen. Das ist
@@ -983,12 +981,48 @@ Fortschritt aller anderen Items. Das Integrations-Item hat `max_attempts: 1` —
 automatischer zweiter Versuch, ein Merge-Konflikt ist eine Entscheidung für den Bediener, kein
 Retry-Kandidat.
 
+### Remove merged item branches
+
+After a successful run with `--git-isolation`, you can inspect individual branches before
+removing them. In the original project workspace, check out the base branch recorded when
+you created the project. Replace `my-project` with the ID printed by `work create`.
+
+```bash
+agentkit work cleanup my-project --dry-run
+agentkit work cleanup my-project
+```
+
+The preview lists eligible local branches without changing Git or the journal. The second
+command takes the project lock and checks again. It considers only completed writing items
+from the latest run. A failed integration leaves every branch available for manual conflict
+resolution, even if some items merged before the conflict. Cleanup skips missing branches,
+so you can run it again. A missing option value, including `--format --dry-run`, stops
+cleanup before it opens the project. Use `--format text` (the default) or `--format json`.
+
+Two storage roots can assign the same project ID. When the runtime creates an item branch,
+it records the canonical project directory in the local Git setting
+`branch.<name>.agentkit-owner`. A run refuses to reuse a branch marked for another directory.
+Cleanup keeps branches with a different or missing marker, including branches created by
+older versions. Use the same `--dir` as for `work create`. Git removes the marker when
+it deletes the branch.
+
+Cleanup keeps branches checked out in any worktree, symbolic refs, branches tracking an
+upstream and tips outside the base branch's history. It checks all tips and recorded Git
+commits, including retries, against the same base commit. A missing recorded commit stops
+cleanup before any deletion. Before each `git branch -d`, cleanup rechecks the checkout,
+base commit, item tip and owner. Git checks the merge against the full local base ref even
+if a tag has the same name or the checkout changes.
+With `--format json`, `branches` lists the proposed or deleted names, `dry_run` distinguishes
+the two, and `skipped` gives reasons for retained branches. A deletion error returns exit
+code 1 and leaves earlier deletions in place.
+
+The journal keeps the original branch name in `WorkArtifact::rel_path`. After cleanup,
+`agentkit work items my-project` still shows that name and the item's latest recorded
+commit ID. Pass that ID to `git show <commit-id>` to inspect the change. The base branch's
+history keeps `WorkArtifact::commit_id` reachable.
+
 ### Bewusst nicht gelöst in dieser Phase
 
-- **Kein Löschen alter Item-Branches.** `work/<projekt>/<item>` bleibt nach dem Merge bestehen —
-  nützlich zur Nachverfolgung (Provenance, siehe `WorkArtifact::commit_id`), aber ein
-  langlebiges Projekt mit vielen Items sammelt entsprechend viele Branches an. Kein Erzeuger für
-  automatisches Aufräumen in diesem MVP.
 - **Nicht verfolgte Dateien des Workspace fehlen im Worktree.** Ein Worktree enthält, was
   committet ist. Eine `AGENTS.md`, die nur lokal liegt, oder eine nicht eingecheckte
   Konfigurationsdatei sieht der Agent eines isolierten Items nicht — und damit auch nicht die
@@ -1497,6 +1531,85 @@ register it with the account's credentials (`-User`/`-Password`) and start it on
 - **Die Planungsvorlage steht im Code.** Sobald ein zweiter Planungsstil gebraucht wird, gehört
   sie in Daten (`WorkProject`/`RunnerConfig`) statt in weitere Zweige im Runner.
 - **No cost budget** (see "Budget with tokens and calls, without cost" above).
+
+## Measuring the cost of a state clone per event (#319)
+
+Run the offline benchmark from the repository root with an optimized build.
+
+```bash
+cargo test --manifest-path agentkit_work/Cargo.toml --locked --release --test journal work_state_clone_and_event_append -- --ignored --exact --nocapture
+```
+
+The [benchmark](tests/journal.rs) creates one project and one run with short item
+titles, empty descriptions, one running item and the rest pending. It first
+times individual `WorkStore::submit(LeaseRenewed)` calls, then times deep
+`WorkState::clone` calls on the final snapshot. Separate batches keep a
+standalone clone and drop from warming the cache and allocator before every
+submit. The clone timer excludes snapshot acquisition and destruction.
+Submit includes the clone, event application, JSONL write and flush, snapshot
+replacement and disposal of the old state. Each heartbeat updates the same item
+and lease, keeping the map sizes constant. Setup and event construction are
+outside the timers.
+
+Each batch has 50 warm-ups and 501 timed samples per size and reports p50 and p95.
+These are the ranges of medians and their per-run ratios across three release
+runs on Windows x86-64 with Rust 1.100.1.
+
+| Items | Clone (µs) | Journaled submit (µs) | Clone / submit |
+|---:|---:|---:|---:|
+| 10 | 2.6–2.7 | 9.1–9.5 | 27.4–29.3% |
+| 100 | 23.9–35.2 | 38.1–38.3 | 62.7–92.1% |
+| 1,000 | 191.6–252.8 | 344.0–361.4 | 55.7–70.0% |
+
+At 1,000 items the median clone stayed below 1 ms, but exceeded half the
+median submit time in every run. That meets the proposed criterion for
+investigating shared maps. The ratio estimates relative cost from separate
+timings. It does not predict the savings from `Arc` sharing. A heartbeat
+mutates both `items` and `leases`, so copying maps on first write would still
+copy the largest map here. A follow-up should compare that design on states
+with accumulated attempts and artifacts as well.
+
+## Measuring checkpoint growth (#320)
+
+At 500 items the journal reached **120.36 MiB** and the median writable
+`WorkStore::open` took **739.79 ms**. Both exceed the proposed thresholds
+of 50 MiB or 100 ms. Five times as many items produced 23.1 times as many
+bytes. Full snapshots accounted for 98.2% of the larger journal.
+
+Run the [offline benchmark](tests/runner.rs) from the repository root.
+
+```bash
+cargo test --manifest-path agentkit_work/Cargo.toml --locked --release --test runner runner_checkpoint_growth -- --ignored --exact --nocapture
+```
+
+Each invocation creates three fresh projects per size. Each project starts
+with all items pending. One worker runs them through `run_to_completion`
+with a scripted executor, short descriptions and summaries, no artifacts
+and one successful attempt per item. Setting `heartbeat_secs` to zero makes
+20 scripted steps produce 20 lease renewals per attempt, matching the
+workload used to size the rewrite threshold. The runner checkpoints after
+each attempt and once more after recording completion.
+
+The benchmark closes the writer and counts snapshot bytes (including
+newlines) before compaction. It then times `open_read_only` and the first
+writable `open` separately, checking both results against the original state
+outside the timers. Both read a recently scanned file. The writable time
+includes locking and compaction, which reduced the journals to 62,227 and
+311,429 bytes respectively.
+
+Three invocations on Windows x86-64 with Rust 1.100.1 gave nine samples per
+size. Times are medians with the full range in parentheses.
+
+| Items | Snapshots | Snapshot MiB | Journal MiB | Read-only open (ms) | Writable open (ms) |
+|---:|---:|---:|---:|---:|---:|
+| 100 | 101 | 4.79 | 5.21 | 29.39 (24.25–42.95) | 39.87 (29.48–60.20) |
+| 500 | 501 | 118.22 | 120.36 | 667.17 (596.58–1,340.11) | 739.79 (573.38–1,670.38) |
+
+Even the read-only path exceeded 100 ms in every 500-item sample. The
+results justify testing less frequent intermediate checkpoints while keeping
+the final snapshot, the journal format and validation of every line. Choosing
+an interval also requires measuring how many events a restart must replay
+after an interruption between checkpoints.
 
 ## Tests
 
