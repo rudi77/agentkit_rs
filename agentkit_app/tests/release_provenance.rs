@@ -4,13 +4,17 @@ const WORKFLOW: &str = include_str!("../../.github/workflows/release.yml");
 
 #[test]
 fn only_the_release_job_can_sign_and_publish_attestations() {
-    let (builds, release) = WORKFLOW.split_once("\n  release:").unwrap();
+    let (_, release) = WORKFLOW.split_once("\n  release:").unwrap();
     let (job, _) = release.split_once("\n    steps:").unwrap();
     for grant in ["id-token: write", "attestations: write"] {
-        assert!(!builds.contains(grant), "unexpected {grant} before release");
         assert!(
             job.lines().any(|line| line.trim() == grant),
-            "missing {grant}"
+            "missing {grant} in release"
+        );
+        assert_eq!(
+            WORKFLOW.matches(grant).count(),
+            1,
+            "only release may have {grant}"
         );
     }
 }

@@ -293,10 +293,15 @@ downloaded, for example `agentkit_setup.ps1`. Run this before executing the file
 gh attestation verify agentkit-linux-x86_64 --repo rudi77/agentkit_rs --signer-workflow rudi77/agentkit_rs/.github/workflows/release.yml
 ```
 
-Success means the release workflow attested these exact bytes. To require a
-specific version, add `--source-digest <commit>` with the full commit SHA you
-trust for that release. This also works for manual releases, where the workflow
-can run on a branch before it creates the tag. A valid attestation still relies
+Success means the release workflow attested these exact bytes. To check the
+source commit, add `--source-digest <commit>` with the full SHA you trust.
+For a build triggered by a tag push, also add `--source-ref refs/tags/<tag>`
+to check the tag that triggered the build.
+
+A manual run on a branch records the branch as its source ref. The workflow
+creates the release tag later. Two manual releases from the same commit can
+both pass the commit check even when their `agentkit-examples.zip` archives
+contain different tags in `examples/VERSION`. A valid attestation still relies
 on the integrity of the source and build workflow.
 
 If verification fails, stop before installing. Older releases may have no
