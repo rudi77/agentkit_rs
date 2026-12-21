@@ -61,6 +61,8 @@ pub enum TraceData {
         step: usize,
     },
     TextDelta(String),
+    /// A fragment of visible thinking from a `thinking_delta` trace line.
+    ThinkingDelta(String),
     ToolCall {
         name: String,
         args: Value,

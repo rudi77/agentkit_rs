@@ -10,7 +10,7 @@
 //! Wer einspeist: das `task`-Tool mit `run_in_background` ([`Background::spawn`]).
 //! Wer abholt: der Agent-Loop — an jeder Schrittgrenze ([`Background::take_finished`])
 //! und blockierend, wenn das Modell seinen Zug beendet, während noch Arbeit läuft
-//! ([`Background::wait_finished`]).
+//! ([`Background::wait_finished_until`]).
 
 use crate::agent::{new_cancel, stopped, Cancel};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, Sender};
@@ -114,12 +114,23 @@ impl Background {
         fertig
     }
 
-    /// Wartet auf mindestens ein Ergebnis und holt dann alle fertigen ab.
-    /// `None`, sobald der Stop-Knopf gedrückt ist.
+    #[cfg(test)]
     pub fn wait_finished(&mut self, cancel: Option<&Cancel>) -> Option<Vec<Finished>> {
+        self.wait_finished_until(cancel, || false)
+    }
+
+    /// Return all ready results, an empty batch on user input, or None on cancellation.
+    pub fn wait_finished_until(
+        &mut self,
+        cancel: Option<&Cancel>,
+        has_input: impl Fn() -> bool,
+    ) -> Option<Vec<Finished>> {
         loop {
             if stopped(cancel) {
                 return None;
+            }
+            if has_input() {
+                return Some(self.take_finished());
             }
             match self.rx.recv_timeout(WARTE_TAKT) {
                 Ok(erstes) => {

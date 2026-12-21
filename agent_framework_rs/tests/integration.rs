@@ -155,6 +155,47 @@ fn coding_tools_deklarieren_ihre_wirkung() {
     }
 }
 
+/// The agent loop with `web_fetch` (feature `web`): the model asks for a local
+/// address, gets a soft error back (no ERROR event, no connection) and answers.
+#[cfg(feature = "web")]
+#[test]
+fn web_fetch_refuses_a_local_address_in_the_loop() {
+    let ws = std::env::temp_dir().join(format!("agentkit_web_it_{}", std::process::id()));
+    let mut reg = ToolRegistry::new();
+    CodingTools::new(ws.to_str().unwrap(), false)
+        .with_web_fetch(true)
+        .register(&mut reg, None);
+    let turns = vec![
+        vec![Chunk::tool(
+            0,
+            "c1",
+            "web_fetch",
+            &json!({"url": "http://169.254.169.254/latest/meta-data/"}).to_string(),
+        )],
+        vec![Chunk::text("Blocked.")],
+    ];
+    let mut agent = Agent::builder(Arc::new(FakeLlm::new(turns)))
+        .tools(reg)
+        .strategy(Strategy::Plain)
+        .build();
+    let mut events = Vec::new();
+    agent.run_cb("fetch it", None, |ev| events.push(ev));
+    let result = events
+        .iter()
+        .find_map(|e| match &e.data {
+            EventData::ToolResult { name, result } if name == "web_fetch" => Some(result.clone()),
+            _ => None,
+        })
+        .expect("web_fetch result");
+    assert!(
+        result.starts_with("ERROR: ") && result.contains("no public address"),
+        "{result}"
+    );
+    assert!(events.iter().all(|e| e.etype != agentkit::events::ERROR));
+    assert!(events.iter().any(|e| e.etype == FINAL));
+    let _ = std::fs::remove_dir_all(ws);
+}
+
 /// Hooks hängen an den Coding-Tools: ein Pre-Hook mit Exit 2 verhindert das
 /// Schreiben, ein Post-Hook sieht die geschriebene Datei — und jede Registry,
 /// die aus derselben Instanz entsteht (Sub-Agenten, Schwarm), erbt sie.
@@ -3004,6 +3045,22 @@ fn config_maps_allow_liste_zu_env() {
     assert_eq!(get("AGENTKIT_ALLOW"), Some("docker,git"));
 }
 
+/// `"web_fetch": true` switches the tool on through `AGENTKIT_WEB_FETCH`; any
+/// other value sets nothing, so the tool stays off.
+#[test]
+fn config_web_fetch_true_maps_to_env() {
+    let get = |cfg: Value| {
+        agentkit::config_env_pairs(&cfg)
+            .into_iter()
+            .find(|(n, _)| n == "AGENTKIT_WEB_FETCH")
+            .map(|(_, v)| v)
+    };
+    assert_eq!(get(json!({ "web_fetch": true })), Some("1".to_string()));
+    assert_eq!(get(json!({ "web_fetch": false })), None);
+    assert_eq!(get(json!({ "web_fetch": "true" })), None);
+    assert_eq!(get(json!({})), None);
+}
+
 /// Eine leere `allow`-Liste erzeugt kein Paar — sonst würde `AGENTKIT_ALLOW=` gesetzt
 /// und eine leere Umgebungsvariable ließe sich nicht mehr von "nicht gesetzt" unterscheiden.
 #[test]
@@ -3461,6 +3518,225 @@ fn git_tools_work_in_subdirectory_repo() {
     assert!(ct.git_log("repo", 10, "").unwrap().contains("init"));
     // Sandbox-Ausbruch über dir bleibt ein weicher Fehler.
     assert!(ct.git_status("../..").unwrap().starts_with("ERROR:"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+// ------------------------------------------- glob_files/grep and .gitignore
+
+fn git_in(dir: &std::path::Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.email=test@example.com", "-c", "user.name=Test"])
+        .args(args)
+        .output()
+        .expect("git runs");
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+}
+
+/// A repository with nested rules, a negation, an ignored folder, a tracked
+/// file that an ignore pattern matches and an untracked file that none
+/// matches. Every file contains `NEEDLE`.
+fn gitignore_repo(name: &str) -> (std::path::PathBuf, ToolRegistry) {
+    let dir = std::env::temp_dir().join(format!("agentkit_gi_{name}_{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    let files = [
+        (".gitignore", "*.log\n!keep.log\nbuild/\n# NEEDLE\n"),
+        ("src/.gitignore", "*.tmp\n# NEEDLE\n"),
+        ("src/main.rs", "NEEDLE\n"),
+        ("src/cache.tmp", "NEEDLE\n"),
+        ("app.log", "NEEDLE\n"),
+        ("keep.log", "NEEDLE\n"),
+        ("tracked.log", "NEEDLE\n"),
+        ("build/out.txt", "NEEDLE\n"),
+        ("new.txt", "NEEDLE\n"),
+    ];
+    for (path, text) in files {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    git_in(&dir, &["init", "-q"]);
+    git_in(
+        &dir,
+        &["add", ".gitignore", "src/.gitignore", "src/main.rs"],
+    );
+    // Tracked means in the index; no commit, so no signing or commit hooks
+    // from the developer's global configuration take part.
+    git_in(&dir, &["add", "-f", "tracked.log"]);
+    let mut reg = ToolRegistry::new();
+    CodingTools::new(dir.to_str().unwrap(), false).register(&mut reg, None);
+    (dir, reg)
+}
+
+/// The file paths in a `glob_files` or `grep` result, sorted.
+fn result_paths(result: &str) -> Vec<String> {
+    let mut paths: Vec<String> = result
+        .lines()
+        .map(|line| line.split(':').next().unwrap().to_string())
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// Git decides: nested `.gitignore` files and negation apply, tracked files
+/// stay visible although a pattern matches them, untracked files that no
+/// pattern matches are found. Both tools see the same files.
+#[test]
+fn glob_and_grep_skip_files_git_ignores() {
+    let (dir, reg) = gitignore_repo("skip");
+    let expected = vec![
+        ".gitignore",
+        "keep.log",
+        "new.txt",
+        "src/.gitignore",
+        "src/main.rs",
+        "tracked.log",
+    ];
+    let glob = reg.call("glob_files", json!({"pattern": "**/*"})).unwrap();
+    assert_eq!(result_paths(&glob), expected, "{glob}");
+    let grep = reg.call("grep", json!({"pattern": "NEEDLE"})).unwrap();
+    assert_eq!(result_paths(&grep), expected, "{grep}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn include_ignored_brings_back_the_files_git_ignores() {
+    let (dir, reg) = gitignore_repo("include");
+    let args = |tool: &str| match tool {
+        "glob_files" => json!({"pattern": "**/*", "include_ignored": true}),
+        _ => json!({"pattern": "NEEDLE", "include_ignored": true}),
+    };
+    for tool in ["glob_files", "grep"] {
+        let result = reg.call(tool, args(tool)).unwrap();
+        let paths = result_paths(&result);
+        for ignored in ["app.log", "build/out.txt", "src/cache.tmp"] {
+            assert!(paths.contains(&ignored.to_string()), "{tool}: {result}");
+        }
+        assert_eq!(paths.len(), 9, "{tool}: {result}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A search below the repository root applies the same rules; a root that is
+/// ignored itself was named on purpose and is searched unfiltered.
+#[test]
+fn gitignore_applies_below_the_root_and_not_to_an_ignored_root() {
+    let (dir, reg) = gitignore_repo("subdir");
+    let src = reg
+        .call("grep", json!({"pattern": "NEEDLE", "path": "src"}))
+        .unwrap();
+    assert_eq!(
+        result_paths(&src),
+        vec!["src/.gitignore", "src/main.rs"],
+        "{src}"
+    );
+    let build = reg
+        .call("glob_files", json!({"pattern": "**/*", "path": "build"}))
+        .unwrap();
+    assert_eq!(result_paths(&build), vec!["build/out.txt"], "{build}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A file force-added below an ignored root does not make the root count as
+/// not ignored: the root is still searched unfiltered.
+#[test]
+fn a_tracked_file_below_an_ignored_root_keeps_it_unfiltered() {
+    let (dir, reg) = gitignore_repo("ignored_root_tracked");
+    std::fs::write(dir.join("build/keep.txt"), "NEEDLE\n").unwrap();
+    git_in(&dir, &["add", "-f", "build/keep.txt"]);
+    let build = reg
+        .call("glob_files", json!({"pattern": "**/*", "path": "build"}))
+        .unwrap();
+    assert_eq!(
+        result_paths(&build),
+        vec!["build/keep.txt", "build/out.txt"],
+        "{build}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A tracked file replaced by a folder in the work tree is listed by Git as a
+/// file; the ignore rules still apply inside the folder.
+#[test]
+fn a_tracked_file_replaced_by_a_folder_stays_filtered() {
+    let (dir, reg) = gitignore_repo("typechange");
+    std::fs::write(dir.join("config"), "NEEDLE\n").unwrap();
+    git_in(&dir, &["add", "config"]);
+    std::fs::remove_file(dir.join("config")).unwrap();
+    std::fs::create_dir(dir.join("config")).unwrap();
+    std::fs::write(dir.join("config/secret.log"), "NEEDLE\n").unwrap();
+    std::fs::write(dir.join("config/ok.txt"), "NEEDLE\n").unwrap();
+    let grep = reg
+        .call("grep", json!({"pattern": "NEEDLE", "glob": "config/**/*"}))
+        .unwrap();
+    assert_eq!(result_paths(&grep), vec!["config/ok.txt"], "{grep}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Git lists a nested repository as one entry; its files stay searchable.
+#[test]
+fn files_of_a_nested_repository_stay_visible() {
+    let (dir, reg) = gitignore_repo("nested");
+    let nested = dir.join("vendor/lib");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(nested.join("lib.rs"), "NEEDLE\n").unwrap();
+    git_in(&nested, &["init", "-q"]);
+    let grep = reg
+        .call("grep", json!({"pattern": "NEEDLE", "glob": "vendor/**/*"}))
+        .unwrap();
+    assert_eq!(result_paths(&grep), vec!["vendor/lib/lib.rs"], "{grep}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Outside a Git work tree nothing changes: a `.gitignore` there is not read.
+#[test]
+fn without_a_repository_gitignore_is_not_applied() {
+    let dir = std::env::temp_dir().join(format!("agentkit_gi_norepo_{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let inside_a_repo = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&dir)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if inside_a_repo {
+        // The temp directory belongs to a repository on this machine; the
+        // case under test cannot be set up here.
+        std::fs::remove_dir_all(&dir).ok();
+        return;
+    }
+    std::fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
+    std::fs::write(dir.join("app.log"), "NEEDLE\n").unwrap();
+    let mut reg = ToolRegistry::new();
+    CodingTools::new(dir.to_str().unwrap(), false).register(&mut reg, None);
+    let grep = reg.call("grep", json!({"pattern": "NEEDLE"})).unwrap();
+    assert_eq!(result_paths(&grep), vec!["app.log"], "{grep}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The Git filter runs without approval, so the repository configuration must
+/// not start a program through it (same hardening as the `git_*` tools).
+#[cfg(unix)]
+#[test]
+fn gitignore_filter_starts_no_program_from_the_repo_config() {
+    let (dir, reg) = gitignore_repo("fsmonitor");
+    let marker = dir.join("STARTED");
+    let mut config = std::fs::OpenOptions::new()
+        .append(true)
+        .open(dir.join(".git/config"))
+        .unwrap();
+    use std::io::Write;
+    let touch = format!("touch '{}'", marker.display());
+    writeln!(config, "[core]\n\tfsmonitor = \"{touch}; false\"").unwrap();
+    writeln!(config, "\tpager = \"{touch}; cat\"").unwrap();
+    drop(config);
+    let grep = reg.call("grep", json!({"pattern": "NEEDLE"})).unwrap();
+    assert!(grep.contains("src/main.rs"), "{grep}");
+    // The filter ran: without it the ignored `app.log` would be listed too.
+    assert!(!grep.contains("app.log"), "{grep}");
+    assert!(!marker.exists(), "git started a program from .git/config");
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -8918,4 +9194,591 @@ fn abgeschnittene_grosse_tool_argumente_bleiben_gueltiges_json() {
     assert!(gespeichert.len() < 20_000);
     let v: Value = serde_json::from_str(gespeichert).expect("gültiges JSON");
     assert!(v["truncated_arguments"].is_string());
+}
+
+// --------------------------------------------------------- Repository map
+
+#[test]
+fn repo_map_is_opt_in_and_reaches_the_model_as_a_read_only_tool() {
+    let (ws, _) = allow_read_workspace("map_agent");
+    std::fs::write(
+        ws.join("lib.rs"),
+        "// fn hidden()\n\npub(crate) async fn serve() {}\n",
+    )
+    .unwrap();
+    let mut tools = ToolRegistry::new();
+    let coding = CodingTools::new(ws.to_str().unwrap(), true);
+    coding.register(&mut tools, None);
+    assert!(!tools.has("repo_map"));
+    let coding = coding.with_repo_map(true);
+    let mut tools = ToolRegistry::new();
+    coding.register(&mut tools, Some(&["grep"]));
+    assert!(!tools.has("repo_map"));
+    coding.register(&mut tools, Some(&["repo_map"]));
+    let tools = tools.dry_run_blocking(|_| true);
+    assert_eq!(
+        tools.effect("repo_map"),
+        Some(agentkit::ToolEffect::ReadOnly)
+    );
+    let llm = Arc::new(FakeLlm::new(vec![
+        vec![Chunk::tool(0, "map", "repo_map", "{}")],
+        vec![Chunk::text("done")],
+    ]));
+    Agent::new(llm.clone(), tools).run("Where is serve defined?");
+    let seen = llm.seen_messages.lock().unwrap();
+    let result = seen[1].iter().find(|msg| msg["role"] == "tool").unwrap();
+    assert_eq!(result["content"], "lib.rs\n  3: pub(crate) async fn serve");
+    std::fs::remove_dir_all(ws.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn repo_map_preserves_spaces_in_literal_heading_queries() {
+    let (ws, _) = allow_read_workspace("map_spaces");
+    std::fs::write(ws.join("guide.md"), "# APIs\n## API guide\n# New API").unwrap();
+    let mut tools = ToolRegistry::new();
+    CodingTools::new(ws.to_str().unwrap(), false)
+        .with_repo_map(true)
+        .register(&mut tools, None);
+    let lookup = |query: &str| tools.call("repo_map", json!({"query":query})).unwrap();
+    assert_eq!(lookup("API "), "guide.md\n  2: ## API guide");
+    assert_eq!(lookup(" api"), "guide.md\n  3: # New API");
+    assert_eq!(lookup(" "), "guide.md\n  2: ## API guide\n  3: # New API");
+    std::fs::remove_dir_all(ws.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn repo_map_orders_files_and_filters_names_without_matching_bodies() {
+    let (ws, _) = allow_read_workspace("map_names");
+    std::fs::create_dir(ws.join("src")).unwrap();
+    for (file, source) in [
+        (
+            "src/api.py",
+            "\u{feff}class API:\r\n    async def lookup(self): pass",
+        ),
+        (
+            "src/app.tsx",
+            "export interface Options {}\nexport const run = lookup();",
+        ),
+        ("src/README.md", "# Usage\n## Lookup examples"),
+        ("main.go", "func (db *DB) Lookup() {}"),
+        ("other.txt", "def lookup(): pass"),
+    ] {
+        std::fs::write(ws.join(file), source).unwrap();
+    }
+    let mut tools = ToolRegistry::new();
+    CodingTools::new(ws.to_str().unwrap(), false)
+        .with_repo_map(true)
+        .register(&mut tools, None);
+    let map = |args| tools.call("repo_map", args).unwrap();
+    let expected = "main.go\n  1: func (db *DB) Lookup\nsrc/README.md\n  2: ## Lookup examples\nsrc/api.py\n  2: async def lookup";
+    assert_eq!(map(json!({"query":"LOOKup"})), expected);
+    assert_eq!(
+        map(json!({"path":"src","glob":"*.tsx"})),
+        "src/app.tsx\n  1: export interface Options\n  2: export const run"
+    );
+    std::fs::write(ws.join("src/api.py"), "class New:\n    pass").unwrap();
+    assert_eq!(
+        map(json!({"path":"src/api.py","glob":"*.py"})),
+        "src/api.py\n  1: class New"
+    );
+    assert!(map(json!({"query":"[.*"})).contains("No matching"));
+    std::fs::remove_dir_all(ws.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn repo_map_respects_git_and_fixed_ignores_and_skips_non_source_files() {
+    let (dir, mut tools) = gitignore_repo("map");
+    CodingTools::new(dir.to_str().unwrap(), false)
+        .with_repo_map(true)
+        .register(&mut tools, Some(&["repo_map"]));
+    std::fs::create_dir(dir.join("target")).unwrap();
+    std::fs::write(dir.join("target/temp.rs"), "fn generated() {}").unwrap();
+    std::fs::write(dir.join("build/temp.rs"), "fn ignored() {}").unwrap();
+    std::fs::write(dir.join("binary.rs"), "fn binary() {}\n\0").unwrap();
+    std::fs::write(dir.join("invalid.rs"), b"fn invalid() {}\n\xff").unwrap();
+    std::fs::File::create(dir.join("large.rs"))
+        .unwrap()
+        .set_len(2 * 1024 * 1024 + 1)
+        .unwrap();
+    std::fs::write(dir.join("src/main.rs"), "fn visible() {}").unwrap();
+    let map = |args| tools.call("repo_map", args).unwrap();
+    assert_eq!(
+        map(json!({})),
+        "(Skipped files over 2 MiB: 1)\nsrc/main.rs\n  1: fn visible"
+    );
+    assert_eq!(map(json!({"include_ignored":true})), "(Skipped files over 2 MiB: 1)\nbuild/temp.rs\n  1: fn ignored\nsrc/main.rs\n  1: fn visible");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn repo_map_checks_sandbox_and_uses_absolute_paths_in_read_roots() {
+    let (ws, ext) = allow_read_workspace("map_roots");
+    let file = ext.join("external.js");
+    std::fs::write(&file, "export function external() {}").unwrap();
+    let mut tools = ToolRegistry::new();
+    let coding = CodingTools::new(ws.to_str().unwrap(), false).with_repo_map(true);
+    coding.register(&mut tools, None);
+    assert!(tools
+        .call("repo_map", json!({"path": "../extern"}))
+        .is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&ext, ws.join("link")).unwrap();
+        assert!(tools.call("repo_map", json!({"path":"link"})).is_err());
+        assert!(!tools
+            .call("repo_map", json!({}))
+            .unwrap()
+            .contains("external"));
+    }
+    let mut allowed = ToolRegistry::new();
+    coding
+        .with_read_roots(vec![ext.display().to_string()])
+        .register(&mut allowed, None);
+    let result = allowed.call("repo_map", json!({"path":ext})).unwrap();
+    assert!(
+        result.ends_with("external.js\n  1: export function external"),
+        "{result}"
+    );
+    assert!(std::path::Path::new(result.lines().next().unwrap()).is_absolute());
+    std::fs::remove_dir_all(ws.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn repo_map_limits_overviews_but_can_find_later_symbols() {
+    let (ws, _) = allow_read_workspace("map_budget");
+    let text: String = (0..100).map(|i| format!("fn café_{i}() {{}}\n")).collect();
+    std::fs::write(ws.join("a.rs"), text).unwrap();
+    std::fs::write(ws.join("b.rs"), "pub struct Other;").unwrap();
+    let mut tools = ToolRegistry::new();
+    CodingTools::new(ws.to_str().unwrap(), false)
+        .with_repo_map(true)
+        .register(&mut tools, None);
+    let map = |args| tools.call("repo_map", args).unwrap();
+    let overview = map(json!({}));
+    assert!(overview.contains("more in this file"));
+    assert!(!overview.contains("café_99"));
+    assert!(overview.contains("pub struct Other"));
+    assert_eq!(map(json!({"query":"CAFÉ_99"})), "a.rs\n  100: fn café_99");
+    assert!(map(json!({"path":"a.rs"})).ends_with("100: fn café_99"));
+    let small = map(json!({"path":"a.rs","max_chars":256}));
+    assert!(small.chars().count() <= 256 && small.contains("Map truncated"));
+    assert!(map(json!({"max_chars":0})).starts_with("ERROR:"));
+    assert!(map(json!({"path":123})).starts_with("ERROR:"));
+    std::fs::remove_dir_all(ws.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn repo_map_opt_in_reaches_builtin_roles_without_widening_overrides() {
+    // Keep the environment change local to this test, even under parallel runs.
+    if std::env::var("AGENTKIT_REPO_MAP").as_deref() != Ok("1") {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "repo_map_opt_in_reaches_builtin_roles_without_widening_overrides",
+            ])
+            .env("AGENTKIT_REPO_MAP", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let (ws, roles_dir) = allow_read_workspace("map_roles");
+    std::fs::write(
+        roles_dir.join("reviewer.md"),
+        "---\nname: reviewer\ndescription: Check files\ntools: read_file\n---\nRead only.",
+    )
+    .unwrap();
+    let cfg = agentkit::CodingAgentConfig {
+        workspace: ws.to_str().unwrap(),
+        strategy: Strategy::Plain,
+        max_steps: 4,
+        skills: None,
+        agents: roles_dir.to_str(),
+        agents_only: false,
+        protect_paths: &[],
+        allow_read: &[],
+        memory: None,
+        subagents: true,
+        system: None,
+        tool_system: None,
+        verify: false,
+        shell_timeout: 5,
+        dry_run: true,
+        extra_tools: None,
+        helper_ctx_budget: None,
+        project_instructions: false,
+    };
+    let (agent, _, _, roles, base, _) = agentkit::build_coding_agent(
+        Arc::new(FakeLlm::new(vec![])),
+        &cfg,
+        Arc::new(|_| false),
+        Arc::new(agentkit::McpHub::empty()),
+    );
+    assert!(agent.tools.has("repo_map") && base.has("repo_map"));
+    let allowed = |name: &str| {
+        roles
+            .iter()
+            .find(|r| r.name == name)
+            .unwrap()
+            .tools
+            .as_ref()
+            .unwrap()
+    };
+    assert!(allowed("explorer").iter().any(|tool| tool == "repo_map"));
+    assert_eq!(allowed("reviewer"), &["read_file"]);
+    std::fs::remove_dir_all(ws.parent().unwrap()).unwrap();
+}
+
+/// Issue #277: a subdirectory's `AGENTS.md` reaches the agent with the first
+/// tool result below it, but only where the workspace file's prose would:
+/// not under `--no-project-instructions` and not under an own `--system`.
+#[test]
+fn nested_agents_md_follows_the_project_instructions() {
+    let dir = std::env::temp_dir().join(format!("agentkit_nested_wiring_{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub").join("AGENTS.md"), "NESTED RULE").unwrap();
+    std::fs::write(dir.join("sub").join("a.txt"), "alpha").unwrap();
+    let ws = dir.to_str().unwrap();
+
+    let read = |system: Option<&str>, project_instructions: bool| {
+        let cfg = agentkit::CodingAgentConfig {
+            workspace: ws,
+            strategy: Strategy::Plain,
+            max_steps: 4,
+            skills: None,
+            agents: None,
+            agents_only: false,
+            protect_paths: &[],
+            allow_read: &[],
+            memory: None,
+            subagents: false,
+            system,
+            tool_system: None,
+            verify: false,
+            shell_timeout: 5,
+            dry_run: false,
+            extra_tools: None,
+            helper_ctx_budget: None,
+            project_instructions,
+        };
+        let (agent, ..) = agentkit::build_coding_agent(
+            Arc::new(FakeLlm::new(vec![])),
+            &cfg,
+            Arc::new(|_: &str| true),
+            Arc::new(agentkit::McpHub::empty()),
+        );
+        agent
+            .tools
+            .call("read_file", serde_json::json!({"path": "sub/a.txt"}))
+            .unwrap()
+    };
+
+    // Unless someone turned it off in the environment of this test run.
+    if std::env::var_os(agentkit::NESTED_INSTRUCTIONS_ENV).is_none() {
+        assert!(read(None, true).contains("NESTED RULE"));
+    }
+    assert!(!read(None, false).contains("NESTED RULE"));
+    assert!(!read(Some("own instructions"), true).contains("NESTED RULE"));
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Issue #277: after `/clear` (and a rewind or compaction) the note may be
+/// gone from the context, so the next read below the directory brings it
+/// back.
+#[test]
+fn nested_agents_md_comes_back_after_a_conversation_reset() {
+    let dir = std::env::temp_dir().join(format!("agentkit_nested_reset_{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub").join("AGENTS.md"), "NESTED RULE").unwrap();
+    std::fs::write(dir.join("sub").join("a.txt"), "alpha").unwrap();
+    let mut tools = agentkit::ToolRegistry::new();
+    agentkit::CodingTools::new(dir.to_str().unwrap(), false)
+        .with_nested_instructions(true)
+        .register(&mut tools, None);
+    let mut agent = agentkit::Agent::new(Arc::new(FakeLlm::new(vec![])), tools);
+    let read = |agent: &agentkit::Agent| {
+        agent
+            .tools
+            .call("read_file", serde_json::json!({"path": "sub/a.txt"}))
+            .unwrap()
+    };
+
+    assert!(read(&agent).contains("NESTED RULE"));
+    assert!(!read(&agent).contains("NESTED RULE"));
+    agent.reset_conversation().unwrap();
+    assert!(read(&agent).contains("NESTED RULE"));
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Thinking chunks become `thinking_delta` events in stream order, before the
+/// answer, with the run's envelope. They are shown only: neither the final
+/// answer nor the history carries them.
+#[test]
+fn thinking_is_emitted_but_never_kept() {
+    let llm = Arc::new(FakeLlm::new(vec![vec![
+        Chunk::thinking("Weighing "),
+        Chunk::thinking("options."),
+        Chunk::thinking(""),
+        Chunk::text("Done."),
+    ]]));
+    let mut agent = Agent::builder(llm).strategy(Strategy::Plain).build();
+    let bus = EventBus::new();
+    let rx = bus.subscribe();
+    let answer = agent.run_on_bus("decide", &bus, 3, None, "lead");
+
+    assert_eq!(answer, "Done.");
+    let streamed: Vec<(String, String)> = rx
+        .try_iter()
+        .filter_map(|ev| {
+            assert_eq!((ev.task_id, ev.source.as_str()), (3, "lead"), "{ev:?}");
+            if ev.etype == agentkit::THINKING_DELTA {
+                assert!(ev.text().is_none());
+                let text = ev.thinking_text().expect("thinking event carries text");
+                return Some((ev.etype.to_string(), text.to_string()));
+            }
+            match ev.data {
+                EventData::TextDelta(t) => Some((ev.etype.to_string(), t)),
+                _ => None,
+            }
+        })
+        .collect();
+    let thinking = agentkit::THINKING_DELTA.to_string();
+    assert_eq!(
+        streamed,
+        [
+            (thinking.clone(), "Weighing ".to_string()),
+            (thinking, "options.".to_string()),
+            (TEXT_DELTA.to_string(), "Done.".to_string()),
+        ],
+        "empty thinking chunks are dropped"
+    );
+    let history = serde_json::to_string(&agent.memory.messages).unwrap();
+    assert!(!history.contains("Weighing"), "{history}");
+}
+
+/// Registry with one `echo` tool, for the context record tests below.
+fn echo_registry() -> ToolRegistry {
+    let mut tools = ToolRegistry::new();
+    tools.add(
+        "echo",
+        "Returns the text.",
+        json!({"type": "object", "properties": {"text": {"type": "string"}}}),
+        |a: Value| Ok(a["text"].as_str().unwrap_or("").to_string()),
+    );
+    tools
+}
+
+/// All context records on `q`, in order.
+fn context_records(q: &std::sync::mpsc::Receiver<AgentEvent>) -> Vec<Value> {
+    let mut records = Vec::new();
+    while let Ok(ev) = q.try_recv() {
+        if let EventData::Structured { kind, payload } = &ev.data {
+            if kind == agentkit::CONTEXT_SNAPSHOT {
+                records.push(payload.clone());
+            }
+        }
+    }
+    records
+}
+
+/// Checks the report of every record against a full count over the history a
+/// trace reader rebuilds from the records (appending at `messages_from`).
+fn assert_reports_match_full_count(records: &[Value]) {
+    let mut history: Vec<Value> = Vec::new();
+    for (i, record) in records.iter().enumerate() {
+        history.truncate(record["messages_from"].as_u64().unwrap() as usize);
+        history.extend(record["messages"].as_array().unwrap().iter().cloned());
+        assert_eq!(
+            history.len() as u64,
+            record["messages_total"].as_u64().unwrap()
+        );
+        let mut fresh = Agent::builder(Arc::new(FakeLlm::new(vec![])))
+            .tools(echo_registry())
+            .strategy(Strategy::Plain)
+            .build();
+        fresh.memory = ShortTermMemory::new(None);
+        for m in &history {
+            fresh.memory.add(m.clone());
+        }
+        let full = serde_json::to_value(agentkit::context_report(&fresh)).unwrap();
+        assert_eq!(
+            record["report"], full,
+            "record {i}: report differs from a full count"
+        );
+    }
+}
+
+/// The record counts only the new messages for its report (#313). Across
+/// runs and a rewind, every report still equals a full count of the history.
+#[test]
+fn context_record_report_matches_a_full_count() {
+    let bus = EventBus::new();
+    let q = bus.subscribe();
+    let llm = Arc::new(FakeLlm::new(vec![
+        vec![Chunk::tool(0, "c1", "echo", "{\"text\": \"one\"}")],
+        vec![Chunk::text("first answer")],
+        vec![Chunk::text("second answer")],
+        vec![Chunk::tool(0, "c2", "echo", "{\"text\": \"three\"}")],
+        vec![Chunk::text("third answer")],
+    ]));
+    let mut agent = Agent::builder(llm)
+        .tools(echo_registry())
+        .strategy(Strategy::Plain)
+        .build();
+
+    agent.run_on_bus("first question", &bus, -1, None, "");
+    agent.run_on_bus("second question", &bus, -1, None, "");
+    assert!(matches!(
+        agent.rewind_to_turn(2),
+        agentkit::RewindOutcome::Done(_)
+    ));
+    agent.run_on_bus("third question", &bus, -1, None, "");
+
+    let records = context_records(&q);
+    assert_eq!(records.len(), 8);
+    // The rewind made the next record start over.
+    assert_eq!(records[5]["messages_from"], 0);
+    assert_reports_match_full_count(&records);
+}
+
+/// A history taken over with `adopt_history` replaces the old one: the next
+/// record sends all of it, and its report counts the new history only.
+#[test]
+fn context_record_after_adopt_history_sends_the_whole_history() {
+    let bus = EventBus::new();
+    let q = bus.subscribe();
+    let llm = Arc::new(FakeLlm::new(vec![
+        vec![Chunk::text("first answer")],
+        vec![Chunk::text("second answer")],
+    ]));
+    let mut agent = Agent::builder(llm)
+        .tools(echo_registry())
+        .strategy(Strategy::Plain)
+        .build();
+    agent.run_on_bus("first question", &bus, -1, None, "");
+
+    let mut loaded = ShortTermMemory::new(None);
+    for i in 0..6 {
+        loaded.add_user(&format!("loaded question {i} with some more text"));
+        loaded.add(json!({"role": "assistant", "content": format!("loaded answer {i}")}));
+    }
+    agent.adopt_history(loaded);
+    agent.run_on_bus("second question", &bus, -1, None, "");
+
+    let records = context_records(&q);
+    assert_eq!(records.len(), 4);
+    assert_eq!(records[2]["messages_from"], 0);
+    assert_eq!(records[2]["messages_total"], 13);
+    assert_reports_match_full_count(&records);
+}
+
+/// `/compact` rewrites the history: the next record sends all of it, and its
+/// report counts the compacted history, not the old one. Three turns, so the
+/// compacted history plus the next question is as long as the traced one:
+/// only the reset in `compact_now` makes that record start over.
+#[test]
+fn context_record_after_compact_now_sends_the_whole_history() {
+    let bus = EventBus::new();
+    let q = bus.subscribe();
+    let llm = Arc::new(FakeLlm::new(
+        (0..4)
+            .map(|i| vec![Chunk::text(&format!("answer {i}"))])
+            .collect(),
+    ));
+    let mut agent = Agent::builder(llm)
+        .tools(echo_registry())
+        .strategy(Strategy::Plain)
+        .build();
+    for i in 0..3 {
+        agent.run_on_bus(&format!("question {i}"), &bus, -1, None, "");
+    }
+    let traced = agent.memory.messages.len();
+    assert!(agent.compact_now(None), "nothing was compacted");
+    assert!(
+        agent.memory.messages.len() + 1 >= traced,
+        "the compacted history is too short to need the reset"
+    );
+    agent.run_on_bus("question 3", &bus, -1, None, "");
+
+    let records = context_records(&q);
+    assert_eq!(records.len(), 8);
+    assert_eq!(records[6]["messages_from"], 0);
+    assert_reports_match_full_count(&records);
+}
+
+/// `memory` is a public field: a message edited between runs must show in
+/// the report of the next run, although the history did not get shorter.
+#[test]
+fn context_record_report_counts_a_history_edited_between_runs() {
+    let bus = EventBus::new();
+    let q = bus.subscribe();
+    let llm = Arc::new(FakeLlm::new(vec![
+        vec![Chunk::text("first answer")],
+        vec![Chunk::text("second answer")],
+    ]));
+    let mut agent = Agent::builder(llm)
+        .tools(echo_registry())
+        .strategy(Strategy::Plain)
+        .build();
+    agent.run_on_bus("first question", &bus, -1, None, "");
+    let first = agent
+        .memory
+        .messages
+        .iter()
+        .position(|m| m["role"] == "user")
+        .unwrap();
+    agent.memory.messages[first]["content"] = json!("a much longer first question ".repeat(50));
+    agent.run_on_bus("second question", &bus, -1, None, "");
+
+    let records = context_records(&q);
+    let full = serde_json::to_value(agentkit::context_report(&agent)).unwrap();
+    assert_eq!(records.last().unwrap()["report"], full);
+}
+
+/// With ctxman, `/compact` compacts ctxman's segments and leaves the history
+/// as it is: the next record goes on with the new messages instead of sending
+/// the whole history again.
+#[cfg(feature = "ctxman")]
+#[test]
+fn context_record_after_ctxman_compact_now_sends_only_new_messages() {
+    let bus = EventBus::new();
+    let q = bus.subscribe();
+    let llm = Arc::new(FakeLlm::new(
+        (0..8)
+            .map(|i| vec![Chunk::text(&format!("answer {i}"))])
+            .collect(),
+    ));
+    let dir = std::env::temp_dir().join(format!("agentkit_ctx_record_{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    let mut cfg = agentkit::ManagedContextConfig::new(dir.clone());
+    cfg.budget_tokens = 100_000;
+    cfg.policy_overlay = Some(json!({"tokenizer": "heuristic"}));
+    let ctx = agentkit::ManagedContext::new(cfg, llm.clone()).unwrap();
+    let mut agent = Agent::builder(llm)
+        .system("Test system")
+        .managed_context(ctx)
+        .retry_backoff_ms(0)
+        .build();
+    for i in 0..6 {
+        let question = format!("question {i}: {}", "z".repeat(800));
+        agent.run_on_bus(&question, &bus, -1, None, "");
+    }
+    let traced = agent.memory.messages.len();
+    assert!(agent.compact_now(None), "nothing was compacted");
+    assert_eq!(
+        agent.memory.messages.len(),
+        traced,
+        "ctxman left the history"
+    );
+    agent.run_on_bus("last question", &bus, -1, None, "");
+
+    let records = context_records(&q);
+    let first_after = &records[records.len() - 2];
+    assert_eq!(first_after["messages_from"], traced);
+    std::fs::remove_dir_all(&dir).ok();
 }

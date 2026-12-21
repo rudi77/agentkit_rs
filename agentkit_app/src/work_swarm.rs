@@ -26,16 +26,17 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentkit::{
-    builtin_roles, AgentEvent, ApproveFn, Cancel, CodingTools, EventBus, EventData, Llm, Strategy,
-    CODING_TOKEN_BUDGET, TOOL_RESULT,
+    app::coding_tools_and_roles, AgentEvent, ApproveFn, Cancel, CodingTools, EventData, Llm,
+    Strategy, CODING_TOKEN_BUDGET, TOOL_RESULT,
 };
 use agentkit_swarm::{
     build_member_tools, forward_swarm_events, CompletionPolicy, CompletionReason, SwarmBuilder,
     SwarmLimits,
 };
+use agentkit_work::executor::AttemptEvents;
 use agentkit_work::{
     register_work_tools, AgentExecutor, AgentWorkPackage, CodingAgentExecutor, ExecutorKind,
-    WorkStore, WorkToolCtx,
+    PeerReviewRequest, WorkStore, WorkToolCtx,
 };
 
 /// Protokoll-Fragment für jedes Schwarm-Mitglied. Eigenständig statt aus
@@ -183,6 +184,24 @@ impl AgentExecutor for SwarmWorkExecutor {
         // diesem Callback) greift während der ganzen Schwarm-Laufzeit.
         on_event: &mut dyn FnMut(&AgentEvent),
     ) -> Result<String, String> {
+        self.execute_with_events(
+            pkg,
+            ctx,
+            store,
+            AttemptEvents {
+                progress: on_event,
+                trace: None,
+            },
+        )
+    }
+
+    fn execute_with_events(
+        &self,
+        pkg: &AgentWorkPackage,
+        ctx: WorkToolCtx,
+        store: Arc<WorkStore>,
+        mut events: AttemptEvents<'_>,
+    ) -> Result<String, String> {
         let template = match &pkg.item.executor {
             ExecutorKind::Swarm { template } => template.clone(),
             ExecutorKind::SingleAgent => {
@@ -214,9 +233,8 @@ impl AgentExecutor for SwarmWorkExecutor {
         .with_guardrails(guardrails)
         // Unter Git-Isolation liegen die Artefakte der Vorgänger außerhalb des
         // Worktrees — dieselbe Lese-Wurzel wie beim Einzelagenten.
-        .with_read_roots(pkg.read_roots.clone())
-        .with_hooks(agentkit::Hooks::from_env());
-        let roles = builtin_roles();
+        .with_read_roots(pkg.read_roots.clone());
+        let (coding, roles) = coding_tools_and_roles(coding);
         let limits = SwarmLimits::default();
 
         // Befund 2 der Handprobe: die Laufzeitgrenze kommt aus dem Budget des
@@ -234,10 +252,9 @@ impl AgentExecutor for SwarmWorkExecutor {
         // ein Schwarm-Item nie unbegrenzt läuft.
         let max_runtime_secs = swarm_item_max_runtime_secs(pkg.remaining_wall_secs);
 
-        // Der Bus, über den die Mitglieder ihre Ereignisse zurückgeben. Vor dem
-        // Start abonnieren — ein Subscriber sieht nur, was NACH ihm publiziert
-        // wird (siehe `agentkit::EventBus::subscribe`).
-        let bus = EventBus::new();
+        // Subscribe before starting the members to capture their first turn.
+        let bus = events.bus();
+        let mut on_event = |ev: &AgentEvent| events.publish(ev);
         let member_events = bus.subscribe();
 
         let mut builder = SwarmBuilder::new(&format!("work-{}-{}", pkg.item.id, ctx.attempt_id))
@@ -399,12 +416,15 @@ impl AgentExecutor for SwarmWorkExecutor {
                 "{}\n\n(Schwarm-Konsens: {approvals} Zustimmung(en))",
                 proposal.content
             )),
-            // Beide Limits laufen über denselben Sentinel wie ein
-            // Einzelagent am Schrittlimit (`runner::record_failure` mit
-            // `FailureKind::MaxSteps`) — ein bindender Verhaltenskontrakt des
-            // Kerns, den dieser Executor nutzt statt eine eigene
-            // Fehlerklassifikation zu erfinden.
-            CompletionReason::MessageLimitReached | CompletionReason::MaxRuntimeReached => {
+            // All limits go through the same sentinel as a single agent at
+            // its step limit (`runner::record_failure` with
+            // `FailureKind::MaxSteps`): a binding behaviour contract of the
+            // core that this executor uses instead of inventing its own
+            // failure classification.
+            CompletionReason::MessageLimitReached
+            | CompletionReason::MaxRuntimeReached
+            | CompletionReason::TokenLimitReached { .. }
+            | CompletionReason::ModelCallLimitReached { .. } => {
                 Ok(abgeliefert(&ctx).unwrap_or_else(|| "(max_steps erreicht)".to_string()))
             }
             // Leerlauf ist der Hänge-Schutz des Schwarms: die Mitglieder sind
@@ -469,9 +489,27 @@ impl AgentExecutor for DispatchingExecutor {
         store: Arc<WorkStore>,
         on_event: &mut dyn FnMut(&AgentEvent),
     ) -> Result<String, String> {
+        self.execute_with_events(
+            pkg,
+            ctx,
+            store,
+            AttemptEvents {
+                progress: on_event,
+                trace: None,
+            },
+        )
+    }
+
+    fn execute_with_events(
+        &self,
+        pkg: &AgentWorkPackage,
+        ctx: WorkToolCtx,
+        store: Arc<WorkStore>,
+        mut events: AttemptEvents<'_>,
+    ) -> Result<String, String> {
         match (&pkg.item.executor, &self.swarm) {
             (ExecutorKind::Swarm { .. }, Some(swarm_executor)) => {
-                swarm_executor.execute(pkg, ctx, store, on_event)
+                swarm_executor.execute_with_events(pkg, ctx, store, events)
             }
             (ExecutorKind::Swarm { template }, None) => {
                 // Ehrliche Degradation statt Abbruch. Die Note-Naht dafür ist
@@ -482,7 +520,7 @@ impl AgentExecutor for DispatchingExecutor {
                 // auswertet (wie der Test dieses Moduls), sieht die Meldung
                 // immer. `agentkit_work` musste dafür nichts Neues anbieten:
                 // dieser Kanal existiert schon seit Phase 3.
-                on_event(&AgentEvent::new(
+                events.publish(&AgentEvent::new(
                     TOOL_RESULT,
                     EventData::ToolResult {
                         name: "work_dispatch".to_string(),
@@ -492,9 +530,11 @@ impl AgentExecutor for DispatchingExecutor {
                         ),
                     },
                 ));
-                self.single.execute(pkg, ctx, store, on_event)
+                self.single.execute_with_events(pkg, ctx, store, events)
             }
-            (ExecutorKind::SingleAgent, _) => self.single.execute(pkg, ctx, store, on_event),
+            (ExecutorKind::SingleAgent, _) => {
+                self.single.execute_with_events(pkg, ctx, store, events)
+            }
         }
     }
 
@@ -503,6 +543,16 @@ impl AgentExecutor for DispatchingExecutor {
     /// Weiterleitung griffe der ablehnende Default des Traits.
     fn approve_verify_command(&self, command: &str) -> Result<(), String> {
         self.single.approve_verify_command(command)
+    }
+
+    /// A peer review is always one single agent, also for a swarm item:
+    /// without this forwarding the refusing default of the trait would apply.
+    fn peer_review(
+        &self,
+        req: &PeerReviewRequest,
+        on_event: &mut dyn FnMut(&AgentEvent),
+    ) -> Result<String, String> {
+        self.single.peer_review(req, on_event)
     }
 }
 

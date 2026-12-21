@@ -18,6 +18,7 @@ use std::sync::{Arc, Mutex};
 // vergleichbar bleibt.
 pub const STEP: &str = "step"; // ein neuer Loop-Schritt beginnt
 pub const TEXT_DELTA: &str = "text_delta"; // ein Stück der Antwort (Streaming-Token)
+pub const THINKING_DELTA: &str = "thinking_delta"; // a piece of the model's thinking/reasoning (no Python counterpart)
 pub const TOOL_CALL: &str = "tool_call"; // Agent ruft ein Tool auf
 pub const TOOL_RESULT: &str = "tool_result"; // Ergebnis eines Tools
 pub const PLAN: &str = "plan"; // der Agent hat seinen Plan / seine Todo-Liste aktualisiert
@@ -29,6 +30,11 @@ pub const DONE: &str = "done"; // Auftrag komplett abgearbeitet (auch nach Abbru
 pub const STRUCTURED: &str = "structured"; // strukturierte Nutzlast eines Frontends/Erweiterungs-Crates
 pub const TOKEN_USAGE: &str = "token_usage"; // gemessener Verbrauch eines Modell-Calls (kein Python-Pendant)
 pub const BACKGROUND_RESULT: &str = "background_result"; // Ergebnis eines Hintergrund-Sub-Agenten eingespielt (kein Python-Pendant)
+
+/// Configuration at the start of a traced run, before its first step.
+pub const RUN_MANIFEST: &str = "run_manifest";
+/// Outcome and elapsed time of the same run, immediately before `done`.
+pub const RUN_OUTCOME: &str = "run_outcome";
 
 /// `kind` des Kontext-Datensatzes, den [`crate::Agent::run_on_bus`] am Ende
 /// jedes Laufs veröffentlicht: „was steht im Kontext DIESES Agenten".
@@ -52,6 +58,23 @@ pub const CTX_EVENTS: &str = "ctx_events";
 /// not a new event type - the `type` strings are a contract; the CLI and the
 /// TUI show the record as one line.
 pub const CONNECT_RETRY: &str = "connect_retry";
+
+/// Emitted before trying another model on overload. `model` is the next
+/// model's display label. No provider response body is included.
+pub const MODEL_FALLBACK: &str = "model_fallback";
+
+/// A queued user message entered the history before a model step (`{"text": ...}`).
+pub const USER_MESSAGE: &str = "user_message";
+
+/// Render a switch notice on one terminal line. A project .env can supply
+/// the label, so keep control characters out of the terminal.
+pub fn model_fallback_line(payload: &Value) -> Option<String> {
+    let model = payload
+        .get("model")?
+        .as_str()?
+        .replace(char::is_control, "�");
+    Some(format!("Model overloaded, trying {model}"))
+}
 
 /// The one status line for a [`CONNECT_RETRY`] payload (CLI and TUI share it):
 /// that the connection failed, how long the next pause is and how much of the
@@ -138,6 +161,17 @@ pub enum EventData {
     None,
 }
 
+impl EventData {
+    /// Keep exhaustive matches on the public enum compatible. Thinking uses
+    /// its own event type and a structured payload so answer consumers ignore it.
+    pub fn thinking_delta(text: String) -> Self {
+        Self::Structured {
+            kind: THINKING_DELTA.into(),
+            payload: Value::String(text),
+        }
+    }
+}
+
 /// Ein typisiertes Agenten-Event (entspricht `AgentEvent` aus Python).
 #[derive(Debug, Clone, PartialEq, Serialize)]
 pub struct AgentEvent {
@@ -158,17 +192,18 @@ pub struct AgentEvent {
     /// Leer bei allem, was nicht zu einem Tool-Aufruf gehört.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub call_id: String,
+    /// Elapsed milliseconds for one tool invocation (`tool_result`) or
+    /// since run start (`final`, `done`). Zero includes sub-millisecond calls.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub duration_ms: Option<u64>,
+    /// Process-local identity shared by events of one traced agent invocation.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<u64>,
 }
 
 impl AgentEvent {
     pub fn new(etype: &'static str, data: EventData) -> Self {
-        AgentEvent {
-            etype,
-            data,
-            task_id: -1,
-            source: String::new(),
-            call_id: String::new(),
-        }
+        Self::with_meta(etype, data, -1, String::new())
     }
 
     pub fn with_meta(etype: &'static str, data: EventData, task_id: i64, source: String) -> Self {
@@ -178,7 +213,14 @@ impl AgentEvent {
             task_id,
             source,
             call_id: String::new(),
+            duration_ms: None,
+            run_id: None,
         }
+    }
+
+    pub(crate) fn with_duration(mut self, duration: std::time::Duration) -> Self {
+        self.duration_ms = Some(duration.as_millis() as u64);
+        self
     }
 
     /// Die Korrelations-ID setzen (Builder, damit die bestehenden
@@ -201,6 +243,19 @@ impl AgentEvent {
             task_id,
             source.to_string(),
         )
+    }
+
+    /// Visible thinking from this agent or a helper. It never contributes to
+    /// [`Self::text`], the final answer or the conversation history.
+    pub fn thinking_text(&self) -> Option<&str> {
+        match &self.data {
+            EventData::Structured { kind, payload }
+                if self.etype == THINKING_DELTA && kind == THINKING_DELTA =>
+            {
+                payload.as_str()
+            }
+            _ => None,
+        }
     }
 
     /// Bequemer Zugriff auf den finalen/abschließenden Text, falls vorhanden.
@@ -228,6 +283,8 @@ pub struct EventBus {
     /// eines Sub-Agenten) fehlten, und jedes weitere Frontend bräuchte seine
     /// eigene Verdrahtung.
     trace: Option<Arc<crate::trace::TraceWriter>>,
+    run_manifests: bool,
+    run_id: Option<u64>,
 }
 
 impl EventBus {
@@ -239,8 +296,34 @@ impl EventBus {
     pub fn with_trace(trace: Arc<crate::trace::TraceWriter>) -> Self {
         EventBus {
             trace: Some(trace),
+            ..Self::with_run_manifests()
+        }
+    }
+
+    /// Include run boundaries when a subscriber forwards events to a trace
+    /// after adding its own metadata, such as a work item and attempt ID.
+    pub fn with_run_manifests() -> Self {
+        Self {
+            run_manifests: true,
             ..Self::default()
         }
+    }
+
+    /// Separate buses can write to one trace (parallel CLI jobs). A clone
+    /// keeps its own ID so helpers cannot overwrite their parent's identity.
+    pub(crate) fn for_run(&self) -> Self {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        static NEXT: AtomicU64 = AtomicU64::new(1);
+        Self {
+            run_id: self
+                .run_manifests
+                .then(|| NEXT.fetch_add(1, Ordering::Relaxed)),
+            ..self.clone()
+        }
+    }
+
+    pub(crate) fn run_id(&self) -> Option<u64> {
+        self.run_id
     }
 
     /// Keep the role before ':' for ACP and put the counter near the front
@@ -280,7 +363,8 @@ impl EventBus {
     }
 
     /// Event an alle aktuellen Subscriber verteilen (und mitschreiben).
-    pub fn publish(&self, event: AgentEvent) {
+    pub fn publish(&self, mut event: AgentEvent) {
+        event.run_id = event.run_id.or(self.run_id);
         if let Some(trace) = &self.trace {
             trace.write_event(&event);
         }

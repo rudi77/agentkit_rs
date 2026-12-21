@@ -22,10 +22,10 @@
 //! agentkit-work klassifizieren daran.
 
 use crate::agent::{
-    stopped, Agent, Cancel, Strategy, ABGEBROCHEN, KEINE_ANTWORT, MAX_STEPS_ERREICHT,
+    stopped, Agent, BusRun, Cancel, Strategy, ABGEBROCHEN, KEINE_ANTWORT, MAX_STEPS_ERREICHT,
 };
 use crate::cli::extract_json;
-use crate::events::{AgentEvent, EventBus, EventData, DONE, FINAL, PLAN, PLANNING};
+use crate::events::{AgentEvent, EventBus, EventData, CANCELLED, PLAN, PLANNING};
 use crate::planning::{PlanningOutput, Step};
 
 /// Parameter der `plan_execute`-Strategie. Alle Werte haben Defaults, ein
@@ -105,6 +105,21 @@ impl Default for RunStrategy {
     }
 }
 
+impl RunStrategy {
+    /// Frontends accept corrections before the worker starts. The first
+    /// phase may override the agent's step budget.
+    pub(crate) fn prepare_input(&self, agent: &Agent, cancel: &Cancel) -> crate::RunHandle {
+        let steps = match self {
+            Self::Direct(_) => agent.max_steps,
+            Self::PlanExecute(params) => params.plan_max_steps,
+            Self::Planning(params) => params.plan_max_steps,
+        };
+        let run = agent.run_handle();
+        run.prepare_input(Some(cancel), steps);
+        run
+    }
+}
+
 /// Konfigurationswert → Strategie. Kennt die drei bisherigen Werte
 /// (`react`/`plan`/`plain` → Direct) und `plan_execute`; Unbekanntes fällt wie
 /// [`crate::roles::strategy_from_str`] auf ReAct zurück, damit ein Tippfehler
@@ -123,12 +138,27 @@ pub fn run_strategy_from_str(s: &str) -> RunStrategy {
 /// Prüffrage soll ein kurzer Blick sein, kein zweiter Arbeitsschritt.
 const REFLECT_MAX_STEPS: usize = 3;
 
-/// Führt `task` gemäß `strategy` aus. Für [`RunStrategy::Direct`] exakt
-/// [`Agent::run_on_bus`] mit leerer `source` — Verhalten wie bisher.
-///
-/// Hat der Agent einen [`crate::TurnContext`], steht dessen Text vor dem
-/// Auftrag. Das ist die eine Stelle, durch die CLI, REPL, TUI und ACP ihre
-/// Nutzer-Aufträge schicken.
+/// Strategy phases keep the frontend's task ID (0 in the TUI, -1 in ACP).
+/// Swarm turns have positive IDs even if a member is named "plan", and
+/// delegated tasks always carry a role and prompt separated by a colon.
+pub(crate) fn is_main_agent(source: &str, task_id: i64) -> bool {
+    if source.is_empty() {
+        return true;
+    }
+    if task_id > 0 || source.contains(':') {
+        return false;
+    }
+    matches!(source, "planung" | "plan" | "abschluss")
+        || matches!(
+            source.split_once(' '),
+            Some(("schritt" | "reflexion" | "nacharbeit" | "umplanung", _))
+        )
+}
+
+/// Check the user's prompt before adding turn context or running a strategy.
+/// Rejection emits CANCELLED with the reason and a root DONE, then returns
+/// `"(abgebrochen)"` without writing the prompt to conversation history.
+/// Only a completed answer triggers `stop`, after the root DONE.
 pub fn run_with_strategy(
     agent: &mut Agent,
     task: &str,
@@ -137,15 +167,86 @@ pub fn run_with_strategy(
     cancel: Option<&Cancel>,
     strategy: &RunStrategy,
 ) -> String {
-    let composed = agent
-        .turn_context
-        .as_ref()
-        .and_then(|context| context(task))
-        .map(|context| format!("{context}\n\n{task}"));
-    let task = composed.as_deref().unwrap_or(task);
+    run_user_turn(
+        agent,
+        task,
+        bus,
+        task_id,
+        cancel,
+        TurnSource::Model(*strategy),
+    )
+    .unwrap_or_else(|_| ABGEBROCHEN.to_string())
+}
+
+/// A cached answer still belongs to a user turn and must pass the current policy.
+pub enum TurnSource {
+    Model(RunStrategy),
+    Cached(String),
+}
+
+/// Like [`run_with_strategy`], but returns the prompt hook's reason separately
+/// so frontends can report it and omit rejected input from persistent history.
+/// Model failures retain their usual sentinel values.
+pub fn run_user_turn(
+    agent: &mut Agent,
+    task: &str,
+    bus: &EventBus,
+    task_id: i64,
+    cancel: Option<&Cancel>,
+    source: TurnSource,
+) -> Result<String, String> {
+    let hooks = agent.hooks.clone();
+    if let Some(Err(reason)) = hooks.as_ref().map(|h| h.user_prompt(task, cancel)) {
+        // ACP and the TUI can queue input before the worker reaches this hook.
+        // A rejected turn never enters the loop that normally closes the queue.
+        agent.run_handle().release();
+        let strategy = match source {
+            TurnSource::Model(strategy) => strategy,
+            TurnSource::Cached(_) => RunStrategy::Direct(agent.strategy),
+        };
+        let root = BusRun::start(agent, bus, task_id, "", strategy);
+        root.bus().publish(AgentEvent::with_meta(
+            CANCELLED,
+            EventData::Cancelled {
+                where_: reason.clone(),
+            },
+            task_id,
+            String::new(),
+        ));
+        root.finish(Some(ABGEBROCHEN));
+        return Err(reason);
+    }
+    let answer = match source {
+        TurnSource::Model(strategy) => run_strategy(agent, task, bus, task_id, cancel, &strategy),
+        TurnSource::Cached(answer) => {
+            let root = BusRun::start(agent, bus, task_id, "", RunStrategy::Direct(agent.strategy));
+            root.publish_final(&answer);
+            root.finish(None);
+            answer
+        }
+    };
+    if let Some(hooks) = hooks.filter(|_| !is_sentinel(&answer) && answer != NO_PLAN) {
+        hooks.stop(&answer);
+    }
+    Ok(answer)
+}
+
+fn run_strategy(
+    agent: &mut Agent,
+    task: &str,
+    bus: &EventBus,
+    task_id: i64,
+    cancel: Option<&Cancel>,
+    strategy: &RunStrategy,
+) -> String {
+    let composed = agent.with_turn_context(task);
+    let task = composed.as_ref();
     match strategy {
         RunStrategy::Direct(_) => agent.run_on_bus(task, bus, task_id, cancel, ""),
         RunStrategy::PlanExecute(params) => {
+            // A rejected correction must stop later phases even without a caller's flag.
+            let local_cancel = (cancel.is_none() && agent.hooks.is_some()).then(crate::new_cancel);
+            let cancel = cancel.or(local_cancel.as_ref());
             run_plan_execute(agent, task, bus, task_id, cancel, *params)
         }
         RunStrategy::Planning(params) => run_planning(agent, task, bus, task_id, cancel, *params),
@@ -188,11 +289,20 @@ fn run_planning(
         name != "update_plan"
             && saved_tools.effect(name) == Some(crate::tools::ToolEffect::ReadOnly)
     });
+    let root = BusRun::start(agent, bus, task_id, "", RunStrategy::Planning(params));
+    let bus = root.bus();
     let answer = agent.run_on_bus(&prompt, bus, task_id, cancel, "planung");
     agent.tools = saved_tools;
     agent.max_steps = original_max_steps;
     if is_sentinel(&answer) {
-        publish_root_done(bus, task_id, None);
+        // Preserve the driver's return value. Quoted cancellation text is
+        // unusable as a plan, but no stop was requested.
+        let failure = if answer == ABGEBROCHEN && !stopped(cancel) {
+            NO_PLAN
+        } else {
+            &answer
+        };
+        root.finish(Some(failure));
         return answer;
     }
     let result = extract_json(&answer)
@@ -210,7 +320,8 @@ fn run_planning(
         }
         None => NO_PLAN.to_string(),
     };
-    publish_root_done(bus, task_id, Some(&final_text));
+    root.publish_final(&final_text);
+    root.finish((final_text == NO_PLAN).then_some(NO_PLAN));
     final_text
 }
 
@@ -284,24 +395,6 @@ fn publish_plan(bus: &EventBus, task_id: i64, steps: &[Step]) {
     ));
 }
 
-/// Only a real answer gets a root FINAL. Even a canceled run must send DONE.
-fn publish_root_done(bus: &EventBus, task_id: i64, answer: Option<&str>) {
-    if let Some(final_text) = answer {
-        bus.publish(AgentEvent::with_meta(
-            FINAL,
-            EventData::Final(final_text.to_string()),
-            task_id,
-            String::new(),
-        ));
-    }
-    bus.publish(AgentEvent::with_meta(
-        DONE,
-        EventData::Done,
-        task_id,
-        String::new(),
-    ));
-}
-
 /// Plan-Antwort des Modells → Schrittliste. Akzeptiert ein JSON-Array aus
 /// Strings oder aus Objekten mit `step`-Feld (beides kommt vor, je nachdem wie
 /// wörtlich das Modell das Schema nimmt). `None` heißt: kein brauchbarer Plan.
@@ -367,6 +460,8 @@ fn run_plan_execute(
     cancel: Option<&Cancel>,
     params: PlanExecuteParams,
 ) -> String {
+    let root = BusRun::start(agent, bus, task_id, "", RunStrategy::PlanExecute(params));
+    let bus = root.bus();
     let original_max_steps = agent.max_steps;
 
     // ---- Plan-Phase -------------------------------------------------------
@@ -398,16 +493,15 @@ fn run_plan_execute(
     let failed = |s: &str| interrupted(s) || matches!(s, KEINE_ANTWORT | MAX_STEPS_ERREICHT);
     if interrupted(&plan_answer) {
         agent.max_steps = original_max_steps;
-        publish_root_done(bus, task_id, None);
+        root.finish(Some(&plan_answer));
         return plan_answer;
     }
 
     let Some(mut steps) = parse_plan(&plan_answer, params.max_plan_steps) else {
-        // Kein brauchbarer Plan — leise auf das Direct-Verhalten zurückfallen,
-        // statt den Auftrag an einer Formalie scheitern zu lassen. Der Lauf
-        // mit leerer `source` publiziert FINAL + DONE dann selbst.
+        // A direct fallback completes the same root run, including time
+        // already spent trying to plan.
         agent.max_steps = original_max_steps;
-        return agent.run_on_bus(task, bus, task_id, cancel, "");
+        return root.drive(agent, task, cancel);
     };
     publish_plan(bus, task_id, &steps);
 
@@ -601,7 +695,10 @@ fn run_plan_execute(
         }
     };
     agent.max_steps = original_max_steps;
-    let answer = (!failed(&final_text)).then_some(final_text.as_str());
-    publish_root_done(bus, task_id, answer);
+    let failure = failed(&final_text).then_some(final_text.as_str());
+    if failure.is_none() {
+        root.publish_final(&final_text);
+    }
+    root.finish(failure);
     final_text
 }

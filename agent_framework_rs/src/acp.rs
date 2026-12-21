@@ -13,12 +13,10 @@
 //! TCP-Verbindung (`agentkit acp --listen`), dann läuft der Agent auf einem
 //! anderen Rechner als der Editor.
 //!
-//! **Warum Threads, obwohl das Repo synchron ist:** während ein Auftrag läuft,
-//! muss der Agent weiter zuhören — auf `session/cancel` und auf die Antwort zu
-//! einer eigenen Freigabe-Frage. Ein Lese-Thread verteilt deshalb die Zeilen:
-//! Antworten an die wartende Rückfrage, alles andere an die Hauptschleife.
-//! Jeder Auftrag läuft auf einem eigenen Thread; das ist dasselbe Muster wie
-//! der Worker-Thread der CLI (`run_task`), keine async-Runtime.
+//! Each turn runs on a worker so the reader can still handle permission
+//! replies, cancellation and further `session/prompt` requests. Overlapping
+//! prompts in one session join the active run and share its stop reason
+//! while the selected mode and the worker agree on read-only planning.
 //!
 //! **Modi.** `session/new` meldet die drei Sitzungs-Modi ([`SessionMode`]:
 //! nachfragen, auto, plan), der Editor wechselt per `session/set_mode`. In
@@ -36,6 +34,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -50,7 +49,7 @@ use crate::events::{AgentEvent, EventBus, EventData, DONE};
 use crate::jsonrpc::{self, Peer, RpcError};
 use crate::memory::truncate;
 use crate::strategy::{
-    is_plan, planned_task, revise_plan_task, run_with_strategy, PlanningParams, RunStrategy,
+    is_plan, planned_task, revise_plan_task, run_user_turn, PlanningParams, RunStrategy, TurnSource,
 };
 
 /// Protokollversion (ACP zählt ganzzahlig).
@@ -80,6 +79,8 @@ const EDITOR_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 /// full the reader thread blocks, so an editor that floods requests is slowed
 /// down through the pipe instead of filling memory.
 const INBOX_CAPACITY: usize = 256;
+
+const WORKER_FAILED: &str = "The agent worker failed. Start a new session.";
 
 /// Prompt threads and the main loop share the connection to the editor.
 struct Wire {
@@ -127,15 +128,29 @@ impl Wire {
     }
 }
 
-/// Eine Sitzung: der Agent (während eines Auftrags ausgeliehen) und der
-/// Stop-Knopf des laufenden Auftrags.
+struct ActivePrompt {
+    cancel: Cancel,
+    run: crate::RunHandle,
+    planning: bool,
+    requests: Vec<Value>,
+}
+
+/// One worker owns the agent and cancellation applies to all joined prompts.
 struct Session {
     agent: Mutex<Option<Agent>>,
-    cancel: Mutex<Option<Cancel>>,
+    cancel: Mutex<Option<ActivePrompt>>,
     /// Geteilt mit dem Freigabe-Callback: in `auto` fragt er nicht nach.
     mode: Arc<Mutex<SessionMode>>,
     /// Ein Plan, den der Nutzer „weiter planen" ließ: (Auftrag, Plan-Text).
     pending_plan: Mutex<Option<(String, String)>>,
+}
+
+impl Session {
+    fn cancel(&self) {
+        if let Some(active) = self.cancel.lock().unwrap().as_ref() {
+            active.cancel.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 /// Die Modi, wie `session/new` sie dem Editor anbietet.
@@ -259,23 +274,64 @@ fn serve_mit(
                     wire.error(&id, -32602, &format!("unbekannte Sitzung '{sid}'"));
                     continue;
                 };
-                let Some(agent) = session.agent.lock().unwrap().take() else {
-                    wire.error(&id, -32602, "in dieser Sitzung läuft bereits ein Auftrag");
+                let task = prompt_text(&params["prompt"]);
+                let mut active = session.cancel.lock().unwrap();
+                let planning = *session.mode.lock().unwrap() == SessionMode::Plan;
+                if let Some(prompt) = active.as_mut() {
+                    if planning != prompt.planning {
+                        wire.error(&id, -32602, "Plan mode changed. Wait for the current turn to finish.");
+                        continue;
+                    }
+                    match prompt.run.inject_user_message(&task) {
+                        Ok(()) => prompt.requests.push(id),
+                        Err(error) => wire.error(&id, -32602, error),
+                    }
+                    continue;
+                }
+                let Some(mut agent) = session.agent.lock().unwrap().take() else {
+                    wire.error(&id, -32603, WORKER_FAILED);
                     continue;
                 };
                 let cancel = new_cancel();
-                *session.cancel.lock().unwrap() = Some(cancel.clone());
-                let task = prompt_text(&params["prompt"]);
+                let first = if planning {
+                    RunStrategy::Planning(PlanningParams::default())
+                } else {
+                    strategy
+                };
+                *active = Some(ActivePrompt {
+                    cancel: cancel.clone(),
+                    run: first.prepare_input(&agent, &cancel),
+                    planning,
+                    requests: vec![id],
+                });
+                drop(active);
                 let wire = wire.clone();
                 auftraege.push(std::thread::spawn(move || {
-                    let mut agent = agent;
-                    let ergebnis =
-                        run_turn(&mut agent, &task, &sid, &cancel, &strategy, &wire, &session);
-                    *session.agent.lock().unwrap() = Some(agent);
-                    *session.cancel.lock().unwrap() = None;
-                    match ergebnis {
-                        Ok(stop) => wire.respond(&id, json!({"stopReason": stop})),
-                        Err(e) => wire.error(&id, -32603, &e),
+                    let result = catch_unwind(AssertUnwindSafe(|| {
+                        run_turn(&mut agent, &task, &sid, &cancel, &strategy, &wire, &session)
+                    }));
+                    let mut active = session.cancel.lock().unwrap();
+                    let prompt = active.take().unwrap();
+                    let result = match result {
+                        Ok(result) => {
+                            *session.agent.lock().unwrap() = Some(agent);
+                            result
+                        }
+                        Err(_) => {
+                            // A panic can leave open tool calls or a temporary registry.
+                            // Retire this session rather than reuse that state.
+                            cancel.store(true, Ordering::SeqCst);
+                            prompt.run.stop_background();
+                            prompt.run.release();
+                            Err(WORKER_FAILED.into())
+                        }
+                    };
+                    drop(active);
+                    for id in prompt.requests {
+                        match &result {
+                            Ok(stop) => wire.respond(&id, json!({"stopReason": stop})),
+                            Err(e) => wire.error(&id, -32603, e),
+                        }
                     }
                 }));
             }
@@ -297,8 +353,8 @@ fn serve_mit(
             }
             ("session/cancel", _) => {
                 let sid = params["sessionId"].as_str().unwrap_or("");
-                if let Some(c) = sessions.get(sid).and_then(|s| s.cancel.lock().unwrap().clone()) {
-                    c.store(true, Ordering::SeqCst);
+                if let Some(session) = sessions.get(sid) {
+                    session.cancel();
                 }
             }
             (other, Some(id)) => wire.error(&id, -32601, &format!("unbekannte Methode '{other}'")),
@@ -308,9 +364,7 @@ fn serve_mit(
     }
     if abbrechen_bei_trennung {
         for session in sessions.values() {
-            if let Some(c) = session.cancel.lock().unwrap().as_ref() {
-                c.store(true, Ordering::SeqCst);
-            }
+            session.cancel();
         }
     }
     for t in auftraege {
@@ -391,7 +445,13 @@ fn run_turn(
     wire: &Arc<Wire>,
     session: &Session,
 ) -> Result<&'static str, String> {
-    if *session.mode.lock().unwrap() != SessionMode::Plan {
+    // A mode change between dispatch and worker startup must not change
+    // the tool permissions of a prompt that has already been accepted.
+    let planning = session.cancel.lock().unwrap().as_ref().map_or_else(
+        || *session.mode.lock().unwrap() == SessionMode::Plan,
+        |prompt| prompt.planning,
+    );
+    if !planning {
         return run_prompt(agent, task, sid, cancel, strategy, wire).map(|(stop, _)| stop);
     }
     let offen = session.pending_plan.lock().unwrap().take();
@@ -439,7 +499,13 @@ fn run_turn(
             return Ok(stop);
         }
     };
-    *session.mode.lock().unwrap() = mode;
+    {
+        let mut active = session.cancel.lock().unwrap();
+        *session.mode.lock().unwrap() = mode;
+        if let Some(prompt) = active.as_mut() {
+            prompt.planning = false;
+        }
+    }
     notify_mode(wire, sid, mode);
     run_prompt(
         agent,
@@ -469,11 +535,38 @@ fn run_prompt(
         let (wire, sid) = (wire.clone(), sid.to_string());
         std::thread::spawn(move || forward_events(events, &wire, &sid))
     };
-    let final_ = run_with_strategy(agent, task, &bus, -1, Some(cancel), strategy);
-    // Der Bus muss weg, sonst endet der Weiterleiter nie, falls das Root-DONE
-    // ausbleibt (siehe `EventBus::subscribe`).
+    let result = catch_unwind(AssertUnwindSafe(|| {
+        run_user_turn(
+            agent,
+            task,
+            &bus,
+            -1,
+            Some(cancel),
+            TurnSource::Model(*strategy),
+        )
+    }));
+    // The run handle still owns a bus clone after a panic. End the stream
+    // explicitly so failed tool updates precede the prompt error replies.
+    if result.is_err() {
+        cancel.store(true, Ordering::SeqCst);
+        bus.publish(AgentEvent::new(DONE, EventData::Done));
+    }
     drop(bus);
     let letzter_fehler = forward.join().unwrap_or_default();
+    let final_ = match result.unwrap_or_else(|panic| resume_unwind(panic)) {
+        Ok(answer) => answer,
+        Err(reason) => {
+            wire.notify(
+                "session/update",
+                json!({
+                    "sessionId": sid,
+                    "update": {"sessionUpdate": "agent_message_chunk",
+                               "content": {"type": "text", "text": reason}}
+                }),
+            );
+            return Ok(("cancelled", crate::agent::ABGEBROCHEN.into()));
+        }
+    };
     let stop = match final_.as_str() {
         "(abgebrochen)" => "cancelled",
         "(max_steps erreicht)" => "max_turn_requests",
@@ -533,7 +626,23 @@ fn forward_events_with_heartbeat(
             Err(RecvTimeoutError::Disconnected) => break,
         };
         let src = ev.source.as_str();
+        if let Some(t) = ev.thinking_text() {
+            if crate::strategy::is_main_agent(src, ev.task_id) {
+                update(
+                    json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": t}}),
+                );
+            }
+            continue;
+        }
         match &ev.data {
+            EventData::Structured { kind, payload }
+                if *kind == crate::USER_MESSAGE
+                    && crate::strategy::is_main_agent(src, ev.task_id) =>
+            {
+                gestreamt = false;
+                update(json!({"sessionUpdate": "user_message_chunk",
+                    "content": {"type": "text", "text": payload["text"]}}));
+            }
             // Nur der Haupt-Agent spricht in den Chat; Helfer erscheinen über
             // ihre Tool-Aufrufe.
             EventData::TextDelta(t) if src.is_empty() => {
@@ -651,7 +760,7 @@ fn tool_call_id(ev: &AgentEvent) -> String {
 
 /// Eine Zeile für den Editor: Werkzeug und sein wichtigstes Argument.
 fn tool_title(source: &str, name: &str, args: &Value) -> String {
-    let haupt = ["command", "path", "pattern", "query", "name"]
+    let haupt = ["command", "path", "pattern", "query", "name", "url"]
         .iter()
         .find_map(|k| args[k].as_str())
         .map(|v| format!(": {}", truncate(v, 80)))
@@ -668,7 +777,8 @@ fn tool_kind(name: &str) -> &'static str {
     match name {
         "read_file" | "read_pdf" | "list_files" | "git_status" | "git_diff" | "git_log"
         | "git_show" | "read_skill" | "list_skills" | "recall" => "read",
-        "grep" | "glob_files" => "search",
+        "grep" | "glob_files" | "repo_map" => "search",
+        "web_fetch" => "fetch",
         "write_file" | "edit_file" => "edit",
         "run_shell" | "shell_start" => "execute",
         "update_plan" => "think",
@@ -748,6 +858,39 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn rejected_prompt_sends_the_reason_before_returning_cancelled() {
+        let (output, messages) = channel();
+        let wire = Arc::new(Wire::new(Mitschnitt(output, Arc::default())));
+        let mut agent = Agent::builder(Arc::new(FakeLlm::new(vec![]))).build();
+        let hooks =
+            crate::Hooks::from_json(r#"{"user_prompt":[{"command":"echo refused; exit 2"}]}"#)
+                .unwrap();
+        agent.hooks = Some(crate::WorkspaceHooks::new(
+            Arc::new(hooks),
+            &std::env::temp_dir(),
+        ));
+        let (stop, _) = run_prompt(
+            &mut agent,
+            "hello\0world",
+            "session-a",
+            &new_cancel(),
+            &RunStrategy::default(),
+            &wire,
+        )
+        .unwrap();
+        assert_eq!(stop, "cancelled");
+        let message = messages.try_recv().unwrap();
+        assert_eq!(message["method"], "session/update");
+        assert_eq!(message["params"]["sessionId"], "session-a");
+        let update = &message["params"]["update"];
+        assert_eq!(update["sessionUpdate"], "agent_message_chunk");
+        assert!(update["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("refused"));
     }
 
     // Bound the test itself in case a request starts waiting indefinitely again.
@@ -1309,6 +1452,87 @@ mod tests {
         assert_eq!(updates[1]["status"], "failed");
     }
 
+    #[test]
+    fn plan_execute_forwards_phase_thinking_and_only_the_final_answer() {
+        let (tx, rx) = channel::<Value>();
+        let wire = Arc::new(Wire::new(Mitschnitt(tx, Arc::default())));
+        let llm = FakeLlm::new(vec![
+            vec![Chunk::thinking("plan"), Chunk::text(r#"["inspect"]"#)],
+            vec![Chunk::thinking("step"), Chunk::text("notes")],
+            vec![Chunk::thinking("reflect"), Chunk::text("ERLEDIGT")],
+            vec![Chunk::thinking("summarize"), Chunk::text("answer")],
+        ]);
+        let mut agent = Agent::new(Arc::new(llm), ToolRegistry::new());
+        run_prompt(
+            &mut agent,
+            "inspect",
+            "s1",
+            &new_cancel(),
+            &RunStrategy::PlanExecute(Default::default()),
+            &wire,
+        )
+        .unwrap();
+        let chunks: Vec<_> = rx
+            .try_iter()
+            .filter_map(|m| {
+                let update = &m["params"]["update"];
+                let text = update["content"]["text"].as_str()?;
+                Some(json!([update["sessionUpdate"], text]))
+            })
+            .collect();
+        assert_eq!(
+            chunks,
+            [
+                json!(["agent_thought_chunk", "plan"]),
+                json!(["agent_thought_chunk", "step"]),
+                json!(["agent_thought_chunk", "reflect"]),
+                json!(["agent_thought_chunk", "summarize"]),
+                json!(["agent_message_chunk", "answer"]),
+            ]
+        );
+    }
+
+    /// The main agent's thinking goes to the editor as `agent_thought_chunk`;
+    /// a helper's thinking stays out of the chat, like its text.
+    #[test]
+    fn thinking_becomes_agent_thought_chunk() {
+        let (aus_tx, aus_rx) = channel::<Value>();
+        let wire = Arc::new(Wire::new(Mitschnitt(aus_tx, Arc::default())));
+        let bus = EventBus::new();
+        let events = bus.subscribe();
+        let forward = {
+            let wire = wire.clone();
+            std::thread::spawn(move || {
+                forward_events_with_heartbeat(events, &wire, "s1", Duration::from_secs(60))
+            })
+        };
+        let thinking = |t: &str| EventData::thinking_delta(t.into());
+        bus.publish(AgentEvent::new(
+            crate::events::THINKING_DELTA,
+            thinking("hm"),
+        ));
+        bus.publish(AgentEvent::with_meta(
+            crate::events::THINKING_DELTA,
+            thinking("helper"),
+            -1,
+            "explorer:a".into(),
+        ));
+        bus.publish(AgentEvent::new(DONE, EventData::Done));
+        drop(bus);
+        assert_eq!(forward.join().unwrap(), None);
+
+        let updates: Vec<Value> = aus_rx
+            .try_iter()
+            .map(|m| m["params"]["update"].clone())
+            .collect();
+        assert_eq!(
+            updates,
+            [
+                json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "hm"}})
+            ]
+        );
+    }
+
     /// Ausgabe, die der Test als rohe Zeilen mitliest (inkl. `\n`) — für den
     /// exakten Vergleich der Bytes, die über den Draht gehen.
     struct Rohschnitt(Sender<String>, Vec<u8>);
@@ -1393,6 +1617,192 @@ mod tests {
             }
             davor.push(zeile);
         }
+    }
+
+    #[test]
+    fn a_rejected_prompt_discards_corrections_queued_before_worker_startup() {
+        let llm = Arc::new(FakeLlm::new(vec![vec![Chunk::text("done")]]));
+        let mut agent = Agent::builder(llm.clone()).build();
+        let hooks = crate::Hooks::from_json(r#"{"user_prompt":[{"command":"exit 2"}]}"#).unwrap();
+        agent.hooks = Some(crate::WorkspaceHooks::new(
+            Arc::new(hooks),
+            &std::env::temp_dir(),
+        ));
+        let strategy = RunStrategy::default();
+        let cancel = new_cancel();
+        let run = strategy.prepare_input(&agent, &cancel);
+        run.inject_user_message("stale").unwrap();
+        let (output, _messages) = channel();
+        let wire = Arc::new(Wire::new(Mitschnitt(output, Arc::default())));
+        let (stop, _) = run_prompt(&mut agent, "blocked", "s1", &cancel, &strategy, &wire).unwrap();
+        assert_eq!(stop, "cancelled");
+        assert!(run.inject_user_message("late").is_err());
+        agent.hooks = None;
+        run_prompt(&mut agent, "next", "s1", &new_cancel(), &strategy, &wire).unwrap();
+        assert_eq!(llm.calls(), 1);
+        assert_eq!(
+            llm.seen_messages.lock().unwrap()[0].last().unwrap()["content"],
+            "next"
+        );
+    }
+
+    #[test]
+    fn plan_mode_rejects_a_prompt_for_a_writable_worker() {
+        let (input, output, server) = roh_starten(ls_agent());
+        sitzung_mit_auftrag(&input, &output);
+        roh_bis(
+            &output,
+            r#"{"id":1,"jsonrpc":"2.0","method":"session/request_permission""#,
+        );
+        let send = |v: Value| input.send(format!("{v}\n").into_bytes()).unwrap();
+        send(json!({"jsonrpc":"2.0","id":4,"method":"session/set_mode",
+            "params":{"sessionId":"sitzung-1","modeId":"plan"}}));
+        roh_bis(&output, r#"{"id":4,"#);
+        send(
+            json!({"jsonrpc":"2.0","id":5,"method":"session/prompt","params":{
+                "sessionId":"sitzung-1","prompt":[{"type":"text","text":"write a file"}]
+            }}),
+        );
+        let (line, _) = roh_bis(&output, r#"{"error":"#);
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["id"], 5);
+        assert_eq!(reply["error"]["code"], -32602);
+        send(json!({"jsonrpc":"2.0","id":1,"result":{"outcome":{"optionId":"reject_once"}}}));
+        roh_bis(&output, r#"{"id":3,"#);
+        drop(input);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn worker_panic_fails_joined_and_subsequent_prompts() {
+        let factory: AgentFactory = Arc::new(|_, approve| {
+            let llm = Arc::new(FakeLlm::new(vec![vec![Chunk::tool(0, "a", "fail", "{}")]]));
+            let mut tools = ToolRegistry::new();
+            tools.add("fail", "", json!({}), move |_| {
+                approve("ls");
+                panic!("worker failed");
+            });
+            Ok(Agent::new(llm, tools))
+        });
+        let (input, output, server) = roh_starten(factory);
+        sitzung_mit_auftrag(&input, &output);
+        roh_bis(
+            &output,
+            r#"{"id":1,"jsonrpc":"2.0","method":"session/request_permission""#,
+        );
+        let send = |v: Value| input.send(format!("{v}\n").into_bytes()).unwrap();
+        let prompt = |id| {
+            send(
+                json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{
+                    "sessionId":"sitzung-1","prompt":[{"type":"text","text":"more"}]
+                }}),
+            )
+        };
+        prompt(4);
+        send(json!({"jsonrpc":"2.0","id":5,"method":"authenticate"}));
+        roh_bis(&output, r#"{"id":5,"#);
+        send(json!({"jsonrpc":"2.0","id":1,"result":{"outcome":{"optionId":"allow_once"}}}));
+        let (line, updates) = roh_bis(&output, r#"{"error":"#);
+        assert!(updates
+            .iter()
+            .any(|line| line.contains(r#""status":"failed""#)));
+        let reply: Value = serde_json::from_str(&line).unwrap();
+        assert_eq!(reply["id"], 3);
+        assert_eq!(reply["error"]["code"], -32603);
+        for id in [4, 6] {
+            if id == 6 {
+                prompt(id);
+            }
+            let reply: Value =
+                serde_json::from_str(&output.recv_timeout(Duration::from_secs(5)).unwrap())
+                    .unwrap();
+            assert_eq!(reply["id"], id);
+            assert_eq!(reply["error"]["code"], -32603);
+        }
+        drop(input);
+        server.join().unwrap();
+    }
+
+    #[test]
+    fn a_delivered_correction_separates_the_draft_from_the_revision() {
+        let (tx, rx) = channel::<Value>();
+        let wire = Wire::new(Mitschnitt(tx, Arc::default()));
+        let bus = EventBus::new();
+        let events = bus.subscribe();
+        let chunk = |text: &str| {
+            AgentEvent::new(crate::events::TEXT_DELTA, EventData::TextDelta(text.into()))
+        };
+        bus.publish(chunk("draft"));
+        bus.publish(AgentEvent::structured(
+            crate::USER_MESSAGE,
+            json!({"text":"revise"}),
+            -1,
+            "",
+        ));
+        bus.publish(chunk("answer"));
+        bus.publish(AgentEvent::new(DONE, EventData::Done));
+        forward_events(events, &wire, "s1");
+        let chunks: Vec<_> = rx
+            .try_iter()
+            .map(|message| {
+                let update = &message["params"]["update"];
+                json!([update["sessionUpdate"], update["content"]["text"]])
+            })
+            .collect();
+        assert_eq!(
+            chunks,
+            [
+                json!(["agent_message_chunk", "draft"]),
+                json!(["user_message_chunk", "revise"]),
+                json!(["agent_message_chunk", "answer"]),
+            ]
+        );
+    }
+
+    #[test]
+    fn overlapping_prompts_join_the_run_waiting_for_permission() {
+        let (history_tx, history_rx) = channel();
+        let factory: AgentFactory = Arc::new(move |cwd, approve| {
+            let mut agent = ls_agent()(cwd, approve)?;
+            let tx = history_tx.clone();
+            agent.on_session_end = Some(Arc::new(move |agent| {
+                tx.send(agent.memory.messages.clone()).unwrap();
+            }));
+            Ok(agent)
+        });
+        let (input, output, server) = roh_starten(factory);
+        sitzung_mit_auftrag(&input, &output);
+        roh_bis(
+            &output,
+            r#"{"id":1,"jsonrpc":"2.0","method":"session/request_permission""#,
+        );
+        let send = |v: Value| input.send(format!("{v}\n").into_bytes()).unwrap();
+        for (id, text) in [(4, "first"), (5, "second")] {
+            send(
+                json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{
+                    "sessionId":"sitzung-1","prompt":[{"type":"text","text":text}]
+                }}),
+            );
+        }
+        // The reader routes permission responses directly. Fence the main
+        // loop before releasing the tool so both prompts are already queued.
+        send(json!({"jsonrpc":"2.0","id":6,"method":"authenticate"}));
+        let (_, before) = roh_bis(&output, r#"{"id":6,"#);
+        assert!(before.iter().all(|line| !line.contains("\"error\"")));
+        send(json!({"jsonrpc":"2.0","id":1,"result":{"outcome":{"optionId":"allow_once"}}}));
+        for id in 3..=5 {
+            let (response, _) = roh_bis(&output, &format!("{{\"id\":{id},"));
+            let response: Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(response["result"]["stopReason"], "end_turn");
+        }
+        drop(input);
+        server.join().unwrap();
+        let history = history_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let tail = &history[history.len() - 4..];
+        assert_eq!(tail[0]["role"], "tool");
+        assert_eq!(tail[1]["content"], "first");
+        assert_eq!(tail[2]["content"], "second");
+        assert_eq!(tail[3]["role"], "assistant");
     }
 
     const FREIGABE_FRAGE: &str = concat!(

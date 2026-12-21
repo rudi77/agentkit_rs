@@ -29,6 +29,18 @@ sonst:
 
 ### Bewusste Unterschiede zu Python
 
+- **[Repository map](docs/USER_MANUAL.md#repository-map) (`repo_map`, Rust only).**
+  Enable with `AGENTKIT_REPO_MAP=1` or call `CodingTools::with_repo_map(true)`
+  before registering tools. This keeps the default tool list and its prompt
+  cost unchanged. The environment setting also enables the map for members
+  of the `discovery` and `review` work swarms.
+  Ask for a directory overview or find declarations by name
+  before reading their bodies. The tool shares the file walk, sandbox and size limit with
+  `grep`. It uses the existing regex crate to keep the offline build free of
+  native grammar dependencies. Only the patterns are cached. Each call reads
+  the current files, so edits outside the agent are visible and no source
+  index is written to disk. The outline is approximate and has no call graph
+  or reference resolution.
 - **`doc_ingest` — große Dokumente als Abschnitte (`src/documents.rs`).** Das Original
   kennt kein Pendant. Das Tool zerlegt ein PDF (Feature `pdf`), Markdown oder Text an
   den Überschriften deterministisch in Abschnitte von höchstens 12.000
@@ -69,14 +81,12 @@ sonst:
 - **`--agents` nimmt mehrere Verzeichnisse** (`;`-getrennt wie `--skills`, das später
   genannte gewinnt). So hängt die Executable die Rollen installierter Plugins an, ohne dass
   der Kern Plugins kennt (siehe „Skills und Plugins installieren").
-- **`TurnContext` — Text vor dem Auftrag des Nutzers.** `Agent::turn_context` ist eine
-  optionale Funktion, deren Ergebnis `run_with_strategy` dem Auftrag voranstellt. Die
-  Naht für Frontends, die dem Modell vor jedem Zug etwas mitgeben, das der Kern nicht
-  kennt (die Executable: Recall aus dem Wissensgraphen). Vor der Nutzer-Nachricht statt
-  im System-Prompt, damit dessen Cache-Präfix stabil bleibt. Ohne sie verhält sich der
-  Loop wie das Original. Aus demselben Grund kennt das TUI `TuiCommand`: Slash-Befehle,
-  die das Frontend mitbringt (`/graph`), und `TuiConfig::on_exit` für das, was nach der
-  Sitzung noch geschieht.
+- **`TurnContext`** lets a frontend prefix tasks and corrections with context
+  while keeping the system prompt stable for caching. `run_with_strategy` passes
+  the initial task to `Agent::turn_context`. The loop passes each correction
+  to the same hook on delivery. The executable uses the original user text
+  for graph evidence and recall. Frontends can also register slash commands
+  such as `/graph` through `TuiCommand` and session cleanup through `TuiConfig::on_exit`.
 - **Verwalteter Kontext folgt `/reset`, `/rewind` und `/fork`.**
   `Agent::reset_conversation` leert Spiegel UND ctxman-Kontext (vorher sah das Modell
   nach `/reset` weiter den ganzen Verlauf); `Agent::rewind_to_turn` baut den
@@ -150,6 +160,19 @@ sonst:
   ließ ACP-Clients in ihre Leerlauf-Frist laufen. Außerdem prüfen Walk und `grep` den Stop-Knopf
   je Verzeichnis/Datei und enden mit `ERROR: abgebrochen.`; `agentkit acp` sendet für offene
   Tool-Aufrufe alle 30 s ein `tool_call_update` (`in_progress`) als Lebenszeichen.
+- **Search honours `.gitignore`.** Inside a Git work tree, `glob_files` and `grep` skip what
+  Git ignores (`.gitignore` at every level with negation, `.git/info/exclude`, the global
+  excludes file). Git itself answers (`git check-ignore -q .`, then `git ls-files -z --cached
+  --others --exclude-standard`, with the same hardening as the `git_*` tools), so there is no
+  parser of our own and no new dependency. Tracked files stay visible even if a pattern
+  matches them (Git semantics; ripgrep hides them). Nested repositories and submodules are
+  listed by Git as one entry and searched unfiltered. Outside a work tree, without Git, on a
+  Git error or timeout, for a listing too large for the output buffer, and for a search root
+  that is ignored itself, the walk is unfiltered as before. Inherited `GIT_DIR`,
+  `GIT_WORK_TREE` and the other repository-location variables are dropped for these Git
+  calls, so the search root decides the repository. `include_ignored: true` turns the filter off for one call; the fixed ignore list
+  (`.git`, `target`, `node_modules`, …) applies either way. Python's `glob_files` walks the
+  whole tree.
 - **Skills aus dem Claude-Code-Ökosystem lesbar** (`src/skills.rs`, `src/roles.rs`; kein
   Python-Pendant). Drei Zugeständnisse an Skill-Sammlungen, die für Claude Code geschrieben
   wurden — jedes behebt einen *stillen* Fehlschlag, keinen sichtbaren:
@@ -410,6 +433,32 @@ sonst:
   wird nie gefragt: eine unbestätigte Liste bleibt unwirksam, eine Hinweiszeile nennt den
   Weg (`agentkit config trust` im Projektverzeichnis). `deny:` gilt immer sofort, `allow:`
   aus `~/.agentkit/AGENTS.md` wie bisher, und mit `-y` entfällt die Frage.
+- **Nested `AGENTS.md`** (`src/coding/nested_instructions.rs`, issue #277, no Python
+  counterpart). An `AGENTS.md` in a subdirectory of the workspace is not read at start: a
+  monorepo can carry many, and most never matter for the task. When `read_file`,
+  `list_files`, `read_pdf` or `doc_ingest` first reach a path below such a directory, its
+  body is appended to that tool result once, outermost directory first, with a header that
+  names the file and says it takes precedence over the `AGENTS.md` of every enclosing
+  directory. `write_file` and `edit_file` check before they run: with an unseen file on the
+  way the call is not executed and fails with the instructions as its message, so the rules
+  arrive before the first change in that directory. `grep` and `glob_files` do not load it
+  (one call covers a whole tree). Only `AGENTS.md` counts, never `CLAUDE.md`; directories
+  that the search tools skip (`node_modules`, `target`, `.git`, …) are skipped here too, and
+  so are `--add-dir`/`--allow-read` roots. The file is read with the checks of `read_file`
+  (inside the workspace after resolving symlinks, a regular file, at most 8 MiB). Same trust
+  as the workspace file's prose, so the same switches: off with `--no-project-instructions`
+  and under an own `--system`. The front matter of a nested file is ignored; guardrails come
+  only from the files loaded at start, so a file found mid-run cannot change the shell
+  policy or skip the `allow` confirmation. Each file shows at most 4,000 characters, one
+  note at most 8,000, and a result that would fit uncut into `TRUNCATE_LIMIT` keeps fitting;
+  a file that does not fit comes with the next call that reaches it. "Once" means once per
+  conversation of one agent (registry): a sub-agent has its own context and gets the note
+  again, and `/clear`, a rewind or a compaction by the agent (`ToolRegistry::on_context_reset`)
+  shows it again. Not covered: ctxman evicting the result on its own. Graph evidence
+  (`agentkit_graph`) attributes only the file content to the file read, never the appended
+  note (`without_nested_instructions`). `AGENTKIT_NESTED_INSTRUCTIONS=0` (or
+  `false`/`off`/`no`, also via the `env` block of `config.json`) turns it off — an
+  environment variable for the same reason as `AGENTKIT_BACKGROUND_SHELLS`.
 - **Markdown-Auszeichnung im REPL** (`MarkdownStream` in `agentkit_app`, kein
   Python-Pendant). Zeichnet die gestreamte Antwort zeilenweise aus (Überschriften,
   Aufzählungen, `**fett**`, `` `code` ``, Code-Fences) — zeilenweise, weil ein
@@ -430,12 +479,28 @@ sonst:
   und der Wechsel tauscht deren Ziel — sonst liefen die übrigen still auf dem alten
   Modell weiter. Im Demo-Modus wird nicht umgeschaltet (der Demo-Agent hat nur die
   Demo-Werkzeuge).
-- **Type-ahead im TUI** (`App::queue`/`start_task` in `src/tui.rs`, kein Python-Pendant).
-  Während ein Auftrag läuft, blockiert die Eingabe nicht mehr: `Enter` merkt vor, und die
-  vorgemerkten Aufträge laufen der Reihe nach, sobald der Agent zurück ist. Die
-  Warteschlange geht bewusst über `start_task(String)` statt über das Eingabefeld —
-  sonst überschriebe ein nachrückender Auftrag gerade getippten Text. Nur im TUI: der
-  REPL blockiert während des Laufs bauartbedingt (er rendert dort den Event-Strom).
+- **Input during a run** (Rust only). In the TUI, press **F4** to send a correction
+  to the current run. **Enter** queues a separate task for later. The TUI starts
+  those tasks in order without overwriting an unfinished draft. `/undo`,
+  `/rewind` and `/fork` only work between turns. The REPL waits for the current
+  run to finish. In ACP, another `session/prompt` for the same session joins
+  the active run. A `user_message_chunk` marks each delivered correction.
+  Each accepted request gets its own reply with the shared stop reason or
+  error. A worker panic ends that session and requires a new `session/new`.
+  Switching into or out of Plan does not replace a running worker's tools.
+  While the selected mode and the worker disagree on planning, F4 keeps
+  the draft and ACP rejects overlapping prompts with `-32602`.
+  Library callers can clone `agent.run_handle()` before moving the agent to a
+  worker and call `handle.inject_user_message(text)` during a run. The queue
+  holds up to 64 pending messages. The loop appends each as a user message in
+  arrival order before the next model step, after the whole tool batch, and
+  emits a structured `user_message` event with the original text. Automatic
+  history compaction keeps the entire new batch for that step. A correction during a
+  tool-free answer triggers another step within the existing budget. It can
+  also wake the parent while background work continues. Delegated agents have
+  independent queues. The last step closes input before calling the model.
+  A zero-step run never opens input. Cancellation and errors discard
+  undelivered messages, including the rest of a batch.
 - **Aufgeräumtes TUI: kompakter Verlauf, Agenten-Feld, Start im Hintergrund** (`App::apply_event`,
   `App::draw_aktiv`, `Startup` in `src/tui.rs`, kein Python-Pendant). Das TUI führt zwei
   Verläufe parallel: den kompakten (Vorgabe — Gespräch, je Tool-Aufruf des Haupt-Agenten EINE
@@ -703,20 +768,41 @@ sonst:
   Aufträge am Ende der Verbindung abbricht — über stdio endet mit dem Editor auch der
   Agent, ein Server liefe sonst unbeaufsichtigt weiter. Kein TLS (keine neue Abhängigkeit);
   gedacht für Loopback, Tunnel oder VPN.
-- **Deklarierte Tool-Wirkung statt Namens-Heuristik** (`ToolEffect`, `ToolRegistry::declare`
-  in `src/tools.rs`, kein Python-Pendant). Ein Tool sagt selbst, ob es nur liest oder
-  schreibt; `dry_run_blocking` folgt der Deklaration und rät nur bei Tools ohne Angabe am
-  Namen (`is_likely_destructive`). Die Coding-Tools leiten ihre Angabe aus `READ_ONLY_TOOLS`
-  ab (eine Liste bleibt die Wahrheit), MCP-Tools aus den `readOnlyHint`/`destructiveHint`-
-  Annotationen ihres Servers. Behoben ist damit der dokumentierte Fehltreffer `update_plan`,
-  den `--dry-run` wegen „update" blockierte.
-- **Hooks vor und nach Coding-Tools** (`src/hooks.rs`, `--hooks FILE`, kein Python-Pendant).
-  Shell-Kommandos aus `~/.agentkit/hooks.json` bzw. `--hooks`; Exit 2 blockiert (vorher) oder
-  meldet zurück (nachher), dieselben Codes wie Claude Code. Sie hängen an `CodingTools` wie
-  die Leitplanken — eine Regel nur für den Orchestrator wäre keine — und erreichen so jeden
-  Klon (Sub-Agenten, Schwarm, Work). Übergeben wird über `AGENTKIT_HOOKS` statt über
-  `CodingAgentConfig`: jeder Bauweg liest dieselbe Umgebung, genau wie bei `AGENTKIT_ALLOW`.
-  Nie aus dem Repository geladen: ein Hook führt Code ohne Rückfrage aus.
+- **Declared tool effects** (`ToolEffect`, `ToolRegistry::declare` in `src/tools.rs`, Rust only).
+  `dry_run_blocking` uses each tool's declared effect and falls back to its name
+  (`is_likely_destructive`) only when no effect is declared. This lets `update_plan`
+  run under `--dry-run` despite its name. Coding tools in `READ_ONLY_TOOLS` and the
+  optional `repo_map` are read-only. Classifying `repo_map` separately keeps the
+  `read_only` role preset unchanged. MCP tools use the server's `readOnlyHint`
+  and `destructiveHint` annotations.
+- **Hooks around tools, prompts and sessions** (`src/hooks.rs`, no Python counterpart).
+  Shell commands come from `~/.agentkit/hooks.json` or `--hooks FILE` (`AGENTKIT_HOOKS`).
+  They run without approval, so agentkit never discovers them in a repository.
+  Exit 2 blocks a `pre_tool` call or adds feedback to a `post_tool` result.
+  Each registry keeps its workspace hooks for MCP tools, including those registered by
+  sub-agents and swarm members or added after a toggle. Graph tools use the same hooks.
+  The CLI and TUI also install hooks in demo mode.
+  `strategy::run_user_turn` checks `user_prompt` before a live or cached answer.
+  A rejection or interrupted check keeps the prompt out of the conversation and the
+  persistent REPL history. Only a completed answer triggers `stop`. The work executor
+  clears `Agent::hooks` because work items have no user turns.
+  The executable runs `session_start` and `session_end` in the session workspace
+  (the temporary copy with `--patch`). These events and `stop` only notify.
+  See the [hooks reference](docs/USER_MANUAL.md#hooks) for the event variables.
+- **LSP diagnostics after edits** (`src/lsp.rs`, opt-in, no Python counterpart, #273).
+  Configure [language servers](docs/USER_MANUAL.md#language-server-diagnostics-lsp)
+  under `lsp` in the user config or use `CodingTools::with_lsp` in library code.
+  After a successful `write_file` or `edit_file`, the result includes up to 20 errors
+  and warnings published for that file. A timeout or server failure leaves the edit
+  intact. The synchronous client uses LSP framing over stdio and supports full and
+  incremental document sync, optional save notifications and push diagnostics.
+  Clones share a lazy process per language. Queueing counts against the
+  diagnostic deadline. After the first sync of a file, results must carry
+  the matching document version. Switching files closes the prior document
+  so imports reflect changes on disk. A process guard also stops workers
+  left behind after shutdown or forced exit.
+  Use an absolute user configuration path. Language servers and any project
+  code they run are outside the shell write sandbox, even with `--sandbox`.
 - **Background shells** (`src/coding/shells.rs`, opt-in, no Python counterpart). With
   `AGENTKIT_BACKGROUND_SHELLS=1` the coding tools add `shell_start` (a long-running command such
   as a dev server or watcher; returns `shell-N` at once), `shell_output` (running or exit code,
@@ -729,8 +815,44 @@ sonst:
   running, stop one first. Shell IDs are never reused within a tool set.
   The table is shared by all clones of `CodingTools` (a sub-agent can poll its parent's
   server); when the last clone is dropped, still-running shells are killed. A hard
-  `process::exit` (second Ctrl-C, `--timeout` watchdog) skips that. Hooks and `--dry-run`
+  `process::exit` (second Ctrl-C, `--timeout` watchdog) skips that, so each shell's tree is
+  also tied to a lifeline (`src/coding/shells/lifeline.rs`) that the operating system closes
+  on any exit: a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` on Windows (it also
+  catches grandchildren whose parent already exited, which `taskkill /T` misses); on Unix a
+  guard process that starts first, leads the process group the shell joins, ignores catchable
+  signals and kills the group once agentkit's end of a socket pair closes. `shell_stop` cuts
+  the lifeline (the entry stays, with its output), and so does dropping an entry (eviction,
+  last clone), so a shell that exited but left `server &` running takes it along. Limits: on
+  Unix a descendant that leaves the process group (`setsid`) escapes, and a SIGKILL to the
+  group (`kill -KILL 0`) takes the guard with it; on Windows a forced exit in the moment
+  between `CreateProcess` and `AssignProcessToJobObject` leaves a suspended shell that ran no
+  code (closing that window needs a hand-written `CreateProcess` with
+  `PROC_THREAD_ATTRIBUTE_JOB_LIST`). Hooks and `--dry-run`
   treat the three tools like any other coding tool.
+- **Built-in `web_fetch`** (`src/coding/web.rs`, feature `web`, opt-in, no Python counterpart,
+  #270). With `AGENTKIT_WEB_FETCH=1` (or `"web_fetch": true` in config.json; a project `.env`
+  cannot set it) the coding tools add `web_fetch`: one GET of a public `http://`/`https://`
+  URL, returned as text. It goes through the guardrails and the approval like `run_shell`, as
+  the command `web_fetch <url>` (shell separators and `$<>` percent-encoded, so the approval
+  path sees one command with the program `web_fetch`), and is declared destructive, so
+  `--dry-run` blocks it and read-only roles do not get it. SSRF guard: a custom ureq resolver
+  drops every non-public address (loopback, private, link-local incl. cloud metadata, CGN,
+  multicast, documentation and benchmark nets, IPv6 outside `2000::/3`, `2001::/23`,
+  IPv4-mapped/compatible, NAT64, 6to4 forms); ureq connects only to what it returns, also for
+  literal IPs, so DNS rebinding is refused before a connection. Redirects are followed by
+  `web_fetch`, not by ureq: each target is checked again (ureq would send `user:pw@` of a
+  target as Basic auth), only targets on the approved host are followed (at most 5), and a
+  redirect to another host is returned to the model as a note. No proxy from the environment
+  (it would bypass the resolver), no cookies, no credentials. Limits: connect 10 s, 30 s for
+  the whole fetch incl. redirects and body, 35 s overall wait (ureq has no DNS deadline; the
+  stop button ends the wait), 2 MB body after gzip decoding, text cut so the result fits
+  `TRUNCATE_LIMIT` (the agent loop would otherwise cut its middle). Control characters are
+  removed. Shown are only `text/*`, JSON and XML (incl. `+json`/`+xml`); other types give one
+  line with the size.
+  HTML becomes text through a small hand-written converter (`src/coding/web/html.rs`: drops
+  script/style bodies, block elements become lines, links keep their target, common character
+  references decoded); `html2text` would add 15 crates. Every result starts with a line that
+  marks it as untrusted external content. Non-UTF-8 bodies are decoded lossily.
 - **Write sandbox for shell commands** (`src/sandbox.rs`, feature `sandbox`, opt-in with
   `--sandbox` or `AGENTKIT_SANDBOX=1`, Linux only, no Python counterpart, #87). Landlock lets
   the `run_shell` and background-shell children write only beneath the workspace, the
@@ -765,10 +887,37 @@ sonst:
   If a compaction changes the history, the prefix no longer matches: the answer goes out
   rebuilt from the history, and stale blocks that still slip through are dropped by the
   API (`prefix_mismatch_behavior: "drop_block"`) instead of the request being rejected.
-  Depends on the `openai` feature (same `ureq`), in `auto` behind Azure and OpenAI. Not
-  built in: server-side model fallbacks. A refusal ends as an error with a hint to
-  `--model`, because a fallback mid-stream would have to take back tool calls already
-  reported, which the loop cannot do.
+  Depends on the `openai` feature (same `ureq`), in `auto` behind Azure and OpenAI.
+  A refusal ends as an error with a hint to `--model`.
+- **Model fallback on overload** (Rust agent loop, opt-in). Set an ordered,
+  comma-separated list of model IDs in `OPENAI_FALLBACK_MODELS` (also for
+  Responses and compatible servers) or `ANTHROPIC_FALLBACK_MODELS`. Azure uses
+  deployment names in `AZURE_OPENAI_FALLBACK_DEPLOYMENTS`. For example,
+  `OPENAI_FALLBACK_MODELS=backup-a,backup-b` tries those models in that order.
+  Empty entries, duplicates and the primary are skipped. The CLI builders keep
+  the provider, credentials, wire selection, schema and explicit request options.
+  Each model has its own adapter state, including Anthropic thinking blocks.
+  Library implementations can supply alternatives through `Llm::stream_fallbacks`.
+
+  Each step starts with the primary. HTTP 429 or 529 while opening the stream,
+  or a first stream error of kind `overloaded`, `overloaded_error`,
+  `rate_limit_error` or `rate_limit_exceeded`, advances to the next model.
+  The shared rate-limit gate still applies. Each model gets its own stream
+  retry budget. The last model keeps the usual overload retry policy.
+  `SwitchLlm` selects the primary and its alternatives together for the step.
+  A call to `set` affects the next step, even if a retry is pending. Any
+  successful chunk, including usage or an empty delta, pins the model for
+  the rest of the answer. Emergency compaction preserves that choice. The
+  non-streaming summary call still uses its separately configured model.
+  If Anthropic reports usage before a provider error, the adapter emits that
+  usage before the error. It counts toward the token limit and pins retries.
+
+  A `model_fallback` structured event names each alternative before the request.
+  The CLI and TUI display a single line with control characters replaced.
+  In `agentkit work`, use `--steps` to see these notices with the item ID.
+  Usage totals cover all models under the primary label.
+  A job that switches models skips the `--cache` write, so its
+  result can never be served as a primary-model answer.
 - **Responses API als zweites Leitungsformat des OpenAI-Pfads** (`src/llm/responses.rs`,
   `OPENAI_WIRE_API=responses` bzw. `--wire-api responses`, kein Python-Pendant). Manche
   Reasoning-Modelle nehmen Function-Tools mit Denktiefe nur über `/v1/responses` an;
@@ -795,8 +944,56 @@ sonst:
   Agent), im TUI (Titelzeile) und in der CLI (Bilanzzeile, `--token-limit N` bricht
   kooperativ über den Stop-Knopf ab; `--usage-file DATEI` schreibt die Summe als JSON). Ein Ereignistyp statt `structured`, weil jedes
   Frontend ihn auswertet. Bewusst **keine** Kostenschätzung in Geld: die bräuchte eine
-  Preistabelle, die beim nächsten Preisschritt falsch wäre. Nicht erfasst sind die
-  nicht gestreamten `complete()`-Calls (Kompaktierung) — `Message` trägt keinen Verbrauch.
+  Preistabelle, die beim nächsten Preisschritt falsch wäre. Non-streamed `complete()`
+  calls (compaction, fact extraction) count too: they go through
+  `Llm::complete_with_usage` (default: no usage, for models that report none), also for
+  a reply that ends in an error (content filter, refusal). The agent emits their usage
+  as the same `token_usage` event, in the step of the compaction; a `/compact` between
+  two runs is reported by the next run. The event does not tell them apart from stream
+  calls and carries no model: with `--ctx-compaction-model`, the compaction model's
+  tokens are summed with the agent model's, and `--usage-file` names only the agent
+  model.
+- **Tool and run timing** (Rust only). `AgentEvent::duration_ms` is an optional
+  top-level field in both NDJSON traces and `--format stream-json`. A `tool_result`
+  measures its own call, including failures, even when the agent publishes a batch
+  in call order. Skipped calls and calls shorter than a millisecond report zero.
+  `final` measures time to the answer and `done` includes end-of-run work.
+  All three use a monotonic clock. The existing `data` payloads stay unchanged.
+  The CLI consumes the root `done` event before it reaches stdout.
+- **Run manifests** (Rust only). `EventBus::with_trace` publishes two structured
+  records per run, including sub-agents and strategy phases. Match records
+  within a trace by the top-level `run_id`. Each invocation gets its own ID,
+  even when parallel jobs share a `task_id` and `source`.
+  `run_manifest` records the starting
+  model or deployment label (`null` for an unlabelled model), strategy, active
+  `ctxman` and `dry_run` flags, sorted tool names and configured role and skill
+  directories. `run_outcome` precedes `done` and records elapsed milliseconds,
+  the agent outcome and its numeric exit code. Quoting the cancellation
+  marker in an answer does not cancel a run. A planning-only run without
+  a valid plan reports `invalid_plan` (1). CLI output validation happens
+  later. Forwarders such as the work runner can request these records with
+  `EventBus::with_run_manifests` or `Agent::run_with_trace_events`. Plain buses
+  and callbacks keep their existing event sequence.
+- **Thinking as an event** (`thinking_delta`, `EventData::ThinkingDelta`, no Python
+  counterpart). The loop emits visible reasoning separately from `text_delta`. It never
+  adds reasoning to the final answer or conversation history. The Anthropic adapter
+  requests summarized thinking for adaptive streams and keeps the original blocks for
+  replay. Set `OPENAI_REASONING_SUMMARY=auto` to request summaries on Responses streams.
+  The adapters also accept `response.reasoning_text.delta` and the Chat Completions
+  fields `reasoning_content` and `reasoning` from compatible servers.
+  The TUI shows the main agent's thinking in the detailed view (`Ctrl+O` or `F3`).
+  ACP forwards it as `agent_thought_chunk`. Both include the main agent's phases
+  in `--mode plan` and `-s plan_execute` and hide thinking from helpers and swarm
+  members. The regular CLI keeps the spinner running while it hides thinking.
+  Both `--format stream-json` and `--trace DIR` include thinking from all agents
+  with their `source` tags. Treat these outputs as sensitive.
+
+  **Library migration.** The new public `Delta::thinking` field breaks existing
+  two-field struct literals. Custom `Llm` implementations can use
+  `Delta { content, tool_calls, ..Delta::default() }` when they have no thinking
+  to report. Use `Chunk::thinking(text)` for a standalone fragment. Exhaustive
+  matches on `EventData` must also handle `ThinkingDelta`.
+
 - **Schema-Prüfung ohne Abhängigkeit** (`src/schema.rs`, kein Python-Pendant). `--schema`
   und `--check` der CLI prüfen die Antwort gegen die Teilmenge von JSON Schema, die
   Extraktions-Schemas tatsächlich nutzen (`type`, `enum`, `const`, `properties`,
@@ -855,6 +1052,7 @@ let mut agent = agentkit::Agent::new(llm, tools);
 ```bash
 cargo test --no-default-features          # Tests ohne Netz/TLS-Abhängigkeiten
 cargo test --no-default-features --features ctxman   # inkl. ctxman-Integration
+cargo test --no-default-features --features web      # web_fetch (offline; local addresses must be refused)
 cargo build                               # mit Feature `openai` (ureq + rustls)
 cargo run --example react_fake --no-default-features
 cargo run --example coding_swarm --no-default-features
@@ -876,8 +1074,8 @@ Logik bleibt in diesem Crate. Mit echtem LLM ist die Executable der **volle Codi
 Schwärme), ohne Key ein netzfreier Demo-Modus:
 
 ```powershell
-# Windows, ohne Rust-Toolchain: Release-Binary holen, in den PATH legen, Config anlegen
-irm https://raw.githubusercontent.com/rudi77/agentkit_rs/main/scripts/agentkit_setup.ps1 | iex
+# Windows, no Rust toolchain: fetch the release binary, add it to PATH, create the config
+irm https://github.com/rudi77/agentkit_rs/releases/latest/download/agentkit_setup.ps1 | iex
 ```
 
 ```bash
@@ -901,8 +1099,8 @@ Other options include `-y/--yes` (skip approval prompts), `--steps`, `--no-color
 `-p/--print`, `--mcp-config FILE`, `--mcp NAME` (repeatable), `--no-mcp`,
 `--system TEXT`, `--system-file FILE` and `--profile FILE` (settings for one pipeline stage).
 
-Slash-Befehle in der Session: `/help /clear /reset /plan /tools /skills /agents /export /context /model /compact
-/sessions /rewind /fork /mcp /exit`.
+Slash commands in the session: `/help /clear /reset /plan /tools /skills /agents /export /context /model /compact
+/sessions /rewind /fork /mcp /exit`, plus own commands as `/NAME args` (see "Eigene Befehle").
 `Ctrl-C` bricht die laufende Aufgabe kooperativ ab (zweimal = beenden).
 
 **Konfiguration** (`agentkit config init|path|show|trust`, siehe [`src/config.rs`](src/config.rs)):
@@ -982,12 +1180,12 @@ Diese Optionen machen agentkit zu einem Baustein wie `grep`, `jq` oder `xargs`.
 | `--each` | Jede nicht leere stdin-Zeile ist ein eigener Auftrag. `{}` im Prompt wird durch die Zeile ersetzt, ohne `{}` hängt sie als Kontext an. Auf stdout steht JSONL in Eingabe-Reihenfolge, je Zeile `index`, `input`, `exit`, `result` und `usage`. Der Exit-Code ist `0`, wenn alle Zeilen gelangen, sonst der Code der ersten fehlgeschlagenen. |
 | `-j N` / `--jobs N` | Mit `--each` laufen N Aufträge gleichzeitig. `--token-limit` und `--timeout` gelten für den ganzen Lauf. |
 | `--patch` | Der Agent arbeitet auf einer Kopie des Workspaces. Auf stdout steht ein Unified Diff für `git apply`, die Antwort des Agenten geht auf stderr, das Original bleibt unberührt. Im Git-Repo wird kopiert, was Git kennt oder nicht ignoriert. `run_shell` läuft in der Kopie, ist aber keine Sandbox. |
-| `--format stream-json` | Jedes Ereignis steht als eigene JSON-Zeile auf stdout. Die Zeile hat die Felder der Trace-Zeile (`schema_version`, `seq`, `at_ms`, `task_id`, `source`, `call_id` bei Tool-Ereignissen, `etype`, `data`) und zusätzlich `type`, das gleich `etype` ist. Anders als die Trace-Datei ist sie ungekürzt und enthält `text_delta`. Zum Schluss folgt ein `{"type": "result", "exit", "result", "usage"}`. |
-| `--cache DIR` | Bei gleichem Modell, Zusatz-Prompt, Werkzeugen, Format, Schema und Auftrag kommt das gespeicherte Ergebnis, ohne dass das Modell erneut gefragt wird. Gespeichert werden nur erfolgreiche Läufe. Mit Werkzeugen sieht der Cache den Stand des Workspaces nicht, am besten passt er zu `--tools none`. |
+| `--format stream-json` | Print one unabridged JSON line per event, including `text_delta`. Each line uses the trace fields (`schema_version`, `seq`, `at_ms`, `task_id`, `source`, `etype`, `data` and, when available, `run_id`, `call_id` and `duration_ms`) plus `type`, equal to `etype`. The last line has type `result` with `exit`, `result` and `usage`. |
+| `--cache DIR` | Reuse successful results for the same model, prompt, tools, strategy, format, schema and task. Jobs that use a fallback model skip the write. Best with `--tools none`, since the key excludes workspace state. |
 | `--timeout DAUER` | Obergrenze der Laufzeit (`90`, `30s`, `5m`, `1h`). Danach wird der Lauf abgebrochen und endet mit Exit `124` wie bei `timeout(1)`. Reagiert er nach zwei Sekunden nicht, endet der Prozess hart. |
 | `-f DATEI` | Datei mit Namen als Kontext (`--- Datei: NAME ---`), mehrfach möglich. |
 | `-o DATEI` | Das Resultat geht in DATEI statt auf stdout. Die Datei wird erst beim ersten Schreiben angelegt, ein gescheiterter Lauf lässt sie also unverändert. |
-| `--usage-file DATEI` | Nach dem Lauf steht in DATEI nur der gemessene Token-Verbrauch als JSON: `{"model", "input_tokens", "cached_input_tokens", "output_tokens"}`, alle Agenten und Wiederholungen zusammen (bei `--each` alle Zeilen). Ohne Inhalte, anders als `--trace` — für Kostenabrechnung, wo kein Trace entstehen soll. Gilt für One-shot, `-p`, `--each` und `--patch`, nicht für REPL/TUI. `model` ist das tatsächlich gebaute Modell (auch aus Umgebung oder `.env`). Die Summe ist eine Untergrenze: nicht gestreamte Kompaktierungs-Calls fehlen. Eine vorhandene Datei wird zu Beginn gelöscht; endet der Lauf vor dem Schreiben (auch bei `--timeout` wird noch geschrieben), fehlt sie. |
+| `--usage-file DATEI` | Nach dem Lauf steht in DATEI nur der gemessene Token-Verbrauch als JSON: `{"model", "input_tokens", "cached_input_tokens", "output_tokens"}`, alle Agenten und Wiederholungen zusammen (bei `--each` alle Zeilen). Ohne Inhalte, anders als `--trace` — für Kostenabrechnung, wo kein Trace entstehen soll. Gilt für One-shot, `-p`, `--each` und `--patch`, nicht für REPL/TUI. `model` ist das tatsächlich gebaute Modell (auch aus Umgebung oder `.env`). Kompaktierungs- und Fact-Extraction-Calls zählen mit; ein eigenes Kompaktierungsmodell (`--ctx-compaction-model`) steht dabei nicht getrennt, seine Tokens zählen unter `model`. Eine vorhandene Datei wird zu Beginn gelöscht; endet der Lauf vor dem Schreiben (auch bei `--timeout` wird noch geschrieben), fehlt sie. |
 | `-q` | stderr ist komplett stumm, der Exit-Code trägt die Information. Shell-Befehle laufen nur mit `-y` oder über die allow-Liste, weil niemand eine Rückfrage sähe. |
 
 ```bash
@@ -1022,6 +1220,22 @@ Komma-Listen, relative Pfade in `schema` und `system_file` gelten ab der Befehls
 `agentkit run` ohne Namen listet die vorhandenen Befehle. `agentkit run NAME acp` bzw.
 `agentkit run NAME mcp-serve` wendet das Befehlsprofil auch auf diese Server an — so bekommt
 ein Editor einen eigenen Modus.
+
+**In the REPL and TUI** every command with prompt text is also a slash command: `/NAME args`
+sends the text below the frontmatter (or `system`/`system_file`, with the same precedence as
+`agentkit run`) as a task to the running session — as a task, not as the system prompt that
+`agentkit run NAME` makes of it. `$ARGUMENTS` in the text is replaced by `args`; without the
+placeholder, `args` is appended after a blank line. A custom command never approves or discards
+a plan that waits for approval; its prompt counts as a remark on the plan. Only the prompt
+counts: the settings of the frontmatter (`model`, `tools`, `mcp`, …) do not change a running
+session — a command can never widen its tools or approvals halfway through; the session says
+which settings it skipped. They apply with `agentkit run NAME`. A built-in slash command wins
+on a name clash (`/help`, `/undo`, …); the session warns once at start. Commands of enabled
+plugins count as well, with the same precedence as `agentkit run` (own command first); with
+`--tools` they are left out, like everything installed. `/help`, Tab completion and the TUI
+popup list them. A command without prompt text (only settings, like the `coding` plugin's)
+stays `agentkit run NAME` only. The shared rules live in `src/prompt_commands.rs`; loading the
+files is the executable's job.
 
 #### Skills und Plugins installieren: `agentkit skills …`, `agentkit plugins …`
 
@@ -1394,6 +1608,20 @@ der Rust-Port aus [`../ctxman_rs`](../ctxman_rs) das Kontext-Management
   externalisierbar, große Ergebnisse wandern weiter in den Blob Store und bleiben
   als Ref-Hinweis erreichbar, statt ganz zu verschwinden. Über `--ctx-policy`
   überschreibbar.
+- **TTL evictions in batches.** Between Soft and half way to Hard, agentkit
+  does not evict each expired result on the turn it expires. It waits until
+  the oldest expired segment is 4 turns past its TTL and then evicts all
+  expired ones in one Minor GC. Every eviction changes the history in the
+  middle, so the provider's prompt cache can only reuse what comes before it.
+  Measured in `tests/ctx_prefix_stability.rs`: without batching the request
+  prefix broke on 26 of 28 turns above Soft, with batching on 6 of 28. An
+  expired result stays at most 3 turns longer, never shorter. Lossless
+  externalization still runs at once, and that GC run also evicts every
+  expired segment; a large result on every turn therefore still changes the
+  history every turn. From half way to Hard on, and at Emergency, `/compact`
+  or over budget, expired segments go at once. A turn that jumps into Hard
+  first evicts the deferred segments; the lossy Major GC runs only if the
+  context is still at Hard after that.
 - **Policy konfigurierbar (`--ctx-policy FILE`):** ein partielles JSON-Overlay über
   die Default-Policy — nur die angegebenen Felder werden überschrieben, Objekte
   rekursiv gemergt. Unbekannte Felder und inkonsistente Watermarks (soft < hard <
@@ -1675,10 +1903,12 @@ die Aktivierung samt Tokenizer; bei Resume weist sie auf die eingefrorene Policy
 Konfiguration wie im CLI (`.env` im Arbeitsverzeichnis, sonst `~/.agentkit/config.json`).
 LLM-Auswahl (ohne `--demo`): `AZURE_OPENAI_*` → Azure, sonst `OPENAI_API_KEY` oder
 `OPENAI_BASE_URL` (+ optional `OPENAI_MODEL`) → OpenAI bzw. lokaler OpenAI-kompatibler
-Server, sonst `ANTHROPIC_API_KEY` → Anthropic, sonst der netzfreie **Demo-LLM**. MCP-Optionen (`--mcp-config`, `--mcp`, `--no-mcp`) gelten
-auch hier; **F2** öffnet im UI das MCP-Panel zum Ein-/Ausschalten der Server. Tasten:
-`Enter` senden, `Esc` abbrechen/beenden, `Shift-Tab` Modus wechseln (nachfragen/auto/plan), `F2`
-MCP-Panel, `Ctrl-C` beenden, `↑↓/PgUp/PgDn/End` scrollen.
+Server, sonst `ANTHROPIC_API_KEY` → Anthropic, sonst der netzfreie **Demo-LLM**.
+
+Press `Enter` to submit a task or queue it for the next turn. Press `F4` to send
+text to the running agent. Use `Esc` to cancel, `Shift-Tab` to change modes,
+`Ctrl-C` to quit and `↑↓/PgUp/PgDn/End` to scroll. The TUI accepts `--mcp-config`,
+`--mcp` and `--no-mcp`. Press `F2` to enable or disable MCP servers.
 
 **`/context`** (Alias `/ctx`) zeigt die aktuelle **Kontext-Belegung** des Agenten —
 visuell wie in der Claude-Code-CLI als farbiges Raster plus textuelle Legende: pro
@@ -1719,6 +1949,12 @@ Daraus baut der Kontext-Reiter von agentkit-viz Speicherkarte, Token-Verlauf und
 GC-Strom. Python kennt beides nicht; es ist reine Diagnose neben dem Ereignisstrom und
 ändert am Loop nichts.
 
+The whole history also goes out again (`messages_from = 0`) after `/compact` without
+ctxman and after a loaded history was adopted (`Agent::adopt_history`). Without ctxman the
+record's `report` counts the whole history once at the start of a run and after that only
+the messages that are new since the previous record, so a step no longer reads the whole
+history (#313).
+
 ## Performance: Rust vs. Python
 
 Die Benchmarks messen **reinen Framework-Overhead** mit einem FakeLlm (kein Netz —
@@ -1753,3 +1989,84 @@ Beispiel-Lauf (Linux, Python 3.11; vollständige Tabelle in
 - Bei **echten** LLM-Calls verschwindet dieser Overhead im Netzwerk-Rauschen — der
   Rust-Vorteil zählt v. a. bei hohem Tool-/Event-Durchsatz, vielen parallelen
   Sub-Agents und vorhersagbarer Latenz (kein GC).
+
+### Cost of the per-step context record (`bench snapshot`)
+
+Every model step builds a `context_snapshot` record, whether or not anyone listens.
+`bench snapshot` measures what that costs at 50, 500 and 2,000 history messages, next to
+the non-LLM time of a whole step (a real coding agent against a scripted model that
+serializes the request body like the HTTP clients do):
+
+```bash
+cargo run --bin bench --release --no-default-features -- snapshot                    # without ctxman
+cargo run --bin bench --release --no-default-features --features ctxman -- snapshot  # adds the ctxman rows
+```
+
+It prints a table on stderr and one JSON line (`{"lang":"rust","snapshot":[...]}`) on stdout,
+and checks the decision rule of #313 at 500 messages: optimize only if the record costs
+more than 5 % of the non-LLM step or more than 10 ms at p95.
+
+Example run (Windows, release build, p50 in µs; issue #313). `Step` is the non-LLM time of
+a whole step, `Record` the time of the record in the loop, `Full count` what a full count of
+the history (`context_report`) costs, which the record paid in every step before #313:
+
+| Mode | Messages | Step | Record | Full count | Share of the step |
+|---|---:|---:|---:|---:|---:|
+| without ctxman | 50 | 218 | 28 | 41 | 13 % |
+| without ctxman | 500 | 1,094 | 29 | 167 | 2.7 % |
+| without ctxman | 2,000 | 4,249 | 43 | 648 | 1.0 % |
+| ctxman | 50 | 549 | 216 | – | 39 % |
+| ctxman | 500 | 4,139 | 1,702 | – | 41 % |
+| ctxman | 2,000 | 18,692 | 7,107 | – | 38 % |
+
+- The loop runs a few steps around each size (`range` in the table of `bench snapshot`);
+  the parts are timed on an agent with exactly that many messages.
+- Without ctxman the full count of the history was most of the record. It is now counted
+  once per run and after that only for the new messages of a step, which brings the record
+  below the threshold. At 50 messages the share is higher only because the whole step is
+  short.
+- The schema fingerprint costs about 10 µs per step (under 1 % of a step); it is not cached.
+- With ctxman the record is dominated by the details of every segment (`ctx`, about
+  1.6 ms at 500 messages, 148 KB of trace per step), and it is above the threshold of #313.
+  Making that cheaper means sending only changed segments, which changes the per-step
+  trace contract and the viewer; that is a separate decision, not part of this change.
+
+### TUI frame time (#314)
+
+The TUI redraws after every batch of agent events and key presses (the loop polls every
+50 ms), and on every 100 ms spinner tick while the agent runs. Text deltas that queue up
+between two frames are applied one after another, then drawn once. The transcript keeps
+its whole scrollback. An ignored test measures one frame at about 1,000, 10,000 and 50,000
+transcript lines (120x40, a session of streamed markdown answers and tool lines):
+
+```bash
+cargo test --release --no-default-features --features tui --lib frame_time -- --ignored --nocapture
+```
+
+Decision rule of #314: cache the wrapping only if a frame takes more than 16 ms (one frame
+at 60 Hz) at 10,000 lines. Before the change every frame cloned and wrapped the whole
+transcript to count its rows and to find the visible part. Measured on Windows, release
+build, p50 in ms:
+
+| Lines | Idle frame | Scrolled up | Previous transcript | Streaming frame |
+|---:|---:|---:|---:|---:|
+| 1,012 | 0.33 | 0.34 | 9.15 | 1.52 |
+| 10,010 | 0.39 | 0.41 | 96.9 | 2.11 |
+| 50,006 | 0.34 | 0.34 | 513 | 1.50 |
+
+- `Previous transcript` is the transcript part of every frame before #314 on the same
+  transcript, as the test still runs it: clone and wrap everything, and past 65,535 rows
+  clone again and wrap the leading lines once more to drop the hidden ones. The rest of a
+  frame costs about what `Idle frame` costs. At 10,000 lines its p95 was 122 ms, so the
+  cache was built.
+- The transcript (`src/tui/transcript.rs`) now keeps the running row count of every line
+  for the last width. A frame wraps only lines that are new or changed since the previous
+  frame and clones and renders only the lines in view. Every write to the transcript drops
+  the cached rows from the first changed line on; a new width wraps everything once.
+- `Streaming frame` appends one token to a 200-line answer at the end of the transcript
+  (201 more lines) and draws: the answer is parsed as markdown again and its lines are
+  wrapped again on every delta, so its cost grows with the length of the answer, not of
+  the transcript. When several deltas queue up before a frame, each delta pays the parse
+  once and the frame is drawn once.
+- No line is dropped: the scrollback stays complete, and scrolling to the top still shows
+  the first line.

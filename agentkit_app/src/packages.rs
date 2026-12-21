@@ -21,7 +21,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crate::upgrade::Netz;
+use crate::upgrade::{
+    download_url, latest_release_tag, normalisiere_tag, verify_checksum, Netz, CHECKSUM_FILE, REPO,
+};
 
 /// Die Dateien eines Eintrags: relativer Pfad (mit `/`) → Text.
 pub type Files = BTreeMap<String, String>;
@@ -44,8 +46,7 @@ impl Kind {
         }
     }
 
-    /// Das Release-Asset. Stabil und unversioniert wie alle Assets
-    /// (`releases/latest/download/<asset>`).
+    /// The asset name stays the same across release tags.
     pub fn asset(self) -> &'static str {
         match self {
             Kind::Skills => "agentkit-skills.json",
@@ -890,44 +891,85 @@ fn first_sentence(text: &str) -> String {
 
 // ------------------------------------------------------------- Kommandozeile
 
-/// Die URL des Release-Pakets — aus [`crate::upgrade::REPO`] und dem festen
-/// Asset-Namen gebaut, nie aus einer Eingabe.
+/// The stable package URL. The release adapter resolves it to a pinned tag.
 pub fn release_url(kind: Kind) -> String {
     format!(
-        "https://github.com/{}/releases/latest/download/{}",
-        crate::upgrade::REPO,
+        "https://github.com/{REPO}/releases/latest/download/{}",
         kind.asset()
     )
 }
 
-/// Die Hilfe zu `agentkit skills` bzw. `agentkit plugins`.
+fn download_pack(kind: Kind, net: &dyn Netz) -> Result<Vec<u8>, String> {
+    // A new release may become latest between the two downloads.
+    let tag = normalisiere_tag(&latest_release_tag(net)?)
+        .map_err(|_| "GitHub returned an invalid release tag.")?;
+    let url = download_url(REPO, &tag, kind.asset());
+    let bytes = net.bytes(&url)?;
+    // Hash the original bytes before decoding or selecting any package entries.
+    verify_checksum(net, &tag, kind.asset(), &bytes)
+        .map_err(|e| format!("{e} Installation aborted."))?;
+    Ok(bytes)
+}
+
+/// Only serve verified package bytes. Resolve the release lazily so local
+/// installs and commands such as `list` never contact GitHub.
+struct VerifiedRelease<'a> {
+    kind: Kind,
+    net: &'a dyn Netz,
+}
+
+impl Netz for VerifiedRelease<'_> {
+    fn bytes(&self, url: &str) -> Result<Vec<u8>, String> {
+        if url != release_url(self.kind) {
+            return Err(format!("Unexpected package URL: {url}"));
+        }
+        download_pack(self.kind, self.net)
+    }
+
+    fn text(&self, url: &str) -> Result<String, String> {
+        String::from_utf8(self.bytes(url)?).map_err(|_| format!("{url}: invalid UTF-8"))
+    }
+}
+
+/// Help for `agentkit skills` and `agentkit plugins`.
 pub fn help(kind: Kind) -> String {
     let verb = kind.dir();
     let extra = if kind == Kind::Plugins {
-        "\n  enable NAME            Plugin einschalten\n  disable NAME           Plugin ausschalten (bleibt installiert)"
+        "\n  enable NAME            enable a plugin\n  disable NAME           disable a plugin without removing it"
     } else {
         ""
     };
     format!(
-        "agentkit {verb} — installierbare {verb} verwalten\n\n\
-         Nutzung: agentkit {verb} <unterkommando>\n\n  \
-         list                   installierte {verb} anzeigen\n  \
-         install NAME…          aus dem agentkit-Release installieren ({asset})\n  \
-         install --all          alle {verb} des Release-Pakets installieren\n  \
-         install PFAD           aus einem lokalen Ordner oder einer Paketdatei (.json)\n  \
-         remove NAME            entfernen{extra}\n  \
-         pack DIR…              Paketdatei aus Ordnern bauen (auf stdout)\n\n\
-         Installiert wird nach {ort}. Ein vorhandener Pfad gilt als lokale Quelle\n\
-         (im Zweifel ./NAME schreiben), sonst wird NAME aus dem Release geladen.\n",
+        "agentkit {verb} — manage installed {verb}\n\n\
+         Usage: agentkit {verb} <subcommand>\n\n  \
+         list                   list installed {verb}\n  \
+         install NAME…          install from the latest stable release ({asset})\n  \
+         install --all          install all {verb} from the release package\n  \
+         install PATH           install from a local directory or package file (.json)\n  \
+         remove NAME            uninstall by name{extra}\n  \
+         pack DIR…              write a package from directories to stdout\n\n\
+         Installs to <config_dir>/{verb}/<name>/. An existing path takes precedence.\n\
+         Downloads use the GitHub API to select one release and require a matching\n\
+         SHA-256 in that release's {CHECKSUM_FILE}.\n\
+         Local installs work offline and skip the release checksum check.\n",
         asset = kind.asset(),
-        ort = format_args!("<config_dir>/{verb}/<name>/"),
     )
 }
 
-/// Führt `agentkit skills|plugins …` aus. `root` ist das Config-Verzeichnis,
-/// `net` der Download — `None`, wenn das Binary ohne HTTP gebaut ist; dann
-/// gehen nur lokale Quellen. Liefert, was auf stdout gehört.
-pub fn dispatch(
+/// Run a skills or plugins command and return its stdout. Remote installs
+/// require a checksum from the same release, even with a custom HTTP adapter.
+/// With no adapter only local sources are available.
+pub fn dispatch_with_network(
+    kind: Kind,
+    argv: &[String],
+    root: Option<&Path>,
+    net: Option<&dyn Netz>,
+) -> Result<String, String> {
+    let release = net.map(|net| VerifiedRelease { kind, net });
+    dispatch(kind, argv, root, release.as_ref().map(|r| r as &dyn Netz))
+}
+
+fn dispatch(
     kind: Kind,
     argv: &[String],
     root: Option<&Path>,
@@ -1005,7 +1047,7 @@ fn install_cmd(
             )?;
             let url = release_url(kind);
             let bytes = net.bytes(&url)?;
-            let text = String::from_utf8(bytes).map_err(|_| format!("{url}: kein Text"))?;
+            let text = String::from_utf8(bytes).map_err(|_| format!("{url}: invalid UTF-8"))?;
             let items = parse_pack(&text, kind).map_err(|e| format!("{url}: {e}"))?;
             let wanted: Vec<String> = if all {
                 items.keys().cloned().collect()
@@ -1593,5 +1635,212 @@ mod tests {
             "flat copies are kept"
         );
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    const SKILLS_JSON: &str = r#"{"format":"agentkit-paket","kind":"skills","version":1,"items":{"review":{"SKILL.md":"Review the diff."}}}"#;
+    // Computed independently over the exact JSON bytes, without a trailing newline.
+    const SKILLS_HASH: &str = "28b83b8dd81ef6d452771207dfd7e98467bffad7ccdb77e1691983bf2a49735d";
+    #[cfg(feature = "upgrade")]
+    const PLUGINS_JSON: &str = r#"{"format":"agentkit-paket","kind":"plugins","version":1,"items":{"demo":{"plugin.json":"{\"name\":\"demo\"}"}}}"#;
+    const LATEST_API: &str = "https://api.github.com/repos/rudi77/agentkit_rs/releases/latest";
+
+    struct PackageNet {
+        release: &'static str,
+        body: Result<&'static str, &'static str>,
+        sums: Result<String, &'static str>,
+        calls: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl PackageNet {
+        fn new(
+            body: Result<&'static str, &'static str>,
+            sums: Result<String, &'static str>,
+        ) -> Self {
+            Self {
+                release: r#"{"tag_name":"v1.2.3"}"#,
+                body,
+                sums,
+                calls: Default::default(),
+            }
+        }
+    }
+
+    impl Netz for PackageNet {
+        fn bytes(&self, url: &str) -> Result<Vec<u8>, String> {
+            self.calls.borrow_mut().push(url.to_owned());
+            self.body
+                .map(|s| s.as_bytes().to_vec())
+                .map_err(String::from)
+        }
+
+        fn text(&self, url: &str) -> Result<String, String> {
+            self.calls.borrow_mut().push(url.to_owned());
+            match url {
+                LATEST_API => Ok(self.release.into()),
+                "https://github.com/rudi77/agentkit_rs/releases/download/v1.2.3/SHA256SUMS" => {
+                    self.sums.clone().map_err(String::from)
+                }
+                _ => panic!("unexpected request to {url}"),
+            }
+        }
+    }
+
+    #[test]
+    fn missing_or_invalid_release_tag_stops_before_downloading_assets() {
+        for release in ["{}", r#"{"tag_name":"v1.2.3/../../other"}"#] {
+            let mut net = PackageNet::new(Ok(SKILLS_JSON), Err("unexpected checksum request"));
+            net.release = release;
+            assert!(download_pack(Kind::Skills, &net).is_err());
+            assert_eq!(net.calls.into_inner(), [LATEST_API]);
+        }
+    }
+
+    #[cfg(feature = "upgrade")]
+    #[test]
+    fn matching_release_checksums_allow_named_and_all_installs() {
+        let plugin_hash = "05ee7d9a54ec5618eadecf03d89205a7495566c5145e480ce5146e286c524331";
+        let sums =
+            format!("{SKILLS_HASH}  agentkit-skills.json\n{plugin_hash} *agentkit-plugins.json\n");
+        let root = tmp("verified");
+        for (kind, arg, asset, body, file) in [
+            (
+                Kind::Skills,
+                "review",
+                "agentkit-skills.json",
+                SKILLS_JSON,
+                "skills/review/SKILL.md",
+            ),
+            (
+                Kind::Plugins,
+                "--all",
+                "agentkit-plugins.json",
+                PLUGINS_JSON,
+                "plugins/demo/plugin.json",
+            ),
+        ] {
+            let net = PackageNet::new(Ok(body), Ok(sums.clone()));
+            dispatch_with_network(
+                kind,
+                &["install".into(), arg.into()],
+                Some(&root),
+                Some(&net),
+            )
+            .unwrap();
+            let base = "https://github.com/rudi77/agentkit_rs/releases/download/v1.2.3";
+            assert_eq!(
+                net.calls.into_inner(),
+                [
+                    LATEST_API.to_owned(),
+                    format!("{base}/{asset}"),
+                    format!("{base}/SHA256SUMS"),
+                ]
+            );
+            assert!(root.join(file).is_file());
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn missing_or_invalid_release_checksums_leave_the_install_directory_empty() {
+        let root = tmp("bad-sums");
+        for (sums, reason) in [
+            (Err("HTTP 404"), "Could not fetch SHA256SUMS"),
+            (Err("transfer interrupted"), "transfer interrupted"),
+            (
+                Ok(format!("{SKILLS_HASH}  agentkit-plugins.json")),
+                "no entry for",
+            ),
+            (Ok("bad  agentkit-skills.json".into()), "malformed entry"),
+        ] {
+            let net = PackageNet::new(Ok(SKILLS_JSON), sums);
+            let err = dispatch_with_network(
+                Kind::Skills,
+                &["install".into(), "--all".into()],
+                Some(&root),
+                Some(&net),
+            )
+            .unwrap_err();
+            assert!(err.contains(reason), "{err}");
+            assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(not(feature = "upgrade"))]
+    #[test]
+    fn custom_network_adapter_cannot_install_without_sha256_support() {
+        let root = tmp("no-sha256");
+        let net = PackageNet::new(
+            Ok(SKILLS_JSON),
+            Ok(format!("{SKILLS_HASH}  agentkit-skills.json")),
+        );
+        let err = dispatch_with_network(
+            Kind::Skills,
+            &["install".into(), "--all".into()],
+            Some(&root),
+            Some(&net),
+        )
+        .unwrap_err();
+        assert!(err.contains("no SHA-256 support"), "{err}");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(feature = "upgrade")]
+    #[test]
+    fn mismatched_plugin_checksum_prevents_installation() {
+        let root = tmp("bad-plugin");
+        let net = PackageNet::new(
+            Ok(PLUGINS_JSON),
+            Ok(format!("{SKILLS_HASH}  agentkit-plugins.json")),
+        );
+        let err = dispatch_with_network(
+            Kind::Plugins,
+            &["install".into(), "--all".into()],
+            Some(&root),
+            Some(&net),
+        )
+        .unwrap_err();
+        assert!(
+            err.contains("Checksum mismatch for agentkit-plugins.json"),
+            "{err}"
+        );
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[cfg(feature = "upgrade")]
+    #[test]
+    fn interrupted_or_mismatched_download_never_replaces_an_installed_skill() {
+        let root = tmp("bad-download");
+        let skill = root.join("skills/review/SKILL.md");
+        std::fs::create_dir_all(skill.parent().unwrap()).unwrap();
+        std::fs::write(&skill, "original").unwrap();
+        let wrong_hash = "0".repeat(64);
+        for (body, hash, reason) in [
+            (
+                Err("transfer interrupted"),
+                SKILLS_HASH,
+                "transfer interrupted",
+            ),
+            (
+                Ok(&SKILLS_JSON[..SKILLS_JSON.len() - 1]),
+                SKILLS_HASH,
+                "Checksum mismatch",
+            ),
+            (Ok(SKILLS_JSON), wrong_hash.as_str(), "Checksum mismatch"),
+        ] {
+            let net = PackageNet::new(body, Ok(format!("{hash}  agentkit-skills.json")));
+            let err = dispatch_with_network(
+                Kind::Skills,
+                &["install".into(), "review".into()],
+                Some(&root),
+                Some(&net),
+            )
+            .unwrap_err();
+            assert!(err.contains(reason), "{err}");
+            assert_eq!(std::fs::read_to_string(&skill).unwrap(), "original");
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 }

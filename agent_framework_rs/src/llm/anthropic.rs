@@ -36,8 +36,8 @@ use serde_json::{json, Value};
 
 use super::openai::{describe_error, http_agent};
 use super::{
-    sse_event_stream, text_of, Chunk, ChunkStream, Delta, Llm, Message, SseStep, ToolCallDelta,
-    Usage,
+    sse_event_stream, text_of, Chunk, ChunkStream, Delta, Llm, Message, MeteredReply, SseStep,
+    ToolCallDelta, Usage,
 };
 
 /// Modell, wenn `ANTHROPIC_MODEL` nicht gesetzt ist.
@@ -56,6 +56,7 @@ const MAX_TOKENS_COMPLETE: u64 = 16_000;
 
 /// Anthropic-LLM über die Messages API.
 pub struct AnthropicLlm {
+    fallbacks: Vec<(String, Arc<dyn Llm>)>,
     url: String,
     api_key: String,
     model: String,
@@ -82,6 +83,7 @@ impl AnthropicLlm {
     /// Standard-Endpunkt `https://api.anthropic.com`.
     pub fn new(api_key: &str, model: &str) -> Self {
         AnthropicLlm {
+            fallbacks: Vec::new(),
             url: "https://api.anthropic.com/v1/messages".to_string(),
             api_key: api_key.to_string(),
             model: model.to_string(),
@@ -115,6 +117,21 @@ impl AnthropicLlm {
         self
     }
 
+    pub(crate) fn with_env_fallbacks(mut self) -> Self {
+        let list = std::env::var("ANTHROPIC_FALLBACK_MODELS").unwrap_or_default();
+        for name in super::fallback_names(&self.model, &list) {
+            // Each model needs its own thinking-block replay cache.
+            let mut other = Self::new(&self.api_key, &name);
+            other.url.clone_from(&self.url);
+            other.effort.clone_from(&self.effort);
+            other.max_tokens = self.max_tokens;
+            other.output_format.clone_from(&self.output_format);
+            self.fallbacks
+                .push((format!("anthropic:{name}"), Arc::new(other)));
+        }
+        self
+    }
+
     fn body(&self, messages: &[Value], tools: Option<&[Value]>, stream: bool) -> Value {
         let replay = self.replay.lock().unwrap();
         let (system, msgs) = convert_messages(messages, &replay);
@@ -144,6 +161,11 @@ impl AnthropicLlm {
                 "type": "adaptive",
                 "block_binding": {"prefix_mismatch_behavior": "drop_block"},
             });
+            // Some models omit the text by default. Only streaming calls
+            // have a frontend to consume the summary.
+            if stream {
+                body["thinking"]["display"] = json!("summarized");
+            }
         }
         if let Some(effort) = &self.effort {
             body["output_config"]["effort"] = json!(effort);
@@ -173,28 +195,45 @@ impl AnthropicLlm {
 }
 
 impl Llm for AnthropicLlm {
+    fn trace_label(&self) -> Option<String> {
+        Some(format!("anthropic:{}", self.model))
+    }
+
+    fn stream_fallbacks(&self) -> Vec<(String, Arc<dyn Llm>)> {
+        self.fallbacks.clone()
+    }
+
     fn cache_identity(&self) -> Option<String> {
         self.max_tokens.map(|n| json!([self.url, n]).to_string())
     }
 
     fn complete(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<Message, String> {
+        self.complete_with_usage(messages, tools).0
+    }
+
+    fn complete_with_usage(&self, messages: &[Value], tools: Option<&[Value]>) -> MeteredReply {
         let body = self.body(messages, tools, false);
-        let resp = crate::agent::retry_request(crate::agent::DEFAULT_RETRY_BACKOFF_MS, || {
+        let sent = crate::agent::retry_request(crate::agent::DEFAULT_RETRY_BACKOFF_MS, || {
             self.request()
                 .send_json(body.clone())
                 .map_err(describe_error)
-        })?;
-        let v: Value = resp.into_json().map_err(|e| e.to_string())?;
+        });
+        let v: Value = match sent.and_then(|resp| resp.into_json().map_err(|e| e.to_string())) {
+            Ok(v) => v,
+            Err(e) => return (Err(e), None),
+        };
+        let usage = v["usage"].is_object().then(|| usage_of(&v["usage"]));
         if v["stop_reason"] == "refusal" {
-            return Err(refusal_error(&v["stop_details"]));
+            return (Err(refusal_error(&v["stop_details"])), usage);
         }
         let blocks = v["content"].as_array().cloned().unwrap_or_default();
         let (text, tool_calls) = openai_view(&blocks);
         remember_blocks(&self.replay, prefix_hash(messages), &blocks);
-        Ok(Message {
+        let reply = Message {
             content: Some(text),
             tool_calls,
-        })
+        };
+        (Ok(reply), usage)
     }
 
     fn stream(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<ChunkStream, String> {
@@ -202,6 +241,7 @@ impl Llm for AnthropicLlm {
         let resp = self.request().send_json(body).map_err(describe_error)?;
         let lines = BufReader::new(resp.into_reader()).lines();
         let mut state = StreamState {
+            show_thinking: self.thinking,
             replay: self.replay.clone(),
             prefix: prefix_hash(messages),
             ..StreamState::default()
@@ -211,11 +251,15 @@ impl Llm for AnthropicLlm {
             None,
             "message_stop",
             move |ev: Value| {
-                // Das Ende steht am Ereignistyp: `message_stop` oder ein Fehler.
                 let stop = ev["type"] == "message_stop";
                 match state.handle(&ev) {
                     Err(e) => SseStep::End {
-                        chunk: None,
+                        // A provider error can replace message_stop. Report
+                        // any usage first so it counts and pins the model.
+                        chunk: state.usage.map(|usage| Chunk {
+                            usage: Some(usage),
+                            ..Chunk::default()
+                        }),
                         error: Some(e),
                     },
                     Ok(chunk) if stop => SseStep::End { chunk, error: None },
@@ -499,11 +543,14 @@ fn push_block(out: &mut Vec<Value>, role: &str, block: Value) {
 /// Zustand eines laufenden SSE-Streams.
 #[derive(Default)]
 struct StreamState {
+    /// Only expose summaries we requested. A proxy may return thinking
+    /// even for models where adaptive thinking is disabled.
+    show_thinking: bool,
     /// Die Blöcke der Antwort, wie sie ankommen (Index = `index` des Ereignisses).
     blocks: Vec<Value>,
     /// Die Teil-JSONs der `tool_use`-Blöcke, bis `content_block_stop` sie parst.
     partial_json: HashMap<usize, String>,
-    usage: Usage,
+    usage: Option<Usage>,
     stop_reason: Option<String>,
     stop_details: Value,
     replay: Arc<Mutex<HashMap<String, Value>>>,
@@ -512,20 +559,27 @@ struct StreamState {
     prefix: u64,
 }
 
+/// An Anthropic `usage` object as [`Usage`]; missing fields count as 0.
+fn usage_of(u: &Value) -> Usage {
+    let n = |k: &str| u[k].as_u64().unwrap_or(0);
+    // `input_tokens` is only the uncached rest; the sum of all three is the
+    // whole prompt.
+    Usage {
+        input_tokens: n("input_tokens")
+            + n("cache_creation_input_tokens")
+            + n("cache_read_input_tokens"),
+        output_tokens: n("output_tokens"),
+        cached_input_tokens: n("cache_read_input_tokens"),
+    }
+}
+
 impl StreamState {
     /// Ein SSE-Ereignis verarbeiten. `Ok(Some)` = ein Chunk für den Loop.
     fn handle(&mut self, ev: &Value) -> Result<Option<Chunk>, String> {
         match ev["type"].as_str().unwrap_or("") {
             "message_start" => {
-                let u = &ev["message"]["usage"];
-                let n = |k: &str| u[k].as_u64().unwrap_or(0);
-                // `input_tokens` ist nur der ungecachte Rest; die Summe aller
-                // drei ist der ganze Prompt.
-                self.usage.input_tokens = n("input_tokens")
-                    + n("cache_creation_input_tokens")
-                    + n("cache_read_input_tokens");
-                self.usage.cached_input_tokens = n("cache_read_input_tokens");
-                self.usage.output_tokens = n("output_tokens");
+                let usage = &ev["message"]["usage"];
+                self.usage = usage.is_object().then(|| usage_of(usage));
                 Ok(None)
             }
             "content_block_start" => {
@@ -543,6 +597,7 @@ impl StreamState {
                             name: block["name"].as_str().map(String::from),
                             arguments: None,
                         }],
+                        thinking: None,
                     },
                     usage: None,
                     truncated: false,
@@ -563,8 +618,10 @@ impl StreamState {
                         Ok(Some(Chunk::text(t)))
                     }
                     "thinking_delta" => {
-                        append(block, "thinking", d["thinking"].as_str().unwrap_or(""));
-                        Ok(None)
+                        let t = d["thinking"].as_str().unwrap_or("");
+                        append(block, "thinking", t);
+                        let visible = self.show_thinking && block["type"] == "thinking";
+                        Ok((visible && !t.is_empty()).then(|| Chunk::thinking(t)))
                     }
                     "signature_delta" => {
                         append(block, "signature", d["signature"].as_str().unwrap_or(""));
@@ -582,6 +639,7 @@ impl StreamState {
                                     name: None,
                                     arguments: Some(part.to_string()),
                                 }],
+                                thinking: None,
                             },
                             usage: None,
                             truncated: false,
@@ -601,7 +659,7 @@ impl StreamState {
             }
             "message_delta" => {
                 if let Some(out) = ev["usage"]["output_tokens"].as_u64() {
-                    self.usage.output_tokens = out;
+                    self.usage.get_or_insert_with(Usage::default).output_tokens = out;
                 }
                 if let Some(r) = ev["delta"]["stop_reason"].as_str() {
                     self.stop_reason = Some(r.to_string());
@@ -620,7 +678,7 @@ impl StreamState {
                 remember_blocks(&self.replay, self.prefix, &blocks);
                 Ok(Some(Chunk {
                     delta: Delta::default(),
-                    usage: Some(self.usage),
+                    usage: Some(self.usage.unwrap_or_default()),
                     truncated: self.stop_reason.as_deref() == Some("max_tokens"),
                 }))
             }
@@ -675,6 +733,53 @@ pub fn anthropic_from_env() -> Result<AnthropicLlm, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overload_after_message_start_reports_usage_and_pins_the_primary() {
+        let busy = [
+            json!({"type":"message_start", "message":{"usage":{
+                "input_tokens":7, "cache_read_input_tokens":3, "output_tokens":1
+            }}}),
+            json!({"type":"error","error":{"type":"overloaded_error","message":"busy"}}),
+        ];
+        let sse = |events: &[Value]| {
+            events
+                .iter()
+                .map(|ev| format!("data: {ev}\n\n"))
+                .collect::<String>()
+        };
+        let (root, server) = crate::llm::test_server::serve(vec![
+            (200, "text/event-stream", sse(&busy)),
+            (
+                200,
+                "text/event-stream",
+                sse(&thinking_answer("sig", "done")),
+            ),
+        ]);
+        let mut llm = AnthropicLlm::new("k", "primary").with_base_url(root.trim_end_matches("/v1"));
+        let backup = Arc::new(crate::testing::FakeLlm::new(vec![]));
+        llm.fallbacks.push(("backup".into(), backup.clone()));
+        let mut agent = crate::Agent::builder(Arc::new(llm))
+            .retry_backoff_ms(0)
+            .build();
+        let mut total = Usage::default();
+        let answer = agent.run_with_events("task", None, |ev| {
+            if let crate::EventData::TokenUsage(usage) = ev.data {
+                total.add(&usage);
+            }
+        });
+        assert_eq!(
+            total,
+            Usage {
+                input_tokens: 10,
+                output_tokens: 1,
+                cached_input_tokens: 3
+            }
+        );
+        assert_eq!(backup.calls(), 0);
+        assert_eq!(answer, "done");
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
 
     #[test]
     fn token_override_applies_to_stream_and_completion() {
@@ -1117,6 +1222,49 @@ mod tests {
         assert_eq!(out[3]["content"][0]["signature"], "SIG");
     }
 
+    /// `complete_with_usage` counts the prompt like the stream: uncached rest
+    /// plus cache writes plus cache reads.
+    #[test]
+    fn complete_with_usage_reads_usage_like_the_stream() {
+        let reply = json!({"stop_reason": "end_turn",
+            "content": [{"type": "text", "text": "Done."}],
+            "usage": {"input_tokens": 20, "cache_creation_input_tokens": 5,
+                      "cache_read_input_tokens": 100, "output_tokens": 42}});
+        let (root, server) =
+            crate::llm::test_server::serve(vec![(200, "application/json", reply.to_string())]);
+        let llm =
+            AnthropicLlm::new("k", "claude-opus-5").with_base_url(root.trim_end_matches("/v1"));
+        let (answer, usage) =
+            llm.complete_with_usage(&[json!({"role": "user", "content": "a"})], None);
+        let answer = answer.unwrap();
+        server.join().unwrap();
+        assert_eq!(answer.content.as_deref(), Some("Done."));
+        assert_eq!(
+            usage,
+            Some(Usage {
+                input_tokens: 125,
+                output_tokens: 42,
+                cached_input_tokens: 100,
+            })
+        );
+    }
+
+    /// A refusal is an error, but its usage still comes back.
+    #[test]
+    fn complete_with_usage_keeps_usage_of_a_refusal() {
+        let reply = json!({"stop_reason": "refusal", "stop_details": {"category": "cyber"},
+            "content": [], "usage": {"input_tokens": 9, "output_tokens": 0}});
+        let (root, server) =
+            crate::llm::test_server::serve(vec![(200, "application/json", reply.to_string())]);
+        let llm =
+            AnthropicLlm::new("k", "claude-opus-5").with_base_url(root.trim_end_matches("/v1"));
+        let (answer, usage) =
+            llm.complete_with_usage(&[json!({"role": "user", "content": "a"})], None);
+        server.join().unwrap();
+        assert!(answer.is_err());
+        assert_eq!(usage.map(|u| u.input_tokens), Some(9));
+    }
+
     /// A final status (400) is not retried in `complete` either.
     #[test]
     fn complete_does_not_retry_bad_request() {
@@ -1133,5 +1281,76 @@ mod tests {
         // A retry would have ended with a connect error: the server is gone.
         assert!(err.starts_with("HTTP 400"), "{err}");
         server.join().unwrap();
+    }
+
+    /// `thinking_delta` is shown as a thinking chunk (an empty one is not) and
+    /// still kept in the block that goes back on the next request.
+    #[test]
+    fn thinking_delta_is_shown_and_kept_for_replay() {
+        let mut state = StreamState {
+            show_thinking: true,
+            ..StreamState::default()
+        };
+        let out = feed(
+            &mut state,
+            &[
+                json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+                json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "Let me "}}),
+                json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": ""}}),
+                json!({"type": "content_block_delta", "index": 0, "delta": {"type": "thinking_delta", "thinking": "check."}}),
+            ],
+        );
+        let shown: Vec<String> = out
+            .into_iter()
+            .filter_map(|r| r.unwrap())
+            .map(|c| {
+                assert!(c.delta.content.is_none() && c.delta.tool_calls.is_empty());
+                c.delta.thinking.unwrap()
+            })
+            .collect();
+        assert_eq!(shown, ["Let me ", "check."]);
+        assert_eq!(state.blocks[0]["thinking"], "Let me check.");
+    }
+
+    /// The same stream can come from a proxy regardless of the model. Only
+    /// requested summaries are visible and signatures stay in the adapter.
+    #[test]
+    fn stream_only_exposes_requested_thinking() {
+        let mut events = thinking_answer("signature", "Answer");
+        events.insert(
+            1,
+            json!({"type": "content_block_delta", "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "Summary"}}),
+        );
+        events.insert(
+            7,
+            json!({"type": "content_block_start", "index": 2,
+            "content_block": {"type": "redacted_thinking", "data": "opaque"}}),
+        );
+        events.insert(8, json!({"type": "content_block_stop", "index": 2}));
+        for (model, expected) in [
+            ("claude-opus-5", Some("Summary")),
+            ("claude-haiku-4-5", None),
+        ] {
+            let sse = events.iter().map(|ev| format!("data: {ev}\n\n")).collect();
+            let (root, server) = crate::llm::test_server::serve_once("text/event-stream", sse);
+            let llm = AnthropicLlm::new("k", model).with_base_url(root.trim_end_matches("/v1"));
+            let chunks = llm
+                .stream(&[json!({"role": "user", "content": "hi"})], None)
+                .unwrap()
+                .collect::<Result<Vec<_>, _>>()
+                .unwrap();
+            let (_, request) = server.join().unwrap();
+            assert_eq!(chunks[0].delta.thinking.as_deref(), expected);
+            assert_eq!(chunks.len(), 2 + usize::from(expected.is_some()));
+            assert_eq!(
+                chunks[chunks.len() - 2].delta.content.as_deref(),
+                Some("Answer")
+            );
+            assert_eq!(
+                request["thinking"]["display"].as_str(),
+                expected.map(|_| "summarized")
+            );
+        }
     }
 }

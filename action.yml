@@ -1,7 +1,9 @@
 name: agentkit
 description: >-
   Run the agentkit coding agent for reviews, issue fixes and maintenance.
-  The Linux binary requires glibc. No Python or container runtime is required.
+  The Linux binary requires glibc (for Alpine and other systems without glibc,
+  the release has a static `-musl` binary, see INSTALL.md). No Python or
+  container runtime is required.
 author: rudi77
 branding:
   icon: cpu
@@ -96,10 +98,14 @@ runs:
         REPO: ${{ github.action_repository || 'rudi77/agentkit_rs' }}
       run: |
         set -euo pipefail
-        case "$RUNNER_OS" in
-          Linux)   asset=agentkit-cli-linux-x86_64;       exe=agentkit ;;
-          Windows) asset=agentkit-cli-windows-x86_64.exe; exe=agentkit.exe ;;
-          *) echo "::error::agentkit gibt es für $RUNNER_OS nicht als Binary (nur Linux und Windows)."; exit 1 ;;
+        # Windows has only an x86_64 asset; Windows on Arm runs it emulated.
+        case "$RUNNER_OS/$RUNNER_ARCH" in
+          Linux/X64)   asset=agentkit-cli-linux-x86_64;       exe=agentkit ;;
+          Linux/ARM64) asset=agentkit-cli-linux-aarch64;      exe=agentkit ;;
+          Windows/*)   asset=agentkit-cli-windows-x86_64.exe; exe=agentkit.exe ;;
+          macOS/X64)   asset=agentkit-cli-macos-x86_64;       exe=agentkit ;;
+          macOS/ARM64) asset=agentkit-cli-macos-aarch64;      exe=agentkit ;;
+          *) echo "::error::No agentkit binary for $RUNNER_OS/$RUNNER_ARCH (Linux x64/ARM64, Windows, macOS x64/ARM64)."; exit 1 ;;
         esac
         if [ "$VERSION" = "latest" ]; then
           base="https://github.com/$REPO/releases/latest/download"
@@ -116,7 +122,12 @@ runs:
         if [ "$status" = "200" ]; then
           expected="$(awk -v a="$asset" '{ n = $2; sub(/^\*/, "", n) } n == a { print $1; exit }' "$dir/SHA256SUMS")"
           # Reading stdin avoids the escape prefix for Windows paths with backslashes.
-          actual="$(sha256sum < "$dir/$exe" | cut -d' ' -f1)"
+          # macOS may lack `sha256sum`; `shasum -a 256` prints the same format.
+          if command -v sha256sum >/dev/null 2>&1; then
+            actual="$(sha256sum < "$dir/$exe" | cut -d' ' -f1)"
+          else
+            actual="$(shasum -a 256 < "$dir/$exe" | cut -d' ' -f1)"
+          fi
           if [ -z "$expected" ]; then
             echo "::error::SHA256SUMS of the release has no entry for $asset."
             exit 1

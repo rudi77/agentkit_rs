@@ -537,13 +537,18 @@ impl FrontendTools {
                 let extra_member_tools: Option<agentkit_swarm::ExtraMemberTools> =
                     graph.as_ref().map(|setup| {
                         let federation = setup.federation();
+                        // The creator's coding tools carry the hooks; a member's
+                        // graph hooks thus stop with the creator's run.
+                        let coding = ctx.coding.clone();
                         Arc::new(move |reg: &mut ToolRegistry, id: &str| {
+                            let before = reg.names();
                             // Gleicher Scope, eigener Autor: geteiltes Gedächtnis
                             // mit ehrlicher Provenance.
                             agentkit_graph::register_federated_graph_tools(
                                 reg,
                                 federation.as_principal(id),
                             );
+                            coding.apply_hooks(reg, &before);
                         }) as agentkit_swarm::ExtraMemberTools
                     });
                 #[cfg(not(feature = "graph"))]
@@ -578,9 +583,12 @@ impl FrontendTools {
                 }
                 #[cfg(feature = "graph")]
                 if let Some(setup) = &graph {
+                    let before = registry.names();
                     // Dieselbe Naht wie beim Schwarm: Tools in die vorhandene
                     // Registry, kein Eingriff in den Agent-Loop.
                     agentkit_graph::register_federated_graph_tools(registry, setup.federation());
+                    // The same hooks as the coding tools (`--hooks`).
+                    ctx.coding.apply_hooks(registry, &before);
                 }
             },
         ))
@@ -1007,5 +1015,56 @@ mod tests {
             assert!(!nur_graph.contains("'swarm'"));
             assert!(nur_graph.contains("Wissensgraph"));
         }
+    }
+}
+
+#[cfg(all(test, feature = "graph"))]
+mod hook_tests {
+    use super::*;
+
+    /// The graph tools run through the same hooks as the coding tools.
+    #[test]
+    fn graph_tools_run_through_the_hooks() {
+        use agentkit::coding::CodingTools;
+        use agentkit::{Hooks, McpHub, RunHandle};
+
+        let dir = std::env::temp_dir().join(format!("agentkit_app_hooks_{}", std::process::id()));
+        let hooks = Hooks::from_json(
+            r#"{"pre_tool": [{"matcher": "graph_.*", "command": "echo no; exit 2"}]}"#,
+        )
+        .unwrap();
+        let coding = CodingTools::new(dir.to_str().unwrap(), false).with_hooks(hooks);
+        let extra = FrontendTools {
+            swarm: false,
+            graph: Some(GraphSetup {
+                store: Arc::new(GraphStore::in_memory()),
+                access: GraphAccess::session("agentkit", "ws", "run-1"),
+                user: None,
+                evidence: Default::default(),
+            }),
+        }
+        .build()
+        .expect("tools requested");
+        let (run, mcp) = (RunHandle::new(), Arc::new(McpHub::empty()));
+        let llm: Arc<dyn agentkit::Llm> = Arc::new(agentkit::testing::FakeLlm::new(vec![]));
+        let mut reg = ToolRegistry::new();
+        extra(
+            &mut reg,
+            &ExtraToolCtx {
+                run: &run,
+                llm: &llm,
+                coding: &coding,
+                mcp: &mcp,
+                skills: None,
+                roles: &[],
+                dry_run: false,
+                helper_ctx_budget: None,
+            },
+        );
+        let out = reg
+            .call("graph_search", serde_json::json!({"query": "x"}))
+            .unwrap();
+        assert!(out.starts_with("ABGELEHNT durch Hook"), "{out}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

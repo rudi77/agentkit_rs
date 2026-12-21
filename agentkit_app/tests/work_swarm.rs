@@ -976,6 +976,46 @@ fn konsens_versuch(
 }
 
 #[test]
+fn repo_map_opt_in_reaches_both_work_swarm_templates() {
+    // Keep the opt-in local to this test so concurrent tests see the defaults.
+    if std::env::var("AGENTKIT_REPO_MAP").as_deref() != Ok("1") {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "repo_map_opt_in_reaches_both_work_swarm_templates",
+            ])
+            .env("AGENTKIT_REPO_MAP", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    for (template, a, b) in [
+        ("discovery", "explorer-a", "explorer-b"),
+        ("review", "reviewer-a", "reviewer-b"),
+    ] {
+        let ws = workspace(&format!("map_{template}"));
+        let llm = konsens_versuch(
+            template,
+            (a, b),
+            None,
+            true,
+            tool_ctx(&ws),
+            Arc::new(WorkStore::in_memory()),
+            &ws,
+        );
+        for id in [a, b] {
+            assert_eq!(
+                llm.sicht_of(id).1,
+                erwartete_werkzeuge(&["repo_map"]),
+                "{id}"
+            );
+        }
+        std::fs::remove_dir_all(&ws).unwrap();
+    }
+}
+
+#[test]
 fn sicht_der_mitglieder_in_der_vorlage_discovery() {
     let ws = workspace("sicht_discovery");
     let llm = konsens_versuch(
@@ -1082,4 +1122,91 @@ fn sicht_der_mitglieder_mit_graph_gateway_enthaelt_work_claim() {
         assert_eq!(tools, erwartete_werkzeuge(&["work_claim"]), "{id}");
     }
     std::fs::remove_dir_all(&ws).ok();
+}
+
+#[test]
+fn dispatcher_only_requests_member_manifests_for_traced_attempts() {
+    use agentkit::{AgentEvent, EventData, RUN_MANIFEST, RUN_OUTCOME};
+    use agentkit_work::executor::AttemptEvents;
+
+    let ws = workspace("member_manifests");
+    for traced in [false, true] {
+        let llm = PerAgentLlm::new(vec![
+            (
+                "explorer-a",
+                vec![
+                    vec![Chunk::tool(
+                        0,
+                        "p",
+                        "swarm_propose",
+                        r#"{"proposal":"done"}"#,
+                    )],
+                    vec![Chunk::text("Proposed")],
+                ],
+            ),
+            (
+                "explorer-b",
+                vec![
+                    vec![Chunk::tool(
+                        0,
+                        "v",
+                        "swarm_vote",
+                        r#"{"proposal_id":"msg-2","approve":true}"#,
+                    )],
+                    vec![Chunk::text("Approved")],
+                ],
+            ),
+        ]);
+        let dispatcher = DispatchingExecutor {
+            single: single_agent_executor("unused"),
+            swarm: Some(SwarmWorkExecutor {
+                llm,
+                approve: allow_all(),
+                cancel: new_cancel(),
+                dry_run: false,
+                shell_timeout: 30,
+                project_instructions: false,
+            }),
+        };
+        let pkg = package(swarm_item("discovery"), &ws);
+        let store = Arc::new(WorkStore::in_memory());
+        let boundaries = std::cell::RefCell::new(Vec::new());
+        let observe = |ev: &AgentEvent| {
+            if let EventData::Structured { kind, .. } = &ev.data {
+                if matches!(kind.as_str(), RUN_MANIFEST | RUN_OUTCOME) {
+                    boundaries
+                        .borrow_mut()
+                        .push((ev.run_id.unwrap(), kind.clone()));
+                }
+            }
+        };
+        if traced {
+            dispatcher
+                .execute_with_events(
+                    &pkg,
+                    tool_ctx(&ws),
+                    store,
+                    AttemptEvents {
+                        progress: &mut |_| {},
+                        trace: Some(&observe),
+                    },
+                )
+                .unwrap();
+            let records = boundaries.into_inner();
+            assert!(records.len() >= 4);
+            for (id, kind) in &records {
+                if kind == RUN_MANIFEST {
+                    assert!(records
+                        .iter()
+                        .any(|(other, k)| other == id && k == RUN_OUTCOME));
+                }
+            }
+        } else {
+            dispatcher
+                .execute(&pkg, tool_ctx(&ws), store, &mut |ev| observe(ev))
+                .unwrap();
+            assert!(boundaries.into_inner().is_empty());
+        }
+    }
+    std::fs::remove_dir_all(&ws).unwrap();
 }

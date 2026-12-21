@@ -66,7 +66,10 @@ fn select(
                         }
                         let label = llm.label();
                         return (
-                            Arc::new(llm.with_cli_reasoning_effort(reasoning_effort)),
+                            Arc::new(
+                                llm.with_cli_reasoning_effort(reasoning_effort)
+                                    .with_env_fallbacks(),
+                            ),
                             label,
                         );
                     }
@@ -85,7 +88,10 @@ fn select(
                         }
                         let label = llm.label();
                         return (
-                            Arc::new(llm.with_cli_reasoning_effort(reasoning_effort)),
+                            Arc::new(
+                                llm.with_cli_reasoning_effort(reasoning_effort)
+                                    .with_env_fallbacks(),
+                            ),
                             label,
                         );
                     }
@@ -103,7 +109,7 @@ fn select(
                 if let Some(schema) = anthropic_schema {
                     llm = llm.with_output_schema(schema.clone());
                 }
-                return (Arc::new(llm), anthropic_label());
+                return (Arc::new(llm.with_env_fallbacks()), anthropic_label());
             }
         }
     }
@@ -159,7 +165,7 @@ pub fn build_llm_provider(
                 if let Some(s) = schema {
                     llm = llm.with_output_schema(s.clone());
                 }
-                return Ok((Arc::new(llm), anthropic_label()));
+                return Ok((Arc::new(llm.with_env_fallbacks()), anthropic_label()));
             }
             _ => {
                 return Err(format!(
@@ -172,7 +178,10 @@ pub fn build_llm_provider(
         }
         let label = llm.label();
         Ok((
-            Arc::new(llm.with_cli_reasoning_effort(reasoning_effort)),
+            Arc::new(
+                llm.with_cli_reasoning_effort(reasoning_effort)
+                    .with_env_fallbacks(),
+            ),
             label,
         ))
     }
@@ -286,6 +295,10 @@ impl DemoLlm {
 }
 
 impl Llm for DemoLlm {
+    fn trace_label(&self) -> Option<String> {
+        Some("demo".into())
+    }
+
     fn complete(&self, _messages: &[Value], _tools: Option<&[Value]>) -> Result<Message, String> {
         Ok(Message {
             content: Some("(komprimierte Zusammenfassung)".to_string()),

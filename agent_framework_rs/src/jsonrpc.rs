@@ -65,9 +65,11 @@ struct Pending {
     invalid: Option<(usize, String)>,
 }
 
+type QueuedWrite = (Value, Option<Sender<io::Result<()>>>);
+
 enum Writer {
     Direct(Box<dyn Write + Send>),
-    Queued(Arc<SyncSender<Value>>),
+    Queued(Arc<SyncSender<QueuedWrite>>),
     Closed,
 }
 
@@ -91,14 +93,38 @@ impl Peer {
     }
 
     pub(crate) fn send(&self, msg: &Value) -> io::Result<()> {
-        match &mut *self.out.lock().unwrap() {
-            Writer::Direct(out) => write_line(out, msg),
-            Writer::Queued(queue) => queue.try_send(msg.clone()).map_err(|e| match e {
-                TrySendError::Full(_) => io::ErrorKind::WouldBlock.into(),
+        self.send_with_confirmation(msg, None)
+    }
+
+    /// With a timeout, wait for the local write and flush. A notification
+    /// has no remote reply that could otherwise reveal a failed write.
+    pub(crate) fn send_with_confirmation(
+        &self,
+        msg: &Value,
+        timeout: Option<Duration>,
+    ) -> io::Result<()> {
+        let mut out = self.out.lock().unwrap();
+        let queue = match &mut *out {
+            Writer::Direct(out) => return write_line(out, msg),
+            Writer::Queued(queue) => queue,
+            Writer::Closed => return Err(io::ErrorKind::BrokenPipe.into()),
+        };
+        let enqueue = |written| {
+            queue.try_send((msg.clone(), written)).map_err(|e| match e {
+                TrySendError::Full(_) => io::Error::from(io::ErrorKind::WouldBlock),
                 TrySendError::Disconnected(_) => io::ErrorKind::BrokenPipe.into(),
-            }),
-            Writer::Closed => Err(io::ErrorKind::BrokenPipe.into()),
-        }
+            })
+        };
+        let Some(timeout) = timeout else {
+            return enqueue(None);
+        };
+        let (written, result) = channel();
+        enqueue(Some(written))?;
+        drop(out);
+        result.recv_timeout(timeout).map_err(|e| match e {
+            RecvTimeoutError::Timeout => io::ErrorKind::TimedOut,
+            RecvTimeoutError::Disconnected => io::ErrorKind::BrokenPipe,
+        })?
     }
 
     /// The queued writer closes stdin after draining, without holding up
@@ -225,10 +251,10 @@ impl Peer {
                     return Ok(Instant::now());
                 }
                 Writer::Closed => return Err(RpcError::Closed),
-                Writer::Queued(queue) => match queue.try_send(msg) {
+                Writer::Queued(queue) => match queue.try_send((msg, None)) {
                     Ok(()) => return Ok(start),
                     Err(TrySendError::Disconnected(_)) => return Err(RpcError::Closed),
-                    Err(TrySendError::Full(unsent)) => msg = unsent,
+                    Err(TrySendError::Full((unsent, _))) => msg = unsent,
                 },
             }
             // A full queue must not turn into an uninterruptible send.
@@ -302,7 +328,7 @@ pub(crate) fn spawn_answering_reader(
     peer: &Peer,
     answer: fn(&Value) -> Option<Value>,
 ) {
-    let (sender, queue) = sync_channel::<Value>(WRITE_QUEUE);
+    let (sender, queue) = sync_channel::<QueuedWrite>(WRITE_QUEUE);
     let sender = Arc::new(sender);
     let replies = Arc::downgrade(&sender);
     let Writer::Direct(mut out) =
@@ -312,7 +338,7 @@ pub(crate) fn spawn_answering_reader(
     };
     let pending = Arc::downgrade(&peer.pending);
     std::thread::spawn(move || {
-        for msg in queue {
+        for (msg, written) in queue {
             // A queued request may have timed out or been cancelled while
             // an earlier write was blocked. Never start that work later.
             if let (Some(_), Some(id)) = (msg.get("method"), msg["id"].as_u64()) {
@@ -323,7 +349,12 @@ pub(crate) fn spawn_answering_reader(
                     continue;
                 }
             }
-            if write_line(&mut out, &msg).is_err() {
+            let result = write_line(&mut out, &msg);
+            let failed = result.is_err();
+            if let Some(written) = written {
+                let _ = written.send(result);
+            }
+            if failed {
                 if let Some(state) = pending.upgrade() {
                     let mut state = state.lock().unwrap();
                     state.closed = true;
@@ -346,7 +377,7 @@ enum Inbound {
     /// To a thread of the caller.
     Queue(SyncSender<Value>),
     /// A reader waiting for EOF must not keep the child's stdin open.
-    Answer(Weak<SyncSender<Value>>, fn(&Value) -> Option<Value>),
+    Answer(Weak<SyncSender<QueuedWrite>>, fn(&Value) -> Option<Value>),
 }
 
 fn spawn_reader_with(
@@ -402,7 +433,7 @@ fn spawn_reader_with(
                 }
                 Some(Inbound::Answer(replies, answer)) => {
                     if let (Some(replies), Some(reply)) = (replies.upgrade(), answer(&msg)) {
-                        let _ = replies.try_send(reply);
+                        let _ = replies.try_send((reply, None));
                     }
                 }
                 None => {}
@@ -775,6 +806,46 @@ mod tests {
             lines.recv_timeout(Duration::from_secs(10)).unwrap(),
             result_msg(&json!(7), json!({}))
         );
+    }
+
+    #[test]
+    fn initialized_notification_reports_the_writers_io_error() {
+        struct FailingWriter;
+        impl Write for FailingWriter {
+            fn write(&mut self, _: &[u8]) -> io::Result<usize> {
+                Err(io::Error::from_raw_os_error(32))
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let peer = Peer::new(FailingWriter);
+        spawn_answering_reader(io::empty(), &peer, |_| None);
+        let msg = notification("notifications/initialized", json!({}));
+        let err = peer
+            .send_with_confirmation(&msg, Some(Duration::from_secs(5)))
+            .unwrap_err();
+        assert_eq!(err.raw_os_error(), Some(32));
+    }
+
+    #[test]
+    fn notification_confirmation_times_out_behind_a_blocked_reply() {
+        let (release, gate) = channel();
+        let (lines, _output) = channel();
+        let peer = Peer::new(GatedReplies {
+            gate,
+            lines,
+            buf: Vec::new(),
+        });
+        spawn_answering_reader(io::empty(), &peer, |_| None);
+        peer.send(&result_msg(&json!(1), json!({}))).unwrap();
+        let msg = notification("notifications/initialized", json!({}));
+        let err = peer
+            .send_with_confirmation(&msg, Some(Duration::from_millis(50)))
+            .unwrap_err();
+        release.send(()).unwrap();
+        assert_eq!(err.kind(), io::ErrorKind::TimedOut);
     }
 
     #[test]

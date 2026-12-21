@@ -71,6 +71,10 @@ struct TraceLine<'a> {
     /// je Schritt soll nicht um ein leeres Feld wachsen.
     #[serde(skip_serializing_if = "str::is_empty")]
     call_id: &'a str,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    duration_ms: Option<u64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    run_id: Option<u64>,
     etype: &'a str,
     data: Value,
 }
@@ -99,6 +103,13 @@ fn create_trace(dir: &Path, start: u64) -> io::Result<(PathBuf, File)> {
         use std::os::unix::fs::OpenOptionsExt;
         options.mode(0o600);
     }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        // Without delete sharing, cleanup cannot unlink a live trace between viewer polls.
+        const FILE_SHARE_READ_WRITE: u32 = 0x3;
+        options.share_mode(FILE_SHARE_READ_WRITE);
+    }
     // Keep the existing filename format even when several runs start in one millisecond.
     for stamp in start..start.saturating_add(128) {
         let path = dir.join(format!("trace-{}-{stamp}.jsonl", std::process::id()));
@@ -116,6 +127,7 @@ fn create_trace(dir: &Path, start: u64) -> io::Result<(PathBuf, File)> {
 
 impl TraceWriter {
     /// Create a separate trace for each run, with owner-only access on Unix.
+    /// On Windows the trace cannot be deleted or renamed until the writer closes.
     /// Warn on stderr about sensitive content and add a wildcard `.gitignore`
     /// only if there is no existing ignore file.
     pub fn create(dir: &Path) -> std::io::Result<TraceWriter> {
@@ -148,17 +160,12 @@ impl TraceWriter {
         &self.path
     }
 
-    /// Hängt ein Ereignis als eine Zeile an und flusht.
+    /// Append and flush one line. Report failures on stderr so a full disk
+    /// cannot interrupt the run.
     ///
-    /// Fehler werden auf stderr gemeldet und dann verschluckt: der Trace ist ein
-    /// Beobachter. Eine volle Platte darf einen laufenden Auftrag nicht abbrechen.
-    ///
-    /// Einzige Ausnahme im Strom: `text_delta` wird NICHT geschrieben. Es ist
-    /// ein Ereignis PRO TOKEN, dessen Zeilen-Rahmen ein Vielfaches der Nutzlast
-    /// wiegt — und derselbe Text steht ohnehin gleich zweimal im Trace (als
-    /// `final` und im Kontext-Schnappschuss). Ein Trace darf nicht größer werden
-    /// als das Repo, das er beobachtet; das ist dieselbe Überlegung wie bei
-    /// [`MAX_TEXT_CHARS`], nur eine Ebene höher.
+    /// Skip per-token `text_delta` lines because the final answer and context
+    /// snapshot already contain that text. Keep `thinking_delta` because no
+    /// other event records it. The usual [`MAX_TEXT_CHARS`] limit applies.
     pub fn write_event(&self, ev: &AgentEvent) {
         if ev.etype == TEXT_DELTA {
             return;
@@ -181,7 +188,12 @@ impl TraceWriter {
 /// Trace-Datei (`stream == false`: Texte gekürzt, kein `type`) und für
 /// `--format stream-json` (`stream == true`: ungekürzt, mit `type`).
 fn line_json(seq: u64, ev: &AgentEvent, stream: bool) -> Option<String> {
-    let mut data = match serde_json::to_value(&ev.data) {
+    // Keep the dedicated wire format for both trace readers and stream-json.
+    let data = match ev.thinking_text() {
+        Some(text) => Ok(serde_json::json!({ (crate::THINKING_DELTA): text })),
+        None => serde_json::to_value(&ev.data),
+    };
+    let mut data = match data {
         Ok(v) => v,
         Err(e) => {
             eprintln!("[WARN] Ereignis nicht serialisierbar: {e}");
@@ -199,6 +211,8 @@ fn line_json(seq: u64, ev: &AgentEvent, stream: bool) -> Option<String> {
         task_id: ev.task_id,
         source: &ev.source,
         call_id: &ev.call_id,
+        duration_ms: ev.duration_ms,
+        run_id: ev.run_id,
         etype: ev.etype,
         data,
     };
@@ -255,6 +269,17 @@ fn now_ms() -> u64 {
 mod tests {
     use super::*;
     use crate::events::{EventData, TOOL_RESULT};
+
+    #[cfg(windows)]
+    #[test]
+    fn active_trace_stays_readable_during_cleanup() {
+        let (path, mut file) = create_trace(&std::env::temp_dir(), now_ms()).unwrap();
+        file.write_all(b"{}\n").unwrap();
+        assert!(std::fs::remove_file(&path).is_err());
+        assert_eq!(std::fs::read(&path).unwrap(), b"{}\n");
+        drop(file);
+        std::fs::remove_file(path).unwrap();
+    }
 
     #[test]
     fn simultaneous_traces_are_private_and_preserve_existing_files() {
@@ -338,5 +363,28 @@ mod tests {
         let delta = AgentEvent::new(TEXT_DELTA, EventData::TextDelta("To".to_string()));
         let strom: Value = serde_json::from_str(&stream_json_line(2, &delta).unwrap()).unwrap();
         assert_eq!(strom["type"], TEXT_DELTA);
+    }
+
+    /// Thinking is kept in the file, unlike `text_delta`: no other line holds it.
+    #[test]
+    fn thinking_delta_is_written() {
+        use std::hash::BuildHasher;
+        let nonce = std::collections::hash_map::RandomState::new().hash_one(std::process::id());
+        let dir = std::env::temp_dir().join(format!("agentkit-trace-thinking-{nonce:x}"));
+        let trace = TraceWriter::create(&dir).unwrap();
+        let event = AgentEvent::new(
+            crate::THINKING_DELTA,
+            EventData::thinking_delta("hm".to_string()),
+        );
+        let live: Value = serde_json::from_str(&stream_json_line(1, &event).unwrap()).unwrap();
+        assert_eq!(live["type"], "thinking_delta");
+        assert_eq!(live["data"]["thinking_delta"], "hm");
+        trace.write_event(&event);
+        let text = std::fs::read_to_string(trace.path()).unwrap();
+        let line: Value = serde_json::from_str(text.trim()).unwrap();
+        assert_eq!(line["etype"], crate::events::THINKING_DELTA);
+        assert_eq!(line["data"]["thinking_delta"], "hm");
+        drop(trace);
+        std::fs::remove_dir_all(dir).unwrap();
     }
 }

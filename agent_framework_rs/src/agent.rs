@@ -16,6 +16,7 @@
 //! ReAct vs. Plan-and-Execute steuert nur der System-Prompt — `strategy`.
 //! Harness: max_steps, Retries, Fehlertoleranz, Compaction, kooperatives Abbrechen.
 
+mod bus_run;
 mod pruefpflicht;
 mod verlauf;
 
@@ -23,7 +24,7 @@ use crate::background::{render_finished, Background, Finished};
 #[cfg(feature = "ctxman")]
 use crate::context::ManagedContext;
 use crate::events::*;
-use crate::llm::{Chunk, ChunkStream, Llm};
+use crate::llm::{Chunk, ChunkStream, Llm, Message, MeteredReply, Usage};
 use crate::memory::{
     count_tokens_text, kuerze_mitte, kuerze_tool_call, tool_call_complete, ShortTermMemory,
     TRUNCATE_LIMIT,
@@ -32,6 +33,7 @@ use crate::planning::Plan;
 use crate::skills::Skills;
 use crate::tools::ToolRegistry;
 use crate::LongTermMemory;
+pub(crate) use bus_run::BusRun;
 use pruefpflicht::Pruefpflicht;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -316,6 +318,20 @@ fn wiederholbar(error: &str) -> bool {
     !matches!(code, Some(c) if (400..500).contains(&c) && c != 408 && c != 429)
 }
 
+/// Match status codes and provider error kinds, never a word in the request
+/// or in the free-form explanation of an unrelated failure.
+fn overloaded(error: &str) -> bool {
+    if let Some(status) = error.strip_prefix("HTTP ") {
+        return matches!(status.split([' ', ':', ',']).next(), Some("429" | "529"));
+    }
+    let kind = error
+        .strip_prefix("Fehler im Stream (")
+        .or_else(|| error.strip_prefix("Anthropic-Fehler ("))
+        .and_then(|s| s.split_once("): "))
+        .map_or(error, |(kind, _)| kind);
+    crate::llm::overload_kind(kind)
+}
+
 /// Did the connection itself fail (no HTTP spoken)?
 ///
 /// Reads the `"Netzwerkfehler"` prefix that `llm.rs::describe_transport` puts
@@ -459,7 +475,8 @@ pub struct RunHandle {
 #[derive(Default)]
 struct RunCtx {
     bus: Mutex<Option<EventBus>>,
-    cancel: Mutex<Option<Cancel>>,
+    // Independent of the background lock, which is held while waiting for a helper.
+    input: Mutex<RunInput>,
     /// Mailbox der Hintergrund-Sub-Agenten des laufenden Auftrags.
     background: Mutex<Background>,
     /// Seit der letzten Abfrage wurde an eine Rolle delegiert, die schreiben
@@ -474,6 +491,19 @@ struct RunCtx {
     sub_geprueft: AtomicBool,
 }
 
+#[derive(Default)]
+struct RunInput {
+    cancel: Option<Cancel>,
+    // None between runs and once the final step has taken its input.
+    messages: Option<Vec<String>>,
+}
+
+impl RunInput {
+    fn pending(&self) -> bool {
+        self.messages.as_ref().is_some_and(|q| !q.is_empty())
+    }
+}
+
 impl RunHandle {
     pub fn new() -> Self {
         Self::default()
@@ -486,12 +516,69 @@ impl RunHandle {
 
     /// Der Stop-Knopf des laufenden Auftrags (oder `None`).
     pub fn cancel(&self) -> Option<Cancel> {
-        self.inner.cancel.lock().unwrap().clone()
+        self.inner.input.lock().unwrap().cancel.clone()
     }
 
     fn set(&self, bus: Option<EventBus>, cancel: Option<Cancel>) {
         *self.inner.bus.lock().unwrap() = bus;
-        *self.inner.cancel.lock().unwrap() = cancel;
+        self.inner.input.lock().unwrap().cancel = cancel;
+    }
+
+    /// Queue literal user text for this agent's next model step, in arrival
+    /// order, after all current tool results. Helpers have their own handles.
+    /// A successful enqueue can still be lost to cancellation or a model error.
+    /// Returns an error for blank text, a full queue, or no remaining step.
+    pub fn inject_user_message(&self, text: &str) -> Result<(), &'static str> {
+        if text.trim().is_empty() {
+            return Err("Enter a message first.");
+        }
+        let mut input = self.inner.input.lock().unwrap();
+        if stopped(input.cancel.as_ref()) {
+            return Err("The run was cancelled.");
+        }
+        let Some(messages) = input.messages.as_mut() else {
+            return Err("No active run can accept a message.");
+        };
+        if messages.len() >= 64 {
+            return Err("The current run's message queue is full.");
+        }
+        messages.push(text.to_owned());
+        Ok(())
+    }
+
+    // Frontends open the queue before spawning the worker so that a second
+    // prompt arriving immediately after the first cannot race worker startup.
+    pub(crate) fn prepare_input(&self, cancel: Option<&Cancel>, steps: usize) {
+        let mut input = self.inner.input.lock().unwrap();
+        input.cancel = cancel.cloned();
+        if steps == 0 {
+            input.messages = None;
+        } else {
+            input.messages.get_or_insert_with(Vec::new);
+        }
+    }
+
+    fn take_messages(&self, last_step: bool) -> Vec<String> {
+        let mut input = self.inner.input.lock().unwrap();
+        if last_step {
+            input.messages.take().unwrap_or_default()
+        } else {
+            input
+                .messages
+                .as_mut()
+                .map(std::mem::take)
+                .unwrap_or_default()
+        }
+    }
+
+    // The final decision and closing the queue must be atomic with enqueue.
+    fn finish_if_empty(&self) -> bool {
+        let mut input = self.inner.input.lock().unwrap();
+        if input.pending() {
+            return false;
+        }
+        input.messages = None;
+        true
     }
 
     /// Das `task`-Tool meldet eine Delegation an eine Rolle MIT Schreibzugriff.
@@ -554,7 +641,7 @@ impl RunHandle {
     }
 
     /// Hält die Hintergrund-Sub-Agenten dieses Laufs an (siehe [`Background::stop`]).
-    fn stop_background(&self) {
+    pub(crate) fn stop_background(&self) {
         self.inner.background.lock().unwrap().stop();
     }
 
@@ -566,11 +653,13 @@ impl RunHandle {
         self.inner.background.lock().unwrap().take_finished()
     }
 
-    /// Blockiert bis mindestens ein Hintergrund-Ergebnis da ist (`None` bei Stopp).
-    /// Die Sperre hält nur den Mailbox-Zustand; gestartet wird währenddessen
-    /// nichts, weil der Loop ja gerade wartet statt Tools auszuführen.
+    /// User input can resume the loop while helpers are still working.
     fn wait_background(&self, cancel: Option<&Cancel>) -> Option<Vec<Finished>> {
-        self.inner.background.lock().unwrap().wait_finished(cancel)
+        self.inner
+            .background
+            .lock()
+            .unwrap()
+            .wait_finished_until(cancel, || self.inner.input.lock().unwrap().pending())
     }
 
     /// Gibt den Lauf-Kontext explizit frei (Bus und Stop-Knopf).
@@ -582,7 +671,8 @@ impl RunHandle {
     /// Bus hält, lebt dessen Sender weiter und `recv()` meldet nie
     /// `Disconnected` (siehe die Warnung an [`EventBus::subscribe`]).
     pub fn release(&self) {
-        self.set(None, None);
+        *self.inner.bus.lock().unwrap() = None;
+        *self.inner.input.lock().unwrap() = RunInput::default();
     }
 }
 
@@ -620,16 +710,9 @@ pub fn subagent_source(name: &str, task: &str) -> String {
     format!("{name}:{label}")
 }
 
-/// Liefert zu einem Auftrag des Nutzers einen Text, der ihm vorangestellt wird
-/// — oder `None`.
-///
-/// Die Naht für Frontends, die dem Modell vor jedem Zug etwas mitgeben wollen,
-/// das der Kern nicht kennt (heute: der Recall aus dem Wissensgraphen). Bewusst
-/// vor der NUTZER-NACHRICHT und nicht im System-Prompt: der bleibt damit über
-/// die ganze Sitzung byte-gleich, und der Prompt-Cache-Präfix hält.
-///
-/// Ausgewertet wird sie in [`crate::run_with_strategy`], also einmal je
-/// Auftrag — nicht je Schritt, und nicht für Sub-Agenten.
+/// Receives the original text of each task passed to [`crate::run_with_strategy`]
+/// and each delivered user correction. Optional context (such as graph recall)
+/// prefixes that message, keeping the cached system prompt stable.
 pub type TurnContext = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// Bekommt jeden Fakt, den das Kontext-Management beim Verdichten festhält
@@ -649,6 +732,10 @@ pub struct Agent {
     pub max_steps: usize,
     pub token_budget: usize,
     pub parallel_tools: bool,
+    /// The history. Replacing or editing it between runs is fine for the
+    /// report of the context record (it recounts at the start of each run);
+    /// to make the next record send the whole history again, use
+    /// [`Agent::adopt_history`].
     pub memory: ShortTermMemory,
     /// Basis-Wartezeit (ms) zwischen Stream-Retries; verdoppelt sich pro Versuch
     /// (exponentieller Backoff gegen Rate-Limits/transiente Netzfehler). Tests
@@ -675,6 +762,11 @@ pub struct Agent {
     /// jeden zu tun ist (ACP: der Editor schließt die Verbindung). Der Kern
     /// ruft sie nie von sich aus auf.
     pub on_session_end: Option<SessionEndFn>,
+    /// The `user_prompt` and `stop` hooks of this agent's turns, run by
+    /// [`crate::run_with_strategy`]. `None` = none; [`crate::build_coding_agent`]
+    /// sets them when a hook file is loaded. Sub-agents, swarm members and
+    /// work items keep `None`: they have no turns of a user.
+    pub hooks: Option<crate::hooks::WorkspaceHooks>,
     /// Geteilter Lauf-Kontext (aktiver Bus/Cancel) — von Tools wie `task` gelesen.
     run: RunHandle,
     /// Wie viele Nachrichten schon als Kontext-Datensatz auf dem Bus lagen
@@ -687,6 +779,63 @@ pub struct Agent {
     /// sie sind oft der größte feste Posten und blieben sonst in jedem Schritt
     /// erneut im Trace stehen.
     traced_tools: u64,
+    /// Token counts of the first `tallied_messages` messages, for the report
+    /// in the context record without ctxman. Starts over at the start of every
+    /// run and whenever the record sends the whole history again.
+    traced_tally: crate::app::HistoryTally,
+    /// How many messages `traced_tally` holds.
+    tallied_messages: usize,
+    /// Usage of the agent's own `complete()` calls (compaction of `memory`)
+    /// that is not on the bus yet; see [`Agent::complete_usage_melden`].
+    complete_usage: Vec<Usage>,
+}
+
+/// Wraps the model for a compaction of `memory` and keeps the usage of every
+/// `complete()` call made through it, so the agent can emit it as
+/// `token_usage`. Streams pass through: their usage already arrives in chunks.
+struct UsageMeter<'a> {
+    llm: &'a dyn Llm,
+    seen: Mutex<Vec<Usage>>,
+}
+
+impl<'a> UsageMeter<'a> {
+    fn new(llm: &'a dyn Llm) -> Self {
+        UsageMeter {
+            llm,
+            seen: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn into_usage(self) -> Vec<Usage> {
+        self.seen.into_inner().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Llm for UsageMeter<'_> {
+    fn complete(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<Message, String> {
+        self.complete_with_usage(messages, tools).0
+    }
+
+    fn complete_with_usage(&self, messages: &[Value], tools: Option<&[Value]>) -> MeteredReply {
+        let (reply, usage) = self.llm.complete_with_usage(messages, tools);
+        // Also for a failed reply: the provider billed it.
+        if let Some(u) = usage {
+            self.seen.lock().unwrap_or_else(|e| e.into_inner()).push(u);
+        }
+        (reply, usage)
+    }
+
+    fn stream(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<ChunkStream, String> {
+        self.llm.stream(messages, tools)
+    }
+
+    fn label_override(&self) -> Option<String> {
+        self.llm.label_override()
+    }
+
+    fn cache_identity(&self) -> Option<String> {
+        self.llm.cache_identity()
+    }
 }
 
 impl Agent {
@@ -706,6 +855,13 @@ impl Agent {
         self.run.clone()
     }
 
+    pub(crate) fn with_turn_context<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        match self.turn_context.as_ref().and_then(|context| context(text)) {
+            Some(prefix) => format!("{prefix}\n\n{text}").into(),
+            None => text.into(),
+        }
+    }
+
     /// Übernimmt einen geladenen Verlauf (`--session`) als neuen Zustand.
     ///
     /// Nicht einfach `agent.memory = …`: mit aktivem ctxman ist `memory` nur
@@ -715,6 +871,8 @@ impl Agent {
     /// und Kontext nicht auseinanderlaufen. Ein aus dem Snapshot fortgesetzter
     /// Kontext hat den Verlauf bereits; dort wird nichts nachgespielt.
     pub fn adopt_history(&mut self, memory: ShortTermMemory) {
+        // A new history: the next context record sends all of it.
+        self.traced_messages = 0;
         self.verlauf().uebernehmen(memory);
     }
 
@@ -729,7 +887,19 @@ impl Agent {
     pub fn compact_now(&mut self, hint: Option<&str>) -> bool {
         // Eigener Griff aufs Modell: die Sicht auf den Verlauf borgt `self` ganz.
         let llm = Arc::clone(&self.llm);
-        self.verlauf().verdichten_jetzt(llm.as_ref(), hint)
+        let meter = UsageMeter::new(llm.as_ref());
+        let compacted = self.verlauf().verdichten_jetzt(&meter, hint);
+        // No event sink here: the next run emits it (see `complete_usage`).
+        self.complete_usage.extend(meter.into_usage());
+        if compacted {
+            self.tools.context_reset();
+            // Only unmanaged compaction rewrites the history. With ctxman
+            // the next record can still send just the new messages.
+            if !self.context_managed() {
+                self.traced_messages = 0;
+            }
+        }
+        compacted
     }
 
     /// Verwaltet ctxman den Kontext (`--ctx`)? Dann rendert **er** die
@@ -756,6 +926,7 @@ impl Agent {
     /// sehen.
     pub fn reset_conversation(&mut self) -> Result<(), String> {
         self.traced_messages = 0;
+        self.tools.context_reset();
         self.verlauf().zuruecksetzen()
     }
 
@@ -779,6 +950,7 @@ impl Agent {
         match self.memory.rewind_to_turn(turn) {
             Some(entfernt) => {
                 self.traced_messages = 0;
+                self.tools.context_reset();
                 if self.verlauf().neu_aufbauen().is_err() {
                     return RewindOutcome::ContextManaged;
                 }
@@ -869,7 +1041,7 @@ impl Agent {
     where
         F: FnMut(AgentEvent),
     {
-        self.drive(task, cancel, None, on_event)
+        self.drive(task, cancel, None, Instant::now(), on_event)
     }
 
     /// Gemeinsamer Kern. `bus` (falls vorhanden) wird neben dem Stop-Knopf in den
@@ -880,12 +1052,23 @@ impl Agent {
         task: &str,
         cancel: Option<&Cancel>,
         bus: Option<EventBus>,
-        on_event: F,
+        started: Instant,
+        mut on_event: F,
     ) -> String
     where
         F: FnMut(AgentEvent),
     {
-        let result = self.drive_inner(task, cancel, bus, on_event);
+        let result = self.drive_inner(task, cancel, bus, |ev| {
+            on_event(if ev.etype == FINAL {
+                ev.with_duration(started.elapsed())
+            } else {
+                ev
+            })
+        });
+        self.run.inner.input.lock().unwrap().messages = None;
+        // Usage of calls after the last step's report (e.g. fact extraction
+        // after the final answer) still belongs to this run.
+        self.complete_usage_melden(&mut on_event);
         // Wer jetzt noch im Hintergrund läuft, wird nicht mehr gelesen — ein
         // regulär beendeter Lauf hat vorher auf alle gewartet, übrig bleiben nur
         // die eines Abbruchs, Fehlers oder erschöpften Budgets.
@@ -906,11 +1089,13 @@ impl Agent {
     where
         F: FnMut(AgentEvent),
     {
-        // Aktiven Lauf-Kontext veröffentlichen (für Tools wie `task`). Wird zu Beginn
-        // jedes Laufs überschrieben; ein explizites Zurücksetzen ist unnötig, da Tools
-        // nur INNERHALB dieses Laufs ausgeführt werden (nie zwischen Läufen).
         self.run.set(bus, cancel.cloned());
+        self.run.prepare_input(cancel, self.max_steps);
         self.run.reset_background();
+        // `memory` is a public field: between runs anyone may have rewritten
+        // it. One full count per run keeps the report of the context record
+        // right; within the run the history only grows or is rewritten here.
+        self.tallied_messages = 0;
         let mut pruefpflicht = Pruefpflicht::neu(self.verify_before_final, self.run.clone());
         pruefpflicht.roles = self.tools.verification.clone();
 
@@ -929,6 +1114,33 @@ impl Agent {
             if self.hintergrund_melden(self.run.take_background(), &mut on_event) {
                 pruefpflicht.fremd_geaendert();
             }
+            let messages = self.run.take_messages(step == self.max_steps);
+            stand.new_user_messages = messages.len();
+            for text in messages {
+                if stopped(cancel) {
+                    return self.abbrechen("during message delivery".into(), &[], &mut on_event);
+                }
+                // Check corrections on the worker, before recall or either history sees them.
+                if let Some(Err(reason)) = self.hooks.as_ref().map(|h| h.user_prompt(&text, cancel))
+                {
+                    // A plan driver needs the flag to distinguish cancellation from quoted text.
+                    if let Some(cancel) = cancel {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                    return self.abbrechen(reason, &[], &mut on_event);
+                }
+                let composed = self.with_turn_context(&text);
+                self.verlauf().add_user(&composed);
+                on_event(AgentEvent::structured(
+                    USER_MESSAGE,
+                    json!({"text": text}),
+                    -1,
+                    "",
+                ));
+            }
+            if stopped(cancel) {
+                return self.abbrechen("before the model step".into(), &[], &mut on_event);
+            }
 
             // 1) Modell fragen. Ein Fehler beendet den Lauf (das ERROR ist schon
             //    gemeldet); die Antwort steht danach bereits im Verlauf.
@@ -945,19 +1157,10 @@ impl Agent {
                 return self.abbrechen("mitten im Stream".to_string(), &tool_calls, &mut on_event);
             }
 
-            // 2) Keine Tools mehr -> fertig. Ausnahme: verify_before_final verlangt
-            //    nach Datei-Änderungen erst einen ausgeführten Check — der Einwurf
-            //    kommt als User-Nachricht, der Loop läuft weiter (einmal pro Lauf).
+            // A tool-free answer is provisional while more input is pending.
             if tool_calls.is_empty() {
-                // Zugende ohne Tool, aber Hintergrund-Sub-Agenten laufen noch: das
-                // Modell kann ohne ihr Ergebnis nicht weiter (sonst hätte es ein
-                // Tool gerufen). Also warten statt fertig melden — das Ergebnis
-                // kommt als Nachricht, und der Loop macht mit dem nächsten Schritt
-                // weiter.
-                //
-                // Ohne freien Schritt gäbe es niemanden, der das Ergebnis liest —
-                // und die Zwischenmeldung („ich warte …") ist keine Antwort. Das
-                // Budget ist erschöpft; die Sub-Agenten hält `drive` danach an.
+                // A waiting message cannot serve as the final answer when
+                // there is no step left to process the background results.
                 if self.run.background_open() && step == self.max_steps {
                     break;
                 }
@@ -969,8 +1172,12 @@ impl Agent {
                             &mut on_event,
                         );
                     };
-                    self.hintergrund_melden(fertig, &mut on_event);
-                    pruefpflicht.fremd_geaendert();
+                    if self.hintergrund_melden(fertig, &mut on_event) {
+                        pruefpflicht.fremd_geaendert();
+                    }
+                    continue;
+                }
+                if self.run.inner.input.lock().unwrap().pending() {
                     continue;
                 }
                 if truncated && !abgeschnitten_nudged && step < self.max_steps {
@@ -983,6 +1190,9 @@ impl Agent {
                 // [`pruefpflicht`].
                 if let Some(einwurf) = pruefpflicht.einwurf(step < self.max_steps) {
                     self.verlauf().add_user(einwurf);
+                    continue;
+                }
+                if !self.run.finish_if_empty() {
                     continue;
                 }
                 let text = content.unwrap_or_default();
@@ -1019,17 +1229,31 @@ impl Agent {
         }
     }
 
+    /// Emits the usage of finished `complete()` calls (compaction, fact
+    /// extraction) as `token_usage`, one event per call — the same event a
+    /// stream emits, so totals and `--usage-file` count both.
+    fn complete_usage_melden<F: FnMut(AgentEvent)>(&mut self, on_event: &mut F) {
+        let mut usage = std::mem::take(&mut self.complete_usage);
+        usage.extend(self.verlauf().take_ctx_usage());
+        for u in usage {
+            on_event(AgentEvent::new(TOKEN_USAGE, EventData::TokenUsage(u)));
+        }
+    }
+
     /// One compaction attempt, shared by the budget check and the emergency
     /// path after a context overflow. `true` = the history was rewritten.
     fn kompaktieren(&mut self, task: &str, stand: &mut Laufstand) -> bool {
-        let verdichtet = self.memory.compact_keeping_task(
-            self.llm.as_ref(),
-            COMPACT_KEEP_LAST,
-            None,
-            Some(task),
-        );
+        let meter = UsageMeter::new(self.llm.as_ref());
+        // Both normal and overflow compaction must keep every correction
+        // verbatim until the model has seen this step's entire batch.
+        let keep = COMPACT_KEEP_LAST.max(stand.new_user_messages);
+        let verdichtet = self
+            .memory
+            .compact_keeping_task(&meter, keep, None, Some(task));
+        self.complete_usage.extend(meter.into_usage());
         if verdichtet {
             stand.gemessen = 0;
+            self.tools.context_reset();
             // The history was rewritten: the next context record has to send
             // all of it. The length alone is not reliable: if the compacted
             // history grows past its old length before the next record, the
@@ -1111,10 +1335,17 @@ impl Agent {
                 "",
             ));
         }
+        self.complete_usage_melden(on_event);
         on_event(self.context_snapshot_event(-1, "", Some(step)));
+        // A listener may press stop on that usage (`--token-limit`): then no
+        // further billable request goes out.
+        if stopped(cancel) {
+            return Err(self.abbrechen("before the model call".into(), &[], on_event));
+        }
 
         let request_messages: &[Value] = ctx_messages.as_deref().unwrap_or(&self.memory.messages);
-        let mut antwort = self.modell_fragen(request_messages, cancel, on_event);
+        let mut stream = StepStream::new(&self.llm);
+        let mut antwort = self.modell_fragen(&mut stream, request_messages, cancel, on_event);
         // The model refused the request as too big (HTTP 400): compact once,
         // ignoring the pause and the budget check, and ask again. Not with
         // ctxman: its GC owns the size of the history, and `request_messages`
@@ -1126,12 +1357,13 @@ impl Agent {
             && !stopped(cancel)
             && self.kompaktieren(task, stand)
         {
+            self.complete_usage_melden(on_event);
             // The summary is a blocking model call. Stop may have been pressed
             // while it was in flight, before the next request can be sent.
             if stopped(cancel) {
                 return Err(self.abbrechen("during emergency compaction".into(), &[], on_event));
             }
-            antwort = self.modell_fragen(&self.memory.messages, cancel, on_event);
+            antwort = self.modell_fragen(&mut stream, &self.memory.messages, cancel, on_event);
         }
         let antwort = match antwort {
             Ok(antwort) => antwort,
@@ -1180,18 +1412,12 @@ impl Agent {
         })
     }
 
-    /// Streamt eine Modell-Antwort; Text-Deltas gehen als Events hinaus, die
-    /// tool_calls werden rekonstruiert.
-    ///
-    /// Sowohl ein fehlgeschlagener Verbindungsaufbau als auch ein mitten im
-    /// Stream abgerissener Strom enden mit `Err` — beides ist ein Modell-/
-    /// Netzfehler, kein Ergebnis. Ein Abriss MITTEN im Stream wird vorher bis
-    /// zu [`MAX_STREAM_ABRISSE`]-mal wiederholt; eine Ablehnung (refusal) oder
-    /// ein Inhaltsfilter (content_filter) wäre beim nächsten Versuch dieselbe
-    /// und geht sofort durch. Der Teiltext im `Err` ist `Some` ⇔ der Fehler
-    /// kam MITTEN im Stream; er trägt den bis dahin gestreamten Text.
+    /// Stream one answer. A setup failure has no partial text. A broken
+    /// stream carries the text already shown, even when it is empty.
+    /// Once any chunk arrives, all retries stay on that model for this step.
     fn modell_fragen<F>(
         &self,
+        stream: &mut StepStream,
         messages: &[Value],
         cancel: Option<&Cancel>,
         on_event: &mut F,
@@ -1199,32 +1425,55 @@ impl Agent {
     where
         F: FnMut(AgentEvent),
     {
-        let mut abrisse = 0u32;
         loop {
+            let can_switch = !stream.started && stream.remaining.len() > 0;
             let versuch = self
-                .stream_with_retry(messages, cancel, on_event)
+                .stream_with_retry(
+                    stream.model.as_ref(),
+                    can_switch,
+                    messages,
+                    cancel,
+                    on_event,
+                )
                 .map_err(|e| (e, None))
                 .and_then(|s| {
-                    consume_stream(s, || stopped(cancel), on_event)
+                    consume_stream(s, &mut stream.started, || stopped(cancel), on_event)
                         .map_err(|(e, text)| (e, Some(text)))
                 });
             match versuch {
                 Ok(a) => return Ok(a),
                 Err((e, teiltext)) => {
+                    if !stream.started && overloaded(&e) && !stopped(cancel) {
+                        if let Some((label, next)) = stream.remaining.next() {
+                            stream.model = next.stream_snapshot().unwrap_or(next);
+                            stream.disconnects = 0;
+                            on_event(AgentEvent::structured(
+                                MODEL_FALLBACK,
+                                json!({"model": label}),
+                                -1,
+                                "",
+                            ));
+                            if stopped(cancel) {
+                                return Err((e, teiltext));
+                            }
+                            continue;
+                        }
+                    }
                     let nochmal = teiltext.is_some()
-                        && abrisse < MAX_STREAM_ABRISSE
+                        && stream.disconnects < MAX_STREAM_ABRISSE
                         && !e.contains("refusal")
                         && !e.contains("content_filter")
                         && warte_abbrechbar(
                             Duration::from_millis(
-                                self.retry_backoff_ms.saturating_mul(1u64 << abrisse),
+                                self.retry_backoff_ms
+                                    .saturating_mul(1u64 << stream.disconnects),
                             ),
                             cancel,
                         );
                     if !nochmal {
                         return Err((e, teiltext));
                     }
-                    abrisse += 1;
+                    stream.disconnects += 1;
                 }
             }
         }
@@ -1291,7 +1540,7 @@ impl Agent {
         pruefpflicht.nach_delegation(schrieb_selbst);
         let mut wiederholt = false;
 
-        for (i, (aufruf, (result, err))) in aufrufe.iter().zip(results).enumerate() {
+        for (i, (aufruf, (result, err, duration))) in aufrufe.iter().zip(results).enumerate() {
             let Aufruf { id, name, args, .. } = aufruf;
             if let Some(error) = err {
                 on_event(
@@ -1320,7 +1569,8 @@ impl Agent {
                         result: result.clone(),
                     },
                 )
-                .with_call_id(id.clone()),
+                .with_call_id(id.clone())
+                .with_duration(duration),
             );
             self.verlauf().add_tool_result(id, name, &result);
         }
@@ -1338,40 +1588,46 @@ impl Agent {
         }
     }
 
-    /// Führt die Aufrufe aus -> je Aufruf (result, error). Bei >1 Aufruf und
-    /// `parallel_tools` nebenläufig; die Reihenfolge bleibt erhalten
-    /// (tool-Nachrichten zu ihren IDs).
-    ///
-    /// Ein Aufruf mit `fehler` wird nicht ausgeführt, sein Ergebnis ist dieser
-    /// Text (weich, ohne ERROR-Event — wie ein unbekanntes Tool).
-    fn execute_tools(&self, aufrufe: &[Aufruf]) -> Vec<(String, Option<String>)> {
+    /// Return results in call order. Measure inside each worker because
+    /// publishing waits for the entire batch, even for serial execution.
+    fn execute_tools(&self, aufrufe: &[Aufruf]) -> Vec<(String, Option<String>, Duration)> {
         let tools = &self.tools;
         let cancel = self.run.cancel();
-        // Unbekanntes Tool -> `Ok("ERROR: …")` (weicher Fehler, kein ERROR-Event);
-        // ein fehlgeschlagener Tool-Aufruf -> `Err` (löst zusätzlich ERROR aus).
-        // Nach einem Abbruch werden ausstehende Tools nicht mehr gestartet — als
-        // weiches Ergebnis, damit jede tool_call-id ein Resultat behält.
-        let run_one = |aufruf: &Aufruf| {
-            if let Some(f) = &aufruf.fehler {
-                return (f.clone(), None);
-            }
-            if stopped(cancel.as_ref()) {
-                return (
-                    "ERROR: abgebrochen — nicht mehr ausgeführt.".to_string(),
-                    None,
-                );
-            }
-            match tools.call(&aufruf.name, aufruf.args.clone()) {
-                Ok(s) => (s, None),
-                Err(e) => (format!("ERROR: {e}"), Some(e)),
-            }
-        };
-
         // An order-sensitive tool in the batch makes the whole batch run in
         // call order (see `ToolRegistry::declare_sequential`).
         let parallel = self.parallel_tools
             && aufrufe.len() > 1
             && !aufrufe.iter().any(|a| tools.is_sequential(&a.name));
+        let run_one = |aufruf: &Aufruf| {
+            // Skipped calls still need a result for each call ID.
+            if let Some(f) = &aufruf.fehler {
+                return (f.clone(), None, Duration::ZERO);
+            }
+            if stopped(cancel.as_ref()) {
+                return (
+                    "ERROR: abgebrochen — nicht mehr ausgeführt.".to_string(),
+                    None,
+                    Duration::ZERO,
+                );
+            }
+            let args = aufruf.args.clone();
+            let call = || tools.call(&aufruf.name, args);
+            let started = Instant::now();
+            let result = if parallel {
+                // Preserve the worker's elapsed time without exposing its
+                // panic payload. Serial panics still unwind the caller.
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(call))
+                    .unwrap_or_else(|_| Err("Tool panicked".into()))
+            } else {
+                call()
+            };
+            let elapsed = started.elapsed();
+            match result {
+                Ok(s) => (s, None, elapsed),
+                Err(e) => (format!("ERROR: {e}"), Some(e), elapsed),
+            }
+        };
+
         if parallel {
             std::thread::scope(|scope| {
                 let handles: Vec<_> = aufrufe
@@ -1380,13 +1636,7 @@ impl Agent {
                     .collect();
                 handles
                     .into_iter()
-                    .map(|handle| {
-                        handle.join().unwrap_or_else(|_| {
-                            // Never send a worker's panic payload to the model.
-                            let error = "Tool panicked".to_string();
-                            (format!("ERROR: {error}"), Some(error))
-                        })
-                    })
+                    .map(|handle| handle.join().unwrap())
                     .collect()
             })
         } else {
@@ -1410,6 +1660,8 @@ impl Agent {
     /// `structured` event with `kind` [`CONNECT_RETRY`].
     fn stream_with_retry<F: FnMut(AgentEvent)>(
         &self,
+        model: &dyn Llm,
+        can_switch: bool,
         messages: &[Value],
         cancel: Option<&Cancel>,
         on_event: &mut F,
@@ -1479,7 +1731,7 @@ impl Agent {
                     return Err(last);
                 }
             }
-            match self.llm.stream(messages, tools) {
+            match model.stream(messages, tools) {
                 Ok(s) => return Ok(s),
                 // Ein 401 oder 400 ist beim nächsten Versuch dasselbe — warten
                 // verzögert nur die Fehlermeldung.
@@ -1491,6 +1743,9 @@ impl Agent {
                         if ms <= RETRY_AFTER_MAX_MS {
                             rate_limit_pause(ms);
                         }
+                    }
+                    if can_switch && overloaded(&e) {
+                        return Err(e);
                     }
                     last = e;
                     if !self.connect_retry_budget.is_zero()
@@ -1550,9 +1805,9 @@ impl Agent {
         self.run_with_events(task, cancel, on_event)
     }
 
-    /// Arbeitet den Auftrag ab, publiziert jedes Event (mit `source`-Tag) auf einen
-    /// EventBus und schließt mit einem DONE-Event. Gibt die finale Antwort zurück.
-    /// Ideal für Worker-Threads, mehrere Consumer und Sub-Agent-Forwarding.
+    /// Publish this run under `source`, ending with a context snapshot and
+    /// `done` even on cancellation or model failure. A traced bus also receives
+    /// a configuration record at the start and an outcome before `done`.
     pub fn run_on_bus(
         &mut self,
         task: &str,
@@ -1561,24 +1816,8 @@ impl Agent {
         cancel: Option<&Cancel>,
         source: &str,
     ) -> String {
-        let final_answer = {
-            let publish_bus = bus.clone();
-            let source = source.to_string();
-            self.drive(task, cancel, Some(bus.clone()), move |mut ev| {
-                ev.task_id = task_id;
-                ev.source = source.clone();
-                publish_bus.publish(ev);
-            })
-        };
-        // Der Kontext dieses Agenten, bevor DONE die Zuhörer entlässt.
-        bus.publish(self.context_snapshot_event(task_id, source, None));
-        bus.publish(AgentEvent::with_meta(
-            DONE,
-            EventData::Done,
-            task_id,
-            source.to_string(),
-        ));
-        final_answer
+        let strategy = crate::RunStrategy::Direct(self.strategy);
+        BusRun::start(self, bus, task_id, source, strategy).drive(self, task, cancel)
     }
 
     /// Was am Ende dieses Laufs im Kontext stand — als strukturierter Datensatz
@@ -1617,11 +1856,25 @@ impl Agent {
             0
         };
         self.traced_messages = gesamt;
+        // Without ctxman the report counts only the messages that are new
+        // since the previous record of this run; the older ones are in the
+        // tally. With ctxman the report comes from its segments instead.
+        if !self.context_managed() {
+            if ab == 0 || self.tallied_messages > gesamt {
+                self.tallied_messages = 0;
+            }
+            if self.tallied_messages == 0 {
+                self.traced_tally = Default::default();
+            }
+            self.traced_tally
+                .add(&self.memory.messages[self.tallied_messages..]);
+            self.tallied_messages = gesamt;
+        }
         let mut payload = json!({
             "messages_from": ab,
             "messages_total": gesamt,
             "messages": &self.memory.messages[ab..],
-            "report": crate::context_report(self),
+            "report": crate::app::context_report_counted(self, &self.traced_tally),
         });
         if let Some(step) = step {
             payload["step"] = json!(step);
@@ -1676,9 +1929,30 @@ fn inhalt_hash(text: &str) -> u64 {
     h.finish()
 }
 
+/// Emergency compaction changes the prompt, but continues the same answer.
+struct StepStream {
+    model: Arc<dyn Llm>,
+    remaining: std::vec::IntoIter<(String, Arc<dyn Llm>)>,
+    started: bool,
+    disconnects: u32,
+}
+
+impl StepStream {
+    fn new(primary: &Arc<dyn Llm>) -> Self {
+        let model = primary.stream_snapshot().unwrap_or_else(|| primary.clone());
+        Self {
+            remaining: model.stream_fallbacks().into_iter(),
+            model,
+            started: false,
+            disconnects: 0,
+        }
+    }
+}
+
 /// Was ein Lauf über seine Schritte hinweg mitführt. Jeder Lauf beginnt
 /// frisch (`drive_inner`).
 struct Laufstand {
+    new_user_messages: usize,
     /// Vom Provider gemessene Prompt-Größe des letzten Calls (0 = unbekannt
     /// bzw. seit der letzten Kompaktierung nicht neu gemessen).
     gemessen: u64,
@@ -1703,6 +1977,7 @@ struct Laufstand {
 impl Laufstand {
     fn neu(tools: &ToolRegistry) -> Self {
         Laufstand {
+            new_user_messages: 0,
             gemessen: 0,
             naechste_kompaktierung: 0,
             schema_tokens: tools
@@ -1800,16 +2075,14 @@ struct Antwort {
     input_tokens: Option<u64>,
 }
 
-/// Konsumiert den Streaming-Iterator: ruft `on_event` für jedes Token (TEXT_DELTA)
-/// und setzt fragmentierte tool_call-Deltas pro `index` wieder zusammen.
+/// Emit thinking and answer deltas in stream order and assemble tool calls by index.
+/// Only answer text contributes to the reply or to the partial text on error.
 ///
-/// `Err` ⇔ der Stream brach mittendrin ab — mit der Fehlermeldung und dem bis
-/// dahin gestreamten Text. Eine [`Antwort`] wird daraus bewusst nicht: eine
-/// halbe Antwort als fertige auszugeben (mit Exit 0) ist schlimmer, als den
-/// Schritt als Fehler zu melden; halbe Tool-Aufrufe fallen ganz weg. Ein
-/// Abbruch über `should_stop` ist dagegen ein reguläres Ende.
+/// A broken stream returns the error and partial text so the caller can retry.
+/// Incomplete calls must never run. A cooperative stop ends the stream normally.
 fn consume_stream<F: FnMut(AgentEvent)>(
     stream: ChunkStream,
+    started: &mut bool,
     mut should_stop: impl FnMut() -> bool,
     on_event: &mut F,
 ) -> Result<Antwort, (String, String)> {
@@ -1837,10 +2110,19 @@ fn consume_stream<F: FnMut(AgentEvent)>(
             Ok(chunk) => chunk,
             Err(e) => return Err((e, content)),
         };
+        *started = true;
         truncated |= abgeschnitten;
         if let Some(usage) = usage {
             input_tokens = Some(usage.input_tokens);
             on_event(AgentEvent::new(TOKEN_USAGE, EventData::TokenUsage(usage)));
+        }
+        // Shown, never kept: the history holds only the answer. Providers
+        // that must see their thinking again keep it in their adapter.
+        if let Some(thinking) = delta.thinking.filter(|t| !t.is_empty()) {
+            on_event(AgentEvent::new(
+                THINKING_DELTA,
+                EventData::thinking_delta(thinking),
+            ));
         }
         if let Some(text) = delta.content {
             if !text.is_empty() {
@@ -2063,9 +2345,13 @@ impl AgentBuilder {
             memory,
             turn_context: None,
             on_session_end: None,
+            hooks: None,
             run: self.run_handle.unwrap_or_default(),
             traced_messages: 0,
             traced_tools: 0,
+            traced_tally: Default::default(),
+            tallied_messages: 0,
+            complete_usage: Vec::new(),
         }
     }
 }
@@ -2073,6 +2359,69 @@ impl AgentBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn injected_input_resumes_the_parent_before_a_background_result() {
+        let llm = Arc::new(crate::testing::FakeLlm::new(vec![
+            vec![Chunk::text("waiting")],
+            vec![Chunk::text("updated")],
+            vec![Chunk::text("done")],
+        ]));
+        let mut agent = Agent::new(llm.clone(), ToolRegistry::new());
+        let run = agent.run_handle();
+        let (release, gate) = std::sync::mpsc::channel();
+        let mut gate = Some(gate);
+        agent.run_with_events("start", None, |ev| match ev.data {
+            EventData::Step { step: 1 } => {
+                let gate = gate.take().unwrap();
+                run.spawn_background("helper", move |_| {
+                    let _ = gate.recv_timeout(Duration::from_secs(5));
+                    "helper result".into()
+                });
+            }
+            EventData::TextDelta(text) if text == "waiting" => {
+                run.inject_user_message("change course").unwrap();
+            }
+            EventData::Step { step: 2 } => release.send(()).unwrap(),
+            _ => {}
+        });
+        let seen = llm.seen_messages.lock().unwrap();
+        assert_eq!(seen[1].last().unwrap()["content"], "change course");
+        assert!(seen[2].last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("helper result"));
+    }
+
+    /// Serializes the tests that close the process-wide rate-limit gate: run
+    /// in parallel, one test's window disturbs the other's timing assertions.
+    static GATE_TESTS: Mutex<()> = Mutex::new(());
+
+    /// Held by a gate test. Waits for an open gate when taken and again when
+    /// dropped, so a window closed by a helper thread late in one test does
+    /// not reach the next one.
+    struct GateTestGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    fn wait_for_open_gate() {
+        while let Some(rest) = rate_limit_remaining() {
+            std::thread::sleep(rest);
+        }
+    }
+
+    impl Drop for GateTestGuard {
+        fn drop(&mut self) {
+            // Helper threads close the gate about 10 ms into a test; give a
+            // late one a moment before waiting the window out.
+            std::thread::sleep(Duration::from_millis(20));
+            wait_for_open_gate();
+        }
+    }
+
+    fn gate_tests_lock() -> GateTestGuard {
+        let guard = GATE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        wait_for_open_gate();
+        GateTestGuard(guard)
+    }
 
     #[test]
     fn custom_tools_require_a_successful_check_after_a_write() {
@@ -2409,6 +2758,7 @@ mod tests {
     /// hier würde die übrigen Tests ausbremsen.
     #[test]
     fn rate_limit_sperre_waechst_nur() {
+        let _gate = gate_tests_lock();
         rate_limit_pause(50);
         let nach_50 = RATE_LIMIT_UNTIL_MS.load(Ordering::SeqCst);
         assert!(rate_limit_remaining().is_some_and(|d| d <= Duration::from_millis(50)));
@@ -2472,6 +2822,7 @@ mod tests {
     #[cfg(feature = "openai")]
     #[test]
     fn retry_request_shares_the_rate_limit_gate() {
+        let _gate = gate_tests_lock();
         // Closed by someone else before the first attempt.
         rate_limit_pause(60);
         let start = Instant::now();
@@ -2483,14 +2834,15 @@ mod tests {
             start.elapsed()
         );
 
-        // Closed by someone else while this request sleeps its 20 ms backoff.
+        // Closed by someone else while this request sleeps its 150 ms backoff.
+        // The long backoff leaves the helper thread room to be scheduled late.
         let mut sent: Vec<Instant> = Vec::new();
-        let result = retry_request(20, || {
+        let result = retry_request(150, || {
             sent.push(Instant::now());
             if sent.len() == 1 {
                 std::thread::spawn(|| {
                     std::thread::sleep(Duration::from_millis(10));
-                    rate_limit_pause(100);
+                    rate_limit_pause(300);
                 });
                 Err("HTTP 503: busy".to_string())
             } else {
@@ -2499,7 +2851,7 @@ mod tests {
         });
         assert_eq!(result.as_deref(), Ok("answer"));
         let gap = sent[1] - sent[0];
-        assert!(gap >= Duration::from_millis(100), "{gap:?}");
+        assert!(gap >= Duration::from_millis(250), "{gap:?}");
 
         // This request's own Retry-After is seen by another thread.
         let seen = std::thread::spawn(|| {
@@ -2543,10 +2895,11 @@ mod tests {
 
     /// The stream path re-checks the shared gate after its backoff, like
     /// `retry_request`: another agent closes the gate while this one sleeps its
-    /// 30 ms backoff, so the second attempt waits for the gate instead of
+    /// 150 ms backoff, so the second attempt waits for the gate instead of
     /// sending at once. Small window: the gate is process-wide.
     #[test]
     fn stream_with_retry_rechecks_the_gate_after_its_backoff() {
+        let _gate = gate_tests_lock();
         use crate::llm::Message;
 
         struct GateDuringBackoff {
@@ -2565,7 +2918,7 @@ mod tests {
                 if sent.len() == 1 {
                     std::thread::spawn(|| {
                         std::thread::sleep(Duration::from_millis(10));
-                        rate_limit_pause(100);
+                        rate_limit_pause(300);
                     });
                     return Err("HTTP 503: busy".to_string());
                 }
@@ -2577,12 +2930,12 @@ mod tests {
             sent: Mutex::new(Vec::new()),
             inner: crate::testing::FakeLlm::new(vec![vec![Chunk::text("answer")]]),
         });
-        let mut agent = Agent::builder(llm.clone()).retry_backoff_ms(30).build();
+        let mut agent = Agent::builder(llm.clone()).retry_backoff_ms(150).build();
 
         assert_eq!(agent.run("hi"), "answer");
         let sent = llm.sent.lock().unwrap();
         assert_eq!(sent.len(), 2);
         let gap = sent[1] - sent[0];
-        assert!(gap >= Duration::from_millis(100), "{gap:?}");
+        assert!(gap >= Duration::from_millis(250), "{gap:?}");
     }
 }
