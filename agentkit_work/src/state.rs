@@ -728,15 +728,19 @@ impl WorkState {
 
     /// Model usage and tool calls summed over every attempt of the project —
     /// what `max_tokens`, `max_model_calls` and `max_tool_calls` count. Only
-    /// what is journaled counts: an attempt in flight adds its usage when it
-    /// ends, an attempt whose process died adds none.
+    /// what is journaled counts: an attempt in flight adds its usage when its
+    /// agent ends, an attempt whose process died while the agent was still
+    /// working adds none.
     pub fn usage_totals(&self) -> UsageTotals {
         self.attempts
             .values()
             .fold(UsageTotals::default(), |mut total, a| {
                 total.tokens = total.tokens.saturating_add(a.usage.tokens());
                 total.model_calls = total.model_calls.saturating_add(a.usage.model_calls);
-                total.tool_calls = total.tool_calls.saturating_add(u64::from(a.tool_calls));
+                // The journaled usage carries the tool calls since it exists;
+                // `max` also covers attempts journaled before it.
+                let tool_calls = a.usage.tool_calls.max(u64::from(a.tool_calls));
+                total.tool_calls = total.tool_calls.saturating_add(tool_calls);
                 total
             })
     }

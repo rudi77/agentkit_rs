@@ -184,27 +184,26 @@ sie ab. Der Zustand überlebt den Prozess (Journal unter
 
 Unterkommandos:
   create --title T --objective O [-w DIR] [--dir DIR]
-         [--max-wall-time SEKUNDEN] [--max-items N] [--max-attempts N]
+         [--max-wall-time SECONDS] [--max-items N] [--max-attempts N]
          [--max-steps N] [--max-parallel N] [--max-tokens N]
-         [--max-model-calls N] [--max-tool-calls N] [--items DATEI]
-         [--verify-command \"<befehl>\"] [--git-isolation] [--format json]
-      Legt ein neues Vorhaben an und startet Lauf 'R-1'. Gibt die Projekt-ID
-      aus (Kebab-Slug des Titels; bei Kollision mit '-2', '-3', … versehen).
-      --verify-command setzt die Policy 'automated_tests' mit diesem Befehl
-      für jedes Item aus '--items', das keine eigene 'verification'-Angabe
-      trägt.
+         [--max-model-calls N] [--max-tool-calls N] [--items FILE]
+         [--verify-command \"<command>\"] [--git-isolation] [--format json]
+      Creates a new project and starts run 'R-1'. Prints the project ID
+      (kebab slug of the title; on a collision with '-2', '-3', … appended).
+      --verify-command sets the policy 'automated_tests' with this command
+      for every item from '--items' that carries no 'verification' of its
+      own.
       --max-tokens, --max-model-calls and --max-tool-calls limit the usage
       of the whole project, see 'budget'.
-      --git-isolation gibt jedem schreibenden Item (weder 'review' noch das
-      automatisch angelegte Planungs-Item) einen eigenen Git-Branch
-      ('work/<projekt-id>/<item-id>') und einen eigenen Worktree, in dem sein
-      Agent arbeitet; ein erfolgreicher Versuch committet, ein gescheiterter
-      verwirft seine Änderungen. Der eigene Arbeitsbaum bleibt bis zur
-      Integration unberührt. Sind alle Items terminal,
-      merged ein automatisches Integrations-Item die erfolgreichen Branches
-      zurück — bei einem Konflikt bricht es ab und der Lauf bleibt blockiert
-      (siehe README-Abschnitt 'Git-Isolation'). Verlangt ein Git-Repository
-      unter dem Workspace; sonst wird abgelehnt.
+      --git-isolation gives every writing item (neither 'review' nor the
+      automatically created planning item) its own Git branch
+      ('work/<projekt-id>/<item-id>') and its own worktree, in which its
+      agent works; a successful attempt commits, a failed one discards its
+      changes. Your own working tree stays untouched until integration.
+      Once all items are terminal, an automatic integration item merges the
+      successful branches back; on a conflict it stops and the run stays
+      blocked (see the README section 'Git-Isolation'). Requires a Git
+      repository under the workspace; otherwise it is rejected.
 
   list [-w DIR] [--dir DIR] [--format json]
       Listet alle Vorhaben unter der Work-Wurzel.
@@ -265,7 +264,7 @@ Unterkommandos:
   events <projekt-id> [--tail N] [--format json]
       Journal-Zeilen als Zeitleiste (Standard: die letzten 50).
 
-  watch <projekt-id> [--interval SEKUNDEN] [--tail N] [--format json]
+  watch <projekt-id> [--interval SECONDS] [--tail N] [--format json]
       Live view for a SECOND terminal next to a running 'work run' (hence
       lock-free): header (project/run/status), the work item board
       (status/priority/attempts/executor/verification policy), the item
@@ -273,7 +272,7 @@ Unterkommandos:
       (wall time, items, tokens, model and tool calls against the limits,
       attempts, artifacts), the latest timeline entries and, explicitly,
       what the run is waiting for (approval, blockade, budget).
-      --interval SEKUNDEN (default 2) sets the time between two refreshes;
+      --interval SECONDS (default 2) sets the time between two refreshes;
       --tail N (default 10) the number of timeline entries. Ends cleanly on
       Ctrl-C (restores the cursor).
       --format json prints NO endless loop but EXACTLY ONE JSON document
@@ -319,7 +318,7 @@ Unterkommandos:
       integration has started, retries are refused: resolve conflicts
       manually instead.
 
-  budget <projekt-id> [-w DIR] [--dir DIR] [--max-wall-time SEKUNDEN]
+  budget <projekt-id> [-w DIR] [--dir DIR] [--max-wall-time SECONDS]
          [--max-items N] [--max-attempts N] [--max-steps N]
          [--max-parallel N] [--max-tokens N] [--max-model-calls N]
          [--max-tool-calls N] [--format json]
@@ -333,10 +332,12 @@ Unterkommandos:
       integration items do not count. A run whose item count has reached it
       still executes its items.
       --max-tokens (input plus output tokens), --max-model-calls and
-      --max-tool-calls count over all attempts of the project, from the
-      usage the model reports. They are checked before each attempt starts,
-      so an attempt already running may end above the limit. There is no
-      cost limit: agentkit has no price source.
+      --max-tool-calls count over all attempts of the project, helper
+      agents included, from the usage the model reports (a step counts as
+      at least one model call, also without reported usage). They are
+      checked before each attempt starts, so an attempt already running may
+      end above the limit. There is no cost limit: agentkit has no price
+      source.
 
   approve <work-item-id> -p <projekt-id> [--reason TEXT] [-w DIR] [--dir DIR]
       Gibt ein Item frei, das in 'awaiting_verification' auf eine manuelle
@@ -2939,17 +2940,18 @@ fn render_watch_once(
                 .max_work_items
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| "-".to_string());
+            // Labels padded to the longest one ("Model calls").
             let _ = writeln!(out, "\nBudget:");
             let _ = writeln!(
                 out,
-                "  Laufzeit : {}s / {wall_limit}s",
+                "  Wall time  : {}s / {wall_limit}s",
                 usage.elapsed_wall_secs
             );
-            let _ = writeln!(out, "  Items    : {} / {item_limit}", usage.item_count);
-            let _ = writeln!(out, "  Versuche : {}", usage.attempts_total);
-            let _ = writeln!(out, "  Artefakte: {}", usage.artifacts_total);
+            let _ = writeln!(out, "  Items      : {} / {item_limit}", usage.item_count);
+            let _ = writeln!(out, "  Attempts   : {}", usage.attempts_total);
+            let _ = writeln!(out, "  Artifacts  : {}", usage.artifacts_total);
             for (label, value) in usage_lines(&usage.totals, &project.budget) {
-                let _ = writeln!(out, "  {label:<9}: {value}");
+                let _ = writeln!(out, "  {label:<11}: {value}");
             }
             let _ = writeln!(out, "\nWartet auf: {waiting}");
             if let Some(note) = &git_stray_note {

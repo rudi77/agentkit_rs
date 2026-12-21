@@ -265,16 +265,85 @@ fn limits_below_the_usage_do_not_stop_the_run() {
 }
 
 #[test]
-fn an_attempt_without_reported_usage_journals_no_usage_event() {
-    let (ws, pid) = create("no_usage", &[]);
-    let llm = Arc::new(FakeLlm::new(vec![vec![Chunk::text("Nothing to do.")]])) as Arc<dyn Llm>;
+fn a_provider_without_usage_still_counts_model_calls() {
+    let (ws, pid) = create("no_usage", &["--max-model-calls", "2"]);
+    // Planning in two steps without any usage chunk: one call creates an
+    // item, one answers.
+    let add = json!({"title": "Do A", "description": "Do A.", "kind": "implementation"});
+    let llm = Arc::new(FakeLlm::new(vec![
+        vec![Chunk::tool(0, "p0", "work_add_item", &add.to_string())],
+        vec![Chunk::text("Planned.")],
+    ])) as Arc<dyn Llm>;
+
+    let (_, doc) = run_json(&ws, &pid, llm);
+    assert_eq!(doc["reason"], json!("budget_exceeded"), "{doc}");
+    assert_eq!(
+        doc["attempts"],
+        json!(1),
+        "each step counts as a model call, so the item waits: {doc}"
+    );
+    let status = status_json(&ws, &pid);
+    assert_eq!(status["tokens"], json!(0), "{status}");
+    assert_eq!(status["model_calls"], json!(2), "{status}");
+    assert_eq!(status["tool_calls"], json!(1), "{status}");
+
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+#[test]
+fn attempts_each_below_the_limit_add_up_to_it() {
+    let (ws, pid) = create("max_tokens_sum", &["--max-tokens", "100"]);
+    // Planning: 60 tokens, creates two items. Item A: 60 tokens. Neither
+    // attempt alone reaches 100; together they do, so the second item waits.
+    let a = json!({"title": "Do A", "description": "Do A.", "kind": "implementation"});
+    let b = json!({"title": "Do B", "description": "Do B.", "kind": "implementation"});
+    let llm = Arc::new(FakeLlm::new(vec![
+        vec![
+            Chunk::tool(0, "p0", "work_add_item", &a.to_string()),
+            Chunk::tool(1, "p1", "work_add_item", &b.to_string()),
+            Chunk::usage(30, 10, 0),
+        ],
+        vec![Chunk::text("Planned."), Chunk::usage(15, 5, 0)],
+        vec![Chunk::text("Done."), Chunk::usage(50, 10, 0)],
+    ])) as Arc<dyn Llm>;
+
+    let (code, doc) = run_json(&ws, &pid, llm);
+    assert_eq!(code, ExitCode::GeneralError, "{doc}");
+    assert_eq!(doc["reason"], json!("budget_exceeded"), "{doc}");
+    assert_eq!(doc["attempts"], json!(2), "planning and one item: {doc}");
+    assert!(
+        journal(&ws, &pid).contains("max_tokens (100) reached: the project used 120 tokens"),
+        "the sum of both attempts reaches the limit"
+    );
+
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+#[test]
+fn the_usage_of_a_helper_agent_counts() {
+    let (ws, pid) = create("helper_usage", &[]);
+    // The planning agent delegates to a helper through the `task` tool; the
+    // helper's call reports 1000 tokens. Then the planning agent answers.
+    let task = json!({"prompt": "Look around."});
+    let llm = Arc::new(FakeLlm::new(vec![
+        vec![
+            Chunk::tool(0, "t0", "task", &task.to_string()),
+            Chunk::usage(10, 0, 0),
+        ],
+        vec![Chunk::text("Nothing here."), Chunk::usage(1000, 0, 0)],
+        vec![Chunk::text("Planned."), Chunk::usage(5, 0, 0)],
+    ])) as Arc<dyn Llm>;
 
     let (_, doc) = run_json(&ws, &pid, llm);
     assert_eq!(doc["attempts"], json!(1), "{doc}");
-    assert!(!journal(&ws, &pid).contains("attempt_usage_recorded"));
     let status = status_json(&ws, &pid);
-    assert_eq!(status["tokens"], json!(0), "{status}");
-    assert_eq!(status["model_calls"], json!(0), "{status}");
+    assert_eq!(
+        status["tokens"],
+        json!(1015),
+        "the helper's tokens count: {status}"
+    );
+    assert_eq!(status["model_calls"], json!(3), "{status}");
+    assert_eq!(status["tool_calls"], json!(1), "{status}");
 
     std::fs::remove_dir_all(&ws).ok();
 }

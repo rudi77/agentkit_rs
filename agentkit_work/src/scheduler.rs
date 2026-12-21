@@ -285,8 +285,11 @@ pub fn decide(
 
 /// The first of `max_tokens`, `max_model_calls`, `max_tool_calls` the project
 /// has reached, as the pause reason. Reached means `used >= limit`, the same
-/// rule as the wall time: a limit of 0 lets no attempt start.
-fn usage_limit_reached(state: &WorkState, budget: &WorkBudget) -> Option<String> {
+/// rule as the wall time: a limit of 0 lets no attempt start. Also checked
+/// by the runner under the journal's writer lock right before a claim
+/// (`runner::claim_attempt`), because a parallel attempt may journal usage
+/// between this decision and the claim.
+pub(crate) fn usage_limit_reached(state: &WorkState, budget: &WorkBudget) -> Option<String> {
     let used = state.usage_totals();
     [
         ("max_tokens", budget.max_tokens, used.tokens, "tokens"),

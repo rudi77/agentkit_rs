@@ -398,12 +398,12 @@ pub struct WorkBudget {
     /// above it. `#[serde(default)]` keeps older journals readable.
     #[serde(default)]
     pub max_tokens: Option<u64>,
-    /// Limit on the model calls of all attempts of the project: one
-    /// `token_usage` event is one call. Checked like `max_tokens`.
+    /// Limit on the model calls of all attempts of the project
+    /// (`AttemptUsage::model_calls`). Checked like `max_tokens`.
     #[serde(default)]
     pub max_model_calls: Option<u64>,
     /// Limit on the tool calls of all attempts of the project
-    /// (`WorkAttempt::tool_calls`). Checked like `max_tokens`.
+    /// (`AttemptUsage::tool_calls`). Checked like `max_tokens`.
     #[serde(default)]
     pub max_tool_calls: Option<u64>,
 }
@@ -569,23 +569,31 @@ pub struct WorkAttempt {
     /// Grund wie bei `WorkItem::verification_policy`.
     #[serde(default)]
     pub verification: Option<AttemptVerification>,
-    /// Model usage of this attempt (`WorkEvent::AttemptUsageRecorded`).
-    /// Zero for an attempt without model calls and for one whose process
-    /// died before the end: its usage was never journaled.
+    /// Usage of this attempt (`WorkEvent::AttemptUsageRecorded`). Zero for
+    /// an attempt without model and tool calls and for one whose process
+    /// died while its agent was still working: its usage was never journaled.
     #[serde(default)]
     pub usage: AttemptUsage,
 }
 
-/// Model usage of one attempt, summed from the `token_usage` events of its
-/// agents (one event per model call, streamed or `complete()`).
+/// Usage of one attempt, summed from the events of its agents, helpers
+/// included: `token_usage` (one event per model call, streamed or
+/// `complete()`), `step` and `tool_call`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttemptUsage {
+    /// One per `token_usage` event, but at least one per agent step: a
+    /// provider that reports no usage still counts its calls (not tokens).
     pub model_calls: u64,
     /// All input tokens, cached ones included.
     pub input_tokens: u64,
     pub output_tokens: u64,
     /// The part of `input_tokens` served from the prompt cache.
     pub cached_input_tokens: u64,
+    /// Tool calls of the attempt, journaled here together with the model
+    /// usage: `WorkAttempt::tool_calls` arrives only with `AttemptFinished`,
+    /// which a crash during verification can keep from being written.
+    #[serde(default)]
+    pub tool_calls: u64,
 }
 
 impl AttemptUsage {

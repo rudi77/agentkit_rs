@@ -85,11 +85,13 @@ pub enum WorkEvent {
         tool_calls: u32,
         at_ms: u64,
     },
-    /// The model usage of an attempt (`WorkAttempt::usage`), journaled once
-    /// right before its `AttemptFinished` and only when it is not zero. A
-    /// distinct event instead of new fields on `AttemptFinished`: that event
-    /// is written in several places (recovery, verification, integration)
-    /// that have no usage. Replaces the attempt's usage, does not add to it.
+    /// The usage of an attempt (`WorkAttempt::usage`: model usage and tool
+    /// calls), journaled once as soon as its agent ends, before its outcome,
+    /// and only when it is not zero. A distinct event instead of new fields
+    /// on `AttemptFinished`: that event is written in several places
+    /// (recovery, verification, integration) that have no usage, and only
+    /// after a verification that can take long. Replaces the attempt's usage,
+    /// does not add to it.
     AttemptUsageRecorded {
         attempt: AttemptId,
         usage: AttemptUsage,

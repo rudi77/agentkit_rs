@@ -197,21 +197,25 @@ sind Leases ohne `sleep` testbar. Kein `Clock`-Trait: er hätte genau eine Imple
 --max-tool-calls N`; a journal without them reads as "no limit").
 
 - **What counts.** The runner sums the `token_usage` events of each attempt — one event per model
-  call, streamed or `complete()` (compaction, fact extraction), whatever its `source`: every
-  event the executor passes to the runner counts — and counts `tool_call` events as before
-  (`WorkAttempt::tool_calls`). `max_tokens` counts input plus output tokens; cached input tokens
-  count in full, because they are part of `input_tokens`. A model call is one `token_usage`
-  event, so a provider that reports no usage counts neither tokens nor model calls.
-- **Where it is kept.** An attempt's usage is journaled once, as `AttemptUsageRecorded` right
-  before its `AttemptFinished`, and only when it is not zero. A separate event instead of new
-  fields on `AttemptFinished`: that event is written in several places (recovery, verification,
-  integration) that have no usage, and every caller building it would have to change. Failed and
-  interrupted attempts count: their tokens were spent. An attempt whose process died before its
-  end counts nothing — its usage was never journaled.
+  call, streamed or `complete()` (compaction, fact extraction) — and counts its `tool_call`
+  events, whatever their `source`. The executor runs every strategy on an event bus, so the events
+  of helper agents (`task` tool) reach the runner and count too. `max_tokens` counts input plus
+  output tokens; cached input tokens count in full, because they are part of `input_tokens`. A
+  model call is one `token_usage` event, but at least one per agent step: a provider that reports
+  no usage still counts its model calls (one per step), though no tokens.
+- **Where it is kept.** An attempt's usage (tokens, model calls, tool calls) is journaled once, as
+  `AttemptUsageRecorded` as soon as its agent ends, before the lease check, the verification and
+  the outcome, and only when it is not zero. A separate event instead of new fields on
+  `AttemptFinished`: that event is written in several places (recovery, verification,
+  integration) that have no usage, and only after a verification that can take long. Failed and
+  interrupted attempts count: their tokens were spent. If writing the usage fails, the run notes
+  it and still records the outcome. An attempt whose process died while its agent was still
+  working counts nothing — its usage was never journaled.
 - **Per project, checked between attempts.** The limits count all attempts of the project
   (`WorkState::usage_totals`) and are checked in `scheduler::decide` right after the wall time,
   before an item is chosen: `used >= limit` pauses the run with `BudgetExceeded`, like the wall
-  time. An attempt already running is not stopped, so a run may end above a limit by the usage of
+  time. The runner checks them once more under the journal's writer lock when it claims the
+  item, because a parallel attempt may journal usage in between. An attempt already running is not stopped, so a run may end above a limit by the usage of
   its last attempts (with `--parallel N`, of up to N). A limit of 0 lets no attempt start. The
   way out is the same as for the wall time: `agentkit work budget <projekt-id> --max-tokens N`,
   then `agentkit work run` again.
@@ -1120,11 +1124,14 @@ freiem Worker, die Schreiber-Regel ohne Git-Isolation, zwei gleichzeitige Schrei
 Worktrees, ein Konflikt bei der Integration, und was Abbruch, harter Fehler und erschöpftes Budget
 mit laufenden Versuchen machen. `hardening.rs` hält die Härtungen fest: Freigabe für
 Prüfkommandos des Modells, Schutz von Journal und Sperre, Submission vor Sentinel, das Item-Budget
-in `work_add_item` und die Absturzfälle des Journals. `budgets.rs` covers the token, model-call
-and tool-call budgets through the real CLI and executor with usage-reporting `FakeLlm` streams: a
-reached limit pauses the run before the next attempt, raising it lets the run continue, a limit of
-0 starts nothing, limits not reached do not stop a run, an attempt without usage journals no usage
-event, `status`/`watch`/`budget` show the values, and older journals still load.
+in `work_add_item` und die Absturzfälle des Journals.
+
+`budgets.rs` covers the token, model-call and tool-call budgets through the real CLI and executor
+with usage-reporting `FakeLlm` streams: a reached limit pauses the run before the next attempt,
+attempts each below a limit add up to it, raising a limit lets the run continue, a limit of 0
+starts nothing, limits not reached do not stop a run, the usage of a helper agent (`task` tool)
+counts, a provider without usage still counts model calls, `status`/`watch`/`budget` show the
+values, and older journals still load.
 
 `git.rs` hat eigene Unit-Tests (legen ein echtes `git init`-Repo in einem Temp-Verzeichnis an,
 committen mit der Laufzeit-Identität, mergen und lassen Merges bewusst konfliktieren) — offline
