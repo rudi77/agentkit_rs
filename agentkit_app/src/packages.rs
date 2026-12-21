@@ -891,8 +891,7 @@ fn first_sentence(text: &str) -> String {
 
 // ------------------------------------------------------------- Kommandozeile
 
-/// A direct link to the latest package. Installation pins a tag instead
-/// because the package and its checksum must come from the same release.
+/// The stable package URL. The release adapter resolves it to a pinned tag.
 pub fn release_url(kind: Kind) -> String {
     format!(
         "https://github.com/{REPO}/releases/latest/download/{}",
@@ -900,7 +899,7 @@ pub fn release_url(kind: Kind) -> String {
     )
 }
 
-fn download_pack(kind: Kind, net: &dyn Netz) -> Result<Items, String> {
+fn download_pack(kind: Kind, net: &dyn Netz) -> Result<Vec<u8>, String> {
     // A new release may become latest between the two downloads.
     let tag = normalisiere_tag(&latest_release_tag(net)?)
         .map_err(|_| "GitHub returned an invalid release tag.")?;
@@ -909,8 +908,27 @@ fn download_pack(kind: Kind, net: &dyn Netz) -> Result<Items, String> {
     // Hash the original bytes before decoding or selecting any package entries.
     verify_checksum(net, &tag, kind.asset(), &bytes)
         .map_err(|e| format!("{e} Installation aborted."))?;
-    let text = String::from_utf8(bytes).map_err(|_| format!("{url}: invalid UTF-8"))?;
-    parse_pack(&text, kind).map_err(|e| format!("{url}: {e}"))
+    Ok(bytes)
+}
+
+/// Only serve verified package bytes. Resolve the release lazily so local
+/// installs and commands such as `list` never contact GitHub.
+struct VerifiedRelease<'a> {
+    kind: Kind,
+    net: &'a dyn Netz,
+}
+
+impl Netz for VerifiedRelease<'_> {
+    fn bytes(&self, url: &str) -> Result<Vec<u8>, String> {
+        if url != release_url(self.kind) {
+            return Err(format!("Unexpected package URL: {url}"));
+        }
+        download_pack(self.kind, self.net)
+    }
+
+    fn text(&self, url: &str) -> Result<String, String> {
+        String::from_utf8(self.bytes(url)?).map_err(|_| format!("{url}: invalid UTF-8"))
+    }
 }
 
 /// Help for `agentkit skills` and `agentkit plugins`.
@@ -938,10 +956,20 @@ pub fn help(kind: Kind) -> String {
     )
 }
 
-/// Führt `agentkit skills|plugins …` aus. `root` ist das Config-Verzeichnis,
-/// `net` der Download — `None`, wenn das Binary ohne HTTP gebaut ist; dann
-/// gehen nur lokale Quellen. Liefert, was auf stdout gehört.
-pub fn dispatch(
+/// Run a skills or plugins command and return its stdout. Remote installs
+/// require a checksum from the same release, even with a custom HTTP adapter.
+/// With no adapter only local sources are available.
+pub fn dispatch_with_network(
+    kind: Kind,
+    argv: &[String],
+    root: Option<&Path>,
+    net: Option<&dyn Netz>,
+) -> Result<String, String> {
+    let release = net.map(|net| VerifiedRelease { kind, net });
+    dispatch(kind, argv, root, release.as_ref().map(|r| r as &dyn Netz))
+}
+
+fn dispatch(
     kind: Kind,
     argv: &[String],
     root: Option<&Path>,
@@ -1017,7 +1045,10 @@ fn install_cmd(
                 "dieses Binary kann nichts herunterladen (gebaut ohne Feature »upgrade«) — \
                  installiere aus einem lokalen Pfad",
             )?;
-            let items = download_pack(kind, net)?;
+            let url = release_url(kind);
+            let bytes = net.bytes(&url)?;
+            let text = String::from_utf8(bytes).map_err(|_| format!("{url}: invalid UTF-8"))?;
+            let items = parse_pack(&text, kind).map_err(|e| format!("{url}: {e}"))?;
             let wanted: Vec<String> = if all {
                 items.keys().cloned().collect()
             } else {
@@ -1688,7 +1719,7 @@ mod tests {
             ),
         ] {
             let net = PackageNet::new(Ok(body), Ok(sums.clone()));
-            dispatch(
+            dispatch_with_network(
                 kind,
                 &["install".into(), arg.into()],
                 Some(&root),
@@ -1722,7 +1753,7 @@ mod tests {
             (Ok("bad  agentkit-skills.json".into()), "malformed entry"),
         ] {
             let net = PackageNet::new(Ok(SKILLS_JSON), sums);
-            let err = dispatch(
+            let err = dispatch_with_network(
                 Kind::Skills,
                 &["install".into(), "--all".into()],
                 Some(&root),
@@ -1738,12 +1769,21 @@ mod tests {
     #[cfg(not(feature = "upgrade"))]
     #[test]
     fn custom_network_adapter_cannot_install_without_sha256_support() {
+        let root = tmp("no-sha256");
         let net = PackageNet::new(
             Ok(SKILLS_JSON),
             Ok(format!("{SKILLS_HASH}  agentkit-skills.json")),
         );
-        let err = download_pack(Kind::Skills, &net).unwrap_err();
+        let err = dispatch_with_network(
+            Kind::Skills,
+            &["install".into(), "--all".into()],
+            Some(&root),
+            Some(&net),
+        )
+        .unwrap_err();
         assert!(err.contains("no SHA-256 support"), "{err}");
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 0);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[cfg(feature = "upgrade")]
@@ -1754,7 +1794,7 @@ mod tests {
             Ok(PLUGINS_JSON),
             Ok(format!("{SKILLS_HASH}  agentkit-plugins.json")),
         );
-        let err = dispatch(
+        let err = dispatch_with_network(
             Kind::Plugins,
             &["install".into(), "--all".into()],
             Some(&root),
@@ -1791,7 +1831,7 @@ mod tests {
             (Ok(SKILLS_JSON), wrong_hash.as_str(), "Checksum mismatch"),
         ] {
             let net = PackageNet::new(body, Ok(format!("{hash}  agentkit-skills.json")));
-            let err = dispatch(
+            let err = dispatch_with_network(
                 Kind::Skills,
                 &["install".into(), "review".into()],
                 Some(&root),
