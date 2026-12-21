@@ -789,14 +789,33 @@ pub(super) fn run_patch(
             return ExitCode::GeneralError;
         }
     };
+    let unvollstaendig = !hinweise.is_empty();
     for h in hinweise {
         eprintln!("[WARN] {h}");
     }
-    if patch.is_empty() {
+    let code = if patch.is_empty() {
         eprintln!("{}» keine Änderungen{}", pal.gray, pal.reset);
-        return ExitCode::Success;
+        ExitCode::Success
+    } else {
+        print_result_stdout(&patch)
+    };
+    let final_code = patch_exit_code(code, unvollstaendig);
+    if final_code != code {
+        eprintln!(
+            "[ERROR] --patch: patch is incomplete (binary file changes omitted); exit code 1"
+        );
     }
-    print_result_stdout(&patch)
+    final_code
+}
+
+/// Issue #86: ein ausgelassener Binärdatei-Change macht den Patch unvollständig →
+/// Exit 1. Ein schon gescheiterter Lauf behält seinen Code (2/3 nicht maskieren).
+fn patch_exit_code(code: ExitCode, binary_omitted: bool) -> ExitCode {
+    if binary_omitted && code == ExitCode::Success {
+        ExitCode::GeneralError
+    } else {
+        code
+    }
 }
 
 /// Zugriff auf die Prozess-Summe; ein vergifteter Mutex (Panik in einem
@@ -850,6 +869,35 @@ fn usage_json(model: Option<&str>, usage: &Usage) -> String {
 mod tests {
     use super::*;
     use crate::tests::v;
+
+    #[test]
+    fn patch_exit_code_ohne_hinweise_unveraendert() {
+        assert_eq!(patch_exit_code(ExitCode::Success, false), ExitCode::Success);
+        assert_eq!(
+            patch_exit_code(ExitCode::ApiError, false),
+            ExitCode::ApiError
+        );
+    }
+
+    #[test]
+    fn patch_exit_code_binaer_ausgelassen_ergibt_1() {
+        assert_eq!(
+            patch_exit_code(ExitCode::Success, true),
+            ExitCode::GeneralError
+        );
+    }
+
+    #[test]
+    fn patch_exit_code_maskiert_fehlercodes_nicht() {
+        assert_eq!(
+            patch_exit_code(ExitCode::ApiError, true),
+            ExitCode::ApiError
+        );
+        assert_eq!(
+            patch_exit_code(ExitCode::ContextError, true),
+            ExitCode::ContextError
+        );
+    }
 
     #[test]
     fn usage_json_traegt_nur_zahlen_und_modell() {

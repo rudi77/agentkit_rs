@@ -719,4 +719,26 @@ mod tests {
         assert!(!kopie.exists(), "die Kopie wird beim Drop gelöscht");
         std::fs::remove_dir_all(&ws).ok();
     }
+
+    #[test]
+    fn binaere_aenderung_ergibt_hinweis() {
+        let ws = std::env::temp_dir().join(format!("agentkit_patch_bin_{}", std::process::id()));
+        std::fs::remove_dir_all(&ws).ok();
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("bild.bin"), [0u8, 159, 146, 150]).unwrap();
+        std::fs::write(ws.join("a.txt"), "eins\n").unwrap();
+
+        let wt = Worktree::create(&ws).unwrap();
+        std::fs::write(wt.path().join("bild.bin"), [0u8, 255, 1, 2]).unwrap();
+        std::fs::write(wt.path().join("a.txt"), "zwei\n").unwrap();
+
+        let (patch, hinweise) = wt.diff().unwrap();
+        assert_eq!(hinweise.len(), 1, "{hinweise:?}");
+        assert!(hinweise[0].contains("bild.bin"), "{hinweise:?}");
+        assert!(hinweise[0].contains("omitted from patch"), "{hinweise:?}");
+        assert!(!patch.contains("bild.bin"), "{patch}");
+        assert!(patch.contains("+zwei"), "{patch}");
+        drop(wt);
+        std::fs::remove_dir_all(&ws).ok();
+    }
 }

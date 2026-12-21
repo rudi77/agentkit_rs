@@ -312,7 +312,7 @@ agentkit "Fasse zusammen" < bericht.txt > ergebnis.txt
 | `--check` | Ja/Nein-Prüfung: Exit 0 = Ja, 1 = Nein, Begründung auf stderr |
 | `--schema FILE` | Antwort als JSON nach JSON-Schema, sonst Wiederholung, am Ende Exit 4 |
 | `--each`, `-j N` | jede stdin-Zeile ein Auftrag (`{}` = die Zeile), N parallel, JSONL in Eingabe-Reihenfolge |
-| `--patch` | auf einer Kopie arbeiten, Unified Diff auf stdout |
+| `--patch` | auf einer Kopie arbeiten, Unified Diff auf stdout. If a changed binary or non-UTF-8 file is left out of the patch: partial patch on stdout, warning on stderr, exit code 1 |
 | `--format stream-json` | jedes Ereignis als JSON-Zeile mit den Feldern der Trace-Zeile (`schema_version`, `seq`, `at_ms`, `task_id`, `source`, `etype`, `data`) und zusätzlich `type`; zum Schluss ein `result`-Datensatz |
 | `--cache DIR` | gleiches Ergebnis ohne neuen Modell-Aufruf (am besten mit `--tools none`) |
 | `--timeout DAUER` | Obergrenze der Laufzeit (`90`, `30s`, `5m`), danach Exit 124 |
@@ -387,7 +387,7 @@ beendet die Optionen (danach ist alles wörtlicher Auftrag, auch wenn es mit `-`
 | `--check` | Ja/Nein-Prüfung als Exit-Code (0 = Ja, 1 = Nein), Begründung auf stderr |
 | `--schema FILE` | Antwort als JSON nach JSON-Schema |
 | `--each` / `-j N` | jede stdin-Zeile ein Auftrag, N parallel, JSONL auf stdout |
-| `--patch` | auf einer Kopie arbeiten, Unified Diff auf stdout |
+| `--patch` | auf einer Kopie arbeiten, Unified Diff auf stdout. If a changed binary or non-UTF-8 file is left out of the patch: partial patch on stdout, warning on stderr, exit code 1 |
 | `--cache DIR` | Ergebnis-Cache für gleiche Aufträge |
 | `--timeout DAUER` | Laufzeit-Obergrenze → sonst Exit 124 |
 | `-f, --file DATEI` | Datei mit Namen als Kontext (mehrfach möglich) |
@@ -960,7 +960,8 @@ Reihenfolge geprüft; die erste, die entscheidet, gewinnt:
 
 - `--patch` arbeitet auf einer **Kopie des Workspace** und gibt die Änderungen als Unified
   Diff aus. Der Agent führt alles wirklich aus und kann sein Ergebnis prüfen; du wendest den
-  Diff selbst an. Erfasst ist nur, was im Workspace liegt.
+  Diff selbst an. Erfasst ist nur, was im Workspace liegt. Changed binary or non-UTF-8 files
+  are left out of the diff; the run then warns on stderr and exits with code 1 (incomplete patch).
 - `--dry-run` **blockiert** zerstörerische Werkzeuge und protokolliert den Versuch. Das wirkt
   auch auf Werkzeuge ohne Dateibezug, etwa MCP-Server, die `--patch` nicht einfängt. Der Agent
   sieht dafür keine Wirkung seiner Schritte und kann nichts prüfen.
