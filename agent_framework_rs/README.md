@@ -1413,7 +1413,8 @@ message), the optional server-to-client `GET` stream, `DELETE` of the session on
 close, OAuth, resources and prompts. Header values are sent as written (no
 environment expansion) and never printed. A URL server answers each request as one
 JSON body or as an event stream; server requests and notifications in it are dropped
-unanswered, as on stdio.
+unanswered. On stdio the client answers server requests: `ping` with `{}`, every
+other request with `-32601` ("Method not found"); notifications are dropped.
 
 Pro Server lässt sich zusätzlich ein **Tool-Filter** setzen: `"tools": ["a", "b"]` ist
 eine Allowlist — fehlt sie oder ist sie leer, sind alle Tools des Servers aktiv. Ein

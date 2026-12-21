@@ -195,6 +195,20 @@ const CLOSED: &str = "MCP-Server hat die Verbindung geschlossen";
 /// unbemerkt auseinanderlaufen (z. B. bei einer künftigen Umformulierung).
 const TIMEOUT_MARKER: &str = "MCP-Timeout";
 
+/// The client's reply to a message of the server that carries a `method`.
+/// `ping` gets an empty result (MCP spec, basic utilities). The client offers
+/// no other capability (no roots, sampling, elicitation), so every other
+/// request gets JSON-RPC `-32601`; without a reply the server would wait for
+/// its own deadline. A notification (no `id`) gets no reply.
+fn server_request_reply(msg: &Value) -> Option<Value> {
+    let id = msg.get("id")?;
+    Some(if msg["method"] == "ping" {
+        jsonrpc::result_msg(id, json!({}))
+    } else {
+        jsonrpc::error_msg(id, -32601, "Method not found")
+    })
+}
+
 enum Inner {
     Stdio(Session),
     #[cfg(feature = "mcp-http")]
@@ -233,14 +247,14 @@ impl Drop for Session {
 }
 
 impl Inner {
-    /// Übernimmt einen gestarteten Server-Prozess: stdin wird zur Leitung,
-    /// stdout liest ein eigener Thread. Server-Requests und Notifications
-    /// verwirft er (keine Inbox).
+    /// Takes over a started server process: stdin becomes the line, a thread
+    /// of its own reads stdout. That reader answers server requests
+    /// ([`server_request_reply`]) and drops notifications.
     fn start(mut child: Child) -> Result<Self, String> {
         let stdin = child.stdin.take().ok_or("kein stdin")?;
         let stdout = child.stdout.take().ok_or("kein stdout")?;
         let peer = Peer::new(stdin);
-        jsonrpc::spawn_reader(BufReader::new(stdout), &peer, None);
+        jsonrpc::spawn_answering_reader(BufReader::new(stdout), &peer, server_request_reply);
         Ok(Inner::Stdio(Session { peer, child }))
     }
 
@@ -1995,16 +2009,17 @@ read -r l; printf '{"jsonrpc":"2.0","id":2,"result":"richtig"}\n'"#,
         assert_eq!(out, "richtig");
     }
 
-    /// Ein Request des Servers an den Client (`method` UND `id`) wird
-    /// übergangen und nicht beantwortet: zwischen den beiden Requests des
-    /// Clients steht in der Mitschrift des Servers keine weitere Zeile.
+    /// A request of the server to the client (`method` AND `id`) that the
+    /// client does not serve gets `-32601` at once: in the server's record the
+    /// reply stands between the client's two requests.
     #[test]
     #[cfg(unix)]
-    fn server_request_wird_ignoriert_und_nicht_beantwortet() {
+    fn server_request_gets_method_not_found() {
         let datei = mitschnitt_datei("server_request");
         let inner = fake_server(&format!(
             r#"read -r l; printf '%s\n' "$l" >> '{p}'
 printf '{{"jsonrpc":"2.0","id":99,"method":"roots/list"}}\n{{"jsonrpc":"2.0","id":1,"result":"eins"}}\n'
+read -r l; printf '%s\n' "$l" >> '{p}'
 read -r l; printf '%s\n' "$l" >> '{p}'
 printf '{{"jsonrpc":"2.0","id":2,"result":"zwei"}}\n'"#,
             p = datei.display()
@@ -2024,10 +2039,85 @@ printf '{{"jsonrpc":"2.0","id":2,"result":"zwei"}}\n'"#,
             concat!(
                 r#"{"id":1,"jsonrpc":"2.0","method":"a","params":{}}"#,
                 "\n",
+                r#"{"error":{"code":-32601,"message":"Method not found"},"id":99,"jsonrpc":"2.0"}"#,
+                "\n",
                 r#"{"id":2,"jsonrpc":"2.0","method":"b","params":{}}"#,
                 "\n",
             )
         );
+    }
+
+    /// `ping` gets an empty result, an unknown request with a string id gets
+    /// `-32601` with that id, a notification gets nothing: the server reads
+    /// exactly two replies before the client's next request.
+    #[test]
+    #[cfg(unix)]
+    fn server_ping_and_requests_are_answered_notifications_are_not() {
+        let datei = mitschnitt_datei("server_ping");
+        let inner = fake_server(&format!(
+            r#"read -r l; printf '%s\n' "$l" >> '{p}'
+printf '{{"jsonrpc":"2.0","method":"notifications/message","params":{{}}}}\n{{"jsonrpc":"2.0","id":7,"method":"ping"}}\n{{"jsonrpc":"2.0","id":"s-1","method":"sampling/createMessage","params":{{}}}}\n{{"jsonrpc":"2.0","id":1,"result":"eins"}}\n'
+read -r l; printf '%s\n' "$l" >> '{p}'
+read -r l; printf '%s\n' "$l" >> '{p}'
+read -r l; printf '%s\n' "$l" >> '{p}'
+printf '{{"jsonrpc":"2.0","id":2,"result":"zwei"}}\n'"#,
+            p = datei.display()
+        ));
+        assert_eq!(
+            inner.rpc("a", json!({}), Duration::from_secs(10)).unwrap(),
+            "eins"
+        );
+        assert_eq!(
+            inner.rpc("b", json!({}), Duration::from_secs(10)).unwrap(),
+            "zwei"
+        );
+        let empfangen = std::fs::read_to_string(&datei).unwrap();
+        std::fs::remove_file(&datei).ok();
+        assert_eq!(
+            empfangen,
+            concat!(
+                r#"{"id":1,"jsonrpc":"2.0","method":"a","params":{}}"#,
+                "\n",
+                r#"{"id":7,"jsonrpc":"2.0","result":{}}"#,
+                "\n",
+                r#"{"error":{"code":-32601,"message":"Method not found"},"id":"s-1","jsonrpc":"2.0"}"#,
+                "\n",
+                r#"{"id":2,"jsonrpc":"2.0","method":"b","params":{}}"#,
+                "\n",
+            )
+        );
+    }
+
+    #[test]
+    fn server_request_reply_answers_ping_with_an_empty_result() {
+        assert_eq!(
+            server_request_reply(&json!({"jsonrpc": "2.0", "id": 3, "method": "ping"})),
+            Some(json!({"jsonrpc": "2.0", "id": 3, "result": {}}))
+        );
+    }
+
+    #[test]
+    fn server_request_reply_rejects_other_requests_with_their_id() {
+        for id in [json!(4), json!("roots-1")] {
+            assert_eq!(
+                server_request_reply(&json!({"jsonrpc": "2.0", "id": id, "method": "roots/list"})),
+                Some(json!({
+                    "jsonrpc": "2.0",
+                    "id": id,
+                    "error": {"code": -32601, "message": "Method not found"}
+                }))
+            );
+        }
+    }
+
+    #[test]
+    fn server_request_reply_ignores_notifications() {
+        for method in ["ping", "notifications/message"] {
+            assert_eq!(
+                server_request_reply(&json!({"jsonrpc": "2.0", "method": method})),
+                None
+            );
+        }
     }
 
     /// Eine Server-Nachricht mit `method` ist nie eine Antwort, auch wenn ihre

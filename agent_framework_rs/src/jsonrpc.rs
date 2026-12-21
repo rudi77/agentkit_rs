@@ -14,7 +14,7 @@ use std::collections::HashMap;
 use std::io::{self, BufRead, Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{channel, RecvTimeoutError, Sender, SyncSender};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, Weak};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -69,11 +69,15 @@ struct Pending {
     invalid: Option<(usize, String)>,
 }
 
+type Writer = Mutex<Option<Box<dyn Write + Send>>>;
+
 /// Die eine Seite einer JSON-RPC-Leitung: schreibt (unter einem Lock, weil
 /// mehrere Threads senden dürfen) und stellt eigene Anfragen.
 pub(crate) struct Peer {
-    /// `None` once [`Peer::close`] dropped the writer.
-    out: Mutex<Option<Box<dyn Write + Send>>>,
+    /// `None` once [`Peer::close`] dropped the writer. An answering reader
+    /// holds only a [`Weak`] to it, so dropping the `Peer` still closes the
+    /// line.
+    out: Arc<Writer>,
     next_id: AtomicU64,
     /// Geteilt mit dem Lese-Thread — nur das, nicht der ganze `Peer`: hielte
     /// der Lese-Thread den Schreiber am Leben, sähe ein Kindprozess nach dem
@@ -84,17 +88,14 @@ pub(crate) struct Peer {
 impl Peer {
     pub(crate) fn new(out: impl Write + Send + 'static) -> Self {
         Peer {
-            out: Mutex::new(Some(Box::new(out))),
+            out: Arc::new(Mutex::new(Some(Box::new(out)))),
             next_id: AtomicU64::new(1),
             pending: Arc::default(),
         }
     }
 
     pub(crate) fn send(&self, msg: &Value) -> io::Result<()> {
-        match self.out.lock().unwrap().as_mut() {
-            Some(out) => write_line(out, msg),
-            None => Err(io::ErrorKind::BrokenPipe.into()),
-        }
+        send_on(&self.out, msg)
     }
 
     /// Drops the writer. For a child process that closes its stdin, the
@@ -201,6 +202,13 @@ impl Peer {
     }
 }
 
+fn send_on(out: &Writer, msg: &Value) -> io::Result<()> {
+    match out.lock().unwrap().as_mut() {
+        Some(out) => write_line(out, msg),
+        None => Err(io::ErrorKind::BrokenPipe.into()),
+    }
+}
+
 /// Longest accepted line, including its line break. Real messages are far
 /// smaller (a large tool result is the biggest); the cap only stops a peer that
 /// never sends a newline from growing the line buffer until the process dies.
@@ -241,9 +249,46 @@ pub(crate) fn spawn_reader(
 }
 
 fn spawn_reader_limited(
-    mut input: impl BufRead + Send + 'static,
+    input: impl BufRead + Send + 'static,
     peer: &Peer,
     inbound: Option<SyncSender<Value>>,
+    max_line: usize,
+) {
+    spawn_reader_with(input, peer, inbound.map(Inbound::Queue), max_line);
+}
+
+/// Like [`spawn_reader`], but the reader answers requests of the other side
+/// itself: `answer` builds the reply (`None` = no reply, as for a
+/// notification), written through the same writer the own requests use.
+/// Answering on the reader thread keeps the order on the wire: the reply is
+/// out before any later line of the other side is handled. The write waits
+/// for an in-flight request write (writer lock only, never the waiters lock).
+pub(crate) fn spawn_answering_reader(
+    input: impl BufRead + Send + 'static,
+    peer: &Peer,
+    answer: fn(&Value) -> Option<Value>,
+) {
+    let out = Arc::downgrade(&peer.out);
+    spawn_reader_with(
+        input,
+        peer,
+        Some(Inbound::Answer(out, answer)),
+        MAX_LINE_BYTES,
+    );
+}
+
+/// Where requests and notifications of the other side go.
+enum Inbound {
+    /// To a thread of the caller.
+    Queue(SyncSender<Value>),
+    /// Answered on the reader thread through the writer of the `Peer`.
+    Answer(Weak<Writer>, fn(&Value) -> Option<Value>),
+}
+
+fn spawn_reader_with(
+    mut input: impl BufRead + Send + 'static,
+    peer: &Peer,
+    inbound: Option<Inbound>,
     max_line: usize,
 ) {
     let pending = peer.pending.clone();
@@ -285,10 +330,19 @@ fn spawn_reader_limited(
                 }
                 continue;
             }
-            if let Some(inbound) = &inbound {
-                if inbound.send(msg).is_err() {
-                    break;
+            match &inbound {
+                Some(Inbound::Queue(queue)) => {
+                    if queue.send(msg).is_err() {
+                        break;
+                    }
                 }
+                Some(Inbound::Answer(out, answer)) => {
+                    if let (Some(reply), Some(out)) = (answer(&msg), out.upgrade()) {
+                        // A failed write shows up for the own requests too.
+                        let _ = send_on(&out, &reply);
+                    }
+                }
+                None => {}
             }
         }
         let mut pending = pending.lock().unwrap();
