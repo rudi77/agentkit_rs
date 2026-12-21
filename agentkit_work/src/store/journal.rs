@@ -10,20 +10,75 @@
 //! A checkpoint appends a full state without erasing the audit trail.
 //! Opening a journal validates every line, but only the last snapshot and
 //! subsequent events are needed for replay. Only compaction rewrites history.
+//!
+//! A change of the line format bumps [`SCHEMA_VERSION`] and registers the step
+//! from the previous version in [`MIGRATIONS`]. Opening never upgrades a
+//! journal: an older known version is refused with a pointer to
+//! `agentkit work migrate`, which keeps a backup copy and rewrites the file
+//! ([`migrate`]). An unknown version stays a hard error.
 
+use std::collections::BTreeSet;
 use std::fs::{File, OpenOptions};
 use std::io::{BufRead, BufReader, Read as _, Write as _};
 use std::path::{Path, PathBuf};
 
 use serde::{Deserialize, Serialize};
+use serde_json::{Map, Value};
 
 use crate::error::WorkError;
 use crate::event::WorkEvent;
+use crate::model::now_ms;
 use crate::state::WorkState;
 
-/// Version des Zeilenformats. Wird bei JEDER Zeile geschrieben und beim Lesen
-/// geprüft: eine unbekannte Version ist ein harter Fehler, kein stilles Ignorieren.
+/// Version of the line format. Written on EVERY line and checked on reading:
+/// an older version needs `agentkit work migrate`, an unknown one is a hard
+/// error, never silently ignored.
 pub const SCHEMA_VERSION: &str = "1";
+
+/// One step of the line format: turns a line of version `from` into a line of
+/// version `to`. `line` gets the whole line as a JSON object (header plus
+/// `event` or `snapshot`) and returns the rewritten object; [`migrate`] sets
+/// `schema_version` to `to` afterwards.
+pub(crate) struct Migration {
+    pub from: &'static str,
+    pub to: &'static str,
+    pub line: fn(LineObject) -> Result<LineObject, String>,
+}
+
+/// One journal line as a JSON object, the unit a [`Migration`] works on.
+type LineObject = Map<String, Value>;
+
+/// The registered steps. Empty: "1" is the only format that ever shipped. A
+/// format change bumps [`SCHEMA_VERSION`] and adds the step from the previous
+/// version here, e.g. `Migration { from: "1", to: "2", line: v1_to_v2 }`.
+#[cfg(not(test))]
+const MIGRATIONS: &[Migration] = &[];
+
+/// The unit tests register a synthetic older version "0", so the migration
+/// path is tested before a real second format exists.
+#[cfg(test)]
+const MIGRATIONS: &[Migration] = &[Migration {
+    from: "0",
+    to: "1",
+    line: tests::v0_to_v1,
+}];
+
+/// The steps from `from` to [`SCHEMA_VERSION`], or `None` without a path
+/// (unknown or newer version). Empty when `from` is current.
+fn migration_path(from: &str) -> Option<Vec<&'static Migration>> {
+    let mut steps = Vec::new();
+    let mut version = from;
+    while version != SCHEMA_VERSION {
+        // A path never needs more steps than there are: a cycle has no end.
+        if steps.len() == MIGRATIONS.len() {
+            return None;
+        }
+        let step = MIGRATIONS.iter().find(|m| m.from == version)?;
+        steps.push(step);
+        version = step.to;
+    }
+    Some(steps)
+}
 
 /// Dateiname des Journals innerhalb des Projektverzeichnisses.
 pub const JOURNAL_FILE: &str = "work.jsonl";
@@ -123,6 +178,7 @@ fn read_replay(path: &Path, mut input: impl BufRead) -> Result<Replay, WorkError
                     path.display()
                 )));
             }
+            Err(LineError::Outdated(found)) => return Err(outdated(path, &found)),
         }
     }
     Ok(replay)
@@ -331,27 +387,16 @@ impl Journal {
     /// leaves the history untouched. Takes the serialized line because the
     /// caller already needed its size for the threshold.
     pub fn rewrite(&mut self, json: &str) -> Result<(), WorkError> {
-        let name = self
-            .path
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .unwrap_or_else(|| JOURNAL_FILE.to_string());
+        let name = journal_name(&self.path);
         // PID im Namen: zwei Prozesse auf derselben Datei sollen sich nicht die
         // Temp-Datei wegschreiben.
         let tmp = self
             .path
             .with_file_name(format!("{name}.tmp-{}", std::process::id()));
-        {
-            let mut file =
-                File::create(&tmp).map_err(|e| WorkError::Io(format!("{}: {e}", tmp.display())))?;
-            // Vor dem Umbenennen auf die Platte zwingen: das Rename ersetzt das
-            // EINZIGE Journal — ohne `sync_all` könnte nach einem Stromausfall
-            // der neue Name auf eine leere Datei zeigen, und anders als beim
-            // Anhängen wäre dann nicht eine Zeile weg, sondern alles.
-            file.write_all(format!("{json}\n").as_bytes())
-                .and_then(|()| file.sync_all())
-                .map_err(|e| WorkError::Io(format!("{}: {e}", tmp.display())))?;
-        }
+        // Forced to disk before the rename replaces the ONLY journal: without
+        // `sync_all` a power loss could leave the new name on an empty file,
+        // and unlike an append that loses everything, not one line.
+        write_synced(&tmp, format!("{json}\n").as_bytes())?;
         // Altes Handle schließen, sonst schlägt das Umbenennen unter Windows fehl.
         self.file = None;
         std::fs::rename(&tmp, &self.path)
@@ -385,9 +430,9 @@ pub(crate) fn snapshot_line(seq: u64, at: u64, state: &WorkState) -> Result<Stri
     serde_json::to_string(&line).map_err(|e| WorkError::Journal(format!("not serializable: {e}")))
 }
 
-/// Zwei Fehlerklassen, damit das Öffnen sie unterschiedlich behandeln kann:
-/// nur ein kaputtes JSON-Dokument gilt als "abgeschnitten" (toleriert auf der
-/// letzten Zeile), eine erkannte aber inkompatible Zeile nie.
+/// Error classes, so that opening can treat them differently: only a broken
+/// JSON document counts as "truncated" (tolerated on the last line), a
+/// recognized but incompatible line never.
 enum LineError {
     /// Syntaktisch kein vollständiges JSON — das Muster eines Absturzes
     /// mitten im `write`.
@@ -395,6 +440,8 @@ enum LineError {
     /// Gültiges JSON, aber inhaltlich falsch (unbekannte `schema_version`,
     /// fehlendes Feld, kaputtes Ereignis).
     Broken(String),
+    /// Valid JSON of an older version that [`MIGRATIONS`] can upgrade.
+    Outdated(String),
 }
 
 /// Parses one line in a single typed pass. Only a failed parse looks at the
@@ -409,7 +456,7 @@ fn parse_line(raw: &str) -> Result<Line, LineError> {
         Err(e) => return Err(line_error(raw, &e)),
     };
     if parsed.schema_version != SCHEMA_VERSION {
-        return Err(unknown_version(&parsed.schema_version));
+        return Err(version_error(&parsed.schema_version));
     }
     match parsed {
         ParsedLine {
@@ -436,16 +483,191 @@ fn line_error(raw: &str, parse_error: &serde_json::Error) -> LineError {
         Err(e) => return LineError::Truncated(format!("not valid JSON: {e}")),
     };
     match value.get("schema_version").and_then(|v| v.as_str()) {
-        Some(version) if version != SCHEMA_VERSION => unknown_version(version),
+        Some(version) if version != SCHEMA_VERSION => version_error(version),
         Some(_) => LineError::Broken(parse_error.to_string()),
         None => LineError::Broken("field 'schema_version' missing".to_string()),
     }
 }
 
-fn unknown_version(found: &str) -> LineError {
-    LineError::Broken(format!(
-        "schema_version '{found}' unknown (expected '{SCHEMA_VERSION}')"
+fn version_error(found: &str) -> LineError {
+    match migration_path(found) {
+        Some(_) => LineError::Outdated(found.to_string()),
+        None => LineError::Broken(unknown_version(found)),
+    }
+}
+
+fn unknown_version(found: &str) -> String {
+    format!("schema_version '{found}' unknown (expected '{SCHEMA_VERSION}')")
+}
+
+/// The error of opening a journal of an older known version. Names the
+/// project directory, which is the project ID the CLI expects.
+fn outdated(path: &Path, found: &str) -> WorkError {
+    let project = path.parent().and_then(Path::file_name).map_or_else(
+        || "<project-id>".to_string(),
+        |n| n.to_string_lossy().to_string(),
+    );
+    WorkError::Outdated(format!(
+        "{} was written with schema_version '{found}', this build reads '{SCHEMA_VERSION}'. \
+         Run 'agentkit work migrate {project}' (with the same -w/--dir) to upgrade it; it \
+         keeps a backup copy.",
+        path.display()
     ))
+}
+
+/// What [`migrate`] did.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct MigrationReport {
+    /// The older versions found, sorted. Empty: the journal was current and
+    /// nothing was written.
+    pub from: Vec<String>,
+    /// The version every line has now ([`SCHEMA_VERSION`]).
+    pub to: &'static str,
+    /// Lines rewritten. Current lines are kept byte for byte.
+    pub migrated_lines: u64,
+    /// Copy of the journal as it was before; `None` when nothing was written.
+    pub backup: Option<PathBuf>,
+    /// An incomplete final line (a crash in the middle of a write) was left
+    /// out of the migrated journal. The backup still has it.
+    pub dropped_torn_tail: bool,
+}
+
+/// Upgrades every line of an older version to [`SCHEMA_VERSION`]. The
+/// caller holds the project lock.
+///
+/// Nothing changes on disk unless every line converts and the result replays
+/// like [`Journal::open_read_only`]. Then the old file is copied to a new
+/// backup next to it (never overwriting one) before the migrated journal
+/// replaces it through a synced temp file plus rename, the same way as
+/// [`Journal::rewrite`]. Lines of the current version stay byte for byte; a
+/// migrated line is written in the current writer's shape.
+pub(crate) fn migrate(path: &Path) -> Result<MigrationReport, WorkError> {
+    let io_error = |e| WorkError::Io(format!("{}: {e}", path.display()));
+    let original = std::fs::read_to_string(path).map_err(io_error)?;
+    let raw_lines: Vec<&str> = original.lines().collect();
+    let last = raw_lines.iter().rposition(|l| !l.trim().is_empty());
+
+    let mut report = MigrationReport {
+        from: Vec::new(),
+        to: SCHEMA_VERSION,
+        migrated_lines: 0,
+        backup: None,
+        dropped_torn_tail: false,
+    };
+    let mut from = BTreeSet::new();
+    let mut torn = false;
+    let mut lines = Vec::with_capacity(raw_lines.len());
+    for (index, raw) in raw_lines.iter().enumerate() {
+        if raw.trim().is_empty() {
+            continue;
+        }
+        let broken = |msg: String| {
+            WorkError::Journal(format!("{}, line {}: {msg}", path.display(), index + 1))
+        };
+        let object = match serde_json::from_str::<Value>(raw) {
+            Ok(Value::Object(object)) => object,
+            Ok(_) => return Err(broken("expected a journal object".to_string())),
+            Err(_) if Some(index) == last => {
+                torn = true;
+                continue;
+            }
+            Err(e) => return Err(broken(format!("not valid JSON: {e}"))),
+        };
+        let Some(version) = object.get("schema_version").and_then(Value::as_str) else {
+            return Err(broken("field 'schema_version' missing".to_string()));
+        };
+        if version == SCHEMA_VERSION {
+            lines.push(raw.to_string());
+            continue;
+        }
+        let steps = migration_path(version).ok_or_else(|| broken(unknown_version(version)))?;
+        from.insert(version.to_string());
+        lines.push(migrate_line(object, &steps).map_err(broken)?);
+        report.migrated_lines += 1;
+    }
+    // A current journal stays as it is; opening repairs a torn tail itself.
+    if from.is_empty() {
+        return Ok(report);
+    }
+    report.from = from.into_iter().collect();
+    report.dropped_torn_tail = torn;
+
+    let name = journal_name(path);
+    let tmp = path.with_file_name(format!("{name}.migrate-{}", std::process::id()));
+    let mut content = lines.join("\n");
+    content.push('\n');
+    write_synced(&tmp, content.as_bytes())?;
+    if let Err(e) = Journal::open_read_only(&tmp) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(WorkError::Journal(format!(
+            "the migrated journal does not replay, nothing changed: {e}"
+        )));
+    }
+    let backup = path.with_file_name(format!("{name}.pre-migrate-{}.bak", now_ms()));
+    let saved = OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(&backup)
+        .and_then(|mut file| {
+            file.write_all(original.as_bytes())?;
+            file.sync_all()
+        });
+    if let Err(e) = saved {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(WorkError::Io(format!("{}: {e}", backup.display())));
+    }
+    if let Err(e) = std::fs::rename(&tmp, path) {
+        let _ = std::fs::remove_file(&tmp);
+        return Err(io_error(e));
+    }
+    report.backup = Some(backup);
+    Ok(report)
+}
+
+/// Runs `steps` on one line object and writes it back in the current
+/// writer's shape (header first), checked by the current parser.
+fn migrate_line(mut object: LineObject, steps: &[&Migration]) -> Result<String, String> {
+    for step in steps {
+        object = (step.line)(object)?;
+        object.insert("schema_version".into(), Value::from(step.to));
+    }
+    let at = object.get("at").and_then(Value::as_u64).unwrap_or(0);
+    let migrated = Value::Object(object).to_string();
+    let written = match parse_line(&migrated) {
+        Ok(Line::Event(seq, event)) => serde_json::to_string(&EventLine {
+            schema_version: SCHEMA_VERSION,
+            seq,
+            at,
+            event: &event,
+        }),
+        Ok(Line::Snapshot(seq, state)) => serde_json::to_string(&SnapshotLine {
+            schema_version: SCHEMA_VERSION,
+            seq,
+            at,
+            snapshot: &state,
+        }),
+        Err(LineError::Truncated(msg) | LineError::Broken(msg) | LineError::Outdated(msg)) => {
+            return Err(format!("migrated line does not parse: {msg}"))
+        }
+    };
+    written.map_err(|e| format!("not serializable: {e}"))
+}
+
+fn journal_name(path: &Path) -> String {
+    path.file_name()
+        .map(|n| n.to_string_lossy().to_string())
+        .unwrap_or_else(|| JOURNAL_FILE.to_string())
+}
+
+/// Writes `bytes` to a new file at `path` and forces them to disk before a
+/// rename puts the file in place of the only journal.
+fn write_synced(path: &Path, bytes: &[u8]) -> Result<(), WorkError> {
+    File::create(path)
+        .and_then(|mut file| {
+            file.write_all(bytes)?;
+            file.sync_all()
+        })
+        .map_err(|e| WorkError::Io(format!("{}: {e}", path.display())))
 }
 
 #[cfg(test)]
@@ -585,6 +807,230 @@ mod tests {
     fn a_field_error_does_not_hide_a_torn_tail() {
         let raw = r#"{"schema_version":"1","seq":"wrong","event":"#;
         assert!(matches!(error_of(raw), LineError::Truncated(_)));
+    }
+
+    // ------------------------------------------------ schema migration
+
+    /// The synthetic older format "0" of the unit-test registry: the payload
+    /// sat under `record` with a `type` tag, the timestamp was in seconds.
+    pub(super) fn v0_to_v1(mut line: LineObject) -> Result<LineObject, String> {
+        let at_s = line
+            .remove("at_s")
+            .and_then(|v| v.as_u64())
+            .ok_or_else(|| "v0 line without 'at_s'".to_string())?;
+        let key = match line.remove("type").as_ref().and_then(Value::as_str) {
+            Some("event") => "event",
+            Some("snapshot") => "snapshot",
+            _ => return Err("v0 line with an unknown 'type'".to_string()),
+        };
+        let record = line
+            .remove("record")
+            .ok_or_else(|| "v0 line without 'record'".to_string())?;
+        line.insert("at".into(), Value::from(at_s * 1000));
+        line.insert(key.into(), record);
+        Ok(line)
+    }
+
+    fn run_started(id: &str) -> WorkEvent {
+        WorkEvent::RunStarted {
+            run: WorkRun {
+                id: id.into(),
+                project_id: "sample".into(),
+                status: RunStatus::Running,
+                started_at_ms: 0,
+                completed_at_ms: None,
+                base_revision: None,
+                base_branch: None,
+                completion_reason: None,
+            },
+        }
+    }
+
+    /// A journal in format "0": event, checkpoint, event. Returns the text and
+    /// the state a replay must produce.
+    fn v0_journal() -> (String, WorkState) {
+        let mut state = WorkState::default();
+        state.apply(&run_started("R-1")).unwrap();
+        state.seq = 2;
+        let lines = [
+            json!({"schema_version":"0", "seq":1, "at_s":10, "type":"event", "record":run_started("R-1")}),
+            json!({"schema_version":"0", "seq":2, "at_s":11, "type":"snapshot", "record":state}),
+            json!({"schema_version":"0", "seq":3, "at_s":12, "type":"event", "record":run_started("R-2")}),
+        ];
+        state.apply(&run_started("R-2")).unwrap();
+        state.seq = 3;
+        let text = lines.iter().map(|l| format!("{l}\n")).collect();
+        (text, state)
+    }
+
+    /// A fresh project directory with `journal` as its `work.jsonl`.
+    fn project_dir(name: &str, journal: &str) -> (PathBuf, PathBuf) {
+        let dir = std::env::temp_dir()
+            .join(format!("agentkit_work_unit_{name}_{}", std::process::id()))
+            .join("sample-project");
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join(JOURNAL_FILE);
+        std::fs::write(&path, journal).unwrap();
+        (dir, path)
+    }
+
+    fn backups(dir: &Path) -> Vec<PathBuf> {
+        std::fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().path())
+            .filter(|p| p.to_string_lossy().ends_with(".bak"))
+            .collect()
+    }
+
+    #[test]
+    fn the_migration_path_follows_the_registered_steps() {
+        assert_eq!(migration_path("0").map(|s| s.len()), Some(1));
+        assert_eq!(migration_path(SCHEMA_VERSION).map(|s| s.len()), Some(0));
+        assert!(migration_path("2").is_none());
+        assert!(matches!(version_error("0"), LineError::Outdated(v) if v == "0"));
+        assert!(matches!(version_error("2"), LineError::Broken(_)));
+    }
+
+    #[test]
+    fn opening_an_older_journal_points_to_migrate_and_changes_nothing() {
+        let (text, _) = v0_journal();
+        let (dir, path) = project_dir("older_open", &text);
+        for result in [
+            Journal::open(&path).map(|_| ()),
+            Journal::open_read_only(&path).map(|_| ()),
+        ] {
+            let Err(WorkError::Outdated(msg)) = result else {
+                panic!("expected an outdated journal");
+            };
+            assert!(msg.contains("schema_version '0'"), "{msg}");
+            assert!(
+                msg.contains("agentkit work migrate sample-project"),
+                "{msg}"
+            );
+        }
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert!(backups(&dir).is_empty());
+    }
+
+    #[test]
+    fn migrate_upgrades_an_older_journal_and_keeps_a_backup() {
+        let (text, expected) = v0_journal();
+        let (dir, path) = project_dir("older_migrate", &text);
+
+        let report = crate::store::WorkStore::migrate(&dir).unwrap();
+
+        assert_eq!(report.from, vec!["0".to_string()]);
+        assert_eq!(report.to, SCHEMA_VERSION);
+        assert_eq!(report.migrated_lines, 3);
+        assert!(!report.dropped_torn_tail);
+        let backup = report.backup.expect("a backup");
+        assert_eq!(backups(&dir), vec![backup.clone()]);
+        assert_eq!(std::fs::read_to_string(&backup).unwrap(), text);
+        assert!(!dir.join(crate::store::LOCK_FILE).exists());
+
+        // The current writer's shape, timestamps converted by the step.
+        let migrated = std::fs::read_to_string(&path).unwrap();
+        let lines: Vec<&str> = migrated.lines().collect();
+        assert_eq!(lines.len(), 3);
+        assert!(lines[0].starts_with(r#"{"schema_version":"1","seq":1,"at":10000,"event":"#));
+        assert!(lines[1].starts_with(r#"{"schema_version":"1","seq":2,"at":11000,"snapshot":"#));
+        let store = crate::store::WorkStore::open(&dir).unwrap();
+        assert_eq!(*store.snapshot(), expected);
+        assert_eq!(store.events_replayed_on_open(), 1);
+        drop(store);
+
+        // A second call finds nothing to do and writes no second backup.
+        let again = crate::store::WorkStore::migrate(&dir).unwrap();
+        assert!(again.from.is_empty() && again.backup.is_none());
+        assert_eq!(backups(&dir).len(), 1);
+    }
+
+    #[test]
+    fn migrate_drops_a_torn_tail_that_the_backup_keeps() {
+        let (mut text, expected) = v0_journal();
+        text.push_str(r#"{"schema_version":"0","seq":4,"at_s":13,"type":"ev"#);
+        let (_dir, path) = project_dir("older_torn", &text);
+
+        let report = migrate(&path).unwrap();
+
+        assert!(report.dropped_torn_tail);
+        assert_eq!(report.migrated_lines, 3);
+        assert_eq!(
+            std::fs::read_to_string(report.backup.unwrap()).unwrap(),
+            text
+        );
+        let (_, state, _) = Journal::open(&path).unwrap();
+        assert_eq!(state, expected);
+    }
+
+    #[test]
+    fn migrate_leaves_a_current_journal_byte_for_byte() {
+        let event = WorkEvent::CheckpointCreated { seq: 1, at_ms: 0 };
+        let text = format!(
+            "{}\n",
+            json!({"schema_version":"1", "seq":1, "at":0, "event":event})
+        );
+        let (dir, path) = project_dir("current", &text);
+
+        let report = migrate(&path).unwrap();
+
+        assert!(report.from.is_empty());
+        assert_eq!(report.migrated_lines, 0);
+        assert_eq!(report.backup, None);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert!(backups(&dir).is_empty());
+    }
+
+    #[test]
+    fn migrate_refuses_an_unknown_version_and_a_failed_step_without_writing() {
+        let (older, _) = v0_journal();
+        let unknown = r#"{"schema_version":"2","seq":4,"at":0,"event":{"kind":"from_the_future"}}"#;
+        let bad_step = r#"{"schema_version":"0","seq":4,"at_s":0,"type":"other","record":{}}"#;
+        for (name, extra, expected) in [
+            ("unknown", unknown, "schema_version '2' unknown"),
+            ("bad_step", bad_step, "unknown 'type'"),
+        ] {
+            let text = format!("{older}{extra}\n{older}");
+            let (dir, path) = project_dir(name, &text);
+            let Err(WorkError::Journal(msg)) = migrate(&path) else {
+                panic!("{name}: expected a journal error");
+            };
+            assert!(msg.contains(expected) && msg.contains("line 4"), "{msg}");
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+            assert!(backups(&dir).is_empty(), "{name}");
+        }
+    }
+
+    #[test]
+    fn migrate_writes_nothing_when_the_result_does_not_replay() {
+        // Each line converts, but seq 1 follows seq 3: the replay refuses it.
+        let (older, _) = v0_journal();
+        let text = format!(
+            "{older}{}\n",
+            json!({"schema_version":"0", "seq":1, "at_s":0, "type":"event", "record":run_started("R-3")})
+        );
+        let (dir, path) = project_dir("no_replay", &text);
+        let Err(WorkError::Journal(msg)) = migrate(&path) else {
+            panic!("expected a journal error");
+        };
+        assert!(msg.contains("does not replay"), "{msg}");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        assert!(backups(&dir).is_empty());
+        let leftovers = std::fs::read_dir(&dir).unwrap().count();
+        assert_eq!(leftovers, 1, "only the journal stays");
+    }
+
+    #[test]
+    fn migrate_waits_for_the_lock_of_a_live_writer() {
+        let (text, _) = v0_journal();
+        let (dir, path) = project_dir("locked", &text);
+        std::fs::write(dir.join(crate::store::LOCK_FILE), "1").unwrap();
+        assert!(matches!(
+            crate::store::WorkStore::migrate(&dir),
+            Err(WorkError::Locked(_))
+        ));
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
     }
 
     #[test]

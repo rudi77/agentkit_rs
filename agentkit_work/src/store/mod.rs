@@ -28,7 +28,7 @@ use crate::model::now_ms;
 use crate::state::WorkState;
 use journal::Journal;
 
-pub use journal::JOURNAL_FILE;
+pub use journal::{MigrationReport, JOURNAL_FILE};
 
 /// `open` compacts the journal only when the file is at least this large AND
 /// at least [`REWRITE_FACTOR`] times the size of the one snapshot line a
@@ -238,6 +238,27 @@ impl WorkStore {
     pub fn open_read_only(dir: impl AsRef<Path>) -> Result<WorkState, WorkError> {
         let journal_path = dir.as_ref().join(JOURNAL_FILE);
         Journal::open_read_only(&journal_path)
+    }
+
+    /// Upgrades the journal in `dir` from an older `schema_version` to
+    /// [`SCHEMA_VERSION`] (`agentkit work migrate`). Takes the project lock
+    /// like every writer, so it never rewrites the journal of a live run, and
+    /// releases it again. A current journal is left alone; an unknown version
+    /// is an error and changes nothing. See `journal::migrate` for the backup
+    /// and the checks before the file is replaced.
+    pub fn migrate(dir: impl AsRef<Path>) -> Result<MigrationReport, WorkError> {
+        let dir = dir.as_ref();
+        let journal_path = dir.join(JOURNAL_FILE);
+        if !journal_path.is_file() {
+            return Err(WorkError::NotFound(format!(
+                "no journal at '{}'",
+                journal_path.display()
+            )));
+        }
+        acquire_lock(dir)?;
+        let result = journal::migrate(&journal_path);
+        let _ = std::fs::remove_file(dir.join(LOCK_FILE));
+        result
     }
 
     /// Entfernt eine vorhandene Sperrdatei ohne sie zu prüfen — der Ausweg für
