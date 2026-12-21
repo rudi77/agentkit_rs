@@ -296,9 +296,6 @@ pub(crate) fn actor_loop(
                     success: !is_failure_sentinel(&answer),
                 });
             }
-            Ok(AgentCommand::CancelCurrentTurn) => {
-                ctx.cancel.store(true, Ordering::SeqCst);
-            }
             Ok(AgentCommand::Shutdown) => {
                 drain_to_dead_letters(&rx, &ctx);
                 break;
