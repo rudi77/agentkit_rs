@@ -1960,11 +1960,13 @@ fn abweichender_workspace_zwischen_aufruf_und_persistiertem_projekt_warnt_auf_st
     std::fs::remove_dir_all(&ws_b).ok();
 }
 
-/// Beschreibt die vorher fehlende Funktionslücke: ein wegen `max_work_items`
-/// pausierter Lauf hatte keinen Weg zurück, weil es kein Kommando gab, das
-/// Budget zu ändern. `budget --max-items` ist genau dieser Weg.
+/// Describes the formerly missing way back: a run paused for its budget had no
+/// way to continue, because no command could change the budget. `budget` is
+/// exactly that way. Since #81 `max_work_items` no longer pauses a run, so the
+/// wall-time limit pauses it here: `--max-wall-time 0` is exhausted before the
+/// first attempt, deterministically.
 #[test]
-fn budget_max_items_erhoehen_bringt_einen_budget_exceeded_lauf_wieder_voran() {
+fn raising_the_budget_lets_a_budget_exceeded_run_continue() {
     let ws = tmp_dir("budget_stillstand");
     let ws_str = ws.to_string_lossy().to_string();
     let (code, out, err) = run_cli(
@@ -1976,27 +1978,27 @@ fn budget_max_items_erhoehen_bringt_einen_budget_exceeded_lauf_wieder_voran() {
             "Ziel",
             "-w",
             &ws_str,
-            "--max-items",
-            "1",
+            "--max-wall-time",
+            "0",
         ]),
         deps_stub(),
     );
     assert_eq!(code, ExitCode::Success, "stderr: {err}");
     let project_id = out.trim().to_string();
 
-    // Erster Lauf: das implizite Planungs-Item zählt schon gegen
-    // max_work_items=1 — Budget ist VOR jedem Versuch erschöpft.
+    // First run: a wall-time limit of 0 seconds is exhausted BEFORE any
+    // attempt.
     let (code, out, err) = run_cli(
         &args(&["run", &project_id, "-w", &ws_str, "--format", "json"]),
         deps_stub(),
     );
     assert_eq!(code, ExitCode::GeneralError, "stderr: {err}");
-    let doc: Value = serde_json::from_str(out.trim()).expect("gültiges JSON");
+    let doc: Value = serde_json::from_str(out.trim()).expect("valid JSON");
     assert_eq!(doc["reason"], json!("budget_exceeded"));
     assert_eq!(
         doc["attempts"],
         json!(0),
-        "vor der Erhöhung darf kein einziger Versuch laufen: {doc}"
+        "no attempt may run before the budget is raised: {doc}"
     );
 
     let (code, out, err) = run_cli(
@@ -2005,28 +2007,28 @@ fn budget_max_items_erhoehen_bringt_einen_budget_exceeded_lauf_wieder_voran() {
             &project_id,
             "-w",
             &ws_str,
-            "--max-items",
-            "5",
+            "--max-wall-time",
+            "3600",
             "--format",
             "json",
         ]),
         deps_stub(),
     );
     assert_eq!(code, ExitCode::Success, "stderr: {err}");
-    let doc: Value = serde_json::from_str(out.trim()).expect("gültiges JSON");
-    assert_eq!(doc["max_work_items"], json!(5));
+    let doc: Value = serde_json::from_str(out.trim()).expect("valid JSON");
+    assert_eq!(doc["max_wall_time_secs"], json!(3600));
 
     let llm = Arc::new(FakeLlm::new(vec![vec![Chunk::text(
-        "Nichts zu zerlegen, alles erledigt.",
+        "Nothing to decompose, all done.",
     )]])) as Arc<dyn Llm>;
     let (code, out, err) = run_cli(
         &args(&["run", &project_id, "-w", &ws_str, "--format", "json"]),
         deps_with(llm),
     );
-    let doc: Value = serde_json::from_str(out.trim()).expect("gültiges JSON");
+    let doc: Value = serde_json::from_str(out.trim()).expect("valid JSON");
     assert!(
         doc["attempts"].as_u64().unwrap() > 0,
-        "nach der Erhöhung muss der Lauf mindestens einen Versuch machen: {doc} (exit {code:?}, stderr: {err})"
+        "after raising the budget the run must make at least one attempt: {doc} (exit {code:?}, stderr: {err})"
     );
 
     std::fs::remove_dir_all(&ws).ok();
@@ -3877,5 +3879,237 @@ fn cancel_rejects_ambiguous_targets_before_writing() {
     }
     let state = agentkit_work::WorkStore::open(&dir).unwrap().snapshot();
     assert_eq!(state.runs["R-1"].status, agentkit_work::RunStatus::Running);
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+// ------------------------------------------- max_work_items limits creation
+
+/// `max_work_items` limits creation (#81): an `--items` file that does not fit
+/// is refused by `create` before any of its entries exists.
+#[test]
+fn create_refuses_an_items_file_beyond_max_items() {
+    let ws = tmp_dir("max_items_create");
+    let ws_str = ws.to_string_lossy().to_string();
+    let items_path = ws.join("items.json");
+    std::fs::write(
+        &items_path,
+        json!([
+            {"title": "First", "description": "First step.", "kind": "implementation"},
+            {"title": "Second", "description": "Second step.", "kind": "implementation"}
+        ])
+        .to_string(),
+    )
+    .unwrap();
+    let (code, _out, err) = run_cli(
+        &args(&[
+            "create",
+            "--title",
+            "MaxItemsCreate",
+            "--objective",
+            "Goal",
+            "-w",
+            &ws_str,
+            "--max-items",
+            "1",
+            "--items",
+            &items_path.to_string_lossy(),
+        ]),
+        deps_stub(),
+    );
+    assert_eq!(code, ExitCode::GeneralError);
+    assert!(err.contains("max_work_items (1)"), "{err}");
+
+    // The project itself was created before its items file was read.
+    let mut projects = std::fs::read_dir(ws.join(".agentkit").join("work"))
+        .unwrap()
+        .map(|e| e.unwrap().path())
+        .filter(|p| p.is_dir());
+    let dir = projects.next().expect("project directory");
+    let state = agentkit_work::WorkStore::open(&dir).unwrap().snapshot();
+    assert!(state.items.is_empty(), "{:?}", state.items.keys());
+
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+/// `add-items` refuses a file that would push the run past `max_work_items`
+/// as a whole, and accepts one that reaches the limit exactly.
+#[test]
+fn add_items_refuses_beyond_max_items_and_accepts_up_to_it() {
+    let ws = tmp_dir("max_items_add");
+    let ws_str = ws.to_string_lossy().to_string();
+    let (project_id, dir) = create_project_with_two_items(&ws);
+    let (code, _out, err) = run_cli(
+        &args(&["budget", &project_id, "-w", &ws_str, "--max-items", "3"]),
+        deps_stub(),
+    );
+    assert_eq!(code, ExitCode::Success, "stderr: {err}");
+
+    let (code, _out, err) = run_add_items(
+        &ws,
+        &project_id,
+        json!([
+            {"title": "Third", "description": "Third step.", "kind": "test"},
+            {"title": "Fourth", "description": "Fourth step.", "kind": "test"}
+        ]),
+    );
+    assert_eq!(code, ExitCode::GeneralError);
+    assert!(err.contains("max_work_items (3)"), "{err}");
+    let state = agentkit_work::WorkStore::open(&dir).unwrap().snapshot();
+    assert_eq!(
+        state.items.len(),
+        2,
+        "nothing of the refused file was added"
+    );
+
+    let (code, out, err) = run_add_items(
+        &ws,
+        &project_id,
+        json!([{"title": "Third", "description": "Third step.", "kind": "test"}]),
+    );
+    assert_eq!(code, ExitCode::Success, "stderr: {err}");
+    assert!(out.contains("Added 1 item(s)"), "{out}");
+    let state = agentkit_work::WorkStore::open(&dir).unwrap().snapshot();
+    assert_eq!(state.items.len(), 3);
+
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+/// Creates a project with `extra` flags and returns its ID and journal dir.
+fn create_limited_project(
+    ws: &std::path::Path,
+    title: &str,
+    extra: &[&str],
+) -> (String, std::path::PathBuf) {
+    let ws_str = ws.to_string_lossy().to_string();
+    let mut argv = vec![
+        "create",
+        "--title",
+        title,
+        "--objective",
+        "Build something in steps.",
+        "-w",
+        &ws_str,
+    ];
+    argv.extend_from_slice(extra);
+    let (code, out, err) = run_cli(&args(&argv), deps_stub());
+    assert_eq!(code, ExitCode::Success, "stderr: {err}");
+    let project_id = out.trim().to_string();
+    let dir = ws.join(".agentkit").join("work").join(&project_id);
+    (project_id, dir)
+}
+
+/// The automatic planning item does not count against `max_work_items`
+/// (#81 review): with `--max-items 1` the planner still has the one slot for
+/// its plan, and only a second item is refused.
+#[test]
+fn planning_item_does_not_take_a_slot_of_max_items() {
+    let ws = tmp_dir("max_items_one");
+    let ws_str = ws.to_string_lossy().to_string();
+    let (pid, dir) = create_limited_project(&ws, "MaxItemsOne", &["--max-items", "1"]);
+    let llm = Arc::new(FakeLlm::new(planungszug(&["A", "B"]))) as Arc<dyn Llm>;
+
+    let (code, out, err) = run_cli(
+        &args(&["run", &pid, "-w", &ws_str, "--mode", "plan"]),
+        deps_with(llm),
+    );
+    assert_eq!(code, ExitCode::GeneralError, "stderr: {err}");
+    assert!(out.contains("Plan zur Freigabe (1 Items)"), "{out}");
+    let state = agentkit_work::WorkStore::open(&dir).unwrap().snapshot();
+    let titles: Vec<&str> = state.items.values().map(|it| it.title.as_str()).collect();
+    assert_eq!(titles, vec!["Vorhaben zerlegen", "A"]);
+
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+/// With `max_work_items` 0 the planner still runs, but may create nothing:
+/// the run ends blocked instead of being left without any item (#81 review).
+#[test]
+fn max_items_zero_lets_the_planner_run_and_create_nothing() {
+    let ws = tmp_dir("max_items_zero");
+    let ws_str = ws.to_string_lossy().to_string();
+    let (pid, dir) = create_limited_project(&ws, "MaxItemsZero", &["--max-items", "0"]);
+    let llm = Arc::new(FakeLlm::new(planungszug(&["A"]))) as Arc<dyn Llm>;
+
+    let (code, out, err) = run_cli(
+        &args(&["run", &pid, "-w", &ws_str, "--format", "json"]),
+        deps_with(llm),
+    );
+    assert_eq!(code, ExitCode::GeneralError, "stderr: {err}");
+    let doc: Value = serde_json::from_str(out.trim()).expect("valid JSON");
+    assert_eq!(doc["reason"], json!("blocked"), "{doc}");
+    let state = agentkit_work::WorkStore::open(&dir).unwrap().snapshot();
+    assert_eq!(
+        state.items.keys().collect::<Vec<_>>(),
+        vec!["W-1"],
+        "only the planning item exists"
+    );
+    assert_eq!(
+        state.items["W-1"].kind,
+        agentkit_work::WorkItemKind::Planning
+    );
+
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+/// `--mode plan` (#81 review): a planning attempt that creates an item and
+/// then fails for good leaves that item unapproved — it must not run. Before,
+/// the gate held only while the planning item awaited approval, and with
+/// `--max-items 2` only the item limit had paused the run.
+#[test]
+fn mode_plan_never_runs_items_of_a_failed_plan() {
+    let ws = tmp_dir("mode_plan_failed");
+    let ws_str = ws.to_string_lossy().to_string();
+    let (pid, dir) = create_limited_project(
+        &ws,
+        "PlanFailed",
+        &["--max-items", "2", "--max-attempts", "1"],
+    );
+    // Creates W-2, then reports its own criteria as not met: the attempt
+    // fails, and with one attempt the planning item fails for good. Any
+    // further turn (W-2 running) would get an empty answer.
+    let mut turns = vec![vec![Chunk::tool(
+        0,
+        "p0",
+        "work_add_item",
+        &json!({"title": "A", "description": "A.", "kind": "implementation"}).to_string(),
+    )]];
+    turns.push(vec![Chunk::tool(
+        0,
+        "s0",
+        "work_submit",
+        &json!({
+            "summary": "Plan incomplete.",
+            "criteria": [{"criterion": "Plan complete", "met": false, "evidence": "aborted"}]
+        })
+        .to_string(),
+    )]);
+    turns.push(vec![Chunk::text("Planning failed.")]);
+    let llm = Arc::new(FakeLlm::new(turns)) as Arc<dyn Llm>;
+
+    let (code, out, err) = run_cli(
+        &args(&[
+            "run", &pid, "-w", &ws_str, "--mode", "plan", "--format", "json",
+        ]),
+        deps_with(llm),
+    );
+    assert_eq!(code, ExitCode::GeneralError, "stdout: {out}\nstderr: {err}");
+    let doc: Value = serde_json::from_str(out.trim()).expect("valid JSON");
+    assert_eq!(doc["reason"], json!("blocked"), "{doc}");
+    assert_eq!(
+        doc["attempts"],
+        json!(1),
+        "only the planning attempt: {doc}"
+    );
+    let state = agentkit_work::WorkStore::open(&dir).unwrap().snapshot();
+    assert_eq!(
+        state.items["W-1"].status,
+        agentkit_work::WorkItemStatus::Failed
+    );
+    assert_eq!(
+        state.items["W-2"].status,
+        agentkit_work::WorkItemStatus::Pending
+    );
+    assert_eq!(state.items["W-2"].attempt_count, 0);
+
     std::fs::remove_dir_all(&ws).ok();
 }

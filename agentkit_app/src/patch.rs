@@ -719,4 +719,24 @@ mod tests {
         assert!(!kopie.exists(), "die Kopie wird beim Drop gelöscht");
         std::fs::remove_dir_all(&ws).ok();
     }
+
+    #[test]
+    fn binary_change_yields_omission_warning() {
+        let ws = reserve_root(&std::env::temp_dir(), u64::from(std::process::id())).unwrap();
+        std::fs::write(ws.join("image.bin"), [0u8, 159, 146, 150]).unwrap();
+        std::fs::write(ws.join("a.txt"), "one\n").unwrap();
+
+        let wt = Worktree::create(&ws).unwrap();
+        std::fs::write(wt.path().join("image.bin"), [0u8, 255, 1, 2]).unwrap();
+        std::fs::write(wt.path().join("a.txt"), "two\n").unwrap();
+
+        let (patch, warnings) = wt.diff().unwrap();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("image.bin"), "{warnings:?}");
+        assert!(warnings[0].contains("omitted from patch"), "{warnings:?}");
+        assert!(!patch.contains("image.bin"), "{patch}");
+        assert!(patch.contains("+two"), "{patch}");
+        drop(wt);
+        std::fs::remove_dir_all(ws).unwrap();
+    }
 }

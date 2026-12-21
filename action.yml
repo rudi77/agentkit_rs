@@ -40,16 +40,21 @@ inputs:
     default: ""
   allow-shell:
     description: >-
-      "true" = run_shell ohne Rückfrage (-y). Im Runner fragt niemand nach —
-      ohne das lehnt der Agent jeden Shell-Befehl ab.
-    default: "true"
+      "true" = run_shell without asking (-y); nobody answers a prompt in the
+      runner. Off by default: the prompt often carries text from outside (issue
+      or PR), and with a shell a prompt injection can run commands. Without it
+      the agent refuses shell commands that no allowlist (AGENTKIT_ALLOW) permits
+      but still reads and writes files and uses the Git tools. Set "true" for
+      workflows that let the agent run tests or builds.
+    default: "false"
   scrub-env:
     description: >-
       "true" = run_shell and MCP servers do not inherit the provider API keys
-      (AGENTKIT_SCRUB_ENV). Recommended together with allow-shell "true":
-      otherwise a prompt injection can read the keys with `env`. Off by default
-      because a project's own tests may need the same keys.
-    default: "false"
+      (AGENTKIT_SCRUB_ENV); agentkit itself still uses them. On by default so a
+      prompt injection cannot read the keys with `env`. Set "false" only if the
+      commands the agent runs need these keys themselves. Needs an agentkit
+      release after v0.33.0; older binaries ignore it.
+    default: "true"
   max-steps:
     description: Maximale Schritte des Agenten-Loops.
     default: "100"

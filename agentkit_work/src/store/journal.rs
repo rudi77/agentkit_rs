@@ -134,6 +134,10 @@ pub(crate) struct Journal {
     /// geschlossen (unter Windows lässt sich sonst nicht darüber umbenennen).
     file: Option<File>,
     lines: u64,
+    /// File size as replayed by `open`, after the tail repair. 0 when no file
+    /// existed. The compaction threshold reads this, never a second
+    /// `metadata` call, so it always measures the journal that was replayed.
+    replayed_bytes: u64,
 }
 
 impl Journal {
@@ -189,6 +193,7 @@ impl Journal {
 
         let mut state = WorkState::default();
         let mut lines = 0u64;
+        let mut replayed_bytes = 0u64;
         let mut events_replayed = 0u64;
         if path.exists() {
             let io_error = |e| WorkError::Io(format!("{}: {e}", path.display()));
@@ -215,6 +220,10 @@ impl Journal {
             }
 
             lines = replay.lines;
+            replayed_bytes = match replay.truncate_at {
+                Some(keep) => keep,
+                None => len + u64::from(replay.needs_newline),
+            };
             for line in replay.pending {
                 match line {
                     Line::Snapshot(seq, snapshot) => {
@@ -243,6 +252,7 @@ impl Journal {
                 path: path.to_path_buf(),
                 file: None,
                 lines,
+                replayed_bytes,
             },
             state,
             events_replayed,
@@ -251,6 +261,10 @@ impl Journal {
 
     pub fn lines(&self) -> u64 {
         self.lines
+    }
+
+    pub fn replayed_bytes(&self) -> u64 {
+        self.replayed_bytes
     }
 
     /// Hängt eine Ereignis-Zeile an und flusht. Erst wenn das geklappt hat,
@@ -282,15 +296,7 @@ impl Journal {
         at: u64,
         state: &WorkState,
     ) -> Result<(), WorkError> {
-        let line = SnapshotLine {
-            schema_version: SCHEMA_VERSION,
-            seq,
-            at,
-            snapshot: state,
-        };
-        let json = serde_json::to_string(&line)
-            .map_err(|e| WorkError::Journal(format!("nicht serialisierbar: {e}")))?;
-        self.append_raw(json)
+        self.append_raw(snapshot_line(seq, at, state)?)
     }
 
     /// Gemeinsamer Kern von [`Journal::append`] und [`Journal::append_snapshot`]
@@ -311,22 +317,20 @@ impl Journal {
         Ok(())
     }
 
-    /// Schreibt eine einzelne Snapshot-Zeile als NEUES Journal — ECHTE
-    /// Kompaktierung, die die Historie davor bewusst aufgibt. Läuft über eine
-    /// Temp-Datei plus Rename, damit ein Absturz mittendrin nicht das alte
-    /// Journal zerstört.
+    /// Writes one snapshot line (from [`snapshot_line`]) as the NEW journal —
+    /// real compaction that gives up the history before it on purpose. Goes
+    /// through a temp file plus rename, so a crash in between cannot destroy
+    /// the old journal.
     ///
-    /// Seit der Korrektur des Checkpoint-Designs ist dies die EINZIGE Stelle
-    /// im Crate, an der Journal-Historie verloren geht — und das nur noch an
-    /// einer einzigen, bewussten Stelle: `WorkStore::open`, wenn die
-    /// Journallänge weit genug vor die Anzahl der Datensätze gelaufen ist
-    /// (`REWRITE_MIN_LINES`/`REWRITE_FACTOR`). Der Tausch ist Absicht:
-    /// Auditierbarkeit (jede Zeile bleibt lesbar) gegen unbegrenztes
-    /// Wachstum (ein jahrelang laufendes Projekt würde sein Journal sonst nie
-    /// wieder verkleinern) — und dieser Tausch passiert NUR beim Öffnen und
-    /// NUR oberhalb der Schwelle, nie bei einem normalen Checkpoint
-    /// (`Journal::append_snapshot`), der die Historie unangetastet lässt.
-    pub fn rewrite(&mut self, seq: u64, at: u64, state: &WorkState) -> Result<(), WorkError> {
+    /// The only place in the crate where journal history is lost, called
+    /// only from `WorkStore::open` once the file is large enough and mostly
+    /// superseded history (`REWRITE_MIN_BYTES`/`REWRITE_FACTOR`). The trade
+    /// is deliberate: auditability (every line stays readable) against
+    /// unbounded growth (a project running for years would never shrink its
+    /// journal again). A normal checkpoint (`Journal::append_snapshot`)
+    /// leaves the history untouched. Takes the serialized line because the
+    /// caller already needed its size for the threshold.
+    pub fn rewrite(&mut self, json: &str) -> Result<(), WorkError> {
         let name = self
             .path
             .file_name()
@@ -340,14 +344,6 @@ impl Journal {
         {
             let mut file =
                 File::create(&tmp).map_err(|e| WorkError::Io(format!("{}: {e}", tmp.display())))?;
-            let line = SnapshotLine {
-                schema_version: SCHEMA_VERSION,
-                seq,
-                at,
-                snapshot: state,
-            };
-            let json = serde_json::to_string(&line)
-                .map_err(|e| WorkError::Journal(format!("nicht serialisierbar: {e}")))?;
             // Vor dem Umbenennen auf die Platte zwingen: das Rename ersetzt das
             // EINZIGE Journal — ohne `sync_all` könnte nach einem Stromausfall
             // der neue Name auf eine leere Datei zeigen, und anders als beim
@@ -375,6 +371,18 @@ impl Journal {
         }
         Ok(self.file.as_mut().expect("gerade gesetzt"))
     }
+}
+
+/// One snapshot line without its newline — the shape of both a checkpoint
+/// ([`Journal::append_snapshot`]) and a compacted journal ([`Journal::rewrite`]).
+pub(crate) fn snapshot_line(seq: u64, at: u64, state: &WorkState) -> Result<String, WorkError> {
+    let line = SnapshotLine {
+        schema_version: SCHEMA_VERSION,
+        seq,
+        at,
+        snapshot: state,
+    };
+    serde_json::to_string(&line).map_err(|e| WorkError::Journal(format!("not serializable: {e}")))
 }
 
 /// Zwei Fehlerklassen, damit das Öffnen sie unterschiedlich behandeln kann:

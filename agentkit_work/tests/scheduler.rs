@@ -191,8 +191,10 @@ fn ueberschrittene_wall_time_liefert_budget_exhausted_trotz_bereitem_item() {
     );
 }
 
+/// `max_work_items` limits creation only (#81): a run whose item count has
+/// reached the limit still starts its ready items.
 #[test]
-fn ueberschrittene_max_work_items_liefert_budget_exhausted() {
+fn max_work_items_reached_does_not_pause_the_run() {
     let mut state = WorkState::default();
     project_and_run(&mut state);
     state
@@ -211,10 +213,7 @@ fn ueberschrittene_max_work_items_liefert_budget_exhausted() {
         ..WorkBudget::default()
     };
     let decision = decide(&state, "R-1", &budget, 0, 0);
-    assert!(
-        matches!(decision, Decision::BudgetExhausted(_)),
-        "{decision:?}"
-    );
+    assert_eq!(decision, Decision::Run("W-1".into()));
 }
 
 #[test]
@@ -410,5 +409,106 @@ fn eine_laufende_zerlegung_laeuft_exklusiv() {
     assert_eq!(
         decide(&state, "R-1", &two_workers(), 0, 0),
         Decision::AtCapacity
+    );
+}
+
+/// `--mode plan` (#81 review): a planning attempt created W-2 and then failed
+/// for good, so the plan was never approved. W-2 must not start; the run is
+/// blocked, not runnable.
+#[test]
+fn items_of_a_failed_unapproved_plan_never_start() {
+    let mut state = WorkState::default();
+    project_and_run(&mut state);
+    let mut plan = item_of_kind("W-1", 1, WorkItemKind::Planning);
+    plan.verification_policy = agentkit_work::VerificationPolicy::HumanApproval;
+    plan.max_attempts = 1;
+    add(&mut state, plan);
+    claim(&mut state, "W-1", "A-1");
+    state
+        .apply(&WorkEvent::WorkItemAddedByAgent {
+            item: item("W-2", 2, 5, vec![]),
+            attempt: "A-1".into(),
+        })
+        .unwrap();
+    state
+        .apply(&WorkEvent::AttemptFinished {
+            attempt: "A-1".into(),
+            status: AttemptStatus::Failed,
+            summary: None,
+            failure: Some(FailureInfo {
+                kind: FailureKind::ModelFailure,
+                message: "boom".into(),
+            }),
+            steps: 1,
+            tool_calls: 0,
+            at_ms: 200,
+        })
+        .unwrap();
+    state
+        .apply(&WorkEvent::WorkItemFailed {
+            item: "W-1".into(),
+            attempt: "A-1".into(),
+            at_ms: 200,
+        })
+        .unwrap();
+    assert_eq!(state.items["W-1"].status, WorkItemStatus::Failed);
+
+    assert_eq!(
+        decide(&state, "R-1", &WorkBudget::default(), 0, 0),
+        Decision::Blocked(vec!["W-2".into()])
+    );
+}
+
+/// The same gate while the plan can still be retried: the planning item runs
+/// again, the item it created waits — even with a higher priority.
+#[test]
+fn items_of_an_unapproved_plan_wait_for_its_retry() {
+    let mut state = WorkState::default();
+    project_and_run(&mut state);
+    let mut plan = item_of_kind("W-1", 1, WorkItemKind::Planning);
+    plan.verification_policy = agentkit_work::VerificationPolicy::HumanApproval;
+    plan.priority = 1;
+    add(&mut state, plan);
+    claim(&mut state, "W-1", "A-1");
+    state
+        .apply(&WorkEvent::WorkItemAddedByAgent {
+            item: item("W-2", 2, 9, vec![]),
+            attempt: "A-1".into(),
+        })
+        .unwrap();
+    state
+        .apply(&WorkEvent::AttemptFinished {
+            attempt: "A-1".into(),
+            status: AttemptStatus::Failed,
+            summary: None,
+            failure: Some(FailureInfo {
+                kind: FailureKind::ModelFailure,
+                message: "boom".into(),
+            }),
+            steps: 1,
+            tool_calls: 0,
+            at_ms: 200,
+        })
+        .unwrap();
+    state
+        .apply(&WorkEvent::WorkItemFailed {
+            item: "W-1".into(),
+            attempt: "A-1".into(),
+            at_ms: 200,
+        })
+        .unwrap();
+    // A failed attempt with attempts left is released for the retry.
+    state
+        .apply(&WorkEvent::WorkItemReleased {
+            item: "W-1".into(),
+            reason: "retry".into(),
+            at_ms: 200,
+        })
+        .unwrap();
+    assert_eq!(state.items["W-1"].status, WorkItemStatus::Pending);
+
+    assert_eq!(
+        decide(&state, "R-1", &WorkBudget::default(), 0, 0),
+        Decision::Run("W-1".into())
     );
 }

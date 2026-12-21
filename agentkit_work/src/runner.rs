@@ -170,6 +170,9 @@ fn create_plan_item(
     if snapshot.items.values().any(|it| it.run_id == run_id) {
         return Ok(None);
     }
+    // Not checked against `max_work_items`: the limit counts the items the
+    // plan creates, not the planning item (`WorkState::item_limit_exceeded`).
+    // With `--max-items 0` the planner still runs and may create nothing.
     let project = snapshot
         .project
         .as_ref()

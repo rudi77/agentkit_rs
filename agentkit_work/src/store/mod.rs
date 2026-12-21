@@ -30,12 +30,45 @@ use journal::Journal;
 
 pub use journal::JOURNAL_FILE;
 
-/// Ab wie vielen Journal-Zeilen im Verhältnis zu den Datensätzen beim Öffnen
-/// automatisch neu geschrieben wird. Faktor 2 heißt: „im Schnitt wurde jeder
-/// Datensatz einmal geändert" — darüber lohnt das Zusammenfalten, darunter ist
-/// es Verschwendung (Muster `agentkit_graph::store::REWRITE_FACTOR`).
+/// `open` compacts the journal only when the file is at least this large AND
+/// at least [`REWRITE_FACTOR`] times the size of the one snapshot line a
+/// rewrite would write. Bytes, not lines (#82): a heartbeat (`LeaseRenewed`)
+/// line adds no record, so the old line rule (more than 256 lines and more
+/// than 2 lines per record) rewrote far too early: one long attempt crossed it
+/// after a few hundred heartbeats and threw the history away.
+///
+/// Measured (release build, Windows, one project, items with 20 heartbeats
+/// and one checkpoint each, as the runner writes them): replay costs about
+/// 3.5 ms per MiB with snapshot lines and 6.5 ms per MiB with heartbeat lines
+/// only (8.7 MB: 28 ms, 33.8 MB: 103 ms, 133 MB: 419 ms). A rewrite costs
+/// 0.1-0.45 s, dominated by its `sync_all`. Below 1 MiB compaction saves at
+/// most a few milliseconds per open but costs that fsync and the audit
+/// history, so it waits. 1 MiB is about 6,000 heartbeats (about 170 bytes
+/// each, 50 agent hours at the default 30 s heartbeat) or about 35 items,
+/// because every checkpoint appends the full state and the file grows
+/// quadratically with the item count.
+///
+/// `pub` only so the journal tests can cross it without a magic number.
+#[doc(hidden)]
+pub const REWRITE_MIN_BYTES: u64 = 1024 * 1024;
+/// Factor 2: at least half of the file is superseded history, so a rewrite
+/// at least halves it. A large state with little history (thousands of
+/// items, few events) is never rewritten for a gain below that. Computing
+/// the exact compacted size costs one serialization of the state, about 1%
+/// of the replay in the measurement above (0.06-3.9 ms), and runs only once
+/// the file passed [`REWRITE_MIN_BYTES`].
 const REWRITE_FACTOR: u64 = 2;
-const REWRITE_MIN_LINES: u64 = 256;
+
+/// Compaction decision of `open`. `lines`/`journal_bytes`: what the replay
+/// read; `snapshot_bytes`: the snapshot line a rewrite would write, without
+/// its newline. No replayed line means no replayed state, so nothing to
+/// compact into.
+fn should_compact(lines: u64, journal_bytes: u64, snapshot_bytes: u64) -> bool {
+    // +1: the newline that ends every journal line.
+    lines > 0
+        && journal_bytes >= REWRITE_MIN_BYTES
+        && journal_bytes >= REWRITE_FACTOR * (snapshot_bytes + 1)
+}
 
 /// Dateiname der Sperrdatei innerhalb des Projektverzeichnisses (Befund 1 des
 /// Code-Reviews). `WorkStore` sperrt sonst nur PROZESSINTERN (`RwLock`/
@@ -143,23 +176,21 @@ impl WorkStore {
         let journal_path = dir_path.join(JOURNAL_FILE);
         let (mut journal, state, events_replayed_on_open) = Journal::open(&journal_path)?;
 
-        // Automatische Kompaktierung, wenn viele Ereignisse auf wenige
-        // Datensätze treffen — sonst wächst das Journal eines langlebigen
-        // Projekts unbegrenzt, obwohl der Zustand klein bleibt. Das ist die
-        // EINZIGE Stelle im Crate, an der Journal-Historie bewusst
-        // aufgegeben wird (siehe `Journal::rewrite`): ein `checkpoint()`
-        // HÄNGT nur noch an (siehe dort), also wächst das Journal jetzt
-        // schneller als vor der Korrektur — Faktor 2 („im Schnitt wurde
-        // jeder Datensatz einmal geändert") bleibt trotzdem die richtige
-        // Schwelle, weil ein Checkpoint je bearbeitetem Item genau EINE
-        // zusätzliche Zeile beiträgt (keinen zusätzlichen Datensatz) und die
-        // Ereignis-Zeilen je Item (Claim/Finish/Completed/…) das Verhältnis
-        // ohnehin dominieren; `REWRITE_MIN_LINES` verhindert zusätzlich, dass
-        // ein kleines, kurzlebiges Projekt überhaupt neu geschrieben wird.
-        let records = state.record_count() as u64;
-        if journal.lines() > REWRITE_MIN_LINES && journal.lines() > REWRITE_FACTOR * records.max(1)
-        {
-            journal.rewrite(state.seq, now_ms(), &state)?;
+        // Without compaction the journal of a long-lived project grows without
+        // bound while its state stays small. This is the ONLY place in the
+        // crate that gives up journal history on purpose (see
+        // `Journal::rewrite`); a `checkpoint()` only appends. Thresholds and
+        // their measurement: `REWRITE_MIN_BYTES`/`REWRITE_FACTOR`. Size and
+        // line count come from the replay itself, not from a second
+        // `metadata` call: a journal that was never replayed (0 lines) must
+        // never be replaced by the empty default state.
+        let journal_bytes = journal.replayed_bytes();
+        // Serialize the state only once the file is large enough to matter.
+        if journal_bytes >= REWRITE_MIN_BYTES {
+            let line = journal::snapshot_line(state.seq, now_ms(), &state)?;
+            if should_compact(journal.lines(), journal_bytes, line.len() as u64) {
+                journal.rewrite(&line)?;
+            }
         }
 
         Ok(WorkStore {
@@ -362,5 +393,24 @@ impl Drop for WorkStore {
         if let Some(dir) = &self.dir {
             let _ = std::fs::remove_file(dir.join(LOCK_FILE));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compaction_needs_replayed_lines_bytes_and_factor() {
+        let big = REWRITE_MIN_BYTES;
+        // Review finding: nothing replayed (e.g. `exists()` failed on a
+        // transient error) must never overwrite a large file with an empty state.
+        assert!(!should_compact(0, big, 10));
+        assert!(should_compact(1, big, 10));
+        assert!(!should_compact(1, big - 1, 10));
+        // File below `REWRITE_FACTOR` x the snapshot line: rewrite gains too little.
+        let snapshot = big / REWRITE_FACTOR;
+        assert!(!should_compact(5, big, snapshot));
+        assert!(should_compact(5, big, snapshot - 1));
     }
 }
