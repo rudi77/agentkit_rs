@@ -83,7 +83,7 @@ agentkit --version
 agentkit --demo "Was ist 17 + 25?"     # netzfreier Demo-Modus, kein API-Key nötig
 ```
 
-Fertige Release-Binaries (Windows & Linux) hängen an den GitHub-Releases; siehe `INSTALL.md`.
+Prebuilt release binaries (Linux, Windows, macOS) are attached to the GitHub releases; see `INSTALL.md`.
 
 > **Features:** `pdf` schaltet das `read-pdf`-Kommando und das `read_pdf`-Werkzeug frei; `tui`
 > das Terminal-UI. Ohne diese Features fehlen die jeweiligen Funktionen.

@@ -1,4 +1,4 @@
-# agentkit installieren (Windows & Linux)
+# agentkit installieren (Windows, Linux, macOS)
 
 `agentkit` lässt sich als **Executable auf dem Rechner installieren** — als nativer
 **Rust**-Build (One-shot, REPL und — mit Feature `tui` — ein interaktives
@@ -117,9 +117,10 @@ Stelle sicher, dass `~/.cargo/bin` (Windows: `%USERPROFILE%\.cargo\bin`) im PATH
 
 ## Fertige Binaries herunterladen (CI-Releases)
 
-Bei jedem Versions-Tag (`v*`) baut der Workflow
-[`.github/workflows/release.yml`](.github/workflows/release.yml) die **Rust**-Executables
-für Windows & Linux und hängt sie an den GitHub-Release:
+On every version tag (`v*`) the workflow
+[`.github/workflows/release.yml`](.github/workflows/release.yml) builds the **Rust**
+executables for Linux (x86_64, aarch64), Windows (x86_64) and macOS (Intel x86_64, Apple
+Silicon aarch64) and attaches them to the GitHub release:
 
 ```bash
 git tag v0.11.0
@@ -135,6 +136,15 @@ Feature-Satz:
 | `agentkit-linux-x86_64`           | Linux   | `tui pdf ctxman tiktoken graph work viz sandbox` | same |
 | `agentkit-cli-windows-x86_64.exe` | Windows | `pdf ctxman tiktoken graph work viz sandbox` | **scripts, pipelines, CI** — without `ratatui`, smaller |
 | `agentkit-cli-linux-x86_64`       | Linux   | `pdf ctxman tiktoken graph work viz sandbox` | same |
+| `agentkit-linux-aarch64`          | Linux aarch64 (arm64) | `tui pdf ctxman tiktoken graph work viz sandbox` | interactive daily use |
+| `agentkit-cli-linux-aarch64`      | Linux aarch64 (arm64) | `pdf ctxman tiktoken graph work viz sandbox` | scripts, pipelines, CI |
+| `agentkit-macos-x86_64`           | macOS Intel | `tui pdf ctxman tiktoken graph work viz sandbox` | interactive daily use |
+| `agentkit-cli-macos-x86_64`       | macOS Intel | `pdf ctxman tiktoken graph work viz sandbox` | scripts, pipelines, CI |
+| `agentkit-macos-aarch64`          | macOS Apple Silicon | `tui pdf ctxman tiktoken graph work viz sandbox` | interactive daily use |
+| `agentkit-cli-macos-aarch64`      | macOS Apple Silicon | `pdf ctxman tiktoken graph work viz sandbox` | scripts, pipelines, CI |
+
+Without a platform in the table, the file is for x86_64. The `sandbox` feature (Landlock)
+only works on Linux; on Windows and macOS a requested `--sandbox` fails at start.
 
 Every release also carries a `SHA256SUMS` file with the SHA-256 of each asset. The setup
 script (`scripts/agentkit_setup.ps1`) and the GitHub Action (`action.yml`) verify their
@@ -215,9 +225,20 @@ Binary, nichts, was ein UI starten könnte. `pdf` ist bewusst in **beiden** drin
 in Pipelines ist `agentkit read-pdf` das deterministische, tokenfreie Werkzeug (siehe
 [Accounts-Payable-Demo](agent_framework_rs/examples/accounts_payable/README.md)).
 
-Herunterladen, ausführbar machen (`chmod +x` unter Linux) und in ein PATH-Verzeichnis
-legen — oder unter Windows einfach das [Setup-Skript](#fastest-way-windows-one-command)
-nehmen (`-NoTui` wählt die schlanke Variante).
+Download, make executable (`chmod +x` on Linux and macOS) and put it into a directory on
+PATH, or on Windows simply use the [setup script](#fastest-way-windows-one-command)
+(`-NoTui` picks the slim variant). On macOS, for example:
+
+```bash
+curl -fsSL -o agentkit \
+  https://github.com/rudi77/agentkit_rs/releases/latest/download/agentkit-macos-aarch64
+chmod +x agentkit && mv agentkit ~/.local/bin/   # any directory on PATH
+```
+
+The macOS binaries are not signed with a developer certificate and not notarized. A
+download with `curl` runs directly; a file downloaded in a browser carries the quarantine
+flag, and Gatekeeper blocks it until you remove the flag:
+`xattr -d com.apple.quarantine agentkit`.
 
 Zusätzlich liegt ab v0.13.0 **`agentkit-examples.zip`** im Release: die kompletten
 Beispiele (accounts_payable, `pr_review` inkl. ADO-Reviewer-Skript, coding_swarm,
@@ -241,10 +262,11 @@ agentkit --upgrade vX.Y.Z     # genau diese Version (auch Downgrade); "v" ist op
 ```
 
 Lädt das passende Release-Asset (siehe Tabelle oben) von GitHub und ersetzt die
-laufende Binary. Funktioniert nur auf **Linux/Windows x86_64** — dafür gibt es keine
-macOS- oder aarch64-Release-Assets; `--upgrade` weist sich dort mit einem Hinweis auf
-`cargo install --path agentkit_app --bin agentkit --features "..."` (Bauen aus dem
-Quellcode) ab. Liegt die installierte Binary in einem Verzeichnis, das dem eigenen
+laufende Binary. It works on every platform in the table above (Linux x86_64/aarch64,
+Windows x86_64, macOS x86_64/aarch64); on any other platform `--upgrade` refuses with a
+hint to `cargo install --path agentkit_app --bin agentkit --features "..."` (build from
+source). Releases up to v0.34.0-rc.3 have no macOS or aarch64 assets, so on those
+platforms `--upgrade` to such a version fails with a download error. Liegt die installierte Binary in einem Verzeichnis, das dem eigenen
 Benutzer nicht gehört (z. B. eine root-owned Systeminstallation), braucht `--upgrade`
 entsprechend erhöhte Rechte (`sudo`/Admin-Shell).
 
