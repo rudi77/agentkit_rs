@@ -23,7 +23,7 @@ use crate::background::{render_finished, Background, Finished};
 #[cfg(feature = "ctxman")]
 use crate::context::ManagedContext;
 use crate::events::*;
-use crate::llm::{Chunk, ChunkStream, Llm};
+use crate::llm::{Chunk, ChunkStream, Llm, Message, MeteredReply, Usage};
 use crate::memory::{
     count_tokens_text, kuerze_mitte, kuerze_tool_call, tool_call_complete, ShortTermMemory,
     TRUNCATE_LIMIT,
@@ -687,6 +687,57 @@ pub struct Agent {
     /// sie sind oft der größte feste Posten und blieben sonst in jedem Schritt
     /// erneut im Trace stehen.
     traced_tools: u64,
+    /// Usage of the agent's own `complete()` calls (compaction of `memory`)
+    /// that is not on the bus yet; see [`Agent::complete_usage_melden`].
+    complete_usage: Vec<Usage>,
+}
+
+/// Wraps the model for a compaction of `memory` and keeps the usage of every
+/// `complete()` call made through it, so the agent can emit it as
+/// `token_usage`. Streams pass through: their usage already arrives in chunks.
+struct UsageMeter<'a> {
+    llm: &'a dyn Llm,
+    seen: Mutex<Vec<Usage>>,
+}
+
+impl<'a> UsageMeter<'a> {
+    fn new(llm: &'a dyn Llm) -> Self {
+        UsageMeter {
+            llm,
+            seen: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn into_usage(self) -> Vec<Usage> {
+        self.seen.into_inner().unwrap_or_else(|e| e.into_inner())
+    }
+}
+
+impl Llm for UsageMeter<'_> {
+    fn complete(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<Message, String> {
+        self.complete_with_usage(messages, tools).0
+    }
+
+    fn complete_with_usage(&self, messages: &[Value], tools: Option<&[Value]>) -> MeteredReply {
+        let (reply, usage) = self.llm.complete_with_usage(messages, tools);
+        // Also for a failed reply: the provider billed it.
+        if let Some(u) = usage {
+            self.seen.lock().unwrap_or_else(|e| e.into_inner()).push(u);
+        }
+        (reply, usage)
+    }
+
+    fn stream(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<ChunkStream, String> {
+        self.llm.stream(messages, tools)
+    }
+
+    fn label_override(&self) -> Option<String> {
+        self.llm.label_override()
+    }
+
+    fn cache_identity(&self) -> Option<String> {
+        self.llm.cache_identity()
+    }
 }
 
 impl Agent {
@@ -729,7 +780,11 @@ impl Agent {
     pub fn compact_now(&mut self, hint: Option<&str>) -> bool {
         // Eigener Griff aufs Modell: die Sicht auf den Verlauf borgt `self` ganz.
         let llm = Arc::clone(&self.llm);
-        self.verlauf().verdichten_jetzt(llm.as_ref(), hint)
+        let meter = UsageMeter::new(llm.as_ref());
+        let bewegt = self.verlauf().verdichten_jetzt(&meter, hint);
+        // No event sink here: the next run emits it (see `complete_usage`).
+        self.complete_usage.extend(meter.into_usage());
+        bewegt
     }
 
     /// Verwaltet ctxman den Kontext (`--ctx`)? Dann rendert **er** die
@@ -880,12 +935,15 @@ impl Agent {
         task: &str,
         cancel: Option<&Cancel>,
         bus: Option<EventBus>,
-        on_event: F,
+        mut on_event: F,
     ) -> String
     where
         F: FnMut(AgentEvent),
     {
-        let result = self.drive_inner(task, cancel, bus, on_event);
+        let result = self.drive_inner(task, cancel, bus, &mut on_event);
+        // Usage of calls after the last step's report (e.g. fact extraction
+        // after the final answer) still belongs to this run.
+        self.complete_usage_melden(&mut on_event);
         // Wer jetzt noch im Hintergrund läuft, wird nicht mehr gelesen — ein
         // regulär beendeter Lauf hat vorher auf alle gewartet, übrig bleiben nur
         // die eines Abbruchs, Fehlers oder erschöpften Budgets.
@@ -1019,15 +1077,25 @@ impl Agent {
         }
     }
 
+    /// Emits the usage of finished `complete()` calls (compaction, fact
+    /// extraction) as `token_usage`, one event per call — the same event a
+    /// stream emits, so totals and `--usage-file` count both.
+    fn complete_usage_melden<F: FnMut(AgentEvent)>(&mut self, on_event: &mut F) {
+        let mut usage = std::mem::take(&mut self.complete_usage);
+        usage.extend(self.verlauf().take_ctx_usage());
+        for u in usage {
+            on_event(AgentEvent::new(TOKEN_USAGE, EventData::TokenUsage(u)));
+        }
+    }
+
     /// One compaction attempt, shared by the budget check and the emergency
     /// path after a context overflow. `true` = the history was rewritten.
     fn kompaktieren(&mut self, task: &str, stand: &mut Laufstand) -> bool {
-        let verdichtet = self.memory.compact_keeping_task(
-            self.llm.as_ref(),
-            COMPACT_KEEP_LAST,
-            None,
-            Some(task),
-        );
+        let meter = UsageMeter::new(self.llm.as_ref());
+        let verdichtet =
+            self.memory
+                .compact_keeping_task(&meter, COMPACT_KEEP_LAST, None, Some(task));
+        self.complete_usage.extend(meter.into_usage());
         if verdichtet {
             stand.gemessen = 0;
             // The history was rewritten: the next context record has to send
@@ -1111,7 +1179,13 @@ impl Agent {
                 "",
             ));
         }
+        self.complete_usage_melden(on_event);
         on_event(self.context_snapshot_event(-1, "", Some(step)));
+        // A listener may press stop on that usage (`--token-limit`): then no
+        // further billable request goes out.
+        if stopped(cancel) {
+            return Err(self.abbrechen("before the model call".into(), &[], on_event));
+        }
 
         let request_messages: &[Value] = ctx_messages.as_deref().unwrap_or(&self.memory.messages);
         let mut antwort = self.modell_fragen(request_messages, cancel, on_event);
@@ -1126,6 +1200,7 @@ impl Agent {
             && !stopped(cancel)
             && self.kompaktieren(task, stand)
         {
+            self.complete_usage_melden(on_event);
             // The summary is a blocking model call. Stop may have been pressed
             // while it was in flight, before the next request can be sent.
             if stopped(cancel) {
@@ -2066,6 +2141,7 @@ impl AgentBuilder {
             run: self.run_handle.unwrap_or_default(),
             traced_messages: 0,
             traced_tools: 0,
+            complete_usage: Vec::new(),
         }
     }
 }
