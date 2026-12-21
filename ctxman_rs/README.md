@@ -178,33 +178,47 @@ name when available, for example `[tool_call: run_shell]`.
 Evicted and compacted segments keep their content (I3), so the snapshot carries the
 whole history. `tests/long_session.rs` drives a synthetic 500-turn coding session
 (one `read_file` round trip per turn, a user message every tenth and an assistant
-note every third turn, `tool_result` TTL 12, budget 16,000 tokens, Minor GC on Soft,
-Major GC on Hard) and measures per 100-turn window. Release build, one run of three
-(the others within ±20 % on times, identical on sizes):
+note every third turn, `tool_result` TTL 12, budget 16,000 tokens) and measures per
+100-turn window. The host loop is a plain one: it runs the GC ctxman recommends at once
+(Minor on Soft, Major then Minor on Hard) and records the request rendered before that
+GC. agentkit batches TTL-only evictions at Soft and renders again after a GC, so it
+sends at most the sizes below. Release build, one run of three; sizes were identical
+in all runs, times depend on the machine and drifted by up to 1.5x between runs on a
+loaded machine:
 
-| Turn | Render median / p95 | GC median | Request max | Segments (live / ext. / evicted / compacted) | Snapshot | Save (serialize) | Dead content | Snapshot without it |
-|---:|---:|---:|---:|---|---:|---:|---:|---:|
-| 100 | 0.37 / 0.46 ms | 32 µs | 60 KB | 248 (33 / 2 / 129 / 84) | 450 KB | 0.8 ms | 268 KB | 177 KB |
-| 200 | 0.38 / 0.45 ms | 63 µs | 61 KB | 495 (34 / 2 / 291 / 168) | 901 KB | 1.5 ms | 573 KB | 317 KB |
-| 300 | 0.33 / 0.43 ms | 91 µs | 61 KB | 743 (34 / 2 / 455 / 252) | 1,352 KB | 2.5 ms | 879 KB | 458 KB |
-| 400 | 0.31 / 0.38 ms | 115 µs | 61 KB | 990 (33 / 2 / 618 / 337) | 1,803 KB | 2.8 ms | 1,184 KB | 597 KB |
-| 500 | 0.31 / 0.35 ms | 141 µs | 61 KB | 1,237 (34 / 2 / 780 / 421) | 2,254 KB | 3.7 ms | 1,489 KB | 737 KB |
+| Turn | Render median / p95 | Minor GC median | Major + Minor GC median | Request max | Segments (live / ext. / evicted / compacted) | Snapshot | Save (serialize) | Dead content | Snapshot without it |
+|---:|---:|---:|---:|---:|---|---:|---:|---:|---:|
+| 100 | 0.34 / 0.61 ms | 40 µs | 71 µs | 60 KB | 248 (33 / 2 / 129 / 84) | 450 KB | 0.8 ms | 268 KB | 177 KB |
+| 200 | 0.34 / 0.52 ms | 61 µs | 91 µs | 61 KB | 495 (34 / 2 / 291 / 168) | 901 KB | 1.6 ms | 573 KB | 317 KB |
+| 300 | 0.33 / 0.45 ms | 90 µs | 119 µs | 61 KB | 743 (34 / 2 / 455 / 252) | 1,352 KB | 2.5 ms | 879 KB | 458 KB |
+| 400 | 0.33 / 0.37 ms | 114 µs | 134 µs | 61 KB | 990 (33 / 2 / 618 / 337) | 1,803 KB | 3.0 ms | 1,184 KB | 597 KB |
+| 500 | 0.32 / 0.38 ms | 144 µs | 185 µs | 61 KB | 1,237 (34 / 2 / 780 / 421) | 2,254 KB | 5.3 ms | 1,489 KB | 737 KB |
 
-"Dead content" is the `content` of evicted and compacted segments; no ctxman path
-reads it again (render, ref expansion, compaction windows and the terminal promotion
-read only live and externalized segments). Loading the turn-500 snapshot (parse and
-restore) takes about 3 ms.
+Each window has about 60 to 80 Minor-only GC runs and 4 Major-plus-Minor runs, so the
+last median rests on few samples.
+
+"Dead content" is the `content` of evicted and compacted segments. No ctxman path
+reads it again: render, ref expansion, compaction windows and the terminal promotion
+read only live and externalized segments. Hosts may still read it: agentkit's
+`ManagedContext::segment_details` (trace, TUI, agentkit-viz) shows a 200-character
+preview of every segment, taken from `content` before `summary`. Loading the turn-500
+snapshot (parse and restore) takes about 4 ms.
 
 Findings:
 
-- **Render cost does not grow with the history.** The request is bounded by the
-  budget (about 60 KB), and serializing it dominates; the planner's pass over all
-  segments does not show. Render time stayed flat from turn 100 to 500.
+- **Render time did not grow measurably with the history.** It stayed at about
+  0.3 to 0.5 ms while the segment count grew fivefold; run-to-run noise is of the same
+  order, so a small per-segment cost cannot be ruled out. The planner passes over all
+  segments; the test times the whole render, not planning and serialization apart.
+- **The request stayed at about 60 KB** in this scenario because the budget bounds it.
+  The budget is not a hard bound on bytes: the reference hint of an externalized
+  segment is not charged, and a blob appended without a summary charges zero tokens,
+  so many such segments grow the request without crossing a watermark.
 - **The snapshot grows linearly**, about 4.5 KB per turn: 2.25 MB after 500 turns.
   Two thirds of it is dead content; the rest is the metadata of retained segments
-  (about 600 bytes each in pretty JSON). Linear extrapolation: about 22 MB and
-  40 ms per save after 5,000 turns. agentkit saves once per run, not per model call.
-- **The Minor GC grows linearly** (32 µs to 141 µs) because it plans over all
+  (about 600 bytes each in pretty JSON). Linear extrapolation: about 22 MB after
+  5,000 turns. agentkit saves once per run, not per model call.
+- **The Minor GC grows linearly** (40 µs to 144 µs) because it plans over all
   segments, including evicted ones. Still negligible next to a model call.
 
 Recommendation: **keep retention as it is for now.** No measured cost justifies a
@@ -213,9 +227,11 @@ dropping the content of evicted and compacted segments is the largest lever (−
 here) and needs no snapshot migration: `content` is already optional, I2 constrains
 only live and externalized segments, and the test `dead_content_is_not_rendered`
 shows that a snapshot without that content loads and renders byte-identically. The
-cost is the audit trail of evicted content (I3). A cap on retained segments would also
-bound the metadata, but it changes what a snapshot can answer about the past and
-needs its own rule; decide that only if metadata growth becomes the problem.
+cost is the audit trail of evicted content (I3), and host views that read it change:
+agentkit's segment previews would fall back to the summary for compacted segments and
+go empty for evicted ones without a summary. A cap on retained segments would also
+bound the metadata, but it changes what a snapshot can answer about the past and needs
+its own rule; decide that only if metadata growth becomes the problem.
 
 ## Tests
 

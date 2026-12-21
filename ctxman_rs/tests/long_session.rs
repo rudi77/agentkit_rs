@@ -8,7 +8,8 @@
 //! and records, per 100-turn window:
 //!
 //! - render time of the turn-advancing render (median, p95, max),
-//! - size of the rendered request (canonical JSON),
+//! - GC time, Minor-only runs and Major-plus-Minor runs apart,
+//! - size of the turn-advancing request (canonical JSON, before that turn's GC),
 //! - snapshot size as `save_to_file` writes it (pretty JSON), and the time to
 //!   serialize it,
 //! - how much of the snapshot is content that no ctxman path reads any more
@@ -185,7 +186,8 @@ fn snapshot_without_dead_content(session: &ContextSession) -> (usize, SessionSna
 #[derive(Default)]
 struct Window {
     render: Vec<Duration>,
-    gc: Vec<Duration>,
+    minor_gc_time: Vec<Duration>,
+    major_gc_time: Vec<Duration>,
     request_bytes: Vec<usize>,
     minor_gc: usize,
     major_gc: usize,
@@ -196,7 +198,8 @@ struct Checkpoint {
     render_median: Duration,
     render_p95: Duration,
     render_max: Duration,
-    gc_median: Duration,
+    minor_gc_median: Duration,
+    major_gc_median: Duration,
     request_max: usize,
     segments: usize,
     live: usize,
@@ -214,6 +217,14 @@ struct Checkpoint {
 fn percentile(sorted: &[Duration], pct: usize) -> Duration {
     let index = (sorted.len() * pct).div_ceil(100).saturating_sub(1);
     sorted[index.min(sorted.len() - 1)]
+}
+
+fn median(mut times: Vec<Duration>) -> Duration {
+    if times.is_empty() {
+        return Duration::ZERO;
+    }
+    times.sort();
+    percentile(&times, 50)
 }
 
 fn count(session: &ContextSession, state: SegmentState) -> usize {
@@ -246,22 +257,24 @@ fn run_session() -> (Vec<Checkpoint>, ContextSession) {
         window.render.push(started.elapsed());
         window.request_bytes.push(out.canonical_json.len());
 
-        // Host side as in agentkit: follow the recommendation, Major then Minor.
+        // A plain host: run the recommended GC at once, Major then Minor, and
+        // send the request rendered before it. agentkit differs (issue #315):
+        // it batches TTL-only evictions at Soft and renders again after a GC
+        // that moved something, so it sends at most the size recorded here.
         let started = Instant::now();
         match out.recommended_gc {
             Some(GcLevel::Minor) => {
                 session.run_minor_gc().unwrap();
+                window.minor_gc_time.push(started.elapsed());
                 window.minor_gc += 1;
             }
             Some(GcLevel::Major) => {
                 session.run_major_gc().unwrap();
                 session.run_minor_gc().unwrap();
+                window.major_gc_time.push(started.elapsed());
                 window.major_gc += 1;
             }
             None => {}
-        }
-        if out.recommended_gc.is_some() {
-            window.gc.push(started.elapsed());
         }
         session.drain_events();
 
@@ -272,18 +285,13 @@ fn run_session() -> (Vec<Checkpoint>, ContextSession) {
             let (without_dead, _) = snapshot_without_dead_content(&session);
             let mut render = std::mem::take(&mut window.render);
             render.sort();
-            let mut gc = std::mem::take(&mut window.gc);
-            gc.sort();
             checkpoints.push(Checkpoint {
                 turn,
                 render_median: percentile(&render, 50),
                 render_p95: percentile(&render, 95),
                 render_max: *render.last().unwrap(),
-                gc_median: if gc.is_empty() {
-                    Duration::ZERO
-                } else {
-                    percentile(&gc, 50)
-                },
+                minor_gc_median: median(std::mem::take(&mut window.minor_gc_time)),
+                major_gc_median: median(std::mem::take(&mut window.major_gc_time)),
                 request_max: window.request_bytes.iter().copied().max().unwrap(),
                 segments: session.segments().len(),
                 live: count(&session, SegmentState::Live),
@@ -305,17 +313,18 @@ fn run_session() -> (Vec<Checkpoint>, ContextSession) {
 
 fn print_table(checkpoints: &[Checkpoint]) {
     println!(
-        "turn | render median/p95/max (us) | GC median (us) | request max (B) | segments live/ext/evicted/compacted \
+        "turn | render median/p95/max (us) | Minor GC median (us) | Major+Minor GC median (us) | request max (B) | segments live/ext/evicted/compacted \
          | snapshot (B) | serialize (ms) | dead content (B) | snapshot without dead (B) | minor/major GC"
     );
     for c in checkpoints {
         println!(
-            "{} | {}/{}/{} | {} | {} | {} {}/{}/{}/{} | {} | {:.2} | {} | {} | {}/{}",
+            "{} | {}/{}/{} | {} | {} | {} | {} {}/{}/{}/{} | {} | {:.2} | {} | {} | {}/{}",
             c.turn,
             c.render_median.as_micros(),
             c.render_p95.as_micros(),
             c.render_max.as_micros(),
-            c.gc_median.as_micros(),
+            c.minor_gc_median.as_micros(),
+            c.major_gc_median.as_micros(),
             c.request_max,
             c.segments,
             c.live,
@@ -363,8 +372,7 @@ fn render_and_snapshot_over_500_turns() {
         first.snapshot_bytes,
         last.snapshot_bytes
     );
-    // Dropping dead content would shrink it by exactly the dead bytes, up to
-    // the `null` that replaces each string and the JSON escaping.
+    // Dropping dead content makes the snapshot smaller.
     assert!(last.snapshot_without_dead < last.snapshot_bytes);
     assert!(last.dead_bytes > 0);
 

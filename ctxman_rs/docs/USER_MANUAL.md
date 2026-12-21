@@ -405,10 +405,11 @@ Files written before the field existed read as version 0 and load unchanged; a s
 with a newer version than the build knows is rejected with `CtxmanError::Snapshot`.
 
 Evicted and compacted segments keep their content (I3), so the snapshot grows with the
-whole history while the rendered request stays bounded by the budget. Measured over a
-500-turn session: about 4.5 KB of snapshot per turn, two thirds of it content no
-render reads again. Numbers and the open retention question: README section
-"Long sessions: render cost and snapshot growth".
+whole history, while the rendered request is held near the budget (reference hints of
+externalized segments are not charged). Measured over a 500-turn session: about 4.5 KB
+of snapshot per turn, two thirds of it content no render reads again (hosts may still
+show it, for example agentkit's segment previews). Numbers and the open retention
+question: README section "Long sessions: render cost and snapshot growth".
 
 ## 13. Erweiterungspunkte
 
