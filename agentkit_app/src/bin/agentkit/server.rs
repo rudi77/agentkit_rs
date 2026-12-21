@@ -92,10 +92,11 @@ pub(super) fn run_mcp_serve(
                 (&task, Default::default()),
                 &mut renderer,
                 None,
-                delegate_args.run_strategy,
+                agentkit::strategy::TurnSource::Model(delegate_args.run_strategy),
                 &TokenBudget::new(delegate_args.token_limit),
                 None,
             );
+            let final_ = final_?;
             match classify_outcome(&final_, hard_error) {
                 Some(_) => Err(final_),
                 None => Ok(final_),
@@ -103,12 +104,16 @@ pub(super) fn run_mcp_serve(
         },
     );
     install_ctrlc_handler();
-    agentkit::mcp_server::serve(
+    // The server is one session: it ends when the client closes stdin.
+    let session_hooks = agentkit::WorkspaceHooks::start_session(&args.workspace)?;
+    let result = agentkit::mcp_server::serve(
         &registry,
         std::io::stdin().lock(),
         std::io::stdout(),
         VERSION,
-    )
+    );
+    session_hooks.session_end();
+    result
 }
 
 /// `agentkit acp [OPTIONEN]`: agentkit als Agent für Editoren, die das Agent
@@ -199,11 +204,15 @@ pub(super) fn run_acp(rest: &[String], command: Option<&serde_json::Value>) -> s
             let policy = policy_ohne_rueckfrage(args.yes);
             let approve: ApproveFn = Arc::new(move |cmd: &str| policy(cmd) || frage(cmd));
             let mut agent = build_agent(&sitzung, Pal::plain(), hub.clone(), Some(approve)).agent;
+            // Each editor session is a session of its own, in its directory.
+            let session_hooks = agentkit::WorkspaceHooks::start_session(&sitzung.workspace)
+                .map_err(|e| format!("Could not start hook session: {e}"))?;
             // Schließt der Editor die Verbindung, endet die Sitzung — dann
             // geschieht mit dem Gedächtnis dasselbe wie am Ende einer
             // REPL-Sitzung.
             agent.on_session_end = Some(Arc::new(move |agent: &Agent| {
-                graph_session_end(&sitzung, Pal::plain(), agent)
+                graph_session_end(&sitzung, Pal::plain(), agent);
+                session_hooks.session_end();
             }));
             Ok(agent)
         },

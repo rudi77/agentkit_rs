@@ -23,7 +23,7 @@ _agentkit() {
         completions) COMPREPLY=( $(compgen -W "bash zsh fish powershell" -- "$cur") ); return 0;;
         read-pdf) COMPREPLY=( $(compgen -f -- "$cur") ); return 0;;
         config) COMPREPLY=( $(compgen -W "show path init" -- "$cur") ); return 0;;
-        work) COMPREPLY=( $(compgen -W "create list run resume status items events watch budget pause cancel add-items retry approve reject" -- "$cur") ); return 0;;
+        work) COMPREPLY=( $(compgen -W "create list run resume status items events watch budget pause cancel add-items edit-item delete-item retry approve reject migrate" -- "$cur") ); return 0;;
         viz) COMPREPLY=( $(compgen -W "--trace --trace-file --work --graph --port --open" -- "$cur") ); return 0;;
         skills) COMPREPLY=( $(compgen -W "list install remove pack help" -- "$cur") ); return 0;;
         checkpoints) COMPREPLY=( $(compgen -W "purge" -- "$cur") ); return 0;;

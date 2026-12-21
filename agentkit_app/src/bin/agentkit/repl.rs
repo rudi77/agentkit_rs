@@ -3,6 +3,7 @@
 
 use std::io::Write;
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Mutex;
 
 use agentkit::coding::CodingTools;
@@ -16,7 +17,7 @@ use super::ausfuehren::{build_dummy, run_task, TokenBudget, TraceSink};
 use super::freigabe::{handle_permissions, Permissions};
 use super::render::{abbrev, notify, Renderer, NOTIFY_AFTER};
 use super::sitzung::{print_sessions, save_session};
-use super::Pal;
+use super::{Pal, CURRENT_CANCEL, INT_COUNT};
 
 /// `/add-dir` und `/workspace` — die Logik liegt in [`agentkit::workspaces`]
 /// (geteilt mit dem TUI), hier werden nur die Zeilen gezeigt.
@@ -121,6 +122,41 @@ fn handle_init(workspace: &str, pal: Pal) {
 
 // -------------------------------------------------------------- Slash-Befehle
 
+/// `/name args` of a custom command: its prompt and the settings notice;
+/// `None` for every other slash input. `commands` holds no name a built-in
+/// answers, so checking them before [`handle_slash`] keeps the built-in first.
+fn expand_prompt_command(
+    user: &str,
+    commands: &[agentkit::PromptCommand],
+) -> Option<(String, Option<String>)> {
+    let (cmd, args) = agentkit::find_prompt_command(commands, user)?;
+    Some((cmd.prompt(args), cmd.settings_notice()))
+}
+
+/// Names [`handle_slash`] answers that [`COMMANDS`] does not list.
+const ALIASES: &[&str] = &["quit", "q", "perms", "ctx"];
+
+/// Whether `name` (lowercase, without `/`) is a built-in REPL command.
+fn is_builtin(name: &str) -> bool {
+    ALIASES.contains(&name)
+        || COMMANDS
+            .iter()
+            .any(|(c, _)| c.split_whitespace().next() == Some(&format!("/{name}")))
+}
+
+/// Drops the custom commands a built-in shadows and prints one warning per
+/// dropped one — called once at REPL start.
+pub(super) fn drop_shadowed_commands(
+    commands: Vec<agentkit::PromptCommand>,
+    pal: Pal,
+) -> Vec<agentkit::PromptCommand> {
+    let (kept, warnings) = agentkit::drop_shadowed(commands, is_builtin);
+    for w in warnings {
+        println!("{}{w}{}", pal.yellow, pal.reset);
+    }
+    kept
+}
+
 /// Das Eingabe-Zeichen des REPL. Eine Quelle für beide Schleifen: rustyline
 /// misst die Cursorspalte am übergebenen Prompt, ein Auseinanderlaufen mit der
 /// gepipten Variante würde den Cursor verschieben.
@@ -167,6 +203,9 @@ pub(super) struct ReplCtx<'a> {
     /// Name des Workspace dieser Sitzung (`--ws`, `/workspace save`): `/add-dir`
     /// führt dann dessen gespeicherten Stand nach.
     pub(super) ws_name: std::cell::RefCell<Option<String>>,
+    /// Custom slash commands (`commands/*.md`), without the ones a built-in
+    /// shadows (see [`drop_shadowed_commands`]).
+    pub(super) prompt_commands: &'a [agentkit::PromptCommand],
 }
 
 /// Der aktuelle Sitzungs-Modus des REPL: PLAN oder die Shell-Freigabe.
@@ -196,12 +235,18 @@ fn set_repl_mode(ctx: &ReplCtx, mode: agentkit::SessionMode) {
 
 /// Was aus einer REPL-Eingabe wird: Prompt, Strategie und — wenn ein Plan
 /// entstehen soll — der Original-Auftrag dazu. `None` = nichts starten.
-fn repl_plan_flow(user: &str, ctx: &ReplCtx) -> Option<(String, RunStrategy, Option<String>)> {
+/// `from_command` = `user` is a custom command's prompt, which never approves
+/// a pending plan (see [`agentkit::plan_reply_to`]).
+fn repl_plan_flow(
+    user: &str,
+    from_command: bool,
+    ctx: &ReplCtx,
+) -> Option<(String, RunStrategy, Option<String>)> {
     let pal = ctx.pal;
     let planning = run_strategy_from_str("planning");
     let pending = ctx.pending_plan.borrow_mut().take();
     if let Some((original, plan)) = pending {
-        return match agentkit::plan_reply(user) {
+        return match agentkit::plan_reply_to(user, from_command) {
             agentkit::PlanReply::Execute { auto } => {
                 let mode = if auto {
                     agentkit::SessionMode::Auto
@@ -265,19 +310,44 @@ fn handle_mode(rest: &[&str], ctx: &ReplCtx) {
     }
 }
 
-/// Verarbeitet EINE REPL-Eingabe (Slash-Befehl oder Auftrag). `false` = beenden.
-fn repl_dispatch(user: &str, agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) -> bool {
+enum Dispatch {
+    Quit,
+    Remember,
+    Rejected,
+}
+
+fn repl_dispatch(
+    user: &str,
+    agent: &mut Agent,
+    renderer: &mut Renderer,
+    ctx: &ReplCtx,
+) -> Dispatch {
     let pal = ctx.pal;
-    if user.starts_with('/') {
-        if !handle_slash(user, agent, ctx) {
-            println!("{}Tschüss.{}", pal.gray, pal.reset);
-            return false;
+    let expanded;
+    let from_command = user.starts_with('/');
+    let user = if from_command {
+        let Some((prompt, notice)) = expand_prompt_command(user, ctx.prompt_commands) else {
+            if !handle_slash(user, agent, ctx) {
+                println!("{}Bye.{}", pal.gray, pal.reset);
+                return Dispatch::Quit;
+            }
+            return Dispatch::Remember;
+        };
+        if let Some(notice) = notice {
+            println!("{}{notice}{}", pal.gray, pal.reset);
         }
-        return true;
-    }
-    let Some((prompt, strategy, plan_for)) = repl_plan_flow(user, ctx) else {
-        return true;
+        expanded = prompt;
+        expanded.as_str()
+    } else {
+        user
     };
+    let Some((prompt, strategy, plan_for)) = repl_plan_flow(user, from_command, ctx) else {
+        return Dispatch::Remember;
+    };
+    // Before the run, so its tool list stays fixed while it runs.
+    if ctx.hub.retry_before_run_due() && !repl_retry_before_run(agent, ctx) {
+        return Dispatch::Remember;
+    }
     // Agent kurz herausnehmen, auf dem Worker laufen lassen, zurückholen.
     let vorher = agentkit::context_report(agent).total;
     let start = std::time::Instant::now();
@@ -287,11 +357,14 @@ fn repl_dispatch(user: &str, agent: &mut Agent, renderer: &mut Renderer, ctx: &R
         (&prompt, Default::default()),
         renderer,
         ctx.trace,
-        strategy,
+        agentkit::strategy::TurnSource::Model(strategy),
         &TokenBudget::new(ctx.token_limit),
         None,
     );
     *agent = back;
+    let Ok(final_text) = final_text else {
+        return Dispatch::Rejected;
+    };
     if let Some(task) = plan_for {
         if agentkit::is_plan(&final_text) {
             *ctx.pending_plan.borrow_mut() = Some((task, final_text));
@@ -327,7 +400,7 @@ fn repl_dispatch(user: &str, agent: &mut Agent, renderer: &mut Renderer, ctx: &R
     if let Some(path) = ctx.session {
         save_session(agent, path);
     }
-    true
+    Dispatch::Remember
 }
 
 pub(super) fn repl(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx, stdin_is_tty: bool) {
@@ -350,14 +423,14 @@ fn repl_piped(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) {
         let _ = std::io::stdout().flush();
         let mut line = String::new();
         if stdin.lock().read_line(&mut line).unwrap_or(0) == 0 {
-            println!("\n{}Tschüss.{}", pal.gray, pal.reset);
+            println!("\n{}Bye.{}", pal.gray, pal.reset);
             return;
         }
         let user = line.trim();
         if user.is_empty() {
             continue;
         }
-        if !repl_dispatch(user, agent, renderer, ctx) {
+        if matches!(repl_dispatch(user, agent, renderer, ctx), Dispatch::Quit) {
             return;
         }
     }
@@ -373,13 +446,25 @@ fn input_incomplete(input: &str) -> bool {
 /// scrollt der Verlauf weg.
 const MAX_CANDIDATES: usize = 50;
 
-/// Vervollständigt an der Cursorposition: `/befehl` am Zeilenanfang aus
-/// [`COMMANDS`], `@pfad` überall aus dem Workspace.
-///
-/// Gibt den Startindex des zu ersetzenden Stücks und die Kandidaten zurück
-/// (rustylines `Completer`-Kontrakt). Reine Funktion — deshalb testbar, ohne
-/// ein Terminal zu bauen.
+/// [`complete_with`] without custom commands — the form the older tests use.
+#[cfg(test)]
 fn complete_at(line: &str, pos: usize, workspace: &Path) -> (usize, Vec<String>) {
+    complete_with(line, pos, workspace, &[])
+}
+
+/// Completes at the cursor: `/command` at the start of the line from
+/// [`COMMANDS`] and then `custom` (the custom commands as `/name`), `@path`
+/// anywhere from the workspace.
+///
+/// Returns the start index of the piece to replace and the candidates
+/// (rustyline's `Completer` contract). A pure function, so it is testable
+/// without building a terminal.
+fn complete_with(
+    line: &str,
+    pos: usize,
+    workspace: &Path,
+    custom: &[String],
+) -> (usize, Vec<String>) {
     let bis_cursor = &line[..pos.min(line.len())];
 
     // Slash-Befehl: nur am Anfang der Eingabe und solange kein Leerzeichen kam
@@ -389,6 +474,7 @@ fn complete_at(line: &str, pos: usize, workspace: &Path) -> (usize, Vec<String>)
             let treffer = COMMANDS
                 .iter()
                 .map(|(c, _)| *c)
+                .chain(custom.iter().map(String::as_str))
                 .filter(|c| c.starts_with(bis_cursor))
                 .map(|c| format!("{c} "))
                 .collect();
@@ -449,6 +535,8 @@ struct ReplHelper {
     /// lassen sich also vervollständigen — lesen kann der Agent sie trotzdem
     /// nicht, die Grenze zieht `CodingTools::safe` beim Werkzeugaufruf.
     workspace: PathBuf,
+    /// The custom commands as `/name`, for completion.
+    custom: Vec<String>,
 }
 
 impl rustyline::validate::Validator for ReplHelper {
@@ -474,7 +562,7 @@ impl rustyline::completion::Completer for ReplHelper {
         pos: usize,
         _ctx: &rustyline::Context<'_>,
     ) -> rustyline::Result<(usize, Vec<String>)> {
-        Ok(complete_at(line, pos, &self.workspace))
+        Ok(complete_with(line, pos, &self.workspace, &self.custom))
     }
 }
 
@@ -504,6 +592,11 @@ fn repl_editor(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) {
         };
     rl.set_helper(Some(ReplHelper {
         workspace: PathBuf::from(ctx.workspace),
+        custom: ctx
+            .prompt_commands
+            .iter()
+            .map(|c| format!("/{}", c.name))
+            .collect(),
     }));
 
     // Persistente History über Sessions hinweg (Pfeiltasten, Ctrl-R).
@@ -523,15 +616,19 @@ fn repl_editor(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) {
                 if raw.is_empty() {
                     continue;
                 }
+                // Check the expanded prompt before persisting the raw input,
+                // including arguments of custom slash commands.
+                let user = raw.replace("\\\n", "\n");
+                let action = repl_dispatch(&user, agent, renderer, ctx);
+                if matches!(action, Dispatch::Rejected) {
+                    continue;
+                }
                 let _ = rl.add_history_entry(raw);
-                // Anhängen statt Neuschreiben: zwei parallele REPLs überschreiben
-                // sich sonst gegenseitig die History.
+                // Append so concurrent REPLs keep each other's history.
                 if let Some(p) = &history {
                     let _ = rl.append_history(p);
                 }
-                // `\`-Fortsetzungen: der Backslash war nur der Umbruch-Marker.
-                let user = raw.replace("\\\n", "\n");
-                if !repl_dispatch(&user, agent, renderer, ctx) {
+                if matches!(action, Dispatch::Quit) {
                     return;
                 }
             }
@@ -543,7 +640,7 @@ fn repl_editor(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) {
                 );
             }
             Err(ReadlineError::Eof) => {
-                println!("{}Tschüss.{}", pal.gray, pal.reset);
+                println!("{}Bye.{}", pal.gray, pal.reset);
                 return;
             }
             Err(e) => {
@@ -571,7 +668,7 @@ fn handle_slash(cmd: &str, agent: &mut Agent, ctx: &ReplCtx) -> bool {
     let rest: Vec<&str> = it.collect();
     match head.as_str() {
         "exit" | "quit" | "q" => return false,
-        "help" => println!("{}", help_text(pal)),
+        "help" => println!("{}", help_text(pal, ctx.prompt_commands)),
         "graph" => println!("{}", graph_slash(ctx.graph_dir, &rest)),
         "clear" => {
             let _ = std::process::Command::new(if cfg!(windows) { "cmd" } else { "clear" })
@@ -1011,21 +1108,21 @@ fn handle_rewind(head: &str, rest: &[&str], agent: &mut Agent, ctx: &ReplCtx) {
     }
 }
 
-/// `/mcp` — MCP-Server auflisten bzw. für den Agenten ein-/ausschalten, sowie
-/// (`tools`) die Tools eines Servers auflisten bzw. einzeln umschalten.
-/// `/mcp` (Liste) · `/mcp on|off <name>` · `/mcp tools <name>` ·
-/// `/mcp on|off <name> <tool>`.
+/// `/mcp`: lists the MCP servers, switches one on or off for the agent, lists
+/// or switches the tools of one, and retries servers that are not connected.
+/// `/mcp` (list) · `/mcp on|off <name>` · `/mcp tools <name>` ·
+/// `/mcp on|off <name> <tool>` · `/mcp retry [<name>]`.
 fn handle_mcp(rest: &[&str], agent: &mut Agent, hub: &McpHub, mcp_base: &ToolRegistry, pal: Pal) {
     if hub.is_empty() {
         println!(
-            "{}(keine MCP-Server — .mcp.json anlegen oder --mcp-config <datei> nutzen){}",
+            "{}(no MCP servers: create a .mcp.json or use --mcp-config <file>){}",
             pal.gray, pal.reset
         );
         return;
     }
     match rest {
         [] => {
-            println!("{}MCP-Server:{}", pal.bold, pal.reset);
+            println!("{}MCP servers:{}", pal.bold, pal.reset);
             for s in &hub.servers {
                 let (mark, col) = if s.is_enabled() {
                     ("●", pal.green)
@@ -1034,26 +1131,37 @@ fn handle_mcp(rest: &[&str], agent: &mut Agent, hub: &McpHub, mcp_base: &ToolReg
                 } else {
                     ("✖", pal.red)
                 };
-                let info = match &s.error {
-                    Some(e) => format!("nicht verbunden: {e}"),
+                let info = match s.last_error() {
+                    Some(e) => format!("not connected: {e}"),
                     None => agentkit::tool_count_label(s.active_tool_count(), s.tool_count()),
                 };
                 println!("  {}{}{} {} — {}", col, mark, pal.reset, s.name(), info);
             }
             println!(
                 "{}  /mcp on <name>  ·  /mcp off <name>  ·  /mcp tools <name>  ·  \
-                 /mcp on <name> <tool>  ·  /mcp off <name> <tool>{}",
+                 /mcp on <name> <tool>  ·  /mcp off <name> <tool>  ·  /mcp retry [<name>]{}",
                 pal.gray, pal.reset
             );
         }
+        ["retry"] | ["retry", _] => {
+            let name = rest.get(1).copied();
+            match hub.retry(name) {
+                Ok(results) if results.is_empty() => {
+                    println!("{}All MCP servers are connected.{}", pal.gray, pal.reset)
+                }
+                Ok(results) => report_mcp_retries(&results, agent, hub, mcp_base, pal),
+                Err(e) => println!("{}✖ {e}{}", pal.red, pal.reset),
+            }
+        }
         ["tools", name] => match hub.find(name) {
-            None => println!("{}✖ unbekannter MCP-Server '{name}'{}", pal.red, pal.reset),
+            None => println!("{}✖ unknown MCP server '{name}'{}", pal.red, pal.reset),
             Some(s) if !s.is_connected() => println!(
-                "{}({name} ist nicht verbunden — keine Tools verfügbar){}",
+                "{}({name} is not connected, no tools available; /mcp retry {name} tries \
+                 again){}",
                 pal.gray, pal.reset
             ),
             Some(s) => {
-                println!("{}Tools von '{name}':{}", pal.bold, pal.reset);
+                println!("{}Tools of '{name}':{}", pal.bold, pal.reset);
                 for t in s.tool_names() {
                     let (mark, col) = if s.is_tool_enabled(t) {
                         ("●", pal.green)
@@ -1074,7 +1182,7 @@ fn handle_mcp(rest: &[&str], agent: &mut Agent, hub: &McpHub, mcp_base: &ToolReg
             match hub.set_enabled(name, on) {
                 Ok(_) => {
                     hub.rewire(agent, mcp_base);
-                    let state = if on { "aktiv" } else { "aus" };
+                    let state = if on { "on" } else { "off" };
                     println!("{}✓ MCP '{name}' {state}.{}", pal.green, pal.reset);
                 }
                 Err(e) => println!("{}✖ {e}{}", pal.red, pal.reset),
@@ -1090,9 +1198,9 @@ fn handle_mcp(rest: &[&str], agent: &mut Agent, hub: &McpHub, mcp_base: &ToolReg
             match hub.set_tool_enabled(name, tool, on) {
                 Ok(()) => {
                     hub.rewire(agent, mcp_base);
-                    let state = if on { "aktiv" } else { "aus" };
+                    let state = if on { "on" } else { "off" };
                     println!(
-                        "{}✓ MCP-Tool '{name}/{tool}' {state}.{}",
+                        "{}✓ MCP tool '{name}/{tool}' {state}.{}",
                         pal.green, pal.reset
                     );
                 }
@@ -1100,9 +1208,50 @@ fn handle_mcp(rest: &[&str], agent: &mut Agent, hub: &McpHub, mcp_base: &ToolReg
             }
         }
         _ => println!(
-            "{}Nutzung: /mcp [on|off <name>] [tools <name>] [on|off <name> <tool>]{}",
+            "{}Usage: /mcp [on|off <name>] [tools <name>] [on|off <name> <tool>] \
+             [retry [<name>]]{}",
             pal.yellow, pal.reset
         ),
+    }
+}
+
+/// The MCP retry before a run ([`McpHub::retry_before_run`]), stoppable with
+/// Ctrl-C like the run itself: the handshake cannot be interrupted and runs to
+/// its end, but the task then does not start. `false` = cancelled.
+fn repl_retry_before_run(agent: &mut Agent, ctx: &ReplCtx) -> bool {
+    let cancel = agentkit::new_cancel();
+    *CURRENT_CANCEL.lock().unwrap() = Some(cancel.clone());
+    let retried = ctx.hub.retry_before_run();
+    *CURRENT_CANCEL.lock().unwrap() = None;
+    report_mcp_retries(&retried, agent, ctx.hub, ctx.mcp_base, ctx.pal);
+    if !cancel.load(Ordering::Relaxed) {
+        return true;
+    }
+    // As after a cancelled run: the next Ctrl-C at the prompt counts as the first.
+    INT_COUNT.store(0, Ordering::SeqCst);
+    println!("{}⏸ Task cancelled.{}", ctx.pal.yellow, ctx.pal.reset);
+    false
+}
+
+/// Prints the results of MCP connect retries and rewires the agent when a
+/// server connected, so its tools are there from the next run on.
+fn report_mcp_retries(
+    results: &[agentkit::McpRetry],
+    agent: &mut Agent,
+    hub: &McpHub,
+    mcp_base: &ToolRegistry,
+    pal: Pal,
+) {
+    if results.iter().any(agentkit::McpRetry::connected) {
+        hub.rewire(agent, mcp_base);
+    }
+    for r in results {
+        let (mark, col) = if r.connected() {
+            ("✓", pal.green)
+        } else {
+            ("✖", pal.red)
+        };
+        println!("{col}{mark} {}{}", r.message(), pal.reset);
     }
 }
 
@@ -1179,17 +1328,31 @@ const COMMANDS: &[(&str, &str)] = &[
     ),
     (
         "/mcp",
-        "MCP-Server auflisten/umschalten (/mcp on|off <name>); Tools eines Servers \
-         auflisten (/mcp tools <name>) oder einzeln umschalten (/mcp on|off <name> <tool>)",
+        "list or switch MCP servers (/mcp on|off <name>); list the tools of one \
+         (/mcp tools <name>) or switch one (/mcp on|off <name> <tool>); connect a \
+         server that failed again (/mcp retry [<name>])",
     ),
     ("/exit", "beenden (auch /quit, Ctrl-D)"),
 ];
 
-fn help_text(p: Pal) -> String {
+fn help_text(p: Pal, custom: &[agentkit::PromptCommand]) -> String {
     let width = COMMANDS.iter().map(|(c, _)| c.len()).max().unwrap_or(0);
     let mut out = format!("{}Befehle{}\n", p.bold, p.reset);
     for (cmd, what) in COMMANDS {
         out.push_str(&format!("  {}{cmd:<width$}{}  {what}\n", p.cyan, p.reset));
+    }
+    if !custom.is_empty() {
+        out.push_str(&format!(
+            "\n{}Custom commands{} (send their prompt; /NAME args)\n",
+            p.bold, p.reset
+        ));
+    }
+    for cmd in custom {
+        let name = format!("/{}", cmd.name);
+        out.push_str(&format!(
+            "  {}{name:<width$}{}  {}\n",
+            p.cyan, p.reset, cmd.help
+        ));
     }
     out.push_str(
         "\nSonst: einfach eine Aufgabe eintippen. Ctrl-C bricht die laufende Aufgabe ab.\n\
@@ -1316,5 +1479,65 @@ mod tests {
         assert!(!input_incomplete("```rust\nfn main() {}\n```"));
         assert!(!input_incomplete("normale eingabe"));
         assert!(!input_incomplete(""));
+    }
+
+    fn prompt_cmd(name: &str) -> agentkit::PromptCommand {
+        agentkit::PromptCommand {
+            name: name.to_string(),
+            help: format!("custom {name}"),
+            template: "x".to_string(),
+            ignored_settings: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn builtins_and_aliases_shadow_custom_commands() {
+        for name in [
+            "help", "exit", "quit", "q", "ctx", "perms", "context", "graph", "fork",
+        ] {
+            assert!(is_builtin(name), "{name}");
+        }
+        assert!(!is_builtin("review"));
+        assert!(
+            !is_builtin("alles"),
+            "an argument of /context alles is no command"
+        );
+        let kept =
+            drop_shadowed_commands(vec![prompt_cmd("undo"), prompt_cmd("review")], Pal::plain());
+        assert_eq!(kept, vec![prompt_cmd("review")]);
+    }
+
+    #[test]
+    fn completion_and_help_include_custom_commands() {
+        let ws = tmp_ws("custom");
+        let custom = vec!["/review".to_string(), "/rename".to_string()];
+        let (start, found) = complete_with("/re", 3, &ws, &custom);
+        assert_eq!(start, 0);
+        assert!(found.contains(&"/reset ".to_string()), "{found:?}");
+        assert!(found.contains(&"/review ".to_string()), "{found:?}");
+        assert!(found.contains(&"/rename ".to_string()), "{found:?}");
+        assert_eq!(complete_with("/revi", 5, &ws, &custom).1, vec!["/review "]);
+        std::fs::remove_dir_all(&ws).ok();
+
+        let help = help_text(Pal::plain(), &[prompt_cmd("review")]);
+        assert!(help.contains("Custom commands"), "{help}");
+        assert!(
+            help.contains("/review") && help.contains("custom review"),
+            "{help}"
+        );
+        assert!(!help_text(Pal::plain(), &[]).contains("Custom commands"));
+    }
+
+    #[test]
+    fn a_custom_command_line_becomes_its_prompt() {
+        let mut review = prompt_cmd("review");
+        review.template = "Review $ARGUMENTS.".to_string();
+        review.ignored_settings = vec!["model".to_string()];
+        let commands = vec![review];
+        let (prompt, notice) = expand_prompt_command("/review src/a.rs", &commands).unwrap();
+        assert_eq!(prompt, "Review src/a.rs.");
+        assert!(notice.unwrap().contains("settings (model)"));
+        assert!(expand_prompt_command("/help", &commands).is_none());
+        assert!(expand_prompt_command("/reviewer", &commands).is_none());
     }
 }

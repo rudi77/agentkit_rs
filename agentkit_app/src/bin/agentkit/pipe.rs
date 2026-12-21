@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use agentkit::coding::ApproveFn;
+use agentkit::strategy::TurnSource;
 use agentkit::{
     build_task, classify_outcome, count_tokens_text, extract_json, new_cancel, Agent, ExitCode,
     McpHub, Usage, JSON_SYSTEM,
@@ -346,6 +347,18 @@ fn run_job(args: &Args, pal: Pal, task: &str, env: &JobEnv) -> JobResult {
         }
         let mut agent = built.agent;
 
+        let mut renderer = Renderer {
+            show_steps: args.steps,
+            quiet: args.print_mode || !env.interactive,
+            streaming: false,
+            pal,
+            to_stderr: clean_stdout,
+            // Preserve the original answer on stdout in filter mode.
+            md: None,
+            spinner: env.interactive,
+            stream_json: env.interactive && args.stream_json,
+        };
+
         // Cache: erst jetzt steht das Modell fest — es gehört zum Schlüssel.
         // The text cache key cannot distinguish different image payloads.
         if attempt == 1 && env.pipe.images.is_empty() {
@@ -357,7 +370,24 @@ fn run_job(args: &Args, pal: Pal, task: &str, env: &JobEnv) -> JobResult {
                     if env.interactive {
                         eprintln!("{}» Cache-Treffer ({dir}){}", pal.gray, pal.reset);
                     }
-                    return finish_job(args, hit, total, true, false);
+                    if agent.hooks.is_none() {
+                        return finish_job(args, hit, total, true, false);
+                    }
+                    // emit_single owns cached output even on a terminal.
+                    renderer.quiet = true;
+                    let (_, result, _, _, _) = run_task(
+                        agent,
+                        (task, Default::default()),
+                        &mut renderer,
+                        env.trace,
+                        TurnSource::Cached(hit),
+                        env.budget,
+                        env.cancel,
+                    );
+                    return match result {
+                        Ok(answer) => finish_job(args, answer, total, true, false),
+                        Err(reason) => rejected_job(args, &reason, total, renderer.quiet),
+                    };
                 }
                 cache_key = Some(key);
             }
@@ -384,18 +414,6 @@ fn run_job(args: &Args, pal: Pal, task: &str, env: &JobEnv) -> JobResult {
             None => {}
         }
 
-        let mut renderer = Renderer {
-            show_steps: args.steps,
-            quiet: args.print_mode || !env.interactive,
-            streaming: false,
-            pal,
-            to_stderr: clean_stdout,
-            // One-shot bleibt roh: der Unix-Filter-Kontrakt sagt zu, dass
-            // stdout die unverfälschte Antwort trägt.
-            md: None,
-            spinner: env.interactive,
-            stream_json: env.interactive && args.stream_json,
-        };
         let prompt = match &feedback {
             Some(f) => format!("{task}\n\n{f}"),
             None => task.to_string(),
@@ -413,10 +431,16 @@ fn run_job(args: &Args, pal: Pal, task: &str, env: &JobEnv) -> JobResult {
             (&prompt, env.pipe.images.clone()),
             &mut renderer,
             env.trace,
-            args.run_strategy,
+            TurnSource::Model(args.run_strategy),
             env.budget,
             env.cancel,
         );
+        let final_ = match final_ {
+            Ok(answer) => answer,
+            Err(reason) => {
+                return rejected_job(args, &reason, total, renderer.quiet);
+            }
+        };
         total.add(&usage);
         // A later step or JSON retry can depend on a fallback's answer.
         // Such a job has no single model identity for the result cache.
@@ -495,6 +519,16 @@ fn run_job(args: &Args, pal: Pal, task: &str, env: &JobEnv) -> JobResult {
         last_final.chars().take(200).collect::<String>()
     );
     JobResult::failed(ExitCode::FormatError, total)
+}
+
+fn rejected_job(args: &Args, reason: &str, usage: Usage, quiet: bool) -> JobResult {
+    // Keep the diagnostic that distinguishes an aborted check from a negative verdict.
+    if args.check {
+        eprintln!("{}", fehlschlag_meldung(reason, false, true));
+    } else if quiet {
+        eprintln!("[ERROR] {reason}");
+    }
+    JobResult::failed(ExitCode::GeneralError, usage)
 }
 
 /// Checks a structured answer: valid JSON that matches the schema (if any).
@@ -797,7 +831,16 @@ pub(super) fn run_patch(
     );
     let mut kopie = args.clone();
     kopie.workspace = wt.path().to_string_lossy().to_string();
-    let r = match oneshot_result(&kopie, pal, stdin_ctx, trace) {
+    let hooks = match agentkit::WorkspaceHooks::start_session(&kopie.workspace) {
+        Ok(hooks) => hooks,
+        Err(e) => {
+            eprintln!("[ERROR] Could not start hook session: {e}");
+            return ExitCode::GeneralError;
+        }
+    };
+    let result = oneshot_result(&kopie, pal, stdin_ctx, trace);
+    hooks.session_end();
+    let r = match result {
         Ok(r) => r,
         Err(code) => return code,
     };

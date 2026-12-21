@@ -976,6 +976,46 @@ fn konsens_versuch(
 }
 
 #[test]
+fn repo_map_opt_in_reaches_both_work_swarm_templates() {
+    // Keep the opt-in local to this test so concurrent tests see the defaults.
+    if std::env::var("AGENTKIT_REPO_MAP").as_deref() != Ok("1") {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "repo_map_opt_in_reaches_both_work_swarm_templates",
+            ])
+            .env("AGENTKIT_REPO_MAP", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+    for (template, a, b) in [
+        ("discovery", "explorer-a", "explorer-b"),
+        ("review", "reviewer-a", "reviewer-b"),
+    ] {
+        let ws = workspace(&format!("map_{template}"));
+        let llm = konsens_versuch(
+            template,
+            (a, b),
+            None,
+            true,
+            tool_ctx(&ws),
+            Arc::new(WorkStore::in_memory()),
+            &ws,
+        );
+        for id in [a, b] {
+            assert_eq!(
+                llm.sicht_of(id).1,
+                erwartete_werkzeuge(&["repo_map"]),
+                "{id}"
+            );
+        }
+        std::fs::remove_dir_all(&ws).unwrap();
+    }
+}
+
+#[test]
 fn sicht_der_mitglieder_in_der_vorlage_discovery() {
     let ws = workspace("sicht_discovery");
     let llm = konsens_versuch(

@@ -7,6 +7,7 @@
 use std::path::{Path, PathBuf};
 
 use super::TuiCommand;
+use crate::PromptCommand;
 
 /// Beschreibung eines eingebauten Slash-Befehls für Autocomplete und `/help`.
 #[derive(Clone, Copy)]
@@ -19,6 +20,9 @@ pub struct SlashSpec {
     /// sofort auszuführen (für Befehle, die typischerweise ein Argument erwarten).
     pub needs_arg: bool,
 }
+
+/// Names `App::handle_slash` answers that [`BUILTIN_SLASH`] does not list.
+pub const TUI_ALIASES: &[&str] = &["ctx", "keys", "quit", "perms"];
 
 /// Alle eingebauten Slash-Befehle des TUI in geordneter Reihenfolge.
 pub const BUILTIN_SLASH: &[SlashSpec] = &[
@@ -66,8 +70,8 @@ pub const BUILTIN_SLASH: &[SlashSpec] = &[
     },
     SlashSpec {
         name: "mcp",
-        args: "",
-        desc: "MCP-Server und Tools verwalten (F2)",
+        args: "[retry [name]]",
+        desc: "Manage MCP servers and tools (F2); retry connects failed servers",
         needs_arg: false,
     },
     SlashSpec {
@@ -250,6 +254,7 @@ impl AutocompletePopup {
 pub fn compute_popup(
     before_cursor: &str,
     extra_commands: &[TuiCommand],
+    prompt_commands: &[PromptCommand],
     workspace_files: &[String],
 ) -> Option<AutocompletePopup> {
     // 1) Slash-Befehl: nur wenn die gesamte Eingabe mit `/` beginnt und noch
@@ -257,7 +262,7 @@ pub fn compute_popup(
     if let Some(rest) = before_cursor.strip_prefix('/') {
         if !rest.contains(char::is_whitespace) {
             let query = rest.to_ascii_lowercase();
-            let items = filter_slash(&query, extra_commands);
+            let items = filter_slash(&query, extra_commands, prompt_commands);
             if !items.is_empty() {
                 return Some(AutocompletePopup {
                     kind: PopupKind::Slash,
@@ -294,9 +299,18 @@ pub fn compute_popup(
     None
 }
 
-/// Filtert eingebaute und Frontend-Slash-Befehle: Präfix-Treffer zuerst, dann
-/// Teilstring-Treffer.
-fn filter_slash(query: &str, extra_commands: &[TuiCommand]) -> Vec<PopupItem> {
+/// Filters built-in, frontend and custom slash commands: prefix matches first,
+/// then substring matches.
+fn filter_slash(
+    query: &str,
+    extra_commands: &[TuiCommand],
+    prompt_commands: &[PromptCommand],
+) -> Vec<PopupItem> {
+    // A typed alias (`/quit`) is a complete command: no popup, so Enter sends
+    // it as typed and no custom command (`/quit-now`) takes its place.
+    if TUI_ALIASES.contains(&query) {
+        return Vec::new();
+    }
     let mut prefix: Vec<PopupItem> = Vec::new();
     let mut contains: Vec<PopupItem> = Vec::new();
 
@@ -345,7 +359,39 @@ fn filter_slash(query: &str, extra_commands: &[TuiCommand]) -> Vec<PopupItem> {
         }
     }
 
+    // A command whose template takes arguments completes to `/name ` and waits
+    // for them, like a built-in with `needs_arg`.
+    for cmd in prompt_commands {
+        let lower = cmd.name.to_ascii_lowercase();
+        let takes_args = cmd.takes_arguments();
+        let item = PopupItem {
+            label: format!("/{}", cmd.name),
+            hint: if takes_args { "<args>" } else { "" }.to_string(),
+            desc: cmd.help.clone(),
+            insert: if takes_args {
+                format!("/{} ", cmd.name)
+            } else {
+                format!("/{}", cmd.name)
+            },
+            complete_only: takes_args,
+        };
+        if query.is_empty() || lower.starts_with(query) {
+            prefix.push(item);
+        } else if lower.contains(query) || cmd.help.to_ascii_lowercase().contains(query) {
+            contains.push(item);
+        }
+    }
+
     prefix.extend(contains);
+    // The command named exactly comes first: Enter on `/un` runs a custom
+    // `/un`, not the built-in `/undo` it is a prefix of.
+    if let Some(i) = prefix
+        .iter()
+        .position(|item| item.label[1..].eq_ignore_ascii_case(query))
+    {
+        let exact = prefix.remove(i);
+        prefix.insert(0, exact);
+    }
     prefix
 }
 

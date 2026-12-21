@@ -732,6 +732,10 @@ pub struct Agent {
     pub max_steps: usize,
     pub token_budget: usize,
     pub parallel_tools: bool,
+    /// The history. Replacing or editing it between runs is fine for the
+    /// report of the context record (it recounts at the start of each run);
+    /// to make the next record send the whole history again, use
+    /// [`Agent::adopt_history`].
     pub memory: ShortTermMemory,
     /// Basis-Wartezeit (ms) zwischen Stream-Retries; verdoppelt sich pro Versuch
     /// (exponentieller Backoff gegen Rate-Limits/transiente Netzfehler). Tests
@@ -758,6 +762,11 @@ pub struct Agent {
     /// jeden zu tun ist (ACP: der Editor schließt die Verbindung). Der Kern
     /// ruft sie nie von sich aus auf.
     pub on_session_end: Option<SessionEndFn>,
+    /// The `user_prompt` and `stop` hooks of this agent's turns, run by
+    /// [`crate::run_with_strategy`]. `None` = none; [`crate::build_coding_agent`]
+    /// sets them when a hook file is loaded. Sub-agents, swarm members and
+    /// work items keep `None`: they have no turns of a user.
+    pub hooks: Option<crate::hooks::WorkspaceHooks>,
     /// Geteilter Lauf-Kontext (aktiver Bus/Cancel) — von Tools wie `task` gelesen.
     run: RunHandle,
     /// Wie viele Nachrichten schon als Kontext-Datensatz auf dem Bus lagen
@@ -770,6 +779,12 @@ pub struct Agent {
     /// sie sind oft der größte feste Posten und blieben sonst in jedem Schritt
     /// erneut im Trace stehen.
     traced_tools: u64,
+    /// Token counts of the first `tallied_messages` messages, for the report
+    /// in the context record without ctxman. Starts over at the start of every
+    /// run and whenever the record sends the whole history again.
+    traced_tally: crate::app::HistoryTally,
+    /// How many messages `traced_tally` holds.
+    tallied_messages: usize,
     /// Usage of the agent's own `complete()` calls (compaction of `memory`)
     /// that is not on the bus yet; see [`Agent::complete_usage_melden`].
     complete_usage: Vec<Usage>,
@@ -870,6 +885,8 @@ impl Agent {
     /// und Kontext nicht auseinanderlaufen. Ein aus dem Snapshot fortgesetzter
     /// Kontext hat den Verlauf bereits; dort wird nichts nachgespielt.
     pub fn adopt_history(&mut self, memory: ShortTermMemory) {
+        // A new history: the next context record sends all of it.
+        self.traced_messages = 0;
         self.verlauf().uebernehmen(memory);
     }
 
@@ -885,10 +902,18 @@ impl Agent {
         // Eigener Griff aufs Modell: die Sicht auf den Verlauf borgt `self` ganz.
         let llm = Arc::clone(&self.llm);
         let meter = UsageMeter::new(llm.as_ref());
-        let bewegt = self.verlauf().verdichten_jetzt(&meter, hint);
+        let compacted = self.verlauf().verdichten_jetzt(&meter, hint);
         // No event sink here: the next run emits it (see `complete_usage`).
         self.complete_usage.extend(meter.into_usage());
-        bewegt
+        if compacted {
+            self.tools.context_reset();
+            // Only unmanaged compaction rewrites the history. With ctxman
+            // the next record can still send just the new messages.
+            if !self.context_managed() {
+                self.traced_messages = 0;
+            }
+        }
+        compacted
     }
 
     /// Verwaltet ctxman den Kontext (`--ctx`)? Dann rendert **er** die
@@ -915,6 +940,7 @@ impl Agent {
     /// sehen.
     pub fn reset_conversation(&mut self) -> Result<(), String> {
         self.traced_messages = 0;
+        self.tools.context_reset();
         self.verlauf().zuruecksetzen()
     }
 
@@ -938,6 +964,7 @@ impl Agent {
         match self.memory.rewind_to_turn(turn) {
             Some(entfernt) => {
                 self.traced_messages = 0;
+                self.tools.context_reset();
                 if self.verlauf().neu_aufbauen().is_err() {
                     return RewindOutcome::ContextManaged;
                 }
@@ -1079,6 +1106,10 @@ impl Agent {
         self.run.set(bus, cancel.cloned());
         self.run.prepare_input(cancel, self.max_steps);
         self.run.reset_background();
+        // `memory` is a public field: between runs anyone may have rewritten
+        // it. One full count per run keeps the report of the context record
+        // right; within the run the history only grows or is rewritten here.
+        self.tallied_messages = 0;
         let mut pruefpflicht = Pruefpflicht::neu(self.verify_before_final, self.run.clone());
         pruefpflicht.roles = self.tools.verification.clone();
 
@@ -1108,6 +1139,15 @@ impl Agent {
             for text in messages {
                 if stopped(cancel) {
                     return self.abbrechen("during message delivery".into(), &[], &mut on_event);
+                }
+                // Check corrections on the worker, before recall or either history sees them.
+                if let Some(Err(reason)) = self.hooks.as_ref().map(|h| h.user_prompt(&text, cancel))
+                {
+                    // A plan driver needs the flag to distinguish cancellation from quoted text.
+                    if let Some(cancel) = cancel {
+                        cancel.store(true, Ordering::Relaxed);
+                    }
+                    return self.abbrechen(reason, &[], &mut on_event);
                 }
                 let composed = self.with_turn_context(&text);
                 self.verlauf().add_user(&composed);
@@ -1233,6 +1273,7 @@ impl Agent {
         self.complete_usage.extend(meter.into_usage());
         if verdichtet {
             stand.gemessen = 0;
+            self.tools.context_reset();
             // The history was rewritten: the next context record has to send
             // all of it. The length alone is not reliable: if the compacted
             // history grows past its old length before the next record, the
@@ -1836,11 +1877,25 @@ impl Agent {
             0
         };
         self.traced_messages = gesamt;
+        // Without ctxman the report counts only the messages that are new
+        // since the previous record of this run; the older ones are in the
+        // tally. With ctxman the report comes from its segments instead.
+        if !self.context_managed() {
+            if ab == 0 || self.tallied_messages > gesamt {
+                self.tallied_messages = 0;
+            }
+            if self.tallied_messages == 0 {
+                self.traced_tally = Default::default();
+            }
+            self.traced_tally
+                .add(&self.memory.messages[self.tallied_messages..]);
+            self.tallied_messages = gesamt;
+        }
         let mut payload = json!({
             "messages_from": ab,
             "messages_total": gesamt,
             "messages": &self.memory.messages[ab..],
-            "report": crate::context_report(self),
+            "report": crate::app::context_report_counted(self, &self.traced_tally),
         });
         if let Some(step) = step {
             payload["step"] = json!(step);
@@ -2087,7 +2142,7 @@ fn consume_stream<F: FnMut(AgentEvent)>(
         if let Some(thinking) = delta.thinking.filter(|t| !t.is_empty()) {
             on_event(AgentEvent::new(
                 THINKING_DELTA,
-                EventData::ThinkingDelta(thinking),
+                EventData::thinking_delta(thinking),
             ));
         }
         if let Some(text) = delta.content {
@@ -2311,9 +2366,12 @@ impl AgentBuilder {
             memory,
             turn_context: None,
             on_session_end: None,
+            hooks: None,
             run: self.run_handle.unwrap_or_default(),
             traced_messages: 0,
             traced_tools: 0,
+            traced_tally: Default::default(),
+            tallied_messages: 0,
             complete_usage: Vec::new(),
             prompt_images: crate::PromptImages::default(),
         }
