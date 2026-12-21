@@ -74,6 +74,7 @@ pub struct SwarmBuilder {
     max_runtime: Option<Duration>,
     max_idle: Duration,
     vote_window: Duration,
+    turn_timeout: Option<Duration>,
     agent_bus: Option<EventBus>,
 }
 
@@ -92,6 +93,7 @@ impl SwarmBuilder {
             max_runtime: None,
             max_idle: DEFAULT_MAX_IDLE,
             vote_window: DEFAULT_VOTE_WINDOW,
+            turn_timeout: None,
             agent_bus: None,
         }
     }
@@ -151,6 +153,19 @@ impl SwarmBuilder {
         self
     }
 
+    /// Upper bound for a single member turn. Without it (the default) a turn
+    /// may run as long as it needs.
+    ///
+    /// A turn that exceeds the limit is cancelled cooperatively, exactly like
+    /// a shutdown: the agent stops at its next cancel check, so a blocking
+    /// tool call finishes first unless it reads the cancel flag itself. The
+    /// turn is reported as `TurnCompleted { success: false, timed_out: true }`;
+    /// the member stays in the swarm and processes its next message normally.
+    pub fn turn_timeout(mut self, limit: Duration) -> Self {
+        self.turn_timeout = Some(limit);
+        self
+    }
+
     /// Gemeinsamer Bus für die [`agentkit::AgentEvent`]s aller Agenten
     /// (Events sind mit `source` = Agent-ID getaggt). Ohne Angabe wird ein
     /// frischer Bus angelegt.
@@ -202,6 +217,7 @@ impl Swarm {
             max_runtime,
             max_idle,
             vote_window,
+            turn_timeout,
             agent_bus,
         } = self.builder;
 
@@ -266,8 +282,17 @@ impl Swarm {
             let turn_seq = turn_seq.clone();
             match std::thread::Builder::new()
                 .name(format!("swarm-{id}"))
-                .spawn(move || actor_loop(agent, rx, ctx, actor_stop, agent_bus, turn_seq))
-            {
+                .spawn(move || {
+                    actor_loop(
+                        agent,
+                        rx,
+                        ctx,
+                        actor_stop,
+                        agent_bus,
+                        turn_seq,
+                        turn_timeout,
+                    )
+                }) {
                 Ok(handle) => handles.push((id, handle)),
                 Err(e) => {
                     // Bereits gestartete Actors kontrolliert beenden lassen UND auf

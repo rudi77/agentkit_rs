@@ -210,7 +210,11 @@ pub(crate) fn completion_loop(rx: Receiver<SwarmMessage>, setup: CompletionSetup
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        if let Some(msg) = eingang {
+        // An expired vote window decides before anything that arrived after
+        // its deadline: a late withdrawal must not undo a decision that was
+        // already due. The late message is dropped like one after the decision.
+        let window_expired = frist.is_some_and(|f| Instant::now() >= f);
+        if let Some(msg) = eingang.filter(|_| !window_expired) {
             match msg.kind {
                 MessageKind::Proposal => {
                     // Quorum 0 ist ohne Votes erfüllt — das Proposal schließt den
@@ -267,22 +271,39 @@ pub(crate) fn completion_loop(rx: Receiver<SwarmMessage>, setup: CompletionSetup
                         .ok()
                         .and_then(|v| v["zustimmung"].as_bool())
                         .unwrap_or(false);
-                    if approve && !entry.1.contains(&msg.from) {
-                        entry.1.push(msg.from.clone());
-                        if let Some(p) = protokoll
-                            .lock()
-                            .unwrap()
+                    // A member's latest vote on a proposal counts: a rejection
+                    // after an approval withdraws it. Possible only until the
+                    // decision; after `SwarmCompleted` this loop is gone.
+                    let had_approved = entry.1.contains(&msg.from);
+                    if approve != had_approved {
+                        let mut protokoll = protokoll.lock().unwrap();
+                        let outcome = protokoll
                             .iter_mut()
-                            .find(|p| Some(&p.id) == msg.correlation_id.as_ref())
-                        {
-                            p.approvals.push(msg.from.clone());
+                            .find(|p| Some(&p.id) == msg.correlation_id.as_ref());
+                        if approve {
+                            entry.1.push(msg.from.clone());
+                            if let Some(p) = outcome {
+                                p.approvals.push(msg.from.clone());
+                            }
+                        } else {
+                            entry.1.retain(|a| a != &msg.from);
+                            if let Some(p) = outcome {
+                                p.approvals.retain(|a| a != &msg.from);
+                            }
                         }
                     }
                     waehler.insert(msg.from.clone());
-                    // Quorum erreicht: NICHT sofort abschließen, sondern die
-                    // Abstimmungsfrist starten (siehe `vote_window`).
-                    if entry.1.len() >= required_approvals && frist.is_none() {
-                        frist = Some(Instant::now() + vote_window);
+                    // Quorum reached: do NOT complete at once, start the vote
+                    // window instead (see `vote_window`). A withdrawal that
+                    // leaves no proposal at quorum stops the window; the next
+                    // approval to reach quorum starts a new one.
+                    if proposals
+                        .values()
+                        .any(|(_, a)| a.len() >= required_approvals)
+                    {
+                        frist.get_or_insert_with(|| Instant::now() + vote_window);
+                    } else {
+                        frist = None;
                     }
                 }
                 // Andere Arten landen hier nicht (Tools senden nur Proposal/Vote
@@ -442,6 +463,195 @@ mod tests {
         budget.refund();
         assert!(!budget.exhausted(), "es ist wieder Budget frei");
         assert!(budget.try_consume());
+    }
+
+    fn vote(id: &str, from: &str, proposal: &str, approve: bool) -> SwarmMessage {
+        let mut msg = nachricht(id, from, MessageKind::Vote, Some(proposal));
+        msg.content = format!(r#"{{"zustimmung":{approve}}}"#);
+        msg
+    }
+
+    /// Runs the completion loop with quorum 1 and the given vote window.
+    /// Returns the completion reason (`None` if none within `wait`) and the
+    /// proposal record.
+    fn decide(
+        input: Vec<SwarmMessage>,
+        member_count: usize,
+        vote_window: Duration,
+        wait: Duration,
+    ) -> (Option<CompletionReason>, Vec<ProposalOutcome>) {
+        let input = input.into_iter().map(|m| (Duration::ZERO, m)).collect();
+        let (reason, record, _) = decide_timed(input, member_count, vote_window, wait);
+        (reason, record)
+    }
+
+    /// Like `decide`, but each message is sent after its delay (counted from
+    /// the previous send). Also returns the time from the first send to the
+    /// completion.
+    fn decide_timed(
+        input: Vec<(Duration, SwarmMessage)>,
+        member_count: usize,
+        vote_window: Duration,
+        wait: Duration,
+    ) -> (
+        Option<CompletionReason>,
+        Vec<ProposalOutcome>,
+        Option<Duration>,
+    ) {
+        let (tx, rx) = sync_channel(16);
+        let bus = SwarmEventBus::new();
+        let events = bus.subscribe();
+        let stop = Arc::new(AtomicBool::new(false));
+        let record = Arc::new(Mutex::new(Vec::new()));
+        let setup = CompletionSetup {
+            policy: CompletionPolicy::Consensus {
+                required_approvals: 1,
+            },
+            stop: stop.clone(),
+            swarm_bus: bus,
+            dead_letters: Arc::new(Mutex::new(Vec::new())),
+            protokoll: record.clone(),
+            vote_window,
+            member_count,
+        };
+        let thread = std::thread::spawn(move || completion_loop(rx, setup));
+        let started = Instant::now();
+        for (delay, msg) in input {
+            std::thread::sleep(delay);
+            tx.send(msg).unwrap();
+        }
+        let (reason, elapsed) = match events.recv_timeout(wait) {
+            Ok(SwarmEvent::SwarmCompleted { reason }) => (Some(reason), Some(started.elapsed())),
+            _ => (None, None),
+        };
+        stop.store(true, Ordering::SeqCst);
+        thread.join().unwrap();
+        let record = record.lock().unwrap().clone();
+        (reason, record, elapsed)
+    }
+
+    /// A rejection after an approval withdraws it: the proposal falls below
+    /// quorum and the vote window must not decide for it.
+    #[test]
+    fn withdrawn_approval_does_not_complete_the_swarm() {
+        let (reason, record) = decide(
+            vec![
+                nachricht("msg-2", "a", MessageKind::Proposal, None),
+                vote("msg-3", "b", "msg-2", true),
+                vote("msg-4", "b", "msg-2", false),
+            ],
+            3,
+            Duration::from_millis(100),
+            Duration::from_millis(600),
+        );
+        assert_eq!(reason, None);
+        assert!(record[0].approvals.is_empty(), "{record:?}");
+    }
+
+    /// Approving again after a withdrawal restores the approval, and the
+    /// vote window starts anew with the reapproval: the decision comes a
+    /// full window after it, not at the first window's deadline.
+    #[test]
+    fn approval_after_withdrawal_counts_again() {
+        let window = Duration::from_millis(400);
+        let later = Duration::from_millis(250);
+        let (reason, record, elapsed) = decide_timed(
+            vec![
+                (
+                    Duration::ZERO,
+                    nachricht("msg-2", "a", MessageKind::Proposal, None),
+                ),
+                (Duration::ZERO, vote("msg-3", "b", "msg-2", true)),
+                (later, vote("msg-4", "b", "msg-2", false)),
+                (Duration::ZERO, vote("msg-5", "b", "msg-2", true)),
+            ],
+            3,
+            window,
+            Duration::from_secs(5),
+        );
+        // First window would end at 400 ms; the restarted one at 650 ms.
+        let elapsed = elapsed.expect("no decision");
+        assert!(
+            elapsed >= later + window - Duration::from_millis(50),
+            "decided after {elapsed:?}: the window did not restart"
+        );
+        match reason {
+            Some(CompletionReason::Consensus {
+                proposal,
+                approvals,
+            }) => {
+                assert_eq!(proposal.id, "msg-2");
+                assert_eq!(approvals, 1);
+            }
+            other => panic!("expected consensus, got {other:?}"),
+        }
+        assert_eq!(record[0].approvals, vec!["b".to_string()]);
+        assert!(record[0].accepted);
+    }
+
+    /// A withdrawal that arrives after the vote window expired cannot undo
+    /// the decision that was already due.
+    #[test]
+    fn withdrawal_after_the_deadline_does_not_undo_the_decision() {
+        let (reason, record, _) = decide_timed(
+            vec![
+                (
+                    Duration::ZERO,
+                    nachricht("msg-2", "a", MessageKind::Proposal, None),
+                ),
+                (Duration::ZERO, vote("msg-3", "b", "msg-2", true)),
+                // Window 30 ms, withdrawal at 70 ms: inside the loop's 100 ms
+                // receive wait, after the deadline.
+                (
+                    Duration::from_millis(70),
+                    vote("msg-4", "b", "msg-2", false),
+                ),
+            ],
+            3,
+            Duration::from_millis(30),
+            Duration::from_secs(5),
+        );
+        match reason {
+            Some(CompletionReason::Consensus { proposal, .. }) => {
+                assert_eq!(proposal.id, "msg-2");
+            }
+            other => panic!("expected consensus, got {other:?}"),
+        }
+        assert_eq!(record[0].approvals, vec!["b".to_string()]);
+    }
+
+    /// A member moves its approval to a rival proposal: the withdrawn
+    /// approval no longer counts towards the winner.
+    #[test]
+    fn moved_approval_changes_the_winner() {
+        let (reason, record) = decide(
+            vec![
+                nachricht("msg-2", "a", MessageKind::Proposal, None),
+                nachricht("msg-3", "b", MessageKind::Proposal, None),
+                vote("msg-4", "c", "msg-2", true),
+                vote("msg-5", "d", "msg-2", true),
+                vote("msg-6", "c", "msg-2", false),
+                vote("msg-7", "c", "msg-3", true),
+                vote("msg-8", "e", "msg-3", true),
+            ],
+            // Six members: not everyone answers, the window decides.
+            6,
+            Duration::from_millis(200),
+            Duration::from_secs(5),
+        );
+        match reason {
+            Some(CompletionReason::Consensus {
+                proposal,
+                approvals,
+            }) => {
+                assert_eq!(proposal.id, "msg-3");
+                assert_eq!(approvals, 2);
+            }
+            other => panic!("expected consensus, got {other:?}"),
+        }
+        let first = record.iter().find(|p| p.id == "msg-2").unwrap();
+        assert_eq!(first.approvals, vec!["d".to_string()]);
+        assert!(!first.accepted);
     }
 
     #[test]

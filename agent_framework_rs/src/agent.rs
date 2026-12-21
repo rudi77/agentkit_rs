@@ -1293,7 +1293,12 @@ impl Agent {
             }
         };
 
-        if self.parallel_tools && aufrufe.len() > 1 {
+        // An order-sensitive tool in the batch makes the whole batch run in
+        // call order (see `ToolRegistry::declare_sequential`).
+        let parallel = self.parallel_tools
+            && aufrufe.len() > 1
+            && !aufrufe.iter().any(|a| tools.is_sequential(&a.name));
+        if parallel {
             std::thread::scope(|scope| {
                 let handles: Vec<_> = aufrufe
                     .iter()
@@ -2061,6 +2066,45 @@ mod tests {
             .build();
         agent.run("check");
         assert!(!agent.run_handle().geprueft());
+    }
+
+    #[test]
+    fn sequential_tool_runs_its_batch_in_call_order() {
+        use std::sync::Mutex;
+
+        let order = Arc::new(Mutex::new(Vec::new()));
+        let mut tools = ToolRegistry::new();
+        let slow_order = order.clone();
+        tools.add("slow", "", json!({}), move |_| {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+            slow_order.lock().unwrap().push("slow");
+            Ok("ok".into())
+        });
+        let fast_order = order.clone();
+        tools.add("fast", "", json!({}), move |_| {
+            fast_order.lock().unwrap().push("fast");
+            Ok("ok".into())
+        });
+        for (sequential, expected) in [(false, ["fast", "slow"]), (true, ["slow", "fast"])] {
+            let mut tools = tools.clone();
+            if sequential {
+                tools.declare_sequential("fast");
+            }
+            order.lock().unwrap().clear();
+            let llm = Arc::new(crate::testing::FakeLlm::new(vec![
+                vec![
+                    Chunk::tool(0, "a", "slow", "{}"),
+                    Chunk::tool(1, "b", "fast", "{}"),
+                ],
+                vec![Chunk::text("done")],
+            ]));
+            let mut agent = Agent::builder(llm)
+                .tools(tools)
+                .parallel_tools(true)
+                .build();
+            agent.run("go");
+            assert_eq!(*order.lock().unwrap(), expected, "sequential={sequential}");
+        }
     }
 
     #[test]
