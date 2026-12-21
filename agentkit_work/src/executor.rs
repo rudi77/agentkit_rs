@@ -314,6 +314,218 @@ pub trait AgentExecutor: Sync {
     fn approve_verify_command(&self, _command: &str) -> Result<(), String> {
         Err("dieser Executor kann keine Freigabe einholen".to_string())
     }
+
+    /// Runs the second agent of a `VerificationPolicy::PeerReview` and
+    /// returns its final answer; [`parse_peer_verdict`] reads the verdict from
+    /// it. The reviewer's events go to `on_event`, like those of
+    /// [`AgentExecutor::execute`]: the runner forwards them as
+    /// `WorkProgress::Agent` (trace, `--steps`) and reads a stop from them.
+    ///
+    /// `Err(message)` means the reviewer could not be started at all (setup
+    /// error), which the runner treats like a verification command that does
+    /// not start: the run stops, and the next `work run` releases the item.
+    /// A reviewer that started and then failed (model error, step limit)
+    /// returns `Ok` with the sentinel answer of the agent loop; that answer
+    /// carries no verdict and therefore rejects the attempt.
+    ///
+    /// The default refuses: an executor that cannot start a reviewer must not
+    /// let an item pass without one.
+    fn peer_review(
+        &self,
+        _req: &PeerReviewRequest,
+        _on_event: &mut dyn FnMut(&AgentEvent),
+    ) -> Result<String, String> {
+        Err("this executor cannot run a peer review".to_string())
+    }
+}
+
+/// The one line a peer reviewer must end its answer with to approve.
+pub const PEER_VERDICT_APPROVED: &str = "VERDICT: APPROVED";
+/// The one line a peer reviewer must end its answer with to reject.
+pub const PEER_VERDICT_REJECTED: &str = "VERDICT: REJECTED";
+const PEER_VERDICT_PREFIX: &str = "VERDICT:";
+
+/// What the reviewer of a `VerificationPolicy::PeerReview` gets: one prompt
+/// and the place to read from. Built by [`PeerReviewRequest::build`] from the
+/// attempt that is under review.
+pub struct PeerReviewRequest {
+    pub prompt: String,
+    /// The workspace of the reviewed attempt (its worktree under Git
+    /// isolation), so the reviewer reads exactly the files the author left.
+    pub workspace: String,
+    /// Extra read-only roots, the same as the author's
+    /// ([`AgentWorkPackage::read_roots`]).
+    pub read_roots: Vec<String>,
+    pub max_steps: u32,
+}
+
+impl PeerReviewRequest {
+    /// The review brief for the attempt `attempt_id` of `pkg.item`: the item,
+    /// its acceptance criteria word for word, the author's summary and the
+    /// artifacts of this attempt. It holds no conversation of the author, so
+    /// the reviewer judges the result and does not redo the work.
+    ///
+    /// `artifacts_dir` is the attempt's artifact directory as the author's
+    /// `work_artifact` tool saw it (`WorkToolCtx::artifacts_dir`): relative
+    /// to the workspace, or absolute under Git isolation, where the worktree
+    /// does not contain it. The journal stores artifact paths relative to the
+    /// project directory (`artifacts/W-1/A-1/…`); the brief names them below
+    /// `artifacts_dir` so that `read_file` finds them from the workspace.
+    ///
+    /// `diff` is the change of the item branch under Git isolation, already
+    /// formatted and capped by the runner; `None` without Git isolation,
+    /// where the attempt has no branch of its own to compare.
+    pub fn build(
+        state: &WorkState,
+        pkg: &AgentWorkPackage,
+        attempt_id: &str,
+        author_summary: &str,
+        artifacts_dir: &std::path::Path,
+        diff: Option<&str>,
+    ) -> Self {
+        let item = &pkg.item;
+        let mut prompt = String::new();
+        writeln!(
+            prompt,
+            "You are the peer reviewer of attempt '{attempt_id}' of work item '{}' ({}).\n",
+            item.id, item.title
+        )
+        .unwrap();
+        prompt.push_str(
+            "You do not see the author's conversation, only this brief and the files in the \
+             workspace. You cannot change anything: write tools and the shell are blocked. \
+             Judge whether the result meets the acceptance criteria; do not redo the work.\n\n",
+        );
+        prompt.push_str("## Work item\n\n");
+        prompt.push_str(item.description.trim());
+        prompt.push_str("\n\n## Acceptance criteria\n\n");
+        if item.acceptance_criteria.is_empty() {
+            prompt.push_str("None defined. Judge the result on its technical merits.\n\n");
+        } else {
+            for crit in &item.acceptance_criteria {
+                writeln!(prompt, "- {crit}").unwrap();
+            }
+            prompt.push('\n');
+        }
+        prompt.push_str("## Author's summary\n\n");
+        prompt.push_str(author_summary.trim());
+        prompt.push_str("\n\n## Artifacts of this attempt\n\n");
+        let mut artifacts: Vec<_> = state
+            .artifacts
+            .values()
+            .filter(|a| a.attempt_id == attempt_id)
+            .filter(|a| a.kind != crate::model::ArtifactKind::GitCommit)
+            .collect();
+        artifacts.sort_by_key(|a| id_order(&a.id));
+        if artifacts.is_empty() {
+            prompt.push_str("None recorded. Inspect the workspace instead.\n\n");
+        } else {
+            prompt.push_str("Read these files with 'read_file'; do not guess their content.\n\n");
+            for artifact in artifacts {
+                let path = artifact_path_below(artifacts_dir, &artifact.rel_path);
+                writeln!(prompt, "- `{path}`: {}", artifact.summary).unwrap();
+            }
+            prompt.push('\n');
+        }
+        if let Some(diff) = diff {
+            prompt.push_str(
+                "## Changes of this attempt\n\nYour workspace holds these changes; the diff \
+                 shows which lines the item changed.\n\n",
+            );
+            prompt.push_str(diff);
+            prompt.push('\n');
+        }
+        write!(
+            prompt,
+            "## Your answer\n\n\
+             Explain your assessment criterion by criterion. Then end your answer with exactly \
+             one of these two lines, nothing after it:\n\n\
+             {PEER_VERDICT_APPROVED}\n{PEER_VERDICT_REJECTED}\n\n\
+             For a rejection, say above that line what is missing: the author gets it as \
+             feedback for the next attempt. An answer with any other last line, or with more \
+             than one verdict line, counts as a rejection.\n"
+        )
+        .unwrap();
+        let mut read_roots = pkg.read_roots.clone();
+        if artifacts_dir.is_absolute() {
+            let root = artifacts_dir.to_string_lossy().to_string();
+            if !read_roots.contains(&root) {
+                read_roots.push(root);
+            }
+        }
+        PeerReviewRequest {
+            prompt,
+            workspace: pkg.workspace.clone(),
+            read_roots,
+            max_steps: pkg.max_steps,
+        }
+    }
+}
+
+/// Where a journal artifact path (`artifacts/W-1/A-1/x.md`, relative to the
+/// project directory) lies below `artifacts_dir`, with `/` as separator.
+pub(crate) fn artifact_path_below(artifacts_dir: &std::path::Path, rel_path: &str) -> String {
+    let below = rel_path.strip_prefix("artifacts/").unwrap_or(rel_path);
+    artifacts_dir
+        .join(below)
+        .to_string_lossy()
+        .replace('\\', "/")
+}
+
+/// Verdict of a peer reviewer, read strictly from its final answer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PeerVerdict {
+    /// `reason` is the text above the verdict line, `None` when empty.
+    Approved {
+        reason: Option<String>,
+    },
+    Rejected {
+        reason: String,
+    },
+}
+
+/// Reads the verdict from a peer reviewer's answer. Strict on purpose: the
+/// last non-empty line must be exactly [`PEER_VERDICT_APPROVED`] or
+/// [`PEER_VERDICT_REJECTED`] (surrounding whitespace aside), and no other
+/// line may start with `VERDICT:`. Everything else, including the failure
+/// sentinels of the agent loop, is a rejection: an unclear answer must not
+/// let an unreviewed result through.
+pub fn parse_peer_verdict(answer: &str) -> PeerVerdict {
+    let lines: Vec<&str> = answer.lines().map(str::trim).collect();
+    let last = lines.iter().rposition(|l| !l.is_empty());
+    let verdict_lines = lines
+        .iter()
+        .filter(|l| l.starts_with(PEER_VERDICT_PREFIX))
+        .count();
+    // The reason lands in the journal and in the next attempt's work package;
+    // a whole review essay would crowd out everything else there.
+    let reason_above = |idx: usize| agentkit::truncate(lines[..idx].join("\n").trim(), 2000);
+    match last {
+        Some(idx) if verdict_lines == 1 && lines[idx] == PEER_VERDICT_APPROVED => {
+            let reason = reason_above(idx);
+            PeerVerdict::Approved {
+                reason: (!reason.is_empty()).then_some(reason),
+            }
+        }
+        Some(idx) if verdict_lines == 1 && lines[idx] == PEER_VERDICT_REJECTED => {
+            let reason = reason_above(idx);
+            PeerVerdict::Rejected {
+                reason: if reason.is_empty() {
+                    "The peer reviewer rejected the result without a reason.".to_string()
+                } else {
+                    reason
+                },
+            }
+        }
+        _ => PeerVerdict::Rejected {
+            reason: format!(
+                "The peer review gave no valid verdict (expected '{PEER_VERDICT_APPROVED}' or \
+                 '{PEER_VERDICT_REJECTED}' as the only verdict line, at the end). Its answer \
+                 began: {}",
+                agentkit::truncate(answer.trim(), 300)
+            ),
+        },
+    }
 }
 
 /// Führt einen Versuch über einen echten, frisch gebauten agentkit-Agenten aus.
@@ -396,6 +608,15 @@ impl AgentExecutor for CodingAgentExecutor {
         // Item bearbeiten können), DANN die vom Aufrufer durchgereichten
         // Tools (z. B. `swarm`/Graph aus agentkit_app) — so bekommt der
         // Work-Agent beides, ohne dass dieses Crate `agentkit_app` kennt.
+        // Counted before `store` and `ctx` move into the tool closure.
+        let attempt_key_base = self.agent_setup.as_ref().map(|_| {
+            store
+                .snapshot()
+                .attempts
+                .values()
+                .filter(|a| a.work_item_id == pkg.item.id && a.id != ctx.attempt_id)
+                .count()
+        });
         let caller_extra = self.extra_tools.clone();
         let extra_tools: ExtraTools = Arc::new(move |reg, ectx: &ExtraToolCtx| {
             register_work_tools(reg, store.clone(), ctx.clone());
@@ -456,11 +677,18 @@ impl AgentExecutor for CodingAgentExecutor {
             self.approve.clone(),
             Arc::new(McpHub::empty()),
         );
+        // A work item's task is no prompt of a user: `user_prompt` and `stop`
+        // stay with the session that started the run. The tool hooks stay.
+        agent.hooks = None;
         if let Some(setup) = &self.agent_setup {
-            // `previous_failures` sind die BISHERIGEN Fehlversuche dieses Items;
-            // dieser Versuch ist also der nächste. Damit ist der Schlüssel
-            // eindeutig, ohne dass der Executor den Attempt-Zähler kennen muss.
-            let schluessel = format!("{}-{}", pkg.item.id, pkg.previous_failures.len() + 1);
+            // One key per attempt: the number of this item's EARLIER attempts
+            // plus one. Not `previous_failures`: an attempt whose synchronous
+            // check was interrupted (crash, Ctrl-C during a peer review) ends
+            // `Succeeded` without failure or verdict and is released, so the
+            // next attempt would reuse its key and reload the author's old
+            // conversation instead of starting fresh.
+            let earlier = attempt_key_base.unwrap_or_default();
+            let schluessel = format!("{}-{}", pkg.item.id, earlier + 1);
             // Das LLM reicht der Executor mit: `Agent::llm` ist privat, und der
             // Aufrufer soll es nicht ein zweites Mal bauen müssen.
             setup(&mut agent, &mut mcp_base, &schluessel, self.llm.clone());
@@ -525,6 +753,56 @@ impl AgentExecutor for CodingAgentExecutor {
                 .unwrap_or_else(|p| std::panic::resume_unwind(p))
         });
         Ok(response)
+    }
+
+    /// A fresh agent with the system prompt of the built-in `reviewer` role.
+    /// It runs as under `--dry-run`, which replaces every writing tool and
+    /// the shell with a no-op: the prompt asks for a read-only review, this
+    /// makes sure of it. It gets neither the work tools nor the caller's
+    /// extra tools, so it cannot touch the journal or start a swarm.
+    fn peer_review(
+        &self,
+        req: &PeerReviewRequest,
+        on_event: &mut dyn FnMut(&AgentEvent),
+    ) -> Result<String, String> {
+        let system = builtin_roles()
+            .into_iter()
+            .find(|r| r.name == "reviewer")
+            .map(|r| r.system)
+            .unwrap_or_default();
+        let allow_read: Vec<String> = self
+            .allow_read
+            .iter()
+            .chain(&req.read_roots)
+            .cloned()
+            .collect();
+        let cfg = CodingAgentConfig {
+            workspace: &req.workspace,
+            strategy: Strategy::React,
+            max_steps: req.max_steps as usize,
+            skills: None,
+            agents: None,
+            agents_only: false,
+            protect_paths: &self.protect_paths,
+            allow_read: &allow_read,
+            memory: None,
+            subagents: false,
+            system: Some(&system),
+            tool_system: None,
+            verify: false,
+            shell_timeout: self.shell_timeout,
+            dry_run: true,
+            helper_ctx_budget: None,
+            extra_tools: None,
+            project_instructions: self.project_instructions,
+        };
+        let (mut agent, ..) = build_coding_agent(
+            self.llm.clone(),
+            &cfg,
+            self.approve.clone(),
+            Arc::new(McpHub::empty()),
+        );
+        Ok(agent.run_cb(&req.prompt, Some(&self.cancel), |ev| on_event(&ev)))
     }
 
     /// Dieselben zwei Schranken wie für `run_shell` des Agenten: `--dry-run`

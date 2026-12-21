@@ -83,7 +83,7 @@ agentkit --version
 agentkit --demo "Was ist 17 + 25?"     # netzfreier Demo-Modus, kein API-Key nötig
 ```
 
-Fertige Release-Binaries (Windows & Linux) hängen an den GitHub-Releases; siehe `INSTALL.md`.
+Prebuilt release binaries (Linux, Windows, macOS) are attached to the GitHub releases; see `INSTALL.md`.
 
 > **Features:** `pdf` schaltet das `read-pdf`-Kommando und das `read_pdf`-Werkzeug frei; `tui`
 > das Terminal-UI. Ohne diese Features fehlen die jeweiligen Funktionen.
@@ -255,8 +255,8 @@ Optionen. Die eingebauten Werkzeuge:
 | Werkzeug | Was es tut | Rückfrage? |
 |---|---|---|
 | `list_files` | Verzeichnisinhalt auflisten | nein |
-| `glob_files` | Dateien per Muster finden (`**/*.py`) | nein |
-| `grep` | Dateiinhalte per Regex durchsuchen (`pfad:zeile: text`) | nein |
+| `glob_files` | Find files by pattern (`**/*.py`). Inside a Git repository, files Git ignores (`.gitignore`) are skipped; `include_ignored: true` lists them too. | nein |
+| `grep` | Search file contents by regex (`path:line: text`). Skips the same files as `glob_files`; `include_ignored: true` searches them too. | nein |
 | `read_file` | Textdatei lesen; mit `von`/`bis` nur diesen Zeilenbereich (nummeriert). Ein erneutes Lesen derselben unveränderten Datei wird im Ergebnis vermerkt. | nein |
 | `read_pdf` | Text aus einer PDF extrahieren (Feature `pdf`) | nein |
 | `write_file` | Datei schreiben/überschreiben | ja* |
@@ -333,6 +333,10 @@ Einstellungen mit denselben Schlüsseln wie ein Profil (siehe [Profile](#16-prof
 darunter ist der System-Prompt. Aufruf mit `agentkit run NAME` oder über einen Symlink
 (`ln -s "$(which agentkit)" ~/bin/NAME`, dann `cat log | NAME`). Details stehen im
 [README](../README.md#unix-werkzeug---tools---check---schema---each--co).
+In the REPL and TUI the same file also works as a slash command, `/NAME args` (see
+[section 17](#17-repl-befehle-und-tui-tasten)), but its text plays a different part there:
+`agentkit run NAME` uses it as the system prompt and leaves `$ARGUMENTS` as it is, `/NAME args`
+sends it as a task and fills `$ARGUMENTS`.
 
 ### Exit-Codes
 
@@ -377,7 +381,7 @@ beendet die Optionen (danach ist alles wörtlicher Auftrag, auch wenn es mit `-`
 | `--provider P` | `auto` \| `azure` \| `openai` \| `anthropic` \| `demo` (Default `auto`) |
 | `--demo` | Demo-Modus erzwingen (netzfrei) |
 | `--max-steps N` | max. Schleifen-Schritte (Default 600) |
-| `--hooks FILE` | Hook-Datei (JSON) laden — Shell-Kommandos vor/nach den Coding-Werkzeugen (siehe [Hooks](#hooks)); `~/.agentkit/hooks.json` wird immer geladen |
+| `--hooks FILE` | Load a hook file (JSON): shell commands around tool calls, prompts and sessions (see [Hooks](#hooks)); `~/.agentkit/hooks.json` is always loaded |
 | `--token-limit N` | Verbrauchs-Budget: Auftrag abbrechen, sobald die **gemessenen** Tokens (Ein- + Ausgabe, alle Agenten zusammen) N übersteigen → Exit 1 |
 | `--no-subagents` | das `task`-Werkzeug deaktivieren |
 | `--swarm` | das `swarm`-Tool dazugeben: der Agent kann zur Laufzeit einen Schwarm aus mehreren Agenten bilden. Ohne die Option ist es aus, weil sein Schema in jedem Modellaufruf Tokens kostet; dauerhaft an mit `"swarm": true` in `config.json` oder im Profil, `--no-swarm` hebt das für einen Lauf auf |
@@ -934,9 +938,9 @@ bindet.
   (nach der Wirkung, die ein Werkzeug deklariert; ohne Angabe nach seinem Namen) und
   protokolliert nur, was versucht wurde. Gut zum
   gefahrlosen Ausprobieren eines Auftrags.
-- **Hooks:** eigene Shell-Kommandos vor und nach jedem Datei-/Shell-/Git-Werkzeug — für
-  Formatter und Linter nach jeder Änderung oder eine Policy vor jedem Befehl. Details im
-  Abschnitt [Hooks](#hooks) unten.
+- **Hooks:** your own shell commands before and after each tool call, before each prompt,
+  after each answer and at the start and end of a session — for a formatter and linter after
+  every change or a policy before every command. Details in the section [Hooks](#hooks) below.
 - **Web access (`web_fetch`, opt-in):** off by default. With `AGENTKIT_WEB_FETCH=1` or
   `"web_fetch": true` in `config.json` the agent gets the `web_fetch` tool: one GET of a
   public `http://` or `https://` URL. Each fetch asks for approval like a shell command (shown
@@ -1040,38 +1044,65 @@ Reihenfolge geprüft; die erste, die entscheidet, gewinnt:
 
 ### Hooks
 
-Hooks sind Shell-Kommandos, die agentkit **vor** oder **nach** einem Werkzeug-Aufruf
-ausführt. Das Modell muss davon nichts wissen: formatieren, prüfen oder sperren passiert im
-Werkzeug selbst.
+Hooks run shell commands when a session begins or ends, before a prompt, after an
+answer and around tool calls. For example, a prompt policy can block a request before
+the model sees it or a cached answer is returned.
+
+Hooks run without approval in the current workspace. Keep scripts in a directory you
+control. A relative path such as `./log.sh` lets the workspace supply the program.
+This Bash example assumes you installed your scripts in `~/.agentkit` and have
+Python 3, Cargo and `notify-send` available. Only run project build tools in projects
+you trust.
 
 ```json
 {
+  "session_start": [{"command": "~/.agentkit/log.sh start"}],
+  "user_prompt": [{"command": "python3 ~/.agentkit/prompt_policy.py"}],
   "pre_tool": [
     {"matcher": "run_shell", "command": "python3 ~/.agentkit/policy.py"}
   ],
   "post_tool": [
     {"matcher": "write_file|edit_file", "command": "cargo fmt && cargo clippy -q", "timeout": 120}
-  ]
+  ],
+  "stop": [{"command": "notify-send 'agentkit is done'"}],
+  "session_end": [{"command": "~/.agentkit/log.sh end"}]
 }
 ```
 
-- **`matcher`** ist ein regulärer Ausdruck auf den ganzen Werkzeugnamen; ohne `matcher` gilt
-  der Hook für alle Werkzeuge. `timeout` ist in Sekunden angegeben (Standard: 60).
-- Das Kommando läuft im Arbeitsverzeichnis (`-w`), in derselben Shell wie `run_shell`, und
-  bekommt `AGENTKIT_HOOK_EVENT`, `AGENTKIT_TOOL`, `AGENTKIT_TOOL_ARGS` (JSON) und nach dem
-  Aufruf `AGENTKIT_TOOL_RESULT`.
-- **Exit 0** heißt: alles in Ordnung. **Exit 2** vor dem Aufruf verhindert ihn; der Agent
-  bekommt die Ausgabe des Hooks als Begründung. Exit 2 nach dem Aufruf hängt die Ausgabe ans
-  Ergebnis, etwa Lint-Fehler, die der Agent dann behebt. **Jeder andere Exit-Code** gilt als
-  defekter Hook: das Werkzeug läuft trotzdem, und im Ergebnis steht ein Vermerk. Die Codes
-  sind dieselben wie bei Claude Code.
-- Geladen werden `~/.agentkit/hooks.json` und die Datei aus `--hooks FILE` (oder
-  `AGENTKIT_HOOKS`). Eine Datei im Projekt wird **nicht** automatisch geladen: Ein Hook
-  führt Code ohne Rückfrage aus, und ein fremdes Repository soll das nicht über eine Datei
-  auslösen können.
-- Hooks gelten für die Coding-Werkzeuge (Dateien, Shell, Git) des Haupt-Agenten, der
-  Sub-Agenten, der Schwarm-Mitglieder und der Work-Items. MCP- und Graph-Werkzeuge laufen
-  ohne Hooks. `agentkit config show` zeigt, wie viele Hooks aktiv sind.
+| Event | When | Extra variables | Exit 2 |
+|---|---|---|---|
+| `pre_tool` | before a tool call | `AGENTKIT_TOOL`, `AGENTKIT_TOOL_ARGS` (JSON) | the tool does not run; the agent gets the hook's output as the reason |
+| `post_tool` | after a tool call | as `pre_tool`, plus `AGENTKIT_TOOL_RESULT` | the output is appended to the result, for example lint errors the agent then fixes |
+| `user_prompt` | before a model call or cache hit for a user turn | `AGENTKIT_PROMPT` | blocks the turn and reports the hook's reason (exit 1 for a one-shot run) |
+| `stop` | after an answer, including a cached answer | `AGENTKIT_ANSWER` | shows a warning |
+| `session_start` | when a session begins | — | shows a warning |
+| `session_end` | when a session ends | — | shows a warning |
+
+- agentkit loads `~/.agentkit/hooks.json` and the file specified by `--hooks FILE` or
+  `AGENTKIT_HOOKS`. It never searches the repository for hook files. Run
+  `agentkit config show` to see how many hooks are active.
+- Commands use the same shell as `run_shell` (Bash or Windows PowerShell).
+  agentkit creates a missing workspace for hooks. With `--patch` all hooks run in the
+  temporary copy, and the diff includes changes made by both session hooks.
+  Every hook receives `AGENTKIT_HOOK_EVENT`. Prompt, answer and result variables contain
+  the first 8,000 characters, with embedded NULs replaced by U+FFFD.
+- `matcher` is a regular expression on the whole tool name. Omit it to match every
+  supported tool. A matcher on a non-tool event invalidates the file. Tool hooks cover
+  coding, MCP and graph tools wherever available, including demo agents, sub-agents,
+  swarm members and work items. MCP hooks use the calling session's workspace.
+- Exit 0 means success. A command that fails to start, exceeds its `timeout` (default
+  60 seconds) or exits with a code other than 0 or 2 allows the operation to continue.
+  The tool result carries a note, or agentkit warns on stderr for other events.
+  Cancelling a pending prompt or pre-tool check prevents the prompt or call from proceeding.
+- Rejected prompts stay out of conversation history and the REPL history file.
+  The TUI still displays submitted input and keeps it in its in-memory input history.
+  `-p` reports the reason on stderr, ACP sends a message before returning `cancelled`,
+  and `mcp-serve` includes the reason in the tool error. A failed or cancelled turn
+  does not trigger `stop`.
+- A session spans one REPL, TUI, one-shot invocation (including `--each`), `mcp-serve`
+  process or ACP editor session. The deadline for `--timeout` includes `session_end`.
+  A forced exit can skip or interrupt that hook. Sub-agents, swarm members and work
+  items have no user turns of their own.
 
 ---
 
@@ -1371,6 +1402,36 @@ Arbeitsverzeichnis. JSON-Profile bleiben gültig.
 | `/fork` | wie `/rewind`, sichert den bisherigen Ast vorher als Session-Datei |
 | `/mcp` | List MCP servers; `/mcp on\|off <name>` switches one; `/mcp tools <name>` lists its tools, `/mcp on\|off <name> <tool>` switches one of them; `/mcp retry [<name>]` connects servers that failed at start again |
 | `/exit` | beenden (auch `/quit`, `Ctrl-D`) |
+| `/NAME [args]` | own command from `~/.agentkit/commands/NAME.md` or an enabled plugin: sends its prompt text as a task |
+
+**Own commands as slash commands.** Every command file with prompt text (see
+[Unix-Werkzeug-Optionen](#unix-werkzeug-optionen) and [Profile](#16-profile)) is also a slash command in
+the REPL and TUI. `/review src/lib.rs` sends the text below the frontmatter as a task;
+`$ARGUMENTS` in it becomes `src/lib.rs`, and without the placeholder the arguments are appended
+after a blank line.
+
+```markdown
+---
+description: Review a file for bugs
+---
+Review $ARGUMENTS for bugs. List each finding with file and line.
+```
+
+- The text is a task here, not a system prompt as with `agentkit run NAME`: write it as an
+  instruction to the agent. A readable `system_file` wins over the text below the frontmatter,
+  as with `agentkit run`; only a regular file is read.
+- Only the prompt counts. The settings of the frontmatter (`model`, `tools`, `mcp`, …) do not
+  change a running session, so a command cannot widen tools or approvals halfway through. The
+  session names the skipped settings when the command runs; they apply with `agentkit run NAME`.
+- While a plan waits for approval, a custom command never approves or discards it: its prompt
+  counts as a remark on the plan.
+- With `--tools` the session loads nothing installed, so plugin commands are left out; own
+  commands stay.
+- A built-in slash command wins on a name clash (`/help`, `/undo`, …). The session warns once at
+  start.
+- `/help`, Tab completion (REPL) and the `/` popup (TUI) list the own commands.
+- A command without prompt text (only settings, like the `coding` plugin's) stays
+  `agentkit run NAME` only.
 
 **`/export`** gibt den Gesprächsverlauf als Markdown aus — nach Zügen gegliedert, mit
 Tool-Aufrufen, deren Argumenten und Ergebnissen. Ohne Dateinamen erscheint eine
@@ -1462,6 +1523,37 @@ im Task-Container mitgeliefertes `AGENTS.md` die Läufe nicht unvergleichbar mac
 > Dateinamens, den jedes Projekt zusätzlich zu seiner ohnehin vorhandenen `AGENTS.md`
 > pflegen müsste. **`AGENTKIT.md` wird nicht mehr gelesen** — vorhandene Dateien
 > umbenennen.
+
+#### `AGENTS.md` in subdirectories
+
+A subdirectory can carry its own `AGENTS.md` (for example `frontend/AGENTS.md` in a
+monorepo). It is not read at start. The first time the agent reads or lists a path below
+that directory, agentkit appends the file to that tool result, once. Several levels come
+outermost first. The note names the file; its rules apply below that directory and take
+precedence over the `AGENTS.md` of every enclosing directory, the workspace one included,
+where they conflict.
+
+- A first write or edit below that directory is not executed: it fails with the
+  instructions as its message, and the agent repeats it if the instructions allow it.
+- After `/clear`, a rewind or a compaction the file is shown again with the next read.
+- Only `AGENTS.md` is read, never `CLAUDE.md`.
+- `grep` and `glob_files` do not trigger it.
+- Directories such as `node_modules`, `target` or `.git` are skipped, and so are
+  directories outside the workspace (`--add-dir`, `--allow-read`).
+- The front matter of a nested file is ignored: guardrails (`deny`/`allow`) come only from
+  the global and the workspace file.
+- A symlink that leads out of the workspace, a file that is not a regular file and a file
+  over 8 MiB are never shown.
+- At most 4,000 characters of one file are shown; the note tells the agent where to read
+  the rest.
+- It is off with `--no-project-instructions` and with an own `--system`, like the prose of
+  the workspace file.
+- To turn it off on its own, set `AGENTKIT_NESTED_INSTRUCTIONS=0`, permanently in the
+  `env` block of `~/.agentkit/config.json`:
+
+```json
+"env": { "AGENTKIT_NESTED_INSTRUCTIONS": "0" }
+```
 
 ### Leitplanken (`deny`/`allow`)
 
@@ -1712,6 +1804,10 @@ werden direkt im Fenster beantwortet, ohne das Modell zu fragen. Es ist bewusst 
 `/clear` und `/exit` haben eigene Tasten, MCP hat das F2-Panel. Alles, was nicht in der
 Liste steht, geht als normale Frage an den Agenten; ein Tippfehler wie `/toosl` wird
 also beantwortet statt abgewiesen.
+
+Own commands (`/NAME args`, see [above](#17-repl-befehle-und-tui-tasten)) work in the TUI as
+in the REPL: the `/` popup and `/help` list them, and a built-in TUI command of the same name
+wins.
 
 Auch **`--session FILE` wirkt im TUI**: der Verlauf wird beim Start geladen und nach
 jedem Zug gespeichert — eine TUI-Sitzung überlebt damit das Schließen des Fensters.

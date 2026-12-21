@@ -3521,6 +3521,225 @@ fn git_tools_work_in_subdirectory_repo() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+// ------------------------------------------- glob_files/grep and .gitignore
+
+fn git_in(dir: &std::path::Path, args: &[&str]) {
+    let out = std::process::Command::new("git")
+        .arg("-C")
+        .arg(dir)
+        .args(["-c", "user.email=test@example.com", "-c", "user.name=Test"])
+        .args(args)
+        .output()
+        .expect("git runs");
+    assert!(out.status.success(), "git {args:?}: {out:?}");
+}
+
+/// A repository with nested rules, a negation, an ignored folder, a tracked
+/// file that an ignore pattern matches and an untracked file that none
+/// matches. Every file contains `NEEDLE`.
+fn gitignore_repo(name: &str) -> (std::path::PathBuf, ToolRegistry) {
+    let dir = std::env::temp_dir().join(format!("agentkit_gi_{name}_{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    let files = [
+        (".gitignore", "*.log\n!keep.log\nbuild/\n# NEEDLE\n"),
+        ("src/.gitignore", "*.tmp\n# NEEDLE\n"),
+        ("src/main.rs", "NEEDLE\n"),
+        ("src/cache.tmp", "NEEDLE\n"),
+        ("app.log", "NEEDLE\n"),
+        ("keep.log", "NEEDLE\n"),
+        ("tracked.log", "NEEDLE\n"),
+        ("build/out.txt", "NEEDLE\n"),
+        ("new.txt", "NEEDLE\n"),
+    ];
+    for (path, text) in files {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, text).unwrap();
+    }
+    git_in(&dir, &["init", "-q"]);
+    git_in(
+        &dir,
+        &["add", ".gitignore", "src/.gitignore", "src/main.rs"],
+    );
+    // Tracked means in the index; no commit, so no signing or commit hooks
+    // from the developer's global configuration take part.
+    git_in(&dir, &["add", "-f", "tracked.log"]);
+    let mut reg = ToolRegistry::new();
+    CodingTools::new(dir.to_str().unwrap(), false).register(&mut reg, None);
+    (dir, reg)
+}
+
+/// The file paths in a `glob_files` or `grep` result, sorted.
+fn result_paths(result: &str) -> Vec<String> {
+    let mut paths: Vec<String> = result
+        .lines()
+        .map(|line| line.split(':').next().unwrap().to_string())
+        .collect();
+    paths.sort();
+    paths
+}
+
+/// Git decides: nested `.gitignore` files and negation apply, tracked files
+/// stay visible although a pattern matches them, untracked files that no
+/// pattern matches are found. Both tools see the same files.
+#[test]
+fn glob_and_grep_skip_files_git_ignores() {
+    let (dir, reg) = gitignore_repo("skip");
+    let expected = vec![
+        ".gitignore",
+        "keep.log",
+        "new.txt",
+        "src/.gitignore",
+        "src/main.rs",
+        "tracked.log",
+    ];
+    let glob = reg.call("glob_files", json!({"pattern": "**/*"})).unwrap();
+    assert_eq!(result_paths(&glob), expected, "{glob}");
+    let grep = reg.call("grep", json!({"pattern": "NEEDLE"})).unwrap();
+    assert_eq!(result_paths(&grep), expected, "{grep}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn include_ignored_brings_back_the_files_git_ignores() {
+    let (dir, reg) = gitignore_repo("include");
+    let args = |tool: &str| match tool {
+        "glob_files" => json!({"pattern": "**/*", "include_ignored": true}),
+        _ => json!({"pattern": "NEEDLE", "include_ignored": true}),
+    };
+    for tool in ["glob_files", "grep"] {
+        let result = reg.call(tool, args(tool)).unwrap();
+        let paths = result_paths(&result);
+        for ignored in ["app.log", "build/out.txt", "src/cache.tmp"] {
+            assert!(paths.contains(&ignored.to_string()), "{tool}: {result}");
+        }
+        assert_eq!(paths.len(), 9, "{tool}: {result}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A search below the repository root applies the same rules; a root that is
+/// ignored itself was named on purpose and is searched unfiltered.
+#[test]
+fn gitignore_applies_below_the_root_and_not_to_an_ignored_root() {
+    let (dir, reg) = gitignore_repo("subdir");
+    let src = reg
+        .call("grep", json!({"pattern": "NEEDLE", "path": "src"}))
+        .unwrap();
+    assert_eq!(
+        result_paths(&src),
+        vec!["src/.gitignore", "src/main.rs"],
+        "{src}"
+    );
+    let build = reg
+        .call("glob_files", json!({"pattern": "**/*", "path": "build"}))
+        .unwrap();
+    assert_eq!(result_paths(&build), vec!["build/out.txt"], "{build}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A file force-added below an ignored root does not make the root count as
+/// not ignored: the root is still searched unfiltered.
+#[test]
+fn a_tracked_file_below_an_ignored_root_keeps_it_unfiltered() {
+    let (dir, reg) = gitignore_repo("ignored_root_tracked");
+    std::fs::write(dir.join("build/keep.txt"), "NEEDLE\n").unwrap();
+    git_in(&dir, &["add", "-f", "build/keep.txt"]);
+    let build = reg
+        .call("glob_files", json!({"pattern": "**/*", "path": "build"}))
+        .unwrap();
+    assert_eq!(
+        result_paths(&build),
+        vec!["build/keep.txt", "build/out.txt"],
+        "{build}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A tracked file replaced by a folder in the work tree is listed by Git as a
+/// file; the ignore rules still apply inside the folder.
+#[test]
+fn a_tracked_file_replaced_by_a_folder_stays_filtered() {
+    let (dir, reg) = gitignore_repo("typechange");
+    std::fs::write(dir.join("config"), "NEEDLE\n").unwrap();
+    git_in(&dir, &["add", "config"]);
+    std::fs::remove_file(dir.join("config")).unwrap();
+    std::fs::create_dir(dir.join("config")).unwrap();
+    std::fs::write(dir.join("config/secret.log"), "NEEDLE\n").unwrap();
+    std::fs::write(dir.join("config/ok.txt"), "NEEDLE\n").unwrap();
+    let grep = reg
+        .call("grep", json!({"pattern": "NEEDLE", "glob": "config/**/*"}))
+        .unwrap();
+    assert_eq!(result_paths(&grep), vec!["config/ok.txt"], "{grep}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Git lists a nested repository as one entry; its files stay searchable.
+#[test]
+fn files_of_a_nested_repository_stay_visible() {
+    let (dir, reg) = gitignore_repo("nested");
+    let nested = dir.join("vendor/lib");
+    std::fs::create_dir_all(&nested).unwrap();
+    std::fs::write(nested.join("lib.rs"), "NEEDLE\n").unwrap();
+    git_in(&nested, &["init", "-q"]);
+    let grep = reg
+        .call("grep", json!({"pattern": "NEEDLE", "glob": "vendor/**/*"}))
+        .unwrap();
+    assert_eq!(result_paths(&grep), vec!["vendor/lib/lib.rs"], "{grep}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Outside a Git work tree nothing changes: a `.gitignore` there is not read.
+#[test]
+fn without_a_repository_gitignore_is_not_applied() {
+    let dir = std::env::temp_dir().join(format!("agentkit_gi_norepo_{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let inside_a_repo = std::process::Command::new("git")
+        .arg("-C")
+        .arg(&dir)
+        .args(["rev-parse", "--is-inside-work-tree"])
+        .output()
+        .is_ok_and(|out| out.status.success());
+    if inside_a_repo {
+        // The temp directory belongs to a repository on this machine; the
+        // case under test cannot be set up here.
+        std::fs::remove_dir_all(&dir).ok();
+        return;
+    }
+    std::fs::write(dir.join(".gitignore"), "*.log\n").unwrap();
+    std::fs::write(dir.join("app.log"), "NEEDLE\n").unwrap();
+    let mut reg = ToolRegistry::new();
+    CodingTools::new(dir.to_str().unwrap(), false).register(&mut reg, None);
+    let grep = reg.call("grep", json!({"pattern": "NEEDLE"})).unwrap();
+    assert_eq!(result_paths(&grep), vec!["app.log"], "{grep}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The Git filter runs without approval, so the repository configuration must
+/// not start a program through it (same hardening as the `git_*` tools).
+#[cfg(unix)]
+#[test]
+fn gitignore_filter_starts_no_program_from_the_repo_config() {
+    let (dir, reg) = gitignore_repo("fsmonitor");
+    let marker = dir.join("STARTED");
+    let mut config = std::fs::OpenOptions::new()
+        .append(true)
+        .open(dir.join(".git/config"))
+        .unwrap();
+    use std::io::Write;
+    let touch = format!("touch '{}'", marker.display());
+    writeln!(config, "[core]\n\tfsmonitor = \"{touch}; false\"").unwrap();
+    writeln!(config, "\tpager = \"{touch}; cat\"").unwrap();
+    drop(config);
+    let grep = reg.call("grep", json!({"pattern": "NEEDLE"})).unwrap();
+    assert!(grep.contains("src/main.rs"), "{grep}");
+    // The filter ran: without it the ignored `app.log` would be listed too.
+    assert!(!grep.contains("app.log"), "{grep}");
+    assert!(!marker.exists(), "git started a program from .git/config");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 // ---------------------------------------------------------- Kontext-Report
 
 /// `/context`-Datenbasis ohne ctxman: der Report gruppiert die
@@ -8930,4 +9149,89 @@ fn abgeschnittene_grosse_tool_argumente_bleiben_gueltiges_json() {
     assert!(gespeichert.len() < 20_000);
     let v: Value = serde_json::from_str(gespeichert).expect("gültiges JSON");
     assert!(v["truncated_arguments"].is_string());
+}
+
+/// Issue #277: a subdirectory's `AGENTS.md` reaches the agent with the first
+/// tool result below it, but only where the workspace file's prose would:
+/// not under `--no-project-instructions` and not under an own `--system`.
+#[test]
+fn nested_agents_md_follows_the_project_instructions() {
+    let dir = std::env::temp_dir().join(format!("agentkit_nested_wiring_{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub").join("AGENTS.md"), "NESTED RULE").unwrap();
+    std::fs::write(dir.join("sub").join("a.txt"), "alpha").unwrap();
+    let ws = dir.to_str().unwrap();
+
+    let read = |system: Option<&str>, project_instructions: bool| {
+        let cfg = agentkit::CodingAgentConfig {
+            workspace: ws,
+            strategy: Strategy::Plain,
+            max_steps: 4,
+            skills: None,
+            agents: None,
+            agents_only: false,
+            protect_paths: &[],
+            allow_read: &[],
+            memory: None,
+            subagents: false,
+            system,
+            tool_system: None,
+            verify: false,
+            shell_timeout: 5,
+            dry_run: false,
+            extra_tools: None,
+            helper_ctx_budget: None,
+            project_instructions,
+        };
+        let (agent, ..) = agentkit::build_coding_agent(
+            Arc::new(FakeLlm::new(vec![])),
+            &cfg,
+            Arc::new(|_: &str| true),
+            Arc::new(agentkit::McpHub::empty()),
+        );
+        agent
+            .tools
+            .call("read_file", serde_json::json!({"path": "sub/a.txt"}))
+            .unwrap()
+    };
+
+    // Unless someone turned it off in the environment of this test run.
+    if std::env::var_os(agentkit::NESTED_INSTRUCTIONS_ENV).is_none() {
+        assert!(read(None, true).contains("NESTED RULE"));
+    }
+    assert!(!read(None, false).contains("NESTED RULE"));
+    assert!(!read(Some("own instructions"), true).contains("NESTED RULE"));
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Issue #277: after `/clear` (and a rewind or compaction) the note may be
+/// gone from the context, so the next read below the directory brings it
+/// back.
+#[test]
+fn nested_agents_md_comes_back_after_a_conversation_reset() {
+    let dir = std::env::temp_dir().join(format!("agentkit_nested_reset_{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub").join("AGENTS.md"), "NESTED RULE").unwrap();
+    std::fs::write(dir.join("sub").join("a.txt"), "alpha").unwrap();
+    let mut tools = agentkit::ToolRegistry::new();
+    agentkit::CodingTools::new(dir.to_str().unwrap(), false)
+        .with_nested_instructions(true)
+        .register(&mut tools, None);
+    let mut agent = agentkit::Agent::new(Arc::new(FakeLlm::new(vec![])), tools);
+    let read = |agent: &agentkit::Agent| {
+        agent
+            .tools
+            .call("read_file", serde_json::json!({"path": "sub/a.txt"}))
+            .unwrap()
+    };
+
+    assert!(read(&agent).contains("NESTED RULE"));
+    assert!(!read(&agent).contains("NESTED RULE"));
+    agent.reset_conversation().unwrap();
+    assert!(read(&agent).contains("NESTED RULE"));
+
+    std::fs::remove_dir_all(&dir).ok();
 }

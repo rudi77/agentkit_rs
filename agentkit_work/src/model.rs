@@ -310,14 +310,16 @@ pub enum CompletionReason {
     AwaitingVerification,
 }
 
-/// Wie ein Work Item vor dem Abschluss geprüft wird (§10 des Konzepts, Phase
-/// 5a/5b). Standard ist `None` — der Versuch selbst schließt das Item ab, wie
-/// bisher.
+/// How a work item is checked before it completes (§10 of the concept,
+/// phases 5a/5b). The default is `None`: the attempt itself completes the
+/// item.
 ///
-/// `Composite` und `PeerReview` aus §10 sind bewusst NICHT enthalten: keine
-/// der beiden hätte heute einen Erzeuger (Guidelines §4, YAGNI) —
-/// `agentkit_work/README.md` begründet das im Abschnitt „Verifikation" im
-/// Detail.
+/// Two kinds of policy exist. The SYNCHRONOUS checks (`AutomatedTests`,
+/// `PeerReview` and a `Composite` of them) resolve inside the attempt that
+/// produced the result, so after a restart an item waiting on one of them
+/// can only be the trace of a crash (`recovery`). The GATES
+/// (`IndependentAgent`, `HumanApproval`) wait for a verdict from outside the
+/// attempt and may legitimately stay open across restarts.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum VerificationPolicy {
@@ -341,6 +343,65 @@ pub enum VerificationPolicy {
     IndependentAgent,
     /// Ein Mensch gibt frei (`agentkit work approve|reject`).
     HumanApproval,
+    /// A second agent reviews the result right after the attempt, inside the
+    /// same attempt (`runner::run_peer_review`): it gets the item, its
+    /// acceptance criteria, the author's summary and the artifacts, works
+    /// read-only (write tools and the shell are blocked) and must end its
+    /// answer with the line `VERDICT: APPROVED` or `VERDICT: REJECTED`. Any
+    /// other ending counts as a rejection. Unlike `IndependentAgent` no
+    /// review item is created: the review is one more step of the attempt,
+    /// like a test command.
+    PeerReview,
+    /// All listed checks must pass, run in list order; the first rejection
+    /// rejects the attempt and skips the rest. Only synchronous checks
+    /// (`AutomatedTests`, `PeerReview`) may be listed, at least one, no
+    /// nesting ([`VerificationPolicy::validate`]). A gate inside a composite
+    /// would wait outside the attempt after the synchronous checks passed,
+    /// and the journal could not tell that wait from a crash in the middle of
+    /// the checks.
+    Composite(Vec<VerificationPolicy>),
+}
+
+impl VerificationPolicy {
+    /// The synchronous checks this policy runs inside the attempt, in order:
+    /// the policy itself for `AutomatedTests`/`PeerReview`, the members of a
+    /// `Composite`, nothing for `None` and the gates.
+    pub fn sync_checks(&self) -> &[VerificationPolicy] {
+        match self {
+            VerificationPolicy::AutomatedTests { .. } | VerificationPolicy::PeerReview => {
+                std::slice::from_ref(self)
+            }
+            VerificationPolicy::Composite(checks) => checks,
+            VerificationPolicy::None
+            | VerificationPolicy::IndependentAgent
+            | VerificationPolicy::HumanApproval => &[],
+        }
+    }
+
+    /// Checks the shape of a `Composite`: not empty, only `AutomatedTests`
+    /// and `PeerReview` as members. Every other policy is valid as it is.
+    /// `state::apply` calls this for every new item, so no journal holds a
+    /// composite the runner could not resolve.
+    pub fn validate(&self) -> Result<(), String> {
+        let VerificationPolicy::Composite(checks) = self else {
+            return Ok(());
+        };
+        if checks.is_empty() {
+            return Err("a composite verification needs at least one check".to_string());
+        }
+        for check in checks {
+            if !matches!(
+                check,
+                VerificationPolicy::AutomatedTests { .. } | VerificationPolicy::PeerReview
+            ) {
+                return Err(
+                    "a composite verification may only list automated_tests and peer_review"
+                        .to_string(),
+                );
+            }
+        }
+        Ok(())
+    }
 }
 
 /// Wer ein Work Item bearbeitet (§13 des Konzepts, Phase 6). Der Schwarm ist
@@ -391,6 +452,14 @@ pub struct WorkBudget {
     pub max_attempts_per_item: u32,
     pub max_steps_per_attempt: u32,
     pub max_parallel_agents: u32,
+    /// Wait before the automatic retry of a failed attempt, in seconds: the
+    /// base delay, doubled with every further failed attempt of the same item
+    /// and never above [`RETRY_BACKOFF_CAP_SECS`] (`scheduler::retry_due_ms`).
+    /// 0 (the default) retries at once, the behaviour before this field
+    /// existed. `#[serde(default)]`, so a journal written before it still
+    /// loads and behaves as before.
+    #[serde(default)]
+    pub retry_backoff_secs: u64,
     /// Limit on the input plus output tokens of all attempts of the project,
     /// summed from the `token_usage` events the executor reports
     /// ([`WorkState::usage_totals`](crate::WorkState::usage_totals)).
@@ -408,6 +477,11 @@ pub struct WorkBudget {
     pub max_tool_calls: Option<u64>,
 }
 
+/// Upper bound of one retry wait. Also the largest accepted
+/// `--retry-backoff`: a longer wait would leave a `work run` idle for hours,
+/// which is a job for a scheduler, not for a retry.
+pub const RETRY_BACKOFF_CAP_SECS: u64 = 3600;
+
 impl Default for WorkBudget {
     fn default() -> Self {
         WorkBudget {
@@ -416,6 +490,7 @@ impl Default for WorkBudget {
             max_attempts_per_item: 3,
             max_steps_per_attempt: 40,
             max_parallel_agents: 1,
+            retry_backoff_secs: 0,
             max_tokens: None,
             max_model_calls: None,
             max_tool_calls: None,

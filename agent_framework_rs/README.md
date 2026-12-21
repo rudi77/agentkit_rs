@@ -133,6 +133,19 @@ sonst:
   ließ ACP-Clients in ihre Leerlauf-Frist laufen. Außerdem prüfen Walk und `grep` den Stop-Knopf
   je Verzeichnis/Datei und enden mit `ERROR: abgebrochen.`; `agentkit acp` sendet für offene
   Tool-Aufrufe alle 30 s ein `tool_call_update` (`in_progress`) als Lebenszeichen.
+- **Search honours `.gitignore`.** Inside a Git work tree, `glob_files` and `grep` skip what
+  Git ignores (`.gitignore` at every level with negation, `.git/info/exclude`, the global
+  excludes file). Git itself answers (`git check-ignore -q .`, then `git ls-files -z --cached
+  --others --exclude-standard`, with the same hardening as the `git_*` tools), so there is no
+  parser of our own and no new dependency. Tracked files stay visible even if a pattern
+  matches them (Git semantics; ripgrep hides them). Nested repositories and submodules are
+  listed by Git as one entry and searched unfiltered. Outside a work tree, without Git, on a
+  Git error or timeout, for a listing too large for the output buffer, and for a search root
+  that is ignored itself, the walk is unfiltered as before. Inherited `GIT_DIR`,
+  `GIT_WORK_TREE` and the other repository-location variables are dropped for these Git
+  calls, so the search root decides the repository. `include_ignored: true` turns the filter off for one call; the fixed ignore list
+  (`.git`, `target`, `node_modules`, …) applies either way. Python's `glob_files` walks the
+  whole tree.
 - **Skills aus dem Claude-Code-Ökosystem lesbar** (`src/skills.rs`, `src/roles.rs`; kein
   Python-Pendant). Drei Zugeständnisse an Skill-Sammlungen, die für Claude Code geschrieben
   wurden — jedes behebt einen *stillen* Fehlschlag, keinen sichtbaren:
@@ -393,6 +406,32 @@ sonst:
   wird nie gefragt: eine unbestätigte Liste bleibt unwirksam, eine Hinweiszeile nennt den
   Weg (`agentkit config trust` im Projektverzeichnis). `deny:` gilt immer sofort, `allow:`
   aus `~/.agentkit/AGENTS.md` wie bisher, und mit `-y` entfällt die Frage.
+- **Nested `AGENTS.md`** (`src/coding/nested_instructions.rs`, issue #277, no Python
+  counterpart). An `AGENTS.md` in a subdirectory of the workspace is not read at start: a
+  monorepo can carry many, and most never matter for the task. When `read_file`,
+  `list_files`, `read_pdf` or `doc_ingest` first reach a path below such a directory, its
+  body is appended to that tool result once, outermost directory first, with a header that
+  names the file and says it takes precedence over the `AGENTS.md` of every enclosing
+  directory. `write_file` and `edit_file` check before they run: with an unseen file on the
+  way the call is not executed and fails with the instructions as its message, so the rules
+  arrive before the first change in that directory. `grep` and `glob_files` do not load it
+  (one call covers a whole tree). Only `AGENTS.md` counts, never `CLAUDE.md`; directories
+  that the search tools skip (`node_modules`, `target`, `.git`, …) are skipped here too, and
+  so are `--add-dir`/`--allow-read` roots. The file is read with the checks of `read_file`
+  (inside the workspace after resolving symlinks, a regular file, at most 8 MiB). Same trust
+  as the workspace file's prose, so the same switches: off with `--no-project-instructions`
+  and under an own `--system`. The front matter of a nested file is ignored; guardrails come
+  only from the files loaded at start, so a file found mid-run cannot change the shell
+  policy or skip the `allow` confirmation. Each file shows at most 4,000 characters, one
+  note at most 8,000, and a result that would fit uncut into `TRUNCATE_LIMIT` keeps fitting;
+  a file that does not fit comes with the next call that reaches it. "Once" means once per
+  conversation of one agent (registry): a sub-agent has its own context and gets the note
+  again, and `/clear`, a rewind or a compaction by the agent (`ToolRegistry::on_context_reset`)
+  shows it again. Not covered: ctxman evicting the result on its own. Graph evidence
+  (`agentkit_graph`) attributes only the file content to the file read, never the appended
+  note (`without_nested_instructions`). `AGENTKIT_NESTED_INSTRUCTIONS=0` (or
+  `false`/`off`/`no`, also via the `env` block of `config.json`) turns it off — an
+  environment variable for the same reason as `AGENTKIT_BACKGROUND_SHELLS`.
 - **Markdown-Auszeichnung im REPL** (`MarkdownStream` in `agentkit_app`, kein
   Python-Pendant). Zeichnet die gestreamte Antwort zeilenweise aus (Überschriften,
   Aufzählungen, `**fett**`, `` `code` ``, Code-Fences) — zeilenweise, weil ein
@@ -693,13 +732,20 @@ sonst:
   ab (eine Liste bleibt die Wahrheit), MCP-Tools aus den `readOnlyHint`/`destructiveHint`-
   Annotationen ihres Servers. Behoben ist damit der dokumentierte Fehltreffer `update_plan`,
   den `--dry-run` wegen „update" blockierte.
-- **Hooks vor und nach Coding-Tools** (`src/hooks.rs`, `--hooks FILE`, kein Python-Pendant).
-  Shell-Kommandos aus `~/.agentkit/hooks.json` bzw. `--hooks`; Exit 2 blockiert (vorher) oder
-  meldet zurück (nachher), dieselben Codes wie Claude Code. Sie hängen an `CodingTools` wie
-  die Leitplanken — eine Regel nur für den Orchestrator wäre keine — und erreichen so jeden
-  Klon (Sub-Agenten, Schwarm, Work). Übergeben wird über `AGENTKIT_HOOKS` statt über
-  `CodingAgentConfig`: jeder Bauweg liest dieselbe Umgebung, genau wie bei `AGENTKIT_ALLOW`.
-  Nie aus dem Repository geladen: ein Hook führt Code ohne Rückfrage aus.
+- **Hooks around tools, prompts and sessions** (`src/hooks.rs`, no Python counterpart).
+  Shell commands come from `~/.agentkit/hooks.json` or `--hooks FILE` (`AGENTKIT_HOOKS`).
+  They run without approval, so agentkit never discovers them in a repository.
+  Exit 2 blocks a `pre_tool` call or adds feedback to a `post_tool` result.
+  Each registry keeps its workspace hooks for MCP tools, including those registered by
+  sub-agents and swarm members or added after a toggle. Graph tools use the same hooks.
+  The CLI and TUI also install hooks in demo mode.
+  `strategy::run_user_turn` checks `user_prompt` before a live or cached answer.
+  A rejection or interrupted check keeps the prompt out of the conversation and the
+  persistent REPL history. Only a completed answer triggers `stop`. The work executor
+  clears `Agent::hooks` because work items have no user turns.
+  The executable runs `session_start` and `session_end` in the session workspace
+  (the temporary copy with `--patch`). These events and `stop` only notify.
+  See the [hooks reference](docs/USER_MANUAL.md#hooks) for the event variables.
 - **Background shells** (`src/coding/shells.rs`, opt-in, no Python counterpart). With
   `AGENTKIT_BACKGROUND_SHELLS=1` the coding tools add `shell_start` (a long-running command such
   as a dev server or watcher; returns `shell-N` at once), `shell_output` (running or exit code,
@@ -903,8 +949,8 @@ Logik bleibt in diesem Crate. Mit echtem LLM ist die Executable der **volle Codi
 Schwärme), ohne Key ein netzfreier Demo-Modus:
 
 ```powershell
-# Windows, ohne Rust-Toolchain: Release-Binary holen, in den PATH legen, Config anlegen
-irm https://raw.githubusercontent.com/rudi77/agentkit_rs/main/scripts/agentkit_setup.ps1 | iex
+# Windows, no Rust toolchain: fetch the release binary, add it to PATH, create the config
+irm https://github.com/rudi77/agentkit_rs/releases/latest/download/agentkit_setup.ps1 | iex
 ```
 
 ```bash
@@ -928,8 +974,8 @@ Other options include `-y/--yes` (skip approval prompts), `--steps`, `--no-color
 `-p/--print`, `--mcp-config FILE`, `--mcp NAME` (repeatable), `--no-mcp`,
 `--system TEXT`, `--system-file FILE` and `--profile FILE` (settings for one pipeline stage).
 
-Slash-Befehle in der Session: `/help /clear /reset /plan /tools /skills /agents /export /context /model /compact
-/sessions /rewind /fork /mcp /exit`.
+Slash commands in the session: `/help /clear /reset /plan /tools /skills /agents /export /context /model /compact
+/sessions /rewind /fork /mcp /exit`, plus own commands as `/NAME args` (see "Eigene Befehle").
 `Ctrl-C` bricht die laufende Aufgabe kooperativ ab (zweimal = beenden).
 
 **Konfiguration** (`agentkit config init|path|show|trust`, siehe [`src/config.rs`](src/config.rs)):
@@ -1049,6 +1095,22 @@ Komma-Listen, relative Pfade in `schema` und `system_file` gelten ab der Befehls
 `agentkit run` ohne Namen listet die vorhandenen Befehle. `agentkit run NAME acp` bzw.
 `agentkit run NAME mcp-serve` wendet das Befehlsprofil auch auf diese Server an — so bekommt
 ein Editor einen eigenen Modus.
+
+**In the REPL and TUI** every command with prompt text is also a slash command: `/NAME args`
+sends the text below the frontmatter (or `system`/`system_file`, with the same precedence as
+`agentkit run`) as a task to the running session — as a task, not as the system prompt that
+`agentkit run NAME` makes of it. `$ARGUMENTS` in the text is replaced by `args`; without the
+placeholder, `args` is appended after a blank line. A custom command never approves or discards
+a plan that waits for approval; its prompt counts as a remark on the plan. Only the prompt
+counts: the settings of the frontmatter (`model`, `tools`, `mcp`, …) do not change a running
+session — a command can never widen its tools or approvals halfway through; the session says
+which settings it skipped. They apply with `agentkit run NAME`. A built-in slash command wins
+on a name clash (`/help`, `/undo`, …); the session warns once at start. Commands of enabled
+plugins count as well, with the same precedence as `agentkit run` (own command first); with
+`--tools` they are left out, like everything installed. `/help`, Tab completion and the TUI
+popup list them. A command without prompt text (only settings, like the `coding` plugin's)
+stays `agentkit run NAME` only. The shared rules live in `src/prompt_commands.rs`; loading the
+files is the executable's job.
 
 #### Skills und Plugins installieren: `agentkit skills …`, `agentkit plugins …`
 
@@ -1421,6 +1483,20 @@ der Rust-Port aus [`../ctxman_rs`](../ctxman_rs) das Kontext-Management
   externalisierbar, große Ergebnisse wandern weiter in den Blob Store und bleiben
   als Ref-Hinweis erreichbar, statt ganz zu verschwinden. Über `--ctx-policy`
   überschreibbar.
+- **TTL evictions in batches.** Between Soft and half way to Hard, agentkit
+  does not evict each expired result on the turn it expires. It waits until
+  the oldest expired segment is 4 turns past its TTL and then evicts all
+  expired ones in one Minor GC. Every eviction changes the history in the
+  middle, so the provider's prompt cache can only reuse what comes before it.
+  Measured in `tests/ctx_prefix_stability.rs`: without batching the request
+  prefix broke on 26 of 28 turns above Soft, with batching on 6 of 28. An
+  expired result stays at most 3 turns longer, never shorter. Lossless
+  externalization still runs at once, and that GC run also evicts every
+  expired segment; a large result on every turn therefore still changes the
+  history every turn. From half way to Hard on, and at Emergency, `/compact`
+  or over budget, expired segments go at once. A turn that jumps into Hard
+  first evicts the deferred segments; the lossy Major GC runs only if the
+  context is still at Hard after that.
 - **Policy konfigurierbar (`--ctx-policy FILE`):** ein partielles JSON-Overlay über
   die Default-Policy — nur die angegebenen Felder werden überschrieben, Objekte
   rekursiv gemergt. Unbekannte Felder und inkonsistente Watermarks (soft < hard <

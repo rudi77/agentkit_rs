@@ -27,6 +27,7 @@
 //! folgt in einem späteren Schritt.
 
 pub mod cli;
+pub mod control;
 pub mod error;
 pub mod event;
 pub mod executor;
@@ -42,15 +43,18 @@ pub mod tools;
 
 pub use cli::{dispatch, dispatch_with_io, LlmBuilder, WorkCliDeps};
 pub use error::WorkError;
-pub use event::{WorkEvent, AUTOMATED_TESTS_BY, HUMAN_BY};
-pub use executor::{AgentExecutor, AgentWorkPackage, CodingAgentExecutor};
+pub use event::{WorkEvent, AUTOMATED_TESTS_BY, COMPOSITE_BY, HUMAN_BY, PEER_REVIEW_BY};
+pub use executor::{
+    parse_peer_verdict, AgentExecutor, AgentWorkPackage, CodingAgentExecutor, PeerReviewRequest,
+    PeerVerdict, PEER_VERDICT_APPROVED, PEER_VERDICT_REJECTED,
+};
 pub use graph::{ClaimText, GraphGateway, WorkProvenance};
 pub use model::{
     id_order, item_branch_name, now_ms, slug, ArtifactId, ArtifactKind, AttemptId, AttemptStatus,
     AttemptUsage, AttemptVerification, CompletionReason, ExecutorKind, FailureInfo, FailureKind,
     ProjectId, ProjectStatus, RunId, RunStatus, VerificationPolicy, WorkArtifact, WorkAttempt,
     WorkBudget, WorkItem, WorkItemId, WorkItemKind, WorkItemStatus, WorkLease, WorkProject,
-    WorkRun,
+    WorkRun, RETRY_BACKOFF_CAP_SECS,
 };
 pub use recovery::{recover_all, recover_pending_promotions, RecoveryReport};
 pub use runner::{
@@ -59,5 +63,5 @@ pub use runner::{
 };
 pub use scheduler::{decide, Decision};
 pub use state::{PlanShape, UsageTotals, WorkState};
-pub use store::{WorkStore, JOURNAL_FILE};
+pub use store::{MigrationReport, WorkStore, JOURNAL_FILE};
 pub use tools::{register_work_tools, CriterionCheck, WorkSubmission, WorkToolCtx, WORK_SYSTEM};

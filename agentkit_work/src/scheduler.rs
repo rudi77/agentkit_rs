@@ -21,6 +21,14 @@
 //! [`decide`]): eine laufende Zerlegung läuft exklusiv, und ohne
 //! Git-Isolation läuft höchstens ein schreibendes Item zur selben Zeit.
 //!
+//! The retry backoff (`WorkBudget::retry_backoff_secs`) is a rule about time,
+//! not about the content of an item: step 4 skips an item until its wait is
+//! over ([`retry_due_ms`], derived from the journal and `now_ms`), and step 5
+//! returns [`Decision::RetryBackoff`] when such a wait is all that holds the
+//! run (a pending approval pauses the run first). While a failed planning
+//! item waits, the items agents added stay held, as they would be without
+//! the wait.
+//!
 //! Alle vier sind trotzdem KEINE agentische Problemlösung (§31: „Deterministische
 //! Runtime, agentische Problemlösung"): es sind reine, statische Eigenschaften
 //! des bereits gespeicherten Zustands (`WorkItemKind`, `WorkItemStatus`), ohne
@@ -31,7 +39,8 @@
 //! soll (Guidelines §3) — der Runner reicht nur die Entscheidung durch.
 
 use crate::model::{
-    VerificationPolicy, WorkBudget, WorkItem, WorkItemId, WorkItemKind, WorkItemStatus,
+    id_order, AttemptStatus, AttemptVerification, VerificationPolicy, WorkBudget, WorkItem,
+    WorkItemId, WorkItemKind, WorkItemStatus, RETRY_BACKOFF_CAP_SECS,
 };
 use crate::state::WorkState;
 
@@ -55,6 +64,14 @@ pub enum Decision {
     /// Anders als `Blocked` kommt dieser Lauf weiter, sobald `agentkit work
     /// approve`/`reject` entscheidet — er ist nicht endgültig gescheitert.
     AwaitingVerification(Vec<WorkItemId>),
+    /// Nothing runs and nothing else can start, but `items` wait out their
+    /// retry backoff (`WorkBudget::retry_backoff_secs`) and become ready at
+    /// `until_ms`, the earliest due time. The runner sleeps until then and
+    /// asks again; the run is neither blocked nor paused.
+    RetryBackoff {
+        items: Vec<WorkItemId>,
+        until_ms: u64,
+    },
     /// Es gibt offene Items, aber keins davon kann je laufen.
     Blocked(Vec<WorkItemId>),
     /// Alle Items des Laufs sind terminal — fertig.
@@ -120,7 +137,11 @@ pub fn decide(
                 && it.verifies.is_none()
                 && it.status == WorkItemStatus::Completed
         });
-        if !items_of_run.is_empty() && !has_real_progress {
+        // A run whose items the operator deleted (`WorkItemDeleted`) did no
+        // work either: all deleted is "nothing done", not success. Deleted
+        // items are never `Completed` (`WorkState::check_deletable`).
+        let had_deleted_items = state.deleted_items.values().any(|it| it.run_id == run_id);
+        if (!items_of_run.is_empty() || had_deleted_items) && !has_real_progress {
             return Decision::Blocked(items_of_run.iter().map(|it| it.id.clone()).collect());
         }
         return Decision::Done;
@@ -183,7 +204,22 @@ pub fn decide(
             && it.verification_policy == VerificationPolicy::HumanApproval
             && it.status != WorkItemStatus::Completed
     });
-    let held_by_plan = |it: &WorkItem| unapproved_plan.is_some() && state.is_agent_added(&it.id);
+    // An item in its retry backoff is skipped, not waited for (step 4): the
+    // next ready item starts instead, so one failing item does not stall the
+    // rest.
+    let backing_off =
+        |it: &WorkItem| retry_due_ms(state, it, budget).is_some_and(|due| due > now_ms);
+    // A planning item that failed and waits out its backoff holds the items
+    // it created, in every mode: without the backoff its retry would start
+    // first and run exclusively (step 3c), so they would not run on a plan
+    // that failed half-way either.
+    let planning_backs_off = state
+        .items
+        .values()
+        .any(|it| it.run_id == run_id && it.kind == WorkItemKind::Planning && backing_off(it));
+    let held_by_plan = |it: &WorkItem| {
+        (unapproved_plan.is_some() || planning_backs_off) && state.is_agent_added(&it.id)
+    };
     // Failed for good, as in `blocked_by`: no attempt left. A `Failed` item
     // with attempts left is released to `Pending` right after.
     let plan_failed = unapproved_plan.is_some_and(|p| {
@@ -214,18 +250,25 @@ pub fn decide(
     // Agenten überschrieben einander die Dateien. Lesende Items (Review,
     // Planung) dürfen daneben laufen. Unter Git-Isolation hat jedes
     // schreibende Item seinen eigenen Worktree, die Regel entfällt.
+    //
+    // An item in `AwaitingVerification` with a synchronous check
+    // (`AutomatedTests`, `PeerReview`, `Composite`) still holds the
+    // workspace: its attempt is checking the files right now, inside the same
+    // worker. A second writer would change them under the test command or
+    // the peer reviewer. After a crash such an item is released by recovery
+    // before the first decision, so it never holds the workspace for good.
     let isolated = state.project.as_ref().is_some_and(|p| p.git_isolation);
     let writer_running = !isolated
         && state.items.values().any(|it| {
             it.run_id == run_id
-                && it.status == WorkItemStatus::Running
                 && it.kind.writes_workspace()
+                && (it.status == WorkItemStatus::Running
+                    || (it.status == WorkItemStatus::AwaitingVerification
+                        && !it.verification_policy.sync_checks().is_empty()))
         });
-    if let Some(item) = state
-        .ready_items(run_id)
-        .into_iter()
-        .find(|it| !(writer_running && it.kind.writes_workspace()) && !held_by_plan(it))
-    {
+    if let Some(item) = state.ready_items(run_id).into_iter().find(|it| {
+        !(writer_running && it.kind.writes_workspace()) && !held_by_plan(it) && !backing_off(it)
+    }) {
         return Decision::Run(item.id.clone());
     }
 
@@ -265,22 +308,120 @@ pub fn decide(
             .filter(|it| it.status == WorkItemStatus::AwaitingVerification)
             .map(|it| it.id.clone())
             .collect();
-        // Läuft nichts mehr, aber mindestens ein offenes Item wartet in
-        // AwaitingVerification: JEDES andere offene, nicht endgültig
-        // blockierte Item muss (transitiv) auf genau so ein Gate warten —
-        // sonst wäre es entweder `ready_items` (Schritt 4, hätte schon
-        // `Run` geliefert) oder `all_permanently_blocked` (oben behandelt).
-        // Der Lauf steht also NICHT still, weil er blockiert wäre, sondern
-        // weil er auf eine Freigabe wartet (Phase 5a, §10/§20).
+        // Nothing runs, but at least one open item waits in
+        // AwaitingVerification: the run pauses for the human decision, it is
+        // not blocked (phase 5a, §10/§20). Every other open item that is not
+        // blocked for good waits (transitively) on such a gate or on its
+        // retry backoff; otherwise step 4 would have returned `Run`. The
+        // pause comes before the backoff wait: a waiting `work run` holds the
+        // project lock, and `work approve`/`reject` need it. A retry still in
+        // its backoff goes on with the next `work run`.
         if !something_running && !awaiting_verification.is_empty() {
-            Decision::AwaitingVerification(awaiting_verification)
-        } else {
-            // Mindestens ein offenes Item wartet auf ein Item, das (noch)
-            // läuft oder retrybar ist — das kann sich nur durch Fortschritt
-            // eines laufenden Versuchs auflösen, nicht durch erneutes Fragen.
-            Decision::AtCapacity
+            return Decision::AwaitingVerification(awaiting_verification);
         }
+        // Nothing runs, but an item waits out its retry backoff: the run
+        // continues on its own once it is due, so it does not block.
+        let backoff: Vec<&WorkItem> = open
+            .iter()
+            .copied()
+            .filter(|it| {
+                backing_off(it)
+                    && state.blocked_by(&it.id).is_empty()
+                    && it.attempt_count < it.max_attempts
+                    && !(plan_failed && held_by_plan(it))
+            })
+            .collect();
+        if !something_running && !backoff.is_empty() {
+            let until_ms = backoff
+                .iter()
+                .filter_map(|it| retry_due_ms(state, it, budget))
+                .min()
+                .unwrap_or(now_ms);
+            return Decision::RetryBackoff {
+                items: backoff.iter().map(|it| it.id.clone()).collect(),
+                until_ms,
+            };
+        }
+        // At least one open item waits on an item that is (still) running or
+        // retryable; only progress of a running attempt resolves that, not
+        // asking again.
+        Decision::AtCapacity
     }
+}
+
+/// Wait before the `failed_attempts + 1`-th attempt of an item, in
+/// milliseconds: `base_secs`, doubled per further failed attempt, capped at
+/// [`RETRY_BACKOFF_CAP_SECS`]. 0 for `base_secs == 0` or no failed attempt.
+pub fn retry_delay_ms(base_secs: u64, failed_attempts: u32) -> u64 {
+    if base_secs == 0 || failed_attempts == 0 {
+        return 0;
+    }
+    let factor = 1u64.checked_shl(failed_attempts - 1).unwrap_or(u64::MAX);
+    base_secs
+        .saturating_mul(factor)
+        .min(RETRY_BACKOFF_CAP_SECS)
+        .saturating_mul(1000)
+}
+
+/// When `item` may start its next attempt, if its retry backoff applies:
+/// a `Pending` item whose latest attempt failed (status `Failed`, or a
+/// successful attempt whose verification was rejected) waits
+/// [`retry_delay_ms`] after that attempt finished. `None` when nothing holds
+/// it back: no backoff configured, no failed attempt yet, or the latest
+/// attempt was interrupted (an interruption is not a failure, it does not
+/// count against `max_attempts` either).
+///
+/// Derived from the journal instead of stored: the anchor is the end of the
+/// failed attempt, so an item released long after that end by a human
+/// (`work retry`, `work reject`) is due at once, and a journal written before
+/// the backoff existed needs no new field. The delay leaves the item's
+/// attempt limit and the project budget checks unchanged.
+pub fn retry_due_ms(state: &WorkState, item: &WorkItem, budget: &WorkBudget) -> Option<u64> {
+    if budget.retry_backoff_secs == 0
+        || item.status != WorkItemStatus::Pending
+        || item.attempt_count == 0
+    {
+        return None;
+    }
+    let latest = state
+        .attempts
+        .values()
+        .filter(|a| a.work_item_id == item.id)
+        .max_by_key(|a| id_order(&a.id))?;
+    let failed = latest.status == AttemptStatus::Failed
+        || matches!(
+            latest.verification,
+            Some(AttemptVerification::Rejected { .. })
+        );
+    if !failed {
+        return None;
+    }
+    let finished = latest.finished_at_ms?;
+    Some(finished.saturating_add(retry_delay_ms(
+        budget.retry_backoff_secs,
+        item.attempt_count,
+    )))
+}
+
+/// Earliest time after `now_ms` at which an item of `run_id` leaves its retry
+/// backoff, if any waits. The runner wakes up then even while other attempts
+/// run, so a due retry takes a free worker slot without waiting for them.
+pub fn next_retry_due_ms(
+    state: &WorkState,
+    run_id: &str,
+    budget: &WorkBudget,
+    now_ms: u64,
+) -> Option<u64> {
+    if budget.retry_backoff_secs == 0 {
+        return None;
+    }
+    state
+        .items
+        .values()
+        .filter(|it| it.run_id == run_id)
+        .filter_map(|it| retry_due_ms(state, it, budget))
+        .filter(|&due| due > now_ms)
+        .min()
 }
 
 /// The first of `max_tokens`, `max_model_calls`, `max_tool_calls` the project

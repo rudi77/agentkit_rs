@@ -20,12 +20,17 @@
 use std::fmt::Write as _;
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 use agentkit::{AgentEvent, Cancel, EventData};
 
+use crate::control::{ControlListener, ControlRequest, POLL_INTERVAL};
 use crate::error::WorkError;
-use crate::event::{WorkEvent, AUTOMATED_TESTS_BY};
-use crate::executor::{AgentExecutor, AgentWorkPackage};
+use crate::event::{WorkEvent, AUTOMATED_TESTS_BY, COMPOSITE_BY, PEER_REVIEW_BY};
+use crate::executor::{
+    artifact_path_below, parse_peer_verdict, AgentExecutor, AgentWorkPackage, PeerReviewRequest,
+    PeerVerdict,
+};
 use crate::graph::GraphGateway;
 use crate::model::{
     id_order, item_branch_name, now_ms, ArtifactKind, AttemptId, AttemptStatus, AttemptUsage,
@@ -170,7 +175,15 @@ fn create_plan_item(
     verification_policy: VerificationPolicy,
 ) -> Result<Option<WorkItemId>, WorkError> {
     let snapshot = store.snapshot();
-    if snapshot.items.values().any(|it| it.run_id == run_id) {
+    // Deleted items count as well: a run whose items the operator deleted
+    // has a plan, an empty one. Planning it anew would start model work
+    // nobody asked for.
+    if snapshot
+        .items
+        .values()
+        .chain(snapshot.deleted_items.values())
+        .any(|it| it.run_id == run_id)
+    {
         return Ok(None);
     }
     // Not checked against `max_work_items`: the limit counts the items the
@@ -244,6 +257,10 @@ fn create_plan_item(
 /// - **Abbruch** (`cancel`): die Agenten beobachten denselben Schalter und
 ///   beenden ihren Versuch selbst; jeder wird als unterbrochen journalt und
 ///   zählt nicht gegen `max_attempts`.
+/// - **Request of `work pause`/`work cancel`** from another process (#297,
+///   see `control`): the runner sets the same switch, so it stops like
+///   Ctrl-C. A pause ends in `RunPaused`, a cancel in `RunCanceled`. Only
+///   for a store with a directory; `in_memory` has nowhere to read from.
 /// - **Harter Fehler** eines Versuchs: die übrigen laufen zu Ende und werden
 ///   journalt, dann kommt der ERSTE Fehler zurück.
 /// - **Budget, Freigabe-Halt, Blockade:** der Lauf pausiert bzw. endet erst,
@@ -306,14 +323,23 @@ pub fn run_to_completion(
     // regulär und werden journalt — bezahlte Arbeit wird nicht weggeworfen.
     let mut stop: Option<Stop> = None;
     let (tx, rx) = mpsc::channel::<WorkerMessage>();
+    let mut control = ControlListener::start(store.dir());
+    // The due time of the retry backoff last announced, so a waiting run
+    // prints one note per wait, not one per poll.
+    let mut announced_backoff: Option<u64> = None;
 
     std::thread::scope(|scope| loop {
+        apply_control_request(&mut control, &mut stop, cancel, on_progress);
         if stop.is_none() && cancel.load(Ordering::SeqCst) {
             stop = Some(Stop::Canceled("Lauf durch Stop-Knopf abgebrochen"));
         }
 
         let snapshot = store.snapshot();
         let decided_seq = snapshot.seq;
+        // One clock reading for `decide` and the backoff wake-up below: a
+        // retry that becomes due between two readings would otherwise be
+        // neither started nor waited for.
+        let decided_at_ms = now_ms();
         let decision = match &stop {
             Some(_) => None,
             None => Some(scheduler::decide(
@@ -321,7 +347,7 @@ pub fn run_to_completion(
                 run_id,
                 &budget,
                 started_at_ms,
-                now_ms(),
+                decided_at_ms,
             )),
         };
 
@@ -359,7 +385,17 @@ pub fn run_to_completion(
                 .name(agent_id)
                 .stack_size(WORKER_STACK_BYTES)
                 .spawn_scoped(scope, move || {
-                    run_worker(store, claim, slot, budget, started_at_ms, cfg, executor, tx)
+                    run_worker(
+                        store,
+                        claim,
+                        slot,
+                        budget,
+                        started_at_ms,
+                        cfg,
+                        executor,
+                        cancel,
+                        tx,
+                    )
                 });
             if let Err(e) = spawned {
                 // Der Claim steht im Journal, läuft aber nirgends — die
@@ -377,11 +413,39 @@ pub fn run_to_completion(
             // Warten, bis ein Versuch endet — oder bis sich am Journal etwas
             // ändert, während ein Platz frei ist (ein Agent hat mit
             // `work_add_item` ein Item angelegt, das sofort laufen kann).
+            //
+            // An item in its retry backoff that becomes due while others run
+            // takes a free slot then, not only after the next attempt ends.
+            let wake_at = if stop.is_none() && !free_slots.is_empty() {
+                scheduler::next_retry_due_ms(&snapshot, run_id, &budget, decided_at_ms)
+            } else {
+                None
+            };
             loop {
-                let message = rx.recv().expect("der Koordinator hält selbst einen Sender");
+                // Poll for live requests even when workers are silent. Check
+                // the deadline on every message so progress cannot delay a retry.
+                let wait = wake_at.map_or(POLL_INTERVAL, |at| {
+                    Duration::from_millis(at.saturating_sub(now_ms())).min(POLL_INTERVAL)
+                });
+                if wait.is_zero() {
+                    break;
+                }
+                let message = match rx.recv_timeout(wait) {
+                    Ok(message) => message,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        apply_control_request(&mut control, &mut stop, cancel, on_progress);
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        unreachable!("the coordinator holds a sender itself")
+                    }
+                };
                 match message {
                     WorkerMessage::Progress(progress) => {
                         on_progress(progress);
+                        if control.due() {
+                            apply_control_request(&mut control, &mut stop, cancel, on_progress);
+                        }
                         let may_start_more = stop.is_none() && !free_slots.is_empty();
                         if may_start_more && store.snapshot().seq != decided_seq {
                             break;
@@ -441,6 +505,19 @@ pub fn run_to_completion(
                     WorkEvent::RunPaused {
                         run: run_id.to_string(),
                         reason: reason.to_string(),
+                        at_ms: now_ms(),
+                    },
+                    CompletionReason::Canceled,
+                    completed,
+                    failed,
+                    attempts_started,
+                );
+            }
+            Some(Stop::CanceledForGood) => {
+                return finish_run(
+                    store,
+                    WorkEvent::RunCanceled {
+                        run: run_id.to_string(),
                         at_ms: now_ms(),
                     },
                     CompletionReason::Canceled,
@@ -546,6 +623,24 @@ pub fn run_to_completion(
                     attempts_started,
                 );
             }
+            Decision::RetryBackoff { items, until_ms } => {
+                // Nothing runs, but the run goes on by itself once the wait
+                // is over. Sleep in short steps, so a cancel or the wall-time
+                // budget (checked by `decide`) still takes effect promptly.
+                if announced_backoff != Some(until_ms) {
+                    announced_backoff = Some(until_ms);
+                    let mut ids = items;
+                    ids.sort_by_key(|id| id_order(id));
+                    let secs = until_ms.saturating_sub(now_ms()).div_ceil(1000);
+                    on_progress(WorkProgress::Note(format!(
+                        "retry backoff: {} waiting, next retry in {secs}s.",
+                        ids.join(", ")
+                    )));
+                }
+                let wait = until_ms.saturating_sub(now_ms()).min(BACKOFF_POLL_MS);
+                std::thread::sleep(Duration::from_millis(wait));
+                continue;
+            }
             // `Run` ohne freien Platz kann nur heißen, dass im Journal ein
             // Item als laufend steht, das dieser Prozess nicht fährt — auch
             // das löst sich nicht von selbst.
@@ -574,6 +669,10 @@ pub fn run_to_completion(
     })
 }
 
+/// Longest single sleep while a run waits out a retry backoff with nothing
+/// running: the bound on how late a cancel is noticed.
+const BACKOFF_POLL_MS: u64 = 200;
+
 /// Stack eines Worker-Threads — die Größe, die der Haupt-Thread üblicherweise
 /// hat. Der Standard für neue Threads ist ein Viertel davon.
 const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
@@ -582,6 +681,9 @@ const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 enum Stop {
     /// Abbruch durch den Nutzer; der Text ist der Grund im `RunPaused`.
     Canceled(&'static str),
+    /// `work cancel` from another process: the run ends with `RunCanceled`
+    /// and cannot be resumed.
+    CanceledForGood,
     /// Ein harter Fehler (Konfiguration, Journal, Git) — er wird zurückgegeben,
     /// sobald die übrigen Versuche beendet sind.
     Failed(WorkError),
@@ -597,6 +699,38 @@ enum WorkerMessage {
         item_id: WorkItemId,
         result: Result<AttemptOutcome, WorkError>,
     },
+}
+
+/// Reason in `RunPaused` after a request of `work pause`.
+const PAUSE_REQUEST_REASON: &str = "paused by 'work pause'";
+
+/// Applies a request of `work pause`/`work cancel` (#297, see `control`):
+/// decides the stop and sets the shared stop switch, so running agents end
+/// their attempts at their next step, exactly like Ctrl-C. A hard error is
+/// never overridden; a cancel upgrades any other stop, a pause only starts
+/// one. The request stays in its file, so seeing it again changes nothing.
+fn apply_control_request(
+    control: &mut ControlListener,
+    stop: &mut Option<Stop>,
+    cancel: &Cancel,
+    on_progress: &mut dyn FnMut(WorkProgress),
+) {
+    if matches!(stop, Some(Stop::Failed(_) | Stop::CanceledForGood)) {
+        return;
+    }
+    let note = match control.poll() {
+        Some(ControlRequest::Cancel) => {
+            *stop = Some(Stop::CanceledForGood);
+            "cancel requested by 'work cancel': stopping running attempts, then canceling the run"
+        }
+        Some(ControlRequest::Pause) if stop.is_none() => {
+            *stop = Some(Stop::Canceled(PAUSE_REQUEST_REASON));
+            "pause requested by 'work pause': stopping running attempts, then pausing the run"
+        }
+        Some(ControlRequest::Pause) | None => return,
+    };
+    cancel.store(true, Ordering::SeqCst);
+    on_progress(WorkProgress::Note(note.to_string()));
 }
 
 /// Kennung des Workers auf Platz `slot`, wie sie im Journal am Versuch steht.
@@ -620,6 +754,7 @@ fn run_worker(
     started_at_ms: u64,
     cfg: &RunnerConfig,
     executor: &dyn AgentExecutor,
+    cancel: &Cancel,
     tx: mpsc::Sender<WorkerMessage>,
 ) {
     // Meldet `Done` auch dann, wenn der Versuch panict: der Koordinator
@@ -665,7 +800,17 @@ fn run_worker(
         executor,
         &mut on_progress,
     )
-    .and_then(|executed| record_attempt(store, &claim, executed, cfg, executor, &mut on_progress));
+    .and_then(|executed| {
+        record_attempt(
+            store,
+            &claim,
+            executed,
+            cfg,
+            executor,
+            cancel,
+            &mut on_progress,
+        )
+    });
     done.result = Some(result);
 }
 
@@ -1028,33 +1173,32 @@ struct ActiveGitAttempt {
     workspace: String,
     branch: String,
     start_point: String,
+    /// What the verifier's diff compares the branch with: the base revision
+    /// with the finished predecessors merged in. Unlike `start_point` it
+    /// stays there on a retry, so a rejected attempt's commit, still on the
+    /// branch and merged with it later, stays in the diff
+    /// ([`item_diff_base`]).
+    diff_base: String,
 }
 
 impl GitAttemptCtx {
-    /// Bereitet die Git-Isolation für EINEN Versuch vor: der Worktree des
-    /// Items wird angelegt oder — bei einem Retry bzw. nach einem Absturz —
-    /// wiederverwendet und von Resten befreit (`git::ensure_worktree`).
+    /// Prepare a clean worktree for an attempt. Persistent projects mark
+    /// new branches with their store directory so cleanup can identify them.
     ///
-    /// Der Item-Branch startet auf dem Stand seiner VORGÄNGER, nicht auf
-    /// `base_revision` allein: deren Branches ([`dependency_branches`]) werden
-    /// in Reihenfolge der Item-ID hineingemergt, mit Vorspulen. Ohne Vorgänger
-    /// bleibt es bei `base_revision`; mit genau einem steht der Branch danach
-    /// exakt auf dessen Stand. Vorher sah ein Item „Tests für W-2" den Code
-    /// von W-2 nicht — der lag bis zur Integration nur auf dessen Branch.
-    /// Das Mergen ist bei jedem Versuch dasselbe und ab dem zweiten ein No-Op;
-    /// der Rollback-Punkt ist deshalb einfach der Stand NACH dem Mergen, ohne
-    /// dass ihn jemand speichern müsste.
+    /// Merge [`dependency_branches`] in item ID order, allowing fast-forward.
+    /// With no dependencies the item starts at `base_revision`, with one it
+    /// starts at that predecessor's tip. Repeating the merges is harmless,
+    /// so the post-merge commit is the rollback point on every attempt.
     ///
-    /// Das innere `Err` ist ein Merge-Konflikt zwischen den Vorgängern: kein
-    /// Bedienungsfehler, sondern ein fachlicher Fehlschlag des Versuchs
-    /// (`FailureKind::MergeConflict`) — der Worktree ist dann wieder entfernt.
+    /// The inner error indicates a conflict between predecessors. It fails
+    /// the attempt with `FailureKind::MergeConflict` and removes the worktree.
     fn prepare(
         state: &WorkState,
         item: &WorkItem,
         project_id: &str,
         base_revision: Option<&str>,
         workspace: &str,
-        worktrees_dir: &std::path::Path,
+        store: &WorkStore,
     ) -> Result<Result<Self, String>, WorkError> {
         let project_git_isolation = state.project.as_ref().is_some_and(|p| p.git_isolation);
         if !project_git_isolation || !item.kind.writes_workspace() {
@@ -1070,11 +1214,17 @@ impl GitAttemptCtx {
         let invalid =
             |what: &str, e: String| WorkError::Invalid(format!("Item '{}': {what} — {e}", item.id));
         let branch = item_branch_name(project_id, &item.id);
-        let worktree = worktrees_dir.join(&item.id);
+        let worktree = absolute(&runtime_dir(store, workspace).join("worktrees")).join(&item.id);
         let prefix = crate::git::workspace_prefix(workspace)
             .map_err(|e| invalid("Lage des Workspace im Repository nicht ermittelbar", e))?;
-        crate::git::ensure_worktree(workspace, &worktree, &branch, start_point)
-            .map_err(|e| invalid(&format!("Worktree für '{branch}' nicht vorbereitbar"), e))?;
+        crate::git::ensure_project_worktree(
+            workspace,
+            &worktree,
+            &branch,
+            start_point,
+            store.dir(),
+        )
+        .map_err(|e| invalid(&format!("cannot prepare worktree for '{branch}'"), e))?;
         let agent_workspace = worktree.join(&prefix);
         // Ein Workspace-Unterordner ohne verfolgte Datei existiert im frisch
         // ausgecheckten Worktree noch nicht.
@@ -1086,6 +1236,7 @@ impl GitAttemptCtx {
             workspace: agent_workspace.to_string_lossy().to_string(),
             branch,
             start_point: start_point.to_string(),
+            diff_base: start_point.to_string(),
         };
         let dependencies = dependency_branches(state, item, project_id);
         for (dep_id, dep_branch) in &dependencies {
@@ -1122,6 +1273,8 @@ impl GitAttemptCtx {
         if !dependencies.is_empty() {
             active.start_point =
                 crate::git::current_commit(&active.workspace).map_err(WorkError::Invalid)?;
+            active.diff_base = item_diff_base(state, &item.id, &active.workspace)
+                .unwrap_or_else(|| active.start_point.clone());
         }
         Ok(Ok(GitAttemptCtx::Active(active)))
     }
@@ -1144,6 +1297,51 @@ impl GitAttemptCtx {
             GitAttemptCtx::Active(a) => Some(&a.workspace),
             GitAttemptCtx::Inactive => None,
         }
+    }
+
+    /// The command that shows what this item's branch changes against its
+    /// starting point (the base revision with the finished predecessors
+    /// merged in), so the predecessors' own changes stay out. The branch is
+    /// named in full (`refs/heads/…`), so a tag of the same name cannot
+    /// stand in for it; diff drivers and textconv filters stay off as in
+    /// [`crate::git::diff`]. `None` without Git isolation.
+    fn diff_command(&self) -> Option<String> {
+        match self {
+            GitAttemptCtx::Active(a) => Some(format!(
+                "git diff --no-ext-diff --no-textconv {} refs/heads/{}",
+                a.diff_base, a.branch
+            )),
+            GitAttemptCtx::Inactive => None,
+        }
+    }
+
+    /// What a verifier gets about the code of this item: the diff of
+    /// [`Self::diff_command`] as a Markdown block, capped at
+    /// [`REVIEW_DIFF_MAX_BYTES`]. Called after the commit of a successful
+    /// attempt. `None` without Git isolation: then the verifier reads the
+    /// shared workspace, which holds the changes. A failing `git diff` gives
+    /// a note instead of an error: the verifier still has the artifacts, and
+    /// an attempt that already succeeded must not fail over its review aid.
+    fn review_diff(&self) -> Option<String> {
+        let GitAttemptCtx::Active(a) = self else {
+            return None;
+        };
+        let command = self.diff_command()?;
+        Some(
+            match crate::git::diff(
+                &a.workspace,
+                &a.diff_base,
+                &format!("refs/heads/{}", a.branch),
+                REVIEW_DIFF_MAX_BYTES,
+            ) {
+                Ok((text, cut)) => format_review_diff(&command, &text, cut),
+                Err(e) => format!(
+                    "The diff of branch `{}` is not available: {e}. Judge the result from the \
+                     artifacts.\n",
+                    a.branch
+                ),
+            },
+        )
     }
 
     /// Stagt und committet — Aufrufer ist [`record_success`], NACH dem
@@ -1185,6 +1383,79 @@ impl GitAttemptCtx {
             return Ok(());
         };
         crate::git::remove_worktree(&a.repo_workspace, &a.worktree)
+    }
+}
+
+/// Upper bound for the diff text a verifier gets ([`format_review_diff`]).
+/// The brief of an independent review is journaled as the review item's
+/// description, and both briefs go to a model: a diff of a mass rename or a
+/// generated file must not blow up either. 32 KiB keeps an ordinary change
+/// whole; the cut names the command for the full diff.
+const REVIEW_DIFF_MAX_BYTES: usize = 32 * 1024;
+
+/// Formats the diff of an item branch for a verifier: the command that made
+/// it, then the text in a fenced block, cut at a line end below
+/// [`REVIEW_DIFF_MAX_BYTES`]. `cut`: Git's output was already cut when read
+/// ([`crate::git::diff`]).
+fn format_review_diff(command: &str, diff: &str, cut: bool) -> String {
+    if diff.trim().is_empty() {
+        return format!(
+            "`{command}` is empty: the item branch changes no tracked file against its \
+             starting point.\n"
+        );
+    }
+    let shown = truncate_at_line(diff, REVIEW_DIFF_MAX_BYTES);
+    // A fence longer than any backtick run in the diff, so a Markdown file
+    // in the change cannot close the block early.
+    let longest_run = shown.split(|c| c != '`').map(str::len).max().unwrap_or(0);
+    let fence = "`".repeat(longest_run.max(2) + 1);
+    let mut out = format!(
+        "`{command}` (the item branch against its starting point: the base revision with the \
+         branches of finished predecessors merged in):\n\n{fence}diff\n{}\n{fence}\n",
+        shown.trim_end_matches('\n')
+    );
+    if cut || shown.len() < diff.len() {
+        writeln!(
+            out,
+            "\nThe diff is cut after {} bytes. The full diff is `{command}`.",
+            shown.len()
+        )
+        .unwrap();
+    }
+    out
+}
+
+/// The commit the item's diff starts from when it has predecessors: the
+/// parent of the item's first commit, journaled as a `GitCommit` artifact
+/// by an earlier attempt. That commit was made on the state right after the
+/// predecessor merges, and a retry's merges are no-ops, so its parent is the
+/// starting point of every attempt. `None` when no earlier attempt
+/// committed (then the current commit after the merges is that point) or
+/// Git no longer knows the commit.
+fn item_diff_base(state: &WorkState, item_id: &WorkItemId, workspace: &str) -> Option<String> {
+    let first = state
+        .artifacts
+        .values()
+        .filter(|a| &a.work_item_id == item_id && a.kind == ArtifactKind::GitCommit)
+        .filter_map(|a| a.commit_id.as_deref().map(|c| (id_order(&a.id), c)))
+        .min_by_key(|(order, _)| *order)?
+        .1;
+    crate::git::parent_commit(workspace, first).ok()
+}
+
+/// The longest prefix of `text` up to `max` bytes that ends at a line end;
+/// a first line longer than `max` is cut at a character boundary instead.
+fn truncate_at_line(text: &str, max: usize) -> &str {
+    if text.len() <= max {
+        return text;
+    }
+    let mut end = max;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    match text[..end].rfind('\n') {
+        Some(newline) => &text[..=newline],
+        None => &text[..end],
     }
 }
 
@@ -1246,6 +1517,12 @@ struct AttemptOutcomeMeta<'a> {
     attempt_number: u32,
     workspace: String,
     git: &'a GitAttemptCtx,
+    /// The run's stop switch: the synchronous checks look at it between
+    /// checks and after a peer review.
+    cancel: &'a Cancel,
+    /// `WorkToolCtx::artifacts_dir` of the attempt ([`attempt_artifacts_dir`]),
+    /// for the brief of a peer review.
+    artifacts_dir: std::path::PathBuf,
 }
 
 /// Was der Claim über einen Versuch festhält — alles, was die folgenden
@@ -1421,7 +1698,7 @@ fn execute_attempt(
         &project_id,
         repository_revision.as_deref(),
         &cfg.workspace,
-        &absolute(&runtime_dir(store, &cfg.workspace).join("worktrees")),
+        store,
     )? {
         Ok(git) => git,
         Err(reason) => {
@@ -1435,16 +1712,7 @@ fn execute_attempt(
         }
     };
 
-    // Artefakte liegen im Projektverzeichnis des Journals. Ohne Journal
-    // (`in_memory`, z. B. Kurztests) gibt es kein solches Verzeichnis — dann
-    // ein Unterverzeichnis des Workspace, damit `work_artifact` trotzdem
-    // etwas Reales zum Schreiben hat, statt gegen `None` zu scheitern.
-    let mut artifacts_dir = match store.dir() {
-        Some(dir) => dir.join("artifacts"),
-        None => std::path::Path::new(&cfg.workspace)
-            .join(".agentkit")
-            .join("work-artifacts"),
-    };
+    let artifacts_dir = attempt_artifacts_dir(store, cfg, git.workspace().is_some());
     // Unter Git-Isolation arbeitet der Agent im Worktree seines Items. Die
     // Artefakte bleiben, wo sie sind (im Projektverzeichnis des Journals,
     // außerhalb jedes Worktrees) — der Agent bekommt sie als Lese-Wurzel und
@@ -1452,13 +1720,8 @@ fn execute_attempt(
     // mehr erreicht.
     if let Some(worktree_workspace) = git.workspace() {
         pkg.workspace = worktree_workspace.to_string();
-        artifacts_dir = absolute(&artifacts_dir);
         for (_, path, _) in &mut pkg.predecessor_artifacts {
-            let below = path.strip_prefix("artifacts/").unwrap_or(path);
-            *path = artifacts_dir
-                .join(below)
-                .to_string_lossy()
-                .replace('\\', "/");
+            *path = artifact_path_below(&artifacts_dir, path);
         }
         pkg.read_roots
             .push(artifacts_dir.to_string_lossy().to_string());
@@ -1576,6 +1839,31 @@ fn execute_attempt(
     })
 }
 
+/// The artifact directory of an attempt, as its `work_artifact` tool gets it
+/// (`WorkToolCtx::artifacts_dir`). Artifacts live in the project directory
+/// of the journal. Without a journal (`in_memory`, e.g. short tests) there is
+/// no such directory, so a subdirectory of the workspace stands in, and
+/// `work_artifact` still has something real to write to. Under Git isolation
+/// the path is absolute: the attempt works in its worktree, which does not
+/// contain the project directory.
+fn attempt_artifacts_dir(
+    store: &WorkStore,
+    cfg: &RunnerConfig,
+    git_isolated: bool,
+) -> std::path::PathBuf {
+    let dir = match store.dir() {
+        Some(dir) => dir.join("artifacts"),
+        None => std::path::Path::new(&cfg.workspace)
+            .join(".agentkit")
+            .join("work-artifacts"),
+    };
+    if git_isolated {
+        absolute(&dir)
+    } else {
+        dir
+    }
+}
+
 /// Bewertet das Ergebnis eines ausgeführten Versuchs und journalt es:
 /// Erfolg (samt Commit und Verifikation), Fehlschlag (samt Rollback und
 /// Freigabe für einen weiteren Versuch) oder Abbruch.
@@ -1585,6 +1873,7 @@ fn record_attempt(
     executed: ExecutedAttempt,
     cfg: &RunnerConfig,
     executor: &dyn AgentExecutor,
+    cancel: &Cancel,
     on_progress: &mut dyn FnMut(WorkProgress),
 ) -> Result<AttemptOutcome, WorkError> {
     let ExecutedAttempt {
@@ -1608,6 +1897,8 @@ fn record_attempt(
         attempt_number: claim.attempt_number,
         workspace: pkg.workspace.clone(),
         git: &git,
+        cancel,
+        artifacts_dir: attempt_artifacts_dir(store, cfg, git.workspace().is_some()),
     };
     let outcome = match result {
         // Derselbe Ausgang wie beim Integrations-Item
@@ -1668,15 +1959,9 @@ fn record_attempt(
                         on_progress,
                     )?
                 }
-                Some(sub) => record_success(
-                    store,
-                    meta,
-                    sub.summary,
-                    &pkg.item.verification_policy,
-                    cfg,
-                    executor,
-                    on_progress,
-                )?,
+                Some(sub) => {
+                    record_success(store, meta, sub.summary, &pkg, cfg, executor, on_progress)?
+                }
                 // A submission wins over any sentinel, even on the last step.
                 // Keep bare cancellation sentinels for executors without events.
                 None if answer == "(abgebrochen)" && !literal_cancel => {
@@ -1694,7 +1979,7 @@ fn record_attempt(
                         store,
                         meta,
                         answer.clone(),
-                        &pkg.item.verification_policy,
+                        &pkg,
                         cfg,
                         executor,
                         on_progress,
@@ -1829,13 +2114,9 @@ fn absolute(path: &std::path::Path) -> std::path::PathBuf {
 /// späteren Prüfung) und schließt ihn dann gemäß `policy` ab (Phase 5a, §10):
 ///
 /// - `None` — wie vor Phase 5a: direkt `WorkItemCompleted`.
-/// - `AutomatedTests { command }` — `WorkItemSubmittedForVerification`, dann
-///   SOFORT und deterministisch das Kommando im Workspace des Laufs prüfen
-///   (siehe [`run_verification_command`]): Exit 0 → `VerificationApproved` +
-///   `WorkItemCompleted`; sonst → `VerificationRejected` mit der letzten
-///   Ausgabezeile als Grund, danach derselbe Mechanismus wie ein regulärer
-///   fachlicher Fehlschlag (`recovery::finish_failed_attempt`,
-///   `FailureKind::VerificationFailure`).
+/// - `AutomatedTests`, `PeerReview`, `Composite`: `WorkItemSubmittedForVerification`,
+///   then the synchronous checks right away, inside this attempt
+///   ([`run_sync_checks`]).
 /// - `HumanApproval` — `WorkItemSubmittedForVerification`, sonst nichts: der
 ///   Runner rührt das Item nicht mehr an, bis `agentkit work approve`/`reject`
 ///   entscheidet.
@@ -1845,33 +2126,38 @@ fn absolute(path: &std::path::Path) -> std::path::PathBuf {
 ///   (aufgerufen VOM Prüf-Item) entscheidet.
 fn record_success(
     store: &Arc<WorkStore>,
-    mut meta: AttemptOutcomeMeta<'_>,
+    meta: AttemptOutcomeMeta<'_>,
     mut summary: String,
-    policy: &VerificationPolicy,
+    pkg: &AgentWorkPackage,
     cfg: &RunnerConfig,
     executor: &dyn AgentExecutor,
     on_progress: &mut dyn FnMut(WorkProgress),
 ) -> Result<AttemptOutcome, WorkError> {
     let gateway = cfg.graph.as_ref();
+    let policy = &pkg.item.verification_policy;
     // Ein Prüfkommando, das das MODELL gesetzt hat (`work_add_item`), läuft
     // nur nach Freigabe und nie unter `--dry-run` — sonst wäre es ein Weg, an
     // der Freigabe von `run_shell` vorbei beliebige Programme zu starten.
     // Eines vom Bediener läuft wie bisher ohne Rückfrage. Ohne Freigabe
     // schließt das Item OHNE Prüfung ab (keine Policy, also auch keine
     // Promotion); der Grund steht in der Zusammenfassung des Versuchs und
-    // damit im Journal, nicht nur auf stderr.
-    let skipped = match policy {
-        VerificationPolicy::AutomatedTests { command }
-            if store.snapshot().is_agent_added(&meta.item_id) =>
-        {
-            executor.approve_verify_command(command).err().map(|grund| {
-                format!(
-                    "Prüfkommando '{command}' NICHT ausgeführt ({grund}) — Item ohne \
-                     maschinelle Prüfung abgeschlossen."
-                )
-            })
-        }
-        _ => None,
+    // damit im Journal, nicht nur auf stderr. The same holds for every
+    // command inside a `Composite`: one refused command skips the whole
+    // verification, as for a single `AutomatedTests`.
+    let skipped = if store.snapshot().is_agent_added(&meta.item_id) {
+        policy.sync_checks().iter().find_map(|check| match check {
+            VerificationPolicy::AutomatedTests { command } => {
+                executor.approve_verify_command(command).err().map(|grund| {
+                    format!(
+                        "Prüfkommando '{command}' NICHT ausgeführt ({grund}) — Item ohne \
+                         maschinelle Prüfung abgeschlossen."
+                    )
+                })
+            }
+            _ => None,
+        })
+    } else {
+        None
     };
     let policy = match &skipped {
         Some(note) => {
@@ -1931,15 +2217,29 @@ fn record_success(
     match policy {
         VerificationPolicy::None => unreachable!("oben schon behandelt"),
         VerificationPolicy::HumanApproval => {
+            // Under Git isolation the change is only on the item branch; the
+            // operator's working tree does not show it.
+            let changes = meta
+                .git
+                .diff_command()
+                .map(|command| format!(" Changes: '{command}'."))
+                .unwrap_or_default();
             on_progress(WorkProgress::Note(format!(
-                "Item '{}': Versuch erfolgreich, wartet jetzt auf manuelle Freigabe \
-                 ('agentkit work approve|reject {} -p <projekt-id>').",
+                "Item '{}': attempt succeeded, now waiting for manual approval \
+                 ('agentkit work approve|reject {} -p <project-id>').{changes}",
                 meta.item_id, meta.item_id
             )));
             Ok(AttemptOutcome::AwaitingVerification)
         }
         VerificationPolicy::IndependentAgent => {
-            let review_id = spawn_review_item(store, &meta.item_id, &meta.attempt_id, meta.at_ms)?;
+            let diff = meta.git.review_diff();
+            let review_id = spawn_review_item(
+                store,
+                &meta.item_id,
+                &meta.attempt_id,
+                meta.at_ms,
+                diff.as_deref(),
+            )?;
             on_progress(WorkProgress::Note(format!(
                 "Item '{}': Versuch erfolgreich, unabhängige Prüfung '{review_id}' wurde \
                  angelegt.",
@@ -1947,6 +2247,124 @@ fn record_success(
             )));
             Ok(AttemptOutcome::AwaitingVerification)
         }
+        VerificationPolicy::AutomatedTests { .. }
+        | VerificationPolicy::PeerReview
+        | VerificationPolicy::Composite(_) => {
+            run_sync_checks(store, meta, summary, pkg, executor, gateway, on_progress)
+        }
+    }
+}
+
+/// `AgentEvent::source` of the peer reviewer's events in `WorkProgress::Agent`.
+const PEER_REVIEW_SOURCE: &str = "peer-review";
+
+/// Outcome of one synchronous check ([`run_sync_check`]).
+enum CheckOutcome {
+    /// `note` goes into the reason of the final `VerificationApproved`.
+    Passed {
+        by: &'static str,
+        note: Option<String>,
+    },
+    Rejected {
+        by: &'static str,
+        reason: String,
+    },
+    /// The run was stopped while the check ran: no verdict.
+    Interrupted,
+}
+
+/// Runs the synchronous checks of the item's policy in order
+/// ([`VerificationPolicy::sync_checks`]) on an attempt that already waits in
+/// `AwaitingVerification`. The first rejection rejects the attempt and skips
+/// the remaining checks. When all pass, ONE `VerificationApproved` follows,
+/// then `WorkItemCompleted`: an approval per check would let recovery complete
+/// a composite whose later checks never ran (it finishes every approved
+/// attempt, `recovery::recover_matching`).
+///
+/// An interruption leaves the item waiting without a verdict; the next
+/// `work run` releases it for a new attempt without counting it
+/// (`recovery`, third pass).
+fn run_sync_checks(
+    store: &Arc<WorkStore>,
+    mut meta: AttemptOutcomeMeta<'_>,
+    summary: String,
+    pkg: &AgentWorkPackage,
+    executor: &dyn AgentExecutor,
+    gateway: Option<&Arc<dyn GraphGateway>>,
+    on_progress: &mut dyn FnMut(WorkProgress),
+) -> Result<AttemptOutcome, WorkError> {
+    let policy = &pkg.item.verification_policy;
+    let mut passed: Vec<(&'static str, Option<String>)> = Vec::new();
+    for (index, check) in policy.sync_checks().iter().enumerate() {
+        // A stop between two checks: the next one must not start. Not
+        // before the first, so a single check behaves as before.
+        let outcome = if index > 0 && meta.cancel.load(Ordering::SeqCst) {
+            CheckOutcome::Interrupted
+        } else {
+            run_sync_check(store, &meta, &summary, check, pkg, executor, on_progress)?
+        };
+        match outcome {
+            CheckOutcome::Passed { by, note } => passed.push((by, note)),
+            CheckOutcome::Rejected { by, reason } => {
+                return record_verification_rejected(
+                    store,
+                    &meta.item_id,
+                    &meta.attempt_id,
+                    by,
+                    reason,
+                    on_progress,
+                );
+            }
+            CheckOutcome::Interrupted => {
+                on_progress(WorkProgress::Note(format!(
+                    "Item '{}': verification interrupted; the next 'agentkit work run' releases \
+                     the item for a new attempt.",
+                    meta.item_id
+                )));
+                return Ok(AttemptOutcome::Interrupted);
+            }
+        }
+    }
+    let (by, reason) = match (policy, passed.as_slice()) {
+        (VerificationPolicy::Composite(_), _) => {
+            let lines: Vec<String> = passed
+                .iter()
+                .map(|(by, note)| match note {
+                    Some(note) => format!("{by}: {note}"),
+                    None => format!("{by}: passed"),
+                })
+                .collect();
+            (COMPOSITE_BY, Some(lines.join("\n")))
+        }
+        (_, [(by, note)]) => (*by, note.clone()),
+        _ => unreachable!("a single check yields exactly one result"),
+    };
+    // A fresh timestamp AFTER the checks, which can take minutes: `meta.at_ms`
+    // is from before them, and reusing it would date `WorkItemCompleted`
+    // before `VerificationApproved` (code review finding).
+    let approved_at = now_ms();
+    store.submit(WorkEvent::VerificationApproved {
+        item: meta.item_id.clone(),
+        attempt: meta.attempt_id.clone(),
+        by: by.to_string(),
+        reason,
+        at_ms: approved_at,
+    })?;
+    meta.at_ms = approved_at;
+    finish_completed(store, meta, summary, policy, gateway, on_progress)
+}
+
+/// Runs ONE synchronous check: a verification command or a peer review.
+fn run_sync_check(
+    store: &Arc<WorkStore>,
+    meta: &AttemptOutcomeMeta<'_>,
+    summary: &str,
+    check: &VerificationPolicy,
+    pkg: &AgentWorkPackage,
+    executor: &dyn AgentExecutor,
+    on_progress: &mut dyn FnMut(WorkProgress),
+) -> Result<CheckOutcome, WorkError> {
+    match check {
         VerificationPolicy::AutomatedTests { command } => {
             // Ein `WorkError` hier (Kommando nicht startbar, `try_wait`
             // scheitert) ist ein KONFIGURATIONSFEHLER des Operators — kein
@@ -1958,34 +2376,105 @@ fn record_success(
             // nächsten Arbeitspaket. `?` propagiert stattdessen bis zum
             // Aufrufer von `run_to_completion` — der Lauf bricht sichtbar ab,
             // statt den Fehler stillschweigend in einen Retry umzudeuten.
-            match run_verification_command(command, &meta.workspace, VERIFY_COMMAND_TIMEOUT_SECS)? {
-                VerificationRun::Passed => {
-                    // Frischer Zeitstempel NACH dem (ggf. minutenlangen)
-                    // Prüfkommando — `meta.at_ms` stammt noch von VOR der
-                    // Prüfung; ihn hier weiterzuverwenden ließe
-                    // `WorkItemCompleted` vor `VerificationApproved` datieren
-                    // (Befund des Code-Reviews).
-                    let approved_at = now_ms();
-                    store.submit(WorkEvent::VerificationApproved {
-                        item: meta.item_id.clone(),
-                        attempt: meta.attempt_id.clone(),
-                        by: AUTOMATED_TESTS_BY.to_string(),
-                        reason: None,
-                        at_ms: approved_at,
-                    })?;
-                    meta.at_ms = approved_at;
-                    finish_completed(store, meta, summary, policy, gateway, on_progress)
-                }
-                VerificationRun::Failed(reason) => record_verification_rejected(
-                    store,
-                    &meta.item_id,
-                    &meta.attempt_id,
-                    reason,
-                    on_progress,
-                ),
-            }
+            Ok(
+                match run_verification_command(
+                    command,
+                    &meta.workspace,
+                    VERIFY_COMMAND_TIMEOUT_SECS,
+                )? {
+                    VerificationRun::Passed => CheckOutcome::Passed {
+                        by: AUTOMATED_TESTS_BY,
+                        note: None,
+                    },
+                    VerificationRun::Failed(reason) => CheckOutcome::Rejected {
+                        by: AUTOMATED_TESTS_BY,
+                        reason,
+                    },
+                },
+            )
         }
+        VerificationPolicy::PeerReview => {
+            run_peer_review(store, meta, summary, pkg, executor, on_progress)
+        }
+        // `VerificationPolicy::validate` (checked by `state::apply` for every
+        // item) admits nothing else into a composite.
+        other => Err(WorkError::Invalid(format!(
+            "'{other:?}' is no synchronous check"
+        ))),
     }
+}
+
+/// Lets a second agent review the attempt (`VerificationPolicy::PeerReview`)
+/// and reads its verdict strictly ([`parse_peer_verdict`]). The reviewer
+/// itself failing to run (`Err` from the executor) is a configuration error
+/// like a verification command that does not start: `WorkError`, the run
+/// stops visibly.
+///
+/// The reviewer's events reach `on_progress` as `WorkProgress::Agent` of the
+/// attempt, with the source `peer-review`, so trace and `--steps` show them
+/// apart from the author's.
+fn run_peer_review(
+    store: &Arc<WorkStore>,
+    meta: &AttemptOutcomeMeta<'_>,
+    summary: &str,
+    pkg: &AgentWorkPackage,
+    executor: &dyn AgentExecutor,
+    on_progress: &mut dyn FnMut(WorkProgress),
+) -> Result<CheckOutcome, WorkError> {
+    let diff = meta.git.review_diff();
+    let req = PeerReviewRequest::build(
+        &store.snapshot(),
+        pkg,
+        &meta.attempt_id,
+        summary,
+        &meta.artifacts_dir,
+        diff.as_deref(),
+    );
+    // Same reading as for the author's attempt (`execute_attempt`): a root
+    // FINAL "(abgebrochen)" is a literal model answer, not a stop.
+    let mut literal_cancel = false;
+    let mut on_event = |ev: &AgentEvent| {
+        if ev.etype == agentkit::FINAL && ev.source.is_empty() {
+            literal_cancel = ev.text() == Some("(abgebrochen)");
+        }
+        let source = if ev.source.is_empty() {
+            PEER_REVIEW_SOURCE.to_string()
+        } else {
+            format!("{PEER_REVIEW_SOURCE}/{}", ev.source)
+        };
+        on_progress(WorkProgress::Agent {
+            item: meta.item_id.clone(),
+            attempt: meta.attempt_number,
+            event: AgentEvent {
+                source,
+                ..ev.clone()
+            },
+        });
+    };
+    let answer = executor.peer_review(&req, &mut on_event).map_err(|e| {
+        WorkError::Invalid(format!(
+            "peer review of item '{}' could not run: {e}",
+            meta.item_id
+        ))
+    })?;
+    // A stop must not cost the author an attempt. The run's stop switch
+    // decides, not the answer alone: a stop during the provider's retry
+    // backoff ends the reviewer with "(keine Antwort)", not with the cancel
+    // sentinel. The sentinel still counts for executors that do not share
+    // the run's switch.
+    if meta.cancel.load(Ordering::SeqCst) || (answer == "(abgebrochen)" && !literal_cancel) {
+        return Ok(CheckOutcome::Interrupted);
+    }
+    Ok(match parse_peer_verdict(&answer) {
+        PeerVerdict::Approved { reason } => CheckOutcome::Passed {
+            by: PEER_REVIEW_BY,
+            note: reason,
+        },
+        PeerVerdict::Rejected { reason } => CheckOutcome::Rejected {
+            by: PEER_REVIEW_BY,
+            reason,
+        },
+    })
 }
 
 /// Schließt einen VERIFIZIERTEN (oder gar nicht verifikationspflichtigen)
@@ -2069,11 +2558,17 @@ fn record_git_commit(
 /// WÖRTLICH sowie die Artefaktpfade DIESES Versuchs — ausdrücklich OHNE den
 /// Gesprächsverlauf des Autors (§26 Phase 6): der Prüfer soll die Kriterien
 /// anhand der Artefakte beurteilen, nicht die Arbeit noch einmal machen.
+///
+/// `diff` is the change of the item branch under Git isolation
+/// ([`GitAttemptCtx::review_diff`]). The review item is not isolated itself
+/// and runs in the operator's workspace, where the unmerged branch is not
+/// checked out; without the diff the reviewer would judge code it cannot see.
 fn spawn_review_item(
     store: &Arc<WorkStore>,
     item_id: &WorkItemId,
     attempt_id: &AttemptId,
     at_ms: u64,
+    diff: Option<&str>,
 ) -> Result<WorkItemId, WorkError> {
     let snapshot = store.snapshot();
     let reviewed = snapshot
@@ -2089,10 +2584,13 @@ fn spawn_review_item(
         .map(|p| p.budget.max_attempts_per_item)
         .unwrap_or_else(|| WorkBudget::default().max_attempts_per_item);
 
+    // A `GitCommit` artifact names a branch, not a file `read_file` could
+    // open; the diff section below covers it.
     let mut artifacts: Vec<_> = snapshot
         .artifacts
         .values()
         .filter(|a| &a.attempt_id == attempt_id)
+        .filter(|a| a.kind != ArtifactKind::GitCommit)
         .collect();
     artifacts.sort_by_key(|a| id_order(&a.id));
 
@@ -2130,6 +2628,15 @@ fn spawn_review_item(
             )
             .unwrap();
         }
+        description.push('\n');
+    }
+    if let Some(diff) = diff {
+        description.push_str(
+            "### Code changes of the reviewed attempt\n\nThe item works under Git isolation: \
+             its code is committed on its own branch, not in your workspace, which shows the \
+             state without these changes. Judge the code from this diff.\n\n",
+        );
+        description.push_str(diff);
         description.push('\n');
     }
     description.push_str(
@@ -2181,18 +2688,17 @@ fn spawn_review_item(
     }
 }
 
-/// Journalt eine ABGELEHNTE automatisierte Prüfung: `VerificationRejected` an
-/// den (selbst erfolgreichen) Versuch, dann derselbe „fachlicher Fehlschlag"-
-/// Mechanismus wie [`record_failure`] — `recovery::finish_failed_attempt`
-/// erhöht `attempt_count` und gibt das Item frei, wenn noch Versuche übrig
-/// sind, genau wie bei einem regulären, nicht-verifikationsbedingten
-/// Fehlschlag. So bleibt „ist `max_attempts` erschöpft?" eine EINZIGE
-/// Entscheidung im Code, egal ob der Agent selbst scheiterte oder nur seine
-/// Prüfung.
+/// Journals a REJECTED synchronous check (`by` names the check):
+/// `VerificationRejected` on the (itself successful) attempt, then the same
+/// mechanism as any failed attempt ([`record_failure`]):
+/// `recovery::finish_failed_attempt` increments `attempt_count` and releases
+/// the item while attempts remain. So "is `max_attempts` used up?" stays ONE
+/// decision in the code, whether the agent failed or only its check.
 fn record_verification_rejected(
     store: &Arc<WorkStore>,
     item_id: &WorkItemId,
     attempt_id: &AttemptId,
+    by: &str,
     reason: String,
     on_progress: &mut dyn FnMut(WorkProgress),
 ) -> Result<AttemptOutcome, WorkError> {
@@ -2200,7 +2706,7 @@ fn record_verification_rejected(
     store.submit(WorkEvent::VerificationRejected {
         item: item_id.clone(),
         attempt: attempt_id.clone(),
-        by: AUTOMATED_TESTS_BY.to_string(),
+        by: by.to_string(),
         reason: reason.clone(),
         at_ms,
     })?;
@@ -2210,7 +2716,7 @@ fn record_verification_rejected(
         attempt_id,
         |item| {
             format!(
-                "Wiederholung {}/{} (automatisierte Prüfung abgelehnt)",
+                "Retry {}/{} ({by} rejected the result)",
                 item.attempt_count + 1,
                 item.max_attempts
             )
@@ -2220,7 +2726,7 @@ fn record_verification_rejected(
     on_progress(WorkProgress::ItemDone {
         item: item_id.clone(),
         ok: false,
-        summary: format!("Prüfung abgelehnt: {reason}"),
+        summary: format!("Verification rejected ({by}): {reason}"),
     });
     Ok(if released {
         AttemptOutcome::FailedRetryable
@@ -2643,5 +3149,51 @@ mod tests {
         }
         std::fs::remove_dir(&a).unwrap();
         std::fs::remove_dir(&b).unwrap();
+    }
+
+    /// #305: a diff over the cap is cut at a line end and names the
+    /// command for the full diff; one under the cap stays whole.
+    #[test]
+    fn review_diff_is_cut_at_a_line_end_over_the_cap() {
+        let line = "+0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n";
+        let big = line.repeat(REVIEW_DIFF_MAX_BYTES / line.len() + 10);
+        let out = format_review_diff("git diff a b", &big, false);
+        let shown = truncate_at_line(&big, REVIEW_DIFF_MAX_BYTES);
+        assert!(shown.len() <= REVIEW_DIFF_MAX_BYTES);
+        assert!(shown.ends_with('\n'), "cut inside a line");
+        assert!(
+            out.contains(&format!("cut after {} bytes", shown.len())),
+            "{out}"
+        );
+        assert!(out.contains("The full diff is `git diff a b`."));
+
+        let small = format_review_diff("git diff a b", "+one line\n", false);
+        assert!(!small.contains("cut"), "{small}");
+        let cut_by_git = format_review_diff("git diff a b", "+one line\n", true);
+        assert!(cut_by_git.contains("cut after 10 bytes"), "{cut_by_git}");
+        assert!(small.contains("+one line"));
+        assert!(!small.contains("cut"), "{small}");
+    }
+
+    /// #305: a first line longer than the cap is cut at a character
+    /// boundary, never inside a multi-byte character.
+    #[test]
+    fn review_diff_cut_respects_character_boundaries() {
+        let text = "\u{e4}".repeat(REVIEW_DIFF_MAX_BYTES);
+        let shown = truncate_at_line(&text, REVIEW_DIFF_MAX_BYTES + 1);
+        assert_eq!(shown.len(), REVIEW_DIFF_MAX_BYTES);
+    }
+
+    /// #305: a diff of a Markdown file with a code fence cannot close the
+    /// block early; an empty diff says so instead of an empty block.
+    #[test]
+    fn review_diff_fence_outlasts_backticks_and_empty_diff_is_named() {
+        let out = format_review_diff("git diff a b", "+```rust\n+fn x() {}\n+```\n", false);
+        assert!(out.contains("````diff\n"), "{out}");
+        assert!(out.trim_end().ends_with("````"), "{out}");
+
+        let empty = format_review_diff("git diff a b", "", false);
+        assert!(empty.contains("is empty"), "{empty}");
+        assert!(!empty.contains("```"));
     }
 }
