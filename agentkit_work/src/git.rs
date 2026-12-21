@@ -15,6 +15,7 @@
 //! installiertes `git`-Binary reicht, und `std::process::Command` hält den
 //! C-Compiler draußen.
 
+use std::collections::HashMap;
 use std::io::Read;
 use std::process::{Command, Output, Stdio};
 
@@ -149,6 +150,81 @@ pub(crate) fn branch_exists(workspace: &str, branch: &str) -> Result<bool, Strin
     Ok(output.status.success())
 }
 
+/// Local branch tips, with no deletion candidate for a symbolic ref, a
+/// checkout in any worktree or a branch tracking an upstream. With an
+/// upstream, `git branch -d` would check that branch instead of HEAD.
+pub(crate) fn cleanup_tips(
+    workspace: &str,
+    base: &str,
+) -> Result<HashMap<String, Option<String>>, String> {
+    let head = require_success(
+        run(workspace, &["symbolic-ref", "HEAD"])?,
+        "cleanup requires a checked-out branch",
+    )?;
+    if head != format!("refs/heads/{base}") {
+        return Err(format!(
+            "Check out the recorded base branch '{base}' before cleanup."
+        ));
+    }
+    // Keep paths out of the output: unlike ref names, they can contain
+    // spaces and newlines.
+    let format = concat!(
+        "--format=%(refname:strip=2) ",
+        "%(if)%(symref)%(worktreepath)%(upstream)%(then)protected%(else)%(objectname)%(end)"
+    );
+    let refs = require_success(
+        run(workspace, &["for-each-ref", format, "refs/heads/work/"])?,
+        "cannot list local branches",
+    )?;
+    Ok(refs
+        .lines()
+        .filter_map(|line| {
+            let (name, tip) = line.split_once(' ')?;
+            Some((
+                name.to_owned(),
+                (tip != "protected").then(|| tip.to_owned()),
+            ))
+        })
+        .collect())
+}
+
+pub(crate) fn commit_is_merged(workspace: &str, commit: &str) -> Result<bool, String> {
+    // Journal values must identify actual objects, never revision expressions.
+    if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("Invalid Git commit ID '{commit}'."));
+    }
+    let output = run(
+        workspace,
+        &[
+            "--no-replace-objects",
+            "merge-base",
+            "--is-ancestor",
+            commit,
+            "HEAD",
+        ],
+    )?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(format!(
+            "Cannot check commit '{commit}': {}",
+            shortest_line(&output.stderr)
+        )),
+    }
+}
+
+pub(crate) fn delete_merged_branch(workspace: &str, branch: &str) -> Result<(), String> {
+    // Let Git recheck merge and worktree safety at deletion time.
+    require_success(
+        run(
+            workspace,
+            &["--no-replace-objects", "branch", "-d", "--", branch],
+        )?,
+        &format!("cannot delete '{branch}'"),
+    )?;
+    Ok(())
+}
+
 /// Test-Fixture: legt `branch` bei `start_point` an (falls nötig) und checkt
 /// ihn im Arbeitsbaum von `workspace` aus. So sah ein Versuch aus, BEVOR jedes
 /// Item seinen eigenen Worktree bekam — die Tests stellen damit den Fußabdruck
@@ -236,10 +312,9 @@ pub fn ensure_worktree(
     Ok(())
 }
 
-/// Entfernt den Worktree unter `path` samt Inhalt (`--force`: auch mit
-/// uncommitteten Resten). Der Branch bleibt bestehen — die Integration und
-/// die Nachverfolgung brauchen ihn. Ein nicht (mehr) vorhandener Worktree ist
-/// kein Fehler.
+/// Removes the worktree at `path`, including uncommitted changes. A missing
+/// worktree is harmless. The branch stays available for integration until
+/// the operator explicitly runs `work cleanup`.
 pub fn remove_worktree(workspace: &str, path: &std::path::Path) -> Result<(), String> {
     let _admin = worktree_admin();
     remove_worktree_locked(workspace, path)
