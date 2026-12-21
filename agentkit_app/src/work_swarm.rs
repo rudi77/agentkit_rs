@@ -399,12 +399,15 @@ impl AgentExecutor for SwarmWorkExecutor {
                 "{}\n\n(Schwarm-Konsens: {approvals} Zustimmung(en))",
                 proposal.content
             )),
-            // Beide Limits laufen über denselben Sentinel wie ein
-            // Einzelagent am Schrittlimit (`runner::record_failure` mit
-            // `FailureKind::MaxSteps`) — ein bindender Verhaltenskontrakt des
-            // Kerns, den dieser Executor nutzt statt eine eigene
-            // Fehlerklassifikation zu erfinden.
-            CompletionReason::MessageLimitReached | CompletionReason::MaxRuntimeReached => {
+            // All limits go through the same sentinel as a single agent at
+            // its step limit (`runner::record_failure` with
+            // `FailureKind::MaxSteps`): a binding behaviour contract of the
+            // core that this executor uses instead of inventing its own
+            // failure classification.
+            CompletionReason::MessageLimitReached
+            | CompletionReason::MaxRuntimeReached
+            | CompletionReason::TokenLimitReached { .. }
+            | CompletionReason::ModelCallLimitReached { .. } => {
                 Ok(abgeliefert(&ctx).unwrap_or_else(|| "(max_steps erreicht)".to_string()))
             }
             // Leerlauf ist der Hänge-Schutz des Schwarms: die Mitglieder sind
