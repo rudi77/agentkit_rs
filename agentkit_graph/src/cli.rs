@@ -5,7 +5,7 @@
 //! Executable reicht nur durch — Verzeichnisse, wer der Mensch ist und wie man
 //! ihn fragt. Dadurch ist das Verb ohne Terminal testbar.
 
-use std::collections::HashSet;
+use std::collections::{BTreeSet, HashSet};
 use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -42,9 +42,9 @@ Aufruf:
                                      Benutzer-Wissen heben. Sie ist danach in
                                      JEDEM Projekt sichtbar.
 
-IDs mit dem Präfix u: (u:C-17, u:E-3) meinen das Benutzer-Wissen, alle anderen
-das Projekt. forget, merge, rename und promote fragen nach und laufen deshalb
-nur an einem Terminal.
+IDs with the prefix u: (u:C-17, u:E-3) mean the user knowledge, all others the
+project. forget (except with --dry-run), merge, rename, promote and
+doctor --repair ask first and therefore run only at a terminal.
 
 Optionen:
   --graph DIR          Projekt-Bundle (Standard: <workspace>/.agentkit/graph)
@@ -250,7 +250,10 @@ fn ask(cli: &mut GraphCli, frage: &str) -> Result<(), String> {
 }
 
 /// Deletes a claim, or an entity with its claims. The listing comes from the
-/// same edit that runs afterwards, so it names exactly what goes.
+/// same edit that runs afterwards, so it names exactly what goes. Under the
+/// write lock the edit runs again on the current state; when that would delete
+/// anything else than the listing showed (the graph changed while the question
+/// was open), nothing is deleted.
 fn forget(id: &str, dry_run: bool, cli: &mut GraphCli, out: &mut dyn Write) -> Result<(), String> {
     let (store, local) = store_for(cli, id)?;
     let index = store.snapshot();
@@ -266,7 +269,8 @@ fn forget(id: &str, dry_run: bool, cli: &mut GraphCli, out: &mut dyn Write) -> R
         }
     };
     let after = edit(&index, index.revision()).map_err(|e| e.to_string())?;
-    let listing = removal_listing(&index, &after, prefix_of(id));
+    let approved = Removal::between(&index, &after);
+    let listing = approved.listing(&index, prefix_of(id));
     if dry_run {
         return writeln!(out, "Would delete (dry run, nothing changed):\n{listing}").map_err(io);
     }
@@ -276,49 +280,111 @@ fn forget(id: &str, dry_run: bool, cli: &mut GraphCli, out: &mut dyn Write) -> R
             "{listing}\nDelete these records PERMANENTLY? (Retracting a claim with a reason would keep it as evidence.)"
         ),
     )?;
-    store.rewrite(edit).map_err(|e| e.to_string())?;
+    store
+        .rewrite(|current, revision| {
+            let next = edit(current, revision)?;
+            if Removal::between(current, &next) != approved {
+                return Err(crate::error::GraphError::Invalid(
+                    "the graph changed after the listing, so it no longer shows what would go; \
+                     nothing deleted, run forget again"
+                        .to_string(),
+                ));
+            }
+            Ok(next)
+        })
+        .map_err(|e| e.to_string())?;
     writeln!(out, "Deleted: {}.", id.trim()).map_err(io)
 }
 
-/// Claims and entities of `index` that `after` no longer contains.
-fn removal_listing(index: &GraphIndex, after: &[GraphOp], prefix: &str) -> String {
-    let mut kept_claims = HashSet::new();
-    let mut kept_entities = HashSet::new();
-    for op in after {
-        match op {
-            GraphOp::Claim(c) => kept_claims.insert(c.id.as_str()),
-            GraphOp::Entity(e) => kept_entities.insert(e.id.as_str()),
-            _ => false,
+/// The IDs of the records that an edit removes from an index.
+#[derive(PartialEq, Eq)]
+struct Removal {
+    claims: BTreeSet<String>,
+    entities: BTreeSet<String>,
+    sources: BTreeSet<String>,
+}
+
+impl Removal {
+    /// What `index` contains and `after` no longer does.
+    fn between(index: &GraphIndex, after: &[GraphOp]) -> Self {
+        let mut kept = HashSet::new();
+        for op in after {
+            match op {
+                GraphOp::Claim(c) => kept.insert(("C", c.id.as_str())),
+                GraphOp::Entity(e) => kept.insert(("E", e.id.as_str())),
+                GraphOp::Source(s) => kept.insert(("S", s.id.as_str())),
+                _ => false,
+            };
+        }
+        let gone = |kind: &'static str, ids: &mut dyn Iterator<Item = &String>| {
+            ids.filter(|id| !kept.contains(&(kind, id.as_str())))
+                .cloned()
+                .collect::<BTreeSet<String>>()
         };
+        Removal {
+            claims: gone("C", &mut index.claims().map(|c| &c.id)),
+            entities: gone("E", &mut index.entities().map(|e| &e.id)),
+            sources: gone("S", &mut index.sources().map(|s| &s.id)),
+        }
     }
-    let claims: Vec<String> = index
-        .claims()
-        .filter(|c| !kept_claims.contains(c.id.as_str()))
-        .map(|c| format!("  {}", claim_line(index, c, prefix)))
-        .collect();
-    let entities: Vec<String> = index
-        .entities()
-        .filter(|e| !kept_entities.contains(e.id.as_str()))
-        .map(|e| {
-            format!(
-                "  [{prefix}{}] {} ({}, {}@{})",
-                e.id, e.canonical_name, e.entity_type, e.layer, e.scope
-            )
-        })
-        .collect();
-    let section = |title: &str, lines: &[String]| {
-        let mut text = format!("{title} ({}):", lines.len());
-        for line in lines {
-            text.push('\n');
-            text.push_str(line);
+
+    /// One line per record, grouped by kind. Text from the graph may come from
+    /// a model, so control characters are shown escaped: they must not be able
+    /// to rewrite or hide lines of the question.
+    fn listing(&self, index: &GraphIndex, prefix: &str) -> String {
+        let claims: Vec<String> = index
+            .claims()
+            .filter(|c| self.claims.contains(&c.id))
+            .map(|c| claim_line(index, c, prefix))
+            .collect();
+        let entities: Vec<String> = index
+            .entities()
+            .filter(|e| self.entities.contains(&e.id))
+            .map(|e| {
+                format!(
+                    "[{prefix}{}] {} ({}, {}@{})",
+                    e.id, e.canonical_name, e.entity_type, e.layer, e.scope
+                )
+            })
+            .collect();
+        let sources: Vec<String> = index
+            .sources()
+            .filter(|s| self.sources.contains(&s.id))
+            .map(|s| format!("[{prefix}{}] {}", s.id, s.source_type))
+            .collect();
+        let mut text = String::new();
+        for (title, lines) in [
+            ("Claims", claims),
+            ("Entities", entities),
+            ("Sources", sources),
+        ] {
+            if !text.is_empty() {
+                text.push('\n');
+            }
+            text.push_str(&format!("{title} ({}):", lines.len()));
+            for line in lines {
+                text.push_str("\n  ");
+                text.push_str(&escape_controls(&line));
+            }
         }
         text
-    };
-    format!(
-        "{}\n{}",
-        section("Claims", &claims),
-        section("Entities", &entities)
-    )
+    }
+}
+
+/// `text` with control and bidirectional-override characters escaped
+/// (`\u{1b}`), so a terminal shows them instead of acting on them.
+fn escape_controls(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        if c.is_control()
+            || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+        {
+            out.extend(c.escape_unicode());
+        } else {
+            out.push(c);
+        }
+    }
+    out
 }
 
 fn merge(from: &str, into: &str, cli: &mut GraphCli, out: &mut dyn Write) -> Result<(), String> {

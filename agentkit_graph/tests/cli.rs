@@ -520,3 +520,90 @@ fn forget_of_an_unknown_id_names_both_kinds() {
     let err = result.unwrap_err();
     assert!(err.contains("no claim or entity 'E-99'"), "{err}");
 }
+
+#[test]
+fn forget_entity_lists_the_sources_that_go() {
+    let u = Umgebung::neu("forget_entity_sources");
+    lerne(&u.projekt(), "Deploy", "needs", "VPN");
+    lerne(&u.projekt(), "VPN", "uses", "WireGuard");
+    lerne(&u.projekt(), "Deploy", "uses", "Ansible");
+    let vpn = entity_named(&u.projekt(), "VPN");
+
+    let listing = u.ok(&["forget", &vpn, "--dry-run"]);
+    // Each claim has its own source; the two on VPN go, the third stays.
+    assert!(listing.contains("Sources (2):"), "{listing}");
+    assert!(listing.contains("test_run"), "{listing}");
+}
+
+#[test]
+fn forget_shows_control_characters_from_the_graph_escaped() {
+    let u = Umgebung::neu("forget_escape");
+    lerne(&u.projekt(), "Deploy", "needs\u{1b}[2K", "VPN\u{202e}");
+    let vpn = entity_named(&u.projekt(), "VPN\u{202e}");
+
+    let listing = u.ok(&["forget", &vpn, "--dry-run"]);
+    assert!(!listing.contains('\u{1b}'), "{listing:?}");
+    assert!(!listing.contains('\u{202e}'), "{listing:?}");
+    assert!(listing.contains("\\u{1b}[2K"), "{listing}");
+    assert!(listing.contains("VPN\\u{202e}"), "{listing}");
+}
+
+#[test]
+fn forget_deletes_nothing_when_the_graph_changed_during_the_question() {
+    let u = Umgebung::neu("forget_race");
+    lerne(&u.projekt(), "Deploy", "needs", "VPN");
+    let vpn = entity_named(&u.projekt(), "VPN");
+    let projekt = u.projekt();
+
+    // While the human reads the question, another writer adds a claim on VPN.
+    let mut confirm = |_: &str| {
+        lerne(&projekt, "VPN", "uses", "WireGuard");
+        true
+    };
+    let mut out = Vec::new();
+    let result = dispatch(
+        &["forget".to_string(), vpn.clone()],
+        &mut GraphCli {
+            project_dir: u.projekt(),
+            user_dir: Some(u.benutzer()),
+            human: Actor::human("dana"),
+            owner_key: Some(u.schluessel.clone()),
+            confirm: &mut confirm,
+        },
+        &mut out,
+    );
+    let err = result.unwrap_err();
+    assert!(err.contains("the graph changed"), "{err}");
+    let index = GraphStore::open_read_only(u.projekt()).unwrap();
+    assert!(index.entity(&vpn).is_some());
+    assert_eq!(index.claim_count(), 2);
+}
+
+#[test]
+fn forget_still_deletes_when_only_unrelated_records_changed() {
+    let u = Umgebung::neu("forget_unrelated");
+    lerne(&u.projekt(), "Deploy", "needs", "VPN");
+    let vpn = entity_named(&u.projekt(), "VPN");
+    let projekt = u.projekt();
+
+    let mut confirm = |_: &str| {
+        lerne(&projekt, "ripgrep", "replaces", "grep");
+        true
+    };
+    let mut out = Vec::new();
+    dispatch(
+        &["forget".to_string(), vpn.clone()],
+        &mut GraphCli {
+            project_dir: u.projekt(),
+            user_dir: Some(u.benutzer()),
+            human: Actor::human("dana"),
+            owner_key: Some(u.schluessel.clone()),
+            confirm: &mut confirm,
+        },
+        &mut out,
+    )
+    .unwrap();
+    let index = GraphStore::open_read_only(u.projekt()).unwrap();
+    assert!(index.entity(&vpn).is_none());
+    assert_eq!(index.claim_count(), 1);
+}

@@ -57,6 +57,7 @@ fn assemble(
         .iter()
         .flat_map(|c| [c.subject.as_str(), c.object.as_str()])
         .collect();
+    let maybe_orphaned: HashSet<&str> = maybe_orphaned.iter().map(String::as_str).collect();
 
     let mut ops: Vec<GraphOp> = sources
         .into_iter()
@@ -65,7 +66,9 @@ fn assemble(
     ops.extend(
         entities
             .iter()
-            .filter(|e| !maybe_orphaned.contains(&e.id) || connected.contains(e.id.as_str()))
+            .filter(|e| {
+                !maybe_orphaned.contains(e.id.as_str()) || connected.contains(e.id.as_str())
+            })
             .cloned()
             .map(GraphOp::Entity),
     );
@@ -124,13 +127,14 @@ fn drop_claims(
     endpoints: &[String],
     revision: GraphRevision,
 ) -> Vec<GraphOp> {
+    let gone: HashSet<&str> = gone.iter().copied().collect();
     let (entities, mut claims, sources, episodes) = records(index);
-    claims.retain(|c| !gone.contains(&c.id.as_str()));
+    claims.retain(|c| !gone.contains(c.id.as_str()));
     for claim in &mut claims {
         if claim
             .superseded_by
             .as_deref()
-            .is_some_and(|id| gone.contains(&id))
+            .is_some_and(|id| gone.contains(id))
         {
             claim.superseded_by = None;
             claim.updated_revision = revision;
