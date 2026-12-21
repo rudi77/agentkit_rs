@@ -354,7 +354,7 @@ fn repl_dispatch(
     let taken = std::mem::replace(agent, build_dummy());
     let (back, final_text, _hard, usage, _) = run_task(
         taken,
-        &prompt,
+        (&prompt, Default::default()),
         renderer,
         ctx.trace,
         agentkit::strategy::TurnSource::Model(strategy),

@@ -46,6 +46,8 @@ pub mod demo;
 pub mod documents;
 pub mod events;
 pub mod hooks;
+mod images;
+pub use images::PromptImages;
 mod jsonrpc;
 pub mod llm;
 pub mod lsp;

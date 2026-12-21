@@ -546,6 +546,12 @@ fn draw_composer(app: &App, f: &mut Frame, area: Rect, lay: InputLayout) {
         block = block.title(Span::styled(" Plan wartet auf Freigabe ", bold(t.violet)));
     }
 
+    if !app.images.is_empty() {
+        block = block.title(Span::styled(
+            format!(" Images: {} · /image clear ", app.images.len()),
+            bold(t.cyan),
+        ));
+    }
     let input = Paragraph::new(Text::from(lines))
         .scroll((offset as u16, 0))
         .block(block);

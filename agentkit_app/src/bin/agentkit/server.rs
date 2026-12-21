@@ -9,12 +9,19 @@ use agentkit_app::acp_netz;
 
 use super::args::{exit_usage_error, meta_option_pos, nimm_option};
 use super::aufbau::{
-    apply_hooks_flag, build_agent, build_mcp_hub, graph_session_end, resolve_graph,
+    apply_hooks_flag, apply_model_override, build_agent, build_llm, build_mcp_hub,
+    graph_session_end, resolve_graph,
 };
 use super::ausfuehren::{run_task, TokenBudget};
 use super::freigabe::policy_ohne_rueckfrage;
 use super::render::Renderer;
 use super::{install_ctrlc_handler, start, Pal, VERSION};
+
+fn reject_image_flag(args: &super::Args) {
+    if !args.images.is_empty() {
+        exit_usage_error("--image is for one-shot prompts. Send images in ACP prompt blocks.");
+    }
+}
 
 /// Direct tool access and publication of skill text are separate opt-ins.
 pub(super) fn run_mcp_serve(
@@ -33,6 +40,7 @@ pub(super) fn run_mcp_serve(
     let expose = take_flag("--expose-tools");
     let publish = take_flag("--expose-skills");
     let mut args = start::args_aus_argv(&rest, command);
+    reject_image_flag(&args);
     // Installed skills belong to the delegated agent. Only explicitly
     // selected roots may be read directly by a client.
     let skills = publish.then(|| {
@@ -94,7 +102,7 @@ pub(super) fn run_mcp_serve(
             };
             let (_, final_, hard_error, _, _) = run_task(
                 agent,
-                &task,
+                (&task, Default::default()),
                 &mut renderer,
                 None,
                 agentkit::strategy::TurnSource::Model(delegate_args.run_strategy),
@@ -175,6 +183,7 @@ pub(super) fn run_acp(rest: &[String], command: Option<&serde_json::Value>) -> s
     }
 
     let args = start::args_aus_argv(&rest, command);
+    reject_image_flag(&args);
     // Erst prüfen, dann bauen: ein Server ohne Wurzel oder Port soll nicht
     // erst MCP-Server starten.
     let netz = listen.map(|addr| {
@@ -189,6 +198,16 @@ pub(super) fn run_acp(rest: &[String], command: Option<&serde_json::Value>) -> s
     apply_hooks_flag(&args);
     let hub = build_mcp_hub(&args, false);
     let strategy = args.run_strategy;
+    // ACP initializes before the first session. Use the same offline provider
+    // selection as the session factory, including automatic fallback to demo.
+    apply_model_override(&args);
+    let (_, label) = build_llm(
+        &args.provider,
+        args.demo,
+        None,
+        args.reasoning_effort.as_deref(),
+    );
+    let images = !label.starts_with("demo");
     let factory: agentkit::acp::AgentFactory = Arc::new(
         move |cwd: &str, frage: ApproveFn| -> Result<Agent, String> {
             let mut sitzung = args.clone();
@@ -232,15 +251,19 @@ pub(super) fn run_acp(rest: &[String], command: Option<&serde_json::Value>) -> s
         if yes {
             eprintln!("[WARN] acp: -y gilt für jede Verbindung — run_shell läuft ohne Rückfrage.");
         }
-        acp_netz::lausche(listener, token, wurzel, strategy, VERSION, factory);
+        acp_netz::listen_with_images(listener, token, wurzel, strategy, VERSION, factory, images);
         return Ok(());
     }
-    agentkit::acp::serve(
+    agentkit::acp::serve_with_options(
         factory,
         strategy,
         std::io::BufReader::new(std::io::stdin()),
         std::io::stdout(),
         VERSION,
+        agentkit::acp::ServerOptions {
+            images,
+            ..Default::default()
+        },
     );
     Ok(())
 }

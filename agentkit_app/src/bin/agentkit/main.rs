@@ -331,7 +331,10 @@ fn main() -> std::io::Result<()> {
     } else {
         read_stdin_context()?
     };
-    let have_task = !args.prompt.trim().is_empty() || stdin_ctx.is_some() || !args.files.is_empty();
+    let have_task = !args.prompt.trim().is_empty()
+        || stdin_ctx.is_some()
+        || !args.files.is_empty()
+        || !args.images.is_empty();
     if !args.repl && (have_task || args.print_mode || args.each) {
         if let Err(e) = check_pipe_flags(&args) {
             eprintln!("[ERROR] {e}");

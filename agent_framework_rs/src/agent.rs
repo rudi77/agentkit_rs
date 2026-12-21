@@ -788,6 +788,7 @@ pub struct Agent {
     /// Usage of the agent's own `complete()` calls (compaction of `memory`)
     /// that is not on the bus yet; see [`Agent::complete_usage_melden`].
     complete_usage: Vec<Usage>,
+    pub(crate) prompt_images: crate::PromptImages,
 }
 
 /// Wraps the model for a compaction of `memory` and keeps the usage of every
@@ -853,6 +854,19 @@ impl Agent {
     /// daraus zur Laufzeit den aktiven Bus/Stop-Knopf.
     pub fn run_handle(&self) -> RunHandle {
         self.run.clone()
+    }
+
+    /// Attach images to the first task in this turn, including subsequent
+    /// model requests and strategy phases. Only text enters saved history.
+    pub fn with_prompt_images<T>(
+        &mut self,
+        images: crate::PromptImages,
+        run: impl FnOnce(&mut Self) -> T,
+    ) -> T {
+        let previous = std::mem::replace(&mut self.prompt_images, images);
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run(self)));
+        self.prompt_images = previous;
+        result.unwrap_or_else(|panic| std::panic::resume_unwind(panic))
     }
 
     pub(crate) fn with_turn_context<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
@@ -1099,6 +1113,12 @@ impl Agent {
         let mut pruefpflicht = Pruefpflicht::neu(self.verify_before_final, self.run.clone());
         pruefpflicht.roles = self.tools.verification.clone();
 
+        let task = if task.is_empty() && !self.prompt_images.is_empty() {
+            "[Image prompt]"
+        } else {
+            task
+        };
+        self.prompt_images.bind(task);
         self.verlauf().add_user(task);
 
         let mut abgeschnitten_nudged = false;
@@ -1379,7 +1399,7 @@ impl Agent {
                     ERROR,
                     EventData::Error {
                         name: None,
-                        error: e,
+                        error: self.prompt_images.event_error(&e).into_owned(),
                     },
                 ));
                 return Err(KEINE_ANTWORT.to_string());
@@ -1425,13 +1445,14 @@ impl Agent {
     where
         F: FnMut(AgentEvent),
     {
+        let messages = self.prompt_images.request(messages);
         loop {
             let can_switch = !stream.started && stream.remaining.len() > 0;
             let versuch = self
                 .stream_with_retry(
                     stream.model.as_ref(),
                     can_switch,
-                    messages,
+                    &messages,
                     cancel,
                     on_event,
                 )
@@ -1771,7 +1792,7 @@ impl Agent {
                                 "wait_ms": pause.as_millis() as u64,
                                 "elapsed_ms": since.elapsed().as_millis() as u64,
                                 "budget_ms": self.connect_retry_budget.as_millis() as u64,
-                                "error": last,
+                                "error": self.prompt_images.event_error(&last),
                             }),
                             -1,
                             "",
@@ -2352,6 +2373,7 @@ impl AgentBuilder {
             traced_tally: Default::default(),
             tallied_messages: 0,
             complete_usage: Vec::new(),
+            prompt_images: crate::PromptImages::default(),
         }
     }
 }

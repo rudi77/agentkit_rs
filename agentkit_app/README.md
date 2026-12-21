@@ -31,6 +31,16 @@ und Erklärung des Tools gehen in jedem Modellaufruf mit, auch wenn nie ein Schw
 LLM-Zugang) gibt es keinen Coding-Agenten und damit auch kein `swarm`-Tool — dieselbe
 Grenze gilt dort schon fürs `task`-Tool.
 
+## Image prompts
+
+Run `agentkit --image screenshot.png "Explain the error"` with a vision-capable
+model. Repeat `--image` for more files. In the TUI use `/image PATH`, then
+enter the prompt. ACP clients can send inline `image` blocks at the start
+of a turn when the server advertises image support. Demo mode accepts
+text only. See the
+[image input guide](../agent_framework_rs/docs/USER_MANUAL.md#image-input)
+for supported formats, limits and how attachments are handled.
+
 ## Sharing skills with an MCP client
 
 From the repository root, run `agentkit mcp-serve --expose-skills --skills agentkit_app/skills`

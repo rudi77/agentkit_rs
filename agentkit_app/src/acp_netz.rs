@@ -215,6 +215,19 @@ pub fn lausche(
     version: &str,
     fabrik: AgentFactory,
 ) {
+    listen_with_images(listener, token, wurzel, strategy, version, fabrik, false);
+}
+
+/// Serve ACP over TCP, advertising the same image capability as on stdio.
+pub fn listen_with_images(
+    listener: TcpListener,
+    token: String,
+    wurzel: PathBuf,
+    strategy: RunStrategy,
+    version: &str,
+    fabrik: AgentFactory,
+    images: bool,
+) {
     for strom in listener.incoming() {
         let strom = match strom {
             Ok(s) => s,
@@ -234,7 +247,7 @@ pub fn lausche(
                 .peer_addr()
                 .map(|a| a.to_string())
                 .unwrap_or_else(|_| "?".to_string());
-            match bediene(strom, &token, wurzel, strategy, &version, fabrik) {
+            match bediene(strom, &token, wurzel, strategy, &version, fabrik, images) {
                 Ok(()) => eprintln!("[acp] {wer}: Verbindung beendet"),
                 Err(e) => eprintln!("[acp] {wer}: {e}"),
             }
@@ -250,6 +263,7 @@ fn bediene(
     strategy: RunStrategy,
     version: &str,
     fabrik: AgentFactory,
+    images: bool,
 ) -> Result<(), String> {
     let io = |e: std::io::Error| e.to_string();
     // Die Frist gilt nur dem Vorspann: wer verbindet und schweigt, soll keinen
@@ -264,7 +278,17 @@ fn bediene(
     });
     let lesen = BufReader::new(strom.try_clone().map_err(io)?);
     let ende = strom.try_clone().map_err(io)?;
-    agentkit::acp::serve_netz(je_sitzung, strategy, lesen, strom, version);
+    agentkit::acp::serve_with_options(
+        je_sitzung,
+        strategy,
+        lesen,
+        strom,
+        version,
+        agentkit::acp::ServerOptions {
+            images,
+            cancel_on_disconnect: true,
+        },
+    );
     // Ausdrücklich schließen: hält irgendwo noch ein Agent seinen
     // Freigabe-Callback (und damit die Leitung), bliebe die Verbindung sonst
     // offen und die Brücke wartete auf ein Ende, das nie kommt.
