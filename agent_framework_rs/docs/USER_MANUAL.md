@@ -302,6 +302,7 @@ Optionen. Die eingebauten Werkzeuge:
 | `list_files` | Verzeichnisinhalt auflisten | nein |
 | `glob_files` | Find files by pattern (`**/*.py`). Inside a Git repository, files Git ignores (`.gitignore`) are skipped; `include_ignored: true` lists them too. | nein |
 | `grep` | Search file contents by regex (`path:line: text`). Skips the same files as `glob_files`; `include_ignored: true` searches them too. | nein |
+| [`repo_map`](#repository-map) | List declarations and Markdown headings by file and line, optionally filtered by name. Enable with `AGENTKIT_REPO_MAP=1`. | No |
 | `read_file` | Textdatei lesen; mit `von`/`bis` nur diesen Zeilenbereich (nummeriert). Ein erneutes Lesen derselben unveränderten Datei wird im Ergebnis vermerkt. | nein |
 | `read_pdf` | Text aus einer PDF extrahieren (Feature `pdf`) | nein |
 | `write_file` | Datei schreiben/überschreiben | ja* |
@@ -320,6 +321,47 @@ Optionen. Die eingebauten Werkzeuge:
 Zusätzlich kann der Agent **MCP-Werkzeuge** externer Server nutzen (siehe
 [Abschnitt 12](#12-mcp-externe-werkzeug-server)). Welche Werkzeuge in einer Session aktiv sind,
 zeigt im REPL `/tools`.
+
+### Repository map
+
+Set `AGENTKIT_REPO_MAP` to `1` or `true` before starting the coding agent.
+The map is off by default. Once enabled, the agent and its built-in
+`explorer` and `reviewer` can look up definitions before reading their bodies.
+This includes both members of the `discovery` and `review` work swarms.
+For custom tool lists, name `repo_map` explicitly. The `read_only` preset
+keeps its original selection.
+
+```bash
+AGENTKIT_REPO_MAP=1 agentkit --tools repo_map,read_file "Find the definition of Router and explain it"
+```
+
+```powershell
+$env:AGENTKIT_REPO_MAP = '1'
+agentkit --tools repo_map,read_file "Find the definition of Router and explain it"
+```
+
+| Tool arguments | Result |
+|---|---|
+| `{}` | Up to eight entries per file, shallowest paths first, then path and line order. |
+| `{"path":"src","glob":"**/*.rs","query":"router"}` | Names containing `router` in Rust files under `src`. The match ignores case and treats the query as literal text. |
+| `{"path":"src/router.rs"}` | A single file with one-based line numbers. Single-file and name searches lift the eight-entry limit. |
+
+Spaces in a query count. For example, `"API "` matches the heading `API guide`
+and excludes `APIs`.
+
+Each call scans current files without storing an index. The default `path` is
+the workspace. Directory searches follow the same ignore rules as `grep`.
+Set `include_ignored` to `true` to include Git-ignored files. Fixed exclusions
+such as `target` and `node_modules` still apply during traversal. The map skips
+binary, invalid UTF-8 and unreadable files and reports files over 2 MiB.
+The output budget is 8,000 characters by default. Set `max_chars` between
+256 and 15,000 or narrow the search if the map reports truncation.
+
+The tool recognizes common declarations in Rust, Python, JavaScript,
+TypeScript, Go, C# and Java, plus Markdown headings starting with `#`.
+It matches individual lines. It can miss multiline definitions and pick up
+examples inside comments or strings. Use `read_file` to verify a result
+and `grep` to find uses or search other languages.
 
 ---
 
@@ -955,17 +997,12 @@ bindet.
 
 - **Sandbox:** Alle Datei-/Ausführ-Werkzeuge sind auf das Arbeitsverzeichnis (`-w`) beschränkt.
   Pfade außerhalb werden abgelehnt.
-- **Nur-lesbare Zusatz-Wurzeln:** `--allow-read DIR` (mehrfach angebbar) erlaubt
-  `read_file`/`list_files`/`glob_files`/`grep`/`read_pdf` zusätzlich **absolute** Pfade unter
-  DIR. `write_file` und `edit_file` bleiben unverändert auf `-w` beschränkt und melden
-  ausdrücklich, wenn das Ziel in einer nur-lesbaren Wurzel liegt. Relative Pfade lösen weiterhin
-  immer gegen `-w` auf, damit `read_file("README.md")` eindeutig bleibt. Gedacht für
-  Referenzmaterial außerhalb des Projekts — etwa eine Skill-Sammlung, deren Skills auf eigene
-  Dateien verweisen. Der ehrliche Rahmen: das ist **keine** neue Angriffsfläche, denn `run_shell`
-  war noch nie pfadbeschränkt — eine Shell konnte diese Dateien immer schon mit `cat` lesen.
-  `--allow-read` lässt bloß `read_file` an dasselbe heran, statt dich zu zwingen, `-w` (und damit
-  die **Schreib**-Sandbox) über den ganzen Quellbaum aufzuziehen. Symlinks, die aus einer
-  Lese-Wurzel herausführen, werden abgelehnt.
+- **Read-only directories.** Use `--allow-read DIR` repeatedly to make external
+  reference material available to `read_file`, `list_files`, `glob_files`, `grep`,
+  `repo_map` and `read_pdf` by absolute path when enabled. Relative paths still resolve against
+  the workspace. Symlinks leading outside the allowed roots are rejected.
+  This option grants no write access to `write_file` or `edit_file`. Shell
+  commands already have their own access to the filesystem.
 - **Schreibgeschützte Pfade:** `--protect-paths 'tests/**,*.lock'` nennt kommagetrennte
   Pfadmuster. `write_file` und `edit_file` lehnen **bestehende** Dateien ab, die darauf
   passen — für den Haupt-Agenten und jeden Sub-Agenten; neue Dateien anzulegen bleibt erlaubt.

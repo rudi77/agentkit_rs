@@ -7,9 +7,8 @@
 //!
 //! `run_shell` ist plattformübergreifend: PowerShell auf Windows, sonst bash.
 //!
-//! `glob_files` und `grep` sind read-only Such-Tools (Datei-Glob bzw. Inhalts-Regex)
-//! und Teil der [`READ_ONLY_TOOLS`]-Teilmenge, die read-only-Sub-Agenten-Rollen
-//! bekommen (siehe `roles.rs`).
+//! Read-only searches cover paths with `glob_files`, contents with `grep`
+//! and declarations with the optional `repo_map`.
 
 use crate::agent::{stopped, Cancel, RunHandle};
 use crate::hooks::Hooks;
@@ -23,6 +22,7 @@ mod checkpoint_store;
 mod git_visible;
 mod nested_instructions;
 pub use nested_instructions::without_nested_instructions;
+mod repo_map;
 mod shells;
 #[cfg(feature = "web")]
 mod web;
@@ -558,6 +558,7 @@ pub struct CodingTools {
     /// Register the background-shell tools? Off by default: the tool list the
     /// model sees stays as it was.
     background_shells: bool,
+    repo_map: bool,
     /// Append a subdirectory's `AGENTS.md` to the first result that reaches
     /// it (see [`nested_instructions`]). Off by default; the frontends turn it
     /// on together with the workspace `AGENTS.md`.
@@ -616,6 +617,7 @@ impl CodingTools {
             lsp: None,
             shells: Arc::new(Mutex::new(BackgroundShells::default())),
             background_shells: false,
+            repo_map: false,
             nested_instructions: false,
             web_fetch: false,
             sandbox_roots,
@@ -627,6 +629,13 @@ impl CodingTools {
     /// like [`Self::with_hooks`].
     pub fn with_background_shells(mut self, on: bool) -> Self {
         self.background_shells = on;
+        self
+    }
+
+    /// Enable the read-only `repo_map` tool before [`register`](Self::register).
+    /// Restricted roles must also list it explicitly in their tool selection.
+    pub fn with_repo_map(mut self, on: bool) -> Self {
+        self.repo_map = on;
         self
     }
 
@@ -962,7 +971,7 @@ impl CodingTools {
         })
     }
 
-    /// The candidate files of `glob_files` and `grep` below `root`.
+    /// Candidate files for the read-only search tools below `root`.
     ///
     /// Inside a Git work tree only what Git does not ignore (`.gitignore` at
     /// every level, `.git/info/exclude`, the global excludes file; tracked
@@ -1946,6 +1955,23 @@ Verhalten herstellt."
                 },
             );
         }
+        if self.repo_map && want("repo_map") {
+            let me = self.clone();
+            registry.add(
+                "repo_map",
+                "Outline declarations and Markdown headings by file and line. Read-only, \
+                 approximate (line patterns can miss multiline definitions or match comments). \
+                 Supports Rust, Python, JS/TS, Go, C# and Java. Narrow by path or symbol name.",
+                json!({"type": "object", "properties": {
+                    "path": {"type": "string", "description": "Directory (default '.') or single file for a detailed outline."},
+                    "query": {"type": "string", "description": "Case-insensitive substring of a symbol name or heading."},
+                    "glob": {"type": "string", "description": "Filter paths relative to the start directory, e.g. '**/*.rs'."},
+                    "include_ignored": {"type": "boolean", "description": "Also search files ignored by Git (default false)."},
+                    "max_chars": {"type": "integer", "minimum": 256, "maximum": 15000, "description": "Output budget in characters (default 8000)."}},
+                 "required": []}),
+                move |args| me.repo_map(args),
+            );
+        }
         if want("read_file") {
             let me = self.clone();
             registry.add(
@@ -2208,9 +2234,9 @@ Verhalten herstellt."
             if vorher.contains(&name) {
                 continue;
             }
-            // READ_ONLY_TOOLS bleibt die eine Wahrheit darüber, was lesend ist;
-            // die Deklaration leitet sich daraus ab.
-            let effect = if READ_ONLY_TOOLS.contains(&name.as_str()) {
+            // Optional tools can be safe for planning without expanding the
+            // default tool list of every read-only role.
+            let effect = if name == "repo_map" || READ_ONLY_TOOLS.contains(&name.as_str()) {
                 ToolEffect::ReadOnly
             } else {
                 ToolEffect::Destructive

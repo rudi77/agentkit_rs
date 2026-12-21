@@ -282,16 +282,32 @@ pub struct ExtraToolCtx<'a> {
 /// `Arc` statt Referenz, damit [`crate::tui::TuiConfig`] ohne Lifetime auskommt.
 pub type ExtraTools = Arc<dyn Fn(&mut ToolRegistry, &ExtraToolCtx) + Send + Sync>;
 
-/// Opt-in for the background-shell tools (`shell_start`, `shell_output`,
-/// `shell_stop`): `AGENTKIT_BACKGROUND_SHELLS=1` (or `true`). Read from the
-/// environment like `AGENTKIT_HOOKS`, so every build path (CLI, TUI, work
-/// runner) behaves the same without a new flag. Off by default: the tool list
-/// the model sees stays unchanged.
-fn background_shells_enabled() -> bool {
-    matches!(
-        std::env::var("AGENTKIT_BACKGROUND_SHELLS").as_deref(),
-        Ok("1") | Ok("true")
-    )
+/// Keep optional schemas out of the model's default tool list across CLI,
+/// TUI and work runs.
+fn tool_enabled(variable: &str) -> bool {
+    matches!(std::env::var(variable).as_deref(), Ok("1") | Ok("true"))
+}
+
+/// Apply user settings shared by coding agents and work swarms. Configure
+/// built-ins before merging custom roles so their allowlists stay exact.
+pub fn coding_tools_and_roles(coding: CodingTools) -> (CodingTools, Vec<AgentRole>) {
+    let repo_map = tool_enabled("AGENTKIT_REPO_MAP");
+    let coding = coding
+        .with_hooks(crate::Hooks::from_env())
+        // A language server starts without approval, so only trust user config.
+        .with_lsp(crate::lsp::Lsp::from_user_config())
+        .with_repo_map(repo_map);
+    let mut roles = builtin_roles();
+    if repo_map {
+        for role in &mut roles {
+            if matches!(role.name.as_str(), "explorer" | "reviewer") {
+                if let Some(names) = &mut role.tools {
+                    names.push("repo_map".into());
+                }
+            }
+        }
+    }
+    (coding, roles)
 }
 
 /// Environment variable that turns off nested `AGENTS.md` loading (`0`,
@@ -300,7 +316,7 @@ fn background_shells_enabled() -> bool {
 pub const NESTED_INSTRUCTIONS_ENV: &str = "AGENTKIT_NESTED_INSTRUCTIONS";
 
 /// Load the `AGENTS.md` of a subdirectory when the agent first touches it?
-/// Read from the environment like [`background_shells_enabled`], so every
+/// Read from the environment like [`tool_enabled`], so every
 /// build path behaves the same without a new flag.
 fn nested_instructions_enabled() -> bool {
     nested_instructions_from(std::env::var(NESTED_INSTRUCTIONS_ENV).ok().as_deref())
@@ -320,10 +336,7 @@ fn nested_instructions_from(value: Option<&str>) -> bool {
 /// itself (the swarm members) does not get the tool. Off by default: the tool
 /// reaches outside the machine.
 fn web_fetch_enabled() -> bool {
-    matches!(
-        std::env::var(crate::coding::WEB_FETCH_ENV).as_deref(),
-        Ok("1") | Ok("true")
-    )
+    tool_enabled(crate::coding::WEB_FETCH_ENV)
 }
 
 /// Konfiguration des vollen Coding-Agenten (gemeinsam von CLI und TUI befüllt).
@@ -787,16 +800,10 @@ pub fn build_coding_agent(
         )
         .with_protected_paths(cfg.protect_paths.to_vec())
         .with_read_roots(cfg.allow_read.to_vec())
-        // Aus der Umgebung statt aus `cfg`: so bekommt jeder Bauweg (CLI, TUI,
-        // Work-Runner) dieselben Hooks, ohne dass jeder sie durchreichen muss —
-        // dasselbe Muster wie `AGENTKIT_ALLOW`.
-        .with_hooks(crate::Hooks::from_env())
-        // From the user config, never from the repository: a language server
-        // starts without approval, like a hook.
-        .with_lsp(crate::lsp::Lsp::from_user_config())
-        .with_background_shells(background_shells_enabled())
+        .with_background_shells(tool_enabled("AGENTKIT_BACKGROUND_SHELLS"))
         .with_nested_instructions(nested)
         .with_web_fetch(web_fetch_enabled());
+    let (coding, mut roles) = coding_tools_and_roles(coding);
     let mut tools = ToolRegistry::new();
     coding.register(&mut tools, None);
 
@@ -861,11 +868,9 @@ pub fn build_coding_agent(
     // der Rest an die eingebauten `explorer`/`tester`/`reviewer` — das Modell
     // greift zu den Namen, die es kennt. Wer ein Team erzwingen will, muss die
     // Alternative wegnehmen können.
-    let mut roles = if cfg.agents_only && cfg.agents.is_some() {
-        Vec::new()
-    } else {
-        builtin_roles()
-    };
+    if cfg.agents_only && cfg.agents.is_some() {
+        roles.clear();
+    }
     // Mehrere Verzeichnisse mit `;` wie bei `--skills`; bei gleichem Rollennamen
     // gewinnt das später genannte (so mischt `merge_roles`).
     for dir in cfg.agents.into_iter().flat_map(|d| d.split(';')) {

@@ -29,6 +29,18 @@ sonst:
 
 ### Bewusste Unterschiede zu Python
 
+- **[Repository map](docs/USER_MANUAL.md#repository-map) (`repo_map`, Rust only).**
+  Enable with `AGENTKIT_REPO_MAP=1` or call `CodingTools::with_repo_map(true)`
+  before registering tools. This keeps the default tool list and its prompt
+  cost unchanged. The environment setting also enables the map for members
+  of the `discovery` and `review` work swarms.
+  Ask for a directory overview or find declarations by name
+  before reading their bodies. The tool shares the file walk, sandbox and size limit with
+  `grep`. It uses the existing regex crate to keep the offline build free of
+  native grammar dependencies. Only the patterns are cached. Each call reads
+  the current files, so edits outside the agent are visible and no source
+  index is written to disk. The outline is approximate and has no call graph
+  or reference resolution.
 - **`doc_ingest` — große Dokumente als Abschnitte (`src/documents.rs`).** Das Original
   kennt kein Pendant. Das Tool zerlegt ein PDF (Feature `pdf`), Markdown oder Text an
   den Überschriften deterministisch in Abschnitte von höchstens 12.000
@@ -725,13 +737,13 @@ sonst:
   Aufträge am Ende der Verbindung abbricht — über stdio endet mit dem Editor auch der
   Agent, ein Server liefe sonst unbeaufsichtigt weiter. Kein TLS (keine neue Abhängigkeit);
   gedacht für Loopback, Tunnel oder VPN.
-- **Deklarierte Tool-Wirkung statt Namens-Heuristik** (`ToolEffect`, `ToolRegistry::declare`
-  in `src/tools.rs`, kein Python-Pendant). Ein Tool sagt selbst, ob es nur liest oder
-  schreibt; `dry_run_blocking` folgt der Deklaration und rät nur bei Tools ohne Angabe am
-  Namen (`is_likely_destructive`). Die Coding-Tools leiten ihre Angabe aus `READ_ONLY_TOOLS`
-  ab (eine Liste bleibt die Wahrheit), MCP-Tools aus den `readOnlyHint`/`destructiveHint`-
-  Annotationen ihres Servers. Behoben ist damit der dokumentierte Fehltreffer `update_plan`,
-  den `--dry-run` wegen „update" blockierte.
+- **Declared tool effects** (`ToolEffect`, `ToolRegistry::declare` in `src/tools.rs`, Rust only).
+  `dry_run_blocking` uses each tool's declared effect and falls back to its name
+  (`is_likely_destructive`) only when no effect is declared. This lets `update_plan`
+  run under `--dry-run` despite its name. Coding tools in `READ_ONLY_TOOLS` and the
+  optional `repo_map` are read-only. Classifying `repo_map` separately keeps the
+  `read_only` role preset unchanged. MCP tools use the server's `readOnlyHint`
+  and `destructiveHint` annotations.
 - **Hooks around tools, prompts and sessions** (`src/hooks.rs`, no Python counterpart).
   Shell commands come from `~/.agentkit/hooks.json` or `--hooks FILE` (`AGENTKIT_HOOKS`).
   They run without approval, so agentkit never discovers them in a repository.

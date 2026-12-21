@@ -697,7 +697,7 @@ fn tool_kind(name: &str) -> &'static str {
     match name {
         "read_file" | "read_pdf" | "list_files" | "git_status" | "git_diff" | "git_log"
         | "git_show" | "read_skill" | "list_skills" | "recall" => "read",
-        "grep" | "glob_files" => "search",
+        "grep" | "glob_files" | "repo_map" => "search",
         "web_fetch" => "fetch",
         "write_file" | "edit_file" => "edit",
         "run_shell" | "shell_start" => "execute",
