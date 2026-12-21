@@ -1,6 +1,6 @@
 //! `WorkEvent` — der einzige Mutator des Zustands.
 //!
-//! Every journal line is one of these 23 events (see the plan, "Journal
+//! Every journal line is one of these 25 events (see the plan, "Journal
 //! format"). There is deliberately **no** `WorkItemReady` (readiness is a
 //! derived view, `state::ready_items`) and **no** separate
 //! `WorkItemStarted`/`WorkItemCanceled`:
@@ -118,6 +118,25 @@ pub enum WorkEvent {
         extra_attempts: u32,
         at_ms: u64,
     },
+    /// The operator changed the text of an item (`agentkit work edit-item`):
+    /// each `Some` field replaces the old value, `None` keeps it. Only
+    /// `Pending` and `Failed` items accept it (`WorkState::check_editable`):
+    /// a running or waiting attempt already works from the old text, a done
+    /// item is history. The next work package reads the new text.
+    WorkItemEdited {
+        item: WorkItemId,
+        title: Option<String>,
+        description: Option<String>,
+        acceptance_criteria: Option<Vec<String>>,
+        at_ms: u64,
+    },
+    /// The operator deleted an item (`agentkit work delete-item`). A
+    /// tombstone, not an erasure: the item moves to
+    /// `WorkState::deleted_items`, its attempts and artifacts stay where they
+    /// are, and the earlier events of the item stay in the journal. Scheduling
+    /// and every item list see only `WorkState::items`, so the item is gone
+    /// from both. The rules are in `WorkState::check_deletable`.
+    WorkItemDeleted { item: WorkItemId, at_ms: u64 },
     /// Reine Journal-Markierung für eine Kompaktierung — mutiert keinen
     /// Domänenzustand, nur der Store reagiert darauf.
     CheckpointCreated { seq: u64, at_ms: u64 },

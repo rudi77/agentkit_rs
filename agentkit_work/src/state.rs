@@ -62,6 +62,13 @@ pub struct WorkState {
     /// als vom Bediener angelegt, exakt das Verhalten von vorher.
     #[serde(default)]
     agent_added: BTreeSet<WorkItemId>,
+    /// Items the operator deleted (`WorkEvent::WorkItemDeleted`), kept as
+    /// tombstones: out of `items`, so neither scheduling nor any list sees
+    /// them, but still here, so their attempts and artifacts keep the item
+    /// they belong to. `#[serde(default)]`, so a snapshot line from before
+    /// still loads.
+    #[serde(default)]
+    pub deleted_items: BTreeMap<WorkItemId, WorkItem>,
     /// Letzte angewandte Journal-Sequenznummer. Teil des Snapshots, damit ein
     /// neu geöffneter Store nahtlos weiterzählt statt Sequenznummern zu wiederholen.
     pub seq: u64,
@@ -95,6 +102,7 @@ impl WorkState {
         self.project.is_some() as usize
             + self.runs.len()
             + self.items.len()
+            + self.deleted_items.len()
             + self.attempts.len()
             + self.leases.len()
             + self.artifacts.len()
@@ -143,7 +151,7 @@ impl WorkState {
             WorkEvent::WorkItemCreated { item } | WorkEvent::WorkItemAddedByAgent { item, .. } => {
                 // Siehe Kommentar bei `RunStarted` — dieselbe Absicherung für
                 // Work Items.
-                if self.items.contains_key(&item.id) {
+                if self.items.contains_key(&item.id) || self.deleted_items.contains_key(&item.id) {
                     return Err(WorkError::Invalid(format!(
                         "Work Item '{}' existiert bereits",
                         item.id
@@ -308,6 +316,44 @@ impl WorkState {
                     .filter(|&limit| limit > it.max_attempts)
                     .ok_or_else(|| WorkError::Invalid("Invalid attempt limit increase".into()))?;
                 it.updated_at_ms = *at_ms;
+            }
+            WorkEvent::WorkItemEdited {
+                item,
+                title,
+                description,
+                acceptance_criteria,
+                at_ms,
+            } => {
+                self.check_editable(item)?;
+                if title.is_none() && description.is_none() && acceptance_criteria.is_none() {
+                    return Err(WorkError::Invalid(format!(
+                        "edit of work item '{item}' changes nothing"
+                    )));
+                }
+                for (name, value) in [("title", title), ("description", description)] {
+                    if value.as_deref().is_some_and(|v| v.trim().is_empty()) {
+                        return Err(WorkError::Invalid(format!(
+                            "{name} of work item '{item}' must not be empty"
+                        )));
+                    }
+                }
+                let it = self.item_mut(item)?;
+                if let Some(title) = title {
+                    it.title = title.clone();
+                }
+                if let Some(description) = description {
+                    it.description = description.clone();
+                }
+                if let Some(criteria) = acceptance_criteria {
+                    it.acceptance_criteria = criteria.clone();
+                }
+                it.updated_at_ms = *at_ms;
+            }
+            WorkEvent::WorkItemDeleted { item, at_ms } => {
+                self.check_deletable(item)?;
+                let mut it = self.items.remove(item).expect("check_deletable found it");
+                it.updated_at_ms = *at_ms;
+                self.deleted_items.insert(item.clone(), it);
             }
             WorkEvent::CheckpointCreated { .. } => {
                 // Reine Journal-Markierung — der Store kompaktiert, die Domäne
@@ -734,6 +780,85 @@ impl WorkState {
             .filter(|it| it.run_id == run_id && is_planned_work(it))
             .count() as u32;
         (count.saturating_add(adding) > max).then_some((max, count))
+    }
+
+    /// Whether the operator may edit item `id` now (`WorkEvent::WorkItemEdited`):
+    /// only `Pending` and `Failed`. A running attempt or one awaiting
+    /// verification already works from the old text, and `Completed` or
+    /// `Canceled` items are history.
+    fn check_editable(&self, id: &str) -> Result<(), WorkError> {
+        let item = self.live_item(id)?;
+        if !matches!(
+            item.status,
+            WorkItemStatus::Pending | WorkItemStatus::Failed
+        ) {
+            return Err(WorkError::Invalid(format!(
+                "work item '{id}' is '{}'; only pending or failed items can be edited",
+                item.status
+            )));
+        }
+        Ok(())
+    }
+
+    /// Whether the operator may delete item `id` now (`WorkEvent::
+    /// WorkItemDeleted`). Refused:
+    ///
+    /// - `Running`, `AwaitingVerification`, `Completed`: an attempt is open,
+    ///   or finished work would vanish from the plan its dependents built on.
+    /// - Items the runtime itself depends on: the planning item (its absence
+    ///   would lift the plan-approval gate in `scheduler::decide`), review
+    ///   items (`verifies`; the reviewed item would wait forever) and the
+    ///   integration item.
+    /// - Items another item depends on: the dependent would wait forever on a
+    ///   missing ID. Delete the dependent first.
+    fn check_deletable(&self, id: &str) -> Result<(), WorkError> {
+        let item = self.live_item(id)?;
+        if !matches!(
+            item.status,
+            WorkItemStatus::Pending | WorkItemStatus::Failed | WorkItemStatus::Canceled
+        ) {
+            return Err(WorkError::Invalid(format!(
+                "work item '{id}' is '{}'; only pending, failed or canceled items can be deleted",
+                item.status
+            )));
+        }
+        if matches!(
+            item.kind,
+            crate::model::WorkItemKind::Planning | crate::model::WorkItemKind::Integration
+        ) || item.verifies.is_some()
+        {
+            return Err(WorkError::Invalid(format!(
+                "work item '{id}' was created by the runtime (planning, review or integration) \
+                 and cannot be deleted"
+            )));
+        }
+        let dependents: Vec<&str> = self
+            .items
+            .values()
+            .filter(|it| it.dependencies.iter().any(|dep| dep == id))
+            .map(|it| it.id.as_str())
+            .collect();
+        if !dependents.is_empty() {
+            return Err(WorkError::Invalid(format!(
+                "work item '{id}' cannot be deleted: {} depend(s) on it; delete those first",
+                dependents.join(", ")
+            )));
+        }
+        Ok(())
+    }
+
+    /// The item `id` from `items`; a deleted one is named as such instead of
+    /// as unknown.
+    fn live_item(&self, id: &str) -> Result<&WorkItem, WorkError> {
+        if let Some(item) = self.items.get(id) {
+            return Ok(item);
+        }
+        if self.deleted_items.contains_key(id) {
+            return Err(WorkError::Invalid(format!(
+                "work item '{id}' has been deleted"
+            )));
+        }
+        Err(WorkError::NotFound(format!("work item '{id}'")))
     }
 
     /// Ob ein Agent `id` über `work_add_item` angelegt hat — dann stammt auch
