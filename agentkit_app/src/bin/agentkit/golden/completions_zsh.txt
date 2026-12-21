@@ -8,7 +8,7 @@ _agentkit() {
     # Datei-Vervollständigung unten durch.
     local prev="${words[CURRENT-1]}"
     if [[ "$prev" == "work" ]]; then
-        _values 'work-unterkommando' create list run resume status items events watch budget pause cancel add-items retry approve reject
+        _values 'work-unterkommando' create list run resume status items events watch budget pause cancel add-items edit-item delete-item retry approve reject migrate
         return
     fi
     if [[ "$prev" == "viz" ]]; then

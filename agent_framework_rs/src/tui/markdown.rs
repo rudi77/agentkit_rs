@@ -478,7 +478,11 @@ fn style_plan_line(raw: &str, theme: &Theme) -> Vec<Span<'static>> {
 // ------------------------------------------------------------------ Hilfe-Text
 
 /// Kompakte Befehls- und Tastenkürzel-Liste für `/help` im Transcript.
-pub fn help_lines(extra_commands: &[TuiCommand], theme: &Theme) -> Vec<Line<'static>> {
+pub fn help_lines(
+    extra_commands: &[TuiCommand],
+    prompt_commands: &[crate::PromptCommand],
+    theme: &Theme,
+) -> Vec<Line<'static>> {
     let mut out = vec![Line::from(vec![
         Span::styled("  ✦ ", bold(theme.accent)),
         Span::styled("Befehle", bold(theme.text)),
@@ -495,6 +499,18 @@ pub fn help_lines(extra_commands: &[TuiCommand], theme: &Theme) -> Vec<Line<'sta
         ]));
     }
     for cmd in extra_commands {
+        out.push(Line::from(vec![
+            Span::styled(format!("    /{:<25} ", cmd.name), fg(theme.cyan)),
+            Span::styled(cmd.help.clone(), fg(theme.text_dim)),
+        ]));
+    }
+    if !prompt_commands.is_empty() {
+        out.push(Line::from(vec![
+            Span::styled("  ✦ ", bold(theme.accent)),
+            Span::styled("Custom commands (send their prompt)", bold(theme.text)),
+        ]));
+    }
+    for cmd in prompt_commands {
         out.push(Line::from(vec![
             Span::styled(format!("    /{:<25} ", cmd.name), fg(theme.cyan)),
             Span::styled(cmd.help.clone(), fg(theme.text_dim)),

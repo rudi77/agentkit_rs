@@ -55,7 +55,8 @@ name: release
 # and `agentkit-plugins.json` (plugins `dokumente` from
 # agent_framework_rs/examples/dokumente/plugin and `coding` from
 # agentkit_app/plugins/coding), the packages that `agentkit skills install NAME`
-# and `agentkit plugins install NAME` fetch from `releases/latest/download/…`.
+# and `agentkit plugins install NAME` fetch alongside `SHA256SUMS` using the
+# same latest stable release tag.
 # Built with `agentkit … pack`, checked on every variant.
 on:
   push:
