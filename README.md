@@ -39,8 +39,9 @@ Entscheidungshilfe samt lauffähiger Beispiele (alle offline, ohne API-Key) steh
 
 ## Installation
 
-Prebuilt binaries (Linux x86_64/aarch64, Windows x86_64, macOS Intel/Apple Silicon;
-with and without TUI) are attached to every
+Prebuilt binaries (Linux x86_64/aarch64, a static Linux x86_64 build for Alpine and other
+systems without glibc, Windows x86_64, macOS Intel/Apple Silicon; with and without TUI)
+are attached to every
 [GitHub release](https://github.com/rudi77/agentkit_rs/releases). Details and all
 ways (setup script, `cargo install`, install scripts) are in [INSTALL.md](INSTALL.md).
 
@@ -109,8 +110,8 @@ cargo test --manifest-path ctxman_rs/Cargo.toml --features http
 ```
 
 [`.github/workflows/release.yml`](.github/workflows/release.yml) builds the release on
-every `v*` tag: ten binaries (Linux x86_64/aarch64, Windows x86_64, macOS x86_64/aarch64,
-each `voll`/`cli`), the `ctxman` crate archive and `agentkit-examples.zip` with all
+every `v*` tag: twelve binaries (Linux x86_64/aarch64, static Linux x86_64 (musl), Windows
+x86_64, macOS x86_64/aarch64, each `voll`/`cli`), the `ctxman` crate archive and `agentkit-examples.zip` with all
 examples.
 
 ## Mitwirken

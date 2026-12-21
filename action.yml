@@ -1,7 +1,9 @@
 name: agentkit
 description: >-
   Run the agentkit coding agent for reviews, issue fixes and maintenance.
-  The Linux binary requires glibc. No Python or container runtime is required.
+  The Linux binary requires glibc (for Alpine and other systems without glibc,
+  the release has a static `-musl` binary, see INSTALL.md). No Python or
+  container runtime is required.
 author: rudi77
 branding:
   icon: cpu
