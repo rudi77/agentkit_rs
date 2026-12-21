@@ -68,8 +68,9 @@ pub struct AnthropicLlm {
     thinking: bool,
     /// The original content blocks of the answers that contained thinking
     /// blocks, keyed by the [`fingerprint`] of the assistant message as it
-    /// stands in the history (per turn, see there). `Arc`, because sub-agents
-    /// share the same LLM and their streams run on their own threads.
+    /// stands in the history (with its conversation prefix, see there). `Arc`,
+    /// because sub-agents share the same LLM and their streams run on their own
+    /// threads.
     ///
     /// Grows with the session (one entry per answer); that is the same order
     /// of magnitude as the history itself and ends with the process.
@@ -189,7 +190,7 @@ impl Llm for AnthropicLlm {
         }
         let blocks = v["content"].as_array().cloned().unwrap_or_default();
         let (text, tool_calls) = openai_view(&blocks);
-        remember_blocks(&self.replay, assistant_turn(messages), &blocks);
+        remember_blocks(&self.replay, prefix_hash(messages), &blocks);
         Ok(Message {
             content: Some(text),
             tool_calls,
@@ -202,7 +203,7 @@ impl Llm for AnthropicLlm {
         let lines = BufReader::new(resp.into_reader()).lines();
         let mut state = StreamState {
             replay: self.replay.clone(),
-            turn: assistant_turn(messages),
+            prefix: prefix_hash(messages),
             ..StreamState::default()
         };
         Ok(sse_event_stream(
@@ -226,10 +227,11 @@ impl Llm for AnthropicLlm {
     }
 }
 
-/// Remembers the original blocks of the answer to turn `turn` — but only if
-/// they contain thinking blocks. Without them the translation back from the
-/// history is lossless, and the entry would only cost memory.
-fn remember_blocks(replay: &Mutex<HashMap<String, Value>>, turn: usize, blocks: &[Value]) {
+/// Remembers the original blocks of the answer that follows the conversation
+/// prefix hashed to `prefix` — but only if they contain thinking blocks.
+/// Without them the translation back from the history is lossless, and the
+/// entry would only cost memory.
+fn remember_blocks(replay: &Mutex<HashMap<String, Value>>, prefix: u64, blocks: &[Value]) {
     let denkt = blocks
         .iter()
         .any(|b| matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")));
@@ -238,7 +240,7 @@ fn remember_blocks(replay: &Mutex<HashMap<String, Value>>, turn: usize, blocks: 
     }
     let (text, tool_calls) = openai_view(blocks);
     let key = fingerprint(
-        turn,
+        prefix,
         &text,
         tool_calls.iter().filter_map(|tc| tc["id"].as_str()),
     );
@@ -249,27 +251,72 @@ fn remember_blocks(replay: &Mutex<HashMap<String, Value>>, turn: usize, blocks: 
 }
 
 /// Key under which an answer is found again in the history: the IDs of its tool
-/// calls (unique per call), otherwise its turn and its text. The text alone
-/// cannot tell two turns with the same answer apart ("Done."): the later one
-/// overwrote the earlier entry, and the earlier turn went out with the later
-/// turn's thinking blocks.
-fn fingerprint<'a>(turn: usize, text: &str, tool_ids: impl Iterator<Item = &'a str>) -> String {
+/// calls (unique per call), otherwise a hash of the conversation before it plus
+/// its text. The text alone cannot tell two answers with the same text apart
+/// ("Done."): the later one overwrote the earlier entry, and the earlier answer
+/// went out with the later one's thinking blocks. The prefix hash separates
+/// them, also across sub-agents that share one LLM (different histories) and
+/// after a compaction that drops earlier messages (changed prefix = miss, the
+/// answer then goes out rebuilt from the history; the API would drop a stale
+/// block as a prefix mismatch anyway, `drop_block`). A turn counter could not:
+/// it repeats across histories and shifts with compaction.
+fn fingerprint<'a>(prefix: u64, text: &str, tool_ids: impl Iterator<Item = &'a str>) -> String {
     let ids: Vec<&str> = tool_ids.collect();
     if ids.is_empty() {
-        format!("text:{turn}:{text}")
+        format!("text:{prefix:016x}:{text}")
     } else {
         format!("tools:{}", ids.join(","))
     }
 }
 
-/// The turn of the answer to a request with these `messages`: the number of
-/// assistant messages before it. [`convert_messages`] counts the same way, so
-/// the answer is found again at the same place. A compaction that drops
-/// earlier answers shifts the count; the entry is then missed and the answer
-/// goes out rebuilt from the history, which the API would otherwise drop as a
-/// prefix mismatch anyway (`drop_block`).
-fn assistant_turn(messages: &[Value]) -> usize {
-    messages.iter().filter(|m| m["role"] == "assistant").count()
+/// FNV-1a, 64 bit: stable across runs and platforms (unlike `DefaultHasher`),
+/// no dependency. Not cryptographic; the key also carries the answer text.
+#[derive(Clone, Copy)]
+struct PrefixHash(u64);
+
+impl PrefixHash {
+    fn new() -> Self {
+        PrefixHash(0xcbf2_9ce4_8422_2325)
+    }
+
+    fn bytes(&mut self, bytes: &[u8]) {
+        for &b in bytes {
+            self.0 ^= u64::from(b);
+            self.0 = self.0.wrapping_mul(0x0100_0000_01b3);
+        }
+    }
+
+    /// One length-prefixed field, so that ("ab", "c") and ("a", "bc") differ.
+    fn field(&mut self, s: &str) {
+        self.bytes(&(s.len() as u64).to_le_bytes());
+        self.bytes(s.as_bytes());
+    }
+
+    /// Folds one history message in: role, text, tool-call ids, tool-call id
+    /// of a tool result. The same fields as [`fingerprint`] and
+    /// [`convert_messages`] see, so a request and the next one agree.
+    fn message(&mut self, m: &Value) {
+        self.field(m["role"].as_str().unwrap_or(""));
+        self.field(&text_of(m));
+        let calls = m["tool_calls"].as_array().map(Vec::as_slice).unwrap_or(&[]);
+        self.bytes(&(calls.len() as u64).to_le_bytes());
+        for tc in calls {
+            self.field(tc["id"].as_str().unwrap_or(""));
+        }
+        self.field(m["tool_call_id"].as_str().unwrap_or(""));
+    }
+}
+
+/// The prefix hash of the answer to a request with these `messages`: the whole
+/// request is the conversation before the answer. [`convert_messages`] folds
+/// the history the same way, so the answer is found again behind the same
+/// prefix.
+fn prefix_hash(messages: &[Value]) -> u64 {
+    let mut h = PrefixHash::new();
+    for m in messages {
+        h.message(m);
+    }
+    h.0
 }
 
 /// Die Antwort-Blöcke so, wie der Loop sie sieht: der zusammengesetzte Text und
@@ -338,7 +385,7 @@ fn convert_tools(tools: &[Value]) -> Vec<Value> {
 fn convert_messages(messages: &[Value], replay: &HashMap<String, Value>) -> (String, Vec<Value>) {
     let mut system: Vec<String> = Vec::new();
     let mut out: Vec<Value> = Vec::new();
-    let mut turn = 0;
+    let mut prefix = PrefixHash::new();
     for m in messages {
         match m["role"].as_str().unwrap_or("") {
             "system" if out.is_empty() => {
@@ -368,13 +415,13 @@ fn convert_messages(messages: &[Value], replay: &HashMap<String, Value>) -> (Str
                 }),
             ),
             "assistant" => {
-                for block in assistant_blocks(m, turn, replay) {
+                for block in assistant_blocks(m, prefix.0, replay) {
                     push_block(&mut out, "assistant", block);
                 }
-                turn += 1;
             }
             _ => {}
         }
+        prefix.message(m);
     }
     // Die API verlangt eine User-Nachricht am Anfang — nach einer Kompaktierung
     // mit behaltenem Ende kann der Verlauf mit einer Antwort beginnen.
@@ -401,12 +448,17 @@ fn convert_messages(messages: &[Value], replay: &HashMap<String, Value>) -> (Str
     (system.join("\n\n"), out)
 }
 
-/// The content blocks of the assistant message of turn `turn`: the remembered
-/// originals, otherwise rebuilt from text and tool calls.
-fn assistant_blocks(m: &Value, turn: usize, replay: &HashMap<String, Value>) -> Vec<Value> {
+/// The content blocks of an assistant message behind the conversation prefix
+/// hashed to `prefix`: the remembered originals, otherwise rebuilt from text and
+/// tool calls.
+fn assistant_blocks(m: &Value, prefix: u64, replay: &HashMap<String, Value>) -> Vec<Value> {
     let text = text_of(m);
     let calls = m["tool_calls"].as_array().cloned().unwrap_or_default();
-    let key = fingerprint(turn, &text, calls.iter().filter_map(|tc| tc["id"].as_str()));
+    let key = fingerprint(
+        prefix,
+        &text,
+        calls.iter().filter_map(|tc| tc["id"].as_str()),
+    );
     if let Some(Value::Array(original)) = replay.get(&key) {
         return original.clone();
     }
@@ -455,8 +507,9 @@ struct StreamState {
     stop_reason: Option<String>,
     stop_details: Value,
     replay: Arc<Mutex<HashMap<String, Value>>>,
-    /// The turn this answer becomes in the history (see [`assistant_turn`]).
-    turn: usize,
+    /// Hash of the request's messages, the conversation before this answer
+    /// (see [`prefix_hash`]).
+    prefix: u64,
 }
 
 impl StreamState {
@@ -564,7 +617,7 @@ impl StreamState {
                     .into_iter()
                     .filter(|b| !b.is_null())
                     .collect();
-                remember_blocks(&self.replay, self.turn, &blocks);
+                remember_blocks(&self.replay, self.prefix, &blocks);
                 Ok(Some(Chunk {
                     delta: Delta::default(),
                     usage: Some(self.usage),
@@ -937,38 +990,104 @@ mod tests {
         ]
     }
 
+    /// A local server that answers each request with one streamed answer.
+    fn stream_server(
+        answers: &[(&str, &str)],
+    ) -> (AnthropicLlm, std::thread::JoinHandle<Vec<(String, Value)>>) {
+        let replies = answers
+            .iter()
+            .map(|(signature, text)| {
+                let sse = thinking_answer(signature, text)
+                    .iter()
+                    .map(|ev| format!("event: x\ndata: {ev}\n\n"))
+                    .collect::<String>();
+                (200, "text/event-stream", sse)
+            })
+            .collect();
+        let (root, server) = crate::llm::test_server::serve(replies);
+        let llm =
+            AnthropicLlm::new("k", "claude-opus-5").with_base_url(root.trim_end_matches("/v1"));
+        (llm, server)
+    }
+
+    /// Asks `llm` through `stream()` and drains the answer.
+    fn stream_answer(llm: &AnthropicLlm, messages: &[Value]) {
+        for chunk in llm.stream(messages, None).unwrap() {
+            chunk.unwrap();
+        }
+    }
+
     /// Two turns with the same text-only answer each go out with their own
-    /// thinking blocks; a text-only key let the later turn overwrite the earlier.
+    /// thinking blocks; a text-only key let the later turn overwrite the
+    /// earlier. Through `stream()`, so the key it remembers under is the one
+    /// production code computes.
     #[test]
     fn identical_answers_replay_their_own_thinking() {
-        let replay = Arc::new(Mutex::new(HashMap::new()));
-        for (turn, signature) in [(0, "SIG0"), (1, "SIG1")] {
-            let mut state = StreamState {
-                replay: replay.clone(),
-                turn,
-                ..StreamState::default()
-            };
-            for r in feed(&mut state, &thinking_answer(signature, "Done.")) {
-                r.unwrap();
-            }
-        }
-        let history = vec![
-            json!({"role": "user", "content": "a"}),
-            json!({"role": "assistant", "content": "Done."}),
-            json!({"role": "user", "content": "b"}),
-            json!({"role": "assistant", "content": "Done."}),
-            json!({"role": "user", "content": "c"}),
-        ];
-        let (_, out) = convert_messages(&history, &replay.lock().unwrap());
+        let (llm, server) = stream_server(&[("SIG0", "Done."), ("SIG1", "Done.")]);
+        let mut history = vec![json!({"role": "user", "content": "a"})];
+        stream_answer(&llm, &history);
+        history.push(json!({"role": "assistant", "content": "Done."}));
+        history.push(json!({"role": "user", "content": "b"}));
+        stream_answer(&llm, &history);
+        history.push(json!({"role": "assistant", "content": "Done."}));
+        history.push(json!({"role": "user", "content": "c"}));
+        assert_eq!(server.join().unwrap().len(), 2);
+
+        let (_, out) = convert_messages(&history, &llm.replay.lock().unwrap());
         assert_eq!(out[1]["content"][0]["signature"], "SIG0");
         assert_eq!(out[3]["content"][0]["signature"], "SIG1");
         assert_eq!(out[3]["content"][1]["text"], "Done.");
     }
 
-    /// `complete` retries a transient status like the stream path and keys the
-    /// remembered answer by the turn it becomes in the history.
+    /// Two sub-agents share one LLM and both answer "Done." in their first
+    /// turn: each history gets its own thinking blocks back.
     #[test]
-    fn complete_retries_transient_status_and_remembers_turn() {
+    fn sub_agents_sharing_one_llm_keep_their_own_thinking() {
+        let (llm, server) = stream_server(&[("SIG_A", "Done."), ("SIG_B", "Done.")]);
+        let task_a = vec![json!({"role": "user", "content": "task a"})];
+        let task_b = vec![json!({"role": "user", "content": "task b"})];
+        stream_answer(&llm, &task_a);
+        stream_answer(&llm, &task_b);
+        server.join().unwrap();
+
+        for (mut history, signature) in [(task_a, "SIG_A"), (task_b, "SIG_B")] {
+            history.push(json!({"role": "assistant", "content": "Done."}));
+            history.push(json!({"role": "user", "content": "next"}));
+            let (_, out) = convert_messages(&history, &llm.replay.lock().unwrap());
+            assert_eq!(out[1]["content"][0]["signature"], signature);
+        }
+    }
+
+    /// Compaction drops the first of two identical answers. The retained one
+    /// now stands behind another prefix: it goes out rebuilt from the history,
+    /// never with the removed answer's thinking blocks.
+    #[test]
+    fn compaction_misses_instead_of_borrowing_thinking() {
+        let (llm, server) = stream_server(&[("SIG0", "Done."), ("SIG1", "Done.")]);
+        let mut history = vec![json!({"role": "user", "content": "a"})];
+        stream_answer(&llm, &history);
+        history.push(json!({"role": "assistant", "content": "Done."}));
+        history.push(json!({"role": "user", "content": "b"}));
+        stream_answer(&llm, &history);
+        server.join().unwrap();
+
+        let compacted = vec![
+            json!({"role": "system", "content": "summary"}),
+            json!({"role": "user", "content": "b"}),
+            json!({"role": "assistant", "content": "Done."}),
+            json!({"role": "user", "content": "c"}),
+        ];
+        let (_, out) = convert_messages(&compacted, &llm.replay.lock().unwrap());
+        assert_eq!(out[1]["role"], "assistant");
+        assert_eq!(out[1]["content"][0]["type"], "text", "{}", out[1]);
+        assert_eq!(out[1]["content"].as_array().unwrap().len(), 1);
+    }
+
+    /// `complete` retries a transient status like the stream path and keys the
+    /// remembered answer by the conversation before it: the earlier identical
+    /// answer is not given its thinking blocks.
+    #[test]
+    fn complete_retries_transient_status_and_remembers_its_answer() {
         let reply = json!({"stop_reason": "end_turn", "content": [
             {"type": "thinking", "thinking": "", "signature": "SIG"},
             {"type": "text", "text": "Done."},
@@ -991,7 +1110,10 @@ mod tests {
 
         history.push(json!({"role": "assistant", "content": "Done."}));
         let (_, out) = convert_messages(&history, &llm.replay.lock().unwrap());
-        assert_eq!(out[1]["content"][0]["type"], "text", "earlier turn rebuilt");
+        assert_eq!(
+            out[1]["content"][0]["type"], "text",
+            "earlier answer rebuilt"
+        );
         assert_eq!(out[3]["content"][0]["signature"], "SIG");
     }
 

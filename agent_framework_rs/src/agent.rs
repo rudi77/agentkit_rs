@@ -337,15 +337,26 @@ pub(crate) const DEFAULT_RETRY_BACKOFF_MS: u64 = 500;
 /// Sends one non-streaming provider request with the retry rules of the stream
 /// path: at most three attempts, only errors [`wiederholbar`] accepts, the
 /// provider's `Retry-After` over the doubled `backoff_ms`, and the process-wide
-/// rate-limit gate before every attempt. A `Retry-After` it reports also locks
-/// all other agents, as in [`Agent::stream_with_retry`].
+/// rate-limit gate before every attempt. The gate is checked again after each
+/// pause: another agent may have received a `Retry-After` meanwhile. A
+/// `Retry-After` this request reports also locks all other agents, as in
+/// [`Agent::stream_with_retry`].
 ///
 /// Why in the provider and not in the callers: compaction, fact extraction and
 /// graph consolidation each make one `complete()` call and decide on their own
 /// what a failure means (the loop pauses compaction after one). Retrying here,
-/// below them, keeps one failed summary at three requests instead of
-/// multiplying attempts per layer. `send` covers only opening the request: an
-/// error in a 200 body is final, like an error in the middle of a stream.
+/// below them, keeps one failed summary at three attempts instead of
+/// multiplying attempts per layer. Two limits of that count: one attempt is one
+/// `send` call, and a provider's `send` may issue its own fallback requests
+/// inside it (after a matching 400 the OpenAI path repeats the request without
+/// reasoning or over the Responses API), so three attempts can mean more HTTP
+/// requests. And a context overflow after a failed
+/// budget compaction triggers the loop's emergency compaction, which makes its
+/// own summary call with its own three attempts.
+///
+/// `send` covers only opening the request: an error in a 200 body is final.
+/// The stream path differs there: the loop retries a stream that breaks
+/// mid-answer (`MAX_STREAM_ABRISSE`), because it can resend the whole request.
 ///
 /// Unlike the stream path there is no stop button and no connect budget: the
 /// callers block anyway and pass no [`Cancel`]. `backoff_ms == 0` = no waiting
@@ -372,6 +383,10 @@ pub(crate) fn retry_request<T>(
                 wait = wait.max(rest);
             }
             std::thread::sleep(wait);
+            // Another agent may have closed the gate while this one slept.
+            while let Some(rest) = rate_limit_remaining() {
+                std::thread::sleep(rest);
+            }
         }
         match send() {
             Ok(value) => return Ok(value),
@@ -2387,26 +2402,57 @@ mod tests {
         assert_eq!((result.unwrap_err().as_str(), attempts), ("HTTP 503: c", 3));
     }
 
-    /// A `Retry-After` closes the process-wide gate for everyone, and the next
-    /// attempt waits for it instead of the much shorter own backoff. A window
+    /// The gate is shared both ways. Another (simulated) request closes it
+    /// before the first attempt: this request waits. Another request closes it
+    /// during this request's backoff: the check after the pause catches it.
+    /// This request's own `Retry-After` closes it for the others. A window
     /// beyond the cap ends at once. Tiny windows: the gate is process-wide.
     #[cfg(feature = "openai")]
     #[test]
     fn retry_request_shares_the_rate_limit_gate() {
+        // Closed by someone else before the first attempt.
+        rate_limit_pause(60);
         let start = Instant::now();
+        let (result, attempts) = scripted_request(1, &["ok:answer"]);
+        assert_eq!((result.as_deref(), attempts), (Ok("answer"), 1));
+        assert!(
+            start.elapsed() >= Duration::from_millis(55),
+            "{:?}",
+            start.elapsed()
+        );
+
+        // Closed by someone else while this request sleeps its 20 ms backoff.
+        let mut sent: Vec<Instant> = Vec::new();
+        let result = retry_request(20, || {
+            sent.push(Instant::now());
+            if sent.len() == 1 {
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_millis(10));
+                    rate_limit_pause(100);
+                });
+                Err("HTTP 503: busy".to_string())
+            } else {
+                Ok("answer".to_string())
+            }
+        });
+        assert_eq!(result.as_deref(), Ok("answer"));
+        let gap = sent[1] - sent[0];
+        assert!(gap >= Duration::from_millis(100), "{gap:?}");
+
+        // This request's own Retry-After is seen by another thread.
+        let seen = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(20));
+            rate_limit_remaining().is_some()
+        });
         let (result, attempts) = scripted_request(
             1,
             &[
-                "HTTP 429 (Rate-Limit), Retry-After: 0.05s: slow down",
+                "HTTP 429 (Rate-Limit), Retry-After: 0.08s: slow down",
                 "ok:answer",
             ],
         );
         assert_eq!((result.as_deref(), attempts), (Ok("answer"), 2));
-        assert!(
-            start.elapsed() >= Duration::from_millis(45),
-            "{:?}",
-            start.elapsed()
-        );
+        assert!(seen.join().unwrap(), "gate not visible to other requests");
 
         let (result, attempts) = scripted_request(
             1,
