@@ -401,3 +401,21 @@ fn structured_kinds_des_kerns_stimmen_mit_dem_betrachter_ueberein() {
     assert_eq!(snap["report"]["total"], 5);
     assert!(finde(CTX_EVENTS_KIND).is_some(), "ctx_events erkannt");
 }
+
+#[cfg(windows)]
+#[test]
+fn viewer_reads_a_live_trace_after_shared_directory_cleanup() {
+    let mut tmp = TempDir::new();
+    tmp.0.set_extension("cleanup");
+    let writer = TraceWriter::create(&tmp.0).unwrap();
+    writer.write_event(&AgentEvent::new(agentkit::DONE, EventData::Done));
+
+    // Two runs started on the same clock tick can share a directory. Simulate
+    // the other run finishing before the viewer opens this trace.
+    drop(TempDir(tmp.0.clone()));
+
+    let mut reader = TraceReader::open(writer.path());
+    let batch = reader.read_new().unwrap();
+    assert_eq!(batch.events.len(), 1);
+    assert!(matches!(batch.events[0].data, TraceData::Done));
+}

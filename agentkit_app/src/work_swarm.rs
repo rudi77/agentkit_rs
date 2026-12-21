@@ -35,7 +35,7 @@ use agentkit_swarm::{
 };
 use agentkit_work::{
     register_work_tools, AgentExecutor, AgentWorkPackage, CodingAgentExecutor, ExecutorKind,
-    WorkStore, WorkToolCtx,
+    PeerReviewRequest, WorkStore, WorkToolCtx,
 };
 
 /// Protokoll-Fragment für jedes Schwarm-Mitglied. Eigenständig statt aus
@@ -215,7 +215,8 @@ impl AgentExecutor for SwarmWorkExecutor {
         // Unter Git-Isolation liegen die Artefakte der Vorgänger außerhalb des
         // Worktrees — dieselbe Lese-Wurzel wie beim Einzelagenten.
         .with_read_roots(pkg.read_roots.clone())
-        .with_hooks(agentkit::Hooks::from_env());
+        .with_hooks(agentkit::Hooks::from_env())
+        .with_lsp(agentkit::lsp::Lsp::from_user_config());
         let roles = builtin_roles();
         let limits = SwarmLimits::default();
 
@@ -399,12 +400,15 @@ impl AgentExecutor for SwarmWorkExecutor {
                 "{}\n\n(Schwarm-Konsens: {approvals} Zustimmung(en))",
                 proposal.content
             )),
-            // Beide Limits laufen über denselben Sentinel wie ein
-            // Einzelagent am Schrittlimit (`runner::record_failure` mit
-            // `FailureKind::MaxSteps`) — ein bindender Verhaltenskontrakt des
-            // Kerns, den dieser Executor nutzt statt eine eigene
-            // Fehlerklassifikation zu erfinden.
-            CompletionReason::MessageLimitReached | CompletionReason::MaxRuntimeReached => {
+            // All limits go through the same sentinel as a single agent at
+            // its step limit (`runner::record_failure` with
+            // `FailureKind::MaxSteps`): a binding behaviour contract of the
+            // core that this executor uses instead of inventing its own
+            // failure classification.
+            CompletionReason::MessageLimitReached
+            | CompletionReason::MaxRuntimeReached
+            | CompletionReason::TokenLimitReached { .. }
+            | CompletionReason::ModelCallLimitReached { .. } => {
                 Ok(abgeliefert(&ctx).unwrap_or_else(|| "(max_steps erreicht)".to_string()))
             }
             // Leerlauf ist der Hänge-Schutz des Schwarms: die Mitglieder sind
@@ -503,6 +507,16 @@ impl AgentExecutor for DispatchingExecutor {
     /// Weiterleitung griffe der ablehnende Default des Traits.
     fn approve_verify_command(&self, command: &str) -> Result<(), String> {
         self.single.approve_verify_command(command)
+    }
+
+    /// A peer review is always one single agent, also for a swarm item:
+    /// without this forwarding the refusing default of the trait would apply.
+    fn peer_review(
+        &self,
+        req: &PeerReviewRequest,
+        on_event: &mut dyn FnMut(&AgentEvent),
+    ) -> Result<String, String> {
+        self.single.peer_review(req, on_event)
     }
 }
 
