@@ -56,8 +56,7 @@ use std::time::Duration;
 /// `resources` capability and the agent's tool selection permits it.
 pub const RESOURCE_TOOL: &str = "mcp_resource";
 
-// A stdio request writes synchronously before the reply timeout starts.
-// Leave room for the JSON-RPC envelope in a small pipe, even after escaping.
+// Bound the server-controlled data echoed in a stdio continuation request.
 const MAX_STDIO_CURSOR_BYTES: usize = 2048;
 
 fn stdio_cursor_fits(cursor: &str) -> bool {
@@ -501,6 +500,10 @@ impl Inner {
                 .and_then(Value::as_array_mut)
                 .ok_or_else(|| format!("MCP {method}: expected a {kind} array"))?;
             for item in batch.drain(..) {
+                if kind == "prompts" && item["name"].as_str().unwrap_or_default().trim().is_empty()
+                {
+                    return Err("MCP prompts/list: expected a non-empty prompt name".into());
+                }
                 if !visit(item, has_next_page) {
                     return Ok(());
                 }
@@ -1169,14 +1172,7 @@ impl MCPClient {
     /// a page is malformed or an RPC fails. No catalog is cached.
     pub fn list_prompts(&self) -> Result<Vec<Value>, String> {
         self.link.with_session(Operation::Prompts, None, |session| {
-            let prompts = session.list_all("prompts", call_timeout(), None)?;
-            for prompt in &prompts {
-                let name = prompt["name"].as_str().unwrap_or_default();
-                if name.trim().is_empty() {
-                    return Err("MCP prompts/list: expected a non-empty prompt name".into());
-                }
-            }
-            Ok(prompts)
+            session.list_all("prompts", call_timeout(), None)
         })
     }
 
@@ -5337,14 +5333,18 @@ while ($line = [Console]::ReadLine()) {
                 "prompts/list" => reply(r, json!({"prompts":[{}]})),
                 "prompts/get" => match r.body["params"]["name"].as_str().unwrap() {
                     "missing" => reply(r, json!({})),
-                    "invalid" => reply(r, json!({"messages":[{
-                        "role":"system","content":{"type":"text","text":"x"}
-                    }]})),
+                    "invalid" => reply(
+                        r,
+                        json!({"messages":[{
+                            "role":"system","content":{"type":"text","text":"x"}
+                        }]}),
+                    ),
                     _ => Reply(
                         "200 OK",
                         vec![("Content-Type", "application/json".into())],
                         json!({"jsonrpc":"2.0","id":r.body["id"],
-                            "error":{"code":-32602,"message":"Unknown prompt"}}).to_string(),
+                            "error":{"code":-32602,"message":"Unknown prompt"}})
+                        .to_string(),
                     ),
                 },
                 other => panic!("unexpected {other}"),
@@ -5357,6 +5357,24 @@ while ($line = [Console]::ReadLine()) {
             assert!(get("missing").contains("messages array"));
             assert!(get("invalid").contains("role"));
             assert!(client.list_prompts().unwrap_err().contains("name"));
+        }
+
+        #[test]
+        fn malformed_prompt_stops_before_the_next_page() {
+            let (url, log) = mock_server(|r| match r.body["method"].as_str().unwrap() {
+                "initialize" => reply(r, json!({"capabilities":{"prompts":{}}})),
+                "notifications/initialized" => Reply("202 Accepted", vec![], String::new()),
+                "prompts/list" => reply(
+                    r,
+                    json!({
+                        "prompts":[{"name":"ok"},{"name":"  "}],"nextCursor":"more"
+                    }),
+                ),
+                other => panic!("unexpected {other}"),
+            });
+            let err = hosted_client(&url).list_prompts().unwrap_err();
+            assert!(err.contains("non-empty prompt name"), "{err}");
+            assert_eq!(count(&log, "prompts/list", ""), 1);
         }
 
         #[test]

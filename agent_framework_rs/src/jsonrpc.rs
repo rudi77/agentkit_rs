@@ -1,21 +1,17 @@
-//! JSON-RPC 2.0 über eine Leitung mit einer Nachricht je Zeile — die
-//! gemeinsame Mechanik von `acp.rs` (Agent für Editoren), `mcp.rs`
-//! (MCP-Client) und `mcp_server.rs` (MCP-Server).
+//! Line-delimited JSON-RPC 2.0 shared by ACP and the MCP client and server.
 //!
-//! Synchron: Schreiben unter einem Lock, eigene Anfragen warten über einen
-//! Kanal auf ihre Antwort, die ein Lese-Thread ihnen zustellt. Keine
-//! async-Runtime — dasselbe Muster wie überall im Crate.
+//! Callers wait synchronously for the reader to route their replies. MCP
+//! uses a dedicated writer so a full pipe cannot suspend request deadlines.
 //!
-//! Die Nachrichten bauen immer dieselben Schlüssel; die Reihenfolge auf dem
-//! Draht ergibt sich aus `serde_json` (ohne `preserve_order` alphabetisch).
+//! The wire format uses `serde_json`'s default alphabetical key order.
 
 use crate::agent::{stopped, Cancel};
 use std::collections::HashMap;
 use std::io::{self, BufRead, Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{channel, sync_channel, RecvTimeoutError, Sender, SyncSender};
-use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::sync::mpsc::{channel, sync_channel, RecvTimeoutError, Sender, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, Weak};
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -69,15 +65,15 @@ struct Pending {
     invalid: Option<(usize, String)>,
 }
 
-type Writer = Mutex<Option<Box<dyn Write + Send>>>;
+enum Writer {
+    Direct(Box<dyn Write + Send>),
+    Queued(Arc<SyncSender<Value>>),
+    Closed,
+}
 
-/// Die eine Seite einer JSON-RPC-Leitung: schreibt (unter einem Lock, weil
-/// mehrere Threads senden dürfen) und stellt eigene Anfragen.
+/// One side of a JSON-RPC connection shared by concurrent callers.
 pub(crate) struct Peer {
-    /// `None` once [`Peer::close`] dropped the writer. The reply thread of an
-    /// answering reader holds only a [`std::sync::Weak`] to it, so dropping the
-    /// `Peer` still closes the line.
-    out: Arc<Writer>,
+    out: Mutex<Writer>,
     next_id: AtomicU64,
     /// Geteilt mit dem Lese-Thread — nur das, nicht der ganze `Peer`: hielte
     /// der Lese-Thread den Schreiber am Leben, sähe ein Kindprozess nach dem
@@ -88,21 +84,27 @@ pub(crate) struct Peer {
 impl Peer {
     pub(crate) fn new(out: impl Write + Send + 'static) -> Self {
         Peer {
-            out: Arc::new(Mutex::new(Some(Box::new(out)))),
+            out: Mutex::new(Writer::Direct(Box::new(out))),
             next_id: AtomicU64::new(1),
             pending: Arc::default(),
         }
     }
 
     pub(crate) fn send(&self, msg: &Value) -> io::Result<()> {
-        send_on(&self.out, msg)
+        match &mut *self.out.lock().unwrap() {
+            Writer::Direct(out) => write_line(out, msg),
+            Writer::Queued(queue) => queue.try_send(msg.clone()).map_err(|e| match e {
+                TrySendError::Full(_) => io::ErrorKind::WouldBlock.into(),
+                TrySendError::Disconnected(_) => io::ErrorKind::BrokenPipe.into(),
+            }),
+            Writer::Closed => Err(io::ErrorKind::BrokenPipe.into()),
+        }
     }
 
-    /// Drops the writer. For a child process that closes its stdin, the
-    /// signal to shut down; later sends fail, so requests end with
-    /// [`RpcError::Closed`].
+    /// The queued writer closes stdin after draining, without holding up
+    /// the shutdown grace period if the child has stopped reading.
     pub(crate) fn close(&self) {
-        *self.out.lock().unwrap() = None;
+        *self.out.lock().unwrap() = Writer::Closed;
     }
 
     /// Whether the reader saw the end of the input (the other side exited or
@@ -123,9 +125,8 @@ impl Peer {
         self.pending.lock().unwrap().invalid.clone()
     }
 
-    /// Eine eigene Anfrage — blockiert bis zur Antwort mit derselben `id`,
-    /// höchstens aber `frist` (gemessen ab dem Senden; `None` wartet, bis die
-    /// Leitung endet).
+    /// Wait for a matching reply until the deadline or EOF. For queued
+    /// writes the deadline includes the wait for space and the write itself.
     pub(crate) fn request(
         &self,
         method: &str,
@@ -168,11 +169,14 @@ impl Peer {
             }
             pending.waiters.insert(id, tx);
         }
-        if self.send(&request_msg(id, method, params)).is_err() {
-            self.pending.lock().unwrap().waiters.remove(&id);
-            return Err(RpcError::Closed);
-        }
-        let start = std::time::Instant::now();
+        let msg = request_msg(id, method, params);
+        let start = match self.send_request(msg, timeout, cancel) {
+            Ok(start) => start,
+            Err(error) => {
+                self.pending.lock().unwrap().waiters.remove(&id);
+                return Err(error);
+            }
+        };
         let reply = loop {
             let remaining = timeout.map(|limit| limit.saturating_sub(start.elapsed()));
             let wait = match (remaining, cancel) {
@@ -206,12 +210,36 @@ impl Peer {
             None => Ok(reply.get("result").cloned().unwrap_or(Value::Null)),
         }
     }
-}
 
-fn send_on(out: &Writer, msg: &Value) -> io::Result<()> {
-    match out.lock().unwrap().as_mut() {
-        Some(out) => write_line(out, msg),
-        None => Err(io::ErrorKind::BrokenPipe.into()),
+    fn send_request(
+        &self,
+        mut msg: Value,
+        timeout: Option<Duration>,
+        cancel: Option<&Cancel>,
+    ) -> Result<Instant, RpcError> {
+        let start = Instant::now();
+        loop {
+            match &mut *self.out.lock().unwrap() {
+                Writer::Direct(out) => {
+                    write_line(out, &msg).map_err(|_| RpcError::Closed)?;
+                    return Ok(Instant::now());
+                }
+                Writer::Closed => return Err(RpcError::Closed),
+                Writer::Queued(queue) => match queue.try_send(msg) {
+                    Ok(()) => return Ok(start),
+                    Err(TrySendError::Disconnected(_)) => return Err(RpcError::Closed),
+                    Err(TrySendError::Full(unsent)) => msg = unsent,
+                },
+            }
+            // A full queue must not turn into an uninterruptible send.
+            std::thread::sleep(Duration::from_millis(5));
+            if stopped(cancel) {
+                return Err(RpcError::Cancelled);
+            }
+            if timeout.is_some_and(|limit| start.elapsed() >= limit) {
+                return Err(RpcError::Timeout);
+            }
+        }
     }
 }
 
@@ -263,29 +291,46 @@ fn spawn_reader_limited(
     spawn_reader_with(input, peer, inbound.map(Inbound::Queue), max_line);
 }
 
-/// Replies that wait for the writer at most. A full queue drops the reply:
-/// the other side is then not reading its input anyway.
-const REPLY_QUEUE: usize = 64;
+/// Backpressure for requests, best effort for replies and cancellations.
+const WRITE_QUEUE: usize = 64;
 
-/// Like [`spawn_reader`], but requests of the other side are answered: `answer`
-/// builds the reply (`None` = no reply, as for a notification). A thread of its
-/// own writes the replies through the writer the own requests use, so the
-/// reader never blocks on a write: a peer that writes a large response before
-/// it reads its input again still gets that response read. Hence a reply may
-/// reach the wire after a later own request. The reply thread holds the writer
-/// only while it writes, so dropping the `Peer` still closes the line.
+/// Start both halves of an MCP connection before its first request. Only
+/// the writer thread touches the pipe. Neither the reader nor a caller
+/// sending a cancellation can get stuck behind a blocked write.
 pub(crate) fn spawn_answering_reader(
     input: impl BufRead + Send + 'static,
     peer: &Peer,
     answer: fn(&Value) -> Option<Value>,
 ) {
-    let out = Arc::downgrade(&peer.out);
-    let (replies, queue) = sync_channel::<Value>(REPLY_QUEUE);
+    let (sender, queue) = sync_channel::<Value>(WRITE_QUEUE);
+    let sender = Arc::new(sender);
+    let replies = Arc::downgrade(&sender);
+    let Writer::Direct(mut out) =
+        std::mem::replace(&mut *peer.out.lock().unwrap(), Writer::Queued(sender))
+    else {
+        panic!("expected a new JSON-RPC peer");
+    };
+    let pending = Arc::downgrade(&peer.pending);
     std::thread::spawn(move || {
-        for reply in queue {
-            let Some(out) = out.upgrade() else { break };
-            // A failed write shows up for the own requests too.
-            let _ = send_on(&out, &reply);
+        for msg in queue {
+            // A queued request may have timed out or been cancelled while
+            // an earlier write was blocked. Never start that work later.
+            if let (Some(_), Some(id)) = (msg.get("method"), msg["id"].as_u64()) {
+                let Some(state) = pending.upgrade() else {
+                    break;
+                };
+                if !state.lock().unwrap().waiters.contains_key(&id) {
+                    continue;
+                }
+            }
+            if write_line(&mut out, &msg).is_err() {
+                if let Some(state) = pending.upgrade() {
+                    let mut state = state.lock().unwrap();
+                    state.closed = true;
+                    state.waiters.clear();
+                }
+                break;
+            }
         }
     });
     spawn_reader_with(
@@ -300,8 +345,8 @@ pub(crate) fn spawn_answering_reader(
 enum Inbound {
     /// To a thread of the caller.
     Queue(SyncSender<Value>),
-    /// Answered by `answer`; the reply goes to the reply thread, never blocking.
-    Answer(SyncSender<Value>, fn(&Value) -> Option<Value>),
+    /// A reader waiting for EOF must not keep the child's stdin open.
+    Answer(Weak<SyncSender<Value>>, fn(&Value) -> Option<Value>),
 }
 
 fn spawn_reader_with(
@@ -356,7 +401,7 @@ fn spawn_reader_with(
                     }
                 }
                 Some(Inbound::Answer(replies, answer)) => {
-                    if let Some(reply) = answer(&msg) {
+                    if let (Some(replies), Some(reply)) = (replies.upgrade(), answer(&msg)) {
                         let _ = replies.try_send(reply);
                     }
                 }
@@ -729,6 +774,75 @@ mod tests {
         assert_eq!(
             lines.recv_timeout(Duration::from_secs(10)).unwrap(),
             result_msg(&json!(7), json!({}))
+        );
+    }
+
+    #[test]
+    fn stalled_prompt_write_respects_deadlines_and_skips_expired_requests() {
+        struct StalledPipe {
+            started: Option<Sender<()>>,
+            release: Receiver<()>,
+            output: Zeilen,
+        }
+        impl Write for StalledPipe {
+            fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+                if let Some(started) = self.started.take() {
+                    started.send(()).unwrap();
+                    self.release.recv_timeout(Duration::from_secs(5)).unwrap();
+                }
+                self.output.write(buf)
+            }
+            fn flush(&mut self) -> io::Result<()> {
+                Ok(())
+            }
+        }
+
+        let (_input, incoming) = channel();
+        let (started, writing) = channel();
+        let (release, gate) = channel();
+        let (output, lines) = channel();
+        let peer = Arc::new(Peer::new(StalledPipe {
+            started: Some(started),
+            release: gate,
+            output: Zeilen(output, Vec::new()),
+        }));
+        spawn_answering_reader(BufReader::new(Kanal(incoming, Vec::new())), &peer, |_| None);
+        let caller = peer.clone();
+        let prompt = std::thread::spawn(move || {
+            caller.request_interruptible(
+                "prompts/get",
+                json!({"name":"x".repeat(1024 * 1024)}),
+                Some(Duration::from_millis(500)),
+                None,
+                |id, _| {
+                    caller
+                        .send(&notification(
+                            "notifications/cancelled",
+                            json!({"requestId":id}),
+                        ))
+                        .unwrap();
+                },
+            )
+        });
+        writing.recv_timeout(Duration::from_secs(3)).unwrap();
+        assert_eq!(
+            peer.request("tools/list", json!({}), Some(Duration::from_millis(100))),
+            Err(RpcError::Timeout)
+        );
+        assert_eq!(prompt.join().unwrap(), Err(RpcError::Timeout));
+        peer.close();
+        release.send(()).unwrap();
+        assert_eq!(
+            lines.recv_timeout(Duration::from_secs(3)).unwrap()["method"],
+            "prompts/get"
+        );
+        assert_eq!(
+            lines.recv_timeout(Duration::from_secs(3)).unwrap()["method"],
+            "notifications/cancelled"
+        );
+        assert_eq!(
+            lines.recv_timeout(Duration::from_secs(3)),
+            Err(RecvTimeoutError::Disconnected)
         );
     }
 
