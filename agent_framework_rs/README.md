@@ -746,6 +746,20 @@ sonst:
   The executable runs `session_start` and `session_end` in the session workspace
   (the temporary copy with `--patch`). These events and `stop` only notify.
   See the [hooks reference](docs/USER_MANUAL.md#hooks) for the event variables.
+- **LSP diagnostics after edits** (`src/lsp.rs`, opt-in, no Python counterpart, #273).
+  Configure [language servers](docs/USER_MANUAL.md#language-server-diagnostics-lsp)
+  under `lsp` in the user config or use `CodingTools::with_lsp` in library code.
+  After a successful `write_file` or `edit_file`, the result includes up to 20 errors
+  and warnings published for that file. A timeout or server failure leaves the edit
+  intact. The synchronous client uses LSP framing over stdio and supports full and
+  incremental document sync, optional save notifications and push diagnostics.
+  Clones share a lazy process per language. Queueing counts against the
+  diagnostic deadline. After the first sync of a file, results must carry
+  the matching document version. Switching files closes the prior document
+  so imports reflect changes on disk. A process guard also stops workers
+  left behind after shutdown or forced exit.
+  Use an absolute user configuration path. Language servers and any project
+  code they run are outside the shell write sandbox, even with `--sandbox`.
 - **Background shells** (`src/coding/shells.rs`, opt-in, no Python counterpart). With
   `AGENTKIT_BACKGROUND_SHELLS=1` the coding tools add `shell_start` (a long-running command such
   as a dev server or watcher; returns `shell-N` at once), `shell_output` (running or exit code,
