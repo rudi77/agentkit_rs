@@ -393,6 +393,32 @@ sonst:
   wird nie gefragt: eine unbestätigte Liste bleibt unwirksam, eine Hinweiszeile nennt den
   Weg (`agentkit config trust` im Projektverzeichnis). `deny:` gilt immer sofort, `allow:`
   aus `~/.agentkit/AGENTS.md` wie bisher, und mit `-y` entfällt die Frage.
+- **Nested `AGENTS.md`** (`src/coding/nested_instructions.rs`, issue #277, no Python
+  counterpart). An `AGENTS.md` in a subdirectory of the workspace is not read at start: a
+  monorepo can carry many, and most never matter for the task. When `read_file`,
+  `list_files`, `read_pdf` or `doc_ingest` first reach a path below such a directory, its
+  body is appended to that tool result once, outermost directory first, with a header that
+  names the file and says it takes precedence over the `AGENTS.md` of every enclosing
+  directory. `write_file` and `edit_file` check before they run: with an unseen file on the
+  way the call is not executed and fails with the instructions as its message, so the rules
+  arrive before the first change in that directory. `grep` and `glob_files` do not load it
+  (one call covers a whole tree). Only `AGENTS.md` counts, never `CLAUDE.md`; directories
+  that the search tools skip (`node_modules`, `target`, `.git`, …) are skipped here too, and
+  so are `--add-dir`/`--allow-read` roots. The file is read with the checks of `read_file`
+  (inside the workspace after resolving symlinks, a regular file, at most 8 MiB). Same trust
+  as the workspace file's prose, so the same switches: off with `--no-project-instructions`
+  and under an own `--system`. The front matter of a nested file is ignored; guardrails come
+  only from the files loaded at start, so a file found mid-run cannot change the shell
+  policy or skip the `allow` confirmation. Each file shows at most 4,000 characters, one
+  note at most 8,000, and a result that would fit uncut into `TRUNCATE_LIMIT` keeps fitting;
+  a file that does not fit comes with the next call that reaches it. "Once" means once per
+  conversation of one agent (registry): a sub-agent has its own context and gets the note
+  again, and `/clear`, a rewind or a compaction by the agent (`ToolRegistry::on_context_reset`)
+  shows it again. Not covered: ctxman evicting the result on its own. Graph evidence
+  (`agentkit_graph`) attributes only the file content to the file read, never the appended
+  note (`without_nested_instructions`). `AGENTKIT_NESTED_INSTRUCTIONS=0` (or
+  `false`/`off`/`no`, also via the `env` block of `config.json`) turns it off — an
+  environment variable for the same reason as `AGENTKIT_BACKGROUND_SHELLS`.
 - **Markdown-Auszeichnung im REPL** (`MarkdownStream` in `agentkit_app`, kein
   Python-Pendant). Zeichnet die gestreamte Antwort zeilenweise aus (Überschriften,
   Aufzählungen, `**fett**`, `` `code` ``, Code-Fences) — zeilenweise, weil ein

@@ -137,7 +137,11 @@ pub fn decide(
                 && it.verifies.is_none()
                 && it.status == WorkItemStatus::Completed
         });
-        if !items_of_run.is_empty() && !has_real_progress {
+        // A run whose items the operator deleted (`WorkItemDeleted`) did no
+        // work either: all deleted is "nothing done", not success. Deleted
+        // items are never `Completed` (`WorkState::check_deletable`).
+        let had_deleted_items = state.deleted_items.values().any(|it| it.run_id == run_id);
+        if (!items_of_run.is_empty() || had_deleted_items) && !has_real_progress {
             return Decision::Blocked(items_of_run.iter().map(|it| it.id.clone()).collect());
         }
         return Decision::Done;

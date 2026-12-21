@@ -163,6 +163,8 @@ pub fn dispatch_with_io(
         "pause" => cmd_pause(rest, out, err),
         "cancel" => cmd_cancel(rest, out, err),
         "add-items" => cmd_add_items(rest, out, err),
+        "edit-item" => cmd_edit_item(rest, out, err),
+        "delete-item" => cmd_delete_item(rest, out, err),
         "retry" => cmd_retry(rest, out, err),
         "budget" => cmd_budget(rest, out, err),
         "approve" => cmd_approve(rest, &deps, out, err),
@@ -299,8 +301,26 @@ Unterkommandos:
       completed or canceled run. An invalid entry stops the command; entries
       before it have already been created (same as 'create --items'). A file
       that would push the run past max_work_items is refused as a whole,
-      before any entry is created. Items can only be added, not edited or
-      deleted.
+      before any entry is created. 'edit-item' and 'delete-item' change
+      items that already exist.
+
+  edit-item <work-item-id> -p <project-id> [--title T] [--description D]
+         [--criterion TEXT]... [--clear-criteria] [-w DIR] [--dir DIR]
+      Changes the text of a pending or failed item (journals
+      'WorkItemEdited'); its next attempt works from the new text. Each
+      given field replaces the old value. --criterion may repeat and
+      replaces the whole list of acceptance criteria; --clear-criteria
+      empties it. Running, awaiting_verification, completed and canceled
+      items are refused. Needs the project lock, like every writer.
+
+  delete-item <work-item-id> -p <project-id> [-w DIR] [--dir DIR]
+      Deletes a pending, failed or canceled item (journals
+      'WorkItemDeleted'). The item disappears from scheduling, 'items',
+      'status' and 'watch'; its attempts and artifacts stay as history,
+      its earlier journal events until a compaction folds them into the
+      snapshot. Refused while another item depends on it (delete that one
+      first) or an open review item still checks it, and for planning,
+      review and integration items. Needs the project lock.
 
   pause <projekt-id>
       Markiert einen NICHT laufenden Lauf als pausiert. Einen laufenden
@@ -417,6 +437,9 @@ fn normalize(argv: &[String]) -> Vec<String> {
 /// Flags das nächste Token als Wert konsumieren.
 struct Flags {
     values: HashMap<String, String>,
+    /// Every value of a value flag in argument order, for the one flag that
+    /// may repeat (`edit-item --criterion`). `values` keeps the last one.
+    all_values: HashMap<String, Vec<String>>,
     switches: HashSet<String>,
     positionals: Vec<String>,
 }
@@ -428,6 +451,10 @@ impl Flags {
 
     fn has(&self, names: &[&str]) -> bool {
         names.iter().any(|n| self.switches.contains(*n))
+    }
+
+    fn all(&self, name: &str) -> &[String] {
+        self.all_values.get(name).map_or(&[], Vec::as_slice)
     }
 }
 
@@ -451,6 +478,7 @@ fn parse_flags(
     switch_flags: &[&str],
 ) -> Result<Flags, String> {
     let mut values = HashMap::new();
+    let mut all_values: HashMap<String, Vec<String>> = HashMap::new();
     let mut switches = HashSet::new();
     let mut positionals = Vec::new();
     let mut it = args.iter();
@@ -469,6 +497,7 @@ fn parse_flags(
                 return Err(format!("Missing value for '{a}' in 'work {cmd}'."));
             };
             values.insert(a.clone(), v.clone());
+            all_values.entry(a.clone()).or_default().push(v.clone());
         } else if switch_flags.contains(&a.as_str()) {
             switches.insert(a.clone());
         } else if a.starts_with('-') && a.len() > 1 {
@@ -481,6 +510,7 @@ fn parse_flags(
     }
     Ok(Flags {
         values,
+        all_values,
         switches,
         positionals,
     })
@@ -866,9 +896,11 @@ fn budget_usage(snapshot: &WorkState, run_id: Option<&str>, run: Option<&WorkRun
             .attempts
             .values()
             .filter(|a| {
+                // Attempts of a deleted item were spent all the same.
                 snapshot
                     .items
                     .get(&a.work_item_id)
+                    .or_else(|| snapshot.deleted_items.get(&a.work_item_id))
                     .is_some_and(|it| it.run_id == rid)
             })
             .count(),
@@ -3292,8 +3324,7 @@ fn cmd_cancel(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Exit
 // --------------------------------------------------------------- add-items
 
 /// Appends the items of an `--items` file to the latest run of an existing
-/// project. Items can only be added: edit and delete would need new journal
-/// events, which the CLI does not invent on its own.
+/// project. Changing existing items is `edit-item`/`delete-item`.
 fn cmd_add_items(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitCode {
     let flags = match parse_flags_checked(
         "add-items",
@@ -3351,6 +3382,172 @@ fn cmd_add_items(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> E
     }
     let added = store.snapshot().items.len() - before.items.len();
     let _ = writeln!(out, "Added {added} item(s) to run '{run_id}'.");
+    ExitCode::Success
+}
+
+// ------------------------------------------------------ edit-item / delete-item
+
+/// The message of a refused edit or delete. `WorkState::check_editable`/
+/// `check_deletable` hold the rules; their message is printed without the
+/// error-kind prefix of `WorkError`'s `Display`.
+fn report_item_change_error(err: &mut dyn Write, e: &WorkError) {
+    match e {
+        WorkError::Invalid(m) | WorkError::NotFound(m) => {
+            let _ = writeln!(err, "[ERROR] {m}");
+        }
+        other => report_work_error(err, other),
+    }
+}
+
+/// Parses the shared `<work-item-id> -p <project-id>` part of `edit-item` and
+/// `delete-item` and opens the project with its lock.
+fn open_item_project(
+    cmd: &str,
+    flags: &Flags,
+    err: &mut dyn Write,
+) -> Option<(WorkStore, WorkItemId)> {
+    let ([item_id], Some(project_id)) = (
+        flags.positionals.as_slice(),
+        flags.value(&["-p", "--project"]),
+    ) else {
+        let _ = writeln!(
+            err,
+            "[ERROR] Usage: agentkit work {cmd} <work-item-id> -p <project-id> (see \
+             'agentkit work --help')"
+        );
+        return None;
+    };
+    let root = work_root(&workspace_of(flags), dir_override_of(flags).as_deref());
+    let store = open_project(&root, &project_id, err)?;
+    Some((store, item_id.clone()))
+}
+
+/// Changes title, description or acceptance criteria of a pending or failed
+/// item (`WorkItemEdited`). The rules live in `WorkState::check_editable`, so
+/// the journal refuses what the CLI would refuse.
+fn cmd_edit_item(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitCode {
+    let flags = match parse_flags_checked(
+        "edit-item",
+        args,
+        &[
+            "-p",
+            "--project",
+            "-w",
+            "--workspace",
+            "--dir",
+            "--title",
+            "--description",
+            "--criterion",
+        ],
+        &["--clear-criteria"],
+        err,
+    ) {
+        Ok(f) => f,
+        Err(code) => return code,
+    };
+    let criteria = flags.all("--criterion");
+    if !criteria.is_empty() && flags.has(&["--clear-criteria"]) {
+        let _ = writeln!(
+            err,
+            "[ERROR] --criterion and --clear-criteria exclude each other."
+        );
+        return ExitCode::GeneralError;
+    }
+    let trimmed = |v: Option<String>| v.map(|v| v.trim().to_string());
+    let title = trimmed(flags.value(&["--title"]));
+    let description = trimmed(flags.value(&["--description"]));
+    let acceptance_criteria = if flags.has(&["--clear-criteria"]) {
+        Some(Vec::new())
+    } else if criteria.is_empty() {
+        None
+    } else {
+        let list: Vec<String> = criteria.iter().map(|c| c.trim().to_string()).collect();
+        if list.iter().any(String::is_empty) {
+            let _ = writeln!(err, "[ERROR] --criterion must not be empty.");
+            return ExitCode::GeneralError;
+        }
+        Some(list)
+    };
+    let changed: Vec<&str> = [
+        ("title", title.is_some()),
+        ("description", description.is_some()),
+        ("acceptance criteria", acceptance_criteria.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(name, set)| set.then_some(name))
+    .collect();
+    if changed.is_empty() {
+        let _ = writeln!(
+            err,
+            "[ERROR] Nothing to edit: give --title, --description, --criterion or \
+             --clear-criteria."
+        );
+        return ExitCode::GeneralError;
+    }
+    let Some((store, item_id)) = open_item_project("edit-item", &flags, err) else {
+        return ExitCode::GeneralError;
+    };
+    match store.submit(WorkEvent::WorkItemEdited {
+        item: item_id.clone(),
+        title,
+        description,
+        acceptance_criteria,
+        at_ms: now_ms(),
+    }) {
+        Ok(_) => {
+            let _ = writeln!(
+                out,
+                "Work item '{item_id}' updated ({}).",
+                changed.join(", ")
+            );
+            ExitCode::Success
+        }
+        Err(e) => {
+            report_item_change_error(err, &e);
+            ExitCode::GeneralError
+        }
+    }
+}
+
+/// Deletes a pending, failed or canceled item (`WorkItemDeleted`, a
+/// tombstone). The rules live in `WorkState::check_deletable`.
+fn cmd_delete_item(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitCode {
+    let flags = match parse_flags_checked(
+        "delete-item",
+        args,
+        &["-p", "--project", "-w", "--workspace", "--dir"],
+        &[],
+        err,
+    ) {
+        Ok(f) => f,
+        Err(code) => return code,
+    };
+    let Some((store, item_id)) = open_item_project("delete-item", &flags, err) else {
+        return ExitCode::GeneralError;
+    };
+    if let Err(e) = store.submit(WorkEvent::WorkItemDeleted {
+        item: item_id.clone(),
+        at_ms: now_ms(),
+    }) {
+        report_item_change_error(err, &e);
+        return ExitCode::GeneralError;
+    }
+    let snapshot = store.snapshot();
+    let attempts = snapshot
+        .attempts
+        .values()
+        .filter(|a| a.work_item_id == item_id)
+        .count();
+    let artifacts = snapshot
+        .artifacts
+        .values()
+        .filter(|a| a.work_item_id == item_id)
+        .count();
+    let _ = writeln!(
+        out,
+        "Work item '{item_id}' deleted. Its {attempts} attempt(s) and {artifacts} artifact(s) \
+         stay as history."
+    );
     ExitCode::Success
 }
 

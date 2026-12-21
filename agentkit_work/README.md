@@ -32,6 +32,8 @@ agentkit work status graceful-swarm-shutdown      # Was ist offen? Was blockiert
 agentkit work watch graceful-swarm-shutdown       # Live-Ansicht in einem ZWEITEN Terminal
 agentkit work resume graceful-swarm-shutdown      # nach Absturz oder Pause weiter
 agentkit work add-items graceful-swarm-shutdown --items more.json   # Items nachlegen
+agentkit work edit-item W-3 -p graceful-swarm-shutdown --title "…"  # change an open item
+agentkit work delete-item W-4 -p graceful-swarm-shutdown           # drop an open item
 agentkit work cancel graceful-swarm-shutdown      # Lauf endgültig abbrechen
 ```
 
@@ -273,6 +275,36 @@ and a plain `retry` refuses an exhausted item. `agentkit work retry <item> -p <p
 stays) and then the usual `WorkItemReleased`; a following `agentkit work run` continues the run.
 A distinct event, because `WorkItemReleased` is also written by recovery, where the limit must not
 move. Without the flag nothing changes.
+
+**Editing and deleting items are journal events, and a delete is a tombstone.** `agentkit work
+edit-item <item> -p <project>` journals `WorkItemEdited` (title, description and acceptance
+criteria; each given field replaces the old value), `agentkit work delete-item <item> -p
+<project>` journals `WorkItemDeleted`. Both are refused by `state::apply` itself
+(`WorkState::check_editable`/`check_deletable`), not only by the CLI, so the journal cannot hold an
+edit the rules forbid. The rules:
+
+- Edit only `Pending` and `Failed` items, of any kind. A running attempt or one awaiting
+  verification already works from the old text; `Completed` and `Canceled` items are history. The
+  next attempt of an edited item gets the new text in its work package. Editing a pending planning
+  or review item changes the instructions its next attempt gets; that is the operator's call. A
+  blank title, description or acceptance criterion is refused.
+- Delete only `Pending`, `Failed` and `Canceled` items, never a planning, review (`verifies`) or
+  integration item, whoever created it (the scheduler finds the plan-approval gate of `--mode plan`
+  by kind, so a deleted planning item would open it; without the review item the reviewed item
+  would wait forever), never an item another item depends on (that one would wait forever on a
+  missing ID; delete it first), and never an item an open review item (not `Completed` or
+  `Canceled`) still checks (a reviewer interrupted after its verdict runs again).
+- A deleted item moves from `WorkState::items` to `WorkState::deleted_items`. Scheduling, `items`,
+  `status` and `watch` read only `items`, so it is gone from all of them; `status` and `watch` still
+  count its attempts in the run's usage. Its attempts and artifacts (records and files) stay; the
+  ID is never given out again, and a new item cannot depend on it (refused by `state::apply` as
+  well). Its earlier journal events stay until a compaction rewrites the journal into one snapshot
+  line; the tombstone in `deleted_items` survives that.
+- A run whose items were all deleted is not planned anew, and it ends `Blocked`, not
+  `AllItemsDone`: without a completed item it did no work (the same rule as for a run whose items
+  all failed).
+- Old journals replay unchanged: they contain neither event, and a snapshot line without
+  `deleted_items` loads as before (`#[serde(default)]`).
 
 **Ein unterbrochener Versuch zählt nicht gegen `max_attempts`.** Ein gekillter Prozess ist kein
 fachlicher Fehlversuch. Deshalb `WorkItemReleased` statt `WorkItemFailed` — die Regel steht genau
@@ -1342,14 +1374,15 @@ register it with the account's credentials (`-User`/`-Password`) and start it on
   laufenden Items liegen; der nächste Versuch übernimmt sie.
 - **`work pause` wirkt nur auf einen nicht laufenden Lauf.** Einen laufenden Vordergrund-Run
   pausiert man mit Ctrl-C; prozessübergreifendes Pausieren bräuchte Polling.
-- **`work cancel` and `work add-items` (items can only be added).** `cancel` journals
+- **`work cancel`, `work add-items`, `work edit-item`, `work delete-item`.** `cancel` journals
   `RunCanceled` for the latest run: every open item becomes `Canceled` for good, `run` refuses the
   run afterwards. It takes the project lock like every writer, so it fails while a `work run` is
   alive instead of pulling workers from under it; stop that run with Ctrl-C first. Worktrees of
   items that were running stay behind (see "Ein Worktree bleibt liegen"). `add-items` appends the
   entries of an `--items` file to the latest run through the same loader as `create --items`
-  (`depends_on` may also name existing items); a completed or canceled run refuses it. Editing or
-  deleting an item has no CLI verb: it would need new journal events, so it is not built yet.
+  (`depends_on` may also name existing items); a completed or canceled run refuses it.
+  `edit-item` and `delete-item` change existing items through their own journal events (see
+  "Editing and deleting items" above); like every writer, they need the project lock.
 - **Kein `fsync` beim Anhängen.** Das Journal wird geschrieben und geflusht, aber nicht
   synchronisiert — ein Stromausfall kann die letzte Zeile abschneiden. Jede Zeile entsteht samt
   Umbruch in EINEM Schreibvorgang; eine abgeschnittene letzte Zeile wird beim Öffnen erkannt und
@@ -1370,6 +1403,11 @@ cargo test --manifest-path agentkit_work/Cargo.toml
 cargo clippy --manifest-path agentkit_work/Cargo.toml --all-targets -- -D warnings
 cargo build --manifest-path agentkit_work/Cargo.toml --features "openai ctxman"   # Feature-Durchleitung
 ```
+
+`edit_delete_items.rs` describes editing and deleting items: which statuses and kinds are
+refused, the tombstone keeps attempts and artifacts, replay, checkpoint and compaction on open, a
+run that works the edited text and skips the deleted item, a run whose items were all deleted ends
+`Blocked`, and the two CLI verbs.
 
 Die Testdateien lesen sich als Spezifikation: `state.rs` (Statusmaschine, Readiness,
 Abhängigkeitsprüfung, inklusive der neuen `AwaitingVerification`-Übergänge), `journal.rs` (Replay,
