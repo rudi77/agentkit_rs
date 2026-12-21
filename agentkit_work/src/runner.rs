@@ -21,16 +21,16 @@ use std::fmt::Write as _;
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Mutex};
 
-use agentkit::{AgentEvent, Cancel};
+use agentkit::{AgentEvent, Cancel, EventData};
 
 use crate::error::WorkError;
 use crate::event::{WorkEvent, AUTOMATED_TESTS_BY};
 use crate::executor::{AgentExecutor, AgentWorkPackage};
 use crate::graph::GraphGateway;
 use crate::model::{
-    id_order, item_branch_name, now_ms, ArtifactKind, AttemptId, AttemptStatus, CompletionReason,
-    ExecutorKind, FailureInfo, FailureKind, RunStatus, VerificationPolicy, WorkArtifact,
-    WorkBudget, WorkItem, WorkItemId, WorkItemKind, WorkItemStatus,
+    id_order, item_branch_name, now_ms, ArtifactKind, AttemptId, AttemptStatus, AttemptUsage,
+    CompletionReason, ExecutorKind, FailureInfo, FailureKind, RunStatus, VerificationPolicy,
+    WorkArtifact, WorkBudget, WorkItem, WorkItemId, WorkItemKind, WorkItemStatus,
 };
 use crate::scheduler::{self, Decision};
 use crate::state::WorkState;
@@ -339,9 +339,18 @@ pub fn run_to_completion(
             // Runde von `decide` muss das Item schon als laufend sehen, sonst
             // vergäbe sie es ein zweites Mal.
             let agent_id = worker_agent_id(cfg, slot);
-            let claim = match claim_attempt(store, item_id, &agent_id, cfg.lease_secs, on_progress)
-            {
-                Ok(claim) => claim,
+            let claim = match claim_attempt(
+                store,
+                item_id,
+                &agent_id,
+                &budget,
+                cfg.lease_secs,
+                on_progress,
+            ) {
+                Ok(Some(claim)) => claim,
+                // A parallel attempt journaled usage that reached a limit
+                // after `decide`: the next round of `decide` pauses the run.
+                Ok(None) => continue,
                 Err(e) => {
                     stop = Some(Stop::Failed(e));
                     continue;
@@ -1295,9 +1304,10 @@ fn claim_attempt(
     store: &Arc<WorkStore>,
     item_id: &WorkItemId,
     agent_id: &str,
+    budget: &WorkBudget,
     lease_secs: u64,
     on_progress: &mut dyn FnMut(WorkProgress),
-) -> Result<ClaimedAttempt, WorkError> {
+) -> Result<Option<ClaimedAttempt>, WorkError> {
     let before = store.snapshot();
     // Nur die Referenz halten: das ganze Item (Beschreibung, Abhängigkeiten,
     // Kriterien) klonen wäre hier verschwendet, gebraucht werden nur diese
@@ -1318,7 +1328,15 @@ fn claim_attempt(
     // ID-Vergabe im Schreiber-Lock (`submit_with`), nicht aus `before`
     // (Snapshot außerhalb des Locks): Agenten anderer Versuche schreiben
     // gleichzeitig ins Journal (`work_add_item`, `work_artifact`).
-    let (_, claimed_event) = store.submit_with(move |snapshot| {
+    // The usage limits once more, under the writer lock: a parallel attempt
+    // may have journaled usage that reached one since `decide` read its
+    // snapshot. Without this check an attempt could start after the limit.
+    let mut limit_reached = false;
+    let claimed = store.submit_with(|snapshot| {
+        if scheduler::usage_limit_reached(snapshot, budget).is_some() {
+            limit_reached = true;
+            return Err(WorkError::Invalid("usage limit reached".to_string()));
+        }
         Ok(WorkEvent::WorkItemClaimed {
             item: item_id_for_claim,
             agent: agent_for_claim,
@@ -1326,7 +1344,11 @@ fn claim_attempt(
             lease_expires_ms,
             at_ms: claimed_at,
         })
-    })?;
+    });
+    if limit_reached {
+        return Ok(None);
+    }
+    let (_, claimed_event) = claimed?;
     let attempt_id: AttemptId = match claimed_event {
         WorkEvent::WorkItemClaimed { attempt, .. } => attempt,
         _ => unreachable!("submit_with liefert das gebaute Ereignis unverändert zurück"),
@@ -1337,14 +1359,14 @@ fn claim_attempt(
         attempt: attempt_number,
         max_attempts: max_attempts_before,
     });
-    Ok(ClaimedAttempt {
+    Ok(Some(ClaimedAttempt {
         item_id: item_id.clone(),
         attempt_id,
         attempt_number,
         agent_id: agent_id.to_string(),
         claimed_at_ms: claimed_at,
         items_before,
-    })
+    }))
 }
 
 /// Baut das Arbeitspaket, bereitet die Git-Isolation vor und ruft den
@@ -1467,6 +1489,7 @@ fn execute_attempt(
 
     let mut steps: u32 = 0;
     let mut tool_calls: u32 = 0;
+    let mut usage = AttemptUsage::default();
     let mut literal_cancel = false;
     let mut last_renew_ms = claim.claimed_at_ms;
     let mut lease_error: Option<WorkError> = None;
@@ -1480,6 +1503,11 @@ fn execute_attempt(
             match ev.etype {
                 agentkit::STEP => steps += 1,
                 agentkit::TOOL_CALL => tool_calls += 1,
+                agentkit::TOKEN_USAGE => {
+                    if let EventData::TokenUsage(u) = &ev.data {
+                        usage.add_call(u);
+                    }
+                }
                 // A real stop emits CANCELLED without a root FINAL. Ignore
                 // phase and helper answers, which belong to other sources.
                 agentkit::FINAL if ev.source.is_empty() => {
@@ -1508,6 +1536,29 @@ fn execute_attempt(
         };
         executor.execute(&pkg, ctx, store.clone(), &mut on_event)
     };
+
+    // The usage is journaled as soon as the agent ends, before anything else
+    // can fail (lease error, verification, the outcome itself): spent tokens
+    // count against the budget whatever the outcome, also those of a failed
+    // or interrupted attempt. A step is at least one model call, so a
+    // provider that reports no usage still counts its calls.
+    usage.model_calls = usage.model_calls.max(u64::from(steps));
+    usage.tool_calls = u64::from(tool_calls);
+    if !usage.is_empty() {
+        let recorded = store.submit(WorkEvent::AttemptUsageRecorded {
+            attempt: attempt_id.clone(),
+            usage,
+            at_ms: now_ms(),
+        });
+        // Accounting must not cost the outcome: a failed write is reported,
+        // and the attempt is still recorded.
+        if let Err(e) = recorded {
+            on_progress(WorkProgress::Note(format!(
+                "Item '{item_id}': usage of attempt '{attempt_id}' not journaled ({e}); \
+                 it does not count against the budget."
+            )));
+        }
+    }
 
     // Ein Fehler beim Lease-Verlängern darf nicht stillschweigend verschwinden
     // — er hätte den Versuch aber auch nicht abbrechen dürfen (das Modell
