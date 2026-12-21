@@ -149,6 +149,9 @@ impl WorkState {
                         item.id
                     )));
                 }
+                item.verification_policy
+                    .validate()
+                    .map_err(|e| WorkError::Invalid(format!("Work Item '{}': {e}", item.id)))?;
                 self.item_seq = self.item_seq.max(id_order(&item.id));
                 self.items.insert(item.id.clone(), item.clone());
                 if matches!(event, WorkEvent::WorkItemAddedByAgent { .. }) {

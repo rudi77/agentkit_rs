@@ -365,6 +365,8 @@ pub enum VerificationPolicy {
     AutomatedTests { command: String },
     IndependentAgent,
     HumanApproval,
+    PeerReview,
+    Composite(Vec<VerificationPolicy>),
 }
 ```
 
@@ -405,17 +407,43 @@ pub enum VerificationPolicy {
   laufen währenddessen weiter; erst wenn NICHTS anderes mehr vorankommt, hält der Lauf mit
   `CompletionReason::AwaitingVerification` an (CLI-Exit ≠ 0 — der Auftrag ist nicht erledigt) und
   nennt genau die wartenden Items samt Freigabebefehl.
+- **`PeerReview`** — right after a successful attempt a second agent reviews the result, as one
+  more step of the same attempt (`runner::run_peer_review`); no review item is created. The
+  reviewer is a fresh agent with the system prompt of the built-in `reviewer` role. Its brief
+  holds the item description, the acceptance criteria word for word, the author's summary and
+  the artifact paths of the attempt, but not the author's conversation. It runs as under
+  `--dry-run`: every writing tool and the shell are replaced by a no-op, and it gets neither the
+  work tools nor the frontend's extra tools (swarm, graph). It works in the attempt's workspace
+  (the worktree under Git isolation) with the same step limit as the attempt. Its answer must
+  end with exactly one of the lines `VERDICT: APPROVED` or `VERDICT: REJECTED`, and no other line
+  may start with `VERDICT:`. The text above the line is the reason. Any other answer, including
+  the sentinels for an exhausted step limit or a model error, counts as a rejection: an unclear
+  review must not let an unreviewed result through. A rejection goes the same way as a failed
+  test command (`FailureKind::VerificationFailure`, the reason appears in the next work
+  package). A stop (Ctrl-C) during the review costs no attempt: the item waits without a
+  verdict, and the next `work run` releases it, like a crash during a test command. The
+  executor port runs the reviewer (`AgentExecutor::peer_review`); its default refuses, so an
+  executor that cannot start a reviewer stops the run instead of passing the item.
+- **`Composite(checks)`** — every listed check must pass, in list order; the first rejection
+  rejects the attempt and skips the rest. The checks may only be `AutomatedTests` and
+  `PeerReview`, at least one, without nesting (`VerificationPolicy::validate`, enforced by
+  `state::apply` for every new item). All checks pass → one `VerificationApproved` with
+  `by: "composite"` and one line per check as reason; a rejection names the check that rejected
+  (`by: "automated_tests"` or `"peer_review"`). A typical combination is tests first, then a peer
+  review, so the reviewer only sees results that already pass the tests.
 
 **Choosing `verification` for `--items`.** The CLI sets the policy when you create the project.
 Each entry in the `--items` file can set `verification` to `"none"`, `{"automated_tests": "…"}`,
-`"human_approval"` or `"independent_agent"`. The command `agentkit work create --verify-command "…"`
-sets `AutomatedTests` for every entry that omits `verification`. An explicit `"none"` overrides
-this default.
+`"human_approval"`, `"independent_agent"`, `"peer_review"` or `{"composite": [<check>, …]}`, for
+example `{"composite": [{"automated_tests": "cargo test"}, "peer_review"]}`. The command
+`agentkit work create --verify-command "…"` sets `AutomatedTests` for every entry that omits
+`verification`. An explicit `"none"` overrides this default.
 
 The `acceptance_criteria` guide the agent. The runner fails an attempt if the final
 `work_submit` reports `"met": false` for any criterion, but it does not check whether the
 agent covered every criterion or assessed it correctly. Set `verification` to require
-a test command, an independent review or human approval.
+a test command, a peer review, an independent review, human approval or a composite of
+a test command and a peer review.
 
 Use `work_claim` to record claims. The runtime attempts promotion automatically after the
 item passes verification and completes. With `"verification": "none"`, claims stay in the
@@ -549,17 +577,28 @@ der Laufabbruch an `RunCanceled` kaskadiert. Der nächste Planungsversuch bekomm
 des Planungs-Items steht dann im Journal. `work run --strategy planning` lehnt die CLI ab, weil
 ein Item, das nur plant, nie zu `work_submit` käme.
 
-### Bewusst NICHT enthalten: `Composite`, `PeerReview`
+### `PeerReview` and `Composite`: synchronous on purpose
 
-§10 des Konzepts nennt zusätzlich `PeerReview` und `Composite(Vec<…>)`. Beide entfallen weiterhin
-(Guidelines §4, YAGNI):
+§10 of the concept also names `PeerReview` and `Composite(Vec<…>)`. Both were left out at first
+(Guidelines §4, YAGNI), because no use needed them. The combination "tests plus review" for code
+changes (§10's own example) is that use: with `AutomatedTests` and a review in place, a composite
+is the only way to require both on one item.
 
-- **`PeerReview`** setzt mehrere Agenten/Rollen voraus, die sich gegenseitig prüfen — das gehört zur
-  Swarm-Integration (Phase 6), nicht zu dieser Phase.
-- **`Composite(Vec<VerificationRequirement>)`** würde mehrere Policies kombinieren (z. B. Tests UND
-  ein Review) — additiv nachrüstbar, sobald mindestens zwei der Einzel-Policies real im Einsatz
-  sind und ein konkreter Fall genau diese Kombination braucht. Ohne diesen zweiten Nutzer wäre es
-  Konfigurierbarkeit auf Vorrat.
+- **`PeerReview` runs inside the attempt.** `IndependentAgent` already covers the review as its own
+  work item, with its own lease, attempts and `work_verdict` tool. A peer review is the lighter
+  form: one more agent call right after the attempt, like a test command. That keeps its crash
+  handling the same as for `AutomatedTests` (an item that waits on a synchronous check after a
+  restart is released without counting) and needs no new event and no new tool.
+- **Strict verdict, fail closed.** The verdict is read from the reviewer's answer, not from a tool
+  call, so the format is fixed and anything else rejects. A wrongly formatted approval costs one
+  attempt; an accepted ambiguous answer would complete unreviewed work.
+- **A composite holds only synchronous checks.** A gate (`HumanApproval`, `IndependentAgent`) in a
+  composite would wait outside the attempt once the synchronous checks passed. The journal records
+  no approval per check (recovery completes every approved attempt, so a per-check approval would
+  complete a composite whose later checks never ran), so after a restart it could not tell "checks
+  passed, waiting on the gate" from "crashed during the checks". Allowing that would need a new
+  journal event per passed check; without a concrete use for it, the rule stays narrow and
+  `validate` rejects gates in a composite.
 
 ## Schwarm-Anbindung (Phase 6)
 

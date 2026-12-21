@@ -22,8 +22,10 @@ use std::time::Duration;
 use agentkit::{AgentEvent, Cancel};
 
 use crate::error::WorkError;
-use crate::event::{WorkEvent, AUTOMATED_TESTS_BY};
-use crate::executor::{AgentExecutor, AgentWorkPackage};
+use crate::event::{WorkEvent, AUTOMATED_TESTS_BY, COMPOSITE_BY, PEER_REVIEW_BY};
+use crate::executor::{
+    parse_peer_verdict, AgentExecutor, AgentWorkPackage, PeerReviewRequest, PeerVerdict,
+};
 use crate::graph::GraphGateway;
 use crate::model::{
     id_order, item_branch_name, now_ms, ArtifactKind, AttemptId, AttemptStatus, CompletionReason,
@@ -1667,15 +1669,9 @@ fn record_attempt(
                         on_progress,
                     )?
                 }
-                Some(sub) => record_success(
-                    store,
-                    meta,
-                    sub.summary,
-                    &pkg.item.verification_policy,
-                    cfg,
-                    executor,
-                    on_progress,
-                )?,
+                Some(sub) => {
+                    record_success(store, meta, sub.summary, &pkg, cfg, executor, on_progress)?
+                }
                 // A submission wins over any sentinel, even on the last step.
                 // Keep bare cancellation sentinels for executors without events.
                 None if answer == "(abgebrochen)" && !literal_cancel => {
@@ -1693,7 +1689,7 @@ fn record_attempt(
                         store,
                         meta,
                         answer.clone(),
-                        &pkg.item.verification_policy,
+                        &pkg,
                         cfg,
                         executor,
                         on_progress,
@@ -1828,13 +1824,9 @@ fn absolute(path: &std::path::Path) -> std::path::PathBuf {
 /// späteren Prüfung) und schließt ihn dann gemäß `policy` ab (Phase 5a, §10):
 ///
 /// - `None` — wie vor Phase 5a: direkt `WorkItemCompleted`.
-/// - `AutomatedTests { command }` — `WorkItemSubmittedForVerification`, dann
-///   SOFORT und deterministisch das Kommando im Workspace des Laufs prüfen
-///   (siehe [`run_verification_command`]): Exit 0 → `VerificationApproved` +
-///   `WorkItemCompleted`; sonst → `VerificationRejected` mit der letzten
-///   Ausgabezeile als Grund, danach derselbe Mechanismus wie ein regulärer
-///   fachlicher Fehlschlag (`recovery::finish_failed_attempt`,
-///   `FailureKind::VerificationFailure`).
+/// - `AutomatedTests`, `PeerReview`, `Composite`: `WorkItemSubmittedForVerification`,
+///   then the synchronous checks right away, inside this attempt
+///   ([`run_sync_checks`]).
 /// - `HumanApproval` — `WorkItemSubmittedForVerification`, sonst nichts: der
 ///   Runner rührt das Item nicht mehr an, bis `agentkit work approve`/`reject`
 ///   entscheidet.
@@ -1844,14 +1836,15 @@ fn absolute(path: &std::path::Path) -> std::path::PathBuf {
 ///   (aufgerufen VOM Prüf-Item) entscheidet.
 fn record_success(
     store: &Arc<WorkStore>,
-    mut meta: AttemptOutcomeMeta<'_>,
+    meta: AttemptOutcomeMeta<'_>,
     mut summary: String,
-    policy: &VerificationPolicy,
+    pkg: &AgentWorkPackage,
     cfg: &RunnerConfig,
     executor: &dyn AgentExecutor,
     on_progress: &mut dyn FnMut(WorkProgress),
 ) -> Result<AttemptOutcome, WorkError> {
     let gateway = cfg.graph.as_ref();
+    let policy = &pkg.item.verification_policy;
     // Ein Prüfkommando, das das MODELL gesetzt hat (`work_add_item`), läuft
     // nur nach Freigabe und nie unter `--dry-run` — sonst wäre es ein Weg, an
     // der Freigabe von `run_shell` vorbei beliebige Programme zu starten.
@@ -1946,6 +1939,113 @@ fn record_success(
             )));
             Ok(AttemptOutcome::AwaitingVerification)
         }
+        VerificationPolicy::AutomatedTests { .. }
+        | VerificationPolicy::PeerReview
+        | VerificationPolicy::Composite(_) => {
+            run_sync_checks(store, meta, summary, pkg, executor, gateway, on_progress)
+        }
+    }
+}
+
+/// Outcome of one synchronous check ([`run_sync_check`]).
+enum CheckOutcome {
+    /// `note` goes into the reason of the final `VerificationApproved`.
+    Passed {
+        by: &'static str,
+        note: Option<String>,
+    },
+    Rejected {
+        by: &'static str,
+        reason: String,
+    },
+    /// The run was stopped while the check ran: no verdict.
+    Interrupted,
+}
+
+/// Runs the synchronous checks of the item's policy in order
+/// ([`VerificationPolicy::sync_checks`]) on an attempt that already waits in
+/// `AwaitingVerification`. The first rejection rejects the attempt and skips
+/// the remaining checks. When all pass, ONE `VerificationApproved` follows,
+/// then `WorkItemCompleted`: an approval per check would let recovery complete
+/// a composite whose later checks never ran (it finishes every approved
+/// attempt, `recovery::recover_matching`).
+///
+/// An interruption leaves the item waiting without a verdict; the next
+/// `work run` releases it for a new attempt without counting it
+/// (`recovery`, third pass).
+fn run_sync_checks(
+    store: &Arc<WorkStore>,
+    mut meta: AttemptOutcomeMeta<'_>,
+    summary: String,
+    pkg: &AgentWorkPackage,
+    executor: &dyn AgentExecutor,
+    gateway: Option<&Arc<dyn GraphGateway>>,
+    on_progress: &mut dyn FnMut(WorkProgress),
+) -> Result<AttemptOutcome, WorkError> {
+    let policy = &pkg.item.verification_policy;
+    let mut passed: Vec<(&'static str, Option<String>)> = Vec::new();
+    for check in policy.sync_checks() {
+        match run_sync_check(store, &meta, &summary, check, pkg, executor)? {
+            CheckOutcome::Passed { by, note } => passed.push((by, note)),
+            CheckOutcome::Rejected { by, reason } => {
+                return record_verification_rejected(
+                    store,
+                    &meta.item_id,
+                    &meta.attempt_id,
+                    by,
+                    reason,
+                    on_progress,
+                );
+            }
+            CheckOutcome::Interrupted => {
+                on_progress(WorkProgress::Note(format!(
+                    "Item '{}': verification interrupted; the next 'agentkit work run' releases \
+                     the item for a new attempt.",
+                    meta.item_id
+                )));
+                return Ok(AttemptOutcome::Interrupted);
+            }
+        }
+    }
+    let (by, reason) = match (policy, passed.as_slice()) {
+        (VerificationPolicy::Composite(_), _) => {
+            let lines: Vec<String> = passed
+                .iter()
+                .map(|(by, note)| match note {
+                    Some(note) => format!("{by}: {note}"),
+                    None => format!("{by}: passed"),
+                })
+                .collect();
+            (COMPOSITE_BY, Some(lines.join("\n")))
+        }
+        (_, [(by, note)]) => (*by, note.clone()),
+        _ => unreachable!("a single check yields exactly one result"),
+    };
+    // A fresh timestamp AFTER the checks, which can take minutes: `meta.at_ms`
+    // is from before them, and reusing it would date `WorkItemCompleted`
+    // before `VerificationApproved` (code review finding).
+    let approved_at = now_ms();
+    store.submit(WorkEvent::VerificationApproved {
+        item: meta.item_id.clone(),
+        attempt: meta.attempt_id.clone(),
+        by: by.to_string(),
+        reason,
+        at_ms: approved_at,
+    })?;
+    meta.at_ms = approved_at;
+    finish_completed(store, meta, summary, policy, gateway, on_progress)
+}
+
+/// Runs ONE synchronous check: a verification command or a peer review.
+fn run_sync_check(
+    store: &Arc<WorkStore>,
+    meta: &AttemptOutcomeMeta<'_>,
+    summary: &str,
+    check: &VerificationPolicy,
+    pkg: &AgentWorkPackage,
+    executor: &dyn AgentExecutor,
+) -> Result<CheckOutcome, WorkError> {
+    match check {
         VerificationPolicy::AutomatedTests { command } => {
             // Ein `WorkError` hier (Kommando nicht startbar, `try_wait`
             // scheitert) ist ein KONFIGURATIONSFEHLER des Operators — kein
@@ -1957,34 +2057,66 @@ fn record_success(
             // nächsten Arbeitspaket. `?` propagiert stattdessen bis zum
             // Aufrufer von `run_to_completion` — der Lauf bricht sichtbar ab,
             // statt den Fehler stillschweigend in einen Retry umzudeuten.
-            match run_verification_command(command, &meta.workspace, VERIFY_COMMAND_TIMEOUT_SECS)? {
-                VerificationRun::Passed => {
-                    // Frischer Zeitstempel NACH dem (ggf. minutenlangen)
-                    // Prüfkommando — `meta.at_ms` stammt noch von VOR der
-                    // Prüfung; ihn hier weiterzuverwenden ließe
-                    // `WorkItemCompleted` vor `VerificationApproved` datieren
-                    // (Befund des Code-Reviews).
-                    let approved_at = now_ms();
-                    store.submit(WorkEvent::VerificationApproved {
-                        item: meta.item_id.clone(),
-                        attempt: meta.attempt_id.clone(),
-                        by: AUTOMATED_TESTS_BY.to_string(),
-                        reason: None,
-                        at_ms: approved_at,
-                    })?;
-                    meta.at_ms = approved_at;
-                    finish_completed(store, meta, summary, policy, gateway, on_progress)
-                }
-                VerificationRun::Failed(reason) => record_verification_rejected(
-                    store,
-                    &meta.item_id,
-                    &meta.attempt_id,
-                    reason,
-                    on_progress,
-                ),
-            }
+            Ok(
+                match run_verification_command(
+                    command,
+                    &meta.workspace,
+                    VERIFY_COMMAND_TIMEOUT_SECS,
+                )? {
+                    VerificationRun::Passed => CheckOutcome::Passed {
+                        by: AUTOMATED_TESTS_BY,
+                        note: None,
+                    },
+                    VerificationRun::Failed(reason) => CheckOutcome::Rejected {
+                        by: AUTOMATED_TESTS_BY,
+                        reason,
+                    },
+                },
+            )
         }
+        VerificationPolicy::PeerReview => run_peer_review(store, meta, summary, pkg, executor),
+        // `VerificationPolicy::validate` (checked by `state::apply` for every
+        // item) admits nothing else into a composite.
+        other => Err(WorkError::Invalid(format!(
+            "'{other:?}' is no synchronous check"
+        ))),
     }
+}
+
+/// Lets a second agent review the attempt (`VerificationPolicy::PeerReview`)
+/// and reads its verdict strictly ([`parse_peer_verdict`]). The reviewer
+/// itself failing to run (`Err` from the executor) is a configuration error
+/// like a verification command that does not start: `WorkError`, the run
+/// stops visibly.
+fn run_peer_review(
+    store: &Arc<WorkStore>,
+    meta: &AttemptOutcomeMeta<'_>,
+    summary: &str,
+    pkg: &AgentWorkPackage,
+    executor: &dyn AgentExecutor,
+) -> Result<CheckOutcome, WorkError> {
+    let req = PeerReviewRequest::build(&store.snapshot(), pkg, &meta.attempt_id, summary);
+    let answer = executor.peer_review(&req).map_err(|e| {
+        WorkError::Invalid(format!(
+            "peer review of item '{}' could not run: {e}",
+            meta.item_id
+        ))
+    })?;
+    // The cancel sentinel of the agent loop: the run is being stopped, and a
+    // stop must not cost the author an attempt.
+    if answer.trim() == "(abgebrochen)" {
+        return Ok(CheckOutcome::Interrupted);
+    }
+    Ok(match parse_peer_verdict(&answer) {
+        PeerVerdict::Approved { reason } => CheckOutcome::Passed {
+            by: PEER_REVIEW_BY,
+            note: reason,
+        },
+        PeerVerdict::Rejected { reason } => CheckOutcome::Rejected {
+            by: PEER_REVIEW_BY,
+            reason,
+        },
+    })
 }
 
 /// Schließt einen VERIFIZIERTEN (oder gar nicht verifikationspflichtigen)
@@ -2180,18 +2312,17 @@ fn spawn_review_item(
     }
 }
 
-/// Journalt eine ABGELEHNTE automatisierte Prüfung: `VerificationRejected` an
-/// den (selbst erfolgreichen) Versuch, dann derselbe „fachlicher Fehlschlag"-
-/// Mechanismus wie [`record_failure`] — `recovery::finish_failed_attempt`
-/// erhöht `attempt_count` und gibt das Item frei, wenn noch Versuche übrig
-/// sind, genau wie bei einem regulären, nicht-verifikationsbedingten
-/// Fehlschlag. So bleibt „ist `max_attempts` erschöpft?" eine EINZIGE
-/// Entscheidung im Code, egal ob der Agent selbst scheiterte oder nur seine
-/// Prüfung.
+/// Journals a REJECTED synchronous check (`by` names the check):
+/// `VerificationRejected` on the (itself successful) attempt, then the same
+/// mechanism as any failed attempt ([`record_failure`]):
+/// `recovery::finish_failed_attempt` increments `attempt_count` and releases
+/// the item while attempts remain. So "is `max_attempts` used up?" stays ONE
+/// decision in the code, whether the agent failed or only its check.
 fn record_verification_rejected(
     store: &Arc<WorkStore>,
     item_id: &WorkItemId,
     attempt_id: &AttemptId,
+    by: &str,
     reason: String,
     on_progress: &mut dyn FnMut(WorkProgress),
 ) -> Result<AttemptOutcome, WorkError> {
@@ -2199,7 +2330,7 @@ fn record_verification_rejected(
     store.submit(WorkEvent::VerificationRejected {
         item: item_id.clone(),
         attempt: attempt_id.clone(),
-        by: AUTOMATED_TESTS_BY.to_string(),
+        by: by.to_string(),
         reason: reason.clone(),
         at_ms,
     })?;
@@ -2209,7 +2340,7 @@ fn record_verification_rejected(
         attempt_id,
         |item| {
             format!(
-                "Wiederholung {}/{} (automatisierte Prüfung abgelehnt)",
+                "Retry {}/{} ({by} rejected the result)",
                 item.attempt_count + 1,
                 item.max_attempts
             )
@@ -2219,7 +2350,7 @@ fn record_verification_rejected(
     on_progress(WorkProgress::ItemDone {
         item: item_id.clone(),
         ok: false,
-        summary: format!("Prüfung abgelehnt: {reason}"),
+        summary: format!("Verification rejected ({by}): {reason}"),
     });
     Ok(if released {
         AttemptOutcome::FailedRetryable

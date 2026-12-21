@@ -42,8 +42,11 @@ pub mod tools;
 
 pub use cli::{dispatch, dispatch_with_io, LlmBuilder, WorkCliDeps};
 pub use error::WorkError;
-pub use event::{WorkEvent, AUTOMATED_TESTS_BY, HUMAN_BY};
-pub use executor::{AgentExecutor, AgentWorkPackage, CodingAgentExecutor};
+pub use event::{WorkEvent, AUTOMATED_TESTS_BY, COMPOSITE_BY, HUMAN_BY, PEER_REVIEW_BY};
+pub use executor::{
+    parse_peer_verdict, AgentExecutor, AgentWorkPackage, CodingAgentExecutor, PeerReviewRequest,
+    PeerVerdict, PEER_VERDICT_APPROVED, PEER_VERDICT_REJECTED,
+};
 pub use graph::{ClaimText, GraphGateway, WorkProvenance};
 pub use model::{
     id_order, item_branch_name, now_ms, slug, ArtifactId, ArtifactKind, AttemptId, AttemptStatus,

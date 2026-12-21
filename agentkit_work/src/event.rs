@@ -30,6 +30,13 @@ pub const AUTOMATED_TESTS_BY: &str = "automated_tests";
 /// `by`-Wert der Laufzeit für eine menschliche Freigabe/Ablehnung (`agentkit
 /// work approve|reject`) — dieselbe Begründung wie [`AUTOMATED_TESTS_BY`].
 pub const HUMAN_BY: &str = "human";
+/// `by` value of the runtime for a peer review (`VerificationPolicy::PeerReview`);
+/// same reasoning as [`AUTOMATED_TESTS_BY`].
+pub const PEER_REVIEW_BY: &str = "peer_review";
+/// `by` value of the approval of a `VerificationPolicy::Composite` once all of
+/// its checks passed. A rejection names the check that rejected
+/// ([`AUTOMATED_TESTS_BY`] or [`PEER_REVIEW_BY`]).
+pub const COMPOSITE_BY: &str = "composite";
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]
