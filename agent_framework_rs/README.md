@@ -702,6 +702,23 @@ sonst:
   server); when the last clone is dropped, still-running shells are killed. A hard
   `process::exit` (second Ctrl-C, `--timeout` watchdog) skips that. Hooks and `--dry-run`
   treat the three tools like any other coding tool.
+- **Write sandbox for shell commands** (`src/sandbox.rs`, feature `sandbox`, opt-in with
+  `--sandbox` or `AGENTKIT_SANDBOX=1`, Linux only, no Python counterpart, #87). Landlock lets
+  the `run_shell` and background-shell children write only beneath the workspace, the
+  `--add-dir` directories, a private temp directory (`TMPDIR`, mode 0700, one per process) and
+  `/dev/null`; reading and the network stay unrestricted, and ABI 3 does not handle mode, owner,
+  timestamps or extended attributes. Each root is opened once (`O_PATH | O_NOFOLLOW`) when it
+  becomes known and that handle is reused, so swapping a root for a link later changes nothing;
+  the private temp directory is removed at exit (`atexit`). The rules are built in the parent and
+  applied between fork and exec (`pre_exec`), so agentkit itself stays
+  unrestricted and every grandchild inherits them. Landlock ABI 3 (Linux 6.2) is a hard
+  requirement: below it truncation outside the workspace would still be possible. Requested but
+  not enforceable fails twice: `agentkit` stops at start (exit 3), and each shell command fails
+  instead of running unsandboxed. Switched by an environment variable like `AGENTKIT_HOOKS`, so
+  sub-agents, swarm members and work items get it without a new `CodingAgentConfig` field.
+  Hooks, the TUI `!` command, MCP servers and the `work` verification commands are not
+  sandboxed. `landlock` (and `libc`, already in its tree) are Linux-only target dependencies,
+  so other builds pull nothing new.
 - **Native Anthropic-Anbindung** (`AnthropicLlm` in `src/llm/anthropic.rs`, `--provider
   anthropic`, kein Python-Pendant). Kein OpenAI-Shim, sondern die Messages API direkt —
   weil erst sie drei Dinge liefert, auf die ein Agent-Loop angewiesen ist: Prompt-Caching
@@ -1326,8 +1343,7 @@ der Rust-Port aus [`../ctxman_rs`](../ctxman_rs) das Kontext-Management
   It moves large tool results into a blob store and leaves a summary and
   reference in the context. At 80%, major collection summarizes older content.
   With `--ctx DIR`, promoted facts go to `DIR/facts.jsonl` in the
-  `LongTermMemory` format by default. The deprecated `--memory FILE` option
-  redirects those writes to the legacy file used by `recall`.
+  `LongTermMemory` format.
 - **Page Fault:** über das Tool `expand_context_ref` holt sich das Modell ausgelagerte
   Inhalte bei Bedarf vollständig zurück.
 - **Snapshot-Resume:** der komplette Kontext (inkl. Blob-Referenzen) liegt als
@@ -1427,7 +1443,8 @@ message), the optional server-to-client `GET` stream, `DELETE` of the session on
 close, OAuth, resources and prompts. Header values are sent as written (no
 environment expansion) and never printed. A URL server answers each request as one
 JSON body or as an event stream; server requests and notifications in it are dropped
-unanswered, as on stdio.
+unanswered. On stdio the client answers server requests: `ping` with `{}`, every
+other request with `-32601` ("Method not found"); notifications are dropped.
 
 Pro Server lässt sich zusätzlich ein **Tool-Filter** setzen: `"tools": ["a", "b"]` ist
 eine Allowlist — fehlt sie oder ist sie leer, sind alle Tools des Servers aktiv. Ein

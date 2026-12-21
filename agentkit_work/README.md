@@ -154,16 +154,18 @@ nächsten Start nur die LETZTE Snapshot-Zeile als Basis und spielt ausschließli
 danach erneut ein. Wiederaufnahme bleibt dadurch O(1) zur Anzahl der Ereignisse seit dem letzten
 Checkpoint, nicht O(n) zur gesamten Journallänge. `CheckpointCreated` bleibt als Ereignis erhalten.
 
-Ein früherer Entwurf schrieb hier über `Journal::rewrite` — dieselbe Funktion, die heute
-ausschließlich der echten Kompaktierung dient (siehe unten) — und ERSETZTE damit bei JEDEM
-Checkpoint das gesamte Journal durch die eine Snapshot-Zeile. Der Runner checkpointet nach jedem
-abgeschlossenen Work Item, also zeigte `agentkit work events` nach dem ersten Item schon nur noch
-eine einzige "snapshot"-Zeile — genau die Zeitleiste war zerstört, die dieses Kommando laut Plan
-(§14: vollständige Auditierbarkeit, Debugging, Timeline, Metriken, Replay von Fehlerfällen)
-anzeigen soll. Echte Kompaktierung — die Historie WIRD dabei bewusst aufgegeben — passiert seitdem
-nur noch an einer einzigen Stelle: `WorkStore::open`, wenn die Journallänge weit genug vor die
-Anzahl der Datensätze gelaufen ist (`REWRITE_MIN_LINES`/`REWRITE_FACTOR`). Das ist die einzige
-Stelle im Crate, an der Auditierbarkeit bewusst gegen unbegrenztes Wachstum getauscht wird.
+An earlier draft wrote through `Journal::rewrite` here — the function that today serves only real
+compaction (see below) — and so REPLACED the whole journal with the one snapshot line at EVERY
+checkpoint. The runner checkpoints after every finished work item, so after the first item
+`agentkit work events` showed a single "snapshot" line — exactly the timeline this command is meant
+to show according to the plan (§14: full auditability, debugging, timeline, metrics, replay of
+failures) was gone. Real compaction — which gives up the history on purpose — has since happened
+in one place only: `WorkStore::open`, when the journal file is at least `REWRITE_MIN_BYTES` (1 MiB)
+and at least `REWRITE_FACTOR` (2) times the size of the snapshot line a rewrite would write. The
+threshold counts bytes, not lines (#82): heartbeat lines (`LeaseRenewed`) add no record, so the
+earlier line rule rewrote far too early, after a few hundred heartbeats of one long attempt. The measurement
+behind the numbers is in the comment on the constants in `src/store/mod.rs`. This is the only
+place in the crate that trades auditability for bounded growth on purpose.
 
 **`Ready` und `Blocked` sind abgeleitete Sichten, keine gespeicherten Zustände** (§6.4).
 Gespeichert werden nur `Pending | Running | Completed | Failed | Canceled`. Ein gespeichertes
@@ -193,18 +195,17 @@ sind Leases ohne `sleep` testbar. Kein `Clock`-Trait: er hätte genau eine Imple
 gibt keine Token-Nutzung nach außen, und `rust_decimal` ist keine Dependency. Ein Budget, das
 nicht gemessen werden kann, wäre gelogen.
 
-**Ein Budget-Wechsel ist ein eigenes Ereignis, `BudgetUpdated`, kein zweites
-`ProjectCreated`.** Ein früherer Entwurf ließ `agentkit work run --max-steps`
-das Budget über ein zweites `ProjectCreated` ändern, weil `state::apply` das
-Projekt bedingungslos überschrieb — das Journal hätte dann zweimal „Projekt
-angelegt" behauptet, für ein Vorhaben, das genau einmal angelegt wurde, und
-umging nebenbei die Duplikat-Absicherung, die `RunStarted`/`WorkItemCreated`/
-`ArtifactCreated` längst hatten. `state::apply` lehnt ein zweites
-`ProjectCreated` deshalb jetzt ebenso ab; ein Budget-Wechsel läuft über
-`BudgetUpdated`, das nur `project.budget` ersetzt. Das ist zugleich der Weg
-aus einem wegen `BudgetExceeded` pausierten Lauf (`agentkit work budget
-<projekt-id> --max-items N …`) — vorher gab es dafür kein Kommando, obwohl der
-Runner-Kommentar bei `RunPaused` genau das versprach.
+**A budget change is its own event, `BudgetUpdated`, not a second
+`ProjectCreated`.** An earlier draft let `agentkit work run --max-steps` change
+the budget through a second `ProjectCreated`, because `state::apply` overwrote
+the project unconditionally — the journal would then have claimed "project
+created" twice for a project created once, and it bypassed the duplicate guard
+that `RunStarted`/`WorkItemCreated`/`ArtifactCreated` already had.
+`state::apply` therefore rejects a second `ProjectCreated` as well; a budget
+change goes through `BudgetUpdated`, which replaces only `project.budget`. It is
+also the way out of a run paused with `BudgetExceeded` (`agentkit work budget
+<projekt-id> --max-wall-time SECONDS …`) — before, there was no command for it,
+although the runner comment at `RunPaused` promised exactly that.
 
 **Fünf Fehlerarten statt elf** (§18): `ModelFailure`, `MaxSteps`, `InvalidOutput`, `Interrupted`,
 `BudgetExceeded`. Nur diese fünf haben einen Erzeuger. Ein Retry ist `attempt_count + 1` und ein
@@ -299,10 +300,19 @@ die Submission aus; `"(abgebrochen)"`/`"(keine Antwort)"`/`"(max_steps erreicht)
 nur, wenn keine vorliegt. Vorher verwarf die Laufzeit fertige Arbeit, wenn der Agent `work_submit`
 in seinem letzten erlaubten Schritt rief.
 
-**`max_work_items` gilt schon beim Anlegen.** `work_add_item` lehnt mit einem weichen Fehler ab,
-sobald der Lauf das Limit erreicht hat — vorher pausierte erst der Scheduler den Lauf, nachdem ein
-einziger Versuch beliebig viele Items angelegt hatte. Items, die die Laufzeit selbst anlegt
-(Prüf-, Integrations-Item), sind davon nicht betroffen.
+**`max_work_items` limits the creation of items, not their execution** (decided on
+[#81](https://github.com/rudi77/agentkit_rs/issues/81)). It counts the planned items of a run
+(`WorkState::item_limit_exceeded`): not the automatic planning item, not the review and
+integration items the runtime creates, not the items of a rejected plan (`Canceled`). So
+`--max-items N` allows a plan of N items; with `--max-items 0` the planner still runs, may create
+nothing and the run ends blocked. The work tools and the CLI check it: `work_add_item` refuses with
+a soft error once the run has reached the limit, and an `--items` file (`create`, `add-items`) that
+would exceed it is refused as a whole before any entry is created. The store itself
+(`WorkStore::submit`) does not check it; it accepts what it is given. The scheduler no longer
+pauses a run because of its item count: a run exactly at its limit executes its items. Before, it
+paused with `BudgetExceeded` as soon as the count reached the limit, so a project created with
+`--max-items 2` and two items never ran, and the planning item took one slot of the plan it was
+meant to create.
 
 **Die Ausführungs-Strategie ist eine Executor-Eigenschaft, kein neues Konzept** (`work run
 --strategy plan_execute`). `CodingAgentExecutor::strategy` legt agentkits vorhandenen
@@ -497,6 +507,12 @@ Zerlegung: das Planungs-Item entsteht mit `HumanApproval` (`ensure_reviewed_plan
 liefen die angelegten Items sofort los — sie hängen nicht vom Planungs-Item ab. Der Lauf endet
 mit `awaiting_verification` und zeigt den Plan: die angelegten Items mit Abhängigkeiten und
 Akzeptanzkriterien.
+
+The gate holds every item an agent created (`work_add_item`) until the planning item is
+`Completed`, i.e. approved, not only while it waits: a planning attempt that creates items and
+then fails must not leave them to run on a plan nobody approved. If the planning item fails for
+good, those items stay held and the run ends blocked; `work retry` on the planning item lets it
+plan again.
 
 ```bash
 agentkit work run mein-vorhaben --mode plan       # zerlegt, zeigt den Plan, hält an

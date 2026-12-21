@@ -51,8 +51,8 @@ mod verben;
 
 use args::{meta_option_pos, Args};
 use aufbau::{
-    apply_hooks_flag, apply_model_override, build_agent, build_mcp_hub, graph_active,
-    graph_session_end, ist_headless, resolve_graph, Built,
+    apply_hooks_flag, apply_model_override, apply_sandbox_flag, build_agent, build_mcp_hub,
+    check_sandbox, graph_active, graph_session_end, ist_headless, resolve_graph, Built,
 };
 use ausfuehren::open_trace;
 use completions::emit_completions;
@@ -109,6 +109,8 @@ fn main() -> std::io::Result<()> {
     reset_sigpipe();
 
     let mut argv: Vec<String> = std::env::args().skip(1).collect();
+    // `--sandbox` first: `agentkit --sandbox run NAME` must still find `run`.
+    apply_sandbox_flag(&mut argv);
     // Eigener Befehl: als Symlink (`summarize` → agentkit) oder `agentkit run NAME`.
     // Vor allem anderen, weil `run NAME` die ersten beiden Tokens verbraucht.
     let command = match resolve_command(&mut argv) {
@@ -170,6 +172,9 @@ fn main() -> std::io::Result<()> {
     // Versions-Argument ist nur das UNMITTELBAR folgende Token, wenn es nicht
     // mit `-` beginnt (sonst wäre `agentkit --upgrade --dry-run` mehrdeutig).
     if let Some(pos) = meta_option_pos(&argv, "--upgrade") {
+        if let Err(e) = args::check_option_names(&argv) {
+            args::exit_usage_error(&e);
+        }
         let gewuenscht = argv
             .get(pos + 1)
             .filter(|a| !a.starts_with('-'))
@@ -183,6 +188,9 @@ fn main() -> std::io::Result<()> {
     // `Args::parse` laufen, weil der Provider-Default aus der Umgebung kommt.
     load_dotenv();
     load_user_config();
+    // After the loaders (an `AGENTKIT_SANDBOX` there counts too), before the
+    // verbs, so `work`, `acp` and `mcp-serve` runs get it.
+    check_sandbox(&argv);
 
     // `agentkit config [path|init|show|trust]` — die Benutzer-Config anlegen/prüfen. Eigenes
     // Verb, kein Auftrag; braucht die geladene Umgebung (daher nach den Ladern).
@@ -660,7 +668,8 @@ fn launch_tui(args: &Args) -> std::io::Result<()> {
             allow_read: args.allow_read.clone(),
             add_dirs: args.add_dirs.clone(),
             workspace_name: args.ws_name.clone(),
-            memory: args.memory.clone(),
+            // As in `build_full_agent`: the memory is the knowledge graph.
+            memory: None,
             subagents: !args.no_subagents,
             max_steps: args.max_steps,
             ask_approval: !args.yes,
@@ -712,7 +721,7 @@ fn launch_tui(args: &Args) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::args::{Sicht, META_OPTIONEN, OPTIONEN};
+    use crate::args::{META_OPTIONEN, OPTIONEN};
     use crate::completions::{
         COMPLETIONS_BASH, COMPLETIONS_FISH, COMPLETIONS_PWSH, COMPLETIONS_ZSH,
     };
@@ -802,20 +811,28 @@ mod tests {
         }
     }
 
-    /// Angenommen, aber nicht mehr beworben: `--memory` und die Kurzformen.
+    /// Removed in #125/#126: neither help nor any completion script offers
+    /// `--memory` or the strategy short forms (the parser rejects them, see
+    /// `removed_options_are_unknown` in `args.rs`).
     #[test]
-    fn hilfe_bewirbt_memory_und_strategie_kurzformen_nicht() {
-        for text in [cli_help_text(), cli_help_kurz()] {
-            for option in ["--memory", "--react", "--plain", "--plan/"] {
-                assert!(!text.contains(option), "{option} steht noch in der Hilfe");
+    fn removed_options_are_not_offered() {
+        for (name, text) in [
+            ("hilfe", cli_help_text()),
+            ("kurz", cli_help_kurz()),
+            ("bash", COMPLETIONS_BASH.to_string()),
+            ("zsh", COMPLETIONS_ZSH.to_string()),
+            ("fish", COMPLETIONS_FISH.to_string()),
+            ("powershell", COMPLETIONS_PWSH.to_string()),
+        ] {
+            let mut woerter = options_woerter(&text);
+            // fish names long options as `-l NAME`.
+            if name == "fish" {
+                woerter.extend(fish_optionen());
+            }
+            for option in ["--memory", "--react", "--plain", "--plan"] {
+                assert!(!woerter.contains(option), "{name} still offers '{option}'");
             }
         }
-        assert_eq!(
-            Args::parse(&v(&["--memory", "m.jsonl", "--plain", "x"]))
-                .memory
-                .as_deref(),
-            Some("m.jsonl")
-        );
     }
 
     // ------------------------------------------- Vertrag der Kommandozeile
@@ -893,27 +910,13 @@ mod tests {
             "--wire-api",
             "--ws",
         ];
-        let versteckt: Vec<&str> = OPTIONEN
-            .iter()
-            .filter(|o| matches!(o.sicht, Sicht::Versteckt))
-            .flat_map(|o| o.namen.iter().copied())
-            .collect();
-        let fish_luecke: Vec<&str> = ["--consolidate", "--mode", "--no-ctx", "--no-graph"]
-            .into_iter()
-            .chain(versteckt.iter().copied())
-            .collect();
+        let fish_luecke: &[&str] = &["--consolidate", "--mode", "--no-ctx", "--no-graph"];
         let erwartet: &[(&str, &[&str], &[&str])] = &[
-            (
-                "--help all",
-                &[],
-                // Bewusst (siehe Doku an `cli_help_text`).
-                &versteckt,
-            ),
-            // Abgekündigte Optionen bietet auch keine Completion mehr an.
-            ("bash", COMPLETIONS_LUECKE, &versteckt),
-            ("zsh", COMPLETIONS_LUECKE, &versteckt),
-            ("fish", COMPLETIONS_LUECKE, &fish_luecke),
-            ("powershell", COMPLETIONS_LUECKE, &versteckt),
+            ("--help all", &[], &[]),
+            ("bash", COMPLETIONS_LUECKE, &[]),
+            ("zsh", COMPLETIONS_LUECKE, &[]),
+            ("fish", COMPLETIONS_LUECKE, fish_luecke),
+            ("powershell", COMPLETIONS_LUECKE, &[]),
         ];
         let sichten = [
             options_woerter(&cli_help_text()),

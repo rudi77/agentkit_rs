@@ -312,7 +312,7 @@ agentkit "Fasse zusammen" < bericht.txt > ergebnis.txt
 | `--check` | Ja/Nein-Prüfung: Exit 0 = Ja, 1 = Nein, Begründung auf stderr |
 | `--schema FILE` | Antwort als JSON nach JSON-Schema, sonst Wiederholung, am Ende Exit 4 |
 | `--each`, `-j N` | jede stdin-Zeile ein Auftrag (`{}` = die Zeile), N parallel, JSONL in Eingabe-Reihenfolge |
-| `--patch` | auf einer Kopie arbeiten, Unified Diff auf stdout |
+| `--patch` | work on a copy, unified diff on stdout. If a changed binary or non-UTF-8 file is left out of the patch: partial patch on stdout, warning on stderr, exit code 1 |
 | `--format stream-json` | jedes Ereignis als JSON-Zeile mit den Feldern der Trace-Zeile (`schema_version`, `seq`, `at_ms`, `task_id`, `source`, `etype`, `data`) und zusätzlich `type`; zum Schluss ein `result`-Datensatz |
 | `--cache DIR` | gleiches Ergebnis ohne neuen Modell-Aufruf (am besten mit `--tools none`) |
 | `--timeout DAUER` | Obergrenze der Laufzeit (`90`, `30s`, `5m`), danach Exit 124 |
@@ -324,7 +324,7 @@ agentkit "Fasse zusammen" < bericht.txt > ergebnis.txt
 git diff --cached | agentkit --tools none --check "Ist der Diff frei von Secrets?" && git commit
 ls src/*.rs | agentkit --each -j 8 --tools read_file "Fasse {} in einem Satz zusammen" > summaries.jsonl
 agentkit --tools none --schema invoice.schema.json "Extrahiere die Rechnungsdaten" < rechnung.txt | jq .betrag
-agentkit -y --patch "Ersetze println! durch log::info!" | git apply --check
+agentkit -y --patch "Replace println! with log::info!" > change.patch && git apply --check change.patch
 ```
 
 Eigene Befehle liegen als `~/.agentkit/commands/NAME.md`. Der Frontmatter enthält die
@@ -348,6 +348,8 @@ Für zuverlässiges Verketten (`set -e` in Bash, `$LASTEXITCODE` in PowerShell):
 | `130` | mit `Ctrl-C` abgebrochen |
 
 Mit `--check` bedeutet `1` „Nein".
+With `--patch`, `1` also means the patch is incomplete: a changed binary or non-UTF-8 file was
+left out (partial patch on stdout, warning on stderr).
 
 Auf Unix beendet ein geschlossenes Pipe-Ende (`… | head`) den Prozess sauber (kein Absturz).
 
@@ -387,13 +389,14 @@ beendet die Optionen (danach ist alles wörtlicher Auftrag, auch wenn es mit `-`
 | `--check` | Ja/Nein-Prüfung als Exit-Code (0 = Ja, 1 = Nein), Begründung auf stderr |
 | `--schema FILE` | Antwort als JSON nach JSON-Schema |
 | `--each` / `-j N` | jede stdin-Zeile ein Auftrag, N parallel, JSONL auf stdout |
-| `--patch` | auf einer Kopie arbeiten, Unified Diff auf stdout |
+| `--patch` | work on a copy, unified diff on stdout. If a changed binary or non-UTF-8 file is left out of the patch: partial patch on stdout, warning on stderr, exit code 1 |
 | `--cache DIR` | Ergebnis-Cache für gleiche Aufträge |
 | `--timeout DAUER` | Laufzeit-Obergrenze → sonst Exit 124 |
 | `-f, --file DATEI` | Datei mit Namen als Kontext (mehrfach möglich) |
 | `-o, --output DATEI` | Resultat in DATEI statt auf stdout |
 | `-q, --quiet` | stderr komplett stumm |
 | `--dry-run` | zerstörerische Schreib-/MCP-Aktionen blockieren (nur auf stderr protokollieren) |
+| `--sandbox` | Linux only: shell commands (`run_shell`, background shells) may write only to the workspace, the `--add-dir` directories and a private temp directory — enforced by the kernel (Landlock). Fails at start if it cannot be enforced. See [Sicherheit](#13-sicherheit). Not yet listed in `--help`. |
 | `--max-context N` | Obergrenze für den Auftrag samt stdin und `-f`-Dateien in Tokens (Default 128000), vor dem Lauf geschätzt → sonst Exit 3 |
 | `--json-retries N` | Versuche für gültiges JSON (Default 3) → sonst Exit 4 |
 | `--mcp-config FILE` | MCP-Server aus `.mcp.json` laden (sonst Auto-Discovery) |
@@ -596,11 +599,15 @@ agentkit --graph ./data/graph  # Projekt-Wissen an anderem Ort
 agentkit --no-graph            # aus für diesen Lauf ("graph": false in config.json: dauerhaft)
 ```
 
-  The CLI still accepts the deprecated `--memory FILE` option for existing
-  JSONL workflows using `remember` and `recall`. New workflows should use
-  the knowledge graph. This option and the old `--plan`, `--plain` and
-  `--react` flags print a warning on stderr. See [section 8](#8-strategien)
-  for strategy and tool selection.
+  The knowledge graph is the only long-term memory of the CLI. The former
+  `--memory FILE` option (a JSONL file read and written by the `remember` and
+  `recall` tools) has been removed, as have the strategy flags `--react`,
+  `--plan` and `--plain`. The CLI rejects them like any unknown option
+  (exit code 3). The strategy flags map one to one to strategy values with
+  the same behaviour: `--plan` → `-s plan` (asks for a numbered plan, only the
+  prompt preamble changes), `--plain` → `-s plain`, `--react` → `-s react`.
+  `-s plan_execute` is a different driver and `--mode plan` a different
+  feature, see [section 8](#8-strategien).
 
 - **Session-Persistenz** aktivierst du mit `--session FILE`: der Verlauf wird nach jedem
   Auftrag gespeichert und beim Start geladen — ein Absturz oder Neustart kostet höchstens
@@ -920,6 +927,38 @@ bindet.
 - **Hooks:** eigene Shell-Kommandos vor und nach jedem Datei-/Shell-/Git-Werkzeug — für
   Formatter und Linter nach jeder Änderung oder eine Policy vor jedem Befehl. Details im
   Abschnitt [Hooks](#hooks) unten.
+- **Write sandbox for shell commands (`--sandbox`, Linux):** `run_shell` and the background
+  shells can otherwise write anywhere your user may write. With `--sandbox` (or
+  `AGENTKIT_SANDBOX=1`) the kernel (Landlock) lets these commands, and everything they start,
+  write only beneath the workspace (`-w`), the directories added with `--add-dir`/`/add-dir`, a
+  private temp directory (set as `TMPDIR`, removed when agentkit exits) and `/dev/null`. Each of
+  these directories is opened once, when it becomes known; replacing it later with a link does
+  not move the writable area. Everything else stays readable, but files there cannot be written,
+  created, deleted, renamed or truncated — including `/tmp`, `/dev/shm` and your home directory.
+
+  What it does **not** cover: the network; changing the mode, owner, timestamps or extended
+  attributes of files your user owns outside the workspace (`chmod`, `chown`, `touch`,
+  `setfattr` still work there — Landlock ABI 3 does not handle them); agentkit itself, hooks,
+  the TUI `!` command, MCP servers, and the verification commands of `agentkit work`
+  (`--verify-command`), which run without the sandbox.
+
+  In `agentkit work --git-isolation` an implementation, test, documentation, discovery or
+  analysis item writes only in its own worktree. Planning, review and integration items get no
+  worktree; they run in the project workspace, so that whole workspace is writable for them.
+
+  Approval works as before; the sandbox limits what an approved command can do. It needs Linux
+  6.2 or newer with Landlock enabled and a build with the `sandbox` feature (the release
+  binaries have it). If it cannot be enforced — another OS, an older kernel, a build without
+  the feature — agentkit stops at start with an error and exit 3 instead of running
+  unsandboxed; the start check really applies a ruleset to a short-lived thread. `acp
+  --connect` with `--sandbox` is refused the same way: the bridge runs no shell, set
+  `--sandbox` on the server (`acp --listen`). Consequences to know: tools that write to caches
+  in your home directory (`~/.cargo`, `~/.npm`, `~/.cache`) fail unless you add those
+  directories with `--add-dir`; in a workspace that is a subdirectory of a Git repository,
+  `git add`/`git commit` fail because `.git` lies outside — add the repository root with
+  `--add-dir`; `sudo` and other setuid programs do not gain privileges. `--sandbox` is
+  recognised anywhere before `--`, also right after a verb option that expects a value:
+  `work create --title --sandbox` reads it as the flag, not as the title.
 - **Secrets:** Lege API-Keys in `.env` (nicht einchecken) oder in Umgebungsvariablen — nie in
   Skripte/Prompts. Bedenke: `run_shell` kann alles, was deine Shell kann.
 - **Keys in child processes:** `run_shell` and MCP servers inherit the full environment by
@@ -958,9 +997,10 @@ Reihenfolge geprüft; die erste, die entscheidet, gewinnt:
 
 **`--dry-run` oder `--patch`?** Beide zeigen, was ein Auftrag täte, bevor etwas geschieht:
 
-- `--patch` arbeitet auf einer **Kopie des Workspace** und gibt die Änderungen als Unified
-  Diff aus. Der Agent führt alles wirklich aus und kann sein Ergebnis prüfen; du wendest den
-  Diff selbst an. Erfasst ist nur, was im Workspace liegt.
+- `--patch` works on a **copy of the workspace** and prints the changes as a unified diff.
+  The agent really runs everything and can check its result; you apply the diff yourself.
+  Only what lies in the workspace is captured. Changed binary or non-UTF-8 files are left out
+  of the diff; the run then warns on stderr and exits with code 1 (incomplete patch).
 - `--dry-run` **blockiert** zerstörerische Werkzeuge und protokolliert den Versuch. Das wirkt
   auch auf Werkzeuge ohne Dateibezug, etwa MCP-Server, die `--patch` nicht einfängt. Der Agent
   sieht dafür keine Wirkung seiner Schritte und kann nichts prüfen.
@@ -1729,7 +1769,7 @@ Standard-Dateikodierung UTF-8, und `-Form` (Multipart-Upload) ist verfügbar.
 | Code | Bedeutung |
 |---|---|
 | 0 | Erfolg |
-| 1 | Laufzeitfehler |
+| 1 | Laufzeitfehler; with `--patch` also: patch incomplete (binary or non-UTF-8 change omitted) |
 | 2 | API/Netz (Modell unerreichbar, Rate-Limit, Auth) |
 | 3 | Kontext zu groß / Prompt ungültig |
 | 4 | `--format json`/`--schema` nicht erzeugbar |

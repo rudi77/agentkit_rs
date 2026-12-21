@@ -32,6 +32,67 @@ pub(super) fn apply_hooks_flag(args: &Args) {
     }
 }
 
+/// `--sandbox` (#87, see `agentkit::sandbox`): taken out of `argv` before
+/// anything else reads it, also before the resolution of a custom command
+/// (`agentkit --sandbox run NAME`), and passed on as `AGENTKIT_SANDBOX=1` like
+/// `--hooks`, so every build path of the coding tools (REPL, TUI, `work`,
+/// `acp`, `mcp-serve`) gets it. Set before the loaders, so a `.env` cannot
+/// switch it off.
+///
+/// Not in the option table: an entry there must also appear in the help and
+/// the completions, whose golden fixtures change only with the maintainer's
+/// approval.
+pub(super) fn apply_sandbox_flag(argv: &mut Vec<String>) {
+    if take_sandbox_flag(argv) {
+        std::env::set_var(agentkit::sandbox::SANDBOX_ENV, "1");
+    }
+}
+
+/// A requested sandbox (flag or variable) that cannot be enforced, or that
+/// would have no effect, ends the start with exit 3, like an invalid option:
+/// never a run without it.
+pub(super) fn check_sandbox(argv: &[String]) {
+    if !agentkit::sandbox::requested() {
+        return;
+    }
+    let result = match sandbox_problem(argv) {
+        Some(problem) => Err(problem),
+        None => agentkit::sandbox::check(),
+    };
+    if let Err(e) = result {
+        eprintln!("[ERROR] {e}");
+        std::process::exit(agentkit::ExitCode::ContextError.code());
+    }
+}
+
+/// A combination in which a requested sandbox would silently do nothing.
+/// `acp --connect` is only the bridge to a server that runs the agent and
+/// its shells; the sandbox belongs on that server.
+fn sandbox_problem(argv: &[String]) -> Option<String> {
+    let acp_bridge = argv.first().map(String::as_str) == Some("acp")
+        && argv
+            .iter()
+            .take_while(|a| *a != "--")
+            .any(|a| a == "--connect" || a.starts_with("--connect="));
+    acp_bridge.then(|| {
+        "--sandbox has no effect on `acp --connect`: the bridge runs no shell. Start the \
+         server (`agentkit acp --listen ...`) with --sandbox instead."
+            .to_string()
+    })
+}
+
+/// Removes every `--sandbox` that stands as an option; `true` if there was
+/// one. Behind `--` or as the value of another option it is prompt text and
+/// stays.
+fn take_sandbox_flag(argv: &mut Vec<String>) -> bool {
+    let mut found = false;
+    while let Some(pos) = super::args::meta_option_pos(argv, "--sandbox") {
+        argv.remove(pos);
+        found = true;
+    }
+    found
+}
+
 /// `(--skills, --agents)` samt allem Installierten (`packages::installed_dirs`).
 /// Unter `--tools` nur das Ausdrückliche: dann ist der Lauf ein Werkzeug in
 /// einer Pipeline, und ein Skill-Hinweis im Prompt würde ihn verändern —
@@ -590,7 +651,9 @@ fn build_full_agent(args: &Args, pal: Pal, hub: Arc<McpHub>, approve: Option<App
         agents_only: args.agents_only,
         protect_paths: &args.protect_paths,
         allow_read: &args.allow_read,
-        memory: args.memory.as_deref(),
+        // The executable's memory is the knowledge graph; the library's
+        // `LongTermMemory` (remember/recall) stays for library users only.
+        memory: None,
         subagents: !args.no_subagents,
         system: args.system.as_deref(),
         tool_system: werkzeug_doku.as_deref(),
@@ -944,10 +1007,6 @@ fn attach_ctx(
     let dir = dir.as_str();
     let mut cfg = agentkit::ManagedContextConfig::new(dir);
     cfg.budget_tokens = args.ctx_budget;
-    // Fakten-Promotion in die --memory-Datei lenken, damit `recall` sie später findet.
-    if let Some(mem) = args.memory.as_deref() {
-        cfg.facts_path = Some(std::path::PathBuf::from(mem));
-    }
     // Policy-Overlay: eine kaputte Datei aktiviert ctxman NICHT halbherzig mit
     // Default-Policy — der Nutzer hat explizit eine andere verlangt.
     if let Some(path) = args.ctx_policy.as_deref() {
@@ -1070,6 +1129,55 @@ mod tests {
         );
         assert!(dir.join(format!("{:020}.json", 0)).exists());
         std::fs::remove_dir_all(&home).ok();
+    }
+
+    /// `--sandbox` is taken out wherever it stands as an option, also in
+    /// front of a verb's own arguments; as prompt text it stays.
+    #[test]
+    fn sandbox_flag_is_taken_only_as_an_option() {
+        let take = |argv: &[&str]| {
+            let mut argv = v(argv);
+            let found = take_sandbox_flag(&mut argv);
+            (found, argv)
+        };
+        assert_eq!(take(&["--sandbox", "-p", "x"]), (true, v(&["-p", "x"])));
+        assert_eq!(
+            take(&["work", "run", "--sandbox", "p"]),
+            (true, v(&["work", "run", "p"]))
+        );
+        assert_eq!(take(&["--sandbox", "x", "--sandbox"]), (true, v(&["x"])));
+        assert_eq!(take(&["x"]), (false, v(&["x"])));
+        assert_eq!(take(&["--", "--sandbox"]), (false, v(&["--", "--sandbox"])));
+        assert_eq!(
+            take(&["--system", "--sandbox", "x"]),
+            (false, v(&["--system", "--sandbox", "x"]))
+        );
+        // The rest still parses: the flag never reaches the option table.
+        let mut argv = v(&["--sandbox", "-w", "ws", "x"]);
+        assert!(take_sandbox_flag(&mut argv));
+        assert_eq!(Args::parse(&argv).workspace, "ws");
+    }
+
+    /// `agentkit --sandbox run NAME`: the flag is gone before the custom
+    /// command is resolved, so `run NAME` stands first again.
+    #[test]
+    fn sandbox_flag_before_a_custom_command_keeps_the_command() {
+        let mut argv = v(&["--sandbox", "run", "summarize", "x"]);
+        assert!(take_sandbox_flag(&mut argv));
+        assert_eq!(argv, v(&["run", "summarize", "x"]));
+    }
+
+    /// The ACP bridge runs no shell: `--sandbox` there would do nothing.
+    #[test]
+    fn sandbox_is_refused_on_the_acp_bridge_only() {
+        let problem = |argv: &[&str]| sandbox_problem(&v(argv));
+        let e = problem(&["acp", "--connect", "host:1"]).unwrap();
+        assert!(e.contains("acp --listen"), "{e}");
+        assert!(problem(&["acp", "--connect=host:1"]).is_some());
+        assert!(problem(&["acp", "--listen", "127.0.0.1:1"]).is_none());
+        assert!(problem(&["acp"]).is_none());
+        assert!(problem(&["-p", "--", "acp --connect"]).is_none());
+        assert!(problem(&["x"]).is_none());
     }
 
     /// `--model NAME`: ein Name aus `models` bestimmt Anbieter und Modell,

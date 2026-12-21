@@ -23,12 +23,19 @@ _agentkit() {
         completions) COMPREPLY=( $(compgen -W "bash zsh fish powershell" -- "$cur") ); return 0;;
         read-pdf) COMPREPLY=( $(compgen -f -- "$cur") ); return 0;;
         config) COMPREPLY=( $(compgen -W "show path init" -- "$cur") ); return 0;;
-        work) COMPREPLY=( $(compgen -W "create list run resume status items events watch budget pause retry approve reject" -- "$cur") ); return 0;;
+        work) COMPREPLY=( $(compgen -W "create list run resume status items events watch budget pause cancel add-items retry approve reject" -- "$cur") ); return 0;;
         viz) COMPREPLY=( $(compgen -W "--trace --trace-file --work --graph --port --open" -- "$cur") ); return 0;;
         skills) COMPREPLY=( $(compgen -W "list install remove pack help" -- "$cur") ); return 0;;
         plugins) COMPREPLY=( $(compgen -W "list install remove enable disable pack help" -- "$cur") ); return 0;;
         acp) COMPREPLY=( $(compgen -W "--listen --connect --dir $opts" -- "$cur") ); return 0;;
-        -s|--strategy) COMPREPLY=( $(compgen -W "react plan plain planning plan_execute" -- "$cur") ); return 0;;
+        # Only as the verb: after `-w graph`, `graph` is a directory name.
+        graph) if [ "$COMP_CWORD" -eq 2 ]; then
+                   COMPREPLY=( $(compgen -W "status list show forget merge rename doctor trust promote" -- "$cur") ); return 0
+               fi;;
+        doctor) if [ "$COMP_CWORD" -eq 3 ] && [ "${COMP_WORDS[1]}" = graph ]; then
+                    COMPREPLY=( $(compgen -W "--repair" -- "$cur") ); return 0
+                fi;;
+        -s|--strategy) COMPREPLY=( $(compgen -W "react plan_execute" -- "$cur") ); return 0;;
         --provider) COMPREPLY=( $(compgen -W "auto azure openai openai/responses anthropic demo" -- "$cur") ); return 0;;
         --format) COMPREPLY=( $(compgen -W "text json stream-json" -- "$cur") ); return 0;;
         --tools) COMPREPLY=( $(compgen -W "none read_only read_file,grep,glob_files" -- "$cur") ); return 0;;

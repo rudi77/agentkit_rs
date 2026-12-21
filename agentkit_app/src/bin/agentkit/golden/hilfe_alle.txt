@@ -10,17 +10,19 @@ BETRIEBSARTEN:
   agentkit config          Konfiguration prüfen (show|path|init) — ~/.agentkit/config.json
   agentkit completions SH  Shell-Completion ausgeben (bash|zsh|fish|powershell)
   agentkit read-pdf FILE   PDF-Text extrahieren auf stdout (kein LLM; Feature `pdf`)
-  agentkit work SUB        Arbeits-Runtime (Feature `work`): Vorhaben in Work Items
-  zerlegen und abarbeiten — überlebt den Prozess. SUB ist eins
-  von create|list|run|resume|status|items|events|watch|budget|
-  pause|retry|approve|reject. Details: `agentkit work --help`
+  agentkit work SUB        work runtime (feature `work`): split a project into work
+  items and work through them — outlives the process. SUB is
+  one of create|list|run|resume|status|items|events|watch|
+  budget|pause|cancel|add-items|retry|approve|reject.
+  Details: `agentkit work --help`
   agentkit viz             Ereignisstrom eines Laufs im Browser ansehen (Feature `viz`):
   Agenten, Verlauf, Kontext, Schwarm-Verkehr, Graph und Work.
   Braucht einen mit `--trace DIR` geschriebenen Trace.
   Details: `agentkit viz --help`
-  agentkit graph SUB       Das Gedächtnis ansehen und pflegen (Feature `graph`): status|
-  list|show|forget|merge|rename|doctor|trust|promote --user.
-  Details: `agentkit graph --help`
+  agentkit graph SUB       view and maintain the memory (feature `graph`): status|list|
+  show|forget|merge|rename|doctor [--repair]|trust|promote
+  --user. doctor --repair renames unreadable documents to
+  <name>.md.broken (asks first). Details: `agentkit graph --help`
   agentkit workspace       gespeicherte Workspaces: list | show NAME | delete NAME
   agentkit skills SUB      Skills installieren: list | install NAME|PFAD|--all |
   remove NAME | pack DIR. Installierte Skills (~/.agentkit/
@@ -66,11 +68,10 @@ UNIX-WERKZEUG:
 
 OPTIONEN:
   -w, --workspace DIR   Sandbox-/Arbeitsverzeichnis (Default: .)
-  -s, --strategy S      react | plan | plain | plan_execute (Default: react)
-  plan_execute: erst planen, dann je Schritt ein
-  ReAct-Durchlauf mit kurzer Erledigt-Prüfung;
-  erweist sich der Plan als nicht zielführend,
-  wird der Rest umgeplant (begrenzt, s. Profil)
+  -s, --strategy S      react | plan_execute (default: react)
+  plan_execute: plan first, then one ReAct pass per
+  step with a short done check; if the plan turns out
+  not to work, the rest is replanned (limited, see profile)
   --mode M              nachfragen | auto (= -y) | plan: erst nur einen
   Plan erstellen (nur lesende Werkzeuge); im REPL/TUI
   danach umsetzen, anpassen oder verwerfen
@@ -154,7 +155,8 @@ OPTIONEN:
   ~/.agentkit/hooks.json immer geladen
   --verify              vor der finalen Antwort einen ausgeführten Check verlangen
   --shell-timeout N     Timeout je run_shell-Befehl in Sekunden (Default: 120)
-  --no-subagents        das 'task'-Tool deaktivieren
+  --no-subagents        disable the 'task' tool and the 'swarm' tool (wins over
+  --swarm and the config)
   --swarm               das 'swarm'-Tool dazugeben: der Agent kann zur Laufzeit
   einen Schwarm aus mehreren Agenten bilden (dauerhaft:
   "swarm": true in config.json oder im Profil)

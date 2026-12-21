@@ -35,9 +35,9 @@ install_rust() {
     # scripts/build.ps1): PDF, Context-Management, Wissensgraph, Arbeits-Runtime und
     # Betrachter sind in BEIDEN Varianten drin — alles reines Rust ohne C-Toolchain.
     # Nur das TUI ist optional, das ist der einzige Unterschied zwischen 'voll' und 'cli'.
-    local features=(--features "pdf ctxman tiktoken graph work viz")
+    local features=(--features "pdf ctxman tiktoken graph work viz sandbox")
     if [ "$WITH_TUI" -eq 1 ]; then
-        features=(--features "tui pdf ctxman tiktoken graph work viz")
+        features=(--features "tui pdf ctxman tiktoken graph work viz sandbox")
         info "Baue Rust-Executable 'agentkit' mit Terminal-UI (cargo install)…"
     else
         info "Baue Rust-Executable 'agentkit' ohne Terminal-UI (cargo install)…"
