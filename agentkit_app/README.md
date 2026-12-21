@@ -39,6 +39,15 @@ and on cache hits. With `--patch` the session hooks run in the copy before the d
 is generated. See the [hooks reference](../agent_framework_rs/docs/USER_MANUAL.md#hooks)
 for exit codes, variables and examples.
 
+## Installing skills and plugins
+
+`agentkit skills install NAME` and `agentkit plugins install NAME` fetch a package
+from the latest stable release. Both named installs and `install --all` require
+the default `upgrade` feature and a matching entry in the release's `SHA256SUMS`.
+If verification fails, agentkit leaves existing installations untouched.
+Local directories and JSON packages work offline without this feature.
+See the [installation guide](../INSTALL.md#installing-skills-and-plugins) for examples.
+
 ## Bauen, testen, installieren
 
 ```bash

@@ -498,27 +498,28 @@ fn sha256_hex(bytes: &[u8]) -> Result<String, String> {
     Ok(format!("{:x}", sha2::Sha256::digest(bytes)))
 }
 
-/// Without the `upgrade` feature nothing calls [`fuehre_upgrade_aus`]; should
-/// that change, the strict policy still holds: no hash, no upgrade.
+/// A caller supplying its own network adapter still needs SHA-256 support.
 #[cfg(not(feature = "upgrade"))]
 fn sha256_hex(_bytes: &[u8]) -> Result<String, String> {
     Err("This build has no SHA-256 support (feature `upgrade`).".to_string())
 }
 
-/// Checks `bytes` against the release's `SHA256SUMS`. Strict (decided on
-/// issue #61): a missing file, a missing or malformed entry and a mismatch all
-/// abort — an unverified binary is never run or installed.
-fn verify_checksum(netz: &dyn Netz, tag: &str, asset: &str, bytes: &[u8]) -> Result<(), String> {
-    let abort = "Upgrade aborted; the running binary is unchanged.";
-    let url = download_url(REPO, tag, CHECKSUM_FILE);
-    let sums = netz
-        .text(&url)
-        .map_err(|e| format!("Could not fetch {CHECKSUM_FILE} of {tag}: {e}. {abort}"))?;
-    let expected = expected_checksum(&sums, asset).map_err(|e| format!("{e} {abort}"))?;
-    let actual = sha256_hex(bytes).map_err(|e| format!("{e} {abort}"))?;
+/// Both binary and package downloads require a matching entry in the
+/// release's `SHA256SUMS`. Callers supply the tagged or latest release URL.
+pub(crate) fn verify_checksum(
+    net: &dyn Netz,
+    sums_url: &str,
+    asset: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let sums = net
+        .text(sums_url)
+        .map_err(|e| format!("Could not fetch {CHECKSUM_FILE} from {sums_url}: {e}."))?;
+    let expected = expected_checksum(&sums, asset)?;
+    let actual = sha256_hex(bytes)?;
     if actual != expected {
         return Err(format!(
-            "Checksum mismatch for {asset} (expected {expected}, got {actual}). {abort}"
+            "Checksum mismatch for {asset} (expected {expected}, got {actual})."
         ));
     }
     Ok(())
@@ -630,7 +631,9 @@ pub fn fuehre_upgrade_aus(
     // Before anything touches the disk: an unverified download is never
     // written, run (`--version` below) or installed.
     eprintln!("Checking {asset} against {CHECKSUM_FILE} …");
-    verify_checksum(netz, &ziel_tag_str, asset, &bytes)?;
+    let sums_url = download_url(REPO, &ziel_tag_str, CHECKSUM_FILE);
+    verify_checksum(netz, &sums_url, asset, &bytes)
+        .map_err(|e| format!("{e} Upgrade aborted. The running binary is unchanged."))?;
 
     let eltern = eigener_pfad
         .parent()
