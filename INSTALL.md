@@ -177,6 +177,11 @@ arbeitet es ab, `agentkit work status <id>` zeigt den Stand, `agentkit work resu
 Vorhaben, die länger laufen als ein einzelner Agent-Lauf: der Arbeitszustand liegt
 in einem Journal unter `.agentkit/work/<projekt-id>/`, nicht im Prozess.
 
+There is no daemon: to run work on a schedule, let cron, a systemd timer or the
+Windows Task Scheduler start `agentkit work run <id> -y`. Recipes, overlap protection
+and exit codes are in
+[agentkit_work/README.md](agentkit_work/README.md#running-on-a-schedule).
+
 Und seit v0.20.0 ebenfalls überall dabei: der **Betrachter** (`viz`). `agentkit
 --trace DIR` schreibt den Ereignisstrom eines Laufs als NDJSON mit, `agentkit viz`
 zeigt ihn im Browser — Agenten, Verlauf, Kontext, Zeitleiste, Schwarm-Verkehr,
@@ -303,6 +308,14 @@ Nachfrage — auch in einem One-Shot-Lauf (`agentkit "…"`). Einträge kommen e
 Antwort `[d]auerhaft` bei der Rückfrage bzw. `/permissions allow <programm>` im REPL. Ein
 Blanko-„alles erlauben" gibt es hier bewusst nicht — dafür bleibt `-y/--yes`.
 
+`"web_fetch": true` switches on the built-in `web_fetch` tool (feature `web`, built into
+the release binaries): the agent may then fetch a public `http://` or `https://` URL with
+GET and gets its text back. It is off by default; for a single run set
+`AGENTKIT_WEB_FETCH=1` instead. Each fetch asks for approval like a shell command (the
+command shown is `web_fetch <url>`; `allow: ["web_fetch"]` or `-y` skips the question).
+Local and private network addresses are refused. Redirects are followed only on the
+approved host; a redirect to another host is reported and needs a new fetch.
+
 ```powershell
 agentkit config path     # wo liegt die Datei?
 agentkit config init     # Vorlage anlegen (überschreibt nichts)
@@ -318,13 +331,14 @@ Die Datei ist die *unterste* Ebene — Projekte können sie überschreiben:
 echte Umgebungsvariable  >  .env im Arbeitsverzeichnis  >  ~/.agentkit/config.json
 ```
 
-So bleibt eine Projekt-`.env` (z. B. mit einem anderen Deployment) wirksam, ohne dass die
-globale Konfiguration angefasst werden muss. Nicht aus der `.env` übernommen werden
-Variablen, die Programme starten oder Rückfragen abschalten (`AGENTKIT_HOOKS`,
-`AGENTKIT_ALLOW`, `AGENTKIT_HOME`, `PATH`, `LD_PRELOAD`, …); und setzt die `.env` nur einen
-Endpunkt ohne Key, kommt der Key nur für `localhost` aus der `config.json`. Eine kommentierte Vorlage liegt unter
-[`agent_framework_rs/.env.example`](agent_framework_rs/.env.example) — kopieren nach
-`.env` und ausfüllen (für die Benchmarks gibt es eine eigene:
+This keeps a project `.env` (for example with another deployment) in effect without
+touching the global configuration. A `.env` does not set variables that start programs or
+switch off prompts (`AGENTKIT_HOOKS`, `AGENTKIT_ALLOW`, `AGENTKIT_HOME`, `PATH`,
+`LD_PRELOAD`, …), nor `AGENTKIT_WEB_FETCH` (web access is the user's decision, not the
+project's); and if the `.env` sets only an endpoint without a key, the key comes from
+`config.json` only for `localhost`. A commented template is in
+[`agent_framework_rs/.env.example`](agent_framework_rs/.env.example) — copy it to `.env`
+and fill it in (the benchmarks have their own:
 [`agent_benchmarks/.env.example`](agent_benchmarks/.env.example)).
 
 ### Die zugrunde liegenden Variablen
@@ -346,3 +360,4 @@ Endpunkt ohne Key, kommt der Key nur für `localhost` aus der `config.json`. Ein
 | `ANTHROPIC_EFFORT`          | optional: `low` \| `medium` \| `high` \| `xhigh` \| `max` |
 | `AGENTKIT_ALLOW`            | kommagetrennte Programme ohne `run_shell`-Rückfrage, z. B. `docker,git` |
 | `AGENTKIT_CONNECT_RETRY`    | optional: seconds to keep retrying a failing connection to the model (e.g. `300`); default off |
+| `AGENTKIT_WEB_FETCH`        | `1` switches on the `web_fetch` tool (`"web_fetch": true` in the file); default off |

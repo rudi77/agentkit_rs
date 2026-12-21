@@ -46,6 +46,7 @@ cargo install --path agentkit_app --bin agentkit --features "tui pdf ctxman tikt
 | `pdf` | nein | `read_pdf`-Tool + `agentkit read-pdf` |
 | `ctxman` | nein | Context-Management (`--ctx DIR`), an beide Bibliotheken durchgereicht |
 | `tiktoken` | nein | provider-genaue Token-Zählung; impliziert `ctxman` |
+| `web` | **yes** | built-in `web_fetch` tool; registered only when a run switches it on (`AGENTKIT_WEB_FETCH=1` or `"web_fetch": true` in config.json) |
 
 Release-Binaries: `voll` = `tui pdf ctxman tiktoken`, `cli` = `pdf ctxman tiktoken`.
 

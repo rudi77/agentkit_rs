@@ -89,7 +89,7 @@ pub use cli::{
 };
 
 // LLM
-pub use llm::{Chunk, Delta, Llm, Message, SwitchLlm, ToolCallDelta, Usage};
+pub use llm::{Chunk, Delta, Llm, Message, MeteredReply, SwitchLlm, ToolCallDelta, Usage};
 
 // Memory
 pub use memory::{count_tokens_text, one_line, truncate, LongTermMemory, ShortTermMemory};
