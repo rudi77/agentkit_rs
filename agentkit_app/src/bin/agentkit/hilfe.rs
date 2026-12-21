@@ -22,7 +22,8 @@ pub(super) fn cli_help_text() -> String {
            agentkit work SUB        work runtime (feature `work`): split a project into work\n  \
                                     items and work through them — outlives the process. SUB is\n  \
                                     one of create|list|run|resume|status|items|events|watch|\n  \
-                                    budget|pause|cancel|add-items|retry|approve|reject.\n  \
+                                    budget|pause|cancel|add-items|edit-item|delete-item|\n  \
+                                    retry|approve|reject.\n  \
                                     Details: `agentkit work --help`\n  \
            agentkit viz             Ereignisstrom eines Laufs im Browser ansehen (Feature `viz`):\n  \
                                     Agenten, Verlauf, Kontext, Schwarm-Verkehr, Graph und Work.\n  \
@@ -154,7 +155,7 @@ pub(super) fn cli_help_text() -> String {
                                  gemessenen Token-Verbrauch als JSON nach DATEI schreiben:\n  \
                                  Modell, input/cached_input/output_tokens, alle Agenten\n  \
                                  zusammen. Ohne Inhalte — für Kostenabrechnung ohne Trace.\n  \
-                                 Untergrenze: Kompaktierungs-Calls fehlen. Endet der Lauf vor\n  \
+                                 Kompaktierungs-Calls zählen mit. Endet der Lauf vor\n  \
                                  dem Schreiben, fehlt die Datei (eine alte wird gelöscht)\n  \
            --provider P          auto | azure | openai | openai/responses | anthropic | demo (Default: auto)\n  \
            --demo                Demo-Modus erzwingen (netzfrei)\n  \

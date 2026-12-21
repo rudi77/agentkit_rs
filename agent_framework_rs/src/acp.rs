@@ -672,7 +672,7 @@ fn tool_call_id(ev: &AgentEvent) -> String {
 
 /// Eine Zeile für den Editor: Werkzeug und sein wichtigstes Argument.
 fn tool_title(source: &str, name: &str, args: &Value) -> String {
-    let haupt = ["command", "path", "pattern", "query", "name"]
+    let haupt = ["command", "path", "pattern", "query", "name", "url"]
         .iter()
         .find_map(|k| args[k].as_str())
         .map(|v| format!(": {}", truncate(v, 80)))
@@ -690,6 +690,7 @@ fn tool_kind(name: &str) -> &'static str {
         "read_file" | "read_pdf" | "list_files" | "git_status" | "git_diff" | "git_log"
         | "git_show" | "read_skill" | "list_skills" | "recall" => "read",
         "grep" | "glob_files" => "search",
+        "web_fetch" => "fetch",
         "write_file" | "edit_file" => "edit",
         "run_shell" | "shell_start" => "execute",
         "update_plan" => "think",

@@ -126,11 +126,12 @@ fn is_placeholder(v: &str) -> bool {
     v.is_empty() || (v.contains('<') && v.contains('>'))
 }
 
-/// Bildet den geparsten Config-Wert auf Umgebungsvariablen ab (reine Funktion — genau
-/// das, was [`load_user_config`] anschließend in die Umgebung schreibt).
+/// Maps the parsed config onto environment variables (a pure function: exactly
+/// what [`load_user_config`] then writes into the environment).
 ///
-/// Berücksichtigt `azure.*`, `openai.*`, `anthropic.*`, den freien `env`-Block und `provider`
-/// (-> `AGENTKIT_PROVIDER`). Platzhalter und Nicht-Strings werden übersprungen.
+/// Covers `azure.*`, `openai.*`, `anthropic.*`, the free `env` block, `provider`
+/// (-> `AGENTKIT_PROVIDER`), `allow` (-> `AGENTKIT_ALLOW`) and `"web_fetch": true`
+/// (-> `AGENTKIT_WEB_FETCH=1`). Placeholders and non-strings are skipped.
 pub fn config_env_pairs(cfg: &Value) -> Vec<(String, String)> {
     let mut out = Vec::new();
     for (section, key, var) in MAPPING {
@@ -164,6 +165,10 @@ pub fn config_env_pairs(cfg: &Value) -> Vec<(String, String)> {
         if !namen.is_empty() {
             out.push(("AGENTKIT_ALLOW".to_string(), namen.join(",")));
         }
+    }
+    // Opt-in for the `web_fetch` tool; only `true` switches it on.
+    if cfg["web_fetch"].as_bool() == Some(true) {
+        out.push((crate::coding::WEB_FETCH_ENV.to_string(), "1".to_string()));
     }
     out
 }

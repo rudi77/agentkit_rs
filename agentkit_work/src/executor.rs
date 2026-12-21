@@ -290,10 +290,11 @@ impl AgentWorkPackage {
 /// gleichzeitig. Ein Executor hält deshalb keinen Zustand je Versuch — alles
 /// Versuchsbezogene kommt als Argument.
 pub trait AgentExecutor: Sync {
-    /// `Ok(antwort)` = der Agent ist fertig geworden (die Antwort kann trotzdem
-    /// ein Sentinel sein); `Err(meldung)` = der Lauf kam gar nicht zustande
-    /// (API-/Aufbaufehler). Der Callback bekommt jedes Agenten-Ereignis: der
-    /// Runner zählt darüber Schritte und Tool-Aufrufe und verlängert das Lease.
+    /// `Ok(answer)` = the agent finished (the answer may still be a
+    /// sentinel); `Err(message)` = the run never came about (API or setup
+    /// error). The callback gets every agent event, those of helper agents
+    /// included: the runner counts steps, tool calls and model usage from
+    /// them (the budgets) and renews the lease.
     fn execute(
         &self,
         pkg: &AgentWorkPackage,
@@ -476,52 +477,56 @@ impl AgentExecutor for CodingAgentExecutor {
         } else {
             self.strategy
         };
-        let response = match strategy {
-            // `Planning` setzt nichts um und ist als Item-Strategie sinnlos —
-            // `work run` lehnt sie ab; wer die Bibliothek direkt nutzt, bekommt
-            // den Direktlauf statt eines Versuchs, der nie abgeschlossen wird.
-            RunStrategy::Direct(_) | RunStrategy::Planning(_) => {
-                agent.run_cb(&task, Some(&cancel), |ev| on_event(&ev))
+        // Every strategy runs on an `EventBus`, also the direct one: only a
+        // bus run puts the bus into the shared `RunHandle`, and only from
+        // there does the `task` tool forward the events of its helpers. With
+        // `run_cb` (no bus) a helper's steps, tool calls and `token_usage`
+        // never reached the runner, so they escaped the budgets.
+        //
+        // Bridge: the driver runs in a scoped thread and takes the bus with
+        // it. When it ends, all senders are gone, the receiver runs dry and
+        // the drain below ends. The callback itself stays on this thread (it
+        // is `&mut dyn FnMut` without `Send`).
+        //
+        // The guard is required, not tidy-up: the shared `RunHandle` keeps
+        // the last active bus after a run (`drive` overwrites it only at the
+        // next run), and clones of the handle live on in every registry copy
+        // of this agent. Without `release()` one sender stays alive and the
+        // drain below never ends. A drop guard INSIDE the thread, so a panic
+        // in the driver releases it too.
+        struct ReleaseOnDrop(RunHandle);
+        impl Drop for ReleaseOnDrop {
+            fn drop(&mut self) {
+                self.0.release();
             }
-            RunStrategy::PlanExecute(_) => {
-                // Der Phasen-Treiber spricht einen `EventBus`, der Runner hört
-                // über einen Callback zu (er verlängert damit WÄHREND des Laufs
-                // das Lease). Brücke: der Treiber läuft in einem Scope-Thread
-                // und nimmt den Bus mit — endet er, fallen alle Sender weg, der
-                // Empfänger läuft leer, und der Drain hier unten endet. Der
-                // Callback selbst bleibt auf diesem Thread (er ist `&mut dyn
-                // FnMut` ohne `Send`).
-                //
-                // Der Guard ist Pflicht, kein Aufräum-Schmuck: der geteilte
-                // `RunHandle` behält nach einem Lauf den zuletzt aktiven Bus
-                // (`drive` überschreibt ihn erst beim nächsten Lauf), und
-                // Klone des Handles leben in jeder Registry-Kopie dieses
-                // Agenten weiter — ohne `release()` bliebe also ein Sender am
-                // Leben und der Drain unten endete NIE. Als Drop-Guard IM
-                // Thread, damit auch eine Panik im Treiber freigibt.
-                struct ReleaseOnDrop(RunHandle);
-                impl Drop for ReleaseOnDrop {
-                    fn drop(&mut self) {
-                        self.0.release();
+        }
+        let guard = ReleaseOnDrop(agent.run_handle());
+        let bus = EventBus::new();
+        let rx = bus.subscribe();
+        let response = std::thread::scope(|s| {
+            let handle = s.spawn(move || {
+                let _guard = guard;
+                match strategy {
+                    // `Planning` implements nothing and makes no sense as an
+                    // item strategy. `work run` rejects it; a library caller
+                    // gets the direct run instead of an attempt that never
+                    // finishes. `run_on_bus` and not `run_with_strategy`:
+                    // the direct run takes the task as it is, as before.
+                    RunStrategy::Direct(_) | RunStrategy::Planning(_) => {
+                        agent.run_on_bus(&task, &bus, -1, Some(&cancel), "")
+                    }
+                    RunStrategy::PlanExecute(_) => {
+                        run_with_strategy(&mut agent, &task, &bus, -1, Some(&cancel), &strategy)
                     }
                 }
-                let guard = ReleaseOnDrop(agent.run_handle());
-                let bus = EventBus::new();
-                let rx = bus.subscribe();
-                std::thread::scope(|s| {
-                    let handle = s.spawn(move || {
-                        let _guard = guard;
-                        run_with_strategy(&mut agent, &task, &bus, -1, Some(&cancel), &strategy)
-                    });
-                    for ev in rx {
-                        on_event(&ev);
-                    }
-                    handle
-                        .join()
-                        .unwrap_or_else(|p| std::panic::resume_unwind(p))
-                })
+            });
+            for ev in rx {
+                on_event(&ev);
             }
-        };
+            handle
+                .join()
+                .unwrap_or_else(|p| std::panic::resume_unwind(p))
+        });
         Ok(response)
     }
 

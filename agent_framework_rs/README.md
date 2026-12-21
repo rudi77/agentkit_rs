@@ -745,8 +745,44 @@ sonst:
   running, stop one first. Shell IDs are never reused within a tool set.
   The table is shared by all clones of `CodingTools` (a sub-agent can poll its parent's
   server); when the last clone is dropped, still-running shells are killed. A hard
-  `process::exit` (second Ctrl-C, `--timeout` watchdog) skips that. Hooks and `--dry-run`
+  `process::exit` (second Ctrl-C, `--timeout` watchdog) skips that, so each shell's tree is
+  also tied to a lifeline (`src/coding/shells/lifeline.rs`) that the operating system closes
+  on any exit: a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` on Windows (it also
+  catches grandchildren whose parent already exited, which `taskkill /T` misses); on Unix a
+  guard process that starts first, leads the process group the shell joins, ignores catchable
+  signals and kills the group once agentkit's end of a socket pair closes. `shell_stop` cuts
+  the lifeline (the entry stays, with its output), and so does dropping an entry (eviction,
+  last clone), so a shell that exited but left `server &` running takes it along. Limits: on
+  Unix a descendant that leaves the process group (`setsid`) escapes, and a SIGKILL to the
+  group (`kill -KILL 0`) takes the guard with it; on Windows a forced exit in the moment
+  between `CreateProcess` and `AssignProcessToJobObject` leaves a suspended shell that ran no
+  code (closing that window needs a hand-written `CreateProcess` with
+  `PROC_THREAD_ATTRIBUTE_JOB_LIST`). Hooks and `--dry-run`
   treat the three tools like any other coding tool.
+- **Built-in `web_fetch`** (`src/coding/web.rs`, feature `web`, opt-in, no Python counterpart,
+  #270). With `AGENTKIT_WEB_FETCH=1` (or `"web_fetch": true` in config.json; a project `.env`
+  cannot set it) the coding tools add `web_fetch`: one GET of a public `http://`/`https://`
+  URL, returned as text. It goes through the guardrails and the approval like `run_shell`, as
+  the command `web_fetch <url>` (shell separators and `$<>` percent-encoded, so the approval
+  path sees one command with the program `web_fetch`), and is declared destructive, so
+  `--dry-run` blocks it and read-only roles do not get it. SSRF guard: a custom ureq resolver
+  drops every non-public address (loopback, private, link-local incl. cloud metadata, CGN,
+  multicast, documentation and benchmark nets, IPv6 outside `2000::/3`, `2001::/23`,
+  IPv4-mapped/compatible, NAT64, 6to4 forms); ureq connects only to what it returns, also for
+  literal IPs, so DNS rebinding is refused before a connection. Redirects are followed by
+  `web_fetch`, not by ureq: each target is checked again (ureq would send `user:pw@` of a
+  target as Basic auth), only targets on the approved host are followed (at most 5), and a
+  redirect to another host is returned to the model as a note. No proxy from the environment
+  (it would bypass the resolver), no cookies, no credentials. Limits: connect 10 s, 30 s for
+  the whole fetch incl. redirects and body, 35 s overall wait (ureq has no DNS deadline; the
+  stop button ends the wait), 2 MB body after gzip decoding, text cut so the result fits
+  `TRUNCATE_LIMIT` (the agent loop would otherwise cut its middle). Control characters are
+  removed. Shown are only `text/*`, JSON and XML (incl. `+json`/`+xml`); other types give one
+  line with the size.
+  HTML becomes text through a small hand-written converter (`src/coding/web/html.rs`: drops
+  script/style bodies, block elements become lines, links keep their target, common character
+  references decoded); `html2text` would add 15 crates. Every result starts with a line that
+  marks it as untrusted external content. Non-UTF-8 bodies are decoded lossily.
 - **Write sandbox for shell commands** (`src/sandbox.rs`, feature `sandbox`, opt-in with
   `--sandbox` or `AGENTKIT_SANDBOX=1`, Linux only, no Python counterpart, #87). Landlock lets
   the `run_shell` and background-shell children write only beneath the workspace, the
@@ -811,8 +847,15 @@ sonst:
   Agent), im TUI (Titelzeile) und in der CLI (Bilanzzeile, `--token-limit N` bricht
   kooperativ über den Stop-Knopf ab; `--usage-file DATEI` schreibt die Summe als JSON). Ein Ereignistyp statt `structured`, weil jedes
   Frontend ihn auswertet. Bewusst **keine** Kostenschätzung in Geld: die bräuchte eine
-  Preistabelle, die beim nächsten Preisschritt falsch wäre. Nicht erfasst sind die
-  nicht gestreamten `complete()`-Calls (Kompaktierung) — `Message` trägt keinen Verbrauch.
+  Preistabelle, die beim nächsten Preisschritt falsch wäre. Non-streamed `complete()`
+  calls (compaction, fact extraction) count too: they go through
+  `Llm::complete_with_usage` (default: no usage, for models that report none), also for
+  a reply that ends in an error (content filter, refusal). The agent emits their usage
+  as the same `token_usage` event, in the step of the compaction; a `/compact` between
+  two runs is reported by the next run. The event does not tell them apart from stream
+  calls and carries no model: with `--ctx-compaction-model`, the compaction model's
+  tokens are summed with the agent model's, and `--usage-file` names only the agent
+  model.
 - **Schema-Prüfung ohne Abhängigkeit** (`src/schema.rs`, kein Python-Pendant). `--schema`
   und `--check` der CLI prüfen die Antwort gegen die Teilmenge von JSON Schema, die
   Extraktions-Schemas tatsächlich nutzen (`type`, `enum`, `const`, `properties`,
@@ -871,6 +914,7 @@ let mut agent = agentkit::Agent::new(llm, tools);
 ```bash
 cargo test --no-default-features          # Tests ohne Netz/TLS-Abhängigkeiten
 cargo test --no-default-features --features ctxman   # inkl. ctxman-Integration
+cargo test --no-default-features --features web      # web_fetch (offline; local addresses must be refused)
 cargo build                               # mit Feature `openai` (ureq + rustls)
 cargo run --example react_fake --no-default-features
 cargo run --example coding_swarm --no-default-features
@@ -1003,7 +1047,7 @@ Diese Optionen machen agentkit zu einem Baustein wie `grep`, `jq` oder `xargs`.
 | `--timeout DAUER` | Obergrenze der Laufzeit (`90`, `30s`, `5m`, `1h`). Danach wird der Lauf abgebrochen und endet mit Exit `124` wie bei `timeout(1)`. Reagiert er nach zwei Sekunden nicht, endet der Prozess hart. |
 | `-f DATEI` | Datei mit Namen als Kontext (`--- Datei: NAME ---`), mehrfach möglich. |
 | `-o DATEI` | Das Resultat geht in DATEI statt auf stdout. Die Datei wird erst beim ersten Schreiben angelegt, ein gescheiterter Lauf lässt sie also unverändert. |
-| `--usage-file DATEI` | Nach dem Lauf steht in DATEI nur der gemessene Token-Verbrauch als JSON: `{"model", "input_tokens", "cached_input_tokens", "output_tokens"}`, alle Agenten und Wiederholungen zusammen (bei `--each` alle Zeilen). Ohne Inhalte, anders als `--trace` — für Kostenabrechnung, wo kein Trace entstehen soll. Gilt für One-shot, `-p`, `--each` und `--patch`, nicht für REPL/TUI. `model` ist das tatsächlich gebaute Modell (auch aus Umgebung oder `.env`). Die Summe ist eine Untergrenze: nicht gestreamte Kompaktierungs-Calls fehlen. Eine vorhandene Datei wird zu Beginn gelöscht; endet der Lauf vor dem Schreiben (auch bei `--timeout` wird noch geschrieben), fehlt sie. |
+| `--usage-file DATEI` | Nach dem Lauf steht in DATEI nur der gemessene Token-Verbrauch als JSON: `{"model", "input_tokens", "cached_input_tokens", "output_tokens"}`, alle Agenten und Wiederholungen zusammen (bei `--each` alle Zeilen). Ohne Inhalte, anders als `--trace` — für Kostenabrechnung, wo kein Trace entstehen soll. Gilt für One-shot, `-p`, `--each` und `--patch`, nicht für REPL/TUI. `model` ist das tatsächlich gebaute Modell (auch aus Umgebung oder `.env`). Kompaktierungs- und Fact-Extraction-Calls zählen mit; ein eigenes Kompaktierungsmodell (`--ctx-compaction-model`) steht dabei nicht getrennt, seine Tokens zählen unter `model`. Eine vorhandene Datei wird zu Beginn gelöscht; endet der Lauf vor dem Schreiben (auch bei `--timeout` wird noch geschrieben), fehlt sie. |
 | `-q` | stderr ist komplett stumm, der Exit-Code trägt die Information. Shell-Befehle laufen nur mit `-y` oder über die allow-Liste, weil niemand eine Rückfrage sähe. |
 
 ```bash
