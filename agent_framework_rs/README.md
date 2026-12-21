@@ -1033,16 +1033,19 @@ Komma-Listen, relative Pfade in `schema` und `system_file` gelten ab der Befehls
 ein Editor einen eigenen Modus.
 
 **In the REPL and TUI** every command with prompt text is also a slash command: `/NAME args`
-sends the text below the frontmatter (or `system`/`system_file`) as a task to the running
-session. `$ARGUMENTS` in the text is replaced by `args`; without the placeholder, `args` is
-appended after a blank line. Only the prompt counts: the settings of the frontmatter
-(`model`, `tools`, `mcp`, …) do not change a running session — a command can never widen its
-tools or approvals halfway through; the session says which settings it skipped. They apply
-with `agentkit run NAME`. A built-in slash command wins on a name clash (`/help`, `/undo`,
-…); the session warns once at start. Commands of enabled plugins count as well, with the same
-precedence as `agentkit run` (own command first). `/help`, Tab completion and the TUI popup
-list them. A command without prompt text (only settings, like the `coding` plugin's) stays
-`agentkit run NAME` only. The shared rules live in `src/prompt_commands.rs`; loading the
+sends the text below the frontmatter (or `system`/`system_file`, with the same precedence as
+`agentkit run`) as a task to the running session — as a task, not as the system prompt that
+`agentkit run NAME` makes of it. `$ARGUMENTS` in the text is replaced by `args`; without the
+placeholder, `args` is appended after a blank line. A custom command never approves or discards
+a plan that waits for approval; its prompt counts as a remark on the plan. Only the prompt
+counts: the settings of the frontmatter (`model`, `tools`, `mcp`, …) do not change a running
+session — a command can never widen its tools or approvals halfway through; the session says
+which settings it skipped. They apply with `agentkit run NAME`. A built-in slash command wins
+on a name clash (`/help`, `/undo`, …); the session warns once at start. Commands of enabled
+plugins count as well, with the same precedence as `agentkit run` (own command first); with
+`--tools` they are left out, like everything installed. `/help`, Tab completion and the TUI
+popup list them. A command without prompt text (only settings, like the `coding` plugin's)
+stays `agentkit run NAME` only. The shared rules live in `src/prompt_commands.rs`; loading the
 files is the executable's job.
 
 #### Skills und Plugins installieren: `agentkit skills …`, `agentkit plugins …`

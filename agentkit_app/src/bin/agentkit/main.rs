@@ -410,7 +410,7 @@ fn main() -> std::io::Result<()> {
     if let Some(path) = args.session.as_deref() {
         load_session(&mut agent, path);
     }
-    let (prompt_commands, warnings) = session_commands();
+    let (prompt_commands, warnings) = session_commands(args.tools.is_none());
     for w in warnings {
         println!("{}{w}{}", pal.yellow, pal.reset);
     }
@@ -664,7 +664,7 @@ fn launch_tui(args: &Args) -> std::io::Result<()> {
         let (skills, agents) = with_installed(args);
         // Before the TUI owns the screen; the TUI itself reports the commands
         // a built-in shadows (it knows its own built-ins).
-        let (prompt_commands, warnings) = session_commands();
+        let (prompt_commands, warnings) = session_commands(args.tools.is_none());
         for w in warnings {
             eprintln!("[WARN] {w}");
         }

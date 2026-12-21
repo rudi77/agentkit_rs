@@ -115,7 +115,9 @@ pub use coding::{
 pub use skills::{body_after_frontmatter, parse_frontmatter, SkillInfo, Skills, SKILL_SYSTEM};
 
 // Custom slash commands of REPL and TUI
-pub use prompt_commands::{drop_shadowed, find_prompt_command, PromptCommand};
+pub use prompt_commands::{
+    drop_shadowed, find_prompt_command, plan_reply_to, printable_line, PromptCommand,
+};
 
 // Sub-Agent-Rollen + task-Tool (Claude-Code-Stil)
 pub use roles::{

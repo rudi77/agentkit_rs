@@ -332,8 +332,10 @@ Einstellungen mit denselben Schlüsseln wie ein Profil (siehe [Profile](#16-prof
 darunter ist der System-Prompt. Aufruf mit `agentkit run NAME` oder über einen Symlink
 (`ln -s "$(which agentkit)" ~/bin/NAME`, dann `cat log | NAME`). Details stehen im
 [README](../README.md#unix-werkzeug---tools---check---schema---each--co).
-In the REPL and TUI the same file works as a slash command, `/NAME args` (see
-[section 17](#17-repl-befehle-und-tui-tasten)).
+In the REPL and TUI the same file also works as a slash command, `/NAME args` (see
+[section 17](#17-repl-befehle-und-tui-tasten)), but its text plays a different part there:
+`agentkit run NAME` uses it as the system prompt and leaves `$ARGUMENTS` as it is, `/NAME args`
+sends it as a task and fills `$ARGUMENTS`.
 
 ### Exit-Codes
 
@@ -1361,9 +1363,16 @@ description: Review a file for bugs
 Review $ARGUMENTS for bugs. List each finding with file and line.
 ```
 
+- The text is a task here, not a system prompt as with `agentkit run NAME`: write it as an
+  instruction to the agent. A readable `system_file` wins over the text below the frontmatter,
+  as with `agentkit run`; only a regular file is read.
 - Only the prompt counts. The settings of the frontmatter (`model`, `tools`, `mcp`, …) do not
   change a running session, so a command cannot widen tools or approvals halfway through. The
   session names the skipped settings when the command runs; they apply with `agentkit run NAME`.
+- While a plan waits for approval, a custom command never approves or discards it: its prompt
+  counts as a remark on the plan.
+- With `--tools` the session loads nothing installed, so plugin commands are left out; own
+  commands stay.
 - A built-in slash command wins on a name clash (`/help`, `/undo`, …). The session warns once at
   start.
 - `/help`, Tab completion (REPL) and the `/` popup (TUI) list the own commands.

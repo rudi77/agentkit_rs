@@ -21,6 +21,9 @@ pub struct SlashSpec {
     pub needs_arg: bool,
 }
 
+/// Names `App::handle_slash` answers that [`BUILTIN_SLASH`] does not list.
+pub const TUI_ALIASES: &[&str] = &["ctx", "keys", "quit", "perms"];
+
 /// Alle eingebauten Slash-Befehle des TUI in geordneter Reihenfolge.
 pub const BUILTIN_SLASH: &[SlashSpec] = &[
     SlashSpec {
@@ -297,6 +300,11 @@ fn filter_slash(
     extra_commands: &[TuiCommand],
     prompt_commands: &[PromptCommand],
 ) -> Vec<PopupItem> {
+    // A typed alias (`/quit`) is a complete command: no popup, so Enter sends
+    // it as typed and no custom command (`/quit-now`) takes its place.
+    if TUI_ALIASES.contains(&query) {
+        return Vec::new();
+    }
     let mut prefix: Vec<PopupItem> = Vec::new();
     let mut contains: Vec<PopupItem> = Vec::new();
 
@@ -369,6 +377,15 @@ fn filter_slash(
     }
 
     prefix.extend(contains);
+    // The command named exactly comes first: Enter on `/un` runs a custom
+    // `/un`, not the built-in `/undo` it is a prefix of.
+    if let Some(i) = prefix
+        .iter()
+        .position(|item| item.label[1..].eq_ignore_ascii_case(query))
+    {
+        let exact = prefix.remove(i);
+        prefix.insert(0, exact);
+    }
     prefix
 }
 

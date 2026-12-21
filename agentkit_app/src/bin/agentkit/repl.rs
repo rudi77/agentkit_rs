@@ -121,15 +121,15 @@ fn handle_init(workspace: &str, pal: Pal) {
 
 // -------------------------------------------------------------- Slash-Befehle
 
-/// `/name args` of a custom command becomes its prompt; `None` for every
-/// other slash input. `ctx.prompt_commands` holds no name a built-in answers,
-/// so checking them before [`handle_slash`] keeps the built-in first.
-fn expand_prompt_command(user: &str, ctx: &ReplCtx) -> Option<String> {
-    let (cmd, args) = agentkit::find_prompt_command(ctx.prompt_commands, user)?;
-    if let Some(notice) = cmd.settings_notice() {
-        println!("{}{notice}{}", ctx.pal.gray, ctx.pal.reset);
-    }
-    Some(cmd.prompt(args))
+/// `/name args` of a custom command: its prompt and the settings notice;
+/// `None` for every other slash input. `commands` holds no name a built-in
+/// answers, so checking them before [`handle_slash`] keeps the built-in first.
+fn expand_prompt_command(
+    user: &str,
+    commands: &[agentkit::PromptCommand],
+) -> Option<(String, Option<String>)> {
+    let (cmd, args) = agentkit::find_prompt_command(commands, user)?;
+    Some((cmd.prompt(args), cmd.settings_notice()))
 }
 
 /// Names [`handle_slash`] answers that [`COMMANDS`] does not list.
@@ -234,12 +234,18 @@ fn set_repl_mode(ctx: &ReplCtx, mode: agentkit::SessionMode) {
 
 /// Was aus einer REPL-Eingabe wird: Prompt, Strategie und — wenn ein Plan
 /// entstehen soll — der Original-Auftrag dazu. `None` = nichts starten.
-fn repl_plan_flow(user: &str, ctx: &ReplCtx) -> Option<(String, RunStrategy, Option<String>)> {
+/// `from_command` = `user` is a custom command's prompt, which never approves
+/// a pending plan (see [`agentkit::plan_reply_to`]).
+fn repl_plan_flow(
+    user: &str,
+    from_command: bool,
+    ctx: &ReplCtx,
+) -> Option<(String, RunStrategy, Option<String>)> {
     let pal = ctx.pal;
     let planning = run_strategy_from_str("planning");
     let pending = ctx.pending_plan.borrow_mut().take();
     if let Some((original, plan)) = pending {
-        return match agentkit::plan_reply(user) {
+        return match agentkit::plan_reply_to(user, from_command) {
             agentkit::PlanReply::Execute { auto } => {
                 let mode = if auto {
                     agentkit::SessionMode::Auto
@@ -307,20 +313,24 @@ fn handle_mode(rest: &[&str], ctx: &ReplCtx) {
 fn repl_dispatch(user: &str, agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) -> bool {
     let pal = ctx.pal;
     let expanded;
-    let user = if user.starts_with('/') {
-        let Some(prompt) = expand_prompt_command(user, ctx) else {
+    let from_command = user.starts_with('/');
+    let user = if from_command {
+        let Some((prompt, notice)) = expand_prompt_command(user, ctx.prompt_commands) else {
             if !handle_slash(user, agent, ctx) {
-                println!("{}Tschüss.{}", pal.gray, pal.reset);
+                println!("{}Bye.{}", pal.gray, pal.reset);
                 return false;
             }
             return true;
         };
+        if let Some(notice) = notice {
+            println!("{}{notice}{}", pal.gray, pal.reset);
+        }
         expanded = prompt;
         expanded.as_str()
     } else {
         user
     };
-    let Some((prompt, strategy, plan_for)) = repl_plan_flow(user, ctx) else {
+    let Some((prompt, strategy, plan_for)) = repl_plan_flow(user, from_command, ctx) else {
         return true;
     };
     // Agent kurz herausnehmen, auf dem Worker laufen lassen, zurückholen.
@@ -395,7 +405,7 @@ fn repl_piped(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) {
         let _ = std::io::stdout().flush();
         let mut line = String::new();
         if stdin.lock().read_line(&mut line).unwrap_or(0) == 0 {
-            println!("\n{}Tschüss.{}", pal.gray, pal.reset);
+            println!("\n{}Bye.{}", pal.gray, pal.reset);
             return;
         }
         let user = line.trim();
@@ -608,7 +618,7 @@ fn repl_editor(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) {
                 );
             }
             Err(ReadlineError::Eof) => {
-                println!("{}Tschüss.{}", pal.gray, pal.reset);
+                println!("{}Bye.{}", pal.gray, pal.reset);
                 return;
             }
             Err(e) => {
@@ -1441,5 +1451,18 @@ mod tests {
             "{help}"
         );
         assert!(!help_text(Pal::plain(), &[]).contains("Custom commands"));
+    }
+
+    #[test]
+    fn a_custom_command_line_becomes_its_prompt() {
+        let mut review = prompt_cmd("review");
+        review.template = "Review $ARGUMENTS.".to_string();
+        review.ignored_settings = vec!["model".to_string()];
+        let commands = vec![review];
+        let (prompt, notice) = expand_prompt_command("/review src/a.rs", &commands).unwrap();
+        assert_eq!(prompt, "Review src/a.rs.");
+        assert!(notice.unwrap().contains("settings (model)"));
+        assert!(expand_prompt_command("/help", &commands).is_none());
+        assert!(expand_prompt_command("/reviewer", &commands).is_none());
     }
 }

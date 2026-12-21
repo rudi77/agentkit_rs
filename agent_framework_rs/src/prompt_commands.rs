@@ -61,7 +61,9 @@ impl PromptCommand {
 
 /// The command a typed line calls, with the trimmed arguments. The name ends at
 /// the first whitespace and matches case-insensitively, like the built-ins;
-/// the arguments keep their line breaks.
+/// an exact match wins, so `/review` calls `review.md` even when a file system
+/// that tells case apart also holds `Review.md` (as `agentkit run review`
+/// does). The arguments keep their line breaks.
 pub fn find_prompt_command<'a, 'b>(
     commands: &'a [PromptCommand],
     input: &'b str,
@@ -71,11 +73,33 @@ pub fn find_prompt_command<'a, 'b>(
         Some(i) => (&rest[..i], rest[i..].trim()),
         None => (rest, ""),
     };
-    let name = name.to_lowercase();
+    let lower = name.to_lowercase();
     commands
         .iter()
-        .find(|c| c.name.to_lowercase() == name)
+        .find(|c| c.name == name)
+        .or_else(|| commands.iter().find(|c| c.name.to_lowercase() == lower))
         .map(|c| (c, args))
+}
+
+/// What a line means while a plan waits for approval. A custom command's
+/// prompt never approves or discards the plan: its text comes from a file, so
+/// a command whose prompt is `1` must not switch on automatic shell approval.
+/// It counts as a remark on the plan, like any other typed text.
+pub fn plan_reply_to(input: &str, from_command: bool) -> crate::PlanReply {
+    if from_command {
+        crate::PlanReply::Revise(input.trim().to_string())
+    } else {
+        crate::plan_reply(input)
+    }
+}
+
+/// `text` as one printable line: control characters (line breaks, escape
+/// sequences) become spaces. For text from a command file that reaches the
+/// terminal, such as the `/help` line of a plugin command.
+pub fn printable_line(text: &str) -> String {
+    text.chars()
+        .map(|c| if c.is_control() { ' ' } else { c })
+        .collect()
 }
 
 /// Removes the commands a built-in slash command shadows and returns one
@@ -94,7 +118,7 @@ pub fn drop_shadowed(
             if shadowed {
                 warnings.push(format!(
                     "Custom command /{0} is hidden: the built-in /{0} takes precedence \
-                     (rename commands/{0}.md to use it).",
+                     (rename the command file {0}.md to use it).",
                     c.name
                 ));
             }
@@ -149,6 +173,44 @@ mod tests {
         );
         assert!(find_prompt_command(&cmds, "/reviewer").is_none());
         assert!(find_prompt_command(&cmds, "review").is_none());
+    }
+
+    #[test]
+    fn an_exact_name_wins_over_a_case_insensitive_one() {
+        let cmds = vec![cmd("Review", "upper"), cmd("review", "lower")];
+        assert_eq!(
+            find_prompt_command(&cmds, "/review").unwrap().0.template,
+            "lower"
+        );
+        assert_eq!(
+            find_prompt_command(&cmds, "/Review").unwrap().0.template,
+            "upper"
+        );
+        assert_eq!(
+            find_prompt_command(&cmds, "/REVIEW").unwrap().0.template,
+            "upper"
+        );
+    }
+
+    #[test]
+    fn a_command_prompt_never_approves_a_plan() {
+        use crate::PlanReply;
+        assert_eq!(plan_reply_to("1", false), PlanReply::Execute { auto: true });
+        assert_eq!(plan_reply_to(" 1 ", true), PlanReply::Revise("1".into()));
+        assert_eq!(
+            plan_reply_to("nein", true),
+            PlanReply::Revise("nein".into())
+        );
+        assert_eq!(
+            plan_reply_to("more tests", false),
+            PlanReply::Revise("more tests".into())
+        );
+    }
+
+    #[test]
+    fn printable_line_drops_control_characters() {
+        assert_eq!(printable_line("a\x1b]0;x\x07b\nc"), "a ]0;x b c");
+        assert_eq!(printable_line("plain"), "plain");
     }
 
     #[test]
