@@ -939,8 +939,12 @@ bindet.
   What it does **not** cover: the network; changing the mode, owner, timestamps or extended
   attributes of files your user owns outside the workspace (`chmod`, `chown`, `touch`,
   `setfattr` still work there — Landlock ABI 3 does not handle them); agentkit itself, hooks,
-  the TUI `!` command, MCP servers, and the verification commands of `agentkit work`
-  (`--verify-command`), which run without the sandbox.
+  the TUI `!` command and MCP servers.
+
+  The verification commands of `agentkit work` (`--verify-command`) run under the same sandbox:
+  they may write only in the item's workspace (its worktree under `--git-isolation`), the
+  private temp directory and `/dev/null`. If the sandbox cannot be enforced, the run stops with
+  an error instead of running the command unsandboxed.
 
   In `agentkit work --git-isolation` an implementation, test, documentation, discovery or
   analysis item writes only in its own worktree. Planning, review and integration items get no

@@ -2265,6 +2265,21 @@ fn run_verification_command(
     cmd.stdout(Stdio::from(stdout_file));
     cmd.stderr(Stdio::from(stderr_file));
 
+    // Under `--sandbox` the verification command may write only where the
+    // item's agent may (its workspace or worktree), like `run_shell`. A
+    // sandbox that cannot be enforced is a configuration error like a command
+    // that does not start: the command never runs unsandboxed.
+    if agentkit::sandbox::requested() {
+        if let Err(e) =
+            agentkit::sandbox::restrict_command(&mut cmd, std::path::Path::new(workspace))
+        {
+            cleanup();
+            return Err(WorkError::Invalid(format!(
+                "verification command '{command}' not run: {e}"
+            )));
+        }
+    }
+
     // Ein nicht startbares Kommando ist ein KONFIGURATIONSFEHLER des
     // Operators (Tippfehler, falscher Programmname), kein fachlicher
     // Fehlschlag des Versuchs — deshalb `WorkError`, nicht
@@ -2429,4 +2444,62 @@ fn record_interrupted(
         summary: "abgebrochen".to_string(),
     });
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// `--sandbox` (#87): a verification command runs only sandboxed. Where
+    /// the sandbox cannot be enforced it is a hard error before the start and
+    /// the command never runs; where it can, the command writes only in the
+    /// item's workspace.
+    #[test]
+    fn verification_command_under_the_sandbox_switch_is_sandboxed_or_refused() {
+        // The switch is process-global: run this test alone in a child.
+        if !agentkit::sandbox::requested() {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "runner::tests::verification_command_under_the_sandbox_switch_is_sandboxed_or_refused",
+                    "--nocapture",
+                ])
+                .env(agentkit::sandbox::SANDBOX_ENV, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let base = std::env::temp_dir().join(format!(
+            "agentkit_work_verify_sandbox_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&base);
+        let (ws, outside) = (base.join("ws"), base.join("outside"));
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::create_dir_all(&outside).unwrap();
+        let ws_str = ws.to_str().unwrap();
+        match agentkit::sandbox::check() {
+            Err(e) => {
+                let err = match run_verification_command("touch marker.txt", ws_str, 60) {
+                    Err(err) => err.to_string(),
+                    Ok(_) => panic!("the verification command ran without the sandbox"),
+                };
+                assert!(err.contains("verification command"), "{err}");
+                assert!(err.contains(&e), "{err}");
+                assert!(!ws.join("marker.txt").exists());
+            }
+            Ok(()) => {
+                let inside = run_verification_command("touch inside.txt", ws_str, 60).unwrap();
+                assert!(matches!(inside, VerificationRun::Passed));
+                assert!(ws.join("inside.txt").exists());
+                let target = outside.join("escape.txt");
+                let escape = format!("touch {}", target.display());
+                let denied = run_verification_command(&escape, ws_str, 60).unwrap();
+                assert!(matches!(denied, VerificationRun::Failed(_)));
+                assert!(!target.exists());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&base);
+    }
 }

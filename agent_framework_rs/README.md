@@ -716,8 +716,9 @@ sonst:
   not enforceable fails twice: `agentkit` stops at start (exit 3), and each shell command fails
   instead of running unsandboxed. Switched by an environment variable like `AGENTKIT_HOOKS`, so
   sub-agents, swarm members and work items get it without a new `CodingAgentConfig` field.
-  Hooks, the TUI `!` command, MCP servers and the `work` verification commands are not
-  sandboxed. `landlock` (and `libc`, already in its tree) are Linux-only target dependencies,
+  The `work` verification commands get the same limit (`sandbox::restrict_command`, writable:
+  the item's workspace). Hooks, the TUI `!` command and MCP servers are not sandboxed.
+  `landlock` (and `libc`, already in its tree) are Linux-only target dependencies,
   so other builds pull nothing new.
 - **Native Anthropic-Anbindung** (`AnthropicLlm` in `src/llm/anthropic.rs`, `--provider
   anthropic`, kein Python-Pendant). Kein OpenAI-Shim, sondern die Messages API direkt —

@@ -1,6 +1,7 @@
 //! Opt-in write sandbox for the shell commands the model starts (`run_shell`
 //! and the background shells): `--sandbox` or `AGENTKIT_SANDBOX=1`, Linux
-//! only, enforced with Landlock (#87).
+//! only, enforced with Landlock (#87). The verification commands of
+//! `agentkit work` get the same limit through [`restrict_command`].
 //!
 //! The child may write only beneath the workspace, the directories added with
 //! `--add-dir`/`/add-dir`, a private temporary directory (its `TMPDIR`) and to
@@ -51,6 +52,16 @@ fn requested_if(value: Option<&str>) -> bool {
 /// unrestricted, and it creates the private temp directory.
 pub fn check() -> Result<(), String> {
     imp::check()
+}
+
+/// Sandboxes a command agentkit starts outside the coding tools (the
+/// verification commands of `agentkit work`) the same way as a shell: its child
+/// may write only beneath `writable`, the private temp directory (set as its
+/// `TMPDIR`) and `/dev/null`. `writable` is opened now, for this one command.
+/// The caller decides with [`requested`]; this function always restricts.
+/// `Err` means the command must not run.
+pub fn restrict_command(cmd: &mut Command, writable: &Path) -> Result<(), String> {
+    Roots::default().restrict(cmd, &[writable.to_path_buf()])
 }
 
 /// The writable roots of one tool set and their handles. Shared by all clones
@@ -362,6 +373,8 @@ mod tests {
         let mut cmd = Command::new("true");
         let roots = Roots::default();
         assert_eq!(roots.restrict(&mut cmd, &[]).unwrap_err(), e);
+        let ws = std::env::temp_dir();
+        assert_eq!(restrict_command(&mut cmd, &ws).unwrap_err(), e);
     }
 
     /// End to end through `CodingTools` with the switch set. Where the sandbox
@@ -623,6 +636,30 @@ mod tests {
             let _ = std::fs::remove_file(&shared);
             assert!(!sandboxed(&ws, &format!("echo x > '{}'", shared.display())));
             assert!(!shared.exists());
+        }
+
+        /// A command started directly, without a shell (like a `work`
+        /// verification command), writes beneath `writable` and the private
+        /// temp directory only.
+        #[test]
+        fn restrict_command_limits_a_direct_command() {
+            if !landlock_available() {
+                return;
+            }
+            let ws = dir("ws_direct");
+            let outside = dir("outside_direct");
+            let run = |args: &[&str]| {
+                let mut cmd = Command::new(args[0]);
+                cmd.args(&args[1..]).current_dir(&ws);
+                restrict_command(&mut cmd, &ws).unwrap();
+                cmd.status().unwrap().success()
+            };
+            assert!(run(&["touch", "inside.txt"]));
+            assert!(ws.join("inside.txt").exists());
+            let target = outside.join("escape.txt");
+            assert!(!run(&["touch", target.to_str().unwrap()]));
+            assert!(!target.exists());
+            assert!(run(&["sh", "-c", "touch \"$TMPDIR/t.txt\""]));
         }
 
         /// The start check and sandboxing children leave the agentkit process
