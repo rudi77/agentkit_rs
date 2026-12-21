@@ -105,7 +105,7 @@ pub fn draw_app(app: &mut App, f: &mut Frame) {
 /// Berechnet die benötigte Höhe der Live-Aktivitätszone direkt über dem Composer.
 fn activity_height(app: &App) -> u16 {
     let mut h = 0u16;
-    if app.running.is_some() || app.starting.is_some() || app.shell_running.is_some() {
+    if app.is_busy() {
         h += 1; // Spinner-Zeile
         if !app.aktiv.is_empty() {
             h += 1 + app.aktiv.len().min(AKTIV_MAX) as u16; // "Sub-Agenten (N)" + Zeilen
@@ -171,6 +171,12 @@ fn draw_header(app: &App, f: &mut Frame, area: Rect) {
         None if app.starting.is_some() => {
             right.push(Span::styled(
                 format!("{spinner} startet …"),
+                bold(t.warning),
+            ));
+        }
+        None if app.mcp_retry.is_some() => {
+            right.push(Span::styled(
+                format!("{spinner} MCP retry …"),
                 bold(t.warning),
             ));
         }
@@ -385,6 +391,15 @@ fn draw_activity(app: &App, f: &mut Frame, area: Rect) {
             format!("  {spinner} Initialisiere Agent & Werkzeuge …"),
             bold(t.accent),
         )));
+    } else if let Some(retry) = &app.mcp_retry {
+        let status_txt = if retry.cancelled {
+            format!("  {spinner} MCP handshake finishes in the background …")
+        } else {
+            format!("  {spinner} Connecting MCP servers again …")
+        };
+        let left = vec![Span::styled(status_txt, bold(t.warning))];
+        let right = vec![Span::styled("Esc cancel  ", fg(t.muted))];
+        lines.push(split_left_right(left, right, usize::from(area.width)));
     }
 
     // Laufende Sub-Agenten / Schwarm-Mitglieder als ruhiger Baum.
@@ -463,7 +478,7 @@ fn draw_composer(app: &App, f: &mut Frame, area: Rect, lay: InputLayout) {
         t.cyan
     } else if app.plan_mode {
         t.violet
-    } else if app.running.is_some() || app.shell_running.is_some() {
+    } else if app.running.is_some() || app.shell_running.is_some() || app.mcp_retry.is_some() {
         t.border
     } else {
         t.border_active
@@ -486,7 +501,7 @@ fn draw_composer(app: &App, f: &mut Frame, area: Rect, lay: InputLayout) {
     if app.input.is_empty() {
         let placeholder = if app.pending_plan.is_some() {
             "Plan freigeben: [1] auto · [2] mit Rückfrage · [n] verwerfen · oder Feedback …"
-        } else if app.running.is_some() || app.starting.is_some() || app.shell_running.is_some() {
+        } else if app.is_busy() {
             "Nächsten Auftrag vormerken (Enter) oder Esc zum Abbrechen …"
         } else if app.plan_mode {
             "Aufgabe zum Planen beschreiben (Shift+Tab verlässt Plan-Modus) …"
@@ -862,8 +877,8 @@ fn draw_mcp_servers_inner(app: &App, f: &mut Frame, area: Rect, t: &super::theme
         } else {
             ("✗", t.error)
         };
-        let detail = match &s.error {
-            Some(e) => format!("nicht verbunden: {}", one_line(e, 60)),
+        let detail = match s.last_error() {
+            Some(e) => format!("not connected: {}", one_line(&e, 60)),
             None => {
                 let (aktiv, angeboten) = (s.active_tool_count(), s.tool_count());
                 let gefiltert = if aktiv < angeboten {
@@ -916,7 +931,7 @@ fn draw_mcp_servers_inner(app: &App, f: &mut Frame, area: Rect, t: &super::theme
         .padding(Padding::uniform(1))
         .title(Span::styled(" ✦ MCP-Server ", bold(t.violet)))
         .title_bottom(Line::from(Span::styled(
-            " Space an/aus · Enter/→ Tools · Esc schließen ",
+            " Space on/off · Enter/→ tools · r retry · Esc close ",
             fg(t.muted),
         )))
         .border_style(fg(t.violet))
@@ -1098,11 +1113,15 @@ fn draw_help_modal(
         ),
         row(
             "Ctrl+O / F3",
-            "Kompakten ↔ ausführlichen Tool-Verlauf umschalten",
+            "Show or hide tool details and model thinking",
         ),
         row("Ctrl+R / /diff", "Farbige Git-Diff-Ansicht öffnen"),
         row("Ctrl+P", "Befehls-Palette (Slash-Popup) öffnen"),
-        row("F2 / /mcp", "MCP-Server und einzelne Tools an-/ausschalten"),
+        row("F2 / /mcp", "Switch MCP servers and single tools on or off"),
+        row(
+            "/mcp retry [name]",
+            "Connect MCP servers that failed again (panel: r)",
+        ),
         row("Ctrl+L", "Bildschirm neu zeichnen & ans Ende springen"),
         row("?  /  /keybindings", "Diese Übersicht öffnen"),
         Line::default(),
