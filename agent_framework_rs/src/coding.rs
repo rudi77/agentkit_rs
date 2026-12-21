@@ -21,11 +21,17 @@ use std::sync::{Arc, Mutex, RwLock};
 
 mod checkpoint_store;
 mod shells;
+#[cfg(feature = "web")]
+mod web;
 #[cfg(feature = "tui")]
 pub(crate) use checkpoint_store::take_deferred_warnings;
 pub use checkpoint_store::{purge_checkpoints, purge_workspace_checkpoints, sweep_orphans};
 use checkpoint_store::{CheckpointStore, Fingerprint};
 use shells::BackgroundShells;
+
+/// Switches `web_fetch` on for a run: `1` or `true` (see
+/// [`CodingTools::with_web_fetch`]). `"web_fetch": true` in config.json sets it.
+pub const WEB_FETCH_ENV: &str = "AGENTKIT_WEB_FETCH";
 
 /// Read-only-Teilmenge der Coding-Tools (kein write/edit/run_shell). Praktisch für
 /// Sub-Agenten-Rollen, die nur erkunden oder begutachten dürfen (siehe `roles.rs`).
@@ -542,6 +548,10 @@ pub struct CodingTools {
     /// Register the background-shell tools? Off by default: the tool list the
     /// model sees stays as it was.
     background_shells: bool,
+    /// Register `web_fetch` (feature `web`)? Off by default for the same reason
+    /// as `background_shells`, and because it reaches outside the machine.
+    #[cfg_attr(not(feature = "web"), allow(dead_code))]
+    web_fetch: bool,
     /// `--sandbox`: handles of the writable roots, opened when each root
     /// becomes known and reused for every shell (see [`crate::sandbox`]).
     /// Shared by all clones like `add_dirs`.
@@ -591,6 +601,7 @@ impl CodingTools {
             hooks: Arc::new(Hooks::default()),
             shells: Arc::new(Mutex::new(BackgroundShells::default())),
             background_shells: false,
+            web_fetch: false,
             sandbox_roots,
         }
     }
@@ -600,6 +611,14 @@ impl CodingTools {
     /// like [`Self::with_hooks`].
     pub fn with_background_shells(mut self, on: bool) -> Self {
         self.background_shells = on;
+        self
+    }
+
+    /// Adds the `web_fetch` tool to [`register`](Self::register), if the crate
+    /// is built with feature `web`; without it this does nothing. Call it
+    /// BEFORE `register()`, like [`Self::with_background_shells`].
+    pub fn with_web_fetch(mut self, on: bool) -> Self {
+        self.web_fetch = on;
         self
     }
 
@@ -2006,6 +2025,22 @@ Verhalten herstellt."
                     },
                 );
             }
+        }
+
+        #[cfg(feature = "web")]
+        if self.web_fetch && want("web_fetch") {
+            let me = self.clone();
+            registry.add(
+                "web_fetch",
+                web::DESCRIPTION,
+                json!({"type": "object", "properties": {
+                    "url": {"type": "string", "description": "Absolute http:// or https:// URL."}},
+                 "required": ["url"]}),
+                move |args: Value| {
+                    let url = args.get("url").and_then(Value::as_str).unwrap_or("");
+                    me.web_fetch(url)
+                },
+            );
         }
 
         // Nur die Namen, die DIESER Aufruf registriert hat — eine Registry kann
