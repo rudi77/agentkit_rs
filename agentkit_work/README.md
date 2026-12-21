@@ -925,12 +925,10 @@ vergiften; die Diagnose steht ohnehin im Journal (`FailureInfo` am Attempt) und 
 abgelegten Artefakten, nicht im Arbeitsbaum. Der nächste Versuch desselben Items (Retry) startet
 dadurch garantiert sauber vom selben Startpunkt.
 
-**Nach dem Versuch** wird der Worktree entfernt (`git worktree remove --force`), sobald für das
-Item kein weiterer Versuch unmittelbar ansteht — ein Worktree ist eine volle Arbeitskopie samt
-Build-Verzeichnis und soll nicht liegen bleiben. Der Branch bleibt: die Integration mergt ihn, die
-Provenance verweist auf ihn. Stehen bleibt der Worktree nur nach einem Fehlschlag mit verbleibenden
-Versuchen und nach einem Abbruch; der nächste Versuch übernimmt ihn bereinigt und spart sich den
-Checkout.
+**After an attempt**, the runtime removes the worktree and its build directory with
+`git worktree remove --force`. After an interruption or a failure with retries left, it
+keeps the worktree so the next attempt can clean and reuse it. The branch stays available
+for integration and inspection until you run `agentkit work cleanup`.
 
 **Ein hart beendeter Prozess** (SIGKILL, Stromausfall, Absturz — in der Praxis auch das zweite,
 ERZWUNGENE Ctrl-C dieses Programms) lässt die Worktrees der gerade laufenden Items liegen. Das ist
@@ -983,12 +981,48 @@ Fortschritt aller anderen Items. Das Integrations-Item hat `max_attempts: 1` —
 automatischer zweiter Versuch, ein Merge-Konflikt ist eine Entscheidung für den Bediener, kein
 Retry-Kandidat.
 
+### Remove merged item branches
+
+After a successful run with `--git-isolation`, you can inspect individual branches before
+removing them. In the original project workspace, check out the base branch recorded when
+you created the project. Replace `my-project` with the ID printed by `work create`.
+
+```bash
+agentkit work cleanup my-project --dry-run
+agentkit work cleanup my-project
+```
+
+The preview lists eligible local branches without changing Git or the journal. The second
+command takes the project lock and checks again. It considers only completed writing items
+from the latest run. A failed integration leaves every branch available for manual conflict
+resolution, even if some items merged before the conflict. Cleanup skips missing branches,
+so you can run it again. A missing option value, including `--format --dry-run`, stops
+cleanup before it opens the project. Use `--format text` (the default) or `--format json`.
+
+Two storage roots can assign the same project ID. When the runtime creates an item branch,
+it records the canonical project directory in the local Git setting
+`branch.<name>.agentkit-owner`. A run refuses to reuse a branch marked for another directory.
+Cleanup keeps branches with a different or missing marker, including branches created by
+older versions. Use the same `--dir` as for `work create`. Git removes the marker when
+it deletes the branch.
+
+Cleanup keeps branches checked out in any worktree, symbolic refs, branches tracking an
+upstream and tips outside the base branch's history. It checks all tips and recorded Git
+commits, including retries, against the same base commit. A missing recorded commit stops
+cleanup before any deletion. Before each `git branch -d`, cleanup rechecks the checkout,
+base commit, item tip and owner. Git checks the merge against the full local base ref even
+if a tag has the same name or the checkout changes.
+With `--format json`, `branches` lists the proposed or deleted names, `dry_run` distinguishes
+the two, and `skipped` gives reasons for retained branches. A deletion error returns exit
+code 1 and leaves earlier deletions in place.
+
+The journal keeps the original branch name in `WorkArtifact::rel_path`. After cleanup,
+`agentkit work items my-project` still shows that name and the item's latest recorded
+commit ID. Pass that ID to `git show <commit-id>` to inspect the change. The base branch's
+history keeps `WorkArtifact::commit_id` reachable.
+
 ### Bewusst nicht gelöst in dieser Phase
 
-- **Kein Löschen alter Item-Branches.** `work/<projekt>/<item>` bleibt nach dem Merge bestehen —
-  nützlich zur Nachverfolgung (Provenance, siehe `WorkArtifact::commit_id`), aber ein
-  langlebiges Projekt mit vielen Items sammelt entsprechend viele Branches an. Kein Erzeuger für
-  automatisches Aufräumen in diesem MVP.
 - **Nicht verfolgte Dateien des Workspace fehlen im Worktree.** Ein Worktree enthält, was
   committet ist. Eine `AGENTS.md`, die nur lokal liegt, oder eine nicht eingecheckte
   Konfigurationsdatei sieht der Agent eines isolierten Items nicht — und damit auch nicht die
