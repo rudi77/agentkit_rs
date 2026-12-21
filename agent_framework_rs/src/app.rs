@@ -916,7 +916,11 @@ pub fn build_coding_agent(
     // approval as `run_shell` (`-y` approves it, a headless run without it
     // keeps the server down).
     mcp.set_restart_approval(approve);
+    // Before the MCP tools are attached: the hub wraps them as it registers.
+    let hooks = coding.workspace_hooks();
+    mcp.set_hooks(hooks.clone());
     let mcp_base = attach_mcp_tools(&mut agent, &mcp, cfg.dry_run);
+    agent.hooks = (!hooks.is_empty()).then_some(hooks);
     (agent, plan, skills, roles, mcp_base, coding)
 }
 

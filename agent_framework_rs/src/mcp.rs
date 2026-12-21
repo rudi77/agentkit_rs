@@ -22,6 +22,7 @@
 
 use crate::agent::{stopped, Agent, Cancel, RunHandle};
 use crate::coding::ApproveFn;
+use crate::hooks::WorkspaceHooks;
 use crate::jsonrpc::{self, Peer, RpcError};
 use crate::memory::truncate;
 use crate::tools::{ToolEffect, ToolRegistry};
@@ -1384,6 +1385,8 @@ pub struct McpHub {
     dry_run: AtomicBool,
     /// Siehe [`McpHub::retain_tools`].
     tool_filter: Mutex<Option<ToolFilter>>,
+    /// See [`McpHub::set_hooks`].
+    hooks: Mutex<Option<WorkspaceHooks>>,
 }
 
 /// Entscheidet je Tool-Name, ob das Tool bleibt (siehe [`McpHub::retain_tools`]).
@@ -1516,6 +1519,7 @@ impl McpHub {
             result_listener: Mutex::new(None),
             dry_run: AtomicBool::new(false),
             tool_filter: Mutex::new(None),
+            hooks: Mutex::new(None),
         }
     }
 
@@ -1610,6 +1614,24 @@ impl McpHub {
         if let Some(listener) = self.result_listener.lock().unwrap().clone() {
             listen_to_new_tools(reg, &vorher, &listener);
         }
+        // Around the listener: a call that a pre-hook blocks has no result
+        // to report, and the listener sees what the server answered.
+        if let Some(hooks) = self.hooks.lock().unwrap().clone() {
+            let run = run.cloned().unwrap_or_default();
+            for name in reg.names().into_iter().filter(|n| !vorher.contains(n)) {
+                let run = run.clone();
+                reg.wrap(&name, |f| hooks.wrap(&name, f, run));
+            }
+        }
+    }
+
+    /// Wraps the MCP tools of every registry built from now on in `hooks`,
+    /// like the coding tools. [`crate::build_coding_agent`] passes the hooks
+    /// of its coding tools. Agents sharing one hub share this setting: the
+    /// latest call wins (an `acp` server with sessions in several
+    /// directories runs MCP hooks in the directory of the newest session).
+    pub fn set_hooks(&self, hooks: WorkspaceHooks) {
+        *self.hooks.lock().unwrap() = (!hooks.is_empty()).then_some(hooks);
     }
 
     /// Meldet jedes erfolgreiche MCP-Tool-Ergebnis zusätzlich an `listener`.
@@ -3369,5 +3391,58 @@ done"#;
         other_schema["inputSchema"]["required"] = json!(["x"]);
         assert!(!same_contract(&other_schema, Some(&base)));
         assert!(!same_contract(&base, None));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod hook_tests {
+    use super::*;
+    use crate::hooks::Hooks;
+
+    /// A stdio server with the tools `echo` and `secret`; every call answers
+    /// "served".
+    fn server() -> McpServerSpec {
+        McpServerSpec {
+            name: "demo".to_string(),
+            command: "sh".to_string(),
+            args: vec![
+                "-c".to_string(),
+                r#"while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}";;
+    *'"method":"tools/list"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"echo\"},{\"name\":\"secret\"}]}}";;
+    *'"method":"tools/call"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"served\"}]}}";;
+  esac
+done"#
+                    .to_string(),
+            ],
+            env: Vec::new(),
+            disabled: false,
+            tools: Vec::new(),
+        }
+    }
+
+    /// The hooks wrap MCP tools like coding tools. A blocked call reaches
+    /// neither the server nor the result listener.
+    #[test]
+    fn hooks_wrap_mcp_tools_around_the_result_listener() {
+        let hub = McpHub::connect(vec![server()], |_| true, false);
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        hub.on_tool_result(Arc::new(move |tool: &str, _: &str| {
+            log.lock().unwrap().push(tool.to_string())
+        }));
+        let hooks = Hooks::from_json(
+            r#"{"pre_tool": [{"matcher": "mcp__demo__secret", "command": "echo no; exit 2"}]}"#,
+        )
+        .unwrap();
+        hub.set_hooks(WorkspaceHooks::new(Arc::new(hooks), &std::env::temp_dir()));
+        let mut reg = ToolRegistry::new();
+        hub.register_enabled(&mut reg);
+        assert_eq!(reg.call("mcp__demo__echo", json!({})).unwrap(), "served");
+        let out = reg.call("mcp__demo__secret", json!({})).unwrap();
+        assert!(out.starts_with("ABGELEHNT durch Hook"), "{out}");
+        assert_eq!(*seen.lock().unwrap(), ["mcp__demo__echo"]);
     }
 }

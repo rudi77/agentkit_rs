@@ -391,12 +391,21 @@ pub(super) fn build_agent(
     hub: Arc<McpHub>,
     approve: Option<ApproveFn>,
 ) -> Built {
-    if args.tools_none() {
-        return build_bare_agent(args, pal);
-    }
-    let mut built = build_full_agent(args, pal, hub, approve);
-    if let Some(auswahl) = args.tools.as_deref() {
-        restrict_tools(&mut built, auswahl);
+    let mut built = if args.tools_none() {
+        build_bare_agent(args, pal)
+    } else {
+        let mut built = build_full_agent(args, pal, hub, approve);
+        if let Some(auswahl) = args.tools.as_deref() {
+            restrict_tools(&mut built, auswahl);
+        }
+        built
+    };
+    // The coding agent has its `user_prompt` and `stop` hooks already. The
+    // bare and the demo agent have no coding tools, but their turns are
+    // turns of a user all the same.
+    if built.agent.hooks.is_none() {
+        let hooks = agentkit::WorkspaceHooks::from_env(&args.workspace);
+        built.agent.hooks = (!hooks.is_empty()).then_some(hooks);
     }
     built
 }

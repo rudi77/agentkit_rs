@@ -25,6 +25,7 @@ pub use nested_instructions::without_nested_instructions;
 mod shells;
 #[cfg(feature = "tui")]
 pub(crate) use checkpoint_store::take_deferred_warnings;
+pub(crate) use checkpoint_store::warn_user;
 pub use checkpoint_store::{purge_checkpoints, purge_workspace_checkpoints, sweep_orphans};
 use checkpoint_store::{CheckpointStore, Fingerprint};
 use shells::BackgroundShells;
@@ -622,6 +623,29 @@ impl CodingTools {
     pub fn with_hooks(mut self, hooks: Hooks) -> Self {
         self.hooks = Arc::new(hooks);
         self
+    }
+
+    /// This instance's hooks, bound to its workspace: for the MCP hub and
+    /// the agent's own events, which do not know the workspace.
+    pub fn workspace_hooks(&self) -> crate::hooks::WorkspaceHooks {
+        crate::hooks::WorkspaceHooks::new(self.hooks.clone(), &self.inner.workspace)
+    }
+
+    /// Wraps every tool in `registry` that is not in `before` in this
+    /// instance's hooks — for tools that are not coding tools but share the
+    /// agent (the executable's graph tools). The hooks stop with this
+    /// instance's run, like the coding tools.
+    pub fn apply_hooks(&self, registry: &mut ToolRegistry, before: &[String]) {
+        if self.hooks.is_empty() {
+            return;
+        }
+        for name in registry.names() {
+            if before.contains(&name) {
+                continue;
+            }
+            let (hooks, ws, run) = (&self.hooks, &self.inner.workspace, self.run.clone());
+            registry.wrap(&name, |f| hooks.wrap(&name, f, ws, run));
+        }
     }
 
     /// Verdrahtet den Lauf-Kontext des besitzenden Agenten (siehe Feld `run`).

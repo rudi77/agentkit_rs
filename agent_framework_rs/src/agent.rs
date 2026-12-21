@@ -675,6 +675,11 @@ pub struct Agent {
     /// jeden zu tun ist (ACP: der Editor schließt die Verbindung). Der Kern
     /// ruft sie nie von sich aus auf.
     pub on_session_end: Option<SessionEndFn>,
+    /// The `user_prompt` and `stop` hooks of this agent's turns, run by
+    /// [`crate::run_with_strategy`]. `None` = none; [`crate::build_coding_agent`]
+    /// sets them when a hook file is loaded. Sub-agents, swarm members and
+    /// work items keep `None`: they have no turns of a user.
+    pub hooks: Option<crate::hooks::WorkspaceHooks>,
     /// Geteilter Lauf-Kontext (aktiver Bus/Cancel) — von Tools wie `task` gelesen.
     run: RunHandle,
     /// Wie viele Nachrichten schon als Kontext-Datensatz auf dem Bus lagen
@@ -2070,6 +2075,7 @@ impl AgentBuilder {
             memory,
             turn_context: None,
             on_session_end: None,
+            hooks: None,
             run: self.run_handle.unwrap_or_default(),
             traced_messages: 0,
             traced_tools: 0,

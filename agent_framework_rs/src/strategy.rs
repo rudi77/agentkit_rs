@@ -25,7 +25,7 @@ use crate::agent::{
     stopped, Agent, Cancel, Strategy, ABGEBROCHEN, KEINE_ANTWORT, MAX_STEPS_ERREICHT,
 };
 use crate::cli::extract_json;
-use crate::events::{AgentEvent, EventBus, EventData, DONE, FINAL, PLAN, PLANNING};
+use crate::events::{AgentEvent, EventBus, EventData, CANCELLED, DONE, FINAL, PLAN, PLANNING};
 use crate::planning::{PlanningOutput, Step};
 
 /// Parameter der `plan_execute`-Strategie. Alle Werte haben Defaults, ein
@@ -129,6 +129,12 @@ const REFLECT_MAX_STEPS: usize = 3;
 /// Hat der Agent einen [`crate::TurnContext`], steht dessen Text vor dem
 /// Auftrag. Das ist die eine Stelle, durch die CLI, REPL, TUI und ACP ihre
 /// Nutzer-Aufträge schicken.
+///
+/// That is also why the agent's `user_prompt` and `stop` hooks run here
+/// ([`Agent::hooks`]). A `user_prompt` hook that blocks ends the turn before
+/// the model sees it: a CANCELLED event with the reason, the root DONE and
+/// the sentinel `"(abgebrochen)"`, so every frontend shows and classifies it
+/// like a cancelled turn. `stop` runs after the turn, once its DONE is out.
 pub fn run_with_strategy(
     agent: &mut Agent,
     task: &str,
@@ -137,19 +143,34 @@ pub fn run_with_strategy(
     cancel: Option<&Cancel>,
     strategy: &RunStrategy,
 ) -> String {
+    let hooks = agent.hooks.clone();
+    if let Some(Err(reason)) = hooks.as_ref().map(|h| h.user_prompt(task, cancel)) {
+        bus.publish(AgentEvent::with_meta(
+            CANCELLED,
+            EventData::Cancelled { where_: reason },
+            task_id,
+            String::new(),
+        ));
+        publish_root_done(bus, task_id, None);
+        return ABGEBROCHEN.to_string();
+    }
     let composed = agent
         .turn_context
         .as_ref()
         .and_then(|context| context(task))
         .map(|context| format!("{context}\n\n{task}"));
     let task = composed.as_deref().unwrap_or(task);
-    match strategy {
+    let answer = match strategy {
         RunStrategy::Direct(_) => agent.run_on_bus(task, bus, task_id, cancel, ""),
         RunStrategy::PlanExecute(params) => {
             run_plan_execute(agent, task, bus, task_id, cancel, *params)
         }
         RunStrategy::Planning(params) => run_planning(agent, task, bus, task_id, cancel, *params),
+    };
+    if let Some(hooks) = &hooks {
+        hooks.stop(&answer);
     }
+    answer
 }
 
 /// Erzeugt ausschließlich einen Plan und schließt den Root-Lauf danach ab. Der

@@ -719,13 +719,20 @@ sonst:
   ab (eine Liste bleibt die Wahrheit), MCP-Tools aus den `readOnlyHint`/`destructiveHint`-
   Annotationen ihres Servers. Behoben ist damit der dokumentierte Fehltreffer `update_plan`,
   den `--dry-run` wegen „update" blockierte.
-- **Hooks vor und nach Coding-Tools** (`src/hooks.rs`, `--hooks FILE`, kein Python-Pendant).
-  Shell-Kommandos aus `~/.agentkit/hooks.json` bzw. `--hooks`; Exit 2 blockiert (vorher) oder
-  meldet zurück (nachher), dieselben Codes wie Claude Code. Sie hängen an `CodingTools` wie
-  die Leitplanken — eine Regel nur für den Orchestrator wäre keine — und erreichen so jeden
-  Klon (Sub-Agenten, Schwarm, Work). Übergeben wird über `AGENTKIT_HOOKS` statt über
-  `CodingAgentConfig`: jeder Bauweg liest dieselbe Umgebung, genau wie bei `AGENTKIT_ALLOW`.
-  Nie aus dem Repository geladen: ein Hook führt Code ohne Rückfrage aus.
+- **Hooks around tools, prompts and sessions** (`src/hooks.rs`, `--hooks FILE`, no Python
+  counterpart). Shell commands from `~/.agentkit/hooks.json` or `--hooks`. `pre_tool`/`post_tool`:
+  exit 2 blocks (before) or reports back (after), the same codes as Claude Code. They hang on
+  `CodingTools` like the guardrails — a rule only for the orchestrator would be none — and so
+  reach every clone (sub-agents, swarm, work). The MCP hub (`McpHub::set_hooks`) and the
+  executable's graph tools (`CodingTools::apply_hooks`) take the same hooks, so a hook without
+  `matcher` also sees MCP and graph calls. `user_prompt` (exit 2 blocks the turn) and
+  `stop` run in `run_with_strategy` from `Agent::hooks`, which `build_coding_agent` sets and
+  the work executor clears: a work item's task is no prompt of a user. `session_start` and
+  `session_end` are fired by the executable. Unlike Claude Code, `stop` and the session events
+  only notify: exit 2 from `stop` does not continue the run, and `session_start` adds nothing
+  to the context. Passed through `AGENTKIT_HOOKS` instead of `CodingAgentConfig`: every build
+  path reads the same environment, as with `AGENTKIT_ALLOW`. Never loaded from the
+  repository: a hook runs code without approval.
 - **Background shells** (`src/coding/shells.rs`, opt-in, no Python counterpart). With
   `AGENTKIT_BACKGROUND_SHELLS=1` the coding tools add `shell_start` (a long-running command such
   as a dev server or watcher; returns `shell-N` at once), `shell_output` (running or exit code,
