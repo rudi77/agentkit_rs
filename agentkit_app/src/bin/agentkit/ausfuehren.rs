@@ -8,10 +8,8 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::Instant;
 
-use agentkit::{
-    new_cancel, run_with_strategy, Agent, AgentEvent, EventBus, EventData, RunStrategy,
-    TraceWriter, Usage, DONE,
-};
+use agentkit::strategy::{run_user_turn, TurnSource};
+use agentkit::{new_cancel, Agent, AgentEvent, EventBus, EventData, TraceWriter, Usage, DONE};
 
 use super::freigabe::{FREIGABE_LAEUFT, STDERR_ZEILE};
 use super::pipe::run_usage;
@@ -182,18 +180,17 @@ impl TokenBudget {
     }
 }
 
-/// `cancel`: ein vom Aufrufer verwalteter Stop-Knopf (`--each` teilt EINEN
-/// für alle Aufträge, damit Ctrl-C, `--timeout` und das Token-Limit alle
-/// treffen). `None` = `run_task` legt einen eigenen an und hängt ihn an Ctrl-C.
+/// Run a live or cached turn. A rejected prompt returns its reason in `Err`.
+/// `--each` supplies a shared cancel flag. Other runs install their own for Ctrl-C.
 pub(super) fn run_task(
     agent: Agent,
     task: &str,
     renderer: &mut Renderer,
     trace: Option<&TraceSink>,
-    strategy: RunStrategy,
+    source: TurnSource,
     budget: &TokenBudget,
     cancel: Option<&agentkit::Cancel>,
-) -> (Agent, String, bool, Usage) {
+) -> (Agent, Result<String, String>, bool, Usage) {
     // Der Mitschnitt hängt am BUS, nicht an dieser Schleife: so landen auch
     // Nachzügler eines Sub-Agenten im Trace, die nach dem Abschluss-DONE
     // kommen und die Anzeige hier nicht mehr sieht.
@@ -213,13 +210,13 @@ pub(super) fn run_task(
     let cancel_worker = cancel.clone();
     let mut agent = agent;
     std::thread::spawn(move || {
-        let final_ = run_with_strategy(
+        let final_ = run_user_turn(
             &mut agent,
             &task_owned,
             &bus,
             -1,
             Some(&cancel_worker),
-            &strategy,
+            source,
         );
         let _ = tx.send((agent, final_));
     });
@@ -286,7 +283,7 @@ pub(super) fn run_task(
         Ok(pair) => pair,
         Err(_) => {
             eprintln!("[ERROR] Der Agenten-Thread ist abgestürzt — Lauf abgebrochen.");
-            (build_dummy(), "(abgebrochen)".to_string())
+            (build_dummy(), Ok("(abgebrochen)".to_string()))
         }
     };
     if eigener_knopf {

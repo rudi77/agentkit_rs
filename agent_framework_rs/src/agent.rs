@@ -675,6 +675,11 @@ pub struct Agent {
     /// jeden zu tun ist (ACP: der Editor schließt die Verbindung). Der Kern
     /// ruft sie nie von sich aus auf.
     pub on_session_end: Option<SessionEndFn>,
+    /// The `user_prompt` and `stop` hooks of this agent's turns, run by
+    /// [`crate::run_with_strategy`]. `None` = none; [`crate::build_coding_agent`]
+    /// sets them when a hook file is loaded. Sub-agents, swarm members and
+    /// work items keep `None`: they have no turns of a user.
+    pub hooks: Option<crate::hooks::WorkspaceHooks>,
     /// Geteilter Lauf-Kontext (aktiver Bus/Cancel) — von Tools wie `task` gelesen.
     run: RunHandle,
     /// Wie viele Nachrichten schon als Kontext-Datensatz auf dem Bus lagen
@@ -781,10 +786,13 @@ impl Agent {
         // Eigener Griff aufs Modell: die Sicht auf den Verlauf borgt `self` ganz.
         let llm = Arc::clone(&self.llm);
         let meter = UsageMeter::new(llm.as_ref());
-        let bewegt = self.verlauf().verdichten_jetzt(&meter, hint);
+        let compacted = self.verlauf().verdichten_jetzt(&meter, hint);
         // No event sink here: the next run emits it (see `complete_usage`).
         self.complete_usage.extend(meter.into_usage());
-        bewegt
+        if compacted {
+            self.tools.context_reset();
+        }
+        compacted
     }
 
     /// Verwaltet ctxman den Kontext (`--ctx`)? Dann rendert **er** die
@@ -811,6 +819,7 @@ impl Agent {
     /// sehen.
     pub fn reset_conversation(&mut self) -> Result<(), String> {
         self.traced_messages = 0;
+        self.tools.context_reset();
         self.verlauf().zuruecksetzen()
     }
 
@@ -834,6 +843,7 @@ impl Agent {
         match self.memory.rewind_to_turn(turn) {
             Some(entfernt) => {
                 self.traced_messages = 0;
+                self.tools.context_reset();
                 if self.verlauf().neu_aufbauen().is_err() {
                     return RewindOutcome::ContextManaged;
                 }
@@ -1098,6 +1108,7 @@ impl Agent {
         self.complete_usage.extend(meter.into_usage());
         if verdichtet {
             stand.gemessen = 0;
+            self.tools.context_reset();
             // The history was rewritten: the next context record has to send
             // all of it. The length alone is not reliable: if the compacted
             // history grows past its old length before the next record, the
@@ -2143,6 +2154,7 @@ impl AgentBuilder {
             memory,
             turn_context: None,
             on_session_end: None,
+            hooks: None,
             run: self.run_handle.unwrap_or_default(),
             traced_messages: 0,
             traced_tools: 0,

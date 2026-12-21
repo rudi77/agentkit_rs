@@ -133,6 +133,19 @@ sonst:
   ließ ACP-Clients in ihre Leerlauf-Frist laufen. Außerdem prüfen Walk und `grep` den Stop-Knopf
   je Verzeichnis/Datei und enden mit `ERROR: abgebrochen.`; `agentkit acp` sendet für offene
   Tool-Aufrufe alle 30 s ein `tool_call_update` (`in_progress`) als Lebenszeichen.
+- **Search honours `.gitignore`.** Inside a Git work tree, `glob_files` and `grep` skip what
+  Git ignores (`.gitignore` at every level with negation, `.git/info/exclude`, the global
+  excludes file). Git itself answers (`git check-ignore -q .`, then `git ls-files -z --cached
+  --others --exclude-standard`, with the same hardening as the `git_*` tools), so there is no
+  parser of our own and no new dependency. Tracked files stay visible even if a pattern
+  matches them (Git semantics; ripgrep hides them). Nested repositories and submodules are
+  listed by Git as one entry and searched unfiltered. Outside a work tree, without Git, on a
+  Git error or timeout, for a listing too large for the output buffer, and for a search root
+  that is ignored itself, the walk is unfiltered as before. Inherited `GIT_DIR`,
+  `GIT_WORK_TREE` and the other repository-location variables are dropped for these Git
+  calls, so the search root decides the repository. `include_ignored: true` turns the filter off for one call; the fixed ignore list
+  (`.git`, `target`, `node_modules`, …) applies either way. Python's `glob_files` walks the
+  whole tree.
 - **Skills aus dem Claude-Code-Ökosystem lesbar** (`src/skills.rs`, `src/roles.rs`; kein
   Python-Pendant). Drei Zugeständnisse an Skill-Sammlungen, die für Claude Code geschrieben
   wurden — jedes behebt einen *stillen* Fehlschlag, keinen sichtbaren:
@@ -393,6 +406,32 @@ sonst:
   wird nie gefragt: eine unbestätigte Liste bleibt unwirksam, eine Hinweiszeile nennt den
   Weg (`agentkit config trust` im Projektverzeichnis). `deny:` gilt immer sofort, `allow:`
   aus `~/.agentkit/AGENTS.md` wie bisher, und mit `-y` entfällt die Frage.
+- **Nested `AGENTS.md`** (`src/coding/nested_instructions.rs`, issue #277, no Python
+  counterpart). An `AGENTS.md` in a subdirectory of the workspace is not read at start: a
+  monorepo can carry many, and most never matter for the task. When `read_file`,
+  `list_files`, `read_pdf` or `doc_ingest` first reach a path below such a directory, its
+  body is appended to that tool result once, outermost directory first, with a header that
+  names the file and says it takes precedence over the `AGENTS.md` of every enclosing
+  directory. `write_file` and `edit_file` check before they run: with an unseen file on the
+  way the call is not executed and fails with the instructions as its message, so the rules
+  arrive before the first change in that directory. `grep` and `glob_files` do not load it
+  (one call covers a whole tree). Only `AGENTS.md` counts, never `CLAUDE.md`; directories
+  that the search tools skip (`node_modules`, `target`, `.git`, …) are skipped here too, and
+  so are `--add-dir`/`--allow-read` roots. The file is read with the checks of `read_file`
+  (inside the workspace after resolving symlinks, a regular file, at most 8 MiB). Same trust
+  as the workspace file's prose, so the same switches: off with `--no-project-instructions`
+  and under an own `--system`. The front matter of a nested file is ignored; guardrails come
+  only from the files loaded at start, so a file found mid-run cannot change the shell
+  policy or skip the `allow` confirmation. Each file shows at most 4,000 characters, one
+  note at most 8,000, and a result that would fit uncut into `TRUNCATE_LIMIT` keeps fitting;
+  a file that does not fit comes with the next call that reaches it. "Once" means once per
+  conversation of one agent (registry): a sub-agent has its own context and gets the note
+  again, and `/clear`, a rewind or a compaction by the agent (`ToolRegistry::on_context_reset`)
+  shows it again. Not covered: ctxman evicting the result on its own. Graph evidence
+  (`agentkit_graph`) attributes only the file content to the file read, never the appended
+  note (`without_nested_instructions`). `AGENTKIT_NESTED_INSTRUCTIONS=0` (or
+  `false`/`off`/`no`, also via the `env` block of `config.json`) turns it off — an
+  environment variable for the same reason as `AGENTKIT_BACKGROUND_SHELLS`.
 - **Markdown-Auszeichnung im REPL** (`MarkdownStream` in `agentkit_app`, kein
   Python-Pendant). Zeichnet die gestreamte Antwort zeilenweise aus (Überschriften,
   Aufzählungen, `**fett**`, `` `code` ``, Code-Fences) — zeilenweise, weil ein
@@ -693,13 +732,20 @@ sonst:
   ab (eine Liste bleibt die Wahrheit), MCP-Tools aus den `readOnlyHint`/`destructiveHint`-
   Annotationen ihres Servers. Behoben ist damit der dokumentierte Fehltreffer `update_plan`,
   den `--dry-run` wegen „update" blockierte.
-- **Hooks vor und nach Coding-Tools** (`src/hooks.rs`, `--hooks FILE`, kein Python-Pendant).
-  Shell-Kommandos aus `~/.agentkit/hooks.json` bzw. `--hooks`; Exit 2 blockiert (vorher) oder
-  meldet zurück (nachher), dieselben Codes wie Claude Code. Sie hängen an `CodingTools` wie
-  die Leitplanken — eine Regel nur für den Orchestrator wäre keine — und erreichen so jeden
-  Klon (Sub-Agenten, Schwarm, Work). Übergeben wird über `AGENTKIT_HOOKS` statt über
-  `CodingAgentConfig`: jeder Bauweg liest dieselbe Umgebung, genau wie bei `AGENTKIT_ALLOW`.
-  Nie aus dem Repository geladen: ein Hook führt Code ohne Rückfrage aus.
+- **Hooks around tools, prompts and sessions** (`src/hooks.rs`, no Python counterpart).
+  Shell commands come from `~/.agentkit/hooks.json` or `--hooks FILE` (`AGENTKIT_HOOKS`).
+  They run without approval, so agentkit never discovers them in a repository.
+  Exit 2 blocks a `pre_tool` call or adds feedback to a `post_tool` result.
+  Each registry keeps its workspace hooks for MCP tools, including those registered by
+  sub-agents and swarm members or added after a toggle. Graph tools use the same hooks.
+  The CLI and TUI also install hooks in demo mode.
+  `strategy::run_user_turn` checks `user_prompt` before a live or cached answer.
+  A rejection or interrupted check keeps the prompt out of the conversation and the
+  persistent REPL history. Only a completed answer triggers `stop`. The work executor
+  clears `Agent::hooks` because work items have no user turns.
+  The executable runs `session_start` and `session_end` in the session workspace
+  (the temporary copy with `--patch`). These events and `stop` only notify.
+  See the [hooks reference](docs/USER_MANUAL.md#hooks) for the event variables.
 - **Background shells** (`src/coding/shells.rs`, opt-in, no Python counterpart). With
   `AGENTKIT_BACKGROUND_SHELLS=1` the coding tools add `shell_start` (a long-running command such
   as a dev server or watcher; returns `shell-N` at once), `shell_output` (running or exit code,
@@ -726,6 +772,30 @@ sonst:
   code (closing that window needs a hand-written `CreateProcess` with
   `PROC_THREAD_ATTRIBUTE_JOB_LIST`). Hooks and `--dry-run`
   treat the three tools like any other coding tool.
+- **Built-in `web_fetch`** (`src/coding/web.rs`, feature `web`, opt-in, no Python counterpart,
+  #270). With `AGENTKIT_WEB_FETCH=1` (or `"web_fetch": true` in config.json; a project `.env`
+  cannot set it) the coding tools add `web_fetch`: one GET of a public `http://`/`https://`
+  URL, returned as text. It goes through the guardrails and the approval like `run_shell`, as
+  the command `web_fetch <url>` (shell separators and `$<>` percent-encoded, so the approval
+  path sees one command with the program `web_fetch`), and is declared destructive, so
+  `--dry-run` blocks it and read-only roles do not get it. SSRF guard: a custom ureq resolver
+  drops every non-public address (loopback, private, link-local incl. cloud metadata, CGN,
+  multicast, documentation and benchmark nets, IPv6 outside `2000::/3`, `2001::/23`,
+  IPv4-mapped/compatible, NAT64, 6to4 forms); ureq connects only to what it returns, also for
+  literal IPs, so DNS rebinding is refused before a connection. Redirects are followed by
+  `web_fetch`, not by ureq: each target is checked again (ureq would send `user:pw@` of a
+  target as Basic auth), only targets on the approved host are followed (at most 5), and a
+  redirect to another host is returned to the model as a note. No proxy from the environment
+  (it would bypass the resolver), no cookies, no credentials. Limits: connect 10 s, 30 s for
+  the whole fetch incl. redirects and body, 35 s overall wait (ureq has no DNS deadline; the
+  stop button ends the wait), 2 MB body after gzip decoding, text cut so the result fits
+  `TRUNCATE_LIMIT` (the agent loop would otherwise cut its middle). Control characters are
+  removed. Shown are only `text/*`, JSON and XML (incl. `+json`/`+xml`); other types give one
+  line with the size.
+  HTML becomes text through a small hand-written converter (`src/coding/web/html.rs`: drops
+  script/style bodies, block elements become lines, links keep their target, common character
+  references decoded); `html2text` would add 15 crates. Every result starts with a line that
+  marks it as untrusted external content. Non-UTF-8 bodies are decoded lossily.
 - **Write sandbox for shell commands** (`src/sandbox.rs`, feature `sandbox`, opt-in with
   `--sandbox` or `AGENTKIT_SANDBOX=1`, Linux only, no Python counterpart, #87). Landlock lets
   the `run_shell` and background-shell children write only beneath the workspace, the
@@ -877,6 +947,7 @@ let mut agent = agentkit::Agent::new(llm, tools);
 ```bash
 cargo test --no-default-features          # Tests ohne Netz/TLS-Abhängigkeiten
 cargo test --no-default-features --features ctxman   # inkl. ctxman-Integration
+cargo test --no-default-features --features web      # web_fetch (offline; local addresses must be refused)
 cargo build                               # mit Feature `openai` (ureq + rustls)
 cargo run --example react_fake --no-default-features
 cargo run --example coding_swarm --no-default-features
@@ -923,8 +994,8 @@ Other options include `-y/--yes` (skip approval prompts), `--steps`, `--no-color
 `-p/--print`, `--mcp-config FILE`, `--mcp NAME` (repeatable), `--no-mcp`,
 `--system TEXT`, `--system-file FILE` and `--profile FILE` (settings for one pipeline stage).
 
-Slash-Befehle in der Session: `/help /clear /reset /plan /tools /skills /agents /export /context /model /compact
-/sessions /rewind /fork /mcp /exit`.
+Slash commands in the session: `/help /clear /reset /plan /tools /skills /agents /export /context /model /compact
+/sessions /rewind /fork /mcp /exit`, plus own commands as `/NAME args` (see "Eigene Befehle").
 `Ctrl-C` bricht die laufende Aufgabe kooperativ ab (zweimal = beenden).
 
 **Konfiguration** (`agentkit config init|path|show|trust`, siehe [`src/config.rs`](src/config.rs)):
@@ -1044,6 +1115,22 @@ Komma-Listen, relative Pfade in `schema` und `system_file` gelten ab der Befehls
 `agentkit run` ohne Namen listet die vorhandenen Befehle. `agentkit run NAME acp` bzw.
 `agentkit run NAME mcp-serve` wendet das Befehlsprofil auch auf diese Server an — so bekommt
 ein Editor einen eigenen Modus.
+
+**In the REPL and TUI** every command with prompt text is also a slash command: `/NAME args`
+sends the text below the frontmatter (or `system`/`system_file`, with the same precedence as
+`agentkit run`) as a task to the running session — as a task, not as the system prompt that
+`agentkit run NAME` makes of it. `$ARGUMENTS` in the text is replaced by `args`; without the
+placeholder, `args` is appended after a blank line. A custom command never approves or discards
+a plan that waits for approval; its prompt counts as a remark on the plan. Only the prompt
+counts: the settings of the frontmatter (`model`, `tools`, `mcp`, …) do not change a running
+session — a command can never widen its tools or approvals halfway through; the session says
+which settings it skipped. They apply with `agentkit run NAME`. A built-in slash command wins
+on a name clash (`/help`, `/undo`, …); the session warns once at start. Commands of enabled
+plugins count as well, with the same precedence as `agentkit run` (own command first); with
+`--tools` they are left out, like everything installed. `/help`, Tab completion and the TUI
+popup list them. A command without prompt text (only settings, like the `coding` plugin's)
+stays `agentkit run NAME` only. The shared rules live in `src/prompt_commands.rs`; loading the
+files is the executable's job.
 
 #### Skills und Plugins installieren: `agentkit skills …`, `agentkit plugins …`
 

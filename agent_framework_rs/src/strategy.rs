@@ -25,7 +25,7 @@ use crate::agent::{
     stopped, Agent, Cancel, Strategy, ABGEBROCHEN, KEINE_ANTWORT, MAX_STEPS_ERREICHT,
 };
 use crate::cli::extract_json;
-use crate::events::{AgentEvent, EventBus, EventData, DONE, FINAL, PLAN, PLANNING};
+use crate::events::{AgentEvent, EventBus, EventData, CANCELLED, DONE, FINAL, PLAN, PLANNING};
 use crate::planning::{PlanningOutput, Step};
 
 /// Parameter der `plan_execute`-Strategie. Alle Werte haben Defaults, ein
@@ -140,13 +140,73 @@ pub(crate) fn is_main_agent(source: &str, task_id: i64) -> bool {
         )
 }
 
-/// Führt `task` gemäß `strategy` aus. Für [`RunStrategy::Direct`] exakt
-/// [`Agent::run_on_bus`] mit leerer `source` — Verhalten wie bisher.
-///
-/// Hat der Agent einen [`crate::TurnContext`], steht dessen Text vor dem
-/// Auftrag. Das ist die eine Stelle, durch die CLI, REPL, TUI und ACP ihre
-/// Nutzer-Aufträge schicken.
+/// Check the user's prompt before adding turn context or running a strategy.
+/// Rejection emits CANCELLED with the reason and a root DONE, then returns
+/// `"(abgebrochen)"` without writing the prompt to conversation history.
+/// Only a completed answer triggers `stop`, after the root DONE.
 pub fn run_with_strategy(
+    agent: &mut Agent,
+    task: &str,
+    bus: &EventBus,
+    task_id: i64,
+    cancel: Option<&Cancel>,
+    strategy: &RunStrategy,
+) -> String {
+    run_user_turn(
+        agent,
+        task,
+        bus,
+        task_id,
+        cancel,
+        TurnSource::Model(*strategy),
+    )
+    .unwrap_or_else(|_| ABGEBROCHEN.to_string())
+}
+
+/// A cached answer still belongs to a user turn and must pass the current policy.
+pub enum TurnSource {
+    Model(RunStrategy),
+    Cached(String),
+}
+
+/// Like [`run_with_strategy`], but returns the prompt hook's reason separately
+/// so frontends can report it and omit rejected input from persistent history.
+/// Model failures retain their usual sentinel values.
+pub fn run_user_turn(
+    agent: &mut Agent,
+    task: &str,
+    bus: &EventBus,
+    task_id: i64,
+    cancel: Option<&Cancel>,
+    source: TurnSource,
+) -> Result<String, String> {
+    let hooks = agent.hooks.clone();
+    if let Some(Err(reason)) = hooks.as_ref().map(|h| h.user_prompt(task, cancel)) {
+        bus.publish(AgentEvent::with_meta(
+            CANCELLED,
+            EventData::Cancelled {
+                where_: reason.clone(),
+            },
+            task_id,
+            String::new(),
+        ));
+        publish_root_done(bus, task_id, None);
+        return Err(reason);
+    }
+    let answer = match source {
+        TurnSource::Model(strategy) => run_strategy(agent, task, bus, task_id, cancel, &strategy),
+        TurnSource::Cached(answer) => {
+            publish_root_done(bus, task_id, Some(&answer));
+            answer
+        }
+    };
+    if let Some(hooks) = hooks.filter(|_| !is_sentinel(&answer) && answer != NO_PLAN) {
+        hooks.stop(&answer);
+    }
+    Ok(answer)
+}
+
+fn run_strategy(
     agent: &mut Agent,
     task: &str,
     bus: &EventBus,
