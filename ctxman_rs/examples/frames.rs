@@ -42,7 +42,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ))?;
 
     // Subagent starten: neuer Frame — alle folgenden Appends landen automatisch darin.
-    let research = session.push_frame("lizenz_recherche");
+    let research = session.push_frame("lizenz_recherche")?;
     session.append_segment(AppendRequest::inline(
         "assistant_msg",
         Some(Role::Assistant),
@@ -55,7 +55,7 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
     ))?;
 
     // Geschachtelter Subagent (LIFO: muss vor `research` gepoppt werden).
-    let detail = session.push_frame("detail_check");
+    let detail = session.push_frame("detail_check")?;
     session.append_segment(AppendRequest::inline(
         "assistant_msg",
         Some(Role::Assistant),

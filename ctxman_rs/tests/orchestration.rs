@@ -391,7 +391,7 @@ fn frame_push_pop_mit_lifo_und_return_segment() {
         .append_segment(AppendRequest::inline("user_msg", Some(Role::User), "Haupt"))
         .unwrap();
 
-    let outer = session.push_frame("research");
+    let outer = session.push_frame("research").unwrap();
     session
         .append_segment(AppendRequest::inline(
             "user_msg",
@@ -399,7 +399,7 @@ fn frame_push_pop_mit_lifo_und_return_segment() {
             "im Frame",
         ))
         .unwrap();
-    let inner = session.push_frame("sub");
+    let inner = session.push_frame("sub").unwrap();
     session
         .append_segment(AppendRequest::inline(
             "assistant_msg",

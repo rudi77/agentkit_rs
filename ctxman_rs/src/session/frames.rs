@@ -21,7 +21,10 @@ pub struct PopOutcome {
 impl ContextSession {
     /// Öffnet einen neuen Frame (Spec §2.5 push): `parent_frame_id` = Stack-Tip (oberster
     /// offener Frame) oder `None` (= Root).
-    pub fn push_frame(&mut self, label: &str) -> Ulid {
+    ///
+    /// Returns `CtxmanError::SessionArchived` on an archived session and changes nothing.
+    pub fn push_frame(&mut self, label: &str) -> Result<Ulid, CtxmanError> {
+        self.ensure_active()?;
         let parent_frame_id = self.tip_frame_id();
         let now = (self.services.clock)();
 
@@ -51,7 +54,7 @@ impl ContextSession {
         // Spec §4.4: context_version genau EINMAL pro Aufruf erhöhen.
         self.session.increment_version(now);
 
-        frame_id
+        Ok(frame_id)
     }
 
     /// Poppt einen Frame (Spec §2.5 pop): Promotion der Frame-Segmente VOR der Eviction
