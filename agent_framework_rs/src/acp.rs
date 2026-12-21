@@ -50,7 +50,7 @@ use crate::events::{AgentEvent, EventBus, EventData, DONE};
 use crate::jsonrpc::{self, Peer, RpcError};
 use crate::memory::truncate;
 use crate::strategy::{
-    is_plan, planned_task, revise_plan_task, run_with_strategy, PlanningParams, RunStrategy,
+    is_plan, planned_task, revise_plan_task, run_user_turn, PlanningParams, RunStrategy, TurnSource,
 };
 
 /// Protokollversion (ACP zählt ganzzahlig).
@@ -469,11 +469,32 @@ fn run_prompt(
         let (wire, sid) = (wire.clone(), sid.to_string());
         std::thread::spawn(move || forward_events(events, &wire, &sid))
     };
-    let final_ = run_with_strategy(agent, task, &bus, -1, Some(cancel), strategy);
+    let result = run_user_turn(
+        agent,
+        task,
+        &bus,
+        -1,
+        Some(cancel),
+        TurnSource::Model(*strategy),
+    );
     // Der Bus muss weg, sonst endet der Weiterleiter nie, falls das Root-DONE
     // ausbleibt (siehe `EventBus::subscribe`).
     drop(bus);
     let letzter_fehler = forward.join().unwrap_or_default();
+    let final_ = match result {
+        Ok(answer) => answer,
+        Err(reason) => {
+            wire.notify(
+                "session/update",
+                json!({
+                    "sessionId": sid,
+                    "update": {"sessionUpdate": "agent_message_chunk",
+                               "content": {"type": "text", "text": reason}}
+                }),
+            );
+            return Ok(("cancelled", crate::agent::ABGEBROCHEN.into()));
+        }
+    };
     let stop = match final_.as_str() {
         "(abgebrochen)" => "cancelled",
         "(max_steps erreicht)" => "max_turn_requests",
@@ -533,6 +554,14 @@ fn forward_events_with_heartbeat(
             Err(RecvTimeoutError::Disconnected) => break,
         };
         let src = ev.source.as_str();
+        if let Some(t) = ev.thinking_text() {
+            if crate::strategy::is_main_agent(src, ev.task_id) {
+                update(
+                    json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": t}}),
+                );
+            }
+            continue;
+        }
         match &ev.data {
             // Nur der Haupt-Agent spricht in den Chat; Helfer erscheinen über
             // ihre Tool-Aufrufe.
@@ -651,7 +680,7 @@ fn tool_call_id(ev: &AgentEvent) -> String {
 
 /// Eine Zeile für den Editor: Werkzeug und sein wichtigstes Argument.
 fn tool_title(source: &str, name: &str, args: &Value) -> String {
-    let haupt = ["command", "path", "pattern", "query", "name"]
+    let haupt = ["command", "path", "pattern", "query", "name", "url"]
         .iter()
         .find_map(|k| args[k].as_str())
         .map(|v| format!(": {}", truncate(v, 80)))
@@ -668,7 +697,8 @@ fn tool_kind(name: &str) -> &'static str {
     match name {
         "read_file" | "read_pdf" | "list_files" | "git_status" | "git_diff" | "git_log"
         | "git_show" | "read_skill" | "list_skills" | "recall" => "read",
-        "grep" | "glob_files" => "search",
+        "grep" | "glob_files" | "repo_map" => "search",
+        "web_fetch" => "fetch",
         "write_file" | "edit_file" => "edit",
         "run_shell" | "shell_start" => "execute",
         "update_plan" => "think",
@@ -748,6 +778,39 @@ mod tests {
         fn flush(&mut self) -> std::io::Result<()> {
             Ok(())
         }
+    }
+
+    #[test]
+    fn rejected_prompt_sends_the_reason_before_returning_cancelled() {
+        let (output, messages) = channel();
+        let wire = Arc::new(Wire::new(Mitschnitt(output, Arc::default())));
+        let mut agent = Agent::builder(Arc::new(FakeLlm::new(vec![]))).build();
+        let hooks =
+            crate::Hooks::from_json(r#"{"user_prompt":[{"command":"echo refused; exit 2"}]}"#)
+                .unwrap();
+        agent.hooks = Some(crate::WorkspaceHooks::new(
+            Arc::new(hooks),
+            &std::env::temp_dir(),
+        ));
+        let (stop, _) = run_prompt(
+            &mut agent,
+            "hello\0world",
+            "session-a",
+            &new_cancel(),
+            &RunStrategy::default(),
+            &wire,
+        )
+        .unwrap();
+        assert_eq!(stop, "cancelled");
+        let message = messages.try_recv().unwrap();
+        assert_eq!(message["method"], "session/update");
+        assert_eq!(message["params"]["sessionId"], "session-a");
+        let update = &message["params"]["update"];
+        assert_eq!(update["sessionUpdate"], "agent_message_chunk");
+        assert!(update["content"]["text"]
+            .as_str()
+            .unwrap()
+            .contains("refused"));
     }
 
     // Bound the test itself in case a request starts waiting indefinitely again.
@@ -1307,6 +1370,87 @@ mod tests {
         assert_eq!(updates[1]["sessionUpdate"], "tool_call_update");
         assert_eq!(updates[1]["toolCallId"], "t1");
         assert_eq!(updates[1]["status"], "failed");
+    }
+
+    #[test]
+    fn plan_execute_forwards_phase_thinking_and_only_the_final_answer() {
+        let (tx, rx) = channel::<Value>();
+        let wire = Arc::new(Wire::new(Mitschnitt(tx, Arc::default())));
+        let llm = FakeLlm::new(vec![
+            vec![Chunk::thinking("plan"), Chunk::text(r#"["inspect"]"#)],
+            vec![Chunk::thinking("step"), Chunk::text("notes")],
+            vec![Chunk::thinking("reflect"), Chunk::text("ERLEDIGT")],
+            vec![Chunk::thinking("summarize"), Chunk::text("answer")],
+        ]);
+        let mut agent = Agent::new(Arc::new(llm), ToolRegistry::new());
+        run_prompt(
+            &mut agent,
+            "inspect",
+            "s1",
+            &new_cancel(),
+            &RunStrategy::PlanExecute(Default::default()),
+            &wire,
+        )
+        .unwrap();
+        let chunks: Vec<_> = rx
+            .try_iter()
+            .filter_map(|m| {
+                let update = &m["params"]["update"];
+                let text = update["content"]["text"].as_str()?;
+                Some(json!([update["sessionUpdate"], text]))
+            })
+            .collect();
+        assert_eq!(
+            chunks,
+            [
+                json!(["agent_thought_chunk", "plan"]),
+                json!(["agent_thought_chunk", "step"]),
+                json!(["agent_thought_chunk", "reflect"]),
+                json!(["agent_thought_chunk", "summarize"]),
+                json!(["agent_message_chunk", "answer"]),
+            ]
+        );
+    }
+
+    /// The main agent's thinking goes to the editor as `agent_thought_chunk`;
+    /// a helper's thinking stays out of the chat, like its text.
+    #[test]
+    fn thinking_becomes_agent_thought_chunk() {
+        let (aus_tx, aus_rx) = channel::<Value>();
+        let wire = Arc::new(Wire::new(Mitschnitt(aus_tx, Arc::default())));
+        let bus = EventBus::new();
+        let events = bus.subscribe();
+        let forward = {
+            let wire = wire.clone();
+            std::thread::spawn(move || {
+                forward_events_with_heartbeat(events, &wire, "s1", Duration::from_secs(60))
+            })
+        };
+        let thinking = |t: &str| EventData::thinking_delta(t.into());
+        bus.publish(AgentEvent::new(
+            crate::events::THINKING_DELTA,
+            thinking("hm"),
+        ));
+        bus.publish(AgentEvent::with_meta(
+            crate::events::THINKING_DELTA,
+            thinking("helper"),
+            -1,
+            "explorer:a".into(),
+        ));
+        bus.publish(AgentEvent::new(DONE, EventData::Done));
+        drop(bus);
+        assert_eq!(forward.join().unwrap(), None);
+
+        let updates: Vec<Value> = aus_rx
+            .try_iter()
+            .map(|m| m["params"]["update"].clone())
+            .collect();
+        assert_eq!(
+            updates,
+            [
+                json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": "hm"}})
+            ]
+        );
     }
 
     /// Ausgabe, die der Test als rohe Zeilen mitliest (inkl. `\n`) — für den

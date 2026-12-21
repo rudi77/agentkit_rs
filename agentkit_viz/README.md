@@ -35,6 +35,10 @@ cargo build --manifest-path agentkit_app/Cargo.toml --features "viz work"
 | **Graph** | `GraphStore::open_read_only` + `export` — Knoten = Entities, Kanten = Claims, Filter nach Ebene/Scope/Status, Klick auf eine Kante zeigt die Provenance (Feature `graph`) |
 | **Work** | `WorkStore::open_read_only` — sperrfrei, ohne jede Schreibwirkung (Feature `work`) |
 
+The timeline and per-agent history label `thinking_delta` events as `thinking`.
+These trace entries may include sensitive reasoning from any agent. They stay
+separate from the answer when the viewer reconstructs the conversation.
+
 ## Sicherheit
 
 Ein Trace enthält **alles**, was der Agent gelesen und geschrieben hat:

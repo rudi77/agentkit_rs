@@ -48,12 +48,14 @@ pub mod events;
 pub mod hooks;
 mod jsonrpc;
 pub mod llm;
+pub mod lsp;
 pub mod mcp;
 #[cfg(feature = "mcp-http")]
 mod mcp_http;
 pub mod mcp_server;
 pub mod memory;
 pub mod planning;
+pub mod prompt_commands;
 pub mod roles;
 pub mod sandbox;
 pub mod schema;
@@ -74,12 +76,12 @@ pub use agent::{
     new_cancel, to_assistant_dict, Agent, AgentBuilder, Cancel, FactListener, RewindOutcome,
     RunHandle, SessionEndFn, Strategy, TurnContext, DELEGATE_NUDGE, PLAN_PREAMBLE, REACT_PREAMBLE,
 };
-pub use hooks::{Hooks, HOOKS_ENV};
+pub use hooks::{Hooks, WorkspaceHooks, HOOKS_ENV};
 pub use strategy::{
     is_plan, plan_reply, planned_task, revise_plan_task, run_strategy_from_str, run_with_strategy,
     PlanExecuteParams, PlanReply, PlanningParams, RunStrategy, NO_PLAN, PLAN_REPLY_HINT,
 };
-pub use tools::{is_likely_destructive, ToolEffect, ToolFn, ToolRegistry};
+pub use tools::{is_likely_destructive, ContextReset, ToolEffect, ToolFn, ToolRegistry};
 
 // CLI-Adapter: Unix-Pipe-Bausteine (Exit-Codes, Format, Stream-/JSON-Helfer).
 pub use cli::{
@@ -89,7 +91,7 @@ pub use cli::{
 };
 
 // LLM
-pub use llm::{Chunk, Delta, Llm, Message, SwitchLlm, ToolCallDelta, Usage};
+pub use llm::{Chunk, Delta, Llm, Message, MeteredReply, SwitchLlm, ToolCallDelta, Usage};
 
 // Memory
 pub use memory::{count_tokens_text, one_line, truncate, LongTermMemory, ShortTermMemory};
@@ -106,12 +108,17 @@ pub use planning::{Plan, PlanningOutput, PlanningStep, Step};
 #[cfg(feature = "pdf")]
 pub use coding::extract_pdf_text;
 pub use coding::{
-    coding_system, purge_checkpoints, purge_workspace_checkpoints, ApproveFn, CodingTools,
-    Guardrails, CODING_TOKEN_BUDGET, HELPER_TOKEN_BUDGET, READ_ONLY_TOOLS,
+    coding_system, purge_checkpoints, purge_workspace_checkpoints, without_nested_instructions,
+    ApproveFn, CodingTools, Guardrails, CODING_TOKEN_BUDGET, HELPER_TOKEN_BUDGET, READ_ONLY_TOOLS,
 };
 
 // Skills
 pub use skills::{body_after_frontmatter, parse_frontmatter, SkillInfo, Skills, SKILL_SYSTEM};
+
+// Custom slash commands of REPL and TUI
+pub use prompt_commands::{
+    drop_shadowed, find_prompt_command, plan_reply_to, printable_line, PromptCommand,
+};
 
 // Sub-Agent-Rollen + task-Tool (Claude-Code-Stil)
 pub use roles::{
@@ -126,7 +133,8 @@ pub use app::{
     fmt_usage, init_project_instructions, klaere_projekt_allow, load_dotenv,
     load_project_instructions, load_project_instructions_in, plan_with_bus_updates, render_steps,
     trust_project_allow_in, CodingAgentConfig, ContextReport, ContextSegment, ExtraToolCtx,
-    ExtraTools, InitOutcome, ProjectInstructions, SessionMode, PROJECT_INSTRUCTIONS,
+    ExtraTools, InitOutcome, ProjectInstructions, SessionMode, NESTED_INSTRUCTIONS_ENV,
+    PROJECT_INSTRUCTIONS,
 };
 
 // Benutzer-Konfiguration (~/.agentkit/config.json)
@@ -138,9 +146,10 @@ pub use config::{
 
 // Events
 pub use events::{
-    connect_retry_line, AgentEvent, EventBus, EventData, BACKGROUND_RESULT, CANCELLED,
-    CONNECT_RETRY, CONTEXT_SNAPSHOT, CTX_EVENTS, DONE, ERROR, FINAL, PLAN, PLANNING, STEP,
-    STRUCTURED, TEXT_DELTA, TOKEN_USAGE, TOOL_CALL, TOOL_RESULT,
+    connect_retry_line, model_fallback_line, AgentEvent, EventBus, EventData, BACKGROUND_RESULT,
+    CANCELLED, CONNECT_RETRY, CONTEXT_SNAPSHOT, CTX_EVENTS, DONE, ERROR, FINAL, MODEL_FALLBACK,
+    PLAN, PLANNING, STEP, STRUCTURED, TEXT_DELTA, THINKING_DELTA, TOKEN_USAGE, TOOL_CALL,
+    TOOL_RESULT,
 };
 
 // Trace — der Ereignisstrom eines Laufs als NDJSON (`--trace DIR`)
@@ -149,7 +158,7 @@ pub use trace::TraceWriter;
 // MCP
 pub use mcp::{
     discover_mcp_config, load_mcp_config, mcp_prefix, mcp_tools_to_schemas, tool_count_label,
-    user_mcp_config, MCPClient, McpHub, McpServer, McpServerSpec, ToolResultListener,
+    user_mcp_config, MCPClient, McpHub, McpRetry, McpServer, McpServerSpec, ToolResultListener,
 };
 
 #[cfg(feature = "openai")]

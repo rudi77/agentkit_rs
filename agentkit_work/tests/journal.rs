@@ -1075,3 +1075,74 @@ fn a_compacted_journal_reopens_to_the_same_state() {
 
     std::fs::remove_dir_all(&dir).ok();
 }
+
+#[test]
+#[ignore = "manual release benchmark, see README"]
+fn work_state_clone_and_event_append() {
+    use std::hint::black_box;
+    use std::time::{Duration, Instant};
+
+    const WARMUP: u64 = 50;
+    const SAMPLES: u64 = 501;
+
+    fn percentiles(times: &mut [Duration]) -> (f64, f64) {
+        times.sort_unstable();
+        let micros = |i: usize| times[i].as_secs_f64() * 1e6;
+        (micros(times.len() / 2), micros(times.len() * 95 / 100))
+    }
+
+    println!("items | clone p50 / p95 (us) | submit p50 / p95 (us) | clone / submit (p50)");
+    for size in [10, 100, 1_000] {
+        let dir = tmp_dir("clone_and_append");
+        let store = store_with_running_item(&dir);
+        for i in 2..=size {
+            store
+                .submit(WorkEvent::WorkItemCreated {
+                    item: item(&format!("W-{i}"), i),
+                })
+                .unwrap();
+        }
+        let lines = store.journal_lines().unwrap();
+        // Run submits first so a standalone clone and drop cannot prime
+        // the cache or allocator immediately before each measured submit.
+        let mut submits = Vec::with_capacity(SAMPLES as usize);
+        for at_ms in 1..=WARMUP + SAMPLES {
+            // A heartbeat changes the state without growing any map.
+            let event = WorkEvent::LeaseRenewed {
+                item: "W-1".into(),
+                attempt: "A-1".into(),
+                lease_expires_ms: 999_999_999 + at_ms,
+                at_ms,
+            };
+            let start = Instant::now();
+            store.submit(event).unwrap();
+            let submit_time = start.elapsed();
+            if at_ms > WARMUP {
+                submits.push(submit_time);
+            }
+        }
+        let current = store.snapshot();
+        assert_eq!(current.items.len() as u64, size);
+        assert_eq!(store.journal_lines(), Some(lines + WARMUP + SAMPLES));
+
+        let mut clones = Vec::with_capacity(SAMPLES as usize);
+        for sample in 1..=WARMUP + SAMPLES {
+            let start = Instant::now();
+            let copy = black_box((*current).clone());
+            let clone_time = start.elapsed();
+            drop(copy);
+            if sample > WARMUP {
+                clones.push(clone_time);
+            }
+        }
+        drop(store);
+        std::fs::remove_dir_all(&dir).unwrap();
+
+        let (clone, clone_p95) = percentiles(&mut clones);
+        let (submit, submit_p95) = percentiles(&mut submits);
+        println!(
+            "{size:>5} | {clone:>8.2} / {clone_p95:>7.2} | {submit:>9.2} / {submit_p95:>7.2} | {:>5.1}%",
+            100.0 * clone / submit
+        );
+    }
+}

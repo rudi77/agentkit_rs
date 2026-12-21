@@ -44,6 +44,10 @@ impl Transcript {
         self.lines.get_mut(i)
     }
 
+    pub(crate) fn last_mut(&mut self) -> Option<&mut Line<'static>> {
+        self.get_mut(self.lines.len().checked_sub(1)?)
+    }
+
     /// Wraps the lines that have no cached row count at `width` yet (all of
     /// them after a width change) and returns the running row counts.
     pub(crate) fn layout(&mut self, width: u16) -> &[usize] {
@@ -299,6 +303,18 @@ mod tests {
         app.detail_lines.clear();
         app.details = false;
         assert_window_matches_full(&mut app, 23, 7);
+    }
+
+    #[test]
+    fn streaming_thinking_rewraps_the_last_detail_line() {
+        let mut app = app();
+        app.show_welcome = false;
+        app.details = true;
+        app.follow = true;
+        app.stream_thinking("first line\nshort");
+        assert_window_matches_full(&mut app, 20, 2);
+        app.stream_thinking(&" more".repeat(12));
+        assert_window_matches_full(&mut app, 20, 2);
     }
 
     #[test]
