@@ -1,16 +1,20 @@
 //! Selbst-Update der installierten Executable (`agentkit --upgrade [VERSION]`).
 //!
-//! Die Domäne (Asset-Auswahl, Versions-Vergleich, URL-Bau, Orchestrierung) ist
-//! IMMER kompiliert — nur `std` + `serde_json`, kein Feature-Gate — damit sie
-//! offline und ohne das `upgrade`-Feature testbar bleibt. Nur der echte
-//! HTTP-Adapter ([`UreqNetz`]) hängt hinter dem Feature `upgrade`.
+//! The domain (asset choice, version comparison, URL building, `SHA256SUMS`
+//! parsing, orchestration) is ALWAYS compiled — only `std` + `serde_json`, no
+//! feature gate — so it stays testable offline and without the `upgrade`
+//! feature. Only the real HTTP adapter ([`UreqNetz`]) and the SHA-256
+//! computation ([`sha256_hex`], crate `sha2`) depend on the `upgrade` feature.
 //!
-//! Sicherheitsanker: GitHub veröffentlicht keine Prüfsummen zu den Release-
-//! Assets. Vertrauensanker sind deshalb ausschließlich TLS + die Domains
-//! `github.com`/`api.github.com` — [`download_url`] und [`latest_api_url`]
-//! bauen die URL selbst aus [`REPO`]/Tag/Asset zusammen; die
-//! `browser_download_url` aus dem Release-JSON wird bewusst NIE übernommen,
-//! sonst könnte eine manipulierte API-Antwort den Download umleiten.
+//! Trust anchors: TLS, the domains `github.com`/`api.github.com`, and the
+//! release's `SHA256SUMS`. [`download_url`] and [`latest_api_url`] build the
+//! URL from [`REPO`]/tag/asset themselves; the `browser_download_url` from the
+//! release JSON is deliberately NEVER used, otherwise a tampered API response
+//! could redirect the download. The download is checked against `SHA256SUMS`
+//! before it is written, run or installed ([`erwartete_pruefsumme`]); the
+//! check is strict: no file, no entry, a malformed entry or a mismatch abort
+//! the upgrade. The file lives in the same release as the binary, so it guards
+//! against a corrupted or tampered download, not against a compromised release.
 
 use std::path::{Path, PathBuf};
 
@@ -448,6 +452,76 @@ pub fn ersetze_binary(ziel: &Path, tmp: &Path) -> std::io::Result<Option<PathBuf
     }
 }
 
+/// Name of the checksum file every release carries (`sha256sum` format, see
+/// `.github/workflows/release.yml`, step "Generate SHA256SUMS").
+pub const CHECKSUM_DATEI: &str = "SHA256SUMS";
+
+/// Reads the expected SHA-256 of `asset` from a `SHA256SUMS` body.
+///
+/// Same rules as `action.yml` and `scripts/agentkit_setup.ps1`: one entry per
+/// line, `<hash> <name>` or `<hash> *<name>` (`sha256sum` text/binary mode),
+/// the name must match exactly, the first entry wins. Unlike those two, an
+/// entry for `asset` whose hash is not exactly 64 hex characters is an error
+/// rather than skipped — the result is the same (abort), the message is clearer.
+/// Lines naming other assets are not checked: they are none of our business.
+pub fn erwartete_pruefsumme(sums: &str, asset: &str) -> Result<String, String> {
+    for zeile in sums.lines() {
+        let Some((hash, rest)) = zeile.trim().split_once(' ') else {
+            continue;
+        };
+        let name = rest
+            .strip_prefix(' ')
+            .or_else(|| rest.strip_prefix('*'))
+            .unwrap_or(rest);
+        if name != asset {
+            continue;
+        }
+        if hash.len() != 64 || !hash.chars().all(|c| c.is_ascii_hexdigit()) {
+            return Err(format!(
+                "{CHECKSUM_DATEI} of the release has a malformed entry for {asset} \
+                 (expected 64 hex characters)."
+            ));
+        }
+        return Ok(hash.to_ascii_lowercase());
+    }
+    Err(format!(
+        "{CHECKSUM_DATEI} of the release has no entry for {asset}."
+    ))
+}
+
+/// SHA-256 of `bytes` as lowercase hex.
+#[cfg(feature = "upgrade")]
+fn sha256_hex(bytes: &[u8]) -> Result<String, String> {
+    use sha2::Digest;
+    Ok(format!("{:x}", sha2::Sha256::digest(bytes)))
+}
+
+/// Without the `upgrade` feature nothing calls [`fuehre_upgrade_aus`]; should
+/// that change, the strict policy still holds: no hash, no upgrade.
+#[cfg(not(feature = "upgrade"))]
+fn sha256_hex(_bytes: &[u8]) -> Result<String, String> {
+    Err("This build has no SHA-256 support (feature `upgrade`).".to_string())
+}
+
+/// Checks `bytes` against the release's `SHA256SUMS`. Strict (decided on
+/// issue #61): a missing file, a missing or malformed entry and a mismatch all
+/// abort — an unverified binary is never run or installed.
+fn pruefe_pruefsumme(netz: &dyn Netz, tag: &str, asset: &str, bytes: &[u8]) -> Result<(), String> {
+    let abbruch = "Upgrade aborted; the running binary is unchanged.";
+    let url = download_url(REPO, tag, CHECKSUM_DATEI);
+    let sums = netz
+        .text(&url)
+        .map_err(|e| format!("Could not fetch {CHECKSUM_DATEI} of {tag}: {e}. {abbruch}"))?;
+    let erwartet = erwartete_pruefsumme(&sums, asset).map_err(|e| format!("{e} {abbruch}"))?;
+    let tatsaechlich = sha256_hex(bytes).map_err(|e| format!("{e} {abbruch}"))?;
+    if tatsaechlich != erwartet {
+        return Err(format!(
+            "Checksum mismatch for {asset} (expected {erwartet}, got {tatsaechlich}). {abbruch}"
+        ));
+    }
+    Ok(())
+}
+
 /// Obergrenze für einen Release-Asset-Download — ein Vielfaches der
 /// tatsächlichen Binary-Größe, reine Absicherung gegen eine verunglückte
 /// Antwort. [`UreqNetz`] begrenzt damit schon beim Lesen der Antwort, statt
@@ -478,13 +552,15 @@ fn uebernimm_rechte(alt: &Path, neu: &Path) -> Result<(), String> {
         .map_err(|e| format!("Berechtigungen von {} nicht setzbar: {e}", neu.display()))
 }
 
-/// Orchestriert das gesamte Upgrade: Asset wählen, Ziel-Tag auflösen,
-/// herunterladen, verifizieren, ersetzen.
+/// Orchestrates the whole upgrade: choose the asset, resolve the target tag,
+/// download, check the checksum, verify, replace.
 ///
-/// Bei [`Entscheidung::Aktuell`] wird gar nicht erst heruntergeladen. Die
-/// Verifikation läuft über `<tmp> --version`, BEVOR die laufende Binary
-/// angetastet wird — schlägt sie fehl, bleibt die laufende Binary
-/// unverändert und die temporäre Datei wird gelöscht.
+/// With [`Entscheidung::Aktuell`] nothing is downloaded. The download is
+/// checked against the release's `SHA256SUMS` before it is written to disk
+/// (see [`pruefe_pruefsumme`]); any failure there aborts with the running
+/// binary untouched. Then `<tmp> --version` verifies the file BEFORE the
+/// running binary is touched — if that fails, the running binary stays
+/// unchanged and the temporary file is deleted.
 pub fn fuehre_upgrade_aus(
     gewuenscht: Option<&str>,
     netz: &dyn Netz,
@@ -548,6 +624,11 @@ pub fn fuehre_upgrade_aus(
             bytes.len()
         ));
     }
+
+    // Before anything touches the disk: an unverified download is never
+    // written, run (`--version` below) or installed.
+    eprintln!("Checking {asset} against {CHECKSUM_DATEI} …");
+    pruefe_pruefsumme(netz, &ziel_tag_str, asset, &bytes)?;
 
     let eltern = eigener_pfad
         .parent()
@@ -1249,5 +1330,156 @@ mod tests {
         assert_eq!(modus, 0o700);
 
         std::fs::remove_dir_all(alt.parent().unwrap()).ok();
+    }
+
+    // ------------------------------------------------------------ SHA256SUMS
+
+    const ASSET: &str = "agentkit-cli-linux-x86_64";
+
+    /// A release as the network shows it: the asset, and `SHA256SUMS` if the
+    /// release has one. Records every URL so a test can prove the checksum
+    /// file was asked for.
+    struct ReleaseNetz {
+        asset: Vec<u8>,
+        sums: Option<String>,
+        aufrufe: std::cell::RefCell<Vec<String>>,
+    }
+
+    impl ReleaseNetz {
+        fn neu(sums: Option<String>) -> Self {
+            ReleaseNetz {
+                // Above `MIN_GROESSE`, but not an executable.
+                asset: vec![0u8; 2048],
+                sums,
+                aufrufe: std::cell::RefCell::new(Vec::new()),
+            }
+        }
+    }
+
+    impl Netz for ReleaseNetz {
+        fn text(&self, url: &str) -> Result<String, String> {
+            self.aufrufe.borrow_mut().push(url.to_string());
+            if url.ends_with("/SHA256SUMS") {
+                return self.sums.clone().ok_or_else(|| "HTTP 404".to_string());
+            }
+            Err(format!("unexpected text() call: {url}"))
+        }
+        fn bytes(&self, url: &str) -> Result<Vec<u8>, String> {
+            self.aufrufe.borrow_mut().push(url.to_string());
+            Ok(self.asset.clone())
+        }
+    }
+
+    /// Runs an upgrade to an explicit version against `netz` and returns the
+    /// error plus whether the install directory still holds only the running
+    /// binary, unchanged (no temporary file was left, nothing was replaced).
+    fn upgrade_gegen(netz: &ReleaseNetz) -> (String, bool) {
+        let ziel = tmp_pfad("laufend.bin");
+        std::fs::write(&ziel, b"unveraendert").unwrap();
+        let fehler = fuehre_upgrade_aus(Some("9.9.9"), netz, &ziel, false, "linux", "x86_64")
+            .expect_err("the fake asset is no executable, the upgrade must fail");
+        let dir = ziel.parent().unwrap();
+        let eintraege = std::fs::read_dir(dir).unwrap().count();
+        let unberuehrt = eintraege == 1 && std::fs::read(&ziel).unwrap() == b"unveraendert";
+        std::fs::remove_dir_all(dir).ok();
+        (fehler, unberuehrt)
+    }
+
+    #[cfg(feature = "upgrade")]
+    fn sha256_von(bytes: &[u8]) -> String {
+        sha256_hex(bytes).unwrap()
+    }
+
+    /// A matching entry lets the upgrade go on to the `--version` check — the
+    /// checksum file was fetched from the same release and passed.
+    #[cfg(feature = "upgrade")]
+    #[test]
+    fn pruefsumme_passt_und_das_upgrade_geht_weiter() {
+        let hash = sha256_von(&[0u8; 2048]);
+        let netz = ReleaseNetz::neu(Some(format!(
+            "{}  agentkit-linux-x86_64\n{hash}  {ASSET}\n",
+            "0".repeat(64)
+        )));
+
+        let (fehler, unberuehrt) = upgrade_gegen(&netz);
+
+        assert!(
+            fehler.contains("Verifikation fehlgeschlagen"),
+            "expected to reach the --version check: {fehler}"
+        );
+        assert!(unberuehrt);
+        assert!(netz.aufrufe.borrow().contains(&format!(
+            "https://github.com/{REPO}/releases/download/v9.9.9/SHA256SUMS"
+        )));
+    }
+
+    /// A wrong hash aborts before the download is written or run.
+    #[cfg(feature = "upgrade")]
+    #[test]
+    fn pruefsumme_falsch_bricht_vor_dem_ausfuehren_ab() {
+        let falsch = sha256_von(b"another file");
+        let netz = ReleaseNetz::neu(Some(format!("{falsch} *{ASSET}\n")));
+
+        let (fehler, unberuehrt) = upgrade_gegen(&netz);
+
+        assert!(fehler.contains("Checksum mismatch"), "message: {fehler}");
+        assert!(unberuehrt, "nothing may be written or replaced");
+    }
+
+    /// Strict policy: a release without `SHA256SUMS` is not installed.
+    #[test]
+    fn fehlende_sha256sums_brechen_ab() {
+        let (fehler, unberuehrt) = upgrade_gegen(&ReleaseNetz::neu(None));
+
+        assert!(
+            fehler.contains("Could not fetch SHA256SUMS"),
+            "message: {fehler}"
+        );
+        assert!(unberuehrt);
+    }
+
+    /// `SHA256SUMS` that lists other assets only does not cover ours.
+    #[test]
+    fn asset_fehlt_in_sha256sums_bricht_ab() {
+        let netz = ReleaseNetz::neu(Some(format!("{}  agentkit-linux-x86_64\n", "a".repeat(64))));
+
+        let (fehler, unberuehrt) = upgrade_gegen(&netz);
+
+        assert!(fehler.contains("no entry for"), "message: {fehler}");
+        assert!(unberuehrt);
+    }
+
+    /// An entry for our asset whose hash is not 64 hex characters aborts.
+    #[test]
+    fn kaputter_eintrag_in_sha256sums_bricht_ab() {
+        let netz = ReleaseNetz::neu(Some(format!("{}  {ASSET}\n", "g".repeat(64))));
+
+        let (fehler, unberuehrt) = upgrade_gegen(&netz);
+
+        assert!(fehler.contains("malformed entry"), "message: {fehler}");
+        assert!(unberuehrt);
+    }
+
+    /// The parser follows `sha256sum`: text and binary mode, CRLF, exact name
+    /// (a longer name containing ours is not ours), first entry wins, case of
+    /// the hash does not matter.
+    #[test]
+    fn erwartete_pruefsumme_liest_das_sha256sum_format() {
+        let a = "a".repeat(64);
+        let b = "B".repeat(64);
+        assert_eq!(
+            erwartete_pruefsumme(&format!("{a}  x\r\n"), "x"),
+            Ok(a.clone())
+        );
+        assert_eq!(
+            erwartete_pruefsumme(&format!("{a} *x\n"), "x"),
+            Ok(a.clone())
+        );
+        assert_eq!(
+            erwartete_pruefsumme(&format!("{b}  x\n{a}  x\n"), "x"),
+            Ok(b.to_ascii_lowercase())
+        );
+        assert!(erwartete_pruefsumme(&format!("{a}  x.exe\n"), "x").is_err());
+        assert!(erwartete_pruefsumme("", "x").is_err());
     }
 }
