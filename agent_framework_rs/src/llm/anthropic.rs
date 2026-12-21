@@ -66,13 +66,13 @@ pub struct AnthropicLlm {
     output_format: Option<Value>,
     /// Adaptives Denken anfordern? Aus für Modelle, die es nicht kennen (Haiku).
     thinking: bool,
-    /// Die Original-Content-Blöcke der Antworten, die Denk-Blöcke enthielten —
-    /// Schlüssel ist der [`fingerprint`] der Assistant-Nachricht, wie sie im
-    /// Verlauf steht. `Arc`, weil Sub-Agenten dasselbe LLM teilen und ihre
-    /// Streams auf eigenen Threads laufen.
+    /// The original content blocks of the answers that contained thinking
+    /// blocks, keyed by the [`fingerprint`] of the assistant message as it
+    /// stands in the history (per turn, see there). `Arc`, because sub-agents
+    /// share the same LLM and their streams run on their own threads.
     ///
-    /// Wächst mit der Sitzung (eine Antwort je Eintrag); das ist dieselbe
-    /// Größenordnung wie der Verlauf selbst und endet mit dem Prozess.
+    /// Grows with the session (one entry per answer); that is the same order
+    /// of magnitude as the history itself and ends with the process.
     replay: Arc<Mutex<HashMap<String, Value>>>,
     agent: ureq::Agent,
 }
@@ -178,14 +178,18 @@ impl Llm for AnthropicLlm {
 
     fn complete(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<Message, String> {
         let body = self.body(messages, tools, false);
-        let resp = self.request().send_json(body).map_err(describe_error)?;
+        let resp = crate::agent::retry_request(crate::agent::DEFAULT_RETRY_BACKOFF_MS, || {
+            self.request()
+                .send_json(body.clone())
+                .map_err(describe_error)
+        })?;
         let v: Value = resp.into_json().map_err(|e| e.to_string())?;
         if v["stop_reason"] == "refusal" {
             return Err(refusal_error(&v["stop_details"]));
         }
         let blocks = v["content"].as_array().cloned().unwrap_or_default();
         let (text, tool_calls) = openai_view(&blocks);
-        remember_blocks(&self.replay, &blocks);
+        remember_blocks(&self.replay, assistant_turn(messages), &blocks);
         Ok(Message {
             content: Some(text),
             tool_calls,
@@ -198,6 +202,7 @@ impl Llm for AnthropicLlm {
         let lines = BufReader::new(resp.into_reader()).lines();
         let mut state = StreamState {
             replay: self.replay.clone(),
+            turn: assistant_turn(messages),
             ..StreamState::default()
         };
         Ok(sse_event_stream(
@@ -221,10 +226,10 @@ impl Llm for AnthropicLlm {
     }
 }
 
-/// Merkt sich die Original-Blöcke einer Antwort — aber nur, wenn Denk-Blöcke
-/// darin stecken. Ohne sie ist die Rückübersetzung aus dem Verlauf verlustfrei,
-/// und der Eintrag wäre nur Speicher.
-fn remember_blocks(replay: &Mutex<HashMap<String, Value>>, blocks: &[Value]) {
+/// Remembers the original blocks of the answer to turn `turn` — but only if
+/// they contain thinking blocks. Without them the translation back from the
+/// history is lossless, and the entry would only cost memory.
+fn remember_blocks(replay: &Mutex<HashMap<String, Value>>, turn: usize, blocks: &[Value]) {
     let denkt = blocks
         .iter()
         .any(|b| matches!(b["type"].as_str(), Some("thinking" | "redacted_thinking")));
@@ -232,22 +237,39 @@ fn remember_blocks(replay: &Mutex<HashMap<String, Value>>, blocks: &[Value]) {
         return;
     }
     let (text, tool_calls) = openai_view(blocks);
-    let key = fingerprint(&text, tool_calls.iter().filter_map(|tc| tc["id"].as_str()));
+    let key = fingerprint(
+        turn,
+        &text,
+        tool_calls.iter().filter_map(|tc| tc["id"].as_str()),
+    );
     replay
         .lock()
         .unwrap()
         .insert(key, Value::Array(blocks.to_vec()));
 }
 
-/// Schlüssel, unter dem eine Antwort im Verlauf wiedergefunden wird: die IDs
-/// ihrer Tool-Aufrufe (eindeutig je Aufruf), sonst ihr Text.
-fn fingerprint<'a>(text: &str, tool_ids: impl Iterator<Item = &'a str>) -> String {
+/// Key under which an answer is found again in the history: the IDs of its tool
+/// calls (unique per call), otherwise its turn and its text. The text alone
+/// cannot tell two turns with the same answer apart ("Done."): the later one
+/// overwrote the earlier entry, and the earlier turn went out with the later
+/// turn's thinking blocks.
+fn fingerprint<'a>(turn: usize, text: &str, tool_ids: impl Iterator<Item = &'a str>) -> String {
     let ids: Vec<&str> = tool_ids.collect();
     if ids.is_empty() {
-        format!("text:{text}")
+        format!("text:{turn}:{text}")
     } else {
         format!("tools:{}", ids.join(","))
     }
+}
+
+/// The turn of the answer to a request with these `messages`: the number of
+/// assistant messages before it. [`convert_messages`] counts the same way, so
+/// the answer is found again at the same place. A compaction that drops
+/// earlier answers shifts the count; the entry is then missed and the answer
+/// goes out rebuilt from the history, which the API would otherwise drop as a
+/// prefix mismatch anyway (`drop_block`).
+fn assistant_turn(messages: &[Value]) -> usize {
+    messages.iter().filter(|m| m["role"] == "assistant").count()
 }
 
 /// Die Antwort-Blöcke so, wie der Loop sie sieht: der zusammengesetzte Text und
@@ -316,6 +338,7 @@ fn convert_tools(tools: &[Value]) -> Vec<Value> {
 fn convert_messages(messages: &[Value], replay: &HashMap<String, Value>) -> (String, Vec<Value>) {
     let mut system: Vec<String> = Vec::new();
     let mut out: Vec<Value> = Vec::new();
+    let mut turn = 0;
     for m in messages {
         match m["role"].as_str().unwrap_or("") {
             "system" if out.is_empty() => {
@@ -345,9 +368,10 @@ fn convert_messages(messages: &[Value], replay: &HashMap<String, Value>) -> (Str
                 }),
             ),
             "assistant" => {
-                for block in assistant_blocks(m, replay) {
+                for block in assistant_blocks(m, turn, replay) {
                     push_block(&mut out, "assistant", block);
                 }
+                turn += 1;
             }
             _ => {}
         }
@@ -377,12 +401,12 @@ fn convert_messages(messages: &[Value], replay: &HashMap<String, Value>) -> (Str
     (system.join("\n\n"), out)
 }
 
-/// Die Content-Blöcke einer Assistant-Nachricht: die gemerkten Originale, sonst
-/// aus Text und Tool-Aufrufen neu gebaut.
-fn assistant_blocks(m: &Value, replay: &HashMap<String, Value>) -> Vec<Value> {
+/// The content blocks of the assistant message of turn `turn`: the remembered
+/// originals, otherwise rebuilt from text and tool calls.
+fn assistant_blocks(m: &Value, turn: usize, replay: &HashMap<String, Value>) -> Vec<Value> {
     let text = text_of(m);
     let calls = m["tool_calls"].as_array().cloned().unwrap_or_default();
-    let key = fingerprint(&text, calls.iter().filter_map(|tc| tc["id"].as_str()));
+    let key = fingerprint(turn, &text, calls.iter().filter_map(|tc| tc["id"].as_str()));
     if let Some(Value::Array(original)) = replay.get(&key) {
         return original.clone();
     }
@@ -431,6 +455,8 @@ struct StreamState {
     stop_reason: Option<String>,
     stop_details: Value,
     replay: Arc<Mutex<HashMap<String, Value>>>,
+    /// The turn this answer becomes in the history (see [`assistant_turn`]).
+    turn: usize,
 }
 
 impl StreamState {
@@ -538,7 +564,7 @@ impl StreamState {
                     .into_iter()
                     .filter(|b| !b.is_null())
                     .collect();
-                remember_blocks(&self.replay, &blocks);
+                remember_blocks(&self.replay, self.turn, &blocks);
                 Ok(Some(Chunk {
                     delta: Delta::default(),
                     usage: Some(self.usage),
@@ -896,5 +922,94 @@ mod tests {
         assert_eq!(out.len(), 1);
         let err = out[0].as_ref().unwrap_err();
         assert!(err.contains("kein gültiges JSON"), "{err}");
+    }
+
+    /// One streamed answer: a thinking block with `signature`, then `text`.
+    fn thinking_answer(signature: &str, text: &str) -> Vec<Value> {
+        vec![
+            json!({"type": "content_block_start", "index": 0, "content_block": {"type": "thinking", "thinking": "", "signature": ""}}),
+            json!({"type": "content_block_delta", "index": 0, "delta": {"type": "signature_delta", "signature": signature}}),
+            json!({"type": "content_block_stop", "index": 0}),
+            json!({"type": "content_block_start", "index": 1, "content_block": {"type": "text", "text": ""}}),
+            json!({"type": "content_block_delta", "index": 1, "delta": {"type": "text_delta", "text": text}}),
+            json!({"type": "content_block_stop", "index": 1}),
+            json!({"type": "message_stop"}),
+        ]
+    }
+
+    /// Two turns with the same text-only answer each go out with their own
+    /// thinking blocks; a text-only key let the later turn overwrite the earlier.
+    #[test]
+    fn identical_answers_replay_their_own_thinking() {
+        let replay = Arc::new(Mutex::new(HashMap::new()));
+        for (turn, signature) in [(0, "SIG0"), (1, "SIG1")] {
+            let mut state = StreamState {
+                replay: replay.clone(),
+                turn,
+                ..StreamState::default()
+            };
+            for r in feed(&mut state, &thinking_answer(signature, "Done.")) {
+                r.unwrap();
+            }
+        }
+        let history = vec![
+            json!({"role": "user", "content": "a"}),
+            json!({"role": "assistant", "content": "Done."}),
+            json!({"role": "user", "content": "b"}),
+            json!({"role": "assistant", "content": "Done."}),
+            json!({"role": "user", "content": "c"}),
+        ];
+        let (_, out) = convert_messages(&history, &replay.lock().unwrap());
+        assert_eq!(out[1]["content"][0]["signature"], "SIG0");
+        assert_eq!(out[3]["content"][0]["signature"], "SIG1");
+        assert_eq!(out[3]["content"][1]["text"], "Done.");
+    }
+
+    /// `complete` retries a transient status like the stream path and keys the
+    /// remembered answer by the turn it becomes in the history.
+    #[test]
+    fn complete_retries_transient_status_and_remembers_turn() {
+        let reply = json!({"stop_reason": "end_turn", "content": [
+            {"type": "thinking", "thinking": "", "signature": "SIG"},
+            {"type": "text", "text": "Done."},
+        ]});
+        let (root, server) = crate::llm::test_server::serve(vec![
+            (503, "application/json", "{}".to_string()),
+            (200, "application/json", reply.to_string()),
+        ]);
+        let llm =
+            AnthropicLlm::new("k", "claude-opus-5").with_base_url(root.trim_end_matches("/v1"));
+        let mut history = vec![
+            json!({"role": "user", "content": "a"}),
+            json!({"role": "assistant", "content": "Done."}),
+            json!({"role": "user", "content": "b"}),
+        ];
+        let answer = llm.complete(&history, None).unwrap();
+        assert_eq!(answer.content.as_deref(), Some("Done."));
+        // Success needs the second reply: the first attempt got the 503.
+        assert_eq!(server.join().unwrap().len(), 2);
+
+        history.push(json!({"role": "assistant", "content": "Done."}));
+        let (_, out) = convert_messages(&history, &llm.replay.lock().unwrap());
+        assert_eq!(out[1]["content"][0]["type"], "text", "earlier turn rebuilt");
+        assert_eq!(out[3]["content"][0]["signature"], "SIG");
+    }
+
+    /// A final status (400) is not retried in `complete` either.
+    #[test]
+    fn complete_does_not_retry_bad_request() {
+        let (root, server) = crate::llm::test_server::serve(vec![(
+            400,
+            "application/json",
+            r#"{"error":{"type":"invalid_request_error"}}"#.to_string(),
+        )]);
+        let llm =
+            AnthropicLlm::new("k", "claude-opus-5").with_base_url(root.trim_end_matches("/v1"));
+        let err = llm
+            .complete(&[json!({"role": "user", "content": "a"})], None)
+            .unwrap_err();
+        // A retry would have ended with a connect error: the server is gone.
+        assert!(err.starts_with("HTTP 400"), "{err}");
+        server.join().unwrap();
     }
 }

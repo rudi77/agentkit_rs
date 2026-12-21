@@ -329,6 +329,64 @@ fn is_connect_error(error: &str) -> bool {
 /// should bridge an outage, not oversleep its end by minutes.
 const CONNECT_PAUSE_MAX: Duration = Duration::from_secs(30);
 
+/// Default base pause between retries; doubles per attempt. The agent's
+/// [`Agent::retry_backoff_ms`] starts here, and the providers' non-streaming
+/// `complete()` uses it as is (see `retry_request`).
+pub(crate) const DEFAULT_RETRY_BACKOFF_MS: u64 = 500;
+
+/// Sends one non-streaming provider request with the retry rules of the stream
+/// path: at most three attempts, only errors [`wiederholbar`] accepts, the
+/// provider's `Retry-After` over the doubled `backoff_ms`, and the process-wide
+/// rate-limit gate before every attempt. A `Retry-After` it reports also locks
+/// all other agents, as in [`Agent::stream_with_retry`].
+///
+/// Why in the provider and not in the callers: compaction, fact extraction and
+/// graph consolidation each make one `complete()` call and decide on their own
+/// what a failure means (the loop pauses compaction after one). Retrying here,
+/// below them, keeps one failed summary at three requests instead of
+/// multiplying attempts per layer. `send` covers only opening the request: an
+/// error in a 200 body is final, like an error in the middle of a stream.
+///
+/// Unlike the stream path there is no stop button and no connect budget: the
+/// callers block anyway and pass no [`Cancel`]. `backoff_ms == 0` = no waiting
+/// at all, like `retry_backoff_ms == 0` (tests).
+#[cfg(feature = "openai")]
+pub(crate) fn retry_request<T>(
+    backoff_ms: u64,
+    mut send: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
+    let mut last = String::new();
+    for attempt in 0..3u32 {
+        if backoff_ms > 0 {
+            let mut wait = Duration::ZERO;
+            if attempt > 0 {
+                let backoff = backoff_ms.saturating_mul(1u64 << (attempt - 1));
+                wait = match retry_after_ms(&last) {
+                    // Beyond the cap further attempts are futile; no gate either.
+                    Some(ms) if ms > RETRY_AFTER_MAX_MS => return Err(last),
+                    Some(ms) => Duration::from_millis(ms.max(backoff)),
+                    None => Duration::from_millis(backoff),
+                };
+            }
+            if let Some(rest) = rate_limit_remaining() {
+                wait = wait.max(rest);
+            }
+            std::thread::sleep(wait);
+        }
+        match send() {
+            Ok(value) => return Ok(value),
+            Err(e) if !wiederholbar(&e) => return Err(e),
+            Err(e) => {
+                if let Some(ms) = retry_after_ms(&e).filter(|&ms| ms <= RETRY_AFTER_MAX_MS) {
+                    rate_limit_pause(ms);
+                }
+                last = e;
+            }
+        }
+    }
+    Err(last)
+}
+
 /// Does this error say the request was too big for the model's context window?
 ///
 /// [`wiederholbar`] rightly refuses to retry it unchanged, but unlike a bad key
@@ -1823,7 +1881,7 @@ impl AgentBuilder {
             max_steps: 12,
             token_budget: 8000,
             parallel_tools: true,
-            retry_backoff_ms: 500,
+            retry_backoff_ms: DEFAULT_RETRY_BACKOFF_MS,
             connect_retry_budget: Duration::ZERO,
             verify_before_final: false,
             plan: None,
@@ -2292,5 +2350,69 @@ mod tests {
     fn obergrenze_deckt_das_uebliche_azure_fenster() {
         assert!(retry_after_ms("… Retry-After: 30s: …").unwrap() <= RETRY_AFTER_MAX_MS);
         assert!(retry_after_ms("… Retry-After: 300s: …").unwrap() > RETRY_AFTER_MAX_MS);
+    }
+
+    /// Calls `retry_request` with scripted results and counts the attempts.
+    #[cfg(feature = "openai")]
+    fn scripted_request(backoff_ms: u64, results: &[&str]) -> (Result<String, String>, usize) {
+        let mut attempts = 0;
+        let result = retry_request(backoff_ms, || {
+            let r = results[attempts];
+            attempts += 1;
+            match r.strip_prefix("ok:") {
+                Some(value) => Ok(value.to_string()),
+                None => Err(r.to_string()),
+            }
+        });
+        (result, attempts)
+    }
+
+    /// Non-streaming requests use the stream path's retry classes: transient
+    /// errors up to three attempts, a final 4xx at once.
+    #[cfg(feature = "openai")]
+    #[test]
+    fn retry_request_retries_only_transient_errors() {
+        let (result, attempts) =
+            scripted_request(0, &["HTTP 503: busy", "Netzwerkfehler: reset", "ok:answer"]);
+        assert_eq!((result.as_deref(), attempts), (Ok("answer"), 3));
+
+        let (result, attempts) = scripted_request(0, &["HTTP 401: bad key", "ok:never"]);
+        assert_eq!(
+            (result.unwrap_err().as_str(), attempts),
+            ("HTTP 401: bad key", 1)
+        );
+
+        let (result, attempts) =
+            scripted_request(0, &["HTTP 500: a", "HTTP 502: b", "HTTP 503: c"]);
+        assert_eq!((result.unwrap_err().as_str(), attempts), ("HTTP 503: c", 3));
+    }
+
+    /// A `Retry-After` closes the process-wide gate for everyone, and the next
+    /// attempt waits for it instead of the much shorter own backoff. A window
+    /// beyond the cap ends at once. Tiny windows: the gate is process-wide.
+    #[cfg(feature = "openai")]
+    #[test]
+    fn retry_request_shares_the_rate_limit_gate() {
+        let start = Instant::now();
+        let (result, attempts) = scripted_request(
+            1,
+            &[
+                "HTTP 429 (Rate-Limit), Retry-After: 0.05s: slow down",
+                "ok:answer",
+            ],
+        );
+        assert_eq!((result.as_deref(), attempts), (Ok("answer"), 2));
+        assert!(
+            start.elapsed() >= Duration::from_millis(45),
+            "{:?}",
+            start.elapsed()
+        );
+
+        let (result, attempts) = scripted_request(
+            1,
+            &["HTTP 429 (Rate-Limit), Retry-After: 300s: x", "ok:never"],
+        );
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
     }
 }
