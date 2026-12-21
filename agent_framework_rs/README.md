@@ -720,8 +720,13 @@ sonst:
   and warnings published for that file. A timeout or server failure leaves the edit
   intact. The synchronous client uses LSP framing over stdio and supports full and
   incremental document sync, optional save notifications and push diagnostics.
-  Clones share a lazy process per language. Dropping the last clone requests
-  shutdown and forces termination if the server does not exit.
+  Clones share a lazy process per language. Queueing counts against the
+  diagnostic deadline. After the first sync of a file, results must carry
+  the matching document version. Switching files closes the prior document
+  so imports reflect changes on disk. A process guard also stops workers
+  left behind after shutdown or forced exit.
+  Use an absolute user configuration path. Language servers and any project
+  code they run are outside the shell write sandbox, even with `--sandbox`.
 - **Background shells** (`src/coding/shells.rs`, opt-in, no Python counterpart). With
   `AGENTKIT_BACKGROUND_SHELLS=1` the coding tools add `shell_start` (a long-running command such
   as a dev server or watcher; returns `shell-N` at once), `shell_output` (running or exit code,

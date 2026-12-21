@@ -84,11 +84,11 @@ const MAPPING: &[(&str, &str, &str)] = &[
     ("anthropic", "model", "ANTHROPIC_MODEL"),
 ];
 
-/// Das Konfigurationsverzeichnis: `$AGENTKIT_HOME`, sonst `~/.agentkit`
-/// (Windows: `%USERPROFILE%\.agentkit`).
+/// Use `AGENTKIT_HOME` or the .agentkit directory under the user profile.
+/// An empty override must never turn the current directory into a trusted home.
 pub fn config_dir() -> Option<PathBuf> {
     if let Some(dir) = std::env::var_os("AGENTKIT_HOME") {
-        return Some(PathBuf::from(dir));
+        return (!dir.is_empty()).then(|| PathBuf::from(dir));
     }
     let home = std::env::var_os("USERPROFILE")
         .or_else(|| std::env::var_os("HOME"))

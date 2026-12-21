@@ -27,6 +27,7 @@ pub(crate) use checkpoint_store::take_deferred_warnings;
 pub use checkpoint_store::{purge_checkpoints, purge_workspace_checkpoints, sweep_orphans};
 use checkpoint_store::{CheckpointStore, Fingerprint};
 use git_visible::{git_visible, GitVisible, Visibility};
+pub(crate) use shells::lifeline::{spawn_tied, Lifeline};
 use shells::BackgroundShells;
 
 /// Read-only-Teilmenge der Coding-Tools (kein write/edit/run_shell). Praktisch für
@@ -1401,7 +1402,7 @@ impl CodingTools {
         // A direct write could leave a truncated file if the disk fills up.
         crate::config::write_atomic(&p, &edited).map_err(|e| e.to_string())?;
         let done = if replace_all && count > 1 {
-            format!("{path} geändert: {count} occurrences replaced.")
+            format!("Replaced {count} occurrences in {path}.")
         } else {
             format!("{path} geändert.")
         };
@@ -3004,7 +3005,7 @@ fn drain<R: std::io::Read + Send + 'static>(
 /// from the child. A grandchild whose parent already exited is no longer on
 /// that chain and keeps running. Background shells therefore also run in a
 /// Job Object (`shells::lifeline`), which catches those too.
-pub(crate) fn kill_tree(child: &mut std::process::Child) {
+fn kill_tree(child: &mut std::process::Child) {
     #[cfg(windows)]
     {
         // Before `Child::kill`: once the child is gone, `taskkill` finds no

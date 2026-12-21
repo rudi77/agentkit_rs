@@ -1,8 +1,8 @@
 //! LSP diagnostics after edits (opt-in, no Python counterpart).
 //!
 //! After `write_file` or `edit_file` changed a file, a language server
-//! configured for its extension gets the new text (`didOpen` the first time,
-//! then `didChange`, plus `didSave` when requested). The tool waits a bounded
+//! configured for its extension gets the new text (`didOpen` or `didChange`,
+//! plus `didSave` when requested). The tool waits a bounded
 //! time for `textDocument/publishDiagnostics` of that file and appends the
 //! errors and warnings to its result, so the agent sees a compile error at
 //! once instead of only at the next build.
@@ -35,7 +35,8 @@
 //! within [`INIT_TIMEOUT`] or exits is reported once in the tool result and
 //! stays off for the rest of the session. Dropping the last clone of the
 //! coding tools sends `shutdown` + `exit`; a server that has not exited after
-//! [`SHUTDOWN_GRACE`] is killed together with its children.
+//! [`SHUTDOWN_GRACE`] is killed. The same process guard as for background
+//! shells also ends workers left behind by a server or a forced agent exit.
 //!
 //! **Output.** Severity 1 and 2 only (a missing severity counts as an error),
 //! at most [`MAX_LINES`] lines, only for the edited file. Diagnostics the server
@@ -45,13 +46,14 @@ use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, ChildStdout, Command, Stdio};
-use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender, TryRecvError};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError, SyncSender};
+use std::sync::{Arc, Mutex, TryLockError, Weak};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
 use crate::agent::{stopped, Cancel};
+use crate::coding::{spawn_tied, Lifeline};
 use crate::jsonrpc::{error_msg, notification, result_msg};
 
 /// How long a tool call waits for the first diagnostics of the edited file
@@ -86,10 +88,6 @@ const MAX_BODY_BYTES: usize = 32 * 1024 * 1024;
 
 /// Size limit of one header line.
 const MAX_HEADER_BYTES: u64 = 1024;
-
-/// A busy server can keep publishing project diagnostics between tool calls.
-/// Bound the backlog without blocking replies to server requests.
-const INBOX_CAPACITY: usize = 32;
 
 /// One language server from the `lsp` block of the user config.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -197,7 +195,7 @@ fn parse_entry(name: &str, entry: &Value) -> Result<LspServerConfig, String> {
 enum Slot {
     /// Not started yet: no matching file was edited.
     Idle,
-    Running(Server),
+    Running(Box<Server>),
     /// Failed once; the note went into one tool result.
     Off,
 }
@@ -230,7 +228,7 @@ impl Lsp {
     /// broken entry is reported on stderr and skipped (as with hooks: silence
     /// would leave the user wondering, aborting would make a typo fatal).
     pub fn from_user_config() -> Option<Lsp> {
-        let path = crate::config::config_path()?;
+        let path = crate::config::config_path().filter(|p| p.is_absolute())?;
         let text = std::fs::read_to_string(&path).ok()?;
         // A syntax error is already reported by `load_user_config`.
         let cfg: Value = serde_json::from_str(&text).ok()?;
@@ -268,24 +266,49 @@ impl Lsp {
             .iter()
             .position(|c| c.extensions.contains(&ext))?;
         let cfg = &self.configs[i];
-        let mut slot = self.slots[i].lock().unwrap_or_else(|p| p.into_inner());
-        if stopped(cancel) {
-            return None;
-        }
+        // Queueing consumes the same budget as diagnostics. A cancelled
+        // member must be able to leave even during another member's handshake.
+        let mut deadline = Instant::now() + cfg.wait;
+        let mut slot = loop {
+            if stopped(cancel) {
+                return None;
+            }
+            match self.slots[i].try_lock() {
+                Ok(slot) => break slot,
+                Err(TryLockError::Poisoned(p)) => break p.into_inner(),
+                Err(TryLockError::WouldBlock) => {
+                    let left = deadline.saturating_duration_since(Instant::now());
+                    if left.is_zero() {
+                        return Some(render(cfg, shown, None));
+                    }
+                    std::thread::sleep(left.min(Duration::from_millis(10)));
+                }
+            }
+        };
         if let Slot::Idle = *slot {
+            let start = Instant::now();
             match Server::start(cfg, workspace, cancel) {
-                Ok(server) => *slot = Slot::Running(server),
+                Ok(server) => *slot = Slot::Running(Box::new(server)),
                 Err(_) if stopped(cancel) => return None,
                 Err(e) => {
                     *slot = Slot::Off;
                     return Some(off_note(cfg, &e));
                 }
             }
+            deadline += start.elapsed();
         }
         let Slot::Running(server) = &mut *slot else {
             return None;
         };
-        match server.check(cfg, file, text, cancel) {
+        // Writers commit before entering this lock. A newer writer may
+        // already have synced its text while this one was waiting.
+        if !still_current(file, text) {
+            return Some(format!(
+                "\n\nLSP ({}): file changed again, diagnostics skipped.",
+                cfg.language
+            ));
+        }
+        match server.check(cfg, file, text, deadline, cancel) {
             Ok(diagnostics) => Some(render(cfg, shown, diagnostics.as_deref())),
             Err(e) => {
                 // Replacing the slot drops the server: shutdown, then kill.
@@ -294,6 +317,28 @@ impl Lsp {
             }
         }
     }
+}
+
+/// Compare in bounded chunks even if another writer replaced the file
+/// with something much larger.
+fn still_current(path: &Path, text: &str) -> bool {
+    let Ok(file) = std::fs::File::open(path) else {
+        return false;
+    };
+    let mut reader = BufReader::new(file);
+    let mut remaining = text.as_bytes();
+    while let Ok(bytes) = reader.fill_buf() {
+        if bytes.is_empty() {
+            return remaining.is_empty();
+        }
+        let Some(rest) = remaining.strip_prefix(bytes) else {
+            return false;
+        };
+        remaining = rest;
+        let n = bytes.len();
+        reader.consume(n);
+    }
+    false
 }
 
 fn off_note(cfg: &LspServerConfig, reason: &str) -> String {
@@ -372,10 +417,15 @@ fn render(cfg: &LspServerConfig, shown: &str, diagnostics: Option<&[Value]>) -> 
 /// One running language server.
 struct Server {
     child: Child,
+    lifeline: Lifeline,
     out: Option<Arc<SyncSender<Value>>>,
-    inbox: Receiver<Value>,
-    /// Incremental sync needs the end of the previous text, not the text itself.
-    documents: HashMap<String, (i64, Value)>,
+    inbox: Arc<Mutex<Inbox>>,
+    wake: Receiver<()>,
+    /// Versions survive close/reopen so late publishes cannot match a new edit.
+    versions: HashMap<String, i64>,
+    /// Only the last file can shadow disk contents. Close it before checking
+    /// another file, whose imports may have changed through undo or a shell.
+    open: Option<(String, Value)>,
     incremental: bool,
     save: bool,
     include_text: bool,
@@ -398,26 +448,23 @@ impl Server {
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
         crate::coding::scrub_provider_keys(&mut cmd);
-        // Own process group so the kill at shutdown takes the server's
-        // children along (see `kill_tree`).
-        #[cfg(unix)]
-        std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
-        let mut child = cmd
-            .spawn()
-            .map_err(|e| format!("cannot start '{program}': {e}"))?;
-        let (Some(stdin), Some(stdout)) = (child.stdin.take(), child.stdout.take()) else {
-            crate::coding::kill_tree(&mut child);
-            return Err("no stdio pipes".to_string());
-        };
+        let (mut child, lifeline) =
+            spawn_tied(&mut cmd).map_err(|e| format!("cannot start '{program}': {e}"))?;
+        let stdin = child.stdin.take().expect("piped stdin");
+        let stdout = child.stdout.take().expect("piped stdout");
         let out = spawn_writer(stdin);
-        let (tx, inbox) = sync_channel(INBOX_CAPACITY);
-        spawn_reader(stdout, Arc::downgrade(&out), tx);
+        let (tx, wake) = sync_channel(1);
+        let inbox = Arc::new(Mutex::new(Inbox::response(1)));
+        spawn_reader(stdout, Arc::downgrade(&out), inbox.clone(), tx);
         // From here on `Drop` cleans up, also when the handshake fails.
         let mut server = Server {
             child,
             out: Some(out),
             inbox,
-            documents: HashMap::new(),
+            lifeline,
+            wake,
+            versions: HashMap::new(),
+            open: None,
             incremental: false,
             save: false,
             include_text: false,
@@ -448,7 +495,7 @@ impl Server {
         });
         self.send(json!({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": params}))?;
         let result = self
-            .response(1, INIT_TIMEOUT, cancel)
+            .response(INIT_TIMEOUT, cancel)
             .map_err(|e| format!("initialize: {e}"))?;
         if !result["capabilities"].is_object() {
             return Err("initialize: missing server capabilities".into());
@@ -477,32 +524,16 @@ impl Server {
             })
     }
 
-    /// Waits for the response to `id`; everything else that arrives meanwhile
-    /// is dropped (diagnostics before the first edit concern no edit).
-    fn response(
-        &self,
-        id: u64,
-        timeout: Duration,
-        cancel: Option<&Cancel>,
-    ) -> Result<Value, String> {
+    fn response(&self, timeout: Duration, cancel: Option<&Cancel>) -> Result<Value, String> {
         let deadline = Instant::now() + timeout;
         loop {
-            let left = deadline.saturating_duration_since(Instant::now());
             if stopped(cancel) {
                 return Err("cancelled".into());
             }
-            if left.is_zero() {
+            if Instant::now() >= deadline {
                 return Err(format!("no answer within {} s", timeout.as_secs()));
             }
-            let msg = match self
-                .inbox
-                .recv_timeout(left.min(Duration::from_millis(100)))
-            {
-                Ok(msg) => msg,
-                Err(RecvTimeoutError::Timeout) => continue,
-                Err(RecvTimeoutError::Disconnected) => return Err("server exited".to_string()),
-            };
-            if msg.get("method").is_none() && msg["id"].as_u64() == Some(id) {
+            if let Some(msg) = self.receive(deadline)? {
                 if let Some(error) = msg.get("error") {
                     let reason = error["message"].as_str().unwrap_or("unknown error");
                     return Err(format!(
@@ -515,65 +546,79 @@ impl Server {
         }
     }
 
-    /// One edit: drop stale messages, sync the text, wait for diagnostics.
+    fn receive(&self, deadline: Instant) -> Result<Option<Value>, String> {
+        let left = deadline.saturating_duration_since(Instant::now());
+        match self.wake.recv_timeout(left.min(Duration::from_millis(100))) {
+            Ok(()) => Ok(self.inbox.lock().unwrap().latest.take()),
+            Err(RecvTimeoutError::Timeout) => Ok(None),
+            Err(RecvTimeoutError::Disconnected) => Err("server exited".into()),
+        }
+    }
+
     fn check(
         &mut self,
         cfg: &LspServerConfig,
         file: &Path,
         text: &str,
+        deadline: Instant,
         cancel: Option<&Cancel>,
     ) -> Result<Option<Vec<Value>>, String> {
-        self.drain()?;
         let uri = file_uri(file);
-        let version = self.sync(&uri, &cfg.language, text)?;
-        self.diagnostics(&uri_key(&uri), version, cfg, cancel)
-    }
-
-    /// Drops what arrived since the last edit: a publish from then describes
-    /// an older text.
-    fn drain(&self) -> Result<(), String> {
-        for _ in 0..INBOX_CAPACITY {
-            match self.inbox.try_recv() {
-                Ok(_) => {}
-                Err(TryRecvError::Empty) => return Ok(()),
-                Err(TryRecvError::Disconnected) => return Err("server exited".to_string()),
+        let key = uri_key(&uri);
+        let version = *self
+            .versions
+            .entry(key.clone())
+            .and_modify(|v| *v += 1)
+            .or_insert(1);
+        *self.inbox.lock().unwrap() = Inbox {
+            expected: Expected::Diagnostics { key, version },
+            latest: None,
+        };
+        self.sync(&uri, &cfg.language, text, version)?;
+        let mut latest = None;
+        let mut settled = deadline;
+        while Instant::now() < settled && !stopped(cancel) {
+            if let Some(Value::Array(list)) = self.receive(settled)? {
+                latest = Some(list);
+                settled = (Instant::now() + cfg.settle).min(deadline);
             }
         }
-        Ok(())
+        Ok(latest)
     }
 
-    /// `didOpen` (first edit of the file) or `didChange` with the full text,
-    /// then optional `didSave` (some servers, rust-analyzer's `cargo check` among them,
-    /// only check on save). Returns the document version sent.
-    fn sync(&mut self, uri: &str, language: &str, text: &str) -> Result<i64, String> {
-        let key = uri_key(uri);
-        let version = match self.documents.get(&key) {
-            None => {
+    /// Keep a single open document. Consecutive edits replace the entire
+    /// previous range, even if a different program touched the file in between.
+    fn sync(&mut self, uri: &str, language: &str, text: &str, version: i64) -> Result<(), String> {
+        if let Some((previous, _)) = &self.open {
+            if uri_key(previous) != uri_key(uri) {
                 self.send(notification(
-                    "textDocument/didOpen",
-                    json!({"textDocument": {
-                        "uri": uri, "languageId": language, "version": 1, "text": text}}),
+                    "textDocument/didClose",
+                    json!({"textDocument": {"uri": previous}}),
                 ))?;
-                1
+                self.open = None;
             }
-            Some((v, end)) => {
-                let version = v + 1;
-                let mut change = json!({"text": text});
-                if self.incremental {
-                    change["range"] = json!({"start": {"line": 0, "character": 0}, "end": end});
-                }
-                let mut params = json!({"textDocument": {"uri": uri, "version": version}});
-                params["contentChanges"] = Value::Array(vec![change]);
-                self.send(notification("textDocument/didChange", params))?;
-                version
+        }
+        if let Some((_, end)) = &self.open {
+            let mut change = json!({"text": text});
+            if self.incremental {
+                change["range"] = json!({"start": {"line": 0, "character": 0}, "end": end});
             }
-        };
+            let mut params = json!({"textDocument": {"uri": uri, "version": version}});
+            params["contentChanges"] = Value::Array(vec![change]);
+            self.send(notification("textDocument/didChange", params))?;
+        } else {
+            self.send(notification(
+                "textDocument/didOpen",
+                json!({"textDocument": {
+                    "uri": uri, "languageId": language, "version": version, "text": text}}),
+            ))?;
+        }
         let end = if self.incremental {
             document_end(text)
         } else {
             Value::Null
         };
-        self.documents.insert(key, (version, end));
+        self.open = Some((uri.to_owned(), end));
         if self.save {
             let mut params = json!({"textDocument": {"uri": uri}});
             if self.include_text {
@@ -581,39 +626,7 @@ impl Server {
             }
             self.send(notification("textDocument/didSave", params))?;
         }
-        Ok(version)
-    }
-
-    /// The last publish for `key` within the wait: after each publish, up to
-    /// `settle` more for a newer one, never past `wait`. `None` = nothing came.
-    fn diagnostics(
-        &self,
-        key: &str,
-        version: i64,
-        cfg: &LspServerConfig,
-        cancel: Option<&Cancel>,
-    ) -> Result<Option<Vec<Value>>, String> {
-        let deadline = Instant::now() + cfg.wait;
-        let mut latest = None;
-        let mut settled = deadline;
-        loop {
-            let now = Instant::now();
-            if now >= settled || stopped(cancel) {
-                return Ok(latest);
-            }
-            // Short slices so the stop button ends the wait quickly.
-            let slice = (settled - now).min(Duration::from_millis(100));
-            match self.inbox.recv_timeout(slice) {
-                Ok(msg) => {
-                    if let Some(list) = published_for(&msg, key, version) {
-                        latest = Some(list);
-                        settled = (Instant::now() + cfg.settle).min(deadline);
-                    }
-                }
-                Err(RecvTimeoutError::Timeout) => {}
-                Err(RecvTimeoutError::Disconnected) => return Err("server exited".to_string()),
-            }
-        }
+        Ok(())
     }
 }
 
@@ -636,8 +649,50 @@ fn document_end(text: &str) -> Value {
     json!({"line": line, "character": character})
 }
 
-/// Accept only diagnostics for this file and, when supplied, this version.
-fn published_for(msg: &Value, key: &str, version: i64) -> Option<Vec<Value>> {
+/// A server can publish project-wide bursts while the tool is busy.
+/// Keep only the newest matching message. The channel carries wakeups,
+/// so a full channel always means the receiver will see the replacement.
+enum Expected {
+    Response(u64),
+    Diagnostics { key: String, version: i64 },
+}
+
+struct Inbox {
+    expected: Expected,
+    latest: Option<Value>,
+}
+
+impl Inbox {
+    fn response(id: u64) -> Self {
+        Self {
+            expected: Expected::Response(id),
+            latest: None,
+        }
+    }
+
+    fn accept(&mut self, mut msg: Value) -> bool {
+        let value = match &self.expected {
+            Expected::Response(id)
+                if msg.get("method").is_none() && msg["id"].as_u64() == Some(*id) =>
+            {
+                msg
+            }
+            Expected::Diagnostics { key, version } => {
+                let Some(list) = published_for(&mut msg, key, *version) else {
+                    return false;
+                };
+                list
+            }
+            _ => return false,
+        };
+        self.latest = Some(value);
+        true
+    }
+}
+
+/// After the first edit even an empty unversioned list may be a late
+/// publication from a previous edit. It cannot certify the current text.
+fn published_for(msg: &mut Value, key: &str, version: i64) -> Option<Value> {
     if msg["method"] != "textDocument/publishDiagnostics" {
         return None;
     }
@@ -645,10 +700,12 @@ fn published_for(msg: &Value, key: &str, version: i64) -> Option<Vec<Value>> {
     if uri_key(params["uri"].as_str()?) != key {
         return None;
     }
-    if params["version"].as_i64().is_some_and(|v| v != version) {
+    if params["version"].as_i64() != Some(version) && !(version == 1 && params["version"].is_null())
+    {
         return None;
     }
-    params["diagnostics"].as_array().cloned()
+    params["diagnostics"].as_array()?;
+    Some(msg["params"]["diagnostics"].take())
 }
 
 /// LSP shutdown: `shutdown` request, `exit` notification, close stdin, then
@@ -656,12 +713,13 @@ fn published_for(msg: &Value, key: &str, version: i64) -> Option<Vec<Value>> {
 /// leave the server running.
 impl Drop for Server {
     fn drop(&mut self) {
+        *self.inbox.lock().unwrap() = Inbox::response(2);
         if self.initialized
             && self
                 .send(json!({"jsonrpc": "2.0", "id": 2, "method": "shutdown"}))
                 .is_ok()
         {
-            let _ = self.response(2, SHUTDOWN_GRACE, None);
+            let _ = self.response(SHUTDOWN_GRACE, None);
             let _ = self.send(json!({"jsonrpc": "2.0", "method": "exit"}));
         }
         self.out.take();
@@ -669,10 +727,10 @@ impl Drop for Server {
         while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
-        // Only while unreaped: after `wait` the PID (= group id) may be reused.
-        if matches!(self.child.try_wait(), Ok(None)) {
-            crate::coding::kill_tree(&mut self.child);
-        }
+        // The direct child may already have exited, leaving workers behind.
+        self.lifeline.cut();
+        let _ = self.child.kill();
+        let _ = self.child.wait();
     }
 }
 
@@ -692,10 +750,15 @@ fn spawn_writer(mut stdin: ChildStdin) -> Arc<SyncSender<Value>> {
 
 /// Reads the server's stdout until it ends. Server requests are answered
 /// here, so a server that waits for an answer is never blocked by a tool call
-/// that is not running; responses and diagnostics go to `tx`, other
+/// that is not running; responses and diagnostics go to the inbox, other
 /// notifications (log messages, progress) are dropped. Holds only a weak
 /// reference to the writer, so dropping the server still closes its stdin.
-fn spawn_reader(stdout: ChildStdout, out: Weak<SyncSender<Value>>, tx: SyncSender<Value>) {
+fn spawn_reader(
+    stdout: ChildStdout,
+    out: Weak<SyncSender<Value>>,
+    inbox: Arc<Mutex<Inbox>>,
+    tx: SyncSender<()>,
+) {
     std::thread::spawn(move || {
         let mut input = BufReader::new(stdout);
         while let Ok(Some(body)) = read_message(&mut input) {
@@ -713,7 +776,12 @@ fn spawn_reader(stdout: ChildStdout, out: Weak<SyncSender<Value>>, tx: SyncSende
                 }
                 (Some(m), None) if m != "textDocument/publishDiagnostics" => {}
                 _ => {
-                    if let Err(std::sync::mpsc::TrySendError::Disconnected(_)) = tx.try_send(msg) {
+                    if inbox.lock().unwrap().accept(msg)
+                        && matches!(
+                            tx.try_send(()),
+                            Err(std::sync::mpsc::TrySendError::Disconnected(_))
+                        )
+                    {
                         return;
                     }
                 }
@@ -1001,15 +1069,78 @@ mod tests {
             m
         };
         let key = uri_key("file:///a.rs");
-        assert!(published_for(&publish("file:///a.rs", None), &key, 2).is_some());
-        assert!(published_for(&publish("file:///a.rs", Some(2)), &key, 2).is_some());
-        assert!(published_for(&publish("file:///a.rs", Some(1)), &key, 2).is_none());
-        assert!(published_for(&publish("file:///a.rs", Some(3)), &key, 2).is_none());
+        assert!(published_for(&mut publish("file:///a.rs", None), &key, 1).is_some());
+        assert!(published_for(&mut publish("file:///a.rs", None), &key, 2).is_none());
+        assert!(published_for(&mut publish("file:///a.rs", Some(2)), &key, 2).is_some());
+        assert!(published_for(&mut publish("file:///a.rs", Some(1)), &key, 2).is_none());
+        assert!(published_for(&mut publish("file:///a.rs", Some(3)), &key, 2).is_none());
         let mut malformed = publish("file:///a.rs", Some(2));
         malformed["params"]["diagnostics"] = Value::Null;
-        assert!(published_for(&malformed, &key, 2).is_none());
-        assert!(published_for(&publish("file:///b.rs", None), &key, 2).is_none());
-        assert!(published_for(&json!({"id": 1, "result": null}), &key, 2).is_none());
+        assert!(published_for(&mut malformed, &key, 2).is_none());
+        assert!(published_for(&mut publish("file:///b.rs", None), &key, 2).is_none());
+        assert!(published_for(&mut json!({"id": 1, "result": null}), &key, 2).is_none());
+    }
+
+    #[test]
+    fn a_superseded_writer_cannot_sync_its_old_snapshot() {
+        let path = std::env::temp_dir().join(format!("lsp-order-{}.rs", std::process::id()));
+        std::fs::write(&path, "latest").unwrap();
+        assert!(!still_current(&path, "old"));
+        assert!(!still_current(&path, "late"));
+        assert!(still_current(&path, "latest"));
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn a_busy_slot_obeys_the_edit_deadline_and_cancellation() {
+        let mut config = cfg("rust");
+        config.wait = Duration::from_millis(100);
+        let mut lsp = Lsp::new(vec![config]).unwrap();
+        let file = Path::new("x.rs");
+        let held = lsp.slots[0].lock().unwrap();
+        let start = Instant::now();
+        let note = lsp
+            .after_edit(Path::new("."), file, "x.rs", "", None)
+            .unwrap();
+        assert!(note.contains("no diagnostics within 100 ms"), "{note}");
+        assert!(start.elapsed() < Duration::from_secs(2));
+
+        lsp.configs[0].wait = Duration::from_secs(5);
+        let cancel = Cancel::default();
+        std::thread::scope(|scope| {
+            let waiting =
+                scope.spawn(|| lsp.after_edit(Path::new("."), file, "x.rs", "", Some(&cancel)));
+            std::thread::sleep(Duration::from_millis(50));
+            cancel.store(true, std::sync::atomic::Ordering::Relaxed);
+            assert!(waiting.join().unwrap().is_none());
+        });
+        assert!(start.elapsed() < Duration::from_secs(2));
+        drop(held);
+    }
+
+    #[test]
+    fn the_latest_matching_list_survives_a_burst_before_the_receiver_runs() {
+        let mut inbox = Inbox {
+            expected: Expected::Diagnostics {
+                key: "file:///a.rs".into(),
+                version: 2,
+            },
+            latest: None,
+        };
+        let publish = |uri: &str, diagnostics: Value| {
+            json!({
+                "method": "textDocument/publishDiagnostics",
+                "params": {"uri": uri, "version": 2, "diagnostics": diagnostics}
+            })
+        };
+        assert!(inbox.accept(publish("file:///a.rs", json!([]))));
+        for _ in 0..100 {
+            assert!(!inbox.accept(publish("file:///other.rs", json!([]))));
+        }
+        let errors = json!([{"message":"type mismatch"}]);
+        assert!(inbox.accept(publish("file:///a.rs", errors.clone())));
+        assert!(!inbox.accept(publish("file:///other.rs", json!([]))));
+        assert_eq!(inbox.latest, Some(errors));
     }
 
     #[test]

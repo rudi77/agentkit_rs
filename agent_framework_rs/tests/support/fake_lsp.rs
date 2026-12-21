@@ -90,7 +90,20 @@ fn main() {
         log.flush().unwrap();
     };
     note(&format!("pid {}", std::process::id()));
-    if mode == "stubborn" {
+    if mode == "orphan" {
+        // The worker outlives a graceful server exit and owns no protocol pipe.
+        let log_path = log_path.clone();
+        std::thread::spawn(move || {
+            std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["worker", &log_path])
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status()
+                .unwrap();
+        });
+    }
+    if matches!(mode, "stubborn" | "worker") {
         let beat = format!("{log_path}.beat");
         std::thread::spawn(move || loop {
             if let Ok(mut f) = std::fs::OpenOptions::new()
@@ -102,6 +115,10 @@ fn main() {
             }
             std::thread::sleep(Duration::from_millis(50));
         });
+    }
+    if mode == "worker" {
+        std::thread::sleep(Duration::from_secs(30));
+        return;
     }
     let mut input = BufReader::new(std::io::stdin().lock());
     while let Some(msg) = read(&mut input) {
@@ -118,6 +135,14 @@ fn main() {
         let params = &msg["params"];
         match method {
             "initialize" => {
+                // Hold the first writer in the handshake until its clone commits.
+                if mode == "race" {
+                    let start = std::time::Instant::now();
+                    while std::fs::read_to_string("a.fk").as_deref().ok() != Some("latest") {
+                        assert!(start.elapsed() < Duration::from_secs(5));
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                }
                 // Server requests before the answer, as real servers send them.
                 write(
                     &json!({"jsonrpc": "2.0", "id": "cfg", "method": "workspace/configuration",
@@ -158,6 +183,15 @@ fn main() {
                     }
                     params["contentChanges"][0]["text"].as_str().unwrap_or("")
                 };
+                if mode == "late" {
+                    if version > 1 {
+                        write(
+                            &json!({"jsonrpc":"2.0", "method":"textDocument/publishDiagnostics",
+                            "params":{"uri": uri, "diagnostics": diagnostics("ERR")}}),
+                        );
+                    }
+                    continue;
+                }
                 publish(uri, version, json!([]));
                 publish(
                     "file:///elsewhere/other.rs",
