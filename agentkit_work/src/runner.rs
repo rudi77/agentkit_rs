@@ -171,7 +171,15 @@ fn create_plan_item(
     verification_policy: VerificationPolicy,
 ) -> Result<Option<WorkItemId>, WorkError> {
     let snapshot = store.snapshot();
-    if snapshot.items.values().any(|it| it.run_id == run_id) {
+    // Deleted items count as well: a run whose items the operator deleted
+    // has a plan, an empty one. Planning it anew would start model work
+    // nobody asked for.
+    if snapshot
+        .items
+        .values()
+        .chain(snapshot.deleted_items.values())
+        .any(|it| it.run_id == run_id)
+    {
         return Ok(None);
     }
     // Not checked against `max_work_items`: the limit counts the items the
