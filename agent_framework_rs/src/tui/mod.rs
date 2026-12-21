@@ -140,6 +140,9 @@ pub struct TuiConfig {
     pub on_exit: Option<crate::SessionEndFn>,
     /// Sitzungsdatei (`--session`): Verlauf wird geladen und nach jedem Zug gesichert.
     pub session: Option<String>,
+    /// Where the `/undo` stack is also kept on disk (opt-in, see
+    /// [`crate::CodingTools::persist_checkpoints`]); `None` = in memory only.
+    pub undo_dir: Option<std::path::PathBuf>,
     /// Projekt-Instruktionen laden?
     pub project_instructions: bool,
     /// Trace-Schreiber (`--trace DIR`) für `agentkit viz`.
@@ -193,6 +196,7 @@ impl Default for TuiConfig {
             fact_listener: None,
             on_exit: None,
             session: None,
+            undo_dir: None,
             project_instructions: true,
             trace: None,
             dry_run: false,
@@ -281,6 +285,10 @@ pub fn run(cfg: TuiConfig) -> std::io::Result<()> {
 
     let result = app.run(terminal);
     restore_terminal();
+    // Held back while the TUI owned the screen (a failing checkpoint disk).
+    for warning in crate::coding::take_deferred_warnings() {
+        eprintln!("[WARN] {warning}");
+    }
     let agent = result?;
     if let (Some(on_exit), Some(agent)) = (&cfg.on_exit, agent.as_ref()) {
         on_exit(agent);
@@ -453,6 +461,24 @@ fn build_agent(
     for dir in &cfg.add_dirs {
         if let Err(e) = coding.add_dir(dir) {
             notes.push((format!("--add-dir: {e} — übersprungen"), Color::Yellow));
+        }
+    }
+    if let (Some(dir), Some(session)) = (&cfg.undo_dir, &cfg.session) {
+        match coding.persist_checkpoints(dir, std::path::Path::new(session)) {
+            Ok(warnings) => {
+                notes.extend(warnings.into_iter().map(|w| (w, Color::Yellow)));
+                let n = coding.checkpoint_count();
+                if n > 0 {
+                    notes.push((
+                        format!("/undo: {n} change(s) restored from an earlier run"),
+                        Color::DarkGray,
+                    ));
+                }
+            }
+            Err(e) => notes.push((
+                format!("persist_undo: {e} — /undo stays in memory"),
+                Color::Yellow,
+            )),
         }
     }
     #[cfg(feature = "ctxman")]
@@ -2362,7 +2388,7 @@ impl App {
         }
         match rest {
             ["all" | "alle"] => {
-                while let Some(msg) = coding.undo_last() {
+                for msg in coding.undo_all() {
                     self.push(note_line(&msg, t.text));
                 }
             }

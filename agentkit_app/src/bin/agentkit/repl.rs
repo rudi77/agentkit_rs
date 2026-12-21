@@ -74,7 +74,7 @@ fn handle_undo(rest: &[&str], ctx: &ReplCtx) {
     // Ohne Argument die Liste zeigen, mit `alle` alles zurücknehmen, sonst eine.
     match rest.first().copied() {
         Some("alle") | Some("all") => {
-            while let Some(meldung) = coding.undo_last() {
+            for meldung in coding.undo_all() {
                 println!("{}✓ {meldung}{}", pal.green, pal.reset);
             }
         }

@@ -1367,6 +1367,45 @@ gefunden oder mehrdeutig) hinterlässt bewusst **keinen** Eintrag.
 > jede Vorversion bis zum Prozessende im Speicher — `/undo` ist ein Sicherheitsnetz für
 > den letzten Schritt, kein Versionsverwaltungsersatz.
 
+**Keeping `/undo` across sessions (opt-in).** By default the undo stack lives in memory
+and ends with the process. With `"persist_undo": true` in `~/.agentkit/config.json`, the
+REPL and the TUI also keep it on disk, bound to the session: resuming the same session
+(`--continue`, `--resume`, `--session FILE`) brings the stack back, so `/undo` can still
+take back edits of an earlier run. A run without a session (a script, the TUI without
+`--session`/`--continue`/`--resume`) keeps the stack in memory only and says so on start.
+One-shot runs (`-p`) never write checkpoints.
+
+- Storage: `<config_dir>/checkpoints/<project>/<session file name>/`, one file per change.
+  The directory must lie outside the workspace and outside every `--add-dir` directory;
+  if it does not (for example when the workspace is your home directory), the stack
+  stays in memory and agentkit says why. On Linux and macOS the directories are created
+  owner-only (`0700`) and the files `0600`; on Windows they inherit the access rules of
+  your user profile.
+- Bound to the workspace: each session directory records the workspace it belongs to.
+  A directory recorded for another workspace is not loaded; the stack stays in memory.
+- One process at a time: the first process holds a lock on the directory until it ends.
+  A second process on the same session keeps its stack in memory and says so.
+- Changed files are not overwritten: each stored change remembers what the file looked
+  like right after the edit. If the file has changed since (by hand, in another
+  session), `/undo` refuses that change and keeps it, instead of overwriting your work;
+  `/undo all` stops there. A change whose restore fails also stays.
+- The same limits as in memory: at most 50 entries, at most 1 MiB per file (larger files
+  are recorded as "not saved"), 8 MiB in total; the oldest entries and their files are
+  deleted first, also when loading. `/undo` deletes the file of each change it took back.
+  The stored stack of a deleted session file is removed at a later start with the option
+  on, unless another process holds it or it was used within the last 24 hours.
+- A damaged or half-written checkpoint file is skipped with a warning; it never stops
+  the session. Warnings that come up while the TUI is open are printed when it closes.
+- File undo stays separate from conversation rewind (`/rewind`): only the file
+  checkpoints are stored, not the conversation.
+
+> **Privacy.** The checkpoints are full copies of the files the agent overwrote or
+> edited, including secrets such as `.env`. Turn the option on only on a machine and
+> account you trust. `agentkit checkpoints purge` deletes the stored checkpoints bound to
+> the workspace in the current directory (`-w DIR` for another one), wherever their
+> session file lives; `agentkit checkpoints purge --all` deletes those of every
+> workspace. Turning the option off does not delete anything already stored; purge does.
+
 Eine Datei **`AGENTS.md`** wird bei jedem Start automatisch an den System-Prompt
 angehängt — Projektkonventionen wirken damit in jeder Sitzung, ohne Flag. Gesucht wird
 an zwei Orten, in dieser Reihenfolge:

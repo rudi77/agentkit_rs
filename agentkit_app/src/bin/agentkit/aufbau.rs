@@ -860,6 +860,57 @@ pub(super) fn resolve_graph(args: &mut Args, interaktiv: bool) {
 #[cfg(not(feature = "graph"))]
 pub(super) fn resolve_graph(_args: &mut Args, _interaktiv: bool) {}
 
+/// Where the `/undo` stack of this interactive run is also kept on disk —
+/// `None` = in memory only, exactly as without the feature.
+///
+/// Opt-in with `"persist_undo": true` in `config.json` (operator decision on
+/// #88): the entries are copies of edited files, `.env` included. Bound to the
+/// session, because only a resumed session has edits of an earlier process to
+/// undo; a run without one says so instead of silently ignoring the switch.
+pub(super) fn undo_dir(args: &Args) -> Option<PathBuf> {
+    undo_dir_for(
+        agentkit_app::config_bool("persist_undo") == Some(true),
+        args,
+    )
+}
+
+fn undo_dir_for(on: bool, args: &Args) -> Option<PathBuf> {
+    if !on {
+        return None;
+    }
+    let Some(session) = args.session.as_deref() else {
+        eprintln!("» persist_undo: this run has no session — /undo stays in memory.");
+        return None;
+    };
+    // Copies of sessions that no longer exist go with them.
+    agentkit::sweep_checkpoint_dirs(&args.workspace);
+    agentkit::checkpoint_dir_for(Path::new(session))
+}
+
+/// Turns on the persistent `/undo` stack for the REPL (the TUI does the same
+/// in its own build step) and reports what it found on stderr.
+pub(super) fn persist_undo(coding: Option<&CodingTools>, args: &Args) {
+    // Demo mode has no file tools and nothing to undo.
+    let Some(coding) = coding else {
+        return;
+    };
+    let (Some(dir), Some(session)) = (undo_dir(args), args.session.as_deref()) else {
+        return;
+    };
+    match coding.persist_checkpoints(&dir, Path::new(session)) {
+        Ok(warnings) => {
+            for w in warnings {
+                eprintln!("[WARN] {w}");
+            }
+            let n = coding.checkpoint_count();
+            if n > 0 {
+                eprintln!("» /undo: {n} change(s) restored from an earlier run.");
+            }
+        }
+        Err(e) => eprintln!("[WARN] persist_undo: {e} — /undo stays in memory."),
+    }
+}
+
 /// Wo der Zustand des Kontext-Managements dieses Laufs liegt.
 #[cfg(feature = "ctxman")]
 pub(super) enum CtxZiel {
@@ -1021,6 +1072,64 @@ fn attach_ctx(
 mod tests {
     use super::*;
     use crate::tests::v;
+
+    /// Without `"persist_undo": true` the undo stack stays in memory, session
+    /// or not — the opt-in is the only way to get file copies on disk.
+    #[test]
+    fn undo_stays_in_memory_without_the_opt_in() {
+        let with_session = Args::parse(&v(&["--session", "s.json"]));
+        assert_eq!(undo_dir_for(false, &with_session), None);
+        assert_eq!(undo_dir_for(false, &Args::parse(&v(&[]))), None);
+        // Switched on but without a session: nothing to bind the files to.
+        assert_eq!(undo_dir_for(true, &Args::parse(&v(&[]))), None);
+    }
+
+    /// The production path end to end, in a throwaway config dir: without
+    /// `"persist_undo": true` nothing is written there, with it the edit lands
+    /// in the session's checkpoint directory.
+    #[test]
+    fn persist_undo_writes_only_with_the_opt_in() {
+        let home =
+            std::env::temp_dir().join(format!("agentkit_persist_home_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let ws = home.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let session = home.join("sessions").join("p-0000abcd").join("s.json");
+        let args = Args::parse(&v(&[
+            "-w",
+            ws.to_str().unwrap(),
+            "--session",
+            session.to_str().unwrap(),
+        ]));
+        let previous = std::env::var_os("AGENTKIT_HOME");
+        std::env::set_var("AGENTKIT_HOME", &home);
+
+        let off = CodingTools::new(ws.to_str().unwrap(), false);
+        persist_undo(Some(&off), &args);
+        off.write_file("a.txt", "x").unwrap();
+        let off_wrote = home.join("checkpoints").exists();
+
+        std::fs::write(home.join("config.json"), r#"{"persist_undo": true}"#).unwrap();
+        let on = CodingTools::new(ws.to_str().unwrap(), false);
+        persist_undo(Some(&on), &args);
+        on.write_file("b.txt", "y").unwrap();
+        let dir = agentkit::checkpoint_dir_for(&session);
+
+        match previous {
+            Some(p) => std::env::set_var("AGENTKIT_HOME", p),
+            None => std::env::remove_var("AGENTKIT_HOME"),
+        }
+        drop(on);
+        assert!(!off_wrote, "opt-out wrote to the config dir");
+        let dir = dir.unwrap();
+        assert!(
+            dir.starts_with(home.join("checkpoints")),
+            "{}",
+            dir.display()
+        );
+        assert!(dir.join(format!("{:020}.json", 0)).exists());
+        std::fs::remove_dir_all(&home).ok();
+    }
 
     /// `--sandbox` is taken out wherever it stands as an option, also in
     /// front of a verb's own arguments; as prompt text it stays.

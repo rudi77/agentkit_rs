@@ -63,8 +63,8 @@ use repl::{banner, repl, ReplCtx};
 use server::{run_acp, run_mcp_serve};
 use sitzung::{chosen_session, load_session, resolve_session};
 use verben::{
-    emit_pdf_text, resolve_command, run_config_cmd, run_graph_cmd, run_packages_cmd,
-    run_upgrade_cmd, run_viz_cmd, run_work_cmd, run_workspace_cmd,
+    emit_pdf_text, resolve_command, run_checkpoints_cmd, run_config_cmd, run_graph_cmd,
+    run_packages_cmd, run_upgrade_cmd, run_viz_cmd, run_work_cmd, run_workspace_cmd,
 };
 
 #[cfg(all(feature = "tui", feature = "ctxman"))]
@@ -141,7 +141,12 @@ fn main() -> std::io::Result<()> {
     // der Verb-Dispatch weiter unten überhaupt läuft.
     let eigenes_help_verb = matches!(
         argv.first().map(String::as_str),
-        Some("work") | Some("viz") | Some("graph") | Some("skills") | Some("plugins")
+        Some("work")
+            | Some("viz")
+            | Some("graph")
+            | Some("skills")
+            | Some("plugins")
+            | Some("checkpoints")
     );
     if !eigenes_help_verb {
         if let Some(pos) = meta_option_pos(&argv, "-h").or(meta_option_pos(&argv, "--help")) {
@@ -213,6 +218,12 @@ fn main() -> std::io::Result<()> {
     // Verb wie `config`, kein Auftrag.
     if argv.first().map(String::as_str) == Some("workspace") {
         return run_workspace_cmd(&argv[1..]);
+    }
+
+    // `agentkit checkpoints purge …` — delete the stored `/undo` checkpoints
+    // (`"persist_undo"`). Own verb like `workspace`, not a task.
+    if argv.first().map(String::as_str) == Some("checkpoints") {
+        return run_checkpoints_cmd(&argv[1..]);
     }
 
     // `agentkit skills …` / `agentkit plugins …` — installierbare Skills und
@@ -377,6 +388,7 @@ fn main() -> std::io::Result<()> {
         coding,
         ..
     } = build_agent(&args, pal, hub, None);
+    aufbau::persist_undo(coding.as_ref(), &args);
     let mut renderer = Renderer {
         show_steps: args.steps,
         quiet: false,
@@ -678,6 +690,8 @@ fn launch_tui(args: &Args) -> std::io::Result<()> {
             on_exit: graph_ende,
             extra_tools: extras.build(),
             session: args.session.clone(),
+            // Demo mode builds no file tools; the TUI then ignores the directory.
+            undo_dir: aufbau::undo_dir(args),
             project_instructions: args.project_instructions,
             // Die Warnung über den Inhalt (Geheimnisse!) schreibt `open_trace`
             // auf stderr, BEVOR das TUI den Bildschirm übernimmt.
