@@ -26,8 +26,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use agentkit::{
-    builtin_roles, AgentEvent, ApproveFn, Cancel, CodingTools, EventBus, EventData, Llm, Strategy,
-    CODING_TOKEN_BUDGET, TOOL_RESULT,
+    app::coding_tools_and_roles, AgentEvent, ApproveFn, Cancel, CodingTools, EventBus, EventData,
+    Llm, Strategy, CODING_TOKEN_BUDGET, TOOL_RESULT,
 };
 use agentkit_swarm::{
     build_member_tools, forward_swarm_events, CompletionPolicy, CompletionReason, SwarmBuilder,
@@ -214,10 +214,8 @@ impl AgentExecutor for SwarmWorkExecutor {
         .with_guardrails(guardrails)
         // Unter Git-Isolation liegen die Artefakte der Vorgänger außerhalb des
         // Worktrees — dieselbe Lese-Wurzel wie beim Einzelagenten.
-        .with_read_roots(pkg.read_roots.clone())
-        .with_hooks(agentkit::Hooks::from_env())
-        .with_lsp(agentkit::lsp::Lsp::from_user_config());
-        let roles = builtin_roles();
+        .with_read_roots(pkg.read_roots.clone());
+        let (coding, roles) = coding_tools_and_roles(coding);
         let limits = SwarmLimits::default();
 
         // Befund 2 der Handprobe: die Laufzeitgrenze kommt aus dem Budget des

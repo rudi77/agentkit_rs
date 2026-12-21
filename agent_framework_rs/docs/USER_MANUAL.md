@@ -281,6 +281,7 @@ zeigt im REPL `/tools`.
 Set `AGENTKIT_REPO_MAP` to `1` or `true` before starting the coding agent.
 The map is off by default. Once enabled, the agent and its built-in
 `explorer` and `reviewer` can look up definitions before reading their bodies.
+This includes both members of the `discovery` and `review` work swarms.
 For custom tool lists, name `repo_map` explicitly. The `read_only` preset
 keeps its original selection.
 
@@ -298,6 +299,9 @@ agentkit --tools repo_map,read_file "Find the definition of Router and explain i
 | `{}` | Up to eight entries per file, shallowest paths first, then path and line order. |
 | `{"path":"src","glob":"**/*.rs","query":"router"}` | Names containing `router` in Rust files under `src`. The match ignores case and treats the query as literal text. |
 | `{"path":"src/router.rs"}` | A single file with one-based line numbers. Single-file and name searches lift the eight-entry limit. |
+
+Spaces in a query count. For example, `"API "` matches the heading `API guide`
+and excludes `APIs`.
 
 Each call scans current files without storing an index. The default `path` is
 the workspace. Directory searches follow the same ignore rules as `grep`.

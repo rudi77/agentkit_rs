@@ -9130,6 +9130,21 @@ fn repo_map_is_opt_in_and_reaches_the_model_as_a_read_only_tool() {
 }
 
 #[test]
+fn repo_map_preserves_spaces_in_literal_heading_queries() {
+    let (ws, _) = allow_read_workspace("map_spaces");
+    std::fs::write(ws.join("guide.md"), "# APIs\n## API guide\n# New API").unwrap();
+    let mut tools = ToolRegistry::new();
+    CodingTools::new(ws.to_str().unwrap(), false)
+        .with_repo_map(true)
+        .register(&mut tools, None);
+    let lookup = |query: &str| tools.call("repo_map", json!({"query":query})).unwrap();
+    assert_eq!(lookup("API "), "guide.md\n  2: ## API guide");
+    assert_eq!(lookup(" api"), "guide.md\n  3: # New API");
+    assert_eq!(lookup(" "), "guide.md\n  2: ## API guide\n  3: # New API");
+    std::fs::remove_dir_all(ws.parent().unwrap()).unwrap();
+}
+
+#[test]
 fn repo_map_orders_files_and_filters_names_without_matching_bodies() {
     let (ws, _) = allow_read_workspace("map_names");
     std::fs::create_dir(ws.join("src")).unwrap();

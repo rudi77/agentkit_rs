@@ -286,6 +286,28 @@ fn tool_enabled(variable: &str) -> bool {
     matches!(std::env::var(variable).as_deref(), Ok("1") | Ok("true"))
 }
 
+/// Apply user settings shared by coding agents and work swarms. Configure
+/// built-ins before merging custom roles so their allowlists stay exact.
+pub fn coding_tools_and_roles(coding: CodingTools) -> (CodingTools, Vec<AgentRole>) {
+    let repo_map = tool_enabled("AGENTKIT_REPO_MAP");
+    let coding = coding
+        .with_hooks(crate::Hooks::from_env())
+        // A language server starts without approval, so only trust user config.
+        .with_lsp(crate::lsp::Lsp::from_user_config())
+        .with_repo_map(repo_map);
+    let mut roles = builtin_roles();
+    if repo_map {
+        for role in &mut roles {
+            if matches!(role.name.as_str(), "explorer" | "reviewer") {
+                if let Some(names) = &mut role.tools {
+                    names.push("repo_map".into());
+                }
+            }
+        }
+    }
+    (coding, roles)
+}
+
 /// Konfiguration des vollen Coding-Agenten (gemeinsam von CLI und TUI befüllt).
 pub struct CodingAgentConfig<'a> {
     pub workspace: &'a str,
@@ -742,15 +764,8 @@ pub fn build_coding_agent(
         )
         .with_protected_paths(cfg.protect_paths.to_vec())
         .with_read_roots(cfg.allow_read.to_vec())
-        // Aus der Umgebung statt aus `cfg`: so bekommt jeder Bauweg (CLI, TUI,
-        // Work-Runner) dieselben Hooks, ohne dass jeder sie durchreichen muss —
-        // dasselbe Muster wie `AGENTKIT_ALLOW`.
-        .with_hooks(crate::Hooks::from_env())
-        // From the user config, never from the repository: a language server
-        // starts without approval, like a hook.
-        .with_lsp(crate::lsp::Lsp::from_user_config())
-        .with_repo_map(tool_enabled("AGENTKIT_REPO_MAP"))
         .with_background_shells(tool_enabled("AGENTKIT_BACKGROUND_SHELLS"));
+    let (coding, mut roles) = coding_tools_and_roles(coding);
     let mut tools = ToolRegistry::new();
     coding.register(&mut tools, None);
 
@@ -815,20 +830,8 @@ pub fn build_coding_agent(
     // der Rest an die eingebauten `explorer`/`tester`/`reviewer` — das Modell
     // greift zu den Namen, die es kennt. Wer ein Team erzwingen will, muss die
     // Alternative wegnehmen können.
-    let mut roles = if cfg.agents_only && cfg.agents.is_some() {
-        Vec::new()
-    } else {
-        builtin_roles()
-    };
-    // Apply the opt-in before merging user roles so their allowlists stay exact.
-    if tools.has("repo_map") {
-        for role in &mut roles {
-            if matches!(role.name.as_str(), "explorer" | "reviewer") {
-                if let Some(names) = &mut role.tools {
-                    names.push("repo_map".into());
-                }
-            }
-        }
+    if cfg.agents_only && cfg.agents.is_some() {
+        roles.clear();
     }
     // Mehrere Verzeichnisse mit `;` wie bei `--skills`; bei gleichem Rollennamen
     // gewinnt das später genannte (so mischt `merge_roles`).

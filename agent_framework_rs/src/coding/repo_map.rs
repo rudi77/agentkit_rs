@@ -32,9 +32,10 @@ fn pattern(path: &Path) -> Option<&'static Regex> {
                 compile(
                     r#"(?x) ^(?:pub(?:\([^)]*\))?\s+)?
                     (?:(?:async|unsafe|const|extern(?:\s+"[^"]*")?)\s+)*
-                    (?:fn|struct|enum|trait|mod|const|static(?:\s+mut)?|type|union|
-                       impl(?:<[^>]*>)?(?:\s+[\w:]+(?:<[^>]*>)?\s+for)?)
-                    \s+((?:r\#)?\w+)"#,
+                    (?:(?:fn|struct|enum|trait|mod|const|static(?:\s+mut)?|type|union)\s+
+                      | impl(?:<[^>]*>)?(?:\s+[\w:]+(?:<[^>]*>)?\s+for)?\s+
+                        (?:::)?(?:(?:r\#)?\w+::)*)
+                    ((?:r\#)?\w+)"#,
                 ),
             ),
             (
@@ -45,7 +46,7 @@ fn pattern(path: &Path) -> Option<&'static Regex> {
                 &["js", "jsx", "mjs", "cjs", "ts", "tsx", "mts", "cts"],
                 compile(
                     r"(?x) ^(?:export\s+)?(?:default\s+)?(?:declare\s+)?(?:async\s+|abstract\s+)?
-                    (?:function(?:\s*\*)?|class|interface|type|enum|const)\s+([\w$]+)",
+                    (?:function(?:\s*\*)?|class|interface|type|enum|const(?:\s+enum)?)\s+([\w$]+)",
                 ),
             ),
             (
@@ -119,7 +120,7 @@ impl CodingTools {
         } else {
             &root
         };
-        let query = args.query.trim().to_lowercase();
+        let query = args.query.to_lowercase();
         let overview = !single && query.is_empty();
         let cancel = self.run.cancel();
         let mut files = self.search_files(&root, args.include_ignored);
@@ -184,6 +185,28 @@ impl CodingTools {
         out.truncate(out.trim_end().len());
         Ok(out)
     }
+}
+
+#[test]
+fn rust_impl_queries_match_the_target_name() {
+    let rx = pattern(Path::new("lib.rs")).unwrap();
+    let source = "impl Display for crate::Router {}\nimpl<T> self::api::Router<T> {}";
+    assert_eq!(
+        declarations(rx, source, "router").collect::<String>(),
+        "  1: impl Display for crate::Router\n  2: impl<T> self::api::Router\n"
+    );
+    assert!(declarations(rx, source, "crate").next().is_none());
+}
+
+#[test]
+fn typescript_const_enums_match_the_enum_name() {
+    let rx = pattern(Path::new("api.ts")).unwrap();
+    let source = "export const enum Status { Ready }\ndeclare const enum StatusCode {}";
+    assert_eq!(
+        declarations(rx, source, "status").collect::<String>(),
+        "  1: export const enum Status\n  2: declare const enum StatusCode\n"
+    );
+    assert!(declarations(rx, source, "enum").next().is_none());
 }
 
 #[test]
