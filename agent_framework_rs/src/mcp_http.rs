@@ -8,8 +8,9 @@
 //!
 //! The event stream may carry server messages before the response. A server
 //! request gets the same answer as on stdio (`ping` an empty result, anything
-//! else JSON-RPC `-32601`), sent as its own `POST` while the stream stays open,
-//! so a server that waits for it does not stall the call. Notifications are
+//! else JSON-RPC `-32601`), sent as its own `POST` from a short-lived thread
+//! while the stream is read on, so neither a server that waits for the answer
+//! nor one that is slow to acknowledge it stalls the call. Notifications are
 //! dropped, as on stdio.
 //!
 //! A `404 Not Found` to a request that carried the `Mcp-Session-Id` means the
@@ -20,7 +21,8 @@
 //!
 //! Dropping the last handle of a session that the server did not end sends
 //! `DELETE` with its `Mcp-Session-Id` (MCP spec: a client that no longer needs
-//! a session should end it). Bounded by [`CLOSE_TIMEOUT`]; any answer, also
+//! a session should end it). Bounded by [`CLOSE_TIMEOUT`], connect included;
+//! any answer, also
 //! `405 Method Not Allowed` (the server does not let clients end sessions),
 //! and any error are ignored.
 //!
@@ -31,8 +33,8 @@
 use crate::jsonrpc::RpcError;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read};
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::sync::Mutex;
+use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 /// Protocol revision announced to HTTP servers: the first one that defines
@@ -41,10 +43,15 @@ pub(crate) const PROTOCOL_VERSION: &str = "2025-03-26";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 
-/// Upper bound for the `DELETE` that ends a session on drop, so closing
-/// agentkit never waits long for a slow or unreachable server. Same grace as
-/// a stdio server gets to exit.
+/// Upper bound for the `DELETE` that ends a session on drop, connect
+/// included, so closing agentkit never waits long for a slow or unreachable
+/// server. Same grace as a stdio server gets to exit.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Most answers to server requests in flight at once per session; more are
+/// dropped (like the stdio reply queue when full), so a server flooding a
+/// stream with requests cannot start threads without limit.
+const MAX_PENDING_ANSWERS: usize = 8;
 
 /// Error message of the request that got the `404` ending the session. Lets
 /// `mcp.rs` tell that request apart from other failures on the same session.
@@ -61,46 +68,73 @@ struct State {
     protocol_version: Option<String>,
 }
 
-pub(crate) struct HttpSession {
+/// What every request of a session needs besides the session values. Shared
+/// with the threads that send answers to server requests.
+struct Endpoint {
     agent: ureq::Agent,
     url: String,
     /// Static request headers from the config (for example `Authorization`).
     headers: Vec<(String, String)>,
-    next_id: AtomicU64,
-    state: Mutex<State>,
     /// Set once the server answered `404` to a request with our session id.
     /// Never cleared: a new session is a new `HttpSession`.
     expired: AtomicBool,
+    /// Answers to server requests still being sent (see [`MAX_PENDING_ANSWERS`]).
+    pending_answers: AtomicUsize,
+}
+
+pub(crate) struct HttpSession {
+    endpoint: Arc<Endpoint>,
+    next_id: AtomicU64,
+    state: Mutex<State>,
+}
+
+/// A request agent that follows no redirects: they would replay the
+/// configured headers (API keys) to wherever the server points, even to
+/// plain http.
+fn agent(connect_timeout: Duration) -> ureq::Agent {
+    ureq::AgentBuilder::new()
+        .timeout_connect(connect_timeout)
+        .redirects(0)
+        .build()
+}
+
+/// Headers whose value the session decides; a configured header of the same
+/// name never replaces them.
+fn is_session_header(name: &str) -> bool {
+    name.eq_ignore_ascii_case("mcp-session-id") || name.eq_ignore_ascii_case("mcp-protocol-version")
 }
 
 impl HttpSession {
     pub(crate) fn new(url: &str, headers: &[(String, String)]) -> Self {
-        let agent = ureq::AgentBuilder::new()
-            .timeout_connect(CONNECT_TIMEOUT)
-            // No redirects: they would replay the configured headers (API keys)
-            // to wherever the server points, even to plain http.
-            .redirects(0)
-            .build();
         HttpSession {
-            agent,
-            url: url.to_string(),
-            headers: headers.to_vec(),
+            endpoint: Arc::new(Endpoint {
+                agent: agent(CONNECT_TIMEOUT),
+                url: url.to_string(),
+                headers: headers.to_vec(),
+                expired: AtomicBool::new(false),
+                pending_answers: AtomicUsize::new(0),
+            }),
             next_id: AtomicU64::new(1),
             state: Mutex::new(State::default()),
-            expired: AtomicBool::new(false),
         }
     }
 
     /// A new session to the same URL with the same headers, without session
     /// id or negotiated version: ready for a fresh `initialize`.
     pub(crate) fn renewed(&self) -> Self {
-        HttpSession::new(&self.url, &self.headers)
+        HttpSession::new(&self.endpoint.url, &self.endpoint.headers)
     }
 
     /// Whether the server ended this session (`404` to a request that carried
     /// its `Mcp-Session-Id`).
     pub(crate) fn is_expired(&self) -> bool {
-        self.expired.load(Ordering::SeqCst)
+        self.endpoint.expired.load(Ordering::SeqCst)
+    }
+
+    /// The session id and the negotiated protocol version, as sent now.
+    fn session_values(&self) -> (Option<String>, Option<String>) {
+        let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+        (state.session_id.clone(), state.protocol_version.clone())
     }
 
     /// One request with a response, bounded by `timeout` for the whole exchange
@@ -159,16 +193,40 @@ impl HttpSession {
 
     /// Answers a server request that arrived in an event-stream reply with
     /// [`crate::mcp::server_request_reply`], as its own `POST` (the server
-    /// acknowledges it with `202 Accepted`). Bounded by what is left of the
-    /// call's deadline; a failed answer leaves the call to its own outcome.
-    /// Notifications and other messages get no answer.
+    /// acknowledges it with `202 Accepted`). Sent from a thread of its own, so
+    /// the stream is read on while the answer waits for its acknowledgement.
+    /// Bounded by what is left of the call's deadline; a failed answer leaves
+    /// the call to its own outcome (a `404` still marks the session expired).
+    /// Notifications and other messages get no answer, nor does a request
+    /// past the deadline or beyond [`MAX_PENDING_ANSWERS`].
     fn answer_server_message(&self, msg: &Value, deadline: Instant) {
         let Some(reply) = crate::mcp::server_request_reply(msg) else {
             return;
         };
         let left = deadline.saturating_duration_since(Instant::now());
-        if !left.is_zero() {
-            let _ = self.post(&reply, left);
+        if left.is_zero() {
+            return;
+        }
+        let pending = &self.endpoint.pending_answers;
+        if pending.fetch_add(1, Ordering::SeqCst) >= MAX_PENDING_ANSWERS {
+            pending.fetch_sub(1, Ordering::SeqCst);
+            return;
+        }
+        let (session_id, protocol_version) = self.session_values();
+        let endpoint = self.endpoint.clone();
+        let spawned = std::thread::Builder::new()
+            .name("mcp-http-answer".into())
+            .spawn(move || {
+                let _ = endpoint.post(
+                    &reply,
+                    left,
+                    session_id.as_deref(),
+                    protocol_version.as_deref(),
+                );
+                endpoint.pending_answers.fetch_sub(1, Ordering::SeqCst);
+            });
+        if spawned.is_err() {
+            pending.fetch_sub(1, Ordering::SeqCst);
         }
     }
 
@@ -186,16 +244,19 @@ impl HttpSession {
         let Some(session_id) = session_id else {
             return;
         };
-        let mut req = self
-            .agent
-            .delete(&self.url)
-            .timeout(CLOSE_TIMEOUT)
-            .set("Mcp-Session-Id", &session_id);
+        // An agent of its own: the shared one waits up to `CONNECT_TIMEOUT`
+        // for a connection, longer than the whole `DELETE` may take.
+        let mut req = agent(CLOSE_TIMEOUT)
+            .delete(&self.endpoint.url)
+            .timeout(CLOSE_TIMEOUT);
+        for (name, value) in &self.endpoint.headers {
+            if !is_session_header(name) {
+                req = req.set(name, value);
+            }
+        }
+        req = req.set("Mcp-Session-Id", &session_id);
         if let Some(v) = &protocol_version {
             req = req.set("MCP-Protocol-Version", v);
-        }
-        for (name, value) in &self.headers {
-            req = req.set(name, value);
         }
         // `405` means the server keeps sessions until it ends them itself;
         // errors have no one to go to while closing.
@@ -203,22 +264,39 @@ impl HttpSession {
     }
 
     fn post(&self, msg: &Value, timeout: Duration) -> Result<ureq::Response, RpcError> {
+        let (session_id, protocol_version) = self.session_values();
+        self.endpoint.post(
+            msg,
+            timeout,
+            session_id.as_deref(),
+            protocol_version.as_deref(),
+        )
+    }
+}
+
+impl Endpoint {
+    /// One `POST` of `msg` with the given session values. A `404` to a
+    /// request that carried a session id marks the session expired.
+    fn post(
+        &self,
+        msg: &Value,
+        timeout: Duration,
+        session_id: Option<&str>,
+        protocol_version: Option<&str>,
+    ) -> Result<ureq::Response, RpcError> {
         let mut req = self
             .agent
             .post(&self.url)
             .timeout(timeout)
             .set("Content-Type", "application/json")
             .set("Accept", "application/json, text/event-stream");
-        let sent_session_id = {
-            let state = self.state.lock().unwrap();
-            if let Some(sid) = &state.session_id {
-                req = req.set("Mcp-Session-Id", sid);
-            }
-            if let Some(v) = &state.protocol_version {
-                req = req.set("MCP-Protocol-Version", v);
-            }
-            state.session_id.is_some()
-        };
+        if let Some(sid) = session_id {
+            req = req.set("Mcp-Session-Id", sid);
+        }
+        if let Some(v) = protocol_version {
+            req = req.set("MCP-Protocol-Version", v);
+        }
+        let sent_session_id = session_id.is_some();
         for (name, value) in &self.headers {
             req = req.set(name, value);
         }
@@ -951,6 +1029,15 @@ mod lifecycle_tests {
         assert_eq!(seen, ["roots/list", "notifications/message"]);
     }
 
+    /// Waits up to 5 s until `log` holds `n` answers.
+    fn wait_for_answers(log: &Log, n: usize) -> usize {
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while answers(log).len() < n && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        answers(log).len()
+    }
+
     /// No answer is sent once the call's deadline passed.
     #[test]
     fn no_answer_after_the_deadline() {
@@ -958,8 +1045,124 @@ mod lifecycle_tests {
         let session = HttpSession::new(&url, &[]);
         let ask = json!({"jsonrpc": "2.0", "id": 1, "method": "roots/list"});
         session.answer_server_message(&ask, Instant::now());
-        assert!(log.lock().unwrap().is_empty());
         session.answer_server_message(&ask, Instant::now() + Duration::from_secs(5));
+        assert_eq!(wait_for_answers(&log, 1), 1);
+        std::thread::sleep(Duration::from_millis(200));
+        assert_eq!(answers(&log).len(), 1, "answer past the deadline was sent");
+    }
+
+    /// At most `MAX_PENDING_ANSWERS` answers are in flight; more are dropped.
+    #[test]
+    fn no_answer_beyond_the_pending_limit() {
+        let (url, log) = raw_server(|_, stream, _| write_reply(stream, "202 Accepted", &[], ""));
+        let session = HttpSession::new(&url, &[]);
+        let ask = json!({"jsonrpc": "2.0", "id": 1, "method": "ping"});
+        let deadline = Instant::now() + Duration::from_secs(5);
+        session
+            .endpoint
+            .pending_answers
+            .store(MAX_PENDING_ANSWERS, Ordering::SeqCst);
+        session.answer_server_message(&ask, deadline);
+        assert_eq!(
+            session.endpoint.pending_answers.load(Ordering::SeqCst),
+            MAX_PENDING_ANSWERS
+        );
+        session.endpoint.pending_answers.store(0, Ordering::SeqCst);
+        session.answer_server_message(&ask, deadline);
+        assert_eq!(wait_for_answers(&log, 1), 1);
+        std::thread::sleep(Duration::from_millis(200));
         assert_eq!(answers(&log).len(), 1);
+        assert_eq!(session.endpoint.pending_answers.load(Ordering::SeqCst), 0);
+    }
+
+    /// A server that acknowledges an answer only late (or never) does not
+    /// hold up the call: its response in the stream is read meanwhile.
+    #[test]
+    fn a_slow_answer_acknowledgement_does_not_hold_up_the_call() {
+        let (url, log) = raw_server(|seen, stream, log| {
+            if seen.verb != "POST" {
+                return write_reply(stream, "200 OK", &[], "");
+            }
+            match seen.body["method"].as_str() {
+                Some("initialize") => initialize_reply(seen, stream),
+                Some("tools/call") => {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nConnection: close\r\n\
+                          Content-Type: text/event-stream\r\n\r\n",
+                    );
+                    let ping = json!({"jsonrpc": "2.0", "id": 5, "method": "ping"});
+                    let _ = stream.write_all(format!("data: {ping}\n\n").as_bytes());
+                    let _ = stream.flush();
+                    wait_for_answers(log, 1);
+                    let done = json!({"jsonrpc": "2.0", "id": seen.body["id"],
+                                      "result": {"ok": true}});
+                    let _ = stream.write_all(format!("data: {done}\n\n").as_bytes());
+                }
+                // The answer: acknowledged only after the call's timeout.
+                _ => {
+                    std::thread::sleep(Duration::from_secs(6));
+                    write_reply(stream, "202 Accepted", &[], "");
+                }
+            }
+        });
+        let session = HttpSession::new(&url, &[]);
+        session
+            .request("initialize", json!({}), Duration::from_secs(5))
+            .unwrap();
+        let start = Instant::now();
+        let out = session
+            .request("tools/call", json!({}), Duration::from_secs(3))
+            .unwrap();
+        assert_eq!(out["ok"], true);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(answers(&log).len(), 1);
+    }
+
+    /// A configured `Mcp-Session-Id` or `MCP-Protocol-Version` header never
+    /// replaces the session's own values on `DELETE`.
+    #[test]
+    fn delete_carries_the_session_values_over_configured_headers() {
+        let (url, log) = closing_server("200 OK");
+        let headers = [
+            ("mcp-session-id".to_string(), "stale".to_string()),
+            ("Mcp-Protocol-Version".to_string(), "1999-01-01".to_string()),
+        ];
+        let session = HttpSession::new(&url, &headers);
+        session
+            .request("initialize", json!({}), Duration::from_secs(5))
+            .unwrap();
+        drop(session);
+        let seen = log.lock().unwrap();
+        let delete = seen.iter().find(|s| s.verb == "DELETE").unwrap();
+        let values = |name: &str| -> Vec<&str> {
+            delete
+                .headers
+                .iter()
+                .filter(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+                .collect()
+        };
+        assert_eq!(values("mcp-session-id"), ["sess-9"]);
+        assert_eq!(values("mcp-protocol-version"), ["2025-03-26"]);
+    }
+
+    /// The `DELETE` bound covers connecting: an address that never answers
+    /// the connect does not keep closing for the agent's connect timeout.
+    #[test]
+    fn delete_to_an_unreachable_server_is_bounded() {
+        // TEST-NET-1 (RFC 5737): not routed, the connect either hangs or fails.
+        let session = HttpSession::new("http://192.0.2.1:9/mcp", &[]);
+        session.state.lock().unwrap().session_id = Some("sess-9".into());
+        let start = Instant::now();
+        drop(session);
+        assert!(
+            start.elapsed() < CLOSE_TIMEOUT + Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
     }
 }
