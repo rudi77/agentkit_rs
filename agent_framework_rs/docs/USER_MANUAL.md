@@ -1436,6 +1436,31 @@ im Task-Container mitgeliefertes `AGENTS.md` die Läufe nicht unvergleichbar mac
 > pflegen müsste. **`AGENTKIT.md` wird nicht mehr gelesen** — vorhandene Dateien
 > umbenennen.
 
+#### `AGENTS.md` in subdirectories
+
+A subdirectory can carry its own `AGENTS.md` (for example `frontend/AGENTS.md` in a
+monorepo). It is not read at start. The first time the agent reads, lists, writes or
+edits a path below that directory, agentkit appends the file to that tool result, once.
+Several levels come outermost first. The note names the file; its rules apply below that
+directory and take precedence over the workspace `AGENTS.md` where they conflict.
+
+- Only `AGENTS.md` is read, never `CLAUDE.md`.
+- `grep` and `glob_files` do not trigger it.
+- Directories such as `node_modules`, `target` or `.git` are skipped, and so are
+  directories outside the workspace (`--add-dir`, `--allow-read`).
+- The front matter of a nested file is ignored: guardrails (`deny`/`allow`) come only from
+  the global and the workspace file.
+- At most 4,000 characters of one file are shown; the note tells the agent where to read
+  the rest.
+- It is off with `--no-project-instructions` and with an own `--system`, like the prose of
+  the workspace file.
+- To turn it off on its own, set `AGENTKIT_NESTED_INSTRUCTIONS=0`, permanently in the
+  `env` block of `~/.agentkit/config.json`:
+
+```json
+"env": { "AGENTKIT_NESTED_INSTRUCTIONS": "0" }
+```
+
 ### Leitplanken (`deny`/`allow`)
 
 Ein **optionales** YAML-Frontmatter ganz oben in der `AGENTS.md` setzt harte Regeln für

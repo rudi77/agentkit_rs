@@ -126,7 +126,8 @@ pub use app::{
     fmt_usage, init_project_instructions, klaere_projekt_allow, load_dotenv,
     load_project_instructions, load_project_instructions_in, plan_with_bus_updates, render_steps,
     trust_project_allow_in, CodingAgentConfig, ContextReport, ContextSegment, ExtraToolCtx,
-    ExtraTools, InitOutcome, ProjectInstructions, SessionMode, PROJECT_INSTRUCTIONS,
+    ExtraTools, InitOutcome, ProjectInstructions, SessionMode, NESTED_INSTRUCTIONS_ENV,
+    PROJECT_INSTRUCTIONS,
 };
 
 // Benutzer-Konfiguration (~/.agentkit/config.json)

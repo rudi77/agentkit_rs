@@ -393,6 +393,25 @@ sonst:
   wird nie gefragt: eine unbestätigte Liste bleibt unwirksam, eine Hinweiszeile nennt den
   Weg (`agentkit config trust` im Projektverzeichnis). `deny:` gilt immer sofort, `allow:`
   aus `~/.agentkit/AGENTS.md` wie bisher, und mit `-y` entfällt die Frage.
+- **Nested `AGENTS.md`** (`src/coding/nested_instructions.rs`, issue #277, no Python
+  counterpart). An `AGENTS.md` in a subdirectory of the workspace is not read at start: a
+  monorepo can carry many, and most never matter for the task. When `read_file`,
+  `list_files`, `write_file` or `edit_file` first reach a path below such a directory, its
+  body is appended to that tool result once, outermost directory first, with a header that
+  names the file and says it takes precedence over the workspace file below that directory.
+  `grep` and `glob_files` do not load it (one call covers a whole tree). Only `AGENTS.md`
+  counts, never `CLAUDE.md`; directories that the search tools skip (`node_modules`,
+  `target`, `.git`, …) are skipped here too, and so are `--add-dir`/`--allow-read` roots.
+  Same trust as the workspace file's prose, so the same switches: off with
+  `--no-project-instructions` and under an own `--system`. The front matter of a nested file
+  is ignored; guardrails come only from the files loaded at start, so a file found mid-run
+  cannot change the shell policy or skip the `allow` confirmation. Each file shows at most
+  4,000 characters, one result at most 8,000; a file that no longer fits comes with the next
+  call that reaches it. "Once" means once per agent (registry): a sub-agent has its own
+  context and gets the note again; after `/clear` or a compaction it is not repeated.
+  `AGENTKIT_NESTED_INSTRUCTIONS=0` (or `false`/`off`/`no`, also via the `env` block of
+  `config.json`) turns it off — an environment variable for the same reason as
+  `AGENTKIT_BACKGROUND_SHELLS`.
 - **Markdown-Auszeichnung im REPL** (`MarkdownStream` in `agentkit_app`, kein
   Python-Pendant). Zeichnet die gestreamte Antwort zeilenweise aus (Überschriften,
   Aufzählungen, `**fett**`, `` `code` ``, Code-Fences) — zeilenweise, weil ein

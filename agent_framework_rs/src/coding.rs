@@ -20,6 +20,7 @@ use std::process::Command;
 use std::sync::{Arc, Mutex, RwLock};
 
 mod checkpoint_store;
+mod nested_instructions;
 mod shells;
 #[cfg(feature = "tui")]
 pub(crate) use checkpoint_store::take_deferred_warnings;
@@ -542,6 +543,10 @@ pub struct CodingTools {
     /// Register the background-shell tools? Off by default: the tool list the
     /// model sees stays as it was.
     background_shells: bool,
+    /// Append a subdirectory's `AGENTS.md` to the first result that reaches
+    /// it (see [`nested_instructions`]). Off by default; the frontends turn it
+    /// on together with the workspace `AGENTS.md`.
+    nested_instructions: bool,
     /// `--sandbox`: handles of the writable roots, opened when each root
     /// becomes known and reused for every shell (see [`crate::sandbox`]).
     /// Shared by all clones like `add_dirs`.
@@ -591,6 +596,7 @@ impl CodingTools {
             hooks: Arc::new(Hooks::default()),
             shells: Arc::new(Mutex::new(BackgroundShells::default())),
             background_shells: false,
+            nested_instructions: false,
             sandbox_roots,
         }
     }
@@ -600,6 +606,13 @@ impl CodingTools {
     /// like [`Self::with_hooks`].
     pub fn with_background_shells(mut self, on: bool) -> Self {
         self.background_shells = on;
+        self
+    }
+
+    /// Turns on nested `AGENTS.md` loading (see the field). Call it BEFORE
+    /// `register()`, like [`Self::with_hooks`].
+    pub fn with_nested_instructions(mut self, on: bool) -> Self {
+        self.nested_instructions = on;
         self
     }
 
@@ -896,6 +909,17 @@ impl CodingTools {
                 generisch
             }
         })
+    }
+
+    /// The nested-instructions note for a path a tool just used, or `None`.
+    /// Resolved like a read: a path that worked for the tool resolves here too.
+    fn nested_instructions_note(
+        &self,
+        path: &str,
+        seen: &Mutex<std::collections::HashSet<PathBuf>>,
+    ) -> Option<String> {
+        let target = kanonisch(&self.safe_read(path).ok()?)?;
+        nested_instructions::note(&self.inner.workspace, &target, seen)
     }
 
     pub fn list_files(&self, path: &str) -> Result<String, String> {
@@ -2008,9 +2032,14 @@ Verhalten herstellt."
             }
         }
 
-        // Nur die Namen, die DIESER Aufruf registriert hat — eine Registry kann
-        // schon fremde Tools tragen, und die gehen weder Deklaration noch Hooks
-        // dieser Instanz etwas an.
+        // One set per registration = per agent: see `nested_instructions::Seen`.
+        let seen: Option<nested_instructions::Seen> = self
+            .nested_instructions
+            .then(|| Arc::new(Mutex::new(std::collections::HashSet::new())));
+
+        // Only the names THIS call registered: a registry may already carry
+        // other tools, and neither the declaration nor the hooks of this
+        // instance concern them.
         for name in registry.names() {
             if vorher.contains(&name) {
                 continue;
@@ -2023,6 +2052,14 @@ Verhalten herstellt."
                 ToolEffect::Destructive
             };
             registry.declare(&name, effect);
+            // Inside the hooks: a pre-hook that blocks the call loads nothing,
+            // and a post-hook sees what the model will see.
+            if let Some(seen) = &seen {
+                if nested_instructions::TOOLS.contains(&name.as_str()) {
+                    let (me, seen) = (self.clone(), seen.clone());
+                    registry.wrap(&name, |f| nested_instructions::wrap(f, me, seen));
+                }
+            }
             if !self.hooks.is_empty() {
                 let (hooks, ws, run) = (&self.hooks, &self.inner.workspace, self.run.clone());
                 registry.wrap(&name, |f| hooks.wrap(&name, f, ws, run));
