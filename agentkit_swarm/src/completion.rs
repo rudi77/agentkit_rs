@@ -9,6 +9,7 @@
 
 use crate::events::{SwarmEvent, SwarmEventBus};
 use crate::message::{AgentId, DeliveryResult, MessageKind, SwarmMessage};
+use agentkit::{AgentEvent, EventBus, EventData};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
@@ -34,6 +35,19 @@ pub enum CompletionReason {
     },
     MessageLimitReached,
     MaxRuntimeReached,
+    /// The input plus output tokens of all members, their helpers included,
+    /// reached [`SwarmBuilder::max_tokens`](crate::SwarmBuilder::max_tokens).
+    /// `used` may exceed `limit`: calls already in flight still report.
+    TokenLimitReached {
+        used: u64,
+        limit: u64,
+    },
+    /// The model calls of all members, their helpers included, reached
+    /// [`SwarmBuilder::max_model_calls`](crate::SwarmBuilder::max_model_calls).
+    ModelCallLimitReached {
+        used: u64,
+        limit: u64,
+    },
     /// Der Schwarm hat eine Weile nichts mehr getan: nichts in Arbeit, keine
     /// Events. Das ist der HÄNGE-SCHUTZ an Stelle einer Gesamtlaufzeit.
     ///
@@ -149,6 +163,88 @@ impl MessageBudget {
 
     pub fn used(&self) -> usize {
         self.state.lock().unwrap().used
+    }
+}
+
+/// Optional limits on the model usage of the whole swarm, counted from the
+/// `token_usage` and `step` events on the swarm's agent bus.
+///
+/// Counted on the bus and not per member, because a member's helpers (the
+/// `task` tool) publish their events there too and cost the same. The other
+/// side: a bus shared with agents outside the swarm counts their calls as
+/// well, which stops the swarm early rather than late.
+///
+/// Unlike [`MessageBudget`] this is a hard stop: once a limit is reached the
+/// monitor ends the swarm and cancels running turns, because letting them
+/// finish would spend exactly what the limit is there to cap.
+pub(crate) struct UsageBudget {
+    events: Receiver<AgentEvent>,
+    max_tokens: Option<u64>,
+    max_model_calls: Option<u64>,
+    tokens: u64,
+    /// One per `token_usage` event (streamed or `complete()` call).
+    reported_calls: u64,
+    steps: u64,
+}
+
+impl UsageBudget {
+    /// Subscribes to `bus`; called before any member starts, so no call is
+    /// missed. `None` without a limit: an unread subscription would only
+    /// collect every event of the run. `EventBus` has no unsubscribe, so the
+    /// subscription's sender stays on a longer-lived bus after the swarm;
+    /// publishing to it then fails cheaply.
+    pub fn new(
+        bus: &EventBus,
+        max_tokens: Option<u64>,
+        max_model_calls: Option<u64>,
+    ) -> Option<Self> {
+        if max_tokens.is_none() && max_model_calls.is_none() {
+            return None;
+        }
+        Some(UsageBudget {
+            events: bus.subscribe(),
+            max_tokens,
+            max_model_calls,
+            tokens: 0,
+            reported_calls: 0,
+            steps: 0,
+        })
+    }
+
+    /// Counts the events published so far and returns the first limit
+    /// reached. Reached means `used >= limit`, the rule of agentkit-work's
+    /// budgets, so a limit of 0 is reached without any call.
+    pub fn check(&mut self) -> Option<CompletionReason> {
+        for event in self.events.try_iter() {
+            match (event.etype, &event.data) {
+                (agentkit::TOKEN_USAGE, EventData::TokenUsage(usage)) => {
+                    self.reported_calls = self.reported_calls.saturating_add(1);
+                    self.tokens = self
+                        .tokens
+                        .saturating_add(usage.input_tokens)
+                        .saturating_add(usage.output_tokens);
+                }
+                (agentkit::STEP, _) => self.steps = self.steps.saturating_add(1),
+                _ => {}
+            }
+        }
+        if let Some(limit) = self.max_tokens.filter(|&limit| self.tokens >= limit) {
+            return Some(CompletionReason::TokenLimitReached {
+                used: self.tokens,
+                limit,
+            });
+        }
+        // A provider that reports no usage still counts its steps, one model
+        // call each. A step is announced before its call, so only a step
+        // beyond the limit reaches it; otherwise the last allowed call would
+        // be cancelled.
+        let limit = self.max_model_calls?;
+        (self.reported_calls >= limit || self.steps > limit).then(|| {
+            CompletionReason::ModelCallLimitReached {
+                used: self.reported_calls.max(self.steps),
+                limit,
+            }
+        })
     }
 }
 
@@ -667,5 +763,94 @@ mod tests {
         assert_eq!(budget.used(), 0);
         assert!(budget.try_consume());
         assert!(!budget.exhausted());
+    }
+
+    fn publish_usage(bus: &EventBus, input: u64, output: u64) {
+        bus.publish(AgentEvent::new(
+            agentkit::TOKEN_USAGE,
+            EventData::TokenUsage(agentkit::Usage {
+                input_tokens: input,
+                output_tokens: output,
+                cached_input_tokens: input / 2,
+            }),
+        ));
+    }
+
+    fn publish_step(bus: &EventBus, step: usize) {
+        bus.publish(AgentEvent::new(agentkit::STEP, EventData::Step { step }));
+    }
+
+    #[test]
+    fn usage_budget_without_limits_does_not_subscribe() {
+        assert!(UsageBudget::new(&EventBus::new(), None, None).is_none());
+    }
+
+    #[test]
+    fn token_limit_counts_input_plus_output_tokens() {
+        let bus = EventBus::new();
+        let mut budget = UsageBudget::new(&bus, Some(100), None).unwrap();
+        publish_usage(&bus, 60, 30);
+        assert_eq!(budget.check(), None, "90 tokens are below the limit");
+        publish_usage(&bus, 5, 5);
+        assert_eq!(
+            budget.check(),
+            Some(CompletionReason::TokenLimitReached {
+                used: 100,
+                limit: 100
+            })
+        );
+    }
+
+    #[test]
+    fn model_call_limit_counts_reported_calls() {
+        let bus = EventBus::new();
+        let mut budget = UsageBudget::new(&bus, None, Some(2)).unwrap();
+        for step in 1..=2 {
+            publish_step(&bus, step);
+            assert_eq!(budget.check(), None, "step {step} may still make its call");
+            publish_usage(&bus, 1, 1);
+        }
+        assert_eq!(
+            budget.check(),
+            Some(CompletionReason::ModelCallLimitReached { used: 2, limit: 2 })
+        );
+    }
+
+    #[test]
+    fn model_call_limit_counts_steps_of_a_provider_without_usage() {
+        let bus = EventBus::new();
+        let mut budget = UsageBudget::new(&bus, None, Some(2)).unwrap();
+        publish_step(&bus, 1);
+        publish_step(&bus, 2);
+        assert_eq!(budget.check(), None, "two calls are within the limit");
+        publish_step(&bus, 3);
+        assert_eq!(
+            budget.check(),
+            Some(CompletionReason::ModelCallLimitReached { used: 3, limit: 2 })
+        );
+    }
+
+    #[test]
+    fn a_zero_limit_is_reached_without_any_call() {
+        let bus = EventBus::new();
+        let mut budget = UsageBudget::new(&bus, Some(0), Some(5)).unwrap();
+        assert_eq!(
+            budget.check(),
+            Some(CompletionReason::TokenLimitReached { used: 0, limit: 0 })
+        );
+    }
+
+    #[test]
+    fn the_token_limit_is_reported_before_the_model_call_limit() {
+        let bus = EventBus::new();
+        let mut budget = UsageBudget::new(&bus, Some(10), Some(1)).unwrap();
+        publish_usage(&bus, 10, 0);
+        assert_eq!(
+            budget.check(),
+            Some(CompletionReason::TokenLimitReached {
+                used: 10,
+                limit: 10
+            })
+        );
     }
 }

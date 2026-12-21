@@ -10,7 +10,7 @@ use crate::actor_ref::AgentActorRef;
 use crate::agent_actor::{actor_loop, SwarmToolContext};
 use crate::completion::{
     completion_loop, CompletionPolicy, CompletionReason, CompletionSetup, DeadLetter,
-    MessageBudget, ProposalOutcome, SwarmResult,
+    MessageBudget, ProposalOutcome, SwarmResult, UsageBudget,
 };
 use crate::directory::PeerDirectory;
 use crate::error::SwarmError;
@@ -72,6 +72,8 @@ pub struct SwarmBuilder {
     max_messages: usize,
     max_hops: u32,
     max_runtime: Option<Duration>,
+    max_tokens: Option<u64>,
+    max_model_calls: Option<u64>,
     max_idle: Duration,
     vote_window: Duration,
     turn_timeout: Option<Duration>,
@@ -91,6 +93,8 @@ impl SwarmBuilder {
             max_messages: DEFAULT_MAX_MESSAGES,
             max_hops: DEFAULT_MAX_HOPS,
             max_runtime: None,
+            max_tokens: None,
+            max_model_calls: None,
             max_idle: DEFAULT_MAX_IDLE,
             vote_window: DEFAULT_VOTE_WINDOW,
             turn_timeout: None,
@@ -137,6 +141,31 @@ impl SwarmBuilder {
         self
     }
 
+    /// Limit on the input plus output tokens of all members together, their
+    /// helpers included, counted from the `token_usage` events on the agent
+    /// bus (see [`agent_bus`](Self::agent_bus)). Without it (the default)
+    /// there is none.
+    ///
+    /// Reaching it ends `join()` with [`CompletionReason::TokenLimitReached`]
+    /// like the runtime limit: running turns are cancelled, without the grace
+    /// period of a consensus. The check runs on the monitor's 100 ms tick and
+    /// a call in flight still reports, so the swarm may end somewhat above
+    /// the limit. A limit of 0 ends the swarm at the monitor's first check.
+    pub fn max_tokens(mut self, limit: u64) -> Self {
+        self.max_tokens = Some(limit);
+        self
+    }
+
+    /// Limit on the model calls of all members together, their helpers
+    /// included: one per `token_usage` event, but at least one per agent
+    /// step, so a provider that reports no usage is limited too. Ends
+    /// `join()` with [`CompletionReason::ModelCallLimitReached`]; otherwise
+    /// like [`max_tokens`](Self::max_tokens).
+    pub fn max_model_calls(mut self, limit: u64) -> Self {
+        self.max_model_calls = Some(limit);
+        self
+    }
+
     /// Wie lange der Schwarm untätig sein darf, bevor `join()` mit
     /// [`CompletionReason::Idle`] endet. Das ist der Hänge-Schutz; ihn auf sehr
     /// große Werte zu setzen heißt, sich auf Konsens, Budget oder den
@@ -169,6 +198,10 @@ impl SwarmBuilder {
     /// Gemeinsamer Bus für die [`agentkit::AgentEvent`]s aller Agenten
     /// (Events sind mit `source` = Agent-ID getaggt). Ohne Angabe wird ein
     /// frischer Bus angelegt.
+    ///
+    /// The token and model-call limits count every call reported on this bus
+    /// while the swarm runs, including those of agents outside the swarm
+    /// that share it.
     pub fn agent_bus(mut self, bus: EventBus) -> Self {
         self.agent_bus = Some(bus);
         self
@@ -215,6 +248,8 @@ impl Swarm {
             max_messages,
             max_hops,
             max_runtime,
+            max_tokens,
+            max_model_calls,
             max_idle,
             vote_window,
             turn_timeout,
@@ -225,6 +260,8 @@ impl Swarm {
         // Vor jedem Spawn abonnieren — der Monitor in `join()` verpasst nichts.
         let events_rx = swarm_bus.subscribe();
         let agent_bus = agent_bus.unwrap_or_default();
+        // Like `events_rx`: subscribed before any member can make a call.
+        let usage = UsageBudget::new(&agent_bus, max_tokens, max_model_calls);
         let stop = Arc::new(AtomicBool::new(false));
         let completed = Arc::new(AtomicBool::new(false));
         let budget = Arc::new(MessageBudget::new(max_messages));
@@ -364,6 +401,7 @@ impl Swarm {
             required_approvals,
             msg_seq,
             deadline: max_runtime.map(|d| Instant::now() + d),
+            usage,
             max_idle,
         })
     }
@@ -392,6 +430,8 @@ pub struct SwarmHandle {
     required_approvals: usize,
     msg_seq: Arc<AtomicU64>,
     deadline: Option<Instant>,
+    /// `None` without a token or model-call limit.
+    usage: Option<UsageBudget>,
     max_idle: Duration,
 }
 
@@ -480,20 +520,21 @@ impl SwarmHandle {
     }
 
     /// Keep the same stop conditions while waiting for the last turns to finish.
-    /// User cancellation takes precedence over the runtime limit.
-    fn interruption(&self, cancel: Option<&Cancel>) -> Option<CompletionReason> {
+    /// User cancellation takes precedence over the runtime limit, and that
+    /// over the usage limits.
+    fn interruption(&mut self, cancel: Option<&Cancel>) -> Option<CompletionReason> {
         if cancel.is_some_and(|c| c.load(Ordering::SeqCst)) {
             Some(CompletionReason::Stopped)
         } else if self.deadline.is_some_and(|d| Instant::now() >= d) {
             Some(CompletionReason::MaxRuntimeReached)
         } else {
-            None
+            self.usage.as_mut().and_then(UsageBudget::check)
         }
     }
 
     /// Der gemeinsame Monitor-Loop von [`join`](Self::join) und
     /// [`join_with_cancel`](Self::join_with_cancel).
-    fn monitor(self, cancel: Option<&Cancel>) -> SwarmResult {
+    fn monitor(mut self, cancel: Option<&Cancel>) -> SwarmResult {
         let mut turns: HashMap<AgentId, usize> = HashMap::new();
         let mut failed: Option<AgentId> = None;
         // Zugestellte, aber noch nicht abgearbeitete Nachrichten. Jede erfolgreiche
@@ -560,9 +601,10 @@ impl SwarmHandle {
     }
 
     /// Wait only for turns that have started. New messages are rejected after
-    /// completion. The grace period cannot override a stop or a runtime limit.
+    /// completion. The grace period cannot override a stop, the runtime limit
+    /// or a usage limit.
     fn quiesce(
-        &self,
+        &mut self,
         turns: &mut HashMap<AgentId, usize>,
         mut laufend: i64,
         cancel: Option<&Cancel>,

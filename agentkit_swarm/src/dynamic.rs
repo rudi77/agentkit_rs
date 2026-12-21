@@ -56,6 +56,13 @@ pub struct SwarmLimits {
     /// Ressource ist das Modell-Kontingent, nicht die Zeit. Ein vom Modell
     /// gesetztes `max_laufzeit_s` gilt trotzdem und wird hierauf gedeckelt.
     pub max_runtime_s: Option<u64>,
+    /// Token limit of every swarm (input plus output tokens of all members,
+    /// see `SwarmBuilder::max_tokens`). `None` = no limit. Set by the
+    /// frontend only; the model cannot choose or raise it.
+    pub max_tokens: Option<u64>,
+    /// Model-call limit of every swarm (see `SwarmBuilder::max_model_calls`).
+    /// `None` = no limit; like `max_tokens` not open to the model.
+    pub max_model_calls: Option<u64>,
     /// Nach so langer Untätigkeit endet der Schwarm ([`CompletionReason::Idle`]).
     pub max_idle_s: u64,
     /// Abstimmungsfrist in Sekunden nach Erreichen des Quorums; `0` = sofort
@@ -84,6 +91,8 @@ impl Default for SwarmLimits {
             max_agents: 6,
             max_messages: 2_000,
             max_runtime_s: None,
+            max_tokens: None,
+            max_model_calls: None,
             max_idle_s: 300,
             vote_window_s: 20,
             // Dieselbe Luft wie ein Sub-Agent — eine Quelle, kein zweites Literal.
@@ -669,6 +678,8 @@ fn reason_label(reason: &CompletionReason) -> &'static str {
         CompletionReason::Consensus { .. } => "konsens",
         CompletionReason::MessageLimitReached => "nachrichtenlimit",
         CompletionReason::MaxRuntimeReached => "laufzeitlimit",
+        CompletionReason::TokenLimitReached { .. } => "token_limit",
+        CompletionReason::ModelCallLimitReached { .. } => "model_call_limit",
         CompletionReason::Idle => "leerlauf",
         CompletionReason::ActorFailure { .. } => "actor_fehler",
         CompletionReason::Stopped => "abgebrochen",
@@ -732,6 +743,12 @@ fn render_result(result: &SwarmResult) -> String {
                  Enger fassen oder weniger Mitglieder."
             );
         }
+        CompletionReason::TokenLimitReached { used, limit } => {
+            out["hinweis"] = json!(usage_limit_hint(result, "token", *used, *limit));
+        }
+        CompletionReason::ModelCallLimitReached { used, limit } => {
+            out["hinweis"] = json!(usage_limit_hint(result, "model-call", *used, *limit));
+        }
         CompletionReason::Idle => {
             out["hinweis"] = json!(
                 "Der Schwarm hat eine Weile nichts mehr getan, ohne dass ein Vorschlag                  angenommen wurde — die Mitglieder haben aufgehört zu arbeiten, statt                  mit swarm_propose abzuschließen. Fasse zusammen, was du hast, oder                  formuliere den Auftrag so, dass klar ist, woran der Schwarm sein Ende                  erkennt."
@@ -747,6 +764,21 @@ fn render_result(result: &SwarmResult) -> String {
         }
     }
     out.to_string()
+}
+
+/// The hint for a swarm a token or model-call limit ended. A consensus may
+/// already stand: the limit then only cut its grace period short.
+fn usage_limit_hint(result: &SwarmResult, kind: &str, used: u64, limit: u64) -> String {
+    if result.proposals.iter().any(|p| p.accepted) {
+        return format!(
+            "The {kind} limit ({limit}, used {used}) ended the grace period after consensus."
+        );
+    }
+    format!(
+        "The {kind} limit of the swarm ({limit}, used {used}) was reached before a proposal \
+         was accepted; running turns were cancelled. Summarize what you have; the limit is \
+         set by the user, not by this tool."
+    )
 }
 
 // ------------------------------------------------------------------ Das Tool
@@ -955,6 +987,12 @@ fn starte(
 
     if let Some(sekunden) = geprueft.max_runtime_s {
         builder = builder.max_runtime(Duration::from_secs(sekunden));
+    }
+    if let Some(limit) = cfg.limits.max_tokens {
+        builder = builder.max_tokens(limit);
+    }
+    if let Some(limit) = cfg.limits.max_model_calls {
+        builder = builder.max_model_calls(limit);
     }
 
     for (spec_agent, id) in spec.agenten.iter().zip(&geprueft.ids) {
