@@ -22,7 +22,7 @@ Register-ArgumentCompleter -Native -CommandName agentkit -ScriptBlock {
     $values = switch ($prev) {
         'completions' { @('bash','zsh','fish','powershell') }
         'config'      { @('show','path','init') }
-        'work'        { @('create','list','run','resume','status','items','events','watch','budget','pause','cancel','add-items','retry','approve','reject') }
+        'work'        { @('create','list','run','resume','status','items','events','watch','budget','pause','cancel','add-items','edit-item','delete-item','retry','approve','reject','migrate') }
         # Only as the verb: after `-w graph`, `graph` is a directory name.
         'graph'       { if ($prevIndex -eq 1) { @('status','list','show','forget','merge','rename','doctor','trust','promote') } else { $opts } }
         'doctor'      { if ($prevIndex -eq 2 -and $tokens[1].ToString() -eq 'graph') { @('--repair') } else { $opts } }
