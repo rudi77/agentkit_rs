@@ -932,6 +932,7 @@ pub fn build_coding_agent(
     // approval as `run_shell` (`-y` approves it, a headless run without it
     // keeps the server down).
     mcp.set_restart_approval(approve);
+    agent.hooks = agent.tools.workspace_hooks.clone();
     let mcp_base = attach_mcp_tools(&mut agent, &mcp, cfg.dry_run);
     (agent, plan, skills, roles, mcp_base, coding)
 }
@@ -940,6 +941,9 @@ pub fn build_coding_agent(
 /// Both demo and coding agents need the dry-run policy on their current tools,
 /// the saved base and the hub that can register new tools at runtime.
 pub fn attach_mcp_tools(agent: &mut Agent, hub: &McpHub, dry_run: bool) -> ToolRegistry {
+    if agent.tools.workspace_hooks.is_none() {
+        agent.tools.workspace_hooks = agent.hooks.clone();
+    }
     let mut base = hub.apply(agent);
     if dry_run {
         hub.enable_dry_run();

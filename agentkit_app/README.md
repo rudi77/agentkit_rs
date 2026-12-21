@@ -31,6 +31,14 @@ und Erklärung des Tools gehen in jedem Modellaufruf mit, auch wenn nie ein Schw
 LLM-Zugang) gibt es keinen Coding-Agenten und damit auch kein `swarm`-Tool — dieselbe
 Grenze gilt dort schon fürs `task`-Tool.
 
+## Hooks
+
+Use `--hooks FILE` or `~/.agentkit/hooks.json` to check prompts and tool calls or
+receive session and answer notifications. The same prompt policy applies in demo mode
+and on cache hits. With `--patch` the session hooks run in the copy before the diff
+is generated. See the [hooks reference](../agent_framework_rs/docs/USER_MANUAL.md#hooks)
+for exit codes, variables and examples.
+
 ## Bauen, testen, installieren
 
 ```bash

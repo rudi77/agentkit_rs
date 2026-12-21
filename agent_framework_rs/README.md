@@ -719,13 +719,20 @@ sonst:
   ab (eine Liste bleibt die Wahrheit), MCP-Tools aus den `readOnlyHint`/`destructiveHint`-
   Annotationen ihres Servers. Behoben ist damit der dokumentierte Fehltreffer `update_plan`,
   den `--dry-run` wegen „update" blockierte.
-- **Hooks vor und nach Coding-Tools** (`src/hooks.rs`, `--hooks FILE`, kein Python-Pendant).
-  Shell-Kommandos aus `~/.agentkit/hooks.json` bzw. `--hooks`; Exit 2 blockiert (vorher) oder
-  meldet zurück (nachher), dieselben Codes wie Claude Code. Sie hängen an `CodingTools` wie
-  die Leitplanken — eine Regel nur für den Orchestrator wäre keine — und erreichen so jeden
-  Klon (Sub-Agenten, Schwarm, Work). Übergeben wird über `AGENTKIT_HOOKS` statt über
-  `CodingAgentConfig`: jeder Bauweg liest dieselbe Umgebung, genau wie bei `AGENTKIT_ALLOW`.
-  Nie aus dem Repository geladen: ein Hook führt Code ohne Rückfrage aus.
+- **Hooks around tools, prompts and sessions** (`src/hooks.rs`, no Python counterpart).
+  Shell commands come from `~/.agentkit/hooks.json` or `--hooks FILE` (`AGENTKIT_HOOKS`).
+  They run without approval, so agentkit never discovers them in a repository.
+  Exit 2 blocks a `pre_tool` call or adds feedback to a `post_tool` result.
+  Each registry keeps its workspace hooks for MCP tools, including those registered by
+  sub-agents and swarm members or added after a toggle. Graph tools use the same hooks.
+  The CLI and TUI also install hooks in demo mode.
+  `strategy::run_user_turn` checks `user_prompt` before a live or cached answer.
+  A rejection or interrupted check keeps the prompt out of the conversation and the
+  persistent REPL history. Only a completed answer triggers `stop`. The work executor
+  clears `Agent::hooks` because work items have no user turns.
+  The executable runs `session_start` and `session_end` in the session workspace
+  (the temporary copy with `--patch`). These events and `stop` only notify.
+  See the [hooks reference](docs/USER_MANUAL.md#hooks) for the event variables.
 - **Background shells** (`src/coding/shells.rs`, opt-in, no Python counterpart). With
   `AGENTKIT_BACKGROUND_SHELLS=1` the coding tools add `shell_start` (a long-running command such
   as a dev server or watcher; returns `shell-N` at once), `shell_output` (running or exit code,

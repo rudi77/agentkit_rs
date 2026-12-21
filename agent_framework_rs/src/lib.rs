@@ -75,7 +75,7 @@ pub use agent::{
     new_cancel, to_assistant_dict, Agent, AgentBuilder, Cancel, FactListener, RewindOutcome,
     RunHandle, SessionEndFn, Strategy, TurnContext, DELEGATE_NUDGE, PLAN_PREAMBLE, REACT_PREAMBLE,
 };
-pub use hooks::{Hooks, HOOKS_ENV};
+pub use hooks::{Hooks, WorkspaceHooks, HOOKS_ENV};
 pub use strategy::{
     is_plan, plan_reply, planned_task, revise_plan_task, run_strategy_from_str, run_with_strategy,
     PlanExecuteParams, PlanReply, PlanningParams, RunStrategy, NO_PLAN, PLAN_REPLY_HINT,

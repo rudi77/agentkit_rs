@@ -664,6 +664,9 @@ impl AgentExecutor for CodingAgentExecutor {
             self.approve.clone(),
             Arc::new(McpHub::empty()),
         );
+        // A work item's task is no prompt of a user: `user_prompt` and `stop`
+        // stay with the session that started the run. The tool hooks stay.
+        agent.hooks = None;
         if let Some(setup) = &self.agent_setup {
             // One key per attempt: the number of this item's EARLIER attempts
             // plus one. Not `previous_failures`: an attempt whose synchronous

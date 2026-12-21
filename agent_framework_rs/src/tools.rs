@@ -72,6 +72,9 @@ pub struct ToolRegistry {
     /// Deklarierte Wirkung je Tool-Name (siehe [`ToolEffect`]).
     effects: HashMap<String, ToolEffect>,
     pub(crate) verification: VerificationRoles,
+    /// The hub can serve several workspaces. Each registry keeps its own
+    /// policy for MCP tools added later, including after a live toggle.
+    pub(crate) workspace_hooks: Option<crate::WorkspaceHooks>,
     /// Tools whose calls run in call order (see [`ToolRegistry::declare_sequential`]).
     sequential: HashSet<String>,
     /// Called when the agent's conversation is reset, rewound or compacted
@@ -232,6 +235,7 @@ impl ToolRegistry {
             fns: HashMap::with_capacity(self.fns.len()),
             effects: self.effects.clone(),
             verification: self.verification.clone(),
+            workspace_hooks: self.workspace_hooks.clone(),
             sequential: self.sequential.clone(),
             context_resets: self.context_resets.clone(),
         };

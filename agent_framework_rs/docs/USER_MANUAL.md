@@ -381,7 +381,7 @@ beendet die Optionen (danach ist alles wörtlicher Auftrag, auch wenn es mit `-`
 | `--provider P` | `auto` \| `azure` \| `openai` \| `anthropic` \| `demo` (Default `auto`) |
 | `--demo` | Demo-Modus erzwingen (netzfrei) |
 | `--max-steps N` | max. Schleifen-Schritte (Default 600) |
-| `--hooks FILE` | Hook-Datei (JSON) laden — Shell-Kommandos vor/nach den Coding-Werkzeugen (siehe [Hooks](#hooks)); `~/.agentkit/hooks.json` wird immer geladen |
+| `--hooks FILE` | Load a hook file (JSON): shell commands around tool calls, prompts and sessions (see [Hooks](#hooks)); `~/.agentkit/hooks.json` is always loaded |
 | `--token-limit N` | Verbrauchs-Budget: Auftrag abbrechen, sobald die **gemessenen** Tokens (Ein- + Ausgabe, alle Agenten zusammen) N übersteigen → Exit 1 |
 | `--no-subagents` | das `task`-Werkzeug deaktivieren |
 | `--swarm` | das `swarm`-Tool dazugeben: der Agent kann zur Laufzeit einen Schwarm aus mehreren Agenten bilden. Ohne die Option ist es aus, weil sein Schema in jedem Modellaufruf Tokens kostet; dauerhaft an mit `"swarm": true` in `config.json` oder im Profil, `--no-swarm` hebt das für einen Lauf auf |
@@ -929,9 +929,9 @@ bindet.
   (nach der Wirkung, die ein Werkzeug deklariert; ohne Angabe nach seinem Namen) und
   protokolliert nur, was versucht wurde. Gut zum
   gefahrlosen Ausprobieren eines Auftrags.
-- **Hooks:** eigene Shell-Kommandos vor und nach jedem Datei-/Shell-/Git-Werkzeug — für
-  Formatter und Linter nach jeder Änderung oder eine Policy vor jedem Befehl. Details im
-  Abschnitt [Hooks](#hooks) unten.
+- **Hooks:** your own shell commands before and after each tool call, before each prompt,
+  after each answer and at the start and end of a session — for a formatter and linter after
+  every change or a policy before every command. Details in the section [Hooks](#hooks) below.
 - **Web access (`web_fetch`, opt-in):** off by default. With `AGENTKIT_WEB_FETCH=1` or
   `"web_fetch": true` in `config.json` the agent gets the `web_fetch` tool: one GET of a
   public `http://` or `https://` URL. Each fetch asks for approval like a shell command (shown
@@ -1035,38 +1035,65 @@ Reihenfolge geprüft; die erste, die entscheidet, gewinnt:
 
 ### Hooks
 
-Hooks sind Shell-Kommandos, die agentkit **vor** oder **nach** einem Werkzeug-Aufruf
-ausführt. Das Modell muss davon nichts wissen: formatieren, prüfen oder sperren passiert im
-Werkzeug selbst.
+Hooks run shell commands when a session begins or ends, before a prompt, after an
+answer and around tool calls. For example, a prompt policy can block a request before
+the model sees it or a cached answer is returned.
+
+Hooks run without approval in the current workspace. Keep scripts in a directory you
+control. A relative path such as `./log.sh` lets the workspace supply the program.
+This Bash example assumes you installed your scripts in `~/.agentkit` and have
+Python 3, Cargo and `notify-send` available. Only run project build tools in projects
+you trust.
 
 ```json
 {
+  "session_start": [{"command": "~/.agentkit/log.sh start"}],
+  "user_prompt": [{"command": "python3 ~/.agentkit/prompt_policy.py"}],
   "pre_tool": [
     {"matcher": "run_shell", "command": "python3 ~/.agentkit/policy.py"}
   ],
   "post_tool": [
     {"matcher": "write_file|edit_file", "command": "cargo fmt && cargo clippy -q", "timeout": 120}
-  ]
+  ],
+  "stop": [{"command": "notify-send 'agentkit is done'"}],
+  "session_end": [{"command": "~/.agentkit/log.sh end"}]
 }
 ```
 
-- **`matcher`** ist ein regulärer Ausdruck auf den ganzen Werkzeugnamen; ohne `matcher` gilt
-  der Hook für alle Werkzeuge. `timeout` ist in Sekunden angegeben (Standard: 60).
-- Das Kommando läuft im Arbeitsverzeichnis (`-w`), in derselben Shell wie `run_shell`, und
-  bekommt `AGENTKIT_HOOK_EVENT`, `AGENTKIT_TOOL`, `AGENTKIT_TOOL_ARGS` (JSON) und nach dem
-  Aufruf `AGENTKIT_TOOL_RESULT`.
-- **Exit 0** heißt: alles in Ordnung. **Exit 2** vor dem Aufruf verhindert ihn; der Agent
-  bekommt die Ausgabe des Hooks als Begründung. Exit 2 nach dem Aufruf hängt die Ausgabe ans
-  Ergebnis, etwa Lint-Fehler, die der Agent dann behebt. **Jeder andere Exit-Code** gilt als
-  defekter Hook: das Werkzeug läuft trotzdem, und im Ergebnis steht ein Vermerk. Die Codes
-  sind dieselben wie bei Claude Code.
-- Geladen werden `~/.agentkit/hooks.json` und die Datei aus `--hooks FILE` (oder
-  `AGENTKIT_HOOKS`). Eine Datei im Projekt wird **nicht** automatisch geladen: Ein Hook
-  führt Code ohne Rückfrage aus, und ein fremdes Repository soll das nicht über eine Datei
-  auslösen können.
-- Hooks gelten für die Coding-Werkzeuge (Dateien, Shell, Git) des Haupt-Agenten, der
-  Sub-Agenten, der Schwarm-Mitglieder und der Work-Items. MCP- und Graph-Werkzeuge laufen
-  ohne Hooks. `agentkit config show` zeigt, wie viele Hooks aktiv sind.
+| Event | When | Extra variables | Exit 2 |
+|---|---|---|---|
+| `pre_tool` | before a tool call | `AGENTKIT_TOOL`, `AGENTKIT_TOOL_ARGS` (JSON) | the tool does not run; the agent gets the hook's output as the reason |
+| `post_tool` | after a tool call | as `pre_tool`, plus `AGENTKIT_TOOL_RESULT` | the output is appended to the result, for example lint errors the agent then fixes |
+| `user_prompt` | before a model call or cache hit for a user turn | `AGENTKIT_PROMPT` | blocks the turn and reports the hook's reason (exit 1 for a one-shot run) |
+| `stop` | after an answer, including a cached answer | `AGENTKIT_ANSWER` | shows a warning |
+| `session_start` | when a session begins | — | shows a warning |
+| `session_end` | when a session ends | — | shows a warning |
+
+- agentkit loads `~/.agentkit/hooks.json` and the file specified by `--hooks FILE` or
+  `AGENTKIT_HOOKS`. It never searches the repository for hook files. Run
+  `agentkit config show` to see how many hooks are active.
+- Commands use the same shell as `run_shell` (Bash or Windows PowerShell).
+  agentkit creates a missing workspace for hooks. With `--patch` all hooks run in the
+  temporary copy, and the diff includes changes made by both session hooks.
+  Every hook receives `AGENTKIT_HOOK_EVENT`. Prompt, answer and result variables contain
+  the first 8,000 characters, with embedded NULs replaced by U+FFFD.
+- `matcher` is a regular expression on the whole tool name. Omit it to match every
+  supported tool. A matcher on a non-tool event invalidates the file. Tool hooks cover
+  coding, MCP and graph tools wherever available, including demo agents, sub-agents,
+  swarm members and work items. MCP hooks use the calling session's workspace.
+- Exit 0 means success. A command that fails to start, exceeds its `timeout` (default
+  60 seconds) or exits with a code other than 0 or 2 allows the operation to continue.
+  The tool result carries a note, or agentkit warns on stderr for other events.
+  Cancelling a pending prompt or pre-tool check prevents the prompt or call from proceeding.
+- Rejected prompts stay out of conversation history and the REPL history file.
+  The TUI still displays submitted input and keeps it in its in-memory input history.
+  `-p` reports the reason on stderr, ACP sends a message before returning `cancelled`,
+  and `mcp-serve` includes the reason in the tool error. A failed or cancelled turn
+  does not trigger `stop`.
+- A session spans one REPL, TUI, one-shot invocation (including `--each`), `mcp-serve`
+  process or ACP editor session. The deadline for `--timeout` includes `session_end`.
+  A forced exit can skip or interrupt that hook. Sub-agents, swarm members and work
+  items have no user turns of their own.
 
 ---
 

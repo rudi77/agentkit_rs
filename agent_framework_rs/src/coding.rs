@@ -27,6 +27,7 @@ mod shells;
 mod web;
 #[cfg(feature = "tui")]
 pub(crate) use checkpoint_store::take_deferred_warnings;
+pub(crate) use checkpoint_store::warn_user;
 pub use checkpoint_store::{purge_checkpoints, purge_workspace_checkpoints, sweep_orphans};
 use checkpoint_store::{CheckpointStore, Fingerprint};
 use shells::BackgroundShells;
@@ -641,6 +642,20 @@ impl CodingTools {
     pub fn with_hooks(mut self, hooks: Hooks) -> Self {
         self.hooks = Arc::new(hooks);
         self
+    }
+
+    /// This instance's hooks, bound to its workspace: for the MCP hub and
+    /// the agent's own events, which do not know the workspace.
+    pub fn workspace_hooks(&self) -> crate::hooks::WorkspaceHooks {
+        crate::hooks::WorkspaceHooks::new(self.hooks.clone(), &self.inner.workspace)
+    }
+
+    /// Wraps every tool in `registry` that is not in `before` in this
+    /// instance's hooks — for tools that are not coding tools but share the
+    /// agent (the executable's graph tools). The hooks stop with this
+    /// instance's run, like the coding tools.
+    pub fn apply_hooks(&self, registry: &mut ToolRegistry, before: &[String]) {
+        self.workspace_hooks().wrap_new(registry, before, &self.run);
     }
 
     /// Verdrahtet den Lauf-Kontext des besitzenden Agenten (siehe Feld `run`).
@@ -1807,6 +1822,7 @@ Verhalten herstellt."
     /// `only` beschränkt auf die genannten Tool-Namen (z. B. [`READ_ONLY_TOOLS`]
     /// für eine read-only-Sub-Agenten-Rolle); `None` = alle Tools.
     pub fn register(&self, registry: &mut ToolRegistry, only: Option<&[&str]>) {
+        registry.workspace_hooks = (!self.hooks.is_empty()).then(|| self.workspace_hooks());
         let want = |name: &str| only.map_or(true, |o| o.contains(&name));
         let vorher: std::collections::HashSet<String> = registry.names().into_iter().collect();
 

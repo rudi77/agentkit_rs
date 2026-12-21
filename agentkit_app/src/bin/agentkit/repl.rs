@@ -309,8 +309,18 @@ fn handle_mode(rest: &[&str], ctx: &ReplCtx) {
     }
 }
 
-/// Handles ONE REPL input (slash command, custom command or task). `false` = quit.
-fn repl_dispatch(user: &str, agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) -> bool {
+enum Dispatch {
+    Quit,
+    Remember,
+    Rejected,
+}
+
+fn repl_dispatch(
+    user: &str,
+    agent: &mut Agent,
+    renderer: &mut Renderer,
+    ctx: &ReplCtx,
+) -> Dispatch {
     let pal = ctx.pal;
     let expanded;
     let from_command = user.starts_with('/');
@@ -318,9 +328,9 @@ fn repl_dispatch(user: &str, agent: &mut Agent, renderer: &mut Renderer, ctx: &R
         let Some((prompt, notice)) = expand_prompt_command(user, ctx.prompt_commands) else {
             if !handle_slash(user, agent, ctx) {
                 println!("{}Bye.{}", pal.gray, pal.reset);
-                return false;
+                return Dispatch::Quit;
             }
-            return true;
+            return Dispatch::Remember;
         };
         if let Some(notice) = notice {
             println!("{}{notice}{}", pal.gray, pal.reset);
@@ -331,7 +341,7 @@ fn repl_dispatch(user: &str, agent: &mut Agent, renderer: &mut Renderer, ctx: &R
         user
     };
     let Some((prompt, strategy, plan_for)) = repl_plan_flow(user, from_command, ctx) else {
-        return true;
+        return Dispatch::Remember;
     };
     // Agent kurz herausnehmen, auf dem Worker laufen lassen, zurückholen.
     let vorher = agentkit::context_report(agent).total;
@@ -342,11 +352,14 @@ fn repl_dispatch(user: &str, agent: &mut Agent, renderer: &mut Renderer, ctx: &R
         &prompt,
         renderer,
         ctx.trace,
-        strategy,
+        agentkit::strategy::TurnSource::Model(strategy),
         &TokenBudget::new(ctx.token_limit),
         None,
     );
     *agent = back;
+    let Ok(final_text) = final_text else {
+        return Dispatch::Rejected;
+    };
     if let Some(task) = plan_for {
         if agentkit::is_plan(&final_text) {
             *ctx.pending_plan.borrow_mut() = Some((task, final_text));
@@ -382,7 +395,7 @@ fn repl_dispatch(user: &str, agent: &mut Agent, renderer: &mut Renderer, ctx: &R
     if let Some(path) = ctx.session {
         save_session(agent, path);
     }
-    true
+    Dispatch::Remember
 }
 
 pub(super) fn repl(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx, stdin_is_tty: bool) {
@@ -412,7 +425,7 @@ fn repl_piped(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) {
         if user.is_empty() {
             continue;
         }
-        if !repl_dispatch(user, agent, renderer, ctx) {
+        if matches!(repl_dispatch(user, agent, renderer, ctx), Dispatch::Quit) {
             return;
         }
     }
@@ -598,15 +611,19 @@ fn repl_editor(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) {
                 if raw.is_empty() {
                     continue;
                 }
+                // Check the expanded prompt before persisting the raw input,
+                // including arguments of custom slash commands.
+                let user = raw.replace("\\\n", "\n");
+                let action = repl_dispatch(&user, agent, renderer, ctx);
+                if matches!(action, Dispatch::Rejected) {
+                    continue;
+                }
                 let _ = rl.add_history_entry(raw);
-                // Anhängen statt Neuschreiben: zwei parallele REPLs überschreiben
-                // sich sonst gegenseitig die History.
+                // Append so concurrent REPLs keep each other's history.
                 if let Some(p) = &history {
                     let _ = rl.append_history(p);
                 }
-                // `\`-Fortsetzungen: der Backslash war nur der Umbruch-Marker.
-                let user = raw.replace("\\\n", "\n");
-                if !repl_dispatch(&user, agent, renderer, ctx) {
+                if matches!(action, Dispatch::Quit) {
                     return;
                 }
             }
