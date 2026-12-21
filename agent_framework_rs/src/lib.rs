@@ -79,7 +79,7 @@ pub use strategy::{
     is_plan, plan_reply, planned_task, revise_plan_task, run_strategy_from_str, run_with_strategy,
     PlanExecuteParams, PlanReply, PlanningParams, RunStrategy, NO_PLAN, PLAN_REPLY_HINT,
 };
-pub use tools::{is_likely_destructive, ToolEffect, ToolFn, ToolRegistry};
+pub use tools::{is_likely_destructive, ContextReset, ToolEffect, ToolFn, ToolRegistry};
 
 // CLI-Adapter: Unix-Pipe-Bausteine (Exit-Codes, Format, Stream-/JSON-Helfer).
 pub use cli::{
@@ -106,8 +106,8 @@ pub use planning::{Plan, PlanningOutput, PlanningStep, Step};
 #[cfg(feature = "pdf")]
 pub use coding::extract_pdf_text;
 pub use coding::{
-    coding_system, purge_checkpoints, purge_workspace_checkpoints, ApproveFn, CodingTools,
-    Guardrails, CODING_TOKEN_BUDGET, HELPER_TOKEN_BUDGET, READ_ONLY_TOOLS,
+    coding_system, purge_checkpoints, purge_workspace_checkpoints, without_nested_instructions,
+    ApproveFn, CodingTools, Guardrails, CODING_TOKEN_BUDGET, HELPER_TOKEN_BUDGET, READ_ONLY_TOOLS,
 };
 
 // Skills
@@ -126,7 +126,8 @@ pub use app::{
     fmt_usage, init_project_instructions, klaere_projekt_allow, load_dotenv,
     load_project_instructions, load_project_instructions_in, plan_with_bus_updates, render_steps,
     trust_project_allow_in, CodingAgentConfig, ContextReport, ContextSegment, ExtraToolCtx,
-    ExtraTools, InitOutcome, ProjectInstructions, SessionMode, PROJECT_INSTRUCTIONS,
+    ExtraTools, InitOutcome, ProjectInstructions, SessionMode, NESTED_INSTRUCTIONS_ENV,
+    PROJECT_INSTRUCTIONS,
 };
 
 // Benutzer-Konfiguration (~/.agentkit/config.json)
