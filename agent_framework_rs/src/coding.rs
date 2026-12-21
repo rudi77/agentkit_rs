@@ -2416,27 +2416,28 @@ fn anzeige_pfad(file: &Path, ws: &Path) -> String {
 
 /// Collect every file below `root` recursively; never enters an ignored folder.
 ///
-/// Ist `root` selbst eine Datei, ist sie das Ergebnis. Ohne diesen Fall lief
-/// `read_dir` auf einer Datei in einen Fehler, die Liste blieb leer, und `grep`
-/// meldete „(keine Treffer)" — für JEDE Suche in einer einzelnen Datei. In einem
-/// SWE-bench-Lauf über 25 Aufgaben waren das 136 von 659 grep-Aufrufen (21 %),
-/// alle mit demselben falschen Ergebnis: nicht bloß nutzlos, sondern eine falsche
-/// negative Auskunft, auf die das Modell seine nächsten Schritte stützte
-/// (typisch: statt fünf Trefferzeilen die ganze Datei per `read_file`).
+/// If `root` is a file itself, it is the result. Without this case `read_dir`
+/// failed on the file, the list stayed empty and `grep` reported "no matches"
+/// for EVERY search in a single file. In one SWE-bench run over 25 tasks that
+/// was 136 of 659 grep calls (21 %), all with the same wrong result: not just
+/// useless but a false negative the model based its next steps on (typically
+/// reading the whole file with `read_file` instead of five matching lines).
 ///
-/// Symlinks werden übersprungen (`entry.file_type()` statt `is_dir`/`is_file`,
-/// denn nur Ersteres folgt dem Link NICHT): ein Link nach außen würde sonst fremde
-/// Dateien in glob/grep spülen, und ein Zyklus (`a -> ..`) ließe den Walk endlos
-/// laufen. `file_type()` kommt zudem meist ohne zusätzlichen Syscall aus — der Typ
-/// steht schon im `readdir`-Eintrag.
+/// Symlinks are skipped (`entry.file_type()` instead of `is_dir`/`is_file`,
+/// because only the former does NOT follow the link): a link to the outside
+/// would pull foreign files into glob/grep, and a cycle (`a -> ..`) would make
+/// the walk endless. `file_type()` also mostly needs no extra syscall, the type
+/// is already in the `readdir` entry.
 ///
 /// With `git`, a file is kept only if Git lists it, and a folder is entered
 /// only if a listed file lies below it, so ignored trees are pruned unread.
-/// A listed folder (a nested repository or a submodule, which Git lists as one
-/// entry) is walked unfiltered, as before this filter existed.
+/// A listed folder with a `.git` entry (a nested repository or a submodule,
+/// which Git lists as one entry) is walked unfiltered, as before this filter
+/// existed. A listed folder without one is a tracked file replaced by a folder
+/// in the work tree; below it the filter stays on.
 ///
-/// Bricht ab, sobald `cancel` gesetzt ist (Prüfung je Verzeichnis); das Ergebnis
-/// ist dann unvollständig, der Aufrufer muss `stopped` selbst prüfen.
+/// Stops as soon as `cancel` is set (checked per directory); the result is
+/// then incomplete, the caller must check `stopped` itself.
 fn walk_files(root: &Path, cancel: Option<&Cancel>, git: Option<&GitVisible>) -> Vec<PathBuf> {
     if root.is_file() {
         return vec![root.to_path_buf()];
@@ -2459,8 +2460,9 @@ fn walk_files(root: &Path, cancel: Option<&Cancel>, git: Option<&GitVisible>) ->
                 continue;
             };
             let below = match git.map(|g| g.verdict(&p, root)) {
-                None | Some(Visibility::Listed) => None,
-                Some(Visibility::OnPath) => git,
+                None => None,
+                Some(Visibility::Listed) if !kind.is_dir() || p.join(".git").exists() => None,
+                Some(Visibility::Listed | Visibility::OnPath) => git,
                 Some(Visibility::Hidden) => continue,
             };
             if kind.is_dir() {
@@ -2915,6 +2917,8 @@ impl Ausgabe {
     }
 
     fn into_bytes(self) -> Vec<u8> {
+        // `output_was_cut` relies on this layout: the marker only follows a
+        // full head and comes before a full tail.
         let mut out = self.kopf;
         if self.verworfen > 0 {
             out.extend_from_slice(
@@ -2924,6 +2928,14 @@ impl Ausgabe {
         out.extend(self.ende);
         out
     }
+}
+
+/// Did [`Ausgabe`] drop the middle of this output? Only then is it longer
+/// than head and tail together (head, marker, tail). For callers that parse the
+/// whole output, such as a file listing, where a missing middle would mean
+/// missing entries.
+fn output_was_cut(bytes: &[u8]) -> bool {
+    bytes.len() > AUSGABE_KOPF_BYTES + AUSGABE_ENDE_BYTES
 }
 
 /// Liest eine Pipe des Kindprozesses in einen geteilten, gedeckelten Puffer.

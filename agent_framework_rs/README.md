@@ -140,8 +140,10 @@ sonst:
   parser of our own and no new dependency. Tracked files stay visible even if a pattern
   matches them (Git semantics; ripgrep hides them). Nested repositories and submodules are
   listed by Git as one entry and searched unfiltered. Outside a work tree, without Git, on a
-  Git error or timeout, and for a search root that is ignored itself, the walk is unfiltered
-  as before. `include_ignored: true` turns the filter off for one call; the fixed ignore list
+  Git error or timeout, for a listing too large for the output buffer, and for a search root
+  that is ignored itself, the walk is unfiltered as before. Inherited `GIT_DIR`,
+  `GIT_WORK_TREE` and the other repository-location variables are dropped for these Git
+  calls, so the search root decides the repository. `include_ignored: true` turns the filter off for one call; the fixed ignore list
   (`.git`, `target`, `node_modules`, …) applies either way. Python's `glob_files` walks the
   whole tree.
 - **Skills aus dem Claude-Code-Ökosystem lesbar** (`src/skills.rs`, `src/roles.rs`; kein

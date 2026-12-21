@@ -3504,8 +3504,9 @@ fn gitignore_repo(name: &str) -> (std::path::PathBuf, ToolRegistry) {
         &dir,
         &["add", ".gitignore", "src/.gitignore", "src/main.rs"],
     );
+    // Tracked means in the index; no commit, so no signing or commit hooks
+    // from the developer's global configuration take part.
     git_in(&dir, &["add", "-f", "tracked.log"]);
-    git_in(&dir, &["commit", "-q", "-m", "init"]);
     let mut reg = ToolRegistry::new();
     CodingTools::new(dir.to_str().unwrap(), false).register(&mut reg, None);
     (dir, reg)
@@ -3580,6 +3581,42 @@ fn gitignore_applies_below_the_root_and_not_to_an_ignored_root() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// A file force-added below an ignored root does not make the root count as
+/// not ignored: the root is still searched unfiltered.
+#[test]
+fn a_tracked_file_below_an_ignored_root_keeps_it_unfiltered() {
+    let (dir, reg) = gitignore_repo("ignored_root_tracked");
+    std::fs::write(dir.join("build/keep.txt"), "NEEDLE\n").unwrap();
+    git_in(&dir, &["add", "-f", "build/keep.txt"]);
+    let build = reg
+        .call("glob_files", json!({"pattern": "**/*", "path": "build"}))
+        .unwrap();
+    assert_eq!(
+        result_paths(&build),
+        vec!["build/keep.txt", "build/out.txt"],
+        "{build}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A tracked file replaced by a folder in the work tree is listed by Git as a
+/// file; the ignore rules still apply inside the folder.
+#[test]
+fn a_tracked_file_replaced_by_a_folder_stays_filtered() {
+    let (dir, reg) = gitignore_repo("typechange");
+    std::fs::write(dir.join("config"), "NEEDLE\n").unwrap();
+    git_in(&dir, &["add", "config"]);
+    std::fs::remove_file(dir.join("config")).unwrap();
+    std::fs::create_dir(dir.join("config")).unwrap();
+    std::fs::write(dir.join("config/secret.log"), "NEEDLE\n").unwrap();
+    std::fs::write(dir.join("config/ok.txt"), "NEEDLE\n").unwrap();
+    let grep = reg
+        .call("grep", json!({"pattern": "NEEDLE", "glob": "config/**/*"}))
+        .unwrap();
+    assert_eq!(result_paths(&grep), vec!["config/ok.txt"], "{grep}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 /// Git lists a nested repository as one entry; its files stay searchable.
 #[test]
 fn files_of_a_nested_repository_stay_visible() {
@@ -3640,6 +3677,8 @@ fn gitignore_filter_starts_no_program_from_the_repo_config() {
     drop(config);
     let grep = reg.call("grep", json!({"pattern": "NEEDLE"})).unwrap();
     assert!(grep.contains("src/main.rs"), "{grep}");
+    // The filter ran: without it the ignored `app.log` would be listed too.
+    assert!(!grep.contains("app.log"), "{grep}");
     assert!(!marker.exists(), "git started a program from .git/config");
     std::fs::remove_dir_all(&dir).ok();
 }
