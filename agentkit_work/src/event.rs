@@ -1,6 +1,6 @@
 //! `WorkEvent` — der einzige Mutator des Zustands.
 //!
-//! Every journal line is one of these 25 events (see the plan, "Journal
+//! Every journal line is one of these 26 events (see the plan, "Journal
 //! format"). There is deliberately **no** `WorkItemReady` (readiness is a
 //! derived view, `state::ready_items`) and **no** separate
 //! `WorkItemStarted`/`WorkItemCanceled`:
@@ -19,8 +19,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    AttemptId, AttemptStatus, CompletionReason, FailureInfo, RunId, WorkArtifact, WorkBudget,
-    WorkItem, WorkItemId, WorkProject, WorkRun,
+    AttemptId, AttemptStatus, AttemptUsage, CompletionReason, FailureInfo, RunId, WorkArtifact,
+    WorkBudget, WorkItem, WorkItemId, WorkProject, WorkRun,
 };
 
 /// `by`-Wert der Laufzeit für eine automatisierte Prüfung (`VerificationPolicy::
@@ -83,6 +83,18 @@ pub enum WorkEvent {
         failure: Option<FailureInfo>,
         steps: u32,
         tool_calls: u32,
+        at_ms: u64,
+    },
+    /// The usage of an attempt (`WorkAttempt::usage`: model usage and tool
+    /// calls), journaled once as soon as its agent ends, before its outcome,
+    /// and only when it is not zero. A distinct event instead of new fields
+    /// on `AttemptFinished`: that event is written in several places
+    /// (recovery, verification, integration) that have no usage, and only
+    /// after a verification that can take long. Replaces the attempt's usage,
+    /// does not add to it.
+    AttemptUsageRecorded {
+        attempt: AttemptId,
+        usage: AttemptUsage,
         at_ms: u64,
     },
     /// Das Item ist fertig: `Running` → `Completed`.

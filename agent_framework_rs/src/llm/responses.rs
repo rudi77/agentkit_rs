@@ -229,7 +229,7 @@ pub(super) fn message(v: &Value) -> Result<Message, String> {
 }
 
 /// Verbrauch aus `response.usage`. `None`, wenn er fehlt.
-fn parse_usage(u: &Value) -> Option<Usage> {
+pub(super) fn parse_usage(u: &Value) -> Option<Usage> {
     Some(Usage {
         input_tokens: u["input_tokens"].as_u64()?,
         output_tokens: u["output_tokens"].as_u64().unwrap_or(0),
