@@ -545,10 +545,8 @@ enum Wert {
     Optional,
 }
 
-/// Wofür eine Option steht — das Ziel des `match` in [`Args::try_parse_with`].
-/// Eine Variante ohne Zeile in [`OPTIONEN`] bricht den Bau (`deny(dead_code)`),
-/// eine Zeile ohne `match`-Arm auch (der `match` ist erschöpfend). So können
-/// Tabelle und Parser nicht auseinanderlaufen.
+/// Each option needs both a declaration and a handler in [`Args::try_parse_with`].
+/// Unused variants and missing match arms are compile errors.
 #[deny(dead_code)]
 enum OptId {
     Workspace,
@@ -665,10 +663,7 @@ fn load_system_file(system: &mut Option<String>, path: &str) {
 
 use Wert::{Ohne, Optional, Pflicht};
 
-/// Jede Option des Hauptparsers genau einmal: ob es sie gibt, ob ihr ein Wert
-/// folgt und welche Werte erlaubt sind, entscheidet der Parser hier. Daraus
-/// schöpfen auch die Erkennung von `-h`/`-V`/`--upgrade` VOR dem Parsen
-/// ([`meta_option_pos`]) und der Vorschlag bei einem Tippfehler.
+/// Main options listed in the full CLI help.
 #[rustfmt::skip]
 pub(super) const OPTIONEN: &[Opt] = &[
     Opt { id: OptId::Workspace, namen: &["-w", "--workspace"], wert: Pflicht, werte: &[] },
@@ -734,7 +729,6 @@ pub(super) const OPTIONEN: &[Opt] = &[
     Opt { id: OptId::Cache, namen: &["--cache"], wert: Pflicht, werte: &[] },
     Opt { id: OptId::Timeout, namen: &["--timeout"], wert: Pflicht, werte: &[] },
     Opt { id: OptId::File, namen: &["-f", "--file"], wert: Pflicht, werte: &[] },
-    Opt { id: OptId::Image, namen: &["--image"], wert: Pflicht, werte: &[] },
     Opt { id: OptId::Output, namen: &["-o", "--output"], wert: Pflicht, werte: &[] },
     Opt { id: OptId::Quiet, namen: &["-q", "--quiet"], wert: Ohne, werte: &[] },
     Opt { id: OptId::System, namen: &["--system"], wert: Pflicht, werte: &[] },
@@ -755,9 +749,20 @@ fn check_value(opt: &Opt, raw: &str, normalized: &str, what: &str) -> Result<(),
     ))
 }
 
-/// Die Zeile zu einem Optionsnamen (`None`: keine Option des Hauptparsers).
+/// Image input is unlisted in help and completions. All parser passes must
+/// still consume its path, even if it looks like a command such as `--upgrade`.
+fn parser_options() -> impl Iterator<Item = &'static Opt> {
+    const IMAGE_OPTION: Opt = Opt {
+        id: OptId::Image,
+        namen: &["--image"],
+        wert: Pflicht,
+        werte: &[],
+    };
+    OPTIONEN.iter().chain([&IMAGE_OPTION])
+}
+
 fn finde(name: &str) -> Option<&'static Opt> {
-    OPTIONEN.iter().find(|o| o.namen.contains(&name))
+    parser_options().find(|o| o.namen.contains(&name))
 }
 
 /// Options consumed by the executable before dispatch to `agentkit_work`.
@@ -827,8 +832,7 @@ pub(super) const META_OPTIONEN: &[&str] = &["-h", "--help", "-V", "--version", "
 /// Die Meldung zu einer unbekannten Option — mit der nächstliegenden
 /// bekannten, wenn der Abstand nach einem Tippfehler aussieht.
 fn unbekannte_option(option: &str) -> String {
-    let bekannte: Vec<&[&str]> = OPTIONEN
-        .iter()
+    let bekannte: Vec<&[&str]> = parser_options()
         .map(|o| o.namen)
         .chain([META_OPTIONEN])
         .collect();
@@ -1719,6 +1723,17 @@ mod tests {
         );
         assert_eq!(meta_option_pos(&v(&["--system", "-h", "x"]), "-h"), None);
         assert_eq!(meta_option_pos(&v(&["--system=a", "-h"]), "-h"), Some(1));
+    }
+
+    #[test]
+    fn image_requires_a_path_and_consumes_option_like_values() {
+        assert!(parse_fehler(&["--image"]).contains("braucht einen Wert"));
+        let argv = v(&["--image", "--upgrade", "--", "--image"]);
+        assert_eq!(meta_option_pos(&argv, "--upgrade"), None);
+        check_option_names(&argv).unwrap();
+        let args = Args::try_parse_with(&argv, None).unwrap();
+        assert_eq!(args.images, ["--upgrade"]);
+        assert_eq!(args.prompt, "--image");
     }
 
     /// Der Inhalt eines Feldes als Debug-Text. `Args` hat kein `Debug`, und
