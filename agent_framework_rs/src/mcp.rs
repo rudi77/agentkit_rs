@@ -449,7 +449,10 @@ impl Inner {
 /// so sucht auch Rust selbst, und ein Server, der dort seine Laufzeit
 /// festlegt, bekäme sonst still eine andere.
 #[cfg(windows)]
-fn resolve_command(command: &str, env: Option<&[(String, String)]>) -> std::ffi::OsString {
+pub(crate) fn resolve_command(
+    command: &str,
+    env: Option<&[(String, String)]>,
+) -> std::ffi::OsString {
     let server_path = env
         .and_then(|e| e.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH")))
         .map(|(_, v)| std::ffi::OsString::from(v));
@@ -463,7 +466,10 @@ fn resolve_command(command: &str, env: Option<&[(String, String)]>) -> std::ffi:
 }
 
 #[cfg(not(windows))]
-fn resolve_command(command: &str, _env: Option<&[(String, String)]>) -> std::ffi::OsString {
+pub(crate) fn resolve_command(
+    command: &str,
+    _env: Option<&[(String, String)]>,
+) -> std::ffi::OsString {
     command.into()
 }
 

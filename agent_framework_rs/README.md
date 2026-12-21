@@ -713,6 +713,15 @@ sonst:
   Klon (Sub-Agenten, Schwarm, Work). Übergeben wird über `AGENTKIT_HOOKS` statt über
   `CodingAgentConfig`: jeder Bauweg liest dieselbe Umgebung, genau wie bei `AGENTKIT_ALLOW`.
   Nie aus dem Repository geladen: ein Hook führt Code ohne Rückfrage aus.
+- **LSP diagnostics after edits** (`src/lsp.rs`, opt-in, no Python counterpart, #273).
+  Configure [language servers](docs/USER_MANUAL.md#language-server-diagnostics-lsp)
+  under `lsp` in the user config or use `CodingTools::with_lsp` in library code.
+  After a successful `write_file` or `edit_file`, the result includes up to 20 errors
+  and warnings published for that file. A timeout or server failure leaves the edit
+  intact. The synchronous client uses LSP framing over stdio and supports full and
+  incremental document sync, optional save notifications and push diagnostics.
+  Clones share a lazy process per language. Dropping the last clone requests
+  shutdown and forces termination if the server does not exit.
 - **Background shells** (`src/coding/shells.rs`, opt-in, no Python counterpart). With
   `AGENTKIT_BACKGROUND_SHELLS=1` the coding tools add `shell_start` (a long-running command such
   as a dev server or watcher; returns `shell-N` at once), `shell_output` (running or exit code,

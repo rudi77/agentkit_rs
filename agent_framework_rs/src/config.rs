@@ -630,6 +630,18 @@ pub fn config_status() -> Vec<String> {
         format!("{} aktiv", hooks.len())
     };
     lines.push(format!("{:<26} {hooks}", "Hooks"));
+    // Language servers start without approval too, from the `lsp` block.
+    let lsp = crate::lsp::Lsp::from_user_config().map_or_else(
+        || "— (none)".to_string(),
+        |lsp| {
+            lsp.configs()
+                .iter()
+                .map(|c| format!("{} ({})", c.language, c.command[0]))
+                .collect::<Vec<_>>()
+                .join(", ")
+        },
+    );
+    lines.push(format!("{:<26} {lsp}", "LSP servers"));
     lines
 }
 

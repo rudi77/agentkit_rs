@@ -215,7 +215,8 @@ impl AgentExecutor for SwarmWorkExecutor {
         // Unter Git-Isolation liegen die Artefakte der Vorgänger außerhalb des
         // Worktrees — dieselbe Lese-Wurzel wie beim Einzelagenten.
         .with_read_roots(pkg.read_roots.clone())
-        .with_hooks(agentkit::Hooks::from_env());
+        .with_hooks(agentkit::Hooks::from_env())
+        .with_lsp(agentkit::lsp::Lsp::from_user_config());
         let roles = builtin_roles();
         let limits = SwarmLimits::default();
 

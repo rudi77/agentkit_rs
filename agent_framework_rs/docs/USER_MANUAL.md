@@ -1046,6 +1046,44 @@ Werkzeug selbst.
   Sub-Agenten, der Schwarm-Mitglieder und der Work-Items. MCP- und Graph-Werkzeuge laufen
   ohne Hooks. `agentkit config show` zeigt, wie viele Hooks aktiv sind.
 
+### Language-server diagnostics (LSP)
+
+After a successful `write_file` or `edit_file`, the agent can see errors and warnings
+for the changed file in the tool result. This is off by default. Install a language
+server that publishes diagnostics over stdio and add an `lsp` block to
+`~/.agentkit/config.json` (or `$AGENTKIT_HOME/config.json`).
+
+```json
+{
+  "lsp": {
+    "rust":       {"command": ["rust-analyzer"], "extensions": ["rs"], "wait_ms": 5000},
+    "typescript": {"command": ["typescript-language-server", "--stdio"], "extensions": ["ts", "tsx"]},
+    "python":     {"command": ["pyright-langserver", "--stdio"], "extensions": ["py"]}
+  }
+}
+```
+
+- Each key supplies the document's `languageId`. List the executable and arguments
+  separately in `command`. Extensions are case-insensitive. If two entries claim the
+  same extension, the first in alphabetical order wins and agentkit warns on stderr.
+- The first matching edit starts the program in the workspace and allows up to ten
+  seconds for initialization. **Only configure trusted programs and workspaces.**
+  Servers run without an approval prompt and may run project code. Agentkit reads
+  server commands only from the user configuration. `agentkit config show` lists them.
+  Set `AGENTKIT_SCRUB_ENV=1` to remove provider keys from the server environment.
+- `wait_ms` (default 3000, maximum 60000) limits the total wait for diagnostics
+  after each edit. A server may publish several lists. Agentkit uses the latest
+  list after `settle_ms` of quiet (default 300), within the same deadline. Increase
+  both settings if checks triggered by a save arrive late.
+- Results show up to 20 errors and warnings with one-based lines and columns.
+  An empty list or hints alone produce “no errors or warnings”. A silent server
+  produces “no diagnostics within N ms”. Only push diagnostics are supported.
+  Use a [`post_tool` hook](#hooks) for a whole-project check such as `cargo check`.
+- The agent, its sub-agents and swarm members share one process per language.
+  Each work attempt has its own set. A failed server is reported once and disabled
+  for that session. The edit still succeeds. At session end, agentkit requests
+  shutdown, sends `exit` and stops any server that remains running.
+
 ---
 
 ## 14. Workflows bauen — das Kochbuch

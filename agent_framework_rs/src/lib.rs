@@ -48,6 +48,7 @@ pub mod events;
 pub mod hooks;
 mod jsonrpc;
 pub mod llm;
+pub mod lsp;
 pub mod mcp;
 #[cfg(feature = "mcp-http")]
 mod mcp_http;

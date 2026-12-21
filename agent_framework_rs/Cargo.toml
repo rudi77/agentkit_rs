@@ -113,3 +113,10 @@ path = "examples/react_fake.rs"
 [[example]]
 name = "coding_swarm"
 path = "examples/coding_swarm/demo.rs"
+
+# Fake language server for the LSP tests (tests/lsp.rs). An example rather than
+# a bin, so it is not installed; `cargo test` builds examples, and the tests
+# find it next to their own binary.
+[[example]]
+name = "fake_lsp"
+path = "tests/support/fake_lsp.rs"

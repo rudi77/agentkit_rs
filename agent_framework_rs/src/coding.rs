@@ -537,6 +537,10 @@ pub struct CodingTools {
     /// Schwarm-Mitglied, Work-Item-Agent — registriert seine Tools mit
     /// denselben Hooks.
     hooks: Arc<Hooks>,
+    /// Language servers for diagnostics after `write_file`/`edit_file`
+    /// ([`crate::lsp`]), shared by all clones like `shells`: one server
+    /// process per language for the whole session. `None` = off.
+    lsp: Option<Arc<crate::lsp::Lsp>>,
     /// Background shells (`shell_start`/`shell_output`/`shell_stop`), shared by
     /// all clones like `checkpoints`: a sub-agent can poll a server its parent
     /// started. Dropping the last clone kills what still runs.
@@ -591,6 +595,7 @@ impl CodingTools {
             read_roots: Arc::new(Vec::new()),
             add_dirs: Arc::new(RwLock::new(Vec::new())),
             hooks: Arc::new(Hooks::default()),
+            lsp: None,
             shells: Arc::new(Mutex::new(BackgroundShells::default())),
             background_shells: false,
             sandbox_roots,
@@ -609,6 +614,14 @@ impl CodingTools {
     /// VOR `register()` aufrufen.
     pub fn with_hooks(mut self, hooks: Hooks) -> Self {
         self.hooks = Arc::new(hooks);
+        self
+    }
+
+    /// Sets the language servers whose diagnostics `write_file` and
+    /// `edit_file` append (see [`crate::lsp`]); `None` leaves them off. Like
+    /// [`Self::with_hooks`], call it BEFORE `register()`.
+    pub fn with_lsp(mut self, lsp: Option<crate::lsp::Lsp>) -> Self {
+        self.lsp = lsp.map(Arc::new);
         self
     }
 
@@ -1294,10 +1307,24 @@ impl CodingTools {
         } else {
             std::fs::write(&p, content).map_err(|e| e.to_string())?;
         }
-        Ok(format!(
+        let done = format!(
             "{} Zeichen nach {path} geschrieben.",
             content.chars().count()
-        ))
+        );
+        Ok(self.with_diagnostics(done, &p, path, content))
+    }
+
+    /// Appends the language server's diagnostics for the file just written
+    /// (see [`crate::lsp`]); unchanged without a server for it.
+    fn with_diagnostics(&self, mut result: String, file: &Path, shown: &str, text: &str) -> String {
+        if let Some(lsp) = &self.lsp {
+            let cancel = self.run.cancel();
+            let workspace = &self.inner.workspace;
+            if let Some(note) = lsp.after_edit(workspace, file, shown, text, cancel.as_ref()) {
+                result.push_str(&note);
+            }
+        }
+        result
     }
 
     pub fn edit_file(&self, path: &str, old: &str, new: &str) -> Result<String, String> {
@@ -1373,10 +1400,12 @@ impl CodingTools {
         self.store_checkpoint(path, previous, &edited);
         // A direct write could leave a truncated file if the disk fills up.
         crate::config::write_atomic(&p, &edited).map_err(|e| e.to_string())?;
-        if replace_all && count > 1 {
-            return Ok(format!("{path} geändert: {count} occurrences replaced."));
-        }
-        Ok(format!("{path} geändert."))
+        let done = if replace_all && count > 1 {
+            format!("{path} geändert: {count} occurrences replaced.")
+        } else {
+            format!("{path} geändert.")
+        };
+        Ok(self.with_diagnostics(done, &p, path, &edited))
     }
 
     /// Führt ein **read-only** git-Kommando im Workspace aus. Gemeinsame Basis der
@@ -2975,7 +3004,7 @@ fn drain<R: std::io::Read + Send + 'static>(
 /// from the child. A grandchild whose parent already exited is no longer on
 /// that chain and keeps running. Background shells therefore also run in a
 /// Job Object (`shells::lifeline`), which catches those too.
-fn kill_tree(child: &mut std::process::Child) {
+pub(crate) fn kill_tree(child: &mut std::process::Child) {
     #[cfg(windows)]
     {
         // Before `Child::kill`: once the child is gone, `taskkill` finds no
