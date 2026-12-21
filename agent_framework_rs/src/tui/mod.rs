@@ -18,6 +18,7 @@ mod input;
 mod markdown;
 mod render;
 mod theme;
+mod transcript;
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
@@ -61,6 +62,7 @@ use self::markdown::{
 };
 use self::render::{draw_app, APPROVAL_CHOICES};
 use self::theme::{bold, fg, Theme, ThemeKind};
+use self::transcript::Transcript;
 
 /// Ein Slash-Befehl, den nicht das TUI selbst kennt, sondern das Frontend
 /// mitbringt — dieselbe Idee wie [`crate::ExtraTools`] für Werkzeuge. Heute
@@ -770,8 +772,8 @@ pub(crate) struct App {
     pub planning_task: Option<String>,
     pub pending_plan: Option<(String, String)>,
 
-    pub lines: Vec<Line<'static>>,
-    pub detail_lines: Vec<Line<'static>>,
+    pub lines: Transcript,
+    pub detail_lines: Transcript,
     pub details: bool,
     offen: std::collections::HashMap<String, OffenerAufruf>,
     pub aktiv: Vec<Aktivitaet>,
@@ -870,8 +872,8 @@ impl App {
             plan_mode: false,
             planning_task: None,
             pending_plan: None,
-            lines: Vec::new(),
-            detail_lines: Vec::new(),
+            lines: Transcript::default(),
+            detail_lines: Transcript::default(),
             details: false,
             offen: std::collections::HashMap::new(),
             aktiv: Vec::new(),
