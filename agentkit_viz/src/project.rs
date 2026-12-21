@@ -1,13 +1,11 @@
-//! Projektionen: aus dem flachen Ereignisstrom die fünf Sichten bauen.
+//! Projections turn a flat event stream into agent histories, timelines and context views.
 //!
-//! Hexagonal — dieses Modul kennt weder HTTP noch Dateisystem. Es bekommt
-//! [`TraceEvent`]s und liefert serde-Strukturen; die Adapter (`trace.rs` außen
-//! zum Dateisystem, `server.rs` außen zum Browser) hängen daran.
+//! This module takes [`TraceEvent`]s and returns serializable structures.
+//! The file reader (`trace.rs`) and HTTP server (`server.rs`) handle I/O.
 //!
-//! **Alles im Speicher.** [`TraceState`] hält den kompletten Strom. Das ist für
-//! ein Debug-Werkzeug die richtige Wahl: ein Trace ist so groß wie ein Lauf, und
-//! jede Projektion braucht ohnehin den ganzen Verlauf. Sollte das je nicht mehr
-//! reichen, ist ein Index über Offsets der dokumentierte nächste Schritt.
+//! [`TraceState`] keeps the selected trace in memory so projections can revisit
+//! earlier events. See "Trace memory use" in the README for the cost of loading
+//! the trace and serving the first full events response.
 
 use std::collections::BTreeMap;
 
