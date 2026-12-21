@@ -20,7 +20,7 @@ complete -c agentkit -n '__fish_seen_subcommand_from plugins' -a 'list install r
 complete -c agentkit -n '__fish_seen_subcommand_from checkpoints; and not __fish_seen_subcommand_from purge' -a 'purge'
 complete -c agentkit -n '__fish_seen_subcommand_from purge' -a '--all -w --workspace'
 complete -c agentkit -n '__fish_seen_subcommand_from config' -a 'show path init'
-complete -c agentkit -n '__fish_seen_subcommand_from work' -a 'create list run resume status items events watch budget pause cancel add-items edit-item delete-item retry approve reject'
+complete -c agentkit -n '__fish_seen_subcommand_from work' -a 'create list run resume status items events watch budget pause cancel add-items edit-item delete-item retry approve reject migrate'
 complete -c agentkit -n '__fish_seen_subcommand_from graph' -a 'status list show forget merge rename doctor trust promote'
 complete -c agentkit -n '__fish_seen_subcommand_from doctor' -a '--repair'
 complete -c agentkit -n '__fish_seen_subcommand_from viz' -a '--trace --trace-file --work --graph --port --open'

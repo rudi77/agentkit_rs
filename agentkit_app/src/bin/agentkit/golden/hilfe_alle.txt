@@ -14,7 +14,7 @@ BETRIEBSARTEN:
   items and work through them — outlives the process. SUB is
   one of create|list|run|resume|status|items|events|watch|
   budget|pause|cancel|add-items|edit-item|delete-item|
-  retry|approve|reject.
+  retry|approve|reject|migrate.
   Details: `agentkit work --help`
   agentkit viz             Ereignisstrom eines Laufs im Browser ansehen (Feature `viz`):
   Agenten, Verlauf, Kontext, Schwarm-Verkehr, Graph und Work.

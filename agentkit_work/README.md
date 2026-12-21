@@ -36,6 +36,7 @@ agentkit work add-items graceful-swarm-shutdown --items more.json   # Items nach
 agentkit work edit-item W-3 -p graceful-swarm-shutdown --title "…"  # change an open item
 agentkit work delete-item W-4 -p graceful-swarm-shutdown           # drop an open item
 agentkit work cancel graceful-swarm-shutdown      # Lauf endgültig abbrechen
+agentkit work migrate graceful-swarm-shutdown     # upgrade a journal of an older format
 ```
 
 Ablage, komplett unter dem Workspace:
@@ -45,6 +46,7 @@ Ablage, komplett unter dem Workspace:
     work.jsonl                  Event-Journal (+ Snapshot-Zeile nach einer Kompaktierung)
     work.lock                   lock of the one writer (a run, or a short command)
     work.control                only while a run is alive: request of work pause/cancel
+    work.jsonl.pre-migrate-<unix-ms>.bak   only after 'work migrate': the journal before it
     artifacts/W-3/A-7/…         Ergebnisse der Versuche
 ```
 
@@ -1207,6 +1209,46 @@ script:
   end (at most 300 s), and a shell approval prompt of a run without `-y` waits for its answer in
   the run's own terminal.
 
+## Journal format and migration (#303)
+
+Every journal line carries `schema_version` (today `"1"`, `SCHEMA_VERSION` in
+`src/store/journal.rs`). A change of the line format bumps it and registers one step from the
+previous version in `MIGRATIONS` next to it; until then the list is empty, because `"1"` is the
+only format that ever shipped.
+
+- **Opening never migrates.** `WorkStore::open` and `open_read_only` refuse a journal of an older
+  known version with `WorkError::Outdated`, whose message names `agentkit work migrate
+  <project-id>`. `work list` prints that message instead of hiding the project; `work events`
+  prints the raw lines without a version check. A reader such as
+  `work watch` or `agentkit viz` must not rewrite a file that a writer may hold, and a writer
+  upgrading on open would change the file without the operator asking for it.
+- **An unknown version stays a hard error,** also for `migrate`: a journal from a newer build is
+  never guessed at.
+- **`agentkit work migrate <project-id>`** takes the project lock like every writer (so never
+  during a live run), converts every older line through the registered steps, writes a migrated
+  line in the current writer's shape, and keeps the content of current lines byte for byte (the
+  file is written with one `\n` per line and no blank lines). If a request file `work.control`
+  of a killed run is left, it is removed, as `WorkStore::open` does. Nothing changes
+  unless every line converts and the result replays: the new journal goes to a synced temp file
+  that is replayed first. Only then is the old file copied to
+  `work.jsonl.pre-migrate-<unix-ms>.bak` (created new, never overwriting a backup) and the temp
+  file renamed over `work.jsonl`. On Unix both get the permissions of the old journal. A failed
+  backup write or rename removes the backup and the temp file again and leaves the journal as it
+  was; on Windows the rename fails while another process has `work.jsonl` open. An incomplete
+  final line, the trace of a crash during a write (a final line without its newline, also one
+  cut inside a multibyte character), is left out with a warning, as opening would truncate it;
+  the backup keeps it. Any other unreadable line is an error. A current journal is left alone
+  (exit 0, no backup).
+- **The backup is not removed.** Delete it once the migrated project has run. `work run` adds
+  `work.jsonl.pre-migrate-*.bak` to the paths the item agent must not write, like the journal.
+- **Steps work on whole lines** (header plus `event` or `snapshot` as JSON), so one step can
+  rename a field, move the payload or change a unit. A journal holds one version in practice; a
+  file with lines of several older versions is converted line by line all the same.
+
+The unit tests in `src/store/journal.rs` add a synthetic version `"0"` (payload under `record`,
+timestamp in seconds) to the real steps in `MIGRATIONS`, so the whole path is tested before a real
+second format exists, and a real step later runs at the end of the synthetic chain.
+
 ## Running on a schedule
 
 agentkit-work has **no daemon and no built-in scheduler**, on purpose. `agentkit work run` already
@@ -1471,6 +1513,13 @@ called while the runner holds the lock (pause interrupts the attempt and is resu
 the run for good, a cancel after Ctrl-C still cancels), a request left from before the start is
 ignored, no request for a lock holder that is no runner or for an ended run, a request file
 without a lock is stale and removed, and an item agent cannot write the request file.
+
+`migrate.rs` describes `work migrate` with the registry this build ships: a current journal is
+left byte for byte without a backup, an unknown version is refused by `migrate` and `status`
+alike, a missing project or a held lock changes nothing. The upgrade of an older format itself
+(the error that points to `migrate`, backup, current writer's shape, torn tail, a failed step or
+a result that does not replay writes nothing) is tested in `src/store/journal.rs` with the
+synthetic version `"0"`.
 
 `edit_delete_items.rs` describes editing and deleting items: which statuses and kinds are
 refused, the tombstone keeps attempts and artifacts, replay, checkpoint and compaction on open, a

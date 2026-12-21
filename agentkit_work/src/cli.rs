@@ -48,7 +48,7 @@ use crate::recovery;
 use crate::runner::{run_to_completion, RunOutcome, RunnerConfig, WorkProgress};
 use crate::scheduler::{self, Decision};
 use crate::state::{UsageTotals, WorkState};
-use crate::store::{WorkStore, JOURNAL_FILE, LOCK_FILE};
+use crate::store::{WorkStore, JOURNAL_FILE, LOCK_FILE, MIGRATION_BACKUP_PATTERN};
 
 /// Baut den tatsächlich verwendeten Executor aus dem Einzelagenten-Executor
 /// (siehe [`WorkCliDeps::build_executor`]) — eigener Alias, weil der volle
@@ -170,6 +170,7 @@ pub fn dispatch_with_io(
         "budget" => cmd_budget(rest, out, err),
         "approve" => cmd_approve(rest, &deps, out, err),
         "reject" => cmd_reject(rest, out, err),
+        "migrate" => cmd_migrate(rest, out, err),
         other => {
             let _ = writeln!(err, "[FEHLER] Unbekanntes Unterkommando 'work {other}'.");
             let _ = writeln!(err, "{HELP_TEXT}");
@@ -386,6 +387,17 @@ Unterkommandos:
       auf 'pending' (der Grund erscheint im nächsten Arbeitspaket), sonst
       bleibt es 'failed'. '--reason' ist Pflicht. Nur auf Items in
       'awaiting_verification' mit Policy 'human_approval' — sonst Exit 1.
+
+  migrate <project-id> [-w DIR] [--dir DIR] [--format json]
+      Upgrades the project's journal from an older journal format
+      ('schema_version') to the one this build writes. Commands that load
+      the project state refuse an older journal and point here ('work list'
+      names it); an unknown (newer) version is refused, by this command
+      too. 'work events' prints the raw lines unchecked. Before it replaces
+      'work.jsonl', it checks that the converted journal replays and keeps
+      the old file as 'work.jsonl.pre-migrate-<unix-ms>.bak' next to it. A
+      current journal is left alone (exit 0, no backup). Needs the project
+      lock, so it never rewrites the journal of a live run.
 
 --items-Dateiformat (JSON-Liste, wird in Dateireihenfolge angelegt):
   [
@@ -1554,10 +1566,11 @@ fn cmd_list(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitCo
             if !entry.path().is_dir() {
                 continue;
             }
-            if let Ok(state) = WorkStore::open_read_only(entry.path()) {
-                if let Some(project) = state.project {
-                    projects.push(project);
-                }
+            match WorkStore::open_read_only(entry.path()) {
+                Ok(state) => projects.extend(state.project),
+                // Hidden, a project would seem lost after an upgrade.
+                Err(e @ WorkError::Outdated(_)) => report_work_error(err, &e),
+                Err(_) => {}
             }
         }
     }
@@ -2021,9 +2034,14 @@ fn cmd_run(
             .iter()
             .cloned()
             .chain(
-                [JOURNAL_FILE, LOCK_FILE, CONTROL_FILE]
-                    .iter()
-                    .map(|name| name.to_string()),
+                [
+                    JOURNAL_FILE,
+                    LOCK_FILE,
+                    CONTROL_FILE,
+                    MIGRATION_BACKUP_PATTERN,
+                ]
+                .iter()
+                .map(|name| name.to_string()),
             )
             .collect(),
         allow_read: deps.allow_read.clone(),
@@ -3677,6 +3695,92 @@ fn cmd_delete_item(args: &[String], out: &mut dyn Write, err: &mut dyn Write) ->
         "Work item '{item_id}' deleted. Its {attempts} attempt(s) and {artifacts} artifact(s) \
          stay as history."
     );
+    ExitCode::Success
+}
+
+// ----------------------------------------------------------------- migrate
+
+/// `work migrate <project-id>`: upgrades an older journal format, see
+/// [`WorkStore::migrate`].
+fn cmd_migrate(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitCode {
+    let flags = match parse_flags_checked(
+        "migrate",
+        args,
+        &["-w", "--workspace", "--dir", "--format"],
+        &[],
+        err,
+    ) {
+        Ok(f) => f,
+        Err(code) => return code,
+    };
+    let [project_id] = flags.positionals.as_slice() else {
+        let _ = writeln!(err, "[ERROR] Usage: agentkit work migrate <project-id>");
+        return ExitCode::GeneralError;
+    };
+    let root = work_root(&workspace_of(&flags), dir_override_of(&flags).as_deref());
+    let dir = root.join(project_id);
+    if !dir.join(JOURNAL_FILE).is_file() {
+        let _ = writeln!(
+            err,
+            "[ERROR] Project '{project_id}' not found under '{}'.",
+            root.display()
+        );
+        return ExitCode::GeneralError;
+    }
+    let report = match WorkStore::migrate(&dir) {
+        Ok(report) => report,
+        Err(e) => {
+            report_work_error(err, &e);
+            return ExitCode::GeneralError;
+        }
+    };
+    if report.dropped_torn_tail {
+        let _ = writeln!(
+            err,
+            "[WARNING] The last journal line was incomplete (a crash during a write) and is \
+             not in the migrated journal. The backup still has it."
+        );
+    }
+    let backup = report.backup.as_ref().map(|b| b.display().to_string());
+    match parse_format(flags.value(&["--format"])) {
+        OutputFormat::Json => {
+            let doc = json!({
+                "project": project_id,
+                "migrated": backup.is_some(),
+                "from": report.from,
+                "to": report.to,
+                "migrated_lines": report.migrated_lines,
+                "backup": backup,
+                "dropped_torn_tail": report.dropped_torn_tail,
+            });
+            let _ = writeln!(out, "{doc}");
+        }
+        OutputFormat::Text => match backup {
+            Some(backup) => {
+                let _ = writeln!(
+                    out,
+                    "Journal of project '{project_id}' migrated from schema_version {} to '{}' \
+                     ({} line(s) rewritten). Backup: {backup}",
+                    report
+                        .from
+                        .iter()
+                        .map(|v| format!("'{v}'"))
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                    report.to,
+                    report.migrated_lines
+                );
+            }
+            None => {
+                let _ = writeln!(
+                    out,
+                    "Journal of project '{project_id}' is already at schema_version '{}'. \
+                     Nothing changed.",
+                    report.to
+                );
+            }
+        },
+    }
     ExitCode::Success
 }
 
