@@ -529,12 +529,12 @@ impl Inner {
         }
     }
 
-    /// Notifications have no JSON-RPC reply.
-    fn notify(&self, method: &str, params: Value) -> Result<(), String> {
+    /// The handshake must finish writing even when there is no tools/list request.
+    fn notify(&self, method: &str, params: Value, timeout: Duration) -> Result<(), String> {
         match self {
             Inner::Stdio(session) => session
                 .peer
-                .send(&jsonrpc::notification(method, params))
+                .send_with_confirmation(&jsonrpc::notification(method, params), Some(timeout))
                 .map_err(|e| e.to_string()),
             #[cfg(feature = "mcp-http")]
             Inner::Http(http) => http.notify(method, params),
@@ -794,7 +794,7 @@ fn handshake(
         )
         .map_err(mit_kaltstart_hinweis)?;
     let handshake = ServerHandshake::parse_for(&init_result, protocol_version)?;
-    inner.notify("notifications/initialized", json!({}))?;
+    inner.notify("notifications/initialized", json!({}), handshake_timeout)?;
     let tools = if handshake.offers_tools() {
         inner
             .list_tools_with_cancel(handshake_timeout, cancel)
