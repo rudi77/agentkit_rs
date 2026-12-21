@@ -52,7 +52,7 @@ mod verben;
 use args::{meta_option_pos, Args};
 use aufbau::{
     apply_hooks_flag, apply_model_override, apply_sandbox_flag, build_agent, build_mcp_hub,
-    graph_active, graph_session_end, ist_headless, resolve_graph, Built,
+    check_sandbox, graph_active, graph_session_end, ist_headless, resolve_graph, Built,
 };
 use ausfuehren::open_trace;
 use completions::emit_completions;
@@ -109,6 +109,8 @@ fn main() -> std::io::Result<()> {
     reset_sigpipe();
 
     let mut argv: Vec<String> = std::env::args().skip(1).collect();
+    // `--sandbox` first: `agentkit --sandbox run NAME` must still find `run`.
+    apply_sandbox_flag(&mut argv);
     // Eigener Befehl: als Symlink (`summarize` → agentkit) oder `agentkit run NAME`.
     // Vor allem anderen, weil `run NAME` die ersten beiden Tokens verbraucht.
     let command = match resolve_command(&mut argv) {
@@ -178,9 +180,9 @@ fn main() -> std::io::Result<()> {
     // `Args::parse` laufen, weil der Provider-Default aus der Umgebung kommt.
     load_dotenv();
     load_user_config();
-    // After the loaders, so a `.env` cannot switch a requested sandbox off;
-    // before the verbs, so `work`, `acp` and `mcp-serve` runs get it too.
-    apply_sandbox_flag(&mut argv);
+    // After the loaders (an `AGENTKIT_SANDBOX` there counts too), before the
+    // verbs, so `work`, `acp` and `mcp-serve` runs get it.
+    check_sandbox(&argv);
 
     // `agentkit config [path|init|show|trust]` — die Benutzer-Config anlegen/prüfen. Eigenes
     // Verb, kein Auftrag; braucht die geladene Umgebung (daher nach den Ladern).

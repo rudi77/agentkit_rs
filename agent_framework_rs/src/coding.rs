@@ -492,6 +492,10 @@ pub struct CodingTools {
     /// Register the background-shell tools? Off by default: the tool list the
     /// model sees stays as it was.
     background_shells: bool,
+    /// `--sandbox`: handles of the writable roots, opened when each root
+    /// becomes known and reused for every shell (see [`crate::sandbox`]).
+    /// Shared by all clones like `add_dirs`.
+    sandbox_roots: Arc<crate::sandbox::Roots>,
 }
 
 impl CodingTools {
@@ -518,6 +522,8 @@ impl CodingTools {
         let ws = PathBuf::from(workspace);
         std::fs::create_dir_all(&ws).ok();
         let workspace = kanonisch(&ws).unwrap_or(ws);
+        let sandbox_roots = Arc::new(crate::sandbox::Roots::default());
+        sandbox_roots.open(&workspace);
         CodingTools {
             inner: Arc::new(Inner {
                 workspace,
@@ -535,6 +541,7 @@ impl CodingTools {
             hooks: Arc::new(Hooks::default()),
             shells: Arc::new(Mutex::new(BackgroundShells::default())),
             background_shells: false,
+            sandbox_roots,
         }
     }
 
@@ -630,6 +637,7 @@ impl CodingTools {
             // Ein neues Verzeichnis, das frühere umschließt, ersetzt sie.
             dirs.retain(|d| !d.starts_with(&dir));
             dirs.push(dir.clone());
+            self.sandbox_roots.open(&dir);
         }
         Ok(dir)
     }
@@ -1498,8 +1506,9 @@ Verhalten herstellt."
     }
 
     /// With `--sandbox` ([`crate::sandbox`]): the shell child may write only to
-    /// the workspace and the added directories. Read at every spawn, so a
-    /// directory added at runtime counts at once. `Err` when requested but not
+    /// the workspace and the added directories, through the handles opened
+    /// when they became known. The list is read at every spawn, so a directory
+    /// added at runtime counts at once. `Err` when requested but not
     /// enforceable: the command must not run without it.
     fn sandbox_shell(&self, cmd: &mut Command) -> Result<(), String> {
         if !crate::sandbox::requested() {
@@ -1507,7 +1516,7 @@ Verhalten herstellt."
         }
         let mut writable = vec![self.inner.workspace.clone()];
         writable.extend(self.add_dirs());
-        crate::sandbox::restrict(cmd, &writable)
+        self.sandbox_roots.restrict(cmd, &writable)
     }
 
     pub fn run_shell(&self, command: &str) -> Result<String, String> {

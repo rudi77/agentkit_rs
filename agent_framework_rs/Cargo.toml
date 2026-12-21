@@ -39,6 +39,9 @@ ulid = { version = "1", optional = true }
 # feature on.
 [target.'cfg(target_os = "linux")'.dependencies]
 landlock = { version = "0.4.8", optional = true }
+# open(2) with O_PATH | O_NOFOLLOW for the writable roots, mkdtemp, atexit.
+# Already in the tree through landlock; no new crate.
+libc = { version = "0.2.186", optional = true }
 
 [features]
 default = ["openai"]
@@ -68,7 +71,7 @@ tiktoken = ["ctxman", "ctxman/tiktoken"]
 # Opt-in write sandbox for `run_shell` and background shells (`--sandbox`,
 # `AGENTKIT_SANDBOX=1`): Landlock on Linux. On other targets the feature adds
 # nothing, and a requested sandbox fails with an error at start.
-sandbox = ["dep:landlock"]
+sandbox = ["dep:landlock", "dep:libc"]
 
 [dev-dependencies]
 

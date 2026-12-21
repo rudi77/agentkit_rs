@@ -6,12 +6,12 @@ name: release
 # legt die Release-Action Tag + Release auf dem gewählten Ref selbst an — für
 # Umgebungen, aus denen kein Tag gepusht werden kann.
 #
-# Zwei Varianten pro Plattform — derselbe Agent-Kern, nur ein anderer Feature-Satz:
+# Two variants per platform — the same agent core, only a different feature set:
 #
-#   voll  (`tui pdf ctxman tiktoken graph work viz sandbox`) : inkl. Terminal-UI (`agentkit --tui`) — der interaktive Alltag.
-#   cli   (`pdf ctxman tiktoken graph work viz sandbox`)     : ohne ratatui, spürbar schlanker — für Skripte, Pipelines
-#                              und CI, wo das UI nie startet. Verhält sich sonst identisch
-#                              (One-shot, REPL, --format json, Exit-Codes, read-pdf).
+#   voll  (`tui pdf ctxman tiktoken graph work viz sandbox`) : with the terminal UI (`agentkit --tui`) — for interactive daily use.
+#   cli   (`pdf ctxman tiktoken graph work viz sandbox`)     : without ratatui, noticeably smaller — for scripts, pipelines
+#                              and CI, where the UI never starts. Otherwise it behaves the same
+#                              (one-shot, REPL, --format json, exit codes, read-pdf).
 #
 # Seit v0.13.1 ist `ctxman` (volles Context-Management: --ctx DIR, Watermark-GC,
 # expand_context_ref, Snapshot-Resume) in BEIDEN Varianten enthalten.

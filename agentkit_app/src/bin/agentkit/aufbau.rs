@@ -32,27 +32,53 @@ pub(super) fn apply_hooks_flag(args: &Args) {
     }
 }
 
-/// `--sandbox` (#87, see `agentkit::sandbox`): passed on as
-/// `AGENTKIT_SANDBOX=1` like `--hooks`, so every build path of the coding tools
-/// (REPL, TUI, `work`, `acp`, `mcp-serve`) gets it. Taken out of `argv` before
-/// any verb, because the verbs parse their own grammar.
+/// `--sandbox` (#87, see `agentkit::sandbox`): taken out of `argv` before
+/// anything else reads it, also before the resolution of a custom command
+/// (`agentkit --sandbox run NAME`), and passed on as `AGENTKIT_SANDBOX=1` like
+/// `--hooks`, so every build path of the coding tools (REPL, TUI, `work`,
+/// `acp`, `mcp-serve`) gets it. Set before the loaders, so a `.env` cannot
+/// switch it off.
 ///
 /// Not in the option table: an entry there must also appear in the help and
 /// the completions, whose golden fixtures change only with the maintainer's
 /// approval.
-///
-/// A requested sandbox (flag or variable) that cannot be enforced ends the
-/// start with exit 3, like an invalid option: never a run without it.
 pub(super) fn apply_sandbox_flag(argv: &mut Vec<String>) {
     if take_sandbox_flag(argv) {
         std::env::set_var(agentkit::sandbox::SANDBOX_ENV, "1");
     }
-    if agentkit::sandbox::requested() {
-        if let Err(e) = agentkit::sandbox::check() {
-            eprintln!("[ERROR] {e}");
-            std::process::exit(agentkit::ExitCode::ContextError.code());
-        }
+}
+
+/// A requested sandbox (flag or variable) that cannot be enforced, or that
+/// would have no effect, ends the start with exit 3, like an invalid option:
+/// never a run without it.
+pub(super) fn check_sandbox(argv: &[String]) {
+    if !agentkit::sandbox::requested() {
+        return;
     }
+    let result = match sandbox_problem(argv) {
+        Some(problem) => Err(problem),
+        None => agentkit::sandbox::check(),
+    };
+    if let Err(e) = result {
+        eprintln!("[ERROR] {e}");
+        std::process::exit(agentkit::ExitCode::ContextError.code());
+    }
+}
+
+/// A combination in which a requested sandbox would silently do nothing.
+/// `acp --connect` is only the bridge to a server that runs the agent and
+/// its shells; the sandbox belongs on that server.
+fn sandbox_problem(argv: &[String]) -> Option<String> {
+    let acp_bridge = argv.first().map(String::as_str) == Some("acp")
+        && argv
+            .iter()
+            .take_while(|a| *a != "--")
+            .any(|a| a == "--connect" || a.starts_with("--connect="));
+    acp_bridge.then(|| {
+        "--sandbox has no effect on `acp --connect`: the bridge runs no shell. Start the \
+         server (`agentkit acp --listen ...`) with --sandbox instead."
+            .to_string()
+    })
 }
 
 /// Removes every `--sandbox` that stands as an option; `true` if there was
@@ -1023,6 +1049,28 @@ mod tests {
         let mut argv = v(&["--sandbox", "-w", "ws", "x"]);
         assert!(take_sandbox_flag(&mut argv));
         assert_eq!(Args::parse(&argv).workspace, "ws");
+    }
+
+    /// `agentkit --sandbox run NAME`: the flag is gone before the custom
+    /// command is resolved, so `run NAME` stands first again.
+    #[test]
+    fn sandbox_flag_before_a_custom_command_keeps_the_command() {
+        let mut argv = v(&["--sandbox", "run", "summarize", "x"]);
+        assert!(take_sandbox_flag(&mut argv));
+        assert_eq!(argv, v(&["run", "summarize", "x"]));
+    }
+
+    /// The ACP bridge runs no shell: `--sandbox` there would do nothing.
+    #[test]
+    fn sandbox_is_refused_on_the_acp_bridge_only() {
+        let problem = |argv: &[&str]| sandbox_problem(&v(argv));
+        let e = problem(&["acp", "--connect", "host:1"]).unwrap();
+        assert!(e.contains("acp --listen"), "{e}");
+        assert!(problem(&["acp", "--connect=host:1"]).is_some());
+        assert!(problem(&["acp", "--listen", "127.0.0.1:1"]).is_none());
+        assert!(problem(&["acp"]).is_none());
+        assert!(problem(&["-p", "--", "acp --connect"]).is_none());
+        assert!(problem(&["x"]).is_none());
     }
 
     /// `--model NAME`: ein Name aus `models` bestimmt Anbieter und Modell,

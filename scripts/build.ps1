@@ -8,8 +8,8 @@
     Feature-Kombinationen, die auch das Release baut
     (.github/workflows/release.yml):
 
-        voll : tui pdf ctxman tiktoken graph work viz  — der interaktive Alltag
-        cli  : pdf ctxman tiktoken graph work viz      — ohne ratatui, für Skripte
+        voll : tui pdf ctxman tiktoken graph work viz sandbox  — interactive daily use
+        cli  : pdf ctxman tiktoken graph work viz sandbox      — without ratatui, for scripts
 
     Im Unterschied zu `install.ps1` (das per `cargo install` in den PATH legt)
     bleibt das Ergebnis hier im `target/`-Verzeichnis des Repos — gedacht zum
@@ -134,8 +134,8 @@ if (-not (Get-Command cargo -ErrorAction SilentlyContinue)) {
 # ------------------------------------------------------------------ Features
 
 $FeatureSets = @{
-    voll = 'tui pdf ctxman tiktoken graph work viz'
-    cli  = 'pdf ctxman tiktoken graph work viz'
+    voll = 'tui pdf ctxman tiktoken graph work viz sandbox'
+    cli  = 'pdf ctxman tiktoken graph work viz sandbox'
 }
 if (-not $Features) { $Features = $FeatureSets[$Variant] }
 

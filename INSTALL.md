@@ -131,10 +131,10 @@ Feature-Satz:
 
 | Datei | Plattform | Features | Wofür |
 |---|---|---|---|
-| `agentkit-windows-x86_64.exe`     | Windows | `tui pdf ctxman tiktoken graph work viz sandbox` | der interaktive Alltag (inkl. `agentkit --tui`) |
-| `agentkit-linux-x86_64`           | Linux   | `tui pdf ctxman tiktoken graph work viz sandbox` | dito |
-| `agentkit-cli-windows-x86_64.exe` | Windows | `pdf ctxman tiktoken graph work viz sandbox` | **Skripte, Pipelines, CI** — ohne `ratatui`, schlanker |
-| `agentkit-cli-linux-x86_64`       | Linux   | `pdf ctxman tiktoken graph work viz sandbox` | dito |
+| `agentkit-windows-x86_64.exe`     | Windows | `tui pdf ctxman tiktoken graph work viz sandbox` | interactive daily use (incl. `agentkit --tui`) |
+| `agentkit-linux-x86_64`           | Linux   | `tui pdf ctxman tiktoken graph work viz sandbox` | same |
+| `agentkit-cli-windows-x86_64.exe` | Windows | `pdf ctxman tiktoken graph work viz sandbox` | **scripts, pipelines, CI** — without `ratatui`, smaller |
+| `agentkit-cli-linux-x86_64`       | Linux   | `pdf ctxman tiktoken graph work viz sandbox` | same |
 
 Every release also carries a `SHA256SUMS` file with the SHA-256 of each asset. The setup
 script (`scripts/agentkit_setup.ps1`) and the GitHub Action (`action.yml`) verify their

@@ -24,6 +24,7 @@ dependencies = [
  "ctrlc",
  "ctxman",
  "landlock",
+ "libc",
  "pdf-extract",
  "ratatui",
  "regex",
