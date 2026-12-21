@@ -34,6 +34,7 @@ use agentkit::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::control::{self, ControlRequest, RequestFile, CONTROL_FILE};
 use crate::error::WorkError;
 use crate::event::{WorkEvent, HUMAN_BY};
 use crate::executor::{AgentExecutor, CodingAgentExecutor};
@@ -287,11 +288,13 @@ Unterkommandos:
       Cancels the latest run: every open item (pending, running, failed,
       awaiting_verification) becomes 'canceled' for good, the run ends as
       'canceled'. A canceled run cannot be resumed; 'run', 'retry' and
-      'approve' refuse it. Needs the project lock, so it fails while a
-      'work run' is alive on the project (stop that one with Ctrl-C first);
-      it works on a crashed run once its stale 'work.lock' is gone. Exit 1
-      for a run that is already completed or canceled. Git worktrees of
-      items that were running stay as they are (see README).
+      'approve' refuse it. While a 'work run' is alive on the project, it
+      leaves a request for that run instead (file 'work.control' next to the
+      journal; the lock is never broken): the run stops its attempts at
+      their next step, like Ctrl-C, and then cancels itself. It works on a
+      crashed run once its stale 'work.lock' is gone. Exit 1 for a run that
+      is already completed or canceled. Git worktrees of items that were
+      running stay as they are (see README).
 
   add-items <projekt-id> --items DATEI [--verify-command \"<befehl>\"]
          [-w DIR] [--dir DIR]
@@ -322,10 +325,15 @@ Unterkommandos:
       first) or an open review item still checks it, and for planning,
       review and integration items. Needs the project lock.
 
-  pause <projekt-id>
-      Markiert einen NICHT laufenden Lauf als pausiert. Einen laufenden
-      Vordergrundprozess kann das MVP NICHT prozessübergreifend stoppen (kein
-      PID-Tracking) — dafür ist Ctrl-C im laufenden Prozess da.
+  pause <project-id> [-w DIR] [--dir DIR]
+      Pauses the latest run. While a 'work run' is alive on the project, it
+      leaves a request for that run (file 'work.control' next to the
+      journal; the lock is never broken): the run stops its attempts at
+      their next step, like Ctrl-C, and pauses itself; interrupted attempts
+      do not count. 'work resume' continues it. A run that is not alive is
+      marked paused directly. Exit 1 for a completed or canceled run, and
+      for a run marked running with no process on it, i.e. never started
+      or crashed ('work run'/'work resume' starts or continues that one).
 
   retry <work-item-id> -p <projekt-id> [--extra-attempts N]
       Resets a failed item with attempts left to 'pending'. A failed item whose
@@ -1977,7 +1985,11 @@ fn cmd_run(
             .protect_paths
             .iter()
             .cloned()
-            .chain([JOURNAL_FILE.to_string(), LOCK_FILE.to_string()])
+            .chain(
+                [JOURNAL_FILE, LOCK_FILE, CONTROL_FILE]
+                    .iter()
+                    .map(|name| name.to_string()),
+            )
             .collect(),
         allow_read: deps.allow_read.clone(),
         strategy,
@@ -3161,8 +3173,9 @@ fn cmd_pause(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitC
     let workspace = workspace_of(&flags);
     let dir_override = dir_override_of(&flags);
     let root = work_root(&workspace, dir_override.as_deref());
-    let Some(store) = open_project(&root, &project_id, err) else {
-        return ExitCode::GeneralError;
+    let store = match open_project_or_request(&root, &project_id, ControlRequest::Pause, out, err) {
+        Ok(store) => store,
+        Err(code) => return code,
     };
     let snapshot = store.snapshot();
     let Some(run_id) = latest_run_id(&snapshot) else {
@@ -3175,16 +3188,15 @@ fn cmd_pause(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitC
         .expect("run_id aus snapshot.runs");
 
     if run.status == RunStatus::Running {
-        // Ehrlich zugeben statt vorzutäuschen (Plan §„pause"): das MVP hat
-        // kein PID-/Lock-Tracking, kann also nicht unterscheiden, ob dieser
-        // 'Running'-Status von einem gerade lebenden Vordergrundprozess
-        // stammt oder von einem abgestürzten. Sicherer Default: ablehnen.
+        // This process holds the lock, so no runner is alive: the run was
+        // created but never started, or it crashed. A crashed run's claimed
+        // items need the recovery of the next start; a pause would only hide
+        // that, so refuse as before #297.
         let _ = writeln!(
             err,
-            "[FEHLER] Lauf '{run_id}' ist als 'running' markiert — prozessübergreifendes \
-             Pausieren eines laufenden Vordergrund-Laufs unterstützt das MVP nicht (kein \
-             PID-Tracking). Nutze Ctrl-C im laufenden Prozess; ein abgestürzter Lauf wird beim \
-             nächsten 'work run'/'work resume' automatisch fortgesetzt."
+            "[ERROR] Run '{run_id}' is marked running, but no process works on it (it was \
+             not started yet, or its process crashed). 'work run'/'work resume' starts or \
+             continues it; a live run is paused with 'work pause' while it runs."
         );
         return ExitCode::GeneralError;
     }
@@ -3215,12 +3227,128 @@ fn cmd_pause(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitC
     }
 }
 
+// --------------------------------------------- requests to a live run (#297)
+
+/// Opens the project for writing like [`open_project`]. When the lock is
+/// held by a live `work run` that reads requests (see `control`), it leaves
+/// `request` for that runner instead and returns that path's exit code as
+/// `Err`. Opening first means a request file left by a crashed runner never
+/// turns a direct pause or cancel into a request nobody reads.
+fn open_project_or_request(
+    root: &Path,
+    project_id: &str,
+    request: ControlRequest,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<WorkStore, ExitCode> {
+    let dir = root.join(project_id);
+    if !dir.exists() {
+        let _ = writeln!(
+            err,
+            "[ERROR] Project '{project_id}' not found under '{}'.",
+            root.display()
+        );
+        return Err(ExitCode::GeneralError);
+    }
+    match WorkStore::open(&dir) {
+        Ok(store) => Ok(store),
+        Err(WorkError::Locked(_)) if control::runner_listening(&dir) => {
+            Err(request_live_run(&dir, project_id, request, out, err))
+        }
+        Err(e) => {
+            report_work_error(err, &e);
+            Err(ExitCode::GeneralError)
+        }
+    }
+}
+
+/// Leaves `request` for the live runner of the project in `dir`. Reads the
+/// journal without the lock only to refuse a run that already ended, with the
+/// same message as the direct path. The request file is opened before that
+/// check, so the request reaches the runner that was checked, never a later
+/// one (see `control`).
+fn request_live_run(
+    dir: &Path,
+    project_id: &str,
+    request: ControlRequest,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> ExitCode {
+    let (verb, done) = match request {
+        ControlRequest::Pause => ("pause", "paused"),
+        ControlRequest::Cancel => ("cancel", "canceled"),
+    };
+    let mut requests = match RequestFile::open(dir) {
+        Ok(requests) => requests,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let _ = writeln!(
+                err,
+                "[ERROR] The run of project '{project_id}' ended just now; nothing was \
+                 requested. Check with 'agentkit work status {project_id}'."
+            );
+            return ExitCode::GeneralError;
+        }
+        Err(e) => {
+            let _ = writeln!(
+                err,
+                "[ERROR] Could not leave the {verb} request in '{}': {e}",
+                dir.join(CONTROL_FILE).display()
+            );
+            return ExitCode::GeneralError;
+        }
+    };
+    let state = match WorkStore::open_read_only(dir) {
+        Ok(state) => state,
+        Err(e) => {
+            report_work_error(err, &e);
+            return ExitCode::GeneralError;
+        }
+    };
+    let Some(run_id) = latest_run_id(&state) else {
+        let _ = writeln!(err, "[ERROR] Project '{project_id}' has no run.");
+        return ExitCode::GeneralError;
+    };
+    let status = state.runs[&run_id].status;
+    if matches!(status, RunStatus::Completed | RunStatus::Canceled) {
+        let _ = writeln!(
+            err,
+            "[ERROR] Run '{run_id}' is already {} and cannot be {done}.",
+            run_status_str(status)
+        );
+        return ExitCode::GeneralError;
+    }
+    let pending = match requests.leave(request) {
+        Ok(pending) => pending,
+        Err(e) => {
+            let _ = writeln!(
+                err,
+                "[ERROR] Could not leave the {verb} request in '{}': {e}",
+                dir.join(CONTROL_FILE).display()
+            );
+            return ExitCode::GeneralError;
+        }
+    };
+    let what = if pending == request {
+        format!("{verb} requested. Its attempts stop at their next step, then the run is {done}.")
+    } else {
+        "a cancel is already requested, so the run is canceled, not paused.".to_string()
+    };
+    let _ = writeln!(
+        out,
+        "Run '{run_id}' is running in another process: {what} Check with 'agentkit work status \
+         {project_id}'. If that process was killed, nothing reads the request: remove its stale \
+         'work.lock' and run the command again."
+    );
+    ExitCode::Success
+}
+
 // ------------------------------------------------------------------ cancel
 
 /// Cancels the latest run of a project (`RunCanceled`, which cascades to every
-/// open item, see `state::apply`). The exclusive project lock taken by
-/// `open_project` is the cross-process guard: while a `work run` is alive the
-/// open fails, so no live worker can be pulled from under its feet.
+/// open item, see `state::apply`). The exclusive project lock is the
+/// cross-process guard: while a `work run` is alive, this process never
+/// writes the journal; it leaves a request and the runner cancels itself
+/// once its workers have stopped (#297).
 fn cmd_cancel(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitCode {
     let flags = match parse_flags_checked("cancel", args, &["-w", "--workspace", "--dir"], &[], err)
     {
@@ -3234,8 +3362,9 @@ fn cmd_cancel(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Exit
     let workspace = workspace_of(&flags);
     let dir_override = dir_override_of(&flags);
     let root = work_root(&workspace, dir_override.as_deref());
-    let Some(store) = open_project(&root, project_id, err) else {
-        return ExitCode::GeneralError;
+    let store = match open_project_or_request(&root, project_id, ControlRequest::Cancel, out, err) {
+        Ok(store) => store,
+        Err(code) => return code,
     };
     let before = store.snapshot();
     let Some(run_id) = latest_run_id(&before) else {

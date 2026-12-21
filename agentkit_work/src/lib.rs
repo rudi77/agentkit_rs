@@ -27,6 +27,7 @@
 //! folgt in einem späteren Schritt.
 
 pub mod cli;
+pub mod control;
 pub mod error;
 pub mod event;
 pub mod executor;

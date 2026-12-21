@@ -31,6 +31,7 @@ agentkit work run graceful-swarm-shutdown -y --parallel 4   # … mit bis zu vie
 agentkit work status graceful-swarm-shutdown      # Was ist offen? Was blockiert?
 agentkit work watch graceful-swarm-shutdown       # Live-Ansicht in einem ZWEITEN Terminal
 agentkit work resume graceful-swarm-shutdown      # nach Absturz oder Pause weiter
+agentkit work pause graceful-swarm-shutdown       # pause a live run from another terminal
 agentkit work add-items graceful-swarm-shutdown --items more.json   # Items nachlegen
 agentkit work edit-item W-3 -p graceful-swarm-shutdown --title "…"  # change an open item
 agentkit work delete-item W-4 -p graceful-swarm-shutdown           # drop an open item
@@ -42,6 +43,8 @@ Ablage, komplett unter dem Workspace:
 ```text
 <workspace>/.agentkit/work/<projekt-id>/
     work.jsonl                  Event-Journal (+ Snapshot-Zeile nach einer Kompaktierung)
+    work.lock                   lock of the one writer (a run, or a short command)
+    work.control                only while a run is alive: request of work pause/cancel
     artifacts/W-3/A-7/…         Ergebnisse der Versuche
 ```
 
@@ -1097,6 +1100,52 @@ Datei), verhält sich `watch` ebenfalls wie ein einmaliges `status`: ein Prozess
 umgeleitet ist, soll nicht endlos ANSI-Escape-Sequenzen in diese Senke schreiben — das wäre reiner
 Müll für jeden nachgeschalteten Konsumenten.
 
+## Stopping a live run from another process (#297)
+
+A foreground `agentkit work run` used to stop only with Ctrl-C in its own terminal. `agentkit work
+pause <project-id>` and `agentkit work cancel <project-id>` now reach it from any other terminal or
+script:
+
+- **Never through the lock.** The run holds `work.lock` for its whole life, and a second writer
+  appending to the same journal is exactly what the lock prevents. So the two commands first try
+  the lock as before. Only when it is held *and* `work.control` exists do they append a line
+  `pause` or `cancel` to that file and return with exit 0. The runner journals the result itself.
+  They open the file before they check the journal and never create it, so a request only reaches
+  the runner they checked; one that ended in between leaves nothing behind for a later run.
+- **`work.control` marks a live runner.** `run_to_completion` creates it empty when it starts and
+  removes it when it returns, also on an error or a panic. A lock without the file belongs to a
+  short writer such as `approve`; the commands then fail on the lock as before, instead of leaving
+  a request nobody reads. Every process that takes the lock removes a file left by a runner that
+  was killed, and the runner replaces it (never follows or truncates it) with a new empty file, so
+  an old request is dropped. A run that is already `completed` or `canceled` gets no request (exit 1, same message as
+  without a live run).
+- **Polling, not a signal.** The coordinator reads the file before each scheduling round, on agent
+  events at most every 500 ms, and every 500 ms while all workers are busy (`recv_timeout`
+  instead of `recv`). Windows has no `SIGUSR1`, and a file needs no new dependency.
+- **Pause = Ctrl-C, cancel = terminal.** On a request the runner sets the same stop switch as
+  Ctrl-C, so every agent ends its attempt at its next step; an attempt stopped that way is
+  journaled `Interrupted` and does not count against `max_attempts`. An attempt whose agent
+  submitted its result before it saw the stop keeps that result (success or failure), as with
+  Ctrl-C. A pause ends with `RunPaused` (reason
+  `paused by 'work pause'`) and `work resume` continues the run. A cancel ends with `RunCanceled`:
+  every open item becomes `Canceled`. A cancel also upgrades a pause or a Ctrl-C that is already
+  winding down; a pause never weakens a pending cancel, not even one written at the same moment
+  (lines are appended, never overwritten, and `cancel` anywhere in the file wins). A hard error
+  still wins over both.
+- **The request stays until the run ends.** The runner reads it without removing it; acting twice
+  changes nothing, so no request written in between can get lost.
+- **An item agent cannot write it.** The file exists for the whole run and its name is in the
+  protected paths next to the journal and the lock, so `write_file`/`edit_file` refuse it.
+- **Limits.** `work run` reports `canceled` for both, as it does for Ctrl-C (exit 1). A request
+  written after the runner's last check, while it finishes anyway, has no effect: the run ends as
+  it would have, and `work status` shows how. A runner killed without cleanup leaves `work.control`
+  next to its stale `work.lock`, and `pause`/`cancel` cannot tell that from a live runner (there
+  is no reliable cross-platform "is this PID alive" check, see `--force`): they report the request
+  with exit 0, and their message says what to do if the process is gone. The stop switch does not
+  interrupt a step that waits for something else: an automated verification command runs to its
+  end (at most 300 s), and a shell approval prompt of a run without `-y` waits for its answer in
+  the run's own terminal.
+
 ## Running on a schedule
 
 agentkit-work has **no daemon and no built-in scheduler**, on purpose. `agentkit work run` already
@@ -1321,13 +1370,16 @@ register it with the account's credentials (`-User`/`-Password`) and start it on
   mehr laufen lässt — `work.lock` bleibt dann liegen, genau wie nach `SIGKILL`. Derselbe Ausweg gilt:
   `--force` beim nächsten `run`/`resume`. Unter Git-Isolation bleiben dabei auch die Worktrees der
   laufenden Items liegen; der nächste Versuch übernimmt sie.
-- **`work pause` wirkt nur auf einen nicht laufenden Lauf.** Einen laufenden Vordergrund-Run
-  pausiert man mit Ctrl-C; prozessübergreifendes Pausieren bräuchte Polling.
+- **`work pause` and `work cancel` reach a live run only through a request.** While a `work run`
+  holds the lock they leave a request for it and return at once; the run stops within about half
+  a second plus the rest of each agent's current step, or of a running verification command (see
+  "Stopping a live run from another process"). A run marked running with no process on it (never
+  started, or crashed) is not paused (`work run`/`work resume` starts or continues it); `work cancel` works on it once its stale `work.lock` is gone.
 - **`work cancel`, `work add-items`, `work edit-item`, `work delete-item`.** `cancel` journals
   `RunCanceled` for the latest run: every open item becomes `Canceled` for good, `run` refuses the
-  run afterwards. It takes the project lock like every writer, so it fails while a `work run` is
-  alive instead of pulling workers from under it; stop that run with Ctrl-C first. Worktrees of
-  items that were running stay behind (see "Ein Worktree bleibt liegen"). `add-items` appends the
+  run afterwards. It never writes the journal of a live run; it leaves a request and the run
+  cancels itself once its workers have stopped. Worktrees of items that were running stay behind
+  (see "Ein Worktree bleibt liegen"). `add-items` appends the
   entries of an `--items` file to the latest run through the same loader as `create --items`
   (`depends_on` may also name existing items); a completed or canceled run refuses it.
   `edit-item` and `delete-item` change existing items through their own journal events (see
@@ -1352,6 +1404,12 @@ cargo test --manifest-path agentkit_work/Cargo.toml
 cargo clippy --manifest-path agentkit_work/Cargo.toml --all-targets -- -D warnings
 cargo build --manifest-path agentkit_work/Cargo.toml --features "openai ctxman"   # Feature-Durchleitung
 ```
+
+`control.rs` describes stopping a live run from another process: `work pause` and `work cancel`
+called while the runner holds the lock (pause interrupts the attempt and is resumable, cancel ends
+the run for good, a cancel after Ctrl-C still cancels), a request left from before the start is
+ignored, no request for a lock holder that is no runner or for an ended run, a request file
+without a lock is stale and removed, and an item agent cannot write the request file.
 
 `edit_delete_items.rs` describes editing and deleting items: which statuses and kinds are
 refused, the tombstone keeps attempts and artifacts, replay, checkpoint and compaction on open, a

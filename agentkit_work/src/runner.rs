@@ -24,6 +24,7 @@ use std::time::Duration;
 
 use agentkit::{AgentEvent, Cancel, EventData};
 
+use crate::control::{ControlListener, ControlRequest, POLL_INTERVAL};
 use crate::error::WorkError;
 use crate::event::{WorkEvent, AUTOMATED_TESTS_BY};
 use crate::executor::{AgentExecutor, AgentWorkPackage};
@@ -253,6 +254,10 @@ fn create_plan_item(
 /// - **Abbruch** (`cancel`): die Agenten beobachten denselben Schalter und
 ///   beenden ihren Versuch selbst; jeder wird als unterbrochen journalt und
 ///   zählt nicht gegen `max_attempts`.
+/// - **Request of `work pause`/`work cancel`** from another process (#297,
+///   see `control`): the runner sets the same switch, so it stops like
+///   Ctrl-C. A pause ends in `RunPaused`, a cancel in `RunCanceled`. Only
+///   for a store with a directory; `in_memory` has nowhere to read from.
 /// - **Harter Fehler** eines Versuchs: die übrigen laufen zu Ende und werden
 ///   journalt, dann kommt der ERSTE Fehler zurück.
 /// - **Budget, Freigabe-Halt, Blockade:** der Lauf pausiert bzw. endet erst,
@@ -315,11 +320,13 @@ pub fn run_to_completion(
     // regulär und werden journalt — bezahlte Arbeit wird nicht weggeworfen.
     let mut stop: Option<Stop> = None;
     let (tx, rx) = mpsc::channel::<WorkerMessage>();
+    let mut control = ControlListener::start(store.dir());
     // The due time of the retry backoff last announced, so a waiting run
     // prints one note per wait, not one per poll.
     let mut announced_backoff: Option<u64> = None;
 
     std::thread::scope(|scope| loop {
+        apply_control_request(&mut control, &mut stop, cancel, on_progress);
         if stop.is_none() && cancel.load(Ordering::SeqCst) {
             stop = Some(Stop::Canceled("Lauf durch Stop-Knopf abgebrochen"));
         }
@@ -402,27 +409,32 @@ pub fn run_to_completion(
                 None
             };
             loop {
-                let message = match wake_at {
-                    None => rx.recv().expect("der Koordinator hält selbst einen Sender"),
-                    Some(at) => {
-                        let wait = Duration::from_millis(at.saturating_sub(now_ms()));
-                        match rx.recv_timeout(wait) {
-                            Ok(message) => message,
-                            Err(mpsc::RecvTimeoutError::Timeout) => break,
-                            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                                unreachable!("the coordinator holds a sender itself")
-                            }
-                        }
+                // Poll for live requests even when workers are silent. Check
+                // the deadline on every message so progress cannot delay a retry.
+                let wait = wake_at.map_or(POLL_INTERVAL, |at| {
+                    Duration::from_millis(at.saturating_sub(now_ms())).min(POLL_INTERVAL)
+                });
+                if wait.is_zero() {
+                    break;
+                }
+                let message = match rx.recv_timeout(wait) {
+                    Ok(message) => message,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        apply_control_request(&mut control, &mut stop, cancel, on_progress);
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        unreachable!("the coordinator holds a sender itself")
                     }
                 };
                 match message {
                     WorkerMessage::Progress(progress) => {
                         on_progress(progress);
+                        if control.due() {
+                            apply_control_request(&mut control, &mut stop, cancel, on_progress);
+                        }
                         let may_start_more = stop.is_none() && !free_slots.is_empty();
-                        // A due retry is not held up by a stream of
-                        // progress messages that keeps `recv_timeout` busy.
-                        let retry_due = wake_at.is_some_and(|at| now_ms() >= at);
-                        if may_start_more && (retry_due || store.snapshot().seq != decided_seq) {
+                        if may_start_more && store.snapshot().seq != decided_seq {
                             break;
                         }
                     }
@@ -480,6 +492,19 @@ pub fn run_to_completion(
                     WorkEvent::RunPaused {
                         run: run_id.to_string(),
                         reason: reason.to_string(),
+                        at_ms: now_ms(),
+                    },
+                    CompletionReason::Canceled,
+                    completed,
+                    failed,
+                    attempts_started,
+                );
+            }
+            Some(Stop::CanceledForGood) => {
+                return finish_run(
+                    store,
+                    WorkEvent::RunCanceled {
+                        run: run_id.to_string(),
                         at_ms: now_ms(),
                     },
                     CompletionReason::Canceled,
@@ -643,6 +668,9 @@ const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 enum Stop {
     /// Abbruch durch den Nutzer; der Text ist der Grund im `RunPaused`.
     Canceled(&'static str),
+    /// `work cancel` from another process: the run ends with `RunCanceled`
+    /// and cannot be resumed.
+    CanceledForGood,
     /// Ein harter Fehler (Konfiguration, Journal, Git) — er wird zurückgegeben,
     /// sobald die übrigen Versuche beendet sind.
     Failed(WorkError),
@@ -658,6 +686,38 @@ enum WorkerMessage {
         item_id: WorkItemId,
         result: Result<AttemptOutcome, WorkError>,
     },
+}
+
+/// Reason in `RunPaused` after a request of `work pause`.
+const PAUSE_REQUEST_REASON: &str = "paused by 'work pause'";
+
+/// Applies a request of `work pause`/`work cancel` (#297, see `control`):
+/// decides the stop and sets the shared stop switch, so running agents end
+/// their attempts at their next step, exactly like Ctrl-C. A hard error is
+/// never overridden; a cancel upgrades any other stop, a pause only starts
+/// one. The request stays in its file, so seeing it again changes nothing.
+fn apply_control_request(
+    control: &mut ControlListener,
+    stop: &mut Option<Stop>,
+    cancel: &Cancel,
+    on_progress: &mut dyn FnMut(WorkProgress),
+) {
+    if matches!(stop, Some(Stop::Failed(_) | Stop::CanceledForGood)) {
+        return;
+    }
+    let note = match control.poll() {
+        Some(ControlRequest::Cancel) => {
+            *stop = Some(Stop::CanceledForGood);
+            "cancel requested by 'work cancel': stopping running attempts, then canceling the run"
+        }
+        Some(ControlRequest::Pause) if stop.is_none() => {
+            *stop = Some(Stop::Canceled(PAUSE_REQUEST_REASON));
+            "pause requested by 'work pause': stopping running attempts, then pausing the run"
+        }
+        Some(ControlRequest::Pause) | None => return,
+    };
+    cancel.store(true, Ordering::SeqCst);
+    on_progress(WorkProgress::Note(note.to_string()));
 }
 
 /// Kennung des Workers auf Platz `slot`, wie sie im Journal am Versuch steht.
