@@ -2222,7 +2222,6 @@ fn run_verification_command(
     timeout_secs: u64,
 ) -> Result<VerificationRun, WorkError> {
     use std::process::{Command, Stdio};
-    use std::sync::atomic::{AtomicU64, Ordering};
     use std::time::{Duration, Instant};
 
     let mut parts = command.split_whitespace();
@@ -2231,29 +2230,18 @@ fn run_verification_command(
     };
     let args: Vec<&str> = parts.collect();
 
-    // Eindeutiger Dateiname je Aufruf (Prozess-ID + Zähler): mehrere Worker
-    // führen ihre Prüfkommandos gleichzeitig aus, und ein Rest einer
-    // vorherigen, abgebrochenen Prüfung darf nicht kollidieren.
-    static VERIFY_SEQ: AtomicU64 = AtomicU64::new(0);
-    let seq = VERIFY_SEQ.fetch_add(1, Ordering::Relaxed);
-    let stdout_path = std::env::temp_dir().join(format!(
-        "agentkit_work_verify_{}_{seq}_stdout.txt",
-        std::process::id()
-    ));
-    let stderr_path = std::env::temp_dir().join(format!(
-        "agentkit_work_verify_{}_{seq}_stderr.txt",
-        std::process::id()
-    ));
+    let out_dir = private_output_dir()?;
+    let stdout_path = out_dir.join("stdout.txt");
+    let stderr_path = out_dir.join("stderr.txt");
     let cleanup = || {
         let _ = std::fs::remove_file(&stdout_path);
         let _ = std::fs::remove_file(&stderr_path);
+        let _ = std::fs::remove_dir(&out_dir);
     };
     let open_output = |path: &std::path::Path| {
-        std::fs::File::create(path).map_err(|e| {
-            WorkError::Io(format!(
-                "Verifikations-Ausgabedatei '{}': {e}",
-                path.display()
-            ))
+        new_output_file(path).map_err(|e| {
+            cleanup();
+            e
         })
     };
     let stdout_file = open_output(&stdout_path)?;
@@ -2333,6 +2321,68 @@ fn run_verification_command(
             &stdout, &stderr,
         )))
     }
+}
+
+/// A fresh directory for the output files of one verification command:
+/// unique per call (process id, counter, a random part), because several
+/// workers verify at the same time and a remainder of an aborted check must
+/// not collide; created new (never an existing path, a link included) with
+/// mode 0700 on unix.
+///
+/// The command inherits the descriptors of its output files, and a sandbox
+/// applied later cannot take them back: a link planted by an earlier command
+/// (the temp directory may lie in the workspace) must never make them point
+/// at another file. Any failure here is an error; the command does not run.
+fn private_output_dir() -> Result<std::path::PathBuf, WorkError> {
+    use std::sync::atomic::AtomicU64;
+    static VERIFY_SEQ: AtomicU64 = AtomicU64::new(0);
+    let seq = VERIFY_SEQ.fetch_add(1, Ordering::Relaxed);
+    let dir = std::env::temp_dir().join(format!(
+        "agentkit_work_verify_{}_{seq}_{:016x}",
+        std::process::id(),
+        unpredictable()
+    ));
+    #[cfg_attr(not(unix), allow(unused_mut))]
+    let mut builder = std::fs::DirBuilder::new();
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(&dir).map_err(|e| {
+        WorkError::Io(format!(
+            "verification output directory '{}': {e}",
+            dir.display()
+        ))
+    })?;
+    Ok(dir)
+}
+
+/// Creates an output file that did not exist: `create_new` is
+/// `O_CREAT | O_EXCL`, which fails on any existing path and never follows a
+/// symbolic link (POSIX), so it can neither truncate nor write another file.
+fn new_output_file(path: &std::path::Path) -> Result<std::fs::File, WorkError> {
+    std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .map_err(|e| {
+            WorkError::Io(format!(
+                "Verifikations-Ausgabedatei '{}': {e}",
+                path.display()
+            ))
+        })
+}
+
+/// A value another process cannot guess: `RandomState` is seeded from the
+/// operating system's random source.
+fn unpredictable() -> u64 {
+    use std::hash::{BuildHasher, Hasher};
+    let mut hasher = std::collections::hash_map::RandomState::new().build_hasher();
+    hasher.write_u128(
+        std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or_default(),
+    );
+    hasher.finish()
 }
 
 /// Die letzte nicht-leere Ausgabezeile — bevorzugt stderr, sonst stdout —,
@@ -2478,6 +2528,9 @@ mod tests {
         let (ws, outside) = (base.join("ws"), base.join("outside"));
         std::fs::create_dir_all(&ws).unwrap();
         std::fs::create_dir_all(&outside).unwrap();
+        // The sandbox refuses a workspace path with a symbolic link in it.
+        let ws = ws.canonicalize().unwrap();
+        let outside = outside.canonicalize().unwrap();
         let ws_str = ws.to_str().unwrap();
         match agentkit::sandbox::check() {
             Err(e) => {
@@ -2493,13 +2546,48 @@ mod tests {
                 let inside = run_verification_command("touch inside.txt", ws_str, 60).unwrap();
                 assert!(matches!(inside, VerificationRun::Passed));
                 assert!(ws.join("inside.txt").exists());
+                // Relative: the command is split at whitespace, and the temp
+                // directory's absolute path may contain a space.
                 let target = outside.join("escape.txt");
-                let escape = format!("touch {}", target.display());
-                let denied = run_verification_command(&escape, ws_str, 60).unwrap();
+                let denied =
+                    run_verification_command("touch ../outside/escape.txt", ws_str, 60).unwrap();
                 assert!(matches!(denied, VerificationRun::Failed(_)));
                 assert!(!target.exists());
             }
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// An output file is created new: a symbolic link at its path is not
+    /// followed, the file it points at stays unchanged.
+    #[cfg(unix)]
+    #[test]
+    fn output_file_never_follows_a_link() {
+        let base =
+            std::env::temp_dir().join(format!("agentkit_work_verify_link_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        std::fs::create_dir_all(&base).unwrap();
+        let target = base.join("keep.txt");
+        std::fs::write(&target, "keep").unwrap();
+        let link = base.join("stdout.txt");
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+        assert!(new_output_file(&link).is_err());
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// Each call gets its own new directory, private to the user on unix.
+    #[test]
+    fn output_dir_is_new_and_private_per_call() {
+        let (a, b) = (private_output_dir().unwrap(), private_output_dir().unwrap());
+        assert_ne!(a, b);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&a).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o700);
+        }
+        std::fs::remove_dir(&a).unwrap();
+        std::fs::remove_dir(&b).unwrap();
     }
 }

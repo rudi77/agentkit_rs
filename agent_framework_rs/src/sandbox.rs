@@ -9,8 +9,9 @@
 //! the network are not restricted, and Landlock ABI 3 does not cover changing
 //! the mode, owner, timestamps or extended attributes of a file the user owns.
 //!
-//! Each writable root is opened ONCE, without following a symbolic link in its
-//! last component, when it becomes known (the workspace when the tool set is
+//! Each writable root is opened ONCE, without following a symbolic link in any
+//! component of its path (`openat2` with `RESOLVE_NO_SYMLINKS`; a path with a
+//! link in it is refused, not resolved), when it becomes known (the workspace when the tool set is
 //! built, an added directory when it is added, the private temp directory when
 //! it is created), and every later rule set reuses that handle. Reopening the
 //! path for each command would let a shell that may write next to a root swap
@@ -57,11 +58,14 @@ pub fn check() -> Result<(), String> {
 /// Sandboxes a command agentkit starts outside the coding tools (the
 /// verification commands of `agentkit work`) the same way as a shell: its child
 /// may write only beneath `writable`, the private temp directory (set as its
-/// `TMPDIR`) and `/dev/null`. `writable` is opened now, for this one command.
+/// `TMPDIR`) and `/dev/null`. `writable` is opened now, for this one command,
+/// and refused if any component of it is a symbolic link: another process may
+/// have swapped an ancestor for a link since the path was last checked.
 /// The caller decides with [`requested`]; this function always restricts.
 /// `Err` means the command must not run.
 pub fn restrict_command(cmd: &mut Command, writable: &Path) -> Result<(), String> {
-    Roots::default().restrict(cmd, &[writable.to_path_buf()])
+    let root = imp::open_root(writable)?;
+    imp::restrict(cmd, &[&root])
 }
 
 /// The writable roots of one tool set and their handles. Shared by all clones
@@ -168,21 +172,37 @@ mod imp {
     pub(super) struct Root(OwnedFd);
 
     pub(super) fn open_root(dir: &Path) -> Result<Root, String> {
-        open_nofollow(dir, libc::O_DIRECTORY).map(Root)
+        open_no_symlinks(dir, libc::O_DIRECTORY).map(Root)
     }
 
-    /// `O_PATH | O_NOFOLLOW`: a symbolic link as last component is not
-    /// followed; with `O_DIRECTORY` it is then an error, not a root.
-    fn open_nofollow(path: &Path, extra: libc::c_int) -> Result<OwnedFd, String> {
+    /// `O_PATH` through `openat2` with `RESOLVE_NO_SYMLINKS` (Linux 5.6, below
+    /// the 6.2 Landlock ABI 3 needs): a symbolic link in ANY component of
+    /// `path` fails the open (`ELOOP`) instead of being followed, so an
+    /// ancestor swapped for a link cannot move the root elsewhere.
+    fn open_no_symlinks(path: &Path, extra: libc::c_int) -> Result<OwnedFd, String> {
         let error = |e: io::Error| format!("shell sandbox: cannot open {}: {e}", path.display());
         let c_path = CString::new(path.as_os_str().as_bytes())
             .map_err(|e| error(io::Error::new(io::ErrorKind::InvalidInput, e)))?;
-        let flags = libc::O_PATH | libc::O_NOFOLLOW | libc::O_CLOEXEC | extra;
-        // SAFETY: `c_path` is NUL-terminated, and these flags take no mode.
-        let fd = unsafe { libc::open(c_path.as_ptr(), flags) };
+        // SAFETY: `open_how` is plain integers; all zero is a valid value.
+        let mut how: libc::open_how = unsafe { std::mem::zeroed() };
+        how.flags = (libc::O_PATH | libc::O_CLOEXEC | extra) as u64;
+        how.resolve = libc::RESOLVE_NO_SYMLINKS;
+        // SAFETY: `c_path` is NUL-terminated, `how` is a valid `open_how` of the
+        // size passed, and these flags take no mode.
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                libc::AT_FDCWD,
+                c_path.as_ptr(),
+                &how as *const libc::open_how,
+                std::mem::size_of::<libc::open_how>(),
+            )
+        };
         if fd < 0 {
             return Err(error(io::Error::last_os_error()));
         }
+        let fd = libc::c_int::try_from(fd)
+            .map_err(|e| error(io::Error::new(io::ErrorKind::InvalidData, e)))?;
         // SAFETY: `fd` is valid, newly opened and owned by nobody else.
         Ok(unsafe { OwnedFd::from_raw_fd(fd) })
     }
@@ -201,11 +221,11 @@ mod imp {
             .get_or_init(|| {
                 let tmp = private_tmp()?;
                 Ok(Fixed {
-                    tmp_root: open_nofollow(&tmp, libc::O_DIRECTORY)?,
+                    tmp_root: open_no_symlinks(&tmp, libc::O_DIRECTORY)?,
                     tmp,
                     // Writing to /dev/null is how shells discard output; it
                     // stores nothing.
-                    dev_null: open_nofollow(Path::new("/dev/null"), 0)?,
+                    dev_null: open_no_symlinks(Path::new("/dev/null"), 0)?,
                 })
             })
             .as_ref()
@@ -214,9 +234,11 @@ mod imp {
 
     /// `mkdtemp`: a fresh, unpredictable name with mode 0700; an existing
     /// path, perhaps a link planted in the shared temp directory, is never
-    /// taken over.
+    /// taken over. The base is resolved first (once, before any sandboxed
+    /// command ran), because the root is opened without following links.
     fn private_tmp() -> Result<PathBuf, String> {
         let base = std::env::temp_dir();
+        let base = std::fs::canonicalize(&base).unwrap_or(base);
         let mut template = base
             .join("agentkit-sandbox-XXXXXX")
             .into_os_string()
@@ -669,6 +691,25 @@ mod tests {
             assert!(!run(&["touch", target.to_str().unwrap()]));
             assert!(!target.exists());
             assert!(run(&["sh", "-c", "touch \"$TMPDIR/t.txt\""]));
+        }
+
+        /// `restrict_command` opens its root by path for each command: a
+        /// symbolic link in an ancestor of that path is refused, not followed.
+        #[test]
+        fn restrict_command_refuses_a_link_in_an_ancestor() {
+            if !landlock_available() {
+                return;
+            }
+            let parent = dir("link_ancestor");
+            std::fs::create_dir(parent.join("real")).unwrap();
+            std::fs::create_dir(parent.join("real").join("ws")).unwrap();
+            std::os::unix::fs::symlink(parent.join("real"), parent.join("link")).unwrap();
+            let mut cmd = Command::new("true");
+            let err = restrict_command(&mut cmd, &parent.join("link").join("ws")).unwrap_err();
+            assert!(err.contains("cannot open"), "{err}");
+            let mut cmd = Command::new("true");
+            restrict_command(&mut cmd, &parent.join("real").join("ws")).unwrap();
+            assert!(cmd.status().unwrap().success());
         }
 
         /// The start check and sandboxing children leave the agentkit process

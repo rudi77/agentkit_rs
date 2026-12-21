@@ -944,7 +944,9 @@ bindet.
   The verification commands of `agentkit work` (`--verify-command`) run under the same sandbox:
   they may write only in the item's workspace (its worktree under `--git-isolation`), the
   private temp directory and `/dev/null`. If the sandbox cannot be enforced, the run stops with
-  an error instead of running the command unsandboxed.
+  an error instead of running the command unsandboxed. The workspace is opened anew for each
+  verification command, and a path with a symbolic link in any component is refused, so a link
+  swapped in by a parallel item cannot widen the writable area.
 
   In `agentkit work --git-isolation` an implementation, test, documentation, discovery or
   analysis item writes only in its own worktree. Planning, review and integration items get no
