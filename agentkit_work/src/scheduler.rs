@@ -136,6 +136,9 @@ pub fn decide(
             ));
         }
     }
+    if let Some(msg) = usage_limit_reached(state, budget) {
+        return Decision::BudgetExhausted(msg);
+    }
     // `max_work_items` is deliberately not checked here: it limits the
     // creation of items (`WorkState::item_limit_exceeded`), not their
     // execution. A run exactly at its limit must still execute its items.
@@ -278,4 +281,34 @@ pub fn decide(
             Decision::AtCapacity
         }
     }
+}
+
+/// The first of `max_tokens`, `max_model_calls`, `max_tool_calls` the project
+/// has reached, as the pause reason. Reached means `used >= limit`, the same
+/// rule as the wall time: a limit of 0 lets no attempt start. Also checked
+/// by the runner under the journal's writer lock right before a claim
+/// (`runner::claim_attempt`), because a parallel attempt may journal usage
+/// between this decision and the claim.
+pub(crate) fn usage_limit_reached(state: &WorkState, budget: &WorkBudget) -> Option<String> {
+    let used = state.usage_totals();
+    [
+        ("max_tokens", budget.max_tokens, used.tokens, "tokens"),
+        (
+            "max_model_calls",
+            budget.max_model_calls,
+            used.model_calls,
+            "model calls",
+        ),
+        (
+            "max_tool_calls",
+            budget.max_tool_calls,
+            used.tool_calls,
+            "tool calls",
+        ),
+    ]
+    .into_iter()
+    .find_map(|(name, limit, used, unit)| {
+        let limit = limit?;
+        (used >= limit).then(|| format!("{name} ({limit}) reached: the project used {used} {unit}"))
+    })
 }
