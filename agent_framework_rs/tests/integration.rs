@@ -9259,11 +9259,11 @@ fn thinking_is_emitted_but_never_kept() {
             assert_eq!((ev.task_id, ev.source.as_str()), (3, "lead"), "{ev:?}");
             if ev.etype == agentkit::THINKING_DELTA {
                 assert!(ev.text().is_none());
+                let text = ev.thinking_text().expect("thinking event carries text");
+                return Some((ev.etype.to_string(), text.to_string()));
             }
             match ev.data {
-                EventData::ThinkingDelta(t) | EventData::TextDelta(t) => {
-                    Some((ev.etype.to_string(), t))
-                }
+                EventData::TextDelta(t) => Some((ev.etype.to_string(), t)),
                 _ => None,
             }
         })

@@ -61,8 +61,7 @@ pub enum TraceData {
         step: usize,
     },
     TextDelta(String),
-    /// A piece of the model's thinking (mirror of
-    /// `agentkit::EventData::ThinkingDelta`).
+    /// A fragment of visible thinking from a `thinking_delta` trace line.
     ThinkingDelta(String),
     ToolCall {
         name: String,

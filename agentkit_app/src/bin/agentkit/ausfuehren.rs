@@ -105,7 +105,7 @@ fn next_display_event(
 ) -> Result<AgentEvent, RecvTimeoutError> {
     loop {
         let event = events.recv_timeout(deadline.saturating_duration_since(Instant::now()))?;
-        if stream_json || !matches!(event.data, EventData::ThinkingDelta(_)) {
+        if stream_json || event.etype != agentkit::THINKING_DELTA {
             return Ok(event);
         }
         // A busy queue can keep returning events even with a zero timeout.
@@ -313,7 +313,7 @@ mod tests {
         let json = bus.subscribe();
         let thought = AgentEvent::new(
             agentkit::THINKING_DELTA,
-            EventData::ThinkingDelta("hm".into()),
+            EventData::thinking_delta("hm".into()),
         );
         let answer = AgentEvent::new(agentkit::TEXT_DELTA, EventData::TextDelta("ok".into()));
         bus.publish(thought.clone());

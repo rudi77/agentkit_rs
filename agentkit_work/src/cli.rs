@@ -2218,7 +2218,6 @@ fn format_agent_event(ev: &AgentEvent) -> Option<String> {
         EventData::Structured { .. }
         | EventData::TokenUsage(_)
         | EventData::TextDelta(_)
-        | EventData::ThinkingDelta(_)
         | EventData::Plan(_)
         | EventData::Planning(_)
         | EventData::Final(_)

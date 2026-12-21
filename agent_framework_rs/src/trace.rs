@@ -176,7 +176,12 @@ impl TraceWriter {
 /// Trace-Datei (`stream == false`: Texte gekürzt, kein `type`) und für
 /// `--format stream-json` (`stream == true`: ungekürzt, mit `type`).
 fn line_json(seq: u64, ev: &AgentEvent, stream: bool) -> Option<String> {
-    let mut data = match serde_json::to_value(&ev.data) {
+    // Keep the dedicated wire format for both trace readers and stream-json.
+    let data = match ev.thinking_text() {
+        Some(text) => Ok(serde_json::json!({ (crate::THINKING_DELTA): text })),
+        None => serde_json::to_value(&ev.data),
+    };
+    let mut data = match data {
         Ok(v) => v,
         Err(e) => {
             eprintln!("[WARN] Ereignis nicht serialisierbar: {e}");
@@ -344,7 +349,7 @@ mod tests {
         let trace = TraceWriter::create(&dir).unwrap();
         let event = AgentEvent::new(
             crate::THINKING_DELTA,
-            EventData::ThinkingDelta("hm".to_string()),
+            EventData::thinking_delta("hm".to_string()),
         );
         let live: Value = serde_json::from_str(&stream_json_line(1, &event).unwrap()).unwrap();
         assert_eq!(live["type"], "thinking_delta");

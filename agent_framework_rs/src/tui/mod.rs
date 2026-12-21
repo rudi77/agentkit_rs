@@ -2787,6 +2787,12 @@ impl App {
     }
 
     fn apply_event(&mut self, ev: AgentEvent) {
+        if let Some(t) = ev.thinking_text() {
+            if crate::strategy::is_main_agent(&ev.source, ev.task_id) {
+                self.stream_thinking(t);
+            }
+            return;
+        }
         let fremd = !ev.source.is_empty();
         match ev.data {
             EventData::Step { step } => {
@@ -2859,11 +2865,6 @@ impl App {
             EventData::TextDelta(t) => {
                 if !fremd {
                     self.stream_text(&t);
-                }
-            }
-            EventData::ThinkingDelta(t) => {
-                if crate::strategy::is_main_agent(&ev.source, ev.task_id) {
-                    self.stream_thinking(&t);
                 }
             }
             EventData::Final(t) => {
@@ -4269,7 +4270,7 @@ done"#;
         for (source, id) in [("planung", 0), ("planung", 1), ("schritt 1/2:task", -1)] {
             app.apply_event(AgentEvent::with_meta(
                 crate::THINKING_DELTA,
-                EventData::ThinkingDelta("inspect".into()),
+                EventData::thinking_delta("inspect".into()),
                 id,
                 source.into(),
             ));
@@ -4311,7 +4312,7 @@ done"#;
         let thinking = |t: &str, source: &str| {
             AgentEvent::with_meta(
                 crate::events::THINKING_DELTA,
-                EventData::ThinkingDelta(t.to_string()),
+                EventData::thinking_delta(t.to_string()),
                 0,
                 source.to_string(),
             )

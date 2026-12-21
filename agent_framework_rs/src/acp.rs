@@ -554,6 +554,14 @@ fn forward_events_with_heartbeat(
             Err(RecvTimeoutError::Disconnected) => break,
         };
         let src = ev.source.as_str();
+        if let Some(t) = ev.thinking_text() {
+            if crate::strategy::is_main_agent(src, ev.task_id) {
+                update(
+                    json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": t}}),
+                );
+            }
+            continue;
+        }
         match &ev.data {
             // Nur der Haupt-Agent spricht in den Chat; Helfer erscheinen über
             // ihre Tool-Aufrufe.
@@ -562,11 +570,6 @@ fn forward_events_with_heartbeat(
                 update(
                     json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": t}}),
                 );
-            }
-            EventData::ThinkingDelta(t) if crate::strategy::is_main_agent(src, ev.task_id) => {
-                update(
-                    json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": t}}),
-                )
             }
             EventData::Final(t) if src.is_empty() && !gestreamt && !t.is_empty() => {
                 update(
@@ -1423,7 +1426,7 @@ mod tests {
                 forward_events_with_heartbeat(events, &wire, "s1", Duration::from_secs(60))
             })
         };
-        let thinking = |t: &str| EventData::ThinkingDelta(t.into());
+        let thinking = |t: &str| EventData::thinking_delta(t.into());
         bus.publish(AgentEvent::new(
             crate::events::THINKING_DELTA,
             thinking("hm"),

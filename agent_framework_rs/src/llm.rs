@@ -26,7 +26,7 @@ pub struct Delta {
     pub content: Option<String>,
     pub tool_calls: Vec<ToolCallDelta>,
     /// A piece of the model's visible thinking (see
-    /// [`crate::EventData::ThinkingDelta`]). Display only: the loop never
+    /// [`crate::AgentEvent::thinking_text`]). Display only: the loop never
     /// writes it into the history.
     pub thinking: Option<String>,
 }

@@ -1930,7 +1930,7 @@ fn consume_stream<F: FnMut(AgentEvent)>(
         if let Some(thinking) = delta.thinking.filter(|t| !t.is_empty()) {
             on_event(AgentEvent::new(
                 THINKING_DELTA,
-                EventData::ThinkingDelta(thinking),
+                EventData::thinking_delta(thinking),
             ));
         }
         if let Some(text) = delta.content {

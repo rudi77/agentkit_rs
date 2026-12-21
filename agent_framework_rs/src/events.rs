@@ -83,15 +83,6 @@ pub enum EventData {
         step: usize,
     },
     TextDelta(String),
-    /// A piece of the model's visible thinking, streamed before or between the
-    /// answer: Anthropic `thinking_delta`, Responses API reasoning summary or
-    /// reasoning text, Chat Completions `reasoning_content`/`reasoning`.
-    ///
-    /// Display only. It never reaches the history, the final answer or
-    /// [`AgentEvent::text`]; what a provider needs to replay its thinking stays
-    /// inside the provider adapter. Emitted for sub-agents too, tagged with
-    /// their `source`, like [`EventData::TextDelta`].
-    ThinkingDelta(String),
     ToolCall {
         name: String,
         args: Value,
@@ -146,6 +137,17 @@ pub enum EventData {
     },
     Done,
     None,
+}
+
+impl EventData {
+    /// Keep exhaustive matches on the public enum compatible. Thinking uses
+    /// its own event type and a structured payload so answer consumers ignore it.
+    pub fn thinking_delta(text: String) -> Self {
+        Self::Structured {
+            kind: THINKING_DELTA.into(),
+            payload: Value::String(text),
+        }
+    }
 }
 
 /// Ein typisiertes Agenten-Event (entspricht `AgentEvent` aus Python).
@@ -211,6 +213,19 @@ impl AgentEvent {
             task_id,
             source.to_string(),
         )
+    }
+
+    /// Visible thinking from this agent or a helper. It never contributes to
+    /// [`Self::text`], the final answer or the conversation history.
+    pub fn thinking_text(&self) -> Option<&str> {
+        match &self.data {
+            EventData::Structured { kind, payload }
+                if self.etype == THINKING_DELTA && kind == THINKING_DELTA =>
+            {
+                payload.as_str()
+            }
+            _ => None,
+        }
     }
 
     /// Bequemer Zugriff auf den finalen/abschließenden Text, falls vorhanden.
