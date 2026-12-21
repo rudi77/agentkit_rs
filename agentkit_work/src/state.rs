@@ -45,6 +45,15 @@ pub struct PlanShape {
     pub stages: usize,
 }
 
+/// Usage of a whole project, see [`WorkState::usage_totals`].
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct UsageTotals {
+    /// Input plus output tokens.
+    pub tokens: u64,
+    pub model_calls: u64,
+    pub tool_calls: u64,
+}
+
 /// Der materialisierte Zustand eines Projekt-Journals. `BTreeMap` statt
 /// `HashMap`, damit Iteration (Anzeige, `to_ops`-artige Kompaktierung) über
 /// Neustarts hinweg dieselbe Reihenfolge liefert.
@@ -195,6 +204,7 @@ impl WorkState {
                         tool_calls: 0,
                         claim_ids: Vec::new(),
                         verification: None,
+                        usage: Default::default(),
                     },
                 );
                 self.leases.insert(
@@ -263,6 +273,12 @@ impl WorkState {
                 a.steps = *steps;
                 a.tool_calls = *tool_calls;
                 a.finished_at_ms = Some(*at_ms);
+            }
+            WorkEvent::AttemptUsageRecorded { attempt, usage, .. } => {
+                self.attempts
+                    .get_mut(attempt)
+                    .ok_or_else(|| WorkError::NotFound(format!("Attempt '{attempt}'")))?
+                    .usage = *usage;
             }
             WorkEvent::WorkItemCompleted {
                 item,
@@ -711,6 +727,25 @@ impl WorkState {
             }
         }
         false
+    }
+
+    /// Model usage and tool calls summed over every attempt of the project —
+    /// what `max_tokens`, `max_model_calls` and `max_tool_calls` count. Only
+    /// what is journaled counts: an attempt in flight adds its usage when its
+    /// agent ends, an attempt whose process died while the agent was still
+    /// working adds none.
+    pub fn usage_totals(&self) -> UsageTotals {
+        self.attempts
+            .values()
+            .fold(UsageTotals::default(), |mut total, a| {
+                total.tokens = total.tokens.saturating_add(a.usage.tokens());
+                total.model_calls = total.model_calls.saturating_add(a.usage.model_calls);
+                // The journaled usage carries the tool calls since it exists;
+                // `max` also covers attempts journaled before it.
+                let tool_calls = a.usage.tool_calls.max(u64::from(a.tool_calls));
+                total.tool_calls = total.tool_calls.saturating_add(tool_calls);
+                total
+            })
     }
 
     /// `Some((max, count))` when creating `adding` more items in `run_id`

@@ -46,7 +46,7 @@ use crate::model::{
 use crate::recovery;
 use crate::runner::{run_to_completion, RunOutcome, RunnerConfig, WorkProgress};
 use crate::scheduler::{self, Decision};
-use crate::state::WorkState;
+use crate::state::{UsageTotals, WorkState};
 use crate::store::{WorkStore, JOURNAL_FILE, LOCK_FILE};
 
 /// Baut den tatsächlich verwendeten Executor aus dem Einzelagenten-Executor
@@ -185,23 +185,25 @@ sie ab. Der Zustand überlebt den Prozess (Journal unter
 Unterkommandos:
   create --title T --objective O [-w DIR] [--dir DIR]
          [--max-wall-time SECONDS] [--max-items N] [--max-attempts N]
-         [--max-steps N] [--max-parallel N] [--retry-backoff SECONDS]
+         [--max-steps N] [--max-parallel N] [--max-tokens N]
+         [--max-model-calls N] [--max-tool-calls N] [--retry-backoff SECONDS]
          [--items FILE] [--verify-command \"<command>\"] [--git-isolation]
          [--format json]
       Creates a new project and starts run 'R-1'. Prints the project ID
-      (kebab slug of the title; on a collision suffixed with '-2', '-3', …).
-      The budget flags are the same as for 'budget' below.
+      (kebab slug of the title; on a collision with '-2', '-3', … appended).
       --verify-command sets the policy 'automated_tests' with this command
-      for every item from '--items' that has no 'verification' of its own.
+      for every item from '--items' that carries no 'verification' of its
+      own.
+      See 'budget' for project usage limits and retry delays.
       --git-isolation gives every writing item (neither 'review' nor the
       automatically created planning item) its own Git branch
       ('work/<projekt-id>/<item-id>') and its own worktree, in which its
       agent works; a successful attempt commits, a failed one discards its
-      changes. Your own working tree stays untouched until integration. Once
-      all items are terminal, an automatic integration item merges the
+      changes. Your own working tree stays untouched until integration.
+      Once all items are terminal, an automatic integration item merges the
       successful branches back; on a conflict it stops and the run stays
-      blocked (see README section 'Git-Isolation'). Requires a Git
-      repository under the workspace; otherwise rejected.
+      blocked (see the README section 'Git-Isolation'). Requires a Git
+      repository under the workspace; otherwise it is rejected.
 
   list [-w DIR] [--dir DIR] [--format json]
       Listet alle Vorhaben unter der Work-Wurzel.
@@ -251,8 +253,9 @@ Unterkommandos:
       Alias von 'run' — 'run' erholt sich ohnehin immer zuerst.
 
   status <projekt-id> [--format json]
-      Projekt, Lauf, Zähler je Item-Status, Budget, blockierte/wartende Items,
-      Anzahl Versuche/Artefakte.
+      Project, run, counts per item status, budget, blocked/waiting items,
+      number of attempts/artifacts, and tokens, model calls and tool calls
+      of the project against their limits.
 
   items <projekt-id> [--format json]
       Alle Work Items des aktiven Laufs: ID, Status, Priorität, Titel,
@@ -261,22 +264,22 @@ Unterkommandos:
   events <projekt-id> [--tail N] [--format json]
       Journal-Zeilen als Zeitleiste (Standard: die letzten 50).
 
-  watch <projekt-id> [--interval SEKUNDEN] [--tail N] [--format json]
-      Live-Ansicht für ein ZWEITES Terminal neben einem laufenden 'work run'
-      (deshalb sperrfrei — siehe Befund 0): Kopfzeile (Projekt/Lauf/Status),
-      das Work-Item-Board (Status/Priorität/Versuche/Executor/
-      Verifikationsrichtlinie), das gerade laufende Item (Agent, Versuch,
-      verbleibende Lease-Zeit), Budgetverbrauch (Wandzeit/Items gegen die
-      Limits, Versuche, Artefakte), die letzten Zeitleisten-Einträge und
-      ausdrücklich, worauf der Lauf wartet (Freigabe, Blockade, Budget).
-      --interval SEKUNDEN (Standard 2) bestimmt den Abstand zwischen zwei
-      Aktualisierungen; --tail N (Standard 10) die Anzahl der Zeitleisten-
-      Einträge. Beendet sich mit Ctrl-C sauber (stellt den Cursor wieder her).
-      --format json gibt KEINE Endlosschleife aus, sondern GENAU EIN
-      JSON-Dokument mit demselben Inhalt und kehrt zurück — der
-      stdout-Kontrakt (siehe Moduldoku) gilt auch hier. Ist stdout kein
-      Terminal (z. B. eine Pipe), verhält sich 'watch' ebenfalls wie ein
-      einmaliges 'status': kein ANSI-Redraw in eine Pipe.
+  watch <projekt-id> [--interval SECONDS] [--tail N] [--format json]
+      Live view for a SECOND terminal next to a running 'work run' (hence
+      lock-free): header (project/run/status), the work item board
+      (status/priority/attempts/executor/verification policy), the item
+      running right now (agent, attempt, remaining lease time), budget usage
+      (wall time, items, tokens, model and tool calls against the limits,
+      attempts, artifacts), the latest timeline entries and, explicitly,
+      what the run is waiting for (approval, blockade, budget).
+      --interval SECONDS (default 2) sets the time between two refreshes;
+      --tail N (default 10) the number of timeline entries. Ends cleanly on
+      Ctrl-C (restores the cursor).
+      --format json prints NO endless loop but EXACTLY ONE JSON document
+      with the same content and returns — the stdout contract (see the
+      module docs) holds here too. If stdout is not a terminal (e.g. a
+      pipe), 'watch' also behaves like a one-off 'status': no ANSI redraw
+      into a pipe.
 
   cancel <projekt-id> [-w DIR] [--dir DIR]
       Cancels the latest run: every open item (pending, running, failed,
@@ -317,15 +320,24 @@ Unterkommandos:
 
   budget <projekt-id> [-w DIR] [--dir DIR] [--max-wall-time SECONDS]
          [--max-items N] [--max-attempts N] [--max-steps N]
-         [--max-parallel N] [--retry-backoff SECONDS] [--format json]
+         [--max-parallel N] [--max-tokens N] [--max-model-calls N]
+         [--max-tool-calls N] [--retry-backoff SECONDS] [--format json]
       Shows the current budget, or overwrites the given fields (only those,
       all others stay) and journals 'BudgetUpdated'. Without any flag it only
       shows, nothing is journaled. This is the way out of a run paused with
-      'budget_exceeded' (wall time used up): raise the budget here, then call
-      'agentkit work run <projekt-id>' again. --max-items limits only the
-      CREATION of planned items (work_add_item, '--items' files); the
-      planning item and the review and integration items do not count. A run
-      whose item count has reached it still executes its items.
+      'budget_exceeded' (wall time, tokens, model or tool calls used up):
+      raise the budget here, then call 'agentkit work run <projekt-id>'
+      again. --max-items limits only the CREATION of planned items
+      (work_add_item, '--items' files); the planning item and the review and
+      integration items do not count. A run whose item count has reached it
+      still executes its items.
+      --max-tokens (input plus output tokens), --max-model-calls and
+      --max-tool-calls count over all attempts of the project, helper
+      agents included, from the usage the model reports (a step counts as
+      at least one model call, also without reported usage). They are
+      checked before each attempt starts, so an attempt already running may
+      end above the limit. There is no cost limit: agentkit has no price
+      source.
       --retry-backoff SECONDS (default 0, at most 3600) delays the automatic
       retry of a failed attempt: the item waits SECONDS after its first
       failed attempt, twice as long after the second, and so on, never more
@@ -795,6 +807,9 @@ fn budget_json(b: &WorkBudget) -> Value {
         "max_steps_per_attempt": b.max_steps_per_attempt,
         "max_parallel_agents": b.max_parallel_agents,
         "retry_backoff_secs": b.retry_backoff_secs,
+        "max_tokens": b.max_tokens,
+        "max_model_calls": b.max_model_calls,
+        "max_tool_calls": b.max_tool_calls,
     })
 }
 
@@ -804,13 +819,16 @@ fn budget_json(b: &WorkBudget) -> Value {
 fn budget_text(b: &WorkBudget) -> String {
     let opt = |v: Option<u64>| v.map(|n| n.to_string()).unwrap_or_else(|| "-".to_string());
     format!(
-        "max_wall_time_secs={} max_work_items={} max_attempts_per_item={} max_steps_per_attempt={} max_parallel_agents={} retry_backoff_secs={}",
+        "max_wall_time_secs={} max_work_items={} max_attempts_per_item={} max_steps_per_attempt={} max_parallel_agents={} retry_backoff_secs={} max_tokens={} max_model_calls={} max_tool_calls={}",
         opt(b.max_wall_time_secs),
         b.max_work_items.map(|n| n.to_string()).unwrap_or_else(|| "-".to_string()),
         b.max_attempts_per_item,
         b.max_steps_per_attempt,
         b.max_parallel_agents,
         b.retry_backoff_secs,
+        opt(b.max_tokens),
+        opt(b.max_model_calls),
+        opt(b.max_tool_calls),
     )
 }
 
@@ -826,6 +844,9 @@ struct BudgetUsage {
     item_count: usize,
     attempts_total: usize,
     artifacts_total: usize,
+    /// Tokens, model and tool calls of the whole project — the same sums
+    /// `scheduler::decide` checks against the budget.
+    totals: UsageTotals,
 }
 
 fn budget_usage(snapshot: &WorkState, run_id: Option<&str>, run: Option<&WorkRun>) -> BudgetUsage {
@@ -858,7 +879,27 @@ fn budget_usage(snapshot: &WorkState, run_id: Option<&str>, run: Option<&WorkRun
         item_count,
         attempts_total,
         artifacts_total: snapshot.artifacts.len(),
+        totals: snapshot.usage_totals(),
     }
+}
+
+/// Label and value of the `status`/`watch` lines for tokens, model and
+/// tool calls against their limits (`-` = no limit).
+fn usage_lines(totals: &UsageTotals, budget: &WorkBudget) -> [(&'static str, String); 3] {
+    let line = |used: u64, limit: Option<u64>| {
+        let limit = limit
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        format!("{used} / {limit}")
+    };
+    [
+        ("Tokens", line(totals.tokens, budget.max_tokens)),
+        (
+            "Model calls",
+            line(totals.model_calls, budget.max_model_calls),
+        ),
+        ("Tool calls", line(totals.tool_calls, budget.max_tool_calls)),
+    ]
 }
 
 /// Die gerade laufenden Items eines Laufs (Status `Running`) samt Agent,
@@ -1010,6 +1051,16 @@ fn apply_budget_flags(flags: &Flags, budget: &mut WorkBudget) -> Result<bool, St
         budget.retry_backoff_secs = v;
         changed = true;
     }
+    for (name, field) in [
+        ("--max-tokens", &mut budget.max_tokens),
+        ("--max-model-calls", &mut budget.max_model_calls),
+        ("--max-tool-calls", &mut budget.max_tool_calls),
+    ] {
+        if let Some(v) = parse_opt::<u64>(flags, name)? {
+            *field = Some(v);
+            changed = true;
+        }
+    }
     Ok(changed)
 }
 
@@ -1048,6 +1099,9 @@ fn cmd_create(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Exit
             "--max-steps",
             "--max-parallel",
             "--retry-backoff",
+            "--max-tokens",
+            "--max-model-calls",
+            "--max-tool-calls",
             "--items",
             "--verify-command",
             "--format",
@@ -2345,6 +2399,9 @@ fn cmd_status(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Exit
                 "git_stray_branch_note": git_stray_note,
                 "attempts_total": usage.attempts_total,
                 "artifacts_total": usage.artifacts_total,
+                "tokens": usage.totals.tokens,
+                "model_calls": usage.totals.model_calls,
+                "tool_calls": usage.totals.tool_calls,
                 "elapsed_wall_secs": usage.elapsed_wall_secs,
                 "item_count": usage.item_count,
                 // `running_item` ist das erste laufende Item — der Schlüssel
@@ -2443,6 +2500,9 @@ fn cmd_status(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Exit
             let _ = writeln!(out, "Items gesamt  : {} / {item_limit}", usage.item_count);
             let _ = writeln!(out, "Versuche      : {}", usage.attempts_total);
             let _ = writeln!(out, "Artefakte     : {}", usage.artifacts_total);
+            for (label, value) in usage_lines(&usage.totals, &project.budget) {
+                let _ = writeln!(out, "{label:<14}: {value}");
+            }
             for r in &running {
                 let _ = writeln!(
                     out,
@@ -2887,6 +2947,12 @@ fn render_watch_once(
                     "max_work_items": project.budget.max_work_items,
                     "attempts_total": usage.attempts_total,
                     "artifacts_total": usage.artifacts_total,
+                    "tokens": usage.totals.tokens,
+                    "max_tokens": project.budget.max_tokens,
+                    "model_calls": usage.totals.model_calls,
+                    "max_model_calls": project.budget.max_model_calls,
+                    "tool_calls": usage.totals.tool_calls,
+                    "max_tool_calls": project.budget.max_tool_calls,
                 },
                 "waiting": waiting,
                 "events_tail": tail_entries,
@@ -2950,15 +3016,19 @@ fn render_watch_once(
                 .max_work_items
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| "-".to_string());
+            // Labels padded to the longest one ("Model calls").
             let _ = writeln!(out, "\nBudget:");
             let _ = writeln!(
                 out,
-                "  Laufzeit : {}s / {wall_limit}s",
+                "  Wall time  : {}s / {wall_limit}s",
                 usage.elapsed_wall_secs
             );
-            let _ = writeln!(out, "  Items    : {} / {item_limit}", usage.item_count);
-            let _ = writeln!(out, "  Versuche : {}", usage.attempts_total);
-            let _ = writeln!(out, "  Artefakte: {}", usage.artifacts_total);
+            let _ = writeln!(out, "  Items      : {} / {item_limit}", usage.item_count);
+            let _ = writeln!(out, "  Attempts   : {}", usage.attempts_total);
+            let _ = writeln!(out, "  Artifacts  : {}", usage.artifacts_total);
+            for (label, value) in usage_lines(&usage.totals, &project.budget) {
+                let _ = writeln!(out, "  {label:<11}: {value}");
+            }
             let _ = writeln!(out, "\nWartet auf: {waiting}");
             if let Some(note) = &git_stray_note {
                 let _ = writeln!(out, "\nHinweis: {note}");
@@ -3432,6 +3502,9 @@ fn cmd_budget(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Exit
             "--max-steps",
             "--max-parallel",
             "--retry-backoff",
+            "--max-tokens",
+            "--max-model-calls",
+            "--max-tool-calls",
             "--format",
         ],
         &[],
