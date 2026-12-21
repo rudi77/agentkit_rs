@@ -1056,6 +1056,41 @@ Müll für jeden nachgeschalteten Konsumenten.
   sie in Daten (`WorkProject`/`RunnerConfig`) statt in weitere Zweige im Runner.
 - **Kein Token-/Kostenbudget** (siehe oben).
 
+## Measuring the cost of a state clone per event (#319)
+
+Run the offline benchmark from the repository root with an optimized build.
+
+```bash
+cargo test --manifest-path agentkit_work/Cargo.toml --locked --release --test journal work_state_clone_and_event_append -- --ignored --exact --nocapture
+```
+
+The [benchmark](tests/journal.rs) creates one project and one run with short item
+titles, empty descriptions, one running item and the rest pending. It times a
+deep `WorkState::clone` separately from one `WorkStore::submit(LeaseRenewed)`
+on the same state. The clone timer excludes snapshot acquisition and destruction.
+Submit includes the clone, event application, JSONL write and flush, snapshot
+replacement and disposal of the old state. Each heartbeat updates the same item
+and lease, keeping the map sizes constant. Setup and event construction are
+outside the timers.
+
+Each run reports p50 and p95 after 50 warm-ups and 501 timed samples per size.
+These are the ranges of medians and their per-run ratios across three release
+runs on Windows x86-64 with Rust 1.100.1.
+
+| Items | Clone (µs) | Journaled submit (µs) | Clone / submit |
+|---:|---:|---:|---:|
+| 10 | 3.4–3.5 | 9.8–11.1 | 32–35% |
+| 100 | 19.6–23.8 | 33.5–40.1 | 59–62% |
+| 1,000 | 203.7–262.2 | 300.7–376.0 | 67–82% |
+
+At 1,000 items the median clone stayed below 1 ms, but exceeded half the
+median submit time in every run. That meets the proposed criterion for
+investigating shared maps. The ratio estimates relative cost from separate
+timings. It does not predict the savings from `Arc` sharing. A heartbeat
+mutates both `items` and `leases`, so copying maps on first write would still
+copy the largest map here. A follow-up should compare that design on states
+with accumulated attempts and artifacts as well.
+
 ## Tests
 
 Alles offline, kein Test berührt das Netz — der Agentenpfad läuft über `agentkit::testing::FakeLlm`.
