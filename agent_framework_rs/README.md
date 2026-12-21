@@ -592,6 +592,18 @@ sonst:
   as a note line. Deliberately off by default: a long wait changes how CI and benchmark runs
   behave on an outage. Streams that break mid-answer keep their separate, short retry
   (`MAX_STREAM_ABRISSE`). Sub-agents and swarm members do not get the budget.
+- **Non-streaming `complete()` retries too** (OpenAI path and `AnthropicLlm`). Compaction,
+  fact extraction and graph consolidation each make one blocking `complete()` call. It now
+  follows the stream path's rules (`agent::retry_request`): at most three attempts, only
+  errors `agent::wiederholbar` accepts, `Retry-After` over the doubled 500 ms backoff, the
+  process-wide rate-limit gate before every attempt and again after every pause, and a
+  `Retry-After` it receives closes the gate for all agents. No stop button and no connect
+  budget: the callers block anyway. One attempt can contain more than one HTTP request,
+  because a provider's own fallbacks run inside it (OpenAI path: after a matching 400,
+  the request is repeated without reasoning or over the Responses API). A failed budget
+  compaction followed by a context overflow triggers the emergency compaction, whose
+  summary call has its own three attempts. An error inside a 200 body is final; unlike a
+  stream that breaks mid-answer, which the loop retries (`MAX_STREAM_ABRISSE`).
 - **Harness für lange Läufe** (kein Python-Pendant). Mehrere Stellen, an denen ein langer
   Lauf vorher still Genauigkeit verlor oder komplett scheiterte:
   1. *Kompaktierung* (`ShortTermMemory::compact_keeping_task`). Eine frühere Notiz geht
@@ -720,22 +732,26 @@ sonst:
   the item's workspace). Hooks, the TUI `!` command and MCP servers are not sandboxed.
   `landlock` (and `libc`, already in its tree) are Linux-only target dependencies,
   so other builds pull nothing new.
-- **Native Anthropic-Anbindung** (`AnthropicLlm` in `src/llm/anthropic.rs`, `--provider
-  anthropic`, kein Python-Pendant). Kein OpenAI-Shim, sondern die Messages API direkt —
-  weil erst sie drei Dinge liefert, auf die ein Agent-Loop angewiesen ist: Prompt-Caching
-  (drei `cache_control`-Marken: letztes Tool, System, letzter Block — der Loop schickt bei
-  jedem Schritt den ganzen Verlauf, der wiederholte Teil kostet dann den Cache-Preis),
-  unverändert zurückgespielte Denk-Blöcke (sonst verliert das Modell seine Überlegung
-  mitten in einer Tool-Runde) und den gemessenen Verbrauch samt Cache-Anteil. Der Verlauf
-  bleibt im OpenAI-Format; übersetzt wird nur an der Leitung. Weil dieses Format keinen
-  Platz für Denk-Blöcke hat, merkt sich der Adapter die Original-Antworten (Schlüssel:
-  Tool-Call-IDs bzw. Text) und setzt sie beim nächsten Request wieder ein; ändert eine
-  Kompaktierung den Verlauf, verwirft die API unpassende Blöcke
-  (`prefix_mismatch_behavior: "drop_block"`) statt den Request abzulehnen. Hängt am
-  Feature `openai` (dasselbe `ureq`), in `auto` hinter Azure und OpenAI. Nicht
-  eingebaut: serverseitige Modell-Fallbacks — eine Ablehnung (`refusal`) endet als
-  Fehler mit Hinweis auf `--model`, weil ein Fallback mitten im Stream bereits
-  gemeldete Tool-Aufrufe zurücknehmen müsste, was der Loop nicht kann.
+- **Native Anthropic connection** (`AnthropicLlm` in `src/llm/anthropic.rs`, `--provider
+  anthropic`, no Python counterpart). No OpenAI shim but the Messages API directly,
+  because only it delivers three things an agent loop depends on: prompt caching (three
+  `cache_control` marks: last tool, system, last block; the loop sends the whole history
+  on every step, and the repeated part then costs the cache price), thinking blocks sent
+  back unchanged (otherwise the model loses its reasoning in the middle of a tool round),
+  and the measured usage including the cached share. The history stays in the OpenAI
+  format; translation happens only on the wire. Because that format has no place for
+  thinking blocks, the adapter remembers the original answers and puts them back in on
+  the next request. Key: the tool-call IDs of the answer; for an answer without tool
+  calls, a hash (FNV-1a, 64 bit) over the conversation before it (role, text, tool-call
+  IDs of every earlier message) plus its text. So two identical answers ("Done.") in
+  different turns, or in sub-agents that share one LLM, keep their own thinking blocks.
+  If a compaction changes the history, the prefix no longer matches: the answer goes out
+  rebuilt from the history, and stale blocks that still slip through are dropped by the
+  API (`prefix_mismatch_behavior: "drop_block"`) instead of the request being rejected.
+  Depends on the `openai` feature (same `ureq`), in `auto` behind Azure and OpenAI. Not
+  built in: server-side model fallbacks. A refusal ends as an error with a hint to
+  `--model`, because a fallback mid-stream would have to take back tool calls already
+  reported, which the loop cannot do.
 - **Responses API als zweites Leitungsformat des OpenAI-Pfads** (`src/llm/responses.rs`,
   `OPENAI_WIRE_API=responses` bzw. `--wire-api responses`, kein Python-Pendant). Manche
   Reasoning-Modelle nehmen Function-Tools mit Denktiefe nur über `/v1/responses` an;

@@ -1284,7 +1284,10 @@ mod openai {
         }
 
         fn complete(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<Message, String> {
-            let (resp, wire) = self.send(messages, tools, false)?;
+            let (resp, wire) =
+                crate::agent::retry_request(crate::agent::DEFAULT_RETRY_BACKOFF_MS, || {
+                    self.send(messages, tools, false)
+                })?;
             let v: Value = resp.into_json().map_err(|e| e.to_string())?;
             if wire == WireApi::Responses {
                 return responses::message(&v);
@@ -1652,6 +1655,22 @@ mod openai {
             let (path, body) = server.join().unwrap();
             assert_eq!(path, "/v1/chat/completions");
             assert_eq!(body["messages"][0]["content"], "Hallo");
+        }
+
+        /// `complete` retries a transient status like the stream path does.
+        #[test]
+        fn complete_retries_transient_status() {
+            let reply = json!({"choices": [{"message": {"content": "C"}}]});
+            let (root, server) = serve(vec![
+                (503, "application/json", "{}".to_string()),
+                (200, "application/json", reply.to_string()),
+            ]);
+            let llm = OpenAiLlm::compatible(&root, "", "m");
+            assert_eq!(
+                llm.complete(&ask(), None).unwrap().content.as_deref(),
+                Some("C")
+            );
+            assert_eq!(server.join().unwrap().len(), 2);
         }
 
         /// Chat Completions `complete`: an `error` payload in a 200 body is an

@@ -329,6 +329,79 @@ fn is_connect_error(error: &str) -> bool {
 /// should bridge an outage, not oversleep its end by minutes.
 const CONNECT_PAUSE_MAX: Duration = Duration::from_secs(30);
 
+/// Default base pause between retries; doubles per attempt. The agent's
+/// [`Agent::retry_backoff_ms`] starts here, and the providers' non-streaming
+/// `complete()` uses it as is (see `retry_request`).
+pub(crate) const DEFAULT_RETRY_BACKOFF_MS: u64 = 500;
+
+/// Sends one non-streaming provider request with the retry rules of the stream
+/// path: at most three attempts, only errors [`wiederholbar`] accepts, the
+/// provider's `Retry-After` over the doubled `backoff_ms`, and the process-wide
+/// rate-limit gate before every attempt. The gate is checked again after each
+/// pause: another agent may have received a `Retry-After` meanwhile. A
+/// `Retry-After` this request reports also locks all other agents, as in
+/// [`Agent::stream_with_retry`].
+///
+/// Why in the provider and not in the callers: compaction, fact extraction and
+/// graph consolidation each make one `complete()` call and decide on their own
+/// what a failure means (the loop pauses compaction after one). Retrying here,
+/// below them, keeps one failed summary at three attempts instead of
+/// multiplying attempts per layer. Two limits of that count: one attempt is one
+/// `send` call, and a provider's `send` may issue its own fallback requests
+/// inside it (after a matching 400 the OpenAI path repeats the request without
+/// reasoning or over the Responses API), so three attempts can mean more HTTP
+/// requests. And a context overflow after a failed
+/// budget compaction triggers the loop's emergency compaction, which makes its
+/// own summary call with its own three attempts.
+///
+/// `send` covers only opening the request: an error in a 200 body is final.
+/// The stream path differs there: the loop retries a stream that breaks
+/// mid-answer (`MAX_STREAM_ABRISSE`), because it can resend the whole request.
+///
+/// Unlike the stream path there is no stop button and no connect budget: the
+/// callers block anyway and pass no [`Cancel`]. `backoff_ms == 0` = no waiting
+/// at all, like `retry_backoff_ms == 0` (tests).
+#[cfg(feature = "openai")]
+pub(crate) fn retry_request<T>(
+    backoff_ms: u64,
+    mut send: impl FnMut() -> Result<T, String>,
+) -> Result<T, String> {
+    let mut last = String::new();
+    for attempt in 0..3u32 {
+        if backoff_ms > 0 {
+            let mut wait = Duration::ZERO;
+            if attempt > 0 {
+                let backoff = backoff_ms.saturating_mul(1u64 << (attempt - 1));
+                wait = match retry_after_ms(&last) {
+                    // Beyond the cap further attempts are futile; no gate either.
+                    Some(ms) if ms > RETRY_AFTER_MAX_MS => return Err(last),
+                    Some(ms) => Duration::from_millis(ms.max(backoff)),
+                    None => Duration::from_millis(backoff),
+                };
+            }
+            if let Some(rest) = rate_limit_remaining() {
+                wait = wait.max(rest);
+            }
+            std::thread::sleep(wait);
+            // Another agent may have closed the gate while this one slept.
+            while let Some(rest) = rate_limit_remaining() {
+                std::thread::sleep(rest);
+            }
+        }
+        match send() {
+            Ok(value) => return Ok(value),
+            Err(e) if !wiederholbar(&e) => return Err(e),
+            Err(e) => {
+                if let Some(ms) = retry_after_ms(&e).filter(|&ms| ms <= RETRY_AFTER_MAX_MS) {
+                    rate_limit_pause(ms);
+                }
+                last = e;
+            }
+        }
+    }
+    Err(last)
+}
+
 /// Does this error say the request was too big for the model's context window?
 ///
 /// [`wiederholbar`] rightly refuses to retry it unchanged, but unlike a bad key
@@ -1828,7 +1901,7 @@ impl AgentBuilder {
             max_steps: 12,
             token_budget: 8000,
             parallel_tools: true,
-            retry_backoff_ms: 500,
+            retry_backoff_ms: DEFAULT_RETRY_BACKOFF_MS,
             connect_retry_budget: Duration::ZERO,
             verify_before_final: false,
             plan: None,
@@ -2336,5 +2409,100 @@ mod tests {
     fn obergrenze_deckt_das_uebliche_azure_fenster() {
         assert!(retry_after_ms("… Retry-After: 30s: …").unwrap() <= RETRY_AFTER_MAX_MS);
         assert!(retry_after_ms("… Retry-After: 300s: …").unwrap() > RETRY_AFTER_MAX_MS);
+    }
+
+    /// Calls `retry_request` with scripted results and counts the attempts.
+    #[cfg(feature = "openai")]
+    fn scripted_request(backoff_ms: u64, results: &[&str]) -> (Result<String, String>, usize) {
+        let mut attempts = 0;
+        let result = retry_request(backoff_ms, || {
+            let r = results[attempts];
+            attempts += 1;
+            match r.strip_prefix("ok:") {
+                Some(value) => Ok(value.to_string()),
+                None => Err(r.to_string()),
+            }
+        });
+        (result, attempts)
+    }
+
+    /// Non-streaming requests use the stream path's retry classes: transient
+    /// errors up to three attempts, a final 4xx at once.
+    #[cfg(feature = "openai")]
+    #[test]
+    fn retry_request_retries_only_transient_errors() {
+        let (result, attempts) =
+            scripted_request(0, &["HTTP 503: busy", "Netzwerkfehler: reset", "ok:answer"]);
+        assert_eq!((result.as_deref(), attempts), (Ok("answer"), 3));
+
+        let (result, attempts) = scripted_request(0, &["HTTP 401: bad key", "ok:never"]);
+        assert_eq!(
+            (result.unwrap_err().as_str(), attempts),
+            ("HTTP 401: bad key", 1)
+        );
+
+        let (result, attempts) =
+            scripted_request(0, &["HTTP 500: a", "HTTP 502: b", "HTTP 503: c"]);
+        assert_eq!((result.unwrap_err().as_str(), attempts), ("HTTP 503: c", 3));
+    }
+
+    /// The gate is shared both ways. Another (simulated) request closes it
+    /// before the first attempt: this request waits. Another request closes it
+    /// during this request's backoff: the check after the pause catches it.
+    /// This request's own `Retry-After` closes it for the others. A window
+    /// beyond the cap ends at once. Tiny windows: the gate is process-wide.
+    #[cfg(feature = "openai")]
+    #[test]
+    fn retry_request_shares_the_rate_limit_gate() {
+        // Closed by someone else before the first attempt.
+        rate_limit_pause(60);
+        let start = Instant::now();
+        let (result, attempts) = scripted_request(1, &["ok:answer"]);
+        assert_eq!((result.as_deref(), attempts), (Ok("answer"), 1));
+        assert!(
+            start.elapsed() >= Duration::from_millis(55),
+            "{:?}",
+            start.elapsed()
+        );
+
+        // Closed by someone else while this request sleeps its 20 ms backoff.
+        let mut sent: Vec<Instant> = Vec::new();
+        let result = retry_request(20, || {
+            sent.push(Instant::now());
+            if sent.len() == 1 {
+                std::thread::spawn(|| {
+                    std::thread::sleep(Duration::from_millis(10));
+                    rate_limit_pause(100);
+                });
+                Err("HTTP 503: busy".to_string())
+            } else {
+                Ok("answer".to_string())
+            }
+        });
+        assert_eq!(result.as_deref(), Ok("answer"));
+        let gap = sent[1] - sent[0];
+        assert!(gap >= Duration::from_millis(100), "{gap:?}");
+
+        // This request's own Retry-After is seen by another thread.
+        let seen = std::thread::spawn(|| {
+            std::thread::sleep(Duration::from_millis(20));
+            rate_limit_remaining().is_some()
+        });
+        let (result, attempts) = scripted_request(
+            1,
+            &[
+                "HTTP 429 (Rate-Limit), Retry-After: 0.08s: slow down",
+                "ok:answer",
+            ],
+        );
+        assert_eq!((result.as_deref(), attempts), (Ok("answer"), 2));
+        assert!(seen.join().unwrap(), "gate not visible to other requests");
+
+        let (result, attempts) = scripted_request(
+            1,
+            &["HTTP 429 (Rate-Limit), Retry-After: 300s: x", "ok:never"],
+        );
+        assert!(result.is_err());
+        assert_eq!(attempts, 1);
     }
 }
