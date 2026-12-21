@@ -19,7 +19,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit"
-version = "0.34.0-rc.2"
+version = "0.34.0-rc.3"
 dependencies = [
  "ctrlc",
  "ctxman",
@@ -36,7 +36,7 @@ dependencies = [
 
 [[package]]
 name = "agentkit-app"
-version = "0.34.0-rc.2"
+version = "0.34.0-rc.3"
 dependencies = [
  "agentkit",
  "agentkit-graph",
