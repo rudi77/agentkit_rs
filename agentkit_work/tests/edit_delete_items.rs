@@ -263,6 +263,23 @@ fn edit_that_changes_nothing_or_empties_the_title_is_refused() {
 }
 
 #[test]
+fn edit_with_a_blank_acceptance_criterion_is_refused() {
+    let mut state = state_with_two_items();
+    let blank = WorkEvent::WorkItemEdited {
+        item: "W-1".into(),
+        title: None,
+        description: None,
+        acceptance_criteria: Some(vec!["fine".into(), "  ".into()]),
+        at_ms: 10,
+    };
+    assert!(invalid_message(state.apply(&blank)).contains("acceptance criterion"));
+    assert_eq!(
+        state.items["W-1"].acceptance_criteria,
+        vec!["old criterion"]
+    );
+}
+
+#[test]
 fn edit_of_an_unknown_item_is_not_found() {
     let mut state = state_with_two_items();
     let r = state.apply(&edit_title("W-9", "x"));
@@ -353,6 +370,60 @@ fn a_new_item_may_not_depend_on_a_deleted_one() {
 }
 
 #[test]
+fn the_journal_refuses_a_new_item_that_depends_on_a_deleted_one() {
+    // `validate_dependencies` guards the loaders; `apply` guards the journal.
+    let mut state = state_with_two_items();
+    state.apply(&delete("W-2")).unwrap();
+    let msg = invalid_message(state.apply(&WorkEvent::WorkItemCreated {
+        item: item("W-3", 3, &["W-2"]),
+    }));
+    assert!(msg.contains("deleted work item 'W-2'"), "{msg}");
+    assert!(!state.items.contains_key("W-3"));
+}
+
+#[test]
+fn delete_waits_for_an_open_review_item_of_the_item() {
+    let mut state = state_with_two_items();
+    state.apply(&delete("W-2")).unwrap();
+    let mut review = item("W-3", 3, &[]);
+    review.kind = WorkItemKind::Review;
+    review.verifies = Some("W-1".into());
+    state
+        .apply(&WorkEvent::WorkItemCreated { item: review })
+        .unwrap();
+
+    let msg = invalid_message(state.apply(&delete("W-1")));
+    assert!(msg.contains("W-3"), "names the open review item: {msg}");
+
+    claim(&mut state, "W-3", "A-1");
+    state
+        .apply(&WorkEvent::WorkItemCompleted {
+            item: "W-3".into(),
+            attempt: "A-1".into(),
+            at_ms: 2,
+        })
+        .unwrap();
+    state.apply(&delete("W-1")).unwrap();
+    assert!(state.deleted_items.contains_key("W-1"));
+}
+
+#[test]
+fn delete_of_a_planning_item_from_an_items_file_is_refused_without_blaming_the_runtime() {
+    let mut state = state_with_two_items();
+    let mut planning = item("W-3", 3, &[]);
+    planning.kind = WorkItemKind::Planning;
+    state
+        .apply(&WorkEvent::WorkItemCreated { item: planning })
+        .unwrap();
+    let msg = invalid_message(state.apply(&delete("W-3")));
+    assert!(
+        msg.contains("planning, review or integration item"),
+        "{msg}"
+    );
+    assert!(!msg.contains("created by"), "{msg}");
+}
+
+#[test]
 fn a_snapshot_without_deleted_items_still_loads() {
     let state = state_with_two_items();
     let mut value = serde_json::to_value(&state).unwrap();
@@ -365,7 +436,7 @@ fn a_snapshot_without_deleted_items_still_loads() {
 // ------------------------------------------------------------------ journal
 
 #[test]
-fn edit_and_delete_survive_replay_and_compaction() {
+fn edit_and_delete_survive_replay_and_a_checkpoint() {
     let dir = tmp_dir("replay");
     {
         let store = WorkStore::open(&dir).unwrap();
@@ -405,6 +476,57 @@ fn edit_and_delete_survive_replay_and_compaction() {
     let after = WorkStore::open(&dir).unwrap().snapshot();
     assert_eq!(after.items, state.items);
     assert_eq!(after.deleted_items, state.deleted_items);
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn edit_and_delete_survive_a_compaction_on_open() {
+    // Above `REWRITE_MIN_BYTES` (and mostly superseded history) `open()`
+    // rewrites the journal into one snapshot line: the earlier events go,
+    // the edited text and the tombstone stay.
+    let dir = tmp_dir("compaction_on_open");
+    {
+        let store = WorkStore::open(&dir).unwrap();
+        for ev in base_events() {
+            store.submit(ev).unwrap();
+        }
+        for it in [item("W-1", 1, &[]), item("W-2", 2, &[])] {
+            store
+                .submit(WorkEvent::WorkItemCreated { item: it })
+                .unwrap();
+        }
+        store.submit(delete("W-2")).unwrap();
+        let journal = dir.join(agentkit_work::JOURNAL_FILE);
+        let long = "x".repeat(16 * 1024);
+        let mut round = 0u32;
+        while std::fs::metadata(&journal).unwrap().len() < agentkit_work::store::REWRITE_MIN_BYTES {
+            round += 1;
+            store
+                .submit(WorkEvent::WorkItemEdited {
+                    item: "W-1".into(),
+                    title: Some(format!("Edited {round}")),
+                    description: Some(format!("{long}{round}")),
+                    acceptance_criteria: None,
+                    at_ms: 10,
+                })
+                .unwrap();
+        }
+        store.submit(edit_title("W-1", "Final title")).unwrap();
+    }
+
+    let compacted = WorkStore::open(&dir).unwrap();
+    assert_eq!(compacted.journal_lines().unwrap(), 1, "open() must compact");
+    let state = compacted.snapshot();
+    assert_eq!(state.items["W-1"].title, "Final title");
+    assert!(!state.items.contains_key("W-2"));
+    assert!(state.deleted_items.contains_key("W-2"));
+    drop(compacted);
+
+    let reopened = WorkStore::open(&dir).unwrap().snapshot();
+    assert_eq!(reopened.items, state.items);
+    assert_eq!(reopened.deleted_items, state.deleted_items);
+    assert_eq!(reopened.next_item_id(), "W-3", "the ID stays taken");
 
     std::fs::remove_dir_all(&dir).ok();
 }
@@ -497,6 +619,42 @@ fn a_run_whose_items_were_all_deleted_is_not_planned_anew() {
 
     assert_eq!(ensure_plan_item(&store, "R-1").unwrap(), None);
     assert!(store.snapshot().items.is_empty());
+}
+
+#[test]
+fn a_run_whose_items_were_all_deleted_ends_blocked_not_done() {
+    let ws = tmp_dir("run_all_deleted");
+    let store = Arc::new(WorkStore::open(ws.join("project")).unwrap());
+    for ev in base_events() {
+        store.submit(ev).unwrap();
+    }
+    store
+        .submit(WorkEvent::WorkItemCreated {
+            item: item("W-1", 1, &[]),
+        })
+        .unwrap();
+    store.submit(delete("W-1")).unwrap();
+
+    let executor = RecordingExecutor {
+        seen: std::sync::Mutex::new(Vec::new()),
+    };
+    let outcome = run_to_completion(
+        &store,
+        "R-1",
+        &executor,
+        &cfg(&ws),
+        &new_cancel(),
+        &mut |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(
+        outcome.reason,
+        CompletionReason::Blocked,
+        "no work was done"
+    );
+    assert!(executor.seen.lock().unwrap().is_empty());
+    std::fs::remove_dir_all(&ws).ok();
 }
 
 // ---------------------------------------------------------------------- CLI
@@ -650,6 +808,49 @@ fn cli_delete_item_hides_it_from_items_and_reports_history() {
 }
 
 #[test]
+fn cli_status_still_counts_the_attempts_of_a_deleted_item() {
+    let ws = tmp_dir("cli_status_deleted");
+    let (ws_str, project_id, dir) = create_project(&ws);
+    {
+        let store = WorkStore::open(&dir).unwrap();
+        let run_id = store.snapshot().items["W-1"].run_id.clone();
+        assert!(!run_id.is_empty());
+        store
+            .submit(WorkEvent::WorkItemClaimed {
+                item: "W-1".into(),
+                agent: "worker-1".into(),
+                attempt: "A-1".into(),
+                lease_expires_ms: 999_999_999,
+                at_ms: 1,
+            })
+            .unwrap();
+        store
+            .submit(WorkEvent::WorkItemFailed {
+                item: "W-1".into(),
+                attempt: "A-1".into(),
+                at_ms: 2,
+            })
+            .unwrap();
+        store.submit(delete("W-2")).unwrap();
+        store.submit(delete("W-1")).unwrap();
+    }
+
+    let (code, out, err) = run_cli(&args(&[
+        "status",
+        &project_id,
+        "-w",
+        &ws_str,
+        "--format",
+        "json",
+    ]));
+    assert_eq!(code, ExitCode::Success, "stderr: {err}");
+    let doc: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(doc["attempts_total"], 1, "{doc}");
+    assert_eq!(doc["item_count"], 0, "{doc}");
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+#[test]
 fn cli_delete_item_with_a_dependent_is_refused_with_exit_1() {
     let ws = tmp_dir("cli_delete_dep");
     let (ws_str, project_id, dir) = create_project(&ws);
@@ -676,9 +877,11 @@ fn cli_delete_item_with_a_dependent_is_refused_with_exit_1() {
 fn cli_edit_and_delete_fail_while_another_store_holds_the_lock() {
     let ws = tmp_dir("cli_locked");
     let (ws_str, project_id, dir) = create_project(&ws);
+    let journal = dir.join(agentkit_work::JOURNAL_FILE);
+    let before = std::fs::read_to_string(&journal).unwrap();
     let holder = WorkStore::open(&dir).unwrap();
 
-    let (code, _out, _err) = run_cli(&args(&[
+    let (code, _out, err) = run_cli(&args(&[
         "edit-item",
         "W-1",
         "-p",
@@ -689,7 +892,9 @@ fn cli_edit_and_delete_fail_while_another_store_holds_the_lock() {
         "x",
     ]));
     assert_eq!(code, ExitCode::GeneralError);
-    let (code, _out, _err) = run_cli(&args(&[
+    let locked = WorkError::Locked(String::new()).to_string();
+    assert!(err.contains(locked.trim_end_matches(": ").trim()), "{err}");
+    let (code, _out, err) = run_cli(&args(&[
         "delete-item",
         "W-2",
         "-p",
@@ -698,10 +903,17 @@ fn cli_edit_and_delete_fail_while_another_store_holds_the_lock() {
         &ws_str,
     ]));
     assert_eq!(code, ExitCode::GeneralError);
-    assert_eq!(holder.snapshot().items["W-1"].title, "First");
-    assert!(holder.snapshot().items.contains_key("W-2"));
+    assert!(err.contains(locked.trim_end_matches(": ").trim()), "{err}");
 
     drop(holder);
+    assert_eq!(
+        std::fs::read_to_string(&journal).unwrap(),
+        before,
+        "nothing reached the journal on disk"
+    );
+    let state = WorkStore::open(&dir).unwrap().snapshot();
+    assert_eq!(state.items["W-1"].title, "First");
+    assert!(state.items.contains_key("W-2"));
     std::fs::remove_dir_all(&ws).ok();
 }
 

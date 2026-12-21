@@ -301,7 +301,7 @@ Unterkommandos:
       before any entry is created. 'edit-item' and 'delete-item' change
       items that already exist.
 
-  edit-item <work-item-id> -p <projekt-id> [--title T] [--description D]
+  edit-item <work-item-id> -p <project-id> [--title T] [--description D]
          [--criterion TEXT]... [--clear-criteria] [-w DIR] [--dir DIR]
       Changes the text of a pending or failed item (journals
       'WorkItemEdited'); its next attempt works from the new text. Each
@@ -310,13 +310,14 @@ Unterkommandos:
       empties it. Running, awaiting_verification, completed and canceled
       items are refused. Needs the project lock, like every writer.
 
-  delete-item <work-item-id> -p <projekt-id> [-w DIR] [--dir DIR]
+  delete-item <work-item-id> -p <project-id> [-w DIR] [--dir DIR]
       Deletes a pending, failed or canceled item (journals
       'WorkItemDeleted'). The item disappears from scheduling, 'items',
-      'status' and 'watch'; its attempts, artifacts and earlier journal
-      events stay as history. Refused while another item depends on it
-      (delete that one first), and for the planning, review and
-      integration items the runtime creates. Needs the project lock.
+      'status' and 'watch'; its attempts and artifacts stay as history,
+      its earlier journal events until a compaction folds them into the
+      snapshot. Refused while another item depends on it (delete that one
+      first) or an open review item still checks it, and for planning,
+      review and integration items. Needs the project lock.
 
   pause <projekt-id>
       Markiert einen NICHT laufenden Lauf als pausiert. Einen laufenden
@@ -853,9 +854,11 @@ fn budget_usage(snapshot: &WorkState, run_id: Option<&str>, run: Option<&WorkRun
             .attempts
             .values()
             .filter(|a| {
+                // Attempts of a deleted item were spent all the same.
                 snapshot
                     .items
                     .get(&a.work_item_id)
+                    .or_else(|| snapshot.deleted_items.get(&a.work_item_id))
                     .is_some_and(|it| it.run_id == rid)
             })
             .count(),
@@ -3397,7 +3400,7 @@ fn cmd_delete_item(args: &[String], out: &mut dyn Write, err: &mut dyn Write) ->
     let _ = writeln!(
         out,
         "Work item '{item_id}' deleted. Its {attempts} attempt(s) and {artifacts} artifact(s) \
-         stay in the journal."
+         stay as history."
     );
     ExitCode::Success
 }

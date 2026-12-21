@@ -157,6 +157,20 @@ impl WorkState {
                         item.id
                     )));
                 }
+                // A tombstone is never a dependency: the new item would wait
+                // forever on an ID that never completes. The loaders refuse it
+                // already (`validate_dependencies`); this keeps the journal
+                // itself from holding such an item.
+                if let Some(dep) = item
+                    .dependencies
+                    .iter()
+                    .find(|dep| self.deleted_items.contains_key(*dep))
+                {
+                    return Err(WorkError::Invalid(format!(
+                        "work item '{}' cannot depend on deleted work item '{dep}'",
+                        item.id
+                    )));
+                }
                 self.item_seq = self.item_seq.max(id_order(&item.id));
                 self.items.insert(item.id.clone(), item.clone());
                 if matches!(event, WorkEvent::WorkItemAddedByAgent { .. }) {
@@ -336,6 +350,15 @@ impl WorkState {
                             "{name} of work item '{item}' must not be empty"
                         )));
                     }
+                }
+                if acceptance_criteria
+                    .iter()
+                    .flatten()
+                    .any(|c| c.trim().is_empty())
+                {
+                    return Err(WorkError::Invalid(format!(
+                        "an acceptance criterion of work item '{item}' must not be empty"
+                    )));
                 }
                 let it = self.item_mut(item)?;
                 if let Some(title) = title {
@@ -805,12 +828,15 @@ impl WorkState {
     ///
     /// - `Running`, `AwaitingVerification`, `Completed`: an attempt is open,
     ///   or finished work would vanish from the plan its dependents built on.
-    /// - Items the runtime itself depends on: the planning item (its absence
-    ///   would lift the plan-approval gate in `scheduler::decide`), review
-    ///   items (`verifies`; the reviewed item would wait forever) and the
-    ///   integration item.
+    /// - Items the runtime's gates read, whoever created them: planning items
+    ///   (`scheduler::decide` finds the plan-approval gate by kind, so a
+    ///   deleted one would lift it), review items (`verifies`; the reviewed
+    ///   item would wait forever) and integration items.
     /// - Items another item depends on: the dependent would wait forever on a
     ///   missing ID. Delete the dependent first.
+    /// - Items an open review item (`verifies`, not `Completed`/`Canceled`)
+    ///   still checks: a reviewer interrupted after its verdict runs again
+    ///   and would look for the reviewed item.
     fn check_deletable(&self, id: &str) -> Result<(), WorkError> {
         let item = self.live_item(id)?;
         if !matches!(
@@ -828,19 +854,26 @@ impl WorkState {
         ) || item.verifies.is_some()
         {
             return Err(WorkError::Invalid(format!(
-                "work item '{id}' was created by the runtime (planning, review or integration) \
-                 and cannot be deleted"
+                "work item '{id}' is a planning, review or integration item; the runtime's \
+                 gates rely on it, so it cannot be deleted"
             )));
         }
         let dependents: Vec<&str> = self
             .items
             .values()
-            .filter(|it| it.dependencies.iter().any(|dep| dep == id))
+            .filter(|it| {
+                it.dependencies.iter().any(|dep| dep == id)
+                    || (it.verifies.as_deref() == Some(id)
+                        && !matches!(
+                            it.status,
+                            WorkItemStatus::Completed | WorkItemStatus::Canceled
+                        ))
+            })
             .map(|it| it.id.as_str())
             .collect();
         if !dependents.is_empty() {
             return Err(WorkError::Invalid(format!(
-                "work item '{id}' cannot be deleted: {} depend(s) on it; delete those first",
+                "work item '{id}' cannot be deleted: {} depend(s) on it or still review(s) it; delete or finish those first",
                 dependents.join(", ")
             )));
         }

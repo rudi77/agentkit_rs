@@ -230,18 +230,26 @@ criteria; each given field replaces the old value), `agentkit work delete-item <
 (`WorkState::check_editable`/`check_deletable`), not only by the CLI, so the journal cannot hold an
 edit the rules forbid. The rules:
 
-- Edit only `Pending` and `Failed` items. A running attempt or one awaiting verification already
-  works from the old text; `Completed` and `Canceled` items are history. The next attempt of an
-  edited item gets the new text in its work package.
-- Delete only `Pending`, `Failed` and `Canceled` items, never the planning, review (`verifies`) or
-  integration item the runtime created (without the planning item the plan-approval gate of
-  `--mode plan` would open; without the review item the reviewed item would wait forever), and
-  never an item another item depends on (that one would wait forever on a missing ID; delete it
-  first).
+- Edit only `Pending` and `Failed` items, of any kind. A running attempt or one awaiting
+  verification already works from the old text; `Completed` and `Canceled` items are history. The
+  next attempt of an edited item gets the new text in its work package. Editing a pending planning
+  or review item changes the instructions its next attempt gets; that is the operator's call. A
+  blank title, description or acceptance criterion is refused.
+- Delete only `Pending`, `Failed` and `Canceled` items, never a planning, review (`verifies`) or
+  integration item, whoever created it (the scheduler finds the plan-approval gate of `--mode plan`
+  by kind, so a deleted planning item would open it; without the review item the reviewed item
+  would wait forever), never an item another item depends on (that one would wait forever on a
+  missing ID; delete it first), and never an item an open review item (not `Completed` or
+  `Canceled`) still checks (a reviewer interrupted after its verdict runs again).
 - A deleted item moves from `WorkState::items` to `WorkState::deleted_items`. Scheduling, `items`,
-  `status` and `watch` read only `items`, so it is gone from all of them. Its attempts, artifacts
-  (records and files) and its earlier events stay; the ID is never given out again, and a new item
-  cannot depend on it. A run whose items were all deleted is not planned anew.
+  `status` and `watch` read only `items`, so it is gone from all of them; `status` and `watch` still
+  count its attempts in the run's usage. Its attempts and artifacts (records and files) stay; the
+  ID is never given out again, and a new item cannot depend on it (refused by `state::apply` as
+  well). Its earlier journal events stay until a compaction rewrites the journal into one snapshot
+  line; the tombstone in `deleted_items` survives that.
+- A run whose items were all deleted is not planned anew, and it ends `Blocked`, not
+  `AllItemsDone`: without a completed item it did no work (the same rule as for a run whose items
+  all failed).
 - Old journals replay unchanged: they contain neither event, and a snapshot line without
   `deleted_items` loads as before (`#[serde(default)]`).
 
@@ -1092,8 +1100,9 @@ cargo build --manifest-path agentkit_work/Cargo.toml --features "openai ctxman" 
 ```
 
 `edit_delete_items.rs` describes editing and deleting items: which statuses and kinds are
-refused, the tombstone keeps attempts and artifacts, replay and compaction, a run that works the
-edited text and skips the deleted item, and the two CLI verbs.
+refused, the tombstone keeps attempts and artifacts, replay, checkpoint and compaction on open, a
+run that works the edited text and skips the deleted item, a run whose items were all deleted ends
+`Blocked`, and the two CLI verbs.
 
 Die Testdateien lesen sich als Spezifikation: `state.rs` (Statusmaschine, Readiness,
 Abhängigkeitsprüfung, inklusive der neuen `AwaitingVerification`-Übergänge), `journal.rs` (Replay,
