@@ -1,10 +1,10 @@
 //! Prefix stability of the managed context above the Soft watermark (issue #315).
 //!
-//! Above Soft every render runs a Minor GC, and its TTL phase removes the tool
-//! results that just outlived their TTL. Each removal changes the rendered
-//! history somewhere in the middle, so the provider's prompt cache (a prefix
-//! cache) can only reuse the part in front of it. This test drives a realistic
-//! agent loop (one `read_file` round trip per model call) through
+//! Above Soft, ctxman recommends a Minor GC on every render, and its TTL phase
+//! removes the tool results that just outlived their TTL. Each removal changes
+//! the rendered history somewhere in the middle, so the provider's prompt cache
+//! (a prefix cache) can only reuse the part in front of it. This test drives a
+//! realistic agent loop (one `read_file` round trip per model call) through
 //! [`ManagedContext`] and counts, per turn above Soft:
 //!
 //! - turns whose `cache_prefix_hash` (`render_served` event; static region =
@@ -14,11 +14,13 @@
 //!   provider cache actually keys on.
 //!
 //! Decision rule of the issue: batch TTL evictions only if the prefix changes
-//! on more than a quarter of the turns above Soft. Measured without batching
-//! (heuristic counter and tiktoken alike): the static hash never changes, the
-//! message prefix breaks on 26 of 28 turns above Soft (93 %). So TTL evictions
-//! are batched now (`TTL_EVICTION_BATCH_TURNS` in `src/context.rs`): 6 of 28
-//! (21 %). These tests pin the result.
+//! on more than a quarter of the turns above Soft. Measured when every render
+//! above Soft still evicted at once (heuristic counter and tiktoken alike): the
+//! static hash never changed, the message prefix broke on 26 of 28 turns above
+//! Soft (93 %). So agentkit now batches TTL evictions
+//! (`TTL_EVICTION_BATCH_TURNS` in `src/context.rs`), and renders above Soft
+//! skip the Minor GC until a batch is due: 6 of 28 (21 %). These tests pin the
+//! result.
 //!
 //! Run with `--nocapture` to see the numbers.
 
@@ -36,6 +38,10 @@ const TURNS: usize = 38;
 
 /// agentkit's `tool_result` TTL (`TOOL_RESULT_TTL` in `src/context.rs`).
 const TTL: usize = 12;
+
+/// agentkit's batching window (`TTL_EVICTION_BATCH_TURNS` in `src/context.rs`):
+/// an expired result stays at most this many turns minus one past its TTL.
+const BATCH_TURNS: usize = 4;
 
 /// One tool result, padded to the same length every turn. Small enough to stay
 /// below the externalization threshold: only TTL eviction moves anything.
@@ -186,7 +192,7 @@ fn ttl_evictions_above_soft_keep_the_prompt_prefix_stable() {
 
     // Batching only delays an eviction by a bounded number of turns.
     assert!(
-        m.max_tool_results <= TTL + 1 + 4,
+        m.max_tool_results <= TTL + 1 + (BATCH_TURNS - 1),
         "expired results linger too long: {m:?}"
     );
 }
@@ -204,4 +210,94 @@ fn ttl_batching_stops_half_way_to_hard() {
     // One eviction per GC run and no expired result left behind.
     assert_eq!(m.unit_evictions, m.gc_runs_with_eviction, "{m:?}");
     assert!(m.max_tool_results <= TTL + 1, "{m:?}");
+}
+
+/// Tokens a turn with `calls` parallel `read_file` round trips of `lines` lines
+/// each adds, measured with the active token counter.
+fn parallel_round_trip_tokens(calls: usize, lines: usize) -> i64 {
+    let ctx = ManagedContext::ephemeral(1_000_000, Arc::new(FakeLlm::new(vec![]))).unwrap();
+    let before = ctx.tokens_total();
+    add_parallel_round_trip(&ctx, 1_000, calls, lines);
+    ctx.tokens_total() - before
+}
+
+fn add_parallel_round_trip(ctx: &ManagedContext, turn: usize, calls: usize, lines: usize) {
+    let ids: Vec<usize> = (0..calls).map(|i| turn * 10 + i).collect();
+    let tool_calls: Vec<Value> = ids.iter().map(|&id| tool_call(id)).collect();
+    ctx.add_assistant(None, &tool_calls);
+    for &id in &ids {
+        let line = format!("fn item_{id:05}() -> u32 {{ {id} }} // body of file_{id:05}.rs\n");
+        ctx.add_tool_result(&format!("call_{id:03}"), "read_file", &line.repeat(lines));
+    }
+}
+
+#[test]
+fn deferred_ttl_evictions_go_before_a_lossy_compaction() {
+    // Steady state at 64 % (below the batching ceiling), so Soft renders defer
+    // TTL evictions. Then one turn with two large (not externalizable) results
+    // lands just above Hard, but only because of the deferred results: evicting
+    // them must bring the context back below Hard without a compaction.
+    let budget = calibrated_budget(0.64);
+    let llm = Arc::new(FakeLlm::new(vec![]));
+    let ctx = ManagedContext::ephemeral(budget, llm.clone()).unwrap();
+    ctx.set_system(&system_prompt()).unwrap();
+    ctx.add_user("Refactor the item functions.");
+
+    let mut turn = 0;
+    loop {
+        assert!(turn < TURNS, "no turn with deferred evictions");
+        add_round_trip(&ctx, turn);
+        turn += 1;
+        let tool_results = ctx
+            .messages()
+            .unwrap()
+            .iter()
+            .filter(|msg| msg["role"] == "tool")
+            .count();
+        ctx.take_events();
+        // Two results past their TTL are still in the request.
+        if tool_results >= TTL + 3 {
+            break;
+        }
+    }
+
+    // Size the jump so the context ends at 81.5 % of the budget.
+    let calls = 2;
+    let per_line = (parallel_round_trip_tokens(calls, 101) - parallel_round_trip_tokens(calls, 1))
+        as f64
+        / 100.0;
+    let fixed = parallel_round_trip_tokens(calls, 1) as f64 - per_line;
+    let target = f64::from(budget) * 0.815 - ctx.tokens_total() as f64;
+    let lines = ((target - fixed) / per_line).ceil() as usize;
+    add_parallel_round_trip(&ctx, turn, calls, lines);
+    let share = ctx.tokens_total() as f64 / f64::from(budget);
+    assert!((0.80..0.83).contains(&share), "jump lands at {share}");
+
+    let messages = ctx.messages().unwrap();
+    let events = ctx.take_events();
+    // `tokens_total` renders too, and its events arrive with this render: the
+    // turn's own watermark is the first one after the jump was appended.
+    let level = events
+        .iter()
+        .skip_while(|e| e["event_type"] != "segment_appended")
+        .find(|e| e["event_type"] == "watermark_crossed")
+        .and_then(|e| e["payload"]["level"].as_str())
+        .unwrap_or("ok");
+    let externalized = events
+        .iter()
+        .filter(|e| e["event_type"] == "segment_externalized")
+        .count();
+    eprintln!(
+        "issue #315 jump into Hard: share {share:.3}, level {level}, externalized {externalized}, compaction calls {}",
+        llm.complete_calls()
+    );
+
+    assert_eq!(level, "hard", "the scenario reaches Hard");
+    assert_eq!(externalized, 0, "only TTL eviction moves anything");
+    assert_eq!(llm.complete_calls(), 0, "no lossy compaction");
+    let tool_results = messages.iter().filter(|msg| msg["role"] == "tool").count();
+    assert!(
+        tool_results <= TTL + 1 + calls,
+        "expired results evicted: {tool_results}"
+    );
 }

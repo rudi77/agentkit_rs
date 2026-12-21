@@ -26,6 +26,7 @@ use crate::llm::Llm;
 use crate::memory::LongTermMemory;
 use crate::tools::ToolRegistry;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -66,8 +67,9 @@ const TOOL_RESULT_TTL: u32 = 12;
 /// Evicting each result on the turn it expires broke the request prefix on
 /// 26 of 28 turns above Soft (`tests/ctx_prefix_stability.rs`); with this
 /// window it breaks on at most every fourth turn. An expired result stays at
-/// most `TTL_EVICTION_BATCH_TURNS - 1` turns longer, never shorter. Hard,
-/// Emergency, `/compact` and a render over budget still evict at once.
+/// most `TTL_EVICTION_BATCH_TURNS - 1` turns longer, never shorter. Hard
+/// evicts the deferred segments before it compacts; Emergency, `/compact` and
+/// a render over budget still evict at once.
 const TTL_EVICTION_BATCH_TURNS: u32 = 4;
 
 /// Ab dieser Inhaltslänge (Zeichen) werden `read_skill`-/`task`-Ergebnisse als
@@ -123,44 +125,69 @@ fn major_then_minor(s: &mut ContextSession) -> bool {
 
 /// Whether the Minor GC recommended at Soft should run on this turn.
 ///
-/// Externalization (lossless, the main point of the Soft GC) always runs.
-/// TTL evictions (clean-page and unit) are batched: they run only once one of
-/// them is [`TTL_EVICTION_BATCH_TURNS`] turns overdue, and then the Minor GC
-/// takes every expired segment in the same pass. Batching stops at half way
-/// from Soft to Hard: from there on, expired segments go at once, so waiting
-/// for a batch never pushes the context into Hard and its lossy compaction.
-/// ctxman itself stays spec-faithful; this only decides when the host acts on
-/// the recommendation.
+/// Externalization (lossless, the main point of the Soft GC) always runs, and
+/// that run also takes every expired segment with it. TTL evictions alone
+/// (clean-page and unit) are batched: they run only once one of them is
+/// [`TTL_EVICTION_BATCH_TURNS`] turns overdue, and then the Minor GC takes
+/// every expired segment in the same pass. Batching stops at half way from
+/// Soft to Hard: from there on, expired segments go at once. If a single turn
+/// still jumps into Hard, [`ManagedContext::render`] evicts the deferred
+/// segments before it compacts (see [`deferred_ttl_evictions`]). ctxman itself stays
+/// spec-faithful; this only decides when the host acts on the recommendation.
 fn soft_minor_gc_due(s: &ContextSession, tokens_total: i64) -> bool {
     let policy = s.session().policy();
-    let turn = s.session().current_turn();
     let watermarks = &policy.watermarks;
     let batch_ceiling = f64::from(policy.budget_tokens) * (watermarks.soft + watermarks.hard) / 2.0;
     if tokens_total as f64 >= batch_ceiling {
         return true;
     }
-    let plan = ctxman::gc::plan_full(s.segments(), policy, turn);
-    if !plan.externalization_candidates.is_empty() {
-        return true;
-    }
-    let overdue = |id: &ulid::Ulid| -> u32 {
-        let Some(segment) = s.segments().iter().find(|seg| seg.id() == *id) else {
-            return 0;
-        };
-        let Some(ttl) = policy
-            .kinds
-            .get(segment.kind())
-            .and_then(|kind| kind.ttl_turns)
-        else {
-            return 0; // tool_call of a unit: the TTL is carried by its result.
-        };
-        turn.saturating_sub(segment.last_referenced_turn())
-            .saturating_sub(ttl)
-    };
-    plan.clean_page_evicted
+    let plan = ctxman::gc::plan_full(s.segments(), policy, s.session().current_turn());
+    !plan.externalization_candidates.is_empty()
+        || max_ttl_overdue(s, &plan) >= TTL_EVICTION_BATCH_TURNS
+}
+
+/// How many turns the most overdue segment that `plan` TTL-evicts is past its
+/// TTL (`0`: the plan evicts nothing by TTL). `1` means it expired on this
+/// turn; more means an earlier Soft render deferred it.
+///
+/// One pass over the segments, so the check stays linear in the session size.
+fn max_ttl_overdue(s: &ContextSession, plan: &ctxman::gc::MinorCollectionPlan) -> u32 {
+    let ids: HashSet<ulid::Ulid> = plan
+        .clean_page_evicted
         .iter()
         .chain(plan.unit_evicted.iter().flat_map(|u| u.segment_ids.iter()))
-        .any(|id| overdue(id) >= TTL_EVICTION_BATCH_TURNS)
+        .copied()
+        .collect();
+    if ids.is_empty() {
+        return 0;
+    }
+    let policy = s.session().policy();
+    let turn = s.session().current_turn();
+    s.segments()
+        .iter()
+        .filter(|segment| ids.contains(&segment.id()))
+        // A unit's tool_call has no TTL of its own; its result carries it.
+        .filter_map(|segment| {
+            let ttl = policy.kinds.get(segment.kind())?.ttl_turns?;
+            Some(
+                turn.saturating_sub(segment.last_referenced_turn())
+                    .saturating_sub(ttl),
+            )
+        })
+        .max()
+        .unwrap_or(0)
+}
+
+/// Whether Soft renders deferred TTL evictions that are still pending: some
+/// segment the Minor GC would evict expired on an earlier turn. Checked at
+/// Hard, so that batching never makes a lossy compaction necessary.
+fn deferred_ttl_evictions(s: &ContextSession) -> bool {
+    let plan = ctxman::gc::collect_emergency_no_io(
+        s.segments(),
+        s.session().policy(),
+        s.session().current_turn(),
+    );
+    max_ttl_overdue(s, &plan) > 1
 }
 
 /// ctxman lehnt Inline-Inhalt über 1 MiB ab (Spec §4.3). Darunter bleibt Platz für
@@ -781,10 +808,24 @@ impl ManagedContext {
                     out = s.render(opts(false)).map_err(render_err)?;
                 }
             }
-            Some(GcLevel::Major) if major_then_minor(&mut s) => {
-                out = s.render(opts(false)).map_err(render_err)?;
+            Some(GcLevel::Major) => {
+                // Batching at Soft may have left expired segments behind. Evict
+                // them first: if that alone brings the context back below
+                // Hard, the lossy Major GC is not needed. Emergency is left as
+                // it was.
+                let mut major_due = true;
+                if out.watermark == WatermarkLevel::Hard
+                    && deferred_ttl_evictions(&s)
+                    && s.run_minor_gc().map(|r| !r.is_empty()).unwrap_or(false)
+                {
+                    out = s.render(opts(false)).map_err(render_err)?;
+                    major_due = out.watermark >= WatermarkLevel::Hard;
+                }
+                if major_due && major_then_minor(&mut s) {
+                    out = s.render(opts(false)).map_err(render_err)?;
+                }
             }
-            Some(GcLevel::Major) | None => {}
+            None => {}
         }
 
         // Event-Puffer leeren (Outbox-Semantik) — sonst wächst er unbegrenzt. Die

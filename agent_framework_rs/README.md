@@ -1385,8 +1385,12 @@ der Rust-Port aus [`../ctxman_rs`](../ctxman_rs) das Kontext-Management
   Measured in `tests/ctx_prefix_stability.rs`: without batching the request
   prefix broke on 26 of 28 turns above Soft, with batching on 6 of 28. An
   expired result stays at most 3 turns longer, never shorter. Lossless
-  externalization still runs at once. From half way to Hard on, and at Hard,
-  Emergency, `/compact` or over budget, expired segments go at once.
+  externalization still runs at once, and that GC run also evicts every
+  expired segment; a large result on every turn therefore still changes the
+  history every turn. From half way to Hard on, and at Emergency, `/compact`
+  or over budget, expired segments go at once. A turn that jumps into Hard
+  first evicts the deferred segments; the lossy Major GC runs only if the
+  context is still at Hard after that.
 - **Policy konfigurierbar (`--ctx-policy FILE`):** ein partielles JSON-Overlay über
   die Default-Policy — nur die angegebenen Felder werden überschrieben, Objekte
   rekursiv gemergt. Unbekannte Felder und inkonsistente Watermarks (soft < hard <
