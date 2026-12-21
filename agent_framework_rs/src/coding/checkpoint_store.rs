@@ -273,6 +273,11 @@ fn warn_once(warned: &mut bool, message: &str) {
     if std::mem::replace(warned, true) {
         return;
     }
+    warn_user(message);
+}
+
+/// Warns on stderr, or after the full-screen TUI when it owns the terminal.
+pub(crate) fn warn_user(message: &str) {
     // In the full-screen TUI a stderr line would break the display.
     #[cfg(feature = "tui")]
     if crate::tui::TERMINAL_ACTIVE.load(std::sync::atomic::Ordering::Relaxed) {

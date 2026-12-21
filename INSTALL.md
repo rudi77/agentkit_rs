@@ -136,14 +136,14 @@ Feature-Satz:
 | `agentkit-cli-windows-x86_64.exe` | Windows | `pdf ctxman tiktoken graph work viz sandbox` | **scripts, pipelines, CI** — without `ratatui`, smaller |
 | `agentkit-cli-linux-x86_64`       | Linux   | `pdf ctxman tiktoken graph work viz sandbox` | same |
 
-Every release also carries a `SHA256SUMS` file with the SHA-256 of each asset. The setup
-script (`scripts/agentkit_setup.ps1`) and the GitHub Action (`action.yml`) verify their
-download against it and abort on a mismatch; a release without that file only produces a
-warning. `agentkit --upgrade` verifies too and also refuses a release without the file
-(see "Aktualisieren" below). To check a manual download: `sha256sum -c --ignore-missing SHA256SUMS`. For
-reproducible installs pin a release tag (`-Version <tag>`, Action input `version`) instead
-of `latest`. The file lives in the same release as the binaries, so it guards against a
-corrupted or tampered download, not against a compromised release.
+Current releases include a `SHA256SUMS` file with the SHA-256 of each asset. The setup
+script (`scripts/agentkit_setup.ps1`) and the GitHub Action (`action.yml`) abort on a
+mismatch and warn if the file is absent. `agentkit --upgrade` and downloads through
+`agentkit skills install` or `agentkit plugins install` require the file.
+To check a manual download, run `sha256sum -c --ignore-missing SHA256SUMS`. For
+reproducible installs, pin a release tag (`-Version <tag>`, Action input `version`).
+The checksum detects corruption in transit. Anyone who can replace both the asset
+and its checksum in the release can defeat this check.
 
 Seit v0.13.1 enthalten alle Varianten das volle **Context-Management** (`ctxman`):
 Watermark-GC, verlustfreie Auslagerung großer Tool-Ergebnisse (`expand_context_ref`)
@@ -176,6 +176,11 @@ arbeitet es ab, `agentkit work status <id>` zeigt den Stand, `agentkit work resu
 <id>` macht nach einem Absturz oder Ctrl-C dort weiter, wo es stand. Gedacht für
 Vorhaben, die länger laufen als ein einzelner Agent-Lauf: der Arbeitszustand liegt
 in einem Journal unter `.agentkit/work/<projekt-id>/`, nicht im Prozess.
+
+There is no daemon: to run work on a schedule, let cron, a systemd timer or the
+Windows Task Scheduler start `agentkit work run <id> -y`. Recipes, overlap protection
+and exit codes are in
+[agentkit_work/README.md](agentkit_work/README.md#running-on-a-schedule).
 
 Und seit v0.20.0 ebenfalls überall dabei: der **Betrachter** (`viz`). `agentkit
 --trace DIR` schreibt den Ereignisstrom eines Laufs als NDJSON mit, `agentkit viz`
@@ -240,24 +245,34 @@ entsprechend erhöhte Rechte (`sudo`/Admin-Shell).
 > setup script, this guards against a corrupted or tampered download, not against a
 > compromised release.
 
-## Skills und Plugins nachinstallieren
+<a id="skills-und-plugins-nachinstallieren"></a>
+
+## Installing skills and plugins
 
 ```bash
-agentkit skills install --all          # Coding-Skills aus dem Release (agentkit-skills.json)
-agentkit plugins install dokumente     # Dokumentmodus aus dem Release (agentkit-plugins.json)
+agentkit skills install --all          # all coding skills from agentkit-skills.json
+agentkit plugins install dokumente     # document mode from agentkit-plugins.json
 agentkit plugins install coding        # the same coding skills as a plugin, switched on/off as a group (agentkit-plugins.json)
-agentkit run dokumente                 # … und starten (auch: --tui, acp)
-agentkit skills list                   # bzw. plugins list | remove NAME | disable NAME
+agentkit run dokumente                 # start document mode (also available in the TUI and ACP)
+agentkit skills list                   # see also plugins list, remove NAME and disable NAME
 ```
 
-Skills install to `~/.agentkit/skills/`, plugins to `~/.agentkit/plugins/`. The download comes
-only from agentkit's own GitHub release over TLS; unlike `--upgrade`, it is not checked
-against `SHA256SUMS`. A local folder or package file works too
-(`agentkit skills install ./folder`). Plugins contain only text: skills, commands and roles.
-A plugin with hooks or MCP servers is rejected.
+When you specify a name or `--all`, agentkit asks the GitHub API for the latest
+stable release tag once. It downloads the package and `SHA256SUMS` over TLS
+using that same tag, even if a new release appears between requests. It checks
+the SHA-256 of the entire package before reading the JSON. If the lookup or a
+download fails, the checksum entry is missing or malformed, or the hash differs,
+nothing is installed or replaced. Older releases without `SHA256SUMS` also fail.
+
+An existing local directory or package file takes precedence. For example,
+`agentkit skills install ./folder` works offline without a release checksum.
+Skills install to `~/.agentkit/skills/` and plugins to `~/.agentkit/plugins/`.
+Plugins can contain skills, commands and roles as text. A plugin with hooks or
+MCP servers is rejected.
+
 If you already installed the coding skills flat and add the `coding` plugin, the flat copies remain active by default even if you disable the plugin. Plugin commands use their own installed skills. `plugins install` names the duplicates. Use `agentkit skills remove NAME` to remove a flat copy.
-Details stehen in [agent_framework_rs/README.md](agent_framework_rs/README.md) im Abschnitt
-„Skills und Plugins installieren".
+See the [agent framework README](agent_framework_rs/README.md) for details on
+installing skills and plugins.
 
 ## Konfiguration: `~/.agentkit/config.json`
 
@@ -303,6 +318,14 @@ Nachfrage — auch in einem One-Shot-Lauf (`agentkit "…"`). Einträge kommen e
 Antwort `[d]auerhaft` bei der Rückfrage bzw. `/permissions allow <programm>` im REPL. Ein
 Blanko-„alles erlauben" gibt es hier bewusst nicht — dafür bleibt `-y/--yes`.
 
+`"web_fetch": true` switches on the built-in `web_fetch` tool (feature `web`, built into
+the release binaries): the agent may then fetch a public `http://` or `https://` URL with
+GET and gets its text back. It is off by default; for a single run set
+`AGENTKIT_WEB_FETCH=1` instead. Each fetch asks for approval like a shell command (the
+command shown is `web_fetch <url>`; `allow: ["web_fetch"]` or `-y` skips the question).
+Local and private network addresses are refused. Redirects are followed only on the
+approved host; a redirect to another host is reported and needs a new fetch.
+
 ```powershell
 agentkit config path     # wo liegt die Datei?
 agentkit config init     # Vorlage anlegen (überschreibt nichts)
@@ -318,13 +341,14 @@ Die Datei ist die *unterste* Ebene — Projekte können sie überschreiben:
 echte Umgebungsvariable  >  .env im Arbeitsverzeichnis  >  ~/.agentkit/config.json
 ```
 
-So bleibt eine Projekt-`.env` (z. B. mit einem anderen Deployment) wirksam, ohne dass die
-globale Konfiguration angefasst werden muss. Nicht aus der `.env` übernommen werden
-Variablen, die Programme starten oder Rückfragen abschalten (`AGENTKIT_HOOKS`,
-`AGENTKIT_ALLOW`, `AGENTKIT_HOME`, `PATH`, `LD_PRELOAD`, …); und setzt die `.env` nur einen
-Endpunkt ohne Key, kommt der Key nur für `localhost` aus der `config.json`. Eine kommentierte Vorlage liegt unter
-[`agent_framework_rs/.env.example`](agent_framework_rs/.env.example) — kopieren nach
-`.env` und ausfüllen (für die Benchmarks gibt es eine eigene:
+This keeps a project `.env` (for example with another deployment) in effect without
+touching the global configuration. A `.env` does not set variables that start programs or
+switch off prompts (`AGENTKIT_HOOKS`, `AGENTKIT_ALLOW`, `AGENTKIT_HOME`, `PATH`,
+`LD_PRELOAD`, …), nor `AGENTKIT_WEB_FETCH` (web access is the user's decision, not the
+project's); and if the `.env` sets only an endpoint without a key, the key comes from
+`config.json` only for `localhost`. A commented template is in
+[`agent_framework_rs/.env.example`](agent_framework_rs/.env.example) — copy it to `.env`
+and fill it in (the benchmarks have their own:
 [`agent_benchmarks/.env.example`](agent_benchmarks/.env.example)).
 
 ### Die zugrunde liegenden Variablen
@@ -346,3 +370,4 @@ Endpunkt ohne Key, kommt der Key nur für `localhost` aus der `config.json`. Ein
 | `ANTHROPIC_EFFORT`          | optional: `low` \| `medium` \| `high` \| `xhigh` \| `max` |
 | `AGENTKIT_ALLOW`            | kommagetrennte Programme ohne `run_shell`-Rückfrage, z. B. `docker,git` |
 | `AGENTKIT_CONNECT_RETRY`    | optional: seconds to keep retrying a failing connection to the model (e.g. `300`); default off |
+| `AGENTKIT_WEB_FETCH`        | `1` switches on the `web_fetch` tool (`"web_fetch": true` in the file); default off |
