@@ -16,16 +16,25 @@
 //!   that tries to write it (`write_file` protects only existing files). The
 //!   CLI adds the name to the protected paths like the journal and the lock.
 //!
-//! The runner reads the request and leaves it in place: acting on it twice
-//! changes nothing, and nothing written later can get lost. A later `cancel`
-//! replaces a `pause`, never the other way round.
+//! Requests are appended as lines, never written over: a `pause` written
+//! at the same moment as a `cancel` can therefore never erase it, and the
+//! runner reads the strongest request in the file (`cancel` beats `pause`).
+//! The runner leaves the lines in place: acting on them twice changes
+//! nothing. `pause`/`cancel` open the file before they check the journal and
+//! never create it, so a request is only ever appended to the file of the
+//! runner they checked. If that runner ends in between, its file is gone
+//! and the write lands in the removed file (or, where the OS keeps a
+//! removed file's name until its last handle closes, the next runner cannot
+//! create its file and runs without requests), never in the file of a later
+//! runner.
 //!
 //! Polling instead of a signal: reading a small file every [`POLL_INTERVAL`]
 //! is portable (Windows has no `SIGUSR1`) and needs no new dependency. The
 //! runner checks between its own steps; a running agent sees the request
 //! through the shared stop switch at its next step, like Ctrl-C.
 
-use std::io::Write as _;
+use std::fs::{File, OpenOptions};
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, Instant};
 
@@ -56,64 +65,95 @@ impl ControlRequest {
             ControlRequest::Cancel => "cancel",
         }
     }
+}
 
-    fn parse(s: &str) -> Option<Self> {
-        match s.trim() {
-            "pause" => Some(ControlRequest::Pause),
-            "cancel" => Some(ControlRequest::Cancel),
-            _ => None,
+/// The strongest request among the complete words in `content`: a `cancel`
+/// anywhere wins over any `pause`. Unknown lines and a line still being
+/// written are no request.
+fn strongest(content: &str) -> Option<ControlRequest> {
+    let mut found = None;
+    for line in content.lines() {
+        match line.trim() {
+            "cancel" => return Some(ControlRequest::Cancel),
+            "pause" => found = Some(ControlRequest::Pause),
+            _ => {}
         }
     }
+    found
 }
 
 /// Whether a runner reads requests for the project in `dir`. A runner killed
 /// without cleanup leaves the file behind together with its `work.lock`; the
-/// next runner empties it when it starts.
+/// next process that takes the lock removes it.
 pub fn runner_listening(dir: &Path) -> bool {
     dir.join(CONTROL_FILE).exists()
 }
 
-/// Leaves `request` for the runner of the project in `dir`. A pending
-/// cancel is never weakened to a pause. Written to a temporary file and
-/// renamed over the request file, so the runner never reads half a word and
-/// the file never disappears in between.
-pub fn write_request(dir: &Path, request: ControlRequest) -> std::io::Result<()> {
-    let path = dir.join(CONTROL_FILE);
-    if request == ControlRequest::Pause && read(&path) == Some(ControlRequest::Cancel) {
-        return Ok(());
-    }
-    let tmp = dir.join(format!("{CONTROL_FILE}.{}.tmp", std::process::id()));
-    let mut file = std::fs::File::create(&tmp)?;
-    file.write_all(request.as_str().as_bytes())?;
-    file.flush()?;
-    drop(file);
-    std::fs::rename(&tmp, &path).map_err(|e| {
-        let _ = std::fs::remove_file(&tmp);
-        e
-    })
+/// Removes a request file nobody reads. Only for a process that holds the
+/// project lock: then no runner is alive, so the file is left from one that
+/// was killed.
+pub fn remove_stale(dir: &Path) {
+    let _ = std::fs::remove_file(dir.join(CONTROL_FILE));
 }
 
-fn read(path: &Path) -> Option<ControlRequest> {
-    ControlRequest::parse(&std::fs::read_to_string(path).ok()?)
+/// The request file of the live runner, opened by `work pause`/`work cancel`.
+pub struct RequestFile(File);
+
+impl RequestFile {
+    /// Opens the existing request file in `dir`; never creates it.
+    /// `NotFound` means no runner reads requests (any more).
+    pub fn open(dir: &Path) -> std::io::Result<Self> {
+        OpenOptions::new()
+            .read(true)
+            .append(true)
+            .open(dir.join(CONTROL_FILE))
+            .map(RequestFile)
+    }
+
+    /// Appends `request` and returns the request the runner will act on:
+    /// `Cancel` when a cancel is pending, even if `request` is a pause.
+    pub fn leave(&mut self, request: ControlRequest) -> std::io::Result<ControlRequest> {
+        let mut content = String::new();
+        self.0.seek(SeekFrom::Start(0))?;
+        self.0.read_to_string(&mut content)?;
+        if strongest(&content) == Some(ControlRequest::Cancel) {
+            return Ok(ControlRequest::Cancel);
+        }
+        // One write per line: appends of two processes never interleave
+        // inside a line.
+        self.0
+            .write_all(format!("{}\n", request.as_str()).as_bytes())?;
+        self.0.flush()?;
+        Ok(request)
+    }
 }
 
 /// The runner side: creates the request file, reads it, and removes it when
 /// the run ends (also on an error or a panic).
 pub(crate) struct ControlListener {
-    /// `None` for a store without a directory (`WorkStore::in_memory`).
+    /// `None` for a store without a directory (`WorkStore::in_memory`) and
+    /// when the file could not be created.
     dir: Option<PathBuf>,
     last_poll: Option<Instant>,
 }
 
 impl ControlListener {
-    /// Creates the request file empty. That also drops a request left for a
-    /// runner that is gone: it was not meant for this one.
+    /// Creates the request file empty. A file left by a runner that is gone
+    /// is removed first: its request was not meant for this one. The old
+    /// entry is removed, not truncated, so a link at that name is never
+    /// followed; `create_new` then makes a fresh, empty file.
     pub(crate) fn start(dir: Option<&Path>) -> Self {
-        if let Some(dir) = dir {
+        let dir = dir.filter(|dir| {
+            remove_stale(dir);
             // Best effort: without the file `pause`/`cancel` refuse as they
-            // did before #297; the run itself is not affected.
-            let _ = std::fs::write(dir.join(CONTROL_FILE), "");
-        }
+            // did before #297; the run itself is not affected. A file that
+            // could not be replaced is not read: it is not this run's.
+            OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(dir.join(CONTROL_FILE))
+                .is_ok()
+        });
         ControlListener {
             dir: dir.map(Path::to_path_buf),
             last_poll: None,
@@ -131,14 +171,14 @@ impl ControlListener {
     pub(crate) fn poll(&mut self) -> Option<ControlRequest> {
         let dir = self.dir.as_deref()?;
         self.last_poll = Some(Instant::now());
-        read(&dir.join(CONTROL_FILE))
+        strongest(&std::fs::read_to_string(dir.join(CONTROL_FILE)).ok()?)
     }
 }
 
 impl Drop for ControlListener {
     fn drop(&mut self) {
         if let Some(dir) = &self.dir {
-            let _ = std::fs::remove_file(dir.join(CONTROL_FILE));
+            remove_stale(dir);
         }
     }
 }
@@ -157,10 +197,14 @@ mod tests {
         dir
     }
 
+    fn leave(dir: &Path, request: ControlRequest) -> ControlRequest {
+        RequestFile::open(dir).unwrap().leave(request).unwrap()
+    }
+
     #[test]
     fn listener_drops_an_old_request_and_cleans_up() {
         let dir = tmp_dir("lifecycle");
-        std::fs::write(dir.join(CONTROL_FILE), "cancel").unwrap();
+        std::fs::write(dir.join(CONTROL_FILE), "cancel\n").unwrap();
         let mut listener = ControlListener::start(Some(&dir));
         assert!(runner_listening(&dir));
         assert_eq!(listener.poll(), None, "a request from before the start");
@@ -173,10 +217,10 @@ mod tests {
     fn a_request_stays_until_the_run_ends() {
         let dir = tmp_dir("stays");
         let mut listener = ControlListener::start(Some(&dir));
-        write_request(&dir, ControlRequest::Pause).unwrap();
+        assert_eq!(leave(&dir, ControlRequest::Pause), ControlRequest::Pause);
         assert_eq!(listener.poll(), Some(ControlRequest::Pause));
         assert_eq!(listener.poll(), Some(ControlRequest::Pause));
-        write_request(&dir, ControlRequest::Cancel).unwrap();
+        assert_eq!(leave(&dir, ControlRequest::Cancel), ControlRequest::Cancel);
         assert_eq!(listener.poll(), Some(ControlRequest::Cancel));
         drop(listener);
         std::fs::remove_dir_all(&dir).ok();
@@ -198,17 +242,43 @@ mod tests {
     #[test]
     fn pause_never_weakens_a_pending_cancel() {
         let dir = tmp_dir("cancel_wins");
-        write_request(&dir, ControlRequest::Cancel).unwrap();
-        write_request(&dir, ControlRequest::Pause).unwrap();
-        assert_eq!(read(&dir.join(CONTROL_FILE)), Some(ControlRequest::Cancel));
+        let mut listener = ControlListener::start(Some(&dir));
+        leave(&dir, ControlRequest::Cancel);
+        assert_eq!(leave(&dir, ControlRequest::Pause), ControlRequest::Cancel);
+        assert_eq!(listener.poll(), Some(ControlRequest::Cancel));
+        drop(listener);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Two handles opened before either writes stand for two concurrent
+    /// commands: the pause checked the file while it was still empty.
+    #[test]
+    fn a_concurrent_pause_cannot_erase_a_cancel() {
+        let dir = tmp_dir("concurrent");
+        let mut listener = ControlListener::start(Some(&dir));
+        let mut pause = RequestFile::open(&dir).unwrap();
+        let mut cancel = RequestFile::open(&dir).unwrap();
+        cancel.leave(ControlRequest::Cancel).unwrap();
+        pause.0.write_all(b"pause\n").unwrap();
+        assert_eq!(listener.poll(), Some(ControlRequest::Cancel));
+        drop(listener);
         std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
-    fn unknown_content_is_no_request() {
+    fn no_request_file_is_created_without_a_runner() {
+        let dir = tmp_dir("no_runner");
+        let error = RequestFile::open(&dir).err().expect("no request file");
+        assert_eq!(error.kind(), std::io::ErrorKind::NotFound);
+        assert!(!runner_listening(&dir));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn unknown_content_and_half_words_are_no_request() {
         let dir = tmp_dir("garbage");
         let mut listener = ControlListener::start(Some(&dir));
-        std::fs::write(dir.join(CONTROL_FILE), "stop now").unwrap();
+        std::fs::write(dir.join(CONTROL_FILE), "stop now\ncanc").unwrap();
         assert_eq!(listener.poll(), None);
         drop(listener);
         std::fs::remove_dir_all(&dir).ok();
@@ -218,5 +288,24 @@ mod tests {
     fn in_memory_store_has_no_request_file() {
         let mut listener = ControlListener::start(None);
         assert_eq!(listener.poll(), None);
+    }
+
+    /// A link at the request file's name is replaced, never followed: the
+    /// runner must not truncate the file it points to.
+    #[cfg(unix)]
+    #[test]
+    fn start_does_not_follow_a_link() {
+        let dir = tmp_dir("link");
+        let target = dir.join("other.txt");
+        std::fs::write(&target, "keep").unwrap();
+        std::os::unix::fs::symlink(&target, dir.join(CONTROL_FILE)).unwrap();
+        let listener = ControlListener::start(Some(&dir));
+        assert_eq!(std::fs::read_to_string(&target).unwrap(), "keep");
+        assert!(!std::fs::symlink_metadata(dir.join(CONTROL_FILE))
+            .unwrap()
+            .file_type()
+            .is_symlink());
+        drop(listener);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

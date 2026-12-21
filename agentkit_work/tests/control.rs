@@ -10,7 +10,7 @@ use std::time::{Duration, Instant};
 
 use agentkit::testing::FakeLlm;
 use agentkit::{new_cancel, AgentEvent, Cancel, Chunk, EventData, ExitCode, Llm};
-use agentkit_work::control::{runner_listening, write_request, ControlRequest, CONTROL_FILE};
+use agentkit_work::control::{runner_listening, CONTROL_FILE};
 use agentkit_work::{
     dispatch_with_io, run_to_completion, AgentExecutor, AgentWorkPackage, AttemptStatus,
     CompletionReason, ExecutorKind, LlmBuilder, ProjectStatus, RunStatus, RunnerConfig,
@@ -346,7 +346,7 @@ fn a_request_left_before_the_run_started_is_ignored() {
     let dir = root.join("demo");
     let store = open_demo(&root);
     // A request for a runner that crashed before it read it.
-    write_request(&dir, ControlRequest::Cancel).unwrap();
+    std::fs::write(dir.join(CONTROL_FILE), "cancel\n").unwrap();
 
     let cancel = new_cancel();
     let (outcome, _) = run(&store, &Succeeding, &root, &cancel);
@@ -423,9 +423,63 @@ fn a_request_file_without_the_lock_is_stale_and_cancel_acts_directly() {
     let (code, out, err) = cli(&["cancel", &project_id, "-w", &ws_str]);
     assert_eq!(code, ExitCode::Success, "{err}");
     assert!(out.contains("canceled ("), "{out}");
-    assert_eq!(std::fs::read_to_string(dir.join(CONTROL_FILE)).unwrap(), "");
+    assert!(!runner_listening(&dir), "the stale request file is removed");
     let state = WorkStore::open_read_only(&dir).unwrap();
     assert_eq!(state.runs["R-1"].status, RunStatus::Canceled);
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+#[test]
+fn pause_after_a_pending_cancel_says_the_run_is_canceled() {
+    let (ws, project_id, dir) = create_project("pause_after_cancel");
+    let ws_str = ws.to_string_lossy().to_string();
+    // A live runner: it holds the lock and created the empty request file.
+    let holder = WorkStore::open(&dir).unwrap();
+    std::fs::write(dir.join(CONTROL_FILE), "").unwrap();
+    let (code, out, err) = cli(&["cancel", &project_id, "-w", &ws_str]);
+    assert_eq!(code, ExitCode::Success, "{err}");
+    assert!(out.contains("cancel requested"), "{out}");
+    let (code, out, err) = cli(&["pause", &project_id, "-w", &ws_str]);
+    assert_eq!(code, ExitCode::Success, "{err}");
+    assert!(out.contains("a cancel is already requested"), "{out}");
+    assert!(!out.contains("pause requested"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join(CONTROL_FILE)).unwrap(),
+        "cancel\n"
+    );
+    drop(holder);
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+/// A runner killed without cleanup left its request file; its lock was
+/// removed by hand and a short writer holds the new one. `pause` must fail
+/// on that lock instead of leaving a request nobody reads.
+#[test]
+fn a_stale_request_file_is_removed_by_the_next_lock_holder() {
+    let (ws, project_id, dir) = create_project("stale_then_short_writer");
+    let ws_str = ws.to_string_lossy().to_string();
+    std::fs::write(dir.join(CONTROL_FILE), "").unwrap();
+    let holder = WorkStore::open(&dir).unwrap();
+    assert!(!runner_listening(&dir));
+    let (code, _out, err) = cli(&["cancel", &project_id, "-w", &ws_str]);
+    assert_eq!(code, ExitCode::GeneralError);
+    assert!(err.contains("work.lock"), "{err}");
+    drop(holder);
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+/// Right after `create` the run is marked running, but no process has
+/// started it yet: `pause` refuses without calling it a crash.
+#[test]
+fn pause_of_a_run_never_started_names_both_causes() {
+    let (ws, project_id, _dir) = create_project("never_started");
+    let ws_str = ws.to_string_lossy().to_string();
+    let (code, _out, err) = cli(&["pause", &project_id, "-w", &ws_str]);
+    assert_eq!(code, ExitCode::GeneralError);
+    assert!(
+        err.contains("not started yet, or its process crashed"),
+        "{err}"
+    );
     std::fs::remove_dir_all(&ws).ok();
 }
 

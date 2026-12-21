@@ -390,7 +390,7 @@ pub fn run_to_completion(
                         continue;
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
-                        unreachable!("der Koordinator hält selbst einen Sender")
+                        unreachable!("the coordinator holds a sender itself")
                     }
                 };
                 match message {

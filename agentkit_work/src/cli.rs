@@ -34,7 +34,7 @@ use agentkit::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::control::{self, ControlRequest, CONTROL_FILE};
+use crate::control::{self, ControlRequest, RequestFile, CONTROL_FILE};
 use crate::error::WorkError;
 use crate::event::{WorkEvent, HUMAN_BY};
 use crate::executor::{AgentExecutor, CodingAgentExecutor};
@@ -329,8 +329,8 @@ Unterkommandos:
       their next step, like Ctrl-C, and pauses itself; interrupted attempts
       do not count. 'work resume' continues it. A run that is not alive is
       marked paused directly. Exit 1 for a completed or canceled run, and
-      for a run marked running whose process crashed ('work resume'
-      continues that one).
+      for a run marked running with no process on it, i.e. never started
+      or crashed ('work run'/'work resume' starts or continues that one).
 
   retry <work-item-id> -p <projekt-id> [--extra-attempts N]
       Resets a failed item with attempts left to 'pending'. A failed item whose
@@ -3089,14 +3089,15 @@ fn cmd_pause(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitC
         .expect("run_id aus snapshot.runs");
 
     if run.status == RunStatus::Running {
-        // This process holds the lock, so no runner is alive: the run
-        // crashed. Its claimed items need the recovery of the next start;
-        // a pause would only hide that, so refuse as before #297.
+        // This process holds the lock, so no runner is alive: the run was
+        // created but never started, or it crashed. A crashed run's claimed
+        // items need the recovery of the next start; a pause would only hide
+        // that, so refuse as before #297.
         let _ = writeln!(
             err,
-            "[ERROR] Run '{run_id}' is marked running, but no process works on it (it \
-             crashed). 'work run'/'work resume' continues it; a live run is paused with \
-             'work pause' while it runs."
+            "[ERROR] Run '{run_id}' is marked running, but no process works on it (it was \
+             not started yet, or its process crashed). 'work run'/'work resume' starts or \
+             continues it; a live run is paused with 'work pause' while it runs."
         );
         return ExitCode::GeneralError;
     }
@@ -3164,7 +3165,9 @@ fn open_project_or_request(
 
 /// Leaves `request` for the live runner of the project in `dir`. Reads the
 /// journal without the lock only to refuse a run that already ended, with the
-/// same message as the direct path.
+/// same message as the direct path. The request file is opened before that
+/// check, so the request reaches the runner that was checked, never a later
+/// one (see `control`).
 fn request_live_run(
     dir: &Path,
     project_id: &str,
@@ -3175,6 +3178,25 @@ fn request_live_run(
     let (verb, done) = match request {
         ControlRequest::Pause => ("pause", "paused"),
         ControlRequest::Cancel => ("cancel", "canceled"),
+    };
+    let mut requests = match RequestFile::open(dir) {
+        Ok(requests) => requests,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let _ = writeln!(
+                err,
+                "[ERROR] The run of project '{project_id}' ended just now; nothing was \
+                 requested. Check with 'agentkit work status {project_id}'."
+            );
+            return ExitCode::GeneralError;
+        }
+        Err(e) => {
+            let _ = writeln!(
+                err,
+                "[ERROR] Could not leave the {verb} request in '{}': {e}",
+                dir.join(CONTROL_FILE).display()
+            );
+            return ExitCode::GeneralError;
+        }
     };
     let state = match WorkStore::open_read_only(dir) {
         Ok(state) => state,
@@ -3196,18 +3218,27 @@ fn request_live_run(
         );
         return ExitCode::GeneralError;
     }
-    if let Err(e) = control::write_request(dir, request) {
-        let _ = writeln!(
-            err,
-            "[ERROR] Could not leave the {verb} request in '{}': {e}",
-            dir.join(CONTROL_FILE).display()
-        );
-        return ExitCode::GeneralError;
-    }
+    let pending = match requests.leave(request) {
+        Ok(pending) => pending,
+        Err(e) => {
+            let _ = writeln!(
+                err,
+                "[ERROR] Could not leave the {verb} request in '{}': {e}",
+                dir.join(CONTROL_FILE).display()
+            );
+            return ExitCode::GeneralError;
+        }
+    };
+    let what = if pending == request {
+        format!("{verb} requested. Its attempts stop at their next step, then the run is {done}.")
+    } else {
+        "a cancel is already requested, so the run is canceled, not paused.".to_string()
+    };
     let _ = writeln!(
         out,
-        "Run '{run_id}' is running in another process: {verb} requested. Its attempts stop at \
-         their next step, then the run is {done}. Check with 'agentkit work status {project_id}'."
+        "Run '{run_id}' is running in another process: {what} Check with 'agentkit work status \
+         {project_id}'. If that process was killed, nothing reads the request: remove its stale \
+         'work.lock' and run the command again."
     );
     ExitCode::Success
 }
