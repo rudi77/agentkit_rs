@@ -712,7 +712,19 @@ sonst:
   running, stop one first. Shell IDs are never reused within a tool set.
   The table is shared by all clones of `CodingTools` (a sub-agent can poll its parent's
   server); when the last clone is dropped, still-running shells are killed. A hard
-  `process::exit` (second Ctrl-C, `--timeout` watchdog) skips that. Hooks and `--dry-run`
+  `process::exit` (second Ctrl-C, `--timeout` watchdog) skips that, so each shell's tree is
+  also tied to a lifeline (`src/coding/shells/lifeline.rs`) that the operating system closes
+  on any exit: a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` on Windows (it also
+  catches grandchildren whose parent already exited, which `taskkill /T` misses); on Unix a
+  guard process that starts first, leads the process group the shell joins, ignores catchable
+  signals and kills the group once agentkit's end of a socket pair closes. `shell_stop` cuts
+  the lifeline (the entry stays, with its output), and so does dropping an entry (eviction,
+  last clone), so a shell that exited but left `server &` running takes it along. Limits: on
+  Unix a descendant that leaves the process group (`setsid`) escapes, and a SIGKILL to the
+  group (`kill -KILL 0`) takes the guard with it; on Windows a forced exit in the moment
+  between `CreateProcess` and `AssignProcessToJobObject` leaves a suspended shell that ran no
+  code (closing that window needs a hand-written `CreateProcess` with
+  `PROC_THREAD_ATTRIBUTE_JOB_LIST`). Hooks and `--dry-run`
   treat the three tools like any other coding tool.
 - **Write sandbox for shell commands** (`src/sandbox.rs`, feature `sandbox`, opt-in with
   `--sandbox` or `AGENTKIT_SANDBOX=1`, Linux only, no Python counterpart, #87). Landlock lets

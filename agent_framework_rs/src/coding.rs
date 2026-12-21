@@ -2874,24 +2874,25 @@ fn drain<R: std::io::Read + Send + 'static>(
     (leser, puffer)
 }
 
-/// Beendet den Kindprozess SAMT seiner eigenen Kinder.
+/// Ends the child process TOGETHER WITH its own children.
 ///
-/// `Child::kill` allein erwischt nur bash/powershell: ein darunter laufender
-/// Build oder Testlauf lief nach Timeout oder Stop-Knopf einfach weiter (#23).
-/// Unter Unix steht das Kind deshalb in einer eigenen Prozessgruppe (siehe
-/// [`run_with_timeout`]) und die ganze Gruppe bekommt SIGKILL — über das
-/// `kill`-Programm, weil `std` keinen Gruppen-Kill kennt und dafür keine
-/// Abhängigkeit dazukommen soll. Fehlt `kill` (Minimal-Container), bleibt es
-/// beim alten Verhalten; das folgende `Child::kill` läuft in jedem Fall.
+/// `Child::kill` alone only hits bash/powershell: a build or test run below it
+/// kept running after a timeout or the stop button (#23). On Unix the child
+/// therefore sits in its own process group (see [`run_with_timeout`]) and the
+/// whole group gets SIGKILL, through the `kill` program, because `std` has no
+/// group kill and no dependency should be added for it. Without `kill`
+/// (minimal container) the old behaviour stays; the `Child::kill` that follows
+/// runs in any case.
 ///
-/// Unter Windows übernimmt das `taskkill /T`: es folgt der Eltern-Kind-Kette
-/// vom Kind abwärts. Ein Enkel, dessen Elternprozess schon beendet ist, hängt
-/// nicht mehr an dieser Kette und läuft weiter — das träfe erst ein Job Object.
+/// On Windows `taskkill /T` does this: it follows the parent-child chain down
+/// from the child. A grandchild whose parent already exited is no longer on
+/// that chain and keeps running. Background shells therefore also run in a
+/// Job Object (`shells::lifeline`), which catches those too.
 fn kill_tree(child: &mut std::process::Child) {
     #[cfg(windows)]
     {
-        // Vor `Child::kill`: ist das Kind erst weg, findet `taskkill` von
-        // seiner PID aus keine Kinder mehr.
+        // Before `Child::kill`: once the child is gone, `taskkill` finds no
+        // children from its PID any more.
         let _ = Command::new("taskkill")
             .args(["/T", "/F", "/PID", &child.id().to_string()])
             .stdin(std::process::Stdio::null())
@@ -2917,6 +2918,13 @@ fn kill_tree(child: &mut std::process::Child) {
 /// Starts a shell child the way every agent-run command is started: no
 /// inherited stdin, piped stdout/stderr, its own process group on Unix.
 fn spawn_piped(cmd: &mut Command) -> Result<std::process::Child, String> {
+    piped(cmd);
+    cmd.spawn().map_err(|e| e.to_string())
+}
+
+/// The setup of [`spawn_piped`] without the spawn, so a caller can still
+/// change the process group (background shells join their guard's group).
+fn piped(cmd: &mut Command) {
     // No inherited stdin: in ACP/MCP server mode that is the protocol pipe, so
     // the child could steal JSON-RPC bytes from it, and PowerShell with
     // redirected stdin waits after `-Command` for an EOF that never comes.
@@ -2928,7 +2936,6 @@ fn spawn_piped(cmd: &mut Command) -> Result<std::process::Child, String> {
     // the stop button (`cancel`) that the Ctrl-C handler sets.
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(cmd, 0);
-    cmd.spawn().map_err(|e| e.to_string())
 }
 
 /// Führt ein Kommando mit Timeout und kooperativem Abbruch aus.
