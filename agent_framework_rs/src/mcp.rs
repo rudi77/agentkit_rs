@@ -7,8 +7,9 @@
 //!
 //! A stdio session has no lock around a request: `Inner::rpc` only waits for its own
 //! reply, which the reader thread routes by `id`, so threads can have several
-//! requests in flight at one server. The server's own requests and notifications
-//! are dropped unanswered, so the tool list stays as loaded at connect.
+//! requests in flight at one server. The server's own requests get a reply
+//! (`ping` a result, everything else `-32601`, see `server_request_reply`);
+//! its notifications are dropped, so the tool list stays as loaded at connect.
 
 use crate::agent::{Agent, Cancel, RunHandle};
 use crate::jsonrpc::{self, Peer, RpcError};
@@ -199,9 +200,15 @@ const TIMEOUT_MARKER: &str = "MCP-Timeout";
 /// `ping` gets an empty result (MCP spec, basic utilities). The client offers
 /// no other capability (no roots, sampling, elicitation), so every other
 /// request gets JSON-RPC `-32601`; without a reply the server would wait for
-/// its own deadline. A notification (no `id`) gets no reply.
+/// its own deadline. A notification (no `id`) gets no reply, nor does a line
+/// that is no JSON-RPC 2.0 request (a server logging JSON on stdout).
 fn server_request_reply(msg: &Value) -> Option<Value> {
-    let id = msg.get("id")?;
+    let id = msg
+        .get("id")
+        .filter(|id| id.is_number() || id.is_string())?;
+    if msg["jsonrpc"] != "2.0" {
+        return None;
+    }
     Some(if msg["method"] == "ping" {
         jsonrpc::result_msg(id, json!({}))
     } else {
@@ -2010,8 +2017,9 @@ read -r l; printf '{"jsonrpc":"2.0","id":2,"result":"richtig"}\n'"#,
     }
 
     /// A request of the server to the client (`method` AND `id`) that the
-    /// client does not serve gets `-32601` at once: in the server's record the
-    /// reply stands between the client's two requests.
+    /// client does not serve gets `-32601`: the server reads the reply and the
+    /// client's second request, in either order (the reply has a writer thread
+    /// of its own).
     #[test]
     #[cfg(unix)]
     fn server_request_gets_method_not_found() {
@@ -2035,25 +2043,32 @@ printf '{{"jsonrpc":"2.0","id":2,"result":"zwei"}}\n'"#,
         let empfangen = std::fs::read_to_string(&datei).unwrap();
         std::fs::remove_file(&datei).ok();
         assert_eq!(
-            empfangen,
-            concat!(
+            first_then_sorted(&empfangen),
+            [
                 r#"{"id":1,"jsonrpc":"2.0","method":"a","params":{}}"#,
-                "\n",
                 r#"{"error":{"code":-32601,"message":"Method not found"},"id":99,"jsonrpc":"2.0"}"#,
-                "\n",
                 r#"{"id":2,"jsonrpc":"2.0","method":"b","params":{}}"#,
-                "\n",
-            )
+            ]
         );
     }
 
+    /// The lines of a server record: the first in place, the rest sorted,
+    /// because replies to the server have a writer thread of their own and may
+    /// pass a later request of the client.
+    #[cfg(unix)]
+    fn first_then_sorted(record: &str) -> Vec<&str> {
+        let mut lines: Vec<&str> = record.lines().collect();
+        lines[1..].sort_unstable();
+        lines
+    }
+
     /// `ping` gets an empty result, an unknown request with a string id gets
-    /// `-32601` with that id, a notification gets nothing: the server reads
-    /// exactly two replies before the client's next request.
+    /// `-32601` with that id, a notification gets nothing: besides the client's
+    /// next request the server reads exactly two replies.
     #[test]
     #[cfg(unix)]
     fn server_ping_and_requests_are_answered_notifications_are_not() {
-        let datei = mitschnitt_datei("server_ping");
+        let record = mitschnitt_datei("server_ping");
         let inner = fake_server(&format!(
             r#"read -r l; printf '%s\n' "$l" >> '{p}'
 printf '{{"jsonrpc":"2.0","method":"notifications/message","params":{{}}}}\n{{"jsonrpc":"2.0","id":7,"method":"ping"}}\n{{"jsonrpc":"2.0","id":"s-1","method":"sampling/createMessage","params":{{}}}}\n{{"jsonrpc":"2.0","id":1,"result":"eins"}}\n'
@@ -2061,7 +2076,7 @@ read -r l; printf '%s\n' "$l" >> '{p}'
 read -r l; printf '%s\n' "$l" >> '{p}'
 read -r l; printf '%s\n' "$l" >> '{p}'
 printf '{{"jsonrpc":"2.0","id":2,"result":"zwei"}}\n'"#,
-            p = datei.display()
+            p = record.display()
         ));
         assert_eq!(
             inner.rpc("a", json!({}), Duration::from_secs(10)).unwrap(),
@@ -2071,20 +2086,16 @@ printf '{{"jsonrpc":"2.0","id":2,"result":"zwei"}}\n'"#,
             inner.rpc("b", json!({}), Duration::from_secs(10)).unwrap(),
             "zwei"
         );
-        let empfangen = std::fs::read_to_string(&datei).unwrap();
-        std::fs::remove_file(&datei).ok();
+        let received = std::fs::read_to_string(&record).unwrap();
+        std::fs::remove_file(&record).ok();
         assert_eq!(
-            empfangen,
-            concat!(
+            first_then_sorted(&received),
+            [
                 r#"{"id":1,"jsonrpc":"2.0","method":"a","params":{}}"#,
-                "\n",
-                r#"{"id":7,"jsonrpc":"2.0","result":{}}"#,
-                "\n",
                 r#"{"error":{"code":-32601,"message":"Method not found"},"id":"s-1","jsonrpc":"2.0"}"#,
-                "\n",
                 r#"{"id":2,"jsonrpc":"2.0","method":"b","params":{}}"#,
-                "\n",
-            )
+                r#"{"id":7,"jsonrpc":"2.0","result":{}}"#,
+            ]
         );
     }
 
@@ -2107,6 +2118,20 @@ printf '{{"jsonrpc":"2.0","id":2,"result":"zwei"}}\n'"#,
                     "error": {"code": -32601, "message": "Method not found"}
                 }))
             );
+        }
+    }
+
+    /// A line without the JSON-RPC 2.0 envelope or with an id that is neither
+    /// number nor string is no request: a server logging JSON gets no reply.
+    #[test]
+    fn server_request_reply_ignores_lines_without_the_envelope() {
+        for msg in [
+            json!({"id": 5, "method": "ping"}),
+            json!({"jsonrpc": "1.0", "id": 5, "method": "ping"}),
+            json!({"jsonrpc": "2.0", "id": null, "method": "ping"}),
+            json!({"jsonrpc": "2.0", "id": {"n": 1}, "method": "roots/list"}),
+        ] {
+            assert_eq!(server_request_reply(&msg), None, "{msg}");
         }
     }
 

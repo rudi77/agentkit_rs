@@ -13,8 +13,8 @@ use crate::agent::{stopped, Cancel};
 use std::collections::HashMap;
 use std::io::{self, BufRead, Read, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::sync::mpsc::{channel, RecvTimeoutError, Sender, SyncSender};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::mpsc::{channel, sync_channel, RecvTimeoutError, Sender, SyncSender};
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::{json, Value};
@@ -74,9 +74,9 @@ type Writer = Mutex<Option<Box<dyn Write + Send>>>;
 /// Die eine Seite einer JSON-RPC-Leitung: schreibt (unter einem Lock, weil
 /// mehrere Threads senden dürfen) und stellt eigene Anfragen.
 pub(crate) struct Peer {
-    /// `None` once [`Peer::close`] dropped the writer. An answering reader
-    /// holds only a [`Weak`] to it, so dropping the `Peer` still closes the
-    /// line.
+    /// `None` once [`Peer::close`] dropped the writer. The reply thread of an
+    /// answering reader holds only a [`std::sync::Weak`] to it, so dropping the
+    /// `Peer` still closes the line.
     out: Arc<Writer>,
     next_id: AtomicU64,
     /// Geteilt mit dem Lese-Thread — nur das, nicht der ganze `Peer`: hielte
@@ -257,22 +257,35 @@ fn spawn_reader_limited(
     spawn_reader_with(input, peer, inbound.map(Inbound::Queue), max_line);
 }
 
-/// Like [`spawn_reader`], but the reader answers requests of the other side
-/// itself: `answer` builds the reply (`None` = no reply, as for a
-/// notification), written through the same writer the own requests use.
-/// Answering on the reader thread keeps the order on the wire: the reply is
-/// out before any later line of the other side is handled. The write waits
-/// for an in-flight request write (writer lock only, never the waiters lock).
+/// Replies that wait for the writer at most. A full queue drops the reply:
+/// the other side is then not reading its input anyway.
+const REPLY_QUEUE: usize = 64;
+
+/// Like [`spawn_reader`], but requests of the other side are answered: `answer`
+/// builds the reply (`None` = no reply, as for a notification). A thread of its
+/// own writes the replies through the writer the own requests use, so the
+/// reader never blocks on a write: a peer that writes a large response before
+/// it reads its input again still gets that response read. Hence a reply may
+/// reach the wire after a later own request. The reply thread holds the writer
+/// only while it writes, so dropping the `Peer` still closes the line.
 pub(crate) fn spawn_answering_reader(
     input: impl BufRead + Send + 'static,
     peer: &Peer,
     answer: fn(&Value) -> Option<Value>,
 ) {
     let out = Arc::downgrade(&peer.out);
+    let (replies, queue) = sync_channel::<Value>(REPLY_QUEUE);
+    std::thread::spawn(move || {
+        for reply in queue {
+            let Some(out) = out.upgrade() else { break };
+            // A failed write shows up for the own requests too.
+            let _ = send_on(&out, &reply);
+        }
+    });
     spawn_reader_with(
         input,
         peer,
-        Some(Inbound::Answer(out, answer)),
+        Some(Inbound::Answer(replies, answer)),
         MAX_LINE_BYTES,
     );
 }
@@ -281,8 +294,8 @@ pub(crate) fn spawn_answering_reader(
 enum Inbound {
     /// To a thread of the caller.
     Queue(SyncSender<Value>),
-    /// Answered on the reader thread through the writer of the `Peer`.
-    Answer(Weak<Writer>, fn(&Value) -> Option<Value>),
+    /// Answered by `answer`; the reply goes to the reply thread, never blocking.
+    Answer(SyncSender<Value>, fn(&Value) -> Option<Value>),
 }
 
 fn spawn_reader_with(
@@ -336,10 +349,9 @@ fn spawn_reader_with(
                         break;
                     }
                 }
-                Some(Inbound::Answer(out, answer)) => {
-                    if let (Some(reply), Some(out)) = (answer(&msg), out.upgrade()) {
-                        // A failed write shows up for the own requests too.
-                        let _ = send_on(&out, &reply);
+                Some(Inbound::Answer(replies, answer)) => {
+                    if let Some(reply) = answer(&msg) {
+                        let _ = replies.try_send(reply);
                     }
                 }
                 None => {}
@@ -653,6 +665,65 @@ mod tests {
             .collect();
         assert_eq!(seen, [0, 1, 2, 3, 4, 5]);
         assert_eq!(wartend.join().unwrap(), Ok(json!("ok")));
+    }
+
+    /// Output whose reply lines (they carry `result`) block until the test
+    /// releases them, like a full pipe the other side does not read.
+    struct GatedReplies {
+        gate: Receiver<()>,
+        lines: Sender<Value>,
+        buf: Vec<u8>,
+    }
+    impl Write for GatedReplies {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            self.buf.extend_from_slice(buf);
+            while let Some(pos) = self.buf.iter().position(|b| *b == b'\n') {
+                let line: Value = serde_json::from_slice(&self.buf[..=pos]).unwrap();
+                self.buf.drain(..=pos);
+                if line.get("result").is_some() {
+                    let _ = self.gate.recv();
+                }
+                let _ = self.lines.send(line);
+            }
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A reply write that blocks never stops the reader: the response to the
+    /// own request behind the answered request is still delivered, and the
+    /// reply follows once the output drains.
+    #[test]
+    fn blocked_reply_write_does_not_stop_the_reader() {
+        let (input_tx, input_rx) = channel();
+        let (lines_tx, lines) = channel();
+        let (release, gate) = channel();
+        let peer = Arc::new(Peer::new(GatedReplies {
+            gate,
+            lines: lines_tx,
+            buf: Vec::new(),
+        }));
+        spawn_answering_reader(BufReader::new(Kanal(input_rx, Vec::new())), &peer, |msg| {
+            Some(result_msg(&msg["id"], json!({})))
+        });
+        let caller = peer.clone();
+        let call = std::thread::spawn(move || {
+            caller.request("a", json!({}), Some(Duration::from_secs(10)))
+        });
+        let request = lines.recv_timeout(Duration::from_secs(10)).unwrap();
+
+        let mut input = zeile(json!({"jsonrpc": "2.0", "id": 7, "method": "ping"}));
+        input.extend(zeile(result_msg(&request["id"], json!("ok"))));
+        input_tx.send(input).unwrap();
+        assert_eq!(call.join().unwrap(), Ok(json!("ok")));
+
+        release.send(()).unwrap();
+        assert_eq!(
+            lines.recv_timeout(Duration::from_secs(10)).unwrap(),
+            result_msg(&json!(7), json!({}))
+        );
     }
 
     #[test]
