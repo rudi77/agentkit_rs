@@ -676,13 +676,15 @@ only when asked. Resource URIs go to the server, including `file:` URIs.
 With no arguments the tool lists resources on all enabled servers that offer
 them. Use `{"server":"docs"}` to narrow the list and
 `{"server":"docs","uri":"mem://guide"}` to read a document. The server name
-is optional for a read when only one server offers resources. The tool shows
-at most 16,000 characters and marks truncated results. For binary files it
-reports the URI, type and size.
+is optional for a read when only one server offers resources. The tool rejects
+unknown arguments before contacting any server. It shows at most 16,000
+characters, including for errors, and marks truncated results. For binary files
+it reports the URI, type and size. With managed context, resource text stays
+in the tool result even for long documents.
 
 The server's `"tools"` list controls its own tools. To turn off its resources
 as well, use `/mcp off docs`. If you select tools with `--tools`, include
-`mcp_resource` to keep resource access.
+`mcp_resource` to keep resource access for the agent and its delegates.
 
 ### Tool-Filter: nur einen Teil der Werkzeuge eines Servers laden
 

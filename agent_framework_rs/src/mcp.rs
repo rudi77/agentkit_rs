@@ -51,9 +51,19 @@ use std::time::Duration;
 
 /// Name of the tool that lists and reads MCP resources. Registered by
 /// [`McpHub::register_enabled_for_run`] when an enabled server announces the
-/// `resources` capability. The managed context (feature `ctxman`) keeps its
-/// longer results as segments of the kind of the same name.
+/// `resources` capability and the agent's tool selection permits it.
 pub const RESOURCE_TOOL: &str = "mcp_resource";
+
+// A stdio request writes synchronously before the reply timeout starts.
+// Leave room for the JSON-RPC envelope in a small pipe, even after escaping.
+const MAX_STDIO_CURSOR_BYTES: usize = 2048;
+
+fn stdio_cursor_fits(cursor: &str) -> bool {
+    // Exclude the two JSON string quotes. Check the raw size first so we
+    // never serialize a large server-supplied value just to reject it.
+    cursor.len() <= MAX_STDIO_CURSOR_BYTES
+        && serde_json::to_string(cursor).unwrap().len() <= MAX_STDIO_CURSOR_BYTES + 2
+}
 
 /// Render MCP blocks in order without passing binary payloads to the model.
 fn mcp_block(block: &Value) -> String {
@@ -454,7 +464,7 @@ impl Inner {
         cancel: Option<&Cancel>,
     ) -> Result<Vec<Value>, String> {
         let mut items = Vec::new();
-        self.list(kind, timeout, cancel, |item| {
+        self.list(kind, timeout, cancel, |item, _| {
             items.push(item);
             true
         })?;
@@ -463,12 +473,13 @@ impl Inner {
 
     /// Opaque cursors belong to one session. All pages share a deadline,
     /// and a bounded consumer can stop before requesting another page.
+    /// The visitor's second argument signals an advertised continuation.
     fn list(
         &self,
         kind: &str,
         timeout: Duration,
         cancel: Option<&Cancel>,
-        mut visit: impl FnMut(Value) -> bool,
+        mut visit: impl FnMut(Value, bool) -> bool,
     ) -> Result<(), String> {
         let method = format!("{kind}/list");
         let start = std::time::Instant::now();
@@ -482,12 +493,13 @@ impl Inner {
                 return Err(CANCELLED.into());
             }
             let mut page = self.rpc_with_cancel(&method, params, remaining, cancel)?;
+            let has_next_page = !page["nextCursor"].is_null();
             let batch = page
                 .get_mut(kind)
                 .and_then(Value::as_array_mut)
                 .ok_or_else(|| format!("MCP {method}: expected a {kind} array"))?;
             for item in batch.drain(..) {
-                if !visit(item) {
+                if !visit(item, has_next_page) {
                     return Ok(());
                 }
             }
@@ -496,6 +508,11 @@ impl Inner {
                 Some(Value::String(cursor)) => cursor,
                 _ => return Err(format!("MCP {method}: invalid nextCursor")),
             };
+            if matches!(self, Inner::Stdio(_)) && !stdio_cursor_fits(cursor) {
+                return Err(format!(
+                    "MCP {method}: nextCursor exceeds {MAX_STDIO_CURSOR_BYTES} encoded bytes"
+                ));
+            }
             if !seen.insert(cursor.clone()) {
                 return Err(format!("MCP {method}: repeated nextCursor"));
             }
@@ -792,13 +809,14 @@ struct Link {
     /// Restarts started so far. Outside `state`, so an error message can read
     /// it while another call holds the lock for a restart.
     restarts: AtomicU32,
+    /// Registration must not wait for a restart approval while building a
+    /// delegate's registry. Publish the last completed handshake separately.
+    resources: AtomicBool,
     state: Mutex<LinkState>,
 }
 
 struct LinkState {
     session: Arc<Inner>,
-    /// A replacement session may no longer support resource requests.
-    resources: bool,
     /// Tool definitions the server offered at its latest restart, by name;
     /// `None` before the first one. The registered tools stay as loaded at
     /// connect (no `list_changed` handling), so a call to a tool that vanished
@@ -842,9 +860,9 @@ impl Link {
             connected: by_name(tools),
             approve: Mutex::new(None),
             restarts: AtomicU32::new(0),
+            resources: AtomicBool::new(resources),
             state: Mutex::new(LinkState {
                 session: Arc::new(session),
-                resources,
                 offered: None,
             }),
         }
@@ -944,7 +962,7 @@ impl Link {
         if stopped(cancel) {
             return Err(CANCELLED.to_string());
         }
-        if matches!(operation, Operation::Resources) && !state.resources {
+        if matches!(operation, Operation::Resources) && !self.resources.load(Ordering::Relaxed) {
             return Err(format!(
                 "MCP server '{}' does not offer resources",
                 self.label
@@ -1016,7 +1034,7 @@ impl Link {
             }
         })?;
         state.session = Arc::new(session);
-        state.resources = resources;
+        self.resources.store(resources, Ordering::Relaxed);
         state.offered = Some(by_name(&tools));
         Ok(())
     }
@@ -1049,6 +1067,10 @@ pub struct MCPClient {
 }
 
 impl MCPClient {
+    fn offers_resources(&self) -> bool {
+        self.link.resources.load(Ordering::Relaxed)
+    }
+
     /// Starts the server process and runs the protocol handshake.
     pub fn connect(
         command: &str,
@@ -1161,7 +1183,7 @@ impl MCPClient {
 
     /// Registers the selected tools without an agent run context.
     pub fn register(&self, registry: &mut ToolRegistry, prefix: &str, keep: &BTreeSet<String>) {
-        self.register_for_run(registry, prefix, keep, None);
+        self.register_for_run(registry, prefix, keep, None, None);
     }
 
     fn register_for_run(
@@ -1169,11 +1191,16 @@ impl MCPClient {
         registry: &mut ToolRegistry,
         prefix: &str,
         keep: &BTreeSet<String>,
+        filter: Option<&ToolFilter>,
         run: Option<&RunHandle>,
     ) {
         for t in &self.tools {
             let name = tool_name(t).to_string();
             if !keep.contains(&name) || !fits_function_name(prefix, &name) {
+                continue;
+            }
+            let registered_name = format!("{prefix}{name}");
+            if filter.is_some_and(|allow| !allow(&registered_name)) {
                 continue;
             }
             let description = t
@@ -1189,7 +1216,7 @@ impl MCPClient {
             let server_name = name.clone();
             let run = run.cloned();
             registry.add(
-                &format!("{prefix}{name}"),
+                &registered_name,
                 &description,
                 parameters,
                 move |args: Value| {
@@ -1200,7 +1227,7 @@ impl MCPClient {
                 },
             );
             if let Some(effect) = declared_effect(t) {
-                registry.declare(&format!("{prefix}{name}"), effect);
+                registry.declare(&registered_name, effect);
             }
         }
     }
@@ -1579,9 +1606,8 @@ pub struct McpRetry {
     /// From [`McpHub::retry_before_run`]: its tools are there for the run
     /// that starts now, not only from the next turn.
     pub before_run: bool,
-    /// How many of its tools the agent gets after the rewire: its `tools`
-    /// allowlist and the hub's tool filter ([`McpHub::retain_tools`]) applied.
-    /// 0 unless connected and switched on.
+    /// Available tools after filtering, including the shared [`RESOURCE_TOOL`]
+    /// when this server contributes resources. Zero unless connected and on.
     pub tools: usize,
 }
 
@@ -1667,6 +1693,22 @@ impl McpServer {
     pub fn active_tool_count(&self) -> usize {
         self.active_tools.lock().unwrap().len()
     }
+
+    fn available_tool_count(&self, filter: Option<&ToolFilter>) -> usize {
+        let allowed = |name: &str| filter.map_or(true, |keep| keep(name));
+        let prefix = mcp_prefix(self.name());
+        let active = self.active_tools.lock().unwrap().clone();
+        let tools = active
+            .iter()
+            .filter(|t| allowed(&format!("{prefix}{t}")))
+            .count();
+        tools
+            + usize::from(
+                allowed(RESOURCE_TOOL)
+                    && self.connection().is_some_and(MCPClient::offers_resources),
+            )
+    }
+
     fn set(&self, on: bool) {
         self.enabled.store(on, Ordering::Relaxed);
     }
@@ -2010,27 +2052,33 @@ impl McpHub {
 
     /// Register the enabled tools with the handle of the agent that will run
     /// them. Its active cancellation flag can interrupt a stdio reply wait.
-    /// Enabled servers that announce the `resources` capability add
-    /// [`RESOURCE_TOOL`], independent of their `tools` allowlist.
+    /// The hub filter also applies to newly built delegate registries.
+    /// [`RESOURCE_TOOL`] is independent of each server's `tools` allowlist.
     pub fn register_enabled_for_run(&self, reg: &mut ToolRegistry, run: Option<&RunHandle>) {
         let vorher = reg.names();
+        let filter = self.tool_filter.lock().unwrap().clone();
+        let allow_resources =
+            !reg.has(RESOURCE_TOOL) && filter.as_ref().map_or(true, |keep| keep(RESOURCE_TOOL));
         let mut with_resources = Vec::new();
         for s in &self.servers {
             if s.is_enabled() {
                 if let Some(c) = s.connection() {
-                    let aktiv = s.active_tools.lock().unwrap();
-                    c.register_for_run(reg, &mcp_prefix(&s.spec.name), &aktiv, run);
-                    if c.handshake.offers_resources() {
+                    // A host-supplied filter may itself query the active tools.
+                    let active = s.active_tools.lock().unwrap().clone();
+                    c.register_for_run(
+                        reg,
+                        &mcp_prefix(&s.spec.name),
+                        &active,
+                        filter.as_ref(),
+                        run,
+                    );
+                    if allow_resources && c.offers_resources() {
                         with_resources.push((s.spec.name.clone(), c.link.clone()));
                     }
                 }
             }
         }
-        if !vorher.iter().any(|name| name == RESOURCE_TOOL) {
-            resource::register(reg, with_resources, run);
-        }
-        // Der Zuhörer hängt an den gerade registrierten Tools — und damit an
-        // jeder Registry, die aus diesem Hub entsteht, auch nach `rewire`.
+        resource::register(reg, with_resources, run);
         if let Some(listener) = self.result_listener.lock().unwrap().clone() {
             listen_to_new_tools(reg, &vorher, &listener);
         }
@@ -2061,12 +2109,10 @@ impl McpHub {
     /// Server-Tools — die kanonische Toggle-Operation für REPL/TUI.
     pub fn rewire(&self, agent: &mut Agent, base: &ToolRegistry) {
         let mut reg = base.clone();
-        self.register_enabled_for_run(&mut reg, Some(&agent.run_handle()));
-        // Vor der Dry-Run-Sperre: das Ergebnis ist dasselbe (die Sperre behält
-        // jeden Namen), so wird aber nur gesperrt, was bleibt.
         if let Some(keep) = self.tool_filter.lock().unwrap().clone() {
             reg.retain(|n| keep(n));
         }
+        self.register_enabled_for_run(&mut reg, Some(&agent.run_handle()));
         // Die Basis ist schon gesperrt, die eben eingeklinkten MCP-Tools nicht.
         // Erneutes Sperren ändert an bereits gesperrten Tools nichts.
         if self.dry_run.load(Ordering::Relaxed) {
@@ -2192,17 +2238,7 @@ impl McpHub {
             .map(|(s, outcome)| McpRetry {
                 server: s.name().to_string(),
                 tools: match outcome {
-                    Ok(true) => s
-                        .active_tools
-                        .lock()
-                        .unwrap()
-                        .iter()
-                        .filter(|t| {
-                            filter.as_ref().map_or(true, |keep| {
-                                keep(&format!("{}{t}", mcp_prefix(&s.spec.name)))
-                            })
-                        })
-                        .count(),
+                    Ok(true) => s.available_tool_count(filter.as_ref()),
                     _ => 0,
                 },
                 outcome,
@@ -2220,12 +2256,8 @@ impl McpHub {
         self.dry_run.store(true, Ordering::Relaxed);
     }
 
-    /// Lässt jedes künftige [`rewire`] nur die Tools behalten, für die `keep`
-    /// `true` liefert — die `--tools`-Auswahl, die das Frontend beim Start auf
-    /// Agent und Basis anwendet. Die Basis enthält keine MCP-Tools; ohne den
-    /// Filter brächte das erste Umschalten alle Tools der aktiven Server zurück.
-    /// Das Frontend übergibt dieselbe Entscheidung, die es selbst anwendet, damit
-    /// es keine zweite Kopie der Regeln gibt.
+    /// Apply the frontend's `--tools` selection to future MCP registrations,
+    /// including delegated agents. [`Self::rewire`] also filters the base registry.
     pub fn retain_tools(&self, keep: impl Fn(&str) -> bool + Send + Sync + 'static) {
         *self.tool_filter.lock().unwrap() = Some(Arc::new(keep));
     }
@@ -4589,6 +4621,37 @@ done"#;
         assert!(client.link.approve.lock().unwrap().is_some());
     }
 
+    #[test]
+    fn stdio_cursor_limit_counts_encoded_bytes_before_the_next_write() {
+        assert!(stdio_cursor_fits(&"a".repeat(MAX_STDIO_CURSOR_BYTES)));
+        assert!(!stdio_cursor_fits(&"a".repeat(1024 * 1024)));
+        assert!(!stdio_cursor_fits(&"\0".repeat(400)));
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn stdio_resource_list_never_echoes_an_oversized_cursor() {
+        #[cfg(unix)]
+        let session = fake_server(
+            r#"read -r request
+printf '{"jsonrpc":"2.0","id":1,"result":{"resources":[],"nextCursor":"%01048576d"}}\n' 0
+read -r unexpected"#,
+        );
+        #[cfg(windows)]
+        let session = Launch {
+            command: "powershell".into(),
+            args: vec!["-NoProfile".into(), "-NonInteractive".into(), "-Command".into(),
+                r#"$null = [Console]::ReadLine()
+[Console]::WriteLine('{"jsonrpc":"2.0","id":1,"result":{"resources":[],"nextCursor":"' + ('x' * 1048576) + '"}}')
+$null = [Console]::ReadLine()"#.into()],
+            env: None,
+        }.spawn().unwrap();
+        let err = session
+            .list_all("resources", Duration::from_secs(10), None)
+            .unwrap_err();
+        assert!(err.contains("nextCursor exceeds"), "{err}");
+    }
+
     /// A URL server that announces `resources` (if `with_resources`) and
     /// offers `file:///guide.md` (text) and `file:///logo.png` (binary) on
     /// two pages; `resources/read` of anything else is a JSON-RPC error.
@@ -4781,8 +4844,20 @@ done"#;
     fn resource_tool_rejects_bad_selectors_before_contacting_servers() {
         let (url, log) = resource_server(true, false, String::new());
         let (_hub, reg) = resource_hub(&[("docs", &url)]);
+        let schema = reg
+            .schemas()
+            .unwrap()
+            .iter()
+            .find(|s| s["function"]["name"] == RESOURCE_TOOL)
+            .unwrap();
+        assert_eq!(
+            schema["function"]["parameters"]["additionalProperties"],
+            false
+        );
         for args in [
             json!(null),
+            json!({"sever":"docs"}),
+            json!({"server":"docs", "url":"mem:doc"}),
             json!({"uri":42}),
             json!({"server":""}),
             json!({"uri":" "}),
@@ -4791,6 +4866,112 @@ done"#;
         }
         assert_eq!(count(&log, "resources/list", ""), 0);
         assert_eq!(count(&log, "resources/read", ""), 0);
+    }
+
+    #[test]
+    #[cfg(feature = "mcp-http")]
+    fn delegated_registries_apply_the_hub_filter_only_to_mcp_tools() {
+        let (url, _) = resource_server(true, false, String::new());
+        let (hub, _) = resource_hub(&[("docs", &url)]);
+        hub.retain_tools(|name| name == "swarm");
+        let mut reg = ToolRegistry::new();
+        reg.add("local", "", json!({}), |_| Ok(String::new()));
+        hub.register_enabled_for_run(&mut reg, Some(&RunHandle::new()));
+        assert_eq!(reg.names(), ["local"]);
+        hub.retain_tools(|name| name == RESOURCE_TOOL);
+        hub.register_enabled_for_run(&mut reg, Some(&RunHandle::new()));
+        assert!(reg.has(RESOURCE_TOOL) && !reg.has("mcp__docs__echo"));
+    }
+
+    #[test]
+    #[cfg(feature = "mcp-http")]
+    fn retry_counts_resource_access_only_when_allowed() {
+        use crate::mcp_http::tests::{mock_server, Reply};
+        for allowed in [true, false] {
+            let first = AtomicBool::new(true);
+            let (url, _) = mock_server(move |seen| {
+                if first.swap(false, Ordering::SeqCst) {
+                    return Reply("503 Unavailable", vec![], String::new());
+                }
+                if seen.body["method"] == "notifications/initialized" {
+                    return Reply("202 Accepted", vec![], String::new());
+                }
+                Reply(
+                    "200 OK",
+                    vec![("Content-Type", "application/json".into())],
+                    json!({"jsonrpc":"2.0","id":seen.body["id"],
+                        "result":{"capabilities":{"resources":{}}}})
+                    .to_string(),
+                )
+            });
+            let (hub, _) = resource_hub(&[("docs", &url)]);
+            hub.retain_tools(move |name| allowed && name == RESOURCE_TOOL);
+            let retry = hub.retry(Some("docs")).unwrap().remove(0);
+            assert_eq!(retry.outcome, Ok(true));
+            assert_eq!(retry.tools, usize::from(allowed));
+            assert_eq!(retry.message().contains("next turn"), allowed);
+        }
+    }
+
+    #[test]
+    #[cfg(feature = "mcp-http")]
+    fn resource_tool_bounds_rpc_errors_but_the_client_keeps_the_details() {
+        use crate::mcp_http::tests::{mock_server, Reply};
+        let (url, _) = mock_server(|seen| {
+            let mut reply = json!({"jsonrpc":"2.0","id":seen.body["id"]});
+            match seen.body["method"].as_str().unwrap() {
+                "initialize" => reply["result"] = json!({"capabilities":{"resources":{}}}),
+                "notifications/initialized" => return Reply("202 Accepted", vec![], String::new()),
+                _ => {
+                    reply["error"] =
+                        json!({"code":-32002,"message":"missing","data":"📖".repeat(20_000)})
+                }
+            }
+            Reply(
+                "200 OK",
+                vec![("Content-Type", "application/json".into())],
+                reply.to_string(),
+            )
+        });
+        let (hub, reg) = resource_hub(&[("docs", &url)]);
+        for args in [json!({}), json!({"uri":"mem:doc"})] {
+            let error = reg.call(RESOURCE_TOOL, args).unwrap_err();
+            assert_eq!(error.chars().count(), crate::memory::TRUNCATE_LIMIT);
+            assert!(error.ends_with("📖\n…[truncated]"));
+        }
+        let client = hub.servers[0].connection().unwrap();
+        assert!(client
+            .read_resource("mem:doc")
+            .unwrap_err()
+            .contains(&"📖".repeat(20_000)));
+    }
+
+    #[test]
+    #[cfg(feature = "mcp-http")]
+    fn resource_list_stops_on_an_exactly_full_page() {
+        use crate::mcp_http::tests::{mock_server, Reply};
+        let (url, log) = mock_server(|seen| {
+            let overhead = "server 'docs':\n- \n…[truncated]".chars().count();
+            let result = match seen.body["method"].as_str().unwrap() {
+                "initialize" => json!({"capabilities":{"resources":{}}}),
+                "notifications/initialized" => return Reply("202 Accepted", vec![], String::new()),
+                "resources/list" if seen.body["params"]["cursor"].is_null() => json!({
+                    "resources":[{"uri":"x".repeat(crate::memory::TRUNCATE_LIMIT - overhead)}],
+                    "nextCursor":"more"
+                }),
+                _ => return Reply("500 Internal Server Error", vec![], String::new()),
+            };
+            Reply(
+                "200 OK",
+                vec![("Content-Type", "application/json".into())],
+                json!({"jsonrpc":"2.0","id":seen.body["id"],"result":result}).to_string(),
+            )
+        });
+        let (_hub, reg) = resource_hub(&[("docs", &url)]);
+        let text = reg.call(RESOURCE_TOOL, json!({})).unwrap();
+        assert_eq!(text.chars().count(), crate::memory::TRUNCATE_LIMIT);
+        assert!(text.ends_with("x\n…[truncated]"));
+        assert_eq!(count(&log, "resources/list", ""), 1);
     }
 
     #[test]
@@ -4846,17 +5027,27 @@ done"#;
             "resources/list" => Reply("404 Not Found", vec![], String::new()),
             other => panic!("unexpected {other}"),
         });
-        let (_hub, reg) = resource_hub(&[("docs", &url)]);
-        let ended = reg.call(RESOURCE_TOOL, json!({})).unwrap_err();
+        let (other, _) = resource_server(true, false, "remaining".into());
+        let (hub, reg) = resource_hub(&[("docs", &url), ("other", &other)]);
+        let ended = reg
+            .call(RESOURCE_TOOL, json!({"server":"docs"}))
+            .unwrap_err();
         assert!(ended.contains("ended the session"), "{ended}");
         assert_eq!(count(&log, "initialize", ""), 1);
         let err = reg
-            .call(RESOURCE_TOOL, json!({"uri":"mem:doc"}))
+            .call(RESOURCE_TOOL, json!({"server":"docs","uri":"mem:doc"}))
             .unwrap_err();
         assert!(err.contains("does not offer resources"), "{err}");
         assert_eq!(count(&log, "initialize", ""), 2);
         assert_eq!(count(&log, "resources/list", ""), 1);
         assert_eq!(count(&log, "resources/read", ""), 0);
+        let mut agent = Agent::builder(Arc::new(crate::testing::FakeLlm::new(vec![]))).build();
+        hub.rewire(&mut agent, &ToolRegistry::new());
+        let text = agent
+            .tools
+            .call(RESOURCE_TOOL, json!({"uri":"file:///guide.md"}))
+            .unwrap();
+        assert!(text.ends_with("remaining"));
     }
 
     #[test]

@@ -4057,9 +4057,8 @@ mod ctxman_integration {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// A long `mcp_resource` result becomes a refetchable segment of the
-    /// `mcp_resource` kind the default policy reserves for it; the pairing
-    /// stays intact.
+    /// Resource text must remain a result of the original tool call, even
+    /// above the threshold for splitting skills and sub-agent results.
     #[test]
     fn ctx_kind_mapping_for_mcp_resources() {
         let llm = Arc::new(FakeLlm::new(vec![
@@ -4088,19 +4087,19 @@ mod ctxman_integration {
         assert_eq!(agent.run("go"), "done");
 
         let seen = llm.seen_messages.lock().unwrap();
-        let second = serde_json::to_string(&seen[1]).unwrap();
-        assert!(second.contains("[mcp_resource —") && second.contains("RESOURCE-TEXT"));
-        assert!(
-            !second.contains("abgebrochen"),
-            "pairing was open: {second}"
+        let results: Vec<_> = seen[1]
+            .iter()
+            .filter(|m| m["tool_call_id"] == "c1")
+            .collect();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["role"], "tool");
+        assert_eq!(
+            results[0]["content"],
+            format!("RESOURCE-TEXT {}", "r".repeat(600))
         );
-        drop(seen);
-
-        let report = agentkit::context_report(&agent);
-        assert!(
-            report.segments.iter().any(|s| s.label == "MCP-Ressourcen"),
-            "mcp_resource segment missing"
-        );
+        assert!(seen[1]
+            .iter()
+            .all(|m| m["role"] == "tool" || !m.to_string().contains("RESOURCE-TEXT")));
     }
 
     /// `/compact` verdichtet auch bei aktivem ctxman auf Kommando — und meldet

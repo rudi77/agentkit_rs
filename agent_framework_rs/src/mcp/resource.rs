@@ -69,6 +69,7 @@ pub(super) fn register(
     let names: Vec<&str> = servers.iter().map(|(name, _)| name.as_str()).collect();
     let schema = json!({
         "type": "object",
+        "additionalProperties": false,
         "properties": {
             "server": {
                 "type": "string",
@@ -86,7 +87,12 @@ pub(super) fn register(
     reg.add(RESOURCE_TOOL, DESCRIPTION, schema, move |args: Value| {
         // Runs can change between calls on this registry.
         let cancel = run.as_ref().and_then(RunHandle::cancel);
-        answer(&servers, &args, cancel.as_ref())
+        answer(&servers, &args, cancel.as_ref()).map_err(|error| {
+            // Direct registry callers, including mcp-serve, bypass agent memory.
+            let mut output = Output::default();
+            output.push(&error);
+            output.text
+        })
     });
     reg.declare(RESOURCE_TOOL, ToolEffect::ReadOnly);
 }
@@ -106,8 +112,16 @@ fn answer(
     args: &Value,
     cancel: Option<&Cancel>,
 ) -> Result<String, String> {
-    if !args.is_object() {
+    let Some(fields) = args.as_object() else {
         return Err("Expected an object with optional `server` and `uri`".into());
+    };
+    if let Some(key) = fields
+        .keys()
+        .find(|k| !matches!(k.as_str(), "server" | "uri"))
+    {
+        return Err(format!(
+            "Unknown argument `{key}`. Expected only `server` and `uri`"
+        ));
     }
     let servers = match selector(args, "server")? {
         None => servers,
@@ -154,14 +168,25 @@ struct Output {
 }
 
 impl Output {
+    const MARKER: &'static str = "\n…[truncated]";
+
+    /// Check before a fetch as well as before appending a character. An
+    /// exact fit needs a marker only when there is more to fetch or append.
+    fn has_room(&mut self) -> bool {
+        if self.chars < TRUNCATE_LIMIT - Self::MARKER.chars().count() {
+            return true;
+        }
+        if !self.truncated {
+            self.text.push_str(Self::MARKER);
+            self.truncated = true;
+        }
+        false
+    }
+
     fn push(&mut self, line: &str) -> bool {
-        const MARKER: &str = "\n…[truncated]";
-        let limit = TRUNCATE_LIMIT - MARKER.chars().count();
         let separator = if self.text.is_empty() { "" } else { "\n" };
         for ch in separator.chars().chain(line.chars()) {
-            if self.chars == limit {
-                self.text.push_str(MARKER);
-                self.truncated = true;
+            if !self.has_room() {
                 return false;
             }
             self.text.push(ch);
@@ -177,14 +202,19 @@ fn list(
     output: &mut Output,
 ) -> Result<(), String> {
     for (name, link) in servers {
-        if !output.push(&format!("server '{name}':")) {
+        if !output.push(&format!("server '{name}':")) || !output.has_room() {
             break;
         }
         let start = output.text.len();
         let result = link.with_session(Operation::Resources, cancel, |session| {
-            session.list("resources", call_timeout(), cancel, |item| {
-                output.push(&list_line(&item))
-            })
+            session.list(
+                "resources",
+                call_timeout(),
+                cancel,
+                |item, has_next_page| {
+                    output.push(&list_line(&item)) && (!has_next_page || output.has_room())
+                },
+            )
         });
         match result {
             Err(err) if servers.len() == 1 || err == CANCELLED => return Err(err),

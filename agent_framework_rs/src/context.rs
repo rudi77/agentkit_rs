@@ -595,17 +595,16 @@ impl ManagedContext {
 
     /// Appends the result paired with the `tool_call` of the same ID.
     ///
-    /// For long successful results from `read_skill`, `task` and `mcp_resource`,
-    /// a small `tool_result` closes the pair (invariant I5). A separate segment
-    /// lets the policy evict skills and resources after their TTL because the
-    /// model can fetch them again. Expensive sub-agent results have no expiry.
+    /// Long successful `read_skill` and `task` results get a separate segment
+    /// with its own lifetime and a small paired `tool_result` (invariant I5).
+    /// Never split MCP resources this way. The extra segment has the user
+    /// role, which would give external content the authority of a user turn.
     pub fn add_tool_result(&self, tool_call_id: &str, tool_name: &str, content: &str) {
         let split =
             if content.chars().count() >= SPLIT_KIND_MIN_CHARS && !content.starts_with("ERROR") {
                 match tool_name {
                     "read_skill" => Some(("skill_content", true, "skill")),
                     "task" => Some(("task", false, "subagent")),
-                    crate::mcp::RESOURCE_TOOL => Some((crate::mcp::RESOURCE_TOOL, true, "mcp")),
                     _ => None,
                 }
             } else {

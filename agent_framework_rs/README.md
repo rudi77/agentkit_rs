@@ -1403,12 +1403,13 @@ der Rust-Port aus [`../ctxman_rs`](../ctxman_rs) das Kontext-Management
   Ohne das Flag übernimmt das Agent-LLM, und `compaction.model` in der Policy
   trägt dessen echtes Label (die irreführenden Beispielwerte der Spec-Vorlage —
   `"claude"`-Tokenizer, `"claude-haiku"`-Modell — werden nicht mehr geschrieben).
-- **Retention by content type.** For successful results of at least 400 characters,
-  ctxman keeps a small `tool_result` paired with the call and stores the content
-  separately. The default policy can evict `skill_content` after eight turns and
-  `mcp_resource` after three. The model can fetch either again. Sub-agent results
-  (`task`) have no expiry because they are expensive to reproduce. Hosts can use
-  `decision` for their own segments.
+- **Retention by content type.** For successful `read_skill` and `task` results
+  of at least 400 characters, ctxman keeps a small `tool_result` paired with the
+  call and stores the content separately. The default policy can evict
+  `skill_content` after eight turns. Sub-agent results (`task`) have no expiry
+  because they are expensive to reproduce. MCP resources stay in the paired
+  tool result at every size so the model sees external text as tool output.
+  Hosts can use `decision` for their own segments.
 
 ```bash
 cargo install --path ../agentkit_app --bin agentkit --features "pdf tui ctxman tiktoken"
@@ -1456,18 +1457,25 @@ No documents or catalogs are fetched at startup.
 | `{"server":"docs"}` | List just the resources from `docs`, including URIs and available metadata. |
 | `{"server":"docs","uri":"mem://guide"}` | Read the URI on `docs`. You can omit `server` if only one server offers resources. |
 
-The tool returns text in server order. For binary items it shows the URI, MIME
-type and decoded size. Lists and reads share the usual 16,000-character limit
-per result. A truncated result keeps the beginning and ends in `…[truncated]`.
+The tool rejects unknown arguments before contacting a server. It returns text
+in server order. For binary items it shows the URI, MIME type and decoded size.
+The 16,000-character limit applies to lists, reads and errors. A truncated
+result keeps the beginning and ends in `…[truncated]`.
 Listing stops fetching pages once the result fills up. To narrow a long list,
 specify a server. Dry runs and read-only roles can use the tool. A server's
 `"tools"` filter applies to its own tools. Use `/mcp off <name>` to remove that
-server's resources or omit `mcp_resource` from a `--tools` selection to hide the tool.
+server's resources or omit `mcp_resource` from a `--tools` selection to hide the
+tool from the agent and its delegates. After a reconnect, the hub uses the latest
+capabilities when it rebuilds a registry. Retry reports count the shared tool
+when the server provides resource access through it.
 
 For library callers, `MCPClient::list_resources()` returns the raw descriptors
 from all pages of `resources/list`. `MCPClient::read_resource(uri)` returns the
 raw `contents` array from `resources/read`, including base64 blobs. Both check
 the current session's resource capability and follow the restart rules below.
+For stdio, both tool and resource lists reject cursors longer than 2,048 bytes
+after JSON escaping, excluding the surrounding quotes. This prevents a server
+from forcing a large write to its input pipe on the next page request.
 Resource templates, subscriptions and `list_changed` notifications are unsupported.
 
 **Servers reached by URL** (Streamable HTTP) use `"url"` instead of `"command"`;
