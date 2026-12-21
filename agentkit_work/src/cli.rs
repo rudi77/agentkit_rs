@@ -400,8 +400,14 @@ Unterkommandos:
   'acceptance_criteria' guide the agent. Set 'verification' to require a
   separate check. Only verified items can promote claims automatically.
   'verification' accepts \"none\", {\"automated_tests\": \"<command>\"},
-  \"human_approval\" or \"independent_agent\". The last option creates a review
-  item with the 'reviewer' role after a successful attempt (see README).
+  \"human_approval\", \"independent_agent\", \"peer_review\" or
+  {\"composite\": [<check>, ...]}. \"independent_agent\" creates a review item
+  with the 'reviewer' role after a successful attempt. \"peer_review\" lets a
+  second, read-only agent review the result within the attempt; its answer
+  must end with 'VERDICT: APPROVED' or 'VERDICT: REJECTED', anything else
+  rejects. A composite runs automated_tests and peer_review checks in order,
+  and all must pass, e.g. {\"composite\": [{\"automated_tests\": \"cargo test\"},
+  \"peer_review\"]} (see README).
   If omitted, 'verification' uses '--verify-command' when set, otherwise
   \"none\". With \"none\", claims remain in the working graph.
   'executor' ist optional (Default \"single_agent\"): \"single_agent\" |
@@ -749,6 +755,11 @@ fn verification_policy_str(p: &VerificationPolicy) -> String {
         VerificationPolicy::HumanApproval => "human_approval".to_string(),
         VerificationPolicy::IndependentAgent => "independent_agent".to_string(),
         VerificationPolicy::AutomatedTests { command } => format!("automated_tests({command})"),
+        VerificationPolicy::PeerReview => "peer_review".to_string(),
+        VerificationPolicy::Composite(checks) => {
+            let parts: Vec<String> = checks.iter().map(verification_policy_str).collect();
+            format!("composite({})", parts.join(", "))
+        }
     }
 }
 
@@ -1286,18 +1297,24 @@ struct ItemFileEntry {
     executor: Option<ExecutorField>,
 }
 
-/// Wire-Form des `verification`-Feldes der `--items`-Datei: `"none"`,
-/// `{"automated_tests": "<befehl>"}` oder `"human_approval"`. Eigene,
-/// handgeschriebene Form statt direkt gegen [`VerificationPolicy`]s
-/// derive-Repräsentation zu deserialisieren (die verschachtelt
-/// `AutomatedTests` als `{"automated_tests": {"command": "…"}}`) — die
-/// Items-Datei ist eine Nutzerschnittstelle (dokumentiert im Hilfetext), das
-/// Journal-Format eine interne Repräsentation; beide dürfen auseinanderlaufen.
+/// Wire form of the `verification` field of the `--items` file: a name
+/// (`"none"`, `"human_approval"`, `"independent_agent"`, `"peer_review"`),
+/// `{"automated_tests": "<command>"}` or `{"composite": [<check>, …]}`. A
+/// hand-written form instead of deserializing against the derived
+/// representation of [`VerificationPolicy`] (which nests `AutomatedTests` as
+/// `{"automated_tests": {"command": "…"}}`): the items file is a user
+/// interface (documented in the help text), the journal format an internal
+/// representation; the two may diverge.
+///
+/// `deny_unknown_fields`: an object that names more than one form, e.g.
+/// `{"automated_tests": "…", "composite": […]}`, is an error. Untagged, it
+/// would otherwise match the first variant and silently drop the rest.
 #[derive(Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 enum VerificationField {
     Simple(String),
     AutomatedTests { automated_tests: String },
+    Composite { composite: Vec<VerificationField> },
 }
 
 /// Wandelt das optionale `verification`-Feld eines Items in eine
@@ -1318,10 +1335,28 @@ fn resolve_verification_policy(
         Some(VerificationField::Simple(s)) if s == "independent_agent" => {
             Ok(VerificationPolicy::IndependentAgent)
         }
+        Some(VerificationField::Simple(s)) if s == "peer_review" => {
+            Ok(VerificationPolicy::PeerReview)
+        }
         Some(VerificationField::Simple(s)) => Err(format!(
-            "unbekannter Wert für 'verification': '{s}' — erlaubt sind: \"none\", \
-             {{\"automated_tests\": \"<befehl>\"}}, \"human_approval\", \"independent_agent\""
+            "unknown value for 'verification': '{s}'; allowed: \"none\", \
+             {{\"automated_tests\": \"<command>\"}}, \"human_approval\", \
+             \"independent_agent\", \"peer_review\", {{\"composite\": [<check>, ...]}}"
         )),
+        Some(VerificationField::Composite { composite }) => {
+            let mut checks = Vec::with_capacity(composite.len());
+            for member in composite {
+                if matches!(member, VerificationField::Composite { .. }) {
+                    return Err("'verification.composite' cannot be nested".to_string());
+                }
+                checks.push(resolve_verification_policy(Some(member), fallback)?);
+            }
+            let policy = VerificationPolicy::Composite(checks);
+            policy
+                .validate()
+                .map_err(|e| format!("'verification': {e}"))?;
+            Ok(policy)
+        }
         Some(VerificationField::AutomatedTests { automated_tests }) => {
             let command = automated_tests.trim();
             if command.is_empty() {
@@ -2355,6 +2390,18 @@ fn cmd_status(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Exit
                     VerificationPolicy::IndependentAgent => format!(
                         "wartet auf ein automatisch angelegtes Prüf-Item (Kind 'review') — \
                          siehe 'agentkit work items {}'",
+                        project.id
+                    ),
+                    // Synchronous like `AutomatedTests`, but a peer review
+                    // can take minutes, and `status` reads the journal
+                    // without the run's lock: the check may be running right
+                    // now. Without a running `work run` it is the trace of a
+                    // crash or a stop during the check.
+                    VerificationPolicy::PeerReview | VerificationPolicy::Composite(_) => format!(
+                        "verification '{}' runs inside the attempt; if no 'agentkit work run' \
+                         is active, it was interrupted and 'agentkit work run/resume {}' \
+                         releases the item for a new attempt",
+                        verification_policy_str(&item.verification_policy),
                         project.id
                     ),
                     VerificationPolicy::None => "-".to_string(),

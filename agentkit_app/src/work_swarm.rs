@@ -35,7 +35,7 @@ use agentkit_swarm::{
 };
 use agentkit_work::{
     register_work_tools, AgentExecutor, AgentWorkPackage, CodingAgentExecutor, ExecutorKind,
-    WorkStore, WorkToolCtx,
+    PeerReviewRequest, WorkStore, WorkToolCtx,
 };
 
 /// Protokoll-Fragment für jedes Schwarm-Mitglied. Eigenständig statt aus
@@ -506,6 +506,16 @@ impl AgentExecutor for DispatchingExecutor {
     /// Weiterleitung griffe der ablehnende Default des Traits.
     fn approve_verify_command(&self, command: &str) -> Result<(), String> {
         self.single.approve_verify_command(command)
+    }
+
+    /// A peer review is always one single agent, also for a swarm item:
+    /// without this forwarding the refusing default of the trait would apply.
+    fn peer_review(
+        &self,
+        req: &PeerReviewRequest,
+        on_event: &mut dyn FnMut(&AgentEvent),
+    ) -> Result<String, String> {
+        self.single.peer_review(req, on_event)
     }
 }
 

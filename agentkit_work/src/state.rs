@@ -166,6 +166,9 @@ impl WorkState {
                         item.id
                     )));
                 }
+                item.verification_policy
+                    .validate()
+                    .map_err(|e| WorkError::Invalid(format!("Work Item '{}': {e}", item.id)))?;
                 // A tombstone is never a dependency: the new item would wait
                 // forever on an ID that never completes. The loaders refuse it
                 // already (`validate_dependencies`); this keeps the journal
