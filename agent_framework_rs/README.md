@@ -361,8 +361,14 @@ sonst:
 - **Persistent `/undo` checkpoints, opt-in** (`CodingTools::persist_checkpoints`,
   `src/coding/checkpoint_store.rs`, no Python counterpart; decided on #88). With
   `"persist_undo": true` in `config.json` and a session, REPL and TUI also keep the undo
-  stack in `<config_dir>/checkpoints/<project>/<session>/` (owner-only on unix, never in
-  the workspace), one JSON file per entry, written via temp file + rename. The in-memory
+  stack in `<config_dir>/checkpoints/<project>/<session file name>/` (owner-only on unix,
+  refused inside the workspace or an added directory), one JSON file per entry, written
+  via temp file + rename. `binding.json` records workspace and session (another
+  workspace's directory is not loaded; purge and orphan sweep find directories by it),
+  an OS file lock (`File::try_lock`) keeps a second process out. Each entry stores a
+  length + FNV-1a fingerprint of the file after the edit; `/undo` of a stored entry
+  refuses when the file changed since and removes the entry only after the restore
+  worked. In memory nothing of that applies, the behaviour is unchanged. The in-memory
   stack stays the authority: the store follows its pushes, pops and trims, so the limits
   above hold on disk too. Broken files are skipped with a warning. `agentkit checkpoints
   purge [--all]` deletes them; the entries are copies of edited files, `.env` included.

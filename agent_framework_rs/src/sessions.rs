@@ -78,46 +78,6 @@ pub fn context_dir_for(session: &Path) -> Option<PathBuf> {
 }
 
 fn context_dir_in(root: &Path, session: &Path) -> Option<PathBuf> {
-    session_state_dir_in(root, "ctx", session)
-}
-
-/// Where the persistent `/undo` stack of a session lives (opt-in,
-/// `"persist_undo": true`): `<config_dir>/checkpoints/<project>/<session>/`,
-/// laid out like [`context_dir_for`]. Never in the workspace — the entries are
-/// copies of edited files.
-pub fn checkpoint_dir_for(session: &Path) -> Option<PathBuf> {
-    session_state_dir_in(&config_dir()?, CHECKPOINTS, session)
-}
-
-/// All stored `/undo` checkpoints of every project (`checkpoints purge --all`).
-pub fn checkpoints_root() -> Option<PathBuf> {
-    Some(config_dir()?.join(CHECKPOINTS))
-}
-
-/// The stored `/undo` checkpoints of this project's sessions
-/// (`checkpoints purge`). A session file outside `sessions/` is filed under
-/// `extern-…` instead and only reached by `--all`.
-pub fn project_checkpoint_dir(workspace: &str) -> Option<PathBuf> {
-    Some(checkpoints_root()?.join(project_dir(workspace)?.file_name()?))
-}
-
-/// Like [`sweep_context_dirs`], for the stored `/undo` checkpoints: copies of
-/// edited files must not outlive the session they belong to.
-pub fn sweep_checkpoint_dirs(workspace: &str) -> usize {
-    let (Some(root), Some(sessions)) = (checkpoints_root(), project_dir(workspace)) else {
-        return 0;
-    };
-    match sessions.file_name() {
-        Some(name) => sweep_in(&sessions, &root.join(name)),
-        None => 0,
-    }
-}
-
-const CHECKPOINTS: &str = "checkpoints";
-
-/// `<root>/<kind>/<project>/<session>/` for session state that is kept next
-/// to, not inside, the session file.
-fn session_state_dir_in(root: &Path, kind: &str, session: &Path) -> Option<PathBuf> {
     let stem = session.file_stem()?.to_string_lossy().to_string();
     let voll = session
         .canonicalize()
@@ -129,7 +89,49 @@ fn session_state_dir_in(root: &Path, kind: &str, session: &Path) -> Option<PathB
         Some(p) if p == sessions => ordner.file_name()?.to_string_lossy().to_string(),
         _ => format!("extern-{:08x}", fnv1a(&ordner.to_string_lossy())),
     };
-    Some(root.join(kind).join(projekt).join(stem))
+    Some(root.join("ctx").join(projekt).join(stem))
+}
+
+/// Where the persistent `/undo` stack of a session lives (opt-in,
+/// `"persist_undo": true`): `<config_dir>/checkpoints/<project>/<session file name>/`.
+/// Never in the workspace: the entries are copies of edited files.
+pub fn checkpoint_dir_for(session: &Path) -> Option<PathBuf> {
+    checkpoint_dir_in(&config_dir()?, session)
+}
+
+/// All stored `/undo` checkpoints (`<config_dir>/checkpoints`).
+pub fn checkpoints_root() -> Option<PathBuf> {
+    Some(config_dir()?.join(CHECKPOINTS))
+}
+
+/// Deletes the stored `/undo` stacks of this workspace whose session file is
+/// gone (see [`crate::coding::sweep_orphans`]). Returns how many.
+pub fn sweep_checkpoint_dirs(workspace: &str) -> usize {
+    checkpoints_root().map_or(0, |root| {
+        crate::coding::sweep_orphans(&root, Path::new(workspace))
+    })
+}
+
+const CHECKPOINTS: &str = "checkpoints";
+
+/// The key is the session file's absolute parent directory (canonical,
+/// without `\\?\`) plus its full file name, so one session file maps to one
+/// directory, given relatively or absolutely, before and after the file
+/// exists. Unlike [`context_dir_in`], which keys by the stem of the
+/// canonicalized file and so moves when the file first appears.
+fn checkpoint_dir_in(root: &Path, session: &Path) -> Option<PathBuf> {
+    let name = session.file_name()?;
+    let parent = session
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let ordner = crate::coding::stable_path(parent);
+    let sessions = crate::coding::stable_path(&root.join("sessions"));
+    let projekt = match ordner.parent() {
+        Some(p) if p == sessions => ordner.file_name()?.to_string_lossy().to_string(),
+        _ => format!("extern-{:08x}", fnv1a(&ordner.to_string_lossy())),
+    };
+    Some(root.join(CHECKPOINTS).join(projekt).join(name))
 }
 
 /// Räumt den Kontext-Zustand von Sitzungen dieses Projekts weg, deren Datei
@@ -333,27 +335,60 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// Stored `/undo` checkpoints sit next to the session like the context
-    /// state, in their own tree.
+    /// One session file, one checkpoint directory: relative or absolute,
+    /// before or after the file exists, with or without `.`; the extension
+    /// is part of the key.
     #[test]
-    fn checkpoints_have_their_own_tree_next_to_the_session() {
-        let root = Path::new("/home/u/.agentkit");
-        let session = root
-            .join("sessions")
-            .join("app-0000abcd")
-            .join("20260101-000000.json");
+    fn checkpoint_dir_is_stable_for_one_session_file() {
+        let root = std::env::temp_dir().join(format!("agentkit_cpdir_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let project = root.join("sessions").join("app-0000abcd");
+        std::fs::create_dir_all(&project).unwrap();
+        let session = project.join("20260101-000000.json");
+
+        let before = checkpoint_dir_in(&root, &session).unwrap();
+        std::fs::write(&session, "[]").unwrap();
+        let after = checkpoint_dir_in(&root, &session).unwrap();
+        let dotted = checkpoint_dir_in(&root, &project.join(".").join("20260101-000000.json"));
+        assert_eq!(before, after);
+        assert_eq!(Some(&before), dotted.as_ref());
         assert_eq!(
-            session_state_dir_in(root, CHECKPOINTS, &session),
-            Some(
-                root.join("checkpoints")
-                    .join("app-0000abcd")
-                    .join("20260101-000000")
-            )
+            before,
+            root.join("checkpoints")
+                .join("app-0000abcd")
+                .join("20260101-000000.json")
         );
         assert_ne!(
-            session_state_dir_in(root, CHECKPOINTS, &session),
-            context_dir_in(root, &session)
+            Some(before),
+            checkpoint_dir_in(&root, &project.join("20260101-000000.txt"))
         );
+
+        // Relative = against the current directory; no `chdir` in a test.
+        let cwd = std::env::current_dir().unwrap();
+        assert_eq!(
+            checkpoint_dir_in(&root, Path::new("notes.json")),
+            checkpoint_dir_in(&root, &cwd.join("notes.json"))
+        );
+        let extern_dir = checkpoint_dir_in(&root, Path::new("notes.json")).unwrap();
+        assert!(extern_dir.starts_with(root.join("checkpoints")));
+        assert!(extern_dir.ends_with("notes.json"));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// `\\?\C:\…` and `C:\…` are one place on Windows.
+    #[cfg(windows)]
+    #[test]
+    fn checkpoint_dir_ignores_the_verbatim_prefix() {
+        let root = std::env::temp_dir().join(format!("agentkit_cpvb_{}", std::process::id()));
+        let project = root.join("sessions").join("app-0000abcd");
+        std::fs::create_dir_all(&project).unwrap();
+        let plain = crate::coding::stable_path(&project).join("s.json");
+        let verbatim = PathBuf::from(format!(r"\\?\{}", plain.display()));
+        assert_eq!(
+            checkpoint_dir_in(&root, &plain),
+            checkpoint_dir_in(&root, &verbatim)
+        );
+        std::fs::remove_dir_all(&root).ok();
     }
 
     #[test]

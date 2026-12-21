@@ -285,6 +285,10 @@ pub fn run(cfg: TuiConfig) -> std::io::Result<()> {
 
     let result = app.run(terminal);
     restore_terminal();
+    // Held back while the TUI owned the screen (a failing checkpoint disk).
+    for warning in crate::coding::take_deferred_warnings() {
+        eprintln!("[WARN] {warning}");
+    }
     let agent = result?;
     if let (Some(on_exit), Some(agent)) = (&cfg.on_exit, agent.as_ref()) {
         on_exit(agent);
@@ -459,8 +463,8 @@ fn build_agent(
             notes.push((format!("--add-dir: {e} — übersprungen"), Color::Yellow));
         }
     }
-    if let Some(dir) = &cfg.undo_dir {
-        match coding.persist_checkpoints(dir) {
+    if let (Some(dir), Some(session)) = (&cfg.undo_dir, &cfg.session) {
+        match coding.persist_checkpoints(dir, std::path::Path::new(session)) {
             Ok(warnings) => {
                 notes.extend(warnings.into_iter().map(|w| (w, Color::Yellow)));
                 let n = coding.checkpoint_count();
@@ -2384,7 +2388,7 @@ impl App {
         }
         match rest {
             ["all" | "alle"] => {
-                while let Some(msg) = coding.undo_last() {
+                for msg in coding.undo_all() {
                     self.push(note_line(&msg, t.text));
                 }
             }

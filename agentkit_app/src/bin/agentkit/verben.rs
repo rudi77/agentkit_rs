@@ -278,8 +278,8 @@ pub(super) fn run_workspace_cmd(rest: &[String]) -> std::io::Result<()> {
 // ---------------------------------------------------------------- checkpoints
 
 const CHECKPOINTS_USAGE: &str = "Usage: agentkit checkpoints purge [--all] [-w DIR]\n  \
-     Deletes the /undo checkpoints stored with \"persist_undo\": true — those of the\n  \
-     project in DIR (default: the current directory), with --all those of every project.";
+     Deletes the /undo checkpoints stored with \"persist_undo\": true: those bound to the\n  \
+     workspace DIR (default: the current directory), with --all those of every workspace.";
 
 /// `agentkit checkpoints purge [--all] [-w DIR]` — deletes the stored `/undo`
 /// checkpoints (copies of edited files, see `"persist_undo"`). Works whether
@@ -300,21 +300,28 @@ pub(super) fn run_checkpoints_cmd(rest: &[String]) -> std::io::Result<()> {
         }
         _ => fehler(CHECKPOINTS_USAGE),
     };
-    let dir = if all {
-        agentkit::checkpoints_root()
-    } else {
-        agentkit::project_checkpoint_dir(workspace)
-    };
-    let Some(dir) = dir else {
+    let Some(root) = agentkit::checkpoints_root() else {
         fehler("No user directory found (USERPROFILE/HOME).");
     };
-    match agentkit::purge_checkpoints(&dir) {
-        Ok(true) => println!("Deleted stored /undo checkpoints: {}", dir.display()),
-        Ok(false) => println!("No stored /undo checkpoints in {}", dir.display()),
-        Err(e) => {
-            eprintln!("[ERROR] {}: {e}", dir.display());
-            std::process::exit(ExitCode::GeneralError.code());
+    let gescheitert = |e: &dyn std::fmt::Display| -> ! {
+        eprintln!("[ERROR] {e}");
+        std::process::exit(ExitCode::GeneralError.code());
+    };
+    if all {
+        match agentkit::purge_checkpoints(&root) {
+            Ok(true) => println!("Deleted stored /undo checkpoints: {}", root.display()),
+            Ok(false) => println!("No stored /undo checkpoints in {}", root.display()),
+            Err(e) => gescheitert(&format!("{}: {e}", root.display())),
         }
+        return Ok(());
+    }
+    // By the workspace each session directory records, so sessions whose
+    // file lives outside the project's session folder go too.
+    let (removed, errors) =
+        agentkit::purge_workspace_checkpoints(&root, std::path::Path::new(workspace));
+    println!("Deleted {removed} stored /undo session stack(s) of workspace {workspace}.");
+    if !errors.is_empty() {
+        gescheitert(&errors.join("\n        "));
     }
     Ok(())
 }

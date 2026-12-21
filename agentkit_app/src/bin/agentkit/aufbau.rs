@@ -831,10 +831,10 @@ pub(super) fn persist_undo(coding: Option<&CodingTools>, args: &Args) {
     let Some(coding) = coding else {
         return;
     };
-    let Some(dir) = undo_dir(args) else {
+    let (Some(dir), Some(session)) = (undo_dir(args), args.session.as_deref()) else {
         return;
     };
-    match coding.persist_checkpoints(&dir) {
+    match coding.persist_checkpoints(&dir, Path::new(session)) {
         Ok(warnings) => {
             for w in warnings {
                 eprintln!("[WARN] {w}");
@@ -1023,6 +1023,53 @@ mod tests {
         assert_eq!(undo_dir_for(false, &Args::parse(&v(&[]))), None);
         // Switched on but without a session: nothing to bind the files to.
         assert_eq!(undo_dir_for(true, &Args::parse(&v(&[]))), None);
+    }
+
+    /// The production path end to end, in a throwaway config dir: without
+    /// `"persist_undo": true` nothing is written there, with it the edit lands
+    /// in the session's checkpoint directory.
+    #[test]
+    fn persist_undo_writes_only_with_the_opt_in() {
+        let home =
+            std::env::temp_dir().join(format!("agentkit_persist_home_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&home);
+        let ws = home.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        let session = home.join("sessions").join("p-0000abcd").join("s.json");
+        let args = Args::parse(&v(&[
+            "-w",
+            ws.to_str().unwrap(),
+            "--session",
+            session.to_str().unwrap(),
+        ]));
+        let previous = std::env::var_os("AGENTKIT_HOME");
+        std::env::set_var("AGENTKIT_HOME", &home);
+
+        let off = CodingTools::new(ws.to_str().unwrap(), false);
+        persist_undo(Some(&off), &args);
+        off.write_file("a.txt", "x").unwrap();
+        let off_wrote = home.join("checkpoints").exists();
+
+        std::fs::write(home.join("config.json"), r#"{"persist_undo": true}"#).unwrap();
+        let on = CodingTools::new(ws.to_str().unwrap(), false);
+        persist_undo(Some(&on), &args);
+        on.write_file("b.txt", "y").unwrap();
+        let dir = agentkit::checkpoint_dir_for(&session);
+
+        match previous {
+            Some(p) => std::env::set_var("AGENTKIT_HOME", p),
+            None => std::env::remove_var("AGENTKIT_HOME"),
+        }
+        drop(on);
+        assert!(!off_wrote, "opt-out wrote to the config dir");
+        let dir = dir.unwrap();
+        assert!(
+            dir.starts_with(home.join("checkpoints")),
+            "{}",
+            dir.display()
+        );
+        assert!(dir.join(format!("{:020}.json", 0)).exists());
+        std::fs::remove_dir_all(&home).ok();
     }
 
     /// `--model NAME`: ein Name aus `models` bestimmt Anbieter und Modell,
