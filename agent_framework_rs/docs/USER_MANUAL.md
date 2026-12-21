@@ -262,6 +262,7 @@ Optionen. Die eingebauten Werkzeuge:
 | `write_file` | Datei schreiben/überschreiben | ja* |
 | `edit_file` | replace a unique text section (`replace_all`: every occurrence) | ja* |
 | `run_shell` | Shell-Befehl ausführen (PowerShell auf Windows — `pwsh`, falls installiert —, sonst bash) | **ja** |
+| `web_fetch` | fetch one public `http(s)://` URL with GET and return its text (HTML as plain text). Opt-in: only with `AGENTKIT_WEB_FETCH=1` or `"web_fetch": true` in `config.json`; see [Sicherheit](#13-sicherheit) | **yes** |
 | `git_status` / `git_diff` / `git_log` / `git_show` | git read-only: Status, Diffs, Historie, Commits des Workspace (z. B. für PR-Reviews — siehe `examples/pr_review`) | nein |
 | `update_plan` | einen Arbeitsplan mit Schritten führen/aktualisieren | nein |
 | `list_skills` / `read_skill` | verfügbare Skills auflisten / laden (nur mit `--skills`) | nein |
@@ -332,6 +333,10 @@ Einstellungen mit denselben Schlüsseln wie ein Profil (siehe [Profile](#16-prof
 darunter ist der System-Prompt. Aufruf mit `agentkit run NAME` oder über einen Symlink
 (`ln -s "$(which agentkit)" ~/bin/NAME`, dann `cat log | NAME`). Details stehen im
 [README](../README.md#unix-werkzeug---tools---check---schema---each--co).
+In the REPL and TUI the same file also works as a slash command, `/NAME args` (see
+[section 17](#17-repl-befehle-und-tui-tasten)), but its text plays a different part there:
+`agentkit run NAME` uses it as the system prompt and leaves `$ARGUMENTS` as it is, `/NAME args`
+sends it as a task and fills `$ARGUMENTS`.
 
 ### Exit-Codes
 
@@ -927,6 +932,23 @@ bindet.
 - **Hooks:** eigene Shell-Kommandos vor und nach jedem Datei-/Shell-/Git-Werkzeug — für
   Formatter und Linter nach jeder Änderung oder eine Policy vor jedem Befehl. Details im
   Abschnitt [Hooks](#hooks) unten.
+- **Web access (`web_fetch`, opt-in):** off by default. With `AGENTKIT_WEB_FETCH=1` or
+  `"web_fetch": true` in `config.json` the agent gets the `web_fetch` tool: one GET of a
+  public `http://` or `https://` URL. Each fetch asks for approval like a shell command (shown
+  as `web_fetch <url>`, with `;`, `&`, `|`, `$`, `<`, `>` and backticks percent-encoded so the
+  URL stays one command; `-y`, `allow: ["web_fetch"]` in `config.json` or in the project
+  instructions skip the question, `deny: ["web_fetch"]` there blocks it even with `-y`), and
+  `--dry-run` blocks it. Addresses in local or private networks (loopback, `10.x`,
+  `192.168.x`, `169.254.x` with cloud metadata services, IPv6 outside global unicast, and IPv4
+  addresses hidden in IPv6 forms) are refused, also when a host name resolves there. Redirects
+  are followed only on the approved host (at most 5); a redirect to another host is reported
+  to the agent, which has to fetch that URL again (and so asks again). No proxy from the
+  environment, no cookies, no credentials, also not in a redirect target. At most 2 MB are
+  read, and the text is cut to fit one tool result (about 15000 characters); only text, HTML,
+  JSON and XML are shown, control characters are removed. The result is marked as
+  untrusted external content: a web page can contain instructions aimed at the agent, so
+  combine web access with `-y` only in a run whose other tools you would also give to a
+  stranger's text.
 - **Write sandbox for shell commands (`--sandbox`, Linux):** `run_shell` and the background
   shells can otherwise write anywhere your user may write. With `--sandbox` (or
   `AGENTKIT_SANDBOX=1`) the kernel (Landlock) lets these commands, and everything they start,
@@ -1344,6 +1366,36 @@ Arbeitsverzeichnis. JSON-Profile bleiben gültig.
 | `/fork` | wie `/rewind`, sichert den bisherigen Ast vorher als Session-Datei |
 | `/mcp` | MCP-Server auflisten; `/mcp on\|off <name>` schaltet um; `/mcp tools <name>` listet dessen Werkzeuge, `/mcp on\|off <name> <tool>` schaltet eins davon |
 | `/exit` | beenden (auch `/quit`, `Ctrl-D`) |
+| `/NAME [args]` | own command from `~/.agentkit/commands/NAME.md` or an enabled plugin: sends its prompt text as a task |
+
+**Own commands as slash commands.** Every command file with prompt text (see
+[Unix-Werkzeug-Optionen](#unix-werkzeug-optionen) and [Profile](#16-profile)) is also a slash command in
+the REPL and TUI. `/review src/lib.rs` sends the text below the frontmatter as a task;
+`$ARGUMENTS` in it becomes `src/lib.rs`, and without the placeholder the arguments are appended
+after a blank line.
+
+```markdown
+---
+description: Review a file for bugs
+---
+Review $ARGUMENTS for bugs. List each finding with file and line.
+```
+
+- The text is a task here, not a system prompt as with `agentkit run NAME`: write it as an
+  instruction to the agent. A readable `system_file` wins over the text below the frontmatter,
+  as with `agentkit run`; only a regular file is read.
+- Only the prompt counts. The settings of the frontmatter (`model`, `tools`, `mcp`, …) do not
+  change a running session, so a command cannot widen tools or approvals halfway through. The
+  session names the skipped settings when the command runs; they apply with `agentkit run NAME`.
+- While a plan waits for approval, a custom command never approves or discards it: its prompt
+  counts as a remark on the plan.
+- With `--tools` the session loads nothing installed, so plugin commands are left out; own
+  commands stay.
+- A built-in slash command wins on a name clash (`/help`, `/undo`, …). The session warns once at
+  start.
+- `/help`, Tab completion (REPL) and the `/` popup (TUI) list the own commands.
+- A command without prompt text (only settings, like the `coding` plugin's) stays
+  `agentkit run NAME` only.
 
 **`/export`** gibt den Gesprächsverlauf als Markdown aus — nach Zügen gegliedert, mit
 Tool-Aufrufen, deren Argumenten und Ergebnissen. Ohne Dateinamen erscheint eine
@@ -1435,6 +1487,37 @@ im Task-Container mitgeliefertes `AGENTS.md` die Läufe nicht unvergleichbar mac
 > Dateinamens, den jedes Projekt zusätzlich zu seiner ohnehin vorhandenen `AGENTS.md`
 > pflegen müsste. **`AGENTKIT.md` wird nicht mehr gelesen** — vorhandene Dateien
 > umbenennen.
+
+#### `AGENTS.md` in subdirectories
+
+A subdirectory can carry its own `AGENTS.md` (for example `frontend/AGENTS.md` in a
+monorepo). It is not read at start. The first time the agent reads or lists a path below
+that directory, agentkit appends the file to that tool result, once. Several levels come
+outermost first. The note names the file; its rules apply below that directory and take
+precedence over the `AGENTS.md` of every enclosing directory, the workspace one included,
+where they conflict.
+
+- A first write or edit below that directory is not executed: it fails with the
+  instructions as its message, and the agent repeats it if the instructions allow it.
+- After `/clear`, a rewind or a compaction the file is shown again with the next read.
+- Only `AGENTS.md` is read, never `CLAUDE.md`.
+- `grep` and `glob_files` do not trigger it.
+- Directories such as `node_modules`, `target` or `.git` are skipped, and so are
+  directories outside the workspace (`--add-dir`, `--allow-read`).
+- The front matter of a nested file is ignored: guardrails (`deny`/`allow`) come only from
+  the global and the workspace file.
+- A symlink that leads out of the workspace, a file that is not a regular file and a file
+  over 8 MiB are never shown.
+- At most 4,000 characters of one file are shown; the note tells the agent where to read
+  the rest.
+- It is off with `--no-project-instructions` and with an own `--system`, like the prose of
+  the workspace file.
+- To turn it off on its own, set `AGENTKIT_NESTED_INSTRUCTIONS=0`, permanently in the
+  `env` block of `~/.agentkit/config.json`:
+
+```json
+"env": { "AGENTKIT_NESTED_INSTRUCTIONS": "0" }
+```
 
 ### Leitplanken (`deny`/`allow`)
 
@@ -1686,6 +1769,10 @@ werden direkt im Fenster beantwortet, ohne das Modell zu fragen. Es ist bewusst 
 Liste steht, geht als normale Frage an den Agenten; ein Tippfehler wie `/toosl` wird
 also beantwortet statt abgewiesen.
 
+Own commands (`/NAME args`, see [above](#17-repl-befehle-und-tui-tasten)) work in the TUI as
+in the REPL: the `/` popup and `/help` list them, and a built-in TUI command of the same name
+wins.
+
 Auch **`--session FILE` wirkt im TUI**: der Verlauf wird beim Start geladen und nach
 jedem Zug gespeichert — eine TUI-Sitzung überlebt damit das Schließen des Fensters.
 `--continue` und `--resume` funktionieren ebenfalls; die Auswahlliste erscheint noch im
@@ -1791,6 +1878,7 @@ Standard-Dateikodierung UTF-8, und `-Form` (Multipart-Upload) ist verfügbar.
 | `AZURE_OPENAI_API_KEY`, `AZURE_OPENAI_ENDPOINT`, `AZURE_OPENAI_DEPLOYMENT`, `AZURE_OPENAI_API_VERSION` | Azure-Zugang |
 | `NO_COLOR` | Farbausgabe global abschalten |
 | `AGENTKIT_ACP_TOKEN` | Token für `agentkit acp --listen` / `--connect` (sonst `~/.agentkit/acp-token`) |
+| `AGENTKIT_WEB_FETCH` | `1` switches on the `web_fetch` tool for this run (`"web_fetch": true` in `config.json` for every run); a project `.env` cannot set it |
 
 ### Unterbefehle
 

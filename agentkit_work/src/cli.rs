@@ -34,6 +34,7 @@ use agentkit::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::control::{self, ControlRequest, RequestFile, CONTROL_FILE};
 use crate::error::WorkError;
 use crate::event::{WorkEvent, HUMAN_BY};
 use crate::executor::{AgentExecutor, CodingAgentExecutor};
@@ -46,7 +47,7 @@ use crate::model::{
 use crate::recovery;
 use crate::runner::{run_to_completion, RunOutcome, RunnerConfig, WorkProgress};
 use crate::scheduler::{self, Decision};
-use crate::state::WorkState;
+use crate::state::{UsageTotals, WorkState};
 use crate::store::{WorkStore, JOURNAL_FILE, LOCK_FILE};
 
 /// Baut den tatsächlich verwendeten Executor aus dem Einzelagenten-Executor
@@ -163,6 +164,8 @@ pub fn dispatch_with_io(
         "pause" => cmd_pause(rest, out, err),
         "cancel" => cmd_cancel(rest, out, err),
         "add-items" => cmd_add_items(rest, out, err),
+        "edit-item" => cmd_edit_item(rest, out, err),
+        "delete-item" => cmd_delete_item(rest, out, err),
         "retry" => cmd_retry(rest, out, err),
         "budget" => cmd_budget(rest, out, err),
         "approve" => cmd_approve(rest, &deps, out, err),
@@ -185,23 +188,25 @@ sie ab. Der Zustand überlebt den Prozess (Journal unter
 Unterkommandos:
   create --title T --objective O [-w DIR] [--dir DIR]
          [--max-wall-time SECONDS] [--max-items N] [--max-attempts N]
-         [--max-steps N] [--max-parallel N] [--retry-backoff SECONDS]
+         [--max-steps N] [--max-parallel N] [--max-tokens N]
+         [--max-model-calls N] [--max-tool-calls N] [--retry-backoff SECONDS]
          [--items FILE] [--verify-command \"<command>\"] [--git-isolation]
          [--format json]
       Creates a new project and starts run 'R-1'. Prints the project ID
-      (kebab slug of the title; on a collision suffixed with '-2', '-3', …).
-      The budget flags are the same as for 'budget' below.
+      (kebab slug of the title; on a collision with '-2', '-3', … appended).
       --verify-command sets the policy 'automated_tests' with this command
-      for every item from '--items' that has no 'verification' of its own.
+      for every item from '--items' that carries no 'verification' of its
+      own.
+      See 'budget' for project usage limits and retry delays.
       --git-isolation gives every writing item (neither 'review' nor the
       automatically created planning item) its own Git branch
       ('work/<projekt-id>/<item-id>') and its own worktree, in which its
       agent works; a successful attempt commits, a failed one discards its
-      changes. Your own working tree stays untouched until integration. Once
-      all items are terminal, an automatic integration item merges the
+      changes. Your own working tree stays untouched until integration.
+      Once all items are terminal, an automatic integration item merges the
       successful branches back; on a conflict it stops and the run stays
-      blocked (see README section 'Git-Isolation'). Requires a Git
-      repository under the workspace; otherwise rejected.
+      blocked (see the README section 'Git-Isolation'). Requires a Git
+      repository under the workspace; otherwise it is rejected.
 
   list [-w DIR] [--dir DIR] [--format json]
       Listet alle Vorhaben unter der Work-Wurzel.
@@ -251,8 +256,9 @@ Unterkommandos:
       Alias von 'run' — 'run' erholt sich ohnehin immer zuerst.
 
   status <projekt-id> [--format json]
-      Projekt, Lauf, Zähler je Item-Status, Budget, blockierte/wartende Items,
-      Anzahl Versuche/Artefakte.
+      Project, run, counts per item status, budget, blocked/waiting items,
+      number of attempts/artifacts, and tokens, model calls and tool calls
+      of the project against their limits.
 
   items <projekt-id> [--format json]
       Alle Work Items des aktiven Laufs: ID, Status, Priorität, Titel,
@@ -261,32 +267,34 @@ Unterkommandos:
   events <projekt-id> [--tail N] [--format json]
       Journal-Zeilen als Zeitleiste (Standard: die letzten 50).
 
-  watch <projekt-id> [--interval SEKUNDEN] [--tail N] [--format json]
-      Live-Ansicht für ein ZWEITES Terminal neben einem laufenden 'work run'
-      (deshalb sperrfrei — siehe Befund 0): Kopfzeile (Projekt/Lauf/Status),
-      das Work-Item-Board (Status/Priorität/Versuche/Executor/
-      Verifikationsrichtlinie), das gerade laufende Item (Agent, Versuch,
-      verbleibende Lease-Zeit), Budgetverbrauch (Wandzeit/Items gegen die
-      Limits, Versuche, Artefakte), die letzten Zeitleisten-Einträge und
-      ausdrücklich, worauf der Lauf wartet (Freigabe, Blockade, Budget).
-      --interval SEKUNDEN (Standard 2) bestimmt den Abstand zwischen zwei
-      Aktualisierungen; --tail N (Standard 10) die Anzahl der Zeitleisten-
-      Einträge. Beendet sich mit Ctrl-C sauber (stellt den Cursor wieder her).
-      --format json gibt KEINE Endlosschleife aus, sondern GENAU EIN
-      JSON-Dokument mit demselben Inhalt und kehrt zurück — der
-      stdout-Kontrakt (siehe Moduldoku) gilt auch hier. Ist stdout kein
-      Terminal (z. B. eine Pipe), verhält sich 'watch' ebenfalls wie ein
-      einmaliges 'status': kein ANSI-Redraw in eine Pipe.
+  watch <projekt-id> [--interval SECONDS] [--tail N] [--format json]
+      Live view for a SECOND terminal next to a running 'work run' (hence
+      lock-free): header (project/run/status), the work item board
+      (status/priority/attempts/executor/verification policy), the item
+      running right now (agent, attempt, remaining lease time), budget usage
+      (wall time, items, tokens, model and tool calls against the limits,
+      attempts, artifacts), the latest timeline entries and, explicitly,
+      what the run is waiting for (approval, blockade, budget).
+      --interval SECONDS (default 2) sets the time between two refreshes;
+      --tail N (default 10) the number of timeline entries. Ends cleanly on
+      Ctrl-C (restores the cursor).
+      --format json prints NO endless loop but EXACTLY ONE JSON document
+      with the same content and returns — the stdout contract (see the
+      module docs) holds here too. If stdout is not a terminal (e.g. a
+      pipe), 'watch' also behaves like a one-off 'status': no ANSI redraw
+      into a pipe.
 
   cancel <projekt-id> [-w DIR] [--dir DIR]
       Cancels the latest run: every open item (pending, running, failed,
       awaiting_verification) becomes 'canceled' for good, the run ends as
       'canceled'. A canceled run cannot be resumed; 'run', 'retry' and
-      'approve' refuse it. Needs the project lock, so it fails while a
-      'work run' is alive on the project (stop that one with Ctrl-C first);
-      it works on a crashed run once its stale 'work.lock' is gone. Exit 1
-      for a run that is already completed or canceled. Git worktrees of
-      items that were running stay as they are (see README).
+      'approve' refuse it. While a 'work run' is alive on the project, it
+      leaves a request for that run instead (file 'work.control' next to the
+      journal; the lock is never broken): the run stops its attempts at
+      their next step, like Ctrl-C, and then cancels itself. It works on a
+      crashed run once its stale 'work.lock' is gone. Exit 1 for a run that
+      is already completed or canceled. Git worktrees of items that were
+      running stay as they are (see README).
 
   add-items <projekt-id> --items DATEI [--verify-command \"<befehl>\"]
          [-w DIR] [--dir DIR]
@@ -296,13 +304,36 @@ Unterkommandos:
       completed or canceled run. An invalid entry stops the command; entries
       before it have already been created (same as 'create --items'). A file
       that would push the run past max_work_items is refused as a whole,
-      before any entry is created. Items can only be added, not edited or
-      deleted.
+      before any entry is created. 'edit-item' and 'delete-item' change
+      items that already exist.
 
-  pause <projekt-id>
-      Markiert einen NICHT laufenden Lauf als pausiert. Einen laufenden
-      Vordergrundprozess kann das MVP NICHT prozessübergreifend stoppen (kein
-      PID-Tracking) — dafür ist Ctrl-C im laufenden Prozess da.
+  edit-item <work-item-id> -p <project-id> [--title T] [--description D]
+         [--criterion TEXT]... [--clear-criteria] [-w DIR] [--dir DIR]
+      Changes the text of a pending or failed item (journals
+      'WorkItemEdited'); its next attempt works from the new text. Each
+      given field replaces the old value. --criterion may repeat and
+      replaces the whole list of acceptance criteria; --clear-criteria
+      empties it. Running, awaiting_verification, completed and canceled
+      items are refused. Needs the project lock, like every writer.
+
+  delete-item <work-item-id> -p <project-id> [-w DIR] [--dir DIR]
+      Deletes a pending, failed or canceled item (journals
+      'WorkItemDeleted'). The item disappears from scheduling, 'items',
+      'status' and 'watch'; its attempts and artifacts stay as history,
+      its earlier journal events until a compaction folds them into the
+      snapshot. Refused while another item depends on it (delete that one
+      first) or an open review item still checks it, and for planning,
+      review and integration items. Needs the project lock.
+
+  pause <project-id> [-w DIR] [--dir DIR]
+      Pauses the latest run. While a 'work run' is alive on the project, it
+      leaves a request for that run (file 'work.control' next to the
+      journal; the lock is never broken): the run stops its attempts at
+      their next step, like Ctrl-C, and pauses itself; interrupted attempts
+      do not count. 'work resume' continues it. A run that is not alive is
+      marked paused directly. Exit 1 for a completed or canceled run, and
+      for a run marked running with no process on it, i.e. never started
+      or crashed ('work run'/'work resume' starts or continues that one).
 
   retry <work-item-id> -p <projekt-id> [--extra-attempts N]
       Resets a failed item with attempts left to 'pending'. A failed item whose
@@ -317,15 +348,24 @@ Unterkommandos:
 
   budget <projekt-id> [-w DIR] [--dir DIR] [--max-wall-time SECONDS]
          [--max-items N] [--max-attempts N] [--max-steps N]
-         [--max-parallel N] [--retry-backoff SECONDS] [--format json]
+         [--max-parallel N] [--max-tokens N] [--max-model-calls N]
+         [--max-tool-calls N] [--retry-backoff SECONDS] [--format json]
       Shows the current budget, or overwrites the given fields (only those,
       all others stay) and journals 'BudgetUpdated'. Without any flag it only
       shows, nothing is journaled. This is the way out of a run paused with
-      'budget_exceeded' (wall time used up): raise the budget here, then call
-      'agentkit work run <projekt-id>' again. --max-items limits only the
-      CREATION of planned items (work_add_item, '--items' files); the
-      planning item and the review and integration items do not count. A run
-      whose item count has reached it still executes its items.
+      'budget_exceeded' (wall time, tokens, model or tool calls used up):
+      raise the budget here, then call 'agentkit work run <projekt-id>'
+      again. --max-items limits only the CREATION of planned items
+      (work_add_item, '--items' files); the planning item and the review and
+      integration items do not count. A run whose item count has reached it
+      still executes its items.
+      --max-tokens (input plus output tokens), --max-model-calls and
+      --max-tool-calls count over all attempts of the project, helper
+      agents included, from the usage the model reports (a step counts as
+      at least one model call, also without reported usage). They are
+      checked before each attempt starts, so an attempt already running may
+      end above the limit. There is no cost limit: agentkit has no price
+      source.
       --retry-backoff SECONDS (default 0, at most 3600) delays the automatic
       retry of a failed attempt: the item waits SECONDS after its first
       failed attempt, twice as long after the second, and so on, never more
@@ -405,6 +445,9 @@ fn normalize(argv: &[String]) -> Vec<String> {
 /// Flags das nächste Token als Wert konsumieren.
 struct Flags {
     values: HashMap<String, String>,
+    /// Every value of a value flag in argument order, for the one flag that
+    /// may repeat (`edit-item --criterion`). `values` keeps the last one.
+    all_values: HashMap<String, Vec<String>>,
     switches: HashSet<String>,
     positionals: Vec<String>,
 }
@@ -416,6 +459,10 @@ impl Flags {
 
     fn has(&self, names: &[&str]) -> bool {
         names.iter().any(|n| self.switches.contains(*n))
+    }
+
+    fn all(&self, name: &str) -> &[String] {
+        self.all_values.get(name).map_or(&[], Vec::as_slice)
     }
 }
 
@@ -439,6 +486,7 @@ fn parse_flags(
     switch_flags: &[&str],
 ) -> Result<Flags, String> {
     let mut values = HashMap::new();
+    let mut all_values: HashMap<String, Vec<String>> = HashMap::new();
     let mut switches = HashSet::new();
     let mut positionals = Vec::new();
     let mut it = args.iter();
@@ -457,6 +505,7 @@ fn parse_flags(
                 return Err(format!("Missing value for '{a}' in 'work {cmd}'."));
             };
             values.insert(a.clone(), v.clone());
+            all_values.entry(a.clone()).or_default().push(v.clone());
         } else if switch_flags.contains(&a.as_str()) {
             switches.insert(a.clone());
         } else if a.starts_with('-') && a.len() > 1 {
@@ -469,6 +518,7 @@ fn parse_flags(
     }
     Ok(Flags {
         values,
+        all_values,
         switches,
         positionals,
     })
@@ -795,6 +845,9 @@ fn budget_json(b: &WorkBudget) -> Value {
         "max_steps_per_attempt": b.max_steps_per_attempt,
         "max_parallel_agents": b.max_parallel_agents,
         "retry_backoff_secs": b.retry_backoff_secs,
+        "max_tokens": b.max_tokens,
+        "max_model_calls": b.max_model_calls,
+        "max_tool_calls": b.max_tool_calls,
     })
 }
 
@@ -804,13 +857,16 @@ fn budget_json(b: &WorkBudget) -> Value {
 fn budget_text(b: &WorkBudget) -> String {
     let opt = |v: Option<u64>| v.map(|n| n.to_string()).unwrap_or_else(|| "-".to_string());
     format!(
-        "max_wall_time_secs={} max_work_items={} max_attempts_per_item={} max_steps_per_attempt={} max_parallel_agents={} retry_backoff_secs={}",
+        "max_wall_time_secs={} max_work_items={} max_attempts_per_item={} max_steps_per_attempt={} max_parallel_agents={} retry_backoff_secs={} max_tokens={} max_model_calls={} max_tool_calls={}",
         opt(b.max_wall_time_secs),
         b.max_work_items.map(|n| n.to_string()).unwrap_or_else(|| "-".to_string()),
         b.max_attempts_per_item,
         b.max_steps_per_attempt,
         b.max_parallel_agents,
         b.retry_backoff_secs,
+        opt(b.max_tokens),
+        opt(b.max_model_calls),
+        opt(b.max_tool_calls),
     )
 }
 
@@ -826,6 +882,9 @@ struct BudgetUsage {
     item_count: usize,
     attempts_total: usize,
     artifacts_total: usize,
+    /// Tokens, model and tool calls of the whole project — the same sums
+    /// `scheduler::decide` checks against the budget.
+    totals: UsageTotals,
 }
 
 fn budget_usage(snapshot: &WorkState, run_id: Option<&str>, run: Option<&WorkRun>) -> BudgetUsage {
@@ -845,9 +904,11 @@ fn budget_usage(snapshot: &WorkState, run_id: Option<&str>, run: Option<&WorkRun
             .attempts
             .values()
             .filter(|a| {
+                // Attempts of a deleted item were spent all the same.
                 snapshot
                     .items
                     .get(&a.work_item_id)
+                    .or_else(|| snapshot.deleted_items.get(&a.work_item_id))
                     .is_some_and(|it| it.run_id == rid)
             })
             .count(),
@@ -858,7 +919,27 @@ fn budget_usage(snapshot: &WorkState, run_id: Option<&str>, run: Option<&WorkRun
         item_count,
         attempts_total,
         artifacts_total: snapshot.artifacts.len(),
+        totals: snapshot.usage_totals(),
     }
+}
+
+/// Label and value of the `status`/`watch` lines for tokens, model and
+/// tool calls against their limits (`-` = no limit).
+fn usage_lines(totals: &UsageTotals, budget: &WorkBudget) -> [(&'static str, String); 3] {
+    let line = |used: u64, limit: Option<u64>| {
+        let limit = limit
+            .map(|n| n.to_string())
+            .unwrap_or_else(|| "-".to_string());
+        format!("{used} / {limit}")
+    };
+    [
+        ("Tokens", line(totals.tokens, budget.max_tokens)),
+        (
+            "Model calls",
+            line(totals.model_calls, budget.max_model_calls),
+        ),
+        ("Tool calls", line(totals.tool_calls, budget.max_tool_calls)),
+    ]
 }
 
 /// Die gerade laufenden Items eines Laufs (Status `Running`) samt Agent,
@@ -1010,6 +1091,16 @@ fn apply_budget_flags(flags: &Flags, budget: &mut WorkBudget) -> Result<bool, St
         budget.retry_backoff_secs = v;
         changed = true;
     }
+    for (name, field) in [
+        ("--max-tokens", &mut budget.max_tokens),
+        ("--max-model-calls", &mut budget.max_model_calls),
+        ("--max-tool-calls", &mut budget.max_tool_calls),
+    ] {
+        if let Some(v) = parse_opt::<u64>(flags, name)? {
+            *field = Some(v);
+            changed = true;
+        }
+    }
     Ok(changed)
 }
 
@@ -1048,6 +1139,9 @@ fn cmd_create(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Exit
             "--max-steps",
             "--max-parallel",
             "--retry-backoff",
+            "--max-tokens",
+            "--max-model-calls",
+            "--max-tool-calls",
             "--items",
             "--verify-command",
             "--format",
@@ -1926,7 +2020,11 @@ fn cmd_run(
             .protect_paths
             .iter()
             .cloned()
-            .chain([JOURNAL_FILE.to_string(), LOCK_FILE.to_string()])
+            .chain(
+                [JOURNAL_FILE, LOCK_FILE, CONTROL_FILE]
+                    .iter()
+                    .map(|name| name.to_string()),
+            )
             .collect(),
         allow_read: deps.allow_read.clone(),
         strategy,
@@ -2345,6 +2443,9 @@ fn cmd_status(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Exit
                 "git_stray_branch_note": git_stray_note,
                 "attempts_total": usage.attempts_total,
                 "artifacts_total": usage.artifacts_total,
+                "tokens": usage.totals.tokens,
+                "model_calls": usage.totals.model_calls,
+                "tool_calls": usage.totals.tool_calls,
                 "elapsed_wall_secs": usage.elapsed_wall_secs,
                 "item_count": usage.item_count,
                 // `running_item` ist das erste laufende Item — der Schlüssel
@@ -2443,6 +2544,9 @@ fn cmd_status(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Exit
             let _ = writeln!(out, "Items gesamt  : {} / {item_limit}", usage.item_count);
             let _ = writeln!(out, "Versuche      : {}", usage.attempts_total);
             let _ = writeln!(out, "Artefakte     : {}", usage.artifacts_total);
+            for (label, value) in usage_lines(&usage.totals, &project.budget) {
+                let _ = writeln!(out, "{label:<14}: {value}");
+            }
             for r in &running {
                 let _ = writeln!(
                     out,
@@ -2887,6 +2991,12 @@ fn render_watch_once(
                     "max_work_items": project.budget.max_work_items,
                     "attempts_total": usage.attempts_total,
                     "artifacts_total": usage.artifacts_total,
+                    "tokens": usage.totals.tokens,
+                    "max_tokens": project.budget.max_tokens,
+                    "model_calls": usage.totals.model_calls,
+                    "max_model_calls": project.budget.max_model_calls,
+                    "tool_calls": usage.totals.tool_calls,
+                    "max_tool_calls": project.budget.max_tool_calls,
                 },
                 "waiting": waiting,
                 "events_tail": tail_entries,
@@ -2950,15 +3060,19 @@ fn render_watch_once(
                 .max_work_items
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| "-".to_string());
+            // Labels padded to the longest one ("Model calls").
             let _ = writeln!(out, "\nBudget:");
             let _ = writeln!(
                 out,
-                "  Laufzeit : {}s / {wall_limit}s",
+                "  Wall time  : {}s / {wall_limit}s",
                 usage.elapsed_wall_secs
             );
-            let _ = writeln!(out, "  Items    : {} / {item_limit}", usage.item_count);
-            let _ = writeln!(out, "  Versuche : {}", usage.attempts_total);
-            let _ = writeln!(out, "  Artefakte: {}", usage.artifacts_total);
+            let _ = writeln!(out, "  Items      : {} / {item_limit}", usage.item_count);
+            let _ = writeln!(out, "  Attempts   : {}", usage.attempts_total);
+            let _ = writeln!(out, "  Artifacts  : {}", usage.artifacts_total);
+            for (label, value) in usage_lines(&usage.totals, &project.budget) {
+                let _ = writeln!(out, "  {label:<11}: {value}");
+            }
             let _ = writeln!(out, "\nWartet auf: {waiting}");
             if let Some(note) = &git_stray_note {
                 let _ = writeln!(out, "\nHinweis: {note}");
@@ -3106,8 +3220,9 @@ fn cmd_pause(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitC
     let workspace = workspace_of(&flags);
     let dir_override = dir_override_of(&flags);
     let root = work_root(&workspace, dir_override.as_deref());
-    let Some(store) = open_project(&root, &project_id, err) else {
-        return ExitCode::GeneralError;
+    let store = match open_project_or_request(&root, &project_id, ControlRequest::Pause, out, err) {
+        Ok(store) => store,
+        Err(code) => return code,
     };
     let snapshot = store.snapshot();
     let Some(run_id) = latest_run_id(&snapshot) else {
@@ -3120,16 +3235,15 @@ fn cmd_pause(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitC
         .expect("run_id aus snapshot.runs");
 
     if run.status == RunStatus::Running {
-        // Ehrlich zugeben statt vorzutäuschen (Plan §„pause"): das MVP hat
-        // kein PID-/Lock-Tracking, kann also nicht unterscheiden, ob dieser
-        // 'Running'-Status von einem gerade lebenden Vordergrundprozess
-        // stammt oder von einem abgestürzten. Sicherer Default: ablehnen.
+        // This process holds the lock, so no runner is alive: the run was
+        // created but never started, or it crashed. A crashed run's claimed
+        // items need the recovery of the next start; a pause would only hide
+        // that, so refuse as before #297.
         let _ = writeln!(
             err,
-            "[FEHLER] Lauf '{run_id}' ist als 'running' markiert — prozessübergreifendes \
-             Pausieren eines laufenden Vordergrund-Laufs unterstützt das MVP nicht (kein \
-             PID-Tracking). Nutze Ctrl-C im laufenden Prozess; ein abgestürzter Lauf wird beim \
-             nächsten 'work run'/'work resume' automatisch fortgesetzt."
+            "[ERROR] Run '{run_id}' is marked running, but no process works on it (it was \
+             not started yet, or its process crashed). 'work run'/'work resume' starts or \
+             continues it; a live run is paused with 'work pause' while it runs."
         );
         return ExitCode::GeneralError;
     }
@@ -3160,12 +3274,128 @@ fn cmd_pause(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitC
     }
 }
 
+// --------------------------------------------- requests to a live run (#297)
+
+/// Opens the project for writing like [`open_project`]. When the lock is
+/// held by a live `work run` that reads requests (see `control`), it leaves
+/// `request` for that runner instead and returns that path's exit code as
+/// `Err`. Opening first means a request file left by a crashed runner never
+/// turns a direct pause or cancel into a request nobody reads.
+fn open_project_or_request(
+    root: &Path,
+    project_id: &str,
+    request: ControlRequest,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> Result<WorkStore, ExitCode> {
+    let dir = root.join(project_id);
+    if !dir.exists() {
+        let _ = writeln!(
+            err,
+            "[ERROR] Project '{project_id}' not found under '{}'.",
+            root.display()
+        );
+        return Err(ExitCode::GeneralError);
+    }
+    match WorkStore::open(&dir) {
+        Ok(store) => Ok(store),
+        Err(WorkError::Locked(_)) if control::runner_listening(&dir) => {
+            Err(request_live_run(&dir, project_id, request, out, err))
+        }
+        Err(e) => {
+            report_work_error(err, &e);
+            Err(ExitCode::GeneralError)
+        }
+    }
+}
+
+/// Leaves `request` for the live runner of the project in `dir`. Reads the
+/// journal without the lock only to refuse a run that already ended, with the
+/// same message as the direct path. The request file is opened before that
+/// check, so the request reaches the runner that was checked, never a later
+/// one (see `control`).
+fn request_live_run(
+    dir: &Path,
+    project_id: &str,
+    request: ControlRequest,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> ExitCode {
+    let (verb, done) = match request {
+        ControlRequest::Pause => ("pause", "paused"),
+        ControlRequest::Cancel => ("cancel", "canceled"),
+    };
+    let mut requests = match RequestFile::open(dir) {
+        Ok(requests) => requests,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            let _ = writeln!(
+                err,
+                "[ERROR] The run of project '{project_id}' ended just now; nothing was \
+                 requested. Check with 'agentkit work status {project_id}'."
+            );
+            return ExitCode::GeneralError;
+        }
+        Err(e) => {
+            let _ = writeln!(
+                err,
+                "[ERROR] Could not leave the {verb} request in '{}': {e}",
+                dir.join(CONTROL_FILE).display()
+            );
+            return ExitCode::GeneralError;
+        }
+    };
+    let state = match WorkStore::open_read_only(dir) {
+        Ok(state) => state,
+        Err(e) => {
+            report_work_error(err, &e);
+            return ExitCode::GeneralError;
+        }
+    };
+    let Some(run_id) = latest_run_id(&state) else {
+        let _ = writeln!(err, "[ERROR] Project '{project_id}' has no run.");
+        return ExitCode::GeneralError;
+    };
+    let status = state.runs[&run_id].status;
+    if matches!(status, RunStatus::Completed | RunStatus::Canceled) {
+        let _ = writeln!(
+            err,
+            "[ERROR] Run '{run_id}' is already {} and cannot be {done}.",
+            run_status_str(status)
+        );
+        return ExitCode::GeneralError;
+    }
+    let pending = match requests.leave(request) {
+        Ok(pending) => pending,
+        Err(e) => {
+            let _ = writeln!(
+                err,
+                "[ERROR] Could not leave the {verb} request in '{}': {e}",
+                dir.join(CONTROL_FILE).display()
+            );
+            return ExitCode::GeneralError;
+        }
+    };
+    let what = if pending == request {
+        format!("{verb} requested. Its attempts stop at their next step, then the run is {done}.")
+    } else {
+        "a cancel is already requested, so the run is canceled, not paused.".to_string()
+    };
+    let _ = writeln!(
+        out,
+        "Run '{run_id}' is running in another process: {what} Check with 'agentkit work status \
+         {project_id}'. If that process was killed, nothing reads the request: remove its stale \
+         'work.lock' and run the command again."
+    );
+    ExitCode::Success
+}
+
 // ------------------------------------------------------------------ cancel
 
 /// Cancels the latest run of a project (`RunCanceled`, which cascades to every
-/// open item, see `state::apply`). The exclusive project lock taken by
-/// `open_project` is the cross-process guard: while a `work run` is alive the
-/// open fails, so no live worker can be pulled from under its feet.
+/// open item, see `state::apply`). The exclusive project lock is the
+/// cross-process guard: while a `work run` is alive, this process never
+/// writes the journal; it leaves a request and the runner cancels itself
+/// once its workers have stopped (#297).
 fn cmd_cancel(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitCode {
     let flags = match parse_flags_checked("cancel", args, &["-w", "--workspace", "--dir"], &[], err)
     {
@@ -3179,8 +3409,9 @@ fn cmd_cancel(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Exit
     let workspace = workspace_of(&flags);
     let dir_override = dir_override_of(&flags);
     let root = work_root(&workspace, dir_override.as_deref());
-    let Some(store) = open_project(&root, project_id, err) else {
-        return ExitCode::GeneralError;
+    let store = match open_project_or_request(&root, project_id, ControlRequest::Cancel, out, err) {
+        Ok(store) => store,
+        Err(code) => return code,
     };
     let before = store.snapshot();
     let Some(run_id) = latest_run_id(&before) else {
@@ -3222,8 +3453,7 @@ fn cmd_cancel(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Exit
 // --------------------------------------------------------------- add-items
 
 /// Appends the items of an `--items` file to the latest run of an existing
-/// project. Items can only be added: edit and delete would need new journal
-/// events, which the CLI does not invent on its own.
+/// project. Changing existing items is `edit-item`/`delete-item`.
 fn cmd_add_items(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitCode {
     let flags = match parse_flags_checked(
         "add-items",
@@ -3281,6 +3511,172 @@ fn cmd_add_items(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> E
     }
     let added = store.snapshot().items.len() - before.items.len();
     let _ = writeln!(out, "Added {added} item(s) to run '{run_id}'.");
+    ExitCode::Success
+}
+
+// ------------------------------------------------------ edit-item / delete-item
+
+/// The message of a refused edit or delete. `WorkState::check_editable`/
+/// `check_deletable` hold the rules; their message is printed without the
+/// error-kind prefix of `WorkError`'s `Display`.
+fn report_item_change_error(err: &mut dyn Write, e: &WorkError) {
+    match e {
+        WorkError::Invalid(m) | WorkError::NotFound(m) => {
+            let _ = writeln!(err, "[ERROR] {m}");
+        }
+        other => report_work_error(err, other),
+    }
+}
+
+/// Parses the shared `<work-item-id> -p <project-id>` part of `edit-item` and
+/// `delete-item` and opens the project with its lock.
+fn open_item_project(
+    cmd: &str,
+    flags: &Flags,
+    err: &mut dyn Write,
+) -> Option<(WorkStore, WorkItemId)> {
+    let ([item_id], Some(project_id)) = (
+        flags.positionals.as_slice(),
+        flags.value(&["-p", "--project"]),
+    ) else {
+        let _ = writeln!(
+            err,
+            "[ERROR] Usage: agentkit work {cmd} <work-item-id> -p <project-id> (see \
+             'agentkit work --help')"
+        );
+        return None;
+    };
+    let root = work_root(&workspace_of(flags), dir_override_of(flags).as_deref());
+    let store = open_project(&root, &project_id, err)?;
+    Some((store, item_id.clone()))
+}
+
+/// Changes title, description or acceptance criteria of a pending or failed
+/// item (`WorkItemEdited`). The rules live in `WorkState::check_editable`, so
+/// the journal refuses what the CLI would refuse.
+fn cmd_edit_item(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitCode {
+    let flags = match parse_flags_checked(
+        "edit-item",
+        args,
+        &[
+            "-p",
+            "--project",
+            "-w",
+            "--workspace",
+            "--dir",
+            "--title",
+            "--description",
+            "--criterion",
+        ],
+        &["--clear-criteria"],
+        err,
+    ) {
+        Ok(f) => f,
+        Err(code) => return code,
+    };
+    let criteria = flags.all("--criterion");
+    if !criteria.is_empty() && flags.has(&["--clear-criteria"]) {
+        let _ = writeln!(
+            err,
+            "[ERROR] --criterion and --clear-criteria exclude each other."
+        );
+        return ExitCode::GeneralError;
+    }
+    let trimmed = |v: Option<String>| v.map(|v| v.trim().to_string());
+    let title = trimmed(flags.value(&["--title"]));
+    let description = trimmed(flags.value(&["--description"]));
+    let acceptance_criteria = if flags.has(&["--clear-criteria"]) {
+        Some(Vec::new())
+    } else if criteria.is_empty() {
+        None
+    } else {
+        let list: Vec<String> = criteria.iter().map(|c| c.trim().to_string()).collect();
+        if list.iter().any(String::is_empty) {
+            let _ = writeln!(err, "[ERROR] --criterion must not be empty.");
+            return ExitCode::GeneralError;
+        }
+        Some(list)
+    };
+    let changed: Vec<&str> = [
+        ("title", title.is_some()),
+        ("description", description.is_some()),
+        ("acceptance criteria", acceptance_criteria.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(name, set)| set.then_some(name))
+    .collect();
+    if changed.is_empty() {
+        let _ = writeln!(
+            err,
+            "[ERROR] Nothing to edit: give --title, --description, --criterion or \
+             --clear-criteria."
+        );
+        return ExitCode::GeneralError;
+    }
+    let Some((store, item_id)) = open_item_project("edit-item", &flags, err) else {
+        return ExitCode::GeneralError;
+    };
+    match store.submit(WorkEvent::WorkItemEdited {
+        item: item_id.clone(),
+        title,
+        description,
+        acceptance_criteria,
+        at_ms: now_ms(),
+    }) {
+        Ok(_) => {
+            let _ = writeln!(
+                out,
+                "Work item '{item_id}' updated ({}).",
+                changed.join(", ")
+            );
+            ExitCode::Success
+        }
+        Err(e) => {
+            report_item_change_error(err, &e);
+            ExitCode::GeneralError
+        }
+    }
+}
+
+/// Deletes a pending, failed or canceled item (`WorkItemDeleted`, a
+/// tombstone). The rules live in `WorkState::check_deletable`.
+fn cmd_delete_item(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitCode {
+    let flags = match parse_flags_checked(
+        "delete-item",
+        args,
+        &["-p", "--project", "-w", "--workspace", "--dir"],
+        &[],
+        err,
+    ) {
+        Ok(f) => f,
+        Err(code) => return code,
+    };
+    let Some((store, item_id)) = open_item_project("delete-item", &flags, err) else {
+        return ExitCode::GeneralError;
+    };
+    if let Err(e) = store.submit(WorkEvent::WorkItemDeleted {
+        item: item_id.clone(),
+        at_ms: now_ms(),
+    }) {
+        report_item_change_error(err, &e);
+        return ExitCode::GeneralError;
+    }
+    let snapshot = store.snapshot();
+    let attempts = snapshot
+        .attempts
+        .values()
+        .filter(|a| a.work_item_id == item_id)
+        .count();
+    let artifacts = snapshot
+        .artifacts
+        .values()
+        .filter(|a| a.work_item_id == item_id)
+        .count();
+    let _ = writeln!(
+        out,
+        "Work item '{item_id}' deleted. Its {attempts} attempt(s) and {artifacts} artifact(s) \
+         stay as history."
+    );
     ExitCode::Success
 }
 
@@ -3432,6 +3828,9 @@ fn cmd_budget(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Exit
             "--max-steps",
             "--max-parallel",
             "--retry-backoff",
+            "--max-tokens",
+            "--max-model-calls",
+            "--max-tool-calls",
             "--format",
         ],
         &[],

@@ -155,6 +155,47 @@ fn coding_tools_deklarieren_ihre_wirkung() {
     }
 }
 
+/// The agent loop with `web_fetch` (feature `web`): the model asks for a local
+/// address, gets a soft error back (no ERROR event, no connection) and answers.
+#[cfg(feature = "web")]
+#[test]
+fn web_fetch_refuses_a_local_address_in_the_loop() {
+    let ws = std::env::temp_dir().join(format!("agentkit_web_it_{}", std::process::id()));
+    let mut reg = ToolRegistry::new();
+    CodingTools::new(ws.to_str().unwrap(), false)
+        .with_web_fetch(true)
+        .register(&mut reg, None);
+    let turns = vec![
+        vec![Chunk::tool(
+            0,
+            "c1",
+            "web_fetch",
+            &json!({"url": "http://169.254.169.254/latest/meta-data/"}).to_string(),
+        )],
+        vec![Chunk::text("Blocked.")],
+    ];
+    let mut agent = Agent::builder(Arc::new(FakeLlm::new(turns)))
+        .tools(reg)
+        .strategy(Strategy::Plain)
+        .build();
+    let mut events = Vec::new();
+    agent.run_cb("fetch it", None, |ev| events.push(ev));
+    let result = events
+        .iter()
+        .find_map(|e| match &e.data {
+            EventData::ToolResult { name, result } if name == "web_fetch" => Some(result.clone()),
+            _ => None,
+        })
+        .expect("web_fetch result");
+    assert!(
+        result.starts_with("ERROR: ") && result.contains("no public address"),
+        "{result}"
+    );
+    assert!(events.iter().all(|e| e.etype != agentkit::events::ERROR));
+    assert!(events.iter().any(|e| e.etype == FINAL));
+    let _ = std::fs::remove_dir_all(ws);
+}
+
 /// Hooks hängen an den Coding-Tools: ein Pre-Hook mit Exit 2 verhindert das
 /// Schreiben, ein Post-Hook sieht die geschriebene Datei — und jede Registry,
 /// die aus derselben Instanz entsteht (Sub-Agenten, Schwarm), erbt sie.
@@ -3002,6 +3043,22 @@ fn config_maps_allow_liste_zu_env() {
     let pairs = agentkit::config_env_pairs(&cfg);
     let get = |k: &str| pairs.iter().find(|(n, _)| n == k).map(|(_, v)| v.as_str());
     assert_eq!(get("AGENTKIT_ALLOW"), Some("docker,git"));
+}
+
+/// `"web_fetch": true` switches the tool on through `AGENTKIT_WEB_FETCH`; any
+/// other value sets nothing, so the tool stays off.
+#[test]
+fn config_web_fetch_true_maps_to_env() {
+    let get = |cfg: Value| {
+        agentkit::config_env_pairs(&cfg)
+            .into_iter()
+            .find(|(n, _)| n == "AGENTKIT_WEB_FETCH")
+            .map(|(_, v)| v)
+    };
+    assert_eq!(get(json!({ "web_fetch": true })), Some("1".to_string()));
+    assert_eq!(get(json!({ "web_fetch": false })), None);
+    assert_eq!(get(json!({ "web_fetch": "true" })), None);
+    assert_eq!(get(json!({})), None);
 }
 
 /// Eine leere `allow`-Liste erzeugt kein Paar — sonst würde `AGENTKIT_ALLOW=` gesetzt
@@ -8873,4 +8930,89 @@ fn abgeschnittene_grosse_tool_argumente_bleiben_gueltiges_json() {
     assert!(gespeichert.len() < 20_000);
     let v: Value = serde_json::from_str(gespeichert).expect("gültiges JSON");
     assert!(v["truncated_arguments"].is_string());
+}
+
+/// Issue #277: a subdirectory's `AGENTS.md` reaches the agent with the first
+/// tool result below it, but only where the workspace file's prose would:
+/// not under `--no-project-instructions` and not under an own `--system`.
+#[test]
+fn nested_agents_md_follows_the_project_instructions() {
+    let dir = std::env::temp_dir().join(format!("agentkit_nested_wiring_{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub").join("AGENTS.md"), "NESTED RULE").unwrap();
+    std::fs::write(dir.join("sub").join("a.txt"), "alpha").unwrap();
+    let ws = dir.to_str().unwrap();
+
+    let read = |system: Option<&str>, project_instructions: bool| {
+        let cfg = agentkit::CodingAgentConfig {
+            workspace: ws,
+            strategy: Strategy::Plain,
+            max_steps: 4,
+            skills: None,
+            agents: None,
+            agents_only: false,
+            protect_paths: &[],
+            allow_read: &[],
+            memory: None,
+            subagents: false,
+            system,
+            tool_system: None,
+            verify: false,
+            shell_timeout: 5,
+            dry_run: false,
+            extra_tools: None,
+            helper_ctx_budget: None,
+            project_instructions,
+        };
+        let (agent, ..) = agentkit::build_coding_agent(
+            Arc::new(FakeLlm::new(vec![])),
+            &cfg,
+            Arc::new(|_: &str| true),
+            Arc::new(agentkit::McpHub::empty()),
+        );
+        agent
+            .tools
+            .call("read_file", serde_json::json!({"path": "sub/a.txt"}))
+            .unwrap()
+    };
+
+    // Unless someone turned it off in the environment of this test run.
+    if std::env::var_os(agentkit::NESTED_INSTRUCTIONS_ENV).is_none() {
+        assert!(read(None, true).contains("NESTED RULE"));
+    }
+    assert!(!read(None, false).contains("NESTED RULE"));
+    assert!(!read(Some("own instructions"), true).contains("NESTED RULE"));
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Issue #277: after `/clear` (and a rewind or compaction) the note may be
+/// gone from the context, so the next read below the directory brings it
+/// back.
+#[test]
+fn nested_agents_md_comes_back_after_a_conversation_reset() {
+    let dir = std::env::temp_dir().join(format!("agentkit_nested_reset_{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub").join("AGENTS.md"), "NESTED RULE").unwrap();
+    std::fs::write(dir.join("sub").join("a.txt"), "alpha").unwrap();
+    let mut tools = agentkit::ToolRegistry::new();
+    agentkit::CodingTools::new(dir.to_str().unwrap(), false)
+        .with_nested_instructions(true)
+        .register(&mut tools, None);
+    let mut agent = agentkit::Agent::new(Arc::new(FakeLlm::new(vec![])), tools);
+    let read = |agent: &agentkit::Agent| {
+        agent
+            .tools
+            .call("read_file", serde_json::json!({"path": "sub/a.txt"}))
+            .unwrap()
+    };
+
+    assert!(read(&agent).contains("NESTED RULE"));
+    assert!(!read(&agent).contains("NESTED RULE"));
+    agent.reset_conversation().unwrap();
+    assert!(read(&agent).contains("NESTED RULE"));
+
+    std::fs::remove_dir_all(&dir).ok();
 }
