@@ -149,7 +149,7 @@ OPTIONEN:
   gemessenen Token-Verbrauch als JSON nach DATEI schreiben:
   Modell, input/cached_input/output_tokens, alle Agenten
   zusammen. Ohne Inhalte — für Kostenabrechnung ohne Trace.
-  Untergrenze: Kompaktierungs-Calls fehlen. Endet der Lauf vor
+  Kompaktierungs-Calls zählen mit. Endet der Lauf vor
   dem Schreiben, fehlt die Datei (eine alte wird gelöscht)
   --provider P          auto | azure | openai | openai/responses | anthropic | demo (Default: auto)
   --demo                Demo-Modus erzwingen (netzfrei)

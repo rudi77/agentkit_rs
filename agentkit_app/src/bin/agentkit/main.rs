@@ -65,6 +65,7 @@ use sitzung::{chosen_session, load_session, resolve_session};
 use verben::{
     emit_pdf_text, resolve_command, run_checkpoints_cmd, run_config_cmd, run_graph_cmd,
     run_packages_cmd, run_upgrade_cmd, run_viz_cmd, run_work_cmd, run_workspace_cmd,
+    session_commands,
 };
 
 #[cfg(all(feature = "tui", feature = "ctxman"))]
@@ -409,6 +410,11 @@ fn main() -> std::io::Result<()> {
     if let Some(path) = args.session.as_deref() {
         load_session(&mut agent, path);
     }
+    let (prompt_commands, warnings) = session_commands(args.tools.is_none());
+    for w in warnings {
+        println!("{}{w}{}", pal.yellow, pal.reset);
+    }
+    let prompt_commands = repl::drop_shadowed_commands(prompt_commands, pal);
     let ctx = ReplCtx {
         plan: &plan,
         skills: skills.as_ref(),
@@ -436,6 +442,7 @@ fn main() -> std::io::Result<()> {
         token_limit: args.token_limit,
         graph_dir: args.graph.as_deref().filter(|_| graph_active(&args)),
         ws_name: std::cell::RefCell::new(args.ws_name.clone()),
+        prompt_commands: &prompt_commands,
     };
     // `stdin_is_tty` kommt von oben: die Entscheidung „Skript oder Mensch"
     // gehört zum stdin-Kontrakt und wird nur EINMAL getroffen.
@@ -655,6 +662,12 @@ fn launch_tui(args: &Args) -> std::io::Result<()> {
         #[cfg(not(feature = "graph"))]
         let (graph_recall, graph_commands) = (None, Vec::new());
         let (skills, agents) = with_installed(args);
+        // Before the TUI owns the screen; the TUI itself reports the commands
+        // a built-in shadows (it knows its own built-ins).
+        let (prompt_commands, warnings) = session_commands(args.tools.is_none());
+        for w in warnings {
+            eprintln!("[WARN] {w}");
+        }
         agentkit::tui::run(agentkit::tui::TuiConfig {
             strategy: args.strategy,
             run_strategy: args.run_strategy,
@@ -686,6 +699,7 @@ fn launch_tui(args: &Args) -> std::io::Result<()> {
             ctx_compaction_model: args.ctx_compaction_model.clone(),
             turn_context: graph_recall,
             extra_commands: graph_commands,
+            prompt_commands,
             fact_listener: graph_fakten,
             on_exit: graph_ende,
             extra_tools: extras.build(),
