@@ -229,7 +229,7 @@ pub(super) fn message(v: &Value) -> Result<Message, String> {
 }
 
 /// Verbrauch aus `response.usage`. `None`, wenn er fehlt.
-fn parse_usage(u: &Value) -> Option<Usage> {
+pub(super) fn parse_usage(u: &Value) -> Option<Usage> {
     Some(Usage {
         input_tokens: u["input_tokens"].as_u64()?,
         output_tokens: u["output_tokens"].as_u64().unwrap_or(0),
@@ -254,6 +254,10 @@ struct Event {
     /// das ganze Ereignis unlesbar machen.
     #[serde(default)]
     delta: Value,
+    /// Position of a reasoning summary part; read at
+    /// `response.reasoning_summary_part.added`.
+    #[serde(default)]
+    summary_index: Value,
     /// Nur Kopf des Items (Typ, ID, Name); gelesen bei `output_item.added`.
     /// Kein Objekt (in einem übergangenen Ereignis) = `None`, kein Abbruch.
     #[serde(default, deserialize_with = "item_head")]
@@ -364,6 +368,20 @@ fn handle(ev: Event) -> SseStep {
         "response.output_text.delta" | "response.refusal.delta" => match ev.delta.as_str() {
             Some(text) => SseStep::Chunk(Chunk::text(text)),
             None => SseStep::Skip,
+        },
+        // Reasoning summaries (only when the request asks for them, see
+        // `OPENAI_REASONING_SUMMARY`) and raw reasoning text (some open-weight
+        // models) are shown, never kept: reasoning items are dropped anyway.
+        "response.reasoning_summary_text.delta" | "response.reasoning_text.delta" => {
+            match ev.delta.as_str() {
+                Some(text) if !text.is_empty() => SseStep::Chunk(Chunk::thinking(text)),
+                _ => SseStep::Skip,
+            }
+        }
+        // A summary comes in parts; without a break they would run together.
+        "response.reasoning_summary_part.added" => match ev.summary_index.as_u64() {
+            Some(i) if i > 0 => SseStep::Chunk(Chunk::thinking("\n\n")),
+            _ => SseStep::Skip,
         },
         "response.output_item.added" => {
             let Some(item) = &ev.item else {
@@ -869,5 +887,37 @@ mod tests {
             ),
             "{err}"
         );
+    }
+
+    /// Reasoning summary parts and raw reasoning text become thinking chunks,
+    /// with a paragraph break between summary parts; the answer stays apart.
+    #[test]
+    fn reasoning_summary_and_text_become_thinking() {
+        let out = chunks_from(&[
+            json!({"type": "response.reasoning_summary_part.added", "output_index": 0,
+                   "summary_index": 0, "part": {"type": "summary_text", "text": ""}}),
+            json!({"type": "response.reasoning_summary_text.delta", "output_index": 0,
+                   "summary_index": 0, "delta": "First."}),
+            json!({"type": "response.reasoning_summary_part.added", "output_index": 0,
+                   "summary_index": 1, "part": {"type": "summary_text", "text": ""}}),
+            json!({"type": "response.reasoning_summary_text.delta", "output_index": 0,
+                   "summary_index": 1, "delta": "Second."}),
+            json!({"type": "response.reasoning_summary_text.done", "output_index": 0,
+                   "summary_index": 1, "text": "Second."}),
+            json!({"type": "response.reasoning_text.delta", "output_index": 0, "delta": "raw"}),
+            json!({"type": "response.output_text.delta", "output_index": 1, "delta": "Answer"}),
+            json!({"type": "response.completed", "response": {}}),
+        ]);
+        let chunks: Vec<Chunk> = out.into_iter().map(Result::unwrap).collect();
+        let thinking: String = chunks
+            .iter()
+            .filter_map(|c| c.delta.thinking.clone())
+            .collect();
+        assert_eq!(thinking, "First.\n\nSecond.raw");
+        let text: String = chunks
+            .iter()
+            .filter_map(|c| c.delta.content.clone())
+            .collect();
+        assert_eq!(text, "Answer");
     }
 }

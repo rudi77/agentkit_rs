@@ -1112,7 +1112,7 @@ fn draw_help_modal(
         ),
         row(
             "Ctrl+O / F3",
-            "Kompakten ↔ ausführlichen Tool-Verlauf umschalten",
+            "Show or hide tool details and model thinking",
         ),
         row("Ctrl+R / /diff", "Farbige Git-Diff-Ansicht öffnen"),
         row("Ctrl+P", "Befehls-Palette (Slash-Popup) öffnen"),

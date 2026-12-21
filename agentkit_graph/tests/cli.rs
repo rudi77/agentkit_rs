@@ -404,3 +404,206 @@ fn repair_only_moves_confirmed_documents_that_are_still_broken() {
     assert!(result.is_err());
     assert!(String::from_utf8(out).unwrap().contains("late.md"));
 }
+
+fn entity_named(dir: &Path, name: &str) -> String {
+    GraphStore::open_read_only(dir)
+        .unwrap()
+        .entities()
+        .find(|e| e.canonical_name == name)
+        .unwrap_or_else(|| panic!("no entity '{name}'"))
+        .id
+        .clone()
+}
+
+#[test]
+fn forget_entity_dry_run_lists_what_goes_and_changes_nothing() {
+    let u = Umgebung::neu("forget_entity_dry");
+    let needs = lerne(&u.projekt(), "Deploy", "needs", "VPN");
+    let uses = lerne(&u.projekt(), "VPN", "uses", "WireGuard");
+    let stays = lerne(&u.projekt(), "Deploy", "uses", "Ansible");
+    let vpn = entity_named(&u.projekt(), "VPN");
+
+    // A dry run asks nothing: with "no" as the answer it still succeeds.
+    for args in [["forget", &vpn, "--dry-run"], ["forget", "--dry-run", &vpn]] {
+        let (result, listing) = u.graph(&args, false);
+        result.unwrap();
+        assert!(listing.contains("nothing changed"), "{listing}");
+        assert!(listing.contains("Claims (2):"), "{listing}");
+        assert!(listing.contains(&format!("[{needs}]")), "{listing}");
+        assert!(listing.contains(&format!("[{uses}]")), "{listing}");
+        assert!(!listing.contains(&format!("[{stays}]")), "{listing}");
+        // VPN itself and WireGuard, which hangs only on it; Deploy stays.
+        assert!(listing.contains("Entities (2):"), "{listing}");
+        assert!(listing.contains(&format!("[{vpn}] VPN")), "{listing}");
+        assert!(listing.contains("WireGuard"), "{listing}");
+    }
+    let index = GraphStore::open_read_only(u.projekt()).unwrap();
+    assert_eq!(index.claim_count(), 3);
+    assert_eq!(index.entity_count(), 4);
+}
+
+#[test]
+fn forget_entity_deletes_it_with_its_claims_only_after_confirmation() {
+    let u = Umgebung::neu("forget_entity");
+    let needs = lerne(&u.projekt(), "Deploy", "needs", "VPN");
+    let stays = lerne(&u.projekt(), "Deploy", "uses", "Ansible");
+    let vpn = entity_named(&u.projekt(), "VPN");
+
+    let (no, _) = u.graph(&["forget", &vpn], false);
+    assert!(no.is_err());
+    assert_eq!(
+        GraphStore::open_read_only(u.projekt())
+            .unwrap()
+            .claim_count(),
+        2
+    );
+
+    // The question names what goes before anything is deleted.
+    let mut question = String::new();
+    let mut confirm = |q: &str| {
+        question = q.to_string();
+        true
+    };
+    let mut out = Vec::new();
+    dispatch(
+        &["forget".to_string(), vpn.clone()],
+        &mut GraphCli {
+            project_dir: u.projekt(),
+            user_dir: Some(u.benutzer()),
+            human: Actor::human("dana"),
+            owner_key: Some(u.schluessel.clone()),
+            confirm: &mut confirm,
+        },
+        &mut out,
+    )
+    .unwrap();
+    assert!(question.contains(&format!("[{needs}]")), "{question}");
+    assert!(question.contains("PERMANENTLY"), "{question}");
+
+    let index = GraphStore::open_read_only(u.projekt()).unwrap();
+    assert!(index.entity(&vpn).is_none());
+    assert!(index.claim(&needs).is_none());
+    assert!(index.claim(&stays).is_some());
+    assert_eq!(index.source_count(), 1);
+    assert!(u.ok(&["doctor"]).contains("Keine Auffälligkeiten"));
+}
+
+#[test]
+fn forget_entity_reaches_the_user_bundle_with_the_prefix() {
+    let u = Umgebung::neu("forget_entity_user");
+    let id = lerne(&u.projekt(), "ripgrep", "replaces", "grep");
+    u.ok(&["promote", "--user", &id]);
+    let grep = format!("u:{}", entity_named(&u.benutzer(), "grep"));
+
+    let listing = u.ok(&["forget", &grep, "--dry-run"]);
+    assert!(listing.contains("[u:C-1]"), "{listing}");
+    assert!(listing.contains(&format!("[{grep}] grep")), "{listing}");
+
+    u.ok(&["forget", &grep]);
+    let user = GraphStore::open_read_only(u.benutzer()).unwrap();
+    assert_eq!(user.claim_count(), 0);
+    assert_eq!(user.entity_count(), 0);
+    // The project bundle is untouched.
+    assert_eq!(
+        GraphStore::open_read_only(u.projekt())
+            .unwrap()
+            .claim_count(),
+        1
+    );
+}
+
+#[test]
+fn forget_of_an_unknown_id_names_both_kinds() {
+    let u = Umgebung::neu("forget_unknown");
+    lerne(&u.projekt(), "ripgrep", "replaces", "grep");
+    let (result, _) = u.graph(&["forget", "E-99", "--dry-run"], true);
+    let err = result.unwrap_err();
+    assert!(err.contains("no claim or entity 'E-99'"), "{err}");
+}
+
+#[test]
+fn forget_entity_lists_the_sources_that_go() {
+    let u = Umgebung::neu("forget_entity_sources");
+    lerne(&u.projekt(), "Deploy", "needs", "VPN");
+    lerne(&u.projekt(), "VPN", "uses", "WireGuard");
+    lerne(&u.projekt(), "Deploy", "uses", "Ansible");
+    let vpn = entity_named(&u.projekt(), "VPN");
+
+    let listing = u.ok(&["forget", &vpn, "--dry-run"]);
+    // Each claim has its own source; the two on VPN go, the third stays.
+    assert!(listing.contains("Sources (2):"), "{listing}");
+    assert!(listing.contains("test_run"), "{listing}");
+}
+
+#[test]
+fn forget_shows_control_characters_from_the_graph_escaped() {
+    let u = Umgebung::neu("forget_escape");
+    lerne(&u.projekt(), "Deploy", "needs\u{1b}[2K", "VPN\u{202e}");
+    let vpn = entity_named(&u.projekt(), "VPN\u{202e}");
+
+    let listing = u.ok(&["forget", &vpn, "--dry-run"]);
+    assert!(!listing.contains('\u{1b}'), "{listing:?}");
+    assert!(!listing.contains('\u{202e}'), "{listing:?}");
+    assert!(listing.contains("\\u{1b}[2K"), "{listing}");
+    assert!(listing.contains("VPN\\u{202e}"), "{listing}");
+}
+
+#[test]
+fn forget_deletes_nothing_when_the_graph_changed_during_the_question() {
+    let u = Umgebung::neu("forget_race");
+    lerne(&u.projekt(), "Deploy", "needs", "VPN");
+    let vpn = entity_named(&u.projekt(), "VPN");
+    let projekt = u.projekt();
+
+    // While the human reads the question, another writer adds a claim on VPN.
+    let mut confirm = |_: &str| {
+        lerne(&projekt, "VPN", "uses", "WireGuard");
+        true
+    };
+    let mut out = Vec::new();
+    let result = dispatch(
+        &["forget".to_string(), vpn.clone()],
+        &mut GraphCli {
+            project_dir: u.projekt(),
+            user_dir: Some(u.benutzer()),
+            human: Actor::human("dana"),
+            owner_key: Some(u.schluessel.clone()),
+            confirm: &mut confirm,
+        },
+        &mut out,
+    );
+    let err = result.unwrap_err();
+    assert!(err.contains("the graph changed"), "{err}");
+    let index = GraphStore::open_read_only(u.projekt()).unwrap();
+    assert!(index.entity(&vpn).is_some());
+    assert_eq!(index.claim_count(), 2);
+}
+
+#[test]
+fn forget_still_deletes_when_only_unrelated_records_changed() {
+    let u = Umgebung::neu("forget_unrelated");
+    lerne(&u.projekt(), "Deploy", "needs", "VPN");
+    let vpn = entity_named(&u.projekt(), "VPN");
+    let projekt = u.projekt();
+
+    let mut confirm = |_: &str| {
+        lerne(&projekt, "ripgrep", "replaces", "grep");
+        true
+    };
+    let mut out = Vec::new();
+    dispatch(
+        &["forget".to_string(), vpn.clone()],
+        &mut GraphCli {
+            project_dir: u.projekt(),
+            user_dir: Some(u.benutzer()),
+            human: Actor::human("dana"),
+            owner_key: Some(u.schluessel.clone()),
+            confirm: &mut confirm,
+        },
+        &mut out,
+    )
+    .unwrap();
+    let index = GraphStore::open_read_only(u.projekt()).unwrap();
+    assert!(index.entity(&vpn).is_none());
+    assert_eq!(index.claim_count(), 1);
+}

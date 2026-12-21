@@ -21,31 +21,68 @@ use std::path::{Path, PathBuf};
 /// Das GitHub-Repository, aus dem Releases geladen werden.
 pub const REPO: &str = "rudi77/agentkit_rs";
 
-/// Gemeinsamer Hinweistext für beide Fehlerzweige von [`asset_name`] — vermeidet
-/// wörtliche Duplizierung des Quellcode-Hinweises.
-const QUELLCODE_HINWEIS: &str = "Installiere stattdessen aus dem Quellcode: `cargo install \
-     --path agentkit_app --bin agentkit --features \"tui pdf ctxman tiktoken graph work viz\"`.";
+/// Shared hint for the error branch of [`asset_name`]: build from source with
+/// the feature set of the full release variant.
+const QUELLCODE_HINWEIS: &str = "Install from source instead: `cargo install \
+     --path agentkit_app --bin agentkit --features \"tui pdf ctxman tiktoken graph work viz sandbox\"`.";
 
-/// Wählt den unversionierten Release-Asset-Namen für Plattform/Variante.
+/// The platforms with release assets, for the error message of [`asset_name`].
+const PLATFORMS: &str = "linux/x86_64, linux/aarch64, windows/x86_64, macos/x86_64, macos/aarch64";
+
+/// The platforms with a static musl release asset, for the error message of
+/// [`asset_name_for_libc`].
+const MUSL_PLATFORMS: &str = "linux/x86_64";
+
+/// Picks the unversioned release asset name for platform and variant.
 ///
-/// `os`/`arch` erwarten die Strings aus `std::env::consts::OS`/`ARCH`
-/// (`"linux"`/`"windows"`, `"x86_64"`). Es gibt keine macOS- und keine
-/// aarch64-Assets — beides ist ein harter Fehler mit Hinweis auf den
-/// Quellcode-Build.
+/// `os`/`arch` expect the strings from `std::env::consts::OS`/`ARCH`
+/// (`"linux"`/`"windows"`/`"macos"`, `"x86_64"`/`"aarch64"`). The names match
+/// the `asset` entries of the build matrix in `.github/workflows/release.yml`:
+/// `agentkit-<os>-<arch>` for the full variant and `agentkit-cli-<os>-<arch>`
+/// for the variant without TUI, with `.exe` on Windows. Every other
+/// combination (e.g. Windows on aarch64) has no asset and is a hard error
+/// with a hint to build from source.
+///
+/// This is the choice for a build against the platform's default C library
+/// (glibc on Linux); a static musl build uses [`asset_name_for_libc`].
 pub fn asset_name(os: &str, arch: &str, mit_tui: bool) -> Result<&'static str, String> {
-    if arch != "x86_64" {
-        return Err(format!(
-            "Nicht unterstützte Architektur „{arch}“ — es gibt nur x86_64-Release-Assets. \
-             {QUELLCODE_HINWEIS}"
-        ));
-    }
-    match (os, mit_tui) {
-        ("linux", true) => Ok("agentkit-linux-x86_64"),
-        ("linux", false) => Ok("agentkit-cli-linux-x86_64"),
-        ("windows", true) => Ok("agentkit-windows-x86_64.exe"),
-        ("windows", false) => Ok("agentkit-cli-windows-x86_64.exe"),
+    asset_name_for_libc(os, arch, false, mit_tui)
+}
+
+/// Like [`asset_name`], but for a build against the C library `musl` names:
+/// `false` = the platform default (glibc on Linux), `true` = a static musl
+/// build (`cfg!(target_env = "musl")`).
+///
+/// A musl build upgrades to the static musl asset of the same variant,
+/// `agentkit[-cli]-linux-x86_64-musl`, never to the glibc asset: on a system
+/// without glibc (e.g. Alpine) that one would not start. Only Linux x86_64 has
+/// a musl asset; every other musl platform is a hard error with a hint to
+/// build from source.
+pub fn asset_name_for_libc(
+    os: &str,
+    arch: &str,
+    musl: bool,
+    mit_tui: bool,
+) -> Result<&'static str, String> {
+    match (os, arch, musl, mit_tui) {
+        ("linux", "x86_64", false, true) => Ok("agentkit-linux-x86_64"),
+        ("linux", "x86_64", false, false) => Ok("agentkit-cli-linux-x86_64"),
+        ("linux", "aarch64", false, true) => Ok("agentkit-linux-aarch64"),
+        ("linux", "aarch64", false, false) => Ok("agentkit-cli-linux-aarch64"),
+        ("windows", "x86_64", false, true) => Ok("agentkit-windows-x86_64.exe"),
+        ("windows", "x86_64", false, false) => Ok("agentkit-cli-windows-x86_64.exe"),
+        ("macos", "x86_64", false, true) => Ok("agentkit-macos-x86_64"),
+        ("macos", "x86_64", false, false) => Ok("agentkit-cli-macos-x86_64"),
+        ("macos", "aarch64", false, true) => Ok("agentkit-macos-aarch64"),
+        ("macos", "aarch64", false, false) => Ok("agentkit-cli-macos-aarch64"),
+        ("linux", "x86_64", true, true) => Ok("agentkit-linux-x86_64-musl"),
+        ("linux", "x86_64", true, false) => Ok("agentkit-cli-linux-x86_64-musl"),
+        (_, _, true, _) => Err(format!(
+            "No static musl release asset for platform \"{os}/{arch}\" (musl assets exist \
+             for {MUSL_PLATFORMS}). {QUELLCODE_HINWEIS}"
+        )),
         _ => Err(format!(
-            "Nicht unterstützte Plattform „{os}“ — es gibt nur Linux/Windows-Release-Assets. \
+            "No release asset for platform \"{os}/{arch}\" (assets exist for {PLATFORMS}). \
              {QUELLCODE_HINWEIS}"
         )),
     }
@@ -146,6 +183,19 @@ pub fn download_url(repo: &str, tag: &str, asset: &str) -> String {
 /// Die URL des `latest`-Release-Endpunkts der GitHub-API.
 pub fn latest_api_url(repo: &str) -> String {
     format!("https://api.github.com/repos/{repo}/releases/latest")
+}
+
+/// Returns the API's raw tag. Validate it with [`normalisiere_tag`] or
+/// [`ziel_tag`] before using it in a download URL.
+pub(crate) fn latest_release_tag(net: &dyn Netz) -> Result<String, String> {
+    let url = latest_api_url(REPO);
+    if !url.starts_with("https://api.github.com/") {
+        return Err(format!(
+            "Internal error: {url} does not point to api.github.com."
+        ));
+    }
+    let body = net.text(&url)?;
+    tag_aus_release_json(&body).ok_or_else(|| "GitHub response lacks a valid `tag_name`.".into())
 }
 
 /// Der einzige I/O-Port des Moduls: HTTP-Text/-Bytes abrufen. Zwei reale
@@ -498,27 +548,28 @@ fn sha256_hex(bytes: &[u8]) -> Result<String, String> {
     Ok(format!("{:x}", sha2::Sha256::digest(bytes)))
 }
 
-/// Without the `upgrade` feature nothing calls [`fuehre_upgrade_aus`]; should
-/// that change, the strict policy still holds: no hash, no upgrade.
+/// A caller supplying its own network adapter still needs SHA-256 support.
 #[cfg(not(feature = "upgrade"))]
 fn sha256_hex(_bytes: &[u8]) -> Result<String, String> {
     Err("This build has no SHA-256 support (feature `upgrade`).".to_string())
 }
 
-/// Checks `bytes` against the release's `SHA256SUMS`. Strict (decided on
-/// issue #61): a missing file, a missing or malformed entry and a mismatch all
-/// abort — an unverified binary is never run or installed.
-fn verify_checksum(netz: &dyn Netz, tag: &str, asset: &str, bytes: &[u8]) -> Result<(), String> {
-    let abort = "Upgrade aborted; the running binary is unchanged.";
-    let url = download_url(REPO, tag, CHECKSUM_FILE);
-    let sums = netz
-        .text(&url)
-        .map_err(|e| format!("Could not fetch {CHECKSUM_FILE} of {tag}: {e}. {abort}"))?;
-    let expected = expected_checksum(&sums, asset).map_err(|e| format!("{e} {abort}"))?;
-    let actual = sha256_hex(bytes).map_err(|e| format!("{e} {abort}"))?;
+/// Check the bytes against `SHA256SUMS` from the same tag as the asset.
+pub(crate) fn verify_checksum(
+    net: &dyn Netz,
+    tag: &str,
+    asset: &str,
+    bytes: &[u8],
+) -> Result<(), String> {
+    let sums_url = download_url(REPO, tag, CHECKSUM_FILE);
+    let sums = net
+        .text(&sums_url)
+        .map_err(|e| format!("Could not fetch {CHECKSUM_FILE} from {sums_url}: {e}."))?;
+    let expected = expected_checksum(&sums, asset)?;
+    let actual = sha256_hex(bytes)?;
     if actual != expected {
         return Err(format!(
-            "Checksum mismatch for {asset} (expected {expected}, got {actual}). {abort}"
+            "Checksum mismatch for {asset} (expected {expected}, got {actual})."
         ));
     }
     Ok(())
@@ -571,7 +622,22 @@ pub fn fuehre_upgrade_aus(
     os: &str,
     arch: &str,
 ) -> Result<String, String> {
-    let asset = asset_name(os, arch, mit_tui)?;
+    upgrade_with_libc(gewuenscht, netz, eigener_pfad, mit_tui, os, arch, false)
+}
+
+/// Like [`fuehre_upgrade_aus`], for a build against the C library `musl`
+/// names (see [`asset_name_for_libc`]): a static musl build passes
+/// `cfg!(target_env = "musl")` and so stays on the musl asset.
+pub fn upgrade_with_libc(
+    gewuenscht: Option<&str>,
+    netz: &dyn Netz,
+    eigener_pfad: &Path,
+    mit_tui: bool,
+    os: &str,
+    arch: &str,
+    musl: bool,
+) -> Result<String, String> {
+    let asset = asset_name_for_libc(os, arch, musl, mit_tui)?;
     let aktuell = env!("CARGO_PKG_VERSION");
 
     // Der neueste Release wird NUR abgefragt, wenn er die Entscheidung auch
@@ -583,19 +649,7 @@ pub fn fuehre_upgrade_aus(
         Some(_) => None,
         None => {
             eprintln!("Suche neueste Version …");
-            let api_url = latest_api_url(REPO);
-            // Struktureller Selbstschutz gegen eine künftige Änderung an
-            // `latest_api_url`: ohne diese Domain würde `netz.text` nie aufgerufen.
-            if !api_url.starts_with("https://api.github.com/") {
-                return Err(format!(
-                    "Interner Fehler: URL {api_url} zeigt nicht auf api.github.com."
-                ));
-            }
-            let body = netz.text(&api_url)?;
-            Some(
-                tag_aus_release_json(&body)
-                    .ok_or_else(|| "Antwort von GitHub enthält kein `tag_name`.".to_string())?,
-            )
+            Some(latest_release_tag(netz)?)
         }
     };
 
@@ -630,7 +684,8 @@ pub fn fuehre_upgrade_aus(
     // Before anything touches the disk: an unverified download is never
     // written, run (`--version` below) or installed.
     eprintln!("Checking {asset} against {CHECKSUM_FILE} …");
-    verify_checksum(netz, &ziel_tag_str, asset, &bytes)?;
+    verify_checksum(netz, &ziel_tag_str, asset, &bytes)
+        .map_err(|e| format!("{e} Upgrade aborted. The running binary is unchanged."))?;
 
     let eltern = eigener_pfad
         .parent()
@@ -790,16 +845,136 @@ mod tests {
         );
     }
 
-    /// macOS hat kein Release-Asset — klare Absage statt eines falschen Downloads.
     #[test]
-    fn asset_name_lehnt_macos_ab() {
-        assert!(asset_name("macos", "x86_64", true).is_err());
+    fn asset_name_returns_macos_x86_64_tui_asset() {
+        assert_eq!(
+            asset_name("macos", "x86_64", true),
+            Ok("agentkit-macos-x86_64")
+        );
     }
 
-    /// aarch64 hat ebenfalls kein Release-Asset.
     #[test]
-    fn asset_name_lehnt_aarch64_ab() {
-        assert!(asset_name("linux", "aarch64", true).is_err());
+    fn asset_name_returns_linux_aarch64_tui_asset() {
+        assert_eq!(
+            asset_name("linux", "aarch64", true),
+            Ok("agentkit-linux-aarch64")
+        );
+    }
+
+    /// macOS (Intel and Apple Silicon) and Linux on aarch64 map to their own,
+    /// distinct, unversioned assets (#291).
+    #[test]
+    fn asset_name_maps_macos_and_aarch64() {
+        let cases = [
+            ("linux", "aarch64", true, "agentkit-linux-aarch64"),
+            ("linux", "aarch64", false, "agentkit-cli-linux-aarch64"),
+            ("macos", "x86_64", true, "agentkit-macos-x86_64"),
+            ("macos", "x86_64", false, "agentkit-cli-macos-x86_64"),
+            ("macos", "aarch64", true, "agentkit-macos-aarch64"),
+            ("macos", "aarch64", false, "agentkit-cli-macos-aarch64"),
+        ];
+        for (os, arch, tui, expected) in cases {
+            assert_eq!(asset_name(os, arch, tui), Ok(expected), "{os}/{arch}/{tui}");
+        }
+    }
+
+    /// Combinations without a release asset stay a hard error that names the
+    /// platform and points to the source build.
+    #[test]
+    fn asset_name_rejects_platforms_without_asset() {
+        for (os, arch) in [
+            ("windows", "aarch64"),
+            ("linux", "x86"),
+            ("freebsd", "x86_64"),
+            ("macos", "arm"),
+        ] {
+            let err = asset_name(os, arch, true).unwrap_err();
+            assert!(err.contains(&format!("{os}/{arch}")), "{err}");
+            assert!(err.contains("cargo install"), "{err}");
+        }
+    }
+
+    /// Every supported combination has its own asset name: a new platform must
+    /// never reuse an existing download.
+    #[test]
+    fn asset_names_are_distinct() {
+        let mut names = Vec::new();
+        for os in ["linux", "windows", "macos"] {
+            for arch in ["x86_64", "aarch64"] {
+                for tui in [true, false] {
+                    if let Ok(name) = asset_name(os, arch, tui) {
+                        names.push(name);
+                    }
+                }
+            }
+        }
+        assert_eq!(names.len(), 10);
+        let mut unique = names.clone();
+        unique.sort_unstable();
+        unique.dedup();
+        assert_eq!(unique.len(), names.len(), "{names:?}");
+    }
+
+    /// A static musl build picks the musl asset of its variant (#292).
+    #[test]
+    fn asset_name_for_libc_maps_musl_on_linux_x86_64() {
+        assert_eq!(
+            asset_name_for_libc("linux", "x86_64", true, true),
+            Ok("agentkit-linux-x86_64-musl")
+        );
+        assert_eq!(
+            asset_name_for_libc("linux", "x86_64", true, false),
+            Ok("agentkit-cli-linux-x86_64-musl")
+        );
+    }
+
+    /// Without musl, `asset_name_for_libc` is exactly `asset_name`.
+    #[test]
+    fn asset_name_for_libc_without_musl_equals_asset_name() {
+        for os in ["linux", "windows", "macos", "freebsd"] {
+            for arch in ["x86_64", "aarch64", "x86"] {
+                for tui in [true, false] {
+                    assert_eq!(
+                        asset_name_for_libc(os, arch, false, tui),
+                        asset_name(os, arch, tui),
+                        "{os}/{arch}/{tui}"
+                    );
+                }
+            }
+        }
+    }
+
+    /// A musl build on a platform without a musl asset is a hard error. It
+    /// never falls back to the glibc asset, which would not start there.
+    #[test]
+    fn asset_name_for_libc_rejects_musl_without_asset() {
+        for (os, arch) in [
+            ("linux", "aarch64"),
+            ("macos", "x86_64"),
+            ("windows", "x86_64"),
+        ] {
+            for tui in [true, false] {
+                let err = asset_name_for_libc(os, arch, true, tui).unwrap_err();
+                assert!(err.contains("musl"), "{err}");
+                assert!(err.contains(&format!("{os}/{arch}")), "{err}");
+                assert!(err.contains("cargo install"), "{err}");
+            }
+        }
+    }
+
+    /// The musl asset names are distinct from every glibc asset name.
+    #[test]
+    fn musl_asset_names_do_not_reuse_existing_names() {
+        for tui in [true, false] {
+            let musl = asset_name_for_libc("linux", "x86_64", true, tui).unwrap();
+            for os in ["linux", "windows", "macos"] {
+                for arch in ["x86_64", "aarch64"] {
+                    for t in [true, false] {
+                        assert_ne!(Ok(musl), asset_name(os, arch, t));
+                    }
+                }
+            }
+        }
     }
 
     // ------------------------------------------------------- normalisiere_tag
@@ -1332,6 +1507,64 @@ mod tests {
         assert_eq!(modus, 0o700);
 
         std::fs::remove_dir_all(alt.parent().unwrap()).ok();
+    }
+
+    /// `upgrade_with_libc` with `musl` downloads the musl asset; without it,
+    /// the glibc asset, as `fuehre_upgrade_aus` does (#292).
+    #[test]
+    fn upgrade_with_libc_downloads_the_asset_of_its_libc() {
+        struct RecordingNet(std::cell::RefCell<Vec<String>>);
+        impl Netz for RecordingNet {
+            fn text(&self, url: &str) -> Result<String, String> {
+                Err(format!("unexpected text() call: {url}"))
+            }
+            fn bytes(&self, url: &str) -> Result<Vec<u8>, String> {
+                self.0.borrow_mut().push(url.to_string());
+                // Below `MIN_GROESSE`: the run ends right after the download.
+                Ok(vec![0u8; 10])
+            }
+        }
+        for (musl, asset) in [
+            (true, "agentkit-cli-linux-x86_64-musl"),
+            (false, "agentkit-cli-linux-x86_64"),
+        ] {
+            let net = RecordingNet(std::cell::RefCell::new(Vec::new()));
+            let target = tmp_pfad("libc.bin");
+            std::fs::write(&target, b"unchanged").unwrap();
+            let err =
+                upgrade_with_libc(Some("9.9.9"), &net, &target, false, "linux", "x86_64", musl)
+                    .expect_err("the fake download is too small");
+            assert!(err.contains("verdächtig klein"), "{err}");
+            assert_eq!(std::fs::read(&target).unwrap(), b"unchanged");
+            std::fs::remove_dir_all(target.parent().unwrap()).ok();
+            assert_eq!(
+                *net.0.borrow(),
+                vec![format!(
+                    "https://github.com/{REPO}/releases/download/v9.9.9/{asset}"
+                )],
+                "musl = {musl}"
+            );
+        }
+    }
+
+    /// A musl build on a platform without a musl asset fails before any
+    /// network call.
+    #[test]
+    fn upgrade_with_libc_rejects_musl_without_asset_before_the_network() {
+        struct NoNet;
+        impl Netz for NoNet {
+            fn text(&self, url: &str) -> Result<String, String> {
+                panic!("unexpected text() call: {url}")
+            }
+            fn bytes(&self, url: &str) -> Result<Vec<u8>, String> {
+                panic!("unexpected bytes() call: {url}")
+            }
+        }
+        let target = tmp_pfad("musl-arm.bin");
+        let err = upgrade_with_libc(None, &NoNet, &target, true, "linux", "aarch64", true)
+            .expect_err("no musl asset for linux/aarch64");
+        assert!(err.contains("musl"), "{err}");
+        std::fs::remove_dir_all(target.parent().unwrap()).ok();
     }
 
     // ------------------------------------------------------------ SHA256SUMS
