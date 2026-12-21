@@ -134,6 +134,10 @@ pub(crate) struct Journal {
     /// geschlossen (unter Windows lässt sich sonst nicht darüber umbenennen).
     file: Option<File>,
     lines: u64,
+    /// File size as replayed by `open`, after the tail repair. 0 when no file
+    /// existed. The compaction threshold reads this, never a second
+    /// `metadata` call, so it always measures the journal that was replayed.
+    replayed_bytes: u64,
 }
 
 impl Journal {
@@ -189,6 +193,7 @@ impl Journal {
 
         let mut state = WorkState::default();
         let mut lines = 0u64;
+        let mut replayed_bytes = 0u64;
         let mut events_replayed = 0u64;
         if path.exists() {
             let io_error = |e| WorkError::Io(format!("{}: {e}", path.display()));
@@ -215,6 +220,10 @@ impl Journal {
             }
 
             lines = replay.lines;
+            replayed_bytes = match replay.truncate_at {
+                Some(keep) => keep,
+                None => len + u64::from(replay.needs_newline),
+            };
             for line in replay.pending {
                 match line {
                     Line::Snapshot(seq, snapshot) => {
@@ -243,6 +252,7 @@ impl Journal {
                 path: path.to_path_buf(),
                 file: None,
                 lines,
+                replayed_bytes,
             },
             state,
             events_replayed,
@@ -251,6 +261,10 @@ impl Journal {
 
     pub fn lines(&self) -> u64 {
         self.lines
+    }
+
+    pub fn replayed_bytes(&self) -> u64 {
+        self.replayed_bytes
     }
 
     /// Hängt eine Ereignis-Zeile an und flusht. Erst wenn das geklappt hat,

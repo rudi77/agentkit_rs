@@ -33,9 +33,9 @@ pub use journal::JOURNAL_FILE;
 /// `open` compacts the journal only when the file is at least this large AND
 /// at least [`REWRITE_FACTOR`] times the size of the one snapshot line a
 /// rewrite would write. Bytes, not lines (#82): a heartbeat (`LeaseRenewed`)
-/// line adds no record, so under the old line rule (more than 256 lines and
-/// more than 2 lines per record) a single long attempt made every open rewrite
-/// and threw the history away.
+/// line adds no record, so the old line rule (more than 256 lines and more
+/// than 2 lines per record) rewrote far too early: one long attempt crossed it
+/// after a few hundred heartbeats and threw the history away.
 ///
 /// Measured (release build, Windows, one project, items with 20 heartbeats
 /// and one checkpoint each, as the runner writes them): replay costs about
@@ -58,6 +58,17 @@ pub const REWRITE_MIN_BYTES: u64 = 1024 * 1024;
 /// of the replay in the measurement above (0.06-3.9 ms), and runs only once
 /// the file passed [`REWRITE_MIN_BYTES`].
 const REWRITE_FACTOR: u64 = 2;
+
+/// Compaction decision of `open`. `lines`/`journal_bytes`: what the replay
+/// read; `snapshot_bytes`: the snapshot line a rewrite would write, without
+/// its newline. No replayed line means no replayed state, so nothing to
+/// compact into.
+fn should_compact(lines: u64, journal_bytes: u64, snapshot_bytes: u64) -> bool {
+    // +1: the newline that ends every journal line.
+    lines > 0
+        && journal_bytes >= REWRITE_MIN_BYTES
+        && journal_bytes >= REWRITE_FACTOR * (snapshot_bytes + 1)
+}
 
 /// Dateiname der Sperrdatei innerhalb des Projektverzeichnisses (Befund 1 des
 /// Code-Reviews). `WorkStore` sperrt sonst nur PROZESSINTERN (`RwLock`/
@@ -169,14 +180,15 @@ impl WorkStore {
         // bound while its state stays small. This is the ONLY place in the
         // crate that gives up journal history on purpose (see
         // `Journal::rewrite`); a `checkpoint()` only appends. Thresholds and
-        // their measurement: `REWRITE_MIN_BYTES`/`REWRITE_FACTOR`. The file
-        // size is read after `Journal::open`, so a repaired tail is counted
-        // as it is on disk.
-        let journal_bytes = std::fs::metadata(&journal_path).map_or(0, |m| m.len());
+        // their measurement: `REWRITE_MIN_BYTES`/`REWRITE_FACTOR`. Size and
+        // line count come from the replay itself, not from a second
+        // `metadata` call: a journal that was never replayed (0 lines) must
+        // never be replaced by the empty default state.
+        let journal_bytes = journal.replayed_bytes();
+        // Serialize the state only once the file is large enough to matter.
         if journal_bytes >= REWRITE_MIN_BYTES {
             let line = journal::snapshot_line(state.seq, now_ms(), &state)?;
-            // +1: the newline that ends every journal line.
-            if journal_bytes >= REWRITE_FACTOR * (line.len() as u64 + 1) {
+            if should_compact(journal.lines(), journal_bytes, line.len() as u64) {
                 journal.rewrite(&line)?;
             }
         }
@@ -381,5 +393,24 @@ impl Drop for WorkStore {
         if let Some(dir) = &self.dir {
             let _ = std::fs::remove_file(dir.join(LOCK_FILE));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn compaction_needs_replayed_lines_bytes_and_factor() {
+        let big = REWRITE_MIN_BYTES;
+        // Review finding: nothing replayed (e.g. `exists()` failed on a
+        // transient error) must never overwrite a large file with an empty state.
+        assert!(!should_compact(0, big, 10));
+        assert!(should_compact(1, big, 10));
+        assert!(!should_compact(1, big - 1, 10));
+        // File below `REWRITE_FACTOR` x the snapshot line: rewrite gains too little.
+        let snapshot = big / REWRITE_FACTOR;
+        assert!(!should_compact(5, big, snapshot));
+        assert!(should_compact(5, big, snapshot - 1));
     }
 }

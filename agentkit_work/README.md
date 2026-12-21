@@ -163,7 +163,7 @@ failures) was gone. Real compaction â€” which gives up the history on purpose â€
 in one place only: `WorkStore::open`, when the journal file is at least `REWRITE_MIN_BYTES` (1 MiB)
 and at least `REWRITE_FACTOR` (2) times the size of the snapshot line a rewrite would write. The
 threshold counts bytes, not lines (#82): heartbeat lines (`LeaseRenewed`) add no record, so the
-earlier line rule made every open after one long attempt rewrite the journal. The measurement
+earlier line rule rewrote far too early, after a few hundred heartbeats of one long attempt. The measurement
 behind the numbers is in the comment on the constants in `src/store/mod.rs`. This is the only
 place in the crate that trades auditability for bounded growth on purpose.
 

@@ -370,9 +370,9 @@ fn above_the_compaction_threshold_open_shortens_the_journal_and_keeps_the_state(
 
 #[test]
 fn heartbeats_below_the_byte_threshold_do_not_make_open_rewrite() {
-    // #82: under the old line rule (more than 256 lines and more than two
-    // lines per record) these 300 heartbeats of one attempt made every open
-    // rewrite the journal and drop its history.
+    // #82: the old line rule (more than 256 lines and more than two lines
+    // per record) rewrote far too early: these 300 heartbeats of one attempt
+    // already crossed it and the open dropped the history.
     let dir = tmp_dir("heartbeats_below_threshold");
     let store = store_with_running_item(&dir);
     for _ in 0..300 {
@@ -1014,5 +1014,64 @@ fn sperrfreies_lesen_bei_unvollstaendiger_letzter_zeile_liefert_stand_bis_zur_le
     );
 
     drop(writer);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_large_state_with_little_history_is_not_rewritten() {
+    // `REWRITE_FACTOR`: the file is above `REWRITE_MIN_BYTES`, but almost all
+    // of it is live state (one item with a large description), so a rewrite
+    // would not even halve it and must not happen.
+    let dir = tmp_dir("large_state_little_history");
+    let store = WorkStore::open(&dir).unwrap();
+    store
+        .submit(WorkEvent::ProjectCreated { project: project() })
+        .unwrap();
+    store
+        .submit(WorkEvent::RunStarted { run: run("R-1") })
+        .unwrap();
+    let mut big = item("W-1", 1);
+    big.description = "x".repeat(REWRITE_MIN_BYTES as usize);
+    store
+        .submit(WorkEvent::WorkItemCreated { item: big })
+        .unwrap();
+    let lines_before = store.journal_lines().unwrap();
+    assert!(journal_bytes(&dir) >= REWRITE_MIN_BYTES);
+    drop(store);
+
+    let reopened = WorkStore::open(&dir).unwrap();
+    assert_eq!(
+        reopened.journal_lines().unwrap(),
+        lines_before,
+        "below REWRITE_FACTOR x snapshot size open() must keep every line"
+    );
+
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_compacted_journal_reopens_to_the_same_state() {
+    // The rewrite must leave a journal that replays on its own: open twice,
+    // the second open reads only the snapshot line the first one wrote.
+    let dir = tmp_dir("compacted_reopens");
+    let store = store_with_running_item(&dir);
+    while journal_bytes(&dir) < REWRITE_MIN_BYTES {
+        heartbeat(&store);
+    }
+    let expected = serde_json::to_value(&*store.snapshot()).unwrap();
+    drop(store);
+
+    let compacted = WorkStore::open(&dir).unwrap();
+    assert_eq!(compacted.journal_lines().unwrap(), 1, "open() must compact");
+    drop(compacted);
+
+    let reopened = WorkStore::open(&dir).unwrap();
+    assert_eq!(reopened.journal_lines().unwrap(), 1);
+    assert_eq!(
+        serde_json::to_value(&*reopened.snapshot()).unwrap(),
+        expected,
+        "the compacted journal must replay to the state before compaction"
+    );
+
     std::fs::remove_dir_all(&dir).ok();
 }
