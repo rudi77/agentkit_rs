@@ -243,12 +243,21 @@ pub fn decide(
     // Agenten überschrieben einander die Dateien. Lesende Items (Review,
     // Planung) dürfen daneben laufen. Unter Git-Isolation hat jedes
     // schreibende Item seinen eigenen Worktree, die Regel entfällt.
+    //
+    // An item in `AwaitingVerification` with a synchronous check
+    // (`AutomatedTests`, `PeerReview`, `Composite`) still holds the
+    // workspace: its attempt is checking the files right now, inside the same
+    // worker. A second writer would change them under the test command or
+    // the peer reviewer. After a crash such an item is released by recovery
+    // before the first decision, so it never holds the workspace for good.
     let isolated = state.project.as_ref().is_some_and(|p| p.git_isolation);
     let writer_running = !isolated
         && state.items.values().any(|it| {
             it.run_id == run_id
-                && it.status == WorkItemStatus::Running
                 && it.kind.writes_workspace()
+                && (it.status == WorkItemStatus::Running
+                    || (it.status == WorkItemStatus::AwaitingVerification
+                        && !it.verification_policy.sync_checks().is_empty()))
         });
     if let Some(item) = state.ready_items(run_id).into_iter().find(|it| {
         !(writer_running && it.kind.writes_workspace()) && !held_by_plan(it) && !backing_off(it)

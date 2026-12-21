@@ -162,7 +162,11 @@ impl AgentExecutor for ReviewedExecutor {
         Ok("done".to_string())
     }
 
-    fn peer_review(&self, req: &PeerReviewRequest) -> Result<String, String> {
+    fn peer_review(
+        &self,
+        req: &PeerReviewRequest,
+        _on_event: &mut dyn FnMut(&AgentEvent),
+    ) -> Result<String, String> {
         self.review_prompts.lock().unwrap().push(req.prompt.clone());
         self.reviews
             .lock()
@@ -788,4 +792,440 @@ fn items_file_rejects_a_nested_or_empty_composite() {
     );
     assert_ne!(code, ExitCode::Success);
     assert!(err.contains("at least one check"), "{err}");
+}
+
+// ------------------------------------------------------------ review fixes
+
+/// A peer reviewer driven by a closure, for the cancel and event cases.
+struct ScriptedReviewer<F: Fn(&mut dyn FnMut(&AgentEvent)) -> Result<String, String> + Sync> {
+    review: F,
+    reviews: AtomicUsize,
+}
+
+impl<F: Fn(&mut dyn FnMut(&AgentEvent)) -> Result<String, String> + Sync> AgentExecutor
+    for ScriptedReviewer<F>
+{
+    fn execute(
+        &self,
+        _pkg: &AgentWorkPackage,
+        ctx: WorkToolCtx,
+        _store: Arc<WorkStore>,
+        _on_event: &mut dyn FnMut(&AgentEvent),
+    ) -> Result<String, String> {
+        *ctx.submission.lock().unwrap() = Some(WorkSubmission {
+            summary: "done".to_string(),
+            criteria: vec![],
+        });
+        Ok("done".to_string())
+    }
+
+    fn peer_review(
+        &self,
+        _req: &PeerReviewRequest,
+        on_event: &mut dyn FnMut(&AgentEvent),
+    ) -> Result<String, String> {
+        self.reviews.fetch_add(1, Ordering::SeqCst);
+        (self.review)(on_event)
+    }
+}
+
+/// The brief names the artifact below the attempt's artifact directory, where
+/// `read_file` finds it from the workspace, not under the journal-relative
+/// `artifacts/…` path.
+#[test]
+fn peer_review_brief_names_artifacts_where_the_workspace_reaches_them() {
+    struct ArtifactAuthor {
+        prompts: Mutex<Vec<String>>,
+    }
+    impl AgentExecutor for ArtifactAuthor {
+        fn execute(
+            &self,
+            _pkg: &AgentWorkPackage,
+            ctx: WorkToolCtx,
+            store: Arc<WorkStore>,
+            _on_event: &mut dyn FnMut(&AgentEvent),
+        ) -> Result<String, String> {
+            store
+                .submit(WorkEvent::ArtifactCreated {
+                    artifact: agentkit_work::WorkArtifact {
+                        id: "AR-1".into(),
+                        work_item_id: ctx.work_item_id.clone(),
+                        attempt_id: ctx.attempt_id.clone(),
+                        kind: agentkit_work::ArtifactKind::Analysis,
+                        rel_path: format!(
+                            "artifacts/{}/{}/notes.md",
+                            ctx.work_item_id, ctx.attempt_id
+                        ),
+                        summary: "Design notes".into(),
+                        created_at_ms: 0,
+                        commit_id: None,
+                    },
+                })
+                .unwrap();
+            *ctx.submission.lock().unwrap() = Some(WorkSubmission {
+                summary: "done".to_string(),
+                criteria: vec![],
+            });
+            Ok("done".to_string())
+        }
+        fn peer_review(
+            &self,
+            req: &PeerReviewRequest,
+            _on_event: &mut dyn FnMut(&AgentEvent),
+        ) -> Result<String, String> {
+            self.prompts.lock().unwrap().push(req.prompt.clone());
+            Ok("VERDICT: APPROVED".to_string())
+        }
+    }
+
+    let ws = tmp_dir("peer_artifact_path");
+    let store = store_with(VerificationPolicy::PeerReview);
+    let executor = ArtifactAuthor {
+        prompts: Mutex::new(Vec::new()),
+    };
+    run_once(&store, &executor, &ws);
+
+    let prompts = executor.prompts.lock().unwrap();
+    let expected = ws
+        .join(".agentkit")
+        .join("work-artifacts")
+        .join("W-1")
+        .join("A-1")
+        .join("notes.md")
+        .to_string_lossy()
+        .replace('\\', "/");
+    assert!(
+        prompts[0].contains(&format!("`{expected}`: Design notes")),
+        "{}",
+        prompts[0]
+    );
+    assert!(!prompts[0].contains("`artifacts/W-1"), "{}", prompts[0]);
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+/// A command inside a composite of an agent-added item needs the same
+/// approval as a single `automated_tests`: refused, it does not run, and
+/// neither does the rest of the composite.
+#[test]
+fn composite_command_of_an_agent_added_item_needs_approval() {
+    struct AddingExecutor {
+        reviews: AtomicUsize,
+    }
+    impl AgentExecutor for AddingExecutor {
+        fn execute(
+            &self,
+            pkg: &AgentWorkPackage,
+            ctx: WorkToolCtx,
+            store: Arc<WorkStore>,
+            _on_event: &mut dyn FnMut(&AgentEvent),
+        ) -> Result<String, String> {
+            if pkg.item.id == "W-1" {
+                let mut added = item(VerificationPolicy::Composite(vec![
+                    VerificationPolicy::AutomatedTests {
+                        command: "cargo --version".to_string(),
+                    },
+                    VerificationPolicy::PeerReview,
+                ]));
+                added.id = "W-2".into();
+                added.seq = 2;
+                store
+                    .submit(WorkEvent::WorkItemAddedByAgent {
+                        item: added,
+                        attempt: ctx.attempt_id.clone(),
+                    })
+                    .unwrap();
+            }
+            *ctx.submission.lock().unwrap() = Some(WorkSubmission {
+                summary: "done".to_string(),
+                criteria: vec![],
+            });
+            Ok("done".to_string())
+        }
+        // `approve_verify_command` keeps the refusing default.
+        fn peer_review(
+            &self,
+            _req: &PeerReviewRequest,
+            _on_event: &mut dyn FnMut(&AgentEvent),
+        ) -> Result<String, String> {
+            self.reviews.fetch_add(1, Ordering::SeqCst);
+            Ok("VERDICT: APPROVED".to_string())
+        }
+    }
+
+    let ws = tmp_dir("composite_approval");
+    let store = store_with(VerificationPolicy::None);
+    let executor = AddingExecutor {
+        reviews: AtomicUsize::new(0),
+    };
+    run_once(&store, &executor, &ws);
+
+    let state = store.snapshot();
+    assert_eq!(state.items["W-2"].status, WorkItemStatus::Completed);
+    let attempt = state
+        .attempts
+        .values()
+        .find(|a| a.work_item_id == "W-2")
+        .unwrap();
+    assert_eq!(attempt.verification, None);
+    assert!(
+        attempt
+            .summary
+            .as_deref()
+            .is_some_and(|s| s.contains("cargo --version")),
+        "{:?}",
+        attempt.summary
+    );
+    assert_eq!(executor.reviews.load(Ordering::SeqCst), 0);
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+/// A stop during the provider's retry backoff ends the reviewer with
+/// "(keine Antwort)", not with the cancel sentinel. The run's stop switch
+/// decides: no attempt is used up.
+#[test]
+fn stop_during_review_without_cancel_sentinel_costs_no_attempt() {
+    let ws = tmp_dir("peer_cancel_backoff");
+    let store = store_with(VerificationPolicy::PeerReview);
+    let cancel = new_cancel();
+    let flag = cancel.clone();
+    let executor = ScriptedReviewer {
+        review: move |_: &mut dyn FnMut(&AgentEvent)| {
+            flag.store(true, Ordering::SeqCst);
+            Ok("(keine Antwort)".to_string())
+        },
+        reviews: AtomicUsize::new(0),
+    };
+
+    let outcome =
+        run_to_completion(&store, "R-1", &executor, &cfg(&ws), &cancel, &mut |_| {}).unwrap();
+
+    assert_eq!(outcome.reason, CompletionReason::Canceled);
+    let state = store.snapshot();
+    assert_eq!(
+        state.items["W-1"].status,
+        WorkItemStatus::AwaitingVerification
+    );
+    assert_eq!(state.items["W-1"].attempt_count, 0);
+    assert_eq!(state.attempts["A-1"].verification, None);
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+/// A reviewer whose model literally answers "(abgebrochen)" (a root FINAL
+/// with that text, no stop) gave no verdict: a rejection, not a pause.
+#[test]
+fn literal_cancel_text_from_the_reviewer_is_a_rejection() {
+    let ws = tmp_dir("peer_literal_cancel");
+    let mut it = item(VerificationPolicy::PeerReview);
+    it.max_attempts = 1;
+    let store = Arc::new(WorkStore::in_memory());
+    store
+        .submit(WorkEvent::ProjectCreated { project: project() })
+        .unwrap();
+    store.submit(WorkEvent::RunStarted { run: run() }).unwrap();
+    store
+        .submit(WorkEvent::WorkItemCreated { item: it })
+        .unwrap();
+    let executor = ScriptedReviewer {
+        review: |on_event: &mut dyn FnMut(&AgentEvent)| {
+            on_event(&AgentEvent::new(
+                agentkit::FINAL,
+                agentkit::EventData::Final("(abgebrochen)".to_string()),
+            ));
+            Ok("(abgebrochen)".to_string())
+        },
+        reviews: AtomicUsize::new(0),
+    };
+
+    run_once(&store, &executor, &ws);
+
+    let state = store.snapshot();
+    assert_eq!(state.items["W-1"].status, WorkItemStatus::Failed);
+    assert!(matches!(
+        &state.attempts["A-1"].verification,
+        Some(AttemptVerification::Rejected { by, .. }) if by == "peer_review"
+    ));
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+/// A stop during the first check of a composite keeps the next check from
+/// starting.
+#[test]
+fn stop_inside_a_composite_skips_the_remaining_checks() {
+    let ws = tmp_dir("composite_cancel");
+    let store = store_with(VerificationPolicy::Composite(vec![
+        VerificationPolicy::PeerReview,
+        VerificationPolicy::PeerReview,
+    ]));
+    let cancel = new_cancel();
+    let flag = cancel.clone();
+    let executor = ScriptedReviewer {
+        review: move |_: &mut dyn FnMut(&AgentEvent)| {
+            flag.store(true, Ordering::SeqCst);
+            Ok("Fine.\nVERDICT: APPROVED".to_string())
+        },
+        reviews: AtomicUsize::new(0),
+    };
+
+    let outcome =
+        run_to_completion(&store, "R-1", &executor, &cfg(&ws), &cancel, &mut |_| {}).unwrap();
+
+    assert_eq!(outcome.reason, CompletionReason::Canceled);
+    assert_eq!(executor.reviews.load(Ordering::SeqCst), 1);
+    let state = store.snapshot();
+    assert_eq!(state.items["W-1"].attempt_count, 0);
+    assert_eq!(state.attempts["A-1"].verification, None);
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+/// The reviewer's events reach `on_progress` as `WorkProgress::Agent`,
+/// marked with the source `peer-review`.
+#[test]
+fn reviewer_events_reach_progress_with_their_own_source() {
+    let ws = tmp_dir("peer_events");
+    let store = store_with(VerificationPolicy::PeerReview);
+    let executor = ScriptedReviewer {
+        review: |on_event: &mut dyn FnMut(&AgentEvent)| {
+            on_event(&AgentEvent::new(
+                agentkit::FINAL,
+                agentkit::EventData::Final("VERDICT: APPROVED".to_string()),
+            ));
+            Ok("VERDICT: APPROVED".to_string())
+        },
+        reviews: AtomicUsize::new(0),
+    };
+    let mut sources = Vec::new();
+    run_to_completion(
+        &store,
+        "R-1",
+        &executor,
+        &cfg(&ws),
+        &new_cancel(),
+        &mut |p| {
+            if let agentkit_work::WorkProgress::Agent { event, .. } = p {
+                sources.push(event.source.clone());
+            }
+        },
+    )
+    .unwrap();
+
+    assert_eq!(sources, vec!["peer-review".to_string()]);
+    assert_eq!(
+        store.snapshot().items["W-1"].status,
+        WorkItemStatus::Completed
+    );
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+/// Without Git isolation, an item whose synchronous check is running still
+/// holds the workspace: no second writer starts beside it. A gate does not.
+#[test]
+fn running_synchronous_check_keeps_a_second_writer_out() {
+    let budget = WorkBudget {
+        max_parallel_agents: 2,
+        ..WorkBudget::default()
+    };
+    let state_with = |policy: VerificationPolicy| {
+        let store = store_with(policy);
+        let mut second = item(VerificationPolicy::None);
+        second.id = "W-2".into();
+        second.seq = 2;
+        store
+            .submit(WorkEvent::WorkItemCreated { item: second })
+            .unwrap();
+        let mut state = (*store.snapshot()).clone();
+        state.items.get_mut("W-1").unwrap().status = WorkItemStatus::AwaitingVerification;
+        state
+    };
+
+    for policy in [
+        tests_pass(),
+        VerificationPolicy::PeerReview,
+        VerificationPolicy::Composite(vec![tests_pass(), VerificationPolicy::PeerReview]),
+    ] {
+        let state = state_with(policy.clone());
+        assert_ne!(
+            agentkit_work::decide(&state, "R-1", &budget, 0, 0),
+            agentkit_work::Decision::Run("W-2".into()),
+            "{policy:?}"
+        );
+    }
+    let state = state_with(VerificationPolicy::HumanApproval);
+    assert_eq!(
+        agentkit_work::decide(&state, "R-1", &budget, 0, 0),
+        agentkit_work::Decision::Run("W-2".into())
+    );
+}
+
+/// After a review that was interrupted, the next attempt gets a fresh
+/// context key: the interrupted attempt has no failure record, so counting
+/// failures would hand it the key of the reviewed attempt again.
+#[test]
+fn attempt_after_an_interrupted_review_gets_a_new_context_key() {
+    let ws = tmp_dir("peer_ctx_key");
+    let store = store_with(VerificationPolicy::PeerReview);
+    let stopped = ReviewedExecutor::new(vec![Ok("(abgebrochen)")]);
+    run_to_completion(
+        &store,
+        "R-1",
+        &stopped,
+        &cfg(&ws),
+        &new_cancel(),
+        &mut |_| {},
+    )
+    .unwrap();
+    recover_all(&store, agentkit_work::now_ms()).unwrap();
+
+    let keys: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let seen = keys.clone();
+    let llm = Arc::new(FakeLlm::new(vec![
+        vec![Chunk::tool(
+            0,
+            "a1",
+            "work_submit",
+            &json!({"summary": "Parser written.", "criteria": []}).to_string(),
+        )],
+        vec![Chunk::text("Done.")],
+        vec![Chunk::text("Fine.\nVERDICT: APPROVED")],
+    ]));
+    let executor = CodingAgentExecutor {
+        llm,
+        approve: Arc::new(|_: &str| true),
+        extra_tools: None,
+        cancel: new_cancel(),
+        dry_run: false,
+        shell_timeout: 30,
+        project_instructions: false,
+        system_extra: None,
+        agent_setup: Some(Arc::new(
+            move |_: &mut agentkit::Agent,
+                  _: &mut agentkit::ToolRegistry,
+                  key: &str,
+                  _: Arc<dyn Llm>| {
+                seen.lock().unwrap().push(key.to_string());
+            },
+        )),
+        protect_paths: Vec::new(),
+        allow_read: Vec::new(),
+        strategy: agentkit::RunStrategy::default(),
+    };
+    run_once(&store, &executor, &ws);
+
+    assert_eq!(*keys.lock().unwrap(), vec!["W-1-2".to_string()]);
+    assert_eq!(
+        store.snapshot().items["W-1"].status,
+        WorkItemStatus::Completed
+    );
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+/// An object that names two forms is an error, not a silent first match.
+#[test]
+fn items_file_rejects_a_verification_object_with_two_forms() {
+    let (code, _out, err) = create_with_items(
+        "verification_two_forms",
+        json!([{"title": "A", "description": "a", "kind": "implementation",
+                "verification": {"automated_tests": "cargo test",
+                                 "composite": ["peer_review"]}}]),
+    );
+    assert_ne!(code, ExitCode::Success, "{err}");
 }

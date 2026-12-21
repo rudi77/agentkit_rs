@@ -420,22 +420,34 @@ pub enum VerificationPolicy {
   the sentinels for an exhausted step limit or a model error, counts as a rejection: an unclear
   review must not let an unreviewed result through. A rejection goes the same way as a failed
   test command (`FailureKind::VerificationFailure`, the reason appears in the next work
-  package). A stop (Ctrl-C) during the review costs no attempt: the item waits without a
-  verdict, and the next `work run` releases it, like a crash during a test command. The
-  executor port runs the reviewer (`AgentExecutor::peer_review`); its default refuses, so an
-  executor that cannot start a reviewer stops the run instead of passing the item.
+  package). A stop (Ctrl-C) during the review costs no attempt, whatever the reviewer's answer
+  was (a stop during a provider retry ends it with the model-error sentinel): the run's stop
+  switch decides. The item waits without a verdict, and the next `work run` releases it, like a
+  crash during a test command. The artifact paths in the brief point below the attempt's
+  artifact directory, so `read_file` reaches them from the workspace (absolute and readable
+  under Git isolation). The reviewer's events appear in the trace and under `--steps` as part of
+  the attempt, with the source `peer-review`. The executor port runs the reviewer
+  (`AgentExecutor::peer_review`); its default refuses, so an executor that cannot start a
+  reviewer stops the run instead of passing the item.
 - **`Composite(checks)`** — every listed check must pass, in list order; the first rejection
   rejects the attempt and skips the rest. The checks may only be `AutomatedTests` and
   `PeerReview`, at least one, without nesting (`VerificationPolicy::validate`, enforced by
   `state::apply` for every new item). All checks pass → one `VerificationApproved` with
   `by: "composite"` and one line per check as reason; a rejection names the check that rejected
   (`by: "automated_tests"` or `"peer_review"`). A typical combination is tests first, then a peer
-  review, so the reviewer only sees results that already pass the tests.
+  review, so the reviewer only sees results that already pass the tests. A stop between two
+  checks keeps the next one from starting. A command in the composite of an item an agent added
+  needs the same approval as a single `AutomatedTests` command; refused, the whole verification
+  is skipped and noted in the summary.
+- **Synchronous checks hold the workspace.** Without Git isolation, an item whose test command
+  or peer review is running counts as a writer for the scheduler, so no second writing item
+  starts and changes the files under the check (`--parallel`).
 
 **Choosing `verification` for `--items`.** The CLI sets the policy when you create the project.
 Each entry in the `--items` file can set `verification` to `"none"`, `{"automated_tests": "…"}`,
 `"human_approval"`, `"independent_agent"`, `"peer_review"` or `{"composite": [<check>, …]}`, for
-example `{"composite": [{"automated_tests": "cargo test"}, "peer_review"]}`. The command
+example `{"composite": [{"automated_tests": "cargo test"}, "peer_review"]}`. An object that names
+more than one form, or an unknown key, is an error. The command
 `agentkit work create --verify-command "…"` sets `AutomatedTests` for every entry that omits
 `verification`. An explicit `"none"` overrides this default.
 

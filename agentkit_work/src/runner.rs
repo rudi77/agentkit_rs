@@ -24,7 +24,8 @@ use agentkit::{AgentEvent, Cancel};
 use crate::error::WorkError;
 use crate::event::{WorkEvent, AUTOMATED_TESTS_BY, COMPOSITE_BY, PEER_REVIEW_BY};
 use crate::executor::{
-    parse_peer_verdict, AgentExecutor, AgentWorkPackage, PeerReviewRequest, PeerVerdict,
+    artifact_path_below, parse_peer_verdict, AgentExecutor, AgentWorkPackage, PeerReviewRequest,
+    PeerVerdict,
 };
 use crate::graph::GraphGateway;
 use crate::model::{
@@ -357,7 +358,17 @@ pub fn run_to_completion(
                 .name(agent_id)
                 .stack_size(WORKER_STACK_BYTES)
                 .spawn_scoped(scope, move || {
-                    run_worker(store, claim, slot, budget, started_at_ms, cfg, executor, tx)
+                    run_worker(
+                        store,
+                        claim,
+                        slot,
+                        budget,
+                        started_at_ms,
+                        cfg,
+                        executor,
+                        cancel,
+                        tx,
+                    )
                 });
             if let Err(e) = spawned {
                 // Der Claim steht im Journal, läuft aber nirgends — die
@@ -663,6 +674,7 @@ fn run_worker(
     started_at_ms: u64,
     cfg: &RunnerConfig,
     executor: &dyn AgentExecutor,
+    cancel: &Cancel,
     tx: mpsc::Sender<WorkerMessage>,
 ) {
     // Meldet `Done` auch dann, wenn der Versuch panict: der Koordinator
@@ -708,7 +720,17 @@ fn run_worker(
         executor,
         &mut on_progress,
     )
-    .and_then(|executed| record_attempt(store, &claim, executed, cfg, executor, &mut on_progress));
+    .and_then(|executed| {
+        record_attempt(
+            store,
+            &claim,
+            executed,
+            cfg,
+            executor,
+            cancel,
+            &mut on_progress,
+        )
+    });
     done.result = Some(result);
 }
 
@@ -1289,6 +1311,12 @@ struct AttemptOutcomeMeta<'a> {
     attempt_number: u32,
     workspace: String,
     git: &'a GitAttemptCtx,
+    /// The run's stop switch: the synchronous checks look at it between
+    /// checks and after a peer review.
+    cancel: &'a Cancel,
+    /// `WorkToolCtx::artifacts_dir` of the attempt ([`attempt_artifacts_dir`]),
+    /// for the brief of a peer review.
+    artifacts_dir: std::path::PathBuf,
 }
 
 /// Was der Claim über einen Versuch festhält — alles, was die folgenden
@@ -1465,16 +1493,7 @@ fn execute_attempt(
         }
     };
 
-    // Artefakte liegen im Projektverzeichnis des Journals. Ohne Journal
-    // (`in_memory`, z. B. Kurztests) gibt es kein solches Verzeichnis — dann
-    // ein Unterverzeichnis des Workspace, damit `work_artifact` trotzdem
-    // etwas Reales zum Schreiben hat, statt gegen `None` zu scheitern.
-    let mut artifacts_dir = match store.dir() {
-        Some(dir) => dir.join("artifacts"),
-        None => std::path::Path::new(&cfg.workspace)
-            .join(".agentkit")
-            .join("work-artifacts"),
-    };
+    let artifacts_dir = attempt_artifacts_dir(store, cfg, git.workspace().is_some());
     // Unter Git-Isolation arbeitet der Agent im Worktree seines Items. Die
     // Artefakte bleiben, wo sie sind (im Projektverzeichnis des Journals,
     // außerhalb jedes Worktrees) — der Agent bekommt sie als Lese-Wurzel und
@@ -1482,13 +1501,8 @@ fn execute_attempt(
     // mehr erreicht.
     if let Some(worktree_workspace) = git.workspace() {
         pkg.workspace = worktree_workspace.to_string();
-        artifacts_dir = absolute(&artifacts_dir);
         for (_, path, _) in &mut pkg.predecessor_artifacts {
-            let below = path.strip_prefix("artifacts/").unwrap_or(path);
-            *path = artifacts_dir
-                .join(below)
-                .to_string_lossy()
-                .replace('\\', "/");
+            *path = artifact_path_below(&artifacts_dir, path);
         }
         pkg.read_roots
             .push(artifacts_dir.to_string_lossy().to_string());
@@ -1577,6 +1591,31 @@ fn execute_attempt(
     })
 }
 
+/// The artifact directory of an attempt, as its `work_artifact` tool gets it
+/// (`WorkToolCtx::artifacts_dir`). Artifacts live in the project directory
+/// of the journal. Without a journal (`in_memory`, e.g. short tests) there is
+/// no such directory, so a subdirectory of the workspace stands in, and
+/// `work_artifact` still has something real to write to. Under Git isolation
+/// the path is absolute: the attempt works in its worktree, which does not
+/// contain the project directory.
+fn attempt_artifacts_dir(
+    store: &WorkStore,
+    cfg: &RunnerConfig,
+    git_isolated: bool,
+) -> std::path::PathBuf {
+    let dir = match store.dir() {
+        Some(dir) => dir.join("artifacts"),
+        None => std::path::Path::new(&cfg.workspace)
+            .join(".agentkit")
+            .join("work-artifacts"),
+    };
+    if git_isolated {
+        absolute(&dir)
+    } else {
+        dir
+    }
+}
+
 /// Bewertet das Ergebnis eines ausgeführten Versuchs und journalt es:
 /// Erfolg (samt Commit und Verifikation), Fehlschlag (samt Rollback und
 /// Freigabe für einen weiteren Versuch) oder Abbruch.
@@ -1586,6 +1625,7 @@ fn record_attempt(
     executed: ExecutedAttempt,
     cfg: &RunnerConfig,
     executor: &dyn AgentExecutor,
+    cancel: &Cancel,
     on_progress: &mut dyn FnMut(WorkProgress),
 ) -> Result<AttemptOutcome, WorkError> {
     let ExecutedAttempt {
@@ -1609,6 +1649,8 @@ fn record_attempt(
         attempt_number: claim.attempt_number,
         workspace: pkg.workspace.clone(),
         git: &git,
+        cancel,
+        artifacts_dir: attempt_artifacts_dir(store, cfg, git.workspace().is_some()),
     };
     let outcome = match result {
         // Derselbe Ausgang wie beim Integrations-Item
@@ -1851,19 +1893,23 @@ fn record_success(
     // Eines vom Bediener läuft wie bisher ohne Rückfrage. Ohne Freigabe
     // schließt das Item OHNE Prüfung ab (keine Policy, also auch keine
     // Promotion); der Grund steht in der Zusammenfassung des Versuchs und
-    // damit im Journal, nicht nur auf stderr.
-    let skipped = match policy {
-        VerificationPolicy::AutomatedTests { command }
-            if store.snapshot().is_agent_added(&meta.item_id) =>
-        {
-            executor.approve_verify_command(command).err().map(|grund| {
-                format!(
-                    "Prüfkommando '{command}' NICHT ausgeführt ({grund}) — Item ohne \
-                     maschinelle Prüfung abgeschlossen."
-                )
-            })
-        }
-        _ => None,
+    // damit im Journal, nicht nur auf stderr. The same holds for every
+    // command inside a `Composite`: one refused command skips the whole
+    // verification, as for a single `AutomatedTests`.
+    let skipped = if store.snapshot().is_agent_added(&meta.item_id) {
+        policy.sync_checks().iter().find_map(|check| match check {
+            VerificationPolicy::AutomatedTests { command } => {
+                executor.approve_verify_command(command).err().map(|grund| {
+                    format!(
+                        "Prüfkommando '{command}' NICHT ausgeführt ({grund}) — Item ohne \
+                         maschinelle Prüfung abgeschlossen."
+                    )
+                })
+            }
+            _ => None,
+        })
+    } else {
+        None
     };
     let policy = match &skipped {
         Some(note) => {
@@ -1947,6 +1993,9 @@ fn record_success(
     }
 }
 
+/// `AgentEvent::source` of the peer reviewer's events in `WorkProgress::Agent`.
+const PEER_REVIEW_SOURCE: &str = "peer-review";
+
 /// Outcome of one synchronous check ([`run_sync_check`]).
 enum CheckOutcome {
     /// `note` goes into the reason of the final `VerificationApproved`.
@@ -1984,8 +2033,15 @@ fn run_sync_checks(
 ) -> Result<AttemptOutcome, WorkError> {
     let policy = &pkg.item.verification_policy;
     let mut passed: Vec<(&'static str, Option<String>)> = Vec::new();
-    for check in policy.sync_checks() {
-        match run_sync_check(store, &meta, &summary, check, pkg, executor)? {
+    for (index, check) in policy.sync_checks().iter().enumerate() {
+        // A stop between two checks: the next one must not start. Not
+        // before the first, so a single check behaves as before.
+        let outcome = if index > 0 && meta.cancel.load(Ordering::SeqCst) {
+            CheckOutcome::Interrupted
+        } else {
+            run_sync_check(store, &meta, &summary, check, pkg, executor, on_progress)?
+        };
+        match outcome {
             CheckOutcome::Passed { by, note } => passed.push((by, note)),
             CheckOutcome::Rejected { by, reason } => {
                 return record_verification_rejected(
@@ -2044,6 +2100,7 @@ fn run_sync_check(
     check: &VerificationPolicy,
     pkg: &AgentWorkPackage,
     executor: &dyn AgentExecutor,
+    on_progress: &mut dyn FnMut(WorkProgress),
 ) -> Result<CheckOutcome, WorkError> {
     match check {
         VerificationPolicy::AutomatedTests { command } => {
@@ -2074,7 +2131,9 @@ fn run_sync_check(
                 },
             )
         }
-        VerificationPolicy::PeerReview => run_peer_review(store, meta, summary, pkg, executor),
+        VerificationPolicy::PeerReview => {
+            run_peer_review(store, meta, summary, pkg, executor, on_progress)
+        }
         // `VerificationPolicy::validate` (checked by `state::apply` for every
         // item) admits nothing else into a composite.
         other => Err(WorkError::Invalid(format!(
@@ -2088,23 +2147,58 @@ fn run_sync_check(
 /// itself failing to run (`Err` from the executor) is a configuration error
 /// like a verification command that does not start: `WorkError`, the run
 /// stops visibly.
+///
+/// The reviewer's events reach `on_progress` as `WorkProgress::Agent` of the
+/// attempt, with the source `peer-review`, so trace and `--steps` show them
+/// apart from the author's.
 fn run_peer_review(
     store: &Arc<WorkStore>,
     meta: &AttemptOutcomeMeta<'_>,
     summary: &str,
     pkg: &AgentWorkPackage,
     executor: &dyn AgentExecutor,
+    on_progress: &mut dyn FnMut(WorkProgress),
 ) -> Result<CheckOutcome, WorkError> {
-    let req = PeerReviewRequest::build(&store.snapshot(), pkg, &meta.attempt_id, summary);
-    let answer = executor.peer_review(&req).map_err(|e| {
+    let req = PeerReviewRequest::build(
+        &store.snapshot(),
+        pkg,
+        &meta.attempt_id,
+        summary,
+        &meta.artifacts_dir,
+    );
+    // Same reading as for the author's attempt (`execute_attempt`): a root
+    // FINAL "(abgebrochen)" is a literal model answer, not a stop.
+    let mut literal_cancel = false;
+    let mut on_event = |ev: &AgentEvent| {
+        if ev.etype == agentkit::FINAL && ev.source.is_empty() {
+            literal_cancel = ev.text() == Some("(abgebrochen)");
+        }
+        let source = if ev.source.is_empty() {
+            PEER_REVIEW_SOURCE.to_string()
+        } else {
+            format!("{PEER_REVIEW_SOURCE}/{}", ev.source)
+        };
+        on_progress(WorkProgress::Agent {
+            item: meta.item_id.clone(),
+            attempt: meta.attempt_number,
+            event: AgentEvent {
+                source,
+                ..ev.clone()
+            },
+        });
+    };
+    let answer = executor.peer_review(&req, &mut on_event).map_err(|e| {
         WorkError::Invalid(format!(
             "peer review of item '{}' could not run: {e}",
             meta.item_id
         ))
     })?;
-    // The cancel sentinel of the agent loop: the run is being stopped, and a
-    // stop must not cost the author an attempt.
-    if answer.trim() == "(abgebrochen)" {
+    // A stop must not cost the author an attempt. The run's stop switch
+    // decides, not the answer alone: a stop during the provider's retry
+    // backoff ends the reviewer with "(keine Antwort)", not with the cancel
+    // sentinel. The sentinel still counts for executors that do not share
+    // the run's switch.
+    if meta.cancel.load(Ordering::SeqCst) || (answer == "(abgebrochen)" && !literal_cancel) {
         return Ok(CheckOutcome::Interrupted);
     }
     Ok(match parse_peer_verdict(&answer) {

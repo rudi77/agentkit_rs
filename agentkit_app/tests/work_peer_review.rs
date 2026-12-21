@@ -42,7 +42,7 @@ fn dispatcher_forwards_the_peer_review_to_the_single_agent() {
         max_steps: 5,
     };
 
-    let answer = dispatcher.peer_review(&req);
+    let answer = dispatcher.peer_review(&req, &mut |_| {});
 
     assert_eq!(answer.as_deref(), Ok("Looks right.\nVERDICT: APPROVED"));
     std::fs::remove_dir_all(&ws).ok();

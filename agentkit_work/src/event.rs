@@ -179,6 +179,12 @@ pub enum WorkEvent {
     /// `work_verdict`, Phase 5b): in JEDEM Fall setzt die Laufzeit es aus dem
     /// Ausführungskontext, nie ein Modellargument. `reason` ist die optionale
     /// Notiz aus `agentkit work approve --reason`.
+    ///
+    /// Synchronous checks add two `by` values: [`PEER_REVIEW_BY`] for a
+    /// `VerificationPolicy::PeerReview` (reason: the reviewer's text above
+    /// its verdict line, if any) and [`COMPOSITE_BY`] for a
+    /// `VerificationPolicy::Composite` whose checks all passed (reason: one
+    /// line `<by>: <note>` per check, in list order).
     VerificationApproved {
         item: WorkItemId,
         attempt: AttemptId,
@@ -193,6 +199,8 @@ pub enum WorkEvent {
     /// derselbe Mechanismus wie ein regulärer fachlicher Fehlschlag (siehe
     /// `recovery::finish_failed_attempt`). `reason` ist hier PFLICHT: er landet
     /// im nächsten Arbeitspaket unter den vorherigen Fehlversuchen (§12).
+    /// A rejected synchronous check sets `by` to the check that rejected
+    /// ([`AUTOMATED_TESTS_BY`] or [`PEER_REVIEW_BY`]), also inside a composite.
     VerificationRejected {
         item: WorkItemId,
         attempt: AttemptId,

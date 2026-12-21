@@ -604,11 +604,11 @@ fn recover_matching(
     // 2. For the synchronous checks (`AutomatedTests`, `PeerReview`,
     //    `Composite`, see `VerificationPolicy::sync_checks`): they resolve
     //    inside the same attempt (`runner::run_sync_checks`), so an item never
-    //    reaches this state across a restart with `verification == None`. Taucht das doch auf, ist das der Fußabdruck
-    //    eines Absturzes MITTEN in der Prüfung; kein fachlicher Fehlschlag
-    //    (die Prüfung kam gar nicht zu einem Ergebnis), also Freigabe ohne
-    //    `attempt_count`-Erhöhung — dieselbe Regel wie bei jedem anderen
-    //    unterbrochenen Versuch.
+    //    reaches this state across a restart with `verification == None`. If
+    //    it does, that is the trace of a crash or a stop IN THE MIDDLE of the
+    //    check; no failure on the merits (the check reached no result), so
+    //    the item is released without incrementing `attempt_count`, the same
+    //    rule as for any other interrupted attempt.
     //
     // `HumanApproval` mit `verification == None` ist der NORMALE, legitim
     // wartende Fall (das ist der ganze Sinn des Gates) — wird hier bewusst
@@ -681,8 +681,8 @@ fn recover_matching(
                 {
                     store.submit(WorkEvent::WorkItemReleased {
                         item: item_id.clone(),
-                        reason: "Prozess mitten in der automatisierten Prüfung abgestürzt — \
-                                 Item für einen neuen Versuch freigegeben"
+                        reason: "Verification interrupted (crash or stop) before it reached a \
+                                 verdict; item released for a new attempt"
                             .to_string(),
                         at_ms: now_ms,
                     })?;

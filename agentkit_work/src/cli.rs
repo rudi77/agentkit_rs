@@ -1205,14 +1205,18 @@ struct ItemFileEntry {
 
 /// Wire form of the `verification` field of the `--items` file: a name
 /// (`"none"`, `"human_approval"`, `"independent_agent"`, `"peer_review"`),
-/// `{"automated_tests": "<command>"}` or `{"composite": [<check>, …]}`. Eigene,
-/// handgeschriebene Form statt direkt gegen [`VerificationPolicy`]s
-/// derive-Repräsentation zu deserialisieren (die verschachtelt
-/// `AutomatedTests` als `{"automated_tests": {"command": "…"}}`) — die
-/// Items-Datei ist eine Nutzerschnittstelle (dokumentiert im Hilfetext), das
-/// Journal-Format eine interne Repräsentation; beide dürfen auseinanderlaufen.
+/// `{"automated_tests": "<command>"}` or `{"composite": [<check>, …]}`. A
+/// hand-written form instead of deserializing against the derived
+/// representation of [`VerificationPolicy`] (which nests `AutomatedTests` as
+/// `{"automated_tests": {"command": "…"}}`): the items file is a user
+/// interface (documented in the help text), the journal format an internal
+/// representation; the two may diverge.
+///
+/// `deny_unknown_fields`: an object that names more than one form, e.g.
+/// `{"automated_tests": "…", "composite": […]}`, is an error. Untagged, it
+/// would otherwise match the first variant and silently drop the rest.
 #[derive(Deserialize)]
-#[serde(untagged)]
+#[serde(untagged, deny_unknown_fields)]
 enum VerificationField {
     Simple(String),
     AutomatedTests { automated_tests: String },
@@ -2290,10 +2294,14 @@ fn cmd_status(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Exit
                          siehe 'agentkit work items {}'",
                         project.id
                     ),
-                    // Synchronous like `AutomatedTests` above: waiting here is
-                    // always the trace of a crash or a stop during the check.
+                    // Synchronous like `AutomatedTests`, but a peer review
+                    // can take minutes, and `status` reads the journal
+                    // without the run's lock: the check may be running right
+                    // now. Without a running `work run` it is the trace of a
+                    // crash or a stop during the check.
                     VerificationPolicy::PeerReview | VerificationPolicy::Composite(_) => format!(
-                        "verification '{}' interrupted; 'agentkit work run/resume {}' \
+                        "verification '{}' runs inside the attempt; if no 'agentkit work run' \
+                         is active, it was interrupted and 'agentkit work run/resume {}' \
                          releases the item for a new attempt",
                         verification_policy_str(&item.verification_policy),
                         project.id

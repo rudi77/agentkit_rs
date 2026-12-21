@@ -507,8 +507,12 @@ impl AgentExecutor for DispatchingExecutor {
 
     /// A peer review is always one single agent, also for a swarm item:
     /// without this forwarding the refusing default of the trait would apply.
-    fn peer_review(&self, req: &PeerReviewRequest) -> Result<String, String> {
-        self.single.peer_review(req)
+    fn peer_review(
+        &self,
+        req: &PeerReviewRequest,
+        on_event: &mut dyn FnMut(&AgentEvent),
+    ) -> Result<String, String> {
+        self.single.peer_review(req, on_event)
     }
 }
 

@@ -316,13 +316,24 @@ pub trait AgentExecutor: Sync {
 
     /// Runs the second agent of a `VerificationPolicy::PeerReview` and
     /// returns its final answer; [`parse_peer_verdict`] reads the verdict from
-    /// it. `Err(message)` means the review did not run at all (API or setup
+    /// it. The reviewer's events go to `on_event`, like those of
+    /// [`AgentExecutor::execute`]: the runner forwards them as
+    /// `WorkProgress::Agent` (trace, `--steps`) and reads a stop from them.
+    ///
+    /// `Err(message)` means the reviewer could not be started at all (setup
     /// error), which the runner treats like a verification command that does
     /// not start: the run stops, and the next `work run` releases the item.
+    /// A reviewer that started and then failed (model error, step limit)
+    /// returns `Ok` with the sentinel answer of the agent loop; that answer
+    /// carries no verdict and therefore rejects the attempt.
     ///
     /// The default refuses: an executor that cannot start a reviewer must not
     /// let an item pass without one.
-    fn peer_review(&self, _req: &PeerReviewRequest) -> Result<String, String> {
+    fn peer_review(
+        &self,
+        _req: &PeerReviewRequest,
+        _on_event: &mut dyn FnMut(&AgentEvent),
+    ) -> Result<String, String> {
         Err("this executor cannot run a peer review".to_string())
     }
 }
@@ -352,11 +363,19 @@ impl PeerReviewRequest {
     /// its acceptance criteria word for word, the author's summary and the
     /// artifacts of this attempt. It holds no conversation of the author, so
     /// the reviewer judges the result and does not redo the work.
+    ///
+    /// `artifacts_dir` is the attempt's artifact directory as the author's
+    /// `work_artifact` tool saw it (`WorkToolCtx::artifacts_dir`): relative
+    /// to the workspace, or absolute under Git isolation, where the worktree
+    /// does not contain it. The journal stores artifact paths relative to the
+    /// project directory (`artifacts/W-1/A-1/…`); the brief names them below
+    /// `artifacts_dir` so that `read_file` finds them from the workspace.
     pub fn build(
         state: &WorkState,
         pkg: &AgentWorkPackage,
         attempt_id: &str,
         author_summary: &str,
+        artifacts_dir: &std::path::Path,
     ) -> Self {
         let item = &pkg.item;
         let mut prompt = String::new();
@@ -397,7 +416,8 @@ impl PeerReviewRequest {
         } else {
             prompt.push_str("Read these files with 'read_file'; do not guess their content.\n\n");
             for artifact in artifacts {
-                writeln!(prompt, "- `{}`: {}", artifact.rel_path, artifact.summary).unwrap();
+                let path = artifact_path_below(artifacts_dir, &artifact.rel_path);
+                writeln!(prompt, "- `{path}`: {}", artifact.summary).unwrap();
             }
             prompt.push('\n');
         }
@@ -412,13 +432,30 @@ impl PeerReviewRequest {
              than one verdict line, counts as a rejection.\n"
         )
         .unwrap();
+        let mut read_roots = pkg.read_roots.clone();
+        if artifacts_dir.is_absolute() {
+            let root = artifacts_dir.to_string_lossy().to_string();
+            if !read_roots.contains(&root) {
+                read_roots.push(root);
+            }
+        }
         PeerReviewRequest {
             prompt,
             workspace: pkg.workspace.clone(),
-            read_roots: pkg.read_roots.clone(),
+            read_roots,
             max_steps: pkg.max_steps,
         }
     }
+}
+
+/// Where a journal artifact path (`artifacts/W-1/A-1/x.md`, relative to the
+/// project directory) lies below `artifacts_dir`, with `/` as separator.
+pub(crate) fn artifact_path_below(artifacts_dir: &std::path::Path, rel_path: &str) -> String {
+    let below = rel_path.strip_prefix("artifacts/").unwrap_or(rel_path);
+    artifacts_dir
+        .join(below)
+        .to_string_lossy()
+        .replace('\\', "/")
 }
 
 /// Verdict of a peer reviewer, read strictly from its final answer.
@@ -557,6 +594,15 @@ impl AgentExecutor for CodingAgentExecutor {
         // Item bearbeiten können), DANN die vom Aufrufer durchgereichten
         // Tools (z. B. `swarm`/Graph aus agentkit_app) — so bekommt der
         // Work-Agent beides, ohne dass dieses Crate `agentkit_app` kennt.
+        // Counted before `store` and `ctx` move into the tool closure.
+        let attempt_key_base = self.agent_setup.as_ref().map(|_| {
+            store
+                .snapshot()
+                .attempts
+                .values()
+                .filter(|a| a.work_item_id == pkg.item.id && a.id != ctx.attempt_id)
+                .count()
+        });
         let caller_extra = self.extra_tools.clone();
         let extra_tools: ExtraTools = Arc::new(move |reg, ectx: &ExtraToolCtx| {
             register_work_tools(reg, store.clone(), ctx.clone());
@@ -618,10 +664,14 @@ impl AgentExecutor for CodingAgentExecutor {
             Arc::new(McpHub::empty()),
         );
         if let Some(setup) = &self.agent_setup {
-            // `previous_failures` sind die BISHERIGEN Fehlversuche dieses Items;
-            // dieser Versuch ist also der nächste. Damit ist der Schlüssel
-            // eindeutig, ohne dass der Executor den Attempt-Zähler kennen muss.
-            let schluessel = format!("{}-{}", pkg.item.id, pkg.previous_failures.len() + 1);
+            // One key per attempt: the number of this item's EARLIER attempts
+            // plus one. Not `previous_failures`: an attempt whose synchronous
+            // check was interrupted (crash, Ctrl-C during a peer review) ends
+            // `Succeeded` without failure or verdict and is released, so the
+            // next attempt would reuse its key and reload the author's old
+            // conversation instead of starting fresh.
+            let earlier = attempt_key_base.unwrap_or_default();
+            let schluessel = format!("{}-{}", pkg.item.id, earlier + 1);
             // Das LLM reicht der Executor mit: `Agent::llm` ist privat, und der
             // Aufrufer soll es nicht ein zweites Mal bauen müssen.
             setup(&mut agent, &mut mcp_base, &schluessel, self.llm.clone());
@@ -689,7 +739,11 @@ impl AgentExecutor for CodingAgentExecutor {
     /// the shell with a no-op: the prompt asks for a read-only review, this
     /// makes sure of it. It gets neither the work tools nor the caller's
     /// extra tools, so it cannot touch the journal or start a swarm.
-    fn peer_review(&self, req: &PeerReviewRequest) -> Result<String, String> {
+    fn peer_review(
+        &self,
+        req: &PeerReviewRequest,
+        on_event: &mut dyn FnMut(&AgentEvent),
+    ) -> Result<String, String> {
         let system = builtin_roles()
             .into_iter()
             .find(|r| r.name == "reviewer")
@@ -727,7 +781,7 @@ impl AgentExecutor for CodingAgentExecutor {
             self.approve.clone(),
             Arc::new(McpHub::empty()),
         );
-        Ok(agent.run_cb(&req.prompt, Some(&self.cancel), |_| {}))
+        Ok(agent.run_cb(&req.prompt, Some(&self.cancel), |ev| on_event(&ev)))
     }
 
     /// Dieselben zwei Schranken wie für `run_shell` des Agenten: `--dry-run`
