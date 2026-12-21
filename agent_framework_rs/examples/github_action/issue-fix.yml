@@ -24,6 +24,8 @@ jobs:
         with:
           provider: anthropic
           anthropic-api-key: ${{ secrets.ANTHROPIC_API_KEY }}
+          # The agent runs the tests, so it needs the shell (off by default).
+          allow-shell: "true"
           token-limit: "2000000"
           extra-args: "--verify"
           prompt: |

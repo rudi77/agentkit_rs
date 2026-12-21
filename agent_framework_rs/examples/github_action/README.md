@@ -30,8 +30,8 @@ Zwei vollständige Workflows zum Kopieren nach `.github/workflows/`:
 | `model` | leer | Modell bzw. Azure-Deployment |
 | `anthropic-api-key`, `openai-api-key`, `openai-base-url`, `azure-openai-*` | leer | Zugangsdaten; nur ausgefüllte werden weitergegeben |
 | `workspace` | `.` | Sandbox des Agenten |
-| `allow-shell` | `"true"` | `run_shell` ohne Rückfrage (`-y`); im Runner fragt niemand nach |
-| `scrub-env` | `"false"` | `run_shell` and MCP servers do not inherit the provider keys (`AGENTKIT_SCRUB_ENV`) |
+| `allow-shell` | `"false"` | `"true"` = `run_shell` without asking (`-y`); nobody answers a prompt in the runner. Off: the agent refuses shell commands |
+| `scrub-env` | `"true"` | `run_shell` and MCP servers do not inherit the provider keys (`AGENTKIT_SCRUB_ENV`); agentkit itself still uses them |
 | `max-steps` | `100` | Obergrenze der Loop-Schritte |
 | `token-limit` | leer | Abbruch ab N gemessenen Tokens (Kostenbremse) |
 | `extra-args` | leer | weitere Optionen, z. B. `--verify --no-subagents` |
@@ -45,17 +45,22 @@ Outputs: `result` (die Antwort) und `exit-code` (`0` ok, `1` Laufzeit, `2` API/N
 
 - **Der Prompt ist Eingabe von außen.** Die Action reicht ihn über die Umgebung an agentkit
   weiter, nie per Textersetzung in ein Shell-Skript. Ein Issue-Titel kann also keinen
-  Shell-Code in den Runner schmuggeln. Was er dem **Modell** sagt, ist eine andere Frage:
-  Mit `allow-shell: "true"` darf der Agent Befehle ausführen. Deshalb löst `issue-fix.yml`
-  nur über ein Label aus, das allein Mitglieder mit Schreibrecht setzen können.
-- **The provider keys sit in the environment of the step.** By default `run_shell` and MCP
-  servers inherit them, so a prompt injection from issue or PR text can read them with `env` and
-  carry them to the model, the trace and the job log. With `scrub-env: "true"` these child
-  processes no longer get `AZURE_OPENAI_API_KEY`, `OPENAI_API_KEY` and `ANTHROPIC_API_KEY`. It is
-  not the default because a project's own tests may need the same keys; set it when you combine
-  `allow-shell: "true"` with text from outside in the prompt.
+  Shell-Code in den Runner schmuggeln. What it tells the **model** is a different question:
+  with `allow-shell: "true"` the agent may run commands. That is why the shell is off by
+  default, and why `issue-fix.yml`, which turns it on, triggers only on a label that only
+  members with write access can set.
+- **The provider keys sit in the environment of the step.** Without `scrub-env`, `run_shell` and
+  MCP servers inherit them, so a prompt injection from issue or PR text can read them with `env`
+  and carry them to the model, the trace and the job log. With `scrub-env: "true"` (the default)
+  these child processes no longer get `AZURE_OPENAI_API_KEY`, `OPENAI_API_KEY` and
+  `ANTHROPIC_API_KEY`; agentkit itself still uses them. Set `scrub-env: "false"` only if the
+  commands the agent runs, for example a project's own tests, need the same keys.
   It is hygiene, not a sandbox: on Linux a shell child can still read the agent's own
   environment through `/proc`.
+- **Migration (defaults changed).** Earlier versions of the action defaulted to
+  `allow-shell: "true"` and `scrub-env: "false"`. A workflow that lets the agent run commands
+  (tests, builds) now sets `allow-shell: "true"`; a workflow whose commands need the provider
+  keys sets `scrub-env: "false"`. Read-only workflows such as `pr-review.yml` need no change.
 - **Keine Secrets für fremde Forks.** `pull_request` bekommt bei Forks keine Secrets, und das
   ist richtig so. Niemals auf `pull_request_target` umstellen und dabei den Fork-Code
   auschecken.
