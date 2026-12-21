@@ -65,9 +65,15 @@ try {
 
     # The browser requests the entire backlog when it first selects a trace.
     $stream = $client.GetStreamAsync($all).GetAwaiter().GetResult()
+    $poll = $null
     try {
-        $stream.CopyTo([IO.Stream]::Null)
+        $poll = [System.Text.Json.JsonDocument]::Parse($stream)
+        $count = $poll.RootElement.GetProperty('events').GetArrayLength()
+        if ($count -ne $Events) {
+            throw "Expected $Events events from the first poll, received $count."
+        }
     } finally {
+        if ($poll) { $poll.Dispose() }
         $stream.Dispose()
     }
     $viewer.Refresh()

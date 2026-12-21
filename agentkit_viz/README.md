@@ -257,8 +257,11 @@ pagination or a page size.
 
 To reproduce from the repository root with PowerShell 7.3 or later and
 the default Cargo target directory, allow about 102 MiB of temporary disk
-space and at least 1 GiB of free RAM. Each invocation verifies the event
-count, last sequence and skipped lines, then removes its temporary trace.
+space and 2 GiB of free RAM for the viewer and the client parsing the response.
+The probe checks the loaded event count, last sequence and skipped lines via
+`/api/runs`. It reports a sample only if the `events` array returned by
+`/api/events?since=0` contains the expected number of events. It removes the
+temporary trace even if a check fails.
 
 ```powershell
 cargo build --manifest-path agentkit_app/Cargo.toml --locked --release --no-default-features --features viz --bin agentkit
