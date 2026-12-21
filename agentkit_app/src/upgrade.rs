@@ -796,16 +796,20 @@ mod tests {
         );
     }
 
-    /// macOS hat kein Release-Asset — klare Absage statt eines falschen Downloads.
     #[test]
-    fn asset_name_lehnt_macos_ab() {
-        assert!(asset_name("macos", "x86_64", true).is_err());
+    fn asset_name_returns_macos_x86_64_tui_asset() {
+        assert_eq!(
+            asset_name("macos", "x86_64", true),
+            Ok("agentkit-macos-x86_64")
+        );
     }
 
-    /// aarch64 hat ebenfalls kein Release-Asset.
     #[test]
-    fn asset_name_lehnt_aarch64_ab() {
-        assert!(asset_name("linux", "aarch64", true).is_err());
+    fn asset_name_returns_linux_aarch64_tui_asset() {
+        assert_eq!(
+            asset_name("linux", "aarch64", true),
+            Ok("agentkit-linux-aarch64")
+        );
     }
 
     /// macOS (Intel and Apple Silicon) and Linux on aarch64 map to their own,
