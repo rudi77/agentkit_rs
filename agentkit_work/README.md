@@ -299,16 +299,18 @@ nur, wenn keine vorliegt. Vorher verwarf die Laufzeit fertige Arbeit, wenn der A
 in seinem letzten erlaubten Schritt rief.
 
 **`max_work_items` limits the creation of items, not their execution** (decided on
-[#81](https://github.com/rudi77/agentkit_rs/issues/81)). Every creation path checks it through
-`WorkState::item_limit_exceeded`: `work_add_item` refuses with a soft error once the run has
-reached the limit, an `--items` file (`create`, `add-items`) that would exceed it is refused as a
-whole before any entry is created, and the automatic planning item counts like any other item (so
-only a limit of 0 stops it). The scheduler no longer pauses a run because of its item count: a run
-exactly at its limit executes its items. Before, it paused with `BudgetExceeded` as soon as the
-count reached the limit, so a project created with `--max-items 2` and two items never ran. Items
-the runtime creates itself (review and integration items) are exempt: they finish work that
-already exists, and refusing them would leave a finished item unverifiable or unmerged. They do
-count towards the number that later creations are checked against.
+[#81](https://github.com/rudi77/agentkit_rs/issues/81)). It counts the planned items of a run
+(`WorkState::item_limit_exceeded`): not the automatic planning item, not the review and
+integration items the runtime creates, not the items of a rejected plan (`Canceled`). So
+`--max-items N` allows a plan of N items; with `--max-items 0` the planner still runs, may create
+nothing and the run ends blocked. The work tools and the CLI check it: `work_add_item` refuses with
+a soft error once the run has reached the limit, and an `--items` file (`create`, `add-items`) that
+would exceed it is refused as a whole before any entry is created. The store itself
+(`WorkStore::submit`) does not check it; it accepts what it is given. The scheduler no longer
+pauses a run because of its item count: a run exactly at its limit executes its items. Before, it
+paused with `BudgetExceeded` as soon as the count reached the limit, so a project created with
+`--max-items 2` and two items never ran, and the planning item took one slot of the plan it was
+meant to create.
 
 **Die Ausführungs-Strategie ist eine Executor-Eigenschaft, kein neues Konzept** (`work run
 --strategy plan_execute`). `CodingAgentExecutor::strategy` legt agentkits vorhandenen
@@ -503,6 +505,12 @@ Zerlegung: das Planungs-Item entsteht mit `HumanApproval` (`ensure_reviewed_plan
 liefen die angelegten Items sofort los — sie hängen nicht vom Planungs-Item ab. Der Lauf endet
 mit `awaiting_verification` und zeigt den Plan: die angelegten Items mit Abhängigkeiten und
 Akzeptanzkriterien.
+
+The gate holds every item an agent created (`work_add_item`) until the planning item is
+`Completed`, i.e. approved, not only while it waits: a planning attempt that creates items and
+then fails must not leave them to run on a plan nobody approved. If the planning item fails for
+good, those items stay held and the run ends blocked; `work retry` on the planning item lets it
+plan again.
 
 ```bash
 agentkit work run mein-vorhaben --mode plan       # zerlegt, zeigt den Plan, hält an

@@ -323,8 +323,9 @@ Unterkommandos:
       shows, nothing is journaled. This is the way out of a run paused with
       'budget_exceeded' (wall time used up): raise the budget here, then call
       'agentkit work run <projekt-id>' again. --max-items limits only the
-      CREATION of items (work_add_item, '--items' files, the planning item);
-      a run whose item count has reached it still executes its items.
+      CREATION of planned items (work_add_item, '--items' files); the
+      planning item and the review and integration items do not count. A run
+      whose item count has reached it still executes its items.
 
   approve <work-item-id> -p <projekt-id> [--reason TEXT] [-w DIR] [--dir DIR]
       Gibt ein Item frei, das in 'awaiting_verification' auf eine manuelle
@@ -1280,7 +1281,7 @@ fn load_items_file(
     if let Some((max, count)) = store.snapshot().item_limit_exceeded(run_id, adding) {
         return Err(format!(
             "Items file '{path}' has {adding} item(s), but max_work_items ({max}) allows only \
-             {} more in run '{run_id}' (it has {count}); nothing was added. Raise the limit with \
+             {} more in run '{run_id}' (it has {count} planned items); nothing was added. Raise the limit with \
              'agentkit work budget <project-id> --max-items N'.",
             max.saturating_sub(count)
         ));

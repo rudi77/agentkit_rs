@@ -30,7 +30,9 @@
 //! eine Eigenschaft des Zustands, die an GENAU einer Stelle geprüft werden
 //! soll (Guidelines §3) — der Runner reicht nur die Entscheidung durch.
 
-use crate::model::{WorkBudget, WorkItem, WorkItemId, WorkItemKind, WorkItemStatus};
+use crate::model::{
+    VerificationPolicy, WorkBudget, WorkItem, WorkItemId, WorkItemKind, WorkItemStatus,
+};
 use crate::state::WorkState;
 
 /// Was der Scheduler gerade zu tun empfiehlt.
@@ -166,6 +168,25 @@ pub fn decide(
     if !plan_gates.is_empty() {
         return Decision::AwaitingVerification(plan_gates);
     }
+    // The same gate when the plan never reaches `approve`: in plan mode an
+    // item created by an agent (`work_add_item`) runs only once the planning
+    // item is `Completed`, i.e. approved. A planning attempt can create items
+    // and then fail; without this, they would run on a plan nobody approved.
+    // A plan that failed for good holds them for good (step 5); `work retry`
+    // on the planning item lets it plan again.
+    let unapproved_plan = state.items.values().find(|it| {
+        it.run_id == run_id
+            && it.kind == WorkItemKind::Planning
+            && it.verification_policy == VerificationPolicy::HumanApproval
+            && it.status != WorkItemStatus::Completed
+    });
+    let held_by_plan = |it: &WorkItem| unapproved_plan.is_some() && state.is_agent_added(&it.id);
+    // Failed for good, as in `blocked_by`: no attempt left. A `Failed` item
+    // with attempts left is released to `Pending` right after.
+    let plan_failed = unapproved_plan.is_some_and(|p| {
+        p.status == WorkItemStatus::Canceled
+            || (p.status == WorkItemStatus::Failed && p.attempt_count >= p.max_attempts)
+    });
 
     // 3c. Eine laufende Zerlegung läuft exklusiv. Die Items, die sie anlegt,
     // hängen nicht von ihr ab und wären sofort bereit — ein zweiter Worker
@@ -200,7 +221,7 @@ pub fn decide(
     if let Some(item) = state
         .ready_items(run_id)
         .into_iter()
-        .find(|it| !(writer_running && it.kind.writes_workspace()))
+        .find(|it| !(writer_running && it.kind.writes_workspace()) && !held_by_plan(it))
     {
         return Decision::Run(item.id.clone());
     }
@@ -223,9 +244,11 @@ pub fn decide(
         })
         .collect();
 
-    let all_permanently_blocked = open
-        .iter()
-        .all(|it| !state.blocked_by(&it.id).is_empty() || it.attempt_count >= it.max_attempts);
+    let all_permanently_blocked = open.iter().all(|it| {
+        !state.blocked_by(&it.id).is_empty()
+            || it.attempt_count >= it.max_attempts
+            || (plan_failed && held_by_plan(it))
+    });
 
     if all_permanently_blocked {
         Decision::Blocked(open.iter().map(|it| it.id.clone()).collect())

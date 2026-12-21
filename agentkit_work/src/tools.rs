@@ -538,9 +538,9 @@ pub fn register_work_tools(tools: &mut ToolRegistry, store: Arc<WorkStore>, ctx:
                 // model response cannot both slip under the limit.
                 if let Some((max, count)) = snapshot.item_limit_exceeded(&run_id, 1) {
                     return Err(crate::error::WorkError::Invalid(format!(
-                        "max_work_items ({max}) reached: the run already has {count} items — \
-                         no further item can be created. Do the work in this item or name the \
-                         open subtask in 'work_submit'."
+                        "max_work_items ({max}) reached: the run already has {count} planned \
+                         items — no further item can be created. Stop creating items and name \
+                         the work that is left without an item in the summary of 'work_submit'."
                     )));
                 }
                 Ok(WorkEvent::WorkItemAddedByAgent {

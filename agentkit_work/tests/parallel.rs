@@ -627,8 +627,10 @@ fn exhausted_budget_pauses_only_after_running_attempts_end() {
     // The wall-time budget runs out while both attempts are running. Since
     // #81 `max_work_items` no longer pauses a run, so wall time is the limit
     // that exhausts mid-attempt; `setup` starts its run at 0 (always over any
-    // wall-time limit), hence a run that starts now.
-    const WALL_SECS: u64 = 2;
+    // wall-time limit), hence a run that starts now. Both attempts must be
+    // claimed before the budget runs out: the margin is generous, and the
+    // rendezvous below checks it explicitly instead of failing obscurely.
+    const WALL_SECS: u64 = 5;
     let started_at_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .unwrap()
@@ -639,7 +641,7 @@ fn exhausted_budget_pauses_only_after_running_attempts_end() {
             project: WorkProject {
                 id: "demo".into(),
                 title: "Demo".into(),
-                objective: "Teste die parallelen Worker.".into(),
+                objective: "Test the parallel workers.".into(),
                 workspace: ".".into(),
                 status: ProjectStatus::Active,
                 created_at_ms: 0,
@@ -676,9 +678,18 @@ fn exhausted_budget_pauses_only_after_running_attempts_end() {
     let outlast_budget = || -> Step {
         let together = together.clone();
         Box::new(move |pkg, _| {
-            together.stay(2, MEET_TIMEOUT);
-            let deadline = std::time::UNIX_EPOCH
-                + Duration::from_millis(started_at_ms + WALL_SECS * 1000 + 100);
+            if together.stay(2, MEET_TIMEOUT) < 2 {
+                return Err("the two attempts did not run together".to_string());
+            }
+            let budget_end =
+                std::time::UNIX_EPOCH + Duration::from_millis(started_at_ms + WALL_SECS * 1000);
+            if std::time::SystemTime::now() >= budget_end {
+                return Err(format!(
+                    "both attempts met only after the {WALL_SECS}s budget had run out; \
+                     the fixture was too slow, not the runtime wrong"
+                ));
+            }
+            let deadline = budget_end + Duration::from_millis(100);
             while std::time::SystemTime::now() < deadline {
                 std::thread::sleep(Duration::from_millis(20));
             }
