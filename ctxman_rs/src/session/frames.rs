@@ -19,8 +19,8 @@ pub struct PopOutcome {
 }
 
 impl ContextSession {
-    /// Öffnet einen neuen Frame (Spec §2.5 push): `parent_frame_id` = Stack-Tip (oberster
-    /// offener Frame) oder `None` (= Root).
+    /// Opens a new frame (spec §2.5 push): `parent_frame_id` = stack tip (topmost
+    /// open frame) or `None` (= root).
     ///
     /// Returns `CtxmanError::SessionArchived` on an archived session and changes nothing.
     pub fn push_frame(&mut self, label: &str) -> Result<Ulid, CtxmanError> {
