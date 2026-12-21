@@ -1927,3 +1927,43 @@ the history (`context_report`) costs, which the record paid in every step before
   1.6 ms at 500 messages, 148 KB of trace per step), and it is above the threshold of #313.
   Making that cheaper means sending only changed segments, which changes the per-step
   trace contract and the viewer; that is a separate decision, not part of this change.
+
+### TUI frame time (#314)
+
+The TUI redraws after every batch of agent events and key presses (the loop polls every
+50 ms), and on every 100 ms spinner tick while the agent runs. Text deltas that queue up
+between two frames are applied one after another, then drawn once. The transcript keeps
+its whole scrollback. An ignored test measures one frame at about 1,000, 10,000 and 50,000
+transcript lines (120x40, a session of streamed markdown answers and tool lines):
+
+```bash
+cargo test --release --no-default-features --features tui --lib frame_time -- --ignored --nocapture
+```
+
+Decision rule of #314: cache the wrapping only if a frame takes more than 16 ms (one frame
+at 60 Hz) at 10,000 lines. Before the change every frame cloned and wrapped the whole
+transcript to count its rows and to find the visible part. Measured on Windows, release
+build, p50 in ms:
+
+| Lines | Idle frame | Scrolled up | Previous transcript | Streaming frame |
+|---:|---:|---:|---:|---:|
+| 1,012 | 0.33 | 0.34 | 9.15 | 1.52 |
+| 10,010 | 0.39 | 0.41 | 96.9 | 2.11 |
+| 50,006 | 0.34 | 0.34 | 513 | 1.50 |
+
+- `Previous transcript` is the transcript part of every frame before #314 on the same
+  transcript, as the test still runs it: clone and wrap everything, and past 65,535 rows
+  clone again and wrap the leading lines once more to drop the hidden ones. The rest of a
+  frame costs about what `Idle frame` costs. At 10,000 lines its p95 was 122 ms, so the
+  cache was built.
+- The transcript (`src/tui/transcript.rs`) now keeps the running row count of every line
+  for the last width. A frame wraps only lines that are new or changed since the previous
+  frame and clones and renders only the lines in view. Every write to the transcript drops
+  the cached rows from the first changed line on; a new width wraps everything once.
+- `Streaming frame` appends one token to a 200-line answer at the end of the transcript
+  (201 more lines) and draws: the answer is parsed as markdown again and its lines are
+  wrapped again on every delta, so its cost grows with the length of the answer, not of
+  the transcript. When several deltas queue up before a frame, each delta pays the parse
+  once and the frame is drawn once.
+- No line is dropped: the scrollback stays complete, and scrolling to the top still shows
+  the first line.

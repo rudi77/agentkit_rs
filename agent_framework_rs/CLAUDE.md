@@ -35,6 +35,7 @@ cargo fmt
 cargo run --example react_fake --no-default-features
 cargo run --bin bench --release --no-default-features  # framework-overhead microbenchmarks
 cargo run --bin bench --release --no-default-features --features ctxman -- snapshot  # cost of the per-step context record
+cargo test --release --no-default-features --features tui --lib frame_time -- --ignored --nocapture  # TUI frame time at 1k/10k/50k transcript lines
 # the `agentkit` binary lives in ../agentkit_app (see below):
 cargo run --manifest-path ../agentkit_app/Cargo.toml --features tui -- --tui
 # (the Rust-vs-Python comparison script benchmarks/compare.py lives in the fsod repo)
