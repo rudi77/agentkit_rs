@@ -57,6 +57,7 @@ fn assemble(
         .iter()
         .flat_map(|c| [c.subject.as_str(), c.object.as_str()])
         .collect();
+    let maybe_orphaned: HashSet<&str> = maybe_orphaned.iter().map(String::as_str).collect();
 
     let mut ops: Vec<GraphOp> = sources
         .into_iter()
@@ -65,7 +66,9 @@ fn assemble(
     ops.extend(
         entities
             .iter()
-            .filter(|e| !maybe_orphaned.contains(&e.id) || connected.contains(e.id.as_str()))
+            .filter(|e| {
+                !maybe_orphaned.contains(e.id.as_str()) || connected.contains(e.id.as_str())
+            })
             .cloned()
             .map(GraphOp::Entity),
     );
@@ -86,15 +89,58 @@ pub fn forget_claim(
         .claim(claim_id)
         .ok_or_else(|| GraphError::NotFound(format!("Claim '{claim_id}'")))?;
     let endpoints = [gone.subject.clone(), gone.object.clone()];
+    Ok(drop_claims(index, &[claim_id], &endpoints, revision))
+}
+
+/// Deletes an entity for good, together with every claim that has it as
+/// subject or object. The result equals forgetting each of those claims with
+/// [`forget_claim`] and then the entity: their sources and other endpoints go
+/// when nothing else needs them, and `superseded_by` references to them are
+/// cleared.
+pub fn forget_entity(
+    index: &GraphIndex,
+    entity_id: &str,
+    revision: GraphRevision,
+) -> Result<Vec<GraphOp>, GraphError> {
+    if index.entity(entity_id).is_none() {
+        return Err(GraphError::NotFound(format!("Entity '{entity_id}'")));
+    }
+    let attached: Vec<&GraphClaim> = index
+        .claims()
+        .map(|c| &**c)
+        .filter(|c| c.subject == entity_id || c.object == entity_id)
+        .collect();
+    let gone: Vec<&str> = attached.iter().map(|c| c.id.as_str()).collect();
+    // The entity itself is listed so it goes even when no claim touches it.
+    let mut endpoints = vec![entity_id.to_string()];
+    for claim in &attached {
+        endpoints.extend([claim.subject.clone(), claim.object.clone()]);
+    }
+    Ok(drop_claims(index, &gone, &endpoints, revision))
+}
+
+/// Removes the claims `gone`, unlinks `superseded_by` references to them and
+/// drops whatever of `endpoints` is left without a claim.
+fn drop_claims(
+    index: &GraphIndex,
+    gone: &[&str],
+    endpoints: &[String],
+    revision: GraphRevision,
+) -> Vec<GraphOp> {
+    let gone: HashSet<&str> = gone.iter().copied().collect();
     let (entities, mut claims, sources, episodes) = records(index);
-    claims.retain(|c| c.id != claim_id);
+    claims.retain(|c| !gone.contains(c.id.as_str()));
     for claim in &mut claims {
-        if claim.superseded_by.as_deref() == Some(claim_id) {
+        if claim
+            .superseded_by
+            .as_deref()
+            .is_some_and(|id| gone.contains(id))
+        {
             claim.superseded_by = None;
             claim.updated_revision = revision;
         }
     }
-    Ok(assemble(entities, claims, sources, episodes, &endpoints))
+    assemble(entities, claims, sources, episodes, endpoints)
 }
 
 /// Gibt einer Entity einen neuen Namen. Der alte bleibt als Alias, damit

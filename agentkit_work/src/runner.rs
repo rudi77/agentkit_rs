@@ -1,33 +1,38 @@
-//! Der Runner: arbeitet einen Lauf ab, bis er fertig, blockiert, budgetiert
-//! oder abgebrochen ist.
+//! The runner: works a run until it is done, blocked, out of budget or
+//! canceled.
 //!
-//! Ein Koordinator und bis zu `WorkBudget::max_parallel_agents` Worker. Der
-//! Koordinator ist der Thread des Aufrufers: nur er befragt den Scheduler,
-//! claimt Items und ruft `on_progress`. Jeder Versuch läuft in einem eigenen
-//! Worker-Thread (`std::thread::scope` — kein Pool, keine Runtime, kein
-//! Worker überlebt den Aufruf) und meldet Fortschritt und Ergebnis über einen
-//! Kanal zurück. Mit einem Worker ist der Ablauf derselbe wie vor der
-//! Parallelität, nur dass der Versuch in einem eigenen Thread läuft.
+//! One coordinator and up to `WorkBudget::max_parallel_agents` workers. The
+//! coordinator is the caller's thread: only it asks the scheduler, claims
+//! items and calls `on_progress`. Each attempt runs in its own worker thread
+//! (`std::thread::scope`: no pool, no runtime, no worker outlives the call)
+//! and reports progress and result back over a channel. With one worker the
+//! flow is the same as before parallelism, except that the attempt runs in a
+//! thread of its own.
 //!
-//! Kein Daemon, kein eigener Thread für den Heartbeat — der läuft im
-//! Event-Callback des laufenden Agenten (bewusste Plan-Entscheidung: ein
-//! Agent, der keine Events mehr produziert, ist genau der Fall, den das Lease
-//! abdecken soll).
+//! No daemon and no built-in scheduler: a run ends when it is done, blocked,
+//! out of budget or waiting for approval, and an external scheduler (cron, a
+//! systemd timer, the Windows Task Scheduler) starts `agentkit work run` again
+//! on its next tick; recipes are in the README section "Running on a
+//! schedule". No thread of its own for the heartbeat either; it runs in the
+//! event callback of the running agent (deliberate plan decision: an agent
+//! that stops producing events is exactly the case the lease has to cover).
 
 use std::fmt::Write as _;
 use std::sync::atomic::Ordering;
 use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
-use agentkit::{AgentEvent, Cancel};
+use agentkit::{AgentEvent, Cancel, EventData};
 
+use crate::control::{ControlListener, ControlRequest, POLL_INTERVAL};
 use crate::error::WorkError;
 use crate::event::{WorkEvent, AUTOMATED_TESTS_BY};
 use crate::executor::{AgentExecutor, AgentWorkPackage};
 use crate::graph::GraphGateway;
 use crate::model::{
-    id_order, item_branch_name, now_ms, ArtifactKind, AttemptId, AttemptStatus, CompletionReason,
-    ExecutorKind, FailureInfo, FailureKind, RunStatus, VerificationPolicy, WorkArtifact,
-    WorkBudget, WorkItem, WorkItemId, WorkItemKind, WorkItemStatus,
+    id_order, item_branch_name, now_ms, ArtifactKind, AttemptId, AttemptStatus, AttemptUsage,
+    CompletionReason, ExecutorKind, FailureInfo, FailureKind, RunStatus, VerificationPolicy,
+    WorkArtifact, WorkBudget, WorkItem, WorkItemId, WorkItemKind, WorkItemStatus,
 };
 use crate::scheduler::{self, Decision};
 use crate::state::WorkState;
@@ -167,7 +172,15 @@ fn create_plan_item(
     verification_policy: VerificationPolicy,
 ) -> Result<Option<WorkItemId>, WorkError> {
     let snapshot = store.snapshot();
-    if snapshot.items.values().any(|it| it.run_id == run_id) {
+    // Deleted items count as well: a run whose items the operator deleted
+    // has a plan, an empty one. Planning it anew would start model work
+    // nobody asked for.
+    if snapshot
+        .items
+        .values()
+        .chain(snapshot.deleted_items.values())
+        .any(|it| it.run_id == run_id)
+    {
         return Ok(None);
     }
     // Not checked against `max_work_items`: the limit counts the items the
@@ -241,6 +254,10 @@ fn create_plan_item(
 /// - **Abbruch** (`cancel`): die Agenten beobachten denselben Schalter und
 ///   beenden ihren Versuch selbst; jeder wird als unterbrochen journalt und
 ///   zählt nicht gegen `max_attempts`.
+/// - **Request of `work pause`/`work cancel`** from another process (#297,
+///   see `control`): the runner sets the same switch, so it stops like
+///   Ctrl-C. A pause ends in `RunPaused`, a cancel in `RunCanceled`. Only
+///   for a store with a directory; `in_memory` has nowhere to read from.
 /// - **Harter Fehler** eines Versuchs: die übrigen laufen zu Ende und werden
 ///   journalt, dann kommt der ERSTE Fehler zurück.
 /// - **Budget, Freigabe-Halt, Blockade:** der Lauf pausiert bzw. endet erst,
@@ -303,14 +320,23 @@ pub fn run_to_completion(
     // regulär und werden journalt — bezahlte Arbeit wird nicht weggeworfen.
     let mut stop: Option<Stop> = None;
     let (tx, rx) = mpsc::channel::<WorkerMessage>();
+    let mut control = ControlListener::start(store.dir());
+    // The due time of the retry backoff last announced, so a waiting run
+    // prints one note per wait, not one per poll.
+    let mut announced_backoff: Option<u64> = None;
 
     std::thread::scope(|scope| loop {
+        apply_control_request(&mut control, &mut stop, cancel, on_progress);
         if stop.is_none() && cancel.load(Ordering::SeqCst) {
             stop = Some(Stop::Canceled("Lauf durch Stop-Knopf abgebrochen"));
         }
 
         let snapshot = store.snapshot();
         let decided_seq = snapshot.seq;
+        // One clock reading for `decide` and the backoff wake-up below: a
+        // retry that becomes due between two readings would otherwise be
+        // neither started nor waited for.
+        let decided_at_ms = now_ms();
         let decision = match &stop {
             Some(_) => None,
             None => Some(scheduler::decide(
@@ -318,7 +344,7 @@ pub fn run_to_completion(
                 run_id,
                 &budget,
                 started_at_ms,
-                now_ms(),
+                decided_at_ms,
             )),
         };
 
@@ -328,9 +354,18 @@ pub fn run_to_completion(
             // Runde von `decide` muss das Item schon als laufend sehen, sonst
             // vergäbe sie es ein zweites Mal.
             let agent_id = worker_agent_id(cfg, slot);
-            let claim = match claim_attempt(store, item_id, &agent_id, cfg.lease_secs, on_progress)
-            {
-                Ok(claim) => claim,
+            let claim = match claim_attempt(
+                store,
+                item_id,
+                &agent_id,
+                &budget,
+                cfg.lease_secs,
+                on_progress,
+            ) {
+                Ok(Some(claim)) => claim,
+                // A parallel attempt journaled usage that reached a limit
+                // after `decide`: the next round of `decide` pauses the run.
+                Ok(None) => continue,
                 Err(e) => {
                     stop = Some(Stop::Failed(e));
                     continue;
@@ -365,11 +400,39 @@ pub fn run_to_completion(
             // Warten, bis ein Versuch endet — oder bis sich am Journal etwas
             // ändert, während ein Platz frei ist (ein Agent hat mit
             // `work_add_item` ein Item angelegt, das sofort laufen kann).
+            //
+            // An item in its retry backoff that becomes due while others run
+            // takes a free slot then, not only after the next attempt ends.
+            let wake_at = if stop.is_none() && !free_slots.is_empty() {
+                scheduler::next_retry_due_ms(&snapshot, run_id, &budget, decided_at_ms)
+            } else {
+                None
+            };
             loop {
-                let message = rx.recv().expect("der Koordinator hält selbst einen Sender");
+                // Poll for live requests even when workers are silent. Check
+                // the deadline on every message so progress cannot delay a retry.
+                let wait = wake_at.map_or(POLL_INTERVAL, |at| {
+                    Duration::from_millis(at.saturating_sub(now_ms())).min(POLL_INTERVAL)
+                });
+                if wait.is_zero() {
+                    break;
+                }
+                let message = match rx.recv_timeout(wait) {
+                    Ok(message) => message,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        apply_control_request(&mut control, &mut stop, cancel, on_progress);
+                        continue;
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        unreachable!("the coordinator holds a sender itself")
+                    }
+                };
                 match message {
                     WorkerMessage::Progress(progress) => {
                         on_progress(progress);
+                        if control.due() {
+                            apply_control_request(&mut control, &mut stop, cancel, on_progress);
+                        }
                         let may_start_more = stop.is_none() && !free_slots.is_empty();
                         if may_start_more && store.snapshot().seq != decided_seq {
                             break;
@@ -429,6 +492,19 @@ pub fn run_to_completion(
                     WorkEvent::RunPaused {
                         run: run_id.to_string(),
                         reason: reason.to_string(),
+                        at_ms: now_ms(),
+                    },
+                    CompletionReason::Canceled,
+                    completed,
+                    failed,
+                    attempts_started,
+                );
+            }
+            Some(Stop::CanceledForGood) => {
+                return finish_run(
+                    store,
+                    WorkEvent::RunCanceled {
+                        run: run_id.to_string(),
                         at_ms: now_ms(),
                     },
                     CompletionReason::Canceled,
@@ -534,6 +610,24 @@ pub fn run_to_completion(
                     attempts_started,
                 );
             }
+            Decision::RetryBackoff { items, until_ms } => {
+                // Nothing runs, but the run goes on by itself once the wait
+                // is over. Sleep in short steps, so a cancel or the wall-time
+                // budget (checked by `decide`) still takes effect promptly.
+                if announced_backoff != Some(until_ms) {
+                    announced_backoff = Some(until_ms);
+                    let mut ids = items;
+                    ids.sort_by_key(|id| id_order(id));
+                    let secs = until_ms.saturating_sub(now_ms()).div_ceil(1000);
+                    on_progress(WorkProgress::Note(format!(
+                        "retry backoff: {} waiting, next retry in {secs}s.",
+                        ids.join(", ")
+                    )));
+                }
+                let wait = until_ms.saturating_sub(now_ms()).min(BACKOFF_POLL_MS);
+                std::thread::sleep(Duration::from_millis(wait));
+                continue;
+            }
             // `Run` ohne freien Platz kann nur heißen, dass im Journal ein
             // Item als laufend steht, das dieser Prozess nicht fährt — auch
             // das löst sich nicht von selbst.
@@ -562,6 +656,10 @@ pub fn run_to_completion(
     })
 }
 
+/// Longest single sleep while a run waits out a retry backoff with nothing
+/// running: the bound on how late a cancel is noticed.
+const BACKOFF_POLL_MS: u64 = 200;
+
 /// Stack eines Worker-Threads — die Größe, die der Haupt-Thread üblicherweise
 /// hat. Der Standard für neue Threads ist ein Viertel davon.
 const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
@@ -570,6 +668,9 @@ const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 enum Stop {
     /// Abbruch durch den Nutzer; der Text ist der Grund im `RunPaused`.
     Canceled(&'static str),
+    /// `work cancel` from another process: the run ends with `RunCanceled`
+    /// and cannot be resumed.
+    CanceledForGood,
     /// Ein harter Fehler (Konfiguration, Journal, Git) — er wird zurückgegeben,
     /// sobald die übrigen Versuche beendet sind.
     Failed(WorkError),
@@ -585,6 +686,38 @@ enum WorkerMessage {
         item_id: WorkItemId,
         result: Result<AttemptOutcome, WorkError>,
     },
+}
+
+/// Reason in `RunPaused` after a request of `work pause`.
+const PAUSE_REQUEST_REASON: &str = "paused by 'work pause'";
+
+/// Applies a request of `work pause`/`work cancel` (#297, see `control`):
+/// decides the stop and sets the shared stop switch, so running agents end
+/// their attempts at their next step, exactly like Ctrl-C. A hard error is
+/// never overridden; a cancel upgrades any other stop, a pause only starts
+/// one. The request stays in its file, so seeing it again changes nothing.
+fn apply_control_request(
+    control: &mut ControlListener,
+    stop: &mut Option<Stop>,
+    cancel: &Cancel,
+    on_progress: &mut dyn FnMut(WorkProgress),
+) {
+    if matches!(stop, Some(Stop::Failed(_) | Stop::CanceledForGood)) {
+        return;
+    }
+    let note = match control.poll() {
+        Some(ControlRequest::Cancel) => {
+            *stop = Some(Stop::CanceledForGood);
+            "cancel requested by 'work cancel': stopping running attempts, then canceling the run"
+        }
+        Some(ControlRequest::Pause) if stop.is_none() => {
+            *stop = Some(Stop::Canceled(PAUSE_REQUEST_REASON));
+            "pause requested by 'work pause': stopping running attempts, then pausing the run"
+        }
+        Some(ControlRequest::Pause) | None => return,
+    };
+    cancel.store(true, Ordering::SeqCst);
+    on_progress(WorkProgress::Note(note.to_string()));
 }
 
 /// Kennung des Workers auf Platz `slot`, wie sie im Journal am Versuch steht.
@@ -1284,9 +1417,10 @@ fn claim_attempt(
     store: &Arc<WorkStore>,
     item_id: &WorkItemId,
     agent_id: &str,
+    budget: &WorkBudget,
     lease_secs: u64,
     on_progress: &mut dyn FnMut(WorkProgress),
-) -> Result<ClaimedAttempt, WorkError> {
+) -> Result<Option<ClaimedAttempt>, WorkError> {
     let before = store.snapshot();
     // Nur die Referenz halten: das ganze Item (Beschreibung, Abhängigkeiten,
     // Kriterien) klonen wäre hier verschwendet, gebraucht werden nur diese
@@ -1307,7 +1441,15 @@ fn claim_attempt(
     // ID-Vergabe im Schreiber-Lock (`submit_with`), nicht aus `before`
     // (Snapshot außerhalb des Locks): Agenten anderer Versuche schreiben
     // gleichzeitig ins Journal (`work_add_item`, `work_artifact`).
-    let (_, claimed_event) = store.submit_with(move |snapshot| {
+    // The usage limits once more, under the writer lock: a parallel attempt
+    // may have journaled usage that reached one since `decide` read its
+    // snapshot. Without this check an attempt could start after the limit.
+    let mut limit_reached = false;
+    let claimed = store.submit_with(|snapshot| {
+        if scheduler::usage_limit_reached(snapshot, budget).is_some() {
+            limit_reached = true;
+            return Err(WorkError::Invalid("usage limit reached".to_string()));
+        }
         Ok(WorkEvent::WorkItemClaimed {
             item: item_id_for_claim,
             agent: agent_for_claim,
@@ -1315,7 +1457,11 @@ fn claim_attempt(
             lease_expires_ms,
             at_ms: claimed_at,
         })
-    })?;
+    });
+    if limit_reached {
+        return Ok(None);
+    }
+    let (_, claimed_event) = claimed?;
     let attempt_id: AttemptId = match claimed_event {
         WorkEvent::WorkItemClaimed { attempt, .. } => attempt,
         _ => unreachable!("submit_with liefert das gebaute Ereignis unverändert zurück"),
@@ -1326,14 +1472,14 @@ fn claim_attempt(
         attempt: attempt_number,
         max_attempts: max_attempts_before,
     });
-    Ok(ClaimedAttempt {
+    Ok(Some(ClaimedAttempt {
         item_id: item_id.clone(),
         attempt_id,
         attempt_number,
         agent_id: agent_id.to_string(),
         claimed_at_ms: claimed_at,
         items_before,
-    })
+    }))
 }
 
 /// Baut das Arbeitspaket, bereitet die Git-Isolation vor und ruft den
@@ -1456,6 +1602,7 @@ fn execute_attempt(
 
     let mut steps: u32 = 0;
     let mut tool_calls: u32 = 0;
+    let mut usage = AttemptUsage::default();
     let mut literal_cancel = false;
     let mut last_renew_ms = claim.claimed_at_ms;
     let mut lease_error: Option<WorkError> = None;
@@ -1469,6 +1616,11 @@ fn execute_attempt(
             match ev.etype {
                 agentkit::STEP => steps += 1,
                 agentkit::TOOL_CALL => tool_calls += 1,
+                agentkit::TOKEN_USAGE => {
+                    if let EventData::TokenUsage(u) = &ev.data {
+                        usage.add_call(u);
+                    }
+                }
                 // A real stop emits CANCELLED without a root FINAL. Ignore
                 // phase and helper answers, which belong to other sources.
                 agentkit::FINAL if ev.source.is_empty() => {
@@ -1497,6 +1649,29 @@ fn execute_attempt(
         };
         executor.execute(&pkg, ctx, store.clone(), &mut on_event)
     };
+
+    // The usage is journaled as soon as the agent ends, before anything else
+    // can fail (lease error, verification, the outcome itself): spent tokens
+    // count against the budget whatever the outcome, also those of a failed
+    // or interrupted attempt. A step is at least one model call, so a
+    // provider that reports no usage still counts its calls.
+    usage.model_calls = usage.model_calls.max(u64::from(steps));
+    usage.tool_calls = u64::from(tool_calls);
+    if !usage.is_empty() {
+        let recorded = store.submit(WorkEvent::AttemptUsageRecorded {
+            attempt: attempt_id.clone(),
+            usage,
+            at_ms: now_ms(),
+        });
+        // Accounting must not cost the outcome: a failed write is reported,
+        // and the attempt is still recorded.
+        if let Err(e) = recorded {
+            on_progress(WorkProgress::Note(format!(
+                "Item '{item_id}': usage of attempt '{attempt_id}' not journaled ({e}); \
+                 it does not count against the budget."
+            )));
+        }
+    }
 
     // Ein Fehler beim Lease-Verlängern darf nicht stillschweigend verschwinden
     // — er hätte den Versuch aber auch nicht abbrechen dürfen (das Modell
