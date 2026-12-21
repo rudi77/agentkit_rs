@@ -83,6 +83,7 @@ impl ContextSession {
         &mut self,
         requests: Vec<AppendRequest>,
     ) -> Result<AppendOutcome, CtxmanError> {
+        self.ensure_active()?;
         // Spec §2.2 I1: Append in die Static-Region ist nur via Epoch-Bump (§4.2) zulässig.
         // Static-Signal: ein Static-Kind (§2.3). Region ist hier konstruktionsbedingt Working.
         for request in &requests {
@@ -168,7 +169,7 @@ impl ContextSession {
                 now,
             );
 
-            self.segments.push(segment);
+            self.push_segment(segment);
         }
 
         // Spec §4.4: context_version genau EINMAL pro Aufruf erhöhen (auch bei Batch).

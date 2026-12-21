@@ -390,10 +390,20 @@ archiviert (retrybar, nichts wurde mutiert); ein zweiter Aufruf ist ein No-op.
 let outcome = session.archive()?;   // outcome.fact_promoted: hat die Senke etwas bekommen?
 ```
 
+An archived session is read-only: `append_segment(s)`, `pop_frame`, `bump_static_epoch`,
+`run_minor_gc`, `run_major_gc`, `pin`/`unpin`, `expand_ref(_page)` and `render` return
+`CtxmanError::SessionArchived` and change nothing. Even with `turn_advance: false`, a
+render could evict segments. Read accessors keep working. The infallible `push_frame`
+remains unguarded and should only be called on active sessions.
+
 Der Snapshot enthält Session, Segmente, Frames und die Zähler — **nicht** die Blob-Inhalte:
 die liegen content-addressed (sha256) im `BlobStore`. Mit dem `FileSystemBlobStore`
 überleben beide zusammen einen Prozess-Neustart; der Cache-Prefix-Hash ist nach dem Laden
 byte-identisch (getestet).
+
+Each snapshot carries a `schema_version` (`ctxman::snapshot::SNAPSHOT_SCHEMA_VERSION`).
+Files written before the field existed read as version 0 and load unchanged; a snapshot
+with a newer version than the build knows is rejected with `CtxmanError::Snapshot`.
 
 ## 13. Erweiterungspunkte
 

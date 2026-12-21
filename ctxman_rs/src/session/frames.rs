@@ -69,6 +69,7 @@ impl ContextSession {
         return_content: &str,
         return_kind: Option<&str>,
     ) -> Result<PopOutcome, CtxmanError> {
+        self.ensure_active()?;
         let frame = self
             .frames
             .iter()
@@ -103,17 +104,11 @@ impl ContextSession {
             .filter(|s| s.frame_id() == Some(frame_id))
             .map(|s| s.id())
             .collect();
-        frame_segment_ids.sort_by_key(|id| {
-            self.segments
-                .iter()
-                .find(|s| s.id() == *id)
-                .map(|s| s.seq())
-                .unwrap_or(i64::MAX)
-        });
+        frame_segment_ids.sort_by_key(|id| self.segment(*id).map_or(i64::MAX, |s| s.seq()));
 
         let promotion_window: Vec<Ulid> = frame_segment_ids
             .iter()
-            .filter_map(|id| self.segments.iter().find(|s| s.id() == *id))
+            .filter_map(|id| self.segment(*id).ok())
             .filter(|s| {
                 s.region() == Region::Working
                     && matches!(s.state(), SegmentState::Live | SegmentState::Externalized)
@@ -153,8 +148,7 @@ impl ContextSession {
             )
         };
         self.next_seq += 1;
-        self.segments
-            .push(Segment::create_live(draft, return_content));
+        self.push_segment(Segment::create_live(draft, return_content));
 
         // 3) Frame als gepoppt markieren (Spec §2.5).
         if let Some(frame) = self.frames.iter_mut().find(|f| f.id() == frame_id) {

@@ -135,6 +135,11 @@ und werden byte-genau reproduziert (Konformanz-Orakel, Spec §4.6/I4).
 - **Append-Erweiterung**: `AppendRequest` kennt `refetchable`/`origin` (Spec §2.2), die der
   C#-Endpunkt nicht entgegennimmt; der Blob-Pfad nimmt rohe Bytes an und schreibt selbst in
   den `BlobStore` (statt separatem Upload-Endpunkt).
+- **Archived sessions are read-only**: after `archive()`, mutating calls (append, frame
+  pop, epoch bump, GC, pin, ref expansion, render) fail with `CtxmanError::SessionArchived`.
+  `push_frame` (no `Result`) remains unguarded.
+- **Snapshot schema version**: `SessionSnapshot` carries `schema_version`; older files
+  without it load as version 0, newer versions than the build knows are rejected.
 - **Frame-Guard**: ein bereits gepoppter Frame kann nicht erneut gepoppt werden
   (`FrameDiscipline`-Fehler) — im Service verhindern das Idempotency-Keys. Ohne
   konfiguriertes `CompactionModel` wird die Promotion beim Frame-Pop übersprungen.
