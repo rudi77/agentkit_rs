@@ -237,7 +237,7 @@ impl AgentExecutor for SwarmWorkExecutor {
         // Der Bus, über den die Mitglieder ihre Ereignisse zurückgeben. Vor dem
         // Start abonnieren — ein Subscriber sieht nur, was NACH ihm publiziert
         // wird (siehe `agentkit::EventBus::subscribe`).
-        let bus = EventBus::new();
+        let bus = EventBus::with_run_manifests();
         let member_events = bus.subscribe();
 
         let mut builder = SwarmBuilder::new(&format!("work-{}-{}", pkg.item.id, ctx.attempt_id))

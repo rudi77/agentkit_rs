@@ -74,6 +74,9 @@ pub struct ToolRegistry {
     pub(crate) verification: VerificationRoles,
     /// Tools whose calls run in call order (see [`ToolRegistry::declare_sequential`]).
     sequential: HashSet<String>,
+    pub(crate) dry_run: bool,
+    pub(crate) skill_dirs: Vec<std::path::PathBuf>,
+    pub(crate) role_dirs: Vec<String>,
 }
 
 impl ToolRegistry {
@@ -212,6 +215,9 @@ impl ToolRegistry {
             effects: self.effects.clone(),
             verification: self.verification.clone(),
             sequential: self.sequential.clone(),
+            dry_run: true,
+            skill_dirs: self.skill_dirs.clone(),
+            role_dirs: self.role_dirs.clone(),
         };
         for (name, f) in &self.fns {
             let blocked = match self.effect(name) {

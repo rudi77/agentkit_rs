@@ -40,6 +40,11 @@ is configured, `work run` and `work resume` show each switch on stderr with
 the work item ID if you pass `--steps`. Traces record switches even when
 `--steps` is off.
 
+With `--trace DIR`, each agent run has a `run_manifest` and a `run_outcome`.
+The trace prefixes the source with the work item and attempt, for example
+`W-1#2` or `W-1#2/explorer-a`. The outcome describes the agent invocation.
+Verification and the work item decision follow separately.
+
 Ablage, komplett unter dem Workspace:
 
 ```text

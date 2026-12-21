@@ -16,6 +16,7 @@
 //! ReAct vs. Plan-and-Execute steuert nur der System-Prompt — `strategy`.
 //! Harness: max_steps, Retries, Fehlertoleranz, Compaction, kooperatives Abbrechen.
 
+mod bus_run;
 mod pruefpflicht;
 mod verlauf;
 
@@ -32,6 +33,7 @@ use crate::planning::Plan;
 use crate::skills::Skills;
 use crate::tools::ToolRegistry;
 use crate::LongTermMemory;
+pub(crate) use bus_run::BusRun;
 use pruefpflicht::Pruefpflicht;
 use serde_json::{json, Value};
 use std::collections::{BTreeMap, HashMap};
@@ -1012,7 +1014,7 @@ impl Agent {
     where
         F: FnMut(AgentEvent),
     {
-        self.drive(task, cancel, None, on_event)
+        self.drive(task, cancel, None, Instant::now(), on_event)
     }
 
     /// Gemeinsamer Kern. `bus` (falls vorhanden) wird neben dem Stop-Knopf in den
@@ -1023,12 +1025,19 @@ impl Agent {
         task: &str,
         cancel: Option<&Cancel>,
         bus: Option<EventBus>,
+        started: Instant,
         mut on_event: F,
     ) -> String
     where
         F: FnMut(AgentEvent),
     {
-        let result = self.drive_inner(task, cancel, bus, &mut on_event);
+        let result = self.drive_inner(task, cancel, bus, |ev| {
+            on_event(if ev.etype == FINAL {
+                ev.with_duration(started.elapsed())
+            } else {
+                ev
+            })
+        });
         self.run.inner.input.lock().unwrap().messages = None;
         // Usage of calls after the last step's report (e.g. fact extraction
         // after the final answer) still belongs to this run.
@@ -1490,7 +1499,7 @@ impl Agent {
         pruefpflicht.nach_delegation(schrieb_selbst);
         let mut wiederholt = false;
 
-        for (i, (aufruf, (result, err))) in aufrufe.iter().zip(results).enumerate() {
+        for (i, (aufruf, (result, err, duration))) in aufrufe.iter().zip(results).enumerate() {
             let Aufruf { id, name, args, .. } = aufruf;
             if let Some(error) = err {
                 on_event(
@@ -1519,7 +1528,8 @@ impl Agent {
                         result: result.clone(),
                     },
                 )
-                .with_call_id(id.clone()),
+                .with_call_id(id.clone())
+                .with_duration(duration),
             );
             self.verlauf().add_tool_result(id, name, &result);
         }
@@ -1537,40 +1547,46 @@ impl Agent {
         }
     }
 
-    /// Führt die Aufrufe aus -> je Aufruf (result, error). Bei >1 Aufruf und
-    /// `parallel_tools` nebenläufig; die Reihenfolge bleibt erhalten
-    /// (tool-Nachrichten zu ihren IDs).
-    ///
-    /// Ein Aufruf mit `fehler` wird nicht ausgeführt, sein Ergebnis ist dieser
-    /// Text (weich, ohne ERROR-Event — wie ein unbekanntes Tool).
-    fn execute_tools(&self, aufrufe: &[Aufruf]) -> Vec<(String, Option<String>)> {
+    /// Return results in call order. Measure inside each worker because
+    /// publishing waits for the entire batch, even for serial execution.
+    fn execute_tools(&self, aufrufe: &[Aufruf]) -> Vec<(String, Option<String>, Duration)> {
         let tools = &self.tools;
         let cancel = self.run.cancel();
-        // Unbekanntes Tool -> `Ok("ERROR: …")` (weicher Fehler, kein ERROR-Event);
-        // ein fehlgeschlagener Tool-Aufruf -> `Err` (löst zusätzlich ERROR aus).
-        // Nach einem Abbruch werden ausstehende Tools nicht mehr gestartet — als
-        // weiches Ergebnis, damit jede tool_call-id ein Resultat behält.
-        let run_one = |aufruf: &Aufruf| {
-            if let Some(f) = &aufruf.fehler {
-                return (f.clone(), None);
-            }
-            if stopped(cancel.as_ref()) {
-                return (
-                    "ERROR: abgebrochen — nicht mehr ausgeführt.".to_string(),
-                    None,
-                );
-            }
-            match tools.call(&aufruf.name, aufruf.args.clone()) {
-                Ok(s) => (s, None),
-                Err(e) => (format!("ERROR: {e}"), Some(e)),
-            }
-        };
-
         // An order-sensitive tool in the batch makes the whole batch run in
         // call order (see `ToolRegistry::declare_sequential`).
         let parallel = self.parallel_tools
             && aufrufe.len() > 1
             && !aufrufe.iter().any(|a| tools.is_sequential(&a.name));
+        let run_one = |aufruf: &Aufruf| {
+            // Skipped calls still need a result for each call ID.
+            if let Some(f) = &aufruf.fehler {
+                return (f.clone(), None, Duration::ZERO);
+            }
+            if stopped(cancel.as_ref()) {
+                return (
+                    "ERROR: abgebrochen — nicht mehr ausgeführt.".to_string(),
+                    None,
+                    Duration::ZERO,
+                );
+            }
+            let args = aufruf.args.clone();
+            let call = || tools.call(&aufruf.name, args);
+            let started = Instant::now();
+            let result = if parallel {
+                // Preserve the worker's elapsed time without exposing its
+                // panic payload. Serial panics still unwind the caller.
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(call))
+                    .unwrap_or_else(|_| Err("Tool panicked".into()))
+            } else {
+                call()
+            };
+            let elapsed = started.elapsed();
+            match result {
+                Ok(s) => (s, None, elapsed),
+                Err(e) => (format!("ERROR: {e}"), Some(e), elapsed),
+            }
+        };
+
         if parallel {
             std::thread::scope(|scope| {
                 let handles: Vec<_> = aufrufe
@@ -1579,13 +1595,7 @@ impl Agent {
                     .collect();
                 handles
                     .into_iter()
-                    .map(|handle| {
-                        handle.join().unwrap_or_else(|_| {
-                            // Never send a worker's panic payload to the model.
-                            let error = "Tool panicked".to_string();
-                            (format!("ERROR: {error}"), Some(error))
-                        })
-                    })
+                    .map(|handle| handle.join().unwrap())
                     .collect()
             })
         } else {
@@ -1754,9 +1764,9 @@ impl Agent {
         self.run_with_events(task, cancel, on_event)
     }
 
-    /// Arbeitet den Auftrag ab, publiziert jedes Event (mit `source`-Tag) auf einen
-    /// EventBus und schließt mit einem DONE-Event. Gibt die finale Antwort zurück.
-    /// Ideal für Worker-Threads, mehrere Consumer und Sub-Agent-Forwarding.
+    /// Publish this run under `source`, ending with a context snapshot and
+    /// `done` even on cancellation or model failure. A traced bus also receives
+    /// a configuration record at the start and an outcome before `done`.
     pub fn run_on_bus(
         &mut self,
         task: &str,
@@ -1765,24 +1775,8 @@ impl Agent {
         cancel: Option<&Cancel>,
         source: &str,
     ) -> String {
-        let final_answer = {
-            let publish_bus = bus.clone();
-            let source = source.to_string();
-            self.drive(task, cancel, Some(bus.clone()), move |mut ev| {
-                ev.task_id = task_id;
-                ev.source = source.clone();
-                publish_bus.publish(ev);
-            })
-        };
-        // Der Kontext dieses Agenten, bevor DONE die Zuhörer entlässt.
-        bus.publish(self.context_snapshot_event(task_id, source, None));
-        bus.publish(AgentEvent::with_meta(
-            DONE,
-            EventData::Done,
-            task_id,
-            source.to_string(),
-        ));
-        final_answer
+        let strategy = crate::RunStrategy::Direct(self.strategy);
+        BusRun::start(self, bus, task_id, source, strategy).drive(self, task, cancel)
     }
 
     /// Was am Ende dieses Laufs im Kontext stand — als strukturierter Datensatz

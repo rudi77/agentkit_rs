@@ -827,6 +827,7 @@ pub fn build_coding_agent(
     for dir in cfg.agents.into_iter().flat_map(|d| d.split(';')) {
         let dir = dir.trim();
         if !dir.is_empty() {
+            tools.role_dirs.push(dir.to_owned());
             roles = merge_roles(roles, load_roles_from_dir(dir));
         }
     }

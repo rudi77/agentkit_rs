@@ -22,10 +22,10 @@
 //! agentkit-work klassifizieren daran.
 
 use crate::agent::{
-    stopped, Agent, Cancel, Strategy, ABGEBROCHEN, KEINE_ANTWORT, MAX_STEPS_ERREICHT,
+    stopped, Agent, BusRun, Cancel, Strategy, ABGEBROCHEN, KEINE_ANTWORT, MAX_STEPS_ERREICHT,
 };
 use crate::cli::extract_json;
-use crate::events::{AgentEvent, EventBus, EventData, DONE, FINAL, PLAN, PLANNING};
+use crate::events::{AgentEvent, EventBus, EventData, PLAN, PLANNING};
 use crate::planning::{PlanningOutput, Step};
 
 /// Parameter der `plan_execute`-Strategie. Alle Werte haben Defaults, ein
@@ -216,11 +216,12 @@ fn run_planning(
         name != "update_plan"
             && saved_tools.effect(name) == Some(crate::tools::ToolEffect::ReadOnly)
     });
+    let root = BusRun::start(agent, bus, task_id, "", RunStrategy::Planning(params));
     let answer = agent.run_on_bus(&prompt, bus, task_id, cancel, "planung");
     agent.tools = saved_tools;
     agent.max_steps = original_max_steps;
     if is_sentinel(&answer) {
-        publish_root_done(bus, task_id, None);
+        root.finish(&answer);
         return answer;
     }
     let result = extract_json(&answer)
@@ -238,7 +239,8 @@ fn run_planning(
         }
         None => NO_PLAN.to_string(),
     };
-    publish_root_done(bus, task_id, Some(&final_text));
+    root.publish_final(&final_text);
+    root.finish(&final_text);
     final_text
 }
 
@@ -312,24 +314,6 @@ fn publish_plan(bus: &EventBus, task_id: i64, steps: &[Step]) {
     ));
 }
 
-/// Only a real answer gets a root FINAL. Even a canceled run must send DONE.
-fn publish_root_done(bus: &EventBus, task_id: i64, answer: Option<&str>) {
-    if let Some(final_text) = answer {
-        bus.publish(AgentEvent::with_meta(
-            FINAL,
-            EventData::Final(final_text.to_string()),
-            task_id,
-            String::new(),
-        ));
-    }
-    bus.publish(AgentEvent::with_meta(
-        DONE,
-        EventData::Done,
-        task_id,
-        String::new(),
-    ));
-}
-
 /// Plan-Antwort des Modells → Schrittliste. Akzeptiert ein JSON-Array aus
 /// Strings oder aus Objekten mit `step`-Feld (beides kommt vor, je nachdem wie
 /// wörtlich das Modell das Schema nimmt). `None` heißt: kein brauchbarer Plan.
@@ -395,6 +379,7 @@ fn run_plan_execute(
     cancel: Option<&Cancel>,
     params: PlanExecuteParams,
 ) -> String {
+    let root = BusRun::start(agent, bus, task_id, "", RunStrategy::PlanExecute(params));
     let original_max_steps = agent.max_steps;
 
     // ---- Plan-Phase -------------------------------------------------------
@@ -426,16 +411,15 @@ fn run_plan_execute(
     let failed = |s: &str| interrupted(s) || matches!(s, KEINE_ANTWORT | MAX_STEPS_ERREICHT);
     if interrupted(&plan_answer) {
         agent.max_steps = original_max_steps;
-        publish_root_done(bus, task_id, None);
+        root.finish(&plan_answer);
         return plan_answer;
     }
 
     let Some(mut steps) = parse_plan(&plan_answer, params.max_plan_steps) else {
-        // Kein brauchbarer Plan — leise auf das Direct-Verhalten zurückfallen,
-        // statt den Auftrag an einer Formalie scheitern zu lassen. Der Lauf
-        // mit leerer `source` publiziert FINAL + DONE dann selbst.
+        // A direct fallback completes the same root run, including time
+        // already spent trying to plan.
         agent.max_steps = original_max_steps;
-        return agent.run_on_bus(task, bus, task_id, cancel, "");
+        return root.drive(agent, task, cancel);
     };
     publish_plan(bus, task_id, &steps);
 
@@ -629,7 +613,9 @@ fn run_plan_execute(
         }
     };
     agent.max_steps = original_max_steps;
-    let answer = (!failed(&final_text)).then_some(final_text.as_str());
-    publish_root_done(bus, task_id, answer);
+    if !failed(&final_text) {
+        root.publish_final(&final_text);
+    }
+    root.finish(&final_text);
     final_text
 }

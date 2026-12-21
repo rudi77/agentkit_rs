@@ -478,7 +478,7 @@ impl AgentExecutor for CodingAgentExecutor {
             // `work run` lehnt sie ab; wer die Bibliothek direkt nutzt, bekommt
             // den Direktlauf statt eines Versuchs, der nie abgeschlossen wird.
             RunStrategy::Direct(_) | RunStrategy::Planning(_) => {
-                agent.run_cb(&task, Some(&cancel), |ev| on_event(&ev))
+                agent.run_with_trace_events(&task, Some(&cancel), |ev| on_event(&ev))
             }
             RunStrategy::PlanExecute(_) => {
                 // Der Phasen-Treiber spricht einen `EventBus`, der Runner hört
@@ -503,7 +503,7 @@ impl AgentExecutor for CodingAgentExecutor {
                     }
                 }
                 let guard = ReleaseOnDrop(agent.run_handle());
-                let bus = EventBus::new();
+                let bus = EventBus::with_run_manifests();
                 let rx = bus.subscribe();
                 std::thread::scope(|s| {
                     let handle = s.spawn(move || {

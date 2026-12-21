@@ -358,7 +358,8 @@ agentkit "Fasse zusammen" < bericht.txt > ergebnis.txt
 | `--schema FILE` | Antwort als JSON nach JSON-Schema, sonst Wiederholung, am Ende Exit 4 |
 | `--each`, `-j N` | jede stdin-Zeile ein Auftrag (`{}` = die Zeile), N parallel, JSONL in Eingabe-Reihenfolge |
 | `--patch` | work on a copy, unified diff on stdout. If a changed binary or non-UTF-8 file is left out of the patch: partial patch on stdout, warning on stderr, exit code 1 |
-| `--format stream-json` | jedes Ereignis als JSON-Zeile mit den Feldern der Trace-Zeile (`schema_version`, `seq`, `at_ms`, `task_id`, `source`, `etype`, `data`) und zusätzlich `type`; zum Schluss ein `result`-Datensatz |
+| `--format stream-json` | Print one JSON line per event with the trace fields plus `type`. A `result` record ends the stream. |
+| `--trace DIR` | Write an NDJSON trace with a manifest and outcome for each agent run. Traces can contain private paths, file contents and model output. |
 | `--cache DIR` | gleiches Ergebnis ohne neuen Modell-Aufruf (am besten mit `--tools none`) |
 | `--timeout DAUER` | Obergrenze der Laufzeit (`90`, `30s`, `5m`), danach Exit 124 |
 | `-f DATEI` | Datei mit Namen als Kontext, mehrfach möglich |
@@ -377,6 +378,25 @@ Einstellungen mit denselben Schlüsseln wie ein Profil (siehe [Profile](#16-prof
 darunter ist der System-Prompt. Aufruf mit `agentkit run NAME` oder über einen Symlink
 (`ln -s "$(which agentkit)" ~/bin/NAME`, dann `cat log | NAME`). Details stehen im
 [README](../README.md#unix-werkzeug---tools---check---schema---each--co).
+
+### Reading a trace
+
+Look at `data.structured.kind` and `data.structured.payload` on lines with
+`etype: "structured"`. Each `run_manifest` identifies the starting `model`,
+`strategy`, `ctxman` and `dry_run` settings, available `tools`, `role_dirs` and
+`skill_dirs`. The corresponding `run_outcome` gives the total `duration_ms`,
+`outcome` and `exit_code`. The agent reports `success` (0), `cancelled` or
+`max_steps` (1), or `api_error` (2). The CLI may still reject an answer during
+format or schema validation. Use `source` and `task_id` to follow one agent
+or strategy phase when several runs share a trace.
+
+On `tool_result` lines, read the top-level `duration_ms` for the individual
+call. Subtracting timestamps would include waits for other calls in the batch.
+Zero means the call took less than one millisecond or was skipped. On `final`
+and `done`, the same field measures elapsed time since the run began.
+`--format stream-json` includes the tool and answer timings even without a
+trace file. The CLI consumes the root `done` event and ends stdout with its
+own `result` record.
 
 ### Exit-Codes
 
