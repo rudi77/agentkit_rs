@@ -57,6 +57,10 @@ sonst:
   `CodingTools` bzw. `Skills` in einer frischen `ToolRegistry`. Niemand rief sie auf:
   die Executable baut über `build_coding_agent`, Bibliotheksnutzer nehmen
   `CodingTools::register` und `Skills::register` direkt.
+- **MCP resources** (`src/mcp/resource.rs`). The Python client supports tools only.
+  The Rust client also lets agents discover and read resources on demand through
+  one read-only tool, `mcp_resource`. This keeps documents out of the prompt until
+  the model requests them.
 - **MCP-Kommandos unter Windows über `PATHEXT`** (`src/mcp.rs`). `"command": "npx"`
   startet dort `npx.cmd`: ein Name ohne Endung wird wie in der Shell über `PATH` und
   `PATHEXT` gesucht (nur `.com`, `.exe`, `.bat`, `.cmd`; ein `PATH` im `env`-Block des
@@ -1592,14 +1596,13 @@ der Rust-Port aus [`../ctxman_rs`](../ctxman_rs) das Kontext-Management
   Ohne das Flag übernimmt das Agent-LLM, und `compaction.model` in der Policy
   trägt dessen echtes Label (die irreführenden Beispielwerte der Spec-Vorlage —
   `"claude"`-Tokenizer, `"claude-haiku"`-Modell — werden nicht mehr geschrieben).
-- **Kind-Semantik statt Einheitsbrei:** große `read_skill`-Ergebnisse werden als
-  `skill_content`-Segment angehängt (refetchable, TTL 8 — nach Ablauf per
-  Clean-Page-Eviction entfernt; das Modell lädt den Skill bei Bedarf einfach neu),
-  Sub-Agent-Ergebnisse (`task`-Tool) als `task`-Segment mit TTL ∞ (teuer zu
-  reproduzieren, überleben den GC). Das gepaarte `tool_result` bleibt als kleiner
-  Zeiger erhalten, damit das tool_call/tool_result-Pairing intakt bleibt.
-  `mcp_resource` bleibt reserviert, bis agentkit MCP-*Resources* (nicht nur
-  MCP-Tools) unterstützt; `decision` ist Vokabular für Host-eigene Segmente.
+- **Retention by content type.** For successful `read_skill` and `task` results
+  of at least 400 characters, ctxman keeps a small `tool_result` paired with the
+  call and stores the content separately. The default policy can evict
+  `skill_content` after eight turns. Sub-agent results (`task`) have no expiry
+  because they are expensive to reproduce. MCP resources stay in the paired
+  tool result at every size so the model sees external text as tool output.
+  Hosts can use `decision` for their own segments.
 
 ```bash
 cargo install --path ../agentkit_app --bin agentkit --features "pdf tui ctxman tiktoken"
@@ -1637,6 +1640,37 @@ Die Server-Tools erscheinen **namespaced** als `mcp__<server>__<tool>` (keine Ko
 mit lokalen Tools). Auto-Discovery sucht `.mcp.json` (dann `mcp.json`) im Workspace und
 CWD; ein expliziter Pfad geht via `--mcp-config FILE`.
 
+**Resources.** When an enabled server advertises `resources` during initialization,
+the hub adds one read-only tool, `mcp_resource`, shared by all such servers.
+No documents or catalogs are fetched at startup.
+
+| Tool arguments | Result |
+|---|---|
+| `{}` | List resources by server. If one server fails, its error appears alongside the other results. |
+| `{"server":"docs"}` | List just the resources from `docs`, including URIs and available metadata. |
+| `{"server":"docs","uri":"mem://guide"}` | Read the URI on `docs`. You can omit `server` if only one server offers resources. |
+
+The tool rejects unknown arguments before contacting a server. It returns text
+in server order. For binary items it shows the URI, MIME type and decoded size.
+The 16,000-character limit applies to lists, reads and errors. A truncated
+result keeps the beginning and ends in `…[truncated]`.
+Listing stops fetching pages once the result fills up. To narrow a long list,
+specify a server. Dry runs and read-only roles can use the tool. A server's
+`"tools"` filter applies to its own tools. Use `/mcp off <name>` to remove that
+server's resources or omit `mcp_resource` from a `--tools` selection to hide the
+tool from the agent and its delegates. After a reconnect, the hub uses the latest
+capabilities when it rebuilds a registry. Retry reports count the shared tool
+when the server provides resource access through it.
+
+For library callers, `MCPClient::list_resources()` returns the raw descriptors
+from all pages of `resources/list`. `MCPClient::read_resource(uri)` returns the
+raw `contents` array from `resources/read`, including base64 blobs. Both check
+the current session's resource capability and follow the restart rules below.
+For stdio, both tool and resource lists reject cursors longer than 2,048 bytes
+after JSON escaping, excluding the surrounding quotes. This prevents a server
+from forcing a large write to its input pipe on the next page request.
+Resource templates, subscriptions and `list_changed` notifications are unsupported.
+
 **Servers reached by URL** (Streamable HTTP) use `"url"` instead of `"command"`;
 static request headers (for example a token) go into `"headers"`. The transport is
 the Cargo feature `mcp-http`, which the default `openai` feature switches on (same
@@ -1650,7 +1684,7 @@ trying to start the URL as a program.
 
 Not supported yet: the legacy HTTP+SSE transport (`"type": "sse"`, rejected with a
 message), the optional server-to-client `GET` stream, resuming a broken event stream
-(`Last-Event-ID`), OAuth, resources and prompts. Header values are sent as written (no
+(`Last-Event-ID`), OAuth and prompts. Header values are sent as written (no
 environment expansion) and never printed. A URL server answers each request as one
 JSON body or as an event stream. The client answers server requests on both
 transports the same way: `ping` with `{}`, every other request with `-32601` ("Method
@@ -1706,7 +1740,7 @@ and a reader thread routes replies by `id`, so several requests to one server ca
 flight at once.
 
 A stdio server that exited (its process ended, or its stdout closed) is started again by
-the next call to one of its tools: same command, new handshake. The restart runs the
+the next tool or resource request with the same command and a new handshake. The restart runs the
 server's command again, and that code may have changed since the start (an agent can
 edit it), so it needs the same approval as `run_shell`: the approval prompt shows the
 command line, `-y` and the persistent allow list apply as for a shell command, and a
@@ -1724,7 +1758,7 @@ tool, because dry run and read-only roles were decided from the old definition.
 
 A URL server (Streamable HTTP) that ended its session, signalled by `404 Not Found` to
 a request that carried its `Mcp-Session-Id`, gets a new session the same way: the next
-call to one of its tools first runs a fresh `initialize` on the same URL with the same
+tool or resource request first runs a fresh `initialize` on the same URL with the same
 headers. The call that got the `404` returns an error and is never sent again. No
 approval is asked, since no local code runs. The bound (three new sessions per server
 and agentkit session), the fixed tool list and the cancel behaviour are those of a stdio

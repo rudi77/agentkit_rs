@@ -72,9 +72,7 @@ const TOOL_RESULT_TTL: u32 = 12;
 /// a render over budget still evict at once.
 const TTL_EVICTION_BATCH_TURNS: u32 = 4;
 
-/// Ab dieser Inhaltslänge (Zeichen) werden `read_skill`-/`task`-Ergebnisse als
-/// eigenes Kind-Segment angehängt (siehe [`ManagedContext::add_tool_result`]) —
-/// kürzere Ergebnisse bleiben ein gewöhnliches `tool_result`.
+/// Shorter results stay in the paired `tool_result` segment.
 const SPLIT_KIND_MIN_CHARS: usize = 400;
 
 /// Konfiguration des [`ManagedContext`] (CLI/TUI: `--ctx DIR` / `--ctx-budget N` /
@@ -710,17 +708,12 @@ impl ManagedContext {
         }
     }
 
-    /// Hängt ein Tool-Ergebnis an (Gegenstück zum `tool_call` mit derselben ID).
+    /// Appends the result paired with the `tool_call` of the same ID.
     ///
-    /// Kind-Mapping (Spec §2.3, offenes Vokabular): Ergebnisse mit eigener
-    /// Lebenszyklus-Semantik — Skill-Anleitungen (`read_skill`) und
-    /// Sub-Agent-Ergebnisse (`task`) — werden ab [`SPLIT_KIND_MIN_CHARS`] Zeichen
-    /// in ZWEI Segmente zerlegt: ein kleines gepaartes `tool_result` (hält das
-    /// tool_call/tool_result-Pairing I5 intakt — der Renderer schließt Units nur
-    /// über Kind `tool_result`) plus ein eigenständiges `skill_content`- bzw.
-    /// `task`-Segment, auf das die Kind-Policy wirkt: Skills sind refetchable
-    /// (Clean-Page-Eviction nach TTL, das Modell lädt bei Bedarf per `read_skill`
-    /// nach), Sub-Agent-Ergebnisse haben TTL ∞ (teuer zu reproduzieren).
+    /// Long successful `read_skill` and `task` results get a separate segment
+    /// with its own lifetime and a small paired `tool_result` (invariant I5).
+    /// Never split MCP resources this way. The extra segment has the user
+    /// role, which would give external content the authority of a user turn.
     pub fn add_tool_result(&self, tool_call_id: &str, tool_name: &str, content: &str) {
         let split =
             if content.chars().count() >= SPLIT_KIND_MIN_CHARS && !content.starts_with("ERROR") {

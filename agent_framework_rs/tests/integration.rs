@@ -4333,6 +4333,51 @@ mod ctxman_integration {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// Resource text must remain a result of the original tool call, even
+    /// above the threshold for splitting skills and sub-agent results.
+    #[test]
+    fn ctx_kind_mapping_for_mcp_resources() {
+        let llm = Arc::new(FakeLlm::new(vec![
+            vec![Chunk::tool(
+                0,
+                "c1",
+                agentkit::mcp::RESOURCE_TOOL,
+                "{\"uri\":\"file:///guide.md\"}",
+            )],
+            vec![Chunk::text("done")],
+        ]));
+        let mut tools = ToolRegistry::new();
+        tools.add(
+            agentkit::mcp::RESOURCE_TOOL,
+            "Reads a resource.",
+            json!({"type":"object","properties":{},"required":[]}),
+            |_args: Value| Ok(format!("RESOURCE-TEXT {}", "r".repeat(600))),
+        );
+        let ctx = ManagedContext::ephemeral(100_000, llm.clone()).unwrap();
+        let mut agent = Agent::builder(llm.clone())
+            .tools(tools)
+            .system("test system")
+            .managed_context(ctx)
+            .retry_backoff_ms(0)
+            .build();
+        assert_eq!(agent.run("go"), "done");
+
+        let seen = llm.seen_messages.lock().unwrap();
+        let results: Vec<_> = seen[1]
+            .iter()
+            .filter(|m| m["tool_call_id"] == "c1")
+            .collect();
+        assert_eq!(results.len(), 1);
+        assert_eq!(results[0]["role"], "tool");
+        assert_eq!(
+            results[0]["content"],
+            format!("RESOURCE-TEXT {}", "r".repeat(600))
+        );
+        assert!(seen[1]
+            .iter()
+            .all(|m| m["role"] == "tool" || !m.to_string().contains("RESOURCE-TEXT")));
+    }
+
     /// `/compact` verdichtet auch bei aktivem ctxman auf Kommando — und meldet
     /// bei einem zu kurzen Verlauf ehrlich „nichts getan". Letzteres ist die
     /// eigentliche Falle: `run_major_gc` liefert bei einem No-op-Plan ebenfalls

@@ -758,6 +758,26 @@ approval prompt (demo mode) there is none. Esc or Ctrl+C during that retry cance
 task. At most three retries per server and session; a server that connects is used from
 the next turn on, and agentkit tells you so.
 
+### Reading MCP resources
+
+If a connected server offers resources, ask the agent to list them or read a
+specific URI. For example, “List the resources on docs, then read the deployment
+guide.” The agent uses one read-only tool, `mcp_resource`. It fetches content
+only when asked. Resource URIs go to the server, including `file:` URIs.
+
+With no arguments the tool lists resources on all enabled servers that offer
+them. Use `{"server":"docs"}` to narrow the list and
+`{"server":"docs","uri":"mem://guide"}` to read a document. The server name
+is optional for a read when only one server offers resources. The tool rejects
+unknown arguments before contacting any server. It shows at most 16,000
+characters, including for errors, and marks truncated results. For binary files
+it reports the URI, type and size. With managed context, resource text stays
+in the tool result even for long documents.
+
+The server's `"tools"` list controls its own tools. To turn off its resources
+as well, use `/mcp off docs`. If you select tools with `--tools`, include
+`mcp_resource` to keep resource access for the agent and its delegates.
+
 ### Tool-Filter: nur einen Teil der Werkzeuge eines Servers laden
 
 Manche MCP-Server bieten sehr viele Werkzeuge an — der Azure-MCP-Server etwa über 70. Jedes
@@ -833,8 +853,9 @@ uv run pfad/zum/server.py < /dev/null    # einmal manuell starten, Cache füllen
 AGENTKIT_MCP_HANDSHAKE_TIMEOUT=120 agentkit "…"   # oder die Frist hochsetzen
 ```
 
-`AGENTKIT_MCP_HANDSHAKE_TIMEOUT` (Sekunden, Default 15) gilt für den Handshake,
-`AGENTKIT_MCP_CALL_TIMEOUT` (Sekunden, Default 120) für jeden `tools/call`.
+`AGENTKIT_MCP_HANDSHAKE_TIMEOUT` defaults to 15 seconds for the handshake.
+`AGENTKIT_MCP_CALL_TIMEOUT` defaults to 120 seconds per tool call, resource
+read or resource list. All pages of one server's list share that deadline.
 
 ### Beispiel: der OKF-Wissensserver
 
