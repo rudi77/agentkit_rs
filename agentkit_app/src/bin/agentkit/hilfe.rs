@@ -154,7 +154,7 @@ pub(super) fn cli_help_text() -> String {
                                  gemessenen Token-Verbrauch als JSON nach DATEI schreiben:\n  \
                                  Modell, input/cached_input/output_tokens, alle Agenten\n  \
                                  zusammen. Ohne Inhalte — für Kostenabrechnung ohne Trace.\n  \
-                                 Untergrenze: Kompaktierungs-Calls fehlen. Endet der Lauf vor\n  \
+                                 Kompaktierungs-Calls zählen mit. Endet der Lauf vor\n  \
                                  dem Schreiben, fehlt die Datei (eine alte wird gelöscht)\n  \
            --provider P          auto | azure | openai | openai/responses | anthropic | demo (Default: auto)\n  \
            --demo                Demo-Modus erzwingen (netzfrei)\n  \
