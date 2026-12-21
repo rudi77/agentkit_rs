@@ -103,6 +103,7 @@ struct PipeSetup {
     schema: Option<serde_json::Value>,
     /// `-f`-Dateien als `(Name, Inhalt)`.
     files: Vec<(String, String)>,
+    images: agentkit::PromptImages,
 }
 
 /// Das Antwort-Schema des Laufs: `--check` bringt sein eigenes mit.
@@ -135,13 +136,25 @@ fn prepare_pipe(args: &Args) -> Result<PipeSetup, String> {
         let content = std::fs::read_to_string(f).map_err(|e| format!("-f {f}: {e}"))?;
         files.push((f.clone(), content));
     }
-    if args.cache.is_some() && !args.tools_none() {
+    let mut images = agentkit::PromptImages::default();
+    for path in &args.images {
+        images
+            .add_file(Path::new(path))
+            .map_err(|e| format!("--image {path}: {e}"))?;
+    }
+    if args.cache.is_some() && !images.is_empty() {
+        eprintln!("[INFO] Skipping --cache for image prompts.");
+    } else if args.cache.is_some() && !args.tools_none() {
         eprintln!(
             "[INFO] --cache mit Werkzeugen: der Cache kennt nur den Auftrag, nicht den \
              Stand des Workspaces. Für reine Filter --tools none verwenden."
         );
     }
-    Ok(PipeSetup { schema, files })
+    Ok(PipeSetup {
+        schema,
+        files,
+        images,
+    })
 }
 
 /// Das Ergebnis EINES Auftrags — ob One-shot oder eine Zeile von `--each`.
@@ -283,7 +296,7 @@ fn run_job(args: &Args, pal: Pal, task: &str, env: &JobEnv) -> JobResult {
     if TIMED_OUT.load(Ordering::SeqCst) {
         return JobResult::failed(ExitCode::Timeout, Usage::default());
     }
-    if task.is_empty() {
+    if task.is_empty() && env.pipe.images.is_empty() {
         eprintln!("Keine Aufgabe übergeben.");
         return JobResult::failed(ExitCode::ContextError, Usage::default());
     }
@@ -325,10 +338,17 @@ fn run_job(args: &Args, pal: Pal, task: &str, env: &JobEnv) -> JobResult {
         }
         // Frischer Agent pro Versuch (sauberes Gedächtnis bei JSON-Retry).
         let built = build_agent(args, pal, env.hub.clone(), env.approve.clone());
+        if !env.pipe.images.is_empty() && built.model_label.starts_with("demo") {
+            eprintln!(
+                "[ERROR] --image requires a vision-capable model. Demo mode only accepts text."
+            );
+            return JobResult::failed(ExitCode::ContextError, total);
+        }
         let mut agent = built.agent;
 
         // Cache: erst jetzt steht das Modell fest — es gehört zum Schlüssel.
-        if attempt == 1 {
+        // The text cache key cannot distinguish different image payloads.
+        if attempt == 1 && env.pipe.images.is_empty() {
             if let Some(dir) = args.cache.as_deref() {
                 let identity = agentkit::Llm::cache_identity(&*built.model);
                 let key =
@@ -390,7 +410,7 @@ fn run_job(args: &Args, pal: Pal, task: &str, env: &JobEnv) -> JobResult {
             .map(agentkit::ManagedContext::defer_snapshot);
         let (agent, final_, hard_error, usage, used_fallback) = run_task(
             agent,
-            &prompt,
+            (&prompt, env.pipe.images.clone()),
             &mut renderer,
             env.trace,
             args.run_strategy,
@@ -1124,5 +1144,23 @@ mod tests {
             "t",
         ]);
         assert_eq!(plain, previous);
+    }
+
+    #[test]
+    fn image_flags_accept_repeated_paths_and_load_before_the_job() {
+        let path = std::env::temp_dir().join(format!("agentkit image {}.jpg", std::process::id()));
+        std::fs::write(&path, [0xff, 0xd8, 0xff]).unwrap();
+        let name = path.to_str().unwrap();
+        let args = Args::parse(&v(&[
+            "--image",
+            name,
+            &format!("--image={name}"),
+            "compare",
+        ]));
+        assert_eq!(args.images, [name, name]);
+        assert_eq!(args.prompt, "compare");
+        assert_eq!(prepare_pipe(&args).unwrap().images.len(), 2);
+        std::fs::remove_file(path).unwrap();
+        assert!(prepare_pipe(&args).is_err());
     }
 }

@@ -342,6 +342,15 @@ impl PrefixHash {
     fn message(&mut self, m: &Value) {
         self.field(m["role"].as_str().unwrap_or(""));
         self.field(&text_of(m));
+        if let Some(parts) = m["content"].as_array() {
+            for (index, part) in parts.iter().enumerate() {
+                let image = &part["image_url"];
+                if let Some(url) = image["url"].as_str().or_else(|| image.as_str()) {
+                    self.bytes(&(index as u64).to_le_bytes());
+                    self.field(url);
+                }
+            }
+        }
         let calls = m["tool_calls"].as_array().map(Vec::as_slice).unwrap_or(&[]);
         self.bytes(&(calls.len() as u64).to_le_bytes());
         for tc in calls {
@@ -443,12 +452,22 @@ fn convert_messages(messages: &[Value], replay: &HashMap<String, Value>) -> (Str
                 "user",
                 json!({"type": "text", "text": format!("[System-Hinweis]\n{}", text_of(m))}),
             ),
-            "user" => {
-                let t = text_of(m);
-                if !t.is_empty() {
-                    push_block(&mut out, "user", json!({"type": "text", "text": t}));
+            "user" => match &m["content"] {
+                Value::Array(parts) => {
+                    for part in parts {
+                        if part["type"] == "text"
+                            && part["text"].as_str().unwrap_or_default().is_empty()
+                        {
+                            continue;
+                        }
+                        push_block(&mut out, "user", user_block(part));
+                    }
                 }
-            }
+                Value::String(text) if !text.is_empty() => {
+                    push_block(&mut out, "user", json!({"type": "text", "text": text}));
+                }
+                _ => {}
+            },
             "tool" => push_block(
                 &mut out,
                 "user",
@@ -490,6 +509,26 @@ fn convert_messages(messages: &[Value], replay: &HashMap<String, Value>) -> (Str
         }
     }
     (system.join("\n\n"), out)
+}
+
+fn user_block(part: &Value) -> Value {
+    if part["type"] != "image_url" {
+        return part.clone();
+    }
+    let image = &part["image_url"];
+    let url = image["url"]
+        .as_str()
+        .or_else(|| image.as_str())
+        .unwrap_or_default();
+    match url
+        .strip_prefix("data:")
+        .and_then(|s| s.split_once(";base64,"))
+    {
+        Some((mime, data)) => json!({"type": "image", "source": {
+            "type": "base64", "media_type": mime, "data": data
+        }}),
+        None => json!({"type": "image", "source": {"type": "url", "url": url}}),
+    }
 }
 
 /// The content blocks of an assistant message behind the conversation prefix
@@ -1352,5 +1391,25 @@ mod tests {
                 expected.map(|_| "summarized")
             );
         }
+    }
+
+    #[test]
+    fn image_blocks_keep_order_and_distinguish_replay_prefixes() {
+        let mut messages = [json!({"role":"user","content":[
+            {"type":"text","text":"inspect"},
+            {"type":"image_url","image_url":{"url":"data:image/jpeg;base64,/9j/"}}
+        ]})];
+        let (_, wire) = convert_messages(&messages, &HashMap::new());
+        let parts = &wire[0]["content"];
+        assert_eq!(parts[0]["text"], "inspect");
+        assert_eq!(parts[1]["type"], "image");
+        assert_eq!(
+            parts[1]["source"],
+            json!({"type":"base64","media_type":"image/jpeg","data":"/9j/"})
+        );
+        assert_eq!(parts[1]["cache_control"]["type"], "ephemeral");
+        let prefix = prefix_hash(&messages);
+        messages[0]["content"][1]["image_url"]["url"] = json!("data:image/jpeg;base64,/9j/AA==");
+        assert_ne!(prefix, prefix_hash(&messages));
     }
 }

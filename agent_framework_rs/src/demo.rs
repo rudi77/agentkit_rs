@@ -307,6 +307,13 @@ impl Llm for DemoLlm {
     }
 
     fn stream(&self, messages: &[Value], _tools: Option<&[Value]>) -> Result<ChunkStream, String> {
+        if messages.iter().any(|m| {
+            m["content"]
+                .as_array()
+                .is_some_and(|parts| parts.iter().any(|p| p["type"] == "image_url"))
+        }) {
+            return Err("Demo mode cannot inspect images. Select a vision-capable model.".into());
+        }
         let last = messages.last();
         let last_role = last.and_then(|m| m["role"].as_str()).unwrap_or("");
 

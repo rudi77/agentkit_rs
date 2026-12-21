@@ -1610,6 +1610,23 @@ mod openai {
             assert!(llm.api_key.is_empty() && !llm.azure);
         }
 
+        #[test]
+        fn image_data_urls_reach_chat_and_responses() {
+            let url = "data:image/jpeg;base64,/9j/";
+            let messages = [json!({"role":"user","content":[
+                {"type":"text","text":"look"},
+                {"type":"image_url","image_url":{"url":url}}
+            ]})];
+            let llm = OpenAiLlm::openai("k", "m");
+            let chat = llm.body(&messages, None, true);
+            assert_eq!(chat["messages"][0], messages[0]);
+            let responses = responses(llm).body(&messages, None, true);
+            assert_eq!(
+                responses["input"][0]["content"][1],
+                json!({"type":"input_image","image_url":url})
+            );
+        }
+
         /// Responses-Leitung für `compatible`/`openai` ohne Fehler.
         fn responses(llm: OpenAiLlm) -> OpenAiLlm {
             llm.with_wire_api(WireApi::Responses).unwrap()

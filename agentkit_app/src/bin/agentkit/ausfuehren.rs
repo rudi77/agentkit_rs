@@ -187,7 +187,7 @@ impl TokenBudget {
 /// output may have contributed to the answer.
 pub(super) fn run_task(
     agent: Agent,
-    task: &str,
+    (task, images): (&str, agentkit::PromptImages),
     renderer: &mut Renderer,
     trace: Option<&TraceSink>,
     strategy: RunStrategy,
@@ -213,14 +213,16 @@ pub(super) fn run_task(
     let cancel_worker = cancel.clone();
     let mut agent = agent;
     std::thread::spawn(move || {
-        let final_ = run_with_strategy(
-            &mut agent,
-            &task_owned,
-            &bus,
-            -1,
-            Some(&cancel_worker),
-            &strategy,
-        );
+        let final_ = agent.with_prompt_images(images, |agent| {
+            run_with_strategy(
+                agent,
+                &task_owned,
+                &bus,
+                -1,
+                Some(&cancel_worker),
+                &strategy,
+            )
+        });
         let _ = tx.send((agent, final_));
     });
 

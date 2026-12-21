@@ -76,6 +76,7 @@ _agentkit() {
         '--patch[Unified Diff statt Schreiben]'
         '--cache[Ergebnis-Cache]:dir:_files -/'
         '--timeout[Laufzeit-Obergrenze]:dauer:'
+        '*--image[Attach an image to the prompt]:image:_files'
         '*'{-f,--file}'[Datei als Kontext]:file:_files'
         '(-o --output)'{-o,--output}'[Resultat in Datei]:file:_files'
         '(-q --quiet)'{-q,--quiet}'[stderr stumm]'

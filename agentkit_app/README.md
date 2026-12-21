@@ -31,6 +31,14 @@ und Erklärung des Tools gehen in jedem Modellaufruf mit, auch wenn nie ein Schw
 LLM-Zugang) gibt es keinen Coding-Agenten und damit auch kein `swarm`-Tool — dieselbe
 Grenze gilt dort schon fürs `task`-Tool.
 
+## Image prompts
+
+Run `agentkit --image screenshot.png "Explain the error"` with a vision-capable
+model. Repeat `--image` for more files. In the TUI use `/image PATH`, then
+enter the prompt. ACP clients send inline `image` blocks. See the
+[image input guide](../agent_framework_rs/docs/USER_MANUAL.md#image-input)
+for supported formats, limits and how attachments are handled.
+
 ## Model fallback
 
 Set `OPENAI_FALLBACK_MODELS`, `ANTHROPIC_FALLBACK_MODELS` or

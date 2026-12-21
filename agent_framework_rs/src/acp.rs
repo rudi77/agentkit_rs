@@ -15,8 +15,9 @@
 //!
 //! Each turn runs on a worker so the reader can still handle permission
 //! replies, cancellation and further `session/prompt` requests. Overlapping
-//! prompts in one session join the active run and share its stop reason
+//! text prompts in one session join the active run and share its stop reason
 //! while the selected mode and the worker agree on read-only planning.
+//! Inline images require a new turn. No image URI is dereferenced.
 //!
 //! **Modi.** `session/new` meldet die drei Sitzungs-Modi ([`SessionMode`]:
 //! nachfragen, auto, plan), der Editor wechselt per `session/set_mode`. In
@@ -237,7 +238,7 @@ fn serve_mit(
                     "protocolVersion": PROTOCOL_VERSION,
                     "agentCapabilities": {
                         "loadSession": false,
-                        "promptCapabilities": {"image": false, "audio": false, "embeddedContext": true},
+                        "promptCapabilities": {"image": true, "audio": false, "embeddedContext": true},
                     },
                     "authMethods": [],
                     "agentInfo": {"name": "agentkit", "version": version},
@@ -274,10 +275,20 @@ fn serve_mit(
                     wire.error(&id, -32602, &format!("unbekannte Sitzung '{sid}'"));
                     continue;
                 };
-                let task = prompt_text(&params["prompt"]);
+                let (task, images) = match parse_prompt(&params["prompt"]) {
+                    Ok(prompt) => prompt,
+                    Err(error) => {
+                        wire.error(&id, -32602, &error);
+                        continue;
+                    }
+                };
                 let mut active = session.cancel.lock().unwrap();
                 let planning = *session.mode.lock().unwrap() == SessionMode::Plan;
                 if let Some(prompt) = active.as_mut() {
+                    if !images.is_empty() {
+                        wire.error(&id, -32602, "Wait for the current turn to finish before sending images.");
+                        continue;
+                    }
                     if planning != prompt.planning {
                         wire.error(&id, -32602, "Plan mode changed. Wait for the current turn to finish.");
                         continue;
@@ -308,7 +319,9 @@ fn serve_mit(
                 let wire = wire.clone();
                 auftraege.push(std::thread::spawn(move || {
                     let result = catch_unwind(AssertUnwindSafe(|| {
-                        run_turn(&mut agent, &task, &sid, &cancel, &strategy, &wire, &session)
+                        agent.with_prompt_images(images, |agent| {
+                            run_turn(agent, &task, &sid, &cancel, &strategy, &wire, &session)
+                        })
                     }));
                     let mut active = session.cancel.lock().unwrap();
                     let prompt = active.take().unwrap();
@@ -762,32 +775,51 @@ fn tool_kind(name: &str) -> &'static str {
     }
 }
 
-/// Der Auftragstext aus den Content-Blöcken des Editors. Eingebettete Dateien
-/// kommen als markierter Block dazu, Verweise als Pfad — lesen kann der Agent
-/// sie selbst.
+fn parse_prompt(prompt: &Value) -> Result<(String, crate::PromptImages), String> {
+    let mut images = crate::PromptImages::default();
+    let blocks = prompt.as_array().map(Vec::as_slice).unwrap_or_default();
+    if !blocks.iter().any(|b| b["type"] == "image") {
+        return Ok((prompt_text(prompt), images));
+    }
+    let mut text = String::new();
+    for block in blocks {
+        if block["type"] == "image" {
+            images.add_inline(block, text.len())?;
+        } else if let Some(part) = text_block(block) {
+            if !text.is_empty() {
+                text.push_str("\n\n");
+            }
+            text.push_str(&part);
+        }
+    }
+    images.set_original(&text);
+    Ok((text, images))
+}
+
 fn prompt_text(prompt: &Value) -> String {
-    let teile: Vec<String> = prompt
+    prompt
         .as_array()
-        .map(|blocks| {
-            blocks
-                .iter()
-                .filter_map(|b| match b["type"].as_str()? {
-                    "text" => b["text"].as_str().map(String::from),
-                    "resource_link" => Some(format!("[Datei: {}]", b["uri"].as_str()?)),
-                    "resource" => {
-                        let r = &b["resource"];
-                        Some(format!(
-                            "Datei {}:\n```\n{}\n```",
-                            r["uri"].as_str().unwrap_or("?"),
-                            r["text"].as_str()?
-                        ))
-                    }
-                    _ => None,
-                })
-                .collect()
-        })
-        .unwrap_or_default();
-    teile.join("\n\n")
+        .into_iter()
+        .flatten()
+        .filter_map(text_block)
+        .collect::<Vec<_>>()
+        .join("\n\n")
+}
+
+fn text_block(b: &Value) -> Option<String> {
+    match b["type"].as_str()? {
+        "text" => b["text"].as_str().map(String::from),
+        "resource_link" => Some(format!("[Datei: {}]", b["uri"].as_str()?)),
+        "resource" => {
+            let r = &b["resource"];
+            Some(format!(
+                "Datei {}:\n```\n{}\n```",
+                r["uri"].as_str().unwrap_or("?"),
+                r["text"].as_str()?
+            ))
+        }
+        _ => None,
+    }
 }
 
 #[cfg(test)]
@@ -1863,6 +1895,63 @@ mod tests {
         assert_eq!(
             tool_title("explorer:x", "grep", &json!({"pattern": "fn"})),
             "[explorer] grep: fn"
+        );
+    }
+
+    #[test]
+    fn acp_image_prompt_preserves_order_and_rejects_bad_data_without_a_run() {
+        let llm = Arc::new(FakeLlm::new(vec![vec![Chunk::text("ok")]]));
+        let model = llm.clone();
+        let (input, output, worker) = roh_starten(Arc::new(move |_, _| {
+            Ok(Agent::new(model.clone(), ToolRegistry::new()))
+        }));
+        let send = |id: u32, method: &str, params: Value| {
+            let request = json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+            input.send(format!("{request}\n").into_bytes()).unwrap();
+            loop {
+                let line = output.recv_timeout(Duration::from_secs(5)).unwrap();
+                let response: Value = serde_json::from_str(&line).unwrap();
+                if response["id"] == id {
+                    break response;
+                }
+            }
+        };
+        let init = send(1, "initialize", json!({"protocolVersion":1}));
+        assert_eq!(
+            init["result"]["agentCapabilities"]["promptCapabilities"]["image"],
+            true
+        );
+        let sid = send(2, "session/new", json!({"cwd":"."}))["result"]["sessionId"].clone();
+        let bad = send(
+            3,
+            "session/prompt",
+            json!({"sessionId":sid,"prompt":[
+                {"type":"image","mimeType":"image/png","data":"invalid"}
+            ]}),
+        );
+        assert_eq!(bad["error"]["code"], -32602);
+        assert_eq!(llm.calls(), 0);
+        let result = send(
+            4,
+            "session/prompt",
+            json!({"sessionId":sid,"prompt":[
+                {"type":"text","text":"First"},
+                {"type":"image","mimeType":"image/jpeg","data":"/9j/"},
+                {"type":"text","text":"Second"},
+                {"type":"image","mimeType":"image/gif","data":"R0lGODlh"}
+            ]}),
+        );
+        assert_eq!(result["result"]["stopReason"], "end_turn");
+        drop(input);
+        worker.join().unwrap();
+        let seen = llm.seen_messages.lock().unwrap();
+        let parts = &seen[0].last().unwrap()["content"];
+        assert_eq!(parts[0]["text"], "First");
+        assert_eq!(parts[1]["image_url"]["url"], "data:image/jpeg;base64,/9j/");
+        assert_eq!(parts[2]["text"].as_str().unwrap().trim(), "Second");
+        assert_eq!(
+            parts[3]["image_url"]["url"],
+            "data:image/gif;base64,R0lGODlh"
         );
     }
 }

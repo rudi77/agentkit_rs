@@ -259,6 +259,44 @@ agentkit -w ./projekt "Finde alle TODOs und liste sie mit Datei:Zeile."
 Läuft die Aufgabe, streamt die Antwort ins Terminal und beendet sich. Das ist die Betriebsart,
 die du in **Skripten** verwendest.
 
+### Image input
+
+Choose a vision-capable model. AgentKit sends inline images to Chat
+Completions (including Azure), OpenAI Responses and Anthropic Messages.
+Model and provider limits may be lower than AgentKit's. Demo mode only
+accepts text.
+
+```bash
+agentkit --image "screenshots/error dialog.png" "What failed?"
+agentkit --tools none --image old.png --image new.png "Compare these layouts."
+```
+
+- **CLI** — Repeat `--image FILE` before the prompt. Relative paths start
+  in the current directory. With `--each`, every job receives the same
+  attachments. Missing files, unsupported signatures and oversized inputs
+  exit with code 3. Use `-f` for text files.
+- **TUI** — Enter `/image PATH` for each file, then submit your question
+  with Enter. Relative paths start in the workspace. Type paths with spaces
+  without quotes. The input border shows the count. Use `/image clear` to
+  remove pending attachments. F4 sends text corrections only.
+- **ACP** — Send an `image` block with `mimeType` and standard base64
+  `data` in a new `session/prompt`. Text and images keep their order.
+  Send bytes directly. AgentKit does not fetch files or URLs from image
+  blocks. Invalid images and overlapping image prompts return `-32602`.
+
+Each prompt accepts up to four images, each at most 5 MiB before base64
+encoding. AgentKit checks the signature for PNG, JPEG, GIF or WebP and
+checks the declared ACP media type. The provider decodes the image.
+`--max-context` estimates text only. Image tokens count toward measured
+usage when the provider reports them.
+
+The selected provider receives the original bytes, including any embedded
+metadata. The agent can use them across tool calls in this turn. Attach
+them again for a later turn. Session files, managed context and traces
+keep text, which can include a model's description of an image. Image
+prompts skip result cache reads and writes. MCP tool results and PDF text
+extraction are unchanged.
+
 ### Interaktive Session (REPL)
 
 ```bash
@@ -363,6 +401,7 @@ agentkit "Fasse zusammen" < bericht.txt > ergebnis.txt
 | `--cache DIR` | gleiches Ergebnis ohne neuen Modell-Aufruf (am besten mit `--tools none`) |
 | `--timeout DAUER` | Obergrenze der Laufzeit (`90`, `30s`, `5m`), danach Exit 124 |
 | `-f DATEI` | Datei mit Namen als Kontext, mehrfach möglich |
+| `--image FILE` | Attach an [image](#image-input) to the prompt. Repeat for up to four files. |
 | `-o DATEI` | Resultat in eine Datei statt auf stdout |
 | `-q` | stderr komplett stumm |
 
@@ -894,7 +933,7 @@ Anlegen der Sitzung mitschickt, übernimmt agentkit noch nicht; es lädt seine e
 `.mcp.json` wie gewohnt.
 
 To correct a running task in an ACP client, send another `session/prompt`
-with the same `sessionId` and a new request ID. Use the usual prompt blocks.
+with the same `sessionId` and a new request ID. Send [images](#image-input) only when starting a new turn.
 The agent processes the extra input after the current tool batch and before
 the next model call. A `user_message_chunk` update marks where each correction
 enters the conversation, separating any draft from the revised answer.

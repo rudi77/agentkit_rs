@@ -8,6 +8,7 @@ use agentkit::{classify_outcome, Agent, ExitCode, ToolRegistry};
 use agentkit_app::acp_netz;
 
 use super::args::nimm_option;
+
 use super::aufbau::{
     apply_hooks_flag, build_agent, build_mcp_hub, graph_session_end, resolve_graph,
 };
@@ -15,6 +16,14 @@ use super::ausfuehren::{run_task, TokenBudget};
 use super::freigabe::policy_ohne_rueckfrage;
 use super::render::Renderer;
 use super::{install_ctrlc_handler, start, Pal, VERSION};
+
+fn reject_image_flag(args: &super::Args) {
+    if !args.images.is_empty() {
+        super::args::exit_usage_error(
+            "--image is for one-shot prompts. Send images in ACP prompt blocks.",
+        );
+    }
+}
 
 /// `agentkit mcp-serve [--expose-tools] [OPTIONEN]`: agentkit als MCP-Server
 /// auf stdio. Standardmäßig EIN Tool — `agentkit`, das einen Auftrag an einen
@@ -31,6 +40,7 @@ pub(super) fn run_mcp_serve(
         .cloned()
         .collect();
     let mut args = start::args_aus_argv(&rest, command);
+    reject_image_flag(&args);
     resolve_graph(&mut args, false);
     let args = Arc::new(args);
     apply_hooks_flag(&args);
@@ -78,7 +88,7 @@ pub(super) fn run_mcp_serve(
             };
             let (_, final_, hard_error, _, _) = run_task(
                 agent,
-                &task,
+                (&task, Default::default()),
                 &mut renderer,
                 None,
                 delegate_args.run_strategy,
@@ -153,6 +163,7 @@ pub(super) fn run_acp(rest: &[String], command: Option<&serde_json::Value>) -> s
     }
 
     let args = start::args_aus_argv(&rest, command);
+    reject_image_flag(&args);
     // Erst prüfen, dann bauen: ein Server ohne Wurzel oder Port soll nicht
     // erst MCP-Server starten.
     let netz = listen.map(|addr| {

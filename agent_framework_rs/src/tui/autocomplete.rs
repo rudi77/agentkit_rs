@@ -41,6 +41,12 @@ pub const BUILTIN_SLASH: &[SlashSpec] = &[
         needs_arg: false,
     },
     SlashSpec {
+        name: "image",
+        args: "PATH|clear",
+        desc: "Attach an image to the next prompt or remove all attachments",
+        needs_arg: true,
+    },
+    SlashSpec {
         name: "context",
         args: "[alles|<n>|<agent>]",
         desc: "Kontext-Belegung, Nachrichten und Sub-Agenten anzeigen",

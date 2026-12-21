@@ -29,6 +29,12 @@ sonst:
 
 ### Bewusste Unterschiede zu Python
 
+- **Image prompts** (`src/images.rs`). The Python loop accepts a string task.
+  Rust callers can load files with `PromptImages::add_file` and wrap a run
+  with `Agent::with_prompt_images`. Only the provider request gets image
+  blocks. The text history stays usable for context management, session
+  files and traces without copying image data into them.
+
 - **`doc_ingest` — große Dokumente als Abschnitte (`src/documents.rs`).** Das Original
   kennt kein Pendant. Das Tool zerlegt ein PDF (Feature `pdf`), Markdown oder Text an
   den Überschriften deterministisch in Abschnitte von höchstens 12.000
@@ -976,7 +982,7 @@ agentkit config show                 # Konfiguration prüfen (~/.agentkit/config
 Common options include `-w/--workspace`, `-s/--strategy` (`react` or `plan_execute`),
 `--skills DIR`, `--agents DIR` (custom roles in `*.md` files), `--session FILE`
 (save and resume history across processes), `--ctx DIR` and `--ctx-budget N`
-(managed context with the `ctxman` feature). Use `--tools none` for text-only tasks.
+(managed context with the `ctxman` feature). Use `--tools none` to disable tools.
 Choose a provider with `--provider auto|azure|openai|openai/responses|anthropic|demo`.
 The `openai/responses` provider requires the Responses API and rejects `--wire-api chat`.
 Set limits with `--max-steps N` and `--token-limit N`. Use `--no-subagents` to
@@ -1039,6 +1045,18 @@ cat daten.json | agentkit --format json "Extrahiere die Summe" | jq .summe
 # In einer Pipe streamt die Spur auf stderr (beobachtbar), stdout bleibt sauber:
 agentkit -p "Fasse zusammen" < bericht.txt > ergebnis.txt
 ```
+
+### Image prompts
+
+```bash
+agentkit --tools none --image before.png --image after.png "What moved?"
+```
+
+Use a vision-capable model with Chat Completions, Responses or Anthropic
+Messages. Attach up to four PNG, JPEG, GIF or WebP files of up to 5 MiB
+each. In the TUI, enter `/image PATH` before your question. ACP clients
+can send inline image blocks. Images apply to one turn and bypass
+`--cache`. See [Image input](docs/USER_MANUAL.md#image-input) for details.
 
 ### Pipe-Parameter
 

@@ -75,6 +75,7 @@ pub(super) fn cli_help_text() -> String {
            --cache DIR           Ergebnis bei gleichem Auftrag/Modell/Format wiederverwenden\n  \
            --timeout DAUER       Obergrenze der Laufzeit (90, 30s, 5m, 1h) -> sonst Exit 124\n  \
            -f, --file DATEI      Datei mit Namen als Kontext (mehrfach möglich)\n  \
+           --image FILE          Attach PNG, JPEG, GIF or WebP (up to 4, 5 MiB each)\n  \
            -o, --output DATEI    Resultat in DATEI statt auf stdout\n  \
            -q, --quiet           stderr komplett stumm; Shell nur per -y/allow-Liste\n\n\
          OPTIONEN:\n  \

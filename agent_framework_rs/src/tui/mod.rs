@@ -753,6 +753,7 @@ pub(crate) struct App {
 
     pub input: InputBuffer,
     pub history: PromptHistory,
+    images: crate::PromptImages,
     pub paste_bis: Option<Instant>,
     pub queue: std::collections::VecDeque<String>,
     pub tick: usize,
@@ -862,6 +863,7 @@ impl App {
             approval_page: 0,
             input: InputBuffer::default(),
             history: PromptHistory::default(),
+            images: Default::default(),
             paste_bis: None,
             queue: std::collections::VecDeque::new(),
             tick: 0,
@@ -1925,13 +1927,16 @@ impl App {
             return;
         };
         let cancel = new_cancel();
+        let images = std::mem::take(&mut self.images);
         self.message_target = Some(strategy.prepare_input(&agent, &cancel));
         let bus = self.bus.clone();
         let (tx, rx) = mpsc::channel();
         let cancel_thread = cancel.clone();
         thread::spawn(move || {
             let mut agent = agent;
-            crate::run_with_strategy(&mut agent, &task, &bus, 0, Some(&cancel_thread), &strategy);
+            agent.with_prompt_images(images, |agent| {
+                crate::run_with_strategy(agent, &task, &bus, 0, Some(&cancel_thread), &strategy);
+            });
             let _ = tx.send(agent);
         });
         self.running = Some(Running {
@@ -2064,6 +2069,7 @@ impl App {
         let rest: Vec<&str> = teile.collect();
         match kopf.as_str() {
             "context" | "ctx" => self.show_context(&rest),
+            "image" => self.handle_image(task[1..].trim_start()[kopf.len()..].trim()),
             "help" => {
                 let lines = help_lines(&self.extra_commands, &self.theme);
                 self.push_lines(lines);
@@ -2072,6 +2078,7 @@ impl App {
                 self.overlay = Some(Overlay::Help { scroll: 0 });
             }
             "clear" | "new" => {
+                self.images = Default::default();
                 self.lines.clear();
                 self.detail_lines.clear();
                 self.offen.clear();
@@ -2133,6 +2140,7 @@ impl App {
                 self.push(note_line(&format!("Werkzeuge: {namen}"), self.theme.cyan));
             }
             "reset" => {
+                self.images = Default::default();
                 self.pending_plan = None;
                 self.planning_task = None;
                 self.plan_schritte.clear();
@@ -2171,6 +2179,29 @@ impl App {
             }
         }
         true
+    }
+
+    fn handle_image(&mut self, path: &str) {
+        match path {
+            "" => self.push(note_line(
+                "Use /image PATH to attach a file or /image clear to remove all images.",
+                self.theme.muted,
+            )),
+            "clear" => {
+                self.images = Default::default();
+                self.set_toast("Images removed.");
+            }
+            _ if self.model_label.starts_with("demo") => {
+                self.push(note_line("Select a vision-capable model before attaching images. Demo mode only accepts text.", self.theme.error));
+            }
+            _ => {
+                let path = std::path::Path::new(&self.workspace_dir).join(path);
+                match self.images.add_file(&path) {
+                    Ok(()) => self.set_toast("Image attached to the next prompt."),
+                    Err(e) => self.push(note_line(&e, self.theme.error)),
+                }
+            }
+        }
     }
 
     fn handle_mode(&mut self, rest: &[&str]) {
@@ -5298,5 +5329,34 @@ done"#;
         let saved = crate::ShortTermMemory::load(file.to_str().unwrap()).unwrap();
         assert_eq!(saved.turn_starts().len(), 1);
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn image_command_attaches_workspace_file_only_to_next_task() {
+        let mut app = app_bereit();
+        let llm = Arc::new(crate::testing::FakeLlm::new(vec![vec![
+            crate::Chunk::text("done"),
+        ]]));
+        app.agent = Some(Agent::new(llm.clone(), ToolRegistry::new()));
+        let dir = tmp_dir("image");
+        app.workspace_dir = dir.to_string_lossy().into_owned();
+        std::fs::write(dir.join("a b.jpg"), [0xff, 0xd8, 0xff]).unwrap();
+        assert!(app.handle_slash("/image missing"));
+        assert!(app.images.is_empty());
+        assert!(app.handle_slash("/image a b.jpg"));
+        assert!(render_to_string(&mut app, 100, 25).contains("Images: 1"));
+        assert!(app.handle_slash("/image clear"));
+        assert!(app.images.is_empty());
+        assert!(app.handle_slash("/image a b.jpg"));
+        std::fs::remove_file(dir.join("a b.jpg")).unwrap();
+        std::fs::remove_dir(dir).unwrap();
+        app.start_task("what is this?".into());
+        assert!(app.images.is_empty());
+        let running = app.running.take().unwrap();
+        running.done.recv_timeout(Duration::from_secs(5)).unwrap();
+        let seen = llm.seen_messages.lock().unwrap();
+        let parts = &seen[0].last().unwrap()["content"];
+        assert_eq!(parts[0]["text"], "what is this?");
+        assert_eq!(parts[1]["image_url"]["url"], "data:image/jpeg;base64,/9j/");
     }
 }

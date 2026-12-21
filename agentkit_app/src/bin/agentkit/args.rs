@@ -174,6 +174,7 @@ pub(super) struct Args {
     pub(super) timeout: Option<std::time::Duration>,
     /// `-f DATEI` (wiederholbar): Dateien mit Namen als Kontext.
     pub(super) files: Vec<String>,
+    pub(super) images: Vec<String>,
     /// `-o DATEI`: das Resultat in diese Datei statt auf stdout.
     pub(super) output: Option<String>,
     /// `-q`: stderr komplett stumm (Exit-Code trägt die Information).
@@ -299,6 +300,7 @@ impl Args {
             cache: None,
             timeout: None,
             files: Vec::new(),
+            images: Vec::new(),
             output: None,
             quiet: false,
             stream_json: false,
@@ -472,6 +474,7 @@ impl Args {
                         format!("--timeout: ungültige Dauer »{v}« (z. B. 90, 30s, 5m, 1h).")
                     })?);
                 }
+                OptId::Image => a.images.push(v),
                 OptId::File => {
                     if !v.is_empty() {
                         a.files.push(v);
@@ -489,6 +492,9 @@ impl Args {
             a.timeout = Some(parse_duration(&value).ok_or_else(|| {
                 format!("Invalid profile timeout '{value}'. Try 90, 30s, 5m or 1h.")
             })?);
+        }
+        if !a.images.is_empty() && (a.tui || a.repl) {
+            return Err("--image is for one-shot prompts. In the TUI use /image PATH.".into());
         }
         a.prompt = prompt.join(" ");
         // Ohne Werkzeuge gibt es nichts zu planen und nichts zu begründen: ein
@@ -607,6 +613,7 @@ enum OptId {
     Cache,
     Timeout,
     File,
+    Image,
     Output,
     Quiet,
     System,
@@ -727,6 +734,7 @@ pub(super) const OPTIONEN: &[Opt] = &[
     Opt { id: OptId::Cache, namen: &["--cache"], wert: Pflicht, werte: &[] },
     Opt { id: OptId::Timeout, namen: &["--timeout"], wert: Pflicht, werte: &[] },
     Opt { id: OptId::File, namen: &["-f", "--file"], wert: Pflicht, werte: &[] },
+    Opt { id: OptId::Image, namen: &["--image"], wert: Pflicht, werte: &[] },
     Opt { id: OptId::Output, namen: &["-o", "--output"], wert: Pflicht, werte: &[] },
     Opt { id: OptId::Quiet, namen: &["-q", "--quiet"], wert: Ohne, werte: &[] },
     Opt { id: OptId::System, namen: &["--system"], wert: Pflicht, werte: &[] },
