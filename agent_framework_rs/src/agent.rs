@@ -649,6 +649,10 @@ pub struct Agent {
     pub max_steps: usize,
     pub token_budget: usize,
     pub parallel_tools: bool,
+    /// The history. Replacing or editing it between runs is fine for the
+    /// report of the context record (it recounts at the start of each run);
+    /// to make the next record send the whole history again, use
+    /// [`Agent::adopt_history`].
     pub memory: ShortTermMemory,
     /// Basis-Wartezeit (ms) zwischen Stream-Retries; verdoppelt sich pro Versuch
     /// (exponentieller Backoff gegen Rate-Limits/transiente Netzfehler). Tests
@@ -687,10 +691,12 @@ pub struct Agent {
     /// sie sind oft der größte feste Posten und blieben sonst in jedem Schritt
     /// erneut im Trace stehen.
     traced_tools: u64,
-    /// Token counts of the first `traced_messages` messages, for the report in
-    /// the context record. Starts over whenever the record sends the whole
-    /// history again (`traced_messages` back to 0 or the history shorter).
+    /// Token counts of the first `tallied_messages` messages, for the report
+    /// in the context record without ctxman. Starts over at the start of every
+    /// run and whenever the record sends the whole history again.
     traced_tally: crate::app::HistoryTally,
+    /// How many messages `traced_tally` holds.
+    tallied_messages: usize,
 }
 
 impl Agent {
@@ -735,12 +741,14 @@ impl Agent {
     pub fn compact_now(&mut self, hint: Option<&str>) -> bool {
         // Eigener Griff aufs Modell: die Sicht auf den Verlauf borgt `self` ganz.
         let llm = Arc::clone(&self.llm);
-        let verdichtet = self.verlauf().verdichten_jetzt(llm.as_ref(), hint);
-        if verdichtet {
-            // The history was rewritten: the next context record sends all of it.
+        let compacted = self.verlauf().verdichten_jetzt(llm.as_ref(), hint);
+        if compacted && !self.context_managed() {
+            // The history was rewritten: the next context record sends all of
+            // it. With ctxman the history stays as it is (ctxman compacts its
+            // own segments), so the record goes on with the new messages.
             self.traced_messages = 0;
         }
-        verdichtet
+        compacted
     }
 
     /// Verwaltet ctxman den Kontext (`--ctx`)? Dann rendert **er** die
@@ -922,6 +930,10 @@ impl Agent {
         // nur INNERHALB dieses Laufs ausgeführt werden (nie zwischen Läufen).
         self.run.set(bus, cancel.cloned());
         self.run.reset_background();
+        // `memory` is a public field: between runs anyone may have rewritten
+        // it. One full count per run keeps the report of the context record
+        // right; within the run the history only grows or is rewritten here.
+        self.tallied_messages = 0;
         let mut pruefpflicht = Pruefpflicht::neu(self.verify_before_final, self.run.clone());
         pruefpflicht.roles = self.tools.verification.clone();
 
@@ -1628,12 +1640,20 @@ impl Agent {
             0
         };
         self.traced_messages = gesamt;
-        // The report counts only the new messages; the ones before `ab` are
-        // in the tally from the previous records.
-        if ab == 0 {
-            self.traced_tally = Default::default();
+        // Without ctxman the report counts only the messages that are new
+        // since the previous record of this run; the older ones are in the
+        // tally. With ctxman the report comes from its segments instead.
+        if !self.context_managed() {
+            if ab == 0 || self.tallied_messages > gesamt {
+                self.tallied_messages = 0;
+            }
+            if self.tallied_messages == 0 {
+                self.traced_tally = Default::default();
+            }
+            self.traced_tally
+                .add(&self.memory.messages[self.tallied_messages..]);
+            self.tallied_messages = gesamt;
         }
-        self.traced_tally.add(&self.memory.messages[ab..]);
         let mut payload = json!({
             "messages_from": ab,
             "messages_total": gesamt,
@@ -2084,6 +2104,7 @@ impl AgentBuilder {
             traced_messages: 0,
             traced_tools: 0,
             traced_tally: Default::default(),
+            tallied_messages: 0,
         }
     }
 }

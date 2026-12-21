@@ -179,20 +179,23 @@ fn main() {
 /// Two views per configuration:
 /// - In the loop: a real coding agent (the tool registry of
 ///   `build_coding_agent`) runs steady-state steps against a scripted model.
-///   `step` is the time between two STEP events. `gap` is the time from the
-///   event before the record to the record event, plus dropping it; without
-///   ctxman that is the record alone, with ctxman it also holds the render.
-/// - Parts, timed one by one on the same history through the public API:
-///   `report` (the full count of `context_report`), `schemas` (the
-///   fingerprint), `messages` (the new messages of a step), `segments` and
-///   `render` (ctxman), and `trace` (what a trace listener adds to serialize
-///   the record of the last step; `trace B` is its size).
+///   The run starts `STEPS` messages below the size and ends about as far
+///   above it, so the counted steps sit around the size (`range` shows the
+///   history lengths of the counted records). `step` is the time between two
+///   STEP events. `gap` is the time from the event before the record to the
+///   record event, plus dropping it. That event is STEP without ctxman and the
+///   `ctx_events` record of the render with ctxman, so the gap holds the
+///   record alone in both modes; it is the `snapshot` column.
+/// - Parts, timed one by one through the public API on a fresh agent with
+///   exactly the size in history: `report` (the full count of
+///   `context_report`), `schemas` (the fingerprint), `messages` (the messages
+///   one step adds: a tool call and its result), `segments` and `render`
+///   (ctxman), and `trace` (what `TraceWriter::write_event` takes for the
+///   record of the last step; `trace B` is its line in the trace file).
 ///
-/// `snapshot` is the record per step: the gap without ctxman, the sum of
-/// report, schemas, messages and segments with ctxman. The scripted model
-/// serializes the request body the way an HTTP client does, so `step` holds
-/// the non-LLM work of a real step; `request` shows that share. The decision
-/// rule of #313 is checked at 500 messages.
+/// The scripted model serializes the request body the way an HTTP client
+/// does, so `step` holds the non-LLM work of a real step; `request` shows
+/// that share. The decision rule of #313 is checked at 500 messages.
 mod snapshot {
     use std::hash::{Hash, Hasher};
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -202,7 +205,7 @@ mod snapshot {
     use agentkit::llm::{chunk_stream, Chunk, ChunkStream, Llm, Message};
     use agentkit::{
         build_coding_agent, context_report, Agent, AgentEvent, CodingAgentConfig, EventData,
-        McpHub, ShortTermMemory, Strategy, CONTEXT_SNAPSHOT, STEP,
+        McpHub, ShortTermMemory, Strategy, TraceWriter, CONTEXT_SNAPSHOT, CTX_EVENTS, STEP,
     };
     use serde_json::{json, Value};
 
@@ -210,7 +213,7 @@ mod snapshot {
     const SIZES: [usize; 3] = [50, 500, 2_000];
     /// Tool steps per run; the first two are warm-up (full message send,
     /// first schema fingerprint) and are not counted.
-    const STEPS: usize = 24;
+    const STEPS: usize = 12;
     const WARMUP_STEPS: usize = 2;
     /// Messages a steady-state step adds: the tool call and its result.
     const DELTA: usize = 2;
@@ -266,7 +269,9 @@ mod snapshot {
 
     /// Synthetic history of a coding session: per unit one user message, one
     /// assistant tool call and its result (about 1,200 characters, like a
-    /// short file excerpt). About 2,000 characters per three messages.
+    /// short file excerpt). About 2,000 characters per three messages. A
+    /// history that would end on a tool call ends on an assistant answer
+    /// instead, so every call has its result.
     fn history(n: usize) -> Vec<Value> {
         let output = "fn example(value: usize) -> usize { value * 2 } // ".repeat(24);
         (0..n)
@@ -275,6 +280,9 @@ mod snapshot {
                 match i % 3 {
                     0 => json!({"role": "user", "content": format!(
                         "Step {unit}: look at src/module_{unit}.rs and fix the failing check."
+                    )}),
+                    1 if i + 1 == n => json!({"role": "assistant", "content": format!(
+                        "Step {unit} is done."
                     )}),
                     1 => json!({"role": "assistant", "content": "", "tool_calls": [{
                         "id": format!("h{unit}"),
@@ -354,8 +362,29 @@ mod snapshot {
         unreachable!("ctxman rows need --features ctxman")
     }
 
-    fn is_snapshot(ev: &AgentEvent) -> bool {
-        matches!(&ev.data, EventData::Structured { kind, .. } if kind == CONTEXT_SNAPSHOT)
+    /// `messages_total` of a context record, `None` for any other event.
+    fn snapshot_total(ev: &AgentEvent) -> Option<usize> {
+        match &ev.data {
+            EventData::Structured { kind, payload } if kind == CONTEXT_SNAPSHOT => {
+                Some(payload["messages_total"].as_u64().unwrap_or(0) as usize)
+            }
+            _ => None,
+        }
+    }
+
+    fn is_ctx_events(ev: &AgentEvent) -> bool {
+        matches!(&ev.data, EventData::Structured { kind, .. } if kind == CTX_EVENTS)
+    }
+
+    /// The messages one steady-state step adds: the last tool call of the
+    /// history and its result.
+    fn step_messages(agent: &Agent) -> &[Value] {
+        let m = &agent.memory.messages;
+        let call = m
+            .iter()
+            .rposition(|v| v.get("tool_calls").is_some())
+            .expect("a tool call in the history");
+        &m[call..(call + DELTA).min(m.len())]
     }
 
     /// The schema fingerprint the record computes in every step.
@@ -419,7 +448,8 @@ mod snapshot {
         request: (u64, u64),
         parts: Vec<(&'static str, (u64, u64))>,
         trace_bytes: usize,
-        messages_total: usize,
+        /// Shortest and longest history among the counted records.
+        range: (usize, usize),
     }
 
     impl Row {
@@ -430,55 +460,67 @@ mod snapshot {
                 .map(|(_, v)| *v)
                 .unwrap_or((0, 0))
         }
-
-        /// What the record costs per step. Without ctxman the gap holds the
-        /// record alone. With ctxman it also holds the render, so the record
-        /// is the sum of its parts there (p95: sum of the p95s, an upper
-        /// bound).
-        fn snapshot(&self) -> (u64, u64) {
-            if self.label == "plain" {
-                return self.gap;
-            }
-            ["report", "schemas", "messages", "segments"]
-                .iter()
-                .map(|k| self.part(k))
-                .fold((0, 0), |(a, b), (c, d)| (a + c, b + d))
-        }
     }
 
-    fn measure(workspace: &str, n: usize, ctxman: bool, reps: usize, iters: usize) -> Row {
+    fn script_llm() -> Arc<ScriptLlm> {
+        Arc::new(ScriptLlm {
+            steps: STEPS,
+            i: AtomicUsize::new(0),
+            request_ns: Mutex::new(Vec::new()),
+        })
+    }
+
+    fn measure(
+        workspace: &std::path::Path,
+        n: usize,
+        ctxman: bool,
+        reps: usize,
+        iters: usize,
+    ) -> Row {
+        let ws = workspace.to_string_lossy().to_string();
         let mut steps = Vec::new();
         let mut gaps = Vec::new();
         let mut requests = Vec::new();
-        let mut last = None;
         let mut kept = None;
-        let mut messages_total = 0;
+        let mut range = (usize::MAX, 0);
+        // The run adds DELTA messages per step: start below `n` so the
+        // counted steps sit around it.
+        let start = n.saturating_sub(DELTA * STEPS / 2);
         for rep in 0..reps {
-            let llm = Arc::new(ScriptLlm {
-                steps: STEPS,
-                i: AtomicUsize::new(0),
-                request_ns: Mutex::new(Vec::new()),
-            });
-            let mut agent = agent(workspace, n, ctxman, llm.clone());
+            let llm = script_llm();
+            let mut agent = agent(&ws, start, ctxman, llm.clone());
             let mut starts = Vec::new();
             let mut exit = Instant::now();
+            let mut after_render = false;
             agent.run_cb("continue", None, |ev| {
                 let entry = Instant::now();
                 if ev.etype == STEP {
                     starts.push(entry);
-                } else if is_snapshot(&ev) && starts.len() > WARMUP_STEPS {
-                    let mut gap = (entry - exit).as_nanos() as u64;
-                    if rep == 0 && starts.len() == STEPS + 1 {
-                        // The record of the last step, for the trace columns;
-                        // that step has no successor, so keeping it costs no sample.
-                        kept = Some(ev);
-                    } else {
-                        // Dropping the record is part of its cost.
-                        let t = Instant::now();
-                        drop(ev);
-                        gap += t.elapsed().as_nanos() as u64;
+                    after_render = false;
+                } else if is_ctx_events(&ev) {
+                    after_render = true;
+                } else if let Some(total) = snapshot_total(&ev) {
+                    if starts.len() > WARMUP_STEPS {
+                        // With ctxman the render must lie before the gap.
+                        assert!(
+                            !ctxman || after_render,
+                            "ctxman record without ctx_events before it"
+                        );
+                        range = (range.0.min(total), range.1.max(total));
+                        let mut gap = (entry - exit).as_nanos() as u64;
+                        if rep == 0 && starts.len() == STEPS + 1 {
+                            // The record of the last step, for the trace
+                            // columns; that step has no successor, so keeping
+                            // it costs no sample.
+                            kept = Some(ev);
+                        } else {
+                            // Dropping the record is part of its cost.
+                            let t = Instant::now();
+                            drop(ev);
+                            gap += t.elapsed().as_nanos() as u64;
+                        }
+                        gaps.push(gap);
                     }
-                    gaps.push(gap);
                 }
                 exit = Instant::now();
             });
@@ -492,34 +534,38 @@ mod snapshot {
             );
             requests.extend(llm.request_ns.lock().unwrap().iter().skip(WARMUP_STEPS));
             assert_eq!(starts.len(), STEPS + 1, "run ended early");
-            messages_total = agent.memory.messages.len();
-            last = Some(agent);
         }
-        let agent = last.expect("at least one run");
+        // The parts on a fresh agent with exactly `n` messages in history.
         // `report` is the full count of the public `context_report` (what the
         // record paid in every step before #313, and what `/context` pays).
         // With ctxman the record uses the same report.
+        let agent = agent(&ws, n, ctxman, script_llm());
+        // ctxman takes the history in on its first render, as in a step.
+        render(&agent);
         let mut parts = vec![
             ("report", pct(samples(iters, || context_report(&agent)))),
             ("schemas", pct(samples(iters, || fingerprint(&agent)))),
             (
                 "messages",
-                pct(samples(iters, || {
-                    let from = agent.memory.messages.len() - DELTA;
-                    json!(&agent.memory.messages[from..])
-                })),
+                pct(samples(iters, || json!(step_messages(&agent)))),
             ),
         ];
         if ctxman {
             parts.push(("segments", pct(samples(iters, || segment_details(&agent)))));
             parts.push(("render", pct(samples(iters, || render(&agent)))));
         }
+        // The trace line as a trace listener writes it: conversion, shortening
+        // of long texts, record envelope, file write.
         let event = kept.expect("record of the last step");
-        let trace_bytes = serde_json::to_string(&event).map(|s| s.len()).unwrap_or(0);
-        parts.push((
-            "trace",
-            pct(samples(iters, || serde_json::to_string(&event))),
+        let dir = workspace.join(format!(
+            "trace_{}_{n}",
+            if ctxman { "ctx" } else { "plain" }
         ));
+        let writer = TraceWriter::create(&dir).expect("trace writer");
+        parts.push(("trace", pct(samples(iters, || writer.write_event(&event)))));
+        let trace_bytes = std::fs::metadata(writer.path())
+            .map(|m| m.len() as usize / iters)
+            .unwrap_or(0);
         Row {
             label: if ctxman { "ctxman" } else { "plain" },
             n,
@@ -528,8 +574,24 @@ mod snapshot {
             request: pct(requests),
             parts,
             trace_bytes,
-            messages_total,
+            range,
         }
+    }
+
+    /// A new, empty directory under the temp dir that only this run uses: it
+    /// is created, never reused, so removing it at the end removes nothing
+    /// else.
+    fn own_workspace() -> std::path::PathBuf {
+        let base = std::env::temp_dir();
+        for k in 0..1_000u32 {
+            let dir = base.join(format!("agentkit_bench_{}_{k}", std::process::id()));
+            match std::fs::create_dir(&dir) {
+                Ok(()) => return dir,
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+                Err(e) => panic!("workspace {}: {e}", dir.display()),
+            }
+        }
+        panic!("no free workspace name under {}", base.display())
     }
 
     fn us(ns: u64) -> String {
@@ -537,11 +599,9 @@ mod snapshot {
     }
 
     pub fn run(scale: f64) {
-        let reps = ((10.0 * scale) as usize).max(1);
+        let reps = ((20.0 * scale) as usize).max(1);
         let iters = ((200.0 * scale) as usize).max(5);
-        let workspace = std::env::temp_dir().join(format!("agentkit_bench_{}", std::process::id()));
-        std::fs::create_dir_all(&workspace).expect("workspace");
-        let ws = workspace.to_string_lossy().to_string();
+        let workspace = own_workspace();
 
         let mut modes = vec![false];
         if cfg!(feature = "ctxman") {
@@ -552,7 +612,7 @@ mod snapshot {
         let mut rows = Vec::new();
         for &ctxman in &modes {
             for n in SIZES {
-                rows.push(measure(&ws, n, ctxman, reps, iters));
+                rows.push(measure(&workspace, n, ctxman, reps, iters));
             }
         }
         std::fs::remove_dir_all(&workspace).ok();
@@ -562,21 +622,21 @@ mod snapshot {
             STEPS - WARMUP_STEPS
         );
         eprintln!(
-            "{:<7} {:>5} {:>17} {:>17} {:>17} {:>17} {:>17} {:>17} {:>17} {:>17} {:>17} {:>9} {:>6}",
-            "mode", "msgs", "step", "gap", "snapshot", "report (full)", "schemas", "segments",
+            "{:<7} {:>5} {:>11} {:>17} {:>17} {:>17} {:>17} {:>17} {:>17} {:>17} {:>17} {:>9} {:>6}",
+            "mode", "msgs", "range", "step", "snapshot", "report (full)", "schemas", "segments",
             "render", "trace", "request", "trace B", "share"
         );
         let mut verdict = Vec::new();
         for r in &rows {
             let pair = |(a, b): (u64, u64)| format!("{}/{}", us(a), us(b));
-            let snap = r.snapshot();
+            let snap = r.gap;
             let share = snap.0 as f64 / r.step.0.max(1) as f64;
             eprintln!(
-                "{:<7} {:>5} {:>17} {:>17} {:>17} {:>17} {:>17} {:>17} {:>17} {:>17} {:>17} {:>9} {:>5.1}%",
+                "{:<7} {:>5} {:>11} {:>17} {:>17} {:>17} {:>17} {:>17} {:>17} {:>17} {:>17} {:>9} {:>5.1}%",
                 r.label,
                 r.n,
+                format!("{}-{}", r.range.0, r.range.1),
                 pair(r.step),
-                pair(r.gap),
                 pair(snap),
                 pair(r.part("report")),
                 pair(r.part("schemas")),
@@ -613,16 +673,18 @@ mod snapshot {
                 let mut fields = vec![
                     format!("\"mode\":\"{}\"", r.label),
                     format!("\"messages\":{}", r.n),
-                    format!("\"messages_after_run\":{}", r.messages_total),
+                    format!(
+                        "\"messages_min\":{},\"messages_max\":{}",
+                        r.range.0, r.range.1
+                    ),
                     format!("\"trace_bytes\":{}", r.trace_bytes),
                 ];
                 let mut put = |k: &str, (a, b): (u64, u64)| {
                     fields.push(format!("\"{k}_p50_ns\":{a},\"{k}_p95_ns\":{b}"));
                 };
                 put("step", r.step);
-                put("gap", r.gap);
+                put("snapshot", r.gap);
                 put("request", r.request);
-                put("snapshot", r.snapshot());
                 for (k, v) in &r.parts {
                     put(k, *v);
                 }

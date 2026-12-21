@@ -8992,13 +8992,15 @@ fn context_record_after_adopt_history_sends_the_whole_history() {
 }
 
 /// `/compact` rewrites the history: the next record sends all of it, and its
-/// report counts the compacted history, not the old one.
+/// report counts the compacted history, not the old one. Three turns, so the
+/// compacted history plus the next question is as long as the traced one:
+/// only the reset in `compact_now` makes that record start over.
 #[test]
 fn context_record_after_compact_now_sends_the_whole_history() {
     let bus = EventBus::new();
     let q = bus.subscribe();
     let llm = Arc::new(FakeLlm::new(
-        (0..5)
+        (0..4)
             .map(|i| vec![Chunk::text(&format!("answer {i}"))])
             .collect(),
     ));
@@ -9006,14 +9008,91 @@ fn context_record_after_compact_now_sends_the_whole_history() {
         .tools(echo_registry())
         .strategy(Strategy::Plain)
         .build();
-    for i in 0..4 {
+    for i in 0..3 {
         agent.run_on_bus(&format!("question {i}"), &bus, -1, None, "");
     }
+    let traced = agent.memory.messages.len();
     assert!(agent.compact_now(None), "nothing was compacted");
-    agent.run_on_bus("question 4", &bus, -1, None, "");
+    assert!(
+        agent.memory.messages.len() + 1 >= traced,
+        "the compacted history is too short to need the reset"
+    );
+    agent.run_on_bus("question 3", &bus, -1, None, "");
 
     let records = context_records(&q);
-    assert_eq!(records.len(), 10);
-    assert_eq!(records[8]["messages_from"], 0);
+    assert_eq!(records.len(), 8);
+    assert_eq!(records[6]["messages_from"], 0);
     assert_reports_match_full_count(&records);
+}
+
+/// `memory` is a public field: a message edited between runs must show in
+/// the report of the next run, although the history did not get shorter.
+#[test]
+fn context_record_report_counts_a_history_edited_between_runs() {
+    let bus = EventBus::new();
+    let q = bus.subscribe();
+    let llm = Arc::new(FakeLlm::new(vec![
+        vec![Chunk::text("first answer")],
+        vec![Chunk::text("second answer")],
+    ]));
+    let mut agent = Agent::builder(llm)
+        .tools(echo_registry())
+        .strategy(Strategy::Plain)
+        .build();
+    agent.run_on_bus("first question", &bus, -1, None, "");
+    let first = agent
+        .memory
+        .messages
+        .iter()
+        .position(|m| m["role"] == "user")
+        .unwrap();
+    agent.memory.messages[first]["content"] = json!("a much longer first question ".repeat(50));
+    agent.run_on_bus("second question", &bus, -1, None, "");
+
+    let records = context_records(&q);
+    let full = serde_json::to_value(agentkit::context_report(&agent)).unwrap();
+    assert_eq!(records.last().unwrap()["report"], full);
+}
+
+/// With ctxman, `/compact` compacts ctxman's segments and leaves the history
+/// as it is: the next record goes on with the new messages instead of sending
+/// the whole history again.
+#[cfg(feature = "ctxman")]
+#[test]
+fn context_record_after_ctxman_compact_now_sends_only_new_messages() {
+    let bus = EventBus::new();
+    let q = bus.subscribe();
+    let llm = Arc::new(FakeLlm::new(
+        (0..8)
+            .map(|i| vec![Chunk::text(&format!("answer {i}"))])
+            .collect(),
+    ));
+    let dir = std::env::temp_dir().join(format!("agentkit_ctx_record_{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    let mut cfg = agentkit::ManagedContextConfig::new(dir.clone());
+    cfg.budget_tokens = 100_000;
+    cfg.policy_overlay = Some(json!({"tokenizer": "heuristic"}));
+    let ctx = agentkit::ManagedContext::new(cfg, llm.clone()).unwrap();
+    let mut agent = Agent::builder(llm)
+        .system("Test system")
+        .managed_context(ctx)
+        .retry_backoff_ms(0)
+        .build();
+    for i in 0..6 {
+        let question = format!("question {i}: {}", "z".repeat(800));
+        agent.run_on_bus(&question, &bus, -1, None, "");
+    }
+    let traced = agent.memory.messages.len();
+    assert!(agent.compact_now(None), "nothing was compacted");
+    assert_eq!(
+        agent.memory.messages.len(),
+        traced,
+        "ctxman left the history"
+    );
+    agent.run_on_bus("last question", &bus, -1, None, "");
+
+    let records = context_records(&q);
+    let first_after = &records[records.len() - 2];
+    assert_eq!(first_after["messages_from"], traced);
+    std::fs::remove_dir_all(&dir).ok();
 }

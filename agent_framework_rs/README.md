@@ -1598,14 +1598,15 @@ einzeln samt Zustand (live/ausgelagert/verdichtet/verdrängt) und Policy (`ctx`)
 die GC-Ereignisse der Session (`segment_externalized`, `compaction_completed`,
 `watermark_crossed`, …) gehen je Schritt als [`CTX_EVENTS`]-Datensatz auf den Bus —
 vorher landeten sie nur in `<ctx>/events.jsonl`, bei Helfern ohne `state_dir` nirgends.
-
-The whole history also goes out again (`messages_from = 0`) after `/compact` and after a
-loaded history was adopted (`Agent::adopt_history`). Without ctxman the record's `report`
-only counts the messages that are new since the previous record; the counts of the older
-ones are kept from there, so a record no longer reads the whole history (#313).
 Daraus baut der Kontext-Reiter von agentkit-viz Speicherkarte, Token-Verlauf und
 GC-Strom. Python kennt beides nicht; es ist reine Diagnose neben dem Ereignisstrom und
 ändert am Loop nichts.
+
+The whole history also goes out again (`messages_from = 0`) after `/compact` without
+ctxman and after a loaded history was adopted (`Agent::adopt_history`). Without ctxman the
+record's `report` counts the whole history once at the start of a run and after that only
+the messages that are new since the previous record, so a step no longer reads the whole
+history (#313).
 
 ## Performance: Rust vs. Python
 
@@ -1658,21 +1659,27 @@ It prints a table on stderr and one JSON line (`{"lang":"rust","snapshot":[...]}
 and checks the decision rule of #313 at 500 messages: optimize only if the record costs
 more than 5 % of the non-LLM step or more than 10 ms at p95.
 
-Example run (Windows, release build, p50 in µs; issue #313):
+Example run (Windows, release build, p50 in µs; issue #313). `Step` is the non-LLM time of
+a whole step, `Record` the time of the record in the loop, `Full count` what a full count of
+the history (`context_report`) costs, which the record paid in every step before #313:
 
-| Mode | Messages | Step | Record before | Record after | Share after |
+| Mode | Messages | Step | Record | Full count | Share of the step |
 |---|---:|---:|---:|---:|---:|
-| without ctxman | 50 | 212 | 56 | 28 | 13 % |
-| without ctxman | 500 | 1,332 | 195 | 31 | 2.4 % |
-| without ctxman | 2,000 | 5,445 | 656 | 47 | 0.9 % |
-| ctxman | 500 | 5,045 | 1,793 | 1,786 | 35 % |
-| ctxman | 2,000 | 31,440 | 8,527 | 8,473 | 27 % |
+| without ctxman | 50 | 218 | 28 | 41 | 13 % |
+| without ctxman | 500 | 1,094 | 29 | 167 | 2.7 % |
+| without ctxman | 2,000 | 4,249 | 43 | 648 | 1.0 % |
+| ctxman | 50 | 549 | 216 | – | 39 % |
+| ctxman | 500 | 4,139 | 1,702 | – | 41 % |
+| ctxman | 2,000 | 18,692 | 7,107 | – | 38 % |
 
-- Without ctxman the full token count of the history was most of the record. It is now
-  counted incrementally (only the new messages per record), which brings the record below
-  the threshold. At 50 messages the share is higher only because the whole step is short.
+- The loop runs a few steps around each size (`range` in the table of `bench snapshot`);
+  the parts are timed on an agent with exactly that many messages.
+- Without ctxman the full count of the history was most of the record. It is now counted
+  once per run and after that only for the new messages of a step, which brings the record
+  below the threshold. At 50 messages the share is higher only because the whole step is
+  short.
 - The schema fingerprint costs about 10 µs per step (under 1 % of a step); it is not cached.
 - With ctxman the record is dominated by the details of every segment (`ctx`, about
-  1.8 ms at 500 messages, 157 KB of trace per step). Making that cheaper means sending
-  only changed segments, which changes the per-step trace contract and the viewer; that is
-  a separate decision, not part of this measurement.
+  1.6 ms at 500 messages, 148 KB of trace per step), and it is above the threshold of #313.
+  Making that cheaper means sending only changed segments, which changes the per-step
+  trace contract and the viewer; that is a separate decision, not part of this change.
