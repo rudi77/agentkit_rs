@@ -1397,7 +1397,9 @@ impl Agent {
     /// backoff (`retry_backoff_ms`, doubled per attempt) against rate limits (429)
     /// and short network blips. A provider `Retry-After` wins over it (see
     /// [`retry_after_ms`]). Waiting happens in small steps so the stop button
-    /// works meanwhile.
+    /// works meanwhile. The process-wide rate-limit gate is checked before every
+    /// attempt and again after each pause, as in `retry_request`: another agent
+    /// may have received a `Retry-After` meanwhile.
     ///
     /// With [`Agent::connect_retry_budget`] set, a connect error (see
     /// [`is_connect_error`]) does not count against the three attempts: it is
@@ -1454,6 +1456,20 @@ impl Agent {
                 }
                 if !warten.is_zero() && !warte_abbrechbar(warten, cancel) {
                     return Err(last);
+                }
+                // Another agent may have closed the gate while this one slept:
+                // wait again while it is active, same stop button and connect
+                // budget as the pause above.
+                while let Some(mut rest) = rate_limit_remaining() {
+                    if let Some(since) = after_connect {
+                        rest = rest.min(self.connect_retry_budget.saturating_sub(since.elapsed()));
+                    }
+                    if rest.is_zero() {
+                        break;
+                    }
+                    if !warte_abbrechbar(rest, cancel) {
+                        return Err(last);
+                    }
                 }
                 // The last pause can use up the entire budget. Starting a new
                 // connection here would add another full transport timeout.
@@ -2504,5 +2520,50 @@ mod tests {
         );
         assert!(result.is_err());
         assert_eq!(attempts, 1);
+    }
+
+    /// The stream path re-checks the shared gate after its backoff, like
+    /// `retry_request`: another agent closes the gate while this one sleeps its
+    /// 30 ms backoff, so the second attempt waits for the gate instead of
+    /// sending at once. Small window: the gate is process-wide.
+    #[test]
+    fn stream_with_retry_rechecks_the_gate_after_its_backoff() {
+        use crate::llm::Message;
+
+        struct GateDuringBackoff {
+            sent: Mutex<Vec<Instant>>,
+            inner: crate::testing::FakeLlm,
+        }
+
+        impl Llm for GateDuringBackoff {
+            fn complete(&self, m: &[Value], t: Option<&[Value]>) -> Result<Message, String> {
+                self.inner.complete(m, t)
+            }
+
+            fn stream(&self, m: &[Value], t: Option<&[Value]>) -> Result<ChunkStream, String> {
+                let mut sent = self.sent.lock().unwrap();
+                sent.push(Instant::now());
+                if sent.len() == 1 {
+                    std::thread::spawn(|| {
+                        std::thread::sleep(Duration::from_millis(10));
+                        rate_limit_pause(100);
+                    });
+                    return Err("HTTP 503: busy".to_string());
+                }
+                self.inner.stream(m, t)
+            }
+        }
+
+        let llm = Arc::new(GateDuringBackoff {
+            sent: Mutex::new(Vec::new()),
+            inner: crate::testing::FakeLlm::new(vec![vec![Chunk::text("answer")]]),
+        });
+        let mut agent = Agent::builder(llm.clone()).retry_backoff_ms(30).build();
+
+        assert_eq!(agent.run("hi"), "answer");
+        let sent = llm.sent.lock().unwrap();
+        assert_eq!(sent.len(), 2);
+        let gap = sent[1] - sent[0];
+        assert!(gap >= Duration::from_millis(100), "{gap:?}");
     }
 }
