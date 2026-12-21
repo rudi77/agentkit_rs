@@ -2212,9 +2212,11 @@ fn format_agent_event(ev: &AgentEvent) -> Option<String> {
             "Hintergrund-Ergebnis {id} ({kind}): {}",
             one_line(result, 80)
         )),
-        // `Structured` ist Nutzlast für Konsumenten, die `kind` kennen (Trace,
-        // Betrachter) — nichts für die Konsole: die Schwarm-Ereignisse eines
-        // Schwarm-Work-Items kommen daneben schon als lesbare Tool-Zeile an.
+        EventData::Structured { kind, payload } if kind == agentkit::MODEL_FALLBACK => {
+            agentkit::model_fallback_line(payload)
+        }
+        // Other structured events stay in the trace. Swarm events already
+        // have a human-readable tool line.
         EventData::Structured { .. }
         | EventData::TokenUsage(_)
         | EventData::TextDelta(_)
@@ -2225,6 +2227,28 @@ fn format_agent_event(ev: &AgentEvent) -> Option<String> {
         | EventData::Done
         | EventData::None => None,
     }
+}
+
+#[test]
+fn work_steps_show_a_single_safe_line_for_a_model_switch() {
+    let switch = || WorkProgress::Agent {
+        item: "W-2".into(),
+        attempt: 1,
+        event: AgentEvent::structured(
+            agentkit::MODEL_FALLBACK,
+            json!({"model": "backup\u{1b}[2J\r\n\u{9b}"}),
+            -1,
+            "",
+        ),
+    };
+    let mut err = Vec::new();
+    render_progress(&mut err, switch(), false);
+    assert!(err.is_empty());
+    render_progress(&mut err, switch(), true);
+    assert_eq!(
+        String::from_utf8(err).unwrap(),
+        "  [W-2] Model overloaded, trying backup�[2J���\n"
+    );
 }
 
 /// Ein Satz dazu, wie viele Agenten der Plan beschäftigen kann — die Grundlage

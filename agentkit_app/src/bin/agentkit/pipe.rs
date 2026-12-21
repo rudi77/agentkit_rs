@@ -355,7 +355,7 @@ fn run_job(args: &Args, pal: Pal, task: &str, env: &JobEnv) -> JobResult {
                     }
                     // emit_single owns cached output even on a terminal.
                     renderer.quiet = true;
-                    let (_, result, _, _) = run_task(
+                    let (_, result, _, _, _) = run_task(
                         agent,
                         task,
                         &mut renderer,
@@ -406,7 +406,7 @@ fn run_job(args: &Args, pal: Pal, task: &str, env: &JobEnv) -> JobResult {
             .as_mut()
             .filter(|_| attempt < attempts)
             .map(agentkit::ManagedContext::defer_snapshot);
-        let (agent, final_, hard_error, usage) = run_task(
+        let (agent, final_, hard_error, usage, used_fallback) = run_task(
             agent,
             &prompt,
             &mut renderer,
@@ -422,6 +422,11 @@ fn run_job(args: &Args, pal: Pal, task: &str, env: &JobEnv) -> JobResult {
             }
         };
         total.add(&usage);
+        // A later step or JSON retry can depend on a fallback's answer.
+        // Such a job has no single model identity for the result cache.
+        if used_fallback {
+            cache_key = None;
+        }
         // Verbrauch auf stderr — stdout bleibt dem Resultat. `-p` schweigt
         // auch hier, wie beim übrigen Trace.
         if usage.total() > 0 && !args.print_mode && env.interactive {

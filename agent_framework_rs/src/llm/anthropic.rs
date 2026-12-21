@@ -56,6 +56,7 @@ const MAX_TOKENS_COMPLETE: u64 = 16_000;
 
 /// Anthropic-LLM über die Messages API.
 pub struct AnthropicLlm {
+    fallbacks: Vec<(String, Arc<dyn Llm>)>,
     url: String,
     api_key: String,
     model: String,
@@ -82,6 +83,7 @@ impl AnthropicLlm {
     /// Standard-Endpunkt `https://api.anthropic.com`.
     pub fn new(api_key: &str, model: &str) -> Self {
         AnthropicLlm {
+            fallbacks: Vec::new(),
             url: "https://api.anthropic.com/v1/messages".to_string(),
             api_key: api_key.to_string(),
             model: model.to_string(),
@@ -112,6 +114,21 @@ impl AnthropicLlm {
     /// Einschränkungen der API erfüllen (siehe [`crate::schema::native_compatible`]).
     pub fn with_output_schema(mut self, schema: Value) -> Self {
         self.output_format = Some(json!({"type": "json_schema", "schema": schema}));
+        self
+    }
+
+    pub(crate) fn with_env_fallbacks(mut self) -> Self {
+        let list = std::env::var("ANTHROPIC_FALLBACK_MODELS").unwrap_or_default();
+        for name in super::fallback_names(&self.model, &list) {
+            // Each model needs its own thinking-block replay cache.
+            let mut other = Self::new(&self.api_key, &name);
+            other.url.clone_from(&self.url);
+            other.effort.clone_from(&self.effort);
+            other.max_tokens = self.max_tokens;
+            other.output_format.clone_from(&self.output_format);
+            self.fallbacks
+                .push((format!("anthropic:{name}"), Arc::new(other)));
+        }
         self
     }
 
@@ -178,6 +195,10 @@ impl AnthropicLlm {
 }
 
 impl Llm for AnthropicLlm {
+    fn stream_fallbacks(&self) -> Vec<(String, Arc<dyn Llm>)> {
+        self.fallbacks.clone()
+    }
+
     fn cache_identity(&self) -> Option<String> {
         self.max_tokens.map(|n| json!([self.url, n]).to_string())
     }
@@ -226,11 +247,15 @@ impl Llm for AnthropicLlm {
             None,
             "message_stop",
             move |ev: Value| {
-                // Das Ende steht am Ereignistyp: `message_stop` oder ein Fehler.
                 let stop = ev["type"] == "message_stop";
                 match state.handle(&ev) {
                     Err(e) => SseStep::End {
-                        chunk: None,
+                        // A provider error can replace message_stop. Report
+                        // any usage first so it counts and pins the model.
+                        chunk: state.usage.map(|usage| Chunk {
+                            usage: Some(usage),
+                            ..Chunk::default()
+                        }),
                         error: Some(e),
                     },
                     Ok(chunk) if stop => SseStep::End { chunk, error: None },
@@ -521,7 +546,7 @@ struct StreamState {
     blocks: Vec<Value>,
     /// Die Teil-JSONs der `tool_use`-Blöcke, bis `content_block_stop` sie parst.
     partial_json: HashMap<usize, String>,
-    usage: Usage,
+    usage: Option<Usage>,
     stop_reason: Option<String>,
     stop_details: Value,
     replay: Arc<Mutex<HashMap<String, Value>>>,
@@ -549,7 +574,8 @@ impl StreamState {
     fn handle(&mut self, ev: &Value) -> Result<Option<Chunk>, String> {
         match ev["type"].as_str().unwrap_or("") {
             "message_start" => {
-                self.usage = usage_of(&ev["message"]["usage"]);
+                let usage = &ev["message"]["usage"];
+                self.usage = usage.is_object().then(|| usage_of(usage));
                 Ok(None)
             }
             "content_block_start" => {
@@ -629,7 +655,7 @@ impl StreamState {
             }
             "message_delta" => {
                 if let Some(out) = ev["usage"]["output_tokens"].as_u64() {
-                    self.usage.output_tokens = out;
+                    self.usage.get_or_insert_with(Usage::default).output_tokens = out;
                 }
                 if let Some(r) = ev["delta"]["stop_reason"].as_str() {
                     self.stop_reason = Some(r.to_string());
@@ -648,7 +674,7 @@ impl StreamState {
                 remember_blocks(&self.replay, self.prefix, &blocks);
                 Ok(Some(Chunk {
                     delta: Delta::default(),
-                    usage: Some(self.usage),
+                    usage: Some(self.usage.unwrap_or_default()),
                     truncated: self.stop_reason.as_deref() == Some("max_tokens"),
                 }))
             }
@@ -703,6 +729,53 @@ pub fn anthropic_from_env() -> Result<AnthropicLlm, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn overload_after_message_start_reports_usage_and_pins_the_primary() {
+        let busy = [
+            json!({"type":"message_start", "message":{"usage":{
+                "input_tokens":7, "cache_read_input_tokens":3, "output_tokens":1
+            }}}),
+            json!({"type":"error","error":{"type":"overloaded_error","message":"busy"}}),
+        ];
+        let sse = |events: &[Value]| {
+            events
+                .iter()
+                .map(|ev| format!("data: {ev}\n\n"))
+                .collect::<String>()
+        };
+        let (root, server) = crate::llm::test_server::serve(vec![
+            (200, "text/event-stream", sse(&busy)),
+            (
+                200,
+                "text/event-stream",
+                sse(&thinking_answer("sig", "done")),
+            ),
+        ]);
+        let mut llm = AnthropicLlm::new("k", "primary").with_base_url(root.trim_end_matches("/v1"));
+        let backup = Arc::new(crate::testing::FakeLlm::new(vec![]));
+        llm.fallbacks.push(("backup".into(), backup.clone()));
+        let mut agent = crate::Agent::builder(Arc::new(llm))
+            .retry_backoff_ms(0)
+            .build();
+        let mut total = Usage::default();
+        let answer = agent.run_with_events("task", None, |ev| {
+            if let crate::EventData::TokenUsage(usage) = ev.data {
+                total.add(&usage);
+            }
+        });
+        assert_eq!(
+            total,
+            Usage {
+                input_tokens: 10,
+                output_tokens: 1,
+                cached_input_tokens: 3
+            }
+        );
+        assert_eq!(backup.calls(), 0);
+        assert_eq!(answer, "done");
+        assert_eq!(server.join().unwrap().len(), 2);
+    }
 
     #[test]
     fn token_override_applies_to_stream_and_completion() {

@@ -316,6 +316,20 @@ fn wiederholbar(error: &str) -> bool {
     !matches!(code, Some(c) if (400..500).contains(&c) && c != 408 && c != 429)
 }
 
+/// Match status codes and provider error kinds, never a word in the request
+/// or in the free-form explanation of an unrelated failure.
+fn overloaded(error: &str) -> bool {
+    if let Some(status) = error.strip_prefix("HTTP ") {
+        return matches!(status.split([' ', ':', ',']).next(), Some("429" | "529"));
+    }
+    let kind = error
+        .strip_prefix("Fehler im Stream (")
+        .or_else(|| error.strip_prefix("Anthropic-Fehler ("))
+        .and_then(|s| s.split_once("): "))
+        .map_or(error, |(kind, _)| kind);
+    crate::llm::overload_kind(kind)
+}
+
 /// Did the connection itself fail (no HTTP spoken)?
 ///
 /// Reads the `"Netzwerkfehler"` prefix that `llm.rs::describe_transport` puts
@@ -1220,7 +1234,8 @@ impl Agent {
         }
 
         let request_messages: &[Value] = ctx_messages.as_deref().unwrap_or(&self.memory.messages);
-        let mut antwort = self.modell_fragen(request_messages, cancel, on_event);
+        let mut stream = StepStream::new(&self.llm);
+        let mut antwort = self.modell_fragen(&mut stream, request_messages, cancel, on_event);
         // The model refused the request as too big (HTTP 400): compact once,
         // ignoring the pause and the budget check, and ask again. Not with
         // ctxman: its GC owns the size of the history, and `request_messages`
@@ -1238,7 +1253,7 @@ impl Agent {
             if stopped(cancel) {
                 return Err(self.abbrechen("during emergency compaction".into(), &[], on_event));
             }
-            antwort = self.modell_fragen(&self.memory.messages, cancel, on_event);
+            antwort = self.modell_fragen(&mut stream, &self.memory.messages, cancel, on_event);
         }
         let antwort = match antwort {
             Ok(antwort) => antwort,
@@ -1287,18 +1302,12 @@ impl Agent {
         })
     }
 
-    /// Streamt eine Modell-Antwort; Text-Deltas gehen als Events hinaus, die
-    /// tool_calls werden rekonstruiert.
-    ///
-    /// Sowohl ein fehlgeschlagener Verbindungsaufbau als auch ein mitten im
-    /// Stream abgerissener Strom enden mit `Err` — beides ist ein Modell-/
-    /// Netzfehler, kein Ergebnis. Ein Abriss MITTEN im Stream wird vorher bis
-    /// zu [`MAX_STREAM_ABRISSE`]-mal wiederholt; eine Ablehnung (refusal) oder
-    /// ein Inhaltsfilter (content_filter) wäre beim nächsten Versuch dieselbe
-    /// und geht sofort durch. Der Teiltext im `Err` ist `Some` ⇔ der Fehler
-    /// kam MITTEN im Stream; er trägt den bis dahin gestreamten Text.
+    /// Stream one answer. A setup failure has no partial text. A broken
+    /// stream carries the text already shown, even when it is empty.
+    /// Once any chunk arrives, all retries stay on that model for this step.
     fn modell_fragen<F>(
         &self,
+        stream: &mut StepStream,
         messages: &[Value],
         cancel: Option<&Cancel>,
         on_event: &mut F,
@@ -1306,32 +1315,55 @@ impl Agent {
     where
         F: FnMut(AgentEvent),
     {
-        let mut abrisse = 0u32;
         loop {
+            let can_switch = !stream.started && stream.remaining.len() > 0;
             let versuch = self
-                .stream_with_retry(messages, cancel, on_event)
+                .stream_with_retry(
+                    stream.model.as_ref(),
+                    can_switch,
+                    messages,
+                    cancel,
+                    on_event,
+                )
                 .map_err(|e| (e, None))
                 .and_then(|s| {
-                    consume_stream(s, || stopped(cancel), on_event)
+                    consume_stream(s, &mut stream.started, || stopped(cancel), on_event)
                         .map_err(|(e, text)| (e, Some(text)))
                 });
             match versuch {
                 Ok(a) => return Ok(a),
                 Err((e, teiltext)) => {
+                    if !stream.started && overloaded(&e) && !stopped(cancel) {
+                        if let Some((label, next)) = stream.remaining.next() {
+                            stream.model = next.stream_snapshot().unwrap_or(next);
+                            stream.disconnects = 0;
+                            on_event(AgentEvent::structured(
+                                MODEL_FALLBACK,
+                                json!({"model": label}),
+                                -1,
+                                "",
+                            ));
+                            if stopped(cancel) {
+                                return Err((e, teiltext));
+                            }
+                            continue;
+                        }
+                    }
                     let nochmal = teiltext.is_some()
-                        && abrisse < MAX_STREAM_ABRISSE
+                        && stream.disconnects < MAX_STREAM_ABRISSE
                         && !e.contains("refusal")
                         && !e.contains("content_filter")
                         && warte_abbrechbar(
                             Duration::from_millis(
-                                self.retry_backoff_ms.saturating_mul(1u64 << abrisse),
+                                self.retry_backoff_ms
+                                    .saturating_mul(1u64 << stream.disconnects),
                             ),
                             cancel,
                         );
                     if !nochmal {
                         return Err((e, teiltext));
                     }
-                    abrisse += 1;
+                    stream.disconnects += 1;
                 }
             }
         }
@@ -1517,6 +1549,8 @@ impl Agent {
     /// `structured` event with `kind` [`CONNECT_RETRY`].
     fn stream_with_retry<F: FnMut(AgentEvent)>(
         &self,
+        model: &dyn Llm,
+        can_switch: bool,
         messages: &[Value],
         cancel: Option<&Cancel>,
         on_event: &mut F,
@@ -1586,7 +1620,7 @@ impl Agent {
                     return Err(last);
                 }
             }
-            match self.llm.stream(messages, tools) {
+            match model.stream(messages, tools) {
                 Ok(s) => return Ok(s),
                 // Ein 401 oder 400 ist beim nächsten Versuch dasselbe — warten
                 // verzögert nur die Fehlermeldung.
@@ -1598,6 +1632,9 @@ impl Agent {
                         if ms <= RETRY_AFTER_MAX_MS {
                             rate_limit_pause(ms);
                         }
+                    }
+                    if can_switch && overloaded(&e) {
+                        return Err(e);
                     }
                     last = e;
                     if !self.connect_retry_budget.is_zero()
@@ -1797,6 +1834,26 @@ fn inhalt_hash(text: &str) -> u64 {
     h.finish()
 }
 
+/// Emergency compaction changes the prompt, but continues the same answer.
+struct StepStream {
+    model: Arc<dyn Llm>,
+    remaining: std::vec::IntoIter<(String, Arc<dyn Llm>)>,
+    started: bool,
+    disconnects: u32,
+}
+
+impl StepStream {
+    fn new(primary: &Arc<dyn Llm>) -> Self {
+        let model = primary.stream_snapshot().unwrap_or_else(|| primary.clone());
+        Self {
+            remaining: model.stream_fallbacks().into_iter(),
+            model,
+            started: false,
+            disconnects: 0,
+        }
+    }
+}
+
 /// Was ein Lauf über seine Schritte hinweg mitführt. Jeder Lauf beginnt
 /// frisch (`drive_inner`).
 struct Laufstand {
@@ -1928,6 +1985,7 @@ struct Antwort {
 /// Incomplete calls must never run. A cooperative stop ends the stream normally.
 fn consume_stream<F: FnMut(AgentEvent)>(
     stream: ChunkStream,
+    started: &mut bool,
     mut should_stop: impl FnMut() -> bool,
     on_event: &mut F,
 ) -> Result<Antwort, (String, String)> {
@@ -1955,6 +2013,7 @@ fn consume_stream<F: FnMut(AgentEvent)>(
             Ok(chunk) => chunk,
             Err(e) => return Err((e, content)),
         };
+        *started = true;
         truncated |= abgeschnitten;
         if let Some(usage) = usage {
             input_tokens = Some(usage.input_tokens);

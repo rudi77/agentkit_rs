@@ -182,6 +182,8 @@ impl TokenBudget {
 
 /// Run a live or cached turn. A rejected prompt returns its reason in `Err`.
 /// `--each` supplies a shared cancel flag. Other runs install their own for Ctrl-C.
+/// The last flag records any model fallback, including in a helper whose
+/// output may have contributed to the answer.
 pub(super) fn run_task(
     agent: Agent,
     task: &str,
@@ -190,7 +192,7 @@ pub(super) fn run_task(
     source: TurnSource,
     budget: &TokenBudget,
     cancel: Option<&agentkit::Cancel>,
-) -> (Agent, Result<String, String>, bool, Usage) {
+) -> (Agent, Result<String, String>, bool, Usage, bool) {
     // Der Mitschnitt hängt am BUS, nicht an dieser Schleife: so landen auch
     // Nachzügler eines Sub-Agenten im Trace, die nach dem Abschluss-DONE
     // kommen und die Anzeige hier nicht mehr sieht.
@@ -224,6 +226,7 @@ pub(super) fn run_task(
     // Only the root DONE ends the display. Keep the spinner on the same
     // thread as the renderer so they never write over each other.
     let mut hard_error = false;
+    let mut used_fallback = false;
     // Summe über ALLE Agenten dieses Auftrags (Sub-Agenten, Schwarm) — bezahlt
     // wird jeder Call, also zählt auch jeder gegen `--token-limit`.
     let mut usage = Usage::default();
@@ -249,6 +252,10 @@ pub(super) fn run_task(
         }
         if ist_harter_fehler(&ev) {
             hard_error = true;
+        }
+        if matches!(&ev.data, EventData::Structured { kind, .. } if kind == agentkit::MODEL_FALLBACK)
+        {
+            used_fallback = true;
         }
         if let EventData::TokenUsage(u) = &ev.data {
             usage.add(u);
@@ -293,7 +300,7 @@ pub(super) fn run_task(
         // Ctrl-C am Prompt sofort beenden lassen.
         INT_COUNT.store(0, Ordering::SeqCst);
     }
-    (agent, final_, hard_error, usage)
+    (agent, final_, hard_error, usage, used_fallback)
 }
 
 /// Notnagel, wenn der Worker-Thread gestorben ist: der echte Agent ist mit ihm
