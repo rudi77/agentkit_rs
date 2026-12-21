@@ -173,6 +173,50 @@ window without durable facts may produce an empty fact list. The adapter
 rejects responses truncated at `max_tokens`. Both prompts receive the tool
 name when available, for example `[tool_call: run_shell]`.
 
+## Long sessions: render cost and snapshot growth
+
+Evicted and compacted segments keep their content (I3), so the snapshot carries the
+whole history. `tests/long_session.rs` drives a synthetic 500-turn coding session
+(one `read_file` round trip per turn, a user message every tenth and an assistant
+note every third turn, `tool_result` TTL 12, budget 16,000 tokens, Minor GC on Soft,
+Major GC on Hard) and measures per 100-turn window. Release build, one run of three
+(the others within ±20 % on times, identical on sizes):
+
+| Turn | Render median / p95 | GC median | Request max | Segments (live / ext. / evicted / compacted) | Snapshot | Save (serialize) | Dead content | Snapshot without it |
+|---:|---:|---:|---:|---|---:|---:|---:|---:|
+| 100 | 0.37 / 0.46 ms | 32 µs | 60 KB | 248 (33 / 2 / 129 / 84) | 450 KB | 0.8 ms | 268 KB | 177 KB |
+| 200 | 0.38 / 0.45 ms | 63 µs | 61 KB | 495 (34 / 2 / 291 / 168) | 901 KB | 1.5 ms | 573 KB | 317 KB |
+| 300 | 0.33 / 0.43 ms | 91 µs | 61 KB | 743 (34 / 2 / 455 / 252) | 1,352 KB | 2.5 ms | 879 KB | 458 KB |
+| 400 | 0.31 / 0.38 ms | 115 µs | 61 KB | 990 (33 / 2 / 618 / 337) | 1,803 KB | 2.8 ms | 1,184 KB | 597 KB |
+| 500 | 0.31 / 0.35 ms | 141 µs | 61 KB | 1,237 (34 / 2 / 780 / 421) | 2,254 KB | 3.7 ms | 1,489 KB | 737 KB |
+
+"Dead content" is the `content` of evicted and compacted segments; no ctxman path
+reads it again (render, ref expansion, compaction windows and the terminal promotion
+read only live and externalized segments). Loading the turn-500 snapshot (parse and
+restore) takes about 3 ms.
+
+Findings:
+
+- **Render cost does not grow with the history.** The request is bounded by the
+  budget (about 60 KB), and serializing it dominates; the planner's pass over all
+  segments does not show. Render time stayed flat from turn 100 to 500.
+- **The snapshot grows linearly**, about 4.5 KB per turn: 2.25 MB after 500 turns.
+  Two thirds of it is dead content; the rest is the metadata of retained segments
+  (about 600 bytes each in pretty JSON). Linear extrapolation: about 22 MB and
+  40 ms per save after 5,000 turns. agentkit saves once per run, not per model call.
+- **The Minor GC grows linearly** (32 µs to 141 µs) because it plans over all
+  segments, including evicted ones. Still negligible next to a model call.
+
+Recommendation: **keep retention as it is for now.** No measured cost justifies a
+semantic change at these sizes. If very long sessions make the snapshot a problem,
+dropping the content of evicted and compacted segments is the largest lever (−67 %
+here) and needs no snapshot migration: `content` is already optional, I2 constrains
+only live and externalized segments, and the test `dead_content_is_not_rendered`
+shows that a snapshot without that content loads and renders byte-identically. The
+cost is the audit trail of evicted content (I3). A cap on retained segments would also
+bound the metadata, but it changes what a snapshot can answer about the past and
+needs its own rule; decide that only if metadata growth becomes the problem.
+
 ## Tests
 
 ```
@@ -186,3 +230,7 @@ Pin gegen beide GC-Stufen, Units unter Eviction und Verdichtung, Watermark-Leite
 Snapshot-Neustart mit Blob, Page-Fault-Lebensverlängerung, `on_tool_removed`,
 Session-Isolation) — die anderen Suiten decken die Bausteine je für sich ab. Der Fehler, der
 die Polyglot-Tasks kostete, saß in keiner Einzelsuite, sondern dazwischen.
+
+`tests/long_session.rs` measures render cost and snapshot growth over 500 turns (see
+"Long sessions" above); its assertions pin only sizes and byte equality, never times.
+Print the numbers with `cargo test --release --test long_session -- --nocapture`.
