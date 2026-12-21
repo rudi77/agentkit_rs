@@ -78,6 +78,7 @@ jobs:
           - crate: agentkit_work
             tests: |
               --locked
+              --locked --features sandbox
             builds: |
               --locked --features "openai ctxman"
             clippy_args: |
