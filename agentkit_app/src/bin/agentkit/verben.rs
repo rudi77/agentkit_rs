@@ -333,7 +333,7 @@ pub(super) fn run_packages_cmd(kind: Kind, rest: &[String]) -> std::io::Result<(
     #[cfg(not(feature = "upgrade"))]
     let net: Option<&dyn agentkit_app::upgrade::Netz> = None;
     let root = agentkit::config_dir();
-    match agentkit_app::packages::dispatch(kind, rest, root.as_deref(), net) {
+    match agentkit_app::packages::dispatch_with_network(kind, rest, root.as_deref(), net) {
         Ok(out) => {
             println!("{out}");
             Ok(())
