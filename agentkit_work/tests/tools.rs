@@ -120,6 +120,15 @@ fn alle_drei_tools_sind_nach_dem_registrieren_da() {
 }
 
 #[test]
+fn work_add_item_runs_in_call_order() {
+    let dir = tmp_dir("sequential");
+    let (_, tools, _) = registry(&dir);
+    assert!(tools.is_sequential("work_add_item"));
+    assert!(!tools.is_sequential("work_artifact"));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
 fn kein_tool_hat_ein_identitaets_argument() {
     let dir = tmp_dir("keine_identitaet");
     // MIT Gateway, damit auch 'work_claim' in der Prüfung steckt — sonst
