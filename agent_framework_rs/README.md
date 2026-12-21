@@ -1518,8 +1518,17 @@ already have had an effect. The tool list stays as loaded at connect: a tool the
 restarted server no longer offers, or offers with other annotations (`readOnlyHint`,
 `destructiveHint`, ...) or another input schema, returns an error naming server and
 tool, because dry run and read-only roles were decided from the old definition.
-`serverInfo` and `capabilities` on `MCPClient` stay those of the first handshake. URL
-servers (Streamable HTTP) are not reconnected: an expired HTTP session is not renewed.
+`serverInfo` and `capabilities` on `MCPClient` stay those of the first handshake.
+
+A URL server (Streamable HTTP) that ended its session, signalled by `404 Not Found` to
+a request that carried its `Mcp-Session-Id`, gets a new session the same way: the next
+call to one of its tools first runs a fresh `initialize` on the same URL with the same
+headers. The call that got the `404` returns an error and is never sent again. No
+approval is asked, since no local code runs. The bound (three new sessions per server
+and session), the fixed tool list and the cancel behaviour are those of a stdio restart.
+Any other HTTP error, and a `404` without a session id, stays a plain error of that call.
+Redirects are still not followed, and errors carry only the status, never the URL or the
+server's error page.
 
 A server whose first connect failed (command missing, crash or timeout in the handshake)
 has no tool list, so no call can reach it and no call starts it. It connects again in
