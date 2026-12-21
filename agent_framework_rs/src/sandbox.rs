@@ -373,6 +373,15 @@ mod tests {
         let mut cmd = Command::new("true");
         let roots = Roots::default();
         assert_eq!(roots.restrict(&mut cmd, &[]).unwrap_err(), e);
+    }
+
+    /// `restrict_command` (used for `agentkit work` verification commands)
+    /// fails the same way where the sandbox cannot be enforced.
+    #[cfg(not(all(target_os = "linux", feature = "sandbox")))]
+    #[test]
+    fn restrict_command_without_landlock_is_the_same_error() {
+        let e = check().unwrap_err();
+        let mut cmd = Command::new("true");
         let ws = std::env::temp_dir();
         assert_eq!(restrict_command(&mut cmd, &ws).unwrap_err(), e);
     }
