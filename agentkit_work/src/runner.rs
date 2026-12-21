@@ -1093,6 +1093,12 @@ struct ActiveGitAttempt {
     workspace: String,
     branch: String,
     start_point: String,
+    /// What the verifier's diff compares the branch with: the base revision
+    /// with the finished predecessors merged in. Unlike `start_point` it
+    /// stays there on a retry, so a rejected attempt's commit, still on the
+    /// branch and merged with it later, stays in the diff
+    /// ([`item_diff_base`]).
+    diff_base: String,
 }
 
 impl GitAttemptCtx {
@@ -1151,6 +1157,7 @@ impl GitAttemptCtx {
             workspace: agent_workspace.to_string_lossy().to_string(),
             branch,
             start_point: start_point.to_string(),
+            diff_base: start_point.to_string(),
         };
         let dependencies = dependency_branches(state, item, project_id);
         for (dep_id, dep_branch) in &dependencies {
@@ -1187,6 +1194,8 @@ impl GitAttemptCtx {
         if !dependencies.is_empty() {
             active.start_point =
                 crate::git::current_commit(&active.workspace).map_err(WorkError::Invalid)?;
+            active.diff_base = item_diff_base(state, &item.id, &active.workspace)
+                .unwrap_or_else(|| active.start_point.clone());
         }
         Ok(Ok(GitAttemptCtx::Active(active)))
     }
@@ -1213,11 +1222,16 @@ impl GitAttemptCtx {
 
     /// The command that shows what this item's branch changes against its
     /// starting point (the base revision with the finished predecessors
-    /// merged in), so the predecessors' own changes stay out. `None` without
-    /// Git isolation.
+    /// merged in), so the predecessors' own changes stay out. The branch is
+    /// named in full (`refs/heads/…`), so a tag of the same name cannot
+    /// stand in for it; diff drivers and textconv filters stay off as in
+    /// [`crate::git::diff`]. `None` without Git isolation.
     fn diff_command(&self) -> Option<String> {
         match self {
-            GitAttemptCtx::Active(a) => Some(format!("git diff {} {}", a.start_point, a.branch)),
+            GitAttemptCtx::Active(a) => Some(format!(
+                "git diff --no-ext-diff --no-textconv {} refs/heads/{}",
+                a.diff_base, a.branch
+            )),
             GitAttemptCtx::Inactive => None,
         }
     }
@@ -1235,8 +1249,13 @@ impl GitAttemptCtx {
         };
         let command = self.diff_command()?;
         Some(
-            match crate::git::diff(&a.workspace, &a.start_point, &a.branch) {
-                Ok(text) => format_review_diff(&command, &text),
+            match crate::git::diff(
+                &a.workspace,
+                &a.diff_base,
+                &format!("refs/heads/{}", a.branch),
+                REVIEW_DIFF_MAX_BYTES,
+            ) {
+                Ok((text, cut)) => format_review_diff(&command, &text, cut),
                 Err(e) => format!(
                     "The diff of branch `{}` is not available: {e}. Judge the result from the \
                      artifacts.\n",
@@ -1297,8 +1316,9 @@ const REVIEW_DIFF_MAX_BYTES: usize = 32 * 1024;
 
 /// Formats the diff of an item branch for a verifier: the command that made
 /// it, then the text in a fenced block, cut at a line end below
-/// [`REVIEW_DIFF_MAX_BYTES`].
-fn format_review_diff(command: &str, diff: &str) -> String {
+/// [`REVIEW_DIFF_MAX_BYTES`]. `cut`: Git's output was already cut when read
+/// ([`crate::git::diff`]).
+fn format_review_diff(command: &str, diff: &str, cut: bool) -> String {
     if diff.trim().is_empty() {
         return format!(
             "`{command}` is empty: the item branch changes no tracked file against its \
@@ -1315,16 +1335,33 @@ fn format_review_diff(command: &str, diff: &str) -> String {
          branches of finished predecessors merged in):\n\n{fence}diff\n{}\n{fence}\n",
         shown.trim_end_matches('\n')
     );
-    if shown.len() < diff.len() {
+    if cut || shown.len() < diff.len() {
         writeln!(
             out,
-            "\nThe diff is cut: {} of {} bytes shown. The full diff is `{command}`.",
-            shown.len(),
-            diff.len()
+            "\nThe diff is cut after {} bytes. The full diff is `{command}`.",
+            shown.len()
         )
         .unwrap();
     }
     out
+}
+
+/// The commit the item's diff starts from when it has predecessors: the
+/// parent of the item's first commit, journaled as a `GitCommit` artifact
+/// by an earlier attempt. That commit was made on the state right after the
+/// predecessor merges, and a retry's merges are no-ops, so its parent is the
+/// starting point of every attempt. `None` when no earlier attempt
+/// committed (then the current commit after the merges is that point) or
+/// Git no longer knows the commit.
+fn item_diff_base(state: &WorkState, item_id: &WorkItemId, workspace: &str) -> Option<String> {
+    let first = state
+        .artifacts
+        .values()
+        .filter(|a| &a.work_item_id == item_id && a.kind == ArtifactKind::GitCommit)
+        .filter_map(|a| a.commit_id.as_deref().map(|c| (id_order(&a.id), c)))
+        .min_by_key(|(order, _)| *order)?
+        .1;
+    crate::git::parent_commit(workspace, first).ok()
 }
 
 /// The longest prefix of `text` up to `max` bytes that ends at a line end;
@@ -2067,8 +2104,8 @@ fn record_success(
                 .map(|command| format!(" Changes: '{command}'."))
                 .unwrap_or_default();
             on_progress(WorkProgress::Note(format!(
-                "Item '{}': Versuch erfolgreich, wartet jetzt auf manuelle Freigabe \
-                 ('agentkit work approve|reject {} -p <projekt-id>').{changes}",
+                "Item '{}': attempt succeeded, now waiting for manual approval \
+                 ('agentkit work approve|reject {} -p <project-id>').{changes}",
                 meta.item_id, meta.item_id
             )));
             Ok(AttemptOutcome::AwaitingVerification)
@@ -2999,17 +3036,20 @@ mod tests {
     fn review_diff_is_cut_at_a_line_end_over_the_cap() {
         let line = "+0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcde\n";
         let big = line.repeat(REVIEW_DIFF_MAX_BYTES / line.len() + 10);
-        let out = format_review_diff("git diff a b", &big);
+        let out = format_review_diff("git diff a b", &big, false);
         let shown = truncate_at_line(&big, REVIEW_DIFF_MAX_BYTES);
         assert!(shown.len() <= REVIEW_DIFF_MAX_BYTES);
         assert!(shown.ends_with('\n'), "cut inside a line");
         assert!(
-            out.contains(&format!("{} of {} bytes shown", shown.len(), big.len())),
+            out.contains(&format!("cut after {} bytes", shown.len())),
             "{out}"
         );
         assert!(out.contains("The full diff is `git diff a b`."));
 
-        let small = format_review_diff("git diff a b", "+one line\n");
+        let small = format_review_diff("git diff a b", "+one line\n", false);
+        assert!(!small.contains("cut"), "{small}");
+        let cut_by_git = format_review_diff("git diff a b", "+one line\n", true);
+        assert!(cut_by_git.contains("cut after 10 bytes"), "{cut_by_git}");
         assert!(small.contains("+one line"));
         assert!(!small.contains("cut"), "{small}");
     }
@@ -3027,11 +3067,11 @@ mod tests {
     /// block early; an empty diff says so instead of an empty block.
     #[test]
     fn review_diff_fence_outlasts_backticks_and_empty_diff_is_named() {
-        let out = format_review_diff("git diff a b", "+```rust\n+fn x() {}\n+```\n");
+        let out = format_review_diff("git diff a b", "+```rust\n+fn x() {}\n+```\n", false);
         assert!(out.contains("````diff\n"), "{out}");
         assert!(out.trim_end().ends_with("````"), "{out}");
 
-        let empty = format_review_diff("git diff a b", "");
+        let empty = format_review_diff("git diff a b", "", false);
         assert!(empty.contains("is empty"), "{empty}");
         assert!(!empty.contains("```"));
     }

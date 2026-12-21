@@ -84,6 +84,16 @@ fn setup(store: &WorkStore, base_revision: Option<&str>, git_isolation: bool) {
 }
 
 fn add(store: &WorkStore, id: &str, deps: &[&str], policy: VerificationPolicy) {
+    add_with_attempts(store, id, deps, policy, 1);
+}
+
+fn add_with_attempts(
+    store: &WorkStore,
+    id: &str,
+    deps: &[&str],
+    policy: VerificationPolicy,
+    max_attempts: u32,
+) {
     store
         .submit(WorkEvent::WorkItemCreated {
             item: WorkItem {
@@ -103,7 +113,7 @@ fn add(store: &WorkStore, id: &str, deps: &[&str], policy: VerificationPolicy) {
                 claims_promoted: false,
                 executor: ExecutorKind::SingleAgent,
                 attempt_count: 0,
-                max_attempts: 1,
+                max_attempts,
                 updated_at_ms: 0,
             },
         })
@@ -120,13 +130,17 @@ fn cfg(workspace: &Path) -> RunnerConfig {
     }
 }
 
-/// Each implementation item writes its file (`files`) and submits. A review
-/// item records whether the reviewed file is in its workspace and fails, so
-/// the run ends. Every peer review records its prompt and approves.
+/// Each implementation item writes its file (`files`) and submits; a later
+/// attempt of the same item writes `retry.txt` instead. A review item
+/// records whether the reviewed file is in its workspace and fails, so the
+/// run ends. Every peer review records its prompt; the first
+/// `peer_rejections` reject, the rest approve.
 struct Writer {
     files: HashMap<&'static str, (&'static str, &'static str)>,
     review_sees_file: Mutex<Vec<bool>>,
     peer_prompts: Mutex<Vec<String>>,
+    attempts: Mutex<HashMap<String, usize>>,
+    peer_rejections: Mutex<usize>,
 }
 
 impl Writer {
@@ -138,6 +152,8 @@ impl Writer {
                 .collect(),
             review_sees_file: Mutex::new(Vec::new()),
             peer_prompts: Mutex::new(Vec::new()),
+            attempts: Mutex::new(HashMap::new()),
+            peer_rejections: Mutex::new(0),
         }
     }
 }
@@ -158,7 +174,17 @@ impl AgentExecutor for Writer {
                 .push(ws.join("feature.txt").exists());
             return Err("review ends here".to_string());
         }
-        let (file, content) = self.files[pkg.item.id.as_str()];
+        let earlier = {
+            let mut attempts = self.attempts.lock().unwrap();
+            let n = attempts.entry(pkg.item.id.clone()).or_insert(0);
+            *n += 1;
+            *n - 1
+        };
+        let (file, content) = if earlier == 0 {
+            self.files[pkg.item.id.as_str()]
+        } else {
+            ("retry.txt", "from the retry\n")
+        };
         std::fs::write(ws.join(file), content).unwrap();
         *ctx.submission.lock().unwrap() = Some(WorkSubmission {
             summary: format!("{file} written."),
@@ -173,7 +199,17 @@ impl AgentExecutor for Writer {
         _on_event: &mut dyn FnMut(&AgentEvent),
     ) -> Result<String, String> {
         self.peer_prompts.lock().unwrap().push(req.prompt.clone());
-        Ok("Looks right.\nVERDICT: APPROVED".to_string())
+        let reject = {
+            let mut left = self.peer_rejections.lock().unwrap();
+            let reject = *left > 0;
+            *left = left.saturating_sub(1);
+            reject
+        };
+        Ok(if reject {
+            "Not yet.\nVERDICT: REJECTED".to_string()
+        } else {
+            "Looks right.\nVERDICT: APPROVED".to_string()
+        })
     }
 }
 
@@ -217,7 +253,9 @@ fn independent_review_item_gets_the_diff_of_the_item_branch() {
     );
     assert!(d.contains("feature.txt"), "file name missing:\n{d}");
     assert!(
-        d.contains(&format!("git diff {base} work/demo/W-1")),
+        d.contains(&format!(
+            "git diff --no-ext-diff --no-textconv {base} refs/heads/work/demo/W-1"
+        )),
         "diff command missing:\n{d}"
     );
     assert!(
@@ -250,7 +288,12 @@ fn peer_review_brief_gets_the_diff_under_git_isolation() {
     let p = &prompts[0];
     assert!(p.contains("## Changes of this attempt"), "{p}");
     assert!(p.contains("+peer reviewed line"), "{p}");
-    assert!(p.contains(&format!("git diff {base} work/demo/W-1")), "{p}");
+    assert!(
+        p.contains(&format!(
+            "git diff --no-ext-diff --no-textconv {base} refs/heads/work/demo/W-1"
+        )),
+        "{p}"
+    );
     std::fs::remove_dir_all(&dir).ok();
 }
 
@@ -278,7 +321,9 @@ fn diff_leaves_out_the_changes_of_predecessors() {
     assert!(p.contains("+from the reviewed item"), "{p}");
     assert!(!p.contains("from the predecessor"), "{p}");
     assert!(
-        p.contains(&format!("git diff {w1_tip} work/demo/W-2")),
+        p.contains(&format!(
+            "git diff --no-ext-diff --no-textconv {w1_tip} refs/heads/work/demo/W-2"
+        )),
         "the starting point is the predecessor's tip:\n{p}"
     );
     std::fs::remove_dir_all(&dir).ok();
@@ -297,7 +342,8 @@ fn human_approval_note_names_the_diff_command() {
     let (reason, notes) = run(&store, &executor, &dir);
 
     assert_eq!(reason, CompletionReason::AwaitingVerification);
-    let expected = format!("Changes: 'git diff {base} work/demo/W-1'");
+    let expected =
+        format!("Changes: 'git diff --no-ext-diff --no-textconv {base} refs/heads/work/demo/W-1'");
     assert!(
         notes.iter().any(|n| n.contains(&expected)),
         "note with '{expected}' missing: {notes:?}"
@@ -321,5 +367,67 @@ fn without_git_isolation_the_brief_has_no_diff_section() {
     let prompts = executor.peer_prompts.lock().unwrap();
     assert!(!prompts[0].contains("## Changes of this attempt"));
     assert!(notes.iter().all(|n| !n.contains("git diff")));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A rejected attempt's commit stays on the branch and is merged with it
+/// later. With predecessors, the retry's diff still starts after their
+/// merge, so the reviewer of the retry sees the rejected attempt's change
+/// too, not only the retry's own.
+#[test]
+fn retry_diff_after_predecessors_keeps_the_rejected_attempts_change() {
+    let (dir, base) = git_repo("retry");
+    let store = Arc::new(WorkStore::in_memory());
+    setup(&store, Some(&base), true);
+    add(&store, "W-1", &[], VerificationPolicy::None);
+    add_with_attempts(&store, "W-2", &["W-1"], VerificationPolicy::PeerReview, 2);
+    let executor = Writer::new(&[
+        ("W-1", "first.txt", "from the predecessor\n"),
+        ("W-2", "second.txt", "from the rejected attempt\n"),
+    ]);
+    *executor.peer_rejections.lock().unwrap() = 1;
+
+    let (reason, _) = run(&store, &executor, &dir);
+
+    assert_eq!(reason, CompletionReason::AllItemsDone);
+    let w1_tip = git(&dir, &["rev-parse", "work/demo/W-1"]);
+    let prompts = executor.peer_prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 2, "one rejected, one approved review");
+    let retry = &prompts[1];
+    assert!(retry.contains("+from the retry"), "{retry}");
+    assert!(
+        retry.contains("+from the rejected attempt"),
+        "the rejected attempt's commit is still on the branch:\n{retry}"
+    );
+    assert!(!retry.contains("from the predecessor"), "{retry}");
+    assert!(
+        retry.contains(&format!(
+            "git diff --no-ext-diff --no-textconv {w1_tip} refs/heads/work/demo/W-2"
+        )),
+        "{retry}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A tag named like the item branch does not stand in for the branch: the
+/// diff names the branch in full.
+#[test]
+fn a_tag_named_like_the_item_branch_does_not_replace_it() {
+    let (dir, base) = git_repo("tag");
+    git(&dir, &["tag", "work/demo/W-1", &base]);
+    let store = Arc::new(WorkStore::in_memory());
+    setup(&store, Some(&base), true);
+    add(&store, "W-1", &[], VerificationPolicy::PeerReview);
+    let executor = Writer::new(&[("W-1", "feature.txt", "on the branch, not the tag\n")]);
+
+    run(&store, &executor, &dir);
+
+    let prompts = executor.peer_prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 1);
+    assert!(
+        prompts[0].contains("+on the branch, not the tag"),
+        "{}",
+        prompts[0]
+    );
     std::fs::remove_dir_all(&dir).ok();
 }

@@ -445,10 +445,15 @@ pub enum VerificationPolicy {
   with the branches of finished predecessors merged in, so their changes stay out), with a
   `--stat` summary first: the independent review item in its description, because it runs in
   the operator's workspace, where the branch is not checked out; the peer reviewer in its brief,
-  next to the worktree it reads. The diff is cut at a line end after 32 KiB
-  (`REVIEW_DIFF_MAX_BYTES`, `runner.rs`); the cut names the `git diff` command for the full
-  diff. A `git diff` that fails leaves a note in the brief instead of failing the attempt. For
-  `HumanApproval` the waiting note names the same `git diff <start> <branch>` command. No extra
+  next to the worktree it reads. On a retry the starting point stays the same: a rejected
+  attempt's commit stays on the branch and is merged with it, so the retry's diff shows it too
+  (with predecessors the starting point is the parent of the item's first journaled commit).
+  Git's output is read only up to 32 KiB (`REVIEW_DIFF_MAX_BYTES`, `runner.rs`) and cut at a
+  line end; the cut names the `git diff` command for the full diff. The branch is named as
+  `refs/heads/<branch>`, so a tag of the same name cannot stand in for it, and diff drivers and
+  textconv filters stay off. A `git diff` that fails leaves a note in the brief instead of
+  failing the attempt. For `HumanApproval` the waiting note names the same
+  `git diff --no-ext-diff --no-textconv <start> refs/heads/<branch>` command. No extra
   worktree is created for this: the diff is text in the brief, so there is nothing to clean up.
   Without Git isolation nothing changes: the verifier reads the shared workspace, which holds
   the changes. The branch of a `GitCommit` artifact is no longer listed among the files the
@@ -1173,8 +1178,9 @@ Prüfkommandos des Modells, Schutz von Journal und Sperre, Submission vor Sentin
 in `work_add_item` und die Absturzfälle des Journals.
 `review_diff.rs` describes what a verifier sees under Git isolation, on real repositories: the
 independent review item and the peer reviewer get the item diff, the diff leaves out the
-predecessors' changes, the human approval note names the diff command, and without Git isolation
-there is no diff section.
+predecessors' changes but keeps a rejected attempt's change on a retry, a tag named like the
+branch does not replace it, the human approval note names the diff command, and without Git
+isolation there is no diff section.
 
 `git.rs` hat eigene Unit-Tests (legen ein echtes `git init`-Repo in einem Temp-Verzeichnis an,
 committen mit der Laufzeit-Identität, mergen und lassen Merges bewusst konfliktieren) — offline
