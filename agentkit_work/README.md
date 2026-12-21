@@ -1028,15 +1028,19 @@ behaviour the decision on #93 did not enable.
 **Resume one project.** Create the project once by hand; every tick continues it:
 
 ```bash
-agentkit work create --title "Nightly audit" --objective "…"   # once; prints the id, e.g. nightly-audit
-agentkit work run nightly-audit -y                             # on every tick
+# once; prints the id, e.g. nightly-audit
+agentkit work create --title "Nightly audit" --objective "…" --max-steps 40 --max-attempts 2
+# on every tick
+agentkit work run nightly-audit -y --provider openai
 ```
 
 Each start first recovers what a crashed or killed process left behind (expired leases, pending
 promotions, a stranded item branch), then works on. A run that is already finished or blocked ends
-again at once with the same result. The `--max-wall-time` budget counts from the run's first
-start, not from the tick; once it is used up, every tick ends with `budget` until you raise it with
-`agentkit work budget <id> --max-wall-time …`.
+again at once with the same result. Do not bound this pattern with `--max-wall-time`: its clock
+starts at `work create` and counts calendar time, including the hours between ticks. A project
+created at noon with `--max-wall-time 3600` has no budget left at its first tick at 02:00, and
+every tick ends with `budget_exceeded` until you raise it with
+`agentkit work budget <id> --max-wall-time …`. Use `--max-steps` and `--max-attempts` instead.
 
 **New project per tick.** `work create` prints only the project id on stdout (with
 `--format json`: `{"project_id":…,"run_id":"R-1","dir":…}`). An id already taken gets a suffix
@@ -1049,14 +1053,24 @@ stay until you delete them.
 set -eu
 cd /path/to/repo
 id=$(agentkit work create --title "Nightly audit" --objective "…" --max-wall-time 3600)
-exec agentkit work run "$id" -y </dev/null
+exec agentkit work run "$id" -y --provider openai </dev/null
 ```
 
 ### Rules for unattended runs
 
 - **`-y` is required.** Nobody is there to answer an approval prompt. `-y` approves every shell
   command of the item agents, so run the job in a checkout that exists for it, and bound it with a
-  budget (`--max-wall-time`, `--max-attempts`, `--max-items` on `create`, or `work budget` later).
+  budget (`--max-steps`, `--max-attempts`, `--max-items`, `--max-wall-time` on `create`, or
+  `work budget` later).
+- **The budget is not a hard time limit.** `--max-wall-time` is checked before each attempt starts;
+  an attempt that is already running is not stopped when the budget runs out (only swarm items get
+  the remaining time as their own limit). `--max-steps` bounds the steps of one attempt, but not a
+  single tool call or model call that hangs. Keep a generous time limit at the scheduler as a
+  backstop; each recipe below shows one.
+- **Name the provider.** Pass `--provider <name>` (or set `AGENTKIT_PROVIDER`). With the default
+  `auto`, an account without keys silently falls back to demo mode: scripted answers, no real
+  model, and an item can still end up completed. Only a named provider that is not set up stops
+  the run with exit code `3`.
 - **Working directory = the workspace.** The project lives under `<workspace>/.agentkit/work/<id>/`
   and `work run` looks for it relative to the working directory (or `-w <workspace>`). A `.env` is
   read from the working directory too.
@@ -1071,7 +1085,8 @@ exec agentkit work run "$id" -y </dev/null
 - **Stop with SIGINT, not SIGTERM.** agentkit treats SIGINT (Ctrl-C) as a clean stop: running
   attempts are journaled as interrupted and `work.lock` is released. SIGTERM, SIGKILL and
   "end task" stop the process without cleanup and leave `work.lock` behind, so the next tick fails
-  until someone removes it.
+  until someone removes it. Send SIGINT once: a second SIGINT ends the process at once with exit
+  code `130`, again without cleanup.
 
 ### Overlap and exit codes
 
@@ -1088,24 +1103,35 @@ For the same reason there is no separate exit code for "locked". Exit codes of `
 
 | Code | Meaning |
 |---|---|
-| `0` | every item is done |
-| `1` | anything else: blocked, budget used up, waiting for `work approve`, stopped with SIGINT, project locked, other errors |
-| `3` | the model provider is not set up (before the project is touched) |
+| `0` | the run is finished: every item reached an end state and at least one work item completed |
+| `1` | anything else: blocked, budget used up, waiting for `work approve`, stopped with SIGINT, project locked, unknown `--provider` value, other errors |
+| `3` | the provider named with `--provider` or `AGENTKIT_PROVIDER` is not set up (checked before the project is touched; not raised with `auto`, see "Name the provider") |
+| `130` | a second SIGINT ended the process without cleanup; `work.lock` stays behind |
 
 A scheduler that alerts on a non-zero exit therefore also alerts when a run waits for a person,
 which is intended.
+
+Exit code `0` does not mean that every item succeeded: items whose attempts ran out are `failed`,
+and the run still counts as finished as long as another item completed. The output lists them
+(`Endgültig gescheitert: …`, with `--format json` the `failed` array); a job that must notice
+them checks that list or `agentkit work items <id>`.
 
 ### cron
 
 ```cron
 # m h dom mon dow  command
-0 2 * * *  cd /path/to/repo && flock -n -E 0 /tmp/agentkit-nightly-audit.lock /usr/local/bin/agentkit work run nightly-audit -y </dev/null >>/path/to/logs/nightly-audit.log 2>&1
+0 2 * * *  cd /path/to/repo && flock -n -E 0 .agentkit/nightly-audit.cron.lock timeout --foreground -s INT -k 10m 6h /usr/local/bin/agentkit work run nightly-audit -y --provider openai </dev/null >>/path/to/logs/nightly-audit.log 2>&1
 ```
 
 cron starts the next tick even if the previous one still runs; `flock -n` skips it instead, and
-`-E 0` makes that skip exit with `0`, so it does not look like a failure. cron has a short `PATH`,
-hence the full path of the binary. A tick missed while the machine was off is not caught up (use
-`anacron` or a systemd timer for that).
+`-E 0` makes that skip exit with `0`, so it does not look like a failure. The lock file lies in the
+workspace, not in a shared directory such as `/tmp`, so another job or user with the same recipe
+cannot hold it and silently skip this one. `timeout` is the backstop: after 6 hours it sends SIGINT
+(a clean stop), and SIGKILL 10 minutes later if the process is still there (then `work.lock` stays
+behind and the next tick fails with an alert). `--foreground` sends the signal to agentkit only,
+not to a verification command it is running, which would otherwise fail and use up an attempt.
+cron has a short `PATH`, hence the full path of the binary. A tick missed while the machine was
+off is not caught up (use `anacron` or a systemd timer for that).
 
 ### systemd service and timer
 
@@ -1121,10 +1147,14 @@ Description=agentkit work run nightly-audit
 [Service]
 Type=oneshot
 WorkingDirectory=%h/path/to/repo
-ExecStart=%h/.local/bin/agentkit work run nightly-audit -y
-# Clean stop, see "Stop with SIGINT" above.
+ExecStart=%h/.local/bin/agentkit work run nightly-audit -y --provider openai
+# Clean stop, see "Stop with SIGINT" above. `mixed` sends SIGINT only to agentkit,
+# not to a verification command it is running; SIGKILL after the timeout goes to all.
 KillSignal=SIGINT
+KillMode=mixed
 TimeoutStopSec=10min
+# Backstop for an attempt that hangs; stops the run like `systemctl stop`.
+RuntimeMaxSec=6h
 ```
 
 `agentkit-nightly-audit.timer`:
@@ -1152,7 +1182,8 @@ loginctl enable-linger "$USER"                        # run even when the user i
 
 The timer does not start the service again while it is still active, so ticks never overlap. Use
 `TimeoutStopSec` to give running attempts time to end; after it, systemd sends SIGKILL and
-`work.lock` stays behind. Limit the run time with the work budget rather than `RuntimeMaxSec=`.
+`work.lock` stays behind. `RuntimeMaxSec=` stops the service with the same `KillSignal`, so set it
+well above the time a normal run needs.
 
 ### Windows Task Scheduler
 
@@ -1160,25 +1191,27 @@ PowerShell:
 
 ```powershell
 $action   = New-ScheduledTaskAction -Execute "C:\path\to\agentkit.exe" `
-              -Argument "work run nightly-audit -y" -WorkingDirectory "C:\path\to\repo"
+              -Argument "work run nightly-audit -y --provider openai" -WorkingDirectory "C:\path\to\repo"
 $trigger  = New-ScheduledTaskTrigger -Daily -At 2am
 $settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew `
-              -ExecutionTimeLimit (New-TimeSpan -Seconds 0)
+              -ExecutionTimeLimit (New-TimeSpan -Hours 12)
 Register-ScheduledTask -TaskName "agentkit nightly-audit" -Action $action -Trigger $trigger -Settings $settings
 ```
 
 Or as one `schtasks` line (no catch-up of a missed tick; the default 72-hour limit applies):
 
 ```bat
-schtasks /Create /TN "agentkit nightly-audit" /SC DAILY /ST 02:00 /TR "cmd /c cd /d C:\path\to\repo && C:\path\to\agentkit.exe work run nightly-audit -y >> C:\path\to\logs\nightly-audit.log 2>&1"
+schtasks /Create /TN "agentkit nightly-audit" /SC DAILY /ST 02:00 /TR "cmd /c cd /d C:\path\to\repo && C:\path\to\agentkit.exe work run nightly-audit -y --provider openai >> C:\path\to\logs\nightly-audit.log 2>&1"
 ```
 
 `-MultipleInstances IgnoreNew` (also the `schtasks` default) skips a tick while the last one still
-runs; `-StartWhenAvailable` catches up a missed one. `-ExecutionTimeLimit` of zero turns off the
-time limit, because the scheduler ends an overrunning task without cleanup; bound the run with the
-work budget instead. Registered like this, the task runs only while the user is logged on; to run
-it without a logon, register it with the account's credentials (`-User`/`-Password`) and start it
-once by hand (`Start-ScheduledTask`) to check that it finds the config.
+runs; `-StartWhenAvailable` catches up a missed one. `-ExecutionTimeLimit` is the backstop for an
+attempt that hangs: without it, `IgnoreNew` would skip every later tick for as long as the hung
+run lives. The scheduler ends an overrunning task without cleanup, so `work.lock` stays behind and
+the next tick fails with exit code `1`; set the limit well above the time a normal run needs.
+Registered like this, the task runs only while the user is logged on; to run it without a logon,
+register it with the account's credentials (`-User`/`-Password`) and start it once by hand
+(`Start-ScheduledTask`) to check that it finds the config.
 
 ## Grenzen des heutigen Stands
 
