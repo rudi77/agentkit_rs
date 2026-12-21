@@ -180,8 +180,11 @@ mod tests {
 
     /// The window of `transcript_view` shows exactly the rows the whole
     /// paragraph (banner plus transcript) shows at the same scroll offset.
+    /// The expected scroll position is derived from the state before the call,
+    /// not read back from `app.scroll`, so a wrong clamp in `transcript_view`
+    /// cannot hide itself.
     fn assert_window_matches_full(app: &mut App, w: u16, h: u16) {
-        let view = transcript_view(app, w, h);
+        let (follow, requested) = (app.follow, app.scroll);
         let mut all = banner_lines(app, w);
         let source = if app.details {
             &app.detail_lines
@@ -190,11 +193,16 @@ mod tests {
         };
         all.extend(source.iter().cloned());
         let full = Paragraph::new(Text::from(all.clone())).wrap(Wrap { trim: false });
-        assert_eq!(
-            view.max_scroll,
-            full.line_count(w).saturating_sub(usize::from(h))
-        );
-        let scroll = u16::try_from(app.scroll).expect("test transcript fits in u16 rows");
+        let max_scroll = full.line_count(w).saturating_sub(usize::from(h));
+        let expected = if follow {
+            max_scroll
+        } else {
+            requested.min(max_scroll)
+        };
+        let view = transcript_view(app, w, h);
+        assert_eq!(view.max_scroll, max_scroll);
+        assert_eq!(app.scroll, expected, "requested scroll {requested}");
+        let scroll = u16::try_from(expected).expect("test transcript fits in u16 rows");
         assert_eq!(
             render(view.lines, view.offset, w, h),
             render(all, scroll, w, h),
@@ -339,16 +347,63 @@ mod tests {
         samples[((samples.len() - 1) as f64 * p).round() as usize]
     }
 
+    /// The transcript part of a frame before #314 (the removed
+    /// `transcript_lines` and `skip_hidden_lines`), kept only to time it:
+    /// clone banner and transcript, wrap all of it to count rows, follow the
+    /// tail, and past the `u16` limit clone again and wrap the leading lines
+    /// once more to drop the hidden ones.
+    fn previous_transcript_frame(app: &App, area: Rect) {
+        let all = || {
+            let mut lines = banner_lines(app, area.width);
+            lines.extend(app.lines.iter().cloned());
+            lines
+        };
+        let transcript = Paragraph::new(Text::from(all())).wrap(Wrap { trim: false });
+        let scroll = transcript
+            .line_count(area.width)
+            .saturating_sub(usize::from(area.height));
+        let limit = u16::MAX - area.height;
+        let mut buf = Buffer::empty(area);
+        match u16::try_from(scroll) {
+            Ok(scroll) if scroll <= limit => {
+                transcript.scroll((scroll, 0)).render(area, &mut buf);
+            }
+            _ => {
+                let mut tail = all();
+                let (mut remaining, mut skip) = (scroll, 0);
+                for line in &tail {
+                    if remaining <= usize::from(limit) {
+                        break;
+                    }
+                    let rows = line_rows(line, area.width);
+                    if rows > remaining {
+                        break;
+                    }
+                    remaining -= rows;
+                    skip += 1;
+                }
+                tail.drain(..skip);
+                let scroll = u16::try_from(remaining).map_or(limit, |r| r.min(limit));
+                Paragraph::new(Text::from(tail))
+                    .wrap(Wrap { trim: false })
+                    .scroll((scroll, 0))
+                    .render(area, &mut buf);
+            }
+        }
+    }
+
     /// Frame time of the TUI at 1k/10k/50k transcript lines (#314).
     ///
     /// `cargo test --release --no-default-features --features tui --lib
     /// frame_time -- --ignored --nocapture`
     ///
-    /// Scenarios at 120x40: `idle` = redraw without a change (spinner tick),
-    /// `stream` = one token appended to a 200-line answer that is streaming,
-    /// then a redraw, `scrolled` = idle redraw with the view in the middle of
-    /// the scrollback, `full wrap` = what every frame did before the cache:
-    /// clone and wrap the whole transcript to count rows, then render it.
+    /// Scenarios at 120x40, all on the same transcript of `lines` lines:
+    /// `idle` = redraw without a change (spinner tick), `scrolled` = idle
+    /// redraw with the view in the middle of the scrollback, `previous` = the
+    /// transcript part of every frame before the cache (see
+    /// [`previous_transcript_frame`]). Then `stream` = one token appended to a
+    /// 200-line answer that is streaming at the end of the transcript, then a
+    /// redraw.
     #[test]
     #[ignore = "measurement, run in release with --nocapture"]
     fn frame_time() {
@@ -357,10 +412,11 @@ mod tests {
         eprintln!("frame time p50 / p95 in ms, {w}x{h}, {FRAMES} frames");
         eprintln!(
             "{:>7} {:>17} {:>17} {:>17} {:>17}",
-            "lines", "idle", "stream", "scrolled", "full wrap"
+            "lines", "idle", "scrolled", "previous", "stream"
         );
         for n in [1_000usize, 10_000, 50_000] {
             let mut app = session(n);
+            let lines = app.lines.len();
             let mut term = ratatui::Terminal::new(TestBackend::new(w, h)).unwrap();
             let mut frame = |app: &mut App| {
                 let start = Instant::now();
@@ -369,6 +425,21 @@ mod tests {
             };
             frame(&mut app);
             let mut idle: Vec<Duration> = (0..FRAMES).map(|_| frame(&mut app)).collect();
+
+            let tail = app.scroll;
+            app.follow = false;
+            app.scroll = tail / 2;
+            let mut scrolled: Vec<Duration> = (0..FRAMES).map(|_| frame(&mut app)).collect();
+            app.follow = true;
+
+            let area = Rect::new(0, 0, w - 1, h - 6);
+            let mut previous: Vec<Duration> = (0..FRAMES.min(10))
+                .map(|_| {
+                    let start = Instant::now();
+                    previous_transcript_frame(&app, area);
+                    start.elapsed()
+                })
+                .collect();
 
             for k in 0..200 {
                 app.stream_text(&format!("streamed line {k} {}\n", "word ".repeat(10)));
@@ -383,25 +454,6 @@ mod tests {
                 .collect();
             app.end_assistant();
 
-            app.follow = false;
-            app.scroll /= 2;
-            let mut scrolled: Vec<Duration> = (0..FRAMES).map(|_| frame(&mut app)).collect();
-
-            let area = Rect::new(0, 0, w - 1, h - 6);
-            let mut full: Vec<Duration> = (0..FRAMES.min(10))
-                .map(|_| {
-                    let start = Instant::now();
-                    let all: Vec<Line<'static>> = app.lines.iter().cloned().collect();
-                    let p = Paragraph::new(Text::from(all)).wrap(Wrap { trim: false });
-                    let rows = p.line_count(area.width);
-                    let scroll = rows.saturating_sub(usize::from(area.height));
-                    let scroll = u16::try_from(scroll).unwrap_or(u16::MAX - area.height);
-                    let mut buf = Buffer::empty(area);
-                    p.scroll((scroll, 0)).render(area, &mut buf);
-                    start.elapsed()
-                })
-                .collect();
-
             let ms = |s: &mut Vec<Duration>| {
                 format!(
                     "{:>7.2} / {:>7.2}",
@@ -411,19 +463,19 @@ mod tests {
             };
             eprintln!(
                 "{:>7} {} {} {} {}",
-                app.lines.len(),
+                lines,
                 ms(&mut idle),
-                ms(&mut stream),
                 ms(&mut scrolled),
-                ms(&mut full)
+                ms(&mut previous),
+                ms(&mut stream)
             );
             if n == 10_000 {
                 let ms = |d: Duration| d.as_secs_f64() * 1e3;
                 let worst = percentile(&mut stream, 0.95).max(percentile(&mut idle, 0.95));
                 eprintln!(
-                    "decision rule (#314), 16 ms at 10k lines: full wrap p95 {:.2} ms, \
-                     cached frame p95 {:.2} ms",
-                    ms(percentile(&mut full, 0.95)),
+                    "decision rule (#314), 16 ms at 10k lines: previous transcript p95 \
+                     {:.2} ms, cached frame p95 {:.2} ms",
+                    ms(percentile(&mut previous, 0.95)),
                     ms(worst)
                 );
             }
