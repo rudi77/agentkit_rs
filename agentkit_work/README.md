@@ -146,13 +146,13 @@ ohne diesen Preis: ein `RwLock<Arc<WorkState>>` für die Leser, ein `Mutex` für
 Schreiber, ein Append-only-Journal auf der Platte. Das Konzept nennt das Event-Log in §14 ohnehin
 als die nachvollziehbare Wahrheit — der Zustand ist die Projektion, nicht umgekehrt.
 
-**Ein Checkpoint ist eine ANGEHÄNGTE Snapshot-Zeile**, keine eigene Entität (§15). Zwei Wahrheiten
-— eine Checkpoint-Tabelle *und* ein Event-Log — können auseinanderlaufen. Stattdessen schreibt
-`WorkStore::checkpoint` den vollen Zustand als eine `snapshot`-Zeile über `Journal::append_snapshot`
-ans Ende des Journals — die Historie bleibt vollständig erhalten, `Journal::open` nimmt beim
-nächsten Start nur die LETZTE Snapshot-Zeile als Basis und spielt ausschließlich die Ereignisse
-danach erneut ein. Wiederaufnahme bleibt dadurch O(1) zur Anzahl der Ereignisse seit dem letzten
-Checkpoint, nicht O(n) zur gesamten Journallänge. `CheckpointCreated` bleibt als Ereignis erhalten.
+**A checkpoint appends one full snapshot to the journal** (§15). Keeping checkpoints
+and events in one file prevents a separate checkpoint table from drifting out of
+sync. `WorkStore::checkpoint` advances the sequence number and appends the state
+as a single `snapshot` line. On open, the store validates every line, including
+superseded snapshots, then applies only the events after the last snapshot.
+Even with no events left to apply, validation time grows with the size of the
+journal. See the [runner measurements](#measuring-checkpoint-growth-320).
 
 An earlier draft wrote through `Journal::rewrite` here — the function that today serves only real
 compaction (see below) — and so REPLACED the whole journal with the one snapshot line at EVERY
@@ -1092,6 +1092,48 @@ timings. It does not predict the savings from `Arc` sharing. A heartbeat
 mutates both `items` and `leases`, so copying maps on first write would still
 copy the largest map here. A follow-up should compare that design on states
 with accumulated attempts and artifacts as well.
+
+## Measuring checkpoint growth (#320)
+
+At 500 items the journal reached **120.36 MiB** and the median writable
+`WorkStore::open` took **739.79 ms**. Both exceed the proposed thresholds
+of 50 MiB or 100 ms. Five times as many items produced 23.1 times as many
+bytes. Full snapshots accounted for 98.2% of the larger journal.
+
+Run the [offline benchmark](tests/runner.rs) from the repository root.
+
+```bash
+cargo test --manifest-path agentkit_work/Cargo.toml --locked --release --test runner runner_checkpoint_growth -- --ignored --exact --nocapture
+```
+
+Each invocation creates three fresh projects per size. Each project starts
+with all items pending. One worker runs them through `run_to_completion`
+with a scripted executor, short descriptions and summaries, no artifacts
+and one successful attempt per item. Setting `heartbeat_secs` to zero makes
+20 scripted steps produce 20 lease renewals per attempt, matching the
+workload used to size the rewrite threshold. The runner checkpoints after
+each attempt and once more after recording completion.
+
+The benchmark closes the writer and counts snapshot bytes (including
+newlines) before compaction. It then times `open_read_only` and the first
+writable `open` separately, checking both results against the original state
+outside the timers. Both read a recently scanned file. The writable time
+includes locking and compaction, which reduced the journals to 62,227 and
+311,429 bytes respectively.
+
+Three invocations on Windows x86-64 with Rust 1.100.1 gave nine samples per
+size. Times are medians with the full range in parentheses.
+
+| Items | Snapshots | Snapshot MiB | Journal MiB | Read-only open (ms) | Writable open (ms) |
+|---:|---:|---:|---:|---:|---:|
+| 100 | 101 | 4.79 | 5.21 | 29.39 (24.25–42.95) | 39.87 (29.48–60.20) |
+| 500 | 501 | 118.22 | 120.36 | 667.17 (596.58–1,340.11) | 739.79 (573.38–1,670.38) |
+
+Even the read-only path exceeded 100 ms in every 500-item sample. The
+results justify testing less frequent intermediate checkpoints while keeping
+the final snapshot, the journal format and validation of every line. Choosing
+an interval also requires measuring how many events a restart must replay
+after an interruption between checkpoints.
 
 ## Tests
 
