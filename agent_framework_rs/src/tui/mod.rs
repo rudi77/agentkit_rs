@@ -920,6 +920,9 @@ impl App {
     }
 
     pub(crate) fn mode_short_label(&self) -> String {
+        if self.plan_mode && self.plan_mode_changed() {
+            return "Plan next turn · current tools unchanged".into();
+        }
         match self.mode() {
             crate::SessionMode::Ask => "Nachfragen · Shift+Tab zum Wechseln".to_string(),
             crate::SessionMode::Auto => "Auto · Shell ohne Rückfrage".to_string(),
@@ -1239,8 +1242,13 @@ impl App {
         {
             let next = self.mode().next();
             self.set_mode(next);
-            self.set_toast(next.describe());
-            self.push(note_line(next.describe(), self.theme.warning));
+            let description = if self.plan_mode_changed() {
+                "Plan mode changes apply to the next turn. F4 is unavailable."
+            } else {
+                next.describe()
+            };
+            self.set_toast(description);
+            self.push(note_line(description, self.theme.warning));
             return;
         }
         if code == KeyCode::F(3) || (ctrl && code == KeyCode::Char('o')) {
@@ -1776,11 +1784,8 @@ impl App {
 
     fn set_mode(&mut self, mode: crate::SessionMode) {
         self.plan_mode = mode == crate::SessionMode::Plan;
-        match mode {
-            crate::SessionMode::Ask => self.approval_mode.store(true, Ordering::Relaxed),
-            crate::SessionMode::Auto => self.approval_mode.store(false, Ordering::Relaxed),
-            crate::SessionMode::Plan => {}
-        }
+        self.approval_mode
+            .store(mode != crate::SessionMode::Auto, Ordering::Relaxed);
         if !self.plan_mode && self.pending_plan.take().is_some() {
             self.push(note_line("Offener Plan verworfen.", self.theme.muted));
         }
@@ -1820,15 +1825,25 @@ impl App {
         Some((task, self.run_strategy))
     }
 
+    fn plan_mode_changed(&self) -> bool {
+        self.message_target.is_some() && self.plan_mode != self.planning_task.is_some()
+    }
+
     fn inject_message(&mut self) {
         let Some(run) = &self.message_target else {
             self.set_toast("F4 needs an active agent run.");
             return;
         };
+        if self.plan_mode_changed() {
+            self.set_toast("Plan mode changed. Use Enter to queue a separate turn.");
+            return;
+        }
         let input = self.input.text();
         let text = input.trim();
         if text.starts_with(['/', '!']) {
-            self.set_toast("Use Enter to queue commands for later.");
+            self.set_toast(
+                "Use Enter for commands. /undo, /rewind and /fork require an idle agent.",
+            );
             return;
         }
         if let Err(error) = run.inject_user_message(text) {
@@ -1910,9 +1925,7 @@ impl App {
             return;
         };
         let cancel = new_cancel();
-        let run = agent.run_handle();
-        run.prepare_input(Some(&cancel));
-        self.message_target = Some(run);
+        self.message_target = Some(strategy.prepare_input(&agent, &cancel));
         let bus = self.bus.clone();
         let (tx, rx) = mpsc::channel();
         let cancel_thread = cancel.clone();
@@ -3205,6 +3218,25 @@ mod tests {
             step: 0,
         });
         (app, done_tx)
+    }
+
+    #[test]
+    fn f4_keeps_the_draft_when_plan_is_selected_during_execution() {
+        let (mut app, _done) = app_mit_laufendem_auftrag();
+        app.set_mode(crate::SessionMode::Auto);
+        let run = app
+            .run_strategy
+            .prepare_input(app.agent.as_ref().unwrap(), &new_cancel());
+        app.message_target = Some(run.clone());
+        app.on_key(KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(app.mode(), crate::SessionMode::Plan);
+        assert!(app.approval_mode.load(Ordering::Relaxed));
+        app.input.set_text("plan this change");
+        app.on_key(KeyCode::F(4), KeyModifiers::NONE);
+        assert_eq!(app.input.text(), "plan this change");
+        assert!(app.queue.is_empty());
+        assert!(app.mode_short_label().contains("next turn"));
+        run.release();
     }
 
     #[test]

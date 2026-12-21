@@ -519,7 +519,7 @@ impl RunHandle {
 
     fn set(&self, bus: Option<EventBus>, cancel: Option<Cancel>) {
         *self.inner.bus.lock().unwrap() = bus;
-        self.prepare_input(cancel.as_ref());
+        self.inner.input.lock().unwrap().cancel = cancel;
     }
 
     /// Queue literal user text for this agent's next model step, in arrival
@@ -546,10 +546,14 @@ impl RunHandle {
 
     // Frontends open the queue before spawning the worker so that a second
     // prompt arriving immediately after the first cannot race worker startup.
-    pub(crate) fn prepare_input(&self, cancel: Option<&Cancel>) {
+    pub(crate) fn prepare_input(&self, cancel: Option<&Cancel>, steps: usize) {
         let mut input = self.inner.input.lock().unwrap();
         input.cancel = cancel.cloned();
-        input.messages.get_or_insert_with(Vec::new);
+        if steps == 0 {
+            input.messages = None;
+        } else {
+            input.messages.get_or_insert_with(Vec::new);
+        }
     }
 
     fn take_messages(&self, last_step: bool) -> Vec<String> {
@@ -635,7 +639,7 @@ impl RunHandle {
     }
 
     /// Hält die Hintergrund-Sub-Agenten dieses Laufs an (siehe [`Background::stop`]).
-    fn stop_background(&self) {
+    pub(crate) fn stop_background(&self) {
         self.inner.background.lock().unwrap().stop();
     }
 
@@ -704,16 +708,9 @@ pub fn subagent_source(name: &str, task: &str) -> String {
     format!("{name}:{label}")
 }
 
-/// Liefert zu einem Auftrag des Nutzers einen Text, der ihm vorangestellt wird
-/// — oder `None`.
-///
-/// Die Naht für Frontends, die dem Modell vor jedem Zug etwas mitgeben wollen,
-/// das der Kern nicht kennt (heute: der Recall aus dem Wissensgraphen). Bewusst
-/// vor der NUTZER-NACHRICHT und nicht im System-Prompt: der bleibt damit über
-/// die ganze Sitzung byte-gleich, und der Prompt-Cache-Präfix hält.
-///
-/// Ausgewertet wird sie in [`crate::run_with_strategy`], also einmal je
-/// Auftrag — nicht je Schritt, und nicht für Sub-Agenten.
+/// Receives the original text of each task passed to [`crate::run_with_strategy`]
+/// and each delivered user correction. Optional context (such as graph recall)
+/// prefixes that message, keeping the cached system prompt stable.
 pub type TurnContext = Arc<dyn Fn(&str) -> Option<String> + Send + Sync>;
 
 /// Bekommt jeden Fakt, den das Kontext-Management beim Verdichten festhält
@@ -839,6 +836,13 @@ impl Agent {
     /// daraus zur Laufzeit den aktiven Bus/Stop-Knopf.
     pub fn run_handle(&self) -> RunHandle {
         self.run.clone()
+    }
+
+    pub(crate) fn with_turn_context<'a>(&self, text: &'a str) -> std::borrow::Cow<'a, str> {
+        match self.turn_context.as_ref().and_then(|context| context(text)) {
+            Some(prefix) => format!("{prefix}\n\n{text}").into(),
+            None => text.into(),
+        }
     }
 
     /// Übernimmt einen geladenen Verlauf (`--session`) als neuen Zustand.
@@ -1050,6 +1054,7 @@ impl Agent {
         F: FnMut(AgentEvent),
     {
         self.run.set(bus, cancel.cloned());
+        self.run.prepare_input(cancel, self.max_steps);
         self.run.reset_background();
         let mut pruefpflicht = Pruefpflicht::neu(self.verify_before_final, self.run.clone());
         pruefpflicht.roles = self.tools.verification.clone();
@@ -1069,14 +1074,23 @@ impl Agent {
             if self.hintergrund_melden(self.run.take_background(), &mut on_event) {
                 pruefpflicht.fremd_geaendert();
             }
-            for text in self.run.take_messages(step == self.max_steps) {
-                self.verlauf().add_user(&text);
+            let messages = self.run.take_messages(step == self.max_steps);
+            stand.new_user_messages = messages.len();
+            for text in messages {
+                if stopped(cancel) {
+                    return self.abbrechen("during message delivery".into(), &[], &mut on_event);
+                }
+                let composed = self.with_turn_context(&text);
+                self.verlauf().add_user(&composed);
                 on_event(AgentEvent::structured(
                     USER_MESSAGE,
                     json!({"text": text}),
                     -1,
                     "",
                 ));
+            }
+            if stopped(cancel) {
+                return self.abbrechen("before the model step".into(), &[], &mut on_event);
             }
 
             // 1) Modell fragen. Ein Fehler beendet den Lauf (das ERROR ist schon
@@ -1181,9 +1195,12 @@ impl Agent {
     /// path after a context overflow. `true` = the history was rewritten.
     fn kompaktieren(&mut self, task: &str, stand: &mut Laufstand) -> bool {
         let meter = UsageMeter::new(self.llm.as_ref());
-        let verdichtet =
-            self.memory
-                .compact_keeping_task(&meter, COMPACT_KEEP_LAST, None, Some(task));
+        // Both normal and overflow compaction must keep every correction
+        // verbatim until the model has seen this step's entire batch.
+        let keep = COMPACT_KEEP_LAST.max(stand.new_user_messages);
+        let verdichtet = self
+            .memory
+            .compact_keeping_task(&meter, keep, None, Some(task));
         self.complete_usage.extend(meter.into_usage());
         if verdichtet {
             stand.gemessen = 0;
@@ -1886,6 +1903,7 @@ impl StepStream {
 /// Was ein Lauf über seine Schritte hinweg mitführt. Jeder Lauf beginnt
 /// frisch (`drive_inner`).
 struct Laufstand {
+    new_user_messages: usize,
     /// Vom Provider gemessene Prompt-Größe des letzten Calls (0 = unbekannt
     /// bzw. seit der letzten Kompaktierung nicht neu gemessen).
     gemessen: u64,
@@ -1910,6 +1928,7 @@ struct Laufstand {
 impl Laufstand {
     fn neu(tools: &ToolRegistry) -> Self {
         Laufstand {
+            new_user_messages: 0,
             gemessen: 0,
             naechste_kompaktierung: 0,
             schema_tokens: tools

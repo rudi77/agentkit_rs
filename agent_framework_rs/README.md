@@ -53,14 +53,12 @@ sonst:
 - **`--agents` nimmt mehrere Verzeichnisse** (`;`-getrennt wie `--skills`, das später
   genannte gewinnt). So hängt die Executable die Rollen installierter Plugins an, ohne dass
   der Kern Plugins kennt (siehe „Skills und Plugins installieren").
-- **`TurnContext` — Text vor dem Auftrag des Nutzers.** `Agent::turn_context` ist eine
-  optionale Funktion, deren Ergebnis `run_with_strategy` dem Auftrag voranstellt. Die
-  Naht für Frontends, die dem Modell vor jedem Zug etwas mitgeben, das der Kern nicht
-  kennt (die Executable: Recall aus dem Wissensgraphen). Vor der Nutzer-Nachricht statt
-  im System-Prompt, damit dessen Cache-Präfix stabil bleibt. Ohne sie verhält sich der
-  Loop wie das Original. Aus demselben Grund kennt das TUI `TuiCommand`: Slash-Befehle,
-  die das Frontend mitbringt (`/graph`), und `TuiConfig::on_exit` für das, was nach der
-  Sitzung noch geschieht.
+- **`TurnContext`** lets a frontend prefix tasks and corrections with context
+  while keeping the system prompt stable for caching. `run_with_strategy` passes
+  the initial task to `Agent::turn_context`. The loop passes each correction
+  to the same hook on delivery. The executable uses the original user text
+  for graph evidence and recall. Frontends can also register slash commands
+  such as `/graph` through `TuiCommand` and session cleanup through `TuiConfig::on_exit`.
 - **Verwalteter Kontext folgt `/reset`, `/rewind` und `/fork`.**
   `Agent::reset_conversation` leert Spiegel UND ctxman-Kontext (vorher sah das Modell
   nach `/reset` weiter den ganzen Verlauf); `Agent::rewind_to_turn` baut den
@@ -415,19 +413,26 @@ sonst:
   Demo-Werkzeuge).
 - **Input during a run** (Rust only). In the TUI, press **F4** to send a correction
   to the current run. **Enter** queues a separate task for later. The TUI starts
-  those tasks in order without overwriting an unfinished draft. The REPL still
-  waits for the current run to finish. In ACP, another `session/prompt` for the
-  same session joins the active run. Each accepted request gets its own reply
-  with the shared stop reason or error.
+  those tasks in order without overwriting an unfinished draft. `/undo`,
+  `/rewind` and `/fork` only work between turns. The REPL waits for the current
+  run to finish. In ACP, another `session/prompt` for the same session joins
+  the active run. A `user_message_chunk` marks each delivered correction.
+  Each accepted request gets its own reply with the shared stop reason or
+  error. A worker panic ends that session and requires a new `session/new`.
+  Switching into or out of Plan does not replace a running worker's tools.
+  While the selected mode and the worker disagree on planning, F4 keeps
+  the draft and ACP rejects overlapping prompts with `-32602`.
   Library callers can clone `agent.run_handle()` before moving the agent to a
   worker and call `handle.inject_user_message(text)` during a run. The queue
   holds up to 64 pending messages. The loop appends each as a user message in
   arrival order before the next model step, after the whole tool batch, and
-  emits a structured `user_message` event with the text. A correction during a
+  emits a structured `user_message` event with the original text. Automatic
+  history compaction keeps the entire new batch for that step. A correction during a
   tool-free answer triggers another step within the existing budget. It can
   also wake the parent while background work continues. Delegated agents have
   independent queues. The last step closes input before calling the model.
-  Cancellation and errors discard undelivered messages.
+  A zero-step run never opens input. Cancellation and errors discard
+  undelivered messages, including the rest of a batch.
 - **Aufgeräumtes TUI: kompakter Verlauf, Agenten-Feld, Start im Hintergrund** (`App::apply_event`,
   `App::draw_aktiv`, `Startup` in `src/tui.rs`, kein Python-Pendant). Das TUI führt zwei
   Verläufe parallel: den kompakten (Vorgabe — Gespräch, je Tool-Aufruf des Haupt-Agenten EINE

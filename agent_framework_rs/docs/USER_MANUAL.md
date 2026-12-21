@@ -870,11 +870,16 @@ Anlegen der Sitzung mitschickt, übernimmt agentkit noch nicht; es lädt seine e
 To correct a running task in an ACP client, send another `session/prompt`
 with the same `sessionId` and a new request ID. Use the usual prompt blocks.
 The agent processes the extra input after the current tool batch and before
-the next model call. All accepted requests share one update stream and each
+the next model call. A `user_message_chunk` update marks where each correction
+enters the conversation, separating any draft from the revised answer.
+All accepted requests share one update stream and each
 gets a reply when the turn ends. `session/cancel` cancels them together.
 Wait for the reply before sending a separate task. An overlapping prompt
 with no usable text or no room in the active queue returns `-32602`. This
-also applies when the last step has started or a plan awaits approval.
+also applies when the last step has started, a plan awaits approval, or
+the selected mode and the active worker disagree on whether to plan.
+Changing modes leaves the current worker's tools in place. If the worker
+crashes, all joined requests receive `-32603`. Start a new session to continue.
 
 ### agentkit auf einem anderen Rechner (ACP über TCP)
 
@@ -1730,10 +1735,14 @@ In the **TUI**, keep typing while the agent works. Choose when to send the text.
   appear in the transcript on delivery, in the order sent. Only the main
   agent receives them. A message can wake it while background agents work.
   The step limit still applies. If the run cannot accept a message, the text
-  stays in the input field.
-- **Enter** queues a separate task, including slash commands and direct shell
-  commands. Tasks start in order after the current run, leaving drafts intact.
-  The input field shows the queue length.
+  stays in the input field. Switching into or out of Plan changes the tools
+  for the next turn. F4 is unavailable while the selected mode and the
+  running agent disagree on planning. Switching from Auto to Plan also
+  turns off automatic shell approval immediately.
+- **Enter** queues a separate task, a direct shell command or most slash
+  commands. The TUI rejects `/undo`, `/rewind` and `/fork` during a run.
+  Use them between turns. Queued tasks start in order and leave drafts
+  intact. The input field shows the queue length.
 
 **Esc** cancels the run and discards pending messages and queued tasks.
 A worker crash also clears the queue. The REPL reads input at the next prompt.

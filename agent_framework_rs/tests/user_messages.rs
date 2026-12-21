@@ -4,6 +4,95 @@ use serde_json::json;
 use std::sync::{atomic::Ordering, Arc};
 
 #[test]
+fn compaction_keeps_the_entire_new_batch_verbatim() {
+    let llm = Arc::new(FakeLlm::new(vec![
+        vec![Chunk::text(&"draft".repeat(200))],
+        vec![Chunk::text("done")],
+    ]));
+    let mut agent = Agent::builder(llm.clone()).token_budget(200).build();
+    let run = agent.run_handle();
+    let corrections = ["first", "second", "third", "fourth", "fifth"];
+    agent.run_with_events("start", None, |ev| {
+        if matches!(ev.data, EventData::Step { step: 1 }) {
+            for text in corrections {
+                run.inject_user_message(text).unwrap();
+            }
+        }
+    });
+    assert_eq!(llm.complete_calls(), 1);
+    let seen = llm.seen_messages.lock().unwrap();
+    let tail = &seen[1][seen[1].len() - corrections.len()..];
+    for (message, text) in tail.iter().zip(corrections) {
+        assert_eq!(message, &json!({"role":"user","content":text}));
+    }
+}
+
+#[test]
+fn cancellation_from_a_delivery_callback_stops_the_batch() {
+    let llm = Arc::new(FakeLlm::new(vec![vec![Chunk::text("draft")]]));
+    let mut agent = Agent::new(llm.clone(), ToolRegistry::new());
+    let run = agent.run_handle();
+    let cancel = new_cancel();
+    let mut delivered = Vec::new();
+    let result = agent.run_with_events("start", Some(&cancel), |ev| match ev.data {
+        EventData::Step { step: 1 } => {
+            run.inject_user_message("first").unwrap();
+            run.inject_user_message("discard").unwrap();
+        }
+        EventData::Structured { kind, payload } if kind == USER_MESSAGE => {
+            delivered.push(payload["text"].clone());
+            cancel.store(true, Ordering::SeqCst);
+        }
+        _ => {}
+    });
+    assert_eq!(result, "(abgebrochen)");
+    assert_eq!(delivered, ["first"]);
+    assert_eq!(agent.memory.messages.last().unwrap()["content"], "first");
+    assert_eq!(llm.calls(), 1);
+}
+
+#[test]
+fn turn_context_sees_the_correction_and_the_delivery_event_stays_literal() {
+    let llm = Arc::new(FakeLlm::new(vec![
+        vec![Chunk::text("draft")],
+        vec![Chunk::text("done")],
+    ]));
+    let mut agent = Agent::new(llm.clone(), ToolRegistry::new());
+    agent.turn_context = Some(Arc::new(|text| {
+        assert_eq!(text, "unique fact");
+        Some("recall".into())
+    }));
+    let run = agent.run_handle();
+    let mut delivered = Vec::new();
+    agent.run_with_events("start", None, |ev| match ev.data {
+        EventData::Step { step: 1 } => run.inject_user_message("unique fact").unwrap(),
+        EventData::Structured { kind, payload } if kind == USER_MESSAGE => {
+            delivered.push(payload["text"].clone());
+        }
+        _ => {}
+    });
+    assert_eq!(delivered, ["unique fact"]);
+    assert_eq!(
+        llm.seen_messages.lock().unwrap()[1].last().unwrap()["content"],
+        "recall\n\nunique fact"
+    );
+}
+
+#[test]
+fn a_zero_step_run_never_accepts_input() {
+    let llm = Arc::new(FakeLlm::new(vec![]));
+    let mut agent = Agent::builder(llm).max_steps(0).build();
+    let run = agent.run_handle();
+    let mut rejected = false;
+    agent.run_with_events("start", None, |ev| {
+        if matches!(ev.data, EventData::Final(_)) {
+            rejected = run.inject_user_message("too late").is_err();
+        }
+    });
+    assert!(rejected);
+}
+
+#[test]
 fn injected_messages_follow_the_whole_tool_batch_in_order() {
     let llm = Arc::new(FakeLlm::new(vec![
         vec![
