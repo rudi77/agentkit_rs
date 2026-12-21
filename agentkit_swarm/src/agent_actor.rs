@@ -19,10 +19,10 @@ use crate::message::{
 };
 use agentkit::{Agent, Cancel, EventBus};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Geteilter Kontext eines Actors — das Schwarm-Pendant zu agentkits
 /// `RunHandle`: die Tool-Closures (`swarm_send` & Co.) halten einen
@@ -225,6 +225,10 @@ fn drain_to_dead_letters(rx: &Receiver<AgentCommand>, ctx: &SwarmToolContext) {
 /// cooperative path as a shutdown, so the agent stops at its next cancel
 /// check. The watchdog ends as soon as the turn returns (its channel
 /// disconnects), so no thread outlives the turn.
+///
+/// Timed out means: the watchdog itself cancelled the turn while it was still
+/// running. The answer text plays no part (agentkit has several cancellation
+/// answers), and a turn a shutdown cancelled first is not timed out.
 fn run_turn(
     agent: &mut Agent,
     message: &SwarmMessage,
@@ -238,25 +242,59 @@ fn run_turn(
         let answer = agent.run_on_bus(&prompt, agent_bus, seq, Some(&ctx.cancel), &ctx.self_id);
         return (answer, false);
     };
-    let fired = AtomicBool::new(false);
+    // The deadline counts from the turn start, not from when the watchdog
+    // thread gets scheduled.
+    let deadline = Instant::now() + limit;
+    let state = AtomicU8::new(TURN_RUNNING);
     let (done_tx, done_rx) = channel::<()>();
-    let fired_flag = &fired;
+    let state_ref = &state;
     let answer = std::thread::scope(|scope| {
         scope.spawn(move || {
-            if done_rx.recv_timeout(limit) == Err(RecvTimeoutError::Timeout) {
-                fired_flag.store(true, Ordering::SeqCst);
-                ctx.cancel.store(true, Ordering::SeqCst);
+            let wait = deadline.saturating_duration_since(Instant::now());
+            if done_rx.recv_timeout(wait) != Err(RecvTimeoutError::Timeout) {
+                return;
+            }
+            // Claim the timeout only while the turn still runs ...
+            if state_ref
+                .compare_exchange(
+                    TURN_RUNNING,
+                    TURN_TIMED_OUT,
+                    Ordering::SeqCst,
+                    Ordering::SeqCst,
+                )
+                .is_err()
+            {
+                return;
+            }
+            // ... and only if no shutdown cancelled it first.
+            if ctx
+                .cancel
+                .compare_exchange(false, true, Ordering::SeqCst, Ordering::SeqCst)
+                .is_err()
+            {
+                state_ref.store(TURN_CANCELLED_ELSEWHERE, Ordering::SeqCst);
             }
         });
         let answer = agent.run_on_bus(&prompt, agent_bus, seq, Some(&ctx.cancel), &ctx.self_id);
+        let _ = state_ref.compare_exchange(
+            TURN_RUNNING,
+            TURN_FINISHED,
+            Ordering::SeqCst,
+            Ordering::SeqCst,
+        );
         drop(done_tx);
         answer
     });
-    // The watchdog can fire just after the turn finished on its own; only a
-    // turn that actually ended as cancelled counts as timed out.
-    let timed_out = fired.load(Ordering::SeqCst) && answer == CANCELLED;
+    // The scope joined the watchdog: the state is final.
+    let timed_out = state.load(Ordering::SeqCst) == TURN_TIMED_OUT;
     (answer, timed_out)
 }
+
+/// Turn states between `run_turn` and its watchdog.
+const TURN_RUNNING: u8 = 0;
+const TURN_FINISHED: u8 = 1;
+const TURN_TIMED_OUT: u8 = 2;
+const TURN_CANCELLED_ELSEWHERE: u8 = 3;
 
 /// Der Actor-Loop — läuft in einem eigenen Thread und besitzt den Agenten
 /// exklusiv. Bewusst eine freie Funktion statt eines Actor-Structs mit

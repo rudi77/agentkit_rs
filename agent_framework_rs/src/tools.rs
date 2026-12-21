@@ -8,7 +8,7 @@
 
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 /// Eine Tool-Funktion: nimmt die geparsten Argumente (JSON-Objekt) und liefert
@@ -72,6 +72,8 @@ pub struct ToolRegistry {
     /// Deklarierte Wirkung je Tool-Name (siehe [`ToolEffect`]).
     effects: HashMap<String, ToolEffect>,
     pub(crate) verification: VerificationRoles,
+    /// Tools whose calls run in call order (see [`ToolRegistry::declare_sequential`]).
+    sequential: HashSet<String>,
 }
 
 impl ToolRegistry {
@@ -136,6 +138,19 @@ impl ToolRegistry {
         self.effects.get(name).copied()
     }
 
+    /// Mark a tool as order-sensitive: a model response that calls it runs
+    /// all of its tool calls one after another, in call order, even with
+    /// `parallel_tools` on. For tools whose calls in one response must not
+    /// race, e.g. a vote followed by its withdrawal.
+    pub fn declare_sequential(&mut self, name: &str) {
+        self.sequential.insert(name.to_string());
+    }
+
+    /// Whether [`ToolRegistry::declare_sequential`] marked this tool.
+    pub fn is_sequential(&self, name: &str) -> bool {
+        self.sequential.contains(name)
+    }
+
     /// Override a tool's role for `verify_before_final`. This does not grant
     /// permission to run the tool or change its dry-run classification.
     pub fn declare_verification(&mut self, name: &str, role: VerificationRole) {
@@ -163,6 +178,7 @@ impl ToolRegistry {
         self.fns.retain(|name, _| keep(name));
         self.effects.retain(|name, _| keep(name));
         self.verification.0.retain(|name, _| keep(name));
+        self.sequential.retain(|name| keep(name));
     }
 
     pub fn names(&self) -> Vec<String> {
@@ -195,6 +211,7 @@ impl ToolRegistry {
             fns: HashMap::with_capacity(self.fns.len()),
             effects: self.effects.clone(),
             verification: self.verification.clone(),
+            sequential: self.sequential.clone(),
         };
         for (name, f) in &self.fns {
             let blocked = match self.effect(name) {

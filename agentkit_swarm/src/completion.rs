@@ -210,7 +210,11 @@ pub(crate) fn completion_loop(rx: Receiver<SwarmMessage>, setup: CompletionSetup
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return,
         };
-        if let Some(msg) = eingang {
+        // An expired vote window decides before anything that arrived after
+        // its deadline: a late withdrawal must not undo a decision that was
+        // already due. The late message is dropped like one after the decision.
+        let window_expired = frist.is_some_and(|f| Instant::now() >= f);
+        if let Some(msg) = eingang.filter(|_| !window_expired) {
             match msg.kind {
                 MessageKind::Proposal => {
                     // Quorum 0 ist ohne Votes erfüllt — das Proposal schließt den
@@ -289,10 +293,10 @@ pub(crate) fn completion_loop(rx: Receiver<SwarmMessage>, setup: CompletionSetup
                         }
                     }
                     waehler.insert(msg.from.clone());
-                    // Quorum erreicht: NICHT sofort abschließen, sondern die
-                    // Abstimmungsfrist starten (siehe `vote_window`). A
-                    // withdrawal that leaves no proposal at quorum stops the
-                    // window; the next approval to reach quorum starts a new one.
+                    // Quorum reached: do NOT complete at once, start the vote
+                    // window instead (see `vote_window`). A withdrawal that
+                    // leaves no proposal at quorum stops the window; the next
+                    // approval to reach quorum starts a new one.
                     if proposals
                         .values()
                         .any(|(_, a)| a.len() >= required_approvals)
@@ -476,10 +480,25 @@ mod tests {
         vote_window: Duration,
         wait: Duration,
     ) -> (Option<CompletionReason>, Vec<ProposalOutcome>) {
+        let input = input.into_iter().map(|m| (Duration::ZERO, m)).collect();
+        let (reason, record, _) = decide_timed(input, member_count, vote_window, wait);
+        (reason, record)
+    }
+
+    /// Like `decide`, but each message is sent after its delay (counted from
+    /// the previous send). Also returns the time from the first send to the
+    /// completion.
+    fn decide_timed(
+        input: Vec<(Duration, SwarmMessage)>,
+        member_count: usize,
+        vote_window: Duration,
+        wait: Duration,
+    ) -> (
+        Option<CompletionReason>,
+        Vec<ProposalOutcome>,
+        Option<Duration>,
+    ) {
         let (tx, rx) = sync_channel(16);
-        for msg in input {
-            tx.send(msg).unwrap();
-        }
         let bus = SwarmEventBus::new();
         let events = bus.subscribe();
         let stop = Arc::new(AtomicBool::new(false));
@@ -496,14 +515,19 @@ mod tests {
             member_count,
         };
         let thread = std::thread::spawn(move || completion_loop(rx, setup));
-        let reason = match events.recv_timeout(wait) {
-            Ok(SwarmEvent::SwarmCompleted { reason }) => Some(reason),
-            _ => None,
+        let started = Instant::now();
+        for (delay, msg) in input {
+            std::thread::sleep(delay);
+            tx.send(msg).unwrap();
+        }
+        let (reason, elapsed) = match events.recv_timeout(wait) {
+            Ok(SwarmEvent::SwarmCompleted { reason }) => (Some(reason), Some(started.elapsed())),
+            _ => (None, None),
         };
         stop.store(true, Ordering::SeqCst);
         thread.join().unwrap();
         let record = record.lock().unwrap().clone();
-        (reason, record)
+        (reason, record, elapsed)
     }
 
     /// A rejection after an approval withdraws it: the proposal falls below
@@ -524,19 +548,32 @@ mod tests {
         assert!(record[0].approvals.is_empty(), "{record:?}");
     }
 
-    /// Approving again after a withdrawal restores the approval.
+    /// Approving again after a withdrawal restores the approval, and the
+    /// vote window starts anew with the reapproval: the decision comes a
+    /// full window after it, not at the first window's deadline.
     #[test]
     fn approval_after_withdrawal_counts_again() {
-        let (reason, record) = decide(
+        let window = Duration::from_millis(400);
+        let later = Duration::from_millis(250);
+        let (reason, record, elapsed) = decide_timed(
             vec![
-                nachricht("msg-2", "a", MessageKind::Proposal, None),
-                vote("msg-3", "b", "msg-2", true),
-                vote("msg-4", "b", "msg-2", false),
-                vote("msg-5", "b", "msg-2", true),
+                (
+                    Duration::ZERO,
+                    nachricht("msg-2", "a", MessageKind::Proposal, None),
+                ),
+                (Duration::ZERO, vote("msg-3", "b", "msg-2", true)),
+                (later, vote("msg-4", "b", "msg-2", false)),
+                (Duration::ZERO, vote("msg-5", "b", "msg-2", true)),
             ],
             3,
-            Duration::from_millis(100),
+            window,
             Duration::from_secs(5),
+        );
+        // First window would end at 400 ms; the restarted one at 650 ms.
+        let elapsed = elapsed.expect("no decision");
+        assert!(
+            elapsed >= later + window - Duration::from_millis(50),
+            "decided after {elapsed:?}: the window did not restart"
         );
         match reason {
             Some(CompletionReason::Consensus {
@@ -550,6 +587,37 @@ mod tests {
         }
         assert_eq!(record[0].approvals, vec!["b".to_string()]);
         assert!(record[0].accepted);
+    }
+
+    /// A withdrawal that arrives after the vote window expired cannot undo
+    /// the decision that was already due.
+    #[test]
+    fn withdrawal_after_the_deadline_does_not_undo_the_decision() {
+        let (reason, record, _) = decide_timed(
+            vec![
+                (
+                    Duration::ZERO,
+                    nachricht("msg-2", "a", MessageKind::Proposal, None),
+                ),
+                (Duration::ZERO, vote("msg-3", "b", "msg-2", true)),
+                // Window 30 ms, withdrawal at 70 ms: inside the loop's 100 ms
+                // receive wait, after the deadline.
+                (
+                    Duration::from_millis(70),
+                    vote("msg-4", "b", "msg-2", false),
+                ),
+            ],
+            3,
+            Duration::from_millis(30),
+            Duration::from_secs(5),
+        );
+        match reason {
+            Some(CompletionReason::Consensus { proposal, .. }) => {
+                assert_eq!(proposal.id, "msg-2");
+            }
+            other => panic!("expected consensus, got {other:?}"),
+        }
+        assert_eq!(record[0].approvals, vec!["b".to_string()]);
     }
 
     /// A member moves its approval to a rival proposal: the withdrawn

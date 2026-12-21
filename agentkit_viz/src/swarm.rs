@@ -217,6 +217,9 @@ fn uebernimm_ergebnis(result: &Value, view: &mut SwarmView) {
             Some(vorhanden) => {
                 vorhanden.accepted = angenommen;
                 for z in zustimmungen {
+                    // The result counts a member's final vote: one it lists
+                    // as approving is no longer a rejection.
+                    vorhanden.rejections.retain(|r| r != &z);
                     if !vorhanden.approvals.contains(&z) {
                         vorhanden.approvals.push(z);
                     }
@@ -295,14 +298,16 @@ fn trage_ein(view: &mut SwarmView, stimme: &Stimme) -> bool {
     let Some(p) = view.proposals.iter_mut().find(|p| p.id == stimme.proposal) else {
         return false;
     };
+    // A member's latest vote counts, as in `SwarmResult`: a rejection after
+    // an approval withdraws it, and a new approval replaces a rejection.
+    p.approvals.retain(|w| w != &stimme.waehler);
+    p.rejections.retain(|w| w != &stimme.waehler);
     let liste = if stimme.zustimmung {
         &mut p.approvals
     } else {
         &mut p.rejections
     };
-    if !liste.contains(&stimme.waehler) {
-        liste.push(stimme.waehler.clone());
-    }
+    liste.push(stimme.waehler.clone());
     true
 }
 
