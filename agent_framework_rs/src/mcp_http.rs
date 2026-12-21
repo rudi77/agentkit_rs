@@ -2,11 +2,15 @@
 //!
 //! Every JSON-RPC message is one `POST` to the server's single endpoint. The
 //! server answers either with one JSON body or with a `text/event-stream` that
-//! carries the response (and possibly server messages, which are dropped
-//! unanswered here; stdio answers server requests). A notification gets
-//! `202 Accepted`. The
+//! carries the response. A notification gets `202 Accepted`. The
 //! `Mcp-Session-Id` the server hands out on `initialize` and the negotiated
 //! protocol version go back on every later request.
+//!
+//! The event stream may carry server messages before the response. A server
+//! request gets the same answer as on stdio (`ping` an empty result, anything
+//! else JSON-RPC `-32601`), sent as its own `POST` while the stream stays open,
+//! so a server that waits for it does not stall the call. Notifications are
+//! dropped, as on stdio.
 //!
 //! A `404 Not Found` to a request that carried the `Mcp-Session-Id` means the
 //! server ended the session (MCP spec: the client must start a new one). It
@@ -14,22 +18,33 @@
 //! starts a fresh one ([`HttpSession::renewed`]) with a new `initialize`
 //! before the next call. A `404` without a session id stays a plain error.
 //!
+//! Dropping the last handle of a session that the server did not end sends
+//! `DELETE` with its `Mcp-Session-Id` (MCP spec: a client that no longer needs
+//! a session should end it). Bounded by [`CLOSE_TIMEOUT`]; any answer, also
+//! `405 Method Not Allowed` (the server does not let clients end sessions),
+//! and any error are ignored.
+//!
 //! Not implemented: the optional `GET` stream for server-initiated messages,
-//! stream resumption, `DELETE` of the session on close, OAuth. Static headers
-//! (for example `Authorization`) come from the `.mcp.json` entry.
+//! stream resumption (`Last-Event-ID`), OAuth. Static headers (for example
+//! `Authorization`) come from the `.mcp.json` entry.
 
 use crate::jsonrpc::RpcError;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Mutex;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Protocol revision announced to HTTP servers: the first one that defines
 /// Streamable HTTP. The stdio transport keeps announcing `2024-11-05`.
 pub(crate) const PROTOCOL_VERSION: &str = "2025-03-26";
 
 const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+
+/// Upper bound for the `DELETE` that ends a session on drop, so closing
+/// agentkit never waits long for a slow or unreachable server. Same grace as
+/// a stdio server gets to exit.
+const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Error message of the request that got the `404` ending the session. Lets
 /// `mcp.rs` tell that request apart from other failures on the same session.
@@ -96,6 +111,7 @@ impl HttpSession {
         params: Value,
         timeout: Duration,
     ) -> Result<Value, RpcError> {
+        let deadline = Instant::now() + timeout;
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
         let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         let resp = self.post(&msg, timeout)?;
@@ -107,7 +123,9 @@ impl HttpSession {
             .content_type()
             .eq_ignore_ascii_case("text/event-stream");
         let reply = if is_stream {
-            read_stream(resp.into_reader(), id)?
+            read_stream_with(resp.into_reader(), id, &mut |msg| {
+                self.answer_server_message(msg, deadline)
+            })?
         } else {
             read_json(resp.into_reader(), id)?
         };
@@ -137,6 +155,51 @@ impl HttpSession {
                 RpcError::Timeout => "MCP timeout while sending a notification".to_string(),
                 RpcError::Remote(e) => e.to_string(),
             })
+    }
+
+    /// Answers a server request that arrived in an event-stream reply with
+    /// [`crate::mcp::server_request_reply`], as its own `POST` (the server
+    /// acknowledges it with `202 Accepted`). Bounded by what is left of the
+    /// call's deadline; a failed answer leaves the call to its own outcome.
+    /// Notifications and other messages get no answer.
+    fn answer_server_message(&self, msg: &Value, deadline: Instant) {
+        let Some(reply) = crate::mcp::server_request_reply(msg) else {
+            return;
+        };
+        let left = deadline.saturating_duration_since(Instant::now());
+        if !left.is_zero() {
+            let _ = self.post(&reply, left);
+        }
+    }
+
+    /// Ends the session at the server: `DELETE` with its `Mcp-Session-Id`.
+    /// Nothing to do without a session id or once the server ended it. Runs
+    /// once: the session id is taken.
+    fn close(&self) {
+        if self.is_expired() {
+            return;
+        }
+        let (session_id, protocol_version) = {
+            let mut state = self.state.lock().unwrap_or_else(|p| p.into_inner());
+            (state.session_id.take(), state.protocol_version.clone())
+        };
+        let Some(session_id) = session_id else {
+            return;
+        };
+        let mut req = self
+            .agent
+            .delete(&self.url)
+            .timeout(CLOSE_TIMEOUT)
+            .set("Mcp-Session-Id", &session_id);
+        if let Some(v) = &protocol_version {
+            req = req.set("MCP-Protocol-Version", v);
+        }
+        for (name, value) in &self.headers {
+            req = req.set(name, value);
+        }
+        // `405` means the server keeps sessions until it ends them itself;
+        // errors have no one to go to while closing.
+        let _ = req.call();
     }
 
     fn post(&self, msg: &Value, timeout: Duration) -> Result<ureq::Response, RpcError> {
@@ -193,6 +256,12 @@ impl HttpSession {
     }
 }
 
+impl Drop for HttpSession {
+    fn drop(&mut self) {
+        self.close();
+    }
+}
+
 /// Whether a transport error is a socket or overall-deadline timeout.
 fn is_timeout(t: &ureq::Transport) -> bool {
     let mut source = std::error::Error::source(t);
@@ -234,9 +303,21 @@ fn read_json(reader: impl Read, id: u64) -> Result<Value, RpcError> {
     pick_response(msg, id).ok_or(RpcError::Closed)
 }
 
-/// Reads server-sent events until the response with `id` shows up. The stream
-/// ending without it counts as the server closing the connection.
+/// [`read_stream_with`] that drops every server message.
+#[cfg(test)]
 fn read_stream(reader: impl Read, id: u64) -> Result<Value, RpcError> {
+    read_stream_with(reader, id, &mut |_| {})
+}
+
+/// Reads server-sent events until the response with `id` shows up. Every
+/// message in the stream that carries a `method` (server request or
+/// notification, also inside a batch) goes to `on_message` first. The stream
+/// ending without the response counts as the server closing the connection.
+fn read_stream_with(
+    reader: impl Read,
+    id: u64,
+    on_message: &mut dyn FnMut(&Value),
+) -> Result<Value, RpcError> {
     let mut reader = BufReader::new(reader.take(MAX_RESPONSE_BYTES));
     let mut data = String::new();
     let mut line = String::new();
@@ -247,11 +328,17 @@ fn read_stream(reader: impl Read, id: u64) -> Result<Value, RpcError> {
         if event_end {
             if !data.is_empty() {
                 // A malformed event is skipped, like an invalid line on stdio.
-                if let Some(found) = serde_json::from_str(&data)
-                    .ok()
-                    .and_then(|v| pick_response(v, id))
-                {
-                    return Ok(found);
+                if let Ok(event) = serde_json::from_str::<Value>(&data) {
+                    let items = match &event {
+                        Value::Array(items) => items.as_slice(),
+                        single => std::slice::from_ref(single),
+                    };
+                    for msg in items.iter().filter(|m| m.get("method").is_some()) {
+                        on_message(msg);
+                    }
+                    if let Some(found) = pick_response(event, id) {
+                        return Ok(found);
+                    }
                 }
                 data.clear();
             }
@@ -573,5 +660,306 @@ pub(crate) mod tests {
         assert_eq!(seen[2].header("mcp-session-id"), None);
         assert_eq!(seen[2].header("mcp-protocol-version"), None);
         assert_eq!(seen[2].header("x-api-key"), Some("k"));
+    }
+}
+
+/// Session end (`DELETE`) and answers to server requests in an event stream.
+#[cfg(test)]
+mod lifecycle_tests {
+    use super::*;
+    use std::io::Write;
+    use std::net::{TcpListener, TcpStream};
+    use std::sync::Arc;
+
+    /// A request as [`raw_server`] saw it, with its HTTP method. A request
+    /// without body has `body` `Null`.
+    #[derive(Clone, Debug)]
+    struct Seen {
+        verb: String,
+        headers: Vec<(String, String)>,
+        body: Value,
+    }
+
+    impl Seen {
+        fn header(&self, name: &str) -> Option<&str> {
+            self.headers
+                .iter()
+                .find(|(k, _)| k.eq_ignore_ascii_case(name))
+                .map(|(_, v)| v.as_str())
+        }
+    }
+
+    type Log = Arc<Mutex<Vec<Seen>>>;
+
+    /// Loopback HTTP/1.1 mock, one thread per connection. Logs each request,
+    /// then hands it with the open connection and the log to `answer`, which
+    /// writes the whole reply (see [`write_reply`]).
+    fn raw_server(
+        answer: impl Fn(&Seen, &mut TcpStream, &Log) + Send + Sync + 'static,
+    ) -> (String, Log) {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let log: Log = Arc::default();
+        let (log2, answer) = (log.clone(), Arc::new(answer));
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(stream) = stream else { break };
+                let (log, answer) = (log2.clone(), answer.clone());
+                std::thread::spawn(move || {
+                    let mut reader = BufReader::new(stream.try_clone().unwrap());
+                    let mut stream = stream;
+                    let mut first = String::new();
+                    if reader.read_line(&mut first).unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let verb = first.split(' ').next().unwrap_or("").to_string();
+                    let mut headers = Vec::new();
+                    let mut length = 0usize;
+                    loop {
+                        let mut h = String::new();
+                        reader.read_line(&mut h).unwrap();
+                        let h = h.trim_end().to_string();
+                        if h.is_empty() {
+                            break;
+                        }
+                        let (k, v) = h.split_once(':').unwrap();
+                        if k.eq_ignore_ascii_case("content-length") {
+                            length = v.trim().parse().unwrap();
+                        }
+                        headers.push((k.to_string(), v.trim().to_string()));
+                    }
+                    let mut body = vec![0u8; length];
+                    reader.read_exact(&mut body).unwrap();
+                    let seen = Seen {
+                        verb,
+                        headers,
+                        body: serde_json::from_slice(&body).unwrap_or(Value::Null),
+                    };
+                    log.lock().unwrap().push(seen.clone());
+                    answer(&seen, &mut stream, &log);
+                });
+            }
+        });
+        (url, log)
+    }
+
+    /// Writes a complete reply with `Content-Length` and `Connection: close`.
+    fn write_reply(stream: &mut TcpStream, status: &str, extra: &[(&str, &str)], body: &str) {
+        let mut head = format!(
+            "HTTP/1.1 {status}\r\nConnection: close\r\nContent-Length: {}\r\n",
+            body.len()
+        );
+        for (k, v) in extra {
+            head.push_str(&format!("{k}: {v}\r\n"));
+        }
+        head.push_str("\r\n");
+        let _ = stream.write_all(head.as_bytes());
+        let _ = stream.write_all(body.as_bytes());
+    }
+
+    /// Answers `initialize` with session `sess-9`.
+    fn initialize_reply(seen: &Seen, stream: &mut TcpStream) {
+        let body = json!({"jsonrpc": "2.0", "id": seen.body["id"],
+                          "result": {"protocolVersion": "2025-03-26"}});
+        write_reply(
+            stream,
+            "200 OK",
+            &[
+                ("Content-Type", "application/json"),
+                ("Mcp-Session-Id", "sess-9"),
+            ],
+            &body.to_string(),
+        );
+    }
+
+    /// A server that hands out `sess-9`, answers `tools/list` with `404` and
+    /// `DELETE` with `delete_status`.
+    fn closing_server(delete_status: &'static str) -> (String, Log) {
+        raw_server(move |seen, stream, _| match seen.verb.as_str() {
+            "DELETE" => write_reply(stream, delete_status, &[], ""),
+            _ if seen.body["method"] == "initialize" => initialize_reply(seen, stream),
+            _ => write_reply(stream, "404 Not Found", &[], ""),
+        })
+    }
+
+    fn verbs(log: &Log) -> Vec<String> {
+        log.lock().unwrap().iter().map(|s| s.verb.clone()).collect()
+    }
+
+    #[test]
+    fn dropping_a_session_sends_delete_with_its_id_and_headers() {
+        let (url, log) = closing_server("200 OK");
+        let session = HttpSession::new(&url, &[("X-Api-Key".into(), "k".into())]);
+        session
+            .request("initialize", json!({}), Duration::from_secs(5))
+            .unwrap();
+        drop(session);
+        assert_eq!(verbs(&log), ["POST", "DELETE"]);
+        let seen = log.lock().unwrap();
+        let delete = &seen[1];
+        assert_eq!(delete.header("mcp-session-id"), Some("sess-9"));
+        assert_eq!(delete.header("mcp-protocol-version"), Some("2025-03-26"));
+        assert_eq!(delete.header("x-api-key"), Some("k"));
+        assert_eq!(delete.body, Value::Null);
+    }
+
+    /// `405`: the server does not let clients end sessions. Nothing to do.
+    #[test]
+    fn delete_answered_with_405_is_ignored() {
+        let (url, log) = closing_server("405 Method Not Allowed");
+        let session = HttpSession::new(&url, &[]);
+        session
+            .request("initialize", json!({}), Duration::from_secs(5))
+            .unwrap();
+        drop(session);
+        assert_eq!(verbs(&log), ["POST", "DELETE"]);
+    }
+
+    #[test]
+    fn no_delete_without_a_session_id() {
+        let (url, log) = closing_server("200 OK");
+        let session = HttpSession::new(&url, &[]);
+        session
+            .request("tools/list", json!({}), Duration::from_secs(5))
+            .unwrap_err();
+        drop(session);
+        assert_eq!(verbs(&log), ["POST"]);
+    }
+
+    /// The server already ended the session (`404`); a `DELETE` would only
+    /// get another `404`.
+    #[test]
+    fn no_delete_after_the_server_ended_the_session() {
+        let (url, log) = closing_server("200 OK");
+        let session = HttpSession::new(&url, &[]);
+        session
+            .request("initialize", json!({}), Duration::from_secs(5))
+            .unwrap();
+        session
+            .request("tools/list", json!({}), Duration::from_secs(5))
+            .unwrap_err();
+        assert!(session.is_expired());
+        drop(session);
+        assert_eq!(verbs(&log), ["POST", "POST"]);
+    }
+
+    /// Closing never waits long for a server that does not answer `DELETE`.
+    #[test]
+    fn delete_to_a_silent_server_is_bounded() {
+        let (url, log) = raw_server(|seen, stream, _| {
+            if seen.verb == "DELETE" {
+                std::thread::sleep(Duration::from_secs(8));
+            } else {
+                initialize_reply(seen, stream);
+            }
+        });
+        let session = HttpSession::new(&url, &[]);
+        session
+            .request("initialize", json!({}), Duration::from_secs(5))
+            .unwrap();
+        let start = Instant::now();
+        drop(session);
+        assert!(
+            start.elapsed() < CLOSE_TIMEOUT + Duration::from_secs(2),
+            "{:?}",
+            start.elapsed()
+        );
+        assert_eq!(verbs(&log), ["POST", "DELETE"]);
+    }
+
+    /// Answers the client sent: bodies with `result` or `error`, no `method`.
+    fn answers(log: &Log) -> Vec<Seen> {
+        log.lock()
+            .unwrap()
+            .iter()
+            .filter(|s| s.verb == "POST" && s.body.get("method").is_none())
+            .cloned()
+            .collect()
+    }
+
+    /// The server sends a notification, a request it has no capability for
+    /// and a `ping` in the event stream of a call, and only sends the call's
+    /// response once both requests are answered (as a server waiting for a
+    /// sampling result would).
+    #[test]
+    fn server_requests_in_the_stream_are_answered_while_the_call_waits() {
+        let (url, log) = raw_server(|seen, stream, log| {
+            if seen.verb != "POST" {
+                return write_reply(stream, "200 OK", &[], "");
+            }
+            match seen.body["method"].as_str() {
+                Some("initialize") => initialize_reply(seen, stream),
+                Some("tools/call") => {
+                    let _ = stream.write_all(
+                        b"HTTP/1.1 200 OK\r\nConnection: close\r\n\
+                          Content-Type: text/event-stream\r\n\r\n",
+                    );
+                    let note = json!({"jsonrpc": "2.0", "method": "notifications/progress"});
+                    let ask = json!({"jsonrpc": "2.0", "id": "srv-1",
+                                     "method": "sampling/createMessage", "params": {}});
+                    let ping = json!({"jsonrpc": "2.0", "id": 5, "method": "ping"});
+                    let events = format!("data: {note}\n\ndata: {ask}\n\ndata: {ping}\n\n");
+                    let _ = stream.write_all(events.as_bytes());
+                    let _ = stream.flush();
+                    let deadline = Instant::now() + Duration::from_secs(5);
+                    while answers(log).len() < 2 && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    let done = json!({"jsonrpc": "2.0", "id": seen.body["id"],
+                                      "result": {"answered": answers(log).len()}});
+                    let _ = stream.write_all(format!("data: {done}\n\n").as_bytes());
+                }
+                // The client's answers: accepted without body.
+                _ => write_reply(stream, "202 Accepted", &[], ""),
+            }
+        });
+        let session = HttpSession::new(&url, &[("X-Api-Key".into(), "k".into())]);
+        session
+            .request("initialize", json!({}), Duration::from_secs(5))
+            .unwrap();
+        let out = session
+            .request("tools/call", json!({}), Duration::from_secs(10))
+            .unwrap();
+        assert_eq!(out["answered"], 2, "response came before the answers");
+
+        let answers = answers(&log);
+        assert_eq!(answers.len(), 2, "no answer to the notification");
+        let to = |id: Value| answers.iter().find(|s| s.body["id"] == id).unwrap();
+        let refused = to(json!("srv-1"));
+        assert_eq!(refused.body["error"]["code"], -32601);
+        assert_eq!(to(json!(5)).body["result"], json!({}));
+        for answer in &answers {
+            assert_eq!(answer.header("mcp-session-id"), Some("sess-9"));
+            assert_eq!(answer.header("mcp-protocol-version"), Some("2025-03-26"));
+            assert_eq!(answer.header("x-api-key"), Some("k"));
+        }
+    }
+
+    /// Server messages inside a batch event reach the handler too; the
+    /// response in the same batch is still returned.
+    #[test]
+    fn stream_hands_server_messages_of_a_batch_to_the_handler() {
+        let events = "data: [{\"jsonrpc\":\"2.0\",\"id\":\"a\",\"method\":\"roots/list\"},\
+                      {\"jsonrpc\":\"2.0\",\"method\":\"notifications/message\"},\
+                      {\"jsonrpc\":\"2.0\",\"id\":7,\"result\":{\"ok\":true}}]\n\n";
+        let mut seen = Vec::new();
+        let reply = read_stream_with(events.as_bytes(), 7, &mut |m| {
+            seen.push(m["method"].as_str().unwrap().to_string())
+        })
+        .unwrap();
+        assert_eq!(reply["result"]["ok"], true);
+        assert_eq!(seen, ["roots/list", "notifications/message"]);
+    }
+
+    /// No answer is sent once the call's deadline passed.
+    #[test]
+    fn no_answer_after_the_deadline() {
+        let (url, log) = raw_server(|_, stream, _| write_reply(stream, "202 Accepted", &[], ""));
+        let session = HttpSession::new(&url, &[]);
+        let ask = json!({"jsonrpc": "2.0", "id": 1, "method": "roots/list"});
+        session.answer_server_message(&ask, Instant::now());
+        assert!(log.lock().unwrap().is_empty());
+        session.answer_server_message(&ask, Instant::now() + Duration::from_secs(5));
+        assert_eq!(answers(&log).len(), 1);
     }
 }

@@ -225,8 +225,10 @@ const TIMEOUT_MARKER: &str = "MCP-Timeout";
 /// no other capability (no roots, sampling, elicitation), so every other
 /// request gets JSON-RPC `-32601`; without a reply the server would wait for
 /// its own deadline. A notification (no `id`) gets no reply, nor does a line
-/// that is no JSON-RPC 2.0 request (a server logging JSON on stdout).
-fn server_request_reply(msg: &Value) -> Option<Value> {
+/// that is no JSON-RPC 2.0 request (a server logging JSON on stdout). Used by
+/// both transports: the stdio reader and `mcp_http.rs` for requests inside an
+/// event-stream reply.
+pub(crate) fn server_request_reply(msg: &Value) -> Option<Value> {
     let id = msg
         .get("id")
         .filter(|id| id.is_number() || id.is_string())?;
@@ -353,7 +355,9 @@ impl Inner {
     }
 
     /// Ends a stdio server before its replacement starts (bounded, see
-    /// [`Session::shut_down`]), so the two never run at once.
+    /// [`Session::shut_down`]), so the two never run at once. An HTTP session
+    /// is only replaced once the server ended it; a live one sends its
+    /// `DELETE` when it is dropped (see `mcp_http.rs`).
     fn shut_down(&self) {
         match self {
             Inner::Stdio(session) => session.shut_down(),
