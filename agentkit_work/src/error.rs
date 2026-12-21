@@ -23,6 +23,10 @@ pub enum WorkError {
     /// Das Projektverzeichnis ist durch eine `work.lock`-Sperrdatei eines
     /// anderen, noch laufenden `WorkStore` belegt (Befund 1 der Handprobe).
     Locked(String),
+    /// The journal was written in an older known `schema_version`. Opening
+    /// never upgrades it on its own; `agentkit work migrate` does, after a
+    /// backup copy.
+    Outdated(String),
 }
 
 impl fmt::Display for WorkError {
@@ -34,6 +38,7 @@ impl fmt::Display for WorkError {
             WorkError::NotFound(m) => write!(f, "nicht gefunden: {m}"),
             WorkError::Transition(m) => write!(f, "unzulässiger Statusübergang: {m}"),
             WorkError::Locked(m) => write!(f, "gesperrt: {m}"),
+            WorkError::Outdated(m) => write!(f, "journal needs migration: {m}"),
         }
     }
 }

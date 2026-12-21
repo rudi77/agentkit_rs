@@ -15,7 +15,8 @@
 //! installiertes `git`-Binary reicht, und `std::process::Command` hält den
 //! C-Compiler draußen.
 
-use std::process::{Command, Output};
+use std::io::Read;
+use std::process::{Command, Output, Stdio};
 
 /// Laufzeit-Identität für jeden Commit/Merge, den diese Runtime selbst
 /// erzeugt. Bewusst NICHT die globale `user.name`/`user.email`-Konfiguration
@@ -389,6 +390,82 @@ pub fn abort_merge(workspace: &str) -> Result<(), String> {
     Ok(())
 }
 
+/// The change from `from` to `to` as text: a `--stat` summary, then the
+/// patch. For the verifier of a git-isolated item, which does not see the
+/// item branch otherwise. External diff drivers and textconv filters are
+/// off: the text must come from Git itself, not from a program the
+/// repository configures. `--` ends the revisions, so a file named like a
+/// branch cannot make them ambiguous.
+///
+/// Reads at most `max_bytes` (plus one, to notice the cut) of Git's output
+/// and then stops Git: a diff of a large generated file must not be held in
+/// memory whole, only to be cut afterwards. The flag says whether the text
+/// was cut.
+pub fn diff(
+    workspace: &str,
+    from: &str,
+    to: &str,
+    max_bytes: usize,
+) -> Result<(String, bool), String> {
+    let args = [
+        "diff",
+        "--no-color",
+        "--no-ext-diff",
+        "--no-textconv",
+        "--stat",
+        "--patch",
+        from,
+        to,
+        "--",
+    ];
+    let mut child = Command::new("git")
+        .args(args)
+        .current_dir(workspace)
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .map_err(|e| format!("git {}: {e}", args.join(" ")))?;
+    let mut text = Vec::new();
+    let read = child
+        .stdout
+        .take()
+        .map(|stdout| {
+            stdout
+                .take(max_bytes as u64 + 1)
+                .read_to_end(&mut text)
+                .map(|_| ())
+        })
+        .unwrap_or(Ok(()));
+    let cut = text.len() > max_bytes;
+    if cut || read.is_err() {
+        // Git may still be writing; the rest is not wanted.
+        let _ = child.kill();
+    }
+    let output = child
+        .wait_with_output()
+        .map_err(|e| format!("git {}: {e}", args.join(" ")))?;
+    read.map_err(|e| format!("diff {from}..{to} not readable: {e}"))?;
+    if cut || output.status.success() {
+        text.truncate(max_bytes);
+        Ok((String::from_utf8_lossy(&text).into_owned(), cut))
+    } else {
+        Err(format!(
+            "diff {from}..{to} not available: {}",
+            shortest_line(&output.stderr)
+        ))
+    }
+}
+
+/// The parent of `commit` (`git rev-parse --verify <commit>^1`).
+pub fn parent_commit(workspace: &str, commit: &str) -> Result<String, String> {
+    let rev = format!("{commit}^1");
+    require_success(
+        run(workspace, &["rev-parse", "--verify", "--quiet", &rev])?,
+        &format!("parent of '{commit}' not found"),
+    )
+}
+
 /// Dateien mit ungelöstem Merge-Konflikt (`git diff --name-only
 /// --diff-filter=U`) — nur während eines laufenden, noch nicht
 /// abgebrochenen Konflikts aussagekräftig.
@@ -686,6 +763,30 @@ mod tests {
         abort_merge(&ws).unwrap();
         assert!(is_clean(&ws).unwrap(), "nach dem Abbruch sauber");
         assert_eq!(current_branch(&ws).unwrap(), "main");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #305: `diff` stops reading at the cap and says so; under the cap the
+    /// whole text comes back uncut.
+    #[test]
+    fn diff_is_read_only_up_to_the_cap() {
+        let dir = tmp_repo("diff_cap");
+        let ws = dir.to_string_lossy().to_string();
+        let base = current_commit(&ws).unwrap();
+        std::fs::write(
+            dir.join("big.txt"),
+            "a line of a large file\n".repeat(20_000),
+        )
+        .unwrap();
+        commit_all(&ws, "big").unwrap().expect("commit");
+        let (text, cut) = diff(&ws, &base, "HEAD", 1000).unwrap();
+        assert!(cut);
+        assert!(text.len() <= 1000, "{}", text.len());
+        assert!(text.contains("big.txt"), "{text}");
+        let (whole, cut) = diff(&ws, &base, "HEAD", 10_000_000).unwrap();
+        assert!(!cut);
+        assert!(whole.len() > 400_000, "{}", whole.len());
+        assert!(diff(&ws, &base, "refs/heads/no-such-branch", 1000).is_err());
         std::fs::remove_dir_all(&dir).ok();
     }
 }
