@@ -29,6 +29,16 @@ sonst:
 
 ### Bewusste Unterschiede zu Python
 
+- **[Repository map](docs/USER_MANUAL.md#repository-map) (`repo_map`, Rust only).**
+  Enable with `AGENTKIT_REPO_MAP=1` or call `CodingTools::with_repo_map(true)`
+  before registering tools. This keeps the default tool list and its prompt
+  cost unchanged. Ask for a directory overview or find declarations by name
+  before reading their bodies. The tool shares the file walk, sandbox and size limit with
+  `grep`. It uses the existing regex crate to keep the offline build free of
+  native grammar dependencies. Only the patterns are cached. Each call reads
+  the current files, so edits outside the agent are visible and no source
+  index is written to disk. The outline is approximate and has no call graph
+  or reference resolution.
 - **`doc_ingest` — große Dokumente als Abschnitte (`src/documents.rs`).** Das Original
   kennt kein Pendant. Das Tool zerlegt ein PDF (Feature `pdf`), Markdown oder Text an
   den Überschriften deterministisch in Abschnitte von höchstens 12.000

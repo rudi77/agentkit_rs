@@ -280,16 +280,10 @@ pub struct ExtraToolCtx<'a> {
 /// `Arc` statt Referenz, damit [`crate::tui::TuiConfig`] ohne Lifetime auskommt.
 pub type ExtraTools = Arc<dyn Fn(&mut ToolRegistry, &ExtraToolCtx) + Send + Sync>;
 
-/// Opt-in for the background-shell tools (`shell_start`, `shell_output`,
-/// `shell_stop`): `AGENTKIT_BACKGROUND_SHELLS=1` (or `true`). Read from the
-/// environment like `AGENTKIT_HOOKS`, so every build path (CLI, TUI, work
-/// runner) behaves the same without a new flag. Off by default: the tool list
-/// the model sees stays unchanged.
-fn background_shells_enabled() -> bool {
-    matches!(
-        std::env::var("AGENTKIT_BACKGROUND_SHELLS").as_deref(),
-        Ok("1") | Ok("true")
-    )
+/// Keep optional schemas out of the model's default tool list across CLI,
+/// TUI and work runs.
+fn tool_enabled(variable: &str) -> bool {
+    matches!(std::env::var(variable).as_deref(), Ok("1") | Ok("true"))
 }
 
 /// Konfiguration des vollen Coding-Agenten (gemeinsam von CLI und TUI befüllt).
@@ -755,7 +749,8 @@ pub fn build_coding_agent(
         // From the user config, never from the repository: a language server
         // starts without approval, like a hook.
         .with_lsp(crate::lsp::Lsp::from_user_config())
-        .with_background_shells(background_shells_enabled());
+        .with_repo_map(tool_enabled("AGENTKIT_REPO_MAP"))
+        .with_background_shells(tool_enabled("AGENTKIT_BACKGROUND_SHELLS"));
     let mut tools = ToolRegistry::new();
     coding.register(&mut tools, None);
 
@@ -825,6 +820,16 @@ pub fn build_coding_agent(
     } else {
         builtin_roles()
     };
+    // Apply the opt-in before merging user roles so their allowlists stay exact.
+    if tools.has("repo_map") {
+        for role in &mut roles {
+            if matches!(role.name.as_str(), "explorer" | "reviewer") {
+                if let Some(names) = &mut role.tools {
+                    names.push("repo_map".into());
+                }
+            }
+        }
+    }
     // Mehrere Verzeichnisse mit `;` wie bei `--skills`; bei gleichem Rollennamen
     // gewinnt das später genannte (so mischt `merge_roles`).
     for dir in cfg.agents.into_iter().flat_map(|d| d.split(';')) {

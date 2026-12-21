@@ -9093,3 +9093,222 @@ fn abgeschnittene_grosse_tool_argumente_bleiben_gueltiges_json() {
     let v: Value = serde_json::from_str(gespeichert).expect("gültiges JSON");
     assert!(v["truncated_arguments"].is_string());
 }
+
+// --------------------------------------------------------- Repository map
+
+#[test]
+fn repo_map_is_opt_in_and_reaches_the_model_as_a_read_only_tool() {
+    let (ws, _) = allow_read_workspace("map_agent");
+    std::fs::write(
+        ws.join("lib.rs"),
+        "// fn hidden()\n\npub(crate) async fn serve() {}\n",
+    )
+    .unwrap();
+    let mut tools = ToolRegistry::new();
+    let coding = CodingTools::new(ws.to_str().unwrap(), true);
+    coding.register(&mut tools, None);
+    assert!(!tools.has("repo_map"));
+    let coding = coding.with_repo_map(true);
+    let mut tools = ToolRegistry::new();
+    coding.register(&mut tools, Some(&["grep"]));
+    assert!(!tools.has("repo_map"));
+    coding.register(&mut tools, Some(&["repo_map"]));
+    let tools = tools.dry_run_blocking(|_| true);
+    assert_eq!(
+        tools.effect("repo_map"),
+        Some(agentkit::ToolEffect::ReadOnly)
+    );
+    let llm = Arc::new(FakeLlm::new(vec![
+        vec![Chunk::tool(0, "map", "repo_map", "{}")],
+        vec![Chunk::text("done")],
+    ]));
+    Agent::new(llm.clone(), tools).run("Where is serve defined?");
+    let seen = llm.seen_messages.lock().unwrap();
+    let result = seen[1].iter().find(|msg| msg["role"] == "tool").unwrap();
+    assert_eq!(result["content"], "lib.rs\n  3: pub(crate) async fn serve");
+    std::fs::remove_dir_all(ws.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn repo_map_orders_files_and_filters_names_without_matching_bodies() {
+    let (ws, _) = allow_read_workspace("map_names");
+    std::fs::create_dir(ws.join("src")).unwrap();
+    for (file, source) in [
+        (
+            "src/api.py",
+            "\u{feff}class API:\r\n    async def lookup(self): pass",
+        ),
+        (
+            "src/app.tsx",
+            "export interface Options {}\nexport const run = lookup();",
+        ),
+        ("src/README.md", "# Usage\n## Lookup examples"),
+        ("main.go", "func (db *DB) Lookup() {}"),
+        ("other.txt", "def lookup(): pass"),
+    ] {
+        std::fs::write(ws.join(file), source).unwrap();
+    }
+    let mut tools = ToolRegistry::new();
+    CodingTools::new(ws.to_str().unwrap(), false)
+        .with_repo_map(true)
+        .register(&mut tools, None);
+    let map = |args| tools.call("repo_map", args).unwrap();
+    let expected = "main.go\n  1: func (db *DB) Lookup\nsrc/README.md\n  2: ## Lookup examples\nsrc/api.py\n  2: async def lookup";
+    assert_eq!(map(json!({"query":"LOOKup"})), expected);
+    assert_eq!(
+        map(json!({"path":"src","glob":"*.tsx"})),
+        "src/app.tsx\n  1: export interface Options\n  2: export const run"
+    );
+    std::fs::write(ws.join("src/api.py"), "class New:\n    pass").unwrap();
+    assert_eq!(
+        map(json!({"path":"src/api.py","glob":"*.py"})),
+        "src/api.py\n  1: class New"
+    );
+    assert!(map(json!({"query":"[.*"})).contains("No matching"));
+    std::fs::remove_dir_all(ws.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn repo_map_respects_git_and_fixed_ignores_and_skips_non_source_files() {
+    let (dir, mut tools) = gitignore_repo("map");
+    CodingTools::new(dir.to_str().unwrap(), false)
+        .with_repo_map(true)
+        .register(&mut tools, Some(&["repo_map"]));
+    std::fs::create_dir(dir.join("target")).unwrap();
+    std::fs::write(dir.join("target/temp.rs"), "fn generated() {}").unwrap();
+    std::fs::write(dir.join("build/temp.rs"), "fn ignored() {}").unwrap();
+    std::fs::write(dir.join("binary.rs"), "fn binary() {}\n\0").unwrap();
+    std::fs::write(dir.join("invalid.rs"), b"fn invalid() {}\n\xff").unwrap();
+    std::fs::File::create(dir.join("large.rs"))
+        .unwrap()
+        .set_len(2 * 1024 * 1024 + 1)
+        .unwrap();
+    std::fs::write(dir.join("src/main.rs"), "fn visible() {}").unwrap();
+    let map = |args| tools.call("repo_map", args).unwrap();
+    assert_eq!(
+        map(json!({})),
+        "(Skipped files over 2 MiB: 1)\nsrc/main.rs\n  1: fn visible"
+    );
+    assert_eq!(map(json!({"include_ignored":true})), "(Skipped files over 2 MiB: 1)\nbuild/temp.rs\n  1: fn ignored\nsrc/main.rs\n  1: fn visible");
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
+fn repo_map_checks_sandbox_and_uses_absolute_paths_in_read_roots() {
+    let (ws, ext) = allow_read_workspace("map_roots");
+    let file = ext.join("external.js");
+    std::fs::write(&file, "export function external() {}").unwrap();
+    let mut tools = ToolRegistry::new();
+    let coding = CodingTools::new(ws.to_str().unwrap(), false).with_repo_map(true);
+    coding.register(&mut tools, None);
+    assert!(tools
+        .call("repo_map", json!({"path": "../extern"}))
+        .is_err());
+    #[cfg(unix)]
+    {
+        std::os::unix::fs::symlink(&ext, ws.join("link")).unwrap();
+        assert!(tools.call("repo_map", json!({"path":"link"})).is_err());
+        assert!(!tools
+            .call("repo_map", json!({}))
+            .unwrap()
+            .contains("external"));
+    }
+    let mut allowed = ToolRegistry::new();
+    coding
+        .with_read_roots(vec![ext.display().to_string()])
+        .register(&mut allowed, None);
+    let result = allowed.call("repo_map", json!({"path":ext})).unwrap();
+    assert!(
+        result.ends_with("external.js\n  1: export function external"),
+        "{result}"
+    );
+    assert!(std::path::Path::new(result.lines().next().unwrap()).is_absolute());
+    std::fs::remove_dir_all(ws.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn repo_map_limits_overviews_but_can_find_later_symbols() {
+    let (ws, _) = allow_read_workspace("map_budget");
+    let text: String = (0..100).map(|i| format!("fn café_{i}() {{}}\n")).collect();
+    std::fs::write(ws.join("a.rs"), text).unwrap();
+    std::fs::write(ws.join("b.rs"), "pub struct Other;").unwrap();
+    let mut tools = ToolRegistry::new();
+    CodingTools::new(ws.to_str().unwrap(), false)
+        .with_repo_map(true)
+        .register(&mut tools, None);
+    let map = |args| tools.call("repo_map", args).unwrap();
+    let overview = map(json!({}));
+    assert!(overview.contains("more in this file"));
+    assert!(!overview.contains("café_99"));
+    assert!(overview.contains("pub struct Other"));
+    assert_eq!(map(json!({"query":"CAFÉ_99"})), "a.rs\n  100: fn café_99");
+    assert!(map(json!({"path":"a.rs"})).ends_with("100: fn café_99"));
+    let small = map(json!({"path":"a.rs","max_chars":256}));
+    assert!(small.chars().count() <= 256 && small.contains("Map truncated"));
+    assert!(map(json!({"max_chars":0})).starts_with("ERROR:"));
+    assert!(map(json!({"path":123})).starts_with("ERROR:"));
+    std::fs::remove_dir_all(ws.parent().unwrap()).unwrap();
+}
+
+#[test]
+fn repo_map_opt_in_reaches_builtin_roles_without_widening_overrides() {
+    // Keep the environment change local to this test, even under parallel runs.
+    if std::env::var("AGENTKIT_REPO_MAP").as_deref() != Ok("1") {
+        let status = std::process::Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "repo_map_opt_in_reaches_builtin_roles_without_widening_overrides",
+            ])
+            .env("AGENTKIT_REPO_MAP", "1")
+            .status()
+            .unwrap();
+        assert!(status.success());
+        return;
+    }
+
+    let (ws, roles_dir) = allow_read_workspace("map_roles");
+    std::fs::write(
+        roles_dir.join("reviewer.md"),
+        "---\nname: reviewer\ndescription: Check files\ntools: read_file\n---\nRead only.",
+    )
+    .unwrap();
+    let cfg = agentkit::CodingAgentConfig {
+        workspace: ws.to_str().unwrap(),
+        strategy: Strategy::Plain,
+        max_steps: 4,
+        skills: None,
+        agents: roles_dir.to_str(),
+        agents_only: false,
+        protect_paths: &[],
+        allow_read: &[],
+        memory: None,
+        subagents: true,
+        system: None,
+        tool_system: None,
+        verify: false,
+        shell_timeout: 5,
+        dry_run: true,
+        extra_tools: None,
+        helper_ctx_budget: None,
+        project_instructions: false,
+    };
+    let (agent, _, _, roles, base, _) = agentkit::build_coding_agent(
+        Arc::new(FakeLlm::new(vec![])),
+        &cfg,
+        Arc::new(|_| false),
+        Arc::new(agentkit::McpHub::empty()),
+    );
+    assert!(agent.tools.has("repo_map") && base.has("repo_map"));
+    let allowed = |name: &str| {
+        roles
+            .iter()
+            .find(|r| r.name == name)
+            .unwrap()
+            .tools
+            .as_ref()
+            .unwrap()
+    };
+    assert!(allowed("explorer").iter().any(|tool| tool == "repo_map"));
+    assert_eq!(allowed("reviewer"), &["read_file"]);
+    std::fs::remove_dir_all(ws.parent().unwrap()).unwrap();
+}
