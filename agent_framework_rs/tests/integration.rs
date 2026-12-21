@@ -8874,3 +8874,146 @@ fn abgeschnittene_grosse_tool_argumente_bleiben_gueltiges_json() {
     let v: Value = serde_json::from_str(gespeichert).expect("gültiges JSON");
     assert!(v["truncated_arguments"].is_string());
 }
+
+/// Registry with one `echo` tool, for the context record tests below.
+fn echo_registry() -> ToolRegistry {
+    let mut tools = ToolRegistry::new();
+    tools.add(
+        "echo",
+        "Returns the text.",
+        json!({"type": "object", "properties": {"text": {"type": "string"}}}),
+        |a: Value| Ok(a["text"].as_str().unwrap_or("").to_string()),
+    );
+    tools
+}
+
+/// All context records on `q`, in order.
+fn context_records(q: &std::sync::mpsc::Receiver<AgentEvent>) -> Vec<Value> {
+    let mut records = Vec::new();
+    while let Ok(ev) = q.try_recv() {
+        if let EventData::Structured { kind, payload } = &ev.data {
+            if kind == agentkit::CONTEXT_SNAPSHOT {
+                records.push(payload.clone());
+            }
+        }
+    }
+    records
+}
+
+/// Checks the report of every record against a full count over the history a
+/// trace reader rebuilds from the records (appending at `messages_from`).
+fn assert_reports_match_full_count(records: &[Value]) {
+    let mut history: Vec<Value> = Vec::new();
+    for (i, record) in records.iter().enumerate() {
+        history.truncate(record["messages_from"].as_u64().unwrap() as usize);
+        history.extend(record["messages"].as_array().unwrap().iter().cloned());
+        assert_eq!(
+            history.len() as u64,
+            record["messages_total"].as_u64().unwrap()
+        );
+        let mut fresh = Agent::builder(Arc::new(FakeLlm::new(vec![])))
+            .tools(echo_registry())
+            .strategy(Strategy::Plain)
+            .build();
+        fresh.memory = ShortTermMemory::new(None);
+        for m in &history {
+            fresh.memory.add(m.clone());
+        }
+        let full = serde_json::to_value(agentkit::context_report(&fresh)).unwrap();
+        assert_eq!(
+            record["report"], full,
+            "record {i}: report differs from a full count"
+        );
+    }
+}
+
+/// The record counts only the new messages for its report (#313). Across
+/// runs and a rewind, every report still equals a full count of the history.
+#[test]
+fn context_record_report_matches_a_full_count() {
+    let bus = EventBus::new();
+    let q = bus.subscribe();
+    let llm = Arc::new(FakeLlm::new(vec![
+        vec![Chunk::tool(0, "c1", "echo", "{\"text\": \"one\"}")],
+        vec![Chunk::text("first answer")],
+        vec![Chunk::text("second answer")],
+        vec![Chunk::tool(0, "c2", "echo", "{\"text\": \"three\"}")],
+        vec![Chunk::text("third answer")],
+    ]));
+    let mut agent = Agent::builder(llm)
+        .tools(echo_registry())
+        .strategy(Strategy::Plain)
+        .build();
+
+    agent.run_on_bus("first question", &bus, -1, None, "");
+    agent.run_on_bus("second question", &bus, -1, None, "");
+    assert!(matches!(
+        agent.rewind_to_turn(2),
+        agentkit::RewindOutcome::Done(_)
+    ));
+    agent.run_on_bus("third question", &bus, -1, None, "");
+
+    let records = context_records(&q);
+    assert_eq!(records.len(), 8);
+    // The rewind made the next record start over.
+    assert_eq!(records[5]["messages_from"], 0);
+    assert_reports_match_full_count(&records);
+}
+
+/// A history taken over with `adopt_history` replaces the old one: the next
+/// record sends all of it, and its report counts the new history only.
+#[test]
+fn context_record_after_adopt_history_sends_the_whole_history() {
+    let bus = EventBus::new();
+    let q = bus.subscribe();
+    let llm = Arc::new(FakeLlm::new(vec![
+        vec![Chunk::text("first answer")],
+        vec![Chunk::text("second answer")],
+    ]));
+    let mut agent = Agent::builder(llm)
+        .tools(echo_registry())
+        .strategy(Strategy::Plain)
+        .build();
+    agent.run_on_bus("first question", &bus, -1, None, "");
+
+    let mut loaded = ShortTermMemory::new(None);
+    for i in 0..6 {
+        loaded.add_user(&format!("loaded question {i} with some more text"));
+        loaded.add(json!({"role": "assistant", "content": format!("loaded answer {i}")}));
+    }
+    agent.adopt_history(loaded);
+    agent.run_on_bus("second question", &bus, -1, None, "");
+
+    let records = context_records(&q);
+    assert_eq!(records.len(), 4);
+    assert_eq!(records[2]["messages_from"], 0);
+    assert_eq!(records[2]["messages_total"], 13);
+    assert_reports_match_full_count(&records);
+}
+
+/// `/compact` rewrites the history: the next record sends all of it, and its
+/// report counts the compacted history, not the old one.
+#[test]
+fn context_record_after_compact_now_sends_the_whole_history() {
+    let bus = EventBus::new();
+    let q = bus.subscribe();
+    let llm = Arc::new(FakeLlm::new(
+        (0..5)
+            .map(|i| vec![Chunk::text(&format!("answer {i}"))])
+            .collect(),
+    ));
+    let mut agent = Agent::builder(llm)
+        .tools(echo_registry())
+        .strategy(Strategy::Plain)
+        .build();
+    for i in 0..4 {
+        agent.run_on_bus(&format!("question {i}"), &bus, -1, None, "");
+    }
+    assert!(agent.compact_now(None), "nothing was compacted");
+    agent.run_on_bus("question 4", &bus, -1, None, "");
+
+    let records = context_records(&q);
+    assert_eq!(records.len(), 10);
+    assert_eq!(records[8]["messages_from"], 0);
+    assert_reports_match_full_count(&records);
+}

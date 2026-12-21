@@ -687,6 +687,10 @@ pub struct Agent {
     /// sie sind oft der größte feste Posten und blieben sonst in jedem Schritt
     /// erneut im Trace stehen.
     traced_tools: u64,
+    /// Token counts of the first `traced_messages` messages, for the report in
+    /// the context record. Starts over whenever the record sends the whole
+    /// history again (`traced_messages` back to 0 or the history shorter).
+    traced_tally: crate::app::HistoryTally,
 }
 
 impl Agent {
@@ -715,6 +719,8 @@ impl Agent {
     /// und Kontext nicht auseinanderlaufen. Ein aus dem Snapshot fortgesetzter
     /// Kontext hat den Verlauf bereits; dort wird nichts nachgespielt.
     pub fn adopt_history(&mut self, memory: ShortTermMemory) {
+        // A new history: the next context record sends all of it.
+        self.traced_messages = 0;
         self.verlauf().uebernehmen(memory);
     }
 
@@ -729,7 +735,12 @@ impl Agent {
     pub fn compact_now(&mut self, hint: Option<&str>) -> bool {
         // Eigener Griff aufs Modell: die Sicht auf den Verlauf borgt `self` ganz.
         let llm = Arc::clone(&self.llm);
-        self.verlauf().verdichten_jetzt(llm.as_ref(), hint)
+        let verdichtet = self.verlauf().verdichten_jetzt(llm.as_ref(), hint);
+        if verdichtet {
+            // The history was rewritten: the next context record sends all of it.
+            self.traced_messages = 0;
+        }
+        verdichtet
     }
 
     /// Verwaltet ctxman den Kontext (`--ctx`)? Dann rendert **er** die
@@ -1617,11 +1628,17 @@ impl Agent {
             0
         };
         self.traced_messages = gesamt;
+        // The report counts only the new messages; the ones before `ab` are
+        // in the tally from the previous records.
+        if ab == 0 {
+            self.traced_tally = Default::default();
+        }
+        self.traced_tally.add(&self.memory.messages[ab..]);
         let mut payload = json!({
             "messages_from": ab,
             "messages_total": gesamt,
             "messages": &self.memory.messages[ab..],
-            "report": crate::context_report(self),
+            "report": crate::app::context_report_counted(self, &self.traced_tally),
         });
         if let Some(step) = step {
             payload["step"] = json!(step);
@@ -2066,6 +2083,7 @@ impl AgentBuilder {
             run: self.run_handle.unwrap_or_default(),
             traced_messages: 0,
             traced_tools: 0,
+            traced_tally: Default::default(),
         }
     }
 }
