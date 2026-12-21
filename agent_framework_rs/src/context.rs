@@ -8,9 +8,9 @@
 //!   (LLM-Compaction mit vorgelagerter Fact-Promotion), emergency ⇒ synchrone Eviction.
 //! - **Page Fault**: der Agent bekommt das Tool `expand_context_ref` und kann
 //!   ausgelagerte Inhalte gezielt zurückholen.
-//! - **Promotion**: dauerhafte Fakten wandern VOR jeder lossy Compaction in eine
-//!   JSONL-Datei im `LongTermMemory`-Format — eine spätere Session kann sie über
-//!   `--memory` per `recall` wiederfinden.
+//! - **Promotion**: durable facts move into a JSONL file in the `LongTermMemory`
+//!   format BEFORE every lossy compaction; a later session that opens that file
+//!   as its `LongTermMemory` finds them with `recall`.
 //! - **Snapshot-Persistenz**: der komplette Kontext überlebt Prozess-Neustarts
 //!   (`state_dir/snapshot.json` + content-adressierter Blob Store).
 //!
@@ -72,9 +72,9 @@ pub struct ManagedContextConfig {
     pub budget_tokens: u32,
     /// Ab dieser Größe wird ein Tool-Ergebnis externalisiert (Summary + Ref bleibt).
     pub externalize_threshold_tokens: u32,
-    /// Ziel der Fact-Promotion (JSONL im `LongTermMemory`-Format). `None` ⇒
-    /// `state_dir/facts.jsonl`. Zeigt sinnvollerweise auf die `--memory`-Datei,
-    /// damit `recall` die Fakten in der nächsten Session findet.
+    /// Target of the fact promotion (JSONL in the `LongTermMemory` format).
+    /// `None` ⇒ `state_dir/facts.jsonl`. Point it at the agent's
+    /// `LongTermMemory` file so `recall` finds the facts in the next session.
     pub facts_path: Option<PathBuf>,
     /// Partielles JSON-Overlay über die Default-Policy (`--ctx-policy FILE`):
     /// nur die angegebenen Felder werden überschrieben, Objekte rekursiv gemergt
@@ -191,8 +191,8 @@ impl CompactionModel for LlmCompactionModel {
     }
 }
 
-/// Schreibt promotete Fakten als JSONL im `LongTermMemory`-Format (`{"text", "tags"}`)
-/// — dieselbe Datei kann in einer späteren Session als `--memory` dienen.
+/// Writes promoted facts as JSONL in the `LongTermMemory` format (`{"text", "tags"}`);
+/// a later session can open the same file as its `LongTermMemory`.
 struct FilePromotionSink {
     path: PathBuf,
     /// Siehe [`ManagedContext::set_fact_listener`].

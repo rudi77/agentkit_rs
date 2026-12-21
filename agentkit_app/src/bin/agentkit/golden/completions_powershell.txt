@@ -17,21 +17,21 @@ Register-ArgumentCompleter -Native -CommandName agentkit -ScriptBlock {
     $tokens = $commandAst.CommandElements
     # Bei nachfolgendem Leerzeichen ist $wordToComplete leer -> das vorherige Wort ist das
     # LETZTE Element; beim Teilwort das VORLETZTE. Sonst greift die Werte-Completion nicht.
-    if ([string]::IsNullOrEmpty($wordToComplete)) {
-        $prev = if ($tokens.Count -ge 1) { $tokens[$tokens.Count - 1].ToString() } else { '' }
-    } else {
-        $prev = if ($tokens.Count -ge 2) { $tokens[$tokens.Count - 2].ToString() } else { '' }
-    }
+    $prevIndex = if ([string]::IsNullOrEmpty($wordToComplete)) { $tokens.Count - 1 } else { $tokens.Count - 2 }
+    $prev = if ($prevIndex -ge 0) { $tokens[$prevIndex].ToString() } else { '' }
     $values = switch ($prev) {
         'completions' { @('bash','zsh','fish','powershell') }
         'config'      { @('show','path','init') }
-        'work'        { @('create','list','run','resume','status','items','events','watch','budget','pause','retry','approve','reject') }
+        'work'        { @('create','list','run','resume','status','items','events','watch','budget','pause','cancel','add-items','retry','approve','reject') }
+        # Only as the verb: after `-w graph`, `graph` is a directory name.
+        'graph'       { if ($prevIndex -eq 1) { @('status','list','show','forget','merge','rename','doctor','trust','promote') } else { $opts } }
+        'doctor'      { if ($prevIndex -eq 2 -and $tokens[1].ToString() -eq 'graph') { @('--repair') } else { $opts } }
         'viz'         { @('--trace','--trace-file','--work','--graph','--port','--open') }
         'skills'      { @('list','install','remove','pack','help') }
         'plugins'     { @('list','install','remove','enable','disable','pack','help') }
         'acp'         { @('--listen','--connect','--dir') }
-        '-s'          { @('react','plan','plain') }
-        '--strategy'  { @('react','plan','plain','planning','plan_execute') }
+        '-s'          { @('react','plan_execute') }
+        '--strategy'  { @('react','plan_execute') }
         '--provider'  { @('auto','azure','openai','openai/responses','anthropic','demo') }
         '--format'    { @('text','json','stream-json') }
         '--tools'     { @('none','read_only') }

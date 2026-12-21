@@ -651,7 +651,9 @@ fn build_full_agent(args: &Args, pal: Pal, hub: Arc<McpHub>, approve: Option<App
         agents_only: args.agents_only,
         protect_paths: &args.protect_paths,
         allow_read: &args.allow_read,
-        memory: args.memory.as_deref(),
+        // The executable's memory is the knowledge graph; the library's
+        // `LongTermMemory` (remember/recall) stays for library users only.
+        memory: None,
         subagents: !args.no_subagents,
         system: args.system.as_deref(),
         tool_system: werkzeug_doku.as_deref(),
@@ -954,10 +956,6 @@ fn attach_ctx(
     let dir = dir.as_str();
     let mut cfg = agentkit::ManagedContextConfig::new(dir);
     cfg.budget_tokens = args.ctx_budget;
-    // Fakten-Promotion in die --memory-Datei lenken, damit `recall` sie später findet.
-    if let Some(mem) = args.memory.as_deref() {
-        cfg.facts_path = Some(std::path::PathBuf::from(mem));
-    }
     // Policy-Overlay: eine kaputte Datei aktiviert ctxman NICHT halbherzig mit
     // Default-Policy — der Nutzer hat explizit eine andere verlangt.
     if let Some(path) = args.ctx_policy.as_deref() {
