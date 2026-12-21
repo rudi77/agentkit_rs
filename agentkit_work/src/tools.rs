@@ -532,28 +532,16 @@ pub fn register_work_tools(tools: &mut ToolRegistry, store: Arc<WorkStore>, ctx:
             let result = s.submit_with(move |snapshot| {
                 let id = snapshot.next_item_id();
                 snapshot.validate_dependencies(&id, &depends_on)?;
-                // Das Item-Budget HIER durchsetzen, nicht erst im Scheduler:
-                // der pausiert den Lauf nur NACH dem Versuch, ein einziger
-                // Planungsversuch konnte also beliebig viele Items anlegen,
-                // die danach niemand mehr loswird. Dieselbe Zählung und
-                // dieselbe Schwelle wie `scheduler::decide`.
-                if let Some(max) = snapshot
-                    .project
-                    .as_ref()
-                    .and_then(|p| p.budget.max_work_items)
-                {
-                    let count = snapshot
-                        .items
-                        .values()
-                        .filter(|it| it.run_id == run_id)
-                        .count() as u32;
-                    if count >= max {
-                        return Err(crate::error::WorkError::Invalid(format!(
-                            "max_work_items ({max}) erreicht: der Lauf hat schon {count} Items — \
-                             kein weiteres Item anlegbar. Erledige die Arbeit in diesem Item \
-                             oder nenne die offene Teilaufgabe in 'work_submit'."
-                        )));
-                    }
+                // `max_work_items` limits creation, and only creation: the
+                // scheduler executes every item that exists. Checked inside
+                // the writer lock, so parallel `work_add_item` calls of one
+                // model response cannot both slip under the limit.
+                if let Some((max, count)) = snapshot.item_limit_exceeded(&run_id, 1) {
+                    return Err(crate::error::WorkError::Invalid(format!(
+                        "max_work_items ({max}) reached: the run already has {count} items — \
+                         no further item can be created. Do the work in this item or name the \
+                         open subtask in 'work_submit'."
+                    )));
                 }
                 Ok(WorkEvent::WorkItemAddedByAgent {
                     attempt,

@@ -134,18 +134,9 @@ pub fn decide(
             ));
         }
     }
-    if let Some(max_items) = budget.max_work_items {
-        let item_count = state
-            .items
-            .values()
-            .filter(|it| it.run_id == run_id)
-            .count() as u32;
-        if item_count >= max_items {
-            return Decision::BudgetExhausted(format!(
-                "max_work_items ({max_items}) erreicht: Lauf hat {item_count} Items"
-            ));
-        }
-    }
+    // `max_work_items` is deliberately not checked here: it limits the
+    // creation of items (`WorkState::item_limit_exceeded`), not their
+    // execution. A run exactly at its limit must still execute its items.
 
     // 3. Laufende Items zählen: mehr als erlaubt darf nicht gleichzeitig
     // arbeiten.

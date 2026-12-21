@@ -170,6 +170,15 @@ fn create_plan_item(
     if snapshot.items.values().any(|it| it.run_id == run_id) {
         return Ok(None);
     }
+    // The planning item is created like any other item, so it counts against
+    // `max_work_items` (only a limit of 0 can stop it here). Review and
+    // integration items stay exempt: they finish work that already exists.
+    if let Some((max, _)) = snapshot.item_limit_exceeded(run_id, 1) {
+        return Err(WorkError::Invalid(format!(
+            "max_work_items ({max}) allows no item in run '{run_id}', not even the planning item. \
+             Raise the limit with 'agentkit work budget <project-id> --max-items N'."
+        )));
+    }
     let project = snapshot
         .project
         .as_ref()

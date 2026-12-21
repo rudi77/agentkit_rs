@@ -719,6 +719,17 @@ impl WorkState {
         false
     }
 
+    /// `Some((max, count))` when creating `adding` more items in `run_id`
+    /// would push the run past the project's `max_work_items`; `count` is the
+    /// number of items the run has now. The one place that counts against the
+    /// limit: it limits creation only — `scheduler::decide` executes every
+    /// item that exists.
+    pub fn item_limit_exceeded(&self, run_id: &str, adding: u32) -> Option<(u32, u32)> {
+        let max = self.project.as_ref()?.budget.max_work_items?;
+        let count = self.items.values().filter(|it| it.run_id == run_id).count() as u32;
+        (count.saturating_add(adding) > max).then_some((max, count))
+    }
+
     /// Ob ein Agent `id` über `work_add_item` angelegt hat — dann stammt auch
     /// sein Prüfkommando vom Modell und braucht eine Freigabe.
     pub fn is_agent_added(&self, id: &str) -> bool {

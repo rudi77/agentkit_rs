@@ -193,18 +193,17 @@ sind Leases ohne `sleep` testbar. Kein `Clock`-Trait: er hätte genau eine Imple
 gibt keine Token-Nutzung nach außen, und `rust_decimal` ist keine Dependency. Ein Budget, das
 nicht gemessen werden kann, wäre gelogen.
 
-**Ein Budget-Wechsel ist ein eigenes Ereignis, `BudgetUpdated`, kein zweites
-`ProjectCreated`.** Ein früherer Entwurf ließ `agentkit work run --max-steps`
-das Budget über ein zweites `ProjectCreated` ändern, weil `state::apply` das
-Projekt bedingungslos überschrieb — das Journal hätte dann zweimal „Projekt
-angelegt" behauptet, für ein Vorhaben, das genau einmal angelegt wurde, und
-umging nebenbei die Duplikat-Absicherung, die `RunStarted`/`WorkItemCreated`/
-`ArtifactCreated` längst hatten. `state::apply` lehnt ein zweites
-`ProjectCreated` deshalb jetzt ebenso ab; ein Budget-Wechsel läuft über
-`BudgetUpdated`, das nur `project.budget` ersetzt. Das ist zugleich der Weg
-aus einem wegen `BudgetExceeded` pausierten Lauf (`agentkit work budget
-<projekt-id> --max-items N …`) — vorher gab es dafür kein Kommando, obwohl der
-Runner-Kommentar bei `RunPaused` genau das versprach.
+**A budget change is its own event, `BudgetUpdated`, not a second
+`ProjectCreated`.** An earlier draft let `agentkit work run --max-steps` change
+the budget through a second `ProjectCreated`, because `state::apply` overwrote
+the project unconditionally — the journal would then have claimed "project
+created" twice for a project created once, and it bypassed the duplicate guard
+that `RunStarted`/`WorkItemCreated`/`ArtifactCreated` already had.
+`state::apply` therefore rejects a second `ProjectCreated` as well; a budget
+change goes through `BudgetUpdated`, which replaces only `project.budget`. It is
+also the way out of a run paused with `BudgetExceeded` (`agentkit work budget
+<projekt-id> --max-wall-time SECONDS …`) — before, there was no command for it,
+although the runner comment at `RunPaused` promised exactly that.
 
 **Fünf Fehlerarten statt elf** (§18): `ModelFailure`, `MaxSteps`, `InvalidOutput`, `Interrupted`,
 `BudgetExceeded`. Nur diese fünf haben einen Erzeuger. Ein Retry ist `attempt_count + 1` und ein
@@ -299,10 +298,17 @@ die Submission aus; `"(abgebrochen)"`/`"(keine Antwort)"`/`"(max_steps erreicht)
 nur, wenn keine vorliegt. Vorher verwarf die Laufzeit fertige Arbeit, wenn der Agent `work_submit`
 in seinem letzten erlaubten Schritt rief.
 
-**`max_work_items` gilt schon beim Anlegen.** `work_add_item` lehnt mit einem weichen Fehler ab,
-sobald der Lauf das Limit erreicht hat — vorher pausierte erst der Scheduler den Lauf, nachdem ein
-einziger Versuch beliebig viele Items angelegt hatte. Items, die die Laufzeit selbst anlegt
-(Prüf-, Integrations-Item), sind davon nicht betroffen.
+**`max_work_items` limits the creation of items, not their execution** (decided on
+[#81](https://github.com/rudi77/agentkit_rs/issues/81)). Every creation path checks it through
+`WorkState::item_limit_exceeded`: `work_add_item` refuses with a soft error once the run has
+reached the limit, an `--items` file (`create`, `add-items`) that would exceed it is refused as a
+whole before any entry is created, and the automatic planning item counts like any other item (so
+only a limit of 0 stops it). The scheduler no longer pauses a run because of its item count: a run
+exactly at its limit executes its items. Before, it paused with `BudgetExceeded` as soon as the
+count reached the limit, so a project created with `--max-items 2` and two items never ran. Items
+the runtime creates itself (review and integration items) are exempt: they finish work that
+already exists, and refusing them would leave a finished item unverifiable or unmerged. They do
+count towards the number that later creations are checked against.
 
 **Die Ausführungs-Strategie ist eine Executor-Eigenschaft, kein neues Konzept** (`work run
 --strategy plan_execute`). `CodingAgentExecutor::strategy` legt agentkits vorhandenen

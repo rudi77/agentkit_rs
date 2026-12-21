@@ -620,40 +620,103 @@ fn harter_fehler_laesst_den_anderen_versuch_zu_ende_laufen() {
     );
 }
 
-/// Ein erschöpftes Budget startet nichts Neues, wirft aber keine laufende
-/// Arbeit weg: der Lauf pausiert erst, wenn beide Versuche beendet sind.
+/// An exhausted budget starts nothing new, but throws no running work away:
+/// the run pauses only once both attempts have ended.
 #[test]
-fn erschoepftes_budget_pausiert_erst_nach_dem_ende_laufender_versuche() {
+fn exhausted_budget_pauses_only_after_running_attempts_end() {
+    // The wall-time budget runs out while both attempts are running. Since
+    // #81 `max_work_items` no longer pauses a run, so wall time is the limit
+    // that exhausts mid-attempt; `setup` starts its run at 0 (always over any
+    // wall-time limit), hence a run that starts now.
+    const WALL_SECS: u64 = 2;
+    let started_at_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .unwrap()
+        .as_millis() as u64;
     let store = Arc::new(WorkStore::in_memory());
-    setup(
-        &store,
-        WorkBudget {
-            max_work_items: Some(3),
-            ..budget(2)
-        },
-        None,
-    );
+    store
+        .submit(WorkEvent::ProjectCreated {
+            project: WorkProject {
+                id: "demo".into(),
+                title: "Demo".into(),
+                objective: "Teste die parallelen Worker.".into(),
+                workspace: ".".into(),
+                status: ProjectStatus::Active,
+                created_at_ms: 0,
+                budget: WorkBudget {
+                    max_wall_time_secs: Some(WALL_SECS),
+                    ..budget(2)
+                },
+                git_isolation: false,
+            },
+        })
+        .unwrap();
+    store
+        .submit(WorkEvent::RunStarted {
+            run: WorkRun {
+                id: "R-1".into(),
+                project_id: "demo".into(),
+                status: RunStatus::Running,
+                started_at_ms,
+                completed_at_ms: None,
+                base_revision: None,
+                base_branch: None,
+                completion_reason: None,
+            },
+        })
+        .unwrap();
     add(&store, reader("W-1"));
     add(&store, reader("W-2"));
+    // Ready from the start, but both workers are busy; it must never start
+    // (`PerItem` has no step for it and would panic).
+    add(&store, reader("W-3"));
 
     let together = Arc::new(Meet::default());
-    // W-1 legt mitten im Versuch ein drittes Item an — damit ist
-    // `max_work_items` erreicht, während noch zwei Versuche laufen.
-    let fills_budget: Step = {
+    // Both attempts meet, then outlast the wall-time budget.
+    let outlast_budget = || -> Step {
         let together = together.clone();
-        Box::new(move |pkg, store| {
+        Box::new(move |pkg, _| {
             together.stay(2, MEET_TIMEOUT);
-            add(store, reader("W-3"));
+            let deadline = std::time::UNIX_EPOCH
+                + Duration::from_millis(started_at_ms + WALL_SECS * 1000 + 100);
+            while std::time::SystemTime::now() < deadline {
+                std::thread::sleep(Duration::from_millis(20));
+            }
             Ok(format!("{} fertig.", pkg.item.id))
         })
     };
     let executor = PerItem::new(vec![
-        ("W-1", vec![fills_budget]),
-        ("W-2", vec![meet(&together, 2)]),
+        ("W-1", vec![outlast_budget()]),
+        ("W-2", vec![outlast_budget()]),
     ]);
 
     let outcome = run(&store, &executor);
     assert_eq!(outcome.reason, CompletionReason::BudgetExceeded);
     assert_eq!(outcome.completed.len(), 2);
+    assert_eq!(outcome.attempts, 2);
     assert_eq!(status(&store, "W-3"), WorkItemStatus::Pending);
+}
+
+/// `max_work_items` limits creation only (#81): a run whose item count
+/// equals the limit executes all of its items.
+#[test]
+fn run_at_its_item_limit_executes_all_items() {
+    let store = Arc::new(WorkStore::in_memory());
+    setup(
+        &store,
+        WorkBudget {
+            max_work_items: Some(2),
+            ..budget(1)
+        },
+        None,
+    );
+    add(&store, writer("W-1"));
+    add(&store, writer("W-2"));
+    let executor = PerItem::new(vec![("W-1", vec![ok()]), ("W-2", vec![ok()])]);
+
+    let outcome = run(&store, &executor);
+    assert_eq!(outcome.reason, CompletionReason::AllItemsDone);
+    assert_eq!(outcome.completed.len(), 2);
+    assert_eq!(status(&store, "W-1"), WorkItemStatus::Completed);
+    assert_eq!(status(&store, "W-2"), WorkItemStatus::Completed);
 }

@@ -191,8 +191,10 @@ fn ueberschrittene_wall_time_liefert_budget_exhausted_trotz_bereitem_item() {
     );
 }
 
+/// `max_work_items` limits creation only (#81): a run whose item count has
+/// reached the limit still starts its ready items.
 #[test]
-fn ueberschrittene_max_work_items_liefert_budget_exhausted() {
+fn max_work_items_reached_does_not_pause_the_run() {
     let mut state = WorkState::default();
     project_and_run(&mut state);
     state
@@ -211,10 +213,7 @@ fn ueberschrittene_max_work_items_liefert_budget_exhausted() {
         ..WorkBudget::default()
     };
     let decision = decide(&state, "R-1", &budget, 0, 0);
-    assert!(
-        matches!(decision, Decision::BudgetExhausted(_)),
-        "{decision:?}"
-    );
+    assert_eq!(decision, Decision::Run("W-1".into()));
 }
 
 #[test]

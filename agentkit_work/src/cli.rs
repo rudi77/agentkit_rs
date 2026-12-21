@@ -294,8 +294,10 @@ Unterkommandos:
       run of an existing project. 'depends_on' may name any item of the
       project, existing ones or earlier entries of the same file. Refuses a
       completed or canceled run. An invalid entry stops the command; entries
-      before it have already been created (same as 'create --items'). Items
-      can only be added, not edited or deleted.
+      before it have already been created (same as 'create --items'). A file
+      that would push the run past max_work_items is refused as a whole,
+      before any entry is created. Items can only be added, not edited or
+      deleted.
 
   pause <projekt-id>
       Markiert einen NICHT laufenden Lauf als pausiert. Einen laufenden
@@ -316,11 +318,13 @@ Unterkommandos:
   budget <projekt-id> [-w DIR] [--dir DIR] [--max-wall-time SEKUNDEN]
          [--max-items N] [--max-attempts N] [--max-steps N]
          [--max-parallel N] [--format json]
-      Zeigt das aktuelle Budget an, oder überschreibt die angegebenen Felder
-      (nur diese, alle übrigen bleiben stehen) und journalt 'BudgetUpdated'.
-      Ohne jedes Flag wird nur angezeigt, nichts journalt. Das ist der Weg
-      aus einem Lauf, der wegen 'budget_exceeded' pausiert ist: Budget hier
-      erhöhen, danach 'agentkit work run <projekt-id>' erneut aufrufen.
+      Shows the current budget, or overwrites the given fields (only those,
+      all others stay) and journals 'BudgetUpdated'. Without any flag it only
+      shows, nothing is journaled. This is the way out of a run paused with
+      'budget_exceeded' (wall time used up): raise the budget here, then call
+      'agentkit work run <projekt-id>' again. --max-items limits only the
+      CREATION of items (work_add_item, '--items' files, the planning item);
+      a run whose item count has reached it still executes its items.
 
   approve <work-item-id> -p <projekt-id> [--reason TEXT] [-w DIR] [--dir DIR]
       Gibt ein Item frei, das in 'awaiting_verification' auf eine manuelle
@@ -1269,6 +1273,18 @@ fn load_items_file(
         fs::read_to_string(path).map_err(|e| format!("Items-Datei '{path}' nicht lesbar: {e}"))?;
     let entries: Vec<ItemFileEntry> = serde_json::from_str(&text)
         .map_err(|e| format!("Items-Datei '{path}' ist kein gültiges JSON: {e}"))?;
+
+    // Checked for the whole file before the first item: a file that does not
+    // fit adds nothing, instead of leaving half of its plan behind.
+    let adding = u32::try_from(entries.len()).unwrap_or(u32::MAX);
+    if let Some((max, count)) = store.snapshot().item_limit_exceeded(run_id, adding) {
+        return Err(format!(
+            "Items file '{path}' has {adding} item(s), but max_work_items ({max}) allows only \
+             {} more in run '{run_id}' (it has {count}); nothing was added. Raise the limit with \
+             'agentkit work budget <project-id> --max-items N'.",
+            max.saturating_sub(count)
+        ));
+    }
 
     let max_attempts_default = store
         .snapshot()
