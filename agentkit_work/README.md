@@ -506,6 +506,25 @@ pub enum VerificationPolicy {
   checks keeps the next one from starting. A command in the composite of an item an agent added
   needs the same approval as a single `AutomatedTests` command; refused, the whole verification
   is skipped and noted in the summary.
+- **Under Git isolation the verifier sees the item's diff** (issue #305). The code of a
+  git-isolated item lives only on its branch until the integration merges it. The verifier
+  therefore gets the diff of the item branch against its starting point (the base revision
+  with the branches of finished predecessors merged in, so their changes stay out), with a
+  `--stat` summary first: the independent review item in its description, because it runs in
+  the operator's workspace, where the branch is not checked out; the peer reviewer in its brief,
+  next to the worktree it reads. On a retry the starting point stays the same: a rejected
+  attempt's commit stays on the branch and is merged with it, so the retry's diff shows it too
+  (with predecessors the starting point is the parent of the item's first journaled commit).
+  Git's output is read only up to 32 KiB (`REVIEW_DIFF_MAX_BYTES`, `runner.rs`) and cut at a
+  line end; the cut names the `git diff` command for the full diff. The branch is named as
+  `refs/heads/<branch>`, so a tag of the same name cannot stand in for it, and diff drivers and
+  textconv filters stay off. A `git diff` that fails leaves a note in the brief instead of
+  failing the attempt. For `HumanApproval` the waiting note names the same
+  `git diff --no-ext-diff --no-textconv <start> refs/heads/<branch>` command. No extra
+  worktree is created for this: the diff is text in the brief, so there is nothing to clean up.
+  Without Git isolation nothing changes: the verifier reads the shared workspace, which holds
+  the changes. The branch of a `GitCommit` artifact is no longer listed among the files the
+  independent reviewer should read with `read_file`.
 - **Synchronous checks hold the workspace.** Without Git isolation, an item whose test command
   or peer review is running counts as a writer for the scheduler, so no second writing item
   starts and changes the files under the check (`--parallel`).
@@ -964,15 +983,6 @@ Retry-Kandidat.
 
 ### Bewusst nicht gelöst in dieser Phase
 
-- **Verifikation (`HumanApproval`/`IndependentAgent`) sieht unter Git-Isolation nur Artefakte,
-  nicht den Diff.** Ein Prüf-Item (Kind `Review`) ist selbst nicht git-isoliert und läuft auf dem
-  Ausgangsbranch — Code-Änderungen, die NUR auf dem Item-Branch committet sind (noch nicht
-  gemergt), sind dort nicht sichtbar. Der Prüfer bekommt wie bisher die Artefaktpfade und
-  Akzeptanzkriterien des geprüften Versuchs (`work_artifact`-Dateien liegen ohnehin außerhalb der
-  Git-Versionierung, siehe `.agentkit`-Ausschluss oben, und bleiben deshalb über einen
-  Branchwechsel hinweg erreichbar) — aber keinen Diff des tatsächlichen Quellcodes. Mit den
-  Worktrees ist die Lösung einfach geworden (ein eigener, nur lesbarer Worktree auf dem
-  Item-Branch für den Prüfer), sie ist aber ein eigener Schritt und noch nicht gebaut.
 - **Kein Löschen alter Item-Branches.** `work/<projekt>/<item>` bleibt nach dem Merge bestehen —
   nützlich zur Nachverfolgung (Provenance, siehe `WorkArtifact::commit_id`), aber ein
   langlebiges Projekt mit vielen Items sammelt entsprechend viele Branches an. Kein Erzeuger für
@@ -1495,6 +1505,11 @@ Worktrees, ein Konflikt bei der Integration, und was Abbruch, harter Fehler und 
 mit laufenden Versuchen machen. `hardening.rs` hält die Härtungen fest: Freigabe für
 Prüfkommandos des Modells, Schutz von Journal und Sperre, Submission vor Sentinel, das Item-Budget
 in `work_add_item` und die Absturzfälle des Journals.
+`review_diff.rs` describes what a verifier sees under Git isolation, on real repositories: the
+independent review item and the peer reviewer get the item diff, the diff leaves out the
+predecessors' changes but keeps a rejected attempt's change on a retry, a tag named like the
+branch does not replace it, the human approval note names the diff command, and without Git
+isolation there is no diff section.
 
 `budgets.rs` covers the token, model-call and tool-call budgets through the real CLI and executor
 with usage-reporting `FakeLlm` streams: a reached limit pauses the run before the next attempt,
