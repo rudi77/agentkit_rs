@@ -843,7 +843,7 @@ Schwärme), ohne Key ein netzfreier Demo-Modus:
 
 ```powershell
 # Windows, ohne Rust-Toolchain: Release-Binary holen, in den PATH legen, Config anlegen
-irm https://raw.githubusercontent.com/rudi77/agentkit_rs/main/scripts/agentkit_setup.ps1 | iex
+irm https://github.com/rudi77/agentkit_rs/releases/latest/download/agentkit_setup.ps1 | iex
 ```
 
 ```bash

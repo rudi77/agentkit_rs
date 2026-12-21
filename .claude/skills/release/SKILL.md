@@ -111,10 +111,13 @@ request. Fix the cause with a PR, then tag the next candidate.
 gh release view vX.Y.Z-rc.N --json isPrerelease,assets,body
 ```
 
-- **Nine assets:** `agentkit-linux-x86_64`, `agentkit-windows-x86_64.exe`,
+- **Ten assets:** `agentkit-linux-x86_64`, `agentkit-windows-x86_64.exe`,
   `agentkit-cli-linux-x86_64`, `agentkit-cli-windows-x86_64.exe`,
   `agentkit-examples.zip`, `agentkit-skills.json`, `agentkit-plugins.json`,
-  `ctxman-<version>.crate` and `SHA256SUMS` (since v0.34.0-rc.3).
+  `ctxman-<version>.crate`, `agentkit_setup.ps1` (the install docs pipe it
+  from `releases/latest/download/`) and `SHA256SUMS`. Earlier releases
+  have no `agentkit_setup.ps1`; releases before v0.34.0-rc.3 have no
+  `SHA256SUMS`.
 - **Checksums:** `action.yml`, the setup script and `agentkit --upgrade`
   refuse a download that does not match `SHA256SUMS`. Spot-check it:
   `gh release download vX.Y.Z-rc.N -p SHA256SUMS -p agentkit-skills.json`,

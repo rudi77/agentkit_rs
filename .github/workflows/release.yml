@@ -454,10 +454,19 @@ jobs:
             -x "examples/**/__pycache__/*"
           unzip -l "../artifacts/agentkit-examples.zip" | tail -3
 
+      # The Windows setup script as a release asset, so the install docs can pipe
+      # `releases/latest/download/agentkit_setup.ps1` (covered by `SHA256SUMS`)
+      # instead of the moving `main` branch. Unversioned name, like the others.
+      - name: Publish setup script
+        if: startsWith(github.ref, 'refs/tags/') || steps.tag.outputs.exists == 'false'
+        shell: bash
+        run: cp scripts/agentkit_setup.ps1 artifacts/agentkit_setup.ps1
+
       # SHA-256 of every asset, published as `SHA256SUMS`. `action.yml` and
       # `scripts/agentkit_setup.ps1` verify their download against it before they
-      # run it. It is generated last, so it covers the examples archive too, and it
-      # is written outside `artifacts/` first so it does not list itself.
+      # run it. It is generated last, so it covers the examples archive and the
+      # setup script too, and it is written outside `artifacts/` first so it does
+      # not list itself.
       - name: Generate SHA256SUMS
         if: startsWith(github.ref, 'refs/tags/') || steps.tag.outputs.exists == 'false'
         shell: bash

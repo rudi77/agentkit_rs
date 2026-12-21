@@ -103,3 +103,38 @@ fn action_propagates_checksum_transfer_errors() {
         .unwrap();
     assert!(!fetch.contains("|| true"));
 }
+
+#[test]
+fn release_workflow_publishes_the_setup_script_before_sha256sums() {
+    let yml = repo_file(".github/workflows/release.yml");
+    let copy = pos(
+        &yml,
+        "cp scripts/agentkit_setup.ps1 artifacts/agentkit_setup.ps1",
+    );
+    assert!(
+        copy < pos(&yml, "sha256sum"),
+        "the setup script must be in `artifacts/` before `SHA256SUMS` is generated"
+    );
+}
+
+#[test]
+fn install_docs_pipe_the_setup_script_from_a_release_not_from_main() {
+    let moving = "raw.githubusercontent.com/rudi77/agentkit_rs/main/scripts/agentkit_setup.ps1";
+    let release = "github.com/rudi77/agentkit_rs/releases/latest/download/agentkit_setup.ps1";
+    for rel in [
+        "README.md",
+        "INSTALL.md",
+        "agent_framework_rs/README.md",
+        "scripts/agentkit_setup.ps1",
+    ] {
+        let text = repo_file(rel);
+        assert!(
+            !text.contains(moving),
+            "{rel} still pipes the setup script from main"
+        );
+        assert!(
+            text.contains(release),
+            "{rel} does not point to the release asset"
+        );
+    }
+}

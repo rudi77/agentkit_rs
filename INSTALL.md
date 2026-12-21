@@ -27,7 +27,7 @@ Verzeichnis in den **Benutzer-PATH** auf und erzeugt die Konfiguration unter
 `%USERPROFILE%\.agentkit\config.json`:
 
 ```powershell
-irm https://raw.githubusercontent.com/rudi77/agentkit_rs/main/scripts/agentkit_setup.ps1 | iex
+irm https://github.com/rudi77/agentkit_rs/releases/latest/download/agentkit_setup.ps1 | iex
 ```
 
 Danach nur noch die **Azure-Werte eintragen** (siehe [Konfiguration](#konfiguration-agentkitconfigjson)):
@@ -41,7 +41,7 @@ agentkit "Was ist 17 + 25?"     # neue Shell öffnen, damit der PATH greift
 Mit Optionen — `iex` reicht keine Parameter durch, deshalb über einen Scriptblock:
 
 ```powershell
-$s = 'https://raw.githubusercontent.com/rudi77/agentkit_rs/main/scripts/agentkit_setup.ps1'
+$s = 'https://github.com/rudi77/agentkit_rs/releases/latest/download/agentkit_setup.ps1'
 & ([scriptblock]::Create((irm $s))) -NoTui            # schlanke Variante ohne Terminal-UI
 & ([scriptblock]::Create((irm $s))) -Version v0.11.0  # bestimmte Version
 & ([scriptblock]::Create((irm $s))) -FromSource       # lokal aus dem Quellcode bauen (braucht Rust)
@@ -144,6 +144,10 @@ warning. `agentkit --upgrade` verifies too and also refuses a release without th
 reproducible installs pin a release tag (`-Version <tag>`, Action input `version`) instead
 of `latest`. The file lives in the same release as the binaries, so it guards against a
 corrupted or tampered download, not against a compromised release.
+
+The setup script itself is a release asset (`agentkit_setup.ps1`) and listed in
+`SHA256SUMS`. To check it before running it, download both files, run
+`sha256sum -c --ignore-missing SHA256SUMS`, then start the local copy.
 
 Seit v0.13.1 enthalten alle Varianten das volle **Context-Management** (`ctxman`):
 Watermark-GC, verlustfreie Auslagerung großer Tool-Ergebnisse (`expand_context_ref`)

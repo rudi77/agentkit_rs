@@ -46,7 +46,7 @@ Wege (Setup-Skript, `cargo install`, Install-Skripte) in [INSTALL.md](INSTALL.md
 Schnellster Weg unter Windows:
 
 ```powershell
-irm https://raw.githubusercontent.com/rudi77/agentkit_rs/main/scripts/agentkit_setup.ps1 | iex
+irm https://github.com/rudi77/agentkit_rs/releases/latest/download/agentkit_setup.ps1 | iex
 ```
 
 Ohne API-Key läuft ein netzfreier Demo-Modus:
