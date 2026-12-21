@@ -38,6 +38,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::sync::atomic::{AtomicBool, AtomicI64, Ordering};
+use std::sync::mpsc::RecvTimeoutError;
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -57,8 +58,9 @@ pub struct SwarmLimits {
     /// gesetztes `max_laufzeit_s` gilt trotzdem und wird hierauf gedeckelt.
     pub max_runtime_s: Option<u64>,
     /// Token limit of every swarm (input plus output tokens of all members,
-    /// see `SwarmBuilder::max_tokens`). `None` = no limit. Set by the
-    /// frontend only; the model cannot choose or raise it.
+    /// see `SwarmBuilder::max_tokens`). `None` = no limit. Set only by
+    /// the application that registers the tool; the model cannot choose or
+    /// raise it. With a limit each swarm's members get a bus of their own.
     pub max_tokens: Option<u64>,
     /// Model-call limit of every swarm (see `SwarmBuilder::max_model_calls`).
     /// `None` = no limit; like `max_tokens` not open to the model.
@@ -766,12 +768,15 @@ fn render_result(result: &SwarmResult) -> String {
     out.to_string()
 }
 
-/// The hint for a swarm a token or model-call limit ended. A consensus may
-/// already stand: the limit then only cut its grace period short.
+/// The hint for a swarm a token or model-call limit ended. A consensus that
+/// came first keeps its reason (the limit only cuts its grace period short),
+/// so an accepted proposal here was accepted while the limit ended the swarm.
 fn usage_limit_hint(result: &SwarmResult, kind: &str, used: u64, limit: u64) -> String {
     if result.proposals.iter().any(|p| p.accepted) {
         return format!(
-            "The {kind} limit ({limit}, used {used}) ended the grace period after consensus."
+            "The {kind} limit of the swarm ({limit}, used {used}) was reached while a \
+             proposal was being accepted; its text is not part of this result. Summarize \
+             what you have; the limit is set by the user, not by this tool."
         );
     }
     format!(
@@ -972,6 +977,7 @@ fn starte(
     geprueft: &Geprueft,
     cfg: &SwarmToolConfig,
     name: &str,
+    agent_bus: EventBus,
 ) -> Result<crate::SwarmHandle, String> {
     let mut builder = SwarmBuilder::new(name)
         .completion(CompletionPolicy::Consensus {
@@ -982,8 +988,7 @@ fn starte(
         .max_hops(DEFAULT_MAX_HOPS)
         .max_idle(Duration::from_secs(cfg.limits.max_idle_s))
         .vote_window(Duration::from_secs(cfg.limits.vote_window_s))
-        // Ohne laufenden Bus (z. B. `Agent::run`) ein frischer, ungehörter Bus.
-        .agent_bus(cfg.run.bus().unwrap_or_default());
+        .agent_bus(agent_bus);
 
     if let Some(sekunden) = geprueft.max_runtime_s {
         builder = builder.max_runtime(Duration::from_secs(sekunden));
@@ -1025,13 +1030,17 @@ fn run_swarm(cfg: &SwarmToolConfig, seq: &AtomicI64, args: Value) -> Result<Stri
     };
 
     let nummer = seq.fetch_add(1, Ordering::SeqCst);
-    let handle = match starte(&spec, &geprueft, cfg, &format!("swarm-{nummer}")) {
+    let done = Arc::new(AtomicBool::new(false));
+    let (agent_bus, relay) = member_bus(cfg, nummer, &done);
+    let handle = match starte(&spec, &geprueft, cfg, &format!("swarm-{nummer}"), agent_bus) {
         Ok(handle) => handle,
-        Err(e) => return soft(e),
+        Err(e) => {
+            finish_relay(&done, relay);
+            return soft(e);
+        }
     };
 
     // Vor `send_initial` abonnieren — frühere Events sieht ein neuer Subscriber nicht.
-    let done = Arc::new(AtomicBool::new(false));
     let forwarder = cfg.run.bus().map(|bus| {
         let rx = handle.events();
         let done = done.clone();
@@ -1041,8 +1050,8 @@ fn run_swarm(cfg: &SwarmToolConfig, seq: &AtomicI64, args: Value) -> Result<Stri
     });
 
     if let Err(e) = handle.send_initial(&geprueft.start_agent, &geprueft.auftrag) {
-        done.store(true, Ordering::SeqCst);
         let _ = handle.stop();
+        finish_relay(&done, relay);
         return soft(format!("Initialaufgabe nicht zustellbar: {e}"));
     }
 
@@ -1050,7 +1059,7 @@ fn run_swarm(cfg: &SwarmToolConfig, seq: &AtomicI64, args: Value) -> Result<Stri
         Some(cancel) => handle.join_with_cancel(&cancel),
         None => handle.join(),
     };
-    done.store(true, Ordering::SeqCst);
+    finish_relay(&done, relay);
     if let Some(Ok(forwarder)) = forwarder {
         let _ = forwarder.join();
     }
@@ -1069,6 +1078,67 @@ fn run_swarm(cfg: &SwarmToolConfig, seq: &AtomicI64, args: Value) -> Result<Stri
         }
     }
     Ok(render_result(&result))
+}
+
+/// The bus the members publish their agent events on, and the thread that
+/// relays them to the run's bus.
+///
+/// Without a usage limit the members publish on the run's bus directly
+/// (without one, e.g. under `Agent::run`, on a fresh bus nobody reads). With
+/// a limit each swarm gets a bus of its own: the limit counts every call on
+/// its bus, and on the run's bus that would include the orchestrator's other
+/// calls and those of a second swarm started in parallel. The private bus
+/// also takes the limit's subscription with it when the swarm ends, instead
+/// of leaving it on the run's bus.
+fn member_bus(
+    cfg: &SwarmToolConfig,
+    nummer: i64,
+    done: &Arc<AtomicBool>,
+) -> (EventBus, Option<std::thread::JoinHandle<()>>) {
+    let limited = cfg.limits.max_tokens.is_some() || cfg.limits.max_model_calls.is_some();
+    if !limited {
+        return (cfg.run.bus().unwrap_or_default(), None);
+    }
+    let own = EventBus::new();
+    let relay = cfg.run.bus().and_then(|run_bus| {
+        // Subscribed before any member starts, so no event is lost.
+        let rx = own.subscribe();
+        let done = done.clone();
+        std::thread::Builder::new()
+            .name(format!("swarm-{nummer}-agent-events"))
+            .spawn(move || relay_agent_events(rx, run_bus, done))
+            .ok()
+    });
+    (own, relay)
+}
+
+/// Republishes the members' agent events on the run's bus until `done`.
+fn relay_agent_events(
+    rx: std::sync::mpsc::Receiver<AgentEvent>,
+    bus: EventBus,
+    done: Arc<AtomicBool>,
+) {
+    loop {
+        match rx.recv_timeout(Duration::from_millis(50)) {
+            Ok(event) => bus.publish(event),
+            Err(RecvTimeoutError::Timeout) if !done.load(Ordering::SeqCst) => continue,
+            // Done, or every member has dropped the bus.
+            Err(_) => break,
+        }
+    }
+    // Late events between the last receive and the end of the swarm.
+    for event in rx.try_iter() {
+        bus.publish(event);
+    }
+}
+
+/// Sets `done` and waits for the relay; the swarm's members have ended by
+/// then, so the relay publishes everything before the swarm's result.
+fn finish_relay(done: &AtomicBool, relay: Option<std::thread::JoinHandle<()>>) {
+    done.store(true, Ordering::SeqCst);
+    if let Some(relay) = relay {
+        let _ = relay.join();
+    }
 }
 
 /// Die Nachbarn eines Agenten aus der aufgelösten (ungerichteten) Kantenliste.

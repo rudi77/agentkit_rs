@@ -167,8 +167,7 @@ fn model_call_limit_allows_exactly_the_limit_with_usage_reports() {
 
 #[test]
 fn model_call_limit_counts_steps_of_a_provider_without_usage() {
-    // No usage chunk at all: the steps still count, one call each. The step
-    // beyond the limit is announced before its call and has started it.
+    // No usage chunk at all: the steps still count, one call each.
     let (llm, worker) = member(
         vec![
             vec![Chunk::tool(0, "t1", "slow", "{}")],
@@ -182,11 +181,13 @@ fn model_call_limit_counts_steps_of_a_provider_without_usage() {
 
     let result = run_solo(worker, |b| b.max_model_calls(2));
 
+    // The second call has finished once its tool call is announced; the
+    // slow tool gives the monitor time to stop the swarm before a third.
     assert_eq!(
         result.reason,
-        CompletionReason::ModelCallLimitReached { used: 3, limit: 2 }
+        CompletionReason::ModelCallLimitReached { used: 2, limit: 2 }
     );
-    assert!(llm.calls() <= 3, "no step after the one beyond the limit");
+    assert_eq!(llm.calls(), 2, "no call beyond the limit");
 }
 
 #[test]
@@ -220,7 +221,7 @@ fn limits_above_the_usage_leave_the_consensus_alone() {
 
 #[test]
 fn a_zero_token_limit_ends_the_swarm_at_once() {
-    let (_, worker) = member(
+    let (llm, worker) = member(
         vec![vec![Chunk::text("done")]],
         ToolRegistry::new(),
         RunHandle::new(),
@@ -232,6 +233,72 @@ fn a_zero_token_limit_ends_the_swarm_at_once() {
         result.reason,
         CompletionReason::TokenLimitReached { used: 0, limit: 0 }
     );
+    assert_eq!(llm.calls(), 0, "a limit of 0 allows no call");
+    assert!(result.turns.is_empty(), "{:?}", result.turns);
+    assert_eq!(result.dead_letters.len(), 1, "the initial task");
+}
+
+#[test]
+fn a_zero_model_call_limit_allows_no_call_before_join() {
+    let (llm, worker) = member(
+        vec![vec![Chunk::text("done")]],
+        ToolRegistry::new(),
+        RunHandle::new(),
+    );
+    let handle = SwarmBuilder::new("zero")
+        .agent("worker", worker)
+        .max_model_calls(0)
+        .build()
+        .unwrap()
+        .start()
+        .unwrap();
+    handle.send_initial("worker", "Work.").unwrap();
+    // The caller is late to `join`; the member must not use that time.
+    std::thread::sleep(Duration::from_millis(300));
+    let result = handle.join();
+
+    assert_eq!(
+        result.reason,
+        CompletionReason::ModelCallLimitReached { used: 0, limit: 0 }
+    );
+    assert_eq!(llm.calls(), 0);
+}
+
+#[test]
+fn a_queued_consensus_beats_a_usage_limit_reached_in_the_same_step() {
+    // The proposing step also spends the whole token budget. The caller
+    // joins late, so the consensus and the spent tokens are both pending
+    // at the monitor's first check: the consensus came first and wins.
+    let (_, worker) = member(
+        vec![
+            vec![
+                Chunk::tool(0, "p", "swarm_propose", r#"{"proposal":"ok"}"#),
+                Chunk::usage(60, 40, 0),
+            ],
+            vec![Chunk::text("proposed"), Chunk::usage(10, 10, 0)],
+        ],
+        ToolRegistry::new(),
+        RunHandle::new(),
+    );
+    let handle = SwarmBuilder::new("race")
+        .agent("worker", worker)
+        .completion(CompletionPolicy::Consensus {
+            required_approvals: 0,
+        })
+        .max_tokens(100)
+        .max_idle(Duration::from_secs(5))
+        .build()
+        .unwrap()
+        .start()
+        .unwrap();
+    handle.send_initial("worker", "Work.").unwrap();
+    std::thread::sleep(Duration::from_millis(500));
+    let result = handle.join();
+
+    match &result.reason {
+        CompletionReason::Consensus { proposal, .. } => assert_eq!(proposal.content, "ok"),
+        other => panic!("expected consensus, got {other:?}"),
+    }
 }
 
 #[test]
@@ -296,5 +363,105 @@ fn swarm_tool_applies_the_frontend_token_limit() {
     assert!(
         started.elapsed() < Duration::from_secs(20),
         "the limit, not the idle timeout, ended the swarm"
+    );
+}
+
+#[test]
+fn swarm_tool_does_not_count_other_calls_on_the_run_bus() {
+    // Another agent on the orchestrator's bus (here: a thread standing in
+    // for a second swarm or a parallel tool call) spends far more than the
+    // limit while the swarm runs. Only the swarm's own calls count.
+    let ws = workspace("usage_isolated");
+    let llm = Arc::new(FakeLlm::new(vec![
+        vec![Chunk::tool(0, "w", "slow", "{}"), Chunk::usage(10, 10, 0)],
+        vec![
+            Chunk::tool(0, "p", "swarm_propose", r#"{"proposal":"ok"}"#),
+            Chunk::usage(10, 10, 0),
+        ],
+        vec![Chunk::text("proposed"), Chunk::usage(10, 10, 0)],
+    ]));
+    let run = RunHandle::new();
+    let extra: agentkit_swarm::ExtraMemberTools = Arc::new(|reg: &mut ToolRegistry, _: &str| {
+        reg.add("slow", "", json!({}), |_| {
+            std::thread::sleep(Duration::from_millis(300));
+            Ok("done".into())
+        });
+    });
+    let cfg = SwarmToolConfig {
+        run: run.clone(),
+        llm,
+        coding: CodingTools::with_approve(&ws, true, Arc::new(|_: &str| true), 30),
+        skills: None,
+        roles: Vec::new(),
+        mcp: Arc::new(McpHub::empty()),
+        dry_run: false,
+        limits: SwarmLimits {
+            max_tokens: Some(500),
+            max_idle_s: 30,
+            vote_window_s: 0,
+            ..SwarmLimits::default()
+        },
+        extra_member_tools: Some(extra),
+        helper_ctx_budget: None,
+    };
+    let mut tools = ToolRegistry::new();
+    add_swarm_tool(&mut tools, cfg);
+    let spec = json!({"auftrag": "Answer.", "agenten": [{"id": "solo", "tools": "slow"}]});
+    let orchestrator = Arc::new(FakeLlm::new(vec![
+        vec![Chunk::tool(0, "s1", "swarm", &spec.to_string())],
+        vec![Chunk::text("finished")],
+    ]));
+    let mut agent = Agent::builder(orchestrator)
+        .tools(tools)
+        .strategy(Strategy::Plain)
+        .retry_backoff_ms(0)
+        .run_handle(run)
+        .build();
+
+    let bus = agentkit::EventBus::new();
+    let rx = bus.subscribe();
+    let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let other = {
+        let bus = bus.clone();
+        let stop = stop.clone();
+        std::thread::spawn(move || {
+            while !stop.load(Ordering::SeqCst) {
+                bus.publish(agentkit::AgentEvent::with_meta(
+                    agentkit::TOKEN_USAGE,
+                    agentkit::EventData::TokenUsage(agentkit::Usage {
+                        input_tokens: 1_000,
+                        output_tokens: 0,
+                        cached_input_tokens: 0,
+                    }),
+                    7,
+                    "other".to_string(),
+                ));
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        })
+    };
+    agent.run_on_bus("Go.", &bus, 0, None, "");
+    stop.store(true, Ordering::SeqCst);
+    other.join().unwrap();
+
+    let events: Vec<_> = rx.try_iter().collect();
+    let report = events
+        .iter()
+        .find_map(|e| match &e.data {
+            agentkit::EventData::ToolResult { name, result }
+                if name == "swarm" && e.source.is_empty() =>
+            {
+                Some(result.clone())
+            }
+            _ => None,
+        })
+        .expect("no tool_result for 'swarm'");
+    let report: Value = serde_json::from_str(&report).unwrap();
+    assert_eq!(report["status"], "konsens", "{report}");
+    assert!(
+        events
+            .iter()
+            .any(|e| e.etype == agentkit::TOKEN_USAGE && e.source == "solo"),
+        "the member's events are relayed to the run's bus"
     );
 }

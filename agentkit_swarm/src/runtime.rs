@@ -148,19 +148,24 @@ impl SwarmBuilder {
     ///
     /// Reaching it ends `join()` with [`CompletionReason::TokenLimitReached`]
     /// like the runtime limit: running turns are cancelled, without the grace
-    /// period of a consensus. The check runs on the monitor's 100 ms tick and
-    /// a call in flight still reports, so the swarm may end somewhat above
-    /// the limit. A limit of 0 ends the swarm at the monitor's first check.
+    /// period of a consensus. A consensus reached first keeps its reason; the
+    /// limit then only cuts the grace period short. The check runs on the
+    /// monitor's 100 ms tick and a call in flight still reports, so the swarm
+    /// may end somewhat above the limit. Like every other end, the limit is enforced while
+    /// [`join`](SwarmHandle::join) runs. A limit of 0 lets no member begin a
+    /// turn.
     pub fn max_tokens(mut self, limit: u64) -> Self {
         self.max_tokens = Some(limit);
         self
     }
 
     /// Limit on the model calls of all members together, their helpers
-    /// included: one per `token_usage` event, but at least one per agent
-    /// step, so a provider that reports no usage is limited too. Ends
-    /// `join()` with [`CompletionReason::ModelCallLimitReached`]; otherwise
-    /// like [`max_tokens`](Self::max_tokens).
+    /// included: per agent one per `token_usage` event, but at least one
+    /// per agent step, so a provider that reports no usage is limited too.
+    /// Reached when the finished calls make the limit, or when more calls
+    /// have started than it allows. Ends `join()` with
+    /// [`CompletionReason::ModelCallLimitReached`]; otherwise like
+    /// [`max_tokens`](Self::max_tokens).
     pub fn max_model_calls(mut self, limit: u64) -> Self {
         self.max_model_calls = Some(limit);
         self
@@ -195,13 +200,16 @@ impl SwarmBuilder {
         self
     }
 
-    /// Gemeinsamer Bus für die [`agentkit::AgentEvent`]s aller Agenten
-    /// (Events sind mit `source` = Agent-ID getaggt). Ohne Angabe wird ein
-    /// frischer Bus angelegt.
+    /// Shared bus for the [`agentkit::AgentEvent`]s of all agents (events
+    /// are tagged with `source` = agent ID). Without it a fresh bus is
+    /// created.
     ///
     /// The token and model-call limits count every call reported on this bus
     /// while the swarm runs, including those of agents outside the swarm
-    /// that share it.
+    /// that share it. With a limit set, the limit's subscription stays on a
+    /// bus that outlives the swarm (`EventBus` has no unsubscribe); give
+    /// each limited swarm a bus of its own and relay its events if needed,
+    /// as the `swarm` tool does.
     pub fn agent_bus(mut self, bus: EventBus) -> Self {
         self.agent_bus = Some(bus);
         self
@@ -263,7 +271,12 @@ impl Swarm {
         // Like `events_rx`: subscribed before any member can make a call.
         let usage = UsageBudget::new(&agent_bus, max_tokens, max_model_calls);
         let stop = Arc::new(AtomicBool::new(false));
-        let completed = Arc::new(AtomicBool::new(false));
+        // A limit of 0 is reached before any call: the swarm counts as
+        // completed from the start, so no member begins a turn and the
+        // initial task goes to the dead letters.
+        let completed = Arc::new(AtomicBool::new(
+            usage.as_ref().is_some_and(UsageBudget::zero),
+        ));
         let budget = Arc::new(MessageBudget::new(max_messages));
         let dead_letters: Arc<Mutex<Vec<DeadLetter>>> = Arc::new(Mutex::new(Vec::new()));
         let proposals: Arc<Mutex<Vec<ProposalOutcome>>> = Arc::new(Mutex::new(Vec::new()));
@@ -450,6 +463,42 @@ impl Drop for SwarmHandle {
     }
 }
 
+/// What the monitor counts from the swarm events.
+struct Tally {
+    turns: HashMap<AgentId, usize>,
+    /// Delivered messages not yet processed. Every successful delivery
+    /// publishes exactly one `MessageQueued` and leads to exactly one
+    /// `TurnCompleted`; rejected deliveries do neither, so the balance holds.
+    /// Only used to let the message limit wind down.
+    offen: i64,
+    /// Turns that are RUNNING (started minus completed); unlike `offen`
+    /// without what still waits unread in a mailbox. Basis of the grace
+    /// period (see `quiesce`).
+    laufend: i64,
+    /// When the last swarm event of any kind arrived; basis of idle
+    /// detection.
+    letzte_regung: Instant,
+}
+
+impl Tally {
+    /// Counts one event; `Some` for the event that completes the swarm.
+    fn count(&mut self, event: SwarmEvent) -> Option<CompletionReason> {
+        match event {
+            SwarmEvent::SwarmCompleted { reason } => return Some(reason),
+            SwarmEvent::MessageQueued { .. } => self.offen += 1,
+            SwarmEvent::TurnCompleted { agent, .. } => {
+                *self.turns.entry(agent).or_insert(0) += 1;
+                self.offen -= 1;
+                self.laufend -= 1;
+            }
+            SwarmEvent::TurnStarted { .. } => self.laufend += 1,
+            _ => {}
+        }
+        self.letzte_regung = Instant::now();
+        None
+    }
+}
+
 impl SwarmHandle {
     /// Neuer Subscriber auf die [`SwarmEvent`]s — vor `send_initial` abonnieren,
     /// frühere Events sind für neue Subscriber nicht sichtbar.
@@ -532,24 +581,27 @@ impl SwarmHandle {
         }
     }
 
-    /// Der gemeinsame Monitor-Loop von [`join`](Self::join) und
+    /// The shared monitor loop of [`join`](Self::join) and
     /// [`join_with_cancel`](Self::join_with_cancel).
     fn monitor(mut self, cancel: Option<&Cancel>) -> SwarmResult {
-        let mut turns: HashMap<AgentId, usize> = HashMap::new();
+        let mut tally = Tally {
+            turns: HashMap::new(),
+            offen: 0,
+            laufend: 0,
+            letzte_regung: Instant::now(),
+        };
         let mut failed: Option<AgentId> = None;
-        // Zugestellte, aber noch nicht abgearbeitete Nachrichten. Jede erfolgreiche
-        // Zustellung publiziert genau ein `MessageQueued` und mündet in genau ein
-        // `TurnCompleted` — abgewiesene Zustellungen tun beides nicht, die Bilanz
-        // geht also auf. Nur dafür da, das Nachrichtenlimit ausklingen zu lassen.
-        let mut offen: i64 = 0;
-        // Turns, die gerade LAUFEN (begonnen minus beendet) — anders als `offen`
-        // ohne das, was noch ungelesen in einer Mailbox liegt. Grundlage des
-        // Ausklingens (siehe `quiesce`).
-        let mut laufend: i64 = 0;
-        // Wann kam zuletzt IRGENDEIN Schwarm-Event? Grundlage der Leerlauf-Erkennung.
-        let mut letzte_regung = Instant::now();
         let reason = loop {
             if let Some(reason) = self.interruption(cancel) {
+                // A usage limit does not beat a consensus that is already in
+                // the queue: the step that reaches the limit is often the one
+                // that proposes or votes, and the result would be lost.
+                if reason.is_usage_limit() {
+                    let queued = self.events_rx.try_iter().find_map(|e| tally.count(e));
+                    if queued.is_some() {
+                        break queued;
+                    }
+                }
                 break Some(reason);
             }
             // Other actors can keep the queue busy indefinitely. Check
@@ -559,22 +611,11 @@ impl SwarmHandle {
                 break None;
             }
             match self.events_rx.recv_timeout(Duration::from_millis(100)) {
-                Ok(SwarmEvent::SwarmCompleted { reason }) => break Some(reason),
-                Ok(SwarmEvent::MessageQueued { .. }) => {
-                    offen += 1;
-                    letzte_regung = Instant::now();
+                Ok(event) => {
+                    if let Some(reason) = tally.count(event) {
+                        break Some(reason);
+                    }
                 }
-                Ok(SwarmEvent::TurnCompleted { agent, .. }) => {
-                    *turns.entry(agent).or_insert(0) += 1;
-                    offen -= 1;
-                    laufend -= 1;
-                    letzte_regung = Instant::now();
-                }
-                Ok(SwarmEvent::TurnStarted { .. }) => {
-                    laufend += 1;
-                    letzte_regung = Instant::now();
-                }
-                Ok(_) => letzte_regung = Instant::now(),
                 Err(RecvTimeoutError::Timeout) => {
                     // Erschöpftes Nachrichtenbudget beendet den Schwarm erst, wenn
                     // nichts Zugestelltes mehr aussteht: bis dahin dürfen die
@@ -582,14 +623,14 @@ impl SwarmHandle {
                     // vorschlagen und abstimmen. Bewusst NUR im Timeout-Zweig —
                     // hier ist die Event-Queue nachweislich leer, `offen` also
                     // aktuell und nicht bloß noch nicht eingelesen.
-                    if self.budget.exhausted() && offen <= 0 {
+                    if self.budget.exhausted() && tally.offen <= 0 {
                         break Some(CompletionReason::MessageLimitReached);
                     }
                     // Leerlauf: nichts in Arbeit UND seit `max_idle` kein Event.
                     // `offen <= 0` ist der entscheidende Teil — ein Mitglied im
                     // LLM-Stream erzeugt keine Schwarm-Events, wäre also ohne
                     // diese Bedingung fälschlich "untätig".
-                    if offen <= 0 && letzte_regung.elapsed() >= self.max_idle {
+                    if tally.offen <= 0 && tally.letzte_regung.elapsed() >= self.max_idle {
                         break Some(CompletionReason::Idle);
                     }
                 }
@@ -597,12 +638,13 @@ impl SwarmHandle {
                 Err(RecvTimeoutError::Disconnected) => break Some(CompletionReason::Stopped),
             }
         };
-        self.shutdown(reason, failed, turns, laufend, cancel)
+        self.shutdown(reason, failed, tally.turns, tally.laufend, cancel)
     }
 
     /// Wait only for turns that have started. New messages are rejected after
-    /// completion. The grace period cannot override a stop, the runtime limit
-    /// or a usage limit.
+    /// completion. The grace period cannot override a stop or the runtime
+    /// limit. A usage limit cuts it short without replacing the reason: the
+    /// consensus stands, only the turns still running are cancelled.
     fn quiesce(
         &mut self,
         turns: &mut HashMap<AgentId, usize>,
@@ -632,7 +674,7 @@ impl SwarmHandle {
                 Err(RecvTimeoutError::Disconnected) => break,
             }
             if interrupted.is_some() || Instant::now() >= grace {
-                return interrupted;
+                return interrupted.filter(|reason| !reason.is_usage_limit());
             }
         }
         None
