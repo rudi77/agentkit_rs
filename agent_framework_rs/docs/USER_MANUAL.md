@@ -312,7 +312,7 @@ agentkit "Fasse zusammen" < bericht.txt > ergebnis.txt
 | `--check` | Ja/Nein-Prüfung: Exit 0 = Ja, 1 = Nein, Begründung auf stderr |
 | `--schema FILE` | Antwort als JSON nach JSON-Schema, sonst Wiederholung, am Ende Exit 4 |
 | `--each`, `-j N` | jede stdin-Zeile ein Auftrag (`{}` = die Zeile), N parallel, JSONL in Eingabe-Reihenfolge |
-| `--patch` | auf einer Kopie arbeiten, Unified Diff auf stdout |
+| `--patch` | work on a copy, unified diff on stdout. If a changed binary or non-UTF-8 file is left out of the patch: partial patch on stdout, warning on stderr, exit code 1 |
 | `--format stream-json` | jedes Ereignis als JSON-Zeile mit den Feldern der Trace-Zeile (`schema_version`, `seq`, `at_ms`, `task_id`, `source`, `etype`, `data`) und zusätzlich `type`; zum Schluss ein `result`-Datensatz |
 | `--cache DIR` | gleiches Ergebnis ohne neuen Modell-Aufruf (am besten mit `--tools none`) |
 | `--timeout DAUER` | Obergrenze der Laufzeit (`90`, `30s`, `5m`), danach Exit 124 |
@@ -324,7 +324,7 @@ agentkit "Fasse zusammen" < bericht.txt > ergebnis.txt
 git diff --cached | agentkit --tools none --check "Ist der Diff frei von Secrets?" && git commit
 ls src/*.rs | agentkit --each -j 8 --tools read_file "Fasse {} in einem Satz zusammen" > summaries.jsonl
 agentkit --tools none --schema invoice.schema.json "Extrahiere die Rechnungsdaten" < rechnung.txt | jq .betrag
-agentkit -y --patch "Ersetze println! durch log::info!" | git apply --check
+agentkit -y --patch "Replace println! with log::info!" > change.patch && git apply --check change.patch
 ```
 
 Eigene Befehle liegen als `~/.agentkit/commands/NAME.md`. Der Frontmatter enthält die
@@ -348,6 +348,8 @@ Für zuverlässiges Verketten (`set -e` in Bash, `$LASTEXITCODE` in PowerShell):
 | `130` | mit `Ctrl-C` abgebrochen |
 
 Mit `--check` bedeutet `1` „Nein".
+With `--patch`, `1` also means the patch is incomplete: a changed binary or non-UTF-8 file was
+left out (partial patch on stdout, warning on stderr).
 
 Auf Unix beendet ein geschlossenes Pipe-Ende (`… | head`) den Prozess sauber (kein Absturz).
 
@@ -387,7 +389,7 @@ beendet die Optionen (danach ist alles wörtlicher Auftrag, auch wenn es mit `-`
 | `--check` | Ja/Nein-Prüfung als Exit-Code (0 = Ja, 1 = Nein), Begründung auf stderr |
 | `--schema FILE` | Antwort als JSON nach JSON-Schema |
 | `--each` / `-j N` | jede stdin-Zeile ein Auftrag, N parallel, JSONL auf stdout |
-| `--patch` | auf einer Kopie arbeiten, Unified Diff auf stdout |
+| `--patch` | work on a copy, unified diff on stdout. If a changed binary or non-UTF-8 file is left out of the patch: partial patch on stdout, warning on stderr, exit code 1 |
 | `--cache DIR` | Ergebnis-Cache für gleiche Aufträge |
 | `--timeout DAUER` | Laufzeit-Obergrenze → sonst Exit 124 |
 | `-f, --file DATEI` | Datei mit Namen als Kontext (mehrfach möglich) |
@@ -958,9 +960,10 @@ Reihenfolge geprüft; die erste, die entscheidet, gewinnt:
 
 **`--dry-run` oder `--patch`?** Beide zeigen, was ein Auftrag täte, bevor etwas geschieht:
 
-- `--patch` arbeitet auf einer **Kopie des Workspace** und gibt die Änderungen als Unified
-  Diff aus. Der Agent führt alles wirklich aus und kann sein Ergebnis prüfen; du wendest den
-  Diff selbst an. Erfasst ist nur, was im Workspace liegt.
+- `--patch` works on a **copy of the workspace** and prints the changes as a unified diff.
+  The agent really runs everything and can check its result; you apply the diff yourself.
+  Only what lies in the workspace is captured. Changed binary or non-UTF-8 files are left out
+  of the diff; the run then warns on stderr and exits with code 1 (incomplete patch).
 - `--dry-run` **blockiert** zerstörerische Werkzeuge und protokolliert den Versuch. Das wirkt
   auch auf Werkzeuge ohne Dateibezug, etwa MCP-Server, die `--patch` nicht einfängt. Der Agent
   sieht dafür keine Wirkung seiner Schritte und kann nichts prüfen.
@@ -1690,7 +1693,7 @@ Standard-Dateikodierung UTF-8, und `-Form` (Multipart-Upload) ist verfügbar.
 | Code | Bedeutung |
 |---|---|
 | 0 | Erfolg |
-| 1 | Laufzeitfehler |
+| 1 | Laufzeitfehler; with `--patch` also: patch incomplete (binary or non-UTF-8 change omitted) |
 | 2 | API/Netz (Modell unerreichbar, Rate-Limit, Auth) |
 | 3 | Kontext zu groß / Prompt ungültig |
 | 4 | `--format json`/`--schema` nicht erzeugbar |
