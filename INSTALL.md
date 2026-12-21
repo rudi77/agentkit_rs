@@ -19,49 +19,49 @@ agentkit --help
 
 ---
 
-## Schnellster Weg (Windows): ein Befehl
+## Fastest way (Windows): one command
 
-Kein Rust, kein Klon, kein Admin — das Setup-Skript lädt die fertige Executable aus dem
-GitHub-Release, legt sie nach `%LOCALAPPDATA%\Programs\agentkit\bin`, nimmt dieses
-Verzeichnis in den **Benutzer-PATH** auf und erzeugt die Konfiguration unter
+No Rust, no clone, no admin. The setup script downloads the prebuilt executable from the
+GitHub release, puts it into `%LOCALAPPDATA%\Programs\agentkit\bin`, adds that directory
+to the **user PATH** and creates the configuration at
 `%USERPROFILE%\.agentkit\config.json`:
 
 ```powershell
 irm https://github.com/rudi77/agentkit_rs/releases/latest/download/agentkit_setup.ps1 | iex
 ```
 
-Danach nur noch die **Azure-Werte eintragen** (siehe [Konfiguration](#konfiguration-agentkitconfigjson)):
+Then only **enter the Azure values** (see [configuration](#konfiguration-agentkitconfigjson)):
 
 ```powershell
 notepad $env:USERPROFILE\.agentkit\config.json
-agentkit config show            # prüft, ob alles gesetzt ist
-agentkit "Was ist 17 + 25?"     # neue Shell öffnen, damit der PATH greift
+agentkit config show            # checks that everything is set
+agentkit "What is 17 + 25?"     # open a new shell so the PATH takes effect
 ```
 
-Mit Optionen — `iex` reicht keine Parameter durch, deshalb über einen Scriptblock:
+With options: `iex` passes no parameters, so use a script block:
 
 ```powershell
 $s = 'https://github.com/rudi77/agentkit_rs/releases/latest/download/agentkit_setup.ps1'
-& ([scriptblock]::Create((irm $s))) -NoTui            # schlanke Variante ohne Terminal-UI
-& ([scriptblock]::Create((irm $s))) -Version v0.11.0  # bestimmte Version
-& ([scriptblock]::Create((irm $s))) -FromSource       # lokal aus dem Quellcode bauen (braucht Rust)
-& ([scriptblock]::Create((irm $s))) -Uninstall        # Executable + PATH-Eintrag entfernen
+& ([scriptblock]::Create((irm $s))) -NoTui            # slim variant without terminal UI
+& ([scriptblock]::Create((irm $s))) -Version v0.11.0  # specific version
+& ([scriptblock]::Create((irm $s))) -FromSource       # build locally from source (needs Rust)
+& ([scriptblock]::Create((irm $s))) -Uninstall        # remove executable + PATH entry
 ```
 
-| Option | Wirkung |
+| Option | Effect |
 |---|---|
-| `-NoTui` | schlanke Variante **ohne Terminal-UI** — für Skripte/Pipelines/CI (siehe [Varianten](#fertige-binaries-herunterladen-ci-releases)) |
-| `-Version v0.11.0` | bestimmter Release-Tag (Default: `latest`) |
-| `-WithExamples` | Beispiele (accounts_payable, pr_review inkl. ADO-Reviewer-Skript, coding_swarm, …) aus dem Release nach `<InstallDir>\examples` entpacken (ab v0.13.0) |
-| `-InstallDir DIR` | anderes Zielverzeichnis (Default: `%LOCALAPPDATA%\Programs\agentkit`) |
-| `-NoPath` | PATH unangetastet lassen |
-| `-NoCompletions` | keine PowerShell-Vervollständigung an `$PROFILE` anhängen |
-| `-FromSource` | statt Download lokal mit `cargo` bauen (respektiert `-NoTui`) |
-| `-Uninstall` | Executable + PATH-Eintrag entfernen (Konfiguration bleibt) |
+| `-NoTui` | slim variant **without terminal UI**, for scripts/pipelines/CI (see [variants](#fertige-binaries-herunterladen-ci-releases)) |
+| `-Version v0.11.0` | specific release tag (default: `latest`) |
+| `-WithExamples` | unpack the examples (accounts_payable, pr_review incl. ADO reviewer script, coding_swarm, ...) from the release into `<InstallDir>\examples` (from v0.13.0) |
+| `-InstallDir DIR` | other target directory (default: `%LOCALAPPDATA%\Programs\agentkit`) |
+| `-NoPath` | leave PATH untouched |
+| `-NoCompletions` | do not append PowerShell completions to `$PROFILE` |
+| `-FromSource` | build locally with `cargo` instead of downloading (respects `-NoTui`) |
+| `-Uninstall` | remove executable + PATH entry (the configuration stays) |
 
-> Angefasst wird genau eine Sache dauerhaft: die **PATH-Variable des Benutzers** — das ist
-> unter Windows das, was „in den PATH aufnehmen“ heißt. Kein Admin, kein Installer, keine
-> Uninstall-Einträge; `-Uninstall` räumt es wieder weg.
+> Exactly one thing is changed permanently: the **user PATH variable**, which is what
+> "add to PATH" means on Windows. No admin, no installer, no uninstall entries;
+> `-Uninstall` removes it again.
 
 ---
 
@@ -146,8 +146,20 @@ of `latest`. The file lives in the same release as the binaries, so it guards ag
 corrupted or tampered download, not against a compromised release.
 
 The setup script itself is a release asset (`agentkit_setup.ps1`) and listed in
-`SHA256SUMS`. To check it before running it, download both files, run
-`sha256sum -c --ignore-missing SHA256SUMS`, then start the local copy.
+`SHA256SUMS`. To check it before running it, download both files into one directory and
+check exactly the script's line; both commands fail when the line is missing:
+
+```bash
+grep -E '[ *]agentkit_setup[.]ps1$' SHA256SUMS | sha256sum -c -
+```
+
+```powershell
+$line = Select-String -Path SHA256SUMS -Pattern '[ *]agentkit_setup[.]ps1$'
+if (-not $line) { throw 'SHA256SUMS has no entry for agentkit_setup.ps1' }
+if ((Get-FileHash -Algorithm SHA256 agentkit_setup.ps1).Hash -ne $line.Line.Split(' ')[0]) { throw 'checksum mismatch' }
+```
+
+Then start the local copy (`.\agentkit_setup.ps1`).
 
 Seit v0.13.1 enthalten alle Varianten das volle **Context-Management** (`ctxman`):
 Watermark-GC, verlustfreie Auslagerung großer Tool-Ergebnisse (`expand_context_ref`)
@@ -204,7 +216,7 @@ in Pipelines ist `agentkit read-pdf` das deterministische, tokenfreie Werkzeug (
 [Accounts-Payable-Demo](agent_framework_rs/examples/accounts_payable/README.md)).
 
 Herunterladen, ausführbar machen (`chmod +x` unter Linux) und in ein PATH-Verzeichnis
-legen — oder unter Windows einfach das [Setup-Skript](#schnellster-weg-windows-ein-befehl)
+legen — oder unter Windows einfach das [Setup-Skript](#fastest-way-windows-one-command)
 nehmen (`-NoTui` wählt die schlanke Variante).
 
 Zusätzlich liegt ab v0.13.0 **`agentkit-examples.zip`** im Release: die kompletten

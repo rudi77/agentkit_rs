@@ -138,3 +138,20 @@ fn install_docs_pipe_the_setup_script_from_a_release_not_from_main() {
         );
     }
 }
+
+#[test]
+fn setup_script_is_ascii_only() {
+    // Windows PowerShell 5.1 reads a script without BOM in the ANSI code page;
+    // a non-ASCII character (em dash, umlaut) can then break parsing.
+    let ps1 = repo_file("scripts/agentkit_setup.ps1");
+    let bad: Vec<(usize, &str)> = ps1
+        .lines()
+        .enumerate()
+        .filter(|(_, l)| !l.is_ascii())
+        .map(|(i, l)| (i + 1, l))
+        .collect();
+    assert!(
+        bad.is_empty(),
+        "scripts/agentkit_setup.ps1 must be ASCII-only, non-ASCII lines: {bad:?}"
+    );
+}

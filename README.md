@@ -39,11 +39,11 @@ Entscheidungshilfe samt lauffähiger Beispiele (alle offline, ohne API-Key) steh
 
 ## Installation
 
-Fertige Binaries (Windows/Linux, mit und ohne TUI) hängen an jedem
-[GitHub-Release](https://github.com/rudi77/agentkit_rs/releases) — Details und alle
-Wege (Setup-Skript, `cargo install`, Install-Skripte) in [INSTALL.md](INSTALL.md).
+Prebuilt binaries (Windows/Linux, with and without TUI) are attached to every
+[GitHub release](https://github.com/rudi77/agentkit_rs/releases). Details and all
+ways (setup script, `cargo install`, install scripts) are in [INSTALL.md](INSTALL.md).
 
-Schnellster Weg unter Windows:
+Fastest way on Windows:
 
 ```powershell
 irm https://github.com/rudi77/agentkit_rs/releases/latest/download/agentkit_setup.ps1 | iex
