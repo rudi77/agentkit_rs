@@ -764,6 +764,7 @@ pub(crate) struct App {
     pub bus: EventBus,
     pub events: Receiver<AgentEvent>,
     pub running: Option<Running>,
+    message_target: Option<crate::RunHandle>,
     pub shell_running: Option<ShellRunning>,
 
     pub approval_mode: Arc<AtomicBool>,
@@ -878,6 +879,7 @@ impl App {
             bus,
             events,
             running: None,
+            message_target: None,
             shell_running: None,
             approval_mode,
             approval_rx,
@@ -948,6 +950,9 @@ impl App {
     }
 
     pub(crate) fn mode_short_label(&self) -> String {
+        if self.plan_mode && self.plan_mode_changed() {
+            return "Plan next turn · current tools unchanged".into();
+        }
         match self.mode() {
             crate::SessionMode::Ask => "Nachfragen · Shift+Tab zum Wechseln".to_string(),
             crate::SessionMode::Auto => "Auto · Shell ohne Rückfrage".to_string(),
@@ -1259,13 +1264,22 @@ impl App {
             self.open_mcp_overlay();
             return;
         }
+        if code == KeyCode::F(4) {
+            self.inject_message();
+            return;
+        }
         if (mods.contains(KeyModifiers::CONTROL) && code == KeyCode::Tab)
             || code == KeyCode::BackTab
         {
             let next = self.mode().next();
             self.set_mode(next);
-            self.set_toast(next.describe());
-            self.push(note_line(next.describe(), self.theme.warning));
+            let description = if self.plan_mode_changed() {
+                "Plan mode changes apply to the next turn. F4 is unavailable."
+            } else {
+                next.describe()
+            };
+            self.set_toast(description);
+            self.push(note_line(description, self.theme.warning));
             return;
         }
         if code == KeyCode::F(3) || (ctrl && code == KeyCode::Char('o')) {
@@ -1951,11 +1965,8 @@ impl App {
 
     fn set_mode(&mut self, mode: crate::SessionMode) {
         self.plan_mode = mode == crate::SessionMode::Plan;
-        match mode {
-            crate::SessionMode::Ask => self.approval_mode.store(true, Ordering::Relaxed),
-            crate::SessionMode::Auto => self.approval_mode.store(false, Ordering::Relaxed),
-            crate::SessionMode::Plan => {}
-        }
+        self.approval_mode
+            .store(mode != crate::SessionMode::Auto, Ordering::Relaxed);
         if !self.plan_mode && self.pending_plan.take().is_some() {
             self.push(note_line("Offener Plan verworfen.", self.theme.muted));
         }
@@ -2006,6 +2017,38 @@ impl App {
             return Some((task, planning));
         }
         Some((task, self.run_strategy))
+    }
+
+    fn plan_mode_changed(&self) -> bool {
+        self.message_target.is_some() && self.plan_mode != self.planning_task.is_some()
+    }
+
+    fn inject_message(&mut self) {
+        let Some(run) = &self.message_target else {
+            self.set_toast("F4 needs an active agent run.");
+            return;
+        };
+        if self.plan_mode_changed() {
+            self.set_toast("Plan mode changed. Use Enter to queue a separate turn.");
+            return;
+        }
+        let input = self.input.text();
+        let text = input.trim();
+        if text.starts_with(['/', '!']) {
+            self.set_toast(
+                "Use Enter for commands. /undo, /rewind and /fork require an idle agent.",
+            );
+            return;
+        }
+        if let Err(error) = run.inject_user_message(text) {
+            self.set_toast(error);
+            return;
+        }
+        self.history.push(text);
+        self.input.clear();
+        self.popup = None;
+        self.popup_dismissed = false;
+        self.set_toast("Message queued for the current run.");
     }
 
     fn submit(&mut self) {
@@ -2092,6 +2135,7 @@ impl App {
     /// Runs `task` on a worker thread with the main agent.
     fn launch_run(&mut self, agent: Agent, task: String, strategy: crate::RunStrategy) {
         let cancel = new_cancel();
+        self.message_target = Some(strategy.prepare_input(&agent, &cancel));
         let bus = self.bus.clone();
         let (tx, rx) = mpsc::channel();
         let cancel_thread = cancel.clone();
@@ -2941,6 +2985,7 @@ impl App {
             Ok(agent) => {
                 self.agent = Some(agent);
                 self.running = None;
+                self.message_target = None;
                 if self.mcp_dirty {
                     self.rewire_main();
                     self.mcp_dirty = false;
@@ -2952,6 +2997,7 @@ impl App {
             }
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.running = None;
+                self.message_target = None;
                 self.end_assistant();
                 self.push(note_line(
                     "Der Agenten-Thread ist abgestürzt — die Sitzung lässt sich nicht \
@@ -3108,6 +3154,12 @@ impl App {
                 ));
                 self.detail_lines
                     .extend(toolresult_lines(&id, &result, &self.theme));
+            }
+            EventData::Structured { kind, payload } if kind == crate::USER_MESSAGE => {
+                if let Some(text) = payload["text"].as_str() {
+                    self.end_assistant();
+                    self.push_lines(user_lines(text, &self.theme));
+                }
             }
             EventData::Structured { kind, payload } if kind == crate::CONTEXT_SNAPSHOT => {
                 if fremd {
@@ -3406,6 +3458,74 @@ mod tests {
             step: 0,
         });
         (app, done_tx)
+    }
+
+    #[test]
+    fn f4_keeps_the_draft_when_plan_is_selected_during_execution() {
+        let (mut app, _done) = app_mit_laufendem_auftrag();
+        app.set_mode(crate::SessionMode::Auto);
+        let run = app
+            .run_strategy
+            .prepare_input(app.agent.as_ref().unwrap(), &new_cancel());
+        app.message_target = Some(run.clone());
+        app.on_key(KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(app.mode(), crate::SessionMode::Plan);
+        assert!(app.approval_mode.load(Ordering::Relaxed));
+        app.input.set_text("plan this change");
+        app.on_key(KeyCode::F(4), KeyModifiers::NONE);
+        assert_eq!(app.input.text(), "plan this change");
+        assert!(app.queue.is_empty());
+        assert!(app.mode_short_label().contains("next turn"));
+        run.release();
+    }
+
+    #[test]
+    fn f4_injects_into_the_worker_and_leaves_type_ahead_alone() {
+        let mut app = app_bereit();
+        let llm = Arc::new(crate::testing::FakeLlm::new(vec![
+            vec![crate::Chunk::tool(0, "a", "wait", "{}")],
+            vec![crate::Chunk::text("done")],
+        ]));
+        let (started, ready) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let gate = std::sync::Mutex::new(gate);
+        let mut tools = ToolRegistry::new();
+        tools.add("wait", "", serde_json::json!({}), move |_| {
+            started.send(()).unwrap();
+            gate.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            Ok("ready".into())
+        });
+        app.agent = Some(Agent::new(llm.clone(), tools));
+        app.start_task("start".into());
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        app.input.set_text("later");
+        app.submit();
+        app.input.set_text("/reset");
+        app.on_key(KeyCode::F(4), KeyModifiers::NONE);
+        assert_eq!(app.input.text(), "/reset");
+        app.input.set_text("use the new scope");
+        app.on_key(KeyCode::F(4), KeyModifiers::NONE);
+        assert!(app.input.is_empty());
+        assert_eq!(app.queue, ["later"]);
+        release.send(()).unwrap();
+        app.running
+            .as_ref()
+            .unwrap()
+            .done
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        app.drain_events();
+        assert!(all_text(&app).contains("use the new scope"));
+        assert_eq!(
+            llm.seen_messages.lock().unwrap()[1].last().unwrap()["content"],
+            "use the new scope"
+        );
+        app.input.set_text("too late");
+        app.on_key(KeyCode::F(4), KeyModifiers::NONE);
+        assert_eq!(app.input.text(), "too late");
     }
 
     fn app_bereit() -> App {

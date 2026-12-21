@@ -69,14 +69,12 @@ sonst:
 - **`--agents` nimmt mehrere Verzeichnisse** (`;`-getrennt wie `--skills`, das später
   genannte gewinnt). So hängt die Executable die Rollen installierter Plugins an, ohne dass
   der Kern Plugins kennt (siehe „Skills und Plugins installieren").
-- **`TurnContext` — Text vor dem Auftrag des Nutzers.** `Agent::turn_context` ist eine
-  optionale Funktion, deren Ergebnis `run_with_strategy` dem Auftrag voranstellt. Die
-  Naht für Frontends, die dem Modell vor jedem Zug etwas mitgeben, das der Kern nicht
-  kennt (die Executable: Recall aus dem Wissensgraphen). Vor der Nutzer-Nachricht statt
-  im System-Prompt, damit dessen Cache-Präfix stabil bleibt. Ohne sie verhält sich der
-  Loop wie das Original. Aus demselben Grund kennt das TUI `TuiCommand`: Slash-Befehle,
-  die das Frontend mitbringt (`/graph`), und `TuiConfig::on_exit` für das, was nach der
-  Sitzung noch geschieht.
+- **`TurnContext`** lets a frontend prefix tasks and corrections with context
+  while keeping the system prompt stable for caching. `run_with_strategy` passes
+  the initial task to `Agent::turn_context`. The loop passes each correction
+  to the same hook on delivery. The executable uses the original user text
+  for graph evidence and recall. Frontends can also register slash commands
+  such as `/graph` through `TuiCommand` and session cleanup through `TuiConfig::on_exit`.
 - **Verwalteter Kontext folgt `/reset`, `/rewind` und `/fork`.**
   `Agent::reset_conversation` leert Spiegel UND ctxman-Kontext (vorher sah das Modell
   nach `/reset` weiter den ganzen Verlauf); `Agent::rewind_to_turn` baut den
@@ -468,12 +466,28 @@ sonst:
   und der Wechsel tauscht deren Ziel — sonst liefen die übrigen still auf dem alten
   Modell weiter. Im Demo-Modus wird nicht umgeschaltet (der Demo-Agent hat nur die
   Demo-Werkzeuge).
-- **Type-ahead im TUI** (`App::queue`/`start_task` in `src/tui.rs`, kein Python-Pendant).
-  Während ein Auftrag läuft, blockiert die Eingabe nicht mehr: `Enter` merkt vor, und die
-  vorgemerkten Aufträge laufen der Reihe nach, sobald der Agent zurück ist. Die
-  Warteschlange geht bewusst über `start_task(String)` statt über das Eingabefeld —
-  sonst überschriebe ein nachrückender Auftrag gerade getippten Text. Nur im TUI: der
-  REPL blockiert während des Laufs bauartbedingt (er rendert dort den Event-Strom).
+- **Input during a run** (Rust only). In the TUI, press **F4** to send a correction
+  to the current run. **Enter** queues a separate task for later. The TUI starts
+  those tasks in order without overwriting an unfinished draft. `/undo`,
+  `/rewind` and `/fork` only work between turns. The REPL waits for the current
+  run to finish. In ACP, another `session/prompt` for the same session joins
+  the active run. A `user_message_chunk` marks each delivered correction.
+  Each accepted request gets its own reply with the shared stop reason or
+  error. A worker panic ends that session and requires a new `session/new`.
+  Switching into or out of Plan does not replace a running worker's tools.
+  While the selected mode and the worker disagree on planning, F4 keeps
+  the draft and ACP rejects overlapping prompts with `-32602`.
+  Library callers can clone `agent.run_handle()` before moving the agent to a
+  worker and call `handle.inject_user_message(text)` during a run. The queue
+  holds up to 64 pending messages. The loop appends each as a user message in
+  arrival order before the next model step, after the whole tool batch, and
+  emits a structured `user_message` event with the original text. Automatic
+  history compaction keeps the entire new batch for that step. A correction during a
+  tool-free answer triggers another step within the existing budget. It can
+  also wake the parent while background work continues. Delegated agents have
+  independent queues. The last step closes input before calling the model.
+  A zero-step run never opens input. Cancellation and errors discard
+  undelivered messages, including the rest of a batch.
 - **Aufgeräumtes TUI: kompakter Verlauf, Agenten-Feld, Start im Hintergrund** (`App::apply_event`,
   `App::draw_aktiv`, `Startup` in `src/tui.rs`, kein Python-Pendant). Das TUI führt zwei
   Verläufe parallel: den kompakten (Vorgabe — Gespräch, je Tool-Aufruf des Haupt-Agenten EINE
@@ -1836,10 +1850,12 @@ die Aktivierung samt Tokenizer; bei Resume weist sie auf die eingefrorene Policy
 Konfiguration wie im CLI (`.env` im Arbeitsverzeichnis, sonst `~/.agentkit/config.json`).
 LLM-Auswahl (ohne `--demo`): `AZURE_OPENAI_*` → Azure, sonst `OPENAI_API_KEY` oder
 `OPENAI_BASE_URL` (+ optional `OPENAI_MODEL`) → OpenAI bzw. lokaler OpenAI-kompatibler
-Server, sonst `ANTHROPIC_API_KEY` → Anthropic, sonst der netzfreie **Demo-LLM**. MCP-Optionen (`--mcp-config`, `--mcp`, `--no-mcp`) gelten
-auch hier; **F2** öffnet im UI das MCP-Panel zum Ein-/Ausschalten der Server. Tasten:
-`Enter` senden, `Esc` abbrechen/beenden, `Shift-Tab` Modus wechseln (nachfragen/auto/plan), `F2`
-MCP-Panel, `Ctrl-C` beenden, `↑↓/PgUp/PgDn/End` scrollen.
+Server, sonst `ANTHROPIC_API_KEY` → Anthropic, sonst der netzfreie **Demo-LLM**.
+
+Press `Enter` to submit a task or queue it for the next turn. Press `F4` to send
+text to the running agent. Use `Esc` to cancel, `Shift-Tab` to change modes,
+`Ctrl-C` to quit and `↑↓/PgUp/PgDn/End` to scroll. The TUI accepts `--mcp-config`,
+`--mcp` and `--no-mcp`. Press `F2` to enable or disable MCP servers.
 
 **`/context`** (Alias `/ctx`) zeigt die aktuelle **Kontext-Belegung** des Agenten —
 visuell wie in der Claude-Code-CLI als farbiges Raster plus textuelle Legende: pro

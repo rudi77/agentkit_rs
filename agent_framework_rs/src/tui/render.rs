@@ -501,8 +501,12 @@ fn draw_composer(app: &App, f: &mut Frame, area: Rect, lay: InputLayout) {
     if app.input.is_empty() {
         let placeholder = if app.pending_plan.is_some() {
             "Plan freigeben: [1] auto · [2] mit Rückfrage · [n] verwerfen · oder Feedback …"
+        } else if app.plan_mode_changed() {
+            "Plan mode changed · Enter queue next task · Esc cancel"
+        } else if app.running.is_some() {
+            "F4 send to current run · Enter queue next task · Esc cancel"
         } else if app.is_busy() {
-            "Nächsten Auftrag vormerken (Enter) oder Esc zum Abbrechen …"
+            "Enter queue next task · Esc cancel"
         } else if app.plan_mode {
             "Aufgabe zum Planen beschreiben (Shift+Tab verlässt Plan-Modus) …"
         } else {
@@ -627,7 +631,12 @@ fn draw_status_footer(app: &App, f: &mut Frame, area: Rect) {
 
     let mut left: Vec<Span<'static>> = vec![Span::raw(" ")];
     if app.plan_mode {
-        left.push(Span::styled("◆ Plan", bold(t.violet)));
+        let label = if app.plan_mode_changed() {
+            "◆ Plan next turn"
+        } else {
+            "◆ Plan"
+        };
+        left.push(Span::styled(label, bold(t.violet)));
         if app.pending_plan.is_some() {
             left.push(Span::styled(" (Freigabe)", fg(t.warning)));
         }
@@ -1085,7 +1094,8 @@ fn draw_help_modal(
 
     let mut lines: Vec<Line<'static>> = vec![
         sec("Eingabe & Komposition"),
-        row("Enter", "Auftrag absenden (oder während Lauf vormerken)"),
+        row("Enter", "Submit a task or queue it for the next turn"),
+        row("F4", "Send to the current run if Plan mode still matches"),
         row(
             "Shift+Enter / Ctrl+J",
             "Neue Zeile einfügen (auch Alt+Enter oder \\ + Enter)",

@@ -105,6 +105,21 @@ impl Default for RunStrategy {
     }
 }
 
+impl RunStrategy {
+    /// Frontends accept corrections before the worker starts. The first
+    /// phase may override the agent's step budget.
+    pub(crate) fn prepare_input(&self, agent: &Agent, cancel: &Cancel) -> crate::RunHandle {
+        let steps = match self {
+            Self::Direct(_) => agent.max_steps,
+            Self::PlanExecute(params) => params.plan_max_steps,
+            Self::Planning(params) => params.plan_max_steps,
+        };
+        let run = agent.run_handle();
+        run.prepare_input(Some(cancel), steps);
+        run
+    }
+}
+
 /// Konfigurationswert → Strategie. Kennt die drei bisherigen Werte
 /// (`react`/`plan`/`plain` → Direct) und `plan_execute`; Unbekanntes fällt wie
 /// [`crate::roles::strategy_from_str`] auf ReAct zurück, damit ein Tippfehler
@@ -182,6 +197,9 @@ pub fn run_user_turn(
 ) -> Result<String, String> {
     let hooks = agent.hooks.clone();
     if let Some(Err(reason)) = hooks.as_ref().map(|h| h.user_prompt(task, cancel)) {
+        // ACP and the TUI can queue input before the worker reaches this hook.
+        // A rejected turn never enters the loop that normally closes the queue.
+        agent.run_handle().release();
         bus.publish(AgentEvent::with_meta(
             CANCELLED,
             EventData::Cancelled {
@@ -214,15 +232,14 @@ fn run_strategy(
     cancel: Option<&Cancel>,
     strategy: &RunStrategy,
 ) -> String {
-    let composed = agent
-        .turn_context
-        .as_ref()
-        .and_then(|context| context(task))
-        .map(|context| format!("{context}\n\n{task}"));
-    let task = composed.as_deref().unwrap_or(task);
+    let composed = agent.with_turn_context(task);
+    let task = composed.as_ref();
     match strategy {
         RunStrategy::Direct(_) => agent.run_on_bus(task, bus, task_id, cancel, ""),
         RunStrategy::PlanExecute(params) => {
+            // A rejected correction must stop later phases even without a caller's flag.
+            let local_cancel = (cancel.is_none() && agent.hooks.is_some()).then(crate::new_cancel);
+            let cancel = cancel.or(local_cancel.as_ref());
             run_plan_execute(agent, task, bus, task_id, cancel, *params)
         }
         RunStrategy::Planning(params) => run_planning(agent, task, bus, task_id, cancel, *params),

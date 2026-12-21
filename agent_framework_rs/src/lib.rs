@@ -149,7 +149,7 @@ pub use events::{
     connect_retry_line, model_fallback_line, AgentEvent, EventBus, EventData, BACKGROUND_RESULT,
     CANCELLED, CONNECT_RETRY, CONTEXT_SNAPSHOT, CTX_EVENTS, DONE, ERROR, FINAL, MODEL_FALLBACK,
     PLAN, PLANNING, STEP, STRUCTURED, TEXT_DELTA, THINKING_DELTA, TOKEN_USAGE, TOOL_CALL,
-    TOOL_RESULT,
+    TOOL_RESULT, USER_MESSAGE,
 };
 
 // Trace — der Ereignisstrom eines Laufs als NDJSON (`--trace DIR`)
