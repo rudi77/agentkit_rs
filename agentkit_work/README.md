@@ -31,7 +31,10 @@ agentkit work run graceful-swarm-shutdown -y --parallel 4   # … mit bis zu vie
 agentkit work status graceful-swarm-shutdown      # Was ist offen? Was blockiert?
 agentkit work watch graceful-swarm-shutdown       # Live-Ansicht in einem ZWEITEN Terminal
 agentkit work resume graceful-swarm-shutdown      # nach Absturz oder Pause weiter
+agentkit work pause graceful-swarm-shutdown       # pause a live run from another terminal
 agentkit work add-items graceful-swarm-shutdown --items more.json   # Items nachlegen
+agentkit work edit-item W-3 -p graceful-swarm-shutdown --title "…"  # change an open item
+agentkit work delete-item W-4 -p graceful-swarm-shutdown           # drop an open item
 agentkit work cancel graceful-swarm-shutdown      # Lauf endgültig abbrechen
 ```
 
@@ -40,6 +43,8 @@ Ablage, komplett unter dem Workspace:
 ```text
 <workspace>/.agentkit/work/<projekt-id>/
     work.jsonl                  Event-Journal (+ Snapshot-Zeile nach einer Kompaktierung)
+    work.lock                   lock of the one writer (a run, or a short command)
+    work.control                only while a run is alive: request of work pause/cancel
     artifacts/W-3/A-7/…         Ergebnisse der Versuche
 ```
 
@@ -190,10 +195,41 @@ still.
 Repos, und Domänenfunktionen bekommen `now_ms` übergeben statt die Systemuhr zu lesen — nur so
 sind Leases ohne `sleep` testbar. Kein `Clock`-Trait: er hätte genau eine Implementierung.
 
-**Budget without tokens and cost** (§17). `max_wall_time_secs`, `max_work_items`,
-`max_attempts_per_item`, `max_steps_per_attempt`, `max_parallel_agents`, `retry_backoff_secs`. The
-core's `Llm` trait does not expose token usage, and `rust_decimal` is not a dependency. A budget
-that cannot be measured would be a lie.
+**Budget with tokens and calls, without cost** (§17). `max_wall_time_secs`, `max_work_items`,
+`max_attempts_per_item`, `max_steps_per_attempt`, `max_parallel_agents`, `retry_backoff_secs`, and
+since [#284](https://github.com/rudi77/agentkit_rs/issues/284) the optional `max_tokens`,
+`max_model_calls` and `max_tool_calls` (`create`/`budget --max-tokens N --max-model-calls N
+--max-tool-calls N`; a journal without them reads as "no limit").
+
+- **What counts.** The runner sums the `token_usage` events of each attempt — one event per model
+  call, streamed or `complete()` (compaction, fact extraction) — and counts its `tool_call`
+  events, whatever their `source`. The executor runs every strategy on an event bus, so the events
+  of helper agents (`task` tool) reach the runner and count too. `max_tokens` counts input plus
+  output tokens; cached input tokens count in full, because they are part of `input_tokens`. A
+  model call is one `token_usage` event, but at least one per agent step: a provider that reports
+  no usage still counts its model calls (one per step), though no tokens.
+- **Where it is kept.** An attempt's usage (tokens, model calls, tool calls) is journaled once, as
+  `AttemptUsageRecorded` as soon as its agent ends, before the lease check, the verification and
+  the outcome, and only when it is not zero. A separate event instead of new fields on
+  `AttemptFinished`: that event is written in several places (recovery, verification,
+  integration) that have no usage, and only after a verification that can take long. Failed and
+  interrupted attempts count: their tokens were spent. If writing the usage fails, the run notes
+  it and still records the outcome. An attempt whose process died while its agent was still
+  working counts nothing — its usage was never journaled.
+- **Per project, checked between attempts.** The limits count all attempts of the project
+  (`WorkState::usage_totals`) and are checked in `scheduler::decide` right after the wall time,
+  before an item is chosen: `used >= limit` pauses the run with `BudgetExceeded`, like the wall
+  time. The runner checks them once more under the journal's writer lock when it claims the
+  item, because a parallel attempt may journal usage in between. An attempt already running is not stopped, so a run may end above a limit by the usage of
+  its last attempts (with `--parallel N`, of up to N). A limit of 0 lets no attempt start. The
+  way out is the same as for the wall time: `agentkit work budget <projekt-id> --max-tokens N`,
+  then `agentkit work run` again.
+- **No cost limit (`max_cost`).** A monetary limit needs a price source and an accounting policy
+  (price per model, cached versus uncached input, currency); agentkit has neither, and an
+  invented price would make the limit a lie. The token limit is the measurable part of it.
+
+`status` and `watch` show tokens, model and tool calls against their limits (JSON: `tokens`,
+`model_calls`, `tool_calls`; in `watch` under `budget_usage` together with the limits).
 
 **A budget change is its own event, `BudgetUpdated`, not a second
 `ProjectCreated`.** An earlier draft let `agentkit work run --max-steps` change
@@ -231,8 +267,9 @@ other attempts run, the coordinator wakes at the due time to give the retry a fr
 item that awaits `approve`/`reject` comes first: then the run pauses as before and releases the
 project lock, which `work approve`/`work reject` need; the waiting retry goes on with the next
 `work run`.
-`max_attempts` stays the only limit; the wait only delays an attempt. One fixed policy per project,
-not per item: an item has no budget fields of its own, and a per-item setting has no caller yet.
+The delay leaves each item's `max_attempts` unchanged. If a failed attempt exhausts a project
+budget, the run pauses before waiting for a retry. The same backoff policy applies to all items
+in the project.
 
 **The way out of a `blocked` run is `retry --extra-attempts N`.** An item that used up its
 attempts ends the run as `blocked`; `budget --max-attempts` only applies to items created later,
@@ -241,6 +278,36 @@ and a plain `retry` refuses an exhausted item. `agentkit work retry <item> -p <p
 stays) and then the usual `WorkItemReleased`; a following `agentkit work run` continues the run.
 A distinct event, because `WorkItemReleased` is also written by recovery, where the limit must not
 move. Without the flag nothing changes.
+
+**Editing and deleting items are journal events, and a delete is a tombstone.** `agentkit work
+edit-item <item> -p <project>` journals `WorkItemEdited` (title, description and acceptance
+criteria; each given field replaces the old value), `agentkit work delete-item <item> -p
+<project>` journals `WorkItemDeleted`. Both are refused by `state::apply` itself
+(`WorkState::check_editable`/`check_deletable`), not only by the CLI, so the journal cannot hold an
+edit the rules forbid. The rules:
+
+- Edit only `Pending` and `Failed` items, of any kind. A running attempt or one awaiting
+  verification already works from the old text; `Completed` and `Canceled` items are history. The
+  next attempt of an edited item gets the new text in its work package. Editing a pending planning
+  or review item changes the instructions its next attempt gets; that is the operator's call. A
+  blank title, description or acceptance criterion is refused.
+- Delete only `Pending`, `Failed` and `Canceled` items, never a planning, review (`verifies`) or
+  integration item, whoever created it (the scheduler finds the plan-approval gate of `--mode plan`
+  by kind, so a deleted planning item would open it; without the review item the reviewed item
+  would wait forever), never an item another item depends on (that one would wait forever on a
+  missing ID; delete it first), and never an item an open review item (not `Completed` or
+  `Canceled`) still checks (a reviewer interrupted after its verdict runs again).
+- A deleted item moves from `WorkState::items` to `WorkState::deleted_items`. Scheduling, `items`,
+  `status` and `watch` read only `items`, so it is gone from all of them; `status` and `watch` still
+  count its attempts in the run's usage. Its attempts and artifacts (records and files) stay; the
+  ID is never given out again, and a new item cannot depend on it (refused by `state::apply` as
+  well). Its earlier journal events stay until a compaction rewrites the journal into one snapshot
+  line; the tombstone in `deleted_items` survives that.
+- A run whose items were all deleted is not planned anew, and it ends `Blocked`, not
+  `AllItemsDone`: without a completed item it did no work (the same rule as for a run whose items
+  all failed).
+- Old journals replay unchanged: they contain neither event, and a snapshot line without
+  `deleted_items` loads as before (`#[serde(default)]`).
 
 **Ein unterbrochener Versuch zählt nicht gegen `max_attempts`.** Ein gekillter Prozess ist kein
 fachlicher Fehlversuch. Deshalb `WorkItemReleased` statt `WorkItemFailed` — die Regel steht genau
@@ -1061,12 +1128,12 @@ Allowlist ohnehin der Normalfall.
 
 ### Bewusst nicht gelöst in dieser Phase
 
-- **Kein gemeinsamer Modell-Scheduler, kein Token-Budget.** Jeder Agent wiederholt ein Rate-Limit
-  (HTTP 429) für sich mit Backoff. Das trägt bei kleinem N und wird bei großem zum Engpass. Wie
-  groß „groß" ist, ist nicht gemessen: geprüft ist der Ablauf offline in `tests/parallel.rs` und
-  über die Executable mit dem Demo-Modell, nicht mit einem echten Modell. Wanduhrzeit,
-  429-Antworten und Integrationskonflikte unter echter Last (`--parallel 1` gegen `--parallel 4`)
-  hat bisher niemand verglichen.
+- **No shared model scheduler.** Each agent retries a rate limit (HTTP 429) on its own with
+  backoff; the token budget limits the total, not the rate. That holds for a small N and becomes
+  the bottleneck for a large one. How large "large" is has not been measured: the flow is checked
+  offline in `tests/parallel.rs` and through the executable with the demo model, not with a real
+  model. Nobody has yet compared wall-clock time, 429 responses and integration conflicts under
+  real load (`--parallel 1` against `--parallel 4`).
 - **Konflikte zeigen sich erst bei der Integration.** Zwei parallele Items, die dieselbe Stelle
   ändern, mergen einzeln sauber und kollidieren am Ende des Laufs; der Lauf endet dann `Blocked`.
   Mit mehr parallelen Branches wird das wahrscheinlicher. Dagegen stehen heute nur die
@@ -1128,6 +1195,253 @@ Datei), verhält sich `watch` ebenfalls wie ein einmaliges `status`: ein Prozess
 umgeleitet ist, soll nicht endlos ANSI-Escape-Sequenzen in diese Senke schreiben — das wäre reiner
 Müll für jeden nachgeschalteten Konsumenten.
 
+## Stopping a live run from another process (#297)
+
+A foreground `agentkit work run` used to stop only with Ctrl-C in its own terminal. `agentkit work
+pause <project-id>` and `agentkit work cancel <project-id>` now reach it from any other terminal or
+script:
+
+- **Never through the lock.** The run holds `work.lock` for its whole life, and a second writer
+  appending to the same journal is exactly what the lock prevents. So the two commands first try
+  the lock as before. Only when it is held *and* `work.control` exists do they append a line
+  `pause` or `cancel` to that file and return with exit 0. The runner journals the result itself.
+  They open the file before they check the journal and never create it, so a request only reaches
+  the runner they checked; one that ended in between leaves nothing behind for a later run.
+- **`work.control` marks a live runner.** `run_to_completion` creates it empty when it starts and
+  removes it when it returns, also on an error or a panic. A lock without the file belongs to a
+  short writer such as `approve`; the commands then fail on the lock as before, instead of leaving
+  a request nobody reads. Every process that takes the lock removes a file left by a runner that
+  was killed, and the runner replaces it (never follows or truncates it) with a new empty file, so
+  an old request is dropped. A run that is already `completed` or `canceled` gets no request (exit 1, same message as
+  without a live run).
+- **Polling, not a signal.** The coordinator reads the file before each scheduling round, on agent
+  events at most every 500 ms, and every 500 ms while all workers are busy (`recv_timeout`
+  instead of `recv`). Windows has no `SIGUSR1`, and a file needs no new dependency.
+- **Pause = Ctrl-C, cancel = terminal.** On a request the runner sets the same stop switch as
+  Ctrl-C, so every agent ends its attempt at its next step; an attempt stopped that way is
+  journaled `Interrupted` and does not count against `max_attempts`. An attempt whose agent
+  submitted its result before it saw the stop keeps that result (success or failure), as with
+  Ctrl-C. A pause ends with `RunPaused` (reason
+  `paused by 'work pause'`) and `work resume` continues the run. A cancel ends with `RunCanceled`:
+  every open item becomes `Canceled`. A cancel also upgrades a pause or a Ctrl-C that is already
+  winding down; a pause never weakens a pending cancel, not even one written at the same moment
+  (lines are appended, never overwritten, and `cancel` anywhere in the file wins). A hard error
+  still wins over both.
+- **The request stays until the run ends.** The runner reads it without removing it; acting twice
+  changes nothing, so no request written in between can get lost.
+- **An item agent cannot write it.** The file exists for the whole run and its name is in the
+  protected paths next to the journal and the lock, so `write_file`/`edit_file` refuse it.
+- **Limits.** `work run` reports `canceled` for both, as it does for Ctrl-C (exit 1). A request
+  written after the runner's last check, while it finishes anyway, has no effect: the run ends as
+  it would have, and `work status` shows how. A runner killed without cleanup leaves `work.control`
+  next to its stale `work.lock`, and `pause`/`cancel` cannot tell that from a live runner (there
+  is no reliable cross-platform "is this PID alive" check, see `--force`): they report the request
+  with exit 0, and their message says what to do if the process is gone. The stop switch does not
+  interrupt a step that waits for something else: an automated verification command runs to its
+  end (at most 300 s), and a shell approval prompt of a run without `-y` waits for its answer in
+  the run's own terminal.
+
+## Running on a schedule
+
+agentkit-work has **no daemon and no built-in scheduler**, on purpose. `agentkit work run` already
+ends by itself when the run is done, blocked, out of budget or waiting for `work approve`;
+the state lives in the journal, not in the process. So a recurring job needs only an external
+scheduler that starts `agentkit work run` on each tick: cron, a systemd timer or the Windows Task
+Scheduler. Each of them already has what a resident process would have to build again (start at
+boot, catch up a missed tick, logging, stop, one instance at a time). A built-in cron parser would
+also add a dependency (a cron crate brings nine new packages into this crate's lock file) for
+behaviour the decision on #93 did not enable.
+
+### Two patterns
+
+**Resume one project.** Create the project once by hand; every tick continues it:
+
+```bash
+# once; prints the id, e.g. nightly-audit
+agentkit work create --title "Nightly audit" --objective "…" --max-steps 40 --max-attempts 2
+# on every tick
+agentkit work run nightly-audit -y --provider openai
+```
+
+Each start first recovers what a crashed or killed process left behind (expired leases, pending
+promotions, a stranded item branch), then works on. A run that is already finished or blocked ends
+again at once with the same result. Do not bound this pattern with `--max-wall-time`: its clock
+starts at `work create` and counts calendar time, including the hours between ticks. A project
+created at noon with `--max-wall-time 3600` has no budget left at its first tick at 02:00, and
+every tick ends with `budget_exceeded` until you raise it with
+`agentkit work budget <id> --max-wall-time …`. Use `--max-steps` and `--max-attempts` instead.
+
+**New project per tick.** `work create` prints only the project id on stdout (with
+`--format json`: `{"project_id":…,"run_id":"R-1","dir":…}`). An id already taken gets a suffix
+(`nightly-audit-2`, …), so every tick works in its own directory under `.agentkit/work/`; old ones
+stay until you delete them.
+
+```sh
+#!/bin/sh
+# nightly-audit.sh: one new project per tick
+set -eu
+cd /path/to/repo
+id=$(agentkit work create --title "Nightly audit" --objective "…" --max-wall-time 3600)
+exec agentkit work run "$id" -y --provider openai </dev/null
+```
+
+### Rules for unattended runs
+
+- **`-y` is required.** Nobody is there to answer an approval prompt. `-y` approves every shell
+  command of the item agents, so run the job in a checkout that exists for it, and bound it with a
+  budget (`--max-steps`, `--max-attempts`, `--max-items`, `--max-wall-time` on `create`, or
+  `work budget` later).
+- **The budget is not a hard time limit.** `--max-wall-time` is checked before each attempt starts;
+  an attempt that is already running is not stopped when the budget runs out (only swarm items get
+  the remaining time as their own limit). `--max-steps` bounds the steps of one attempt, but not a
+  single tool call or model call that hangs. Keep a generous time limit at the scheduler as a
+  backstop; each recipe below shows one.
+- **Name the provider.** Pass `--provider <name>` (or set `AGENTKIT_PROVIDER`). With the default
+  `auto`, an account without keys silently falls back to demo mode: scripted answers, no real
+  model, and an item can still end up completed. Only a named provider that is not set up stops
+  the run with exit code `3`.
+- **Working directory = the workspace.** The project lives under `<workspace>/.agentkit/work/<id>/`
+  and `work run` looks for it relative to the working directory (or `-w <workspace>`). A `.env` is
+  read from the working directory too.
+- **Keys come from the configuration, never from the schedule.** Put them into
+  `~/.agentkit/config.json` of the account the job runs as (Windows:
+  `%USERPROFILE%\.agentkit\config.json`; `agentkit config show` checks it), or into a `.env` in the
+  workspace. Do not write keys into a crontab, a unit file (`Environment=`) or a task definition:
+  those are readable by more people and tools (`systemctl show`, `schtasks /Query /V`) than the
+  config file. `AGENTKIT_HOME` and `--provider` are not secrets and may stay there.
+- **Never `--force` from a timer.** `--force` removes `work.lock` without checking that its owner
+  is dead; that stays a decision for a person.
+- **Stop with SIGINT, not SIGTERM.** agentkit treats SIGINT (Ctrl-C) as a clean stop: running
+  attempts are journaled as interrupted and `work.lock` is released. SIGTERM, SIGKILL and
+  "end task" stop the process without cleanup and leave `work.lock` behind, so the next tick fails
+  until someone removes it. Send SIGINT once: a second SIGINT ends the process at once with exit
+  code `130`, again without cleanup.
+
+### Overlap and exit codes
+
+`work.lock` refuses a second writer on the same project: the second `work run` exits with `1` and
+`[FEHLER] gesperrt: Sperrdatei '…' existiert bereits (angelegt von PID …)` on stderr. It does not
+protect anything across projects: with one project per tick, two overlapping ticks would work on
+the same workspace at the same time. So keep overlap out at the scheduler (each recipe below does);
+then a lock error only appears when something is really wrong (a crashed process left the lock
+behind, or someone runs the project by hand at the same time) and an alert is what you want. Look
+with `agentkit work status <id>` first; use `--force` by hand only when no `agentkit work` process
+runs on the project any more.
+
+For the same reason there is no separate exit code for "locked". Exit codes of `work run`:
+
+| Code | Meaning |
+|---|---|
+| `0` | the run is finished: every item reached an end state and at least one work item completed |
+| `1` | anything else: blocked, budget used up, waiting for `work approve`, stopped with SIGINT, project locked, unknown `--provider` value, other errors |
+| `3` | the provider named with `--provider` or `AGENTKIT_PROVIDER` is not set up (checked before the project is touched; not raised with `auto`, see "Name the provider") |
+| `130` | a second SIGINT ended the process without cleanup; `work.lock` stays behind |
+
+A scheduler that alerts on a non-zero exit therefore also alerts when a run waits for a person,
+which is intended.
+
+Exit code `0` does not mean that every item succeeded: items whose attempts ran out are `failed`,
+and the run still counts as finished as long as another item completed. The output lists them
+(`Endgültig gescheitert: …`, with `--format json` the `failed` array); a job that must notice
+them checks that list or `agentkit work items <id>`.
+
+### cron
+
+```cron
+# m h dom mon dow  command
+0 2 * * *  cd /path/to/repo && flock -n -E 0 .agentkit/nightly-audit.cron.lock timeout --foreground -s INT -k 10m 6h /usr/local/bin/agentkit work run nightly-audit -y --provider openai </dev/null >>/path/to/logs/nightly-audit.log 2>&1
+```
+
+cron starts the next tick even if the previous one still runs; `flock -n` skips it instead, and
+`-E 0` makes that skip exit with `0`, so it does not look like a failure. The lock file lies in the
+workspace, not in a shared directory such as `/tmp`, so another job or user with the same recipe
+cannot hold it and silently skip this one. `timeout` is the backstop: after 6 hours it sends SIGINT
+(a clean stop), and SIGKILL 10 minutes later if the process is still there (then `work.lock` stays
+behind and the next tick fails with an alert). `--foreground` sends the signal to agentkit only,
+not to a verification command it is running, which would otherwise fail and use up an attempt.
+cron has a short `PATH`, hence the full path of the binary. A tick missed while the machine was
+off is not caught up (use `anacron` or a systemd timer for that).
+
+### systemd service and timer
+
+User units (`~/.config/systemd/user/`); `%h` is the home directory, so `~/.agentkit/config.json`
+is found.
+
+`agentkit-nightly-audit.service`:
+
+```ini
+[Unit]
+Description=agentkit work run nightly-audit
+
+[Service]
+Type=oneshot
+WorkingDirectory=%h/path/to/repo
+ExecStart=%h/.local/bin/agentkit work run nightly-audit -y --provider openai
+# Clean stop, see "Stop with SIGINT" above. `mixed` sends SIGINT only to agentkit,
+# not to a verification command it is running; SIGKILL after the timeout goes to all.
+KillSignal=SIGINT
+KillMode=mixed
+TimeoutStopSec=10min
+# Backstop for an attempt that hangs; stops the run like `systemctl stop`.
+RuntimeMaxSec=6h
+```
+
+`agentkit-nightly-audit.timer`:
+
+```ini
+[Unit]
+Description=Nightly agentkit work run
+
+[Timer]
+OnCalendar=*-*-* 02:00
+# Catch up a tick missed while the machine was off, once, at the next boot.
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+```
+
+```bash
+systemctl --user daemon-reload
+systemctl --user enable --now agentkit-nightly-audit.timer
+systemctl --user list-timers                          # next and last tick
+journalctl --user -u agentkit-nightly-audit.service   # output of the runs
+loginctl enable-linger "$USER"                        # run even when the user is not logged in
+```
+
+The timer does not start the service again while it is still active, so ticks never overlap. Use
+`TimeoutStopSec` to give running attempts time to end; after it, systemd sends SIGKILL and
+`work.lock` stays behind. `RuntimeMaxSec=` stops the service with the same `KillSignal`, so set it
+well above the time a normal run needs.
+
+### Windows Task Scheduler
+
+PowerShell:
+
+```powershell
+$action   = New-ScheduledTaskAction -Execute "C:\path\to\agentkit.exe" `
+              -Argument "work run nightly-audit -y --provider openai" -WorkingDirectory "C:\path\to\repo"
+$trigger  = New-ScheduledTaskTrigger -Daily -At 2am
+$settings = New-ScheduledTaskSettingsSet -StartWhenAvailable -MultipleInstances IgnoreNew `
+              -ExecutionTimeLimit (New-TimeSpan -Hours 12)
+Register-ScheduledTask -TaskName "agentkit nightly-audit" -Action $action -Trigger $trigger -Settings $settings
+```
+
+Or as one `schtasks` line (no catch-up of a missed tick; the default 72-hour limit applies):
+
+```bat
+schtasks /Create /TN "agentkit nightly-audit" /SC DAILY /ST 02:00 /TR "cmd /c cd /d C:\path\to\repo && C:\path\to\agentkit.exe work run nightly-audit -y --provider openai >> C:\path\to\logs\nightly-audit.log 2>&1"
+```
+
+`-MultipleInstances IgnoreNew` (also the `schtasks` default) skips a tick while the last one still
+runs; `-StartWhenAvailable` catches up a missed one. `-ExecutionTimeLimit` is the backstop for an
+attempt that hangs: without it, `IgnoreNew` would skip every later tick for as long as the hung
+run lives. The scheduler ends an overrunning task without cleanup, so `work.lock` stays behind and
+the next tick fails with exit code `1`; set the limit well above the time a normal run needs.
+Registered like this, the task runs only while the user is logged on; to run it without a logon,
+register it with the account's credentials (`-User`/`-Password`) and start it once by hand
+(`Start-ScheduledTask`) to check that it finds the config.
+
 ## Grenzen des heutigen Stands
 
 - **`--dry-run` gilt auch für Work-Läufe.** `agentkit work run <projekt-id> --dry-run` reicht das
@@ -1151,16 +1465,20 @@ Müll für jeden nachgeschalteten Konsumenten.
   mehr laufen lässt — `work.lock` bleibt dann liegen, genau wie nach `SIGKILL`. Derselbe Ausweg gilt:
   `--force` beim nächsten `run`/`resume`. Unter Git-Isolation bleiben dabei auch die Worktrees der
   laufenden Items liegen; der nächste Versuch übernimmt sie.
-- **`work pause` wirkt nur auf einen nicht laufenden Lauf.** Einen laufenden Vordergrund-Run
-  pausiert man mit Ctrl-C; prozessübergreifendes Pausieren bräuchte Polling.
-- **`work cancel` and `work add-items` (items can only be added).** `cancel` journals
+- **`work pause` and `work cancel` reach a live run only through a request.** While a `work run`
+  holds the lock they leave a request for it and return at once; the run stops within about half
+  a second plus the rest of each agent's current step, or of a running verification command (see
+  "Stopping a live run from another process"). A run marked running with no process on it (never
+  started, or crashed) is not paused (`work run`/`work resume` starts or continues it); `work cancel` works on it once its stale `work.lock` is gone.
+- **`work cancel`, `work add-items`, `work edit-item`, `work delete-item`.** `cancel` journals
   `RunCanceled` for the latest run: every open item becomes `Canceled` for good, `run` refuses the
-  run afterwards. It takes the project lock like every writer, so it fails while a `work run` is
-  alive instead of pulling workers from under it; stop that run with Ctrl-C first. Worktrees of
-  items that were running stay behind (see "Ein Worktree bleibt liegen"). `add-items` appends the
+  run afterwards. It never writes the journal of a live run; it leaves a request and the run
+  cancels itself once its workers have stopped. Worktrees of items that were running stay behind
+  (see "Ein Worktree bleibt liegen"). `add-items` appends the
   entries of an `--items` file to the latest run through the same loader as `create --items`
-  (`depends_on` may also name existing items); a completed or canceled run refuses it. Editing or
-  deleting an item has no CLI verb: it would need new journal events, so it is not built yet.
+  (`depends_on` may also name existing items); a completed or canceled run refuses it.
+  `edit-item` and `delete-item` change existing items through their own journal events (see
+  "Editing and deleting items" above); like every writer, they need the project lock.
 - **Kein `fsync` beim Anhängen.** Das Journal wird geschrieben und geflusht, aber nicht
   synchronisiert — ein Stromausfall kann die letzte Zeile abschneiden. Jede Zeile entsteht samt
   Umbruch in EINEM Schreibvorgang; eine abgeschnittene letzte Zeile wird beim Öffnen erkannt und
@@ -1170,7 +1488,7 @@ Müll für jeden nachgeschalteten Konsumenten.
   Umbenennen (`sync_all`) — dort stünde sonst das ganze Journal auf dem Spiel.
 - **Die Planungsvorlage steht im Code.** Sobald ein zweiter Planungsstil gebraucht wird, gehört
   sie in Daten (`WorkProject`/`RunnerConfig`) statt in weitere Zweige im Runner.
-- **Kein Token-/Kostenbudget** (siehe oben).
+- **No cost budget** (see "Budget with tokens and calls, without cost" above).
 
 ## Tests
 
@@ -1181,6 +1499,17 @@ cargo test --manifest-path agentkit_work/Cargo.toml
 cargo clippy --manifest-path agentkit_work/Cargo.toml --all-targets -- -D warnings
 cargo build --manifest-path agentkit_work/Cargo.toml --features "openai ctxman"   # Feature-Durchleitung
 ```
+
+`control.rs` describes stopping a live run from another process: `work pause` and `work cancel`
+called while the runner holds the lock (pause interrupts the attempt and is resumable, cancel ends
+the run for good, a cancel after Ctrl-C still cancels), a request left from before the start is
+ignored, no request for a lock holder that is no runner or for an ended run, a request file
+without a lock is stale and removed, and an item agent cannot write the request file.
+
+`edit_delete_items.rs` describes editing and deleting items: which statuses and kinds are
+refused, the tombstone keeps attempts and artifacts, replay, checkpoint and compaction on open, a
+run that works the edited text and skips the deleted item, a run whose items were all deleted ends
+`Blocked`, and the two CLI verbs.
 
 Die Testdateien lesen sich als Spezifikation: `state.rs` (Statusmaschine, Readiness,
 Abhängigkeitsprüfung, inklusive der neuen `AwaitingVerification`-Übergänge), `journal.rs` (Replay,
@@ -1215,6 +1544,13 @@ independent review item and the peer reviewer get the item diff, the diff leaves
 predecessors' changes but keeps a rejected attempt's change on a retry, a tag named like the
 branch does not replace it, the human approval note names the diff command, and without Git
 isolation there is no diff section.
+
+`budgets.rs` covers the token, model-call and tool-call budgets through the real CLI and executor
+with usage-reporting `FakeLlm` streams: a reached limit pauses the run before the next attempt,
+attempts each below a limit add up to it, raising a limit lets the run continue, a limit of 0
+starts nothing, limits not reached do not stop a run, the usage of a helper agent (`task` tool)
+counts, a provider without usage still counts model calls, `status`/`watch`/`budget` show the
+values, and older journals still load.
 
 `git.rs` hat eigene Unit-Tests (legen ein echtes `git init`-Repo in einem Temp-Verzeichnis an,
 committen mit der Laufzeit-Identität, mergen und lassen Merges bewusst konfliktieren) — offline
