@@ -41,6 +41,17 @@ text only. See the
 [image input guide](../agent_framework_rs/docs/USER_MANUAL.md#image-input)
 for supported formats, limits and how attachments are handled.
 
+## Sharing skills with an MCP client
+
+From the repository root, run `agentkit mcp-serve --expose-skills --skills agentkit_app/skills`
+to let a client read the bundled Markdown files and request their instructions
+as user prompts. Use `agentkit mcp-serve --help` for the server options and
+`agentkit mcp-serve --help all` for all common options.
+Only explicitly selected directories enter the catalog. The server skips
+files it cannot verify and rejects prompt replies over 32 MiB. Restart it to
+pick up changes. See the [MCP server guide](../agent_framework_rs/docs/USER_MANUAL.md#agentkit-selbst-als-mcp-server)
+for the request format and the difference between sharing skills and exposing tools.
+
 ## Model fallback
 
 Set `OPENAI_FALLBACK_MODELS`, `ANTHROPIC_FALLBACK_MODELS` or

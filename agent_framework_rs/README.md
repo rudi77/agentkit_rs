@@ -71,6 +71,18 @@ sonst:
   The Rust client also lets agents discover and read resources on demand through
   one read-only tool, `mcp_resource`. This keeps documents out of the prompt until
   the model requests them.
+- **MCP prompts** (`src/mcp.rs`). Only the Rust client exposes `list_prompts`
+  and `get_prompt`. Callers decide which server messages to use. Fetching a
+  prompt never adds instructions to a conversation.
+- **Serving skills over MCP** (`src/mcp_server.rs`, Rust only).
+  `mcp_server::serve_with_skills` accepts a tool registry and an optional
+  `&Skills`. With a skill source, it snapshots Markdown resources and prompt
+  templates at startup. It checks each open file against its selected root
+  and skips files whose location it cannot verify. Before substituting
+  arguments, it checks that the JSON reply fits the client's 32 MiB line
+  limit. Existing callers of `serve` still offer tools only.
+  The executable opts in with
+  [`mcp-serve --expose-skills --skills DIR`](docs/USER_MANUAL.md#agentkit-selbst-als-mcp-server).
 - **MCP-Kommandos unter Windows über `PATHEXT`** (`src/mcp.rs`). `"command": "npx"`
   startet dort `npx.cmd`: ein Name ohne Endung wird wie in der Shell über `PATH` und
   `PATHEXT` gesucht (nur `.com`, `.exe`, `.bat`, `.cmd`; ein `PATH` im `env`-Block des
@@ -117,8 +129,9 @@ sonst:
   `run_with_events(task, cancel, |ev| ...)`. Darauf bauen `run`, `run_cb` und
   `run_on_bus` auf.
 - **Parallele Tools** über `std::thread::scope` (Python: `ThreadPoolExecutor`).
-- **MCP synchron.** Der stdio-Transport ist zeilengetrenntes JSON-RPC; in Rust
-  genügt eine `Mutex`-geschützte Session — keine asyncio-Schleife im Thread nötig.
+- **Synchronous MCP.** The Rust client uses a reader thread and a writer thread
+  for line-delimited JSON-RPC over stdio. This lets callers enforce deadlines
+  even when a server stops reading its input.
 - **Größeres Tool-Output-Limit.** `ShortTermMemory`-`TRUNCATE_LIMIT` ist `16000`
   Zeichen statt der `2000` des Python-Originals — großzügig gewählt, damit der
   Coding-Agent ganze Dateien sowie `grep`-/`tree`-Ausgaben sieht, statt nach ~500
@@ -1726,10 +1739,25 @@ For library callers, `MCPClient::list_resources()` returns the raw descriptors
 from all pages of `resources/list`. `MCPClient::read_resource(uri)` returns the
 raw `contents` array from `resources/read`, including base64 blobs. Both check
 the current session's resource capability and follow the restart rules below.
-For stdio, both tool and resource lists reject cursors longer than 2,048 bytes
-after JSON escaping, excluding the surrounding quotes. This prevents a server
-from forcing a large write to its input pipe on the next page request.
 Resource templates, subscriptions and `list_changed` notifications are unsupported.
+
+**Prompts.** Library callers can use either transport when the current server
+session advertises a `prompts` object. The client checks this capability again
+after a restart. It fetches no prompts at startup and registers no prompt tool.
+
+- `MCPClient::list_prompts()` returns raw `prompts/list` descriptors in server order. All pages
+  share one deadline. A missing, non-string or blank name stops the list before
+  the client follows the next cursor.
+- `MCPClient::get_prompt(name, &arguments)` calls `prompts/get` directly.
+  Supply a `BTreeMap<String, String>` of argument values. An empty map omits
+  `arguments`. The server checks required arguments. The result retains the
+  optional description and the ordered `messages` array. The client checks
+  for a `user` or `assistant` role and a string content type on each message.
+  Inspect the server's block payloads before using them.
+
+On stdio, tool, resource and prompt lists reject cursors longer than 2,048
+bytes after JSON escaping, excluding the surrounding quotes. This bounds the
+server-supplied data sent back with the next page request.
 
 **Servers reached by URL** (Streamable HTTP) use `"url"` instead of `"command"`;
 static request headers (for example a token) go into `"headers"`. The transport is
@@ -1742,9 +1770,9 @@ trying to start the URL as a program.
                               "headers": { "Authorization": "Bearer <token>" } } } }
 ```
 
-Not supported yet: the legacy HTTP+SSE transport (`"type": "sse"`, rejected with a
-message), the optional server-to-client `GET` stream, resuming a broken event stream
-(`Last-Event-ID`), OAuth and prompts. Header values are sent as written (no
+The client does not support the legacy HTTP+SSE transport (`"type": "sse"`),
+the optional server-to-client `GET` stream, resuming a broken event stream
+(`Last-Event-ID`) or OAuth. Header values are sent as written (no
 environment expansion) and never printed. A URL server answers each request as one
 JSON body or as an event stream. The client answers server requests on both
 transports the same way: `ping` with `{}`, every other request with `-32601` ("Method
@@ -1797,16 +1825,20 @@ toggling only flips an atomic `enabled` flag per server. The main agent is rewir
 its MCP-free base registry, newly spawned sub-agents read the current state directly. MCP
 stays **synchronous** (no async runtime): the stdio transport is line-delimited JSON-RPC,
 and a reader thread routes replies by `id`, so several requests to one server can be in
-flight at once.
+flight at once. A dedicated writer sends messages from a bounded queue.
+The request timeout covers time in the queue, the write and the reply.
+A request that times out while still queued is skipped. A write that has
+already started may finish after the caller times out.
 
-A stdio server that exited (its process ended, or its stdout closed) is started again by
-the next tool or resource request with the same command and a new handshake. The restart runs the
-server's command again, and that code may have changed since the start (an agent can
+When a stdio server exits or closes stdout, the next tool, resource or prompt
+request starts it again with the same command and a new handshake. The
+server's code may have changed since the start (an agent can
 edit it), so it needs the same approval as `run_shell`: the approval prompt shows the
 command line, `-y` and the persistent allow list apply as for a shell command, and a
-headless run without either keeps the server down with an error. A library user enables restarts with
-`McpHub::set_restart_approval` (`build_coding_agent` passes its `run_shell` approval);
-without it a dead server is not restarted. The old process is ended before the new one
+headless run without either keeps the server down with an error. Library callers
+enable restarts with `MCPClient::set_restart_approval` or `McpHub::set_restart_approval`.
+`build_coding_agent` passes its `run_shell` approval. Without approval the server
+stays down. The old process is ended before the new one
 starts. At most three restarts per server and session, then the server stays down with
 an error naming it. A cancelled run does not wait for or start a restart. The call that
 was running when the server died returns an error and is never repeated, since it may
@@ -1816,10 +1848,10 @@ restarted server no longer offers, or offers with other annotations (`readOnlyHi
 tool, because dry run and read-only roles were decided from the old definition.
 `serverInfo` and `capabilities` on `MCPClient` stay those of the first handshake.
 
-A URL server (Streamable HTTP) that ended its session, signalled by `404 Not Found` to
-a request that carried its `Mcp-Session-Id`, gets a new session the same way: the next
-tool or resource request first runs a fresh `initialize` on the same URL with the same
-headers. The call that got the `404` returns an error and is never sent again. No
+A URL server (Streamable HTTP) signals an expired session with `404 Not Found`
+on a request that carried its `Mcp-Session-Id`. The next tool, resource or prompt
+request first runs a fresh `initialize` on the same URL with the same headers.
+The call that got the `404` returns an error and is never sent again. No
 approval is asked, since no local code runs. The bound (three new sessions per server
 and agentkit session), the fixed tool list and the cancel behaviour are those of a stdio
 restart; a run cancelled while the new session is negotiated sends no call. Any other

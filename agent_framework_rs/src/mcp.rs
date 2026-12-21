@@ -1,5 +1,5 @@
-//! MCP tools and resources over synchronous stdio, or over Streamable HTTP (feature `mcp-http`,
-//! see `mcp_http.rs`).
+//! MCP tools, resources and prompts over synchronous stdio or Streamable HTTP
+//! (feature `mcp-http`, see `mcp_http.rs`).
 //!
 //! The agent loop uses the same tool interface for local tools and MCP servers.
 //! Each stdio session exchanges newline-delimited JSON-RPC
@@ -12,7 +12,7 @@
 //! its notifications are dropped, so the tool list stays as loaded at connect.
 //!
 //! A stdio server that exited (process gone or stdout closed) is started again
-//! by the next tool call to it (same command, new handshake), at most
+//! by the next client request (same command, new handshake), at most
 //! [`MAX_RESTARTS`] times per client, and only after the approval `run_shell`
 //! gets ([`MCPClient::set_restart_approval`]; none set = no restart). The old
 //! process is ended first. The call that was running when the server died is
@@ -21,7 +21,7 @@
 //! annotations or another input schema, returns an error.
 //!
 //! A URL server that ended its Streamable HTTP session (`404` to a request
-//! with the session id) gets a new session the same way: the next tool call
+//! with the session id) gets a new session the same way. The next request
 //! runs a fresh `initialize` on the same URL and headers first. Same bound
 //! ([`MAX_RESTARTS`]), same fixed tool list, the failed call is never
 //! repeated. No approval: no local code runs.
@@ -33,6 +33,8 @@
 //!
 //! Resources of the servers that announce them reach the model through one
 //! extra tool, [`RESOURCE_TOOL`] (see `mcp/resource.rs`).
+//! Prompts are selected by the caller through [`MCPClient::list_prompts`]
+//! and [`MCPClient::get_prompt`]. They never enter the agent loop automatically.
 
 mod resource;
 
@@ -54,8 +56,7 @@ use std::time::Duration;
 /// `resources` capability and the agent's tool selection permits it.
 pub const RESOURCE_TOOL: &str = "mcp_resource";
 
-// A stdio request writes synchronously before the reply timeout starts.
-// Leave room for the JSON-RPC envelope in a small pipe, even after escaping.
+// Bound the server-controlled data echoed in a stdio continuation request.
 const MAX_STDIO_CURSOR_BYTES: usize = 2048;
 
 fn stdio_cursor_fits(cursor: &str) -> bool {
@@ -207,7 +208,7 @@ fn timeout_from_env(var: &str, default: Duration) -> Duration {
     parse_timeout_secs(std::env::var(var).ok().as_deref(), default)
 }
 
-/// Tool calls and resource operations share the same timeout setting.
+/// Tool calls, resource requests and prompt requests share one timeout setting.
 fn call_timeout() -> Duration {
     timeout_from_env("AGENTKIT_MCP_CALL_TIMEOUT", CALL_TIMEOUT)
 }
@@ -499,6 +500,10 @@ impl Inner {
                 .and_then(Value::as_array_mut)
                 .ok_or_else(|| format!("MCP {method}: expected a {kind} array"))?;
             for item in batch.drain(..) {
+                if kind == "prompts" && item["name"].as_str().unwrap_or_default().trim().is_empty()
+                {
+                    return Err("MCP prompts/list: expected a non-empty prompt name".into());
+                }
                 if !visit(item, has_next_page) {
                     return Ok(());
                 }
@@ -524,12 +529,12 @@ impl Inner {
         }
     }
 
-    /// Notifications have no JSON-RPC reply.
-    fn notify(&self, method: &str, params: Value) -> Result<(), String> {
+    /// The handshake must finish writing even when there is no tools/list request.
+    fn notify(&self, method: &str, params: Value, timeout: Duration) -> Result<(), String> {
         match self {
             Inner::Stdio(session) => session
                 .peer
-                .send(&jsonrpc::notification(method, params))
+                .send_with_confirmation(&jsonrpc::notification(method, params), Some(timeout))
                 .map_err(|e| e.to_string()),
             #[cfg(feature = "mcp-http")]
             Inner::Http(http) => http.notify(method, params),
@@ -679,6 +684,10 @@ impl ServerHandshake {
     fn offers_resources(&self) -> bool {
         self.capabilities["resources"].is_object()
     }
+
+    fn offers_prompts(&self) -> bool {
+        self.capabilities["prompts"].is_object()
+    }
 }
 
 /// How often one client starts a dead stdio server again, or starts a new
@@ -785,7 +794,7 @@ fn handshake(
         )
         .map_err(mit_kaltstart_hinweis)?;
     let handshake = ServerHandshake::parse_for(&init_result, protocol_version)?;
-    inner.notify("notifications/initialized", json!({}))?;
+    inner.notify("notifications/initialized", json!({}), handshake_timeout)?;
     let tools = if handshake.offers_tools() {
         inner
             .list_tools_with_cancel(handshake_timeout, cancel)
@@ -823,6 +832,8 @@ struct Link {
 
 struct LinkState {
     session: Arc<Inner>,
+    /// Prompt access is checked only when using this session, never at tool registration.
+    prompts: bool,
     /// Tool definitions the server offered at its latest restart, by name;
     /// `None` before the first one. The registered tools stay as loaded at
     /// connect (no `list_changed` handling), so a call to a tool that vanished
@@ -833,6 +844,7 @@ struct LinkState {
 enum Operation<'a> {
     Tool(&'a str),
     Resources,
+    Prompts,
 }
 
 /// Tools by name.
@@ -858,7 +870,7 @@ impl Link {
         launch: Option<Launch>,
         session: Inner,
         tools: &[Value],
-        resources: bool,
+        handshake: &ServerHandshake,
     ) -> Self {
         Link {
             label,
@@ -866,9 +878,10 @@ impl Link {
             connected: by_name(tools),
             approve: Mutex::new(None),
             restarts: AtomicU32::new(0),
-            resources: AtomicBool::new(resources),
+            resources: AtomicBool::new(handshake.offers_resources()),
             state: Mutex::new(LinkState {
                 session: Arc::new(session),
+                prompts: handshake.offers_prompts(),
                 offered: None,
             }),
         }
@@ -974,6 +987,12 @@ impl Link {
                 self.label
             ));
         }
+        if matches!(operation, Operation::Prompts) && !state.prompts {
+            return Err(format!(
+                "MCP server '{}' does not offer prompts",
+                self.label
+            ));
+        }
         if let (Operation::Tool(tool), Some(offered)) = (operation, &state.offered) {
             match offered.get(tool) {
                 None => {
@@ -1028,9 +1047,9 @@ impl Link {
             .successor(self.launch.as_ref())
             .and_then(|session| {
                 let (handshake, tools) = handshake(&session, cancel)?;
-                Ok((session, handshake.offers_resources(), tools))
+                Ok((session, handshake, tools))
             });
-        let (session, resources, tools) = session.map_err(|e| {
+        let (session, handshake, tools) = session.map_err(|e| {
             if e == CANCELLED {
                 e
             } else if self.launch.is_none() {
@@ -1040,7 +1059,9 @@ impl Link {
             }
         })?;
         state.session = Arc::new(session);
-        self.resources.store(resources, Ordering::Relaxed);
+        state.prompts = handshake.offers_prompts();
+        self.resources
+            .store(handshake.offers_resources(), Ordering::Relaxed);
         state.offered = Some(by_name(&tools));
         Ok(())
     }
@@ -1118,13 +1139,7 @@ impl MCPClient {
     fn handshake(label: String, launch: Option<Launch>, session: Inner) -> Result<Self, String> {
         let (handshake, tools) = handshake(&session, None)?;
         Ok(MCPClient {
-            link: Arc::new(Link::new(
-                label,
-                launch,
-                session,
-                &tools,
-                handshake.offers_resources(),
-            )),
+            link: Arc::new(Link::new(label, launch, session, &tools, &handshake)),
             tools,
             handshake,
         })
@@ -1156,6 +1171,50 @@ impl MCPClient {
     /// from the handshake at connect.
     pub fn server_info(&self) -> &Value {
         &self.handshake.server_info
+    }
+
+    /// Fetches raw prompt descriptors in server order, with one deadline for
+    /// all pages. Fails if the current session lacks the prompts capability,
+    /// a page is malformed or an RPC fails. No catalog is cached.
+    pub fn list_prompts(&self) -> Result<Vec<Value>, String> {
+        self.link.with_session(Operation::Prompts, None, |session| {
+            session.list_all("prompts", call_timeout(), None)
+        })
+    }
+
+    /// Returns the full `prompts/get` result, including the optional description
+    /// and ordered messages. The server validates required arguments. An empty
+    /// map omits `arguments`. No prior list request is needed.
+    ///
+    /// Fails on a blank name, unsupported prompts, a missing messages array,
+    /// an invalid role, a missing block type or an RPC error. Block payloads
+    /// are unvalidated server data. Inspect them before use.
+    pub fn get_prompt(
+        &self,
+        name: &str,
+        arguments: &BTreeMap<String, String>,
+    ) -> Result<Value, String> {
+        if name.trim().is_empty() {
+            return Err("MCP prompts/get: expected a non-empty prompt name".into());
+        }
+        self.link.with_session(Operation::Prompts, None, |session| {
+            let mut params = json!({ "name": name });
+            if !arguments.is_empty() {
+                params["arguments"] = json!(arguments);
+            }
+            let result = session.rpc_with_cancel("prompts/get", params, call_timeout(), None)?;
+            let messages = result["messages"]
+                .as_array()
+                .ok_or("MCP prompts/get: expected a messages array")?;
+            for message in messages {
+                if !matches!(message["role"].as_str(), Some("user" | "assistant"))
+                    || !message["content"]["type"].is_string()
+                {
+                    return Err("MCP prompts/get: invalid message role or content block".into());
+                }
+            }
+            Ok(result)
+        })
     }
 
     /// Connects to the configured transport and filters names for this server.
@@ -5168,6 +5227,203 @@ while ($line = [Console]::ReadLine()) {
                 .unwrap(),
             "[Resource: mem://note (text/plain)]\nhello"
         );
+    }
+
+    #[test]
+    fn prompts_require_an_explicit_capability_object() {
+        for caps in [
+            json!(null),
+            json!({}),
+            json!({"prompts":true}),
+            json!({"prompts":null}),
+        ] {
+            let hs = ServerHandshake::parse(&json!({"capabilities":caps})).unwrap();
+            assert!(!hs.offers_prompts());
+        }
+    }
+
+    #[test]
+    #[cfg(any(unix, windows))]
+    fn prompts_only_stdio_server_lists_and_gets_without_registering_tools() {
+        #[cfg(unix)]
+        let client = MCPClient::connect("sh", &["-c", r#"
+while IFS= read -r line; do
+  case "$line" in
+    *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{"prompts":{}}}}' ;;
+    *'"method":"notifications/initialized"'*) continue ;;
+    *'"method":"prompts/list"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"prompts":[{"name":"hello"}]}}' ;;
+    *'"method":"prompts/get"'*) echo '{"jsonrpc":"2.0","id":3,"result":{"messages":[{"role":"user","content":{"type":"text","text":"Hi"}}]}}' ;;
+    *) exit 1 ;;
+  esac
+done"#], None).unwrap();
+        #[cfg(windows)]
+        let client = MCPClient::connect(
+            "powershell",
+            &[
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                r#"
+while ($line = [Console]::ReadLine()) {
+    $msg = $line | ConvertFrom-Json
+    if ($null -eq $msg.id) { continue }
+    $result = switch ($msg.method) {
+        'initialize' { '{"capabilities":{"prompts":{}}}' }
+        'prompts/list' { '{"prompts":[{"name":"hello"}]}' }
+        'prompts/get' { '{"messages":[{"role":"user","content":{"type":"text","text":"Hi"}}]}' }
+        default { exit 1 }
+    }
+    [Console]::WriteLine('{"jsonrpc":"2.0","id":' + $msg.id + ',"result":' + $result + '}')
+}"#,
+            ],
+            None,
+        )
+        .unwrap();
+        assert!(client.tools.is_empty());
+        assert_eq!(client.list_prompts().unwrap(), [json!({"name":"hello"})]);
+        let result = client.get_prompt("hello", &BTreeMap::new()).unwrap();
+        assert_eq!(result["messages"][0]["content"]["text"], "Hi");
+    }
+
+    #[cfg(feature = "mcp-http")]
+    mod prompts {
+        use super::*;
+        use crate::mcp_http::tests::{mock_server, Reply, Seen};
+
+        fn reply(request: &Seen, result: Value) -> Reply {
+            Reply(
+                "200 OK",
+                vec![("Content-Type", "application/json".into())],
+                json!({"jsonrpc":"2.0","id":request.body["id"],"result":result}).to_string(),
+            )
+        }
+
+        #[test]
+        fn on_demand_pages_and_messages_preserve_server_data() {
+            let descriptor = json!({"name":"code.review", "description":"Review code",
+                "arguments":[{"name":"code","required":true}]});
+            let prompt = json!({"description":"Review", "messages":[
+                {"role":"user","content":{"type":"text","text":"Review this"}},
+                {"role":"assistant","content":{"type":"image","mimeType":"image/png","data":"QUJD"}},
+                {"role":"user","content":{"type":"resource","resource":{"uri":"mem:x","text":"source"}}}
+            ]});
+            let (item, result) = (descriptor.clone(), prompt.clone());
+            let (url, log) = mock_server(move |r| match r.body["method"].as_str().unwrap() {
+                "initialize" => reply(r, json!({"capabilities":{"prompts":{"listChanged":true}}})),
+                "notifications/initialized" => Reply("202 Accepted", vec![], String::new()),
+                "prompts/list" if r.body["params"] == json!({}) => {
+                    reply(r, json!({"prompts":[item],"nextCursor":"page +/="}))
+                }
+                "prompts/list" => reply(r, json!({"prompts":[{"name":"other"}]})),
+                "prompts/get" => reply(r, result.clone()),
+                other => panic!("unexpected {other}"),
+            });
+            let client = hosted_client(&url);
+            assert_eq!(log.lock().unwrap().len(), 2);
+            assert_eq!(
+                client.list_prompts().unwrap(),
+                [descriptor, json!({"name":"other"})]
+            );
+            let args = BTreeMap::from([("code".into(), "x = \"α\"\n".into())]);
+            assert_eq!(client.get_prompt("code.review", &args).unwrap(), prompt);
+            client.get_prompt("other", &BTreeMap::new()).unwrap();
+            let seen = log.lock().unwrap();
+            assert_eq!(seen[3].body["params"], json!({"cursor":"page +/="}));
+            assert_eq!(
+                seen[4].body["params"],
+                json!({"name":"code.review","arguments":args})
+            );
+            assert_eq!(seen[5].body["params"], json!({"name":"other"}));
+        }
+
+        #[test]
+        fn rejects_invalid_requests_and_results_and_propagates_rpc_errors() {
+            let (url, log) = mock_server(|r| match r.body["method"].as_str().unwrap() {
+                "initialize" => reply(r, json!({"capabilities":{"prompts":{}}})),
+                "notifications/initialized" => Reply("202 Accepted", vec![], String::new()),
+                "prompts/list" => reply(r, json!({"prompts":[{}]})),
+                "prompts/get" => match r.body["params"]["name"].as_str().unwrap() {
+                    "missing" => reply(r, json!({})),
+                    "invalid" => reply(
+                        r,
+                        json!({"messages":[{
+                            "role":"system","content":{"type":"text","text":"x"}
+                        }]}),
+                    ),
+                    _ => Reply(
+                        "200 OK",
+                        vec![("Content-Type", "application/json".into())],
+                        json!({"jsonrpc":"2.0","id":r.body["id"],
+                            "error":{"code":-32602,"message":"Unknown prompt"}})
+                        .to_string(),
+                    ),
+                },
+                other => panic!("unexpected {other}"),
+            });
+            let client = hosted_client(&url);
+            let get = |name| client.get_prompt(name, &BTreeMap::new()).unwrap_err();
+            assert!(get("  ").contains("name"));
+            assert_eq!(count(&log, "prompts/get", ""), 0);
+            assert!(get("unknown").contains("-32602"));
+            assert!(get("missing").contains("messages array"));
+            assert!(get("invalid").contains("role"));
+            assert!(client.list_prompts().unwrap_err().contains("name"));
+        }
+
+        #[test]
+        fn malformed_prompt_stops_before_the_next_page() {
+            let (url, log) = mock_server(|r| match r.body["method"].as_str().unwrap() {
+                "initialize" => reply(r, json!({"capabilities":{"prompts":{}}})),
+                "notifications/initialized" => Reply("202 Accepted", vec![], String::new()),
+                "prompts/list" => reply(
+                    r,
+                    json!({
+                        "prompts":[{"name":"ok"},{"name":"  "}],"nextCursor":"more"
+                    }),
+                ),
+                other => panic!("unexpected {other}"),
+            });
+            let err = hosted_client(&url).list_prompts().unwrap_err();
+            assert!(err.contains("non-empty prompt name"), "{err}");
+            assert_eq!(count(&log, "prompts/list", ""), 1);
+        }
+
+        #[test]
+        fn renewal_rechecks_capabilities_without_replaying_a_page() {
+            let first = AtomicBool::new(true);
+            let (url, log) = mock_server(move |r| match r.body["method"].as_str().unwrap() {
+                "initialize" if first.swap(false, Ordering::SeqCst) => {
+                    let mut response = reply(r, json!({"capabilities":{"prompts":{}}}));
+                    response.1.push(("Mcp-Session-Id", "s1".into()));
+                    response
+                }
+                "initialize" => reply(r, json!({"capabilities":{}})),
+                "notifications/initialized" => Reply("202 Accepted", vec![], String::new()),
+                "prompts/list" if r.body["params"]["cursor"].is_null() => {
+                    reply(r, json!({"prompts":[],"nextCursor":"second"}))
+                }
+                "prompts/list" => Reply("404 Not Found", vec![], String::new()),
+                other => panic!("unexpected {other}"),
+            });
+            let client = hosted_client(&url);
+            assert!(client
+                .list_prompts()
+                .unwrap_err()
+                .contains("ended the session"));
+            assert_eq!(count(&log, "initialize", ""), 1);
+            let error = client
+                .clone()
+                .get_prompt("x", &BTreeMap::new())
+                .unwrap_err();
+            assert!(error.contains("does not offer prompts"), "{error}");
+            assert!(client
+                .list_prompts()
+                .unwrap_err()
+                .contains("does not offer prompts"));
+            assert_eq!(count(&log, "initialize", ""), 2);
+            assert_eq!(count(&log, "prompts/list", ""), 2);
+            assert_eq!(count(&log, "prompts/get", ""), 0);
+        }
     }
 }
 

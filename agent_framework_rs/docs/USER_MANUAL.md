@@ -958,14 +958,11 @@ Die Werkzeuge heißen dann `mcp__okf__get_index` usw. Gegenstück auf der Skill-
 
 ### agentkit selbst als MCP-Server
 
-Die Gegenrichtung: `agentkit mcp-serve` stellt agentkit über stdio als MCP-Server bereit.
-Damit kann ein anderer Agent (Claude Code, Cursor, ein zweites agentkit) Aufträge an
-agentkit delegieren, zum Beispiel an ein lokales Modell oder mit dem Wissensgraphen als
-gemeinsamem Gedächtnis.
+Use `agentkit mcp-serve` to let another agent delegate work to agentkit over
+stdio. For example, register the server in Claude Code with the path to your project.
 
 ```bash
-# Claude Code: agentkit als Werkzeug einbinden
-claude mcp add agentkit -- agentkit mcp-serve -w /pfad/zum/projekt
+claude mcp add agentkit -- agentkit mcp-serve -w /path/to/project
 ```
 
 ```json
@@ -973,23 +970,61 @@ claude mcp add agentkit -- agentkit mcp-serve -w /pfad/zum/projekt
   "mcpServers": {
     "agentkit": {
       "command": "agentkit",
-      "args": ["mcp-serve", "-w", "/pfad/zum/projekt", "--graph", ".agentkit/graph", "--expose-tools"]
+      "args": ["mcp-serve", "-w", "/path/to/project", "--graph", ".agentkit/graph", "--expose-tools"]
     }
   }
 }
 ```
 
-- Standardmäßig gibt es **ein** Werkzeug, `agentkit` mit dem Argument `prompt`: Jeder Aufruf
-  baut einen frischen Coding-Agenten, der den Auftrag im Workspace erledigt und seine
-  abschließende Antwort zurückgibt. Seine Spur landet auf stderr, also im Log des Clients.
-- `--expose-tools` stellt zusätzlich die Werkzeuge des Agenten direkt bereit: Dateien, Git,
-  mit `--graph` die `graph_*`-Werkzeuge. Die deklarierte Wirkung geht als
-  `readOnlyHint`/`destructiveHint` mit.
-- Alle übrigen Optionen gelten wie gewohnt (`--provider`, `--model`, `--hooks`, `--dry-run`,
-  `--token-limit` …).
-- **Freigaben:** stdin gehört dem Protokoll, eine Rückfrage ist nicht möglich. `run_shell`
-  führt daher nur Programme aus der `allow`-Liste aus (`~/.agentkit/config.json`); `-y`
-  erlaubt alles.
+The default tool, `agentkit`, takes a `prompt`. Each call builds a fresh agent,
+runs the task in the workspace and returns the final answer. The trace goes to
+stderr. The JSON configuration above also enables `--expose-tools` for direct
+access to the agent's tools, including file, Git and graph tools. The server
+reports declared effects through `readOnlyHint` and `destructiveHint`.
+
+The usual options such as `--provider`, `--model`, `--hooks`, `--dry-run` and
+`--token-limit` apply. Since stdin carries protocol messages, `run_shell`
+cannot ask for approval. It runs only programs on the allow list unless you
+pass `-y` to approve all commands.
+
+#### Share a skill as a resource and a prompt
+
+Suppose `./shared/review/SKILL.md` contains the following text.
+
+```markdown
+---
+name: review
+description: Check a change
+---
+Review $ARGUMENTS.
+```
+
+Start the server with `agentkit mcp-serve --expose-skills --skills ./shared`.
+The client can now inspect the original file or ask for a ready-to-use message.
+Neither request runs the skill, calls a model or requires `--expose-tools`.
+
+| Request | Result |
+|---|---|
+| `resources/list` | Each skill's name, description, Markdown type and URI. |
+| `resources/read` with `{"uri":"agentkit://skills/review"}` | The full Markdown file including front matter and literal placeholders. Use the exact URI from the list. |
+| `prompts/list` | Skill names and descriptions. A body containing `$ARGUMENTS` declares one optional string named `arguments`. |
+| `prompts/get` with `{"name":"review","arguments":{"arguments":"the patch"}}` | One user message containing `Review the patch.` Omitted arguments expand to empty text. |
+
+Prompt messages omit front matter and leave `${CLAUDE_SKILL_DIR}` literal.
+Inspect the text before adding it to a conversation. If a `prompts/get`
+reply would exceed 32 MiB after JSON escaping, the server returns `-32602`
+before expanding the prompt. You can retry with a shorter argument.
+
+Only share trusted directories. The server uses the `--skills` directories
+(repeatable) or the selected profile's `skills` setting. It checks the open
+file against its root before reading. This check uses Windows file handles,
+`/proc/self/fd` on Linux and Android, or `F_GETPATH` on macOS. Files whose
+location cannot be verified are skipped, including on unsupported platforms.
+The first folder or skill name wins on duplicates. Automatically installed
+skills, command profiles and graph documents are never added to this catalog
+implicitly. Both lists are single pages. Restart the server to refresh them.
+Without `--expose-skills`, the server advertises tools only and rejects
+resource and prompt requests with `-32601` (method not found).
 
 ### agentkit im Editor (ACP)
 

@@ -7,8 +7,7 @@ use agentkit::coding::ApproveFn;
 use agentkit::{classify_outcome, Agent, ExitCode, ToolRegistry};
 use agentkit_app::acp_netz;
 
-use super::args::nimm_option;
-
+use super::args::{exit_usage_error, meta_option_pos, nimm_option};
 use super::aufbau::{
     apply_hooks_flag, apply_model_override, build_agent, build_llm, build_mcp_hub,
     graph_session_end, resolve_graph,
@@ -20,28 +19,42 @@ use super::{install_ctrlc_handler, start, Pal, VERSION};
 
 fn reject_image_flag(args: &super::Args) {
     if !args.images.is_empty() {
-        super::args::exit_usage_error(
-            "--image is for one-shot prompts. Send images in ACP prompt blocks.",
-        );
+        exit_usage_error("--image is for one-shot prompts. Send images in ACP prompt blocks.");
     }
 }
 
-/// `agentkit mcp-serve [--expose-tools] [OPTIONEN]`: agentkit als MCP-Server
-/// auf stdio. Standardmäßig EIN Tool — `agentkit`, das einen Auftrag an einen
-/// frisch gebauten Coding-Agenten delegiert. `--expose-tools` stellt zusätzlich
-/// dessen Werkzeuge direkt bereit (Sandbox, Git, mit `--graph` der Graph).
+/// Direct tool access and publication of skill text are separate opt-ins.
 pub(super) fn run_mcp_serve(
     rest: &[String],
     command: Option<&serde_json::Value>,
 ) -> std::io::Result<()> {
-    let expose = rest.iter().any(|a| a == "--expose-tools");
-    let rest: Vec<String> = rest
-        .iter()
-        .filter(|a| *a != "--expose-tools")
-        .cloned()
-        .collect();
+    let mut rest = rest.to_vec();
+    let mut take_flag = |flag| {
+        let mut found = false;
+        while let Some(pos) = meta_option_pos(&rest, flag) {
+            rest.remove(pos);
+            found = true;
+        }
+        found
+    };
+    let expose = take_flag("--expose-tools");
+    let publish = take_flag("--expose-skills");
     let mut args = start::args_aus_argv(&rest, command);
     reject_image_flag(&args);
+    // Installed skills belong to the delegated agent. Only explicitly
+    // selected roots may be read directly by a client.
+    let skills = publish.then(|| {
+        let dirs = args
+            .skills
+            .as_deref()
+            .filter(|s| s.split(';').any(|p| !p.trim().is_empty()))
+            .unwrap_or_else(|| {
+                exit_usage_error(
+                    "--expose-skills requires --skills DIR or a skills profile setting",
+                )
+            });
+        agentkit::Skills::new(dirs)
+    });
     resolve_graph(&mut args, false);
     let args = Arc::new(args);
     apply_hooks_flag(&args);
@@ -106,8 +119,9 @@ pub(super) fn run_mcp_serve(
     install_ctrlc_handler();
     // The server is one session: it ends when the client closes stdin.
     let session_hooks = agentkit::WorkspaceHooks::start_session(&args.workspace)?;
-    let result = agentkit::mcp_server::serve(
+    let result = agentkit::mcp_server::serve_with_skills(
         &registry,
+        skills.as_ref(),
         std::io::stdin().lock(),
         std::io::stdout(),
         VERSION,
