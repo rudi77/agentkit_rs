@@ -177,6 +177,11 @@ arbeitet es ab, `agentkit work status <id>` zeigt den Stand, `agentkit work resu
 Vorhaben, die länger laufen als ein einzelner Agent-Lauf: der Arbeitszustand liegt
 in einem Journal unter `.agentkit/work/<projekt-id>/`, nicht im Prozess.
 
+There is no daemon: to run work on a schedule, let cron, a systemd timer or the
+Windows Task Scheduler start `agentkit work run <id> -y`. Recipes, overlap protection
+and exit codes are in
+[agentkit_work/README.md](agentkit_work/README.md#running-on-a-schedule).
+
 Und seit v0.20.0 ebenfalls überall dabei: der **Betrachter** (`viz`). `agentkit
 --trace DIR` schreibt den Ereignisstrom eines Laufs als NDJSON mit, `agentkit viz`
 zeigt ihn im Browser — Agenten, Verlauf, Kontext, Zeitleiste, Schwarm-Verkehr,
