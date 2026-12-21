@@ -228,6 +228,56 @@ deshalb ohne Server testbar (`tests/viz.rs`).
   dem Feature `viz`. Die Release-Binaries bauen `viz` mit (beide Varianten,
   siehe `.github/workflows/release.yml`) — dort ist `tiny_http` also enthalten.
 
+## Trace memory use
+
+The viewer keeps all events of the selected trace in `TraceState`. For two
+roughly 102 MiB traces, the viewer used **113–119 MiB after loading**. Its
+peak rose to **423–741 MiB** when the browser first requested all events.
+The trace with four times as many events had the higher peak.
+
+| Events | Bytes per tool result | File (MiB) | Empty (MiB) | Loaded (MiB) | Load peak (MiB) | First poll peak (MiB) |
+|---:|---:|---:|---:|---:|---:|---:|
+| 5,000 | 4,096 | 20.37 | 5.41 | 27.57 | 47.99 | 93.93 |
+| 25,000 | 4,096 | 101.90 | 5.42 | 112.86 | 214.77 | 423.33 |
+| 100,000 | 890 | 101.93 | 5.42 | 119.07 | 221.01 | 741.33 |
+
+Each cell is the median of five fresh release processes on Windows x64
+(Rust 1.100.1, MSVC, revision `04656e4`). The
+[probe](examples/Measure-TraceMemory.ps1) reads the viewer process's working
+set after `/api/runs` with an empty file and again after loading the complete
+file. Peaks are cumulative OS high-water marks through load and through
+`/api/events?since=0`. These figures include the runtime and allocator.
+They exclude the client and any browser memory. The synthetic trace contains
+only one agent's `read_file` results with fixed-length ASCII strings. Traces
+with nested context snapshots or other payloads can have different costs.
+
+During load, `TraceReader::read_new` holds the input buffer while parsing
+events. During the first poll, `api::events` builds labeled JSON values for
+every event, and the server serializes the response into a byte buffer.
+Keep the current API for now. The first place to test a memory reduction
+is response construction. An offset index alone would still leave the
+viewer building the full response. Measure that path again before choosing
+pagination or a page size.
+
+To reproduce from the repository root with PowerShell 7.3 or later and
+the default Cargo target directory, allow about 102 MiB of temporary disk
+space and 2 GiB of free RAM for the viewer and the client parsing the response.
+The probe checks the loaded event count, last sequence and skipped lines via
+`/api/runs`. It reports a sample only if the `events` array returned by
+`/api/events?since=0` contains the expected number of events. It removes the
+temporary trace even if a check fails.
+
+```powershell
+cargo build --manifest-path agentkit_app/Cargo.toml --locked --release --no-default-features --features viz --bin agentkit
+$exe = './agentkit_app/target/release/agentkit.exe'
+$probe = './agentkit_viz/examples/Measure-TraceMemory.ps1'
+1..5 | ForEach-Object {
+    & $probe -Agentkit $exe -Events 5000 -ResultBytes 4096
+    & $probe -Agentkit $exe -Events 25000 -ResultBytes 4096
+    & $probe -Agentkit $exe -Events 100000 -ResultBytes 890
+} | Format-Table
+```
+
 ## Grenzen des heutigen Stands
 
 - **Der Work-Reiter liest sein Journal bei jedem Takt vollständig neu.**
