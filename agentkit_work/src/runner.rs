@@ -1,18 +1,21 @@
-//! Der Runner: arbeitet einen Lauf ab, bis er fertig, blockiert, budgetiert
-//! oder abgebrochen ist.
+//! The runner: works a run until it is done, blocked, out of budget or
+//! canceled.
 //!
-//! Ein Koordinator und bis zu `WorkBudget::max_parallel_agents` Worker. Der
-//! Koordinator ist der Thread des Aufrufers: nur er befragt den Scheduler,
-//! claimt Items und ruft `on_progress`. Jeder Versuch läuft in einem eigenen
-//! Worker-Thread (`std::thread::scope` — kein Pool, keine Runtime, kein
-//! Worker überlebt den Aufruf) und meldet Fortschritt und Ergebnis über einen
-//! Kanal zurück. Mit einem Worker ist der Ablauf derselbe wie vor der
-//! Parallelität, nur dass der Versuch in einem eigenen Thread läuft.
+//! One coordinator and up to `WorkBudget::max_parallel_agents` workers. The
+//! coordinator is the caller's thread: only it asks the scheduler, claims
+//! items and calls `on_progress`. Each attempt runs in its own worker thread
+//! (`std::thread::scope`: no pool, no runtime, no worker outlives the call)
+//! and reports progress and result back over a channel. With one worker the
+//! flow is the same as before parallelism, except that the attempt runs in a
+//! thread of its own.
 //!
-//! Kein Daemon, kein eigener Thread für den Heartbeat — der läuft im
-//! Event-Callback des laufenden Agenten (bewusste Plan-Entscheidung: ein
-//! Agent, der keine Events mehr produziert, ist genau der Fall, den das Lease
-//! abdecken soll).
+//! No daemon and no built-in scheduler: a run ends when it is done, blocked,
+//! out of budget or waiting for approval, and an external scheduler (cron, a
+//! systemd timer, the Windows Task Scheduler) starts `agentkit work run` again
+//! on its next tick; recipes are in the README section "Running on a
+//! schedule". No thread of its own for the heartbeat either; it runs in the
+//! event callback of the running agent (deliberate plan decision: an agent
+//! that stops producing events is exactly the case the lease has to cover).
 
 use std::fmt::Write as _;
 use std::sync::atomic::Ordering;
