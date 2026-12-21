@@ -807,9 +807,17 @@ sonst:
   The adapters also accept `response.reasoning_text.delta` and the Chat Completions
   fields `reasoning_content` and `reasoning` from compatible servers.
   The TUI shows the main agent's thinking in the detailed view (`Ctrl+O` or `F3`).
-  ACP forwards it as `agent_thought_chunk`. The regular CLI leaves it out.
+  ACP forwards it as `agent_thought_chunk`. Both include the main agent's phases
+  in `--mode plan` and `-s plan_execute` and hide thinking from helpers and swarm
+  members. The regular CLI keeps the spinner running while it hides thinking.
   Both `--format stream-json` and `--trace DIR` include thinking from all agents
   with their `source` tags. Treat these outputs as sensitive.
+
+  **Library migration.** The new public `Delta::thinking` field breaks existing
+  two-field struct literals. Custom `Llm` implementations can use
+  `Delta { content, tool_calls, ..Delta::default() }` when they have no thinking
+  to report. Use `Chunk::thinking(text)` for a standalone fragment. Exhaustive
+  matches on `EventData` must also handle `ThinkingDelta`.
 
 - **Schema-Prüfung ohne Abhängigkeit** (`src/schema.rs`, kein Python-Pendant). `--schema`
   und `--check` der CLI prüfen die Antwort gegen die Teilmenge von JSON Schema, die

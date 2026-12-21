@@ -186,8 +186,11 @@ den nächsten Schritt mit; Text, Tool-Aufrufe und Tool-Ergebnisse schon.
 **Viewing model thinking**
 
 Press `Ctrl+O` or `F3` in the TUI to show the main agent's thinking alongside tool
-details. ACP sends it to the editor as `agent_thought_chunk`. The regular terminal
-output, final answer and saved conversation omit it.
+details. ACP sends it to the editor as `agent_thought_chunk`. Both include planning
+and execution phases in `--mode plan` and `-s plan_execute`. They hide thinking
+from sub-agents and swarm members. The interactive CLI keeps its spinner running
+while the model thinks. The regular terminal output, final answer and saved
+conversation omit the thinking text.
 
 Anthropic streams request summaries when adaptive thinking is enabled. For the
 Responses API, set `OPENAI_REASONING_SUMMARY=auto` and use `--wire-api responses`.

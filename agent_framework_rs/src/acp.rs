@@ -542,9 +542,11 @@ fn forward_events_with_heartbeat(
                     json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": t}}),
                 );
             }
-            EventData::ThinkingDelta(t) if src.is_empty() => update(
-                json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": t}}),
-            ),
+            EventData::ThinkingDelta(t) if crate::strategy::is_main_agent(src, ev.task_id) => {
+                update(
+                    json!({"sessionUpdate": "agent_thought_chunk", "content": {"type": "text", "text": t}}),
+                )
+            }
             EventData::Final(t) if src.is_empty() && !gestreamt && !t.is_empty() => {
                 update(
                     json!({"sessionUpdate": "agent_message_chunk", "content": {"type": "text", "text": t}}),
@@ -1310,6 +1312,46 @@ mod tests {
         assert_eq!(updates[1]["sessionUpdate"], "tool_call_update");
         assert_eq!(updates[1]["toolCallId"], "t1");
         assert_eq!(updates[1]["status"], "failed");
+    }
+
+    #[test]
+    fn plan_execute_forwards_phase_thinking_and_only_the_final_answer() {
+        let (tx, rx) = channel::<Value>();
+        let wire = Arc::new(Wire::new(Mitschnitt(tx, Arc::default())));
+        let llm = FakeLlm::new(vec![
+            vec![Chunk::thinking("plan"), Chunk::text(r#"["inspect"]"#)],
+            vec![Chunk::thinking("step"), Chunk::text("notes")],
+            vec![Chunk::thinking("reflect"), Chunk::text("ERLEDIGT")],
+            vec![Chunk::thinking("summarize"), Chunk::text("answer")],
+        ]);
+        let mut agent = Agent::new(Arc::new(llm), ToolRegistry::new());
+        run_prompt(
+            &mut agent,
+            "inspect",
+            "s1",
+            &new_cancel(),
+            &RunStrategy::PlanExecute(Default::default()),
+            &wire,
+        )
+        .unwrap();
+        let chunks: Vec<_> = rx
+            .try_iter()
+            .filter_map(|m| {
+                let update = &m["params"]["update"];
+                let text = update["content"]["text"].as_str()?;
+                Some(json!([update["sessionUpdate"], text]))
+            })
+            .collect();
+        assert_eq!(
+            chunks,
+            [
+                json!(["agent_thought_chunk", "plan"]),
+                json!(["agent_thought_chunk", "step"]),
+                json!(["agent_thought_chunk", "reflect"]),
+                json!(["agent_thought_chunk", "summarize"]),
+                json!(["agent_message_chunk", "answer"]),
+            ]
+        );
     }
 
     /// The main agent's thinking goes to the editor as `agent_thought_chunk`;

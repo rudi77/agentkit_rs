@@ -56,7 +56,7 @@ use self::input::{
 use self::markdown::{
     args_kurz, bericht_zeilen, context_lines, ergebnis_kurz, error_line, help_lines,
     nachrichten_zeilen, note_line, plan_fortschritt_line, plan_lines, render_markdown_block,
-    session_lines, shell_output_lines, step_line, thinking_lines, tool_line, toolcall_lines,
+    session_lines, shell_output_lines, step_line, thinking_line, tool_line, toolcall_lines,
     toolresult_lines, turn_lines, user_lines, ToolStatus,
 };
 use self::render::{draw_app, APPROVAL_CHOICES};
@@ -780,11 +780,9 @@ pub(crate) struct App {
     assistant_buf: String,
     /// An intervening thought starts a new paragraph only in the detailed view.
     detail_text_offset: usize,
-    /// Start and length of the open thinking block in `detail_lines`, and its
-    /// text so far. Thinking shows only in the detailed view (`Ctrl+O`), so the
-    /// compact transcript keeps its layout.
-    thinking_block: Option<(usize, usize)>,
-    thinking_buf: String,
+    /// Length of the detail transcript after the last thought and whether
+    /// it ended in a newline. Other agents can append lines between deltas.
+    thinking_tail: Option<(usize, bool)>,
 
     pub scroll: usize,
     pub follow: bool,
@@ -886,8 +884,7 @@ impl App {
             assistant_start: None,
             assistant_buf: String::new(),
             detail_text_offset: 0,
-            thinking_block: None,
-            thinking_buf: String::new(),
+            thinking_tail: None,
             scroll: 0,
             follow: true,
             last_viewport_h: 20,
@@ -2811,7 +2808,7 @@ impl App {
                 }
             }
             EventData::ThinkingDelta(t) => {
-                if !fremd {
+                if crate::strategy::is_main_agent(&ev.source, ev.task_id) {
                     self.stream_thinking(&t);
                 }
             }
@@ -2933,40 +2930,36 @@ impl App {
         &mut self.aktiv[i]
     }
 
-    /// Appends to the open thinking block in the detailed view, or opens one.
-    ///
-    /// Only redraw a block at the tail. A sub-agent may have added lines
-    /// since the previous delta. Keep the compact answer open across thoughts
-    /// so Markdown stays intact and Final does not print the answer again.
+    /// Append directly to the last span so a long single line costs only
+    /// one growing string, even when the detailed view is hidden.
     fn stream_thinking(&mut self, t: &str) {
-        let len = self.detail_lines.len();
-        let start = match self.thinking_block {
-            Some((start, n)) if start + n == len => start,
-            _ => {
-                self.thinking_buf.clear();
-                len
+        for part in t.split_inclusive('\n') {
+            let tail = self
+                .thinking_tail
+                .filter(|(n, _)| *n == self.detail_lines.len());
+            if !matches!(tail, Some((_, false))) {
+                self.detail_lines
+                    .push(thinking_line(tail.is_none(), &self.theme));
             }
-        };
-        self.thinking_buf.push_str(t);
-        self.detail_lines.truncate(start);
-        let lines = thinking_lines(&self.thinking_buf, &self.theme);
-        self.thinking_block = Some((start, lines.len()));
-        self.detail_lines.extend(lines);
-    }
-
-    fn end_thinking(&mut self) {
-        self.thinking_block = None;
-        self.thinking_buf.clear();
+            let line = self.detail_lines.last_mut().unwrap();
+            let text = line.spans.last_mut().unwrap().content.to_mut();
+            let terminated = part.ends_with('\n');
+            text.push_str(part.strip_suffix('\n').unwrap_or(part));
+            // A CRLF pair may straddle two provider chunks.
+            if terminated && text.ends_with('\r') {
+                text.pop();
+            }
+            self.thinking_tail = Some((self.detail_lines.len(), terminated));
+        }
     }
 
     fn stream_text(&mut self, t: &str) {
-        if self.thinking_block.is_some() {
+        if self.thinking_tail.take().is_some() {
             if let Some((_, detail_start)) = &mut self.assistant_start {
                 *detail_start = self.detail_lines.len();
                 self.detail_text_offset = self.assistant_buf.len();
             }
         }
-        self.end_thinking();
         if self.assistant_start.is_none() {
             self.assistant_start = Some((self.lines.len(), self.detail_lines.len()));
             self.assistant_buf.clear();
@@ -3010,7 +3003,7 @@ impl App {
         self.assistant_start = None;
         self.assistant_buf.clear();
         self.detail_text_offset = 0;
-        self.end_thinking();
+        self.thinking_tail = None;
     }
 
     fn push(&mut self, line: Line<'static>) {
@@ -4213,6 +4206,45 @@ done"#;
         app.on_mcp_key(KeyCode::Enter);
         assert_eq!(app.mcp_tool_sel, Some(0));
         assert!(!app.mcp_dirty);
+    }
+
+    #[test]
+    fn thinking_in_plan_mode_excludes_helpers_and_swarm_members() {
+        let mut app = app_bereit();
+        let start = app.detail_lines.len();
+        for (source, id) in [("planung", 0), ("planung", 1), ("schritt 1/2:task", -1)] {
+            app.apply_event(AgentEvent::with_meta(
+                crate::THINKING_DELTA,
+                EventData::ThinkingDelta("inspect".into()),
+                id,
+                source.into(),
+            ));
+        }
+        assert_eq!(app.detail_lines.len(), start + 1);
+        assert_eq!(text_of(&app.detail_lines[start]), "  ∴ inspect");
+    }
+
+    #[test]
+    fn thinking_preserves_split_lines_and_intervening_output() {
+        let mut app = app_bereit();
+        let start = app.detail_lines.len();
+        for part in ["one\r", "\n\nt", "wo", "\nthree\n"] {
+            app.stream_thinking(part);
+        }
+        app.detail_lines.push(Line::from("other"));
+        app.stream_thinking("four");
+        let lines: Vec<_> = app.detail_lines[start..].iter().map(text_of).collect();
+        assert_eq!(
+            lines,
+            [
+                "  ∴ one",
+                "    ",
+                "    two",
+                "    three",
+                "other",
+                "  ∴ four"
+            ]
+        );
     }
 
     /// Thinking shows only in the detailed view, as one block that grows with
