@@ -25,7 +25,9 @@
 //! not about the content of an item: step 4 skips an item until its wait is
 //! over ([`retry_due_ms`], derived from the journal and `now_ms`), and step 5
 //! returns [`Decision::RetryBackoff`] when such a wait is all that holds the
-//! run.
+//! run (a pending approval pauses the run first). While a failed planning
+//! item waits, the items agents added stay held, as they would be without
+//! the wait.
 //!
 //! Alle vier sind trotzdem KEINE agentische Problemlösung (§31: „Deterministische
 //! Runtime, agentische Problemlösung"): es sind reine, statische Eigenschaften
@@ -195,7 +197,22 @@ pub fn decide(
             && it.verification_policy == VerificationPolicy::HumanApproval
             && it.status != WorkItemStatus::Completed
     });
-    let held_by_plan = |it: &WorkItem| unapproved_plan.is_some() && state.is_agent_added(&it.id);
+    // An item in its retry backoff is skipped, not waited for (step 4): the
+    // next ready item starts instead, so one failing item does not stall the
+    // rest.
+    let backing_off =
+        |it: &WorkItem| retry_due_ms(state, it, budget).is_some_and(|due| due > now_ms);
+    // A planning item that failed and waits out its backoff holds the items
+    // it created, in every mode: without the backoff its retry would start
+    // first and run exclusively (step 3c), so they would not run on a plan
+    // that failed half-way either.
+    let planning_backs_off = state
+        .items
+        .values()
+        .any(|it| it.run_id == run_id && it.kind == WorkItemKind::Planning && backing_off(it));
+    let held_by_plan = |it: &WorkItem| {
+        (unapproved_plan.is_some() || planning_backs_off) && state.is_agent_added(&it.id)
+    };
     // Failed for good, as in `blocked_by`: no attempt left. A `Failed` item
     // with attempts left is released to `Pending` right after.
     let plan_failed = unapproved_plan.is_some_and(|p| {
@@ -233,10 +250,6 @@ pub fn decide(
                 && it.status == WorkItemStatus::Running
                 && it.kind.writes_workspace()
         });
-    // An item in its retry backoff is skipped, not waited for: the next
-    // ready item starts instead, so one failing item does not stall the rest.
-    let backing_off =
-        |it: &WorkItem| retry_due_ms(state, it, budget).is_some_and(|due| due > now_ms);
     if let Some(item) = state.ready_items(run_id).into_iter().find(|it| {
         !(writer_running && it.kind.writes_workspace()) && !held_by_plan(it) && !backing_off(it)
     }) {
@@ -274,9 +287,24 @@ pub fn decide(
         // voran kommen. Wenn dabei mindestens ein Item WIRKLICH läuft, ist
         // die alte Antwort weiter richtig: warten, bis dieser Versuch endet.
         let something_running = open.iter().any(|it| it.status == WorkItemStatus::Running);
+        let awaiting_verification: Vec<WorkItemId> = open
+            .iter()
+            .filter(|it| it.status == WorkItemStatus::AwaitingVerification)
+            .map(|it| it.id.clone())
+            .collect();
+        // Nothing runs, but at least one open item waits in
+        // AwaitingVerification: the run pauses for the human decision, it is
+        // not blocked (phase 5a, §10/§20). Every other open item that is not
+        // blocked for good waits (transitively) on such a gate or on its
+        // retry backoff; otherwise step 4 would have returned `Run`. The
+        // pause comes before the backoff wait: a waiting `work run` holds the
+        // project lock, and `work approve`/`reject` need it. A retry still in
+        // its backoff goes on with the next `work run`.
+        if !something_running && !awaiting_verification.is_empty() {
+            return Decision::AwaitingVerification(awaiting_verification);
+        }
         // Nothing runs, but an item waits out its retry backoff: the run
-        // continues on its own once it is due, so it neither blocks nor
-        // pauses for a pending approval in the meantime.
+        // continues on its own once it is due, so it does not block.
         let backoff: Vec<&WorkItem> = open
             .iter()
             .copied()
@@ -298,26 +326,10 @@ pub fn decide(
                 until_ms,
             };
         }
-        let awaiting_verification: Vec<WorkItemId> = open
-            .iter()
-            .filter(|it| it.status == WorkItemStatus::AwaitingVerification)
-            .map(|it| it.id.clone())
-            .collect();
-        // Läuft nichts mehr, aber mindestens ein offenes Item wartet in
-        // AwaitingVerification: JEDES andere offene, nicht endgültig
-        // blockierte Item muss (transitiv) auf genau so ein Gate warten —
-        // sonst wäre es entweder `ready_items` (Schritt 4, hätte schon
-        // `Run` geliefert) oder `all_permanently_blocked` (oben behandelt).
-        // Der Lauf steht also NICHT still, weil er blockiert wäre, sondern
-        // weil er auf eine Freigabe wartet (Phase 5a, §10/§20).
-        if !something_running && !awaiting_verification.is_empty() {
-            Decision::AwaitingVerification(awaiting_verification)
-        } else {
-            // Mindestens ein offenes Item wartet auf ein Item, das (noch)
-            // läuft oder retrybar ist — das kann sich nur durch Fortschritt
-            // eines laufenden Versuchs auflösen, nicht durch erneutes Fragen.
-            Decision::AtCapacity
-        }
+        // At least one open item waits on an item that is (still) running or
+        // retryable; only progress of a running attempt resolves that, not
+        // asking again.
+        Decision::AtCapacity
     }
 }
 

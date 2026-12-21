@@ -184,25 +184,24 @@ sie ab. Der Zustand überlebt den Prozess (Journal unter
 
 Unterkommandos:
   create --title T --objective O [-w DIR] [--dir DIR]
-         [--max-wall-time SEKUNDEN] [--max-items N] [--max-attempts N]
+         [--max-wall-time SECONDS] [--max-items N] [--max-attempts N]
          [--max-steps N] [--max-parallel N] [--retry-backoff SECONDS]
-         [--items DATEI] [--verify-command \"<befehl>\"] [--git-isolation]
+         [--items FILE] [--verify-command \"<command>\"] [--git-isolation]
          [--format json]
-      Legt ein neues Vorhaben an und startet Lauf 'R-1'. Gibt die Projekt-ID
-      aus (Kebab-Slug des Titels; bei Kollision mit '-2', '-3', … versehen).
-      --verify-command setzt die Policy 'automated_tests' mit diesem Befehl
-      für jedes Item aus '--items', das keine eigene 'verification'-Angabe
-      trägt.
-      --git-isolation gibt jedem schreibenden Item (weder 'review' noch das
-      automatisch angelegte Planungs-Item) einen eigenen Git-Branch
-      ('work/<projekt-id>/<item-id>') und einen eigenen Worktree, in dem sein
-      Agent arbeitet; ein erfolgreicher Versuch committet, ein gescheiterter
-      verwirft seine Änderungen. Der eigene Arbeitsbaum bleibt bis zur
-      Integration unberührt. Sind alle Items terminal,
-      merged ein automatisches Integrations-Item die erfolgreichen Branches
-      zurück — bei einem Konflikt bricht es ab und der Lauf bleibt blockiert
-      (siehe README-Abschnitt 'Git-Isolation'). Verlangt ein Git-Repository
-      unter dem Workspace; sonst wird abgelehnt.
+      Creates a new project and starts run 'R-1'. Prints the project ID
+      (kebab slug of the title; on a collision suffixed with '-2', '-3', …).
+      The budget flags are the same as for 'budget' below.
+      --verify-command sets the policy 'automated_tests' with this command
+      for every item from '--items' that has no 'verification' of its own.
+      --git-isolation gives every writing item (neither 'review' nor the
+      automatically created planning item) its own Git branch
+      ('work/<projekt-id>/<item-id>') and its own worktree, in which its
+      agent works; a successful attempt commits, a failed one discards its
+      changes. Your own working tree stays untouched until integration. Once
+      all items are terminal, an automatic integration item merges the
+      successful branches back; on a conflict it stops and the run stays
+      blocked (see README section 'Git-Isolation'). Requires a Git
+      repository under the workspace; otherwise rejected.
 
   list [-w DIR] [--dir DIR] [--format json]
       Listet alle Vorhaben unter der Work-Wurzel.
@@ -316,7 +315,7 @@ Unterkommandos:
       integration has started, retries are refused: resolve conflicts
       manually instead.
 
-  budget <projekt-id> [-w DIR] [--dir DIR] [--max-wall-time SEKUNDEN]
+  budget <projekt-id> [-w DIR] [--dir DIR] [--max-wall-time SECONDS]
          [--max-items N] [--max-attempts N] [--max-steps N]
          [--max-parallel N] [--retry-backoff SECONDS] [--format json]
       Shows the current budget, or overwrites the given fields (only those,
@@ -331,8 +330,10 @@ Unterkommandos:
       retry of a failed attempt: the item waits SECONDS after its first
       failed attempt, twice as long after the second, and so on, never more
       than 3600 seconds. Other items run in the meantime; 'work run' waits
-      only when nothing else can run. A retry released by 'work retry' or
-      'work reject' long after the failed attempt starts at once.
+      only when nothing else can run, and pauses instead when an item awaits
+      'approve'/'reject'. The wait counts from the end of the failed attempt:
+      a retry released by 'work retry' or 'work reject' waits only what is
+      left of it, and starts at once when the wait is already over.
 
   approve <work-item-id> -p <projekt-id> [--reason TEXT] [-w DIR] [--dir DIR]
       Gibt ein Item frei, das in 'awaiting_verification' auf eine manuelle
@@ -2746,7 +2747,7 @@ fn watch_waiting_str(
             format!("bereit: {id} würde starten, sobald 'agentkit work run' läuft")
         }
         Some(Decision::RetryBackoff { items, until_ms }) => format!(
-            "retry backoff: {} due in {}s",
+            "retry backoff: {} waiting, next retry due in {}s",
             sorted_ids(items),
             until_ms.saturating_sub(now_ms).div_ceil(1000)
         ),

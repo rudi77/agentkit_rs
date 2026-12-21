@@ -315,6 +315,10 @@ pub fn run_to_completion(
 
         let snapshot = store.snapshot();
         let decided_seq = snapshot.seq;
+        // One clock reading for `decide` and the backoff wake-up below: a
+        // retry that becomes due between two readings would otherwise be
+        // neither started nor waited for.
+        let decided_at_ms = now_ms();
         let decision = match &stop {
             Some(_) => None,
             None => Some(scheduler::decide(
@@ -322,7 +326,7 @@ pub fn run_to_completion(
                 run_id,
                 &budget,
                 started_at_ms,
-                now_ms(),
+                decided_at_ms,
             )),
         };
 
@@ -373,7 +377,7 @@ pub fn run_to_completion(
             // An item in its retry backoff that becomes due while others run
             // takes a free slot then, not only after the next attempt ends.
             let wake_at = if stop.is_none() && !free_slots.is_empty() {
-                scheduler::next_retry_due_ms(&snapshot, run_id, &budget, now_ms())
+                scheduler::next_retry_due_ms(&snapshot, run_id, &budget, decided_at_ms)
             } else {
                 None
             };
@@ -395,7 +399,10 @@ pub fn run_to_completion(
                     WorkerMessage::Progress(progress) => {
                         on_progress(progress);
                         let may_start_more = stop.is_none() && !free_slots.is_empty();
-                        if may_start_more && store.snapshot().seq != decided_seq {
+                        // A due retry is not held up by a stream of
+                        // progress messages that keeps `recv_timeout` busy.
+                        let retry_due = wake_at.is_some_and(|at| now_ms() >= at);
+                        if may_start_more && (retry_due || store.snapshot().seq != decided_seq) {
                             break;
                         }
                     }
@@ -568,7 +575,7 @@ pub fn run_to_completion(
                     ids.sort_by_key(|id| id_order(id));
                     let secs = until_ms.saturating_sub(now_ms()).div_ceil(1000);
                     on_progress(WorkProgress::Note(format!(
-                        "retry backoff: {} waits {secs}s before the next attempt.",
+                        "retry backoff: {} waiting, next retry in {secs}s.",
                         ids.join(", ")
                     )));
                 }

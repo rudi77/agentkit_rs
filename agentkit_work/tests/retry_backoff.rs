@@ -312,6 +312,97 @@ fn rejected_verification_waits_from_the_end_of_the_attempt() {
 }
 
 #[test]
+fn a_waiting_planner_holds_the_items_it_added() {
+    // Without human approval, too: the planner's retry would come first and
+    // run exclusively, so its items must not run on the failed plan.
+    let budget = WorkBudget {
+        max_parallel_agents: 2,
+        ..backoff(10)
+    };
+    let planner = WorkItem {
+        kind: WorkItemKind::Planning,
+        ..item("W-1", 1, 5)
+    };
+    let mut state = base_state(budget.clone(), vec![planner]);
+    apply_all(
+        &mut state,
+        vec![
+            WorkEvent::WorkItemClaimed {
+                item: "W-1".into(),
+                agent: "worker-1".into(),
+                attempt: "A-1".into(),
+                lease_expires_ms: u64::MAX,
+                at_ms: 500,
+            },
+            WorkEvent::WorkItemAddedByAgent {
+                item: item("W-2", 2, 5),
+                attempt: "A-1".into(),
+            },
+            WorkEvent::AttemptFinished {
+                attempt: "A-1".into(),
+                status: AttemptStatus::Failed,
+                summary: None,
+                failure: None,
+                steps: 1,
+                tool_calls: 0,
+                at_ms: 1_000,
+            },
+            WorkEvent::WorkItemFailed {
+                item: "W-1".into(),
+                attempt: "A-1".into(),
+                at_ms: 1_000,
+            },
+            WorkEvent::WorkItemReleased {
+                item: "W-1".into(),
+                reason: "retry".into(),
+                at_ms: 1_000,
+            },
+        ],
+    );
+    assert_eq!(
+        decide(&state, "R-1", &budget, 0, 5_000),
+        Decision::RetryBackoff {
+            items: vec!["W-1".into()],
+            until_ms: 11_000
+        }
+    );
+    assert_eq!(
+        decide(&state, "R-1", &budget, 0, 11_000),
+        Decision::Run("W-1".into())
+    );
+}
+
+#[test]
+fn a_pending_approval_pauses_instead_of_waiting_out_a_backoff() {
+    // `work approve` needs the project lock, which a waiting run would hold.
+    let budget = backoff(10);
+    let mut state = base_state(
+        budget.clone(),
+        vec![
+            WorkItem {
+                verification_policy: VerificationPolicy::HumanApproval,
+                ..item("W-1", 1, 5)
+            },
+            item("W-2", 2, 5),
+        ],
+    );
+    attempt(&mut state, "W-1", "A-1", AttemptStatus::Succeeded, 500);
+    apply_all(
+        &mut state,
+        vec![WorkEvent::WorkItemSubmittedForVerification {
+            item: "W-1".into(),
+            attempt: "A-1".into(),
+            at_ms: 500,
+        }],
+    );
+    attempt(&mut state, "W-2", "A-2", AttemptStatus::Failed, 1_000);
+    assert_eq!(
+        decide(&state, "R-1", &budget, 0, 2_000),
+        Decision::AwaitingVerification(vec!["W-1".into()])
+    );
+}
+
+#[test]
 fn budget_without_the_field_loads_with_no_backoff() {
     let old: WorkBudget = serde_json::from_value(json!({
         "max_wall_time_secs": null,
@@ -425,7 +516,7 @@ fn runner_waits_out_the_backoff_before_the_retry() {
     assert_eq!(
         notes
             .iter()
-            .filter(|n| n.starts_with("retry backoff: W-1 waits"))
+            .filter(|n| n.starts_with("retry backoff: W-1 waiting"))
             .count(),
         1,
         "one note per wait: {notes:?}"
@@ -524,7 +615,19 @@ fn due_retry_takes_a_free_slot_while_another_attempt_runs() {
         .filter(|a| a.work_item_id == "W-1")
         .max_by_key(|a| a.started_at_ms)
         .unwrap();
+    let w1_first = state
+        .attempts
+        .values()
+        .filter(|a| a.work_item_id == "W-1")
+        .min_by_key(|a| a.started_at_ms)
+        .unwrap();
     assert_eq!(w1_retry.status, AttemptStatus::Succeeded);
+    assert!(
+        w1_retry.started_at_ms >= w1_first.finished_at_ms.unwrap() + 1_000,
+        "the retry ignored its backoff: retry {} vs first end {:?}",
+        w1_retry.started_at_ms,
+        w1_first.finished_at_ms
+    );
     assert!(
         w1_retry.started_at_ms < w2.finished_at_ms.unwrap(),
         "the retry waited for W-2: retry {} vs W-2 end {:?}",
@@ -550,10 +653,9 @@ fn cancel_ends_a_waiting_run_promptly() {
     .unwrap();
     assert_eq!(outcome.reason, CompletionReason::Canceled);
     assert!(started.elapsed().as_secs() < 10, "{:?}", started.elapsed());
-    assert_eq!(
-        store.snapshot().items["W-1"].status,
-        WorkItemStatus::Pending
-    );
+    let state = store.snapshot();
+    assert_eq!(state.items["W-1"].status, WorkItemStatus::Pending);
+    assert_eq!(state.items["W-1"].attempt_count, 1, "cancel came after A-1");
     std::fs::remove_dir_all(&ws).ok();
 }
 
