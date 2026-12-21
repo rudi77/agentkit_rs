@@ -473,7 +473,8 @@ pub struct RunHandle {
 #[derive(Default)]
 struct RunCtx {
     bus: Mutex<Option<EventBus>>,
-    cancel: Mutex<Option<Cancel>>,
+    // Independent of the background lock, which is held while waiting for a helper.
+    input: Mutex<RunInput>,
     /// Mailbox der Hintergrund-Sub-Agenten des laufenden Auftrags.
     background: Mutex<Background>,
     /// Seit der letzten Abfrage wurde an eine Rolle delegiert, die schreiben
@@ -488,6 +489,19 @@ struct RunCtx {
     sub_geprueft: AtomicBool,
 }
 
+#[derive(Default)]
+struct RunInput {
+    cancel: Option<Cancel>,
+    // None between runs and once the final step has taken its input.
+    messages: Option<Vec<String>>,
+}
+
+impl RunInput {
+    fn pending(&self) -> bool {
+        self.messages.as_ref().is_some_and(|q| !q.is_empty())
+    }
+}
+
 impl RunHandle {
     pub fn new() -> Self {
         Self::default()
@@ -500,12 +514,65 @@ impl RunHandle {
 
     /// Der Stop-Knopf des laufenden Auftrags (oder `None`).
     pub fn cancel(&self) -> Option<Cancel> {
-        self.inner.cancel.lock().unwrap().clone()
+        self.inner.input.lock().unwrap().cancel.clone()
     }
 
     fn set(&self, bus: Option<EventBus>, cancel: Option<Cancel>) {
         *self.inner.bus.lock().unwrap() = bus;
-        *self.inner.cancel.lock().unwrap() = cancel;
+        self.prepare_input(cancel.as_ref());
+    }
+
+    /// Queue literal user text for this agent's next model step, in arrival
+    /// order, after all current tool results. Helpers have their own handles.
+    /// A successful enqueue can still be lost to cancellation or a model error.
+    /// Returns an error for blank text, a full queue, or no remaining step.
+    pub fn inject_user_message(&self, text: &str) -> Result<(), &'static str> {
+        if text.trim().is_empty() {
+            return Err("Enter a message first.");
+        }
+        let mut input = self.inner.input.lock().unwrap();
+        if stopped(input.cancel.as_ref()) {
+            return Err("The run was cancelled.");
+        }
+        let Some(messages) = input.messages.as_mut() else {
+            return Err("No active run can accept a message.");
+        };
+        if messages.len() >= 64 {
+            return Err("The current run's message queue is full.");
+        }
+        messages.push(text.to_owned());
+        Ok(())
+    }
+
+    // Frontends open the queue before spawning the worker so that a second
+    // prompt arriving immediately after the first cannot race worker startup.
+    pub(crate) fn prepare_input(&self, cancel: Option<&Cancel>) {
+        let mut input = self.inner.input.lock().unwrap();
+        input.cancel = cancel.cloned();
+        input.messages.get_or_insert_with(Vec::new);
+    }
+
+    fn take_messages(&self, last_step: bool) -> Vec<String> {
+        let mut input = self.inner.input.lock().unwrap();
+        if last_step {
+            input.messages.take().unwrap_or_default()
+        } else {
+            input
+                .messages
+                .as_mut()
+                .map(std::mem::take)
+                .unwrap_or_default()
+        }
+    }
+
+    // The final decision and closing the queue must be atomic with enqueue.
+    fn finish_if_empty(&self) -> bool {
+        let mut input = self.inner.input.lock().unwrap();
+        if input.pending() {
+            return false;
+        }
+        input.messages = None;
+        true
     }
 
     /// Das `task`-Tool meldet eine Delegation an eine Rolle MIT Schreibzugriff.
@@ -580,11 +647,13 @@ impl RunHandle {
         self.inner.background.lock().unwrap().take_finished()
     }
 
-    /// Blockiert bis mindestens ein Hintergrund-Ergebnis da ist (`None` bei Stopp).
-    /// Die Sperre hält nur den Mailbox-Zustand; gestartet wird währenddessen
-    /// nichts, weil der Loop ja gerade wartet statt Tools auszuführen.
+    /// User input can resume the loop while helpers are still working.
     fn wait_background(&self, cancel: Option<&Cancel>) -> Option<Vec<Finished>> {
-        self.inner.background.lock().unwrap().wait_finished(cancel)
+        self.inner
+            .background
+            .lock()
+            .unwrap()
+            .wait_finished_until(cancel, || self.inner.input.lock().unwrap().pending())
     }
 
     /// Gibt den Lauf-Kontext explizit frei (Bus und Stop-Knopf).
@@ -596,7 +665,8 @@ impl RunHandle {
     /// Bus hält, lebt dessen Sender weiter und `recv()` meldet nie
     /// `Disconnected` (siehe die Warnung an [`EventBus::subscribe`]).
     pub fn release(&self) {
-        self.set(None, None);
+        *self.inner.bus.lock().unwrap() = None;
+        *self.inner.input.lock().unwrap() = RunInput::default();
     }
 }
 
@@ -955,6 +1025,7 @@ impl Agent {
         F: FnMut(AgentEvent),
     {
         let result = self.drive_inner(task, cancel, bus, &mut on_event);
+        self.run.inner.input.lock().unwrap().messages = None;
         // Usage of calls after the last step's report (e.g. fact extraction
         // after the final answer) still belongs to this run.
         self.complete_usage_melden(&mut on_event);
@@ -978,9 +1049,6 @@ impl Agent {
     where
         F: FnMut(AgentEvent),
     {
-        // Aktiven Lauf-Kontext veröffentlichen (für Tools wie `task`). Wird zu Beginn
-        // jedes Laufs überschrieben; ein explizites Zurücksetzen ist unnötig, da Tools
-        // nur INNERHALB dieses Laufs ausgeführt werden (nie zwischen Läufen).
         self.run.set(bus, cancel.cloned());
         self.run.reset_background();
         let mut pruefpflicht = Pruefpflicht::neu(self.verify_before_final, self.run.clone());
@@ -1001,6 +1069,15 @@ impl Agent {
             if self.hintergrund_melden(self.run.take_background(), &mut on_event) {
                 pruefpflicht.fremd_geaendert();
             }
+            for text in self.run.take_messages(step == self.max_steps) {
+                self.verlauf().add_user(&text);
+                on_event(AgentEvent::structured(
+                    USER_MESSAGE,
+                    json!({"text": text}),
+                    -1,
+                    "",
+                ));
+            }
 
             // 1) Modell fragen. Ein Fehler beendet den Lauf (das ERROR ist schon
             //    gemeldet); die Antwort steht danach bereits im Verlauf.
@@ -1017,19 +1094,10 @@ impl Agent {
                 return self.abbrechen("mitten im Stream".to_string(), &tool_calls, &mut on_event);
             }
 
-            // 2) Keine Tools mehr -> fertig. Ausnahme: verify_before_final verlangt
-            //    nach Datei-Änderungen erst einen ausgeführten Check — der Einwurf
-            //    kommt als User-Nachricht, der Loop läuft weiter (einmal pro Lauf).
+            // A tool-free answer is provisional while more input is pending.
             if tool_calls.is_empty() {
-                // Zugende ohne Tool, aber Hintergrund-Sub-Agenten laufen noch: das
-                // Modell kann ohne ihr Ergebnis nicht weiter (sonst hätte es ein
-                // Tool gerufen). Also warten statt fertig melden — das Ergebnis
-                // kommt als Nachricht, und der Loop macht mit dem nächsten Schritt
-                // weiter.
-                //
-                // Ohne freien Schritt gäbe es niemanden, der das Ergebnis liest —
-                // und die Zwischenmeldung („ich warte …") ist keine Antwort. Das
-                // Budget ist erschöpft; die Sub-Agenten hält `drive` danach an.
+                // A waiting message cannot serve as the final answer when
+                // there is no step left to process the background results.
                 if self.run.background_open() && step == self.max_steps {
                     break;
                 }
@@ -1041,8 +1109,12 @@ impl Agent {
                             &mut on_event,
                         );
                     };
-                    self.hintergrund_melden(fertig, &mut on_event);
-                    pruefpflicht.fremd_geaendert();
+                    if self.hintergrund_melden(fertig, &mut on_event) {
+                        pruefpflicht.fremd_geaendert();
+                    }
+                    continue;
+                }
+                if self.run.inner.input.lock().unwrap().pending() {
                     continue;
                 }
                 if truncated && !abgeschnitten_nudged && step < self.max_steps {
@@ -1055,6 +1127,9 @@ impl Agent {
                 // [`pruefpflicht`].
                 if let Some(einwurf) = pruefpflicht.einwurf(step < self.max_steps) {
                     self.verlauf().add_user(einwurf);
+                    continue;
+                }
+                if !self.run.finish_if_empty() {
                     continue;
                 }
                 let text = content.unwrap_or_default();
@@ -2213,6 +2288,39 @@ impl AgentBuilder {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn injected_input_resumes_the_parent_before_a_background_result() {
+        let llm = Arc::new(crate::testing::FakeLlm::new(vec![
+            vec![Chunk::text("waiting")],
+            vec![Chunk::text("updated")],
+            vec![Chunk::text("done")],
+        ]));
+        let mut agent = Agent::new(llm.clone(), ToolRegistry::new());
+        let run = agent.run_handle();
+        let (release, gate) = std::sync::mpsc::channel();
+        let mut gate = Some(gate);
+        agent.run_with_events("start", None, |ev| match ev.data {
+            EventData::Step { step: 1 } => {
+                let gate = gate.take().unwrap();
+                run.spawn_background("helper", move |_| {
+                    let _ = gate.recv_timeout(Duration::from_secs(5));
+                    "helper result".into()
+                });
+            }
+            EventData::TextDelta(text) if text == "waiting" => {
+                run.inject_user_message("change course").unwrap();
+            }
+            EventData::Step { step: 2 } => release.send(()).unwrap(),
+            _ => {}
+        });
+        let seen = llm.seen_messages.lock().unwrap();
+        assert_eq!(seen[1].last().unwrap()["content"], "change course");
+        assert!(seen[2].last().unwrap()["content"]
+            .as_str()
+            .unwrap()
+            .contains("helper result"));
+    }
 
     /// Serializes the tests that close the process-wide rate-limit gate: run
     /// in parallel, one test's window disturbs the other's timing assertions.

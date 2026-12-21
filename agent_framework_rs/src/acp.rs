@@ -13,12 +13,9 @@
 //! TCP-Verbindung (`agentkit acp --listen`), dann läuft der Agent auf einem
 //! anderen Rechner als der Editor.
 //!
-//! **Warum Threads, obwohl das Repo synchron ist:** während ein Auftrag läuft,
-//! muss der Agent weiter zuhören — auf `session/cancel` und auf die Antwort zu
-//! einer eigenen Freigabe-Frage. Ein Lese-Thread verteilt deshalb die Zeilen:
-//! Antworten an die wartende Rückfrage, alles andere an die Hauptschleife.
-//! Jeder Auftrag läuft auf einem eigenen Thread; das ist dasselbe Muster wie
-//! der Worker-Thread der CLI (`run_task`), keine async-Runtime.
+//! Each turn runs on a worker so the reader can still handle permission
+//! replies, cancellation and further `session/prompt` requests. Overlapping
+//! prompts in one session join the active run and share its stop reason.
 //!
 //! **Modi.** `session/new` meldet die drei Sitzungs-Modi ([`SessionMode`]:
 //! nachfragen, auto, plan), der Editor wechselt per `session/set_mode`. In
@@ -127,15 +124,28 @@ impl Wire {
     }
 }
 
-/// Eine Sitzung: der Agent (während eines Auftrags ausgeliehen) und der
-/// Stop-Knopf des laufenden Auftrags.
+struct ActivePrompt {
+    cancel: Cancel,
+    run: crate::RunHandle,
+    requests: Vec<Value>,
+}
+
+/// One worker owns the agent and cancellation applies to all joined prompts.
 struct Session {
     agent: Mutex<Option<Agent>>,
-    cancel: Mutex<Option<Cancel>>,
+    cancel: Mutex<Option<ActivePrompt>>,
     /// Geteilt mit dem Freigabe-Callback: in `auto` fragt er nicht nach.
     mode: Arc<Mutex<SessionMode>>,
     /// Ein Plan, den der Nutzer „weiter planen" ließ: (Auftrag, Plan-Text).
     pending_plan: Mutex<Option<(String, String)>>,
+}
+
+impl Session {
+    fn cancel(&self) {
+        if let Some(active) = self.cancel.lock().unwrap().as_ref() {
+            active.cancel.store(true, Ordering::SeqCst);
+        }
+    }
 }
 
 /// Die Modi, wie `session/new` sie dem Editor anbietet.
@@ -259,23 +269,38 @@ fn serve_mit(
                     wire.error(&id, -32602, &format!("unbekannte Sitzung '{sid}'"));
                     continue;
                 };
-                let Some(agent) = session.agent.lock().unwrap().take() else {
-                    wire.error(&id, -32602, "in dieser Sitzung läuft bereits ein Auftrag");
-                    continue;
-                };
-                let cancel = new_cancel();
-                *session.cancel.lock().unwrap() = Some(cancel.clone());
                 let task = prompt_text(&params["prompt"]);
+                let mut active = session.cancel.lock().unwrap();
+                if let Some(prompt) = active.as_mut() {
+                    match prompt.run.inject_user_message(&task) {
+                        Ok(()) => prompt.requests.push(id),
+                        Err(error) => wire.error(&id, -32602, error),
+                    }
+                    continue;
+                }
+                let mut agent = session.agent.lock().unwrap().take().unwrap();
+                let cancel = new_cancel();
+                let run = agent.run_handle();
+                run.prepare_input(Some(&cancel));
+                *active = Some(ActivePrompt {
+                    cancel: cancel.clone(),
+                    run,
+                    requests: vec![id],
+                });
+                drop(active);
                 let wire = wire.clone();
                 auftraege.push(std::thread::spawn(move || {
-                    let mut agent = agent;
-                    let ergebnis =
+                    let result =
                         run_turn(&mut agent, &task, &sid, &cancel, &strategy, &wire, &session);
+                    let mut active = session.cancel.lock().unwrap();
                     *session.agent.lock().unwrap() = Some(agent);
-                    *session.cancel.lock().unwrap() = None;
-                    match ergebnis {
-                        Ok(stop) => wire.respond(&id, json!({"stopReason": stop})),
-                        Err(e) => wire.error(&id, -32603, &e),
+                    let requests = active.take().unwrap().requests;
+                    drop(active);
+                    for id in requests {
+                        match &result {
+                            Ok(stop) => wire.respond(&id, json!({"stopReason": stop})),
+                            Err(e) => wire.error(&id, -32603, e),
+                        }
                     }
                 }));
             }
@@ -297,8 +322,8 @@ fn serve_mit(
             }
             ("session/cancel", _) => {
                 let sid = params["sessionId"].as_str().unwrap_or("");
-                if let Some(c) = sessions.get(sid).and_then(|s| s.cancel.lock().unwrap().clone()) {
-                    c.store(true, Ordering::SeqCst);
+                if let Some(session) = sessions.get(sid) {
+                    session.cancel();
                 }
             }
             (other, Some(id)) => wire.error(&id, -32601, &format!("unbekannte Methode '{other}'")),
@@ -308,9 +333,7 @@ fn serve_mit(
     }
     if abbrechen_bei_trennung {
         for session in sessions.values() {
-            if let Some(c) = session.cancel.lock().unwrap().as_ref() {
-                c.store(true, Ordering::SeqCst);
-            }
+            session.cancel();
         }
     }
     for t in auftraege {
@@ -1479,6 +1502,52 @@ mod tests {
             }
             davor.push(zeile);
         }
+    }
+
+    #[test]
+    fn overlapping_prompts_join_the_run_waiting_for_permission() {
+        let (history_tx, history_rx) = channel();
+        let factory: AgentFactory = Arc::new(move |cwd, approve| {
+            let mut agent = ls_agent()(cwd, approve)?;
+            let tx = history_tx.clone();
+            agent.on_session_end = Some(Arc::new(move |agent| {
+                tx.send(agent.memory.messages.clone()).unwrap();
+            }));
+            Ok(agent)
+        });
+        let (input, output, server) = roh_starten(factory);
+        sitzung_mit_auftrag(&input, &output);
+        roh_bis(
+            &output,
+            r#"{"id":1,"jsonrpc":"2.0","method":"session/request_permission""#,
+        );
+        let send = |v: Value| input.send(format!("{v}\n").into_bytes()).unwrap();
+        for (id, text) in [(4, "first"), (5, "second")] {
+            send(
+                json!({"jsonrpc":"2.0","id":id,"method":"session/prompt","params":{
+                    "sessionId":"sitzung-1","prompt":[{"type":"text","text":text}]
+                }}),
+            );
+        }
+        // The reader routes permission responses directly. Fence the main
+        // loop before releasing the tool so both prompts are already queued.
+        send(json!({"jsonrpc":"2.0","id":6,"method":"authenticate"}));
+        let (_, before) = roh_bis(&output, r#"{"id":6,"#);
+        assert!(before.iter().all(|line| !line.contains("\"error\"")));
+        send(json!({"jsonrpc":"2.0","id":1,"result":{"outcome":{"optionId":"allow_once"}}}));
+        for id in 3..=5 {
+            let (response, _) = roh_bis(&output, &format!("{{\"id\":{id},"));
+            let response: Value = serde_json::from_str(&response).unwrap();
+            assert_eq!(response["result"]["stopReason"], "end_turn");
+        }
+        drop(input);
+        server.join().unwrap();
+        let history = history_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let tail = &history[history.len() - 4..];
+        assert_eq!(tail[0]["role"], "tool");
+        assert_eq!(tail[1]["content"], "first");
+        assert_eq!(tail[2]["content"], "second");
+        assert_eq!(tail[3]["role"], "assistant");
     }
 
     const FREIGABE_FRAGE: &str = concat!(

@@ -513,7 +513,7 @@ pub fn help_lines(extra_commands: &[TuiCommand], theme: &Theme) -> Vec<Line<'sta
     }
     out.push(Line::default());
     out.push(note_line(
-        "Tasten: Shift+Tab Modus · Ctrl+O Details · Ctrl+R Diff · F2 MCP · Ctrl+G Editor · Ctrl+J/Shift+Enter neue Zeile · ? Kürzel-Overlay · Ctrl+D×2 Beenden",
+        "F4 send to current run · Enter submit or queue next task · Shift+Tab mode · Ctrl+O details · Ctrl+R diff · F2 MCP · Ctrl+G editor · Ctrl+J/Shift+Enter new line · ? shortcuts · Ctrl+D twice to quit",
         theme.muted,
     ));
     out

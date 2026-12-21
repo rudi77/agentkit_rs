@@ -740,6 +740,7 @@ pub(crate) struct App {
     pub bus: EventBus,
     pub events: Receiver<AgentEvent>,
     pub running: Option<Running>,
+    message_target: Option<crate::RunHandle>,
     pub shell_running: Option<ShellRunning>,
 
     pub approval_mode: Arc<AtomicBool>,
@@ -850,6 +851,7 @@ impl App {
             bus,
             events,
             running: None,
+            message_target: None,
             shell_running: None,
             approval_mode,
             approval_rx,
@@ -1226,6 +1228,10 @@ impl App {
         }
         if code == KeyCode::F(2) {
             self.open_mcp_overlay();
+            return;
+        }
+        if code == KeyCode::F(4) {
+            self.inject_message();
             return;
         }
         if (mods.contains(KeyModifiers::CONTROL) && code == KeyCode::Tab)
@@ -1814,6 +1820,28 @@ impl App {
         Some((task, self.run_strategy))
     }
 
+    fn inject_message(&mut self) {
+        let Some(run) = &self.message_target else {
+            self.set_toast("F4 needs an active agent run.");
+            return;
+        };
+        let input = self.input.text();
+        let text = input.trim();
+        if text.starts_with(['/', '!']) {
+            self.set_toast("Use Enter to queue commands for later.");
+            return;
+        }
+        if let Err(error) = run.inject_user_message(text) {
+            self.set_toast(error);
+            return;
+        }
+        self.history.push(text);
+        self.input.clear();
+        self.popup = None;
+        self.popup_dismissed = false;
+        self.set_toast("Message queued for the current run.");
+    }
+
     fn submit(&mut self) {
         let task = self.input.text().trim().to_string();
         if task.is_empty() {
@@ -1882,6 +1910,9 @@ impl App {
             return;
         };
         let cancel = new_cancel();
+        let run = agent.run_handle();
+        run.prepare_input(Some(&cancel));
+        self.message_target = Some(run);
         let bus = self.bus.clone();
         let (tx, rx) = mpsc::channel();
         let cancel_thread = cancel.clone();
@@ -2702,6 +2733,7 @@ impl App {
             Ok(agent) => {
                 self.agent = Some(agent);
                 self.running = None;
+                self.message_target = None;
                 if self.mcp_dirty {
                     self.rewire_main();
                     self.mcp_dirty = false;
@@ -2713,6 +2745,7 @@ impl App {
             }
             Err(mpsc::TryRecvError::Disconnected) => {
                 self.running = None;
+                self.message_target = None;
                 self.end_assistant();
                 self.push(note_line(
                     "Der Agenten-Thread ist abgestürzt — die Sitzung lässt sich nicht \
@@ -2868,6 +2901,12 @@ impl App {
                 ));
                 self.detail_lines
                     .extend(toolresult_lines(&id, &result, &self.theme));
+            }
+            EventData::Structured { kind, payload } if kind == crate::USER_MESSAGE => {
+                if let Some(text) = payload["text"].as_str() {
+                    self.end_assistant();
+                    self.push_lines(user_lines(text, &self.theme));
+                }
             }
             EventData::Structured { kind, payload } if kind == crate::CONTEXT_SNAPSHOT => {
                 if fremd {
@@ -3166,6 +3205,55 @@ mod tests {
             step: 0,
         });
         (app, done_tx)
+    }
+
+    #[test]
+    fn f4_injects_into_the_worker_and_leaves_type_ahead_alone() {
+        let mut app = app_bereit();
+        let llm = Arc::new(crate::testing::FakeLlm::new(vec![
+            vec![crate::Chunk::tool(0, "a", "wait", "{}")],
+            vec![crate::Chunk::text("done")],
+        ]));
+        let (started, ready) = mpsc::channel();
+        let (release, gate) = mpsc::channel();
+        let gate = std::sync::Mutex::new(gate);
+        let mut tools = ToolRegistry::new();
+        tools.add("wait", "", serde_json::json!({}), move |_| {
+            started.send(()).unwrap();
+            gate.lock()
+                .unwrap()
+                .recv_timeout(Duration::from_secs(5))
+                .unwrap();
+            Ok("ready".into())
+        });
+        app.agent = Some(Agent::new(llm.clone(), tools));
+        app.start_task("start".into());
+        ready.recv_timeout(Duration::from_secs(5)).unwrap();
+        app.input.set_text("later");
+        app.submit();
+        app.input.set_text("/reset");
+        app.on_key(KeyCode::F(4), KeyModifiers::NONE);
+        assert_eq!(app.input.text(), "/reset");
+        app.input.set_text("use the new scope");
+        app.on_key(KeyCode::F(4), KeyModifiers::NONE);
+        assert!(app.input.is_empty());
+        assert_eq!(app.queue, ["later"]);
+        release.send(()).unwrap();
+        app.running
+            .as_ref()
+            .unwrap()
+            .done
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        app.drain_events();
+        assert!(all_text(&app).contains("use the new scope"));
+        assert_eq!(
+            llm.seen_messages.lock().unwrap()[1].last().unwrap()["content"],
+            "use the new scope"
+        );
+        app.input.set_text("too late");
+        app.on_key(KeyCode::F(4), KeyModifiers::NONE);
+        assert_eq!(app.input.text(), "too late");
     }
 
     fn app_bereit() -> App {

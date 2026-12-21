@@ -867,6 +867,15 @@ das Programm (erstes Wort des Befehls) in dieser Sitzung. MCP-Server, die der Ed
 Anlegen der Sitzung mitschickt, übernimmt agentkit noch nicht; es lädt seine eigene
 `.mcp.json` wie gewohnt.
 
+To correct a running task in an ACP client, send another `session/prompt`
+with the same `sessionId` and a new request ID. Use the usual prompt blocks.
+The agent processes the extra input after the current tool batch and before
+the next model call. All accepted requests share one update stream and each
+gets a reply when the turn ends. `session/cancel` cancels them together.
+Wait for the reply before sending a separate task. An overlapping prompt
+with no usable text or no room in the active queue returns `-32602`. This
+also applies when the last step has started or a plan awaits approval.
+
 ### agentkit auf einem anderen Rechner (ACP über TCP)
 
 Der Agent muss nicht auf dem Rechner des Editors laufen. Auf dem entfernten Rechner (Linux
@@ -1713,15 +1722,21 @@ es vorangeht, und wie lange schon. Im Leerlauf zeichnet das TUI gar nicht neu. I
 **REPL** läuft ein dezenter Spinner auf stderr, bis das erste Ereignis eintrifft; danach
 zeigt der Tool-Trace selbst den Fortschritt. Bei gepiptem stderr bleibt er aus.
 
-Im **TUI** kannst du **während ein Auftrag läuft weitertippen**: `Enter` merkt die
-Eingabe dann vor (der Feldtitel zeigt, wie viele warten), und sobald der Agent zurück
-ist, läuft der nächste vorgemerkte Auftrag von selbst — in der Reihenfolge der Eingabe.
-Angefangener, noch nicht abgeschickter Text bleibt dabei stehen. **`Esc` verwirft die
-Warteschlange mit** — wer abbricht, will nicht, dass gleich der nächste Auftrag anläuft.
-Stürzt der Agenten-Thread ab, werden die vorgemerkten Eingaben ebenfalls verworfen und
-das gesagt.
-Im REPL gibt es das nicht: dort blockiert der laufende Auftrag die Eingabe bauartbedingt
-(getippte Zeichen puffert das Terminal und liefert sie am nächsten Prompt).
+In the **TUI**, keep typing while the agent works. Choose when to send the text.
+
+- **F4** sends a correction to the current run. For example, type “Limit the
+  change to the parser” and press F4. The agent finishes any tools already
+  requested, then reads your message before its next model call. Messages
+  appear in the transcript on delivery, in the order sent. Only the main
+  agent receives them. A message can wake it while background agents work.
+  The step limit still applies. If the run cannot accept a message, the text
+  stays in the input field.
+- **Enter** queues a separate task, including slash commands and direct shell
+  commands. Tasks start in order after the current run, leaving drafts intact.
+  The input field shows the queue length.
+
+**Esc** cancels the run and discards pending messages and queued tasks.
+A worker crash also clears the queue. The REPL reads input at the next prompt.
 
 Das **TUI kennt einen Teil der Slash-Befehle** ebenfalls: `/help`, `/context` (`/ctx`,
 inkl. `/context alles`, `/context <n>` und `/context <agent>` für den Kontext eines

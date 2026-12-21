@@ -58,6 +58,9 @@ pub const CONNECT_RETRY: &str = "connect_retry";
 /// model's display label. No provider response body is included.
 pub const MODEL_FALLBACK: &str = "model_fallback";
 
+/// A queued user message entered the history before a model step (`{"text": ...}`).
+pub const USER_MESSAGE: &str = "user_message";
+
 /// Render a switch notice on one terminal line. A project .env can supply
 /// the label, so keep control characters out of the terminal.
 pub fn model_fallback_line(payload: &Value) -> Option<String> {
