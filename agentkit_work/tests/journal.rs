@@ -1103,18 +1103,10 @@ fn work_state_clone_and_event_append() {
                 .unwrap();
         }
         let lines = store.journal_lines().unwrap();
-        let mut clones = Vec::with_capacity(SAMPLES as usize);
+        // Run submits first so a standalone clone and drop cannot prime
+        // the cache or allocator immediately before each measured submit.
         let mut submits = Vec::with_capacity(SAMPLES as usize);
         for at_ms in 1..=WARMUP + SAMPLES {
-            // Time the deep copy alone. Release both snapshots before submit
-            // so it pays the normal cost of dropping the previous state.
-            let current = store.snapshot();
-            let start = Instant::now();
-            let copy = black_box((*current).clone());
-            let clone_time = start.elapsed();
-            drop(copy);
-            drop(current);
-
             // A heartbeat changes the state without growing any map.
             let event = WorkEvent::LeaseRenewed {
                 item: "W-1".into(),
@@ -1126,12 +1118,23 @@ fn work_state_clone_and_event_append() {
             store.submit(event).unwrap();
             let submit_time = start.elapsed();
             if at_ms > WARMUP {
-                clones.push(clone_time);
                 submits.push(submit_time);
             }
         }
-        assert_eq!(store.snapshot().items.len() as u64, size);
+        let current = store.snapshot();
+        assert_eq!(current.items.len() as u64, size);
         assert_eq!(store.journal_lines(), Some(lines + WARMUP + SAMPLES));
+
+        let mut clones = Vec::with_capacity(SAMPLES as usize);
+        for sample in 1..=WARMUP + SAMPLES {
+            let start = Instant::now();
+            let copy = black_box((*current).clone());
+            let clone_time = start.elapsed();
+            drop(copy);
+            if sample > WARMUP {
+                clones.push(clone_time);
+            }
+        }
         drop(store);
         std::fs::remove_dir_all(&dir).unwrap();
 

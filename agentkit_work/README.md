@@ -1065,23 +1065,25 @@ cargo test --manifest-path agentkit_work/Cargo.toml --locked --release --test jo
 ```
 
 The [benchmark](tests/journal.rs) creates one project and one run with short item
-titles, empty descriptions, one running item and the rest pending. It times a
-deep `WorkState::clone` separately from one `WorkStore::submit(LeaseRenewed)`
-on the same state. The clone timer excludes snapshot acquisition and destruction.
+titles, empty descriptions, one running item and the rest pending. It first
+times individual `WorkStore::submit(LeaseRenewed)` calls, then times deep
+`WorkState::clone` calls on the final snapshot. Separate batches keep a
+standalone clone and drop from warming the cache and allocator before every
+submit. The clone timer excludes snapshot acquisition and destruction.
 Submit includes the clone, event application, JSONL write and flush, snapshot
 replacement and disposal of the old state. Each heartbeat updates the same item
 and lease, keeping the map sizes constant. Setup and event construction are
 outside the timers.
 
-Each run reports p50 and p95 after 50 warm-ups and 501 timed samples per size.
+Each batch has 50 warm-ups and 501 timed samples per size and reports p50 and p95.
 These are the ranges of medians and their per-run ratios across three release
 runs on Windows x86-64 with Rust 1.100.1.
 
 | Items | Clone (µs) | Journaled submit (µs) | Clone / submit |
 |---:|---:|---:|---:|
-| 10 | 3.4–3.5 | 9.8–11.1 | 32–35% |
-| 100 | 19.6–23.8 | 33.5–40.1 | 59–62% |
-| 1,000 | 203.7–262.2 | 300.7–376.0 | 67–82% |
+| 10 | 2.6–2.7 | 9.1–9.5 | 27.4–29.3% |
+| 100 | 23.9–35.2 | 38.1–38.3 | 62.7–92.1% |
+| 1,000 | 191.6–252.8 | 344.0–361.4 | 55.7–70.0% |
 
 At 1,000 items the median clone stayed below 1 ms, but exceeded half the
 median submit time in every run. That meets the proposed criterion for
