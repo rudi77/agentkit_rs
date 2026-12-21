@@ -1,53 +1,72 @@
-//! agentkit als **MCP-Server** — die Gegenrichtung zu [`crate::mcp`].
+//! Synchronous stdio MCP server, the counterpart to [`crate::mcp`].
 //!
-//! Stellt eine beliebige [`ToolRegistry`] über stdio-JSON-RPC (eine Nachricht je
-//! Zeile, wie der Client in `mcp.rs`) als MCP-Tools bereit. Damit kann ein
-//! anderer Agent — Claude Code, Cursor, ein zweites agentkit — agentkits
-//! Werkzeuge nutzen: den ganzen Coding-Agenten als ein Tool, den Wissensgraphen
-//! als gemeinsames Gedächtnis oder die Sandbox-Tools direkt. Welche Tools es
-//! sind, entscheidet der Aufrufer (`agentkit mcp-serve`); dieses Modul kennt
-//! nur das Protokoll.
-//!
-//! Synchron und sequenziell: eine Anfrage nach der anderen. Ein MCP-Client
-//! wartet ohnehin auf das Ergebnis seines Tool-Aufrufs, und ohne async-Runtime
-//! wäre Nebenläufigkeit hier Aufwand ohne Nutzer.
-//!
-//! **stdout gehört dem Protokoll.** Alles andere — Statusmeldungen, die Spur
-//! eines delegierten Agenten — muss auf stderr; eine einzige fremde Zeile auf
-//! stdout zerbricht die Verbindung.
+//! The caller selects the tools and, optionally, the skill documents to
+//! publish. Requests run one at a time. Only JSON-RPC messages belong on
+//! stdout, so diagnostics and delegated agent traces must go to stderr.
 
 use std::io::{BufRead, Write};
 
 use serde_json::{json, Value};
 
 use crate::jsonrpc::{self, error_msg, result_msg};
+use crate::skills::{body_after_frontmatter, SkillInfo, Skills};
 use crate::tools::{ToolEffect, ToolRegistry};
 
 /// Protokollversion, wenn der Client keine nennt.
 const DEFAULT_PROTOCOL: &str = "2025-06-18";
 
-/// Bedient MCP-Anfragen von `input`, bis der Client die Verbindung schließt
-/// (EOF). Antworten gehen zeilenweise nach `output`.
+/// Serve tools only until EOF or an I/O error.
 pub fn serve(
     registry: &ToolRegistry,
+    input: impl BufRead,
+    output: impl Write,
+    version: &str,
+) -> std::io::Result<()> {
+    serve_with_skills(registry, None, input, output, version)
+}
+
+/// With `Some(skills)`, publish a fixed snapshot as Markdown resources and
+/// user prompts until EOF or an I/O error. Unreadable and out-of-root files
+/// are skipped. With `None`, retain the tools-only contract of [`serve`].
+pub fn serve_with_skills(
+    registry: &ToolRegistry,
+    skills: Option<&Skills>,
     input: impl BufRead,
     mut output: impl Write,
     version: &str,
 ) -> std::io::Result<()> {
+    let catalog = skills.map(|skills| {
+        skills
+            .shared_documents()
+            .filter(|(info, _)| {
+                !info.name.trim().is_empty() && !matches!(info.name.as_str(), "." | "..")
+            })
+            .map(|(info, text)| Document {
+                uri: skill_uri(&info.name),
+                info,
+                text,
+            })
+            .collect::<Vec<_>>()
+    });
     for line in input.lines() {
         let line = line?;
         if line.trim().is_empty() {
             continue;
         }
-        if let Some(antwort) = handle_line(registry, &line, version) {
-            jsonrpc::write_line(&mut output, &antwort)?;
+        if let Some(reply) = handle_line(registry, catalog.as_deref(), &line, version) {
+            jsonrpc::write_line(&mut output, &reply)?;
         }
     }
     Ok(())
 }
 
-/// Eine Zeile → die Antwort (`None` für Benachrichtigungen ohne `id`).
-fn handle_line(registry: &ToolRegistry, line: &str, version: &str) -> Option<Value> {
+/// Notifications have no ID and never receive a response.
+fn handle_line(
+    registry: &ToolRegistry,
+    catalog: Option<&[Document]>,
+    line: &str,
+    version: &str,
+) -> Option<Value> {
     let msg: Value = match serde_json::from_str(line) {
         Ok(v) => v,
         Err(e) => {
@@ -58,28 +77,119 @@ fn handle_line(registry: &ToolRegistry, line: &str, version: &str) -> Option<Val
             ))
         }
     };
-    // Ohne `id` ist es eine Benachrichtigung (`notifications/initialized`,
-    // `notifications/cancelled`) — darauf wird nie geantwortet.
-    let id = msg.get("id")?.clone();
+    let id = msg.get("id")?;
     let params = &msg["params"];
-    let result = match msg["method"].as_str().unwrap_or("") {
-        "initialize" => json!({
+    let method = msg["method"].as_str().unwrap_or("");
+    let invalid = |message| Some(error_msg(id, -32602, message));
+    let result = match (method, catalog) {
+        ("initialize", _) => json!({
             "protocolVersion": params["protocolVersion"].as_str().unwrap_or(DEFAULT_PROTOCOL),
-            "capabilities": {"tools": {}},
+            "capabilities": if catalog.is_some() {
+                json!({"tools": {}, "resources": {}, "prompts": {}})
+            } else {
+                json!({"tools": {}})
+            },
             "serverInfo": {"name": "agentkit", "version": version},
         }),
-        "ping" => json!({}),
-        "tools/list" => json!({"tools": list_tools(registry)}),
-        "tools/call" => call_tool(registry, params),
-        other => {
+        ("ping", _) => json!({}),
+        ("tools/list", _) => json!({"tools": list_tools(registry)}),
+        ("tools/call", _) => call_tool(registry, params),
+        ("resources/list" | "resources/templates/list" | "prompts/list", Some(docs)) => {
+            if msg
+                .get("params")
+                .is_some_and(|p| !p.is_object() || p.get("cursor").is_some())
+            {
+                return invalid("Expected an object without a cursor");
+            }
+            match method {
+                "resources/list" => {
+                    json!({"resources": docs.iter().map(Document::resource).collect::<Vec<_>>()})
+                }
+                "prompts/list" => {
+                    json!({"prompts": docs.iter().map(Document::prompt).collect::<Vec<_>>()})
+                }
+                _ => json!({"resourceTemplates": []}),
+            }
+        }
+        ("resources/read", Some(docs)) => {
+            let Some(uri) = params["uri"].as_str().filter(|s| !s.trim().is_empty()) else {
+                return invalid("Expected a resource URI");
+            };
+            let Some(doc) = docs.iter().find(|d| d.uri == uri) else {
+                return Some(error_msg(id, -32002, "Resource not found"));
+            };
+            json!({"contents": [{"uri": uri, "mimeType": "text/markdown", "text": doc.text}]})
+        }
+        ("prompts/get", Some(docs)) => {
+            let Some(doc) = docs.iter().find(|d| params["name"] == d.info.name) else {
+                return invalid("Unknown prompt name");
+            };
+            match doc.render(params.get("arguments")) {
+                Ok(prompt) => prompt,
+                Err(message) => return invalid(message),
+            }
+        }
+        (other, _) => {
             return Some(error_msg(
-                &id,
+                id,
                 -32601,
                 &format!("unbekannte Methode '{other}'"),
             ))
         }
     };
-    Some(result_msg(&id, result))
+    Some(result_msg(id, result))
+}
+
+struct Document {
+    uri: String,
+    info: SkillInfo,
+    text: String,
+}
+
+// Encode the name as one URI segment. Lookups compare the published URI
+// verbatim, so client input never becomes a filesystem path.
+fn skill_uri(name: &str) -> String {
+    use std::fmt::Write;
+    let mut uri = String::from("agentkit://skills/");
+    for b in name.bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.' | b'~') {
+            uri.push(char::from(b));
+        } else {
+            write!(uri, "%{b:02X}").unwrap();
+        }
+    }
+    uri
+}
+
+impl Document {
+    fn resource(&self) -> Value {
+        json!({"uri": self.uri, "mimeType": "text/markdown",
+            "name": self.info.name, "description": self.info.description})
+    }
+
+    fn prompt(&self) -> Value {
+        let mut prompt = json!({"name": self.info.name, "description": self.info.description});
+        if body_after_frontmatter(&self.text).contains("$ARGUMENTS") {
+            prompt["arguments"] = json!([{"name": "arguments", "required": false}]);
+        }
+        prompt
+    }
+
+    fn render(&self, arguments: Option<&Value>) -> Result<Value, &'static str> {
+        let body = body_after_frontmatter(&self.text);
+        let argument = match arguments {
+            None => "",
+            Some(Value::Object(args)) if args.is_empty() => "",
+            Some(Value::Object(args)) if args.len() == 1 && body.contains("$ARGUMENTS") => args
+                .get("arguments")
+                .and_then(Value::as_str)
+                .ok_or("Expected a string named 'arguments'")?,
+            _ => return Err("Invalid prompt arguments"),
+        };
+        Ok(json!({"description": self.info.description, "messages": [{
+            "role": "user", "content": {"type": "text", "text": body.replace("$ARGUMENTS", argument)}
+        }]}))
+    }
 }
 
 /// Die Registry als MCP-Tool-Liste. Die deklarierte Wirkung wird zur

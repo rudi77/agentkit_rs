@@ -31,6 +31,15 @@ und Erklärung des Tools gehen in jedem Modellaufruf mit, auch wenn nie ein Schw
 LLM-Zugang) gibt es keinen Coding-Agenten und damit auch kein `swarm`-Tool — dieselbe
 Grenze gilt dort schon fürs `task`-Tool.
 
+## Sharing skills with an MCP client
+
+From the repository root, run `agentkit mcp-serve --expose-skills --skills agentkit_app/skills`
+to let a client read the bundled Markdown files and request their instructions
+as user prompts. Use `agentkit mcp-serve --help` for the server options.
+Only explicitly selected directories enter the catalog. Restart the server to
+pick up changes. See the [MCP server guide](../agent_framework_rs/docs/USER_MANUAL.md#agentkit-selbst-als-mcp-server)
+for the request format and the difference between sharing skills and exposing tools.
+
 ## Bauen, testen, installieren
 
 ```bash

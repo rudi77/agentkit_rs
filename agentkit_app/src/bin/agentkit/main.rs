@@ -150,6 +150,17 @@ fn main() -> std::io::Result<()> {
     );
     if !eigenes_help_verb {
         if let Some(pos) = meta_option_pos(&argv, "-h").or(meta_option_pos(&argv, "--help")) {
+            if argv.first().map(String::as_str) == Some("mcp-serve") {
+                println!(
+                    "Usage: agentkit mcp-serve [--expose-tools] [--expose-skills --skills DIR] [OPTIONS]\n\
+                     Serve the agentkit delegation tool over stdio.\n\
+                     --expose-tools   Also offer the agent's tools directly.\n\
+                     --expose-skills  Publish selected SKILL.md files as resources and prompts.\n\
+                     Select trusted directories with --skills (repeatable) or the profile's skills setting.\n\
+                     Restart to refresh the snapshot. See agentkit --help all for common options."
+                );
+                return Ok(());
+            }
             // Zweistufig: ohne Zusatz die Alltags-Optionen, mit `all` alles.
             // Die vollständige Liste hat über 70 Einträge — als erste Antwort
             // auf `--help` verdeckt sie die fünfzehn, die man täglich braucht.

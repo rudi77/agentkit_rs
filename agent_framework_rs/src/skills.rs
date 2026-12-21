@@ -286,14 +286,22 @@ impl Skills {
         Skills { dirs }
     }
 
-    /// Sammelt alle Skills über sämtliche Wurzelverzeichnisse, dedupliziert nach
-    /// Ordnername und nach aufgelöstem Skill-Namen (jeweils gewinnt das erste
-    /// Vorkommen).
-    fn discover(&self) -> Vec<DiscoveredSkill> {
+    /// The first occurrence wins for both folder and resolved skill name.
+    /// For publication, resolve links before reading so a linked directory or
+    /// SKILL.md cannot publish a file outside the selected root.
+    fn discover(&self, confined: bool) -> Vec<DiscoveredSkill> {
         let mut out = Vec::new();
         let mut seen_folders: HashSet<String> = HashSet::new();
         let mut seen_names: HashSet<String> = HashSet::new();
         for root in &self.dirs {
+            let boundary = if confined {
+                let Ok(path) = root.canonicalize() else {
+                    continue;
+                };
+                Some(path)
+            } else {
+                None
+            };
             let Ok(entries) = std::fs::read_dir(root) else {
                 continue;
             };
@@ -320,7 +328,20 @@ impl Skills {
                 if seen_folders.contains(&folder) {
                     continue;
                 }
-                let content = std::fs::read_to_string(&skill_md).unwrap_or_default();
+                let content = if let Some(root) = &boundary {
+                    let Ok(path) = skill_md.canonicalize() else {
+                        continue;
+                    };
+                    if !path.starts_with(root) {
+                        continue;
+                    }
+                    let Ok(text) = std::fs::read_to_string(path) else {
+                        continue;
+                    };
+                    text
+                } else {
+                    std::fs::read_to_string(&skill_md).unwrap_or_default()
+                };
                 let fm = parse_frontmatter(&content);
                 let name = frontmatter_get(&fm, "name").unwrap_or(&folder).to_string();
                 if seen_names.contains(&name) {
@@ -342,9 +363,22 @@ impl Skills {
         out
     }
 
-    /// Nur das Frontmatter jedes Skills — der schlanke Index.
+    /// Snapshot the original Markdown without expanding local directory paths.
+    pub(crate) fn shared_documents(&self) -> impl Iterator<Item = (SkillInfo, String)> {
+        self.discover(true).into_iter().map(|s| {
+            (
+                SkillInfo {
+                    name: s.name,
+                    description: s.description,
+                },
+                s.content,
+            )
+        })
+    }
+
+    /// Only the front matter of each skill.
     pub fn index(&self) -> Vec<SkillInfo> {
-        self.discover()
+        self.discover(false)
             .into_iter()
             .map(|s| SkillInfo {
                 name: s.name,
@@ -368,7 +402,7 @@ impl Skills {
     /// absoluten Pfad des Skill-Ordners (nicht des Skills-Wurzelverzeichnisses) und
     /// `$ARGUMENTS` durch `arguments` (leerer String, falls `None`).
     pub fn read_skill_with_arguments(&self, name: &str, arguments: Option<&str>) -> String {
-        for s in self.discover() {
+        for s in self.discover(false) {
             let folder = s.dir.file_name().and_then(|n| n.to_str()).unwrap_or("");
             if s.name == name || folder == name {
                 let dir_str = canonical_skill_dir(&s.dir);

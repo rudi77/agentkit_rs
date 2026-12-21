@@ -52,6 +52,12 @@ sonst:
 - **MCP prompts** (`src/mcp.rs`). Only the Rust client exposes `list_prompts`
   and `get_prompt`. Callers decide which server messages to use. Fetching a
   prompt never adds instructions to a conversation.
+- **Serving skills over MCP** (`src/mcp_server.rs`, Rust only).
+  `mcp_server::serve_with_skills` accepts a tool registry and an optional
+  `&Skills`. With a skill source, it snapshots Markdown resources and prompt
+  templates at startup. Existing callers of `serve` still offer tools only.
+  The executable opts in with
+  [`mcp-serve --expose-skills --skills DIR`](docs/USER_MANUAL.md#agentkit-selbst-als-mcp-server).
 - **MCP-Kommandos unter Windows über `PATHEXT`** (`src/mcp.rs`). `"command": "npx"`
   startet dort `npx.cmd`: ein Name ohne Endung wird wie in der Shell über `PATH` und
   `PATHEXT` gesucht (nur `.com`, `.exe`, `.bat`, `.cmd`; ein `PATH` im `env`-Block des
