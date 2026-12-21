@@ -2074,6 +2074,36 @@ impl AgentBuilder {
 mod tests {
     use super::*;
 
+    /// Serializes the tests that close the process-wide rate-limit gate: run
+    /// in parallel, one test's window disturbs the other's timing assertions.
+    static GATE_TESTS: Mutex<()> = Mutex::new(());
+
+    /// Held by a gate test. Waits for an open gate when taken and again when
+    /// dropped, so a window closed by a helper thread late in one test does
+    /// not reach the next one.
+    struct GateTestGuard(#[allow(dead_code)] std::sync::MutexGuard<'static, ()>);
+
+    fn wait_for_open_gate() {
+        while let Some(rest) = rate_limit_remaining() {
+            std::thread::sleep(rest);
+        }
+    }
+
+    impl Drop for GateTestGuard {
+        fn drop(&mut self) {
+            // Helper threads close the gate about 10 ms into a test; give a
+            // late one a moment before waiting the window out.
+            std::thread::sleep(Duration::from_millis(20));
+            wait_for_open_gate();
+        }
+    }
+
+    fn gate_tests_lock() -> GateTestGuard {
+        let guard = GATE_TESTS.lock().unwrap_or_else(|e| e.into_inner());
+        wait_for_open_gate();
+        GateTestGuard(guard)
+    }
+
     #[test]
     fn custom_tools_require_a_successful_check_after_a_write() {
         use crate::tools::VerificationRole;
@@ -2409,6 +2439,7 @@ mod tests {
     /// hier würde die übrigen Tests ausbremsen.
     #[test]
     fn rate_limit_sperre_waechst_nur() {
+        let _gate = gate_tests_lock();
         rate_limit_pause(50);
         let nach_50 = RATE_LIMIT_UNTIL_MS.load(Ordering::SeqCst);
         assert!(rate_limit_remaining().is_some_and(|d| d <= Duration::from_millis(50)));
@@ -2472,6 +2503,7 @@ mod tests {
     #[cfg(feature = "openai")]
     #[test]
     fn retry_request_shares_the_rate_limit_gate() {
+        let _gate = gate_tests_lock();
         // Closed by someone else before the first attempt.
         rate_limit_pause(60);
         let start = Instant::now();
@@ -2483,14 +2515,15 @@ mod tests {
             start.elapsed()
         );
 
-        // Closed by someone else while this request sleeps its 20 ms backoff.
+        // Closed by someone else while this request sleeps its 150 ms backoff.
+        // The long backoff leaves the helper thread room to be scheduled late.
         let mut sent: Vec<Instant> = Vec::new();
-        let result = retry_request(20, || {
+        let result = retry_request(150, || {
             sent.push(Instant::now());
             if sent.len() == 1 {
                 std::thread::spawn(|| {
                     std::thread::sleep(Duration::from_millis(10));
-                    rate_limit_pause(100);
+                    rate_limit_pause(300);
                 });
                 Err("HTTP 503: busy".to_string())
             } else {
@@ -2499,7 +2532,7 @@ mod tests {
         });
         assert_eq!(result.as_deref(), Ok("answer"));
         let gap = sent[1] - sent[0];
-        assert!(gap >= Duration::from_millis(100), "{gap:?}");
+        assert!(gap >= Duration::from_millis(250), "{gap:?}");
 
         // This request's own Retry-After is seen by another thread.
         let seen = std::thread::spawn(|| {
@@ -2543,10 +2576,11 @@ mod tests {
 
     /// The stream path re-checks the shared gate after its backoff, like
     /// `retry_request`: another agent closes the gate while this one sleeps its
-    /// 30 ms backoff, so the second attempt waits for the gate instead of
+    /// 150 ms backoff, so the second attempt waits for the gate instead of
     /// sending at once. Small window: the gate is process-wide.
     #[test]
     fn stream_with_retry_rechecks_the_gate_after_its_backoff() {
+        let _gate = gate_tests_lock();
         use crate::llm::Message;
 
         struct GateDuringBackoff {
@@ -2565,7 +2599,7 @@ mod tests {
                 if sent.len() == 1 {
                     std::thread::spawn(|| {
                         std::thread::sleep(Duration::from_millis(10));
-                        rate_limit_pause(100);
+                        rate_limit_pause(300);
                     });
                     return Err("HTTP 503: busy".to_string());
                 }
@@ -2577,12 +2611,12 @@ mod tests {
             sent: Mutex::new(Vec::new()),
             inner: crate::testing::FakeLlm::new(vec![vec![Chunk::text("answer")]]),
         });
-        let mut agent = Agent::builder(llm.clone()).retry_backoff_ms(30).build();
+        let mut agent = Agent::builder(llm.clone()).retry_backoff_ms(150).build();
 
         assert_eq!(agent.run("hi"), "answer");
         let sent = llm.sent.lock().unwrap();
         assert_eq!(sent.len(), 2);
         let gap = sent[1] - sent[0];
-        assert!(gap >= Duration::from_millis(100), "{gap:?}");
+        assert!(gap >= Duration::from_millis(250), "{gap:?}");
     }
 }
