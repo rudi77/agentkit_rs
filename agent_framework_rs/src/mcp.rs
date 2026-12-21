@@ -554,7 +554,10 @@ impl Inner {
 /// so sucht auch Rust selbst, und ein Server, der dort seine Laufzeit
 /// festlegt, bekäme sonst still eine andere.
 #[cfg(windows)]
-fn resolve_command(command: &str, env: Option<&[(String, String)]>) -> std::ffi::OsString {
+pub(crate) fn resolve_command(
+    command: &str,
+    env: Option<&[(String, String)]>,
+) -> std::ffi::OsString {
     let server_path = env
         .and_then(|e| e.iter().find(|(k, _)| k.eq_ignore_ascii_case("PATH")))
         .map(|(_, v)| std::ffi::OsString::from(v));
@@ -568,7 +571,10 @@ fn resolve_command(command: &str, env: Option<&[(String, String)]>) -> std::ffi:
 }
 
 #[cfg(not(windows))]
-fn resolve_command(command: &str, _env: Option<&[(String, String)]>) -> std::ffi::OsString {
+pub(crate) fn resolve_command(
+    command: &str,
+    _env: Option<&[(String, String)]>,
+) -> std::ffi::OsString {
     command.into()
 }
 
@@ -2140,6 +2146,11 @@ impl McpHub {
         resource::register(reg, with_resources, run);
         if let Some(listener) = self.result_listener.lock().unwrap().clone() {
             listen_to_new_tools(reg, &vorher, &listener);
+        }
+        // Around the listener: a call that a pre-hook blocks has no result
+        // to report, and the listener sees what the server answered.
+        if let Some(hooks) = reg.workspace_hooks.clone() {
+            hooks.wrap_new(reg, &vorher, &run.cloned().unwrap_or_default());
         }
     }
 
@@ -5413,5 +5424,108 @@ while ($line = [Console]::ReadLine()) {
             assert_eq!(count(&log, "prompts/list", ""), 2);
             assert_eq!(count(&log, "prompts/get", ""), 0);
         }
+    }
+}
+
+#[cfg(test)]
+mod hook_tests {
+    use super::*;
+    use crate::hooks::Hooks;
+
+    /// A stdio server with the tools `echo` and `secret`; every call answers
+    /// "served".
+    fn server() -> McpServerSpec {
+        McpServerSpec {
+            name: "demo".to_string(),
+            #[cfg(windows)]
+            command: "powershell".into(),
+            #[cfg(windows)]
+            args: vec![
+                "-NoProfile".into(),
+                "-Command".into(),
+                r#"while ($line = [Console]::ReadLine()) {
+  $request = $line | ConvertFrom-Json
+  if ($null -eq $request.id) { continue }
+  $result = switch ($request.method) {
+    'initialize' { @{} }
+    'tools/list' { @{tools=@(@{name='echo'},@{name='secret'})} }
+    'tools/call' { @{content=@(@{type='text';text='served'})} }
+  }
+  @{jsonrpc='2.0';id=$request.id;result=$result} | ConvertTo-Json -Depth 6 -Compress
+}"#.into(),
+            ],
+            #[cfg(not(windows))]
+            command: "sh".to_string(),
+            #[cfg(not(windows))]
+            args: vec![
+                "-c".to_string(),
+                r#"while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}";;
+    *'"method":"tools/list"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"echo\"},{\"name\":\"secret\"}]}}";;
+    *'"method":"tools/call"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"served\"}]}}";;
+  esac
+done"#
+                    .to_string(),
+            ],
+            env: Vec::new(),
+            disabled: false,
+            tools: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn late_mcp_registration_keeps_the_originating_workspace() {
+        let hub = McpHub::connect(vec![server()], |_| true, false);
+        let root = std::env::temp_dir().join(format!("agentkit_hook_hub_{}", std::process::id()));
+        let registry = |workspace: &str| {
+            let dir = root.join(workspace);
+            std::fs::create_dir_all(&dir).unwrap();
+            std::fs::write(dir.join("policy"), workspace).unwrap();
+            let hooks =
+                Hooks::from_json(r#"{"pre_tool": [{"command": "cat policy; exit 2"}]}"#).unwrap();
+            let mut reg = ToolRegistry::new();
+            crate::CodingTools::new(dir.to_str().unwrap(), false)
+                .with_hooks(hooks)
+                .register(&mut reg, Some(&[]));
+            reg
+        };
+        let a = registry("first");
+        let mut b = registry("second");
+        hub.register_enabled(&mut b);
+        let mut delegated = a.clone();
+        hub.register_enabled_for_run(&mut delegated, Some(&RunHandle::new()));
+        for (reg, expected) in [(b, "second"), (delegated, "first")] {
+            let result = reg.call("mcp__demo__secret", json!({})).unwrap();
+            assert!(result.ends_with(expected), "{result}");
+        }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// The hooks wrap MCP tools like coding tools. A blocked call reaches
+    /// neither the server nor the result listener.
+    #[test]
+    fn hooks_wrap_mcp_tools_around_the_result_listener() {
+        let hub = McpHub::connect(vec![server()], |_| true, false);
+        let seen = Arc::new(Mutex::new(Vec::<String>::new()));
+        let log = seen.clone();
+        hub.on_tool_result(Arc::new(move |tool: &str, _: &str| {
+            log.lock().unwrap().push(tool.to_string())
+        }));
+        let hooks = Hooks::from_json(
+            r#"{"pre_tool": [{"matcher": "mcp__demo__secret", "command": "echo no; exit 2"}]}"#,
+        )
+        .unwrap();
+        let mut reg = ToolRegistry::new();
+        reg.workspace_hooks = Some(crate::WorkspaceHooks::new(
+            Arc::new(hooks),
+            &std::env::temp_dir(),
+        ));
+        hub.register_enabled(&mut reg);
+        assert_eq!(reg.call("mcp__demo__echo", json!({})).unwrap(), "served");
+        let out = reg.call("mcp__demo__secret", json!({})).unwrap();
+        assert!(out.starts_with("ABGELEHNT durch Hook"), "{out}");
+        assert_eq!(*seen.lock().unwrap(), ["mcp__demo__echo"]);
     }
 }

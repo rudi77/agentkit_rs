@@ -35,20 +35,21 @@ mit write_file in eine Datei schreiben und dann ausführen (z. B. `python script
 #[cfg(not(windows))]
 const SHELL_HINT: &str = "\n\nrun_shell nutzt bash.";
 
-/// Variablen, die eine `.env` NICHT setzen darf.
+/// Variables a `.env` must NOT set.
 ///
-/// Die `.env` liegt im Arbeitsverzeichnis und gehört damit zum Projekt — auch
-/// zu einem fremden, gerade geklonten. Alles andere darf sie weiter setzen
-/// (Projekte nutzen sie für eigene Variablen, die `run_shell` erben soll); nur
-/// was agentkit selbst oder jeden Kindprozess dazu bringt, FREMDEN CODE zu
-/// starten oder eine Rückfrage zu überspringen, muss aus einer Quelle kommen,
-/// die der Anwender bewusst gesetzt hat:
+/// The `.env` lies in the working directory and so belongs to the project, also
+/// to a foreign one that was just cloned. It may keep setting everything else
+/// (projects use it for their own variables that `run_shell` should inherit);
+/// only what makes agentkit itself or any child process start FOREIGN CODE,
+/// skip a prompt or reach further must come from a source the user set on
+/// purpose:
 ///
-/// - agentkits Vertrauensanker: Hooks und Allowlist laufen ohne Rückfrage, das
-///   Konfigurationsverzeichnis (auch über `HOME`/`USERPROFILE`) bestimmt, woher
-///   `hooks.json`, `.mcp.json` und die Zugangsdaten kommen.
-/// - Variablen, über die Shell, Loader, Interpreter oder git beim Start ein
-///   Programm bzw. eine Bibliothek nachladen.
+/// - agentkit's trust anchors: hooks and the allowlist run without a prompt,
+///   the config directory (also through `HOME`/`USERPROFILE`) decides where
+///   `hooks.json`, `.mcp.json` and the credentials come from.
+/// - The `web_fetch` opt-in: web access is the user's decision.
+/// - Variables through which the shell, the loader, an interpreter or git load
+///   a program or library at start.
 const DOTENV_GESPERRT: &[&str] = &[
     "AGENTKIT_HOOKS",
     "AGENTKIT_ALLOW",
@@ -56,6 +57,7 @@ const DOTENV_GESPERRT: &[&str] = &[
     // Das Token eines ACP-Servers (`agentkit acp --listen`): käme es aus dem
     // Verzeichnis, in dem er startet, kennte es jeder, der dort schreiben darf.
     "AGENTKIT_ACP_TOKEN",
+    crate::coding::WEB_FETCH_ENV,
     "HOME",
     "USERPROFILE",
     "PATH",
@@ -280,16 +282,61 @@ pub struct ExtraToolCtx<'a> {
 /// `Arc` statt Referenz, damit [`crate::tui::TuiConfig`] ohne Lifetime auskommt.
 pub type ExtraTools = Arc<dyn Fn(&mut ToolRegistry, &ExtraToolCtx) + Send + Sync>;
 
-/// Opt-in for the background-shell tools (`shell_start`, `shell_output`,
-/// `shell_stop`): `AGENTKIT_BACKGROUND_SHELLS=1` (or `true`). Read from the
-/// environment like `AGENTKIT_HOOKS`, so every build path (CLI, TUI, work
-/// runner) behaves the same without a new flag. Off by default: the tool list
-/// the model sees stays unchanged.
-fn background_shells_enabled() -> bool {
-    matches!(
-        std::env::var("AGENTKIT_BACKGROUND_SHELLS").as_deref(),
-        Ok("1") | Ok("true")
+/// Keep optional schemas out of the model's default tool list across CLI,
+/// TUI and work runs.
+fn tool_enabled(variable: &str) -> bool {
+    matches!(std::env::var(variable).as_deref(), Ok("1") | Ok("true"))
+}
+
+/// Apply user settings shared by coding agents and work swarms. Configure
+/// built-ins before merging custom roles so their allowlists stay exact.
+pub fn coding_tools_and_roles(coding: CodingTools) -> (CodingTools, Vec<AgentRole>) {
+    let repo_map = tool_enabled("AGENTKIT_REPO_MAP");
+    let coding = coding
+        .with_hooks(crate::Hooks::from_env())
+        // A language server starts without approval, so only trust user config.
+        .with_lsp(crate::lsp::Lsp::from_user_config())
+        .with_repo_map(repo_map);
+    let mut roles = builtin_roles();
+    if repo_map {
+        for role in &mut roles {
+            if matches!(role.name.as_str(), "explorer" | "reviewer") {
+                if let Some(names) = &mut role.tools {
+                    names.push("repo_map".into());
+                }
+            }
+        }
+    }
+    (coding, roles)
+}
+
+/// Environment variable that turns off nested `AGENTS.md` loading (`0`,
+/// `false` or `off`); set it in the `env` block of `config.json` to make that
+/// permanent. On by default.
+pub const NESTED_INSTRUCTIONS_ENV: &str = "AGENTKIT_NESTED_INSTRUCTIONS";
+
+/// Load the `AGENTS.md` of a subdirectory when the agent first touches it?
+/// Read from the environment like [`tool_enabled`], so every
+/// build path behaves the same without a new flag.
+fn nested_instructions_enabled() -> bool {
+    nested_instructions_from(std::env::var(NESTED_INSTRUCTIONS_ENV).ok().as_deref())
+}
+
+fn nested_instructions_from(value: Option<&str>) -> bool {
+    !matches!(
+        value.map(|v| v.trim().to_ascii_lowercase()).as_deref(),
+        Some("0" | "false" | "off" | "no")
     )
+}
+
+/// Opt-in for the `web_fetch` tool (feature `web`): `AGENTKIT_WEB_FETCH=1`
+/// (or `true`), which `"web_fetch": true` in config.json also sets. Read from
+/// the environment like `AGENTKIT_BACKGROUND_SHELLS`, so every front end that
+/// builds its agent here behaves the same. Code that builds `CodingTools`
+/// itself (the swarm members) does not get the tool. Off by default: the tool
+/// reaches outside the machine.
+fn web_fetch_enabled() -> bool {
+    tool_enabled(crate::coding::WEB_FETCH_ENV)
 }
 
 /// Konfiguration des vollen Coding-Agenten (gemeinsam von CLI und TUI befüllt).
@@ -729,6 +776,11 @@ pub fn build_coding_agent(
         .project_instructions
         .then(|| load_project_instructions(cfg.workspace))
         .flatten();
+    let own_system = cfg.system.map(str::trim).filter(|s| !s.is_empty());
+    // Nested `AGENTS.md` files are prose like the workspace file's body, so
+    // they follow it: off with `--no-project-instructions` and under an own
+    // `--system`, which replaces that prose.
+    let nested = cfg.project_instructions && own_system.is_none() && nested_instructions_enabled();
 
     // Coding-Tools EINMAL bauen (legt den Workspace an) und an alles weiterreichen,
     // was eigene Registries erzeugt (`task`, `swarm`) — sonst bekäme jeder Pfad
@@ -748,11 +800,10 @@ pub fn build_coding_agent(
         )
         .with_protected_paths(cfg.protect_paths.to_vec())
         .with_read_roots(cfg.allow_read.to_vec())
-        // Aus der Umgebung statt aus `cfg`: so bekommt jeder Bauweg (CLI, TUI,
-        // Work-Runner) dieselben Hooks, ohne dass jeder sie durchreichen muss —
-        // dasselbe Muster wie `AGENTKIT_ALLOW`.
-        .with_hooks(crate::Hooks::from_env())
-        .with_background_shells(background_shells_enabled());
+        .with_background_shells(tool_enabled("AGENTKIT_BACKGROUND_SHELLS"))
+        .with_nested_instructions(nested)
+        .with_web_fetch(web_fetch_enabled());
+    let (coding, mut roles) = coding_tools_and_roles(coding);
     let mut tools = ToolRegistry::new();
     coding.register(&mut tools, None);
 
@@ -775,7 +826,7 @@ pub fn build_coding_agent(
     // an mehreren Stellen widersprachen, und niemand konnte mehr sagen, welche
     // Anweisung gerade gilt. Ein Prompt, den man nicht vollständig lesen kann,
     // ist nicht steuerbar.
-    let mut system = match cfg.system.map(str::trim).filter(|s| !s.is_empty()) {
+    let mut system = match own_system {
         Some(eigener) => eigener.to_string(),
         None => eingebauter_prompt(instr.as_ref(), cfg.subagents),
     };
@@ -817,11 +868,9 @@ pub fn build_coding_agent(
     // der Rest an die eingebauten `explorer`/`tester`/`reviewer` — das Modell
     // greift zu den Namen, die es kennt. Wer ein Team erzwingen will, muss die
     // Alternative wegnehmen können.
-    let mut roles = if cfg.agents_only && cfg.agents.is_some() {
-        Vec::new()
-    } else {
-        builtin_roles()
-    };
+    if cfg.agents_only && cfg.agents.is_some() {
+        roles.clear();
+    }
     // Mehrere Verzeichnisse mit `;` wie bei `--skills`; bei gleichem Rollennamen
     // gewinnt das später genannte (so mischt `merge_roles`).
     for dir in cfg.agents.into_iter().flat_map(|d| d.split(';')) {
@@ -891,6 +940,7 @@ pub fn build_coding_agent(
     // approval as `run_shell` (`-y` approves it, a headless run without it
     // keeps the server down).
     mcp.set_restart_approval(approve);
+    agent.hooks = agent.tools.workspace_hooks.clone();
     let mcp_base = attach_mcp_tools(&mut agent, &mcp, cfg.dry_run);
     (agent, plan, skills, roles, mcp_base, coding)
 }
@@ -899,6 +949,9 @@ pub fn build_coding_agent(
 /// Both demo and coding agents need the dry-run policy on their current tools,
 /// the saved base and the hub that can register new tools at runtime.
 pub fn attach_mcp_tools(agent: &mut Agent, hub: &McpHub, dry_run: bool) -> ToolRegistry {
+    if agent.tools.workspace_hooks.is_none() {
+        agent.tools.workspace_hooks = agent.hooks.clone();
+    }
     let mut base = hub.apply(agent);
     if dry_run {
         hub.enable_dry_run();
@@ -1297,65 +1350,105 @@ fn finish_report(segments: Vec<ContextSegment>, budget: usize, managed: bool) ->
     }
 }
 
-/// Report aus der `ShortTermMemory` (Standard-Pfad ohne ctxman).
-fn memory_report(agent: &Agent) -> ContextReport {
-    // Feste Anzeige-Reihenfolge; leere Abschnitte fliegen am Ende raus.
-    let labels = [
-        "System-Prompt",
-        "Verlaufs-Zusammenfassung",
-        "User-Nachrichten",
-        "Assistant-Antworten",
-        "Tool-Aufrufe",
-        "Tool-Ergebnisse",
-        "Sonstiges",
-    ];
-    let mut sections: Vec<ContextSegment> = labels
-        .iter()
-        .map(|l| ContextSegment {
-            label: l.to_string(),
-            tokens: 0,
-            count: 0,
-            note: None,
-        })
-        .collect();
-    let mut system_seen = false;
-    for m in &agent.memory.messages {
-        let role = m.get("role").and_then(Value::as_str).unwrap_or("");
-        let content = m.get("content").and_then(Value::as_str).unwrap_or("");
-        let tokens = count_tokens_text(content);
-        let mut add = |idx: usize, tokens: usize, n: usize| {
-            sections[idx].tokens += tokens;
-            sections[idx].count += n;
-        };
-        match role {
-            // Die erste System-Message ist der Prompt; jede weitere ist eine
-            // Compaction-Notiz ("Bisheriger Verlauf (komprimiert)").
-            "system" if !system_seen => {
-                system_seen = true;
-                add(0, tokens, 1);
-            }
-            "system" => add(1, tokens, 1),
-            "user" => add(2, tokens, 1),
-            "assistant" => {
-                if !content.is_empty() {
-                    add(3, tokens, 1);
+/// Section labels of the report without ctxman, in display order. The index
+/// of a label is its slot in [`HistoryTally`].
+const MEMORY_SECTIONS: [&str; 7] = [
+    "System-Prompt",
+    "Verlaufs-Zusammenfassung",
+    "User-Nachrichten",
+    "Assistant-Antworten",
+    "Tool-Aufrufe",
+    "Tool-Ergebnisse",
+    "Sonstiges",
+];
+
+/// Token and entry counts per section of a `ShortTermMemory` history, summed
+/// message by message.
+///
+/// Counting is the expensive part of the report without ctxman: it reads
+/// every message. The per-step context record keeps one tally per agent and
+/// only adds the messages that are new since the last record (see
+/// `Agent::context_snapshot_event`), so the record no longer costs a pass over
+/// the whole history in every step (measured in #313, `bench snapshot`).
+#[derive(Default)]
+pub(crate) struct HistoryTally {
+    /// `(tokens, count)` per [`MEMORY_SECTIONS`] slot.
+    sections: [(usize, usize); MEMORY_SECTIONS.len()],
+    /// The first system message is the prompt; every later one is a
+    /// compaction note ("Bisheriger Verlauf (komprimiert)").
+    system_seen: bool,
+}
+
+impl HistoryTally {
+    /// Adds `messages` to the counts. The messages must follow the ones
+    /// already counted, in history order.
+    pub(crate) fn add(&mut self, messages: &[Value]) {
+        for m in messages {
+            let role = m.get("role").and_then(Value::as_str).unwrap_or("");
+            let content = m.get("content").and_then(Value::as_str).unwrap_or("");
+            let tokens = count_tokens_text(content);
+            let mut add = |idx: usize, tokens: usize, n: usize| {
+                self.sections[idx].0 += tokens;
+                self.sections[idx].1 += n;
+            };
+            match role {
+                "system" if !self.system_seen => {
+                    self.system_seen = true;
+                    add(0, tokens, 1);
                 }
-                if let Some(tc) = m.get("tool_calls") {
-                    let n = tc.as_array().map_or(0, Vec::len);
-                    add(4, count_tokens_text(&tc.to_string()), n);
+                "system" => add(1, tokens, 1),
+                "user" => add(2, tokens, 1),
+                "assistant" => {
+                    if !content.is_empty() {
+                        add(3, tokens, 1);
+                    }
+                    if let Some(tc) = m.get("tool_calls") {
+                        let n = tc.as_array().map_or(0, Vec::len);
+                        add(4, count_tokens_text(&tc.to_string()), n);
+                    }
                 }
+                "tool" => add(5, tokens, 1),
+                _ => add(6, tokens, 1),
             }
-            "tool" => add(5, tokens, 1),
-            _ => add(6, tokens, 1),
         }
     }
-    // Tool-Schemas direkt hinter dem System-Prompt einsortieren.
+}
+
+/// Report from the `ShortTermMemory` (default path without ctxman).
+fn memory_report(agent: &Agent) -> ContextReport {
+    let mut tally = HistoryTally::default();
+    tally.add(&agent.memory.messages);
+    memory_report_from(agent, &tally)
+}
+
+/// The report of `agent` without ctxman, from counts over its whole history.
+fn memory_report_from(agent: &Agent, tally: &HistoryTally) -> ContextReport {
+    let mut sections =
+        MEMORY_SECTIONS
+            .iter()
+            .zip(tally.sections)
+            .map(|(label, (tokens, count))| ContextSegment {
+                label: label.to_string(),
+                tokens,
+                count,
+                note: None,
+            });
+    // Tool schemas go right after the system prompt; empty sections are left out.
     let mut segments: Vec<ContextSegment> = Vec::new();
-    let mut rest = sections.into_iter();
-    segments.extend(rest.next().filter(|s| s.count > 0));
+    segments.extend(sections.next().filter(|s| s.count > 0));
     segments.extend(schema_segment(agent));
-    segments.extend(rest.filter(|s| s.count > 0));
+    segments.extend(sections.filter(|s| s.count > 0));
     finish_report(segments, agent.token_budget, false)
+}
+
+/// [`context_report`] for the per-step context record: without ctxman it takes
+/// the counts from `tally`, which must cover the whole current history.
+pub(crate) fn context_report_counted(agent: &Agent, tally: &HistoryTally) -> ContextReport {
+    #[cfg(feature = "ctxman")]
+    if let Some(ctx) = &agent.context {
+        return ctxman_report(agent, ctx);
+    }
+    memory_report_from(agent, tally)
 }
 
 /// Report aus den ctxman-Segmenten (Feature `ctxman`, `--ctx`).
@@ -1538,6 +1631,14 @@ mod tests {
         );
     }
 
+    /// A project's `.env` cannot switch on `web_fetch`.
+    #[test]
+    fn dotenv_cannot_switch_on_web_fetch() {
+        let (setzen, gesperrt) = parse_dotenv("AGENTKIT_WEB_FETCH=1\nOTHER=1\n");
+        assert_eq!(gesperrt, ["AGENTKIT_WEB_FETCH"]);
+        assert_eq!(setzen, [("OTHER".to_string(), "1".to_string())]);
+    }
+
     /// #57: `allow` aus der Projekt-`AGENTS.md` gilt nur, wenn genau diese
     /// Liste für genau diesen Workspace bestätigt ist. `deny` und das `allow`
     /// der persönlichen Datei gelten immer.
@@ -1661,5 +1762,16 @@ mod tests {
         // A workspace that does not exist is an error, not a panic.
         assert!(init_project_instructions(dir.join("gone").to_str().unwrap()).is_err());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Nested `AGENTS.md` is on unless the variable says off.
+    #[test]
+    fn nested_instructions_are_on_unless_turned_off() {
+        for on in [None, Some(""), Some("1"), Some("true"), Some("yes")] {
+            assert!(nested_instructions_from(on), "{on:?}");
+        }
+        for off in ["0", "false", "off", "no", " OFF ", "False"] {
+            assert!(!nested_instructions_from(Some(off)), "{off:?}");
+        }
     }
 }

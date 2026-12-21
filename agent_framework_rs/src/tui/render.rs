@@ -20,6 +20,7 @@ use super::autocomplete::{AutocompletePopup, PopupKind};
 use super::input::{input_avail, InputLayout, INPUT_PREFIX_W};
 use super::markdown::{note_line, render_diff_lines, welcome_lines};
 use super::theme::{bold, fg, SPINNER, USAGE_TIPS};
+use super::transcript::{row_ends, visible};
 use super::{fmt_dauer, App, Overlay, AKTIV_MAX};
 
 /// Maximale sichtbare Zeilen im schwebenden Autocomplete-Popup.
@@ -214,80 +215,53 @@ fn draw_header(app: &App, f: &mut Frame, area: Rect) {
 
 // ----------------------------------------------------------------- Transcript
 
-/// Welcome banner (if shown) plus the transcript (or the detail view) as owned lines.
-fn transcript_lines(app: &App, inner_w: u16) -> Vec<Line<'static>> {
-    let t = &app.theme;
-    let mut all_lines: Vec<Line<'static>> = Vec::new();
-    if app.show_welcome {
-        let mode_lbl = app.mode_short_label();
-        all_lines.extend(welcome_lines(
-            &app.model_label,
-            &app.workspace_short,
-            app.git_branch.as_deref(),
-            &mode_lbl,
-            inner_w,
-            app.hide_logo,
-            t,
-        ));
-        all_lines.push(Line::default());
+/// Welcome banner lines (empty when hidden), followed by an empty line.
+pub(super) fn banner_lines(app: &App, inner_w: u16) -> Vec<Line<'static>> {
+    if !app.show_welcome {
+        return Vec::new();
     }
+    let mode_lbl = app.mode_short_label();
+    let mut lines = welcome_lines(
+        &app.model_label,
+        &app.workspace_short,
+        app.git_branch.as_deref(),
+        &mode_lbl,
+        inner_w,
+        app.hide_logo,
+        &app.theme,
+    );
+    lines.push(Line::default());
+    lines
+}
 
+/// The visible part of the transcript: the lines that cover the viewport, the
+/// rows of the first of them above the viewport, and the largest scroll offset.
+pub(super) struct TranscriptView {
+    pub lines: Vec<Line<'static>>,
+    pub offset: u16,
+    pub max_scroll: usize,
+}
+
+/// Clamps `app.scroll` to the welcome banner plus the transcript (or the
+/// detail view) wrapped at `inner_w` and returns the lines that cover the
+/// `inner_h` rows from there.
+///
+/// Only new or changed transcript lines are wrapped, and only the visible
+/// lines are cloned and rendered (#314): a frame no longer costs time in
+/// proportion to the whole scrollback, which is kept in full.
+pub(super) fn transcript_view(app: &mut App, inner_w: u16, inner_h: u16) -> TranscriptView {
+    let banner = banner_lines(app, inner_w);
+    let banner_ends = row_ends(&banner, inner_w);
+    let banner_rows = banner_ends.last().copied().unwrap_or(0);
     let source = if app.details {
-        &app.detail_lines
+        &mut app.detail_lines
     } else {
-        &app.lines
+        &mut app.lines
     };
-    all_lines.extend(source.iter().cloned());
-    all_lines
-}
-
-/// Leading whole lines that can be dropped so the remaining scroll offset is at
-/// most `limit`: `(lines to skip, remaining offset)`. Only needed past `limit`
-/// wrapped rows; a line wraps independently of its neighbours, so skipping whole
-/// lines leaves the visible rows unchanged. A single line taller than the
-/// remaining offset is kept (offset clamped).
-fn skip_hidden_lines(
-    lines: &[Line<'static>],
-    width: u16,
-    scroll: usize,
-    limit: u16,
-) -> (usize, u16) {
-    let mut remaining = scroll;
-    let mut skip = 0;
-    for line in lines {
-        if remaining <= usize::from(limit) {
-            break;
-        }
-        let rows = Paragraph::new(line.clone())
-            .wrap(Wrap { trim: false })
-            .line_count(width);
-        if rows > remaining {
-            break;
-        }
-        remaining -= rows;
-        skip += 1;
-    }
-    (
-        skip,
-        u16::try_from(remaining).map_or(limit, |r| r.min(limit)),
-    )
-}
-
-fn draw_transcript(app: &mut App, f: &mut Frame, area: Rect) {
-    let t = &app.theme;
-    // 1 Spalte rechts für die dezente Scrollbar reservieren.
-    let content_area = Rect {
-        width: area.width.saturating_sub(1).max(1),
-        ..area
-    };
-    let inner_w = content_area.width;
-    let inner_h = content_area.height as usize;
-
-    let all_lines = transcript_lines(app, inner_w);
-    let transcript = Paragraph::new(Text::from(all_lines)).wrap(Wrap { trim: false });
-    let total_rows = transcript.line_count(inner_w);
-    let max_scroll = total_rows.saturating_sub(inner_h);
-    app.last_viewport_h = inner_h.max(1);
+    let total_rows = banner_rows + source.layout(inner_w).last().copied().unwrap_or(0);
+    let height = usize::from(inner_h);
+    let max_scroll = total_rows.saturating_sub(height);
+    app.last_viewport_h = height.max(1);
     app.scroll = if app.follow {
         max_scroll
     } else {
@@ -297,23 +271,50 @@ fn draw_transcript(app: &mut App, f: &mut Frame, area: Rect) {
         app.follow = true;
     }
 
-    // Ratatui keeps the scroll offset and its row counter in `u16`, and the
-    // counter runs up to offset + height. `as u16` would wrap past 65535 rows and
-    // show the wrong part of a very long transcript, so beyond the limit the
-    // leading lines that are scrolled out of view are dropped instead.
-    let limit = u16::MAX - content_area.height;
-    match u16::try_from(app.scroll) {
-        Ok(scroll) if scroll <= limit => {
-            f.render_widget(transcript.scroll((scroll, 0)), content_area);
-        }
-        _ => {
-            let mut tail = transcript_lines(app, inner_w);
-            let (skip, scroll) = skip_hidden_lines(&tail, inner_w, app.scroll, limit);
-            tail.drain(..skip);
-            let window = Paragraph::new(Text::from(tail)).wrap(Wrap { trim: false });
-            f.render_widget(window.scroll((scroll, 0)), content_area);
-        }
+    let (from, to) = (app.scroll, app.scroll + height);
+    let source = if app.details {
+        &app.detail_lines
+    } else {
+        &app.lines
+    };
+    let (b_start, b_offset, b_end) = visible(&banner_ends, from, to);
+    let (t_start, t_offset, t_end) = visible(
+        source.ends(),
+        from.saturating_sub(banner_rows),
+        to.saturating_sub(banner_rows),
+    );
+    let offset = if b_start < b_end { b_offset } else { t_offset };
+    let mut lines = banner;
+    lines.truncate(b_end);
+    lines.drain(..b_start);
+    lines.extend(source[t_start..t_end].iter().cloned());
+    // Ratatui keeps the scroll offset and its row counter (up to offset +
+    // height) in `u16`. The offset lies within the first visible line, so it
+    // only overflows for one line taller than 65535 rows; that line then
+    // shows from a clamped row.
+    let limit = u16::MAX - inner_h;
+    TranscriptView {
+        lines,
+        offset: u16::try_from(offset).map_or(limit, |o| o.min(limit)),
+        max_scroll,
     }
+}
+
+fn draw_transcript(app: &mut App, f: &mut Frame, area: Rect) {
+    // 1 Spalte rechts für die dezente Scrollbar reservieren.
+    let content_area = Rect {
+        width: area.width.saturating_sub(1).max(1),
+        ..area
+    };
+    let view = transcript_view(app, content_area.width, content_area.height);
+    let max_scroll = view.max_scroll;
+    f.render_widget(
+        Paragraph::new(Text::from(view.lines))
+            .wrap(Wrap { trim: false })
+            .scroll((view.offset, 0)),
+        content_area,
+    );
+    let t = &app.theme;
 
     // Dezente Scrollbar nur wenn der Inhalt höher als der Viewport ist.
     if max_scroll > 0 && area.width >= 4 {
@@ -1112,7 +1113,7 @@ fn draw_help_modal(
         ),
         row(
             "Ctrl+O / F3",
-            "Kompakten ↔ ausführlichen Tool-Verlauf umschalten",
+            "Show or hide tool details and model thinking",
         ),
         row("Ctrl+R / /diff", "Farbige Git-Diff-Ansicht öffnen"),
         row("Ctrl+P", "Befehls-Palette (Slash-Popup) öffnen"),

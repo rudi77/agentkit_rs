@@ -252,6 +252,12 @@ impl Renderer {
             return;
         }
         if let EventData::Structured { kind, payload } = &ev.data {
+            if kind == agentkit::MODEL_FALLBACK {
+                if let Some(line) = agentkit::model_fallback_line(payload) {
+                    eprintln!("[INFO] {line}");
+                }
+                return;
+            }
             if kind == agentkit::CONNECT_RETRY {
                 // Also in quiet mode: a run that stays silent for minutes looks
                 // hung. Always stderr, so stdout stays clean.
