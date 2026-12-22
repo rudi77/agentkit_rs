@@ -17,6 +17,7 @@ pub use policy::{
     parse_duration, CompactionConfig, KindPolicy, PolicyConfig, PromotionConfig,
     PromotionSinkConfig, RetentionConfig, Watermarks,
 };
+pub(crate) use segment::reference_hint;
 pub use segment::{Segment, SegmentDraft};
 pub use session::Session;
 pub use watermark::WatermarkLevel;

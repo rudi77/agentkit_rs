@@ -111,11 +111,12 @@ sonst:
   sowie Reset, Rewind, Übernahme, Verdichten und Speichern laufen über die borgende Sicht
   `Verlauf`, die beide zugleich bedient. Die `#[cfg(feature = "ctxman")]`-Weichen stehen
   damit dort statt im Loop; `Agent::memory` und `Agent::context` bleiben öffentlich.
-- **Zwei Nähte zum Mitlesen und Abschließen.** `McpHub::on_tool_result` meldet jedes
-  erfolgreiche MCP-Tool-Ergebnis an einen Zuhörer — MCP-Tools kommen nach den
-  Frontend-Tools in die Registry und werden bei jedem Umschalten neu eingeklinkt, an
-  der Registry kann man sie also nicht abhören. `Agent::on_session_end` ruft das
-  ACP-Frontend, wenn der Editor die Verbindung schließt; der Kern selbst ruft es nie.
+- **Two seams for listening and closing.** `CodingTools::on_mcp_tool_result` reports the
+  successful MCP tool results of one agent and its delegates to a listener. MCP tools join
+  the registry after the frontend's tools and again on every toggle, so the registry is no
+  place to listen. `McpHub::on_tool_result` does the same for the whole hub, but only for
+  agents without a listener of their own. The ACP frontend calls `Agent::on_session_end`
+  when the editor closes the connection; the core itself never calls it.
 - **`FactListener` — Fakten des Kontext-Managements an einen zweiten Empfänger.**
   `ManagedContext::set_fact_listener` meldet jeden promoteten Fakt zusätzlich zur
   Fakten-Datei weiter. Der Kern weiß nicht, wohin (die Executable: in den Graphen).
@@ -139,31 +140,33 @@ sonst:
 - **PLAN-Event trägt strukturierte Daten.** Statt eines vorgerenderten Strings
   überträgt `EventData::Plan` die Schrittliste (`Vec<Step>`); das jeweilige Frontend
   rendert sie selbst (CLI mehrzeilig, TUI einzeilig) via `render_steps`.
-- **Abbruch greift auch in die Tool-Ausführung.** Das Python-Original prüft das
-  `threading.Event` nur zwischen den Loop-Schritten. Hier bricht der Stop-Knopf
-  zusätzlich einen LAUFENDEN `run_shell`/`git`-Kindprozess sofort ab
-  (`run_with_timeout` pollt den Cancel und beendet unter Unix die ganze Prozessgruppe
-  des Kinds, also auch dessen eigene Kinder; unter Windows nur den direkten
-  Kindprozess) und überspringt nach
-  dem Abbruch noch ausstehende Tool-Aufrufe mit einem weichen `ERROR: abgebrochen.`
-  (jede `tool_call`-id behält so ihr Ergebnis). Dasselbe gilt für einen Abbruch
-  mitten im Stream: der schon gestreamte Text bleibt im Verlauf, ein Tool-Aufruf mit
-  abgeschnittenen Argumenten fällt weg, ein vollständiger, aber nicht mehr ausgeführter
-  bekommt `(abgebrochen — kein Ergebnis geliefert)` — sonst lehnte der Provider jede
-  Folgeanfrage der Sitzung mit HTTP 400 ab. Den Abbruch melden vier Stellen im Loop
-  (vor einem Schritt, mitten im Stream, beim Warten auf Hintergrund-Sub-Agenten, vor
-  einem Tool-Aufruf); das `cancelled`-Ereignis und den Sentinel `(abgebrochen)` baut
-  dabei nur `Agent::abbrechen`. Die drei Sentinels stehen als Konstanten in
-  `src/agent.rs`; ihre Werte sind Vertrag mit Frontends, agentkit-swarm und agentkit-work.
+- **Cancellation reaches into tool execution.** The Python original checks its
+  `threading.Event` only between loop steps. Here the stop button also ends a RUNNING
+  `run_shell`/`git` child with its whole process tree at once (`run_with_timeout` polls the
+  cancel; details below, "Timeout and cancellation end the whole process tree") and skips
+  the tool calls still outstanding with a soft `ERROR: abgebrochen.`, so every `tool_call`
+  id keeps its result. The same holds for a cancellation in the middle of the stream: the
+  text already streamed stays in the history, a tool call with cut-off arguments is dropped,
+  a complete one that no longer ran gets `(abgebrochen — kein Ergebnis geliefert)`;
+  otherwise the provider would reject every further request of the session with HTTP 400.
+  Four places in the loop report the cancellation (before a step, mid-stream, while waiting
+  for background sub-agents, before a tool call); only `Agent::abbrechen` builds the
+  `cancelled` event and the sentinel `(abgebrochen)`. The three sentinels are constants in
+  `src/agent.rs`; their values are a contract with frontends, agentkit-swarm and
+  agentkit-work.
 - **Kindprozesse von Tools und Hooks erben kein stdin; Windows bevorzugt `pwsh`.**
   `run_with_timeout` setzt stdin auf null — im ACP-/MCP-Server-Modus wäre es sonst die
   Protokoll-Pipe (PowerShell wartet dort nach `-Command` auf ein EOF, das nie kommt).
   Unter Windows nutzt `shell_command` `pwsh` (PowerShell 7), falls auf dem PATH, sonst
   `powershell`, jeweils mit `-NoProfile -NonInteractive`. Kein Python-Pendant.
-- **Timeout und Abbruch beenden den ganzen Prozessbaum, auch unter Windows.** Unter Unix
-  bekommt die Prozessgruppe des Kindes SIGKILL, unter Windows läuft vor `Child::kill` ein
-  `taskkill /T /F` — sonst lief ein Build unter der beendeten PowerShell weiter. Beides ohne
-  Abhängigkeit; ein Enkel, dessen Elternprozess schon beendet ist, entgeht `taskkill /T`.
+- **Timeout and cancellation end the whole process tree, on Windows too.** On Unix the child's
+  process group gets SIGKILL. On Windows a foreground command runs in the same kind of Job
+  Object as a background shell (`src/child_process.rs`), so closing the job ends every
+  descendant, including one whose parent already exited, and so does a forced exit of agentkit.
+  A command that ends regularly releases its job first: a server it left running stays alive.
+  If the job cannot be set up, `taskkill /T /F` ends the tree as before; when that fails, the
+  tool result and a warning to the user say that processes may still be running. No
+  dependency for either.
 - **Suche überspringt mehr Ordner und ist abbrechbar.** Die Ignore-Liste von `glob_files`/`grep`
   enthält zusätzlich `target`, `.codegraph` und `.claude/worktrees` (Repo-Kopien paralleler
   Sessions; `.claude` selbst bleibt durchsuchbar) — ein `grep **/*` über GB an Build-Artefakten
@@ -418,7 +421,8 @@ sonst:
   via temp file + rename. `binding.json` records workspace and session (another
   workspace's directory is not loaded; purge and orphan sweep find directories by it),
   an OS file lock (`File::try_lock`) keeps a second process out. Each entry stores a
-  length + FNV-1a fingerprint of the file after the edit; `/undo` of a stored entry
+  length + FNV-1a fingerprint of the file after the edit; files `post_tool` hooks rework afterwards are
+  recorded again. `/undo` of a stored entry
   refuses when the file changed since and removes the entry only after the restore
   worked. In memory nothing of that applies, the behaviour is unchanged. The in-memory
   stack stays the authority: the store follows its pushes, pops and trims, so the limits
@@ -466,7 +470,14 @@ sonst:
   a file that does not fit comes with the next call that reaches it. "Once" means once per
   conversation of one agent (registry): a sub-agent has its own context and gets the note
   again, and `/clear`, a rewind or a compaction by the agent (`ToolRegistry::on_context_reset`)
-  shows it again. Not covered: ctxman evicting the result on its own. Graph evidence
+  shows it again. When ctxman externalizes, evicts or compacts single results on its own, only
+  the directories whose note came with those results are shown again (issue #379). The agent
+  remembers which call carried which note (`tools::track_carrier`); the text of a result never
+  decides. A full `read_file` of the `AGENTS.md` itself is a carrier too. A directory
+  counts as seen from the next model step on: several writes of one response into a new
+  directory are all refused (issue #421). Per directory and user turn, writes are refused in
+  at most one model step: if the note is needed again later in the turn, the write runs and
+  the note comes with its result, so a small context cannot block it. Graph evidence
   (`agentkit_graph`) attributes only the file content to the file read, never the appended
   note (`without_nested_instructions`). `AGENTKIT_NESTED_INSTRUCTIONS=0` (or
   `false`/`off`/`no`, also via the `env` block of `config.json`) turns it off — an
@@ -548,14 +559,25 @@ sonst:
   sind also austauschbar. **Skripte legen nichts an**: weder `-p` noch `--repl` mit
   gepiptem stdin (die Benchmark-Pipeline ruft agentkit tausendfach auf). Aufgeräumt wird
   nicht automatisch — der Verlauf soll nicht hinter dem Rücken verschwinden.
-- **Read-only git-Tools** (`git_status`, `git_diff`, `git_log`, `git_show` in `src/coding.rs`,
-  kein Python-Pendant). Workspace-gebunden, ohne Approval (nur lesende Subkommandos,
-  strukturierte Argumente statt Shell-Strings — Refs/Pfade, die wie Optionen aussehen,
-  werden abgelehnt). Weil sie ohne Rückfrage laufen, startet git dabei nichts aus der
-  Repo-Konfiguration (`core.fsmonitor`, Pager, externe Diff-/Textconv-Treiber sind
-  abgeschaltet), und `write_file`/`edit_file` schreiben nicht unter `.git/`. Teil von `READ_ONLY_TOOLS`, damit die `reviewer`-/`explorer`-Rollen
-  Diffs und Historie sehen, ohne `run_shell`-Freigaben zu brauchen. Grundlage des
-  PR-Review-Beispiels (`examples/pr_review`).
+- **Read-only git tools** (`git_status`, `git_diff`, `git_log`, `git_show` in `src/coding.rs`,
+  no Python counterpart). Bound to the workspace, no approval (only reading subcommands,
+  structured arguments instead of shell strings; refs/paths that look like options are
+  refused). Because they run without asking, the repository's own configuration cannot
+  choose a program Git starts, no remote is contacted (an object only a remote has is an
+  error), and Git changes no content in the repository. `GIT_CONFIG`, `GIT_CONFIG_GLOBAL` and
+  `GIT_CONFIG_SYSTEM` are ignored. With `--sandbox` they have the same
+  write limit as `run_shell`. Consequences: content filters defined in the repository's
+  configuration are off, those in the user's stay on; changes inside a submodule show only
+  with `dir` set to it; a file whose timestamp alone changed may appear in `git_diff`
+  without content; bare repositories are refused. The user's and system's Git configuration
+  is trusted. Needs Git 2.26, older versions get an error. `write_file`/`edit_file` do not
+  write below `.git/`. Inherited `GIT_DIR`,
+  `GIT_WORK_TREE` and the other repository-location variables (an agent started from a Git
+  hook) are dropped, so they report on the repository the workspace belongs to; if the
+  workspace is a folder inside a larger repository, that includes changes outside the
+  folder. `git_command` does the same for the other Git calls of the crates. Part of `READ_ONLY_TOOLS`, so
+  the `reviewer`/`explorer` roles see diffs and history without `run_shell` approvals. Basis
+  of the PR review example (`examples/pr_review`).
 - **Invalid UTF-8** (`src/coding.rs`). Unlike Python's lossy reads, `read_file`
   (including line ranges) and `edit_file` both return a soft `ERROR:` for invalid
   UTF-8. This prevents a read and rewrite from silently replacing original bytes.
@@ -690,10 +712,10 @@ sonst:
   (`MAX_STREAM_ABRISSE`). Sub-agents and swarm members do not get the budget.
 - **Non-streaming `complete()` retries too** (OpenAI path and `AnthropicLlm`). Compaction,
   fact extraction and graph consolidation each make one blocking `complete()` call. It now
-  follows the stream path's rules (`agent::retry_request`): at most three attempts, only
+  follows the stream path's rules (`agent::retry_request_to`): at most three attempts, only
   errors `agent::wiederholbar` accepts, `Retry-After` over the doubled 500 ms backoff, the
-  process-wide rate-limit gate before every attempt and again after every pause, and a
-  `Retry-After` it receives closes the gate for all agents. No stop button and no connect
+  model's rate-limit gate before every attempt and again after every pause, and a
+  `Retry-After` it receives closes the gate for all agents on that model. No stop button and no connect
   budget: the callers block anyway. One attempt can contain more than one HTTP request,
   because a provider's own fallbacks run inside it (OpenAI path: after a matching 400,
   the request is repeated without reasoning or over the Responses API). A failed budget
@@ -793,6 +815,7 @@ sonst:
   Shell commands come from `~/.agentkit/hooks.json` or `--hooks FILE` (`AGENTKIT_HOOKS`).
   They run without approval, so agentkit never discovers them in a repository.
   Exit 2 blocks a `pre_tool` call or adds feedback to a `post_tool` result.
+  A `pre_tool` call whose arguments do not fit into an environment variable is refused.
   Each registry keeps its workspace hooks for MCP tools, including those registered by
   sub-agents and swarm members or added after a toggle. Graph tools use the same hooks.
   The CLI and TUI also install hooks in demo mode.
@@ -830,7 +853,7 @@ sonst:
   The table is shared by all clones of `CodingTools` (a sub-agent can poll its parent's
   server); when the last clone is dropped, still-running shells are killed. A hard
   `process::exit` (second Ctrl-C, `--timeout` watchdog) skips that, so each shell's tree is
-  also tied to a lifeline (`src/coding/shells/lifeline.rs`) that the operating system closes
+  also tied to a lifeline (`src/child_process.rs`) that the operating system closes
   on any exit: a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` on Windows (it also
   catches grandchildren whose parent already exited, which `taskkill /T` misses); on Unix a
   guard process that starts first, leads the process group the shell joins, ignores catchable
@@ -848,7 +871,10 @@ sonst:
   cannot set it) the coding tools add `web_fetch`: one GET of a public `http://`/`https://`
   URL, returned as text. It goes through the guardrails and the approval like `run_shell`, as
   the command `web_fetch <url>` (shell separators and `$<>` percent-encoded, so the approval
-  path sees one command with the program `web_fetch`), and is declared destructive, so
+  path sees one command with the program `web_fetch`; a callback learns the asking tool and the
+  plain URL from `ApprovalRequest::for_command`, which ACP uses to show a fetch instead of a
+  shell command; a shell program of the same name has the rule name `shell:web_fetch`, so
+  allowing one never allows the other), and is declared destructive, so
   `--dry-run` blocks it and read-only roles do not get it. SSRF guard: a custom ureq resolver
   drops every non-public address (loopback, private, link-local incl. cloud metadata, CGN,
   multicast, documentation and benchmark nets, IPv6 outside `2000::/3`, `2001::/23`,
@@ -869,7 +895,8 @@ sonst:
   marks it as untrusted external content. Non-UTF-8 bodies are decoded lossily.
 - **Write sandbox for shell commands** (`src/sandbox.rs`, feature `sandbox`, opt-in with
   `--sandbox` or `AGENTKIT_SANDBOX=1`, Linux only, no Python counterpart, #87). Landlock lets
-  the `run_shell` and background-shell children write only beneath the workspace, the
+  the `run_shell` and background-shell children (and the git children of the read-only
+  tools) write only beneath the workspace, the
   `--add-dir` directories, a private temp directory (`TMPDIR`, mode 0700, one per process) and
   `/dev/null`; reading and the network stay unrestricted, and ABI 3 does not handle mode, owner,
   timestamps or extended attributes. Each root is opened once (`O_PATH | O_NOFOLLOW`) when it
@@ -916,7 +943,13 @@ sonst:
   Each step starts with the primary. HTTP 429 or 529 while opening the stream,
   or a first stream error of kind `overloaded`, `overloaded_error`,
   `rate_limit_error` or `rate_limit_exceeded`, advances to the next model.
-  The shared rate-limit gate still applies. Each model gets its own stream
+  A `Retry-After` of up to 60 s closes the rate-limit gate of the model that sent it, for all agents
+  of the process; the next model answers at once. The next step starts with the primary
+  again and waits for the rest of its window. A longer `Retry-After` closes no gate. The
+  gate is kept per endpoint (without credentials and API version) and model or
+  deployment (`Llm::rate_limit_key`; models without a key share one). If your account puts
+  several models under one quota, a fallback can run into the same limit: its own 429
+  advances to the next model as well, only the last one waits for its window. Each model gets its own stream
   retry budget. The last model keeps the usual overload retry policy.
   `SwitchLlm` selects the primary and its alternatives together for the step.
   A call to `set` affects the next step, even if a retry is pending. Any
@@ -950,24 +983,25 @@ sonst:
   Platz; ein Merkspeicher wie bei Anthropic wäre Zustand ohne gemessenen Nutzen). Nur
   `openai`/`compatible`; die Azure-Deployment-URL (`--provider azure`) spricht nur Chat —
   mit `responses` bricht der Start mit Exit 3 ab statt still Chat zu senden.
-- **Gemessener Token-Verbrauch als Ereignis** (`Usage` in `src/llm.rs`, Ereignistyp
-  `token_usage`, kein Python-Pendant). Der Provider meldet am Stream-Ende, was ein Call
-  gekostet hat (OpenAI/Azure über `stream_options.include_usage`, Anthropic über
-  `message_delta`); `consume_stream` reicht das als EIN Ereignis je Call weiter. Damit
-  landet der Verbrauch ohne weitere Verdrahtung im Trace und in agentkit-viz (Summe je
-  Agent), im TUI (Titelzeile) und in der CLI (Bilanzzeile, `--token-limit N` bricht
-  kooperativ über den Stop-Knopf ab; `--usage-file DATEI` schreibt die Summe als JSON). Ein Ereignistyp statt `structured`, weil jedes
-  Frontend ihn auswertet. Bewusst **keine** Kostenschätzung in Geld: die bräuchte eine
-  Preistabelle, die beim nächsten Preisschritt falsch wäre. Non-streamed `complete()`
-  calls (compaction, fact extraction) count too: they go through
-  `Llm::complete_with_usage` (default: no usage, for models that report none), also for
-  a reply that ends in an error (content filter, refusal). The agent emits their usage
-  as the same `token_usage` event, in the step of the compaction; a `/compact` between
-  two runs is reported by the next run. The event does not tell them apart from stream
-  calls. `AgentEvent::model` (top-level field `model` in the NDJSON traces and
-  `--format stream-json`) names the model that used the tokens, so `--usage-file` can
-  list a compaction model (`--ctx-compaction-model`) or a fallback model on its own;
-  it is not part of `Usage`, which holds only counts that can be summed.
+- **Token usage events** (Rust only, `Usage` in `src/llm.rs`). At the end of a
+  stream, OpenAI and Azure report usage through `stream_options.include_usage`
+  and Anthropic through `message_delta`. `consume_stream` emits one `token_usage`
+  event per reported call. Traces, agentkit-viz, the TUI and the CLI use these
+  counts. `--token-limit N` requests a cooperative stop. The CLI reports tokens
+  without estimating costs because provider prices change.
+  Non-streamed `complete()` calls for compaction and fact extraction use
+  `Llm::complete_with_usage`. The agent emits any reported usage in the same step,
+  even for a failed reply such as a refusal. The next run reports a `/compact`
+  requested between runs.
+  `AgentEvent::model` (the top-level `model` field in NDJSON traces and
+  `--format stream-json`) identifies the model that used the tokens. This lets
+  `--usage-file` report separate totals for a compaction model
+  (`--ctx-compaction-model`) or a fallback model. `Usage` holds only counts.
+  Every `complete()` call also emits a `structured` event of kind `model_call`
+  (`events::MODEL_CALL`, payload `{"usage_reported": bool}`). This lets
+  `events::ModelCallCount` count calls toward agentkit-work's `max_model_calls`
+  even when a provider reports no usage. A step stopped before sending its
+  request emits `model_call_skipped` (`{"step": n}`).
 - **Tool and run timing** (Rust only). `AgentEvent::duration_ms` is an optional
   top-level field in both NDJSON traces and `--format stream-json`. A `tool_result`
   measures its own call, including failures, even when the agent publishes a batch
@@ -1777,7 +1811,9 @@ trying to start the URL as a program.
 The client does not support the legacy HTTP+SSE transport (`"type": "sse"`),
 the optional server-to-client `GET` stream, resuming a broken event stream
 (`Last-Event-ID`) or OAuth. Header values are sent as written (no
-environment expansion) and never printed. A URL server answers each request as one
+environment expansion) and never printed. `Mcp-Session-Id` and `MCP-Protocol-Version`
+belong to the transport: configured values are not sent, and agentkit warns about them
+at the start. A URL server answers each request as one
 JSON body or as an event stream. The client answers server requests on both
 transports the same way: `ping` with `{}`, every other request with `-32601` ("Method
 not found"); notifications are dropped. Over HTTP the answer to a request inside an
@@ -1834,6 +1870,12 @@ The request timeout covers time in the queue, the write and the reply.
 A request that times out while still queued is skipped. A write that has
 already started may finish after the caller times out.
 
+A stdio server does not get the Ctrl-C that stops the current turn: it runs in a process
+group of its own. When agentkit is killed or exits by force, the operating system ends the
+server too. Two exceptions: on Unix a process that left the group (`setsid`) lives on, and
+if the system refuses the tie (guard process or Job Object), the server starts without it
+and only sees the end of its stdin.
+
 When a stdio server exits or closes stdout, the next tool, resource or prompt
 request starts it again with the same command and a new handshake. The
 server's code may have changed since the start (an agent can
@@ -1841,10 +1883,18 @@ edit it), so it needs the same approval as `run_shell`: the approval prompt show
 command line, `-y` and the persistent allow list apply as for a shell command, and a
 headless run without either keeps the server down with an error. Library callers
 enable restarts with `MCPClient::set_restart_approval` or `McpHub::set_restart_approval`.
-`build_coding_agent` passes its `run_shell` approval. Without approval the server
-stays down. The old process is ended before the new one
-starts. At most three restarts per server and session, then the server stays down with
-an error naming it. A cancelled run does not wait for or start a restart. The call that
+`build_coding_agent` passes its `run_shell` approval. When several agents share one
+`McpHub` (the sessions of `agentkit acp`), the agent whose call needs the restart is
+asked, also for calls of its sub-agents and swarm members. The restart limit is shared by
+all of them, as they share the connection. A client registered with `MCPClient::register`
+is asked only through its own `set_restart_approval`. Without approval the server
+stays down. The old process and everything it started are ended before the new one
+starts, so a server behind `npx`, `uvx` or `sh -c` does not stay behind; the client waits
+up to 2 s for their end. Not covered: on Unix a process that left the process group
+(`setsid`), and, if the system refused to tie the server to agentkit, what a wrapper left
+running that has already exited. At most three restarts without a successful tool,
+resource or prompt call in between, then the server stays down with an
+error naming it. A cancelled run does not wait for or start a restart. The call that
 was running when the server died returns an error and is never repeated, since it may
 already have had an effect. The tool list stays as loaded at connect: a tool the
 restarted server no longer offers, or offers with other annotations (`readOnlyHint`,
@@ -1856,9 +1906,12 @@ A URL server (Streamable HTTP) signals an expired session with `404 Not Found`
 on a request that carried its `Mcp-Session-Id`. The next tool, resource or prompt
 request first runs a fresh `initialize` on the same URL with the same headers.
 The call that got the `404` returns an error and is never sent again. No
-approval is asked, since no local code runs. The bound (three new sessions per server
-and agentkit session), the fixed tool list and the cancel behaviour are those of a stdio
-restart; a run cancelled while the new session is negotiated sends no call. Any other
+approval is asked, since no local code runs. The bound (three new sessions without a
+successful call in between, so ended idle sessions do not add up), the fixed tool
+list and the cancel behaviour are those of a stdio restart; a run cancelled while the new session is negotiated sends no call. A stop
+during a call returns at once, as on stdio: the server gets `notifications/cancelled`
+and its late answer is dropped. While four stopped calls still wait for a server that does
+not answer, further calls to it are refused with an error. Any other
 HTTP error, also one that reaches a call in flight on the ended session, and a `404`
 without a session id, stays a plain error of that call. Redirects are still not
 followed, and errors carry only the status, never the URL or the server's error page.

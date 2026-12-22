@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::access::GraphAccess;
+use crate::error::GraphError;
 use crate::federation::{GraphFederation, USER_PREFIX};
 use crate::model::{Actor, ClaimStatus, GraphClaim, GraphLayer, GraphRevision};
 use crate::store::{GraphIndex, GraphOp, GraphStore};
@@ -99,6 +100,23 @@ fn io(e: std::io::Error) -> String {
     e.to_string()
 }
 
+/// The message of an error from the graph. It may quote text from a document,
+/// so it is escaped like every other graph text.
+fn graph_error(e: GraphError) -> String {
+    escape_controls(&e.to_string())
+}
+
+/// Prints one line that may contain text from the graph. That text may come
+/// from a model or an imported document, so it is shown escaped.
+fn print_line(out: &mut dyn Write, line: &str) -> Result<(), String> {
+    writeln!(out, "{}", escape_controls(line)).map_err(io)
+}
+
+/// The error for an ID that nothing in the graph has.
+fn missing(kind: &str, id: &str) -> String {
+    escape_controls(&format!("no {kind} '{}'", id.trim()))
+}
+
 fn user_dir<'a>(cli: &'a GraphCli) -> Result<&'a PathBuf, String> {
     cli.user_dir.as_ref().ok_or_else(|| {
         "kein Konfigurationsverzeichnis — es gibt keinen Ort für das Benutzer-Wissen".to_string()
@@ -113,7 +131,7 @@ fn store_for<'a>(cli: &GraphCli, id: &'a str) -> Result<(GraphStore, &'a str), S
         Some(local) => (user_dir(cli)?, local),
         None => (&cli.project_dir, id),
     };
-    let store = GraphStore::open_lazy(dir).map_err(|e| e.to_string())?;
+    let store = GraphStore::open_lazy(dir).map_err(graph_error)?;
     Ok((store, local))
 }
 
@@ -151,7 +169,7 @@ fn is_knowledge(claim: &GraphClaim) -> bool {
 }
 
 fn status(cli: &GraphCli, out: &mut dyn Write) -> Result<(), String> {
-    let project = GraphStore::open_read_only(&cli.project_dir).map_err(|e| e.to_string())?;
+    let project = GraphStore::open_read_only(&cli.project_dir).map_err(graph_error)?;
     let durable = project.claims().filter(|c| is_knowledge(c)).count();
     let working = project
         .claims()
@@ -171,7 +189,7 @@ fn status(cli: &GraphCli, out: &mut dyn Write) -> Result<(), String> {
     .map_err(io)?;
     match &cli.user_dir {
         Some(dir) => {
-            let user = GraphStore::open_read_only(dir).map_err(|e| e.to_string())?;
+            let user = GraphStore::open_read_only(dir).map_err(graph_error)?;
             writeln!(
                 out,
                 "Benutzer: {} — {} Aussagen",
@@ -190,10 +208,10 @@ fn list(cli: &GraphCli, user: bool, all: bool, out: &mut dyn Write) -> Result<()
     } else {
         (&cli.project_dir, "")
     };
-    let index = GraphStore::open_read_only(dir).map_err(|e| e.to_string())?;
+    let index = GraphStore::open_read_only(dir).map_err(graph_error)?;
     let mut shown = 0;
     for claim in index.claims().filter(|c| all || is_knowledge(c)) {
-        writeln!(out, "{}", claim_line(&index, claim, prefix)).map_err(io)?;
+        print_line(out, &claim_line(&index, claim, prefix))?;
         shown += 1;
     }
     if shown == 0 {
@@ -205,38 +223,37 @@ fn list(cli: &GraphCli, user: bool, all: bool, out: &mut dyn Write) -> Result<()
 fn show(id: &str, cli: &GraphCli, out: &mut dyn Write) -> Result<(), String> {
     let (store, local) = store_for(cli, id)?;
     let index = store.snapshot();
-    let claim = index
-        .claim(local)
-        .ok_or_else(|| format!("Aussage '{}' gibt es nicht", id.trim()))?;
+    let claim = index.claim(local).ok_or_else(|| missing("claim", id))?;
     let prefix = prefix_of(id);
-    writeln!(out, "{}", claim_line(&index, claim, prefix)).map_err(io)?;
-    writeln!(out, "  erzeugt von {}", claim.created_by).map_err(io)?;
+    print_line(out, &claim_line(&index, claim, prefix))?;
+    print_line(out, &format!("  created by {}", claim.created_by))?;
     if let Some(from) = &claim.promoted_from {
-        writeln!(out, "  befördert aus {from}").map_err(io)?;
+        print_line(out, &format!("  promoted from {from}"))?;
     }
     for v in &claim.verified {
-        writeln!(out, "  bestätigt von {}", v.by).map_err(io)?;
+        print_line(out, &format!("  bestätigt von {}", v.by))?;
     }
     if let Some(newer) = &claim.superseded_by {
-        writeln!(out, "  ersetzt durch {prefix}{newer}").map_err(io)?;
+        print_line(out, &format!("  superseded by {prefix}{newer}"))?;
     }
     if let Some(r) = &claim.retracted {
-        writeln!(out, "  zurückgezogen von {}: {}", r.by, r.reason).map_err(io)?;
+        print_line(out, &format!("  retracted by {}: {}", r.by, r.reason))?;
     }
     for source in claim.source_ids.iter().filter_map(|s| index.source(s)) {
-        writeln!(
+        print_line(
             out,
-            "  Quelle {prefix}{} ({}{}): {}",
-            source.id,
-            source.source_type,
-            source
-                .tool_call_id
-                .as_deref()
-                .map(|c| format!(", {c}"))
-                .unwrap_or_default(),
-            source.excerpt.as_deref().unwrap_or("—")
-        )
-        .map_err(io)?;
+            &format!(
+                "  Source {prefix}{} ({}{}): {}",
+                source.id,
+                source.source_type,
+                source
+                    .tool_call_id
+                    .as_deref()
+                    .map(|c| format!(", {c}"))
+                    .unwrap_or_default(),
+                source.excerpt.as_deref().unwrap_or("—")
+            ),
+        )?;
     }
     Ok(())
 }
@@ -259,7 +276,7 @@ fn forget(id: &str, dry_run: bool, cli: &mut GraphCli, out: &mut dyn Write) -> R
     let index = store.snapshot();
     let is_claim = index.claim(local).is_some();
     if !is_claim && index.entity(local).is_none() {
-        return Err(format!("no claim or entity '{}'", id.trim()));
+        return Err(missing("claim or entity", id));
     }
     let edit = |index: &GraphIndex, revision: GraphRevision| {
         if is_claim {
@@ -268,7 +285,7 @@ fn forget(id: &str, dry_run: bool, cli: &mut GraphCli, out: &mut dyn Write) -> R
             crate::maintain::forget_entity(index, local, revision)
         }
     };
-    let after = edit(&index, index.revision()).map_err(|e| e.to_string())?;
+    let after = edit(&index, index.revision()).map_err(graph_error)?;
     let approved = Removal::between(&index, &after);
     let listing = approved.listing(&index, prefix_of(id));
     if dry_run {
@@ -284,7 +301,7 @@ fn forget(id: &str, dry_run: bool, cli: &mut GraphCli, out: &mut dyn Write) -> R
         .rewrite(|current, revision| {
             let next = edit(current, revision)?;
             if Removal::between(current, &next) != approved {
-                return Err(crate::error::GraphError::Invalid(
+                return Err(GraphError::Invalid(
                     "the graph changed after the listing, so it no longer shows what would go; \
                      nothing deleted, run forget again"
                         .to_string(),
@@ -292,8 +309,8 @@ fn forget(id: &str, dry_run: bool, cli: &mut GraphCli, out: &mut dyn Write) -> R
             }
             Ok(next)
         })
-        .map_err(|e| e.to_string())?;
-    writeln!(out, "Deleted: {}.", id.trim()).map_err(io)
+        .map_err(graph_error)?;
+    print_line(out, &format!("Deleted: {}.", id.trim()))
 }
 
 /// The IDs of the records that an edit removes from an index.
@@ -389,7 +406,7 @@ fn escape_controls(text: &str) -> String {
 
 fn merge(from: &str, into: &str, cli: &mut GraphCli, out: &mut dyn Write) -> Result<(), String> {
     if prefix_of(from) != prefix_of(into) {
-        return Err("beide Entities müssen im selben Bundle liegen".to_string());
+        return Err("both entities must be in the same bundle".to_string());
     }
     let (store, from_local) = store_for(cli, from)?;
     let into_local = into.trim().trim_start_matches(USER_PREFIX);
@@ -398,39 +415,39 @@ fn merge(from: &str, into: &str, cli: &mut GraphCli, out: &mut dyn Write) -> Res
         index
             .entity(id)
             .map(|e| e.canonical_name.clone())
-            .ok_or_else(|| format!("Entity '{id}' gibt es nicht"))
+            .ok_or_else(|| missing("entity", id))
     };
-    let frage = format!(
-        "'{}' ({}) in '{}' ({}) zusammenführen? Alle Aussagen über die erste gelten danach der zweiten.",
+    let question = format!(
+        "Merge '{}' ({}) into '{}' ({})? All claims about the first then apply to the second.",
         name(from_local)?,
         from.trim(),
         name(into_local)?,
         into.trim()
     );
-    ask(cli, &frage)?;
+    ask(cli, &escape_controls(&question))?;
     store
         .rewrite(|index, revision| {
             crate::maintain::merge_entities(index, from_local, into_local, revision)
         })
-        .map_err(|e| e.to_string())?;
-    writeln!(out, "Zusammengeführt: {} → {}.", from.trim(), into.trim()).map_err(io)
+        .map_err(graph_error)?;
+    print_line(out, &format!("Merged: {} → {}.", from.trim(), into.trim()))
 }
 
 fn rename(id: &str, name: &str, cli: &mut GraphCli, out: &mut dyn Write) -> Result<(), String> {
     let (store, local) = store_for(cli, id)?;
-    let alt = store
+    let old = store
         .snapshot()
         .entity(local)
         .map(|e| e.canonical_name.clone())
-        .ok_or_else(|| format!("Entity '{}' gibt es nicht", id.trim()))?;
+        .ok_or_else(|| missing("entity", id))?;
     ask(
         cli,
-        &format!("'{alt}' ({}) in '{name}' umbenennen?", id.trim()),
+        &escape_controls(&format!("Rename '{old}' ({}) to '{name}'?", id.trim())),
     )?;
     store
         .rewrite(|index, revision| crate::maintain::rename_entity(index, local, name, revision))
-        .map_err(|e| e.to_string())?;
-    writeln!(out, "Umbenannt: '{alt}' → '{name}'.").map_err(io)
+        .map_err(graph_error)?;
+    print_line(out, &format!("Renamed: '{old}' → '{name}'."))
 }
 
 /// Bestätigt das Projekt-Bundle als eigenes — der ausdrückliche Weg für alle,
@@ -446,7 +463,7 @@ fn trust(cli: &GraphCli, out: &mut dyn Write) -> Result<(), String> {
             cli.project_dir.display()
         ));
     }
-    crate::trust::sign(&cli.project_dir, key).map_err(|e| e.to_string())?;
+    crate::trust::sign(&cli.project_dir, key).map_err(graph_error)?;
     writeln!(
         out,
         "Bestätigt: {} wird künftig gelesen.",
@@ -570,10 +587,10 @@ fn quarantine(cli: &mut GraphCli, out: &mut dyn Write) -> Result<(), String> {
         if !dir.join(crate::BUNDLE_INDEX).exists() {
             continue;
         }
-        let documents = crate::okf::bundle::broken_documents(dir).map_err(|e| e.to_string())?;
+        let documents = crate::okf::bundle::broken_documents(dir).map_err(graph_error)?;
         let mut paths = std::collections::BTreeSet::new();
         for (path, _) in documents {
-            broken.push(format!("{label}: {}", path.display()));
+            broken.push(escape_controls(&format!("{label}: {}", path.display())));
             paths.insert(path);
         }
         if !paths.is_empty() {
@@ -593,8 +610,8 @@ fn quarantine(cli: &mut GraphCli, out: &mut dyn Write) -> Result<(), String> {
     )?;
     for (dir, paths) in repairs {
         let moved = GraphStore::quarantine_broken_documents(dir, &paths);
-        for moved in moved.map_err(|e| e.to_string())? {
-            writeln!(out, "Quarantined: {}", moved.display()).map_err(io)?;
+        for moved in moved.map_err(graph_error)? {
+            print_line(out, &format!("Quarantined: {}", moved.display()))?;
         }
     }
     Ok(())
@@ -612,7 +629,7 @@ fn doctor(cli: &mut GraphCli, repair: bool, out: &mut dyn Write) -> Result<(), S
         return writeln!(out, "Keine Auffälligkeiten.").map_err(io);
     }
     for line in &all {
-        writeln!(out, "{line}").map_err(io)?;
+        print_line(out, line)?;
     }
     Err(format!("{} Auffälligkeit(en)", all.len()))
 }
@@ -620,12 +637,12 @@ fn doctor(cli: &mut GraphCli, repair: bool, out: &mut dyn Write) -> Result<(), S
 /// Projekt-Bundle lesend, Benutzer-Bundle so, dass es beim ersten Schreiben
 /// entsteht.
 fn open(cli: &GraphCli) -> Result<GraphFederation, String> {
-    let project = GraphStore::open_frozen(&cli.project_dir).map_err(|e| e.to_string())?;
+    let project = GraphStore::open_frozen(&cli.project_dir).map_err(graph_error)?;
     let legacy = project.snapshot().workspace_scopes();
     let access = GraphAccess::project(cli.human.as_str(), "cli", &legacy);
     let access = GraphAccess::read_only(cli.human.as_str(), access.view.without_working());
     let fed = GraphFederation::single(Arc::new(project), access);
-    let user = GraphStore::open_lazy(user_dir(cli)?).map_err(|e| e.to_string())?;
+    let user = GraphStore::open_lazy(user_dir(cli)?).map_err(graph_error)?;
     Ok(fed.with_user(Arc::new(user)))
 }
 
@@ -635,49 +652,52 @@ fn promote_to_user(id: &str, cli: &mut GraphCli, out: &mut dyn Write) -> Result<
         .evidence(id)
         .filter(|_| !id.trim().starts_with(USER_PREFIX))
         .ok_or_else(|| {
-            format!(
-                "Aussage '{}' gibt es im Projektwissen von {} nicht",
-                id.trim(),
-                cli.project_dir.display()
+            missing(
+                &format!(
+                    "claim in the project knowledge of {}:",
+                    cli.project_dir.display()
+                ),
+                id,
             )
         })?;
 
-    // Der Mensch sieht, WAS er freigibt — samt der Belegstellen, die mitgehen.
-    let mut frage = format!(
-        "({}) --[{}]--> ({})\n  Status: {} | Vertrauen: {:.2}\n",
-        export.subject.canonical_name,
-        export.claim.predicate,
-        export.object.canonical_name,
+    // The human sees WHAT they approve, including the evidence that goes along.
+    // Escaped per field: the line breaks of the question itself are real.
+    let mut question = format!(
+        "({}) --[{}]--> ({})\n  Status: {} | Confidence: {:.2}\n",
+        escape_controls(&export.subject.canonical_name),
+        escape_controls(&export.claim.predicate),
+        escape_controls(&export.object.canonical_name),
         export.claim.status,
         export.claim.confidence
     );
     for source in export.sources.iter().filter(|s| s.is_foreign()) {
-        frage.push_str(&format!(
-            "  Quelle {} ({}): {}\n",
-            source.id,
-            source.source_type,
-            source.excerpt.as_deref().unwrap_or("—")
+        question.push_str(&format!(
+            "  Source {} ({}): {}\n",
+            escape_controls(&source.id),
+            escape_controls(&source.source_type),
+            escape_controls(source.excerpt.as_deref().unwrap_or("—"))
         ));
     }
-    frage.push_str(
-        "Diese Aussage ins Benutzer-Wissen übernehmen? Sie ist danach in JEDEM Projekt sichtbar.",
-    );
-    if !(cli.confirm)(&frage) {
-        return Err("nicht freigegeben — nichts geändert".to_string());
+    question
+        .push_str("Copy this claim into the user knowledge? It is then visible in EVERY project.");
+    if !(cli.confirm)(&question) {
+        return Err("not approved, nothing changed".to_string());
     }
 
     let receipt = fed
         .promote_to_user(id, cli.human.clone())
-        .map_err(|e| e.to_string())?;
-    writeln!(
+        .map_err(graph_error)?;
+    print_line(
         out,
-        "Übernommen als {USER_PREFIX}{}{}.",
-        receipt.claim_id.unwrap_or_default(),
-        if receipt.deduplicated {
-            " (war schon da — die Freigabe ist als weitere Bestätigung vermerkt)"
-        } else {
-            ""
-        }
+        &format!(
+            "Copied as {USER_PREFIX}{}{}.",
+            receipt.claim_id.unwrap_or_default(),
+            if receipt.deduplicated {
+                " (already there; the approval is recorded as another confirmation)"
+            } else {
+                ""
+            }
+        ),
     )
-    .map_err(|e| e.to_string())
 }

@@ -607,3 +607,231 @@ fn forget_still_deletes_when_only_unrelated_records_changed() {
     assert!(index.entity(&vpn).is_none());
     assert_eq!(index.claim_count(), 1);
 }
+
+/// Runs the verb and returns every text it asked the human to confirm.
+fn questions(u: &Umgebung, args: &[&str]) -> String {
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    let mut asked = String::new();
+    let _ = dispatch(
+        &args,
+        &mut GraphCli {
+            project_dir: u.projekt(),
+            user_dir: Some(u.benutzer()),
+            human: Actor::human("dana"),
+            owner_key: None,
+            confirm: &mut |question| {
+                asked.push_str(question);
+                false
+            },
+        },
+        &mut Vec::new(),
+    );
+    asked
+}
+
+#[test]
+fn every_verb_shows_control_characters_from_the_graph_escaped() {
+    let u = Umgebung::neu("verbs_escape");
+    let claim = lerne(
+        &u.projekt(),
+        "Deploy\u{1b}[2K",
+        "needs\u{1b}[1A",
+        "VPN\u{202e}",
+    );
+    let deploy = entity_named(&u.projekt(), "Deploy\u{1b}[2K");
+    let vpn = entity_named(&u.projekt(), "VPN\u{202e}");
+
+    for text in [
+        u.ok(&["list"]),
+        u.ok(&["show", &claim]),
+        questions(&u, &["promote", "--user", &claim]),
+        questions(&u, &["merge", &deploy, &vpn]),
+        questions(&u, &["rename", &deploy, "Deploy"]),
+        u.ok(&["rename", &deploy, "Deploy"]),
+    ] {
+        assert!(!text.contains(['\u{1b}', '\u{202e}']), "{text:?}");
+        assert!(text.contains("Deploy\\u{1b}[2K"), "{text}");
+    }
+}
+
+/// The excerpt of a source is free text from a tool or a document.
+#[test]
+fn show_escapes_the_excerpt_of_a_source() {
+    let u = Umgebung::neu("show_excerpt");
+    let claim = GraphStore::open(u.projekt())
+        .unwrap()
+        .submit(
+            GraphWriteCommand::RecordClaim(ClaimDraft::new(
+                "Deploy",
+                "needs",
+                "VPN",
+                SourceDraft::new("test_run").excerpt("ok\u{1b}[8mhidden"),
+            )),
+            &GraphAccess::project("agentkit", "s-1", &[]),
+        )
+        .unwrap()
+        .claim_id
+        .unwrap();
+
+    let shown = u.ok(&["show", &claim]);
+    assert!(shown.contains("ok\\u{1b}[8mhidden"), "{shown:?}");
+    assert!(!shown.contains('\u{1b}'), "{shown:?}");
+}
+
+/// A bundle rewrite deletes only documents of the graph, never the user's own
+/// Markdown, wherever it lies in the bundle.
+#[test]
+fn forget_keeps_foreign_markdown_in_the_bundle() {
+    let u = Umgebung::neu("foreign_markdown");
+    let claim = lerne(&u.projekt(), "Deploy", "needs", "VPN");
+    let scope = u.projekt().join("canonical/workspace-project");
+    let document = scope.join("deploy.md");
+    assert!(document.exists());
+    let notes = [
+        (u.projekt().join("notes.md"), "# My note\n"),
+        (
+            scope.join("todo.md"),
+            "---\ntitle: Todo\n---\n\nCheck the VPN.\n",
+        ),
+    ];
+    for (path, text) in &notes {
+        std::fs::write(path, text).unwrap();
+    }
+
+    u.ok(&["forget", &claim]);
+
+    assert!(!document.exists());
+    for (path, text) in &notes {
+        assert_eq!(std::fs::read_to_string(path).unwrap(), *text);
+    }
+}
+
+#[test]
+fn errors_show_control_characters_of_an_id_escaped() {
+    let u = Umgebung::neu("id_escape");
+    lerne(&u.projekt(), "Deploy", "needs", "VPN");
+    let id = "C-9\u{1b}[2K\u{202e}";
+    for args in [
+        &["show", id][..],
+        &["forget", id],
+        &["merge", id, "E-1"],
+        &["rename", id, "Name"],
+        &["promote", "--user", id],
+    ] {
+        let error = u.graph(args, true).0.unwrap_err();
+        assert!(!error.contains(['\u{1b}', '\u{202e}']), "{error:?}");
+        assert!(error.contains("C-9\\u{1b}[2K\\u{202e}"), "{error}");
+    }
+}
+
+/// An imported claim keeps the ID that its document names, and the receipt of a
+/// promotion that finds it already there repeats that ID.
+#[test]
+fn a_promotion_receipt_shows_an_imported_id_escaped() {
+    let u = Umgebung::neu("receipt_escape");
+    let claim = lerne(&u.projekt(), "Deploy", "needs", "VPN");
+    u.ok(&["promote", "--user", &claim]);
+    let scope = agentkit_graph::model::GraphScope::user();
+    let document = u
+        .benutzer()
+        .join(format!("canonical/{}-{}/deploy.md", scope.kind, scope.id));
+    let text = std::fs::read_to_string(&document).unwrap();
+    assert!(text.contains("id: C-1\n"), "{text}");
+    std::fs::write(
+        &document,
+        text.replace("id: C-1\n", "id: \"C-1\\u001b[2K\"\n"),
+    )
+    .unwrap();
+
+    let receipt = u.ok(&["promote", "--user", &claim]);
+    assert!(receipt.contains("already there"), "{receipt:?}");
+    assert!(receipt.contains("\\u{1b}[2K"), "{receipt:?}");
+    assert!(!receipt.contains('\u{1b}'), "{receipt:?}");
+}
+
+/// A document that became unreadable while the bundle was open may contain the
+/// record to delete. `forget` must not report success and keep it.
+#[test]
+fn a_rewrite_changes_nothing_when_a_document_cannot_be_read() {
+    let u = Umgebung::neu("unreadable_document");
+    let claim = lerne(&u.projekt(), "Deploy", "needs", "VPN");
+    let store = GraphStore::open(u.projekt()).unwrap();
+    let scope = u.projekt().join("canonical/workspace-project");
+    let (deploy, vpn) = (scope.join("deploy.md"), scope.join("vpn.md"));
+    let before = std::fs::read_to_string(&vpn).unwrap();
+    std::fs::write(&deploy, "---\nagentkit: [\n---\n").unwrap();
+
+    let error = store
+        .rewrite(|index, revision| agentkit_graph::maintain::forget_claim(index, &claim, revision))
+        .unwrap_err()
+        .to_string();
+
+    assert!(error.contains("nothing changed"), "{error}");
+    assert!(error.contains("deploy.md"), "{error}");
+    assert!(deploy.exists());
+    assert_eq!(std::fs::read_to_string(&vpn).unwrap(), before);
+    assert!(store.snapshot().claim(&claim).is_some());
+}
+
+/// A document of the graph never overwrites the user's own file of that name,
+/// neither when it is new nor after a rename.
+#[test]
+fn a_document_does_not_overwrite_a_note_of_the_same_name() {
+    let u = Umgebung::neu("note_name");
+    lerne(&u.projekt(), "Deploy", "needs", "VPN");
+    let deploy = entity_named(&u.projekt(), "Deploy");
+    let working = u.projekt().join("working/session-s-1/todo.md");
+    let canonical = u.projekt().join("canonical/workspace-project/todo.md");
+    for note in [&working, &canonical] {
+        std::fs::create_dir_all(note.parent().unwrap()).unwrap();
+        std::fs::write(note, "# My todo\n").unwrap();
+    }
+
+    let renamed = u.graph(&["rename", &deploy, "Todo"], true).0.unwrap_err();
+    assert!(renamed.contains("todo.md"), "{renamed}");
+    let recorded = GraphStore::open(u.projekt())
+        .unwrap()
+        .submit(
+            GraphWriteCommand::RecordClaim(ClaimDraft::new(
+                "Todo",
+                "needs",
+                "Time",
+                SourceDraft::new("test_run"),
+            )),
+            &GraphAccess::project("agentkit", "s-1", &[]),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(recorded.contains("todo.md"), "{recorded}");
+
+    for note in [&working, &canonical] {
+        assert_eq!(std::fs::read_to_string(note).unwrap(), "# My todo\n");
+    }
+    entity_named(&u.projekt(), "Deploy");
+    assert_eq!(
+        GraphStore::open_read_only(u.projekt())
+            .unwrap()
+            .claim_count(),
+        1
+    );
+}
+
+/// The migration keeps the old journal when the new bundle could not be opened.
+#[test]
+fn a_migration_next_to_broken_markdown_keeps_the_journal() {
+    let u = Umgebung::neu("migration_broken");
+    std::fs::create_dir_all(u.projekt()).unwrap();
+    let journal = u.projekt().join("graph.jsonl");
+    let line = r#"{"schema_version":"1","revision":1,"at":1690000000000,"op":{"record":"entity","id":"E-1","canonical_name":"Deploy","entity_type":"thing","aliases":["deploy"],"layer":"working","scope":{"kind":"session","id":"old"},"created_revision":1,"updated_revision":1,"created_at":1690000000000}}"#;
+    std::fs::write(&journal, format!("{line}\n")).unwrap();
+    let note = u.projekt().join("note.md");
+    std::fs::write(&note, "---\ntitle: [\n---\n").unwrap();
+
+    assert!(GraphStore::open(u.projekt()).is_err());
+    assert!(journal.exists() && !u.projekt().join(BUNDLE_INDEX).exists());
+
+    std::fs::remove_file(&note).unwrap();
+    let store = GraphStore::open(u.projekt()).unwrap();
+    assert_eq!(store.snapshot().entity_count(), 1);
+    assert!(!journal.exists());
+}

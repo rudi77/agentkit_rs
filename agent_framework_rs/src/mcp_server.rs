@@ -15,7 +15,8 @@ use crate::tools::{ToolEffect, ToolRegistry};
 /// Protokollversion, wenn der Client keine nennt.
 const DEFAULT_PROTOCOL: &str = "2025-06-18";
 
-/// Serve tools only until EOF or an I/O error.
+/// Serve tools only until EOF or an I/O error. A request line longer than
+/// 32 MiB is answered with a JSON-RPC error and skipped.
 pub fn serve(
     registry: &ToolRegistry,
     input: impl BufRead,
@@ -31,7 +32,7 @@ pub fn serve(
 pub fn serve_with_skills(
     registry: &ToolRegistry,
     skills: Option<&Skills>,
-    input: impl BufRead,
+    mut input: impl BufRead,
     mut output: impl Write,
     version: &str,
 ) -> std::io::Result<()> {
@@ -48,26 +49,63 @@ pub fn serve_with_skills(
             })
             .collect::<Vec<_>>()
     });
-    for line in input.lines() {
-        let line = line?;
-        if line.trim().is_empty() {
+    let mut buf = Vec::new();
+    loop {
+        match jsonrpc::read_bounded_line(&mut input, &mut buf, jsonrpc::MAX_LINE_BYTES) {
+            Ok(true) => {}
+            Ok(false) => return Ok(()),
+            // Only an oversized line leaves more than the limit in `buf`.
+            Err(_) if buf.len() > jsonrpc::MAX_LINE_BYTES => {
+                // Answer before skipping, because the line may never end. Its
+                // `id` is unknown: the line was not parsed.
+                let reply = error_msg(
+                    &Value::Null,
+                    -32600,
+                    "Request exceeds the 32 MiB line limit",
+                );
+                jsonrpc::write_line(&mut output, &reply)?;
+                if buf.last() != Some(&b'\n') {
+                    skip_line(&mut input)?;
+                }
+                continue;
+            }
+            Err(e) => return Err(e),
+        }
+        let line = buf.strip_suffix(b"\n").unwrap_or(&buf);
+        if std::str::from_utf8(line).is_ok_and(|text| text.trim().is_empty()) {
             continue;
         }
-        if let Some(reply) = handle_line(registry, catalog.as_deref(), &line, version) {
+        if let Some(reply) = handle_line(registry, catalog.as_deref(), line, version) {
             jsonrpc::write_line(&mut output, &reply)?;
         }
     }
-    Ok(())
+}
+
+/// Discards input up to and including the next line break, or up to the end of
+/// the input, without collecting it.
+fn skip_line(input: &mut impl BufRead) -> std::io::Result<()> {
+    loop {
+        let chunk = match input.fill_buf() {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            chunk => chunk?,
+        };
+        let line_break = chunk.iter().position(|&b| b == b'\n');
+        let used = line_break.map_or(chunk.len(), |i| i + 1);
+        input.consume(used);
+        if line_break.is_some() || used == 0 {
+            return Ok(());
+        }
+    }
 }
 
 /// Notifications have no ID and never receive a response.
 fn handle_line(
     registry: &ToolRegistry,
     catalog: Option<&[Document]>,
-    line: &str,
+    line: &[u8],
     version: &str,
 ) -> Option<Value> {
-    let msg: Value = match serde_json::from_str(line) {
+    let msg: Value = match serde_json::from_slice(line) {
         Ok(v) => v,
         Err(e) => {
             return Some(error_msg(
@@ -413,5 +451,127 @@ mod tests {
             "\n",
         ));
         assert_eq!(out, "{\"id\":7,\"jsonrpc\":\"2.0\",\"result\":{}}\n");
+    }
+
+    /// A `ping` line of exactly `len` bytes, including its line break.
+    fn ping_of(id: u64, len: usize) -> Vec<u8> {
+        let mut line = json!({"jsonrpc": "2.0", "id": id, "method": "ping"})
+            .to_string()
+            .into_bytes();
+        line.resize(len - 1, b' ');
+        line.push(b'\n');
+        line
+    }
+
+    /// The limit includes the line break: a line at the limit is served, one
+    /// byte more is an error without an id, and so is a line that goes on for
+    /// longer. The requests behind them are still answered.
+    #[test]
+    fn oversized_line_is_answered_and_skipped() {
+        use std::io::Read;
+        let max = jsonrpc::MAX_LINE_BYTES;
+        let (at, over) = (ping_of(1, max), ping_of(2, max + 1));
+        let (next, last) = (ping_of(3, 100), ping_of(4, 100));
+        let input = (&at[..])
+            .chain(&over[..])
+            .chain(&next[..])
+            .chain(std::io::repeat(b'x').take(max as u64 + 100_000))
+            .chain(&b"\n"[..])
+            .chain(&last[..]);
+        let mut out = Vec::new();
+        serve(&registry(), std::io::BufReader::new(input), &mut out, "1").unwrap();
+        let replies: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        let ids: Vec<&Value> = replies.iter().map(|r| &r["id"]).collect();
+        assert_eq!(
+            ids,
+            [&json!(1), &Value::Null, &json!(3), &Value::Null, &json!(4)]
+        );
+        for i in [1, 3] {
+            assert_eq!(replies[i]["error"]["code"], -32600);
+        }
+    }
+
+    /// The answer goes out while the line is still coming in: a server that
+    /// first collected the whole line would never answer an endless one.
+    #[test]
+    fn oversized_line_is_answered_before_it_ends() {
+        use std::cell::RefCell;
+        use std::io::{Read, Result};
+        use std::rc::Rc;
+
+        /// Endless `x`; ends as soon as the shared output holds an answer.
+        struct Endless(Rc<RefCell<Vec<u8>>>, usize);
+        impl Read for Endless {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+                if !self.0.borrow().is_empty() {
+                    return Ok(0);
+                }
+                self.1 += buf.len();
+                // One buffer of read-ahead on top of the limit is fine.
+                assert!(
+                    self.1 <= jsonrpc::MAX_LINE_BYTES + 64 * 1024,
+                    "read past the limit without an answer"
+                );
+                buf.fill(b'x');
+                Ok(buf.len())
+            }
+        }
+        struct Shared(Rc<RefCell<Vec<u8>>>);
+        impl Write for Shared {
+            fn write(&mut self, buf: &[u8]) -> Result<usize> {
+                self.0.borrow_mut().write(buf)
+            }
+            fn flush(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let out = Rc::new(RefCell::new(Vec::new()));
+        let input = std::io::BufReader::new(Endless(out.clone(), 0));
+        serve(&registry(), input, Shared(out.clone()), "1").unwrap();
+        let reply: Value = serde_json::from_slice(&out.borrow()).unwrap();
+        assert_eq!(reply["error"]["code"], -32600);
+    }
+
+    /// Lines of Unicode whitespace are blank too (here a no-break space).
+    #[test]
+    fn unicode_blank_line_stays_silent() {
+        assert_eq!(roh("\u{a0}\n"), "");
+    }
+
+    /// A line with invalid UTF-8 gets a parse error, on its own or inside a
+    /// JSON string. The request behind it is still answered.
+    #[test]
+    fn invalid_utf8_line_gets_a_parse_error_and_serving_continues() {
+        let mut input = b"\xff\xfe\n".to_vec();
+        input.extend(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"x\":\"\xff\"}\n");
+        input.extend(ping_of(2, 100));
+        let mut out = Vec::new();
+        serve(&registry(), &input[..], &mut out, "1").unwrap();
+        let replies: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 3);
+        for reply in &replies[..2] {
+            assert_eq!(reply["error"]["code"], -32700);
+            assert_eq!(reply["id"], Value::Null);
+        }
+        assert_eq!(replies[2], json!({"jsonrpc": "2.0", "id": 2, "result": {}}));
+    }
+
+    /// An oversized line cut off by the end of the input still gets its answer.
+    #[test]
+    fn oversized_line_at_the_end_of_input_is_answered() {
+        use std::io::Read;
+        let input = std::io::repeat(b'x').take(jsonrpc::MAX_LINE_BYTES as u64 + 10);
+        let mut out = Vec::new();
+        serve(&registry(), std::io::BufReader::new(input), &mut out, "1").unwrap();
+        let reply: Value = serde_json::from_slice(&out).unwrap();
+        assert_eq!(reply["error"]["code"], -32600);
     }
 }

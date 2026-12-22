@@ -6,7 +6,7 @@ use serde_json::json;
 use ulid::Ulid;
 
 use super::ContextSession;
-use crate::domain::{Region, Role, Segment, SegmentDraft};
+use crate::domain::{reference_hint, Region, Role, Segment, SegmentDraft};
 use crate::error::CtxmanError;
 use crate::events::types;
 
@@ -22,9 +22,9 @@ pub(super) const MAX_INLINE_CONTENT_BYTES: usize = 1_048_576;
 pub enum AppendContent {
     /// Regulärer Inline-Content (state = live). Über 1 MiB ⇒ Fehler.
     Inline(String),
-    /// Großer Inhalt: ctxman schreibt ihn content-adressiert in den Blob Store und legt das
-    /// Segment von Anfang an externalisiert an (Spec §4.3/§2.6). `summary` dient als
-    /// Render-Ersatz und Token-Basis (im C#-Original übernimmt `content` diese Doppelrolle).
+    /// Large content: ctxman writes it content-addressed to the blob store and creates the
+    /// segment externalized (Spec §4.3/§2.6). `summary` is rendered in its place, followed
+    /// by the reference hint; both are charged (in the C# original `content` is the summary).
     Blob {
         content: Vec<u8>,
         content_type: String,
@@ -135,14 +135,13 @@ impl ContextSession {
                     content_type,
                     summary,
                 } => {
-                    // Spec §4.3 / §2.6: Blob-Pfad ⇒ von Anfang an externalisiert; summary als
-                    // Render-Ersatz, Tokens aus der summary (Mirror des C#-Verhaltens, wo der
-                    // Request-content zur summary wird).
+                    // Spec §4.3 / §2.6: the blob path is externalized from the start. It is
+                    // charged for the reference hint that is rendered in its place.
                     let blob_ref = self.services.blob_store.put(&content, &content_type)?;
-                    draft.tokens = summary
-                        .as_deref()
-                        .map(|s| self.services.token_counter.count(s))
-                        .unwrap_or(0);
+                    draft.tokens = self
+                        .services
+                        .token_counter
+                        .count(&reference_hint(draft.id, summary.as_deref()));
                     draft.summary = summary;
                     Segment::create_externalized(draft, blob_ref)
                 }

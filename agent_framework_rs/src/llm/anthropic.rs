@@ -207,17 +207,25 @@ impl Llm for AnthropicLlm {
         self.max_tokens.map(|n| json!([self.url, n]).to_string())
     }
 
+    fn rate_limit_key(&self) -> Option<String> {
+        Some(crate::config::rate_limit_key(&self.url, &self.model))
+    }
+
     fn complete(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<Message, String> {
         self.complete_with_usage(messages, tools).0
     }
 
     fn complete_with_usage(&self, messages: &[Value], tools: Option<&[Value]>) -> MeteredReply {
         let body = self.body(messages, tools, false);
-        let sent = crate::agent::retry_request(crate::agent::DEFAULT_RETRY_BACKOFF_MS, || {
-            self.request()
-                .send_json(body.clone())
-                .map_err(describe_error)
-        });
+        let sent = crate::agent::retry_request_to(
+            self.rate_limit_key(),
+            crate::agent::DEFAULT_RETRY_BACKOFF_MS,
+            || {
+                self.request()
+                    .send_json(body.clone())
+                    .map_err(describe_error)
+            },
+        );
         let v: Value = match sent.and_then(|resp| resp.into_json().map_err(|e| e.to_string())) {
             Ok(v) => v,
             Err(e) => return (Err(e), None),
@@ -756,7 +764,7 @@ pub fn anthropic_from_env() -> Result<AnthropicLlm, String> {
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
     };
-    let key = get("ANTHROPIC_API_KEY").ok_or_else(|| "ANTHROPIC_API_KEY fehlt".to_string())?;
+    let key = get("ANTHROPIC_API_KEY").ok_or_else(|| "ANTHROPIC_API_KEY is not set".to_string())?;
     let model = get("ANTHROPIC_MODEL").unwrap_or_else(|| ANTHROPIC_DEFAULT_MODEL.to_string());
     let mut llm = AnthropicLlm::new(&key, &model);
     llm.max_tokens = max_tokens_from_env()?;
