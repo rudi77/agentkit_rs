@@ -961,8 +961,10 @@ sonst:
   `Llm::complete_with_usage` (default: no usage, for models that report none), also for
   a reply that ends in an error (content filter, refusal). The agent emits their usage
   as the same `token_usage` event, in the step of the compaction; a `/compact` between
-  two runs is reported by the next run. The event does not tell them apart from stream
-  calls and carries no model: with `--ctx-compaction-model`, the compaction model's
+  two runs is reported by the next run. Every such call also emits a `structured` event of
+  `kind` `model_call` (`events::MODEL_CALL`, payload `{"usage_reported": bool}`), with or
+  without usage, so a consumer can count the calls of a provider that reports none
+  (agentkit-work's `max_model_calls` does). The `token_usage` event carries no model: with `--ctx-compaction-model`, the compaction model's
   tokens are summed with the agent model's, and `--usage-file` names only the agent
   model.
 - **Tool and run timing** (Rust only). `AgentEvent::duration_ms` is an optional

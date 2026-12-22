@@ -1811,6 +1811,10 @@ fn execute_attempt(
     let mut steps: u32 = 0;
     let mut tool_calls: u32 = 0;
     let mut usage = AttemptUsage::default();
+    // `complete()` calls (compaction, fact extraction), and how many of them
+    // also have a `token_usage` event.
+    let mut complete_calls: u64 = 0;
+    let mut metered_complete_calls: u64 = 0;
     let mut literal_cancel = false;
     let mut last_renew_ms = claim.claimed_at_ms;
     let mut lease_error: Option<WorkError> = None;
@@ -1827,6 +1831,15 @@ fn execute_attempt(
                 agentkit::TOKEN_USAGE => {
                     if let EventData::TokenUsage(u) = &ev.data {
                         usage.add_call(u);
+                    }
+                }
+                agentkit::STRUCTURED => {
+                    if let EventData::Structured { kind, payload } = &ev.data {
+                        if kind == agentkit::MODEL_CALL {
+                            complete_calls += 1;
+                            metered_complete_calls +=
+                                u64::from(payload["usage_reported"] == serde_json::json!(true));
+                        }
                     }
                 }
                 // A real stop emits CANCELLED without a root FINAL. Ignore
@@ -1861,9 +1874,12 @@ fn execute_attempt(
     // The usage is journaled as soon as the agent ends, before anything else
     // can fail (lease error, verification, the outcome itself): spent tokens
     // count against the budget whatever the outcome, also those of a failed
-    // or interrupted attempt. A step is at least one model call, so a
-    // provider that reports no usage still counts its calls.
-    usage.model_calls = usage.model_calls.max(u64::from(steps));
+    // or interrupted attempt. A step is at least one streamed model call, so
+    // a provider that reports no usage still counts its calls. A `complete()`
+    // call belongs to no step and is counted on its own; its `token_usage`
+    // must not fill in for a step.
+    let streamed_calls = usage.model_calls.saturating_sub(metered_complete_calls);
+    usage.model_calls = complete_calls + streamed_calls.max(u64::from(steps));
     usage.tool_calls = u64::from(tool_calls);
     if !usage.is_empty() {
         let recorded = store.submit(WorkEvent::AttemptUsageRecorded {

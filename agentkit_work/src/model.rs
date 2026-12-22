@@ -652,12 +652,13 @@ pub struct WorkAttempt {
 }
 
 /// Usage of one attempt, summed from the events of its agents, helpers
-/// included: `token_usage` (one event per model call, streamed or
-/// `complete()`), `step` and `tool_call`.
+/// included: `token_usage`, `model_call` (one record per `complete()` call),
+/// `step` and `tool_call`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttemptUsage {
-    /// One per `token_usage` event, but at least one per agent step: a
-    /// provider that reports no usage still counts its calls (not tokens).
+    /// Every `complete()` call plus the streamed calls: one per `token_usage`
+    /// event of a stream, but at least one per agent step. A provider that
+    /// reports no usage still counts its calls (not tokens).
     pub model_calls: u64,
     /// All input tokens, cached ones included.
     pub input_tokens: u64,

@@ -290,6 +290,52 @@ fn a_provider_without_usage_still_counts_model_calls() {
     std::fs::remove_dir_all(&ws).ok();
 }
 
+/// Runs a planning attempt whose agent has compacted its history once and
+/// then answers in one step; returns the counted model calls.
+fn model_calls_with_one_compaction(name: &str, llm: Arc<FakeLlm>) -> Value {
+    let (ws, pid) = create(name, &[]);
+    let mut deps = deps_with(llm.clone());
+    deps.agent_setup = Some(Arc::new(
+        |agent: &mut agentkit::Agent, _: &mut agentkit::ToolRegistry, _: &str, _: Arc<dyn Llm>| {
+            for i in 0..10 {
+                agent.memory.add_user(&format!("question {i}"));
+            }
+            assert!(agent.compact_now(None));
+        },
+    ));
+    let ws_str = ws.to_string_lossy().to_string();
+    run_cli(&args(&["run", &pid, "-w", &ws_str]), deps);
+    assert_eq!((llm.complete_calls(), llm.calls()), (1, 1));
+    let status = status_json(&ws, &pid);
+    std::fs::remove_dir_all(&ws).ok();
+    status["model_calls"].clone()
+}
+
+/// #381: a `complete()` call belongs to no step, so without usage reports
+/// only its `model_call` record makes it count.
+#[test]
+fn a_compaction_without_usage_counts_as_a_model_call() {
+    let llm = Arc::new(FakeLlm::new(vec![vec![Chunk::text("Planned.")]]));
+    assert_eq!(model_calls_with_one_compaction("compact_no_usage", llm), 2);
+}
+
+/// With usage the call has a `model_call` record and a `token_usage` event,
+/// and still counts once.
+#[test]
+fn a_compaction_with_usage_counts_once() {
+    let compaction = agentkit::Usage {
+        input_tokens: 7,
+        output_tokens: 3,
+        cached_input_tokens: 0,
+    };
+    let llm = FakeLlm::new(vec![vec![Chunk::text("Planned."), Chunk::usage(10, 5, 0)]])
+        .with_complete_usage(compaction);
+    assert_eq!(
+        model_calls_with_one_compaction("compact_usage", Arc::new(llm)),
+        2
+    );
+}
+
 #[test]
 fn attempts_each_below_the_limit_add_up_to_it() {
     let (ws, pid) = create("max_tokens_sum", &["--max-tokens", "100"]);

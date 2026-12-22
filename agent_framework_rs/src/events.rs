@@ -63,6 +63,14 @@ pub const CONNECT_RETRY: &str = "connect_retry";
 /// model's display label. No provider response body is included.
 pub const MODEL_FALLBACK: &str = "model_fallback";
 
+/// `kind` of the record for every finished non-streamed model call
+/// ([`crate::Llm::complete`]: compaction, fact extraction). Payload:
+/// `usage_reported`; if true, the call's `token_usage` event is on the bus as
+/// well. A provider without usage reports emits no `token_usage`, and such a
+/// call belongs to no `step`, so this is the only trace of it. Streamed calls
+/// have no such record; each belongs to a step.
+pub const MODEL_CALL: &str = "model_call";
+
 /// A queued user message entered the history before a model step (`{"text": ...}`).
 pub const USER_MESSAGE: &str = "user_message";
 

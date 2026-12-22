@@ -175,6 +175,40 @@ fn compaction_without_reported_usage_adds_no_event() {
     assert!(usage.is_empty(), "{usage:?}");
 }
 
+/// The `usage_reported` flag of every `model_call` record of one run.
+fn model_calls(agent: &mut Agent, task: &str) -> Vec<bool> {
+    let mut calls = Vec::new();
+    agent.run_cb(task, None, |ev: AgentEvent| {
+        if let EventData::Structured { kind, payload } = ev.data {
+            if kind == agentkit::MODEL_CALL {
+                calls.push(payload["usage_reported"].as_bool().unwrap());
+            }
+        }
+    });
+    calls
+}
+
+/// Every `complete()` call is one `model_call` record, with or without usage
+/// (#381); a streamed call has none.
+#[test]
+fn every_complete_call_is_one_model_call_record() {
+    for reported in [false, true] {
+        let mut llm = FakeLlm::new(vec![vec![Chunk::text("ok")]]);
+        if reported {
+            llm = llm.with_complete_usage(COMPACTION);
+        }
+        let mut agent = Agent::builder(Arc::new(llm))
+            .strategy(Strategy::Plain)
+            .system("sys")
+            .build();
+        for i in 0..10 {
+            agent.memory.add_user(&format!("question {i}"));
+        }
+        assert!(agent.compact_now(None));
+        assert_eq!(model_calls(&mut agent, "go"), vec![reported]);
+    }
+}
+
 /// `SwitchLlm` (the wrapper every frontend uses) forwards the usage.
 #[test]
 fn switch_llm_forwards_complete_usage() {
@@ -257,6 +291,28 @@ mod ctxman {
         assert!(calls >= 1, "no compaction ran");
         assert_eq!(usage.iter().filter(|u| **u == COMPACTION).count(), calls);
         assert_eq!(usage.len(), calls + 1, "{usage:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// ctxman's calls are `model_call` records too when the model reports no
+    /// usage.
+    #[test]
+    fn ctx_compaction_without_usage_reaches_run_events() {
+        let compaction_llm = Arc::new(FakeLlm::new(vec![]));
+        let (dir, ctx) = context("ctxnousage", compaction_llm.clone());
+        for i in 0..6 {
+            ctx.add_user(&format!("message {i}: {}", "z".repeat(800)));
+        }
+        let mut agent = Agent::builder(Arc::new(FakeLlm::new(vec![vec![Chunk::text("done")]])))
+            .strategy(Strategy::Plain)
+            .managed_context(ctx)
+            .build();
+
+        let recorded = model_calls(&mut agent, "work");
+
+        let calls = compaction_llm.complete_calls();
+        assert!(calls >= 1, "no compaction ran");
+        assert_eq!(recorded, vec![false; calls]);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -224,8 +224,9 @@ since [#284](https://github.com/rudi77/agentkit_rs/issues/284) the optional `max
   events, whatever their `source`. The executor runs every strategy on an event bus, so the events
   of helper agents (`task` tool) reach the runner and count too. `max_tokens` counts input plus
   output tokens; cached input tokens count in full, because they are part of `input_tokens`. A
-  model call is one `token_usage` event, but at least one per agent step: a provider that reports
-  no usage still counts its model calls (one per step), though no tokens.
+  provider that reports no usage still counts its model calls, though no tokens: a streamed call is
+  one `token_usage` event, but at least one per agent step, and every `complete()` call is counted
+  from its `model_call` record, which the agent emits with or without usage.
 - **Where it is kept.** An attempt's usage (tokens, model calls, tool calls) is journaled once, as
   `AttemptUsageRecorded` as soon as its agent ends, before the lease check, the verification and
   the outcome, and only when it is not zero. A separate event instead of new fields on

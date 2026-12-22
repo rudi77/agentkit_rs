@@ -28,6 +28,7 @@ use crate::tools::ToolRegistry;
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ctxman::compaction::{
@@ -242,6 +243,9 @@ struct LlmCompactionModel {
     /// Where the usage of each call goes until the agent emits it, see
     /// [`ManagedContext::take_usage`].
     usage: Arc<Mutex<Vec<Usage>>>,
+    /// Counts the calls without reported usage, see
+    /// [`ManagedContext::take_calls_without_usage`].
+    calls_without_usage: Arc<AtomicUsize>,
 }
 
 impl CompactionModel for LlmCompactionModel {
@@ -267,8 +271,11 @@ impl CompactionModel for LlmCompactionModel {
             .llm
             .complete_with_usage(&[json!({"role": "user", "content": prompt})], None);
         // Also for a failed reply: the provider billed it.
-        if let Some(usage) = usage {
-            record_usage(&self.usage, usage);
+        match usage {
+            Some(usage) => record_usage(&self.usage, usage),
+            None => {
+                self.calls_without_usage.fetch_add(1, Ordering::SeqCst);
+            }
         }
         let reply = reply.map_err(CtxmanError::Compaction)?;
         Ok(CompactionResult {
@@ -356,6 +363,9 @@ pub struct ManagedContext {
     /// emits it as `token_usage` ([`ManagedContext::take_usage`]); shared with
     /// the compaction model of every session.
     usage: Arc<Mutex<Vec<Usage>>>,
+    /// The same calls as far as the provider reported no usage for them
+    /// ([`ManagedContext::take_calls_without_usage`]); shared like `usage`.
+    calls_without_usage: Arc<AtomicUsize>,
     /// Baut die Dienste einer Session — für die erste und für jede nach
     /// [`ManagedContext::reset`].
     services: ServiceFactory,
@@ -427,7 +437,9 @@ impl ManagedContext {
 
         let fact_listener: Arc<Mutex<Option<crate::FactListener>>> = Arc::default();
         let usage: Arc<Mutex<Vec<Usage>>> = Arc::default();
+        let calls_without_usage: Arc<AtomicUsize> = Arc::default();
         let compaction_usage = usage.clone();
+        let compaction_calls = calls_without_usage.clone();
         // Die Services gehören der Session. Eine Fabrik statt eines Werts, weil
         // `reset` eine FRISCHE Session braucht — mit denselben Diensten.
         let state_dir = cfg.state_dir.clone();
@@ -450,6 +462,7 @@ impl ManagedContext {
                 compaction_model: Some(Box::new(LlmCompactionModel {
                     llm: compaction_llm.clone(),
                     usage: compaction_usage.clone(),
+                    calls_without_usage: compaction_calls.clone(),
                 })),
                 promotion_sink: Some(Box::new(FilePromotionSink {
                     path: facts.clone(),
@@ -475,6 +488,7 @@ impl ManagedContext {
             tokenizer,
             fact_listener,
             usage,
+            calls_without_usage,
             services,
         })
     }
@@ -537,7 +551,9 @@ impl ManagedContext {
         let tokenizer = policy.tokenizer.clone();
         let tokenizer_name = tokenizer.clone();
         let usage: Arc<Mutex<Vec<Usage>>> = Arc::default();
+        let calls_without_usage: Arc<AtomicUsize> = Arc::default();
         let compaction_usage = usage.clone();
+        let compaction_calls = calls_without_usage.clone();
         let services: ServiceFactory = Arc::new(move || {
             Ok(CtxmanServices {
                 blob_store: Box::new(InMemoryBlobStore::new()),
@@ -546,6 +562,7 @@ impl ManagedContext {
                 compaction_model: Some(Box::new(LlmCompactionModel {
                     llm: llm.clone(),
                     usage: compaction_usage.clone(),
+                    calls_without_usage: compaction_calls.clone(),
                 })),
                 promotion_sink: None,
                 ..Default::default()
@@ -557,6 +574,7 @@ impl ManagedContext {
             snapshot_path: PathBuf::new(),
             fact_listener: Arc::default(),
             usage,
+            calls_without_usage,
             services,
             resumed: false,
             tokenizer,
@@ -904,6 +922,13 @@ impl ManagedContext {
     /// model, and `--usage-file` names only the agent's model.
     pub fn take_usage(&self) -> Vec<Usage> {
         std::mem::take(&mut *self.usage.lock().unwrap())
+    }
+
+    /// The number of compaction and fact-extraction calls without reported
+    /// usage since the last call; resets it. The agent emits each as a
+    /// `model_call` record ([`crate::MODEL_CALL`]).
+    pub fn take_calls_without_usage(&self) -> usize {
+        self.calls_without_usage.swap(0, Ordering::SeqCst)
     }
 
     /// Jedes Segment einzeln, in Render-Reihenfolge, plus Policy-Eckdaten —
