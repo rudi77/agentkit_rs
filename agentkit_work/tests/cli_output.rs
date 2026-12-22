@@ -29,7 +29,8 @@ fn tmp_dir(name: &str) -> PathBuf {
     dir
 }
 
-/// Runs `work <words> -w <ws>` with a model that has no answers.
+/// Runs `work <words> -w <ws>` with a model that has no answers. `run` gets
+/// `--demo`, so `AGENTKIT_PROVIDER` of the caller cannot interfere.
 fn work(ws: &Path, words: &[&str]) -> (ExitCode, String, String) {
     let build: &LlmBuilder<'_> =
         &|_: &str, _: bool| Ok(Arc::new(FakeLlm::new(vec![])) as Arc<dyn Llm>);
@@ -47,6 +48,9 @@ fn work(ws: &Path, words: &[&str]) -> (ExitCode, String, String) {
         trace: None,
     };
     let mut argv: Vec<String> = words.iter().map(|w| w.to_string()).collect();
+    if words[0] == "run" {
+        argv.push("--demo".to_string());
+    }
     argv.extend(["-w".to_string(), ws.to_string_lossy().to_string()]);
     let (mut out, mut err) = (Vec::new(), Vec::new());
     let code = dispatch_with_io(&argv, deps, &mut out, &mut err);
@@ -166,10 +170,10 @@ fn completed_item() -> Vec<WorkEvent> {
     ]
 }
 
-/// One item per line `status` can show: failed (`W-1`), blocked by it (`W-2`),
+/// Items for every line `status` can show: failed (`W-1`), blocked by it (`W-2`),
 /// running as a swarm (`W-3`), waiting for it (`W-4`) and one waiting item per
-/// verification policy (`W-5` to `W-8`).
-fn journal_with_every_item_state(ws: &Path) {
+/// verification policy (`W-5` to `W-8`), and completed (`W-9`).
+fn journal_with_mixed_items(ws: &Path) {
     let mut swarm = item(3, &[], VerificationPolicy::None);
     swarm.executor = ExecutorKind::Swarm {
         template: "team".into(),
@@ -224,23 +228,34 @@ fn journal_with_every_item_state(ws: &Path) {
             },
         ]);
     }
+    let mut done = item(9, &[], VerificationPolicy::None);
+    done.kind = WorkItemKind::Review;
+    events.extend([
+        created(done),
+        claimed(9, 1),
+        finished(9, AttemptStatus::Succeeded),
+        WorkEvent::WorkItemCompleted {
+            item: "W-9".into(),
+            attempt: "A-9".into(),
+            at_ms: 0,
+        },
+    ]);
     journal(ws, events);
 }
 
-/// Replaces the two values that depend on the clock.
+/// Replaces the two numbers that depend on the clock, and nothing else.
 fn without_clock(text: &str) -> String {
-    text.lines()
-        .map(|line| {
-            if line.starts_with("Laufzeit") {
-                "Laufzeit      : <clock> / 90s\n".to_string()
-            } else if let Some((head, _)) = line.split_once("Lease ") {
-                assert!(line.ends_with("s verbleibend"), "{line}");
-                format!("{head}Lease <clock>\n")
-            } else {
-                format!("{line}\n")
-            }
-        })
-        .collect()
+    let mut masked = text.to_string();
+    for before in ["Laufzeit      : ", ", Lease "] {
+        let start = masked.find(before).expect(before) + before.len();
+        let digits = masked[start..]
+            .bytes()
+            .take_while(u8::is_ascii_digit)
+            .count();
+        assert!(digits > 0, "{text}");
+        masked.replace_range(start..start + digits, "<clock>");
+    }
+    masked
 }
 
 // ------------------------------------------------------------------- status
@@ -250,27 +265,27 @@ Projekt       : Demo (demo)
 Status        : active
 Lauf          : R-1 — running
 Budget        : max_wall_time_secs=90 max_work_items=- max_attempts_per_item=3 max_steps_per_attempt=40 max_parallel_agents=1 retry_backoff_secs=0 max_tokens=1000 max_model_calls=- max_tool_calls=-
-Items         : awaiting_verification=4 canceled=0 completed=0 failed=1 pending=2 running=1
-Plan          : Bis zu 6 Items gleichzeitig, 2 Stufen nacheinander.
+Items         : awaiting_verification=4 canceled=0 completed=1 failed=1 pending=2 running=1
+Plan          : Bis zu 7 Items gleichzeitig, 2 Stufen nacheinander.
 Blockiert     : W-2
 Wartend       : W-4
 Wartet auf Freigabe: W-5 (agentkit work approve|reject W-5 -p demo); W-6 (automatisierte Prüfung ('make test') durch einen Absturz unterbrochen — 'agentkit work run/resume demo' räumt automatisch auf); W-7 (wartet auf ein automatisch angelegtes Prüf-Item (Kind 'review') — siehe 'agentkit work items demo'); W-8 (verification 'peer_review' runs inside the attempt; if no 'agentkit work run' is active, it was interrupted and 'agentkit work run/resume demo' releases the item for a new attempt)
 Schwarm-Items : W-3 (team)
 Git-Items     : W-1 (work/demo/W-1 @ abc123), W-2 (work/demo/W-2, noch kein Commit), W-3 (work/demo/W-3, noch kein Commit), W-4 (work/demo/W-4, noch kein Commit)
-Laufzeit      : <clock> / 90s
-Items gesamt  : 8 / -
-Versuche      : 6
+Laufzeit      : <clock>s / 90s
+Items gesamt  : 9 / -
+Versuche      : 7
 Artefakte     : 1
 Tokens        : 0 / 1000
 Model calls   : 0 / -
 Tool calls    : 0 / -
-Aktuelles Item: W-3 'Item 3' — Agent worker-1, Versuch 1/1, Lease <clock>
+Aktuelles Item: W-3 'Item 3' — Agent worker-1, Versuch 1/1, Lease <clock>s verbleibend
 ";
 
 #[test]
 fn status_text_shows_every_line_in_a_fixed_order() {
     let ws = tmp_dir("status_text");
-    journal_with_every_item_state(&ws);
+    journal_with_mixed_items(&ws);
     let (code, out, err) = work(&ws, &["status", "demo"]);
     assert_eq!((code, err.as_str()), (ExitCode::Success, ""));
     assert_eq!(without_clock(&out), STATUS_TEXT);
@@ -279,20 +294,23 @@ fn status_text_shows_every_line_in_a_fixed_order() {
 #[test]
 fn status_json_carries_the_same_facts() {
     let ws = tmp_dir("status_json");
-    journal_with_every_item_state(&ws);
+    journal_with_mixed_items(&ws);
     let (code, out, err) = work(&ws, &["status", "demo", "--format", "json"]);
     assert_eq!((code, err.as_str()), (ExitCode::Success, ""));
     let mut doc: Value = serde_json::from_str(&out).unwrap();
     assert!(doc["elapsed_wall_secs"].take().is_u64());
-    assert_eq!(doc["running_item"], doc["running_items"][0]);
-    assert_eq!(doc["running_items"].as_array().unwrap().len(), 1);
-    assert_eq!(doc["running_items"][0]["id"], "W-3");
-    for key in ["running_item", "running_items"] {
-        doc[key].take();
+    for running in ["/running_item", "/running_items/0"] {
+        let lease = doc.pointer_mut(&format!("{running}/lease_remaining_secs"));
+        assert!(lease.unwrap().take().is_i64(), "{out}");
     }
-    for waiting in doc["awaiting_verification_items"].as_array_mut().unwrap() {
-        assert!(!waiting["hint"].take().as_str().unwrap().is_empty());
-    }
+    let running = json!({
+        "id": "W-3",
+        "title": "Item 3",
+        "agent_id": "worker-1",
+        "attempt": 1,
+        "max_attempts": 1,
+        "lease_remaining_secs": null,
+    });
     assert_eq!(
         doc,
         json!({
@@ -317,17 +335,39 @@ fn status_json_carries_the_same_facts() {
                 "pending": 2,
                 "running": 1,
                 "awaiting_verification": 4,
-                "completed": 0,
+                "completed": 1,
                 "failed": 1,
                 "canceled": 0,
             },
             "blocked_items": ["W-2"],
             "waiting_items": ["W-4"],
             "awaiting_verification_items": [
-                { "id": "W-5", "policy": "human_approval", "hint": null },
-                { "id": "W-6", "policy": "automated_tests(make test)", "hint": null },
-                { "id": "W-7", "policy": "independent_agent", "hint": null },
-                { "id": "W-8", "policy": "peer_review", "hint": null },
+                {
+                    "id": "W-5",
+                    "policy": "human_approval",
+                    "hint": "agentkit work approve|reject W-5 -p demo",
+                },
+                {
+                    "id": "W-6",
+                    "policy": "automated_tests(make test)",
+                    "hint": "automatisierte Prüfung ('make test') durch einen Absturz \
+                        unterbrochen — 'agentkit work run/resume demo' räumt \
+                        automatisch auf",
+                },
+                {
+                    "id": "W-7",
+                    "policy": "independent_agent",
+                    "hint": "wartet auf ein automatisch angelegtes Prüf-Item (Kind \
+                        'review') — siehe 'agentkit work items demo'",
+                },
+                {
+                    "id": "W-8",
+                    "policy": "peer_review",
+                    "hint": "verification 'peer_review' runs inside the attempt; if no \
+                        'agentkit work run' is active, it was interrupted and \
+                        'agentkit work run/resume demo' releases the item for a new \
+                        attempt",
+                },
             ],
             "swarm_items": [{ "id": "W-3", "template": "team" }],
             "git_items": [
@@ -337,16 +377,16 @@ fn status_json_carries_the_same_facts() {
                 { "id": "W-4", "branch": "work/demo/W-4", "commit": null },
             ],
             "git_stray_branch_note": null,
-            "attempts_total": 6,
+            "attempts_total": 7,
             "artifacts_total": 1,
             "tokens": 0,
             "model_calls": 0,
             "tool_calls": 0,
             "elapsed_wall_secs": null,
-            "item_count": 8,
-            "running_item": null,
-            "running_items": null,
-            "plan_shape": { "parallel": 6, "stages": 2 },
+            "item_count": 9,
+            "running_item": running,
+            "running_items": [running],
+            "plan_shape": { "parallel": 7, "stages": 2 },
         })
     );
 }
@@ -523,15 +563,7 @@ fn run_stops_when_the_base_branch_cannot_be_restored() {
     let ws = tmp_dir("restore_failed");
     let path = ws.to_string_lossy().to_string();
     agentkit_work::git::init_repo_with_commit(&path);
-    // The project directory lies in the workspace; keep the tree clean.
-    std::fs::write(ws.join(".git/info/exclude"), ".agentkit/\n").unwrap();
-    std::fs::write(ws.join(".git/HEAD"), "ref: refs/heads/work/demo/W-1\n").unwrap();
-    std::fs::create_dir_all(ws.join(".git/refs/heads/work/demo")).unwrap();
-    std::fs::copy(
-        ws.join(".git/refs/heads/main"),
-        ws.join(".git/refs/heads/work/demo/W-1"),
-    )
-    .unwrap();
+    agentkit_work::git::ensure_item_branch(&path, "work/demo/W-1", "main").unwrap();
     journal(&ws, vec![project(&ws, true), run_started(Some("gone"))]);
     let (code, out, err) = work(&ws, &["run", "demo"]);
     assert_eq!((code, out.as_str()), (ExitCode::GeneralError, ""), "{err}");

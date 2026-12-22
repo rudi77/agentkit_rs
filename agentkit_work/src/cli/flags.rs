@@ -83,7 +83,7 @@ const MAY_BE_EMPTY: &[&str] = &[
 ];
 
 /// Does the work option `name` take a value? For a frontend that removes its
-/// own flags from the arguments before [`dispatch`]: it must leave the value
+/// own flags from the arguments before [`dispatch`](super::dispatch): it must leave the value
 /// of a work option alone, even one that reads like a frontend flag.
 pub fn takes_value(name: &str) -> bool {
     VALUE_OPTIONS.contains(&name)

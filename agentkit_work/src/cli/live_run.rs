@@ -13,7 +13,8 @@ use crate::store::WorkStore;
 use super::display::run_status_str;
 use super::project::{latest_run_id, project_dir, report_work_error};
 
-/// Opens the project for writing like [`open_project`]. When the lock is
+/// Opens the project for writing like
+/// [`open_project`](super::project::open_project). When the lock is
 /// held by a live `work run` that reads requests (see `control`), it leaves
 /// `request` for that runner instead and returns that path's exit code as
 /// `Err`. Opening first means a request file left by a crashed runner never

@@ -1746,7 +1746,8 @@ run that works the edited text and skips the deleted item, a run whose items wer
 `Blocked`, and the two CLI verbs.
 
 `cli_output.rs` pins the wording and order of the output: the complete `status` text and JSON
-for a journal with an item in every state, and the refusals and hints `run` writes before the
+for a journal with completed, failed, blocked, running, waiting and awaiting items (canceling ends
+a whole run, so `canceled` stays 0; only elapsed and lease seconds are masked), and the refusals and hints `run` writes before the
 first attempt.
 
 Die Testdateien lesen sich als Spezifikation: `state.rs` (Statusmaschine, Readiness,
