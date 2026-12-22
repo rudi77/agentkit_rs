@@ -1473,16 +1473,15 @@ impl GitAttemptCtx {
         }
     }
 
-    /// Whether the item branch still contains `commit`. Always true when
-    /// `Inactive`.
-    fn branch_contains(&self, commit: &str) -> Result<bool, WorkError> {
-        match self {
-            GitAttemptCtx::Active(a) => {
-                crate::git::branch_contains(&a.repo_workspace, &a.branch, commit)
-                    .map_err(WorkError::Invalid)
-            }
-            GitAttemptCtx::Inactive => Ok(true),
-        }
+    /// The problem when the item branch no longer contains `tip`, the result
+    /// of an earlier [`Self::tip`]; else `None`.
+    fn lost_commit(&self, tip: Option<&str>) -> Result<Option<String>, WorkError> {
+        let (GitAttemptCtx::Active(a), Some(tip)) = (self, tip) else {
+            return Ok(None);
+        };
+        let kept = crate::git::branch_contains(&a.repo_workspace, &a.branch, tip)
+            .map_err(WorkError::Invalid)?;
+        Ok((!kept).then(|| format!("commit '{tip}' is no longer in branch '{}'", a.branch)))
     }
 
     /// Workspace des Agenten im Worktree — `None` ohne Git-Isolation, dann
@@ -2650,11 +2649,28 @@ fn run_sync_checks(
         // No check starts once the run was stopped, the first one included:
         // it would have side effects and no verdict.
         let outcome = if meta.stop.is_set() {
-            CheckOutcome::Interrupted
+            Ok(CheckOutcome::Interrupted)
         } else {
-            run_sync_check(store, &meta, &summary, check, pkg, executor, on_progress)?
+            run_sync_check(store, &meta, &summary, check, pkg, executor, on_progress)
         };
-        match outcome {
+        // A lost commit counts more than the answer of the check: a rejection,
+        // a stop or an error would lead to a retry on the shortened branch,
+        // where nothing shows the loss any more.
+        if !matches!(outcome, Ok(CheckOutcome::Passed { .. })) {
+            if let Some(problem) = meta.git.lost_commit(tip.as_deref())? {
+                let answer = match outcome {
+                    Ok(CheckOutcome::Rejected { by, reason }) => format!("{by}: {reason}"),
+                    Err(e) => format!("the check could not run: {e}"),
+                    Ok(_) => "the check was interrupted".to_string(),
+                };
+                return record_commit_failure(
+                    store,
+                    &meta,
+                    format!("the attempt did not pass its verification ({answer}), and {problem}."),
+                );
+            }
+        }
+        match outcome? {
             CheckOutcome::Passed { by, note } => passed.push((by, note)),
             CheckOutcome::Rejected { by, reason } => {
                 return record_verification_rejected(
@@ -2700,18 +2716,12 @@ fn run_sync_checks(
             format!("the attempt passed its verification, but {problem}."),
         );
     }
-    if let Some(tip) = tip {
-        if !meta.git.branch_contains(&tip)? {
-            return record_commit_failure(
-                store,
-                &meta,
-                format!(
-                    "the attempt passed its verification, but commit '{tip}' is no longer in \
-                     branch '{}'.",
-                    meta.git.branch_name().unwrap_or_default()
-                ),
-            );
-        }
+    if let Some(problem) = meta.git.lost_commit(tip.as_deref())? {
+        return record_commit_failure(
+            store,
+            &meta,
+            format!("the attempt passed its verification, but {problem}."),
+        );
     }
     // A fresh timestamp AFTER the checks, which can take minutes: `meta.at_ms`
     // is from before them, and reusing it would date `WorkItemCompleted`
