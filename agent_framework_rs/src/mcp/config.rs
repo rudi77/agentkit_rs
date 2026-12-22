@@ -19,7 +19,7 @@ pub struct McpServerSpec {
     pub disabled: bool,
     /// Allowlist der Tool-Namen aus `"tools": [...]` in der Config. Leer/fehlend
     /// heißt "alle Tools des Servers" — ein Server mit Dutzenden Tools (Azure-MCP:
-    /// 70) muss nicht alle in die Registry bringen, siehe [`aktive_tools`].
+    /// 70) muss nicht alle in die Registry bringen, siehe [`aktive_tools`](super::hub::aktive_tools).
     pub tools: Vec<String>,
 }
 
@@ -193,7 +193,7 @@ pub fn load_mcp_config(path: &str) -> Result<Vec<McpServerSpec>, String> {
 /// Sucht die PROJEKT-Ebene der MCP-Config: zuerst `<workspace>/.mcp.json`, dann
 /// `./.mcp.json`, dann die `mcp.json`-Varianten. Gibt den ersten existierenden Pfad
 /// zurück. Ergänzt wird das um die benutzerweite Ebene ([`user_mcp_config`]), die
-/// [`McpHub::from_config`] unabhängig davon immer mit einbezieht.
+/// [`McpHub::from_config`](super::McpHub::from_config) unabhängig davon immer mit einbezieht.
 pub fn discover_mcp_config(workspace: &str) -> Option<String> {
     let candidates = [
         format!("{workspace}/.mcp.json"),

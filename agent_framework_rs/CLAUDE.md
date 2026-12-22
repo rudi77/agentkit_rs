@@ -110,7 +110,9 @@ One level up there is `swarm` (in `../agentkit_swarm/src/dynamic.rs`, injected b
 
 ### MCP
 
-`src/mcp.rs` uses synchronous JSON-RPC over stdio. A single writer thread owns stdin. Requests share a bounded queue with replies and notifications so a full pipe cannot block the reader, request deadlines or shutdown. The writer skips requests whose waiters have gone away. A write already in progress may complete after timeout.
+`src/mcp.rs` holds the client (`MCPClient`), the rendering of results and the program lookup. Its submodules: `mcp/config.rs` (`.mcp.json`), `mcp/session.rs` (transport session, handshake, restarting `Link`), `mcp/hub.rs` (`McpHub`), `mcp/resource.rs`.
+
+The client uses synchronous JSON-RPC over stdio. A single writer thread owns stdin. Requests share a bounded queue with replies and notifications so a full pipe cannot block the reader, request deadlines or shutdown. The writer skips requests whose waiters have gone away. A write already in progress may complete after timeout.
 
 The reader thread routes each reply by ID, so several requests can be in flight on one connection. A message with `method` is never a response. For JSON-RPC 2.0 server requests, `spawn_answering_reader` and `server_request_reply` answer `ping` with `{}` and other requests with `-32601` ("Method not found"). They drop incoming notifications. The reader counts invalid lines and reports them on a timeout or closed connection (`Peer::invalid_lines`).
 
