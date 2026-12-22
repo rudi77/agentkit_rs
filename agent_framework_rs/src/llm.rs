@@ -245,6 +245,15 @@ pub trait Llm: Send + Sync {
     fn cache_identity(&self) -> Option<String> {
         None
     }
+
+    /// Endpoint plus model or deployment, the unit a provider limits. A
+    /// `Retry-After` makes every request with the same key wait, across all
+    /// agents of the process, and no other. `None` = no own identity: all
+    /// such models share one gate. Only a hash of it is kept, and it is never
+    /// shown. Wrappers must forward it.
+    fn rate_limit_key(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Ein LLM, dessen Ziel sich zur Laufzeit austauschen lässt (`/model NAME`).
@@ -321,6 +330,10 @@ impl Llm for SwitchLlm {
     fn cache_identity(&self) -> Option<String> {
         self.aktuell().cache_identity()
     }
+
+    fn rate_limit_key(&self) -> Option<String> {
+        self.aktuell().rate_limit_key()
+    }
 }
 
 /// The target a [`SwitchLlm`] had at one moment, together with its label: a
@@ -362,6 +375,10 @@ impl Llm for LabelledTarget {
 
     fn cache_identity(&self) -> Option<String> {
         self.llm.cache_identity()
+    }
+
+    fn rate_limit_key(&self) -> Option<String> {
+        self.llm.rate_limit_key()
     }
 }
 
@@ -1508,14 +1525,21 @@ mod openai {
             (crate::config::url_for_display(&full) != full).then_some(full)
         }
 
+        fn rate_limit_key(&self) -> Option<String> {
+            let url = format!("{}{}", self.base, self.query);
+            Some(crate::config::rate_limit_key(&url, &self.model))
+        }
+
         fn complete(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<Message, String> {
             self.complete_with_usage(messages, tools).0
         }
 
         fn complete_with_usage(&self, messages: &[Value], tools: Option<&[Value]>) -> MeteredReply {
-            let sent = crate::agent::retry_request(crate::agent::DEFAULT_RETRY_BACKOFF_MS, || {
-                self.send(messages, tools, false)
-            });
+            let sent = crate::agent::retry_request_to(
+                self.rate_limit_key(),
+                crate::agent::DEFAULT_RETRY_BACKOFF_MS,
+                || self.send(messages, tools, false),
+            );
             let (resp, wire) = match sent {
                 Ok(sent) => sent,
                 Err(e) => return (Err(e), None),
@@ -2615,6 +2639,43 @@ mod openai {
             let mut chat = OpenAiLlm::openai("k", "m");
             chat.reasoning_summary = Some("auto".into());
             assert!(chat.body(&[], None, true).get("reasoning").is_none());
+        }
+
+        /// The gate follows endpoint and model: options and the wire format do
+        /// not split it, another model or endpoint does.
+        #[test]
+        fn the_rate_limit_key_names_endpoint_and_model() {
+            let key = |llm: OpenAiLlm| llm.rate_limit_key().unwrap();
+            let base = key(OpenAiLlm::openai("k", "m"));
+            assert_eq!(base, key(responses(OpenAiLlm::openai("k", "m"))));
+            assert_ne!(base, key(OpenAiLlm::openai("k", "other")));
+            assert_ne!(
+                base,
+                key(OpenAiLlm::compatible("http://localhost:1/v1", "k", "m"))
+            );
+            let azure = |d, v| key(OpenAiLlm::azure("https://a.example", "k", d, v));
+            assert_ne!(azure("one", "v"), azure("two", "v"));
+            assert_eq!(azure("one", "2024-10-21"), azure("one", "2025-01-01"));
+
+            let compatible = |url| key(OpenAiLlm::compatible(url, "k", "m"));
+            let one = compatible("https://a.example/v1?deployment=one");
+            for same in [
+                "https://user:pass@a.example/v1?deployment=one",
+                "https://A.example/v2/?api-version=x&deployment=one#top",
+            ] {
+                assert_eq!(one, compatible(same), "{same}");
+            }
+            for other in [
+                "https://a.example/v1?deployment=two",
+                "https://a.example/v1",
+                "https://a.example:8443/v1?deployment=one",
+                "http://a.example/v1?deployment=one",
+                "https://a.example/team/v1?deployment=one",
+            ] {
+                assert_ne!(one, compatible(other), "{other}");
+            }
+            let switch = SwitchLlm::new(Arc::new(OpenAiLlm::openai("k", "m")), "x");
+            assert_eq!(switch.rate_limit_key().unwrap(), base);
         }
     }
 }

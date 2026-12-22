@@ -9,12 +9,10 @@
 //! tools are dropped, and when agentkit exits by force. Opt-in: the three tools are only registered
 //! after [`CodingTools::with_background_shells`](super::CodingTools::with_background_shells).
 
-pub(super) mod lifeline;
-
 use super::piped;
-use super::{drain, kill_tree, shell_command, teile_ausgabe, Ausgabe};
+use super::{drain, shell_command, teile_ausgabe, Ausgabe};
 use super::{CodingTools, LESER_FRIST, SHELL_OUTPUT_BUDGET};
-use lifeline::{spawn_tied, Lifeline};
+use crate::child_process::{kill_tree, spawn_tied, Lifeline};
 use std::process::Child;
 use std::sync::{Arc, Mutex};
 use std::thread::JoinHandle;

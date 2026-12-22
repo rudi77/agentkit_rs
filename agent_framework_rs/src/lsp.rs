@@ -53,7 +53,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use crate::agent::{stopped, Cancel};
-use crate::coding::{spawn_tied, Lifeline};
+use crate::child_process::{self, spawn_tied, Lifeline};
 use crate::jsonrpc::{error_msg, notification, result_msg};
 
 /// How long a tool call waits for the first diagnostics of the edited file
@@ -723,14 +723,12 @@ impl Drop for Server {
             let _ = self.send(json!({"jsonrpc": "2.0", "method": "exit"}));
         }
         self.out.take();
-        let deadline = Instant::now() + SHUTDOWN_GRACE;
-        while matches!(self.child.try_wait(), Ok(None)) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        // The direct child may already have exited, leaving workers behind.
-        self.lifeline.cut();
-        let _ = self.child.kill();
-        let _ = self.child.wait();
+        child_process::shut_down(
+            &mut self.child,
+            Some(&mut self.lifeline),
+            SHUTDOWN_GRACE,
+            Duration::ZERO,
+        );
     }
 }
 
