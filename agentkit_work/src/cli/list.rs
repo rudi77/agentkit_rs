@@ -3,7 +3,7 @@
 use std::fs;
 use std::io::Write;
 
-use agentkit::{ExitCode, OutputFormat};
+use agentkit::{printable_line, ExitCode, OutputFormat};
 use serde_json::{json, Value};
 
 use crate::error::WorkError;
@@ -12,6 +12,7 @@ use crate::store::WorkStore;
 
 use super::display::{
     executor_kind_str, git_item_display, project_status_str, verification_policy_str,
+    write_printable,
 };
 use super::flags::{dir_override_of, parse_flags_checked, parse_format, workspace_of};
 use super::project::{latest_run_id, open_project_read_only, report_work_error, work_root};
@@ -70,18 +71,20 @@ pub(super) fn cmd_list(args: &[String], out: &mut dyn Write, err: &mut dyn Write
             let _ = writeln!(out, "{}", Value::Array(doc));
         }
         OutputFormat::Text => {
+            let mut text = Vec::new();
             if projects.is_empty() {
-                let _ = writeln!(out, "Keine Vorhaben unter '{}'.", root.display());
+                let _ = writeln!(text, "Keine Vorhaben unter '{}'.", root.display());
             }
             for p in &projects {
                 let _ = writeln!(
-                    out,
+                    text,
                     "{}\t{}\t{}",
                     p.id,
                     project_status_str(p.status),
-                    p.title
+                    printable_line(&p.title)
                 );
             }
+            write_printable(out, &text);
         }
     }
     ExitCode::Success
@@ -159,8 +162,9 @@ pub(super) fn cmd_items(args: &[String], out: &mut dyn Write, err: &mut dyn Writ
             let _ = writeln!(out, "{}", Value::Array(doc));
         }
         OutputFormat::Text => {
+            let mut text = Vec::new();
             if items.is_empty() {
-                let _ = writeln!(out, "Keine Work Items im aktiven Lauf.");
+                let _ = writeln!(text, "Keine Work Items im aktiven Lauf.");
             }
             for it in &items {
                 let blocked = if !snapshot.blocked_by(&it.id).is_empty() {
@@ -175,7 +179,9 @@ pub(super) fn cmd_items(args: &[String], out: &mut dyn Write, err: &mut dyn Writ
                 // Zeile wiederholt wird.
                 let executor = match &it.executor {
                     ExecutorKind::SingleAgent => String::new(),
-                    ExecutorKind::Swarm { template } => format!(" [SCHWARM: {template}]"),
+                    ExecutorKind::Swarm { template } => {
+                        format!(" [SCHWARM: {}]", printable_line(template))
+                    }
                 };
                 // Nur anzeigen, wenn Git-Isolation an ist UND dieses Item
                 // einen eigenen Branch bekommt (Phase 7, §19) — dieselbe
@@ -194,18 +200,19 @@ pub(super) fn cmd_items(args: &[String], out: &mut dyn Write, err: &mut dyn Writ
                     it.dependencies.join(",")
                 };
                 let _ = writeln!(
-                    out,
+                    text,
                     "{}\t{}\t{}\t{}\t{}\t{}/{}\t{}{blocked}{executor}{git}",
                     it.id,
                     it.status,
                     it.priority,
-                    it.title,
+                    printable_line(&it.title),
                     deps,
                     it.attempt_count,
                     it.max_attempts,
-                    verification_policy_str(&it.verification_policy),
+                    printable_line(&verification_policy_str(&it.verification_policy)),
                 );
             }
+            write_printable(out, &text);
         }
     }
     ExitCode::Success

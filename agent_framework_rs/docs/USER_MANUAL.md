@@ -1934,7 +1934,10 @@ in einer Logdatei wären Steuerzeichen bloß Müll.
 so an escape sequence in a file, an answer or an agent name cannot clear the screen or
 change the window title. Only the display is filtered: the model gets the original text,
 and so do a pipe, the `-o` file, `/export FILE` and `--format stream-json`. The trace keeps
-the characters too, but shortens texts over 8,000 characters.
+the characters too, but shortens texts over 8,000 characters. The text output of
+`agentkit skills`, `agentkit plugins` and the listings of `agentkit work` (`status`, `list`,
+`items`, `events`, `watch`, the plan review of `run`) is filtered in a pipe as well, and a
+title or description always stays on one line; `--format json` and `pack` are not changed.
 
 Antworten werden im interaktiven REPL **als Markdown ausgezeichnet**: Überschriften fett
 (ohne die Rauten), Aufzählungen mit `•`, `**fett**` und `` `code` `` hervorgehoben,

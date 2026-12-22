@@ -1,5 +1,7 @@
 //! Names and figures that more than one verb shows.
 
+use std::io::Write;
+
 use serde_json::{json, Value};
 
 use crate::model::{
@@ -8,6 +10,14 @@ use crate::model::{
     WorkItemStatus, WorkProject, WorkRun,
 };
 use crate::state::{UsageTotals, WorkState};
+
+/// Writes a finished text whose titles, commands and results are untrusted:
+/// control characters other than newline and tab become spaces. Not for JSON
+/// and not for the screen control of `work watch`.
+pub(super) fn write_printable(out: &mut dyn Write, text: &[u8]) {
+    let text = agentkit::printable_text(&String::from_utf8_lossy(text));
+    let _ = out.write_all(text.as_bytes());
+}
 
 pub(super) fn project_status_str(s: ProjectStatus) -> &'static str {
     match s {

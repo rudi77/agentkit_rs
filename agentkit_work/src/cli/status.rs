@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 
-use agentkit::{ExitCode, OutputFormat};
+use agentkit::{printable_line, ExitCode, OutputFormat};
 use serde_json::{json, Value};
 
 use crate::model::{
@@ -16,7 +16,7 @@ use super::display::{
     budget_json, budget_text, budget_usage, completion_reason_str, format_lease_remaining,
     git_item_display, git_stray_item_branch_note, plan_shape_line, project_status_str,
     run_status_str, running_item_json, running_items_info, usage_lines, verification_policy_str,
-    BudgetUsage, RunningItemInfo,
+    write_printable, BudgetUsage, RunningItemInfo,
 };
 use super::flags::{dir_override_of, parse_flags_checked, parse_format, workspace_of};
 use super::project::{latest_run_id, open_project_read_only, work_root};
@@ -92,7 +92,11 @@ pub(super) fn cmd_status(args: &[String], out: &mut dyn Write, err: &mut dyn Wri
     let view = status_view(&snapshot, project);
     match format {
         OutputFormat::Json => print_status_json(out, &view),
-        OutputFormat::Text => print_status_text(out, &view),
+        OutputFormat::Text => {
+            let mut text = Vec::new();
+            print_status_text(&mut text, &view);
+            write_printable(out, &text);
+        }
     }
     ExitCode::Success
 }
@@ -269,7 +273,8 @@ fn print_project_and_run(out: &mut dyn Write, view: &StatusView<'_>) {
     let _ = writeln!(
         out,
         "Projekt       : {} ({})",
-        view.project.title, view.project.id
+        printable_line(&view.project.title),
+        view.project.id
     );
     let _ = writeln!(
         out,
@@ -315,7 +320,7 @@ fn print_item_groups(out: &mut dyn Write, view: &StatusView<'_>) {
                 format!(
                     "{} ({})",
                     v["id"].as_str().unwrap_or("?"),
-                    v["hint"].as_str().unwrap_or("?")
+                    printable_line(v["hint"].as_str().unwrap_or("?"))
                 )
             })
             .collect();
@@ -327,7 +332,7 @@ fn print_item_groups(out: &mut dyn Write, view: &StatusView<'_>) {
         let lines: Vec<String> = items
             .swarm_items
             .iter()
-            .map(|(id, template)| format!("{id} ({template})"))
+            .map(|(id, template)| format!("{id} ({})", printable_line(template)))
             .collect();
         let _ = writeln!(out, "Schwarm-Items : {}", lines.join(", "));
     }
@@ -345,7 +350,7 @@ fn print_item_groups(out: &mut dyn Write, view: &StatusView<'_>) {
         let _ = writeln!(out, "Git-Items     : {}", lines.join(", "));
     }
     if let Some(note) = &view.git_stray_note {
-        let _ = writeln!(out, "Hinweis       : {note}");
+        let _ = writeln!(out, "Hinweis       : {}", printable_line(note));
     }
 }
 
@@ -385,7 +390,7 @@ fn print_running_items(out: &mut dyn Write, running: &[RunningItemInfo]) {
             out,
             "Aktuelles Item: {} '{}' — Agent {}, Versuch {}/{}, Lease {}",
             r.item_id,
-            r.title,
+            printable_line(&r.title),
             r.agent_id,
             r.attempt_number,
             r.max_attempts,

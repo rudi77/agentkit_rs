@@ -69,7 +69,8 @@ fn git_head(workspace: &str) -> Option<String> {
 }
 
 pub(super) fn report_work_error(err: &mut dyn Write, e: &WorkError) {
-    let _ = writeln!(err, "[FEHLER] {e}");
+    // The error may quote the journal, whose text is untrusted.
+    let _ = writeln!(err, "[ERROR] {}", agentkit::printable_text(&e.to_string()));
 }
 
 /// Befund 3 des Security-Reviews: `-w`/`--dir` dienen bei `work run` nur zum

@@ -2,24 +2,22 @@
 
 use std::io::Write;
 
-use agentkit::{one_line, AgentEvent, EventData, OutputFormat};
+use agentkit::{one_line, printable_line, AgentEvent, EventData, OutputFormat};
 use serde_json::json;
 
 use crate::model::{id_order, WorkItem, WorkItemKind, WorkItemStatus};
 use crate::runner::{RunOutcome, WorkProgress};
 use crate::state::WorkState;
 
-use super::display::{completion_reason_str, plan_shape_line};
+use super::display::{completion_reason_str, plan_shape_line, write_printable};
 
 /// Fortschritt eines Laufs nach stderr — nur `ItemStarted`/`ItemDone`/
 /// `Note`/`Checkpoint`/`Recovered` standardmäßig; einzelne `Agent(..)`-Events
 /// nur mit `--steps` (siehe Kontrakt in der Moduldoku).
 pub(super) fn render_progress(err: &mut dyn Write, progress: WorkProgress, show_steps: bool) {
-    // Titles, summaries and tool results are untrusted: filter the finished text.
     let mut text = Vec::new();
     write_progress(&mut text, progress, show_steps);
-    let text = agentkit::printable_text(&String::from_utf8_lossy(&text));
-    let _ = err.write_all(text.as_bytes());
+    write_printable(err, &text);
 }
 
 fn write_progress(err: &mut dyn Write, progress: WorkProgress, show_steps: bool) {
@@ -121,7 +119,8 @@ pub(super) fn print_plan_review(
         })
         .collect();
     items.sort_by_key(|it| id_order(&it.id));
-    let _ = writeln!(out, "\nPlan zur Freigabe ({} Items):", items.len());
+    let mut text = Vec::new();
+    let _ = writeln!(text, "\nPlan zur Freigabe ({} Items):", items.len());
     for it in &items {
         let deps = if it.dependencies.is_empty() {
             String::new()
@@ -129,21 +128,23 @@ pub(super) fn print_plan_review(
             format!(" <- {}", it.dependencies.join(", "))
         };
         let kind = crate::executor::kind_label(it.kind);
-        let _ = writeln!(out, "  {}{deps}: {} [{kind}]", it.id, it.title);
-        for kriterium in &it.acceptance_criteria {
-            let _ = writeln!(out, "      - {kriterium}");
+        let title = printable_line(&it.title);
+        let _ = writeln!(text, "  {}{deps}: {title} [{kind}]", it.id);
+        for criterion in &it.acceptance_criteria {
+            let _ = writeln!(text, "      - {}", printable_line(criterion));
         }
     }
     if let Some(line) = plan_shape_line(snapshot, run_id) {
-        let _ = writeln!(out, "\n{line}");
+        let _ = writeln!(text, "\n{line}");
     }
     let _ = writeln!(
-        out,
+        text,
         "\nUmsetzen:  agentkit work approve {id} -p {project_id} && agentkit work run {project_id}\n\
          Anpassen:  agentkit work reject {id} -p {project_id} --reason \"<was anders sein soll>\" \
          && agentkit work run {project_id}",
         id = plan.id
     );
+    write_printable(out, &text);
 }
 
 pub(super) fn print_run_outcome(out: &mut dyn Write, format: OutputFormat, res: &RunOutcome) {

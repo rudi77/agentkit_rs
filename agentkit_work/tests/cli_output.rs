@@ -578,3 +578,120 @@ fn run_stops_when_the_base_branch_cannot_be_restored() {
         "{err}"
     );
 }
+
+// ------------------------------------------------------- untrusted text
+
+/// A project whose stored texts carry control characters and a line that looks
+/// like another row.
+fn journal_with_control_characters(ws: &Path) {
+    let hostile = |text: &str| format!("{text}\u{1b}[2J\u{9b}\r\nW-99\tcompleted");
+    let mut project = project(ws, false);
+    if let WorkEvent::ProjectCreated { project } = &mut project {
+        project.title = hostile("Project");
+    }
+    let mut running = item(1, &[], VerificationPolicy::None);
+    running.title = hostile("Running");
+    running.executor = ExecutorKind::Swarm {
+        template: hostile("team"),
+    };
+    let tests = VerificationPolicy::AutomatedTests {
+        command: hostile("make"),
+    };
+    let mut waiting = item(2, &[], tests);
+    waiting.kind = WorkItemKind::Review;
+    let artifact = WorkArtifact {
+        id: "AR-1".into(),
+        work_item_id: "W-2".into(),
+        attempt_id: "A-2".into(),
+        kind: ArtifactKind::GitCommit,
+        rel_path: hostile("branch"),
+        summary: "commit".into(),
+        created_at_ms: 0,
+        commit_id: Some("abc123".into()),
+    };
+    let events = vec![
+        project,
+        run_started(None),
+        created(running),
+        created(waiting),
+        claimed(1, now_ms() + 3_600_000),
+        claimed(2, 1),
+        WorkEvent::ArtifactCreated { artifact },
+        finished(2, AttemptStatus::Succeeded),
+        WorkEvent::WorkItemSubmittedForVerification {
+            item: "W-2".into(),
+            attempt: "A-2".into(),
+            at_ms: 0,
+        },
+    ];
+    journal(ws, events);
+}
+
+fn assert_printable(verb: &str, out: &str) {
+    assert_eq!(out, agentkit::printable_text(out), "{verb}");
+    assert!(
+        !out.lines().any(|line| line.starts_with("W-99")),
+        "{verb}: {out}"
+    );
+}
+
+#[test]
+fn listings_show_stored_text_without_control_characters_or_extra_rows() {
+    let ws = tmp_dir("untrusted");
+    journal_with_control_characters(&ws);
+    for (words, shown) in [
+        (&["status", "demo"][..], "Running [2J"),
+        (&["list"], "Project [2J"),
+        (&["items", "demo"], "Running [2J"),
+        (&["events", "demo"], "branch [2J"),
+        (&["watch", "demo"], "Project [2J"),
+    ] {
+        let (code, out, err) = work(&ws, words);
+        assert_eq!((code, err.as_str()), (ExitCode::Success, ""), "{words:?}");
+        assert!(out.contains(shown), "{words:?}: {out}");
+        assert_printable(words[0], &out);
+    }
+}
+
+#[test]
+fn json_listings_keep_the_stored_text() {
+    let ws = tmp_dir("untrusted_json");
+    journal_with_control_characters(&ws);
+    let (_, out, _) = work(&ws, &["items", "demo", "--format", "json"]);
+    let items: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        items[0]["title"],
+        "Running\u{1b}[2J\u{9b}\r\nW-99\tcompleted"
+    );
+}
+
+/// The plan `work run` shows for approval is written by a model.
+#[test]
+fn plan_review_shows_stored_text_without_control_characters_or_extra_rows() {
+    let ws = tmp_dir("untrusted_plan");
+    let mut plan = item(1, &[], VerificationPolicy::HumanApproval);
+    plan.kind = WorkItemKind::Planning;
+    let mut planned = item(2, &["W-1"], VerificationPolicy::None);
+    planned.title = "Build\u{1b}[2J\nW-99".into();
+    planned.acceptance_criteria = vec!["Done\u{7}\nW-99".into()];
+    journal(
+        &ws,
+        vec![
+            project(&ws, false),
+            run_started(None),
+            created(plan),
+            created(planned),
+            claimed(1, 1),
+            finished(1, AttemptStatus::Succeeded),
+            WorkEvent::WorkItemSubmittedForVerification {
+                item: "W-1".into(),
+                attempt: "A-1".into(),
+                at_ms: 0,
+            },
+        ],
+    );
+    let (_, out, _) = work(&ws, &["run", "demo"]);
+    assert!(out.contains("Build [2J W-99 ["), "{out}");
+    assert!(out.contains("- Done  W-99\n"), "{out}");
+    assert_printable("run", &out);
+}
