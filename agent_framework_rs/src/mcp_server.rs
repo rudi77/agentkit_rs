@@ -72,7 +72,7 @@ pub fn serve_with_skills(
             Err(e) => return Err(e),
         }
         let line = buf.strip_suffix(b"\n").unwrap_or(&buf);
-        if line.iter().all(u8::is_ascii_whitespace) {
+        if std::str::from_utf8(line).is_ok_and(|text| text.trim().is_empty()) {
             continue;
         }
         if let Some(reply) = handle_line(registry, catalog.as_deref(), line, version) {
@@ -493,6 +493,53 @@ mod tests {
         for i in [1, 3] {
             assert_eq!(replies[i]["error"]["code"], -32600);
         }
+    }
+
+    /// The answer goes out while the line is still coming in: a server that
+    /// first collected the whole line would never answer an endless one.
+    #[test]
+    fn oversized_line_is_answered_before_it_ends() {
+        use std::cell::RefCell;
+        use std::io::{Read, Result};
+        use std::rc::Rc;
+
+        /// Endless `x`; ends as soon as the shared output holds an answer.
+        struct Endless(Rc<RefCell<Vec<u8>>>, usize);
+        impl Read for Endless {
+            fn read(&mut self, buf: &mut [u8]) -> Result<usize> {
+                if !self.0.borrow().is_empty() {
+                    return Ok(0);
+                }
+                self.1 += buf.len();
+                // One buffer of read-ahead on top of the limit is fine.
+                assert!(
+                    self.1 <= jsonrpc::MAX_LINE_BYTES + 64 * 1024,
+                    "read past the limit without an answer"
+                );
+                buf.fill(b'x');
+                Ok(buf.len())
+            }
+        }
+        struct Shared(Rc<RefCell<Vec<u8>>>);
+        impl Write for Shared {
+            fn write(&mut self, buf: &[u8]) -> Result<usize> {
+                self.0.borrow_mut().write(buf)
+            }
+            fn flush(&mut self) -> Result<()> {
+                Ok(())
+            }
+        }
+        let out = Rc::new(RefCell::new(Vec::new()));
+        let input = std::io::BufReader::new(Endless(out.clone(), 0));
+        serve(&registry(), input, Shared(out.clone()), "1").unwrap();
+        let reply: Value = serde_json::from_slice(&out.borrow()).unwrap();
+        assert_eq!(reply["error"]["code"], -32600);
+    }
+
+    /// Lines of Unicode whitespace are blank too (here a no-break space).
+    #[test]
+    fn unicode_blank_line_stays_silent() {
+        assert_eq!(roh("\u{a0}\n"), "");
     }
 
     /// An oversized line cut off by the end of the input still gets its answer.
