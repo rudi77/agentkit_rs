@@ -540,7 +540,7 @@ pub enum VerificationPolicy {
   next to the worktree it reads. On a retry the diff still starts there: a rejected
   attempt's commit stays on the branch and is merged with it, so the retry's diff shows it too
   (with predecessors the starting point is the parent of the first commit the item branch adds to
-  them).
+  them; a merge of a predecessor does not count as one, any other merge does).
   Git's output is read only up to 32 KiB (`REVIEW_DIFF_MAX_BYTES`, `runner.rs`) and cut at a
   line end; the cut names the `git diff` command for the full diff. The branch is named as
   `refs/heads/<branch>`, so a tag of the same name cannot stand in for it, and diff drivers and
@@ -896,13 +896,13 @@ die fachliche Änderung, nie das Journal, das sie beschreibt — sonst würde je
 kompletten Laufzeitzustand wachsen, und zwei Item-Branches, die beide `work.jsonl` ändern, hätten
 bei JEDEM Merge einen garantierten Konflikt im Journal.
 
-**Vor dem Versuch** (`runner::GitAttemptCtx::prepare`) wird der Worktree des Items auf dem Branch
-`work/<projekt-id>/<item-id>` angelegt (erster Versuch) oder wiederverwendet (Retry, Fortsetzung
-nach einem Abbruch oder Absturz) — dabei werden uncommittete Reste verworfen, der letzte Commit
-des Branches bleibt. Der Agent arbeitet im Worktree; liegt der Projekt-Workspace in einem
-Unterordner des Repositories, arbeitet er im selben Unterordner des Worktrees. Ohne Abhängigkeiten
-startet der erste Versuch auf `WorkRun::base_revision` (schon vor Phase 7 vorhanden, per `git rev-parse HEAD` bei `create`
-erfasst).
+**Before an attempt** (`runner::GitAttemptCtx::prepare`) the item's worktree is created on the branch
+`work/<project-id>/<item-id>` (first attempt) or reused (retry, or continuing after a stop or a
+crash). Uncommitted leftovers are discarded, except after a `CommitFailure` (see "A journaled
+success implies the commit" below); the last commit of the branch stays. The agent works in the
+worktree. If the project's workspace is a subdirectory of the repository, it works in the same
+subdirectory of the worktree. Without dependencies the first attempt starts at
+`WorkRun::base_revision` (recorded with `git rev-parse HEAD` at `create`).
 
 **Ein abhängiges Item startet auf dem Stand seiner Vorgänger** (Issue #79). Vorher startete JEDER
 Item-Branch auf `base_revision`; ein Item „Tests für W-2" sah den Code von W-2 nicht, weil der bis
@@ -936,56 +936,62 @@ in den Item-Branch, in Reihenfolge der Item-ID und mit Vorspulen (`git::merge_fa
 an attempt that was rejected in its verification stays there, so the next attempt continues on that
 work and corrects it. The tip at the start of an attempt, after the predecessor merges, is also its
 rollback point (`ActiveGitAttempt::rollback_point`): a failed or interrupted attempt loses its own
-changes, never the commit of an earlier attempt.
+changes and its own commits, never the commit of an earlier attempt. Only the changes of an attempt
+that failed at its commit (`CommitFailure`) stay in the worktree for the next one.
 
-**Nach einem ERFOLGREICHEN Versuch** (`runner::record_success`, noch VOR jeder
-Verifikationspolicy — der Commit gehört zum Agenten-Versuch selbst, unabhängig davon, was eine
-eventuell folgende Prüfung später entscheidet — und bevor der Erfolg im Journal steht, siehe
-"A journaled success implies the commit" unten): alles außer `.agentkit` wird gestagt und
-committet (`git::commit_all`). `.agentkit` ist von Staging und `git clean` explizit
-ausgeschlossen — es enthält das eigene, gerade OFFENE Journal dieser Laufzeit; ein Commit oder
-`clean`, der es mit anfasst, würde dem laufenden Prozess seine eigene Datenbasis unter den Füßen
-wegziehen. Der Commit wird als Artefakt festgehalten: neuer `ArtifactKind::GitCommit`. `rel_path`
-trägt hier bewusst KEINEN Dateipfad — dieses Artefakt entsteht nie über `work_artifact`, also gibt
-es keine Datei —, sondern den Namen des Item-Branches; die tatsächliche Commit-ID steht im neuen
-Feld `WorkArtifact::commit_id` (ein sauber benanntes zweites Feld statt einer stillen Umnutzung
-von `rel_path`, wie es die Aufgabenstellung verlangt). `AgentWorkPackage::build` schließt
-`GitCommit`-Artefakte deshalb explizit aus der Liste der Vorgänger-Artefakte aus, die dort als
-„mit `read_file` lesen" angekündigt wird — ein Branchname wäre dort irreführend. Ein eigenes
-`WorkEvent` für die Anzeige gibt es dafür bewusst NICHT (Code-Review-Befund 1): ein zweites
-Ereignis wäre ein No-op in `state::apply` gewesen und hätte nur dupliziert, was im Artefakt schon
-steht. Eine sprechende Zeile in `agentkit work events` liefert stattdessen die Anzeige selbst
-(`cli::journal_entry_kind` erkennt `artifact_created` mit `kind == "git_commit"` und nennt Commit
-und Branch), statt die generische `artifact_created`-Zeile zu zeigen — Anzeigelogik gehört in die
-Anzeige, nicht ins Journal-Schema. Hat der
-Versuch NICHTS geändert (`git diff --cached --quiet` nach dem Staging leer), entsteht KEIN
-Commit — das ist kein Fehler (eine Analyse ändert oft keine Dateien), sondern wird als
-`WorkProgress::Note` gemeldet.
+**After a SUCCESSFUL attempt** (`runner::record_success`) everything except `.agentkit` is staged
+and committed (`git::commit_all`), before any verification policy: the commit belongs to the
+attempt itself, whatever a later check decides. `.agentkit` is explicitly excluded from staging and
+from `git clean`, because it holds the runtime's own open journal; a commit or a `clean` that
+touched it would pull the data from under the running process. The commit is recorded as an
+artifact of the kind `ArtifactKind::GitCommit`. Its `rel_path` holds no file path, since no file
+belongs to it, but the name of the item branch; the commit ID is in `WorkArtifact::commit_id`.
+`AgentWorkPackage::build` leaves `GitCommit` artifacts out of the predecessor artifacts, which are
+announced as files to read with `read_file`. There is no separate `WorkEvent` for the display (code
+review finding 1): it would do nothing in `state::apply` and only repeat the artifact. The readable
+line in `agentkit work events` comes from the display code instead (`cli::journal_entry_kind`
+recognizes `artifact_created` with `kind == "git_commit"` and names commit and branch). If the
+attempt changed nothing (`git diff --cached --quiet` finds nothing after staging), there is no
+commit. That is no error, because an analysis often changes no files; it is reported as a
+`WorkProgress::Note`.
 
 **A journaled success implies the commit.** The runtime commits first, journals the `GitCommit`
-artifact next and `AttemptFinished` with `succeeded` last. When the commit fails (a rejecting
-pre-commit hook, a signing problem), the attempt is journaled as failed with Git's message
-(`FailureKind::CommitFailure`), it counts against `max_attempts`, and the run stops with that error:
-the cause usually needs the operator. The changes stay uncommitted in the item's worktree, and the
-next attempt continues on them instead of starting clean. They are kept for that one attempt: if it
-fails or is interrupted before its own commit, the rollback discards them.
+artifact next and `AttemptFinished` with `succeeded` last. If the work does not reach the item
+branch (a rejecting pre-commit hook, a signing problem, an agent that left the item branch), the
+attempt is journaled as failed with the reason (`FailureKind::CommitFailure`), it counts against
+`max_attempts`, and the run stops with that error: the cause usually needs the operator. The
+coordinator stops the run before it releases the item, so a free worker does not start the next
+attempt. The changes stay uncommitted in the item's worktree, and the next attempt continues on
+them instead of starting clean. They are kept for that one attempt: if it fails or is interrupted
+before its own commit, the rollback discards them. If the worktree is not on the item branch, the
+next attempt creates it anew; the error names the worktree, so that its content can be saved first.
 
-`recover_all` checks the same promise before it finishes a succeeded attempt under Git isolation,
-whatever the verification policy (`recovery::missing_commit`): the journaled commit must be in the
-item branch, and without a journaled commit the worktree must exist and be clean (the attempt
-changed nothing). Otherwise, for example with a journal of an older version that recorded the
-success before the commit, the item is neither completed nor submitted for verification. The
-attempt is corrected to `CommitFailure`, the item is released without counting the attempt, and
-`run`/`resume` print the reason and where the changes are. An item that already waits for
-`HumanApproval` or `IndependentAgent` is checked in the same way, except that a missing worktree is
-normal there. A process that dies between the commit and its journal entry leaves an interrupted
-attempt; its commit stays on the branch and is part of the next attempt's diff.
+One check decides whether the work of an attempt is on the item branch (`delivery::check`), and
+every path that submits or completes an item under Git isolation uses it: the runner after the
+commit and again after the synchronous checks, the recovery for every verification policy, also for
+an attempt that is already approved, `work approve`, and the `work_verdict` of an independent
+review. A journaled commit must exist and be in the item branch. Without a journaled commit the
+worktree must be on the item branch with nothing left to commit; for an item that waits for
+`HumanApproval` or `IndependentAgent` the worktree may be gone. The check has three results:
 
-**Nach einem GESCHEITERTEN Versuch** (`record_failure`/`record_interrupted`): die Änderungen
-werden verworfen (`git reset --hard <rollback point>` + `git clean -fd -e .agentkit`), nicht
-aufgehoben — das ist der Rollback aus §19. Ein gescheiterter Versuch soll den nächsten nicht
-vergiften; die Diagnose steht ohnehin im Journal (`FailureInfo` am Attempt) und in den bereits
-abgelegten Artefakten, nicht im Arbeitsbaum.
+- **The work is there:** the item continues.
+- **The work is missing**, for example with a journal of an older version that recorded the success
+  before the commit: the item is not completed. The recovery and `work_verdict` correct the attempt
+  to `CommitFailure` and release the item. This never counts as an attempt, and `run`/`resume` print
+  the reason and where the changes are. `work approve` refuses and leaves the release to the next
+  `work run`.
+- **Git fails:** the error is reported and nothing is completed or released.
+
+An author item released this way can still have an open review item for the old attempt. That
+review gives no verdict on a later attempt (`runner::reviews_other_attempt`; its brief names the
+attempt it was made for). A process that dies between the commit and its journal entry leaves an
+interrupted attempt; its commit stays on the branch and is part of the next attempt's diff.
+
+**After a FAILED or interrupted attempt** (`record_failure`/`record_interrupted`) its changes are
+discarded (`git reset --hard <rollback point>` + `git clean -fd -e .agentkit`), so that it does not
+poison the next one. The diagnosis is in the journal (`FailureInfo` of the attempt) and in the
+artifacts already stored, not in the working tree. The one exception is the `CommitFailure` above:
+its changes are finished work and stay for the next attempt.
 
 **After an attempt**, the runtime removes the worktree and its build directory with
 `git worktree remove --force`. After an interruption or a failure with retries left, it
@@ -1073,17 +1079,19 @@ upstream and tips outside the base branch's history. It checks all tips and reco
 commits, including retries, against the same base commit. If the commit of an earlier attempt is
 missing from the base branch (older versions could discard it on a retry), cleanup keeps that
 item's branch, gives the reason and removes the others. If the commit of an item's last attempt
-is missing, the base branch has lost delivered work, and cleanup stops before any deletion. Before each `git branch -d`, cleanup rechecks the checkout,
-base commit, item tip and owner. Git checks the merge against the full local base ref even
-if a tag has the same name or the checkout changes.
+is missing, the base branch has lost delivered work, and cleanup stops before any deletion. A Git
+error also stops it. Before each `git branch -d`, cleanup rechecks the checkout, base commit, item
+tip and owner. Git checks the merge against the full local base ref even if a tag has the same name
+or the checkout changes.
 With `--format json`, `branches` lists the proposed or deleted names, `dry_run` distinguishes
 the two, and `skipped` gives reasons for retained branches. A deletion error returns exit
 code 1 and leaves earlier deletions in place.
 
 The journal keeps the original branch name in `WorkArtifact::rel_path`. After cleanup,
 `agentkit work items my-project` still shows that name and the item's latest recorded
-commit ID. Pass that ID to `git show <commit-id>` to inspect the change. The base branch's
-history keeps `WorkArtifact::commit_id` reachable.
+commit ID. Pass that ID to `git show <commit-id>` to inspect the change. For a branch that cleanup
+deleted, the base branch's history keeps every recorded `WorkArtifact::commit_id` reachable. For a
+branch it kept because of a discarded commit, Git may already have pruned that commit.
 
 ### Bewusst nicht gelöst in dieser Phase
 

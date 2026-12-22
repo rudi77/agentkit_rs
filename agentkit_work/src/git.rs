@@ -214,29 +214,9 @@ pub(crate) fn cleanup_tips(
 }
 
 impl CleanupBase {
+    /// Whether the base contains `commit`; a commit Git has pruned is not in it.
     pub(crate) fn contains(&self, workspace: &str, commit: &str) -> Result<bool, String> {
-        // Journal values must identify actual objects, never revision expressions.
-        if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(format!("Invalid Git commit ID '{commit}'."));
-        }
-        let output = run(
-            workspace,
-            &[
-                "--no-replace-objects",
-                "merge-base",
-                "--is-ancestor",
-                commit,
-                &self.commit,
-            ],
-        )?;
-        match output.status.code() {
-            Some(0) => Ok(true),
-            Some(1) => Ok(false),
-            _ => Err(format!(
-                "Cannot check commit '{commit}': {}",
-                shortest_line(&output.stderr)
-            )),
-        }
+        commit_reachable(workspace, commit, &self.commit)
     }
 }
 
@@ -364,6 +344,36 @@ pub fn ensure_worktree(
     ensure_project_worktree(workspace, path, branch, start_point, None)
 }
 
+/// An error when `branch` is marked for another project directory than `owner`.
+fn refuse_foreign_branch(workspace: &str, branch: &str, owner: Option<&str>) -> Result<(), String> {
+    let Some(expected) = owner else {
+        return Ok(());
+    };
+    if branch_owner(workspace, branch)?.is_some_and(|actual| actual != expected) {
+        return Err(format!(
+            "Branch '{branch}' belongs to another project directory."
+        ));
+    }
+    Ok(())
+}
+
+/// Whether the worktree at `path` stands on `branch`, so that an attempt can
+/// continue on its uncommitted changes. The same ownership rule applies as in
+/// [`ensure_project_worktree`].
+pub(crate) fn has_project_worktree(
+    workspace: &str,
+    path: &Path,
+    branch: &str,
+    project_dir: Option<&Path>,
+) -> Result<bool, String> {
+    if !path.join(".git").exists() || current_branch(&path.to_string_lossy())? != branch {
+        return Ok(false);
+    }
+    let owner = project_dir.map(project_path).transpose()?;
+    refuse_foreign_branch(workspace, branch, owner.as_deref())?;
+    Ok(true)
+}
+
 pub(crate) fn ensure_project_worktree(
     workspace: &str,
     path: &Path,
@@ -374,12 +384,8 @@ pub(crate) fn ensure_project_worktree(
     let _admin = worktree_admin();
     let owner = project_dir.map(project_path).transpose()?;
     let existing = branch_exists(workspace, branch)?;
-    if let (true, Some(expected)) = (existing, &owner) {
-        if branch_owner(workspace, branch)?.is_some_and(|actual| actual != *expected) {
-            return Err(format!(
-                "Branch '{branch}' belongs to another project directory."
-            ));
-        }
+    if existing {
+        refuse_foreign_branch(workspace, branch, owner.as_deref())?;
     }
     prune_worktrees(workspace)?;
     let path_str = path.to_string_lossy().to_string();
@@ -636,44 +642,107 @@ pub fn diff(
     }
 }
 
-/// Whether the local branch `branch` exists and contains `commit`.
-pub(crate) fn branch_contains(workspace: &str, branch: &str, commit: &str) -> Result<bool, String> {
-    if !branch_exists(workspace, branch)? {
-        return Ok(false);
-    }
-    let refname = format!("refs/heads/{branch}");
-    let output = run(
-        workspace,
-        &["merge-base", "--is-ancestor", commit, &refname],
-    )?;
+/// Turns the exit code of a Git command that answers a question (0 yes, 1 no)
+/// into a value. Any other code is an error, never a "no".
+fn yes_or_no(output: Output, context: &str) -> Result<bool, String> {
     match output.status.code() {
         Some(0) => Ok(true),
         Some(1) => Ok(false),
-        _ => Err(format!(
-            "Cannot check commit '{commit}': {}",
-            shortest_line(&output.stderr)
-        )),
+        _ => Err(format!("{context}: {}", shortest_line(&output.stderr))),
     }
 }
 
-/// The oldest commit on the first-parent line of `HEAD` that is no merge and
-/// not contained in any of `bases`. `None`: `HEAD` adds no commit of its own.
+/// Whether `commit` exists and is reachable from `target`. A commit that Git
+/// has pruned is not reachable; only a failing Git command is an error.
+fn commit_reachable(workspace: &str, commit: &str, target: &str) -> Result<bool, String> {
+    // Journal values must identify actual objects, never revision expressions.
+    if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return Err(format!("Invalid Git commit ID '{commit}'."));
+    }
+    let context = format!("Cannot check commit '{commit}'");
+    let exists = run(
+        workspace,
+        &["--no-replace-objects", "cat-file", "-e", commit],
+    )?;
+    if !yes_or_no(exists, &context)? {
+        return Ok(false);
+    }
+    let ancestor = run(
+        workspace,
+        &[
+            "--no-replace-objects",
+            "merge-base",
+            "--is-ancestor",
+            commit,
+            target,
+        ],
+    )?;
+    yes_or_no(ancestor, &context)
+}
+
+/// Whether the local branch `branch` exists and contains `commit`.
+pub(crate) fn branch_contains(workspace: &str, branch: &str, commit: &str) -> Result<bool, String> {
+    let refname = format!("refs/heads/{branch}");
+    let exists = run(workspace, &["show-ref", "--verify", "--quiet", &refname])?;
+    if !yes_or_no(exists, &format!("Cannot check branch '{branch}'"))? {
+        return Ok(false);
+    }
+    commit_reachable(workspace, commit, &refname)
+}
+
+/// Whether `workspace` holds changes that [`commit_all`] would commit. Unlike
+/// [`is_clean`] the answer does not depend on the user's Git settings:
+/// untracked files always count (`status.showUntrackedFiles`), and so does a
+/// moved submodule, but not a change inside one (`diff.ignoreSubmodules`).
+pub(crate) fn has_uncommitted_work(workspace: &str) -> Result<bool, String> {
+    let out = require_success(
+        run(
+            workspace,
+            &[
+                "status",
+                "--porcelain",
+                "--untracked-files=normal",
+                "--ignore-submodules=dirty",
+                "--",
+                ".",
+                ":(exclude).agentkit",
+            ],
+        )?,
+        "cannot read the status of the worktree",
+    )?;
+    Ok(!out.is_empty())
+}
+
+/// The oldest commit on the first-parent line of `HEAD` that is not contained
+/// in any of `bases` and does not merge one of them. `None`: `HEAD` adds no
+/// commit of its own. A merge of something else is the item's own work, for
+/// example one the agent resolved and left for the runtime to commit.
 pub(crate) fn first_own_commit(
     workspace: &str,
     bases: &[String],
 ) -> Result<Option<String>, String> {
-    let mut args = vec![
-        "rev-list",
-        "--first-parent",
-        "--no-merges",
-        "--reverse",
-        "HEAD",
-        "--not",
-    ];
-    args.extend(bases.iter().map(String::as_str));
-    args.push("--");
-    let commits = require_success(run(workspace, &args)?, "cannot list the item's commits")?;
-    Ok(commits.lines().next().map(str::to_string))
+    let outside = |options: &[&str], rev: &str| {
+        let mut args = vec!["rev-list"];
+        args.extend(options);
+        args.extend([rev, "--not"]);
+        args.extend(bases.iter().map(String::as_str));
+        args.push("--");
+        require_success(run(workspace, &args)?, "cannot list the item's commits")
+    };
+    let commits = outside(&["--first-parent", "--reverse", "--parents"], "HEAD")?;
+    for line in commits.lines() {
+        let mut ids = line.split_whitespace();
+        let Some(commit) = ids.next() else { continue };
+        let merged: Vec<&str> = ids.skip(1).collect();
+        let mut merges_only_bases = !merged.is_empty();
+        for parent in merged {
+            merges_only_bases &= outside(&["--max-count=1"], parent)?.is_empty();
+        }
+        if !merges_only_bases {
+            return Ok(Some(commit.to_string()));
+        }
+    }
+    Ok(None)
 }
 
 /// The parent of `commit` (`git rev-parse --verify <commit>^1`).

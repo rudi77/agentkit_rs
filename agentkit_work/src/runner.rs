@@ -25,6 +25,7 @@ use std::time::{Duration, Instant};
 use agentkit::{AgentEvent, Cancel, EventData};
 
 use crate::control::{ControlListener, ControlRequest, POLL_INTERVAL};
+use crate::delivery::Delivery;
 use crate::error::WorkError;
 use crate::event::{WorkEvent, AUTOMATED_TESTS_BY, COMPOSITE_BY, PEER_REVIEW_BY};
 use crate::executor::{
@@ -147,6 +148,14 @@ enum AttemptOutcome {
     /// up in the meantime. Released without counting; unlike `Interrupted`
     /// nobody stopped the run.
     Released,
+    /// The agent succeeded, but its work is not on the item branch. The
+    /// attempt is journaled as failed; the coordinator stops the run first
+    /// and then finishes the item ([`finish_commit_failure`]). Released by
+    /// the worker, the item could start again before the run stops.
+    CommitFailed {
+        attempt_id: AttemptId,
+        message: String,
+    },
 }
 
 /// Legt das Planungs-Item an, wenn der Lauf noch kein einziges Item hat. Gibt
@@ -482,6 +491,23 @@ pub fn run_to_completion(
                                 stop.record(StopReason::Canceled(
                                     "attempt stopped by the stop request",
                                 ));
+                            }
+                            Ok(AttemptOutcome::CommitFailed {
+                                attempt_id,
+                                message,
+                            }) => {
+                                stop.fail(WorkError::Invalid(format!(
+                                    "Item '{item_id}': {message}"
+                                )));
+                                if let Err(e) = finish_commit_failure(
+                                    store,
+                                    item_id,
+                                    &attempt_id,
+                                    message,
+                                    on_progress,
+                                ) {
+                                    stop.fail(e);
+                                }
                             }
                             // Wins over any stop reason, see `StopState`.
                             Err(e) => stop.fail(e),
@@ -1354,9 +1380,8 @@ impl GitAttemptCtx {
         // Finished work that could not be committed is not a leftover to
         // discard: this attempt continues on it.
         let continues_uncommitted = last_attempt_left_uncommitted_work(state, &item.id)
-            && worktree.join(".git").exists()
-            && crate::git::current_branch(&worktree.to_string_lossy()).as_deref()
-                == Ok(branch.as_str());
+            && crate::git::has_project_worktree(workspace, &worktree, &branch, store.dir())
+                .map_err(|e| invalid(&format!("cannot reuse the worktree of '{branch}'"), e))?;
         if !continues_uncommitted {
             crate::git::ensure_project_worktree(
                 workspace,
@@ -1502,6 +1527,15 @@ impl GitAttemptCtx {
         let GitAttemptCtx::Active(a) = self else {
             return Ok(None);
         };
+        // The agent may have switched branches; a commit there would never
+        // reach the integration.
+        let current = crate::git::current_branch(&a.workspace)?;
+        if current != a.branch {
+            return Err(format!(
+                "the result was not committed: {}.",
+                crate::delivery::wrong_branch(&current, &a.branch, &a.worktree)
+            ));
+        }
         let message = format!("{item_title} (Versuch {attempt_number})");
         crate::git::commit_all(&a.workspace, &message).map_err(|e| {
             format!(
@@ -2276,8 +2310,23 @@ fn record_attempt(
                 .get(reviewed_id)
                 .is_some_and(|it| it.status == WorkItemStatus::AwaitingVerification);
             if still_awaiting {
-                if let Some(lease) = snap.leases.get(reviewed_id) {
+                // A review made for an earlier attempt says nothing about
+                // the one that waits now; that one has its own review.
+                if let Some(lease) = snap
+                    .leases
+                    .get(reviewed_id)
+                    .filter(|lease| !reviews_other_attempt(&pkg.item, &lease.attempt_id))
+                {
                     let reviewed_attempt_id = lease.attempt_id.clone();
+                    // The verdict may be missing because Git failed while
+                    // `work_verdict` checked the work: then nothing is
+                    // rejected, the run stops with that error.
+                    crate::delivery::check(
+                        store,
+                        &cfg.workspace,
+                        reviewed_id,
+                        &reviewed_attempt_id,
+                    )?;
                     let reject_at = now_ms();
                     store.submit(WorkEvent::VerificationRejected {
                         item: reviewed_id.clone(),
@@ -2313,7 +2362,10 @@ fn record_attempt(
     // sich damit den Checkout und behält seine Build-Zwischenstände.
     let retry_expected = matches!(
         outcome,
-        AttemptOutcome::FailedRetryable | AttemptOutcome::Interrupted | AttemptOutcome::Released
+        AttemptOutcome::FailedRetryable
+            | AttemptOutcome::Interrupted
+            | AttemptOutcome::Released
+            | AttemptOutcome::CommitFailed { .. }
     );
     if !retry_expected {
         if let Err(e) = git.release() {
@@ -2431,17 +2483,7 @@ fn record_success(
         // A failed commit (a rejecting hook, a signing problem) usually needs
         // the operator, so the run stops visibly instead of spending the
         // remaining attempts on it.
-        Err(message) => {
-            let stop = WorkError::Invalid(format!("Item '{}': {message}", meta.item_id));
-            record_failure(
-                store,
-                meta,
-                FailureKind::CommitFailure,
-                message,
-                on_progress,
-            )?;
-            return Err(stop);
-        }
+        Err(message) => return record_commit_failure(store, &meta, message),
     };
     if let Some(commit_id) = committed {
         record_git_commit(store, &meta.item_id, &meta.attempt_id, &commit_id, meta.git)?;
@@ -2455,6 +2497,15 @@ fn record_success(
              erzeugt.",
             meta.item_id
         )));
+    }
+    if let Delivery::Missing(problem) =
+        crate::delivery::check(store, &cfg.workspace, &meta.item_id, &meta.attempt_id)?
+    {
+        return record_commit_failure(
+            store,
+            &meta,
+            format!("the attempt succeeded, but {problem}."),
+        );
     }
     store.submit(WorkEvent::AttemptFinished {
         attempt: meta.attempt_id.clone(),
@@ -2514,7 +2565,7 @@ fn record_success(
         VerificationPolicy::AutomatedTests { .. }
         | VerificationPolicy::PeerReview
         | VerificationPolicy::Composite(_) => {
-            run_sync_checks(store, meta, summary, pkg, executor, gateway, on_progress)
+            run_sync_checks(store, meta, summary, pkg, executor, cfg, on_progress)
         }
     }
 }
@@ -2554,9 +2605,10 @@ fn run_sync_checks(
     summary: String,
     pkg: &AgentWorkPackage,
     executor: &dyn AgentExecutor,
-    gateway: Option<&Arc<dyn GraphGateway>>,
+    cfg: &RunnerConfig,
     on_progress: &mut dyn FnMut(WorkProgress),
 ) -> Result<AttemptOutcome, WorkError> {
+    let (gateway, repo_workspace) = (cfg.graph.as_ref(), cfg.workspace.as_str());
     let policy = &pkg.item.verification_policy;
     let mut passed: Vec<(&'static str, Option<String>)> = Vec::new();
     for check in policy.sync_checks() {
@@ -2603,6 +2655,16 @@ fn run_sync_checks(
         (_, [(by, note)]) => (*by, note.clone()),
         _ => unreachable!("a single check yields exactly one result"),
     };
+    // A check runs programs in the worktree, and they can move the branch.
+    if let Delivery::Missing(problem) =
+        crate::delivery::check(store, repo_workspace, &meta.item_id, &meta.attempt_id)?
+    {
+        return record_commit_failure(
+            store,
+            &meta,
+            format!("the attempt passed its verification, but {problem}."),
+        );
+    }
     // A fresh timestamp AFTER the checks, which can take minutes: `meta.at_ms`
     // is from before them, and reusing it would date `WorkItemCompleted`
     // before `VerificationApproved` (code review finding).
@@ -2823,6 +2885,23 @@ fn record_git_commit(
     Ok(())
 }
 
+/// Start of the brief of a review item; the ID of the reviewed attempt and a
+/// quote follow.
+const REVIEW_BRIEF_START: &str = "Prüfe den Versuch '";
+
+/// Whether the review item was made for another attempt than `attempt_id`. A
+/// released author item can be tried again while its first review is still
+/// open, and that review only knows the old result. The brief names the
+/// attempt; no field does. A brief that names none (edited by the operator)
+/// does not make the review obsolete.
+pub(crate) fn reviews_other_attempt(review: &WorkItem, attempt_id: &str) -> bool {
+    review
+        .description
+        .strip_prefix(REVIEW_BRIEF_START)
+        .and_then(|rest| rest.split_once('\''))
+        .is_some_and(|(reviewed, _)| reviewed != attempt_id)
+}
+
 /// Legt automatisch das Prüf-Item für `VerificationPolicy::IndependentAgent`
 /// an (Phase 5b, §10/§26 Phase 6): Kind `Review`, hohe Priorität (kommt beim
 /// nächsten Scheduler-Durchlauf sofort dran, da keine andere Abhängigkeit
@@ -2872,7 +2951,7 @@ fn spawn_review_item(
     artifacts.sort_by_key(|a| id_order(&a.id));
 
     let mut description = format!(
-        "Prüfe den Versuch '{attempt_id}' von Work Item '{item_id}' ({reviewed_title}).\n\n\
+        "{REVIEW_BRIEF_START}{attempt_id}' von Work Item '{item_id}' ({reviewed_title}).\n\n\
          Du bekommst NICHT den Gesprächsverlauf des Autors — nur diese Angaben und die unten \
          genannten Artefakte. Prüfe die folgenden Akzeptanzkriterien anhand der Artefakte; mach \
          die Arbeit nicht neu.\n\n### Akzeptanzkriterien von {item_id}\n\n"
@@ -3271,11 +3350,8 @@ fn record_failure(
     // Rollback aus §19: ein gescheiterter Versuch darf den nächsten nicht
     // vergiften — verwerfen statt aufheben, die Diagnose steht ohnehin im
     // gerade journalten `Failure` und in den bereits abgelegten Artefakten,
-    // nicht im Arbeitsbaum. Finished work whose commit failed is no such
-    // leftover: it exists only in the worktree and stays there.
-    if kind != FailureKind::CommitFailure {
-        meta.git.discard()?;
-    }
+    // nicht im Arbeitsbaum.
+    meta.git.discard()?;
     // `finish_failed_attempt` (siehe dort) ist der gemeinsame Kern mit
     // `recovery::recover_matching`s nachgeholtem Fehlschlag (Befund 2 des
     // Code-Reviews) — dieselbe "ist `max_attempts` erschöpft?"-Entscheidung
@@ -3303,6 +3379,63 @@ fn record_failure(
     } else {
         AttemptOutcome::FailedExhausted
     })
+}
+
+/// Journals an attempt whose work is not on the item branch. Nothing is rolled
+/// back: the finished work may exist only in the worktree. The item stays
+/// claimed until the coordinator has stopped the run
+/// ([`AttemptOutcome::CommitFailed`]).
+fn record_commit_failure(
+    store: &Arc<WorkStore>,
+    meta: &AttemptOutcomeMeta<'_>,
+    message: String,
+) -> Result<AttemptOutcome, WorkError> {
+    store.submit(WorkEvent::AttemptFinished {
+        attempt: meta.attempt_id.clone(),
+        status: AttemptStatus::Failed,
+        summary: None,
+        failure: Some(FailureInfo {
+            kind: FailureKind::CommitFailure,
+            message: message.clone(),
+        }),
+        steps: meta.steps,
+        tool_calls: meta.tool_calls,
+        at_ms: meta.at_ms,
+    })?;
+    Ok(AttemptOutcome::CommitFailed {
+        attempt_id: meta.attempt_id.clone(),
+        message,
+    })
+}
+
+/// The coordinator's part of a commit failure: the attempt counts against
+/// `max_attempts` and the item is released while attempts remain.
+fn finish_commit_failure(
+    store: &Arc<WorkStore>,
+    item_id: WorkItemId,
+    attempt_id: &AttemptId,
+    message: String,
+    on_progress: &mut dyn FnMut(WorkProgress),
+) -> Result<(), WorkError> {
+    crate::recovery::finish_failed_attempt(
+        store,
+        &item_id,
+        attempt_id,
+        |item| {
+            format!(
+                "Retry {}/{} (result not committed)",
+                item.attempt_count + 1,
+                item.max_attempts
+            )
+        },
+        now_ms(),
+    )?;
+    on_progress(WorkProgress::ItemDone {
+        item: item_id,
+        ok: false,
+        summary: message,
+    });
+    Ok(())
 }
 
 /// Journalt einen durch Abbruch unterbrochenen Versuch über die gemeinsame

@@ -300,8 +300,11 @@ Unterkommandos:
       for the latest run. Run from the project workspace with the recorded
       base branch checked out. --dry-run lists candidates without deleting
       them. Cleanup keeps branches without a matching project directory,
-      branches in use, upstream-tracking branches and unmerged work.
-      Recorded commit IDs remain available in Git history.
+      branches in use, upstream-tracking branches, unmerged work and the
+      branch of an item whose earlier attempt left a commit that is not in
+      the base branch. A missing commit of an item's last attempt stops
+      cleanup before any deletion. The recorded commit IDs of a deleted
+      branch remain available in Git history.
 
   add-items <projekt-id> --items DATEI [--verify-command \"<befehl>\"]
          [-w DIR] [--dir DIR]
@@ -3725,7 +3728,10 @@ fn cleanup_candidates(
         branches.insert(branch, tip.clone());
     }
     // A retry can leave several commits. A moved branch tip alone
-    // does not prove that the base still retains every recorded ID.
+    // does not prove that the base still retains every recorded ID. Every
+    // commit is checked before a branch is taken out: an item can miss the
+    // commit of an earlier attempt and that of its last one.
+    let mut discarded = Vec::new();
     for artifact in state
         .artifacts
         .values()
@@ -3739,7 +3745,7 @@ fn cleanup_candidates(
             .commit_id
             .as_deref()
             .ok_or_else(|| format!("Missing commit ID for '{branch}'."))?;
-        if commit == tip {
+        if commit == tip || target.contains(workspace, commit)? {
             continue;
         }
         // Older versions could discard the commit of an earlier attempt, and
@@ -3750,19 +3756,19 @@ fn cleanup_candidates(
             a.work_item_id == artifact.work_item_id
                 && id_order(&a.id) > id_order(&artifact.attempt_id)
         });
-        if superseded {
-            if !target.contains(workspace, commit).unwrap_or(false) {
-                branches.remove(&branch);
-                skipped.insert(
-                    branch,
-                    "the commit of an earlier attempt is not in the base branch",
-                );
-            }
-        } else if !target.contains(workspace, commit)? {
+        if !superseded {
             return Err(format!(
                 "Recorded commit '{commit}' for '{branch}' is missing from '{base}'."
             ));
         }
+        discarded.push(branch);
+    }
+    for branch in discarded {
+        branches.remove(&branch);
+        skipped.insert(
+            branch,
+            "the commit of an earlier attempt is not in the base branch",
+        );
     }
     Ok((target, branches))
 }
@@ -4411,6 +4417,27 @@ fn cmd_approve(
         Ok(t) => t,
         Err(code) => return code,
     };
+    let workspace = store
+        .snapshot()
+        .project
+        .as_ref()
+        .map(|p| p.workspace.clone())
+        .unwrap_or_default();
+    match crate::delivery::check(&store, &workspace, &item_id, &attempt_id) {
+        Ok(crate::delivery::Delivery::Present) => {}
+        Ok(crate::delivery::Delivery::Missing(problem)) => {
+            let _ = writeln!(
+                err,
+                "[ERROR] Work item '{item_id}' cannot be approved: {problem}. 'agentkit work run \
+                 {project_id}' releases it for a new attempt."
+            );
+            return ExitCode::GeneralError;
+        }
+        Err(e) => {
+            report_work_error(err, &e);
+            return ExitCode::GeneralError;
+        }
+    }
     let reason = flags.value(&["--reason"]);
     let at_ms = now_ms();
     // Für die Promotion unten gebraucht — VOR dem Statuswechsel gelesen, aber

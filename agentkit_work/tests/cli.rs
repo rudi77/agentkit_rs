@@ -4466,6 +4466,62 @@ mod cleanup {
         std::fs::remove_dir_all(ws).unwrap();
     }
 
+    /// Records `commit` as the work of an attempt of W-1 before its real one.
+    fn add_earlier_commit(ws: &Path, id: &str, commit: &str) {
+        let store = WorkStore::open(ws.join(".agentkit/work").join(id)).unwrap();
+        let mut artifact = store
+            .snapshot()
+            .artifacts
+            .values()
+            .find(|a| a.work_item_id == "W-1")
+            .unwrap()
+            .clone();
+        artifact.id = "AR-0".into();
+        artifact.attempt_id = "A-0".into();
+        artifact.commit_id = Some(commit.into());
+        store
+            .submit(agentkit_work::WorkEvent::ArtifactCreated { artifact })
+            .unwrap();
+    }
+
+    /// The item misses the commit of an earlier attempt and that of its last
+    /// one: the skip for the first must not hide the second.
+    #[test]
+    fn a_missing_last_commit_stops_cleanup_also_after_a_missing_earlier_one() {
+        let (ws, id) = repo(false);
+        let first = item_branch_name(&id, "W-1");
+        let second = item_branch_name(&id, "W-2");
+        add_earlier_commit(&ws, &id, &"1".repeat(40));
+        let start = git_output(&ws, &["rev-list", "--max-parents=0", "HEAD"]);
+        git::discard_changes(ws.to_str().unwrap(), &start).unwrap();
+        for name in [&first, &second] {
+            git_output(&ws, &["branch", "-f", name, "HEAD"]);
+        }
+        let (code, _, err) = cleanup(&ws, &id, &[]);
+        assert_eq!(code, ExitCode::GeneralError);
+        assert!(
+            err.contains("Recorded commit") && err.contains(&first),
+            "{err}"
+        );
+        for name in [first, second] {
+            assert_eq!(git_output(&ws, &["branch", "--list", &name]), name);
+        }
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+
+    /// What Git cannot answer is an error, not a discarded commit.
+    #[test]
+    fn an_unreadable_commit_id_of_an_earlier_attempt_is_an_error() {
+        let (ws, id) = repo(false);
+        add_earlier_commit(&ws, &id, "HEAD");
+        let (code, out, err) = cleanup(&ws, &id, &[]);
+        assert_eq!(code, ExitCode::GeneralError, "{out}");
+        assert!(err.contains("Invalid Git commit ID"), "{err}");
+        let first = item_branch_name(&id, "W-1");
+        assert_eq!(git_output(&ws, &["branch", "--list", &first]), first);
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+
     /// The commit of an earlier attempt of W-1 is not in the base branch
     /// (discarded by a retry), or Git has pruned it: only the branch of W-1
     /// is kept, that of W-2 goes.
@@ -4492,22 +4548,7 @@ mod cleanup {
                     ],
                 )
             };
-            {
-                let store = WorkStore::open(ws.join(".agentkit/work").join(&id)).unwrap();
-                let mut artifact = store
-                    .snapshot()
-                    .artifacts
-                    .values()
-                    .find(|a| a.work_item_id == "W-1")
-                    .unwrap()
-                    .clone();
-                artifact.id = "AR-0".into();
-                artifact.attempt_id = "A-0".into();
-                artifact.commit_id = Some(commit);
-                store
-                    .submit(agentkit_work::WorkEvent::ArtifactCreated { artifact })
-                    .unwrap();
-            }
+            add_earlier_commit(&ws, &id, &commit);
             for extra in [&["--dry-run"][..], &[]] {
                 let (code, out, err) = cleanup(&ws, &id, extra);
                 assert_eq!(code, ExitCode::Success, "pruned {pruned}: {err}");
