@@ -993,11 +993,16 @@ access to the agent's tools, including file, Git and graph tools. The server
 reports declared effects through `readOnlyHint` and `destructiveHint`.
 
 The server also starts the MCP servers from the project's and your user-wide `.mcp.json`.
-If one of them is the server itself (the example above saved as the `.mcp.json` of that
-project), it is not started a second time: it is reported as not connected, and the other
-servers work as usual. agentkit recognises itself by command and arguments, passed on as
-hashes in the environment variable `AGENTKIT_MCP_CHAIN`. A wrapper that does not pass the
-environment on, for example a container, hides that. Use `--no-mcp` there.
+One of them can be the server itself, for example when the JSON above is saved as the
+`.mcp.json` of that project. If another program such as Claude Code starts the server, it then
+starts one copy of itself and shows that copy as connected. The copy does not start itself
+again and reports the entry as not connected. All other servers work at every level. With
+several different entries for agentkit, a server started by such a copy starts no further
+agentkit. `--no-mcp` avoids the copies.
+
+agentkit recognises a server by command, arguments and configured environment. It passes them
+on as hashes in the environment variable `AGENTKIT_MCP_CHAIN`. A wrapper that does not pass the
+environment on, for example a container, hides them: use `--no-mcp` there.
 
 The usual options such as `--provider`, `--model`, `--hooks`, `--dry-run` and
 `--token-limit` apply. Since stdin carries protocol messages, `run_shell`
