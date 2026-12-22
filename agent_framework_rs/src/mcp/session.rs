@@ -9,12 +9,14 @@ use crate::coding::ApproveFn;
 use crate::jsonrpc::{self, Peer, RpcError};
 use serde_json::{json, Value};
 use std::collections::{hash_map::DefaultHasher, BTreeMap, BTreeSet};
+use std::ffi::{OsStr, OsString};
 use std::hash::{Hash, Hasher};
 use std::io::BufReader;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // Bound the server-controlled data echoed in a stdio continuation request.
 pub(super) const MAX_STDIO_CURSOR_BYTES: usize = 2048;
@@ -281,6 +283,7 @@ impl Inner {
         timeout: Duration,
         cancel: Option<&Cancel>,
     ) -> Result<Value, String> {
+        let start = Instant::now();
         let reply = match self {
             Inner::Stdio(session) => {
                 let peer = &session.peer;
@@ -299,11 +302,14 @@ impl Inner {
         };
         reply.map_err(|e| match e {
             RpcError::Cancelled => CANCELLED.to_string(),
-            RpcError::Closed => self.with_stdout_clues(CLOSED.to_string()),
-            RpcError::Timeout => self.with_stdout_clues(format!(
-                "{TIMEOUT_MARKER} nach {}s bei '{method}'",
-                timeout.as_secs()
-            )),
+            RpcError::Closed => self.with_stdout_clues(CLOSED.to_string(), start),
+            RpcError::Timeout => self.with_stdout_clues(
+                format!(
+                    "{TIMEOUT_MARKER} nach {}s bei '{method}'",
+                    timeout.as_secs()
+                ),
+                start,
+            ),
             RpcError::Remote(err) => err.to_string(),
         })
     }
@@ -311,8 +317,10 @@ impl Inner {
     /// Appends what the reader could not hand to a request to an error about a
     /// silent server: a server that prints a banner or broken JSON on stdout,
     /// or rejects a request without naming it, otherwise looks like one that
-    /// just does not answer. Over HTTP such an error fails its request at once.
-    fn with_stdout_clues(&self, mut msg: String) -> String {
+    /// just does not answer. `start` is when the failed request started: only
+    /// an error that arrived while it waited is quoted. Over HTTP such an error
+    /// is the result of its request.
+    fn with_stdout_clues(&self, mut msg: String, start: Instant) -> String {
         let peer = match self {
             Inner::Stdio(session) => &session.peer,
             #[cfg(feature = "mcp-http")]
@@ -323,9 +331,10 @@ impl Inner {
                 " (the server wrote {count} stdout line(s) that are not JSON-RPC, first: {first:?})"
             ));
         }
-        if let Some(error) = peer.unassigned_error() {
+        if let Some(error) = peer.unassigned_error(start) {
             msg.push_str(&format!(
-                " (the server sent an error without a request id, latest: {error})"
+                " (meanwhile the server sent an error without a request id: {} {})",
+                error["code"], error["message"]
             ));
         }
         msg
@@ -369,7 +378,7 @@ impl Inner {
         mut visit: impl FnMut(Value, bool) -> bool,
     ) -> Result<(), String> {
         let method = format!("{kind}/list");
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         let mut remaining = timeout;
         let mut seen = BTreeSet::new();
         let mut params = json!({});
@@ -494,34 +503,85 @@ impl ServerHandshake {
 pub(super) const MAX_RESTARTS: u32 = 3;
 
 /// Environment variable with the stdio servers above this process, outermost
-/// first: one [`server_mark`] each, separated by commas. A server that is an
+/// first: one [`Launch::mark`] each, separated by commas. A server that is an
 /// agentkit itself reads the same `.mcp.json` as its parent; the chain tells
-/// it which of the listed servers it is running in.
-const CHAIN_VAR: &str = "AGENTKIT_MCP_CHAIN";
+/// it which of the listed servers it is running in. A project `.env` cannot
+/// set it (`DOTENV_GESPERRT`).
+pub(crate) const CHAIN_VAR: &str = "AGENTKIT_MCP_CHAIN";
 
-/// Identifies a server in [`CHAIN_VAR`] by command and arguments, as a hash:
-/// both can hold secrets. The configured env is left out for the same reason.
-/// `DefaultHasher` may differ between two agentkit builds; the chain then ends
-/// one level later, where the same build started both.
-fn server_mark(command: &str, args: &[String]) -> String {
-    let mut hasher = DefaultHasher::new();
-    (command, args).hash(&mut hasher);
-    format!("{:016x}", hasher.finish())
+/// This many servers deep, agentkit starts no further agentkit. Without it,
+/// several different entries for agentkit would each start all the others: the
+/// number of processes would grow with the factorial of the entries.
+const MAX_NESTED_AGENTKITS: usize = 2;
+
+/// Hex digits of one [`Launch::mark`].
+const MARK_DIGITS: usize = 16;
+
+/// The marks of an inherited chain. Empty unless the whole value has the
+/// format this module writes, so foreign text is never passed on.
+fn chain_marks(inherited: Option<&str>) -> Vec<&str> {
+    let marks: Vec<&str> = inherited.unwrap_or_default().split(',').collect();
+    let hex = |c: char| c.is_ascii_hexdigit() && !c.is_ascii_uppercase();
+    let valid = |mark: &&str| mark.len() == MARK_DIGITS && mark.chars().all(hex);
+    if marks.iter().all(valid) {
+        marks
+    } else {
+        Vec::new()
+    }
 }
 
-/// The chain for a server about to start below the `inherited` one. `Err` when
-/// it is already part of it: it would start itself again without end.
-fn chain_with(inherited: Option<&str>, command: &str, args: &[String]) -> Result<String, String> {
-    let mark = server_mark(command, args);
-    match inherited.filter(|chain| !chain.is_empty()) {
-        None => Ok(mark),
-        Some(chain) if chain.split(',').any(|above| above == mark) => Err(
+/// The chain for the server `mark` about to start below the `inherited` one.
+/// `Err` when agentkit would start itself without end: the server is already
+/// part of the chain, or it is one more agentkit (`own_program`) too deep.
+fn chain_with(inherited: Option<&str>, mark: &str, own_program: bool) -> Result<String, String> {
+    let mut chain = chain_marks(inherited);
+    if chain.contains(&mark) {
+        return Err(
             "not started: this agentkit already runs inside this MCP server, which would \
              start itself again without end"
                 .to_string(),
-        ),
-        Some(chain) => Ok(format!("{chain},{mark}")),
+        );
     }
+    if own_program && chain.len() >= MAX_NESTED_AGENTKITS {
+        return Err(format!(
+            "not started: this agentkit already runs {} MCP servers deep and starts no \
+             further agentkit there, which could go on without end",
+            chain.len()
+        ));
+    }
+    chain.push(mark);
+    Ok(chain.join(","))
+}
+
+/// Whether starting `program` (from [`resolve_command`]) runs this executable.
+/// A bare name is looked up in the `PATH` the server gets, then beside this
+/// executable, where Windows looks as well.
+fn is_own_program(program: &OsStr, env: Option<&[(String, String)]>) -> bool {
+    let Ok(own) = std::env::current_exe().and_then(|exe| exe.canonicalize()) else {
+        return false;
+    };
+    let mut program = PathBuf::from(program);
+    if program.extension().is_none() {
+        program.set_extension(std::env::consts::EXE_EXTENSION);
+    }
+    let found = if program.components().count() > 1 {
+        Some(program)
+    } else {
+        let is_path =
+            |name: &str| name == "PATH" || cfg!(windows) && name.eq_ignore_ascii_case("PATH");
+        let path = env
+            .and_then(|env| env.iter().find(|(name, _)| is_path(name)))
+            .map(|(_, value)| OsString::from(value))
+            .or_else(|| std::env::var_os("PATH"))
+            .unwrap_or_default();
+        std::env::split_paths(&path)
+            .chain(own.parent().map(Path::to_path_buf))
+            .map(|dir| dir.join(&program))
+            .find(|candidate| candidate.is_file())
+    };
+    found
+        .and_then(|program| program.canonicalize().ok())
+        .is_some_and(|program| program == own)
 }
 
 /// How a stdio server was started, kept to start it again after it exited.
@@ -541,16 +601,28 @@ impl Launch {
         }
     }
 
+    /// Identifies this server in [`CHAIN_VAR`] by command, arguments and
+    /// configured env, as a hash: all of them can hold secrets.
+    /// `DefaultHasher` may differ between two agentkit builds; the chain then
+    /// ends one level later, where the same build started both.
+    fn mark(&self) -> String {
+        let mut hasher = DefaultHasher::new();
+        (&self.command, &self.args, &self.env).hash(&mut hasher);
+        format!("{:0width$x}", hasher.finish(), width = MARK_DIGITS)
+    }
+
     /// Starts the server process; the handshake is up to the caller. It runs
     /// in a process group of its own: a Ctrl-C in the terminal is meant for the
     /// current turn and must not end the server. A forced exit of agentkit
-    /// still ends it, unless the system refused the [`Lifeline`]. A server this
-    /// process already runs in is not started ([`CHAIN_VAR`]).
+    /// still ends it, unless the system refused the [`Lifeline`]. A server that
+    /// would start agentkit without end is refused ([`chain_with`]).
     pub(super) fn spawn(&self) -> Result<Inner, String> {
-        let inherited = std::env::var(CHAIN_VAR).ok();
-        let chain = chain_with(inherited.as_deref(), &self.command, &self.args)?;
         let env = self.env.as_deref();
-        let mut cmd = Command::new(resolve_command(&self.command, env));
+        let program = resolve_command(&self.command, env);
+        let inherited = std::env::var(CHAIN_VAR).ok();
+        let own_program = is_own_program(&program, env);
+        let chain = chain_with(inherited.as_deref(), &self.mark(), own_program)?;
+        let mut cmd = Command::new(program);
         cmd.args(&self.args)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped())
@@ -1107,25 +1179,71 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    fn launch(args: &[&str], env: &[(&str, &str)]) -> Launch {
+        let pair = |(k, v): &(&str, &str)| (k.to_string(), v.to_string());
+        Launch {
+            command: "agentkit".to_string(),
+            args: args.iter().map(|a| a.to_string()).collect(),
+            env: Some(env.iter().map(pair).collect()),
+        }
+    }
+
     #[test]
     fn a_server_is_refused_only_below_itself() {
-        let args = |list: &[&str]| -> Vec<String> { list.iter().map(|a| a.to_string()).collect() };
-        let own = args(&["mcp-serve", "-w", "secret-dir"]);
-        let first = chain_with(None, "agentkit", &own).unwrap();
-        assert_eq!(chain_with(Some(""), "agentkit", &own).unwrap(), first);
-        assert!(!first.contains("agentkit") && !first.contains("secret"));
+        let own = launch(&["mcp-serve", "-w", "dir"], &[("KEY", "secret")]).mark();
+        let first = chain_with(None, &own, false).unwrap();
+        assert_eq!(first, own);
+        assert_eq!(first.len(), MARK_DIGITS);
 
-        // Another server, also the same program with other arguments, starts.
-        let both = chain_with(Some(&first), "agentkit", &args(&["mcp-serve"])).unwrap();
-        assert!(both.starts_with(&format!("{first},")), "{both}");
-        // Arguments do not run into each other.
-        let joined = args(&["mcp-serve", "-wsecret-dir"]);
-        assert!(chain_with(Some(&both), "agentkit", &joined).is_ok());
-
-        // Directly below itself and further down the chain.
-        for chain in [&first, &both] {
-            let err = chain_with(Some(chain), "agentkit", &own).unwrap_err();
-            assert!(err.contains("already runs inside"), "{err}");
+        // The same program with other arguments or another env is another
+        // server. Arguments do not run into each other.
+        let others = [
+            launch(&["mcp-serve", "-w", "dir"], &[("KEY", "other")]),
+            launch(&["mcp-serve", "-wdir"], &[("KEY", "secret")]),
+        ];
+        for other in others {
+            let both = chain_with(Some(&first), &other.mark(), false).unwrap();
+            assert_eq!(both, format!("{first},{}", other.mark()));
+            // Directly below itself and further down the chain.
+            for chain in [&first, &both] {
+                let err = chain_with(Some(chain), &own, false).unwrap_err();
+                assert!(err.contains("already runs inside"), "{err}");
+            }
         }
+    }
+
+    #[test]
+    fn two_servers_deep_only_a_further_agentkit_is_refused() {
+        let marks = ["1", "2", "3"].map(|n| n.repeat(MARK_DIGITS));
+        let one = Some(marks[0].as_str());
+        let two = marks[..2].join(",");
+        assert!(chain_with(None, &marks[2], true).is_ok());
+        assert!(chain_with(one, &marks[2], true).is_ok());
+        let err = chain_with(Some(&two), &marks[2], true).unwrap_err();
+        assert!(err.contains("2 MCP servers deep"), "{err}");
+        assert!(chain_with(Some(&two), &marks[2], false).is_ok());
+    }
+
+    #[test]
+    fn an_inherited_chain_in_another_format_counts_as_absent() {
+        let mark = "0123456789abcdef";
+        assert_eq!(chain_marks(Some(&format!("{mark},{mark}"))), [mark, mark]);
+        let upper = mark.to_uppercase();
+        let mixed = format!("{mark},my secret");
+        let open = format!("{mark},");
+        for foreign in ["", "secret", &upper, &mixed, &open] {
+            assert_eq!(chain_with(Some(foreign), mark, true).unwrap(), mark);
+        }
+    }
+
+    #[test]
+    fn the_own_program_is_found_by_path_and_by_name() {
+        let own = std::env::current_exe().unwrap();
+        assert!(is_own_program(own.as_os_str(), None));
+        let dir = own.parent().unwrap().display().to_string();
+        let env = [("PATH".to_string(), dir)];
+        assert!(is_own_program(own.file_stem().unwrap(), Some(&env)));
+        assert!(!is_own_program(OsStr::new("no-such-program"), Some(&env)));
+        assert!(!is_own_program(OsStr::new("cargo"), None));
     }
 }
