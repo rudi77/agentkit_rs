@@ -23,8 +23,9 @@ impl TokenCounter for HeuristicTokenCounter {
     }
 }
 
-/// Provider-genauer Tokenizer über tiktoken (Feature `tiktoken`). Default ist die
-/// o200k_base-Kodierung; cl100k_base ist wählbar.
+/// Counts tokens with o200k_base or cl100k_base. The count is exact when
+/// ASCII spaces after non-whitespace occur at least every 768 bytes.
+/// Longer gaps may need a cut inside a token and change the count.
 #[cfg(feature = "tiktoken")]
 pub struct TiktokenCounter {
     bpe: tiktoken_rs::CoreBPE,
@@ -47,10 +48,50 @@ impl TiktokenCounter {
     }
 }
 
+// A multiple of both the three-digit groups and the 128-space token.
+#[cfg(feature = "tiktoken")]
+const CHUNK_BYTES: usize = 768;
+
+#[cfg(feature = "tiktoken")]
+fn split_token_chunk(text: &str) -> (&str, &str) {
+    if text.len() <= CHUNK_BYTES {
+        return (text, "");
+    }
+
+    // Limit both the regex stack and the quadratic work of merging byte pairs.
+    let mut end = CHUNK_BYTES;
+    while !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    // Both patterns can include a space only at the start of a piece or
+    // after other whitespace. A cut before such a leading space is exact.
+    let mut cut = end;
+    for ch in text[..end].chars().rev() {
+        if text.as_bytes()[cut] == b' ' && !ch.is_whitespace() {
+            return text.split_at(cut);
+        }
+        cut -= ch.len_utf8();
+    }
+    text.split_at(end)
+}
+
 #[cfg(feature = "tiktoken")]
 impl TokenCounter for TiktokenCounter {
-    fn count(&self, content: &str) -> u32 {
-        self.bpe.encode_ordinary(content).len() as u32
+    fn count(&self, mut content: &str) -> u32 {
+        let mut total = 0;
+        let mut previous = "";
+        let mut count = 0;
+        while !content.is_empty() {
+            let (chunk, rest) = split_token_chunk(content);
+            // A long run often repeats the same chunk thousands of times.
+            if chunk != previous {
+                count = self.bpe.encode_ordinary(chunk).len();
+                previous = chunk;
+            }
+            total += count;
+            content = rest;
+        }
+        total as u32
     }
 }
 
@@ -83,5 +124,83 @@ mod tests {
         // "𝄞" (U+1D11E) ist in UTF-16 ein Surrogate-Paar (2 Units) — C# string.Length = 2.
         assert_eq!(HeuristicTokenCounter.count("𝄞"), 1); // ceil(2/4) = 1
         assert_eq!(HeuristicTokenCounter.count("𝄞𝄞𝄞"), 2); // ceil(6/4) = 2
+    }
+
+    #[cfg(feature = "tiktoken")]
+    #[test]
+    fn counts_a_mib_without_word_breaks() {
+        const MIB: usize = 1 << 20;
+        for (counter, bangs, newlines) in [
+            (TiktokenCounter::o200k(), 16, 16),
+            (TiktokenCounter::cl100k(), 8, 32),
+        ] {
+            for (pattern, bytes_per_token) in [
+                ("ä", 4),
+                ("a", 8),
+                ("!", bangs),
+                ("7", 3),
+                (" ", 128),
+                ("\n", newlines),
+                (" \t\r\n", 2),
+            ] {
+                let text = pattern.repeat(MIB / pattern.len());
+                assert_eq!(
+                    counter.count(&text) as usize,
+                    MIB.div_ceil(bytes_per_token),
+                    "{pattern:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "tiktoken")]
+    #[test]
+    fn ordinary_text_matches_whole_input() {
+        for counter in [TiktokenCounter::o200k(), TiktokenCounter::cl100k()] {
+            for sample in [
+                "The wind has dropped.  We can sail home before dark. ",
+                "fn add(x: u32, y: u32) -> u32 {\r\n    x + y\r\n}\r\n",
+                "**Bold** and [a link](https://example.org/a/b) with `inline code` | ",
+                "Grüße aus 東京 😊 — café\u{301}\t 中文\u{a0}  Ελληνικά! ",
+                "I'M sure we'll see what they've built. Don't you think so?\r\n",
+            ] {
+                let text = sample.repeat(4 * CHUNK_BYTES / sample.len() + 1);
+                assert_eq!(
+                    counter.count(&text) as usize,
+                    counter.bpe.encode_ordinary(&text).len(),
+                    "{sample:?}"
+                );
+            }
+        }
+    }
+
+    #[cfg(feature = "tiktoken")]
+    #[test]
+    fn hard_cuts_keep_whole_chars_and_limit_count_drift() {
+        const CUTS: usize = 3;
+        for counter in [TiktokenCounter::o200k(), TiktokenCounter::cl100k()] {
+            for pattern in [
+                "a",
+                "ä",
+                "文",
+                "🦀",
+                "!",
+                "7",
+                " ",
+                "\n",
+                "\r\n",
+                " \t\r\n",
+                "abcdefghijklmnopq",
+            ] {
+                // The prefix moves the first cut inside multibyte chars, where
+                // slicing at the byte limit would panic. Each run needs three hard cuts.
+                let run = pattern.repeat((CUTS * CHUNK_BYTES + 17) / pattern.len());
+                let text = format!("b{run}z");
+                // Four tokens per cut is an empirical bound for these runs.
+                let exact = counter.bpe.encode_ordinary(&text).len();
+                let delta = exact.abs_diff(counter.count(&text) as usize);
+                assert!(delta <= 4 * CUTS, "{pattern:?} changed by {delta}");
+            }
+        }
     }
 }

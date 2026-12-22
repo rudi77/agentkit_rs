@@ -1,8 +1,8 @@
 //! Cost of `retrieval::search` on large synthetic graphs (issue #317).
 //!
-//! `find_seeds` scans every entity and builds a fresh haystack and token
-//! set for each visible one. Measure it separately to see how much of
-//! end-to-end search latency an inverted index could address.
+//! `find_seeds` selects the seeds through the snapshot's inverted index.
+//! Measure it separately to see how much of the end-to-end search latency
+//! is seed selection.
 //!
 //! One `with_ops` call avoids rebuilding the snapshot on each write.
 //!

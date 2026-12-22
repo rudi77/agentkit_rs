@@ -72,7 +72,7 @@ session.run_minor_gc()?;            // Externalisierung + TTL-Eviction (Spec §3
 |---|---|
 | *(default)* | Kompletter Kern, offline, ohne HTTP/TLS |
 | `http` | `AnthropicCompactionModel` + `WebhookPromotionSink` über ureq |
-| `tiktoken` | `TiktokenCounter` (o200k/cl100k) als präziser `TokenCounter`; Default bleibt die chars/4-Heuristik |
+| `tiktoken` | `TiktokenCounter` (o200k/cl100k). The default remains the chars/4 estimate. |
 
 ## Konformität zum C#-Original
 
@@ -84,6 +84,11 @@ und werden byte-genau reproduziert (Konformanz-Orakel, Spec §4.6/I4).
 
 ## Bewusste Unterschiede zum C#-Original
 
+- **Token counting**. The optional tiktoken counter limits each call to 768 bytes
+  to avoid slow byte-pair merges and regex stack overflow. Both encodings start a
+  new piece at an ASCII space after a non-whitespace character. When no such break
+  fits, the counter cuts at a UTF-8 character boundary. This can change the count
+  within that gap. The test cases differ by at most four tokens per cut on average.
 - **Kein Service, kein HTTP-API**: Die Endpunkt-Logik (Render-Hot-Path, Append, Frames,
   Epoch-Bump, GC-Ausführung) lebt als Methoden auf `ContextSession`; HTTP-Statuscodes
   (409/413/422/…) werden zu typisierten `CtxmanError`-Varianten.

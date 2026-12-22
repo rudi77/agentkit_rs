@@ -387,11 +387,13 @@ unless you changed them.
 
 **Grenzen, ehrlich benannt:**
 
-- Der Graph liegt vollständig im RAM, und jeder Commit baut den Index neu
-  (Zeigerkopien der Datensätze, flache Kopie der Indizes — O(n)). Bis rund 10⁵ Claims
-  ist das im einstelligen Millisekundenbereich und völlig unauffällig. Wer darüber
-  hinaus muss, tauscht den Store gegen ein eingebettetes MVCC-Backend (redb wäre der
-  reine-Rust-Kandidat) — dafür gibt es heute bewusst noch kein Trait.
+- The graph lives entirely in RAM, and every commit rebuilds the index (pointer copies
+  of the records, a flat copy of the indexes: O(n)). Up to roughly 10⁵ claims that does
+  not stand out next to writing the documents. Whoever needs more swaps the store for an
+  embedded MVCC backend (redb would be the pure-Rust candidate); there is deliberately
+  no trait for that today.
+- The snapshot also holds an inverted index for seed selection. It costs memory and
+  time when a graph is loaded or rewritten; see "Seed search benchmark" for the numbers.
 - `open` liest jetzt **N Dateien statt einer** (ein Bundle mit vielen Entities ist viele
   kleine Dateisystemzugriffe statt eines sequentiellen Journal-Reads), und eine Mutation
   schreibt **bis zu drei Dokumente statt einer Zeile** (Objekt-Dokument, Subjekt-Dokument,
@@ -442,10 +444,15 @@ dem agentkit_graph-PRD, weicht aber an mehreren Stellen bewusst davon ab:
   (`agentkit_app::graph_turn_context`), nur mit `RecallPolicy` als Grenzen. Ebenso
   entfallen ist `retrieval::evidence`; die Provenance liefern `GraphFederation::evidence`
   und das Tool `graph_evidence`.
-- **Unscharfer Treffer über Wortstämme** (5 Zeichen). Rein exakter Token-Vergleich
-  verfehlt auf Deutsch genau die Fragen, die ein Agent wirklich stellt („parallelen
-  Tool-Aufrufen" vs. „Parallele Tool-Aufrufe"). Keine Embeddings, kein Volltextindex —
-  dieselbe Linie wie agentkits `recall`.
+- **Fuzzy matches by word stem** (5 characters). A purely exact token comparison misses
+  just the questions an agent really asks in German ("parallelen Tool-Aufrufen" vs.
+  "Parallele Tool-Aufrufe"). No embeddings, the same line as agentkit's `recall`.
+- **An inverted index in memory, not a search engine** (`seed_index`). It maps words,
+  stems and the first word of each alias to entities, and yields the same seeds in the
+  same order as scoring the text of every entity; `tests/seed_index.rs` compares both. A
+  query still allocates one small counter record per entity and walks that list once, so
+  its cost grows with the graph, only far more slowly. The index belongs to the snapshot
+  and never reaches the disk.
 - **FNV-1a statt SHA-256** für `content_hash`: Wiedererkennung von Quellen, keine
   Kryptografie — und keine `sha2`-Dependency.
 - **Deutsche Beschriftungen, englische Wire-Werte.** Sprachkonvention des Repos für
@@ -664,20 +671,37 @@ The benchmark reports nearest-rank p50 and p95 in milliseconds. Each
 `find_seeds` runs separately, so its percentiles can exceed those of
 `search` under varying load.
 
-Two release runs on Windows x86-64 (Ryzen 9 3900X, rustc 1.100.1) gave
-the following p50 / p95 times in milliseconds. Other builds were active
-on the machine, so the numbers reflect variable load.
+The scan of all entities that the inverted index replaced and the index itself
+were measured alternately, five release runs each, on the same Windows x86-64
+machine with other builds active. The table shows the median of the five p95
+values in milliseconds, with the lowest and highest run in brackets.
 
-| Entities | `find_seeds` run 1 | `search` run 1 | `find_seeds` run 2 | `search` run 2 |
+| Entities | `find_seeds` scan | `find_seeds` index | `search` scan | `search` index |
 | ---: | ---: | ---: | ---: | ---: |
-| 1,000 | 6.93 / 9.84 | 7.23 / 10.57 | 6.63 / 9.24 | 7.07 / 9.81 |
-| 10,000 | 72.61 / 98.06 | 72.82 / 103.34 | 95.79 / 173.38 | 96.44 / 153.74 |
-| 50,000 | 427.97 / 618.04 | 426.83 / 681.55 | 359.95 / 507.13 | 359.98 / 518.02 |
+| 1,000 | 10.35 (8.93–17.31) | 0.05 (0.05–0.08) | 11.05 (10.43–18.06) | 0.52 (0.47–0.68) |
+| 10,000 | 115.62 (104.16–124.25) | 0.48 (0.40–0.71) | 115.78 (101.89–130.76) | 1.15 (0.95–1.56) |
+| 50,000 | 567.89 (480.53–637.34) | 5.25 (4.81–5.75) | 543.03 (506.60–627.99) | 5.73 (4.95–6.56) |
 
-At 10,000 entities, full search exceeded the proposed 50 ms p95 threshold
-in both runs. Seed selection alone took nearly as long as full search at
-the median. These results justify evaluating an inverted index for this
-workload. The current implementation still scans the graph.
+What the index costs is measured by a second benchmark:
+
+```bash
+cargo test --manifest-path agentkit_graph/Cargo.toml --locked --release \
+    --test seed_index_cost -- --ignored --nocapture
+```
+
+Its graphs hold entities only: a name with one unique word and a 14-word
+description. Build is the whole snapshot from its records, a commit is one more
+entity on top of it, both without the disk. Medians of the same five runs,
+scan → index:
+
+| Entities | Build (ms) | Commit, new entity (ms) | Commit, same text (ms) | Snapshot (MiB) |
+| ---: | ---: | ---: | ---: | ---: |
+| 1,000 | 1.21 → 17.10 | 0.18 → 0.42 | 0.17 → 0.18 | 0.68 → 1.92 |
+| 10,000 | 12.44 → 163.52 | 2.89 → 4.88 | 2.51 → 3.12 | 6.56 → 11.67 |
+| 50,000 | 86.92 → 960.71 | 22.08 → 31.36 | 21.57 → 25.82 | 31.61 → 51.42 |
+
+The build runs when a bundle is opened or rewritten. Reading 10,000 documents
+from disk takes seconds, so it is a small part of that.
 
 ## Einsatz im Schwarm
 
