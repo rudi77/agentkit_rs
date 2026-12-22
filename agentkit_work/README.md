@@ -1254,10 +1254,11 @@ script:
   it would have, and `work status` shows how. A runner killed without cleanup leaves `work.control`
   next to its stale `work.lock`, and `pause`/`cancel` cannot tell that from a live runner (there
   is no reliable cross-platform "is this PID alive" check, see `--force`): they report the request
-  with exit 0, and their message says what to do if the process is gone. The stop switch does not
-  interrupt a step that waits for something else: an automated verification command runs to its
-  end (at most 300 s), and a shell approval prompt of a run without `-y` waits for its answer in
-  the run's own terminal.
+  with exit 0, and their message says what to do if the process is gone. A running
+  automated verification command is ended with its child processes; the item then waits without a
+  verdict, and the next `work run` releases it for a new attempt that costs none. The stop switch
+  does not interrupt a shell approval prompt: in a run without `-y` it waits for its answer in the
+  run's own terminal.
 
 ## Journal format and migration (#303)
 
@@ -1416,7 +1417,7 @@ workspace, not in a shared directory such as `/tmp`, so another job or user with
 cannot hold it and silently skip this one. `timeout` is the backstop: after 6 hours it sends SIGINT
 (a clean stop), and SIGKILL 10 minutes later if the process is still there (then `work.lock` stays
 behind and the next tick fails with an alert). `--foreground` sends the signal to agentkit only,
-not to a verification command it is running, which would otherwise fail and use up an attempt.
+which then ends the commands it started itself, a running verification command included.
 cron has a short `PATH`, hence the full path of the binary. A tick missed while the machine was
 off is not caught up (use `anacron` or a systemd timer for that).
 

@@ -2377,10 +2377,11 @@ fn run_sync_check(
             // Aufrufer von `run_to_completion` — der Lauf bricht sichtbar ab,
             // statt den Fehler stillschweigend in einen Retry umzudeuten.
             Ok(
-                match run_verification_command(
+                match run_cancellable_verification_command(
                     command,
                     &meta.workspace,
                     VERIFY_COMMAND_TIMEOUT_SECS,
+                    meta.cancel,
                 )? {
                     VerificationRun::Passed => CheckOutcome::Passed {
                         by: AUTOMATED_TESTS_BY,
@@ -2390,6 +2391,7 @@ fn run_sync_check(
                         by: AUTOMATED_TESTS_BY,
                         reason,
                     },
+                    VerificationRun::Interrupted => CheckOutcome::Interrupted,
                 },
             )
         }
@@ -2744,6 +2746,8 @@ fn record_verification_rejected(
 enum VerificationRun {
     Passed,
     Failed(String),
+    /// The run was stopped before the command ended by itself: no verdict.
+    Interrupted,
 }
 
 /// Führt das Prüfkommando einer `VerificationPolicy::AutomatedTests` im
@@ -2769,17 +2773,18 @@ enum VerificationRun {
 /// UNBEGRENZT, obwohl der Timeout oben längst gegriffen hätte. Zwei Dateien
 /// umgehen das strukturell: kein Thread liest, solange der Prozessbaum lebt.
 ///
-/// Timeout-Mechanik EIGENSTÄNDIG, nicht über `agent_framework_rs::coding`
-/// wiederverwendet: die dortige `run_with_timeout` ist eine private
-/// Modulfunktion (kein Teil der öffentlichen API von agentkit) und an den
-/// Abbruch-Kanal (`Cancel`) des Kern-Agenten gekoppelt, den dieses Crate hier
-/// nicht braucht — ein neuer, öffentlicher Export in agentkit nur für diesen
-/// einen Aufrufer wäre mehr Kopplung als der kurze, eigenständige Poll-Loop
-/// hier (Rule of Three: noch kein zweiter Nutzer in diesem Crate).
-fn run_verification_command(
+/// The wait loop is its own, not `run_with_timeout` of `agentkit::coding`:
+/// that one reads pipes (see above). Timeout and `cancel` (Ctrl-C, `work
+/// pause`, `work cancel`) both end the whole process tree through
+/// [`agentkit::coding::kill_tree`], or a build below the command would run on
+/// and hold its locks. A command that fails while `cancel` is set counts as
+/// interrupted too: in a Windows console Ctrl-C reaches the command itself,
+/// and that must not cost the author an attempt.
+fn run_cancellable_verification_command(
     command: &str,
     workspace: &str,
     timeout_secs: u64,
+    cancel: &Cancel,
 ) -> Result<VerificationRun, WorkError> {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
@@ -2812,6 +2817,11 @@ fn run_verification_command(
     cmd.current_dir(workspace);
     cmd.stdout(Stdio::from(stdout_file));
     cmd.stderr(Stdio::from(stderr_file));
+    // Its own process group, which `kill_tree` needs on Unix. A background
+    // group that reads from the terminal is suspended, hence no stdin.
+    cmd.stdin(Stdio::null());
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(&mut cmd, 0);
 
     // Under `--sandbox` the verification command may write only where the
     // item's agent may (its workspace or worktree), like `run_shell`. A
@@ -2850,13 +2860,18 @@ fn run_verification_command(
         match child.try_wait() {
             Ok(Some(status)) => break status,
             Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
+                let canceled = cancel.load(Ordering::SeqCst);
+                if canceled || Instant::now() >= deadline {
+                    agentkit::coding::kill_tree(&mut child);
                     cleanup();
-                    return Ok(VerificationRun::Failed(format!(
-                        "Prüfkommando '{command}' nach {timeout_secs}s abgebrochen (Timeout)"
-                    )));
+                    return Ok(if canceled {
+                        VerificationRun::Interrupted
+                    } else {
+                        VerificationRun::Failed(format!(
+                            "verification command '{command}' stopped after {timeout_secs}s \
+                             (timeout)"
+                        ))
+                    });
                 }
                 std::thread::sleep(pause);
                 pause = (pause * 2).min(Duration::from_millis(20));
@@ -2876,6 +2891,8 @@ fn run_verification_command(
 
     if status.success() {
         Ok(VerificationRun::Passed)
+    } else if cancel.load(Ordering::SeqCst) {
+        Ok(VerificationRun::Interrupted)
     } else {
         Ok(VerificationRun::Failed(last_meaningful_line(
             &stdout, &stderr,
@@ -3059,6 +3076,88 @@ fn record_interrupted(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run_verification_command(
+        command: &str,
+        workspace: &str,
+        timeout_secs: u64,
+    ) -> Result<VerificationRun, WorkError> {
+        run_cancellable_verification_command(
+            command,
+            workspace,
+            timeout_secs,
+            &agentkit::new_cancel(),
+        )
+    }
+
+    /// Writes a verification command into `ws` that starts a second script
+    /// and waits for it. The second one writes `started.txt`, waits a few
+    /// seconds and then writes `survived.txt`.
+    ///
+    /// Two waits on Windows: `taskkill /T` ends the leaf first, and a script
+    /// whose only wait just ended would still write the file before its turn.
+    fn write_slow_command(ws: &std::path::Path) -> &'static str {
+        #[cfg(windows)]
+        let (command, outer, inner) = (
+            "cmd /C .\\outer.cmd",
+            ("outer.cmd", "@cmd /C .\\inner.cmd\r\n"),
+            (
+                "inner.cmd",
+                "@echo x> started.txt\r\n@ping -n 3 127.0.0.1 >nul\r\n@ping -n 3 127.0.0.1 >nul\r\n@echo x> survived.txt\r\n",
+            ),
+        );
+        #[cfg(not(windows))]
+        let (command, outer, inner) = (
+            "sh outer.sh",
+            ("outer.sh", "sh inner.sh\ntrue\n"),
+            (
+                "inner.sh",
+                "echo x > started.txt\nsleep 4\necho x > survived.txt\n",
+            ),
+        );
+        for (name, text) in [outer, inner] {
+            std::fs::write(ws.join(name), text).unwrap();
+        }
+        command
+    }
+
+    /// #388: the run's stop switch ends a running verification command with
+    /// everything it started, and the result is no failure.
+    #[test]
+    fn stop_ends_a_running_verification_command_and_its_children() {
+        use std::time::Instant;
+        let ws = std::env::temp_dir().join(format!(
+            "agentkit_work_verify_cancel_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let command = write_slow_command(&ws);
+        let cancel = agentkit::new_cancel();
+        let started = ws.join("started.txt");
+
+        let outcome = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while !started.exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                cancel.store(true, Ordering::SeqCst);
+            });
+            run_cancellable_verification_command(command, ws.to_str().unwrap(), 60, &cancel)
+        })
+        .unwrap();
+
+        assert!(matches!(outcome, VerificationRun::Interrupted));
+        assert!(started.exists(), "the command never started");
+        // Longer than the grandchild's own wait.
+        std::thread::sleep(Duration::from_secs(6));
+        assert!(
+            !ws.join("survived.txt").exists(),
+            "a process below the command outlived the stop"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
 
     /// `--sandbox` (#87): a verification command runs only sandboxed. Where
     /// the sandbox cannot be enforced it is a hard error before the start and
