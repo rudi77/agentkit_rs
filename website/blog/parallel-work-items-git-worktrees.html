@@ -29,7 +29,7 @@
 
 <main class="wrap">
   <article class="post prose">
-    <div class="post-meta">Published 2026-11-20 · updated 2026-12-22 · agentkit 0.33.0-rc.4</div>
+    <div class="post-meta">Published 2026-11-20 · updated 2026-12-22 · checked against the development version after agentkit 0.34.0-rc.3</div>
     <h1>Running several work items at once: parallel workers and Git worktrees</h1>
     <p class="lede">Suppose a command-line tool has three report commands, and each should get a <code>--json</code> option. The three changes touch different files and do not build on each other. A work project that handles them one after another spends most of its time waiting for model responses that could have been requested at the same time.</p>
     <p>Since the pre-release 0.33.0-rc.4, <code>agentkit work run</code> accepts <code>--parallel N</code> and can run up to N items at once. This article explains what determines how many items actually run together, why agents that change files need separate checkouts of the repository, and how their results end up on your branch. It assumes you know what a work item and an attempt are; <a href="../features.html#work">Resume a longer project</a> introduces both. You should also be familiar with Git branches and merges.</p>
@@ -151,8 +151,8 @@
       <tbody>
         <tr><td>Success with changes</td><td>Commits everything except <code>.agentkit</code> to the item's branch and records the commit as an artifact of the attempt</td></tr>
         <tr><td>Success without changes</td><td>Creates no commit and notes that fact</td></tr>
-        <tr><td>Success, but the commit fails, for example because a pre-commit hook rejects it</td><td>Keeps the changes uncommitted for the next attempt, counts the attempt as failed and stops the run with the error</td></tr>
-        <tr><td>Failure or interruption</td><td>Discards what this attempt changed and returns to its starting point; commits of earlier attempts stay on the branch</td></tr>
+        <tr><td>Success, but the commit fails, for example because a pre-commit hook rejects it</td><td>Keeps the changes uncommitted in the worktree, counts the attempt as failed and stops the run with the error. The next attempt continues on them</td></tr>
+        <tr><td>Failure or interruption</td><td>Returns to the attempt's starting commit and discards uncommitted changes. Commits of earlier attempts stay on the branch. Changes kept after a failed commit stay as long as no later attempt has changed them</td></tr>
       </tbody>
     </table></div>
     <p>A worktree is a full checkout, including any build output the agent produced. The runtime removes it once no further attempt of that item is due. The branch remains, because the final merge needs it and the recorded commit refers to it. The Git operations are in <a href="https://github.com/rudi77/agentkit_rs/blob/main/agentkit_work/src/git.rs"><code>git.rs</code></a>.</p>
@@ -214,12 +214,13 @@ agentkit work run PROJECT --parallel 3 -y</code></pre>
     <p>In a second terminal, <code>agentkit work watch PROJECT</code> shows the running items and their workers. When the run has finished, <code>git log --graph</code> on your branch shows the merge commits of the integration.</p>
 
     <h2 id="stopping">7. Stopping and failures</h2>
-    <p>With several attempts in flight, the runtime has to decide what happens to the others when one of them ends the run. In most cases, a condition that prevents new attempts from starting lets the running ones finish, so that work already paid for is kept. The wall-time budget and Ctrl-C are the exceptions: both also stop the running attempts.</p>
+    <p>With several attempts in flight, the runtime has to decide what happens to the others when one of them ends the run. In most cases, a condition that prevents new attempts from starting lets the running ones finish, so that work already paid for is kept. The wall-time budget, <code>agentkit work pause</code>, <code>agentkit work cancel</code> and Ctrl-C also stop the running attempts.</p>
     <ul>
-      <li><strong>Wall-time budget used up.</strong> Running attempts end at their next step, and a running verification command ends at once. The attempts are recorded as interrupted, which does not count against the item's attempt limit, and the run pauses. After you raise the budget with <code>agentkit work budget</code>, <code>agentkit work run PROJECT</code> continues it.</li>
-      <li><strong>Another budget exhausted, approval required or run blocked.</strong> The coordinator starts nothing new, waits for the running attempts and then pauses or ends the run.</li>
-      <li><strong>A hard error in one attempt</strong>, for example in the configuration or in a Git operation. The other attempts finish and are recorded; then the first error is reported. Ctrl-C or the wall-time budget can still end them early.</li>
-      <li><strong>Ctrl-C.</strong> All agents observe the same cancellation flag and stop at their next step. Their attempts are recorded as interrupted and do not count against the attempt limit either. An attempt that had already submitted its result keeps it. If its check was cut off, the item waits for verification until the next run, which releases it for a new attempt. <code>agentkit work resume PROJECT</code> continues the run.</li>
+      <li><strong>Wall-time budget used up.</strong> Running attempts end at their next step, a running verification command at once. An attempt cut off this way is recorded as interrupted, which does not count against the item's attempt limit. A result that is still submitted counts, and if it completes the last item, the run finishes. Otherwise the run pauses. After you raise the budget with <code>agentkit work budget</code>, <code>agentkit work run PROJECT</code> continues it.</li>
+      <li><strong>Another budget exhausted or run blocked.</strong> The coordinator starts nothing new, waits for the running attempts and then pauses or ends the run.</li>
+      <li><strong>Approval required.</strong> An item that waits for approval holds back only the items that depend on it. The run pauses when nothing else can start or is still running. Only the approval of the plan holds back everything.</li>
+      <li><strong>A hard error in one attempt</strong>, for example in the configuration or in a Git operation. The other attempts finish and are recorded; then the first error is reported. The four stops above can still end them early.</li>
+      <li><strong>Ctrl-C, <code>work pause</code> or <code>work cancel</code>.</strong> Attempts stop at their next step and are recorded as interrupted, as above. If an attempt has succeeded and only its check is cut off, the item waits for verification until the next run releases it for a new attempt. If a verification command proposed by the agent still waits for your approval, the attempt counts as interrupted and its changes are discarded. <code>agentkit work resume PROJECT</code> continues the run, except after <code>work cancel</code>.</li>
     </ul>
     <p>A second Ctrl-C, or a killed process, ends the program without cleanup. The worktrees of the running items and the project's lock file remain. Your working directory is unaffected. The next run with <code>--force</code> takes over the lock, releases the interrupted items and reuses their worktrees after discarding the uncommitted changes in them.</p>
 
