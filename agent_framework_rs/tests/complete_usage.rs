@@ -3,13 +3,14 @@
 //! as the usage of streamed calls. Offline, with `FakeLlm`.
 
 use agentkit::events::TOKEN_USAGE;
-use agentkit::llm::Chunk;
+use agentkit::llm::{Chunk, ChunkStream, MeteredReply};
 use agentkit::testing::FakeLlm;
 use agentkit::{
-    new_cancel, Agent, AgentEvent, EventData, Llm, Strategy, SwitchLlm, ToolRegistry, Usage,
+    new_cancel, Agent, AgentEvent, EventData, Llm, Message, Strategy, SwitchLlm, ToolRegistry,
+    Usage,
 };
-use serde_json::json;
-use std::sync::Arc;
+use serde_json::{json, Value};
+use std::sync::{Arc, OnceLock, Weak};
 
 /// What the fake model reports for each compaction call.
 const COMPACTION: Usage = Usage {
@@ -186,6 +187,133 @@ fn usage_events_name_their_model() {
     assert_eq!(models, vec![Some("fake".to_string()); 2]);
 }
 
+/// The labels on the `token_usage` events of one run, with their input tokens.
+fn usage_labels(agent: &mut Agent, task: &str) -> Vec<(String, u64)> {
+    let mut seen = Vec::new();
+    agent.run_cb(task, None, |ev: AgentEvent| {
+        if let EventData::TokenUsage(u) = ev.data {
+            seen.push((ev.model.expect("no label"), u.input_tokens));
+        }
+    });
+    seen
+}
+
+fn entry(label: &str, input_tokens: u64) -> (String, u64) {
+    (label.to_string(), input_tokens)
+}
+
+/// `/compact` on one model, then `/model`: the usage waits for the next run
+/// and still names the model that compacted.
+#[test]
+fn a_model_switch_does_not_relabel_waiting_usage() {
+    let first = Arc::new(FakeLlm::new(vec![]).with_complete_usage(COMPACTION));
+    let switch = Arc::new(SwitchLlm::new(first, "openai:first"));
+    let mut agent = Agent::builder(switch.clone())
+        .strategy(Strategy::Plain)
+        .system("sys")
+        .build();
+    for i in 0..10 {
+        agent.memory.add_user(&format!("question {i}"));
+    }
+    assert!(agent.compact_now(None));
+    let second = FakeLlm::new(vec![vec![Chunk::text("done"), Chunk::usage(10, 1, 0)]]);
+    switch.set(Arc::new(second), "openai:second");
+
+    assert_eq!(
+        usage_labels(&mut agent, "go"),
+        [entry("openai:first", 777), entry("openai:second", 10)]
+    );
+}
+
+/// Another thread switches the model while a call runs.
+struct SwitchesDuringCall {
+    inner: FakeLlm,
+    switch: OnceLock<Weak<SwitchLlm>>,
+}
+
+impl SwitchesDuringCall {
+    fn switch_away(&self) {
+        let next = FakeLlm::new(vec![vec![Chunk::text("done"), Chunk::usage(10, 1, 0)]]);
+        let switch = self.switch.get().unwrap().upgrade().unwrap();
+        switch.set(Arc::new(next), "openai:second");
+    }
+}
+
+impl Llm for SwitchesDuringCall {
+    fn complete(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<Message, String> {
+        self.complete_with_usage(messages, tools).0
+    }
+
+    fn complete_with_usage(&self, messages: &[Value], tools: Option<&[Value]>) -> MeteredReply {
+        self.switch_away();
+        self.inner.complete_with_usage(messages, tools)
+    }
+
+    fn stream(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<ChunkStream, String> {
+        self.switch_away();
+        self.inner.stream(messages, tools)
+    }
+}
+
+fn switching_model() -> Arc<SwitchLlm> {
+    let model = Arc::new(SwitchesDuringCall {
+        inner: FakeLlm::new(vec![vec![Chunk::text("done"), Chunk::usage(20, 1, 0)]])
+            .with_complete_usage(COMPACTION),
+        switch: OnceLock::new(),
+    });
+    let switch = Arc::new(SwitchLlm::new(model.clone(), "openai:first"));
+    let _ = model.switch.set(Arc::downgrade(&switch));
+    switch
+}
+
+#[test]
+fn a_model_switch_during_a_call_does_not_relabel_it() {
+    let mut agent = Agent::builder(switching_model())
+        .strategy(Strategy::Plain)
+        .build();
+    assert_eq!(
+        usage_labels(&mut agent, "streamed"),
+        [entry("openai:first", 20)]
+    );
+
+    let mut agent = Agent::builder(switching_model())
+        .strategy(Strategy::Plain)
+        .system("sys")
+        .build();
+    for i in 0..10 {
+        agent.memory.add_user(&format!("question {i}"));
+    }
+    assert!(agent.compact_now(None));
+    assert_eq!(
+        usage_labels(&mut agent, "after a compaction"),
+        [entry("openai:first", 777), entry("openai:second", 10)]
+    );
+}
+
+/// The label from the fallback list, not the one the model gives itself.
+#[test]
+fn fallback_usage_carries_the_configured_label() {
+    struct Busy;
+    impl Llm for Busy {
+        fn complete(&self, _: &[Value], _: Option<&[Value]>) -> Result<Message, String> {
+            unreachable!()
+        }
+
+        fn stream(&self, _: &[Value], _: Option<&[Value]>) -> Result<ChunkStream, String> {
+            Err("HTTP 429: busy".to_string())
+        }
+
+        fn stream_fallbacks(&self) -> Vec<(String, Arc<dyn Llm>)> {
+            let next = FakeLlm::new(vec![vec![Chunk::text("done"), Chunk::usage(30, 1, 0)]]);
+            vec![("openai:backup".to_string(), Arc::new(next))]
+        }
+    }
+    let mut agent = Agent::builder(Arc::new(SwitchLlm::new(Arc::new(Busy), "openai:first")))
+        .strategy(Strategy::Plain)
+        .build();
+    assert_eq!(usage_labels(&mut agent, "go"), [entry("openai:backup", 30)]);
+}
+
 /// A model without usage on `complete()` adds no `token_usage` event.
 #[test]
 fn compaction_without_reported_usage_adds_no_event() {
@@ -321,6 +449,34 @@ mod ctxman {
         assert!(seen
             .iter()
             .all(|(model, compaction)| *compaction == (model == "openai:small")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// As `a_model_switch_does_not_relabel_waiting_usage`, with ctxman.
+    #[test]
+    fn a_model_switch_does_not_relabel_waiting_ctx_usage() {
+        let first = Arc::new(FakeLlm::new(vec![]).with_complete_usage(COMPACTION));
+        let switch = Arc::new(SwitchLlm::new(first, "openai:first"));
+        let dir = std::env::temp_dir().join(format!("agentkit_ctxswitch_{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let mut cfg = ManagedContextConfig::new(dir.clone());
+        cfg.budget_tokens = 1_000;
+        cfg.policy_overlay = Some(json!({"tokenizer": "heuristic"}));
+        let ctx = ManagedContext::new(cfg, switch.clone()).unwrap();
+        for i in 0..6 {
+            ctx.add_user(&format!("message {i}: {}", "z".repeat(800)));
+        }
+        let mut agent = Agent::builder(switch.clone())
+            .strategy(Strategy::Plain)
+            .managed_context(ctx)
+            .build();
+        assert!(agent.compact_now(None));
+        let second = FakeLlm::new(vec![vec![Chunk::text("done"), Chunk::usage(10, 1, 0)]]);
+        switch.set(Arc::new(second), "openai:second");
+
+        let seen = usage_labels(&mut agent, "go");
+        assert_eq!(seen[0], entry("openai:first", 777), "{seen:?}");
+        assert_eq!(seen.last(), Some(&entry("openai:second", 10)), "{seen:?}");
         std::fs::remove_dir_all(&dir).ok();
     }
 }

@@ -26,7 +26,7 @@ use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use agentkit::{load_dotenv, load_user_config, read_stdin_context, ExitCode, RunStrategy, Usage};
+use agentkit::{load_dotenv, load_user_config, read_stdin_context, ExitCode, RunStrategy};
 use agentkit_app::packages::Kind;
 
 #[cfg(all(feature = "tui", feature = "graph"))]
@@ -85,13 +85,7 @@ static CURRENT_CANCEL: Mutex<Option<agentkit::Cancel>> = Mutex::new(None);
 static TIMED_OUT: AtomicBool = AtomicBool::new(false);
 /// Gemessener Verbrauch aller Läufe dieses Prozesses (Haupt-Agent, Sub-Agenten,
 /// Wiederholungen, `--each`-Zeilen) — Grundlage für `--usage-file`.
-static RUN_USAGE: Mutex<Usage> = Mutex::new(Usage {
-    input_tokens: 0,
-    output_tokens: 0,
-    cached_input_tokens: 0,
-});
-/// The same usage split by model name, in the order of the first call.
-static RUN_USAGE_BY_MODEL: Mutex<Vec<(Option<String>, Usage)>> = Mutex::new(Vec::new());
+static RUN_USAGE: Mutex<pipe::RunUsage> = Mutex::new(pipe::RunUsage::new());
 /// `--usage-file`: Zielpfad, gesetzt vor dem ersten Modell-Call. Auch der
 /// Timeout-Wächter schreibt die Datei, bevor er den Prozess hart beendet.
 static USAGE_FILE: std::sync::OnceLock<String> = std::sync::OnceLock::new();

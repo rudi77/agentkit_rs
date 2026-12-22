@@ -215,7 +215,10 @@ pub trait Llm: Send + Sync {
 
     /// Mutable routers return the current target for one agent step. The
     /// agent reads its fallback list and sends all retries through that same
-    /// target. Fixed models can use the default and be called directly.
+    /// target; a compaction call also goes to one snapshot. The snapshot's
+    /// [`Llm::trace_label`] names the usage of these calls, so a router that
+    /// has a label of its own must return a target that carries it. Fixed
+    /// models can use the default and be called directly.
     fn stream_snapshot(&self) -> Option<Arc<dyn Llm>> {
         None
     }
@@ -300,8 +303,11 @@ impl Llm for SwitchLlm {
     }
 
     fn stream_snapshot(&self) -> Option<Arc<dyn Llm>> {
-        let target = self.aktuell();
-        Some(target.stream_snapshot().unwrap_or(target))
+        let (target, label) = self.ziel.read().unwrap_or_else(|e| e.into_inner()).clone();
+        Some(Arc::new(LabelledTarget {
+            llm: target.stream_snapshot().unwrap_or(target),
+            label,
+        }))
     }
 
     fn stream_fallbacks(&self) -> Vec<(String, Arc<dyn Llm>)> {
@@ -315,6 +321,63 @@ impl Llm for SwitchLlm {
     fn cache_identity(&self) -> Option<String> {
         self.aktuell().cache_identity()
     }
+}
+
+/// The target a [`SwitchLlm`] had at one moment, together with its label: a
+/// later [`SwitchLlm::set`] changes neither.
+struct LabelledTarget {
+    llm: Arc<dyn Llm>,
+    label: String,
+}
+
+impl Llm for LabelledTarget {
+    fn trace_label(&self) -> Option<String> {
+        // As `SwitchLlm::label`.
+        Some(
+            self.llm
+                .label_override()
+                .unwrap_or_else(|| self.label.clone()),
+        )
+    }
+
+    fn complete(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<Message, String> {
+        self.llm.complete(messages, tools)
+    }
+
+    fn complete_with_usage(&self, messages: &[Value], tools: Option<&[Value]>) -> MeteredReply {
+        self.llm.complete_with_usage(messages, tools)
+    }
+
+    fn stream(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<ChunkStream, String> {
+        self.llm.stream(messages, tools)
+    }
+
+    fn stream_fallbacks(&self) -> Vec<(String, Arc<dyn Llm>)> {
+        self.llm.stream_fallbacks()
+    }
+
+    fn label_override(&self) -> Option<String> {
+        self.trace_label()
+    }
+
+    fn cache_identity(&self) -> Option<String> {
+        self.llm.cache_identity()
+    }
+}
+
+/// [`Llm::complete_with_usage`] with the label of the model that got the call.
+/// Label and target are taken together before the call, so a `/model` while it
+/// runs, or before the usage is reported, does not change the label.
+pub(crate) fn complete_labelled(
+    llm: &dyn Llm,
+    messages: &[Value],
+    tools: Option<&[Value]>,
+) -> (Result<Message, String>, Option<ModelUsage>) {
+    let snapshot = llm.stream_snapshot();
+    let target = snapshot.as_deref().unwrap_or(llm);
+    let label = target.trace_label();
+    let (reply, usage) = target.complete_with_usage(messages, tools);
+    (reply, usage.map(|usage| (label, usage)))
 }
 
 #[cfg(feature = "openai")]
