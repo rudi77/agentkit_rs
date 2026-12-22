@@ -58,6 +58,9 @@ const DOTENV_GESPERRT: &[&str] = &[
     // Verzeichnis, in dem er startet, kennte es jeder, der dort schreiben darf.
     "AGENTKIT_ACP_TOKEN",
     crate::coding::WEB_FETCH_ENV,
+    // Which MCP servers this process runs in: a project could keep the user's
+    // own servers from starting.
+    crate::mcp::CHAIN_VAR,
     "HOME",
     "USERPROFILE",
     "PATH",
@@ -1505,6 +1508,25 @@ mod tests {
     use super::*;
     use crate::config::fremder_endpunkt;
 
+    /// The front matter lines the manual gives for `web_fetch` are what the
+    /// parser reads.
+    #[test]
+    fn the_documented_web_fetch_guardrails_are_parsed() {
+        let manual = include_str!("../docs/USER_MANUAL.md");
+        let rules = |line: &str| parse_guardrails(&format!("---\n{line}\n---\n\n# Project\n"));
+        for name in ["web_fetch", "shell:web_fetch"] {
+            assert!(manual.contains(&format!("`{name}` for")), "{name}");
+            assert_eq!(rules(&format!("allow: {name}")).allow, [name]);
+        }
+        assert!(manual.contains("`allow: web_fetch`"));
+        assert!(manual.contains("`deny: web_fetch`"));
+        let deny = rules("deny: web_fetch");
+        assert_eq!(
+            deny.verbietet("web_fetch https://example.org/"),
+            Some("web_fetch")
+        );
+    }
+
     /// Das Compaction-LLM spricht dasselbe Leitungsformat wie das Agent-LLM
     /// (`OPENAI_WIRE_API`); Azure lehnt `responses` ab, ein Tippfehler auch.
     #[cfg(all(feature = "ctxman", feature = "openai"))]
@@ -1633,6 +1655,13 @@ mod tests {
                 "PATH"
             ]
         );
+    }
+
+    /// A project's `.env` cannot keep MCP servers from starting.
+    #[test]
+    fn dotenv_cannot_set_the_mcp_chain() {
+        let (_, gesperrt) = parse_dotenv("AGENTKIT_MCP_CHAIN=0123456789abcdef\n");
+        assert_eq!(gesperrt, ["AGENTKIT_MCP_CHAIN"]);
     }
 
     /// A project's `.env` cannot switch on `web_fetch`.

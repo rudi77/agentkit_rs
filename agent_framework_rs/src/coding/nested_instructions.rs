@@ -33,13 +33,15 @@
 //! agent resets, rewinds or compacts its history (see
 //! [`crate::ToolRegistry::on_context_reset`]), because the note may be gone
 //! from the context then. When ctxman drops single results on its own, the
-//! directories whose note came with them are cleared. They are found by the
-//! identity of the call that showed the note ([`crate::tools::carrier_id`]),
-//! never by its text, which any file or tool can contain.
+//! directories whose note came with them no longer count, except while the
+//! agent has to ask with its full history, which still shows them. They are
+//! found by the identity of the call that showed the note
+//! ([`crate::tools::carrier_id`]), never by its text, which any file or tool can
+//! contain. A note that shortening cut out of its result was never shown.
 
 use super::{is_ignored, kanonisch, read_utf8, CodingTools};
 use crate::memory::TRUNCATE_LIMIT;
-use crate::tools::{carrier_id, CarrierChange, CarrierId, ToolFn};
+use crate::tools::{carrier_id, carry_text, carry_whole_result, CarrierChange, CarrierId, ToolFn};
 use serde_json::Value;
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -85,6 +87,8 @@ pub(super) struct SeenDirs {
     refused: HashMap<PathBuf, u64>,
     /// Counts the model steps.
     step: u64,
+    /// The request of this step was the full history, not the managed context.
+    full_history: bool,
 }
 
 struct Shown {
@@ -94,6 +98,8 @@ struct Shown {
     /// The result was part of a request. Without a carrier nobody can tell:
     /// true at once.
     visible: bool,
+    /// The managed context dropped the result; only the full history has it.
+    dropped: bool,
 }
 
 impl SeenDirs {
@@ -105,22 +111,40 @@ impl SeenDirs {
     pub(super) fn carrier_changed(&mut self, change: CarrierChange) {
         match change {
             CarrierChange::UserTurn => self.refused.clear(),
-            CarrierChange::Step { left } => {
+            CarrierChange::Step { left, full_history } => {
                 self.step += 1;
-                self.dirs
-                    .retain(|_, shown| !shown.carrier.is_some_and(|c| left.contains(&c)));
-                self.dirs.values_mut().for_each(|s| s.visible = true);
+                self.full_history = full_history;
+                for shown in self.dirs.values_mut() {
+                    shown.visible = true;
+                    shown.dropped |= shown.carrier.is_some_and(|c| left.contains(&c));
+                }
+            }
+            CarrierChange::Cut { carrier } => {
+                self.dirs.retain(|_, shown| shown.carrier != Some(carrier));
             }
         }
+    }
+
+    /// [`Shown::visible`] of `dir`; `None` if the present context does not show
+    /// its instructions.
+    fn visible(&self, dir: &Path) -> Option<bool> {
+        let shown = self.dirs.get(dir)?;
+        (self.full_history || !shown.dropped).then_some(shown.visible)
     }
 
     /// The running call shows the instructions of `dir`.
     fn show(&mut self, dir: &Path) {
         let carrier = carrier_id();
         // A newer carrier does not hide what an older one already showed.
-        let visible = carrier.is_none() || self.dirs.get(dir).is_some_and(|s| s.visible);
-        self.dirs
-            .insert(dir.to_path_buf(), Shown { carrier, visible });
+        let visible = carrier.is_none() || self.visible(dir) == Some(true);
+        self.dirs.insert(
+            dir.to_path_buf(),
+            Shown {
+                carrier,
+                visible,
+                dropped: false,
+            },
+        );
     }
 }
 
@@ -276,7 +300,7 @@ impl SeenDirs {
             if refuse && self.refused.get(&current).is_some_and(|s| *s != self.step) {
                 continue;
             }
-            let visible = self.dirs.get(&current).map(|s| s.visible);
+            let visible = self.visible(&current);
             if refuse && visible == Some(false) {
                 self.refused.insert(current.clone(), self.step);
                 waiting.push_str(&format!(
@@ -295,6 +319,7 @@ impl SeenDirs {
             };
             if own == Some(file.as_path()) {
                 self.show(&current);
+                carry_whole_result();
                 continue;
             }
             if visible.is_some() {
@@ -312,6 +337,7 @@ impl SeenDirs {
                 let nothing = Shown {
                     carrier: None,
                     visible: true,
+                    dropped: false,
                 };
                 self.dirs.insert(current.clone(), nothing);
                 continue;
@@ -324,6 +350,7 @@ impl SeenDirs {
             if refuse {
                 self.refused.insert(current.clone(), self.step);
             }
+            carry_text(&piece);
             note.push_str(&piece);
         }
         let text = waiting + &note;

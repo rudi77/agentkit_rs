@@ -47,6 +47,26 @@ pub(super) fn unique_project_id(root: &Path, title: &str) -> String {
     }
 }
 
+/// Creates the directory of a new project and returns its ID with it. The
+/// directory is the reservation: if another process takes the ID first, the next
+/// free one is used.
+pub(super) fn reserve_project_dir(
+    root: &Path,
+    title: &str,
+) -> Result<(String, PathBuf), WorkError> {
+    let io = |path: &Path, e: std::io::Error| WorkError::Io(format!("{}: {e}", path.display()));
+    std::fs::create_dir_all(root).map_err(|e| io(root, e))?;
+    loop {
+        let id = unique_project_id(root, title);
+        let dir = root.join(&id);
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok((id, dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(io(&dir, e)),
+        }
+    }
+}
+
 /// `git rev-parse HEAD` im Workspace — `None` bei jedem Fehler (kein Repo,
 /// kein `git` installiert, …): nicht jedes Vorhaben liegt in einem
 /// Git-Repository, das ist kein Fehler.
@@ -209,6 +229,17 @@ pub(super) fn start_first_run(
     workspace: &str,
     git_isolation: bool,
 ) -> Result<(), WorkError> {
+    store.submit(first_run_started(project_id, workspace, git_isolation))?;
+    Ok(())
+}
+
+/// The event of [`start_first_run`]. `cmd_create` also validates the items file
+/// with it, before there is a store.
+pub(super) fn first_run_started(
+    project_id: &str,
+    workspace: &str,
+    git_isolation: bool,
+) -> WorkEvent {
     let base_branch = if git_isolation {
         crate::git::current_branch(workspace)
             .ok()
@@ -226,6 +257,5 @@ pub(super) fn start_first_run(
         base_branch,
         completion_reason: None,
     };
-    store.submit(WorkEvent::RunStarted { run })?;
-    Ok(())
+    WorkEvent::RunStarted { run }
 }

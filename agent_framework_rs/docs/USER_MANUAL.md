@@ -933,6 +933,11 @@ AGENTKIT_MCP_HANDSHAKE_TIMEOUT=120 agentkit "…"   # oder die Frist hochsetzen
 `AGENTKIT_MCP_CALL_TIMEOUT` defaults to 120 seconds per tool call, resource
 read or resource list. All pages of one server's list share that deadline.
 
+A server can send a JSON-RPC error with the id `null` when it could not read the id of the
+message it rejects. A stdio call that is waiting at that moment goes on waiting for its answer.
+If none comes, its error message quotes the code and the message of that error. A call to a
+URL server that gets no other response ends with that error.
+
 ### Beispiel: der OKF-Wissensserver
 
 [okf-skills](https://github.com/rudi77/okf-skills) bringt einen **read-only** MCP-Server über
@@ -986,6 +991,18 @@ runs the task in the workspace and returns the final answer. The trace goes to
 stderr. The JSON configuration above also enables `--expose-tools` for direct
 access to the agent's tools, including file, Git and graph tools. The server
 reports declared effects through `readOnlyHint` and `destructiveHint`.
+
+The server also starts the MCP servers from the project's and your user-wide `.mcp.json`.
+One of them can be the server itself, for example when the JSON above is saved as the
+`.mcp.json` of that project. If another program such as Claude Code starts the server, it then
+starts one copy of itself and shows that copy as connected. The copy does not start itself
+again and reports the entry as not connected. All other servers work at every level. With
+several different entries for agentkit, a server started by such a copy starts no further
+agentkit. `--no-mcp` avoids the copies.
+
+agentkit recognises a server by command, arguments and configured environment. It passes them
+on as hashes in the environment variable `AGENTKIT_MCP_CHAIN`. A wrapper that does not pass the
+environment on, for example a container, hides them: use `--no-mcp` there.
 
 The usual options such as `--provider`, `--model`, `--hooks`, `--dry-run` and
 `--token-limit` apply. Since stdin carries protocol messages, `run_shell`
@@ -1183,9 +1200,12 @@ bindet.
   as `web_fetch <url>`, with `;`, `&`, `|`, `$`, `<`, `>` and backticks percent-encoded so the
   URL stays one command; an ACP editor shows a fetch with the plain URL instead; "always allow"
   for it never covers a shell command that starts with `web_fetch`, nor the reverse; `-y`,
-  `allow: ["web_fetch"]` in `config.json` or in the project
-  instructions skip the question, `deny: ["web_fetch"]` there blocks it even with `-y`), and
-  `--dry-run` blocks it. Addresses in local or private networks (loopback, `10.x`,
+  `"allow": ["web_fetch"]` in `config.json` or `allow: web_fetch` in the
+  [front matter](#leitplanken-denyallow) of the instructions skip the question,
+  `deny: web_fetch` there blocks it even with `-y`), and
+  `--dry-run` blocks it. Each `allow` rule holds for one of the two: `web_fetch` for this tool,
+  `shell:web_fetch` for a shell program of that name; `deny: web_fetch` blocks both.
+  Addresses in local or private networks (loopback, `10.x`,
   `192.168.x`, `169.254.x` with cloud metadata services, IPv6 outside global unicast, and IPv4
   addresses hidden in IPv6 forms) are refused, also when a host name resolves there. Redirects
   are followed only on the approved host (at most 5); a redirect to another host is reported
@@ -1783,7 +1803,9 @@ One-shot runs (`-p`) never write checkpoints.
 - Changed files are not overwritten: each stored change remembers what the file looked
   like right after the edit. A `post_tool` hook such as a formatter counts as part of the
   edits it reworks, also in files of earlier changes. A change you save while such a hook
-  runs cannot be told apart from the hook's, so `/undo` can overwrite it. If the file has changed since (by hand, in another
+  runs cannot be told apart from the hook's, so `/undo` can overwrite it. If a tool that changes
+  files on its own (a shell command, an MCP tool) runs at the same time, or two hooks rework the
+  same file at the same time, the rework may not be recorded and `/undo` refuses the change. If the file has changed since (by hand, in another
   session), `/undo` refuses that change and keeps it, instead of overwriting your work;
   `/undo all` stops there. A change whose restore fails also stays.
 - The same limits as in memory: at most 50 entries, at most 1 MiB per file (larger files
