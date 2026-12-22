@@ -288,6 +288,10 @@ struct Session {
 /// How long a server gets to exit after its stdin is closed before it is killed.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
+/// How long to wait after the kill until no process of the server is left. A
+/// replacement may need the port or file they held.
+const TREE_END_LIMIT: Duration = Duration::from_secs(2);
+
 /// Orderly stdio shutdown (MCP lifecycle): close stdin, wait a bounded time,
 /// then kill. `Child::drop` neither waits nor kills, so without this every
 /// server that ignores EOF on stdin would be orphaned, also when the handshake
@@ -301,13 +305,21 @@ impl Drop for Session {
 impl Session {
     /// Closes stdin, waits at most [`SHUTDOWN_GRACE`] for the exit, then ends
     /// what is left of the process tree: a server started through a wrapper
-    /// (`sh -c`, `npx`, `uvx`) is not the direct child. Safe to repeat: an
-    /// exited process stays exited.
+    /// (`sh -c`, `npx`, `uvx`) is not the direct child. Waits at most
+    /// [`TREE_END_LIMIT`] for the end of the tree. Without a lifeline this is
+    /// best effort: a wrapper that still runs is ended with its tree, what an
+    /// already dead one left behind is not. Safe to repeat: an exited process
+    /// stays exited.
     fn shut_down(&self) {
         self.peer.close();
         let mut child = self.child.lock().unwrap_or_else(|p| p.into_inner());
         let mut lifeline = self.lifeline.lock().unwrap_or_else(|p| p.into_inner());
-        child_process::shut_down(&mut child, lifeline.as_mut(), SHUTDOWN_GRACE);
+        child_process::shut_down(
+            &mut child,
+            lifeline.as_mut(),
+            SHUTDOWN_GRACE,
+            TREE_END_LIMIT,
+        );
     }
 
     /// The process exited, or the reader saw the end of its stdout. Checks
@@ -716,10 +728,10 @@ impl Launch {
         }
     }
 
-    /// Starts the server process; the handshake is up to the caller. On Unix
-    /// it runs in a process group of its own: a Ctrl-C in the terminal is meant
-    /// for the current turn and must not end the server. A forced exit of
-    /// agentkit still ends it (its [`Lifeline`]).
+    /// Starts the server process; the handshake is up to the caller. It runs
+    /// in a process group of its own: a Ctrl-C in the terminal is meant for the
+    /// current turn and must not end the server. A forced exit of agentkit
+    /// still ends it, unless the system refused the [`Lifeline`].
     fn spawn(&self) -> Result<Inner, String> {
         let env = self.env.as_deref();
         let mut cmd = Command::new(resolve_command(&self.command, env));
@@ -733,7 +745,7 @@ impl Launch {
         for (k, v) in env.unwrap_or_default() {
             cmd.env(k, v);
         }
-        let (child, lifeline) = child_process::spawn_tied_if_possible(&mut cmd)?;
+        let (child, lifeline) = child_process::spawn_server(&mut cmd)?;
         Inner::start_tied(child, lifeline)
     }
 
@@ -1065,8 +1077,9 @@ impl Link {
     /// Starts the dead server again, after the same approval `run_shell`
     /// gets: its code may have changed since connect (an agent can edit it).
     /// The old process tree is ended first, also the part a dead wrapper left
-    /// behind, so two servers never run at once (on Unix except for a process
-    /// that left its group, see [`Lifeline`]). A URL server gets a new session
+    /// behind, so two servers do not run at once. Exceptions: on Unix a process
+    /// that left its group, a server without a [`Lifeline`], and a process that
+    /// takes longer than [`TREE_END_LIMIT`] to end. A URL server gets a new session
     /// instead, without approval: no local code runs, and URL and headers are
     /// the ones the user configured.
     fn restart(&self, state: &mut LinkState, caller: Caller<'_>) -> Result<(), String> {
@@ -2231,7 +2244,8 @@ impl McpHub {
     }
 
     /// Register the enabled tools with the handle of the agent that will run
-    /// them. Its active cancellation flag can interrupt a stdio reply wait.
+    /// them. Its active cancellation flag interrupts the wait for a reply, on
+    /// stdio and over HTTP.
     /// The hub filter also applies to newly built delegate registries.
     /// [`RESOURCE_TOOL`] is independent of each server's `tools` allowlist.
     pub fn register_enabled_for_run(&self, reg: &mut ToolRegistry, run: Option<&RunHandle>) {
@@ -4561,7 +4575,7 @@ done"#;
         std::fs::remove_file(&file).ok();
         assert!(process_runs(&pid), "wrapped server not running");
         inner.shut_down();
-        assert_ended(&pid);
+        assert!(!process_runs(&pid), "shut_down did not wait for the end");
     }
 
     /// The wrapper died, the process it started did not: the restart ends
@@ -4571,7 +4585,8 @@ done"#;
     fn restart_ends_what_a_dead_wrapper_left_running() {
         let file = mitschnitt_datei("left_running");
         // Each start notes whether the worker of the previous one still runs.
-        let script = r#"old=$(tail -n 1 "$1")
+        let script = r#"[ -n "$(ps -o stat= -p $$)" ] || echo "ps is unusable" >> "$1.old"
+old=$(tail -n 1 "$1")
 if [ -n "$old" ]; then
   case "$(ps -o stat= -p "$old")" in ''|Z*) echo ended >> "$1.old";; *) echo running >> "$1.old";; esac
 fi
@@ -4736,12 +4751,91 @@ exec sleep 60"#;
     /// does not.
     #[cfg(unix)]
     fn process_runs(pid: &str) -> bool {
-        let out = Command::new("ps")
-            .args(["-o", "stat=", "-p", pid])
+        let state = |pid: &str| {
+            let out = Command::new("ps")
+                .args(["-o", "stat=", "-p", pid])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        // No output means "gone" only if this `ps` can answer at all.
+        assert_ne!(state(&std::process::id().to_string()), "", "ps is unusable");
+        let state = state(pid);
+        !state.is_empty() && !state.starts_with('Z')
+    }
+
+    /// Ctrl-C in a Windows console goes to every process attached to it. The
+    /// helper gets a console of its own, so the one of the test runner is left
+    /// alone.
+    #[test]
+    #[cfg(windows)]
+    fn server_survives_ctrl_c_in_the_console_of_agentkit() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "mcp::tests::console_ctrl_c_helper",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("AGENTKIT_TEST_MCP_CONSOLE", "1")
+            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
             .unwrap();
-        let state = String::from_utf8_lossy(&out.stdout);
-        !state.trim().is_empty() && !state.trim_start().starts_with('Z')
+        let text = String::from_utf8_lossy(&out.stdout);
+        let errors = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{text}\n{errors}");
+        assert!(text.contains("AFTER still here"), "{text}\n{errors}");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "helper process of server_survives_ctrl_c_in_the_console_of_agentkit"]
+    fn console_ctrl_c_helper() {
+        if std::env::var_os("AGENTKIT_TEST_MCP_CONSOLE").is_none() {
+            return;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetConsoleCtrlHandler(handler: *const std::ffi::c_void, add: i32) -> i32;
+            fn GenerateConsoleCtrlEvent(event: u32, group: u32) -> i32;
+        }
+        const CTRL_C_EVENT: u32 = 0;
+        // SAFETY: a null handler with `add` 0 only makes this process take
+        // Ctrl-C again; "ignore" may be inherited, and the server would
+        // inherit it too and survive for the wrong reason.
+        assert_ne!(unsafe { SetConsoleCtrlHandler(std::ptr::null(), 0) }, 0);
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let seen = interrupted.clone();
+        ctrlc::set_handler(move || seen.store(true, Ordering::SeqCst)).unwrap();
+        let script = r#"
+while ($line = [Console]::ReadLine()) {
+    $msg = $line | ConvertFrom-Json
+    if ($null -eq $msg.id) { continue }
+    $result = switch ($msg.method) {
+        'initialize' { '{}' }
+        'tools/list' { '{"tools":[{"name":"echo"}]}' }
+        default { '{"content":[{"type":"text","text":"still here"}]}' }
+    }
+    [Console]::WriteLine('{"jsonrpc":"2.0","id":' + $msg.id + ',"result":' + $result + '}')
+}"#;
+        let args = ["-NoProfile", "-NonInteractive", "-Command", script];
+        let client = MCPClient::connect("powershell", &args, None).unwrap();
+        // SAFETY: plain call; group 0 means the processes of this console.
+        assert_ne!(unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !interrupted.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "no Ctrl-C arrived");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Time for a server that got the event too to end.
+        std::thread::sleep(Duration::from_secs(1));
+        let caller = Caller::default();
+        let reply = client.link.call_tool_for(caller, "echo", json!({}));
+        println!("AFTER {}", mcp_text(&reply.unwrap()));
     }
 
     #[test]
