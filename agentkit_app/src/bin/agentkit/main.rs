@@ -62,7 +62,7 @@ use pipe::{check_pipe_flags, flush_usage_file, run_each, run_oneshot, run_patch,
 use render::{MarkdownStream, Renderer};
 use repl::{banner, repl, ReplCtx};
 use server::{run_acp, run_mcp_serve};
-use sitzung::{chosen_session, load_session, resolve_session};
+use sitzung::{load_session, resolve_session};
 use terminal::{eprintln, println};
 use verben::{
     emit_pdf_text, resolve_command, run_checkpoints_cmd, run_config_cmd, run_graph_cmd,
@@ -75,6 +75,9 @@ use aufbau::{ctx_ziel, CtxZiel};
 
 #[cfg(feature = "tui")]
 use aufbau::{frontend_tools, helper_ctx_budget, swarm_active, with_installed};
+
+#[cfg(feature = "tui")]
+use sitzung::chosen_session;
 
 const VERSION: &str = env!("CARGO_PKG_VERSION");
 
@@ -261,6 +264,17 @@ fn main() -> std::io::Result<()> {
     if args.quiet {
         silence_stderr();
     }
+    // Before anything with an effect (trust question, session, hooks): a start
+    // that is refused must leave no trace of a session. The release workflow,
+    // `scripts/build.ps1` and the `rc-test` skill look for the words "kein TUI".
+    #[cfg(not(feature = "tui"))]
+    if args.tui {
+        eprintln!(
+            "[ERROR] This build has no terminal UI (kein TUI). Rebuild with `--features tui`, \
+             or use the REPL or a one-shot run."
+        );
+        std::process::exit(ExitCode::GeneralError.code());
+    }
     start::resolve_swarm(&mut args);
     // Die Vertrauensfrage zu einem fremden Projekt-Graphen stellt nur, wer
     // einen Menschen vor sich hat und dessen stdin nicht als Eingabe braucht.
@@ -288,6 +302,7 @@ fn main() -> std::io::Result<()> {
         eprintln!("[WARN] --continue/--resume wirken nur interaktiv — hier ignoriert.");
     }
 
+    #[cfg(feature = "tui")]
     if args.tui {
         // Auswahl VOR ratatui::init(), solange das Terminal noch normal ist:
         // `--resume` druckt eine Liste und liest eine Zahl. Bewusst nur die
@@ -301,7 +316,6 @@ fn main() -> std::io::Result<()> {
         // Das TUI behandelt Ctrl-C selbst als Taste (Raw-Mode); der REPL-Handler unten
         // würde dort nur bei einem externen SIGINT feuern und den Prozess beenden, OHNE
         // das Terminal wiederherzustellen. Stattdessen: wiederherstellen, dann Exit 130.
-        #[cfg(feature = "tui")]
         let _ = ctrlc::set_handler(|| {
             agentkit::tui::restore_terminal();
             std::process::exit(130);
@@ -631,123 +645,112 @@ fn enable_vt() -> bool {
     true
 }
 
-/// Startet das TUI — nur, wenn das Binary mit Feature `tui` gebaut wurde.
+/// Starts the TUI. Without the feature `tui`, `main` refuses `--tui` itself.
+#[cfg(feature = "tui")]
 fn launch_tui(args: &Args) -> std::io::Result<()> {
-    #[cfg(feature = "tui")]
-    {
-        // Das TUI baut sein LLM aus der Umgebung — `--model` muss dort stehen,
-        // bevor es startet, sonst liefe das Standardmodell des Anbieters.
-        apply_model_override(args);
-        // Vor dem Terminal: Leitungsformat-Konflikt beendet mit Exit 3.
-        #[cfg(feature = "openai")]
-        if !args.demo {
-            aufbau::exit_on_wire_api_error(&args.provider);
-        }
-        // Dieselbe Entscheidung wie im CLI (siehe `ctx_ziel`).
-        #[cfg(feature = "ctxman")]
-        let tui_ctx = match ctx_ziel(args) {
-            CtxZiel::Keins => (None, false),
-            CtxZiel::Fluechtig => (None, true),
-            CtxZiel::Verzeichnis { dir, .. } => (Some(dir), false),
-        };
-        #[cfg(not(feature = "ctxman"))]
-        let tui_ctx = (args.ctx.clone(), false);
-        let extras = frontend_tools(args);
-        #[cfg(feature = "graph")]
-        let (graph_fakten, graph_ende) = {
-            let ende_args = args.clone();
-            let ende: agentkit::SessionEndFn =
-                Arc::new(move |agent: &Agent| graph_session_end(&ende_args, Pal::plain(), agent));
-            (
-                extras
-                    .graph
-                    .as_ref()
-                    .and_then(agentkit_app::graph_fact_listener),
-                Some(ende),
-            )
-        };
-        #[cfg(not(feature = "graph"))]
-        let (graph_fakten, graph_ende) = (None, None);
-        #[cfg(feature = "graph")]
-        let (graph_recall, graph_commands) = (
-            extras.graph.as_ref().map(agentkit_app::graph_turn_context),
-            args.graph
-                .as_deref()
-                .map(agentkit_app::graph_tui_command)
-                .into_iter()
-                .collect::<Vec<_>>(),
-        );
-        #[cfg(not(feature = "graph"))]
-        let (graph_recall, graph_commands) = (None, Vec::new());
-        let (skills, agents) = with_installed(args);
-        // Before the TUI owns the screen; the TUI itself reports the commands
-        // a built-in shadows (it knows its own built-ins).
-        let (prompt_commands, warnings) = session_commands(args.tools.is_none());
-        for w in warnings {
-            eprintln!("[WARN] {w}");
-        }
-        agentkit::tui::run(agentkit::tui::TuiConfig {
-            strategy: args.strategy,
-            run_strategy: args.run_strategy,
-            force_demo: args.demo,
-            provider: args.provider.clone(),
-            workspace: args.workspace.clone(),
-            skills,
-            agents,
-            agents_only: args.agents_only,
-            protect_paths: args.protect_paths.clone(),
-            allow_read: args.allow_read.clone(),
-            add_dirs: args.add_dirs.clone(),
-            workspace_name: args.ws_name.clone(),
-            // As in `build_full_agent`: the memory is the knowledge graph.
-            memory: None,
-            subagents: !args.no_subagents,
-            max_steps: args.max_steps,
-            ask_approval: !args.yes,
-            mcp_config: args.mcp_config.clone(),
-            mcp_enable: args.mcp_enable.clone(),
-            // `--tools none`: wie im CLI auch keine MCP-Server starten.
-            no_mcp: args.no_mcp || args.tools_none(),
-            system: args.system.clone(),
-            tool_system: agentkit_app::tool_system(swarm_active(args), graph_active(args)),
-            ctx: tui_ctx.0,
-            ctx_ephemeral: tui_ctx.1,
-            ctx_budget: args.ctx_budget,
-            ctx_policy: args.ctx_policy.clone(),
-            ctx_compaction_model: args.ctx_compaction_model.clone(),
-            turn_context: graph_recall,
-            extra_commands: graph_commands,
-            prompt_commands,
-            fact_listener: graph_fakten,
-            on_exit: graph_ende,
-            extra_tools: extras.build_with_swarm_limits(args.swarm_limits.clone()),
-            session: args.session.clone(),
-            // Demo mode builds no file tools; the TUI then ignores the directory.
-            undo_dir: aufbau::undo_dir(args),
-            project_instructions: args.project_instructions,
-            // Die Warnung über den Inhalt (Geheimnisse!) schreibt `open_trace`
-            // auf stderr, BEVOR das TUI den Bildschirm übernimmt.
-            trace: args
-                .trace
-                .as_deref()
-                .and_then(open_trace)
-                .map(|sink| sink.writer),
-            dry_run: args.dry_run,
-            verify: args.verify,
-            shell_timeout: args.shell_timeout,
-            helper_ctx_budget: helper_ctx_budget(args),
-            tools: args.tools.clone(),
-        })
+    // Das TUI baut sein LLM aus der Umgebung — `--model` muss dort stehen,
+    // bevor es startet, sonst liefe das Standardmodell des Anbieters.
+    apply_model_override(args);
+    // Vor dem Terminal: Leitungsformat-Konflikt beendet mit Exit 3.
+    #[cfg(feature = "openai")]
+    if !args.demo {
+        aufbau::exit_on_wire_api_error(&args.provider);
     }
-    #[cfg(not(feature = "tui"))]
-    {
-        let _ = args;
-        eprintln!(
-            "Dieses Build enthält kein TUI. Neu bauen mit `--features tui` \
-             oder den REPL-/One-shot-Modus nutzen."
-        );
-        Ok(())
+    // Dieselbe Entscheidung wie im CLI (siehe `ctx_ziel`).
+    #[cfg(feature = "ctxman")]
+    let tui_ctx = match ctx_ziel(args) {
+        CtxZiel::Keins => (None, false),
+        CtxZiel::Fluechtig => (None, true),
+        CtxZiel::Verzeichnis { dir, .. } => (Some(dir), false),
+    };
+    #[cfg(not(feature = "ctxman"))]
+    let tui_ctx = (args.ctx.clone(), false);
+    let extras = frontend_tools(args);
+    #[cfg(feature = "graph")]
+    let (graph_fakten, graph_ende) = {
+        let ende_args = args.clone();
+        let ende: agentkit::SessionEndFn =
+            Arc::new(move |agent: &Agent| graph_session_end(&ende_args, Pal::plain(), agent));
+        (
+            extras
+                .graph
+                .as_ref()
+                .and_then(agentkit_app::graph_fact_listener),
+            Some(ende),
+        )
+    };
+    #[cfg(not(feature = "graph"))]
+    let (graph_fakten, graph_ende) = (None, None);
+    #[cfg(feature = "graph")]
+    let (graph_recall, graph_commands) = (
+        extras.graph.as_ref().map(agentkit_app::graph_turn_context),
+        args.graph
+            .as_deref()
+            .map(agentkit_app::graph_tui_command)
+            .into_iter()
+            .collect::<Vec<_>>(),
+    );
+    #[cfg(not(feature = "graph"))]
+    let (graph_recall, graph_commands) = (None, Vec::new());
+    let (skills, agents) = with_installed(args);
+    // Before the TUI owns the screen; the TUI itself reports the commands
+    // a built-in shadows (it knows its own built-ins).
+    let (prompt_commands, warnings) = session_commands(args.tools.is_none());
+    for w in warnings {
+        eprintln!("[WARN] {w}");
     }
+    agentkit::tui::run(agentkit::tui::TuiConfig {
+        strategy: args.strategy,
+        run_strategy: args.run_strategy,
+        force_demo: args.demo,
+        provider: args.provider.clone(),
+        workspace: args.workspace.clone(),
+        skills,
+        agents,
+        agents_only: args.agents_only,
+        protect_paths: args.protect_paths.clone(),
+        allow_read: args.allow_read.clone(),
+        add_dirs: args.add_dirs.clone(),
+        workspace_name: args.ws_name.clone(),
+        // As in `build_full_agent`: the memory is the knowledge graph.
+        memory: None,
+        subagents: !args.no_subagents,
+        max_steps: args.max_steps,
+        ask_approval: !args.yes,
+        mcp_config: args.mcp_config.clone(),
+        mcp_enable: args.mcp_enable.clone(),
+        // `--tools none`: wie im CLI auch keine MCP-Server starten.
+        no_mcp: args.no_mcp || args.tools_none(),
+        system: args.system.clone(),
+        tool_system: agentkit_app::tool_system(swarm_active(args), graph_active(args)),
+        ctx: tui_ctx.0,
+        ctx_ephemeral: tui_ctx.1,
+        ctx_budget: args.ctx_budget,
+        ctx_policy: args.ctx_policy.clone(),
+        ctx_compaction_model: args.ctx_compaction_model.clone(),
+        turn_context: graph_recall,
+        extra_commands: graph_commands,
+        prompt_commands,
+        fact_listener: graph_fakten,
+        on_exit: graph_ende,
+        extra_tools: extras.build_with_swarm_limits(args.swarm_limits.clone()),
+        session: args.session.clone(),
+        // Demo mode builds no file tools; the TUI then ignores the directory.
+        undo_dir: aufbau::undo_dir(args),
+        project_instructions: args.project_instructions,
+        // Die Warnung über den Inhalt (Geheimnisse!) schreibt `open_trace`
+        // auf stderr, BEVOR das TUI den Bildschirm übernimmt.
+        trace: args
+            .trace
+            .as_deref()
+            .and_then(open_trace)
+            .map(|sink| sink.writer),
+        dry_run: args.dry_run,
+        verify: args.verify,
+        shell_timeout: args.shell_timeout,
+        helper_ctx_budget: helper_ctx_budget(args),
+        tools: args.tools.clone(),
+    })
 }
 
 #[cfg(test)]
