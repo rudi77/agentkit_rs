@@ -77,7 +77,6 @@ _agentkit() {
         '--cache[Ergebnis-Cache]:dir:_files -/'
         '--timeout[Laufzeit-Obergrenze]:dauer:'
         '*'{-f,--file}'[Datei als Kontext]:file:_files'
-        '*--image[Attach an image to the prompt]:file:_files'
         '(-o --output)'{-o,--output}'[Resultat in Datei]:file:_files'
         '(-q --quiet)'{-q,--quiet}'[stderr stumm]'
         '--dry-run[Schreibvorgänge blockieren]'
@@ -113,6 +112,8 @@ _agentkit() {
         '--version[Version]'
         '*:Auftrag:_files'
     )
+    # --image is for one-shot prompts; these modes reject it.
+    [[ "${words[2]}" == (acp|mcp-serve) ]] || opts+=('(--tui --repl)*--image[Attach an image to the prompt]:file:_files')
     _arguments -s $opts
 }
 _agentkit "$@"

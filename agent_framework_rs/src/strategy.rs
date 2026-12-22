@@ -176,7 +176,6 @@ pub fn run_with_strategy(
         task_id,
         cancel,
         TurnSource::Model(*strategy),
-        || {},
     )
     .unwrap_or_else(|_| ABGEBROCHEN.to_string())
 }
@@ -190,11 +189,21 @@ pub enum TurnSource {
 /// Like [`run_with_strategy`], but returns the prompt hook's reason separately
 /// so frontends can report it and omit rejected input from persistent history.
 /// Model failures retain their usual sentinel values.
-///
-/// `on_accepted` runs once, after the hooks let the prompt through and before
-/// the turn starts. A frontend stores the prompt there, so an interrupted
-/// process cannot lose it.
 pub fn run_user_turn(
+    agent: &mut Agent,
+    task: &str,
+    bus: &EventBus,
+    task_id: i64,
+    cancel: Option<&Cancel>,
+    source: TurnSource,
+) -> Result<String, String> {
+    run_user_turn_with(agent, task, bus, task_id, cancel, source, || {})
+}
+
+/// Like [`run_user_turn`], and `on_accepted` runs once, after the hooks let the
+/// prompt through and before the turn starts. A frontend stores the prompt
+/// there, so an interrupted process cannot lose it.
+pub fn run_user_turn_with(
     agent: &mut Agent,
     task: &str,
     bus: &EventBus,
