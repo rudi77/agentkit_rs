@@ -590,15 +590,21 @@ fn load_file(root: &Path, path: &Path) -> Result<Vec<GraphOp>, GraphError> {
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
         Err(e) => return Err(GraphError::Io(format!("{}: {e}", path.display()))),
     };
-    if text.trim().is_empty()
-        && (path.starts_with(root.join("working")) || path.starts_with(root.join("canonical")))
-    {
+    let in_layer =
+        path.starts_with(root.join("working")) || path.starts_with(root.join("canonical"));
+    if in_layer && text.trim().is_empty() {
         return Err(GraphError::Okf(format!(
             "{}: empty graph document",
             path.display()
         )));
     }
     let Some((fm_text, _)) = markdown::split_frontmatter(&text) else {
+        if in_layer && is_cut_off(&text) {
+            return Err(GraphError::Okf(format!(
+                "{}: graph document cut off, its frontmatter has no end",
+                path.display()
+            )));
+        }
         return Ok(Vec::new());
     };
     let pairs = crate::okf::yaml::parse_document(fm_text).map_err(|e| with_path(path, e))?;
@@ -622,6 +628,19 @@ fn load_file(root: &Path, path: &Path) -> Result<Vec<GraphOp>, GraphError> {
         ops.push(GraphOp::Entity(parsed.entity));
         ops.extend(parsed.claims.into_iter().map(GraphOp::Claim));
         Ok(ops)
+    }
+}
+
+/// Is `text`, which has no closed frontmatter, the start of a document of this
+/// crate? They all begin with `---` and `type:`; foreign Markdown that begins
+/// with a horizontal rule does not.
+fn is_cut_off(text: &str) -> bool {
+    let text = text.trim_start_matches('\u{feff}').trim();
+    match text.split_once('\n') {
+        None => "---".starts_with(text),
+        Some((first, rest)) => {
+            first.trim_end() == "---" && (rest.starts_with("type:") || "type:".starts_with(rest))
+        }
     }
 }
 

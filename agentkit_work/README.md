@@ -1378,7 +1378,10 @@ script:
 Every journal line carries `schema_version` (today `"1"`, `SCHEMA_VERSION` in
 `src/store/journal.rs`). A change of the line format bumps it and registers one step from the
 previous version in `MIGRATIONS` next to it; until then the list is empty, because `"1"` is the
-only format that ever shipped.
+only format that ever shipped. A new kind of event does not bump it: a newer build reads the
+journal as before, but an older build refuses one that contains an event it does not know
+(`Journal beschädigt: … unknown variant`). So do not go back to an older agentkit with a project a
+newer one has worked on.
 
 - **Opening never migrates.** `WorkStore::open` and `open_read_only` refuse a journal of an older
   known version with `WorkError::Outdated`, whose message names `agentkit work migrate
