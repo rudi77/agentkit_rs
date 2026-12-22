@@ -603,8 +603,16 @@ pub(super) fn run_work_cmd(rest: &[String]) -> std::io::Result<()> {
     );
     #[cfg(not(feature = "graph"))]
     let (graph_dir, graph_key): (Option<String>, Option<String>) = (flags.graph_dir.clone(), None);
-    let (extra_tools, graph_gateway) = work_frontend_tools(
-        agentkit_app::swarm_enabled(flags.swarm),
+    // Read once; a wrong limit is reported by `llm_builder` below, because only
+    // the verbs that run agents call it.
+    let swarm_on = agentkit_app::swarm_enabled(flags.swarm);
+    let swarm_limits = if swarm_on {
+        agentkit_app::configured_swarm_limits()
+    } else {
+        Ok(Default::default())
+    };
+    let (extra_tools, graph_gateway) = work_tools(
+        swarm_on.then(|| swarm_limits.clone().unwrap_or_default()),
         graph_dir.as_deref(),
         flags.graph_readonly,
         flags.graph_scope.as_deref(),
@@ -624,19 +632,27 @@ pub(super) fn run_work_cmd(rest: &[String]) -> std::io::Result<()> {
         std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal() && enable_vt();
     let pal = if color { Pal::color() } else { Pal::plain() };
     let perms = Arc::new(Mutex::new(Permissions::aus_umgebung(false)));
-    let approve: ApproveFn = Arc::new(move |cmd: &str| confirm_shell(cmd, pal, false, &perms));
+    let stop = cancel.clone();
+    let approve: ApproveFn =
+        Arc::new(move |cmd: &str| confirm_shell(cmd, pal, false, &perms, Some(&stop)));
 
     // A named provider that is not set up aborts like the headless main CLI;
     // otherwise the automatic selection (e.g. Azure) would silently get the
-    // work. `auto` without any provider aborts too, instead of demo mode. Errors go back as `Err`; `agentkit_work::cli` reports them and
-    // exits with `ContextError` before it opens the store.
+    // work. `auto` without any provider aborts too, instead of demo mode.
+    // Errors go back as `Err`; `agentkit_work::cli` reports them and exits
+    // with `ContextError` before it opens the store.
     let llm_builder = |provider: &str, demo: bool| -> Result<Arc<dyn agentkit::Llm>, String> {
         work_provider_error(provider, demo)?;
         #[cfg(feature = "openai")]
         if !demo {
             wire_api_error(provider)?;
         }
-        Ok(build_llm(provider, demo, None, None).0)
+        let (llm, label) = build_llm(provider, demo, None, None);
+        // The scripted demo model never starts a swarm.
+        if !label.starts_with("demo") {
+            swarm_limits.clone()?;
+        }
+        Ok(llm)
     };
     let deps = agentkit_work::cli::WorkCliDeps {
         llm: &llm_builder,
@@ -652,7 +668,7 @@ pub(super) fn run_work_cmd(rest: &[String]) -> std::io::Result<()> {
         // er sie in der Hand hält.
         system_extra: agentkit_app::system_with_extras(
             flags.system.as_deref(),
-            agentkit_app::swarm_enabled(flags.swarm),
+            swarm_on,
             // Das AUFGELÖSTE Verzeichnis: das Gedächtnis ist auch ohne Flag an.
             cfg!(feature = "graph") && graph_dir.is_some(),
         ),
@@ -1064,8 +1080,8 @@ pub(super) fn run_upgrade_cmd(gewuenscht: Option<&str>) -> std::io::Result<()> {
 /// [`GraphGateway`]: agentkit_work::GraphGateway
 #[cfg(feature = "work")]
 #[cfg_attr(not(feature = "graph"), allow(unused_variables))]
-fn work_frontend_tools(
-    swarm: bool,
+fn work_tools(
+    swarm: Option<agentkit_swarm::SwarmLimits>,
     graph_dir: Option<&str>,
     graph_readonly: bool,
     graph_scope: Option<&str>,
@@ -1078,9 +1094,10 @@ fn work_frontend_tools(
     #[allow(unused_mut)]
     #[cfg_attr(not(feature = "graph"), allow(clippy::needless_update))]
     let mut extras = agentkit_app::FrontendTools {
-        swarm,
+        swarm: swarm.is_some(),
         ..Default::default()
     };
+    let swarm_limits = swarm.unwrap_or_default();
     #[cfg(feature = "graph")]
     let mut graph_gateway: Option<Arc<dyn agentkit_work::GraphGateway>> = None;
     #[cfg(feature = "graph")]
@@ -1126,10 +1143,35 @@ fn work_frontend_tools(
     // jede Aussage unbelegt und nicht promotbar (`work_graph`-Moduldoku).
     #[cfg(feature = "graph")]
     if graph_gateway.is_some() {
-        let tools = agentkit_app::work_graph::with_attempt_evidence(extras.build());
+        let tools = agentkit_app::work_graph::with_attempt_evidence(
+            extras.build_with_swarm_limits(swarm_limits),
+        );
         return (Some(tools), graph_gateway);
     }
-    (extras.build(), graph_gateway)
+    (extras.build_with_swarm_limits(swarm_limits), graph_gateway)
+}
+
+/// [`work_tools`] with the default swarm limits.
+#[cfg(all(test, feature = "work", feature = "graph"))]
+fn work_frontend_tools(
+    swarm: bool,
+    graph_dir: Option<&str>,
+    graph_readonly: bool,
+    graph_scope: Option<&str>,
+    graph_owner_key: Option<&str>,
+    work_argv: &[String],
+) -> (
+    Option<agentkit::ExtraTools>,
+    Option<Arc<dyn agentkit_work::GraphGateway>>,
+) {
+    work_tools(
+        swarm.then(Default::default),
+        graph_dir,
+        graph_readonly,
+        graph_scope,
+        graph_owner_key,
+        work_argv,
+    )
 }
 
 /// Scope des vorläufigen Arbeitswissens für einen `work`-Lauf: die Projekt-ID,

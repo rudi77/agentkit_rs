@@ -31,6 +31,21 @@ und Erklärung des Tools gehen in jedem Modellaufruf mit, auch wenn nie ein Schw
 LLM-Zugang) gibt es keinen Coding-Agenten und damit auch kein `swarm`-Tool — dieselbe
 Grenze gilt dort schon fürs `task`-Tool.
 
+Two keys in `config.json` limit every swarm the tool starts. Both are off by default:
+
+```json
+{ "swarm": true, "swarm_max_tokens": 200000, "swarm_max_model_calls": 40 }
+```
+
+The limits count the tokens (input plus output) and the model calls of all members of
+one swarm. Both must be whole numbers above 0. With another value (also `null`), or when
+`config.json` cannot be read, a run that registers the `swarm` tool stops at its start with
+exit code 3, before session hooks and the copy of `--patch`. Runs without the tool (demo
+mode, a `--tools` list without `swarm`, `agentkit work` commands that start no agent)
+ignore the two keys. The values are read once at startup. The built-in `discovery` and `review` swarms of
+`agentkit work` use the budget of the work project instead (`agentkit work budget`). See
+[Completion & Limits](../agentkit_swarm/README.md).
+
 ## Image prompts
 
 Run `agentkit --image screenshot.png "Explain the error"` with a vision-capable
