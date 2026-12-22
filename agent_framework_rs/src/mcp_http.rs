@@ -564,7 +564,7 @@ fn unassigned_error(msg: &Value) -> Option<Value> {
         Value::Array(items) => items.as_slice(),
         single => std::slice::from_ref(single),
     };
-    items.iter().find_map(error_without_id).cloned()
+    items.iter().find_map(error_without_id)
 }
 
 /// The error of a request whose reply held no response to it.
@@ -595,7 +595,8 @@ fn read_stream(reader: impl Read, id: u64) -> Result<Value, RpcError> {
 /// message in the stream that carries a `method` (server request or
 /// notification, also inside a batch) goes to `on_message` first. The stream
 /// ending without the response counts as the server closing the connection,
-/// unless it carried an error without a request id: then that is the reply.
+/// unless it carried an error without a request id: then that is the reply,
+/// also when the stream breaks off or stays open until the deadline.
 fn read_stream_with(
     reader: impl Read,
     id: u64,
@@ -604,10 +605,13 @@ fn read_stream_with(
     let mut reader = BufReader::new(reader.take(MAX_RESPONSE_BYTES));
     let mut data = String::new();
     let mut line = String::new();
-    let mut error = None;
+    let mut error: Option<Value> = None;
     loop {
         line.clear();
-        let n = reader.read_line(&mut line).map_err(|e| read_error(&e))?;
+        let n = match reader.read_line(&mut line) {
+            Ok(n) => n,
+            Err(e) => return Err(error.map_or_else(|| read_error(&e), RpcError::Remote)),
+        };
         let event_end = n == 0 || line.trim_end_matches(['\r', '\n']).is_empty();
         if event_end {
             if !data.is_empty() {
@@ -757,8 +761,9 @@ pub(crate) mod tests {
     /// but the response itself wins.
     #[test]
     fn an_error_without_an_id_is_the_reply_when_nothing_else_is() {
-        let error = json!({"code": -32600, "message": "too large"});
+        let mut error = json!({"code": -32600, "message": "x".repeat(200), "data": "private"});
         let rejected = json!({"jsonrpc": "2.0", "id": null, "error": error}).to_string();
+        error = json!({"code": -32600, "message": "x".repeat(80)});
         let remote = Err(RpcError::Remote(error));
         assert_eq!(read_json(rejected.as_bytes(), 3), remote);
         assert_eq!(read_json(format!("[{rejected}]").as_bytes(), 3), remote);
@@ -770,6 +775,36 @@ pub(crate) mod tests {
         assert_eq!(read_json(batch.as_bytes(), 3).unwrap()["result"], 42);
         let events = format!("{event}data: {ok}\n\n");
         assert_eq!(read_stream(events.as_bytes(), 3).unwrap()["result"], 42);
+    }
+
+    /// The server rejects the request without its id and keeps the stream open:
+    /// the caller gets that error, and nothing is left to cancel.
+    #[test]
+    fn an_error_without_an_id_outlives_the_deadline_of_its_stream() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let connections = Arc::new(AtomicUsize::new(0));
+        let seen = connections.clone();
+        std::thread::spawn(move || {
+            let mut open = Vec::new();
+            for stream in listener.incoming() {
+                let mut stream = stream.unwrap();
+                seen.fetch_add(1, Ordering::SeqCst);
+                let _ = stream.read(&mut [0; 4096]);
+                let _ = stream.write_all(
+                    b"HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\n\r\n\
+                      data: {\"jsonrpc\":\"2.0\",\"id\":null,\"error\":\
+                      {\"code\":-32600,\"message\":\"too large\"}}\n\n",
+                );
+                open.push(stream);
+            }
+        });
+        let session = HttpSession::new(&url, &[]);
+        let reply = session.request("tools/call", json!({}), Duration::from_millis(700));
+        let error = json!({"code": -32600, "message": "too large"});
+        assert_eq!(reply, Err(RpcError::Remote(error)));
+        std::thread::sleep(Duration::from_millis(500));
+        assert_eq!(connections.load(Ordering::SeqCst), 1, "no notification");
     }
 
     #[test]

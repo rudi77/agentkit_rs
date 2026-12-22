@@ -63,22 +63,26 @@ struct Pending {
     /// Invalid protocol lines skipped by the reader: how many, and the
     /// first one (cut short) as a clue for the error text of a failed request.
     invalid: Option<(usize, String)>,
-    /// The latest error response without a request id (cut short), see
-    /// [`error_without_id`].
-    unassigned_error: Option<String>,
+    /// The latest error response without a request id, as
+    /// [`error_without_id`] returns it, and when it arrived.
+    unassigned_error: Option<(Instant, Value)>,
 }
 
 /// Longest clue kept from a line that reached no request, in characters.
 const CLUE_CHARS: usize = 80;
 
-/// The `error` of an error response whose `id` is null: the other side could
+/// The error of an error response whose `id` is null: the other side could
 /// not read the id of the request it rejects (JSON-RPC 2.0). It answers one of
-/// our messages, but nothing says which one.
-pub(crate) fn error_without_id(msg: &Value) -> Option<&Value> {
+/// our messages, but nothing says which one. Only `code` and `message` are
+/// kept, the message cut to [`CLUE_CHARS`]: `data` may hold anything.
+pub(crate) fn error_without_id(msg: &Value) -> Option<Value> {
     let rejects = msg.get("method").is_none()
         && msg.get("result").is_none()
         && msg.get("id").is_some_and(Value::is_null);
-    msg.get("error").filter(|e| rejects && e.is_object())
+    let error = msg.get("error").filter(|e| rejects && e.is_object())?;
+    let message = error["message"].as_str().unwrap_or_default();
+    let message: String = message.chars().take(CLUE_CHARS).collect();
+    Some(json!({"code": error["code"].as_i64(), "message": message}))
 }
 
 type QueuedWrite = (Value, Option<Sender<io::Result<()>>>);
@@ -167,11 +171,15 @@ impl Peer {
         self.pending.lock().unwrap().invalid.clone()
     }
 
-    /// The latest error response without a request id, cut to 80 characters.
-    /// It fails no request, since it may answer a notification; the caller
-    /// adds it to the error text of a request that got no reply.
-    pub(crate) fn unassigned_error(&self) -> Option<String> {
-        self.pending.lock().unwrap().unassigned_error.clone()
+    /// The latest error response without a request id that arrived after
+    /// `since` ([`error_without_id`]). It fails no request, since it may answer
+    /// a notification; the caller adds it to the error text of a request that
+    /// started at `since` and got no reply. An older one belongs to somebody
+    /// else, maybe to another session on the same peer.
+    pub(crate) fn unassigned_error(&self, since: Instant) -> Option<Value> {
+        let pending = self.pending.lock().unwrap();
+        let (arrived, error) = pending.unassigned_error.as_ref()?;
+        (*arrived >= since).then(|| error.clone())
     }
 
     /// Wait for a matching reply until the deadline or EOF. For queued
@@ -451,8 +459,7 @@ fn spawn_reader_with(
                         let _ = waiter.send(msg);
                     }
                 } else if let Some(error) = error_without_id(&msg) {
-                    let clue = error.to_string().chars().take(CLUE_CHARS).collect();
-                    pending.lock().unwrap().unassigned_error = Some(clue);
+                    pending.lock().unwrap().unassigned_error = Some((Instant::now(), error));
                 }
                 continue;
             }
@@ -693,27 +700,28 @@ mod tests {
     }
 
     /// An error without a request id may answer a notification: it must not
-    /// fail the waiting request. The latest one is kept, cut short.
+    /// fail the waiting request. The latest one is kept, without its `data`
+    /// and cut short, but not for a request that starts later.
     #[test]
     fn an_error_without_an_id_is_kept_and_fails_no_request() {
         let (peer, input, output) = leitung();
-        assert_eq!(peer.unassigned_error(), None);
+        let start = Instant::now();
+        assert_eq!(peer.unassigned_error(start), None);
         let other = peer.clone();
         let call = std::thread::spawn(move || other.request("a", json!({}), None));
         let id = output.recv_timeout(Duration::from_secs(10)).unwrap()["id"].clone();
         for message in ["first", &"x".repeat(200)] {
-            input
-                .send(zeile(error_msg(&Value::Null, -32600, message)))
-                .unwrap();
+            let mut msg = error_msg(&Value::Null, -32600, message);
+            msg["error"]["data"] = json!("d".repeat(100));
+            input.send(zeile(msg)).unwrap();
         }
         input.send(zeile(result_msg(&id, json!("ok")))).unwrap();
         assert_eq!(call.join().unwrap(), Ok(json!("ok")));
-        let kept = peer.unassigned_error().unwrap();
-        assert!(
-            kept.starts_with(r#"{"code":-32600,"message":"xxx"#),
-            "{kept}"
+        assert_eq!(
+            peer.unassigned_error(start),
+            Some(json!({"code": -32600, "message": "x".repeat(80)}))
         );
-        assert_eq!(kept.chars().count(), 80);
+        assert_eq!(peer.unassigned_error(Instant::now()), None);
         assert_eq!(peer.invalid_lines(), None);
     }
 

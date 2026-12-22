@@ -13,7 +13,7 @@ use std::io::BufReader;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 use std::sync::{Arc, Mutex, MutexGuard, TryLockError};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 // Bound the server-controlled data echoed in a stdio continuation request.
 pub(super) const MAX_STDIO_CURSOR_BYTES: usize = 2048;
@@ -280,6 +280,7 @@ impl Inner {
         timeout: Duration,
         cancel: Option<&Cancel>,
     ) -> Result<Value, String> {
+        let start = Instant::now();
         let reply = match self {
             Inner::Stdio(session) => {
                 let peer = &session.peer;
@@ -298,11 +299,14 @@ impl Inner {
         };
         reply.map_err(|e| match e {
             RpcError::Cancelled => CANCELLED.to_string(),
-            RpcError::Closed => self.with_stdout_clues(CLOSED.to_string()),
-            RpcError::Timeout => self.with_stdout_clues(format!(
-                "{TIMEOUT_MARKER} nach {}s bei '{method}'",
-                timeout.as_secs()
-            )),
+            RpcError::Closed => self.with_stdout_clues(CLOSED.to_string(), start),
+            RpcError::Timeout => self.with_stdout_clues(
+                format!(
+                    "{TIMEOUT_MARKER} nach {}s bei '{method}'",
+                    timeout.as_secs()
+                ),
+                start,
+            ),
             RpcError::Remote(err) => err.to_string(),
         })
     }
@@ -310,8 +314,10 @@ impl Inner {
     /// Appends what the reader could not hand to a request to an error about a
     /// silent server: a server that prints a banner or broken JSON on stdout,
     /// or rejects a request without naming it, otherwise looks like one that
-    /// just does not answer. Over HTTP such an error fails its request at once.
-    fn with_stdout_clues(&self, mut msg: String) -> String {
+    /// just does not answer. `start` is when the failed request started: only
+    /// an error that arrived while it waited is quoted. Over HTTP such an error
+    /// is the result of its request.
+    fn with_stdout_clues(&self, mut msg: String, start: Instant) -> String {
         let peer = match self {
             Inner::Stdio(session) => &session.peer,
             #[cfg(feature = "mcp-http")]
@@ -322,9 +328,10 @@ impl Inner {
                 " (the server wrote {count} stdout line(s) that are not JSON-RPC, first: {first:?})"
             ));
         }
-        if let Some(error) = peer.unassigned_error() {
+        if let Some(error) = peer.unassigned_error(start) {
             msg.push_str(&format!(
-                " (the server sent an error without a request id, latest: {error})"
+                " (meanwhile the server sent an error without a request id: {} {})",
+                error["code"], error["message"]
             ));
         }
         msg
@@ -368,7 +375,7 @@ impl Inner {
         mut visit: impl FnMut(Value, bool) -> bool,
     ) -> Result<(), String> {
         let method = format!("{kind}/list");
-        let start = std::time::Instant::now();
+        let start = Instant::now();
         let mut remaining = timeout;
         let mut seen = BTreeSet::new();
         let mut params = json!({});
