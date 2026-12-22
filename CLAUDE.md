@@ -58,7 +58,7 @@ How they connect:
 ```bash
 # agentkit — run this first, it needs no HTTP/TLS deps and no network
 cargo test --manifest-path agent_framework_rs/Cargo.toml --no-default-features
-cargo test --manifest-path agent_framework_rs/Cargo.toml   # default features: the LLM clients and MCP over HTTP (offline, servers on 127.0.0.1)
+cargo test --manifest-path agent_framework_rs/Cargo.toml   # default features: the LLM clients and MCP over HTTP (no service needed: servers on 127.0.0.1; two timeout tests address the reserved test address 192.0.2.1)
 cargo test --manifest-path agent_framework_rs/Cargo.toml --no-default-features --features ctxman
 cargo test --manifest-path agent_framework_rs/Cargo.toml --no-default-features --features tui   # the TUI tests
 cargo test --manifest-path agent_framework_rs/Cargo.toml --no-default-features --features sandbox   # the Landlock shell sandbox (its enforcement tests run on Linux only)
