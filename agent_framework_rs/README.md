@@ -1891,8 +1891,9 @@ stays down. The old process and everything it started are ended before the new o
 starts, so a server behind `npx`, `uvx` or `sh -c` does not stay behind; the client waits
 up to 2 s for their end. Not covered: on Unix a process that left the process group
 (`setsid`), and, if the system refused to tie the server to agentkit, what a wrapper left
-running that has already exited. At most three restarts per server connection, then the server stays down with
-an error naming it. A cancelled run does not wait for or start a restart. The call that
+running that has already exited. At most three restarts without a successful tool,
+resource or prompt call in between, then the server stays down with an
+error naming it. A cancelled run does not wait for or start a restart. The call that
 was running when the server died returns an error and is never repeated, since it may
 already have had an effect. The tool list stays as loaded at connect: a tool the
 restarted server no longer offers, or offers with other annotations (`readOnlyHint`,
@@ -1904,9 +1905,9 @@ A URL server (Streamable HTTP) signals an expired session with `404 Not Found`
 on a request that carried its `Mcp-Session-Id`. The next tool, resource or prompt
 request first runs a fresh `initialize` on the same URL with the same headers.
 The call that got the `404` returns an error and is never sent again. No
-approval is asked, since no local code runs. The bound (three new sessions per server
-connection), the fixed tool list and the cancel behaviour are those of a stdio
-restart; a run cancelled while the new session is negotiated sends no call. A stop
+approval is asked, since no local code runs. The bound (three new sessions without a
+successful call in between, so ended idle sessions do not add up), the fixed tool
+list and the cancel behaviour are those of a stdio restart; a run cancelled while the new session is negotiated sends no call. A stop
 during a call returns at once, as on stdio: the server gets `notifications/cancelled`
 and its late answer is dropped. While four stopped calls still wait for a server that does
 not answer, further calls to it are refused with an error. Any other
