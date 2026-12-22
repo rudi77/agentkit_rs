@@ -959,10 +959,15 @@ impl Link {
         if let Some(launch) = &self.launch {
             self.approve_restart(launch, caller.approve)?;
         }
+        // Can take seconds, so a stop may arrive meanwhile: it starts nothing and
+        // counts as no restart. The next call shuts down again, which is safe.
+        state.session.shut_down();
+        if stopped(cancel) {
+            return Err(CANCELLED.to_string());
+        }
         // This order: see `succeeded`.
         self.generation.fetch_add(1, Ordering::SeqCst);
         self.restarts.fetch_add(1, Ordering::SeqCst);
-        state.session.shut_down();
         let session = state
             .session
             .successor(self.launch.as_ref())
@@ -1011,6 +1016,96 @@ impl Link {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs::OpenOptions;
+    use std::io::Write;
+    use std::path::PathBuf;
+    use std::time::Instant;
+
+    /// Names the directory of the test to [`lingering_server`].
+    const DIR_VAR: &str = "AGENTKIT_TEST_LINGERING_DIR";
+
+    /// Not a test: the MCP server of the test below, as a process of this test
+    /// binary. Notes its start, answers every request with an empty result
+    /// and, on its first start, runs on for a while after its stdin closed.
+    #[test]
+    #[ignore = "helper process of a_stop_during_the_shutdown_starts_no_server"]
+    fn lingering_server() {
+        let Some(dir) = std::env::var_os(DIR_VAR).map(PathBuf::from) else {
+            return;
+        };
+        let first = !dir.join("starts").exists();
+        let mut starts = OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(dir.join("starts"))
+            .unwrap();
+        starts.write_all(b"x").unwrap();
+        for line in std::io::stdin().lines() {
+            let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
+            if msg.get("id").is_some() {
+                let reply = jsonrpc::result_msg(&msg["id"], json!({"capabilities": {}}));
+                jsonrpc::write_line(&mut std::io::stdout(), &reply).unwrap();
+            }
+        }
+        if first {
+            std::fs::write(dir.join("eof"), "").unwrap();
+            std::thread::sleep(SHUTDOWN_GRACE * 2);
+        }
+    }
+
+    /// The stop arrives while the restart waits for the old server to exit.
+    #[test]
+    fn a_stop_during_the_shutdown_starts_no_server() {
+        let name = format!("agentkit_mcp_shutdown_stop_{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let launch = Launch {
+            command: std::env::current_exe().unwrap().display().to_string(),
+            args: [
+                "mcp::session::tests::lingering_server",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+            ]
+            .map(String::from)
+            .to_vec(),
+            env: Some(vec![(DIR_VAR.to_string(), dir.display().to_string())]),
+        };
+        let session = launch.spawn().unwrap();
+        let (offer, tools) = handshake(&session, None).unwrap();
+        let link = Link::new("demo".into(), Some(launch), session, &tools, &offer);
+        *link.approve.lock().unwrap() = Some(Arc::new(|_: &str| true));
+        let starts = || std::fs::metadata(dir.join("starts")).unwrap().len();
+        let mut state = link.state.lock().unwrap();
+
+        let cancel = crate::new_cancel();
+        let caller = Caller {
+            cancel: Some(&cancel),
+            approve: None,
+        };
+        let stopped_restart = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(10);
+                while !dir.join("eof").exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                cancel.store(true, Ordering::SeqCst);
+            });
+            link.restart(&mut state, caller)
+        });
+        assert_eq!(stopped_restart, Err(CANCELLED.to_string()));
+        assert_eq!(starts(), 1, "a server was started after the stop");
+        assert_eq!(link.restarts.load(Ordering::SeqCst), 0);
+
+        link.restart(&mut state, Caller::default()).unwrap();
+        assert_eq!(starts(), 2);
+        assert_eq!(link.restarts.load(Ordering::SeqCst), 1);
+
+        drop(state);
+        drop(link);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn a_server_is_refused_only_below_itself() {
