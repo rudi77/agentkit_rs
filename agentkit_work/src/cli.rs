@@ -71,8 +71,10 @@ pub struct WorkCliDeps<'a> {
     /// binary's wording, unchanged for the user) and
     /// return `ExitCode::ContextError`, before anything is locked.
     pub llm: &'a LlmBuilder<'a>,
-    /// Freigabe-Callback für `run_shell` (im Binary: `-y` bzw. die
-    /// Rückfrage). `work run -y` überschreibt das lokal mit "immer erlauben".
+    /// Approval callback for `run_shell` (in the binary: `-y` or the prompt).
+    /// `work run -y` replaces it with "always allow". While it waits for an
+    /// answer it must watch `cancel` and refuse once that is set; otherwise a
+    /// stop waits for the answer.
     pub approve: ApproveFn,
     /// Zusätzliche Tools des Frontends (swarm/Graph) — wird unverändert an
     /// den Work-Agenten durchgereicht (`CodingAgentExecutor::extra_tools`).

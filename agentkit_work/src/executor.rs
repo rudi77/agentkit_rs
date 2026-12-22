@@ -7,6 +7,7 @@
 //! `ScriptedExecutor` in `tests/runner.rs`.
 
 use std::fmt::Write as _;
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use agentkit::{
@@ -343,6 +344,8 @@ pub trait AgentExecutor: Sync {
     ///
     /// Der Default lehnt ab: ein Executor, der keine Freigabe einholen kann,
     /// darf ein Modell-Kommando nicht stillschweigend durchwinken.
+    ///
+    /// A refusal caused by the stop switch returns [`APPROVAL_STOPPED`].
     fn approve_verify_command(&self, _command: &str) -> Result<(), String> {
         Err("dieser Executor kann keine Freigabe einholen".to_string())
     }
@@ -370,6 +373,11 @@ pub trait AgentExecutor: Sync {
         Err("this executor cannot run a peer review".to_string())
     }
 }
+
+/// `Err` of [`AgentExecutor::approve_verify_command`] when the run was stopped
+/// while the approval was pending. Not a decision about the command, so the
+/// runner interrupts the attempt instead of completing the item unchecked.
+pub const APPROVAL_STOPPED: &str = "run stopped before the approval was answered";
 
 /// The one line a peer reviewer must end its answer with to approve.
 pub const PEER_VERDICT_APPROVED: &str = "VERDICT: APPROVED";
@@ -865,6 +873,8 @@ impl AgentExecutor for CodingAgentExecutor {
         }
         if ApprovalRequest::new("work_check", command).ask(&self.approve, command) {
             Ok(())
+        } else if self.cancel.load(Ordering::SeqCst) {
+            Err(APPROVAL_STOPPED.to_string())
         } else {
             Err("Freigabe abgelehnt".to_string())
         }

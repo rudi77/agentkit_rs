@@ -646,7 +646,7 @@ fn build_full_agent(args: &Args, pal: Pal, hub: Arc<McpHub>, approve: Option<App
     let perms = Arc::new(Mutex::new(Permissions::aus_umgebung(yes)));
     let perms_cb = perms.clone();
     let approve: ApproveFn = approve.unwrap_or_else(|| {
-        Arc::new(move |cmd: &str| confirm_shell(cmd, pal, notify_on, &perms_cb))
+        Arc::new(move |cmd: &str| confirm_shell(cmd, pal, notify_on, &perms_cb, None))
     });
 
     // Frontend-eigene Fähigkeiten: das `swarm`-Tool aus agentkit-swarm und die

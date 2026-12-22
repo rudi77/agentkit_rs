@@ -1284,12 +1284,15 @@ script:
   it would have, and `work status` shows how. A runner killed without cleanup leaves `work.control`
   next to its stale `work.lock`, and `pause`/`cancel` cannot tell that from a live runner (there
   is no reliable cross-platform "is this PID alive" check, see `--force`): they report the request
-  with exit 0, and their message says what to do if the process is gone. A running
-  automated verification command is ended with its child processes and gets no verdict, whatever its
-  exit code. After a pause or Ctrl-C the item waits, and the next `work run` releases it for a new
-  attempt without counting the stopped one; after a cancel it is canceled for good. The stop switch
-  does not interrupt a shell approval prompt: in a run without `-y` it waits for its answer in the
-  run's own terminal.
+  with exit 0, and their message says what to do if the process is gone.
+- **Pending approvals.** In a run without `-y`, stopping the run with `work pause`, `work cancel`
+  or Ctrl-C dismisses an unanswered shell prompt and prevents the command from running. If the
+  prompt was for a verification command set by an agent, the runner interrupts the attempt so
+  the item cannot complete without its check.
+- **Running verification commands.** A stop ends the command and its child processes. The runner
+  records no verdict, regardless of the exit code. After a pause or Ctrl-C the item waits until
+  the next `work run` releases it for a new attempt. The stopped attempt does not count against
+  `max_attempts`. A cancel permanently cancels the item.
 
 ## Journal format and migration (#303)
 
@@ -1383,9 +1386,9 @@ exec agentkit work run "$id" -y --provider openai </dev/null
   `work budget` later).
 - **The budget is not a hard time limit.** When `--max-wall-time` runs out, running attempts are
   stopped like with Ctrl-C: at the next step or output chunk of the agent. A model call that hangs
-  without any output, or an approval prompt, only ends by itself. `--max-steps` bounds the steps of
-  one attempt, not the length of a single call. Keep a generous time limit at the scheduler as a
-  backstop; each recipe below shows one.
+  without any output can still delay shutdown. `--max-steps` limits how many steps an attempt
+  can take. A single call can still take arbitrarily long, so set a generous time limit in the
+  scheduler as a backstop. Each recipe below shows one.
 - **Name the provider.** Pass `--provider <name>` (or set `AGENTKIT_PROVIDER`). The default `auto`
   takes the first provider that is set up, so another key in the account can change which one works.
   A named provider that is not set up, and `auto` without any provider, stop the run with exit code
