@@ -22,7 +22,7 @@
 
 mod html;
 
-use super::CodingTools;
+use super::{ApprovalRequest, CodingTools};
 use crate::agent::{stopped, Cancel};
 use crate::memory::TRUNCATE_LIMIT;
 use std::io::{self, Read};
@@ -83,7 +83,7 @@ impl CodingTools {
         }
         if self.inner.approval
             && !self.guardrails.erlaubt(&command)
-            && !(self.inner.approve)(&command)
+            && !ApprovalRequest::new("web_fetch", url).ask(&self.inner.approve, &command)
         {
             return Ok("DENIED by the user.".to_string());
         }

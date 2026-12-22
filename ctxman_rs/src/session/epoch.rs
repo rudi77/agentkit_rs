@@ -6,7 +6,7 @@ use serde_json::json;
 use ulid::Ulid;
 
 use super::ContextSession;
-use crate::domain::{OnToolRemoved, Region, Segment, SegmentDraft, SegmentState};
+use crate::domain::{reference_hint, OnToolRemoved, Region, Segment, SegmentDraft, SegmentState};
 use crate::error::CtxmanError;
 use crate::events::types;
 use crate::rendering::static_diff::{self, StaticRegionDiffResult, StaticSegmentSpec};
@@ -177,8 +177,11 @@ impl ContextSession {
                     writes.push((id, blob_ref, summary));
                 }
                 for (id, blob_ref, summary) in writes {
-                    // Token-Basis nach der Externalisierung ist die summary (Render-Ersatz).
-                    let tokens = self.services.token_counter.count(&summary);
+                    // Charged from now on: the reference hint rendered in its place.
+                    let tokens = self
+                        .services
+                        .token_counter
+                        .count(&reference_hint(id, Some(&summary)));
                     self.segment_mut(id)?
                         .externalize(blob_ref, Some(summary), tokens)?;
                 }

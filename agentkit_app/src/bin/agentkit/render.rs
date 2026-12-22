@@ -4,9 +4,10 @@
 use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use agentkit::{render_steps, AgentEvent, EventData};
+use agentkit::{printable_text, render_steps, AgentEvent, EventData};
 
 use super::pipe::out_line;
+use super::terminal::{self, eprintln};
 use super::Pal;
 
 // ---------------------------------------------------------- Benachrichtigung
@@ -212,24 +213,14 @@ pub(super) struct Renderer {
 }
 
 impl Renderer {
-    /// Eine Zeile auf den gewählten Strom.
+    /// One line to the chosen stream.
     fn put(&self, s: &str) {
-        if self.to_stderr {
-            eprintln!("{s}");
-        } else {
-            println!("{s}");
-        }
+        self.put_raw(&format!("{s}\n"));
     }
 
-    /// Rohtext ohne Zeilenumbruch (Streaming) auf den gewählten Strom, sofort geflusht.
+    /// Text without a line break (streaming) to the chosen stream, flushed.
     fn put_raw(&self, s: &str) {
-        if self.to_stderr {
-            eprint!("{s}");
-            let _ = std::io::stderr().flush();
-        } else {
-            print!("{s}");
-            let _ = std::io::stdout().flush();
-        }
+        terminal::write(self.to_stderr, s);
     }
 
     fn end_stream(&mut self) {
@@ -301,6 +292,8 @@ impl Renderer {
                 return;
             }
             self.streaming = true;
+            // Colours come from the Markdown styling, never from the model.
+            let t = &printable_text(t);
             match self.md.as_mut() {
                 Some(md) => {
                     let fertig = md.push(t);
@@ -360,11 +353,7 @@ impl Renderer {
             }
             EventData::Error { name, error } => {
                 self.end_stream();
-                let n = name.as_deref().unwrap_or("?");
-                self.put(&format!(
-                    "{tag}{}✖ Fehler in {n}: {error}{}",
-                    p.red, p.reset
-                ));
+                self.put(&self.error_line(name.as_deref(), error, &tag));
             }
             EventData::Cancelled { where_ } => {
                 self.end_stream();
@@ -392,30 +381,47 @@ impl Renderer {
         }
     }
 
+    /// The error text can come from a tool or a provider, so it is untrusted
+    /// like a tool result.
+    fn error_line(&self, name: Option<&str>, error: &str, tag: &str) -> String {
+        let p = self.pal;
+        let text = printable_text(&format!("Error in {}: {error}", name.unwrap_or("?")));
+        format!("{tag}{}✖ {text}{}", p.red, p.reset)
+    }
+
     fn print_result(&self, result: &str, tag: &str) {
+        for line in self.result_lines(result, tag) {
+            self.put(&line);
+        }
+    }
+
+    /// The first lines of a result, without the control characters it may
+    /// carry. Only the display is filtered; the model sees the result as is.
+    fn result_lines(&self, result: &str, tag: &str) -> Vec<String> {
         let p = self.pal;
         let lines: Vec<&str> = if result.is_empty() {
-            vec!["(leer)"]
+            vec!["(empty)"]
         } else {
             result.lines().collect()
         };
         let max_lines = 6;
-        for line in lines.iter().take(max_lines) {
-            self.put(&format!(
-                "{tag}{}  ⎿ {}{}",
-                p.gray,
-                abbrev(line, 100),
-                p.reset
-            ));
-        }
+        let mut out: Vec<String> = lines
+            .iter()
+            .take(max_lines)
+            .map(|line| {
+                let line = abbrev(&printable_text(line), 100);
+                format!("{tag}{}  ⎿ {line}{}", p.gray, p.reset)
+            })
+            .collect();
         if lines.len() > max_lines {
-            self.put(&format!(
-                "{tag}{}  ⎿ …(+{} Zeilen){}",
+            out.push(format!(
+                "{tag}{}  ⎿ …(+{} lines){}",
                 p.gray,
                 lines.len() - max_lines,
                 p.reset
             ));
         }
+        out
     }
 }
 
@@ -486,5 +492,96 @@ mod tests {
         let mut md = MarkdownStream::new(Pal::plain());
         assert_eq!(md.push("2 ** 8 ist viel\n"), "2 ** 8 ist viel\n");
         assert_eq!(md.push("ein ` Backtick\n"), "ein ` Backtick\n");
+    }
+
+    fn renderer(color: bool) -> Renderer {
+        let pal = if color { Pal::color() } else { Pal::plain() };
+        Renderer {
+            show_steps: true,
+            quiet: false,
+            streaming: false,
+            pal,
+            to_stderr: false,
+            md: color.then(|| MarkdownStream::new(pal)),
+            spinner: false,
+            stream_json: false,
+        }
+    }
+
+    /// Everything one event puts on the terminal.
+    fn shown(renderer: &mut Renderer, data: EventData, source: &str) -> String {
+        terminal::take_captured();
+        renderer.handle(&AgentEvent::with_meta(
+            agentkit::TOOL_RESULT, // the renderer looks only at `data`
+            data,
+            0,
+            source.to_string(),
+        ));
+        terminal::take_captured()
+    }
+
+    /// No event may steer the terminal: escape sequences (clear screen, window
+    /// title) from tools, models and agent names arrive as harmless text.
+    #[test]
+    fn no_event_carries_control_characters_to_the_terminal() {
+        const EVIL: &str = "a\x1b[2Jb\tc\x1b]0;title\x07d";
+        const SAFE: &str = "a [2Jb\tc ]0;title d";
+        let evil = || EVIL.to_string();
+        let events = || {
+            [
+                EventData::ToolResult {
+                    name: evil(),
+                    result: evil(),
+                },
+                EventData::ToolCall {
+                    name: evil(),
+                    args: serde_json::json!({ "path": EVIL }),
+                },
+                EventData::Error {
+                    name: Some(evil()),
+                    error: evil(),
+                },
+                EventData::BackgroundResult {
+                    id: evil(),
+                    kind: evil(),
+                    result: evil(),
+                },
+                EventData::Cancelled { where_: evil() },
+                EventData::Structured {
+                    kind: agentkit::CONNECT_RETRY.to_string(),
+                    payload: serde_json::json!({
+                        "failures": 1, "wait_ms": 1, "elapsed_ms": 1, "budget_ms": 1, "error": EVIL
+                    }),
+                },
+            ]
+        };
+        for data in events() {
+            let text = shown(&mut renderer(false), data, EVIL);
+            assert!(text.contains(SAFE), "{text:?}");
+            assert_eq!(text, printable_text(&text), "{text:?}");
+        }
+        // With colours only our own codes are left.
+        let p = Pal::color();
+        for data in events() {
+            let mut text = shown(&mut renderer(true), data, EVIL);
+            for code in [p.reset, p.bold, p.red, p.yellow, p.cyan, p.gray] {
+                text = text.replace(code, "");
+            }
+            assert_eq!(text, printable_text(&text), "{text:?}");
+        }
+    }
+
+    /// A sequence split over two chunks does not slip through, with and
+    /// without Markdown styling.
+    #[test]
+    fn streamed_text_carries_no_control_characters() {
+        for color in [false, true] {
+            let mut renderer = renderer(color);
+            let mut text = String::new();
+            for chunk in ["one\x1b", "[2J two\x1b[3", "1m\n"] {
+                text += &shown(&mut renderer, EventData::TextDelta(chunk.to_string()), "");
+            }
+            assert_eq!(text, "one [2J two [31m\n");
+        }
     }
 }

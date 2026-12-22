@@ -211,10 +211,8 @@ impl SwarmBuilder {
     ///
     /// The token and model-call limits count every call reported on this bus
     /// while the swarm runs, including those of agents outside the swarm
-    /// that share it. With a limit set, the limit's subscription stays on a
-    /// bus that outlives the swarm (`EventBus` has no unsubscribe); give
-    /// each limited swarm a bus of its own and relay its events if needed,
-    /// as the `swarm` tool does.
+    /// that share it. To count only the swarm, give each limited swarm a bus
+    /// of its own and relay its events if needed, as the `swarm` tool does.
     pub fn agent_bus(mut self, bus: EventBus) -> Self {
         self.agent_bus = Some(bus);
         self
