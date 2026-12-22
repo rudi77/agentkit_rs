@@ -197,6 +197,21 @@ pub fn run_user_turn(
     cancel: Option<&Cancel>,
     source: TurnSource,
 ) -> Result<String, String> {
+    run_user_turn_with(agent, task, bus, task_id, cancel, source, || {})
+}
+
+/// Like [`run_user_turn`], and `on_accepted` runs once, after the hooks let the
+/// prompt through and before the turn starts. A frontend stores the prompt
+/// there, so an interrupted process cannot lose it.
+pub fn run_user_turn_with(
+    agent: &mut Agent,
+    task: &str,
+    bus: &EventBus,
+    task_id: i64,
+    cancel: Option<&Cancel>,
+    source: TurnSource,
+    on_accepted: impl FnOnce(),
+) -> Result<String, String> {
     let hooks = agent.hooks.clone();
     if let Some(Err(reason)) = hooks.as_ref().map(|h| h.user_prompt(task, cancel)) {
         // ACP and the TUI can queue input before the worker reaches this hook.
@@ -218,6 +233,7 @@ pub fn run_user_turn(
         root.finish(Some(ABGEBROCHEN));
         return Err(reason);
     }
+    on_accepted();
     let answer = match source {
         TurnSource::Model(strategy) => run_strategy(agent, task, bus, task_id, cancel, &strategy),
         TurnSource::Cached(answer) => {

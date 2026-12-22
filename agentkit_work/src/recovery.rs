@@ -23,6 +23,7 @@
 
 use std::sync::Arc;
 
+use crate::delivery::Delivery;
 use crate::error::WorkError;
 use crate::event::WorkEvent;
 use crate::graph::GraphGateway;
@@ -37,6 +38,9 @@ use crate::store::WorkStore;
 pub struct RecoveryReport {
     pub released_items: Vec<WorkItemId>,
     pub interrupted_attempts: Vec<AttemptId>,
+    /// One message per succeeded attempt whose work is not on the item
+    /// branch ([`crate::delivery`]); its item is among `released_items`.
+    pub notes: Vec<String>,
 }
 
 /// Gibt JEDES vorhandene Lease frei — unabhängig davon, ob es schon
@@ -351,6 +355,72 @@ pub(crate) fn finish_failed_attempt(
     Ok(!exhausted)
 }
 
+/// Releases an item whose succeeded attempt did not deliver its work
+/// ([`crate::delivery::check`], `problem` is its answer) and corrects the
+/// attempt to [`FailureKind::CommitFailure`]. Returns the message for the
+/// operator. The attempt ends as `Interrupted`: like a crash, it does not
+/// count against `max_attempts`, also when the process dies before the
+/// release and the next recovery has to repeat it.
+pub(crate) fn release_undelivered(
+    store: &WorkStore,
+    item_id: &str,
+    attempt_id: &str,
+    problem: &str,
+    now_ms: u64,
+) -> Result<String, WorkError> {
+    let message = format!(
+        "attempt '{attempt_id}' of item '{item_id}' is journaled as succeeded, but {problem}. The \
+         item was not completed; it is released for a new attempt."
+    );
+    let snapshot = store.snapshot();
+    let attempt = snapshot
+        .attempts
+        .get(attempt_id)
+        .ok_or_else(|| WorkError::NotFound(format!("Attempt '{attempt_id}'")))?;
+    store.submit(WorkEvent::AttemptFinished {
+        attempt: attempt_id.to_string(),
+        status: AttemptStatus::Interrupted,
+        summary: attempt.summary.clone(),
+        failure: Some(FailureInfo {
+            kind: FailureKind::CommitFailure,
+            message: message.clone(),
+        }),
+        steps: attempt.steps,
+        tool_calls: attempt.tool_calls,
+        at_ms: now_ms,
+    })?;
+    store.submit(WorkEvent::WorkItemReleased {
+        item: item_id.to_string(),
+        reason: message.clone(),
+        at_ms: now_ms,
+    })?;
+    Ok(message)
+}
+
+/// Whether the attempt delivered its work. If not, the item is released
+/// ([`release_undelivered`]) and noted in the report.
+fn delivered_or_released(
+    store: &WorkStore,
+    item_id: &str,
+    attempt_id: &str,
+    now_ms: u64,
+    report: &mut RecoveryReport,
+) -> Result<bool, WorkError> {
+    let snapshot = store.snapshot();
+    let Some(project) = snapshot.project.as_ref() else {
+        return Ok(true);
+    };
+    match crate::delivery::check(store, &project.workspace, item_id, attempt_id)? {
+        Delivery::Present => Ok(true),
+        Delivery::Missing(problem) => {
+            let message = release_undelivered(store, item_id, attempt_id, &problem, now_ms)?;
+            report.released_items.push(item_id.to_string());
+            report.notes.push(message);
+            Ok(false)
+        }
+    }
+}
+
 // The reviewer can crash after work_verdict but before work_submit. Its worker
 // ID can be reused, and a rejected author may already have started a new attempt
 // in parallel. Match the last author attempt preceding this review's claim.
@@ -488,6 +558,15 @@ fn recover_matching(
                 .ok_or_else(|| WorkError::NotFound(format!("Attempt '{}'", lease.attempt_id)))?;
             match attempt_status {
                 AttemptStatus::Succeeded => {
+                    if !delivered_or_released(
+                        store,
+                        &lease.work_item_id,
+                        &lease.attempt_id,
+                        now_ms,
+                        &mut report,
+                    )? {
+                        continue;
+                    }
                     // Phase 5a: ein erfolgreicher Versuch schließt das Item
                     // nur bei `VerificationPolicy::None` DIREKT ab — sonst
                     // fehlt (mindestens) noch `WorkItemSubmittedForVerification`,
@@ -635,6 +714,19 @@ fn recover_matching(
             .attempts
             .get(&attempt_id)
             .and_then(|a| a.verification.clone());
+        // Only an approval or a verdict still to come can complete the item. A
+        // rejected attempt is not completed, and a synchronous check without
+        // a verdict is released below.
+        let can_complete = match &verification {
+            Some(AttemptVerification::Approved { .. }) => true,
+            Some(AttemptVerification::Rejected { .. }) => false,
+            None => policy.sync_checks().is_empty(),
+        };
+        if can_complete
+            && !delivered_or_released(store, &item_id, &attempt_id, now_ms, &mut report)?
+        {
+            continue;
+        }
         match verification {
             Some(AttemptVerification::Approved { .. }) => {
                 store.submit(WorkEvent::WorkItemCompleted {
@@ -677,7 +769,7 @@ fn recover_matching(
                 // nie lauffähig) käme nie eines — dann bleibt es bei der
                 // Freigabe.
                 if !matches!(policy, VerificationPolicy::HumanApproval)
-                    && !has_open_review_item(&snapshot, &item_id)
+                    && !has_open_review_item(&snapshot, &item_id, &attempt_id)
                 {
                     store.submit(WorkEvent::WorkItemReleased {
                         item: item_id.clone(),
@@ -698,16 +790,22 @@ fn recover_matching(
     Ok(report)
 }
 
-/// Gibt es ein Prüf-Item zu `item_id`, das noch ein Urteil abgeben kann?
-/// Das heißt: es läuft gerade (`Running`), oder der Scheduler würde es
-/// einplanen (`state::ready_items` — dieselbe Prüfung statt einer Kopie). Ein `Pending`-Prüf-Item mit
-/// erschöpften Versuchen (`max_attempts` aus einem Budget von 0) läuft nie
-/// mehr und zählt deshalb NICHT als offen.
-fn has_open_review_item(snapshot: &crate::state::WorkState, item_id: &str) -> bool {
+/// Whether a review item can still give a verdict on `attempt_id` of
+/// `item_id`: it is running, or the scheduler would start it
+/// (`state::ready_items`, the same check instead of a copy). A pending review
+/// item without attempts left (`max_attempts` from a budget of 0) never runs
+/// again, and one made for another attempt gives no verdict on this one
+/// ([`crate::runner::reviews_other_attempt`]); neither counts as open.
+fn has_open_review_item(
+    snapshot: &crate::state::WorkState,
+    item_id: &str,
+    attempt_id: &str,
+) -> bool {
     snapshot
         .items
         .values()
         .filter(|it| it.verifies.as_deref() == Some(item_id))
+        .filter(|it| !crate::runner::reviews_other_attempt(it, attempt_id))
         .any(|it| {
             it.status == WorkItemStatus::Running
                 || snapshot
