@@ -661,7 +661,8 @@ pub fn commit(
         &touched_entities,
         &touched_episodes,
     );
-    write_indexes(root, next, &layout_next, Some(&refresh))
+    write_indexes(root, next, &layout_next, Some(&refresh))?;
+    remove_stale_indexes(root, &layout_next, &refresh)
 }
 
 /// Rewrites the whole bundle from `index` and removes orphaned graph documents.
@@ -682,7 +683,8 @@ pub fn rebuild(root: &Path, index: &GraphIndex) -> Result<(), GraphError> {
     }
 
     write_indexes(root, index, &layout, None)?;
-    remove_orphans(root, &layout)
+    remove_orphans(root, &layout)?;
+    remove_stale_indexes(root, &layout, &scope_dirs_on_disk(root)?)
 }
 
 fn refresh_dirs(
@@ -692,6 +694,7 @@ fn refresh_dirs(
     touched_episodes: &HashSet<EpisodeId>,
 ) -> HashSet<String> {
     let old_target_dirs = target_dirs(layout_old);
+    let next_target_dirs = target_dirs(layout_next);
     let mut dirs = HashSet::new();
 
     for id in touched_entities {
@@ -710,12 +713,11 @@ fn refresh_dirs(
         }
     }
 
-    // Ein NEUES Zielverzeichnis braucht zusätzlich einen Link aus der
-    // Ebenen-`index.md` — ein bereits vorhandenes Ziel ändert an der
-    // Ebenen-`index.md` nichts.
+    // The layer `index.md` links every target directory. It changes only when
+    // a directory is new or no longer has any document.
     let mut layer_dirs = Vec::new();
     for dir in &dirs {
-        if !old_target_dirs.contains(dir) {
+        if !old_target_dirs.contains(dir) || !next_target_dirs.contains(dir) {
             if let Some(layer) = dir.split('/').next() {
                 layer_dirs.push(layer.to_string());
             }
@@ -812,9 +814,88 @@ fn remove_orphans(root: &Path, layout: &Layout) -> Result<(), GraphError> {
     Ok(())
 }
 
+/// The scope directories (`<layer>/<name>`) that exist on disk, whether or not
+/// the layout still contains them.
+fn scope_dirs_on_disk(root: &Path) -> Result<HashSet<String>, GraphError> {
+    let mut dirs = HashSet::new();
+    for layer in ["working", "canonical"] {
+        let path = root.join(layer);
+        let io = |e: std::io::Error| GraphError::Io(format!("{}: {e}", path.display()));
+        for entry in std::fs::read_dir(&path).map_err(io)? {
+            let entry = entry.map_err(io)?;
+            if entry.file_type().map_err(io)?.is_dir() {
+                dirs.insert(format!("{layer}/{}", entry.file_name().to_string_lossy()));
+            }
+        }
+    }
+    Ok(dirs)
+}
+
+/// Deletes the `index.md`/`log.md` files in `dirs` that [`write_indexes`] no
+/// longer writes because their documents are gone. Otherwise they would keep
+/// listing removed records.
+fn remove_stale_indexes(
+    root: &Path,
+    layout: &Layout,
+    dirs: &HashSet<String>,
+) -> Result<(), GraphError> {
+    let live = target_dirs(layout);
+    let with_episodes: HashSet<String> = layout
+        .episode_paths
+        .values()
+        .map(|path| dir_of(&dir_of(path)))
+        .collect();
+    // `<layer>/<scope>` only: a refresh set also names layers and `episodes/`.
+    for dir in dirs.iter().filter(|d| d.matches('/').count() == 1) {
+        let mut stale = Vec::new();
+        if !live.contains(dir) {
+            stale.push((format!("{dir}/index.md"), format!("# {}", basename(dir))));
+        }
+        if !with_episodes.contains(dir) {
+            stale.push((format!("{dir}/log.md"), LOG_TITLE.to_string()));
+            stale.push((
+                format!("{dir}/episodes/index.md"),
+                EPISODES_TITLE.to_string(),
+            ));
+        }
+        for (file, title) in stale {
+            let path = root.join(file);
+            if is_generated_list(&path, &title) {
+                std::fs::remove_file(&path)
+                    .map_err(|e| GraphError::Io(format!("{}: {e}", path.display())))?;
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Whether `path` is a generated list whose documents are all gone: the given
+/// title, then only day headings and links to files that do not exist. Any
+/// other line, or a link that still works, may be the user's work.
+fn is_generated_list(path: &Path, title: &str) -> bool {
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return false;
+    };
+    let mut lines = text.lines().filter(|line| !line.is_empty());
+    lines.next() == Some(title)
+        && lines.all(|line| {
+            let target = line
+                .strip_prefix("* ")
+                .and_then(|item| item.split_once("]("))
+                .and_then(|(_, rest)| rest.split_once(')'));
+            match target {
+                Some((target, _)) => !path.with_file_name(target).is_file(),
+                None => line.starts_with("## "),
+            }
+        })
+}
+
 // ---------------------------------------------------------------------------
 // index.md / log.md
 // ---------------------------------------------------------------------------
+
+const LOG_TITLE: &str = "# Änderungsprotokoll";
+const EPISODES_TITLE: &str = "# Episoden";
 
 fn entities_in_dir<'a>(
     index: &'a GraphIndex,
@@ -961,7 +1042,7 @@ fn render_target_index(
 }
 
 fn render_episodes_index(episodes: &[(&Arc<GraphEpisode>, String)]) -> String {
-    let mut out = String::from("# Episoden\n");
+    let mut out = format!("{EPISODES_TITLE}\n");
     for (episode, path) in episodes {
         let name = basename(path);
         let title = doc::episode_title(&episode.summary);
@@ -980,7 +1061,7 @@ fn render_log(episodes: &[(&Arc<GraphEpisode>, String)]) -> String {
     let mut sorted: Vec<&(&Arc<GraphEpisode>, String)> = episodes.iter().collect();
     sorted.sort_by_key(|(episode, _)| std::cmp::Reverse(episode.created_at));
 
-    let mut out = String::from("# Änderungsprotokoll\n");
+    let mut out = format!("{LOG_TITLE}\n");
     let mut current_day: Option<String> = None;
     for (episode, path) in sorted {
         let day = instant::to_iso_date(episode.created_at);

@@ -373,6 +373,8 @@ Zeilen, die sich aufblähen könnten).
 A rewrite of the bundle (`forget`, `merge`, `rename`, scope pruning, `rebuild_bundle()`)
 deletes documents that are no longer part of the graph. It deletes only files that it can
 read as graph documents. Your own Markdown in the bundle directory stays.
+When a scope has no documents left, its generated `index.md` and `log.md` go too. One that
+contains any other text, or a link to a file that still exists, stays.
 
 **Grenzen, ehrlich benannt:**
 
