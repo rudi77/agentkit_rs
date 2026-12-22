@@ -928,20 +928,22 @@ pub(crate) mod tests {
         }
     }
 
-    /// Runs `method` into its timeout against a server that never answers it in
-    /// time, and returns the notifications the server got.
+    /// Runs `method` as request 41 into its timeout against a server that
+    /// answers nothing in time, also no notification, and returns the
+    /// notifications it got. The caller must not wait for theirs.
     fn notifications_after_a_timeout(method: &str, cancel: Option<&Cancel>) -> Vec<Seen> {
-        let (url, log) = mock_server(|seen| {
-            if seen.body.get("id").is_some() {
-                std::thread::sleep(Duration::from_secs(3));
-            }
+        let (url, log) = mock_server(|_| {
+            std::thread::sleep(Duration::from_secs(4));
             Reply("202 Accepted", vec![], String::new())
         });
         let session = HttpSession::new(&url, &[]);
         session.state.lock().unwrap().session_id = Some("sess-7".into());
+        session.next_id.store(41, Ordering::SeqCst);
         let limit = Duration::from_millis(500);
+        let start = Instant::now();
         let reply = session.request_with_cancel(method, json!({}), limit, cancel);
         assert_eq!(reply, Err(RpcError::Timeout));
+        assert!(start.elapsed() < limit + CANCEL_TIMEOUT, "waited for it");
         // Fixed wait on purpose: a second notification would show up as well.
         std::thread::sleep(Duration::from_secs(1));
         let log = log.lock().unwrap();
@@ -960,7 +962,7 @@ pub(crate) mod tests {
             assert_eq!(notes[0].body["method"], "notifications/cancelled");
             assert_eq!(
                 notes[0].body["params"],
-                json!({"requestId": 1, "reason": "timeout"})
+                json!({"requestId": 41, "reason": "timeout"})
             );
             assert_eq!(notes[0].header("mcp-session-id"), Some("sess-7"));
         }
