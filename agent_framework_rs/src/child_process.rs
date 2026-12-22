@@ -58,21 +58,37 @@ impl Drop for Lifeline {
 /// returned [`Lifeline`]. If the tie cannot be made, the child is killed and
 /// the error is returned. No child runs without a lifeline.
 pub fn spawn_tied(cmd: &mut Command) -> Result<(Child, Lifeline), String> {
-    imp::spawn_tied(cmd)
+    imp::spawn_tied(cmd, 0)
 }
 
 /// [`spawn_tied`], or without a lifeline (`None`) if the tie cannot be made: for
-/// a child that must not fail for that reason. It still leads its own process
-/// group on Unix, so [`kill_tree`] reaches its tree.
+/// a command that must not fail for that reason.
+#[cfg(windows)]
 pub(crate) fn spawn_tied_if_possible(
     cmd: &mut Command,
 ) -> Result<(Child, Option<Lifeline>), String> {
-    if let Ok((child, lifeline)) = spawn_tied(cmd) {
+    tied_or_plain(cmd, 0)
+}
+
+/// Starts a server that a Ctrl-C in the terminal must not reach: on Unix it is
+/// in another process group anyway, on Windows it gets a console process group
+/// of its own, which ignores Ctrl-C. Without a lifeline (`None`) if the tie
+/// cannot be made: such a server can outlive a forced exit of agentkit. On Unix
+/// it then leads its own group, so [`kill_tree`] reaches its tree.
+pub(crate) fn spawn_server(cmd: &mut Command) -> Result<(Child, Option<Lifeline>), String> {
+    tied_or_plain(cmd, CREATE_NEW_PROCESS_GROUP)
+}
+
+/// Windows process creation flag; Unix ignores it.
+const CREATE_NEW_PROCESS_GROUP: u32 = 0x0000_0200;
+
+fn tied_or_plain(cmd: &mut Command, flags: u32) -> Result<(Child, Option<Lifeline>), String> {
+    if let Ok((child, lifeline)) = imp::spawn_tied(cmd, flags) {
         return Ok((child, Some(lifeline)));
     }
-    // `spawn_tied` left its "start suspended" flag on the command.
+    // Without the "start suspended" flag `spawn_tied` left on the command.
     #[cfg(windows)]
-    std::os::windows::process::CommandExt::creation_flags(cmd, 0);
+    std::os::windows::process::CommandExt::creation_flags(cmd, flags);
     #[cfg(unix)]
     std::os::unix::process::CommandExt::process_group(cmd, 0);
     let child = cmd.spawn().map_err(|e| e.to_string())?;
@@ -257,10 +273,10 @@ mod imp {
         fn ResumeThread(thread: Handle) -> u32;
     }
 
-    pub(super) fn spawn_tied(cmd: &mut Command) -> Result<(Child, Lifeline), String> {
+    pub(super) fn spawn_tied(cmd: &mut Command, flags: u32) -> Result<(Child, Lifeline), String> {
         let job = kill_on_close_job().map_err(|e| format!("process job object: {e}"))?;
         // Suspended, so the shell cannot start a process before it is in the job.
-        cmd.creation_flags(CREATE_SUSPENDED);
+        cmd.creation_flags(CREATE_SUSPENDED | flags);
         let mut child = cmd.spawn().map_err(|e| e.to_string())?;
         let lifeline = Lifeline { job: Some(job) };
         if let Err(e) = join_and_resume(&lifeline, &child) {
@@ -410,7 +426,10 @@ mod imp {
     /// joins that group. So there is no moment in which the shell runs
     /// unguarded: if agentkit dies right after the guard started, the guard
     /// only kills itself.
-    pub(super) fn spawn_tied(cmd: &mut Command) -> Result<(Child, Lifeline), String> {
+    pub(super) fn spawn_tied(
+        cmd: &mut Command,
+        _windows_flags: u32,
+    ) -> Result<(Child, Lifeline), String> {
         let mut lifeline = spawn_guard().map_err(|e| format!("process guard: {e}"))?;
         cmd.process_group(lifeline.guard.id() as i32);
         match cmd.spawn() {
