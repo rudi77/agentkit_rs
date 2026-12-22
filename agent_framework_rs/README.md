@@ -941,12 +941,13 @@ sonst:
   Each step starts with the primary. HTTP 429 or 529 while opening the stream,
   or a first stream error of kind `overloaded`, `overloaded_error`,
   `rate_limit_error` or `rate_limit_exceeded`, advances to the next model.
-  A `Retry-After` closes the rate-limit gate of the model that sent it, for all agents
+  A `Retry-After` of up to 60 s closes the rate-limit gate of the model that sent it, for all agents
   of the process; the next model answers at once. The next step starts with the primary
-  again and waits for the rest of its window. The gate is kept per endpoint and model or
+  again and waits for the rest of its window. A longer `Retry-After` closes no gate. The
+  gate is kept per endpoint (without credentials and API version) and model or
   deployment (`Llm::rate_limit_key`; models without a key share one). If your account puts
-  several models under one quota, the fallback can run into the same limit: it then gets
-  its own 429 and waits for that window. Each model gets its own stream
+  several models under one quota, a fallback can run into the same limit: its own 429
+  advances to the next model as well, only the last one waits for its window. Each model gets its own stream
   retry budget. The last model keeps the usual overload retry policy.
   `SwitchLlm` selects the primary and its alternatives together for the step.
   A call to `set` affects the next step, even if a retry is pending. Any
