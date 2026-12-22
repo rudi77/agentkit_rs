@@ -11,9 +11,10 @@
 //! and declarations with the optional `repo_map`.
 
 use crate::agent::{stopped, Cancel, RunHandle};
-use crate::hooks::Hooks;
-use crate::tools::{ToolEffect, ToolFn, ToolRegistry};
+use crate::hooks::{Hooks, PostObserver};
+use crate::tools::{ToolEffect, ToolRegistry};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, RwLock};
@@ -309,6 +310,17 @@ struct UndoStack {
     /// How many entries were trimmed so far. Added to an index it gives a
     /// position that trimming does not shift.
     trimmed: usize,
+    /// Rises with every undo: positions noted before it are void.
+    epoch: usize,
+}
+
+/// What [`CodingTools::note_unchanged_files`] saw.
+struct NotedFiles {
+    epoch: usize,
+    /// The position after the newest entry at that time.
+    end: usize,
+    /// Position of the entry, its file, the content of the file.
+    files: Vec<(usize, PathBuf, Fingerprint)>,
 }
 
 impl UndoStack {
@@ -333,23 +345,9 @@ impl UndoStack {
         self.trimmed + self.entries.len()
     }
 
-    /// Replaces the fingerprint of the newest entry for `path`, unless that
-    /// entry is older than position `since`.
-    fn set_fingerprint(&mut self, path: &str, since: usize, after: Fingerprint) {
-        let Some(i) = self.entries.iter().rposition(|cp| cp.pfad == path) else {
-            return;
-        };
-        if self.trimmed + i < since {
-            return;
-        }
-        self.entries[i].nachher = Some(after);
-        if let Some(store) = &mut self.store {
-            store.update(i, &self.entries[i]);
-        }
-    }
-
     fn pop(&mut self) -> Option<Checkpoint> {
         let cp = self.entries.pop()?;
+        self.epoch += 1;
         if let Some(store) = &mut self.store {
             store.drop_newest();
         }
@@ -1674,14 +1672,18 @@ impl CodingTools {
                 Err(e) => return Ok(format!("ERROR: {e}")),
             }
         };
+        if in_bare_repository(&repo) {
+            return Ok(
+                "ERROR: no work tree here (a bare repository or a Git directory).".to_string(),
+            );
+        }
         let cancel = self.run.cancel();
         let filters_off = match self.repository_filters_off(&repo, cancel.as_ref())? {
             Ok(overrides) => overrides,
             Err(result) => return Ok(result),
         };
-        let mut cmd = hardened_git(&repo);
+        let mut cmd = self.git_child(&repo)?;
         cmd.args(filters_off).args(args);
-        self.sandbox_shell(&mut cmd)?;
         match run_with_timeout(cmd, GIT_TIMEOUT_SECS, cancel.as_ref()) {
             Ok(RunOutcome::Done(out)) => {
                 if out.status.success() {
@@ -1706,6 +1708,15 @@ impl CodingTools {
         }
     }
 
+    /// The one way to a git child that runs without approval: [`hardened_git`]
+    /// under the write limit of `--sandbox`. The check of the configuration and
+    /// the call it clears both come from here, so they see the same one.
+    pub(crate) fn git_child(&self, repo: &Path) -> Result<Command, String> {
+        let mut cmd = hardened_git(repo);
+        self.sandbox_shell(&mut cmd)?;
+        Ok(cmd)
+    }
+
     /// `-c` overrides that switch off every content filter driver the
     /// repository's own configuration defines. Drivers that only the user's or
     /// the system's configuration defines (e.g. Git LFS) keep working.
@@ -1719,10 +1730,9 @@ impl CodingTools {
         repo: &Path,
         cancel: Option<&Cancel>,
     ) -> Result<Result<Vec<String>, String>, String> {
-        let mut cmd = hardened_git(repo);
+        let mut cmd = self.git_child(repo)?;
         cmd.args(["config", "--show-scope", "--name-only", "-z"])
             .args(["--get-regexp", r"^filter\."]);
-        self.sandbox_shell(&mut cmd)?;
         let out = match run_with_timeout(cmd, GIT_TIMEOUT_SECS, cancel) {
             Ok(RunOutcome::Done(out)) => out,
             Ok(RunOutcome::Timeout) => {
@@ -1978,30 +1988,82 @@ impl CodingTools {
         }
     }
 
-    fn fingerprint_now(&self, path: &str) -> Option<Fingerprint> {
-        let bytes = std::fs::read(self.safe(path).ok()?).ok()?;
-        Some(Fingerprint::of(&bytes))
+    /// For [`crate::hooks::Hooks::wrap_observed`]: a `post_tool` hook such as a
+    /// formatter belongs to the edits it reworks, also when it runs over the
+    /// whole project. Notes which files are still as recorded right before
+    /// the hooks, and records those that differ afterwards, however the hooks
+    /// ended. A file changed by someone else BEFORE the hooks is not noted, so
+    /// `/undo` keeps refusing it. A change by someone else WHILE they run cannot
+    /// be told apart from theirs.
+    fn observe_post_hooks(&self) -> Box<dyn FnOnce()> {
+        let Some(noted) = self.note_unchanged_files() else {
+            return Box::new(|| {});
+        };
+        let me = self.clone();
+        Box::new(move || me.record_reworked_files(noted))
     }
 
-    /// Wraps a writing tool AROUND its `post_tool` hooks: a formatter there
-    /// changes the file as part of the same call, so the stored fingerprint is
-    /// taken again once the hooks ran, however they ended. A call that recorded
-    /// no checkpoint (a refused edit) leaves older entries alone; otherwise it
-    /// would adopt a change made by someone else.
-    fn fingerprint_after_hooks(&self, inner: ToolFn) -> ToolFn {
-        let me = self.clone();
-        Arc::new(move |args: Value| {
-            let path = args["path"].as_str().unwrap_or_default().to_string();
-            let since = me.checkpoints.lock().unwrap().end();
-            let result = inner(args)?;
-            let mut stack = me.checkpoints.lock().unwrap();
-            if stack.store.is_some() && stack.end() > since {
-                if let Some(after) = me.fingerprint_now(&path) {
-                    stack.set_fingerprint(&path, since, after);
+    /// `None` without a store: in memory no fingerprint is ever compared.
+    /// Reads files, so the stack is locked only for a copy of what to compare.
+    fn note_unchanged_files(&self) -> Option<NotedFiles> {
+        let (epoch, end, recorded) = {
+            let stack = self.checkpoints.lock().unwrap();
+            stack.store.as_ref()?;
+            let recorded: Vec<(usize, String, Option<Fingerprint>)> = stack
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(i, cp)| (stack.trimmed + i, cp.pfad.clone(), cp.nachher))
+                .collect();
+            (stack.epoch, stack.end(), recorded)
+        };
+        let mut seen = HashSet::new();
+        let mut files = Vec::new();
+        // Only the newest entry of a file describes its present state.
+        for (position, name, after) in recorded.into_iter().rev() {
+            let Ok(path) = self.safe(&name) else {
+                continue;
+            };
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            if let Some(after) = after.filter(|after| after.matches_file(&path)) {
+                files.push((position, path, after));
+            }
+        }
+        Some(NotedFiles { epoch, end, files })
+    }
+
+    fn record_reworked_files(&self, noted: NotedFiles) {
+        for (position, path, before) in noted.files {
+            if before.matches_file(&path) {
+                continue;
+            }
+            let Some(now) = Fingerprint::of_file(&path, READ_FILE_MAX_BYTES) else {
+                continue;
+            };
+            let mut stack = self.checkpoints.lock().unwrap();
+            // An undo meanwhile: the positions may name other entries.
+            if stack.epoch != noted.epoch {
+                return;
+            }
+            // Edited again meanwhile: the content belongs to that newer entry.
+            let newer = noted.end.saturating_sub(stack.trimmed);
+            if stack.entries[newer.min(stack.entries.len())..]
+                .iter()
+                .any(|cp| self.safe(&cp.pfad).is_ok_and(|p| p == path))
+            {
+                continue;
+            }
+            // `None`: trimmed meanwhile.
+            if let Some(i) = position.checked_sub(stack.trimmed) {
+                let UndoStack { entries, store, .. } = &mut *stack;
+                entries[i].nachher = Some(now);
+                if let Some(store) = store {
+                    store.update(i, &entries[i]);
                 }
             }
-            Ok(result)
-        })
+        }
     }
 
     /// `Ok` when the file is still as the edit of `cp` left it, or when there
@@ -2015,8 +2077,7 @@ impl CodingTools {
         if matches!(cp.vorher, Vorzustand::NichtGesichert) {
             return Ok(());
         }
-        let jetzt = self.fingerprint_now(&cp.pfad);
-        if jetzt == Some(erwartet) {
+        if self.safe(&cp.pfad).is_ok_and(|p| erwartet.matches_file(&p)) {
             return Ok(());
         }
         Err(format!(
@@ -2494,12 +2555,11 @@ Verhalten herstellt."
             }
             if !self.hooks.is_empty() {
                 let (hooks, ws, run) = (&self.hooks, &self.inner.workspace, self.run.clone());
-                registry.wrap(&name, |f| hooks.wrap(&name, f, ws, run));
-                if nested_instructions::WRITE_TOOLS.contains(&name.as_str())
-                    && hooks.runs_after(&name)
-                {
-                    registry.wrap(&name, |f| self.fingerprint_after_hooks(f));
-                }
+                let me = self.clone();
+                let observe: PostObserver = Arc::new(move || me.observe_post_hooks());
+                registry.wrap(&name, |f| {
+                    hooks.wrap_observed(&name, f, ws, run, Some(observe))
+                });
             }
         }
     }
@@ -2947,21 +3007,23 @@ const IGNORE_DIRTY_SUBMODULES: &str = "--ignore-submodules=dirty";
 ///
 /// Guaranteed for the subcommands and arguments used here: the repository's
 /// configuration chooses no program that Git starts, no remote is contacted
-/// over any transport, and Git does not write to the repository (no index
-/// refresh, no fetched objects). A call that reads file contents from the work
+/// over any transport, and Git changes no content in the repository (no index
+/// refresh, no fetched objects). With a split index Git may still update the
+/// modification time of the shared index file when it reads it. A call that reads file contents from the work
 /// tree additionally needs [`CodingTools::repository_filters_off`];
 /// `git status` and `git diff` need [`IGNORE_DIRTY_SUBMODULES`], `git diff` and
-/// `git show` `--no-ext-diff --no-textconv`.
+/// `git show` `--no-ext-diff --no-textconv`. Bare repositories are refused by
+/// [`in_bare_repository`], which the caller asks first.
 ///
 /// Not guaranteed: the user's and the system's Git configuration and the
-/// environment are trusted and may name programs. Git may read outside the
+/// environment are trusted and may name programs; only variables that replace
+/// a configuration file are dropped ([`GIT_CONFIG_FILE_VARS`]). Git may read outside the
 /// workspace (a linked worktree, an enclosing repository, alternates). A
 /// process that changes the configuration while the call runs is not covered.
 ///
-/// Older Git ignores what it does not know. `safe.bareRepository` (2.38): a
-/// bare repository inside the workspace is then read, under the same limits.
-/// `GIT_NO_LAZY_FETCH` (2.45): the empty transport list still refuses the
-/// fetch.
+/// Older Git ignores what it does not know. `safe.bareRepository` (2.38) only
+/// backs up our own check. Without `GIT_NO_LAZY_FETCH` (2.45) the transport
+/// list still refuses the fetch.
 fn hardened_git(repo: &Path) -> Command {
     let mut cmd = git_command();
     cmd.arg("-C").arg(repo).arg("--no-pager");
@@ -2982,11 +3044,56 @@ fn hardened_git(repo: &Path) -> Command {
     ] {
         cmd.args(["-c", setting]);
     }
+    for var in GIT_CONFIG_FILE_VARS {
+        cmd.env_remove(var);
+    }
     cmd.env("GIT_OPTIONAL_LOCKS", "0")
         .env("GIT_NO_LAZY_FETCH", "1")
-        // The list of allowed transports: a name that is none.
-        .env("GIT_ALLOW_PROTOCOL", "none");
+        .env("GIT_ALLOW_PROTOCOL", no_transport());
     cmd
+}
+
+/// Variables that make Git read another configuration file. `GIT_CONFIG` counts
+/// for `git config` only, so a check would see something else than the call it
+/// clears.
+const GIT_CONFIG_FILE_VARS: &[&str] = &["GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"];
+
+/// The value of `GIT_ALLOW_PROTOCOL` that allows no transport. Git has no word
+/// for "none": every entry of the list, the empty one included, is a transport
+/// name. So the only entry is a name nobody can know beforehand.
+fn no_transport() -> &'static str {
+    use std::hash::{BuildHasher, Hasher};
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let random = std::collections::hash_map::RandomState::new();
+        format!("none-{:016x}", random.build_hasher().finish())
+    })
+}
+
+/// Would Git, started in `dir`, take a directory itself as the repository
+/// instead of finding one through a `.git` entry? Follows Git's own search:
+/// from `dir` upwards, in each folder first `.git`, then the folder itself.
+/// Asked in every Git version, unlike `safe.bareRepository`.
+fn in_bare_repository(dir: &Path) -> bool {
+    let is_git_dir = |p: &Path| {
+        let has = |name: &str| std::fs::symlink_metadata(p.join(name)).is_ok();
+        has("HEAD") && (has("commondir") || (has("objects") && has("refs")))
+    };
+    // Git searches from the real directory; one that does not exist is its error.
+    let Some(real) = kanonisch(dir) else {
+        return false;
+    };
+    for folder in real.ancestors() {
+        // A work tree that looks like a Git directory itself is refused as well.
+        if is_git_dir(folder) {
+            return true;
+        }
+        let entry = folder.join(".git");
+        if entry.is_file() || is_git_dir(&entry) {
+            return false;
+        }
+    }
+    false
 }
 
 /// The overrides of [`CodingTools::repository_filters_off`] from the
@@ -4427,7 +4534,17 @@ mod tests {
         git(&["config", "filter.x.y.required", "true"]);
         git(&["config", "log.showSignature", "true"]);
         git(&["config", "format.pretty", "%G? %s"]);
-        git(&["config", "gpg.program", &run]);
+        let program = dir.join(".git/check.sh");
+        std::fs::write(&program, format!("#!/bin/sh\n{run}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(&program, mode).unwrap();
+        }
+        let program = program.display().to_string().replace('\\', "/");
+        git(&["config", "gpg.program", &program]);
+        sign_head(&dir);
         std::fs::write(dir.join("f.txt"), "b\n").unwrap();
         // Same content, other timestamp: Git would like to refresh the index.
         std::fs::write(dir.join("same.txt"), "s\n").unwrap();
@@ -4483,6 +4600,15 @@ mod tests {
         assert!(ct.git_log("", 5, "").unwrap().contains("first"));
         let shown = ct.git_show("", "").unwrap();
         assert!(shown.starts_with("ERROR"), "{shown}");
+        // Also in a Git that does not know how to switch lazy fetching off.
+        let old_git = hardened_git(&clone)
+            .env_remove("GIT_NO_LAZY_FETCH")
+            .args(["show", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(!old_git.status.success(), "{old_git:?}");
+        let message = String::from_utf8_lossy(&old_git.stderr).into_owned();
+        assert!(message.contains("not allowed"), "{message}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4507,7 +4633,7 @@ mod tests {
         );
         test_git(&app, &["commit", "-qm", "with submodule"]);
         test_git(&app, &["worktree", "add", "-q", "../tree", "-b", "topic"]);
-        test_git(&dir, &["init", "-q", "--bare", "store.git"]);
+        test_git(&dir, &["clone", "-q", "--bare", &lib_path, "store.git"]);
 
         let ct = denying_tools(&dir);
         for (repo, commit) in [("tree", "with submodule"), ("app/sub", "first")] {
@@ -4527,8 +4653,11 @@ mod tests {
             .unwrap()
             .contains("Subproject"));
 
-        let bare = ct.git_status("store.git").unwrap();
-        assert!(bare.starts_with("ERROR"), "{bare}");
+        for bare in ["store.git", "store.git/refs", "app/.git"] {
+            assert!(in_bare_repository(&dir.join(bare)), "{bare}");
+            let log = ct.git_log(bare, 5, "").unwrap();
+            assert!(log.starts_with("ERROR"), "{bare}: {log}");
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -4550,6 +4679,65 @@ mod tests {
     /// Coding tools whose user refuses every approval.
     fn denying_tools(dir: &Path) -> CodingTools {
         CodingTools::with_approve(dir.to_str().unwrap(), true, Arc::new(|_: &str| false), 30)
+    }
+
+    /// The check of the configuration and the call read the same files, also
+    /// when the environment names others.
+    #[test]
+    fn git_children_ignore_replaced_configuration_files() {
+        const WORKSPACE: &str = "AGENTKIT_TEST_CONFIG_WS";
+        if let Some(ws) = std::env::var_os(WORKSPACE) {
+            let ct = denying_tools(Path::new(&ws));
+            let off = ct.repository_filters_off(Path::new(&ws), None);
+            let off = off.unwrap().unwrap();
+            assert!(off.iter().any(|a| a == "filter.x.clean="), "{off:?}");
+            return;
+        }
+        let dir = temp_ws("git_config_files");
+        test_git(&dir, &["init", "-q"]);
+        test_git(&dir, &["config", "filter.x.clean", "cat"]);
+        let other = dir.join("other.gitconfig");
+        std::fs::write(&other, "").unwrap();
+        for var in GIT_CONFIG_FILE_VARS {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("coding::tests::git_children_ignore_replaced_configuration_files")
+                .env(WORKSPACE, &dir)
+                .env(var, &other)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{var}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Replaces HEAD by the same commit with a signature block, without a
+    /// signing program.
+    fn sign_head(dir: &Path) {
+        let run = |args: &[&str], input: &[u8]| {
+            use std::io::Write;
+            let mut child = git_command()
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(input).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let commit = run(&["cat-file", "commit", "HEAD"], b"");
+        let signature = "\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n dGVzdA==\n \
+                         -----END PGP SIGNATURE-----\n\n";
+        let signed = commit.replacen("\n\n", signature, 1);
+        let id = run(
+            &["hash-object", "-t", "commit", "-w", "--stdin"],
+            signed.as_bytes(),
+        );
+        run(&["update-ref", "HEAD", id.trim()], b"");
     }
 
     fn test_git(dir: &Path, args: &[&str]) {

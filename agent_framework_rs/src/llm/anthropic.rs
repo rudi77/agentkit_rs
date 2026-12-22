@@ -208,7 +208,7 @@ impl Llm for AnthropicLlm {
     }
 
     fn rate_limit_key(&self) -> Option<String> {
-        Some(json!([self.url, self.model]).to_string())
+        Some(crate::config::rate_limit_key(&self.url, &self.model))
     }
 
     fn complete(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<Message, String> {

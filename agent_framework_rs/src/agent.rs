@@ -36,7 +36,9 @@ use crate::LongTermMemory;
 pub(crate) use bus_run::BusRun;
 use pruefpflicht::Pruefpflicht;
 use serde_json::{json, Value};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -250,16 +252,29 @@ enum RateLimitGate {
     Model(Arc<AtomicU64>),
 }
 
+/// By the hash of the key: an endpoint URL can carry credentials.
+type Gates = HashMap<u64, Arc<AtomicU64>>;
+
 impl RateLimitGate {
     fn of(key: Option<String>) -> Self {
-        // One entry per model used in this process: a handful, never removed.
-        static GATES: Mutex<Option<HashMap<String, Arc<AtomicU64>>>> = Mutex::new(None);
+        static GATES: Mutex<Option<Gates>> = Mutex::new(None);
         let Some(key) = key else {
             return RateLimitGate::Unnamed;
         };
         let mut gates = GATES.lock().unwrap_or_else(|e| e.into_inner());
-        let gate = gates.get_or_insert_with(HashMap::new).entry(key);
-        RateLimitGate::Model(gate.or_default().clone())
+        RateLimitGate::Model(Self::in_registry(
+            gates.get_or_insert_with(HashMap::new),
+            &key,
+        ))
+    }
+
+    /// Drops the gates that no request holds and whose window is over.
+    fn in_registry(gates: &mut Gates, key: &str) -> Arc<AtomicU64> {
+        let now = rate_limit_epoch().elapsed().as_millis() as u64;
+        gates.retain(|_, gate| Arc::get_mut(gate).map_or(true, |until| *until.get_mut() > now));
+        let mut hash = DefaultHasher::new();
+        key.hash(&mut hash);
+        gates.entry(hash.finish()).or_default().clone()
     }
 
     fn until_ms(&self) -> &AtomicU64 {
@@ -2895,6 +2910,23 @@ mod tests {
         let (result, attempts) =
             scripted_request(0, &["HTTP 500: a", "HTTP 502: b", "HTTP 503: c"]);
         assert_eq!((result.unwrap_err().as_str(), attempts), ("HTTP 503: c", 3));
+    }
+
+    /// A gate stays as long as a request holds it or its window runs.
+    #[test]
+    fn the_gate_registry_forgets_finished_models() {
+        let mut gates = Gates::new();
+        let held = RateLimitGate::in_registry(&mut gates, "held");
+        let closed = RateLimitGate::Model(RateLimitGate::in_registry(&mut gates, "closed"));
+        closed.pause(60_000);
+        drop(closed);
+        drop(RateLimitGate::in_registry(&mut gates, "done"));
+
+        let again = RateLimitGate::in_registry(&mut gates, "held");
+        assert!(Arc::ptr_eq(&held, &again));
+        assert_eq!(gates.len(), 2);
+        let closed = RateLimitGate::Model(RateLimitGate::in_registry(&mut gates, "closed"));
+        assert!(closed.remaining().is_some());
     }
 
     /// The gate is shared both ways. Another (simulated) request closes it

@@ -19,7 +19,7 @@
 //! warning on load, and a failed write leaves the in-memory undo working.
 
 use std::fs::File;
-use std::io::Write;
+use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
@@ -61,6 +61,24 @@ impl Fingerprint {
             len: bytes.len() as u64,
             hash,
         }
+    }
+
+    /// `None` for anything but a readable regular file (a pipe would block)
+    /// and for more than `max` bytes.
+    pub(crate) fn of_file(path: &Path, max: u64) -> Option<Self> {
+        let meta = std::fs::metadata(path).ok()?;
+        if !meta.is_file() || meta.len() > max {
+            return None;
+        }
+        let mut bytes = Vec::new();
+        let file = File::open(path).ok()?;
+        file.take(max + 1).read_to_end(&mut bytes).ok()?;
+        (bytes.len() as u64 <= max).then(|| Self::of(&bytes))
+    }
+
+    /// Reads at most as much as the recorded content had.
+    pub(crate) fn matches_file(self, path: &Path) -> bool {
+        Self::of_file(path, self.len) == Some(self)
     }
 }
 
@@ -965,7 +983,7 @@ mod tests {
     #[test]
     fn a_formatter_hook_does_not_block_undo() {
         let d = dirs("formatter");
-        let read = |name: &str| std::fs::read_to_string(d.ws.join(name)).unwrap();
+        let read = |name: &str| std::fs::read(d.ws.join(name)).unwrap();
         for name in ["a.txt", "b.txt"] {
             std::fs::write(d.ws.join(name), "old").unwrap();
         }
@@ -978,13 +996,16 @@ mod tests {
             json!({"path": "b.txt", "old": "old", "new": "new"}),
         )
         .unwrap();
-        assert_ne!(read("b.txt"), "new");
+        assert_ne!(read("b.txt"), b"new");
         drop((reg, ct));
 
         let ct = persisted(&d);
         assert_eq!(ct.undo_all().len(), 2);
         assert_eq!(ct.checkpoint_count(), 0);
-        assert_eq!((read("a.txt"), read("b.txt")), ("old".into(), "old".into()));
+        assert_eq!(
+            (read("a.txt"), read("b.txt")),
+            (b"old".into(), b"old".into())
+        );
     }
 
     /// The hook changed the file and then failed or ran out of time.
@@ -1005,12 +1026,93 @@ mod tests {
                 .call("write_file", json!({"path": "a.txt", "content": "new"}))
                 .unwrap();
             assert!(out.contains("fehlgeschlagen"), "{name}: {out}");
-            let changed = std::fs::read_to_string(d.ws.join("a.txt")).unwrap();
-            assert_ne!(changed, "new", "{name}: the hook ran");
+            let changed = std::fs::read(d.ws.join("a.txt")).unwrap();
+            assert_ne!(changed, b"new", "{name}: the hook ran");
             let msg = ct.undo_last().unwrap();
             assert!(!msg.contains("changed since"), "{name}: {msg}");
             assert_eq!(ct.checkpoint_count(), 0, "{name}");
         }
+    }
+
+    /// A formatter over the whole project reworks files of earlier edits: they
+    /// stay undoable. A file changed by hand before the hook does not.
+    #[test]
+    fn a_project_wide_formatter_keeps_earlier_edits_undoable() {
+        let d = dirs("project_formatter");
+        for name in ["a.txt", "b.txt", "c.txt"] {
+            std::fs::write(d.ws.join(name), "old").unwrap();
+        }
+        let ct = persisted(&d);
+        let format = "echo formatted > a.txt; echo formatted > b.txt; echo formatted > c.txt";
+        let reg = hooked(&ct, "edit_file", format, 60);
+        let write = |name: &str| {
+            reg.call("write_file", json!({"path": name, "content": "new"}))
+                .unwrap();
+        };
+        write("a.txt");
+        write("b.txt");
+        std::fs::write(d.ws.join("a.txt"), "by hand").unwrap();
+        reg.call(
+            "edit_file",
+            json!({"path": "c.txt", "old": "old", "new": "new"}),
+        )
+        .unwrap();
+
+        let messages = ct.undo_all();
+        assert_eq!(messages.len(), 3, "{messages:?}");
+        assert!(messages[2].contains("changed since this edit"));
+        assert_eq!(ct.checkpoint_paths(), ["a.txt"]);
+        for name in ["b.txt", "c.txt"] {
+            assert_eq!(std::fs::read(d.ws.join(name)).unwrap(), b"old", "{name}");
+        }
+    }
+
+    /// Another call edits the file while the hooks of this one run: what is
+    /// there afterwards belongs to the other call's entry.
+    #[test]
+    fn hooks_do_not_adopt_the_edit_of_a_parallel_call() {
+        let d = dirs("parallel_edit");
+        let ct = persisted(&d);
+        ct.write_file("a.txt", "first").unwrap();
+        let hooks_done = ct.observe_post_hooks();
+        ct.write_file("a.txt", "second").unwrap();
+        std::fs::write(d.ws.join("a.txt"), "by hand").unwrap();
+        hooks_done();
+        assert!(ct.undo_last().unwrap().contains("changed since this edit"));
+        assert_eq!(std::fs::read(d.ws.join("a.txt")).unwrap(), b"by hand");
+
+        // The entry of the first call still holds what the first call left.
+        std::fs::write(d.ws.join("a.txt"), "second").unwrap();
+        assert_eq!(ct.undo_all().len(), 2);
+        assert!(!d.ws.join("a.txt").exists());
+    }
+
+    /// An undo while the hooks run: the entry they belonged to is gone, and
+    /// the one in its place is another edit.
+    #[test]
+    fn an_undo_during_the_hooks_leaves_other_entries_alone() {
+        let d = dirs("undo_during_hooks");
+        std::fs::write(d.ws.join("a.txt"), "old").unwrap();
+        let ct = persisted(&d);
+        ct.write_file("a.txt", "new").unwrap();
+        let hooks_done = ct.observe_post_hooks();
+        ct.undo_last().unwrap();
+        ct.write_file("b.txt", "new").unwrap();
+        hooks_done();
+        ct.undo_last().unwrap();
+        assert!(!d.ws.join("b.txt").exists());
+    }
+
+    /// A hook may leave something that blocks when read.
+    #[cfg(unix)]
+    #[test]
+    fn a_pipe_left_by_a_hook_does_not_hang_the_tool() {
+        let d = dirs("pipe");
+        let ct = persisted(&d);
+        let reg = hooked(&ct, "write_file", "rm a.txt && mkfifo a.txt", 60);
+        reg.call("write_file", json!({"path": "a.txt", "content": "new"}))
+            .unwrap();
+        assert!(ct.undo_last().unwrap().contains("changed since this edit"));
     }
 
     /// Changes after the call are someone else's, and a later call that was

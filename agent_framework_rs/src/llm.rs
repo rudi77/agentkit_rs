@@ -243,8 +243,8 @@ pub trait Llm: Send + Sync {
     /// Endpoint plus model or deployment, the unit a provider limits. A
     /// `Retry-After` makes every request with the same key wait, across all
     /// agents of the process, and no other. `None` = no own identity: all
-    /// such models share one gate. Only compared, never shown. Wrappers must
-    /// forward it.
+    /// such models share one gate. Only a hash of it is kept, and it is never
+    /// shown. Wrappers must forward it.
     fn rate_limit_key(&self) -> Option<String> {
         None
     }
@@ -1456,7 +1456,8 @@ mod openai {
         }
 
         fn rate_limit_key(&self) -> Option<String> {
-            Some(json!([self.base, self.model]).to_string())
+            let url = format!("{}{}", self.base, self.query);
+            Some(crate::config::rate_limit_key(&url, &self.model))
         }
 
         fn complete(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<Message, String> {
@@ -2582,8 +2583,27 @@ mod openai {
                 base,
                 key(OpenAiLlm::compatible("http://localhost:1/v1", "k", "m"))
             );
-            let azure = |d| key(OpenAiLlm::azure("https://a.example", "k", d, "v"));
-            assert_ne!(azure("one"), azure("two"));
+            let azure = |d, v| key(OpenAiLlm::azure("https://a.example", "k", d, v));
+            assert_ne!(azure("one", "v"), azure("two", "v"));
+            assert_eq!(azure("one", "2024-10-21"), azure("one", "2025-01-01"));
+
+            let compatible = |url| key(OpenAiLlm::compatible(url, "k", "m"));
+            let one = compatible("https://a.example/v1?deployment=one");
+            for same in [
+                "https://user:pass@a.example/v1?deployment=one",
+                "https://A.example/v2/?api-version=x&deployment=one#top",
+            ] {
+                assert_eq!(one, compatible(same), "{same}");
+            }
+            for other in [
+                "https://a.example/v1?deployment=two",
+                "https://a.example/v1",
+                "https://a.example:8443/v1?deployment=one",
+                "http://a.example/v1?deployment=one",
+                "https://a.example/team/v1?deployment=one",
+            ] {
+                assert_ne!(one, compatible(other), "{other}");
+            }
             let switch = SwitchLlm::new(Arc::new(OpenAiLlm::openai("k", "m")), "x");
             assert_eq!(switch.rate_limit_key().unwrap(), base);
         }
