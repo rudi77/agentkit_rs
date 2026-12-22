@@ -825,6 +825,7 @@ sonst:
   clears `Agent::hooks` because work items have no user turns.
   The executable runs `session_start` and `session_end` in the session workspace
   (the temporary copy with `--patch`). These events and `stop` only notify.
+  `work_notice` reports on stdin that a run of `agentkit work` needs a person.
   See the [hooks reference](docs/USER_MANUAL.md#hooks) for the event variables.
 - **LSP diagnostics after edits** (`src/lsp.rs`, opt-in, no Python counterpart, #273).
   Configure [language servers](docs/USER_MANUAL.md#language-server-diagnostics-lsp)

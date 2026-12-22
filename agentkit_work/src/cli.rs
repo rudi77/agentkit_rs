@@ -30,6 +30,7 @@ mod flags;
 mod list;
 mod live_run;
 mod migrate;
+mod notice;
 mod project;
 mod run;
 mod run_options;

@@ -1327,7 +1327,8 @@ you trust.
     {"matcher": "write_file|edit_file", "command": "cargo fmt && cargo clippy -q", "timeout": 120}
   ],
   "stop": [{"command": "notify-send 'agentkit is done'"}],
-  "session_end": [{"command": "~/.agentkit/log.sh end"}]
+  "session_end": [{"command": "~/.agentkit/log.sh end"}],
+  "work_notice": [{"command": "python3 ~/.agentkit/work_notice.py"}]
 }
 ```
 
@@ -1339,6 +1340,14 @@ you trust.
 | `stop` | after an answer, including a cached answer | `AGENTKIT_ANSWER` | shows a warning |
 | `session_start` | when a session begins | — | shows a warning |
 | `session_end` | when a session ends | — | shows a warning |
+| `work_notice` | when a run of `agentkit work` needs a person | — (JSON on stdin) | shows a warning |
+
+`work_notice` gets one line of JSON on stdin with `event`, `reason` (`awaiting_approval`,
+`blocked` or `budget`), `project`, `title`, `run`, `items` (the item ids concerned) and
+`text` (one line to show). It is plain ASCII; other characters are `\u` escapes. Titles can
+come from anywhere, so read them from the JSON and do not paste them into a command line.
+See the [agentkit-work README](../../agentkit_work/README.md#notice-when-a-run-needs-a-person)
+for when it fires and for examples.
 
 - agentkit loads `~/.agentkit/hooks.json` and the file specified by `--hooks FILE` or
   `AGENTKIT_HOOKS`. It never searches the repository for hook files. Run

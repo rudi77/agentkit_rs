@@ -1481,6 +1481,61 @@ exec agentkit work run "$id" -y --provider openai </dev/null
   until someone removes it. Send SIGINT once: a second SIGINT ends the process at once with exit
   code `130`, again without cleanup.
 
+### Notice when a run needs a person
+
+agentkit sends no mail and calls no webhook. Instead a run calls your own command: the event
+`work_notice` of the [hooks](../agent_framework_rs/docs/USER_MANUAL.md#hooks). Like every hook it
+comes from `~/.agentkit/hooks.json` or the file in `AGENTKIT_HOOKS`, never from the repository,
+and runs without approval in the workspace of the project. Without such a hook nothing happens.
+
+| `reason` | When | `items` |
+|---|---|---|
+| `awaiting_approval` | an item starts to wait for `work approve` or `work reject`; other items may still run | the items that wait |
+| `blocked` | the run ended because no item can go on | the items that failed or cannot go on |
+| `budget` | the run paused at a budget | empty |
+
+The command gets one line of JSON on stdin:
+
+```json
+{"event":"work_notice","items":["W-3"],"project":"nightly-audit","reason":"awaiting_approval","run":"R-1","text":"Run R-1 waits for approval of W-3.","title":"Nightly audit"}
+```
+
+- Each state is reported once per `work run`. Items that start to wait at the same moment share
+  one notice. The next `work run` reports a state that still holds once more, so on a schedule
+  you get one reminder per tick.
+- The hook cannot change the run. Its exit code is ignored apart from a warning, and it does not
+  hold up other items. At the end `work run` waits for hooks still running, up to their `timeout`
+  (default 60 seconds); Ctrl-C ends them. The project is unlocked by then, so `work approve`
+  works. During the run the lock is held: do not call `work approve` from the hook itself.
+- A finished run, a stop by Ctrl-C, `work pause` or `work cancel`, and an error such as a failed
+  commit send no notice; the exit code tells you about those.
+- The title can come from anywhere. Read it from the JSON, never build a command line from it.
+
+A desktop notification on Linux (needs `jq`):
+
+```json
+{"work_notice": [{"command": "notify-send -- agentkit \"$(jq -r .text)\""}]}
+```
+
+A message to a URL. The URL is a secret; keep it in your own environment, not in `hooks.json`.
+The hook inherits the environment of `agentkit`:
+
+```json
+{"work_notice": [{"command": "~/.agentkit/post_notice.sh", "timeout": 20}]}
+```
+
+```sh
+#!/bin/sh
+# ~/.agentkit/post_notice.sh: sends the notice as it is. The URL goes to curl
+# on a file descriptor, so it does not show up in the process list.
+set -eu
+curl --fail --silent --show-error --max-time 15 \
+  --header 'Content-Type: application/json' --data-binary @- \
+  --config /dev/fd/3 3<<EOF
+url = "$NOTICE_URL"
+EOF
+```
+
 ### Overlap and exit codes
 
 `work.lock` refuses a second writer on the same project: the second `work run` exits with `1` and
@@ -1502,7 +1557,7 @@ For the same reason there is no separate exit code for "locked". Exit codes of `
 | `130` | a second SIGINT ended the process without cleanup; `work.lock` stays behind |
 
 A scheduler that alerts on a non-zero exit therefore also alerts when a run waits for a person,
-which is intended.
+which is intended. The [`work_notice` hook](#notice-when-a-run-needs-a-person) says why.
 
 Exit code `0` does not mean that every item succeeded: items whose attempts ran out are `failed`,
 and the run still counts as finished as long as another item completed. The output lists them

@@ -59,8 +59,8 @@ pub use model::{
 };
 pub use recovery::{recover_all, recover_pending_promotions, RecoveryReport};
 pub use runner::{
-    ensure_plan_item, ensure_reviewed_plan_item, run_to_completion, RunOutcome, RunnerConfig,
-    WorkProgress,
+    ensure_plan_item, ensure_reviewed_plan_item, run_to_completion, NoticeReason, RunOutcome,
+    RunnerConfig, WorkProgress,
 };
 pub use scheduler::{decide, Decision};
 pub use state::{PlanShape, RemainingUsage, UsageTotals, WorkState};

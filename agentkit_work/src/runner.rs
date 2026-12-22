@@ -91,6 +91,33 @@ pub enum WorkProgress {
     },
     /// Hinweis, den der Nutzer sehen soll (z. B. fehlendes `work_submit`).
     Note(String),
+    /// The run cannot finish without a person. Reported once per call of
+    /// `run_to_completion` for the same state, after it is in the journal.
+    NeedsPerson {
+        reason: NoticeReason,
+        /// The items concerned; empty when the state is not about single items.
+        items: Vec<WorkItemId>,
+        /// One line for a person.
+        text: String,
+    },
+}
+
+/// Why a run needs a person ([`WorkProgress::NeedsPerson`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeReason {
+    AwaitingApproval,
+    Blocked,
+    Budget,
+}
+
+impl NoticeReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NoticeReason::AwaitingApproval => "awaiting_approval",
+            NoticeReason::Blocked => "blocked",
+            NoticeReason::Budget => "budget",
+        }
+    }
 }
 
 /// Konfiguration eines Laufs.
@@ -349,6 +376,10 @@ pub fn run_to_completion(
     // The due time of the retry backoff last announced, so a waiting run
     // prints one note per wait, not one per poll.
     let mut announced_backoff: Option<u64> = None;
+    // Items whose wait for a person was reported (`WorkProgress::NeedsPerson`).
+    // They stay in that state for the whole call: `work approve` and
+    // `work reject` need the lock this run holds.
+    let mut announced_waiting: Vec<WorkItemId> = Vec::new();
 
     std::thread::scope(|scope| loop {
         apply_control_request(&mut control, &mut stop, on_progress);
@@ -375,6 +406,26 @@ pub fn run_to_completion(
                 decided_at_ms,
             )),
         };
+
+        let mut waiting = awaiting_human(&snapshot, run_id);
+        if let (Some(Decision::AwaitingVerification(ids)), 0) = (&decision, in_flight) {
+            // Everything the run stops for, whatever its policy.
+            for id in ids {
+                if !waiting.contains(id) {
+                    waiting.push(id.clone());
+                }
+            }
+        }
+        waiting.retain(|id| !announced_waiting.contains(id));
+        if !waiting.is_empty() {
+            waiting.sort_by_key(|id| id_order(id));
+            announced_waiting.extend(waiting.iter().cloned());
+            on_progress(WorkProgress::NeedsPerson {
+                reason: NoticeReason::AwaitingApproval,
+                text: format!("Run {run_id} waits for approval of {}.", waiting.join(", ")),
+                items: waiting,
+            });
+        }
 
         if let (Some(Decision::Run(item_id)), Some(slot)) = (&decision, free_slots.last().copied())
         {
@@ -588,7 +639,8 @@ pub fn run_to_completion(
             Decision::BudgetExhausted(msg) => {
                 // Pausiert, nicht abgeschlossen: der Nutzer kann das Budget
                 // erhöhen und den Lauf fortsetzen.
-                return finish_run(
+                let text = format!("Run {run_id} stopped at a budget: {msg}.");
+                let outcome = finish_run(
                     store,
                     WorkEvent::RunPaused {
                         run: run_id.to_string(),
@@ -599,10 +651,16 @@ pub fn run_to_completion(
                     completed,
                     failed,
                     attempts_started,
-                );
+                )?;
+                on_progress(WorkProgress::NeedsPerson {
+                    reason: NoticeReason::Budget,
+                    items: Vec::new(),
+                    text,
+                });
+                return Ok(outcome);
             }
-            Decision::Blocked(_ids) => {
-                return finish_run(
+            Decision::Blocked(items) => {
+                let outcome = finish_run(
                     store,
                     WorkEvent::RunCompleted {
                         run: run_id.to_string(),
@@ -613,7 +671,9 @@ pub fn run_to_completion(
                     completed,
                     failed,
                     attempts_started,
-                );
+                )?;
+                on_progress(blocked_notice(&snapshot, run_id, items));
+                return Ok(outcome);
             }
             Decision::AwaitingVerification(ids) => {
                 // Nicht blockiert, nicht fertig — der Lauf hält an, bis eine
@@ -681,7 +741,7 @@ pub fn run_to_completion(
                 // kann sich das nie von selbst auflösen. Ohne diese Bremse
                 // träfe die Schleife endlos dieselbe Entscheidung und das CLI
                 // hinge.
-                return finish_run(
+                let outcome = finish_run(
                     store,
                     WorkEvent::RunPaused {
                         run: run_id.to_string(),
@@ -692,10 +752,51 @@ pub fn run_to_completion(
                     completed,
                     failed,
                     attempts_started,
-                );
+                )?;
+                on_progress(blocked_notice(&snapshot, run_id, Vec::new()));
+                return Ok(outcome);
             }
         }
     })
+}
+
+/// The items of the run that only `work approve` or `work reject` moves on.
+fn awaiting_human(state: &WorkState, run_id: &str) -> Vec<WorkItemId> {
+    state
+        .items
+        .values()
+        .filter(|it| {
+            it.run_id == run_id
+                && it.status == WorkItemStatus::AwaitingVerification
+                && it.verification_policy == VerificationPolicy::HumanApproval
+        })
+        .map(|it| it.id.clone())
+        .collect()
+}
+
+/// `stuck` are the items that cannot go on. The failed items, usually the
+/// cause, are added: they are what a person has to look at.
+fn blocked_notice(state: &WorkState, run_id: &str, stuck: Vec<WorkItemId>) -> WorkProgress {
+    let mut items = stuck;
+    for it in state.items.values() {
+        if it.run_id == run_id && it.status == WorkItemStatus::Failed && !items.contains(&it.id) {
+            items.push(it.id.clone());
+        }
+    }
+    items.sort_by_key(|id| id_order(id));
+    let text = if items.is_empty() {
+        format!("Run {run_id} is blocked: no item can run.")
+    } else {
+        format!(
+            "Run {run_id} is blocked: failed or unable to go on: {}.",
+            items.join(", ")
+        )
+    };
+    WorkProgress::NeedsPerson {
+        reason: NoticeReason::Blocked,
+        items,
+        text,
+    }
 }
 
 /// Longest single sleep while a run waits out a retry backoff with nothing
