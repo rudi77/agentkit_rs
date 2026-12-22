@@ -17,9 +17,13 @@
     auflösbar, keine Probe).
 
 .PARAMETER Endpoint
-    Hostname des Endpunkts (keine URL). Ohne Angabe wird AZURE_OPENAI_ENDPOINT,
-    sonst OPENAI_BASE_URL aus `agentkit config show` gelesen; für andere
-    Anbieter den Host angeben. Gemessen wird immer Port 443.
+    Hostname des Endpunkts (keine URL). Ohne Angabe werden Host und Port aus
+    AZURE_OPENAI_ENDPOINT, sonst aus OPENAI_BASE_URL in `agentkit config show`
+    gelesen; für andere Anbieter den Host angeben.
+
+.PARAMETER Port
+    Port des Endpunkts (Default: der aus der URL, sonst 443). Das Kontrollziel
+    wird immer auf Port 443 gemessen.
 
 .PARAMETER Minutes
     Dauer der Messung (Default: 2).
@@ -30,6 +34,7 @@
 [CmdletBinding()]
 param(
     [string]$Endpoint,
+    [int]$Port = 0,
     [double]$Minutes = 2,
     [string]$Control = '1.1.1.1'
 )
@@ -49,8 +54,11 @@ if (-not $Endpoint) {
     }
     $line = $line | Select-Object -First 1
     if (-not $line) { throw 'Kein Endpunkt in `agentkit config show`: -Endpoint HOST angeben.' }
-    $Endpoint = ([uri]$line.Matches[0].Groups[1].Value).Host
+    $url = [uri]$line.Matches[0].Groups[1].Value
+    $Endpoint = $url.Host
+    if (-not $Port) { $Port = $url.Port }
 }
+if (-not $Port) { $Port = 443 }
 
 # Eine IPv4-Adresse oder $null — ein nicht auflösbarer Name ist ein Befund,
 # kein Abbruch mit einer .NET-Ausnahme.
@@ -64,7 +72,8 @@ function Resolve-Ip($name) {
 }
 
 $targets = [ordered]@{ 'endpunkt' = (Resolve-Ip $Endpoint); 'kontrolle' = (Resolve-Ip $Control) }
-"Endpunkt  $Endpoint -> $($targets['endpunkt'])"
+$ports = @{ 'endpunkt' = $Port; 'kontrolle' = 443 }
+"Endpunkt  ${Endpoint}:$Port -> $($targets['endpunkt'])"
 "Kontrolle $Control -> $($targets['kontrolle'])"
 foreach ($k in $targets.Keys) {
     if (-not $targets[$k]) {
@@ -83,7 +92,7 @@ while ((Get-Date) -lt $end) {
     $line = Get-Date -Format 'HH:mm:ss'
     $tries = foreach ($k in $targets.Keys) {
         $client = [System.Net.Sockets.TcpClient]::new()
-        [pscustomobject]@{ k = $k; c = $client; t = $client.ConnectAsync($targets[$k], 443) }
+        [pscustomobject]@{ k = $k; c = $client; t = $client.ConnectAsync($targets[$k], $ports[$k]) }
     }
     Start-Sleep -Seconds 3
     $bad = $false

@@ -39,7 +39,7 @@ pub(super) fn run_mcp_serve(
     };
     let expose = take_flag("--expose-tools");
     let publish = take_flag("--expose-skills");
-    let mut args = start::args_aus_argv(&rest, command);
+    let mut args = start::args_aus_argv(&rest, command, |_| ());
     reject_image_flag(&args);
     // Installed skills belong to the delegated agent. Only explicitly
     // selected roots may be read directly by a client.
@@ -184,7 +184,7 @@ pub(super) fn run_acp(rest: &[String], command: Option<&serde_json::Value>) -> s
         return Ok(());
     }
 
-    let mut args = start::args_aus_argv(&rest, command);
+    let mut args = start::args_aus_argv(&rest, command, |_| ());
     reject_image_flag(&args);
     start::resolve_swarm(&mut args);
     // Erst prüfen, dann bauen: ein Server ohne Wurzel oder Port soll nicht

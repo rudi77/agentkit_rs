@@ -187,8 +187,10 @@ runs:
         # stdout ist kein Terminal: dort landet nur die Antwort, die Spur des
         # Agenten geht auf stderr und damit ins Job-Log. stdin wird
         # geschlossen, sonst wartet agentkit auf Kontext aus der Pipe.
-        agentkit "${args[@]}" -- "$PROMPT" < /dev/null > "$result"
-        code=$?
+        # The runner starts bash with `-e`: a plain failing call would end the
+        # step before the outputs are written.
+        code=0
+        agentkit "${args[@]}" -- "$PROMPT" < /dev/null > "$result" || code=$?
         echo "exit-code=$code" >> "$GITHUB_OUTPUT"
         delim="AGENTKIT_$(date +%s%N)"
         { echo "result<<$delim"; cat "$result"; echo; echo "$delim"; } >> "$GITHUB_OUTPUT"

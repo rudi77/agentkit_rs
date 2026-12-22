@@ -262,7 +262,7 @@ fn main() -> std::io::Result<()> {
         return run_acp(&argv[1..], command.as_ref());
     }
 
-    let mut args = start::args_aus_argv(&argv, command.as_ref());
+    let mut args = start::args_aus_argv(&argv, command.as_ref(), start::remove_old_usage_file);
     // `-q` als Erstes: ab hier soll keine Zeile mehr auf stderr landen.
     if args.quiet {
         silence_stderr();

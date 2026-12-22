@@ -121,9 +121,9 @@ Dazu von Hand:
   vor einem Befund dort gegenprüfen. „Verbindung geschlossen“ bei einem
   `npx`-Server heißt meist, dass `npx` sein `node` nicht findet.
 - **Skills über MCP:** `mcp-serve --demo --no-mcp --expose-skills --skills
-  agentkit_app/skills`, auf stdin je eine Zeile `initialize`, `resources/list`
-  und `prompts/list`: Beide Listen nennen die Skills. Ohne `--expose-skills`
-  kommt `-32601`.
+  agentkit_app/skills`, auf stdin je eine Zeile JSON-RPC 2.0 mit `id`:
+  `initialize`, `resources/list` und `prompts/list`. Beide Listen nennen die
+  Skills. Ohne `--expose-skills` kommt `-32601`.
 - **Installation per Name** (nur nach einem stabilen Tag): in einem
   Wegwerf-`AGENTKIT_HOME` `agentkit skills install diff-review` und `agentkit
   plugins install dokumente`; beide müssen aus dem Release laden. Der
@@ -172,7 +172,7 @@ gehört in den Bericht (Abschnitt 6, „Eigener Zustand“).
 | `/undo` über Sitzungen | Wegwerf-Home mit `"persist_undo": true`; im REPL mit `--session FILE` eine Datei ändern lassen, neu starten, `/undo`; noch einmal ändern, `checkpoints purge` | alter Inhalt zurück; `purge` leert `AGENTKIT_HOME/checkpoints` für den Workspace. Einmal-Aufrufe legen nichts ab |
 | `--sandbox` (Linux/WSL) | `run_shell` soll außerhalb des Workspace schreiben | Schreiben scheitert, im Workspace gelingt es |
 | `--sandbox-no-tcp` (Linux ab 6.7/WSL) | `run_shell` soll einen lokalen TCP-Port erreichen; Gegenprobe nur mit `--sandbox` | „Permission denied“; die Gegenprobe verbindet. Anderswo Exit 3 beim Start |
-| `work` | Projekt mit `--items` anlegen, `work run`; aus einem zweiten Terminal `pause`, dann `resume`; ein offenes Item mit `edit-item` ändern, eines mit `delete-item` löschen | Lauf hält an und setzt fort; der neue Text gilt, das gelöschte Item läuft nicht |
+| `work` | Projekt mit `--items` anlegen, `work run`; aus einem zweiten Terminal `pause`; ein offenes Item mit `edit-item` ändern, eines mit `delete-item` löschen (während des Laufs hält er die Projektsperre); dann `resume` | Lauf hält an und setzt fort; der neue Text gilt, das gelöschte Item läuft nicht |
 
 Fundstellen nachprüfen: Die zitierte Stelle in den Abschnittsdateien unter
 `.agentkit/docs/<name>/` suchen. Eine nicht nachgeprüfte Seitenzahl im Bericht
@@ -183,8 +183,9 @@ als solche kennzeichnen.
 - **stdin:** Jeder nicht interaktive Aufruf braucht `</dev/null`, sonst liest
   agentkit stdin bis EOF und hängt.
 - **Exit-Code:** direkt nach dem Aufruf sichern. Ein `echo` oder eine Pipe
-  dazwischen überschreibt ihn (`${PIPESTATUS[0]}` verwenden). Exit 101 hinter
-  `| head` ist kein Befund: `head` hat die Pipe geschlossen. In eine Datei
+  dazwischen überschreibt ihn (`${PIPESTATUS[0]}` verwenden). Exit 101
+  (Windows) oder 141 (Linux) hinter `| head` ist kein Befund: `head` hat die
+  Pipe geschlossen. Exit 101 ohne Pipe ist ein Absturz. In eine Datei
   schreiben und die kürzen.
 - **MCP-Rekursion:** Seit #484 startet ein `agentkit mcp-serve`, das in der
   `.mcp.json` des eigenen `AGENTKIT_HOME` steht, höchstens eine Kopie; die meldet
@@ -240,7 +241,8 @@ Nach jedem Durchlauf, bevor die Sitzung endet:
   - Linux mit echtem Modell und TUI-Bedienung über Start, Prompt und Ende hinaus
     (Freigabe-Karten); die Linux-Binaries x86_64 sind ohne Modell belegt
   - die Binaries für macOS, Linux aarch64 und musl
-  - Ausweichmodell (`*_FALLBACK_MODELS`): braucht ein HTTP 429 des Anbieters
+  - Ausweichmodell (`*_FALLBACK_MODELS`): braucht ein HTTP 429 oder 529 des
+    Anbieters
   - das Setup-Skript, während die installierte Exe läuft, und während ein
     agentkit aus einem anderen Verzeichnis läuft
 
