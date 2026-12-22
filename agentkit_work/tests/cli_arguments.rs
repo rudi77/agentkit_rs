@@ -1,5 +1,5 @@
 //! What the work CLI refuses before it touches a project: project IDs that
-//! lead out of the work root (#393).
+//! lead out of the work root (#393) and options without their value (#394).
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -70,8 +70,7 @@ fn create(root: &Path, title: &str) -> String {
     let dir = root.to_str().unwrap();
     let (code, out, err, _) = run_cli(&[
         "create",
-        "--title",
-        title,
+        &format!("--title={title}"),
         "--objective",
         "Synthetic project.",
         "--dir",
@@ -155,4 +154,65 @@ fn every_id_that_create_assigns_can_be_opened() {
         let (code, _, err, _) = run_cli(&["status", &id, "--dir", root]);
         assert_eq!(code, ExitCode::Success, "{id} stderr: {err}");
     }
+}
+
+/// A forgotten value must not swallow the switch behind it: `--dry-run` would
+/// be lost and the run would start with writing tools.
+#[test]
+fn run_and_resume_refuse_a_missing_option_value_before_the_project_opens() {
+    let tmp = TempDir::new("missing_value");
+    let root = tmp.0.to_str().unwrap();
+    let id = create(&tmp.0, "Demo");
+    let before = journal(&tmp.0.join(&id));
+    for verb in ["run", "resume"] {
+        for option in [
+            "--format",
+            "--max-steps",
+            "--parallel",
+            "--strategy",
+            "--mode",
+            "--provider",
+            "-w",
+        ] {
+            let argv = [verb, &id, "--dir", root, option, "--dry-run"];
+            let (code, out, err, llm_calls) = run_cli(&argv);
+            assert_eq!(code, ExitCode::GeneralError, "{argv:?}");
+            assert!(out.is_empty(), "{argv:?} stdout: {out}");
+            assert!(
+                err.contains(&format!("Missing value for '{option}'")),
+                "{argv:?} stderr: {err}"
+            );
+            assert_eq!(llm_calls, 0, "{argv:?} started an executor");
+        }
+    }
+    assert_eq!(before, journal(&tmp.0.join(&id)));
+}
+
+#[test]
+fn other_subcommands_refuse_a_missing_option_value_too() {
+    for argv in [
+        &["create", "--title", "--objective", "Goal"][..],
+        &["reject", "W-1", "-p", "demo", "--reason", "--swarm"],
+        &["status", "demo", "--format", "--dir"],
+        &["list", "--dir"],
+    ] {
+        let (code, out, err, _) = run_cli(argv);
+        assert_eq!(code, ExitCode::GeneralError, "{argv:?}");
+        assert!(out.is_empty(), "{argv:?} stdout: {out}");
+        assert!(err.contains("Missing value"), "{argv:?} stderr: {err}");
+    }
+}
+
+/// The attached form is explicit, so the value may start with a dash.
+#[test]
+fn an_attached_value_may_start_with_a_dash() {
+    let tmp = TempDir::new("attached_value");
+    let dir = format!("--dir={}", tmp.0.display());
+    let (code, out, err, _) = run_cli(&["create", "--title=--no-graph", "--objective=-a=b", &dir]);
+    assert_eq!(code, ExitCode::Success, "stderr: {err}");
+    assert_eq!(out.trim(), "no-graph");
+    let state = agentkit_work::WorkStore::open_read_only(tmp.0.join("no-graph")).unwrap();
+    let project = state.project.unwrap();
+    assert_eq!(project.title, "--no-graph");
+    assert_eq!(project.objective, "-a=b");
 }

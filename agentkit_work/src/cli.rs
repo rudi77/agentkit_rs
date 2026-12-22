@@ -4,8 +4,8 @@
 //! damit `agentkit_app` (Schritt 7) nur noch Argumente durchreicht und ein
 //! dünnes Wiring-Crate bleibt. Argument-Parsing ist handgeschrieben, im
 //! selben Stil wie `Args::parse` in `agentkit_app/src/bin/agentkit/args.rs`:
-//! `--flag=wert` wird in zwei Tokens aufgespalten, danach ein einfacher
-//! Werte-/Schalter-/Positionsargument-Scan je Unterkommando.
+//! ein einfacher Werte-/Schalter-/Positionsargument-Scan je Unterkommando
+//! (`parse_flags`).
 //!
 //! Stream-Kontrakt (bindend, siehe `agent_framework_rs/CLAUDE.md` §„The
 //! executable as a Unix filter"): **stdout** trägt bei `--format json` GENAU
@@ -137,17 +137,16 @@ pub fn dispatch_with_io(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> ExitCode {
-    let norm = normalize(argv);
-    if norm.is_empty() {
+    if argv.is_empty() {
         let _ = writeln!(err, "[FEHLER] Kein Unterkommando angegeben.\n{HELP_TEXT}");
         return ExitCode::GeneralError;
     }
-    if norm[0] == "-h" || norm[0] == "--help" {
+    if argv[0] == "-h" || argv[0] == "--help" {
         let _ = write!(out, "{HELP_TEXT}");
         return ExitCode::Success;
     }
-    let rest = &norm[1..];
-    match norm[0].as_str() {
+    let rest = &argv[1..];
+    match argv[0].as_str() {
         "create" => cmd_create(rest, out, err),
         "list" => cmd_list(rest, out, err),
         // 'resume' ist ein Alias von 'run' — 'run' erholt sich ohnehin immer
@@ -183,6 +182,9 @@ agentkit work <unterkommando> [optionen]
 Persistente Arbeits-Runtime: zerlegt ein Vorhaben in Work Items und arbeitet
 sie ab. Der Zustand überlebt den Prozess (Journal unter
 <workspace>/.agentkit/work/<projekt-id>/work.jsonl).
+
+A value that starts with '-' needs the form '--option=VALUE', e.g.
+'--reason=-1 is wrong'. As a separate token it counts as a missing value.
 
 Unterkommandos:
   create --title T --objective O [-w DIR] [--dir DIR]
@@ -437,24 +439,6 @@ Unterkommandos:
 
 // ---------------------------------------------------------------- Parsing
 
-/// Bereitet `argv` fürs Parsen vor: `--flag=wert` wird zu den zwei Tokens
-/// `--flag`, `wert` (nur Lang-Optionen) — dasselbe Muster wie
-/// `normalize_args` im Haupt-Binary.
-fn normalize(argv: &[String]) -> Vec<String> {
-    let mut out = Vec::with_capacity(argv.len());
-    for a in argv {
-        if a.starts_with("--") && a.len() > 2 {
-            if let Some((k, v)) = a.split_once('=') {
-                out.push(k.to_string());
-                out.push(v.to_string());
-                continue;
-            }
-        }
-        out.push(a.clone());
-    }
-    out
-}
-
 /// Ergebnis eines handgeschriebenen Flag-Scans: Werte-Flags (`--flag WERT`),
 /// Schalter (alles andere, das mit `-` beginnt) und Positionsargumente.
 ///
@@ -538,6 +522,11 @@ pub fn takes_value(name: &str) -> bool {
 /// `--` beendet die Options-Erkennung (GNU/POSIX): alles danach ist
 /// Positionsargument, auch wenn es mit `-` beginnt — dieselbe Konvention wie
 /// bei `normalize_args` im Haupt-Binary.
+///
+/// A value is the next token or attached with `=` (long options only). The
+/// next token must not start with `-`: a forgotten value would swallow the
+/// switch behind it, and `run <id> --format --dry-run` would run with writing
+/// tools (#394). An attached value is taken as it is.
 fn parse_flags(
     cmd: &str,
     args: &[String],
@@ -563,29 +552,42 @@ fn parse_flags(
             literal = true;
             continue;
         }
-        if value_flags.contains(&a.as_str()) {
-            // A missing value must never swallow cleanup's --dry-run switch,
-            // even if a repeated option would overwrite the bogus value.
-            let Some(v) = it
-                .next()
-                .filter(|v| cmd != "cleanup" || (!v.trim().is_empty() && !v.starts_with('-')))
-            else {
-                return Err(format!("Missing value for '{a}' in 'work {cmd}'."));
+        let (name, attached) = match a.split_once('=') {
+            Some((name, v)) if name.len() > 2 && name.starts_with("--") => (name, Some(v)),
+            _ => (a.as_str(), None),
+        };
+        if value_flags.contains(&name) {
+            let value = attached.or_else(|| {
+                it.next()
+                    .map(String::as_str)
+                    .filter(|v| !v.starts_with('-'))
+            });
+            let Some(v) = value.filter(|v| cmd != "cleanup" || !v.trim().is_empty()) else {
+                let hint = if name.starts_with("--") {
+                    format!(" A value that starts with '-' needs the form '{name}=VALUE'.")
+                } else {
+                    String::new()
+                };
+                return Err(format!("Missing value for '{name}' in 'work {cmd}'.{hint}"));
             };
             if cmd == "cleanup"
-                && a == "--format"
+                && name == "--format"
                 && !v.eq_ignore_ascii_case("json")
                 && !v.eq_ignore_ascii_case("text")
             {
                 return Err("Expected 'json' or 'text' for 'work cleanup --format'.".into());
             }
-            values.insert(a.clone(), v.clone());
-            all_values.entry(a.clone()).or_default().push(v.clone());
-        } else if switch_flags.contains(&a.as_str()) {
-            switches.insert(a.clone());
+            values.insert(name.to_string(), v.to_string());
+            all_values
+                .entry(name.to_string())
+                .or_default()
+                .push(v.to_string());
+        } else if switch_flags.contains(&name) {
+            switches.insert(name.to_string());
+            positionals.extend(attached.map(str::to_string));
         } else if a.starts_with('-') && a.len() > 1 {
             return Err(format!(
-                "unbekanntes Flag '{a}' bei 'work {cmd}' — siehe 'agentkit work --help'."
+                "unbekanntes Flag '{name}' bei 'work {cmd}' — siehe 'agentkit work --help'."
             ));
         } else {
             positionals.push(a.clone());
