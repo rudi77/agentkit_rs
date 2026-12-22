@@ -354,6 +354,37 @@ pub fn url_for_display(url: &str) -> String {
     format!("{}{}{}", p.scheme, p.host_port, p.path)
 }
 
+/// What a provider's rate limit applies to: scheme, host, port, path, query
+/// and model. Credentials in the authority and the API version (a path segment
+/// such as `v1`, or `api-version` in the query) do not make it another one.
+#[cfg(feature = "openai")]
+pub(crate) fn rate_limit_key(url: &str, model: &str) -> String {
+    let parts = split_url(url);
+    let is_version = |segment: &&str| {
+        segment
+            .strip_prefix('v')
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    let path: Vec<&str> = parts.path.split('/').filter(|s| !is_version(s)).collect();
+    let url = url.split('#').next().unwrap_or(url);
+    let query = url.split_once('?').map_or("", |(_, query)| query);
+    let query: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            let name = pair.split('=').next().unwrap_or("");
+            !name.is_empty() && !name.eq_ignore_ascii_case("api-version")
+        })
+        .collect();
+    serde_json::json!([
+        parts.scheme.to_ascii_lowercase(),
+        parts.host_port.to_ascii_lowercase(),
+        path,
+        query,
+        model
+    ])
+    .to_string()
+}
+
 /// Zeigt die URL auf diesen Rechner (`localhost`, `127.0.0.1`, `::1`)?
 fn ist_lokal(url: &str) -> bool {
     let parts = split_url(url);

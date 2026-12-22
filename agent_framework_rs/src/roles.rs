@@ -201,17 +201,15 @@ pub fn builtin_roles() -> Vec<AgentRole> {
 
 // ----------------------------------------------- Custom-Rollen aus Markdown
 
-/// Claude-Code-Toolnamen, für die es in agentkit bewusst KEIN Gegenstück gibt —
-/// sie fallen bei der Übersetzung weg (kleingeschrieben, der Vergleich läuft über
-/// `to_lowercase`).
+/// Claude Code tool names that deliberately have NO counterpart in agentkit.
+/// The translation drops them (lower case, compared through `to_lowercase`).
 ///
-/// `Task` steht hier nicht aus Bequemlichkeit: Sub-Agenten bekommen per Invariante
-/// nie das `task`-Tool (genau eine Delegationsebene tief, siehe Modul-Doc-Comment
-/// und `CLAUDE.md`). Ein aus Claude-Code-Rollen-Markdown importiertes `Task` liefe
-/// sonst auf ein Rekursions-Tool hinaus, das es hier gar nicht geben darf. Die
-/// übrigen vier sind schlicht Werkzeuge, die agentkit nicht hat.
-const OHNE_AGENTKIT_GEGENSTUECK: &[&str] =
-    &["task", "todowrite", "webfetch", "websearch", "notebookedit"];
+/// `Task` is not here for convenience: by invariant sub-agents never get the
+/// `task` tool (exactly one level of delegation, see the module doc comment and
+/// `CLAUDE.md`). A `Task` imported from Claude Code role Markdown would otherwise
+/// ask for a recursion tool that must not exist here. The other three are simply
+/// tools agentkit does not have.
+const OHNE_AGENTKIT_GEGENSTUECK: &[&str] = &["task", "todowrite", "websearch", "notebookedit"];
 
 /// Übersetzt einen (bereits kleingeschriebenen) Claude-Code-Toolnamen in agentkits
 /// Namen. `None` = kein bekannter Claude-Code-Name, der Aufrufer lässt ihn dann
@@ -225,6 +223,8 @@ fn translate_tool_name(lower: &str) -> Option<&'static str> {
         "grep" => Some("grep"),
         "glob" => Some("glob_files"),
         "ls" => Some("list_files"),
+        // Grants nothing: the tool is registered only when the run opted in.
+        "webfetch" => Some("web_fetch"),
         _ => None,
     }
 }
@@ -691,6 +691,25 @@ mod tests {
         assert_eq!(names, vec!["read_file"]);
     }
 
+    /// `WebFetch` selects `web_fetch`, but only a run that switched the tool on
+    /// has it. Otherwise the role keeps its other tools.
+    #[test]
+    fn webfetch_maps_to_web_fetch_without_granting_it() {
+        let names = parse_tools_field(Some("Read, WebFetch"));
+        assert_eq!(
+            names,
+            Some(vec!["read_file".to_string(), "web_fetch".to_string()])
+        );
+
+        let off = build_registry(&CodingTools::new(".", false), names.as_deref());
+        assert_eq!(off.names(), ["read_file"]);
+
+        let on = CodingTools::new(".", false).with_web_fetch(true);
+        let on = build_registry(&on, names.as_deref());
+        assert!(on.has("read_file"));
+        assert_eq!(on.has("web_fetch"), cfg!(feature = "web"));
+    }
+
     /// Regression: das bestehende `read_only`-Sonderwort darf durch die neue
     /// Übersetzung nicht verändert werden.
     #[test]
@@ -708,7 +727,7 @@ mod tests {
     #[test]
     fn parse_tools_field_nur_verworfene_namen_ergeben_leere_auswahl() {
         assert_eq!(
-            parse_tools_field(Some("Task, TodoWrite, WebFetch")),
+            parse_tools_field(Some("Task, TodoWrite, WebSearch")),
             Some(Vec::new())
         );
     }

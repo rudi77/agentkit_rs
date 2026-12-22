@@ -24,7 +24,7 @@ use crate::background::{render_finished, Background, Finished};
 #[cfg(feature = "ctxman")]
 use crate::context::ManagedContext;
 use crate::events::*;
-use crate::llm::{Chunk, ChunkStream, Llm, Message, MeteredReply, Usage};
+use crate::llm::{Chunk, ChunkStream, Llm, Message, MeteredReply, ModelUsage};
 use crate::memory::{
     count_tokens_text, kuerze_mitte, kuerze_tool_call, tool_call_complete, ShortTermMemory,
     TRUNCATE_LIMIT,
@@ -36,7 +36,9 @@ use crate::LongTermMemory;
 pub(crate) use bus_run::BusRun;
 use pruefpflicht::Pruefpflicht;
 use serde_json::{json, Value};
+use std::collections::hash_map::DefaultHasher;
 use std::collections::{BTreeMap, HashMap};
+use std::hash::{Hash, Hasher};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -225,43 +227,94 @@ const COMPACT_PAUSE: usize = 2 * COMPACT_KEEP_LAST;
 /// zeigen, statt den Nutzer minutenlang vor einem stummen Terminal zu lassen.
 const RETRY_AFTER_MAX_MS: u64 = 60_000;
 
-/// Prozessweite Rate-Limit-Sperre: bis wann darf NIEMAND anfragen?
-///
-/// Millisekunden seit [`rate_limit_epoch`]; `0` = keine Sperre.
-///
-/// Warum prozessweit und nicht je Agent: Sub-Agenten (`task`) und
-/// Schwarm-Mitglieder teilen sich EIN `Arc<dyn Llm>` und damit eine
-/// Deployment-Quota. Wartete jeder Agent nur für sich, hämmerten die übrigen
-/// während seiner Wartezeit weiter und hielten das Limit heiß — ein Thundering
-/// Herd, in dem niemand durchkommt. Gemessen: drei Schwarm-Mitglieder bzw. drei
-/// Sub-Agenten, jeder mit eigenem Retry, endeten alle mit "(keine Antwort)" und
-/// verwarfen dabei ihre ganze bereits gelesene Arbeit.
-///
-/// Ein `static` statt eines Feldes auf [`Llm`]: der Trait ist die Naht zu jeder
-/// Provider-Implementierung, ein Zustandsfeld dort müsste durch alle. Praktisch
-/// spricht ein Prozess ohnehin mit einem Deployment.
+/// The rate-limit gate of models without a [`Llm::rate_limit_key`]: until when
+/// may nobody ask? Milliseconds since [`rate_limit_epoch`]; `0` = open.
 static RATE_LIMIT_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+/// The rate-limit gate of one model, shared by everyone in the process who
+/// talks to it.
+///
+/// Why shared and not per agent: sub-agents (`task`) and swarm members use the
+/// same model and thus one quota. If each agent only waited for itself, the
+/// others would keep hammering during its wait and keep the limit hot, a
+/// thundering herd in which nobody gets through. Measured: three swarm members
+/// or three sub-agents, each with its own retry, all ended with
+/// "(keine Antwort)" and lost all the work they had already read.
+///
+/// Why per model and not per process: a fallback model has its own limit and
+/// must not wait for the window of the overloaded one.
+///
+/// A registry here instead of a field on [`Llm`]: two instances for the same
+/// model (an agent and its summary model) must find the same gate.
+enum RateLimitGate {
+    /// All models that name no key.
+    Unnamed,
+    Model(Arc<AtomicU64>),
+}
+
+/// By the hash of the key: an endpoint URL can carry credentials.
+type Gates = HashMap<u64, Arc<AtomicU64>>;
+
+impl RateLimitGate {
+    fn of(key: Option<String>) -> Self {
+        static GATES: Mutex<Option<Gates>> = Mutex::new(None);
+        let Some(key) = key else {
+            return RateLimitGate::Unnamed;
+        };
+        let mut gates = GATES.lock().unwrap_or_else(|e| e.into_inner());
+        RateLimitGate::Model(Self::in_registry(
+            gates.get_or_insert_with(HashMap::new),
+            &key,
+        ))
+    }
+
+    /// Drops the gates that no request holds and whose window is over.
+    fn in_registry(gates: &mut Gates, key: &str) -> Arc<AtomicU64> {
+        let now = rate_limit_epoch().elapsed().as_millis() as u64;
+        gates.retain(|_, gate| Arc::get_mut(gate).map_or(true, |until| *until.get_mut() > now));
+        let mut hash = DefaultHasher::new();
+        key.hash(&mut hash);
+        gates.entry(hash.finish()).or_default().clone()
+    }
+
+    fn until_ms(&self) -> &AtomicU64 {
+        match self {
+            RateLimitGate::Unnamed => &RATE_LIMIT_UNTIL_MS,
+            RateLimitGate::Model(until) => until,
+        }
+    }
+
+    /// The time left until the gate opens, `None` when it is open.
+    fn remaining(&self) -> Option<Duration> {
+        let until = self.until_ms().load(Ordering::SeqCst);
+        if until == 0 {
+            return None;
+        }
+        let now = rate_limit_epoch().elapsed().as_millis() as u64;
+        (until > now).then(|| Duration::from_millis(until - now))
+    }
+
+    /// Closes the gate for `ms` milliseconds. `fetch_max`, so a shorter window
+    /// does not shorten a longer one that is running.
+    fn pause(&self, ms: u64) {
+        let until = rate_limit_epoch().elapsed().as_millis() as u64 + ms;
+        self.until_ms().fetch_max(until, Ordering::SeqCst);
+    }
+}
 
 fn rate_limit_epoch() -> Instant {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     *EPOCH.get_or_init(Instant::now)
 }
 
-/// Restliche Sperrzeit, oder `None` wenn frei.
+#[cfg(test)]
 fn rate_limit_remaining() -> Option<Duration> {
-    let bis = RATE_LIMIT_UNTIL_MS.load(Ordering::SeqCst);
-    if bis == 0 {
-        return None;
-    }
-    let jetzt = rate_limit_epoch().elapsed().as_millis() as u64;
-    (bis > jetzt).then(|| Duration::from_millis(bis - jetzt))
+    RateLimitGate::Unnamed.remaining()
 }
 
-/// Sperrt alle Agenten für `ms` Millisekunden. `fetch_max`, damit eine kürzere
-/// Meldung eine laufende längere Sperre nicht verkürzt.
+#[cfg(test)]
 fn rate_limit_pause(ms: u64) {
-    let bis = rate_limit_epoch().elapsed().as_millis() as u64 + ms;
-    RATE_LIMIT_UNTIL_MS.fetch_max(bis, Ordering::SeqCst);
+    RateLimitGate::Unnamed.pause(ms);
 }
 
 /// Wartet `dauer` ab, prüft dabei im 50-ms-Takt den Stop-Knopf.
@@ -348,15 +401,15 @@ const CONNECT_PAUSE_MAX: Duration = Duration::from_secs(30);
 
 /// Default base pause between retries; doubles per attempt. The agent's
 /// [`Agent::retry_backoff_ms`] starts here, and the providers' non-streaming
-/// `complete()` uses it as is (see `retry_request`).
+/// `complete()` uses it as is (see `retry_request_to`).
 pub(crate) const DEFAULT_RETRY_BACKOFF_MS: u64 = 500;
 
 /// Sends one non-streaming provider request with the retry rules of the stream
 /// path: at most three attempts, only errors [`wiederholbar`] accepts, the
-/// provider's `Retry-After` over the doubled `backoff_ms`, and the process-wide
-/// rate-limit gate before every attempt. The gate is checked again after each
+/// provider's `Retry-After` over the doubled `backoff_ms`, and the rate-limit gate
+/// of the model (`key`, see [`Llm::rate_limit_key`]) before every attempt. The gate is checked again after each
 /// pause: another agent may have received a `Retry-After` meanwhile. A
-/// `Retry-After` this request reports also locks all other agents, as in
+/// `Retry-After` this request reports also locks all others on that model, as in
 /// [`Agent::stream_with_retry`].
 ///
 /// Why in the provider and not in the callers: compaction, fact extraction and
@@ -379,10 +432,12 @@ pub(crate) const DEFAULT_RETRY_BACKOFF_MS: u64 = 500;
 /// callers block anyway and pass no [`Cancel`]. `backoff_ms == 0` = no waiting
 /// at all, like `retry_backoff_ms == 0` (tests).
 #[cfg(feature = "openai")]
-pub(crate) fn retry_request<T>(
+pub(crate) fn retry_request_to<T>(
+    key: Option<String>,
     backoff_ms: u64,
     mut send: impl FnMut() -> Result<T, String>,
 ) -> Result<T, String> {
+    let gate = RateLimitGate::of(key);
     let mut last = String::new();
     for attempt in 0..3u32 {
         if backoff_ms > 0 {
@@ -396,12 +451,12 @@ pub(crate) fn retry_request<T>(
                     None => Duration::from_millis(backoff),
                 };
             }
-            if let Some(rest) = rate_limit_remaining() {
+            if let Some(rest) = gate.remaining() {
                 wait = wait.max(rest);
             }
             std::thread::sleep(wait);
             // Another agent may have closed the gate while this one slept.
-            while let Some(rest) = rate_limit_remaining() {
+            while let Some(rest) = gate.remaining() {
                 std::thread::sleep(rest);
             }
         }
@@ -410,13 +465,19 @@ pub(crate) fn retry_request<T>(
             Err(e) if !wiederholbar(&e) => return Err(e),
             Err(e) => {
                 if let Some(ms) = retry_after_ms(&e).filter(|&ms| ms <= RETRY_AFTER_MAX_MS) {
-                    rate_limit_pause(ms);
+                    gate.pause(ms);
                 }
                 last = e;
             }
         }
     }
     Err(last)
+}
+
+/// [`retry_request_to`] a model without a key.
+#[cfg(all(test, feature = "openai"))]
+fn retry_request<T>(backoff_ms: u64, send: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    retry_request_to(None, backoff_ms, send)
 }
 
 /// Does this error say the request was too big for the model's context window?
@@ -785,18 +846,25 @@ pub struct Agent {
     traced_tally: crate::app::HistoryTally,
     /// How many messages `traced_tally` holds.
     tallied_messages: usize,
-    /// Usage of the agent's own `complete()` calls (compaction of `memory`)
-    /// that is not on the bus yet; see [`Agent::complete_usage_melden`].
-    complete_usage: Vec<Usage>,
+    /// The agent's own `complete()` calls (compaction of `memory`) that are
+    /// not on the bus yet, each with its usage if the provider reported one;
+    /// see [`Agent::report_complete_calls`].
+    complete_calls: Vec<Option<ModelUsage>>,
     pub(crate) prompt_images: crate::PromptImages,
 }
 
-/// Wraps the model for a compaction of `memory` and keeps the usage of every
-/// `complete()` call made through it, so the agent can emit it as
-/// `token_usage`. Streams pass through: their usage already arrives in chunks.
+/// The record of a step that ends before its model call was sent.
+fn model_call_skipped(step: usize) -> AgentEvent {
+    AgentEvent::structured(MODEL_CALL_SKIPPED, json!({ "step": step }), -1, "")
+}
+
+/// Wraps the model for a compaction of `memory` and records every
+/// `complete()` call made through it with its usage, so the agent can emit it
+/// as `model_call` and `token_usage`. Streams pass through: their usage
+/// already arrives in chunks.
 struct UsageMeter<'a> {
     llm: &'a dyn Llm,
-    seen: Mutex<Vec<Usage>>,
+    seen: Mutex<Vec<Option<ModelUsage>>>,
 }
 
 impl<'a> UsageMeter<'a> {
@@ -807,7 +875,7 @@ impl<'a> UsageMeter<'a> {
         }
     }
 
-    fn into_usage(self) -> Vec<Usage> {
+    fn into_calls(self) -> Vec<Option<ModelUsage>> {
         self.seen.into_inner().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -818,12 +886,14 @@ impl Llm for UsageMeter<'_> {
     }
 
     fn complete_with_usage(&self, messages: &[Value], tools: Option<&[Value]>) -> MeteredReply {
-        let (reply, usage) = self.llm.complete_with_usage(messages, tools);
+        let (reply, usage) = crate::llm::complete_labelled(self.llm, messages, tools);
+        let count = usage.as_ref().map(|(_, count)| *count);
         // Also for a failed reply: the provider billed it.
-        if let Some(u) = usage {
-            self.seen.lock().unwrap_or_else(|e| e.into_inner()).push(u);
-        }
-        (reply, usage)
+        self.seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(usage);
+        (reply, count)
     }
 
     fn stream(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<ChunkStream, String> {
@@ -836,6 +906,10 @@ impl Llm for UsageMeter<'_> {
 
     fn cache_identity(&self) -> Option<String> {
         self.llm.cache_identity()
+    }
+
+    fn rate_limit_key(&self) -> Option<String> {
+        self.llm.rate_limit_key()
     }
 }
 
@@ -903,8 +977,8 @@ impl Agent {
         let llm = Arc::clone(&self.llm);
         let meter = UsageMeter::new(llm.as_ref());
         let compacted = self.verlauf().verdichten_jetzt(&meter, hint);
-        // No event sink here: the next run emits it (see `complete_usage`).
-        self.complete_usage.extend(meter.into_usage());
+        // No event sink here: the next run emits it (see `complete_calls`).
+        self.complete_calls.extend(meter.into_calls());
         if compacted {
             self.tools.context_reset();
             // Only unmanaged compaction rewrites the history. With ctxman
@@ -1082,7 +1156,7 @@ impl Agent {
         self.run.inner.input.lock().unwrap().messages = None;
         // Usage of calls after the last step's report (e.g. fact extraction
         // after the final answer) still belongs to this run.
-        self.complete_usage_melden(&mut on_event);
+        self.report_complete_calls(&mut on_event);
         // Wer jetzt noch im Hintergrund läuft, wird nicht mehr gelesen — ein
         // regulär beendeter Lauf hat vorher auf alle gewartet, übrig bleiben nur
         // die eines Abbruchs, Fehlers oder erschöpften Budgets.
@@ -1250,14 +1324,24 @@ impl Agent {
         }
     }
 
-    /// Emits the usage of finished `complete()` calls (compaction, fact
-    /// extraction) as `token_usage`, one event per call — the same event a
-    /// stream emits, so totals and `--usage-file` count both.
-    fn complete_usage_melden<F: FnMut(AgentEvent)>(&mut self, on_event: &mut F) {
-        let mut usage = std::mem::take(&mut self.complete_usage);
-        usage.extend(self.verlauf().take_ctx_usage());
-        for u in usage {
-            on_event(AgentEvent::new(TOKEN_USAGE, EventData::TokenUsage(u)));
+    /// Emits every finished `complete()` call (compaction, fact extraction)
+    /// as a [`MODEL_CALL`] record, so a consumer can count the calls of a
+    /// provider that reports no usage. Reported usage follows as
+    /// `token_usage`, the same event a stream emits, so totals and
+    /// `--usage-file` count both.
+    fn report_complete_calls<F: FnMut(AgentEvent)>(&mut self, on_event: &mut F) {
+        let mut calls = std::mem::take(&mut self.complete_calls);
+        calls.extend(self.verlauf().take_ctx_calls());
+        for usage in calls {
+            on_event(AgentEvent::structured(
+                MODEL_CALL,
+                json!({"usage_reported": usage.is_some()}),
+                -1,
+                "",
+            ));
+            if let Some(u) = usage {
+                on_event(AgentEvent::token_usage(u));
+            }
         }
     }
 
@@ -1271,7 +1355,7 @@ impl Agent {
         let verdichtet = self
             .memory
             .compact_keeping_task(&meter, keep, None, Some(task));
-        self.complete_usage.extend(meter.into_usage());
+        self.complete_calls.extend(meter.into_calls());
         if verdichtet {
             stand.gemessen = 0;
             self.tools.context_reset();
@@ -1339,6 +1423,7 @@ impl Agent {
                         error: format!("ctxman-Render fehlgeschlagen: {e}"),
                     },
                 ));
+                on_event(model_call_skipped(step));
                 return Err(KEINE_ANTWORT.to_string());
             }
         };
@@ -1359,11 +1444,12 @@ impl Agent {
         // Before this step's tools run: what the model saw, and what is gone.
         let left = self.verlauf().take_left_carriers();
         self.tools.step_started(&left);
-        self.complete_usage_melden(on_event);
+        self.report_complete_calls(on_event);
         on_event(self.context_snapshot_event(-1, "", Some(step)));
         // A listener may press stop on that usage (`--token-limit`): then no
         // further billable request goes out.
         if stopped(cancel) {
+            on_event(model_call_skipped(step));
             return Err(self.abbrechen("before the model call".into(), &[], on_event));
         }
 
@@ -1381,7 +1467,7 @@ impl Agent {
             && !stopped(cancel)
             && self.kompaktieren(task, stand)
         {
-            self.complete_usage_melden(on_event);
+            self.report_complete_calls(on_event);
             // The summary is a blocking model call. Stop may have been pressed
             // while it was in flight, before the next request can be sent.
             if stopped(cancel) {
@@ -1462,7 +1548,8 @@ impl Agent {
                 )
                 .map_err(|e| (e, None))
                 .and_then(|s| {
-                    consume_stream(s, &mut stream.started, || stopped(cancel), on_event)
+                    let label = stream.label.as_deref();
+                    consume_stream(label, s, &mut stream.started, || stopped(cancel), on_event)
                         .map_err(|(e, text)| (e, Some(text)))
                 });
             match versuch {
@@ -1471,6 +1558,7 @@ impl Agent {
                     if !stream.started && overloaded(&e) && !stopped(cancel) {
                         if let Some((label, next)) = stream.remaining.next() {
                             stream.model = next.stream_snapshot().unwrap_or(next);
+                            stream.label = Some(label.clone());
                             stream.disconnects = 0;
                             on_event(AgentEvent::structured(
                                 MODEL_FALLBACK,
@@ -1676,9 +1764,9 @@ impl Agent {
     /// backoff (`retry_backoff_ms`, doubled per attempt) against rate limits (429)
     /// and short network blips. A provider `Retry-After` wins over it (see
     /// [`retry_after_ms`]). Waiting happens in small steps so the stop button
-    /// works meanwhile. With `retry_backoff_ms > 0` the process-wide rate-limit
-    /// gate is checked before every attempt and again after each pause, as in
-    /// `retry_request`: another agent may have received a `Retry-After`
+    /// works meanwhile. With `retry_backoff_ms > 0` the rate-limit gate of
+    /// `model` is checked before every attempt and again after each pause, as in
+    /// `retry_request_to`: another agent may have received a `Retry-After`
     /// meanwhile. `retry_backoff_ms == 0` skips all waiting, the gate included.
     ///
     /// With [`Agent::connect_retry_budget`] set, a connect error (see
@@ -1695,6 +1783,7 @@ impl Agent {
         on_event: &mut F,
     ) -> Result<ChunkStream, String> {
         let tools = self.tools.schemas();
+        let gate = RateLimitGate::of(model.rate_limit_key());
         let mut last = "stream fehlgeschlagen".to_string();
         // Attempts used up by a reply from the provider (or a foreign error);
         // connect errors do not count here while the connect budget is on.
@@ -1703,7 +1792,7 @@ impl Agent {
         let mut connect_failures = 0u32;
         while attempt < 3 {
             // `retry_backoff_ms == 0` still means "do not wait at all" - the tests
-            // rely on it, and neither a `Retry-After` nor the process-wide lock
+            // rely on it, and neither a `Retry-After` nor the shared gate
             // may undo it.
             if self.retry_backoff_ms > 0 {
                 // A connect pause replaces the local backoff, but another agent
@@ -1725,12 +1814,11 @@ impl Agent {
                         None => Duration::from_millis(backoff),
                     };
                 }
-                // Die prozessweite Sperre gilt vor JEDEM Versuch, auch dem ersten:
-                // hat ein anderer Agent gerade ein 429 kassiert, wird hier gewartet
-                // statt mitzuhämmern. Das MAXIMUM statt der Summe — beide Zeiten
-                // beschreiben dasselbe Fenster, nacheinander gewartet wäre es
-                // doppelt.
-                if let Some(rest) = rate_limit_remaining() {
+                // The model's gate counts before EVERY attempt, the first
+                // included: if another agent just got a 429 from it, wait here
+                // instead of joining in. The MAXIMUM, not the sum: both times
+                // describe the same window.
+                if let Some(rest) = gate.remaining() {
                     warten = warten.max(rest);
                 }
                 if let Some(since) = after_connect {
@@ -1742,7 +1830,7 @@ impl Agent {
                 // Another agent may have closed the gate while this one slept:
                 // wait again while it is active, same stop button and connect
                 // budget as the pause above.
-                while let Some(mut rest) = rate_limit_remaining() {
+                while let Some(mut rest) = gate.remaining() {
                     if let Some(since) = after_connect {
                         rest = rest.min(self.connect_retry_budget.saturating_sub(since.elapsed()));
                     }
@@ -1765,11 +1853,11 @@ impl Agent {
                 // verzögert nur die Fehlermeldung.
                 Err(e) if !wiederholbar(&e) => return Err(e),
                 Err(e) => {
-                    // Nennt der Provider ein befolgbares Fenster, gilt es für ALLE
-                    // Agenten — sonst laufen die übrigen genau jetzt hinein.
+                    // A window worth waiting for counts for ALL agents on this
+                    // model, or the others would run into it right now.
                     if let Some(ms) = retry_after_ms(&e) {
                         if ms <= RETRY_AFTER_MAX_MS {
-                            rate_limit_pause(ms);
+                            gate.pause(ms);
                         }
                     }
                     if can_switch && overloaded(&e) {
@@ -1960,6 +2048,9 @@ fn inhalt_hash(text: &str) -> u64 {
 /// Emergency compaction changes the prompt, but continues the same answer.
 struct StepStream {
     model: Arc<dyn Llm>,
+    /// Names the usage of `model`: the label of the router, or the one the
+    /// fallback list gives. Fixed with the model, whatever `/model` does.
+    label: Option<String>,
     remaining: std::vec::IntoIter<(String, Arc<dyn Llm>)>,
     started: bool,
     disconnects: u32,
@@ -1970,6 +2061,7 @@ impl StepStream {
         let model = primary.stream_snapshot().unwrap_or_else(|| primary.clone());
         Self {
             remaining: model.stream_fallbacks().into_iter(),
+            label: model.trace_label(),
             model,
             started: false,
             disconnects: 0,
@@ -2113,6 +2205,7 @@ struct Antwort {
 /// A broken stream returns the error and partial text so the caller can retry.
 /// Incomplete calls must never run. A cooperative stop ends the stream normally.
 fn consume_stream<F: FnMut(AgentEvent)>(
+    label: Option<&str>,
     stream: ChunkStream,
     started: &mut bool,
     mut should_stop: impl FnMut() -> bool,
@@ -2146,7 +2239,7 @@ fn consume_stream<F: FnMut(AgentEvent)>(
         truncated |= abgeschnitten;
         if let Some(usage) = usage {
             input_tokens = Some(usage.input_tokens);
-            on_event(AgentEvent::new(TOKEN_USAGE, EventData::TokenUsage(usage)));
+            on_event(AgentEvent::token_usage((label.map(str::to_string), usage)));
         }
         // Shown, never kept: the history holds only the answer. Providers
         // that must see their thinking again keep it in their adapter.
@@ -2383,7 +2476,7 @@ impl AgentBuilder {
             traced_tools: 0,
             traced_tally: Default::default(),
             tallied_messages: 0,
-            complete_usage: Vec::new(),
+            complete_calls: Vec::new(),
             prompt_images: crate::PromptImages::default(),
         }
     }
@@ -2845,6 +2938,23 @@ mod tests {
         let (result, attempts) =
             scripted_request(0, &["HTTP 500: a", "HTTP 502: b", "HTTP 503: c"]);
         assert_eq!((result.unwrap_err().as_str(), attempts), ("HTTP 503: c", 3));
+    }
+
+    /// A gate stays as long as a request holds it or its window runs.
+    #[test]
+    fn the_gate_registry_forgets_finished_models() {
+        let mut gates = Gates::new();
+        let held = RateLimitGate::in_registry(&mut gates, "held");
+        let closed = RateLimitGate::Model(RateLimitGate::in_registry(&mut gates, "closed"));
+        closed.pause(60_000);
+        drop(closed);
+        drop(RateLimitGate::in_registry(&mut gates, "done"));
+
+        let again = RateLimitGate::in_registry(&mut gates, "held");
+        assert!(Arc::ptr_eq(&held, &again));
+        assert_eq!(gates.len(), 2);
+        let closed = RateLimitGate::Model(RateLimitGate::in_registry(&mut gates, "closed"));
+        assert!(closed.remaining().is_some());
     }
 
     /// The gate is shared both ways. Another (simulated) request closes it
