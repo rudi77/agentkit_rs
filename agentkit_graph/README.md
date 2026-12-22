@@ -376,8 +376,8 @@ directory stays, except for files named `index.md` or `log.md`, which the graph 
 itself. Two cases stop a rewrite with an error before it changes anything: a Markdown file
 that cannot be read (it may contain a record that should go), and a file of your own whose
 name a graph document needs. A normal commit also refuses to overwrite such a file.
-When a scope has no documents left, its generated `index.md` and `log.md` go too. One that
-contains any other text, or a link to a file that still exists, stays.
+When a scope has no documents left, its generated `index.md` and `log.md` go too,
+unless you changed them.
 
 **Grenzen, ehrlich benannt:**
 

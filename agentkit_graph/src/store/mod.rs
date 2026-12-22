@@ -465,7 +465,7 @@ impl GraphStore {
         next.set_revision(revision);
         if let Some(root) = &self.path {
             invalidate_stamp(root)?;
-            okf::bundle::rebuild(root, &next)?;
+            okf::bundle::rewrite(root, &current, &next)?;
             writer.stamp = lock::write_stamp(root, revision)?;
         }
         // Die Zähler fallen nie zurück, solange der Prozess lebt: eine gerade
