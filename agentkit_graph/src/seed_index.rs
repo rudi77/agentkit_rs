@@ -1,9 +1,10 @@
 //! Inverted index for seed selection: from a word to the entities that use it.
 //!
-//! Part of every [`crate::GraphIndex`] snapshot and updated with it, so a
-//! query touches only the entities that share a word with the question. The
-//! scores are the ones a scan over all entities would give;
-//! `tests/seed_index.rs` compares both.
+//! Part of every [`crate::GraphIndex`] snapshot and updated with it. A query
+//! reads the text of an entity only to check its aliases, and only if the first
+//! word of one occurs in the question. It still allocates one [`SeedHit`] per
+//! entity of the graph and walks that list once. The scores are the ones a scan
+//! over all texts would give; `tests/seed_index.rs` compares both.
 //!
 //! Every posting sits behind its own `Arc`. A commit that changes the text of
 //! an entity copies the word tables plus the postings of its changed words,
@@ -34,8 +35,9 @@ pub(crate) struct SeedIndex {
 pub(crate) struct SeedHit {
     pub exact: u32,
     pub stems: u32,
-    /// The whole alias occurs in the question.
-    pub alias: bool,
+    /// The first word of an alias occurs in the question, so one of the aliases
+    /// may occur there as a whole.
+    pub alias_start: bool,
 }
 
 /// The words under which one entity is found.
@@ -91,16 +93,9 @@ impl SeedIndex {
         );
     }
 
-    /// Overlap of `question` with every entity, by position. `needle` is the
-    /// normalized question with a space at both ends, so that an alias only
-    /// matches whole words.
-    pub(crate) fn hits(
-        &self,
-        entities: &[Arc<GraphEntity>],
-        question: &TokenSet,
-        needle: &str,
-    ) -> Vec<SeedHit> {
-        let mut hits = vec![SeedHit::default(); entities.len()];
+    /// Overlap of `question` with each of the `entities` entities, by position.
+    pub(crate) fn hits(&self, entities: usize, question: &TokenSet) -> Vec<SeedHit> {
+        let mut hits = vec![SeedHit::default(); entities];
         for pos in positions(&self.exact, &question.exact) {
             hits[pos].exact += 1;
         }
@@ -108,11 +103,7 @@ impl SeedIndex {
             hits[pos].stems += 1;
         }
         for pos in positions(&self.alias_starts, &question.exact) {
-            hits[pos].alias = hits[pos].alias
-                || entities[pos]
-                    .aliases
-                    .iter()
-                    .any(|alias| !alias.is_empty() && needle.contains(&format!(" {alias} ")));
+            hits[pos].alias_start = true;
         }
         hits
     }

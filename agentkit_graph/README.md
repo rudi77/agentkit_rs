@@ -449,8 +449,10 @@ dem agentkit_graph-PRD, weicht aber an mehreren Stellen bewusst davon ab:
   "Parallele Tool-Aufrufe"). No embeddings, the same line as agentkit's `recall`.
 - **An inverted index in memory, not a search engine** (`seed_index`). It maps words,
   stems and the first word of each alias to entities, and yields the same seeds in the
-  same order as scoring every entity; `tests/seed_index.rs` compares both. It belongs to
-  the snapshot and never reaches the disk.
+  same order as scoring the text of every entity; `tests/seed_index.rs` compares both. A
+  query still allocates one small counter record per entity and walks that list once, so
+  its cost grows with the graph, only far more slowly. The index belongs to the snapshot
+  and never reaches the disk.
 - **FNV-1a statt SHA-256** für `content_hash`: Wiedererkennung von Quellen, keine
   Kryptografie — und keine `sha2`-Dependency.
 - **Deutsche Beschriftungen, englische Wire-Werte.** Sprachkonvention des Repos für

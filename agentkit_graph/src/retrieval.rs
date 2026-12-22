@@ -186,18 +186,22 @@ pub fn find_seeds(index: &GraphIndex, view: &GraphView, query: &GraphQuery) -> V
     // a plain substring the alias `c` matched every question with a "c" in it
     // (`frustriert`) and made the entity a seed with +3.0.
     let needle = format!(" {} ", normalize(&query.text));
-    let hits = index.seed_hits(&token_set(&query.text), &needle);
+    let hits = index.seed_hits(&token_set(&query.text));
     let mut scored: Vec<(f32, usize, u64, &EntityId)> = Vec::new();
     for (entity, hit) in index.entities().zip(hits) {
-        let mut score = overlap_score(hit.exact as usize, hit.stems as usize);
-        // The whole name in the question is the strongest hint.
-        if hit.alias {
-            score += 3.0;
-        }
-        if score == 0.0 {
+        // Every exact match is a stem match too.
+        if hit.stems == 0 && !hit.alias_start {
             continue;
         }
-        if let Some(priority) = view.position(entity.layer, &entity.scope) {
+        let Some(priority) = view.position(entity.layer, &entity.scope) else {
+            continue;
+        };
+        let mut score = overlap_score(hit.exact as usize, hit.stems as usize);
+        // The whole name in the question is the strongest hint.
+        if hit.alias_start && contains_alias(&needle, entity) {
+            score += 3.0;
+        }
+        if score > 0.0 {
             scored.push((score, priority, id_order(&entity.id), &entity.id));
         }
     }
@@ -212,6 +216,15 @@ pub fn find_seeds(index: &GraphIndex, view: &GraphView, query: &GraphQuery) -> V
         .take(MAX_AUTO_SEEDS.min(query.max_entities.max(1)))
         .map(|(_, _, _, id)| id.clone())
         .collect()
+}
+
+/// Whether one of the entity's aliases occurs as a whole in `needle`, the
+/// normalized question with a space at both ends.
+fn contains_alias(needle: &str, entity: &GraphEntity) -> bool {
+    entity
+        .aliases
+        .iter()
+        .any(|alias| !alias.is_empty() && needle.contains(&format!(" {alias} ")))
 }
 
 /// Ungerichtete Traversierung um die Seeds herum, gerankt und budgetiert.

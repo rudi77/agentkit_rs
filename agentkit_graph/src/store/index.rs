@@ -139,8 +139,8 @@ impl GraphIndex {
 
     /// What each entity (in the order of [`GraphIndex::entities`]) has in
     /// common with a question, hidden entities included.
-    pub(crate) fn seed_hits(&self, question: &TokenSet, needle: &str) -> Vec<SeedHit> {
-        self.seeds.hits(&self.entities, question, needle)
+    pub(crate) fn seed_hits(&self, question: &TokenSet) -> Vec<SeedHit> {
+        self.seeds.hits(self.entities.len(), question)
     }
 
     /// Entities, deren normalisiertes Alias exakt passt — gefiltert auf die Sicht.

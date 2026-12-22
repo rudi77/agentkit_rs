@@ -242,6 +242,45 @@ fn index_selects_the_same_seeds_as_a_full_scan() {
     assert!(found > 10_000, "only {found} questions found a seed");
 }
 
+/// Entities whose many aliases share their first words, one of them hidden and
+/// one with an alias the question contains as a whole.
+#[test]
+fn many_aliases_with_shared_words_select_the_same_seeds() {
+    let ops: Vec<_> = (0..4)
+        .map(|n| {
+            let mut entity = random_entity(&mut Rng(n + 1), format!("E-{n}"));
+            entity.canonical_name = format!("Hub {n}");
+            entity.aliases = (0..200)
+                .map(|i| format!("first{} second{n}x{i}", i % 50))
+                .collect();
+            let target = targets()[n as usize % 3].clone();
+            entity.layer = target.layer;
+            entity.scope = target.scope;
+            GraphOp::Entity(entity)
+        })
+        .collect();
+    let index = GraphIndex::default().with_ops(&ops, 1);
+    let first_words: Vec<_> = (0..50).map(|i| format!("first{i}")).collect();
+    let first_words = first_words.join(" ");
+    for text in [
+        first_words.clone(),
+        format!("{first_words} second1x49"),
+        format!("{first_words} second2x49"),
+    ] {
+        let query = GraphQuery::text(&text);
+        for view in views() {
+            assert_eq!(
+                find_seeds(&index, &view, &query),
+                scan(&index, &view, &query),
+                "{text:?}"
+            );
+        }
+    }
+    // The whole alias puts E-1 ahead of E-0, which wins the tie without it.
+    let query = GraphQuery::text(&format!("{first_words} second1x49"));
+    assert_eq!(find_seeds(&index, &views()[0], &query)[0], "E-1");
+}
+
 /// An alias can match as a whole although it shares no token with the question:
 /// `İ` lowercases to `i` plus a combining dot, which splits the stored alias
 /// when it is tokenized again.
