@@ -7,13 +7,13 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use agentkit::{new_cancel, AgentEvent};
+use agentkit::{new_cancel, AgentEvent, ExitCode, ToolRegistry};
 use agentkit_work::{
-    recover_all, run_to_completion, AgentExecutor, AgentWorkPackage, ArtifactKind, AttemptStatus,
-    CompletionReason, ExecutorKind, FailureKind, PeerReviewRequest, ProjectStatus, RecoveryReport,
-    RunStatus, RunnerConfig, VerificationPolicy, WorkArtifact, WorkBudget, WorkError, WorkEvent,
-    WorkItem, WorkItemKind, WorkItemStatus, WorkProject, WorkRun, WorkStore, WorkSubmission,
-    WorkToolCtx,
+    dispatch_with_io, recover_all, register_work_tools, run_to_completion, AgentExecutor,
+    AgentWorkPackage, ArtifactKind, AttemptStatus, CompletionReason, ExecutorKind, FailureKind,
+    PeerReviewRequest, ProjectStatus, RecoveryReport, RunStatus, RunnerConfig, VerificationPolicy,
+    WorkArtifact, WorkBudget, WorkCliDeps, WorkError, WorkEvent, WorkItem, WorkItemKind,
+    WorkItemStatus, WorkProject, WorkRun, WorkStore, WorkSubmission, WorkToolCtx,
 };
 
 // ------------------------------------------------------------------ helpers
@@ -40,6 +40,10 @@ struct Project {
 
 impl Project {
     fn new(name: &str) -> Self {
+        Self::with_budget(name, WorkBudget::default())
+    }
+
+    fn with_budget(name: &str, budget: WorkBudget) -> Self {
         static NR: AtomicUsize = AtomicUsize::new(0);
         let nr = NR.fetch_add(1, Ordering::Relaxed);
         let ws = std::env::temp_dir().join(format!(
@@ -59,7 +63,7 @@ impl Project {
                     workspace: ws.to_string_lossy().to_string(),
                     status: ProjectStatus::Active,
                     created_at_ms: 0,
-                    budget: WorkBudget::default(),
+                    budget,
                     git_isolation: true,
                 },
             })
@@ -336,6 +340,119 @@ fn a_rejecting_commit_hook_fails_the_attempt_and_keeps_the_work_for_the_next_run
     project.cleanup();
 }
 
+/// With a free worker slot the failed item must not start again before the
+/// run stops: a second attempt would cost another try and the kept work.
+#[test]
+fn a_failed_commit_starts_no_further_attempt_with_a_free_worker() {
+    let budget = WorkBudget {
+        max_parallel_agents: 2,
+        ..WorkBudget::default()
+    };
+    for _ in 0..5 {
+        let project = Project::with_budget("parallel", budget.clone());
+        project.add("W-1", &[], VerificationPolicy::None);
+        install_hook(&project.ws, "#!/bin/sh\nexit 1\n");
+        let executor = Script::new(vec![write("feature.txt"), write("second.txt")]);
+
+        project.run(&executor).unwrap_err();
+
+        assert_eq!(project.store.snapshot().attempts.len(), 1);
+        assert_eq!(project.store.snapshot().items["W-1"].attempt_count, 1);
+        assert!(project.worktree("W-1").join("feature.txt").exists());
+        project.cleanup();
+    }
+}
+
+/// The journal promises the commit with the success, so the commit has to
+/// come first in it.
+#[test]
+fn the_commit_is_journaled_before_the_success() {
+    let project = Project::new("order");
+    project.add("W-1", &[], VerificationPolicy::None);
+    project
+        .run(&Script::new(vec![write("feature.txt")]))
+        .unwrap();
+
+    let journal = std::fs::read_to_string(project.store.dir().unwrap().join("work.jsonl")).unwrap();
+    let line = |needles: [&str; 2]| {
+        journal
+            .lines()
+            .position(|l| !l.contains("snapshot") && needles.iter().all(|n| l.contains(n)))
+            .unwrap_or_else(|| panic!("{needles:?} in {journal}"))
+    };
+    let commit = line(["artifact_created", "git_commit"]);
+    let success = line(["attempt_finished", "succeeded"]);
+    assert!(commit < success, "{journal}");
+    project.cleanup();
+}
+
+/// A commit on a detached HEAD would never reach the integration.
+#[test]
+fn work_on_a_detached_head_is_no_success() {
+    let project = Project::new("detached");
+    project.add("W-1", &[], VerificationPolicy::None);
+    let executor = Script::new(vec![Box::new(|ws: &Path| {
+        git(ws, &["checkout", "--detach"]);
+        std::fs::write(ws.join("feature.txt"), "x").unwrap();
+        Ok(())
+    })]);
+
+    let err = project.run(&executor).unwrap_err().to_string();
+
+    assert!(
+        err.contains("detached HEAD") && err.contains("work/demo/W-1"),
+        "{err}"
+    );
+    let state = project.store.snapshot();
+    let failure = state.attempts["A-1"].failure.as_ref().unwrap();
+    assert_eq!(failure.kind, FailureKind::CommitFailure);
+    assert_eq!(state.items["W-1"].status, WorkItemStatus::Pending);
+    project.cleanup();
+}
+
+/// A verification command that drops the commit from the branch: the passed
+/// check does not complete the item.
+#[test]
+fn a_check_that_moves_the_branch_does_not_complete_the_item() {
+    let project = Project::new("moved_by_check");
+    let command = "git reset --hard main".to_string();
+    project.add("W-1", &[], VerificationPolicy::AutomatedTests { command });
+
+    let err = project
+        .run(&Script::new(vec![write("feature.txt")]))
+        .unwrap_err()
+        .to_string();
+
+    assert!(err.contains("not in branch"), "{err}");
+    assert_eq!(project.status("W-1"), WorkItemStatus::Pending);
+    project.cleanup();
+}
+
+/// Kept changes are reused only under the ownership rule of every worktree.
+#[test]
+fn kept_changes_on_a_branch_of_another_project_are_not_reused() {
+    let project = Project::new("owner");
+    project.add("W-1", &[], VerificationPolicy::None);
+    let hook = install_hook(&project.ws, "#!/bin/sh\nexit 1\n");
+    project
+        .run(&Script::new(vec![write("feature.txt")]))
+        .unwrap_err();
+    std::fs::remove_file(hook).unwrap();
+    git(
+        &project.ws,
+        &["config", "branch.work/demo/W-1.agentkit-owner", "elsewhere"],
+    );
+
+    let err = project
+        .run(&Script::new(vec![write("second.txt")]))
+        .unwrap_err()
+        .to_string();
+
+    assert!(err.contains("another project directory"), "{err}");
+    assert!(project.worktree("W-1").join("feature.txt").exists());
+    project.cleanup();
+}
+
 // ----------------------------------------------------------------- recovery
 
 fn policies() -> Vec<VerificationPolicy> {
@@ -361,6 +478,8 @@ fn recovery_never_finishes_a_succeeded_attempt_without_its_commit() {
         let project = Project::new("uncommitted");
         project.add("W-1", &[], policy.clone());
         let worktree = project.claim_with_worktree("W-1", "A-1");
+        // The user's Git setting must not hide a new file from the check.
+        git(&project.ws, &["config", "status.showUntrackedFiles", "no"]);
         std::fs::write(worktree.join("feature.txt"), "x").unwrap();
         project.succeed_attempt();
 
@@ -412,6 +531,97 @@ fn recovery_finishes_a_succeeded_attempt_whose_commit_is_on_the_branch() {
         assert_eq!(project.status("W-1"), expected);
         project.cleanup();
     }
+}
+
+/// The approval is journaled, the process dies, and the commit leaves the
+/// branch: an approval of a synchronous check does not replace the work.
+#[test]
+fn recovery_does_not_complete_an_approved_attempt_whose_commit_is_gone() {
+    for policy in policies().into_iter().skip(1) {
+        let project = Project::new("approved");
+        project.add("W-1", &[], policy.clone());
+        let worktree = project.claim_with_worktree("W-1", "A-1");
+        std::fs::write(worktree.join("feature.txt"), "x").unwrap();
+        let commit = project.commit_in(&worktree);
+        project.journal_commit("W-1", &commit);
+        project.succeed_attempt();
+        project.submit_for_verification("W-1");
+        project
+            .store
+            .submit(WorkEvent::VerificationApproved {
+                item: "W-1".into(),
+                attempt: "A-1".into(),
+                by: "check".into(),
+                reason: None,
+                at_ms: 2,
+            })
+            .unwrap();
+        git(&worktree, &["reset", "--hard", "main"]);
+
+        assert_eq!(project.recover().released_items, ["W-1"], "{policy:?}");
+        assert_eq!(project.status("W-1"), WorkItemStatus::Pending);
+        project.cleanup();
+    }
+}
+
+/// A pruned commit is a missing one. A Git command that fails is neither:
+/// recovery reports it and leaves the item as it is.
+#[test]
+fn recovery_tells_a_pruned_commit_from_a_git_error() {
+    let project = Project::new("pruned");
+    project.add("W-1", &[], VerificationPolicy::None);
+    project.claim_with_worktree("W-1", "A-1");
+    project.journal_commit("W-1", &"1".repeat(40));
+    project.succeed_attempt();
+    assert_eq!(project.recover().released_items, ["W-1"]);
+    project.cleanup();
+
+    let project = Project::new("git_error");
+    project.add("W-1", &[], VerificationPolicy::None);
+    let worktree = project.claim_with_worktree("W-1", "A-1");
+    std::fs::write(worktree.join("feature.txt"), "x").unwrap();
+    let commit = project.commit_in(&worktree);
+    project.journal_commit("W-1", &commit);
+    project.succeed_attempt();
+    std::fs::rename(project.ws.join(".git"), project.ws.join("moved")).unwrap();
+    let err = recover_all(&project.store, 5).unwrap_err().to_string();
+    assert!(err.contains("cannot check"), "{err}");
+    assert_eq!(project.status("W-1"), WorkItemStatus::Running);
+    project.cleanup();
+}
+
+/// The process dies while recovery releases the item: the next recovery
+/// finishes the release and still counts no attempt.
+#[test]
+fn a_crash_during_the_release_costs_no_attempt() {
+    let project = Project::new("second_crash");
+    project.add("W-1", &[], VerificationPolicy::None);
+    let worktree = project.claim_with_worktree("W-1", "A-1");
+    std::fs::write(worktree.join("feature.txt"), "x").unwrap();
+    project.succeed_attempt();
+    let copy = project.ws.join(".agentkit/work/copy");
+    std::fs::create_dir_all(&copy).unwrap();
+    project.recover();
+    let journal = std::fs::read_to_string(project.store.dir().unwrap().join("work.jsonl")).unwrap();
+    let released = journal
+        .lines()
+        .position(|l| l.contains("work_item_released"))
+        .unwrap();
+    let before: String = journal.split_inclusive('\n').take(released).collect();
+    std::fs::write(copy.join("work.jsonl"), before).unwrap();
+
+    let store = WorkStore::open(&copy).unwrap();
+    assert_eq!(
+        store.snapshot().items["W-1"].status,
+        WorkItemStatus::Running
+    );
+    recover_all(&store, 6).unwrap();
+
+    let item = store.snapshot().items["W-1"].clone();
+    assert_eq!(item.status, WorkItemStatus::Pending);
+    assert_eq!(item.attempt_count, 0);
+    drop(store);
+    project.cleanup();
 }
 
 #[test]
@@ -516,6 +726,181 @@ fn a_commit_the_journal_does_not_know_is_part_of_the_reviewed_diff() {
         prompts[0]
     );
     drop(prompts);
+    project.cleanup();
+}
+
+/// An agent merges another branch and leaves the commit to the runtime. That
+/// merge is the item's work, so the reviewer of a retry has to see it. Only
+/// the merges of the predecessors stay out.
+#[test]
+fn a_merge_made_by_the_agent_is_part_of_the_reviewed_diff() {
+    let project = Project::new("agent_merge");
+    let side = project.ws.join(".agentkit/side");
+    agentkit_work::git::ensure_worktree(&project.ws.to_string_lossy(), &side, "side", "main")
+        .unwrap();
+    std::fs::write(side.join("side.txt"), "from the side branch\n").unwrap();
+    project.commit_in(&side);
+    project.add("W-1", &[], VerificationPolicy::None);
+    project.add("W-2", &[], VerificationPolicy::None);
+    project.add("W-3", &["W-1", "W-2"], VerificationPolicy::PeerReview);
+    let executor = Script::new(vec![
+        write("first.txt"),
+        write("second.txt"),
+        Box::new(|ws: &Path| {
+            git(ws, &["merge", "--no-commit", "--no-ff", "side"]);
+            Ok(())
+        }),
+        write("third.txt"),
+    ]);
+    executor.verdicts.lock().unwrap().push_back("REJECTED");
+
+    let reason = project.run(&executor).unwrap();
+
+    assert_eq!(reason, CompletionReason::AllItemsDone);
+    let prompts = executor.prompts.lock().unwrap();
+    assert!(
+        prompts[1].contains("+from the side branch"),
+        "{}",
+        prompts[1]
+    );
+    assert!(prompts[1].contains("+content of third.txt"));
+    assert!(!prompts[1].contains("+content of first.txt"));
+    assert!(!prompts[1].contains("+content of second.txt"));
+    drop(prompts);
+    project.cleanup();
+}
+
+// ------------------------------------------------- approval from outside
+
+/// `work approve` runs without a recovery before it, so it checks the work
+/// itself.
+#[test]
+fn approve_refuses_an_item_whose_work_is_not_committed() {
+    let project = Project::new("approve");
+    project.add("W-1", &[], VerificationPolicy::HumanApproval);
+    let worktree = project.claim_with_worktree("W-1", "A-1");
+    project.succeed_attempt();
+    project.submit_for_verification("W-1");
+    std::fs::write(worktree.join("feature.txt"), "x").unwrap();
+    let Project { ws, store } = project;
+    drop(store);
+    let approve = || {
+        let argv: Vec<String> = ["approve", "W-1", "-p", "demo", "-w"]
+            .into_iter()
+            .map(str::to_string)
+            .chain([ws.to_string_lossy().to_string()])
+            .collect();
+        let deps = WorkCliDeps {
+            llm: &|_, _| Err("no model needed".to_string()),
+            approve: Arc::new(|_: &str| false),
+            extra_tools: None,
+            cancel: new_cancel(),
+            graph: None,
+            build_executor: None,
+            system_extra: None,
+            agent_setup: None,
+            protect_paths: Vec::new(),
+            allow_read: Vec::new(),
+            trace: None,
+        };
+        let mut err = Vec::new();
+        let code = dispatch_with_io(&argv, deps, &mut Vec::new(), &mut err);
+        (code, String::from_utf8(err).unwrap())
+    };
+
+    let (code, err) = approve();
+
+    assert_eq!(code, ExitCode::GeneralError);
+    assert!(err.contains("not committed"), "{err}");
+    let dir = ws.join(".agentkit/work/demo");
+    let status = |dir: &Path| WorkStore::open(dir).unwrap().snapshot().items["W-1"].status;
+    assert_eq!(status(&dir), WorkItemStatus::AwaitingVerification);
+
+    std::fs::remove_file(worktree.join("feature.txt")).unwrap();
+    let (code, err) = approve();
+    assert_eq!(code, ExitCode::Success, "{err}");
+    assert_eq!(status(&dir), WorkItemStatus::Completed);
+    std::fs::remove_dir_all(ws).ok();
+}
+
+/// Calls `work_verdict` with an approval as the review item `review`.
+fn approve_as_reviewer(project: &Project, review: &str) -> String {
+    let mut tools = ToolRegistry::new();
+    let ctx = WorkToolCtx {
+        run_id: "R-1".into(),
+        work_item_id: review.into(),
+        attempt_id: "A-9".into(),
+        agent_id: "reviewer".into(),
+        max_attempts: 3,
+        project_id: "demo".into(),
+        repository_revision: None,
+        artifacts_dir: project.ws.join(".agentkit/artifacts"),
+        submission: Arc::new(Mutex::new(None)),
+        gateway: None,
+        verifies: Some("W-1".into()),
+    };
+    register_work_tools(&mut tools, project.store.clone(), ctx);
+    tools
+        .call(
+            "work_verdict",
+            serde_json::json!({"approved": true, "reason": "fine"}),
+        )
+        .unwrap()
+}
+
+fn add_review(project: &Project, id: &str, attempt: &str) {
+    let mut item = project.store.snapshot().items["W-1"].clone();
+    item.id = id.into();
+    item.seq = agentkit_work::id_order(id);
+    item.kind = WorkItemKind::Review;
+    item.status = WorkItemStatus::Pending;
+    item.verification_policy = VerificationPolicy::None;
+    item.verifies = Some("W-1".into());
+    item.description = format!("Prüfe den Versuch '{attempt}' von Work Item 'W-1' (Item W-1).");
+    project
+        .store
+        .submit(WorkEvent::WorkItemCreated { item })
+        .unwrap();
+}
+
+/// Its author item was released and tried again: the first review only knows
+/// the old result, so it can neither approve the new one nor keep it waiting.
+#[test]
+fn a_review_gives_no_verdict_on_a_later_attempt() {
+    let project = Project::new("stale_review");
+    project.add("W-1", &[], VerificationPolicy::IndependentAgent);
+    let worktree = project.claim_with_worktree("W-1", "A-1");
+    std::fs::write(worktree.join("feature.txt"), "x").unwrap();
+    let commit = project.commit_in(&worktree);
+    project.journal_commit("W-1", &commit);
+    project.succeed_attempt();
+    project.submit_for_verification("W-1");
+    add_review(&project, "W-2", "A-0");
+
+    let answer = approve_as_reviewer(&project, "W-2");
+    assert!(answer.contains("earlier attempt"), "{answer}");
+    assert_eq!(project.status("W-1"), WorkItemStatus::AwaitingVerification);
+    // Nobody else reviews the attempt, so recovery releases the item.
+    assert_eq!(project.recover().released_items, ["W-1"]);
+    project.cleanup();
+}
+
+#[test]
+fn a_review_cannot_complete_an_attempt_whose_commit_is_gone() {
+    let project = Project::new("review_lost");
+    project.add("W-1", &[], VerificationPolicy::IndependentAgent);
+    project.claim_with_worktree("W-1", "A-1");
+    project.journal_commit("W-1", &"1".repeat(40));
+    project.succeed_attempt();
+    project.submit_for_verification("W-1");
+    add_review(&project, "W-2", "A-1");
+
+    let answer = approve_as_reviewer(&project, "W-2");
+
+    assert!(answer.contains("No approval recorded"), "{answer}");
+    let item = project.store.snapshot().items["W-1"].clone();
+    assert_eq!(item.status, WorkItemStatus::Pending);
+    assert_eq!(item.attempt_count, 0);
     project.cleanup();
 }
 

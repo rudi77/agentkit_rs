@@ -28,6 +28,7 @@
 
 pub mod cli;
 pub mod control;
+mod delivery;
 pub mod error;
 pub mod event;
 pub mod executor;
