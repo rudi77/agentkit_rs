@@ -4,6 +4,7 @@ use agentkit::{new_cancel, Agent, Chunk, EventData, Llm, Message, SwitchLlm, MOD
 use serde_json::Value;
 use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
 
 type Attempt = Result<Vec<Result<Chunk, String>>, String>;
 
@@ -276,4 +277,60 @@ fn switching_during_backoff_keeps_the_primary_paired_with_its_fallbacks() {
     assert_eq!(backup.calls(), 1);
     assert_eq!(replacement.calls(), 0);
     assert_eq!(agent.run("next task"), "replacement");
+}
+
+/// A model with its own quota.
+struct Limited {
+    key: &'static str,
+    script: Arc<Script>,
+}
+
+impl Llm for Limited {
+    fn complete(&self, m: &[Value], t: Option<&[Value]>) -> Result<Message, String> {
+        self.script.complete(m, t)
+    }
+
+    fn stream(&self, m: &[Value], t: Option<&[Value]>) -> Result<ChunkStream, String> {
+        self.script.stream(m, t)
+    }
+
+    fn stream_fallbacks(&self) -> Vec<(String, Arc<dyn Llm>)> {
+        self.script.stream_fallbacks()
+    }
+
+    fn rate_limit_key(&self) -> Option<String> {
+        Some(self.key.to_string())
+    }
+}
+
+fn limited(key: &'static str, attempts: Vec<Attempt>, models: Vec<Arc<dyn Llm>>) -> Arc<Limited> {
+    Arc::new(Limited {
+        key,
+        script: Script::new(attempts, models),
+    })
+}
+
+fn text(answer: &str) -> Attempt {
+    Ok(vec![Ok(Chunk::text(answer))])
+}
+
+/// A `Retry-After` counts for the model that sent it: the fallback answers at
+/// once, the next request to the primary waits, also from another agent.
+#[test]
+fn a_fallback_does_not_wait_for_the_window_of_the_primary() {
+    let window = Duration::from_millis(1500);
+    let backup = limited("gate-backup", vec![text("from backup")], vec![]);
+    let busy = "HTTP 429 (Rate-Limit), Retry-After: 1.5s: busy".to_string();
+    let primary = limited("gate-primary", vec![Err(busy)], vec![backup]);
+    let build = |model: Arc<dyn Llm>| Agent::builder(model).retry_backoff_ms(1).build();
+
+    let start = Instant::now();
+    let mut first = build(Arc::new(SwitchLlm::new(primary, "primary")));
+    assert_eq!(first.run("task"), "from backup");
+    assert!(start.elapsed() < window / 2, "{:?}", start.elapsed());
+
+    // Another instance of the same model, as a sub-agent may have.
+    let same_model = limited("gate-primary", vec![text("from primary")], vec![]);
+    assert_eq!(build(same_model).run("task"), "from primary");
+    assert!(start.elapsed() >= window, "{:?}", start.elapsed());
 }

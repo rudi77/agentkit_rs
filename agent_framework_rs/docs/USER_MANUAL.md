@@ -130,8 +130,10 @@ and the primary ID are ignored.
 
 Each step starts with the primary. On HTTP 429, HTTP 529 or a provider overload
 or rate-limit error before the first chunk, agentkit tries the next model in
-order. Each model gets its own stream retries. The process-wide rate-limit
-pause still applies. A refusal, invalid request or connection failure does
+order. Each model gets its own stream retries. A `Retry-After` pauses all requests
+to the model that sent it, not those to the next one. The following step starts with
+the primary again and waits for the rest of its pause. If your account puts several
+models under one quota, the next model can be limited as well. A refusal, invalid request or connection failure does
 not trigger a switch.
 
 After the first chunk, retries stay with that model even if agentkit needs

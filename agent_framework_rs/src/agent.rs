@@ -225,43 +225,81 @@ const COMPACT_PAUSE: usize = 2 * COMPACT_KEEP_LAST;
 /// zeigen, statt den Nutzer minutenlang vor einem stummen Terminal zu lassen.
 const RETRY_AFTER_MAX_MS: u64 = 60_000;
 
-/// Prozessweite Rate-Limit-Sperre: bis wann darf NIEMAND anfragen?
-///
-/// Millisekunden seit [`rate_limit_epoch`]; `0` = keine Sperre.
-///
-/// Warum prozessweit und nicht je Agent: Sub-Agenten (`task`) und
-/// Schwarm-Mitglieder teilen sich EIN `Arc<dyn Llm>` und damit eine
-/// Deployment-Quota. Wartete jeder Agent nur für sich, hämmerten die übrigen
-/// während seiner Wartezeit weiter und hielten das Limit heiß — ein Thundering
-/// Herd, in dem niemand durchkommt. Gemessen: drei Schwarm-Mitglieder bzw. drei
-/// Sub-Agenten, jeder mit eigenem Retry, endeten alle mit "(keine Antwort)" und
-/// verwarfen dabei ihre ganze bereits gelesene Arbeit.
-///
-/// Ein `static` statt eines Feldes auf [`Llm`]: der Trait ist die Naht zu jeder
-/// Provider-Implementierung, ein Zustandsfeld dort müsste durch alle. Praktisch
-/// spricht ein Prozess ohnehin mit einem Deployment.
+/// The rate-limit gate of models without a [`Llm::rate_limit_key`]: until when
+/// may nobody ask? Milliseconds since [`rate_limit_epoch`]; `0` = open.
 static RATE_LIMIT_UNTIL_MS: AtomicU64 = AtomicU64::new(0);
+
+/// The rate-limit gate of one model, shared by everyone in the process who
+/// talks to it.
+///
+/// Why shared and not per agent: sub-agents (`task`) and swarm members use the
+/// same model and thus one quota. If each agent only waited for itself, the
+/// others would keep hammering during its wait and keep the limit hot, a
+/// thundering herd in which nobody gets through. Measured: three swarm members
+/// or three sub-agents, each with its own retry, all ended with
+/// "(keine Antwort)" and lost all the work they had already read.
+///
+/// Why per model and not per process: a fallback model has its own limit and
+/// must not wait for the window of the overloaded one.
+///
+/// A registry here instead of a field on [`Llm`]: two instances for the same
+/// model (an agent and its summary model) must find the same gate.
+enum RateLimitGate {
+    /// All models that name no key.
+    Unnamed,
+    Model(Arc<AtomicU64>),
+}
+
+impl RateLimitGate {
+    fn of(key: Option<String>) -> Self {
+        // One entry per model used in this process: a handful, never removed.
+        static GATES: Mutex<Option<HashMap<String, Arc<AtomicU64>>>> = Mutex::new(None);
+        let Some(key) = key else {
+            return RateLimitGate::Unnamed;
+        };
+        let mut gates = GATES.lock().unwrap_or_else(|e| e.into_inner());
+        let gate = gates.get_or_insert_with(HashMap::new).entry(key);
+        RateLimitGate::Model(gate.or_default().clone())
+    }
+
+    fn until_ms(&self) -> &AtomicU64 {
+        match self {
+            RateLimitGate::Unnamed => &RATE_LIMIT_UNTIL_MS,
+            RateLimitGate::Model(until) => until,
+        }
+    }
+
+    /// The time left until the gate opens, `None` when it is open.
+    fn remaining(&self) -> Option<Duration> {
+        let until = self.until_ms().load(Ordering::SeqCst);
+        if until == 0 {
+            return None;
+        }
+        let now = rate_limit_epoch().elapsed().as_millis() as u64;
+        (until > now).then(|| Duration::from_millis(until - now))
+    }
+
+    /// Closes the gate for `ms` milliseconds. `fetch_max`, so a shorter window
+    /// does not shorten a longer one that is running.
+    fn pause(&self, ms: u64) {
+        let until = rate_limit_epoch().elapsed().as_millis() as u64 + ms;
+        self.until_ms().fetch_max(until, Ordering::SeqCst);
+    }
+}
 
 fn rate_limit_epoch() -> Instant {
     static EPOCH: OnceLock<Instant> = OnceLock::new();
     *EPOCH.get_or_init(Instant::now)
 }
 
-/// Restliche Sperrzeit, oder `None` wenn frei.
+#[cfg(test)]
 fn rate_limit_remaining() -> Option<Duration> {
-    let bis = RATE_LIMIT_UNTIL_MS.load(Ordering::SeqCst);
-    if bis == 0 {
-        return None;
-    }
-    let jetzt = rate_limit_epoch().elapsed().as_millis() as u64;
-    (bis > jetzt).then(|| Duration::from_millis(bis - jetzt))
+    RateLimitGate::Unnamed.remaining()
 }
 
-/// Sperrt alle Agenten für `ms` Millisekunden. `fetch_max`, damit eine kürzere
-/// Meldung eine laufende längere Sperre nicht verkürzt.
+#[cfg(test)]
 fn rate_limit_pause(ms: u64) {
-    let bis = rate_limit_epoch().elapsed().as_millis() as u64 + ms;
-    RATE_LIMIT_UNTIL_MS.fetch_max(bis, Ordering::SeqCst);
+    RateLimitGate::Unnamed.pause(ms);
 }
 
 /// Wartet `dauer` ab, prüft dabei im 50-ms-Takt den Stop-Knopf.
@@ -348,15 +386,15 @@ const CONNECT_PAUSE_MAX: Duration = Duration::from_secs(30);
 
 /// Default base pause between retries; doubles per attempt. The agent's
 /// [`Agent::retry_backoff_ms`] starts here, and the providers' non-streaming
-/// `complete()` uses it as is (see `retry_request`).
+/// `complete()` uses it as is (see `retry_request_to`).
 pub(crate) const DEFAULT_RETRY_BACKOFF_MS: u64 = 500;
 
 /// Sends one non-streaming provider request with the retry rules of the stream
 /// path: at most three attempts, only errors [`wiederholbar`] accepts, the
-/// provider's `Retry-After` over the doubled `backoff_ms`, and the process-wide
-/// rate-limit gate before every attempt. The gate is checked again after each
+/// provider's `Retry-After` over the doubled `backoff_ms`, and the rate-limit gate
+/// of the model (`key`, see [`Llm::rate_limit_key`]) before every attempt. The gate is checked again after each
 /// pause: another agent may have received a `Retry-After` meanwhile. A
-/// `Retry-After` this request reports also locks all other agents, as in
+/// `Retry-After` this request reports also locks all others on that model, as in
 /// [`Agent::stream_with_retry`].
 ///
 /// Why in the provider and not in the callers: compaction, fact extraction and
@@ -379,10 +417,12 @@ pub(crate) const DEFAULT_RETRY_BACKOFF_MS: u64 = 500;
 /// callers block anyway and pass no [`Cancel`]. `backoff_ms == 0` = no waiting
 /// at all, like `retry_backoff_ms == 0` (tests).
 #[cfg(feature = "openai")]
-pub(crate) fn retry_request<T>(
+pub(crate) fn retry_request_to<T>(
+    key: Option<String>,
     backoff_ms: u64,
     mut send: impl FnMut() -> Result<T, String>,
 ) -> Result<T, String> {
+    let gate = RateLimitGate::of(key);
     let mut last = String::new();
     for attempt in 0..3u32 {
         if backoff_ms > 0 {
@@ -396,12 +436,12 @@ pub(crate) fn retry_request<T>(
                     None => Duration::from_millis(backoff),
                 };
             }
-            if let Some(rest) = rate_limit_remaining() {
+            if let Some(rest) = gate.remaining() {
                 wait = wait.max(rest);
             }
             std::thread::sleep(wait);
             // Another agent may have closed the gate while this one slept.
-            while let Some(rest) = rate_limit_remaining() {
+            while let Some(rest) = gate.remaining() {
                 std::thread::sleep(rest);
             }
         }
@@ -410,13 +450,19 @@ pub(crate) fn retry_request<T>(
             Err(e) if !wiederholbar(&e) => return Err(e),
             Err(e) => {
                 if let Some(ms) = retry_after_ms(&e).filter(|&ms| ms <= RETRY_AFTER_MAX_MS) {
-                    rate_limit_pause(ms);
+                    gate.pause(ms);
                 }
                 last = e;
             }
         }
     }
     Err(last)
+}
+
+/// [`retry_request_to`] a model without a key.
+#[cfg(all(test, feature = "openai"))]
+fn retry_request<T>(backoff_ms: u64, send: impl FnMut() -> Result<T, String>) -> Result<T, String> {
+    retry_request_to(None, backoff_ms, send)
 }
 
 /// Does this error say the request was too big for the model's context window?
@@ -836,6 +882,10 @@ impl Llm for UsageMeter<'_> {
 
     fn cache_identity(&self) -> Option<String> {
         self.llm.cache_identity()
+    }
+
+    fn rate_limit_key(&self) -> Option<String> {
+        self.llm.rate_limit_key()
     }
 }
 
@@ -1676,9 +1726,9 @@ impl Agent {
     /// backoff (`retry_backoff_ms`, doubled per attempt) against rate limits (429)
     /// and short network blips. A provider `Retry-After` wins over it (see
     /// [`retry_after_ms`]). Waiting happens in small steps so the stop button
-    /// works meanwhile. With `retry_backoff_ms > 0` the process-wide rate-limit
-    /// gate is checked before every attempt and again after each pause, as in
-    /// `retry_request`: another agent may have received a `Retry-After`
+    /// works meanwhile. With `retry_backoff_ms > 0` the rate-limit gate of
+    /// `model` is checked before every attempt and again after each pause, as in
+    /// `retry_request_to`: another agent may have received a `Retry-After`
     /// meanwhile. `retry_backoff_ms == 0` skips all waiting, the gate included.
     ///
     /// With [`Agent::connect_retry_budget`] set, a connect error (see
@@ -1695,6 +1745,7 @@ impl Agent {
         on_event: &mut F,
     ) -> Result<ChunkStream, String> {
         let tools = self.tools.schemas();
+        let gate = RateLimitGate::of(model.rate_limit_key());
         let mut last = "stream fehlgeschlagen".to_string();
         // Attempts used up by a reply from the provider (or a foreign error);
         // connect errors do not count here while the connect budget is on.
@@ -1703,7 +1754,7 @@ impl Agent {
         let mut connect_failures = 0u32;
         while attempt < 3 {
             // `retry_backoff_ms == 0` still means "do not wait at all" - the tests
-            // rely on it, and neither a `Retry-After` nor the process-wide lock
+            // rely on it, and neither a `Retry-After` nor the shared gate
             // may undo it.
             if self.retry_backoff_ms > 0 {
                 // A connect pause replaces the local backoff, but another agent
@@ -1725,12 +1776,11 @@ impl Agent {
                         None => Duration::from_millis(backoff),
                     };
                 }
-                // Die prozessweite Sperre gilt vor JEDEM Versuch, auch dem ersten:
-                // hat ein anderer Agent gerade ein 429 kassiert, wird hier gewartet
-                // statt mitzuhämmern. Das MAXIMUM statt der Summe — beide Zeiten
-                // beschreiben dasselbe Fenster, nacheinander gewartet wäre es
-                // doppelt.
-                if let Some(rest) = rate_limit_remaining() {
+                // The model's gate counts before EVERY attempt, the first
+                // included: if another agent just got a 429 from it, wait here
+                // instead of joining in. The MAXIMUM, not the sum: both times
+                // describe the same window.
+                if let Some(rest) = gate.remaining() {
                     warten = warten.max(rest);
                 }
                 if let Some(since) = after_connect {
@@ -1742,7 +1792,7 @@ impl Agent {
                 // Another agent may have closed the gate while this one slept:
                 // wait again while it is active, same stop button and connect
                 // budget as the pause above.
-                while let Some(mut rest) = rate_limit_remaining() {
+                while let Some(mut rest) = gate.remaining() {
                     if let Some(since) = after_connect {
                         rest = rest.min(self.connect_retry_budget.saturating_sub(since.elapsed()));
                     }
@@ -1765,11 +1815,11 @@ impl Agent {
                 // verzögert nur die Fehlermeldung.
                 Err(e) if !wiederholbar(&e) => return Err(e),
                 Err(e) => {
-                    // Nennt der Provider ein befolgbares Fenster, gilt es für ALLE
-                    // Agenten — sonst laufen die übrigen genau jetzt hinein.
+                    // A window worth waiting for counts for ALL agents on this
+                    // model, or the others would run into it right now.
                     if let Some(ms) = retry_after_ms(&e) {
                         if ms <= RETRY_AFTER_MAX_MS {
-                            rate_limit_pause(ms);
+                            gate.pause(ms);
                         }
                     }
                     if can_switch && overloaded(&e) {

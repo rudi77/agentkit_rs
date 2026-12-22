@@ -239,6 +239,15 @@ pub trait Llm: Send + Sync {
     fn cache_identity(&self) -> Option<String> {
         None
     }
+
+    /// Endpoint plus model or deployment, the unit a provider limits. A
+    /// `Retry-After` makes every request with the same key wait, across all
+    /// agents of the process, and no other. `None` = no own identity: all
+    /// such models share one gate. Only compared, never shown. Wrappers must
+    /// forward it.
+    fn rate_limit_key(&self) -> Option<String> {
+        None
+    }
 }
 
 /// Ein LLM, dessen Ziel sich zur Laufzeit austauschen lässt (`/model NAME`).
@@ -311,6 +320,10 @@ impl Llm for SwitchLlm {
 
     fn cache_identity(&self) -> Option<String> {
         self.aktuell().cache_identity()
+    }
+
+    fn rate_limit_key(&self) -> Option<String> {
+        self.aktuell().rate_limit_key()
     }
 }
 
@@ -1442,14 +1455,20 @@ mod openai {
             (crate::config::url_for_display(&full) != full).then_some(full)
         }
 
+        fn rate_limit_key(&self) -> Option<String> {
+            Some(json!([self.base, self.model]).to_string())
+        }
+
         fn complete(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<Message, String> {
             self.complete_with_usage(messages, tools).0
         }
 
         fn complete_with_usage(&self, messages: &[Value], tools: Option<&[Value]>) -> MeteredReply {
-            let sent = crate::agent::retry_request(crate::agent::DEFAULT_RETRY_BACKOFF_MS, || {
-                self.send(messages, tools, false)
-            });
+            let sent = crate::agent::retry_request_to(
+                self.rate_limit_key(),
+                crate::agent::DEFAULT_RETRY_BACKOFF_MS,
+                || self.send(messages, tools, false),
+            );
             let (resp, wire) = match sent {
                 Ok(sent) => sent,
                 Err(e) => return (Err(e), None),
@@ -2549,6 +2568,24 @@ mod openai {
             let mut chat = OpenAiLlm::openai("k", "m");
             chat.reasoning_summary = Some("auto".into());
             assert!(chat.body(&[], None, true).get("reasoning").is_none());
+        }
+
+        /// The gate follows endpoint and model: options and the wire format do
+        /// not split it, another model or endpoint does.
+        #[test]
+        fn the_rate_limit_key_names_endpoint_and_model() {
+            let key = |llm: OpenAiLlm| llm.rate_limit_key().unwrap();
+            let base = key(OpenAiLlm::openai("k", "m"));
+            assert_eq!(base, key(responses(OpenAiLlm::openai("k", "m"))));
+            assert_ne!(base, key(OpenAiLlm::openai("k", "other")));
+            assert_ne!(
+                base,
+                key(OpenAiLlm::compatible("http://localhost:1/v1", "k", "m"))
+            );
+            let azure = |d| key(OpenAiLlm::azure("https://a.example", "k", d, "v"));
+            assert_ne!(azure("one"), azure("two"));
+            let switch = SwitchLlm::new(Arc::new(OpenAiLlm::openai("k", "m")), "x");
+            assert_eq!(switch.rate_limit_key().unwrap(), base);
         }
     }
 }

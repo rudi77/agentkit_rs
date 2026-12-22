@@ -708,10 +708,10 @@ sonst:
   (`MAX_STREAM_ABRISSE`). Sub-agents and swarm members do not get the budget.
 - **Non-streaming `complete()` retries too** (OpenAI path and `AnthropicLlm`). Compaction,
   fact extraction and graph consolidation each make one blocking `complete()` call. It now
-  follows the stream path's rules (`agent::retry_request`): at most three attempts, only
+  follows the stream path's rules (`agent::retry_request_to`): at most three attempts, only
   errors `agent::wiederholbar` accepts, `Retry-After` over the doubled 500 ms backoff, the
-  process-wide rate-limit gate before every attempt and again after every pause, and a
-  `Retry-After` it receives closes the gate for all agents. No stop button and no connect
+  model's rate-limit gate before every attempt and again after every pause, and a
+  `Retry-After` it receives closes the gate for all agents on that model. No stop button and no connect
   budget: the callers block anyway. One attempt can contain more than one HTTP request,
   because a provider's own fallbacks run inside it (OpenAI path: after a matching 400,
   the request is repeated without reasoning or over the Responses API). A failed budget
@@ -939,7 +939,12 @@ sonst:
   Each step starts with the primary. HTTP 429 or 529 while opening the stream,
   or a first stream error of kind `overloaded`, `overloaded_error`,
   `rate_limit_error` or `rate_limit_exceeded`, advances to the next model.
-  The shared rate-limit gate still applies. Each model gets its own stream
+  A `Retry-After` closes the rate-limit gate of the model that sent it, for all agents
+  of the process; the next model answers at once. The next step starts with the primary
+  again and waits for the rest of its window. The gate is kept per endpoint and model or
+  deployment (`Llm::rate_limit_key`; models without a key share one). If your account puts
+  several models under one quota, the fallback can run into the same limit: it then gets
+  its own 429 and waits for that window. Each model gets its own stream
   retry budget. The last model keeps the usual overload retry policy.
   `SwitchLlm` selects the primary and its alternatives together for the step.
   A call to `set` affects the next step, even if a retry is pending. Any
