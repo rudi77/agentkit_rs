@@ -1800,7 +1800,9 @@ One-shot runs (`-p`) never write checkpoints.
 - Changed files are not overwritten: each stored change remembers what the file looked
   like right after the edit. A `post_tool` hook such as a formatter counts as part of the
   edits it reworks, also in files of earlier changes. A change you save while such a hook
-  runs cannot be told apart from the hook's, so `/undo` can overwrite it. If the file has changed since (by hand, in another
+  runs cannot be told apart from the hook's, so `/undo` can overwrite it. If a tool that changes
+  files on its own (a shell command, an MCP tool) runs at the same time, or two hooks rework the
+  same file at the same time, the rework may not be recorded and `/undo` refuses the change. If the file has changed since (by hand, in another
   session), `/undo` refuses that change and keeps it, instead of overwriting your work;
   `/undo all` stops there. A change whose restore fails also stays.
 - The same limits as in memory: at most 50 entries, at most 1 MiB per file (larger files

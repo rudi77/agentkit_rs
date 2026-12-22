@@ -422,7 +422,7 @@ sonst:
   workspace's directory is not loaded; purge and orphan sweep find directories by it),
   an OS file lock (`File::try_lock`) keeps a second process out. Each entry stores a
   length + FNV-1a fingerprint of the file after the edit; files `post_tool` hooks rework afterwards are
-  recorded again. `/undo` of a stored entry
+  recorded again, whichever tool the hook belongs to (coding, MCP or graph tool). `/undo` of a stored entry
   refuses when the file changed since and removes the entry only after the restore
   worked. In memory nothing of that applies, the behaviour is unchanged. The in-memory
   stack stays the authority: the store follows its pushes, pops and trims, so the limits
