@@ -58,6 +58,9 @@ const DOTENV_GESPERRT: &[&str] = &[
     // Verzeichnis, in dem er startet, kennte es jeder, der dort schreiben darf.
     "AGENTKIT_ACP_TOKEN",
     crate::coding::WEB_FETCH_ENV,
+    // Which MCP servers this process runs in: a project could keep the user's
+    // own servers from starting.
+    crate::mcp::CHAIN_VAR,
     "HOME",
     "USERPROFILE",
     "PATH",
@@ -1633,6 +1636,13 @@ mod tests {
                 "PATH"
             ]
         );
+    }
+
+    /// A project's `.env` cannot keep MCP servers from starting.
+    #[test]
+    fn dotenv_cannot_set_the_mcp_chain() {
+        let (_, gesperrt) = parse_dotenv("AGENTKIT_MCP_CHAIN=0123456789abcdef\n");
+        assert_eq!(gesperrt, ["AGENTKIT_MCP_CHAIN"]);
     }
 
     /// A project's `.env` cannot switch on `web_fetch`.
