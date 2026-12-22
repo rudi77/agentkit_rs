@@ -10,7 +10,7 @@ use serde_json::{json, Value};
 use crate::error::WorkError;
 use crate::event::WorkEvent;
 use crate::model::{
-    id_order, now_ms, ExecutorKind, ProjectStatus, RunStatus, VerificationPolicy, WorkBudget,
+    id_order, now_ms, slug, ExecutorKind, ProjectStatus, RunStatus, VerificationPolicy, WorkBudget,
     WorkItem, WorkItemKind, WorkItemStatus, WorkProject,
 };
 use crate::state::WorkState;
@@ -22,7 +22,7 @@ use super::flags::{
 };
 use super::project::{
     canonical_or_raw, first_run_started, latest_run_id, open_project, report_work_error,
-    unique_project_id, work_root,
+    reserve_project_dir, start_first_run, work_root,
 };
 
 const ITEM_KINDS_HELP: &str =
@@ -125,11 +125,8 @@ pub(super) fn cmd_create(args: &[String], out: &mut dyn Write, err: &mut dyn Wri
     }
 
     let root = work_root(&invoked_workspace, dir_override.as_deref());
-    let project_id = unique_project_id(&root, &title);
-    let dir = root.join(&project_id);
-
-    let project = WorkProject {
-        id: project_id.clone(),
+    let mut project = WorkProject {
+        id: slug(&title),
         title: title.clone(),
         objective: objective.clone(),
         workspace: workspace.clone(),
@@ -138,24 +135,31 @@ pub(super) fn cmd_create(args: &[String], out: &mut dyn Write, err: &mut dyn Wri
         budget,
         git_isolation,
     };
-    let mut events = vec![
-        WorkEvent::ProjectCreated { project },
-        first_run_started(&project_id, &workspace, git_isolation),
+    // Everything is validated on a state in memory first. The ID is preliminary
+    // there: the items do not depend on it.
+    let preliminary = [
+        WorkEvent::ProjectCreated {
+            project: project.clone(),
+        },
+        first_run_started(&project.id, &workspace, git_isolation),
     ];
     let mut planned = WorkState::default();
-    if let Err(e) = events.iter().try_for_each(|event| planned.apply(event)) {
+    let valid = preliminary
+        .iter()
+        .try_for_each(|event| planned.apply(event));
+    if let Err(e) = valid {
         report_work_error(err, &e);
         return ExitCode::GeneralError;
     }
 
-    // Default-Policy für Items OHNE eigene 'verification'-Angabe: mit
-    // '--verify-command' automatisiert geprüft, sonst wie bisher `None`.
+    // For items without their own 'verification'.
     let default_policy = match flags.value(&["--verify-command"]) {
         Some(cmd) if !cmd.trim().is_empty() => VerificationPolicy::AutomatedTests {
             command: cmd.trim().to_string(),
         },
         _ => VerificationPolicy::None,
     };
+    let mut items = Vec::new();
     if let Some(items_path) = flags.value(&["--items"]) {
         match plan_items_file(
             planned,
@@ -164,7 +168,7 @@ pub(super) fn cmd_create(args: &[String], out: &mut dyn Write, err: &mut dyn Wri
             &default_policy,
             "--max-items N",
         ) {
-            Ok(items) => events.extend(items),
+            Ok(planned_items) => items = planned_items,
             Err(msg) => {
                 let _ = writeln!(err, "[ERROR] {msg}");
                 return ExitCode::GeneralError;
@@ -174,11 +178,23 @@ pub(super) fn cmd_create(args: &[String], out: &mut dyn Write, err: &mut dyn Wri
 
     // Only now does the project directory come into being: a refused items file
     // must not leave an empty project that takes the ID from the corrected call.
-    let written = WorkStore::open(&dir).and_then(|store| submit_all(&store, events));
-    if let Err(e) = written {
-        report_work_error(err, &e);
-        return ExitCode::GeneralError;
-    }
+    let written = reserve_project_dir(&root, &title).and_then(|(id, dir)| {
+        project.id = id.clone();
+        let store = WorkStore::open(&dir)?;
+        store.submit(WorkEvent::ProjectCreated { project })?;
+        // The directory can have created the workspace, so the revision is read
+        // (again) here.
+        start_first_run(&store, &id, &workspace, git_isolation)?;
+        submit_all(&store, items)?;
+        Ok((id, dir))
+    });
+    let (project_id, dir) = match written {
+        Ok(created) => created,
+        Err(e) => {
+            report_work_error(err, &e);
+            return ExitCode::GeneralError;
+        }
+    };
 
     match format {
         OutputFormat::Json => {
@@ -344,9 +360,9 @@ fn plan_items_file(
     raise_limit: &str,
 ) -> Result<Vec<WorkEvent>, String> {
     let text =
-        fs::read_to_string(path).map_err(|e| format!("Items-Datei '{path}' nicht lesbar: {e}"))?;
+        fs::read_to_string(path).map_err(|e| format!("cannot read items file '{path}': {e}"))?;
     let entries: Vec<ItemFileEntry> = serde_json::from_str(&text)
-        .map_err(|e| format!("Items-Datei '{path}' ist kein gültiges JSON: {e}"))?;
+        .map_err(|e| format!("items file '{path}' is not valid JSON: {e}"))?;
 
     // Checked for the whole file before the first item: a file that does not
     // fit adds nothing, instead of leaving half of its plan behind.
@@ -371,40 +387,35 @@ fn plan_items_file(
         let position = idx + 1;
         let title = entry.title.trim();
         if title.is_empty() {
-            return Err(format!(
-                "Item Position {position}: title darf nicht leer sein"
-            ));
+            return Err(format!("Item Position {position}: title must not be empty"));
         }
         let title = title.to_string();
         let description = entry.description.trim();
         if description.is_empty() {
             return Err(format!(
-                "Item Position {position} ('{title}'): description darf nicht leer sein"
+                "Item Position {position} ('{title}'): description must not be empty"
             ));
         }
         let description = description.to_string();
         let Some(kind) = parse_item_kind(&entry.kind) else {
             return Err(format!(
-                "Item Position {position} ('{title}'): unbekannte kind '{}' — erlaubt sind: {ITEM_KINDS_HELP}",
+                "Item Position {position} ('{title}'): unknown kind '{}'; allowed: {ITEM_KINDS_HELP}",
                 entry.kind
             ));
         };
-        // 'integration' ist der Laufzeit vorbehalten (Phase 7, automatisches
-        // Merge-Item) — `parse_item_kind` deserialisiert generisch gegen jede
-        // `WorkItemKind`-Variante, ITEM_KINDS_HELP listet den Wert deshalb
-        // bewusst nicht, aber ohne diese zweite Prüfung könnte eine
-        // `--items`-Datei ihn trotzdem angeben.
+        // `parse_item_kind` accepts every `WorkItemKind`, also the one of the
+        // automatic merge item, which ITEM_KINDS_HELP leaves out on purpose.
         if kind == WorkItemKind::Integration {
             return Err(format!(
-                "Item Position {position} ('{title}'): kind 'integration' ist der Laufzeit \
-                 vorbehalten (siehe README-Abschnitt 'Git-Isolation') und kann nicht manuell \
-                 angelegt werden — erlaubt sind: {ITEM_KINDS_HELP}"
+                "Item Position {position} ('{title}'): kind 'integration' is reserved for \
+                 the runtime (README section 'Git-Isolation') and cannot be created by hand; \
+                 allowed: {ITEM_KINDS_HELP}"
             ));
         }
         let priority = entry.priority.unwrap_or(5);
         if priority > 9 {
             return Err(format!(
-                "Item Position {position} ('{title}'): priority muss zwischen 0 und 9 liegen, war {priority}"
+                "Item Position {position} ('{title}'): priority must be between 0 and 9, was {priority}"
             ));
         }
         let verification_policy =
@@ -431,8 +442,8 @@ fn plan_items_file(
             dependencies: entry.depends_on,
             acceptance_criteria: entry.acceptance_criteria,
             verification_policy,
-            // Items aus einer '--items'-Datei sind nie Prüf-Items — die legt
-            // ausschließlich die Laufzeit selbst an (`runner::spawn_review_item`).
+            // Never a review item: only the runtime creates those
+            // (`runner::spawn_review_item`).
             verifies: None,
             claims_promoted: false,
             executor,

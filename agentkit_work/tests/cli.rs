@@ -4778,3 +4778,68 @@ fn create_journals_project_run_and_items_in_order() {
     assert_eq!(item["dependencies"], json!(["W-1"]));
     assert_eq!(item["max_attempts"], 7);
 }
+
+/// Concurrent calls with the same title: each gets its own ID and all items.
+#[test]
+fn concurrent_creates_with_the_same_title_get_different_ids() {
+    let ws = tmp_dir("items_first_concurrent");
+    let entry = |n: u32| json!({"title": format!("T{n}"), "description": "x", "kind": "analysis"});
+    let items: Vec<Value> = (0..20).map(entry).collect();
+    std::fs::write(ws.join("items.json"), json!(items).to_string()).unwrap();
+    let start = std::sync::Barrier::new(8);
+
+    let mut ids: Vec<String> = std::thread::scope(|scope| {
+        let create = || {
+            start.wait();
+            let (code, out, err) = create_with_items(&ws, &[]);
+            assert_eq!(code, ExitCode::Success, "{err}");
+            out.trim().to_string()
+        };
+        let threads: Vec<_> = (0..8).map(|_| scope.spawn(create)).collect();
+        threads.into_iter().map(|t| t.join().unwrap()).collect()
+    });
+
+    ids.sort();
+    ids.dedup();
+    assert_eq!(ids.len(), 8, "{ids:?}");
+    for id in &ids {
+        let dir = ws.join(".agentkit/work").join(id);
+        let state = agentkit_work::WorkStore::open(dir).unwrap().snapshot();
+        assert_eq!(&state.project.as_ref().unwrap().id, id);
+        assert_eq!(&state.runs["R-1"].project_id, id);
+        assert_eq!(state.items.len(), 20, "{id}");
+    }
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+/// `-w` names a subdirectory of a repository that does not exist yet: the run
+/// still records the revision.
+#[test]
+fn create_in_a_new_subdirectory_records_the_base_revision() {
+    let repo = tmp_dir("items_first_revision");
+    let base = agentkit_work::git::init_repo_with_commit(&repo.to_string_lossy());
+    let items = json!([{"title": "First", "description": "x", "kind": "analysis"}]);
+    std::fs::write(repo.join("items.json"), items.to_string()).unwrap();
+    let ws = repo.join("new");
+
+    let (code, _out, err) = run_cli(
+        &args(&[
+            "create",
+            "--title",
+            "Sub",
+            "--objective",
+            "Goal",
+            "-w",
+            &ws.to_string_lossy(),
+            "--items",
+            &repo.join("items.json").to_string_lossy(),
+        ]),
+        deps_stub(),
+    );
+
+    assert_eq!(code, ExitCode::Success, "{err}");
+    let store = agentkit_work::WorkStore::open(ws.join(".agentkit/work/sub")).unwrap();
+    assert_eq!(store.snapshot().runs["R-1"].base_revision, Some(base));
+    drop(store);
+    std::fs::remove_dir_all(&repo).ok();
+}
