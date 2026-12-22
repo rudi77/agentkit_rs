@@ -820,6 +820,8 @@ impl CodingTools {
             if !self.safe(&kandidat).map(|p| p.exists()).unwrap_or(false) {
                 continue;
             }
+            // Quotes around the target do not change it: `> "./work.lock"`.
+            let plain = cmd.replace(['"', '\''], "");
             let quoted = regex_lite_escape(&kandidat);
             // 1) Umleitung/Kopie/In-Place-Edit MIT diesem Pfad als Ziel.
             let ziel_marker = [
@@ -830,10 +832,16 @@ impl CodingTools {
                 format!("tee {quoted}"),
                 format!("tee -a {quoted}"),
             ];
-            if ziel_marker.iter().any(|m| cmd.contains(m.as_str())) {
+            if ziel_marker.iter().any(|m| plain.contains(m.as_str())) {
                 return Some(kandidat);
             }
-            if (cmd.contains("sed -i") || cmd.contains("cp ") || cmd.contains("mv "))
+            // An absolute path that `cp` only reads from is no target.
+            let copies_from = Path::new(&kandidat).has_root()
+                && !cmd.contains("sed -i")
+                && !cmd.contains("mv ")
+                && !ends_a_command(&plain, &kandidat);
+            if !copies_from
+                && (cmd.contains("sed -i") || cmd.contains("cp ") || cmd.contains("mv "))
                 && cmd.contains(&kandidat)
                 && cmd.rfind(&kandidat) > cmd.find("sed -i").or(cmd.find("cp ")).or(cmd.find("mv "))
             {
@@ -864,7 +872,8 @@ impl CodingTools {
     /// as separator, so the same patterns fit on Windows and Linux. The path is
     /// normalised like in [`Self::safe`] first, because the model's spelling
     /// (`sub/../work.jsonl`, an absolute path) does not change which file it
-    /// writes; nor does the case where the file system ignores it.
+    /// writes; nor does the case where the file system ignores it. An existing
+    /// file also counts under its real path, because a write follows links.
     ///
     /// Matched with [`glob_match`], the matcher of `glob_files`. A pattern
     /// without `/` also applies to the bare file name; otherwise one would have
@@ -875,19 +884,36 @@ impl CodingTools {
             return None;
         }
         let ws = &self.inner.workspace;
-        let resolve = |p: &str| normalize(&ws.join(p.replace('\\', "/")));
-        let absolute = |p: &Path| fold_case(&p.to_string_lossy().replace('\\', "/"));
-        let target = resolve(path);
-        let full = absolute(&target);
-        let rel = target.strip_prefix(ws).map_or(full.clone(), absolute);
-        let name = rel.rsplit('/').next().unwrap_or(&rel);
+        // `\` separates only on Windows; elsewhere it is part of a name.
+        let text = |p: &Path| {
+            let text = p.to_string_lossy();
+            fold_case(&if cfg!(windows) {
+                text.replace('\\', "/")
+            } else {
+                text.into_owned()
+            })
+        };
+        let written = normalize(&ws.join(path));
+        let real = kanonisch(&written);
+        let targets = [Some(written), real].into_iter().flatten().map(|target| {
+            let rel = target.strip_prefix(ws).map_or_else(|_| text(&target), text);
+            (
+                without_windows_aliases(&rel),
+                without_windows_aliases(&text(&target)),
+            )
+        });
+        let targets: Vec<(String, String)> = targets.collect();
         self.protected
             .iter()
             .find(|pattern| {
                 let m = fold_case(pattern);
-                glob_match(&m, &rel)
-                    || (!m.contains('/') && glob_match(&m, name))
-                    || glob_match(&absolute(&resolve(pattern)), &full)
+                let full_pattern = text(&normalize(&ws.join(pattern)));
+                targets.iter().any(|(rel, full)| {
+                    let name = rel.rsplit('/').next().unwrap_or(rel);
+                    glob_match(&m, rel)
+                        || (!m.contains('/') && glob_match(&m, name))
+                        || glob_match(&full_pattern, full)
+                })
             })
             .cloned()
     }
@@ -3033,6 +3059,40 @@ einen git-Befehl über run_shell (z. B. 'git config …')."
     )
 }
 
+/// Windows opens `name.`, `name ` and `name::$DATA` as `name`. `path` uses `/`;
+/// the drive (`C:`) stays. Elsewhere these are names of their own.
+fn without_windows_aliases(path: &str) -> String {
+    if !cfg!(windows) {
+        return path.to_string();
+    }
+    let plain = |(i, part): (usize, &str)| {
+        let is_drive = i == 0 && part.len() == 2 && part.ends_with(':');
+        let name = if is_drive {
+            part
+        } else {
+            part.split(':').next().unwrap_or(part)
+        };
+        name.trim_end_matches(['.', ' ']).to_string()
+    };
+    let parts: Vec<String> = path.split('/').enumerate().map(plain).collect();
+    parts.join("/")
+}
+
+/// Is `word` the last argument of a command in `script`, like the destination
+/// of `cp`?
+fn ends_a_command(script: &str, word: &str) -> bool {
+    script.match_indices(word).any(|(i, _)| {
+        let rest = script[i + word.len()..].trim_start_matches(['/', '.']);
+        let own_word =
+            rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || ";|&)".contains(c));
+        let line = rest.split([';', '|', '&', ')', '\n']).next().unwrap_or("");
+        own_word
+            && (line.trim().is_empty()
+                || line.trim_start().starts_with('>')
+                || line.trim_start().starts_with("2>"))
+    })
+}
+
 /// Minimales Escaping für die Marker-Suche: Wir bauen keine Regex, sondern
 /// suchen Teilzeichenketten — es gibt also nichts zu escapen. Die Funktion
 /// existiert als benannte Stelle, falls das je auf echte Muster umgestellt wird.
@@ -3558,8 +3618,12 @@ mod tests {
             "sub/../sub/keep.txt",
             absolute.to_str().unwrap(),
         ];
-        if cfg!(any(windows, target_os = "macos")) {
+        // The file system decides, not the platform.
+        if dir.join("WORK.JSONL").exists() {
             spellings.extend(["WORK.JSONL", "Sub/Keep.TXT"]);
+        }
+        if cfg!(windows) {
+            spellings.extend(["work.jsonl.", "work.jsonl::$DATA", "sub\\keep.txt "]);
         }
         for path in spellings {
             assert!(ct.ist_geschuetzt(path).is_some(), "{path}");
@@ -3573,11 +3637,20 @@ mod tests {
             );
             let shell = path.replace('\\', "/");
             let shell = shell.trim_end_matches("/.");
-            assert!(
-                ct.shell_schreibt_geschuetztes(&format!("echo new > {shell}"))
-                    .is_some(),
-                "shell: {shell}"
-            );
+            // The shell check splits at these, a temp folder may contain them.
+            if shell.contains([' ', '(', ')', ',', ';', '\'']) {
+                continue;
+            }
+            for command in [
+                format!("echo new > {shell}"),
+                format!("echo new > \"{shell}\""),
+                format!("cp other.txt '{shell}'"),
+            ] {
+                assert!(
+                    ct.shell_schreibt_geschuetztes(&command).is_some(),
+                    "shell: {command}"
+                );
+            }
         }
         assert!(ct.ist_geschuetzt("work.control/.").is_some());
         // A detour through a protected folder is not a hit by itself.
@@ -3589,12 +3662,77 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A write follows a link, so the link is as protected as its target.
+    #[test]
+    fn a_link_to_a_protected_file_is_protected() {
+        let dir = temp_ws("protect_link");
+        std::fs::write(dir.join("work.jsonl"), "old").unwrap();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink("work.jsonl", dir.join("alias"));
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file("work.jsonl", dir.join("alias"));
+        if cfg!(windows) && linked.is_err() {
+            return; // Windows allows links only with a special right.
+        }
+        linked.unwrap();
+        let ct = CodingTools::new(dir.to_str().unwrap(), false)
+            .with_protected_paths(vec!["work.jsonl".to_string()]);
+        for result in [
+            ct.write_file("alias", "new").unwrap(),
+            ct.edit_file("alias", "old", "new").unwrap(),
+        ] {
+            assert!(result.starts_with("ERROR:"), "{result}");
+        }
+        assert!(ct.shell_schreibt_geschuetztes("echo x > ./alias").is_some());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("work.jsonl")).unwrap(),
+            "old"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// On Unix `..\keep.txt` is one file name, not a way out of the folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_backslash_is_no_separator_on_unix() {
+        let ct = CodingTools::new(temp_ws("protect_backslash").to_str().unwrap(), false)
+            .with_protected_paths(vec!["tests/**".to_string()]);
+        assert!(ct.ist_geschuetzt("tests/..\\keep.txt").is_some());
+        assert_eq!(ct.ist_geschuetzt("src/..\\tests/x"), None);
+    }
+
+    /// Copying from a protected file by its absolute path stays allowed.
+    #[test]
+    fn an_absolute_copy_source_is_no_write_target() {
+        let dir = temp_ws("protect_copy");
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
+        std::fs::write(dir.join("tests/fixture.txt"), "old").unwrap();
+        let ct = CodingTools::new(dir.to_str().unwrap(), false)
+            .with_protected_paths(vec!["tests/**".to_string()]);
+        let ws = ct.inner.workspace.to_string_lossy().replace('\\', "/");
+        if ws.contains([' ', '(', ')', ',', ';', '\'']) {
+            return; // The heuristic splits such a path.
+        }
+        let refused = |command: String| ct.shell_schreibt_geschuetztes(&command).is_some();
+        assert!(!refused(format!("cp {ws}/tests/fixture.txt scratch.txt")));
+        assert!(!refused(format!(
+            "cp \"{ws}/tests/fixture.txt\" scratch.txt && echo ok"
+        )));
+        assert!(refused(format!("cp scratch.txt {ws}/tests/fixture.txt")));
+        assert!(refused(format!("cp a.txt {ws}/tests/fixture.txt; ls")));
+        assert!(refused(format!("mv {ws}/tests/fixture.txt scratch.txt")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// A pattern may name a file outside the workspace, in an added directory.
     #[test]
     fn protected_patterns_reach_added_directories() {
         let ct = CodingTools::new(temp_ws("protect_outside").to_str().unwrap(), false)
             .with_protected_paths(vec!["../neighbour/**".to_string(), "**/x.lock".to_string()]);
         assert!(ct.ist_geschuetzt("../neighbour/a.txt").is_some());
+        assert!(ct.ist_geschuetzt("../other/../neighbour/a.txt").is_some());
+        let absolute = normalize(&ct.inner.workspace.join("../neighbour/a.txt"));
+        assert!(ct.ist_geschuetzt(absolute.to_str().unwrap()).is_some());
         assert!(ct.ist_geschuetzt("../other/x.lock").is_some());
         assert_eq!(ct.ist_geschuetzt("../other/a.txt"), None);
     }
