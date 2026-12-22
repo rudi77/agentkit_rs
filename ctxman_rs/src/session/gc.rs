@@ -6,7 +6,7 @@ use ulid::Ulid;
 
 use super::ContextSession;
 use crate::compaction::{CompactionRequest, DEFAULT_TEMPLATE_ID};
-use crate::domain::{Region, Segment, SegmentDraft};
+use crate::domain::{reference_hint, Region, Segment, SegmentDraft};
 use crate::error::CtxmanError;
 use crate::events::types;
 use crate::gc::{major, minor, EvictedUnit};
@@ -69,11 +69,11 @@ impl ContextSession {
 
         for (segment_id, blob_ref, summary) in externalizations {
             let key = blob_ref.key.clone();
-            // Token-Basis nach der Externalisierung ist die summary (Render-Ersatz).
-            let tokens = summary
-                .as_deref()
-                .map(|s| self.services.token_counter.count(s))
-                .unwrap_or(0);
+            // Charged from now on: the reference hint rendered in its place.
+            let tokens = self
+                .services
+                .token_counter
+                .count(&reference_hint(segment_id, summary.as_deref()));
             self.segment_mut(segment_id)?
                 .externalize(blob_ref, summary, tokens)?;
             report.externalized.push(segment_id);

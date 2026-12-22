@@ -39,7 +39,7 @@ impl BackgroundShell {
     /// Unix the shell sits in its guard's process group, not in its own.
     fn end_tree(&mut self) {
         self.lifeline.cut();
-        kill_tree(&mut self.child);
+        let _ = kill_tree(&mut self.child);
     }
 
     /// `None` while the process runs. Once it returned `Some` the child is
@@ -109,7 +109,7 @@ impl CodingTools {
     /// `shell_start`: same guardrails and approval as `run_shell`, then spawn
     /// and return the id at once.
     pub(super) fn shell_start(&self, command: &str) -> Result<String, String> {
-        if let Some(refused) = self.shell_vorpruefung(command) {
+        if let Some(refused) = self.shell_vorpruefung("shell_start", command) {
             return Ok(refused);
         }
         let mut shells = self.shells.lock().unwrap();
@@ -420,22 +420,88 @@ mod tests {
         pid
     }
 
-    /// `tasklist` in CSV form: the quoted pid appears only if the process
-    /// exists, whatever the system language. A failed probe counts as alive,
-    /// so it can never make a test pass.
+    /// Asks Windows about this one process; `tasklist` needs the right to
+    /// enumerate all of them, which a restricted session may not have. Only
+    /// "no such pid" and a real exit code mean gone. A probe that cannot tell
+    /// panics, so it neither makes a test pass nor looks like a survivor.
+    ///
+    /// Exit code 259 is also what a running process reports; it counts as
+    /// alive (the grandchildren here never exit with it). A pid reused by
+    /// another process also counts as alive: a false alarm, never a false pass.
     #[cfg(windows)]
     fn grandchild_alive(pid: u32) -> bool {
-        let out = std::process::Command::new("tasklist")
-            .args(["/NH", "/FO", "CSV", "/FI", &format!("PID eq {pid}")])
-            .stdin(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .output();
-        match out {
-            Ok(out) if out.status.success() => {
-                String::from_utf8_lossy(&out.stdout).contains(&format!("\"{pid}\""))
-            }
-            _ => true,
+        use std::ffi::c_void;
+        use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
+
+        const PROCESS_QUERY_LIMITED_INFORMATION: u32 = 0x1000;
+        const ERROR_INVALID_PARAMETER: i32 = 87;
+        const STILL_ACTIVE: u32 = 259;
+
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn OpenProcess(access: u32, inherit: i32, process_id: u32) -> *mut c_void;
+            fn GetExitCodeProcess(process: *mut c_void, exit_code: *mut u32) -> i32;
         }
+
+        // SAFETY: plain call; the result is checked for null and then owned by
+        // exactly one OwnedHandle, which closes it.
+        let process = unsafe {
+            let raw = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if raw.is_null() {
+                let error = std::io::Error::last_os_error();
+                // The documented answer for a pid that does not exist.
+                if error.raw_os_error() == Some(ERROR_INVALID_PARAMETER) {
+                    return false;
+                }
+                panic!("probe failed, state of process {pid} unknown: OpenProcess: {error}");
+            }
+            OwnedHandle::from_raw_handle(raw)
+        };
+        let mut code = 0;
+        // SAFETY: `process` is a valid handle with query access and `code`
+        // outlives the call.
+        if unsafe { GetExitCodeProcess(process.as_raw_handle(), &mut code) } == 0 {
+            let error = std::io::Error::last_os_error();
+            panic!("probe failed, state of process {pid} unknown: GetExitCodeProcess: {error}");
+        }
+        code == STILL_ACTIVE
+    }
+
+    /// The probe tells a running process from an ended one, also while a
+    /// handle (`child`) still keeps the ended one's pid in use. It cannot take
+    /// the right to enumerate processes away, so it does not show why
+    /// `tasklist` was replaced.
+    #[cfg(windows)]
+    #[test]
+    fn the_grandchild_probe_tells_running_from_ended() {
+        /// A failing assertion must not leave the process behind.
+        struct EndOnDrop(std::process::Child);
+        impl Drop for EndOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let mut child = EndOnDrop(
+            std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Start-Sleep 60",
+                ])
+                .stdin(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let pid = child.0.id();
+        assert!(grandchild_alive(pid), "running");
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
+        assert!(!grandchild_alive(pid), "ended, handle still open");
+        drop(child);
+        assert!(ends_soon(pid), "ended, pid released");
     }
 
     /// A killed orphan may stay a zombie until init reaps it; that counts as
@@ -530,7 +596,7 @@ mod tests {
                 .env(HELPER_WORKSPACE, workspace("forced"))
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
+                .stderr(std::process::Stdio::inherit())
                 .spawn()
                 .unwrap(),
         );
