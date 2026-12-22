@@ -4,12 +4,18 @@
 use super::args::{exit_usage_error, Args};
 use super::aufbau::{apply_reasoning_effort, apply_wire_api, use_configured_model};
 use super::terminal::eprintln;
+use std::io::IsTerminal;
 
 /// Kommandozeile (samt Profil eines eigenen Befehls) → fertige [`Args`], mit
 /// Reasoning-Effort und Leitungsformat in der Umgebung und aufgelöstem
 /// Modell-Eintrag aus der Config. Was danach kommt (`-q`, Graph-Wahl, Hooks),
-/// unterscheidet sich je Einstieg und bleibt beim Aufrufer.
-pub(super) fn args_aus_argv(argv: &[String], command: Option<&serde_json::Value>) -> Args {
+/// unterscheidet sich je Einstieg und bleibt beim Aufrufer. `on_refusal` runs
+/// before the process ends because of an entry in config.json.
+pub(super) fn args_aus_argv(
+    argv: &[String],
+    command: Option<&serde_json::Value>,
+    on_refusal: impl FnOnce(&Args),
+) -> Args {
     let mut args = Args::parse_with(argv, command);
     apply_reasoning_effort(&args);
     apply_wire_api(&args);
@@ -18,9 +24,35 @@ pub(super) fn args_aus_argv(argv: &[String], command: Option<&serde_json::Value>
     // the same mistake as an unknown `--provider`.
     match agentkit::demo::parse_provider(&args.provider) {
         Ok(provider) => args.provider = provider,
-        Err(e) => exit_usage_error(&format!("models in config.json: {e}")),
+        Err(e) => {
+            on_refusal(&args);
+            exit_usage_error(&format!("models in config.json: {e}"))
+        }
     }
     args
+}
+
+/// The `--usage-file` of an earlier run must not count as that of this one: if
+/// this run is refused or ends before it writes, there is none. So this comes
+/// before the checks of the configuration. A command line that cannot be read
+/// starts no run and leaves the file.
+pub(super) fn remove_old_usage_file(args: &Args) {
+    if let Some(path) = args.usage_file.as_deref() {
+        if !is_session(args, std::io::stdin().is_terminal()) {
+            let _ = std::fs::remove_file(path);
+        }
+    }
+}
+
+/// Does this start open the REPL or the TUI? They write no usage file. Known
+/// before stdin is read: without a terminal it is a one-shot run or a refusal.
+fn is_session(args: &Args, stdin_is_tty: bool) -> bool {
+    let has_task = args.print_mode
+        || args.each
+        || !args.prompt.trim().is_empty()
+        || !args.files.is_empty()
+        || !args.images.is_empty();
+    args.repl || args.tui || (stdin_is_tty && !has_task)
 }
 
 /// Ends the process (exit 1) because the knowledge graph cannot be opened. For
@@ -67,14 +99,9 @@ pub(super) fn graph_oeffnen_oder_beenden(
 pub(super) fn resolve_swarm(args: &mut Args) {
     // The provider check needs the model, e.g. the Azure deployment.
     super::apply_model_override(args);
-    // The TUI has no tool selection; it always builds the full set.
-    let selected = args.tui
-        || args.tools.as_deref().map_or(true, |list| {
-            agentkit::parse_tools_field(Some(list))
-                .is_some_and(|names| names.iter().any(|n| n == "swarm"))
-        });
-    let registered =
-        selected && super::aufbau::swarm_active(args) && !super::aufbau::selects_demo(args);
+    let registered = swarm_selected(args)
+        && super::aufbau::swarm_active(args)
+        && !super::aufbau::selects_demo(args);
     args.swarm = Some(registered);
     if registered {
         args.swarm_limits = agentkit_app::configured_swarm_limits().unwrap_or_else(|e| {
@@ -84,6 +111,15 @@ pub(super) fn resolve_swarm(args: &mut Args) {
     }
 }
 
+/// Does the tool selection leave `swarm` in? `--tools` counts in every frontend,
+/// the TUI included.
+fn swarm_selected(args: &Args) -> bool {
+    args.tools.as_deref().map_or(true, |list| {
+        agentkit::parse_tools_field(Some(list))
+            .is_some_and(|names| names.iter().any(|n| n == "swarm"))
+    })
+}
+
 /// `--graph` in einem Build ohne Feature `graph`: Warnung statt Abbruch.
 #[cfg(not(feature = "graph"))]
 pub(super) fn warne_graph_ohne_feature() {
@@ -91,4 +127,45 @@ pub(super) fn warne_graph_ohne_feature() {
         "[WARN] --graph ignoriert — Binary ohne Feature `graph` gebaut \
          (cargo build --features graph)."
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_a_start_without_a_task_at_a_terminal_is_a_session() {
+        let cases: [(&[&str], bool, bool); 9] = [
+            (&[], true, true),
+            (&[], false, false),
+            (&["hi"], true, false),
+            (&["-p"], true, false),
+            (&["--each"], true, false),
+            (&["-f", "a.txt"], true, false),
+            (&["--image", "a.png"], true, false),
+            (&["--repl", "hi"], false, true),
+            (&["--tui"], true, true),
+        ];
+        for (argv, stdin_is_tty, session) in cases {
+            let argv: Vec<String> = argv.iter().map(|a| a.to_string()).collect();
+            let args = Args::parse(&argv);
+            assert_eq!(is_session(&args, stdin_is_tty), session, "{argv:?}");
+        }
+    }
+
+    #[test]
+    fn the_tools_list_decides_about_the_swarm_in_the_tui_too() {
+        for tui in [false, true] {
+            for (tools, selected) in [
+                (None, true),
+                (Some("read_file, swarm"), true),
+                (Some("read_file, grep"), false),
+            ] {
+                let mut args = Args::parse(&[]);
+                args.tools = tools.map(str::to_string);
+                args.tui = tui;
+                assert_eq!(swarm_selected(&args), selected, "{tools:?}, tui: {tui}");
+            }
+        }
+    }
 }

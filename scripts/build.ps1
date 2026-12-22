@@ -263,7 +263,7 @@ function Invoke-Smoke {
             }
             $wsDir = Join-Path $tmp 'ws'
             New-Item -ItemType Directory -Force -Path $wsDir | Out-Null
-            $replArgs = @('--repl', '-w', $wsDir)
+            $replArgs = @('--repl', '--swarm', '-w', $wsDir)
             if ($HasGraph) { $replArgs += @('--graph', (Join-Path $tmp 'graph')) }
             $out = Invoke-Capture $replArgs -StdIn "/tools`n/exit`n"
 

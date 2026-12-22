@@ -262,7 +262,7 @@ fn main() -> std::io::Result<()> {
         return run_acp(&argv[1..], command.as_ref());
     }
 
-    let mut args = start::args_aus_argv(&argv, command.as_ref());
+    let mut args = start::args_aus_argv(&argv, command.as_ref(), start::remove_old_usage_file);
     // `-q` als Erstes: ab hier soll keine Zeile mehr auf stderr landen.
     if args.quiet {
         silence_stderr();
@@ -278,6 +278,7 @@ fn main() -> std::io::Result<()> {
         );
         std::process::exit(ExitCode::GeneralError.code());
     }
+    start::remove_old_usage_file(&args);
     start::resolve_swarm(&mut args);
     // Die Vertrauensfrage zu einem fremden Projekt-Graphen stellt nur, wer
     // einen Menschen vor sich hat und dessen stdin nicht als Eingabe braucht.
@@ -353,9 +354,6 @@ fn main() -> std::io::Result<()> {
         || !args.images.is_empty();
     if !args.repl && (have_task || args.print_mode || args.each) {
         if let Some(path) = args.usage_file.as_deref() {
-            // The file of an earlier run must not count as that of this one: if
-            // this run ends before it writes, also in a check below, there is none.
-            let _ = std::fs::remove_file(path);
             let _ = USAGE_FILE.set(path.to_string());
         }
         if let Err(e) = check_pipe_flags(&args) {
