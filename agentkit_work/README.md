@@ -474,8 +474,10 @@ pub enum VerificationPolicy {
   + Argumente gesplittet — keine Anführungszeichen-/Escaping-Unterstützung). Exit 0 schließt das
   Item ab; sonst gilt die letzte, gekürzte Ausgabezeile als Grund, und der Versuch wird wie ein
   regulärer fachlicher Fehlschlag behandelt (`attempt_count` steigt, `FailureKind::VerificationFailure`).
-  Ein eigenes Zeitlimit (`VERIFY_COMMAND_TIMEOUT_SECS`, `runner.rs`) schützt vor einem hängenden
-  Kommando.
+  Its own time limit (`VERIFY_COMMAND_TIMEOUT_SECS`, `runner.rs`) guards against a command that
+  hangs. When the command ends, is stopped or times out, everything it started ends with it, so a
+  check cannot leave a background process behind (a Job Object on Windows, a process group on Unix).
+  It inherits stdin; only a terminal is not passed on under Unix.
 - **`IndependentAgent`** (Phase 5b) — nach einem erfolgreichen Versuch legt die Laufzeit AUTOMATISCH
   ein eigenes Prüf-Item an (`runner::spawn_review_item`): Kind `Review`, hohe Priorität (kommt beim
   nächsten Scheduler-Durchlauf sofort dran, da es keine offene Abhängigkeit hat), Rolle `reviewer`
@@ -1256,7 +1258,7 @@ script:
   every open item becomes `Canceled`. A cancel also upgrades a pause or a Ctrl-C that is already
   winding down; a pause never weakens a pending cancel, not even one written at the same moment
   (lines are appended, never overwritten, and `cancel` anywhere in the file wins). A hard error
-  still wins over both.
+  still is the result of the run, but both also stop the attempts that go on after it.
 - **The request stays until the run ends.** The runner reads it without removing it; acting twice
   changes nothing, so no request written in between can get lost.
 - **An item agent cannot write it.** The file exists for the whole run and its name is in the
@@ -1266,10 +1268,12 @@ script:
   it would have, and `work status` shows how. A runner killed without cleanup leaves `work.control`
   next to its stale `work.lock`, and `pause`/`cancel` cannot tell that from a live runner (there
   is no reliable cross-platform "is this PID alive" check, see `--force`): they report the request
-  with exit 0, and their message says what to do if the process is gone. The stop switch does not
-  interrupt a step that waits for something else: an automated verification command runs to its
-  end (at most 300 s), and a shell approval prompt of a run without `-y` waits for its answer in
-  the run's own terminal.
+  with exit 0, and their message says what to do if the process is gone. A running
+  automated verification command is ended with its child processes and gets no verdict, whatever its
+  exit code. After a pause or Ctrl-C the item waits, and the next `work run` releases it for a new
+  attempt without counting the stopped one; after a cancel it is canceled for good. The stop switch
+  does not interrupt a shell approval prompt: in a run without `-y` it waits for its answer in the
+  run's own terminal.
 
 ## Journal format and migration (#303)
 
@@ -1428,7 +1432,7 @@ workspace, not in a shared directory such as `/tmp`, so another job or user with
 cannot hold it and silently skip this one. `timeout` is the backstop: after 6 hours it sends SIGINT
 (a clean stop), and SIGKILL 10 minutes later if the process is still there (then `work.lock` stays
 behind and the next tick fails with an alert). `--foreground` sends the signal to agentkit only,
-not to a verification command it is running, which would otherwise fail and use up an attempt.
+which then ends the commands it started itself, a running verification command included.
 cron has a short `PATH`, hence the full path of the binary. A tick missed while the machine was
 off is not caught up (use `anacron` or a systemd timer for that).
 
@@ -1537,7 +1541,7 @@ register it with the account's credentials (`-User`/`-Password`) and start it on
   laufenden Items liegen; der nächste Versuch übernimmt sie.
 - **`work pause` and `work cancel` reach a live run only through a request.** While a `work run`
   holds the lock they leave a request for it and return at once; the run stops within about half
-  a second plus the rest of each agent's current step, or of a running verification command (see
+  a second plus the rest of each agent's current step; a running verification command ends at once (see
   "Stopping a live run from another process"). A run marked running with no process on it (never
   started, or crashed) is not paused (`work run`/`work resume` starts or continues it); `work cancel` works on it once its stale `work.lock` is gone.
 - **`work cancel`, `work add-items`, `work edit-item`, `work delete-item`.** `cancel` journals

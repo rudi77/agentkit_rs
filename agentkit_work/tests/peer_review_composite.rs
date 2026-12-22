@@ -1229,3 +1229,44 @@ fn items_file_rejects_a_verification_object_with_two_forms() {
     );
     assert_ne!(code, ExitCode::Success, "{err}");
 }
+
+/// #388: a stop during a running verification command ends the command, not
+/// after its own end or its 300 s limit. The attempt costs nothing and gets
+/// no verdict; the next run releases the item.
+#[test]
+fn stop_ends_a_running_verification_command_without_costing_an_attempt() {
+    let ws = tmp_dir("command_cancel");
+    let command = if cfg!(windows) {
+        "ping -n 60 127.0.0.1"
+    } else {
+        "sleep 60"
+    };
+    let store = store_with(VerificationPolicy::AutomatedTests {
+        command: command.to_string(),
+    });
+    let executor = ReviewedExecutor::new(vec![]);
+    let cancel = new_cancel();
+    let flag = cancel.clone();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        flag.store(true, Ordering::SeqCst);
+    });
+
+    let started = std::time::Instant::now();
+    let outcome =
+        run_to_completion(&store, "R-1", &executor, &cfg(&ws), &cancel, &mut |_| {}).unwrap();
+    stopper.join().unwrap();
+
+    assert!(
+        started.elapsed().as_secs() < 30,
+        "the command ran on after the stop"
+    );
+    assert_eq!(outcome.reason, CompletionReason::Canceled);
+    let state = store.snapshot();
+    assert_eq!(state.items["W-1"].attempt_count, 0);
+    assert_eq!(state.attempts["A-1"].verification, None);
+
+    let report = recover_all(&store, agentkit_work::now_ms()).unwrap();
+    assert_eq!(report.released_items, vec!["W-1".to_string()]);
+    std::fs::remove_dir_all(&ws).ok();
+}

@@ -32,7 +32,8 @@ pub(crate) use checkpoint_store::warn_user;
 pub use checkpoint_store::{purge_checkpoints, purge_workspace_checkpoints, sweep_orphans};
 use checkpoint_store::{CheckpointStore, Fingerprint};
 use git_visible::{fold_case, git_visible, GitVisible, Visibility};
-pub(crate) use shells::lifeline::{spawn_tied, Lifeline};
+// Public for crates that run commands of their own (agentkit_work).
+pub use shells::lifeline::{spawn_tied, Lifeline};
 use shells::BackgroundShells;
 
 /// Switches `web_fetch` on for a run: `1` or `true` (see

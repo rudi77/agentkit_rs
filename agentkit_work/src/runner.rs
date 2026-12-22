@@ -319,9 +319,9 @@ pub fn run_to_completion(
     let slots = budget.max_parallel_agents.max(1);
     let mut free_slots: Vec<u32> = (1..=slots).rev().collect();
     let mut in_flight: u32 = 0;
-    // Warum nichts Neues mehr startet. Laufende Versuche enden trotzdem
-    // regulär und werden journalt — bezahlte Arbeit wird nicht weggeworfen.
-    let mut stop: Option<Stop> = None;
+    // Why nothing new starts any more. Running attempts still end regularly
+    // and are journaled: paid work is not thrown away.
+    let mut stop = StopState::new(cancel);
     let (tx, rx) = mpsc::channel::<WorkerMessage>();
     let mut control = ControlListener::start(store.dir());
     // The due time of the retry backoff last announced, so a waiting run
@@ -329,9 +329,9 @@ pub fn run_to_completion(
     let mut announced_backoff: Option<u64> = None;
 
     std::thread::scope(|scope| loop {
-        apply_control_request(&mut control, &mut stop, cancel, on_progress);
-        if stop.is_none() && cancel.load(Ordering::SeqCst) {
-            stop = Some(Stop::Canceled("Lauf durch Stop-Knopf abgebrochen"));
+        apply_control_request(&mut control, &mut stop, on_progress);
+        if cancel.load(Ordering::SeqCst) {
+            stop.record(StopReason::Canceled("run stopped by the stop request"));
         }
 
         let snapshot = store.snapshot();
@@ -340,9 +340,9 @@ pub fn run_to_completion(
         // retry that becomes due between two readings would otherwise be
         // neither started nor waited for.
         let decided_at_ms = now_ms();
-        let decision = match &stop {
-            Some(_) => None,
-            None => Some(scheduler::decide(
+        let decision = match stop.is_stopping() {
+            true => None,
+            false => Some(scheduler::decide(
                 &snapshot,
                 run_id,
                 &budget,
@@ -370,7 +370,7 @@ pub fn run_to_completion(
                 // after `decide`: the next round of `decide` pauses the run.
                 Ok(None) => continue,
                 Err(e) => {
-                    stop = Some(Stop::Failed(e));
+                    stop.fail(e);
                     continue;
                 }
             };
@@ -402,9 +402,7 @@ pub fn run_to_completion(
                 // Lease-Recovery beim nächsten Start gibt das Item frei.
                 in_flight -= 1;
                 free_slots.push(slot);
-                stop = Some(Stop::Failed(WorkError::Io(format!(
-                    "Worker-Thread nicht startbar: {e}"
-                ))));
+                stop.fail(WorkError::Io(format!("worker thread not started: {e}")));
             }
             continue;
         }
@@ -416,7 +414,7 @@ pub fn run_to_completion(
             //
             // An item in its retry backoff that becomes due while others run
             // takes a free slot then, not only after the next attempt ends.
-            let wake_at = if stop.is_none() && !free_slots.is_empty() {
+            let wake_at = if !stop.is_stopping() && !free_slots.is_empty() {
                 scheduler::next_retry_due_ms(&snapshot, run_id, &budget, decided_at_ms)
             } else {
                 None
@@ -433,7 +431,7 @@ pub fn run_to_completion(
                 let message = match rx.recv_timeout(wait) {
                     Ok(message) => message,
                     Err(mpsc::RecvTimeoutError::Timeout) => {
-                        apply_control_request(&mut control, &mut stop, cancel, on_progress);
+                        apply_control_request(&mut control, &mut stop, on_progress);
                         continue;
                     }
                     Err(mpsc::RecvTimeoutError::Disconnected) => {
@@ -444,9 +442,9 @@ pub fn run_to_completion(
                     WorkerMessage::Progress(progress) => {
                         on_progress(progress);
                         if control.due() {
-                            apply_control_request(&mut control, &mut stop, cancel, on_progress);
+                            apply_control_request(&mut control, &mut stop, on_progress);
                         }
-                        let may_start_more = stop.is_none() && !free_slots.is_empty();
+                        let may_start_more = !stop.is_stopping() && !free_slots.is_empty();
                         if may_start_more && store.snapshot().seq != decided_seq {
                             break;
                         }
@@ -469,25 +467,16 @@ pub fn run_to_completion(
                             Ok(AttemptOutcome::FailedRetryable)
                             | Ok(AttemptOutcome::AwaitingVerification) => {}
                             Ok(AttemptOutcome::Interrupted) => {
-                                stop.get_or_insert(Stop::Canceled(
-                                    "Versuch durch Stop-Knopf unterbrochen",
+                                stop.record(StopReason::Canceled(
+                                    "attempt stopped by the stop request",
                                 ));
                             }
-                            // Der ERSTE harte Fehler gewinnt — auch über
-                            // einen Abbruch, der schon vorgemerkt ist.
-                            Err(e) => {
-                                if !matches!(stop, Some(Stop::Failed(_))) {
-                                    stop = Some(Stop::Failed(e));
-                                }
-                            }
+                            // Wins over any stop reason, see `StopState`.
+                            Err(e) => stop.fail(e),
                         }
                         match store.checkpoint() {
                             Ok(seq) => on_progress(WorkProgress::Checkpoint { seq }),
-                            Err(e) => {
-                                if !matches!(stop, Some(Stop::Failed(_))) {
-                                    stop = Some(Stop::Failed(e));
-                                }
-                            }
+                            Err(e) => stop.fail(e),
                         }
                         break;
                     }
@@ -497,9 +486,11 @@ pub fn run_to_completion(
         }
 
         // Ab hier läuft kein Versuch mehr — der Lauf endet oder steht.
-        match stop.take() {
-            Some(Stop::Failed(e)) => return Err(e),
-            Some(Stop::Canceled(reason)) => {
+        if let Some(e) = stop.error.take() {
+            return Err(e);
+        }
+        match stop.reason {
+            Some(StopReason::Canceled(reason)) => {
                 return finish_run(
                     store,
                     WorkEvent::RunPaused {
@@ -513,7 +504,7 @@ pub fn run_to_completion(
                     attempts_started,
                 );
             }
-            Some(Stop::CanceledForGood) => {
+            Some(StopReason::CanceledForGood) => {
                 return finish_run(
                     store,
                     WorkEvent::RunCanceled {
@@ -677,16 +668,66 @@ const BACKOFF_POLL_MS: u64 = 200;
 /// hat. Der Standard für neue Threads ist ein Viertel davon.
 const WORKER_STACK_BYTES: usize = 8 * 1024 * 1024;
 
-/// Warum der Koordinator keine neuen Versuche mehr startet.
-enum Stop {
-    /// Abbruch durch den Nutzer; der Text ist der Grund im `RunPaused`.
+/// Why somebody stopped the run, as opposed to an error.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum StopReason {
+    /// Stopped by the user; the text is the reason in `RunPaused`.
     Canceled(&'static str),
     /// `work cancel` from another process: the run ends with `RunCanceled`
     /// and cannot be resumed.
     CanceledForGood,
-    /// Ein harter Fehler (Konfiguration, Journal, Git) — er wird zurückgegeben,
-    /// sobald die übrigen Versuche beendet sind.
-    Failed(WorkError),
+}
+
+/// The coordinator's one stop state, kept until the run has ended. Error and
+/// reason stand side by side: a hard error only keeps new attempts from
+/// starting, so a stop that comes later must still reach the running ones,
+/// while the error stays the result of the run.
+struct StopState<'a> {
+    /// The stop switch shared with the workers and their executors.
+    cancel: &'a Cancel,
+    reason: Option<StopReason>,
+    /// The FIRST hard error (configuration, journal, Git). Returned once the
+    /// other attempts have ended.
+    error: Option<WorkError>,
+}
+
+impl<'a> StopState<'a> {
+    fn new(cancel: &'a Cancel) -> Self {
+        StopState {
+            cancel,
+            reason: None,
+            error: None,
+        }
+    }
+
+    /// Nothing new may start.
+    fn is_stopping(&self) -> bool {
+        self.reason.is_some() || self.error.is_some()
+    }
+
+    fn fail(&mut self, error: WorkError) {
+        self.error.get_or_insert(error);
+    }
+
+    /// Keeps the first reason; only a cancel for good replaces another one.
+    /// Returns whether `reason` is new.
+    fn record(&mut self, reason: StopReason) -> bool {
+        let upgrade = reason == StopReason::CanceledForGood && self.reason != Some(reason);
+        if self.reason.is_some() && !upgrade {
+            return false;
+        }
+        self.reason = Some(reason);
+        true
+    }
+
+    /// Records `reason` and stops the running attempts.
+    fn stop(&mut self, reason: StopReason) -> bool {
+        let new = self.record(reason);
+        if new {
+            self.cancel.store(true, Ordering::SeqCst);
+        }
+        new
+    }
 }
 
 /// Was ein Worker dem Koordinator meldet. Nur der Koordinator ruft
@@ -705,32 +746,29 @@ enum WorkerMessage {
 const PAUSE_REQUEST_REASON: &str = "paused by 'work pause'";
 
 /// Applies a request of `work pause`/`work cancel` (#297, see `control`):
-/// decides the stop and sets the shared stop switch, so running agents end
-/// their attempts at their next step, exactly like Ctrl-C. A hard error is
-/// never overridden; a cancel upgrades any other stop, a pause only starts
-/// one. The request stays in its file, so seeing it again changes nothing.
+/// sets the shared stop switch, so running agents end their attempts at their
+/// next step, exactly like Ctrl-C. A cancel upgrades any other stop, a pause
+/// only starts one; both also reach the workers that still run after a hard
+/// error. The request stays in its file, so seeing it again changes nothing.
 fn apply_control_request(
     control: &mut ControlListener,
-    stop: &mut Option<Stop>,
-    cancel: &Cancel,
+    stop: &mut StopState<'_>,
     on_progress: &mut dyn FnMut(WorkProgress),
 ) {
-    if matches!(stop, Some(Stop::Failed(_) | Stop::CanceledForGood)) {
-        return;
-    }
-    let note = match control.poll() {
-        Some(ControlRequest::Cancel) => {
-            *stop = Some(Stop::CanceledForGood);
-            "cancel requested by 'work cancel': stopping running attempts, then canceling the run"
-        }
-        Some(ControlRequest::Pause) if stop.is_none() => {
-            *stop = Some(Stop::Canceled(PAUSE_REQUEST_REASON));
-            "pause requested by 'work pause': stopping running attempts, then pausing the run"
-        }
-        Some(ControlRequest::Pause) | None => return,
+    let (reason, note) = match control.poll() {
+        Some(ControlRequest::Cancel) => (
+            StopReason::CanceledForGood,
+            "cancel requested by 'work cancel': stopping running attempts, then canceling the run",
+        ),
+        Some(ControlRequest::Pause) => (
+            StopReason::Canceled(PAUSE_REQUEST_REASON),
+            "pause requested by 'work pause': stopping running attempts, then pausing the run",
+        ),
+        None => return,
     };
-    cancel.store(true, Ordering::SeqCst);
-    on_progress(WorkProgress::Note(note.to_string()));
+    if stop.stop(reason) {
+        on_progress(WorkProgress::Note(note.to_string()));
+    }
 }
 
 /// Kennung des Workers auf Platz `slot`, wie sie im Journal am Versuch steht.
@@ -2377,10 +2415,11 @@ fn run_sync_check(
             // Aufrufer von `run_to_completion` — der Lauf bricht sichtbar ab,
             // statt den Fehler stillschweigend in einen Retry umzudeuten.
             Ok(
-                match run_verification_command(
+                match run_cancellable_verification_command(
                     command,
                     &meta.workspace,
                     VERIFY_COMMAND_TIMEOUT_SECS,
+                    meta.cancel,
                 )? {
                     VerificationRun::Passed => CheckOutcome::Passed {
                         by: AUTOMATED_TESTS_BY,
@@ -2390,6 +2429,7 @@ fn run_sync_check(
                         by: AUTOMATED_TESTS_BY,
                         reason,
                     },
+                    VerificationRun::Interrupted => CheckOutcome::Interrupted,
                 },
             )
         }
@@ -2735,58 +2775,56 @@ fn record_verification_rejected(
     })
 }
 
-/// Ausgang eines ausgeführten Prüfkommandos. Getrennt von `WorkError`, weil
-/// „Prüfung nicht bestanden" ein fachliches Ergebnis ist (führt zu
-/// `record_verification_rejected`, zählt gegen `max_attempts`) — anders als
-/// ein `WorkError` aus [`run_verification_command`], der einen
-/// KONFIGURATIONSFEHLER meldet (Kommando nicht startbar, Prozess-Handling
-/// scheitert): siehe Aufrufer in `record_success`.
+/// Outcome of a verification command that ran. Separate from `WorkError`: a
+/// failed check is a result about the work (leads to
+/// `record_verification_rejected`, counts against `max_attempts`), while a
+/// `WorkError` from [`run_cancellable_verification_command`] reports a
+/// configuration error (command not startable, process handling fails).
 enum VerificationRun {
     Passed,
     Failed(String),
+    /// The run was stopped before the command ended by itself: no verdict.
+    Interrupted,
 }
 
-/// Führt das Prüfkommando einer `VerificationPolicy::AutomatedTests` im
-/// Workspace des Laufs aus — BEWUSST ohne Shell: `std::process::Command`
-/// startet das Programm direkt, das Kommando läuft nie durch `sh -c`/
-/// `cmd /C`. Das Kommando kommt vom Operator (`--verify-command`/`--items`-
-/// Datei), nicht vom Modell — aber selbst ein vertrauenswürdiger String wird
-/// nicht interpoliert, das schließt Injection über Metazeichen strukturell
-/// aus, nicht nur durch Vertrauen in die Quelle. Dafür wird es naiv an
-/// Leerraum in Programm + Argumente gesplittet (keine Anführungszeichen-/
-/// Escaping-Unterstützung) — für die erwarteten Fälle ('cargo test',
-/// 'npm test', ein einzelnes Skript) reicht das; eine echte
-/// Shell-Wort-Zerlegung wäre eine neue Abhängigkeit ohne zweiten konkreten
-/// Bedarf (Guidelines §4).
+/// Runs the command of a `VerificationPolicy::AutomatedTests` in the workspace
+/// of the run, deliberately WITHOUT a shell: `std::process::Command` starts
+/// the program directly, never through `sh -c` or `cmd /C`. The command comes
+/// from the operator (`--verify-command`, `--items` file), but even a trusted
+/// string is not interpolated, which rules out injection through
+/// metacharacters by construction. It is split naively at whitespace into
+/// program and arguments (no quoting or escaping): enough for the expected
+/// cases ('cargo test', 'npm test', a single script), and real shell word
+/// splitting would be a dependency without a second concrete need
+/// (guidelines §4).
 ///
-/// Ausgabe geht in temporäre DATEIEN, nicht in `Stdio::piped()` (Befund des
-/// Code-Reviews): eine Pipe verlangt, dass ein eigener Thread sie GLEICHZEITIG
-/// leerliest, sonst blockiert das Kind am vollen Puffer — das allein wäre mit
-/// zwei Drain-Threads noch lösbar, aber `child.try_wait()` meldet den
-/// direkten Kindprozess als beendet, auch wenn ein GROSSKIND (z. B. ein vom
-/// Testlauf gestarteter Hintergrundprozess) dieselben Pipe-Enden geerbt hat
-/// und offen hält — dann blockiert `JoinHandle::join()` auf den Drain-Threads
-/// UNBEGRENZT, obwohl der Timeout oben längst gegriffen hätte. Zwei Dateien
-/// umgehen das strukturell: kein Thread liest, solange der Prozessbaum lebt.
+/// The output goes to temporary FILES, not `Stdio::piped()`: a pipe has to be
+/// drained by a thread while the child runs, and a grandchild that inherited
+/// it can keep it open after the child has ended, so joining that thread
+/// would block past every timeout. With files nothing reads while the
+/// process tree is alive.
 ///
-/// Timeout-Mechanik EIGENSTÄNDIG, nicht über `agent_framework_rs::coding`
-/// wiederverwendet: die dortige `run_with_timeout` ist eine private
-/// Modulfunktion (kein Teil der öffentlichen API von agentkit) und an den
-/// Abbruch-Kanal (`Cancel`) des Kern-Agenten gekoppelt, den dieses Crate hier
-/// nicht braucht — ein neuer, öffentlicher Export in agentkit nur für diesen
-/// einen Aufrufer wäre mehr Kopplung als der kurze, eigenständige Poll-Loop
-/// hier (Rule of Three: noch kein zweiter Nutzer in diesem Crate).
-fn run_verification_command(
+/// The wait loop is its own, not `run_with_timeout` of `agentkit::coding`:
+/// that one reads pipes. The command runs on a [`agentkit::coding::Lifeline`],
+/// and every way out of here cuts it: neither a timeout, a stop nor a regular
+/// end leaves a process behind that holds locks in the workspace. Once
+/// `cancel` (Ctrl-C, `work pause`, `work cancel`) is set there is no verdict,
+/// whatever the exit code: in a Windows console Ctrl-C reaches the command
+/// itself, which may end with any code, 0 included, before it is done.
+fn run_cancellable_verification_command(
     command: &str,
     workspace: &str,
     timeout_secs: u64,
+    cancel: &Cancel,
 ) -> Result<VerificationRun, WorkError> {
     use std::process::{Command, Stdio};
     use std::time::{Duration, Instant};
 
     let mut parts = command.split_whitespace();
     let Some(program) = parts.next() else {
-        return Ok(VerificationRun::Failed("Prüfkommando ist leer".to_string()));
+        return Ok(VerificationRun::Failed(
+            "verification command is empty".to_string(),
+        ));
     };
     let args: Vec<&str> = parts.collect();
 
@@ -2812,6 +2850,13 @@ fn run_verification_command(
     cmd.current_dir(workspace);
     cmd.stdout(Stdio::from(stdout_file));
     cmd.stderr(Stdio::from(stderr_file));
+    // stdin stays inherited: the operator may pipe test data into `work run`.
+    // Except a terminal on Unix: the command sits in a process group of its
+    // own, and the kernel suspends a background group that reads from it.
+    #[cfg(unix)]
+    if std::io::IsTerminal::is_terminal(&std::io::stdin()) {
+        cmd.stdin(Stdio::null());
+    }
 
     // Under `--sandbox` the verification command may write only where the
     // item's agent may (its workspace or worktree), like `run_shell`. A
@@ -2828,14 +2873,12 @@ fn run_verification_command(
         }
     }
 
-    // Ein nicht startbares Kommando ist ein KONFIGURATIONSFEHLER des
-    // Operators (Tippfehler, falscher Programmname), kein fachlicher
-    // Fehlschlag des Versuchs — deshalb `WorkError`, nicht
-    // `VerificationRun::Failed` (Befund des Code-Reviews: sonst würde jeder
-    // weitere Versuch sinnlos `max_attempts` an einem Kommando verbrauchen,
-    // das nie startet, während der Agent selbst korrekt arbeitet).
-    let mut child = match cmd.spawn() {
-        Ok(c) => c,
+    // A command that does not start is a CONFIGURATION error of the operator
+    // (typo, wrong program name), not a failure of the attempt, hence
+    // `WorkError` and not `VerificationRun::Failed`: every further attempt
+    // would use up `max_attempts` on a command that never starts.
+    let (mut child, lifeline) = match agentkit::coding::spawn_tied(&mut cmd) {
+        Ok(started) => started,
         Err(e) => {
             cleanup();
             return Err(WorkError::Invalid(format!(
@@ -2846,41 +2889,43 @@ fn run_verification_command(
 
     let deadline = Instant::now() + Duration::from_secs(timeout_secs);
     let mut pause = Duration::from_millis(1);
+    // `None`: stopped or timed out before the command ended by itself.
     let status = loop {
         match child.try_wait() {
-            Ok(Some(status)) => break status,
+            Ok(Some(status)) => break Ok(Some(status)),
+            Ok(None) if cancel.load(Ordering::SeqCst) || Instant::now() >= deadline => {
+                break Ok(None)
+            }
             Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    cleanup();
-                    return Ok(VerificationRun::Failed(format!(
-                        "Prüfkommando '{command}' nach {timeout_secs}s abgebrochen (Timeout)"
-                    )));
-                }
                 std::thread::sleep(pause);
                 pause = (pause * 2).min(Duration::from_millis(20));
             }
-            Err(e) => {
-                cleanup();
-                return Err(WorkError::Io(format!(
-                    "Prüfkommando '{command}': Prozessstatus nicht abfragbar: {e}"
-                )));
-            }
+            Err(e) => break Err(e),
         }
     };
-
+    // Ends everything the command started. Before the cleanup, because on
+    // Windows a process that holds the output files keeps them undeletable.
+    drop(lifeline);
+    let _ = child.wait();
     let stdout = std::fs::read(&stdout_path).unwrap_or_default();
     let stderr = std::fs::read(&stderr_path).unwrap_or_default();
     cleanup();
 
-    if status.success() {
-        Ok(VerificationRun::Passed)
-    } else {
-        Ok(VerificationRun::Failed(last_meaningful_line(
-            &stdout, &stderr,
-        )))
+    let status = status.map_err(|e| {
+        WorkError::Io(format!(
+            "verification command '{command}': process status not available: {e}"
+        ))
+    })?;
+    if cancel.load(Ordering::SeqCst) {
+        return Ok(VerificationRun::Interrupted);
     }
+    Ok(match status {
+        Some(status) if status.success() => VerificationRun::Passed,
+        Some(_) => VerificationRun::Failed(last_meaningful_line(&stdout, &stderr)),
+        None => VerificationRun::Failed(format!(
+            "verification command '{command}' stopped after {timeout_secs}s (timeout)"
+        )),
+    })
 }
 
 /// A fresh directory for the output files of one verification command:
@@ -3059,6 +3104,137 @@ fn record_interrupted(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run_verification_command(
+        command: &str,
+        workspace: &str,
+        timeout_secs: u64,
+    ) -> Result<VerificationRun, WorkError> {
+        run_cancellable_verification_command(
+            command,
+            workspace,
+            timeout_secs,
+            &agentkit::new_cancel(),
+        )
+    }
+
+    /// Writes a verification command into `ws` whose launcher starts a worker
+    /// and exits, so the worker's parent is gone while the command still
+    /// runs. The worker writes `started.txt`, waits a few seconds and then
+    /// writes `survived.txt`.
+    fn write_slow_command(ws: &std::path::Path) -> &'static str {
+        #[cfg(windows)]
+        let (command, scripts) = (
+            "cmd /C .\\outer.cmd",
+            [
+            (
+                "outer.cmd",
+                "@cmd /C .\\launcher.cmd\r\n@ping -n 10 127.0.0.1 >nul\r\n",
+            ),
+            ("launcher.cmd", "@start /b cmd /C .\\inner.cmd\r\n"),
+            (
+                "inner.cmd",
+                "@echo x> started.txt\r\n@ping -n 5 127.0.0.1 >nul\r\n@echo x> survived.txt\r\n",
+            ),
+            ],
+        );
+        #[cfg(not(windows))]
+        let (command, scripts) = (
+            "sh outer.sh",
+            [
+                ("outer.sh", "sh launcher.sh\nsleep 9\ntrue\n"),
+                ("launcher.sh", "sh inner.sh &\n"),
+                (
+                    "inner.sh",
+                    "echo x > started.txt\nsleep 4\necho x > survived.txt\n",
+                ),
+            ],
+        );
+        for (name, text) in scripts {
+            std::fs::write(ws.join(name), text).unwrap();
+        }
+        command
+    }
+
+    /// #388: the run's stop switch ends a running verification command with
+    /// everything it started, and the result is no failure.
+    #[test]
+    fn stop_ends_a_running_verification_command_and_its_children() {
+        use std::time::Instant;
+        let ws = std::env::temp_dir().join(format!(
+            "agentkit_work_verify_cancel_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let command = write_slow_command(&ws);
+        let cancel = agentkit::new_cancel();
+        let started = ws.join("started.txt");
+
+        let outcome = std::thread::scope(|scope| {
+            scope.spawn(|| {
+                let deadline = Instant::now() + Duration::from_secs(60);
+                while !started.exists() && Instant::now() < deadline {
+                    std::thread::sleep(Duration::from_millis(10));
+                }
+                cancel.store(true, Ordering::SeqCst);
+            });
+            run_cancellable_verification_command(command, ws.to_str().unwrap(), 60, &cancel)
+        })
+        .unwrap();
+
+        assert!(matches!(outcome, VerificationRun::Interrupted));
+        assert!(started.exists(), "the command never started");
+        // Longer than the grandchild's own wait.
+        std::thread::sleep(Duration::from_secs(6));
+        assert!(
+            !ws.join("survived.txt").exists(),
+            "a process below the command outlived the stop"
+        );
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// A check that passes takes what it left running with it.
+    #[test]
+    fn a_passed_verification_command_leaves_no_process_behind() {
+        let ws =
+            std::env::temp_dir().join(format!("agentkit_work_verify_rest_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        write_slow_command(&ws);
+        #[cfg(windows)]
+        let (command, text) = (
+            "cmd /C .\\check.cmd",
+            "@call .\\launcher.cmd\r\n:wait\r\n@if not exist started.txt goto wait\r\n@exit /b 0\r\n",
+        );
+        #[cfg(not(windows))]
+        let (command, text) = (
+            "sh check.sh",
+            "sh launcher.sh\nwhile [ ! -e started.txt ]; do sleep 0.05; done\n",
+        );
+        let script = command.rsplit(['\\', ' ']).next().unwrap();
+        std::fs::write(ws.join(script), text).unwrap();
+        let dir = ws.to_string_lossy();
+        let cancel = agentkit::new_cancel();
+        let outcome = run_cancellable_verification_command(command, &dir, 60, &cancel).unwrap();
+        assert!(matches!(outcome, VerificationRun::Passed));
+        std::thread::sleep(Duration::from_secs(6));
+        assert!(!ws.join("survived.txt").exists());
+        let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// A stop leaves no verdict, whatever the exit code says: in a Windows
+    /// console Ctrl-C reaches the command itself, which may end with 0.
+    #[test]
+    fn stop_beats_a_successful_exit_of_the_verification_command() {
+        let cancel = agentkit::new_cancel();
+        cancel.store(true, Ordering::SeqCst);
+        for _ in 0..5 {
+            let outcome =
+                run_cancellable_verification_command("cargo --version", ".", 60, &cancel).unwrap();
+            assert!(matches!(outcome, VerificationRun::Interrupted));
+        }
+    }
 
     /// `--sandbox` (#87): a verification command runs only sandboxed. Where
     /// the sandbox cannot be enforced it is a hard error before the start and
