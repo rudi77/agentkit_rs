@@ -197,12 +197,14 @@ sonst:
     PowerShell `${…}` als *eigene* Variablensyntax zu Leerstring expandiert statt zu
     scheitern. Der eingesetzte Pfad nutzt Forward-Slashes, die beide `run_shell`-Shells
     akzeptieren.
-  - `parse_tools_field` übersetzt **Claude-Code-Toolnamen** (`Read`, `Write`, `Edit`,
-    `MultiEdit`, `Bash`, `Grep`, `Glob`, `LS`) auf agentkits Namen; `Task`, `TodoWrite`,
-    `WebFetch`, `WebSearch`, `NotebookEdit` fallen weg (`Task` wegen der
-    Ein-Ebenen-Invariante). Ohne die Übersetzung matchte kein einziger Name und die Rolle
-    bekam eine leere Registry. Ein nicht-leeres `tools:`-Feld liefert seitdem nie `None` —
-    `None` hieße „alle Tools", eine unauflösbare Auswahl darf keine Rechte *hinzufügen*.
+  - `parse_tools_field` translates **Claude Code tool names** (`Read`, `Write`, `Edit`,
+    `MultiEdit`, `Bash`, `Grep`, `Glob`, `LS`, `WebFetch`) to agentkit's names; `Task`,
+    `TodoWrite`, `WebSearch`, `NotebookEdit` are dropped (`Task` because of the one-level
+    invariant). `WebFetch` grants nothing by itself: the role gets `web_fetch` only in a run
+    that switched the tool on, otherwise a warning names it and the role keeps its other
+    tools. Without the translation no name matched and the role got an empty registry. A
+    non-empty `tools:` field therefore never yields `None`: `None` would mean "all tools",
+    and a selection that cannot be resolved must not *add* rights.
 - **Mehrere Skill-Wurzelverzeichnisse.** `--skills` ist mehrfach angebbar, `Skills::new`
   nimmt eine mit `;` getrennte Liste (nicht `:` — das zerrisse `D:/pfad`); bei Namensgleichheit
   gewinnt das zuerst genannte Verzeichnis. Der `;`-String statt eines `Vec<String>` ist eine
