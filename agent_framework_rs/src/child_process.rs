@@ -2,8 +2,8 @@
 //! servers and MCP servers.
 //!
 //! [`spawn_tied`] ties a process tree to a [`Lifeline`] value and to the agentkit
-//! process itself; background shells and language servers use it, on Windows also
-//! foreground commands. [`kill_tree`] ends a tree without a lifeline, [`shut_down`]
+//! process itself; background shells, language servers and MCP servers use it, on
+//! Windows also foreground commands. [`kill_tree`] ends a tree without a lifeline, [`shut_down`]
 //! a server after a grace period.
 //!
 //! `kill_tree` covers a normal stop, but a forced exit of agentkit (crash,
@@ -59,6 +59,24 @@ impl Drop for Lifeline {
 /// the error is returned. No child runs without a lifeline.
 pub fn spawn_tied(cmd: &mut Command) -> Result<(Child, Lifeline), String> {
     imp::spawn_tied(cmd)
+}
+
+/// [`spawn_tied`], or without a lifeline (`None`) if the tie cannot be made: for
+/// a child that must not fail for that reason. It still leads its own process
+/// group on Unix, so [`kill_tree`] reaches its tree.
+pub(crate) fn spawn_tied_if_possible(
+    cmd: &mut Command,
+) -> Result<(Child, Option<Lifeline>), String> {
+    if let Ok((child, lifeline)) = spawn_tied(cmd) {
+        return Ok((child, Some(lifeline)));
+    }
+    // `spawn_tied` left its "start suspended" flag on the command.
+    #[cfg(windows)]
+    std::os::windows::process::CommandExt::creation_flags(cmd, 0);
+    #[cfg(unix)]
+    std::os::unix::process::CommandExt::process_group(cmd, 0);
+    let child = cmd.spawn().map_err(|e| e.to_string())?;
+    Ok((child, None))
 }
 
 /// Ends the child process TOGETHER WITH its own children.

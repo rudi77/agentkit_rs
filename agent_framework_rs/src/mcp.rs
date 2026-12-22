@@ -39,7 +39,7 @@
 mod resource;
 
 use crate::agent::{stopped, Agent, Cancel, RunHandle};
-use crate::child_process;
+use crate::child_process::{self, Lifeline};
 use crate::coding::ApproveFn;
 use crate::jsonrpc::{self, Peer, RpcError};
 use crate::memory::truncate;
@@ -280,6 +280,9 @@ struct Session {
     /// In a `Mutex` because `try_wait` needs `&mut`: a call checks whether the
     /// process exited, also while a child of it still holds stdout open.
     child: Mutex<Child>,
+    /// Ends the server when agentkit exits by force. `None` if the system
+    /// refused it.
+    _lifeline: Option<Lifeline>,
 }
 
 /// How long a server gets to exit after its stdin is closed before it is killed.
@@ -323,7 +326,7 @@ impl Inner {
     /// Takes over a started server process: stdin becomes the line, a thread
     /// of its own reads stdout. That reader answers server requests
     /// ([`server_request_reply`]) and drops notifications.
-    fn start(mut child: Child) -> Result<Self, String> {
+    fn start_tied(mut child: Child, lifeline: Option<Lifeline>) -> Result<Self, String> {
         let stdin = child.stdin.take().ok_or("kein stdin")?;
         let stdout = child.stdout.take().ok_or("kein stdout")?;
         let peer = Peer::new(stdin);
@@ -331,7 +334,14 @@ impl Inner {
         Ok(Inner::Stdio(Session {
             peer,
             child: Mutex::new(child),
+            _lifeline: lifeline,
         }))
+    }
+
+    /// [`Inner::start_tied`] for a process a test started itself.
+    #[cfg(all(test, unix))]
+    fn start(child: Child) -> Result<Self, String> {
+        Inner::start_tied(child, None)
     }
 
     /// A stdio server that exited or whose stdout ended is gone; an HTTP
@@ -706,7 +716,10 @@ impl Launch {
         }
     }
 
-    /// Starts the server process; the handshake is up to the caller.
+    /// Starts the server process; the handshake is up to the caller. On Unix
+    /// it runs in a process group of its own: a Ctrl-C in the terminal is meant
+    /// for the current turn and must not end the server. A forced exit of
+    /// agentkit still ends it (its [`Lifeline`]).
     fn spawn(&self) -> Result<Inner, String> {
         let env = self.env.as_deref();
         let mut cmd = Command::new(resolve_command(&self.command, env));
@@ -720,8 +733,8 @@ impl Launch {
         for (k, v) in env.unwrap_or_default() {
             cmd.env(k, v);
         }
-        let child = cmd.spawn().map_err(|e| e.to_string())?;
-        Inner::start(child)
+        let (child, lifeline) = child_process::spawn_tied_if_possible(&mut cmd)?;
+        Inner::start_tied(child, lifeline)
     }
 
     /// Command and arguments as one shell line, for the restart approval.
@@ -4421,6 +4434,114 @@ done"#;
         assert_eq!(waiter.join().unwrap().unwrap_err(), CANCELLED);
         drop(held);
         cleanup(&log);
+    }
+
+    /// Runs `helper` (an ignored test of this module) as its own process that
+    /// leads a process group, like agentkit started from a terminal.
+    #[cfg(unix)]
+    fn run_as_group_leader(helper: &str) -> std::process::Output {
+        use std::os::unix::process::CommandExt;
+        Command::new(std::env::current_exe().unwrap())
+            .args([
+                &format!("mcp::tests::{helper}"),
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env(GROUP_LEADER, "1")
+            .stdin(Stdio::null())
+            .process_group(0)
+            .output()
+            .unwrap()
+    }
+
+    /// Set by [`run_as_group_leader`]; without it a helper does nothing.
+    #[cfg(unix)]
+    const GROUP_LEADER: &str = "AGENTKIT_TEST_MCP_GROUP_LEADER";
+
+    /// Ctrl-C in a terminal sends SIGINT to the whole foreground group. It is
+    /// meant for the current turn; the server must go on.
+    #[test]
+    #[cfg(unix)]
+    fn server_survives_an_interrupt_of_the_group_of_agentkit() {
+        let out = run_as_group_leader("interrupted_group_helper");
+        let text = String::from_utf8_lossy(&out.stdout);
+        assert!(out.status.success(), "{text}");
+        assert!(text.contains("AFTER start 1"), "{text}");
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[ignore = "helper process of server_survives_an_interrupt_of_the_group_of_agentkit"]
+    fn interrupted_group_helper() {
+        if std::env::var_os(GROUP_LEADER).is_none() {
+            return;
+        }
+        // A handler, not "ignore": the server would inherit an ignored signal.
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let seen = interrupted.clone();
+        ctrlc::set_handler(move || seen.store(true, Ordering::SeqCst)).unwrap();
+        let (client, log) = restartable_client("interrupt");
+        Command::new("kill")
+            .args(["-INT", "--", &format!("-{}", std::process::id())])
+            .status()
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !interrupted.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "no SIGINT arrived");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Time for a server that got the signal too to end.
+        std::thread::sleep(Duration::from_millis(300));
+        let reply = client.link.call_tool("echo", json!({}), None);
+        cleanup(&log);
+        println!("AFTER {}", mcp_text(&reply.unwrap()));
+    }
+
+    /// Out of the terminal's group nothing but agentkit ends the server: also
+    /// when it exits without running any `Drop`, and the server ignores the
+    /// end of its stdin.
+    #[test]
+    #[cfg(unix)]
+    fn forced_exit_ends_a_server_that_ignores_eof() {
+        let out = run_as_group_leader("forced_exit_helper");
+        let text = String::from_utf8_lossy(&out.stdout);
+        let pid = text
+            .split_once("SERVER ")
+            .and_then(|(_, rest)| rest.split_whitespace().next())
+            .unwrap_or_else(|| panic!("no pid: {text}"));
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while process_runs(pid) {
+            assert!(Instant::now() < deadline, "server {pid} outlived agentkit");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+    }
+
+    #[test]
+    #[cfg(unix)]
+    #[ignore = "helper process of forced_exit_ends_a_server_that_ignores_eof"]
+    fn forced_exit_helper() {
+        if std::env::var_os(GROUP_LEADER).is_none() {
+            return;
+        }
+        let script = r#"read -r line; echo '{"jsonrpc":"2.0","id":1,"result":{"capabilities":{},"serverInfo":{"pid":"'$$'"}}}'
+exec sleep 60"#;
+        let client = MCPClient::connect("sh", &["-c", script], None).unwrap();
+        println!("SERVER {}", client.server_info()["pid"].as_str().unwrap());
+        std::process::exit(0);
+    }
+
+    /// Whether `pid` still runs. A killed process nobody reaped yet (state `Z`)
+    /// does not.
+    #[cfg(unix)]
+    fn process_runs(pid: &str) -> bool {
+        let out = Command::new("ps")
+            .args(["-o", "stat=", "-p", pid])
+            .output()
+            .unwrap();
+        let state = String::from_utf8_lossy(&out.stdout);
+        !state.trim().is_empty() && !state.trim_start().starts_with('Z')
     }
 
     #[test]
