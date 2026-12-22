@@ -22,7 +22,8 @@
 //! A stop (the run's cancel flag) does not wait for the server: the exchange
 //! runs on a thread of its own ([`HttpSession::request_with_cancel`]), the
 //! caller returns at once and the server gets `notifications/cancelled`. The
-//! late answer is dropped.
+//! late answer is dropped. A request that hits its timeout sends the same
+//! notification with the reason `timeout`, as on stdio.
 //!
 //! Dropping the last handle of a session that the server did not end sends
 //! `DELETE` with its `Mcp-Session-Id` (MCP spec: a client that no longer needs
@@ -55,8 +56,8 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// server. Same grace as a stdio server gets to exit.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Upper bound for the `notifications/cancelled` of a stopped request, connect
-/// included. Nobody waits for it.
+/// Upper bound for the `notifications/cancelled` of a stopped or timed-out
+/// request, connect included. Nobody waits for it.
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How often a waiting request looks at the cancel flag.
@@ -208,6 +209,10 @@ impl HttpSession {
     /// a thread of its own while this one watches the flag. After a stop that
     /// thread lives on for what is left of `timeout` at most, and its result
     /// goes nowhere.
+    ///
+    /// A stop and a timeout both tell the server that nobody waits any more
+    /// ([`HttpSession::send_cancelled`]), except for `initialize`: the MCP
+    /// lifecycle forbids cancelling it.
     pub(crate) fn request_with_cancel(
         &self,
         method: &str,
@@ -221,8 +226,19 @@ impl HttpSession {
         // Taken now: the session may be closed before a thread gets to send.
         let values = self.session_values();
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        let notify = |reason: &'static str| {
+            if method != "initialize" {
+                self.send_cancelled(id, values.clone(), reason);
+            }
+        };
+        let notify_timeout = |reply: Result<Value, RpcError>| {
+            if reply == Err(RpcError::Timeout) {
+                notify("timeout");
+            }
+            reply
+        };
         let Some(cancel) = cancel else {
-            return self.exchange(id, method, params, timeout, &values, None);
+            return notify_timeout(self.exchange(id, method, params, timeout, &values, None));
         };
         if self.abandoned.load(Ordering::SeqCst) >= MAX_ABANDONED_REQUESTS {
             return Err(not_sent(format!(
@@ -251,17 +267,14 @@ impl HttpSession {
             .map_err(|e| not_sent(format!("not sent: cannot start a thread: {e}")))?;
         loop {
             match rx.recv_timeout(CANCEL_POLL) {
-                Ok(reply) => return reply,
+                Ok(reply) => return notify_timeout(reply),
                 Err(RecvTimeoutError::Disconnected) => return Err(RpcError::Closed),
                 Err(RecvTimeoutError::Timeout) if stopped(Some(cancel)) => {
                     self.abandoned.fetch_add(1, Ordering::SeqCst);
                     if ended.swap(true, Ordering::SeqCst) {
                         self.abandoned.fetch_sub(1, Ordering::SeqCst);
                     }
-                    // The MCP lifecycle forbids cancelling `initialize`.
-                    if method != "initialize" {
-                        self.send_cancelled(id, values);
-                    }
+                    notify("cancelled");
                     return Err(RpcError::Cancelled);
                 }
                 Err(RecvTimeoutError::Timeout) => {}
@@ -271,15 +284,20 @@ impl HttpSession {
 
     /// Tells the server that nobody waits for request `id` any more, with the
     /// session values that request carried. Best effort, from a thread of its
-    /// own: a stop never waits for the server.
-    fn send_cancelled(&self, id: u64, (session_id, protocol_version): SessionValues) {
+    /// own: the caller never waits for the server.
+    fn send_cancelled(
+        &self,
+        id: u64,
+        (session_id, protocol_version): SessionValues,
+        reason: &'static str,
+    ) {
         let endpoint = self.endpoint.clone();
         let _ = std::thread::Builder::new()
             .name("mcp-http-cancel".into())
             .spawn(move || {
                 let msg = crate::jsonrpc::notification(
                     "notifications/cancelled",
-                    json!({"requestId": id, "reason": "cancelled"}),
+                    json!({"requestId": id, "reason": reason}),
                 );
                 let _ = endpoint.post(
                     &msg,
@@ -907,6 +925,55 @@ pub(crate) mod tests {
         while session.abandoned.load(Ordering::SeqCst) > 0 {
             assert!(Instant::now() < deadline, "threads never ended");
             std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// Runs `method` as request 41 into its timeout against a server that
+    /// answers nothing in time, also no notification, and returns the
+    /// notifications it got. The caller must not wait for theirs.
+    fn notifications_after_a_timeout(method: &str, cancel: Option<&Cancel>) -> Vec<Seen> {
+        let (url, log) = mock_server(|_| {
+            std::thread::sleep(Duration::from_secs(4));
+            Reply("202 Accepted", vec![], String::new())
+        });
+        let session = HttpSession::new(&url, &[]);
+        session.state.lock().unwrap().session_id = Some("sess-7".into());
+        session.next_id.store(41, Ordering::SeqCst);
+        let limit = Duration::from_millis(500);
+        let start = Instant::now();
+        let reply = session.request_with_cancel(method, json!({}), limit, cancel);
+        assert_eq!(reply, Err(RpcError::Timeout));
+        assert!(start.elapsed() < limit + CANCEL_TIMEOUT, "waited for it");
+        // Fixed wait on purpose: a second notification would show up as well.
+        std::thread::sleep(Duration::from_secs(1));
+        let log = log.lock().unwrap();
+        log.iter()
+            .filter(|r| r.body.get("id").is_none() && !r.body.is_null())
+            .cloned()
+            .collect()
+    }
+
+    #[test]
+    fn a_timed_out_request_is_cancelled_at_the_server_once() {
+        let cancel = crate::new_cancel();
+        for cancel in [None, Some(&cancel)] {
+            let notes = notifications_after_a_timeout("tools/call", cancel);
+            assert_eq!(notes.len(), 1, "{notes:?}");
+            assert_eq!(notes[0].body["method"], "notifications/cancelled");
+            assert_eq!(
+                notes[0].body["params"],
+                json!({"requestId": 41, "reason": "timeout"})
+            );
+            assert_eq!(notes[0].header("mcp-session-id"), Some("sess-7"));
+        }
+    }
+
+    #[test]
+    fn a_timed_out_initialize_is_not_cancelled_at_the_server() {
+        let cancel = crate::new_cancel();
+        for cancel in [None, Some(&cancel)] {
+            let notes = notifications_after_a_timeout("initialize", cancel);
+            assert!(notes.is_empty(), "{notes:?}");
         }
     }
 
