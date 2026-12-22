@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
-# Prüft die Verben `skills` und `plugins` eines agentkit-Binaries ohne Netz und
-# ohne Modell, in einem Wegwerf-AGENTKIT_HOME. Das echte ~/.agentkit bleibt
-# unberührt.
+# Prüft die Verben `skills` und `plugins` und das übrige CLI-Verhalten eines
+# agentkit-Binaries ohne Netz und ohne Modell, in einem Wegwerf-AGENTKIT_HOME.
+# Das echte ~/.agentkit bleibt unberührt.
 #
 #   pakete-pruefen.sh <agentkit-binary> <agentkit-skills.json> <agentkit-plugins.json>
 #
@@ -25,6 +25,9 @@ if command -v cygpath >/dev/null 2>&1; then
     NEG="$(cygpath -m "$NEG")"
 fi
 export AGENTKIT_HOME="$HOME_DIR"
+# Kein Anbieter: Keine Prüfung darf ein Modell erreichen.
+unset AZURE_OPENAI_ENDPOINT AZURE_OPENAI_API_KEY AZURE_OPENAI_DEPLOYMENT \
+    OPENAI_API_KEY OPENAI_BASE_URL ANTHROPIC_API_KEY AGENTKIT_PROVIDER AGENTKIT_SANDBOX
 
 fehler=0
 # erwarte <exit> <teilstring-oder-leer> <beschreibung> -- <kommando …>
@@ -120,6 +123,45 @@ else
     fehler=$((fehler + 1))
     echo "FEHL  Befehl ließ sich nicht manipulieren — Prüfung beim Laden nicht gelaufen"
 fi
+
+echo "== CLI ohne Modell"
+# Eigenes Arbeitsverzeichnis: agentkit liest dort `.env` und legt `.agentkit` an.
+BIN="$(cd "$(dirname "$BIN")" && pwd)/$(basename "$BIN")"
+mkdir "$NEG/ws"
+cd "$NEG/ws" || exit 1
+for flag in --react --plan --plain --memory; do
+    erwarte 3 "Unbekannte Option $flag" "entferntes Flag $flag" -- "$BIN" "$flag" --demo x
+done
+case "$(uname -s)" in
+Linux) # Braucht Kernel 6.2 oder neuer mit Landlock; sonst nennt die Meldung den Grund.
+    erwarte 0 "Ergebnis: 42" "--sandbox startet" -- "$BIN" --sandbox --demo "17 + 25" ;;
+*) erwarte 3 "only available on Linux" "--sandbox abgelehnt" -- "$BIN" --sandbox --demo x ;;
+esac
+erwarte 0 "Deleted 0 stored" "checkpoints purge, leer" -- "$BIN" checkpoints purge
+erwarte 0 "No stored /undo checkpoints" "checkpoints purge --all, leer" -- "$BIN" checkpoints purge --all
+erwarte 3 "Usage: agentkit checkpoints purge" "checkpoints ohne Verb" -- "$BIN" checkpoints
+erwarte 3 "Cannot read image" "--image, Datei fehlt" -- "$BIN" --image fehlt.png --demo x
+printf '{"user_prompt":[{"command":"exit 2"}]}' >hooks.json
+erwarte 1 "blocked by user_prompt hook" "user_prompt-Hook blockiert" -- "$BIN" --hooks hooks.json --demo x
+
+for verb in cancel pause cleanup add-items edit-item delete-item migrate; do
+    erwarte 0 "  $verb <" "work --help nennt $verb" -- "$BIN" work --help
+done
+erwarte 0 "rc-test" "work create" -- "$BIN" work create --title "RC Test" --objective x
+erwarte 0 "Nothing changed" "work migrate, Journal aktuell" -- "$BIN" work migrate rc-test
+# Erst abbrechen: So erreichte `work run` auch mit Anbieter kein Modell.
+erwarte 0 "canceled" "work cancel" -- "$BIN" work cancel rc-test
+erwarte 3 "No model provider is set up" "work run ohne Anbieter" -- "$BIN" work run rc-test -y
+erwarte 1 "cannot be resumed" "work run nach cancel" -- "$BIN" work run rc-test --demo
+
+mkdir -p .agentkit/graph/canonical .agentkit/graph/working
+printf 'x' >.agentkit/graph/index.md
+: >.agentkit/graph/canonical/leer.md
+: >.agentkit/graph/working/leer.md
+erwarte 1 "2 Auffälligkeit" "graph doctor nennt beide leeren Dokumente" -- "$BIN" graph doctor
+erwarte 1 "nichts geändert" "graph doctor --repair ohne Terminal" -- "$BIN" graph doctor --repair
+# Zurück, sonst lässt sich das Verzeichnis unter Windows nicht löschen.
+cd "$OLDPWD" || exit 1
 
 echo
 if [ "$fehler" -gt 0 ]; then

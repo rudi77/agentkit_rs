@@ -17,8 +17,9 @@
     auflösbar, keine Probe).
 
 .PARAMETER Endpoint
-    Hostname des Endpunkts (keine URL). Ohne Angabe wird AZURE_OPENAI_ENDPOINT
-    aus `agentkit config show` gelesen; für andere Anbieter den Host angeben.
+    Hostname des Endpunkts (keine URL). Ohne Angabe wird AZURE_OPENAI_ENDPOINT,
+    sonst OPENAI_BASE_URL aus `agentkit config show` gelesen; für andere
+    Anbieter den Host angeben. Gemessen wird immer Port 443.
 
 .PARAMETER Minutes
     Dauer der Messung (Default: 2).
@@ -41,8 +42,13 @@ if (-not $Endpoint) {
     if (-not (Get-Command agentkit -ErrorAction SilentlyContinue)) {
         throw 'agentkit ist nicht im PATH: -Endpoint HOST angeben.'
     }
-    $line = agentkit config show 2>&1 | Select-String 'AZURE_OPENAI_ENDPOINT\s+(https?://\S+)' | Select-Object -First 1
-    if (-not $line) { throw 'Kein Azure-Endpunkt in `agentkit config show`: -Endpoint HOST angeben.' }
+    # Nur diese beiden Zeilen auswerten: Die Ausgabe zeigt auch Teile der Keys.
+    $config = agentkit config show 2>&1
+    $line = foreach ($var in 'AZURE_OPENAI_ENDPOINT', 'OPENAI_BASE_URL') {
+        $config | Select-String "^\s*$var\s+(https?://\S+)"
+    }
+    $line = $line | Select-Object -First 1
+    if (-not $line) { throw 'Kein Endpunkt in `agentkit config show`: -Endpoint HOST angeben.' }
     $Endpoint = ([uri]$line.Matches[0].Groups[1].Value).Host
 }
 

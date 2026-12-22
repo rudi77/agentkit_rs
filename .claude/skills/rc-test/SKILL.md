@@ -27,20 +27,22 @@ Dieser Skill wird nach jedem Durchlauf nachgezogen, siehe „Pflege“ am Ende.
 
 ## 2. Build and assets
 
-Belong to the skill `release` (sections 4 and 5): eight green jobs, eight
-assets, pre-release status. If someone else tagged, run that check once
-before installing.
+Belong to the skill `release` (sections 4 and 5): green jobs, complete assets,
+`SHA256SUMS`, build provenance, pre-release status. If someone else tagged, run
+that check once before installing.
 
 ## 3. Installieren
 
 `scripts/agentkit_setup.ps1 -Version <tag> -NoCompletions`.
 
-- **Laufende Sitzungen:** Das Skript bricht mit „agentkit läuft gerade“ ab,
+- **Ohne Installation:** `gh release download <tag> -D <leeres Verzeichnis>`,
+  dort `sha256sum -c SHA256SUMS`, dann die Binaries direkt aufrufen (unter Linux
+  und macOS vorher `chmod +x`).
+- **Laufende Sitzungen:** Das Skript bricht mit „agentkit is running“ ab,
   wenn die installierte Exe selbst läuft. Ein agentkit aus einem anderen
   Verzeichnis (etwa eine TUI-Sitzung aus `target\release`) stört nicht. Eine
   laufende Sitzung gehört dem Nutzer und wird nicht beendet: ihn bitten, sie zu
-  schließen, oder die Assets mit `gh release download <tag>` in ein eigenes
-  Verzeichnis holen und von dort testen.
+  schließen, oder ohne Installation testen.
 - `~/.agentkit/config.json` darf sich durch die Installation nicht ändern.
 - Danach `agentkit --version` prüfen.
 
@@ -59,8 +61,9 @@ Kennzeichen im Fehlertext: `os error 10060` ist ein gescheiterter
 TCP-Verbindungsaufbau, es wurde nie HTTP gesprochen. Ein `HTTP 4xx` dagegen ist
 eine Antwort des Anbieters und gehört untersucht.
 
-Das Skript liest den Endpunkt aus `AZURE_OPENAI_ENDPOINT`; für andere Anbieter
-`-Endpoint HOST` angeben. Meldet es, dass der Name nicht auflösbar ist oder die
+Das Skript liest den Endpunkt aus `AZURE_OPENAI_ENDPOINT`, sonst aus
+`OPENAI_BASE_URL`; für andere Anbieter `-Endpoint HOST` angeben. `agentkit config
+show` nicht ganz ausgeben: Es zeigt die letzten vier Zeichen der Keys. Meldet es, dass der Name nicht auflösbar ist oder die
 Kontrolle nie erreichbar war, ist nichts gemessen — dann mit `-Control` ein
 anderes Ziel wählen.
 
@@ -77,34 +80,61 @@ bash .claude/skills/rc-test/pakete-pruefen.sh "$(which agentkit)" <skills.json> 
 ```
 
 Das Skript arbeitet in einem Wegwerf-`AGENTKIT_HOME` und prüft die Verben
-`skills` und `plugins`, zwölf präparierte Pakete und die Prüfung beim Laden.
-Erwartet ist „Alle Prüfungen bestanden“.
+`skills` und `plugins`, präparierte Pakete, die Prüfung beim Laden und das
+CLI ohne Modell: entfernte Flags, `--sandbox` je Plattform, `checkpoints purge`,
+`--image`, Hooks, `work`, `graph doctor`. Erwartet ist „Alle Prüfungen
+bestanden“. Für jede Variante (voll und cli) und unter Linux/WSL laufen lassen.
 
 Dazu von Hand:
 
-- **cli-Variante:** `--version`, und `--tui` muss mit „kein TUI“ abweisen.
+- **cli-Variante:** `--version`, und `--tui` muss mit „kein TUI“ abweisen
+  (Exit 0, also auf die Meldung achten).
+- **TUI:** starten, mit `--demo` „17 + 25“ fragen, mit zweimal Ctrl+D beenden;
+  braucht eine echte Konsole (Abschnitt 6).
+- **`graph doctor --repair` am Terminal:** in einem Wegwerf-Workspace mit
+  `.agentkit/graph/index.md` und einem leeren `.md` unter `canonical/`. „n“
+  ändert nichts, „j“ benennt es in `.md.broken` um.
+- **`--upgrade`, nur auf einer Kopie der Binary:** `--memory --upgrade` und
+  `--upgrade --memory` enden mit Exit 3. `--upgrade 0.33.0` (Release ohne
+  `SHA256SUMS`) bricht ab. Danach ist der Hash der Kopie jeweils unverändert.
+- **Trace:** `--demo --trace DIR "17 + 25"` schreibt je ein `run_manifest` und
+  `run_outcome`.
 - **`pack`:** `agentkit skills pack agentkit_app/skills` und `plugins pack
   agent_framework_rs/examples/dokumente/plugin agentkit_app/plugins/coding` mit den Release-Assets
   vergleichen. Unter Windows weichen Dateien mit CRLF im Checkout ab; das ist
   der Checkout, kein Fehler von `pack`.
-- **MCP-Server:** `printf '/mcp\n/exit\n' | agentkit --repl --no-graph` muss
-  die Server aus `~/.agentkit/.mcp.json` als verbunden zeigen. „program not
-  found“ heißt ab 0.33.0: der Starter liegt nicht im `PATH` dieser Shell. Die
+- **MCP-Server:** `printf '/mcp\n/mcp retry weg\n/exit\n' | agentkit --repl
+  --demo --no-graph --mcp-config DATEI`. In DATEI steht ein Server `kind`
+  (`agentkit` mit `["mcp-serve", "--demo", "--no-mcp"]`, siehe Falle
+  „MCP-Rekursion“) und ein Server `weg` mit einem Pfad, den es nicht gibt. `kind`
+  ist verbunden, `weg` nicht (`os error 2` oder `3`), und der neue Versuch meldet
+  die restlichen Versuche. Ohne `--mcp-config` zeigt `/mcp` die Server aus
+  `~/.agentkit/.mcp.json`.
+- **„program not found“** bei einem Server, der nur mit Namen eingetragen ist,
+  heißt: der Starter liegt nicht im `PATH` dieser Shell. Die
   Shell des Tests kann einen anderen `PATH` haben als das Terminal des Nutzers;
   vor einem Befund dort gegenprüfen. „Verbindung geschlossen“ bei einem
   `npx`-Server heißt meist, dass `npx` sein `node` nicht findet.
+- **Skills über MCP:** `mcp-serve --demo --no-mcp --expose-skills --skills
+  agentkit_app/skills`, auf stdin je eine Zeile `initialize`, `resources/list`
+  und `prompts/list`: Beide Listen nennen die Skills. Ohne `--expose-skills`
+  kommt `-32601`.
 - **Installation per Name** (nur nach einem stabilen Tag): in einem
   Wegwerf-`AGENTKIT_HOME` `agentkit skills install diff-review` und `agentkit
-  plugins install dokumente`; beide müssen aus dem Release laden.
+  plugins install dokumente`; beide müssen aus dem Release laden. Der
+  Download wird gegen `SHA256SUMS` geprüft.
 - **ACP über TCP:** `acp --listen 127.0.0.1:PORT -w DIR` mit
   `AGENTKIT_ACP_TOKEN`, dann über `acp --connect` ein `initialize` und
-  `session/new` schicken. Ein falsches Token muss mit Exit 2 enden.
+  `session/new` schicken. Ein falsches Token muss mit Exit 2 enden. Mit
+  `--demo` am Server läuft auch `session/prompt` bis `stopReason`.
 
 ### Mit echtem Modell
 
 Arbeitsverzeichnis im Scratchpad anlegen, nie im Repo. Als Testdokument dient
 ein PDF mit Gliederung und mindestens 50 Seiten; die Beispiele unten nennen es
-`tvl.pdf` (ein Tarifvertrag). Liegt keines bereit, den Nutzer danach fragen.
+`tvl.pdf` (ein Tarifvertrag), für den Vergleich zweier Dokumente dazu eine
+zweite Fassung. Vor dem Test bereitlegen lassen: Eine Agentensitzung darf oft
+nichts herunterladen.
 
 Die Modell-Tests brauchen Skills und Plugin im echten `~/.agentkit`, weil
 `pakete-pruefen.sh` nur in sein Wegwerf-Verzeichnis installiert:
@@ -129,6 +159,14 @@ gehört in den Bericht (Abschnitt 6, „Eigener Zustand“).
 | Skill in Benutzung | `diff-review` auf einem Repo mit eingebautem Fehler | der Fehler wird genannt |
 | Denktiefe | `--reasoning-effort low`, dann ein ungültiger Wert | Antwort; dann klare Meldung und Exit 2 |
 | ACP-Prompt | `agentkit run dokumente acp --listen …`, `session/prompt` über die Brücke | Antworttext und Abschluss mit `stopReason` |
+| Bild | `--image bild.png "Was ist zu sehen?"` mit einem Modell, das Bilder versteht | Antwort beschreibt das Bild |
+| `web_fetch` | nach einer öffentlichen Seite fragen, ohne und mit `AGENTKIT_WEB_FETCH=1 … -y`; dann nach `http://127.0.0.1/` | ohne Schalter fehlt das Werkzeug; mit Schalter Text der Seite; lokale Adresse abgelehnt |
+| `.gitignore` | in einem Git-Repo mit `grep` nach einem Wort suchen lassen, das auch in einer ignorierten Datei steht | ignorierte Datei fehlt; mit `include_ignored` erscheint sie |
+| `AGENTS.md` im Unterordner | Datei in einem Unterordner bearbeiten lassen, dessen `AGENTS.md` eine auffällige Regel enthält | die Regel wird befolgt |
+| Eigener Befehl | `~/.agentkit/commands/NAME.md` anlegen, im REPL `/NAME text` | Prompt läuft, `$ARGUMENTS` ist ersetzt |
+| `/undo` über Sitzungen | Wegwerf-Home mit `"persist_undo": true`; im REPL mit `--session FILE` eine Datei ändern lassen, neu starten, `/undo`; noch einmal ändern, `checkpoints purge` | alter Inhalt zurück; `purge` leert `AGENTKIT_HOME/checkpoints` für den Workspace. Einmal-Aufrufe legen nichts ab |
+| `--sandbox` (Linux/WSL) | `run_shell` soll außerhalb des Workspace schreiben | Schreiben scheitert, im Workspace gelingt es |
+| `work` | Projekt mit `--items` anlegen, `work run`; aus einem zweiten Terminal `pause`, dann `resume`; ein offenes Item mit `edit-item` ändern, eines mit `delete-item` löschen | Lauf hält an und setzt fort; der neue Text gilt, das gelöschte Item läuft nicht |
 
 Fundstellen nachprüfen: Die zitierte Stelle in den Abschnittsdateien unter
 `.agentkit/docs/<name>/` suchen. Eine nicht nachgeprüfte Seitenzahl im Bericht
@@ -139,7 +177,21 @@ als solche kennzeichnen.
 - **stdin:** Jeder nicht interaktive Aufruf braucht `</dev/null`, sonst liest
   agentkit stdin bis EOF und hängt.
 - **Exit-Code:** direkt nach dem Aufruf sichern. Ein `echo` oder eine Pipe
-  dazwischen überschreibt ihn (`${PIPESTATUS[0]}` verwenden).
+  dazwischen überschreibt ihn (`${PIPESTATUS[0]}` verwenden). Exit 101 hinter
+  `| head` ist kein Befund: `head` hat die Pipe geschlossen. In eine Datei
+  schreiben und die kürzen.
+- **MCP-Rekursion:** `agentkit mcp-serve` nie ohne `--no-mcp` in die `.mcp.json`
+  desselben `AGENTKIT_HOME` eintragen; jeder Server startet sonst den nächsten.
+  Kennzeichen: „MCP-Timeout … 'initialize'“ und schnell wachsende Prozesszahl.
+  Eindämmen: die Test-Exe umbenennen, dann die eigenen Prozesse per PID beenden.
+- **Echte Konsole:** TUI und `graph doctor --repair` brauchen eine; ohne sie
+  wartet die TUI endlos. Unter Linux hilft `script -qfec`, unter Windows eine
+  eigene Konsole mit `WriteConsoleInput`. Enter mindestens 1 s nach dem Text
+  schicken, sonst gilt beides als eingefügter Text. Ctrl+D beendet nur bei
+  leerem Eingabefeld.
+- **WSL aus Git Bash:** `MSYS_NO_PATHCONV=1 wsl.exe -d <distro> -e bash <skript>`.
+  Ohne die Variable wird der Pfad umgeschrieben, ohne `-e` ersetzt eine zweite
+  Shell die Variablen vorab.
 - **Stdout und Stderr trennen:** Die Antwort steht auf stdout, die Werkzeugspur
   auf stderr. Beide in eigene Dateien schreiben, sonst geht bei einem Fehler
   die Ursache verloren.
@@ -174,8 +226,12 @@ Nach jedem Durchlauf, bevor die Sitzung endet:
   solange er sich nachmessen lässt.
 - **Offene Lücken** des letzten Durchlaufs stehen hier, bis sie geschlossen
   sind:
-  - vollständiger ACP-Prompt (27.11.2026 am Netzausfall gescheitert)
-  - TUI, die Linux-Binaries, volle Auswertung und Vergleich zweier Dokumente
+  - ACP-Prompt mit echtem Modell (mit `--demo` bis `stopReason` belegt)
+  - volle Auswertung und Vergleich zweier Dokumente
+  - Linux mit echtem Modell und TUI-Bedienung über Start, Prompt und Ende hinaus
+    (Freigabe-Karten); die Linux-Binaries x86_64 sind ohne Modell belegt
+  - die Binaries für macOS, Linux aarch64 und musl
+  - Ausweichmodell (`*_FALLBACK_MODELS`): braucht ein HTTP 429 des Anbieters
   - das Setup-Skript, während die installierte Exe läuft, und während ein
     agentkit aus einem anderen Verzeichnis läuft
 
