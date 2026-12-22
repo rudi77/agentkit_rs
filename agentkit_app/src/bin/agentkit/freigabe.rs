@@ -3,11 +3,14 @@
 
 use std::io::Write;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
+use std::time::Duration;
 
 use agentkit::coding::ApproveFn;
+use agentkit::Cancel;
 
 use super::render::notify;
+use super::terminal::{eprintln, println};
 use super::Pal;
 
 /// Die Freigabe-Policy ohne Rückfrage-Kanal: `-y` und die dauerhafte
@@ -169,14 +172,61 @@ pub(super) static FREIGABE_LAEUFT: AtomicBool = AtomicBool::new(false);
 /// nach jedem Bild wieder her; die Rückfrage hält sie bis zur Antwort.
 pub(super) static STDERR_ZEILE: Mutex<()> = Mutex::new(());
 
-/// approve-Callback für `run_shell`: fragt mit eingefärbtem Prompt nach.
+/// How often a waiting approval looks at the stop switch.
+const STOP_POLL: Duration = Duration::from_millis(50);
+
+/// Runs `read` in a helper thread and waits for its answer or for `stop`.
+/// `None` = no answer: reading failed or the run was stopped, also when the
+/// answer came at the same moment.
+///
+/// After a stop the helper still sits in `read` and would swallow the next
+/// line of the terminal. That is harmless only because nobody asks again: the
+/// switch of a work run stays set until the process ends, and `confirm_shell`
+/// refuses without a question while it is set.
+fn read_answer(
+    stop: &Cancel,
+    read: impl FnOnce() -> Option<String> + Send + 'static,
+) -> Option<String> {
+    let (tx, rx) = mpsc::channel();
+    std::thread::spawn(move || {
+        let _ = tx.send(read());
+    });
+    loop {
+        let received = rx.recv_timeout(STOP_POLL);
+        if stop.load(Ordering::SeqCst) {
+            return None;
+        }
+        match received {
+            Ok(answer) => return answer,
+            Err(mpsc::RecvTimeoutError::Timeout) => {}
+            Err(mpsc::RecvTimeoutError::Disconnected) => return None,
+        }
+    }
+}
+
+fn read_stdin_line() -> Option<String> {
+    let mut line = String::new();
+    std::io::stdin().read_line(&mut line).ok().map(|_| line)
+}
+
+/// The approve callback of `run_shell`: asks with a colored prompt. With
+/// `stop`, setting that switch ends the wait and counts as a refusal
+/// (`agentkit work`: a `work pause`/`cancel` must not wait for an answer).
+/// Only for a switch that is never reset, see [`read_answer`].
 pub(super) fn confirm_shell(
     command: &str,
     pal: Pal,
     notify_on: bool,
     perms: &Mutex<Permissions>,
+    stop: Option<&Cancel>,
 ) -> bool {
-    // Schon erlaubt (per `-y` oder „immer") -> gar nicht erst fragen.
+    // Before the allowlist: a stopped run starts no command, not even one that
+    // needs no question.
+    let stopped = || stop.is_some_and(|s| s.load(Ordering::SeqCst));
+    if stopped() {
+        return false;
+    }
+    // Already allowed (by `-y` or "always"): do not ask at all.
     if !perms.lock().unwrap().fragt_nach(command) {
         return true;
     }
@@ -214,10 +264,16 @@ pub(super) fn confirm_shell(
         pal.yellow, pal.reset
     );
     let _ = std::io::stderr().flush();
-    let mut ans = String::new();
-    if std::io::stdin().read_line(&mut ans).is_err() {
+    let answer = match stop {
+        Some(stop) => read_answer(stop, read_stdin_line),
+        None => read_stdin_line(),
+    };
+    let Some(ans) = answer else {
+        if stopped() {
+            eprintln!("\n  Run stopped, command refused.");
+        }
         return false;
-    }
+    };
     match ans.trim().to_lowercase().as_str() {
         "j" | "ja" | "y" | "yes" => true,
         "i" | "immer" | "a" | "always" => {
@@ -239,6 +295,63 @@ pub(super) fn confirm_shell(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// #389: a prompt nobody answers ends with the stop switch.
+    #[test]
+    fn stop_ends_the_wait_for_an_answer() {
+        let stop = agentkit::new_cancel();
+        let (asked_tx, asked_rx) = mpsc::channel();
+        // Keeps the scripted prompt waiting until the test is over.
+        let (_never, answer) = mpsc::channel::<String>();
+        let switch = stop.clone();
+        let stopper = std::thread::spawn(move || {
+            asked_rx.recv().unwrap();
+            switch.store(true, Ordering::SeqCst);
+        });
+        // In a thread of its own, so a wait that never ends fails the test
+        // instead of hanging it.
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let got = read_answer(&stop, move || {
+                asked_tx.send(()).unwrap();
+                answer.recv().ok()
+            });
+            done_tx.send(got).unwrap();
+        });
+        let got = done_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the wait did not end with the stop switch");
+        assert_eq!(got, None);
+        stopper.join().unwrap();
+    }
+
+    #[test]
+    fn an_answer_counts_only_while_the_run_is_not_stopped() {
+        let yes = || Some("j\n".to_string());
+        let stop = agentkit::new_cancel();
+        assert_eq!(read_answer(&stop, yes).as_deref(), Some("j\n"));
+        assert_eq!(read_answer(&stop, || None), None, "reading failed");
+
+        stop.store(true, Ordering::SeqCst);
+        assert_eq!(read_answer(&stop, yes), None);
+        // No question at all: a helper left behind could take its answer.
+        // An allowlisted command does not start any more either.
+        let mut allowed = Permissions::default();
+        allowed.erlaube_dauerhaft("cargo test");
+        for (command, perms) in [
+            ("git push", Permissions::default()),
+            ("cargo test", allowed),
+        ] {
+            let perms = Mutex::new(perms);
+            assert!(!confirm_shell(
+                command,
+                Pal::plain(),
+                false,
+                &perms,
+                Some(&stop)
+            ));
+        }
+    }
 
     #[test]
     fn permissions_merkt_sich_das_programm() {

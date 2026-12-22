@@ -31,7 +31,7 @@ pub(crate) use checkpoint_store::take_deferred_warnings;
 pub(crate) use checkpoint_store::warn_user;
 pub use checkpoint_store::{purge_checkpoints, purge_workspace_checkpoints, sweep_orphans};
 use checkpoint_store::{CheckpointStore, Fingerprint};
-use git_visible::{git_visible, GitVisible, Visibility};
+use git_visible::{fold_case, git_visible, GitVisible, Visibility};
 // Public for crates that run commands of their own (agentkit_work).
 pub use shells::lifeline::{spawn_tied, Lifeline};
 use shells::BackgroundShells;
@@ -356,8 +356,69 @@ pub struct Checkpoint {
     pub(crate) nachher: Option<Fingerprint>,
 }
 
-/// Approve-Callback für `run_shell`: bekommt den Befehl, gibt `true` zum Ausführen.
+/// Approval callback for `run_shell`: gets the command, returns `true` to run
+/// it. Other tools ask with a command of their own (`web_fetch <url>`); which
+/// tool asks tells [`ApprovalRequest::for_command`], never the command itself.
+/// Whoever calls the callback does so through [`ApprovalRequest::ask`].
 pub type ApproveFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// Which tool an approval is for, and what it is about to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalRequest {
+    /// The asking tool: `run_shell`, `shell_start` or `web_fetch`; also
+    /// `mcp_server` (starting a server again) and `work_check` (the check
+    /// command of a work item).
+    pub tool: &'static str,
+    /// What the tool acts on: the command, or the URL as it is fetched.
+    pub text: String,
+}
+
+thread_local! {
+    /// The running approval: its command and its request.
+    static APPROVAL_REQUEST: std::cell::RefCell<Option<(String, ApprovalRequest)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+impl ApprovalRequest {
+    pub fn new(tool: &'static str, text: &str) -> Self {
+        ApprovalRequest {
+            tool,
+            text: text.to_string(),
+        }
+    }
+
+    /// The request an [`ApproveFn`] is asked about with `command`; `None`
+    /// when nobody named the tool behind exactly this command. A callback
+    /// that asks about something else on its own thus never gets the request
+    /// it runs for.
+    ///
+    /// Kept beside the callback instead of in its signature, so it also gets
+    /// through callbacks that wrap another one. Bound to the calling thread:
+    /// a callback that asks on another thread reads it before it hands over.
+    pub fn for_command(command: &str) -> Option<ApprovalRequest> {
+        APPROVAL_REQUEST.with(|r| {
+            r.borrow()
+                .as_ref()
+                .filter(|(asked, _)| asked == command)
+                .map(|(_, request)| request.clone())
+        })
+    }
+
+    /// Calls `approve` with `command` as the question about this request.
+    /// May be nested: the outer request is back when this one is answered.
+    pub fn ask(self, approve: &ApproveFn, command: &str) -> bool {
+        /// Puts the outer request back, also when the callback panics.
+        struct Restore(Option<(String, ApprovalRequest)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                APPROVAL_REQUEST.with(|r| *r.borrow_mut() = self.0.take());
+            }
+        }
+        let request = Some((command.to_string(), self));
+        let _outer = Restore(APPROVAL_REQUEST.with(|r| r.replace(request)));
+        approve(command)
+    }
+}
 
 /// Leitplanken für `run_shell` — aus dem Frontmatter der Projekt-Instruktionen
 /// (`AGENTS.md`, siehe [`crate::load_project_instructions`]).
@@ -548,6 +609,13 @@ pub struct CodingTools {
     /// Schwarm-Mitglied, Work-Item-Agent — registriert seine Tools mit
     /// denselben Hooks.
     hooks: Arc<Hooks>,
+    /// Bound to every registry built by [`CodingTools::register`], so the
+    /// MCP restarts of this agent, its sub-agents and swarm members ask this
+    /// agent's approval, not that of another agent on the same hub.
+    mcp_restart_approval: Option<ApproveFn>,
+    /// See [`CodingTools::on_mcp_tool_result`]. Bound to the registries like
+    /// the approval and shared by all clones.
+    mcp_result_listener: crate::mcp::AgentListener,
     /// Language servers for diagnostics after `write_file`/`edit_file`
     /// ([`crate::lsp`]), shared by all clones like `shells`: one server
     /// process per language for the whole session. `None` = off.
@@ -615,6 +683,8 @@ impl CodingTools {
             read_roots: Arc::new(Vec::new()),
             add_dirs: Arc::new(RwLock::new(Vec::new())),
             hooks: Arc::new(Hooks::default()),
+            mcp_restart_approval: None,
+            mcp_result_listener: Default::default(),
             lsp: None,
             shells: Arc::new(Mutex::new(BackgroundShells::default())),
             background_shells: false,
@@ -659,6 +729,32 @@ impl CodingTools {
     /// VOR `register()` aufrufen.
     pub fn with_hooks(mut self, hooks: Hooks) -> Self {
         self.hooks = Arc::new(hooks);
+        self
+    }
+
+    /// Sets the approval for MCP restarts (see the field). Call it BEFORE
+    /// `register()`, like [`Self::with_hooks`].
+    pub(crate) fn with_mcp_restart_approval(mut self, approve: ApproveFn) -> Self {
+        self.mcp_restart_approval = Some(approve);
+        self
+    }
+
+    /// Reports every successful MCP tool result of this agent, its sub-agents
+    /// and its swarm members to `listener`, whichever other agents share the
+    /// hub. For [`crate::ExtraTools`] closures: works for all MCP tools that
+    /// the [`crate::McpHub`] adds to a registry after this call, also when
+    /// [`Self::register`] filled that registry before. Tools a caller adds
+    /// with [`crate::MCPClient::register`] are not reported. A later call
+    /// replaces the listener.
+    pub fn on_mcp_tool_result(&self, listener: crate::ToolResultListener) {
+        *self.mcp_result_listener.lock().unwrap() = Some(listener);
+    }
+
+    /// Leaves the listener of [`Self::on_mcp_tool_result`], for helpers whose
+    /// results are recorded another way. Registries of the returned instance
+    /// report to a listener set on it, else to the hub's.
+    pub fn without_mcp_result_listener(mut self) -> Self {
+        self.mcp_result_listener = Default::default();
         self
     }
 
@@ -801,12 +897,16 @@ impl CodingTools {
             return None;
         }
         let cmd = command.replace('\\', "/");
-        // Pfad-artige Tokens einsammeln (auch aus Anführungszeichen heraus).
+        // Collect path-like tokens (also from inside quotes). Each counts with
+        // and without its leading `./`, `../` or `/`: only the full spelling
+        // names an absolute path and appears after a redirection, only the
+        // short one is right after a `cd` into a subdirectory.
         let kandidaten: Vec<String> = cmd
             .split(|c: char| c.is_whitespace() || "'\"()<>|;,".contains(c))
             .filter(|t| t.contains('/') || t.contains('.'))
-            .map(|t| t.trim_matches(|c| c == '.' || c == '/').to_string())
+            .map(|t| t.trim_end_matches(['.', '/']))
             .filter(|t| !t.is_empty())
+            .flat_map(|t| [t.trim_start_matches(['.', '/']).to_string(), t.to_string()])
             .collect();
         for kandidat in kandidaten {
             if self.ist_geschuetzt(&kandidat).is_none() {
@@ -817,6 +917,8 @@ impl CodingTools {
             if !self.safe(&kandidat).map(|p| p.exists()).unwrap_or(false) {
                 continue;
             }
+            // Quotes around the target do not change it: `> "./work.lock"`.
+            let plain = cmd.replace(['"', '\''], "");
             let quoted = regex_lite_escape(&kandidat);
             // 1) Umleitung/Kopie/In-Place-Edit MIT diesem Pfad als Ziel.
             let ziel_marker = [
@@ -827,10 +929,16 @@ impl CodingTools {
                 format!("tee {quoted}"),
                 format!("tee -a {quoted}"),
             ];
-            if ziel_marker.iter().any(|m| cmd.contains(m.as_str())) {
+            if ziel_marker.iter().any(|m| plain.contains(m.as_str())) {
                 return Some(kandidat);
             }
-            if (cmd.contains("sed -i") || cmd.contains("cp ") || cmd.contains("mv "))
+            // An absolute path that `cp` only reads from is no target.
+            let copies_from = Path::new(&kandidat).has_root()
+                && !cmd.contains("sed -i")
+                && !cmd.contains("mv ")
+                && !ends_a_command(&plain, &kandidat);
+            if !copies_from
+                && (cmd.contains("sed -i") || cmd.contains("cp ") || cmd.contains("mv "))
                 && cmd.contains(&kandidat)
                 && cmd.rfind(&kandidat) > cmd.find("sed -i").or(cmd.find("cp ")).or(cmd.find("mv "))
             {
@@ -857,22 +965,53 @@ impl CodingTools {
         None
     }
 
-    /// Ist dieser Pfad gesperrt? Vergleich auf dem workspace-relativen Pfad mit
-    /// `/` als Trenner, damit dieselben Muster unter Windows und Linux passen.
+    /// Is this path protected? Compared on the workspace-relative path with `/`
+    /// as separator, so the same patterns fit on Windows and Linux. The path is
+    /// normalised like in [`Self::safe`] first, because the model's spelling
+    /// (`sub/../work.jsonl`, an absolute path) does not change which file it
+    /// writes; nor does the case where the file system ignores it. An existing
+    /// file also counts under its real path, because a write follows links.
     ///
-    /// Gematcht wird mit [`glob_match`] — derselbe Matcher, den `glob_files`
-    /// benutzt. Ein Muster ohne `/` gilt zusätzlich für den bloßen Dateinamen,
-    /// sonst müsste man `**/test_*.py` schreiben, wo `test_*.py` gemeint ist.
+    /// Matched with [`glob_match`], the matcher of `glob_files`. A pattern
+    /// without `/` also applies to the bare file name; otherwise one would have
+    /// to write `**/test_*.py` where `test_*.py` is meant. A pattern that leaves
+    /// the workspace (absolute or `../`) is resolved like the path.
     fn ist_geschuetzt(&self, path: &str) -> Option<String> {
         if self.protected.is_empty() {
             return None;
         }
-        let rel = path.replace('\\', "/");
-        let rel = rel.trim_start_matches("./");
-        let name = rel.rsplit('/').next().unwrap_or(rel);
+        let ws = &self.inner.workspace;
+        // `\` separates only on Windows; elsewhere it is part of a name.
+        let text = |p: &Path| {
+            let text = p.to_string_lossy();
+            fold_case(&if cfg!(windows) {
+                text.replace('\\', "/")
+            } else {
+                text.into_owned()
+            })
+        };
+        let written = normalize(&ws.join(path));
+        let real = kanonisch(&written);
+        let targets = [Some(written), real].into_iter().flatten().map(|target| {
+            let rel = target.strip_prefix(ws).map_or_else(|_| text(&target), text);
+            (
+                without_windows_aliases(&rel),
+                without_windows_aliases(&text(&target)),
+            )
+        });
+        let targets: Vec<(String, String)> = targets.collect();
         self.protected
             .iter()
-            .find(|m| glob_match(m, rel) || (!m.contains('/') && glob_match(m, name)))
+            .find(|pattern| {
+                let m = fold_case(pattern);
+                let full_pattern = text(&normalize(&ws.join(pattern)));
+                targets.iter().any(|(rel, full)| {
+                    let name = rel.rsplit('/').next().unwrap_or(rel);
+                    glob_match(&m, rel)
+                        || (!m.contains('/') && glob_match(&m, name))
+                        || glob_match(&full_pattern, full)
+                })
+            })
             .cloned()
     }
 
@@ -1001,7 +1140,7 @@ impl CodingTools {
         path: &str,
         whole_file: bool,
         budget: usize,
-        seen: &Mutex<std::collections::HashSet<PathBuf>>,
+        seen: &nested_instructions::Seen,
     ) -> Option<String> {
         let target = kanonisch(&self.safe_read(path).ok()?)?;
         let dir = if target.is_dir() {
@@ -1010,25 +1149,9 @@ impl CodingTools {
             target.parent()?.to_path_buf()
         };
         let own = whole_file.then_some(target.as_path());
-        nested_instructions::note(&self.inner.workspace, &dir, own, budget, seen)
-    }
-
-    /// The nested-instructions note a write to `path` has to wait for, or
-    /// `None`. The target may not exist yet: its nearest existing directory
-    /// counts.
-    fn nested_instructions_before_write(
-        &self,
-        path: &str,
-        seen: &Mutex<std::collections::HashSet<PathBuf>>,
-    ) -> Option<String> {
-        let dir = nested_instructions::existing_dir(&self.safe_write(path).ok()?)?;
-        nested_instructions::note(
-            &self.inner.workspace,
-            &dir,
-            None,
-            nested_instructions::NOTE_LIMIT,
-            seen,
-        )
+        seen.lock()
+            .ok()?
+            .note(&self.inner.workspace, &dir, own, budget)
     }
 
     pub fn list_files(&self, path: &str) -> Result<String, String> {
@@ -1545,9 +1668,9 @@ impl CodingTools {
                     ))
                 }
             }
-            Ok(RunOutcome::Timeout) => Ok("ERROR: git-Timeout nach 30s.".to_string()),
+            Ok(RunOutcome::Timeout) => Ok("ERROR: git timed out after 30s.".to_string()),
             Ok(RunOutcome::Cancelled) => Ok(CANCELLED_RESULT.to_string()),
-            Err(e) => Ok(format!("ERROR: git nicht ausführbar: {e}")),
+            Err(e) => Ok(format!("ERROR: git failed: {e}")),
         }
     }
 
@@ -1800,8 +1923,8 @@ impl CodingTools {
 
     /// Guardrails, protected paths and the approval callback for a shell
     /// command. `Some(text)` = refused, `text` is the soft tool result.
-    /// Shared by `run_shell` and `shell_start`.
-    fn shell_vorpruefung(&self, command: &str) -> Option<String> {
+    /// Shared by `run_shell` and `shell_start`; `tool` is the one that asks.
+    fn shell_vorpruefung(&self, tool: &'static str, command: &str) -> Option<String> {
         // Guardrails BEFORE the approval callback: `-y` lives in the callback,
         // and a block it could lift would be no block. The refusal is a soft
         // result, like a refusal by the human: the model should correct itself,
@@ -1825,7 +1948,7 @@ Verhalten herstellt."
         }
         if self.inner.approval
             && !self.guardrails.erlaubt(command)
-            && !(self.inner.approve)(command)
+            && !ApprovalRequest::new(tool, command).ask(&self.inner.approve, command)
         {
             return Some("ABGELEHNT vom Benutzer.".to_string());
         }
@@ -1847,7 +1970,7 @@ Verhalten herstellt."
     }
 
     pub fn run_shell(&self, command: &str) -> Result<String, String> {
-        if let Some(refused) = self.shell_vorpruefung(command) {
+        if let Some(refused) = self.shell_vorpruefung("run_shell", command) {
             return Ok(refused);
         }
         let mut cmd = shell_command(command);
@@ -1901,6 +2024,8 @@ Verhalten herstellt."
     /// für eine read-only-Sub-Agenten-Rolle); `None` = alle Tools.
     pub fn register(&self, registry: &mut ToolRegistry, only: Option<&[&str]>) {
         registry.workspace_hooks = (!self.hooks.is_empty()).then(|| self.workspace_hooks());
+        registry.mcp_restart_approval = self.mcp_restart_approval.clone();
+        registry.mcp_result_listener = self.mcp_result_listener.clone();
         let want = |name: &str| only.map_or(true, |o| o.contains(&name));
         let vorher: std::collections::HashSet<String> = registry.names().into_iter().collect();
 
@@ -2214,16 +2339,22 @@ Verhalten herstellt."
         }
 
         // One set per registration = per agent: see `nested_instructions::Seen`.
-        let seen: Option<nested_instructions::Seen> = self
-            .nested_instructions
-            .then(|| Arc::new(Mutex::new(std::collections::HashSet::new())));
+        let seen: Option<nested_instructions::Seen> =
+            self.nested_instructions.then(Default::default);
         if let Some(seen) = &seen {
             // The note may be gone from the context after a reset, rewind or
             // compaction: show it again then.
-            let seen = seen.clone();
+            let all = seen.clone();
             registry.on_context_reset(Arc::new(move || {
-                if let Ok(mut seen) = seen.lock() {
+                if let Ok(mut seen) = all.lock() {
                     seen.clear();
+                }
+            }));
+            // ctxman drops single results on its own: only their notes are gone.
+            let some = seen.clone();
+            registry.on_carrier_change(Arc::new(move |change| {
+                if let Ok(mut seen) = some.lock() {
+                    seen.carrier_changed(change);
                 }
             }));
         }
@@ -2665,7 +2796,37 @@ fn walk_files(root: &Path, cancel: Option<&Cancel>, git: Option<&GitVisible>) ->
 /// Deadline of every git child of the coding tools.
 const GIT_TIMEOUT_SECS: u64 = 30;
 
-/// `git -C <repo>` that cannot start a program from the repository's own
+/// Variables that point Git at another repository, index or object store
+/// (`git rev-parse --local-env-vars` without the configuration ones). A Git
+/// hook that starts the agent passes them on; they win over `-C`, so Git would
+/// answer for another repository than the one asked about.
+const GIT_LOCATION_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_GRAFT_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+];
+
+/// `git` that finds its repository from its directory, whatever the
+/// environment says ([`GIT_LOCATION_VARS`]). For every Git call about a
+/// workspace, here and in the other crates.
+pub fn git_command() -> Command {
+    let mut cmd = Command::new("git");
+    for var in GIT_LOCATION_VARS {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
+/// [`git_command`] with `-C <repo>` that cannot start a program from the repository's own
 /// configuration.
 ///
 /// That configuration is workspace content, so it is untrusted, and the
@@ -2675,7 +2836,7 @@ const GIT_TIMEOUT_SECS: u64 = 30;
 /// `git_show` also disable external diff and textconv drivers in their own
 /// arguments.
 fn hardened_git(repo: &Path) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = git_command();
     cmd.arg("-C")
         .arg(repo)
         .args(["-c", "color.ui=false"])
@@ -2832,9 +2993,9 @@ fn pwsh_available() -> bool {
     })
 }
 
-/// Ergebnis von [`run_with_timeout`]: regulär fertig, Frist abgelaufen oder
-/// von außen abgebrochen (Stop-Knopf). In den letzten beiden Fällen wurde der
-/// Kindprozess abgeschossen.
+/// Result of [`run_with_timeout`]: finished regularly, timed out, or cancelled
+/// from outside (stop button). In the last two cases the process tree was
+/// killed; if that failed, `run_with_timeout` returns an `Err` instead.
 pub(crate) enum RunOutcome {
     Done(std::process::Output),
     Timeout,
@@ -3017,6 +3178,40 @@ einen git-Befehl über run_shell (z. B. 'git config …')."
     )
 }
 
+/// Windows opens `name.`, `name ` and `name::$DATA` as `name`. `path` uses `/`;
+/// the drive (`C:`) stays. Elsewhere these are names of their own.
+fn without_windows_aliases(path: &str) -> String {
+    if !cfg!(windows) {
+        return path.to_string();
+    }
+    let plain = |(i, part): (usize, &str)| {
+        let is_drive = i == 0 && part.len() == 2 && part.ends_with(':');
+        let name = if is_drive {
+            part
+        } else {
+            part.split(':').next().unwrap_or(part)
+        };
+        name.trim_end_matches(['.', ' ']).to_string()
+    };
+    let parts: Vec<String> = path.split('/').enumerate().map(plain).collect();
+    parts.join("/")
+}
+
+/// Is `word` the last argument of a command in `script`, like the destination
+/// of `cp`?
+fn ends_a_command(script: &str, word: &str) -> bool {
+    script.match_indices(word).any(|(i, _)| {
+        let rest = script[i + word.len()..].trim_start_matches(['/', '.']);
+        let own_word =
+            rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || ";|&)".contains(c));
+        let line = rest.split([';', '|', '&', ')', '\n']).next().unwrap_or("");
+        own_word
+            && (line.trim().is_empty()
+                || line.trim_start().starts_with('>')
+                || line.trim_start().starts_with("2>"))
+    })
+}
+
 /// Minimales Escaping für die Marker-Suche: Wir bauen keine Regex, sondern
 /// suchen Teilzeichenketten — es gibt also nichts zu escapen. Die Funktion
 /// existiert als benannte Stelle, falls das je auf echte Muster umgestellt wird.
@@ -3161,19 +3356,28 @@ fn drain<R: std::io::Read + Send + 'static>(
 /// On Windows `taskkill /T` does this: it follows the parent-child chain down
 /// from the child. A grandchild whose parent already exited is no longer on
 /// that chain and keeps running. Background shells therefore also run in a
-/// Job Object (`shells::lifeline`), which catches those too.
-fn kill_tree(child: &mut std::process::Child) {
+/// Job Object (`shells::lifeline`), which catches those too, and so do
+/// foreground commands ([`spawn_foreground`]).
+///
+/// `Err` says why `taskkill` did not end the whole tree (a restricted session
+/// may deny it); the child itself is killed in any case. On Unix always `Ok`.
+fn kill_tree(child: &mut std::process::Child) -> Result<(), String> {
     #[cfg(windows)]
-    {
+    let tree = {
         // Before `Child::kill`: once the child is gone, `taskkill` finds no
         // children from its PID any more.
-        let _ = Command::new("taskkill")
+        let status = Command::new("taskkill")
             .args(["/T", "/F", "/PID", &child.id().to_string()])
             .stdin(std::process::Stdio::null())
             .stdout(std::process::Stdio::null())
             .stderr(std::process::Stdio::null())
             .status();
-    }
+        match status {
+            Ok(s) if s.success() => Ok(()),
+            Ok(s) => Err(format!("taskkill: {s}")),
+            Err(e) => Err(format!("taskkill: {e}")),
+        }
+    };
     #[cfg(unix)]
     {
         // Solange das Kind nicht per `wait` eingesammelt ist, kann seine PID
@@ -3185,19 +3389,70 @@ fn kill_tree(child: &mut std::process::Child) {
             .stderr(std::process::Stdio::null())
             .status();
     }
+    #[cfg(unix)]
+    let tree = Ok(());
     let _ = child.kill();
     let _ = child.wait();
+    tree
 }
 
-/// Starts a shell child the way every agent-run command is started: no
-/// inherited stdin, piped stdout/stderr, its own process group on Unix.
-fn spawn_piped(cmd: &mut Command) -> Result<std::process::Child, String> {
+/// Starts a foreground command. On Windows it runs in a Job Object like a
+/// background shell, because `taskkill /T` can be denied and misses orphaned
+/// grandchildren. Without a job (`None`) [`kill_tree`] has to do; a command
+/// must not fail because the job cannot be set up. Unix needs no lifeline
+/// here: the process group is enough.
+fn spawn_foreground(cmd: &mut Command) -> Result<(std::process::Child, Option<Lifeline>), String> {
     piped(cmd);
-    cmd.spawn().map_err(|e| e.to_string())
+    #[cfg(windows)]
+    {
+        if let Ok((child, lifeline)) = spawn_tied(cmd) {
+            return Ok((child, Some(lifeline)));
+        }
+        // `spawn_tied` left its "start suspended" flag on the command.
+        std::os::windows::process::CommandExt::creation_flags(cmd, 0);
+    }
+    let child = cmd.spawn().map_err(|e| e.to_string())?;
+    Ok((child, None))
 }
 
-/// The setup of [`spawn_piped`] without the spawn, so a caller can still
-/// change the process group (background shells join their guard's group).
+/// Ends a foreground command with its whole tree. `Err` if a part of the tree
+/// may have survived.
+fn end_foreground(
+    child: &mut std::process::Child,
+    lifeline: Option<Lifeline>,
+) -> Result<(), String> {
+    let Some(mut lifeline) = lifeline else {
+        return kill_tree(child);
+    };
+    lifeline.cut();
+    let _ = child.kill();
+    let _ = child.wait();
+    Ok(())
+}
+
+/// The outcome of a command that was ended early: the plain one, or an error
+/// that names the failed tree kill, so the caller's result shows it.
+fn ended_early(outcome: RunOutcome, killed: Result<(), String>) -> Result<RunOutcome, String> {
+    let Err(why) = killed else {
+        return Ok(outcome);
+    };
+    let what = match outcome {
+        RunOutcome::Cancelled => "cancelled",
+        _ => "timed out",
+    };
+    let text = format!(
+        "{what}, but the process tree could not be ended ({why}); \
+         processes started by the command may still be running"
+    );
+    // The user too: a cancelled run drops the results, and the Git filter of
+    // the search tools has none to show it in.
+    warn_user(&text);
+    Err(text)
+}
+
+/// The stdio and process group setup of every agent-run command: no inherited
+/// stdin, piped stdout/stderr, its own process group on Unix (a background
+/// shell then joins its guard's group instead).
 fn piped(cmd: &mut Command) {
     // No inherited stdin: in ACP/MCP server mode that is the protocol pipe, so
     // the child could steal JSON-RPC bytes from it, and PowerShell with
@@ -3212,29 +3467,41 @@ fn piped(cmd: &mut Command) {
     std::os::unix::process::CommandExt::process_group(cmd, 0);
 }
 
-/// Führt ein Kommando mit Timeout und kooperativem Abbruch aus.
+/// Runs a command with a timeout and cooperative cancellation.
 ///
-/// Deshalb bleibt das `Child` hier und wandert nicht in einen Warte-Thread: nur so
-/// lässt es sich beenden. Vorher lief ein abgelaufener Befehl im Hintergrund
-/// weiter — über eine lange Sitzung sammelte der Agent hängende Builds an, die
-/// weiter CPU und Sperren hielten. Bei Timeout und Abbruch endet der ganze
-/// Prozessbaum ([`kill_tree`]).
+/// That is why the `Child` stays here instead of moving into a waiting thread:
+/// only so can it be ended. Before, an expired command kept running in the
+/// background, and over a long session the agent collected hanging builds that
+/// held CPU and locks. On timeout and cancellation the whole process tree ends
+/// ([`end_foreground`]); if that fails, the result is an `Err` that says so.
 ///
-/// Die Pipes werden nebenläufig leergelesen — bliebe das aus, könnte ein Befehl
-/// mit viel Ausgabe an einer vollen Pipe blockieren und liefe immer in den Timeout.
+/// The pipes are drained concurrently. Otherwise a command with much output
+/// could block on a full pipe and always run into the timeout.
 ///
-/// Endet der Befehl regulär, bleiben von ihm gestartete Hintergrundprozesse
-/// (`npm start &`) am Leben — das ist gewollt. Sie halten aber die Pipes offen;
-/// deshalb wird auf die Leser nur [`LESER_FRIST`] lang gewartet statt bis zum
-/// EOF, das erst mit dem Ende des Hintergrundprozesses käme.
+/// If the command ends regularly, background processes it started
+/// (`npm start &`) stay alive; that is intended. They keep the pipes open
+/// though, so the readers are awaited only for [`LESER_FRIST`] and not until
+/// the EOF that would come with the end of the background process.
 pub(crate) fn run_with_timeout(
     mut cmd: Command,
     timeout_secs: u64,
     cancel: Option<&Cancel>,
 ) -> Result<RunOutcome, String> {
-    use std::time::{Duration, Instant};
+    let (child, lifeline) = spawn_foreground(&mut cmd)?;
+    supervise(child, lifeline, timeout_secs, cancel, end_foreground)
+}
 
-    let mut child = spawn_piped(&mut cmd)?;
+/// Waits for `child` as described at [`run_with_timeout`]. `end` ends the tree
+/// ([`end_foreground`]); tests pass one that fails, which no real process does
+/// on demand.
+fn supervise(
+    mut child: std::process::Child,
+    lifeline: Option<Lifeline>,
+    timeout_secs: u64,
+    cancel: Option<&Cancel>,
+    end: fn(&mut std::process::Child, Option<Lifeline>) -> Result<(), String>,
+) -> Result<RunOutcome, String> {
+    use std::time::{Duration, Instant};
 
     let (out_reader, out_buf) = drain(child.stdout.take());
     let (err_reader, err_buf) = drain(child.stderr.take());
@@ -3250,18 +3517,29 @@ pub(crate) fn run_with_timeout(
             None => {
                 let cancelled = stopped(cancel);
                 if cancelled || Instant::now() >= deadline {
-                    kill_tree(&mut child);
-                    return Ok(if cancelled {
+                    let outcome = if cancelled {
                         RunOutcome::Cancelled
                     } else {
                         RunOutcome::Timeout
-                    });
+                    };
+                    return ended_early(outcome, end(&mut child, lifeline));
                 }
                 std::thread::sleep(pause);
                 pause = (pause * 2).min(Duration::from_millis(20));
             }
         }
     };
+    #[cfg(windows)]
+    if let Some(lifeline) = lifeline {
+        // Ctrl-C may end the command itself just before the poll sees the
+        // stop: then its descendants must end too (dropping cuts the job).
+        if !stopped(cancel) && !lifeline.release() {
+            warn_user(
+                "processes the command left running could not be detached; \
+                 they end together with agentkit",
+            );
+        }
+    }
     let frist = Instant::now() + LESER_FRIST;
     while !(out_reader.is_finished() && err_reader.is_finished()) && Instant::now() < frist {
         std::thread::sleep(Duration::from_millis(2));
@@ -3434,6 +3712,375 @@ mod tests {
             "das Kindeskind lief nach dem Abbruch weiter"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A Git hook that starts the agent hands down `GIT_DIR` and friends. The
+    /// `git_*` tools still report on the workspace.
+    #[test]
+    fn git_tools_ignore_an_inherited_repository_location() {
+        // The variables belong to the whole process, so the tools run in a
+        // child process of their own.
+        const WORKSPACE: &str = "AGENTKIT_TEST_GIT_WORKSPACE";
+        if let Some(ws) = std::env::var_os(WORKSPACE) {
+            let ct = CodingTools::new(ws.to_str().unwrap(), false);
+            let status = ct.git_status("").unwrap();
+            assert!(status.contains("mine-untracked.txt"), "{status}");
+            assert!(!status.contains("other"), "{status}");
+            let log = ct.git_log("", 5, "").unwrap();
+            assert!(log.contains("commit-mine"), "{log}");
+            let diff = ct.git_diff("", "", "", false).unwrap();
+            assert!(diff.contains("changed-mine"), "{diff}");
+            return;
+        }
+        let dir = temp_ws("git_location");
+        // Neither the user's Git configuration nor an inherited variable may
+        // reach these repositories, and the test never runs `git config`.
+        let no_config = dir.join("empty.gitconfig");
+        std::fs::write(&no_config, "").unwrap();
+        let isolate = |cmd: &mut Command| {
+            for (name, _) in std::env::vars_os() {
+                if name.to_string_lossy().to_uppercase().starts_with("GIT_") {
+                    cmd.env_remove(&name);
+                }
+            }
+            cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", &no_config);
+        };
+        for name in ["mine", "other"] {
+            let repo = dir.join(name);
+            std::fs::create_dir_all(&repo).unwrap();
+            let git = |args: &[&str]| {
+                let mut cmd = hardened_git(&repo);
+                isolate(&mut cmd);
+                cmd.args(["-c", "user.email=t@example.com", "-c", "user.name=t"]);
+                let done = cmd.args(args).output().unwrap();
+                assert!(done.status.success(), "{done:?}");
+            };
+            git(&["init", "-q"]);
+            // Different names, so a foreign index shows in the status.
+            let tracked = repo.join(format!("{name}.txt"));
+            std::fs::write(&tracked, "old\n").unwrap();
+            git(&["add", "-A"]);
+            git(&["commit", "-qm", &format!("commit-{name}")]);
+            std::fs::write(&tracked, format!("changed-{name}\n")).unwrap();
+            std::fs::write(repo.join(format!("{name}-untracked.txt")), "").unwrap();
+        }
+        let other = dir.join("other");
+        let git_dir = ("GIT_DIR", other.join(".git"));
+        let work_tree = ("GIT_WORK_TREE", other.clone());
+        let index = ("GIT_INDEX_FILE", other.join(".git").join("index"));
+        for inherited in [
+            vec![git_dir.clone()],
+            vec![index.clone()],
+            vec![git_dir, work_tree, index],
+        ] {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.arg("--exact")
+                .arg("coding::tests::git_tools_ignore_an_inherited_repository_location");
+            isolate(&mut cmd);
+            let status = cmd
+                .env(WORKSPACE, dir.join("mine"))
+                .envs(inherited.clone())
+                .status()
+                .unwrap();
+            assert!(status.success(), "{inherited:?}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The spelling of a path does not decide whether it is protected: every
+    /// one of these reaches the same protected file.
+    #[test]
+    fn protected_paths_match_every_spelling_of_the_file() {
+        let dir = temp_ws("protect_spelling");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for name in ["work.jsonl", "work.lock", "sub/keep.txt"] {
+            std::fs::write(dir.join(name), "old").unwrap();
+        }
+        let ct = CodingTools::new(dir.to_str().unwrap(), false).with_protected_paths(
+            ["work.jsonl", "work.lock", "work.control", "sub/keep.txt"]
+                .map(String::from)
+                .to_vec(),
+        );
+        let absolute = ct.inner.workspace.join("sub").join("keep.txt");
+        let mut spellings = vec![
+            "sub/../work.jsonl",
+            "./work.lock",
+            ".//work.lock/.",
+            "sub/./keep.txt",
+            "sub/../sub/keep.txt",
+            absolute.to_str().unwrap(),
+        ];
+        // The file system decides, not the platform.
+        if dir.join("WORK.JSONL").exists() {
+            spellings.extend(["WORK.JSONL", "Sub/Keep.TXT"]);
+        }
+        if cfg!(windows) {
+            spellings.extend(["work.jsonl.", "work.jsonl::$DATA", "sub\\keep.txt "]);
+        }
+        for path in spellings {
+            assert!(ct.ist_geschuetzt(path).is_some(), "{path}");
+            let edited = ct.edit_file(path, "old", "new").unwrap();
+            assert!(edited.starts_with("ERROR:"), "{path}: {edited}");
+            // `x/.` does not open a file on every system; no write is enough.
+            let written = ct.write_file(path, "new");
+            assert!(
+                written.map_or(true, |w| w.starts_with("ERROR:")),
+                "{path} was written"
+            );
+            let shell = path.replace('\\', "/");
+            let shell = shell.trim_end_matches("/.");
+            // The shell check splits at these, a temp folder may contain them.
+            if shell.contains([' ', '(', ')', ',', ';', '\'']) {
+                continue;
+            }
+            for command in [
+                format!("echo new > {shell}"),
+                format!("echo new > \"{shell}\""),
+                format!("cp other.txt '{shell}'"),
+            ] {
+                assert!(
+                    ct.shell_schreibt_geschuetztes(&command).is_some(),
+                    "shell: {command}"
+                );
+            }
+        }
+        assert!(ct.ist_geschuetzt("work.control/.").is_some());
+        // A detour through a protected folder is not a hit by itself.
+        assert_eq!(ct.ist_geschuetzt("work.control/../src/main.rs"), None);
+        assert_eq!(ct.ist_geschuetzt("sub/other.txt"), None);
+        for name in ["work.jsonl", "work.lock", "sub/keep.txt"] {
+            assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), "old");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A write follows a link, so the link is as protected as its target.
+    #[test]
+    fn a_link_to_a_protected_file_is_protected() {
+        let dir = temp_ws("protect_link");
+        std::fs::write(dir.join("work.jsonl"), "old").unwrap();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink("work.jsonl", dir.join("alias"));
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file("work.jsonl", dir.join("alias"));
+        if cfg!(windows) && linked.is_err() {
+            return; // Windows allows links only with a special right.
+        }
+        linked.unwrap();
+        let ct = CodingTools::new(dir.to_str().unwrap(), false)
+            .with_protected_paths(vec!["work.jsonl".to_string()]);
+        for result in [
+            ct.write_file("alias", "new").unwrap(),
+            ct.edit_file("alias", "old", "new").unwrap(),
+        ] {
+            assert!(result.starts_with("ERROR:"), "{result}");
+        }
+        assert!(ct.shell_schreibt_geschuetztes("echo x > ./alias").is_some());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("work.jsonl")).unwrap(),
+            "old"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// On Unix `..\keep.txt` is one file name, not a way out of the folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_backslash_is_no_separator_on_unix() {
+        let ct = CodingTools::new(temp_ws("protect_backslash").to_str().unwrap(), false)
+            .with_protected_paths(vec!["tests/**".to_string()]);
+        assert!(ct.ist_geschuetzt("tests/..\\keep.txt").is_some());
+        assert_eq!(ct.ist_geschuetzt("src/..\\tests/x"), None);
+    }
+
+    /// Copying from a protected file by its absolute path stays allowed.
+    #[test]
+    fn an_absolute_copy_source_is_no_write_target() {
+        let dir = temp_ws("protect_copy");
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
+        std::fs::write(dir.join("tests/fixture.txt"), "old").unwrap();
+        let ct = CodingTools::new(dir.to_str().unwrap(), false)
+            .with_protected_paths(vec!["tests/**".to_string()]);
+        let ws = ct.inner.workspace.to_string_lossy().replace('\\', "/");
+        if ws.contains([' ', '(', ')', ',', ';', '\'']) {
+            return; // The heuristic splits such a path.
+        }
+        let refused = |command: String| ct.shell_schreibt_geschuetztes(&command).is_some();
+        assert!(!refused(format!("cp {ws}/tests/fixture.txt scratch.txt")));
+        assert!(!refused(format!(
+            "cp \"{ws}/tests/fixture.txt\" scratch.txt && echo ok"
+        )));
+        assert!(refused(format!("cp scratch.txt {ws}/tests/fixture.txt")));
+        assert!(refused(format!("cp a.txt {ws}/tests/fixture.txt; ls")));
+        assert!(refused(format!("mv {ws}/tests/fixture.txt scratch.txt")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A pattern may name a file outside the workspace, in an added directory.
+    #[test]
+    fn protected_patterns_reach_added_directories() {
+        let ct = CodingTools::new(temp_ws("protect_outside").to_str().unwrap(), false)
+            .with_protected_paths(vec!["../neighbour/**".to_string(), "**/x.lock".to_string()]);
+        assert!(ct.ist_geschuetzt("../neighbour/a.txt").is_some());
+        assert!(ct.ist_geschuetzt("../other/../neighbour/a.txt").is_some());
+        let absolute = normalize(&ct.inner.workspace.join("../neighbour/a.txt"));
+        assert!(ct.ist_geschuetzt(absolute.to_str().unwrap()).is_some());
+        assert!(ct.ist_geschuetzt("../other/x.lock").is_some());
+        assert_eq!(ct.ist_geschuetzt("../other/a.txt"), None);
+    }
+
+    /// A grandchild whose parent already exited is off the chain `taskkill /T`
+    /// follows. The Job Object still ends it on cancellation.
+    #[cfg(windows)]
+    #[test]
+    fn cancel_on_windows_also_ends_an_orphaned_grandchild() {
+        let dir = temp_ws("killtree_orphan");
+        // The middle PowerShell starts the grandchild and exits at once.
+        std::fs::write(
+            dir.join("grandchild.ps1"),
+            "New-Item -ItemType File started | Out-Null\n\
+             Start-Sleep -Seconds 4\nNew-Item -ItemType File late | Out-Null\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("middle.ps1"),
+            "Start-Process -WindowStyle Hidden -FilePath powershell -ArgumentList \
+             '-NoProfile','-ExecutionPolicy','Bypass','-File','grandchild.ps1'\n",
+        )
+        .unwrap();
+        let mut cmd = shell_command(
+            "powershell -NoProfile -ExecutionPolicy Bypass -File middle.ps1; \
+             New-Item -ItemType File orphaned | Out-Null; Start-Sleep -Seconds 60",
+        );
+        cmd.current_dir(&dir);
+
+        let cancel = crate::agent::new_cancel();
+        let button = cancel.clone();
+        let marks = [dir.join("started"), dir.join("orphaned")];
+        let presser = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(50);
+            while !marks.iter().all(|m| m.exists()) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            button.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert!(matches!(
+            run_with_timeout(cmd, 120, Some(&cancel)),
+            Ok(RunOutcome::Cancelled)
+        ));
+        presser.join().unwrap();
+        assert!(dir.join("started").exists(), "the grandchild never started");
+
+        std::thread::sleep(std::time::Duration::from_secs(6));
+        assert!(
+            !dir.join("late").exists(),
+            "the orphaned grandchild outlived the cancellation"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The Job Object must not take along what a regularly finished command
+    /// left running on purpose.
+    #[cfg(windows)]
+    #[test]
+    fn a_finished_command_on_windows_leaves_its_background_process_alive() {
+        let dir = temp_ws("background_survives");
+        std::fs::write(
+            dir.join("background.ps1"),
+            "Start-Sleep -Seconds 2\nNew-Item -ItemType File late | Out-Null\n",
+        )
+        .unwrap();
+        let mut cmd = shell_command(
+            "Start-Process -WindowStyle Hidden -FilePath powershell -ArgumentList \
+             '-NoProfile','-ExecutionPolicy','Bypass','-File','background.ps1'",
+        );
+        cmd.current_dir(&dir);
+        assert!(matches!(
+            run_with_timeout(cmd, 60, None),
+            Ok(RunOutcome::Done(_))
+        ));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !dir.join("late").exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(
+            dir.join("late").exists(),
+            "the background process was killed"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A command that already exited when the stop arrives takes its
+    /// background processes along: they are not "left running on purpose".
+    #[cfg(windows)]
+    #[test]
+    fn a_stop_at_the_exit_of_a_command_on_windows_ends_its_background_process() {
+        let dir = temp_ws("stop_at_exit");
+        std::fs::write(
+            dir.join("background.ps1"),
+            "New-Item -ItemType File started | Out-Null\n\
+             Start-Sleep -Seconds 4\nNew-Item -ItemType File late | Out-Null\n",
+        )
+        .unwrap();
+        let mut cmd = shell_command(
+            "Start-Process -WindowStyle Hidden -FilePath powershell -ArgumentList \
+             '-NoProfile','-ExecutionPolicy','Bypass','-File','background.ps1'; \
+             while (-not (Test-Path started)) { Start-Sleep -Milliseconds 50 }",
+        );
+        cmd.current_dir(&dir);
+        let (mut child, lifeline) = spawn_foreground(&mut cmd).unwrap();
+        assert!(lifeline.is_some());
+        child.wait().unwrap();
+        let cancel = crate::agent::new_cancel();
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(
+            supervise(child, lifeline, 60, Some(&cancel), end_foreground),
+            Ok(RunOutcome::Done(_))
+        ));
+        std::thread::sleep(std::time::Duration::from_secs(6));
+        assert!(!dir.join("late").exists(), "it outlived the stop");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Timeout and cancellation both report a tree that could not be ended.
+    #[test]
+    fn a_failed_tree_kill_replaces_the_outcome() {
+        let sleep = if cfg!(windows) {
+            "Start-Sleep 60"
+        } else {
+            "sleep 60"
+        };
+        let cancel = crate::agent::new_cancel();
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        for (cancel, timeout, start) in [
+            (Some(&cancel), 60, "cancelled, but the process tree"),
+            (None, 0, "timed out, but the process tree"),
+        ] {
+            let (child, lifeline) = spawn_foreground(&mut shell_command(sleep)).unwrap();
+            let result = supervise(child, lifeline, timeout, cancel, |child, lifeline| {
+                end_foreground(child, lifeline)?;
+                Err("access denied".to_string())
+            });
+            let Err(text) = result else {
+                panic!("the failed tree kill was dropped");
+            };
+            assert!(
+                text.starts_with(start) && text.contains("access denied"),
+                "{text}"
+            );
+        }
+    }
+
+    /// Without a job a failed `taskkill` is reported. A child that is already
+    /// reaped makes `taskkill` fail in every session.
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_taskkill_is_an_error() {
+        let mut child = Command::new("cmd").args(["/C", "exit"]).spawn().unwrap();
+        child.wait().unwrap();
+        let why = end_foreground(&mut child, None).unwrap_err();
+        assert!(why.starts_with("taskkill"), "{why}");
     }
 
     /// Eine Netzfreigabe behält ihre zwei führenden Backslashes; ein Pfad ohne

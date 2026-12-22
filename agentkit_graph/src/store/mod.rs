@@ -236,6 +236,8 @@ impl GraphStore {
             let legacy_path = root.join(JOURNAL_FILE);
             let migrated = replay(Journal::read_all(&legacy_path)?);
             okf::bundle::rebuild(root, &migrated)?;
+            // The journal is the only other copy: keep it until the bundle loads.
+            okf::bundle::load(root)?;
             let _ = std::fs::rename(&legacy_path, root.join(MIGRATED_JOURNAL));
             Ok(migrated)
         } else {
@@ -246,19 +248,15 @@ impl GraphStore {
         }
     }
 
-    /// Verweigert das Anlegen eines frischen Bundles in einem Verzeichnis, in
-    /// dem schon Markdown liegt.
+    /// Refuses to create a fresh bundle in a directory that already contains
+    /// Markdown.
     ///
-    /// Der Grund ist unangenehm konkret: Fall 3 ruft `rebuild` mit leerem
-    /// Index, und `rebuild` räumt verwaiste Dokumente weg — in einem leeren
-    /// Bundle heißt das JEDE `.md`-Datei unterhalb der Wurzel. Ein
-    /// `agentkit --graph ~/notizen` statt `~/.agentkit/graph`, also ein
-    /// Tippfehler, hätte den Markdown-Bestand dieses Verzeichnisses beim
-    /// ersten Start gelöscht. Unwiederbringlich und ohne Rückfrage.
+    /// `agentkit --graph ~/notes` instead of `~/.agentkit/graph` is a typo. It
+    /// would mix the graph into the user's own files, and a commit overwrites
+    /// a file that has the path of one of its documents.
     ///
-    /// Geprüft wird nur beim ANLEGEN. Ein bestehendes Bundle (Fall 1) und die
-    /// Migration (Fall 2) sind davon nicht berührt — dort gehört der Inhalt
-    /// dem Graphen.
+    /// Checked only on CREATION. An existing bundle (case 1) and the migration
+    /// (case 2) are not affected.
     fn pruefe_fremdes_verzeichnis(root: &Path) -> Result<(), GraphError> {
         fn erste_md(pfad: &Path, tiefe: usize) -> Option<std::path::PathBuf> {
             if tiefe > 4 {
@@ -286,7 +284,7 @@ impl GraphStore {
         if let Some(fremd) = erste_md(root, 0) {
             return Err(GraphError::Invalid(format!(
                 "{} enthält bereits Markdown ({}), ist aber kein Graph-Bundle. \
-                 Ein frisches Bundle würde die vorhandenen .md-Dateien entfernen — \
+                 Ein frisches Bundle würde sich mit den vorhandenen Dateien vermischen — \
                  bitte ein leeres oder eigenes Verzeichnis angeben.",
                 root.display(),
                 fremd.display()
@@ -467,7 +465,7 @@ impl GraphStore {
         next.set_revision(revision);
         if let Some(root) = &self.path {
             invalidate_stamp(root)?;
-            okf::bundle::rebuild(root, &next)?;
+            okf::bundle::rewrite(root, &current, &next)?;
             writer.stamp = lock::write_stamp(root, revision)?;
         }
         // Die Zähler fallen nie zurück, solange der Prozess lebt: eine gerade

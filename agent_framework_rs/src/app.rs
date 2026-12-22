@@ -792,6 +792,10 @@ pub fn build_coding_agent(
     // dort laufender Shell-Befehl wartet weiter auf seinen Timeout.
     let coding = CodingTools::with_approve(cfg.workspace, true, approve.clone(), cfg.shell_timeout)
         .with_run_handle(run.clone())
+        // A dead MCP server starts its command again; that needs the same
+        // approval as `run_shell` (`-y` approves it, a headless run without
+        // it keeps the server down).
+        .with_mcp_restart_approval(approve.clone())
         .with_guardrails(
             instr
                 .as_ref()
@@ -937,9 +941,8 @@ pub fn build_coding_agent(
     }
     let mut agent = builder.build();
 
-    // A dead MCP server starts its command again; that needs the same
-    // approval as `run_shell` (`-y` approves it, a headless run without it
-    // keeps the server down).
+    // For the retry before a run and for calls outside an agent. The agent's
+    // own calls and those of its delegates carry the approval themselves.
     mcp.set_restart_approval(approve);
     agent.hooks = agent.tools.workspace_hooks.clone();
     let mcp_base = attach_mcp_tools(&mut agent, &mcp, cfg.dry_run);

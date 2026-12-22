@@ -36,6 +36,9 @@ pub(super) struct Args {
     /// heißt „nicht gesagt" — dann entscheidet `"swarm"` in config.json,
     /// sonst ist es aus (siehe [`agentkit_app::swarm_enabled`]).
     pub(super) swarm: Option<bool>,
+    /// Limits of the `swarm` tool from config.json, set once at startup by
+    /// `start::resolve_swarm`. Building an agent only reads them.
+    pub(super) swarm_limits: agentkit_swarm::SwarmLimits,
     /// Projekt-Instruktionen (`AGENTS.md`) laden (`--no-project-instructions`
     /// setzt es auf `false`) — siehe
     /// [`agentkit::CodingAgentConfig::project_instructions`].
@@ -250,6 +253,7 @@ impl Args {
             shell_timeout: 120,
             no_subagents: false,
             swarm: None,
+            swarm_limits: Default::default(),
             project_instructions: true,
             yes: false,
             steps: false,
@@ -783,11 +787,15 @@ pub(super) struct WorkFrontendFlags {
     pub(super) graph_scope: Option<String>,
     /// Applied to every fresh agent built for an item attempt.
     pub(super) protect_paths: Vec<String>,
+    /// An option followed by another one instead of its value. The caller must
+    /// refuse the call: the "value" may be `--dry-run`.
+    pub(super) missing_value: Option<String>,
 }
 
-/// Extract frontend flags from normalized work arguments. Only the selected
-/// options consume values here. Keep everything else in order for the work
-/// parser, including options it will reject.
+/// Extract frontend flags from work arguments. Only the selected options
+/// consume values here. Keep everything else in order and as written for the
+/// work parser, including options it will reject: the value of a work option
+/// and the text after `--` may read like a frontend flag (`--title=--no-graph`).
 #[cfg(feature = "work")]
 pub(super) fn extract_frontend_flags(argv: &[String]) -> WorkFrontendFlags {
     let mut flags = WorkFrontendFlags {
@@ -796,11 +804,35 @@ pub(super) fn extract_frontend_flags(argv: &[String]) -> WorkFrontendFlags {
     };
     let mut it = argv.iter().peekable();
     while let Some(arg) = it.next() {
-        let Some(opt) = finde(arg) else {
+        if arg == "--" {
+            flags.rest.push(arg.clone());
+            flags.rest.extend(it.cloned());
+            break;
+        }
+        if agentkit_work::cli::takes_value(arg) {
+            flags.rest.push(arg.clone());
+            flags.rest.extend(it.next().cloned());
+            continue;
+        }
+        let (name, attached) = match arg.split_once('=') {
+            Some((name, v)) if name.starts_with("--") => (name, Some(v.to_string())),
+            _ => (arg.as_str(), None),
+        };
+        // The work parser refuses a frontend flag with attached text
+        // (`--no-graph=x`): it is unknown there.
+        let known = finde(name).filter(|o| attached.is_none() || matches!(o.wert, Pflicht));
+        let Some(opt) = known else {
             flags.rest.push(arg.clone());
             continue;
         };
-        let mut value = || opt.take_value(&mut it);
+        let mut missing = false;
+        let mut value = || {
+            missing = attached.is_none() && it.peek().is_some_and(|next| next.starts_with('-'));
+            if missing {
+                return None;
+            }
+            attached.clone().or_else(|| opt.take_value(&mut it))
+        };
         match opt.id {
             OptId::Swarm => flags.swarm = Some(true),
             OptId::NoSwarm => flags.swarm = Some(false),
@@ -815,12 +847,19 @@ pub(super) fn extract_frontend_flags(argv: &[String]) -> WorkFrontendFlags {
             OptId::Trace => flags.trace_dir = value(),
             OptId::Ctx => flags.ctx = value(),
             OptId::CtxBudget => flags.ctx_budget = value().and_then(|v| v.parse().ok()),
-            OptId::System => flags.system = value(),
+            // Free text, and as in the main CLI it may start with a dash.
+            OptId::System => {
+                flags.system = attached.clone().or_else(|| opt.take_value(&mut it));
+            }
             OptId::SystemFile => match value() {
                 Some(path) => load_system_file(&mut flags.system, &path),
                 None => eprintln!("[WARN] --system-file ohne Pfad"),
             },
             _ => flags.rest.push(arg.clone()),
+        }
+        if missing {
+            flags.missing_value = Some(name.to_string());
+            break;
         }
     }
     flags
@@ -883,22 +922,35 @@ fn is_unknown_option(arg: &str) -> bool {
     !jobs && arg.starts_with('-') && arg.len() > 1 && arg.parse::<f64>().is_err()
 }
 
-/// Wo steht `flag` als OPTION im rohen `argv` — also vor `--` und nicht als
-/// Wert einer anderen Option? (`agentkit -- "--upgrade"` ist ein Auftrag.)
+/// Where does `flag` stand as an OPTION in the raw `argv`, i.e. before `--`
+/// and not as the value of another option? (`agentkit -- "--upgrade"` is a
+/// task.) After the verb `work` the options of the work CLI count too.
 pub(super) fn meta_option_pos(argv: &[String], flag: &str) -> Option<usize> {
     let mut i = 0;
     while i < argv.len() && argv[i] != "--" {
         if argv[i] == flag {
             return Some(i);
         }
-        // `--flag=wert` trägt seinen Wert im selben Token — nur die getrennte
-        // Schreibweise verbraucht das nächste.
-        if finde(&argv[i]).is_some_and(|o| matches!(o.wert, Pflicht)) {
+        // `--flag=value` carries its value in the same token; only the
+        // separate form uses up the next one.
+        if finde(&argv[i]).is_some_and(|o| matches!(o.wert, Pflicht))
+            || (argv[0] == "work" && is_work_value_option(&argv[i]))
+        {
             i += 1;
         }
         i += 1;
     }
     None
+}
+
+#[cfg(feature = "work")]
+fn is_work_value_option(name: &str) -> bool {
+    agentkit_work::cli::takes_value(name)
+}
+
+#[cfg(not(feature = "work"))]
+fn is_work_value_option(_name: &str) -> bool {
+    false
 }
 
 /// Zahlenwert einer Option — ein Tippfehler ist ein Fehler, kein Default.

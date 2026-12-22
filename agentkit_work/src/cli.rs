@@ -2,10 +2,9 @@
 //!
 //! Analog zu `agentkit::cli` fürs Haupt-CLI: die Logik liegt komplett hier,
 //! damit `agentkit_app` (Schritt 7) nur noch Argumente durchreicht und ein
-//! dünnes Wiring-Crate bleibt. Argument-Parsing ist handgeschrieben, im
-//! selben Stil wie `Args::parse` in `agentkit_app/src/bin/agentkit/args.rs`:
-//! `--flag=wert` wird in zwei Tokens aufgespalten, danach ein einfacher
-//! Werte-/Schalter-/Positionsargument-Scan je Unterkommando.
+//! dünnes Wiring-Crate bleibt. Argument parsing is written by hand, in the
+//! style of `Args::parse` in `agentkit_app/src/bin/agentkit/args.rs`: one scan
+//! per subcommand over values, switches and positionals (`parse_flags`).
 //!
 //! Stream-Kontrakt (bindend, siehe `agent_framework_rs/CLAUDE.md` §„The
 //! executable as a Unix filter"): **stdout** trägt bei `--format json` GENAU
@@ -22,7 +21,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -68,13 +66,15 @@ pub type LlmBuilder<'a> = dyn Fn(&str, bool) -> Result<Arc<dyn Llm>, String> + '
 /// Trennung wie beim Executor-Port in `executor.rs`.
 pub struct WorkCliDeps<'a> {
     /// Builds the LLM from provider name and demo switch — in the binary this
-    /// wraps `build_llm`. `Err(message)` (e.g. provider not set up, wire-api
+    /// wraps `build_llm`. `Err(message)` (e.g. no provider set up, wire-api
     /// conflict) makes `work run`/`resume` print `[ERROR] {message}` (the
     /// binary's wording, unchanged for the user) and
     /// return `ExitCode::ContextError`, before anything is locked.
     pub llm: &'a LlmBuilder<'a>,
-    /// Freigabe-Callback für `run_shell` (im Binary: `-y` bzw. die
-    /// Rückfrage). `work run -y` überschreibt das lokal mit "immer erlauben".
+    /// Approval callback for `run_shell` (in the binary: `-y` or the prompt).
+    /// `work run -y` replaces it with "always allow". While it waits for an
+    /// answer it must watch `cancel` and refuse once that is set; otherwise a
+    /// stop waits for the answer.
     pub approve: ApproveFn,
     /// Zusätzliche Tools des Frontends (swarm/Graph) — wird unverändert an
     /// den Work-Agenten durchgereicht (`CodingAgentExecutor::extra_tools`).
@@ -137,17 +137,16 @@ pub fn dispatch_with_io(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> ExitCode {
-    let norm = normalize(argv);
-    if norm.is_empty() {
+    if argv.is_empty() {
         let _ = writeln!(err, "[FEHLER] Kein Unterkommando angegeben.\n{HELP_TEXT}");
         return ExitCode::GeneralError;
     }
-    if norm[0] == "-h" || norm[0] == "--help" {
+    if argv[0] == "-h" || argv[0] == "--help" {
         let _ = write!(out, "{HELP_TEXT}");
         return ExitCode::Success;
     }
-    let rest = &norm[1..];
-    match norm[0].as_str() {
+    let rest = &argv[1..];
+    match argv[0].as_str() {
         "create" => cmd_create(rest, out, err),
         "list" => cmd_list(rest, out, err),
         // 'resume' ist ein Alias von 'run' — 'run' erholt sich ohnehin immer
@@ -183,6 +182,10 @@ agentkit work <unterkommando> [optionen]
 Persistente Arbeits-Runtime: zerlegt ein Vorhaben in Work Items und arbeitet
 sie ab. Der Zustand überlebt den Prozess (Journal unter
 <workspace>/.agentkit/work/<projekt-id>/work.jsonl).
+
+A value that starts with '-' needs the form '--option=VALUE', e.g.
+'--reason=-1 is wrong'. As a separate token it counts as a missing value.
+A switch such as '--dry-run' takes no value.
 
 Unterkommandos:
   create --title T --objective O [-w DIR] [--dir DIR]
@@ -235,7 +238,9 @@ Unterkommandos:
       --provider selects the provider (auto | azure | openai |
       openai/responses | anthropic | demo), for 'run' and 'resume'. Without
       --provider, AGENTKIT_PROVIDER applies (also from .env or 'provider' in
-      ~/.agentkit/config.json), else 'auto'.
+      ~/.agentkit/config.json), else 'auto'. A provider that is not set up,
+      or 'auto' without any, ends with exit 3; only --demo, or 'demo'
+      as the provider, runs without a model.
       --dry-run blockiert JEDE schreibende Aktion des Work-Agenten (u. a.
       'write_file', 'edit_file', 'run_shell' sowie dieselben Tools in
       Sub-Agenten/Schwarm) — die Tool-Schemas bleiben sichtbar, nur die
@@ -440,24 +445,6 @@ Unterkommandos:
 
 // ---------------------------------------------------------------- Parsing
 
-/// Bereitet `argv` fürs Parsen vor: `--flag=wert` wird zu den zwei Tokens
-/// `--flag`, `wert` (nur Lang-Optionen) — dasselbe Muster wie
-/// `normalize_args` im Haupt-Binary.
-fn normalize(argv: &[String]) -> Vec<String> {
-    let mut out = Vec::with_capacity(argv.len());
-    for a in argv {
-        if a.starts_with("--") && a.len() > 2 {
-            if let Some((k, v)) = a.split_once('=') {
-                out.push(k.to_string());
-                out.push(v.to_string());
-                continue;
-            }
-        }
-        out.push(a.clone());
-    }
-    out
-}
-
 /// Ergebnis eines handgeschriebenen Flag-Scans: Werte-Flags (`--flag WERT`),
 /// Schalter (alles andere, das mit `-` beginnt) und Positionsargumente.
 ///
@@ -487,6 +474,58 @@ impl Flags {
     }
 }
 
+/// Every option of the work CLI that takes a value, over all subcommands. A
+/// name takes a value either everywhere or nowhere.
+const VALUE_OPTIONS: &[&str] = &[
+    "-p",
+    "--project",
+    "-w",
+    "--workspace",
+    "--dir",
+    "--format",
+    "--title",
+    "--objective",
+    "--description",
+    "--criterion",
+    "--items",
+    "--verify-command",
+    "--reason",
+    "--extra-attempts",
+    "--interval",
+    "--tail",
+    "--provider",
+    "--strategy",
+    "--mode",
+    "--parallel",
+    "--retry-backoff",
+    "--max-wall-time",
+    "--max-items",
+    "--max-attempts",
+    "--max-steps",
+    "--max-parallel",
+    "--max-tokens",
+    "--max-model-calls",
+    "--max-tool-calls",
+];
+
+/// Value options with free text, where an empty value has a meaning or gets a
+/// message of its own.
+const MAY_BE_EMPTY: &[&str] = &[
+    "--title",
+    "--objective",
+    "--description",
+    "--criterion",
+    "--reason",
+    "--verify-command",
+];
+
+/// Does the work option `name` take a value? For a frontend that removes its
+/// own flags from the arguments before [`dispatch`]: it must leave the value
+/// of a work option alone, even one that reads like a frontend flag.
+pub fn takes_value(name: &str) -> bool {
+    VALUE_OPTIONS.contains(&name)
+}
+
 /// Parst `args` gegen die für GENAU DIESES Unterkommando erlaubten Werte-
 /// und Schalter-Flags. Jedes Token, das mit `-` beginnt und weder ein
 /// bekannter Werte- noch ein bekannter Schalter-Flag ist, ist ein Fehler
@@ -500,12 +539,26 @@ impl Flags {
 /// `--` beendet die Options-Erkennung (GNU/POSIX): alles danach ist
 /// Positionsargument, auch wenn es mit `-` beginnt — dieselbe Konvention wie
 /// bei `normalize_args` im Haupt-Binary.
+///
+/// A value is the next token or attached with `=` (long options only). This
+/// is the only place that splits a token: a value is never looked at again,
+/// or `--dir '--system=--yes'` would switch the approval off (#390).
+///
+/// The next token must not start with `-`: a forgotten value would swallow the
+/// switch behind it, and `run <id> --format --dry-run` would run with writing
+/// tools (#394). An attached value may start with `-`. Only free text may be
+/// empty ([`MAY_BE_EMPTY`]). A switch takes no value: `--yes=--dry-run` must
+/// not run with approval and without the dry run.
 fn parse_flags(
     cmd: &str,
     args: &[String],
     value_flags: &[&str],
     switch_flags: &[&str],
 ) -> Result<Flags, String> {
+    debug_assert!(
+        value_flags.iter().all(|f| takes_value(f)) && !switch_flags.iter().any(|f| takes_value(f)),
+        "VALUE_OPTIONS does not match the options of 'work {cmd}'"
+    );
     let mut values = HashMap::new();
     let mut all_values: HashMap<String, Vec<String>> = HashMap::new();
     let mut switches = HashSet::new();
@@ -521,29 +574,45 @@ fn parse_flags(
             literal = true;
             continue;
         }
-        if value_flags.contains(&a.as_str()) {
-            // A missing value must never swallow cleanup's --dry-run switch,
-            // even if a repeated option would overwrite the bogus value.
-            let Some(v) = it
-                .next()
-                .filter(|v| cmd != "cleanup" || (!v.trim().is_empty() && !v.starts_with('-')))
-            else {
-                return Err(format!("Missing value for '{a}' in 'work {cmd}'."));
+        let (name, attached) = match a.split_once('=') {
+            Some((name, v)) if name.len() > 2 && name.starts_with("--") => (name, Some(v)),
+            _ => (a.as_str(), None),
+        };
+        if value_flags.contains(&name) {
+            let value = attached.or_else(|| {
+                it.next()
+                    .map(String::as_str)
+                    .filter(|v| !v.starts_with('-'))
+            });
+            let may_be_empty = MAY_BE_EMPTY.contains(&name);
+            let Some(v) = value.filter(|v| may_be_empty || !v.trim().is_empty()) else {
+                let hint = if name.starts_with("--") {
+                    format!(" A value that starts with '-' needs the form '{name}=VALUE'.")
+                } else {
+                    String::new()
+                };
+                return Err(format!("Missing value for '{name}' in 'work {cmd}'.{hint}"));
             };
             if cmd == "cleanup"
-                && a == "--format"
+                && name == "--format"
                 && !v.eq_ignore_ascii_case("json")
                 && !v.eq_ignore_ascii_case("text")
             {
                 return Err("Expected 'json' or 'text' for 'work cleanup --format'.".into());
             }
-            values.insert(a.clone(), v.clone());
-            all_values.entry(a.clone()).or_default().push(v.clone());
-        } else if switch_flags.contains(&a.as_str()) {
-            switches.insert(a.clone());
+            values.insert(name.to_string(), v.to_string());
+            all_values
+                .entry(name.to_string())
+                .or_default()
+                .push(v.to_string());
+        } else if switch_flags.contains(&name) {
+            if attached.is_some() {
+                return Err(format!("Option '{name}' in 'work {cmd}' takes no value."));
+            }
+            switches.insert(name.to_string());
         } else if a.starts_with('-') && a.len() > 1 {
             return Err(format!(
-                "unbekanntes Flag '{a}' bei 'work {cmd}' — siehe 'agentkit work --help'."
+                "unbekanntes Flag '{name}' bei 'work {cmd}' — siehe 'agentkit work --help'."
             ));
         } else {
             positionals.push(a.clone());
@@ -647,7 +716,7 @@ fn unique_project_id(root: &Path, title: &str) -> String {
 /// kein `git` installiert, …): nicht jedes Vorhaben liegt in einem
 /// Git-Repository, das ist kein Fehler.
 fn git_head(workspace: &str) -> Option<String> {
-    let output = Command::new("git")
+    let output = agentkit::git_command()
         .args(["rev-parse", "HEAD"])
         .current_dir(workspace)
         .output()
@@ -697,12 +766,24 @@ fn warn_workspace_mismatch(
     }
 }
 
+/// The directory of a project named on the command line. Every subcommand that
+/// takes a project ID joins it here and nowhere else: `../x` or an absolute
+/// path must not lead out of the work root. The IDs of `create`
+/// ([`unique_project_id`]) are slugs, so the check accepts all of them.
+fn project_dir(root: &Path, project_id: &str, err: &mut dyn Write) -> Option<PathBuf> {
+    if slug(project_id) != project_id {
+        let _ = writeln!(err, "[ERROR] Invalid project ID '{project_id}'.");
+        return None;
+    }
+    Some(root.join(project_id))
+}
+
 /// Öffnet ein vorhandenes Projekt oder meldet den Fehler — gemeinsamer Kern
 /// von `status`/`items`/`pause`/`retry` (nicht `run`, das braucht einen
 /// `Arc<WorkStore>`, und nicht `events`, das das Journal ohne Store liest,
 /// siehe `cmd_events`-Doku).
 fn open_project(root: &Path, project_id: &str, err: &mut dyn Write) -> Option<WorkStore> {
-    let dir = root.join(project_id);
+    let dir = project_dir(root, project_id, err)?;
     if !dir.exists() {
         let _ = writeln!(
             err,
@@ -727,7 +808,7 @@ fn open_project(root: &Path, project_id: &str, err: &mut dyn Write) -> Option<Wo
 /// sie schreiben (journalen ein Ereignis) und brauchen dafür weiterhin den
 /// exklusiven `WorkStore`.
 fn open_project_read_only(root: &Path, project_id: &str, err: &mut dyn Write) -> Option<WorkState> {
-    let dir = root.join(project_id);
+    let dir = project_dir(root, project_id, err)?;
     if !dir.exists() {
         let _ = writeln!(
             err,
@@ -1783,7 +1864,9 @@ fn cmd_run(
     }
 
     let root = work_root(&locate_workspace, dir_override.as_deref());
-    let dir = root.join(&project_id);
+    let Some(dir) = project_dir(&root, &project_id, err) else {
+        return ExitCode::GeneralError;
+    };
     if !dir.exists() {
         let _ = writeln!(
             err,
@@ -2209,6 +2292,14 @@ fn mit_item(ev: &AgentEvent, item: &str) -> AgentEvent {
 /// `Note`/`Checkpoint`/`Recovered` standardmäßig; einzelne `Agent(..)`-Events
 /// nur mit `--steps` (siehe Kontrakt in der Moduldoku).
 fn render_progress(err: &mut dyn Write, progress: WorkProgress, show_steps: bool) {
+    // Titles, summaries and tool results are untrusted: filter the finished text.
+    let mut text = Vec::new();
+    write_progress(&mut text, progress, show_steps);
+    let text = agentkit::printable_text(&String::from_utf8_lossy(&text));
+    let _ = err.write_all(text.as_bytes());
+}
+
+fn write_progress(err: &mut dyn Write, progress: WorkProgress, show_steps: bool) {
     match progress {
         WorkProgress::ItemStarted {
             item,
@@ -2281,6 +2372,34 @@ fn format_agent_event(ev: &AgentEvent) -> Option<String> {
         | EventData::Done
         | EventData::None => None,
     }
+}
+
+#[test]
+fn work_progress_carries_no_control_characters() {
+    let result = AgentEvent::with_meta(
+        agentkit::TOOL_RESULT,
+        EventData::ToolResult {
+            name: "read_file".into(),
+            result: "a\u{1b}]0;title\u{7}b".into(),
+        },
+        0,
+        String::new(),
+    );
+    let mut err = Vec::new();
+    for progress in [
+        WorkProgress::Agent {
+            item: "W-2".into(),
+            attempt: 1,
+            event: result,
+        },
+        WorkProgress::Note("c\u{1b}[2Jd".into()),
+    ] {
+        render_progress(&mut err, progress, true);
+    }
+    let text = String::from_utf8(err).unwrap();
+    assert!(text.contains("a ]0;title b"), "{text:?}");
+    assert!(text.contains("c [2Jd"), "{text:?}");
+    assert_eq!(text, agentkit::printable_text(&text));
 }
 
 #[test]
@@ -2857,7 +2976,9 @@ fn cmd_events(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Exit
         }
     };
     let root = work_root(&workspace, dir_override.as_deref());
-    let dir = root.join(&project_id);
+    let Some(dir) = project_dir(&root, &project_id, err) else {
+        return ExitCode::GeneralError;
+    };
     if !dir.exists() {
         let _ = writeln!(
             err,
@@ -3276,7 +3397,9 @@ fn cmd_watch(
         }
     };
     let root = work_root(&workspace, dir_override.as_deref());
-    let dir = root.join(&project_id);
+    let Some(dir) = project_dir(&root, &project_id, err) else {
+        return ExitCode::GeneralError;
+    };
     if !dir.exists() {
         let _ = writeln!(
             err,
@@ -3405,7 +3528,9 @@ fn open_project_or_request(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<WorkStore, ExitCode> {
-    let dir = root.join(project_id);
+    let Some(dir) = project_dir(root, project_id, err) else {
+        return Err(ExitCode::GeneralError);
+    };
     if !dir.exists() {
         let _ = writeln!(
             err,
@@ -3587,12 +3712,11 @@ fn cmd_cleanup(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Exi
         );
         return ExitCode::GeneralError;
     };
-    if slug(project_id) != *project_id {
-        let _ = writeln!(err, "[ERROR] Invalid project ID '{project_id}'.");
-        return ExitCode::GeneralError;
-    }
     let workspace = workspace_of(&flags);
     let root = work_root(&workspace, dir_override_of(&flags).as_deref());
+    let Some(project_dir) = project_dir(&root, project_id, err) else {
+        return ExitCode::GeneralError;
+    };
     let dry_run = flags.has(&["--dry-run"]);
     // Keep the writer lock through deletion. A preview must not repair or
     // compact the journal, even if it is the first reader after a crash.
@@ -3610,7 +3734,6 @@ fn cmd_cleanup(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Exi
         store.snapshot()
     };
     let mut skipped = BTreeMap::new();
-    let project_dir = root.join(project_id);
     let (base, branches) =
         match cleanup_candidates(&state, project_id, &workspace, &project_dir, &mut skipped) {
             Ok(plan) => plan,
@@ -4013,7 +4136,9 @@ fn cmd_migrate(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Exi
         return ExitCode::GeneralError;
     };
     let root = work_root(&workspace_of(&flags), dir_override_of(&flags).as_deref());
-    let dir = root.join(project_id);
+    let Some(dir) = project_dir(&root, project_id, err) else {
+        return ExitCode::GeneralError;
+    };
     if !dir.join(JOURNAL_FILE).is_file() {
         let _ = writeln!(
             err,
