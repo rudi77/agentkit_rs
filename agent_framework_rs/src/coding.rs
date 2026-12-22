@@ -1544,7 +1544,7 @@ impl CodingTools {
                     ))
                 }
             }
-            Ok(RunOutcome::Timeout) => Ok("ERROR: git-Timeout nach 30s.".to_string()),
+            Ok(RunOutcome::Timeout) => Ok("ERROR: git timed out after 30s.".to_string()),
             Ok(RunOutcome::Cancelled) => Ok(CANCELLED_RESULT.to_string()),
             Err(e) => Ok(format!("ERROR: git failed: {e}")),
         }
@@ -3244,10 +3244,14 @@ fn ended_early(outcome: RunOutcome, killed: Result<(), String>) -> Result<RunOut
         RunOutcome::Cancelled => "cancelled",
         _ => "timed out",
     };
-    Err(format!(
+    let text = format!(
         "{what}, but the process tree could not be ended ({why}); \
          processes started by the command may still be running"
-    ))
+    );
+    // The user too: a cancelled run drops the results, and the Git filter of
+    // the search tools has none to show it in.
+    warn_user(&text);
+    Err(text)
 }
 
 /// The stdio and process group setup of every agent-run command: no inherited
@@ -3287,9 +3291,21 @@ pub(crate) fn run_with_timeout(
     timeout_secs: u64,
     cancel: Option<&Cancel>,
 ) -> Result<RunOutcome, String> {
-    use std::time::{Duration, Instant};
+    let (child, lifeline) = spawn_foreground(&mut cmd)?;
+    supervise(child, lifeline, timeout_secs, cancel, end_foreground)
+}
 
-    let (mut child, lifeline) = spawn_foreground(&mut cmd)?;
+/// Waits for `child` as described at [`run_with_timeout`]. `end` ends the tree
+/// ([`end_foreground`]); tests pass one that fails, which no real process does
+/// on demand.
+fn supervise(
+    mut child: std::process::Child,
+    lifeline: Option<Lifeline>,
+    timeout_secs: u64,
+    cancel: Option<&Cancel>,
+    end: fn(&mut std::process::Child, Option<Lifeline>) -> Result<(), String>,
+) -> Result<RunOutcome, String> {
+    use std::time::{Duration, Instant};
 
     let (out_reader, out_buf) = drain(child.stdout.take());
     let (err_reader, err_buf) = drain(child.stderr.take());
@@ -3310,7 +3326,7 @@ pub(crate) fn run_with_timeout(
                     } else {
                         RunOutcome::Timeout
                     };
-                    return ended_early(outcome, end_foreground(&mut child, lifeline));
+                    return ended_early(outcome, end(&mut child, lifeline));
                 }
                 std::thread::sleep(pause);
                 pause = (pause * 2).min(Duration::from_millis(20));
@@ -3319,7 +3335,14 @@ pub(crate) fn run_with_timeout(
     };
     #[cfg(windows)]
     if let Some(lifeline) = lifeline {
-        lifeline.release();
+        // Ctrl-C may end the command itself just before the poll sees the
+        // stop: then its descendants must end too (dropping cuts the job).
+        if !stopped(cancel) && !lifeline.release() {
+            warn_user(
+                "processes the command left running could not be detached; \
+                 they end together with agentkit",
+            );
+        }
     }
     let frist = Instant::now() + LESER_FRIST;
     while !(out_reader.is_finished() && err_reader.is_finished()) && Instant::now() < frist {
@@ -3576,22 +3599,76 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// Without a job a failed `taskkill` reaches the result. A child that is
-    /// already reaped makes `taskkill` fail in every session.
+    /// A command that already exited when the stop arrives takes its
+    /// background processes along: they are not "left running on purpose".
     #[cfg(windows)]
     #[test]
-    fn a_failed_tree_kill_shows_in_the_result() {
+    fn a_stop_at_the_exit_of_a_command_on_windows_ends_its_background_process() {
+        let dir = temp_ws("stop_at_exit");
+        std::fs::write(
+            dir.join("background.ps1"),
+            "New-Item -ItemType File started | Out-Null\n\
+             Start-Sleep -Seconds 4\nNew-Item -ItemType File late | Out-Null\n",
+        )
+        .unwrap();
+        let mut cmd = shell_command(
+            "Start-Process -WindowStyle Hidden -FilePath powershell -ArgumentList \
+             '-NoProfile','-ExecutionPolicy','Bypass','-File','background.ps1'; \
+             while (-not (Test-Path started)) { Start-Sleep -Milliseconds 50 }",
+        );
+        cmd.current_dir(&dir);
+        let (mut child, lifeline) = spawn_foreground(&mut cmd).unwrap();
+        assert!(lifeline.is_some());
+        child.wait().unwrap();
+        let cancel = crate::agent::new_cancel();
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(
+            supervise(child, lifeline, 60, Some(&cancel), end_foreground),
+            Ok(RunOutcome::Done(_))
+        ));
+        std::thread::sleep(std::time::Duration::from_secs(6));
+        assert!(!dir.join("late").exists(), "it outlived the stop");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Timeout and cancellation both report a tree that could not be ended.
+    #[test]
+    fn a_failed_tree_kill_replaces_the_outcome() {
+        let sleep = if cfg!(windows) {
+            "Start-Sleep 60"
+        } else {
+            "sleep 60"
+        };
+        let cancel = crate::agent::new_cancel();
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        for (cancel, timeout, start) in [
+            (Some(&cancel), 60, "cancelled, but the process tree"),
+            (None, 0, "timed out, but the process tree"),
+        ] {
+            let (child, lifeline) = spawn_foreground(&mut shell_command(sleep)).unwrap();
+            let result = supervise(child, lifeline, timeout, cancel, |child, lifeline| {
+                end_foreground(child, lifeline)?;
+                Err("access denied".to_string())
+            });
+            let Err(text) = result else {
+                panic!("the failed tree kill was dropped");
+            };
+            assert!(
+                text.starts_with(start) && text.contains("access denied"),
+                "{text}"
+            );
+        }
+    }
+
+    /// Without a job a failed `taskkill` is reported. A child that is already
+    /// reaped makes `taskkill` fail in every session.
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_taskkill_is_an_error() {
         let mut child = Command::new("cmd").args(["/C", "exit"]).spawn().unwrap();
         child.wait().unwrap();
-        let killed = end_foreground(&mut child, None);
-        assert!(killed.is_err());
-        let Err(text) = ended_early(RunOutcome::Cancelled, killed) else {
-            panic!("the failed tree kill was dropped");
-        };
-        assert!(
-            text.starts_with("cancelled, but the process tree") && text.contains("taskkill"),
-            "{text}"
-        );
+        let why = end_foreground(&mut child, None).unwrap_err();
+        assert!(why.starts_with("taskkill"), "{why}");
     }
 
     /// Eine Netzfreigabe behält ihre zwei führenden Backslashes; ein Pfad ohne
