@@ -253,14 +253,17 @@ mod imp {
 
         /// Lets the processes still in the job live on without agentkit: a
         /// foreground command that ended regularly may leave a server behind.
-        pub(crate) fn release(mut self) {
-            if let Some(job) = self.job.take() {
-                if set_limit_flags(&job, 0).is_err() {
-                    // Closing the handle would kill them, so it stays open
-                    // until agentkit exits.
-                    std::mem::forget(job);
-                }
+        /// `false` if Windows refused: they then live only as long as agentkit.
+        pub(crate) fn release(mut self) -> bool {
+            let Some(job) = self.job.take() else {
+                return true;
+            };
+            let released = set_limit_flags(&job, 0).is_ok();
+            if !released {
+                // Closing the handle would kill them now.
+                std::mem::forget(job);
             }
+            released
         }
     }
 }
