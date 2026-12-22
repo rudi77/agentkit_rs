@@ -1197,9 +1197,12 @@ bindet.
   as `web_fetch <url>`, with `;`, `&`, `|`, `$`, `<`, `>` and backticks percent-encoded so the
   URL stays one command; an ACP editor shows a fetch with the plain URL instead; "always allow"
   for it never covers a shell command that starts with `web_fetch`, nor the reverse; `-y`,
-  `allow: ["web_fetch"]` in `config.json` or in the project
-  instructions skip the question, `deny: ["web_fetch"]` there blocks it even with `-y`), and
-  `--dry-run` blocks it. Addresses in local or private networks (loopback, `10.x`,
+  `"allow": ["web_fetch"]` in `config.json` or `allow: web_fetch` in the
+  [front matter](#leitplanken-denyallow) of the instructions skip the question,
+  `deny: web_fetch` there blocks it even with `-y`), and
+  `--dry-run` blocks it. Each `allow` rule holds for one of the two: `web_fetch` for this tool,
+  `shell:web_fetch` for a shell program of that name; `deny: web_fetch` blocks both.
+  Addresses in local or private networks (loopback, `10.x`,
   `192.168.x`, `169.254.x` with cloud metadata services, IPv6 outside global unicast, and IPv4
   addresses hidden in IPv6 forms) are refused, also when a host name resolves there. Redirects
   are followed only on the approved host (at most 5); a redirect to another host is reported

