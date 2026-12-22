@@ -1090,8 +1090,6 @@ mod tests {
     use super::*;
     use std::fs::OpenOptions;
     use std::io::Write;
-    use std::path::PathBuf;
-    use std::time::Instant;
 
     /// Names the directory of the test to [`lingering_server`].
     const DIR_VAR: &str = "AGENTKIT_TEST_LINGERING_DIR";
@@ -1112,6 +1110,8 @@ mod tests {
             .open(dir.join("starts"))
             .unwrap();
         starts.write_all(b"x").unwrap();
+        // Ends the line libtest may have begun on stdout.
+        println!();
         for line in std::io::stdin().lines() {
             let msg: Value = serde_json::from_str(&line.unwrap()).unwrap();
             if msg.get("id").is_some() {
@@ -1128,10 +1128,11 @@ mod tests {
     /// The stop arrives while the restart waits for the old server to exit.
     #[test]
     fn a_stop_during_the_shutdown_starts_no_server() {
-        let name = format!("agentkit_mcp_shutdown_stop_{}", std::process::id());
+        let now = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let name = format!("agentkit_mcp_shutdown_stop_{}_{now}", std::process::id());
         let dir = std::env::temp_dir().join(name);
-        std::fs::remove_dir_all(&dir).ok();
-        std::fs::create_dir_all(&dir).unwrap();
+        // Fails when it exists: nobody else may have prepared it.
+        std::fs::create_dir(&dir).unwrap();
         let launch = Launch {
             command: std::env::current_exe().unwrap().display().to_string(),
             args: [
@@ -1139,6 +1140,7 @@ mod tests {
                 "--exact",
                 "--ignored",
                 "--nocapture",
+                "--quiet",
             ]
             .map(String::from)
             .to_vec(),
