@@ -1355,6 +1355,10 @@ impl Agent {
                 "",
             ));
         }
+        // Before this step's tools run: they may have to repeat what is gone.
+        if let Some((gone, present)) = self.verlauf().take_left_results() {
+            self.tools.results_left(&gone, &present);
+        }
         self.complete_usage_melden(on_event);
         on_event(self.context_snapshot_event(-1, "", Some(step)));
         // A listener may press stop on that usage (`--token-limit`): then no

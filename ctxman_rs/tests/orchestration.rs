@@ -911,3 +911,50 @@ fn events_sind_ohne_entnahme_lesbar_und_per_cursor_schneidbar() {
     assert_eq!(session.drain_events().len(), 3);
     assert!(session.events().is_empty());
 }
+
+/// A host learns from the events which segments the model no longer sees in
+/// full, and can still read what they said, without causing a page fault.
+#[test]
+fn events_name_the_segments_that_left_the_context() {
+    let mut policy = PolicyConfig::default_policy();
+    policy.externalize_threshold_tokens = 10;
+    policy.kinds.get_mut("tool_result").unwrap().ttl_turns = Some(1);
+    let mut session = ContextSession::new(policy, test_services());
+    let big = "output ".repeat(50);
+    let ids = session
+        .append_segments(vec![
+            AppendRequest {
+                tool_call_id: Some("tc-1".to_string()),
+                ..AppendRequest::inline("tool_call", Some(Role::Assistant), "{}")
+            },
+            AppendRequest {
+                tool_call_id: Some("tc-1".to_string()),
+                ..AppendRequest::inline("tool_result", Some(Role::Tool), &big)
+            },
+        ])
+        .unwrap()
+        .segment_ids;
+    let removed = |session: &mut ContextSession| -> Vec<ulid::Ulid> {
+        let events = session.drain_events();
+        events
+            .iter()
+            .flat_map(|e| e.removed_segment_ids())
+            .collect()
+    };
+    assert!(
+        removed(&mut session).is_empty(),
+        "an append removes nothing"
+    );
+
+    session.run_minor_gc().unwrap();
+    assert_eq!(removed(&mut session), [ids[1]], "externalized");
+    assert_eq!(session.original_content(ids[1]).unwrap(), big);
+    assert!(session.events().is_empty(), "reading is no page fault");
+
+    for _ in 0..3 {
+        session.render(RenderOptions::default()).unwrap();
+    }
+    session.run_minor_gc().unwrap();
+    assert_eq!(removed(&mut session), ids, "the whole unit was evicted");
+    assert_eq!(session.original_content(ids[1]).unwrap(), big);
+}

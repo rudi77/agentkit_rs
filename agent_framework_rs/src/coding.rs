@@ -2236,11 +2236,16 @@ Verhalten herstellt."
         if let Some(seen) = &seen {
             // The note may be gone from the context after a reset, rewind or
             // compaction: show it again then.
-            let seen = seen.clone();
+            let all = seen.clone();
             registry.on_context_reset(Arc::new(move || {
-                if let Ok(mut seen) = seen.lock() {
+                if let Ok(mut seen) = all.lock() {
                     seen.clear();
                 }
+            }));
+            // ctxman drops single results on its own: only their notes are gone.
+            let (me, seen) = (self.clone(), seen.clone());
+            registry.on_results_left(Arc::new(move |gone, present| {
+                nested_instructions::forget(&me, &seen, gone, present);
             }));
         }
 

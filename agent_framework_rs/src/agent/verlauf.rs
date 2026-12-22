@@ -17,6 +17,7 @@
 use crate::context::{ManagedContext, RenderError};
 use crate::llm::{Llm, Usage};
 use crate::memory::{ShortTermMemory, ABGEBROCHEN_ERGEBNIS};
+use crate::tools::SeenResult;
 use serde_json::{json, Value};
 
 use super::{to_assistant_dict, COMPACT_KEEP_LAST};
@@ -110,6 +111,17 @@ impl Verlauf<'_> {
             return ctx.take_events();
         }
         Vec::new()
+    }
+
+    /// The tool results the managed context dropped since the last call, and
+    /// those it still shows in full. `None` if none left, and without a
+    /// managed context.
+    pub(super) fn take_left_results(&self) -> Option<(Vec<SeenResult>, Vec<SeenResult>)> {
+        #[cfg(feature = "ctxman")]
+        if let Some(ctx) = self.context {
+            return ctx.take_left_results();
+        }
+        None
     }
 
     /// Usage of the managed context's compaction and fact-extraction calls

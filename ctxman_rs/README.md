@@ -132,6 +132,11 @@ und werden byte-genau reproduziert (Konformanz-Orakel, Spec §4.6/I4).
   und hängt das Ergebnis direkt als `ref_expansion`-Segment an. Ein Blob über dem
   Inline-Limit (1 MiB) wird gekürzt expandiert, mit einem Hinweis, wie viele Bytes fehlen;
   die Kürzung steht fest, bevor `last_referenced_turn` und `ref_expanded` geschrieben werden.
+- **What left the context**: `Event::removed_segment_ids()` names the segments an event
+  externalized, evicted or compacted, and `ContextSession::original_content()` reads a
+  segment's full text in any state without a page fault. Both are additions for hosts that
+  keep state about what the model still sees (agentkit shows a nested `AGENTS.md` again once
+  its note is gone).
 - **Append-Erweiterung**: `AppendRequest` kennt `refetchable`/`origin` (Spec §2.2), die der
   C#-Endpunkt nicht entgegennimmt; der Blob-Pfad nimmt rohe Bytes an und schreibt selbst in
   den `BlobStore` (statt separatem Upload-Endpunkt).

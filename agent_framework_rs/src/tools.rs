@@ -83,7 +83,22 @@ pub struct ToolRegistry {
     /// Called when the agent's conversation is reset, rewound or compacted
     /// (see [`ToolRegistry::on_context_reset`]).
     context_resets: Vec<ContextReset>,
+    /// Called when the context management drops single results
+    /// (see [`ToolRegistry::on_results_left`]).
+    results_left: Vec<ResultsLeft>,
 }
+
+/// A tool call as the model saw it: name, arguments and full result.
+// Only the managed context (feature `ctxman`) drops single results.
+#[cfg_attr(not(feature = "ctxman"), allow(dead_code))]
+pub(crate) struct SeenResult {
+    pub(crate) tool: String,
+    pub(crate) args: Value,
+    pub(crate) content: String,
+}
+
+/// A callback for [`ToolRegistry::on_results_left`].
+pub(crate) type ResultsLeft = Arc<dyn Fn(&[SeenResult], &[SeenResult]) + Send + Sync>;
 
 /// A callback for [`ToolRegistry::on_context_reset`].
 pub type ContextReset = Arc<dyn Fn() + Send + Sync>;
@@ -99,6 +114,20 @@ impl ToolRegistry {
     /// Clones of the registry share the callbacks.
     pub fn on_context_reset(&mut self, f: ContextReset) {
         self.context_resets.push(f);
+    }
+
+    /// Registers `f(gone, present)` to run when the context management drops
+    /// single results on its own while the conversation goes on: `gone` left
+    /// the context, `present` is what the model still sees in full.
+    pub(crate) fn on_results_left(&mut self, f: ResultsLeft) {
+        self.results_left.push(f);
+    }
+
+    /// Runs the callbacks of [`ToolRegistry::on_results_left`].
+    pub(crate) fn results_left(&self, gone: &[SeenResult], present: &[SeenResult]) {
+        for f in &self.results_left {
+            f(gone, present);
+        }
     }
 
     /// Runs the callbacks of [`ToolRegistry::on_context_reset`].
@@ -244,6 +273,7 @@ impl ToolRegistry {
             skill_dirs: self.skill_dirs.clone(),
             role_dirs: self.role_dirs.clone(),
             context_resets: self.context_resets.clone(),
+            results_left: self.results_left.clone(),
         };
         for (name, f) in &self.fns {
             let blocked = match self.effect(name) {

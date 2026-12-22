@@ -1810,7 +1810,8 @@ where they conflict.
 
 - A first write or edit below that directory is not executed: it fails with the
   instructions as its message, and the agent repeats it if the instructions allow it.
-- After `/clear`, a rewind or a compaction the file is shown again with the next read.
+- After `/clear`, a rewind or a compaction the file is shown again with the next read. The
+  same happens when the context management drops the tool result that carried it.
 - Only `AGENTS.md` is read, never `CLAUDE.md`.
 - `grep` and `glob_files` do not trigger it.
 - Directories such as `node_modules`, `target` or `.git` are skipped, and so are

@@ -24,7 +24,7 @@
 
 use crate::llm::{Llm, Usage};
 use crate::memory::LongTermMemory;
-use crate::tools::ToolRegistry;
+use crate::tools::{SeenResult, ToolRegistry};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::PathBuf;
@@ -350,6 +350,9 @@ pub struct ManagedContext {
     /// wären GC-Entscheidungen (Externalisierung, Compaction, Watermark) nur
     /// in `events.jsonl` zu sehen — und für Helfer ohne `state_dir` nirgends.
     abgeholt: Arc<Mutex<Vec<Value>>>,
+    /// Segments that left the context and are not reported yet, see
+    /// [`ManagedContext::take_left_results`]. Lock the session first.
+    left: Arc<Mutex<Vec<ulid::Ulid>>>,
     /// Zusätzlicher Empfänger promoteter Fakten; geteilt mit der Senke.
     fact_listener: Arc<Mutex<Option<crate::FactListener>>>,
     /// Usage of the compaction and fact-extraction calls, until the agent
@@ -471,6 +474,7 @@ impl ManagedContext {
             snapshot_path,
             resumed,
             abgeholt: Arc::default(),
+            left: Arc::default(),
             append_error: Arc::default(),
             tokenizer,
             fact_listener,
@@ -502,6 +506,7 @@ impl ManagedContext {
             system
         };
         self.abgeholt.lock().unwrap().clear();
+        self.left.lock().unwrap().clear();
         if let Some(system) = system {
             self.set_system(&system)?;
         }
@@ -561,6 +566,7 @@ impl ManagedContext {
             resumed: false,
             tokenizer,
             abgeholt: Arc::default(),
+            left: Arc::default(),
             append_error: Arc::default(),
         })
     }
@@ -882,6 +888,8 @@ impl ManagedContext {
     /// Legt abgeholte Ereignisse für [`ManagedContext::take_events`] zurück —
     /// bei Überlauf auf Kosten der ältesten.
     fn vormerken(&self, events: Vec<ctxman::events::Event>) {
+        let removed = events.iter().flat_map(|e| e.removed_segment_ids());
+        self.left.lock().unwrap().extend(removed);
         let mut puffer = self.abgeholt.lock().unwrap();
         puffer.extend(events.iter().filter_map(|e| serde_json::to_value(e).ok()));
         let zuviel = puffer.len().saturating_sub(MAX_ABGEHOLT);
@@ -893,6 +901,55 @@ impl ManagedContext {
     /// `watermark_crossed`, `render_served`, …) als JSON — entnimmt sie.
     pub fn take_events(&self) -> Vec<Value> {
         std::mem::take(&mut *self.abgeholt.lock().unwrap())
+    }
+
+    /// The tool results whose full content left the context since the last
+    /// call, and those the model still sees in full. `None` if none left.
+    ///
+    /// A result that a render externalized before the model saw it once counts
+    /// as present until the next render: the model just got its reference and
+    /// may expand it. Otherwise a write refused with a long nested `AGENTS.md`
+    /// under a tight budget would be refused again on every attempt.
+    pub(crate) fn take_left_results(&self) -> Option<(Vec<SeenResult>, Vec<SeenResult>)> {
+        let s = self.session.lock().unwrap();
+        let turn = s.session().current_turn();
+        let mut left = self.left.lock().unwrap();
+        let (mut gone, mut present) = (Vec::new(), Vec::new());
+        let mut waiting = Vec::new();
+        // The call comes before its result; a provider may reuse call ids.
+        let mut calls: std::collections::HashMap<&str, &str> = Default::default();
+        if left.is_empty() {
+            return None;
+        }
+        for seg in s.segments() {
+            let Some(call_id) = seg.tool_call_id() else {
+                continue;
+            };
+            if seg.kind() == "tool_call" {
+                calls.insert(call_id, seg.content().unwrap_or("{}"));
+                continue;
+            }
+            let has_left = left.contains(&seg.id());
+            let fresh = has_left && seg.created_turn() + 1 >= turn;
+            let target = if fresh {
+                waiting.push(seg.id());
+                &mut present
+            } else if has_left {
+                &mut gone
+            } else if seg.state() == SegmentState::Live {
+                &mut present
+            } else {
+                continue;
+            };
+            let args = calls.get(call_id).copied().unwrap_or("{}");
+            target.push(SeenResult {
+                tool: seg.source().unwrap_or("").to_string(),
+                args: serde_json::from_str(args).unwrap_or(Value::Null),
+                content: s.original_content(seg.id()).unwrap_or_default(),
+            });
+        }
+        *left = waiting;
+        (!gone.is_empty()).then_some((gone, present))
     }
 
     /// The usage of the compaction and fact-extraction calls since the last

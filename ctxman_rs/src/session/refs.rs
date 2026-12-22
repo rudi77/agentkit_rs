@@ -80,6 +80,19 @@ impl ContextSession {
         Ok((page, next))
     }
 
+    /// The full original content of a segment in any state, read from the blob
+    /// store if it was externalized. Unlike [`ContextSession::expand_ref`] this
+    /// is no page fault: nothing is appended, referenced or recorded.
+    pub fn original_content(&self, segment_id: Ulid) -> Result<String, CtxmanError> {
+        let segment = self.segment(segment_id)?;
+        if let Some(content) = segment.content() {
+            return Ok(content.to_string());
+        }
+        let blob_ref = segment.blob_ref().expect("I2: content or blob_ref is set");
+        let bytes = self.services.blob_store.get(&blob_ref.key)?;
+        Ok(String::from_utf8_lossy(&bytes).into_owned())
+    }
+
     fn read_ref(&self, segment_id: Ulid) -> Result<(String, String), CtxmanError> {
         let segment = self.segment(segment_id)?;
 

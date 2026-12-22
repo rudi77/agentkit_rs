@@ -25,11 +25,12 @@
 //! "Seen" lasts as long as the conversation: the set is cleared when the
 //! agent resets, rewinds or compacts its history (see
 //! [`crate::ToolRegistry::on_context_reset`]), because the note may be gone
-//! from the context then.
+//! from the context then. When ctxman drops single results on its own, only
+//! the directories whose note went with them are cleared ([`forget`]).
 
 use super::{is_ignored, kanonisch, read_utf8, CodingTools};
 use crate::memory::TRUNCATE_LIMIT;
-use crate::tools::ToolFn;
+use crate::tools::{SeenResult, ToolFn};
 use serde_json::Value;
 use std::collections::HashSet;
 use std::path::{Path, PathBuf};
@@ -200,20 +201,64 @@ pub(super) fn note(
     (!note.is_empty()).then_some(note)
 }
 
-/// One file's part of the note in at most `room` characters: where it comes
-/// from, what it covers, the body (cut at [`FILE_LIMIT`] or to fit). `None`
-/// when less than [`MIN_SHOWN`] characters of the body would fit.
-fn section(dir: &Path, workspace: &Path, body: &str, room: usize) -> Option<String> {
-    let rel = dir
-        .strip_prefix(workspace)
+/// Clears the directories whose instructions `gone` results carried and no
+/// `present` one still does: the next call below them shows the note again.
+pub(super) fn forget(
+    tools: &CodingTools,
+    seen: &Mutex<HashSet<PathBuf>>,
+    gone: &[SeenResult],
+    present: &[SeenResult],
+) {
+    let Ok(mut seen) = seen.lock() else { return };
+    if seen.is_empty() {
+        return;
+    }
+    // A full read of an `AGENTS.md` shows it without a note (see `note`).
+    let full_read = |r: &SeenResult| {
+        let whole = r.args.get("von").is_none() && r.args.get("bis").is_none();
+        if r.tool != "read_file" || !whole {
+            return None;
+        }
+        kanonisch(&tools.safe_read(r.args.get("path")?.as_str()?).ok()?)
+    };
+    let gone_reads: Vec<PathBuf> = gone.iter().filter_map(full_read).collect();
+    let present_reads: Vec<PathBuf> = present.iter().filter_map(full_read).collect();
+    seen.retain(|dir| {
+        let title = title(dir, &tools.inner.workspace);
+        let file = kanonisch(&dir.join(crate::PROJECT_INSTRUCTIONS));
+        let shown = |results: &[SeenResult], reads: &[PathBuf]| {
+            results.iter().any(|r| r.content.contains(&title))
+                || file.as_ref().is_some_and(|f| reads.contains(f))
+        };
+        !shown(gone, &gone_reads) || shown(present, &present_reads)
+    });
+}
+
+/// `dir` relative to `workspace`, with `/`.
+fn relative(dir: &Path, workspace: &Path) -> String {
+    dir.strip_prefix(workspace)
         .unwrap_or(dir)
         .components()
         .map(|c| c.as_os_str().to_string_lossy())
         .collect::<Vec<_>>()
-        .join("/");
+        .join("/")
+}
+
+/// How the note of `dir` starts. [`forget`] finds it by this text.
+fn title(dir: &Path, workspace: &Path) -> String {
+    let (rel, file) = (relative(dir, workspace), crate::PROJECT_INSTRUCTIONS);
+    format!("{MARKER}{rel}/{file}, shown once.")
+}
+
+/// One file's part of the note in at most `room` characters: where it comes
+/// from, what it covers, the body (cut at [`FILE_LIMIT`] or to fit). `None`
+/// when less than [`MIN_SHOWN`] characters of the body would fit.
+fn section(dir: &Path, workspace: &Path, body: &str, room: usize) -> Option<String> {
+    let rel = relative(dir, workspace);
     let file = crate::PROJECT_INSTRUCTIONS;
+    let title = title(dir, workspace);
     let header = format!(
-        "{MARKER}{rel}/{file}, shown once. They apply to everything below {rel}/ and take \
+        "{title} They apply to everything below {rel}/ and take \
          precedence over the {file} of any enclosing directory, the workspace one included, \
          where they conflict.]\n"
     );
@@ -316,6 +361,41 @@ mod tests {
             !out.contains("BELOW"),
             "a deeper directory was not touched: {out}"
         );
+    }
+
+    /// Only the directory whose note is gone is shown again, and only if no
+    /// result the model still sees carries it (an expanded reference does).
+    #[test]
+    fn a_note_that_left_the_context_is_shown_again() {
+        let ws = workspace(
+            "forget",
+            &[
+                ("a/AGENTS.md", "RULE A"),
+                ("a/x.txt", "x"),
+                ("b/AGENTS.md", "RULE B"),
+                ("b/y.txt", "y"),
+            ],
+        );
+        let reg = registry(&ws, true);
+        let seen = |path: &str| SeenResult {
+            tool: "read_file".to_string(),
+            args: json!({ "path": path }),
+            content: read(&reg, path),
+        };
+        let (a, b) = (seen("a/x.txt"), seen("b/y.txt"));
+        assert!(a.content.contains("RULE A") && b.content.contains("RULE B"));
+
+        let expanded = SeenResult {
+            tool: "expand_context_ref".to_string(),
+            args: json!({}),
+            content: a.content.clone(),
+        };
+        let gone = [a];
+        reg.results_left(&gone, &[expanded]);
+        assert!(!read(&reg, "a/x.txt").contains("RULE A"), "still visible");
+        reg.results_left(&gone, &[b]);
+        assert!(read(&reg, "a/x.txt").contains("RULE A"));
+        assert!(!read(&reg, "b/y.txt").contains("RULE B"), "never left");
     }
 
     #[test]
