@@ -44,7 +44,14 @@
 //! their output to the user. `matcher` is only allowed on the two tool events.
 //!
 //! Cancellation interrupts a pending policy check and prevents the prompt
-//! or tool call from proceeding. In prompt, answer and result variables,
+//! or tool call from proceeding.
+//!
+//! The arguments travel in one environment variable, and the operating system
+//! limits its size (see [`MAX_ENV_ARGS`]). A `pre_tool` hook never runs without
+//! the full arguments: a matched call whose arguments do not fit is refused,
+//! hook and tool do not run, and the agent is told to split the call. A
+//! `post_tool` hook then gets the start of the arguments with a marker at the
+//! end. In prompt, answer and result variables,
 //! embedded NULs become U+FFFD so the shell can receive the rest of the text.
 //!
 //! **Where the hooks come from.** `<config_dir>/hooks.json` (user-wide) and
@@ -81,6 +88,17 @@ const DEFAULT_TIMEOUT_SECS: u64 = 60;
 /// So much of a text (tool result, prompt, answer) goes into an environment
 /// variable — Windows limits one variable to 32,767 characters.
 const MAX_ENV_TEXT: usize = 8_000;
+
+/// Largest `AGENTKIT_TOOL_ARGS` in the unit of [`env_len`]. Linux limits one
+/// variable to 128 KiB (131,072 bytes), Windows to 32,767 UTF-16 units, both
+/// including the name and the terminator.
+const MAX_ENV_ARGS: usize = if cfg!(windows) { 32_000 } else { 130_000 };
+
+/// Ends an argument text that was cut for a `post_tool` hook.
+const CUT_MARKER: &str = "…[truncated]";
+
+/// Start of the [`Outcome::Failed`] text of a command that did not start.
+const NOT_STARTED: &str = "could not run: ";
 
 /// The events that carry a `matcher`: only tool calls have a name to match.
 const TOOL_EVENTS: [&str; 2] = ["pre_tool", "post_tool"];
@@ -195,9 +213,13 @@ impl Hooks {
                 vec![
                     ("AGENTKIT_HOOK_EVENT", event.to_string()),
                     ("AGENTKIT_TOOL", name.clone()),
-                    ("AGENTKIT_TOOL_ARGS", args_json.clone()),
+                    ("AGENTKIT_TOOL_ARGS", env_args(&args_json)),
                 ]
             };
+            let args_fit = env_len(&args_json) <= MAX_ENV_ARGS;
+            if let Some(h) = pre.first().filter(|_| !args_fit) {
+                return Ok(too_large(&name, h));
+            }
             let cancel = run.cancel();
             let mut vermerke = String::new();
             for h in &pre {
@@ -205,6 +227,9 @@ impl Hooks {
                     Outcome::Ok => {}
                     Outcome::Block(grund) => {
                         return Ok(format!("ABGELEHNT durch Hook »{}«: {grund}", h.command));
+                    }
+                    Outcome::Failed(e) if environment_too_large(&e) => {
+                        return Ok(too_large(&name, h));
                     }
                     Outcome::Failed(e) => vermerke.push_str(&failed_note(h, &e)),
                     Outcome::Cancelled => return Ok("ERROR: cancelled before tool call".into()),
@@ -388,7 +413,7 @@ impl Hook {
                 Outcome::Failed(format!("timed out after {}s", self.timeout))
             }
             Ok(RunOutcome::Cancelled) => Outcome::Cancelled,
-            Err(e) => Outcome::Failed(format!("could not run: {e}")),
+            Err(e) => Outcome::Failed(format!("{NOT_STARTED}{e}")),
         }
     }
 }
@@ -401,6 +426,41 @@ fn env_text(text: &str) -> String {
         .take(MAX_ENV_TEXT)
         .map(|c| if c == '\0' { '\u{fffd}' } else { c })
         .collect()
+}
+
+/// The size of `text` in the unit the operating system limits.
+fn env_len(text: &str) -> usize {
+    if cfg!(windows) {
+        text.encode_utf16().count()
+    } else {
+        text.len()
+    }
+}
+
+/// The tool arguments for the environment: in full if they fit, otherwise the
+/// start with a visible marker (no longer valid JSON).
+fn env_args(json: &str) -> String {
+    if env_len(json) <= MAX_ENV_ARGS {
+        json.to_string()
+    } else {
+        env_text(json) + CUT_MARKER
+    }
+}
+
+/// Did the command not start because arguments and environment together exceed
+/// the limit of the system (`E2BIG`, 7 on every Unix)? Windows has no such total.
+fn environment_too_large(failed: &str) -> bool {
+    cfg!(unix) && failed.starts_with(NOT_STARTED) && failed.contains("(os error 7)")
+}
+
+/// The result of a call whose arguments a `pre_tool` hook cannot receive. It
+/// must not run unchecked.
+fn too_large(tool: &str, h: &Hook) -> String {
+    format!(
+        "ERROR: {tool} did not run: its arguments are too large to be checked by the \
+         pre_tool hook »{}«. Split the call into smaller ones.",
+        h.command
+    )
 }
 
 fn failed_note(h: &Hook, e: &str) -> String {
@@ -638,6 +698,81 @@ mod event_tests {
             std::fs::read_to_string(ws.join("ran.txt")).unwrap().trim(),
             "checked"
         );
+    }
+
+    fn no_op() -> ToolFn {
+        Arc::new(|_| Ok("tool ran".to_string()))
+    }
+
+    /// Arguments of exactly `len` units, plain ASCII.
+    fn args_of(len: usize) -> Value {
+        let empty = json!({"content": ""}).to_string().len();
+        json!({"content": "x".repeat(len - empty)})
+    }
+
+    /// Up to the limit the hook decides; above it the call is refused without
+    /// asking a hook that could not see the arguments.
+    #[test]
+    fn pre_hook_never_lets_oversized_arguments_through() {
+        let ws = tmp("large_pre");
+        let command = format!("{}; exit 2", append("ran.txt", "checked"));
+        let h = hooks(
+            json!({"pre_tool": [{"matcher": "write_file", "command": command}]}),
+            &ws,
+        );
+        let f = h.wrap("write_file", no_op(), RunHandle::new());
+
+        let out = f(args_of(MAX_ENV_ARGS)).unwrap();
+        assert!(out.starts_with("ABGELEHNT durch Hook"), "{out}");
+        assert!(ws.join("ran.txt").exists());
+
+        std::fs::remove_file(ws.join("ran.txt")).unwrap();
+        for len in [MAX_ENV_ARGS + 1, 140_000] {
+            let out = f(args_of(len)).unwrap();
+            assert!(out.starts_with("ERROR: write_file did not run"), "{out}");
+            assert!(!ws.join("ran.txt").exists());
+        }
+        // No hook matches: the size does not matter.
+        let other = h.wrap("edit_file", no_op(), RunHandle::new());
+        assert_eq!(other(args_of(140_000)).unwrap(), "tool ran");
+    }
+
+    /// After the call nothing is left to refuse: the hook runs with the start
+    /// of the arguments and a marker.
+    #[test]
+    fn post_hook_gets_oversized_arguments_cut() {
+        let ws = tmp("large_post");
+        let command = append("args.txt", &var("AGENTKIT_TOOL_ARGS"));
+        let h = hooks(json!({"post_tool": [{"command": command}]}), &ws);
+        let f = h.wrap("write_file", no_op(), RunHandle::new());
+        assert_eq!(f(args_of(140_000)).unwrap(), "tool ran");
+        let seen = std::fs::read_to_string(ws.join("args.txt")).unwrap();
+        assert!(seen.contains("xxx"), "{seen}");
+        assert!(seen.trim().ends_with("[truncated]"), "{seen}");
+
+        let fits = json!({"path": "a.rs", "content": "y".repeat(20_000)}).to_string();
+        assert_eq!(env_args(&fits), fits);
+    }
+
+    /// The environment as a whole has a limit too. Only that start failure is
+    /// a refusal; any other broken hook still lets the call through.
+    #[test]
+    fn only_a_too_large_environment_counts_as_too_large() {
+        assert!(!environment_too_large(
+            "could not run: No such file (os error 2)"
+        ));
+        assert!(!environment_too_large("exit=1 failed (os error 7)"));
+        #[cfg(unix)]
+        {
+            let mut cmd = std::process::Command::new("true");
+            for i in 0..100 {
+                cmd.env(format!("LARGE_{i}"), "x".repeat(MAX_ENV_ARGS));
+            }
+            let Err(e) = run_with_timeout(cmd, 10, None) else {
+                panic!("13 MB of environment must not fit");
+            };
+            assert!(environment_too_large(&format!("{NOT_STARTED}{e}")), "{e}");
+        }
     }
 
     /// The notifying events run in the workspace, each with its name and

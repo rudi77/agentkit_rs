@@ -811,6 +811,7 @@ sonst:
   Shell commands come from `~/.agentkit/hooks.json` or `--hooks FILE` (`AGENTKIT_HOOKS`).
   They run without approval, so agentkit never discovers them in a repository.
   Exit 2 blocks a `pre_tool` call or adds feedback to a `post_tool` result.
+  A `pre_tool` call whose arguments do not fit into an environment variable is refused.
   Each registry keeps its workspace hooks for MCP tools, including those registered by
   sub-agents and swarm members or added after a toggle. Graph tools use the same hooks.
   The CLI and TUI also install hooks in demo mode.
