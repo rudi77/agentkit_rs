@@ -66,6 +66,10 @@ Ablage, komplett unter dem Workspace:
     artifacts/W-3/A-7/…         Ergebnisse der Versuche
 ```
 
+A project ID is a directory name below the work root, never a path. Every subcommand accepts only
+the form `create` assigns (lowercase ASCII letters and digits, joined by single dashes) and refuses
+anything else, for example `../x` or an absolute path, with exit 1.
+
 Der Versuch (`A-7`) steckt mit im Pfad, nicht nur das Item (`W-3`): so kollidiert ein
 Wiederholungsversuch nie mit der Datei seines Vorgängers (Retry ist ein Kernfeature dieser
 Laufzeit), und der Pfad trägt zugleich die Provenance — wer `artifacts/W-3/` ansieht, sieht direkt,

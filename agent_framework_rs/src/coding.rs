@@ -547,6 +547,13 @@ pub struct CodingTools {
     /// Schwarm-Mitglied, Work-Item-Agent — registriert seine Tools mit
     /// denselben Hooks.
     hooks: Arc<Hooks>,
+    /// Bound to every registry built by [`CodingTools::register`], so the
+    /// MCP restarts of this agent, its sub-agents and swarm members ask this
+    /// agent's approval, not that of another agent on the same hub.
+    mcp_restart_approval: Option<ApproveFn>,
+    /// See [`CodingTools::on_mcp_tool_result`]. Bound to the registries like
+    /// the approval and shared by all clones.
+    mcp_result_listener: crate::mcp::AgentListener,
     /// Language servers for diagnostics after `write_file`/`edit_file`
     /// ([`crate::lsp`]), shared by all clones like `shells`: one server
     /// process per language for the whole session. `None` = off.
@@ -614,6 +621,8 @@ impl CodingTools {
             read_roots: Arc::new(Vec::new()),
             add_dirs: Arc::new(RwLock::new(Vec::new())),
             hooks: Arc::new(Hooks::default()),
+            mcp_restart_approval: None,
+            mcp_result_listener: Default::default(),
             lsp: None,
             shells: Arc::new(Mutex::new(BackgroundShells::default())),
             background_shells: false,
@@ -658,6 +667,32 @@ impl CodingTools {
     /// VOR `register()` aufrufen.
     pub fn with_hooks(mut self, hooks: Hooks) -> Self {
         self.hooks = Arc::new(hooks);
+        self
+    }
+
+    /// Sets the approval for MCP restarts (see the field). Call it BEFORE
+    /// `register()`, like [`Self::with_hooks`].
+    pub(crate) fn with_mcp_restart_approval(mut self, approve: ApproveFn) -> Self {
+        self.mcp_restart_approval = Some(approve);
+        self
+    }
+
+    /// Reports every successful MCP tool result of this agent, its sub-agents
+    /// and its swarm members to `listener`, whichever other agents share the
+    /// hub. For [`crate::ExtraTools`] closures: works for all MCP tools that
+    /// the [`crate::McpHub`] adds to a registry after this call, also when
+    /// [`Self::register`] filled that registry before. Tools a caller adds
+    /// with [`crate::MCPClient::register`] are not reported. A later call
+    /// replaces the listener.
+    pub fn on_mcp_tool_result(&self, listener: crate::ToolResultListener) {
+        *self.mcp_result_listener.lock().unwrap() = Some(listener);
+    }
+
+    /// Leaves the listener of [`Self::on_mcp_tool_result`], for helpers whose
+    /// results are recorded another way. Registries of the returned instance
+    /// report to a listener set on it, else to the hub's.
+    pub fn without_mcp_result_listener(mut self) -> Self {
+        self.mcp_result_listener = Default::default();
         self
     }
 
@@ -1943,6 +1978,8 @@ Verhalten herstellt."
     /// für eine read-only-Sub-Agenten-Rolle); `None` = alle Tools.
     pub fn register(&self, registry: &mut ToolRegistry, only: Option<&[&str]>) {
         registry.workspace_hooks = (!self.hooks.is_empty()).then(|| self.workspace_hooks());
+        registry.mcp_restart_approval = self.mcp_restart_approval.clone();
+        registry.mcp_result_listener = self.mcp_result_listener.clone();
         let want = |name: &str| only.map_or(true, |o| o.contains(&name));
         let vorher: std::collections::HashSet<String> = registry.names().into_iter().collect();
 
