@@ -34,7 +34,8 @@ use std::sync::Arc;
 
 use crate::error::GraphError;
 use crate::model::{
-    id_order, EntityId, EpisodeId, GraphClaim, GraphEntity, GraphEpisode, GraphScope, GraphSource,
+    id_order, split_id, EntityId, EpisodeId, GraphClaim, GraphEntity, GraphEpisode, GraphScope,
+    GraphSource,
 };
 use crate::okf::yaml::YamlValue;
 use crate::okf::{doc, instant, markdown};
@@ -408,6 +409,80 @@ pub fn quarantine_broken_documents(
         moved.push(target);
     }
     Ok(moved)
+}
+
+/// The IDs in all documents [`quarantine_broken_documents`] moved away.
+///
+/// Best effort by design: these files are damaged, and none of them may keep
+/// the store from working. What cannot be read is skipped.
+pub(crate) fn quarantined_ids(root: &Path) -> Vec<String> {
+    let mut ids = Vec::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+            // `DirEntry::file_type` does not follow symlinks; like the scan
+            // for documents, this one never leaves the bundle.
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if kind.is_dir() {
+                dirs.push(entry.path());
+            } else if let (true, Some(stem)) = (kind.is_file(), quarantined_stem(&name)) {
+                let bytes = std::fs::read(entry.path()).unwrap_or_default();
+                let found = ids_in_text(&String::from_utf8_lossy(&bytes));
+                if found.is_empty() {
+                    ids.extend(id_in_stem(stem));
+                }
+                ids.extend(found);
+            }
+        }
+    }
+    ids
+}
+
+/// `ansible` for `ansible.md.broken` and `ansible.md.broken.2`, else `None`.
+fn quarantined_stem(name: &str) -> Option<&str> {
+    let (stem, rest) = name.rsplit_once(".md.broken")?;
+    let number = rest.strip_prefix('.').unwrap_or(rest);
+    number.bytes().all(|b| b.is_ascii_digit()).then_some(stem)
+}
+
+/// The IDs in a document that may no longer be valid YAML: every value or list
+/// item that consists of IDs only. Prose that mentions one does not count.
+fn ids_in_text(text: &str) -> Vec<String> {
+    let mut ids = Vec::new();
+    for line in text.lines() {
+        let line = line.trim().trim_start_matches("- ");
+        let value = line.split_once(": ").map_or(line, |(_, value)| value);
+        let tokens = value
+            .split(|c: char| c.is_whitespace() || "[],'\"".contains(c))
+            .filter(|t| !t.is_empty());
+        if tokens.clone().all(|t| split_id(t).is_some()) {
+            ids.extend(tokens.map(String::from));
+        }
+    }
+    ids
+}
+
+/// The ID [`Layout`] put into a file name: `ep-3` for an episode, the suffix of
+/// `client-e7` (or `client-e7-2`) for an entity whose name was taken.
+fn id_in_stem(stem: &str) -> Option<String> {
+    let number = |digits: &str| digits.parse::<u64>().ok();
+    if let Some(n) = stem.strip_prefix("ep-").and_then(number) {
+        return Some(format!("EP-{n}"));
+    }
+    let mut parts = stem.rsplit('-');
+    let last = parts.next()?;
+    let suffix = if number(last).is_some() {
+        parts.next()?
+    } else {
+        last
+    };
+    // A bare `e7` is a name, not a suffix.
+    parts.next()?;
+    let n = suffix.strip_prefix('e').and_then(number)?;
+    Some(format!("E-{n}"))
 }
 
 fn op_identity(op: &GraphOp) -> (u8, String, u64) {

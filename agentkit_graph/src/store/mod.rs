@@ -95,6 +95,16 @@ impl WriterState {
             stamp,
         }
     }
+
+    /// Like [`Self::new`] for a bundle on disk: the IDs in its quarantined
+    /// documents stay taken, so that renaming one back restores its records.
+    fn for_bundle(root: &Path, index: &GraphIndex, stamp: String) -> Self {
+        let mut state = Self::new(index, stamp);
+        for id in okf::bundle::quarantined_ids(root) {
+            state.ids.reserve(&id);
+        }
+        state
+    }
 }
 
 /// Ops zu einem Index abspielen und die Revision setzen — der gemeinsame Kern
@@ -114,10 +124,22 @@ fn replay(ops: Vec<GraphOp>) -> GraphIndex {
 
 /// Zähler aus dem geladenen Stand nachziehen — unabhängig davon, über welchen
 /// der drei Zweige in [`GraphStore::open`] der Index entstanden ist.
+/// IDs that records only refer to count as taken too, see
+/// [`IdCounters::reserve`].
 fn observed_ids(index: &GraphIndex) -> IdCounters {
     let mut ids = IdCounters::default();
     for op in index.to_ops() {
         ids.observe(&op);
+        match &op {
+            GraphOp::Claim(c) => {
+                ids.reserve(&c.subject);
+                ids.reserve(&c.object);
+                c.superseded_by.iter().for_each(|id| ids.reserve(id));
+                c.source_ids.iter().for_each(|id| ids.reserve(id));
+            }
+            GraphOp::Episode(e) => e.source_ids.iter().for_each(|id| ids.reserve(id)),
+            GraphOp::Entity(_) | GraphOp::Source(_) => {}
+        }
     }
     ids
 }
@@ -196,7 +218,7 @@ impl GraphStore {
         };
 
         Ok(GraphStore {
-            writer: Mutex::new(WriterState::new(&index, stamp)),
+            writer: Mutex::new(WriterState::for_bundle(&root, &index, stamp)),
             index: RwLock::new(Arc::new(index)),
             path: Some(root),
             owner_key: None,
@@ -214,7 +236,7 @@ impl GraphStore {
         let stamp = lock::read_stamp(&root);
         let index = Self::open_read_only(&root)?;
         Ok(GraphStore {
-            writer: Mutex::new(WriterState::new(&index, stamp)),
+            writer: Mutex::new(WriterState::for_bundle(&root, &index, stamp)),
             index: RwLock::new(Arc::new(index)),
             path: Some(root),
             owner_key: None,
@@ -434,7 +456,7 @@ impl GraphStore {
             if let (true, Some(key)) = (created, &self.owner_key) {
                 crate::trust::sign(root, key)?;
             }
-            *writer = WriterState::new(&index, stamp);
+            *writer = WriterState::for_bundle(root, &index, stamp);
             *self.index.write().expect("Graph-Index-Lock nicht poisoned") = Arc::new(index);
         }
         Ok(lock)
