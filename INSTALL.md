@@ -245,12 +245,12 @@ und `--port` zeigen ihn woandershin. Er liest ausschließlich, bindet sich nur a
 `127.0.0.1` und verlangt ein beim Start erzeugtes Zufalls-Token. Ein Trace enthält
 alles, was der Agent gelesen und geschrieben hat — entsprechend behandeln.
 
-Die `cli`-Variante verhält sich identisch — One-shot, REPL, `--format json`, Exit-Codes,
-`read-pdf`, Skills, MCP, Sub-Agenten. Sie enthält nur kein Terminal-UI; `--tui` weist sich
-dort mit einem Hinweis ab. Für Automatisierung ist das die richtige Wahl: kleineres
-Binary, nichts, was ein UI starten könnte. `pdf` ist bewusst in **beiden** drin — gerade
-in Pipelines ist `agentkit read-pdf` das deterministische, tokenfreie Werkzeug (siehe
-[Accounts-Payable-Demo](agent_framework_rs/examples/accounts_payable/README.md)).
+The `cli` variant behaves the same: one-shot, REPL, `--format json`, exit codes,
+`read-pdf`, skills, MCP, sub-agents. It only has no terminal UI; `--tui` is refused there
+with a message on stderr and exit code 1. For automation this is the right choice: a
+smaller binary and nothing that could start a UI. `pdf` is in **both** on purpose:
+especially in pipelines, `agentkit read-pdf` is the deterministic, token-free tool (see the
+[accounts payable demo](agent_framework_rs/examples/accounts_payable/README.md)).
 
 Download, make executable (`chmod +x` on Linux and macOS) and put it into a directory on
 PATH, or on Windows simply use the [setup script](#fastest-way-windows-one-command)
