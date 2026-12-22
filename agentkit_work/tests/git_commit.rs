@@ -494,6 +494,56 @@ fn a_check_that_drops_the_commit_of_an_earlier_attempt_does_not_complete_the_ite
     project.cleanup();
 }
 
+/// The same when the check drops the commit and then rejects: a retry on the
+/// shortened branch would pass without it and nobody would learn of the loss.
+/// Also when a later check of a composite cannot give a verdict.
+#[test]
+fn a_dropped_commit_is_reported_whatever_the_check_answers() {
+    let tests = |command: &str| VerificationPolicy::AutomatedTests {
+        command: command.to_string(),
+    };
+    let reset = "git reset --hard main";
+    let cases = [
+        (
+            "rejected",
+            tests("git show-ref --verify --quiet refs/heads/none"),
+        ),
+        ("review", VerificationPolicy::PeerReview),
+        ("not_startable", tests("agentkit-no-such-program")),
+    ];
+    for (name, second) in cases {
+        let project = Project::new(name);
+        let policy = VerificationPolicy::Composite(vec![tests(reset), second]);
+        project.add("W-1", &[], policy);
+        let executor = Script::new(vec![write("feature.txt"), finds("feature.txt")]);
+        executor.verdicts.lock().unwrap().push_back("REJECTED");
+
+        let err = project.run(&executor).unwrap_err().to_string();
+
+        assert!(err.contains("is no longer in branch"), "{name}: {err}");
+        let state = project.store.snapshot();
+        assert_eq!(state.attempts.len(), 1, "{name}: no retry");
+        let failure = state.attempts["A-1"].failure.as_ref().unwrap();
+        assert_eq!(failure.kind, FailureKind::CommitFailure, "{name}");
+        project.cleanup();
+    }
+}
+
+/// A rejection that leaves the branch alone is an ordinary retry.
+#[test]
+fn a_rejection_that_keeps_the_commits_leads_to_a_retry() {
+    let project = Project::new("plain_rejection");
+    let command = "git ls-files --error-unmatch second.txt".to_string();
+    project.add("W-1", &[], VerificationPolicy::AutomatedTests { command });
+
+    let reason = project
+        .run(&Script::new(vec![write("first.txt"), write("second.txt")]))
+        .unwrap();
+
+    assert_eq!(reason, CompletionReason::AllItemsDone);
+    project.cleanup();
+}
+
 /// A check that leaves the branch alone or commits on top of it passes, and
 /// the retained commit is delivered.
 #[test]
@@ -552,13 +602,13 @@ impl AgentExecutor for BudgetGone {
     fn execute(
         &self,
         _: &AgentWorkPackage,
-        ctx: WorkToolCtx,
+        _: WorkToolCtx,
         store: Arc<WorkStore>,
         _: &mut dyn FnMut(&AgentEvent),
     ) -> Result<String, String> {
         store
             .submit(WorkEvent::AttemptUsageRecorded {
-                attempt: ctx.attempt_id,
+                attempt: "A-1".into(),
                 usage: agentkit_work::AttemptUsage {
                     input_tokens: 100,
                     ..Default::default()
@@ -570,29 +620,51 @@ impl AgentExecutor for BudgetGone {
     }
 }
 
-/// The run is stopped during the attempt, before or after its first model call.
-struct Stopped {
+/// Runs `act` on the worktree and the store, reports a model step, and returns
+/// `answer` without a submission. The stop switch is set on the way if
+/// `answer` is the sentinel of a stopped agent.
+struct Ends<F> {
+    act: F,
+    answer: Result<&'static str, &'static str>,
     cancel: Cancel,
-    after_model_call: bool,
 }
 
-impl AgentExecutor for Stopped {
+impl<F: Fn(&Path, &Arc<WorkStore>)> Ends<F> {
+    fn new(answer: Result<&'static str, &'static str>, act: F) -> Self {
+        let cancel = new_cancel();
+        Ends {
+            act,
+            answer,
+            cancel,
+        }
+    }
+}
+
+impl<F: Fn(&Path, &Arc<WorkStore>) + Sync> AgentExecutor for Ends<F> {
     fn execute(
         &self,
-        _: &AgentWorkPackage,
+        pkg: &AgentWorkPackage,
         _: WorkToolCtx,
-        _: Arc<WorkStore>,
+        store: Arc<WorkStore>,
         on_event: &mut dyn FnMut(&AgentEvent),
     ) -> Result<String, String> {
-        if self.after_model_call {
-            on_event(&AgentEvent::new(
-                agentkit::STEP,
-                EventData::Step { step: 1 },
-            ));
+        on_event(&AgentEvent::new(
+            agentkit::STEP,
+            EventData::Step { step: 1 },
+        ));
+        (self.act)(Path::new(&pkg.workspace), &store);
+        if self.answer == Ok(STOPPED) {
+            self.cancel.store(true, Ordering::Relaxed);
         }
-        self.cancel.store(true, Ordering::Relaxed);
-        Ok("(abgebrochen)".into())
+        self.answer.map(String::from).map_err(String::from)
     }
+}
+
+const STOPPED: &str = "(abgebrochen)";
+
+fn failure_kind(project: &Project, attempt: &str) -> FailureKind {
+    let state = project.store.snapshot();
+    state.attempts[attempt].failure.as_ref().unwrap().kind
 }
 
 /// An attempt that never began changed nothing: the uncommitted work of the
@@ -624,21 +696,18 @@ fn kept_changes_survive_an_attempt_that_found_the_budget_used_up() {
     project.cleanup();
 }
 
-/// The same for a stop before the first model call, however often it happens.
+/// The same for a stop, however often it happens.
 #[test]
-fn kept_changes_survive_a_stop_before_the_first_model_call() {
-    let project = Project::new("stopped_before");
+fn kept_changes_survive_a_stop_that_changed_nothing() {
+    let project = Project::new("stopped_untouched");
     let kept = uncommitted_work(&project);
 
-    for _ in 0..2 {
-        let cancel = new_cancel();
-        let executor = Stopped {
-            cancel: cancel.clone(),
-            after_model_call: false,
-        };
-        let reason = project.run_with(&executor, &cancel);
+    for attempt in ["A-2", "A-3"] {
+        let executor = Ends::new(Ok(STOPPED), |_, _| {});
+        let reason = project.run_with(&executor, &executor.cancel);
         assert_eq!(reason, CompletionReason::Canceled);
         assert!(kept.exists(), "the uncommitted work");
+        assert_eq!(failure_kind(&project, attempt), FailureKind::CommitFailure);
         assert_eq!(project.store.snapshot().items["W-1"].attempt_count, 1);
     }
 
@@ -646,25 +715,234 @@ fn kept_changes_survive_a_stop_before_the_first_model_call() {
     project.cleanup();
 }
 
-/// An attempt that did begin may have changed the files: its rollback stays.
+/// An attempt that changed something is rolled back, whether it edited the kept
+/// file (same length), added one, deleted one or committed. No event tells the
+/// runtime about it.
 #[test]
-fn a_stop_after_a_model_call_discards_the_kept_changes() {
-    let project = Project::new("stopped_after");
-    let kept = uncommitted_work(&project);
-    let cancel = new_cancel();
-    let executor = Stopped {
-        cancel: cancel.clone(),
-        after_model_call: true,
+fn an_attempt_that_changed_the_kept_files_is_rolled_back() {
+    let edit = |ws: &Path| std::fs::write(ws.join("feature.txt"), "CONTENT of feature.txt\n");
+    let add = |ws: &Path| std::fs::write(ws.join("half.txt"), "x");
+    let delete = |ws: &Path| std::fs::remove_file(ws.join("readme.txt"));
+    let commit = |ws: &Path| {
+        agentkit_work::git::commit_all(&ws.to_string_lossy(), "half").unwrap();
+        Ok(())
     };
+    type Change<'a> = &'a (dyn Fn(&Path) -> std::io::Result<()> + Sync);
+    let changes: [(&str, Change); 4] = [
+        ("edit", &edit),
+        ("add", &add),
+        ("delete", &delete),
+        ("commit", &commit),
+    ];
+    for (name, change) in changes {
+        let project = Project::new(name);
+        let kept = uncommitted_work(&project);
+        let executor = Ends::new(Ok(STOPPED), |ws, _| change(ws).unwrap());
 
-    let reason = project.run_with(&executor, &cancel);
+        project.run_with(&executor, &executor.cancel);
 
-    assert_eq!(reason, CompletionReason::Canceled);
+        assert!(!kept.exists(), "{name}");
+        assert!(!kept.with_file_name("half.txt").exists(), "{name}");
+        assert_eq!(
+            failure_kind(&project, "A-2"),
+            FailureKind::Interrupted,
+            "{name}"
+        );
+        project.cleanup();
+    }
+}
+
+/// The worktree was not on the item branch, so A-2 got a new one: nothing of
+/// A-1 is in it, and the journal must not say so.
+#[test]
+fn a_recreated_worktree_holds_no_kept_work() {
+    let project = Project::new("recreated");
+    let kept = uncommitted_work(&project);
+    git(&project.worktree("W-1"), &["checkout", "--detach"]);
+    let executor = Ends::new(Ok(STOPPED), |_, _| {});
+
+    project.run_with(&executor, &executor.cancel);
+
     assert!(!kept.exists());
-    let state = project.store.snapshot();
-    let failure = state.attempts["A-2"].failure.as_ref().unwrap();
-    assert_eq!(failure.kind, FailureKind::Interrupted);
+    assert_eq!(failure_kind(&project, "A-2"), FailureKind::Interrupted);
     project.cleanup();
+}
+
+/// An executor that fails before it changes anything, until no attempt is left:
+/// the worktree still stays for the operator.
+#[test]
+fn kept_changes_survive_executor_errors_until_the_last_attempt() {
+    let project = Project::new("executor_error");
+    let kept = uncommitted_work(&project);
+
+    let reason = project.run_with(&Ends::new(Err("no model"), |_, _| {}), &new_cancel());
+
+    assert_eq!(reason, CompletionReason::Blocked);
+    assert_eq!(project.status("W-1"), WorkItemStatus::Failed);
+    assert!(kept.exists(), "the uncommitted work");
+    let state = project.store.snapshot();
+    let failure = state.attempts["A-3"].failure.as_ref().unwrap();
+    assert_eq!(failure.kind, FailureKind::CommitFailure);
+    assert!(failure.message.contains("no model"), "{failure:?}");
+    project.cleanup();
+}
+
+/// Two predecessors contradict each other. The attempt fails before the agent
+/// starts, and the worktree with the kept work is not removed.
+#[test]
+fn kept_changes_survive_a_conflict_between_predecessors() {
+    let project = Project::new("predecessors");
+    let commit_on = |branch: &str, text: &str| {
+        git(&project.ws, &["checkout", "-q", "-b", branch, "main"]);
+        std::fs::write(project.ws.join("readme.txt"), text).unwrap();
+        agentkit_work::git::commit_all(&project.ws.to_string_lossy(), text).unwrap();
+        git(&project.ws, &["checkout", "-q", "main"]);
+    };
+    for (nr, id) in ["W-1", "W-2"].into_iter().enumerate() {
+        project.add(id, &[], VerificationPolicy::None);
+        commit_on(&format!("work/demo/{id}"), id);
+        let attempt = format!("A-{}", nr + 1);
+        finish(&project, id, &attempt, None);
+    }
+    project.add("W-3", &["W-1", "W-2"], VerificationPolicy::None);
+    let kept = project
+        .claim_with_worktree("W-3", "A-3")
+        .join("feature.txt");
+    std::fs::write(&kept, "finished").unwrap();
+    finish(&project, "W-3", "A-3", Some(FailureKind::CommitFailure));
+
+    let reason = project.run_with(&Script::new(vec![]), &new_cancel());
+
+    assert_eq!(reason, CompletionReason::Blocked);
+    assert!(kept.exists(), "the uncommitted work");
+    let state = project.store.snapshot();
+    let failure = state.attempts["A-4"].failure.as_ref().unwrap();
+    assert_eq!(failure.kind, FailureKind::CommitFailure);
+    assert!(failure.message.contains("readme.txt"), "{failure:?}");
+    project.cleanup();
+}
+
+/// Journals the end of `attempt` of `id`, claimed here if it is not yet.
+fn finish(project: &Project, id: &str, attempt: &str, failure: Option<FailureKind>) {
+    let submit = |event| project.store.submit(event).unwrap();
+    if !project.store.snapshot().attempts.contains_key(attempt) {
+        submit(WorkEvent::WorkItemClaimed {
+            item: id.into(),
+            agent: "worker-1".into(),
+            attempt: attempt.into(),
+            lease_expires_ms: 1,
+            at_ms: 0,
+        });
+    }
+    submit(WorkEvent::AttemptFinished {
+        attempt: attempt.into(),
+        status: failure.map_or(AttemptStatus::Succeeded, |_| AttemptStatus::Failed),
+        summary: None,
+        failure: failure.map(|kind| agentkit_work::FailureInfo {
+            kind,
+            message: "x".into(),
+        }),
+        steps: 1,
+        tool_calls: 1,
+        at_ms: 1,
+    });
+    let (item, attempt) = (id.to_string(), attempt.to_string());
+    if failure.is_none() {
+        submit(WorkEvent::WorkItemCompleted {
+            item,
+            attempt,
+            at_ms: 1,
+        });
+        return;
+    }
+    submit(WorkEvent::WorkItemFailed {
+        item: item.clone(),
+        attempt,
+        at_ms: 1,
+    });
+    submit(WorkEvent::WorkItemReleased {
+        item,
+        reason: "x".into(),
+        at_ms: 1,
+    });
+}
+
+/// The process dies right after the claim, before the agent starts.
+#[test]
+fn kept_changes_survive_a_crash_before_the_agent_starts() {
+    let project = Project::new("crash_claimed");
+    let kept = uncommitted_work(&project);
+    project
+        .store
+        .submit(WorkEvent::WorkItemClaimed {
+            item: "W-1".into(),
+            agent: "worker-1".into(),
+            attempt: "A-2".into(),
+            lease_expires_ms: 1,
+            at_ms: 0,
+        })
+        .unwrap();
+
+    assert_eq!(project.recover().interrupted_attempts, ["A-2"]);
+
+    assert_eq!(failure_kind(&project, "A-2"), FailureKind::CommitFailure);
+    delivers_the_kept_work(&project);
+    assert!(
+        !kept.exists(),
+        "the worktree is released after the delivery"
+    );
+    project.cleanup();
+}
+
+/// The process dies while the agent runs. The recovery happens inside the
+/// attempt here, so that it finds what a dead process leaves behind.
+#[test]
+fn a_crash_during_the_agent_keeps_only_untouched_work() {
+    for (change, expected) in [
+        (false, FailureKind::CommitFailure),
+        (true, FailureKind::Interrupted),
+    ] {
+        let project = Project::new("crash_running");
+        uncommitted_work(&project);
+        let executor = Ends::new(Err("dead"), |ws: &Path, store: &Arc<WorkStore>| {
+            if store.snapshot().attempts["A-2"].finished_at_ms.is_some() {
+                return;
+            }
+            if change {
+                std::fs::write(ws.join("feature.txt"), "half").unwrap();
+            }
+            recover_all(store, u64::MAX).unwrap();
+            assert_eq!(
+                store.snapshot().attempts["A-2"]
+                    .failure
+                    .as_ref()
+                    .unwrap()
+                    .kind,
+                expected
+            );
+        });
+        let cfg = RunnerConfig {
+            agent_id: "worker-1".into(),
+            lease_secs: 600,
+            heartbeat_secs: 30,
+            workspace: project.ws.to_string_lossy().to_string(),
+            graph: None,
+        };
+        // The rest of this attempt has no lease any more; its outcome is not
+        // the subject here.
+        let _ = run_to_completion(
+            &project.store,
+            "R-1",
+            &executor,
+            &cfg,
+            &new_cancel(),
+            &mut |_| {},
+        );
+        assert!(project.store.snapshot().attempts["A-2"]
+            .finished_at_ms
+            .is_some());
+        project.cleanup();
+    }
 }
 
 /// Kept changes are reused only under the ownership rule of every worktree.
