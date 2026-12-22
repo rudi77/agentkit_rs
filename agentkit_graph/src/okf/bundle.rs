@@ -235,6 +235,12 @@ pub struct Layout {
 
 impl Layout {
     pub fn from_index(index: &GraphIndex) -> Layout {
+        Self::with_reserved(index, &HashSet::new())
+    }
+
+    /// `reserved`: see [`reserved_paths`]. A record whose name is reserved gets
+    /// the next one, as if a document were there.
+    fn with_reserved(index: &GraphIndex, reserved: &HashSet<String>) -> Layout {
         let mut entities: Vec<&Arc<GraphEntity>> = index.entities().collect();
         entities.sort_by_key(|e| id_order(&e.id));
 
@@ -244,6 +250,12 @@ impl Layout {
         // Kollisionsauflösung ist verzeichnisweise, nicht global: zwei
         // gleichnamige Entities in VERSCHIEDENEN Zielen kollidieren nicht.
         let mut claimed: HashMap<String, HashSet<String>> = HashMap::new();
+        for (dir, name) in reserved.iter().filter_map(|path| path.rsplit_once('/')) {
+            claimed
+                .entry(dir.to_string())
+                .or_default()
+                .insert(name.to_string());
+        }
         // Für die Belegung siehe `eindeutiger_name` — der Slug allein reicht
         // NICHT, und auch `<slug>-<id>` nicht.
 
@@ -411,15 +423,16 @@ pub fn quarantine_broken_documents(
     Ok(moved)
 }
 
-/// The IDs in all documents [`quarantine_broken_documents`] moved away.
+/// Directory and file name without `.md.broken` of every document that
+/// [`quarantine_broken_documents`] moved away.
 ///
-/// Best effort by design: these files are damaged, and none of them may keep
-/// the store from working. What cannot be read is skipped.
-pub(crate) fn quarantined_ids(root: &Path) -> Vec<String> {
-    let mut ids = Vec::new();
+/// Best effort by design: none of these files may keep the store from working.
+/// What cannot be read is skipped.
+fn quarantined_files(root: &Path) -> Vec<(std::path::PathBuf, String, std::path::PathBuf)> {
+    let mut files = Vec::new();
     let mut dirs = vec![root.to_path_buf()];
     while let Some(dir) = dirs.pop() {
-        for entry in std::fs::read_dir(dir).into_iter().flatten().flatten() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
             // `DirEntry::file_type` does not follow symlinks; like the scan
             // for documents, this one never leaves the bundle.
             let Ok(kind) = entry.file_type() else {
@@ -429,16 +442,36 @@ pub(crate) fn quarantined_ids(root: &Path) -> Vec<String> {
             if kind.is_dir() {
                 dirs.push(entry.path());
             } else if let (true, Some(stem)) = (kind.is_file(), quarantined_stem(&name)) {
-                let bytes = std::fs::read(entry.path()).unwrap_or_default();
-                let found = ids_in_text(&String::from_utf8_lossy(&bytes));
-                if found.is_empty() {
-                    ids.extend(id_in_stem(stem));
-                }
-                ids.extend(found);
+                files.push((dir.clone(), stem.to_string(), entry.path()));
             }
         }
     }
+    files
+}
+
+/// The IDs in all quarantined documents. One too many only leaves a gap in the
+/// numbering, one too few lets a new record take over an old one's references.
+pub(crate) fn quarantined_ids(root: &Path) -> Vec<String> {
+    let mut ids = Vec::new();
+    for (_, stem, path) in quarantined_files(root) {
+        ids.extend(id_in_stem(&stem));
+        let bytes = std::fs::read(path).unwrap_or_default();
+        ids.extend(ids_in_document(&String::from_utf8_lossy(&bytes)));
+    }
     ids
+}
+
+/// The paths (relative, without `.md`) that quarantined documents go back to.
+/// Not reserved where a document exists again.
+fn reserved_paths(root: &Path) -> HashSet<String> {
+    quarantined_files(root)
+        .into_iter()
+        .filter(|(dir, stem, _)| !dir.join(format!("{stem}.md")).exists())
+        .filter_map(|(dir, stem, _)| {
+            let rel = dir.strip_prefix(root).ok()?.join(stem);
+            Some(rel.to_string_lossy().replace('\\', "/"))
+        })
+        .collect()
 }
 
 /// `ansible` for `ansible.md.broken` and `ansible.md.broken.2`, else `None`.
@@ -448,21 +481,15 @@ fn quarantined_stem(name: &str) -> Option<&str> {
     number.bytes().all(|b| b.is_ascii_digit()).then_some(stem)
 }
 
-/// The IDs in a document that may no longer be valid YAML: every value or list
-/// item that consists of IDs only. Prose that mentions one does not count.
-fn ids_in_text(text: &str) -> Vec<String> {
-    let mut ids = Vec::new();
-    for line in text.lines() {
-        let line = line.trim().trim_start_matches("- ");
-        let value = line.split_once(": ").map_or(line, |(_, value)| value);
-        let tokens = value
-            .split(|c: char| c.is_whitespace() || "[],'\"".contains(c))
-            .filter(|t| !t.is_empty());
-        if tokens.clone().all(|t| split_id(t).is_some()) {
-            ids.extend(tokens.map(String::from));
-        }
-    }
-    ids
+/// Every ID in the front matter, or in the whole text if the front matter has
+/// no clean end. Not parsed as YAML, because the YAML may be what is damaged.
+fn ids_in_document(text: &str) -> Vec<String> {
+    let scanned = markdown::split_frontmatter(text).map_or(text, |(front, _)| front);
+    scanned
+        .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
+        .filter(|token| split_id(token).is_some())
+        .map(String::from)
+        .collect()
 }
 
 /// The ID [`Layout`] put into a file name: `ep-3` for an episode, the suffix of
@@ -622,8 +649,9 @@ pub fn commit(
     ops: &[GraphOp],
 ) -> Result<(), GraphError> {
     pruefe_schreibbare_struktur(root)?;
-    let layout_old = Layout::from_index(previous);
-    let layout_next = Layout::from_index(next);
+    let reserved = reserved_paths(root);
+    let layout_old = Layout::with_reserved(previous, &reserved);
+    let layout_next = Layout::with_reserved(next, &reserved);
     let (mut touched_entities, touched_episodes) = touched_ids(ops);
 
     // 0. Entities, deren PFAD sich durch diese Mutation ändert, ohne dass sie
@@ -662,6 +690,37 @@ pub fn commit(
         }
     }
 
+    // The layout can differ from the disk after a document was renamed back
+    // from quarantine by hand. A record whose document would be overwritten is
+    // written to its own path first.
+    let mut displaced: Vec<EntityId> = Vec::new();
+    let mut to_check: Vec<EntityId> = touched_entities.iter().cloned().collect();
+    while let Some(id) = to_check.pop() {
+        let Some(path) = layout_next.entity_path(&id).map(|rel| root.join(rel)) else {
+            continue;
+        };
+        let records = load_file(root, &path).unwrap_or_default();
+        let Some(owner) = records.iter().find_map(|op| match op {
+            GraphOp::Entity(e) if e.id != id => Some(&e.id),
+            _ => None,
+        }) else {
+            continue;
+        };
+        if next.entity(owner).is_none() {
+            return Err(GraphError::Invalid(format!(
+                "nothing changed, because {} appeared since the graph was loaded; try again",
+                path.display()
+            )));
+        }
+        if touched_entities.insert(owner.clone()) {
+            displaced.push(owner.clone());
+            to_check.push(owner.clone());
+        }
+    }
+    for id in displaced.iter().rev() {
+        write_entity_doc(root, next, &layout_next, id)?;
+    }
+
     // 1. Zuerst Entities, die NICHT Subjekt eines Claims in `ops` sind, DANACH
     //    die übrigen — ein Absturz dazwischen hinterlässt nie einen Link auf
     //    ein Dokument, das es nicht gibt (siehe Modul-Doc-Comment).
@@ -674,12 +733,12 @@ pub fn commit(
         .collect();
     let mut first: Vec<&EntityId> = touched_entities
         .iter()
-        .filter(|id| !claim_subjects.contains(id.as_str()))
+        .filter(|id| !claim_subjects.contains(id.as_str()) && !displaced.contains(id))
         .collect();
     first.sort_by_key(|id| id_order(id));
     let mut second: Vec<&EntityId> = touched_entities
         .iter()
-        .filter(|id| claim_subjects.contains(id.as_str()))
+        .filter(|id| claim_subjects.contains(id.as_str()) && !displaced.contains(id))
         .collect();
     second.sort_by_key(|id| id_order(id));
     // Ein Dokument wird erst geschrieben, wenn an seinem Zielpfad nicht mehr
@@ -763,7 +822,8 @@ pub fn rebuild(root: &Path, index: &GraphIndex) -> Result<(), GraphError> {
 /// index files of scopes that only `previous` contains.
 pub fn rewrite(root: &Path, previous: &GraphIndex, index: &GraphIndex) -> Result<(), GraphError> {
     pruefe_schreibbare_struktur(root)?;
-    let layout = Layout::from_index(index);
+    let reserved = reserved_paths(root);
+    let layout = Layout::with_reserved(index, &reserved);
     let orphans = find_orphans(root, &layout)?;
 
     let mut entity_ids: Vec<&EntityId> = layout.entity_paths.keys().collect();
@@ -783,7 +843,8 @@ pub fn rewrite(root: &Path, previous: &GraphIndex, index: &GraphIndex) -> Result
         std::fs::remove_file(&path)
             .map_err(|e| GraphError::Io(format!("{}: {e}", path.display())))?;
     }
-    remove_stale_indexes(root, previous, &Layout::from_index(previous), &layout)
+    let layout_old = Layout::with_reserved(previous, &reserved);
+    remove_stale_indexes(root, previous, &layout_old, &layout)
 }
 
 fn refresh_dirs(
@@ -1785,6 +1846,55 @@ mod tests {
             3,
             "keine Entity darf verschwinden: {geladen:?}"
         );
+    }
+
+    /// A document renamed back from quarantine by hand can lie where an older
+    /// record belongs. Writing that one must not lose the restored one.
+    #[test]
+    fn a_restored_document_is_not_overwritten() {
+        let dir = TempDir::new("restored");
+        let entity = |id: &str, layer: GraphLayer, revision: u64| {
+            GraphOp::Entity(GraphEntity {
+                id: id.to_string(),
+                canonical_name: "Foo".to_string(),
+                entity_type: "Konzept".to_string(),
+                description: None,
+                aliases: vec![],
+                layer,
+                scope: GraphScope::workspace("w"),
+                promoted_from: None,
+                created_revision: 1,
+                updated_revision: revision,
+                created_at: ts("2026-01-01T00:00:00Z"),
+                extra: Default::default(),
+            })
+        };
+        let ids = || -> BTreeSet<String> {
+            let ops = load(&dir.path).unwrap();
+            ops.iter().map(|op| op_identity(op).1).collect()
+        };
+        let older = GraphIndex::default().with_ops(&[entity("E-1", GraphLayer::Working, 1)], 1);
+        let both = older.with_ops(&[entity("E-2", GraphLayer::Canonical, 1)], 1);
+        rebuild(&dir.path, &both).unwrap();
+        let document = dir.path.join("canonical/workspace-w/foo.md");
+        let broken = document.with_extension("md.broken");
+        std::fs::rename(&document, &broken).unwrap();
+
+        let ops = [entity("E-1", GraphLayer::Canonical, 2)];
+        let promoted = older.with_ops(&ops, 2);
+        commit(&dir.path, &older, &promoted, &ops).unwrap();
+        assert!(!document.exists(), "the name stays reserved");
+
+        std::fs::rename(&broken, &document).unwrap();
+        // A store that does not know the restored document yet.
+        let ops = [entity("E-1", GraphLayer::Canonical, 3)];
+        let error = commit(&dir.path, &promoted, &promoted.with_ops(&ops, 3), &ops).unwrap_err();
+        assert!(error.to_string().contains("try again"), "{error}");
+        assert_eq!(ids(), ["E-1", "E-2"].map(String::from).into());
+
+        let loaded = GraphIndex::default().with_ops(&load(&dir.path).unwrap(), 2);
+        commit(&dir.path, &loaded, &loaded.with_ops(&ops, 3), &ops).unwrap();
+        assert_eq!(ids(), ["E-1", "E-2"].map(String::from).into());
     }
 
     #[test]

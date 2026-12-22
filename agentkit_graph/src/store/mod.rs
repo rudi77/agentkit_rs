@@ -122,8 +122,8 @@ fn replay(ops: Vec<GraphOp>) -> GraphIndex {
     index
 }
 
-/// Zähler aus dem geladenen Stand nachziehen — unabhängig davon, über welchen
-/// der drei Zweige in [`GraphStore::open`] der Index entstanden ist.
+/// The counters for a loaded state, whichever of the three branches in
+/// [`GraphStore::open`] the index came from.
 /// IDs that records only refer to count as taken too, see
 /// [`IdCounters::reserve`].
 fn observed_ids(index: &GraphIndex) -> IdCounters {

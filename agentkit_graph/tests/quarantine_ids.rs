@@ -132,6 +132,66 @@ fn the_file_name_counts_when_the_content_is_gone() {
     assert_eq!(bundle.id("Prod"), "E-8");
 }
 
+/// Every ID in the front matter counts, wherever it stands in the YAML, and the
+/// file name counts in addition. The text below the front matter does not,
+/// unless the end of the front matter is damaged too.
+#[test]
+fn all_ids_of_a_quarantined_document_are_reserved() {
+    let cases = [
+        ("a", "---\nid: E-7\n---\n", "E-8"),
+        ("b", "---\nid: E-7 # original\n---\n", "E-8"),
+        ("c", "---\n- {id: E-7, kind: x}\n---\n", "E-8"),
+        ("d", "---\nsources: [\"E-6\",'E-7']\n---\n", "E-8"),
+        ("client-e7", "---\nid: C-3\nsubject: E-1\n---\n", "E-8"),
+        ("f", "---\nid: EP-1\n---\n\nSee E-9000000.\n", "E-3"),
+        ("g", "---\nid: EP-1\n--\n\nSee E-7.\n", "E-8"),
+        ("h", "---\nid: XE-7\nname: E-7-x\n---\n", "E-3"),
+    ];
+    for (name, text, expected) in cases {
+        let bundle = Bundle::new(&format!("scan_{name}"));
+        bundle.learn("Deploy", "Ansible");
+        let dir = bundle.document("deploy").parent().unwrap().to_path_buf();
+        std::fs::write(dir.join(format!("{name}.md.broken")), text).unwrap();
+        bundle.learn("Prod", "Linux");
+        assert_eq!(bundle.id("Prod"), expected, "{name}: {text}");
+    }
+}
+
+/// The same name recorded again gets another file, so renaming back works.
+#[test]
+fn the_path_of_a_quarantined_document_stays_free() {
+    let bundle = Bundle::new("path");
+    bundle.learn("Deploy", "Ansible");
+    let document = bundle.document("ansible");
+    let broken = quarantine(&document);
+    bundle.learn("Ansible", "Python");
+    bundle.learn("Prod", "Linux");
+    assert!(!document.exists());
+
+    std::fs::rename(&broken, &document).unwrap();
+    let expected = ["Ansible -> Python", "Deploy -> Ansible", "Prod -> Linux"];
+    assert_eq!(bundle.claims(), expected);
+    bundle.learn("Backup", "Tape");
+    assert_eq!(
+        bundle.claims()[1..],
+        ["Backup -> Tape", expected[1], expected[2]]
+    );
+}
+
+/// The scan runs again when an open store reloads: the other writer below is
+/// done before the quarantined document appears.
+#[test]
+fn an_open_store_scans_again_when_it_reloads() {
+    let bundle = Bundle::new("reload");
+    bundle.learn("Deploy", "Ansible");
+    let store = GraphStore::open(&bundle.0).unwrap();
+    bundle.learn("Prod", "Linux");
+    let dir = bundle.document("deploy").parent().unwrap().to_path_buf();
+    std::fs::write(dir.join("other.md.broken"), "---\nid: E-50\n---\n").unwrap();
+    bundle.learn_with(&store, "Backup", "Tape");
+    assert_eq!(bundle.id("Backup"), "E-51");
+}
+
 /// A store that is already open notices a quarantine by another process.
 #[test]
 fn an_open_store_does_not_reuse_the_ids_either() {
