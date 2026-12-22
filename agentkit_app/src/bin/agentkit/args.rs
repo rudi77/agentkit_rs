@@ -753,8 +753,8 @@ fn check_value(opt: &Opt, raw: &str, normalized: &str, what: &str) -> Result<(),
     ))
 }
 
-/// Image input is unlisted in help and completions. All parser passes must
-/// still consume its path, even if it looks like a command such as `--upgrade`.
+/// [`OPTIONEN`] plus `--image`. All parser passes must consume its path, even
+/// if it looks like a command such as `--upgrade`.
 fn parser_options() -> impl Iterator<Item = &'static Opt> {
     const IMAGE_OPTION: Opt = Opt {
         id: OptId::Image,

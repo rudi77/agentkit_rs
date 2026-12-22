@@ -112,6 +112,8 @@ _agentkit() {
         '--version[Version]'
         '*:Auftrag:_files'
     )
+    # --image is for one-shot prompts; these modes reject it.
+    [[ "${words[2]}" == (acp|mcp-serve) ]] || opts+=('(--tui --repl)*--image[Attach an image to the prompt]:file:_files')
     _arguments -s $opts
 }
 _agentkit "$@"
