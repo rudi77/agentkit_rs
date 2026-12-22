@@ -467,7 +467,14 @@ sonst:
   a file that does not fit comes with the next call that reaches it. "Once" means once per
   conversation of one agent (registry): a sub-agent has its own context and gets the note
   again, and `/clear`, a rewind or a compaction by the agent (`ToolRegistry::on_context_reset`)
-  shows it again. Not covered: ctxman evicting the result on its own. Graph evidence
+  shows it again. When ctxman externalizes, evicts or compacts single results on its own, only
+  the directories whose note came with those results are shown again (issue #379). The agent
+  remembers which call carried which note (`tools::track_carrier`); the text of a result never
+  decides. A full `read_file` of the `AGENTS.md` itself is a carrier too. A directory
+  counts as seen from the next model step on: several writes of one response into a new
+  directory are all refused (issue #421). Per directory and user turn, writes are refused in
+  at most one model step: if the note is needed again later in the turn, the write runs and
+  the note comes with its result, so a small context cannot block it. Graph evidence
   (`agentkit_graph`) attributes only the file content to the file read, never the appended
   note (`without_nested_instructions`). `AGENTKIT_NESTED_INSTRUCTIONS=0` (or
   `false`/`off`/`no`, also via the `env` block of `config.json`) turns it off — an

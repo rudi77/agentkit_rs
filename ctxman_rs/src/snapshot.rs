@@ -46,10 +46,11 @@ impl ContextSession {
         }
     }
 
-    /// Stellt eine Session aus einem Snapshot wieder her. Validiert die Segment-Invariante I2
-    /// (Spec §2.2) erneut, da serde die Guard-Konstruktion umgeht.
+    /// Restores a session from a snapshot. Validates the segment invariant I2 (Spec §2.2)
+    /// again, because serde bypasses the guarded construction, and counts the externalized
+    /// segments again, because older versions stored their count without the reference hint.
     pub fn from_snapshot(
-        snapshot: SessionSnapshot,
+        mut snapshot: SessionSnapshot,
         services: CtxmanServices,
     ) -> Result<Self, CtxmanError> {
         if snapshot.schema_version > SNAPSHOT_SCHEMA_VERSION {
@@ -58,8 +59,9 @@ impl ContextSession {
                 snapshot.schema_version, SNAPSHOT_SCHEMA_VERSION
             )));
         }
-        for segment in &snapshot.segments {
+        for segment in &mut snapshot.segments {
             segment.validate_invariants()?; // Spec §2.2 I2
+            segment.recount_reference_hint(services.token_counter.as_ref());
         }
         let mut session = ContextSession {
             session: snapshot.session,
