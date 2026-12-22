@@ -1839,9 +1839,13 @@ edit it), so it needs the same approval as `run_shell`: the approval prompt show
 command line, `-y` and the persistent allow list apply as for a shell command, and a
 headless run without either keeps the server down with an error. Library callers
 enable restarts with `MCPClient::set_restart_approval` or `McpHub::set_restart_approval`.
-`build_coding_agent` passes its `run_shell` approval. Without approval the server
+`build_coding_agent` passes its `run_shell` approval. When several agents share one
+`McpHub` (the sessions of `agentkit acp`), the agent whose call needs the restart is
+asked, also for calls of its sub-agents and swarm members. The restart limit is shared by
+all of them, as they share the connection. A client registered with `MCPClient::register`
+is asked only through its own `set_restart_approval`. Without approval the server
 stays down. The old process is ended before the new one
-starts. At most three restarts per server and session, then the server stays down with
+starts. At most three restarts per server connection, then the server stays down with
 an error naming it. A cancelled run does not wait for or start a restart. The call that
 was running when the server died returns an error and is never repeated, since it may
 already have had an effect. The tool list stays as loaded at connect: a tool the
@@ -1855,7 +1859,7 @@ on a request that carried its `Mcp-Session-Id`. The next tool, resource or promp
 request first runs a fresh `initialize` on the same URL with the same headers.
 The call that got the `404` returns an error and is never sent again. No
 approval is asked, since no local code runs. The bound (three new sessions per server
-and agentkit session), the fixed tool list and the cancel behaviour are those of a stdio
+connection), the fixed tool list and the cancel behaviour are those of a stdio
 restart; a run cancelled while the new session is negotiated sends no call. Any other
 HTTP error, also one that reaches a call in flight on the ended session, and a `404`
 without a session id, stays a plain error of that call. Redirects are still not
