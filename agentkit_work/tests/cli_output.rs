@@ -2,13 +2,12 @@
 //! `agentkit work run` makes before the first attempt: complete texts, so a
 //! rework of the CLI cannot drop, reorder or reword a line unnoticed.
 
-use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use agentkit::testing::FakeLlm;
-use agentkit::{new_cancel, Cancel, ExitCode, Llm};
+use agentkit::{new_cancel, ExitCode, Llm};
 use agentkit_work::{
     dispatch_with_io, now_ms, ArtifactKind, AttemptStatus, ExecutorKind, LlmBuilder, ProjectStatus,
     RunStatus, VerificationPolicy, WorkArtifact, WorkBudget, WorkCliDeps, WorkEvent, WorkItem,
@@ -33,19 +32,13 @@ fn tmp_dir(name: &str) -> PathBuf {
 /// Runs `work <words> -w <ws>` with a model that has no answers. `run` gets
 /// `--demo`, so `AGENTKIT_PROVIDER` of the caller cannot interfere.
 fn work(ws: &Path, words: &[&str]) -> (ExitCode, String, String) {
-    let mut out = Vec::new();
-    let (code, err) = work_to(ws, words, &mut out, new_cancel());
-    (code, String::from_utf8(out).unwrap(), err)
-}
-
-fn work_to(ws: &Path, words: &[&str], out: &mut dyn Write, cancel: Cancel) -> (ExitCode, String) {
     let build: &LlmBuilder<'_> =
         &|_: &str, _: bool| Ok(Arc::new(FakeLlm::new(vec![])) as Arc<dyn Llm>);
     let deps = WorkCliDeps {
         llm: build,
         approve: Arc::new(|_: &str| false),
         extra_tools: None,
-        cancel,
+        cancel: new_cancel(),
         graph: None,
         build_executor: None,
         system_extra: None,
@@ -59,9 +52,13 @@ fn work_to(ws: &Path, words: &[&str], out: &mut dyn Write, cancel: Cancel) -> (E
         argv.push("--demo".to_string());
     }
     argv.extend(["-w".to_string(), ws.to_string_lossy().to_string()]);
-    let mut err = Vec::new();
-    let code = dispatch_with_io(&argv, deps, out, &mut err);
-    (code, String::from_utf8(err).unwrap())
+    let (mut out, mut err) = (Vec::new(), Vec::new());
+    let code = dispatch_with_io(&argv, deps, &mut out, &mut err);
+    (
+        code,
+        String::from_utf8(out).unwrap(),
+        String::from_utf8(err).unwrap(),
+    )
 }
 
 fn project_dir(ws: &Path) -> PathBuf {
@@ -659,10 +656,10 @@ fn listings_show_stored_text_without_control_characters_or_extra_rows() {
 /// test run, `watch` redraws until it is canceled.
 struct OnePicture {
     text: Vec<u8>,
-    cancel: Cancel,
+    cancel: agentkit::Cancel,
 }
 
-impl Write for OnePicture {
+impl std::io::Write for OnePicture {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.text.write(buf)
     }
@@ -680,7 +677,24 @@ fn watch(ws: &Path) -> String {
         text: Vec::new(),
         cancel: cancel.clone(),
     };
-    let (code, err) = work_to(ws, &["watch", "demo"], &mut out, cancel);
+    let build: &LlmBuilder<'_> = &|_: &str, _: bool| Err("`watch` asks no model".to_string());
+    let deps = WorkCliDeps {
+        llm: build,
+        approve: Arc::new(|_: &str| false),
+        extra_tools: None,
+        cancel,
+        graph: None,
+        build_executor: None,
+        system_extra: None,
+        agent_setup: None,
+        protect_paths: Vec::new(),
+        allow_read: Vec::new(),
+        trace: None,
+    };
+    let argv = ["watch", "demo", "-w", &ws.to_string_lossy()].map(str::to_string);
+    let mut err = Vec::new();
+    let code = dispatch_with_io(&argv, deps, &mut out, &mut err);
+    let err = String::from_utf8(err).unwrap();
     assert_eq!((code, err.as_str()), (ExitCode::Success, ""));
     let text = String::from_utf8(out.text).unwrap();
     let text = text
