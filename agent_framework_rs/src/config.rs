@@ -571,34 +571,36 @@ pub fn shell_programm(command: &str) -> &str {
     command.split_whitespace().next().unwrap_or("")
 }
 
-/// The name an approval rule knows a part of `command` by: its first word.
-/// `web_fetch` is the tool, whose approval asks with the command
-/// `web_fetch <url>`. A shell program of that name becomes `shell:web_fetch`,
-/// so allowing one never allows the other.
-fn rule_name(command: &str, part: &str) -> String {
-    match crate::ApprovalRequest::for_command(command) {
-        Some(request) => shell_programm(&rule_text(request.tool, part)).to_string(),
-        None => shell_programm(part).to_string(),
-    }
-}
-
-/// `part` as the approval rules read it when `tool` asks: a shell program
-/// named `web_fetch` becomes `shell:web_fetch` (see [`rule_name`]).
-pub(crate) fn rule_text<'a>(tool: &str, part: &'a str) -> std::borrow::Cow<'a, str> {
-    if tool != "web_fetch" && shell_programm(part) == "web_fetch" {
-        format!("shell:{}", part.trim_start()).into()
+/// `part` as the approval rules read it when `tool` asks. A rule knows a part
+/// by its first word. `web_fetch` is the tool, whose approval asks with the
+/// command `web_fetch <url>`; a shell program of that name becomes
+/// `shell:web_fetch`, so allowing one never allows the other. A program whose
+/// own name starts with `shell:` gets the prefix too, so no two names collide.
+/// `tool` is `None` when nobody named the asking tool.
+pub(crate) fn rule_text<'a>(tool: Option<&str>, part: &'a str) -> std::borrow::Cow<'a, str> {
+    let part = part.trim_start();
+    let program = shell_programm(part);
+    let named_like_the_tool = program == "web_fetch" && tool.is_some_and(|t| t != "web_fetch");
+    if named_like_the_tool || program.starts_with("shell:") {
+        format!("shell:{part}").into()
     } else {
         part.into()
     }
+}
+
+/// The tool that asks about `command` on this thread.
+fn asking_tool(command: &str) -> Option<&'static str> {
+    crate::ApprovalRequest::for_command(command).map(|request| request.tool)
 }
 
 /// The rule names of ALL parts of a chain (`cd x && cargo build` -> `cd`,
 /// `cargo`), without duplicates: what "always allow" remembers. Call it on the
 /// thread of the approval callback (see [`crate::ApprovalRequest`]).
 pub fn shell_programme(command: &str) -> Vec<String> {
+    let tool = asking_tool(command);
     let mut out: Vec<String> = Vec::new();
     for teil in crate::coding::segmente(command) {
-        let prog = rule_name(command, &teil);
+        let prog = shell_programm(&rule_text(tool, &teil)).to_string();
         if !out.contains(&prog) {
             out.push(prog);
         }
@@ -613,8 +615,12 @@ pub fn shell_programme(command: &str) -> Vec<String> {
 /// oder `git` auch `cd x && rm -rf ~` frei. Mit Kommandosubstitution wird immer
 /// gefragt (siehe [`crate::coding::freigabe_segmente`]).
 pub fn ohne_rueckfrage(command: &str, erlaubt: impl Fn(&str) -> bool) -> bool {
-    crate::coding::freigabe_segmente(command)
-        .is_some_and(|teile| teile.iter().all(|t| erlaubt(&rule_name(command, t))))
+    let tool = asking_tool(command);
+    crate::coding::freigabe_segmente(command).is_some_and(|parts| {
+        parts
+            .iter()
+            .all(|part| erlaubt(shell_programm(&rule_text(tool, part))))
+    })
 }
 
 /// Zerlegt einen kommagetrennten `AGENTKIT_ALLOW`-Wert in Programmnamen

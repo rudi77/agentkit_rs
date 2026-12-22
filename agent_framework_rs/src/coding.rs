@@ -492,7 +492,7 @@ impl Guardrails {
     /// `web_fetch` holds for that tool only, a shell program of the same name
     /// is matched as `shell:web_fetch` (as in [`crate::config::rule_text`]).
     fn allows_for(&self, tool: &str, command: &str) -> bool {
-        self.allows(command, |part| crate::config::rule_text(tool, part))
+        self.allows(command, |part| crate::config::rule_text(Some(tool), part))
     }
 
     fn allows(&self, command: &str, text: impl Fn(&str) -> std::borrow::Cow<'_, str>) -> bool {
@@ -4427,6 +4427,9 @@ mod tests {
             assert_eq!(check(&["web_fetch", "cd"], "cd x && web_fetch x"), ASKED);
             assert_eq!(check(&["shell:web_fetch"], "web_fetch x"), RUNS);
             assert_eq!(check(&["shell:web_fetch"], "web_fetcher x"), ASKED);
+            // A program really named like that is a third name.
+            assert_eq!(check(&["shell:web_fetch"], "shell:web_fetch x"), ASKED);
+            assert_eq!(check(&["shell:shell:web_fetch"], "shell:web_fetch x"), RUNS);
             // Every other program keeps its plain name.
             assert_eq!(check(&["cargo test"], "cargo test --all"), RUNS);
             assert_eq!(
