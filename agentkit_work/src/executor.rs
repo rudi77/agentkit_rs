@@ -77,19 +77,15 @@ pub struct AgentWorkPackage {
     /// dadurch keine neue Naht, der Recall ist einfach Text im ohnehin
     /// vorhandenen `task`-Argument von `Agent::run_cb`.
     pub graph_recall: Option<String>,
-    /// Verbleibende Wandzeit des LAUFS in Sekunden, wenn `WorkBudget::
-    /// max_wall_time_secs` gesetzt ist (Befund 2 der Handprobe) — `None` ohne
-    /// Wall-Time-Budget. `build` kennt den Lauf-Start nicht (siehe
-    /// `graph_recall`-Doku für dasselbe Muster); der Runner setzt dieses Feld
-    /// NACH `build`, aus `WorkBudget`/`WorkRun::started_at_ms`, bevor er den
-    /// Executor ruft (`runner::run_attempt`). Der naheliegende Konsument ist
-    /// `agentkit_app::SwarmWorkExecutor`: ein Schwarm-Versuch braucht eine
-    /// eigene Laufzeitgrenze (`SwarmBuilder::max_runtime`), die dieses Crate
-    /// nicht selbst durchsetzen kann, ohne `agentkit_swarm` kennenzulernen
-    /// (CLAUDE.md, Einbahnrichtung) — das Arbeitspaket ist die schon
-    /// bestehende Naht dafür, kein neuer Port nötig. A single-agent attempt
-    /// does not need this field: the runner itself stops it through the stop
-    /// switch when the time is up (`runner::stop_at_wall_time`).
+    /// What is left of the RUN's wall time in seconds, rounded up; `None`
+    /// without `WorkBudget::max_wall_time_secs`. `build` does not know the
+    /// start of the run; the runner sets the field after `build`, before it
+    /// calls the executor (`runner::execute_attempt`). For an executor that
+    /// needs a time limit of its own, like `agentkit_app::SwarmWorkExecutor`
+    /// (`SwarmBuilder::max_runtime`): this crate must not know
+    /// `agentkit_swarm`, and the work package is the seam that exists. A
+    /// single-agent attempt does not need it: the runner stops it through the
+    /// stop switch when the time is up (`runner::stop_at_wall_time`).
     pub remaining_wall_secs: Option<u64>,
     /// Zusätzliche NUR-LESBARE Wurzeln für diesen Versuch. Unter
     /// Git-Isolation arbeitet der Agent in einem eigenen Worktree

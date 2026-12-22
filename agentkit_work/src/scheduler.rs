@@ -80,7 +80,7 @@ pub enum Decision {
 
 /// When the wall-time budget of a run started at `started_at_ms` is used up;
 /// `None` without a wall-time budget.
-pub(crate) fn wall_time_end_ms(budget: &WorkBudget, started_at_ms: u64) -> Option<u64> {
+fn wall_time_end_ms(budget: &WorkBudget, started_at_ms: u64) -> Option<u64> {
     budget
         .max_wall_time_secs
         .map(|secs| started_at_ms.saturating_add(secs.saturating_mul(1000)))
