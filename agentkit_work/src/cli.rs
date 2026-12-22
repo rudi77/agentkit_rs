@@ -238,8 +238,8 @@ Unterkommandos:
       openai/responses | anthropic | demo), for 'run' and 'resume'. Without
       --provider, AGENTKIT_PROVIDER applies (also from .env or 'provider' in
       ~/.agentkit/config.json), else 'auto'. A provider that is not set up,
-      or 'auto' without any, ends with exit 3; only --demo (or 'demo') runs
-      without a model.
+      or 'auto' without any, ends with exit 3; only --demo, or 'demo'
+      as the provider, runs without a model.
       --dry-run blockiert JEDE schreibende Aktion des Work-Agenten (u. a.
       'write_file', 'edit_file', 'run_shell' sowie dieselben Tools in
       Sub-Agenten/Schwarm) — die Tool-Schemas bleiben sichtbar, nur die

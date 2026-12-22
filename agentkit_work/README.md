@@ -1370,8 +1370,9 @@ exec agentkit work run "$id" -y --provider openai </dev/null
 - **Name the provider.** Pass `--provider <name>` (or set `AGENTKIT_PROVIDER`). The default `auto`
   takes the first provider that is set up, so another key in the account can change which one works.
   A named provider that is not set up, and `auto` without any provider, stop the run with exit code
-  `3`; `work run` uses demo mode (scripted answers, no real model) only with `--demo` or
-  `--provider demo`.
+  `3`. Demo mode (scripted answers, no real model) runs only when it is chosen: with `--demo` or
+  with `demo` as the provider, from `--provider`, `AGENTKIT_PROVIDER` (also in the `.env` of the
+  workspace) or `"provider"` in the user configuration. Check these before an unattended run.
 - **Working directory = the workspace.** The project lives under `<workspace>/.agentkit/work/<id>/`
   and `work run` looks for it relative to the working directory (or `-w <workspace>`). A `.env` is
   read from the working directory too.

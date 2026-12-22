@@ -146,7 +146,7 @@ pub(super) fn exit_on_wire_api_error(provider: &str) {
 /// library reports the error itself.
 #[cfg(feature = "openai")]
 pub(super) fn wire_api_error(provider: &str) -> Result<(), String> {
-    let set = |k: &str| std::env::var(k).is_ok();
+    let set = |k: &str| std::env::var(k).is_ok_and(|v| !v.trim().is_empty());
     let selected = match provider {
         "auto" if set("AZURE_OPENAI_API_KEY") => "azure",
         "auto" if set("OPENAI_API_KEY") || set("OPENAI_BASE_URL") => "openai",
@@ -259,7 +259,7 @@ pub(super) fn provider_luecke(provider: &str) -> Option<String> {
     }
     #[cfg(not(feature = "openai"))]
     {
-        Some("dieses Build enthält keine echten Anbieter (ohne Feature `openai` gebaut)".into())
+        Some("this build contains no real provider (built without the feature `openai`)".into())
     }
 }
 
