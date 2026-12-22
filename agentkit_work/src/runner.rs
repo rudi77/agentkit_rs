@@ -1463,6 +1463,27 @@ impl GitAttemptCtx {
         }
     }
 
+    /// The commit the attempt's worktree is on. `None` when `Inactive`.
+    fn tip(&self) -> Result<Option<String>, WorkError> {
+        match self {
+            GitAttemptCtx::Active(a) => crate::git::current_commit(&a.workspace)
+                .map(Some)
+                .map_err(WorkError::Invalid),
+            GitAttemptCtx::Inactive => Ok(None),
+        }
+    }
+
+    /// The problem when the item branch no longer contains `tip`, the result
+    /// of an earlier [`Self::tip`]; else `None`.
+    fn lost_commit(&self, tip: Option<&str>) -> Result<Option<String>, WorkError> {
+        let (GitAttemptCtx::Active(a), Some(tip)) = (self, tip) else {
+            return Ok(None);
+        };
+        let kept = crate::git::branch_contains(&a.repo_workspace, &a.branch, tip)
+            .map_err(WorkError::Invalid)?;
+        Ok((!kept).then(|| format!("commit '{tip}' is no longer in branch '{}'", a.branch)))
+    }
+
     /// Workspace des Agenten im Worktree — `None` ohne Git-Isolation, dann
     /// arbeitet der Versuch im Workspace des Projekts.
     fn workspace(&self) -> Option<&str> {
@@ -2621,15 +2642,35 @@ fn run_sync_checks(
     let (gateway, repo_workspace) = (cfg.graph.as_ref(), cfg.workspace.as_str());
     let policy = &pkg.item.verification_policy;
     let mut passed: Vec<(&'static str, Option<String>)> = Vec::new();
+    // Read before the first check: it covers the commits of earlier attempts,
+    // which `delivery::check` does not know about.
+    let tip = meta.git.tip()?;
     for check in policy.sync_checks() {
         // No check starts once the run was stopped, the first one included:
         // it would have side effects and no verdict.
         let outcome = if meta.stop.is_set() {
-            CheckOutcome::Interrupted
+            Ok(CheckOutcome::Interrupted)
         } else {
-            run_sync_check(store, &meta, &summary, check, pkg, executor, on_progress)?
+            run_sync_check(store, &meta, &summary, check, pkg, executor, on_progress)
         };
-        match outcome {
+        // A lost commit counts more than the answer of the check: a rejection,
+        // a stop or an error would lead to a retry on the shortened branch,
+        // where nothing shows the loss any more.
+        if !matches!(outcome, Ok(CheckOutcome::Passed { .. })) {
+            if let Some(problem) = meta.git.lost_commit(tip.as_deref())? {
+                let answer = match outcome {
+                    Ok(CheckOutcome::Rejected { by, reason }) => format!("{by}: {reason}"),
+                    Err(e) => format!("the check could not run: {e}"),
+                    Ok(_) => "the check was interrupted".to_string(),
+                };
+                return record_commit_failure(
+                    store,
+                    &meta,
+                    format!("the attempt did not pass its verification ({answer}), and {problem}."),
+                );
+            }
+        }
+        match outcome? {
             CheckOutcome::Passed { by, note } => passed.push((by, note)),
             CheckOutcome::Rejected { by, reason } => {
                 return record_verification_rejected(
@@ -2669,6 +2710,13 @@ fn run_sync_checks(
     if let Delivery::Missing(problem) =
         crate::delivery::check(store, repo_workspace, &meta.item_id, &meta.attempt_id)?
     {
+        return record_commit_failure(
+            store,
+            &meta,
+            format!("the attempt passed its verification, but {problem}."),
+        );
+    }
+    if let Some(problem) = meta.git.lost_commit(tip.as_deref())? {
         return record_commit_failure(
             store,
             &meta,

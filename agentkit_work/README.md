@@ -984,7 +984,11 @@ commit and again after the synchronous checks, the recovery for every verificati
 an attempt that is already approved, `work approve`, and the `work_verdict` of an independent
 review. A journaled commit must exist and be in the item branch. Without a journaled commit the
 worktree must be on the item branch with nothing left to commit; for an item that waits for
-`HumanApproval` or `IndependentAgent` the worktree may be gone. The check has three results:
+`HumanApproval` or `IndependentAgent` the worktree may be gone. The runner also requires that the
+synchronous checks leave every commit on the item branch that was there before them. This includes
+the commits of earlier attempts, so a retry that changes nothing itself is not completed without
+them. A check that rejects, is stopped or cannot run is held to the same rule: a lost commit stops
+the run with its ID instead of starting a retry on the shortened branch. The check has three results:
 
 - **The work is there:** the item continues.
 - **The work is missing**, for example with a journal of an older version that recorded the success
