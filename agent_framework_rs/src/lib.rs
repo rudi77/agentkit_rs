@@ -36,6 +36,7 @@ pub mod acp;
 pub mod agent;
 pub mod app;
 mod background;
+mod child_process;
 pub mod cli;
 pub mod coding;
 pub mod config;

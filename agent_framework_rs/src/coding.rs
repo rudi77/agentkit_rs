@@ -11,6 +11,7 @@
 //! and declarations with the optional `repo_map`.
 
 use crate::agent::{stopped, Cancel, RunHandle};
+use crate::child_process::kill_tree;
 use crate::hooks::Hooks;
 use crate::tools::{ToolEffect, ToolRegistry};
 use serde_json::{json, Value};
@@ -33,7 +34,7 @@ pub use checkpoint_store::{purge_checkpoints, purge_workspace_checkpoints, sweep
 use checkpoint_store::{CheckpointStore, Fingerprint};
 use git_visible::{fold_case, git_visible, GitVisible, Visibility};
 // Public for crates that run commands of their own (agentkit_work).
-pub use shells::lifeline::{spawn_tied, Lifeline};
+pub use crate::child_process::{spawn_tied, Lifeline};
 use shells::BackgroundShells;
 
 /// Switches `web_fetch` on for a run: `1` or `true` (see
@@ -3341,59 +3342,6 @@ fn drain<R: std::io::Read + Send + 'static>(
         }
     });
     (leser, puffer)
-}
-
-/// Ends the child process TOGETHER WITH its own children.
-///
-/// `Child::kill` alone only hits bash/powershell: a build or test run below it
-/// kept running after a timeout or the stop button (#23). On Unix the child
-/// therefore sits in its own process group (see [`run_with_timeout`]) and the
-/// whole group gets SIGKILL, through the `kill` program, because `std` has no
-/// group kill and no dependency should be added for it. Without `kill`
-/// (minimal container) the old behaviour stays; the `Child::kill` that follows
-/// runs in any case.
-///
-/// On Windows `taskkill /T` does this: it follows the parent-child chain down
-/// from the child. A grandchild whose parent already exited is no longer on
-/// that chain and keeps running. Background shells therefore also run in a
-/// Job Object (`shells::lifeline`), which catches those too, and so do
-/// foreground commands ([`spawn_foreground`]).
-///
-/// `Err` says why `taskkill` did not end the whole tree (a restricted session
-/// may deny it); the child itself is killed in any case. On Unix always `Ok`.
-fn kill_tree(child: &mut std::process::Child) -> Result<(), String> {
-    #[cfg(windows)]
-    let tree = {
-        // Before `Child::kill`: once the child is gone, `taskkill` finds no
-        // children from its PID any more.
-        let status = Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &child.id().to_string()])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-        match status {
-            Ok(s) if s.success() => Ok(()),
-            Ok(s) => Err(format!("taskkill: {s}")),
-            Err(e) => Err(format!("taskkill: {e}")),
-        }
-    };
-    #[cfg(unix)]
-    {
-        // Solange das Kind nicht per `wait` eingesammelt ist, kann seine PID
-        // (= Gruppen-ID) nicht neu vergeben sein.
-        let _ = Command::new("kill")
-            .args(["-KILL", "--", &format!("-{}", child.id())])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    }
-    #[cfg(unix)]
-    let tree = Ok(());
-    let _ = child.kill();
-    let _ = child.wait();
-    tree
 }
 
 /// Starts a foreground command. On Windows it runs in a Job Object like a

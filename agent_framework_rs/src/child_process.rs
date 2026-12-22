@@ -1,5 +1,10 @@
-//! Ties the process tree of a background shell or language server (on Windows also of a
-//! foreground command) to a [`Lifeline`] value and to the agentkit process itself.
+//! Starts and ends child processes with their whole tree, for shells, language
+//! servers and MCP servers.
+//!
+//! [`spawn_tied`] ties a process tree to a [`Lifeline`] value and to the agentkit
+//! process itself; background shells and language servers use it, on Windows also
+//! foreground commands. [`kill_tree`] ends a tree without a lifeline, [`shut_down`]
+//! a server after a grace period.
 //!
 //! `kill_tree` covers a normal stop, but a forced exit of agentkit (crash,
 //! `process::exit`, a hard kill from outside) runs no cleanup at all, and on
@@ -28,9 +33,8 @@
 //! has run no code. Closing that window needs `PROC_THREAD_ATTRIBUTE_JOB_LIST`
 //! and a hand-written `CreateProcess`, which std does not offer on stable.
 
-#[cfg(windows)]
-use super::kill_tree;
-use std::process::{Child, Command};
+use std::process::{Child, Command, Stdio};
+use std::time::{Duration, Instant};
 
 /// Keeps one child process tree alive. Dropping it, or
 /// calling [`Lifeline::cut`], ends every process of the tree that still runs,
@@ -55,6 +59,76 @@ impl Drop for Lifeline {
 /// the error is returned. No child runs without a lifeline.
 pub fn spawn_tied(cmd: &mut Command) -> Result<(Child, Lifeline), String> {
     imp::spawn_tied(cmd)
+}
+
+/// Ends the child process TOGETHER WITH its own children.
+///
+/// `Child::kill` alone only hits bash/powershell: a build or test run below it
+/// kept running after a timeout or the stop button (#23). On Unix the child
+/// therefore sits in its own process group (the caller sets it) and the
+/// whole group gets SIGKILL, through the `kill` program, because `std` has no
+/// group kill and no dependency should be added for it. Without `kill`
+/// (minimal container) the old behaviour stays; the `Child::kill` that follows
+/// runs in any case.
+///
+/// On Windows `taskkill /T` does this: it follows the parent-child chain down
+/// from the child. A grandchild whose parent already exited is no longer on
+/// that chain and keeps running; only a [`Lifeline`] reaches it.
+///
+/// `Err` says why `taskkill` did not end the whole tree (a restricted session
+/// may deny it); the child itself is killed in any case. On Unix always `Ok`.
+pub(crate) fn kill_tree(child: &mut Child) -> Result<(), String> {
+    #[cfg(windows)]
+    let tree = {
+        // Before `Child::kill`: once the child is gone, `taskkill` finds no
+        // children from its PID any more.
+        let status = Command::new("taskkill")
+            .args(["/T", "/F", "/PID", &child.id().to_string()])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+        match status {
+            Ok(s) if s.success() => Ok(()),
+            Ok(s) => Err(format!("taskkill: {s}")),
+            Err(e) => Err(format!("taskkill: {e}")),
+        }
+    };
+    #[cfg(unix)]
+    {
+        // Until the child is reaped by `wait`, its PID (= group id) cannot
+        // be reused.
+        let _ = Command::new("kill")
+            .args(["-KILL", "--", &format!("-{}", child.id())])
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null())
+            .status();
+    }
+    #[cfg(unix)]
+    let tree = Ok(());
+    let _ = child.kill();
+    let _ = child.wait();
+    tree
+}
+
+/// Ends a server whose input the caller already closed: waits at most `grace`
+/// for its exit, then ends it and, with a `lifeline`, all that is left of its
+/// tree. The direct child may be gone by then and its workers not. Without a
+/// lifeline only a child that still runs is killed ([`kill_tree`]): the PID of
+/// a reaped one may belong to another process. Safe to repeat.
+pub(crate) fn shut_down(child: &mut Child, lifeline: Option<&mut Lifeline>, grace: Duration) {
+    let deadline = Instant::now() + grace;
+    while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    if let Some(lifeline) = lifeline {
+        lifeline.cut();
+        let _ = child.kill();
+        let _ = child.wait();
+    } else if !matches!(child.try_wait(), Ok(Some(_))) {
+        let _ = kill_tree(child);
+    }
 }
 
 #[cfg(windows)]
