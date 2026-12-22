@@ -154,6 +154,26 @@ fn demo_one_shot_exit_0_antwort_auf_stdout() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// `--tui` in a build without the TUI fails like every other missing feature,
+/// and the refused start is no session: no hook runs.
+#[cfg(not(feature = "tui"))]
+#[test]
+fn tui_in_a_build_without_it_exits_1_before_the_session_hooks() {
+    let dir = tmp("no_tui");
+    std::fs::create_dir_all(dir.join("home")).unwrap();
+    std::fs::write(
+        dir.join("home/hooks.json"),
+        r#"{"session_start": [{"command": "echo x > started.txt"}]}"#,
+    )
+    .unwrap();
+    let o = agentkit(&dir, &["--demo", "--tui"]);
+    assert_eq!(o.status.code(), Some(1), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "");
+    assert!(stderr(&o).contains("kein TUI"), "{}", stderr(&o));
+    assert!(!dir.join("started.txt").exists());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn repl_announces_dry_run_on_stderr() {
     let dir = tmp("repl_dry_run");

@@ -280,19 +280,18 @@ pub(super) fn selects_demo(args: &Args) -> bool {
             .all(|p| provider_luecke(p).is_some())
 }
 
-/// Headless abort: a named provider that is not set up ends the run with
-/// `ContextError` instead of silently falling back (automatic selection or
-/// demo). No-op with `demo` or when the provider is usable.
+/// Headless abort of the main CLI: ends the run with `ContextError` when
+/// [`headless_provider_error`] finds no provider for it.
 pub(super) fn exit_if_provider_missing(provider: &str, demo: bool) {
-    if let Err(e) = provider_missing_error(provider, demo) {
+    if let Err(e) = headless_provider_error(provider, demo) {
         eprintln!("[ERROR] {e}");
         std::process::exit(agentkit::ExitCode::ContextError.code());
     }
 }
 
-/// The check behind [`exit_if_provider_missing`], without exiting: `Err`
-/// carries the message (without the `[ERROR]` prefix).
-pub(super) fn provider_missing_error(provider: &str, demo: bool) -> Result<(), String> {
+/// A provider named explicitly must be set up. `Err` carries the message
+/// (without the `[ERROR]` prefix).
+fn provider_missing_error(provider: &str, demo: bool) -> Result<(), String> {
     match (!demo).then(|| provider_luecke(provider)).flatten() {
         Some(reason) => Err(format!(
             "Anbieter »{provider}« ist nicht eingerichtet: {reason}.\n        \
@@ -303,12 +302,30 @@ pub(super) fn provider_missing_error(provider: &str, demo: bool) -> Result<(), S
     }
 }
 
-/// The provider check of `agentkit work run`/`resume`: like
-/// [`provider_missing_error`], and `auto` needs a provider it can select too.
-/// Its fallback is demo mode, whose scripted answers can complete the items of
-/// an unattended run with exit 0.
-#[cfg(feature = "work")]
-pub(super) fn work_provider_error(provider: &str, demo: bool) -> Result<(), String> {
+/// All a run without a human in front of it checks before it starts, in its
+/// order. `agentkit config show` reports the same verdict.
+pub(super) fn run_provider_error(provider: &str, demo: bool) -> Result<(), String> {
+    headless_provider_error(provider, demo)?;
+    #[cfg(feature = "openai")]
+    if !demo {
+        wire_api_error(provider)?;
+    }
+    Ok(())
+}
+
+/// The provider check of every run without a human in front of it (headless
+/// one-shot, `agentkit work run`/`resume`): like [`provider_missing_error`],
+/// and `auto` needs a provider it can select too. Its fallback is demo mode,
+/// whose scripted answer a script would take for a result with exit 0.
+pub(super) fn headless_provider_error(provider: &str, demo: bool) -> Result<(), String> {
+    if cfg!(not(feature = "openai")) && !demo && provider != "demo" {
+        return Err(
+            "No model provider is set up: this build contains none (built without the feature \
+             `openai`).\n        Rebuild with it, or pass --demo for scripted answers without a \
+             model."
+                .to_string(),
+        );
+    }
     provider_missing_error(provider, demo)?;
     if demo || provider != "auto" {
         return Ok(());
@@ -422,25 +439,39 @@ pub(super) fn build_mcp_hub(args: &Args, connect_all: bool) -> Arc<McpHub> {
     Arc::new(hub)
 }
 
-/// Stellt den Agenten zusammen: voller Coding-Agent (echter LLM) oder schlanker
-/// Demo-Agent. Der `hub` (MCP) wird hereingereicht, damit der One-shot ihn EINMAL baut
-/// und über JSON-Retries hinweg wiederverwendet (kein Reconnect je Versuch).
-/// `approve` ersetzt die Rückfrage auf stdin — für `mcp-serve` und `acp`, wo
-/// stdin dem Protokoll gehört. `None` = die gewohnte Frage im Terminal.
+/// Builds the agent: the full coding agent (real LLM) or the slim demo agent.
+/// The `hub` (MCP) is passed in, so that a one-shot run builds it ONCE and uses
+/// it again for its JSON retries (no reconnect per attempt). `approve` replaces
+/// the question on stdin, for `mcp-serve` and `acp`, where stdin belongs to the
+/// protocol. `None` = the usual question in the terminal.
+///
+/// A knowledge graph that cannot be opened ends the process; a server that is
+/// already answering uses [`try_build_agent`].
 pub(super) fn build_agent(
     args: &Args,
     pal: Pal,
     hub: Arc<McpHub>,
     approve: Option<ApproveFn>,
 ) -> Built {
+    try_build_agent(args, pal, hub, approve).unwrap_or_else(|e| start::exit_on_graph_error(e))
+}
+
+/// [`build_agent`] for a running server: a knowledge graph that cannot be
+/// opened fails this one request, the other sessions go on.
+pub(super) fn try_build_agent(
+    args: &Args,
+    pal: Pal,
+    hub: Arc<McpHub>,
+    approve: Option<ApproveFn>,
+) -> Result<Built, String> {
     if args.tools_none() {
-        return build_bare_agent(args, pal);
+        return Ok(build_bare_agent(args, pal));
     }
-    let mut built = build_full_agent(args, pal, hub, approve);
+    let mut built = build_full_agent(args, pal, hub, approve)?;
     if let Some(selection) = args.tools.as_deref() {
         restrict_tools(&mut built, selection);
     }
-    built
+    Ok(built)
 }
 
 /// Gibt eine Statusmeldung beim Bauen nur beim ERSTEN Agenten des Prozesses
@@ -546,8 +577,14 @@ fn announce_tools_once() -> bool {
     !TOOLS_GEWARNT.swap(true, Ordering::SeqCst)
 }
 
-/// Der volle Agent (Coding-Agent oder Demo) mit allen Werkzeugen.
-fn build_full_agent(args: &Args, pal: Pal, hub: Arc<McpHub>, approve: Option<ApproveFn>) -> Built {
+/// The full agent (coding agent or demo) with all tools. `Err` only when the
+/// knowledge graph cannot be opened.
+fn build_full_agent(
+    args: &Args,
+    pal: Pal,
+    hub: Arc<McpHub>,
+    approve: Option<ApproveFn>,
+) -> Result<Built, String> {
     let (model, label) = build_announced_llm(args, pal);
     let llm: Arc<dyn Llm> = model.clone();
     let ansagen = !MELDUNGEN_GEZEIGT.swap(true, Ordering::SeqCst);
@@ -628,7 +665,7 @@ fn build_full_agent(args: &Args, pal: Pal, hub: Arc<McpHub>, approve: Option<App
         let mut agent = builder.build();
         let hooks = agentkit::WorkspaceHooks::from_env(&args.workspace);
         #[cfg(feature = "graph")]
-        if let Some(setup) = frontend_tools(args).graph {
+        if let Some(setup) = try_frontend_tools(args)?.graph {
             let before = agent.tools.names();
             let run = agent.run_handle();
             agentkit_graph::register_federated_graph_tools(&mut agent.tools, setup.federation());
@@ -638,7 +675,7 @@ fn build_full_agent(args: &Args, pal: Pal, hub: Arc<McpHub>, approve: Option<App
         agent.hooks = (!hooks.is_empty()).then_some(hooks);
         let mut mcp_base = agentkit::app::attach_mcp_tools(&mut agent, &hub, args.dry_run);
         attach_ctx(&mut agent, &mut mcp_base, args, llm, &label);
-        return Built {
+        return Ok(Built {
             agent,
             plan: Plan::new(),
             skills: None,
@@ -651,7 +688,7 @@ fn build_full_agent(args: &Args, pal: Pal, hub: Arc<McpHub>, approve: Option<App
             // die Wahrheit sagen, statt `-y` zu unterschlagen.
             perms: Arc::new(Mutex::new(Permissions::aus_umgebung(args.yes))),
             coding: None,
-        };
+        });
     }
 
     // Freigabe-Policy steckt im Callback: bei `--yes` immer erlauben, sonst nachfragen.
@@ -668,7 +705,7 @@ fn build_full_agent(args: &Args, pal: Pal, hub: Arc<McpHub>, approve: Option<App
     // Frontend-eigene Fähigkeiten: das `swarm`-Tool aus agentkit-swarm und die
     // Graph-Tools aus agentkit-graph, plus die Prompt-Zusätze, die dem Modell
     // erklären, wann sie sich lohnen.
-    let extras = frontend_tools(args);
+    let extras = try_frontend_tools(args)?;
     // Recall und Tools teilen sich DENSELBEN Store — sonst sähe der Recall
     // nicht, was die Tools in dieser Sitzung schon geschrieben haben.
     #[cfg(feature = "graph")]
@@ -717,7 +754,7 @@ fn build_full_agent(args: &Args, pal: Pal, hub: Arc<McpHub>, approve: Option<App
     if let (Some(listener), Some(context)) = (fakten, &agent.context) {
         context.set_fact_listener(listener);
     }
-    Built {
+    Ok(Built {
         agent,
         plan,
         skills,
@@ -728,21 +765,29 @@ fn build_full_agent(args: &Args, pal: Pal, hub: Arc<McpHub>, approve: Option<App
         model,
         perms,
         coding: Some(coding),
-    }
+    })
 }
 
 /// Wie [`AGENT_ANGEKUENDIGT`], für die übrigen Startmeldungen des vollen Agenten.
 static MELDUNGEN_GEZEIGT: AtomicBool = AtomicBool::new(false);
 
-/// Sitzungsende für das Gedächtnis: Konsolidierung (nur mit `--consolidate`
-/// bzw. Config, und nie im Demo-Modus) und Aufräumen alter Arbeits-Scopes.
-/// Meldet höchstens eine graue Zeile — nie einen Fehler.
+/// End of a session for the memory: consolidation (only with `--consolidate`
+/// or the config, never in demo mode) and removal of old working scopes. Prints
+/// grey lines at most and never fails: a bundle damaged during the session must
+/// not end a server that still has other sessions.
 #[cfg(feature = "graph")]
 pub(super) fn graph_session_end(args: &Args, pal: Pal, agent: &Agent) {
     if !graph_active(args) || args.graph_readonly {
         return;
     }
-    let Some(setup) = frontend_tools(args).graph else {
+    let setup = match try_frontend_tools(args) {
+        Ok(extras) => extras.graph,
+        Err(e) => {
+            eprintln!("{}» {e}{}", pal.gray, pal.reset);
+            return;
+        }
+    };
+    let Some(setup) = setup else {
         return;
     };
     let will = (args.consolidate || agentkit_app::graph_consolidate_in_config()) && !args.demo;
@@ -775,13 +820,16 @@ pub(super) fn swarm_active(args: &Args) -> bool {
     !args.no_subagents && agentkit_app::swarm_enabled(args.swarm)
 }
 
-/// Baut das Frontend-Tool-Bündel: Schwarm-Tool und (mit `--graph DIR`) die
-/// Graph-Tools.
-///
-/// Ein nicht öffenbarer Graph ist ein **harter** Fehler, kein stiller Rückfall auf
-/// „ohne Graph": wer `--graph` setzt, will ihn — und ein kaputtes Journal
-/// unbemerkt zu überschreiben wäre der schlechteste denkbare Ausgang.
+/// [`try_frontend_tools`] for the TUI: an error ends the process.
+#[cfg(any(feature = "tui", test))]
 pub(super) fn frontend_tools(args: &Args) -> agentkit_app::FrontendTools {
+    try_frontend_tools(args).unwrap_or_else(|e| start::exit_on_graph_error(e))
+}
+
+/// Builds the frontend's tool bundle: the swarm tool and (with a graph) the
+/// graph tools. `Err` when the graph cannot be opened, see
+/// [`start::open_graph`].
+fn try_frontend_tools(args: &Args) -> Result<agentkit_app::FrontendTools, String> {
     #[allow(unused_mut)]
     #[cfg_attr(not(feature = "graph"), allow(clippy::needless_update))]
     let mut extras = agentkit_app::FrontendTools {
@@ -790,12 +838,12 @@ pub(super) fn frontend_tools(args: &Args) -> agentkit_app::FrontendTools {
     };
     #[cfg(feature = "graph")]
     if let Some(dir) = args.graph.as_deref() {
-        let setup = start::graph_oeffnen_oder_beenden(
+        let setup = start::open_graph(
             dir,
             &graph_run_id(args),
             args.graph_readonly,
             args.graph_owner_key.as_deref(),
-        );
+        )?;
         // Einmal je Prozess: `--each` baut viele Agenten.
         if !GRAPH_GEMELDET.swap(true, Ordering::SeqCst) {
             let stats = setup.store.stats();
@@ -816,7 +864,7 @@ pub(super) fn frontend_tools(args: &Args) -> agentkit_app::FrontendTools {
     if args.graph.is_some() {
         start::warne_graph_ohne_feature();
     }
-    extras
+    Ok(extras)
 }
 
 /// Scope des vorläufigen Arbeitswissens. An `--session` gebunden, damit ein
@@ -893,8 +941,8 @@ pub(super) fn resolve_graph(args: &mut Args, interaktiv: bool) {
     args.graph_owner_key = wahl.and_then(|w| w.owner_key);
 }
 
-/// Ohne Feature `graph` gibt es nichts zu entscheiden; `--graph` meldet
-/// [`frontend_tools`], `--no-graph` ist dann einfach wahr.
+/// Without the feature `graph` there is nothing to decide: [`try_frontend_tools`]
+/// reports `--graph`, and `--no-graph` simply holds.
 #[cfg(not(feature = "graph"))]
 pub(super) fn resolve_graph(_args: &mut Args, _interaktiv: bool) {}
 

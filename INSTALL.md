@@ -4,10 +4,11 @@
 **Rust**-Build (One-shot, REPL und — mit Feature `tui` — ein interaktives
 Terminal-UI).
 
-> Ohne API-Key läuft ein eingebauter, netzfreier **Demo-Modus** — die Executable ist
-> also sofort nach der Installation nutzbar. Für ein echtes Modell setzt du
-> `OPENAI_API_KEY` (optional `OPENAI_MODEL`), `ANTHROPIC_API_KEY` (optional
-> `ANTHROPIC_MODEL`) oder die `AZURE_OPENAI_*`-Variablen.
+> Without an API key, agentkit runs in a built-in offline **demo mode** at the terminal, so
+> the executable is usable right after the installation. A headless run (`-p`, a pipe,
+> `--format json`, …) needs `--demo` for that; without a provider it ends with exit 3. For a
+> real model set `OPENAI_API_KEY` (optionally `OPENAI_MODEL`), `ANTHROPIC_API_KEY`
+> (optionally `ANTHROPIC_MODEL`) or the `AZURE_OPENAI_*` variables.
 
 ```bash
 agentkit "Was ist 17 + 25?"     # One-shot: Auftrag ausführen, Antwort streamen
@@ -245,12 +246,12 @@ und `--port` zeigen ihn woandershin. Er liest ausschließlich, bindet sich nur a
 `127.0.0.1` und verlangt ein beim Start erzeugtes Zufalls-Token. Ein Trace enthält
 alles, was der Agent gelesen und geschrieben hat — entsprechend behandeln.
 
-Die `cli`-Variante verhält sich identisch — One-shot, REPL, `--format json`, Exit-Codes,
-`read-pdf`, Skills, MCP, Sub-Agenten. Sie enthält nur kein Terminal-UI; `--tui` weist sich
-dort mit einem Hinweis ab. Für Automatisierung ist das die richtige Wahl: kleineres
-Binary, nichts, was ein UI starten könnte. `pdf` ist bewusst in **beiden** drin — gerade
-in Pipelines ist `agentkit read-pdf` das deterministische, tokenfreie Werkzeug (siehe
-[Accounts-Payable-Demo](agent_framework_rs/examples/accounts_payable/README.md)).
+The `cli` variant behaves the same: one-shot, REPL, `--format json`, exit codes,
+`read-pdf`, skills, MCP, sub-agents. It only has no terminal UI; `--tui` is refused there
+with a message on stderr and exit code 1. For automation this is the right choice: a
+smaller binary and nothing that could start a UI. `pdf` is in **both** on purpose:
+especially in pipelines, `agentkit read-pdf` is the deterministic, token-free tool (see the
+[accounts payable demo](agent_framework_rs/examples/accounts_payable/README.md)).
 
 Download, make executable (`chmod +x` on Linux and macOS) and put it into a directory on
 PATH, or on Windows simply use the [setup script](#fastest-way-windows-one-command)
@@ -400,9 +401,9 @@ Setup-Skript legt sie an; von Hand geht es mit `agentkit config init`.
 }
 ```
 
-Nur die drei Azure-Werte müssen eingetragen werden. **Platzhalter in spitzen Klammern
-werden ignoriert** — eine unausgefüllte Datei führt zum netzfreien Demo-Modus, nicht zu
-einem 401 vom Endpunkt.
+Only the three Azure values are required. **Placeholders in angle brackets are ignored**:
+with a file that is not filled in, an interactive session runs in demo mode and a headless
+run ends with exit 3, instead of a 401 from the endpoint.
 
 `models` gibt Modellen einen Namen: `provider` (`azure`, `openai`, `openai/responses` =
 OpenAI-Abschnitt fest auf der Responses API, oder `anthropic`) und
@@ -428,7 +429,7 @@ approved host; a redirect to another host is reported and needs a new fetch.
 ```powershell
 agentkit config path     # wo liegt die Datei?
 agentkit config init     # Vorlage anlegen (überschreibt nichts)
-agentkit config show     # welche Werte sind wirksam? (Keys maskiert; Exit 3 = kein Anbieter)
+agentkit config show     # welche Werte sind wirksam? (Keys maskiert; Exit 3 = ein Lauf hätte keinen Anbieter)
 agentkit config trust    # allow-Liste aus ./AGENTS.md für dieses Verzeichnis bestätigen
 ```
 

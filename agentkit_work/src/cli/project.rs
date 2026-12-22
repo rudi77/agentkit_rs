@@ -9,6 +9,8 @@ use crate::model::{id_order, now_ms, slug, RunStatus, WorkRun};
 use crate::state::WorkState;
 use crate::store::WorkStore;
 
+use super::display::indented;
+
 /// Kanonisiert einen Pfad, soweit auflösbar — sonst der rohe String
 /// unverändert (kein harter Fehler: `canonicalize` scheitert z. B., wenn das
 /// Ziel noch nicht existiert, und nicht jeder Aufrufer kennt hier ein
@@ -89,7 +91,8 @@ fn git_head(workspace: &str) -> Option<String> {
 }
 
 pub(super) fn report_work_error(err: &mut dyn Write, e: &WorkError) {
-    let _ = writeln!(err, "[FEHLER] {e}");
+    // The error may quote the journal, whose text is untrusted.
+    let _ = writeln!(err, "[ERROR] {}", indented(&e.to_string()));
 }
 
 /// Befund 3 des Security-Reviews: `-w`/`--dir` dienen bei `work run` nur zum
@@ -111,6 +114,8 @@ pub(super) fn warn_workspace_mismatch(
     let invoked = canonical_or_raw(invoked_workspace);
     let persisted = canonical_or_raw(persisted_workspace);
     if invoked != persisted {
+        let [invoked, persisted, persisted_workspace] =
+            [&invoked, &persisted, persisted_workspace].map(agentkit::printable_line);
         let _ = writeln!(
             err,
             "[WARNUNG] Dieser Aufruf impliziert Workspace '{invoked_workspace}' (aufgelöst: \

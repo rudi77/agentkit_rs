@@ -549,6 +549,26 @@ fn forget_shows_control_characters_from_the_graph_escaped() {
 }
 
 #[test]
+fn forget_shows_unicode_separators_and_the_arabic_letter_mark_escaped() {
+    let u = Umgebung::neu("forget_separators");
+    lerne(
+        &u.projekt(),
+        "Deploy",
+        "needs\u{2028}x",
+        "VPN\u{61c}\u{2029}x",
+    );
+    let vpn = entity_named(&u.projekt(), "VPN\u{61c}\u{2029}x");
+
+    let listing = u.ok(&["forget", &vpn, "--dry-run"]);
+    assert!(
+        !listing.contains(['\u{61c}', '\u{2028}', '\u{2029}']),
+        "{listing:?}"
+    );
+    assert!(listing.contains("needs\\u{2028}x"), "{listing}");
+    assert!(listing.contains("VPN\\u{61c}\\u{2029}x"), "{listing}");
+}
+
+#[test]
 fn forget_deletes_nothing_when_the_graph_changed_during_the_question() {
     let u = Umgebung::neu("forget_race");
     lerne(&u.projekt(), "Deploy", "needs", "VPN");

@@ -22,8 +22,8 @@ pub(super) fn cli_help_text() -> String {
            agentkit work SUB        work runtime (feature `work`): split a project into work\n  \
                                     items and work through them — outlives the process. SUB is\n  \
                                     one of create|list|run|resume|status|items|events|watch|\n  \
-                                    budget|pause|cancel|add-items|edit-item|delete-item|\n  \
-                                    retry|approve|reject|migrate.\n  \
+                                    budget|pause|cancel|cleanup|add-items|edit-item|\n  \
+                                    delete-item|retry|approve|reject|migrate.\n  \
                                     Details: `agentkit work --help`\n  \
            agentkit viz             Ereignisstrom eines Laufs im Browser ansehen (Feature `viz`):\n  \
                                     Agenten, Verlauf, Kontext, Schwarm-Verkehr, Graph und Work.\n  \
@@ -61,7 +61,7 @@ pub(super) fn cli_help_text() -> String {
            stdin  = Kontext (per Pipe), wird an die Query angehängt\n  \
            stdout = nur das finale Resultat (bei Pipe/--format json/--print)\n  \
            stderr = Status, Tool-Spur, ReAct-Gedanken, Fehler\n  \
-           Exit:  0 Erfolg · 1 Laufzeit · 2 API/Netz · 3 Kontext/Prompt · 4 Format · 124 Timeout\n\n\
+           Exit:  0 Erfolg · 1 Laufzeit · 2 API/Netz · 3 Kontext/Prompt/Anbieter · 4 Format · 124 Timeout\n\n\
          UNIX-WERKZEUG:\n  \
            --tools none|LISTE    none = reiner Modell-Aufruf ohne Werkzeuge (schnell, billig,\n  \
                                  ohne Rückfrage); LISTE = nur diese Werkzeuge, z. B.\n  \
@@ -211,7 +211,8 @@ pub(super) fn cli_help_text() -> String {
          MCP: .mcp.json im Format {{\"mcpServers\": {{name: {{command, args, env, disabled}}}}}}.\n  \
            Tools erscheinen namespaced als mcp__<server>__<tool>. Im REPL/TUI live umschaltbar.\n\n\
          LLM-AUSWAHL (ohne --demo): AZURE_OPENAI_* -> Azure, OPENAI_API_KEY oder OPENAI_BASE_URL\n  \
-           -> OpenAI(-kompatibel), sonst Demo. Lokale Server (Ollama, LM Studio, vLLM, …):\n  \
+           -> OpenAI(-kompatibel), ANTHROPIC_API_KEY -> Anthropic, sonst Demo (headless: Exit 3).\n  \
+           Lokale Server (Ollama, LM Studio, vLLM, …):\n  \
            OPENAI_BASE_URL=http://localhost:11434/v1 + OPENAI_MODEL setzen; API-Key optional."
     )
 }

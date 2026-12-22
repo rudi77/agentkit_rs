@@ -840,13 +840,19 @@ is already 0, because a parallel attempt used it up after the claim, no member b
 item is released without counting the attempt. With `--parallel N` the usage of attempts still
 running is not subtracted, because it is journaled only when they end.
 
+**A limit of a single swarm waits for a pending shell approval.** The limit stops the members, but an
+unanswered approval prompt ends only with an answer or when the run itself is stopped (Ctrl-C,
+`work pause`, `work cancel`, the wall-time budget). An unattended run therefore needs `-y`, an allow
+list that covers its commands, or a wall-time budget.
+
 ## Git-Isolation (Phase 7)
 
-Unter `--git-isolation` bekommt jedes schreibende Work Item einen eigenen Git-Branch UND einen
-eigenen Git-Worktree, in dem sein Agent arbeitet (§19 des Konzepts). Ein erfolgreicher Versuch
-committet auf dem Item-Branch, ein gescheiterter verwirft seine Änderungen, und ein
-deterministischer Integrationsschritt mergt am Ende alle Branches in den Ausgangsbranch. Der
-Arbeitsbaum des Bedieners wird bis zu dieser Integration nicht angefasst.
+Under `--git-isolation` every writing work item gets its own Git branch and its own Git worktree, in
+which its agent works (§19 of the concept). A successful attempt commits to the item branch, and a
+failed one is rolled back to its starting commit. If the commit itself fails, for example because a
+hook rejects it, the changes stay in the worktree for the next attempt. At the end a deterministic
+integration step merges the branches of all completed items into the base branch. The operator's
+working tree is not touched before that integration.
 
 **Worktree statt Branchwechsel.** Die erste Fassung dieser Phase wechselte den Branch im EINEN
 Arbeitsbaum und wieder zurück — das reichte, solange es genau einen Worker gab, ließ aber nie zwei
@@ -1182,11 +1188,11 @@ Fortschritt und Ergebnis über einen `std::sync::mpsc`-Kanal zurück.
   steht; `status`/`watch` zeigen alle laufenden Items (im JSON `running_items`; `running_item`
   bleibt für bestehende Leser das erste).
 
-### Was nichts Neues mehr startet, bricht Laufendes nicht ab
+### What stops a run and what lets it drain
 
-Für jede Entscheidung des Schedulers außer `Run` gilt dieselbe Regel: läuft noch ein Versuch, wartet
-der Koordinator auf dessen Ende und fragt neu; läuft keiner mehr, gilt die Entscheidung. Bezahlte
-Arbeit wird damit nie weggeworfen:
+One rule holds for every decision of the scheduler except `Run`: while an attempt is running, the
+coordinator waits for its end and asks again; the decision takes effect once none is running. A
+decision therefore never throws away paid work. The stops do:
 
 - **Wall-time budget:** once `max_wall_time_secs` is used up, the runner sets the same stop switch
   as Ctrl-C (`runner::stop_at_wall_time`): every running attempt ends at its next step, a running
@@ -1198,13 +1204,14 @@ Arbeit wird damit nie weggeworfen:
   the budget, `agentkit work run` continues it. An attempt that still submits its result keeps it, and
   if that was the last open item, the run is finished, not paused. While the runner works, it measures
   the time independently of the system clock.
-- **Any other budget, a pending approval, a blocked run:** the run pauses or ends only once no
+- **Any other budget, a pending approval with nothing else ready, a blocked run:** the run pauses or ends only once no
   attempt is running any more.
 - **Hard error** of an attempt (configuration, journal, Git): the others run to their end and are
   journaled, then the FIRST error is returned. A stop or the wall-time budget still ends them early.
-- **Abbruch (Ctrl-C):** wirkt wie bisher sofort — die Agenten beobachten denselben Schalter und
-  beenden ihren Versuch selbst. Jeder wird als unterbrochen journalt und zählt nicht gegen
-  `max_attempts`; ein `resume` setzt alle fort.
+- **Ctrl-C, `work pause`, `work cancel`:** the agents watch the same switch and end their attempts at
+  their next step. Such an attempt is journaled as interrupted and does not count against
+  `max_attempts`. If it had already succeeded and only its verification was stopped, the same applies
+  as for the wall-time budget. `work resume` continues the run, except after `work cancel`.
 
 `Decision::AtCapacity` hieß mit einem Worker „der Lauf steht" und pausierte ihn. Jetzt heißt es
 „gerade kann nichts Weiteres starten"; ob der Lauf steht, entscheidet der Koordinator daran, ob in

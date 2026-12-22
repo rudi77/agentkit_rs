@@ -197,3 +197,50 @@ fn coding_plugin_packs_installs_runs_and_switches_off() {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Descriptions come from the package: no control character reaches the
+/// terminal, and a line break in one does not start another entry.
+#[test]
+fn list_shows_descriptions_without_control_characters_or_extra_rows() {
+    let home = tmp("untrusted");
+    let skill = home.join("skills/demo");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: demo\u{1b}[1A\ndescription: Shows\u{1b}[2J\u{9b}text\n---\nBody\n",
+    )
+    .unwrap();
+    let plugin = home.join("plugins/tool");
+    std::fs::create_dir_all(plugin.join("commands")).unwrap();
+    std::fs::write(
+        plugin.join("plugin.json"),
+        r#"{"name": "tool", "version": "1\u001b[1A", "description": "Runs\u0007\nfake  entry"}"#,
+    )
+    .unwrap();
+    for (kind, shown) in [
+        ("skills", "demo [1A  Shows [2J text\n"),
+        ("plugins", "tool 1 [1A [an]  Runs  fake  entry\n"),
+    ] {
+        let o = agentkit(&home, &[kind, "list"]);
+        assert!(o.status.success(), "{}", stderr(&o));
+        assert!(stdout(&o).contains(shown), "{kind}: {:?}", stdout(&o));
+    }
+    std::fs::remove_dir_all(&home).ok();
+}
+
+/// `pack` writes the package file: its text stays as it is.
+#[test]
+fn pack_keeps_the_text_of_the_package() {
+    let dir = tmp("pack_raw");
+    let skill = dir.join("demo");
+    std::fs::create_dir_all(&skill).unwrap();
+    std::fs::write(
+        skill.join("SKILL.md"),
+        "---\nname: demo\ndescription: d\n---\na\u{7f}b\n",
+    )
+    .unwrap();
+    let o = agentkit(&dir, &["skills", "pack", dir.to_str().unwrap()]);
+    assert!(o.status.success(), "{}", stderr(&o));
+    assert!(stdout(&o).contains("a\u{7f}b"), "{:?}", stdout(&o));
+    std::fs::remove_dir_all(&dir).ok();
+}

@@ -92,10 +92,11 @@ Prebuilt release binaries (Linux, Windows, macOS) are attached to the GitHub rel
 
 ## 3. LLM-Zugang einrichten
 
-Ohne API-Key läuft ein eingebauter **Demo-Modus** (netzfrei, kleiner Werkzeugkasten) — gut zum
-Ausprobieren, aber nicht „intelligent“. Für echte Arbeit brauchst du **Azure OpenAI**,
-**OpenAI**, **Anthropic (Claude)** oder einen **lokalen OpenAI-kompatiblen Server**
-(Ollama, LM Studio, vLLM, llama.cpp, …). agentkit liest die Zugangsdaten aus **Umgebungsvariablen**:
+Without an API key, an interactive session runs in a built-in **demo mode** (offline, small toolbox).
+It is good for trying agentkit out, but it is not "intelligent". Headless runs need `--demo` for it
+(see "Provider-Wahl" below). For real work you need **Azure OpenAI**, **OpenAI**, **Anthropic
+(Claude)** or a **local OpenAI-compatible server** (Ollama, LM Studio, vLLM, llama.cpp, …). agentkit
+reads the credentials from **environment variables**:
 
 | Variable | Zweck |
 |---|---|
@@ -234,9 +235,12 @@ Check the output before sharing it.
 
 - `auto` (default): Azure if `AZURE_OPENAI_*` is set, else OpenAI or a local server
   (`OPENAI_API_KEY` **or** `OPENAI_BASE_URL` set), else Anthropic (`ANTHROPIC_API_KEY`), else demo.
-  An empty variable counts as not set. `agentkit work run` and `work resume` never fall back to
-  demo: without any provider they end with exit 3 unless demo is chosen explicitly (`--demo`, or
-  `demo` as the provider).
+  An empty variable counts as not set. Headless runs never fall back to demo: without any provider
+  they end with exit 3 unless demo is chosen explicitly (`--demo`, or `demo` as the provider). These
+  are `agentkit work run` and `work resume`, and a one-shot run with `-p`, `--each`, `--check`,
+  `--schema`, `--format json`, `--format stream-json`, `-q` or `-o`, or whose stdin or stdout is not
+  a terminal. A one-shot run at the
+  terminal, the REPL, the TUI, `acp` and `mcp-serve` keep the fallback.
 - `azure` / `openai` / `anthropic`: erzwingt den jeweiligen Pfad (`openai` deckt auch lokale Server ab).
 - `openai/responses`: der OpenAI-Pfad (dieselben `OPENAI_*`-Werte), fest auf der Responses API —
   wie `openai` mit `--wire-api responses`. `--wire-api chat` bzw. `OPENAI_WIRE_API=chat` dazu
@@ -510,7 +514,7 @@ Für zuverlässiges Verketten (`set -e` in Bash, `$LASTEXITCODE` in PowerShell):
 | `0` | Erfolg — Resultat auf stdout |
 | `1` | unerwarteter Laufzeitfehler |
 | `2` | Modell nicht erreichbar / Netz / Rate-Limit |
-| `3` | Kontext zu groß oder Prompt leer/ungültig |
+| `3` | context too large, prompt empty or invalid, or no provider set up for a headless run |
 | `4` | erzwungenes `--format json`/`--schema` trotz Retries nicht erzeugbar |
 | `124` | `--timeout` abgelaufen |
 | `130` | mit `Ctrl-C` abgebrochen |
@@ -1010,7 +1014,10 @@ cannot ask for approval. It runs only programs on the allow list unless you
 pass `-y` to approve all commands.
 
 A request line longer than 32 MiB gets the error `-32600` with the id `null`.
-The server skips that line and keeps serving.
+The server skips that line and keeps serving. If the knowledge graph cannot be
+opened when `agentkit` is called, that call returns an error and the server keeps
+serving. With `--expose-tools` the server also opens the graph once at its start and
+ends with exit 1 if that fails.
 
 #### Share a skill as a resource and a prompt
 
@@ -1954,7 +1961,10 @@ in einer Logdatei wären Steuerzeichen bloß Müll.
 so an escape sequence in a file, an answer or an agent name cannot clear the screen or
 change the window title. Only the display is filtered: the model gets the original text,
 and so do a pipe, the `-o` file, `/export FILE` and `--format stream-json`. The trace keeps
-the characters too, but shortens texts over 8,000 characters.
+the characters too, but shortens texts over 8,000 characters. The text output of
+`agentkit skills`, `agentkit plugins` and the listings of `agentkit work` (`status`, `list`,
+`items`, `events`, `watch`, the plan review of `run`) is filtered in a pipe as well, and a
+title or description always stays on one line; `--format json` and `pack` are not changed.
 
 Antworten werden im interaktiven REPL **als Markdown ausgezeichnet**: Überschriften fett
 (ohne die Rauten), Aufzählungen mit `•`, `**fett**` und `` `code` `` hervorgehoben,
@@ -2242,7 +2252,7 @@ Standard-Dateikodierung UTF-8, und `-Form` (Multipart-Upload) ist verfügbar.
 | 0 | Erfolg |
 | 1 | Laufzeitfehler; with `--patch` also: patch incomplete (binary or non-UTF-8 change omitted) |
 | 2 | API/Netz (Modell unerreichbar, Rate-Limit, Auth) |
-| 3 | Kontext zu groß / Prompt ungültig |
+| 3 | Context too large, prompt invalid, or no provider set up for a headless run |
 | 4 | `--format json`/`--schema` nicht erzeugbar |
 | 124 | `--timeout` abgelaufen |
 | 130 | mit Ctrl-C abgebrochen |

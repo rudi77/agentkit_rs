@@ -3,7 +3,7 @@
 use std::fs;
 use std::io::Write;
 
-use agentkit::{ExitCode, OutputFormat};
+use agentkit::{printable_line, ExitCode, OutputFormat};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
@@ -514,6 +514,7 @@ pub(super) fn cmd_add_items(args: &[String], out: &mut dyn Write, err: &mut dyn 
     // A finished run keeps its final status; new pending items would
     // contradict it.
     if matches!(status, RunStatus::Completed | RunStatus::Canceled) {
+        let run_id = printable_line(&run_id);
         let _ = writeln!(
             err,
             "[ERROR] Run '{run_id}' is already {}: items cannot be added to it.",
@@ -535,6 +536,7 @@ pub(super) fn cmd_add_items(args: &[String], out: &mut dyn Write, err: &mut dyn 
         return ExitCode::GeneralError;
     }
     let added = store.snapshot().items.len() - before.items.len();
+    let run_id = printable_line(&run_id);
     let _ = writeln!(out, "Added {added} item(s) to run '{run_id}'.");
     ExitCode::Success
 }

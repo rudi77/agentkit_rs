@@ -374,20 +374,21 @@ jobs:
           echo "$out" | grep -q -- "--upgrade" || { echo "FEHLER: kein --upgrade im Build"; exit 1; }
           echo "ok: Selbst-Update aktiv"
 
-      # Die schlanke Variante darf kein TUI enthalten — sonst wäre sie versehentlich
-      # doch die volle und der Zweck (kleines Automatisierungs-Binary) dahin. Ohne das
-      # Feature weist `--tui` sich selbst ab ("Dieses Build enthält kein TUI") und
-      # kehrt sofort zurück; die volle Variante würde hier ein UI starten und hängen,
-      # deshalb wird nur die cli-Variante geprüft.
-      - name: cli-Variante ist wirklich ohne TUI
+      # The slim variant must not contain a TUI, otherwise it would be the full one by
+      # accident and its purpose (a small binary for automation) gone. Without the
+      # feature, `--tui` is refused with exit 1 and the words "kein TUI"; the
+      # full variant would start a UI here and hang, so only the cli variant is checked.
+      - name: cli variant really has no TUI
         if: matrix.variant == 'cli'
         shell: bash
         run: |
           set -e
-          out="$(./staging/${{ matrix.asset }} --tui 2>&1 </dev/null)"
+          if out="$(./staging/${{ matrix.asset }} --tui 2>&1 </dev/null)"; then
+            echo "$out"; echo "ERROR: --tui exited with 0 in the cli variant"; exit 1
+          fi
           echo "$out"
-          echo "$out" | grep -q "kein TUI" || { echo "FEHLER: cli-Variante enthält doch ein TUI"; exit 1; }
-          echo "ok: cli-Variante weist --tui ab"
+          echo "$out" | grep -q "kein TUI" || { echo "ERROR: --tui failed for another reason than the missing TUI"; exit 1; }
+          echo "ok: cli variant refuses --tui"
 
       # Installierbare Skills und Plugins: auf JEDER Variante muss packen →
       # installieren → `agentkit run` gehen, in ein Wegwerf-AGENTKIT_HOME und
