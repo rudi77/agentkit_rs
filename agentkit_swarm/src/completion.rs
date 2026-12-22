@@ -13,7 +13,7 @@ use agentkit::{AgentEvent, EventBus, EventData};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Wann gilt der Schwarm als fertig?
@@ -329,7 +329,18 @@ fn message_seq(id: &str) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-pub(crate) fn completion_loop(rx: Receiver<SwarmMessage>, setup: CompletionSetup) {
+/// The loop of the completion actor.
+///
+/// `cutoff` is set when there is no time left for the vote window. It holds
+/// the sequence number of the last message that existed at that moment: the
+/// loop still takes those messages from its mailbox, ignores every later one
+/// (a withdrawal as well as an approval), completes the swarm if a proposal
+/// has its quorum, and ends either way.
+pub(crate) fn completion_loop_until(
+    rx: Receiver<SwarmMessage>,
+    setup: CompletionSetup,
+    cutoff: &OnceLock<u64>,
+) {
     let CompletionSetup {
         policy,
         stop,
@@ -354,16 +365,22 @@ pub(crate) fn completion_loop(rx: Receiver<SwarmMessage>, setup: CompletionSetup
         }
         // Empfangen und Entscheiden sind getrennt: die Frist muss auch dann
         // reifen, wenn KEINE Nachricht mehr kommt.
-        let eingang = match rx.recv_timeout(Duration::from_millis(100)) {
+        let hurry = cutoff.get().is_some();
+        let wait = Duration::from_millis(if hurry { 0 } else { 100 });
+        let eingang = match rx.recv_timeout(wait) {
             Ok(msg) => Some(msg),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return,
         };
+        // Read again: the cutoff may have been set while waiting. The first
+        // later message ends the round, so steady voting cannot prolong it.
+        let late = |msg: &SwarmMessage| cutoff.get().is_some_and(|&c| message_seq(&msg.id) > c);
+        let last_round = eingang.as_ref().map_or(hurry, late);
         // An expired vote window decides before anything that arrived after
         // its deadline: a late withdrawal must not undo a decision that was
         // already due. The late message is dropped like one after the decision.
         let window_expired = frist.is_some_and(|f| Instant::now() >= f);
-        if let Some(msg) = eingang.filter(|_| !window_expired) {
+        if let Some(msg) = eingang.filter(|_| !window_expired && !last_round) {
             match msg.kind {
                 MessageKind::Proposal => {
                     // Quorum 0 ist ohne Votes erfüllt — das Proposal schließt den
@@ -461,10 +478,10 @@ pub(crate) fn completion_loop(rx: Receiver<SwarmMessage>, setup: CompletionSetup
             }
         }
 
-        // Entscheiden, sobald die Frist abgelaufen ist ODER alle außer dem
-        // Vorschlagenden geantwortet haben — dann gibt es nichts mehr zu warten.
+        // Decide once the window has expired, everyone but the proposer has
+        // answered, or the caller cannot wait: nothing is left to wait for.
         let alle_da = waehler.len() + 1 >= member_count;
-        if frist.is_some_and(|f| alle_da || Instant::now() >= f) {
+        if frist.is_some_and(|f| alle_da || last_round || Instant::now() >= f) {
             let Some((_, sieger)) = proposals
                 .iter()
                 // Der bestunterstützte Vorschlag gewinnt, nicht der schnellste.
@@ -498,6 +515,9 @@ pub(crate) fn completion_loop(rx: Receiver<SwarmMessage>, setup: CompletionSetup
             });
             return;
         }
+        if last_round {
+            return;
+        }
     }
 }
 
@@ -506,6 +526,70 @@ mod tests {
     use super::*;
     use crate::message::Recipient;
     use std::sync::mpsc::sync_channel;
+
+    /// The loop without a cutoff.
+    fn completion_loop(rx: Receiver<SwarmMessage>, setup: CompletionSetup) {
+        completion_loop_until(rx, setup, &OnceLock::new());
+    }
+
+    /// Runs the loop on proposal `msg-1` of `a` and `votes`, with quorum 2 of
+    /// 4 members and the cutoff at `cutoff`. Returns the approvals it
+    /// completed the swarm with.
+    fn decide_at(votes: Vec<SwarmMessage>, cutoff: u64) -> Option<usize> {
+        let (tx, rx) = sync_channel(16);
+        tx.send(nachricht("msg-1", "a", MessageKind::Proposal, None))
+            .unwrap();
+        for vote in votes {
+            tx.send(vote).unwrap();
+        }
+        let bus = SwarmEventBus::new();
+        let events = bus.subscribe();
+        let setup = CompletionSetup {
+            policy: CompletionPolicy::Consensus {
+                required_approvals: 2,
+            },
+            stop: Arc::new(AtomicBool::new(false)),
+            swarm_bus: bus,
+            dead_letters: Arc::default(),
+            protokoll: Arc::default(),
+            vote_window: Duration::from_secs(60),
+            member_count: 4,
+        };
+        completion_loop_until(rx, setup, &OnceLock::from(cutoff));
+        events.try_iter().find_map(|event| match event {
+            SwarmEvent::SwarmCompleted {
+                reason: CompletionReason::Consensus { approvals, .. },
+            } => Some(approvals),
+            SwarmEvent::SwarmCompleted { reason } => panic!("unexpected reason {reason:?}"),
+            _ => None,
+        })
+    }
+
+    /// At the cutoff the loop does not wait for the window or for more votes,
+    /// but a proposal below its quorum still does not win.
+    #[test]
+    fn the_cutoff_completes_only_a_proposal_with_quorum() {
+        let approve = |id, from| vote(id, from, "msg-1", true);
+        assert_eq!(decide_at(vec![approve("msg-2", "b")], 9), None);
+        let both = vec![approve("msg-2", "b"), approve("msg-3", "c")];
+        assert_eq!(decide_at(both, 9), Some(2));
+    }
+
+    /// Votes after the cutoff change nothing, in either direction; one before
+    /// it still counts.
+    #[test]
+    fn votes_after_the_cutoff_change_nothing() {
+        let votes = |last| {
+            vec![
+                vote("msg-2", "b", "msg-1", true),
+                vote("msg-3", "c", "msg-1", true),
+                vote("msg-4", last, "msg-1", last == "d"),
+            ]
+        };
+        assert_eq!(decide_at(votes("c"), 3), Some(2), "late withdrawal");
+        assert_eq!(decide_at(votes("c"), 4), None, "withdrawal in time");
+        assert_eq!(decide_at(votes("d"), 2), None, "late second approval");
+    }
 
     fn nachricht(id: &str, from: &str, kind: MessageKind, bezug: Option<&str>) -> SwarmMessage {
         SwarmMessage {

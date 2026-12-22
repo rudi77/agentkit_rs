@@ -9,7 +9,7 @@
 use crate::actor_ref::AgentActorRef;
 use crate::agent_actor::{actor_loop, SwarmToolContext};
 use crate::completion::{
-    completion_loop, CompletionPolicy, CompletionReason, CompletionSetup, DeadLetter,
+    completion_loop_until, CompletionPolicy, CompletionReason, CompletionSetup, DeadLetter,
     MessageBudget, ProposalOutcome, SwarmResult, UsageBudget,
 };
 use crate::directory::PeerDirectory;
@@ -25,7 +25,7 @@ use agentkit::{new_cancel, Agent, Cancel, EventBus};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
@@ -148,11 +148,15 @@ impl SwarmBuilder {
     ///
     /// Reaching it ends `join()` with [`CompletionReason::TokenLimitReached`]
     /// like the runtime limit: running turns are cancelled, without the grace
-    /// period of a consensus. A consensus reached first keeps its reason; the
-    /// limit then only cuts the grace period short. The check runs on the
+    /// period of a consensus. Two cases end with
+    /// [`CompletionReason::Consensus`] instead: a proposal that has its quorum
+    /// when the limit is seen wins at once, without the rest of the
+    /// [`vote_window`](Self::vote_window), and a consensus reached before the
+    /// limit keeps its reason (the limit then only cuts the grace period
+    /// short). The check runs on the
     /// monitor's 100 ms tick and a call in flight still reports, so the swarm
-    /// may end somewhat above the limit. Like every other end, the limit is enforced while
-    /// [`join`](SwarmHandle::join) runs. A limit of 0 lets no member begin a
+    /// may end somewhat above the limit. Like every other end, the limit is
+    /// enforced while [`join`](SwarmHandle::join) runs. A limit of 0 lets no member begin a
     /// turn.
     pub fn max_tokens(mut self, limit: u64) -> Self {
         self.max_tokens = Some(limit);
@@ -164,8 +168,9 @@ impl SwarmBuilder {
     /// per agent step, so a provider that reports no usage is limited too.
     /// Reached when the finished calls make the limit, or when more calls
     /// have started than it allows. Ends `join()` with
-    /// [`CompletionReason::ModelCallLimitReached`]; otherwise like
-    /// [`max_tokens`](Self::max_tokens).
+    /// [`CompletionReason::ModelCallLimitReached`], or with
+    /// [`CompletionReason::Consensus`] if a proposal has its quorum by then;
+    /// otherwise like [`max_tokens`](Self::max_tokens).
     pub fn max_model_calls(mut self, limit: u64) -> Self {
         self.max_model_calls = Some(limit);
         self
@@ -357,15 +362,18 @@ impl Swarm {
                 }
             }
         }
+        let cutoff = Arc::new(OnceLock::new());
+        let completion_stop = Arc::new(AtomicBool::new(false));
         let completion_handle = {
-            let stop = stop.clone();
+            let cutoff = cutoff.clone();
+            let stop = completion_stop.clone();
             let swarm_bus = swarm_bus.clone();
             let dead_letters = dead_letters.clone();
             let proposals = proposals.clone();
             std::thread::Builder::new()
                 .name("swarm-completion".to_string())
                 .spawn(move || {
-                    completion_loop(
+                    completion_loop_until(
                         completion_rx,
                         CompletionSetup {
                             policy,
@@ -376,6 +384,7 @@ impl Swarm {
                             vote_window,
                             member_count: mitglieder,
                         },
+                        &cutoff,
                     )
                 })
         };
@@ -401,6 +410,8 @@ impl Swarm {
             refs,
             handles,
             completion_handle: Some(completion_handle),
+            cutoff,
+            completion_stop,
             stop,
             completed,
             cancels: ctxs.iter().map(|c| c.cancel.clone()).collect(),
@@ -427,6 +438,11 @@ pub struct SwarmHandle {
     /// `Option`, weil `shutdown` den Thread joint und der Typ ein `Drop` hat —
     /// aus einem Feld lässt sich dann nicht mehr herausbewegen.
     completion_handle: Option<JoinHandle<()>>,
+    /// Makes the completion actor decide at once, see [`completion_loop_until`].
+    cutoff: Arc<OnceLock<u64>>,
+    /// Ends the completion actor. Apart from `stop`, so it can still decide
+    /// after the members were stopped.
+    completion_stop: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     /// Siehe [`SwarmToolContext::completed`] — ab dem Abschluss werden keine
     /// fachlichen Nachrichten mehr zugestellt.
@@ -454,10 +470,8 @@ impl Drop for SwarmHandle {
     /// Stop-Flag und Abbruch genügen, den Rest erledigt der `recv_timeout`-Takt.
     /// Nach `join`/`stop` ist beides längst gesetzt, der Aufruf dann wirkungslos.
     fn drop(&mut self) {
-        self.stop.store(true, Ordering::SeqCst);
-        for cancel in &self.cancels {
-            cancel.store(true, Ordering::SeqCst);
-        }
+        self.stop_members();
+        self.completion_stop.store(true, Ordering::SeqCst);
     }
 }
 
@@ -579,6 +593,32 @@ impl SwarmHandle {
         }
     }
 
+    /// Stops the members: no new turn begins, running ones are cancelled
+    /// cooperatively. `stop` before the cancel flags, `actor_loop` relies on it.
+    fn stop_members(&self) {
+        self.stop.store(true, Ordering::SeqCst);
+        for cancel in &self.cancels {
+            cancel.store(true, Ordering::SeqCst);
+        }
+    }
+
+    /// At a usage limit: a proposal that has its quorum wins, without the rest
+    /// of the vote window. The step that reaches the limit is often the one
+    /// that proposes or votes, and the result would be lost.
+    ///
+    /// Freezing the votes takes no time, so the members are stopped at once
+    /// and nothing is spent while the completion actor decides. It has
+    /// published a consensus once it ends.
+    fn decide_at_usage_limit(&mut self, tally: &mut Tally) -> Option<CompletionReason> {
+        let _ = self.cutoff.set(self.msg_seq.load(Ordering::SeqCst));
+        self.completed.store(true, Ordering::SeqCst);
+        self.stop_members();
+        if let Some(handle) = self.completion_handle.take() {
+            let _ = handle.join();
+        }
+        self.events_rx.try_iter().find_map(|e| tally.count(e))
+    }
+
     /// The shared monitor loop of [`join`](Self::join) and
     /// [`join_with_cancel`](Self::join_with_cancel).
     fn monitor(mut self, cancel: Option<&Cancel>) -> SwarmResult {
@@ -591,13 +631,10 @@ impl SwarmHandle {
         let mut failed: Option<AgentId> = None;
         let reason = loop {
             if let Some(reason) = self.interruption(cancel) {
-                // A usage limit does not beat a consensus that is already in
-                // the queue: the step that reaches the limit is often the one
-                // that proposes or votes, and the result would be lost.
                 if reason.is_usage_limit() {
-                    let queued = self.events_rx.try_iter().find_map(|e| tally.count(e));
-                    if queued.is_some() {
-                        break queued;
+                    let consensus = self.decide_at_usage_limit(&mut tally);
+                    if consensus.is_some() {
+                        break consensus;
                     }
                 }
                 break Some(reason);
@@ -703,12 +740,9 @@ impl SwarmHandle {
         ) {
             reason = self.quiesce(&mut turns, laufend, cancel).or(reason);
         }
-        // 1. Stop-Flag — kein Actor beginnt einen neuen Turn.
-        self.stop.store(true, Ordering::SeqCst);
-        // 2. Laufende Turns kooperativ abbrechen.
-        for cancel in &self.cancels {
-            cancel.store(true, Ordering::SeqCst);
-        }
+        // 1. and 2. No new turn begins, running ones are cancelled.
+        self.stop_members();
+        self.completion_stop.store(true, Ordering::SeqCst);
         // 3. Best-Effort-Weckruf; volle Mailboxes deckt der recv_timeout-Takt ab.
         for actor_ref in self.refs.values() {
             actor_ref.try_command(AgentCommand::Shutdown);
@@ -765,6 +799,42 @@ mod tests {
     use agentkit::testing::FakeLlm;
     use agentkit::ToolRegistry;
     use serde_json::json;
+
+    /// At a usage limit nothing more may be spent while the completion actor
+    /// decides: the members are stopped before the monitor waits for it.
+    #[test]
+    fn a_usage_limit_stops_the_members_before_the_decision_is_awaited() {
+        let agent = Agent::builder(Arc::new(FakeLlm::new(vec![]))).build();
+        let mut handle = SwarmBuilder::new("limit")
+            .agent("worker", agent)
+            .max_tokens(0)
+            .build()
+            .unwrap()
+            .start()
+            .unwrap();
+        // In place of the completion actor: watches whether the stop arrives.
+        let (stop, cancel) = (handle.stop.clone(), handle.cancels[0].clone());
+        let (tx, seen) = std::sync::mpsc::channel();
+        handle.completion_stop.store(true, Ordering::SeqCst);
+        let watcher = std::thread::spawn(move || {
+            let deadline = Instant::now() + Duration::from_secs(5);
+            let stopped = || stop.load(Ordering::SeqCst) && cancel.load(Ordering::SeqCst);
+            while !stopped() && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            tx.send(stopped()).unwrap();
+        });
+        let real = handle.completion_handle.replace(watcher).unwrap();
+        real.join().unwrap();
+
+        let result = handle.join();
+
+        assert!(seen.recv().unwrap(), "the monitor waited before the stop");
+        assert_eq!(
+            result.reason,
+            CompletionReason::TokenLimitReached { used: 0, limit: 0 }
+        );
+    }
 
     #[test]
     fn actor_panic_is_detected_before_a_queued_completion() {
