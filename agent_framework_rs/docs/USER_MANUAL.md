@@ -1327,6 +1327,8 @@ you trust.
   The tool result carries a note, or agentkit warns on stderr for other events.
   Cancelling a pending prompt or pre-tool check prevents the prompt or call from proceeding.
 - Rejected prompts stay out of conversation history and the REPL history file.
+  The REPL writes an accepted prompt to that file before it calls the model, so a run
+  that is killed does not lose it.
   The TUI still displays submitted input and keeps it in its in-memory input history.
   `-p` reports the reason on stderr, ACP sends a message before returning `cancelled`,
   and `mcp-serve` includes the reason in the tool error. A failed or cancelled turn
