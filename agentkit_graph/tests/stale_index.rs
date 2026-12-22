@@ -144,6 +144,103 @@ fn promoting_a_claim_recorded_during_a_quarantine_removes_the_index() {
         .contains(&claim_id));
 }
 
+/// Another commit after the quarantine has written the index anew, with the
+/// name without the suffix.
+#[test]
+fn an_index_written_after_the_quarantine_is_removed_too() {
+    let bundle = Bundle::new("quarantine_index");
+    let access = GraphAccess::session("tester", "ws", "run-1");
+    learn_during_a_quarantine(&bundle, &access);
+    learn_about(&GraphStore::open(&bundle.0).unwrap(), &access, "Bar");
+    let index = "working/session-run-1/index.md";
+    assert!(bundle.read(index).contains("(foo.md)"));
+
+    // In one rewrite: the scope is emptied while `Foo` is still in `foo-e<n>.md`.
+    let store = GraphStore::open(&bundle.0).unwrap();
+    let snapshot = store.snapshot();
+    let vpn = snapshot.entities().find(|e| e.canonical_name == "VPN");
+    let vpn = vpn.unwrap().id.clone();
+    store
+        .rewrite(|state, revision| agentkit_graph::maintain::forget_entity(state, &vpn, revision))
+        .unwrap();
+
+    assert!(!bundle.exists(index));
+}
+
+/// The user has moved the graph's document and put an own file in the scope
+/// under the name it has now. Neither a promotion nor a deletion touches it.
+#[test]
+fn a_moved_document_costs_no_personal_file_of_the_same_name() {
+    for promote in [true, false] {
+        let bundle = Bundle::new(&format!("moved_{promote}"));
+        let access = GraphAccess::session("tester", "ws", "run-1");
+        let store = GraphStore::open(&bundle.0).unwrap();
+        let claim_id = learn_about(&store, &access, "Foo");
+        drop(store);
+        let scope = bundle.0.join("working/session-run-1");
+        std::fs::create_dir(scope.join("archive")).unwrap();
+        std::fs::rename(scope.join("foo.md"), scope.join("archive/notes.md")).unwrap();
+        std::fs::write(scope.join("notes.md"), "# Personal\n").unwrap();
+
+        let store = GraphStore::open(&bundle.0).unwrap();
+        if promote {
+            store
+                .submit(GraphWriteCommand::PromoteClaim { claim_id }, &access)
+                .unwrap();
+        } else {
+            forget(&store, &claim_id);
+        }
+
+        let text = bundle.read("working/session-run-1/notes.md");
+        assert_eq!(text, "# Personal\n");
+    }
+}
+
+/// A document the user has renamed, with its link in the index: the index is
+/// edited by hand and stays.
+#[test]
+fn a_renamed_document_with_an_edited_index_keeps_the_index() {
+    let bundle = Bundle::new("renamed");
+    let access = GraphAccess::session("tester", "ws", "run-1");
+    let claim = learn_about(&GraphStore::open(&bundle.0).unwrap(), &access, "Foo");
+    let scope = bundle.0.join("working/session-run-1");
+    std::fs::rename(scope.join("foo.md"), scope.join("personal.md")).unwrap();
+    let index = "working/session-run-1/index.md";
+    let text = bundle.read(index).replace("(foo.md)", "(personal.md)");
+    std::fs::write(bundle.0.join(index), &text).unwrap();
+
+    forget(&GraphStore::open(&bundle.0).unwrap(), &claim);
+
+    assert_eq!(bundle.read(index), text);
+}
+
+/// A pipe at the free name is never opened: reading it would block for ever,
+/// with the commit lock held.
+#[cfg(unix)]
+#[test]
+fn a_pipe_at_the_free_name_blocks_nothing() {
+    for promote in [true, false] {
+        let bundle = Bundle::new(&format!("pipe_{promote}"));
+        let access = GraphAccess::session("tester", "ws", "run-1");
+        let claim_id = learn_during_a_quarantine(&bundle, &access);
+        let pipe = bundle.0.join("working/session-run-1/foo.md");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+
+        let store = GraphStore::open(&bundle.0).unwrap();
+        if promote {
+            store
+                .submit(GraphWriteCommand::PromoteClaim { claim_id }, &access)
+                .unwrap();
+        } else {
+            forget(&store, &claim_id);
+        }
+
+        assert!(!bundle.exists("working/session-run-1/index.md"));
+        assert!(std::fs::symlink_metadata(&pipe).is_ok());
+    }
+}
+
 /// The user's own lines keep the index also after a quarantine.
 #[test]
 fn an_index_changed_by_the_user_stays_after_a_quarantine() {
