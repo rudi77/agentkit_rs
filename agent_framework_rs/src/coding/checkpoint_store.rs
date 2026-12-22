@@ -1067,6 +1067,41 @@ mod tests {
         }
     }
 
+    /// The hooks of a tool that joins through `apply_hooks` belong to the
+    /// edits they rework too. What the tool itself changes does not.
+    #[test]
+    fn hooks_of_other_tools_keep_earlier_edits_undoable() {
+        for by_tool in [false, true] {
+            let d = dirs(&format!("other_tool_{by_tool}"));
+            let file = d.ws.join("a.txt");
+            std::fs::write(&file, "old").unwrap();
+            let hooks = json!({"post_tool": [
+                {"matcher": "graph_add", "command": "echo formatted > a.txt"}
+            ]});
+            let ct = persisted(&d).with_hooks(crate::Hooks::from_json(&hooks.to_string()).unwrap());
+            let mut reg = crate::ToolRegistry::new();
+            ct.register(&mut reg, None);
+            let before = reg.names();
+            let target = file.clone();
+            reg.add("graph_add", "", json!({}), move |_| {
+                if by_tool {
+                    std::fs::write(&target, "by the tool").unwrap();
+                }
+                Ok("added".to_string())
+            });
+            ct.apply_hooks(&mut reg, &before);
+
+            reg.call("write_file", json!({"path": "a.txt", "content": "new"}))
+                .unwrap();
+            reg.call("graph_add", json!({})).unwrap();
+            assert!(std::fs::read(&file).unwrap() != b"new", "the hook ran");
+            let message = ct.undo_last().unwrap();
+            assert_eq!(message.contains("changed since"), by_tool, "{message}");
+            assert_eq!(ct.checkpoint_count(), usize::from(by_tool));
+            assert_eq!(std::fs::read(&file).unwrap() == b"old", !by_tool);
+        }
+    }
+
     /// Another call edits the file while the hooks of this one run: what is
     /// there afterwards belongs to the other call's entry.
     #[test]

@@ -804,9 +804,11 @@ impl CodingTools {
     }
 
     /// This instance's hooks, bound to its workspace: for the MCP hub and
-    /// the agent's own events, which do not know the workspace.
+    /// the agent's own events, which do not know the workspace. Files that
+    /// their `post_tool` hooks rework stay undoable, as with the coding tools.
     pub fn workspace_hooks(&self) -> crate::hooks::WorkspaceHooks {
         crate::hooks::WorkspaceHooks::new(self.hooks.clone(), &self.inner.workspace)
+            .observed(self.post_observer())
     }
 
     /// Wraps every tool in `registry` that is not in `before` in this
@@ -2013,6 +2015,12 @@ impl CodingTools {
         }
     }
 
+    /// [`Self::observe_post_hooks`] for the hooks of any tool.
+    fn post_observer(&self) -> PostObserver {
+        let me = self.clone();
+        Arc::new(move || me.observe_post_hooks())
+    }
+
     /// For [`crate::hooks::Hooks::wrap_observed`]: a `post_tool` hook such as a
     /// formatter belongs to the edits it reworks, also when it runs over the
     /// whole project. Notes which files are still as recorded right before
@@ -2580,8 +2588,7 @@ Verhalten herstellt."
             }
             if !self.hooks.is_empty() {
                 let (hooks, ws, run) = (&self.hooks, &self.inner.workspace, self.run.clone());
-                let me = self.clone();
-                let observe: PostObserver = Arc::new(move || me.observe_post_hooks());
+                let observe = self.post_observer();
                 registry.wrap(&name, |f| {
                     hooks.wrap_observed(&name, f, ws, run, Some(observe))
                 });
