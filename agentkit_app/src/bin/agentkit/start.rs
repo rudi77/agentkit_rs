@@ -33,6 +33,32 @@ pub(super) fn graph_oeffnen_oder_beenden(
     })
 }
 
+/// Decides once per process whether this run registers the `swarm` tool, and
+/// loads its limits. A limit that cannot be used ends the process (exit 3, like
+/// a wrong option value) instead of running without it, so this must run before
+/// session hooks, a workspace copy or a server exist. The decision is fixed in
+/// `args`: a later edit of config.json can neither switch the tool on without
+/// its limits nor stop a running server.
+pub(super) fn resolve_swarm(args: &mut Args) {
+    // The provider check needs the model, e.g. the Azure deployment.
+    super::apply_model_override(args);
+    // The TUI has no tool selection; it always builds the full set.
+    let selected = args.tui
+        || args.tools.as_deref().map_or(true, |list| {
+            agentkit::parse_tools_field(Some(list))
+                .is_some_and(|names| names.iter().any(|n| n == "swarm"))
+        });
+    let registered =
+        selected && super::aufbau::swarm_active(args) && !super::aufbau::selects_demo(args);
+    args.swarm = Some(registered);
+    if registered {
+        args.swarm_limits = agentkit_app::configured_swarm_limits().unwrap_or_else(|e| {
+            eprintln!("[ERROR] {e}");
+            std::process::exit(agentkit::ExitCode::ContextError.code());
+        });
+    }
+}
+
 /// `--graph` in einem Build ohne Feature `graph`: Warnung statt Abbruch.
 #[cfg(not(feature = "graph"))]
 pub(super) fn warne_graph_ohne_feature() {

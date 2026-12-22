@@ -232,27 +232,32 @@ since [#284](https://github.com/rudi77/agentkit_rs/issues/284) the optional `max
 `max_model_calls` and `max_tool_calls` (`create`/`budget --max-tokens N --max-model-calls N
 --max-tool-calls N`; a journal without them reads as "no limit").
 
-- **What counts.** The runner sums the `token_usage` events of each attempt — one event per model
-  call, streamed or `complete()` (compaction, fact extraction) — and counts its `tool_call`
-  events, whatever their `source`. The executor runs every strategy on an event bus, so the events
-  of helper agents (`task` tool) reach the runner and count too. `max_tokens` counts input plus
-  output tokens; cached input tokens count in full, because they are part of `input_tokens`. A
-  model call is one `token_usage` event, but at least one per agent step: a provider that reports
-  no usage still counts its model calls (one per step), though no tokens.
-- **Where it is kept.** An attempt's usage (tokens, model calls, tool calls) is journaled once, as
-  `AttemptUsageRecorded` as soon as its agent ends, before the lease check, the verification and
-  the outcome, and only when it is not zero. A separate event instead of new fields on
-  `AttemptFinished`: that event is written in several places (recovery, verification,
-  integration) that have no usage, and only after a verification that can take long. Failed and
-  interrupted attempts count: their tokens were spent. If writing the usage fails, the run notes
-  it and still records the outcome. An attempt whose process died while its agent was still
-  working counts nothing — its usage was never journaled.
+- **What counts.** The runner sums the tokens of each attempt from the `token_usage` events and counts
+  its `tool_call` events, whatever their `source`. The executor runs every strategy on an event bus,
+  so the events of helper agents (`task` tool) reach the runner and count too, and so do those of
+  every peer review. `max_tokens` counts input plus output tokens; cached input tokens count in full,
+  because they are part of `input_tokens`.
+- **Model calls** (`agentkit::ModelCallCount`). A streamed call is one `token_usage` event, but at
+  least one per agent step. A `complete()` call (compaction, fact extraction) is counted from its
+  `model_call` record. So a provider that reports no usage, and emits no `token_usage`, still counts
+  its calls, though no tokens. A step that was stopped before its request went out counts nothing.
+- **Where it is kept.** The usage (tokens, model calls, tool calls) is journaled as
+  `AttemptUsageRecorded`: once as soon as the attempt's agent ends, before the lease check, the
+  verification and the outcome, and once after every peer review, whatever its verdict, also when it
+  was stopped or failed. The entries of an attempt add up, zero is not written, and a review can use
+  up the budget. A separate event instead of new fields on `AttemptFinished`: that event is written in
+  several places (recovery, verification, integration) that have no usage, and only after a
+  verification that can take long. Failed and interrupted attempts count: their tokens were spent. If
+  writing the usage fails, the run notes it and still records the outcome. An attempt whose process
+  died while its agent was still working counts nothing: its usage was never journaled.
 - **Per project, checked between attempts.** The limits count all attempts of the project
   (`WorkState::usage_totals`) and are checked in `scheduler::decide` right after the wall time,
   before an item is chosen: `used >= limit` pauses the run with `BudgetExceeded`, like the wall
   time. The runner checks them once more under the journal's writer lock when it claims the
-  item, because a parallel attempt may journal usage in between. An attempt already running is not stopped, so a run may end above a limit by the usage of
-  its last attempts (with `--parallel N`, of up to N). A limit of 0 lets no attempt start. The
+  item, because a parallel attempt may journal usage in between. A single-agent attempt already
+  running is not stopped (a swarm item is, see "The rest of the token and model-call budget" below),
+  so a run may end above a limit by the usage of its last attempts (with `--parallel N`, of up to
+  N). A limit of 0 lets no attempt start. The
   way out is the same as for the wall time: `agentkit work budget <projekt-id> --max-tokens N`,
   then `agentkit work run` again.
 - **No cost limit (`max_cost`).** A monetary limit needs a price source and an accounting policy
@@ -818,6 +823,17 @@ not as a crash. Without a wall-time budget this uses up one of the `max_attempts
 of the run is up as well, the runner has set the stop switch (see "Wall-time budget" under the
 parallel workers), and the attempt counts as interrupted.
 
+**The rest of the token and model-call budget limits a swarm as well.** `SwarmWorkExecutor` passes
+what is left of `max_tokens` and `max_model_calls` (`WorkState::remaining_usage`, read from the
+store when the attempt starts) to the swarm, which stops its members once it is used up instead of
+only after the attempt. It can end above the limit by the calls in flight and by those that start and
+finish between two checks of its monitor (every 100 ms). A proposal that has its quorum or a result a
+member has already submitted is kept. Otherwise the attempt ends like one at its step limit and uses
+up one of the `max_attempts`; the swarm's own result in the trace names the usage limit. If the rest
+is already 0, because a parallel attempt used it up after the claim, no member begins a turn, and the
+item is released without counting the attempt. With `--parallel N` the usage of attempts still
+running is not subtracted, because it is journaled only when they end.
+
 ## Git-Isolation (Phase 7)
 
 Unter `--git-isolation` bekommt jedes schreibende Work Item einen eigenen Git-Branch UND einen
@@ -1281,12 +1297,15 @@ script:
   it would have, and `work status` shows how. A runner killed without cleanup leaves `work.control`
   next to its stale `work.lock`, and `pause`/`cancel` cannot tell that from a live runner (there
   is no reliable cross-platform "is this PID alive" check, see `--force`): they report the request
-  with exit 0, and their message says what to do if the process is gone. A running
-  automated verification command is ended with its child processes and gets no verdict, whatever its
-  exit code. After a pause or Ctrl-C the item waits, and the next `work run` releases it for a new
-  attempt without counting the stopped one; after a cancel it is canceled for good. The stop switch
-  does not interrupt a shell approval prompt: in a run without `-y` it waits for its answer in the
-  run's own terminal.
+  with exit 0, and their message says what to do if the process is gone.
+- **Pending approvals.** In a run without `-y`, stopping the run with `work pause`, `work cancel`
+  or Ctrl-C dismisses an unanswered shell prompt and prevents the command from running. If the
+  prompt was for a verification command set by an agent, the runner interrupts the attempt so
+  the item cannot complete without its check.
+- **Running verification commands.** A stop ends the command and its child processes. The runner
+  records no verdict, regardless of the exit code. After a pause or Ctrl-C the item waits until
+  the next `work run` releases it for a new attempt. The stopped attempt does not count against
+  `max_attempts`. A cancel permanently cancels the item.
 
 ## Journal format and migration (#303)
 
@@ -1380,9 +1399,9 @@ exec agentkit work run "$id" -y --provider openai </dev/null
   `work budget` later).
 - **The budget is not a hard time limit.** When `--max-wall-time` runs out, running attempts are
   stopped like with Ctrl-C: at the next step or output chunk of the agent. A model call that hangs
-  without any output, or an approval prompt, only ends by itself. `--max-steps` bounds the steps of
-  one attempt, not the length of a single call. Keep a generous time limit at the scheduler as a
-  backstop; each recipe below shows one.
+  without any output can still delay shutdown. `--max-steps` limits how many steps an attempt
+  can take. A single call can still take arbitrarily long, so set a generous time limit in the
+  scheduler as a backstop. Each recipe below shows one.
 - **Name the provider.** Pass `--provider <name>` (or set `AGENTKIT_PROVIDER`). The default `auto`
   takes the first provider that is set up, so another key in the account can change which one works.
   A named provider that is not set up, and `auto` without any provider, stop the run with exit code

@@ -29,7 +29,7 @@ use crate::error::WorkError;
 use crate::event::{WorkEvent, AUTOMATED_TESTS_BY, COMPOSITE_BY, PEER_REVIEW_BY};
 use crate::executor::{
     artifact_path_below, parse_peer_verdict, AgentExecutor, AgentWorkPackage, PeerReviewRequest,
-    PeerVerdict,
+    PeerVerdict, APPROVAL_STOPPED,
 };
 use crate::graph::GraphGateway;
 use crate::model::{
@@ -143,6 +143,10 @@ enum AttemptOutcome {
     /// Rückgabewert selbst — andere, unabhängige Items dürfen währenddessen
     /// weiterlaufen.
     AwaitingVerification,
+    /// The attempt could not begin because the project's usage budget was used
+    /// up in the meantime. Released without counting; unlike `Interrupted`
+    /// nobody stopped the run.
+    Released,
 }
 
 /// Legt das Planungs-Item an, wenn der Lauf noch kein einziges Item hat. Gibt
@@ -472,6 +476,7 @@ pub fn run_to_completion(
                             // ob andere Items noch vorankommen oder der Lauf
                             // auf die Freigabe wartet.
                             Ok(AttemptOutcome::FailedRetryable)
+                            | Ok(AttemptOutcome::Released)
                             | Ok(AttemptOutcome::AwaitingVerification) => {}
                             Ok(AttemptOutcome::Interrupted) => {
                                 stop.record(StopReason::Canceled(
@@ -1675,6 +1680,8 @@ struct ExecutedAttempt {
     result: AttemptResult,
     steps: u32,
     tool_calls: u32,
+    /// Whether the attempt made any model call.
+    called_model: bool,
 }
 
 enum AttemptResult {
@@ -1850,6 +1857,7 @@ fn execute_attempt(
                 result: AttemptResult::MergeConflict(reason),
                 steps: 0,
                 tool_calls: 0,
+                called_model: false,
             });
         }
     };
@@ -1886,7 +1894,7 @@ fn execute_attempt(
 
     let mut steps: u32 = 0;
     let mut tool_calls: u32 = 0;
-    let mut usage = AttemptUsage::default();
+    let mut usage = UsageCounter::default();
     let mut literal_cancel = false;
     let mut last_renew_ms = claim.claimed_at_ms;
     let mut lease_error: Option<WorkError> = None;
@@ -1897,14 +1905,10 @@ fn execute_attempt(
 
     let response = {
         let mut on_event = |ev: &AgentEvent| {
+            usage.observe(ev);
             match ev.etype {
                 agentkit::STEP => steps += 1,
                 agentkit::TOOL_CALL => tool_calls += 1,
-                agentkit::TOKEN_USAGE => {
-                    if let EventData::TokenUsage(u) = &ev.data {
-                        usage.add_call(u);
-                    }
-                }
                 // A real stop emits CANCELLED without a root FINAL. Ignore
                 // phase and helper answers, which belong to other sources.
                 agentkit::FINAL if ev.source.is_empty() => {
@@ -1934,28 +1938,12 @@ fn execute_attempt(
         executor.execute(&pkg, ctx, store.clone(), &mut on_event)
     };
 
-    // The usage is journaled as soon as the agent ends, before anything else
-    // can fail (lease error, verification, the outcome itself): spent tokens
-    // count against the budget whatever the outcome, also those of a failed
-    // or interrupted attempt. A step is at least one model call, so a
-    // provider that reports no usage still counts its calls.
-    usage.model_calls = usage.model_calls.max(u64::from(steps));
-    usage.tool_calls = u64::from(tool_calls);
-    if !usage.is_empty() {
-        let recorded = store.submit(WorkEvent::AttemptUsageRecorded {
-            attempt: attempt_id.clone(),
-            usage,
-            at_ms: now_ms(),
-        });
-        // Accounting must not cost the outcome: a failed write is reported,
-        // and the attempt is still recorded.
-        if let Err(e) = recorded {
-            on_progress(WorkProgress::Note(format!(
-                "Item '{item_id}': usage of attempt '{attempt_id}' not journaled ({e}); \
-                 it does not count against the budget."
-            )));
-        }
-    }
+    // Journaled as soon as the agent ends, before anything else can fail
+    // (lease error, verification, the outcome itself): spent tokens count
+    // against the budget whatever the outcome, also those of a failed or
+    // interrupted attempt.
+    let usage = usage.finish();
+    journal_usage(store, item_id, attempt_id, usage, on_progress);
 
     // Ein Fehler beim Lease-Verlängern darf nicht stillschweigend verschwinden
     // — er hätte den Versuch aber auch nicht abbrechen dürfen (das Modell
@@ -1978,7 +1966,66 @@ fn execute_attempt(
         },
         steps,
         tool_calls,
+        called_model: usage.model_calls > 0,
     })
+}
+
+/// Sums the usage of one agent run (the author's or a peer reviewer's) from
+/// its events, helpers included.
+#[derive(Default)]
+struct UsageCounter {
+    usage: AttemptUsage,
+    model_calls: agentkit::ModelCallCount,
+}
+
+impl UsageCounter {
+    fn observe(&mut self, event: &AgentEvent) {
+        self.model_calls.observe(event);
+        match &event.data {
+            EventData::TokenUsage(usage) => self.usage.add_tokens(usage),
+            EventData::ToolCall { .. } => self.usage.tool_calls += 1,
+            _ => {}
+        }
+    }
+
+    fn finish(self) -> AttemptUsage {
+        AttemptUsage {
+            model_calls: self.model_calls.calls(0),
+            ..self.usage
+        }
+    }
+}
+
+/// Whether the project has used up one of its usage limits.
+fn usage_limit_reached(store: &WorkStore) -> bool {
+    let state = store.snapshot();
+    let budget = state.project.as_ref().map(|p| &p.budget);
+    budget.is_some_and(|budget| scheduler::usage_limit_reached(&state, budget).is_some())
+}
+
+/// Adds `usage` to what the journal holds for the attempt. Accounting must
+/// not cost the outcome: a failed write is reported, and the attempt goes on.
+fn journal_usage(
+    store: &WorkStore,
+    item_id: &str,
+    attempt_id: &str,
+    usage: AttemptUsage,
+    on_progress: &mut dyn FnMut(WorkProgress),
+) {
+    if usage.is_empty() {
+        return;
+    }
+    let recorded = store.submit(WorkEvent::AttemptUsageRecorded {
+        attempt: attempt_id.to_string(),
+        usage,
+        at_ms: now_ms(),
+    });
+    if let Err(e) = recorded {
+        on_progress(WorkProgress::Note(format!(
+            "Item '{item_id}': usage of attempt '{attempt_id}' not journaled ({e}); \
+             it does not count against the budget."
+        )));
+    }
 }
 
 /// The artifact directory of an attempt, as its `work_artifact` tool gets it
@@ -2024,6 +2071,7 @@ fn record_attempt(
         result,
         steps,
         tool_calls,
+        called_model,
     } = executed;
     let item_id = &claim.item_id;
     let attempt_id = &claim.attempt_id;
@@ -2048,8 +2096,19 @@ fn record_attempt(
     // still delivered is kept.
     let outcome = match result {
         result if stop.is_set() && !result.is_usable() => {
-            record_interrupted(store, meta, on_progress)?;
+            record_interrupted(store, meta, stop.reason(), on_progress)?;
             AttemptOutcome::Interrupted
+        }
+        // A parallel attempt used up the budget after this one was claimed,
+        // and an executor that enforces the rest itself (a swarm) let nobody
+        // begin. Nothing was tried, so nothing failed: `decide` pauses the
+        // run, and the item waits for a higher budget.
+        AttemptResult::Finished { .. }
+            if !called_model && !result.is_usable() && usage_limit_reached(store) =>
+        {
+            let reason = "attempt not begun: the usage budget of the project is used up";
+            record_interrupted(store, meta, reason, on_progress)?;
+            AttemptOutcome::Released
         }
         // Derselbe Ausgang wie beim Integrations-Item
         // (`FailureKind::MergeConflict`), nur früher.
@@ -2115,7 +2174,7 @@ fn record_attempt(
                 // A submission wins over any sentinel, even on the last step.
                 // Keep bare cancellation sentinels for executors without events.
                 None if answer == "(abgebrochen)" && !literal_cancel => {
-                    record_interrupted(store, meta, on_progress)?;
+                    record_interrupted(store, meta, stop.reason(), on_progress)?;
                     AttemptOutcome::Interrupted
                 }
                 None if answer == "(max_steps erreicht)" => {
@@ -2221,7 +2280,7 @@ fn record_attempt(
     // sich damit den Checkout und behält seine Build-Zwischenstände.
     let retry_expected = matches!(
         outcome,
-        AttemptOutcome::FailedRetryable | AttemptOutcome::Interrupted
+        AttemptOutcome::FailedRetryable | AttemptOutcome::Interrupted | AttemptOutcome::Released
     );
     if !retry_expected {
         if let Err(e) = git.release() {
@@ -2294,21 +2353,31 @@ fn record_success(
     // damit im Journal, nicht nur auf stderr. The same holds for every
     // command inside a `Composite`: one refused command skips the whole
     // verification, as for a single `AutomatedTests`.
-    let skipped = if store.snapshot().is_agent_added(&meta.item_id) {
+    let refused = if store.snapshot().is_agent_added(&meta.item_id) {
         policy.sync_checks().iter().find_map(|check| match check {
             VerificationPolicy::AutomatedTests { command } => {
-                executor.approve_verify_command(command).err().map(|grund| {
-                    format!(
-                        "Prüfkommando '{command}' NICHT ausgeführt ({grund}) — Item ohne \
-                         maschinelle Prüfung abgeschlossen."
-                    )
-                })
+                let refusal = executor.approve_verify_command(command).err();
+                refusal.map(|reason| (command, reason))
             }
             _ => None,
         })
     } else {
         None
     };
+    // A stop ends a waiting approval as a refusal. That is not the operator's
+    // answer, so the item must not close without its verification: the attempt
+    // counts as interrupted and costs none.
+    if matches!(&refused, Some((_, reason)) if reason == APPROVAL_STOPPED) {
+        let reason = meta.stop.reason();
+        record_interrupted(store, meta, reason, on_progress)?;
+        return Ok(AttemptOutcome::Interrupted);
+    }
+    let skipped = refused.map(|(command, reason)| {
+        format!(
+            "Prüfkommando '{command}' NICHT ausgeführt ({reason}) — Item ohne \
+             maschinelle Prüfung abgeschlossen."
+        )
+    });
     let policy = match &skipped {
         Some(note) => {
             summary.push_str("\n\n");
@@ -2564,7 +2633,7 @@ fn run_sync_check(
 ///
 /// The reviewer's events reach `on_progress` as `WorkProgress::Agent` of the
 /// attempt, with the source `peer-review`, so trace and `--steps` show them
-/// apart from the author's.
+/// apart from the author's. The review's usage is added to the attempt's.
 fn run_peer_review(
     store: &Arc<WorkStore>,
     meta: &AttemptOutcomeMeta<'_>,
@@ -2585,7 +2654,9 @@ fn run_peer_review(
     // Same reading as for the author's attempt (`execute_attempt`): a root
     // FINAL "(abgebrochen)" is a literal model answer, not a stop.
     let mut literal_cancel = false;
+    let mut usage = UsageCounter::default();
     let mut on_event = |ev: &AgentEvent| {
+        usage.observe(ev);
         if ev.etype == agentkit::FINAL && ev.source.is_empty() {
             literal_cancel = ev.text() == Some("(abgebrochen)");
         }
@@ -2603,7 +2674,16 @@ fn run_peer_review(
             },
         });
     };
-    let answer = executor.peer_review(&req, &mut on_event).map_err(|e| {
+    let answer = executor.peer_review(&req, &mut on_event);
+    // Counts against the budget whatever the verdict, also without one.
+    journal_usage(
+        store,
+        &meta.item_id,
+        &meta.attempt_id,
+        usage.finish(),
+        on_progress,
+    );
+    let answer = answer.map_err(|e| {
         WorkError::Invalid(format!(
             "peer review of item '{}' could not run: {e}",
             meta.item_id
@@ -3186,6 +3266,7 @@ fn record_failure(
 fn record_interrupted(
     store: &Arc<WorkStore>,
     meta: AttemptOutcomeMeta<'_>,
+    reason: &str,
     on_progress: &mut dyn FnMut(WorkProgress),
 ) -> Result<(), WorkError> {
     crate::recovery::interrupt_attempt(
@@ -3195,7 +3276,7 @@ fn record_interrupted(
             attempt_id: &meta.attempt_id,
             steps: meta.steps,
             tool_calls: meta.tool_calls,
-            failure_message: meta.stop.reason().to_string(),
+            failure_message: reason.to_string(),
             release_reason: "Versuch abgebrochen — Item für einen neuen Versuch freigegeben"
                 .to_string(),
             at_ms: meta.at_ms,

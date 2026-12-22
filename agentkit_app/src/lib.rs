@@ -41,16 +41,69 @@ pub mod work_swarm;
 #[cfg(feature = "work")]
 pub use work_swarm::{DispatchingExecutor, SwarmWorkExecutor};
 
-/// Ein Ja/Nein-Schalter aus `<config_dir>/config.json` — `None`, wenn er dort
-/// nicht steht (oder kein Wahrheitswert ist). Für die Schalter, die ein
-/// Verhalten dauerhaft an- oder abstellen: `"graph"`, `"ctx"`,
-/// `"graph_consolidate"`, `"swarm"`.
+/// `<config_dir>/config.json` as JSON; `None` when it is missing or broken
+/// (`agentkit::config::load_user_config` already warns about the latter).
+fn user_config() -> Option<serde_json::Value> {
+    let text = std::fs::read_to_string(agentkit::config::config_path()?).ok()?;
+    serde_json::from_str(&text).ok()
+}
+
+/// A yes/no switch from `<config_dir>/config.json`, `None` when it is not there
+/// (or not a boolean). For the switches that turn a behaviour on or off for
+/// good: `"graph"`, `"ctx"`, `"graph_consolidate"`, `"swarm"`.
 pub fn config_bool(key: &str) -> Option<bool> {
-    agentkit::config::config_path()
-        .and_then(|path| std::fs::read_to_string(path).ok())
-        .and_then(|text| serde_json::from_str::<serde_json::Value>(&text).ok())?
-        .get(key)?
-        .as_bool()
+    user_config()?.get(key)?.as_bool()
+}
+
+/// The limits of the `swarm` tool: the defaults plus `"swarm_max_tokens"` and
+/// `"swarm_max_model_calls"` from `<config_dir>/config.json`. A file that
+/// exists but cannot be read or parsed is an error: whether it sets a limit is
+/// then unknown, and the swarm must not run without one by accident.
+pub fn configured_swarm_limits() -> Result<SwarmLimits, String> {
+    match agentkit::config::config_path() {
+        Some(path) => swarm_limits_in(&path),
+        None => Ok(SwarmLimits::default()),
+    }
+}
+
+fn swarm_limits_in(path: &std::path::Path) -> Result<SwarmLimits, String> {
+    let unusable = |why: String| {
+        format!(
+            "the limits of the swarm tool cannot be read from {}: {why}",
+            path.display()
+        )
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(SwarmLimits::default()),
+        Err(e) => return Err(unusable(e.to_string())),
+    };
+    let cfg: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| unusable(format!("not valid JSON: {e}")))?;
+    if !cfg.is_object() {
+        return Err(unusable("not a JSON object".to_string()));
+    }
+    swarm_limits_from(&cfg)
+}
+
+/// A wrong value is an error, not a warning: the user would otherwise believe
+/// in a limit that does not exist. That includes 0, which would let no member
+/// begin a turn; `"swarm": false` is the way to switch the tool off.
+fn swarm_limits_from(cfg: &serde_json::Value) -> Result<SwarmLimits, String> {
+    let limit = |key: &str| match cfg.get(key) {
+        None => Ok(None),
+        Some(v) => match v.as_u64() {
+            Some(n) if n > 0 => Ok(Some(n)),
+            _ => Err(format!(
+                "\"{key}\" in config.json must be a whole number above 0, not {v}"
+            )),
+        },
+    };
+    Ok(SwarmLimits {
+        max_tokens: limit("swarm_max_tokens")?,
+        max_model_calls: limit("swarm_max_model_calls")?,
+        ..SwarmLimits::default()
+    })
 }
 
 /// Ist das `swarm`-Tool in diesem Lauf an? Es ist Opt-in: sein Schema und
@@ -70,7 +123,7 @@ pub fn swarm_enabled(flag: Option<bool>) -> bool {
 /// und den geteilten MCP-Hub. Die Schwarm-Mitglieder sind damit im selben
 /// Sandbox-Workspace unterwegs wie der Orchestrator und seine Sub-Agenten.
 pub fn swarm_extra_tools() -> ExtraTools {
-    // Ohne Feature `graph` hat FrontendTools nur ein Feld — das Update ist dann leer.
+    // Without the feature `graph`, FrontendTools has one field and the update is empty.
     #[cfg_attr(not(feature = "graph"), allow(clippy::needless_update))]
     FrontendTools {
         swarm: true,
@@ -517,6 +570,12 @@ impl FrontendTools {
     /// Die kombinierte [`ExtraTools`]-Closure — `None`, wenn nichts anliegt
     /// (dann baut `build_coding_agent` exakt wie vorher).
     pub fn build(self) -> Option<ExtraTools> {
+        self.build_with_swarm_limits(SwarmLimits::default())
+    }
+
+    /// [`FrontendTools::build`] with limits for every swarm the `swarm` tool
+    /// starts ([`configured_swarm_limits`]).
+    pub fn build_with_swarm_limits(self, swarm_limits: SwarmLimits) -> Option<ExtraTools> {
         let swarm = self.swarm;
         #[cfg(feature = "graph")]
         let graph = self.graph;
@@ -568,7 +627,7 @@ impl FrontendTools {
                             roles: ctx.roles.to_vec(),
                             mcp: ctx.mcp.clone(),
                             dry_run: ctx.dry_run,
-                            limits: SwarmLimits::default(),
+                            limits: swarm_limits.clone(),
                             helper_ctx_budget: ctx.helper_ctx_budget,
                             extra_member_tools,
                         },
@@ -648,6 +707,89 @@ mod tests {
     fn swarm_flag_schlaegt_die_config() {
         assert!(swarm_enabled(Some(true)));
         assert!(!swarm_enabled(Some(false)));
+    }
+
+    #[test]
+    fn swarm_limits_come_from_the_config() {
+        let limits = |cfg| swarm_limits_from(&cfg).map(|l| (l.max_tokens, l.max_model_calls));
+        assert_eq!(limits(serde_json::json!({})), Ok((None, None)));
+        assert_eq!(
+            limits(serde_json::json!({"swarm_max_tokens": 200_000, "swarm_max_model_calls": 40})),
+            Ok((Some(200_000), Some(40)))
+        );
+        for wrong in ["0", "-1", "1.5", "\"40\"", "true", "null"] {
+            let value: serde_json::Value = serde_json::from_str(wrong).unwrap();
+            for key in ["swarm_max_tokens", "swarm_max_model_calls"] {
+                let error = limits(serde_json::json!({ key: value })).unwrap_err();
+                assert!(error.contains(key) && error.contains(wrong), "{error}");
+            }
+        }
+    }
+
+    /// Only a missing file means "no limits".
+    #[test]
+    fn an_unusable_config_file_is_not_a_config_without_limits() {
+        let dir = std::env::temp_dir().join(format!("agentkit_app_cfg_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.json");
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(swarm_limits_in(&file).unwrap().max_tokens, None);
+        for broken in ["{\"swarm_max_tokens\": 5", "[]", ""] {
+            std::fs::write(&file, broken).unwrap();
+            let error = swarm_limits_in(&file).unwrap_err();
+            assert!(error.contains("config.json"), "{error}");
+        }
+        // A directory in its place exists but cannot be read.
+        assert!(swarm_limits_in(&dir).is_err());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The limit reaches the swarms the tool starts.
+    #[test]
+    fn frontend_tools_pass_the_swarm_limits_on() {
+        use agentkit::coding::CodingTools;
+        use agentkit::{Chunk, McpHub, RunHandle};
+
+        let dir = std::env::temp_dir().join(format!("agentkit_app_limits_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let llm: Arc<dyn agentkit::Llm> = Arc::new(agentkit::testing::FakeLlm::new(vec![vec![
+            Chunk::text("Result without a proposal."),
+            Chunk::usage(80, 20, 0),
+        ]]));
+        #[cfg_attr(not(feature = "graph"), allow(clippy::needless_update))]
+        let extra = FrontendTools {
+            swarm: true,
+            ..Default::default()
+        }
+        .build_with_swarm_limits(SwarmLimits {
+            max_tokens: Some(50),
+            max_idle_s: 30,
+            ..SwarmLimits::default()
+        })
+        .unwrap();
+        let mut reg = ToolRegistry::new();
+        extra(
+            &mut reg,
+            &ExtraToolCtx {
+                run: &RunHandle::new(),
+                llm: &llm,
+                coding: &CodingTools::new(dir.to_str().unwrap(), false),
+                mcp: &Arc::new(McpHub::empty()),
+                skills: None,
+                roles: &[],
+                dry_run: false,
+                helper_ctx_budget: None,
+            },
+        );
+        let out = reg
+            .call(
+                "swarm",
+                serde_json::json!({"auftrag": "Answer.", "agenten": [{"id": "solo"}]}),
+            )
+            .unwrap();
+        let report: serde_json::Value = serde_json::from_str(&out).unwrap();
+        assert_eq!(report["status"], "token_limit", "{report}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
