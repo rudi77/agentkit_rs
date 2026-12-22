@@ -1,7 +1,7 @@
 //! An externalized segment is charged for the text the render emits in its place:
 //! summary plus reference hint. Otherwise the request outgrows the budget unnoticed.
 
-use ctxman::domain::{PolicyConfig, Role, SegmentState};
+use ctxman::domain::{PolicyConfig, RenderScope, Role, SegmentState};
 use ctxman::tokenization::{HeuristicTokenCounter, TokenCounter};
 use ctxman::{
     AppendContent, AppendRequest, ContextSession, CtxmanError, CtxmanServices, RenderOptions,
@@ -125,4 +125,47 @@ fn many_blobs_without_summary_stay_within_the_budget() {
         }
     }
     panic!("200 reference hints did not fill a budget of 1000 tokens");
+}
+
+/// Sessions saved before the hint was charged stored a blob without a summary with
+/// zero tokens.
+#[test]
+fn a_restored_session_charges_the_hint_of_older_segments() {
+    let mut session = session(PolicyConfig::default_policy());
+    session.append_segment(blob(None)).unwrap();
+    let expected = session.segments()[0].tokens();
+    let mut old = serde_json::to_value(session.snapshot()).unwrap();
+    old["segments"][0]["tokens"] = 0.into();
+
+    let restored = ContextSession::from_snapshot(
+        serde_json::from_value(old).unwrap(),
+        CtxmanServices::default(),
+    )
+    .unwrap();
+    assert!(expected > 0);
+    assert_eq!(restored.segments()[0].tokens(), expected);
+}
+
+/// Root segments that a frame does not render must not use up its budget.
+#[test]
+fn a_frame_is_charged_only_for_what_it_renders() {
+    let mut policy = PolicyConfig::default_policy();
+    policy.budget_tokens = 100;
+    let mut session = session(policy);
+    for _ in 0..4 {
+        session.append_segment(blob(None)).unwrap();
+    }
+    session.push_frame("sub").unwrap();
+    session.append_segment(blob(Some("Task."))).unwrap();
+    let options = |scope| RenderOptions {
+        scope,
+        ..RenderOptions::default()
+    };
+
+    let output = session.render(options(RenderScope::Frame)).unwrap();
+    assert_eq!(output.tokens_total, rendered_tokens(&output));
+    assert!(matches!(
+        session.render(options(RenderScope::Path)),
+        Err(CtxmanError::BudgetExceeded { .. })
+    ));
 }

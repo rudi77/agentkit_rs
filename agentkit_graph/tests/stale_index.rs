@@ -31,10 +31,14 @@ impl Drop for Bundle {
 }
 
 fn learn(store: &GraphStore, access: &GraphAccess) -> String {
+    learn_about(store, access, "Deploy")
+}
+
+fn learn_about(store: &GraphStore, access: &GraphAccess, subject: &str) -> String {
     store
         .submit(
             GraphWriteCommand::RecordClaim(ClaimDraft::new(
-                "Deploy",
+                subject,
                 "needs",
                 "VPN",
                 SourceDraft::new("test_run"),
@@ -109,16 +113,45 @@ fn pruning_a_scope_removes_its_log_and_episode_index() {
     }
 }
 
+/// Subjects come from the model: a line break or a link in one must not keep the
+/// stale index alive.
 #[test]
-fn an_index_with_the_users_own_text_stays() {
+fn an_index_goes_whatever_the_entity_names_contain() {
+    let bundle = Bundle::new("names");
+    let access = GraphAccess::session("tester", "ws", "run-1");
+    let mut claims = Vec::new();
+    for subject in ["Deploy\nservice", "See [docs](index.md)"] {
+        let store = GraphStore::open(&bundle.0).unwrap();
+        claims.push(learn_about(&store, &access, subject));
+    }
+    // Reopened: the comparison works with records read back from the documents,
+    // and with a file whose line ends an editor or Git converted.
+    let index = bundle.0.join("working/session-run-1/index.md");
+    let text = std::fs::read_to_string(&index).unwrap();
+    std::fs::write(&index, text.replace('\n', "\r\n")).unwrap();
+    let store = GraphStore::open(&bundle.0).unwrap();
+    for claim in &claims {
+        forget(&store, claim);
+    }
+    assert!(!index.exists());
+}
+
+#[test]
+fn an_index_that_the_user_wrote_or_changed_stays() {
     let bundle = Bundle::new("own");
     let store = GraphStore::open(&bundle.0).unwrap();
-    let claim = learn(&store, &GraphAccess::session("tester", "ws", "run-1"));
+    let access = GraphAccess::session("tester", "ws", "run-1");
+    let claim = learn(&store, &access);
+    let changed = "working/session-run-1/index.md";
+    let changed_text = bundle.read(changed) + "\nCheck the VPN first.\n";
     let own = [
-        ("working/notes/index.md", "# notes\n\nRead this first.\n"),
-        ("working/links/index.md", "# links\n\n* [a](a.md) - mine\n"),
-        ("working/links/a.md", "Text\n"),
-        ("working/session-run-1/log.md", "# My log\n"),
+        (
+            "working/notes/index.md",
+            "# notes\n\n## Personal reminders\n",
+        ),
+        ("working/links/index.md", "# links\n\n* [a](a.md) - gone\n"),
+        ("working/session-run-1/log.md", "# Änderungsprotokoll\n"),
+        (changed, &changed_text),
     ];
     for (file, text) in own {
         let path = bundle.0.join(file);

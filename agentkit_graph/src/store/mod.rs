@@ -236,6 +236,8 @@ impl GraphStore {
             let legacy_path = root.join(JOURNAL_FILE);
             let migrated = replay(Journal::read_all(&legacy_path)?);
             okf::bundle::rebuild(root, &migrated)?;
+            // The journal is the only other copy: keep it until the bundle loads.
+            okf::bundle::load(root)?;
             let _ = std::fs::rename(&legacy_path, root.join(MIGRATED_JOURNAL));
             Ok(migrated)
         } else {
@@ -463,7 +465,7 @@ impl GraphStore {
         next.set_revision(revision);
         if let Some(root) = &self.path {
             invalidate_stamp(root)?;
-            okf::bundle::rebuild(root, &next)?;
+            okf::bundle::rewrite(root, &current, &next)?;
             writer.stamp = lock::write_stamp(root, revision)?;
         }
         // Die Zähler fallen nie zurück, solange der Prozess lebt: eine gerade

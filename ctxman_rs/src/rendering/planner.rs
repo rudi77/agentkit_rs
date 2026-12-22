@@ -64,25 +64,10 @@ pub fn plan(
 
     // Spec §2.5: Scope-Filter auf dem Working-Set VOR dem Sort/Coalescing anwenden (I4).
     // Static wird nie gefiltert. open_frame_ids leer bedeutet Root-Level (kein Frame aktiv).
-    let open_frame_ids: HashSet<Ulid> = open_frame_ids.iter().copied().collect();
-
     let mut working: Vec<&Segment> = eligible
         .iter()
         .filter(|s| s.region() == Region::Working)
-        .filter(|s| match scope {
-            // Spec §2.5 scope=path (Default): Root-Segmente (frame_id = None) ODER Segmente
-            // eines offenen Frames. Geschlossene/evicted Frames werden ausgeblendet.
-            RenderScope::Path => s
-                .frame_id()
-                .map(|id| open_frame_ids.contains(&id))
-                .unwrap_or(true),
-            // Spec §2.5 scope=frame: gepinnte Root-Segmente (frame_id = None && pinned) PLUS
-            // Segmente des Tip-Frames. Ohne Tip degeneriert zu gepinnten Root-Segmenten.
-            RenderScope::Frame => {
-                (s.frame_id().is_none() && s.pinned())
-                    || (tip_frame_id.is_some() && s.frame_id() == tip_frame_id)
-            }
-        })
+        .filter(|s| in_scope(s, scope, open_frame_ids, tip_frame_id))
         .copied()
         .collect();
 
@@ -118,9 +103,13 @@ pub fn plan(
         .iter()
         .any(|s| s.state() == SegmentState::Externalized);
 
-    // tokens_total: Summe der bereits gezählten pro-Segment-Tokens; keine Neuberechnung über
-    // einen Provider-Tokenizer.
-    let tokens_total: i64 = eligible.iter().map(|s| i64::from(s.tokens())).sum();
+    // tokens_total: the sum of the stored counts of what this request contains. A segment
+    // outside the scope is not sent, so it does not use up this budget.
+    let tokens_total: i64 = static_items
+        .iter()
+        .map(|item| i64::from(item.tokens))
+        .chain(working.iter().map(|s| i64::from(s.tokens())))
+        .sum();
 
     let watermark = WatermarkLevel::derive(tokens_total, policy);
 
@@ -137,6 +126,30 @@ pub fn plan(
         tokens_total,
         watermark,
         static_prefix: static_items,
+    }
+}
+
+/// Whether a render with this scope contains the segment, given that it is live or
+/// externalized (Spec §2.5). The static region always belongs to the request.
+pub(crate) fn in_scope(
+    segment: &Segment,
+    scope: RenderScope,
+    open_frame_ids: &[Ulid],
+    tip_frame_id: Option<Ulid>,
+) -> bool {
+    if segment.region() == Region::Static {
+        return true;
+    }
+    match scope {
+        // Default: root segments and segments of an open frame. Closed frames are hidden.
+        RenderScope::Path => segment
+            .frame_id()
+            .map_or(true, |id| open_frame_ids.contains(&id)),
+        // Pinned root segments plus the segments of the tip frame, if there is one.
+        RenderScope::Frame => {
+            (segment.frame_id().is_none() && segment.pinned())
+                || (tip_frame_id.is_some() && segment.frame_id() == tip_frame_id)
+        }
     }
 }
 
