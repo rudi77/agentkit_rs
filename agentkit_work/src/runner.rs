@@ -2159,6 +2159,13 @@ fn record_success(
     } else {
         None
     };
+    // A stop ends a waiting approval as a refusal. That is not the operator's
+    // answer, so the item must not close without its verification: the attempt
+    // counts as interrupted and costs none.
+    if skipped.is_some() && meta.cancel.load(Ordering::SeqCst) {
+        record_interrupted(store, meta, on_progress)?;
+        return Ok(AttemptOutcome::Interrupted);
+    }
     let policy = match &skipped {
         Some(note) => {
             summary.push_str("\n\n");

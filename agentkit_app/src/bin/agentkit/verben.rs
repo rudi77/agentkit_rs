@@ -617,12 +617,15 @@ pub(super) fn run_work_cmd(rest: &[String]) -> std::io::Result<()> {
         std::env::var_os("NO_COLOR").is_none() && std::io::stdout().is_terminal() && enable_vt();
     let pal = if color { Pal::color() } else { Pal::plain() };
     let perms = Arc::new(Mutex::new(Permissions::aus_umgebung(false)));
-    let approve: ApproveFn = Arc::new(move |cmd: &str| confirm_shell(cmd, pal, false, &perms));
+    let stop = cancel.clone();
+    let approve: ApproveFn =
+        Arc::new(move |cmd: &str| confirm_shell(cmd, pal, false, &perms, Some(&stop)));
 
     // A named provider that is not set up aborts like the headless main CLI;
     // otherwise the automatic selection (e.g. Azure) would silently get the
-    // work. `auto` without any provider aborts too, instead of demo mode. Errors go back as `Err`; `agentkit_work::cli` reports them and
-    // exits with `ContextError` before it opens the store.
+    // work. `auto` without any provider aborts too, instead of demo mode.
+    // Errors go back as `Err`; `agentkit_work::cli` reports them and exits
+    // with `ContextError` before it opens the store.
     let llm_builder = |provider: &str, demo: bool| -> Result<Arc<dyn agentkit::Llm>, String> {
         work_provider_error(provider, demo)?;
         #[cfg(feature = "openai")]

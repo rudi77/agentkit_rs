@@ -1265,9 +1265,11 @@ script:
   next to its stale `work.lock`, and `pause`/`cancel` cannot tell that from a live runner (there
   is no reliable cross-platform "is this PID alive" check, see `--force`): they report the request
   with exit 0, and their message says what to do if the process is gone. The stop switch does not
-  interrupt a step that waits for something else: an automated verification command runs to its
-  end (at most 300 s), and a shell approval prompt of a run without `-y` waits for its answer in
-  the run's own terminal.
+  interrupt an automated verification command: it runs to its end (at most 300 s).
+- **A waiting approval ends too.** In a run without `-y`, a stop (`pause`, `cancel` or Ctrl-C) ends
+  a shell approval prompt nobody has answered and counts as a refusal: the command does not run.
+  If the prompt was about a verification command an agent had set, the attempt is interrupted, so
+  the item does not complete without its check.
 
 ## Journal format and migration (#303)
 
