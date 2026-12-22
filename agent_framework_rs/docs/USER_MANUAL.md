@@ -130,8 +130,11 @@ and the primary ID are ignored.
 
 Each step starts with the primary. On HTTP 429, HTTP 529 or a provider overload
 or rate-limit error before the first chunk, agentkit tries the next model in
-order. Each model gets its own stream retries. The process-wide rate-limit
-pause still applies. A refusal, invalid request or connection failure does
+order. Each model gets its own stream retries. A `Retry-After` of up to 60 seconds
+pauses all requests to the model that sent it, not those to the next one. The following
+step starts with the primary again and waits for the rest of its pause. A longer
+`Retry-After` pauses nothing: the following step asks the primary at once. If your account puts several
+models under one quota, the next model can be limited as well. A refusal, invalid request or connection failure does
 not trigger a switch.
 
 After the first chunk, retries stay with that model even if agentkit needs
@@ -544,7 +547,7 @@ beendet die Optionen (danach ist alles wörtlicher Auftrag, auch wenn es mit `-`
 | `--hooks FILE` | Load a hook file (JSON): shell commands around tool calls, prompts and sessions (see [Hooks](#hooks)); `~/.agentkit/hooks.json` is always loaded |
 | `--token-limit N` | Verbrauchs-Budget: Auftrag abbrechen, sobald die **gemessenen** Tokens (Ein- + Ausgabe, alle Agenten zusammen) N übersteigen → Exit 1 |
 | `--no-subagents` | das `task`-Werkzeug deaktivieren |
-| `--swarm` | das `swarm`-Tool dazugeben: der Agent kann zur Laufzeit einen Schwarm aus mehreren Agenten bilden. Ohne die Option ist es aus, weil sein Schema in jedem Modellaufruf Tokens kostet; dauerhaft an mit `"swarm": true` in `config.json` oder im Profil, `--no-swarm` hebt das für einen Lauf auf |
+| `--swarm` | Add the `swarm` tool: the agent can form a swarm of several agents at runtime. Off without the option, because its schema costs tokens in every model call; `"swarm": true` in `config.json` or in the profile switches it on for good, `--no-swarm` reverts that for one run. `"swarm_max_tokens": N` and `"swarm_max_model_calls": N` in `config.json` (whole numbers above 0, default: no limit) limit the tokens (input plus output) and the model calls of all members of one swarm; another value there, or a `config.json` that cannot be read, ends a run that registers the tool with exit code 3 at its start |
 | `-y, --yes` | Shell-Befehle ohne Rückfrage ausführen |
 | `--steps` | Schritt-Grenzen anzeigen |
 | `--no-color` | Farbausgabe aus (auch via `NO_COLOR`-Umgebungsvariable) |
@@ -1318,15 +1321,27 @@ you trust.
   temporary copy, and the diff includes changes made by both session hooks.
   Every hook receives `AGENTKIT_HOOK_EVENT`. Prompt, answer and result variables contain
   the first 8,000 characters, with embedded NULs replaced by U+FFFD.
+- `AGENTKIT_TOOL_ARGS` holds the full arguments up to the size one environment variable
+  can have on Linux (128 KiB including the name; agentkit uses the same limit on every
+  system). Above that, a call matched by a `pre_tool` hook is refused: neither the hook nor the tool runs,
+  and the agent is told to split the call. The same happens when the environment as a whole
+  is too large. A `post_tool` hook gets the first 8,000 characters followed by
+  `…[truncated]` in both cases.
+- If your hook passes `AGENTKIT_TOOL_ARGS` on to another program's command line, that
+  program has its own, often smaller limit (about 32,000 characters on Windows). Check in
+  the hook that the program started, and exit 2 if it did not. Otherwise the call goes
+  through unchecked. Reading the variable inside the program avoids the problem.
 - `matcher` is a regular expression on the whole tool name. Omit it to match every
   supported tool. A matcher on a non-tool event invalidates the file. Tool hooks cover
   coding, MCP and graph tools wherever available, including demo agents, sub-agents,
   swarm members and work items. MCP hooks use the calling session's workspace.
-- Exit 0 means success. A command that fails to start, exceeds its `timeout` (default
+- Exit 0 means success. A command that fails to start for another reason, exceeds its `timeout` (default
   60 seconds) or exits with a code other than 0 or 2 allows the operation to continue.
   The tool result carries a note, or agentkit warns on stderr for other events.
   Cancelling a pending prompt or pre-tool check prevents the prompt or call from proceeding.
 - Rejected prompts stay out of conversation history and the REPL history file.
+  The REPL writes an accepted prompt to that file before it calls the model, so a run
+  that is killed does not lose it.
   The TUI still displays submitted input and keeps it in its in-memory input history.
   `-p` reports the reason on stderr, ACP sends a message before returning `cancelled`,
   and `mcp-serve` includes the reason in the tool error. A failed or cancelled turn
@@ -1763,7 +1778,9 @@ One-shot runs (`-p`) never write checkpoints.
 - One process at a time: the first process holds a lock on the directory until it ends.
   A second process on the same session keeps its stack in memory and says so.
 - Changed files are not overwritten: each stored change remembers what the file looked
-  like right after the edit. If the file has changed since (by hand, in another
+  like right after the edit. A `post_tool` hook such as a formatter counts as part of the
+  edits it reworks, also in files of earlier changes. A change you save while such a hook
+  runs cannot be told apart from the hook's, so `/undo` can overwrite it. If the file has changed since (by hand, in another
   session), `/undo` refuses that change and keeps it, instead of overwriting your work;
   `/undo all` stops there. A change whose restore fails also stays.
 - The same limits as in memory: at most 50 entries, at most 1 MiB per file (larger files

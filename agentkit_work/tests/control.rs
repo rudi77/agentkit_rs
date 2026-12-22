@@ -872,3 +872,59 @@ fn no_verification_command_starts_after_the_wall_time() {
     );
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// #383: a parallel attempt used up the budget after this one was claimed,
+/// and the executor let nobody begin. The item is released, and the run
+/// pauses for the budget, not as if somebody had stopped it.
+#[test]
+fn an_attempt_that_found_the_budget_used_up_is_not_counted() {
+    /// Books the usage itself, in place of the parallel attempt.
+    struct BudgetGone;
+    impl AgentExecutor for BudgetGone {
+        fn execute(
+            &self,
+            _: &AgentWorkPackage,
+            ctx: WorkToolCtx,
+            store: Arc<WorkStore>,
+            _: &mut dyn FnMut(&AgentEvent),
+        ) -> Result<String, String> {
+            store
+                .submit(WorkEvent::AttemptUsageRecorded {
+                    attempt: ctx.attempt_id,
+                    usage: agentkit_work::AttemptUsage {
+                        input_tokens: 100,
+                        ..Default::default()
+                    },
+                    at_ms: 0,
+                })
+                .unwrap();
+            Ok("(max_steps erreicht)".to_string())
+        }
+    }
+    let root = tmp_dir("budget_gone");
+    let store = open_demo(&root);
+    start_second_run(
+        &store,
+        WorkBudget {
+            max_tokens: Some(100),
+            ..WorkBudget::default()
+        },
+    );
+    add_reader(&store, "W-3", 3, VerificationPolicy::None);
+
+    let outcome = run_to_completion(
+        &store,
+        "R-2",
+        &BudgetGone,
+        &cfg(&root),
+        &new_cancel(),
+        &mut |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(outcome.reason, CompletionReason::BudgetExceeded);
+    let state = store.snapshot();
+    assert_eq!(state.items["W-3"].status, WorkItemStatus::Pending);
+    assert_eq!(state.items["W-3"].attempt_count, 0);
+    let _ = std::fs::remove_dir_all(&root);
+}

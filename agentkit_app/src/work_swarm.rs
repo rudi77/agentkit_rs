@@ -267,6 +267,18 @@ impl AgentExecutor for SwarmWorkExecutor {
             .max_runtime(Duration::from_secs(max_runtime_secs))
             .max_idle(Duration::from_secs(SWARM_ITEM_MAX_IDLE_SECS))
             .agent_bus(bus.clone());
+        // The rest of the project's token and model-call budget caps the swarm
+        // as well: the runner checks the budget only between attempts, and one
+        // swarm could spend far past it. A rest of 0 is passed on as 0, which
+        // lets no member begin a turn. Read from the store and not from
+        // `pkg`, because the store already carries budget and usage.
+        let rest = store.snapshot().remaining_usage();
+        if let Some(tokens) = rest.tokens {
+            builder = builder.max_tokens(tokens);
+        }
+        if let Some(calls) = rest.model_calls {
+            builder = builder.max_model_calls(calls);
+        }
 
         for member in &members {
             let role = roles
