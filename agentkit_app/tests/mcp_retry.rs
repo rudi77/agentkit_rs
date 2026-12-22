@@ -3,7 +3,11 @@
 //! frontend does between turns. The server is this agentkit binary itself
 //! (`mcp-serve`), copied into place after the failed start, so the test runs
 //! on every platform. Offline: nothing calls a model.
+//!
+//! Also here: a server whose own configuration lists it does not start itself
+//! again.
 
+use std::io::Write;
 use std::path::PathBuf;
 use std::sync::Arc;
 
@@ -69,6 +73,65 @@ fn server_missing_at_start_connects_on_retry_and_joins_after_the_rewire() {
     // Ends the server process, so its copied binary can be removed.
     drop(agent);
     drop(base);
+    drop(hub);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The most starts [`self_listing_server`] allows, so a broken guard ends in a
+/// failed test and not in processes without limit.
+const MAX_STARTS: u64 = 3;
+
+/// Names the directory of the test to [`self_listing_server`].
+const DIR_VAR: &str = "AGENTKIT_TEST_SELF_LISTING_DIR";
+
+/// Not a test: the MCP server of the test below, which starts this test binary
+/// with exactly this function. Counts its start in a file, then hands stdin and
+/// stdout to `agentkit mcp-serve`, whose project configuration lists this
+/// command again.
+#[test]
+#[ignore = "helper process of a_server_that_lists_itself_is_not_started_again"]
+fn self_listing_server() {
+    let Some(dir) = std::env::var_os(DIR_VAR).map(PathBuf::from) else {
+        return;
+    };
+    let mut starts = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(dir.join("starts"))
+        .unwrap();
+    starts.write_all(b"x").unwrap();
+    if starts.metadata().unwrap().len() > MAX_STARTS {
+        return;
+    }
+    std::process::Command::new(env!("CARGO_BIN_EXE_agentkit"))
+        .args(["mcp-serve", "-w"])
+        .arg(&dir)
+        .status()
+        .unwrap();
+}
+
+#[test]
+fn a_server_that_lists_itself_is_not_started_again() {
+    let dir = temp_dir("self");
+    let config = dir.join(".mcp.json");
+    let server = serde_json::json!({"mcpServers": {"self": {
+        "command": std::env::current_exe().unwrap(),
+        "args": ["self_listing_server", "--exact", "--ignored", "--nocapture"],
+        "env": {DIR_VAR: dir, "AGENTKIT_HOME": dir.join("home")},
+    }}});
+    std::fs::write(&config, server.to_string()).unwrap();
+    let specs = agentkit::load_mcp_config(config.to_str().unwrap()).unwrap();
+
+    let hub = McpHub::connect(specs, |_| true, true);
+    assert_eq!(hub.servers[0].last_error(), None);
+    assert_eq!(hub.servers[0].tool_names(), ["agentkit"]);
+    let starts = std::fs::metadata(dir.join("starts")).unwrap().len();
+    assert_eq!(
+        starts, 1,
+        "the nested agentkit started its own server again"
+    );
+
+    // Ends the process tree before its directory goes.
     drop(hub);
     std::fs::remove_dir_all(&dir).ok();
 }

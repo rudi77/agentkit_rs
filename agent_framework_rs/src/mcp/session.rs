@@ -8,7 +8,8 @@ use crate::child_process::{self, Lifeline};
 use crate::coding::ApproveFn;
 use crate::jsonrpc::{self, Peer, RpcError};
 use serde_json::{json, Value};
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{hash_map::DefaultHasher, BTreeMap, BTreeSet};
+use std::hash::{Hash, Hasher};
 use std::io::BufReader;
 use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
@@ -492,6 +493,37 @@ impl ServerHandshake {
 /// often as it likes.
 pub(super) const MAX_RESTARTS: u32 = 3;
 
+/// Environment variable with the stdio servers above this process, outermost
+/// first: one [`server_mark`] each, separated by commas. A server that is an
+/// agentkit itself reads the same `.mcp.json` as its parent; the chain tells
+/// it which of the listed servers it is running in.
+const CHAIN_VAR: &str = "AGENTKIT_MCP_CHAIN";
+
+/// Identifies a server in [`CHAIN_VAR`] by command and arguments, as a hash:
+/// both can hold secrets. The configured env is left out for the same reason.
+/// `DefaultHasher` may differ between two agentkit builds; the chain then ends
+/// one level later, where the same build started both.
+fn server_mark(command: &str, args: &[String]) -> String {
+    let mut hasher = DefaultHasher::new();
+    (command, args).hash(&mut hasher);
+    format!("{:016x}", hasher.finish())
+}
+
+/// The chain for a server about to start below the `inherited` one. `Err` when
+/// it is already part of it: it would start itself again without end.
+fn chain_with(inherited: Option<&str>, command: &str, args: &[String]) -> Result<String, String> {
+    let mark = server_mark(command, args);
+    match inherited.filter(|chain| !chain.is_empty()) {
+        None => Ok(mark),
+        Some(chain) if chain.split(',').any(|above| above == mark) => Err(
+            "not started: this agentkit already runs inside this MCP server, which would \
+             start itself again without end"
+                .to_string(),
+        ),
+        Some(chain) => Ok(format!("{chain},{mark}")),
+    }
+}
+
 /// How a stdio server was started, kept to start it again after it exited.
 pub(super) struct Launch {
     pub(super) command: String,
@@ -512,8 +544,11 @@ impl Launch {
     /// Starts the server process; the handshake is up to the caller. It runs
     /// in a process group of its own: a Ctrl-C in the terminal is meant for the
     /// current turn and must not end the server. A forced exit of agentkit
-    /// still ends it, unless the system refused the [`Lifeline`].
+    /// still ends it, unless the system refused the [`Lifeline`]. A server this
+    /// process already runs in is not started ([`CHAIN_VAR`]).
     pub(super) fn spawn(&self) -> Result<Inner, String> {
+        let inherited = std::env::var(CHAIN_VAR).ok();
+        let chain = chain_with(inherited.as_deref(), &self.command, &self.args)?;
         let env = self.env.as_deref();
         let mut cmd = Command::new(resolve_command(&self.command, env));
         cmd.args(&self.args)
@@ -526,6 +561,8 @@ impl Launch {
         for (k, v) in env.unwrap_or_default() {
             cmd.env(k, v);
         }
+        // After the configured env, which must not cut the chain.
+        cmd.env(CHAIN_VAR, chain);
         let (child, lifeline) = child_process::spawn_server(&mut cmd)?;
         Inner::start_tied(child, lifeline)
     }
@@ -967,6 +1004,33 @@ impl Link {
                 "MCP server '{label}' stopped; restart not approved: {line}"
             )),
             Some(_) => Ok(()),
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_server_is_refused_only_below_itself() {
+        let args = |list: &[&str]| -> Vec<String> { list.iter().map(|a| a.to_string()).collect() };
+        let own = args(&["mcp-serve", "-w", "secret-dir"]);
+        let first = chain_with(None, "agentkit", &own).unwrap();
+        assert_eq!(chain_with(Some(""), "agentkit", &own).unwrap(), first);
+        assert!(!first.contains("agentkit") && !first.contains("secret"));
+
+        // Another server, also the same program with other arguments, starts.
+        let both = chain_with(Some(&first), "agentkit", &args(&["mcp-serve"])).unwrap();
+        assert!(both.starts_with(&format!("{first},")), "{both}");
+        // Arguments do not run into each other.
+        let joined = args(&["mcp-serve", "-wsecret-dir"]);
+        assert!(chain_with(Some(&both), "agentkit", &joined).is_ok());
+
+        // Directly below itself and further down the chain.
+        for chain in [&first, &both] {
+            let err = chain_with(Some(chain), "agentkit", &own).unwrap_err();
+            assert!(err.contains("already runs inside"), "{err}");
         }
     }
 }

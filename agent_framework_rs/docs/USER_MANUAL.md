@@ -990,6 +990,13 @@ stderr. The JSON configuration above also enables `--expose-tools` for direct
 access to the agent's tools, including file, Git and graph tools. The server
 reports declared effects through `readOnlyHint` and `destructiveHint`.
 
+The server also starts the MCP servers from the project's and your user-wide `.mcp.json`.
+If one of them is the server itself (the example above saved as the `.mcp.json` of that
+project), it is not started a second time: it is reported as not connected, and the other
+servers work as usual. agentkit recognises itself by command and arguments, passed on as
+hashes in the environment variable `AGENTKIT_MCP_CHAIN`. A wrapper that does not pass the
+environment on, for example a container, hides that. Use `--no-mcp` there.
+
 The usual options such as `--provider`, `--model`, `--hooks`, `--dry-run` and
 `--token-limit` apply. Since stdin carries protocol messages, `run_shell`
 cannot ask for approval. It runs only programs on the allow list unless you
