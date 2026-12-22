@@ -13,8 +13,9 @@ _agentkit() {
 --ctx --no-ctx --ctx-budget --ctx-policy --ctx-compaction-model --graph --graph-readonly --no-graph --consolidate --graph-scope --protect-paths --trace --token-limit --hooks --sandbox \
 --mcp-config --mcp --no-mcp \
 --system --system-file --profile --upgrade -h --help -V --version \
---image \
 --tools --check --schema --each -j --jobs --patch --cache --timeout -f --file -o --output -q --quiet"
+    # --image is for one-shot prompts; these modes reject it.
+    [[ "${COMP_WORDS[1]}" =~ ^(acp|mcp-serve)$ || " ${COMP_WORDS[*]} " =~ " "(--tui|--repl)" " ]] || opts="$opts --image"
     # Erstes Wort: auch die Verben `completions`/`read-pdf`/`config`/`work` anbieten.
     if [ "$COMP_CWORD" -eq 1 ]; then
         COMPREPLY=( $(compgen -W "completions read-pdf config work viz graph workspace checkpoints skills plugins mcp-serve acp run $opts" -- "$cur") )

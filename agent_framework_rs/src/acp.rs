@@ -583,7 +583,6 @@ fn run_prompt(
             -1,
             Some(cancel),
             TurnSource::Model(*strategy),
-            || {},
         )
     }));
     // The run handle still owns a bus clone after a panic. End the stream
