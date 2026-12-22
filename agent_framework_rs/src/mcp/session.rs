@@ -298,8 +298,8 @@ impl Inner {
         };
         reply.map_err(|e| match e {
             RpcError::Cancelled => CANCELLED.to_string(),
-            RpcError::Closed => self.with_invalid_lines(CLOSED.to_string()),
-            RpcError::Timeout => self.with_invalid_lines(format!(
+            RpcError::Closed => self.with_stdout_clues(CLOSED.to_string()),
+            RpcError::Timeout => self.with_stdout_clues(format!(
                 "{TIMEOUT_MARKER} nach {}s bei '{method}'",
                 timeout.as_secs()
             )),
@@ -307,21 +307,27 @@ impl Inner {
         })
     }
 
-    /// Appends what the reader skipped to an error about a silent server: a
-    /// server that prints a banner or broken JSON on stdout otherwise looks
-    /// like one that just does not answer.
-    fn with_invalid_lines(&self, msg: String) -> String {
-        let invalid = match self {
-            Inner::Stdio(session) => session.peer.invalid_lines(),
+    /// Appends what the reader could not hand to a request to an error about a
+    /// silent server: a server that prints a banner or broken JSON on stdout,
+    /// or rejects a request without naming it, otherwise looks like one that
+    /// just does not answer. Over HTTP such an error fails its request at once.
+    fn with_stdout_clues(&self, mut msg: String) -> String {
+        let peer = match self {
+            Inner::Stdio(session) => &session.peer,
             #[cfg(feature = "mcp-http")]
-            Inner::Http(_) => None,
+            Inner::Http(_) => return msg,
         };
-        match invalid {
-            Some((count, first)) => format!(
-                "{msg} (the server wrote {count} stdout line(s) that are not JSON-RPC, first: {first:?})"
-            ),
-            None => msg,
+        if let Some((count, first)) = peer.invalid_lines() {
+            msg.push_str(&format!(
+                " (the server wrote {count} stdout line(s) that are not JSON-RPC, first: {first:?})"
+            ));
         }
+        if let Some(error) = peer.unassigned_error() {
+            msg.push_str(&format!(
+                " (the server sent an error without a request id, latest: {error})"
+            ));
+        }
+        msg
     }
 
     #[cfg(all(test, unix))]

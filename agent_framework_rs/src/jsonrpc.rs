@@ -63,6 +63,22 @@ struct Pending {
     /// Invalid protocol lines skipped by the reader: how many, and the
     /// first one (cut short) as a clue for the error text of a failed request.
     invalid: Option<(usize, String)>,
+    /// The latest error response without a request id (cut short), see
+    /// [`error_without_id`].
+    unassigned_error: Option<String>,
+}
+
+/// Longest clue kept from a line that reached no request, in characters.
+const CLUE_CHARS: usize = 80;
+
+/// The `error` of an error response whose `id` is null: the other side could
+/// not read the id of the request it rejects (JSON-RPC 2.0). It answers one of
+/// our messages, but nothing says which one.
+pub(crate) fn error_without_id(msg: &Value) -> Option<&Value> {
+    let rejects = msg.get("method").is_none()
+        && msg.get("result").is_none()
+        && msg.get("id").is_some_and(Value::is_null);
+    msg.get("error").filter(|e| rejects && e.is_object())
 }
 
 type QueuedWrite = (Value, Option<Sender<io::Result<()>>>);
@@ -149,6 +165,13 @@ impl Peer {
     /// was none.
     pub(crate) fn invalid_lines(&self) -> Option<(usize, String)> {
         self.pending.lock().unwrap().invalid.clone()
+    }
+
+    /// The latest error response without a request id, cut to 80 characters.
+    /// It fails no request, since it may answer a notification; the caller
+    /// adds it to the error text of a request that got no reply.
+    pub(crate) fn unassigned_error(&self) -> Option<String> {
+        self.pending.lock().unwrap().unassigned_error.clone()
     }
 
     /// Wait for a matching reply until the deadline or EOF. For queued
@@ -295,7 +318,8 @@ pub(crate) fn read_bounded_line(
 
 /// Reads lines of the other side on a thread of its own. A response (no
 /// `method`) goes to the request waiting with its `id`, or nowhere when nobody
-/// waits; requests and notifications of the other side go to `inbound`, without
+/// waits (an error without an id is kept as a clue, [`Peer::unassigned_error`]);
+/// requests and notifications of the other side go to `inbound`, without
 /// `inbound` they are dropped. Invalid lines are skipped and counted. A bounded `inbound`
 /// holds the reader back while it is full, so a flooding peer is slowed down
 /// instead of filling memory.
@@ -415,7 +439,7 @@ fn spawn_reader_with(
                         .lock()
                         .unwrap()
                         .invalid
-                        .get_or_insert_with(|| (0, line.chars().take(80).collect()))
+                        .get_or_insert_with(|| (0, line.chars().take(CLUE_CHARS).collect()))
                         .0 += 1;
                 }
                 continue;
@@ -426,6 +450,9 @@ fn spawn_reader_with(
                     if let Some(waiter) = waiter {
                         let _ = waiter.send(msg);
                     }
+                } else if let Some(error) = error_without_id(&msg) {
+                    let clue = error.to_string().chars().take(CLUE_CHARS).collect();
+                    pending.lock().unwrap().unassigned_error = Some(clue);
                 }
                 continue;
             }
@@ -663,6 +690,31 @@ mod tests {
             .unwrap();
         assert_eq!(own.join().unwrap(), Ok(json!(1)));
         assert_eq!(peer.invalid_lines(), Some((2, "x".repeat(80))));
+    }
+
+    /// An error without a request id may answer a notification: it must not
+    /// fail the waiting request. The latest one is kept, cut short.
+    #[test]
+    fn an_error_without_an_id_is_kept_and_fails_no_request() {
+        let (peer, input, output) = leitung();
+        assert_eq!(peer.unassigned_error(), None);
+        let other = peer.clone();
+        let call = std::thread::spawn(move || other.request("a", json!({}), None));
+        let id = output.recv_timeout(Duration::from_secs(10)).unwrap()["id"].clone();
+        for message in ["first", &"x".repeat(200)] {
+            input
+                .send(zeile(error_msg(&Value::Null, -32600, message)))
+                .unwrap();
+        }
+        input.send(zeile(result_msg(&id, json!("ok")))).unwrap();
+        assert_eq!(call.join().unwrap(), Ok(json!("ok")));
+        let kept = peer.unassigned_error().unwrap();
+        assert!(
+            kept.starts_with(r#"{"code":-32600,"message":"xxx"#),
+            "{kept}"
+        );
+        assert_eq!(kept.chars().count(), 80);
+        assert_eq!(peer.invalid_lines(), None);
     }
 
     #[test]

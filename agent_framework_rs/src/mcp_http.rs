@@ -37,7 +37,7 @@
 //! `Authorization`) come from the `.mcp.json` entry.
 
 use crate::agent::{stopped, Cancel};
-use crate::jsonrpc::RpcError;
+use crate::jsonrpc::{error_without_id, RpcError};
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
@@ -557,6 +557,21 @@ fn pick_response(msg: Value, id: u64) -> Option<Value> {
     })
 }
 
+/// The error a server sent without a request id, in one message or a batch.
+/// One `POST` carries one request, so without a response it is the answer.
+fn unassigned_error(msg: &Value) -> Option<Value> {
+    let items = match msg {
+        Value::Array(items) => items.as_slice(),
+        single => std::slice::from_ref(single),
+    };
+    items.iter().find_map(error_without_id).cloned()
+}
+
+/// The error of a request whose reply held no response to it.
+fn no_response(error: Option<Value>) -> RpcError {
+    error.map_or(RpcError::Closed, RpcError::Remote)
+}
+
 fn read_json(reader: impl Read, id: u64) -> Result<Value, RpcError> {
     let mut text = String::new();
     reader
@@ -566,7 +581,8 @@ fn read_json(reader: impl Read, id: u64) -> Result<Value, RpcError> {
     let msg: Value = serde_json::from_str(&text).map_err(|e| {
         RpcError::Remote(json!({"code": -32700, "message": format!("invalid JSON response: {e}")}))
     })?;
-    pick_response(msg, id).ok_or(RpcError::Closed)
+    let error = unassigned_error(&msg);
+    pick_response(msg, id).ok_or_else(|| no_response(error))
 }
 
 /// [`read_stream_with`] that drops every server message.
@@ -578,7 +594,8 @@ fn read_stream(reader: impl Read, id: u64) -> Result<Value, RpcError> {
 /// Reads server-sent events until the response with `id` shows up. Every
 /// message in the stream that carries a `method` (server request or
 /// notification, also inside a batch) goes to `on_message` first. The stream
-/// ending without the response counts as the server closing the connection.
+/// ending without the response counts as the server closing the connection,
+/// unless it carried an error without a request id: then that is the reply.
 fn read_stream_with(
     reader: impl Read,
     id: u64,
@@ -587,6 +604,7 @@ fn read_stream_with(
     let mut reader = BufReader::new(reader.take(MAX_RESPONSE_BYTES));
     let mut data = String::new();
     let mut line = String::new();
+    let mut error = None;
     loop {
         line.clear();
         let n = reader.read_line(&mut line).map_err(|e| read_error(&e))?;
@@ -602,6 +620,7 @@ fn read_stream_with(
                     for msg in items.iter().filter(|m| m.get("method").is_some()) {
                         on_message(msg);
                     }
+                    error = unassigned_error(&event).or(error);
                     if let Some(found) = pick_response(event, id) {
                         return Ok(found);
                     }
@@ -609,7 +628,7 @@ fn read_stream_with(
                 data.clear();
             }
             if n == 0 {
-                return Err(RpcError::Closed);
+                return Err(no_response(error));
             }
             continue;
         }
@@ -732,6 +751,25 @@ pub(crate) mod tests {
     fn stream_without_the_response_is_closed() {
         let events = "data: {\"jsonrpc\":\"2.0\",\"id\":8,\"result\":{}}\n\n";
         assert_eq!(read_stream(events.as_bytes(), 7), Err(RpcError::Closed));
+    }
+
+    /// One `POST` has one request, so an error with a null id belongs to it,
+    /// but the response itself wins.
+    #[test]
+    fn an_error_without_an_id_is_the_reply_when_nothing_else_is() {
+        let error = json!({"code": -32600, "message": "too large"});
+        let rejected = json!({"jsonrpc": "2.0", "id": null, "error": error}).to_string();
+        let remote = Err(RpcError::Remote(error));
+        assert_eq!(read_json(rejected.as_bytes(), 3), remote);
+        assert_eq!(read_json(format!("[{rejected}]").as_bytes(), 3), remote);
+        let event = format!("data: {rejected}\n\n");
+        assert_eq!(read_stream(event.as_bytes(), 3), remote);
+
+        let ok = r#"{"jsonrpc":"2.0","id":3,"result":42}"#;
+        let batch = format!("[{rejected},{ok}]");
+        assert_eq!(read_json(batch.as_bytes(), 3).unwrap()["result"], 42);
+        let events = format!("{event}data: {ok}\n\n");
+        assert_eq!(read_stream(events.as_bytes(), 3).unwrap()["result"], 42);
     }
 
     #[test]
