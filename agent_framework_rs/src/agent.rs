@@ -1485,6 +1485,11 @@ impl Agent {
                 if let Some(text) = teiltext.filter(|t| !t.is_empty()) {
                     self.verlauf().add_assistant(Some(&text), &[]);
                 }
+                // Before the error: it ends the step for a consumer that
+                // counts model calls while the run goes on.
+                if !stream.sent {
+                    on_event(model_call_skipped(step));
+                }
                 on_event(AgentEvent::new(
                     ERROR,
                     EventData::Error {
@@ -1543,6 +1548,7 @@ impl Agent {
                     stream.model.as_ref(),
                     can_switch,
                     &messages,
+                    &mut stream.sent,
                     cancel,
                     on_event,
                 )
@@ -1774,11 +1780,15 @@ impl Agent {
     /// retried with a growing gap (at most [`CONNECT_PAUSE_MAX`]) until the total
     /// time since the first such error is used up. Every pause reports a
     /// `structured` event with `kind` [`CONNECT_RETRY`].
+    ///
+    /// `sent` becomes `true` with the first request; a stop while waiting for
+    /// the gate leaves it as it is.
     fn stream_with_retry<F: FnMut(AgentEvent)>(
         &self,
         model: &dyn Llm,
         can_switch: bool,
         messages: &[Value],
+        sent: &mut bool,
         cancel: Option<&Cancel>,
         on_event: &mut F,
     ) -> Result<ChunkStream, String> {
@@ -1847,6 +1857,7 @@ impl Agent {
                     return Err(last);
                 }
             }
+            *sent = true;
             match model.stream(messages, tools) {
                 Ok(s) => return Ok(s),
                 // Ein 401 oder 400 ist beim nächsten Versuch dasselbe — warten
@@ -2053,6 +2064,8 @@ struct StepStream {
     label: Option<String>,
     remaining: std::vec::IntoIter<(String, Arc<dyn Llm>)>,
     started: bool,
+    /// A request was handed to a model; otherwise the step is no model call.
+    sent: bool,
     disconnects: u32,
 }
 
@@ -2064,6 +2077,7 @@ impl StepStream {
             label: model.trace_label(),
             model,
             started: false,
+            sent: false,
             disconnects: 0,
         }
     }
