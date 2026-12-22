@@ -1745,6 +1745,10 @@ refused, the tombstone keeps attempts and artifacts, replay, checkpoint and comp
 run that works the edited text and skips the deleted item, a run whose items were all deleted ends
 `Blocked`, and the two CLI verbs.
 
+`cli_output.rs` pins the wording and order of the output: the complete `status` text and JSON
+for a journal with an item in every state, and the refusals and hints `run` writes before the
+first attempt.
+
 Die Testdateien lesen sich als Spezifikation: `state.rs` (Statusmaschine, Readiness,
 Abhängigkeitsprüfung, inklusive der neuen `AwaitingVerification`-Übergänge), `journal.rs` (Replay,
 Kompaktierung, beschädigte Zeilen, parallele Leser, Vorwärtskompatibilität ohne
