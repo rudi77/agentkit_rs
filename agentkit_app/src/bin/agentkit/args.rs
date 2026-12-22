@@ -783,6 +783,9 @@ pub(super) struct WorkFrontendFlags {
     pub(super) graph_scope: Option<String>,
     /// Applied to every fresh agent built for an item attempt.
     pub(super) protect_paths: Vec<String>,
+    /// An option followed by another one instead of its value. The caller must
+    /// refuse the call: the "value" may be `--dry-run`.
+    pub(super) missing_value: Option<String>,
 }
 
 /// Extract frontend flags from work arguments. Only the selected options
@@ -818,7 +821,14 @@ pub(super) fn extract_frontend_flags(argv: &[String]) -> WorkFrontendFlags {
             flags.rest.push(arg.clone());
             continue;
         };
-        let mut value = || attached.clone().or_else(|| opt.take_value(&mut it));
+        let mut missing = false;
+        let mut value = || {
+            missing = attached.is_none() && it.peek().is_some_and(|next| next.starts_with('-'));
+            if missing {
+                return None;
+            }
+            attached.clone().or_else(|| opt.take_value(&mut it))
+        };
         match opt.id {
             OptId::Swarm => flags.swarm = Some(true),
             OptId::NoSwarm => flags.swarm = Some(false),
@@ -833,12 +843,19 @@ pub(super) fn extract_frontend_flags(argv: &[String]) -> WorkFrontendFlags {
             OptId::Trace => flags.trace_dir = value(),
             OptId::Ctx => flags.ctx = value(),
             OptId::CtxBudget => flags.ctx_budget = value().and_then(|v| v.parse().ok()),
-            OptId::System => flags.system = value(),
+            // Free text, and as in the main CLI it may start with a dash.
+            OptId::System => {
+                flags.system = attached.clone().or_else(|| opt.take_value(&mut it));
+            }
             OptId::SystemFile => match value() {
                 Some(path) => load_system_file(&mut flags.system, &path),
                 None => eprintln!("[WARN] --system-file ohne Pfad"),
             },
             _ => flags.rest.push(arg.clone()),
+        }
+        if missing {
+            flags.missing_value = Some(name.to_string());
+            break;
         }
     }
     flags

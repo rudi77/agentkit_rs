@@ -39,9 +39,14 @@ agentkit work cancel graceful-swarm-shutdown      # Lauf endgültig abbrechen
 agentkit work migrate graceful-swarm-shutdown     # upgrade a journal of an older format
 ```
 
-The value of a work option always reaches the work CLI, also one like `--title=--no-graph`:
-`agentkit` takes its own flags (`--no-graph`, `--swarm`, `--trace`, …) only from the places where
-an option can stand, and never after `--`.
+An option whose value is missing or starts with a dash (`--format --dry-run`) stops every
+subcommand with exit 1 before it opens the project. A value that really starts with a dash needs
+the form `--title=--no-graph`. An empty value is refused too, except for free text such as
+`--reason`, and so is a value for a switch (`--dry-run=x`). The same dash rule holds for the
+options `agentkit` itself takes (`--trace --dry-run`); only `--system` accepts any next argument as
+its text. A value always reaches the work CLI: `agentkit` takes its own flags
+(`--no-graph`, `--swarm`, `--trace`, …) only from the places where an option can stand, and never
+after `--`.
 
 When [model fallback](../agent_framework_rs/docs/USER_MANUAL.md#3-llm-zugang-einrichten)
 is configured, `work run` and `work resume` show each switch on stderr with

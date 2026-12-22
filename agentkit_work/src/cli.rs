@@ -182,6 +182,10 @@ Persistente Arbeits-Runtime: zerlegt ein Vorhaben in Work Items und arbeitet
 sie ab. Der Zustand überlebt den Prozess (Journal unter
 <workspace>/.agentkit/work/<projekt-id>/work.jsonl).
 
+A value that starts with '-' needs the form '--option=VALUE', e.g.
+'--reason=-1 is wrong'. As a separate token it counts as a missing value.
+A switch such as '--dry-run' takes no value.
+
 Unterkommandos:
   create --title T --objective O [-w DIR] [--dir DIR]
          [--max-wall-time SECONDS] [--max-items N] [--max-attempts N]
@@ -498,6 +502,17 @@ const VALUE_OPTIONS: &[&str] = &[
     "--max-tool-calls",
 ];
 
+/// Value options with free text, where an empty value has a meaning or gets a
+/// message of its own.
+const MAY_BE_EMPTY: &[&str] = &[
+    "--title",
+    "--objective",
+    "--description",
+    "--criterion",
+    "--reason",
+    "--verify-command",
+];
+
 /// Does the work option `name` take a value? For a frontend that removes its
 /// own flags from the arguments before [`dispatch`]: it must leave the value
 /// of a work option alone, even one that reads like a frontend flag.
@@ -522,6 +537,12 @@ pub fn takes_value(name: &str) -> bool {
 /// A value is the next token or attached with `=` (long options only). This
 /// is the only place that splits a token: a value is never looked at again,
 /// or `--dir '--system=--yes'` would switch the approval off (#390).
+///
+/// The next token must not start with `-`: a forgotten value would swallow the
+/// switch behind it, and `run <id> --format --dry-run` would run with writing
+/// tools (#394). An attached value may start with `-`. Only free text may be
+/// empty ([`MAY_BE_EMPTY`]). A switch takes no value: `--yes=--dry-run` must
+/// not run with approval and without the dry run.
 fn parse_flags(
     cmd: &str,
     args: &[String],
@@ -552,13 +573,19 @@ fn parse_flags(
             _ => (a.as_str(), None),
         };
         if value_flags.contains(&name) {
-            // A missing value must never swallow cleanup's --dry-run switch,
-            // even if a repeated option would overwrite the bogus value.
-            let Some(v) = attached
-                .or_else(|| it.next().map(String::as_str))
-                .filter(|v| cmd != "cleanup" || (!v.trim().is_empty() && !v.starts_with('-')))
-            else {
-                return Err(format!("Missing value for '{name}' in 'work {cmd}'."));
+            let value = attached.or_else(|| {
+                it.next()
+                    .map(String::as_str)
+                    .filter(|v| !v.starts_with('-'))
+            });
+            let may_be_empty = MAY_BE_EMPTY.contains(&name);
+            let Some(v) = value.filter(|v| may_be_empty || !v.trim().is_empty()) else {
+                let hint = if name.starts_with("--") {
+                    format!(" A value that starts with '-' needs the form '{name}=VALUE'.")
+                } else {
+                    String::new()
+                };
+                return Err(format!("Missing value for '{name}' in 'work {cmd}'.{hint}"));
             };
             if cmd == "cleanup"
                 && name == "--format"
@@ -573,8 +600,10 @@ fn parse_flags(
                 .or_default()
                 .push(v.to_string());
         } else if switch_flags.contains(&name) {
+            if attached.is_some() {
+                return Err(format!("Option '{name}' in 'work {cmd}' takes no value."));
+            }
             switches.insert(name.to_string());
-            positionals.extend(attached.map(str::to_string));
         } else if a.starts_with('-') && a.len() > 1 {
             return Err(format!(
                 "unbekanntes Flag '{name}' bei 'work {cmd}' — siehe 'agentkit work --help'."
