@@ -8,7 +8,7 @@ use std::sync::mpsc::{Receiver, RecvTimeoutError};
 use std::sync::Arc;
 use std::time::Instant;
 
-use agentkit::strategy::{run_user_turn, TurnSource};
+use agentkit::strategy::{run_user_turn_with, TurnSource};
 use agentkit::{new_cancel, Agent, AgentEvent, EventBus, EventData, TraceWriter, Usage, DONE};
 
 use super::freigabe::{FREIGABE_LAEUFT, STDERR_ZEILE};
@@ -218,7 +218,7 @@ pub(super) fn run_task(
     let mut agent = agent;
     std::thread::spawn(move || {
         let final_ = agent.with_prompt_images(images, |agent| {
-            run_user_turn(
+            run_user_turn_with(
                 agent,
                 &task_owned,
                 &bus,
