@@ -747,7 +747,20 @@ fn a_merge_made_by_the_agent_is_part_of_the_reviewed_diff() {
         write("first.txt"),
         write("second.txt"),
         Box::new(|ws: &Path| {
-            git(ws, &["merge", "--no-commit", "--no-ff", "side"]);
+            // Git checks the committer identity even with --no-commit.
+            git(
+                ws,
+                &[
+                    "-c",
+                    "user.name=test",
+                    "-c",
+                    "user.email=test@localhost",
+                    "merge",
+                    "--no-commit",
+                    "--no-ff",
+                    "side",
+                ],
+            );
             Ok(())
         }),
         write("third.txt"),
