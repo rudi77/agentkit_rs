@@ -1031,8 +1031,19 @@ impl CodingTools {
         }
         let ws = &self.inner.workspace;
         let written = normalize(&ws.join(path));
-        // Some mounts ignore the case although the system usually does not.
-        let ignores_case = names_ignore_case(&written);
+        let real = kanonisch(&written);
+        [Some(written), real]
+            .into_iter()
+            .flatten()
+            .find_map(|target| self.protecting_pattern(&target))
+    }
+
+    /// The pattern that protects exactly this path, links not followed.
+    fn protecting_pattern(&self, target: &Path) -> Option<String> {
+        let ws = &self.inner.workspace;
+        // Some mounts ignore the case although the system usually does not. A
+        // link and its target may lie on different ones.
+        let ignores_case = names_ignore_case(target);
         let fold = |text: &str| {
             if ignores_case {
                 text.to_lowercase()
@@ -1049,26 +1060,17 @@ impl CodingTools {
                 text.into_owned()
             })
         };
-        let real = kanonisch(&written);
-        let targets = [Some(written), real].into_iter().flatten().map(|target| {
-            let rel = target.strip_prefix(ws).map_or_else(|_| text(&target), text);
-            (
-                without_windows_aliases(&rel),
-                without_windows_aliases(&text(&target)),
-            )
-        });
-        let targets: Vec<(String, String)> = targets.collect();
+        let full = without_windows_aliases(&text(target));
+        let rel = target.strip_prefix(ws).unwrap_or(target);
+        let rel = without_windows_aliases(&text(rel));
+        let name = rel.rsplit('/').next().unwrap_or(&rel);
         self.protected
             .iter()
             .find(|pattern| {
                 let m = fold(pattern);
-                let full_pattern = text(&normalize(&ws.join(pattern)));
-                targets.iter().any(|(rel, full)| {
-                    let name = rel.rsplit('/').next().unwrap_or(rel);
-                    glob_match(&m, rel)
-                        || (!m.contains('/') && glob_match(&m, name))
-                        || glob_match(&full_pattern, full)
-                })
+                glob_match(&m, &rel)
+                    || (!m.contains('/') && glob_match(&m, name))
+                    || glob_match(&text(&normalize(&ws.join(pattern))), &full)
             })
             .cloned()
     }
@@ -2872,16 +2874,16 @@ fn tilde_aufgeloest(path: &str) -> PathBuf {
 }
 
 /// Does the file system of `path` ignore the case of names? Asked of the last
-/// part of an existing path that has letters: the same file must answer to the
-/// name in the opposite case. `false` for a path that does not exist.
+/// part of the path with ASCII letters: the same file must answer to the name
+/// in the opposite case. `false` if that part does not exist.
 #[cfg(unix)]
 fn names_ignore_case(path: &Path) -> bool {
     use std::os::unix::fs::MetadataExt;
-    let swap = |c: char| -> String {
-        if c.is_lowercase() {
-            c.to_uppercase().collect()
+    let swap = |c: char| {
+        if c.is_ascii_lowercase() {
+            c.to_ascii_uppercase()
         } else {
-            c.to_lowercase().collect()
+            c.to_ascii_lowercase()
         }
     };
     let id = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
@@ -4272,11 +4274,17 @@ mod tests {
         for name in ["work.lock", "sub/Keep.txt", "other.lock"] {
             std::fs::write(dir.join(name), "old").unwrap();
         }
-        std::fs::hard_link(dir.join("work.lock"), dir.join("WORK.LOCK")).ok();
-        std::fs::hard_link(dir.join("sub/Keep.txt"), dir.join("sub/kEEP.TXT")).ok();
+        for (name, other) in [("work.lock", "WORK.LOCK"), ("sub/Keep.txt", "sub/kEEP.TXT")] {
+            // Fails where the case is ignored: the name exists already.
+            let linked = std::fs::hard_link(dir.join(name), dir.join(other));
+            if linked.is_err() && !dir.join(other).exists() {
+                return; // A file system without hard links.
+            }
+        }
+        std::os::unix::fs::symlink("WORK.LOCK", dir.join("alias")).unwrap();
         let ct = CodingTools::new(dir.to_str().unwrap(), false)
             .with_protected_paths(vec!["work.lock".into(), "sub/keep.txt".into()]);
-        for path in ["WORK.LOCK", "sub/kEEP.TXT", "sub/Keep.txt"] {
+        for path in ["WORK.LOCK", "alias", "sub/kEEP.TXT", "sub/Keep.txt"] {
             let written = ct.write_file(path, "new").unwrap();
             assert!(written.starts_with("ERROR:"), "{path}: {written}");
         }
