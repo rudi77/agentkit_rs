@@ -316,11 +316,13 @@ Unterkommandos:
       Appends the items of an '--items' file (format below) to the latest
       run of an existing project. 'depends_on' may name any item of the
       project, existing ones or earlier entries of the same file. Refuses a
-      completed or canceled run. An invalid entry stops the command; entries
-      before it have already been created (same as 'create --items'). A file
-      that would push the run past max_work_items is refused as a whole,
-      before any entry is created. 'edit-item' and 'delete-item' change
-      items that already exist.
+      completed or canceled run. The whole file is validated before the
+      first item is created (same as 'create --items'): a file with an
+      invalid entry, or one that would push the run past max_work_items,
+      adds nothing. The message names the position of the invalid entry; a
+      file that is not valid JSON or misses a required field is reported by
+      line and column. 'edit-item' and 'delete-item' change items that
+      already exist.
 
   edit-item <work-item-id> -p <project-id> [--title T] [--description D]
          [--criterion TEXT]... [--clear-criteria] [-w DIR] [--dir DIR]
@@ -413,16 +415,17 @@ Unterkommandos:
       current journal is left alone (exit 0, no backup). Needs the project
       lock, so it never rewrites the journal of a live run.
 
---items-Dateiformat (JSON-Liste, wird in Dateireihenfolge angelegt):
+--items file format (JSON list, items are created in file order):
   [
     {\"title\": \"…\", \"description\": \"…\", \"kind\": \"implementation\",
      \"priority\": 5, \"depends_on\": [\"W-1\"],
      \"acceptance_criteria\": [\"…\"], \"required_role\": null,
      \"verification\": \"none\", \"executor\": \"single_agent\"}
   ]
-  'depends_on' darf nur auf vorher in derselben Datei stehende Items
-  verweisen (deren ID 'W-1', 'W-2', … in Anlegereihenfolge, 1-basiert nach
-  Position in der Datei) — ein Verweis nach vorn wird abgelehnt.
+  'depends_on' may name items that already exist and earlier entries of the
+  same file. IDs are assigned in creation order: 'W-1', 'W-2', … in a new
+  project; 'add-items' continues after the project's existing items. A
+  forward reference is refused.
   'acceptance_criteria' guide the agent. Set 'verification' to require a
   separate check. Only verified items can promote claims automatically.
   'verification' accepts \"none\", {\"automated_tests\": \"<command>\"},
@@ -1521,12 +1524,17 @@ fn resolve_executor_kind(field: Option<ExecutorField>) -> Result<ExecutorKind, S
     }
 }
 
-/// Legt die Items einer `--items`-Datei in Dateireihenfolge an. `depends_on`
-/// darf nur auf zuvor in DIESEM Aufruf angelegte Items verweisen — das prüft
-/// [`WorkState::validate_dependencies`] implizit: ein Vorwärts-Verweis zeigt
-/// auf eine ID, die es im Zustand noch nicht gibt, und wird als „existiert
-/// nicht" abgelehnt. Ein Zyklus ist damit strukturell unmöglich (§ siehe
-/// Plan), nicht nur durch eine Konvention.
+/// Creates the items of an `--items` file in file order. `depends_on` may name
+/// items that already exist in the project and earlier entries of the same
+/// file. A forward reference names an ID that does not exist yet, so
+/// [`WorkState::validate_dependencies`] refuses it, and a cycle is impossible
+/// by construction.
+///
+/// The whole file is validated before the first item is journaled: every
+/// entry is applied to a copy of the state, and an invalid file adds nothing.
+/// Otherwise the corrected file would add the entries before the error a
+/// second time. The items are then journaled one by one, not as a
+/// transaction: a write error in between leaves the items written so far.
 fn load_items_file(
     store: &WorkStore,
     run_id: &str,
@@ -1557,6 +1565,8 @@ fn load_items_file(
         .map(|p| p.budget.max_attempts_per_item)
         .unwrap_or_else(|| WorkBudget::default().max_attempts_per_item);
 
+    let mut planned = WorkState::clone(&store.snapshot());
+    let mut events = Vec::with_capacity(entries.len());
     for (idx, entry) in entries.into_iter().enumerate() {
         let position = idx + 1;
         let title = entry.title.trim();
@@ -1603,9 +1613,8 @@ fn load_items_file(
         let executor = resolve_executor_kind(entry.executor)
             .map_err(|e| format!("Item Position {position} ('{title}'): {e}"))?;
 
-        let snapshot = store.snapshot();
-        let id = snapshot.next_item_id();
-        if let Err(e) = snapshot.validate_dependencies(&id, &entry.depends_on) {
+        let id = planned.next_item_id();
+        if let Err(e) = planned.validate_dependencies(&id, &entry.depends_on) {
             return Err(format!("Item Position {position} ('{title}', {id}): {e}"));
         }
 
@@ -1631,9 +1640,14 @@ fn load_items_file(
             max_attempts: max_attempts_default,
             updated_at_ms: now_ms(),
         };
-        store
-            .submit(WorkEvent::WorkItemCreated { item })
-            .map_err(|e| e.to_string())?;
+        let event = WorkEvent::WorkItemCreated { item };
+        planned
+            .apply(&event)
+            .map_err(|e| format!("Item Position {position} ({id}): {e}"))?;
+        events.push(event);
+    }
+    for event in events {
+        store.submit(event).map_err(|e| e.to_string())?;
     }
     Ok(())
 }

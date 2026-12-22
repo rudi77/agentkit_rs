@@ -1617,11 +1617,16 @@ register it with the account's credentials (`-User`/`-Password`) and start it on
   `RunCanceled` for the latest run: every open item becomes `Canceled` for good, `run` refuses the
   run afterwards. It never writes the journal of a live run; it leaves a request and the run
   cancels itself once its workers have stopped. Worktrees of items that were running stay behind
-  (see "Ein Worktree bleibt liegen"). `add-items` appends the
-  entries of an `--items` file to the latest run through the same loader as `create --items`
-  (`depends_on` may also name existing items); a completed or canceled run refuses it.
-  `edit-item` and `delete-item` change existing items through their own journal events (see
-  "Editing and deleting items" above); like every writer, they need the project lock.
+  (see "Ein Worktree bleibt liegen"). `add-items` appends the entries of an `--items` file to the
+  latest run through the same loader as `create --items` (`depends_on` may also name existing
+  items); a completed or canceled run refuses it. The loader validates the whole file before it
+  creates the first item, so an invalid file adds nothing and the corrected file can be added as a
+  whole. The message names the position of the invalid entry; a file that is not valid JSON or
+  misses a required field is reported by line and column instead. This covers validation, not a
+  write error: the items are journaled one by one, and if writing fails in between (for example a
+  full disk), the items written so far stay in the project. `edit-item` and `delete-item` change
+  existing items through their own journal events (see "Editing and deleting items" above); like
+  every writer, they need the project lock.
 - **Kein `fsync` beim Anhängen.** Das Journal wird geschrieben und geflusht, aber nicht
   synchronisiert — ein Stromausfall kann die letzte Zeile abschneiden. Jede Zeile entsteht samt
   Umbruch in EINEM Schreibvorgang; eine abgeschnittene letzte Zeile wird beim Öffnen erkannt und

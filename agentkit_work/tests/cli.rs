@@ -3788,6 +3788,75 @@ fn add_items_with_an_unknown_dependency_is_refused_with_exit_1() {
     std::fs::remove_dir_all(&ws).ok();
 }
 
+/// An error in a later entry adds nothing, whatever the kind of error; the
+/// message names the entry. The corrected file then adds each item once,
+/// also with a dependency on an item of the same file.
+#[test]
+fn add_items_with_an_invalid_later_entry_adds_nothing() {
+    let ws = tmp_dir("add_items_atomic");
+    let (project_id, dir) = create_project_with_two_items(&ws);
+    let journal = dir.join("work.jsonl");
+    let before = std::fs::read_to_string(&journal).unwrap();
+    let first = json!({"title": "A", "description": "Step A.", "kind": "implementation"});
+
+    for (second, expected) in [
+        (
+            json!({"title": "B", "description": "b", "kind": "implementation",
+                   "depends_on": ["W-9"]}),
+            "'W-9'",
+        ),
+        (
+            json!({"title": " ", "description": "b", "kind": "implementation"}),
+            "title",
+        ),
+        (
+            json!({"title": "B", "description": "b", "kind": "nonsense"}),
+            "'nonsense'",
+        ),
+        (
+            json!({"title": "B", "description": "b", "kind": "implementation",
+                   "verification": "nonsense"}),
+            "nonsense",
+        ),
+    ] {
+        let (code, _out, err) = run_add_items(&ws, &project_id, json!([first, second]));
+        assert_eq!(code, ExitCode::GeneralError, "{second}");
+        assert!(
+            err.contains("Position 2") && err.contains(expected),
+            "{err}"
+        );
+        assert_eq!(
+            std::fs::read_to_string(&journal).unwrap(),
+            before,
+            "{second}"
+        );
+    }
+
+    // A missing field fails while the file is parsed: no position, but the
+    // place in the file.
+    let (code, _out, err) = run_add_items(
+        &ws,
+        &project_id,
+        json!([first, {"title": "B", "kind": "implementation"}]),
+    );
+    assert_eq!(code, ExitCode::GeneralError);
+    assert!(err.contains("line 1 column"), "{err}");
+    assert_eq!(std::fs::read_to_string(&journal).unwrap(), before);
+
+    let (code, _out, err) = run_add_items(
+        &ws,
+        &project_id,
+        json!([first, {"title": "B", "description": "b", "kind": "implementation",
+                       "depends_on": ["W-3"]}]),
+    );
+    assert_eq!(code, ExitCode::Success, "{err}");
+    let state = agentkit_work::WorkStore::open(&dir).unwrap().snapshot();
+    assert_eq!(state.items.len(), 4);
+    assert_eq!(state.items["W-4"].dependencies, ["W-3"]);
+
+    std::fs::remove_dir_all(&ws).ok();
+}
+
 #[test]
 fn add_items_to_a_canceled_run_is_refused() {
     let ws = tmp_dir("add_items_canceled");
