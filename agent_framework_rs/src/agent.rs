@@ -31,7 +31,7 @@ use crate::memory::{
 };
 use crate::planning::Plan;
 use crate::skills::Skills;
-use crate::tools::ToolRegistry;
+use crate::tools::{track_carrier, CarrierId, ToolRegistry};
 use crate::LongTermMemory;
 pub(crate) use bus_run::BusRun;
 use pruefpflicht::Pruefpflicht;
@@ -1128,6 +1128,7 @@ impl Agent {
         };
         self.prompt_images.bind(task);
         self.verlauf().add_user(task);
+        self.tools.user_turn_started();
 
         let mut abgeschnitten_nudged = false;
         let mut stand = Laufstand::neu(&self.tools);
@@ -1374,6 +1375,9 @@ impl Agent {
                 "",
             ));
         }
+        // Before this step's tools run: what the model saw, and what is gone.
+        let left = self.verlauf().take_left_carriers();
+        self.tools.step_started(&left);
         self.report_complete_calls(on_event);
         on_event(self.context_snapshot_event(-1, "", Some(step)));
         // A listener may press stop on that usage (`--token-limit`): then no
@@ -1581,7 +1585,9 @@ impl Agent {
         pruefpflicht.nach_delegation(schrieb_selbst);
         let mut wiederholt = false;
 
-        for (i, (aufruf, (result, err, duration))) in aufrufe.iter().zip(results).enumerate() {
+        for (i, (aufruf, (result, err, duration, carrier))) in
+            aufrufe.iter().zip(results).enumerate()
+        {
             let Aufruf { id, name, args, .. } = aufruf;
             if let Some(error) = err {
                 on_event(
@@ -1613,7 +1619,7 @@ impl Agent {
                 .with_call_id(id.clone())
                 .with_duration(duration),
             );
-            self.verlauf().add_tool_result(id, name, &result);
+            self.verlauf().add_tool_result(id, name, &result, carrier);
         }
 
         if stand.kann_delegieren
@@ -1631,7 +1637,7 @@ impl Agent {
 
     /// Return results in call order. Measure inside each worker because
     /// publishing waits for the entire batch, even for serial execution.
-    fn execute_tools(&self, aufrufe: &[Aufruf]) -> Vec<(String, Option<String>, Duration)> {
+    fn execute_tools(&self, aufrufe: &[Aufruf]) -> Vec<ToolOutcome> {
         let tools = &self.tools;
         let cancel = self.run.cancel();
         // An order-sensitive tool in the batch makes the whole batch run in
@@ -1642,30 +1648,31 @@ impl Agent {
         let run_one = |aufruf: &Aufruf| {
             // Skipped calls still need a result for each call ID.
             if let Some(f) = &aufruf.fehler {
-                return (f.clone(), None, Duration::ZERO);
+                return (f.clone(), None, Duration::ZERO, None);
             }
             if stopped(cancel.as_ref()) {
                 return (
                     "ERROR: abgebrochen — nicht mehr ausgeführt.".to_string(),
                     None,
                     Duration::ZERO,
+                    None,
                 );
             }
             let args = aufruf.args.clone();
-            let call = || tools.call(&aufruf.name, args);
+            let call = || track_carrier(|| tools.call(&aufruf.name, args));
             let started = Instant::now();
-            let result = if parallel {
+            let (result, carrier) = if parallel {
                 // Preserve the worker's elapsed time without exposing its
                 // panic payload. Serial panics still unwind the caller.
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(call))
-                    .unwrap_or_else(|_| Err("Tool panicked".into()))
+                    .unwrap_or_else(|_| (Err("Tool panicked".into()), None))
             } else {
                 call()
             };
             let elapsed = started.elapsed();
             match result {
-                Ok(s) => (s, None, elapsed),
-                Err(e) => (format!("ERROR: {e}"), Some(e), elapsed),
+                Ok(s) => (s, None, elapsed, carrier),
+                Err(e) => (format!("ERROR: {e}"), Some(e), elapsed, carrier),
             }
         };
 
@@ -2050,6 +2057,10 @@ impl Laufstand {
         zaehler.1 >= WIEDERHOLUNG_SCHWELLE
     }
 }
+
+/// Result text, raw error, duration, and the identity of a carrier result
+/// (see [`crate::tools::carrier_id`]).
+type ToolOutcome = (String, Option<String>, Duration, Option<CarrierId>);
 
 /// Ein Tool-Aufruf des Modells, fertig zum Ausführen. Vom Tool-Call-Value
 /// bleibt nur die id (für das Pairing mit der `tool`-Nachricht).

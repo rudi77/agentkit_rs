@@ -111,11 +111,12 @@ sonst:
   sowie Reset, Rewind, Übernahme, Verdichten und Speichern laufen über die borgende Sicht
   `Verlauf`, die beide zugleich bedient. Die `#[cfg(feature = "ctxman")]`-Weichen stehen
   damit dort statt im Loop; `Agent::memory` und `Agent::context` bleiben öffentlich.
-- **Zwei Nähte zum Mitlesen und Abschließen.** `McpHub::on_tool_result` meldet jedes
-  erfolgreiche MCP-Tool-Ergebnis an einen Zuhörer — MCP-Tools kommen nach den
-  Frontend-Tools in die Registry und werden bei jedem Umschalten neu eingeklinkt, an
-  der Registry kann man sie also nicht abhören. `Agent::on_session_end` ruft das
-  ACP-Frontend, wenn der Editor die Verbindung schließt; der Kern selbst ruft es nie.
+- **Two seams for listening and closing.** `CodingTools::on_mcp_tool_result` reports the
+  successful MCP tool results of one agent and its delegates to a listener. MCP tools join
+  the registry after the frontend's tools and again on every toggle, so the registry is no
+  place to listen. `McpHub::on_tool_result` does the same for the whole hub, but only for
+  agents without a listener of their own. The ACP frontend calls `Agent::on_session_end`
+  when the editor closes the connection; the core itself never calls it.
 - **`FactListener` — Fakten des Kontext-Managements an einen zweiten Empfänger.**
   `ManagedContext::set_fact_listener` meldet jeden promoteten Fakt zusätzlich zur
   Fakten-Datei weiter. Der Kern weiß nicht, wohin (die Executable: in den Graphen).
@@ -139,31 +140,33 @@ sonst:
 - **PLAN-Event trägt strukturierte Daten.** Statt eines vorgerenderten Strings
   überträgt `EventData::Plan` die Schrittliste (`Vec<Step>`); das jeweilige Frontend
   rendert sie selbst (CLI mehrzeilig, TUI einzeilig) via `render_steps`.
-- **Abbruch greift auch in die Tool-Ausführung.** Das Python-Original prüft das
-  `threading.Event` nur zwischen den Loop-Schritten. Hier bricht der Stop-Knopf
-  zusätzlich einen LAUFENDEN `run_shell`/`git`-Kindprozess sofort ab
-  (`run_with_timeout` pollt den Cancel und beendet unter Unix die ganze Prozessgruppe
-  des Kinds, also auch dessen eigene Kinder; unter Windows nur den direkten
-  Kindprozess) und überspringt nach
-  dem Abbruch noch ausstehende Tool-Aufrufe mit einem weichen `ERROR: abgebrochen.`
-  (jede `tool_call`-id behält so ihr Ergebnis). Dasselbe gilt für einen Abbruch
-  mitten im Stream: der schon gestreamte Text bleibt im Verlauf, ein Tool-Aufruf mit
-  abgeschnittenen Argumenten fällt weg, ein vollständiger, aber nicht mehr ausgeführter
-  bekommt `(abgebrochen — kein Ergebnis geliefert)` — sonst lehnte der Provider jede
-  Folgeanfrage der Sitzung mit HTTP 400 ab. Den Abbruch melden vier Stellen im Loop
-  (vor einem Schritt, mitten im Stream, beim Warten auf Hintergrund-Sub-Agenten, vor
-  einem Tool-Aufruf); das `cancelled`-Ereignis und den Sentinel `(abgebrochen)` baut
-  dabei nur `Agent::abbrechen`. Die drei Sentinels stehen als Konstanten in
-  `src/agent.rs`; ihre Werte sind Vertrag mit Frontends, agentkit-swarm und agentkit-work.
+- **Cancellation reaches into tool execution.** The Python original checks its
+  `threading.Event` only between loop steps. Here the stop button also ends a RUNNING
+  `run_shell`/`git` child with its whole process tree at once (`run_with_timeout` polls the
+  cancel; details below, "Timeout and cancellation end the whole process tree") and skips
+  the tool calls still outstanding with a soft `ERROR: abgebrochen.`, so every `tool_call`
+  id keeps its result. The same holds for a cancellation in the middle of the stream: the
+  text already streamed stays in the history, a tool call with cut-off arguments is dropped,
+  a complete one that no longer ran gets `(abgebrochen — kein Ergebnis geliefert)`;
+  otherwise the provider would reject every further request of the session with HTTP 400.
+  Four places in the loop report the cancellation (before a step, mid-stream, while waiting
+  for background sub-agents, before a tool call); only `Agent::abbrechen` builds the
+  `cancelled` event and the sentinel `(abgebrochen)`. The three sentinels are constants in
+  `src/agent.rs`; their values are a contract with frontends, agentkit-swarm and
+  agentkit-work.
 - **Kindprozesse von Tools und Hooks erben kein stdin; Windows bevorzugt `pwsh`.**
   `run_with_timeout` setzt stdin auf null — im ACP-/MCP-Server-Modus wäre es sonst die
   Protokoll-Pipe (PowerShell wartet dort nach `-Command` auf ein EOF, das nie kommt).
   Unter Windows nutzt `shell_command` `pwsh` (PowerShell 7), falls auf dem PATH, sonst
   `powershell`, jeweils mit `-NoProfile -NonInteractive`. Kein Python-Pendant.
-- **Timeout und Abbruch beenden den ganzen Prozessbaum, auch unter Windows.** Unter Unix
-  bekommt die Prozessgruppe des Kindes SIGKILL, unter Windows läuft vor `Child::kill` ein
-  `taskkill /T /F` — sonst lief ein Build unter der beendeten PowerShell weiter. Beides ohne
-  Abhängigkeit; ein Enkel, dessen Elternprozess schon beendet ist, entgeht `taskkill /T`.
+- **Timeout and cancellation end the whole process tree, on Windows too.** On Unix the child's
+  process group gets SIGKILL. On Windows a foreground command runs in the same kind of Job
+  Object as a background shell (`src/coding/shells/lifeline.rs`), so closing the job ends every
+  descendant, including one whose parent already exited, and so does a forced exit of agentkit.
+  A command that ends regularly releases its job first: a server it left running stays alive.
+  If the job cannot be set up, `taskkill /T /F` ends the tree as before; when that fails, the
+  tool result and a warning to the user say that processes may still be running. No
+  dependency for either.
 - **Suche überspringt mehr Ordner und ist abbrechbar.** Die Ignore-Liste von `glob_files`/`grep`
   enthält zusätzlich `target`, `.codegraph` und `.claude/worktrees` (Repo-Kopien paralleler
   Sessions; `.claude` selbst bleibt durchsuchbar) — ein `grep **/*` über GB an Build-Artefakten
@@ -464,7 +467,14 @@ sonst:
   a file that does not fit comes with the next call that reaches it. "Once" means once per
   conversation of one agent (registry): a sub-agent has its own context and gets the note
   again, and `/clear`, a rewind or a compaction by the agent (`ToolRegistry::on_context_reset`)
-  shows it again. Not covered: ctxman evicting the result on its own. Graph evidence
+  shows it again. When ctxman externalizes, evicts or compacts single results on its own, only
+  the directories whose note came with those results are shown again (issue #379). The agent
+  remembers which call carried which note (`tools::track_carrier`); the text of a result never
+  decides. A full `read_file` of the `AGENTS.md` itself is a carrier too. A directory
+  counts as seen from the next model step on: several writes of one response into a new
+  directory are all refused (issue #421). Per directory and user turn, writes are refused in
+  at most one model step: if the note is needed again later in the turn, the write runs and
+  the note comes with its result, so a small context cannot block it. Graph evidence
   (`agentkit_graph`) attributes only the file content to the file read, never the appended
   note (`without_nested_instructions`). `AGENTKIT_NESTED_INSTRUCTIONS=0` (or
   `false`/`off`/`no`, also via the `env` block of `config.json`) turns it off — an
@@ -546,14 +556,18 @@ sonst:
   sind also austauschbar. **Skripte legen nichts an**: weder `-p` noch `--repl` mit
   gepiptem stdin (die Benchmark-Pipeline ruft agentkit tausendfach auf). Aufgeräumt wird
   nicht automatisch — der Verlauf soll nicht hinter dem Rücken verschwinden.
-- **Read-only git-Tools** (`git_status`, `git_diff`, `git_log`, `git_show` in `src/coding.rs`,
-  kein Python-Pendant). Workspace-gebunden, ohne Approval (nur lesende Subkommandos,
-  strukturierte Argumente statt Shell-Strings — Refs/Pfade, die wie Optionen aussehen,
-  werden abgelehnt). Weil sie ohne Rückfrage laufen, startet git dabei nichts aus der
-  Repo-Konfiguration (`core.fsmonitor`, Pager, externe Diff-/Textconv-Treiber sind
-  abgeschaltet), und `write_file`/`edit_file` schreiben nicht unter `.git/`. Teil von `READ_ONLY_TOOLS`, damit die `reviewer`-/`explorer`-Rollen
-  Diffs und Historie sehen, ohne `run_shell`-Freigaben zu brauchen. Grundlage des
-  PR-Review-Beispiels (`examples/pr_review`).
+- **Read-only git tools** (`git_status`, `git_diff`, `git_log`, `git_show` in `src/coding.rs`,
+  no Python counterpart). Bound to the workspace, no approval (only reading subcommands,
+  structured arguments instead of shell strings; refs/paths that look like options are
+  refused). Because they run without asking, Git starts nothing from the repository
+  configuration (`core.fsmonitor`, pager, external diff and textconv drivers are switched
+  off), and `write_file`/`edit_file` do not write below `.git/`. Inherited `GIT_DIR`,
+  `GIT_WORK_TREE` and the other repository-location variables (an agent started from a Git
+  hook) are dropped, so they report on the repository the workspace belongs to; if the
+  workspace is a folder inside a larger repository, that includes changes outside the
+  folder. `git_command` does the same for the other Git calls of the crates. Part of `READ_ONLY_TOOLS`, so
+  the `reviewer`/`explorer` roles see diffs and history without `run_shell` approvals. Basis
+  of the PR review example (`examples/pr_review`).
 - **Invalid UTF-8** (`src/coding.rs`). Unlike Python's lossy reads, `read_file`
   (including line ranges) and `edit_file` both return a soft `ERROR:` for invalid
   UTF-8. This prevents a read and rewrite from silently replacing original bytes.
@@ -846,7 +860,10 @@ sonst:
   cannot set it) the coding tools add `web_fetch`: one GET of a public `http://`/`https://`
   URL, returned as text. It goes through the guardrails and the approval like `run_shell`, as
   the command `web_fetch <url>` (shell separators and `$<>` percent-encoded, so the approval
-  path sees one command with the program `web_fetch`), and is declared destructive, so
+  path sees one command with the program `web_fetch`; a callback learns the asking tool and the
+  plain URL from `ApprovalRequest::for_command`, which ACP uses to show a fetch instead of a
+  shell command; a shell program of the same name has the rule name `shell:web_fetch`, so
+  allowing one never allows the other), and is declared destructive, so
   `--dry-run` blocks it and read-only roles do not get it. SSRF guard: a custom ureq resolver
   drops every non-public address (loopback, private, link-local incl. cloud metadata, CGN,
   multicast, documentation and benchmark nets, IPv6 outside `2000::/3`, `2001::/23`,
@@ -1776,7 +1793,9 @@ trying to start the URL as a program.
 The client does not support the legacy HTTP+SSE transport (`"type": "sse"`),
 the optional server-to-client `GET` stream, resuming a broken event stream
 (`Last-Event-ID`) or OAuth. Header values are sent as written (no
-environment expansion) and never printed. A URL server answers each request as one
+environment expansion) and never printed. `Mcp-Session-Id` and `MCP-Protocol-Version`
+belong to the transport: configured values are not sent, and agentkit warns about them
+at the start. A URL server answers each request as one
 JSON body or as an event stream. The client answers server requests on both
 transports the same way: `ping` with `{}`, every other request with `-32601` ("Method
 not found"); notifications are dropped. Over HTTP the answer to a request inside an
@@ -1840,9 +1859,13 @@ edit it), so it needs the same approval as `run_shell`: the approval prompt show
 command line, `-y` and the persistent allow list apply as for a shell command, and a
 headless run without either keeps the server down with an error. Library callers
 enable restarts with `MCPClient::set_restart_approval` or `McpHub::set_restart_approval`.
-`build_coding_agent` passes its `run_shell` approval. Without approval the server
+`build_coding_agent` passes its `run_shell` approval. When several agents share one
+`McpHub` (the sessions of `agentkit acp`), the agent whose call needs the restart is
+asked, also for calls of its sub-agents and swarm members. The restart limit is shared by
+all of them, as they share the connection. A client registered with `MCPClient::register`
+is asked only through its own `set_restart_approval`. Without approval the server
 stays down. The old process is ended before the new one
-starts. At most three restarts per server and session, then the server stays down with
+starts. At most three restarts per server connection, then the server stays down with
 an error naming it. A cancelled run does not wait for or start a restart. The call that
 was running when the server died returns an error and is never repeated, since it may
 already have had an effect. The tool list stays as loaded at connect: a tool the
@@ -1856,7 +1879,7 @@ on a request that carried its `Mcp-Session-Id`. The next tool, resource or promp
 request first runs a fresh `initialize` on the same URL with the same headers.
 The call that got the `404` returns an error and is never sent again. No
 approval is asked, since no local code runs. The bound (three new sessions per server
-and agentkit session), the fixed tool list and the cancel behaviour are those of a stdio
+connection), the fixed tool list and the cancel behaviour are those of a stdio
 restart; a run cancelled while the new session is negotiated sends no call. Any other
 HTTP error, also one that reaches a call in flight on the ended session, and a `404`
 without a session id, stays a plain error of that call. Redirects are still not

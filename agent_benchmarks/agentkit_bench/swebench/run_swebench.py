@@ -269,7 +269,7 @@ def agent_command(max_steps: int, provider: str, workspace: str) -> str:
         # Das Work-Verzeichnis liegt im Beobachtungs-Mount, der Work-Reiter im
         # Betrachter findet es damit neben dem Trace.
         return (
-            f'PID=$({BINARY_DEST} work create --title "SWE-bench" --objective "$SWE_TASK" '
+            f'PID=$({BINARY_DEST} work create --title "SWE-bench" --objective="$SWE_TASK" '
             f"-w {shlex.quote(workspace)} --dir {OUT_MOUNT}/work "
             f"--max-items {bench_work_max_items()} --max-steps {max_steps} "
             f"</dev/null | tail -1); "
