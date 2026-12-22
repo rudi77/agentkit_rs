@@ -581,6 +581,13 @@ pub(super) fn run_work_cmd(rest: &[String]) -> std::io::Result<()> {
     // kennt `agentkit`, aber nicht `agentkit-graph` — CLAUDE.md), nur dieses
     // Crate kennt beide Bibliotheken und kann `FrontendTools` bauen.
     let flags = extract_frontend_flags(rest);
+    if let Some(option) = &flags.missing_value {
+        eprintln!(
+            "[ERROR] Missing value for '{option}' in 'agentkit work'. A value that starts with \
+             '-' needs the form '{option}=VALUE'."
+        );
+        std::process::exit(ExitCode::GeneralError.code());
+    }
     let work_argv = flags.rest;
     // Dasselbe Gedächtnis wie im normalen Lauf: Default-Ort im
     // Arbeitsverzeichnis, `--graph DIR` für einen anderen, `--no-graph` für
