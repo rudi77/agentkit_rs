@@ -19,6 +19,11 @@
 //! starts a fresh one ([`HttpSession::renewed`]) with a new `initialize`
 //! before the next call. A `404` without a session id stays a plain error.
 //!
+//! A stop (the run's cancel flag) does not wait for the server: the exchange
+//! runs on a thread of its own ([`HttpSession::request_with_cancel`]), the
+//! caller returns at once and the server gets `notifications/cancelled`. The
+//! late answer is dropped.
+//!
 //! Dropping the last handle of a session that the server did not end sends
 //! `DELETE` with its `Mcp-Session-Id` (MCP spec: a client that no longer needs
 //! a session should end it). Bounded by [`CLOSE_TIMEOUT`], connect included;
@@ -30,10 +35,12 @@
 //! stream resumption (`Last-Event-ID`), OAuth. Static headers (for example
 //! `Authorization`) come from the `.mcp.json` entry.
 
+use crate::agent::{stopped, Cancel};
 use crate::jsonrpc::RpcError;
 use serde_json::{json, Value};
 use std::io::{BufRead, BufReader, Read};
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use std::sync::mpsc::{channel, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
@@ -47,6 +54,13 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// included, so closing agentkit never waits long for a slow or unreachable
 /// server. Same grace as a stdio server gets to exit.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Upper bound for the `notifications/cancelled` of a stopped request. Nobody
+/// waits for it.
+const CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// How often a waiting request looks at the cancel flag.
+const CANCEL_POLL: Duration = Duration::from_millis(50);
 
 /// Most answers to server requests in flight at once per session; more are
 /// dropped (like the stdio reply queue when full), so a server flooding a
@@ -85,8 +99,11 @@ struct Endpoint {
 
 pub(crate) struct HttpSession {
     endpoint: Arc<Endpoint>,
-    next_id: AtomicU64,
-    state: Mutex<State>,
+    next_id: Arc<AtomicU64>,
+    state: Arc<Mutex<State>>,
+    /// `false` for the handle of a request thread ([`HttpSession::for_thread`]):
+    /// only the session itself ends the session at the server when dropped.
+    ends_session: bool,
 }
 
 /// A request agent that follows no redirects: they would replay the
@@ -119,8 +136,20 @@ impl HttpSession {
                 expired: AtomicBool::new(false),
                 pending_answers: AtomicUsize::new(0),
             }),
-            next_id: AtomicU64::new(1),
-            state: Mutex::new(State::default()),
+            next_id: Arc::new(AtomicU64::new(1)),
+            state: Arc::default(),
+            ends_session: true,
+        }
+    }
+
+    /// A second handle to the same session for a request thread. A stopped
+    /// request can outlive the session; it must not delay its `DELETE`.
+    fn for_thread(&self) -> Self {
+        HttpSession {
+            endpoint: self.endpoint.clone(),
+            next_id: self.next_id.clone(),
+            state: self.state.clone(),
+            ends_session: false,
         }
     }
 
@@ -142,16 +171,80 @@ impl HttpSession {
         (state.session_id.clone(), state.protocol_version.clone())
     }
 
-    /// One request with a response, bounded by `timeout` for the whole exchange
-    /// (connect, send, reading the stream).
+    #[cfg(test)]
     pub(crate) fn request(
         &self,
         method: &str,
         params: Value,
         timeout: Duration,
     ) -> Result<Value, RpcError> {
-        let deadline = Instant::now() + timeout;
+        self.request_with_cancel(method, params, timeout, None)
+    }
+
+    /// One request with a response, bounded by `timeout` for the whole exchange
+    /// (connect, send, reading the stream).
+    ///
+    /// `ureq` cannot be interrupted, so with a cancel flag the exchange runs on
+    /// a thread of its own while this one watches the flag. After a stop that
+    /// thread lives on for what is left of `timeout` at most, and its result
+    /// goes nowhere.
+    pub(crate) fn request_with_cancel(
+        &self,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+        cancel: Option<&Cancel>,
+    ) -> Result<Value, RpcError> {
+        if stopped(cancel) {
+            return Err(RpcError::Cancelled);
+        }
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+        if cancel.is_none() {
+            return self.exchange(id, method, params, timeout);
+        }
+        let (tx, rx) = channel();
+        let (session, sent_method) = (self.for_thread(), method.to_string());
+        std::thread::spawn(move || {
+            let _ = tx.send(session.exchange(id, &sent_method, params, timeout));
+        });
+        loop {
+            match rx.recv_timeout(CANCEL_POLL) {
+                Ok(reply) => return reply,
+                Err(RecvTimeoutError::Disconnected) => return Err(RpcError::Closed),
+                Err(RecvTimeoutError::Timeout) if stopped(cancel) => {
+                    // The MCP lifecycle forbids cancelling `initialize`.
+                    if method != "initialize" {
+                        self.send_cancelled(id);
+                    }
+                    return Err(RpcError::Cancelled);
+                }
+                Err(RecvTimeoutError::Timeout) => {}
+            }
+        }
+    }
+
+    /// Tells the server that nobody waits for request `id` any more. Best
+    /// effort, from a thread of its own: a stop never waits for the server.
+    fn send_cancelled(&self, id: u64) {
+        let session = self.for_thread();
+        std::thread::spawn(move || {
+            let msg = crate::jsonrpc::notification(
+                "notifications/cancelled",
+                json!({"requestId": id, "reason": "cancelled"}),
+            );
+            let _ = session.post(&msg, CANCEL_TIMEOUT);
+        });
+    }
+
+    /// Sends request `id` and reads until its response.
+    fn exchange(
+        &self,
+        id: u64,
+        method: &str,
+        params: Value,
+        timeout: Duration,
+    ) -> Result<Value, RpcError> {
+        let deadline = Instant::now() + timeout;
         let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
         let resp = self.post(&msg, timeout)?;
         // The session id normally arrives on `initialize`; the latest one seen is used.
@@ -339,7 +432,9 @@ impl Endpoint {
 
 impl Drop for HttpSession {
     fn drop(&mut self) {
-        self.close();
+        if self.ends_session {
+            self.close();
+        }
     }
 }
 
@@ -623,6 +718,31 @@ pub(crate) mod tests {
     fn unrelated_json_with_matching_id_is_not_a_response() {
         let body = r#"[{"id":3,"log":"busy"},{"id":3,"result":42}]"#;
         assert_eq!(read_json(body.as_bytes(), 3).unwrap()["result"], 42);
+    }
+
+    /// The MCP lifecycle forbids cancelling `initialize`: a stop ends the wait,
+    /// but the server gets no `notifications/cancelled`.
+    #[test]
+    fn a_stopped_initialize_is_not_cancelled_at_the_server() {
+        let cancel = crate::new_cancel();
+        let stop = cancel.clone();
+        let (url, log) = mock_server(move |_| {
+            stop.store(true, Ordering::SeqCst);
+            std::thread::sleep(Duration::from_secs(1));
+            Reply("200 OK", vec![], "{}".into())
+        });
+        let session = HttpSession::new(&url, &[]);
+        let err = session
+            .request_with_cancel(
+                "initialize",
+                json!({}),
+                Duration::from_secs(5),
+                Some(&cancel),
+            )
+            .unwrap_err();
+        assert_eq!(err, RpcError::Cancelled);
+        std::thread::sleep(Duration::from_millis(300));
+        assert_eq!(log.lock().unwrap().len(), 1, "only the request itself");
     }
 
     #[test]
