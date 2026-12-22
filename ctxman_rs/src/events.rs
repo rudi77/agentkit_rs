@@ -53,31 +53,6 @@ pub struct Event {
     pub created_at: i64,
 }
 
-impl Event {
-    /// The segments whose full content this event took out of the rendered
-    /// context: externalized (a reference stays), evicted, or replaced by a
-    /// compaction summary. Empty for every other event. One segment can be
-    /// reported twice: externalized first, evicted later.
-    ///
-    /// For hosts that keep state about what the model still sees. Segments
-    /// that leave with a popped frame or through `on_tool_removed` have no
-    /// event of their own and are not reported.
-    pub fn removed_segment_ids(&self) -> Vec<Ulid> {
-        let ids = match self.event_type {
-            types::SEGMENT_EXTERNALIZED | types::SEGMENT_EVICTED => &self.payload["segment_id"],
-            types::UNIT_EVICTED => &self.payload["segment_ids"],
-            types::COMPACTION_COMPLETED => &self.payload["source_ids"],
-            _ => return Vec::new(),
-        };
-        let ids = ids
-            .as_array()
-            .map_or(std::slice::from_ref(ids), Vec::as_slice);
-        ids.iter()
-            .filter_map(|id| id.as_str()?.parse().ok())
-            .collect()
-    }
-}
-
 /// Optionaler synchroner Mithörer (zusätzlich zum internen Log) — z. B. für Logging oder
 /// Metriken des Hosts. Wird an den Commit-Punkten der Operationen aufgerufen.
 ///

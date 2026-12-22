@@ -1043,7 +1043,7 @@ impl CodingTools {
         path: &str,
         whole_file: bool,
         budget: usize,
-        seen: &Mutex<std::collections::HashSet<PathBuf>>,
+        seen: &nested_instructions::Seen,
     ) -> Option<String> {
         let target = kanonisch(&self.safe_read(path).ok()?)?;
         let dir = if target.is_dir() {
@@ -1052,25 +1052,9 @@ impl CodingTools {
             target.parent()?.to_path_buf()
         };
         let own = whole_file.then_some(target.as_path());
-        nested_instructions::note(&self.inner.workspace, &dir, own, budget, seen)
-    }
-
-    /// The nested-instructions note a write to `path` has to wait for, or
-    /// `None`. The target may not exist yet: its nearest existing directory
-    /// counts.
-    fn nested_instructions_before_write(
-        &self,
-        path: &str,
-        seen: &Mutex<std::collections::HashSet<PathBuf>>,
-    ) -> Option<String> {
-        let dir = nested_instructions::existing_dir(&self.safe_write(path).ok()?)?;
-        nested_instructions::note(
-            &self.inner.workspace,
-            &dir,
-            None,
-            nested_instructions::NOTE_LIMIT,
-            seen,
-        )
+        seen.lock()
+            .ok()?
+            .note(&self.inner.workspace, &dir, own, budget)
     }
 
     pub fn list_files(&self, path: &str) -> Result<String, String> {
@@ -2256,9 +2240,8 @@ Verhalten herstellt."
         }
 
         // One set per registration = per agent: see `nested_instructions::Seen`.
-        let seen: Option<nested_instructions::Seen> = self
-            .nested_instructions
-            .then(|| Arc::new(Mutex::new(std::collections::HashSet::new())));
+        let seen: Option<nested_instructions::Seen> =
+            self.nested_instructions.then(Default::default);
         if let Some(seen) = &seen {
             // The note may be gone from the context after a reset, rewind or
             // compaction: show it again then.
@@ -2269,9 +2252,11 @@ Verhalten herstellt."
                 }
             }));
             // ctxman drops single results on its own: only their notes are gone.
-            let (me, seen) = (self.clone(), seen.clone());
-            registry.on_results_left(Arc::new(move |gone, present| {
-                nested_instructions::forget(&me, &seen, gone, present);
+            let some = seen.clone();
+            registry.on_carrier_change(Arc::new(move |change| {
+                if let Ok(mut seen) = some.lock() {
+                    seen.carrier_changed(change);
+                }
             }));
         }
 

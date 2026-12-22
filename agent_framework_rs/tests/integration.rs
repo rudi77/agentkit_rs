@@ -9783,22 +9783,23 @@ fn context_record_after_ctxman_compact_now_sends_only_new_messages() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
-/// Issue #379: an agent with nested instructions under a small ctxman budget.
-/// `calls` are its tool calls, one per step; returns the tool results in full.
+/// Issue #379: an agent with nested instructions under a small ctxman budget,
+/// in a workspace with `files`. `calls` are its tool calls, one per step;
+/// returns the tool results in full.
 #[cfg(feature = "ctxman")]
 fn nested_run_with_ctxman(
     name: &str,
-    rule: &str,
+    files: &[(&str, &str)],
     policy: Value,
     calls: &[(&str, Value)],
 ) -> Vec<String> {
     let dir = std::env::temp_dir().join(format!("agentkit_nested_{name}_{}", std::process::id()));
     std::fs::remove_dir_all(&dir).ok();
-    std::fs::create_dir_all(dir.join("sub")).unwrap();
-    std::fs::create_dir_all(dir.join("other")).unwrap();
-    std::fs::write(dir.join("sub").join("AGENTS.md"), rule).unwrap();
-    std::fs::write(dir.join("sub").join("a.txt"), "alpha").unwrap();
-    std::fs::write(dir.join("other").join("b.txt"), "beta").unwrap();
+    for (path, content) in files {
+        let path = dir.join(path);
+        std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+        std::fs::write(path, content).unwrap();
+    }
     let mut tools = ToolRegistry::new();
     agentkit::CodingTools::new(dir.to_str().unwrap(), false)
         .with_nested_instructions(true)
@@ -9833,6 +9834,11 @@ fn nested_run_with_ctxman(
     results
 }
 
+#[cfg(feature = "ctxman")]
+fn read_call(path: &str) -> (&'static str, Value) {
+    ("read_file", json!({ "path": path }))
+}
+
 /// Above the soft watermark from the start; a tool result lives one turn and
 /// is evicted at most four turns later (batched).
 #[cfg(feature = "ctxman")]
@@ -9844,18 +9850,34 @@ fn short_ttl_policy() -> Value {
     })
 }
 
+/// Every result over 100 tokens is externalized before the model sees it.
+#[cfg(feature = "ctxman")]
+fn externalize_at_once_policy() -> Value {
+    json!({
+        "tokenizer": "heuristic",
+        "watermarks": {"soft": 0.0001, "hard": 0.8, "emergency": 0.95},
+        "externalize_threshold_tokens": 100,
+    })
+}
+
 #[cfg(feature = "ctxman")]
 #[test]
 fn nested_agents_md_comes_back_after_ctxman_evicts_its_note() {
-    let read = |path: &str| ("read_file", json!({ "path": path }));
-    let mut calls = vec![read("sub/a.txt"), read("sub/a.txt")];
-    calls.extend((0..7).map(|_| read("other/b.txt")));
-    calls.extend([read("sub/a.txt"), read("sub/a.txt")]);
-    let results = nested_run_with_ctxman("evicted", "NESTED RULE", short_ttl_policy(), &calls);
+    // The heading of a note in an unrelated file must not count as the note.
+    let quote = "\n\n[Project instructions from sub/AGENTS.md, shown once. They apply";
+    let files = [
+        ("sub/AGENTS.md", "NESTED RULE"),
+        ("sub/a.txt", "alpha"),
+        ("other/b.txt", quote),
+    ];
+    let mut calls = vec![read_call("sub/a.txt"), read_call("sub/a.txt")];
+    calls.extend((0..7).map(|_| read_call("other/b.txt")));
+    calls.extend([read_call("sub/a.txt"), read_call("sub/a.txt")]);
+    let results = nested_run_with_ctxman("evicted", &files, short_ttl_policy(), &calls);
     let shown: Vec<usize> = (0..results.len())
         .filter(|&i| results[i].contains("NESTED RULE"))
         .collect();
-    // Once at first, once after the eviction, not while a note is present.
+    // Once at first, once after the eviction, not while the note is present.
     assert_eq!(shown, [0, 9], "{results:?}");
 }
 
@@ -9863,32 +9885,113 @@ fn nested_agents_md_comes_back_after_ctxman_evicts_its_note() {
 #[cfg(feature = "ctxman")]
 #[test]
 fn nested_agents_md_comes_back_after_ctxman_evicts_a_read_of_the_file() {
-    let read = |path: &str| ("read_file", json!({ "path": path }));
-    let mut calls = vec![read("sub/AGENTS.md"), read("sub/a.txt")];
-    calls.extend((0..7).map(|_| read("other/b.txt")));
-    calls.push(read("sub/a.txt"));
-    let results = nested_run_with_ctxman("evicted_own", "NESTED RULE", short_ttl_policy(), &calls);
+    let files = [
+        ("sub/AGENTS.md", "NESTED RULE"),
+        ("sub/a.txt", "alpha"),
+        ("other/b.txt", "beta"),
+    ];
+    let mut calls = vec![read_call("sub/AGENTS.md"), read_call("sub/a.txt")];
+    calls.extend((0..7).map(|_| read_call("other/b.txt")));
+    calls.push(read_call("sub/a.txt"));
+    let results = nested_run_with_ctxman("evicted_own", &files, short_ttl_policy(), &calls);
     assert!(!results[1].contains("NESTED RULE"), "{results:?}");
     assert!(results[9].contains("NESTED RULE"), "{results:?}");
 }
 
-/// Under a budget so tight that every result is externalized at once, a write
-/// refused with the instructions still goes through when it is repeated.
+/// The model never saw the rules of a read that was externalized at once: a
+/// write below the directory still waits for them.
 #[cfg(feature = "ctxman")]
 #[test]
-fn externalized_nested_agents_md_does_not_block_a_write_forever() {
-    let policy = json!({
-        "tokenizer": "heuristic",
-        "watermarks": {"soft": 0.0001, "hard": 0.8, "emergency": 0.95},
-        "externalize_threshold_tokens": 100,
-    });
-    let write = ("write_file", json!({"path": "sub/new.txt", "content": "x"}));
-    let read = ("read_file", json!({"path": "sub/a.txt"}));
+fn a_write_waits_for_a_nested_agents_md_that_was_externalized_unseen() {
     let rule = format!("NESTED RULE {}", "r".repeat(2_000));
-    let results =
-        nested_run_with_ctxman("externalized", &rule, policy, &[write.clone(), write, read]);
-    assert!(results[0].contains("was not changed"), "{results:?}");
-    assert!(!results[1].contains("was not changed"), "{results:?}");
-    // One step later the note counts as gone.
-    assert!(results[2].contains("NESTED RULE"), "{results:?}");
+    let files = [("sub/AGENTS.md", rule.as_str()), ("sub/a.txt", "alpha")];
+    let write = ("write_file", json!({"path": "sub/a.txt", "content": "x"}));
+    let calls = [read_call("sub/a.txt"), write];
+    let results = nested_run_with_ctxman("unseen", &files, externalize_at_once_policy(), &calls);
+    assert!(results[0].contains("NESTED RULE"), "{results:?}");
+    assert!(results[1].contains("was not changed"), "{results:?}");
+}
+
+/// Four long files on the way of a write, two per note, each note gone before
+/// the next step: every file is shown once, then the write runs.
+#[cfg(feature = "ctxman")]
+#[test]
+fn externalized_nested_agents_md_files_do_not_block_a_write_forever() {
+    let rule = |n: usize| format!("RULE {n} {}", "r".repeat(3_990));
+    let rules: Vec<String> = (1..=4).map(rule).collect();
+    let files = [
+        ("a/AGENTS.md", rules[0].as_str()),
+        ("a/b/AGENTS.md", rules[1].as_str()),
+        ("a/b/c/AGENTS.md", rules[2].as_str()),
+        ("a/b/c/d/AGENTS.md", rules[3].as_str()),
+    ];
+    let write = json!({"path": "a/b/c/d/new.txt", "content": "written"});
+    let mut calls = vec![("write_file", write); 5];
+    calls.push(read_call("a/b/c/d/new.txt"));
+    let results = nested_run_with_ctxman("four", &files, externalize_at_once_policy(), &calls);
+    let refused = results
+        .iter()
+        .take_while(|r| r.contains("was not changed"))
+        .count();
+    assert!((1..=4).contains(&refused), "{refused} refusals");
+    for n in 1..=4 {
+        assert!(
+            results[..refused]
+                .iter()
+                .any(|r| r.contains(&format!("RULE {n} "))),
+            "rule {n} was not shown before the write"
+        );
+    }
+    assert!(!results[refused..]
+        .iter()
+        .any(|r| r.contains("was not changed")));
+    assert!(results[5].starts_with("written"), "{}", results[5]);
+}
+
+/// Issue #421: the model has not read the rules when it sends two writes in
+/// one response, so both wait for them; the next step may write.
+#[test]
+fn two_writes_in_one_response_both_wait_for_the_nested_agents_md() {
+    let dir = std::env::temp_dir().join(format!("agentkit_nested_two_{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    std::fs::write(dir.join("sub/AGENTS.md"), "NESTED RULE").unwrap();
+    let mut tools = ToolRegistry::new();
+    agentkit::CodingTools::new(dir.to_str().unwrap(), false)
+        .with_nested_instructions(true)
+        .register(&mut tools, None);
+    let writes = |step: usize| {
+        let write = |i: usize, file: &str| {
+            let args = json!({"path": file, "content": "x"}).to_string();
+            Chunk::tool(i, &format!("c{step}{i}"), "write_file", &args)
+        };
+        vec![write(0, "sub/a.txt"), write(1, "sub/b.txt")]
+    };
+    let script = vec![writes(0), writes(1), vec![Chunk::text("done")]];
+    let mut agent = Agent::builder(Arc::new(FakeLlm::new(script)))
+        .tools(tools)
+        .system("Test system")
+        .retry_backoff_ms(0)
+        .build();
+    assert_eq!(agent.run("go"), "done");
+    let results: Vec<&str> = agent
+        .memory
+        .messages
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| m["content"].as_str().unwrap())
+        .collect();
+    assert_eq!(results.len(), 4);
+    assert!(
+        results[..2].iter().all(|r| r.contains("was not changed")),
+        "{results:?}"
+    );
+    let shown = results.iter().filter(|r| r.contains("NESTED RULE")).count();
+    assert_eq!(shown, 1, "{results:?}");
+    assert!(
+        results[2..].iter().all(|r| !r.starts_with("ERROR")),
+        "{results:?}"
+    );
+    assert!(dir.join("sub/a.txt").exists() && dir.join("sub/b.txt").exists());
+    std::fs::remove_dir_all(&dir).ok();
 }

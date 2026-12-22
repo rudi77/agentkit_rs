@@ -13,6 +13,13 @@
 //!   as its message. The model sees the rules before its first change in that
 //!   directory and repeats the call if they allow it.
 //!
+//! A directory counts as seen from the next model step on, once the result with
+//! its note was part of a request: every write of the same response is refused
+//! too (issue #421). Per directory and user turn, writes are refused in at most
+//! one model step. If the note is needed again later in the turn, the write
+//! runs and the note comes with its result. Otherwise a context too small to
+//! keep the note would block every write forever.
+//!
 //! Only `AGENTS.md` counts, never `CLAUDE.md` (issue #89: one instruction
 //! source).
 //!
@@ -25,14 +32,16 @@
 //! "Seen" lasts as long as the conversation: the set is cleared when the
 //! agent resets, rewinds or compacts its history (see
 //! [`crate::ToolRegistry::on_context_reset`]), because the note may be gone
-//! from the context then. When ctxman drops single results on its own, only
-//! the directories whose note went with them are cleared ([`forget`]).
+//! from the context then. When ctxman drops single results on its own, the
+//! directories whose note came with them are cleared. They are found by the
+//! identity of the call that showed the note ([`crate::tools::carrier_id`]),
+//! never by its text, which any file or tool can contain.
 
 use super::{is_ignored, kanonisch, read_utf8, CodingTools};
 use crate::memory::TRUNCATE_LIMIT;
-use crate::tools::{SeenResult, ToolFn};
+use crate::tools::{carrier_id, CarrierChange, CarrierId, ToolFn};
 use serde_json::Value;
-use std::collections::HashSet;
+use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
@@ -63,11 +72,57 @@ pub(super) const NOTE_LIMIT: usize = 8_000;
 /// the next call instead of arriving as a stub.
 const MIN_SHOWN: usize = 500;
 
-/// Directories whose `AGENTS.md` this agent has already seen. One set per
-/// registry (`CodingTools::register`): a sub-agent has its own context and
-/// gets the note again, while the clones of one registry (MCP rewire) share
-/// it.
-pub(super) type Seen = Arc<Mutex<HashSet<PathBuf>>>;
+/// Which `AGENTS.md` this agent has already seen. One state per registry
+/// (`CodingTools::register`): a sub-agent has its own context and gets the
+/// note again, while the clones of one registry (MCP rewire) share it.
+pub(super) type Seen = Arc<Mutex<SeenDirs>>;
+
+#[derive(Default)]
+pub(super) struct SeenDirs {
+    /// Directories whose instructions were shown, or that have none to show.
+    dirs: HashMap<PathBuf, Shown>,
+    /// Directories that refused a write in this user turn -> the step.
+    refused: HashMap<PathBuf, u64>,
+    /// Counts the model steps.
+    step: u64,
+}
+
+struct Shown {
+    /// The call whose result shows the instructions. `None`: there is nothing
+    /// to show, or the call was not one of an agent.
+    carrier: Option<CarrierId>,
+    /// The result was part of a request. Without a carrier nobody can tell:
+    /// true at once.
+    visible: bool,
+}
+
+impl SeenDirs {
+    /// The conversation was reset, rewound or compacted.
+    pub(super) fn clear(&mut self) {
+        self.dirs.clear();
+    }
+
+    pub(super) fn carrier_changed(&mut self, change: CarrierChange) {
+        match change {
+            CarrierChange::UserTurn => self.refused.clear(),
+            CarrierChange::Step { left } => {
+                self.step += 1;
+                self.dirs
+                    .retain(|_, shown| !shown.carrier.is_some_and(|c| left.contains(&c)));
+                self.dirs.values_mut().for_each(|s| s.visible = true);
+            }
+        }
+    }
+
+    /// The running call shows the instructions of `dir`.
+    fn show(&mut self, dir: &Path) {
+        let carrier = carrier_id();
+        // A newer carrier does not hide what an older one already showed.
+        let visible = carrier.is_none() || self.dirs.get(dir).is_some_and(|s| s.visible);
+        self.dirs
+            .insert(dir.to_path_buf(), Shown { carrier, visible });
+    }
+}
 
 /// The file content of a reading tool's result, without the nested
 /// instructions appended to it. Used where a result is attributed to the
@@ -86,25 +141,57 @@ pub(super) fn wrap(name: &str, inner: ToolFn, tools: CodingTools, seen: Seen) ->
     Arc::new(move |args: Value| {
         let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
         if write {
-            if let Some(note) = tools.nested_instructions_before_write(path, &seen) {
-                return Err(format!(
-                    "{path} was not changed: its directory has project instructions you \
-                     have not seen yet. Read them and repeat the call only if they allow it.\
-                     {note}"
-                ));
-            }
-            return inner(args);
+            return write_with_note(&inner, args.clone(), path, &tools, &seen);
         }
         let mut result = inner(args.clone())?;
         let ranged = args.get("von").is_some() || args.get("bis").is_some();
+        // A soft error does not show the file.
+        let whole = full_read && !ranged && !result.starts_with("ERROR");
         let budget = budget(result.chars().count());
-        if let Some(note) =
-            tools.nested_instructions_after_read(path, full_read && !ranged, budget, &seen)
-        {
+        if let Some(note) = tools.nested_instructions_after_read(path, whole, budget, &seen) {
             result.push_str(&note);
         }
         Ok(result)
     })
+}
+
+/// Runs a writing tool, or refuses while the model has not seen the
+/// instructions on the way (see the module doc). The target may not
+/// exist yet: its nearest existing directory counts.
+fn write_with_note(
+    inner: &ToolFn,
+    args: Value,
+    path: &str,
+    tools: &CodingTools,
+    seen: &Seen,
+) -> Result<String, String> {
+    let workspace = &tools.inner.workspace;
+    let dir = tools
+        .safe_write(path)
+        .ok()
+        .and_then(|target| existing_dir(&target));
+    let Some(dir) = dir else { return inner(args) };
+    let refusal = seen
+        .lock()
+        .ok()
+        .and_then(|mut s| s.refusal(workspace, &dir));
+    if let Some(note) = refusal {
+        return Err(format!(
+            "{path} was not changed: its directory has project instructions you \
+             have not seen yet. Read them and repeat the call only if they allow it.\
+             {note}"
+        ));
+    }
+    let result = inner(args);
+    let len = match &result {
+        Ok(text) | Err(text) => text.chars().count(),
+    };
+    let note = seen
+        .lock()
+        .ok()
+        .and_then(|mut s| s.note(workspace, &dir, None, budget(len)));
+    let note = note.unwrap_or_default();
+    result.map(|r| r + &note).map_err(|e| e + &note)
 }
 
 /// Room for the note behind a result of `len` characters: a result that is
@@ -135,106 +222,116 @@ pub(super) fn existing_dir(target: &Path) -> Option<PathBuf> {
     }
 }
 
-/// The note for `dir` (canonical, existing): every not yet seen `AGENTS.md`
-/// in the directories below `workspace` down to `dir`, outermost first, in at
-/// most `budget` characters. The workspace's own file is in the system prompt
-/// already. `own` is a file whose full content the tool result already shows:
-/// it counts as seen without being repeated. `None` when there is nothing
-/// new, and for a `dir` outside the workspace (`--add-dir`, `--allow-read`):
-/// those roots have no place in the workspace's instruction tree.
-///
-/// The search stops at an ignored directory (`node_modules`, `target`, …,
-/// see [`is_ignored`]): an `AGENTS.md` shipped inside a dependency or a build
-/// output is not this project's instruction. A file that is a symlink to a
-/// place outside the workspace, or not a regular file, or over the read limit
-/// of `read_file`, is never shown.
-pub(super) fn note(
-    workspace: &Path,
-    dir: &Path,
-    own: Option<&Path>,
-    budget: usize,
-    seen: &Mutex<HashSet<PathBuf>>,
-) -> Option<String> {
-    let rel = dir.strip_prefix(workspace).ok()?;
-    let mut seen = seen.lock().ok()?;
-    let mut note = String::new();
-    let mut current = workspace.to_path_buf();
-    for part in rel.components() {
-        current.push(part);
-        if is_ignored(&current) {
-            break;
-        }
-        if seen.contains(&current) {
-            continue;
-        }
-        // Not there (yet): it may be created later, so nothing is marked.
-        let Some(file) = kanonisch(&current.join(crate::PROJECT_INSTRUCTIONS)) else {
-            continue;
-        };
-        if own == Some(file.as_path()) {
-            seen.insert(current.clone());
-            continue;
-        }
-        // Same checks as `read_file`: inside the workspace (a symlink must not
-        // lead out), a regular file (a FIFO would block), bounded size.
-        let body = if file.starts_with(workspace) {
-            read_utf8(&file).ok().flatten()
-        } else {
-            None
-        };
-        let Some(raw) = body else {
-            seen.insert(current.clone());
-            continue;
-        };
-        let body = crate::skills::body_after_frontmatter(&raw).trim();
-        if body.is_empty() {
-            seen.insert(current.clone());
-            continue;
-        }
-        let room = budget.saturating_sub(note.chars().count());
-        let Some(piece) = section(&current, workspace, body, room) else {
-            break;
-        };
-        seen.insert(current.clone());
-        note.push_str(&piece);
+impl SeenDirs {
+    /// The note for `dir` (canonical, existing): every not yet seen `AGENTS.md`
+    /// in the directories below `workspace` down to `dir`, outermost first, in
+    /// at most `budget` characters. The workspace's own file is in the system
+    /// prompt already. `own` is a file whose full content the tool result
+    /// already shows: it counts as seen without being repeated. `None` when
+    /// there is nothing new, and for a `dir` outside the workspace
+    /// (`--add-dir`, `--allow-read`): those roots have no place in the
+    /// workspace's instruction tree.
+    ///
+    /// The search stops at an ignored directory (`node_modules`, `target`, …,
+    /// see [`is_ignored`]): an `AGENTS.md` shipped inside a dependency or a
+    /// build output is not this project's instruction. A file that is a symlink
+    /// to a place outside the workspace, or not a regular file, or over the
+    /// read limit of `read_file`, is never shown.
+    pub(super) fn note(
+        &mut self,
+        workspace: &Path,
+        dir: &Path,
+        own: Option<&Path>,
+        budget: usize,
+    ) -> Option<String> {
+        self.unseen(workspace, dir, own, budget, false)
     }
-    (!note.is_empty()).then_some(note)
+
+    /// The note a write below `dir` is refused with. Directories that refused
+    /// in an earlier step of this user turn do not count. `None`: the write may
+    /// run.
+    fn refusal(&mut self, workspace: &Path, dir: &Path) -> Option<String> {
+        self.unseen(workspace, dir, None, NOTE_LIMIT, true)
+    }
+
+    /// See [`SeenDirs::note`] and, with `refuse`, [`SeenDirs::refusal`].
+    fn unseen(
+        &mut self,
+        workspace: &Path,
+        dir: &Path,
+        own: Option<&Path>,
+        budget: usize,
+        refuse: bool,
+    ) -> Option<String> {
+        let rel = dir.strip_prefix(workspace).ok()?;
+        let mut note = String::new();
+        // Shown by another call of this step, which the model has not read yet.
+        let mut waiting = String::new();
+        let mut current = workspace.to_path_buf();
+        for part in rel.components() {
+            current.push(part);
+            if is_ignored(&current) {
+                break;
+            }
+            if refuse && self.refused.get(&current).is_some_and(|s| *s != self.step) {
+                continue;
+            }
+            let visible = self.dirs.get(&current).map(|s| s.visible);
+            if refuse && visible == Some(false) {
+                self.refused.insert(current.clone(), self.step);
+                waiting.push_str(&format!(
+                    " Those of {}/ come with another result of this step.",
+                    relative(&current, workspace)
+                ));
+                continue;
+            }
+            // Only `own` can be a second, newer carrier of a shown directory.
+            if visible.is_some() && own.is_none() {
+                continue;
+            }
+            // Not there (yet): it may be created later, so nothing is marked.
+            let Some(file) = kanonisch(&current.join(crate::PROJECT_INSTRUCTIONS)) else {
+                continue;
+            };
+            if own == Some(file.as_path()) {
+                self.show(&current);
+                continue;
+            }
+            if visible.is_some() {
+                continue;
+            }
+            // Same checks as `read_file`: inside the workspace (a symlink must
+            // not lead out), a regular file (a FIFO would block), bounded size.
+            let raw = if file.starts_with(workspace) {
+                read_utf8(&file).ok().flatten().unwrap_or_default()
+            } else {
+                String::new()
+            };
+            let body = crate::skills::body_after_frontmatter(&raw).trim();
+            if body.is_empty() {
+                let nothing = Shown {
+                    carrier: None,
+                    visible: true,
+                };
+                self.dirs.insert(current.clone(), nothing);
+                continue;
+            }
+            let room = budget.saturating_sub(note.chars().count());
+            let Some(piece) = section(&current, workspace, body, room) else {
+                break;
+            };
+            self.show(&current);
+            if refuse {
+                self.refused.insert(current.clone(), self.step);
+            }
+            note.push_str(&piece);
+        }
+        let text = waiting + &note;
+        (!text.is_empty()).then_some(text)
+    }
 }
 
-/// Clears the directories whose instructions `gone` results carried and no
-/// `present` one still does: the next call below them shows the note again.
-pub(super) fn forget(
-    tools: &CodingTools,
-    seen: &Mutex<HashSet<PathBuf>>,
-    gone: &[SeenResult],
-    present: &[SeenResult],
-) {
-    let Ok(mut seen) = seen.lock() else { return };
-    if seen.is_empty() {
-        return;
-    }
-    // A full read of an `AGENTS.md` shows it without a note (see `note`).
-    let full_read = |r: &SeenResult| {
-        let whole = r.args.get("von").is_none() && r.args.get("bis").is_none();
-        if r.tool != "read_file" || !whole {
-            return None;
-        }
-        kanonisch(&tools.safe_read(r.args.get("path")?.as_str()?).ok()?)
-    };
-    let gone_reads: Vec<PathBuf> = gone.iter().filter_map(full_read).collect();
-    let present_reads: Vec<PathBuf> = present.iter().filter_map(full_read).collect();
-    seen.retain(|dir| {
-        let title = title(dir, &tools.inner.workspace);
-        let file = kanonisch(&dir.join(crate::PROJECT_INSTRUCTIONS));
-        let shown = |results: &[SeenResult], reads: &[PathBuf]| {
-            results.iter().any(|r| r.content.contains(&title))
-                || file.as_ref().is_some_and(|f| reads.contains(f))
-        };
-        !shown(gone, &gone_reads) || shown(present, &present_reads)
-    });
-}
-
-/// `dir` relative to `workspace`, with `/`.
+/// `dir` below `workspace`, with `/`.
 fn relative(dir: &Path, workspace: &Path) -> String {
     dir.strip_prefix(workspace)
         .unwrap_or(dir)
@@ -244,21 +341,14 @@ fn relative(dir: &Path, workspace: &Path) -> String {
         .join("/")
 }
 
-/// How the note of `dir` starts. [`forget`] finds it by this text.
-fn title(dir: &Path, workspace: &Path) -> String {
-    let (rel, file) = (relative(dir, workspace), crate::PROJECT_INSTRUCTIONS);
-    format!("{MARKER}{rel}/{file}, shown once.")
-}
-
 /// One file's part of the note in at most `room` characters: where it comes
 /// from, what it covers, the body (cut at [`FILE_LIMIT`] or to fit). `None`
 /// when less than [`MIN_SHOWN`] characters of the body would fit.
 fn section(dir: &Path, workspace: &Path, body: &str, room: usize) -> Option<String> {
     let rel = relative(dir, workspace);
     let file = crate::PROJECT_INSTRUCTIONS;
-    let title = title(dir, workspace);
     let header = format!(
-        "{title} They apply to everything below {rel}/ and take \
+        "{MARKER}{rel}/{file}, shown once. They apply to everything below {rel}/ and take \
          precedence over the {file} of any enclosing directory, the workspace one included, \
          where they conflict.]\n"
     );
@@ -363,12 +453,16 @@ mod tests {
         );
     }
 
-    /// Only the directory whose note is gone is shown again, and only if no
-    /// result the model still sees carries it (an expanded reference does).
+    /// Calls `read_file` like the agent does and returns its carrier id too.
+    fn tracked_read(reg: &ToolRegistry, path: &str) -> (String, Option<CarrierId>) {
+        crate::tools::track_carrier(|| read(reg, path))
+    }
+
+    /// A note is tied to the call that showed it, not to its text.
     #[test]
-    fn a_note_that_left_the_context_is_shown_again() {
+    fn only_the_directory_whose_carrier_left_is_shown_again() {
         let ws = workspace(
-            "forget",
+            "carrier",
             &[
                 ("a/AGENTS.md", "RULE A"),
                 ("a/x.txt", "x"),
@@ -377,25 +471,93 @@ mod tests {
             ],
         );
         let reg = registry(&ws, true);
-        let seen = |path: &str| SeenResult {
-            tool: "read_file".to_string(),
-            args: json!({ "path": path }),
-            content: read(&reg, path),
-        };
-        let (a, b) = (seen("a/x.txt"), seen("b/y.txt"));
-        assert!(a.content.contains("RULE A") && b.content.contains("RULE B"));
+        let (first, a) = tracked_read(&reg, "a/x.txt");
+        assert!(first.contains("RULE A"));
+        let (_, b) = tracked_read(&reg, "b/y.txt");
+        assert!(b.is_some() && a != b);
+        assert_eq!(tracked_read(&reg, "a/x.txt").1, None, "carries nothing");
 
-        let expanded = SeenResult {
-            tool: "expand_context_ref".to_string(),
-            args: json!({}),
-            content: a.content.clone(),
-        };
-        let gone = [a];
-        reg.results_left(&gone, &[expanded]);
-        assert!(!read(&reg, "a/x.txt").contains("RULE A"), "still visible");
-        reg.results_left(&gone, &[b]);
+        // A file that quotes the note word for word is no carrier.
+        std::fs::write(ws.join("quote.txt"), &first).unwrap();
+        assert_eq!(tracked_read(&reg, "quote.txt").1, None);
+
+        reg.step_started(&[a.unwrap()]);
         assert!(read(&reg, "a/x.txt").contains("RULE A"));
         assert!(!read(&reg, "b/y.txt").contains("RULE B"), "never left");
+    }
+
+    /// The newest full read of the file is what the model still sees; a read
+    /// that failed or showed a part only is no carrier.
+    #[test]
+    fn a_full_read_of_the_file_is_a_carrier_too() {
+        let ws = workspace(
+            "carrier_own",
+            &[("sub/AGENTS.md", "SUB RULE"), ("sub/a.txt", "alpha")],
+        );
+        let reg = registry(&ws, true);
+        let (_, note) = tracked_read(&reg, "sub/a.txt");
+        let (part, id) = crate::tools::track_carrier(|| {
+            reg.call(
+                "read_file",
+                json!({"path": "sub/AGENTS.md", "von": 1, "bis": 1}),
+            )
+        });
+        assert!(part.is_ok() && id.is_none());
+        let (_, own) = tracked_read(&reg, "sub/AGENTS.md");
+        reg.step_started(&[note.unwrap()]);
+        assert!(!read(&reg, "sub/a.txt").contains("SUB RULE"), "still seen");
+        reg.step_started(&[own.unwrap()]);
+        assert!(read(&reg, "sub/a.txt").contains("SUB RULE"));
+    }
+
+    /// In one step per directory and user turn writes wait for the
+    /// instructions; after that these come with the result of the write.
+    #[test]
+    fn a_directory_refuses_writes_in_one_step_per_user_turn() {
+        let ws = workspace("refuse", &[("sub/AGENTS.md", "SUB RULE")]);
+        let reg = registry(&ws, true);
+        let write = || {
+            crate::tools::track_carrier(|| {
+                reg.call("write_file", json!({"path": "sub/new.txt", "content": "x"}))
+            })
+        };
+        reg.user_turn_started();
+        let (refused, id) = write();
+        assert!(refused.unwrap_err().contains("SUB RULE"));
+        // The same response writes again, before the model read the rule.
+        let (again, none) = write();
+        let again = again.unwrap_err();
+        assert!(again.contains("Those of sub/ come with"), "{again}");
+        assert_eq!(none, None);
+        assert!(!ws.join("sub/new.txt").exists());
+
+        reg.step_started(&[id.unwrap()]);
+        let (written, id) = write();
+        assert!(
+            written.unwrap().contains("SUB RULE"),
+            "gone, so shown again"
+        );
+        assert!(ws.join("sub/new.txt").exists());
+        assert!(!write().0.unwrap().contains("SUB RULE"), "still visible");
+
+        reg.user_turn_started();
+        reg.step_started(&[id.unwrap()]);
+        assert!(write().0.is_err(), "a new turn may refuse again");
+    }
+
+    /// Re-reading instructions the model already saw does not hide them.
+    #[test]
+    fn a_second_read_of_seen_instructions_refuses_no_write() {
+        let ws = workspace("reread", &[("sub/AGENTS.md", "SUB RULE")]);
+        let reg = registry(&ws, true);
+        reg.user_turn_started();
+        reg.step_started(&[]);
+        tracked_read(&reg, "sub/AGENTS.md");
+        reg.step_started(&[]);
+        tracked_read(&reg, "sub/AGENTS.md");
+        let args = json!({"path": "sub/new.txt", "content": "x"});
+        let (written, _) = crate::tools::track_carrier(|| reg.call("write_file", args));
+        assert!(written.is_ok(), "{written:?}");
     }
 
     #[test]

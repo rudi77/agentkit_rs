@@ -1809,7 +1809,9 @@ precedence over the `AGENTS.md` of every enclosing directory, the workspace one 
 where they conflict.
 
 - A first write or edit below that directory is not executed: it fails with the
-  instructions as its message, and the agent repeats it if the instructions allow it.
+  instructions as its message, and the agent repeats it if the instructions allow it. This
+  covers every write of the same model response. If the context management drops the
+  instructions again during the same request, later writes run and repeat them.
 - After `/clear`, a rewind or a compaction the file is shown again with the next read. The
   same happens when the context management drops the tool result that carried it.
 - Only `AGENTS.md` is read, never `CLAUDE.md`.
