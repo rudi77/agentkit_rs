@@ -4,12 +4,15 @@
 
 #![cfg(all(feature = "work", feature = "openai"))]
 
-use std::io::{BufRead, BufReader, Read, Write};
-use std::net::TcpListener;
-use std::path::{Path, PathBuf};
-use std::process::{Child, Command, Stdio};
+mod shell_model;
+
+use std::io::{BufRead, BufReader};
+use std::path::PathBuf;
+use std::process::{Child, Stdio};
 use std::sync::mpsc;
 use std::time::{Duration, Instant};
+
+use shell_model::agentkit;
 
 /// Ends the run and removes its directory also when an assertion fails.
 struct Cleanup {
@@ -27,60 +30,6 @@ impl Drop for Cleanup {
     }
 }
 
-/// Answers every request with a `run_shell` call that would create
-/// `marker.txt`. The thread ends with the test process.
-fn serve_shell_call() -> String {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let url = format!("http://{}", listener.local_addr().unwrap());
-    let call = serde_json::json!({"choices": [{"delta": {"tool_calls": [{
-        "index": 0,
-        "id": "call-1",
-        "type": "function",
-        "function": {
-            "name": "run_shell",
-            "arguments": "{\"command\": \"echo x > marker.txt\"}",
-        },
-    }]}}]});
-    let body = format!("data: {call}\n\ndata: [DONE]\n\n");
-    std::thread::spawn(move || {
-        for socket in listener.incoming() {
-            let mut socket = socket.unwrap();
-            let mut reader = BufReader::new(&socket);
-            let mut length = 0;
-            for line in reader.by_ref().lines() {
-                let line = line.unwrap().to_ascii_lowercase();
-                if line.is_empty() {
-                    break;
-                }
-                if let Some(n) = line.strip_prefix("content-length:") {
-                    length = n.trim().parse().unwrap();
-                }
-            }
-            reader.read_exact(&mut vec![0; length]).unwrap();
-            let _ = write!(
-                socket,
-                "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: {}\r\n\
-                 Connection: close\r\n\r\n{body}",
-                body.len()
-            );
-        }
-    });
-    url
-}
-
-fn agentkit(dir: &Path, url: &str, args: &[&str]) -> Command {
-    let mut cmd = Command::new(env!("CARGO_BIN_EXE_agentkit"));
-    cmd.args(args)
-        .current_dir(dir)
-        .env("AGENTKIT_HOME", dir.join("home"))
-        .env("OPENAI_BASE_URL", url)
-        .env("OPENAI_API_KEY", "dummy")
-        .env_remove("OPENAI_WIRE_API")
-        .env_remove("AGENTKIT_ALLOW")
-        .stdin(Stdio::null());
-    cmd
-}
-
 #[test]
 fn work_cancel_ends_a_run_that_waits_for_a_shell_approval() {
     let dir = std::env::temp_dir().join(format!(
@@ -93,7 +42,7 @@ fn work_cancel_ends_a_run_that_waits_for_a_shell_approval() {
         dir: dir.clone(),
         run: None,
     };
-    let url = serve_shell_call();
+    let url = shell_model::serve();
     std::fs::write(
         dir.join("items.json"),
         r#"[{"title": "Item", "description": "Synthetic.", "kind": "implementation"}]"#,

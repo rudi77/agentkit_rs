@@ -219,13 +219,15 @@ pub(super) fn confirm_shell(
     perms: &Mutex<Permissions>,
     stop: Option<&Cancel>,
 ) -> bool {
-    // Schon erlaubt (per `-y` oder „immer") -> gar nicht erst fragen.
-    if !perms.lock().unwrap().fragt_nach(command) {
-        return true;
-    }
+    // Before the allowlist: a stopped run starts no command, not even one that
+    // needs no question.
     let stopped = || stop.is_some_and(|s| s.load(Ordering::SeqCst));
     if stopped() {
         return false;
+    }
+    // Already allowed (by `-y` or "always"): do not ask at all.
+    if !perms.lock().unwrap().fragt_nach(command) {
+        return true;
     }
     // Eine wartende Freigabe blockiert den Agenten — wer nebenher etwas
     // anderes tut, soll das mitbekommen.
@@ -305,10 +307,19 @@ mod tests {
             asked_rx.recv().unwrap();
             switch.store(true, Ordering::SeqCst);
         });
-        let got = read_answer(&stop, move || {
-            asked_tx.send(()).unwrap();
-            answer.recv().ok()
+        // In a thread of its own, so a wait that never ends fails the test
+        // instead of hanging it.
+        let (done_tx, done_rx) = mpsc::channel();
+        std::thread::spawn(move || {
+            let got = read_answer(&stop, move || {
+                asked_tx.send(()).unwrap();
+                answer.recv().ok()
+            });
+            done_tx.send(got).unwrap();
         });
+        let got = done_rx
+            .recv_timeout(Duration::from_secs(30))
+            .expect("the wait did not end with the stop switch");
         assert_eq!(got, None);
         stopper.join().unwrap();
     }
@@ -323,14 +334,22 @@ mod tests {
         stop.store(true, Ordering::SeqCst);
         assert_eq!(read_answer(&stop, yes), None);
         // No question at all: a helper left behind could take its answer.
-        let perms = Mutex::new(Permissions::default());
-        assert!(!confirm_shell(
-            "git push",
-            Pal::plain(),
-            false,
-            &perms,
-            Some(&stop)
-        ));
+        // An allowlisted command does not start any more either.
+        let mut allowed = Permissions::default();
+        allowed.erlaube_dauerhaft("cargo test");
+        for (command, perms) in [
+            ("git push", Permissions::default()),
+            ("cargo test", allowed),
+        ] {
+            let perms = Mutex::new(perms);
+            assert!(!confirm_shell(
+                command,
+                Pal::plain(),
+                false,
+                &perms,
+                Some(&stop)
+            ));
+        }
     }
 
     #[test]
