@@ -542,6 +542,28 @@ mod tests {
         assert_eq!(roh("\u{a0}\n"), "");
     }
 
+    /// A line with invalid UTF-8 gets a parse error, on its own or inside a
+    /// JSON string. The request behind it is still answered.
+    #[test]
+    fn invalid_utf8_line_gets_a_parse_error_and_serving_continues() {
+        let mut input = b"\xff\xfe\n".to_vec();
+        input.extend(b"{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"ping\",\"x\":\"\xff\"}\n");
+        input.extend(ping_of(2, 100));
+        let mut out = Vec::new();
+        serve(&registry(), &input[..], &mut out, "1").unwrap();
+        let replies: Vec<Value> = String::from_utf8(out)
+            .unwrap()
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(replies.len(), 3);
+        for reply in &replies[..2] {
+            assert_eq!(reply["error"]["code"], -32700);
+            assert_eq!(reply["id"], Value::Null);
+        }
+        assert_eq!(replies[2], json!({"jsonrpc": "2.0", "id": 2, "result": {}}));
+    }
+
     /// An oversized line cut off by the end of the input still gets its answer.
     #[test]
     fn oversized_line_at_the_end_of_input_is_answered() {
