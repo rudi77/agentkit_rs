@@ -574,7 +574,7 @@ pub fn shorten_workspace(workspace: &str) -> String {
 /// für das `/diff` / `Ctrl+R` Review-Overlay.
 pub fn collect_git_diff(workspace: &str) -> (String, usize) {
     let run_git = |args: &[&str]| -> Option<String> {
-        let out = std::process::Command::new("git")
+        let out = crate::git_command()
             .args(args)
             .current_dir(workspace)
             .output()

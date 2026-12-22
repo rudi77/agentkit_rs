@@ -8,6 +8,7 @@ use std::sync::{Arc, Mutex};
 use agentkit::coding::ApproveFn;
 
 use super::render::notify;
+use super::terminal::{eprintln, println};
 use super::Pal;
 
 /// Die Freigabe-Policy ohne Rückfrage-Kanal: `-y` und die dauerhafte
