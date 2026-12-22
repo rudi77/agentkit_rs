@@ -4,7 +4,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use agentkit::coding::CodingTools;
 use agentkit::{
@@ -582,14 +582,81 @@ impl rustyline::highlight::Highlighter for ReplHelper {}
 
 impl rustyline::Helper for ReplHelper {}
 
-/// Appends one entry to the history file. A history of its own instead of the
-/// editor's, which cannot move to the worker thread. rustyline locks and merges
-/// the file, so concurrent REPLs keep each other's entries.
-fn append_history(path: &Path, entry: &str) {
-    use rustyline::history::History;
-    let mut one = rustyline::history::FileHistory::new();
-    let _ = one.add(entry);
-    let _ = one.append(path);
+/// The history file as the REPL writes it. The line editor only reads the file
+/// at the start: it cannot move to the worker thread, and its own append may
+/// rewrite the whole file, which would lose old entries if the process ends
+/// halfway. The format is rustyline's `#V2`, one escaped entry per line.
+struct HistoryFile {
+    path: PathBuf,
+    /// Entries of failed writes. They go out with the next one.
+    unsaved: Mutex<Vec<String>>,
+}
+
+impl HistoryFile {
+    fn new(path: PathBuf) -> Self {
+        HistoryFile {
+            path,
+            unsaved: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn store(&self, entry: String) {
+        let mut unsaved = self.unsaved.lock().unwrap();
+        unsaved.push(entry);
+        if self.append(&unsaved).is_ok() {
+            unsaved.clear();
+        }
+    }
+
+    /// Adds `entries` in one write in append mode, so sessions running side by
+    /// side keep each other's entries.
+    fn append(&self, entries: &[String]) -> std::io::Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).append(true).create(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&self.path)?;
+        let mut text = String::new();
+        if file.metadata()?.len() == 0 {
+            text.push_str("#V2\n");
+        } else {
+            // An interrupted write may have left a line without its end.
+            let mut last = [0];
+            file.seek(SeekFrom::End(-1))?;
+            file.read_exact(&mut last)?;
+            if last != *b"\n" {
+                text.push('\n');
+            }
+        }
+        for entry in entries {
+            text.push_str(&entry.replace('\\', "\\\\").replace('\n', "\\n"));
+            text.push('\n');
+        }
+        file.write_all(text.as_bytes())
+    }
+}
+
+/// One line from the editor: runs it and stores it in `history` as soon as
+/// [`repl_dispatch`] accepts it.
+fn submit_line(
+    raw: &str,
+    agent: &mut Agent,
+    renderer: &mut Renderer,
+    ctx: &ReplCtx,
+    history: Option<&Arc<HistoryFile>>,
+) -> Dispatch {
+    let store: OnAccepted = match history.cloned() {
+        Some(history) => {
+            let entry = raw.to_string();
+            Box::new(move || history.store(entry))
+        }
+        None => Box::new(|| {}),
+    };
+    // Check the expanded prompt before persisting the raw input,
+    // including arguments of custom slash commands.
+    let user = raw.replace("\\\n", "\n");
+    repl_dispatch(&user, agent, renderer, ctx, store)
 }
 
 fn repl_editor(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) {
@@ -618,9 +685,9 @@ fn repl_editor(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) {
     }));
 
     // Persistente History über Sessions hinweg (Pfeiltasten, Ctrl-R).
-    let history = agentkit::config::history_path();
-    if let Some(p) = &history {
-        let _ = rl.load_history(p);
+    let history = agentkit::config::history_path().map(|p| Arc::new(HistoryFile::new(p)));
+    if let Some(h) = &history {
+        let _ = rl.load_history(&h.path);
     }
     // Farbcodes im Prompt sind erlaubt: rustyline überspringt ANSI-Sequenzen
     // beim Messen der Cursorspalte.
@@ -634,17 +701,7 @@ fn repl_editor(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) {
                 if raw.is_empty() {
                     continue;
                 }
-                // Check the expanded prompt before persisting the raw input,
-                // including arguments of custom slash commands.
-                let user = raw.replace("\\\n", "\n");
-                let store: OnAccepted = match history.clone() {
-                    Some(path) => {
-                        let entry = raw.to_string();
-                        Box::new(move || append_history(&path, &entry))
-                    }
-                    None => Box::new(|| {}),
-                };
-                let action = repl_dispatch(&user, agent, renderer, ctx, store);
+                let action = submit_line(raw, agent, renderer, ctx, history.as_ref());
                 if matches!(action, Dispatch::Rejected) {
                     continue;
                 }
@@ -1671,11 +1728,9 @@ mod tests {
             ws_name: std::cell::RefCell::new(None),
             prompt_commands: &[],
         };
-        let mut enter = |line: &'static str| {
-            let path = history.clone();
-            let store: OnAccepted = Box::new(move || append_history(&path, line));
-            repl_dispatch(line, &mut agent, &mut renderer, &ctx, store)
-        };
+        let store = Arc::new(HistoryFile::new(history.clone()));
+        let mut enter =
+            |line: &'static str| submit_line(line, &mut agent, &mut renderer, &ctx, Some(&store));
 
         assert!(matches!(enter("secret"), Dispatch::Rejected));
         assert!(!history.exists(), "a rejected prompt is not stored");
@@ -1690,6 +1745,36 @@ mod tests {
         let stored = std::fs::read_to_string(&history).unwrap();
         let entries: Vec<_> = stored.lines().skip(1).collect();
         assert_eq!(entries, ["hello", "/mode"], "{stored}");
+        std::fs::remove_dir_all(&ws).ok();
+    }
+
+    /// Existing entries stay byte for byte, the line editor reads back what was
+    /// written, and an entry whose write failed goes out with the next one.
+    #[test]
+    fn history_file_only_grows_and_retries_failed_writes() {
+        use rustyline::history::{FileHistory, History};
+        let ws = tmp_ws("history_file");
+        let path = ws.join("sub/history");
+        let file = HistoryFile::new(path.clone());
+        file.store("lost?".into());
+        assert!(!path.exists(), "the directory does not exist yet");
+
+        std::fs::create_dir(ws.join("sub")).unwrap();
+        // More entries than the editor keeps, the last line cut off.
+        let mut old = String::from("#V2\n");
+        for i in 0..150 {
+            old.push_str(&format!("old {i}\n"));
+        }
+        old.push_str("cut");
+        std::fs::write(&path, &old).unwrap();
+        file.store("C:\\new \\\nline".into());
+        let stored = std::fs::read_to_string(&path).unwrap();
+        assert!(stored.starts_with(&old), "{stored}");
+
+        let mut editor = FileHistory::new();
+        editor.load(&path).unwrap();
+        let last: Vec<_> = editor.iter().rev().take(3).collect();
+        assert_eq!(last, ["C:\\new \\\nline", "lost?", "cut"]);
         std::fs::remove_dir_all(&ws).ok();
     }
 }

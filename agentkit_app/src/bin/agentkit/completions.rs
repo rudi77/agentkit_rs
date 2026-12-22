@@ -116,7 +116,7 @@ mod tests {
     #[test]
     fn image_is_listed_in_help_and_completions() {
         for (name, script, option) in [
-            ("bash", COMPLETIONS_BASH, "--image"),
+            ("bash", COMPLETIONS_BASH, "opts=\"$opts --image\""),
             ("zsh", COMPLETIONS_ZSH, "--image["),
             ("fish", COMPLETIONS_FISH, "-l image "),
             ("powershell", COMPLETIONS_PWSH, "'--image'"),
