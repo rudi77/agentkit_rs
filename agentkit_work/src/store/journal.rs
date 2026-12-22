@@ -140,9 +140,29 @@ enum Line {
     Snapshot(u64, WorkState),
 }
 
+/// Bytes of the last snapshot line and of the event lines after it, both 0
+/// in a journal without any. Decides when an intermediate checkpoint is due.
+#[derive(Clone, Copy, Default)]
+struct SnapshotGrowth {
+    last_snapshot: u64,
+    since: u64,
+}
+
+impl SnapshotGrowth {
+    fn snapshot(&mut self, bytes: u64) {
+        self.last_snapshot = bytes;
+        self.since = 0;
+    }
+
+    fn event(&mut self, bytes: u64) {
+        self.since += bytes;
+    }
+}
+
 #[derive(Default)]
 struct Replay {
     lines: u64,
+    size: SnapshotGrowth,
     pending: Vec<Line>,
     truncate_at: Option<u64>,
     needs_newline: bool,
@@ -174,6 +194,9 @@ fn read_replay(path: &Path, mut input: impl BufRead) -> Result<Replay, WorkError
                 replay.lines += 1;
                 if matches!(line, Line::Snapshot(..)) {
                     replay.pending.clear();
+                    replay.size.snapshot(bytes as u64);
+                } else {
+                    replay.size.event(bytes as u64);
                 }
                 replay.pending.push(line);
             }
@@ -208,6 +231,7 @@ pub(crate) struct Journal {
     /// existed. The compaction threshold reads this, never a second
     /// `metadata` call, so it always measures the journal that was replayed.
     replayed_bytes: u64,
+    size: SnapshotGrowth,
 }
 
 impl Journal {
@@ -265,6 +289,7 @@ impl Journal {
         let mut lines = 0u64;
         let mut replayed_bytes = 0u64;
         let mut events_replayed = 0u64;
+        let mut size = SnapshotGrowth::default();
         if path.exists() {
             let io_error = |e| WorkError::Io(format!("{}: {e}", path.display()));
             let file = File::open(path).map_err(io_error)?;
@@ -290,6 +315,7 @@ impl Journal {
             }
 
             lines = replay.lines;
+            size = replay.size;
             replayed_bytes = match replay.truncate_at {
                 Some(keep) => keep,
                 None => len + u64::from(replay.needs_newline),
@@ -323,6 +349,7 @@ impl Journal {
                 file: None,
                 lines,
                 replayed_bytes,
+                size,
             },
             state,
             events_replayed,
@@ -337,6 +364,12 @@ impl Journal {
         self.replayed_bytes
     }
 
+    /// Whether the event lines since the last snapshot take at least as many
+    /// bytes as that snapshot, and at least `min_bytes`.
+    pub fn grown_by_a_snapshot(&self, min_bytes: u64) -> bool {
+        self.size.since >= self.size.last_snapshot.max(min_bytes)
+    }
+
     /// Hängt eine Ereignis-Zeile an und flusht. Erst wenn das geklappt hat,
     /// tauscht der Store den neuen Snapshot ein — ein fehlgeschlagener Commit
     /// hinterlässt keinen Zustand im Speicher (siehe `store/mod.rs::submit`).
@@ -349,7 +382,9 @@ impl Journal {
         };
         let json = serde_json::to_string(&line)
             .map_err(|e| WorkError::Journal(format!("nicht serialisierbar: {e}")))?;
-        self.append_raw(json)
+        let bytes = self.append_raw(json)?;
+        self.size.event(bytes);
+        Ok(())
     }
 
     /// Hängt eine Snapshot-Zeile an — der Checkpoint selbst
@@ -366,13 +401,15 @@ impl Journal {
         at: u64,
         state: &WorkState,
     ) -> Result<(), WorkError> {
-        self.append_raw(snapshot_line(seq, at, state)?)
+        let bytes = self.append_raw(snapshot_line(seq, at, state)?)?;
+        self.size.snapshot(bytes);
+        Ok(())
     }
 
-    /// Gemeinsamer Kern von [`Journal::append`] und [`Journal::append_snapshot`]
-    /// — beide unterscheiden sich nur in der serialisierten Zeile, nicht im
-    /// Schreibvorgang selbst.
-    fn append_raw(&mut self, json: String) -> Result<(), WorkError> {
+    /// Shared core of [`Journal::append`] and [`Journal::append_snapshot`]: they
+    /// differ in the serialized line, not in how it is written. Returns the
+    /// bytes written, including the newline.
+    fn append_raw(&mut self, json: String) -> Result<u64, WorkError> {
         let path = self.path.clone();
         let file = self.writer()?;
         // Zeile UND Umbruch in EINEM Schreibvorgang: `writeln!` machte daraus
@@ -384,7 +421,7 @@ impl Journal {
             .and_then(|()| file.flush())
             .map_err(|e| WorkError::Io(format!("{}: {e}", path.display())))?;
         self.lines += 1;
-        Ok(())
+        Ok(line.len() as u64)
     }
 
     /// Writes one snapshot line (from [`snapshot_line`]) as the NEW journal —
@@ -416,6 +453,7 @@ impl Journal {
         std::fs::rename(&tmp, &self.path)
             .map_err(|e| WorkError::Io(format!("{}: {e}", self.path.display())))?;
         self.lines = 1;
+        self.size.snapshot(json.len() as u64 + 1);
         Ok(())
     }
 

@@ -2852,6 +2852,182 @@ fn offene_akzeptanzkriterien_lassen_den_versuch_scheitern() {
     std::fs::remove_dir_all(&ws).ok();
 }
 
+/// Runs `size` items with one worker and 20 lease renewals per attempt. Each
+/// attempt calls `check` with its number and the live store before it ends.
+fn run_with_heartbeats(
+    dir: &std::path::Path,
+    size: usize,
+    check: impl Fn(usize, &WorkStore) + Send + Sync + 'static,
+) -> Arc<WorkStore> {
+    let store = Arc::new(WorkStore::open(dir).unwrap());
+    setup(&store, WorkBudget::default());
+    for i in 1..=size {
+        store
+            .submit(WorkEvent::WorkItemCreated {
+                item: item(&format!("W-{i}"), i as u64, vec![], 3),
+            })
+            .unwrap();
+    }
+    let check = Arc::new(check);
+    let steps = (1..=size)
+        .map(|n| -> Step {
+            let (check, live) = (check.clone(), store.clone());
+            Box::new(move |_, ctx, _, on_event| {
+                for step in 1..=20 {
+                    on_event(&step_event(step));
+                }
+                check(n, &live);
+                *ctx.submission.lock().unwrap() = Some(WorkSubmission {
+                    summary: "Done".into(),
+                    criteria: vec![],
+                });
+                Ok("Done".into())
+            })
+        })
+        .collect();
+    let mut config = cfg(dir);
+    config.heartbeat_secs = 0;
+    let outcome = run_to_completion(
+        &store,
+        "R-1",
+        &ScriptedExecutor::new(steps),
+        &config,
+        &new_cancel(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(outcome.completed.len(), size);
+    store
+}
+
+/// Byte length and kind (snapshot or event) of every journal line.
+fn journal_line_sizes(dir: &std::path::Path) -> Vec<(u64, bool)> {
+    std::fs::read_to_string(dir.join(agentkit_work::JOURNAL_FILE))
+        .unwrap()
+        .split_inclusive('\n')
+        .map(|line| (line.len() as u64, line.contains(r#""snapshot":"#)))
+        .collect()
+}
+
+#[test]
+fn the_journal_grows_linearly_with_the_number_of_attempts() {
+    for size in [50, 200] {
+        let dir = tmp_dir(&format!("linear_journal_{size}"));
+        let store = run_with_heartbeats(&dir, size, |_, _| {});
+        let live = store.snapshot();
+        drop(store);
+        let lines = journal_line_sizes(&dir);
+        let sum = |snapshot| -> u64 {
+            let same_kind = lines.iter().filter(|(_, is)| *is == snapshot);
+            same_kind.map(|(bytes, _)| bytes).sum()
+        };
+        let (events, snapshots) = (sum(false), sum(true));
+        let largest = lines.iter().filter(|(_, is)| *is).map(|(b, _)| *b).max();
+        // Each snapshot is paid for by its own size in later events, except
+        // the last one between attempts and the one that ends the run.
+        assert!(
+            snapshots <= events + 2 * largest.unwrap(),
+            "{size} items: {snapshots} snapshot bytes for {events} event bytes"
+        );
+        assert!(
+            lines.last().unwrap().1,
+            "the run still ends with a checkpoint"
+        );
+        assert!(
+            lines.iter().filter(|(_, is)| *is).count() > 1,
+            "a run of this size still writes checkpoints in between"
+        );
+        assert_eq!(WorkStore::open_read_only(&dir).unwrap(), *live);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+#[test]
+fn a_crash_between_two_checkpoints_loses_nothing() {
+    const SIZE: usize = 60;
+    const CRASH_IN: usize = 47;
+    let dir = tmp_dir("crash_between_checkpoints");
+    let crashed = tmp_dir("crash_between_checkpoints_copy");
+    std::fs::create_dir_all(&crashed).unwrap();
+    let (source, copy) = (dir.clone(), crashed.clone());
+    let store = run_with_heartbeats(&dir, SIZE, move |n, live| {
+        // What a process killed right now would leave on disk.
+        assert_eq!(
+            WorkStore::open_read_only(&source).unwrap(),
+            *live.snapshot(),
+            "attempt {n}"
+        );
+        if n == CRASH_IN {
+            let name = agentkit_work::JOURNAL_FILE;
+            std::fs::copy(source.join(name), copy.join(name)).unwrap();
+        }
+    });
+    drop(store);
+
+    let lines = journal_line_sizes(&crashed);
+    let since_checkpoint = lines.iter().rev().take_while(|(_, is)| !is).count();
+    assert!(
+        since_checkpoint > 30 && since_checkpoint < lines.len(),
+        "the crash must lie more than one attempt after a checkpoint: {since_checkpoint}"
+    );
+
+    // The restart gives back the open item and runs only what is left.
+    let store = Arc::new(WorkStore::open(&crashed).unwrap());
+    assert_eq!(store.events_replayed_on_open(), since_checkpoint as u64);
+    agentkit_work::recovery::recover_all(&store, 1).unwrap();
+    let left = SIZE - CRASH_IN + 1;
+    let executor = ScriptedExecutor::new((0..left).map(|_| succeed("Done")).collect());
+    let outcome = run_to_completion(
+        &store,
+        "R-1",
+        &executor,
+        &cfg(&crashed),
+        &new_cancel(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(outcome.reason, CompletionReason::AllItemsDone);
+    assert_eq!(outcome.completed.len(), left);
+    drop(store);
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::remove_dir_all(&crashed).ok();
+}
+
+/// The price of fewer checkpoints: how much a restart replays when the
+/// process dies at the worst moment, right before a checkpoint.
+#[test]
+#[ignore = "manual release benchmark, see README"]
+fn replay_after_the_worst_interruption() {
+    println!("items | checkpoints | journal bytes | events to replay | read-only ms");
+    for size in [100, 500] {
+        for _ in 0..3 {
+            let dir = tmp_dir("worst_interruption");
+            drop(run_with_heartbeats(&dir, size, |_, _| {}));
+            let lines = journal_line_sizes(&dir);
+            // (events since the last checkpoint, bytes before this line)
+            let (mut worst, mut events, mut offset) = ((0, 0), 0, 0);
+            for (bytes, is_snapshot) in &lines {
+                events = if *is_snapshot { 0 } else { events + 1 };
+                offset += bytes;
+                worst = worst.max((events, offset));
+            }
+            let path = dir.join(agentkit_work::JOURNAL_FILE);
+            let file = std::fs::OpenOptions::new().write(true).open(&path).unwrap();
+            file.set_len(worst.1).unwrap();
+            drop(file);
+            let start = std::time::Instant::now();
+            WorkStore::open_read_only(&dir).unwrap();
+            let read_ms = start.elapsed().as_secs_f64() * 1e3;
+            println!(
+                "{size} | {} | {offset} | {} | {read_ms:.2}",
+                lines.iter().filter(|(_, is)| *is).count(),
+                worst.0
+            );
+            std::fs::remove_dir_all(dir).unwrap();
+        }
+    }
+}
+
 #[test]
 #[ignore = "manual release benchmark, see README"]
 fn runner_checkpoint_growth() {

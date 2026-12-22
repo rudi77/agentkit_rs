@@ -44,15 +44,14 @@ pub use journal::{MigrationReport, JOURNAL_FILE, MIGRATION_BACKUP_PATTERN};
 /// after a few hundred heartbeats and threw the history away.
 ///
 /// Measured (release build, Windows, one project, items with 20 heartbeats
-/// and one checkpoint each, as the runner writes them): replay costs about
+/// and one checkpoint each, as the runner wrote them until #402): replay costs about
 /// 3.5 ms per MiB with snapshot lines and 6.5 ms per MiB with heartbeat lines
 /// only (8.7 MB: 28 ms, 33.8 MB: 103 ms, 133 MB: 419 ms). A rewrite costs
 /// 0.1-0.45 s, dominated by its `sync_all`. Below 1 MiB compaction saves at
 /// most a few milliseconds per open but costs that fsync and the audit
 /// history, so it waits. 1 MiB is about 6,000 heartbeats (about 170 bytes
-/// each, 50 agent hours at the default 30 s heartbeat) or about 35 items,
-/// because every checkpoint appends the full state and the file grows
-/// quadratically with the item count.
+/// each, 50 agent hours at the default 30 s heartbeat) or a run of a bit more
+/// than 100 such items including its checkpoints.
 ///
 /// `pub` only so the journal tests can cross it without a magic number.
 #[doc(hidden)]
@@ -64,6 +63,12 @@ pub const REWRITE_MIN_BYTES: u64 = 1024 * 1024;
 /// of the replay in the measurement above (0.06-3.9 ms), and runs only once
 /// the file passed [`REWRITE_MIN_BYTES`].
 const REWRITE_FACTOR: u64 = 2;
+
+/// Lower bound for [`WorkStore::checkpoint_if_due`]: below 64 KiB of new
+/// events a snapshot saves less than half a millisecond of replay (6.5 ms per
+/// MiB, see [`REWRITE_MIN_BYTES`]), so a small project gets only the
+/// checkpoints at the end of a run.
+const CHECKPOINT_MIN_BYTES: u64 = 64 * 1024;
 
 /// Compaction decision of `open`. `lines`/`journal_bytes`: what the replay
 /// read; `snapshot_bytes`: the snapshot line a rewrite would write, without
@@ -436,6 +441,30 @@ impl WorkStore {
 
         self.publish(&mut writer, current, next, event);
         Ok(seq)
+    }
+
+    /// The intermediate checkpoint of a run: [`checkpoint`](Self::checkpoint),
+    /// but only once the events since the last snapshot take at least as many
+    /// bytes as that snapshot and at least [`CHECKPOINT_MIN_BYTES`]. `None` if
+    /// none was due or there is no journal.
+    ///
+    /// Every snapshot is then paid for by at least its own size in events, so
+    /// all snapshots together stay about as large as the events and the
+    /// journal grows linearly (#402). A snapshot after every attempt made it
+    /// grow with the square of the item count. Skipping one loses nothing:
+    /// every event is in the journal already, a restart only replays more.
+    pub(crate) fn checkpoint_if_due(&self) -> Result<Option<u64>, WorkError> {
+        let due = self
+            .writer
+            .lock()
+            .expect("Work-Writer-Lock nicht poisoned")
+            .journal
+            .as_ref()
+            .is_some_and(|journal| journal.grown_by_a_snapshot(CHECKPOINT_MIN_BYTES));
+        if !due {
+            return Ok(None);
+        }
+        self.checkpoint().map(Some)
     }
 
     /// Zeilen im Journal (Tests/Diagnose); `None` ohne Journal.
