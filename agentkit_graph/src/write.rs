@@ -230,6 +230,26 @@ impl IdCounters {
         format!("EP-{}", self.episode)
     }
 
+    /// Reserves an ID that is mentioned but not (or no longer) loaded, for
+    /// example by a claim whose entity document was quarantined. Handing it out
+    /// again would silently point that mention at another record. Anything
+    /// that is not an ID of this crate is ignored, and so are numbers no
+    /// counter can have reached: they would only exhaust it.
+    pub(crate) fn reserve(&mut self, id: &str) {
+        let Some((kind, number)) = crate::model::split_id(id) else {
+            return;
+        };
+        let slot = match kind {
+            "E" => &mut self.entity,
+            "C" => &mut self.claim,
+            "S" => &mut self.source,
+            _ => &mut self.episode,
+        };
+        if number < u64::MAX / 2 {
+            *slot = number.max(*slot);
+        }
+    }
+
     /// Zähler aus einer bereits vergebenen ID nachziehen (Journal-Replay).
     pub(crate) fn observe(&mut self, op: &GraphOp) {
         let (slot, id) = match op {
