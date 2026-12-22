@@ -1805,6 +1805,16 @@ impl CodingTools {
             (Ok(r), Ok(p)) => (r, p),
             (Err(e), _) | (_, Err(e)) => return Ok(e),
         };
+        // A range with a path is only compared inside a repository: Git says
+        // first whether there is one, so a missing one is always reported.
+        if !range.is_empty() && !path.is_empty() {
+            let inside = self.git(dir, &["rev-parse", "--is-inside-work-tree"])?;
+            match inside.as_str() {
+                "true" => {}
+                "false" => return Ok("ERROR: no work tree here.".to_string()),
+                _ => return Ok(inside),
+            }
+        }
         let mut args: Vec<&str> = vec![
             "diff",
             "--no-ext-diff",
@@ -4428,6 +4438,64 @@ mod tests {
             );
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `git_diff` with range and path needs a repository like every other
+    /// call of the git tools; inside one the combination works as before.
+    #[test]
+    fn git_diff_with_range_and_path_needs_a_repository() {
+        // The search limit belongs to the whole process, so the tools run in
+        // a child process of their own.
+        const WORKSPACE: &str = "AGENTKIT_TEST_DIFF_WORKSPACE";
+        if let Some(ws) = std::env::var_os(WORKSPACE) {
+            let ct = CodingTools::new(ws.to_str().unwrap(), false);
+            // Git's own words for "no repository", in whatever language.
+            let no_repository = ct.git_status("").unwrap();
+            assert!(no_repository.starts_with("ERROR: "), "{no_repository}");
+            for other in ["same.txt", "b.txt", "missing.txt"] {
+                for stat in [false, true] {
+                    let out = ct.git_diff("", "a.txt", other, stat).unwrap();
+                    assert_eq!(out, no_repository, "{other}");
+                }
+            }
+            return;
+        }
+        // A repository around the workspace: only the limit keeps Git from
+        // finding it, wherever the temporary directory lies.
+        let outer = temp_ws("git_diff_repo");
+        test_git(&outer, &["init", "-q"]);
+        let dir = outer.join("ws");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, text) in [
+            ("a.txt", "one\n"),
+            ("same.txt", "one\n"),
+            ("b.txt", "two\n"),
+        ] {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        let done = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("coding::tests::git_diff_with_range_and_path_needs_a_repository")
+            .env(WORKSPACE, &dir)
+            .env("GIT_CEILING_DIRECTORIES", &outer)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&done.stdout);
+        assert!(done.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "{text}");
+
+        test_git(&dir, &["init", "-q"]);
+        test_git(&dir, &["add", "."]);
+        test_git(&dir, &["commit", "-qm", "init"]);
+        std::fs::write(dir.join("a.txt"), "changed\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "changed too\n").unwrap();
+        let ct = CodingTools::new(dir.to_str().unwrap(), false);
+        let out = ct.git_diff("", "HEAD", "a.txt", false).unwrap();
+        assert!(out.contains("+changed") && !out.contains("b.txt"), "{out}");
+        // An unknown revision stays an error.
+        let out = ct.git_diff("", "a.txt", "same.txt", false).unwrap();
+        assert!(out.starts_with("ERROR:"), "{out}");
+        std::fs::remove_dir_all(&outer).ok();
     }
 
     /// `write_file`/`edit_file` schreiben nicht unter `.git/` — von dort
