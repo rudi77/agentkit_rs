@@ -55,12 +55,17 @@ const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
 /// server. Same grace as a stdio server gets to exit.
 const CLOSE_TIMEOUT: Duration = Duration::from_secs(2);
 
-/// Upper bound for the `notifications/cancelled` of a stopped request. Nobody
-/// waits for it.
+/// Upper bound for the `notifications/cancelled` of a stopped request, connect
+/// included. Nobody waits for it.
 const CANCEL_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// How often a waiting request looks at the cancel flag.
 const CANCEL_POLL: Duration = Duration::from_millis(50);
+
+/// Most stopped requests to one server whose threads may still wait for it. As
+/// long as there are that many, a new call is refused: a server that never
+/// answers must not collect threads without limit.
+const MAX_ABANDONED_REQUESTS: usize = 4;
 
 /// Most answers to server requests in flight at once per session; more are
 /// dropped (like the stdio reply queue when full), so a server flooding a
@@ -104,6 +109,17 @@ pub(crate) struct HttpSession {
     /// `false` for the handle of a request thread ([`HttpSession::for_thread`]):
     /// only the session itself ends the session at the server when dropped.
     ends_session: bool,
+    /// Threads of stopped requests that still run (see
+    /// [`MAX_ABANDONED_REQUESTS`]). Counts on in a renewed session.
+    abandoned: Arc<AtomicUsize>,
+}
+
+/// Session id and protocol version, as one request sends them.
+type SessionValues = (Option<String>, Option<String>);
+
+/// The error of a request that did not reach the server.
+fn not_sent(message: String) -> RpcError {
+    RpcError::Remote(json!({"code": -32000, "message": message}))
 }
 
 /// A request agent that follows no redirects: they would replay the
@@ -139,6 +155,7 @@ impl HttpSession {
             next_id: Arc::new(AtomicU64::new(1)),
             state: Arc::default(),
             ends_session: true,
+            abandoned: Arc::default(),
         }
     }
 
@@ -150,13 +167,16 @@ impl HttpSession {
             next_id: self.next_id.clone(),
             state: self.state.clone(),
             ends_session: false,
+            abandoned: self.abandoned.clone(),
         }
     }
 
     /// A new session to the same URL with the same headers, without session
     /// id or negotiated version: ready for a fresh `initialize`.
     pub(crate) fn renewed(&self) -> Self {
-        HttpSession::new(&self.endpoint.url, &self.endpoint.headers)
+        let mut session = HttpSession::new(&self.endpoint.url, &self.endpoint.headers);
+        session.abandoned = self.abandoned.clone();
+        session
     }
 
     /// Whether the server ended this session (`404` to a request that carried
@@ -166,7 +186,7 @@ impl HttpSession {
     }
 
     /// The session id and the negotiated protocol version, as sent now.
-    fn session_values(&self) -> (Option<String>, Option<String>) {
+    fn session_values(&self) -> SessionValues {
         let state = self.state.lock().unwrap_or_else(|p| p.into_inner());
         (state.session_id.clone(), state.protocol_version.clone())
     }
@@ -198,23 +218,49 @@ impl HttpSession {
         if stopped(cancel) {
             return Err(RpcError::Cancelled);
         }
+        // Taken now: the session may be closed before a thread gets to send.
+        let values = self.session_values();
         let id = self.next_id.fetch_add(1, Ordering::SeqCst);
-        if cancel.is_none() {
-            return self.exchange(id, method, params, timeout);
+        let Some(cancel) = cancel else {
+            return self.exchange(id, method, params, timeout, &values, None);
+        };
+        if self.abandoned.load(Ordering::SeqCst) >= MAX_ABANDONED_REQUESTS {
+            return Err(not_sent(format!(
+                "not sent: {MAX_ABANDONED_REQUESTS} stopped requests still wait for this \
+                 server; try again later"
+            )));
         }
         let (tx, rx) = channel();
-        let (session, sent_method) = (self.for_thread(), method.to_string());
-        std::thread::spawn(move || {
-            let _ = tx.send(session.exchange(id, &sent_method, params, timeout));
-        });
+        // Set by whoever ends first, the thread or the stopped caller; the
+        // second one takes the request off the count again.
+        let ended = Arc::new(AtomicBool::new(false));
+        let thread = {
+            let (session, method, values) = (self.for_thread(), method.to_string(), values.clone());
+            let (cancel, ended) = (cancel.clone(), ended.clone());
+            move || {
+                let reply = session.exchange(id, &method, params, timeout, &values, Some(&cancel));
+                let _ = tx.send(reply);
+                if ended.swap(true, Ordering::SeqCst) {
+                    session.abandoned.fetch_sub(1, Ordering::SeqCst);
+                }
+            }
+        };
+        std::thread::Builder::new()
+            .name("mcp-http-request".into())
+            .spawn(thread)
+            .map_err(|e| not_sent(format!("not sent: cannot start a thread: {e}")))?;
         loop {
             match rx.recv_timeout(CANCEL_POLL) {
                 Ok(reply) => return reply,
                 Err(RecvTimeoutError::Disconnected) => return Err(RpcError::Closed),
-                Err(RecvTimeoutError::Timeout) if stopped(cancel) => {
+                Err(RecvTimeoutError::Timeout) if stopped(Some(cancel)) => {
+                    self.abandoned.fetch_add(1, Ordering::SeqCst);
+                    if ended.swap(true, Ordering::SeqCst) {
+                        self.abandoned.fetch_sub(1, Ordering::SeqCst);
+                    }
                     // The MCP lifecycle forbids cancelling `initialize`.
                     if method != "initialize" {
-                        self.send_cancelled(id);
+                        self.send_cancelled(id, values);
                     }
                     return Err(RpcError::Cancelled);
                 }
@@ -223,30 +269,49 @@ impl HttpSession {
         }
     }
 
-    /// Tells the server that nobody waits for request `id` any more. Best
-    /// effort, from a thread of its own: a stop never waits for the server.
-    fn send_cancelled(&self, id: u64) {
-        let session = self.for_thread();
-        std::thread::spawn(move || {
-            let msg = crate::jsonrpc::notification(
-                "notifications/cancelled",
-                json!({"requestId": id, "reason": "cancelled"}),
-            );
-            let _ = session.post(&msg, CANCEL_TIMEOUT);
-        });
+    /// Tells the server that nobody waits for request `id` any more, with the
+    /// session values that request carried. Best effort, from a thread of its
+    /// own: a stop never waits for the server.
+    fn send_cancelled(&self, id: u64, (session_id, protocol_version): SessionValues) {
+        let endpoint = self.endpoint.clone();
+        let _ = std::thread::Builder::new()
+            .name("mcp-http-cancel".into())
+            .spawn(move || {
+                let msg = crate::jsonrpc::notification(
+                    "notifications/cancelled",
+                    json!({"requestId": id, "reason": "cancelled"}),
+                );
+                let _ = endpoint.post(
+                    &msg,
+                    CANCEL_TIMEOUT,
+                    session_id.as_deref(),
+                    protocol_version.as_deref(),
+                );
+            });
     }
 
-    /// Sends request `id` and reads until its response.
+    /// Sends request `id` and reads until its response. A stop before the send
+    /// keeps the request from the server; its caller is gone already.
     fn exchange(
         &self,
         id: u64,
         method: &str,
         params: Value,
         timeout: Duration,
+        (session_id, protocol_version): &SessionValues,
+        cancel: Option<&Cancel>,
     ) -> Result<Value, RpcError> {
         let deadline = Instant::now() + timeout;
         let msg = json!({"jsonrpc": "2.0", "id": id, "method": method, "params": params});
-        let resp = self.post(&msg, timeout)?;
+        if stopped(cancel) {
+            return Err(RpcError::Cancelled);
+        }
+        let resp = self.endpoint.post(
+            &msg,
+            timeout,
+            session_id.as_deref(),
+            protocol_version.as_deref(),
+        )?;
         // The session id normally arrives on `initialize`; the latest one seen is used.
         if let Some(sid) = resp.header("mcp-session-id") {
             self.state.lock().unwrap().session_id = Some(sid.to_string());
@@ -380,8 +445,15 @@ impl Endpoint {
         session_id: Option<&str>,
         protocol_version: Option<&str>,
     ) -> Result<ureq::Response, RpcError> {
-        let mut req = self
-            .agent
+        // `ureq` lets the connect timeout win over the timeout of the request.
+        let short;
+        let agent = if timeout < CONNECT_TIMEOUT {
+            short = agent(timeout);
+            &short
+        } else {
+            &self.agent
+        };
+        let mut req = agent
             .post(&self.url)
             .timeout(timeout)
             .set("Content-Type", "application/json")
@@ -743,6 +815,110 @@ pub(crate) mod tests {
         assert_eq!(err, RpcError::Cancelled);
         std::thread::sleep(Duration::from_millis(300));
         assert_eq!(log.lock().unwrap().len(), 1, "only the request itself");
+    }
+
+    /// A thread that starts late must not send what the user already stopped.
+    #[test]
+    fn a_request_stopped_before_the_send_never_reaches_the_server() {
+        let (url, log) = mock_server(|_| Reply("200 OK", vec![], "{}".into()));
+        let session = HttpSession::new(&url, &[]);
+        let cancel = crate::new_cancel();
+        cancel.store(true, Ordering::SeqCst);
+        let second = Duration::from_secs(1);
+        let values = session.session_values();
+        let reply = session.exchange(1, "tools/call", json!({}), second, &values, Some(&cancel));
+        assert_eq!(reply, Err(RpcError::Cancelled));
+        assert!(log.lock().unwrap().is_empty());
+    }
+
+    /// A server that sets the cancel flag as soon as it has a `tools/call` and
+    /// holds its answer back until the last value is set.
+    fn stalling_server() -> (String, Arc<Mutex<Vec<Seen>>>, Cancel, Arc<AtomicBool>) {
+        let (cancel, release) = (crate::new_cancel(), Arc::new(AtomicBool::new(false)));
+        let (stop, released) = (cancel.clone(), release.clone());
+        let (url, log) = mock_server(move |seen| {
+            if seen.body["method"] != "tools/call" {
+                return Reply("405 Method Not Allowed", vec![], String::new());
+            }
+            stop.store(true, Ordering::SeqCst);
+            let deadline = Instant::now() + Duration::from_secs(20);
+            while !released.load(Ordering::SeqCst) && Instant::now() < deadline {
+                std::thread::sleep(Duration::from_millis(5));
+            }
+            let reply = json!({"jsonrpc": "2.0", "id": seen.body["id"], "result": {}});
+            Reply("200 OK", vec![], reply.to_string())
+        });
+        (url, log, cancel, release)
+    }
+
+    /// The client is gone right after the stop: the notification still names
+    /// the session, else a server that refuses `DELETE` goes on working.
+    #[test]
+    fn the_cancel_notification_keeps_the_session_id_of_its_request() {
+        let (url, log, cancel, release) = stalling_server();
+        let session = HttpSession::new(&url, &[]);
+        session.state.lock().unwrap().session_id = Some("sess-7".into());
+        let limit = Duration::from_secs(20);
+        let reply = session.request_with_cancel("tools/call", json!({}), limit, Some(&cancel));
+        assert_eq!(reply, Err(RpcError::Cancelled));
+        drop(session);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        let note = loop {
+            let log = log.lock().unwrap();
+            let note = log
+                .iter()
+                .find(|r| r.body["method"] == "notifications/cancelled");
+            if let Some(note) = note {
+                break note.clone();
+            }
+            drop(log);
+            assert!(Instant::now() < deadline, "no notification");
+            std::thread::sleep(Duration::from_millis(10));
+        };
+        assert_eq!(note.header("mcp-session-id"), Some("sess-7"));
+        release.store(true, Ordering::SeqCst);
+    }
+
+    #[test]
+    fn stopped_requests_to_a_stalled_server_are_bounded() {
+        let (url, _, cancel, release) = stalling_server();
+        let session = HttpSession::new(&url, &[]);
+        let call = |session: &HttpSession| {
+            cancel.store(false, Ordering::SeqCst);
+            let limit = Duration::from_secs(20);
+            session.request_with_cancel("tools/call", json!({}), limit, Some(&cancel))
+        };
+        for _ in 0..MAX_ABANDONED_REQUESTS {
+            assert_eq!(call(&session), Err(RpcError::Cancelled));
+        }
+        // A new session to the same server does not start over.
+        for session in [&session, &session.renewed()] {
+            match call(session) {
+                Err(RpcError::Remote(e)) => {
+                    let text = e["message"].as_str().unwrap();
+                    assert!(text.starts_with("not sent: 4 stopped requests"), "{text}");
+                }
+                other => panic!("unexpected: {other:?}"),
+            }
+        }
+        // Once the server answers, the threads end and calls go out again.
+        release.store(true, Ordering::SeqCst);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while session.abandoned.load(Ordering::SeqCst) > 0 {
+            assert!(Instant::now() < deadline, "threads never ended");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    }
+
+    /// The connect timeout of the shared agent must not outlast the request.
+    #[test]
+    fn a_short_timeout_also_bounds_the_connect() {
+        let session = HttpSession::new("http://192.0.2.1:9/mcp", &[]);
+        let start = Instant::now();
+        session
+            .request("tools/list", json!({}), Duration::from_millis(300))
+            .unwrap_err();
+        assert!(start.elapsed() < Duration::from_secs(10));
     }
 
     #[test]

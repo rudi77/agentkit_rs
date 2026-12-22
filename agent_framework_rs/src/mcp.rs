@@ -13,7 +13,7 @@
 //!
 //! A stdio server that exited (process gone or stdout closed) is started again
 //! by the next client request (same command, new handshake), at most
-//! [`MAX_RESTARTS`](session::MAX_RESTARTS) times without a successful tool call, and only after the approval `run_shell`
+//! [`MAX_RESTARTS`](session::MAX_RESTARTS) times without a successful call, and only after the approval `run_shell`
 //! gets ([`MCPClient::set_restart_approval`]; none set = no restart). The old
 //! process tree is ended first. The call that was running when the server died is
 //! never repeated: it may have had an effect. The registered tool list stays
@@ -1981,7 +1981,88 @@ done"#;
             let ok = reg.call("mcp__h__echo", json!({})).unwrap();
             assert_eq!(ok, format!("s{}", renewal + 1));
         }
+        // End the last session too: its `DELETE` has no body, which this mock
+        // server does not expect.
+        reg.call("mcp__h__end", json!({})).unwrap_err();
         assert_eq!(count(&log, "initialize", ""), 2 + MAX_RESTARTS as usize);
+    }
+
+    /// The same for a server that offers no tools, only resources.
+    #[test]
+    #[cfg(feature = "mcp-http")]
+    fn successful_resource_calls_reset_the_restart_bound_too() {
+        use crate::mcp_http::tests::{mock_server, Reply};
+        // Every session serves one request and is expired at the next.
+        let requests = AtomicU32::new(0);
+        let (url, log) = mock_server(move |seen| {
+            let result = match seen.body["method"].as_str() {
+                Some("initialize") => json!({"capabilities": {"resources": {}}}),
+                Some("resources/list") if requests.fetch_add(1, Ordering::SeqCst) % 2 == 0 => {
+                    json!({"resources": []})
+                }
+                Some("resources/list") => return Reply("404 Not Found", vec![], String::new()),
+                _ => return Reply("202 Accepted", vec![], String::new()),
+            };
+            let headers = vec![
+                ("Content-Type", "application/json".to_string()),
+                ("Mcp-Session-Id", "s".to_string()),
+            ];
+            let body = json!({"jsonrpc": "2.0", "id": seen.body["id"], "result": result});
+            Reply("200 OK", headers, body.to_string())
+        });
+        let client = hosted_client(&url);
+        for _ in 0..=MAX_RESTARTS + 1 {
+            client.list_resources().unwrap();
+            client.list_resources().unwrap_err();
+        }
+        assert_eq!(count(&log, "initialize", ""), 2 + MAX_RESTARTS as usize);
+    }
+
+    /// A reply that arrives late from a replaced session does not hand out
+    /// new restarts once the limit is reached.
+    #[test]
+    #[cfg(feature = "mcp-http")]
+    fn a_late_success_from_an_old_session_does_not_reset_the_restart_bound() {
+        use crate::mcp_http::tests::{mock_server, Reply};
+        let release = Arc::new(AtomicBool::new(false));
+        let released = release.clone();
+        let (url, log) = mock_server(move |seen| {
+            let result = match seen.body["method"].as_str() {
+                Some("initialize") => json!({"protocolVersion": "2025-03-26"}),
+                Some("tools/list") => json!({"tools": [{"name": "slow"}, {"name": "end"}]}),
+                Some("tools/call") if seen.body["params"]["name"] == "end" => {
+                    return Reply("404 Not Found", vec![], String::new())
+                }
+                Some("tools/call") => {
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    while !released.load(Ordering::SeqCst) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    json!({"content": []})
+                }
+                _ => return Reply("202 Accepted", vec![], String::new()),
+            };
+            let headers = vec![
+                ("Content-Type", "application/json".to_string()),
+                ("Mcp-Session-Id", "s".to_string()),
+            ];
+            let body = json!({"jsonrpc": "2.0", "id": seen.body["id"], "result": result});
+            Reply("200 OK", headers, body.to_string())
+        });
+        let client = hosted_client(&url);
+        let slow = {
+            let link = client.link.clone();
+            std::thread::spawn(move || link.call_tool("slow", json!({}), None))
+        };
+        wait_until_seen(&log, "slow");
+        for _ in 0..=MAX_RESTARTS {
+            client.link.call_tool("end", json!({}), None).unwrap_err();
+        }
+        release.store(true, Ordering::SeqCst);
+        slow.join().unwrap().unwrap();
+        let err = client.link.call_tool("end", json!({}), None).unwrap_err();
+        assert!(err.contains("it stays down"), "{err}");
+        assert_eq!(count(&log, "initialize", ""), 1 + MAX_RESTARTS as usize);
     }
 
     /// A tool result with `isError` is no success: the server stays bounded.
@@ -2593,7 +2674,7 @@ done"#;
         std::fs::remove_file(&file).ok();
         assert!(process_runs(&pid), "wrapped server not running");
         inner.shut_down();
-        assert_ended(&pid);
+        assert!(!process_runs(&pid), "shut_down did not wait for the end");
     }
 
     /// The wrapper died, the process it started did not: the restart ends
@@ -2603,7 +2684,8 @@ done"#;
     fn restart_ends_what_a_dead_wrapper_left_running() {
         let file = mitschnitt_datei("left_running");
         // Each start notes whether the worker of the previous one still runs.
-        let script = r#"old=$(tail -n 1 "$1")
+        let script = r#"[ -n "$(ps -o stat= -p $$)" ] || echo "ps is unusable" >> "$1.old"
+old=$(tail -n 1 "$1")
 if [ -n "$old" ]; then
   case "$(ps -o stat= -p "$old")" in ''|Z*) echo ended >> "$1.old";; *) echo running >> "$1.old";; esac
 fi
@@ -2768,12 +2850,91 @@ exec sleep 60"#;
     /// does not.
     #[cfg(unix)]
     fn process_runs(pid: &str) -> bool {
-        let out = Command::new("ps")
-            .args(["-o", "stat=", "-p", pid])
+        let state = |pid: &str| {
+            let out = Command::new("ps")
+                .args(["-o", "stat=", "-p", pid])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        // No output means "gone" only if this `ps` can answer at all.
+        assert_ne!(state(&std::process::id().to_string()), "", "ps is unusable");
+        let state = state(pid);
+        !state.is_empty() && !state.starts_with('Z')
+    }
+
+    /// Ctrl-C in a Windows console goes to every process attached to it. The
+    /// helper gets a console of its own, so the one of the test runner is left
+    /// alone.
+    #[test]
+    #[cfg(windows)]
+    fn server_survives_ctrl_c_in_the_console_of_agentkit() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "mcp::tests::console_ctrl_c_helper",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("AGENTKIT_TEST_MCP_CONSOLE", "1")
+            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
             .unwrap();
-        let state = String::from_utf8_lossy(&out.stdout);
-        !state.trim().is_empty() && !state.trim_start().starts_with('Z')
+        let text = String::from_utf8_lossy(&out.stdout);
+        let errors = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{text}\n{errors}");
+        assert!(text.contains("AFTER still here"), "{text}\n{errors}");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "helper process of server_survives_ctrl_c_in_the_console_of_agentkit"]
+    fn console_ctrl_c_helper() {
+        if std::env::var_os("AGENTKIT_TEST_MCP_CONSOLE").is_none() {
+            return;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetConsoleCtrlHandler(handler: *const std::ffi::c_void, add: i32) -> i32;
+            fn GenerateConsoleCtrlEvent(event: u32, group: u32) -> i32;
+        }
+        const CTRL_C_EVENT: u32 = 0;
+        // SAFETY: a null handler with `add` 0 only makes this process take
+        // Ctrl-C again; "ignore" may be inherited, and the server would
+        // inherit it too and survive for the wrong reason.
+        assert_ne!(unsafe { SetConsoleCtrlHandler(std::ptr::null(), 0) }, 0);
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let seen = interrupted.clone();
+        ctrlc::set_handler(move || seen.store(true, Ordering::SeqCst)).unwrap();
+        let script = r#"
+while ($line = [Console]::ReadLine()) {
+    $msg = $line | ConvertFrom-Json
+    if ($null -eq $msg.id) { continue }
+    $result = switch ($msg.method) {
+        'initialize' { '{}' }
+        'tools/list' { '{"tools":[{"name":"echo"}]}' }
+        default { '{"content":[{"type":"text","text":"still here"}]}' }
+    }
+    [Console]::WriteLine('{"jsonrpc":"2.0","id":' + $msg.id + ',"result":' + $result + '}')
+}"#;
+        let args = ["-NoProfile", "-NonInteractive", "-Command", script];
+        let client = MCPClient::connect("powershell", &args, None).unwrap();
+        // SAFETY: plain call; group 0 means the processes of this console.
+        assert_ne!(unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !interrupted.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "no Ctrl-C arrived");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Time for a server that got the event too to end.
+        std::thread::sleep(Duration::from_secs(1));
+        let caller = Caller::default();
+        let reply = client.link.call_tool_for(caller, "echo", json!({}));
+        println!("AFTER {}", mcp_text(&reply.unwrap()));
     }
 
     #[test]

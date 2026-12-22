@@ -143,6 +143,10 @@ pub(super) struct Session {
 /// How long a server gets to exit after its stdin is closed before it is killed.
 pub(super) const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
+/// How long to wait after the kill until no process of the server is left. A
+/// replacement may need the port or file they held.
+const TREE_END_LIMIT: Duration = Duration::from_secs(2);
+
 /// Orderly stdio shutdown (MCP lifecycle): close stdin, wait a bounded time,
 /// then kill. `Child::drop` neither waits nor kills, so without this every
 /// server that ignores EOF on stdin would be orphaned, also when the handshake
@@ -156,13 +160,21 @@ impl Drop for Session {
 impl Session {
     /// Closes stdin, waits at most [`SHUTDOWN_GRACE`] for the exit, then ends
     /// what is left of the process tree: a server started through a wrapper
-    /// (`sh -c`, `npx`, `uvx`) is not the direct child. Safe to repeat: an
-    /// exited process stays exited.
+    /// (`sh -c`, `npx`, `uvx`) is not the direct child. Waits at most
+    /// [`TREE_END_LIMIT`] for the end of the tree. Without a lifeline this is
+    /// best effort: a wrapper that still runs is ended with its tree, what an
+    /// already dead one left behind is not. Safe to repeat: an exited process
+    /// stays exited.
     pub(super) fn shut_down(&self) {
         self.peer.close();
         let mut child = self.child.lock().unwrap_or_else(|p| p.into_inner());
         let mut lifeline = self.lifeline.lock().unwrap_or_else(|p| p.into_inner());
-        child_process::shut_down(&mut child, lifeline.as_mut(), SHUTDOWN_GRACE);
+        child_process::shut_down(
+            &mut child,
+            lifeline.as_mut(),
+            SHUTDOWN_GRACE,
+            TREE_END_LIMIT,
+        );
     }
 
     /// The process exited, or the reader saw the end of its stdout. Checks
@@ -470,7 +482,7 @@ impl ServerHandshake {
 /// How often in a row one client starts a dead stdio server again, or starts a
 /// new session to a URL server that ended its own, before it stays down. Bounds
 /// a server that crashes (or drops the session) on every call. A successful
-/// tool call starts the count over: a hosted server may end idle sessions as
+/// call (tool, resource or prompt) starts the count over: a hosted server may end idle sessions as
 /// often as it likes.
 pub(super) const MAX_RESTARTS: u32 = 3;
 
@@ -491,10 +503,10 @@ impl Launch {
         }
     }
 
-    /// Starts the server process; the handshake is up to the caller. On Unix
-    /// it runs in a process group of its own: a Ctrl-C in the terminal is meant
-    /// for the current turn and must not end the server. A forced exit of
-    /// agentkit still ends it (its [`Lifeline`]).
+    /// Starts the server process; the handshake is up to the caller. It runs
+    /// in a process group of its own: a Ctrl-C in the terminal is meant for the
+    /// current turn and must not end the server. A forced exit of agentkit
+    /// still ends it, unless the system refused the [`Lifeline`].
     pub(super) fn spawn(&self) -> Result<Inner, String> {
         let env = self.env.as_deref();
         let mut cmd = Command::new(resolve_command(&self.command, env));
@@ -508,7 +520,7 @@ impl Launch {
         for (k, v) in env.unwrap_or_default() {
             cmd.env(k, v);
         }
-        let (child, lifeline) = child_process::spawn_tied_if_possible(&mut cmd)?;
+        let (child, lifeline) = child_process::spawn_server(&mut cmd)?;
         Inner::start_tied(child, lifeline)
     }
 
@@ -610,7 +622,7 @@ pub(super) struct Link {
     /// the call brings no approval of its own ([`Caller::approve`]). `None`:
     /// such a call does not start a dead server again.
     pub(super) approve: Mutex<Option<ApproveFn>>,
-    /// Restarts started since the last successful tool call, bounded by
+    /// Restarts started since the last successful call, bounded by
     /// [`MAX_RESTARTS`]. Outside `state`, so an error message can read it while
     /// another call holds the lock for a restart.
     pub(super) restarts: AtomicU32,
@@ -701,7 +713,7 @@ impl Link {
         tool: &str,
         args: Value,
     ) -> Result<Value, String> {
-        let result = self.with_session(Operation::Tool(tool), caller, |session| {
+        let (result, generation) = self.on_session(Operation::Tool(tool), caller, |session| {
             session.rpc_with_cancel(
                 "tools/call",
                 json!({"name": tool, "arguments": args}),
@@ -710,9 +722,22 @@ impl Link {
             )
         })?;
         if result["isError"] != true {
-            self.restarts.store(0, Ordering::SeqCst);
+            self.succeeded(generation);
         }
         Ok(result)
+    }
+
+    /// A successful call resets the restart count, but only from the current
+    /// session: a late reply of a replaced one says nothing about the server's
+    /// state now. A restart raises `generation` before `restarts`, so one that
+    /// starts meanwhile makes the exchange fail or counts from 0.
+    fn succeeded(&self, generation: u32) {
+        let restarts = self.restarts.load(Ordering::SeqCst);
+        if self.generation.load(Ordering::SeqCst) == generation {
+            let _ = self
+                .restarts
+                .compare_exchange(restarts, 0, Ordering::SeqCst, Ordering::SeqCst);
+        }
     }
 
     /// [`Link::call_tool_for`] under the link's own approval.
@@ -730,16 +755,29 @@ impl Link {
         self.call_tool_for(caller, tool, args)
     }
 
-    /// Restart only before the operation. In particular, never forward a
-    /// cursor from one session to its replacement.
+    /// [`Link::on_session`] for a request whose every reply is a success.
     pub(super) fn with_session<T>(
         &self,
         operation: Operation<'_>,
         caller: Caller<'_>,
         request: impl FnOnce(&Inner) -> Result<T, String>,
     ) -> Result<T, String> {
+        let (reply, generation) = self.on_session(operation, caller, request)?;
+        self.succeeded(generation);
+        Ok(reply)
+    }
+
+    /// Runs `request` on the live session; also returns the generation of that
+    /// session. Restart only before the operation. In particular, never forward
+    /// a cursor from one session to its replacement.
+    fn on_session<T>(
+        &self,
+        operation: Operation<'_>,
+        caller: Caller<'_>,
+        request: impl FnOnce(&Inner) -> Result<T, String>,
+    ) -> Result<(T, u32), String> {
         let (session, generation) = self.live_session(operation, caller)?;
-        request(&session).map_err(|err| {
+        let reply = request(&session).map_err(|err| {
             if !session.ended_during(&err) {
                 return err;
             }
@@ -772,7 +810,8 @@ impl Link {
                  repeated, {next}",
                 self.label
             )
-        })
+        })?;
+        Ok((reply, generation))
     }
 
     /// The state lock. With a cancel flag the wait ends when the run is
@@ -850,8 +889,9 @@ impl Link {
     /// Starts the dead server again, after the same approval `run_shell`
     /// gets: its code may have changed since connect (an agent can edit it).
     /// The old process tree is ended first, also the part a dead wrapper left
-    /// behind, so two servers never run at once (on Unix except for a process
-    /// that left its group, see [`Lifeline`]). A URL server gets a new session
+    /// behind, so two servers do not run at once. Exceptions: on Unix a process
+    /// that left its group, a server without a [`Lifeline`], and a process that
+    /// takes longer than [`TREE_END_LIMIT`] to end. A URL server gets a new session
     /// instead, without approval: no local code runs, and URL and headers are
     /// the ones the user configured.
     fn restart(&self, state: &mut LinkState, caller: Caller<'_>) -> Result<(), String> {
@@ -876,8 +916,9 @@ impl Link {
         if let Some(launch) = &self.launch {
             self.approve_restart(launch, caller.approve)?;
         }
-        self.restarts.fetch_add(1, Ordering::SeqCst);
+        // This order: see `succeeded`.
         self.generation.fetch_add(1, Ordering::SeqCst);
+        self.restarts.fetch_add(1, Ordering::SeqCst);
         state.session.shut_down();
         let session = state
             .session
