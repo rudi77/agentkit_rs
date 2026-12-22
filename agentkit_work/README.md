@@ -239,8 +239,10 @@ since [#284](https://github.com/rudi77/agentkit_rs/issues/284) the optional `max
   (`WorkState::usage_totals`) and are checked in `scheduler::decide` right after the wall time,
   before an item is chosen: `used >= limit` pauses the run with `BudgetExceeded`, like the wall
   time. The runner checks them once more under the journal's writer lock when it claims the
-  item, because a parallel attempt may journal usage in between. An attempt already running is not stopped, so a run may end above a limit by the usage of
-  its last attempts (with `--parallel N`, of up to N). A limit of 0 lets no attempt start. The
+  item, because a parallel attempt may journal usage in between. A single-agent attempt already
+  running is not stopped (a swarm item is, see "The rest of the token and model-call budget" below),
+  so a run may end above a limit by the usage of its last attempts (with `--parallel N`, of up to
+  N). A limit of 0 lets no attempt start. The
   way out is the same as for the wall time: `agentkit work budget <projekt-id> --max-tokens N`,
   then `agentkit work run` again.
 - **No cost limit (`max_cost`).** A monetary limit needs a price source and an accounting policy
@@ -803,6 +805,14 @@ gilt nur, wenn er GAR keine Wahl getroffen hat. Läuft die Grenze ab, meldet der
 als Absturz, und verbraucht regulär einen der `max_attempts`-Versuche. With a wall-time budget the
 runner usually stops the swarm first (see "Wall-time budget" under the parallel workers), and that
 attempt counts as interrupted instead.
+
+**The rest of the token and model-call budget limits a swarm as well.** `SwarmWorkExecutor` passes
+what is left of `max_tokens` and `max_model_calls` (`WorkState::remaining_usage`, read from the
+store when the attempt starts) to the swarm, which stops its members once it is used up: at the
+limit plus the calls still in flight, instead of only after the attempt. The attempt then ends like
+one at its step limit and uses up one of the `max_attempts`; the swarm's own result in the trace
+names the usage limit. A rest of 0 lets no member begin a turn. With `--parallel N` the usage of
+attempts still running is not subtracted, because it is journaled only when they end.
 
 ## Git-Isolation (Phase 7)
 

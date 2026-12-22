@@ -62,6 +62,6 @@ pub use runner::{
     WorkProgress,
 };
 pub use scheduler::{decide, Decision};
-pub use state::{PlanShape, UsageTotals, WorkState};
+pub use state::{PlanShape, RemainingUsage, UsageTotals, WorkState};
 pub use store::{MigrationReport, WorkStore, JOURNAL_FILE};
 pub use tools::{register_work_tools, CriterionCheck, WorkSubmission, WorkToolCtx, WORK_SYSTEM};
