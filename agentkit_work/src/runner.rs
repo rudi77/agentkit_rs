@@ -143,6 +143,10 @@ enum AttemptOutcome {
     /// Rückgabewert selbst — andere, unabhängige Items dürfen währenddessen
     /// weiterlaufen.
     AwaitingVerification,
+    /// The attempt could not begin because the project's usage budget was used
+    /// up in the meantime. Released without counting; unlike `Interrupted`
+    /// nobody stopped the run.
+    Released,
 }
 
 /// Legt das Planungs-Item an, wenn der Lauf noch kein einziges Item hat. Gibt
@@ -472,6 +476,7 @@ pub fn run_to_completion(
                             // ob andere Items noch vorankommen oder der Lauf
                             // auf die Freigabe wartet.
                             Ok(AttemptOutcome::FailedRetryable)
+                            | Ok(AttemptOutcome::Released)
                             | Ok(AttemptOutcome::AwaitingVerification) => {}
                             Ok(AttemptOutcome::Interrupted) => {
                                 stop.record(StopReason::Canceled(
@@ -1675,6 +1680,8 @@ struct ExecutedAttempt {
     result: AttemptResult,
     steps: u32,
     tool_calls: u32,
+    /// Whether the attempt made any model call.
+    called_model: bool,
 }
 
 enum AttemptResult {
@@ -1850,6 +1857,7 @@ fn execute_attempt(
                 result: AttemptResult::MergeConflict(reason),
                 steps: 0,
                 tool_calls: 0,
+                called_model: false,
             });
         }
     };
@@ -1934,7 +1942,8 @@ fn execute_attempt(
     // (lease error, verification, the outcome itself): spent tokens count
     // against the budget whatever the outcome, also those of a failed or
     // interrupted attempt.
-    journal_usage(store, item_id, attempt_id, usage.finish(), on_progress);
+    let usage = usage.finish();
+    journal_usage(store, item_id, attempt_id, usage, on_progress);
 
     // Ein Fehler beim Lease-Verlängern darf nicht stillschweigend verschwinden
     // — er hätte den Versuch aber auch nicht abbrechen dürfen (das Modell
@@ -1957,6 +1966,7 @@ fn execute_attempt(
         },
         steps,
         tool_calls,
+        called_model: usage.model_calls > 0,
     })
 }
 
@@ -1984,6 +1994,13 @@ impl UsageCounter {
             ..self.usage
         }
     }
+}
+
+/// Whether the project has used up one of its usage limits.
+fn usage_limit_reached(store: &WorkStore) -> bool {
+    let state = store.snapshot();
+    let budget = state.project.as_ref().map(|p| &p.budget);
+    budget.is_some_and(|budget| scheduler::usage_limit_reached(&state, budget).is_some())
 }
 
 /// Adds `usage` to what the journal holds for the attempt. Accounting must
@@ -2054,6 +2071,7 @@ fn record_attempt(
         result,
         steps,
         tool_calls,
+        called_model,
     } = executed;
     let item_id = &claim.item_id;
     let attempt_id = &claim.attempt_id;
@@ -2078,8 +2096,19 @@ fn record_attempt(
     // still delivered is kept.
     let outcome = match result {
         result if stop.is_set() && !result.is_usable() => {
-            record_interrupted(store, meta, on_progress)?;
+            record_interrupted(store, meta, stop.reason(), on_progress)?;
             AttemptOutcome::Interrupted
+        }
+        // A parallel attempt used up the budget after this one was claimed,
+        // and an executor that enforces the rest itself (a swarm) let nobody
+        // begin. Nothing was tried, so nothing failed: `decide` pauses the
+        // run, and the item waits for a higher budget.
+        AttemptResult::Finished { .. }
+            if !called_model && !result.is_usable() && usage_limit_reached(store) =>
+        {
+            let reason = "attempt not begun: the usage budget of the project is used up";
+            record_interrupted(store, meta, reason, on_progress)?;
+            AttemptOutcome::Released
         }
         // Derselbe Ausgang wie beim Integrations-Item
         // (`FailureKind::MergeConflict`), nur früher.
@@ -2145,7 +2174,7 @@ fn record_attempt(
                 // A submission wins over any sentinel, even on the last step.
                 // Keep bare cancellation sentinels for executors without events.
                 None if answer == "(abgebrochen)" && !literal_cancel => {
-                    record_interrupted(store, meta, on_progress)?;
+                    record_interrupted(store, meta, stop.reason(), on_progress)?;
                     AttemptOutcome::Interrupted
                 }
                 None if answer == "(max_steps erreicht)" => {
@@ -2251,7 +2280,7 @@ fn record_attempt(
     // sich damit den Checkout und behält seine Build-Zwischenstände.
     let retry_expected = matches!(
         outcome,
-        AttemptOutcome::FailedRetryable | AttemptOutcome::Interrupted
+        AttemptOutcome::FailedRetryable | AttemptOutcome::Interrupted | AttemptOutcome::Released
     );
     if !retry_expected {
         if let Err(e) = git.release() {
@@ -3236,6 +3265,7 @@ fn record_failure(
 fn record_interrupted(
     store: &Arc<WorkStore>,
     meta: AttemptOutcomeMeta<'_>,
+    reason: &str,
     on_progress: &mut dyn FnMut(WorkProgress),
 ) -> Result<(), WorkError> {
     crate::recovery::interrupt_attempt(
@@ -3245,7 +3275,7 @@ fn record_interrupted(
             attempt_id: &meta.attempt_id,
             steps: meta.steps,
             tool_calls: meta.tool_calls,
-            failure_message: meta.stop.reason().to_string(),
+            failure_message: reason.to_string(),
             release_reason: "Versuch abgebrochen — Item für einen neuen Versuch freigegeben"
                 .to_string(),
             at_ms: meta.at_ms,

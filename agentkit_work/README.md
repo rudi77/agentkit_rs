@@ -254,8 +254,10 @@ since [#284](https://github.com/rudi77/agentkit_rs/issues/284) the optional `max
   (`WorkState::usage_totals`) and are checked in `scheduler::decide` right after the wall time,
   before an item is chosen: `used >= limit` pauses the run with `BudgetExceeded`, like the wall
   time. The runner checks them once more under the journal's writer lock when it claims the
-  item, because a parallel attempt may journal usage in between. An attempt already running is not stopped, so a run may end above a limit by the usage of
-  its last attempts (with `--parallel N`, of up to N). A limit of 0 lets no attempt start. The
+  item, because a parallel attempt may journal usage in between. A single-agent attempt already
+  running is not stopped (a swarm item is, see "The rest of the token and model-call budget" below),
+  so a run may end above a limit by the usage of its last attempts (with `--parallel N`, of up to
+  N). A limit of 0 lets no attempt start. The
   way out is the same as for the wall time: `agentkit work budget <projekt-id> --max-tokens N`,
   then `agentkit work run` again.
 - **No cost limit (`max_cost`).** A monetary limit needs a price source and an accounting policy
@@ -820,6 +822,17 @@ When that limit runs out, the swarm reports `CompletionReason::MaxRuntimeReached
 not as a crash. Without a wall-time budget this uses up one of the `max_attempts`. With one, the time
 of the run is up as well, the runner has set the stop switch (see "Wall-time budget" under the
 parallel workers), and the attempt counts as interrupted.
+
+**The rest of the token and model-call budget limits a swarm as well.** `SwarmWorkExecutor` passes
+what is left of `max_tokens` and `max_model_calls` (`WorkState::remaining_usage`, read from the
+store when the attempt starts) to the swarm, which stops its members once it is used up instead of
+only after the attempt. It can end above the limit by the calls in flight and by those that start and
+finish between two checks of its monitor (every 100 ms). A proposal that has its quorum or a result a
+member has already submitted is kept. Otherwise the attempt ends like one at its step limit and uses
+up one of the `max_attempts`; the swarm's own result in the trace names the usage limit. If the rest
+is already 0, because a parallel attempt used it up after the claim, no member begins a turn, and the
+item is released without counting the attempt. With `--parallel N` the usage of attempts still
+running is not subtracted, because it is journaled only when they end.
 
 ## Git-Isolation (Phase 7)
 
