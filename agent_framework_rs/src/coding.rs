@@ -31,7 +31,7 @@ pub(crate) use checkpoint_store::take_deferred_warnings;
 pub(crate) use checkpoint_store::warn_user;
 pub use checkpoint_store::{purge_checkpoints, purge_workspace_checkpoints, sweep_orphans};
 use checkpoint_store::{CheckpointStore, Fingerprint};
-use git_visible::{git_visible, GitVisible, Visibility};
+use git_visible::{fold_case, git_visible, GitVisible, Visibility};
 pub(crate) use shells::lifeline::{spawn_tied, Lifeline};
 use shells::BackgroundShells;
 
@@ -800,12 +800,16 @@ impl CodingTools {
             return None;
         }
         let cmd = command.replace('\\', "/");
-        // Pfad-artige Tokens einsammeln (auch aus Anführungszeichen heraus).
+        // Collect path-like tokens (also from inside quotes). Each counts with
+        // and without its leading `./`, `../` or `/`: only the full spelling
+        // names an absolute path and appears after a redirection, only the
+        // short one is right after a `cd` into a subdirectory.
         let kandidaten: Vec<String> = cmd
             .split(|c: char| c.is_whitespace() || "'\"()<>|;,".contains(c))
             .filter(|t| t.contains('/') || t.contains('.'))
-            .map(|t| t.trim_matches(|c| c == '.' || c == '/').to_string())
+            .map(|t| t.trim_end_matches(['.', '/']))
             .filter(|t| !t.is_empty())
+            .flat_map(|t| [t.trim_start_matches(['.', '/']).to_string(), t.to_string()])
             .collect();
         for kandidat in kandidaten {
             if self.ist_geschuetzt(&kandidat).is_none() {
@@ -856,22 +860,35 @@ impl CodingTools {
         None
     }
 
-    /// Ist dieser Pfad gesperrt? Vergleich auf dem workspace-relativen Pfad mit
-    /// `/` als Trenner, damit dieselben Muster unter Windows und Linux passen.
+    /// Is this path protected? Compared on the workspace-relative path with `/`
+    /// as separator, so the same patterns fit on Windows and Linux. The path is
+    /// normalised like in [`Self::safe`] first, because the model's spelling
+    /// (`sub/../work.jsonl`, an absolute path) does not change which file it
+    /// writes; nor does the case where the file system ignores it.
     ///
-    /// Gematcht wird mit [`glob_match`] — derselbe Matcher, den `glob_files`
-    /// benutzt. Ein Muster ohne `/` gilt zusätzlich für den bloßen Dateinamen,
-    /// sonst müsste man `**/test_*.py` schreiben, wo `test_*.py` gemeint ist.
+    /// Matched with [`glob_match`], the matcher of `glob_files`. A pattern
+    /// without `/` also applies to the bare file name; otherwise one would have
+    /// to write `**/test_*.py` where `test_*.py` is meant. A pattern that leaves
+    /// the workspace (absolute or `../`) is resolved like the path.
     fn ist_geschuetzt(&self, path: &str) -> Option<String> {
         if self.protected.is_empty() {
             return None;
         }
-        let rel = path.replace('\\', "/");
-        let rel = rel.trim_start_matches("./");
-        let name = rel.rsplit('/').next().unwrap_or(rel);
+        let ws = &self.inner.workspace;
+        let resolve = |p: &str| normalize(&ws.join(p.replace('\\', "/")));
+        let absolute = |p: &Path| fold_case(&p.to_string_lossy().replace('\\', "/"));
+        let target = resolve(path);
+        let full = absolute(&target);
+        let rel = target.strip_prefix(ws).map_or(full.clone(), absolute);
+        let name = rel.rsplit('/').next().unwrap_or(&rel);
         self.protected
             .iter()
-            .find(|m| glob_match(m, rel) || (!m.contains('/') && glob_match(m, name)))
+            .find(|pattern| {
+                let m = fold_case(pattern);
+                glob_match(&m, &rel)
+                    || (!m.contains('/') && glob_match(&m, name))
+                    || glob_match(&absolute(&resolve(pattern)), &full)
+            })
             .cloned()
     }
 
@@ -3493,6 +3510,70 @@ mod tests {
             "das Kindeskind lief nach dem Abbruch weiter"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The spelling of a path does not decide whether it is protected: every
+    /// one of these reaches the same protected file.
+    #[test]
+    fn protected_paths_match_every_spelling_of_the_file() {
+        let dir = temp_ws("protect_spelling");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for name in ["work.jsonl", "work.lock", "sub/keep.txt"] {
+            std::fs::write(dir.join(name), "old").unwrap();
+        }
+        let ct = CodingTools::new(dir.to_str().unwrap(), false).with_protected_paths(
+            ["work.jsonl", "work.lock", "work.control", "sub/keep.txt"]
+                .map(String::from)
+                .to_vec(),
+        );
+        let absolute = ct.inner.workspace.join("sub").join("keep.txt");
+        let mut spellings = vec![
+            "sub/../work.jsonl",
+            "./work.lock",
+            ".//work.lock/.",
+            "sub/./keep.txt",
+            "sub/../sub/keep.txt",
+            absolute.to_str().unwrap(),
+        ];
+        if cfg!(any(windows, target_os = "macos")) {
+            spellings.extend(["WORK.JSONL", "Sub/Keep.TXT"]);
+        }
+        for path in spellings {
+            assert!(ct.ist_geschuetzt(path).is_some(), "{path}");
+            let edited = ct.edit_file(path, "old", "new").unwrap();
+            assert!(edited.starts_with("ERROR:"), "{path}: {edited}");
+            // `x/.` does not open a file on every system; no write is enough.
+            let written = ct.write_file(path, "new");
+            assert!(
+                written.map_or(true, |w| w.starts_with("ERROR:")),
+                "{path} was written"
+            );
+            let shell = path.replace('\\', "/");
+            let shell = shell.trim_end_matches("/.");
+            assert!(
+                ct.shell_schreibt_geschuetztes(&format!("echo new > {shell}"))
+                    .is_some(),
+                "shell: {shell}"
+            );
+        }
+        assert!(ct.ist_geschuetzt("work.control/.").is_some());
+        // A detour through a protected folder is not a hit by itself.
+        assert_eq!(ct.ist_geschuetzt("work.control/../src/main.rs"), None);
+        assert_eq!(ct.ist_geschuetzt("sub/other.txt"), None);
+        for name in ["work.jsonl", "work.lock", "sub/keep.txt"] {
+            assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), "old");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A pattern may name a file outside the workspace, in an added directory.
+    #[test]
+    fn protected_patterns_reach_added_directories() {
+        let ct = CodingTools::new(temp_ws("protect_outside").to_str().unwrap(), false)
+            .with_protected_paths(vec!["../neighbour/**".to_string(), "**/x.lock".to_string()]);
+        assert!(ct.ist_geschuetzt("../neighbour/a.txt").is_some());
+        assert!(ct.ist_geschuetzt("../other/x.lock").is_some());
+        assert_eq!(ct.ist_geschuetzt("../other/a.txt"), None);
     }
 
     /// A grandchild whose parent already exited is off the chain `taskkill /T`
