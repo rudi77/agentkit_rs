@@ -42,7 +42,9 @@ pub mod state;
 pub mod store;
 pub mod tools;
 
-pub use cli::{dispatch, dispatch_with_io, LlmBuilder, WorkCliDeps};
+pub use cli::{
+    dispatch, dispatch_with_io, dispatch_with_notices, LlmBuilder, WorkCliDeps, WorkNotices,
+};
 pub use error::WorkError;
 pub use event::{WorkEvent, AUTOMATED_TESTS_BY, COMPOSITE_BY, HUMAN_BY, PEER_REVIEW_BY};
 pub use executor::{
@@ -59,8 +61,8 @@ pub use model::{
 };
 pub use recovery::{recover_all, recover_pending_promotions, RecoveryReport};
 pub use runner::{
-    ensure_plan_item, ensure_reviewed_plan_item, run_to_completion, RunOutcome, RunnerConfig,
-    WorkProgress,
+    ensure_plan_item, ensure_reviewed_plan_item, run_to_completion, NoticeReason, RunOutcome,
+    RunnerConfig, WorkProgress,
 };
 pub use scheduler::{decide, Decision};
 pub use state::{PlanShape, RemainingUsage, UsageTotals, WorkState};

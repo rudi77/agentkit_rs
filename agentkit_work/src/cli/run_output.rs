@@ -61,6 +61,9 @@ fn write_progress(err: &mut dyn Write, progress: WorkProgress, show_steps: bool)
         WorkProgress::Note(msg) => {
             let _ = writeln!(err, "[work] Hinweis: {}", indented(&msg));
         }
+        // For the `work_notice` hooks; the terminal shows the same state
+        // through the notes and the outcome of the run.
+        WorkProgress::NeedsPerson { .. } => {}
     }
 }
 

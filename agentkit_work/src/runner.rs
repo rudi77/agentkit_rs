@@ -89,6 +89,33 @@ pub enum WorkProgress {
     Checkpoint { seq: u64 },
     /// Hinweis, den der Nutzer sehen soll (z. B. fehlendes `work_submit`).
     Note(String),
+    /// The run cannot finish without a person. Reported once per call of
+    /// `run_to_completion` for the same state, after it is in the journal.
+    NeedsPerson {
+        reason: NoticeReason,
+        /// The items concerned; empty when the state is not about single items.
+        items: Vec<WorkItemId>,
+        /// One line for a person.
+        text: String,
+    },
+}
+
+/// Why a run needs a person ([`WorkProgress::NeedsPerson`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum NoticeReason {
+    AwaitingApproval,
+    Blocked,
+    Budget,
+}
+
+impl NoticeReason {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            NoticeReason::AwaitingApproval => "awaiting_approval",
+            NoticeReason::Blocked => "blocked",
+            NoticeReason::Budget => "budget",
+        }
+    }
 }
 
 /// Konfiguration eines Laufs.
@@ -347,6 +374,10 @@ pub fn run_to_completion(
     // The due time of the retry backoff last announced, so a waiting run
     // prints one note per wait, not one per poll.
     let mut announced_backoff: Option<u64> = None;
+    // Items whose wait for a person was reported (`WorkProgress::NeedsPerson`).
+    // They stay in that state for the whole call: `work approve` and
+    // `work reject` need the lock this run holds.
+    let mut announced_waiting: Vec<WorkItemId> = Vec::new();
 
     std::thread::scope(|scope| loop {
         apply_control_request(&mut control, &mut stop, on_progress);
@@ -373,6 +404,18 @@ pub fn run_to_completion(
                 decided_at_ms,
             )),
         };
+
+        let mut waiting = awaiting_human(&snapshot, run_id);
+        waiting.retain(|id| !announced_waiting.contains(id));
+        if !waiting.is_empty() {
+            waiting.sort_by_key(|id| id_order(id));
+            announced_waiting.extend(waiting.iter().cloned());
+            on_progress(WorkProgress::NeedsPerson {
+                reason: NoticeReason::AwaitingApproval,
+                text: format!("Run {run_id} waits for approval of {}.", waiting.join(", ")),
+                items: waiting,
+            });
+        }
 
         if let (Some(Decision::Run(item_id)), Some(slot)) = (&decision, free_slots.last().copied())
         {
@@ -589,7 +632,8 @@ pub fn run_to_completion(
             Decision::BudgetExhausted(msg) => {
                 // Pausiert, nicht abgeschlossen: der Nutzer kann das Budget
                 // erhöhen und den Lauf fortsetzen.
-                return finish_run(
+                let text = format!("Run {run_id} stopped at a budget: {msg}.");
+                let outcome = finish_run(
                     store,
                     WorkEvent::RunPaused {
                         run: run_id.to_string(),
@@ -600,10 +644,16 @@ pub fn run_to_completion(
                     completed,
                     failed,
                     attempts_started,
-                );
+                )?;
+                on_progress(WorkProgress::NeedsPerson {
+                    reason: NoticeReason::Budget,
+                    items: Vec::new(),
+                    text,
+                });
+                return Ok(outcome);
             }
             Decision::Blocked(_ids) => {
-                return finish_run(
+                let outcome = finish_run(
                     store,
                     WorkEvent::RunCompleted {
                         run: run_id.to_string(),
@@ -614,7 +664,9 @@ pub fn run_to_completion(
                     completed,
                     failed,
                     attempts_started,
-                );
+                )?;
+                on_progress(blocked_notice(&snapshot, run_id));
+                return Ok(outcome);
             }
             Decision::AwaitingVerification(ids) => {
                 // Nicht blockiert, nicht fertig — der Lauf hält an, bis eine
@@ -640,7 +692,7 @@ pub fn run_to_completion(
                      <item-id> -p {project_id}', ablehnen mit 'agentkit work reject <item-id> \
                      -p {project_id} --reason <text>'."
                 )));
-                return finish_run(
+                let outcome = finish_run(
                     store,
                     WorkEvent::RunPaused {
                         run: run_id.to_string(),
@@ -651,7 +703,12 @@ pub fn run_to_completion(
                     completed,
                     failed,
                     attempts_started,
-                );
+                )?;
+                // An approval was reported when the item started to wait.
+                if awaiting_human(&snapshot, run_id).is_empty() {
+                    on_progress(review_missing_notice(&snapshot, run_id, ids_sorted));
+                }
+                return Ok(outcome);
             }
             Decision::RetryBackoff { items, until_ms } => {
                 // Nothing runs, but the run goes on by itself once the wait
@@ -682,7 +739,7 @@ pub fn run_to_completion(
                 // kann sich das nie von selbst auflösen. Ohne diese Bremse
                 // träfe die Schleife endlos dieselbe Entscheidung und das CLI
                 // hinge.
-                return finish_run(
+                let outcome = finish_run(
                     store,
                     WorkEvent::RunPaused {
                         run: run_id.to_string(),
@@ -693,10 +750,91 @@ pub fn run_to_completion(
                     completed,
                     failed,
                     attempts_started,
-                );
+                )?;
+                on_progress(blocked_notice(&snapshot, run_id));
+                return Ok(outcome);
             }
         }
     })
+}
+
+/// The items of the run that only `work approve` or `work reject` moves on.
+fn awaiting_human(state: &WorkState, run_id: &str) -> Vec<WorkItemId> {
+    state
+        .items
+        .values()
+        .filter(|it| {
+            it.run_id == run_id
+                && it.status == WorkItemStatus::AwaitingVerification
+                && it.verification_policy == VerificationPolicy::HumanApproval
+        })
+        .map(|it| it.id.clone())
+        .collect()
+}
+
+/// The run ended blocked: names what failed and what cannot go on.
+fn blocked_notice(state: &WorkState, run_id: &str) -> WorkProgress {
+    let mut items: Vec<WorkItemId> = state
+        .items
+        .values()
+        .filter(|it| {
+            it.run_id == run_id
+                && !matches!(
+                    it.status,
+                    WorkItemStatus::Completed | WorkItemStatus::Canceled
+                )
+        })
+        .map(|it| it.id.clone())
+        .collect();
+    items.sort_by_key(|id| id_order(id));
+    let text = if items.is_empty() {
+        // For example a plan that created no items.
+        format!("Run {run_id} is blocked: no item is left to run, but no work was done.")
+    } else {
+        format!(
+            "Run {run_id} is blocked: failed or unable to go on: {}.",
+            items.join(", ")
+        )
+    };
+    WorkProgress::NeedsPerson {
+        reason: NoticeReason::Blocked,
+        items,
+        text,
+    }
+}
+
+/// The run paused for `waiting`, none of which a person can approve: each
+/// waits for the verdict of an independent review that is not there yet.
+fn review_missing_notice(
+    state: &WorkState,
+    run_id: &str,
+    mut waiting: Vec<WorkItemId>,
+) -> WorkProgress {
+    waiting.sort_by_key(|id| id_order(id));
+    let mut reviews: Vec<WorkItemId> = state
+        .items
+        .values()
+        .filter(|it| {
+            it.status != WorkItemStatus::Completed
+                && it.verifies.as_ref().is_some_and(|id| waiting.contains(id))
+        })
+        .map(|it| it.id.clone())
+        .collect();
+    reviews.sort_by_key(|id| id_order(id));
+    let mut text = format!(
+        "Run {run_id} stopped: {} waits for an independent review without a verdict",
+        waiting.join(", ")
+    );
+    if !reviews.is_empty() {
+        let _ = write!(text, " ({})", reviews.join(", "));
+    }
+    text.push('.');
+    waiting.extend(reviews);
+    WorkProgress::NeedsPerson {
+        reason: NoticeReason::Blocked,
+        items: waiting,
+        text,
+    }
 }
 
 /// Longest single sleep while a run waits out a retry backoff with nothing

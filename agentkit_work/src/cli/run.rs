@@ -16,6 +16,7 @@ use crate::runner::{run_to_completion, RunOutcome, RunnerConfig, WorkProgress};
 use crate::store::{WorkStore, JOURNAL_FILE, LOCK_FILE, MIGRATION_BACKUP_PATTERN};
 
 use super::display::indented;
+use super::notice::{NoticeHooks, WorkNotices};
 use super::project::{
     latest_run_id, project_dir, report_work_error, start_first_run, warn_workspace_mismatch,
     work_root,
@@ -41,10 +42,11 @@ struct OpenRun<'a> {
 pub(super) fn cmd_run(
     args: &[String],
     deps: &WorkCliDeps<'_>,
+    notices: Option<&WorkNotices<'_>>,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> ExitCode {
-    run_project(args, deps, out, err).unwrap_or_else(|refused| refused)
+    run_project(args, deps, notices, out, err).unwrap_or_else(|refused| refused)
 }
 
 /// The steps of `work run` in their binding order: nothing is locked before
@@ -54,6 +56,7 @@ pub(super) fn cmd_run(
 fn run_project(
     args: &[String],
     deps: &WorkCliDeps<'_>,
+    notices: Option<&WorkNotices<'_>>,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<ExitCode, ExitCode> {
@@ -74,8 +77,18 @@ fn run_project(
     let budget = apply_budget_overrides(&run, err)?;
     let approve = approval(&run, budget.max_parallel_agents);
     let executor = build_executor(&run, llm, approve);
-    let outcome = work_off(&run, executor.as_ref(), err).map_err(|e| refuse_with(err, &e))?;
-    Ok(report_outcome(&run, &outcome, out))
+    let notices = NoticeHooks::start(notices, &run.project, &run.run_id);
+    let outcome = work_off(&run, executor.as_ref(), &notices, err);
+    let canceled = matches!(&outcome, Ok(o) if o.reason == CompletionReason::Canceled);
+    let code = match outcome {
+        Ok(outcome) => Ok(report_outcome(&run, &outcome, out)),
+        Err(e) => Err(refuse_with(err, &e)),
+    };
+    // Releases the project lock: whoever reacts to the notice must not find
+    // the project locked by a slow hook.
+    drop(run);
+    notices.finish(canceled);
+    code
 }
 
 fn refuse_with(err: &mut dyn Write, e: &WorkError) -> ExitCode {
@@ -458,6 +471,7 @@ fn build_executor(
 fn work_off(
     run: &OpenRun<'_>,
     executor: &dyn AgentExecutor,
+    notices: &NoticeHooks,
     err: &mut dyn Write,
 ) -> Result<RunOutcome, WorkError> {
     let OpenRun { options, deps, .. } = run;
@@ -489,6 +503,14 @@ fn work_off(
                 if event.source.split('/').next() == Some(crate::runner::PEER_REVIEW_SOURCE) {
                     trace.write_event(&mit_item(event, &format!("{item}#{attempt}")));
                 }
+            }
+            if let WorkProgress::NeedsPerson {
+                reason,
+                items,
+                text,
+            } = &p
+            {
+                notices.send(*reason, items, text);
             }
             render_progress(err, p, options.show_steps)
         },

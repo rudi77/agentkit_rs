@@ -81,7 +81,9 @@ See the [user manual](../agent_framework_rs/docs/USER_MANUAL.md#3-llm-zugang-ein
 ## Hooks
 
 Use `--hooks FILE` or `~/.agentkit/hooks.json` to check prompts and tool calls or
-receive session and answer notifications. The same prompt policy applies in demo mode
+receive session and answer notifications. `agentkit work` does not take `--hooks`: its
+hooks, including the `work_notice` event for a run that needs a person, come from
+`~/.agentkit/hooks.json` and the file in `AGENTKIT_HOOKS`. The same prompt policy applies in demo mode
 and on cache hits. With `--patch` the session hooks run in the copy before the diff
 is generated. See the [hooks reference](../agent_framework_rs/docs/USER_MANUAL.md#hooks)
 for exit codes, variables and examples.

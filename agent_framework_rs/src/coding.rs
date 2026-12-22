@@ -3728,6 +3728,11 @@ fn drain<R: std::io::Read + Send + 'static>(
 /// here: the process group is enough.
 fn spawn_foreground(cmd: &mut Command) -> Result<(std::process::Child, Option<Lifeline>), String> {
     piped(cmd);
+    start_foreground(cmd)
+}
+
+/// [`spawn_foreground`] with the stdio the caller has set up.
+fn start_foreground(cmd: &mut Command) -> Result<(std::process::Child, Option<Lifeline>), String> {
     #[cfg(windows)]
     return crate::child_process::spawn_tied_if_possible(cmd);
     #[cfg(not(windows))]
@@ -3805,6 +3810,48 @@ pub(crate) fn run_with_timeout(
 ) -> Result<RunOutcome, String> {
     let (child, lifeline) = spawn_foreground(&mut cmd)?;
     supervise(child, lifeline, timeout_secs, cancel, end_foreground)
+}
+
+/// [`run_with_timeout`] with `input` on the command's stdin, then EOF.
+pub(crate) fn run_with_input(
+    mut cmd: Command,
+    input: &str,
+    timeout_secs: u64,
+    cancel: Option<&Cancel>,
+) -> Result<RunOutcome, String> {
+    let stdin = input_file(input).map_err(|e| format!("no file for its input: {e}"))?;
+    piped(&mut cmd);
+    cmd.stdin(stdin);
+    let (child, lifeline) = start_foreground(&mut cmd)?;
+    supervise(child, lifeline, timeout_secs, cancel, end_foreground)
+}
+
+/// An open file with `text`, readable from the start and already deleted. Not
+/// a pipe: the executable restores the default SIGPIPE action on Unix, so a
+/// command that ends without reading its stdin would end agentkit too.
+fn input_file(text: &str) -> std::io::Result<std::fs::File> {
+    use std::io::{Seek, Write};
+    static NR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_nanos());
+    let path = std::env::temp_dir().join(format!(
+        "agentkit-input-{}-{nanos}-{}",
+        std::process::id(),
+        NR.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    // `create_new` never opens a file or link somebody else has put there.
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let mut file = options.open(&path)?;
+    // Windows removes it once the last handle is closed. Before the text is
+    // written: a file that cannot be removed stays behind empty.
+    std::fs::remove_file(&path)?;
+    file.write_all(text.as_bytes())?;
+    file.rewind()?;
+    Ok(file)
 }
 
 /// Waits for `child` as described at [`run_with_timeout`]. `end` ends the tree

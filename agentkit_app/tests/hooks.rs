@@ -199,3 +199,42 @@ fn exposed_demo_graph_tool_runs_the_pre_hook() {
         "{reply}"
     );
 }
+
+/// `agentkit work run` tells the `work_notice` hooks that a budget stopped it.
+/// The first hook ends without reading the notice; that must not end agentkit.
+/// A hook file in the workspace is not loaded.
+#[cfg(feature = "work")]
+#[test]
+fn work_run_sends_a_notice_when_a_budget_is_used_up() {
+    let save = if cfg!(windows) {
+        "[IO.File]::WriteAllText(\"$PWD\\notice.json\", [Console]::In.ReadToEnd())"
+    } else {
+        "cat > notice.json"
+    };
+    let dir = setup(
+        "work_notice",
+        json!({"work_notice": [{"command": "exit 0"}, {"command": save}]}),
+    );
+    let foreign = json!({"work_notice": [{"command": record("foreign")}]}).to_string();
+    std::fs::create_dir_all(dir.join(".agentkit")).unwrap();
+    std::fs::write(dir.join(".agentkit/hooks.json"), &foreign).unwrap();
+    std::fs::write(dir.join("hooks.json"), &foreign).unwrap();
+    let work = |args: &[&str]| cli(&dir).arg("work").args(args).output().unwrap();
+    let created = work(&[
+        "create",
+        "--title",
+        "Demo",
+        "--objective",
+        "Synthetic.",
+        "--max-wall-time",
+        "0",
+    ]);
+    assert!(created.status.success(), "{created:?}");
+    let run = work(&["run", "demo", "--demo"]);
+    assert_eq!(run.status.code(), Some(1), "{run:?}");
+    let notice = std::fs::read_to_string(dir.join("notice.json")).unwrap();
+    let notice: Value = serde_json::from_str(&notice).unwrap();
+    assert_eq!(notice["reason"], "budget", "{notice}");
+    assert_eq!(notice["project"], "demo", "{notice}");
+    assert!(!dir.join("events.txt").exists());
+}

@@ -84,6 +84,9 @@ const VERSION: &str = env!("CARGO_PKG_VERSION");
 // --- Globaler Ctrl-C-Zustand: der Handler setzt den Stop-Knopf des laufenden Tasks.
 static INT_COUNT: AtomicUsize = AtomicUsize::new(0);
 static CURRENT_CANCEL: Mutex<Option<agentkit::Cancel>> = Mutex::new(None);
+/// Set only by Ctrl-C, unlike `CURRENT_CANCEL`, which a run may set itself
+/// (`agentkit work`: wall-time budget, `work pause`). `None` outside `work`.
+static CTRL_C: std::sync::OnceLock<agentkit::Cancel> = std::sync::OnceLock::new();
 /// `--timeout` ist abgelaufen — setzt der Wächter-Thread, der Exit-Code wird dann 124.
 static TIMED_OUT: AtomicBool = AtomicBool::new(false);
 /// Gemessener Verbrauch aller Läufe dieses Prozesses (Haupt-Agent, Sub-Agenten,
@@ -491,6 +494,9 @@ fn main() -> std::io::Result<()> {
 fn install_ctrlc_handler() {
     let _ = ctrlc::set_handler(|| {
         let n = INT_COUNT.fetch_add(1, Ordering::SeqCst) + 1;
+        if let Some(stop) = CTRL_C.get() {
+            stop.store(true, Ordering::SeqCst);
+        }
         if let Some(c) = CURRENT_CANCEL.lock().unwrap().clone() {
             c.store(true, Ordering::Relaxed);
         }

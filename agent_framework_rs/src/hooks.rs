@@ -12,7 +12,8 @@
 //!   "pre_tool":  [{"matcher": "run_shell", "command": "python3 ~/.agentkit/policy.py"}],
 //!   "post_tool": [{"matcher": "write_file|edit_file", "command": "cargo fmt", "timeout": 120}],
 //!   "stop": [{"command": "notify-send 'agentkit is done'"}],
-//!   "session_end": [{"command": "~/.agentkit/log.sh end"}]
+//!   "session_end": [{"command": "~/.agentkit/log.sh end"}],
+//!   "work_notice": [{"command": "python3 ~/.agentkit/work_notice.py"}]
 //! }
 //! ```
 //!
@@ -35,12 +36,16 @@
 //! - `stop` — after a successful answer, including a cache hit, with its
 //!   text in `AGENTKIT_ANSWER`. Failure sentinels do not trigger this hook.
 //! - `session_start` / `session_end` — when a session begins and ends.
+//! - `work_notice` — when a run of `agentkit work` needs a person (an item
+//!   waits for approval, the run is blocked, a budget is used up). Gets one
+//!   line of JSON on stdin, no text in variables. A stop of the run ends the
+//!   command.
 //!
 //! On every event exit `0` means: all right, nothing happens. Any other code
 //! means the hook itself is broken: the tool or turn runs anyway, and a note
 //! makes it visible. A broken script should not block a run, but it should
-//! not disappear silently either. `stop`, `session_start` and `session_end`
-//! only notify: they cannot block or continue anything, exit `2` only shows
+//! not disappear silently either. `stop`, `session_start`, `session_end` and
+//! `work_notice` only notify: they cannot block or continue anything, exit `2` only shows
 //! their output to the user. `matcher` is only allowed on the two tool events.
 //!
 //! Cancellation interrupts a pending policy check and prevents the prompt
@@ -80,7 +85,7 @@ use regex::Regex;
 use serde_json::Value;
 
 use crate::agent::{stopped, Cancel, RunHandle};
-use crate::coding::{run_with_timeout, user_shell_command, RunOutcome};
+use crate::coding::{run_with_input, run_with_timeout, user_shell_command, RunOutcome};
 use crate::tools::{ToolFn, ToolRegistry};
 
 /// Umgebungsvariable mit dem Pfad einer zusätzlichen Hook-Datei (`--hooks`).
@@ -141,6 +146,7 @@ pub struct Hooks {
     session_end: Vec<Hook>,
     user_prompt: Vec<Hook>,
     stop: Vec<Hook>,
+    work_notice: Vec<Hook>,
 }
 
 impl Hooks {
@@ -154,6 +160,7 @@ impl Hooks {
             session_end: parse_list(&v, "session_end")?,
             user_prompt: parse_list(&v, "user_prompt")?,
             stop: parse_list(&v, "stop")?,
+            work_notice: parse_list(&v, "work_notice")?,
         })
     }
 
@@ -186,6 +193,7 @@ impl Hooks {
         self.session_end.extend(other.session_end);
         self.user_prompt.extend(other.user_prompt);
         self.stop.extend(other.stop);
+        self.work_notice.extend(other.work_notice);
     }
 
     pub fn len(&self) -> usize {
@@ -195,6 +203,7 @@ impl Hooks {
             + self.session_end.len()
             + self.user_prompt.len()
             + self.stop.len()
+            + self.work_notice.len()
     }
 
     pub fn is_empty(&self) -> bool {
@@ -431,12 +440,40 @@ impl WorkspaceHooks {
         );
     }
 
+    pub fn has_work_notice(&self) -> bool {
+        !self.hooks.work_notice.is_empty()
+    }
+
+    /// Runs the `work_notice` hooks with `notice` as one line of JSON on
+    /// stdin. `cancel` ends a running hook and skips the rest.
+    pub fn work_notice(&self, notice: &Value, cancel: &Cancel) {
+        let input = ascii_json(notice) + "\n";
+        self.notify_with(
+            &self.hooks.work_notice,
+            "work_notice",
+            Vec::new(),
+            Some(&input),
+            Some(cancel),
+        );
+    }
+
     /// Runs the hooks of an event that only notifies. Without a run there is
     /// no stop button; the hook's timeout bounds it.
-    fn notify(&self, hooks: &[Hook], event: &'static str, mut env: Vec<(&str, String)>) {
+    fn notify(&self, hooks: &[Hook], event: &'static str, env: Vec<(&str, String)>) {
+        self.notify_with(hooks, event, env, None, None);
+    }
+
+    fn notify_with(
+        &self,
+        hooks: &[Hook],
+        event: &'static str,
+        mut env: Vec<(&str, String)>,
+        input: Option<&str>,
+        cancel: Option<&Cancel>,
+    ) {
         env.push(("AGENTKIT_HOOK_EVENT", event.to_string()));
         for h in hooks {
-            match h.run(&self.workspace, None, &env) {
+            match h.run_with(&self.workspace, cancel, &env, input) {
                 Outcome::Ok => {}
                 Outcome::Block(text) => {
                     crate::coding::warn_user(&format!("{event} hook »{}«: {text}", h.command))
@@ -455,6 +492,17 @@ impl Hook {
 
     /// Runs the command in `workspace` with `env`; `cancel` ends it early.
     fn run(&self, workspace: &Path, cancel: Option<&Cancel>, env: &[(&str, String)]) -> Outcome {
+        self.run_with(workspace, cancel, env, None)
+    }
+
+    /// [`Self::run`] with `input` on stdin; `None` = empty stdin.
+    fn run_with(
+        &self,
+        workspace: &Path,
+        cancel: Option<&Cancel>,
+        env: &[(&str, String)],
+        input: Option<&str>,
+    ) -> Outcome {
         if stopped(cancel) {
             return Outcome::Cancelled;
         }
@@ -463,7 +511,10 @@ impl Hook {
         for (key, value) in env {
             cmd.env(key, value);
         }
-        let outcome = run_with_timeout(cmd, self.timeout, cancel);
+        let outcome = match input {
+            Some(input) => run_with_input(cmd, input, self.timeout, cancel),
+            None => run_with_timeout(cmd, self.timeout, cancel),
+        };
         if stopped(cancel) {
             return Outcome::Cancelled;
         }
@@ -491,6 +542,23 @@ impl Hook {
             Err(e) => Outcome::Failed(format!("{NOT_STARTED}{e}")),
         }
     }
+}
+
+/// `value` as JSON in plain ASCII: Windows PowerShell 5.1 decodes stdin with
+/// the console code page, which would garble any other character. Outside
+/// ASCII, JSON has only string content, so `\u` escapes are always valid.
+fn ascii_json(value: &Value) -> String {
+    let mut out = String::new();
+    for c in value.to_string().chars() {
+        if c.is_ascii() {
+            out.push(c);
+        } else {
+            for unit in c.encode_utf16(&mut [0; 2]) {
+                out.push_str(&format!("\\u{unit:04x}"));
+            }
+        }
+    }
+    out
 }
 
 /// The start of `text` that fits into an environment variable.
@@ -904,5 +972,61 @@ mod event_tests {
         let log = std::fs::read_to_string(ws.join("log.txt")).unwrap();
         let lines: Vec<&str> = log.lines().map(str::trim).collect();
         assert_eq!(lines, ["session_start", "stop the answer", "session_end"]);
+    }
+
+    /// A command that copies its stdin to `file` in the workspace.
+    fn save_stdin(file: &str) -> String {
+        if cfg!(windows) {
+            format!("[IO.File]::WriteAllText(\"$PWD\\{file}\", [Console]::In.ReadToEnd())")
+        } else {
+            format!("cat > '{file}'")
+        }
+    }
+
+    /// The notice arrives as one line of JSON, unchanged in every shell, and
+    /// a hook that fails or does not read keeps neither the next one nor
+    /// agentkit from going on.
+    #[test]
+    fn work_notice_arrives_on_stdin() {
+        let ws = tmp("notice");
+        let h = hooks(
+            json!({"work_notice": [
+                {"command": "exit 7"},
+                {"command": save_stdin("notice.json")},
+            ]}),
+            &ws,
+        );
+        assert!(h.has_work_notice());
+        let notice = json!({"title": "Prüfung \"$(x)\" 🚀\nzwei", "text": "x".repeat(100_000)});
+        h.work_notice(&notice, &crate::agent::new_cancel());
+        let saved = std::fs::read_to_string(ws.join("notice.json")).unwrap();
+        assert!(saved.is_ascii());
+        assert_eq!(saved.lines().count(), 1);
+        assert_eq!(serde_json::from_str::<Value>(&saved).unwrap(), notice);
+    }
+
+    #[test]
+    fn work_notice_ends_at_its_timeout_and_with_a_stop() {
+        let ws = tmp("notice_end");
+        let sleep = if cfg!(windows) {
+            "Start-Sleep 60"
+        } else {
+            "sleep 60"
+        };
+        let started = std::time::Instant::now();
+        let h = hooks(
+            json!({"work_notice": [{"command": sleep, "timeout": 1}]}),
+            &ws,
+        );
+        h.work_notice(&json!({}), &crate::agent::new_cancel());
+
+        let h = hooks(json!({"work_notice": [{"command": sleep}]}), &ws);
+        let cancel = crate::agent::new_cancel();
+        std::thread::scope(|s| {
+            s.spawn(|| h.work_notice(&json!({}), &cancel));
+            std::thread::sleep(std::time::Duration::from_millis(300));
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert!(started.elapsed().as_secs() < 30);
     }
 }
