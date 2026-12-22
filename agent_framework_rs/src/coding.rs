@@ -547,6 +547,10 @@ pub struct CodingTools {
     /// Schwarm-Mitglied, Work-Item-Agent — registriert seine Tools mit
     /// denselben Hooks.
     hooks: Arc<Hooks>,
+    /// Bound to every registry built by [`CodingTools::register`], so the
+    /// MCP restarts of this agent, its sub-agents and swarm members ask this
+    /// agent's approval, not that of another agent on the same hub.
+    mcp_restart_approval: Option<ApproveFn>,
     /// Language servers for diagnostics after `write_file`/`edit_file`
     /// ([`crate::lsp`]), shared by all clones like `shells`: one server
     /// process per language for the whole session. `None` = off.
@@ -614,6 +618,7 @@ impl CodingTools {
             read_roots: Arc::new(Vec::new()),
             add_dirs: Arc::new(RwLock::new(Vec::new())),
             hooks: Arc::new(Hooks::default()),
+            mcp_restart_approval: None,
             lsp: None,
             shells: Arc::new(Mutex::new(BackgroundShells::default())),
             background_shells: false,
@@ -658,6 +663,13 @@ impl CodingTools {
     /// VOR `register()` aufrufen.
     pub fn with_hooks(mut self, hooks: Hooks) -> Self {
         self.hooks = Arc::new(hooks);
+        self
+    }
+
+    /// Sets the approval for MCP restarts (see the field). Call it BEFORE
+    /// `register()`, like [`Self::with_hooks`].
+    pub(crate) fn with_mcp_restart_approval(mut self, approve: ApproveFn) -> Self {
+        self.mcp_restart_approval = Some(approve);
         self
     }
 
@@ -1943,6 +1955,7 @@ Verhalten herstellt."
     /// für eine read-only-Sub-Agenten-Rolle); `None` = alle Tools.
     pub fn register(&self, registry: &mut ToolRegistry, only: Option<&[&str]>) {
         registry.workspace_hooks = (!self.hooks.is_empty()).then(|| self.workspace_hooks());
+        registry.mcp_restart_approval = self.mcp_restart_approval.clone();
         let want = |name: &str| only.map_or(true, |o| o.contains(&name));
         let vorher: std::collections::HashSet<String> = registry.names().into_iter().collect();
 
