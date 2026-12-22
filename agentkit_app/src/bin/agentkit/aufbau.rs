@@ -264,6 +264,22 @@ pub(super) fn provider_luecke(provider: &str) -> Option<String> {
     }
 }
 
+/// Will [`build_llm`] end at the demo model? Then there is no coding agent and
+/// no `swarm` tool.
+pub(super) fn selects_demo(args: &Args) -> bool {
+    let provider = args.provider.as_str();
+    let named = agentkit::demo::NAMED_PROVIDERS
+        .contains(&provider)
+        .then_some(provider);
+    // The automatic selection also follows a named provider that is not set up.
+    args.demo
+        || provider == "demo"
+        || named
+            .into_iter()
+            .chain(["azure", "openai", "anthropic"])
+            .all(|p| provider_luecke(p).is_some())
+}
+
 /// Headless abort: a named provider that is not set up ends the run with
 /// `ContextError` instead of silently falling back (automatic selection or
 /// demo). No-op with `demo` or when the provider is usable.
@@ -682,7 +698,7 @@ fn build_full_agent(args: &Args, pal: Pal, hub: Arc<McpHub>, approve: Option<App
         verify: args.verify,
         shell_timeout: args.shell_timeout,
         dry_run: args.dry_run,
-        extra_tools: extras.build(),
+        extra_tools: extras.build_with_swarm_limits(args.swarm_limits.clone()),
         helper_ctx_budget: helper_ctx_budget(args),
         project_instructions: args.project_instructions,
     };
