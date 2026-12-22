@@ -166,6 +166,14 @@ fn run_kill_tool(cmd: &mut Command, limit: Duration) -> Result<(), String> {
     }
 }
 
+/// Polls `done` for at most `limit`.
+fn wait_until(limit: Duration, mut done: impl FnMut() -> bool) {
+    let deadline = Instant::now() + limit;
+    while !done() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(2));
+    }
+}
+
 /// Waits at most `limit` for `child` and reaps it. `None` if it still runs.
 fn wait_for_exit(child: &mut Child, limit: Duration) -> Option<ExitStatus> {
     let deadline = Instant::now() + limit;
@@ -185,12 +193,21 @@ fn wait_for_exit(child: &mut Child, limit: Duration) -> Option<ExitStatus> {
 /// lifeline only a child that still runs is killed ([`kill_tree`]): the PID of
 /// a reaped one may belong to another process. Every wait is bounded. Safe to
 /// repeat.
-pub(crate) fn shut_down(child: &mut Child, lifeline: Option<&mut Lifeline>, grace: Duration) {
+///
+/// With a lifeline it also waits at most `gone` until no process of the tree is
+/// left, so what they held (a port, a lock file) is free for a successor.
+pub(crate) fn shut_down(
+    child: &mut Child,
+    lifeline: Option<&mut Lifeline>,
+    grace: Duration,
+    gone: Duration,
+) {
     let exited = wait_for_exit(child, grace).is_some();
     if let Some(lifeline) = lifeline {
-        lifeline.cut();
-        let _ = child.kill();
-        wait_for_exit(child, REAP_LIMIT);
+        lifeline.cut_and_wait(gone, || {
+            let _ = child.kill();
+            wait_for_exit(child, REAP_LIMIT);
+        });
     } else if !exited {
         let _ = kill_tree(child);
     }
@@ -198,14 +215,16 @@ pub(crate) fn shut_down(child: &mut Child, lifeline: Option<&mut Lifeline>, grac
 
 #[cfg(windows)]
 mod imp {
-    use super::{kill_tree, Child, Command, Lifeline};
+    use super::{kill_tree, wait_until, Child, Command, Lifeline};
     use std::ffi::c_void;
     use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle, RawHandle};
     use std::os::windows::process::CommandExt;
+    use std::time::Duration;
 
     type Handle = *mut c_void;
 
     const CREATE_SUSPENDED: u32 = 0x0000_0004;
+    const JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS: i32 = 1;
     const JOB_OBJECT_EXTENDED_LIMIT_INFORMATION_CLASS: i32 = 9;
     const JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE: u32 = 0x0000_2000;
     const TH32CS_SNAPTHREAD: u32 = 0x0000_0004;
@@ -249,6 +268,20 @@ mod imp {
         peak_job_memory_used: usize,
     }
 
+    /// `JOBOBJECT_BASIC_ACCOUNTING_INFORMATION`.
+    #[repr(C)]
+    #[derive(Default)]
+    struct BasicAccountingInformation {
+        total_user_time: i64,
+        total_kernel_time: i64,
+        this_period_total_user_time: i64,
+        this_period_total_kernel_time: i64,
+        total_page_fault_count: u32,
+        total_processes: u32,
+        active_processes: u32,
+        total_terminated_processes: u32,
+    }
+
     /// `THREADENTRY32`.
     #[repr(C)]
     struct ThreadEntry32 {
@@ -266,6 +299,14 @@ mod imp {
         fn CreateJobObjectW(attributes: *mut c_void, name: *const u16) -> Handle;
         fn SetInformationJobObject(job: Handle, class: i32, info: *const c_void, len: u32) -> i32;
         fn AssignProcessToJobObject(job: Handle, process: Handle) -> i32;
+        fn TerminateJobObject(job: Handle, exit_code: u32) -> i32;
+        fn QueryInformationJobObject(
+            job: Handle,
+            class: i32,
+            info: *mut c_void,
+            len: u32,
+            returned: *mut u32,
+        ) -> i32;
         fn CreateToolhelp32Snapshot(flags: u32, process_id: u32) -> Handle;
         fn Thread32First(snapshot: Handle, entry: *mut ThreadEntry32) -> i32;
         fn Thread32Next(snapshot: Handle, entry: *mut ThreadEntry32) -> i32;
@@ -319,6 +360,26 @@ mod imp {
             return Err(std::io::Error::last_os_error());
         }
         Ok(())
+    }
+
+    /// How many processes the job holds; 0 if Windows does not tell.
+    fn active_processes(job: &OwnedHandle) -> u32 {
+        let mut info = BasicAccountingInformation::default();
+        // SAFETY: `job` is a valid job handle; `info` is a properly laid out
+        // JOBOBJECT_BASIC_ACCOUNTING_INFORMATION, and the last pointer may be null.
+        let ok = unsafe {
+            QueryInformationJobObject(
+                job.as_raw_handle() as Handle,
+                JOB_OBJECT_BASIC_ACCOUNTING_INFORMATION_CLASS,
+                (&mut info as *mut BasicAccountingInformation).cast(),
+                std::mem::size_of::<BasicAccountingInformation>() as u32,
+                std::ptr::null_mut(),
+            )
+        };
+        if ok == 0 {
+            return 0;
+        }
+        info.active_processes
     }
 
     fn join_and_resume(lifeline: &Lifeline, child: &Child) -> std::io::Result<()> {
@@ -390,6 +451,21 @@ mod imp {
             self.job.take();
         }
 
+        /// [`Lifeline::cut`], then `reap` for the direct child, then a wait of
+        /// at most `limit` until the job is empty. Closing the handle would end
+        /// the processes too, but then nobody could ask whether they are gone.
+        pub(super) fn cut_and_wait(&mut self, limit: Duration, reap: impl FnOnce()) {
+            if let Some(job) = &self.job {
+                // SAFETY: `job` is a valid job handle.
+                unsafe { TerminateJobObject(job.as_raw_handle() as Handle, 1) };
+            }
+            reap();
+            if let Some(job) = &self.job {
+                wait_until(limit, || active_processes(job) == 0);
+            }
+            self.cut();
+        }
+
         /// Lets the processes still in the job live on without agentkit: a
         /// foreground command that ended regularly may leave a server behind.
         /// `false` if Windows refused: they then live only as long as agentkit.
@@ -409,7 +485,9 @@ mod imp {
 
 #[cfg(unix)]
 mod imp {
-    use super::{run_kill_tool, wait_for_exit, Child, Command, Lifeline, KILL_TOOL_LIMIT};
+    use super::{
+        run_kill_tool, wait_for_exit, wait_until, Child, Command, Lifeline, KILL_TOOL_LIMIT,
+    };
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
     use std::os::unix::process::CommandExt;
@@ -459,7 +537,32 @@ mod imp {
         })
     }
 
+    /// Whether the process group still has a member. A dead one nobody reaped
+    /// yet counts too.
+    fn group_exists(id: u32) -> bool {
+        extern "C" {
+            fn kill(pid: i32, signal: i32) -> i32;
+        }
+        const ESRCH: i32 = 3;
+        // SAFETY: plain call; signal 0 only asks and sends nothing.
+        let found = unsafe { kill(-(id as i32), 0) } == 0;
+        found || std::io::Error::last_os_error().raw_os_error() != Some(ESRCH)
+    }
+
     impl Lifeline {
+        /// [`Lifeline::cut`], then `reap` for the direct child, then a wait of
+        /// at most `limit` until the group is empty. SIGKILL only asks for the
+        /// end; until then a process keeps its ports.
+        pub(super) fn cut_and_wait(&mut self, limit: Duration, reap: impl FnOnce()) {
+            // Once cut, the group id may belong to somebody else.
+            let running = self.link.is_some();
+            self.cut();
+            reap();
+            if running {
+                wait_until(limit, || !group_exists(self.guard.id()));
+            }
+        }
+
         /// Closes agentkit's end, so the guard kills the group. The group also
         /// gets SIGKILL from here, in case the guard is already gone: until the
         /// guard is reaped below, its pid (= the group id) cannot be reused.
@@ -519,7 +622,8 @@ mod tests {
         let mut output = child.stdout.take().unwrap();
         assert!(wait_for_exit(&mut child, Duration::from_secs(20)).is_some());
         let start = Instant::now();
-        shut_down(&mut child, Some(&mut lifeline), Duration::ZERO);
+        let gone = Duration::from_secs(20);
+        shut_down(&mut child, Some(&mut lifeline), Duration::ZERO, gone);
         output.read_to_end(&mut Vec::new()).unwrap();
         assert!(start.elapsed() < Duration::from_secs(20), "worker survived");
     }

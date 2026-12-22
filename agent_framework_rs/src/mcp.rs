@@ -15,7 +15,7 @@
 //! by the next client request (same command, new handshake), at most
 //! [`MAX_RESTARTS`] times per client, and only after the approval `run_shell`
 //! gets ([`MCPClient::set_restart_approval`]; none set = no restart). The old
-//! process is ended first. The call that was running when the server died is
+//! process tree is ended first. The call that was running when the server died is
 //! never repeated: it may have had an effect. The registered tool list stays
 //! fixed; a tool the restarted server no longer offers, or offers with other
 //! annotations or another input schema, returns an error.
@@ -280,13 +280,17 @@ struct Session {
     /// In a `Mutex` because `try_wait` needs `&mut`: a call checks whether the
     /// process exited, also while a child of it still holds stdout open.
     child: Mutex<Child>,
-    /// Ends the server when agentkit exits by force. `None` if the system
-    /// refused it.
-    _lifeline: Option<Lifeline>,
+    /// Ends the whole process tree of the server, also when agentkit exits by
+    /// force. `None` if the system refused it.
+    lifeline: Mutex<Option<Lifeline>>,
 }
 
 /// How long a server gets to exit after its stdin is closed before it is killed.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
+
+/// How long to wait after the kill until no process of the server is left. A
+/// replacement may need the port or file they held.
+const TREE_END_LIMIT: Duration = Duration::from_secs(2);
 
 /// Orderly stdio shutdown (MCP lifecycle): close stdin, wait a bounded time,
 /// then kill. `Child::drop` neither waits nor kills, so without this every
@@ -299,12 +303,23 @@ impl Drop for Session {
 }
 
 impl Session {
-    /// Closes stdin, waits at most [`SHUTDOWN_GRACE`] for the exit, then kills
-    /// and reaps the process. Safe to repeat: an exited process stays exited.
+    /// Closes stdin, waits at most [`SHUTDOWN_GRACE`] for the exit, then ends
+    /// what is left of the process tree: a server started through a wrapper
+    /// (`sh -c`, `npx`, `uvx`) is not the direct child. Waits at most
+    /// [`TREE_END_LIMIT`] for the end of the tree. Without a lifeline this is
+    /// best effort: a wrapper that still runs is ended with its tree, what an
+    /// already dead one left behind is not. Safe to repeat: an exited process
+    /// stays exited.
     fn shut_down(&self) {
         self.peer.close();
         let mut child = self.child.lock().unwrap_or_else(|p| p.into_inner());
-        child_process::shut_down(&mut child, None, SHUTDOWN_GRACE);
+        let mut lifeline = self.lifeline.lock().unwrap_or_else(|p| p.into_inner());
+        child_process::shut_down(
+            &mut child,
+            lifeline.as_mut(),
+            SHUTDOWN_GRACE,
+            TREE_END_LIMIT,
+        );
     }
 
     /// The process exited, or the reader saw the end of its stdout. Checks
@@ -334,7 +349,7 @@ impl Inner {
         Ok(Inner::Stdio(Session {
             peer,
             child: Mutex::new(child),
-            _lifeline: lifeline,
+            lifeline: Mutex::new(lifeline),
         }))
     }
 
@@ -379,8 +394,8 @@ impl Inner {
         }
     }
 
-    /// Ends a stdio server before its replacement starts (bounded, see
-    /// [`Session::shut_down`]), so the two never run at once. An HTTP session
+    /// Ends a stdio server with its process tree before its replacement starts
+    /// (bounded, see [`Session::shut_down`]), so the two never run at once. An HTTP session
     /// is only replaced once the server ended it; a live one sends its
     /// `DELETE` when it is dropped (see `mcp_http.rs`).
     fn shut_down(&self) {
@@ -1049,9 +1064,12 @@ impl Link {
 
     /// Starts the dead server again, after the same approval `run_shell`
     /// gets: its code may have changed since connect (an agent can edit it).
-    /// The old process is ended first, so the two never run at once. A URL
-    /// server gets a new session instead, without approval: no local code
-    /// runs, and URL and headers are the ones the user configured.
+    /// The old process tree is ended first, also the part a dead wrapper left
+    /// behind, so two servers do not run at once. Exceptions: on Unix a process
+    /// that left its group, a server without a [`Lifeline`], and a process that
+    /// takes longer than [`TREE_END_LIMIT`] to end. A URL server gets a new session
+    /// instead, without approval: no local code runs, and URL and headers are
+    /// the ones the user configured.
     fn restart(&self, state: &mut LinkState, caller: Caller<'_>) -> Result<(), String> {
         let cancel = caller.cancel;
         if stopped(cancel) {
@@ -4403,6 +4421,64 @@ done"#;
         cleanup(&log);
     }
 
+    /// A server behind a wrapper (`sh -c`, `npx`) that ignores the closed
+    /// stdin: the shutdown ends the server too, not only the wrapper.
+    #[test]
+    #[cfg(unix)]
+    fn shut_down_ends_a_wrapped_server_that_ignores_eof() {
+        let file = mitschnitt_datei("wrapped_pid");
+        let launch = Launch {
+            command: "sh".into(),
+            args: vec![
+                "-c".into(),
+                r#"sh -c 'echo $$ >> "$1"; exec sleep 60' sh "$1"; exit"#.into(),
+                "sh".into(),
+                file.display().to_string(),
+            ],
+            env: None,
+        };
+        let inner = launch.spawn().unwrap();
+        let pid = wait_for_lines(&file, 1).remove(0);
+        std::fs::remove_file(&file).ok();
+        assert!(process_runs(&pid), "wrapped server not running");
+        inner.shut_down();
+        assert!(!process_runs(&pid), "shut_down did not wait for the end");
+    }
+
+    /// The wrapper died, the process it started did not: the restart ends
+    /// that one before the new server starts.
+    #[test]
+    #[cfg(unix)]
+    fn restart_ends_what_a_dead_wrapper_left_running() {
+        let file = mitschnitt_datei("left_running");
+        // Each start notes whether the worker of the previous one still runs.
+        let script = r#"[ -n "$(ps -o stat= -p $$)" ] || echo "ps is unusable" >> "$1.old"
+old=$(tail -n 1 "$1")
+if [ -n "$old" ]; then
+  case "$(ps -o stat= -p "$old")" in ''|Z*) echo ended >> "$1.old";; *) echo running >> "$1.old";; esac
+fi
+sleep 60 >/dev/null &
+echo $! >> "$1"
+while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) echo '{"jsonrpc":"2.0","id":1,"result":{}}';;
+    *'"method":"tools/list"'*) echo '{"jsonrpc":"2.0","id":2,"result":{"tools":[{"name":"echo"},{"name":"crash"}]}}';;
+    *'"name":"crash"'*) exit 1;;
+    *'"method":"tools/call"'*) printf '{"jsonrpc":"2.0","id":%s,"result":{}}\n' "$id";;
+  esac
+done"#;
+        let path = file.display().to_string();
+        let client = MCPClient::connect("sh", &["-c", script, "sh", &path], None).unwrap();
+        client.set_restart_approval(Arc::new(|_: &str| true));
+        client.link.call_tool("crash", json!({}), None).unwrap_err();
+        client.link.call_tool("echo", json!({}), None).unwrap();
+        let old = std::fs::read_to_string(side_file(&file, "old")).unwrap();
+        std::fs::remove_file(side_file(&file, "old")).ok();
+        std::fs::remove_file(&file).ok();
+        assert_eq!(old, "ended\n");
+    }
+
     #[test]
     #[cfg(unix)]
     fn cancelled_run_does_not_restart_a_dead_server() {
@@ -4511,11 +4587,7 @@ done"#;
             .split_once("SERVER ")
             .and_then(|(_, rest)| rest.split_whitespace().next())
             .unwrap_or_else(|| panic!("no pid: {text}"));
-        let deadline = Instant::now() + Duration::from_secs(10);
-        while process_runs(pid) {
-            assert!(Instant::now() < deadline, "server {pid} outlived agentkit");
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        assert_ended(pid);
     }
 
     #[test]
@@ -4530,6 +4602,16 @@ exec sleep 60"#;
         let client = MCPClient::connect("sh", &["-c", script], None).unwrap();
         println!("SERVER {}", client.server_info()["pid"].as_str().unwrap());
         std::process::exit(0);
+    }
+
+    /// A killed process may take a moment to disappear.
+    #[cfg(unix)]
+    fn assert_ended(pid: &str) {
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while process_runs(pid) {
+            assert!(Instant::now() < deadline, "server {pid} still runs");
+            std::thread::sleep(Duration::from_millis(20));
+        }
     }
 
     /// Whether `pid` still runs. A killed process nobody reaped yet (state `Z`)
