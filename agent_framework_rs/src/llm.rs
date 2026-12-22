@@ -376,6 +376,10 @@ impl Llm for LabelledTarget {
     fn cache_identity(&self) -> Option<String> {
         self.llm.cache_identity()
     }
+
+    fn rate_limit_key(&self) -> Option<String> {
+        self.llm.rate_limit_key()
+    }
 }
 
 /// [`Llm::complete_with_usage`] with the label of the model that got the call.
