@@ -906,7 +906,12 @@ mod tests {
     #[test]
     fn a_guardrail_for_the_shell_program_does_not_allow_the_fetch() {
         let ws = std::env::temp_dir().join(format!("agentkit-web-name-{}", std::process::id()));
-        let approve: super::super::ApproveFn = Arc::new(|_: &str| false);
+        let asked = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counter = asked.clone();
+        let approve: super::super::ApproveFn = Arc::new(move |_: &str| {
+            counter.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            false
+        });
         let tools = CodingTools::with_approve(ws.to_str().unwrap(), true, approve, 10)
             .with_web_fetch(true)
             .with_guardrails(super::super::Guardrails {
@@ -914,8 +919,8 @@ mod tests {
                 allow: vec!["shell:web_fetch".to_string()],
             });
         let out = tools.web_fetch("http://127.0.0.1:9/").unwrap();
-        // Asked and refused: the fetch never starts.
-        assert!(!out.contains("no public address"), "{out}");
+        assert_eq!(out, "DENIED by the user.");
+        assert_eq!(asked.load(std::sync::atomic::Ordering::SeqCst), 1);
         let _ = std::fs::remove_dir_all(ws);
     }
 

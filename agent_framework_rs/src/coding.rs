@@ -11,7 +11,7 @@
 //! and declarations with the optional `repo_map`.
 
 use crate::agent::{stopped, Cancel, RunHandle};
-use crate::child_process::kill_tree;
+use crate::child_process::{end_with_lifeline, kill_tree, reap_later};
 use crate::hooks::{Hooks, PostObserver};
 use crate::tools::{ToolEffect, ToolRegistry};
 use serde_json::{json, Value};
@@ -35,7 +35,7 @@ pub use checkpoint_store::{purge_checkpoints, purge_workspace_checkpoints, sweep
 use checkpoint_store::{CheckpointStore, Fingerprint};
 use git_visible::{fold_case, git_visible, GitVisible, Visibility};
 // Public for crates that run commands of their own (agentkit_work).
-pub use crate::child_process::{reap_killed, spawn_tied, Lifeline};
+pub use crate::child_process::{end_tied, spawn_tied, Lifeline};
 use shells::BackgroundShells;
 
 /// Switches `web_fetch` on for a run: `1` or `true` (see
@@ -492,7 +492,7 @@ impl Guardrails {
     /// `web_fetch` holds for that tool only, a shell program of the same name
     /// is matched as `shell:web_fetch` (as in [`crate::config::rule_text`]).
     fn allows_for(&self, tool: &str, command: &str) -> bool {
-        self.allows(command, |part| crate::config::rule_text(tool, part))
+        self.allows(command, |part| crate::config::rule_text(Some(tool), part))
     }
 
     fn allows(&self, command: &str, text: impl Fn(&str) -> std::borrow::Cow<'_, str>) -> bool {
@@ -3681,12 +3681,10 @@ fn end_foreground(
     child: &mut std::process::Child,
     lifeline: Option<Lifeline>,
 ) -> Result<(), String> {
-    let Some(mut lifeline) = lifeline else {
-        return kill_tree(child);
-    };
-    lifeline.cut();
-    let _ = child.kill();
-    reap_killed(child)
+    match lifeline {
+        Some(lifeline) => end_with_lifeline(child, lifeline),
+        None => kill_tree(child),
+    }
 }
 
 /// The outcome of a command that was ended early: the plain one, or an error
@@ -3781,7 +3779,11 @@ fn supervise(
                     } else {
                         RunOutcome::Timeout
                     };
-                    return ended_early(outcome, end(&mut child, lifeline));
+                    let ended = end(&mut child, lifeline);
+                    if ended.is_err() {
+                        reap_later(child);
+                    }
+                    return ended_early(outcome, ended);
                 }
                 std::thread::sleep(pause);
                 pause = (pause * 2).min(Duration::from_millis(20));
@@ -4433,6 +4435,9 @@ mod tests {
             assert_eq!(check(&["web_fetch", "cd"], "cd x && web_fetch x"), ASKED);
             assert_eq!(check(&["shell:web_fetch"], "web_fetch x"), RUNS);
             assert_eq!(check(&["shell:web_fetch"], "web_fetcher x"), ASKED);
+            // A program really named like that is a third name.
+            assert_eq!(check(&["shell:web_fetch"], "shell:web_fetch x"), ASKED);
+            assert_eq!(check(&["shell:shell:web_fetch"], "shell:web_fetch x"), RUNS);
             // Every other program keeps its plain name.
             assert_eq!(check(&["cargo test"], "cargo test --all"), RUNS);
             assert_eq!(
@@ -4447,7 +4452,28 @@ mod tests {
     /// call of the git tools; inside one the combination works as before.
     #[test]
     fn git_diff_with_range_and_path_needs_a_repository() {
-        let dir = temp_ws("git_diff_repo");
+        // The search limit belongs to the whole process, so the tools run in
+        // a child process of their own.
+        const WORKSPACE: &str = "AGENTKIT_TEST_DIFF_WORKSPACE";
+        if let Some(ws) = std::env::var_os(WORKSPACE) {
+            let ct = CodingTools::new(ws.to_str().unwrap(), false);
+            // Git's own words for "no repository", in whatever language.
+            let no_repository = ct.git_status("").unwrap();
+            assert!(no_repository.starts_with("ERROR: "), "{no_repository}");
+            for other in ["same.txt", "b.txt", "missing.txt"] {
+                for stat in [false, true] {
+                    let out = ct.git_diff("", "a.txt", other, stat).unwrap();
+                    assert_eq!(out, no_repository, "{other}");
+                }
+            }
+            return;
+        }
+        // A repository around the workspace: only the limit keeps Git from
+        // finding it, wherever the temporary directory lies.
+        let outer = temp_ws("git_diff_repo");
+        test_git(&outer, &["init", "-q"]);
+        let dir = outer.join("ws");
+        std::fs::create_dir_all(&dir).unwrap();
         for (name, text) in [
             ("a.txt", "one\n"),
             ("same.txt", "one\n"),
@@ -4455,38 +4481,29 @@ mod tests {
         ] {
             std::fs::write(dir.join(name), text).unwrap();
         }
-        let ct = CodingTools::new(dir.to_str().unwrap(), false);
-        for other in ["same.txt", "b.txt", "missing.txt"] {
-            for stat in [false, true] {
-                let out = ct.git_diff("", "a.txt", other, stat).unwrap();
-                assert!(
-                    out.starts_with("ERROR:") && out.contains("not a git repository"),
-                    "{other}: {out}"
-                );
-            }
-        }
+        let done = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("coding::tests::git_diff_with_range_and_path_needs_a_repository")
+            .env(WORKSPACE, &dir)
+            .env("GIT_CEILING_DIRECTORIES", &outer)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&done.stdout);
+        assert!(done.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "{text}");
 
-        let git = |args: &[&str]| {
-            let out = Command::new("git")
-                .arg("-C")
-                .arg(&dir)
-                .args(["-c", "user.email=test@example.com", "-c", "user.name=Test"])
-                .args(args)
-                .output()
-                .expect("git runs");
-            assert!(out.status.success(), "git {args:?}: {out:?}");
-        };
-        git(&["init", "-q"]);
-        git(&["add", "."]);
-        git(&["commit", "-qm", "init"]);
+        test_git(&dir, &["init", "-q"]);
+        test_git(&dir, &["add", "."]);
+        test_git(&dir, &["commit", "-qm", "init"]);
         std::fs::write(dir.join("a.txt"), "changed\n").unwrap();
         std::fs::write(dir.join("b.txt"), "changed too\n").unwrap();
+        let ct = CodingTools::new(dir.to_str().unwrap(), false);
         let out = ct.git_diff("", "HEAD", "a.txt", false).unwrap();
         assert!(out.contains("+changed") && !out.contains("b.txt"), "{out}");
         // An unknown revision stays an error.
         let out = ct.git_diff("", "a.txt", "same.txt", false).unwrap();
         assert!(out.starts_with("ERROR:"), "{out}");
-        std::fs::remove_dir_all(&dir).ok();
+        std::fs::remove_dir_all(&outer).ok();
     }
 
     /// `write_file`/`edit_file` schreiben nicht unter `.git/` — von dort

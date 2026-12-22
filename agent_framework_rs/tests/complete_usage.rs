@@ -585,13 +585,16 @@ fn a_metered_compaction_and_an_unmetered_stream_are_two_calls() {
 struct RateLimited {
     requests: std::sync::atomic::AtomicUsize,
     stop: agentkit::Cancel,
+    /// Presses stop once the agent asks for the rate limit of the model.
+    stop_at_the_gate: bool,
 }
 
 impl RateLimited {
-    fn new() -> Arc<Self> {
+    fn new(stop_at_the_gate: bool) -> Arc<Self> {
         Arc::new(RateLimited {
             requests: Default::default(),
             stop: new_cancel(),
+            stop_at_the_gate,
         })
     }
 
@@ -632,6 +635,9 @@ impl Llm for RateLimited {
     }
 
     fn rate_limit_key(&self) -> Option<String> {
+        if self.stop_at_the_gate {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
         Some("complete-usage-rate-limited".to_string())
     }
 }
@@ -641,15 +647,9 @@ impl Llm for RateLimited {
 /// before the error ends the step.
 #[test]
 fn a_stop_while_waiting_for_the_rate_limit_is_no_model_call() {
-    assert_eq!(RateLimited::new().run(), (1, 1, vec!["error"]));
+    assert_eq!(RateLimited::new(false).run(), (1, 1, vec!["error"]));
 
     // The window of that reply is still open for the same model.
-    let waiting = RateLimited::new();
-    let stop = waiting.stop.clone();
-    let stopper = std::thread::spawn(move || {
-        std::thread::sleep(std::time::Duration::from_millis(200));
-        stop.store(true, std::sync::atomic::Ordering::SeqCst);
-    });
+    let waiting = RateLimited::new(true);
     assert_eq!(waiting.run(), (0, 0, vec!["skipped", "error"]));
-    stopper.join().unwrap();
 }
