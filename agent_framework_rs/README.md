@@ -559,9 +559,15 @@ sonst:
 - **Read-only git tools** (`git_status`, `git_diff`, `git_log`, `git_show` in `src/coding.rs`,
   no Python counterpart). Bound to the workspace, no approval (only reading subcommands,
   structured arguments instead of shell strings; refs/paths that look like options are
-  refused). Because they run without asking, Git starts nothing from the repository
-  configuration (`core.fsmonitor`, pager, external diff and textconv drivers are switched
-  off), and `write_file`/`edit_file` do not write below `.git/`. Inherited `GIT_DIR`,
+  refused). Because they run without asking, the repository's own configuration cannot
+  choose a program Git starts, no remote is contacted (an object only a remote has is an
+  error), and Git does not write to the repository. With `--sandbox` they have the same
+  write limit as `run_shell`. Consequences: content filters defined in the repository's
+  configuration are off, those in the user's stay on; changes inside a submodule show only
+  with `dir` set to it; a file whose timestamp alone changed may appear in `git_diff`
+  without content; bare repositories are refused. The user's and system's Git configuration
+  is trusted. Needs Git 2.26, older versions get an error. `write_file`/`edit_file` do not
+  write below `.git/`. Inherited `GIT_DIR`,
   `GIT_WORK_TREE` and the other repository-location variables (an agent started from a Git
   hook) are dropped, so they report on the repository the workspace belongs to; if the
   workspace is a folder inside a larger repository, that includes changes outside the
@@ -884,7 +890,8 @@ sonst:
   marks it as untrusted external content. Non-UTF-8 bodies are decoded lossily.
 - **Write sandbox for shell commands** (`src/sandbox.rs`, feature `sandbox`, opt-in with
   `--sandbox` or `AGENTKIT_SANDBOX=1`, Linux only, no Python counterpart, #87). Landlock lets
-  the `run_shell` and background-shell children write only beneath the workspace, the
+  the `run_shell` and background-shell children (and the git children of the read-only
+  tools) write only beneath the workspace, the
   `--add-dir` directories, a private temp directory (`TMPDIR`, mode 0700, one per process) and
   `/dev/null`; reading and the network stay unrestricted, and ABI 3 does not handle mode, owner,
   timestamps or extended attributes. Each root is opened once (`O_PATH | O_NOFOLLOW`) when it

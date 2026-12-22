@@ -1,7 +1,8 @@
 //! Opt-in write sandbox for the shell commands the model starts (`run_shell`
 //! and the background shells): `--sandbox` or `AGENTKIT_SANDBOX=1`, Linux
 //! only, enforced with Landlock (#87). The verification commands of
-//! `agentkit work` get the same limit through [`restrict_command`].
+//! `agentkit work` get the same limit through [`restrict_command`], and so do
+//! the git children of the read-only tools.
 //!
 //! The child may write only beneath the workspace, the directories added with
 //! `--add-dir`/`/add-dir`, a private temporary directory (its `TMPDIR`) and to
@@ -448,6 +449,40 @@ mod tests {
             Ok(()) => unreachable!("the sandbox is never available here"),
         }
         let _ = std::fs::remove_dir_all(&base);
+    }
+
+    /// The `git_*` tools run without approval; with the switch set they are
+    /// limited like a shell, or refused like one.
+    #[test]
+    fn git_tools_with_the_switch_are_sandboxed_or_refused() {
+        if !requested() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "sandbox::tests::git_tools_with_the_switch_are_sandboxed_or_refused",
+                ])
+                .env(SANDBOX_ENV, "1")
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let ws = std::env::temp_dir().join(format!("agentkit_sandbox_git_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let init = crate::git_command()
+            .arg("-C")
+            .arg(&ws)
+            .args(["init", "-q", "-b", "main"])
+            .status()
+            .unwrap();
+        assert!(init.success());
+        let tools = crate::CodingTools::new(ws.to_str().unwrap(), false);
+        match check() {
+            Err(e) => assert_eq!(tools.git_status("").unwrap_err(), e),
+            Ok(()) => assert!(tools.git_status("").unwrap().contains("main")),
+        }
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     #[cfg(all(target_os = "linux", feature = "sandbox"))]
