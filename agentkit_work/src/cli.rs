@@ -32,6 +32,7 @@ mod live_run;
 mod migrate;
 mod project;
 mod run;
+mod run_options;
 mod run_output;
 mod run_trace;
 mod status;
