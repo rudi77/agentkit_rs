@@ -820,6 +820,8 @@ impl CodingTools {
             if !self.safe(&kandidat).map(|p| p.exists()).unwrap_or(false) {
                 continue;
             }
+            // Quotes around the target do not change it: `> "./work.lock"`.
+            let plain = cmd.replace(['"', '\''], "");
             let quoted = regex_lite_escape(&kandidat);
             // 1) Umleitung/Kopie/In-Place-Edit MIT diesem Pfad als Ziel.
             let ziel_marker = [
@@ -830,10 +832,16 @@ impl CodingTools {
                 format!("tee {quoted}"),
                 format!("tee -a {quoted}"),
             ];
-            if ziel_marker.iter().any(|m| cmd.contains(m.as_str())) {
+            if ziel_marker.iter().any(|m| plain.contains(m.as_str())) {
                 return Some(kandidat);
             }
-            if (cmd.contains("sed -i") || cmd.contains("cp ") || cmd.contains("mv "))
+            // An absolute path that `cp` only reads from is no target.
+            let copies_from = Path::new(&kandidat).has_root()
+                && !cmd.contains("sed -i")
+                && !cmd.contains("mv ")
+                && !ends_a_command(&plain, &kandidat);
+            if !copies_from
+                && (cmd.contains("sed -i") || cmd.contains("cp ") || cmd.contains("mv "))
                 && cmd.contains(&kandidat)
                 && cmd.rfind(&kandidat) > cmd.find("sed -i").or(cmd.find("cp ")).or(cmd.find("mv "))
             {
@@ -864,7 +872,8 @@ impl CodingTools {
     /// as separator, so the same patterns fit on Windows and Linux. The path is
     /// normalised like in [`Self::safe`] first, because the model's spelling
     /// (`sub/../work.jsonl`, an absolute path) does not change which file it
-    /// writes; nor does the case where the file system ignores it.
+    /// writes; nor does the case where the file system ignores it. An existing
+    /// file also counts under its real path, because a write follows links.
     ///
     /// Matched with [`glob_match`], the matcher of `glob_files`. A pattern
     /// without `/` also applies to the bare file name; otherwise one would have
@@ -875,19 +884,36 @@ impl CodingTools {
             return None;
         }
         let ws = &self.inner.workspace;
-        let resolve = |p: &str| normalize(&ws.join(p.replace('\\', "/")));
-        let absolute = |p: &Path| fold_case(&p.to_string_lossy().replace('\\', "/"));
-        let target = resolve(path);
-        let full = absolute(&target);
-        let rel = target.strip_prefix(ws).map_or(full.clone(), absolute);
-        let name = rel.rsplit('/').next().unwrap_or(&rel);
+        // `\` separates only on Windows; elsewhere it is part of a name.
+        let text = |p: &Path| {
+            let text = p.to_string_lossy();
+            fold_case(&if cfg!(windows) {
+                text.replace('\\', "/")
+            } else {
+                text.into_owned()
+            })
+        };
+        let written = normalize(&ws.join(path));
+        let real = kanonisch(&written);
+        let targets = [Some(written), real].into_iter().flatten().map(|target| {
+            let rel = target.strip_prefix(ws).map_or_else(|_| text(&target), text);
+            (
+                without_windows_aliases(&rel),
+                without_windows_aliases(&text(&target)),
+            )
+        });
+        let targets: Vec<(String, String)> = targets.collect();
         self.protected
             .iter()
             .find(|pattern| {
                 let m = fold_case(pattern);
-                glob_match(&m, &rel)
-                    || (!m.contains('/') && glob_match(&m, name))
-                    || glob_match(&absolute(&resolve(pattern)), &full)
+                let full_pattern = text(&normalize(&ws.join(pattern)));
+                targets.iter().any(|(rel, full)| {
+                    let name = rel.rsplit('/').next().unwrap_or(rel);
+                    glob_match(&m, rel)
+                        || (!m.contains('/') && glob_match(&m, name))
+                        || glob_match(&full_pattern, full)
+                })
             })
             .cloned()
     }
@@ -1561,7 +1587,7 @@ impl CodingTools {
                     ))
                 }
             }
-            Ok(RunOutcome::Timeout) => Ok("ERROR: git-Timeout nach 30s.".to_string()),
+            Ok(RunOutcome::Timeout) => Ok("ERROR: git timed out after 30s.".to_string()),
             Ok(RunOutcome::Cancelled) => Ok(CANCELLED_RESULT.to_string()),
             Err(e) => Ok(format!("ERROR: git failed: {e}")),
         }
@@ -2705,9 +2731,19 @@ const GIT_LOCATION_VARS: &[&str] = &[
     "GIT_SHALLOW_FILE",
 ];
 
-/// `git -C <repo>` that stays with that repository, whatever the environment
-/// says ([`GIT_LOCATION_VARS`]), and cannot start a program from the
-/// repository's own configuration.
+/// `git` that finds its repository from its directory, whatever the
+/// environment says ([`GIT_LOCATION_VARS`]). For every Git call about a
+/// workspace, here and in the other crates.
+pub fn git_command() -> Command {
+    let mut cmd = Command::new("git");
+    for var in GIT_LOCATION_VARS {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
+/// [`git_command`] with `-C <repo>` that cannot start a program from the repository's own
+/// configuration.
 ///
 /// That configuration is workspace content, so it is untrusted, and the
 /// callers (the `git_*` tools, the Git filter of `glob_files`/`grep`) run
@@ -2716,14 +2752,11 @@ const GIT_LOCATION_VARS: &[&str] = &[
 /// `git_show` also disable external diff and textconv drivers in their own
 /// arguments.
 fn hardened_git(repo: &Path) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = git_command();
     cmd.arg("-C")
         .arg(repo)
         .args(["-c", "color.ui=false"])
         .args(["-c", "core.fsmonitor=false", "-c", "core.pager=cat"]);
-    for var in GIT_LOCATION_VARS {
-        cmd.env_remove(var);
-    }
     cmd
 }
 
@@ -3061,6 +3094,40 @@ einen git-Befehl über run_shell (z. B. 'git config …')."
     )
 }
 
+/// Windows opens `name.`, `name ` and `name::$DATA` as `name`. `path` uses `/`;
+/// the drive (`C:`) stays. Elsewhere these are names of their own.
+fn without_windows_aliases(path: &str) -> String {
+    if !cfg!(windows) {
+        return path.to_string();
+    }
+    let plain = |(i, part): (usize, &str)| {
+        let is_drive = i == 0 && part.len() == 2 && part.ends_with(':');
+        let name = if is_drive {
+            part
+        } else {
+            part.split(':').next().unwrap_or(part)
+        };
+        name.trim_end_matches(['.', ' ']).to_string()
+    };
+    let parts: Vec<String> = path.split('/').enumerate().map(plain).collect();
+    parts.join("/")
+}
+
+/// Is `word` the last argument of a command in `script`, like the destination
+/// of `cp`?
+fn ends_a_command(script: &str, word: &str) -> bool {
+    script.match_indices(word).any(|(i, _)| {
+        let rest = script[i + word.len()..].trim_start_matches(['/', '.']);
+        let own_word =
+            rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || ";|&)".contains(c));
+        let line = rest.split([';', '|', '&', ')', '\n']).next().unwrap_or("");
+        own_word
+            && (line.trim().is_empty()
+                || line.trim_start().starts_with('>')
+                || line.trim_start().starts_with("2>"))
+    })
+}
+
 /// Minimales Escaping für die Marker-Suche: Wir bauen keine Regex, sondern
 /// suchen Teilzeichenketten — es gibt also nichts zu escapen. Die Funktion
 /// existiert als benannte Stelle, falls das je auf echte Muster umgestellt wird.
@@ -3289,10 +3356,14 @@ fn ended_early(outcome: RunOutcome, killed: Result<(), String>) -> Result<RunOut
         RunOutcome::Cancelled => "cancelled",
         _ => "timed out",
     };
-    Err(format!(
+    let text = format!(
         "{what}, but the process tree could not be ended ({why}); \
          processes started by the command may still be running"
-    ))
+    );
+    // The user too: a cancelled run drops the results, and the Git filter of
+    // the search tools has none to show it in.
+    warn_user(&text);
+    Err(text)
 }
 
 /// The stdio and process group setup of every agent-run command: no inherited
@@ -3332,9 +3403,21 @@ pub(crate) fn run_with_timeout(
     timeout_secs: u64,
     cancel: Option<&Cancel>,
 ) -> Result<RunOutcome, String> {
-    use std::time::{Duration, Instant};
+    let (child, lifeline) = spawn_foreground(&mut cmd)?;
+    supervise(child, lifeline, timeout_secs, cancel, end_foreground)
+}
 
-    let (mut child, lifeline) = spawn_foreground(&mut cmd)?;
+/// Waits for `child` as described at [`run_with_timeout`]. `end` ends the tree
+/// ([`end_foreground`]); tests pass one that fails, which no real process does
+/// on demand.
+fn supervise(
+    mut child: std::process::Child,
+    lifeline: Option<Lifeline>,
+    timeout_secs: u64,
+    cancel: Option<&Cancel>,
+    end: fn(&mut std::process::Child, Option<Lifeline>) -> Result<(), String>,
+) -> Result<RunOutcome, String> {
+    use std::time::{Duration, Instant};
 
     let (out_reader, out_buf) = drain(child.stdout.take());
     let (err_reader, err_buf) = drain(child.stderr.take());
@@ -3355,7 +3438,7 @@ pub(crate) fn run_with_timeout(
                     } else {
                         RunOutcome::Timeout
                     };
-                    return ended_early(outcome, end_foreground(&mut child, lifeline));
+                    return ended_early(outcome, end(&mut child, lifeline));
                 }
                 std::thread::sleep(pause);
                 pause = (pause * 2).min(Duration::from_millis(20));
@@ -3364,7 +3447,14 @@ pub(crate) fn run_with_timeout(
     };
     #[cfg(windows)]
     if let Some(lifeline) = lifeline {
-        lifeline.release();
+        // Ctrl-C may end the command itself just before the poll sees the
+        // stop: then its descendants must end too (dropping cuts the job).
+        if !stopped(cancel) && !lifeline.release() {
+            warn_user(
+                "processes the command left running could not be detached; \
+                 they end together with agentkit",
+            );
+        }
     }
     let frist = Instant::now() + LESER_FRIST;
     while !(out_reader.is_finished() && err_reader.is_finished()) && Instant::now() < frist {
@@ -3559,34 +3649,58 @@ mod tests {
             return;
         }
         let dir = temp_ws("git_location");
+        // Neither the user's Git configuration nor an inherited variable may
+        // reach these repositories, and the test never runs `git config`.
+        let no_config = dir.join("empty.gitconfig");
+        std::fs::write(&no_config, "").unwrap();
+        let isolate = |cmd: &mut Command| {
+            for (name, _) in std::env::vars_os() {
+                if name.to_string_lossy().to_uppercase().starts_with("GIT_") {
+                    cmd.env_remove(&name);
+                }
+            }
+            cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", &no_config);
+        };
         for name in ["mine", "other"] {
             let repo = dir.join(name);
             std::fs::create_dir_all(&repo).unwrap();
             let git = |args: &[&str]| {
-                let done = hardened_git(&repo).args(args).output().unwrap();
+                let mut cmd = hardened_git(&repo);
+                isolate(&mut cmd);
+                cmd.args(["-c", "user.email=t@example.com", "-c", "user.name=t"]);
+                let done = cmd.args(args).output().unwrap();
                 assert!(done.status.success(), "{done:?}");
             };
             git(&["init", "-q"]);
-            git(&["config", "user.email", "t@example.com"]);
-            git(&["config", "user.name", "t"]);
-            git(&["config", "commit.gpgsign", "false"]);
-            std::fs::write(repo.join("f.txt"), "old\n").unwrap();
+            // Different names, so a foreign index shows in the status.
+            let tracked = repo.join(format!("{name}.txt"));
+            std::fs::write(&tracked, "old\n").unwrap();
             git(&["add", "-A"]);
             git(&["commit", "-qm", &format!("commit-{name}")]);
-            std::fs::write(repo.join("f.txt"), format!("changed-{name}\n")).unwrap();
+            std::fs::write(&tracked, format!("changed-{name}\n")).unwrap();
             std::fs::write(repo.join(format!("{name}-untracked.txt")), "").unwrap();
         }
         let other = dir.join("other");
-        let status = Command::new(std::env::current_exe().unwrap())
-            .arg("--exact")
-            .arg("coding::tests::git_tools_ignore_an_inherited_repository_location")
-            .env(WORKSPACE, dir.join("mine"))
-            .env("GIT_DIR", other.join(".git"))
-            .env("GIT_WORK_TREE", &other)
-            .env("GIT_INDEX_FILE", other.join(".git").join("index"))
-            .status()
-            .unwrap();
-        assert!(status.success());
+        let git_dir = ("GIT_DIR", other.join(".git"));
+        let work_tree = ("GIT_WORK_TREE", other.clone());
+        let index = ("GIT_INDEX_FILE", other.join(".git").join("index"));
+        for inherited in [
+            vec![git_dir.clone()],
+            vec![index.clone()],
+            vec![git_dir, work_tree, index],
+        ] {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.arg("--exact")
+                .arg("coding::tests::git_tools_ignore_an_inherited_repository_location");
+            isolate(&mut cmd);
+            let status = cmd
+                .env(WORKSPACE, dir.join("mine"))
+                .envs(inherited.clone())
+                .status()
+                .unwrap();
+            assert!(status.success(), "{inherited:?}");
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 
@@ -3613,8 +3727,12 @@ mod tests {
             "sub/../sub/keep.txt",
             absolute.to_str().unwrap(),
         ];
-        if cfg!(any(windows, target_os = "macos")) {
+        // The file system decides, not the platform.
+        if dir.join("WORK.JSONL").exists() {
             spellings.extend(["WORK.JSONL", "Sub/Keep.TXT"]);
+        }
+        if cfg!(windows) {
+            spellings.extend(["work.jsonl.", "work.jsonl::$DATA", "sub\\keep.txt "]);
         }
         for path in spellings {
             assert!(ct.ist_geschuetzt(path).is_some(), "{path}");
@@ -3628,11 +3746,20 @@ mod tests {
             );
             let shell = path.replace('\\', "/");
             let shell = shell.trim_end_matches("/.");
-            assert!(
-                ct.shell_schreibt_geschuetztes(&format!("echo new > {shell}"))
-                    .is_some(),
-                "shell: {shell}"
-            );
+            // The shell check splits at these, a temp folder may contain them.
+            if shell.contains([' ', '(', ')', ',', ';', '\'']) {
+                continue;
+            }
+            for command in [
+                format!("echo new > {shell}"),
+                format!("echo new > \"{shell}\""),
+                format!("cp other.txt '{shell}'"),
+            ] {
+                assert!(
+                    ct.shell_schreibt_geschuetztes(&command).is_some(),
+                    "shell: {command}"
+                );
+            }
         }
         assert!(ct.ist_geschuetzt("work.control/.").is_some());
         // A detour through a protected folder is not a hit by itself.
@@ -3644,12 +3771,77 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A write follows a link, so the link is as protected as its target.
+    #[test]
+    fn a_link_to_a_protected_file_is_protected() {
+        let dir = temp_ws("protect_link");
+        std::fs::write(dir.join("work.jsonl"), "old").unwrap();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink("work.jsonl", dir.join("alias"));
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file("work.jsonl", dir.join("alias"));
+        if cfg!(windows) && linked.is_err() {
+            return; // Windows allows links only with a special right.
+        }
+        linked.unwrap();
+        let ct = CodingTools::new(dir.to_str().unwrap(), false)
+            .with_protected_paths(vec!["work.jsonl".to_string()]);
+        for result in [
+            ct.write_file("alias", "new").unwrap(),
+            ct.edit_file("alias", "old", "new").unwrap(),
+        ] {
+            assert!(result.starts_with("ERROR:"), "{result}");
+        }
+        assert!(ct.shell_schreibt_geschuetztes("echo x > ./alias").is_some());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("work.jsonl")).unwrap(),
+            "old"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// On Unix `..\keep.txt` is one file name, not a way out of the folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_backslash_is_no_separator_on_unix() {
+        let ct = CodingTools::new(temp_ws("protect_backslash").to_str().unwrap(), false)
+            .with_protected_paths(vec!["tests/**".to_string()]);
+        assert!(ct.ist_geschuetzt("tests/..\\keep.txt").is_some());
+        assert_eq!(ct.ist_geschuetzt("src/..\\tests/x"), None);
+    }
+
+    /// Copying from a protected file by its absolute path stays allowed.
+    #[test]
+    fn an_absolute_copy_source_is_no_write_target() {
+        let dir = temp_ws("protect_copy");
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
+        std::fs::write(dir.join("tests/fixture.txt"), "old").unwrap();
+        let ct = CodingTools::new(dir.to_str().unwrap(), false)
+            .with_protected_paths(vec!["tests/**".to_string()]);
+        let ws = ct.inner.workspace.to_string_lossy().replace('\\', "/");
+        if ws.contains([' ', '(', ')', ',', ';', '\'']) {
+            return; // The heuristic splits such a path.
+        }
+        let refused = |command: String| ct.shell_schreibt_geschuetztes(&command).is_some();
+        assert!(!refused(format!("cp {ws}/tests/fixture.txt scratch.txt")));
+        assert!(!refused(format!(
+            "cp \"{ws}/tests/fixture.txt\" scratch.txt && echo ok"
+        )));
+        assert!(refused(format!("cp scratch.txt {ws}/tests/fixture.txt")));
+        assert!(refused(format!("cp a.txt {ws}/tests/fixture.txt; ls")));
+        assert!(refused(format!("mv {ws}/tests/fixture.txt scratch.txt")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
     /// A pattern may name a file outside the workspace, in an added directory.
     #[test]
     fn protected_patterns_reach_added_directories() {
         let ct = CodingTools::new(temp_ws("protect_outside").to_str().unwrap(), false)
             .with_protected_paths(vec!["../neighbour/**".to_string(), "**/x.lock".to_string()]);
         assert!(ct.ist_geschuetzt("../neighbour/a.txt").is_some());
+        assert!(ct.ist_geschuetzt("../other/../neighbour/a.txt").is_some());
+        let absolute = normalize(&ct.inner.workspace.join("../neighbour/a.txt"));
+        assert!(ct.ist_geschuetzt(absolute.to_str().unwrap()).is_some());
         assert!(ct.ist_geschuetzt("../other/x.lock").is_some());
         assert_eq!(ct.ist_geschuetzt("../other/a.txt"), None);
     }
@@ -3735,22 +3927,76 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
-    /// Without a job a failed `taskkill` reaches the result. A child that is
-    /// already reaped makes `taskkill` fail in every session.
+    /// A command that already exited when the stop arrives takes its
+    /// background processes along: they are not "left running on purpose".
     #[cfg(windows)]
     #[test]
-    fn a_failed_tree_kill_shows_in_the_result() {
+    fn a_stop_at_the_exit_of_a_command_on_windows_ends_its_background_process() {
+        let dir = temp_ws("stop_at_exit");
+        std::fs::write(
+            dir.join("background.ps1"),
+            "New-Item -ItemType File started | Out-Null\n\
+             Start-Sleep -Seconds 4\nNew-Item -ItemType File late | Out-Null\n",
+        )
+        .unwrap();
+        let mut cmd = shell_command(
+            "Start-Process -WindowStyle Hidden -FilePath powershell -ArgumentList \
+             '-NoProfile','-ExecutionPolicy','Bypass','-File','background.ps1'; \
+             while (-not (Test-Path started)) { Start-Sleep -Milliseconds 50 }",
+        );
+        cmd.current_dir(&dir);
+        let (mut child, lifeline) = spawn_foreground(&mut cmd).unwrap();
+        assert!(lifeline.is_some());
+        child.wait().unwrap();
+        let cancel = crate::agent::new_cancel();
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(
+            supervise(child, lifeline, 60, Some(&cancel), end_foreground),
+            Ok(RunOutcome::Done(_))
+        ));
+        std::thread::sleep(std::time::Duration::from_secs(6));
+        assert!(!dir.join("late").exists(), "it outlived the stop");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Timeout and cancellation both report a tree that could not be ended.
+    #[test]
+    fn a_failed_tree_kill_replaces_the_outcome() {
+        let sleep = if cfg!(windows) {
+            "Start-Sleep 60"
+        } else {
+            "sleep 60"
+        };
+        let cancel = crate::agent::new_cancel();
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        for (cancel, timeout, start) in [
+            (Some(&cancel), 60, "cancelled, but the process tree"),
+            (None, 0, "timed out, but the process tree"),
+        ] {
+            let (child, lifeline) = spawn_foreground(&mut shell_command(sleep)).unwrap();
+            let result = supervise(child, lifeline, timeout, cancel, |child, lifeline| {
+                end_foreground(child, lifeline)?;
+                Err("access denied".to_string())
+            });
+            let Err(text) = result else {
+                panic!("the failed tree kill was dropped");
+            };
+            assert!(
+                text.starts_with(start) && text.contains("access denied"),
+                "{text}"
+            );
+        }
+    }
+
+    /// Without a job a failed `taskkill` is reported. A child that is already
+    /// reaped makes `taskkill` fail in every session.
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_taskkill_is_an_error() {
         let mut child = Command::new("cmd").args(["/C", "exit"]).spawn().unwrap();
         child.wait().unwrap();
-        let killed = end_foreground(&mut child, None);
-        assert!(killed.is_err());
-        let Err(text) = ended_early(RunOutcome::Cancelled, killed) else {
-            panic!("the failed tree kill was dropped");
-        };
-        assert!(
-            text.starts_with("cancelled, but the process tree") && text.contains("taskkill"),
-            "{text}"
-        );
+        let why = end_foreground(&mut child, None).unwrap_err();
+        assert!(why.starts_with("taskkill"), "{why}");
     }
 
     /// Eine Netzfreigabe behält ihre zwei führenden Backslashes; ein Pfad ohne
