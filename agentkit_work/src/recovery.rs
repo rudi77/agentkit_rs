@@ -272,6 +272,9 @@ pub(crate) struct InterruptedAttempt<'a> {
     pub attempt_id: &'a str,
     pub steps: u32,
     pub tool_calls: u32,
+    /// `Interrupted`, or `CommitFailure` when finished work of an earlier
+    /// attempt is still uncommitted in the worktree.
+    pub kind: FailureKind,
     pub failure_message: String,
     pub release_reason: String,
     pub at_ms: u64,
@@ -294,7 +297,7 @@ pub(crate) fn interrupt_attempt(
         status: AttemptStatus::Interrupted,
         summary: None,
         failure: Some(FailureInfo {
-            kind: FailureKind::Interrupted,
+            kind: attempt.kind,
             message: attempt.failure_message,
         }),
         steps: attempt.steps,
@@ -526,6 +529,22 @@ fn recover_matching(
                 })?;
                 continue;
             }
+            // The agent may have died before it changed anything. Uncommitted
+            // work of the attempt before it is then still complete.
+            let kept = crate::runner::crashed_attempt_kept_work(
+                store,
+                &lease.work_item_id,
+                &lease.attempt_id,
+            )?;
+            let mut failure_message = format!(
+                "Item '{}': the lease expired {} ms ago (now {now_ms} ms); the attempt was \
+                 interrupted, probably by a crashed process.",
+                lease.work_item_id,
+                now_ms.saturating_sub(lease.expires_at_ms)
+            );
+            if kept {
+                failure_message = format!("{failure_message} {}", crate::runner::WORK_KEPT);
+            }
             interrupt_attempt(
                 store,
                 InterruptedAttempt {
@@ -533,11 +552,12 @@ fn recover_matching(
                     attempt_id: &lease.attempt_id,
                     steps,
                     tool_calls,
-                    failure_message: format!(
-                        "Item '{}': Lease abgelaufen um {} ms (jetzt {} ms) — Versuch wurde \
-                         unterbrochen, vermutlich durch einen abgestürzten Prozess",
-                        lease.work_item_id, lease.expires_at_ms, now_ms
-                    ),
+                    kind: if kept {
+                        FailureKind::CommitFailure
+                    } else {
+                        FailureKind::Interrupted
+                    },
+                    failure_message,
                     release_reason,
                     at_ms: now_ms,
                 },

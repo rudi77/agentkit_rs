@@ -31,7 +31,7 @@ use crate::memory::{
 };
 use crate::planning::Plan;
 use crate::skills::Skills;
-use crate::tools::{track_carrier, CarrierId, ToolRegistry};
+use crate::tools::{track_call, Carrier, ToolRegistry};
 use crate::LongTermMemory;
 pub(crate) use bus_run::BusRun;
 use pruefpflicht::Pruefpflicht;
@@ -1442,8 +1442,14 @@ impl Agent {
             ));
         }
         // Before this step's tools run: what the model saw, and what is gone.
+        // A request with the raw history also shows what the managed context
+        // dropped.
         let left = self.verlauf().take_left_carriers();
-        self.tools.step_started(&left);
+        if ctx_messages.is_some() {
+            self.tools.step_started(&left);
+        } else {
+            self.tools.full_history_step_started(&left);
+        }
         self.report_complete_calls(on_event);
         on_event(self.context_snapshot_event(-1, "", Some(step)));
         // A listener may press stop on that usage (`--token-limit`): then no
@@ -1484,6 +1490,11 @@ impl Agent {
                 // dass die Antwort spurlos fehlt.
                 if let Some(text) = teiltext.filter(|t| !t.is_empty()) {
                     self.verlauf().add_assistant(Some(&text), &[]);
+                }
+                // Before the error: it ends the step for a consumer that
+                // counts model calls while the run goes on.
+                if !stream.sent {
+                    on_event(model_call_skipped(step));
                 }
                 on_event(AgentEvent::new(
                     ERROR,
@@ -1543,6 +1554,7 @@ impl Agent {
                     stream.model.as_ref(),
                     can_switch,
                     &messages,
+                    &mut stream.sent,
                     cancel,
                     on_event,
                 )
@@ -1675,7 +1687,17 @@ impl Agent {
             wiederholt |= stand.wiederholung_zaehlen(name, args, &result);
             // Anfang UND Ende behalten: bei Test- und Build-Ausgaben steht das
             // Entscheidende am Schluss.
-            let result = kuerze_mitte(&result, TRUNCATE_LIMIT);
+            let full = result;
+            let result = kuerze_mitte(&full, TRUNCATE_LIMIT);
+            // Text added behind a note (a hook's feedback) can push it into the
+            // part that is left out.
+            let carrier = carrier.and_then(|c| {
+                if c.survives(&full, &result) {
+                    return Some(c.id);
+                }
+                self.tools.carrier_cut(c.id);
+                None
+            });
             on_event(
                 AgentEvent::new(
                     TOOL_RESULT,
@@ -1727,7 +1749,7 @@ impl Agent {
                 );
             }
             let args = aufruf.args.clone();
-            let call = || track_carrier(|| tools.call(&aufruf.name, args));
+            let call = || track_call(|| tools.call(&aufruf.name, args));
             let started = Instant::now();
             let (result, carrier) = if parallel {
                 // Preserve the worker's elapsed time without exposing its
@@ -1774,11 +1796,15 @@ impl Agent {
     /// retried with a growing gap (at most [`CONNECT_PAUSE_MAX`]) until the total
     /// time since the first such error is used up. Every pause reports a
     /// `structured` event with `kind` [`CONNECT_RETRY`].
+    ///
+    /// `sent` becomes `true` with the first request; a stop while waiting for
+    /// the gate leaves it as it is.
     fn stream_with_retry<F: FnMut(AgentEvent)>(
         &self,
         model: &dyn Llm,
         can_switch: bool,
         messages: &[Value],
+        sent: &mut bool,
         cancel: Option<&Cancel>,
         on_event: &mut F,
     ) -> Result<ChunkStream, String> {
@@ -1847,6 +1873,7 @@ impl Agent {
                     return Err(last);
                 }
             }
+            *sent = true;
             match model.stream(messages, tools) {
                 Ok(s) => return Ok(s),
                 // Ein 401 oder 400 ist beim nächsten Versuch dasselbe — warten
@@ -2053,6 +2080,8 @@ struct StepStream {
     label: Option<String>,
     remaining: std::vec::IntoIter<(String, Arc<dyn Llm>)>,
     started: bool,
+    /// A request was handed to a model; otherwise the step is no model call.
+    sent: bool,
     disconnects: u32,
 }
 
@@ -2064,6 +2093,7 @@ impl StepStream {
             label: model.trace_label(),
             model,
             started: false,
+            sent: false,
             disconnects: 0,
         }
     }
@@ -2130,9 +2160,9 @@ impl Laufstand {
     }
 }
 
-/// Result text, raw error, duration, and the identity of a carrier result
-/// (see [`crate::tools::carrier_id`]).
-type ToolOutcome = (String, Option<String>, Duration, Option<CarrierId>);
+/// Result text, raw error, duration, and what a carrier result carries (see
+/// [`crate::tools::carrier_id`]).
+type ToolOutcome = (String, Option<String>, Duration, Option<Carrier>);
 
 /// Ein Tool-Aufruf des Modells, fertig zum Ausführen. Vom Tool-Call-Value
 /// bleibt nur die id (für das Pairing mit der `tool`-Nachricht).

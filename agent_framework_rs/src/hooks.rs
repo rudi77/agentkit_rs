@@ -122,6 +122,9 @@ struct Hook {
 /// is called after the last one, however they ended.
 pub(crate) type PostObserver = Arc<dyn Fn() -> Box<dyn FnOnce()> + Send + Sync>;
 
+/// Wraps a tool whose own changes to files the coding tools do not record.
+pub(crate) type ToolTracker = Arc<dyn Fn(ToolFn) -> ToolFn + Send + Sync>;
+
 enum Outcome {
     Ok,
     Block(String),
@@ -196,6 +199,10 @@ impl Hooks {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    pub(crate) fn has_post_tool(&self) -> bool {
+        !self.post.is_empty()
     }
 
     /// Wrap matching tool calls. Cancelling a pre-hook skips the tool.
@@ -304,10 +311,22 @@ impl Hooks {
 /// Hooks bound to the workspace they run in. The tool hooks of the coding
 /// tools know their workspace; the MCP hub, the agent's turns and the
 /// session events do not, so they carry it here.
-#[derive(Debug, Clone)]
+#[derive(Clone)]
 pub struct WorkspaceHooks {
     hooks: Arc<Hooks>,
     workspace: PathBuf,
+    /// Set by the coding tools these hooks come from, `None` without any.
+    observe: Option<(PostObserver, ToolTracker)>,
+}
+
+/// By hand: the observer is a closure.
+impl std::fmt::Debug for WorkspaceHooks {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("WorkspaceHooks")
+            .field("hooks", &self.hooks)
+            .field("workspace", &self.workspace)
+            .finish_non_exhaustive()
+    }
 }
 
 impl WorkspaceHooks {
@@ -315,7 +334,15 @@ impl WorkspaceHooks {
         WorkspaceHooks {
             hooks,
             workspace: workspace.to_path_buf(),
+            observe: None,
         }
+    }
+
+    /// Reports the `post_tool` hooks of every tool wrapped from here on, and
+    /// the running time of the tools themselves.
+    pub(crate) fn observed(mut self, observe: PostObserver, track: ToolTracker) -> Self {
+        self.observe = Some((observe, track));
+        self
     }
 
     /// The hooks of [`Hooks::from_env`], run in `workspace`.
@@ -334,7 +361,12 @@ impl WorkspaceHooks {
 
     /// [`Hooks::wrap`] in this workspace.
     pub fn wrap(&self, name: &str, inner: ToolFn, run: RunHandle) -> ToolFn {
-        self.hooks.wrap(name, inner, &self.workspace, run)
+        let (inner, observe) = match &self.observe {
+            Some((observe, track)) => (track(inner), Some(observe.clone())),
+            None => (inner, None),
+        };
+        self.hooks
+            .wrap_observed(name, inner, &self.workspace, run, observe)
     }
 
     /// Wrap tools added since the snapshot. MCP and graph registries can
