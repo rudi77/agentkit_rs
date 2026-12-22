@@ -480,7 +480,16 @@ mod tests {
         let tools = crate::CodingTools::new(ws.to_str().unwrap(), false);
         match check() {
             Err(e) => assert_eq!(tools.git_status("").unwrap_err(), e),
-            Ok(()) => assert!(tools.git_status("").unwrap().contains("main")),
+            Ok(()) => {
+                assert!(tools.git_status("").unwrap().contains("main"));
+                // The very child the tools use cannot write outside.
+                let outside = ws.with_extension("outside");
+                let _ = std::fs::remove_dir_all(&outside);
+                let mut git = tools.git_child(&ws).unwrap();
+                let done = git.args(["init", "-q"]).arg(&outside).output().unwrap();
+                assert!(!done.status.success(), "{done:?}");
+                assert!(!outside.exists());
+            }
         }
         let _ = std::fs::remove_dir_all(&ws);
     }
