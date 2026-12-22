@@ -422,11 +422,11 @@ pub(super) fn build_mcp_hub(args: &Args, connect_all: bool) -> Arc<McpHub> {
     Arc::new(hub)
 }
 
-/// Stellt den Agenten zusammen: voller Coding-Agent (echter LLM) oder schlanker
-/// Demo-Agent. Der `hub` (MCP) wird hereingereicht, damit der One-shot ihn EINMAL baut
-/// und über JSON-Retries hinweg wiederverwendet (kein Reconnect je Versuch).
-/// `approve` ersetzt die Rückfrage auf stdin — für `mcp-serve` und `acp`, wo
-/// stdin dem Protokoll gehört. `None` = die gewohnte Frage im Terminal.
+/// Builds the agent: the full coding agent (real LLM) or the slim demo agent.
+/// The `hub` (MCP) is passed in, so that a one-shot run builds it ONCE and uses
+/// it again for its JSON retries (no reconnect per attempt). `approve` replaces
+/// the question on stdin, for `mcp-serve` and `acp`, where stdin belongs to the
+/// protocol. `None` = the usual question in the terminal.
 ///
 /// A knowledge graph that cannot be opened ends the process; a server that is
 /// already answering uses [`try_build_agent`].
@@ -924,8 +924,8 @@ pub(super) fn resolve_graph(args: &mut Args, interaktiv: bool) {
     args.graph_owner_key = wahl.and_then(|w| w.owner_key);
 }
 
-/// Ohne Feature `graph` gibt es nichts zu entscheiden; `--graph` meldet
-/// [`try_frontend_tools`], `--no-graph` ist dann einfach wahr.
+/// Without the feature `graph` there is nothing to decide: [`try_frontend_tools`]
+/// reports `--graph`, and `--no-graph` simply holds.
 #[cfg(not(feature = "graph"))]
 pub(super) fn resolve_graph(_args: &mut Args, _interaktiv: bool) {}
 

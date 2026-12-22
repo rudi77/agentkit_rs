@@ -11,7 +11,7 @@ use crate::model::{ExecutorKind, WorkItemStatus, WorkProject};
 use crate::store::WorkStore;
 
 use super::display::{
-    executor_kind_str, git_item_display, project_status_str, verification_policy_str,
+    executor_kind_str, git_item_display, joined, project_status_str, verification_policy_str,
     write_printable,
 };
 use super::flags::{dir_override_of, parse_flags_checked, parse_format, workspace_of};
@@ -79,7 +79,7 @@ pub(super) fn cmd_list(args: &[String], out: &mut dyn Write, err: &mut dyn Write
                 let _ = writeln!(
                     text,
                     "{}\t{}\t{}",
-                    p.id,
+                    printable_line(&p.id),
                     project_status_str(p.status),
                     printable_line(&p.title)
                 );
@@ -193,16 +193,17 @@ pub(super) fn cmd_items(args: &[String], out: &mut dyn Write, err: &mut dyn Writ
                         Some(c) => format!(" [GIT: {branch} @ {c}]"),
                         None => format!(" [GIT: {branch}]"),
                     })
+                    .map(|marker| printable_line(&marker))
                     .unwrap_or_default();
                 let deps = if it.dependencies.is_empty() {
                     "-".to_string()
                 } else {
-                    it.dependencies.join(",")
+                    joined(&it.dependencies, ",")
                 };
                 let _ = writeln!(
                     text,
                     "{}\t{}\t{}\t{}\t{}\t{}/{}\t{}{blocked}{executor}{git}",
-                    it.id,
+                    printable_line(&it.id),
                     it.status,
                     it.priority,
                     printable_line(&it.title),

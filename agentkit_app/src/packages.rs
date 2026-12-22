@@ -828,9 +828,13 @@ pub fn list(root: &Path, kind: Kind) -> String {
                 .index()
                 .into_iter()
                 .map(|s| {
-                    format!("{}  {}", s.name, first_sentence(&s.description))
-                        .trim_end()
-                        .to_string()
+                    format!(
+                        "{}  {}",
+                        agentkit::printable_line(&s.name),
+                        first_sentence(&s.description)
+                    )
+                    .trim_end()
+                    .to_string()
                 })
                 .collect()
         }
@@ -870,10 +874,11 @@ fn plugin_line(dir: &Path, name: &str, state: &str) -> String {
     ]
     .into_iter()
     .filter(|(_, v)| !v.is_empty())
-    .map(|(k, v)| format!("{k}: {}", v.join(", ")))
+    .map(|(k, v)| format!("{k}: {}", agentkit::printable_line(&v.join(", "))))
     .collect();
     format!(
-        "{name} {} [{state}]  {}\n    {}",
+        "{} {} [{state}]  {}\n    {}",
+        agentkit::printable_line(name),
         agentkit::printable_line(field("version")),
         first_sentence(field("description")),
         inhalt.join(" · ")

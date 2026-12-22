@@ -2,7 +2,7 @@
 
 use std::io::Write;
 
-use agentkit::{ExitCode, OutputFormat};
+use agentkit::{printable_line, ExitCode, OutputFormat};
 use serde_json::json;
 
 use crate::store::{WorkStore, JOURNAL_FILE};
@@ -76,7 +76,7 @@ pub(super) fn cmd_migrate(args: &[String], out: &mut dyn Write, err: &mut dyn Wr
                     report
                         .from
                         .iter()
-                        .map(|v| format!("'{v}'"))
+                        .map(|v| format!("'{}'", printable_line(v)))
                         .collect::<Vec<_>>()
                         .join(", "),
                     report.to,

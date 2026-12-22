@@ -4,7 +4,7 @@ use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use agentkit::{ApproveFn, ExitCode, Llm, OutputFormat};
+use agentkit::{printable_line, ApproveFn, ExitCode, Llm, OutputFormat};
 
 use crate::control::CONTROL_FILE;
 use crate::error::WorkError;
@@ -15,6 +15,7 @@ use crate::recovery;
 use crate::runner::{run_to_completion, RunOutcome, RunnerConfig, WorkProgress};
 use crate::store::{WorkStore, JOURNAL_FILE, LOCK_FILE, MIGRATION_BACKUP_PATTERN};
 
+use super::display::indented;
 use super::project::{
     latest_run_id, project_dir, report_work_error, start_first_run, warn_workspace_mismatch,
     work_root,
@@ -194,6 +195,7 @@ fn open_run<'a>(
     // A canceled run is final (`work cancel`); running it again would only
     // end in a misleading `blocked`.
     if snapshot.runs.get(&run_id).map(|r| r.status) == Some(RunStatus::Canceled) {
+        let run_id = printable_line(&run_id);
         let _ = writeln!(
             err,
             "[ERROR] Run '{run_id}' of project '{project_id}' was canceled and cannot be resumed."
@@ -273,7 +275,7 @@ fn require_git_repository(
             err,
             "[FEHLER] Projekt '{project_id}' verlangt Git-Isolation, aber Workspace \
              '{}' liegt in keinem Git-Repository.",
-            project.workspace
+            printable_line(&project.workspace)
         );
         return Err(ExitCode::GeneralError);
     }
@@ -303,6 +305,7 @@ fn restore_base_branch(run: &OpenRun<'_>, err: &mut dyn Write) -> Result<(), Exi
         // Item-Branches, dem die Provenance sie zuordnet. Deshalb hier ein
         // harter Abbruch statt eines automatischen Wechsels.
         recovery::GitBranchRecovery::DirtyWorkingTree { current, base } => {
+            let base = printable_line(&base);
             let _ = writeln!(
                 err,
                 "[FEHLER] Repository steht auf Item-Branch '{current}' mit uncommitteten \
@@ -315,6 +318,7 @@ fn restore_base_branch(run: &OpenRun<'_>, err: &mut dyn Write) -> Result<(), Exi
             return Err(ExitCode::GeneralError);
         }
         recovery::GitBranchRecovery::ForeignBranch { current, base } => {
+            let base = printable_line(&base);
             let _ = writeln!(
                 err,
                 "[WARNUNG] Repository steht auf Branch '{current}', nicht auf dem \
@@ -330,6 +334,7 @@ fn restore_base_branch(run: &OpenRun<'_>, err: &mut dyn Write) -> Result<(), Exi
             );
         }
         recovery::GitBranchRecovery::RestoreFailed { from, to, error } => {
+            let (to, error) = (printable_line(&to), indented(&error));
             let _ = writeln!(
                 err,
                 "[FEHLER] Repository stand auf Item-Branch '{from}', der Zustand des \
