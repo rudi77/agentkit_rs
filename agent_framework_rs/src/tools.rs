@@ -90,6 +90,54 @@ pub struct ToolRegistry {
     /// Called when the agent's conversation is reset, rewound or compacted
     /// (see [`ToolRegistry::on_context_reset`]).
     context_resets: Vec<ContextReset>,
+    /// Tools whose results carry something the model must keep seeing
+    /// (see [`ToolRegistry::on_carrier_change`]).
+    carrier_changes: Vec<CarrierListener>,
+}
+
+/// Identity of a tool call whose result carries something a tool must know the
+/// model still sees. Unique in the process; the provider's call id is not
+/// (some reuse ids), and a tool does not see it.
+pub(crate) type CarrierId = u64;
+
+/// What a listener of [`ToolRegistry::on_carrier_change`] learns.
+pub(crate) enum CarrierChange<'a> {
+    /// A new user turn starts.
+    UserTurn,
+    /// The model answered a request: it saw every carrier so far except
+    /// `left`, whose full results are no longer in the context.
+    Step { left: &'a [CarrierId] },
+}
+
+pub(crate) type CarrierListener = Arc<dyn Fn(CarrierChange) + Send + Sync>;
+
+thread_local! {
+    /// The agent's tool call running on this thread, and whether its result
+    /// carries something ([`carrier_id`]).
+    static CALL: std::cell::Cell<Option<(CarrierId, bool)>> = const { std::cell::Cell::new(None) };
+}
+
+/// For a tool inside a call of the agent: marks this call's result as a
+/// carrier and returns its identity. `None` outside of an agent's call, where
+/// nobody can tell when the result leaves.
+pub(crate) fn carrier_id() -> Option<CarrierId> {
+    CALL.with(|call| {
+        let (id, _) = call.get()?;
+        call.set(Some((id, true)));
+        Some(id)
+    })
+}
+
+/// Runs one tool call of the agent. The second value is the identity of the
+/// call if its result became a carrier.
+pub(crate) fn track_carrier<T>(call: impl FnOnce() -> T) -> (T, Option<CarrierId>) {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    // A tool may run a whole sub-agent on this thread: restore its state.
+    let outer = CALL.replace(Some((id, false)));
+    let result = call();
+    let carries = CALL.replace(outer).is_some_and(|(_, carries)| carries);
+    (result, carries.then_some(id))
 }
 
 /// A callback for [`ToolRegistry::on_context_reset`].
@@ -106,6 +154,29 @@ impl ToolRegistry {
     /// Clones of the registry share the callbacks.
     pub fn on_context_reset(&mut self, f: ContextReset) {
         self.context_resets.push(f);
+    }
+
+    /// Registers `f` for tools that attach something to a result
+    /// ([`carrier_id`]) and must know when the model saw it, and when it left
+    /// the context while the conversation goes on. A reset, rewind or
+    /// compaction by the agent is reported through
+    /// [`ToolRegistry::on_context_reset`] instead.
+    pub(crate) fn on_carrier_change(&mut self, f: CarrierListener) {
+        self.carrier_changes.push(f);
+    }
+
+    /// Runs the callbacks of [`ToolRegistry::on_carrier_change`].
+    pub(crate) fn user_turn_started(&self) {
+        for f in &self.carrier_changes {
+            f(CarrierChange::UserTurn);
+        }
+    }
+
+    /// Runs the callbacks of [`ToolRegistry::on_carrier_change`].
+    pub(crate) fn step_started(&self, left: &[CarrierId]) {
+        for f in &self.carrier_changes {
+            f(CarrierChange::Step { left });
+        }
     }
 
     /// Runs the callbacks of [`ToolRegistry::on_context_reset`].
@@ -253,6 +324,7 @@ impl ToolRegistry {
             skill_dirs: self.skill_dirs.clone(),
             role_dirs: self.role_dirs.clone(),
             context_resets: self.context_resets.clone(),
+            carrier_changes: self.carrier_changes.clone(),
         };
         for (name, f) in &self.fns {
             let blocked = match self.effect(name) {

@@ -17,6 +17,7 @@
 use crate::context::{ManagedContext, RenderError};
 use crate::llm::{Llm, Usage};
 use crate::memory::{ShortTermMemory, ABGEBROCHEN_ERGEBNIS};
+use crate::tools::CarrierId;
 use serde_json::{json, Value};
 
 use super::{to_assistant_dict, COMPACT_KEEP_LAST};
@@ -65,16 +66,23 @@ impl Verlauf<'_> {
         }
     }
 
-    /// Hängt das Ergebnis des Tool-Aufrufs `id` an.
-    pub(super) fn add_tool_result(&mut self, id: &str, name: &str, result: &str) {
+    /// Appends the result of the tool call `id`. `carrier`: it carries
+    /// something a tool must know the model still sees.
+    pub(super) fn add_tool_result(
+        &mut self,
+        id: &str,
+        name: &str,
+        result: &str,
+        carrier: Option<CarrierId>,
+    ) {
         self.memory
             .add(json!({"role": "tool", "tool_call_id": id, "content": result}));
         #[cfg(feature = "ctxman")]
         if let Some(ctx) = self.context {
-            ctx.add_tool_result(id, name, result);
+            ctx.add_tracked_result(id, name, result, carrier);
         }
         #[cfg(not(feature = "ctxman"))]
-        let _ = name;
+        let _ = (name, carrier);
     }
 
     /// Gibt jedem dieser (wegen eines Abbruchs nie ausgeführten) Tool-Aufrufe ein
@@ -85,7 +93,7 @@ impl Verlauf<'_> {
         for tc in tool_calls {
             let id = tc["id"].as_str().unwrap_or("");
             let name = tc["function"]["name"].as_str().unwrap_or("");
-            self.add_tool_result(id, name, ABGEBROCHEN_ERGEBNIS);
+            self.add_tool_result(id, name, ABGEBROCHEN_ERGEBNIS, None);
         }
     }
 
@@ -108,6 +116,16 @@ impl Verlauf<'_> {
         #[cfg(feature = "ctxman")]
         if let Some(ctx) = self.context {
             return ctx.take_events();
+        }
+        Vec::new()
+    }
+
+    /// The carriers whose full result the managed context no longer shows,
+    /// since the last call. Empty without a managed context.
+    pub(super) fn take_left_carriers(&self) -> Vec<CarrierId> {
+        #[cfg(feature = "ctxman")]
+        if let Some(ctx) = self.context {
+            return ctx.take_left_carriers();
         }
         Vec::new()
     }
