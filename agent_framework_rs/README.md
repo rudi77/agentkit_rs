@@ -161,7 +161,7 @@ sonst:
   `powershell`, jeweils mit `-NoProfile -NonInteractive`. Kein Python-Pendant.
 - **Timeout and cancellation end the whole process tree, on Windows too.** On Unix the child's
   process group gets SIGKILL. On Windows a foreground command runs in the same kind of Job
-  Object as a background shell (`src/coding/shells/lifeline.rs`), so closing the job ends every
+  Object as a background shell (`src/child_process.rs`), so closing the job ends every
   descendant, including one whose parent already exited, and so does a forced exit of agentkit.
   A command that ends regularly releases its job first: a server it left running stays alive.
   If the job cannot be set up, `taskkill /T /F` ends the tree as before; when that fails, the
@@ -853,7 +853,7 @@ sonst:
   The table is shared by all clones of `CodingTools` (a sub-agent can poll its parent's
   server); when the last clone is dropped, still-running shells are killed. A hard
   `process::exit` (second Ctrl-C, `--timeout` watchdog) skips that, so each shell's tree is
-  also tied to a lifeline (`src/coding/shells/lifeline.rs`) that the operating system closes
+  also tied to a lifeline (`src/child_process.rs`) that the operating system closes
   on any exit: a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` on Windows (it also
   catches grandchildren whose parent already exited, which `taskkill /T` misses); on Unix a
   guard process that starts first, leads the process group the shell joins, ignores catchable

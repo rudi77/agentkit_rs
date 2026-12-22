@@ -39,6 +39,7 @@
 mod resource;
 
 use crate::agent::{stopped, Agent, Cancel, RunHandle};
+use crate::child_process;
 use crate::coding::ApproveFn;
 use crate::jsonrpc::{self, Peer, RpcError};
 use crate::memory::truncate;
@@ -300,14 +301,7 @@ impl Session {
     fn shut_down(&self) {
         self.peer.close();
         let mut child = self.child.lock().unwrap_or_else(|p| p.into_inner());
-        let deadline = std::time::Instant::now() + SHUTDOWN_GRACE;
-        while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        if !matches!(child.try_wait(), Ok(Some(_))) {
-            let _ = child.kill();
-            let _ = child.wait();
-        }
+        child_process::shut_down(&mut child, None, SHUTDOWN_GRACE);
     }
 
     /// The process exited, or the reader saw the end of its stdout. Checks
