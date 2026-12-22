@@ -306,6 +306,36 @@ impl Layout {
         self.episode_paths.get(id).map(String::as_str)
     }
 
+    /// Takes the paths of `ids` from the disk where the document lies at
+    /// another path of the same directory. The computed one is off when a
+    /// document was recorded while a quarantined one reserved its name, and
+    /// the reservation has ended since.
+    fn follow_disk<'a>(&mut self, root: &Path, ids: impl IntoIterator<Item = &'a EntityId>) {
+        let holds = |path: &Path, id: &EntityId| {
+            load_file(root, path).is_ok_and(|ops| {
+                ops.iter()
+                    .any(|op| matches!(op, GraphOp::Entity(e) if &e.id == id))
+            })
+        };
+        for id in ids {
+            let Some(path) = self.entity_paths.get_mut(id) else {
+                continue;
+            };
+            if holds(&root.join(&*path), id) {
+                continue;
+            }
+            let dir = dir_of(path);
+            let mut files = Vec::new();
+            // Best effort: without a document the computed path stays.
+            let _ = collect_md_files(&root.join(&dir), &mut files);
+            files.sort();
+            let found = files.iter().find(|file| holds(file, id));
+            if let Some(name) = found.and_then(|file| file.file_name()) {
+                *path = format!("{dir}/{}", name.to_string_lossy());
+            }
+        }
+    }
+
     /// Für `doc::render_entity` — Titel und bundle-absoluter Pfad (`/working/…`).
     pub fn refs(&self) -> &BTreeMap<EntityId, doc::EntityRef> {
         &self.refs
@@ -650,7 +680,7 @@ pub fn commit(
 ) -> Result<(), GraphError> {
     pruefe_schreibbare_struktur(root)?;
     let reserved = reserved_paths(root);
-    let layout_old = Layout::with_reserved(previous, &reserved);
+    let mut layout_old = Layout::with_reserved(previous, &reserved);
     let layout_next = Layout::with_reserved(next, &reserved);
     let (mut touched_entities, touched_episodes) = touched_ids(ops);
 
@@ -673,6 +703,7 @@ pub fn commit(
         .filter(|id| !touched_entities.contains(id))
         .collect();
     touched_entities.extend(verdraengt.iter().cloned());
+    layout_old.follow_disk(root, &touched_entities);
 
     // A document at a new path must not overwrite the user's own file.
     let entity_moves = touched_entities
@@ -831,6 +862,17 @@ pub fn rewrite(root: &Path, previous: &GraphIndex, index: &GraphIndex) -> Result
     let reserved = reserved_paths(root);
     let layout = Layout::with_reserved(index, &reserved);
     let orphans = find_orphans(root, &layout)?;
+    // Before the documents change: the index files of the scopes that go name
+    // them by their paths on disk.
+    let mut layout_old = Layout::with_reserved(previous, &reserved);
+    let kept_dirs = target_dirs(&layout);
+    let leaving: Vec<EntityId> = layout_old
+        .entity_paths
+        .iter()
+        .filter(|(_, path)| !kept_dirs.contains(&dir_of(path)))
+        .map(|(id, _)| id.clone())
+        .collect();
+    layout_old.follow_disk(root, &leaving);
 
     let mut entity_ids: Vec<&EntityId> = layout.entity_paths.keys().collect();
     entity_ids.sort_by_key(|id| id_order(id));
@@ -849,7 +891,6 @@ pub fn rewrite(root: &Path, previous: &GraphIndex, index: &GraphIndex) -> Result
         std::fs::remove_file(&path)
             .map_err(|e| GraphError::Io(format!("{}: {e}", path.display())))?;
     }
-    let layout_old = Layout::with_reserved(previous, &reserved);
     remove_stale_indexes(root, previous, &layout_old, &layout)
 }
 

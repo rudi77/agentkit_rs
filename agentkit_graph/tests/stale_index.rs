@@ -86,6 +86,79 @@ fn promoting_the_last_claim_of_a_scope_removes_its_index() {
     assert!(bundle.exists("canonical/workspace-ws/index.md"));
 }
 
+/// A claim about `Foo`, recorded while its first document was in quarantine: it
+/// lies in `foo-e<n>.md`. The quarantined document is deleted afterwards, so
+/// the name `foo.md` is free again.
+fn learn_during_a_quarantine(bundle: &Bundle, access: &GraphAccess) -> String {
+    learn_about(&GraphStore::open(&bundle.0).unwrap(), access, "Foo");
+    let document = bundle.0.join("working/session-run-1/foo.md");
+    let broken = document.with_extension("md.broken");
+    std::fs::rename(&document, &broken).unwrap();
+    let claim = learn_about(&GraphStore::open(&bundle.0).unwrap(), access, "Foo");
+    assert!(!document.exists());
+    assert!(bundle
+        .read("working/session-run-1/index.md")
+        .contains("foo-e"));
+    std::fs::remove_file(broken).unwrap();
+    claim
+}
+
+#[test]
+fn forgetting_a_claim_recorded_during_a_quarantine_removes_the_index() {
+    let bundle = Bundle::new("quarantine_forget");
+    let access = GraphAccess::session("tester", "ws", "run-1");
+    let claim = learn_during_a_quarantine(&bundle, &access);
+
+    forget(&GraphStore::open(&bundle.0).unwrap(), &claim);
+
+    assert!(!bundle.exists("working/session-run-1/index.md"));
+    assert!(!bundle.read("working/index.md").contains("session-run-1"));
+}
+
+/// Promotion moves the document. The one with the suffix is the old copy and
+/// goes with the index.
+#[test]
+fn promoting_a_claim_recorded_during_a_quarantine_removes_the_index() {
+    let bundle = Bundle::new("quarantine_promote");
+    let access = GraphAccess::session("tester", "ws", "run-1");
+    let claim_id = learn_during_a_quarantine(&bundle, &access);
+
+    GraphStore::open(&bundle.0)
+        .unwrap()
+        .submit(
+            GraphWriteCommand::PromoteClaim {
+                claim_id: claim_id.clone(),
+            },
+            &access,
+        )
+        .unwrap();
+
+    let left: Vec<_> = std::fs::read_dir(bundle.0.join("working/session-run-1"))
+        .unwrap()
+        .flatten()
+        .map(|entry| entry.file_name())
+        .collect();
+    assert!(left.is_empty(), "{left:?}");
+    assert!(bundle
+        .read("canonical/workspace-ws/foo.md")
+        .contains(&claim_id));
+}
+
+/// The user's own lines keep the index also after a quarantine.
+#[test]
+fn an_index_changed_by_the_user_stays_after_a_quarantine() {
+    let bundle = Bundle::new("quarantine_own");
+    let access = GraphAccess::session("tester", "ws", "run-1");
+    let claim = learn_during_a_quarantine(&bundle, &access);
+    let index = "working/session-run-1/index.md";
+    let text = bundle.read(index) + "\nCheck the VPN first.\n";
+    std::fs::write(bundle.0.join(index), &text).unwrap();
+
+    forget(&GraphStore::open(&bundle.0).unwrap(), &claim);
+
+    assert_eq!(bundle.read(index), text);
+}
+
 #[test]
 fn pruning_a_scope_removes_its_log_and_episode_index() {
     let bundle = Bundle::new("prune");
