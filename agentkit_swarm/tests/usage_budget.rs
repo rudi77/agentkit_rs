@@ -524,3 +524,93 @@ fn a_proposal_with_quorum_survives_a_usage_limit_in_the_vote_window() {
     }
     assert!(started.elapsed() < Duration::from_secs(20));
 }
+
+/// #488: a swarm of four where two approve, the third stays silent and the
+/// vote window is far longer than the test. `first` is the author's first
+/// step; its proposal has the given ID.
+fn run_quorum_in_an_open_vote_window(
+    first: Option<Vec<Chunk>>,
+    proposal_id: &str,
+    configure: impl FnOnce(SwarmBuilder) -> SwarmBuilder,
+) -> SwarmResult {
+    let plain = |turns| member(turns, ToolRegistry::new(), RunHandle::new()).1;
+    let vote = json!({"proposal_id": proposal_id, "approve": true}).to_string();
+    let approve = || {
+        plain(vec![
+            vec![Chunk::tool(0, "v", "swarm_vote", &vote)],
+            vec![Chunk::text("voted")],
+        ])
+    };
+    let mut author: Vec<_> = first.into_iter().collect();
+    author.push(vec![Chunk::tool(
+        0,
+        "p",
+        "swarm_propose",
+        r#"{"proposal":"the result"}"#,
+    )]);
+    author.push(vec![Chunk::text("proposed")]);
+    let builder = SwarmBuilder::new("open-window")
+        .agent("a", plain(author))
+        .agent("b", approve())
+        .agent("c", approve())
+        .agent("d", plain(vec![vec![Chunk::text("no opinion")]]))
+        .connect_bidirectional("a", "b")
+        .connect_bidirectional("a", "c")
+        .connect_bidirectional("a", "d")
+        .completion(CompletionPolicy::Consensus {
+            required_approvals: 2,
+        })
+        .vote_window(Duration::from_secs(60));
+    let handle = configure(builder).build().unwrap().start().unwrap();
+    handle.send_initial("a", "Propose.").unwrap();
+    let started = Instant::now();
+    let result = handle.join();
+    assert!(started.elapsed() < Duration::from_secs(20));
+    result
+}
+
+fn assert_consensus_of_two(result: &SwarmResult) {
+    match &result.reason {
+        CompletionReason::Consensus {
+            proposal,
+            approvals,
+        } => assert_eq!((proposal.content.as_str(), *approvals), ("the result", 2)),
+        other => panic!("expected consensus, got {other:?}"),
+    }
+    assert!(result.proposals[0].accepted);
+}
+
+#[test]
+fn a_proposal_with_quorum_survives_the_message_limit_in_the_vote_window() {
+    // The initial task uses the whole budget, so this send is refused.
+    let refused = vec![Chunk::tool(
+        0,
+        "s",
+        "swarm_send",
+        r#"{"to":"b","content":"over budget"}"#,
+    )];
+    let result = run_quorum_in_an_open_vote_window(Some(refused), "msg-3", |b| b.max_messages(1));
+    assert_consensus_of_two(&result);
+    assert_eq!(result.messages_sent, 1);
+}
+
+#[test]
+fn a_proposal_with_quorum_survives_the_idle_limit_in_the_vote_window() {
+    let result = run_quorum_in_an_open_vote_window(None, "msg-2", |b| {
+        b.max_idle(Duration::from_millis(500))
+    });
+    assert_consensus_of_two(&result);
+}
+
+#[test]
+fn a_proposal_without_quorum_still_ends_at_the_idle_limit() {
+    let result = run_quorum_in_an_open_vote_window(None, "msg-2", |b| {
+        b.completion(CompletionPolicy::Consensus {
+            required_approvals: 3,
+        })
+        .max_idle(Duration::from_millis(500))
+    });
+    assert_eq!(result.reason, CompletionReason::Idle);
+    assert!(!result.proposals[0].accepted);
+    assert_eq!(result.proposals[0].approvals.len(), 2);
+}

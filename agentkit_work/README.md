@@ -430,7 +430,9 @@ integration items the runtime creates, not the items of a rejected plan (`Cancel
 `--max-items N` allows a plan of N items; with `--max-items 0` the planner still runs, may create
 nothing and the run ends blocked. The work tools and the CLI check it: `work_add_item` refuses with
 a soft error once the run has reached the limit, and an `--items` file (`create`, `add-items`) that
-would exceed it is refused as a whole before any entry is created. The store itself
+would exceed it is refused as a whole before any entry is created. `create` validates the file
+before it creates the project: a missing or invalid file, or one beyond the limit, leaves no
+project behind. The store itself
 (`WorkStore::submit`) does not check it; it accepts what it is given. The scheduler no longer
 pauses a run because of its item count: a run exactly at its limit executes its items. Before, it
 paused with `BudgetExceeded` as soon as the count reached the limit, so a project created with
@@ -481,7 +483,10 @@ pub enum VerificationPolicy {
   regulärer fachlicher Fehlschlag behandelt (`attempt_count` steigt, `FailureKind::VerificationFailure`).
   Its own time limit (`VERIFY_COMMAND_TIMEOUT_SECS`, `runner.rs`) guards against a command that
   hangs. When the command ends, is stopped or times out, everything it started ends with it, so a
-  check cannot leave a background process behind (a Job Object on Windows, a process group on Unix).
+  check cannot leave a background process behind (a Job Object on Windows, a process group on Unix;
+  on Unix a process that leaves the group is not covered). A command that is still there two seconds
+  after it was ended stops the run with an error, because it may still change the workspace. The
+  item stays in `awaiting_verification`, and the next `work run` releases it for a new attempt.
   It inherits stdin; only a terminal is not passed on under Unix.
 - **`IndependentAgent`** (Phase 5b) — nach einem erfolgreichen Versuch legt die Laufzeit AUTOMATISCH
   ein eigenes Prüf-Item an (`runner::spawn_review_item`): Kind `Review`, hohe Priorität (kommt beim
@@ -975,7 +980,11 @@ attempt is journaled as failed with the reason (`FailureKind::CommitFailure`), i
 coordinator stops the run before it releases the item, so a free worker does not start the next
 attempt. The changes stay uncommitted in the item's worktree, and the next attempt continues on
 them instead of starting clean. They are kept for that one attempt: if it fails or is interrupted
-before its own commit, the rollback discards them. If the worktree is not on the item branch, the
+before its own commit, the rollback discards them. An attempt that delivers nothing but
+leaves them exactly as it found them does not use them up: they stay for the attempt after it. That
+covers a stop, a used-up budget, an executor error, a conflict between predecessors and a crash.
+The runtime compares a fingerprint of the worktree (branch, commit and the tree of all files a
+commit would record), taken before the agent starts. If the worktree is not on the item branch, the
 next attempt creates it anew; the error names the worktree, so that its content can be saved first.
 
 One check decides whether the work of an attempt is on the item branch (`delivery::check`), and
@@ -984,7 +993,11 @@ commit and again after the synchronous checks, the recovery for every verificati
 an attempt that is already approved, `work approve`, and the `work_verdict` of an independent
 review. A journaled commit must exist and be in the item branch. Without a journaled commit the
 worktree must be on the item branch with nothing left to commit; for an item that waits for
-`HumanApproval` or `IndependentAgent` the worktree may be gone. The check has three results:
+`HumanApproval` or `IndependentAgent` the worktree may be gone. The runner also requires that the
+synchronous checks leave every commit on the item branch that was there before them. This includes
+the commits of earlier attempts, so a retry that changes nothing itself is not completed without
+them. A check that rejects, is stopped or cannot run is held to the same rule: a lost commit stops
+the run with its ID instead of starting a retry on the shortened branch. The check has three results:
 
 - **The work is there:** the item continues.
 - **The work is missing**, for example with a journal of an older version that recorded the success
@@ -1337,7 +1350,8 @@ script:
   or Ctrl-C dismisses an unanswered shell prompt and prevents the command from running. If the
   prompt was for a verification command set by an agent, the runner interrupts the attempt so
   the item cannot complete without its check.
-- **Running verification commands.** A stop ends the command and its child processes. The runner
+- **Running verification commands.** A stop ends the command and its child processes. If the
+  command is still there two seconds later, the run ends with an error that says so. The runner
   records no verdict, regardless of the exit code. After a pause or Ctrl-C the item waits until
   the next `work run` releases it for a new attempt. The stopped attempt does not count against
   `max_attempts`. A cancel permanently cancels the item.
