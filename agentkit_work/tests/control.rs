@@ -13,9 +13,9 @@ use agentkit::{new_cancel, AgentEvent, Cancel, Chunk, EventData, ExitCode, Llm};
 use agentkit_work::control::{runner_listening, CONTROL_FILE};
 use agentkit_work::{
     dispatch_with_io, run_to_completion, AgentExecutor, AgentWorkPackage, AttemptStatus,
-    CompletionReason, ExecutorKind, LlmBuilder, ProjectStatus, RunStatus, RunnerConfig,
-    VerificationPolicy, WorkBudget, WorkCliDeps, WorkEvent, WorkItem, WorkItemKind, WorkItemStatus,
-    WorkProgress, WorkProject, WorkRun, WorkStore, WorkSubmission, WorkToolCtx,
+    CodingAgentExecutor, CompletionReason, ExecutorKind, LlmBuilder, ProjectStatus, RunStatus,
+    RunnerConfig, VerificationPolicy, WorkBudget, WorkCliDeps, WorkEvent, WorkItem, WorkItemKind,
+    WorkItemStatus, WorkProgress, WorkProject, WorkRun, WorkStore, WorkSubmission, WorkToolCtx,
 };
 use serde_json::json;
 
@@ -508,6 +508,143 @@ fn item_agent_cannot_write_a_request() {
     std::fs::remove_dir_all(&ws).ok();
 }
 
+// ------------------------------------------------- wall-time budget (#392)
+
+/// Streams text without end, slowly. Only a stop ends a turn on it.
+struct EndlessLlm;
+
+impl Llm for EndlessLlm {
+    fn complete(
+        &self,
+        _: &[serde_json::Value],
+        _: Option<&[serde_json::Value]>,
+    ) -> Result<agentkit::Message, String> {
+        Err("not used".to_string())
+    }
+
+    fn stream(
+        &self,
+        _: &[serde_json::Value],
+        _: Option<&[serde_json::Value]>,
+    ) -> Result<Box<dyn Iterator<Item = Result<Chunk, String>> + Send>, String> {
+        // Bounded, so a missing stop fails the test instead of hanging it.
+        Ok(Box::new((0..600).map(|_| {
+            std::thread::sleep(Duration::from_millis(100));
+            Ok(Chunk::text("."))
+        })))
+    }
+}
+
+/// Project `demo` with a run that starts now and has `wall_secs` seconds.
+fn open_with_wall_time(root: &Path, wall_secs: u64) -> Arc<WorkStore> {
+    let store = open_demo(root);
+    start_second_run(
+        &store,
+        WorkBudget {
+            max_wall_time_secs: Some(wall_secs),
+            max_parallel_agents: 2,
+            ..WorkBudget::default()
+        },
+    );
+    store
+}
+
+#[test]
+fn wall_time_stops_a_running_single_agent_attempt_and_the_run_stays_resumable() {
+    let root = tmp_dir("wall_agent");
+    let store = open_with_wall_time(&root, 2);
+    add_reader(&store, "W-3", 3, VerificationPolicy::None);
+    let cancel = new_cancel();
+    let executor = CodingAgentExecutor {
+        llm: Arc::new(EndlessLlm),
+        approve: Arc::new(|_: &str| true),
+        extra_tools: None,
+        cancel: cancel.clone(),
+        dry_run: false,
+        shell_timeout: 30,
+        project_instructions: false,
+        system_extra: None,
+        agent_setup: None,
+        protect_paths: Vec::new(),
+        allow_read: Vec::new(),
+        strategy: agentkit::RunStrategy::default(),
+    };
+
+    let started = Instant::now();
+    let outcome =
+        run_to_completion(&store, "R-2", &executor, &cfg(&root), &cancel, &mut |_| {}).unwrap();
+
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert_eq!(outcome.reason, CompletionReason::BudgetExceeded);
+    let state = store.snapshot();
+    assert_eq!(state.runs["R-2"].status, RunStatus::Paused);
+    let attempt = state.attempts.values().next().expect("one attempt");
+    assert_eq!(attempt.status, AttemptStatus::Interrupted);
+    let reason = &attempt.failure.as_ref().unwrap().message;
+    assert!(reason.contains("max_wall_time_secs"), "{reason}");
+    assert_eq!(state.items["W-3"].status, WorkItemStatus::Pending);
+    assert_eq!(state.items["W-3"].attempt_count, 0);
+
+    // With a higher budget the same run goes on and finishes.
+    store
+        .submit(WorkEvent::BudgetUpdated {
+            budget: WorkBudget {
+                max_wall_time_secs: Some(3600),
+                ..WorkBudget::default()
+            },
+            at_ms: 0,
+        })
+        .unwrap();
+    let outcome = run_to_completion(
+        &store,
+        "R-2",
+        &Succeeding,
+        &cfg(&root),
+        &new_cancel(),
+        &mut |_| {},
+    )
+    .unwrap();
+    assert_eq!(outcome.reason, CompletionReason::AllItemsDone);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn wall_time_stops_a_running_verification_command() {
+    let root = tmp_dir("wall_command");
+    let store = open_with_wall_time(&root, 2);
+    let command = if cfg!(windows) {
+        "ping -n 60 127.0.0.1"
+    } else {
+        "sleep 60"
+    };
+    add_reader(
+        &store,
+        "W-3",
+        3,
+        VerificationPolicy::AutomatedTests {
+            command: command.to_string(),
+        },
+    );
+
+    let started = Instant::now();
+    let outcome = run_to_completion(
+        &store,
+        "R-2",
+        &Succeeding,
+        &cfg(&root),
+        &new_cancel(),
+        &mut |_| {},
+    )
+    .unwrap();
+
+    assert!(started.elapsed() < Duration::from_secs(30));
+    assert_eq!(outcome.reason, CompletionReason::BudgetExceeded);
+    let state = store.snapshot();
+    assert_eq!(state.items["W-3"].attempt_count, 0);
+    assert_eq!(state.attempts["A-1"].verification, None);
+    let _ = std::fs::remove_dir_all(&root);
+}
+
 // ------------------------------------------------- stops after a hard error
 
 /// Starts run `R-2`, now, with `budget`.
@@ -628,4 +765,110 @@ fn a_request_after_a_hard_error_still_stops_the_other_attempts() {
         assert_eq!(store.snapshot().items["W-4"].attempt_count, 0);
         let _ = std::fs::remove_dir_all(&root);
     }
+}
+
+/// The wall time ends the attempts that still run after a hard error, too.
+#[test]
+fn wall_time_after_a_hard_error_still_stops_the_other_attempts() {
+    let root = tmp_dir("wall_after_error");
+    let store = open_with_wall_time(&root, 3);
+    add_reader(&store, "W-3", 3, not_startable());
+    add_reader(&store, "W-4", 4, VerificationPolicy::None);
+    let cancel = new_cancel();
+    let executor = AfterFirstEnded {
+        cancel: cancel.clone(),
+        then: || {},
+        stopped: Mutex::new(false),
+    };
+
+    let result = run_to_completion(&store, "R-2", &executor, &cfg(&root), &cancel, &mut |_| {});
+
+    let err = result.err().expect("the hard error is the result");
+    assert!(err.to_string().contains("agentkit-work-no-such-command"));
+    assert!(*executor.stopped.lock().unwrap());
+    let state = store.snapshot();
+    assert_eq!(state.items["W-4"].attempt_count, 0);
+    let mut attempts = state.attempts.values();
+    let stopped = attempts.find(|a| a.work_item_id == "W-4").unwrap();
+    let reason = &stopped.failure.as_ref().unwrap().message;
+    assert!(reason.contains("max_wall_time_secs"), "{reason}");
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+/// Works until the stop, then ends with `answer`.
+struct EndsWith {
+    cancel: Cancel,
+    answer: Result<String, String>,
+}
+
+impl AgentExecutor for EndsWith {
+    fn execute(
+        &self,
+        _: &AgentWorkPackage,
+        _: WorkToolCtx,
+        _: Arc<WorkStore>,
+        _: &mut dyn FnMut(&AgentEvent),
+    ) -> Result<String, String> {
+        let deadline = Instant::now() + Duration::from_secs(20);
+        while !self.cancel.load(Ordering::SeqCst) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        self.answer.clone()
+    }
+}
+
+/// The agent does not always report a stop as one: a retry backoff ends with
+/// "(keine Antwort)", the last allowed step with "(max_steps erreicht)".
+#[test]
+fn a_stop_never_costs_an_attempt_whatever_the_agent_ends_with() {
+    for answer in [
+        Ok("(keine Antwort)"),
+        Ok("(max_steps erreicht)"),
+        Ok(""),
+        Err("connection closed"),
+    ] {
+        let root = tmp_dir("wall_sentinel");
+        let store = open_with_wall_time(&root, 1);
+        add_reader(&store, "W-3", 3, VerificationPolicy::None);
+        let cancel = new_cancel();
+        let executor = EndsWith {
+            cancel: cancel.clone(),
+            answer: answer.map(str::to_string).map_err(str::to_string),
+        };
+
+        let outcome =
+            run_to_completion(&store, "R-2", &executor, &cfg(&root), &cancel, &mut |_| {}).unwrap();
+
+        assert_eq!(outcome.reason, CompletionReason::BudgetExceeded);
+        let state = store.snapshot();
+        assert_eq!(state.items["W-3"].attempt_count, 0, "{answer:?}");
+        let attempt = state.attempts.values().next().unwrap();
+        assert_eq!(attempt.status, AttemptStatus::Interrupted, "{answer:?}");
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}
+
+/// A result that arrives after the deadline is kept, but no check starts for
+/// it any more: this command would end the run with an error.
+#[test]
+fn no_verification_command_starts_after_the_wall_time() {
+    let root = tmp_dir("wall_first_check");
+    let store = open_with_wall_time(&root, 1);
+    add_reader(&store, "W-3", 3, not_startable());
+    let cancel = new_cancel();
+    let executor = EndsWith {
+        cancel: cancel.clone(),
+        answer: Ok("done".to_string()),
+    };
+
+    let outcome =
+        run_to_completion(&store, "R-2", &executor, &cfg(&root), &cancel, &mut |_| {}).unwrap();
+
+    assert_eq!(outcome.reason, CompletionReason::BudgetExceeded);
+    let state = store.snapshot();
+    assert_eq!(
+        state.items["W-3"].status,
+        WorkItemStatus::AwaitingVerification
+    );
+    let _ = std::fs::remove_dir_all(&root);
 }
