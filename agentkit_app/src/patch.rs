@@ -12,7 +12,9 @@
 use std::collections::BTreeSet;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Command, Stdio};
+#[cfg(all(test, unix))]
+use std::process::Command;
+use std::process::Stdio;
 
 /// Ordner, die ohne Git-Index weder kopiert noch verglichen werden: Rauschen
 /// (Build-Ausgaben, Abhängigkeiten), das niemand im Patch sehen will.
@@ -225,7 +227,7 @@ fn read_file(path: &Path) -> io::Result<PatchFile> {
 /// Dateien, die Git im Workspace kennt oder nicht ignoriert. `None`, wenn der
 /// Workspace in keinem Repo liegt (oder `git` fehlt).
 fn git_files(ws: &Path) -> Option<BTreeSet<String>> {
-    let out = Command::new("git")
+    let out = agentkit::git_command()
         .arg("-C")
         .arg(ws)
         .args(["ls-files", "-co", "--exclude-standard", "-z"])
@@ -250,7 +252,7 @@ fn git_ignored(ws: &Path, paths: &[String]) -> BTreeSet<String> {
     if paths.is_empty() {
         return BTreeSet::new();
     }
-    let Ok(mut child) = Command::new("git")
+    let Ok(mut child) = agentkit::git_command()
         .arg("-C")
         .arg(ws)
         .args(["check-ignore", "--stdin", "-z"])

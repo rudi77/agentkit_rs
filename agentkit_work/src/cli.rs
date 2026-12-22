@@ -22,7 +22,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -644,7 +643,7 @@ fn unique_project_id(root: &Path, title: &str) -> String {
 /// kein `git` installiert, …): nicht jedes Vorhaben liegt in einem
 /// Git-Repository, das ist kein Fehler.
 fn git_head(workspace: &str) -> Option<String> {
-    let output = Command::new("git")
+    let output = agentkit::git_command()
         .args(["rev-parse", "HEAD"])
         .current_dir(workspace)
         .output()
