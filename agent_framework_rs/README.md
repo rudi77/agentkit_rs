@@ -290,7 +290,8 @@ sonst:
   gesetzt ist — echte Umgebung > `.env` > User-Config. Die `.env` gehört zum Projekt und
   darf deshalb zweierlei nicht (`load_dotenv` in `src/app.rs`): Variablen setzen, die
   Programme starten oder Rückfragen abschalten (`AGENTKIT_HOOKS`/`_ALLOW`/`_HOME`, `PATH`,
-  `LD_PRELOAD`, `BASH_ENV`, … — sie werden mit Hinweis übersprungen), und dem Key aus der
+  `LD_PRELOAD`, `BASH_ENV`, … — sie werden mit Hinweis übersprungen; likewise a value that
+  switches `AGENTKIT_SANDBOX` or `AGENTKIT_SANDBOX_NO_TCP` off), und dem Key aus der
   User-Config einen fremden Endpunkt unterschieben (kommt nur der Endpunkt aus der `.env`,
   wird der Config-Key nur für `localhost` ergänzt).
 - **Scriptbare interaktive Session (`--repl`) + mehrzeilige TUI-Eingabe.** Über die Python-Vorlage
@@ -840,7 +841,8 @@ sonst:
   so imports reflect changes on disk. A process guard also stops workers
   left behind after shutdown or forced exit.
   Use an absolute user configuration path. Language servers and any project
-  code they run are outside the shell write sandbox, even with `--sandbox`.
+  code they run are outside the shell sandbox: even with `--sandbox` they can
+  write anywhere, even with `--sandbox-no-tcp` they can use TCP.
 - **Background shells** (`src/coding/shells.rs`, opt-in, no Python counterpart). With
   `AGENTKIT_BACKGROUND_SHELLS=1` the coding tools add `shell_start` (a long-running command such
   as a dev server or watcher; returns `shell-N` at once), `shell_output` (running or exit code,
@@ -899,7 +901,7 @@ sonst:
   the `run_shell` and background-shell children (and the git children of the read-only
   tools) write only beneath the workspace, the
   `--add-dir` directories, a private temp directory (`TMPDIR`, mode 0700, one per process) and
-  `/dev/null`; reading and the network stay unrestricted, and ABI 3 does not handle mode, owner,
+  `/dev/null`; reading stays unrestricted, so does the network without the switch below, and ABI 3 does not handle mode, owner,
   timestamps or extended attributes. Each root is opened once (`O_PATH | O_NOFOLLOW`) when it
   becomes known and that handle is reused, so swapping a root for a link later changes nothing;
   the private temp directory is removed at exit (`atexit`). The rules are built in the parent and
@@ -911,6 +913,11 @@ sonst:
   sub-agents, swarm members and work items get it without a new `CodingAgentConfig` field.
   The `work` verification commands get the same limit (`sandbox::restrict_command`, writable:
   the item's workspace). Hooks, the TUI `!` command and MCP servers are not sandboxed.
+  `--sandbox-no-tcp` or `AGENTKIT_SANDBOX_NO_TCP=1` (#312) implies the sandbox and also denies the
+  same commands binding and connecting TCP sockets, `localhost` included. It needs Landlock ABI 4
+  (Linux 6.7), checked on its own: without it agentkit stops at start (exit 3) and never falls back
+  to the write sandbox alone. Not covered: UDP (ordinary DNS lookups work, DNS over TCP does not),
+  Unix sockets, other protocols and `listen` without a `bind`. agentkit's own connections (model, MCP over HTTP, `web_fetch`) are not affected, so there is no allow-list.
   `landlock` (and `libc`, already in its tree) are Linux-only target dependencies,
   so other builds pull nothing new.
 - **Native Anthropic connection** (`AnthropicLlm` in `src/llm/anthropic.rs`, `--provider
@@ -1171,7 +1178,8 @@ Zwei Ausnahmen bei der `.env`, weil sie zum Projekt gehört (auch zu einem fremd
 geklonten): Variablen, die Programme starten oder Rückfragen abschalten
 (`AGENTKIT_HOOKS`, `AGENTKIT_ALLOW`, `AGENTKIT_HOME`, `PATH`, `LD_PRELOAD`, `BASH_ENV`, …),
 werden von dort nicht übernommen — agentkit nennt sie beim Start; setze sie als echte
-Umgebungsvariable (Hooks auch per `--hooks`). Und steht in der `.env` nur ein Endpunkt
+Umgebungsvariable (Hooks auch per `--hooks`). A `.env` can switch the shell sandbox on
+(`AGENTKIT_SANDBOX=1`, `AGENTKIT_SANDBOX_NO_TCP=1`) but not off. Und steht in der `.env` nur ein Endpunkt
 (`OPENAI_BASE_URL` & Co.) ohne Key, ergänzt agentkit den Key aus der `config.json` nur für
 `localhost` — sonst den Key mit in die `.env` schreiben oder exportieren. Alle anderen
 Variablen der `.env` gelten wie bisher und werden an `run_shell` vererbt.

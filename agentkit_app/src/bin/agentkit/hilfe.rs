@@ -171,6 +171,9 @@ pub(super) fn cli_help_text() -> String {
            --sandbox             Linux only (Landlock, kernel 6.2+): shell commands may write\n  \
                                  only to the workspace, --add-dir dirs and a private temp\n  \
                                  dir. Exit 3 when the sandbox is unavailable\n  \
+           --sandbox-no-tcp      --sandbox (kernel 6.7+) and no TCP bind or connect for\n  \
+                                 these commands. UDP and Unix sockets stay open.\n  \
+                                 Exit 3 when unavailable\n  \
            --verify              vor der finalen Antwort einen ausgeführten Check verlangen\n  \
            --shell-timeout N     Timeout je run_shell-Befehl in Sekunden (Default: 120)\n  \
            --no-subagents        disable the 'task' tool and the 'swarm' tool (wins over\n  \

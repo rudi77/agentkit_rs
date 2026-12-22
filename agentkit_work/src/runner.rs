@@ -83,12 +83,10 @@ pub enum WorkProgress {
     /// Wird vom AUFRUFER nach `recovery::recover_all` gemeldet (siehe
     /// `run_to_completion`-Doku) — `run_to_completion` selbst erzeugt diese
     /// Meldung nicht, sie gehört zum gemeinsamen Vokabular für die CLI.
-    Recovered {
-        released: usize,
-    },
-    Checkpoint {
-        seq: u64,
-    },
+    Recovered { released: usize },
+    /// A checkpoint was written between attempts. Not after every attempt,
+    /// see `WorkStore::checkpoint_if_due`.
+    Checkpoint { seq: u64 },
     /// Hinweis, den der Nutzer sehen soll (z. B. fehlendes `work_submit`).
     Note(String),
     /// The run cannot finish without a person. Reported once per call of
@@ -555,8 +553,9 @@ pub fn run_to_completion(
                             // Wins over any stop reason, see `StopState`.
                             Err(e) => stop.fail(e),
                         }
-                        match store.checkpoint() {
-                            Ok(seq) => on_progress(WorkProgress::Checkpoint { seq }),
+                        match store.checkpoint_if_due() {
+                            Ok(Some(seq)) => on_progress(WorkProgress::Checkpoint { seq }),
+                            Ok(None) => {}
                             Err(e) => stop.fail(e),
                         }
                         break;
@@ -568,6 +567,8 @@ pub fn run_to_completion(
 
         // Ab hier läuft kein Versuch mehr — der Lauf endet oder steht.
         if let Some(e) = stop.error.take() {
+            // Best effort: the run ends here too, but `e` is what to report.
+            let _ = store.checkpoint();
             return Err(e);
         }
         match stop.reason {

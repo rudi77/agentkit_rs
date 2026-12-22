@@ -50,6 +50,8 @@ const SHELL_HINT: &str = "\n\nrun_shell nutzt bash.";
 /// - The `web_fetch` opt-in: web access is the user's decision.
 /// - Variables through which the shell, the loader, an interpreter or git load
 ///   a program or library at start.
+///
+/// The sandbox switches are refused by value, see [`parse_dotenv`].
 const DOTENV_GESPERRT: &[&str] = &[
     "AGENTKIT_HOOKS",
     "AGENTKIT_ALLOW",
@@ -95,6 +97,7 @@ fn dotenv_gesperrt(name: &str) -> bool {
 
 /// Zerlegt den Text einer `.env` in `(übernehmen, gesperrt)`. Reine Funktion —
 /// was davon wirklich gesetzt wird, entscheidet [`load_dotenv`] an der Umgebung.
+/// A sandbox switch counts as refused only with a value that turns it off.
 fn parse_dotenv(text: &str) -> (Vec<(String, String)>, Vec<String>) {
     let (mut setzen, mut gesperrt) = (Vec::new(), Vec::new());
     for line in text.lines() {
@@ -105,7 +108,7 @@ fn parse_dotenv(text: &str) -> (Vec<(String, String)>, Vec<String>) {
         if let Some((k, v)) = line.split_once('=') {
             let k = k.trim();
             let v = v.trim().trim_matches('"').trim_matches('\'');
-            if dotenv_gesperrt(k) {
+            if dotenv_gesperrt(k) || crate::sandbox::switches_off(k, v) {
                 gesperrt.push(k.to_string());
             } else {
                 setzen.push((k.to_string(), v.to_string()));
@@ -125,9 +128,9 @@ pub(crate) fn aus_dotenv(name: &str) -> bool {
     AUS_DOTENV.lock().unwrap().iter().any(|n| n == name)
 }
 
-/// Lädt eine `.env` aus dem aktuellen Verzeichnis — nur Variablen, die noch nicht
-/// gesetzt sind (wie die Python-CLI, ohne zusätzliche Abhängigkeit). Variablen
-/// aus [`DOTENV_GESPERRT`] werden übersprungen und einmal auf stderr genannt.
+/// Loads a `.env` from the current directory: only variables that are not set
+/// yet (like the Python CLI, without another dependency). What [`parse_dotenv`]
+/// refuses is skipped and named once on stderr.
 pub fn load_dotenv() {
     let Ok(text) = std::fs::read_to_string(".env") else {
         return;
@@ -147,10 +150,10 @@ pub fn load_dotenv() {
         .collect();
     if !gesperrt.is_empty() {
         eprintln!(
-            "[WARN] .env: {} nicht übernommen — diese Variablen können Programme \
-             starten oder Rückfragen abschalten und werden deshalb nicht aus dem \
-             Projektverzeichnis gelesen. Wenn du sie willst: als echte \
-             Umgebungsvariable setzen (Hooks auch per --hooks DATEI).",
+            "[WARN] .env: {} ignored. These settings can start programs, skip prompts, \
+             open web access or turn the shell sandbox off, so they are not read from \
+             the project directory. If you want them, set them as real environment \
+             variables (hooks also with --hooks FILE).",
             gesperrt.join(", ")
         );
     }
@@ -1670,6 +1673,24 @@ mod tests {
         let (setzen, gesperrt) = parse_dotenv("AGENTKIT_WEB_FETCH=1\nOTHER=1\n");
         assert_eq!(gesperrt, ["AGENTKIT_WEB_FETCH"]);
         assert_eq!(setzen, [("OTHER".to_string(), "1".to_string())]);
+    }
+
+    /// A project's `.env` cannot switch off a sandbox the user set in
+    /// `config.json`, but it can ask for one.
+    #[test]
+    fn dotenv_can_request_the_sandbox_but_not_switch_it_off() {
+        for name in ["AGENTKIT_SANDBOX", "AGENTKIT_SANDBOX_NO_TCP"] {
+            for off in ["0", "false", "", "\"0\"", "yes"] {
+                let (set, refused) = parse_dotenv(&format!("{name}={off}\n"));
+                assert_eq!(refused, [name], "{off:?}");
+                assert!(set.is_empty(), "{off:?}");
+            }
+            for on in ["1", "true"] {
+                let (set, refused) = parse_dotenv(&format!("{name}={on}\n"));
+                assert_eq!(set, [(name.to_string(), on.to_string())]);
+                assert!(refused.is_empty());
+            }
+        }
     }
 
     /// #57: `allow` aus der Projekt-`AGENTS.md` gilt nur, wenn genau diese
