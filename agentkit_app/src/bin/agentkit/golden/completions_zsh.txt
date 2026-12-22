@@ -97,6 +97,7 @@ _agentkit() {
         '--token-limit[Abbruch ab N gemessenen Tokens]:n:'
         '--hooks[Hook-Datei (JSON)]:file:_files'
         '--sandbox[Linux only: shell commands write only to workspace, added dirs, temp dir]'
+        '--sandbox-no-tcp[Linux 6.7+: --sandbox plus no TCP bind or connect for shell commands]'
         '--max-context[Kontext-Limit (Tokens)]:n:'
         '--json-retries[JSON-Versuche]:n:'
         '--mcp-config[MCP-Config]:file:_files'

@@ -165,6 +165,9 @@ OPTIONEN:
   --sandbox             Linux only (Landlock, kernel 6.2+): shell commands may write
   only to the workspace, --add-dir dirs and a private temp
   dir. Exit 3 when the sandbox is unavailable
+  --sandbox-no-tcp      --sandbox (kernel 6.7+) and no TCP bind or connect for
+  these commands. UDP and Unix sockets stay open.
+  Exit 3 when unavailable
   --verify              vor der finalen Antwort einen ausgeführten Check verlangen
   --shell-timeout N     Timeout je run_shell-Befehl in Sekunden (Default: 120)
   --no-subagents        disable the 'task' tool and the 'swarm' tool (wins over
