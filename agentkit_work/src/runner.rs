@@ -1886,11 +1886,7 @@ fn execute_attempt(
 
     let mut steps: u32 = 0;
     let mut tool_calls: u32 = 0;
-    let mut usage = AttemptUsage::default();
-    // `complete()` calls (compaction, fact extraction), and how many of them
-    // also have a `token_usage` event.
-    let mut complete_calls: u64 = 0;
-    let mut metered_complete_calls: u64 = 0;
+    let mut usage = UsageCounter::default();
     let mut literal_cancel = false;
     let mut last_renew_ms = claim.claimed_at_ms;
     let mut lease_error: Option<WorkError> = None;
@@ -1901,23 +1897,10 @@ fn execute_attempt(
 
     let response = {
         let mut on_event = |ev: &AgentEvent| {
+            usage.observe(ev);
             match ev.etype {
                 agentkit::STEP => steps += 1,
                 agentkit::TOOL_CALL => tool_calls += 1,
-                agentkit::TOKEN_USAGE => {
-                    if let EventData::TokenUsage(u) = &ev.data {
-                        usage.add_call(u);
-                    }
-                }
-                agentkit::STRUCTURED => {
-                    if let EventData::Structured { kind, payload } = &ev.data {
-                        if kind == agentkit::MODEL_CALL {
-                            complete_calls += 1;
-                            metered_complete_calls +=
-                                u64::from(payload["usage_reported"] == serde_json::json!(true));
-                        }
-                    }
-                }
                 // A real stop emits CANCELLED without a root FINAL. Ignore
                 // phase and helper answers, which belong to other sources.
                 agentkit::FINAL if ev.source.is_empty() => {
@@ -1947,31 +1930,11 @@ fn execute_attempt(
         executor.execute(&pkg, ctx, store.clone(), &mut on_event)
     };
 
-    // The usage is journaled as soon as the agent ends, before anything else
-    // can fail (lease error, verification, the outcome itself): spent tokens
-    // count against the budget whatever the outcome, also those of a failed
-    // or interrupted attempt. A step is at least one streamed model call, so
-    // a provider that reports no usage still counts its calls. A `complete()`
-    // call belongs to no step and is counted on its own; its `token_usage`
-    // must not fill in for a step.
-    let streamed_calls = usage.model_calls.saturating_sub(metered_complete_calls);
-    usage.model_calls = complete_calls + streamed_calls.max(u64::from(steps));
-    usage.tool_calls = u64::from(tool_calls);
-    if !usage.is_empty() {
-        let recorded = store.submit(WorkEvent::AttemptUsageRecorded {
-            attempt: attempt_id.clone(),
-            usage,
-            at_ms: now_ms(),
-        });
-        // Accounting must not cost the outcome: a failed write is reported,
-        // and the attempt is still recorded.
-        if let Err(e) = recorded {
-            on_progress(WorkProgress::Note(format!(
-                "Item '{item_id}': usage of attempt '{attempt_id}' not journaled ({e}); \
-                 it does not count against the budget."
-            )));
-        }
-    }
+    // Journaled as soon as the agent ends, before anything else can fail
+    // (lease error, verification, the outcome itself): spent tokens count
+    // against the budget whatever the outcome, also those of a failed or
+    // interrupted attempt.
+    journal_usage(store, item_id, attempt_id, usage.finish(), on_progress);
 
     // Ein Fehler beim Lease-Verlängern darf nicht stillschweigend verschwinden
     // — er hätte den Versuch aber auch nicht abbrechen dürfen (das Modell
@@ -1995,6 +1958,57 @@ fn execute_attempt(
         steps,
         tool_calls,
     })
+}
+
+/// Sums the usage of one agent run (the author's or a peer reviewer's) from
+/// its events, helpers included.
+#[derive(Default)]
+struct UsageCounter {
+    usage: AttemptUsage,
+    model_calls: agentkit::ModelCallCount,
+}
+
+impl UsageCounter {
+    fn observe(&mut self, event: &AgentEvent) {
+        self.model_calls.observe(event);
+        match &event.data {
+            EventData::TokenUsage(usage) => self.usage.add_tokens(usage),
+            EventData::ToolCall { .. } => self.usage.tool_calls += 1,
+            _ => {}
+        }
+    }
+
+    fn finish(self) -> AttemptUsage {
+        AttemptUsage {
+            model_calls: self.model_calls.calls(0),
+            ..self.usage
+        }
+    }
+}
+
+/// Adds `usage` to what the journal holds for the attempt. Accounting must
+/// not cost the outcome: a failed write is reported, and the attempt goes on.
+fn journal_usage(
+    store: &WorkStore,
+    item_id: &str,
+    attempt_id: &str,
+    usage: AttemptUsage,
+    on_progress: &mut dyn FnMut(WorkProgress),
+) {
+    if usage.is_empty() {
+        return;
+    }
+    let recorded = store.submit(WorkEvent::AttemptUsageRecorded {
+        attempt: attempt_id.to_string(),
+        usage,
+        at_ms: now_ms(),
+    });
+    if let Err(e) = recorded {
+        on_progress(WorkProgress::Note(format!(
+            "Item '{item_id}': usage of attempt '{attempt_id}' not journaled ({e}); \
+             it does not count against the budget."
+        )));
+    }
 }
 
 /// The artifact directory of an attempt, as its `work_artifact` tool gets it
@@ -2580,7 +2594,7 @@ fn run_sync_check(
 ///
 /// The reviewer's events reach `on_progress` as `WorkProgress::Agent` of the
 /// attempt, with the source `peer-review`, so trace and `--steps` show them
-/// apart from the author's.
+/// apart from the author's. The review's usage is added to the attempt's.
 fn run_peer_review(
     store: &Arc<WorkStore>,
     meta: &AttemptOutcomeMeta<'_>,
@@ -2601,7 +2615,9 @@ fn run_peer_review(
     // Same reading as for the author's attempt (`execute_attempt`): a root
     // FINAL "(abgebrochen)" is a literal model answer, not a stop.
     let mut literal_cancel = false;
+    let mut usage = UsageCounter::default();
     let mut on_event = |ev: &AgentEvent| {
+        usage.observe(ev);
         if ev.etype == agentkit::FINAL && ev.source.is_empty() {
             literal_cancel = ev.text() == Some("(abgebrochen)");
         }
@@ -2619,7 +2635,16 @@ fn run_peer_review(
             },
         });
     };
-    let answer = executor.peer_review(&req, &mut on_event).map_err(|e| {
+    let answer = executor.peer_review(&req, &mut on_event);
+    // Counts against the budget whatever the verdict, also without one.
+    journal_usage(
+        store,
+        &meta.item_id,
+        &meta.attempt_id,
+        usage.finish(),
+        on_progress,
+    );
+    let answer = answer.map_err(|e| {
         WorkError::Invalid(format!(
             "peer review of item '{}' could not run: {e}",
             meta.item_id

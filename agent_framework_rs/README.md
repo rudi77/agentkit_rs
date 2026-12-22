@@ -964,7 +964,8 @@ sonst:
   two runs is reported by the next run. Every such call also emits a `structured` event of
   `kind` `model_call` (`events::MODEL_CALL`, payload `{"usage_reported": bool}`), with or
   without usage, so a consumer can count the calls of a provider that reports none
-  (agentkit-work's `max_model_calls` does). The `token_usage` event carries no model: with `--ctx-compaction-model`, the compaction model's
+  (`events::ModelCallCount`, used for agentkit-work's `max_model_calls`). A step that was
+  stopped before its model call was sent emits `model_call_skipped` (`{"step": n}`). The `token_usage` event carries no model: with `--ctx-compaction-model`, the compaction model's
   tokens are summed with the agent model's, and `--usage-file` names only the agent
   model.
 - **Tool and run timing** (Rust only). `AgentEvent::duration_ms` is an optional

@@ -219,22 +219,24 @@ since [#284](https://github.com/rudi77/agentkit_rs/issues/284) the optional `max
 `max_model_calls` and `max_tool_calls` (`create`/`budget --max-tokens N --max-model-calls N
 --max-tool-calls N`; a journal without them reads as "no limit").
 
-- **What counts.** The runner sums the `token_usage` events of each attempt — one event per model
-  call, streamed or `complete()` (compaction, fact extraction) — and counts its `tool_call`
-  events, whatever their `source`. The executor runs every strategy on an event bus, so the events
-  of helper agents (`task` tool) reach the runner and count too. `max_tokens` counts input plus
-  output tokens; cached input tokens count in full, because they are part of `input_tokens`. A
-  provider that reports no usage still counts its model calls, though no tokens: a streamed call is
-  one `token_usage` event, but at least one per agent step, and every `complete()` call is counted
-  from its `model_call` record, which the agent emits with or without usage.
-- **Where it is kept.** An attempt's usage (tokens, model calls, tool calls) is journaled once, as
-  `AttemptUsageRecorded` as soon as its agent ends, before the lease check, the verification and
-  the outcome, and only when it is not zero. A separate event instead of new fields on
-  `AttemptFinished`: that event is written in several places (recovery, verification,
-  integration) that have no usage, and only after a verification that can take long. Failed and
-  interrupted attempts count: their tokens were spent. If writing the usage fails, the run notes
-  it and still records the outcome. An attempt whose process died while its agent was still
-  working counts nothing — its usage was never journaled.
+- **What counts.** The runner sums the tokens of each attempt from the `token_usage` events and counts
+  its `tool_call` events, whatever their `source`. The executor runs every strategy on an event bus,
+  so the events of helper agents (`task` tool) reach the runner and count too, and so do those of
+  every peer review. `max_tokens` counts input plus output tokens; cached input tokens count in full,
+  because they are part of `input_tokens`.
+- **Model calls** (`agentkit::ModelCallCount`). A streamed call is one `token_usage` event, but at
+  least one per agent step. A `complete()` call (compaction, fact extraction) is counted from its
+  `model_call` record. So a provider that reports no usage, and emits no `token_usage`, still counts
+  its calls, though no tokens. A step that was stopped before its request went out counts nothing.
+- **Where it is kept.** The usage (tokens, model calls, tool calls) is journaled as
+  `AttemptUsageRecorded`: once as soon as the attempt's agent ends, before the lease check, the
+  verification and the outcome, and once after every peer review, whatever its verdict, also when it
+  was stopped or failed. The entries of an attempt add up, zero is not written, and a review can use
+  up the budget. A separate event instead of new fields on `AttemptFinished`: that event is written in
+  several places (recovery, verification, integration) that have no usage, and only after a
+  verification that can take long. Failed and interrupted attempts count: their tokens were spent. If
+  writing the usage fails, the run notes it and still records the outcome. An attempt whose process
+  died while its agent was still working counts nothing: its usage was never journaled.
 - **Per project, checked between attempts.** The limits count all attempts of the project
   (`WorkState::usage_totals`) and are checked in `scheduler::decide` right after the wall time,
   before an item is chosen: `used >= limit` pauses the run with `BudgetExceeded`, like the wall

@@ -316,3 +316,46 @@ mod ctxman {
         std::fs::remove_dir_all(&dir).ok();
     }
 }
+
+/// A stop during a compaction prevents the request of the step that had
+/// already begun: only the compaction is a model call.
+#[test]
+fn a_step_stopped_before_its_request_is_no_model_call() {
+    let llm = Arc::new(FakeLlm::new(vec![vec![Chunk::text("not sent")]]));
+    let mut agent = Agent::builder(llm.clone())
+        .strategy(Strategy::Plain)
+        .system("sys")
+        .build();
+    for i in 0..10 {
+        agent.memory.add_user(&format!("question {i}"));
+    }
+    assert!(agent.compact_now(None));
+    let cancel = agentkit::new_cancel();
+    let mut count = agentkit::ModelCallCount::default();
+    agent.run_cb("go", Some(&cancel), |ev: AgentEvent| {
+        count.observe(&ev);
+        if matches!(&ev.data, EventData::Structured { kind, .. } if kind == agentkit::MODEL_CALL) {
+            cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+    });
+    assert_eq!((llm.complete_calls(), llm.calls()), (1, 0));
+    assert_eq!(count.calls(0), 1);
+}
+
+/// A compaction with usage followed by a stream without: the usage of the
+/// one must not stand in for the step of the other.
+#[test]
+fn a_metered_compaction_and_an_unmetered_stream_are_two_calls() {
+    let llm = FakeLlm::new(vec![vec![Chunk::text("ok")]]).with_complete_usage(COMPACTION);
+    let mut agent = Agent::builder(Arc::new(llm))
+        .strategy(Strategy::Plain)
+        .system("sys")
+        .build();
+    for i in 0..10 {
+        agent.memory.add_user(&format!("question {i}"));
+    }
+    assert!(agent.compact_now(None));
+    let mut count = agentkit::ModelCallCount::default();
+    agent.run_cb("go", None, |ev: AgentEvent| count.observe(&ev));
+    assert_eq!(count.calls(0), 2);
+}

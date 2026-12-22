@@ -113,13 +113,13 @@ impl Verlauf<'_> {
     }
 
     /// The managed context's compaction and fact-extraction calls since the
-    /// last call, `None` for one without reported usage. Empty without a
-    /// managed context.
+    /// last call, `None` for one without a usage entry of its own. Empty
+    /// without a managed context.
     pub(super) fn take_ctx_calls(&self) -> Vec<Option<Usage>> {
         #[cfg(feature = "ctxman")]
         if let Some(ctx) = self.context {
             let mut calls: Vec<Option<Usage>> = ctx.take_usage().into_iter().map(Some).collect();
-            calls.resize(calls.len() + ctx.take_calls_without_usage(), None);
+            calls.resize(calls.len().max(ctx.take_call_count()), None);
             return calls;
         }
         Vec::new()

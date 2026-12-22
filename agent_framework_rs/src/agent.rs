@@ -792,9 +792,15 @@ pub struct Agent {
     pub(crate) prompt_images: crate::PromptImages,
 }
 
+/// The record of a step that ends before its model call was sent.
+fn model_call_skipped(step: usize) -> AgentEvent {
+    AgentEvent::structured(MODEL_CALL_SKIPPED, json!({ "step": step }), -1, "")
+}
+
 /// Wraps the model for a compaction of `memory` and records every
 /// `complete()` call made through it with its usage, so the agent can emit it
-/// as `model_call` and `token_usage`. Streams pass through: their usage already arrives in chunks.
+/// as `model_call` and `token_usage`. Streams pass through: their usage
+/// already arrives in chunks.
 struct UsageMeter<'a> {
     llm: &'a dyn Llm,
     seen: Mutex<Vec<Option<Usage>>>,
@@ -1350,6 +1356,7 @@ impl Agent {
                         error: format!("ctxman-Render fehlgeschlagen: {e}"),
                     },
                 ));
+                on_event(model_call_skipped(step));
                 return Err(KEINE_ANTWORT.to_string());
             }
         };
@@ -1372,6 +1379,7 @@ impl Agent {
         // A listener may press stop on that usage (`--token-limit`): then no
         // further billable request goes out.
         if stopped(cancel) {
+            on_event(model_call_skipped(step));
             return Err(self.abbrechen("before the model call".into(), &[], on_event));
         }
 
