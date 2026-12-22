@@ -1773,7 +1773,9 @@ trying to start the URL as a program.
 The client does not support the legacy HTTP+SSE transport (`"type": "sse"`),
 the optional server-to-client `GET` stream, resuming a broken event stream
 (`Last-Event-ID`) or OAuth. Header values are sent as written (no
-environment expansion) and never printed. A URL server answers each request as one
+environment expansion) and never printed. `Mcp-Session-Id` and `MCP-Protocol-Version`
+belong to the transport: configured values are not sent, and agentkit warns about them
+at the start. A URL server answers each request as one
 JSON body or as an event stream. The client answers server requests on both
 transports the same way: `ping` with `{}`, every other request with `-32601` ("Method
 not found"); notifications are dropped. Over HTTP the answer to a request inside an
