@@ -111,7 +111,8 @@ pub use planning::{Plan, PlanningOutput, PlanningStep, Step};
 pub use coding::extract_pdf_text;
 pub use coding::{
     coding_system, purge_checkpoints, purge_workspace_checkpoints, without_nested_instructions,
-    ApproveFn, CodingTools, Guardrails, CODING_TOKEN_BUDGET, HELPER_TOKEN_BUDGET, READ_ONLY_TOOLS,
+    ApprovalRequest, ApproveFn, CodingTools, Guardrails, CODING_TOKEN_BUDGET, HELPER_TOKEN_BUDGET,
+    READ_ONLY_TOOLS,
 };
 
 // Skills
@@ -119,7 +120,8 @@ pub use skills::{body_after_frontmatter, parse_frontmatter, SkillInfo, Skills, S
 
 // Custom slash commands of REPL and TUI
 pub use prompt_commands::{
-    drop_shadowed, find_prompt_command, plan_reply_to, printable_line, PromptCommand,
+    drop_shadowed, find_prompt_command, plan_reply_to, printable_line, printable_text,
+    PromptCommand,
 };
 
 // Sub-Agent-Rollen + task-Tool (Claude-Code-Stil)
