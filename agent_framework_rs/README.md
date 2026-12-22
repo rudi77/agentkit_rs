@@ -164,8 +164,8 @@ sonst:
   Object as a background shell (`src/child_process.rs`), so closing the job ends every
   descendant, including one whose parent already exited, and so does a forced exit of agentkit.
   A command that ends regularly releases its job first: a server it left running stays alive.
-  If the job cannot be set up, `taskkill /T /F` ends the tree as before; when that fails, the
-  tool result and a warning to the user say that processes may still be running. No
+  If the job cannot be set up, `taskkill /T /F` ends the tree as before; when that fails, or when
+  the command is still there two seconds after the kill (on every system), the tool result and a warning to the user say that processes may still be running. No
   dependency for either.
 - **Suche überspringt mehr Ordner und ist abbrechbar.** Die Ignore-Liste von `glob_files`/`grep`
   enthält zusätzlich `target`, `.codegraph` und `.claude/worktrees` (Repo-Kopien paralleler
@@ -422,7 +422,7 @@ sonst:
   workspace's directory is not loaded; purge and orphan sweep find directories by it),
   an OS file lock (`File::try_lock`) keeps a second process out. Each entry stores a
   length + FNV-1a fingerprint of the file after the edit; files `post_tool` hooks rework afterwards are
-  recorded again. `/undo` of a stored entry
+  recorded again, whichever tool the hook belongs to (coding, MCP or graph tool). `/undo` of a stored entry
   refuses when the file changed since and removes the entry only after the restore
   worked. In memory nothing of that applies, the behaviour is unchanged. The in-memory
   stack stays the authority: the store follows its pushes, pops and trims, so the limits
@@ -873,8 +873,8 @@ sonst:
   the command `web_fetch <url>` (shell separators and `$<>` percent-encoded, so the approval
   path sees one command with the program `web_fetch`; a callback learns the asking tool and the
   plain URL from `ApprovalRequest::for_command`, which ACP uses to show a fetch instead of a
-  shell command; a shell program of the same name has the rule name `shell:web_fetch`, so
-  allowing one never allows the other), and is declared destructive, so
+  shell command; a shell program of the same name has the rule name `shell:web_fetch`, also in
+  the guardrail `allow`, so allowing one never allows the other), and is declared destructive, so
   `--dry-run` blocks it and read-only roles do not get it. SSRF guard: a custom ureq resolver
   drops every non-public address (loopback, private, link-local incl. cloud metadata, CGN,
   multicast, documentation and benchmark nets, IPv6 outside `2000::/3`, `2001::/23`,
@@ -1910,7 +1910,8 @@ approval is asked, since no local code runs. The bound (three new sessions witho
 successful call in between, so ended idle sessions do not add up), the fixed tool
 list and the cancel behaviour are those of a stdio restart; a run cancelled while the new session is negotiated sends no call. A stop
 during a call returns at once, as on stdio: the server gets `notifications/cancelled`
-and its late answer is dropped. While four stopped calls still wait for a server that does
+and its late answer is dropped. A call that hits its timeout sends the same notification
+with the reason `timeout`. While four stopped calls still wait for a server that does
 not answer, further calls to it are refused with an error. Any other
 HTTP error, also one that reaches a call in flight on the ended session, and a `404`
 without a session id, stays a plain error of that call. Redirects are still not

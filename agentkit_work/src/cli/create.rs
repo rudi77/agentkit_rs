@@ -7,9 +7,10 @@ use agentkit::{printable_line, ExitCode, OutputFormat};
 use serde::Deserialize;
 use serde_json::{json, Value};
 
+use crate::error::WorkError;
 use crate::event::WorkEvent;
 use crate::model::{
-    id_order, now_ms, ExecutorKind, ProjectStatus, RunStatus, VerificationPolicy, WorkBudget,
+    id_order, now_ms, slug, ExecutorKind, ProjectStatus, RunStatus, VerificationPolicy, WorkBudget,
     WorkItem, WorkItemKind, WorkItemStatus, WorkProject,
 };
 use crate::state::WorkState;
@@ -20,8 +21,8 @@ use super::flags::{
     apply_budget_flags, dir_override_of, parse_flags_checked, parse_format, workspace_of,
 };
 use super::project::{
-    canonical_or_raw, latest_run_id, open_project, report_work_error, start_first_run,
-    unique_project_id, work_root,
+    canonical_or_raw, first_run_started, latest_run_id, open_project, report_work_error,
+    reserve_project_dir, start_first_run, work_root,
 };
 
 const ITEM_KINDS_HELP: &str =
@@ -124,19 +125,8 @@ pub(super) fn cmd_create(args: &[String], out: &mut dyn Write, err: &mut dyn Wri
     }
 
     let root = work_root(&invoked_workspace, dir_override.as_deref());
-    let project_id = unique_project_id(&root, &title);
-    let dir = root.join(&project_id);
-
-    let store = match WorkStore::open(&dir) {
-        Ok(s) => s,
-        Err(e) => {
-            report_work_error(err, &e);
-            return ExitCode::GeneralError;
-        }
-    };
-
-    let project = WorkProject {
-        id: project_id.clone(),
+    let mut project = WorkProject {
+        id: slug(&title),
         title: title.clone(),
         objective: objective.clone(),
         workspace: workspace.clone(),
@@ -145,30 +135,66 @@ pub(super) fn cmd_create(args: &[String], out: &mut dyn Write, err: &mut dyn Wri
         budget,
         git_isolation,
     };
-    if let Err(e) = store.submit(WorkEvent::ProjectCreated { project }) {
+    // Everything is validated on a state in memory first. The ID is preliminary
+    // there: the items do not depend on it.
+    let preliminary = [
+        WorkEvent::ProjectCreated {
+            project: project.clone(),
+        },
+        first_run_started(&project.id, &workspace, git_isolation),
+    ];
+    let mut planned = WorkState::default();
+    let valid = preliminary
+        .iter()
+        .try_for_each(|event| planned.apply(event));
+    if let Err(e) = valid {
         report_work_error(err, &e);
         return ExitCode::GeneralError;
     }
 
-    if let Err(e) = start_first_run(&store, &project_id, &workspace, git_isolation) {
-        report_work_error(err, &e);
-        return ExitCode::GeneralError;
-    }
-
-    // Default-Policy für Items OHNE eigene 'verification'-Angabe: mit
-    // '--verify-command' automatisiert geprüft, sonst wie bisher `None`.
+    // For items without their own 'verification'.
     let default_policy = match flags.value(&["--verify-command"]) {
         Some(cmd) if !cmd.trim().is_empty() => VerificationPolicy::AutomatedTests {
             command: cmd.trim().to_string(),
         },
         _ => VerificationPolicy::None,
     };
+    let mut items = Vec::new();
     if let Some(items_path) = flags.value(&["--items"]) {
-        if let Err(msg) = load_items_file(&store, "R-1", &items_path, &default_policy) {
-            let _ = writeln!(err, "[FEHLER] {msg}");
-            return ExitCode::GeneralError;
+        match plan_items_file(
+            planned,
+            "R-1",
+            &items_path,
+            &default_policy,
+            "--max-items N",
+        ) {
+            Ok(planned_items) => items = planned_items,
+            Err(msg) => {
+                let _ = writeln!(err, "[ERROR] {msg}");
+                return ExitCode::GeneralError;
+            }
         }
     }
+
+    // Only now does the project directory come into being: a refused items file
+    // must not leave an empty project that takes the ID from the corrected call.
+    let written = reserve_project_dir(&root, &title).and_then(|(id, dir)| {
+        project.id = id.clone();
+        let store = WorkStore::open(&dir)?;
+        store.submit(WorkEvent::ProjectCreated { project })?;
+        // The directory can have created the workspace, so the revision is read
+        // (again) here.
+        start_first_run(&store, &id, &workspace, git_isolation)?;
+        submit_all(&store, items)?;
+        Ok((id, dir))
+    });
+    let (project_id, dir) = match written {
+        Ok(created) => created,
+        Err(e) => {
+            report_work_error(err, &e);
+            return ExitCode::GeneralError;
+        }
+    };
 
     match format {
         OutputFormat::Json => {
@@ -315,87 +341,81 @@ fn resolve_executor_kind(field: Option<ExecutorField>) -> Result<ExecutorKind, S
     }
 }
 
-/// Creates the items of an `--items` file in file order. `depends_on` may name
-/// items that already exist in the project and earlier entries of the same
-/// file. A forward reference names an ID that does not exist yet, so
+/// Plans the items of an `--items` file in file order on top of `planned` and
+/// returns their events; nothing is journaled. `depends_on` may name items that
+/// already exist in the project and earlier entries of the same file. A forward
+/// reference names an ID that does not exist yet, so
 /// [`WorkState::validate_dependencies`] refuses it, and a cycle is impossible
 /// by construction.
 ///
-/// The whole file is validated before the first item is journaled: every
-/// entry is applied to a copy of the state, and an invalid file adds nothing.
-/// Otherwise the corrected file would add the entries before the error a
-/// second time. The items are then journaled one by one, not as a
-/// transaction: a write error in between leaves the items written so far.
-fn load_items_file(
-    store: &WorkStore,
+/// The caller journals the events ([`submit_all`]) only when the whole file is
+/// valid. Otherwise the corrected file would add the entries before the error a
+/// second time. `raise_limit` is the command or flag that raises
+/// `max_work_items`, for the message about a file beyond it.
+fn plan_items_file(
+    mut planned: WorkState,
     run_id: &str,
     path: &str,
     default_policy: &VerificationPolicy,
-) -> Result<(), String> {
+    raise_limit: &str,
+) -> Result<Vec<WorkEvent>, String> {
     let text =
-        fs::read_to_string(path).map_err(|e| format!("Items-Datei '{path}' nicht lesbar: {e}"))?;
+        fs::read_to_string(path).map_err(|e| format!("cannot read items file '{path}': {e}"))?;
     let entries: Vec<ItemFileEntry> = serde_json::from_str(&text)
-        .map_err(|e| format!("Items-Datei '{path}' ist kein gültiges JSON: {e}"))?;
+        .map_err(|e| format!("items file '{path}' is not valid JSON: {e}"))?;
 
     // Checked for the whole file before the first item: a file that does not
     // fit adds nothing, instead of leaving half of its plan behind.
     let adding = u32::try_from(entries.len()).unwrap_or(u32::MAX);
-    if let Some((max, count)) = store.snapshot().item_limit_exceeded(run_id, adding) {
+    if let Some((max, count)) = planned.item_limit_exceeded(run_id, adding) {
         return Err(format!(
             "Items file '{path}' has {adding} item(s), but max_work_items ({max}) allows only \
              {} more in run '{run_id}' (it has {count} planned items); nothing was added. Raise the limit with \
-             'agentkit work budget <project-id> --max-items N'.",
+             '{raise_limit}'.",
             max.saturating_sub(count)
         ));
     }
 
-    let max_attempts_default = store
-        .snapshot()
+    let max_attempts_default = planned
         .project
         .as_ref()
         .map(|p| p.budget.max_attempts_per_item)
         .unwrap_or_else(|| WorkBudget::default().max_attempts_per_item);
 
-    let mut planned = WorkState::clone(&store.snapshot());
     let mut events = Vec::with_capacity(entries.len());
     for (idx, entry) in entries.into_iter().enumerate() {
         let position = idx + 1;
         let title = entry.title.trim();
         if title.is_empty() {
-            return Err(format!(
-                "Item Position {position}: title darf nicht leer sein"
-            ));
+            return Err(format!("Item Position {position}: title must not be empty"));
         }
         let title = title.to_string();
         let description = entry.description.trim();
         if description.is_empty() {
             return Err(format!(
-                "Item Position {position} ('{title}'): description darf nicht leer sein"
+                "Item Position {position} ('{title}'): description must not be empty"
             ));
         }
         let description = description.to_string();
         let Some(kind) = parse_item_kind(&entry.kind) else {
             return Err(format!(
-                "Item Position {position} ('{title}'): unbekannte kind '{}' — erlaubt sind: {ITEM_KINDS_HELP}",
+                "Item Position {position} ('{title}'): unknown kind '{}'; allowed: {ITEM_KINDS_HELP}",
                 entry.kind
             ));
         };
-        // 'integration' ist der Laufzeit vorbehalten (Phase 7, automatisches
-        // Merge-Item) — `parse_item_kind` deserialisiert generisch gegen jede
-        // `WorkItemKind`-Variante, ITEM_KINDS_HELP listet den Wert deshalb
-        // bewusst nicht, aber ohne diese zweite Prüfung könnte eine
-        // `--items`-Datei ihn trotzdem angeben.
+        // `parse_item_kind` accepts every `WorkItemKind`, also the one of the
+        // automatic merge item, which ITEM_KINDS_HELP leaves out on purpose.
         if kind == WorkItemKind::Integration {
             return Err(format!(
-                "Item Position {position} ('{title}'): kind 'integration' ist der Laufzeit \
-                 vorbehalten (siehe README-Abschnitt 'Git-Isolation') und kann nicht manuell \
-                 angelegt werden — erlaubt sind: {ITEM_KINDS_HELP}"
+                "Item Position {position} ('{title}'): kind 'integration' is reserved for \
+                 the runtime (README section 'Git-Isolation') and cannot be created by hand; \
+                 allowed: {ITEM_KINDS_HELP}"
             ));
         }
         let priority = entry.priority.unwrap_or(5);
         if priority > 9 {
             return Err(format!(
-                "Item Position {position} ('{title}'): priority muss zwischen 0 und 9 liegen, war {priority}"
+                "Item Position {position} ('{title}'): priority must be between 0 and 9, was {priority}"
             ));
         }
         let verification_policy =
@@ -422,8 +442,8 @@ fn load_items_file(
             dependencies: entry.depends_on,
             acceptance_criteria: entry.acceptance_criteria,
             verification_policy,
-            // Items aus einer '--items'-Datei sind nie Prüf-Items — die legt
-            // ausschließlich die Laufzeit selbst an (`runner::spawn_review_item`).
+            // Never a review item: only the runtime creates those
+            // (`runner::spawn_review_item`).
             verifies: None,
             claims_promoted: false,
             executor,
@@ -437,8 +457,14 @@ fn load_items_file(
             .map_err(|e| format!("Item Position {position} ({id}): {e}"))?;
         events.push(event);
     }
+    Ok(events)
+}
+
+/// Journals `events` one by one, not as a transaction: a write error in between
+/// leaves the ones written so far.
+fn submit_all(store: &WorkStore, events: Vec<WorkEvent>) -> Result<(), WorkError> {
     for event in events {
-        store.submit(event).map_err(|e| e.to_string())?;
+        store.submit(event)?;
     }
     Ok(())
 }
@@ -497,7 +523,15 @@ pub(super) fn cmd_add_items(args: &[String], out: &mut dyn Write, err: &mut dyn 
         return ExitCode::GeneralError;
     }
 
-    if let Err(msg) = load_items_file(&store, &run_id, &items_path, &default_policy) {
+    let added = plan_items_file(
+        WorkState::clone(&before),
+        &run_id,
+        &items_path,
+        &default_policy,
+        "agentkit work budget <project-id> --max-items N",
+    )
+    .and_then(|events| submit_all(&store, events).map_err(|e| e.to_string()));
+    if let Err(msg) = added {
         let _ = writeln!(err, "[ERROR] {msg}");
         return ExitCode::GeneralError;
     }

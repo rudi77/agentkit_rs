@@ -9912,6 +9912,163 @@ fn a_write_waits_for_a_nested_agents_md_that_was_externalized_unseen() {
     assert!(results[1].contains("was not changed"), "{results:?}");
 }
 
+/// Issue #495: over its budget the agent asks with the full history, which
+/// shows the note although the managed context externalized it: the write runs
+/// and the note is not repeated. Back within the budget the note is gone from
+/// the request, so it is shown again.
+#[cfg(feature = "ctxman")]
+#[test]
+fn a_nested_agents_md_in_the_full_history_counts_as_seen() {
+    let dir = std::env::temp_dir().join(format!("agentkit_nested_over_{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let rule = format!("NESTED RULE {}", "r".repeat(2_000));
+    std::fs::write(dir.join("sub/AGENTS.md"), &rule).unwrap();
+    std::fs::write(dir.join("sub/a.txt"), "alpha").unwrap();
+    let mut tools = ToolRegistry::new();
+    agentkit::CodingTools::new(dir.to_str().unwrap(), false)
+        .with_nested_instructions(true)
+        .register(&mut tools, None);
+
+    let call =
+        |id: &str, (tool, args): (&str, Value)| vec![Chunk::tool(0, id, tool, &args.to_string())];
+    let write = ("write_file", json!({"path": "sub/b.txt", "content": "x"}));
+    let llm = Arc::new(FakeLlm::new(vec![
+        call("c0", read_call("sub/a.txt")),
+        call("c1", write),
+        call("c2", read_call("sub/a.txt")),
+        vec![Chunk::text("done")],
+        call("c3", read_call("sub/a.txt")),
+        vec![Chunk::text("done")],
+    ]));
+    let mut cfg = agentkit::ManagedContextConfig::new(dir.join("ctx"));
+    cfg.budget_tokens = 10_000;
+    cfg.policy_overlay = Some(externalize_at_once_policy());
+    let ctx = agentkit::ManagedContext::new(cfg, llm.clone()).unwrap();
+    let mut agent = Agent::builder(llm)
+        .tools(tools)
+        .system(&"Rule. ".repeat(12_000))
+        .managed_context(ctx)
+        .retry_backoff_ms(0)
+        .build();
+    let over_budget = |agent: &Agent| {
+        let rendered = agent.context.as_ref().unwrap().render();
+        matches!(rendered, Err(agentkit::RenderError::OverBudget(_)))
+    };
+
+    assert_eq!(agent.run("go"), "done");
+    assert!(over_budget(&agent));
+    assert!(dir.join("sub/b.txt").exists(), "the write was refused");
+
+    agent.context.as_ref().unwrap().set_system("Short").unwrap();
+    assert!(!over_budget(&agent));
+    assert_eq!(agent.run("go on"), "done");
+
+    let shown: Vec<bool> = agent
+        .memory
+        .messages
+        .iter()
+        .filter(|m| m["role"] == "tool")
+        .map(|m| m["content"].as_str().unwrap().contains("NESTED RULE"))
+        .collect();
+    assert_eq!(shown, [true, false, false, true]);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Issue #495: a note the managed context dropped counts again while the agent
+/// has to ask with the full history, which still shows it.
+#[cfg(feature = "ctxman")]
+#[test]
+fn a_dropped_nested_agents_md_counts_again_with_the_full_history() {
+    let dir = std::env::temp_dir().join(format!("agentkit_nested_again_{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let rule = format!("NESTED RULE {}", "r".repeat(2_000));
+    std::fs::write(dir.join("sub/AGENTS.md"), &rule).unwrap();
+    std::fs::write(dir.join("sub/a.txt"), "alpha").unwrap();
+    let mut tools = ToolRegistry::new();
+    agentkit::CodingTools::new(dir.to_str().unwrap(), false)
+        .with_nested_instructions(true)
+        .register(&mut tools, None);
+    let read = read_call("sub/a.txt").1.to_string();
+    let write = json!({"path": "sub/b.txt", "content": "x"}).to_string();
+    let llm = Arc::new(FakeLlm::new(vec![
+        vec![Chunk::tool(0, "c0", "read_file", &read)],
+        vec![Chunk::text("done")],
+        vec![Chunk::tool(0, "c1", "write_file", &write)],
+        vec![Chunk::text("done")],
+    ]));
+    let mut cfg = agentkit::ManagedContextConfig::new(dir.join("ctx"));
+    cfg.budget_tokens = 10_000;
+    cfg.policy_overlay = Some(externalize_at_once_policy());
+    let ctx = agentkit::ManagedContext::new(cfg, llm.clone()).unwrap();
+    let mut agent = Agent::builder(llm)
+        .tools(tools)
+        .system("Short")
+        .managed_context(ctx)
+        .retry_backoff_ms(0)
+        .build();
+    assert_eq!(agent.run("go"), "done");
+    let ctx = agent.context.as_ref().unwrap();
+    assert!(!serde_json::to_string(&ctx.render().unwrap())
+        .unwrap()
+        .contains(&rule));
+
+    ctx.set_system(&"Rule. ".repeat(12_000)).unwrap();
+    assert_eq!(agent.run("go on"), "done");
+    assert!(dir.join("sub/b.txt").exists(), "the write was refused");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// Issue #495: a long text behind the note pushes it into the part of the
+/// result that is left out. The model never saw it, so the write waits. A note
+/// that survives the shortening counts.
+#[test]
+fn a_nested_agents_md_cut_out_of_its_result_does_not_count_as_seen() {
+    for (before, behind, refused) in [(7_000, 12_000, true), (14_000, 4_000, false)] {
+        let dir = std::env::temp_dir().join(format!(
+            "agentkit_nested_cut_{behind}_{}",
+            std::process::id()
+        ));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        std::fs::write(dir.join("sub/AGENTS.md"), "NESTED RULE").unwrap();
+        std::fs::write(dir.join("sub/a.txt"), "a".repeat(before)).unwrap();
+        let mut tools = ToolRegistry::new();
+        agentkit::CodingTools::new(dir.to_str().unwrap(), false)
+            .with_nested_instructions(true)
+            .register(&mut tools, None);
+        // As a post_tool hook does.
+        tools.wrap("read_file", |inner| {
+            Arc::new(move |args| Ok(inner(args)? + &"f".repeat(behind)))
+        });
+        let read = json!({"path": "sub/a.txt"}).to_string();
+        let write = json!({"path": "sub/b.txt", "content": "x"}).to_string();
+        let mut agent = Agent::builder(Arc::new(FakeLlm::new(vec![
+            vec![Chunk::tool(0, "c0", "read_file", &read)],
+            vec![Chunk::tool(0, "c1", "write_file", &write)],
+            vec![Chunk::text("done")],
+        ])))
+        .tools(tools)
+        .system("Test system")
+        .retry_backoff_ms(0)
+        .build();
+        assert_eq!(agent.run("go"), "done");
+        let results: Vec<&str> = agent
+            .memory
+            .messages
+            .iter()
+            .filter(|m| m["role"] == "tool")
+            .map(|m| m["content"].as_str().unwrap())
+            .collect();
+        assert!(results[0].contains("Zeichen ausgelassen"), "not shortened");
+        assert_eq!(results[0].contains("NESTED RULE"), !refused);
+        assert_eq!(results[1].contains("NESTED RULE"), refused);
+        assert_eq!(dir.join("sub/b.txt").exists(), !refused);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
 /// Four long files on the way of a write, two per note, each note gone before
 /// the next step: every file is shown once, then the write runs.
 #[cfg(feature = "ctxman")]
