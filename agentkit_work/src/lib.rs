@@ -28,6 +28,7 @@
 
 pub mod cli;
 pub mod control;
+mod delivery;
 pub mod error;
 pub mod event;
 pub mod executor;
@@ -46,7 +47,7 @@ pub use error::WorkError;
 pub use event::{WorkEvent, AUTOMATED_TESTS_BY, COMPOSITE_BY, HUMAN_BY, PEER_REVIEW_BY};
 pub use executor::{
     parse_peer_verdict, AgentExecutor, AgentWorkPackage, CodingAgentExecutor, PeerReviewRequest,
-    PeerVerdict, PEER_VERDICT_APPROVED, PEER_VERDICT_REJECTED,
+    PeerVerdict, APPROVAL_STOPPED, PEER_VERDICT_APPROVED, PEER_VERDICT_REJECTED,
 };
 pub use graph::{ClaimText, GraphGateway, WorkProvenance};
 pub use model::{
@@ -62,6 +63,6 @@ pub use runner::{
     WorkProgress,
 };
 pub use scheduler::{decide, Decision};
-pub use state::{PlanShape, UsageTotals, WorkState};
+pub use state::{PlanShape, RemainingUsage, UsageTotals, WorkState};
 pub use store::{MigrationReport, WorkStore, JOURNAL_FILE};
 pub use tools::{register_work_tools, CriterionCheck, WorkSubmission, WorkToolCtx, WORK_SYSTEM};

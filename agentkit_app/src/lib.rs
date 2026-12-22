@@ -619,7 +619,10 @@ impl FrontendTools {
                         SwarmToolConfig {
                             run: ctx.run.clone(),
                             llm: ctx.llm.clone(),
-                            coding: ctx.coding.clone(),
+                            // A member's MCP tools are in its registry before
+                            // its graph tools, which record them there. With
+                            // the listener below, each call counted twice.
+                            coding: ctx.coding.clone().without_mcp_result_listener(),
                             skills: ctx.skills.cloned(),
                             roles: ctx.roles.to_vec(),
                             mcp: ctx.mcp.clone(),
@@ -632,11 +635,13 @@ impl FrontendTools {
                 }
                 #[cfg(feature = "graph")]
                 if let Some(setup) = graph.as_ref().filter(|s| s.access.can_write()) {
-                    // MCP-Tools kommen erst nach dieser Closure in die Registry
-                    // und sind für den Mitschnitt der Graph-Tools unsichtbar.
+                    // MCP tools join the registry only after this closure, so
+                    // the graph tools cannot record them. Set on the agent's
+                    // coding tools, not on the hub: sessions share the hub,
+                    // but each has its own evidence.
                     let evidence = setup.evidence.clone();
-                    ctx.mcp
-                        .on_tool_result(Arc::new(move |tool: &str, result: &str| {
+                    ctx.coding
+                        .on_mcp_tool_result(Arc::new(move |tool: &str, result: &str| {
                             evidence.witness_tool(tool, result)
                         }));
                 }

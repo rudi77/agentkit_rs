@@ -7,7 +7,10 @@
 //! dependency is needed. Every way Git cannot answer means "do not filter":
 //! the search then behaves as it did before the filter existed.
 
-use super::{hardened_git, output_was_cut, run_with_timeout, RunOutcome, GIT_TIMEOUT_SECS, IGNORE};
+use super::{
+    in_bare_repository, output_was_cut, run_with_timeout, CodingTools, RunOutcome,
+    GIT_TIMEOUT_SECS, IGNORE,
+};
 use crate::agent::Cancel;
 use std::collections::HashSet;
 use std::path::Path;
@@ -87,32 +90,13 @@ fn key(path: &Path, root: &Path) -> String {
 
 /// Lowercase only where the file system usually ignores case (see
 /// [`GitVisible`]).
-fn fold_case(path: &str) -> String {
+pub(super) fn fold_case(path: &str) -> String {
     if cfg!(any(windows, target_os = "macos")) {
         path.to_lowercase()
     } else {
         path.to_string()
     }
 }
-
-/// Variables that point Git at another repository, index or object store
-/// (`git rev-parse --local-env-vars` without the configuration ones). A Git
-/// hook that starts the agent passes them on; they win over `-C` and would
-/// filter the search root against the wrong repository.
-const GIT_LOCATION_VARS: &[&str] = &[
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_IMPLICIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_COMMON_DIR",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_GRAFT_FILE",
-    "GIT_NO_REPLACE_OBJECTS",
-    "GIT_REPLACE_REF_BASE",
-    "GIT_PREFIX",
-    "GIT_SHALLOW_FILE",
-];
 
 /// Ask Git which files below the directory `root` it does not ignore.
 ///
@@ -122,12 +106,19 @@ const GIT_LOCATION_VARS: &[&str] = &[
 /// for the output buffer (its middle would be missing, and with it files). An ignored root was named on
 /// purpose (or is the workspace), so it is searched like before rather than
 /// coming back empty; the same holds for ripgrep with an explicit path.
-pub(super) fn git_visible(root: &Path, cancel: Option<&Cancel>) -> Option<GitVisible> {
+///
+/// Neither call reads file contents, so no content filter has to be switched
+/// off for them (see [`super::hardened_git`]).
+pub(super) fn git_visible(
+    tools: &CodingTools,
+    root: &Path,
+    cancel: Option<&Cancel>,
+) -> Option<GitVisible> {
+    if in_bare_repository(root) {
+        return None;
+    }
     let run = |args: &[&str]| {
-        let mut cmd = hardened_git(root);
-        for var in GIT_LOCATION_VARS {
-            cmd.env_remove(var);
-        }
+        let mut cmd = tools.git_child(root).ok()?;
         cmd.args(args);
         match run_with_timeout(cmd, GIT_TIMEOUT_SECS, cancel) {
             Ok(RunOutcome::Done(out)) => Some(out),

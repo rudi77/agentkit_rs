@@ -34,7 +34,8 @@ use std::sync::Arc;
 
 use crate::error::GraphError;
 use crate::model::{
-    id_order, EntityId, EpisodeId, GraphClaim, GraphEntity, GraphEpisode, GraphScope, GraphSource,
+    id_order, split_id, EntityId, EpisodeId, GraphClaim, GraphEntity, GraphEpisode, GraphScope,
+    GraphSource,
 };
 use crate::okf::yaml::YamlValue;
 use crate::okf::{doc, instant, markdown};
@@ -96,20 +97,18 @@ fn pruefe_schreibbare_struktur(root: &Path) -> Result<(), GraphError> {
     Ok(())
 }
 
-/// Belegt einen im Verzeichnis noch freien Dateinamen: erst `base`, dann
-/// `base-<id>`, dann `base-<id>-2`, `-3`, … bis einer wirklich frei ist.
+/// Takes a file name that is still free in the directory: first `base`, then
+/// `base-<id>`, then `base-<id>-2`, `-3`, … until one really is free.
 ///
-/// Die Schleife ist nicht theoretisch. Vorher wurde nur EIN Ausweichname
-/// probiert und dessen Belegung nicht geprüft — zwei Entities konnten
-/// denselben Pfad bekommen, und die zweite überschrieb die erste beim
-/// Schreiben spurlos (kein Fehler, `remove_orphans` schlug nicht an, weil der
-/// Pfad ja erwartet wurde). Erreichbar ist das aus Modellargumenten:
-/// `normalize` (Entity-Auflösung) behält Unicode-Alphanumerik, `slug` wirft
-/// sie weg — `Foo` und `Fooα` sind deshalb zwei Entities mit einem Slug, und
-/// eine dritte Entity namens `Foo E3` besetzt den Ausweichnamen `foo-e3`.
+/// The loop is needed. With a single unchecked fallback two entities could get
+/// the same path, and the second overwrote the first without an error.
+/// Arguments of the model can cause this: `normalize` (entity resolution)
+/// keeps Unicode alphanumerics and `slug` drops them, so `Foo` and `Fooα` are
+/// two entities with one slug, and a third entity named `Foo E3` occupies the
+/// fallback name `foo-e3`.
 ///
-/// Deterministisch bleibt das Ergebnis, weil die Iteration über `id_order`
-/// läuft: dieselben Datensätze ergeben immer dieselbe Zuordnung.
+/// The result is deterministic because the iteration follows `id_order`: the
+/// same records always get the same names.
 fn eindeutiger_name(slot: &mut HashSet<String>, base: &str, id: &str) -> String {
     if slot.insert(base.to_string()) {
         return base.to_string();
@@ -236,6 +235,12 @@ pub struct Layout {
 
 impl Layout {
     pub fn from_index(index: &GraphIndex) -> Layout {
+        Self::with_reserved(index, &HashSet::new())
+    }
+
+    /// `reserved`: see [`reserved_paths`]. A record whose name is reserved gets
+    /// the next one, as if a document were there.
+    fn with_reserved(index: &GraphIndex, reserved: &HashSet<String>) -> Layout {
         let mut entities: Vec<&Arc<GraphEntity>> = index.entities().collect();
         entities.sort_by_key(|e| id_order(&e.id));
 
@@ -245,6 +250,12 @@ impl Layout {
         // Kollisionsauflösung ist verzeichnisweise, nicht global: zwei
         // gleichnamige Entities in VERSCHIEDENEN Zielen kollidieren nicht.
         let mut claimed: HashMap<String, HashSet<String>> = HashMap::new();
+        for (dir, name) in reserved.iter().filter_map(|path| path.rsplit_once('/')) {
+            claimed
+                .entry(dir.to_string())
+                .or_default()
+                .insert(name.to_string());
+        }
         // Für die Belegung siehe `eindeutiger_name` — der Slug allein reicht
         // NICHT, und auch `<slug>-<id>` nicht.
 
@@ -412,6 +423,95 @@ pub fn quarantine_broken_documents(
     Ok(moved)
 }
 
+/// Directory and file name without `.md.broken` of every document that
+/// [`quarantine_broken_documents`] moved away.
+///
+/// Best effort by design: none of these files may keep the store from working.
+/// What cannot be read is skipped.
+fn quarantined_files(root: &Path) -> Vec<(std::path::PathBuf, String, std::path::PathBuf)> {
+    let mut files = Vec::new();
+    let mut dirs = vec![root.to_path_buf()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(&dir).into_iter().flatten().flatten() {
+            // `DirEntry::file_type` does not follow symlinks; like the scan
+            // for documents, this one never leaves the bundle.
+            let Ok(kind) = entry.file_type() else {
+                continue;
+            };
+            let name = entry.file_name().to_string_lossy().into_owned();
+            if kind.is_dir() {
+                dirs.push(entry.path());
+            } else if let (true, Some(stem)) = (kind.is_file(), quarantined_stem(&name)) {
+                files.push((dir.clone(), stem.to_string(), entry.path()));
+            }
+        }
+    }
+    files
+}
+
+/// The IDs in all quarantined documents. One too many only leaves a gap in the
+/// numbering, one too few lets a new record take over an old one's references.
+pub(crate) fn quarantined_ids(root: &Path) -> Vec<String> {
+    let mut ids = Vec::new();
+    for (_, stem, path) in quarantined_files(root) {
+        ids.extend(id_in_stem(&stem));
+        let bytes = std::fs::read(path).unwrap_or_default();
+        ids.extend(ids_in_document(&String::from_utf8_lossy(&bytes)));
+    }
+    ids
+}
+
+/// The paths (relative, without `.md`) that quarantined documents go back to.
+/// Not reserved where a document exists again.
+fn reserved_paths(root: &Path) -> HashSet<String> {
+    quarantined_files(root)
+        .into_iter()
+        .filter(|(dir, stem, _)| !dir.join(format!("{stem}.md")).exists())
+        .filter_map(|(dir, stem, _)| {
+            let rel = dir.strip_prefix(root).ok()?.join(stem);
+            Some(rel.to_string_lossy().replace('\\', "/"))
+        })
+        .collect()
+}
+
+/// `ansible` for `ansible.md.broken` and `ansible.md.broken.2`, else `None`.
+fn quarantined_stem(name: &str) -> Option<&str> {
+    let (stem, rest) = name.rsplit_once(".md.broken")?;
+    let number = rest.strip_prefix('.').unwrap_or(rest);
+    number.bytes().all(|b| b.is_ascii_digit()).then_some(stem)
+}
+
+/// Every ID in the front matter, or in the whole text if the front matter has
+/// no clean end. Not parsed as YAML, because the YAML may be what is damaged.
+fn ids_in_document(text: &str) -> Vec<String> {
+    let scanned = markdown::split_frontmatter(text).map_or(text, |(front, _)| front);
+    scanned
+        .split(|c: char| !(c.is_alphanumeric() || c == '-' || c == '_'))
+        .filter(|token| split_id(token).is_some())
+        .map(String::from)
+        .collect()
+}
+
+/// The ID [`Layout`] put into a file name: `ep-3` for an episode, the suffix of
+/// `client-e7` (or `client-e7-2`) for an entity whose name was taken.
+fn id_in_stem(stem: &str) -> Option<String> {
+    let number = |digits: &str| digits.parse::<u64>().ok();
+    if let Some(n) = stem.strip_prefix("ep-").and_then(number) {
+        return Some(format!("EP-{n}"));
+    }
+    let mut parts = stem.rsplit('-');
+    let last = parts.next()?;
+    let suffix = if number(last).is_some() {
+        parts.next()?
+    } else {
+        last
+    };
+    // A bare `e7` is a name, not a suffix.
+    parts.next()?;
+    let n = suffix.strip_prefix('e').and_then(number)?;
+    Some(format!("E-{n}"))
+}
+
 fn op_identity(op: &GraphOp) -> (u8, String, u64) {
     match op {
         GraphOp::Source(s) => (0, s.id.clone(), s.created_revision),
@@ -549,8 +649,9 @@ pub fn commit(
     ops: &[GraphOp],
 ) -> Result<(), GraphError> {
     pruefe_schreibbare_struktur(root)?;
-    let layout_old = Layout::from_index(previous);
-    let layout_next = Layout::from_index(next);
+    let reserved = reserved_paths(root);
+    let layout_old = Layout::with_reserved(previous, &reserved);
+    let layout_next = Layout::with_reserved(next, &reserved);
     let (mut touched_entities, touched_episodes) = touched_ids(ops);
 
     // 0. Entities, deren PFAD sich durch diese Mutation ändert, ohne dass sie
@@ -573,6 +674,53 @@ pub fn commit(
         .collect();
     touched_entities.extend(verdraengt.iter().cloned());
 
+    // A document at a new path must not overwrite the user's own file.
+    let entity_moves = touched_entities
+        .iter()
+        .map(|id| (layout_old.entity_path(id), layout_next.entity_path(id)));
+    let episode_moves = touched_episodes
+        .iter()
+        .map(|id| (layout_old.episode_path(id), layout_next.episode_path(id)));
+    for (old, new) in entity_moves.chain(episode_moves) {
+        let Some(path) = new.filter(|_| new != old).map(|rel| root.join(rel)) else {
+            continue;
+        };
+        if path.exists() && load_file(root, &path)?.is_empty() {
+            return Err(foreign_file(&path));
+        }
+    }
+
+    // The layout can differ from the disk after a document was renamed back
+    // from quarantine by hand. A record whose document would be overwritten is
+    // written to its own path first.
+    let mut displaced: Vec<EntityId> = Vec::new();
+    let mut to_check: Vec<EntityId> = touched_entities.iter().cloned().collect();
+    while let Some(id) = to_check.pop() {
+        let Some(path) = layout_next.entity_path(&id).map(|rel| root.join(rel)) else {
+            continue;
+        };
+        let records = load_file(root, &path).unwrap_or_default();
+        let Some(owner) = records.iter().find_map(|op| match op {
+            GraphOp::Entity(e) if e.id != id => Some(&e.id),
+            _ => None,
+        }) else {
+            continue;
+        };
+        if next.entity(owner).is_none() {
+            return Err(GraphError::Invalid(format!(
+                "nothing changed, because {} appeared since the graph was loaded; try again",
+                path.display()
+            )));
+        }
+        if touched_entities.insert(owner.clone()) {
+            displaced.push(owner.clone());
+            to_check.push(owner.clone());
+        }
+    }
+    for id in displaced.iter().rev() {
+        write_entity_doc(root, next, &layout_next, id)?;
+    }
+
     // 1. Zuerst Entities, die NICHT Subjekt eines Claims in `ops` sind, DANACH
     //    die übrigen — ein Absturz dazwischen hinterlässt nie einen Link auf
     //    ein Dokument, das es nicht gibt (siehe Modul-Doc-Comment).
@@ -585,12 +733,12 @@ pub fn commit(
         .collect();
     let mut first: Vec<&EntityId> = touched_entities
         .iter()
-        .filter(|id| !claim_subjects.contains(id.as_str()))
+        .filter(|id| !claim_subjects.contains(id.as_str()) && !displaced.contains(id))
         .collect();
     first.sort_by_key(|id| id_order(id));
     let mut second: Vec<&EntityId> = touched_entities
         .iter()
-        .filter(|id| claim_subjects.contains(id.as_str()))
+        .filter(|id| claim_subjects.contains(id.as_str()) && !displaced.contains(id))
         .collect();
     second.sort_by_key(|id| id_order(id));
     // Ein Dokument wird erst geschrieben, wenn an seinem Zielpfad nicht mehr
@@ -661,13 +809,22 @@ pub fn commit(
         &touched_entities,
         &touched_episodes,
     );
-    write_indexes(root, next, &layout_next, Some(&refresh))
+    write_indexes(root, next, &layout_next, Some(&refresh))?;
+    remove_stale_indexes(root, previous, &layout_old, &layout_next)
 }
 
-/// Schreibt das gesamte Bundle aus `index` neu und entfernt verwaiste Dokumente.
+/// Rewrites the whole bundle from `index` and removes orphaned graph documents.
 pub fn rebuild(root: &Path, index: &GraphIndex) -> Result<(), GraphError> {
+    rewrite(root, index, index)
+}
+
+/// Like [`rebuild`], for an `index` that replaces `previous`: also removes the
+/// index files of scopes that only `previous` contains.
+pub fn rewrite(root: &Path, previous: &GraphIndex, index: &GraphIndex) -> Result<(), GraphError> {
     pruefe_schreibbare_struktur(root)?;
-    let layout = Layout::from_index(index);
+    let reserved = reserved_paths(root);
+    let layout = Layout::with_reserved(index, &reserved);
+    let orphans = find_orphans(root, &layout)?;
 
     let mut entity_ids: Vec<&EntityId> = layout.entity_paths.keys().collect();
     entity_ids.sort_by_key(|id| id_order(id));
@@ -682,7 +839,12 @@ pub fn rebuild(root: &Path, index: &GraphIndex) -> Result<(), GraphError> {
     }
 
     write_indexes(root, index, &layout, None)?;
-    remove_orphans(root, &layout)
+    for path in orphans {
+        std::fs::remove_file(&path)
+            .map_err(|e| GraphError::Io(format!("{}: {e}", path.display())))?;
+    }
+    let layout_old = Layout::with_reserved(previous, &reserved);
+    remove_stale_indexes(root, previous, &layout_old, &layout)
 }
 
 fn refresh_dirs(
@@ -692,6 +854,7 @@ fn refresh_dirs(
     touched_episodes: &HashSet<EpisodeId>,
 ) -> HashSet<String> {
     let old_target_dirs = target_dirs(layout_old);
+    let next_target_dirs = target_dirs(layout_next);
     let mut dirs = HashSet::new();
 
     for id in touched_entities {
@@ -710,12 +873,11 @@ fn refresh_dirs(
         }
     }
 
-    // Ein NEUES Zielverzeichnis braucht zusätzlich einen Link aus der
-    // Ebenen-`index.md` — ein bereits vorhandenes Ziel ändert an der
-    // Ebenen-`index.md` nichts.
+    // The layer `index.md` links every target directory. It changes only when
+    // a directory is new or no longer has any document.
     let mut layer_dirs = Vec::new();
     for dir in &dirs {
-        if !old_target_dirs.contains(dir) {
+        if !old_target_dirs.contains(dir) || !next_target_dirs.contains(dir) {
             if let Some(layer) = dir.split('/').next() {
                 layer_dirs.push(layer.to_string());
             }
@@ -786,25 +948,119 @@ fn write_episode_doc(
     write_file_atomic(&root.join(path), &text)
 }
 
-fn remove_orphans(root: &Path, layout: &Layout) -> Result<(), GraphError> {
-    let mut expected: HashSet<String> = HashSet::new();
-    expected.extend(layout.entity_paths.values().cloned());
-    expected.extend(layout.episode_paths.values().cloned());
+/// The graph documents that the layout no longer contains. Runs before a rewrite
+/// changes anything and fails when the rewrite could not be complete:
+///
+/// - A document that cannot be read may contain a record that is being deleted.
+///   Skipping it would bring the record back later.
+/// - A file without graph records at the path of a document is the user's own.
+fn find_orphans(root: &Path, layout: &Layout) -> Result<Vec<std::path::PathBuf>, GraphError> {
+    let expected: HashSet<&str> = layout
+        .entity_paths
+        .values()
+        .chain(layout.episode_paths.values())
+        .map(String::as_str)
+        .collect();
 
     let mut files = Vec::new();
     if root.exists() {
         collect_md_files(root, &mut files)?;
     }
+    let mut documents = HashSet::new();
+    let mut orphans = Vec::new();
     for path in files {
+        let records = load_file(root, &path).map_err(|e| {
+            GraphError::Invalid(format!(
+                "nothing changed, because a document cannot be read: {e} \
+                 (`agentkit graph doctor --repair` sets such documents aside)"
+            ))
+        })?;
+        if records.is_empty() {
+            continue; // the user's own Markdown
+        }
         let rel = path
             .strip_prefix(root)
-            .expect("collect_md_files liefert nur Pfade unter root")
+            .expect("collect_md_files returns only paths below root")
             .to_string_lossy()
             .replace('\\', "/");
-        if !expected.contains(&rel) {
-            std::fs::remove_file(&path)
-                .map_err(|e| GraphError::Io(format!("{}: {e}", path.display())))?;
+        if !expected.contains(rel.as_str()) {
+            orphans.push(path);
         }
+        documents.insert(rel);
+    }
+    for rel in expected {
+        if !documents.contains(rel) && root.join(rel).exists() {
+            return Err(foreign_file(&root.join(rel)));
+        }
+    }
+    Ok(orphans)
+}
+
+fn foreign_file(path: &Path) -> GraphError {
+    GraphError::Invalid(format!(
+        "nothing changed: {} is not a graph document, but the graph needs this file name. \
+         Rename or move the file and try again.",
+        path.display()
+    ))
+}
+
+/// Deletes the index files of scopes that lost their last document between
+/// `previous` and `next`; otherwise they would keep listing removed records.
+///
+/// A file goes only when it is what this module wrote for `previous`. Anything
+/// else is the user's work and stays.
+fn remove_stale_indexes(
+    root: &Path,
+    previous: &GraphIndex,
+    layout_old: &Layout,
+    layout_next: &Layout,
+) -> Result<(), GraphError> {
+    for dir in target_dirs(layout_old).difference(&target_dirs(layout_next)) {
+        let entities = entities_in_dir(previous, layout_old, dir);
+        let has_episodes = !episodes_in_dir(previous, layout_old, dir).is_empty();
+        let written = render_target_index(dir, &entities, has_episodes);
+        remove_if_unchanged(&root.join(dir).join("index.md"), &written, false)?;
+    }
+    for dir in episode_scopes(layout_old).difference(&episode_scopes(layout_next)) {
+        let episodes = episodes_in_dir(previous, layout_old, dir);
+        let dir = root.join(dir);
+        // Documents keep whole seconds, so a reload can swap two log entries of
+        // the same second.
+        remove_if_unchanged(&dir.join("log.md"), &render_log(&episodes), true)?;
+        let written = render_episodes_index(&episodes);
+        remove_if_unchanged(&dir.join("episodes/index.md"), &written, false)?;
+    }
+    Ok(())
+}
+
+/// The scope directories that contain episodes.
+fn episode_scopes(layout: &Layout) -> BTreeSet<String> {
+    layout
+        .episode_paths
+        .values()
+        .map(|path| dir_of(&dir_of(path)))
+        .collect()
+}
+
+/// Deletes the regular file `path` if it contains exactly `written`, apart from
+/// CRLF line ends and, with `any_order`, the order of the lines.
+fn remove_if_unchanged(path: &Path, written: &str, any_order: bool) -> Result<(), GraphError> {
+    // Not following links, and never opening a pipe, which would block.
+    if !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return Ok(());
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Ok(());
+    };
+    let text = text.replace("\r\n", "\n");
+    let sorted = |text: &str| {
+        let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+        lines.sort();
+        lines
+    };
+    if text == written || (any_order && sorted(&text) == sorted(written)) {
+        std::fs::remove_file(path)
+            .map_err(|e| GraphError::Io(format!("{}: {e}", path.display())))?;
     }
     Ok(())
 }
@@ -1592,6 +1848,55 @@ mod tests {
         );
     }
 
+    /// A document renamed back from quarantine by hand can lie where an older
+    /// record belongs. Writing that one must not lose the restored one.
+    #[test]
+    fn a_restored_document_is_not_overwritten() {
+        let dir = TempDir::new("restored");
+        let entity = |id: &str, layer: GraphLayer, revision: u64| {
+            GraphOp::Entity(GraphEntity {
+                id: id.to_string(),
+                canonical_name: "Foo".to_string(),
+                entity_type: "Konzept".to_string(),
+                description: None,
+                aliases: vec![],
+                layer,
+                scope: GraphScope::workspace("w"),
+                promoted_from: None,
+                created_revision: 1,
+                updated_revision: revision,
+                created_at: ts("2026-01-01T00:00:00Z"),
+                extra: Default::default(),
+            })
+        };
+        let ids = || -> BTreeSet<String> {
+            let ops = load(&dir.path).unwrap();
+            ops.iter().map(|op| op_identity(op).1).collect()
+        };
+        let older = GraphIndex::default().with_ops(&[entity("E-1", GraphLayer::Working, 1)], 1);
+        let both = older.with_ops(&[entity("E-2", GraphLayer::Canonical, 1)], 1);
+        rebuild(&dir.path, &both).unwrap();
+        let document = dir.path.join("canonical/workspace-w/foo.md");
+        let broken = document.with_extension("md.broken");
+        std::fs::rename(&document, &broken).unwrap();
+
+        let ops = [entity("E-1", GraphLayer::Canonical, 2)];
+        let promoted = older.with_ops(&ops, 2);
+        commit(&dir.path, &older, &promoted, &ops).unwrap();
+        assert!(!document.exists(), "the name stays reserved");
+
+        std::fs::rename(&broken, &document).unwrap();
+        // A store that does not know the restored document yet.
+        let ops = [entity("E-1", GraphLayer::Canonical, 3)];
+        let error = commit(&dir.path, &promoted, &promoted.with_ops(&ops, 3), &ops).unwrap_err();
+        assert!(error.to_string().contains("try again"), "{error}");
+        assert_eq!(ids(), ["E-1", "E-2"].map(String::from).into());
+
+        let loaded = GraphIndex::default().with_ops(&load(&dir.path).unwrap(), 2);
+        commit(&dir.path, &loaded, &loaded.with_ops(&ops, 3), &ops).unwrap();
+        assert_eq!(ids(), ["E-1", "E-2"].map(String::from).into());
+    }
+
     #[test]
     fn slug_kollision_ergibt_zwei_dateien_die_beide_geladen_werden() {
         let dir = TempDir::new("collision");
@@ -1897,5 +2202,25 @@ mod tests {
                 out.push(path);
             }
         }
+    }
+
+    /// Reading a pipe would block the commit, and a link is not followed.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_regular_index_file_is_read_and_deleted() {
+        let dir = TempDir::new("irregular-index");
+        let pipe = dir.path.join("pipe.md");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let (target, link) = (dir.path.join("target.md"), dir.path.join("link.md"));
+        std::fs::write(&target, "# x\n").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        for path in [&pipe, &link] {
+            remove_if_unchanged(path, "# x\n", false).unwrap();
+            assert!(std::fs::symlink_metadata(path).is_ok(), "{path:?}");
+        }
+        remove_if_unchanged(&target, "# x\n", false).unwrap();
+        assert!(!target.exists());
     }
 }
