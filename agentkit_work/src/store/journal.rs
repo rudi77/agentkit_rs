@@ -140,9 +140,29 @@ enum Line {
     Snapshot(u64, WorkState),
 }
 
+/// Bytes of the last snapshot line and of the event lines after it, both 0
+/// in a journal without any. Decides when an intermediate checkpoint is due.
+#[derive(Clone, Copy, Default)]
+struct SnapshotGrowth {
+    last_snapshot: u64,
+    since: u64,
+}
+
+impl SnapshotGrowth {
+    fn snapshot(&mut self, bytes: u64) {
+        self.last_snapshot = bytes;
+        self.since = 0;
+    }
+
+    fn event(&mut self, bytes: u64) {
+        self.since += bytes;
+    }
+}
+
 #[derive(Default)]
 struct Replay {
     lines: u64,
+    size: SnapshotGrowth,
     pending: Vec<Line>,
     truncate_at: Option<u64>,
     needs_newline: bool,
@@ -174,6 +194,9 @@ fn read_replay(path: &Path, mut input: impl BufRead) -> Result<Replay, WorkError
                 replay.lines += 1;
                 if matches!(line, Line::Snapshot(..)) {
                     replay.pending.clear();
+                    replay.size.snapshot(bytes as u64);
+                } else {
+                    replay.size.event(bytes as u64);
                 }
                 replay.pending.push(line);
             }
@@ -208,6 +231,14 @@ pub(crate) struct Journal {
     /// existed. The compaction threshold reads this, never a second
     /// `metadata` call, so it always measures the journal that was replayed.
     replayed_bytes: u64,
+    size: SnapshotGrowth,
+    /// Length of the file up to the last complete line, read when the append
+    /// handle is opened. A failed write is cut back to it.
+    good_len: u64,
+    /// A failed write could not be cut back. Nothing may follow it: behind a
+    /// broken line `open` would refuse the whole journal, while a broken last
+    /// line is dropped.
+    broken: bool,
 }
 
 impl Journal {
@@ -265,6 +296,7 @@ impl Journal {
         let mut lines = 0u64;
         let mut replayed_bytes = 0u64;
         let mut events_replayed = 0u64;
+        let mut size = SnapshotGrowth::default();
         if path.exists() {
             let io_error = |e| WorkError::Io(format!("{}: {e}", path.display()));
             let file = File::open(path).map_err(io_error)?;
@@ -290,6 +322,7 @@ impl Journal {
             }
 
             lines = replay.lines;
+            size = replay.size;
             replayed_bytes = match replay.truncate_at {
                 Some(keep) => keep,
                 None => len + u64::from(replay.needs_newline),
@@ -323,6 +356,9 @@ impl Journal {
                 file: None,
                 lines,
                 replayed_bytes,
+                size,
+                good_len: 0,
+                broken: false,
             },
             state,
             events_replayed,
@@ -337,6 +373,12 @@ impl Journal {
         self.replayed_bytes
     }
 
+    /// Whether the event lines since the last snapshot take at least as many
+    /// bytes as that snapshot, and at least `min_bytes`.
+    pub fn grown_by_a_snapshot(&self, min_bytes: u64) -> bool {
+        self.size.since >= self.size.last_snapshot.max(min_bytes)
+    }
+
     /// Hängt eine Ereignis-Zeile an und flusht. Erst wenn das geklappt hat,
     /// tauscht der Store den neuen Snapshot ein — ein fehlgeschlagener Commit
     /// hinterlässt keinen Zustand im Speicher (siehe `store/mod.rs::submit`).
@@ -349,7 +391,9 @@ impl Journal {
         };
         let json = serde_json::to_string(&line)
             .map_err(|e| WorkError::Journal(format!("nicht serialisierbar: {e}")))?;
-        self.append_raw(json)
+        let bytes = self.append_raw(json)?;
+        self.size.event(bytes);
+        Ok(())
     }
 
     /// Hängt eine Snapshot-Zeile an — der Checkpoint selbst
@@ -366,25 +410,49 @@ impl Journal {
         at: u64,
         state: &WorkState,
     ) -> Result<(), WorkError> {
-        self.append_raw(snapshot_line(seq, at, state)?)
+        let bytes = self.append_raw(snapshot_line(seq, at, state)?)?;
+        self.size.snapshot(bytes);
+        Ok(())
     }
 
-    /// Gemeinsamer Kern von [`Journal::append`] und [`Journal::append_snapshot`]
-    /// — beide unterscheiden sich nur in der serialisierten Zeile, nicht im
-    /// Schreibvorgang selbst.
-    fn append_raw(&mut self, json: String) -> Result<(), WorkError> {
+    /// Shared core of [`Journal::append`] and [`Journal::append_snapshot`]: they
+    /// differ in the serialized line, not in how it is written. Returns the
+    /// bytes written, including the newline. A failed write leaves the file as
+    /// it was, so the caller may try again; if even that fails, every later
+    /// append is refused.
+    fn append_raw(&mut self, json: String) -> Result<u64, WorkError> {
         let path = self.path.clone();
+        if self.broken {
+            return Err(WorkError::Io(format!(
+                "{}: an earlier write failed and could not be undone; reopen the project to \
+                 repair the journal",
+                path.display()
+            )));
+        }
         let file = self.writer()?;
         // Zeile UND Umbruch in EINEM Schreibvorgang: `writeln!` machte daraus
         // zwei, und ein Absturz dazwischen hinterließ eine vollständige Zeile
         // ohne Umbruch, an die das nächste `append` nahtlos anklebte.
         let mut line = json;
         line.push('\n');
-        file.write_all(line.as_bytes())
-            .and_then(|()| file.flush())
-            .map_err(|e| WorkError::Io(format!("{}: {e}", path.display())))?;
+        if let Err(e) = file.write_all(line.as_bytes()).and_then(|()| file.flush()) {
+            self.cut_back_failed_write();
+            return Err(WorkError::Io(format!("{}: {e}", path.display())));
+        }
         self.lines += 1;
-        Ok(())
+        self.good_len += line.len() as u64;
+        Ok(line.len() as u64)
+    }
+
+    /// Removes what a failed write left behind, possibly part of a line. Needs
+    /// its own handle: Windows refuses `set_len` on an append-only one.
+    fn cut_back_failed_write(&mut self) {
+        self.file = None;
+        self.broken = OpenOptions::new()
+            .write(true)
+            .open(&self.path)
+            .and_then(|file| file.set_len(self.good_len))
+            .is_err();
     }
 
     /// Writes one snapshot line (from [`snapshot_line`]) as the NEW journal —
@@ -416,6 +484,9 @@ impl Journal {
         std::fs::rename(&tmp, &self.path)
             .map_err(|e| WorkError::Io(format!("{}: {e}", self.path.display())))?;
         self.lines = 1;
+        self.size.snapshot(json.len() as u64 + 1);
+        // A new file: a broken line of the old one is gone with it.
+        self.broken = false;
         Ok(())
     }
 
@@ -425,6 +496,10 @@ impl Journal {
                 .create(true)
                 .append(true)
                 .open(&self.path)
+                .and_then(|file| {
+                    self.good_len = file.metadata()?.len();
+                    Ok(file)
+                })
                 .map_err(|e| WorkError::Io(format!("{}: {e}", self.path.display())))?;
             self.file = Some(file);
         }
@@ -743,9 +818,98 @@ fn restrict(_file: &File, _permissions: &std::fs::Permissions) -> std::io::Resul
 
 #[cfg(test)]
 mod tests {
+    use super::super::WorkStore;
     use super::*;
     use crate::model::{RunStatus, WorkRun};
     use serde_json::json;
+
+    fn pause(store: &WorkStore, at_ms: u64) -> Result<u64, WorkError> {
+        store.submit(WorkEvent::RunPaused {
+            run: "R-1".into(),
+            reason: "test".into(),
+            at_ms,
+        })
+    }
+
+    /// A store with one run whose next append fails after writing part of a
+    /// line: the append handle is replaced by a read-only one, and the part is
+    /// written on the side.
+    fn store_before_a_torn_write(name: &str) -> (PathBuf, WorkStore) {
+        let dir = std::env::temp_dir().join(format!("agentkit_work_{name}_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = WorkStore::open(&dir).unwrap();
+        let run = json!({
+            "id": "R-1", "project_id": "demo", "status": "running",
+            "started_at_ms": 0, "completed_at_ms": null, "completion_reason": null
+        });
+        let run = serde_json::from_value(run).unwrap();
+        store.submit(WorkEvent::RunStarted { run }).unwrap();
+        pause(&store, 1).unwrap();
+
+        let path = dir.join(JOURNAL_FILE);
+        let mut writer = store.writer.lock().unwrap();
+        writer.journal.as_mut().unwrap().file = Some(File::open(&path).unwrap());
+        drop(writer);
+        let mut file = OpenOptions::new().append(true).open(&path).unwrap();
+        file.write_all(br#"{"schema_version":"1","seq":3,"#)
+            .unwrap();
+        (dir, store)
+    }
+
+    #[test]
+    fn a_partly_written_line_is_cut_off_before_the_next_append() {
+        let (dir, store) = store_before_a_torn_write("torn_write");
+        let before = store.snapshot();
+        assert!(matches!(pause(&store, 2), Err(WorkError::Io(_))));
+        assert_eq!(store.snapshot(), before);
+        // What the runner does after an error: up to two checkpoints.
+        store.checkpoint().unwrap();
+        store.checkpoint().unwrap();
+        pause(&store, 3).unwrap();
+        let live = store.snapshot();
+        drop(store);
+        assert_eq!(WorkStore::open(&dir).unwrap().snapshot(), live);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn nothing_is_appended_behind_a_partly_written_line_that_stays() {
+        let (dir, store) = store_before_a_torn_write("torn_write_stays");
+        let path = dir.join(JOURNAL_FILE);
+        let set_path = |path: &Path| {
+            store.writer.lock().unwrap().journal.as_mut().unwrap().path = path.to_path_buf();
+        };
+        let before = store.snapshot();
+        // A directory cannot be cut, so the part of a line stays.
+        set_path(&dir);
+        assert!(matches!(pause(&store, 2), Err(WorkError::Io(_))));
+        set_path(&path);
+        let bytes = std::fs::read(&path).unwrap();
+        assert!(matches!(store.checkpoint(), Err(WorkError::Io(_))));
+        assert!(matches!(pause(&store, 3), Err(WorkError::Io(_))));
+        assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        assert_eq!(store.snapshot(), before);
+
+        // The next start drops the broken last line.
+        let restarted = dir.join("restarted");
+        std::fs::create_dir(&restarted).unwrap();
+        std::fs::write(restarted.join(JOURNAL_FILE), &bytes).unwrap();
+        let reopened = WorkStore::open(&restarted).unwrap();
+        assert_eq!(reopened.snapshot(), before);
+        pause(&reopened, 4).unwrap();
+        drop(reopened);
+
+        // Compaction replaces the file, so appending works again.
+        let line = snapshot_line(before.seq, 0, &before).unwrap();
+        let mut writer = store.writer.lock().unwrap();
+        writer.journal.as_mut().unwrap().rewrite(&line).unwrap();
+        drop(writer);
+        pause(&store, 4).unwrap();
+        let live = store.snapshot();
+        drop(store);
+        assert_eq!(WorkStore::open(&dir).unwrap().snapshot(), live);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn replay_keeps_only_the_last_checkpoint_and_its_tail() {
