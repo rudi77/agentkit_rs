@@ -11,6 +11,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use crate::access::GraphAccess;
+use crate::error::GraphError;
 use crate::federation::{GraphFederation, USER_PREFIX};
 use crate::model::{Actor, ClaimStatus, GraphClaim, GraphLayer, GraphRevision};
 use crate::store::{GraphIndex, GraphOp, GraphStore};
@@ -99,6 +100,18 @@ fn io(e: std::io::Error) -> String {
     e.to_string()
 }
 
+/// The message of an error from the graph. It may quote text from a document,
+/// so it is escaped like every other graph text.
+fn graph_error(e: GraphError) -> String {
+    escape_controls(&e.to_string())
+}
+
+/// Prints one line that may contain text from the graph. That text may come
+/// from a model or an imported document, so it is shown escaped.
+fn print_line(out: &mut dyn Write, line: &str) -> Result<(), String> {
+    writeln!(out, "{}", escape_controls(line)).map_err(io)
+}
+
 fn user_dir<'a>(cli: &'a GraphCli) -> Result<&'a PathBuf, String> {
     cli.user_dir.as_ref().ok_or_else(|| {
         "kein Konfigurationsverzeichnis — es gibt keinen Ort für das Benutzer-Wissen".to_string()
@@ -113,7 +126,7 @@ fn store_for<'a>(cli: &GraphCli, id: &'a str) -> Result<(GraphStore, &'a str), S
         Some(local) => (user_dir(cli)?, local),
         None => (&cli.project_dir, id),
     };
-    let store = GraphStore::open_lazy(dir).map_err(|e| e.to_string())?;
+    let store = GraphStore::open_lazy(dir).map_err(graph_error)?;
     Ok((store, local))
 }
 
@@ -151,7 +164,7 @@ fn is_knowledge(claim: &GraphClaim) -> bool {
 }
 
 fn status(cli: &GraphCli, out: &mut dyn Write) -> Result<(), String> {
-    let project = GraphStore::open_read_only(&cli.project_dir).map_err(|e| e.to_string())?;
+    let project = GraphStore::open_read_only(&cli.project_dir).map_err(graph_error)?;
     let durable = project.claims().filter(|c| is_knowledge(c)).count();
     let working = project
         .claims()
@@ -171,7 +184,7 @@ fn status(cli: &GraphCli, out: &mut dyn Write) -> Result<(), String> {
     .map_err(io)?;
     match &cli.user_dir {
         Some(dir) => {
-            let user = GraphStore::open_read_only(dir).map_err(|e| e.to_string())?;
+            let user = GraphStore::open_read_only(dir).map_err(graph_error)?;
             writeln!(
                 out,
                 "Benutzer: {} — {} Aussagen",
@@ -190,10 +203,10 @@ fn list(cli: &GraphCli, user: bool, all: bool, out: &mut dyn Write) -> Result<()
     } else {
         (&cli.project_dir, "")
     };
-    let index = GraphStore::open_read_only(dir).map_err(|e| e.to_string())?;
+    let index = GraphStore::open_read_only(dir).map_err(graph_error)?;
     let mut shown = 0;
     for claim in index.claims().filter(|c| all || is_knowledge(c)) {
-        writeln!(out, "{}", claim_line(&index, claim, prefix)).map_err(io)?;
+        print_line(out, &claim_line(&index, claim, prefix))?;
         shown += 1;
     }
     if shown == 0 {
@@ -209,34 +222,35 @@ fn show(id: &str, cli: &GraphCli, out: &mut dyn Write) -> Result<(), String> {
         .claim(local)
         .ok_or_else(|| format!("Aussage '{}' gibt es nicht", id.trim()))?;
     let prefix = prefix_of(id);
-    writeln!(out, "{}", claim_line(&index, claim, prefix)).map_err(io)?;
-    writeln!(out, "  erzeugt von {}", claim.created_by).map_err(io)?;
+    print_line(out, &claim_line(&index, claim, prefix))?;
+    print_line(out, &format!("  erzeugt von {}", claim.created_by))?;
     if let Some(from) = &claim.promoted_from {
-        writeln!(out, "  befördert aus {from}").map_err(io)?;
+        print_line(out, &format!("  befördert aus {from}"))?;
     }
     for v in &claim.verified {
-        writeln!(out, "  bestätigt von {}", v.by).map_err(io)?;
+        print_line(out, &format!("  bestätigt von {}", v.by))?;
     }
     if let Some(newer) = &claim.superseded_by {
-        writeln!(out, "  ersetzt durch {prefix}{newer}").map_err(io)?;
+        print_line(out, &format!("  ersetzt durch {prefix}{newer}"))?;
     }
     if let Some(r) = &claim.retracted {
-        writeln!(out, "  zurückgezogen von {}: {}", r.by, r.reason).map_err(io)?;
+        print_line(out, &format!("  zurückgezogen von {}: {}", r.by, r.reason))?;
     }
     for source in claim.source_ids.iter().filter_map(|s| index.source(s)) {
-        writeln!(
+        print_line(
             out,
-            "  Quelle {prefix}{} ({}{}): {}",
-            source.id,
-            source.source_type,
-            source
-                .tool_call_id
-                .as_deref()
-                .map(|c| format!(", {c}"))
-                .unwrap_or_default(),
-            source.excerpt.as_deref().unwrap_or("—")
-        )
-        .map_err(io)?;
+            &format!(
+                "  Quelle {prefix}{} ({}{}): {}",
+                source.id,
+                source.source_type,
+                source
+                    .tool_call_id
+                    .as_deref()
+                    .map(|c| format!(", {c}"))
+                    .unwrap_or_default(),
+                source.excerpt.as_deref().unwrap_or("—")
+            ),
+        )?;
     }
     Ok(())
 }
@@ -268,7 +282,7 @@ fn forget(id: &str, dry_run: bool, cli: &mut GraphCli, out: &mut dyn Write) -> R
             crate::maintain::forget_entity(index, local, revision)
         }
     };
-    let after = edit(&index, index.revision()).map_err(|e| e.to_string())?;
+    let after = edit(&index, index.revision()).map_err(graph_error)?;
     let approved = Removal::between(&index, &after);
     let listing = approved.listing(&index, prefix_of(id));
     if dry_run {
@@ -284,7 +298,7 @@ fn forget(id: &str, dry_run: bool, cli: &mut GraphCli, out: &mut dyn Write) -> R
         .rewrite(|current, revision| {
             let next = edit(current, revision)?;
             if Removal::between(current, &next) != approved {
-                return Err(crate::error::GraphError::Invalid(
+                return Err(GraphError::Invalid(
                     "the graph changed after the listing, so it no longer shows what would go; \
                      nothing deleted, run forget again"
                         .to_string(),
@@ -292,7 +306,7 @@ fn forget(id: &str, dry_run: bool, cli: &mut GraphCli, out: &mut dyn Write) -> R
             }
             Ok(next)
         })
-        .map_err(|e| e.to_string())?;
+        .map_err(graph_error)?;
     writeln!(out, "Deleted: {}.", id.trim()).map_err(io)
 }
 
@@ -407,12 +421,12 @@ fn merge(from: &str, into: &str, cli: &mut GraphCli, out: &mut dyn Write) -> Res
         name(into_local)?,
         into.trim()
     );
-    ask(cli, &frage)?;
+    ask(cli, &escape_controls(&frage))?;
     store
         .rewrite(|index, revision| {
             crate::maintain::merge_entities(index, from_local, into_local, revision)
         })
-        .map_err(|e| e.to_string())?;
+        .map_err(graph_error)?;
     writeln!(out, "Zusammengeführt: {} → {}.", from.trim(), into.trim()).map_err(io)
 }
 
@@ -425,12 +439,12 @@ fn rename(id: &str, name: &str, cli: &mut GraphCli, out: &mut dyn Write) -> Resu
         .ok_or_else(|| format!("Entity '{}' gibt es nicht", id.trim()))?;
     ask(
         cli,
-        &format!("'{alt}' ({}) in '{name}' umbenennen?", id.trim()),
+        &escape_controls(&format!("'{alt}' ({}) in '{name}' umbenennen?", id.trim())),
     )?;
     store
         .rewrite(|index, revision| crate::maintain::rename_entity(index, local, name, revision))
-        .map_err(|e| e.to_string())?;
-    writeln!(out, "Umbenannt: '{alt}' → '{name}'.").map_err(io)
+        .map_err(graph_error)?;
+    print_line(out, &format!("Umbenannt: '{alt}' → '{name}'."))
 }
 
 /// Bestätigt das Projekt-Bundle als eigenes — der ausdrückliche Weg für alle,
@@ -446,7 +460,7 @@ fn trust(cli: &GraphCli, out: &mut dyn Write) -> Result<(), String> {
             cli.project_dir.display()
         ));
     }
-    crate::trust::sign(&cli.project_dir, key).map_err(|e| e.to_string())?;
+    crate::trust::sign(&cli.project_dir, key).map_err(graph_error)?;
     writeln!(
         out,
         "Bestätigt: {} wird künftig gelesen.",
@@ -570,10 +584,10 @@ fn quarantine(cli: &mut GraphCli, out: &mut dyn Write) -> Result<(), String> {
         if !dir.join(crate::BUNDLE_INDEX).exists() {
             continue;
         }
-        let documents = crate::okf::bundle::broken_documents(dir).map_err(|e| e.to_string())?;
+        let documents = crate::okf::bundle::broken_documents(dir).map_err(graph_error)?;
         let mut paths = std::collections::BTreeSet::new();
         for (path, _) in documents {
-            broken.push(format!("{label}: {}", path.display()));
+            broken.push(escape_controls(&format!("{label}: {}", path.display())));
             paths.insert(path);
         }
         if !paths.is_empty() {
@@ -593,8 +607,8 @@ fn quarantine(cli: &mut GraphCli, out: &mut dyn Write) -> Result<(), String> {
     )?;
     for (dir, paths) in repairs {
         let moved = GraphStore::quarantine_broken_documents(dir, &paths);
-        for moved in moved.map_err(|e| e.to_string())? {
-            writeln!(out, "Quarantined: {}", moved.display()).map_err(io)?;
+        for moved in moved.map_err(graph_error)? {
+            print_line(out, &format!("Quarantined: {}", moved.display()))?;
         }
     }
     Ok(())
@@ -612,7 +626,7 @@ fn doctor(cli: &mut GraphCli, repair: bool, out: &mut dyn Write) -> Result<(), S
         return writeln!(out, "Keine Auffälligkeiten.").map_err(io);
     }
     for line in &all {
-        writeln!(out, "{line}").map_err(io)?;
+        print_line(out, line)?;
     }
     Err(format!("{} Auffälligkeit(en)", all.len()))
 }
@@ -620,12 +634,12 @@ fn doctor(cli: &mut GraphCli, repair: bool, out: &mut dyn Write) -> Result<(), S
 /// Projekt-Bundle lesend, Benutzer-Bundle so, dass es beim ersten Schreiben
 /// entsteht.
 fn open(cli: &GraphCli) -> Result<GraphFederation, String> {
-    let project = GraphStore::open_frozen(&cli.project_dir).map_err(|e| e.to_string())?;
+    let project = GraphStore::open_frozen(&cli.project_dir).map_err(graph_error)?;
     let legacy = project.snapshot().workspace_scopes();
     let access = GraphAccess::project(cli.human.as_str(), "cli", &legacy);
     let access = GraphAccess::read_only(cli.human.as_str(), access.view.without_working());
     let fed = GraphFederation::single(Arc::new(project), access);
-    let user = GraphStore::open_lazy(user_dir(cli)?).map_err(|e| e.to_string())?;
+    let user = GraphStore::open_lazy(user_dir(cli)?).map_err(graph_error)?;
     Ok(fed.with_user(Arc::new(user)))
 }
 
@@ -642,21 +656,22 @@ fn promote_to_user(id: &str, cli: &mut GraphCli, out: &mut dyn Write) -> Result<
             )
         })?;
 
-    // Der Mensch sieht, WAS er freigibt — samt der Belegstellen, die mitgehen.
+    // The human sees WHAT they approve, including the evidence that goes along.
+    // Escaped per field: the line breaks of the question itself are real.
     let mut frage = format!(
         "({}) --[{}]--> ({})\n  Status: {} | Vertrauen: {:.2}\n",
-        export.subject.canonical_name,
-        export.claim.predicate,
-        export.object.canonical_name,
+        escape_controls(&export.subject.canonical_name),
+        escape_controls(&export.claim.predicate),
+        escape_controls(&export.object.canonical_name),
         export.claim.status,
         export.claim.confidence
     );
     for source in export.sources.iter().filter(|s| s.is_foreign()) {
         frage.push_str(&format!(
             "  Quelle {} ({}): {}\n",
-            source.id,
-            source.source_type,
-            source.excerpt.as_deref().unwrap_or("—")
+            escape_controls(&source.id),
+            escape_controls(&source.source_type),
+            escape_controls(source.excerpt.as_deref().unwrap_or("—"))
         ));
     }
     frage.push_str(
@@ -668,7 +683,7 @@ fn promote_to_user(id: &str, cli: &mut GraphCli, out: &mut dyn Write) -> Result<
 
     let receipt = fed
         .promote_to_user(id, cli.human.clone())
-        .map_err(|e| e.to_string())?;
+        .map_err(graph_error)?;
     writeln!(
         out,
         "Übernommen als {USER_PREFIX}{}{}.",
@@ -679,5 +694,5 @@ fn promote_to_user(id: &str, cli: &mut GraphCli, out: &mut dyn Write) -> Result<
             ""
         }
     )
-    .map_err(|e| e.to_string())
+    .map_err(io)
 }
