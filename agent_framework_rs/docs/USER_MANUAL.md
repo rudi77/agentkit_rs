@@ -231,7 +231,8 @@ Check the output before sharing it.
 
 - `auto` (Default): Azure, wenn `AZURE_OPENAI_*` gesetzt ist, sonst OpenAI bzw. lokaler
   Server (`OPENAI_API_KEY` **oder** `OPENAI_BASE_URL` gesetzt), sonst Anthropic
-  (`ANTHROPIC_API_KEY`), sonst Demo.
+  (`ANTHROPIC_API_KEY`), sonst Demo. `agentkit work run` and `work resume` never fall back to
+  demo: without any provider they end with exit 3 unless you pass `--demo`.
 - `azure` / `openai` / `anthropic`: erzwingt den jeweiligen Pfad (`openai` deckt auch lokale Server ab).
 - `openai/responses`: der OpenAI-Pfad (dieselben `OPENAI_*`-Werte), fest auf der Responses API —
   wie `openai` mit `--wire-api responses`. `--wire-api chat` bzw. `OPENAI_WIRE_API=chat` dazu

@@ -1364,10 +1364,11 @@ exec agentkit work run "$id" -y --provider openai </dev/null
   the remaining time as their own limit). `--max-steps` bounds the steps of one attempt, but not a
   single tool call or model call that hangs. Keep a generous time limit at the scheduler as a
   backstop; each recipe below shows one.
-- **Name the provider.** Pass `--provider <name>` (or set `AGENTKIT_PROVIDER`). With the default
-  `auto`, an account without keys silently falls back to demo mode: scripted answers, no real
-  model, and an item can still end up completed. Only a named provider that is not set up stops
-  the run with exit code `3`.
+- **Name the provider.** Pass `--provider <name>` (or set `AGENTKIT_PROVIDER`). The default `auto`
+  takes the first provider that is set up, so another key in the account can change which one works.
+  A named provider that is not set up, and `auto` without any provider, stop the run with exit code
+  `3`; `work run` uses demo mode (scripted answers, no real model) only with `--demo` or
+  `--provider demo`.
 - **Working directory = the workspace.** The project lives under `<workspace>/.agentkit/work/<id>/`
   and `work run` looks for it relative to the working directory (or `-w <workspace>`). A `.env` is
   read from the working directory too.
@@ -1402,7 +1403,7 @@ For the same reason there is no separate exit code for "locked". Exit codes of `
 |---|---|
 | `0` | the run is finished: every item reached an end state and at least one work item completed |
 | `1` | anything else: blocked, budget used up, waiting for `work approve`, stopped with SIGINT, project locked, unknown `--provider` value, other errors |
-| `3` | the provider named with `--provider` or `AGENTKIT_PROVIDER` is not set up (checked before the project is touched; not raised with `auto`, see "Name the provider") |
+| `3` | the provider named with `--provider` or `AGENTKIT_PROVIDER` is not set up, or `auto` finds none (checked before the project is touched, see "Name the provider") |
 | `130` | a second SIGINT ended the process without cleanup; `work.lock` stays behind |
 
 A scheduler that alerts on a non-zero exit therefore also alerts when a run waits for a person,
