@@ -987,6 +987,9 @@ The usual options such as `--provider`, `--model`, `--hooks`, `--dry-run` and
 cannot ask for approval. It runs only programs on the allow list unless you
 pass `-y` to approve all commands.
 
+A request line longer than 32 MiB gets the error `-32600` with the id `null`.
+The server skips that line and keeps serving.
+
 #### Share a skill as a resource and a prompt
 
 Suppose `./shared/review/SKILL.md` contains the following text.
