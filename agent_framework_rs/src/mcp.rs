@@ -756,6 +756,11 @@ fn url_origin(url: &str) -> String {
     }
 }
 
+/// Asks whether the server with this command line may start again.
+fn ask_to_start(approve: &ApproveFn, line: &str) -> bool {
+    crate::ApprovalRequest::new("mcp_server", line).ask(approve, line)
+}
+
 /// `word` quoted for a POSIX shell unless it is plainly safe.
 fn shell_word(word: &str) -> String {
     let plain = |c: char| c.is_ascii_alphanumeric() || "-_./:=@%+,".contains(c);
@@ -1101,7 +1106,7 @@ impl Link {
                 "MCP server '{label}' stopped; it is not started again: a restart \
                  needs approval, and this session has no approval callback"
             )),
-            Some(approve) if !approve(&line) => Err(format!(
+            Some(approve) if !ask_to_start(&approve, &line) => Err(format!(
                 "MCP server '{label}' stopped; restart not approved: {line}"
             )),
             Some(_) => Ok(()),
@@ -2359,7 +2364,7 @@ impl McpHub {
                 .is_none()
                 .then(|| Launch::of(&s.spec).command_line());
             match line {
-                Some(line) if !approve(&line) => results.push(McpRetry {
+                Some(line) if !ask_to_start(&approve, &line) => results.push(McpRetry {
                     server: s.name().to_string(),
                     outcome: Err(format!("retry not approved: {line}")),
                     before_run: true,
@@ -4560,6 +4565,39 @@ done"#;
         // It counted against the bound: two explicit retries are left.
         let err = hub.retry(None).unwrap()[0].outcome.clone().unwrap_err();
         assert!(err.ends_with("(1 retry left)"), "{err}");
+    }
+
+    /// A question asked while another one is being answered shows its own
+    /// request, and the outer one is back afterwards.
+    #[test]
+    fn nested_approval_never_shows_the_outer_request() {
+        use crate::ApprovalRequest;
+
+        let seen = Arc::new(Mutex::new(Vec::new()));
+        let log = seen.clone();
+        let hub = hub_with_missing_server(true);
+        hub.set_restart_approval(Arc::new(move |line: &str| {
+            let tool = ApprovalRequest::for_command(line).map(|r| r.tool);
+            log.lock().unwrap().push(tool);
+            false
+        }));
+        let log = seen.clone();
+        let outer: ApproveFn = Arc::new(move |command: &str| {
+            hub.retry_before_run();
+            let tool = |c: &str| ApprovalRequest::for_command(c).map(|r| r.tool);
+            log.lock().unwrap().extend([tool("rm file"), tool(command)]);
+            true
+        });
+        let url = "https://example.org/";
+        ApprovalRequest::new("web_fetch", url).ask(&outer, &format!("web_fetch {url}"));
+        assert_eq!(
+            *seen.lock().unwrap(),
+            [Some("mcp_server"), None, Some("web_fetch")]
+        );
+        assert_eq!(
+            ApprovalRequest::for_command("web_fetch https://example.org/"),
+            None
+        );
     }
 
     #[test]

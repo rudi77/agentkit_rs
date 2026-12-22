@@ -355,8 +355,69 @@ pub struct Checkpoint {
     pub(crate) nachher: Option<Fingerprint>,
 }
 
-/// Approve-Callback für `run_shell`: bekommt den Befehl, gibt `true` zum Ausführen.
+/// Approval callback for `run_shell`: gets the command, returns `true` to run
+/// it. Other tools ask with a command of their own (`web_fetch <url>`); which
+/// tool asks tells [`ApprovalRequest::for_command`], never the command itself.
+/// Whoever calls the callback does so through [`ApprovalRequest::ask`].
 pub type ApproveFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// Which tool an approval is for, and what it is about to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalRequest {
+    /// The asking tool: `run_shell`, `shell_start` or `web_fetch`; also
+    /// `mcp_server` (starting a server again) and `work_check` (the check
+    /// command of a work item).
+    pub tool: &'static str,
+    /// What the tool acts on: the command, or the URL as it is fetched.
+    pub text: String,
+}
+
+thread_local! {
+    /// The running approval: its command and its request.
+    static APPROVAL_REQUEST: std::cell::RefCell<Option<(String, ApprovalRequest)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+impl ApprovalRequest {
+    pub fn new(tool: &'static str, text: &str) -> Self {
+        ApprovalRequest {
+            tool,
+            text: text.to_string(),
+        }
+    }
+
+    /// The request an [`ApproveFn`] is asked about with `command`; `None`
+    /// when nobody named the tool behind exactly this command. A callback
+    /// that asks about something else on its own thus never gets the request
+    /// it runs for.
+    ///
+    /// Kept beside the callback instead of in its signature, so it also gets
+    /// through callbacks that wrap another one. Bound to the calling thread:
+    /// a callback that asks on another thread reads it before it hands over.
+    pub fn for_command(command: &str) -> Option<ApprovalRequest> {
+        APPROVAL_REQUEST.with(|r| {
+            r.borrow()
+                .as_ref()
+                .filter(|(asked, _)| asked == command)
+                .map(|(_, request)| request.clone())
+        })
+    }
+
+    /// Calls `approve` with `command` as the question about this request.
+    /// May be nested: the outer request is back when this one is answered.
+    pub fn ask(self, approve: &ApproveFn, command: &str) -> bool {
+        /// Puts the outer request back, also when the callback panics.
+        struct Restore(Option<(String, ApprovalRequest)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                APPROVAL_REQUEST.with(|r| *r.borrow_mut() = self.0.take());
+            }
+        }
+        let request = Some((command.to_string(), self));
+        let _outer = Restore(APPROVAL_REQUEST.with(|r| r.replace(request)));
+        approve(command)
+    }
+}
 
 /// Leitplanken für `run_shell` — aus dem Frontmatter der Projekt-Instruktionen
 /// (`AGENTS.md`, siehe [`crate::load_project_instructions`]).
@@ -1877,8 +1938,8 @@ impl CodingTools {
 
     /// Guardrails, protected paths and the approval callback for a shell
     /// command. `Some(text)` = refused, `text` is the soft tool result.
-    /// Shared by `run_shell` and `shell_start`.
-    fn shell_vorpruefung(&self, command: &str) -> Option<String> {
+    /// Shared by `run_shell` and `shell_start`; `tool` is the one that asks.
+    fn shell_vorpruefung(&self, tool: &'static str, command: &str) -> Option<String> {
         // Guardrails BEFORE the approval callback: `-y` lives in the callback,
         // and a block it could lift would be no block. The refusal is a soft
         // result, like a refusal by the human: the model should correct itself,
@@ -1902,7 +1963,7 @@ Verhalten herstellt."
         }
         if self.inner.approval
             && !self.guardrails.erlaubt(command)
-            && !(self.inner.approve)(command)
+            && !ApprovalRequest::new(tool, command).ask(&self.inner.approve, command)
         {
             return Some("ABGELEHNT vom Benutzer.".to_string());
         }
@@ -1924,7 +1985,7 @@ Verhalten herstellt."
     }
 
     pub fn run_shell(&self, command: &str) -> Result<String, String> {
-        if let Some(refused) = self.shell_vorpruefung(command) {
+        if let Some(refused) = self.shell_vorpruefung("run_shell", command) {
             return Ok(refused);
         }
         let mut cmd = shell_command(command);
