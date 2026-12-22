@@ -494,6 +494,56 @@ fn a_check_that_drops_the_commit_of_an_earlier_attempt_does_not_complete_the_ite
     project.cleanup();
 }
 
+/// The same when the check drops the commit and then rejects: a retry on the
+/// shortened branch would pass without it and nobody would learn of the loss.
+/// Also when a later check of a composite cannot give a verdict.
+#[test]
+fn a_dropped_commit_is_reported_whatever_the_check_answers() {
+    let tests = |command: &str| VerificationPolicy::AutomatedTests {
+        command: command.to_string(),
+    };
+    let reset = "git reset --hard main";
+    let cases = [
+        (
+            "rejected",
+            tests("git show-ref --verify --quiet refs/heads/none"),
+        ),
+        ("review", VerificationPolicy::PeerReview),
+        ("not_startable", tests("agentkit-no-such-program")),
+    ];
+    for (name, second) in cases {
+        let project = Project::new(name);
+        let policy = VerificationPolicy::Composite(vec![tests(reset), second]);
+        project.add("W-1", &[], policy);
+        let executor = Script::new(vec![write("feature.txt"), finds("feature.txt")]);
+        executor.verdicts.lock().unwrap().push_back("REJECTED");
+
+        let err = project.run(&executor).unwrap_err().to_string();
+
+        assert!(err.contains("is no longer in branch"), "{name}: {err}");
+        let state = project.store.snapshot();
+        assert_eq!(state.attempts.len(), 1, "{name}: no retry");
+        let failure = state.attempts["A-1"].failure.as_ref().unwrap();
+        assert_eq!(failure.kind, FailureKind::CommitFailure, "{name}");
+        project.cleanup();
+    }
+}
+
+/// A rejection that leaves the branch alone is an ordinary retry.
+#[test]
+fn a_rejection_that_keeps_the_commits_leads_to_a_retry() {
+    let project = Project::new("plain_rejection");
+    let command = "git ls-files --error-unmatch second.txt".to_string();
+    project.add("W-1", &[], VerificationPolicy::AutomatedTests { command });
+
+    let reason = project
+        .run(&Script::new(vec![write("first.txt"), write("second.txt")]))
+        .unwrap();
+
+    assert_eq!(reason, CompletionReason::AllItemsDone);
+    project.cleanup();
+}
+
 /// A check that leaves the branch alone or commits on top of it passes, and
 /// the retained commit is delivered.
 #[test]
