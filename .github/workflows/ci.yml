@@ -45,8 +45,11 @@ jobs:
         # die Default-Features und damit die `cfg(not(feature = …))`-Zweige, die
         # zweite den Code hinter den Features.
         include:
+          # The `--locked` line alone runs the default features: the tests of the
+          # LLM clients (`openai`) and of the MCP HTTP transport (`mcp-http`).
           - crate: agent_framework_rs
             tests: |
+              --locked
               --locked --no-default-features
               --locked --no-default-features --features ctxman
               --locked --no-default-features --features tui
