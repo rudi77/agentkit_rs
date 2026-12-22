@@ -334,15 +334,18 @@ function Invoke-Smoke {
             Write-Ok 'Betrachter aktiv'
         }
 
-        # 6) Die schlanke Variante darf kein TUI enthalten — sonst wäre sie
-        #    versehentlich doch die volle. Ohne das Feature weist `--tui` sich
-        #    selbst ab und kehrt zurück; die volle Variante würde hier ein UI
-        #    starten und hängen, deshalb nur für die cli-Variante.
+        # 6) The slim variant must not contain a TUI, otherwise it would be the
+        #    full one by accident. Without the feature, `--tui` is refused; the
+        #    full variant would start a UI here and hang, so only the cli
+        #    variant is checked.
         if (-not $HasTui) {
-            Write-Info 'Rauchtest: kein TUI in der schlanken Variante…'
+            Write-Info 'Smoke test: no TUI in the slim variant…'
             $out = Invoke-Capture @('--tui')
-            if ($out -notmatch 'kein TUI') { throw "cli-Variante enthält doch ein TUI:`n$out" }
-            Write-Ok '--tui wird korrekt abgewiesen'
+            if ($out -notmatch 'kein TUI') { throw "The cli variant contains a TUI after all:`n$out" }
+            # The refusal exits with 1. Here that is the expected result and must not
+            # stay behind as the exit code of this script.
+            $global:LASTEXITCODE = 0
+            Write-Ok '--tui is refused as expected'
         }
     }
     finally {
