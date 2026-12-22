@@ -933,8 +933,10 @@ AGENTKIT_MCP_HANDSHAKE_TIMEOUT=120 agentkit "…"   # oder die Frist hochsetzen
 `AGENTKIT_MCP_CALL_TIMEOUT` defaults to 120 seconds per tool call, resource
 read or resource list. All pages of one server's list share that deadline.
 
-If a stdio server rejects a message without naming the request (a JSON-RPC error with the
-id `null`), agentkit waits until the deadline and quotes that error in the timeout message.
+A server can send a JSON-RPC error with the id `null` when it could not read the id of the
+message it rejects. A stdio call that is waiting at that moment goes on waiting for its answer.
+If none comes, its error message quotes the code and the message of that error. A call to a
+URL server that gets no other response ends with that error.
 
 ### Beispiel: der OKF-Wissensserver
 
