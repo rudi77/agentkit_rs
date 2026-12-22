@@ -28,6 +28,7 @@ use crate::tools::{CarrierId, ToolRegistry};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ctxman::compaction::{
@@ -247,6 +248,9 @@ struct LlmCompactionModel {
     /// Where the usage of each call goes until the agent emits it, see
     /// [`ManagedContext::take_usage`].
     usage: Arc<Mutex<Vec<Usage>>>,
+    /// Counts every call, see
+    /// [`ManagedContext::take_call_count`].
+    call_count: Arc<AtomicUsize>,
 }
 
 impl CompactionModel for LlmCompactionModel {
@@ -272,6 +276,7 @@ impl CompactionModel for LlmCompactionModel {
             .llm
             .complete_with_usage(&[json!({"role": "user", "content": prompt})], None);
         // Also for a failed reply: the provider billed it.
+        self.call_count.fetch_add(1, Ordering::SeqCst);
         if let Some(usage) = usage {
             record_usage(&self.usage, usage);
         }
@@ -364,6 +369,9 @@ pub struct ManagedContext {
     /// emits it as `token_usage` ([`ManagedContext::take_usage`]); shared with
     /// the compaction model of every session.
     usage: Arc<Mutex<Vec<Usage>>>,
+    /// The number of the same calls, also of those without reported usage
+    /// ([`ManagedContext::take_call_count`]); shared like `usage`.
+    call_count: Arc<AtomicUsize>,
     /// Baut die Dienste einer Session — für die erste und für jede nach
     /// [`ManagedContext::reset`].
     services: ServiceFactory,
@@ -435,7 +443,9 @@ impl ManagedContext {
 
         let fact_listener: Arc<Mutex<Option<crate::FactListener>>> = Arc::default();
         let usage: Arc<Mutex<Vec<Usage>>> = Arc::default();
+        let call_count: Arc<AtomicUsize> = Arc::default();
         let compaction_usage = usage.clone();
+        let compaction_calls = call_count.clone();
         // Die Services gehören der Session. Eine Fabrik statt eines Werts, weil
         // `reset` eine FRISCHE Session braucht — mit denselben Diensten.
         let state_dir = cfg.state_dir.clone();
@@ -458,6 +468,7 @@ impl ManagedContext {
                 compaction_model: Some(Box::new(LlmCompactionModel {
                     llm: compaction_llm.clone(),
                     usage: compaction_usage.clone(),
+                    call_count: compaction_calls.clone(),
                 })),
                 promotion_sink: Some(Box::new(FilePromotionSink {
                     path: facts.clone(),
@@ -484,6 +495,7 @@ impl ManagedContext {
             tokenizer,
             fact_listener,
             usage,
+            call_count,
             services,
         })
     }
@@ -547,7 +559,9 @@ impl ManagedContext {
         let tokenizer = policy.tokenizer.clone();
         let tokenizer_name = tokenizer.clone();
         let usage: Arc<Mutex<Vec<Usage>>> = Arc::default();
+        let call_count: Arc<AtomicUsize> = Arc::default();
         let compaction_usage = usage.clone();
+        let compaction_calls = call_count.clone();
         let services: ServiceFactory = Arc::new(move || {
             Ok(CtxmanServices {
                 blob_store: Box::new(InMemoryBlobStore::new()),
@@ -556,6 +570,7 @@ impl ManagedContext {
                 compaction_model: Some(Box::new(LlmCompactionModel {
                     llm: llm.clone(),
                     usage: compaction_usage.clone(),
+                    call_count: compaction_calls.clone(),
                 })),
                 promotion_sink: None,
                 ..Default::default()
@@ -567,6 +582,7 @@ impl ManagedContext {
             snapshot_path: PathBuf::new(),
             fact_listener: Arc::default(),
             usage,
+            call_count,
             services,
             resumed: false,
             tokenizer,
@@ -956,6 +972,15 @@ impl ManagedContext {
     /// model, and `--usage-file` names only the agent's model.
     pub fn take_usage(&self) -> Vec<Usage> {
         std::mem::take(&mut *self.usage.lock().unwrap())
+    }
+
+    /// The number of compaction and fact-extraction calls since the last
+    /// call; resets it. Counts what [`ManagedContext::take_usage`] cannot: a
+    /// call without reported usage, and one whose usage was merged into
+    /// another entry of the bounded buffer. The agent emits each call as a
+    /// `model_call` record ([`crate::MODEL_CALL`]).
+    pub fn take_call_count(&self) -> usize {
+        self.call_count.swap(0, Ordering::SeqCst)
     }
 
     /// Jedes Segment einzeln, in Render-Reihenfolge, plus Policy-Eckdaten —
@@ -1353,6 +1378,31 @@ mod tests {
         assert_eq!(total.output_tokens, 2 * n);
         assert_eq!(total.cached_input_tokens, n);
         assert_eq!(buffer[1], one, "only the oldest entries merge");
+    }
+
+    /// The call count does not depend on that bound: a merge loses the split
+    /// of the usage, never a call.
+    #[test]
+    fn every_call_counts_beyond_the_usage_buffer() {
+        let reported = Usage {
+            input_tokens: 1,
+            ..Usage::default()
+        };
+        let model = LlmCompactionModel {
+            llm: Arc::new(crate::testing::FakeLlm::new(vec![]).with_complete_usage(reported)),
+            usage: Arc::default(),
+            call_count: Arc::default(),
+        };
+        let request = CompactionRequest {
+            window: Vec::new(),
+            prompt_template_id: String::new(),
+            model: String::new(),
+        };
+        for _ in 0..MAX_ABGEHOLT + 1 {
+            model.summarize(&request).unwrap();
+        }
+        assert_eq!(model.usage.lock().unwrap().len(), MAX_ABGEHOLT);
+        assert_eq!(model.call_count.load(Ordering::SeqCst), MAX_ABGEHOLT + 1);
     }
 
     /// Die Naht für Frontends: ein promoteter Fakt geht in die Fakten-Datei
