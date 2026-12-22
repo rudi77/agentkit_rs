@@ -265,6 +265,11 @@ pub enum FailureKind {
     /// Umfang) — das Integrations-Item bleibt `Failed`, der Lauf endet
     /// `Blocked` (siehe `scheduler::decide`).
     MergeConflict,
+    /// Under Git isolation the agent succeeded, but its changes are not
+    /// committed on the item branch (failed `git commit`, or recovery found
+    /// a succeeded attempt without its commit). The changes stay uncommitted
+    /// in the item's worktree, and the next attempt continues on them.
+    CommitFailure,
 }
 
 /// Ein gescheiterter Versuch trägt seine Ursache in den nächsten Anlauf weiter
