@@ -289,8 +289,8 @@ Tests (alle offline, `ScriptedExecutor`):
   der Lauf pausiert, ein Resume setzt beide fort.
 - **Harter Fehler:** Ein Worker liefert `WorkError`; der zweite Versuch läuft zu Ende und wird
   journalt, danach kommt der Fehler zurück.
-- **Budget:** Läuft das Wall-Time-Budget ab, während Versuche laufen, pausiert der Lauf erst
-  nach deren Ende.
+- **Budget:** When the wall-time budget runs out while attempts are running, the runner stops them
+  as interrupted (since #392) and the run pauses once they have ended.
 - **N = 1:** Die bestehende Suite bleibt unverändert grün.
 
 ### Phase 4 — Doku

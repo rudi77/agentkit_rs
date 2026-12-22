@@ -638,6 +638,17 @@ pub fn now_ms() -> u64 {
         .unwrap_or(0)
 }
 
+/// Kind and number of an ID as this crate assigns them: `E-3` is `("E", 3)`.
+/// `None` for anything else.
+pub(crate) fn split_id(id: &str) -> Option<(&str, u64)> {
+    let (kind, number) = id.split_once('-')?;
+    let digits = number.bytes().all(|b| b.is_ascii_digit());
+    if !digits || !matches!(kind, "E" | "C" | "S" | "EP") {
+        return None;
+    }
+    Some((kind, number.parse().ok()?))
+}
+
 /// Sortierschlüssel für IDs der Form `C-17`: numerisch, nicht lexikografisch
 /// (sonst stünde `C-10` vor `C-9`). Fällt auf 0 zurück, wenn kein Suffix da ist —
 /// die ID selbst bleibt zweiter Schlüssel, damit die Ordnung total ist.

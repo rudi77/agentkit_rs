@@ -4,6 +4,7 @@ use ulid::Ulid;
 use super::blob_ref::BlobRef;
 use super::enums::{Region, Role, SegmentState};
 use crate::error::CtxmanError;
+use crate::tokenization::TokenCounter;
 
 /// Das atomare Element des Contexts (Spec §2.2). Die Message-Liste der Provider-API wird
 /// ausschließlich aus Segmenten gerendert; das Segment ist Source of Truth, die Message-Liste
@@ -87,6 +88,16 @@ impl SegmentDraft {
             summary: None,
         }
     }
+}
+
+/// The text rendered in place of an externalized segment (Spec §2.4): its summary and
+/// how to expand it. The renderer emits it and the token count charges it, so both use
+/// this function.
+pub(crate) fn reference_hint(id: Ulid, summary: Option<&str>) -> String {
+    let summary = summary
+        .filter(|s| !s.is_empty())
+        .unwrap_or("(externalized)");
+    format!("{summary}\n[content externalized — expand_context_ref(segment_id=\"{id}\")]")
 }
 
 impl Segment {
@@ -258,10 +269,11 @@ impl Segment {
 
     // ---- Guard-Methoden (Zustandsübergänge, Spec §2.2) ----
 
-    /// Externalisiert das Segment (Minor GC, Spec §3.2 Schritt 2): Inhalt wandert atomar in den
-    /// Blob Store, `content := None`, `blob_ref := ref`, `summary := summary`,
-    /// `state := externalized`. Da blob_ref gesetzt wird, bleibt I2 (§2.2) gewahrt.
-    /// I1 (§2.2): auf Static-Segmenten verboten.
+    /// Externalizes the segment (Minor GC, Spec §3.2 step 2): the content has moved to the
+    /// blob store, so `content := None`, `blob_ref := ref`, `summary := summary` and
+    /// `state := externalized`. Setting `blob_ref` preserves I2 (§2.2). `tokens` has to
+    /// cover the text rendered from now on: the summary plus the reference hint.
+    /// I1 (§2.2): not allowed on static segments.
     pub fn externalize(
         &mut self,
         blob_ref: BlobRef,
@@ -272,13 +284,21 @@ impl Segment {
         self.content = None;
         self.blob_ref = Some(blob_ref);
         self.summary = summary;
-        // Spec §2.6/§4.3-Spiegel des Blob-Append-Pfads: die summary ist Render-Ersatz UND
-        // Token-Basis. Ohne die Neuzählung bliebe der volle Original-Zählwert stehen und
-        // die Watermark würde durch Externalisierung nie sinken.
+        // Spec §2.6/§4.3, as in the blob append path: `tokens` is the count of
+        // `reference_hint`, the text rendered from now on. With the count of the
+        // original content the watermark would never drop through externalization.
         self.tokens = tokens;
         self.state = SegmentState::Externalized;
         // I2 bleibt gewahrt: blob_ref != None.
         Ok(())
+    }
+
+    /// Sets the token count of an externalized segment to that of the text rendered in its
+    /// place; other segments keep theirs.
+    pub(crate) fn recount_reference_hint(&mut self, counter: &dyn TokenCounter) {
+        if self.state == SegmentState::Externalized {
+            self.tokens = counter.count(&reference_hint(self.id, self.summary()));
+        }
     }
 
     /// Soft-Delete via Eviction (Spec §2.2 I3 / §3.2 Schritt 1+3): nur `state := evicted`.

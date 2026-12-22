@@ -130,8 +130,11 @@ and the primary ID are ignored.
 
 Each step starts with the primary. On HTTP 429, HTTP 529 or a provider overload
 or rate-limit error before the first chunk, agentkit tries the next model in
-order. Each model gets its own stream retries. The process-wide rate-limit
-pause still applies. A refusal, invalid request or connection failure does
+order. Each model gets its own stream retries. A `Retry-After` of up to 60 seconds
+pauses all requests to the model that sent it, not those to the next one. The following
+step starts with the primary again and waits for the rest of its pause. A longer
+`Retry-After` pauses nothing: the following step asks the primary at once. If your account puts several
+models under one quota, the next model can be limited as well. A refusal, invalid request or connection failure does
 not trigger a switch.
 
 After the first chunk, retries stay with that model even if agentkit needs
@@ -229,9 +232,11 @@ Check the output before sharing it.
 
 **Provider-Wahl** über `--provider`:
 
-- `auto` (Default): Azure, wenn `AZURE_OPENAI_*` gesetzt ist, sonst OpenAI bzw. lokaler
-  Server (`OPENAI_API_KEY` **oder** `OPENAI_BASE_URL` gesetzt), sonst Anthropic
-  (`ANTHROPIC_API_KEY`), sonst Demo.
+- `auto` (default): Azure if `AZURE_OPENAI_*` is set, else OpenAI or a local server
+  (`OPENAI_API_KEY` **or** `OPENAI_BASE_URL` set), else Anthropic (`ANTHROPIC_API_KEY`), else demo.
+  An empty variable counts as not set. `agentkit work run` and `work resume` never fall back to
+  demo: without any provider they end with exit 3 unless demo is chosen explicitly (`--demo`, or
+  `demo` as the provider).
 - `azure` / `openai` / `anthropic`: erzwingt den jeweiligen Pfad (`openai` deckt auch lokale Server ab).
 - `openai/responses`: der OpenAI-Pfad (dieselben `OPENAI_*`-Werte), fest auf der Responses API —
   wie `openai` mit `--wire-api responses`. `--wire-api chat` bzw. `OPENAI_WIRE_API=chat` dazu
@@ -987,6 +992,9 @@ The usual options such as `--provider`, `--model`, `--hooks`, `--dry-run` and
 cannot ask for approval. It runs only programs on the allow list unless you
 pass `-y` to approve all commands.
 
+A request line longer than 32 MiB gets the error `-32600` with the id `null`.
+The server skips that line and keeps serving.
+
 #### Share a skill as a resource and a prompt
 
 Suppose `./shared/review/SKILL.md` contains the following text.
@@ -1028,9 +1036,10 @@ resource and prompt requests with `-32601` (method not found).
 
 ### agentkit im Editor (ACP)
 
-`agentkit acp` spricht das **Agent Client Protocol**, mit dem Editoren wie Zed einen Agenten
-als Kindprozess einbinden. Der Editor zeigt die Antwort, jeden Werkzeug-Aufruf und den Plan;
-Shell-Freigaben erscheinen als Dialog im Editor.
+`agentkit acp` speaks the **Agent Client Protocol**, which editors like Zed use to run an agent
+as a child process. The editor shows the answer, every tool call and the plan.
+Approvals appear as a dialog in the editor: a shell command with its command line, a
+`web_fetch` as a fetch with its URL.
 
 ```json
 // Zed: settings.json
@@ -1144,13 +1153,14 @@ bindet.
   the workspace. Symlinks leading outside the allowed roots are rejected.
   This option grants no write access to `write_file` or `edit_file`. Shell
   commands already have their own access to the filesystem.
-- **Schreibgeschützte Pfade:** `--protect-paths 'tests/**,*.lock'` nennt kommagetrennte
-  Pfadmuster. `write_file` und `edit_file` lehnen **bestehende** Dateien ab, die darauf
-  passen — für den Haupt-Agenten und jeden Sub-Agenten; neue Dateien anzulegen bleibt erlaubt.
-  Gedacht für Dateien, die ein Auftrag nicht ändern darf (etwa Tests, gegen die später geprüft
-  wird). `run_shell` weist die naheliegenden Schreibwege auf solche Dateien ebenfalls ab
-  (Umleitung, `tee`, `sed -i`, `cp`/`mv`, Schreiben aus einem eingebetteten Skript); das ist
-  eine Heuristik und kein vollständiger Schutz. Lesen und Ausführen bleiben möglich.
+- **Write-protected paths:** `--protect-paths 'tests/**,*.lock'` takes comma-separated path
+  patterns. `write_file` and `edit_file` refuse **existing** files that match, for the main
+  agent and every sub-agent; creating new files stays allowed. The spelling of the path does
+  not matter: `sub/../x.lock`, an absolute path and, on Windows and macOS, a different case
+  count as the same file. Meant for files a task must not change (such as tests that are
+  checked against later). `run_shell` also refuses the obvious ways to write such files
+  (redirection, `tee`, `sed -i`, `cp`/`mv`, writing from an embedded script); that is a
+  heuristic, not complete protection. Reading and executing stay possible.
 - **Freigabe für Shell-Befehle:** `run_shell` fragt standardmäßig **vor jeder Ausführung** nach
   (im REPL über stdin, im TUI per Dialog). `--yes`/`-y` erlaubt automatisch — nur nutzen, wenn
   du dem Auftrag und der Umgebung vertraust (z. B. in einer isolierten CI). Für eine dauerhafte,
@@ -1168,7 +1178,9 @@ bindet.
   `"web_fetch": true` in `config.json` the agent gets the `web_fetch` tool: one GET of a
   public `http://` or `https://` URL. Each fetch asks for approval like a shell command (shown
   as `web_fetch <url>`, with `;`, `&`, `|`, `$`, `<`, `>` and backticks percent-encoded so the
-  URL stays one command; `-y`, `allow: ["web_fetch"]` in `config.json` or in the project
+  URL stays one command; an ACP editor shows a fetch with the plain URL instead; "always allow"
+  for it never covers a shell command that starts with `web_fetch`, nor the reverse; `-y`,
+  `allow: ["web_fetch"]` in `config.json` or in the project
   instructions skip the question, `deny: ["web_fetch"]` there blocks it even with `-y`), and
   `--dry-run` blocks it. Addresses in local or private networks (loopback, `10.x`,
   `192.168.x`, `169.254.x` with cloud metadata services, IPv6 outside global unicast, and IPv4
@@ -1309,11 +1321,21 @@ you trust.
   temporary copy, and the diff includes changes made by both session hooks.
   Every hook receives `AGENTKIT_HOOK_EVENT`. Prompt, answer and result variables contain
   the first 8,000 characters, with embedded NULs replaced by U+FFFD.
+- `AGENTKIT_TOOL_ARGS` holds the full arguments up to the size one environment variable
+  can have on Linux (128 KiB including the name; agentkit uses the same limit on every
+  system). Above that, a call matched by a `pre_tool` hook is refused: neither the hook nor the tool runs,
+  and the agent is told to split the call. The same happens when the environment as a whole
+  is too large. A `post_tool` hook gets the first 8,000 characters followed by
+  `…[truncated]` in both cases.
+- If your hook passes `AGENTKIT_TOOL_ARGS` on to another program's command line, that
+  program has its own, often smaller limit (about 32,000 characters on Windows). Check in
+  the hook that the program started, and exit 2 if it did not. Otherwise the call goes
+  through unchecked. Reading the variable inside the program avoids the problem.
 - `matcher` is a regular expression on the whole tool name. Omit it to match every
   supported tool. A matcher on a non-tool event invalidates the file. Tool hooks cover
   coding, MCP and graph tools wherever available, including demo agents, sub-agents,
   swarm members and work items. MCP hooks use the calling session's workspace.
-- Exit 0 means success. A command that fails to start, exceeds its `timeout` (default
+- Exit 0 means success. A command that fails to start for another reason, exceeds its `timeout` (default
   60 seconds) or exits with a code other than 0 or 2 allows the operation to continue.
   The tool result carries a note, or agentkit warns on stderr for other events.
   Cancelling a pending prompt or pre-tool check prevents the prompt or call from proceeding.
@@ -1756,7 +1778,9 @@ One-shot runs (`-p`) never write checkpoints.
 - One process at a time: the first process holds a lock on the directory until it ends.
   A second process on the same session keeps its stack in memory and says so.
 - Changed files are not overwritten: each stored change remembers what the file looked
-  like right after the edit. If the file has changed since (by hand, in another
+  like right after the edit. A `post_tool` hook such as a formatter counts as part of the
+  edits it reworks, also in files of earlier changes. A change you save while such a hook
+  runs cannot be told apart from the hook's, so `/undo` can overwrite it. If the file has changed since (by hand, in another
   session), `/undo` refuses that change and keeps it, instead of overwriting your work;
   `/undo all` stops there. A change whose restore fails also stays.
 - The same limits as in memory: at most 50 entries, at most 1 MiB per file (larger files
@@ -1810,8 +1834,11 @@ precedence over the `AGENTS.md` of every enclosing directory, the workspace one 
 where they conflict.
 
 - A first write or edit below that directory is not executed: it fails with the
-  instructions as its message, and the agent repeats it if the instructions allow it.
-- After `/clear`, a rewind or a compaction the file is shown again with the next read.
+  instructions as its message, and the agent repeats it if the instructions allow it. This
+  covers every write of the same model response. If the context management drops the
+  instructions again during the same request, later writes run and repeat them.
+- After `/clear`, a rewind or a compaction the file is shown again with the next read. The
+  same happens when the context management drops the tool result that carried it.
 - Only `AGENTS.md` is read, never `CLAUDE.md`.
 - `grep` and `glob_files` do not trigger it.
 - Directories such as `node_modules`, `target` or `.git` are skipped, and so are
