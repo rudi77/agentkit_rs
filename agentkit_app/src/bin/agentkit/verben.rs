@@ -32,7 +32,7 @@ use super::ausfuehren::open_trace;
 #[cfg(feature = "work")]
 use super::freigabe::{confirm_shell, Permissions};
 #[cfg(feature = "work")]
-use super::{enable_vt, install_ctrlc_handler, start, Pal, CURRENT_CANCEL};
+use super::{enable_vt, install_ctrlc_handler, start, Pal, CTRL_C, CURRENT_CANCEL};
 
 // ------------------------------------------------------------ Eigene Befehle
 
@@ -583,6 +583,10 @@ pub(super) fn run_work_cmd(rest: &[String]) -> std::io::Result<()> {
     install_ctrlc_handler();
     let cancel = new_cancel();
     *CURRENT_CANCEL.lock().unwrap() = Some(cancel.clone());
+    let notices = agentkit_work::WorkNotices {
+        hooks: &agentkit::WorkspaceHooks::from_env,
+        stop: CTRL_C.get_or_init(new_cancel).clone(),
+    };
 
     // Die globalen Frontend-Flags (`--swarm`/`--no-swarm`, `--graph DIR`,
     // `--graph-readonly`) kennt `agentkit_work::cli` nicht — sie würden dort
@@ -685,7 +689,13 @@ pub(super) fn run_work_cmd(rest: &[String]) -> std::io::Result<()> {
         // das Feld muss nur mitziehen, damit `WorkCliDeps` kompiliert.
         allow_read: Vec::new(),
     };
-    let code = agentkit_work::cli::dispatch(&work_argv, deps);
+    let code = agentkit_work::cli::dispatch_with_notices(
+        &work_argv,
+        deps,
+        &notices,
+        &mut std::io::stdout(),
+        &mut std::io::stderr(),
+    );
     std::process::exit(code.code());
 }
 

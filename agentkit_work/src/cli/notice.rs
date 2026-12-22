@@ -3,13 +3,23 @@
 use std::sync::atomic::Ordering;
 use std::sync::mpsc::{self, Sender};
 use std::thread::JoinHandle;
-use std::time::Duration;
 
-use agentkit::{new_cancel, printable_line, Cancel, WorkspaceHooks};
+use agentkit::{printable_line, Cancel, WorkspaceHooks};
 use serde_json::json;
 
-use crate::model::{CompletionReason, WorkItemId, WorkProject};
+use crate::model::{WorkItemId, WorkProject};
 use crate::runner::NoticeReason;
+
+/// The hooks of [`super::dispatch_with_notices`].
+pub struct WorkNotices<'a> {
+    /// Loads the hooks for the workspace of the project, in the executable
+    /// [`WorkspaceHooks::from_env`]. Called only when a run starts.
+    pub hooks: &'a dyn Fn(&str) -> WorkspaceHooks,
+    /// Ends the hooks at once. The frontend sets it on Ctrl-C, together with
+    /// `WorkCliDeps::cancel`. That one cannot serve for both: the wall-time
+    /// budget sets it too, and its notice has to get out.
+    pub stop: Cancel,
+}
 
 /// Runs the hooks on a thread of its own, one notice after the other: a slow
 /// command must not hold up the coordinator, which starts items and watches
@@ -29,24 +39,16 @@ struct NoticeThread {
 }
 
 impl NoticeHooks {
-    /// Loads the hooks from where the item agents get theirs
-    /// ([`agentkit::Hooks::from_env`]).
-    pub(super) fn start(project: &WorkProject, run_id: &str) -> Self {
-        let hooks = WorkspaceHooks::from_env(&project.workspace);
-        let thread = hooks.has_work_notice().then(|| {
-            let (notices, received) = mpsc::channel();
-            let stop = new_cancel();
-            let hook_stop = stop.clone();
-            let handle = std::thread::spawn(move || {
-                for notice in received {
-                    hooks.work_notice(&notice, &hook_stop);
-                }
-            });
-            NoticeThread {
-                notices,
-                handle,
-                stop,
-            }
+    pub(super) fn start(
+        notices: Option<&WorkNotices<'_>>,
+        project: &WorkProject,
+        run_id: &str,
+    ) -> Self {
+        let thread = notices.and_then(|config| {
+            let hooks = (config.hooks)(&project.workspace);
+            hooks
+                .has_work_notice()
+                .then(|| NoticeThread::start(hooks, config.stop.clone()))
         });
         NoticeHooks {
             thread,
@@ -71,25 +73,34 @@ impl NoticeHooks {
         }));
     }
 
-    /// Waits for the hooks still running, each bounded by its timeout. A stop
-    /// request ends them. `ended` is how the run ended, `None` for an error.
-    pub(super) fn finish(self, cancel: &Cancel, ended: Option<CompletionReason>) {
+    /// Waits for the notices already sent, each hook bounded by its timeout.
+    /// After a canceled run (Ctrl-C, `work pause`, `work cancel`) they end
+    /// at once instead.
+    pub(super) fn finish(self, canceled: bool) {
         let Some(thread) = self.thread else {
             return;
         };
         drop(thread.notices);
-        // The wall-time budget sets the same switch to stop the attempts. A
-        // run that was not canceled must still get its notice out; from here
-        // on the switch means a stop request again.
-        if ended.is_some_and(|reason| reason != CompletionReason::Canceled) {
-            cancel.store(false, Ordering::SeqCst);
-        }
-        while !thread.handle.is_finished() {
-            if cancel.load(Ordering::SeqCst) {
-                thread.stop.store(true, Ordering::SeqCst);
-            }
-            std::thread::sleep(Duration::from_millis(20));
+        if canceled {
+            thread.stop.store(true, Ordering::SeqCst);
         }
         let _ = thread.handle.join();
+    }
+}
+
+impl NoticeThread {
+    fn start(hooks: WorkspaceHooks, stop: Cancel) -> Self {
+        let (notices, received) = mpsc::channel();
+        let hook_stop = stop.clone();
+        let handle = std::thread::spawn(move || {
+            for notice in received {
+                hooks.work_notice(&notice, &hook_stop);
+            }
+        });
+        NoticeThread {
+            notices,
+            handle,
+            stop,
+        }
     }
 }

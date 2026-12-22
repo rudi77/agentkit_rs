@@ -61,6 +61,7 @@ use stop::{cmd_cancel, cmd_pause};
 use watch::cmd_watch;
 
 pub use flags::takes_value;
+pub use notice::WorkNotices;
 
 #[cfg(test)]
 use crate::runner::WorkProgress;
@@ -157,6 +158,29 @@ pub fn dispatch_with_io(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> ExitCode {
+    dispatch_verb(argv, deps, None, out, err)
+}
+
+/// [`dispatch_with_io`] with `work_notice` hooks for `run` and `resume`. The
+/// other entry points run none, so a caller has to ask for commands of the
+/// user's configuration.
+pub fn dispatch_with_notices(
+    argv: &[String],
+    deps: WorkCliDeps<'_>,
+    notices: &WorkNotices<'_>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> ExitCode {
+    dispatch_verb(argv, deps, Some(notices), out, err)
+}
+
+fn dispatch_verb(
+    argv: &[String],
+    deps: WorkCliDeps<'_>,
+    notices: Option<&WorkNotices<'_>>,
+    out: &mut dyn Write,
+    err: &mut dyn Write,
+) -> ExitCode {
     // Messages and progress quote stored texts, git and the model.
     let err: &mut dyn Write = &mut display::Printable(err);
     if argv.is_empty() {
@@ -174,7 +198,7 @@ pub fn dispatch_with_io(
         // 'resume' ist ein Alias von 'run' — 'run' erholt sich ohnehin immer
         // zuerst über `recovery::recover_all` (siehe `cmd_run`-Doku), es gibt
         // fachlich keinen Unterschied.
-        "run" | "resume" => cmd_run(rest, &deps, out, err),
+        "run" | "resume" => cmd_run(rest, &deps, notices, out, err),
         "status" => cmd_status(rest, out, err),
         "items" => cmd_items(rest, out, err),
         "events" => cmd_events(rest, out, err),

@@ -3,58 +3,61 @@
 
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
-use std::sync::{Arc, Once};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agentkit::testing::FakeLlm;
-use agentkit::{new_cancel, AgentEvent, Cancel, ExitCode, Llm};
+use agentkit::{new_cancel, AgentEvent, Cancel, ExitCode, Hooks, Llm, WorkspaceHooks};
 use agentkit_work::{
-    dispatch_with_io, AgentExecutor, AgentWorkPackage, LlmBuilder, WorkCliDeps, WorkStore,
-    WorkSubmission, WorkToolCtx,
+    dispatch_with_io, dispatch_with_notices, AgentExecutor, AgentWorkPackage, LlmBuilder,
+    WorkCliDeps, WorkNotices, WorkStore, WorkSubmission, WorkToolCtx,
 };
 use serde_json::{json, Value};
 
 /// Upper bound for everything that must not wait for a hanging hook.
 const SOON: Duration = Duration::from_secs(40);
 
-/// One hook file for the whole process, because the environment is shared.
 /// What the hooks do depends on marker files in the workspace: `fail` breaks
-/// the first hook, `hang-<n>` makes the last one sleep into its timeout.
-fn use_test_hooks() {
-    static ONCE: Once = Once::new();
-    ONCE.call_once(|| {
-        let home =
-            std::env::temp_dir().join(format!("agentkit_notice_home_{}", std::process::id()));
-        std::fs::create_dir_all(&home).unwrap();
-        let (fail, save) = if cfg!(windows) {
-            (
-                "if (Test-Path fail) { exit 7 }",
-                "[IO.File]::AppendAllText(\"$PWD\\notices.jsonl\", [Console]::In.ReadToEnd())",
-            )
-        } else {
-            ("if [ -e fail ]; then exit 7; fi", "cat >> notices.jsonl")
-        };
-        let hang = |marker: &str| {
-            if cfg!(windows) {
-                format!("if (Test-Path {marker}) {{ Start-Sleep 300 }}")
-            } else {
-                format!("if [ -e {marker} ]; then sleep 300; fi")
-            }
-        };
-        let hooks = json!({"work_notice": [
-            {"command": fail},
-            {"command": save},
-            {"command": hang("hang-short"), "timeout": 3},
-            {"command": hang("hang-long"), "timeout": 300},
-        ]});
-        std::fs::write(home.join("hooks.json"), hooks.to_string()).unwrap();
-        std::env::set_var("AGENTKIT_HOME", &home);
-        std::env::remove_var("AGENTKIT_HOOKS");
-    });
+/// the first hook, `hang-<n>` makes the last ones run into their timeout. The
+/// long one writes to `beat.txt` as long as it lives.
+fn test_hooks(workspace: &str) -> WorkspaceHooks {
+    let (fail, save, short, long) = if cfg!(windows) {
+        (
+            "if (Test-Path fail) { exit 7 }",
+            "[IO.File]::AppendAllText(\"$PWD\\notices.jsonl\", [Console]::In.ReadToEnd())",
+            "if (Test-Path hang-short) { Start-Sleep 300 }",
+            "if (Test-Path hang-long) { 1..1500 | ForEach-Object { \
+             [IO.File]::AppendAllText(\"$PWD\\beat.txt\", 'x'); Start-Sleep -Milliseconds 200 } }",
+        )
+    } else {
+        (
+            "if [ -e fail ]; then exit 7; fi",
+            "cat >> notices.jsonl",
+            "if [ -e hang-short ]; then sleep 300; fi",
+            "if [ -e hang-long ]; then for i in $(seq 1500); do printf x >> beat.txt; sleep 0.2; done; fi",
+        )
+    };
+    let hooks = json!({"work_notice": [
+        {"command": fail},
+        {"command": save},
+        {"command": short, "timeout": 3},
+        {"command": long, "timeout": 300},
+    ]});
+    let hooks = Hooks::from_json(&hooks.to_string()).unwrap();
+    WorkspaceHooks::new(Arc::new(hooks), Path::new(workspace))
+}
+
+fn wait_for(what: &str, done: impl Fn() -> bool) {
+    let started = Instant::now();
+    while !done() {
+        assert!(started.elapsed() < SOON, "no {what}");
+        std::thread::sleep(Duration::from_millis(20));
+    }
 }
 
 /// Decides by the title of the item: `fail` fails, `wait` works until the stop
-/// switch is set, everything else succeeds.
+/// switch is set, `hold` until the file `release` exists, everything else
+/// succeeds. An independent review always fails.
 struct ByTitle(Cancel);
 
 impl AgentExecutor for ByTitle {
@@ -65,15 +68,18 @@ impl AgentExecutor for ByTitle {
         _store: Arc<WorkStore>,
         _on_event: &mut dyn FnMut(&AgentEvent),
     ) -> Result<String, String> {
+        if pkg.item.verifies.is_some() {
+            return Err("no verdict".to_string());
+        }
         match pkg.item.title.as_str() {
             "fail" => return Err("does not work".to_string()),
             "wait" => {
-                let deadline = Instant::now() + SOON;
-                while !self.0.load(Ordering::SeqCst) {
-                    assert!(Instant::now() < deadline, "no stop");
-                    std::thread::sleep(Duration::from_millis(5));
-                }
+                wait_for("a stop", || self.0.load(Ordering::SeqCst));
                 return Ok("(abgebrochen)".to_string());
+            }
+            "hold" => {
+                let release = Path::new(&pkg.workspace).join("release");
+                wait_for("release", || release.exists());
             }
             _ => {}
         }
@@ -98,7 +104,15 @@ impl Drop for Project {
 impl Project {
     /// Project `demo` with `items` and the extra `create` flags.
     fn new(items: Value, flags: &[&str]) -> Self {
-        use_test_hooks();
+        Self::create(Some(items), flags)
+    }
+
+    /// Project `demo` without items: the first attempt plans them.
+    fn empty() -> Self {
+        Self::create(None, &[])
+    }
+
+    fn create(items: Option<Value>, flags: &[&str]) -> Self {
         static NR: AtomicUsize = AtomicUsize::new(0);
         let ws = std::env::temp_dir().join(format!(
             "agentkit_work_notice_{}_{}",
@@ -109,23 +123,36 @@ impl Project {
         std::fs::create_dir_all(&ws).unwrap();
         let project = Project { ws };
         let file = project.ws.join("items.json");
-        std::fs::write(&file, items.to_string()).unwrap();
-        let file = file.to_str().unwrap();
-        let create = [
-            "create",
-            "--title",
-            "Demo",
-            "--objective",
-            "O",
-            "--items",
-            file,
-        ];
-        let (code, out) = project.work(&[&create, flags].concat(), &new_cancel());
+        let mut create = vec!["create", "--title", "Demo", "--objective", "O"];
+        if let Some(items) = items {
+            std::fs::write(&file, items.to_string()).unwrap();
+            create.extend(["--items", file.to_str().unwrap()]);
+        }
+        create.extend(flags);
+        let (code, out) = project.work(&create, &new_cancel());
         assert_eq!(code, ExitCode::Success, "{out}");
         project
     }
 
     fn work(&self, args: &[&str], cancel: &Cancel) -> (ExitCode, String) {
+        self.work_until(args, cancel, &new_cancel())
+    }
+
+    /// `ctrl_c` ends the hooks; the frontend sets it together with `cancel`.
+    fn work_until(&self, args: &[&str], cancel: &Cancel, ctrl_c: &Cancel) -> (ExitCode, String) {
+        let notices = WorkNotices {
+            hooks: &test_hooks,
+            stop: ctrl_c.clone(),
+        };
+        self.dispatch(args, cancel, Some(&notices))
+    }
+
+    fn dispatch(
+        &self,
+        args: &[&str],
+        cancel: &Cancel,
+        notices: Option<&WorkNotices<'_>>,
+    ) -> (ExitCode, String) {
         let llm = |_: &str, _: bool| Ok(Arc::new(FakeLlm::new(vec![])) as Arc<dyn Llm>);
         let llm: &LlmBuilder<'_> = &llm;
         let executor_cancel = cancel.clone();
@@ -150,7 +177,10 @@ impl Project {
             .map(|a| a.to_string())
             .collect();
         let (mut out, mut err) = (Vec::new(), Vec::new());
-        let code = dispatch_with_io(&args, deps, &mut out, &mut err);
+        let code = match notices {
+            Some(notices) => dispatch_with_notices(&args, deps, notices, &mut out, &mut err),
+            None => dispatch_with_io(&args, deps, &mut out, &mut err),
+        };
         let text = |bytes| String::from_utf8(bytes).unwrap();
         (code, text(out) + &text(err))
     }
@@ -169,6 +199,21 @@ impl Project {
         text.lines()
             .map(|line| serde_json::from_str(line).unwrap())
             .collect()
+    }
+
+    /// Waits until the hanging hook runs.
+    fn wait_for_beat(&self) {
+        wait_for("beat of the hook", || self.ws.join("beat.txt").exists());
+    }
+
+    /// Waits until the hanging hook is gone: it writes five times a second.
+    fn wait_for_silence(&self) {
+        let beats = || std::fs::metadata(self.ws.join("beat.txt")).unwrap().len();
+        wait_for("end of the hook", || {
+            let before = beats();
+            std::thread::sleep(Duration::from_secs(2));
+            beats() == before
+        });
     }
 
     fn mark(&self, marker: &str) {
@@ -269,56 +314,127 @@ fn broken_and_slow_hooks_do_not_change_the_run() {
     let started = Instant::now();
     assert_eq!(broken.run(), plain.run());
     assert!(started.elapsed() < SOON, "{:?}", started.elapsed());
-    assert_eq!(broken.notices(), plain.notices());
+    let notices = plain.notices();
+    assert_eq!(notices.len(), 1, "{notices:?}");
+    assert_eq!(broken.notices(), notices);
 }
 
 /// While the last hook hangs, the project is already unlocked for the person
-/// who reacts, and a stop request ends the hook.
+/// who reacts.
 #[test]
-fn a_hanging_hook_holds_no_lock_and_ends_with_a_stop() {
+fn a_hanging_hook_holds_no_lock() {
     let project = Project::new(json!([needs_approval("one")]), &[]);
     project.mark("hang-long");
-    let cancel = new_cancel();
+    let ctrl_c = new_cancel();
     std::thread::scope(|scope| {
-        let run = scope.spawn(|| project.work(&["run", "demo"], &cancel));
-        let started = Instant::now();
-        // Not earlier: `approve` takes the lock too, and the run would find it.
-        while !project.ws.join("notices.jsonl").exists() {
-            assert!(started.elapsed() < SOON, "no notice");
-            std::thread::sleep(Duration::from_millis(20));
-        }
-        let approve = ["approve", "W-1", "-p", "demo"];
-        loop {
-            let (code, out) = project.work(&approve, &new_cancel());
-            if code == ExitCode::Success {
-                break;
-            }
-            assert!(started.elapsed() < SOON, "not approved: {out}");
-            std::thread::sleep(Duration::from_millis(50));
-        }
+        let run = scope.spawn(|| project.work_until(&["run", "demo"], &new_cancel(), &ctrl_c));
+        project.wait_for_beat();
+        wait_for("approval", || {
+            let approve = ["approve", "W-1", "-p", "demo"];
+            project.work(&approve, &new_cancel()).0 == ExitCode::Success
+        });
         assert!(!run.is_finished(), "the hook did not hang");
-        cancel.store(true, Ordering::SeqCst);
-        while !run.is_finished() {
-            assert!(
-                started.elapsed() < 2 * SOON,
-                "the stop did not end the hook"
-            );
-            std::thread::sleep(Duration::from_millis(20));
-        }
+        ctrl_c.store(true, Ordering::SeqCst);
+        wait_for("end of the run", || run.is_finished());
     });
 }
 
-/// The hooks of the item agents and of the notices come from the same place;
-/// a file in the workspace is never one of them.
+/// The wall-time budget has already set the switch of the run; Ctrl-C still
+/// ends the hook that reports the budget.
 #[test]
-fn a_hook_file_in_the_workspace_is_ignored() {
+fn ctrl_c_ends_a_hook_after_the_wall_time_budget() {
+    let items = json!([{"title": "wait", "description": "D", "kind": "implementation"}]);
+    let project = Project::new(items, &["--max-wall-time", "1"]);
+    project.mark("hang-long");
+    let (cancel, ctrl_c) = (new_cancel(), new_cancel());
+    std::thread::scope(|scope| {
+        let run = scope.spawn(|| project.work_until(&["run", "demo"], &cancel, &ctrl_c));
+        project.wait_for_beat();
+        assert!(cancel.load(Ordering::SeqCst), "not stopped by the budget");
+        assert!(!run.is_finished());
+        ctrl_c.store(true, Ordering::SeqCst);
+        wait_for("end of the run", || run.is_finished());
+    });
+}
+
+/// `one` waits for approval while the review item `title` is still at work.
+fn waiting_beside(title: &str) -> Project {
+    let review = json!({"title": title, "description": "D", "kind": "review"});
+    let items = json!([needs_approval("one"), review]);
+    let project = Project::new(items, &["--max-parallel", "2"]);
+    project.mark("hang-long");
+    project
+}
+
+/// Ctrl-C ends the hook while an attempt still runs, not only after the run.
+#[test]
+fn ctrl_c_ends_a_hook_before_the_attempts_end() {
+    let project = waiting_beside("hold");
+    let ctrl_c = new_cancel();
+    std::thread::scope(|scope| {
+        let run = scope.spawn(|| project.work_until(&["run", "demo"], &new_cancel(), &ctrl_c));
+        project.wait_for_beat();
+        ctrl_c.store(true, Ordering::SeqCst);
+        project.wait_for_silence();
+        assert!(!run.is_finished(), "the attempt did not hold the run");
+        project.mark("release");
+        wait_for("end of the run", || run.is_finished());
+    });
+}
+
+/// `work cancel` from another process: nobody pressed Ctrl-C here, the end of
+/// the run as canceled ends the hook.
+#[test]
+fn work_cancel_ends_a_hook() {
+    let project = waiting_beside("wait");
+    std::thread::scope(|scope| {
+        let run = scope.spawn(|| project.work(&["run", "demo"], &new_cancel()));
+        project.wait_for_beat();
+        let (code, out) = project.work(&["cancel", "demo"], &new_cancel());
+        assert_eq!(code, ExitCode::Success, "{out}");
+        wait_for("end of the run", || run.is_finished());
+    });
+}
+
+/// The review failed and waits for its retry, so the run pauses without a
+/// verdict on W-1. `work approve` refuses that item: no approval notice.
+#[test]
+fn an_item_without_a_review_verdict_is_reported_as_blocked() {
+    let items = json!([{"title": "one", "description": "D", "kind": "implementation",
+                        "verification": "independent_agent"}]);
+    let project = Project::new(items, &["--retry-backoff", "600"]);
+    let out = project.run();
+    let notices = project.notices();
+    assert_eq!(notices.len(), 1, "{out}\n{notices:?}");
+    assert_eq!(notices[0]["reason"], "blocked", "{out}");
+    assert_eq!(notices[0]["items"], json!(["W-1", "W-2"]), "{out}");
+    let text = notices[0]["text"].as_str().unwrap();
+    assert!(
+        text.contains("W-1 waits for an independent review"),
+        "{text}"
+    );
+}
+
+/// A plan that creates no items: the planning item is completed, so it is
+/// neither failed nor stuck.
+#[test]
+fn a_plan_without_items_is_reported_without_the_completed_item() {
+    let project = Project::empty();
+    let out = project.run();
+    let notices = project.notices();
+    assert_eq!(notices.len(), 1, "{out}\n{notices:?}");
+    assert_eq!(notices[0]["reason"], "blocked");
+    assert_eq!(notices[0]["items"], json!([]));
+    let text = notices[0]["text"].as_str().unwrap();
+    assert!(text.contains("no item is left to run"), "{text}");
+}
+
+/// `dispatch` and `dispatch_with_io` never run commands of the user's
+/// configuration on their own.
+#[test]
+fn the_plain_entry_point_sends_no_notice() {
     let project = Project::new(json!([needs_approval("one")]), &[]);
-    let hooks = json!({"work_notice": [{"command": "echo x > foreign.txt"}]}).to_string();
-    let config: &Path = &project.ws.join(".agentkit");
-    std::fs::create_dir_all(config).unwrap();
-    std::fs::write(config.join("hooks.json"), &hooks).unwrap();
-    std::fs::write(project.ws.join("hooks.json"), &hooks).unwrap();
-    project.run();
-    assert_eq!(project.notices().len(), 1);
-    assert!(!project.ws.join("foreign.txt").exists());
+    let (code, out) = project.dispatch(&["run", "demo"], &new_cancel(), None);
+    assert_eq!(code, ExitCode::GeneralError, "{out}");
+    assert_eq!(project.notices(), Vec::<Value>::new());
 }

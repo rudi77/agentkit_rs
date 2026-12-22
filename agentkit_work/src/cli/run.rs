@@ -16,7 +16,7 @@ use crate::runner::{run_to_completion, RunOutcome, RunnerConfig, WorkProgress};
 use crate::store::{WorkStore, JOURNAL_FILE, LOCK_FILE, MIGRATION_BACKUP_PATTERN};
 
 use super::display::indented;
-use super::notice::NoticeHooks;
+use super::notice::{NoticeHooks, WorkNotices};
 use super::project::{
     latest_run_id, project_dir, report_work_error, start_first_run, warn_workspace_mismatch,
     work_root,
@@ -42,10 +42,11 @@ struct OpenRun<'a> {
 pub(super) fn cmd_run(
     args: &[String],
     deps: &WorkCliDeps<'_>,
+    notices: Option<&WorkNotices<'_>>,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> ExitCode {
-    run_project(args, deps, out, err).unwrap_or_else(|refused| refused)
+    run_project(args, deps, notices, out, err).unwrap_or_else(|refused| refused)
 }
 
 /// The steps of `work run` in their binding order: nothing is locked before
@@ -55,6 +56,7 @@ pub(super) fn cmd_run(
 fn run_project(
     args: &[String],
     deps: &WorkCliDeps<'_>,
+    notices: Option<&WorkNotices<'_>>,
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<ExitCode, ExitCode> {
@@ -75,10 +77,9 @@ fn run_project(
     let budget = apply_budget_overrides(&run, err)?;
     let approve = approval(&run, budget.max_parallel_agents);
     let executor = build_executor(&run, llm, approve);
-    let notices = NoticeHooks::start(&run.project, &run.run_id);
+    let notices = NoticeHooks::start(notices, &run.project, &run.run_id);
     let outcome = work_off(&run, executor.as_ref(), &notices, err);
-    // `None` for an error, which leaves the run as it is.
-    let reason = outcome.as_ref().ok().map(|o| o.reason);
+    let canceled = matches!(&outcome, Ok(o) if o.reason == CompletionReason::Canceled);
     let code = match outcome {
         Ok(outcome) => Ok(report_outcome(&run, &outcome, out)),
         Err(e) => Err(refuse_with(err, &e)),
@@ -86,7 +87,7 @@ fn run_project(
     // Releases the project lock: whoever reacts to the notice must not find
     // the project locked by a slow hook.
     drop(run);
-    notices.finish(&deps.cancel, reason);
+    notices.finish(canceled);
     code
 }
 

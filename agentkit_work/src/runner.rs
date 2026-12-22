@@ -408,14 +408,6 @@ pub fn run_to_completion(
         };
 
         let mut waiting = awaiting_human(&snapshot, run_id);
-        if let (Some(Decision::AwaitingVerification(ids)), 0) = (&decision, in_flight) {
-            // Everything the run stops for, whatever its policy.
-            for id in ids {
-                if !waiting.contains(id) {
-                    waiting.push(id.clone());
-                }
-            }
-        }
         waiting.retain(|id| !announced_waiting.contains(id));
         if !waiting.is_empty() {
             waiting.sort_by_key(|id| id_order(id));
@@ -659,7 +651,7 @@ pub fn run_to_completion(
                 });
                 return Ok(outcome);
             }
-            Decision::Blocked(items) => {
+            Decision::Blocked(_ids) => {
                 let outcome = finish_run(
                     store,
                     WorkEvent::RunCompleted {
@@ -672,7 +664,7 @@ pub fn run_to_completion(
                     failed,
                     attempts_started,
                 )?;
-                on_progress(blocked_notice(&snapshot, run_id, items));
+                on_progress(blocked_notice(&snapshot, run_id));
                 return Ok(outcome);
             }
             Decision::AwaitingVerification(ids) => {
@@ -699,7 +691,7 @@ pub fn run_to_completion(
                      <item-id> -p {project_id}', ablehnen mit 'agentkit work reject <item-id> \
                      -p {project_id} --reason <text>'."
                 )));
-                return finish_run(
+                let outcome = finish_run(
                     store,
                     WorkEvent::RunPaused {
                         run: run_id.to_string(),
@@ -710,7 +702,12 @@ pub fn run_to_completion(
                     completed,
                     failed,
                     attempts_started,
-                );
+                )?;
+                // An approval was reported when the item started to wait.
+                if awaiting_human(&snapshot, run_id).is_empty() {
+                    on_progress(review_missing_notice(&snapshot, run_id, ids_sorted));
+                }
+                return Ok(outcome);
             }
             Decision::RetryBackoff { items, until_ms } => {
                 // Nothing runs, but the run goes on by itself once the wait
@@ -753,7 +750,7 @@ pub fn run_to_completion(
                     failed,
                     attempts_started,
                 )?;
-                on_progress(blocked_notice(&snapshot, run_id, Vec::new()));
+                on_progress(blocked_notice(&snapshot, run_id));
                 return Ok(outcome);
             }
         }
@@ -774,18 +771,24 @@ fn awaiting_human(state: &WorkState, run_id: &str) -> Vec<WorkItemId> {
         .collect()
 }
 
-/// `stuck` are the items that cannot go on. The failed items, usually the
-/// cause, are added: they are what a person has to look at.
-fn blocked_notice(state: &WorkState, run_id: &str, stuck: Vec<WorkItemId>) -> WorkProgress {
-    let mut items = stuck;
-    for it in state.items.values() {
-        if it.run_id == run_id && it.status == WorkItemStatus::Failed && !items.contains(&it.id) {
-            items.push(it.id.clone());
-        }
-    }
+/// The run ended blocked: names what failed and what cannot go on.
+fn blocked_notice(state: &WorkState, run_id: &str) -> WorkProgress {
+    let mut items: Vec<WorkItemId> = state
+        .items
+        .values()
+        .filter(|it| {
+            it.run_id == run_id
+                && !matches!(
+                    it.status,
+                    WorkItemStatus::Completed | WorkItemStatus::Canceled
+                )
+        })
+        .map(|it| it.id.clone())
+        .collect();
     items.sort_by_key(|id| id_order(id));
     let text = if items.is_empty() {
-        format!("Run {run_id} is blocked: no item can run.")
+        // For example a plan that created no items.
+        format!("Run {run_id} is blocked: no item is left to run, but no work was done.")
     } else {
         format!(
             "Run {run_id} is blocked: failed or unable to go on: {}.",
@@ -795,6 +798,40 @@ fn blocked_notice(state: &WorkState, run_id: &str, stuck: Vec<WorkItemId>) -> Wo
     WorkProgress::NeedsPerson {
         reason: NoticeReason::Blocked,
         items,
+        text,
+    }
+}
+
+/// The run paused for `waiting`, none of which a person can approve: each
+/// waits for the verdict of an independent review that is not there yet.
+fn review_missing_notice(
+    state: &WorkState,
+    run_id: &str,
+    mut waiting: Vec<WorkItemId>,
+) -> WorkProgress {
+    waiting.sort_by_key(|id| id_order(id));
+    let mut reviews: Vec<WorkItemId> = state
+        .items
+        .values()
+        .filter(|it| {
+            it.status != WorkItemStatus::Completed
+                && it.verifies.as_ref().is_some_and(|id| waiting.contains(id))
+        })
+        .map(|it| it.id.clone())
+        .collect();
+    reviews.sort_by_key(|id| id_order(id));
+    let mut text = format!(
+        "Run {run_id} stopped: {} waits for an independent review without a verdict",
+        waiting.join(", ")
+    );
+    if !reviews.is_empty() {
+        let _ = write!(text, " ({})", reviews.join(", "));
+    }
+    text.push('.');
+    waiting.extend(reviews);
+    WorkProgress::NeedsPerson {
+        reason: NoticeReason::Blocked,
+        items: waiting,
         text,
     }
 }

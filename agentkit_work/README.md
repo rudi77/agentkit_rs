@@ -1485,13 +1485,14 @@ exec agentkit work run "$id" -y --provider openai </dev/null
 
 agentkit sends no mail and calls no webhook. Instead a run calls your own command: the event
 `work_notice` of the [hooks](../agent_framework_rs/docs/USER_MANUAL.md#hooks). Like every hook it
-comes from `~/.agentkit/hooks.json` or the file in `AGENTKIT_HOOKS`, never from the repository,
-and runs without approval in the workspace of the project. Without such a hook nothing happens.
+comes from `~/.agentkit/hooks.json` or the file in `AGENTKIT_HOOKS` (`agentkit work` has no
+`--hooks` option), never from the repository, and runs without approval in the workspace of the
+project. Without such a hook nothing happens.
 
 | `reason` | When | `items` |
 |---|---|---|
 | `awaiting_approval` | an item starts to wait for `work approve` or `work reject`; other items may still run | the items that wait |
-| `blocked` | the run ended because no item can go on | the items that failed or cannot go on |
+| `blocked` | the run ended because no item can go on, or it stopped for an independent review without a verdict | the items that failed, cannot go on or wait for the review; empty if the plan created none |
 | `budget` | the run paused at a budget | empty |
 
 The command gets one line of JSON on stdin:
@@ -1505,8 +1506,9 @@ The command gets one line of JSON on stdin:
   you get one reminder per tick.
 - The hook cannot change the run. Its exit code is ignored apart from a warning, and it does not
   hold up other items. At the end `work run` waits for hooks still running, up to their `timeout`
-  (default 60 seconds); Ctrl-C ends them. The project is unlocked by then, so `work approve`
-  works. During the run the lock is held: do not call `work approve` from the hook itself.
+  (default 60 seconds); Ctrl-C, `work pause` and `work cancel` end them. The project is unlocked
+  by then, so `work approve` works. During the run the lock is held: do not call `work approve`
+  from the hook itself.
 - A finished run, a stop by Ctrl-C, `work pause` or `work cancel`, and an error such as a failed
   commit send no notice; the exit code tells you about those.
 - The title can come from anywhere. Read it from the JSON, never build a command line from it.
@@ -1517,8 +1519,10 @@ A desktop notification on Linux (needs `jq`):
 {"work_notice": [{"command": "notify-send -- agentkit \"$(jq -r .text)\""}]}
 ```
 
-A message to a URL. The URL is a secret; keep it in your own environment, not in `hooks.json`.
-The hook inherits the environment of `agentkit`:
+A message to a URL. If the URL is a secret, keep it in a file outside the workspace that only you
+can read, not in an environment variable: the shell commands of the item agents inherit the
+environment, and `AGENTKIT_SCRUB_ENV` removes only the provider keys. The file is no complete
+protection either, because a shell command of an agent can read the files of your account.
 
 ```json
 {"work_notice": [{"command": "~/.agentkit/post_notice.sh", "timeout": 20}]}
@@ -1529,10 +1533,11 @@ The hook inherits the environment of `agentkit`:
 # ~/.agentkit/post_notice.sh: sends the notice as it is. The URL goes to curl
 # on a file descriptor, so it does not show up in the process list.
 set -eu
+url=$(cat "$HOME/.agentkit/notice_url")
 curl --fail --silent --show-error --max-time 15 \
   --header 'Content-Type: application/json' --data-binary @- \
   --config /dev/fd/3 3<<EOF
-url = "$NOTICE_URL"
+url = "$url"
 EOF
 ```
 

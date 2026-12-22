@@ -42,7 +42,9 @@ pub mod state;
 pub mod store;
 pub mod tools;
 
-pub use cli::{dispatch, dispatch_with_io, LlmBuilder, WorkCliDeps};
+pub use cli::{
+    dispatch, dispatch_with_io, dispatch_with_notices, LlmBuilder, WorkCliDeps, WorkNotices,
+};
 pub use error::WorkError;
 pub use event::{WorkEvent, AUTOMATED_TESTS_BY, COMPOSITE_BY, HUMAN_BY, PEER_REVIEW_BY};
 pub use executor::{

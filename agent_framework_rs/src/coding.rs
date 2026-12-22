@@ -3846,8 +3846,9 @@ fn input_file(text: &str) -> std::io::Result<std::fs::File> {
     #[cfg(unix)]
     std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
     let mut file = options.open(&path)?;
-    // Windows removes it once the last handle is closed.
-    let _ = std::fs::remove_file(&path);
+    // Windows removes it once the last handle is closed. Before the text is
+    // written: a file that cannot be removed stays behind empty.
+    std::fs::remove_file(&path)?;
     file.write_all(text.as_bytes())?;
     file.rewind()?;
     Ok(file)
