@@ -276,6 +276,29 @@ fn write(file: &'static str) -> Step {
     })
 }
 
+/// An attempt that changes nothing and expects `file` in its worktree.
+fn finds(file: &'static str) -> Step {
+    Box::new(move |ws| {
+        assert!(ws.join(file).exists(), "{file} is missing");
+        Ok(())
+    })
+}
+
+/// W-1 is verified by `command`. Its attempt A-1 committed `feature.txt`, was
+/// interrupted during the verification and is released. Returns the commit.
+fn retry_on_retained_commit(project: &Project, command: &str) -> String {
+    let command = command.to_string();
+    project.add("W-1", &[], VerificationPolicy::AutomatedTests { command });
+    let worktree = project.claim_with_worktree("W-1", "A-1");
+    std::fs::write(worktree.join("feature.txt"), "x").unwrap();
+    let commit = project.commit_in(&worktree);
+    project.journal_commit("W-1", &commit);
+    project.succeed_attempt();
+    project.submit_for_verification("W-1");
+    assert_eq!(project.recover().released_items, ["W-1"]);
+    commit
+}
+
 fn install_hook(ws: &Path, script: &str) -> PathBuf {
     let hook = ws.join(".git/hooks/pre-commit");
     std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
@@ -426,6 +449,57 @@ fn a_check_that_moves_the_branch_does_not_complete_the_item() {
     assert!(err.contains("not in branch"), "{err}");
     assert_eq!(project.status("W-1"), WorkItemStatus::Pending);
     project.cleanup();
+}
+
+/// A-1 committed its work, but its verification was interrupted. A-2 finds the
+/// work complete and changes nothing, so it has no commit of its own. A check
+/// that drops the commit of A-1 must not complete the item; the error names
+/// the commit, so that it can be restored.
+#[test]
+fn a_check_that_drops_the_commit_of_an_earlier_attempt_does_not_complete_the_item() {
+    let project = Project::new("moved_by_check_retry");
+    let commit = retry_on_retained_commit(&project, "git reset --hard main");
+
+    let err = project
+        .run(&Script::new(vec![finds("feature.txt")]))
+        .unwrap_err()
+        .to_string();
+
+    assert!(err.contains(&commit), "{err}");
+    assert_eq!(project.status("W-1"), WorkItemStatus::Pending);
+    let state = project.store.snapshot();
+    let failure = state.attempts["A-2"].failure.as_ref().unwrap();
+    assert_eq!(failure.kind, FailureKind::CommitFailure);
+    // The named commit is enough to get the work back.
+    git(&project.ws, &["branch", "restored", &commit]);
+    let files = git(
+        &project.ws,
+        &["ls-tree", "-r", "--name-only", "refs/heads/restored"],
+    );
+    assert!(files.contains("feature.txt"), "{files}");
+    project.cleanup();
+}
+
+/// A check that leaves the branch alone or commits on top of it passes, and
+/// the retained commit is delivered.
+#[test]
+fn a_check_that_keeps_the_earlier_commits_completes_the_retry() {
+    for command in [
+        "git status",
+        "git -c user.name=t -c user.email=t@example.com commit --allow-empty -m checked",
+    ] {
+        let project = Project::new("kept_by_check_retry");
+        retry_on_retained_commit(&project, command);
+
+        let reason = project
+            .run(&Script::new(vec![finds("feature.txt")]))
+            .unwrap();
+
+        assert_eq!(reason, CompletionReason::AllItemsDone, "{command}");
+        let files = git(&project.ws, &["ls-files"]);
+        assert!(files.contains("feature.txt"), "{command}: {files}");
+        project.cleanup();
+    }
 }
 
 /// Kept changes are reused only under the ownership rule of every worktree.

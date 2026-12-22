@@ -1463,6 +1463,28 @@ impl GitAttemptCtx {
         }
     }
 
+    /// The commit the attempt's worktree is on. `None` when `Inactive`.
+    fn tip(&self) -> Result<Option<String>, WorkError> {
+        match self {
+            GitAttemptCtx::Active(a) => crate::git::current_commit(&a.workspace)
+                .map(Some)
+                .map_err(WorkError::Invalid),
+            GitAttemptCtx::Inactive => Ok(None),
+        }
+    }
+
+    /// Whether the item branch still contains `commit`. Always true when
+    /// `Inactive`.
+    fn branch_contains(&self, commit: &str) -> Result<bool, WorkError> {
+        match self {
+            GitAttemptCtx::Active(a) => {
+                crate::git::branch_contains(&a.repo_workspace, &a.branch, commit)
+                    .map_err(WorkError::Invalid)
+            }
+            GitAttemptCtx::Inactive => Ok(true),
+        }
+    }
+
     /// Workspace des Agenten im Worktree — `None` ohne Git-Isolation, dann
     /// arbeitet der Versuch im Workspace des Projekts.
     fn workspace(&self) -> Option<&str> {
@@ -2621,6 +2643,9 @@ fn run_sync_checks(
     let (gateway, repo_workspace) = (cfg.graph.as_ref(), cfg.workspace.as_str());
     let policy = &pkg.item.verification_policy;
     let mut passed: Vec<(&'static str, Option<String>)> = Vec::new();
+    // Read before the first check: it covers the commits of earlier attempts,
+    // which `delivery::check` does not know about.
+    let tip = meta.git.tip()?;
     for check in policy.sync_checks() {
         // No check starts once the run was stopped, the first one included:
         // it would have side effects and no verdict.
@@ -2674,6 +2699,19 @@ fn run_sync_checks(
             &meta,
             format!("the attempt passed its verification, but {problem}."),
         );
+    }
+    if let Some(tip) = tip {
+        if !meta.git.branch_contains(&tip)? {
+            return record_commit_failure(
+                store,
+                &meta,
+                format!(
+                    "the attempt passed its verification, but commit '{tip}' is no longer in \
+                     branch '{}'.",
+                    meta.git.branch_name().unwrap_or_default()
+                ),
+            );
+        }
     }
     // A fresh timestamp AFTER the checks, which can take minutes: `meta.at_ms`
     // is from before them, and reusing it would date `WorkItemCompleted`
