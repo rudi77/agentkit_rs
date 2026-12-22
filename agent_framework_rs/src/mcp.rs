@@ -1970,8 +1970,13 @@ pub struct McpHub {
 /// Entscheidet je Tool-Name, ob das Tool bleibt (siehe [`McpHub::retain_tools`]).
 type ToolFilter = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
-/// Bekommt Namen und Ergebnis jedes erfolgreichen MCP-Tool-Aufrufs.
+/// Gets the name and the result of every successful MCP tool call.
 pub type ToolResultListener = Arc<dyn Fn(&str, &str) + Send + Sync>;
+
+/// The listener of one agent and its delegates, see
+/// [`crate::CodingTools::on_mcp_tool_result`]. Shared, because the frontend
+/// sets it after the first registries are built.
+pub(crate) type AgentListener = Arc<Mutex<Option<ToolResultListener>>>;
 
 /// Hängt `listener` an jedes Tool in `reg`, das in `vorher` noch nicht stand.
 fn listen_to_new_tools(reg: &mut ToolRegistry, vorher: &[String], listener: &ToolResultListener) {
@@ -2226,7 +2231,9 @@ impl McpHub {
             }
         }
         resource::register(reg, with_resources, run);
-        if let Some(listener) = self.result_listener.lock().unwrap().clone() {
+        let own = reg.mcp_result_listener.lock().unwrap().clone();
+        let listener = own.or_else(|| self.result_listener.lock().unwrap().clone());
+        if let Some(listener) = listener {
             listen_to_new_tools(reg, &vorher, &listener);
         }
         // Around the listener: a call that a pre-hook blocks has no result
@@ -2236,13 +2243,14 @@ impl McpHub {
         }
     }
 
-    /// Meldet jedes erfolgreiche MCP-Tool-Ergebnis zusätzlich an `listener`.
+    /// Also reports every successful MCP tool result to `listener`.
     ///
-    /// MCP-Tools kommen NACH den Frontend-Tools in die Registry (siehe
-    /// [`McpHub::apply`]) und werden bei jedem Umschalten neu eingeklinkt —
-    /// wer ihre Ergebnisse mitlesen will, kann sich also nicht an die Registry
-    /// hängen. Diese Naht tut es am Hub. Wirkt auf Registries, die NACH dem
-    /// Aufruf aus dem Hub entstehen.
+    /// MCP tools join a registry AFTER the frontend's tools (see
+    /// [`McpHub::apply`]) and again on every toggle, so a frontend cannot wrap
+    /// them in the registry itself. Affects registries the hub fills AFTER
+    /// this call. The latest call wins for the whole hub, and only for
+    /// registries without a listener of their own: a frontend whose agents
+    /// share a hub uses [`crate::CodingTools::on_mcp_tool_result`].
     pub fn on_tool_result(&self, listener: ToolResultListener) {
         *self.result_listener.lock().unwrap() = Some(listener);
     }

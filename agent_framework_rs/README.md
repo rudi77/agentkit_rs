@@ -111,11 +111,12 @@ sonst:
   sowie Reset, Rewind, Übernahme, Verdichten und Speichern laufen über die borgende Sicht
   `Verlauf`, die beide zugleich bedient. Die `#[cfg(feature = "ctxman")]`-Weichen stehen
   damit dort statt im Loop; `Agent::memory` und `Agent::context` bleiben öffentlich.
-- **Zwei Nähte zum Mitlesen und Abschließen.** `McpHub::on_tool_result` meldet jedes
-  erfolgreiche MCP-Tool-Ergebnis an einen Zuhörer — MCP-Tools kommen nach den
-  Frontend-Tools in die Registry und werden bei jedem Umschalten neu eingeklinkt, an
-  der Registry kann man sie also nicht abhören. `Agent::on_session_end` ruft das
-  ACP-Frontend, wenn der Editor die Verbindung schließt; der Kern selbst ruft es nie.
+- **Two seams for listening and closing.** `CodingTools::on_mcp_tool_result` reports the
+  successful MCP tool results of one agent and its delegates to a listener. MCP tools join
+  the registry after the frontend's tools and again on every toggle, so the registry is no
+  place to listen. `McpHub::on_tool_result` does the same for the whole hub, but only for
+  agents without a listener of their own. The ACP frontend calls `Agent::on_session_end`
+  when the editor closes the connection; the core itself never calls it.
 - **`FactListener` — Fakten des Kontext-Managements an einen zweiten Empfänger.**
   `ManagedContext::set_fact_listener` meldet jeden promoteten Fakt zusätzlich zur
   Fakten-Datei weiter. Der Kern weiß nicht, wohin (die Executable: in den Graphen).
