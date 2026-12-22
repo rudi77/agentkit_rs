@@ -428,7 +428,7 @@ approved host; a redirect to another host is reported and needs a new fetch.
 ```powershell
 agentkit config path     # wo liegt die Datei?
 agentkit config init     # Vorlage anlegen (überschreibt nichts)
-agentkit config show     # welche Werte sind wirksam? (Keys maskiert; Exit 3 = kein Anbieter)
+agentkit config show     # welche Werte sind wirksam? (Keys maskiert; Exit 3 = ein Lauf hätte keinen Anbieter)
 agentkit config trust    # allow-Liste aus ./AGENTS.md für dieses Verzeichnis bestätigen
 ```
 

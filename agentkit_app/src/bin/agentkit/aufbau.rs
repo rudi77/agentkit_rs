@@ -303,12 +303,30 @@ pub(super) fn provider_missing_error(provider: &str, demo: bool) -> Result<(), S
     }
 }
 
+/// All a run without a human in front of it checks before it starts, in its
+/// order. `agentkit config show` reports the same verdict.
+pub(super) fn run_provider_error(provider: &str, demo: bool) -> Result<(), String> {
+    work_provider_error(provider, demo)?;
+    #[cfg(feature = "openai")]
+    if !demo {
+        wire_api_error(provider)?;
+    }
+    Ok(())
+}
+
 /// The provider check of `agentkit work run`/`resume`: like
 /// [`provider_missing_error`], and `auto` needs a provider it can select too.
 /// Its fallback is demo mode, whose scripted answers can complete the items of
 /// an unattended run with exit 0.
-#[cfg(feature = "work")]
 pub(super) fn work_provider_error(provider: &str, demo: bool) -> Result<(), String> {
+    if cfg!(not(feature = "openai")) && !demo && provider != "demo" {
+        return Err(
+            "No model provider is set up: this build contains none (built without the feature \
+             `openai`).\n        Rebuild with it, or pass --demo for scripted answers without a \
+             model."
+                .to_string(),
+        );
+    }
     provider_missing_error(provider, demo)?;
     if demo || provider != "auto" {
         return Ok(());
