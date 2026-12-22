@@ -7,7 +7,9 @@ use super::model::{
     RenderBlockKind, RenderContentBlock, RenderMessage, RenderModel, RenderPlanResult,
     RenderStaticItem,
 };
-use crate::domain::{PolicyConfig, Region, RenderScope, Segment, SegmentState, WatermarkLevel};
+use crate::domain::{
+    reference_hint, PolicyConfig, Region, RenderScope, Segment, SegmentState, WatermarkLevel,
+};
 
 /// Deterministische Render-Pipeline (Spec §4.6): erzeugt aus dem Segment-Stand einer Session
 /// ein neutrales [`RenderModel`] samt Render-Metadaten. Zustandslos — alle Entscheidungen
@@ -172,9 +174,9 @@ fn to_block(segment: &Segment) -> RenderContentBlock {
         _ => RenderBlockKind::Text,
     };
 
-    // Spec §2.4: externalisiertes Result ⇒ summary + Ref-Hinweis, der auf das Segment zeigt.
+    // Spec §2.4: an externalized result renders as summary plus a hint to the segment.
     let text = if segment.state() == SegmentState::Externalized {
-        Some(build_ref_hint(segment))
+        Some(reference_hint(segment.id(), segment.summary()))
     } else {
         segment.content().map(str::to_string)
     };
@@ -191,15 +193,4 @@ fn to_block(segment: &Segment) -> RenderContentBlock {
         tool_call_id: segment.tool_call_id().map(str::to_string),
         tool_name,
     }
-}
-
-fn build_ref_hint(segment: &Segment) -> String {
-    let summary = match segment.summary() {
-        Some(s) if !s.is_empty() => s,
-        _ => "(externalized)",
-    };
-    format!(
-        "{summary}\n[content externalized — expand_context_ref(segment_id=\"{}\")]",
-        segment.id()
-    )
 }

@@ -89,6 +89,16 @@ impl SegmentDraft {
     }
 }
 
+/// The text rendered in place of an externalized segment (Spec §2.4): its summary and
+/// how to expand it. The renderer emits it and the token count charges it, so both use
+/// this function.
+pub(crate) fn reference_hint(id: Ulid, summary: Option<&str>) -> String {
+    let summary = summary
+        .filter(|s| !s.is_empty())
+        .unwrap_or("(externalized)");
+    format!("{summary}\n[content externalized — expand_context_ref(segment_id=\"{id}\")]")
+}
+
 impl Segment {
     /// Erzeugt ein Segment aus vollständigem Zustand und erzwingt I2 (Spec §2.2): bei
     /// `state = live | externalized` dürfen `content` und `blob_ref` nicht beide `None` sein.
@@ -261,7 +271,8 @@ impl Segment {
     /// Externalisiert das Segment (Minor GC, Spec §3.2 Schritt 2): Inhalt wandert atomar in den
     /// Blob Store, `content := None`, `blob_ref := ref`, `summary := summary`,
     /// `state := externalized`. Da blob_ref gesetzt wird, bleibt I2 (§2.2) gewahrt.
-    /// I1 (§2.2): auf Static-Segmenten verboten.
+    /// I1 (§2.2): auf Static-Segmenten verboten. `tokens` has to cover the text rendered
+    /// from now on: the summary plus the reference hint.
     pub fn externalize(
         &mut self,
         blob_ref: BlobRef,
@@ -272,9 +283,9 @@ impl Segment {
         self.content = None;
         self.blob_ref = Some(blob_ref);
         self.summary = summary;
-        // Spec §2.6/§4.3-Spiegel des Blob-Append-Pfads: die summary ist Render-Ersatz UND
-        // Token-Basis. Ohne die Neuzählung bliebe der volle Original-Zählwert stehen und
-        // die Watermark würde durch Externalisierung nie sinken.
+        // Spec §2.6/§4.3, as in the blob append path: `tokens` is the count of
+        // `reference_hint`, the text rendered from now on. With the count of the
+        // original content the watermark would never drop through externalization.
         self.tokens = tokens;
         self.state = SegmentState::Externalized;
         // I2 bleibt gewahrt: blob_ref != None.

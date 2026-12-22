@@ -151,6 +151,9 @@ und werden byte-genau reproduziert (Konformanz-Orakel, Spec §4.6/I4).
   der Idempotency-Keys des Service schützt ein Status-Guard vor dem zweiten Lauf.
 - **Summary-Kürzung** (200 Zeichen + „…") zählt Unicode-Zeichen statt UTF-16-Code-Units;
   die Token-Heuristik zählt wie C# UTF-16-Code-Units (`encode_utf16`).
+- **Externalized segments** are charged for the text that is rendered in their place: the
+  summary plus the reference hint, also without a summary. The C# original charges the
+  summary only.
 - **Zeit** als Unix-Millis (`i64`) mit injizierbarer Clock statt `DateTimeOffset`.
 
 ## Fixes shared with the C# implementation
@@ -211,9 +214,8 @@ Findings:
   order, so a small per-segment cost cannot be ruled out. The planner passes over all
   segments; the test times the whole render, not planning and serialization apart.
 - **The request stayed at about 60 KB** in this scenario because the budget bounds it.
-  The budget is not a hard bound on bytes: the reference hint of an externalized
-  segment is not charged, and a blob appended without a summary charges zero tokens,
-  so many such segments grow the request without crossing a watermark.
+  At the time of this measurement the reference hint of an externalized segment was not
+  charged. It is now, so many externalized segments cross the watermarks like other text.
 - **The snapshot grows linearly**, about 4.5 KB per turn: 2.25 MB after 500 turns.
   Two thirds of it is dead content; the rest is the metadata of retained segments
   (about 600 bytes each in pretty JSON). Linear extrapolation: about 22 MB after
