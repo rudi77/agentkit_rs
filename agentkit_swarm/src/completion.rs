@@ -224,9 +224,8 @@ impl SourceCalls {
 impl UsageBudget {
     /// Subscribes to `bus`; called before any member starts, so no call is
     /// missed. `None` without a limit: an unread subscription would only
-    /// collect every event of the run. `EventBus` has no unsubscribe: on a
-    /// bus that outlives the swarm the subscription's sender stays behind,
-    /// and every later event is still cloned for it once.
+    /// collect every event of the run. On a bus that outlives the swarm, the
+    /// first event after it removes the subscription.
     pub fn new(
         bus: &EventBus,
         max_tokens: Option<u64>,
@@ -362,8 +361,10 @@ pub(crate) fn completion_loop_until(
         let wait = Duration::from_millis(if hurry { 0 } else { 100 });
         let eingang = match rx.recv_timeout(wait) {
             Ok(msg) => Some(msg),
-            Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => return,
+            // The members are stopped right after the cutoff. If they are all
+            // gone already, the votes taken so far still have to be decided.
+            Err(RecvTimeoutError::Disconnected) if cutoff.get().is_none() => return,
+            Err(_) => None,
         };
         // Read again: the cutoff may have been set while waiting. The first
         // later message ends the round, so steady voting cannot prolong it.
@@ -566,6 +567,41 @@ mod tests {
         assert_eq!(decide_at(vec![approve("msg-2", "b")], 9), None);
         let both = vec![approve("msg-2", "b"), approve("msg-3", "c")];
         assert_eq!(decide_at(both, 9), Some(2));
+    }
+
+    /// The members may be gone before the loop looks at the cutoff. Their votes
+    /// are in, so the proposal still wins.
+    #[test]
+    fn the_cutoff_decides_after_the_members_are_gone() {
+        let (tx, rx) = sync_channel(16);
+        for message in [
+            nachricht("msg-1", "a", MessageKind::Proposal, None),
+            vote("msg-2", "b", "msg-1", true),
+            vote("msg-3", "c", "msg-1", true),
+        ] {
+            tx.send(message).unwrap();
+        }
+        drop(tx);
+        let bus = SwarmEventBus::new();
+        let events = bus.subscribe();
+        let setup = CompletionSetup {
+            policy: CompletionPolicy::Consensus {
+                required_approvals: 2,
+            },
+            stop: Arc::new(AtomicBool::new(false)),
+            swarm_bus: bus,
+            dead_letters: Arc::default(),
+            protokoll: Arc::default(),
+            vote_window: Duration::from_secs(60),
+            member_count: 4,
+        };
+        completion_loop_until(rx, setup, &OnceLock::from(3));
+        assert!(events.try_iter().any(|event| matches!(
+            event,
+            SwarmEvent::SwarmCompleted {
+                reason: CompletionReason::Consensus { approvals: 2, .. }
+            }
+        )));
     }
 
     /// Votes after the cutoff change nothing, in either direction; one before

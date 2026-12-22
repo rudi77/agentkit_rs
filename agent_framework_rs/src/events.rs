@@ -252,6 +252,12 @@ pub struct AgentEvent {
     /// Process-local identity shared by events of one traced agent invocation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_id: Option<u64>,
+    /// `token_usage` only: label of the model that used the tokens
+    /// ([`crate::Llm::trace_label`]), which can be a fallback or a separate
+    /// compaction model. `None` for a model without a label. Not part of
+    /// [`crate::Usage`], which holds only counts that can be summed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 impl AgentEvent {
@@ -268,6 +274,15 @@ impl AgentEvent {
             call_id: String::new(),
             duration_ms: None,
             run_id: None,
+            model: None,
+        }
+    }
+
+    /// The usage of one model call and the label of the model that ran it.
+    pub(crate) fn token_usage((model, usage): crate::llm::ModelUsage) -> Self {
+        AgentEvent {
+            model,
+            ..AgentEvent::new(TOKEN_USAGE, EventData::TokenUsage(usage))
         }
     }
 
@@ -415,16 +430,44 @@ impl EventBus {
         rx
     }
 
-    /// Event an alle aktuellen Subscriber verteilen (und mitschreiben).
+    /// Sends the event to all current subscribers (and writes it to the trace).
     pub fn publish(&self, mut event: AgentEvent) {
         event.run_id = event.run_id.or(self.run_id);
         if let Some(trace) = &self.trace {
             trace.write_event(&event);
         }
-        let subs = self.subscribers.lock().unwrap();
-        for tx in subs.iter() {
-            // Abgehängte Empfänger ignorieren (wie eine geschlossene Queue).
-            let _ = tx.send(event.clone());
+        // A failed send means the receiver is gone for good. Dropping the sender
+        // keeps a long-lived bus from cloning every event for past subscribers.
+        self.subscribers
+            .lock()
+            .unwrap()
+            .retain(|tx| tx.send(event.clone()).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publish_removes_subscribers_whose_receiver_is_gone() {
+        let bus = EventBus::new();
+        let first = bus.subscribe();
+        drop(bus.subscribe());
+        let last = bus.clone().subscribe();
+        assert_eq!(bus.subscribers.lock().unwrap().len(), 3);
+
+        for text in ["one", "two"] {
+            bus.publish(AgentEvent::new(FINAL, EventData::Final(text.into())));
+            assert_eq!(bus.subscribers.lock().unwrap().len(), 2);
+        }
+
+        for rx in [first, last] {
+            let texts: Vec<String> = rx
+                .try_iter()
+                .filter_map(|event| event.text().map(str::to_string))
+                .collect();
+            assert_eq!(texts, ["one", "two"]);
         }
     }
 }

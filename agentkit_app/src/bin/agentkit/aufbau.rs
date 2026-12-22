@@ -16,6 +16,7 @@ use agentkit::{
 use super::args::Args;
 use super::freigabe::{confirm_shell, Permissions};
 use super::pipe::{load_schema, model_from_label};
+use super::terminal::eprintln;
 use super::{start, Pal, BUILT_MODEL};
 
 /// Legt `--hooks FILE` als `AGENTKIT_HOOKS` in die Umgebung — daraus lesen
@@ -146,7 +147,7 @@ pub(super) fn exit_on_wire_api_error(provider: &str) {
 /// library reports the error itself.
 #[cfg(feature = "openai")]
 pub(super) fn wire_api_error(provider: &str) -> Result<(), String> {
-    let set = |k: &str| std::env::var(k).is_ok();
+    let set = |k: &str| std::env::var(k).is_ok_and(|v| !v.trim().is_empty());
     let selected = match provider {
         "auto" if set("AZURE_OPENAI_API_KEY") => "azure",
         "auto" if set("OPENAI_API_KEY") || set("OPENAI_BASE_URL") => "openai",
@@ -259,8 +260,24 @@ pub(super) fn provider_luecke(provider: &str) -> Option<String> {
     }
     #[cfg(not(feature = "openai"))]
     {
-        Some("dieses Build enthält keine echten Anbieter (ohne Feature `openai` gebaut)".into())
+        Some("this build contains no real provider (built without the feature `openai`)".into())
     }
+}
+
+/// Will [`build_llm`] end at the demo model? Then there is no coding agent and
+/// no `swarm` tool.
+pub(super) fn selects_demo(args: &Args) -> bool {
+    let provider = args.provider.as_str();
+    let named = agentkit::demo::NAMED_PROVIDERS
+        .contains(&provider)
+        .then_some(provider);
+    // The automatic selection also follows a named provider that is not set up.
+    args.demo
+        || provider == "demo"
+        || named
+            .into_iter()
+            .chain(["azure", "openai", "anthropic"])
+            .all(|p| provider_luecke(p).is_some())
 }
 
 /// Headless abort: a named provider that is not set up ends the run with
@@ -274,7 +291,7 @@ pub(super) fn exit_if_provider_missing(provider: &str, demo: bool) {
 }
 
 /// The check behind [`exit_if_provider_missing`], without exiting: `Err`
-/// carries the message (without the `[ERROR]` prefix). Used by `agentkit work`.
+/// carries the message (without the `[ERROR]` prefix).
 pub(super) fn provider_missing_error(provider: &str, demo: bool) -> Result<(), String> {
     match (!demo).then(|| provider_luecke(provider)).flatten() {
         Some(reason) => Err(format!(
@@ -284,6 +301,31 @@ pub(super) fn provider_missing_error(provider: &str, demo: bool) -> Result<(), S
         )),
         None => Ok(()),
     }
+}
+
+/// The provider check of `agentkit work run`/`resume`: like
+/// [`provider_missing_error`], and `auto` needs a provider it can select too.
+/// Its fallback is demo mode, whose scripted answers can complete the items of
+/// an unattended run with exit 0.
+#[cfg(feature = "work")]
+pub(super) fn work_provider_error(provider: &str, demo: bool) -> Result<(), String> {
+    provider_missing_error(provider, demo)?;
+    if demo || provider != "auto" {
+        return Ok(());
+    }
+    // The candidates of the automatic selection (`agentkit::demo`), in its order.
+    let mut gaps = Vec::new();
+    for candidate in ["azure", "openai", "anthropic"] {
+        match provider_luecke(candidate) {
+            Some(reason) => gaps.push(format!("{candidate}: {reason}")),
+            None => return Ok(()),
+        }
+    }
+    Err(format!(
+        "No model provider is set up ({}).\n        Set one up with 'agentkit config init', or \
+         pass --demo for scripted answers without a model.",
+        gaps.join("; ")
+    ))
 }
 
 /// Läuft der Auftrag ohne Menschen davor? Dann wäre eine Demo-Antwort mit
@@ -620,7 +662,7 @@ fn build_full_agent(args: &Args, pal: Pal, hub: Arc<McpHub>, approve: Option<App
     let perms = Arc::new(Mutex::new(Permissions::aus_umgebung(yes)));
     let perms_cb = perms.clone();
     let approve: ApproveFn = approve.unwrap_or_else(|| {
-        Arc::new(move |cmd: &str| confirm_shell(cmd, pal, notify_on, &perms_cb))
+        Arc::new(move |cmd: &str| confirm_shell(cmd, pal, notify_on, &perms_cb, None))
     });
 
     // Frontend-eigene Fähigkeiten: das `swarm`-Tool aus agentkit-swarm und die
@@ -656,7 +698,7 @@ fn build_full_agent(args: &Args, pal: Pal, hub: Arc<McpHub>, approve: Option<App
         verify: args.verify,
         shell_timeout: args.shell_timeout,
         dry_run: args.dry_run,
-        extra_tools: extras.build(),
+        extra_tools: extras.build_with_swarm_limits(args.swarm_limits.clone()),
         helper_ctx_budget: helper_ctx_budget(args),
         project_instructions: args.project_instructions,
     };

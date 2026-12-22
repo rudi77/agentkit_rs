@@ -73,7 +73,8 @@ struct State {
 struct Endpoint {
     agent: ureq::Agent,
     url: String,
-    /// Static request headers from the config (for example `Authorization`).
+    /// Static request headers from the config (for example `Authorization`),
+    /// without the ones the session decides ([`is_session_header`]).
     headers: Vec<(String, String)>,
     /// Set once the server answered `404` to a request with our session id.
     /// Never cleared: a new session is a new `HttpSession`.
@@ -99,8 +100,8 @@ fn agent(connect_timeout: Duration) -> ureq::Agent {
 }
 
 /// Headers whose value the session decides; a configured header of the same
-/// name never replaces them.
-fn is_session_header(name: &str) -> bool {
+/// name is never sent.
+pub(crate) fn is_session_header(name: &str) -> bool {
     name.eq_ignore_ascii_case("mcp-session-id") || name.eq_ignore_ascii_case("mcp-protocol-version")
 }
 
@@ -110,7 +111,11 @@ impl HttpSession {
             endpoint: Arc::new(Endpoint {
                 agent: agent(CONNECT_TIMEOUT),
                 url: url.to_string(),
-                headers: headers.to_vec(),
+                headers: headers
+                    .iter()
+                    .filter(|(name, _)| !is_session_header(name))
+                    .cloned()
+                    .collect(),
                 expired: AtomicBool::new(false),
                 pending_answers: AtomicUsize::new(0),
             }),
@@ -250,9 +255,7 @@ impl HttpSession {
             .delete(&self.endpoint.url)
             .timeout(CLOSE_TIMEOUT);
         for (name, value) in &self.endpoint.headers {
-            if !is_session_header(name) {
-                req = req.set(name, value);
-            }
+            req = req.set(name, value);
         }
         req = req.set("Mcp-Session-Id", &session_id);
         if let Some(v) = &protocol_version {
@@ -1148,6 +1151,48 @@ mod lifecycle_tests {
         };
         assert_eq!(values("mcp-session-id"), ["sess-9"]);
         assert_eq!(values("mcp-protocol-version"), ["2025-03-26"]);
+    }
+
+    /// The same for every `POST`: `initialize` carries neither header, later
+    /// requests only the negotiated values, also after a renewal.
+    #[test]
+    fn post_never_carries_configured_session_headers() {
+        let (url, log) = closing_server("200 OK");
+        let headers = [
+            ("mcp-session-id".to_string(), "stale".to_string()),
+            ("MCP-PROTOCOL-VERSION".to_string(), "1999-01-01".to_string()),
+            ("X-Key".to_string(), "k".to_string()),
+        ];
+        let check = |session: &HttpSession| {
+            log.lock().unwrap().clear();
+            for method in ["initialize", "tools/list"] {
+                // Only the request matters, not what the mock answers.
+                let _ = session.request(method, json!({}), Duration::from_secs(5));
+            }
+            let sent: Vec<_> = log
+                .lock()
+                .unwrap()
+                .iter()
+                .map(|s| {
+                    ["mcp-session-id", "mcp-protocol-version", "x-key"]
+                        .map(|name| s.header(name).map(str::to_string))
+                })
+                .collect();
+            let some = |v: &str| Some(v.to_string());
+            assert_eq!(
+                sent,
+                [
+                    [None, None, some("k")],
+                    [some("sess-9"), some("2025-03-26"), some("k")]
+                ]
+            );
+        };
+        let first = HttpSession::new(&url, &headers);
+        check(&first);
+        // Renewed after the first session negotiated its values: the new one
+        // must not start with them.
+        assert!(first.is_expired());
+        check(&first.renewed());
     }
 
     /// The `DELETE` bound covers connecting: an address that never answers

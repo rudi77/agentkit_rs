@@ -296,7 +296,7 @@ class AgentkitAgent(BaseInstalledAgent):
             # /logs/agent, der Work-Reiter im Betrachter findet es dort.
             agentenlauf = (
                 f"PID=$({BINARY_DEST} work create --title 'Benchmark-Task' "
-                f"--objective {task} -w \"$PWD\" --dir {WORK_DEST} "
+                f"--objective={task} -w \"$PWD\" --dir {WORK_DEST} "
                 f"--max-items {bench_work_max_items()} "
                 f"--max-steps {agentkit_max_steps()} </dev/null | tail -1); "
                 f"{BINARY_DEST} work run \"$PID\" -w \"$PWD\" --dir {WORK_DEST} "

@@ -179,9 +179,9 @@ teilen sich **einen** Workspace; der `read_only`-Default ist die Antwort darauf.
 
 `SwarmLimits::max_tokens` and `SwarmLimits::max_model_calls` (default `None`, no limit)
 set a token and a model-call limit for every swarm the tool starts (see "Completion &
-Limits"). Only the application that registers the tool sets them (no frontend in this
-repository does yet); the tool schema has no parameter for them, so the model can neither
-choose nor raise them. With a limit set, each swarm's members publish on a bus of their own
+Limits"). Only the application that registers the tool sets them (the `agentkit`
+executable from `swarm_max_tokens` and `swarm_max_model_calls` in `config.json`); the
+tool schema has no parameter for them, so the model can neither choose nor raise them. With a limit set, each swarm's members publish on a bus of their own
 and the tool relays their events to the run's bus: the limit counts only that swarm's calls,
 not the orchestrator's other calls or those of a second swarm started in parallel.
 

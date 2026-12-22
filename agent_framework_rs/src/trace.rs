@@ -75,6 +75,9 @@ struct TraceLine<'a> {
     duration_ms: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     run_id: Option<u64>,
+    /// Only on `token_usage`: the model that used the tokens.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    model: Option<&'a str>,
     etype: &'a str,
     data: Value,
 }
@@ -213,6 +216,7 @@ fn line_json(seq: u64, ev: &AgentEvent, stream: bool) -> Option<String> {
         call_id: &ev.call_id,
         duration_ms: ev.duration_ms,
         run_id: ev.run_id,
+        model: ev.model.as_deref(),
         etype: ev.etype,
         data,
     };

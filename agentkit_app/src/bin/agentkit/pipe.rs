@@ -19,6 +19,7 @@ use super::ausfuehren::{run_task, TokenBudget, TraceSink};
 use super::freigabe::policy_ohne_rueckfrage;
 use super::render::Renderer;
 use super::sitzung::{load_session, save_session};
+use super::terminal::{self, eprintln};
 use super::{Pal, BUILT_MODEL, CURRENT_CANCEL, OUTPUT, RUN_USAGE, TIMED_OUT, USAGE_FILE};
 
 // ------------------------------------------------------- Unix-Werkzeug-Rahmen
@@ -286,6 +287,9 @@ fn emit_single(args: &Args, r: &JobResult) -> ExitCode {
     if r.code != ExitCode::Success || r.streamed {
         return r.code;
     }
+    if args.structured() {
+        return write_result(&r.output);
+    }
     print_result_stdout(&r.output)
 }
 
@@ -377,7 +381,7 @@ fn run_job(args: &Args, pal: Pal, task: &str, env: &JobEnv) -> JobResult {
                     renderer.quiet = true;
                     let (_, result, _, _, _) = run_task(
                         agent,
-                        (task, Default::default()),
+                        (task, Default::default(), Box::new(|| {})),
                         &mut renderer,
                         env.trace,
                         TurnSource::Cached(hit),
@@ -428,7 +432,7 @@ fn run_job(args: &Args, pal: Pal, task: &str, env: &JobEnv) -> JobResult {
             .map(agentkit::ManagedContext::defer_snapshot);
         let (agent, final_, hard_error, usage, used_fallback) = run_task(
             agent,
-            (&prompt, env.pipe.images.clone()),
+            (&prompt, env.pipe.images.clone(), Box::new(|| {})),
             &mut renderer,
             env.trace,
             TurnSource::Model(args.run_strategy),
@@ -635,9 +639,18 @@ fn job_cache_key(
     agentkit::cache_key(&parts)
 }
 
-/// Schreibt das finale Resultat (getrimmt, eine abschließende Zeile) auf stdout
-/// bzw. in die `-o`-Datei.
+/// The final text result: filtered when a person reads it on the terminal,
+/// original in a pipe or in the `-o` file.
 fn print_result_stdout(text: &str) -> ExitCode {
+    if OUTPUT.lock().unwrap().is_none() && std::io::stdout().is_terminal() {
+        return write_result(&terminal::printable(text));
+    }
+    write_result(text)
+}
+
+/// Writes the final result (trimmed, one closing newline) to stdout or to the
+/// `-o` file.
+fn write_result(text: &str) -> ExitCode {
     match out_line(text.trim_end()) {
         Ok(()) => ExitCode::Success,
         Err(e) => {
@@ -904,26 +917,74 @@ fn patch_exit_code(code: ExitCode, binary_omitted: bool) -> ExitCode {
     }
 }
 
-/// Zugriff auf die Prozess-Summe; ein vergifteter Mutex (Panik in einem
-/// anderen Thread) darf die Abrechnung nicht verhindern.
-pub(super) fn run_usage() -> std::sync::MutexGuard<'static, Usage> {
+/// The usage of the process: the total and its split by model name, in the
+/// order of the first call. One value under one lock: the `--timeout` watchdog
+/// writes the report from another thread, and the split must add up to the total.
+#[derive(Clone)]
+pub(super) struct RunUsage {
+    total: Usage,
+    by_model: Vec<(Option<String>, Usage)>,
+}
+
+impl RunUsage {
+    pub(super) const fn new() -> Self {
+        RunUsage {
+            total: Usage {
+                input_tokens: 0,
+                output_tokens: 0,
+                cached_input_tokens: 0,
+            },
+            by_model: Vec::new(),
+        }
+    }
+
+    fn add(&mut self, model: Option<String>, usage: &Usage) {
+        self.total.add(usage);
+        match self.by_model.iter_mut().find(|(m, _)| *m == model) {
+            Some((_, sum)) => sum.add(usage),
+            None => self.by_model.push((model, *usage)),
+        }
+    }
+}
+
+/// A total without a split.
+impl From<&Usage> for RunUsage {
+    fn from(total: &Usage) -> Self {
+        RunUsage {
+            total: *total,
+            by_model: Vec::new(),
+        }
+    }
+}
+
+/// A poisoned mutex (panic in another thread) must not prevent the accounting.
+fn run_usage() -> std::sync::MutexGuard<'static, RunUsage> {
     RUN_USAGE.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Adds the usage of one model call to the process totals. `label` is the
+/// label on the event; a model without one counts as the built model.
+pub(super) fn book_run_usage(label: Option<&str>, usage: &Usage) {
+    let model = label
+        .map(model_from_label)
+        .or_else(|| BUILT_MODEL.get().cloned());
+    run_usage().add(model, usage);
 }
 
 /// Schreibt `--usage-file`, falls verlangt. Mehrfacher Aufruf überschreibt.
 pub(super) fn flush_usage_file() {
     if let Some(path) = USAGE_FILE.get() {
-        let usage = *run_usage();
-        write_usage_file(path, BUILT_MODEL.get().map(String::as_str), &usage);
+        let usage = run_usage().clone();
+        write_usage_file(path, BUILT_MODEL.get().map(String::as_str), usage);
     }
 }
 
-/// `--usage-file`: der gemessene Verbrauch des Prozesses als JSON, nur Zahlen und
-/// das Modell — nie Inhalte. Erst in eine Nachbardatei, dann umbenannt: ein
-/// Abbruch mitten im Schreiben hinterlässt kein halbes JSON. Ein Schreibfehler
-/// ist kein Abbruchgrund (wie `--trace`); die Datei fehlt dann.
-fn write_usage_file(path: &str, model: Option<&str>, usage: &Usage) {
-    let json = usage_json(model, usage);
+/// `--usage-file`: the measured usage of the process as JSON, only numbers and
+/// model names, never content. First to a neighbour file, then renamed: an
+/// abort while writing leaves no half JSON. A write error does not end the run
+/// (like `--trace`); the file is missing then.
+fn write_usage_file(path: &str, model: Option<&str>, usage: impl Into<RunUsage>) {
+    let json = usage_report(model, &usage.into());
     let tmp = format!("{path}.tmp");
     let r = std::fs::write(&tmp, json + "\n").and_then(|()| std::fs::rename(&tmp, path));
     if let Err(e) = r {
@@ -939,6 +1000,18 @@ pub(super) fn model_from_label(label: &str) -> String {
         Some((_, modell)) => modell.trim().to_string(),
         None => ohne_endpunkt.trim().to_string(),
     }
+}
+
+/// The totals under the built model, plus `models` with one entry per model.
+fn usage_report(model: Option<&str>, usage: &RunUsage) -> String {
+    let models: Vec<String> = usage
+        .by_model
+        .iter()
+        .map(|(model, usage)| usage_json(model.as_deref(), usage))
+        .collect();
+    let total = usage_json(model, &usage.total);
+    let fields = total.strip_suffix('}').unwrap_or(&total);
+    format!("{fields},\"models\":[{}]}}", models.join(","))
 }
 
 fn usage_json(model: Option<&str>, usage: &Usage) -> String {
