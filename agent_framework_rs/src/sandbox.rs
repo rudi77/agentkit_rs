@@ -6,9 +6,17 @@
 //!
 //! The child may write only beneath the workspace, the directories added with
 //! `--add-dir`/`/add-dir`, a private temporary directory (its `TMPDIR`) and to
-//! `/dev/null`. Every other path stays readable but not writable. Reading and
-//! the network are not restricted, and Landlock ABI 3 does not cover changing
-//! the mode, owner, timestamps or extended attributes of a file the user owns.
+//! `/dev/null`. Every other path stays readable but not writable. Reading is
+//! not restricted, and Landlock ABI 3 does not cover changing the mode, owner,
+//! timestamps or extended attributes of a file the user owns.
+//!
+//! The network is open unless `--sandbox-no-tcp` or `AGENTKIT_SANDBOX_NO_TCP=1`
+//! asks for more (#312): then the child can neither bind nor connect a TCP
+//! socket, on any address. That is all Landlock ABI 4 covers: UDP (so DNS),
+//! Unix sockets, other protocols and `listen` without a `bind` (the kernel
+//! picks a free port) stay open, it is no full network block.
+//! This switch implies the write sandbox. agentkit's own connections (model,
+//! MCP over HTTP, `web_fetch`) are not made by the child and keep working.
 //!
 //! Each writable root is opened ONCE, without following a symbolic link in any
 //! component of its path (`openat2` with `RESOLVE_NO_SYMLINKS`; a path with a
@@ -24,9 +32,10 @@
 //! approved command can do, it does not replace the question.
 //!
 //! Requested but not enforceable (another OS, a build without the feature
-//! `sandbox`, a kernel without Landlock ABI 3) is an error, never a silent run
-//! without the sandbox: [`check`] fails the start, and [`Roots::restrict`]
-//! fails the single command for every path that skipped the start check.
+//! `sandbox`, a kernel without Landlock ABI 3, or ABI 4 for the TCP block) is an
+//! error, never a silent run without the sandbox: [`check`] fails the start, and
+//! [`Roots::restrict`] fails the single command for every path that skipped the
+//! start check.
 
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -37,12 +46,23 @@ use std::sync::Mutex;
 /// members, work items) reads the same switch without a new config field.
 pub const SANDBOX_ENV: &str = "AGENTKIT_SANDBOX";
 
-/// Is the sandbox requested (`AGENTKIT_SANDBOX=1` or `true`)?
+/// The environment switch of `--sandbox-no-tcp`: sandboxed commands can
+/// neither bind nor connect TCP sockets. Alone it also requests the sandbox.
+pub const NO_TCP_ENV: &str = "AGENTKIT_SANDBOX_NO_TCP";
+
+/// Is the sandbox requested (`AGENTKIT_SANDBOX=1` or `true`)? The TCP block is
+/// a part of the sandbox, so its switch requests the sandbox too, whatever
+/// `AGENTKIT_SANDBOX` says.
 pub fn requested() -> bool {
-    requested_if(std::env::var(SANDBOX_ENV).ok().as_deref())
+    requested_if(std::env::var(SANDBOX_ENV).ok().as_deref()) || no_tcp_requested()
 }
 
-/// The decision of [`requested`] with the value passed in, so it is testable
+/// Is the TCP block requested (`AGENTKIT_SANDBOX_NO_TCP=1` or `true`)?
+pub fn no_tcp_requested() -> bool {
+    requested_if(std::env::var(NO_TCP_ENV).ok().as_deref())
+}
+
+/// The decision for one switch with the value passed in, so it is testable
 /// without `set_var` (the environment is process-global).
 fn requested_if(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
@@ -152,8 +172,8 @@ mod imp {
 #[cfg(all(target_os = "linux", feature = "sandbox"))]
 mod imp {
     use landlock::{
-        AccessFs, CompatLevel, Compatible, PathBeneath, Ruleset, RulesetAttr, RulesetCreated,
-        RulesetCreatedAttr, RulesetStatus, ABI,
+        AccessFs, AccessNet, CompatLevel, Compatible, PathBeneath, Ruleset, RulesetAttr,
+        RulesetCreated, RulesetCreatedAttr, RulesetStatus, ABI,
     };
     use std::ffi::{CString, OsString};
     use std::io;
@@ -285,12 +305,28 @@ mod imp {
         )
     }
 
-    /// A ruleset that denies every write access of [`MIN_ABI`]. Hard
-    /// requirement: a kernel that cannot handle all of them is an error here
-    /// instead of a weaker sandbox.
+    pub(super) fn no_tcp_unenforceable(reason: impl std::fmt::Display) -> String {
+        format!(
+            "TCP cannot be blocked for shell commands (--sandbox-no-tcp, \
+             AGENTKIT_SANDBOX_NO_TCP=1) on this system: {reason}. It needs Linux 6.7 or \
+             newer with Landlock enabled (Landlock ABI 4). --sandbox alone needs Linux 6.2 \
+             and leaves the network open."
+        )
+    }
+
+    /// A ruleset that denies every write access of [`MIN_ABI`] and, if
+    /// requested, TCP bind and connect: handled here, and no rule ever allows
+    /// a port. Hard requirement: a kernel that cannot handle all of them is an
+    /// error here instead of a weaker sandbox.
     fn ruleset() -> Result<RulesetCreated, String> {
-        Ruleset::default()
-            .set_compatibility(CompatLevel::HardRequirement)
+        let mut rules = Ruleset::default().set_compatibility(CompatLevel::HardRequirement);
+        if crate::sandbox::no_tcp_requested() {
+            // First, so that a kernel without any Landlock names this need too.
+            rules = rules
+                .handle_access(AccessNet::BindTcp | AccessNet::ConnectTcp)
+                .map_err(no_tcp_unenforceable)?;
+        }
+        rules
             .handle_access(AccessFs::from_write(MIN_ABI))
             .and_then(Ruleset::create)
             .map_err(unenforceable)
@@ -379,6 +415,50 @@ mod tests {
         ] {
             assert!(!requested_if(off), "{off:?}");
         }
+    }
+
+    /// `AGENTKIT_SANDBOX_NO_TCP=1` alone requests the whole sandbox. Where it
+    /// cannot be enforced no command runs, and on Linux exactly the kernels
+    /// with Landlock ABI 4 enforce it.
+    #[test]
+    fn the_no_tcp_switch_alone_is_enforced_or_refused() {
+        // The switch is process-global: run this test alone in a child.
+        if std::env::var_os(NO_TCP_ENV).is_none() {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "sandbox::tests::the_no_tcp_switch_alone_is_enforced_or_refused",
+                    "--nocapture",
+                ])
+                .env(NO_TCP_ENV, "1")
+                .env_remove(SANDBOX_ENV)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        assert!(requested());
+        let checked = check();
+        #[cfg(all(target_os = "linux", feature = "sandbox"))]
+        assert_eq!(checked.is_ok(), linux::landlock_abi() >= 4, "{checked:?}");
+        let ws =
+            std::env::temp_dir().join(format!("agentkit_sandbox_no_tcp_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&ws);
+        std::fs::create_dir_all(&ws).unwrap();
+        let tools = crate::CodingTools::new(ws.to_str().unwrap(), false);
+        let ran = tools.run_shell("echo ok > inside.txt");
+        match checked {
+            Err(e) => {
+                assert!(e.contains("--sandbox"), "{e}");
+                assert_eq!(ran.unwrap_err(), e);
+                assert!(!ws.join("inside.txt").exists());
+            }
+            Ok(()) => {
+                assert!(ran.unwrap().starts_with("exit=0"));
+                assert!(ws.join("inside.txt").exists());
+            }
+        }
+        let _ = std::fs::remove_dir_all(&ws);
     }
 
     /// Without Landlock the sandbox is never silently skipped: the start check
@@ -537,6 +617,123 @@ mod tests {
 
         fn exit_ok(result: &str) -> bool {
             result.starts_with("exit=0")
+        }
+
+        /// The Landlock ABI of the running kernel, asked without the
+        /// `landlock` crate; negative without Landlock.
+        pub(super) fn landlock_abi() -> libc::c_long {
+            const CREATE_RULESET_VERSION: libc::c_uint = 1;
+            // SAFETY: with this flag the call takes a null pointer and size 0,
+            // creates nothing and returns the ABI version.
+            unsafe {
+                libc::syscall(
+                    libc::SYS_landlock_create_ruleset,
+                    std::ptr::null::<libc::c_void>(),
+                    0usize,
+                    CREATE_RULESET_VERSION,
+                )
+            }
+        }
+
+        #[test]
+        fn the_no_tcp_error_names_the_flag_and_the_kernel() {
+            let e = super::super::imp::no_tcp_unenforceable("reason");
+            for part in ["--sandbox-no-tcp", "reason", "Linux 6.7", "ABI 4"] {
+                assert!(e.contains(part), "{e}");
+            }
+        }
+
+        const PROBE_ENV: &str = "AGENTKIT_TEST_TCP_PROBE";
+
+        /// Not a test of its own: the program that
+        /// `tcp_is_blocked_only_with_the_no_tcp_switch` runs as a sandboxed
+        /// command. It connects to the given address and binds a free port.
+        #[test]
+        fn tcp_probe() {
+            let Ok(address) = std::env::var(PROBE_ENV) else {
+                return;
+            };
+            let connect = std::net::TcpStream::connect(address);
+            let bind = std::net::TcpListener::bind("127.0.0.1:0");
+            println!(
+                "connect={:?} bind={:?};",
+                connect.map(drop).map_err(|e| e.kind()),
+                bind.map(drop).map_err(|e| e.kind())
+            );
+        }
+
+        /// Every way to start a sandboxed command (`run_shell`, a background
+        /// shell, `restrict_command`): TCP works with `--sandbox` alone and is
+        /// denied with the TCP block, while agentkit itself stays unrestricted.
+        #[test]
+        fn tcp_is_blocked_only_with_the_no_tcp_switch() {
+            if std::env::var_os(NO_TCP_ENV).is_none() {
+                for no_tcp in ["0", "1"] {
+                    let status = Command::new(std::env::current_exe().unwrap())
+                        .args([
+                            "--exact",
+                            "sandbox::tests::linux::tcp_is_blocked_only_with_the_no_tcp_switch",
+                            "--nocapture",
+                        ])
+                        .env(SANDBOX_ENV, "1")
+                        .env(NO_TCP_ENV, no_tcp)
+                        .status()
+                        .unwrap();
+                    assert!(status.success(), "{NO_TCP_ENV}={no_tcp}");
+                }
+                return;
+            }
+            if !landlock_available() {
+                return;
+            }
+            let expected = if no_tcp_requested() {
+                "connect=Err(PermissionDenied) bind=Err(PermissionDenied);"
+            } else {
+                "connect=Ok(()) bind=Ok(());"
+            };
+            let ws = dir("ws_tcp");
+            let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+            let address = listener.local_addr().unwrap().to_string();
+            let exe = std::env::current_exe().unwrap();
+            let args = ["--exact", "sandbox::tests::linux::tcp_probe", "--nocapture"];
+
+            let mut cmd = Command::new(&exe);
+            cmd.args(args).env(PROBE_ENV, &address).current_dir(&ws);
+            restrict_command(&mut cmd, &ws).unwrap();
+            let out = cmd.output().unwrap();
+            let out = String::from_utf8_lossy(&out.stdout);
+            assert!(out.contains(expected), "restrict_command: {out}");
+
+            let tools = crate::CodingTools::new(ws.to_str().unwrap(), false);
+            let script = format!(
+                "{PROBE_ENV}={address} '{}' {}",
+                exe.display(),
+                args.join(" ")
+            );
+            let out = tools.run_shell(&script).unwrap();
+            assert!(out.contains(expected), "run_shell: {out}");
+
+            let mut registry = ToolRegistry::new();
+            tools
+                .with_background_shells(true)
+                .register(&mut registry, None);
+            registry
+                .call("shell_start", json!({ "command": script }))
+                .unwrap();
+            let deadline = Instant::now() + Duration::from_secs(30);
+            // Each call returns only the output since the last one.
+            let mut out = String::new();
+            while !out.contains("exited") {
+                assert!(Instant::now() < deadline, "background shell: {out}");
+                std::thread::sleep(Duration::from_millis(50));
+                out += &registry
+                    .call("shell_output", json!({"id": "shell-1"}))
+                    .unwrap();
+            }
+            assert!(out.contains(expected), "background shell: {out}");
+
+            // Neither the start check nor the children restricted this process.
+            std::net::TcpStream::connect(&address).unwrap();
         }
 
         /// The Linux half of `coding_tools_with_the_switch_are_sandboxed_or_refused`.

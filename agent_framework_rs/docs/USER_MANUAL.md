@@ -568,7 +568,8 @@ beendet die Optionen (danach ist alles wörtlicher Auftrag, auch wenn es mit `-`
 | `-o, --output DATEI` | Resultat in DATEI statt auf stdout |
 | `-q, --quiet` | stderr komplett stumm |
 | `--dry-run` | zerstörerische Schreib-/MCP-Aktionen blockieren (nur auf stderr protokollieren) |
-| `--sandbox` | Linux only: shell commands (`run_shell`, background shells) may write only to the workspace, the `--add-dir` directories and a private temp directory — enforced by the kernel (Landlock). Fails at start if it cannot be enforced. See [Sicherheit](#13-sicherheit). Not yet listed in `--help`. |
+| `--sandbox` | Linux only: shell commands (`run_shell`, background shells) may write only to the workspace, the `--add-dir` directories and a private temp directory — enforced by the kernel (Landlock). Fails at start if it cannot be enforced. See [Sicherheit](#13-sicherheit). |
+| `--sandbox-no-tcp` | Linux 6.7+ only: `--sandbox`, and the same commands can neither bind nor connect TCP sockets, `localhost` included. UDP, DNS and Unix sockets are not covered. Fails at start if it cannot be enforced. See [Sicherheit](#13-sicherheit). |
 | `--max-context N` | Obergrenze für den Auftrag samt stdin und `-f`-Dateien in Tokens (Default 128000), vor dem Lauf geschätzt → sonst Exit 3 |
 | `--json-retries N` | Versuche für gültiges JSON (Default 3) → sonst Exit 4 |
 | `--mcp-config FILE` | MCP-Server aus `.mcp.json` laden (sonst Auto-Discovery) |
@@ -1229,7 +1230,7 @@ bindet.
   not move the writable area. Everything else stays readable, but files there cannot be written,
   created, deleted, renamed or truncated — including `/tmp`, `/dev/shm` and your home directory.
 
-  What it does **not** cover: the network; changing the mode, owner, timestamps or extended
+  What it does **not** cover: the network (see `--sandbox-no-tcp` below); changing the mode, owner, timestamps or extended
   attributes of files your user owns outside the workspace (`chmod`, `chown`, `touch`,
   `setfattr` still work there — Landlock ABI 3 does not handle them); agentkit itself, hooks,
   the TUI `!` command and MCP servers.
@@ -1258,6 +1259,21 @@ bindet.
   `--add-dir`; `sudo` and other setuid programs do not gain privileges. `--sandbox` is
   recognised anywhere before `--`, also right after a verb option that expects a value:
   `work create --title --sandbox` reads it as the flag, not as the title.
+- **No TCP for shell commands (`--sandbox-no-tcp`, Linux 6.7+):** turns on `--sandbox` and also
+  denies the same commands, and everything they start, binding and connecting TCP sockets, on
+  every address and port. `AGENTKIT_SANDBOX_NO_TCP=1` does the same. `git push`, `curl`, package
+  downloads and tests or development servers that use a TCP port, also on `localhost`, then fail
+  with "Permission denied".
+
+  It is not a complete network block. **Not** covered: UDP and therefore DNS lookups, Unix sockets
+  (for example a local Docker daemon), other protocols, and a program that listens without binding
+  an address first: it still gets a free port from the kernel. agentkit's own connections are not
+  affected: the model endpoint, MCP servers over HTTP and `web_fetch` keep working, and so do the
+  parts `--sandbox` does not cover (hooks, the TUI `!` command, stdio MCP servers).
+
+  It needs Landlock ABI 4 (Linux 6.7 or newer). If TCP cannot be blocked, agentkit stops at start
+  with an error and exit 3; it never continues with the write sandbox alone. `--sandbox` without
+  this option still needs only Linux 6.2.
 - **Secrets:** Lege API-Keys in `.env` (nicht einchecken) oder in Umgebungsvariablen — nie in
   Skripte/Prompts. Bedenke: `run_shell` kann alles, was deine Shell kann.
 - **Keys in child processes:** `run_shell` and MCP servers inherit the full environment by

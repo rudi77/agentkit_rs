@@ -898,7 +898,7 @@ sonst:
   the `run_shell` and background-shell children (and the git children of the read-only
   tools) write only beneath the workspace, the
   `--add-dir` directories, a private temp directory (`TMPDIR`, mode 0700, one per process) and
-  `/dev/null`; reading and the network stay unrestricted, and ABI 3 does not handle mode, owner,
+  `/dev/null`; reading stays unrestricted, so does the network without the switch below, and ABI 3 does not handle mode, owner,
   timestamps or extended attributes. Each root is opened once (`O_PATH | O_NOFOLLOW`) when it
   becomes known and that handle is reused, so swapping a root for a link later changes nothing;
   the private temp directory is removed at exit (`atexit`). The rules are built in the parent and
@@ -910,6 +910,11 @@ sonst:
   sub-agents, swarm members and work items get it without a new `CodingAgentConfig` field.
   The `work` verification commands get the same limit (`sandbox::restrict_command`, writable:
   the item's workspace). Hooks, the TUI `!` command and MCP servers are not sandboxed.
+  `--sandbox-no-tcp` or `AGENTKIT_SANDBOX_NO_TCP=1` (#312) implies the sandbox and also denies the
+  same commands binding and connecting TCP sockets, `localhost` included. It needs Landlock ABI 4
+  (Linux 6.7), checked on its own: without it agentkit stops at start (exit 3) and never falls back
+  to the write sandbox alone. UDP, DNS, Unix sockets, other protocols and `listen` without a `bind` are not covered. agentkit's
+  own connections (model, MCP over HTTP, `web_fetch`) are not affected, so there is no allow-list.
   `landlock` (and `libc`, already in its tree) are Linux-only target dependencies,
   so other builds pull nothing new.
 - **Native Anthropic connection** (`AnthropicLlm` in `src/llm/anthropic.rs`, `--provider

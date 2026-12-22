@@ -38,7 +38,8 @@ pub(super) fn apply_hooks_flag(args: &Args) {
 /// (`agentkit --sandbox run NAME`), and passed on as `AGENTKIT_SANDBOX=1` like
 /// `--hooks`, so every build path of the coding tools (REPL, TUI, `work`,
 /// `acp`, `mcp-serve`) gets it. Set before the loaders, so a `.env` cannot
-/// switch it off.
+/// switch it off. `--sandbox-no-tcp` (#312) works the same way through
+/// `AGENTKIT_SANDBOX_NO_TCP=1`, which implies the sandbox.
 ///
 /// Not in the option table: an entry there must also appear in the help and
 /// the completions, whose golden fixtures change only with the maintainer's
@@ -46,6 +47,9 @@ pub(super) fn apply_hooks_flag(args: &Args) {
 pub(super) fn apply_sandbox_flag(argv: &mut Vec<String>) {
     if take_sandbox_flag(argv) {
         std::env::set_var(agentkit::sandbox::SANDBOX_ENV, "1");
+    }
+    if take_flag(argv, "--sandbox-no-tcp") {
+        std::env::set_var(agentkit::sandbox::NO_TCP_ENV, "1");
     }
 }
 
@@ -82,12 +86,16 @@ fn sandbox_problem(argv: &[String]) -> Option<String> {
     })
 }
 
-/// Removes every `--sandbox` that stands as an option; `true` if there was
-/// one. Behind `--` or as the value of another option it is prompt text and
-/// stays.
+/// Removes every `--sandbox`, see [`take_flag`].
 fn take_sandbox_flag(argv: &mut Vec<String>) -> bool {
+    take_flag(argv, "--sandbox")
+}
+
+/// Removes every `flag` that stands as an option; `true` if there was one.
+/// Behind `--` or as the value of another option it is prompt text and stays.
+fn take_flag(argv: &mut Vec<String>, flag: &str) -> bool {
     let mut found = false;
-    while let Some(pos) = super::args::meta_option_pos(argv, "--sandbox") {
+    while let Some(pos) = super::args::meta_option_pos(argv, flag) {
         argv.remove(pos);
         found = true;
     }
@@ -1242,6 +1250,19 @@ mod tests {
         let mut argv = v(&["--sandbox", "-w", "ws", "x"]);
         assert!(take_sandbox_flag(&mut argv));
         assert_eq!(Args::parse(&argv).workspace, "ws");
+    }
+
+    /// `--sandbox-no-tcp` is an option of its own under the same rules, and
+    /// neither flag is taken for the other.
+    #[test]
+    fn no_tcp_flag_is_taken_only_as_an_option() {
+        let mut argv = v(&["work", "run", "--sandbox-no-tcp", "p"]);
+        assert!(!take_sandbox_flag(&mut argv));
+        assert!(take_flag(&mut argv, "--sandbox-no-tcp"));
+        assert_eq!(argv, v(&["work", "run", "p"]));
+        let mut argv = v(&["--sandbox", "--", "--sandbox-no-tcp"]);
+        assert!(!take_flag(&mut argv, "--sandbox-no-tcp"));
+        assert_eq!(argv, v(&["--sandbox", "--", "--sandbox-no-tcp"]));
     }
 
     /// `agentkit --sandbox run NAME`: the flag is gone before the custom
