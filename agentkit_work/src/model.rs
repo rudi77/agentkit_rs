@@ -651,13 +651,14 @@ pub struct WorkAttempt {
     pub usage: AttemptUsage,
 }
 
-/// Usage of one attempt, summed from the events of its agents, helpers
-/// included: `token_usage` (one event per model call, streamed or
-/// `complete()`), `step` and `tool_call`.
+/// Usage of one attempt, summed from the events of its agents, helpers and
+/// peer reviewers included: `token_usage`, `model_call` (one record per `complete()` call),
+/// `step` and `tool_call`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct AttemptUsage {
-    /// One per `token_usage` event, but at least one per agent step: a
-    /// provider that reports no usage still counts its calls (not tokens).
+    /// Every `complete()` call plus the streamed calls: one per `token_usage`
+    /// event of a stream, but at least one per agent step. A provider that
+    /// reports no usage still counts its calls (not tokens).
     pub model_calls: u64,
     /// All input tokens, cached ones included.
     pub input_tokens: u64,
@@ -675,11 +676,29 @@ impl AttemptUsage {
     /// Adds one model call with its reported usage.
     pub fn add_call(&mut self, usage: &agentkit::Usage) {
         self.model_calls = self.model_calls.saturating_add(1);
+        self.add_tokens(usage);
+    }
+
+    /// Adds the reported tokens of a model call that is counted elsewhere.
+    pub(crate) fn add_tokens(&mut self, usage: &agentkit::Usage) {
         self.input_tokens = self.input_tokens.saturating_add(usage.input_tokens);
         self.output_tokens = self.output_tokens.saturating_add(usage.output_tokens);
         self.cached_input_tokens = self
             .cached_input_tokens
             .saturating_add(usage.cached_input_tokens);
+    }
+
+    /// Adds the usage of another agent run of the same attempt.
+    pub(crate) fn add(&mut self, other: &AttemptUsage) {
+        for (total, part) in [
+            (&mut self.model_calls, other.model_calls),
+            (&mut self.input_tokens, other.input_tokens),
+            (&mut self.output_tokens, other.output_tokens),
+            (&mut self.cached_input_tokens, other.cached_input_tokens),
+            (&mut self.tool_calls, other.tool_calls),
+        ] {
+            *total = total.saturating_add(part);
+        }
     }
 
     /// The tokens `WorkBudget::max_tokens` counts: input plus output.

@@ -54,6 +54,15 @@ pub struct UsageTotals {
     pub tool_calls: u64,
 }
 
+/// What is left of a project's usage limits, see
+/// [`WorkState::remaining_usage`]. `None` = no limit; `Some(0)` = used up,
+/// nothing may start.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct RemainingUsage {
+    pub tokens: Option<u64>,
+    pub model_calls: Option<u64>,
+}
+
 /// Der materialisierte Zustand eines Projekt-Journals. `BTreeMap` statt
 /// `HashMap`, damit Iteration (Anzeige, `to_ops`-artige Kompaktierung) über
 /// Neustarts hinweg dieselbe Reihenfolge liefert.
@@ -300,7 +309,8 @@ impl WorkState {
                 self.attempts
                     .get_mut(attempt)
                     .ok_or_else(|| WorkError::NotFound(format!("Attempt '{attempt}'")))?
-                    .usage = *usage;
+                    .usage
+                    .add(usage);
             }
             WorkEvent::WorkItemCompleted {
                 item,
@@ -815,6 +825,23 @@ impl WorkState {
                 total.tool_calls = total.tool_calls.saturating_add(tool_calls);
                 total
             })
+    }
+
+    /// The rest of `max_tokens` and `max_model_calls` after
+    /// [`usage_totals`](Self::usage_totals), for an executor that can enforce
+    /// a limit inside an attempt (the swarm executor of agentkit_app).
+    /// Attempts in flight are not subtracted, their usage is not journaled
+    /// yet. No limits without a project.
+    pub fn remaining_usage(&self) -> RemainingUsage {
+        let Some(project) = &self.project else {
+            return RemainingUsage::default();
+        };
+        let used = self.usage_totals();
+        let rest = |limit: Option<u64>, used: u64| limit.map(|l| l.saturating_sub(used));
+        RemainingUsage {
+            tokens: rest(project.budget.max_tokens, used.tokens),
+            model_calls: rest(project.budget.max_model_calls, used.model_calls),
+        }
     }
 
     /// `Some((max, count))` when creating `adding` more items in `run_id`

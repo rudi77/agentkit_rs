@@ -277,7 +277,11 @@ pub(crate) const MAX_LINE_BYTES: usize = 32 * 1024 * 1024;
 /// Reads the next line into `buf` (cleared first, line break kept). `Ok(false)`
 /// at the end of the input, `InvalidData` when the line is longer than `max`
 /// bytes — at most `max + 1` bytes are ever buffered.
-fn read_bounded_line(input: &mut impl BufRead, buf: &mut Vec<u8>, max: usize) -> io::Result<bool> {
+pub(crate) fn read_bounded_line(
+    input: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    max: usize,
+) -> io::Result<bool> {
     buf.clear();
     let read = input.by_ref().take(max as u64 + 1).read_until(b'\n', buf)?;
     if read == 0 {

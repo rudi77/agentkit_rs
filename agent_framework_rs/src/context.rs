@@ -24,10 +24,11 @@
 
 use crate::llm::{Llm, ModelUsage, Usage};
 use crate::memory::LongTermMemory;
-use crate::tools::ToolRegistry;
+use crate::tools::{CarrierId, ToolRegistry};
 use serde_json::{json, Value};
 use std::collections::HashSet;
 use std::path::PathBuf;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
 use ctxman::compaction::{
@@ -195,7 +196,8 @@ const MAX_INLINE_BYTES: usize = 1_048_576 - 256;
 /// Preserve the existing visible truncation for oversized inline messages.
 /// The add_* methods cannot return errors, so remember a failed batch until
 /// reset. Rendering or saving a partial history would silently lose messages.
-fn append_fitted(ctx: &ManagedContext, mut reqs: Vec<AppendRequest>) {
+/// Returns the id of the first new segment; `None` if nothing was appended.
+fn append_fitted(ctx: &ManagedContext, mut reqs: Vec<AppendRequest>) -> Option<ulid::Ulid> {
     for req in &mut reqs {
         if let AppendContent::Inline(content) = &mut req.content {
             let total = content.len();
@@ -214,10 +216,14 @@ fn append_fitted(ctx: &ManagedContext, mut reqs: Vec<AppendRequest>) {
     let mut session = ctx.session.lock().unwrap();
     let mut error = ctx.append_error.lock().unwrap();
     if error.is_some() {
-        return;
+        return None;
     }
-    if let Err(e) = session.append_segments(reqs) {
-        *error = Some(format!("Failed to append to managed context: {e}"));
+    match session.append_segments(reqs) {
+        Ok(outcome) => outcome.segment_ids.first().copied(),
+        Err(e) => {
+            *error = Some(format!("Failed to append to managed context: {e}"));
+            None
+        }
     }
 }
 
@@ -242,6 +248,9 @@ struct LlmCompactionModel {
     /// Where the usage of each call goes until the agent emits it, see
     /// [`ManagedContext::take_usage`].
     usage: Arc<Mutex<Vec<ModelUsage>>>,
+    /// Counts every call, see
+    /// [`ManagedContext::take_call_count`].
+    call_count: Arc<AtomicUsize>,
 }
 
 impl CompactionModel for LlmCompactionModel {
@@ -269,6 +278,7 @@ impl CompactionModel for LlmCompactionModel {
             None,
         );
         // Also for a failed reply: the provider billed it.
+        self.call_count.fetch_add(1, Ordering::SeqCst);
         if let Some(usage) = usage {
             record_usage(&self.usage, usage);
         }
@@ -376,12 +386,18 @@ pub struct ManagedContext {
     /// wären GC-Entscheidungen (Externalisierung, Compaction, Watermark) nur
     /// in `events.jsonl` zu sehen — und für Helfer ohne `state_dir` nirgends.
     abgeholt: Arc<Mutex<Vec<Value>>>,
+    /// The segments of carrier results still in the context, see
+    /// [`ManagedContext::take_left_carriers`]. Lock the session first.
+    carriers: Arc<Mutex<Vec<(ulid::Ulid, CarrierId)>>>,
     /// Zusätzlicher Empfänger promoteter Fakten; geteilt mit der Senke.
     fact_listener: Arc<Mutex<Option<crate::FactListener>>>,
     /// Usage of the compaction and fact-extraction calls, until the agent
     /// emits it as `token_usage` ([`ManagedContext::take_usage`]); shared with
     /// the compaction model of every session.
     usage: Arc<Mutex<Vec<ModelUsage>>>,
+    /// The number of the same calls, also of those without reported usage
+    /// ([`ManagedContext::take_call_count`]); shared like `usage`.
+    call_count: Arc<AtomicUsize>,
     /// Baut die Dienste einer Session — für die erste und für jede nach
     /// [`ManagedContext::reset`].
     services: ServiceFactory,
@@ -453,7 +469,9 @@ impl ManagedContext {
 
         let fact_listener: Arc<Mutex<Option<crate::FactListener>>> = Arc::default();
         let usage: Arc<Mutex<Vec<ModelUsage>>> = Arc::default();
+        let call_count: Arc<AtomicUsize> = Arc::default();
         let compaction_usage = usage.clone();
+        let compaction_calls = call_count.clone();
         // Die Services gehören der Session. Eine Fabrik statt eines Werts, weil
         // `reset` eine FRISCHE Session braucht — mit denselben Diensten.
         let state_dir = cfg.state_dir.clone();
@@ -476,6 +494,7 @@ impl ManagedContext {
                 compaction_model: Some(Box::new(LlmCompactionModel {
                     llm: compaction_llm.clone(),
                     usage: compaction_usage.clone(),
+                    call_count: compaction_calls.clone(),
                 })),
                 promotion_sink: Some(Box::new(FilePromotionSink {
                     path: facts.clone(),
@@ -497,10 +516,12 @@ impl ManagedContext {
             snapshot_path,
             resumed,
             abgeholt: Arc::default(),
+            carriers: Arc::default(),
             append_error: Arc::default(),
             tokenizer,
             fact_listener,
             usage,
+            call_count,
             services,
         })
     }
@@ -528,6 +549,7 @@ impl ManagedContext {
             system
         };
         self.abgeholt.lock().unwrap().clear();
+        self.carriers.lock().unwrap().clear();
         if let Some(system) = system {
             self.set_system(&system)?;
         }
@@ -563,7 +585,9 @@ impl ManagedContext {
         let tokenizer = policy.tokenizer.clone();
         let tokenizer_name = tokenizer.clone();
         let usage: Arc<Mutex<Vec<ModelUsage>>> = Arc::default();
+        let call_count: Arc<AtomicUsize> = Arc::default();
         let compaction_usage = usage.clone();
+        let compaction_calls = call_count.clone();
         let services: ServiceFactory = Arc::new(move || {
             Ok(CtxmanServices {
                 blob_store: Box::new(InMemoryBlobStore::new()),
@@ -572,6 +596,7 @@ impl ManagedContext {
                 compaction_model: Some(Box::new(LlmCompactionModel {
                     llm: llm.clone(),
                     usage: compaction_usage.clone(),
+                    call_count: compaction_calls.clone(),
                 })),
                 promotion_sink: None,
                 ..Default::default()
@@ -583,10 +608,12 @@ impl ManagedContext {
             snapshot_path: PathBuf::new(),
             fact_listener: Arc::default(),
             usage,
+            call_count,
             services,
             resumed: false,
             tokenizer,
             abgeholt: Arc::default(),
+            carriers: Arc::default(),
             append_error: Arc::default(),
         })
     }
@@ -741,6 +768,18 @@ impl ManagedContext {
     /// Never split MCP resources this way. The extra segment has the user
     /// role, which would give external content the authority of a user turn.
     pub fn add_tool_result(&self, tool_call_id: &str, tool_name: &str, content: &str) {
+        self.add_tracked_result(tool_call_id, tool_name, content, None);
+    }
+
+    /// [`ManagedContext::add_tool_result`] for a result that may be a carrier:
+    /// [`ManagedContext::take_left_carriers`] then reports when it is gone.
+    pub(crate) fn add_tracked_result(
+        &self,
+        tool_call_id: &str,
+        tool_name: &str,
+        content: &str,
+        carrier: Option<CarrierId>,
+    ) {
         let split =
             if content.chars().count() >= SPLIT_KIND_MIN_CHARS && !content.starts_with("ERROR") {
                 match tool_name {
@@ -784,7 +823,36 @@ impl ManagedContext {
                 });
             }
         }
-        append_fitted(self, reqs);
+        let segment = append_fitted(self, reqs);
+        if let (Some(segment), Some(carrier)) = (segment, carrier) {
+            self.carriers.lock().unwrap().push((segment, carrier));
+        }
+    }
+
+    /// The carriers whose result the model no longer sees in full, whatever the
+    /// reason (externalized, evicted, compacted). Each is reported once and
+    /// then forgotten, so the list never outgrows the carriers in the context.
+    pub(crate) fn take_left_carriers(&self) -> Vec<CarrierId> {
+        let s = self.session.lock().unwrap();
+        let mut carriers = self.carriers.lock().unwrap();
+        if carriers.is_empty() {
+            return Vec::new();
+        }
+        let live: HashSet<ulid::Ulid> = s
+            .segments()
+            .iter()
+            .filter(|seg| seg.state() == SegmentState::Live)
+            .map(|seg| seg.id())
+            .collect();
+        let mut left = Vec::new();
+        carriers.retain(|(segment, carrier)| {
+            let visible = live.contains(segment);
+            if !visible {
+                left.push(*carrier);
+            }
+            visible
+        });
+        left
     }
 
     /// Renders the provider messages for the next model call (OpenAI format)
@@ -933,6 +1001,15 @@ impl ManagedContext {
     /// [`ManagedContext::take_usage`] with the label each call had.
     pub(crate) fn take_model_usage(&self) -> Vec<ModelUsage> {
         std::mem::take(&mut *self.usage.lock().unwrap())
+    }
+
+    /// The number of compaction and fact-extraction calls since the last
+    /// call; resets it. Counts what [`ManagedContext::take_usage`] cannot: a
+    /// call without reported usage, and one whose usage was merged into
+    /// another entry of the bounded buffer. The agent emits each call as a
+    /// `model_call` record ([`crate::MODEL_CALL`]).
+    pub fn take_call_count(&self) -> usize {
+        self.call_count.swap(0, Ordering::SeqCst)
     }
 
     /// Jedes Segment einzeln, in Render-Reihenfolge, plus Policy-Eckdaten —
@@ -1361,6 +1438,31 @@ mod tests {
         assert_eq!(total.output_tokens, 2 * n);
         assert_eq!(total.cached_input_tokens, n);
         assert_eq!(buffer[1], one, "only the oldest entries merge");
+    }
+
+    /// The call count does not depend on that bound: a merge loses the split
+    /// of the usage, never a call.
+    #[test]
+    fn every_call_counts_beyond_the_usage_buffer() {
+        let reported = Usage {
+            input_tokens: 1,
+            ..Usage::default()
+        };
+        let model = LlmCompactionModel {
+            llm: Arc::new(crate::testing::FakeLlm::new(vec![]).with_complete_usage(reported)),
+            usage: Arc::default(),
+            call_count: Arc::default(),
+        };
+        let request = CompactionRequest {
+            window: Vec::new(),
+            prompt_template_id: String::new(),
+            model: String::new(),
+        };
+        for _ in 0..MAX_ABGEHOLT + 1 {
+            model.summarize(&request).unwrap();
+        }
+        assert_eq!(model.usage.lock().unwrap().len(), MAX_ABGEHOLT);
+        assert_eq!(model.call_count.load(Ordering::SeqCst), MAX_ABGEHOLT + 1);
     }
 
     /// Die Naht für Frontends: ein promoteter Fakt geht in die Fakten-Datei

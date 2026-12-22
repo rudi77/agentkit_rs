@@ -7,8 +7,8 @@
 //! The model gets text only. A binary resource is reported by URI, type and
 //! size; its bytes never reach the history.
 
-use super::{call_timeout, Link, MCPClient, Operation, CANCELLED, RESOURCE_TOOL};
-use crate::agent::{Cancel, RunHandle};
+use super::{call_timeout, Caller, Link, MCPClient, Operation, CANCELLED, RESOURCE_TOOL};
+use crate::agent::RunHandle;
 use crate::memory::TRUNCATE_LIMIT;
 use crate::tools::{ToolEffect, ToolRegistry};
 use serde_json::{json, Value};
@@ -20,7 +20,7 @@ impl MCPClient {
     /// or the shared call deadline expires. No list is cached at startup.
     pub fn list_resources(&self) -> Result<Vec<Value>, String> {
         self.link
-            .with_session(Operation::Resources, None, |session| {
+            .with_session(Operation::Resources, Caller::default(), |session| {
                 session.list_all("resources", call_timeout(), None)
             })
     }
@@ -29,20 +29,20 @@ impl MCPClient {
     /// including any base64 blobs. Only the agent tool limits and renders them.
     /// Fails on unsupported resources, a missing contents array or an RPC error.
     pub fn read_resource(&self, uri: &str) -> Result<Vec<Value>, String> {
-        read(&self.link, uri, None)
+        read(&self.link, uri, Caller::default())
     }
 }
 
-fn read(link: &Link, uri: &str, cancel: Option<&Cancel>) -> Result<Vec<Value>, String> {
+fn read(link: &Link, uri: &str, caller: Caller<'_>) -> Result<Vec<Value>, String> {
     if uri.trim().is_empty() {
         return Err("MCP resources/read: expected a non-empty URI".into());
     }
-    link.with_session(Operation::Resources, cancel, |session| {
+    link.with_session(Operation::Resources, caller, |session| {
         let mut result = session.rpc_with_cancel(
             "resources/read",
             json!({ "uri": uri }),
             call_timeout(),
-            cancel,
+            caller.cancel,
         )?;
         result
             .get_mut("contents")
@@ -84,10 +84,15 @@ pub(super) fn register(
         }
     });
     let run = run.cloned();
+    let approve = reg.mcp_restart_approval.clone();
     reg.add(RESOURCE_TOOL, DESCRIPTION, schema, move |args: Value| {
         // Runs can change between calls on this registry.
         let cancel = run.as_ref().and_then(RunHandle::cancel);
-        answer(&servers, &args, cancel.as_ref()).map_err(|error| {
+        let caller = Caller {
+            cancel: cancel.as_ref(),
+            approve: approve.as_ref(),
+        };
+        answer(&servers, &args, caller).map_err(|error| {
             // Direct registry callers, including mcp-serve, bypass agent memory.
             let mut output = Output::default();
             output.push(&error);
@@ -110,7 +115,7 @@ fn selector<'a>(args: &'a Value, key: &str) -> Result<Option<&'a str>, String> {
 fn answer(
     servers: &[(String, Arc<Link>)],
     args: &Value,
-    cancel: Option<&Cancel>,
+    caller: Caller<'_>,
 ) -> Result<String, String> {
     let Some(fields) = args.as_object() else {
         return Err("Expected an object with optional `server` and `uri`".into());
@@ -143,7 +148,7 @@ fn answer(
                 "several MCP servers offer resources; name the `server` of the `uri`".into(),
             );
         };
-        let contents = read(link, uri, cancel)?;
+        let contents = read(link, uri, caller)?;
         if contents.is_empty() {
             output.push(&format!("[Resource: {uri}] (no content)"));
         }
@@ -153,7 +158,7 @@ fn answer(
             }
         }
     } else {
-        list(servers, cancel, &mut output)?;
+        list(servers, caller, &mut output)?;
     }
     Ok(output.text)
 }
@@ -198,7 +203,7 @@ impl Output {
 
 fn list(
     servers: &[(String, Arc<Link>)],
-    cancel: Option<&Cancel>,
+    caller: Caller<'_>,
     output: &mut Output,
 ) -> Result<(), String> {
     for (name, link) in servers {
@@ -206,11 +211,11 @@ fn list(
             break;
         }
         let start = output.text.len();
-        let result = link.with_session(Operation::Resources, cancel, |session| {
+        let result = link.with_session(Operation::Resources, caller, |session| {
             session.list(
                 "resources",
                 call_timeout(),
-                cancel,
+                caller.cancel,
                 |item, has_next_page| {
                     output.push(&list_line(&item)) && (!has_next_page || output.has_room())
                 },
