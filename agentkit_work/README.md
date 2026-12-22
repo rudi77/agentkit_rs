@@ -39,6 +39,15 @@ agentkit work cancel graceful-swarm-shutdown      # Lauf endgültig abbrechen
 agentkit work migrate graceful-swarm-shutdown     # upgrade a journal of an older format
 ```
 
+An option whose value is missing or starts with a dash (`--format --dry-run`) stops every
+subcommand with exit 1 before it opens the project. A value that really starts with a dash needs
+the form `--title=--no-graph`. An empty value is refused too, except for free text such as
+`--reason`, and so is a value for a switch (`--dry-run=x`). The same dash rule holds for the
+options `agentkit` itself takes (`--trace --dry-run`); only `--system` accepts any next argument as
+its text. A value always reaches the work CLI: `agentkit` takes its own flags
+(`--no-graph`, `--swarm`, `--trace`, …) only from the places where an option can stand, and never
+after `--`.
+
 When [model fallback](../agent_framework_rs/docs/USER_MANUAL.md#3-llm-zugang-einrichten)
 is configured, `work run` and `work resume` show each switch on stderr with
 the work item ID if you pass `--steps`. Traces record switches even when
@@ -65,6 +74,10 @@ Ablage, komplett unter dem Workspace:
     work.jsonl.pre-migrate-<unix-ms>.bak   only after 'work migrate': the journal before it
     artifacts/W-3/A-7/…         Ergebnisse der Versuche
 ```
+
+A project ID is a directory name below the work root, never a path. Every subcommand accepts only
+the form `create` assigns (lowercase ASCII letters and digits, joined by single dashes) and refuses
+anything else, for example `../x` or an absolute path, with exit 1.
 
 Der Versuch (`A-7`) steckt mit im Pfad, nicht nur das Item (`W-3`): so kollidiert ein
 Wiederholungsversuch nie mit der Datei seines Vorgängers (Retry ist ein Kernfeature dieser
@@ -392,14 +405,13 @@ Zusammenfassung des Versuchs (also im Journal) und als Hinweis auf stderr. Der D
 Trait-Methode lehnt ab: ein Executor ohne eigene Freigabe winkt nichts durch. Items aus einem
 Journal von vor dieser Änderung gelten als vom Bediener angelegt.
 
-**Journal und Sperre sind für den Item-Agenten gesperrt.** Beide liegen im Workspace, in dem der
-Agent schreiben darf. `agentkit work run` hängt deshalb `work.jsonl` und `work.lock` fest an die
-`protect_paths` jedes Item-Agenten — als bloße Dateinamen, damit die Sperre unabhängig von der
-Schreibweise des Pfades greift. Das hält `write_file`/`edit_file` zuverlässig ab. `run_shell`
-deckt die Sperre des Kerns nur heuristisch ab (Umleitungen, `sed -i`, `cp`/`mv`), und für Pfade
-unter einem Punkt-Verzeichnis wie `.agentkit/` greift diese Heuristik derzeit gar nicht; ein
-`rm` oder `git clean` erkennt sie nie. Zusätzlich lehnt `Journal::open` ein Ereignis ab, dessen
-`seq` nicht hinter seinem Vorgänger liegt — eine solche Zeile hat nicht der Store geschrieben.
+**Journal and lock are write-protected for the item agent.** Both lie in the workspace the agent
+may write to. `agentkit work run` therefore always adds `work.jsonl` and `work.lock` to the
+`protect_paths` of every item agent, as bare file names. The core compares them with the resolved
+path, whatever its spelling, so `write_file`/`edit_file` are kept off reliably. For `run_shell` the
+core's check is only a heuristic (redirections, `sed -i`, `cp`/`mv`, also below a dot directory such
+as `.agentkit/`); it never recognises an `rm` or `git clean`. In addition `Journal::open` rejects an
+event whose `seq` does not come after its predecessor: the store did not write such a line.
 
 **Eine Submission sticht den Sentinel.** Hat der Versuch `work_submit` gerufen, wertet der Runner
 die Submission aus; `"(abgebrochen)"`/`"(keine Antwort)"`/`"(max_steps erreicht)"` entscheiden
@@ -462,8 +474,10 @@ pub enum VerificationPolicy {
   + Argumente gesplittet — keine Anführungszeichen-/Escaping-Unterstützung). Exit 0 schließt das
   Item ab; sonst gilt die letzte, gekürzte Ausgabezeile als Grund, und der Versuch wird wie ein
   regulärer fachlicher Fehlschlag behandelt (`attempt_count` steigt, `FailureKind::VerificationFailure`).
-  Ein eigenes Zeitlimit (`VERIFY_COMMAND_TIMEOUT_SECS`, `runner.rs`) schützt vor einem hängenden
-  Kommando.
+  Its own time limit (`VERIFY_COMMAND_TIMEOUT_SECS`, `runner.rs`) guards against a command that
+  hangs. When the command ends, is stopped or times out, everything it started ends with it, so a
+  check cannot leave a background process behind (a Job Object on Windows, a process group on Unix).
+  It inherits stdin; only a terminal is not passed on under Unix.
 - **`IndependentAgent`** (Phase 5b) — nach einem erfolgreichen Versuch legt die Laufzeit AUTOMATISCH
   ein eigenes Prüf-Item an (`runner::spawn_review_item`): Kind `Review`, hohe Priorität (kommt beim
   nächsten Scheduler-Durchlauf sofort dran, da es keine offene Abhängigkeit hat), Rolle `reviewer`
@@ -796,10 +810,13 @@ einem Budget ist die Grenze bewusst NICHT auf 900s gedeckelt (Befund des Code-Re
 `min(Restzeit, 900s)` hätte einem großzügig konfigurierten Lauf denselben Fehler wieder
 eingebaut, den diese Korrektur beheben soll) — dann bestimmt allein die vom BEDIENER gewählte
 `max_wall_time_secs` die Obergrenze, so groß wie er sie selbst gewählt hat; die 900s-Konstante
-gilt nur, wenn er GAR keine Wahl getroffen hat. Läuft die Grenze ab, meldet der Schwarm
-`CompletionReason::MaxRuntimeReached`, das genau wie `MessageLimitReached` auf den Sentinel
-`"(max_steps erreicht)"` abgebildet wird — eine Zeitüberschreitung zählt damit als Limit, nicht
-als Absturz, und verbraucht regulär einen der `max_attempts`-Versuche.
+gilt nur, wenn er GAR keine Wahl getroffen hat.
+
+When that limit runs out, the swarm reports `CompletionReason::MaxRuntimeReached`, which, like
+`MessageLimitReached`, maps to the sentinel `"(max_steps erreicht)"`: a time limit counts as a limit,
+not as a crash. Without a wall-time budget this uses up one of the `max_attempts`. With one, the time
+of the run is up as well, the runner has set the stop switch (see "Wall-time budget" under the
+parallel workers), and the attempt counts as interrupted.
 
 ## Git-Isolation (Phase 7)
 
@@ -1107,10 +1124,20 @@ Für jede Entscheidung des Schedulers außer `Run` gilt dieselbe Regel: läuft n
 der Koordinator auf dessen Ende und fragt neu; läuft keiner mehr, gilt die Entscheidung. Bezahlte
 Arbeit wird damit nie weggeworfen:
 
-- **Budget, Freigabe-Halt, Blockade:** der Lauf pausiert bzw. endet erst, wenn kein Versuch mehr
-  läuft.
-- **Harter Fehler** eines Versuchs (Konfiguration, Journal, Git): die übrigen laufen zu Ende und
-  werden journalt, dann kommt der ERSTE Fehler zurück.
+- **Wall-time budget:** once `max_wall_time_secs` is used up, the runner sets the same stop switch
+  as Ctrl-C (`runner::stop_at_wall_time`): every running attempt ends at its next step, a running
+  verification command at once, and no further check starts. The attempt is journaled as interrupted
+  with the wall time as the reason and does not count against `max_attempts`, whatever the agent ended
+  with. If the attempt had already succeeded and only its verification was stopped, it stays
+  `Succeeded` without a verdict and its item stays in `AwaitingVerification`; the next `work run`
+  releases the item without counting the attempt. The run pauses with `BudgetExceeded`; after raising
+  the budget, `agentkit work run` continues it. An attempt that still submits its result keeps it, and
+  if that was the last open item, the run is finished, not paused. While the runner works, it measures
+  the time independently of the system clock.
+- **Any other budget, a pending approval, a blocked run:** the run pauses or ends only once no
+  attempt is running any more.
+- **Hard error** of an attempt (configuration, journal, Git): the others run to their end and are
+  journaled, then the FIRST error is returned. A stop or the wall-time budget still ends them early.
 - **Abbruch (Ctrl-C):** wirkt wie bisher sofort — die Agenten beobachten denselben Schalter und
   beenden ihren Versuch selbst. Jeder wird als unterbrochen journalt und zählt nicht gegen
   `max_attempts`; ein `resume` setzt alle fort.
@@ -1244,7 +1271,7 @@ script:
   every open item becomes `Canceled`. A cancel also upgrades a pause or a Ctrl-C that is already
   winding down; a pause never weakens a pending cancel, not even one written at the same moment
   (lines are appended, never overwritten, and `cancel` anywhere in the file wins). A hard error
-  still wins over both.
+  still is the result of the run, but both also stop the attempts that go on after it.
 - **The request stays until the run ends.** The runner reads it without removing it; acting twice
   changes nothing, so no request written in between can get lost.
 - **An item agent cannot write it.** The file exists for the whole run and its name is in the
@@ -1254,10 +1281,12 @@ script:
   it would have, and `work status` shows how. A runner killed without cleanup leaves `work.control`
   next to its stale `work.lock`, and `pause`/`cancel` cannot tell that from a live runner (there
   is no reliable cross-platform "is this PID alive" check, see `--force`): they report the request
-  with exit 0, and their message says what to do if the process is gone. The stop switch does not
-  interrupt a step that waits for something else: an automated verification command runs to its
-  end (at most 300 s), and a shell approval prompt of a run without `-y` waits for its answer in
-  the run's own terminal.
+  with exit 0, and their message says what to do if the process is gone. A running
+  automated verification command is ended with its child processes and gets no verdict, whatever its
+  exit code. After a pause or Ctrl-C the item waits, and the next `work run` releases it for a new
+  attempt without counting the stopped one; after a cancel it is canceled for good. The stop switch
+  does not interrupt a shell approval prompt: in a run without `-y` it waits for its answer in the
+  run's own terminal.
 
 ## Journal format and migration (#303)
 
@@ -1349,15 +1378,17 @@ exec agentkit work run "$id" -y --provider openai </dev/null
   command of the item agents, so run the job in a checkout that exists for it, and bound it with a
   budget (`--max-steps`, `--max-attempts`, `--max-items`, `--max-wall-time` on `create`, or
   `work budget` later).
-- **The budget is not a hard time limit.** `--max-wall-time` is checked before each attempt starts;
-  an attempt that is already running is not stopped when the budget runs out (only swarm items get
-  the remaining time as their own limit). `--max-steps` bounds the steps of one attempt, but not a
-  single tool call or model call that hangs. Keep a generous time limit at the scheduler as a
+- **The budget is not a hard time limit.** When `--max-wall-time` runs out, running attempts are
+  stopped like with Ctrl-C: at the next step or output chunk of the agent. A model call that hangs
+  without any output, or an approval prompt, only ends by itself. `--max-steps` bounds the steps of
+  one attempt, not the length of a single call. Keep a generous time limit at the scheduler as a
   backstop; each recipe below shows one.
-- **Name the provider.** Pass `--provider <name>` (or set `AGENTKIT_PROVIDER`). With the default
-  `auto`, an account without keys silently falls back to demo mode: scripted answers, no real
-  model, and an item can still end up completed. Only a named provider that is not set up stops
-  the run with exit code `3`.
+- **Name the provider.** Pass `--provider <name>` (or set `AGENTKIT_PROVIDER`). The default `auto`
+  takes the first provider that is set up, so another key in the account can change which one works.
+  A named provider that is not set up, and `auto` without any provider, stop the run with exit code
+  `3`. Demo mode (scripted answers, no real model) runs only when it is chosen: with `--demo` or
+  with `demo` as the provider, from `--provider`, `AGENTKIT_PROVIDER` (also in the `.env` of the
+  workspace) or `"provider"` in the user configuration. Check these before an unattended run.
 - **Working directory = the workspace.** The project lives under `<workspace>/.agentkit/work/<id>/`
   and `work run` looks for it relative to the working directory (or `-w <workspace>`). A `.env` is
   read from the working directory too.
@@ -1392,7 +1423,7 @@ For the same reason there is no separate exit code for "locked". Exit codes of `
 |---|---|
 | `0` | the run is finished: every item reached an end state and at least one work item completed |
 | `1` | anything else: blocked, budget used up, waiting for `work approve`, stopped with SIGINT, project locked, unknown `--provider` value, other errors |
-| `3` | the provider named with `--provider` or `AGENTKIT_PROVIDER` is not set up (checked before the project is touched; not raised with `auto`, see "Name the provider") |
+| `3` | the provider named with `--provider` or `AGENTKIT_PROVIDER` is not set up, or `auto` finds none (checked before the project is touched, see "Name the provider") |
 | `130` | a second SIGINT ended the process without cleanup; `work.lock` stays behind |
 
 A scheduler that alerts on a non-zero exit therefore also alerts when a run waits for a person,
@@ -1416,7 +1447,7 @@ workspace, not in a shared directory such as `/tmp`, so another job or user with
 cannot hold it and silently skip this one. `timeout` is the backstop: after 6 hours it sends SIGINT
 (a clean stop), and SIGKILL 10 minutes later if the process is still there (then `work.lock` stays
 behind and the next tick fails with an alert). `--foreground` sends the signal to agentkit only,
-not to a verification command it is running, which would otherwise fail and use up an attempt.
+which then ends the commands it started itself, a running verification command included.
 cron has a short `PATH`, hence the full path of the binary. A tick missed while the machine was
 off is not caught up (use `anacron` or a systemd timer for that).
 
@@ -1525,7 +1556,7 @@ register it with the account's credentials (`-User`/`-Password`) and start it on
   laufenden Items liegen; der nächste Versuch übernimmt sie.
 - **`work pause` and `work cancel` reach a live run only through a request.** While a `work run`
   holds the lock they leave a request for it and return at once; the run stops within about half
-  a second plus the rest of each agent's current step, or of a running verification command (see
+  a second plus the rest of each agent's current step; a running verification command ends at once (see
   "Stopping a live run from another process"). A run marked running with no process on it (never
   started, or crashed) is not paused (`work run`/`work resume` starts or continues it); `work cancel` works on it once its stale `work.lock` is gone.
 - **`work cancel`, `work add-items`, `work edit-item`, `work delete-item`.** `cancel` journals
