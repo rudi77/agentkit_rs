@@ -677,3 +677,36 @@ fn show_escapes_the_excerpt_of_a_source() {
     assert!(shown.contains("ok\\u{1b}[8mhidden"), "{shown:?}");
     assert!(!shown.contains('\u{1b}'), "{shown:?}");
 }
+
+/// A bundle rewrite deletes only documents of the graph, never the user's own
+/// Markdown, wherever it lies in the bundle.
+#[test]
+fn forget_keeps_foreign_markdown_in_the_bundle() {
+    let u = Umgebung::neu("foreign_markdown");
+    let claim = lerne(&u.projekt(), "Deploy", "needs", "VPN");
+    let scope = u.projekt().join("canonical/workspace-project");
+    let document = scope.join("deploy.md");
+    assert!(document.exists());
+    let notes = [
+        (u.projekt().join("notes.md"), "# My note\n"),
+        (
+            scope.join("todo.md"),
+            "---\ntitle: Todo\n---\n\nCheck the VPN.\n",
+        ),
+        (scope.join("broken.md"), "---\ntitle: [\n---\n\nText\n"),
+    ];
+    // The unreadable note arrives while the bundle is open: opening is strict.
+    let store = GraphStore::open(u.projekt()).unwrap();
+    for (path, text) in &notes {
+        std::fs::write(path, text).unwrap();
+    }
+
+    store
+        .rewrite(|index, revision| agentkit_graph::maintain::forget_claim(index, &claim, revision))
+        .unwrap();
+
+    assert!(!document.exists());
+    for (path, text) in &notes {
+        assert_eq!(std::fs::read_to_string(path).unwrap(), *text);
+    }
+}

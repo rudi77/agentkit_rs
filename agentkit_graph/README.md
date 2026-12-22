@@ -370,6 +370,10 @@ tritt `rebuild_bundle()` — schreibt den kompletten Bestand aus dem `GraphIndex
 die Platte, auf Zuruf statt automatisch bei Zeilen-Inflation (ein Bundle hat keine
 Zeilen, die sich aufblähen könnten).
 
+A rewrite of the bundle (`forget`, `merge`, `rename`, scope pruning, `rebuild_bundle()`)
+deletes documents that are no longer part of the graph. It deletes only files that it can
+read as graph documents. Your own Markdown in the bundle directory stays.
+
 **Grenzen, ehrlich benannt:**
 
 - Der Graph liegt vollständig im RAM, und jeder Commit baut den Index neu

@@ -664,7 +664,7 @@ pub fn commit(
     write_indexes(root, next, &layout_next, Some(&refresh))
 }
 
-/// Schreibt das gesamte Bundle aus `index` neu und entfernt verwaiste Dokumente.
+/// Rewrites the whole bundle from `index` and removes orphaned graph documents.
 pub fn rebuild(root: &Path, index: &GraphIndex) -> Result<(), GraphError> {
     pruefe_schreibbare_struktur(root)?;
     let layout = Layout::from_index(index);
@@ -786,6 +786,9 @@ fn write_episode_doc(
     write_file_atomic(&root.join(path), &text)
 }
 
+/// Deletes graph documents that the layout no longer contains. Only a file that
+/// [`load`] reads records from is a graph document. Anything else may be the
+/// user's own note, so it stays, and so does a file that cannot be read.
 fn remove_orphans(root: &Path, layout: &Layout) -> Result<(), GraphError> {
     let mut expected: HashSet<String> = HashSet::new();
     expected.extend(layout.entity_paths.values().cloned());
@@ -798,10 +801,10 @@ fn remove_orphans(root: &Path, layout: &Layout) -> Result<(), GraphError> {
     for path in files {
         let rel = path
             .strip_prefix(root)
-            .expect("collect_md_files liefert nur Pfade unter root")
+            .expect("collect_md_files returns only paths below root")
             .to_string_lossy()
             .replace('\\', "/");
-        if !expected.contains(&rel) {
+        if !expected.contains(&rel) && load_file(root, &path).is_ok_and(|ops| !ops.is_empty()) {
             std::fs::remove_file(&path)
                 .map_err(|e| GraphError::Io(format!("{}: {e}", path.display())))?;
         }
