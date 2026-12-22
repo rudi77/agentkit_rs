@@ -77,3 +77,36 @@ fn release_job_needs_the_ci_workflow_of_the_same_commit() {
     assert_eq!(needs, ["ci", "build", "ctxman"]);
     assert!(CI.lines().any(|line| line == "  workflow_call:"));
 }
+
+/// Every workflow, also a new one: a tag can be moved to other code, a commit
+/// cannot. Local reusable workflows (`./…`) come from the same commit anyway.
+#[test]
+fn every_workflow_pins_its_actions_to_a_commit_sha() {
+    let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../.github/workflows");
+    let mut pinned = 0;
+    for entry in std::fs::read_dir(dir).unwrap() {
+        let path = entry.unwrap().path();
+        if !path.extension().is_some_and(|e| e == "yml" || e == "yaml") {
+            continue;
+        }
+        let text = std::fs::read_to_string(&path).unwrap();
+        for line in text.lines().map(str::trim) {
+            let key = line.strip_prefix("- ").unwrap_or(line);
+            let Some(action) = key.strip_prefix("uses:").map(str::trim) else {
+                continue;
+            };
+            if action.starts_with("./") {
+                continue;
+            }
+            let spec = action.split_once(" #").map_or(action, |(spec, _)| spec);
+            let sha = spec.trim().split_once('@').map_or("", |(_, sha)| sha);
+            assert!(
+                sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit()),
+                "{}: not pinned to a commit: {action}",
+                path.display()
+            );
+            pinned += 1;
+        }
+    }
+    assert!(pinned > 0, "no action found in {dir}");
+}
