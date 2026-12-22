@@ -139,22 +139,20 @@ sonst:
 - **PLAN-Event trägt strukturierte Daten.** Statt eines vorgerenderten Strings
   überträgt `EventData::Plan` die Schrittliste (`Vec<Step>`); das jeweilige Frontend
   rendert sie selbst (CLI mehrzeilig, TUI einzeilig) via `render_steps`.
-- **Abbruch greift auch in die Tool-Ausführung.** Das Python-Original prüft das
-  `threading.Event` nur zwischen den Loop-Schritten. Hier bricht der Stop-Knopf
-  zusätzlich einen LAUFENDEN `run_shell`/`git`-Kindprozess sofort ab
-  (`run_with_timeout` pollt den Cancel und beendet unter Unix die ganze Prozessgruppe
-  des Kinds, also auch dessen eigene Kinder; unter Windows nur den direkten
-  Kindprozess) und überspringt nach
-  dem Abbruch noch ausstehende Tool-Aufrufe mit einem weichen `ERROR: abgebrochen.`
-  (jede `tool_call`-id behält so ihr Ergebnis). Dasselbe gilt für einen Abbruch
-  mitten im Stream: der schon gestreamte Text bleibt im Verlauf, ein Tool-Aufruf mit
-  abgeschnittenen Argumenten fällt weg, ein vollständiger, aber nicht mehr ausgeführter
-  bekommt `(abgebrochen — kein Ergebnis geliefert)` — sonst lehnte der Provider jede
-  Folgeanfrage der Sitzung mit HTTP 400 ab. Den Abbruch melden vier Stellen im Loop
-  (vor einem Schritt, mitten im Stream, beim Warten auf Hintergrund-Sub-Agenten, vor
-  einem Tool-Aufruf); das `cancelled`-Ereignis und den Sentinel `(abgebrochen)` baut
-  dabei nur `Agent::abbrechen`. Die drei Sentinels stehen als Konstanten in
-  `src/agent.rs`; ihre Werte sind Vertrag mit Frontends, agentkit-swarm und agentkit-work.
+- **Cancellation reaches into tool execution.** The Python original checks its
+  `threading.Event` only between loop steps. Here the stop button also ends a RUNNING
+  `run_shell`/`git` child with its whole process tree at once (`run_with_timeout` polls the
+  cancel; details below, "Timeout and cancellation end the whole process tree") and skips
+  the tool calls still outstanding with a soft `ERROR: abgebrochen.`, so every `tool_call`
+  id keeps its result. The same holds for a cancellation in the middle of the stream: the
+  text already streamed stays in the history, a tool call with cut-off arguments is dropped,
+  a complete one that no longer ran gets `(abgebrochen — kein Ergebnis geliefert)`;
+  otherwise the provider would reject every further request of the session with HTTP 400.
+  Four places in the loop report the cancellation (before a step, mid-stream, while waiting
+  for background sub-agents, before a tool call); only `Agent::abbrechen` builds the
+  `cancelled` event and the sentinel `(abgebrochen)`. The three sentinels are constants in
+  `src/agent.rs`; their values are a contract with frontends, agentkit-swarm and
+  agentkit-work.
 - **Kindprozesse von Tools und Hooks erben kein stdin; Windows bevorzugt `pwsh`.**
   `run_with_timeout` setzt stdin auf null — im ACP-/MCP-Server-Modus wäre es sonst die
   Protokoll-Pipe (PowerShell wartet dort nach `-Command` auf ein EOF, das nie kommt).
@@ -166,7 +164,8 @@ sonst:
   descendant, including one whose parent already exited, and so does a forced exit of agentkit.
   A command that ends regularly releases its job first: a server it left running stays alive.
   If the job cannot be set up, `taskkill /T /F` ends the tree as before; when that fails, the
-  tool result says that processes may still be running. No dependency for either.
+  tool result and a warning to the user say that processes may still be running. No
+  dependency for either.
 - **Suche überspringt mehr Ordner und ist abbrechbar.** Die Ignore-Liste von `glob_files`/`grep`
   enthält zusätzlich `target`, `.codegraph` und `.claude/worktrees` (Repo-Kopien paralleler
   Sessions; `.claude` selbst bleibt durchsuchbar) — ein `grep **/*` über GB an Build-Artefakten
