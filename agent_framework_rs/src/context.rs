@@ -241,7 +241,7 @@ struct LlmCompactionModel {
     llm: Arc<dyn Llm>,
     /// Where the usage of each call goes until the agent emits it, see
     /// [`ManagedContext::take_usage`].
-    usage: Arc<Mutex<Vec<Usage>>>,
+    usage: Arc<Mutex<Vec<ModelUsage>>>,
 }
 
 impl CompactionModel for LlmCompactionModel {
@@ -263,9 +263,11 @@ impl CompactionModel for LlmCompactionModel {
         } else {
             format!("{}\n\nVerlauf:\n{digest}", crate::memory::COMPACT_PROMPT)
         };
-        let (reply, usage) = self
-            .llm
-            .complete_with_usage(&[json!({"role": "user", "content": prompt})], None);
+        let (reply, usage) = crate::llm::complete_labelled(
+            self.llm.as_ref(),
+            &[json!({"role": "user", "content": prompt})],
+            None,
+        );
         // Also for a failed reply: the provider billed it.
         if let Some(usage) = usage {
             record_usage(&self.usage, usage);
@@ -279,14 +281,38 @@ impl CompactionModel for LlmCompactionModel {
 
 /// Keeps `usage` for [`ManagedContext::take_usage`]. Bounded like the event
 /// buffer for callers that never take it; past the bound the two oldest
-/// entries are merged, so the total stays exact and only the per-call split
-/// of the oldest calls is lost.
-fn record_usage(buffer: &Mutex<Vec<Usage>>, usage: Usage) {
+/// entries of one model are merged, so the total per model stays exact and only
+/// the per-call split of the oldest calls is lost.
+fn record_usage<T: UsageEntry>(buffer: &Mutex<Vec<T>>, usage: T) {
     let mut buffer = buffer.lock().unwrap();
     buffer.push(usage);
     if buffer.len() > MAX_ABGEHOLT {
-        let oldest = buffer.remove(0);
-        buffer[0].add(&oldest);
+        let pair = (0..buffer.len()).find_map(|i| {
+            let same = buffer[i + 1..]
+                .iter()
+                .position(|u| u.same_model(&buffer[i]));
+            same.map(|offset| (i, i + offset))
+        });
+        if let Some((oldest, next)) = pair {
+            let oldest = buffer.remove(oldest);
+            buffer[next].add(&oldest);
+        }
+    }
+}
+
+/// An entry [`record_usage`] can merge.
+trait UsageEntry {
+    fn same_model(&self, other: &Self) -> bool;
+    fn add(&mut self, other: &Self);
+}
+
+impl UsageEntry for ModelUsage {
+    fn same_model(&self, other: &Self) -> bool {
+        self.0 == other.0
+    }
+
+    fn add(&mut self, other: &Self) {
+        self.1.add(&other.1);
     }
 }
 
@@ -355,9 +381,7 @@ pub struct ManagedContext {
     /// Usage of the compaction and fact-extraction calls, until the agent
     /// emits it as `token_usage` ([`ManagedContext::take_usage`]); shared with
     /// the compaction model of every session.
-    usage: Arc<Mutex<Vec<Usage>>>,
-    /// The model behind `usage`; names it on the `token_usage` events.
-    compaction_llm: Arc<dyn Llm>,
+    usage: Arc<Mutex<Vec<ModelUsage>>>,
     /// Baut die Dienste einer Session — für die erste und für jede nach
     /// [`ManagedContext::reset`].
     services: ServiceFactory,
@@ -428,9 +452,8 @@ impl ManagedContext {
         let compaction_llm = cfg.compaction_llm.clone().unwrap_or_else(|| llm.clone());
 
         let fact_listener: Arc<Mutex<Option<crate::FactListener>>> = Arc::default();
-        let usage: Arc<Mutex<Vec<Usage>>> = Arc::default();
+        let usage: Arc<Mutex<Vec<ModelUsage>>> = Arc::default();
         let compaction_usage = usage.clone();
-        let usage_llm = compaction_llm.clone();
         // Die Services gehören der Session. Eine Fabrik statt eines Werts, weil
         // `reset` eine FRISCHE Session braucht — mit denselben Diensten.
         let state_dir = cfg.state_dir.clone();
@@ -478,7 +501,6 @@ impl ManagedContext {
             tokenizer,
             fact_listener,
             usage,
-            compaction_llm: usage_llm,
             services,
         })
     }
@@ -540,9 +562,8 @@ impl ManagedContext {
         let policy = build_policy(&cfg)?;
         let tokenizer = policy.tokenizer.clone();
         let tokenizer_name = tokenizer.clone();
-        let usage: Arc<Mutex<Vec<Usage>>> = Arc::default();
+        let usage: Arc<Mutex<Vec<ModelUsage>>> = Arc::default();
         let compaction_usage = usage.clone();
-        let usage_llm = llm.clone();
         let services: ServiceFactory = Arc::new(move || {
             Ok(CtxmanServices {
                 blob_store: Box::new(InMemoryBlobStore::new()),
@@ -562,7 +583,6 @@ impl ManagedContext {
             snapshot_path: PathBuf::new(),
             fact_listener: Arc::default(),
             usage,
-            compaction_llm: usage_llm,
             services,
             resumed: false,
             tokenizer,
@@ -906,15 +926,13 @@ impl ManagedContext {
     /// emits each as a `token_usage` event, like the usage of a stream; the
     /// event also names the model (see [`crate::AgentEvent::model`]).
     pub fn take_usage(&self) -> Vec<Usage> {
-        std::mem::take(&mut *self.usage.lock().unwrap())
+        let usage = self.take_model_usage();
+        usage.into_iter().map(|(_, usage)| usage).collect()
     }
 
-    /// [`ManagedContext::take_usage`] with the label of the compaction model.
+    /// [`ManagedContext::take_usage`] with the label each call had.
     pub(crate) fn take_model_usage(&self) -> Vec<ModelUsage> {
-        self.take_usage()
-            .into_iter()
-            .map(|usage| (self.compaction_llm.trace_label(), usage))
-            .collect()
+        std::mem::take(&mut *self.usage.lock().unwrap())
     }
 
     /// Jedes Segment einzeln, in Render-Reihenfolge, plus Policy-Eckdaten —
@@ -1290,6 +1308,37 @@ fn frozen_tokenizer(snapshot_path: &PathBuf) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    impl UsageEntry for Usage {
+        fn same_model(&self, _: &Self) -> bool {
+            true
+        }
+
+        fn add(&mut self, other: &Self) {
+            Usage::add(self, other);
+        }
+    }
+
+    /// Merging never books the tokens of one model on another.
+    #[test]
+    fn a_full_usage_buffer_keeps_the_total_of_each_model() {
+        let buffer = Mutex::new(Vec::new());
+        let one = Usage {
+            input_tokens: 1,
+            ..Usage::default()
+        };
+        record_usage(&buffer, (Some("a".to_string()), one));
+        for _ in 0..MAX_ABGEHOLT + 5 {
+            record_usage(&buffer, (Some("b".to_string()), one));
+        }
+        let buffer = buffer.into_inner().unwrap();
+        assert_eq!(buffer.len(), MAX_ABGEHOLT);
+        let of = |name: &str| -> u64 {
+            let own = buffer.iter().filter(|(m, _)| m.as_deref() == Some(name));
+            own.map(|(_, u)| u.input_tokens).sum()
+        };
+        assert_eq!((of("a"), of("b")), (1, MAX_ABGEHOLT as u64 + 5));
+    }
 
     /// Past the bound the oldest entries merge: fewer entries, same total.
     #[test]

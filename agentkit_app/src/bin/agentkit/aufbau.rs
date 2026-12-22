@@ -16,6 +16,7 @@ use agentkit::{
 use super::args::Args;
 use super::freigabe::{confirm_shell, Permissions};
 use super::pipe::{load_schema, model_from_label};
+use super::terminal::eprintln;
 use super::{start, Pal, BUILT_MODEL};
 
 /// Legt `--hooks FILE` als `AGENTKIT_HOOKS` in die Umgebung — daraus lesen
@@ -261,6 +262,22 @@ pub(super) fn provider_luecke(provider: &str) -> Option<String> {
     {
         Some("dieses Build enthält keine echten Anbieter (ohne Feature `openai` gebaut)".into())
     }
+}
+
+/// Will [`build_llm`] end at the demo model? Then there is no coding agent and
+/// no `swarm` tool.
+pub(super) fn selects_demo(args: &Args) -> bool {
+    let provider = args.provider.as_str();
+    let named = agentkit::demo::NAMED_PROVIDERS
+        .contains(&provider)
+        .then_some(provider);
+    // The automatic selection also follows a named provider that is not set up.
+    args.demo
+        || provider == "demo"
+        || named
+            .into_iter()
+            .chain(["azure", "openai", "anthropic"])
+            .all(|p| provider_luecke(p).is_some())
 }
 
 /// Headless abort: a named provider that is not set up ends the run with
@@ -656,7 +673,7 @@ fn build_full_agent(args: &Args, pal: Pal, hub: Arc<McpHub>, approve: Option<App
         verify: args.verify,
         shell_timeout: args.shell_timeout,
         dry_run: args.dry_run,
-        extra_tools: start::build_frontend_tools(extras),
+        extra_tools: extras.build_with_swarm_limits(args.swarm_limits.clone()),
         helper_ctx_budget: helper_ctx_budget(args),
         project_instructions: args.project_instructions,
     };
