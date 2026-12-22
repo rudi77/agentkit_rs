@@ -190,9 +190,19 @@ superseded snapshots, then applies only the events after the last snapshot.
 Even with no events left to apply, validation time grows with the size of the
 journal. See the [runner measurements](#measuring-checkpoint-growth-320).
 
+**The runner checkpoints between attempts by journal growth, not after every attempt** (#402).
+After an attempt it writes a snapshot only once the events since the last snapshot take at least as
+many bytes as that snapshot, and at least 64 KiB. All snapshots together then stay about as large
+as the events, so the journal grows linearly with the number of attempts. The progress line
+`[work] Checkpoint (seq …)` appears only when one was written. The end of a run always writes one:
+completed, blocked, paused, canceled, waiting for approval or stopped by an error in an attempt. The
+automatic integration item of a git-isolated run is followed by one too, at most once per run. Fewer
+checkpoints lose nothing after a crash, because every event is journaled when it happens; the next
+start only applies more events.
+
 An earlier draft wrote through `Journal::rewrite` here — the function that today serves only real
 compaction (see below) — and so REPLACED the whole journal with the one snapshot line at EVERY
-checkpoint. The runner checkpoints after every finished work item, so after the first item
+checkpoint. The runner checkpointed after every finished work item, so after the first item
 `agentkit work events` showed a single "snapshot" line — exactly the timeline this command is meant
 to show according to the plan (§14: full auditability, debugging, timeline, metrics, replay of
 failures) was gone. Real compaction — which gives up the history on purpose — has since happened
@@ -1648,13 +1658,15 @@ register it with the account's credentials (`-User`/`-Password`) and start it on
   full disk), the items written so far stay in the project. `edit-item` and `delete-item` change
   existing items through their own journal events (see "Editing and deleting items" above); like
   every writer, they need the project lock.
-- **Kein `fsync` beim Anhängen.** Das Journal wird geschrieben und geflusht, aber nicht
-  synchronisiert — ein Stromausfall kann die letzte Zeile abschneiden. Jede Zeile entsteht samt
-  Umbruch in EINEM Schreibvorgang; eine abgeschnittene letzte Zeile wird beim Öffnen erkannt und
-  abgeschnitten (`set_len`, die gültigen Zeilen davor werden nicht neu geschrieben), ein
-  fehlender Umbruch nach einer vollständigen letzten Zeile ergänzt. Eine kaputte Zeile mitten im
-  Journal ist ein harter Fehler. Die Kompaktierung synchronisiert ihre Temp-Datei vor dem
-  Umbenennen (`sync_all`) — dort stünde sonst das ganze Journal auf dem Spiel.
+- **No `fsync` when appending.** The journal is written and flushed, but not synchronized: a power
+  loss can cut off the last line. Each line is written with its newline in ONE write; a cut-off last
+  line is detected on open and removed (`set_len`, the valid lines before it are not rewritten), and
+  a missing newline after a complete last line is added. A write that fails while the process lives
+  (for example on a full disk) is cut back to the last complete line at once, so the next line never
+  follows a fragment; if cutting back fails too, the store refuses every further write until the
+  project is opened again. A broken line in the middle of the journal is a hard error. Compaction
+  synchronizes its temp file before the rename (`sync_all`), because the whole journal would be at
+  stake there.
 - **Die Planungsvorlage steht im Code.** Sobald ein zweiter Planungsstil gebraucht wird, gehört
   sie in Daten (`WorkProject`/`RunnerConfig`) statt in weitere Zweige im Runner.
 - **No cost budget** (see "Budget with tokens and calls, without cost" above).
@@ -1673,14 +1685,15 @@ times individual `WorkStore::submit(LeaseRenewed)` calls, then times deep
 `WorkState::clone` calls on the final snapshot. Separate batches keep a
 standalone clone and drop from warming the cache and allocator before every
 submit. The clone timer excludes snapshot acquisition and destruction.
-Submit includes the clone, event application, JSONL write and flush, snapshot
-replacement and disposal of the old state. Each heartbeat updates the same item
+Submit includes event application, JSONL write and flush and snapshot
+replacement; until #401 it also included the clone and disposal of the old
+state. Each heartbeat updates the same item
 and lease, keeping the map sizes constant. Setup and event construction are
 outside the timers.
 
 Each batch has 50 warm-ups and 501 timed samples per size and reports p50 and p95.
 These are the ranges of medians and their per-run ratios across three release
-runs on Windows x86-64 with Rust 1.100.1.
+runs on Windows x86-64 with Rust 1.100.1, before #401.
 
 | Items | Clone (µs) | Journaled submit (µs) | Clone / submit |
 |---:|---:|---:|---:|
@@ -1688,15 +1701,35 @@ runs on Windows x86-64 with Rust 1.100.1.
 | 100 | 23.9–35.2 | 38.1–38.3 | 62.7–92.1% |
 | 1,000 | 191.6–252.8 | 344.0–361.4 | 55.7–70.0% |
 
-At 1,000 items the median clone stayed below 1 ms, but exceeded half the
-median submit time in every run. That meets the proposed criterion for
-investigating shared maps. The ratio estimates relative cost from separate
-timings. It does not predict the savings from `Arc` sharing. A heartbeat
-mutates both `items` and `leases`, so copying maps on first write would still
-copy the largest map here. A follow-up should compare that design on states
-with accumulated attempts and artifacts as well.
+At 1,000 items the median clone exceeded half the median submit time in every
+run. Since #401 `submit` no longer clones per event. The writer keeps the
+snapshot it replaced last, applies the one event that snapshot is missing, and
+then applies the new event to it. The two states take turns. An event that
+touches single records, such as the measured heartbeat, therefore costs about
+the same at any number of items. An event that scans all items, such as
+canceling a run, still grows with their number, and its scan now runs twice:
+once per state. Median submit times of five runs each, old and new alternating
+on a busy machine, with the full range in parentheses:
+
+| Items | Submit before #401 (µs) | Submit since #401 (µs) |
+|---:|---:|---:|
+| 10 | 13.4 (9.4–14.3) | 7.0 (5.1–7.2) |
+| 100 | 54.7 (34.4–58.3) | 5.1 (4.9–7.0) |
+| 1,000 | 394.6 (295.1–477.2) | 5.1 (5.0–6.8) |
+
+The last column of the benchmark now relates a full clone to a submit without
+one. It was 50.7–71.0% at 10 items and exceeds 100% from 100 items on. A full
+clone remains in three cases: the first commit after opening, the commit after
+a rejected event or a failed journal write, and a commit whose spare state a
+reader still holds. Shared map entries (`Arc` values) were the alternative.
+They would still copy every key and map node per event and would change the
+public field types of `WorkState`. The price of the chosen way is a second copy
+of the state in memory.
 
 ## Measuring checkpoint growth (#320)
+
+This measurement led to #402; the figures up to the first table are from
+before it, the current ones follow [below](#checkpoints-by-journal-growth-402).
 
 At 500 items the journal reached **120.36 MiB** and the median writable
 `WorkStore::open` took **739.79 ms**. Both exceed the proposed thresholds
@@ -1714,7 +1747,7 @@ with all items pending. One worker runs them through `run_to_completion`
 with a scripted executor, short descriptions and summaries, no artifacts
 and one successful attempt per item. Setting `heartbeat_secs` to zero makes
 20 scripted steps produce 20 lease renewals per attempt, matching the
-workload used to size the rewrite threshold. The runner checkpoints after
+workload used to size the rewrite threshold. The runner checkpointed after
 each attempt and once more after recording completion.
 
 The benchmark closes the writer and counts snapshot bytes (including
@@ -1732,11 +1765,37 @@ size. Times are medians with the full range in parentheses.
 | 100 | 101 | 4.79 | 5.21 | 29.39 (24.25–42.95) | 39.87 (29.48–60.20) |
 | 500 | 501 | 118.22 | 120.36 | 667.17 (596.58–1,340.11) | 739.79 (573.38–1,670.38) |
 
-Even the read-only path exceeded 100 ms in every 500-item sample. The
-results justify testing less frequent intermediate checkpoints while keeping
-the final snapshot, the journal format and validation of every line. Choosing
-an interval also requires measuring how many events a restart must replay
-after an interruption between checkpoints.
+Even the read-only path exceeded 100 ms in every 500-item sample.
+
+### Checkpoints by journal growth (#402)
+
+The same benchmark, nine samples per size and rule, both rules alternating on a
+busy machine:
+
+| Items | Checkpoints | Snapshots | Snapshot MiB | Journal MiB | Read-only open (ms) | Writable open (ms) |
+|---:|---|---:|---:|---:|---:|---:|
+| 100 | every attempt | 101 | 5.30 | 5.74 | 35.59 (27.40–41.89) | 45.42 (34.44–75.44) |
+| 100 | by growth | 7 | 0.37 | 0.82 | 5.14 (5.01–8.23) | 5.90 (5.50–8.58) |
+| 500 | every attempt | 501 | 130.39 | 132.64 | 725.22 (631.89–944.94) | 740.08 (693.49–991.95) |
+| 500 | by growth | 10 | 2.58 | 4.82 | 31.98 (27.24–41.42) | 45.54 (35.13–56.26) |
+
+The journal of 100 items now stays below the 1 MiB from which `open` compacts,
+so it keeps its full history.
+
+The price is a longer replay after an interruption. A second benchmark cuts each
+journal where the most events follow the last checkpoint:
+
+```bash
+cargo test --manifest-path agentkit_work/Cargo.toml --locked --release --test runner replay_after_the_worst_interruption -- --ignored --exact --nocapture
+```
+
+| Items | Events to replay, every attempt | Events to replay, by growth | Read-only open of the cut journal, by growth (ms) |
+|---:|---:|---:|---:|
+| 100 | 126 | 384 | 4.61 (4.21–6.50) |
+| 500 | 526 | 1,824 | 37.89 (26.51–40.85) |
+
+With a checkpoint after every attempt the worst case is the first attempt, which
+follows the events that created all items.
 
 ## Tests
 
