@@ -31,7 +31,7 @@ use crate::memory::{
 };
 use crate::planning::Plan;
 use crate::skills::Skills;
-use crate::tools::{track_carrier, CarrierId, ToolRegistry};
+use crate::tools::{track_call, Carrier, ToolRegistry};
 use crate::LongTermMemory;
 pub(crate) use bus_run::BusRun;
 use pruefpflicht::Pruefpflicht;
@@ -1442,13 +1442,14 @@ impl Agent {
             ));
         }
         // Before this step's tools run: what the model saw, and what is gone.
-        // A request with the raw history shows every note in full; what the
-        // managed context dropped is then reported at its next render.
-        let left = match ctx_messages {
-            Some(_) => self.verlauf().take_left_carriers(),
-            None => Vec::new(),
-        };
-        self.tools.step_started(&left);
+        // A request with the raw history also shows what the managed context
+        // dropped.
+        let left = self.verlauf().take_left_carriers();
+        if ctx_messages.is_some() {
+            self.tools.step_started(&left);
+        } else {
+            self.tools.full_history_step_started(&left);
+        }
         self.report_complete_calls(on_event);
         on_event(self.context_snapshot_event(-1, "", Some(step)));
         // A listener may press stop on that usage (`--token-limit`): then no
@@ -1686,7 +1687,17 @@ impl Agent {
             wiederholt |= stand.wiederholung_zaehlen(name, args, &result);
             // Anfang UND Ende behalten: bei Test- und Build-Ausgaben steht das
             // Entscheidende am Schluss.
-            let result = kuerze_mitte(&result, TRUNCATE_LIMIT);
+            let full = result;
+            let result = kuerze_mitte(&full, TRUNCATE_LIMIT);
+            // Text added behind a note (a hook's feedback) can push it into the
+            // part that is left out.
+            let carrier = carrier.and_then(|c| {
+                if c.survives(&full, &result) {
+                    return Some(c.id);
+                }
+                self.tools.carrier_cut(c.id);
+                None
+            });
             on_event(
                 AgentEvent::new(
                     TOOL_RESULT,
@@ -1738,7 +1749,7 @@ impl Agent {
                 );
             }
             let args = aufruf.args.clone();
-            let call = || track_carrier(|| tools.call(&aufruf.name, args));
+            let call = || track_call(|| tools.call(&aufruf.name, args));
             let started = Instant::now();
             let (result, carrier) = if parallel {
                 // Preserve the worker's elapsed time without exposing its
@@ -2149,9 +2160,9 @@ impl Laufstand {
     }
 }
 
-/// Result text, raw error, duration, and the identity of a carrier result
-/// (see [`crate::tools::carrier_id`]).
-type ToolOutcome = (String, Option<String>, Duration, Option<CarrierId>);
+/// Result text, raw error, duration, and what a carrier result carries (see
+/// [`crate::tools::carrier_id`]).
+type ToolOutcome = (String, Option<String>, Duration, Option<Carrier>);
 
 /// Ein Tool-Aufruf des Modells, fertig zum Ausführen. Vom Tool-Call-Value
 /// bleibt nur die id (für das Pairing mit der `tool`-Nachricht).
