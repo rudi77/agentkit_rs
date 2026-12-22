@@ -5,8 +5,9 @@ name: ci
 # test"). Es gibt keinen Cargo-Workspace an der Wurzel, deshalb überall
 # `--manifest-path`; `--locked`, weil jedes Crate sein `Cargo.lock` eincheckt.
 #
-# Alle Tests laufen offline (FakeLlm, Golden-Fixtures, Server auf 127.0.0.1) —
-# der Workflow braucht weder Secrets noch Schreibrechte.
+# No test needs a service (FakeLlm, golden fixtures, servers on 127.0.0.1; two
+# timeout tests address the reserved test address 192.0.2.1), so the workflow
+# needs neither secrets nor write access.
 on:
   pull_request:
   push:
@@ -45,8 +46,11 @@ jobs:
         # die Default-Features und damit die `cfg(not(feature = …))`-Zweige, die
         # zweite den Code hinter den Features.
         include:
+          # The `--locked` line alone runs the default features: the tests of the
+          # LLM clients (`openai`) and of the MCP HTTP transport (`mcp-http`).
           - crate: agent_framework_rs
             tests: |
+              --locked
               --locked --no-default-features
               --locked --no-default-features --features ctxman
               --locked --no-default-features --features tui
