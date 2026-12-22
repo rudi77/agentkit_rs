@@ -542,7 +542,7 @@ beendet die Optionen (danach ist alles wörtlicher Auftrag, auch wenn es mit `-`
 | `--hooks FILE` | Load a hook file (JSON): shell commands around tool calls, prompts and sessions (see [Hooks](#hooks)); `~/.agentkit/hooks.json` is always loaded |
 | `--token-limit N` | Verbrauchs-Budget: Auftrag abbrechen, sobald die **gemessenen** Tokens (Ein- + Ausgabe, alle Agenten zusammen) N übersteigen → Exit 1 |
 | `--no-subagents` | das `task`-Werkzeug deaktivieren |
-| `--swarm` | Add the `swarm` tool: the agent can form a swarm of several agents at runtime. Off without the option, because its schema costs tokens in every model call; `"swarm": true` in `config.json` or in the profile switches it on for good, `--no-swarm` reverts that for one run. `"swarm_max_tokens": N` and `"swarm_max_model_calls": N` in `config.json` (whole numbers above 0, default: no limit) limit the tokens (input plus output) and the model calls of all members of one swarm; another value there ends a run with `swarm` with exit code 3 |
+| `--swarm` | Add the `swarm` tool: the agent can form a swarm of several agents at runtime. Off without the option, because its schema costs tokens in every model call; `"swarm": true` in `config.json` or in the profile switches it on for good, `--no-swarm` reverts that for one run. `"swarm_max_tokens": N` and `"swarm_max_model_calls": N` in `config.json` (whole numbers above 0, default: no limit) limit the tokens (input plus output) and the model calls of all members of one swarm; another value there, or a `config.json` that cannot be read, ends a run that registers the tool with exit code 3 at its start |
 | `-y, --yes` | Shell-Befehle ohne Rückfrage ausführen |
 | `--steps` | Schritt-Grenzen anzeigen |
 | `--no-color` | Farbausgabe aus (auch via `NO_COLOR`-Umgebungsvariable) |
@@ -1898,10 +1898,12 @@ WezTerm, Kitty) in eine Desktop-Benachrichtigung übersetzen; ältere verschluck
 stillschweigend. Ohne zusätzliche Abhängigkeit, und nur wenn stderr ein Terminal ist —
 in einer Logdatei wären Steuerzeichen bloß Müll.
 
-**Control characters** in tool results, background results and error messages are shown
-as spaces in the CLI, REPL and TUI, so an escape sequence in a file or a command's output
-cannot clear the screen or change the window title. Only the display is filtered: the
-model, the trace and `--format stream-json` get the original text.
+**Control characters** other than newline and tab are shown as spaces on the terminal
+(CLI, REPL, TUI and the progress of `agentkit work run`; in the TUI a tab is a space too),
+so an escape sequence in a file, an answer or an agent name cannot clear the screen or
+change the window title. Only the display is filtered: the model gets the original text,
+and so do a pipe, the `-o` file, `/export FILE` and `--format stream-json`. The trace keeps
+the characters too, but shortens texts over 8,000 characters.
 
 Antworten werden im interaktiven REPL **als Markdown ausgezeichnet**: Überschriften fett
 (ohne die Rauten), Aufzählungen mit `•`, `**fett**` und `` `code` `` hervorgehoben,

@@ -19,6 +19,7 @@ use super::ausfuehren::{run_task, TokenBudget, TraceSink};
 use super::freigabe::policy_ohne_rueckfrage;
 use super::render::Renderer;
 use super::sitzung::{load_session, save_session};
+use super::terminal::{self, eprintln};
 use super::{
     Pal, BUILT_MODEL, CURRENT_CANCEL, OUTPUT, RUN_USAGE, RUN_USAGE_BY_MODEL, TIMED_OUT, USAGE_FILE,
 };
@@ -287,6 +288,9 @@ fn emit_single(args: &Args, r: &JobResult) -> ExitCode {
     }
     if r.code != ExitCode::Success || r.streamed {
         return r.code;
+    }
+    if args.structured() {
+        return write_result(&r.output);
     }
     print_result_stdout(&r.output)
 }
@@ -637,9 +641,18 @@ fn job_cache_key(
     agentkit::cache_key(&parts)
 }
 
-/// Schreibt das finale Resultat (getrimmt, eine abschließende Zeile) auf stdout
-/// bzw. in die `-o`-Datei.
+/// The final text result: filtered when a person reads it on the terminal,
+/// original in a pipe or in the `-o` file.
 fn print_result_stdout(text: &str) -> ExitCode {
+    if OUTPUT.lock().unwrap().is_none() && std::io::stdout().is_terminal() {
+        return write_result(&terminal::printable(text));
+    }
+    write_result(text)
+}
+
+/// Writes the final result (trimmed, one closing newline) to stdout or to the
+/// `-o` file.
+fn write_result(text: &str) -> ExitCode {
     match out_line(text.trim_end()) {
         Ok(()) => ExitCode::Success,
         Err(e) => {
