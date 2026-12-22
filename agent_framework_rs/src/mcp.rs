@@ -51,16 +51,15 @@ pub(crate) use session::server_request_reply;
 use session::url_origin;
 use session::{call_timeout, handshake, Caller, Inner, Launch, Link, Operation, ServerHandshake};
 // The tests below reach into the submodules and need what those import.
-#[cfg(all(test, unix))]
-use std::process::{Command, Stdio};
+#[cfg(all(test, any(unix, feature = "mcp-http")))]
+use crate::agent::{Agent, Cancel};
 #[cfg(all(test, feature = "mcp-http"))]
 use std::sync::atomic::AtomicU32;
 #[cfg(test)]
-use std::{sync::Mutex, time::Duration};
-#[cfg(all(test, any(unix, feature = "mcp-http")))]
-use {
-    crate::agent::{Agent, Cancel},
-    std::sync::atomic::AtomicBool,
+use std::{
+    process::{Command, Stdio},
+    sync::{atomic::AtomicBool, Mutex},
+    time::Duration,
 };
 #[cfg(test)]
 use {config::*, hub::*, session::*};
