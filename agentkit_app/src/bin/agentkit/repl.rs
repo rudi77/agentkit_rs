@@ -4,7 +4,7 @@
 use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::Ordering;
-use std::sync::Mutex;
+use std::sync::{Arc, Mutex};
 
 use agentkit::coding::CodingTools;
 use agentkit::{
@@ -13,10 +13,11 @@ use agentkit::{
 };
 
 use super::args::Args;
-use super::ausfuehren::{build_dummy, run_task, TokenBudget, TraceSink};
+use super::ausfuehren::{build_dummy, run_task, OnAccepted, TokenBudget, TraceSink};
 use super::freigabe::{handle_permissions, Permissions};
 use super::render::{abbrev, notify, Renderer, NOTIFY_AFTER};
 use super::sitzung::{print_sessions, save_session};
+use super::terminal::{eprintln, println};
 use super::{Pal, CURRENT_CANCEL, INT_COUNT};
 
 /// `/add-dir` und `/workspace` — die Logik liegt in [`agentkit::workspaces`]
@@ -316,17 +317,21 @@ enum Dispatch {
     Rejected,
 }
 
+/// `store` persists the input. It runs before anything that can end the
+/// process, but a prompt that starts a run must pass the hooks first.
 fn repl_dispatch(
     user: &str,
     agent: &mut Agent,
     renderer: &mut Renderer,
     ctx: &ReplCtx,
+    store: OnAccepted,
 ) -> Dispatch {
     let pal = ctx.pal;
     let expanded;
     let from_command = user.starts_with('/');
     let user = if from_command {
         let Some((prompt, notice)) = expand_prompt_command(user, ctx.prompt_commands) else {
+            store();
             if !handle_slash(user, agent, ctx) {
                 println!("{}Bye.{}", pal.gray, pal.reset);
                 return Dispatch::Quit;
@@ -342,10 +347,12 @@ fn repl_dispatch(
         user
     };
     let Some((prompt, strategy, plan_for)) = repl_plan_flow(user, from_command, ctx) else {
+        store();
         return Dispatch::Remember;
     };
     // Before the run, so its tool list stays fixed while it runs.
     if ctx.hub.retry_before_run_due() && !repl_retry_before_run(agent, ctx) {
+        store();
         return Dispatch::Remember;
     }
     // Agent kurz herausnehmen, auf dem Worker laufen lassen, zurückholen.
@@ -354,7 +361,7 @@ fn repl_dispatch(
     let taken = std::mem::replace(agent, build_dummy());
     let (back, final_text, _hard, usage, _) = run_task(
         taken,
-        (&prompt, Default::default()),
+        (&prompt, Default::default(), store),
         renderer,
         ctx.trace,
         agentkit::strategy::TurnSource::Model(strategy),
@@ -430,7 +437,8 @@ fn repl_piped(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) {
         if user.is_empty() {
             continue;
         }
-        if matches!(repl_dispatch(user, agent, renderer, ctx), Dispatch::Quit) {
+        let action = repl_dispatch(user, agent, renderer, ctx, Box::new(|| {}));
+        if matches!(action, Dispatch::Quit) {
             return;
         }
     }
@@ -574,6 +582,83 @@ impl rustyline::highlight::Highlighter for ReplHelper {}
 
 impl rustyline::Helper for ReplHelper {}
 
+/// The history file as the REPL writes it. The line editor only reads the file
+/// at the start: it cannot move to the worker thread, and its own append may
+/// rewrite the whole file, which would lose old entries if the process ends
+/// halfway. The format is rustyline's `#V2`, one escaped entry per line.
+struct HistoryFile {
+    path: PathBuf,
+    /// Entries of failed writes. They go out with the next one.
+    unsaved: Mutex<Vec<String>>,
+}
+
+impl HistoryFile {
+    fn new(path: PathBuf) -> Self {
+        HistoryFile {
+            path,
+            unsaved: Mutex::new(Vec::new()),
+        }
+    }
+
+    fn store(&self, entry: String) {
+        let mut unsaved = self.unsaved.lock().unwrap();
+        unsaved.push(entry);
+        if self.append(&unsaved).is_ok() {
+            unsaved.clear();
+        }
+    }
+
+    /// Adds `entries` in one write in append mode, so sessions running side by
+    /// side keep each other's entries.
+    fn append(&self, entries: &[String]) -> std::io::Result<()> {
+        use std::io::{Read, Seek, SeekFrom};
+        let mut options = std::fs::OpenOptions::new();
+        options.read(true).append(true).create(true);
+        #[cfg(unix)]
+        std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+        let mut file = options.open(&self.path)?;
+        let mut text = String::new();
+        if file.metadata()?.len() == 0 {
+            text.push_str("#V2\n");
+        } else {
+            // An interrupted write may have left a line without its end.
+            let mut last = [0];
+            file.seek(SeekFrom::End(-1))?;
+            file.read_exact(&mut last)?;
+            if last != *b"\n" {
+                text.push('\n');
+            }
+        }
+        for entry in entries {
+            text.push_str(&entry.replace('\\', "\\\\").replace('\n', "\\n"));
+            text.push('\n');
+        }
+        file.write_all(text.as_bytes())
+    }
+}
+
+/// One line from the editor: runs it and stores it in `history` as soon as
+/// [`repl_dispatch`] accepts it.
+fn submit_line(
+    raw: &str,
+    agent: &mut Agent,
+    renderer: &mut Renderer,
+    ctx: &ReplCtx,
+    history: Option<&Arc<HistoryFile>>,
+) -> Dispatch {
+    let store: OnAccepted = match history.cloned() {
+        Some(history) => {
+            let entry = raw.to_string();
+            Box::new(move || history.store(entry))
+        }
+        None => Box::new(|| {}),
+    };
+    // Check the expanded prompt before persisting the raw input,
+    // including arguments of custom slash commands.
+    let user = raw.replace("\\\n", "\n");
+    repl_dispatch(&user, agent, renderer, ctx, store)
+}
+
 fn repl_editor(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) {
     use rustyline::error::ReadlineError;
     let pal = ctx.pal;
@@ -600,9 +685,9 @@ fn repl_editor(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) {
     }));
 
     // Persistente History über Sessions hinweg (Pfeiltasten, Ctrl-R).
-    let history = agentkit::config::history_path();
-    if let Some(p) = &history {
-        let _ = rl.load_history(p);
+    let history = agentkit::config::history_path().map(|p| Arc::new(HistoryFile::new(p)));
+    if let Some(h) = &history {
+        let _ = rl.load_history(&h.path);
     }
     // Farbcodes im Prompt sind erlaubt: rustyline überspringt ANSI-Sequenzen
     // beim Messen der Cursorspalte.
@@ -616,18 +701,12 @@ fn repl_editor(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) {
                 if raw.is_empty() {
                     continue;
                 }
-                // Check the expanded prompt before persisting the raw input,
-                // including arguments of custom slash commands.
-                let user = raw.replace("\\\n", "\n");
-                let action = repl_dispatch(&user, agent, renderer, ctx);
+                let action = submit_line(raw, agent, renderer, ctx, history.as_ref());
                 if matches!(action, Dispatch::Rejected) {
                     continue;
                 }
+                // For the arrow keys; the file already has the entry.
                 let _ = rl.add_history_entry(raw);
-                // Append so concurrent REPLs keep each other's history.
-                if let Some(p) = &history {
-                    let _ = rl.append_history(p);
-                }
                 if matches!(action, Dispatch::Quit) {
                     return;
                 }
@@ -1420,6 +1499,28 @@ mod tests {
         dir
     }
 
+    /// The history on the terminal is filtered; the exported file is not.
+    #[test]
+    fn history_display_carries_no_control_characters() {
+        let text = "a\x1b[2Jb\x1b]0;title\x07c";
+        let mut agent =
+            Agent::builder(std::sync::Arc::new(agentkit::testing::FakeLlm::new(vec![]))).build();
+        agent.memory.add_user(text);
+        let pal = Pal::plain();
+
+        crate::terminal::take_captured();
+        handle_export(&[], &agent, pal);
+        handle_context(&agent, &["alles"], pal);
+        let shown = crate::terminal::take_captured();
+        assert_eq!(shown.matches("a [2Jb ]0;title c").count(), 2, "{shown:?}");
+        assert_eq!(shown, agentkit::printable_text(&shown));
+
+        let file = tmp_ws("export_original").join("history.md");
+        handle_export(&[file.to_str().unwrap()], &agent, pal);
+        assert!(std::fs::read_to_string(&file).unwrap().contains(text));
+        std::fs::remove_dir_all(file.parent().unwrap()).ok();
+    }
+
     #[test]
     fn completion_schlaegt_slash_befehle_vor() {
         let ws = tmp_ws("slash");
@@ -1539,5 +1640,141 @@ mod tests {
         assert!(notice.unwrap().contains("settings (model)"));
         assert!(expand_prompt_command("/help", &commands).is_none());
         assert!(expand_prompt_command("/reviewer", &commands).is_none());
+    }
+
+    /// Records what the history file holds when the model is called.
+    struct HistoryProbe {
+        inner: agentkit::testing::FakeLlm,
+        history: PathBuf,
+        seen: Mutex<Vec<String>>,
+    }
+
+    impl agentkit::Llm for HistoryProbe {
+        fn complete(
+            &self,
+            messages: &[serde_json::Value],
+            tools: Option<&[serde_json::Value]>,
+        ) -> Result<agentkit::Message, String> {
+            self.inner.complete(messages, tools)
+        }
+
+        fn stream(
+            &self,
+            messages: &[serde_json::Value],
+            tools: Option<&[serde_json::Value]>,
+        ) -> Result<agentkit::llm::ChunkStream, String> {
+            let stored = std::fs::read_to_string(&self.history).unwrap_or_default();
+            self.seen.lock().unwrap().push(stored);
+            self.inner.stream(messages, tools)
+        }
+    }
+
+    /// Hook check, then the history file, then the model. A rejected prompt
+    /// reaches neither, and the hook runs once per prompt.
+    #[test]
+    fn a_prompt_is_stored_after_the_hook_and_before_the_model() {
+        let ws = tmp_ws("history_order");
+        let history = ws.join("history");
+        let probe = std::sync::Arc::new(HistoryProbe {
+            inner: agentkit::testing::FakeLlm::new(vec![vec![agentkit::Chunk::text("done")]]),
+            history: history.clone(),
+            seen: Mutex::new(Vec::new()),
+        });
+        let mut agent = Agent::builder(probe.clone()).build();
+        let hook = if cfg!(windows) {
+            "Add-Content hook.txt $env:AGENTKIT_PROMPT; \
+             if ($env:AGENTKIT_PROMPT -eq 'secret') { exit 2 }"
+        } else {
+            "echo \"$AGENTKIT_PROMPT\" >> hook.txt; [ \"$AGENTKIT_PROMPT\" != secret ] || exit 2"
+        };
+        let hooks = serde_json::json!({"user_prompt": [{"command": hook}]}).to_string();
+        agent.hooks = Some(agentkit::WorkspaceHooks::new(
+            std::sync::Arc::new(agentkit::Hooks::from_json(&hooks).unwrap()),
+            &ws,
+        ));
+        let mut renderer = Renderer {
+            show_steps: false,
+            quiet: true,
+            streaming: false,
+            pal: Pal::plain(),
+            to_stderr: true,
+            md: None,
+            spinner: false,
+            stream_json: false,
+        };
+        let model = agentkit::SwitchLlm::new(probe.clone(), "probe");
+        let (plan, hub, mcp_base) = (Plan::new(), McpHub::default(), ToolRegistry::new());
+        let perms = Mutex::new(Permissions::default());
+        let ctx = ReplCtx {
+            plan: &plan,
+            skills: None,
+            roles: &[],
+            hub: &hub,
+            mcp_base: &mcp_base,
+            pal: Pal::plain(),
+            session: None,
+            workspace: ws.to_str().unwrap(),
+            model: &model,
+            reasoning_effort: None,
+            notify: false,
+            perms: &perms,
+            coding: None,
+            trace: None,
+            run_strategy: RunStrategy::default(),
+            plan_mode: std::cell::Cell::new(false),
+            pending_plan: std::cell::RefCell::new(None),
+            token_limit: None,
+            graph_dir: None,
+            ws_name: std::cell::RefCell::new(None),
+            prompt_commands: &[],
+        };
+        let store = Arc::new(HistoryFile::new(history.clone()));
+        let mut enter =
+            |line: &'static str| submit_line(line, &mut agent, &mut renderer, &ctx, Some(&store));
+
+        assert!(matches!(enter("secret"), Dispatch::Rejected));
+        assert!(!history.exists(), "a rejected prompt is not stored");
+
+        assert!(matches!(enter("hello"), Dispatch::Remember));
+        assert!(matches!(enter("/mode"), Dispatch::Remember));
+        let seen = probe.seen.lock().unwrap();
+        assert_eq!(seen.len(), 1, "{seen:?}");
+        assert!(seen[0].lines().any(|l| l == "hello"), "{seen:?}");
+        let checked = std::fs::read_to_string(ws.join("hook.txt")).unwrap();
+        assert_eq!(checked.lines().collect::<Vec<_>>(), ["secret", "hello"]);
+        let stored = std::fs::read_to_string(&history).unwrap();
+        let entries: Vec<_> = stored.lines().skip(1).collect();
+        assert_eq!(entries, ["hello", "/mode"], "{stored}");
+        std::fs::remove_dir_all(&ws).ok();
+    }
+
+    /// Existing entries stay byte for byte, the line editor reads back what was
+    /// written, and an entry whose write failed goes out with the next one.
+    #[test]
+    fn history_file_only_grows_and_retries_failed_writes() {
+        use rustyline::history::{FileHistory, History};
+        let ws = tmp_ws("history_file");
+        let path = ws.join("sub/history");
+        let file = HistoryFile::new(path.clone());
+        file.store("lost?".into());
+        assert!(!path.exists(), "the directory does not exist yet");
+
+        std::fs::create_dir(ws.join("sub")).unwrap();
+        // More entries than the editor keeps, the last line cut off.
+        let mut old = String::from("#V2\n");
+        for i in 0..150 {
+            old.push_str(&format!("old {i}\n"));
+        }
+        old.push_str("cut");
+        std::fs::write(&path, &old).unwrap();
+        file.store("C:\\new \\\nline".into());
+        let stored = std::fs::read_to_string(&path).unwrap();
+        assert!(stored.starts_with(&old), "{stored}");
+
+        let mut editor = FileHistory::new();
+        editor.load(&path).unwrap();
+        let last: Vec<_> = editor.iter().rev().take(3).collect();
+        assert_eq!(last, ["C:\\new \\\nline", "lost?", "cut"]);
+        std::fs::remove_dir_all(&ws).ok();
     }
 }

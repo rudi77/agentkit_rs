@@ -5,6 +5,7 @@ use std::io::Write;
 use agentkit::{Agent, ShortTermMemory};
 
 use super::args::Args;
+use super::terminal::{eprintln, println};
 use super::Pal;
 
 // --------------------------------------------------------- Session-Persistenz
