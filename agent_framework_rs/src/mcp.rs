@@ -1118,7 +1118,8 @@ impl MCPClient {
     }
 
     /// Connects to a server by URL (Streamable HTTP) and runs the handshake.
-    /// `headers` go on every request, for example `Authorization`.
+    /// `headers` go on every request, for example `Authorization`. Not sent
+    /// are `Mcp-Session-Id` and `MCP-Protocol-Version`: the session sets them.
     /// Errors name the server by scheme and host only: they reach the model
     /// as tool results, and a hosted server's path can carry a credential.
     #[cfg(feature = "mcp-http")]
@@ -1441,6 +1442,24 @@ fn shadow_warnings(user: &[McpServerSpec], project: &[McpServerSpec]) -> Vec<Str
                     zeile(u)
                 )
             })
+        })
+        .collect()
+}
+
+/// One warning per configured header that a URL server never gets, because
+/// the transport sets it itself. The value is not shown.
+#[cfg(feature = "mcp-http")]
+fn session_header_warnings(specs: &[McpServerSpec]) -> Vec<String> {
+    specs
+        .iter()
+        .filter(|s| s.url().is_some())
+        .flat_map(|s| s.env.iter().map(move |(header, _)| (&s.name, header)))
+        .filter(|(_, header)| crate::mcp_http::is_session_header(header))
+        .map(|(server, header)| {
+            format!(
+                "MCP '{server}': the configured header '{header}' is not sent, \
+                 the transport sets it for each session"
+            )
         })
         .collect()
 }
@@ -1893,10 +1912,11 @@ impl McpServer {
 #[derive(Default)]
 pub struct McpHub {
     pub servers: Vec<McpServer>,
-    /// Fertige Warnzeilen zu benutzerweiten Servern, die die Projekt-Ebene unter
-    /// demselben Namen mit einem ANDEREN Kommando ersetzt hat (siehe
-    /// [`shadow_warnings`]). Der Hub trägt sie nur; ausgeben muss sie das
-    /// Frontend — wie bei allen anderen Meldungen hier auch.
+    /// Finished warning lines about the configuration: user-wide servers that
+    /// the project level replaced under the same name with a DIFFERENT command
+    /// (see [`shadow_warnings`]), and configured headers that the HTTP
+    /// transport sets itself. The hub only carries them; the frontend prints
+    /// them, like every other message here.
     pub shadow_warnings: Vec<String>,
     /// Siehe [`McpHub::on_tool_result`].
     result_listener: Mutex<Option<ToolResultListener>>,
@@ -1987,6 +2007,10 @@ impl McpHub {
         // auf einen fremden Prozess (`npx`/`uvx` im Kaltstart brauchen
         // Sekunden). Nacheinander summierten sich diese Wartezeiten zur
         // Startzeit des Agenten; so bestimmt sie der langsamste Server allein.
+        #[cfg(feature = "mcp-http")]
+        let shadow_warnings = session_header_warnings(&specs);
+        #[cfg(not(feature = "mcp-http"))]
+        let shadow_warnings = Vec::new();
         let wanted: Vec<bool> = specs.iter().map(|s| want_enabled(&s.name)).collect();
         let verbunden: Vec<Option<Result<MCPClient, String>>> = std::thread::scope(|scope| {
             let handles: Vec<_> = specs
@@ -2038,6 +2062,7 @@ impl McpHub {
         }
         McpHub {
             servers,
+            shadow_warnings,
             ..McpHub::default()
         }
     }
@@ -2086,10 +2111,25 @@ impl McpHub {
                 .unwrap_or_default())
         };
         let (user_specs, project_specs) = (load(&user_path)?, load(&project_path)?);
-        let warnungen = shadow_warnings(&user_specs, &project_specs);
+        Ok(McpHub::connect_levels(
+            user_specs,
+            project_specs,
+            enable,
+            connect_all,
+        ))
+    }
+
+    /// Merges the loaded levels and connects them, see [`McpHub::from_config`].
+    fn connect_levels(
+        user_specs: Vec<McpServerSpec>,
+        project_specs: Vec<McpServerSpec>,
+        enable: &[String],
+        connect_all: bool,
+    ) -> McpHub {
+        let mut warnings = shadow_warnings(&user_specs, &project_specs);
         let specs = merge_specs(user_specs, project_specs);
         if specs.is_empty() {
-            return Ok(McpHub::empty());
+            return McpHub::empty();
         }
         let enable_set: Vec<String> = if enable.is_empty() {
             specs
@@ -2105,8 +2145,10 @@ impl McpHub {
             move |name| enable_set.iter().any(|n| n == name),
             connect_all,
         );
-        hub.shadow_warnings = warnungen;
-        Ok(hub)
+        // A replaced server identity comes first: it matters most.
+        warnings.append(&mut hub.shadow_warnings);
+        hub.shadow_warnings = warnings;
+        hub
     }
 
     /// Registers enabled server tools as `mcp__<server>__<tool>` and one
@@ -3930,6 +3972,37 @@ done"#;
         let err = client.link.call_tool("end", json!({}), None).unwrap_err();
         assert!(err.starts_with("MCP server 'http://127.0.0.1:"), "{err}");
         assert!(!err.contains("secret") && !err.contains("/mcp"), "{err}");
+    }
+
+    /// A configured header the transport sets itself: the config loads, and
+    /// one warning names server and header, not the value. It joins the
+    /// shadow warning and is there for a hub built without config files too.
+    #[cfg(feature = "mcp-http")]
+    #[test]
+    fn configured_session_header_loads_with_a_warning() {
+        let path =
+            std::env::temp_dir().join(format!("agentkit_mcp_header_{}.json", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"{"mcpServers": {"hosted": {"url": "https://example.com/mcp", "disabled": true,
+                "headers": {"mcp-session-ID": "stale", "Authorization": "Bearer t"}}}}"#,
+        )
+        .unwrap();
+        let project = load_mcp_config(path.to_str().unwrap());
+        let _ = std::fs::remove_file(&path);
+        let project = project.unwrap();
+        let expected = "MCP 'hosted': the configured header 'mcp-session-ID' is not sent, \
+                        the transport sets it for each session";
+
+        // The only server is disabled, so nothing connects.
+        let hub = McpHub::connect(project.clone(), |_| false, false);
+        assert_eq!(hub.shadow_warnings, [expected]);
+
+        // `connect_levels`, not `from_config`: that reads the user's own config.
+        let user = vec![spec("hosted", "https://other.example/mcp")];
+        let hub = McpHub::connect_levels(user, project, &[], false);
+        assert_eq!(hub.shadow_warnings.len(), 2, "{:?}", hub.shadow_warnings);
+        assert_eq!(hub.shadow_warnings[1], expected);
     }
 
     /// The shadow warning names a URL server without its query string (token).
