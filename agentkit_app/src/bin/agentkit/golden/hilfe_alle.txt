@@ -69,6 +69,7 @@ UNIX-WERKZEUG:
   --cache DIR           Ergebnis bei gleichem Auftrag/Modell/Format wiederverwenden
   --timeout DAUER       Obergrenze der Laufzeit (90, 30s, 5m, 1h) -> sonst Exit 124
   -f, --file DATEI      Datei mit Namen als Kontext (mehrfach möglich)
+  --image FILE          attach a PNG, JPEG, GIF or WebP image to the prompt (repeatable)
   -o, --output DATEI    Resultat in DATEI statt auf stdout
   -q, --quiet           stderr komplett stumm; Shell nur per -y/allow-Liste
 

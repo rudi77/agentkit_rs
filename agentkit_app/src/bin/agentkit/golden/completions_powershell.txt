@@ -15,6 +15,8 @@ Register-ArgumentCompleter -Native -CommandName agentkit -ScriptBlock {
         '-f','--file','-o','--output','-q','--quiet'
     )
     $tokens = $commandAst.CommandElements
+    # --image is for one-shot prompts; these modes reject it.
+    if ("$($tokens[1])" -notin 'acp','mcp-serve' -and -not ($tokens | Where-Object { "$_" -in '--tui','--repl' })) { $opts += '--image' }
     # Bei nachfolgendem Leerzeichen ist $wordToComplete leer -> das vorherige Wort ist das
     # LETZTE Element; beim Teilwort das VORLETZTE. Sonst greift die Werte-Completion nicht.
     $prevIndex = if ([string]::IsNullOrEmpty($wordToComplete)) { $tokens.Count - 1 } else { $tokens.Count - 2 }

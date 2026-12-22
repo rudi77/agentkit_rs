@@ -14,6 +14,8 @@ _agentkit() {
 --mcp-config --mcp --no-mcp \
 --system --system-file --profile --upgrade -h --help -V --version \
 --tools --check --schema --each -j --jobs --patch --cache --timeout -f --file -o --output -q --quiet"
+    # --image is for one-shot prompts; these modes reject it.
+    [[ "${COMP_WORDS[1]}" =~ ^(acp|mcp-serve)$ || " ${COMP_WORDS[*]} " =~ " "(--tui|--repl)" " ]] || opts="$opts --image"
     # Erstes Wort: auch die Verben `completions`/`read-pdf`/`config`/`work` anbieten.
     if [ "$COMP_CWORD" -eq 1 ]; then
         COMPREPLY=( $(compgen -W "completions read-pdf config work viz graph workspace checkpoints skills plugins mcp-serve acp run $opts" -- "$cur") )
@@ -45,6 +47,7 @@ _agentkit() {
         --tools) COMPREPLY=( $(compgen -W "none read_only read_file,grep,glob_files" -- "$cur") ); return 0;;
         run) COMPREPLY=( $(compgen -W "$(agentkit run 2>/dev/null)" -- "$cur") ); return 0;;
         --cache) COMPREPLY=( $(compgen -d -- "$cur") ); return 0;;
+        --image) COMPREPLY=( $(compgen -f -- "$cur") ); return 0;;
         --schema|-f|--file|-o|--output) COMPREPLY=( $(compgen -f -- "$cur") ); return 0;;
         -w|--workspace|--skills|--agents|--ctx|--graph|--trace|--trace-file|--work) COMPREPLY=( $(compgen -d -- "$cur") ); return 0;;
         --session|--mcp-config|--system-file|--profile|--ctx-policy) COMPREPLY=( $(compgen -f -- "$cur") ); return 0;;
