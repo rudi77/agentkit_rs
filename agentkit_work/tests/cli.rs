@@ -3832,6 +3832,17 @@ fn add_items_with_an_invalid_later_entry_adds_nothing() {
         );
     }
 
+    // A missing field fails while the file is parsed: no position, but the
+    // place in the file.
+    let (code, _out, err) = run_add_items(
+        &ws,
+        &project_id,
+        json!([first, {"title": "B", "kind": "implementation"}]),
+    );
+    assert_eq!(code, ExitCode::GeneralError);
+    assert!(err.contains("line 1 column"), "{err}");
+    assert_eq!(std::fs::read_to_string(&journal).unwrap(), before);
+
     let (code, _out, err) = run_add_items(
         &ws,
         &project_id,
