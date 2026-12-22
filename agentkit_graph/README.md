@@ -371,8 +371,11 @@ die Platte, auf Zuruf statt automatisch bei Zeilen-Inflation (ein Bundle hat kei
 Zeilen, die sich aufblähen könnten).
 
 A rewrite of the bundle (`forget`, `merge`, `rename`, scope pruning, `rebuild_bundle()`)
-deletes documents that are no longer part of the graph. It deletes only files that it can
-read as graph documents. Your own Markdown in the bundle directory stays.
+deletes documents that are no longer part of the graph. Your own Markdown in the bundle
+directory stays, except for files named `index.md` or `log.md`, which the graph writes
+itself. Two cases stop a rewrite with an error before it changes anything: a Markdown file
+that cannot be read (it may contain a record that should go), and a file of your own whose
+name a graph document needs. A normal commit also refuses to overwrite such a file.
 
 **Grenzen, ehrlich benannt:**
 
