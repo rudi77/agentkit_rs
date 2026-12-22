@@ -272,6 +272,9 @@ pub(crate) struct InterruptedAttempt<'a> {
     pub attempt_id: &'a str,
     pub steps: u32,
     pub tool_calls: u32,
+    /// `Interrupted`, or `CommitFailure` when finished work of an earlier
+    /// attempt is still uncommitted in the worktree.
+    pub kind: FailureKind,
     pub failure_message: String,
     pub release_reason: String,
     pub at_ms: u64,
@@ -294,7 +297,7 @@ pub(crate) fn interrupt_attempt(
         status: AttemptStatus::Interrupted,
         summary: None,
         failure: Some(FailureInfo {
-            kind: FailureKind::Interrupted,
+            kind: attempt.kind,
             message: attempt.failure_message,
         }),
         steps: attempt.steps,
@@ -533,6 +536,7 @@ fn recover_matching(
                     attempt_id: &lease.attempt_id,
                     steps,
                     tool_calls,
+                    kind: FailureKind::Interrupted,
                     failure_message: format!(
                         "Item '{}': Lease abgelaufen um {} ms (jetzt {} ms) — Versuch wurde \
                          unterbrochen, vermutlich durch einen abgestürzten Prozess",

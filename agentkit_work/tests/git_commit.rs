@@ -7,7 +7,7 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
-use agentkit::{new_cancel, AgentEvent, ExitCode, ToolRegistry};
+use agentkit::{new_cancel, AgentEvent, Cancel, EventData, ExitCode, ToolRegistry};
 use agentkit_work::{
     dispatch_with_io, recover_all, register_work_tools, run_to_completion, AgentExecutor,
     AgentWorkPackage, ArtifactKind, AttemptStatus, CompletionReason, ExecutorKind, FailureKind,
@@ -129,6 +129,20 @@ impl Project {
             &mut |_| {},
         )
         .map(|outcome| outcome.reason)
+    }
+
+    /// Like [`Self::run`], with any executor and the stop switch in hand.
+    fn run_with(&self, executor: &dyn AgentExecutor, cancel: &Cancel) -> CompletionReason {
+        let cfg = RunnerConfig {
+            agent_id: "worker-1".into(),
+            lease_secs: 600,
+            heartbeat_secs: 30,
+            workspace: self.ws.to_string_lossy().to_string(),
+            graph: None,
+        };
+        run_to_completion(&self.store, "R-1", executor, &cfg, cancel, &mut |_| {})
+            .unwrap()
+            .reason
     }
 
     fn worktree(&self, id: &str) -> PathBuf {
@@ -500,6 +514,157 @@ fn a_check_that_keeps_the_earlier_commits_completes_the_retry() {
         assert!(files.contains("feature.txt"), "{command}: {files}");
         project.cleanup();
     }
+}
+
+/// W-1 with `feature.txt` finished in A-1, but not committed: a hook, gone by
+/// now, rejected the commit. Returns the path of the kept file.
+fn uncommitted_work(project: &Project) -> PathBuf {
+    project.add("W-1", &[], VerificationPolicy::None);
+    let hook = install_hook(&project.ws, "#!/bin/sh\nexit 1\n");
+    project
+        .run(&Script::new(vec![write("feature.txt")]))
+        .unwrap_err();
+    std::fs::remove_file(hook).unwrap();
+    project.worktree("W-1").join("feature.txt")
+}
+
+fn token_limit(max_tokens: u64) -> WorkBudget {
+    WorkBudget {
+        max_tokens: Some(max_tokens),
+        ..WorkBudget::default()
+    }
+}
+
+/// The next attempt finds the kept file and delivers it.
+fn delivers_the_kept_work(project: &Project) {
+    let reason = project
+        .run(&Script::new(vec![finds("feature.txt")]))
+        .unwrap();
+    assert_eq!(reason, CompletionReason::AllItemsDone);
+    let files = git(&project.ws, &["ls-files"]);
+    assert!(files.contains("feature.txt"), "{files}");
+}
+
+/// A parallel attempt used up the budget after the claim, so nobody begins.
+struct BudgetGone;
+
+impl AgentExecutor for BudgetGone {
+    fn execute(
+        &self,
+        _: &AgentWorkPackage,
+        ctx: WorkToolCtx,
+        store: Arc<WorkStore>,
+        _: &mut dyn FnMut(&AgentEvent),
+    ) -> Result<String, String> {
+        store
+            .submit(WorkEvent::AttemptUsageRecorded {
+                attempt: ctx.attempt_id,
+                usage: agentkit_work::AttemptUsage {
+                    input_tokens: 100,
+                    ..Default::default()
+                },
+                at_ms: 0,
+            })
+            .unwrap();
+        Ok("(max_steps erreicht)".into())
+    }
+}
+
+/// The run is stopped during the attempt, before or after its first model call.
+struct Stopped {
+    cancel: Cancel,
+    after_model_call: bool,
+}
+
+impl AgentExecutor for Stopped {
+    fn execute(
+        &self,
+        _: &AgentWorkPackage,
+        _: WorkToolCtx,
+        _: Arc<WorkStore>,
+        on_event: &mut dyn FnMut(&AgentEvent),
+    ) -> Result<String, String> {
+        if self.after_model_call {
+            on_event(&AgentEvent::new(
+                agentkit::STEP,
+                EventData::Step { step: 1 },
+            ));
+        }
+        self.cancel.store(true, Ordering::Relaxed);
+        Ok("(abgebrochen)".into())
+    }
+}
+
+/// An attempt that never began changed nothing: the uncommitted work of the
+/// attempt before it stays, and the attempt after it delivers it.
+#[test]
+fn kept_changes_survive_an_attempt_that_found_the_budget_used_up() {
+    let project = Project::with_budget("not_begun", token_limit(100));
+    let kept = uncommitted_work(&project);
+
+    let reason = project.run_with(&BudgetGone, &new_cancel());
+
+    assert_eq!(reason, CompletionReason::BudgetExceeded);
+    assert!(kept.exists(), "the uncommitted work");
+    let state = project.store.snapshot();
+    assert_eq!(state.items["W-1"].attempt_count, 1);
+    let attempt = &state.attempts["A-2"];
+    assert_eq!(attempt.status, AttemptStatus::Interrupted);
+    let failure = attempt.failure.as_ref().unwrap();
+    assert!(failure.message.contains("budget"), "{failure:?}");
+
+    project
+        .store
+        .submit(WorkEvent::BudgetUpdated {
+            budget: token_limit(1000),
+            at_ms: 0,
+        })
+        .unwrap();
+    delivers_the_kept_work(&project);
+    project.cleanup();
+}
+
+/// The same for a stop before the first model call, however often it happens.
+#[test]
+fn kept_changes_survive_a_stop_before_the_first_model_call() {
+    let project = Project::new("stopped_before");
+    let kept = uncommitted_work(&project);
+
+    for _ in 0..2 {
+        let cancel = new_cancel();
+        let executor = Stopped {
+            cancel: cancel.clone(),
+            after_model_call: false,
+        };
+        let reason = project.run_with(&executor, &cancel);
+        assert_eq!(reason, CompletionReason::Canceled);
+        assert!(kept.exists(), "the uncommitted work");
+        assert_eq!(project.store.snapshot().items["W-1"].attempt_count, 1);
+    }
+
+    delivers_the_kept_work(&project);
+    project.cleanup();
+}
+
+/// An attempt that did begin may have changed the files: its rollback stays.
+#[test]
+fn a_stop_after_a_model_call_discards_the_kept_changes() {
+    let project = Project::new("stopped_after");
+    let kept = uncommitted_work(&project);
+    let cancel = new_cancel();
+    let executor = Stopped {
+        cancel: cancel.clone(),
+        after_model_call: true,
+    };
+
+    let reason = project.run_with(&executor, &cancel);
+
+    assert_eq!(reason, CompletionReason::Canceled);
+    assert!(!kept.exists());
+    let state = project.store.snapshot();
+    let failure = state.attempts["A-2"].failure.as_ref().unwrap();
+    assert_eq!(failure.kind, FailureKind::Interrupted);
+    project.cleanup();
 }
 
 /// Kept changes are reused only under the ownership rule of every worktree.

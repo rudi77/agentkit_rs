@@ -1731,6 +1731,8 @@ struct AttemptOutcomeMeta<'a> {
     attempt_id: AttemptId,
     steps: u32,
     tool_calls: u32,
+    /// Whether the attempt made any model call.
+    called_model: bool,
     at_ms: u64,
     title: String,
     attempt_number: u32,
@@ -2171,6 +2173,7 @@ fn record_attempt(
         attempt_id: attempt_id.clone(),
         steps,
         tool_calls,
+        called_model,
         at_ms: now_ms(),
         title: pkg.item.title.clone(),
         attempt_number: claim.attempt_number,
@@ -3486,18 +3489,34 @@ fn finish_commit_failure(
     Ok(())
 }
 
-/// Journalt einen durch Abbruch unterbrochenen Versuch über die gemeinsame
-/// [`crate::recovery::interrupt_attempt`] — dieselbe Journalfolge
-/// (`AttemptFinished` `Interrupted` + `WorkItemReleased`) wie
-/// `recovery::recover_matching` bei einem abgelaufenen Lease. Kein fachlicher
-/// Fehlversuch, zählt NICHT gegen `max_attempts`; die Regel dafür existiert
-/// dank der gemeinsamen Funktion nur noch an einer Stelle im Code.
+/// Journals an interrupted attempt through the shared
+/// [`crate::recovery::interrupt_attempt`], the same journal sequence as for an
+/// expired lease in `recovery::recover_matching`. It is no failed attempt and
+/// does NOT count against `max_attempts`.
+///
+/// Its changes are rolled back like those of a failed attempt, with one
+/// exception: an attempt that made no model call and no tool call changed
+/// nothing. What is uncommitted in the worktree is then the finished work of an
+/// earlier attempt, and Git has no copy of it. It stays, and the attempt keeps
+/// the kind `CommitFailure`, by which the next one knows to continue on it.
 fn record_interrupted(
     store: &Arc<WorkStore>,
     meta: AttemptOutcomeMeta<'_>,
     reason: &str,
     on_progress: &mut dyn FnMut(WorkProgress),
 ) -> Result<(), WorkError> {
+    let keeps_uncommitted = !meta.called_model
+        && meta.tool_calls == 0
+        && last_attempt_left_uncommitted_work(&store.snapshot(), &meta.item_id);
+    let (kind, failure_message) = if keeps_uncommitted {
+        let message = format!(
+            "{reason}. The uncommitted result of an earlier attempt stays in the worktree, and \
+             the next attempt continues on it."
+        );
+        (FailureKind::CommitFailure, message)
+    } else {
+        (FailureKind::Interrupted, reason.to_string())
+    };
     crate::recovery::interrupt_attempt(
         store,
         crate::recovery::InterruptedAttempt {
@@ -3505,19 +3524,20 @@ fn record_interrupted(
             attempt_id: &meta.attempt_id,
             steps: meta.steps,
             tool_calls: meta.tool_calls,
-            failure_message: reason.to_string(),
-            release_reason: "Versuch abgebrochen — Item für einen neuen Versuch freigegeben"
+            kind,
+            failure_message,
+            release_reason: "attempt interrupted; the item is released for a new attempt"
                 .to_string(),
             at_ms: meta.at_ms,
         },
     )?;
-    // Derselbe Rollback wie bei einem regulären Fehlschlag (§19) — ein
-    // unterbrochener Versuch soll den nächsten genauso wenig vergiften.
-    meta.git.discard()?;
+    if !keeps_uncommitted {
+        meta.git.discard()?;
+    }
     on_progress(WorkProgress::ItemDone {
         item: meta.item_id,
         ok: false,
-        summary: "abgebrochen".to_string(),
+        summary: "interrupted".to_string(),
     });
     Ok(())
 }
