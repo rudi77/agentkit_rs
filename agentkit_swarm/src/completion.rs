@@ -178,7 +178,7 @@ impl CompletionReason {
 }
 
 /// Optional limits on the model usage of the whole swarm, counted from the
-/// `token_usage` and `step` events on the swarm's agent bus.
+/// `token_usage`, `step` and `model_call` events on the swarm's agent bus.
 ///
 /// Counted on the bus and not per member, because a member's helpers (the
 /// `task` tool) publish their events there too and cost the same. The other
@@ -198,31 +198,26 @@ pub(crate) struct UsageBudget {
     calls: HashMap<String, SourceCalls>,
 }
 
-/// The model calls of one event source. A provider that reports no usage
-/// emits no `token_usage`; its calls are known only from its steps.
+/// The model calls of one event source.
 #[derive(Default)]
 struct SourceCalls {
-    /// One per `token_usage` event (streamed or `complete()` call), sent
-    /// when the call has finished.
-    reported: u64,
-    /// One per `step` event, sent before the step's model call.
-    steps: u64,
+    count: agentkit::ModelCallCount,
     /// The last step's model call may still be running: no event that
     /// follows its response has arrived yet.
     open: bool,
 }
 
 impl SourceCalls {
-    /// Calls that have started: at least one per step.
+    /// Calls that have started.
     fn started(&self) -> u64 {
-        self.reported.max(self.steps)
+        self.count.calls(0)
     }
 
     /// Calls known to be finished. Without usage reports a step's call is
     /// finished once the response produced a tool call, a final answer, an
     /// error or the end of the run.
     fn finished(&self) -> u64 {
-        self.reported.max(self.steps - u64::from(self.open))
+        self.count.calls(u64::from(self.open))
     }
 }
 
@@ -259,19 +254,16 @@ impl UsageBudget {
     /// budgets, so a limit of 0 is reached without any call.
     pub fn check(&mut self) -> Option<CompletionReason> {
         for event in self.events.try_iter() {
-            let source = self.calls.entry(event.source).or_default();
+            let source = self.calls.entry(event.source.clone()).or_default();
+            source.count.observe(&event);
             match (event.etype, &event.data) {
                 (agentkit::TOKEN_USAGE, EventData::TokenUsage(usage)) => {
-                    source.reported = source.reported.saturating_add(1);
                     self.tokens = self
                         .tokens
                         .saturating_add(usage.input_tokens)
                         .saturating_add(usage.output_tokens);
                 }
-                (agentkit::STEP, _) => {
-                    source.steps = source.steps.saturating_add(1);
-                    source.open = true;
-                }
+                (agentkit::STEP, _) => source.open = true,
                 (
                     agentkit::TOOL_CALL
                     | agentkit::FINAL
@@ -968,6 +960,29 @@ mod tests {
         assert_eq!(
             budget.check(),
             Some(CompletionReason::ModelCallLimitReached { used: 2, limit: 2 })
+        );
+    }
+
+    /// A `complete()` call (compaction) belongs to no step. Without reported
+    /// usage only its `model_call` record makes it count.
+    #[test]
+    fn a_complete_call_without_usage_counts_beside_the_steps() {
+        let bus = EventBus::new();
+        let mut budget = UsageBudget::new(&bus, None, Some(3)).unwrap();
+        for step in 1..=2 {
+            publish_from(&bus, "a", agentkit::STEP, EventData::Step { step });
+        }
+        bus.publish(AgentEvent::structured(
+            agentkit::MODEL_CALL,
+            serde_json::json!({"usage_reported": false}),
+            -1,
+            "a",
+        ));
+        assert_eq!(budget.check(), None, "the second step is still running");
+        publish_from(&bus, "a", agentkit::DONE, EventData::Done);
+        assert_eq!(
+            budget.check(),
+            Some(CompletionReason::ModelCallLimitReached { used: 3, limit: 3 })
         );
     }
 

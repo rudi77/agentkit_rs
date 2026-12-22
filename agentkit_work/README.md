@@ -813,11 +813,14 @@ parallel workers), and the attempt counts as interrupted.
 
 **The rest of the token and model-call budget limits a swarm as well.** `SwarmWorkExecutor` passes
 what is left of `max_tokens` and `max_model_calls` (`WorkState::remaining_usage`, read from the
-store when the attempt starts) to the swarm, which stops its members once it is used up: at the
-limit plus the calls still in flight, instead of only after the attempt. The attempt then ends like
-one at its step limit and uses up one of the `max_attempts`; the swarm's own result in the trace
-names the usage limit. A rest of 0 lets no member begin a turn. With `--parallel N` the usage of
-attempts still running is not subtracted, because it is journaled only when they end.
+store when the attempt starts) to the swarm, which stops its members once it is used up instead of
+only after the attempt. It can end above the limit by the calls in flight and by those that start and
+finish between two checks of its monitor (every 100 ms). A proposal that has its quorum or a result a
+member has already submitted is kept. Otherwise the attempt ends like one at its step limit and uses
+up one of the `max_attempts`; the swarm's own result in the trace names the usage limit. If the rest
+is already 0, because a parallel attempt used it up after the claim, no member begins a turn, and the
+item is released without counting the attempt. With `--parallel N` the usage of attempts still
+running is not subtracted, because it is journaled only when they end.
 
 ## Git-Isolation (Phase 7)
 
