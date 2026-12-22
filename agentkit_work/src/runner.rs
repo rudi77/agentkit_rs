@@ -3231,7 +3231,7 @@ fn run_cancellable_verification_command(
     // Ends everything the command started. Before the cleanup, because on
     // Windows a process that holds the output files keeps them undeletable.
     drop(lifeline);
-    let _ = child.wait();
+    let reaped = agentkit::coding::reap_killed(&mut child);
     let stdout = std::fs::read(&stdout_path).unwrap_or_default();
     let stderr = std::fs::read(&stderr_path).unwrap_or_default();
     cleanup();
@@ -3247,9 +3247,14 @@ fn run_cancellable_verification_command(
     Ok(match status {
         Some(status) if status.success() => VerificationRun::Passed,
         Some(_) => VerificationRun::Failed(last_meaningful_line(&stdout, &stderr)),
-        None => VerificationRun::Failed(format!(
-            "verification command '{command}' stopped after {timeout_secs}s (timeout)"
-        )),
+        None => {
+            let mut why =
+                format!("verification command '{command}' stopped after {timeout_secs}s (timeout)");
+            if let Err(e) = reaped {
+                why.push_str(&format!("; its process may still be running ({e})"));
+            }
+            VerificationRun::Failed(why)
+        }
     })
 }
 

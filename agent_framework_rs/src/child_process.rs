@@ -147,6 +147,16 @@ const KILL_TOOL_LIMIT: Duration = Duration::from_secs(10);
 /// Longest wait for a killed process to be gone.
 const REAP_LIMIT: Duration = Duration::from_secs(2);
 
+/// Waits a limited time until a killed `child` is gone and reaps it. Killing is
+/// only a request: a process blocked in a system call can stay for longer.
+/// `Err` if it is still there.
+pub fn reap_killed(child: &mut Child) -> Result<(), String> {
+    match wait_for_exit(child, REAP_LIMIT) {
+        Some(_) => Ok(()),
+        None => Err(format!("no exit within {REAP_LIMIT:?} after the kill")),
+    }
+}
+
 /// Runs a tool that ends processes, for at most `limit`.
 fn run_kill_tool(cmd: &mut Command, limit: Duration) -> Result<(), String> {
     let mut tool = cmd
@@ -602,6 +612,20 @@ mod tests {
         let err = run_kill_tool(&mut long_running(), Duration::from_millis(200)).unwrap_err();
         assert!(err.starts_with("no exit within"), "{err}");
         assert!(start.elapsed() < Duration::from_secs(20));
+    }
+
+    /// A child that is still there after the limit is an error, not a wait
+    /// without end; one that is gone is reaped, also when asked again.
+    #[test]
+    fn reaping_a_killed_child_is_bounded() {
+        let mut child = long_running().stdout(Stdio::null()).spawn().unwrap();
+        let start = Instant::now();
+        let err = reap_killed(&mut child).unwrap_err();
+        assert!(err.starts_with("no exit within"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(20));
+        child.kill().unwrap();
+        assert_eq!(reap_killed(&mut child), Ok(()));
+        assert_eq!(reap_killed(&mut child), Ok(()));
     }
 
     /// The parent of the worker is gone, so only the lifeline reaches it. The

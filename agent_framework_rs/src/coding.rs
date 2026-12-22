@@ -35,7 +35,7 @@ pub use checkpoint_store::{purge_checkpoints, purge_workspace_checkpoints, sweep
 use checkpoint_store::{CheckpointStore, Fingerprint};
 use git_visible::{fold_case, git_visible, GitVisible, Visibility};
 // Public for crates that run commands of their own (agentkit_work).
-pub use crate::child_process::{spawn_tied, Lifeline};
+pub use crate::child_process::{reap_killed, spawn_tied, Lifeline};
 use shells::BackgroundShells;
 
 /// Switches `web_fetch` on for a run: `1` or `true` (see
@@ -3679,8 +3679,7 @@ fn end_foreground(
     };
     lifeline.cut();
     let _ = child.kill();
-    let _ = child.wait();
-    Ok(())
+    reap_killed(child)
 }
 
 /// The outcome of a command that was ended early: the plain one, or an error
