@@ -719,10 +719,10 @@ impl Launch {
         }
     }
 
-    /// Starts the server process; the handshake is up to the caller. On Unix
-    /// it runs in a process group of its own: a Ctrl-C in the terminal is meant
-    /// for the current turn and must not end the server. A forced exit of
-    /// agentkit still ends it (its [`Lifeline`]).
+    /// Starts the server process; the handshake is up to the caller. It runs
+    /// in a process group of its own: a Ctrl-C in the terminal is meant for the
+    /// current turn and must not end the server. A forced exit of agentkit
+    /// still ends it, unless the system refused the [`Lifeline`].
     fn spawn(&self) -> Result<Inner, String> {
         let env = self.env.as_deref();
         let mut cmd = Command::new(resolve_command(&self.command, env));
@@ -736,7 +736,7 @@ impl Launch {
         for (k, v) in env.unwrap_or_default() {
             cmd.env(k, v);
         }
-        let (child, lifeline) = child_process::spawn_tied_if_possible(&mut cmd)?;
+        let (child, lifeline) = child_process::spawn_server(&mut cmd)?;
         Inner::start_tied(child, lifeline)
     }
 
@@ -4604,12 +4604,91 @@ exec sleep 60"#;
     /// does not.
     #[cfg(unix)]
     fn process_runs(pid: &str) -> bool {
-        let out = Command::new("ps")
-            .args(["-o", "stat=", "-p", pid])
+        let state = |pid: &str| {
+            let out = Command::new("ps")
+                .args(["-o", "stat=", "-p", pid])
+                .output()
+                .unwrap();
+            String::from_utf8_lossy(&out.stdout).trim().to_string()
+        };
+        // No output means "gone" only if this `ps` can answer at all.
+        assert_ne!(state(&std::process::id().to_string()), "", "ps is unusable");
+        let state = state(pid);
+        !state.is_empty() && !state.starts_with('Z')
+    }
+
+    /// Ctrl-C in a Windows console goes to every process attached to it. The
+    /// helper gets a console of its own, so the one of the test runner is left
+    /// alone.
+    #[test]
+    #[cfg(windows)]
+    fn server_survives_ctrl_c_in_the_console_of_agentkit() {
+        use std::os::windows::process::CommandExt;
+        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+        let out = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "mcp::tests::console_ctrl_c_helper",
+                "--exact",
+                "--ignored",
+                "--nocapture",
+                "--test-threads=1",
+            ])
+            .env("AGENTKIT_TEST_MCP_CONSOLE", "1")
+            .stdin(Stdio::null())
+            .creation_flags(CREATE_NO_WINDOW)
             .output()
             .unwrap();
-        let state = String::from_utf8_lossy(&out.stdout);
-        !state.trim().is_empty() && !state.trim_start().starts_with('Z')
+        let text = String::from_utf8_lossy(&out.stdout);
+        let errors = String::from_utf8_lossy(&out.stderr);
+        assert!(out.status.success(), "{text}\n{errors}");
+        assert!(text.contains("AFTER still here"), "{text}\n{errors}");
+    }
+
+    #[test]
+    #[cfg(windows)]
+    #[ignore = "helper process of server_survives_ctrl_c_in_the_console_of_agentkit"]
+    fn console_ctrl_c_helper() {
+        if std::env::var_os("AGENTKIT_TEST_MCP_CONSOLE").is_none() {
+            return;
+        }
+        #[link(name = "kernel32")]
+        extern "system" {
+            fn SetConsoleCtrlHandler(handler: *const std::ffi::c_void, add: i32) -> i32;
+            fn GenerateConsoleCtrlEvent(event: u32, group: u32) -> i32;
+        }
+        const CTRL_C_EVENT: u32 = 0;
+        // SAFETY: a null handler with `add` 0 only makes this process take
+        // Ctrl-C again; "ignore" may be inherited, and the server would
+        // inherit it too and survive for the wrong reason.
+        assert_ne!(unsafe { SetConsoleCtrlHandler(std::ptr::null(), 0) }, 0);
+        let interrupted = Arc::new(AtomicBool::new(false));
+        let seen = interrupted.clone();
+        ctrlc::set_handler(move || seen.store(true, Ordering::SeqCst)).unwrap();
+        let script = r#"
+while ($line = [Console]::ReadLine()) {
+    $msg = $line | ConvertFrom-Json
+    if ($null -eq $msg.id) { continue }
+    $result = switch ($msg.method) {
+        'initialize' { '{}' }
+        'tools/list' { '{"tools":[{"name":"echo"}]}' }
+        default { '{"content":[{"type":"text","text":"still here"}]}' }
+    }
+    [Console]::WriteLine('{"jsonrpc":"2.0","id":' + $msg.id + ',"result":' + $result + '}')
+}"#;
+        let args = ["-NoProfile", "-NonInteractive", "-Command", script];
+        let client = MCPClient::connect("powershell", &args, None).unwrap();
+        // SAFETY: plain call; group 0 means the processes of this console.
+        assert_ne!(unsafe { GenerateConsoleCtrlEvent(CTRL_C_EVENT, 0) }, 0);
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while !interrupted.load(Ordering::SeqCst) {
+            assert!(Instant::now() < deadline, "no Ctrl-C arrived");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Time for a server that got the event too to end.
+        std::thread::sleep(Duration::from_secs(1));
+        let caller = Caller::default();
+        let reply = client.link.call_tool_for(caller, "echo", json!({}));
+        println!("AFTER {}", mcp_text(&reply.unwrap()));
     }
 
     #[test]
