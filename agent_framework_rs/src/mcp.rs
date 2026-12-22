@@ -49,6 +49,7 @@ pub use hub::{mcp_prefix, tool_count_label, McpHub, McpRetry, McpServer, ToolRes
 pub(crate) use session::server_request_reply;
 #[cfg(feature = "mcp-http")]
 use session::url_origin;
+pub(crate) use session::CHAIN_VAR;
 use session::{call_timeout, handshake, Caller, Inner, Launch, Link, Operation, ServerHandshake};
 // The tests below reach into the submodules and need what those import.
 #[cfg(all(test, any(unix, feature = "mcp-http")))]
