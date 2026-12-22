@@ -195,7 +195,8 @@ After an attempt it writes a snapshot only once the events since the last snapsh
 many bytes as that snapshot, and at least 64 KiB. All snapshots together then stay about as large
 as the events, so the journal grows linearly with the number of attempts. The progress line
 `[work] Checkpoint (seq …)` appears only when one was written. The end of a run always writes one:
-completed, blocked, paused, canceled, waiting for approval or stopped by an error in an attempt. Fewer
+completed, blocked, paused, canceled, waiting for approval or stopped by an error in an attempt. The
+automatic integration item of a git-isolated run is followed by one too, at most once per run. Fewer
 checkpoints lose nothing after a crash, because every event is journaled when it happens; the next
 start only applies more events.
 
@@ -1657,13 +1658,15 @@ register it with the account's credentials (`-User`/`-Password`) and start it on
   full disk), the items written so far stay in the project. `edit-item` and `delete-item` change
   existing items through their own journal events (see "Editing and deleting items" above); like
   every writer, they need the project lock.
-- **Kein `fsync` beim Anhängen.** Das Journal wird geschrieben und geflusht, aber nicht
-  synchronisiert — ein Stromausfall kann die letzte Zeile abschneiden. Jede Zeile entsteht samt
-  Umbruch in EINEM Schreibvorgang; eine abgeschnittene letzte Zeile wird beim Öffnen erkannt und
-  abgeschnitten (`set_len`, die gültigen Zeilen davor werden nicht neu geschrieben), ein
-  fehlender Umbruch nach einer vollständigen letzten Zeile ergänzt. Eine kaputte Zeile mitten im
-  Journal ist ein harter Fehler. Die Kompaktierung synchronisiert ihre Temp-Datei vor dem
-  Umbenennen (`sync_all`) — dort stünde sonst das ganze Journal auf dem Spiel.
+- **No `fsync` when appending.** The journal is written and flushed, but not synchronized: a power
+  loss can cut off the last line. Each line is written with its newline in ONE write; a cut-off last
+  line is detected on open and removed (`set_len`, the valid lines before it are not rewritten), and
+  a missing newline after a complete last line is added. A write that fails while the process lives
+  (for example on a full disk) is cut back to the last complete line at once, so the next line never
+  follows a fragment; if cutting back fails too, the store refuses every further write until the
+  project is opened again. A broken line in the middle of the journal is a hard error. Compaction
+  synchronizes its temp file before the rename (`sync_all`), because the whole journal would be at
+  stake there.
 - **Die Planungsvorlage steht im Code.** Sobald ein zweiter Planungsstil gebraucht wird, gehört
   sie in Daten (`WorkProject`/`RunnerConfig`) statt in weitere Zweige im Runner.
 - **No cost budget** (see "Budget with tokens and calls, without cost" above).

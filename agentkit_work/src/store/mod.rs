@@ -425,7 +425,11 @@ impl WorkStore {
     /// Ohne Journal (`in_memory`) ein No-Op, das den Snapshot trotzdem
     /// fortschreibt, damit der zurückgegebene `seq`-Wert stimmt.
     pub fn checkpoint(&self) -> Result<u64, WorkError> {
-        let mut writer = self.writer.lock().expect("Work-Writer-Lock nicht poisoned");
+        let mut writer = self.writer.lock().expect("work writer lock not poisoned");
+        self.checkpoint_locked(&mut writer)
+    }
+
+    fn checkpoint_locked(&self, writer: &mut WriteState) -> Result<u64, WorkError> {
         let current = self.snapshot();
         let at = now_ms();
         let seq = current.seq + 1;
@@ -439,7 +443,7 @@ impl WorkStore {
             journal.append_snapshot(seq, at, &next)?;
         }
 
-        self.publish(&mut writer, current, next, event);
+        self.publish(writer, current, next, event);
         Ok(seq)
     }
 
@@ -454,17 +458,17 @@ impl WorkStore {
     /// grow with the square of the item count. Skipping one loses nothing:
     /// every event is in the journal already, a restart only replays more.
     pub(crate) fn checkpoint_if_due(&self) -> Result<Option<u64>, WorkError> {
-        let due = self
-            .writer
-            .lock()
-            .expect("Work-Writer-Lock nicht poisoned")
+        // One lock for the check and the write: a checkpoint in between would
+        // otherwise be followed by a second one without any new event.
+        let mut writer = self.writer.lock().expect("work writer lock not poisoned");
+        let due = writer
             .journal
             .as_ref()
             .is_some_and(|journal| journal.grown_by_a_snapshot(CHECKPOINT_MIN_BYTES));
         if !due {
             return Ok(None);
         }
-        self.checkpoint().map(Some)
+        self.checkpoint_locked(&mut writer).map(Some)
     }
 
     /// Zeilen im Journal (Tests/Diagnose); `None` ohne Journal.
