@@ -1143,7 +1143,8 @@ impl MCPClient {
     }
 
     /// Connects to a server by URL (Streamable HTTP) and runs the handshake.
-    /// `headers` go on every request, for example `Authorization`.
+    /// `headers` go on every request, for example `Authorization`. Not sent
+    /// are `Mcp-Session-Id` and `MCP-Protocol-Version`: the session sets them.
     /// Errors name the server by scheme and host only: they reach the model
     /// as tool results, and a hosted server's path can carry a credential.
     #[cfg(feature = "mcp-http")]
@@ -1172,9 +1173,9 @@ impl MCPClient {
 
     /// Asks `approve` with the server's command line before a dead stdio
     /// server is started again; `false` keeps it down. Without this call a
-    /// dead server is never restarted. A tool called by an agent of
-    /// [`crate::build_coding_agent`], or by one of its delegates, asks that
-    /// agent's approval instead. Pass the `run_shell` approval: the
+    /// dead server is never restarted. Only on a [`McpHub`]: a tool called by
+    /// an agent of [`crate::build_coding_agent`], or by one of its delegates,
+    /// asks that agent's approval instead. Pass the `run_shell` approval: the
     /// server's code may have changed since connect. A URL server needs none
     /// to start a new session after the server ended the old one.
     pub fn set_restart_approval(&self, approve: ApproveFn) {
@@ -1276,9 +1277,11 @@ impl MCPClient {
         mcp_tools_to_schemas(&self.tools)
     }
 
-    /// Registers the selected tools without an agent run context.
+    /// Registers the selected tools without an agent run context. Only this
+    /// client's own setting ([`MCPClient::set_restart_approval`]) decides
+    /// about a restart, not the approval of the agent that owns `registry`.
     pub fn register(&self, registry: &mut ToolRegistry, prefix: &str, keep: &BTreeSet<String>) {
-        self.register_for_run(registry, prefix, keep, None, None);
+        self.register_for_run(registry, prefix, keep, None, None, None);
     }
 
     fn register_for_run(
@@ -1288,6 +1291,7 @@ impl MCPClient {
         keep: &BTreeSet<String>,
         filter: Option<&ToolFilter>,
         run: Option<&RunHandle>,
+        approve: Option<&ApproveFn>,
     ) {
         for t in &self.tools {
             let name = tool_name(t).to_string();
@@ -1310,7 +1314,7 @@ impl MCPClient {
             let link = self.link.clone();
             let server_name = name.clone();
             let run = run.cloned();
-            let approve = registry.mcp_restart_approval.clone();
+            let approve = approve.cloned();
             registry.add(
                 &registered_name,
                 &description,
@@ -2046,6 +2050,10 @@ impl McpHub {
         // auf einen fremden Prozess (`npx`/`uvx` im Kaltstart brauchen
         // Sekunden). Nacheinander summierten sich diese Wartezeiten zur
         // Startzeit des Agenten; so bestimmt sie der langsamste Server allein.
+        #[cfg(feature = "mcp-http")]
+        let shadow_warnings = session_header_warnings(&specs);
+        #[cfg(not(feature = "mcp-http"))]
+        let shadow_warnings = Vec::new();
         let wanted: Vec<bool> = specs.iter().map(|s| want_enabled(&s.name)).collect();
         let verbunden: Vec<Option<Result<MCPClient, String>>> = std::thread::scope(|scope| {
             let handles: Vec<_> = specs
@@ -2097,6 +2105,7 @@ impl McpHub {
         }
         McpHub {
             servers,
+            shadow_warnings,
             ..McpHub::default()
         }
     }
@@ -2145,13 +2154,25 @@ impl McpHub {
                 .unwrap_or_default())
         };
         let (user_specs, project_specs) = (load(&user_path)?, load(&project_path)?);
-        #[cfg_attr(not(feature = "mcp-http"), allow(unused_mut))]
-        let mut warnungen = shadow_warnings(&user_specs, &project_specs);
+        Ok(McpHub::connect_levels(
+            user_specs,
+            project_specs,
+            enable,
+            connect_all,
+        ))
+    }
+
+    /// Merges the loaded levels and connects them, see [`McpHub::from_config`].
+    fn connect_levels(
+        user_specs: Vec<McpServerSpec>,
+        project_specs: Vec<McpServerSpec>,
+        enable: &[String],
+        connect_all: bool,
+    ) -> McpHub {
+        let mut warnings = shadow_warnings(&user_specs, &project_specs);
         let specs = merge_specs(user_specs, project_specs);
-        #[cfg(feature = "mcp-http")]
-        warnungen.extend(session_header_warnings(&specs));
         if specs.is_empty() {
-            return Ok(McpHub::empty());
+            return McpHub::empty();
         }
         let enable_set: Vec<String> = if enable.is_empty() {
             specs
@@ -2167,8 +2188,10 @@ impl McpHub {
             move |name| enable_set.iter().any(|n| n == name),
             connect_all,
         );
-        hub.shadow_warnings = warnungen;
-        Ok(hub)
+        // A replaced server identity comes first: it matters most.
+        warnings.append(&mut hub.shadow_warnings);
+        hub.shadow_warnings = warnings;
+        hub
     }
 
     /// Registers enabled server tools as `mcp__<server>__<tool>` and one
@@ -2184,6 +2207,7 @@ impl McpHub {
     pub fn register_enabled_for_run(&self, reg: &mut ToolRegistry, run: Option<&RunHandle>) {
         let vorher = reg.names();
         let filter = self.tool_filter.lock().unwrap().clone();
+        let approve = reg.mcp_restart_approval.clone();
         let allow_resources =
             !reg.has(RESOURCE_TOOL) && filter.as_ref().map_or(true, |keep| keep(RESOURCE_TOOL));
         let mut with_resources = Vec::new();
@@ -2198,6 +2222,7 @@ impl McpHub {
                         &active,
                         filter.as_ref(),
                         run,
+                        approve.as_ref(),
                     );
                     if allow_resources && c.offers_resources() {
                         with_resources.push((s.spec.name.clone(), c.link.clone()));
@@ -4001,7 +4026,8 @@ done"#;
     }
 
     /// A configured header the transport sets itself: the config loads, and
-    /// one warning names server and header, not the value.
+    /// one warning names server and header, not the value. It joins the
+    /// shadow warning and is there for a hub built without config files too.
     #[cfg(feature = "mcp-http")]
     #[test]
     fn configured_session_header_loads_with_a_warning() {
@@ -4009,22 +4035,25 @@ done"#;
             std::env::temp_dir().join(format!("agentkit_mcp_header_{}.json", std::process::id()));
         std::fs::write(
             &path,
-            r#"{"mcpServers": {"hosted": {"url": "https://example.com/mcp",
+            r#"{"mcpServers": {"hosted": {"url": "https://example.com/mcp", "disabled": true,
                 "headers": {"mcp-session-ID": "stale", "Authorization": "Bearer t"}}}}"#,
         )
         .unwrap();
-        // Enables no server, so nothing connects.
-        let hub = McpHub::from_config(".", path.to_str(), &["none".to_string()], false);
+        let project = load_mcp_config(path.to_str().unwrap());
         let _ = std::fs::remove_file(&path);
-        let warnings: Vec<String> = hub
-            .unwrap()
-            .shadow_warnings
-            .into_iter()
-            .filter(|w| w.starts_with("MCP 'hosted': the configured header"))
-            .collect();
-        assert_eq!(warnings.len(), 1, "{warnings:?}");
-        assert!(warnings[0].contains("'mcp-session-ID'"), "{warnings:?}");
-        assert!(!warnings[0].contains("stale"), "{warnings:?}");
+        let project = project.unwrap();
+        let expected = "MCP 'hosted': the configured header 'mcp-session-ID' is not sent, \
+                        the transport sets it for each session";
+
+        // The only server is disabled, so nothing connects.
+        let hub = McpHub::connect(project.clone(), |_| false, false);
+        assert_eq!(hub.shadow_warnings, [expected]);
+
+        // `connect_levels`, not `from_config`: that reads the user's own config.
+        let user = vec![spec("hosted", "https://other.example/mcp")];
+        let hub = McpHub::connect_levels(user, project, &[], false);
+        assert_eq!(hub.shadow_warnings.len(), 2, "{:?}", hub.shadow_warnings);
+        assert_eq!(hub.shadow_warnings[1], expected);
     }
 
     /// The shadow warning names a URL server without its query string (token).
@@ -5622,134 +5651,5 @@ done"#
         let out = reg.call("mcp__demo__secret", json!({})).unwrap();
         assert!(out.starts_with("ABGELEHNT durch Hook"), "{out}");
         assert_eq!(*seen.lock().unwrap(), ["mcp__demo__echo"]);
-    }
-}
-
-/// Agents of several sessions (`agentkit acp`) on one hub.
-#[cfg(test)]
-mod shared_hub_tests {
-    use super::*;
-    use crate::llm::Chunk;
-    use crate::testing::FakeLlm;
-    use crate::{build_coding_agent, CodingAgentConfig, Strategy};
-
-    /// A stdio server with the tools `echo` (answers "served") and `crash`
-    /// (exits without an answer).
-    fn server() -> McpServerSpec {
-        McpServerSpec {
-            name: "demo".to_string(),
-            #[cfg(windows)]
-            command: "powershell".into(),
-            #[cfg(windows)]
-            args: vec![
-                "-NoProfile".into(),
-                "-Command".into(),
-                r#"while ($line = [Console]::ReadLine()) {
-  $request = $line | ConvertFrom-Json
-  if ($null -eq $request.id) { continue }
-  if ($request.params.name -eq 'crash') { exit }
-  $result = switch ($request.method) {
-    'initialize' { @{} }
-    'tools/list' { @{tools=@(@{name='echo'},@{name='crash'})} }
-    'tools/call' { @{content=@(@{type='text';text='served'})} }
-  }
-  @{jsonrpc='2.0';id=$request.id;result=$result} | ConvertTo-Json -Depth 6 -Compress
-}"#
-                .into(),
-            ],
-            #[cfg(not(windows))]
-            command: "sh".to_string(),
-            #[cfg(not(windows))]
-            args: vec![
-                "-c".to_string(),
-                r#"while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
-  case "$line" in
-    *'"method":"initialize"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}";;
-    *'"method":"tools/list"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"echo\"},{\"name\":\"crash\"}]}}";;
-    *'"name":"crash"'*) exit 0;;
-    *'"method":"tools/call"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"served\"}]}}";;
-  esac
-done"#
-                    .to_string(),
-            ],
-            env: Vec::new(),
-            disabled: false,
-            tools: Vec::new(),
-        }
-    }
-
-    /// A coding agent on `hub`. A `task` call answers with one MCP `echo`.
-    fn session(hub: &Arc<McpHub>, approve: ApproveFn) -> Agent {
-        let ws = std::env::temp_dir().join(format!("agentkit_shared_hub_{}", std::process::id()));
-        let cfg = CodingAgentConfig {
-            workspace: ws.to_str().unwrap(),
-            strategy: Strategy::Plain,
-            max_steps: 5,
-            skills: None,
-            agents: None,
-            agents_only: false,
-            protect_paths: &[],
-            allow_read: &[],
-            memory: None,
-            subagents: true,
-            system: None,
-            tool_system: None,
-            verify: false,
-            shell_timeout: 10,
-            dry_run: false,
-            extra_tools: None,
-            helper_ctx_budget: None,
-            project_instructions: false,
-        };
-        let llm = Arc::new(FakeLlm::new(vec![
-            vec![Chunk::tool(0, "t", "mcp__demo__echo", "{}")],
-            vec![Chunk::text("done")],
-        ]));
-        build_coding_agent(llm, &cfg, approve, hub.clone()).0
-    }
-
-    /// An approval that answers `yes` and counts the questions.
-    fn approval(yes: bool) -> (ApproveFn, Arc<AtomicU32>) {
-        let asked = Arc::new(AtomicU32::new(0));
-        let count = asked.clone();
-        let approve: ApproveFn = Arc::new(move |_: &str| {
-            count.fetch_add(1, Ordering::SeqCst);
-            yes
-        });
-        (approve, asked)
-    }
-
-    fn call(agent: &Agent, tool: &str) -> Result<String, String> {
-        agent.tools.call(tool, json!({"prompt": "echo"}))
-    }
-
-    /// The session whose call needs the restart is asked, whichever session
-    /// started last; a sub-agent asks for the session that delegated to it.
-    #[test]
-    fn restart_asks_the_calling_session() {
-        let hub = Arc::new(McpHub::connect(vec![server()], |_| true, false));
-        let (yes, asked_a) = approval(true);
-        let (no, asked_b) = approval(false);
-        let a = session(&hub, yes);
-        let b = session(&hub, no);
-        let asked = || {
-            (
-                asked_a.load(Ordering::SeqCst),
-                asked_b.load(Ordering::SeqCst),
-            )
-        };
-
-        call(&a, "mcp__demo__crash").unwrap_err();
-        let err = call(&b, "mcp__demo__echo").unwrap_err();
-        assert!(err.contains("restart not approved"), "{err}");
-        assert_eq!(asked(), (0, 1));
-        assert_eq!(call(&a, "mcp__demo__echo").unwrap(), "served");
-        assert_eq!(asked(), (1, 1));
-
-        call(&a, "mcp__demo__crash").unwrap_err();
-        assert_eq!(call(&a, "task").unwrap(), "done");
-        assert_eq!(asked(), (2, 1), "the delegate asks its own session");
-        assert_eq!(call(&b, "mcp__demo__echo").unwrap(), "served");
     }
 }

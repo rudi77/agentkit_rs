@@ -1163,8 +1163,7 @@ mod lifecycle_tests {
             ("MCP-PROTOCOL-VERSION".to_string(), "1999-01-01".to_string()),
             ("X-Key".to_string(), "k".to_string()),
         ];
-        let first = HttpSession::new(&url, &headers);
-        for session in [first.renewed(), first] {
+        let check = |session: &HttpSession| {
             log.lock().unwrap().clear();
             for method in ["initialize", "tools/list"] {
                 // Only the request matters, not what the mock answers.
@@ -1187,7 +1186,13 @@ mod lifecycle_tests {
                     [some("sess-9"), some("2025-03-26"), some("k")]
                 ]
             );
-        }
+        };
+        let first = HttpSession::new(&url, &headers);
+        check(&first);
+        // Renewed after the first session negotiated its values: the new one
+        // must not start with them.
+        assert!(first.is_expired());
+        check(&first.renewed());
     }
 
     /// The `DELETE` bound covers connecting: an address that never answers
