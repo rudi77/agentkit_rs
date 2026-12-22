@@ -227,6 +227,7 @@ fn basename(path: &str) -> &str {
 /// Zuordnung Datensatz → bundle-relativer Pfad für EINEN Stand. Deterministisch:
 /// derselbe Index ergibt immer dieselben Pfade, weil die Kollisionsauflösung
 /// über `model::id_order` läuft — eine totale, stabile Ordnung.
+#[derive(Clone)]
 pub struct Layout {
     entity_paths: BTreeMap<EntityId, String>,
     episode_paths: BTreeMap<EpisodeId, String>,
@@ -304,6 +305,27 @@ impl Layout {
 
     pub fn episode_path(&self, id: &str) -> Option<&str> {
         self.episode_paths.get(id).map(String::as_str)
+    }
+
+    /// This layout with the names from the time of a quarantine that has ended
+    /// since. A document recorded while its name was reserved got its ID as a
+    /// suffix, and it stays there until the entity is written again. `holds`
+    /// says whether the document at a path belongs to an entity. Only this one
+    /// other name is considered: a document the user has moved or renamed does
+    /// not count as written by the graph.
+    fn with_suffixes(&self, index: &GraphIndex, holds: impl Fn(&str, &str) -> bool) -> Layout {
+        let mut layout = self.clone();
+        for (id, path) in &mut layout.entity_paths {
+            let Some(entity) = index.entity(id) else {
+                continue;
+            };
+            let name = slug(&entity.canonical_name);
+            let suffixed = format!("{}/{name}-{}.md", dir_of(path), lowercase_id(id));
+            if *path != suffixed && !holds(path, id) && holds(&suffixed, id) {
+                *path = suffixed;
+            }
+        }
+        layout
     }
 
     /// Für `doc::render_entity` — Titel und bundle-absoluter Pfad (`/working/…`).
@@ -673,6 +695,12 @@ pub fn commit(
         .filter(|id| !touched_entities.contains(id))
         .collect();
     touched_entities.extend(verdraengt.iter().cloned());
+    // Read before anything is written. Every entity of a scope that this commit
+    // empties is among the touched ones.
+    let layout_disk = layout_old.with_suffixes(previous, |path, id| {
+        touched_entities.contains(id)
+            && read_target(root, &root.join(path)).is_ok_and(|records| holds_entity(&records, id))
+    });
 
     // Every target is read before anything is written ([`read_target`]).
     for id in &touched_episodes {
@@ -743,7 +771,7 @@ pub fn commit(
         let blockiert = |id: &EntityId| {
             let ziel = layout_next.entity_path(id);
             pending.iter().any(|other| {
-                *other != id && ziel.is_some() && layout_old.entity_path(other) == ziel
+                *other != id && ziel.is_some() && layout_disk.entity_path(other) == ziel
             })
         };
         let (wartend, bereit): (Vec<&EntityId>, Vec<&EntityId>) =
@@ -780,7 +808,7 @@ pub fn commit(
         .collect();
     for id in &touched_entities {
         if let (Some(old_path), Some(new_path)) =
-            (layout_old.entity_path(id), layout_next.entity_path(id))
+            (layout_disk.entity_path(id), layout_next.entity_path(id))
         {
             if old_path != new_path && !belegt.contains(old_path) {
                 let full = root.join(old_path);
@@ -802,7 +830,7 @@ pub fn commit(
         &touched_episodes,
     );
     write_indexes(root, next, &layout_next, Some(&refresh))?;
-    remove_stale_indexes(root, previous, &layout_old, &layout_next)
+    remove_stale_indexes(root, previous, [&layout_old, &layout_disk], &layout_next)
 }
 
 /// Rewrites the whole bundle from `index` and removes orphaned graph documents.
@@ -817,6 +845,15 @@ pub fn rewrite(root: &Path, previous: &GraphIndex, index: &GraphIndex) -> Result
     let reserved = reserved_paths(root);
     let layout = Layout::with_reserved(index, &reserved);
     let orphans = find_orphans(root, &layout)?;
+    let layout_old = Layout::with_reserved(previous, &reserved);
+    // All documents of a scope that goes are orphans.
+    let owners: HashMap<&str, &str> = orphans
+        .iter()
+        .filter_map(|orphan| Some((orphan.rel.as_str(), orphan.entity.as_deref()?)))
+        .collect();
+    let layout_disk = layout_old.with_suffixes(previous, |path, id| {
+        owners.get(path).is_some_and(|o| *o == id)
+    });
 
     let mut entity_ids: Vec<&EntityId> = layout.entity_paths.keys().collect();
     entity_ids.sort_by_key(|id| id_order(id));
@@ -831,12 +868,11 @@ pub fn rewrite(root: &Path, previous: &GraphIndex, index: &GraphIndex) -> Result
     }
 
     write_indexes(root, index, &layout, None)?;
-    for path in orphans {
-        std::fs::remove_file(&path)
+    for Orphan { path, .. } in &orphans {
+        std::fs::remove_file(path)
             .map_err(|e| GraphError::Io(format!("{}: {e}", path.display())))?;
     }
-    let layout_old = Layout::with_reserved(previous, &reserved);
-    remove_stale_indexes(root, previous, &layout_old, &layout)
+    remove_stale_indexes(root, previous, [&layout_old, &layout_disk], &layout)
 }
 
 fn refresh_dirs(
@@ -940,13 +976,22 @@ fn write_episode_doc(
     write_file_atomic(&root.join(path), &text)
 }
 
+/// A graph document that a rewrite removes.
+struct Orphan {
+    path: std::path::PathBuf,
+    /// `path` relative to the bundle, with `/`, as in a [`Layout`].
+    rel: String,
+    /// The entity it describes; `None` for an episode.
+    entity: Option<EntityId>,
+}
+
 /// The graph documents that the layout no longer contains. Runs before a rewrite
 /// changes anything and fails when the rewrite could not be complete:
 ///
 /// - A document that cannot be read may contain a record that is being deleted.
 ///   Skipping it would bring the record back later.
 /// - A file without graph records at the path of a document is the user's own.
-fn find_orphans(root: &Path, layout: &Layout) -> Result<Vec<std::path::PathBuf>, GraphError> {
+fn find_orphans(root: &Path, layout: &Layout) -> Result<Vec<Orphan>, GraphError> {
     let expected: HashSet<&str> = layout
         .entity_paths
         .values()
@@ -971,7 +1016,15 @@ fn find_orphans(root: &Path, layout: &Layout) -> Result<Vec<std::path::PathBuf>,
             .to_string_lossy()
             .replace('\\', "/");
         if !expected.contains(rel.as_str()) {
-            orphans.push(path);
+            let entity = records.into_iter().find_map(|op| match op {
+                GraphOp::Entity(e) => Some(e.id),
+                _ => None,
+            });
+            orphans.push(Orphan {
+                path,
+                rel: rel.clone(),
+                entity,
+            });
         }
         documents.insert(rel);
     }
@@ -1026,18 +1079,24 @@ fn foreign_file(path: &Path) -> GraphError {
 /// `previous` and `next`; otherwise they would keep listing removed records.
 ///
 /// A file goes only when it is what this module wrote for `previous`. Anything
-/// else is the user's work and stays.
+/// else is the user's work and stays. `layouts_old` are the possible names of
+/// the previous documents ([`Layout::with_suffixes`]): the index was written
+/// either during a quarantine or after it.
 fn remove_stale_indexes(
     root: &Path,
     previous: &GraphIndex,
-    layout_old: &Layout,
+    layouts_old: [&Layout; 2],
     layout_next: &Layout,
 ) -> Result<(), GraphError> {
+    // The layouts differ only in the file names of entities.
+    let layout_old = layouts_old[0];
     for dir in target_dirs(layout_old).difference(&target_dirs(layout_next)) {
-        let entities = entities_in_dir(previous, layout_old, dir);
         let has_episodes = !episodes_in_dir(previous, layout_old, dir).is_empty();
-        let written = render_target_index(dir, &entities, has_episodes);
-        remove_if_unchanged(&root.join(dir).join("index.md"), &written, false)?;
+        for layout in layouts_old {
+            let entities = entities_in_dir(previous, layout, dir);
+            let written = render_target_index(dir, &entities, has_episodes);
+            remove_if_unchanged(&root.join(dir).join("index.md"), &written, false)?;
+        }
     }
     for dir in episode_scopes(layout_old).difference(&episode_scopes(layout_next)) {
         let episodes = episodes_in_dir(previous, layout_old, dir);
