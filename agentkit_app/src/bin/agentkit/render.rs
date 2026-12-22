@@ -360,11 +360,7 @@ impl Renderer {
             }
             EventData::Error { name, error } => {
                 self.end_stream();
-                let n = name.as_deref().unwrap_or("?");
-                self.put(&format!(
-                    "{tag}{}✖ Fehler in {n}: {error}{}",
-                    p.red, p.reset
-                ));
+                self.put(&self.error_line(name.as_deref(), error, &tag));
             }
             EventData::Cancelled { where_ } => {
                 self.end_stream();
