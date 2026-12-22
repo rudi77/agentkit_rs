@@ -37,7 +37,12 @@ fn headless_runs_without_a_provider_exit_3() {
         assert_eq!(o.status.code(), Some(3), "{args:?}: {}", stderr(&o));
         assert!(o.stdout.is_empty(), "{args:?}");
         let err = stderr(&o);
-        for text in [MISSING, "azure", "anthropic", "config init", "--demo"] {
+        let details: &[&str] = if cfg!(feature = "openai") {
+            &["azure", "anthropic", "config init"]
+        } else {
+            &["without the feature `openai`"]
+        };
+        for text in [&[MISSING, "--demo"], details].concat() {
             assert!(err.contains(text), "{args:?}: {err}");
         }
     }
