@@ -268,9 +268,15 @@ frontmatter) makes `load` fail with its path, so nothing is silently dropped fro
 graph. `doctor` lists every such document, not just the first. `doctor --repair` is the
 opt-in way out: after one question that names the files, it renames each to
 `<name>.md.broken` (`.broken.2`, … if that name exists) under the commit lock. Nothing is
-deleted, and renaming a file back undoes it. The entities and claims of a quarantined
-document leave the graph, so `doctor` may then report claims that point at missing
-entities.
+deleted, and renaming a file back (once it is readable again) undoes it: its path and
+its IDs stay reserved, and so does every ID another record still refers to, so no new
+record takes them over. The IDs come from the file name and from the frontmatter, or
+from the whole file if the frontmatter has no clean end; a file damaged beyond that
+cannot reserve its IDs. Rename files back while no other session has the graph open: a
+session that has already loaded it does not know the restored document yet. Deleting the
+`.broken` file gives its path and IDs free unless something refers to them. The entities
+and claims of a quarantined document leave the graph, so `doctor` may then report claims
+that point at missing entities.
 
 `graph_retract` setzt einen Claim auf `retracted` und hält am Datensatz fest, wer ihn
 wann und warum zurückgezogen hat. Er bleibt, wo er ist, und über `graph_evidence`
