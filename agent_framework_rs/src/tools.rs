@@ -75,6 +75,13 @@ pub struct ToolRegistry {
     /// The hub can serve several workspaces. Each registry keeps its own
     /// policy for MCP tools added later, including after a live toggle.
     pub(crate) workspace_hooks: Option<crate::WorkspaceHooks>,
+    /// Asked before a call of an MCP tool the hub adds to this registry
+    /// starts a dead server again. Per registry for the same reason as the
+    /// hooks: the hub is shared. `None`: the approval set on the hub decides.
+    pub(crate) mcp_restart_approval: Option<crate::ApproveFn>,
+    /// Gets the results of MCP tools added to this registry. Per registry
+    /// like the approval. Empty: the listener set on the hub gets them.
+    pub(crate) mcp_result_listener: crate::mcp::AgentListener,
     /// Tools whose calls run in call order (see [`ToolRegistry::declare_sequential`]).
     sequential: HashSet<String>,
     pub(crate) dry_run: bool,
@@ -239,6 +246,8 @@ impl ToolRegistry {
             effects: self.effects.clone(),
             verification: self.verification.clone(),
             workspace_hooks: self.workspace_hooks.clone(),
+            mcp_restart_approval: self.mcp_restart_approval.clone(),
+            mcp_result_listener: self.mcp_result_listener.clone(),
             sequential: self.sequential.clone(),
             dry_run: true,
             skill_dirs: self.skill_dirs.clone(),

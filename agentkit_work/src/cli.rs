@@ -2,10 +2,9 @@
 //!
 //! Analog zu `agentkit::cli` fürs Haupt-CLI: die Logik liegt komplett hier,
 //! damit `agentkit_app` (Schritt 7) nur noch Argumente durchreicht und ein
-//! dünnes Wiring-Crate bleibt. Argument-Parsing ist handgeschrieben, im
-//! selben Stil wie `Args::parse` in `agentkit_app/src/bin/agentkit/args.rs`:
-//! `--flag=wert` wird in zwei Tokens aufgespalten, danach ein einfacher
-//! Werte-/Schalter-/Positionsargument-Scan je Unterkommando.
+//! dünnes Wiring-Crate bleibt. Argument parsing is written by hand, in the
+//! style of `Args::parse` in `agentkit_app/src/bin/agentkit/args.rs`: one scan
+//! per subcommand over values, switches and positionals (`parse_flags`).
 //!
 //! Stream-Kontrakt (bindend, siehe `agent_framework_rs/CLAUDE.md` §„The
 //! executable as a Unix filter"): **stdout** trägt bei `--format json` GENAU
@@ -137,17 +136,16 @@ pub fn dispatch_with_io(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> ExitCode {
-    let norm = normalize(argv);
-    if norm.is_empty() {
+    if argv.is_empty() {
         let _ = writeln!(err, "[FEHLER] Kein Unterkommando angegeben.\n{HELP_TEXT}");
         return ExitCode::GeneralError;
     }
-    if norm[0] == "-h" || norm[0] == "--help" {
+    if argv[0] == "-h" || argv[0] == "--help" {
         let _ = write!(out, "{HELP_TEXT}");
         return ExitCode::Success;
     }
-    let rest = &norm[1..];
-    match norm[0].as_str() {
+    let rest = &argv[1..];
+    match argv[0].as_str() {
         "create" => cmd_create(rest, out, err),
         "list" => cmd_list(rest, out, err),
         // 'resume' ist ein Alias von 'run' — 'run' erholt sich ohnehin immer
@@ -437,24 +435,6 @@ Unterkommandos:
 
 // ---------------------------------------------------------------- Parsing
 
-/// Bereitet `argv` fürs Parsen vor: `--flag=wert` wird zu den zwei Tokens
-/// `--flag`, `wert` (nur Lang-Optionen) — dasselbe Muster wie
-/// `normalize_args` im Haupt-Binary.
-fn normalize(argv: &[String]) -> Vec<String> {
-    let mut out = Vec::with_capacity(argv.len());
-    for a in argv {
-        if a.starts_with("--") && a.len() > 2 {
-            if let Some((k, v)) = a.split_once('=') {
-                out.push(k.to_string());
-                out.push(v.to_string());
-                continue;
-            }
-        }
-        out.push(a.clone());
-    }
-    out
-}
-
 /// Ergebnis eines handgeschriebenen Flag-Scans: Werte-Flags (`--flag WERT`),
 /// Schalter (alles andere, das mit `-` beginnt) und Positionsargumente.
 ///
@@ -484,6 +464,47 @@ impl Flags {
     }
 }
 
+/// Every option of the work CLI that takes a value, over all subcommands. A
+/// name takes a value either everywhere or nowhere.
+const VALUE_OPTIONS: &[&str] = &[
+    "-p",
+    "--project",
+    "-w",
+    "--workspace",
+    "--dir",
+    "--format",
+    "--title",
+    "--objective",
+    "--description",
+    "--criterion",
+    "--items",
+    "--verify-command",
+    "--reason",
+    "--extra-attempts",
+    "--interval",
+    "--tail",
+    "--provider",
+    "--strategy",
+    "--mode",
+    "--parallel",
+    "--retry-backoff",
+    "--max-wall-time",
+    "--max-items",
+    "--max-attempts",
+    "--max-steps",
+    "--max-parallel",
+    "--max-tokens",
+    "--max-model-calls",
+    "--max-tool-calls",
+];
+
+/// Does the work option `name` take a value? For a frontend that removes its
+/// own flags from the arguments before [`dispatch`]: it must leave the value
+/// of a work option alone, even one that reads like a frontend flag.
+pub fn takes_value(name: &str) -> bool {
+    VALUE_OPTIONS.contains(&name)
+}
+
 /// Parst `args` gegen die für GENAU DIESES Unterkommando erlaubten Werte-
 /// und Schalter-Flags. Jedes Token, das mit `-` beginnt und weder ein
 /// bekannter Werte- noch ein bekannter Schalter-Flag ist, ist ein Fehler
@@ -497,12 +518,20 @@ impl Flags {
 /// `--` beendet die Options-Erkennung (GNU/POSIX): alles danach ist
 /// Positionsargument, auch wenn es mit `-` beginnt — dieselbe Konvention wie
 /// bei `normalize_args` im Haupt-Binary.
+///
+/// A value is the next token or attached with `=` (long options only). This
+/// is the only place that splits a token: a value is never looked at again,
+/// or `--dir '--system=--yes'` would switch the approval off (#390).
 fn parse_flags(
     cmd: &str,
     args: &[String],
     value_flags: &[&str],
     switch_flags: &[&str],
 ) -> Result<Flags, String> {
+    debug_assert!(
+        value_flags.iter().all(|f| takes_value(f)) && !switch_flags.iter().any(|f| takes_value(f)),
+        "VALUE_OPTIONS does not match the options of 'work {cmd}'"
+    );
     let mut values = HashMap::new();
     let mut all_values: HashMap<String, Vec<String>> = HashMap::new();
     let mut switches = HashSet::new();
@@ -518,29 +547,37 @@ fn parse_flags(
             literal = true;
             continue;
         }
-        if value_flags.contains(&a.as_str()) {
+        let (name, attached) = match a.split_once('=') {
+            Some((name, v)) if name.len() > 2 && name.starts_with("--") => (name, Some(v)),
+            _ => (a.as_str(), None),
+        };
+        if value_flags.contains(&name) {
             // A missing value must never swallow cleanup's --dry-run switch,
             // even if a repeated option would overwrite the bogus value.
-            let Some(v) = it
-                .next()
+            let Some(v) = attached
+                .or_else(|| it.next().map(String::as_str))
                 .filter(|v| cmd != "cleanup" || (!v.trim().is_empty() && !v.starts_with('-')))
             else {
-                return Err(format!("Missing value for '{a}' in 'work {cmd}'."));
+                return Err(format!("Missing value for '{name}' in 'work {cmd}'."));
             };
             if cmd == "cleanup"
-                && a == "--format"
+                && name == "--format"
                 && !v.eq_ignore_ascii_case("json")
                 && !v.eq_ignore_ascii_case("text")
             {
                 return Err("Expected 'json' or 'text' for 'work cleanup --format'.".into());
             }
-            values.insert(a.clone(), v.clone());
-            all_values.entry(a.clone()).or_default().push(v.clone());
-        } else if switch_flags.contains(&a.as_str()) {
-            switches.insert(a.clone());
+            values.insert(name.to_string(), v.to_string());
+            all_values
+                .entry(name.to_string())
+                .or_default()
+                .push(v.to_string());
+        } else if switch_flags.contains(&name) {
+            switches.insert(name.to_string());
+            positionals.extend(attached.map(str::to_string));
         } else if a.starts_with('-') && a.len() > 1 {
             return Err(format!(
-                "unbekanntes Flag '{a}' bei 'work {cmd}' — siehe 'agentkit work --help'."
+                "unbekanntes Flag '{name}' bei 'work {cmd}' — siehe 'agentkit work --help'."
             ));
         } else {
             positionals.push(a.clone());
@@ -694,12 +731,24 @@ fn warn_workspace_mismatch(
     }
 }
 
+/// The directory of a project named on the command line. Every subcommand that
+/// takes a project ID joins it here and nowhere else: `../x` or an absolute
+/// path must not lead out of the work root. The IDs of `create`
+/// ([`unique_project_id`]) are slugs, so the check accepts all of them.
+fn project_dir(root: &Path, project_id: &str, err: &mut dyn Write) -> Option<PathBuf> {
+    if slug(project_id) != project_id {
+        let _ = writeln!(err, "[ERROR] Invalid project ID '{project_id}'.");
+        return None;
+    }
+    Some(root.join(project_id))
+}
+
 /// Öffnet ein vorhandenes Projekt oder meldet den Fehler — gemeinsamer Kern
 /// von `status`/`items`/`pause`/`retry` (nicht `run`, das braucht einen
 /// `Arc<WorkStore>`, und nicht `events`, das das Journal ohne Store liest,
 /// siehe `cmd_events`-Doku).
 fn open_project(root: &Path, project_id: &str, err: &mut dyn Write) -> Option<WorkStore> {
-    let dir = root.join(project_id);
+    let dir = project_dir(root, project_id, err)?;
     if !dir.exists() {
         let _ = writeln!(
             err,
@@ -724,7 +773,7 @@ fn open_project(root: &Path, project_id: &str, err: &mut dyn Write) -> Option<Wo
 /// sie schreiben (journalen ein Ereignis) und brauchen dafür weiterhin den
 /// exklusiven `WorkStore`.
 fn open_project_read_only(root: &Path, project_id: &str, err: &mut dyn Write) -> Option<WorkState> {
-    let dir = root.join(project_id);
+    let dir = project_dir(root, project_id, err)?;
     if !dir.exists() {
         let _ = writeln!(
             err,
@@ -1780,7 +1829,9 @@ fn cmd_run(
     }
 
     let root = work_root(&locate_workspace, dir_override.as_deref());
-    let dir = root.join(&project_id);
+    let Some(dir) = project_dir(&root, &project_id, err) else {
+        return ExitCode::GeneralError;
+    };
     if !dir.exists() {
         let _ = writeln!(
             err,
@@ -2887,7 +2938,9 @@ fn cmd_events(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Exit
         }
     };
     let root = work_root(&workspace, dir_override.as_deref());
-    let dir = root.join(&project_id);
+    let Some(dir) = project_dir(&root, &project_id, err) else {
+        return ExitCode::GeneralError;
+    };
     if !dir.exists() {
         let _ = writeln!(
             err,
@@ -3306,7 +3359,9 @@ fn cmd_watch(
         }
     };
     let root = work_root(&workspace, dir_override.as_deref());
-    let dir = root.join(&project_id);
+    let Some(dir) = project_dir(&root, &project_id, err) else {
+        return ExitCode::GeneralError;
+    };
     if !dir.exists() {
         let _ = writeln!(
             err,
@@ -3435,7 +3490,9 @@ fn open_project_or_request(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<WorkStore, ExitCode> {
-    let dir = root.join(project_id);
+    let Some(dir) = project_dir(root, project_id, err) else {
+        return Err(ExitCode::GeneralError);
+    };
     if !dir.exists() {
         let _ = writeln!(
             err,
@@ -3617,12 +3674,11 @@ fn cmd_cleanup(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Exi
         );
         return ExitCode::GeneralError;
     };
-    if slug(project_id) != *project_id {
-        let _ = writeln!(err, "[ERROR] Invalid project ID '{project_id}'.");
-        return ExitCode::GeneralError;
-    }
     let workspace = workspace_of(&flags);
     let root = work_root(&workspace, dir_override_of(&flags).as_deref());
+    let Some(project_dir) = project_dir(&root, project_id, err) else {
+        return ExitCode::GeneralError;
+    };
     let dry_run = flags.has(&["--dry-run"]);
     // Keep the writer lock through deletion. A preview must not repair or
     // compact the journal, even if it is the first reader after a crash.
@@ -3640,7 +3696,6 @@ fn cmd_cleanup(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Exi
         store.snapshot()
     };
     let mut skipped = BTreeMap::new();
-    let project_dir = root.join(project_id);
     let (base, branches) =
         match cleanup_candidates(&state, project_id, &workspace, &project_dir, &mut skipped) {
             Ok(plan) => plan,
@@ -4021,7 +4076,9 @@ fn cmd_migrate(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Exi
         return ExitCode::GeneralError;
     };
     let root = work_root(&workspace_of(&flags), dir_override_of(&flags).as_deref());
-    let dir = root.join(project_id);
+    let Some(dir) = project_dir(&root, project_id, err) else {
+        return ExitCode::GeneralError;
+    };
     if !dir.join(JOURNAL_FILE).is_file() {
         let _ = writeln!(
             err,

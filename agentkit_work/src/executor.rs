@@ -10,9 +10,9 @@ use std::fmt::Write as _;
 use std::sync::Arc;
 
 use agentkit::{
-    build_coding_agent, builtin_roles, run_with_strategy, Agent, AgentEvent, ApproveFn, Cancel,
-    CodingAgentConfig, EventBus, ExtraToolCtx, ExtraTools, Llm, McpHub, RunHandle, RunStrategy,
-    Strategy, ToolRegistry,
+    build_coding_agent, builtin_roles, run_with_strategy, Agent, AgentEvent, ApprovalRequest,
+    ApproveFn, Cancel, CodingAgentConfig, EventBus, ExtraToolCtx, ExtraTools, Llm, McpHub,
+    RunHandle, RunStrategy, Strategy, ToolRegistry,
 };
 
 use crate::error::WorkError;
@@ -867,7 +867,7 @@ impl AgentExecutor for CodingAgentExecutor {
         if self.dry_run {
             return Err("--dry-run".to_string());
         }
-        if (self.approve)(command) {
+        if ApprovalRequest::new("work_check", command).ask(&self.approve, command) {
             Ok(())
         } else {
             Err("Freigabe abgelehnt".to_string())
