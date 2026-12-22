@@ -112,6 +112,11 @@ fn print_line(out: &mut dyn Write, line: &str) -> Result<(), String> {
     writeln!(out, "{}", escape_controls(line)).map_err(io)
 }
 
+/// The error for an ID that nothing in the graph has.
+fn missing(kind: &str, id: &str) -> String {
+    escape_controls(&format!("no {kind} '{}'", id.trim()))
+}
+
 fn user_dir<'a>(cli: &'a GraphCli) -> Result<&'a PathBuf, String> {
     cli.user_dir.as_ref().ok_or_else(|| {
         "kein Konfigurationsverzeichnis — es gibt keinen Ort für das Benutzer-Wissen".to_string()
@@ -218,29 +223,27 @@ fn list(cli: &GraphCli, user: bool, all: bool, out: &mut dyn Write) -> Result<()
 fn show(id: &str, cli: &GraphCli, out: &mut dyn Write) -> Result<(), String> {
     let (store, local) = store_for(cli, id)?;
     let index = store.snapshot();
-    let claim = index
-        .claim(local)
-        .ok_or_else(|| format!("Aussage '{}' gibt es nicht", id.trim()))?;
+    let claim = index.claim(local).ok_or_else(|| missing("claim", id))?;
     let prefix = prefix_of(id);
     print_line(out, &claim_line(&index, claim, prefix))?;
-    print_line(out, &format!("  erzeugt von {}", claim.created_by))?;
+    print_line(out, &format!("  created by {}", claim.created_by))?;
     if let Some(from) = &claim.promoted_from {
-        print_line(out, &format!("  befördert aus {from}"))?;
+        print_line(out, &format!("  promoted from {from}"))?;
     }
     for v in &claim.verified {
         print_line(out, &format!("  bestätigt von {}", v.by))?;
     }
     if let Some(newer) = &claim.superseded_by {
-        print_line(out, &format!("  ersetzt durch {prefix}{newer}"))?;
+        print_line(out, &format!("  superseded by {prefix}{newer}"))?;
     }
     if let Some(r) = &claim.retracted {
-        print_line(out, &format!("  zurückgezogen von {}: {}", r.by, r.reason))?;
+        print_line(out, &format!("  retracted by {}: {}", r.by, r.reason))?;
     }
     for source in claim.source_ids.iter().filter_map(|s| index.source(s)) {
         print_line(
             out,
             &format!(
-                "  Quelle {prefix}{} ({}{}): {}",
+                "  Source {prefix}{} ({}{}): {}",
                 source.id,
                 source.source_type,
                 source
@@ -273,7 +276,7 @@ fn forget(id: &str, dry_run: bool, cli: &mut GraphCli, out: &mut dyn Write) -> R
     let index = store.snapshot();
     let is_claim = index.claim(local).is_some();
     if !is_claim && index.entity(local).is_none() {
-        return Err(format!("no claim or entity '{}'", id.trim()));
+        return Err(missing("claim or entity", id));
     }
     let edit = |index: &GraphIndex, revision: GraphRevision| {
         if is_claim {
@@ -307,7 +310,7 @@ fn forget(id: &str, dry_run: bool, cli: &mut GraphCli, out: &mut dyn Write) -> R
             Ok(next)
         })
         .map_err(graph_error)?;
-    writeln!(out, "Deleted: {}.", id.trim()).map_err(io)
+    print_line(out, &format!("Deleted: {}.", id.trim()))
 }
 
 /// The IDs of the records that an edit removes from an index.
@@ -403,7 +406,7 @@ fn escape_controls(text: &str) -> String {
 
 fn merge(from: &str, into: &str, cli: &mut GraphCli, out: &mut dyn Write) -> Result<(), String> {
     if prefix_of(from) != prefix_of(into) {
-        return Err("beide Entities müssen im selben Bundle liegen".to_string());
+        return Err("both entities must be in the same bundle".to_string());
     }
     let (store, from_local) = store_for(cli, from)?;
     let into_local = into.trim().trim_start_matches(USER_PREFIX);
@@ -412,39 +415,39 @@ fn merge(from: &str, into: &str, cli: &mut GraphCli, out: &mut dyn Write) -> Res
         index
             .entity(id)
             .map(|e| e.canonical_name.clone())
-            .ok_or_else(|| format!("Entity '{id}' gibt es nicht"))
+            .ok_or_else(|| missing("entity", id))
     };
-    let frage = format!(
-        "'{}' ({}) in '{}' ({}) zusammenführen? Alle Aussagen über die erste gelten danach der zweiten.",
+    let question = format!(
+        "Merge '{}' ({}) into '{}' ({})? All claims about the first then apply to the second.",
         name(from_local)?,
         from.trim(),
         name(into_local)?,
         into.trim()
     );
-    ask(cli, &escape_controls(&frage))?;
+    ask(cli, &escape_controls(&question))?;
     store
         .rewrite(|index, revision| {
             crate::maintain::merge_entities(index, from_local, into_local, revision)
         })
         .map_err(graph_error)?;
-    writeln!(out, "Zusammengeführt: {} → {}.", from.trim(), into.trim()).map_err(io)
+    print_line(out, &format!("Merged: {} → {}.", from.trim(), into.trim()))
 }
 
 fn rename(id: &str, name: &str, cli: &mut GraphCli, out: &mut dyn Write) -> Result<(), String> {
     let (store, local) = store_for(cli, id)?;
-    let alt = store
+    let old = store
         .snapshot()
         .entity(local)
         .map(|e| e.canonical_name.clone())
-        .ok_or_else(|| format!("Entity '{}' gibt es nicht", id.trim()))?;
+        .ok_or_else(|| missing("entity", id))?;
     ask(
         cli,
-        &escape_controls(&format!("'{alt}' ({}) in '{name}' umbenennen?", id.trim())),
+        &escape_controls(&format!("Rename '{old}' ({}) to '{name}'?", id.trim())),
     )?;
     store
         .rewrite(|index, revision| crate::maintain::rename_entity(index, local, name, revision))
         .map_err(graph_error)?;
-    print_line(out, &format!("Umbenannt: '{alt}' → '{name}'."))
+    print_line(out, &format!("Renamed: '{old}' → '{name}'."))
 }
 
 /// Bestätigt das Projekt-Bundle als eigenes — der ausdrückliche Weg für alle,
@@ -649,17 +652,19 @@ fn promote_to_user(id: &str, cli: &mut GraphCli, out: &mut dyn Write) -> Result<
         .evidence(id)
         .filter(|_| !id.trim().starts_with(USER_PREFIX))
         .ok_or_else(|| {
-            format!(
-                "Aussage '{}' gibt es im Projektwissen von {} nicht",
-                id.trim(),
-                cli.project_dir.display()
+            missing(
+                &format!(
+                    "claim in the project knowledge of {}:",
+                    cli.project_dir.display()
+                ),
+                id,
             )
         })?;
 
     // The human sees WHAT they approve, including the evidence that goes along.
     // Escaped per field: the line breaks of the question itself are real.
-    let mut frage = format!(
-        "({}) --[{}]--> ({})\n  Status: {} | Vertrauen: {:.2}\n",
+    let mut question = format!(
+        "({}) --[{}]--> ({})\n  Status: {} | Confidence: {:.2}\n",
         escape_controls(&export.subject.canonical_name),
         escape_controls(&export.claim.predicate),
         escape_controls(&export.object.canonical_name),
@@ -667,32 +672,32 @@ fn promote_to_user(id: &str, cli: &mut GraphCli, out: &mut dyn Write) -> Result<
         export.claim.confidence
     );
     for source in export.sources.iter().filter(|s| s.is_foreign()) {
-        frage.push_str(&format!(
-            "  Quelle {} ({}): {}\n",
+        question.push_str(&format!(
+            "  Source {} ({}): {}\n",
             escape_controls(&source.id),
             escape_controls(&source.source_type),
             escape_controls(source.excerpt.as_deref().unwrap_or("—"))
         ));
     }
-    frage.push_str(
-        "Diese Aussage ins Benutzer-Wissen übernehmen? Sie ist danach in JEDEM Projekt sichtbar.",
-    );
-    if !(cli.confirm)(&frage) {
-        return Err("nicht freigegeben — nichts geändert".to_string());
+    question
+        .push_str("Copy this claim into the user knowledge? It is then visible in EVERY project.");
+    if !(cli.confirm)(&question) {
+        return Err("not approved, nothing changed".to_string());
     }
 
     let receipt = fed
         .promote_to_user(id, cli.human.clone())
         .map_err(graph_error)?;
-    writeln!(
+    print_line(
         out,
-        "Übernommen als {USER_PREFIX}{}{}.",
-        receipt.claim_id.unwrap_or_default(),
-        if receipt.deduplicated {
-            " (war schon da — die Freigabe ist als weitere Bestätigung vermerkt)"
-        } else {
-            ""
-        }
+        &format!(
+            "Copied as {USER_PREFIX}{}{}.",
+            receipt.claim_id.unwrap_or_default(),
+            if receipt.deduplicated {
+                " (already there; the approval is recorded as another confirmation)"
+            } else {
+                ""
+            }
+        ),
     )
-    .map_err(io)
 }

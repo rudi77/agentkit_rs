@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use agentkit_graph::cli::{dispatch, GraphCli};
-use agentkit_graph::model::Actor;
+use agentkit_graph::model::{Actor, GraphScope};
 use agentkit_graph::store::GraphStore;
 use agentkit_graph::{
     trust, ClaimDraft, ClaimStatus, GraphAccess, GraphWriteCommand, SourceDraft, BUNDLE_INDEX,
@@ -709,4 +709,47 @@ fn forget_keeps_foreign_markdown_in_the_bundle() {
     for (path, text) in &notes {
         assert_eq!(std::fs::read_to_string(path).unwrap(), *text);
     }
+}
+
+#[test]
+fn errors_show_control_characters_of_an_id_escaped() {
+    let u = Umgebung::neu("id_escape");
+    lerne(&u.projekt(), "Deploy", "needs", "VPN");
+    let id = "C-9\u{1b}[2K\u{202e}";
+    for args in [
+        &["show", id][..],
+        &["forget", id],
+        &["merge", id, "E-1"],
+        &["rename", id, "Name"],
+        &["promote", "--user", id],
+    ] {
+        let error = u.graph(args, true).0.unwrap_err();
+        assert!(!error.contains(['\u{1b}', '\u{202e}']), "{error:?}");
+        assert!(error.contains("C-9\\u{1b}[2K\\u{202e}"), "{error}");
+    }
+}
+
+/// An imported claim keeps the ID that its document names, and the receipt of a
+/// promotion that finds it already there repeats that ID.
+#[test]
+fn a_promotion_receipt_shows_an_imported_id_escaped() {
+    let u = Umgebung::neu("receipt_escape");
+    let claim = lerne(&u.projekt(), "Deploy", "needs", "VPN");
+    u.ok(&["promote", "--user", &claim]);
+    let scope = GraphScope::user();
+    let document = u
+        .benutzer()
+        .join(format!("canonical/{}-{}/deploy.md", scope.kind, scope.id));
+    let text = std::fs::read_to_string(&document).unwrap();
+    assert!(text.contains("id: C-1\n"), "{text}");
+    std::fs::write(
+        &document,
+        text.replace("id: C-1\n", "id: \"C-1\\u001b[2K\"\n"),
+    )
+    .unwrap();
+
+    let receipt = u.ok(&["promote", "--user", &claim]);
+    assert!(receipt.contains("already there"), "{receipt:?}");
+    assert!(receipt.contains("\\u{1b}[2K"), "{receipt:?}");
+    assert!(!receipt.contains('\u{1b}'), "{receipt:?}");
 }
