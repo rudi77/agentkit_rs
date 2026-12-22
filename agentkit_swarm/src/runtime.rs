@@ -176,10 +176,12 @@ impl SwarmBuilder {
         self
     }
 
-    /// Wie lange der Schwarm untätig sein darf, bevor `join()` mit
-    /// [`CompletionReason::Idle`] endet. Das ist der Hänge-Schutz; ihn auf sehr
-    /// große Werte zu setzen heißt, sich auf Konsens, Budget oder den
-    /// Stop-Knopf zu verlassen.
+    /// How long the swarm may be inactive before `join()` ends with
+    /// [`CompletionReason::Idle`], or with [`CompletionReason::Consensus`] if
+    /// a proposal has its quorum by then (the rest of the
+    /// [`vote_window`](Self::vote_window) is skipped). This is the protection
+    /// against a hanging swarm; a very large value means relying on consensus,
+    /// the budgets or a stop by the user.
     pub fn max_idle(mut self, limit: Duration) -> Self {
         self.max_idle = limit;
         self
@@ -602,14 +604,16 @@ impl SwarmHandle {
         }
     }
 
-    /// At a usage limit: a proposal that has its quorum wins, without the rest
-    /// of the vote window. The step that reaches the limit is often the one
-    /// that proposes or votes, and the result would be lost.
+    /// Before a usage limit, the message limit or the idle limit ends the
+    /// swarm: a proposal that has its quorum wins, without the rest of the vote
+    /// window. Otherwise the result would be lost. The step that reaches a
+    /// usage limit is often the one that proposes or votes; at the other two
+    /// nothing is in progress, so no further vote can come.
     ///
     /// Freezing the votes takes no time, so the members are stopped at once
     /// and nothing is spent while the completion actor decides. It has
     /// published a consensus once it ends.
-    fn decide_at_usage_limit(&mut self, tally: &mut Tally) -> Option<CompletionReason> {
+    fn decide_now(&mut self, tally: &mut Tally) -> Option<CompletionReason> {
         let _ = self.cutoff.set(self.msg_seq.load(Ordering::SeqCst));
         self.completed.store(true, Ordering::SeqCst);
         self.stop_members();
@@ -632,7 +636,7 @@ impl SwarmHandle {
         let reason = loop {
             if let Some(reason) = self.interruption(cancel) {
                 if reason.is_usage_limit() {
-                    let consensus = self.decide_at_usage_limit(&mut tally);
+                    let consensus = self.decide_now(&mut tally);
                     if consensus.is_some() {
                         break consensus;
                     }
@@ -652,21 +656,26 @@ impl SwarmHandle {
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {
-                    // Erschöpftes Nachrichtenbudget beendet den Schwarm erst, wenn
-                    // nichts Zugestelltes mehr aussteht: bis dahin dürfen die
-                    // Mitglieder ihre Turns zu Ende bringen und (budgetfrei)
-                    // vorschlagen und abstimmen. Bewusst NUR im Timeout-Zweig —
-                    // hier ist die Event-Queue nachweislich leer, `offen` also
-                    // aktuell und nicht bloß noch nicht eingelesen.
-                    if self.budget.exhausted() && tally.offen <= 0 {
-                        break Some(CompletionReason::MessageLimitReached);
-                    }
-                    // Leerlauf: nichts in Arbeit UND seit `max_idle` kein Event.
-                    // `offen <= 0` ist der entscheidende Teil — ein Mitglied im
-                    // LLM-Stream erzeugt keine Schwarm-Events, wäre also ohne
-                    // diese Bedingung fälschlich "untätig".
-                    if tally.offen <= 0 && tally.letzte_regung.elapsed() >= self.max_idle {
-                        break Some(CompletionReason::Idle);
+                    // An exhausted message budget ends the swarm only once
+                    // nothing delivered is pending: until then the members may
+                    // finish their turns and propose and vote (free of
+                    // budget). Checked ONLY in the timeout branch: here the
+                    // event queue is known to be empty, so `offen` is current.
+                    //
+                    // Idle: nothing in progress AND no event for `max_idle`.
+                    // `offen <= 0` is the decisive part: a member in an LLM
+                    // stream publishes no swarm events and would look idle.
+                    let ended = if tally.offen > 0 {
+                        None
+                    } else if self.budget.exhausted() {
+                        Some(CompletionReason::MessageLimitReached)
+                    } else if tally.letzte_regung.elapsed() >= self.max_idle {
+                        Some(CompletionReason::Idle)
+                    } else {
+                        None
+                    };
+                    if ended.is_some() {
+                        break self.decide_now(&mut tally).or(ended);
                     }
                 }
                 // Unerreichbar (wir halten den Bus) — defensiv beenden.
