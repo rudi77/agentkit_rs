@@ -33,7 +33,7 @@
 //! has run no code. Closing that window needs `PROC_THREAD_ATTRIBUTE_JOB_LIST`
 //! and a hand-written `CreateProcess`, which std does not offer on stable.
 
-use std::process::{Child, Command, Stdio};
+use std::process::{Child, Command, ExitStatus, Stdio};
 use std::time::{Duration, Instant};
 
 /// Keeps one child process tree alive. Dropping it, or
@@ -100,51 +100,82 @@ pub(crate) fn kill_tree(child: &mut Child) -> Result<(), String> {
     let tree = {
         // Before `Child::kill`: once the child is gone, `taskkill` finds no
         // children from its PID any more.
-        let status = Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &child.id().to_string()])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
-        match status {
-            Ok(s) if s.success() => Ok(()),
-            Ok(s) => Err(format!("taskkill: {s}")),
-            Err(e) => Err(format!("taskkill: {e}")),
-        }
+        let pid = child.id().to_string();
+        run_kill_tool(
+            Command::new("taskkill").args(["/T", "/F", "/PID", &pid]),
+            KILL_TOOL_LIMIT,
+        )
+        .map_err(|e| format!("taskkill: {e}"))
     };
     #[cfg(unix)]
     {
         // Until the child is reaped by `wait`, its PID (= group id) cannot
         // be reused.
-        let _ = Command::new("kill")
-            .args(["-KILL", "--", &format!("-{}", child.id())])
-            .stdin(Stdio::null())
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .status();
+        let group = format!("-{}", child.id());
+        let _ = run_kill_tool(
+            Command::new("kill").args(["-KILL", "--", &group]),
+            KILL_TOOL_LIMIT,
+        );
     }
     #[cfg(unix)]
     let tree = Ok(());
     let _ = child.kill();
-    let _ = child.wait();
+    wait_for_exit(child, REAP_LIMIT);
     tree
+}
+
+/// Longest wait for `kill` or `taskkill`. A tool that hangs must not block the
+/// caller, who may hold a lock; `Child::kill` follows in any case.
+const KILL_TOOL_LIMIT: Duration = Duration::from_secs(10);
+
+/// Longest wait for a killed process to be gone.
+const REAP_LIMIT: Duration = Duration::from_secs(2);
+
+/// Runs a tool that ends processes, for at most `limit`.
+fn run_kill_tool(cmd: &mut Command, limit: Duration) -> Result<(), String> {
+    let mut tool = cmd
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+        .map_err(|e| e.to_string())?;
+    match wait_for_exit(&mut tool, limit) {
+        Some(status) if status.success() => Ok(()),
+        Some(status) => Err(status.to_string()),
+        None => {
+            let _ = tool.kill();
+            wait_for_exit(&mut tool, REAP_LIMIT);
+            Err(format!("no exit within {limit:?}"))
+        }
+    }
+}
+
+/// Waits at most `limit` for `child` and reaps it. `None` if it still runs.
+fn wait_for_exit(child: &mut Child, limit: Duration) -> Option<ExitStatus> {
+    let deadline = Instant::now() + limit;
+    let mut pause = Duration::from_millis(1);
+    loop {
+        match child.try_wait() {
+            Ok(None) if Instant::now() < deadline => std::thread::sleep(pause),
+            status => return status.ok().flatten(),
+        }
+        pause = (pause * 2).min(Duration::from_millis(20));
+    }
 }
 
 /// Ends a server whose input the caller already closed: waits at most `grace`
 /// for its exit, then ends it and, with a `lifeline`, all that is left of its
 /// tree. The direct child may be gone by then and its workers not. Without a
 /// lifeline only a child that still runs is killed ([`kill_tree`]): the PID of
-/// a reaped one may belong to another process. Safe to repeat.
+/// a reaped one may belong to another process. Every wait is bounded. Safe to
+/// repeat.
 pub(crate) fn shut_down(child: &mut Child, lifeline: Option<&mut Lifeline>, grace: Duration) {
-    let deadline = Instant::now() + grace;
-    while matches!(child.try_wait(), Ok(None)) && Instant::now() < deadline {
-        std::thread::sleep(Duration::from_millis(20));
-    }
+    let exited = wait_for_exit(child, grace).is_some();
     if let Some(lifeline) = lifeline {
         lifeline.cut();
         let _ = child.kill();
-        let _ = child.wait();
-    } else if !matches!(child.try_wait(), Ok(Some(_))) {
+        wait_for_exit(child, REAP_LIMIT);
+    } else if !exited {
         let _ = kill_tree(child);
     }
 }
@@ -362,12 +393,12 @@ mod imp {
 
 #[cfg(unix)]
 mod imp {
-    use super::{Child, Command, Lifeline};
+    use super::{run_kill_tool, wait_for_exit, Child, Command, Lifeline, KILL_TOOL_LIMIT};
     use std::os::fd::OwnedFd;
     use std::os::unix::net::UnixStream;
     use std::os::unix::process::CommandExt;
     use std::process::Stdio;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
 
     /// Ignores the catchable signals a shell may send to its own process group
     /// (`kill 0`, job control), reads until EOF (agentkit closed its end or
@@ -418,19 +449,59 @@ mod imp {
             if self.link.take().is_none() {
                 return;
             }
-            let _ = Command::new("kill")
-                .args(["-KILL", "--", &format!("-{}", self.guard.id())])
-                .stdin(Stdio::null())
-                .stdout(Stdio::null())
-                .stderr(Stdio::null())
-                .status();
-            let deadline = Instant::now() + Duration::from_secs(5);
-            while Instant::now() < deadline {
-                match self.guard.try_wait() {
-                    Ok(None) => std::thread::sleep(Duration::from_millis(2)),
-                    _ => return,
-                }
-            }
+            let group = format!("-{}", self.guard.id());
+            let _ = run_kill_tool(
+                Command::new("kill").args(["-KILL", "--", &group]),
+                KILL_TOOL_LIMIT,
+            );
+            wait_for_exit(&mut self.guard, Duration::from_secs(5));
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// A process that runs for a minute.
+    fn long_running() -> Command {
+        #[cfg(windows)]
+        let (program, args) = ("ping", ["-n", "60", "127.0.0.1"].as_slice());
+        #[cfg(unix)]
+        let (program, args) = ("sleep", ["60"].as_slice());
+        let mut cmd = Command::new(program);
+        cmd.args(args);
+        cmd
+    }
+
+    #[test]
+    fn a_hanging_kill_tool_does_not_block() {
+        let start = Instant::now();
+        let err = run_kill_tool(&mut long_running(), Duration::from_millis(200)).unwrap_err();
+        assert!(err.starts_with("no exit within"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(20));
+    }
+
+    /// The parent of the worker is gone, so only the lifeline reaches it. The
+    /// worker holds the output pipe: its end shows that the worker ended.
+    #[test]
+    fn shut_down_ends_a_worker_whose_parent_already_exited() {
+        use std::io::Read;
+        #[cfg(windows)]
+        let (shell, args) = (
+            "cmd",
+            ["/d", "/c", "start /b ping -n 60 127.0.0.1"].as_slice(),
+        );
+        #[cfg(unix)]
+        let (shell, args) = ("sh", ["-c", "sleep 60 &"].as_slice());
+        let mut cmd = Command::new(shell);
+        cmd.args(args).stdin(Stdio::null()).stdout(Stdio::piped());
+        let (mut child, mut lifeline) = spawn_tied(&mut cmd).unwrap();
+        let mut output = child.stdout.take().unwrap();
+        assert!(wait_for_exit(&mut child, Duration::from_secs(20)).is_some());
+        let start = Instant::now();
+        shut_down(&mut child, Some(&mut lifeline), Duration::ZERO);
+        output.read_to_end(&mut Vec::new()).unwrap();
+        assert!(start.elapsed() < Duration::from_secs(20), "worker survived");
     }
 }
