@@ -362,16 +362,44 @@ impl EventBus {
         rx
     }
 
-    /// Event an alle aktuellen Subscriber verteilen (und mitschreiben).
+    /// Sends the event to all current subscribers (and writes it to the trace).
     pub fn publish(&self, mut event: AgentEvent) {
         event.run_id = event.run_id.or(self.run_id);
         if let Some(trace) = &self.trace {
             trace.write_event(&event);
         }
-        let subs = self.subscribers.lock().unwrap();
-        for tx in subs.iter() {
-            // Abgehängte Empfänger ignorieren (wie eine geschlossene Queue).
-            let _ = tx.send(event.clone());
+        // A failed send means the receiver is gone for good. Dropping the sender
+        // keeps a long-lived bus from cloning every event for past subscribers.
+        self.subscribers
+            .lock()
+            .unwrap()
+            .retain(|tx| tx.send(event.clone()).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publish_removes_subscribers_whose_receiver_is_gone() {
+        let bus = EventBus::new();
+        let first = bus.subscribe();
+        drop(bus.subscribe());
+        let last = bus.clone().subscribe();
+        assert_eq!(bus.subscribers.lock().unwrap().len(), 3);
+
+        for text in ["one", "two"] {
+            bus.publish(AgentEvent::new(FINAL, EventData::Final(text.into())));
+            assert_eq!(bus.subscribers.lock().unwrap().len(), 2);
+        }
+
+        for rx in [first, last] {
+            let texts: Vec<String> = rx
+                .try_iter()
+                .filter_map(|event| event.text().map(str::to_string))
+                .collect();
+            assert_eq!(texts, ["one", "two"]);
         }
     }
 }
