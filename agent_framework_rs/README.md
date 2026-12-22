@@ -160,10 +160,13 @@ sonst:
   Protokoll-Pipe (PowerShell wartet dort nach `-Command` auf ein EOF, das nie kommt).
   Unter Windows nutzt `shell_command` `pwsh` (PowerShell 7), falls auf dem PATH, sonst
   `powershell`, jeweils mit `-NoProfile -NonInteractive`. Kein Python-Pendant.
-- **Timeout und Abbruch beenden den ganzen Prozessbaum, auch unter Windows.** Unter Unix
-  bekommt die Prozessgruppe des Kindes SIGKILL, unter Windows läuft vor `Child::kill` ein
-  `taskkill /T /F` — sonst lief ein Build unter der beendeten PowerShell weiter. Beides ohne
-  Abhängigkeit; ein Enkel, dessen Elternprozess schon beendet ist, entgeht `taskkill /T`.
+- **Timeout and cancellation end the whole process tree, on Windows too.** On Unix the child's
+  process group gets SIGKILL. On Windows a foreground command runs in the same kind of Job
+  Object as a background shell (`src/coding/shells/lifeline.rs`), so closing the job ends every
+  descendant, including one whose parent already exited, and so does a forced exit of agentkit.
+  A command that ends regularly releases its job first: a server it left running stays alive.
+  If the job cannot be set up, `taskkill /T /F` ends the tree as before; when that fails, the
+  tool result says that processes may still be running. No dependency for either.
 - **Suche überspringt mehr Ordner und ist abbrechbar.** Die Ignore-Liste von `glob_files`/`grep`
   enthält zusätzlich `target`, `.codegraph` und `.claude/worktrees` (Repo-Kopien paralleler
   Sessions; `.claude` selbst bleibt durchsuchbar) — ein `grep **/*` über GB an Build-Artefakten
