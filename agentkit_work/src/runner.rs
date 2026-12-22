@@ -2368,7 +2368,8 @@ fn record_success(
     // answer, so the item must not close without its verification: the attempt
     // counts as interrupted and costs none.
     if matches!(&refused, Some((_, reason)) if reason == APPROVAL_STOPPED) {
-        record_interrupted(store, meta, on_progress)?;
+        let reason = meta.stop.reason();
+        record_interrupted(store, meta, reason, on_progress)?;
         return Ok(AttemptOutcome::Interrupted);
     }
     let skipped = refused.map(|(command, reason)| {
