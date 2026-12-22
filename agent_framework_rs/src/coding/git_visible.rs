@@ -7,7 +7,10 @@
 //! dependency is needed. Every way Git cannot answer means "do not filter":
 //! the search then behaves as it did before the filter existed.
 
-use super::{hardened_git, output_was_cut, run_with_timeout, RunOutcome, GIT_TIMEOUT_SECS, IGNORE};
+use super::{
+    in_bare_repository, output_was_cut, run_with_timeout, CodingTools, RunOutcome,
+    GIT_TIMEOUT_SECS, IGNORE,
+};
 use crate::agent::Cancel;
 use std::collections::HashSet;
 use std::path::Path;
@@ -103,9 +106,19 @@ pub(super) fn fold_case(path: &str) -> String {
 /// for the output buffer (its middle would be missing, and with it files). An ignored root was named on
 /// purpose (or is the workspace), so it is searched like before rather than
 /// coming back empty; the same holds for ripgrep with an explicit path.
-pub(super) fn git_visible(root: &Path, cancel: Option<&Cancel>) -> Option<GitVisible> {
+///
+/// Neither call reads file contents, so no content filter has to be switched
+/// off for them (see [`super::hardened_git`]).
+pub(super) fn git_visible(
+    tools: &CodingTools,
+    root: &Path,
+    cancel: Option<&Cancel>,
+) -> Option<GitVisible> {
+    if in_bare_repository(root) {
+        return None;
+    }
     let run = |args: &[&str]| {
-        let mut cmd = hardened_git(root);
+        let mut cmd = tools.git_child(root).ok()?;
         cmd.args(args);
         match run_with_timeout(cmd, GIT_TIMEOUT_SECS, cancel) {
             Ok(RunOutcome::Done(out)) => Some(out),
