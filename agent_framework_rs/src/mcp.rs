@@ -2227,7 +2227,8 @@ impl McpHub {
     }
 
     /// Register the enabled tools with the handle of the agent that will run
-    /// them. Its active cancellation flag can interrupt a stdio reply wait.
+    /// them. Its active cancellation flag interrupts the wait for a reply, on
+    /// stdio and over HTTP.
     /// The hub filter also applies to newly built delegate registries.
     /// [`RESOURCE_TOOL`] is independent of each server's `tools` allowlist.
     pub fn register_enabled_for_run(&self, reg: &mut ToolRegistry, run: Option<&RunHandle>) {
