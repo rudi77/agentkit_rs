@@ -560,7 +560,10 @@ impl FrontendTools {
                         SwarmToolConfig {
                             run: ctx.run.clone(),
                             llm: ctx.llm.clone(),
-                            coding: ctx.coding.clone(),
+                            // A member's MCP tools are in its registry before
+                            // its graph tools, which record them there. With
+                            // the listener below, each call counted twice.
+                            coding: ctx.coding.clone().without_mcp_result_listener(),
                             skills: ctx.skills.cloned(),
                             roles: ctx.roles.to_vec(),
                             mcp: ctx.mcp.clone(),

@@ -680,10 +680,20 @@ impl CodingTools {
     /// Reports every successful MCP tool result of this agent, its sub-agents
     /// and its swarm members to `listener`, whichever other agents share the
     /// hub. For [`crate::ExtraTools`] closures: works for all MCP tools that
-    /// join a registry after this call, also when [`Self::register`] filled
-    /// that registry before. A later call replaces the listener.
+    /// the [`crate::McpHub`] adds to a registry after this call, also when
+    /// [`Self::register`] filled that registry before. Tools a caller adds
+    /// with [`crate::MCPClient::register`] are not reported. A later call
+    /// replaces the listener.
     pub fn on_mcp_tool_result(&self, listener: crate::ToolResultListener) {
         *self.mcp_result_listener.lock().unwrap() = Some(listener);
+    }
+
+    /// Leaves the listener of [`Self::on_mcp_tool_result`], for helpers whose
+    /// results are recorded another way. Registries of the returned instance
+    /// report to a listener set on it, else to the hub's.
+    pub fn without_mcp_result_listener(mut self) -> Self {
+        self.mcp_result_listener = Default::default();
+        self
     }
 
     /// Sets the language servers whose diagnostics `write_file` and
