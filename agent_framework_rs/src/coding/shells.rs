@@ -39,7 +39,7 @@ impl BackgroundShell {
     /// Unix the shell sits in its guard's process group, not in its own.
     fn end_tree(&mut self) {
         self.lifeline.cut();
-        kill_tree(&mut self.child);
+        let _ = kill_tree(&mut self.child);
     }
 
     /// `None` while the process runs. Once it returned `Some` the child is
@@ -109,7 +109,7 @@ impl CodingTools {
     /// `shell_start`: same guardrails and approval as `run_shell`, then spawn
     /// and return the id at once.
     pub(super) fn shell_start(&self, command: &str) -> Result<String, String> {
-        if let Some(refused) = self.shell_vorpruefung(command) {
+        if let Some(refused) = self.shell_vorpruefung("shell_start", command) {
             return Ok(refused);
         }
         let mut shells = self.shells.lock().unwrap();
