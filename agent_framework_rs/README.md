@@ -1910,7 +1910,8 @@ approval is asked, since no local code runs. The bound (three new sessions witho
 successful call in between, so ended idle sessions do not add up), the fixed tool
 list and the cancel behaviour are those of a stdio restart; a run cancelled while the new session is negotiated sends no call. A stop
 during a call returns at once, as on stdio: the server gets `notifications/cancelled`
-and its late answer is dropped. While four stopped calls still wait for a server that does
+and its late answer is dropped. A call that hits its timeout sends the same notification
+with the reason `timeout`. While four stopped calls still wait for a server that does
 not answer, further calls to it are refused with an error. Any other
 HTTP error, also one that reaches a call in flight on the ended session, and a `404`
 without a session id, stays a plain error of that call. Redirects are still not
