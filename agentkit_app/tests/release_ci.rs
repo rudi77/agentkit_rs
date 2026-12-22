@@ -78,35 +78,91 @@ fn release_job_needs_the_ci_workflow_of_the_same_commit() {
     assert!(CI.lines().any(|line| line == "  workflow_call:"));
 }
 
+/// The value of every `uses` key in `workflow` with the comment of its line. A
+/// scan of the lines, no YAML parser: it knows the key as a list item, in a flow
+/// mapping and in quotes. A value it cannot read comes back empty and so counts
+/// as not pinned.
+fn used_actions(workflow: &str) -> Vec<(&str, &str)> {
+    let mut found = Vec::new();
+    for line in workflow.lines() {
+        let line = line.trim();
+        if line.starts_with('#') {
+            continue;
+        }
+        let (code, comment) = line.split_once(" #").unwrap_or((line, ""));
+        for (at, _) in code.match_indices("uses") {
+            let before = code[..at].trim_end_matches(['"', '\'']);
+            let after = code[at + "uses".len()..].trim_start_matches(['"', '\'']);
+            let is_key = before.is_empty() || before.ends_with([' ', '{', ',']);
+            let Some(value) = after.trim_start().strip_prefix(':').filter(|_| is_key) else {
+                continue;
+            };
+            let value = value.split([',', '}']).next().unwrap_or("").trim();
+            found.push((value.trim_matches(['"', '\'']), comment.trim()));
+        }
+    }
+    found
+}
+
+/// Whether a `uses` value needs no change: a commit with its version as a
+/// comment, or a local reusable workflow (`./…`), which comes from the same
+/// commit anyway.
+fn is_pinned(action: &str, version: &str) -> bool {
+    let sha = action.split_once('@').map_or("", |(_, sha)| sha);
+    let is_commit = sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit());
+    action.starts_with("./") || (is_commit && !version.is_empty())
+}
+
+#[test]
+fn the_pin_check_reads_every_way_to_write_an_action() {
+    let sha = "0123456789abcdef0123456789abcdef01234567";
+    let forms = [
+        "uses: ACTION",
+        "- uses: ACTION",
+        "-   uses:   ACTION",
+        "- { uses: ACTION }",
+        "- {name: x, uses: ACTION, with: {a: b}}",
+        "- uses: 'ACTION'",
+        "- \"uses\": \"ACTION\"",
+    ];
+    for form in forms {
+        let check = |action: &str, comment: &str| {
+            let line = format!("      {}{comment}", form.replace("ACTION", action));
+            let found = used_actions(&line);
+            assert_eq!(found.len(), 1, "{line}");
+            assert_eq!(found[0].0, action, "{line}");
+            is_pinned(found[0].0, found[0].1)
+        };
+        assert!(check(&format!("a/b@{sha}"), " # v7"), "{form}");
+        assert!(!check(&format!("a/b@{sha}"), ""), "{form}: no version");
+        assert!(!check("a/b@v7", " # v7"), "{form}: a tag");
+        assert!(check("./.github/workflows/ci.yml", ""), "{form}: local");
+    }
+    // The value on the next line is not read, so it does not pass.
+    assert_eq!(used_actions("- uses:\n    a/b@v7"), [("", "")]);
+    assert!(used_actions("# uses: a/b@v7\nname: reuses: x").is_empty());
+}
+
 /// Every workflow, also a new one: a tag can be moved to other code, a commit
-/// cannot. Local reusable workflows (`./…`) come from the same commit anyway.
+/// cannot.
 #[test]
 fn every_workflow_pins_its_actions_to_a_commit_sha() {
     let dir = concat!(env!("CARGO_MANIFEST_DIR"), "/../.github/workflows");
-    let mut pinned = 0;
+    let mut actions = 0;
     for entry in std::fs::read_dir(dir).unwrap() {
         let path = entry.unwrap().path();
         if !path.extension().is_some_and(|e| e == "yml" || e == "yaml") {
             continue;
         }
         let text = std::fs::read_to_string(&path).unwrap();
-        for line in text.lines().map(str::trim) {
-            let key = line.strip_prefix("- ").unwrap_or(line);
-            let Some(action) = key.strip_prefix("uses:").map(str::trim) else {
-                continue;
-            };
-            if action.starts_with("./") {
-                continue;
-            }
-            let spec = action.split_once(" #").map_or(action, |(spec, _)| spec);
-            let sha = spec.trim().split_once('@').map_or("", |(_, sha)| sha);
+        for (action, version) in used_actions(&text) {
             assert!(
-                sha.len() == 40 && sha.chars().all(|c| c.is_ascii_hexdigit()),
-                "{}: not pinned to a commit: {action}",
+                is_pinned(action, version),
+                "{}: not pinned to a commit with a version comment: {action:?}",
                 path.display()
             );
-            pinned += 1;
+            actions += 1;
         }
     }
-    assert!(pinned > 0, "no action found in {dir}");
+    assert!(actions > 0, "no action found in {dir}");
 }
