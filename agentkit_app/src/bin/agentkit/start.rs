@@ -18,9 +18,21 @@ pub(super) fn args_aus_argv(argv: &[String], command: Option<&serde_json::Value>
     // the same mistake as an unknown `--provider`.
     match agentkit::demo::parse_provider(&args.provider) {
         Ok(provider) => args.provider = provider,
-        Err(e) => exit_usage_error(&format!("models in config.json: {e}")),
+        Err(e) => {
+            remove_old_usage_file(&args);
+            exit_usage_error(&format!("models in config.json: {e}"))
+        }
     }
     args
+}
+
+/// The `--usage-file` of an earlier run must not count as that of this one: if
+/// this run is refused or ends before it writes, there is none. So this comes
+/// before the checks that can end a run. The REPL and the TUI write no file.
+pub(super) fn remove_old_usage_file(args: &Args) {
+    if let (Some(path), false) = (args.usage_file.as_deref(), args.repl || args.tui) {
+        let _ = std::fs::remove_file(path);
+    }
 }
 
 /// Ends the process (exit 1) because the knowledge graph cannot be opened. For
@@ -67,14 +79,9 @@ pub(super) fn graph_oeffnen_oder_beenden(
 pub(super) fn resolve_swarm(args: &mut Args) {
     // The provider check needs the model, e.g. the Azure deployment.
     super::apply_model_override(args);
-    // The TUI has no tool selection; it always builds the full set.
-    let selected = args.tui
-        || args.tools.as_deref().map_or(true, |list| {
-            agentkit::parse_tools_field(Some(list))
-                .is_some_and(|names| names.iter().any(|n| n == "swarm"))
-        });
-    let registered =
-        selected && super::aufbau::swarm_active(args) && !super::aufbau::selects_demo(args);
+    let registered = swarm_selected(args)
+        && super::aufbau::swarm_active(args)
+        && !super::aufbau::selects_demo(args);
     args.swarm = Some(registered);
     if registered {
         args.swarm_limits = agentkit_app::configured_swarm_limits().unwrap_or_else(|e| {
@@ -84,6 +91,15 @@ pub(super) fn resolve_swarm(args: &mut Args) {
     }
 }
 
+/// Does the tool selection leave `swarm` in? `--tools` counts in every frontend,
+/// the TUI included.
+fn swarm_selected(args: &Args) -> bool {
+    args.tools.as_deref().map_or(true, |list| {
+        agentkit::parse_tools_field(Some(list))
+            .is_some_and(|names| names.iter().any(|n| n == "swarm"))
+    })
+}
+
 /// `--graph` in einem Build ohne Feature `graph`: Warnung statt Abbruch.
 #[cfg(not(feature = "graph"))]
 pub(super) fn warne_graph_ohne_feature() {
@@ -91,4 +107,25 @@ pub(super) fn warne_graph_ohne_feature() {
         "[WARN] --graph ignoriert — Binary ohne Feature `graph` gebaut \
          (cargo build --features graph)."
     );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_tools_list_decides_about_the_swarm_in_the_tui_too() {
+        for tui in [false, true] {
+            for (tools, selected) in [
+                (None, true),
+                (Some("read_file, swarm"), true),
+                (Some("read_file, grep"), false),
+            ] {
+                let mut args = Args::parse(&[]);
+                args.tools = tools.map(str::to_string);
+                args.tui = tui;
+                assert_eq!(swarm_selected(&args), selected, "{tools:?}, tui: {tui}");
+            }
+        }
+    }
 }
