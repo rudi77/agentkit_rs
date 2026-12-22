@@ -24,7 +24,7 @@ use crate::background::{render_finished, Background, Finished};
 #[cfg(feature = "ctxman")]
 use crate::context::ManagedContext;
 use crate::events::*;
-use crate::llm::{Chunk, ChunkStream, Llm, Message, MeteredReply, Usage};
+use crate::llm::{Chunk, ChunkStream, Llm, Message, MeteredReply, ModelUsage};
 use crate::memory::{
     count_tokens_text, kuerze_mitte, kuerze_tool_call, tool_call_complete, ShortTermMemory,
     TRUNCATE_LIMIT,
@@ -788,7 +788,7 @@ pub struct Agent {
     /// The agent's own `complete()` calls (compaction of `memory`) that are
     /// not on the bus yet, each with its usage if the provider reported one;
     /// see [`Agent::report_complete_calls`].
-    complete_calls: Vec<Option<Usage>>,
+    complete_calls: Vec<Option<ModelUsage>>,
     pub(crate) prompt_images: crate::PromptImages,
 }
 
@@ -803,7 +803,7 @@ fn model_call_skipped(step: usize) -> AgentEvent {
 /// already arrives in chunks.
 struct UsageMeter<'a> {
     llm: &'a dyn Llm,
-    seen: Mutex<Vec<Option<Usage>>>,
+    seen: Mutex<Vec<Option<ModelUsage>>>,
 }
 
 impl<'a> UsageMeter<'a> {
@@ -814,7 +814,7 @@ impl<'a> UsageMeter<'a> {
         }
     }
 
-    fn into_calls(self) -> Vec<Option<Usage>> {
+    fn into_calls(self) -> Vec<Option<ModelUsage>> {
         self.seen.into_inner().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -825,13 +825,14 @@ impl Llm for UsageMeter<'_> {
     }
 
     fn complete_with_usage(&self, messages: &[Value], tools: Option<&[Value]>) -> MeteredReply {
-        let (reply, usage) = self.llm.complete_with_usage(messages, tools);
+        let (reply, usage) = crate::llm::complete_labelled(self.llm, messages, tools);
+        let count = usage.as_ref().map(|(_, count)| *count);
         // Also for a failed reply: the provider billed it.
         self.seen
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .push(usage);
-        (reply, usage)
+        (reply, count)
     }
 
     fn stream(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<ChunkStream, String> {
@@ -1274,7 +1275,7 @@ impl Agent {
                 "",
             ));
             if let Some(u) = usage {
-                on_event(AgentEvent::new(TOKEN_USAGE, EventData::TokenUsage(u)));
+                on_event(AgentEvent::token_usage(u));
             }
         }
     }
@@ -1482,7 +1483,8 @@ impl Agent {
                 )
                 .map_err(|e| (e, None))
                 .and_then(|s| {
-                    consume_stream(s, &mut stream.started, || stopped(cancel), on_event)
+                    let label = stream.label.as_deref();
+                    consume_stream(label, s, &mut stream.started, || stopped(cancel), on_event)
                         .map_err(|(e, text)| (e, Some(text)))
                 });
             match versuch {
@@ -1491,6 +1493,7 @@ impl Agent {
                     if !stream.started && overloaded(&e) && !stopped(cancel) {
                         if let Some((label, next)) = stream.remaining.next() {
                             stream.model = next.stream_snapshot().unwrap_or(next);
+                            stream.label = Some(label.clone());
                             stream.disconnects = 0;
                             on_event(AgentEvent::structured(
                                 MODEL_FALLBACK,
@@ -1980,6 +1983,9 @@ fn inhalt_hash(text: &str) -> u64 {
 /// Emergency compaction changes the prompt, but continues the same answer.
 struct StepStream {
     model: Arc<dyn Llm>,
+    /// Names the usage of `model`: the label of the router, or the one the
+    /// fallback list gives. Fixed with the model, whatever `/model` does.
+    label: Option<String>,
     remaining: std::vec::IntoIter<(String, Arc<dyn Llm>)>,
     started: bool,
     disconnects: u32,
@@ -1990,6 +1996,7 @@ impl StepStream {
         let model = primary.stream_snapshot().unwrap_or_else(|| primary.clone());
         Self {
             remaining: model.stream_fallbacks().into_iter(),
+            label: model.trace_label(),
             model,
             started: false,
             disconnects: 0,
@@ -2133,6 +2140,7 @@ struct Antwort {
 /// A broken stream returns the error and partial text so the caller can retry.
 /// Incomplete calls must never run. A cooperative stop ends the stream normally.
 fn consume_stream<F: FnMut(AgentEvent)>(
+    label: Option<&str>,
     stream: ChunkStream,
     started: &mut bool,
     mut should_stop: impl FnMut() -> bool,
@@ -2166,7 +2174,7 @@ fn consume_stream<F: FnMut(AgentEvent)>(
         truncated |= abgeschnitten;
         if let Some(usage) = usage {
             input_tokens = Some(usage.input_tokens);
-            on_event(AgentEvent::new(TOKEN_USAGE, EventData::TokenUsage(usage)));
+            on_event(AgentEvent::token_usage((label.map(str::to_string), usage)));
         }
         // Shown, never kept: the history holds only the answer. Providers
         // that must see their thinking again keep it in their adapter.

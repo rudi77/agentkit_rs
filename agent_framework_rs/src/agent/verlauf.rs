@@ -15,7 +15,7 @@
 
 #[cfg(feature = "ctxman")]
 use crate::context::{ManagedContext, RenderError};
-use crate::llm::{Llm, Usage};
+use crate::llm::{Llm, ModelUsage};
 use crate::memory::{ShortTermMemory, ABGEBROCHEN_ERGEBNIS};
 use crate::tools::CarrierId;
 use serde_json::{json, Value};
@@ -133,10 +133,11 @@ impl Verlauf<'_> {
     /// The managed context's compaction and fact-extraction calls since the
     /// last call, `None` for one without a usage entry of its own. Empty
     /// without a managed context.
-    pub(super) fn take_ctx_calls(&self) -> Vec<Option<Usage>> {
+    pub(super) fn take_ctx_calls(&self) -> Vec<Option<ModelUsage>> {
         #[cfg(feature = "ctxman")]
         if let Some(ctx) = self.context {
-            let mut calls: Vec<Option<Usage>> = ctx.take_usage().into_iter().map(Some).collect();
+            let mut calls: Vec<Option<ModelUsage>> =
+                ctx.take_model_usage().into_iter().map(Some).collect();
             calls.resize(calls.len().max(ctx.take_call_count()), None);
             return calls;
         }
