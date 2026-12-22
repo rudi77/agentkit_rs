@@ -87,9 +87,9 @@ pub struct AgentWorkPackage {
     /// eigene Laufzeitgrenze (`SwarmBuilder::max_runtime`), die dieses Crate
     /// nicht selbst durchsetzen kann, ohne `agentkit_swarm` kennenzulernen
     /// (CLAUDE.md, Einbahnrichtung) — das Arbeitspaket ist die schon
-    /// bestehende Naht dafür, kein neuer Port nötig. Ein Einzelagenten-Versuch
-    /// braucht dieses Feld nicht: sein Limit ist `max_steps_per_attempt`,
-    /// gegen das der Runner ohnehin schon schrittweise zählt.
+    /// bestehende Naht dafür, kein neuer Port nötig. A single-agent attempt
+    /// does not need this field: the runner itself stops it through the stop
+    /// switch when the time is up (`runner::stop_at_wall_time`).
     pub remaining_wall_secs: Option<u64>,
     /// Zusätzliche NUR-LESBARE Wurzeln für diesen Versuch. Unter
     /// Git-Isolation arbeitet der Agent in einem eigenen Worktree

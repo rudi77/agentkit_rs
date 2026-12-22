@@ -18,7 +18,7 @@
 //! that stops producing events is exactly the case the lease has to cover).
 
 use std::fmt::Write as _;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
 
@@ -263,8 +263,12 @@ fn create_plan_item(
 ///   for a store with a directory; `in_memory` has nowhere to read from.
 /// - **Harter Fehler** eines Versuchs: die übrigen laufen zu Ende und werden
 ///   journalt, dann kommt der ERSTE Fehler zurück.
-/// - **Budget, Freigabe-Halt, Blockade:** der Lauf pausiert bzw. endet erst,
-///   wenn kein Versuch mehr läuft.
+/// - **Wall-time budget** (`WorkBudget::max_wall_time_secs`): once it is used
+///   up, the runner sets the same switch as well ([`stop_at_wall_time`]).
+///   Running attempts end as interrupted, and the run pauses with
+///   `BudgetExceeded`. `cancel` stays set afterwards, as after a pause.
+/// - **Any other budget, a pending approval, a blocked run:** the run pauses
+///   or ends only once no attempt is running any more.
 pub fn run_to_completion(
     store: &Arc<WorkStore>,
     run_id: &str,
@@ -324,6 +328,12 @@ pub fn run_to_completion(
     let mut stop: Option<Stop> = None;
     let (tx, rx) = mpsc::channel::<WorkerMessage>();
     let mut control = ControlListener::start(store.dir());
+    let wall_time_end_ms = scheduler::wall_time_end_ms(&budget, started_at_ms);
+    let switch = StopSwitch {
+        cancel,
+        wall_time: AtomicBool::new(false),
+    };
+    let switch = &switch;
     // The due time of the retry backoff last announced, so a waiting run
     // prints one note per wait, not one per poll.
     let mut announced_backoff: Option<u64> = None;
@@ -341,8 +351,11 @@ pub fn run_to_completion(
         // neither started nor waited for.
         let decided_at_ms = now_ms();
         let decision = match &stop {
-            Some(_) => None,
-            None => Some(scheduler::decide(
+            Some(Stop::Canceled(_) | Stop::CanceledForGood | Stop::Failed(_)) => None,
+            // After a wall-time stop `decide` still tells a run whose last
+            // attempt finished in time (`Done`) from one to pause
+            // (`BudgetExhausted`).
+            Some(Stop::WallTime) | None => Some(scheduler::decide(
                 &snapshot,
                 run_id,
                 &budget,
@@ -393,7 +406,7 @@ pub fn run_to_completion(
                         started_at_ms,
                         cfg,
                         executor,
-                        cancel,
+                        switch,
                         tx,
                     )
                 });
@@ -422,11 +435,16 @@ pub fn run_to_completion(
                 None
             };
             loop {
+                stop_at_wall_time(wall_time_end_ms, &mut stop, switch, on_progress);
                 // Poll for live requests even when workers are silent. Check
-                // the deadline on every message so progress cannot delay a retry.
-                let wait = wake_at.map_or(POLL_INTERVAL, |at| {
-                    Duration::from_millis(at.saturating_sub(now_ms())).min(POLL_INTERVAL)
-                });
+                // both deadlines on every message, so progress can delay
+                // neither a retry nor the wall-time stop.
+                let wall_time_at = wall_time_end_ms.filter(|_| stop.is_none());
+                let wait = [wake_at, wall_time_at]
+                    .into_iter()
+                    .flatten()
+                    .map(|at| Duration::from_millis(at.saturating_sub(now_ms())))
+                    .fold(POLL_INTERVAL, Duration::min);
                 if wait.is_zero() {
                     break;
                 }
@@ -526,7 +544,7 @@ pub fn run_to_completion(
                     attempts_started,
                 );
             }
-            None => {}
+            Some(Stop::WallTime) | None => {}
         }
         match decision.expect("ohne Stopp wurde der Scheduler befragt") {
             Decision::Done => {
@@ -684,6 +702,9 @@ enum Stop {
     /// `work cancel` from another process: the run ends with `RunCanceled`
     /// and cannot be resumed.
     CanceledForGood,
+    /// The wall-time budget ran out while attempts were running. How the run
+    /// ends is up to `scheduler::decide` once they have ended.
+    WallTime,
     /// Ein harter Fehler (Konfiguration, Journal, Git) — er wird zurückgegeben,
     /// sobald die übrigen Versuche beendet sind.
     Failed(WorkError),
@@ -733,6 +754,51 @@ fn apply_control_request(
     on_progress(WorkProgress::Note(note.to_string()));
 }
 
+/// The run's stop switch as the workers see it, with the reason why it is set.
+struct StopSwitch<'a> {
+    /// Shared with the executors: agents and verification commands watch it.
+    cancel: &'a Cancel,
+    /// Set before `cancel` when the wall-time budget stops the attempts, so
+    /// the journal does not blame the operator.
+    wall_time: AtomicBool,
+}
+
+impl StopSwitch<'_> {
+    fn is_set(&self) -> bool {
+        self.cancel.load(Ordering::SeqCst)
+    }
+
+    /// What stopped an attempt, for the journal and the next work package.
+    fn reason(&self) -> &'static str {
+        if self.wall_time.load(Ordering::SeqCst) {
+            "attempt stopped: the wall-time budget (max_wall_time_secs) of the run is used up"
+        } else {
+            "attempt stopped by the stop request"
+        }
+    }
+}
+
+/// Stops the running attempts once the wall-time budget is used up: sets the
+/// shared stop switch, so each ends at its next step, like Ctrl-C. Another
+/// stop, also a Ctrl-C the coordinator has not seen yet, keeps its reason.
+fn stop_at_wall_time(
+    end_ms: Option<u64>,
+    stop: &mut Option<Stop>,
+    switch: &StopSwitch<'_>,
+    on_progress: &mut dyn FnMut(WorkProgress),
+) {
+    let used_up = end_ms.is_some_and(|end| now_ms() >= end);
+    if !used_up || stop.is_some() || switch.is_set() {
+        return;
+    }
+    *stop = Some(Stop::WallTime);
+    switch.wall_time.store(true, Ordering::SeqCst);
+    switch.cancel.store(true, Ordering::SeqCst);
+    on_progress(WorkProgress::Note(
+        "wall-time budget used up: stopping running attempts, then pausing the run".to_string(),
+    ));
+}
+
 /// Kennung des Workers auf Platz `slot`, wie sie im Journal am Versuch steht.
 /// Der erste trägt die konfigurierte Kennung, die weiteren sind durchgezählt.
 fn worker_agent_id(cfg: &RunnerConfig, slot: u32) -> String {
@@ -754,7 +820,7 @@ fn run_worker(
     started_at_ms: u64,
     cfg: &RunnerConfig,
     executor: &dyn AgentExecutor,
-    cancel: &Cancel,
+    stop: &StopSwitch<'_>,
     tx: mpsc::Sender<WorkerMessage>,
 ) {
     // Meldet `Done` auch dann, wenn der Versuch panict: der Koordinator
@@ -807,7 +873,7 @@ fn run_worker(
             executed,
             cfg,
             executor,
-            cancel,
+            stop,
             &mut on_progress,
         )
     });
@@ -1518,8 +1584,8 @@ struct AttemptOutcomeMeta<'a> {
     workspace: String,
     git: &'a GitAttemptCtx,
     /// The run's stop switch: the synchronous checks look at it between
-    /// checks and after a peer review.
-    cancel: &'a Cancel,
+    /// checks, during a verification command and after a peer review.
+    stop: &'a StopSwitch<'a>,
     /// `WorkToolCtx::artifacts_dir` of the attempt ([`attempt_artifacts_dir`]),
     /// for the brief of a peer review.
     artifacts_dir: std::path::PathBuf,
@@ -1873,7 +1939,7 @@ fn record_attempt(
     executed: ExecutedAttempt,
     cfg: &RunnerConfig,
     executor: &dyn AgentExecutor,
-    cancel: &Cancel,
+    stop: &StopSwitch<'_>,
     on_progress: &mut dyn FnMut(WorkProgress),
 ) -> Result<AttemptOutcome, WorkError> {
     let ExecutedAttempt {
@@ -1897,7 +1963,7 @@ fn record_attempt(
         attempt_number: claim.attempt_number,
         workspace: pkg.workspace.clone(),
         git: &git,
-        cancel,
+        stop,
         artifacts_dir: attempt_artifacts_dir(store, cfg, git.workspace().is_some()),
     };
     let outcome = match result {
@@ -2298,7 +2364,7 @@ fn run_sync_checks(
     for (index, check) in policy.sync_checks().iter().enumerate() {
         // A stop between two checks: the next one must not start. Not
         // before the first, so a single check behaves as before.
-        let outcome = if index > 0 && meta.cancel.load(Ordering::SeqCst) {
+        let outcome = if index > 0 && meta.stop.is_set() {
             CheckOutcome::Interrupted
         } else {
             run_sync_check(store, &meta, &summary, check, pkg, executor, on_progress)?
@@ -2381,7 +2447,7 @@ fn run_sync_check(
                     command,
                     &meta.workspace,
                     VERIFY_COMMAND_TIMEOUT_SECS,
-                    meta.cancel,
+                    meta.stop.cancel,
                 )? {
                     VerificationRun::Passed => CheckOutcome::Passed {
                         by: AUTOMATED_TESTS_BY,
@@ -2464,7 +2530,7 @@ fn run_peer_review(
     // backoff ends the reviewer with "(keine Antwort)", not with the cancel
     // sentinel. The sentinel still counts for executors that do not share
     // the run's switch.
-    if meta.cancel.load(Ordering::SeqCst) || (answer == "(abgebrochen)" && !literal_cancel) {
+    if meta.stop.is_set() || (answer == "(abgebrochen)" && !literal_cancel) {
         return Ok(CheckOutcome::Interrupted);
     }
     Ok(match parse_peer_verdict(&answer) {
@@ -3056,7 +3122,7 @@ fn record_interrupted(
             attempt_id: &meta.attempt_id,
             steps: meta.steps,
             tool_calls: meta.tool_calls,
-            failure_message: "Versuch durch Stop-Knopf abgebrochen".to_string(),
+            failure_message: meta.stop.reason().to_string(),
             release_reason: "Versuch abgebrochen — Item für einen neuen Versuch freigegeben"
                 .to_string(),
             at_ms: meta.at_ms,

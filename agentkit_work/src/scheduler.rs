@@ -78,6 +78,14 @@ pub enum Decision {
     Done,
 }
 
+/// When the wall-time budget of a run started at `started_at_ms` is used up;
+/// `None` without a wall-time budget.
+pub(crate) fn wall_time_end_ms(budget: &WorkBudget, started_at_ms: u64) -> Option<u64> {
+    budget
+        .max_wall_time_secs
+        .map(|secs| started_at_ms.saturating_add(secs.saturating_mul(1000)))
+}
+
 /// Trifft die nächste Scheduling-Entscheidung für `run_id`. Reihenfolge ist
 /// Teil des Vertrags (siehe Plan): fertig, dann Budget, dann Kapazität, dann
 /// Auswahl, dann Blockade — niemals umsortiert, weil jede Stufe eine
@@ -149,11 +157,15 @@ pub fn decide(
 
     // 2. Budget VOR der Item-Auswahl: ein überzogener Lauf darf keinen
     // weiteren Versuch mehr starten, auch wenn gerade ein Item bereit wäre.
-    if let Some(max_secs) = budget.max_wall_time_secs {
-        let elapsed_secs = now_ms.saturating_sub(started_at_ms) / 1000;
-        if elapsed_secs >= max_secs {
+    //
+    // The same moment stops the attempts already running
+    // (`runner::stop_at_wall_time`).
+    if let Some(end_ms) = wall_time_end_ms(budget, started_at_ms) {
+        if now_ms >= end_ms {
             return Decision::BudgetExhausted(format!(
-                "max_wall_time_secs ({max_secs}s) überschritten: Lauf läuft seit {elapsed_secs}s"
+                "max_wall_time_secs ({}s) exceeded: the run started {}s ago",
+                (end_ms - started_at_ms) / 1000,
+                (now_ms - started_at_ms) / 1000
             ));
         }
     }
