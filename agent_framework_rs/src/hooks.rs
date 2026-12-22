@@ -118,6 +118,10 @@ struct Hook {
     timeout: u64,
 }
 
+/// Called right before the first `post_tool` hook of a call; what it returns
+/// is called after the last one, however they ended.
+pub(crate) type PostObserver = Arc<dyn Fn() -> Box<dyn FnOnce()> + Send + Sync>;
+
 enum Outcome {
     Ok,
     Block(String),
@@ -194,14 +198,21 @@ impl Hooks {
         self.len() == 0
     }
 
-    /// Does a `post_tool` hook match the tool `name`?
-    pub(crate) fn runs_after(&self, name: &str) -> bool {
-        self.post.iter().any(|h| h.matches(name))
-    }
-
     /// Wrap matching tool calls. Cancelling a pre-hook skips the tool.
     /// Without a matching hook the original function is returned unchanged.
     pub fn wrap(&self, name: &str, inner: ToolFn, workspace: &Path, run: RunHandle) -> ToolFn {
+        self.wrap_observed(name, inner, workspace, run, None)
+    }
+
+    /// [`Self::wrap`] with an observer of the `post_tool` hooks.
+    pub(crate) fn wrap_observed(
+        &self,
+        name: &str,
+        inner: ToolFn,
+        workspace: &Path,
+        run: RunHandle,
+        observe: Option<PostObserver>,
+    ) -> ToolFn {
         let pre: Vec<Hook> = self
             .pre
             .iter()
@@ -256,6 +267,7 @@ impl Hooks {
                 return Ok("ERROR: cancelled before tool call".into());
             }
             let mut result = inner(args)?;
+            let hooks_done = observe.as_ref().filter(|_| !post.is_empty()).map(|o| o());
             for h in &post {
                 let run = |args_text: String| {
                     let mut env = env("post_tool", args_text);
@@ -279,6 +291,9 @@ impl Hooks {
                     }
                     Outcome::Failed(e) => vermerke.push_str(&failed_note(h, &e)),
                 }
+            }
+            if let Some(done) = hooks_done {
+                done();
             }
             result.push_str(&vermerke);
             Ok(result)
