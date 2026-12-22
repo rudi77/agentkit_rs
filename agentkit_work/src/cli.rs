@@ -67,7 +67,7 @@ pub type LlmBuilder<'a> = dyn Fn(&str, bool) -> Result<Arc<dyn Llm>, String> + '
 /// Trennung wie beim Executor-Port in `executor.rs`.
 pub struct WorkCliDeps<'a> {
     /// Builds the LLM from provider name and demo switch — in the binary this
-    /// wraps `build_llm`. `Err(message)` (e.g. provider not set up, wire-api
+    /// wraps `build_llm`. `Err(message)` (e.g. no provider set up, wire-api
     /// conflict) makes `work run`/`resume` print `[ERROR] {message}` (the
     /// binary's wording, unchanged for the user) and
     /// return `ExitCode::ContextError`, before anything is locked.
@@ -237,7 +237,9 @@ Unterkommandos:
       --provider selects the provider (auto | azure | openai |
       openai/responses | anthropic | demo), for 'run' and 'resume'. Without
       --provider, AGENTKIT_PROVIDER applies (also from .env or 'provider' in
-      ~/.agentkit/config.json), else 'auto'.
+      ~/.agentkit/config.json), else 'auto'. A provider that is not set up,
+      or 'auto' without any, ends with exit 3; only --demo, or 'demo'
+      as the provider, runs without a model.
       --dry-run blockiert JEDE schreibende Aktion des Work-Agenten (u. a.
       'write_file', 'edit_file', 'run_shell' sowie dieselben Tools in
       Sub-Agenten/Schwarm) — die Tool-Schemas bleiben sichtbar, nur die

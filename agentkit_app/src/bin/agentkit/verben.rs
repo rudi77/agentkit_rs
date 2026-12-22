@@ -27,7 +27,7 @@ use super::args::extract_frontend_flags;
 #[cfg(all(feature = "work", feature = "openai"))]
 use super::aufbau::wire_api_error;
 #[cfg(feature = "work")]
-use super::aufbau::{build_llm, provider_missing_error};
+use super::aufbau::{build_llm, work_provider_error};
 #[cfg(feature = "work")]
 use super::ausfuehren::open_trace;
 #[cfg(feature = "work")]
@@ -628,10 +628,10 @@ pub(super) fn run_work_cmd(rest: &[String]) -> std::io::Result<()> {
 
     // A named provider that is not set up aborts like the headless main CLI;
     // otherwise the automatic selection (e.g. Azure) would silently get the
-    // work. Errors go back as `Err`; `agentkit_work::cli` reports them and
+    // work. `auto` without any provider aborts too, instead of demo mode. Errors go back as `Err`; `agentkit_work::cli` reports them and
     // exits with `ContextError` before it opens the store.
     let llm_builder = |provider: &str, demo: bool| -> Result<Arc<dyn agentkit::Llm>, String> {
-        provider_missing_error(provider, demo)?;
+        work_provider_error(provider, demo)?;
         #[cfg(feature = "openai")]
         if !demo {
             wire_api_error(provider)?;

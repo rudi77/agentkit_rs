@@ -147,7 +147,7 @@ pub(super) fn exit_on_wire_api_error(provider: &str) {
 /// library reports the error itself.
 #[cfg(feature = "openai")]
 pub(super) fn wire_api_error(provider: &str) -> Result<(), String> {
-    let set = |k: &str| std::env::var(k).is_ok();
+    let set = |k: &str| std::env::var(k).is_ok_and(|v| !v.trim().is_empty());
     let selected = match provider {
         "auto" if set("AZURE_OPENAI_API_KEY") => "azure",
         "auto" if set("OPENAI_API_KEY") || set("OPENAI_BASE_URL") => "openai",
@@ -260,7 +260,7 @@ pub(super) fn provider_luecke(provider: &str) -> Option<String> {
     }
     #[cfg(not(feature = "openai"))]
     {
-        Some("dieses Build enthält keine echten Anbieter (ohne Feature `openai` gebaut)".into())
+        Some("this build contains no real provider (built without the feature `openai`)".into())
     }
 }
 
@@ -275,7 +275,7 @@ pub(super) fn exit_if_provider_missing(provider: &str, demo: bool) {
 }
 
 /// The check behind [`exit_if_provider_missing`], without exiting: `Err`
-/// carries the message (without the `[ERROR]` prefix). Used by `agentkit work`.
+/// carries the message (without the `[ERROR]` prefix).
 pub(super) fn provider_missing_error(provider: &str, demo: bool) -> Result<(), String> {
     match (!demo).then(|| provider_luecke(provider)).flatten() {
         Some(reason) => Err(format!(
@@ -285,6 +285,31 @@ pub(super) fn provider_missing_error(provider: &str, demo: bool) -> Result<(), S
         )),
         None => Ok(()),
     }
+}
+
+/// The provider check of `agentkit work run`/`resume`: like
+/// [`provider_missing_error`], and `auto` needs a provider it can select too.
+/// Its fallback is demo mode, whose scripted answers can complete the items of
+/// an unattended run with exit 0.
+#[cfg(feature = "work")]
+pub(super) fn work_provider_error(provider: &str, demo: bool) -> Result<(), String> {
+    provider_missing_error(provider, demo)?;
+    if demo || provider != "auto" {
+        return Ok(());
+    }
+    // The candidates of the automatic selection (`agentkit::demo`), in its order.
+    let mut gaps = Vec::new();
+    for candidate in ["azure", "openai", "anthropic"] {
+        match provider_luecke(candidate) {
+            Some(reason) => gaps.push(format!("{candidate}: {reason}")),
+            None => return Ok(()),
+        }
+    }
+    Err(format!(
+        "No model provider is set up ({}).\n        Set one up with 'agentkit config init', or \
+         pass --demo for scripted answers without a model.",
+        gaps.join("; ")
+    ))
 }
 
 /// Läuft der Auftrag ohne Menschen davor? Dann wäre eine Demo-Antwort mit

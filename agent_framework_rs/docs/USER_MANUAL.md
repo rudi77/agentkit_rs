@@ -229,9 +229,11 @@ Check the output before sharing it.
 
 **Provider-Wahl** über `--provider`:
 
-- `auto` (Default): Azure, wenn `AZURE_OPENAI_*` gesetzt ist, sonst OpenAI bzw. lokaler
-  Server (`OPENAI_API_KEY` **oder** `OPENAI_BASE_URL` gesetzt), sonst Anthropic
-  (`ANTHROPIC_API_KEY`), sonst Demo.
+- `auto` (default): Azure if `AZURE_OPENAI_*` is set, else OpenAI or a local server
+  (`OPENAI_API_KEY` **or** `OPENAI_BASE_URL` set), else Anthropic (`ANTHROPIC_API_KEY`), else demo.
+  An empty variable counts as not set. `agentkit work run` and `work resume` never fall back to
+  demo: without any provider they end with exit 3 unless demo is chosen explicitly (`--demo`, or
+  `demo` as the provider).
 - `azure` / `openai` / `anthropic`: erzwingt den jeweiligen Pfad (`openai` deckt auch lokale Server ab).
 - `openai/responses`: der OpenAI-Pfad (dieselben `OPENAI_*`-Werte), fest auf der Responses API —
   wie `openai` mit `--wire-api responses`. `--wire-api chat` bzw. `OPENAI_WIRE_API=chat` dazu
