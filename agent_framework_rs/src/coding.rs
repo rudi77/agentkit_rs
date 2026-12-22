@@ -11,9 +11,10 @@
 //! and declarations with the optional `repo_map`.
 
 use crate::agent::{stopped, Cancel, RunHandle};
-use crate::hooks::Hooks;
+use crate::hooks::{Hooks, PostObserver};
 use crate::tools::{ToolEffect, ToolRegistry};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, RwLock};
@@ -306,6 +307,20 @@ struct UndoStack {
     entries: Vec<Checkpoint>,
     /// `None` = in memory only (the default).
     store: Option<CheckpointStore>,
+    /// How many entries were trimmed so far. Added to an index it gives a
+    /// position that trimming does not shift.
+    trimmed: usize,
+    /// Rises with every undo: positions noted before it are void.
+    epoch: usize,
+}
+
+/// What [`CodingTools::note_unchanged_files`] saw.
+struct NotedFiles {
+    epoch: usize,
+    /// The position after the newest entry at that time.
+    end: usize,
+    /// Position of the entry, its file, the content of the file.
+    files: Vec<(usize, PathBuf, Fingerprint)>,
 }
 
 impl UndoStack {
@@ -319,13 +334,20 @@ impl UndoStack {
 
     fn trim(&mut self) {
         let dropped = trim_checkpoints(&mut self.entries);
+        self.trimmed += dropped;
         if let Some(store) = &mut self.store {
             store.drop_oldest(dropped);
         }
     }
 
+    /// The position the next entry will get.
+    fn end(&self) -> usize {
+        self.trimmed + self.entries.len()
+    }
+
     fn pop(&mut self) -> Option<Checkpoint> {
         let cp = self.entries.pop()?;
+        self.epoch += 1;
         if let Some(store) = &mut self.store {
             store.drop_newest();
         }
@@ -350,8 +372,8 @@ pub struct Checkpoint {
     /// Pfad wie vom Modell angegeben (für die Anzeige).
     pub pfad: String,
     pub vorher: Vorzustand,
-    /// The file as the edit left it, recorded only while the stack is kept on
-    /// disk. `/undo` then refuses when the file changed since (in another
+    /// The file as the edit and its `post_tool` hooks left it, recorded only
+    /// while the stack is kept on disk. `/undo` then refuses when the file changed since (in another
     /// session, by hand) instead of overwriting work it never saw.
     pub(crate) nachher: Option<Fingerprint>,
 }
@@ -1966,6 +1988,84 @@ impl CodingTools {
         }
     }
 
+    /// For [`crate::hooks::Hooks::wrap_observed`]: a `post_tool` hook such as a
+    /// formatter belongs to the edits it reworks, also when it runs over the
+    /// whole project. Notes which files are still as recorded right before
+    /// the hooks, and records those that differ afterwards, however the hooks
+    /// ended. A file changed by someone else BEFORE the hooks is not noted, so
+    /// `/undo` keeps refusing it. A change by someone else WHILE they run cannot
+    /// be told apart from theirs.
+    fn observe_post_hooks(&self) -> Box<dyn FnOnce()> {
+        let Some(noted) = self.note_unchanged_files() else {
+            return Box::new(|| {});
+        };
+        let me = self.clone();
+        Box::new(move || me.record_reworked_files(noted))
+    }
+
+    /// `None` without a store: in memory no fingerprint is ever compared.
+    /// Reads files, so the stack is locked only for a copy of what to compare.
+    fn note_unchanged_files(&self) -> Option<NotedFiles> {
+        let (epoch, end, recorded) = {
+            let stack = self.checkpoints.lock().unwrap();
+            stack.store.as_ref()?;
+            let recorded: Vec<(usize, String, Option<Fingerprint>)> = stack
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(i, cp)| (stack.trimmed + i, cp.pfad.clone(), cp.nachher))
+                .collect();
+            (stack.epoch, stack.end(), recorded)
+        };
+        let mut seen = HashSet::new();
+        let mut files = Vec::new();
+        // Only the newest entry of a file describes its present state.
+        for (position, name, after) in recorded.into_iter().rev() {
+            let Ok(path) = self.safe(&name) else {
+                continue;
+            };
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            if let Some(after) = after.filter(|after| after.matches_file(&path)) {
+                files.push((position, path, after));
+            }
+        }
+        Some(NotedFiles { epoch, end, files })
+    }
+
+    fn record_reworked_files(&self, noted: NotedFiles) {
+        for (position, path, before) in noted.files {
+            if before.matches_file(&path) {
+                continue;
+            }
+            let Some(now) = Fingerprint::of_file(&path, READ_FILE_MAX_BYTES) else {
+                continue;
+            };
+            let mut stack = self.checkpoints.lock().unwrap();
+            // An undo meanwhile: the positions may name other entries.
+            if stack.epoch != noted.epoch {
+                return;
+            }
+            // Edited again meanwhile: the content belongs to that newer entry.
+            let newer = noted.end.saturating_sub(stack.trimmed);
+            if stack.entries[newer.min(stack.entries.len())..]
+                .iter()
+                .any(|cp| self.safe(&cp.pfad).is_ok_and(|p| p == path))
+            {
+                continue;
+            }
+            // `None`: trimmed meanwhile.
+            if let Some(i) = position.checked_sub(stack.trimmed) {
+                let UndoStack { entries, store, .. } = &mut *stack;
+                entries[i].nachher = Some(now);
+                if let Some(store) = store {
+                    store.update(i, &entries[i]);
+                }
+            }
+        }
+    }
+
     /// `Ok` when the file is still as the edit of `cp` left it, or when there
     /// is nothing to compare with. A file that was undone already fails here
     /// too: that is what stops a stale entry (its file could not be deleted)
@@ -1977,12 +2077,7 @@ impl CodingTools {
         if matches!(cp.vorher, Vorzustand::NichtGesichert) {
             return Ok(());
         }
-        let jetzt = self
-            .safe(&cp.pfad)
-            .ok()
-            .and_then(|p| std::fs::read(p).ok())
-            .map(|bytes| Fingerprint::of(&bytes));
-        if jetzt == Some(erwartet) {
+        if self.safe(&cp.pfad).is_ok_and(|p| erwartet.matches_file(&p)) {
             return Ok(());
         }
         Err(format!(
@@ -2460,7 +2555,11 @@ Verhalten herstellt."
             }
             if !self.hooks.is_empty() {
                 let (hooks, ws, run) = (&self.hooks, &self.inner.workspace, self.run.clone());
-                registry.wrap(&name, |f| hooks.wrap(&name, f, ws, run));
+                let me = self.clone();
+                let observe: PostObserver = Arc::new(move || me.observe_post_hooks());
+                registry.wrap(&name, |f| {
+                    hooks.wrap_observed(&name, f, ws, run, Some(observe))
+                });
             }
         }
     }
