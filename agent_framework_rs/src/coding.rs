@@ -2681,8 +2681,28 @@ fn walk_files(root: &Path, cancel: Option<&Cancel>, git: Option<&GitVisible>) ->
 /// Deadline of every git child of the coding tools.
 const GIT_TIMEOUT_SECS: u64 = 30;
 
-/// `git -C <repo>` that cannot start a program from the repository's own
-/// configuration.
+/// Variables that point Git at another repository, index or object store
+/// (`git rev-parse --local-env-vars` without the configuration ones). A Git
+/// hook that starts the agent passes them on; they win over `-C`, so Git would
+/// answer for another repository than the one asked about.
+const GIT_LOCATION_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_GRAFT_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+];
+
+/// `git -C <repo>` that stays with that repository, whatever the environment
+/// says ([`GIT_LOCATION_VARS`]), and cannot start a program from the
+/// repository's own configuration.
 ///
 /// That configuration is workspace content, so it is untrusted, and the
 /// callers (the `git_*` tools, the Git filter of `glob_files`/`grep`) run
@@ -2696,6 +2716,9 @@ fn hardened_git(repo: &Path) -> Command {
         .arg(repo)
         .args(["-c", "color.ui=false"])
         .args(["-c", "core.fsmonitor=false", "-c", "core.pager=cat"]);
+    for var in GIT_LOCATION_VARS {
+        cmd.env_remove(var);
+    }
     cmd
 }
 
@@ -3509,6 +3532,56 @@ mod tests {
             !dir.join("spaet").exists(),
             "das Kindeskind lief nach dem Abbruch weiter"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A Git hook that starts the agent hands down `GIT_DIR` and friends. The
+    /// `git_*` tools still report on the workspace.
+    #[test]
+    fn git_tools_ignore_an_inherited_repository_location() {
+        // The variables belong to the whole process, so the tools run in a
+        // child process of their own.
+        const WORKSPACE: &str = "AGENTKIT_TEST_GIT_WORKSPACE";
+        if let Some(ws) = std::env::var_os(WORKSPACE) {
+            let ct = CodingTools::new(ws.to_str().unwrap(), false);
+            let status = ct.git_status("").unwrap();
+            assert!(status.contains("mine-untracked.txt"), "{status}");
+            assert!(!status.contains("other"), "{status}");
+            let log = ct.git_log("", 5, "").unwrap();
+            assert!(log.contains("commit-mine"), "{log}");
+            let diff = ct.git_diff("", "", "", false).unwrap();
+            assert!(diff.contains("changed-mine"), "{diff}");
+            return;
+        }
+        let dir = temp_ws("git_location");
+        for name in ["mine", "other"] {
+            let repo = dir.join(name);
+            std::fs::create_dir_all(&repo).unwrap();
+            let git = |args: &[&str]| {
+                let done = hardened_git(&repo).args(args).output().unwrap();
+                assert!(done.status.success(), "{done:?}");
+            };
+            git(&["init", "-q"]);
+            git(&["config", "user.email", "t@example.com"]);
+            git(&["config", "user.name", "t"]);
+            git(&["config", "commit.gpgsign", "false"]);
+            std::fs::write(repo.join("f.txt"), "old\n").unwrap();
+            git(&["add", "-A"]);
+            git(&["commit", "-qm", &format!("commit-{name}")]);
+            std::fs::write(repo.join("f.txt"), format!("changed-{name}\n")).unwrap();
+            std::fs::write(repo.join(format!("{name}-untracked.txt")), "").unwrap();
+        }
+        let other = dir.join("other");
+        let status = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("coding::tests::git_tools_ignore_an_inherited_repository_location")
+            .env(WORKSPACE, dir.join("mine"))
+            .env("GIT_DIR", other.join(".git"))
+            .env("GIT_WORK_TREE", &other)
+            .env("GIT_INDEX_FILE", other.join(".git").join("index"))
+            .status()
+            .unwrap();
+        assert!(status.success());
         std::fs::remove_dir_all(&dir).ok();
     }
 

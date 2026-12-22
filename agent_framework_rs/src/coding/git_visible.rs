@@ -95,25 +95,6 @@ pub(super) fn fold_case(path: &str) -> String {
     }
 }
 
-/// Variables that point Git at another repository, index or object store
-/// (`git rev-parse --local-env-vars` without the configuration ones). A Git
-/// hook that starts the agent passes them on; they win over `-C` and would
-/// filter the search root against the wrong repository.
-const GIT_LOCATION_VARS: &[&str] = &[
-    "GIT_DIR",
-    "GIT_WORK_TREE",
-    "GIT_IMPLICIT_WORK_TREE",
-    "GIT_INDEX_FILE",
-    "GIT_COMMON_DIR",
-    "GIT_OBJECT_DIRECTORY",
-    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
-    "GIT_GRAFT_FILE",
-    "GIT_NO_REPLACE_OBJECTS",
-    "GIT_REPLACE_REF_BASE",
-    "GIT_PREFIX",
-    "GIT_SHALLOW_FILE",
-];
-
 /// Ask Git which files below the directory `root` it does not ignore.
 ///
 /// `None` means "do not filter": `root` is not inside a work tree (or Git
@@ -125,9 +106,6 @@ const GIT_LOCATION_VARS: &[&str] = &[
 pub(super) fn git_visible(root: &Path, cancel: Option<&Cancel>) -> Option<GitVisible> {
     let run = |args: &[&str]| {
         let mut cmd = hardened_git(root);
-        for var in GIT_LOCATION_VARS {
-            cmd.env_remove(var);
-        }
         cmd.args(args);
         match run_with_timeout(cmd, GIT_TIMEOUT_SECS, cancel) {
             Ok(RunOutcome::Done(out)) => Some(out),
