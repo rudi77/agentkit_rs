@@ -7,10 +7,10 @@
 //! sieht garantiert einen konsistenten Stand, ohne Transaktionsklammer und ohne
 //! irgendeinen Schreiber zu blockieren.
 //!
-//! Kosten: der Neubau kopiert Vektoren aus `Arc`s (Zeigerkopien) und die
-//! Hash-Indizes (flache Kopie der Schlüssel). Das ist O(n) pro Mutation und bei
-//! den hier erwarteten Größen (≤ ~10⁵ Claims) im einstelligen Millisekundenbereich
-//! — die Grenze steht bewusst in der README.
+//! Cost: a rebuild copies vectors of `Arc`s (pointer copies) and the hash
+//! indexes (a flat copy of the keys). That is O(n) per mutation; the README
+//! names the limit. The word tables for seed selection are only copied when a
+//! commit adds an entity or changes its text (see `crate::seed_index`).
 
 use std::collections::HashMap;
 use std::sync::Arc;
@@ -21,6 +21,8 @@ use crate::model::{
     name_marks, normalize, ClaimId, EntityId, EpisodeId, GraphClaim, GraphEntity, GraphEpisode,
     GraphLayer, GraphRevision, GraphScope, GraphSource, GraphView, SourceId,
 };
+use crate::retrieval::TokenSet;
+use crate::seed_index::{same_text, SeedHit, SeedIndex};
 
 /// Die kleinste Einheit einer Änderung: ein vollständiger Datensatz.
 ///
@@ -55,6 +57,9 @@ pub struct GraphIndex {
     /// im Claim selbst). Die Traversierung ist ungerichtet — „was hängt an X?"
     /// ist die Frage, nicht „was zeigt von X weg?".
     incident: HashMap<EntityId, Vec<usize>>,
+    /// Behind an `Arc`, so that a commit without a change to an entity's text
+    /// shares it with the previous snapshot.
+    seeds: Arc<SeedIndex>,
 }
 
 impl GraphIndex {
@@ -130,6 +135,12 @@ impl GraphIndex {
             .unwrap_or(&[])
             .iter()
             .map(|p| &self.claims[*p])
+    }
+
+    /// What each entity (in the order of [`GraphIndex::entities`]) has in
+    /// common with a question, hidden entities included.
+    pub(crate) fn seed_hits(&self, question: &TokenSet) -> Vec<SeedHit> {
+        self.seeds.hits(self.entities.len(), question)
     }
 
     /// Entities, deren normalisiertes Alias exakt passt — gefiltert auf die Sicht.
@@ -228,11 +239,16 @@ impl GraphIndex {
                 let pos = match self.entity_pos.get(&entity.id) {
                     Some(p) => {
                         let p = *p;
+                        if !same_text(&self.entities[p], &entity) {
+                            let old = Some(&*self.entities[p]);
+                            Arc::make_mut(&mut self.seeds).update(p, old, &entity);
+                        }
                         self.entities[p] = Arc::new(entity);
                         p
                     }
                     None => {
                         let p = self.entities.len();
+                        Arc::make_mut(&mut self.seeds).update(p, None, &entity);
                         self.entity_pos.insert(entity.id.clone(), p);
                         self.entities.push(Arc::new(entity));
                         p
