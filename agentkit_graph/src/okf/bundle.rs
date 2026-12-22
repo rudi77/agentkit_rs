@@ -227,6 +227,7 @@ fn basename(path: &str) -> &str {
 /// Zuordnung Datensatz → bundle-relativer Pfad für EINEN Stand. Deterministisch:
 /// derselbe Index ergibt immer dieselben Pfade, weil die Kollisionsauflösung
 /// über `model::id_order` läuft — eine totale, stabile Ordnung.
+#[derive(Clone)]
 pub struct Layout {
     entity_paths: BTreeMap<EntityId, String>,
     episode_paths: BTreeMap<EpisodeId, String>,
@@ -306,34 +307,25 @@ impl Layout {
         self.episode_paths.get(id).map(String::as_str)
     }
 
-    /// Takes the paths of `ids` from the disk where the document lies at
-    /// another path of the same directory. The computed one is off when a
-    /// document was recorded while a quarantined one reserved its name, and
-    /// the reservation has ended since.
-    fn follow_disk<'a>(&mut self, root: &Path, ids: impl IntoIterator<Item = &'a EntityId>) {
-        let holds = |path: &Path, id: &EntityId| {
-            load_file(root, path).is_ok_and(|ops| {
-                ops.iter()
-                    .any(|op| matches!(op, GraphOp::Entity(e) if &e.id == id))
-            })
-        };
-        for id in ids {
-            let Some(path) = self.entity_paths.get_mut(id) else {
+    /// This layout with the names from the time of a quarantine that has ended
+    /// since. A document recorded while its name was reserved got its ID as a
+    /// suffix, and it stays there until the entity is written again. `holds`
+    /// says whether the document at a path belongs to an entity. Only this one
+    /// other name is considered: a document the user has moved or renamed does
+    /// not count as written by the graph.
+    fn with_suffixes(&self, index: &GraphIndex, holds: impl Fn(&str, &str) -> bool) -> Layout {
+        let mut layout = self.clone();
+        for (id, path) in &mut layout.entity_paths {
+            let Some(entity) = index.entity(id) else {
                 continue;
             };
-            if holds(&root.join(&*path), id) {
-                continue;
-            }
-            let dir = dir_of(path);
-            let mut files = Vec::new();
-            // Best effort: without a document the computed path stays.
-            let _ = collect_md_files(&root.join(&dir), &mut files);
-            files.sort();
-            let found = files.iter().find(|file| holds(file, id));
-            if let Some(name) = found.and_then(|file| file.file_name()) {
-                *path = format!("{dir}/{}", name.to_string_lossy());
+            let name = slug(&entity.canonical_name);
+            let suffixed = format!("{}/{name}-{}.md", dir_of(path), lowercase_id(id));
+            if *path != suffixed && !holds(path, id) && holds(&suffixed, id) {
+                *path = suffixed;
             }
         }
+        layout
     }
 
     /// Für `doc::render_entity` — Titel und bundle-absoluter Pfad (`/working/…`).
@@ -680,7 +672,7 @@ pub fn commit(
 ) -> Result<(), GraphError> {
     pruefe_schreibbare_struktur(root)?;
     let reserved = reserved_paths(root);
-    let mut layout_old = Layout::with_reserved(previous, &reserved);
+    let layout_old = Layout::with_reserved(previous, &reserved);
     let layout_next = Layout::with_reserved(next, &reserved);
     let (mut touched_entities, touched_episodes) = touched_ids(ops);
 
@@ -703,40 +695,31 @@ pub fn commit(
         .filter(|id| !touched_entities.contains(id))
         .collect();
     touched_entities.extend(verdraengt.iter().cloned());
-    layout_old.follow_disk(root, &touched_entities);
+    // Read before anything is written. Every entity of a scope that this commit
+    // empties is among the touched ones.
+    let layout_disk = layout_old.with_suffixes(previous, |path, id| {
+        touched_entities.contains(id)
+            && read_target(root, &root.join(path)).is_ok_and(|records| holds_entity(&records, id))
+    });
 
-    // A document at a new path must not overwrite the user's own file.
-    let entity_moves = touched_entities
-        .iter()
-        .map(|id| (layout_old.entity_path(id), layout_next.entity_path(id)));
-    let episode_moves = touched_episodes
-        .iter()
-        .map(|id| (layout_old.episode_path(id), layout_next.episode_path(id)));
-    for (old, new) in entity_moves.chain(episode_moves) {
-        let Some(path) = new.filter(|_| new != old).map(|rel| root.join(rel)) else {
-            continue;
-        };
-        if path.exists() && load_file(root, &path)?.is_empty() {
-            return Err(foreign_file(&path));
+    // Every target is read before anything is written ([`read_target`]).
+    for id in &touched_episodes {
+        if let Some(path) = layout_next.episode_path(id) {
+            read_target(root, &root.join(path))?;
         }
     }
 
     // The layout can differ from the disk: a document was renamed back from
     // quarantine by hand, or a quarantined one was deleted, which frees its
-    // name for a record that lies at another path. So every target is read
-    // before anything is written. The user's own file ends the commit, and a
-    // record whose document would be overwritten is written to its own path
-    // first.
+    // name for a record that lies at another path. A record whose document
+    // would be overwritten is written to its own path first.
     let mut displaced: Vec<EntityId> = Vec::new();
     let mut to_check: Vec<EntityId> = touched_entities.iter().cloned().collect();
     while let Some(id) = to_check.pop() {
         let Some(path) = layout_next.entity_path(&id).map(|rel| root.join(rel)) else {
             continue;
         };
-        let records = match load_file(root, &path) {
-            Ok(records) if records.is_empty() && path.exists() => return Err(foreign_file(&path)),
-            records => records.unwrap_or_default(),
-        };
+        let records = read_target(root, &path)?;
         let Some(owner) = records.iter().find_map(|op| match op {
             GraphOp::Entity(e) if e.id != id => Some(&e.id),
             _ => None,
@@ -788,7 +771,7 @@ pub fn commit(
         let blockiert = |id: &EntityId| {
             let ziel = layout_next.entity_path(id);
             pending.iter().any(|other| {
-                *other != id && ziel.is_some() && layout_old.entity_path(other) == ziel
+                *other != id && ziel.is_some() && layout_disk.entity_path(other) == ziel
             })
         };
         let (wartend, bereit): (Vec<&EntityId>, Vec<&EntityId>) =
@@ -815,9 +798,9 @@ pub fn commit(
     //    woanders liegt (Promotion). Ein Absturz zwischen 1/2 und hier
     //    hinterlässt dieselbe ID in zwei Dateien — genau die Situation, die
     //    die Revisions-Regel in `load` auflöst.
-    //    Nicht löschen, wenn am alten Pfad inzwischen das Dokument einer
-    //    ANDEREN Entity liegt (Schritt 0) — das wäre deren frisch
-    //    geschriebene Datei.
+    //    Never the document of ANOTHER entity, written in step 0, and never
+    //    the user's own file: the layout can name a path at which the record
+    //    does not lie.
     let belegt: HashSet<&str> = layout_next
         .entity_paths
         .values()
@@ -825,11 +808,11 @@ pub fn commit(
         .collect();
     for id in &touched_entities {
         if let (Some(old_path), Some(new_path)) =
-            (layout_old.entity_path(id), layout_next.entity_path(id))
+            (layout_disk.entity_path(id), layout_next.entity_path(id))
         {
             if old_path != new_path && !belegt.contains(old_path) {
                 let full = root.join(old_path);
-                if full.exists() {
+                if read_target(root, &full).is_ok_and(|records| holds_entity(&records, id)) {
                     std::fs::remove_file(&full)
                         .map_err(|e| GraphError::Io(format!("{}: {e}", full.display())))?;
                 }
@@ -847,7 +830,7 @@ pub fn commit(
         &touched_episodes,
     );
     write_indexes(root, next, &layout_next, Some(&refresh))?;
-    remove_stale_indexes(root, previous, &layout_old, &layout_next)
+    remove_stale_indexes(root, previous, [&layout_old, &layout_disk], &layout_next)
 }
 
 /// Rewrites the whole bundle from `index` and removes orphaned graph documents.
@@ -862,17 +845,15 @@ pub fn rewrite(root: &Path, previous: &GraphIndex, index: &GraphIndex) -> Result
     let reserved = reserved_paths(root);
     let layout = Layout::with_reserved(index, &reserved);
     let orphans = find_orphans(root, &layout)?;
-    // Before the documents change: the index files of the scopes that go name
-    // them by their paths on disk.
-    let mut layout_old = Layout::with_reserved(previous, &reserved);
-    let kept_dirs = target_dirs(&layout);
-    let leaving: Vec<EntityId> = layout_old
-        .entity_paths
+    let layout_old = Layout::with_reserved(previous, &reserved);
+    // All documents of a scope that goes are orphans.
+    let owners: HashMap<&str, &str> = orphans
         .iter()
-        .filter(|(_, path)| !kept_dirs.contains(&dir_of(path)))
-        .map(|(id, _)| id.clone())
+        .filter_map(|orphan| Some((orphan.rel.as_str(), orphan.entity.as_deref()?)))
         .collect();
-    layout_old.follow_disk(root, &leaving);
+    let layout_disk = layout_old.with_suffixes(previous, |path, id| {
+        owners.get(path).is_some_and(|o| *o == id)
+    });
 
     let mut entity_ids: Vec<&EntityId> = layout.entity_paths.keys().collect();
     entity_ids.sort_by_key(|id| id_order(id));
@@ -887,11 +868,11 @@ pub fn rewrite(root: &Path, previous: &GraphIndex, index: &GraphIndex) -> Result
     }
 
     write_indexes(root, index, &layout, None)?;
-    for path in orphans {
-        std::fs::remove_file(&path)
+    for Orphan { path, .. } in &orphans {
+        std::fs::remove_file(path)
             .map_err(|e| GraphError::Io(format!("{}: {e}", path.display())))?;
     }
-    remove_stale_indexes(root, previous, &layout_old, &layout)
+    remove_stale_indexes(root, previous, [&layout_old, &layout_disk], &layout)
 }
 
 fn refresh_dirs(
@@ -995,13 +976,22 @@ fn write_episode_doc(
     write_file_atomic(&root.join(path), &text)
 }
 
+/// A graph document that a rewrite removes.
+struct Orphan {
+    path: std::path::PathBuf,
+    /// `path` relative to the bundle, with `/`, as in a [`Layout`].
+    rel: String,
+    /// The entity it describes; `None` for an episode.
+    entity: Option<EntityId>,
+}
+
 /// The graph documents that the layout no longer contains. Runs before a rewrite
 /// changes anything and fails when the rewrite could not be complete:
 ///
 /// - A document that cannot be read may contain a record that is being deleted.
 ///   Skipping it would bring the record back later.
 /// - A file without graph records at the path of a document is the user's own.
-fn find_orphans(root: &Path, layout: &Layout) -> Result<Vec<std::path::PathBuf>, GraphError> {
+fn find_orphans(root: &Path, layout: &Layout) -> Result<Vec<Orphan>, GraphError> {
     let expected: HashSet<&str> = layout
         .entity_paths
         .values()
@@ -1016,12 +1006,7 @@ fn find_orphans(root: &Path, layout: &Layout) -> Result<Vec<std::path::PathBuf>,
     let mut documents = HashSet::new();
     let mut orphans = Vec::new();
     for path in files {
-        let records = load_file(root, &path).map_err(|e| {
-            GraphError::Invalid(format!(
-                "nothing changed, because a document cannot be read: {e} \
-                 (`agentkit graph doctor --repair` sets such documents aside)"
-            ))
-        })?;
+        let records = load_file(root, &path).map_err(unreadable)?;
         if records.is_empty() {
             continue; // the user's own Markdown
         }
@@ -1031,7 +1016,15 @@ fn find_orphans(root: &Path, layout: &Layout) -> Result<Vec<std::path::PathBuf>,
             .to_string_lossy()
             .replace('\\', "/");
         if !expected.contains(rel.as_str()) {
-            orphans.push(path);
+            let entity = records.into_iter().find_map(|op| match op {
+                GraphOp::Entity(e) => Some(e.id),
+                _ => None,
+            });
+            orphans.push(Orphan {
+                path,
+                rel: rel.clone(),
+                entity,
+            });
         }
         documents.insert(rel);
     }
@@ -1041,6 +1034,37 @@ fn find_orphans(root: &Path, layout: &Layout) -> Result<Vec<std::path::PathBuf>,
         }
     }
     Ok(orphans)
+}
+
+/// The records at a path that is about to be written; none if it is free.
+/// Fails for everything that a write would destroy: the user's own file,
+/// anything but a regular file, and a document that cannot be read.
+fn read_target(root: &Path, path: &Path) -> Result<Vec<GraphOp>, GraphError> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(GraphError::Io(format!("{}: {e}", path.display()))),
+        // Never opened: reading a pipe would block with the commit lock held.
+        Ok(meta) if !meta.is_file() => return Err(foreign_file(path)),
+        Ok(_) => {}
+    }
+    let records = load_file(root, path).map_err(unreadable)?;
+    if records.is_empty() {
+        return Err(foreign_file(path));
+    }
+    Ok(records)
+}
+
+fn holds_entity(records: &[GraphOp], id: &str) -> bool {
+    records
+        .iter()
+        .any(|op| matches!(op, GraphOp::Entity(e) if e.id == id))
+}
+
+fn unreadable(e: GraphError) -> GraphError {
+    GraphError::Invalid(format!(
+        "nothing changed, because a document cannot be read: {e} \
+         (`agentkit graph doctor --repair` sets such documents aside)"
+    ))
 }
 
 fn foreign_file(path: &Path) -> GraphError {
@@ -1055,18 +1079,24 @@ fn foreign_file(path: &Path) -> GraphError {
 /// `previous` and `next`; otherwise they would keep listing removed records.
 ///
 /// A file goes only when it is what this module wrote for `previous`. Anything
-/// else is the user's work and stays.
+/// else is the user's work and stays. `layouts_old` are the possible names of
+/// the previous documents ([`Layout::with_suffixes`]): the index was written
+/// either during a quarantine or after it.
 fn remove_stale_indexes(
     root: &Path,
     previous: &GraphIndex,
-    layout_old: &Layout,
+    layouts_old: [&Layout; 2],
     layout_next: &Layout,
 ) -> Result<(), GraphError> {
+    // The layouts differ only in the file names of entities.
+    let layout_old = layouts_old[0];
     for dir in target_dirs(layout_old).difference(&target_dirs(layout_next)) {
-        let entities = entities_in_dir(previous, layout_old, dir);
         let has_episodes = !episodes_in_dir(previous, layout_old, dir).is_empty();
-        let written = render_target_index(dir, &entities, has_episodes);
-        remove_if_unchanged(&root.join(dir).join("index.md"), &written, false)?;
+        for layout in layouts_old {
+            let entities = entities_in_dir(previous, layout, dir);
+            let written = render_target_index(dir, &entities, has_episodes);
+            remove_if_unchanged(&root.join(dir).join("index.md"), &written, false)?;
+        }
     }
     for dir in episode_scopes(layout_old).difference(&episode_scopes(layout_next)) {
         let episodes = episodes_in_dir(previous, layout_old, dir);

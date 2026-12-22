@@ -977,9 +977,11 @@ attempt is journaled as failed with the reason (`FailureKind::CommitFailure`), i
 coordinator stops the run before it releases the item, so a free worker does not start the next
 attempt. The changes stay uncommitted in the item's worktree, and the next attempt continues on
 them instead of starting clean. They are kept for that one attempt: if it fails or is interrupted
-before its own commit, the rollback discards them. An attempt that never begins does not use them
-up: if it is stopped, or finds the usage budget used up, before its first model call and tool call,
-the changes stay for the attempt after it. If the worktree is not on the item branch, the
+before its own commit, the rollback discards them. An attempt that delivers nothing but
+leaves them exactly as it found them does not use them up: they stay for the attempt after it. That
+covers a stop, a used-up budget, an executor error, a conflict between predecessors and a crash.
+The runtime compares a fingerprint of the worktree (branch, commit and the tree of all files a
+commit would record), taken before the agent starts. If the worktree is not on the item branch, the
 next attempt creates it anew; the error names the worktree, so that its content can be saved first.
 
 One check decides whether the work of an attempt is on the item branch (`delivery::check`), and
@@ -991,7 +993,8 @@ worktree must be on the item branch with nothing left to commit; for an item tha
 `HumanApproval` or `IndependentAgent` the worktree may be gone. The runner also requires that the
 synchronous checks leave every commit on the item branch that was there before them. This includes
 the commits of earlier attempts, so a retry that changes nothing itself is not completed without
-them. The check has three results:
+them. A check that rejects, is stopped or cannot run is held to the same rule: a lost commit stops
+the run with its ID instead of starting a retry on the shortened branch. The check has three results:
 
 - **The work is there:** the item continues.
 - **The work is missing**, for example with a journal of an older version that recorded the success

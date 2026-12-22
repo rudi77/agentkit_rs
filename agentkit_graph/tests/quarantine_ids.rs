@@ -214,7 +214,7 @@ fn documents(dir: &Path) -> Vec<(PathBuf, String)> {
         let path = entry.path();
         if path.is_dir() {
             found.extend(documents(&path));
-        } else if path.to_string_lossy().contains(".md") {
+        } else if path.file_name().unwrap().to_string_lossy().contains(".md") {
             let text = std::fs::read_to_string(&path).unwrap_or_default();
             found.push((path, text));
         }
@@ -278,4 +278,58 @@ fn an_own_note_is_not_overwritten_by_a_displaced_record_either() {
     std::fs::write(&document, "# My own note\n").unwrap();
 
     assert_refused(&bundle, "Foo E3", "Qux");
+}
+
+/// `Foo` in `foo-e3.md` since a quarantine that has ended, and the store opened
+/// before the user puts `text` at `foo.md`.
+fn note_beside_an_open_store(name: &str, text: &str) -> (Bundle, GraphStore, PathBuf) {
+    let bundle = Bundle::new(name);
+    bundle.learn("Foo", "Bar");
+    let document = bundle.document("foo");
+    let broken = quarantine(&document);
+    bundle.learn("Foo", "Baz");
+    std::fs::remove_file(broken).unwrap();
+    let store = GraphStore::open(&bundle.0).unwrap();
+    std::fs::write(&document, text).unwrap();
+    (bundle, store, document)
+}
+
+/// Opening the graph with this file fails, but the store is open already.
+#[test]
+fn an_unreadable_file_at_the_target_ends_the_commit() {
+    let text = "---\ntitle: a\ntitle: b\n---\n\nMy note\n";
+    let (bundle, store, document) = note_beside_an_open_store("unreadable", text);
+    let before = documents(&bundle.0);
+
+    let draft = ClaimDraft::new("Foo", "uses", "Qux", SourceDraft::new("test_run"));
+    let access = GraphAccess::session("tester", "ws", "s1");
+    let err = store
+        .submit(GraphWriteCommand::RecordClaim(draft), &access)
+        .unwrap_err()
+        .to_string();
+
+    assert!(err.contains("nothing changed"), "{err}");
+    assert!(err.contains("foo.md"), "{err}");
+    assert_eq!(documents(&bundle.0), before);
+    assert_eq!(std::fs::read_to_string(document).unwrap(), text);
+}
+
+/// The layout names `foo.md` as the old path of `Foo`. A promotion must not
+/// delete what the user has put there, readable or not.
+#[test]
+fn a_promotion_does_not_delete_an_own_note() {
+    for (name, text) in [
+        ("promote_note", "# My own note\n"),
+        ("promote_unreadable", "---\ntitle: a\ntitle: b\n---\n"),
+    ] {
+        let (_bundle, store, document) = note_beside_an_open_store(name, text);
+        let claim_id = store.snapshot().claims().next().unwrap().id.clone();
+        let access = GraphAccess::session("tester", "ws", "s1");
+
+        store
+            .submit(GraphWriteCommand::PromoteClaim { claim_id }, &access)
+            .unwrap();
+
+        assert_eq!(std::fs::read_to_string(document).unwrap(), text, "{name}");
+    }
 }
