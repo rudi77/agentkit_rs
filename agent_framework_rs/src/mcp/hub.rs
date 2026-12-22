@@ -1,10 +1,12 @@
 //! The MCP servers of a session, declared in `.mcp.json` and switched on and
 //! off by the frontends (pipe, REPL, TUI).
 //!
-//! [`McpHub`] holds the sessions, built once, and an atomic `enabled` flag per
-//! server. Only the flag is switched, so the hub can be shared through `Arc`:
-//! the `task` tool reads the servers active right now when it starts a
-//! sub-agent. `register_enabled` puts the tools of the active servers into a
+//! [`McpHub`] holds one entry per server with its session. The list is fixed
+//! after the connect; what changes later sits behind atomics, locks and a
+//! set-once cell: whether a server is on and wanted, its active tools, and the
+//! session of a server that connected only on a retry. So the hub can be shared
+//! through `Arc`: the `task` tool reads the servers active right now when it
+//! starts a sub-agent. `register_enabled` puts the tools of the active servers into a
 //! `ToolRegistry` as `mcp__<server>__<tool>`, for main and sub-agents alike.
 
 #[cfg(feature = "mcp-http")]
