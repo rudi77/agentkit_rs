@@ -32,7 +32,8 @@ pub(crate) use checkpoint_store::warn_user;
 pub use checkpoint_store::{purge_checkpoints, purge_workspace_checkpoints, sweep_orphans};
 use checkpoint_store::{CheckpointStore, Fingerprint};
 use git_visible::{git_visible, GitVisible, Visibility};
-pub(crate) use shells::lifeline::{spawn_tied, Lifeline};
+// Public for crates that run commands of their own (agentkit_work).
+pub use shells::lifeline::{spawn_tied, Lifeline};
 use shells::BackgroundShells;
 
 /// Switches `web_fetch` on for a run: `1` or `true` (see
@@ -3161,12 +3162,7 @@ fn drain<R: std::io::Read + Send + 'static>(
 /// from the child. A grandchild whose parent already exited is no longer on
 /// that chain and keeps running. Background shells therefore also run in a
 /// Job Object (`shells::lifeline`), which catches those too.
-///
-/// Public for crates that start commands of their own (agentkit_work runs
-/// verification commands). Contract on Unix: the child must lead its own
-/// process group (`CommandExt::process_group(0)`), otherwise only the child
-/// itself is hit.
-pub fn kill_tree(child: &mut std::process::Child) {
+fn kill_tree(child: &mut std::process::Child) {
     #[cfg(windows)]
     {
         // Before `Child::kill`: once the child is gone, `taskkill` finds no
