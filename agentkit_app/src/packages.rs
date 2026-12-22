@@ -900,15 +900,16 @@ pub fn release_url(kind: Kind) -> String {
 }
 
 /// The tag of the latest stable release, from the redirect of its web page. The
-/// GitHub API limits anonymous requests per IP address, so it is asked only if
-/// the page gives no answer, for example behind an adapter that does not report
-/// redirects. An answer that names anything but a release of [`REPO`] is an error.
+/// redirect itself is never followed; it must name a release of [`REPO`].
+/// Any other answer of the page is an error. The GitHub API, which limits
+/// anonymous requests per IP address, is asked only without an answer.
 fn latest_tag(net: &dyn Netz) -> Result<String, String> {
     let latest = format!("https://github.com/{REPO}/releases/latest");
-    let tag = match net.final_url(&latest) {
-        Ok(url) => url
-            .strip_prefix(&format!("https://github.com/{REPO}/releases/tag/"))
-            .ok_or_else(|| format!("{latest} leads to {url}, not to a release of {REPO}."))?
+    let tag = match net.redirect(&latest) {
+        Ok(target) => target
+            .as_deref()
+            .and_then(|url| url.strip_prefix(&format!("https://github.com/{REPO}/releases/tag/")))
+            .ok_or_else(|| format!("{latest} does not lead to a release of {REPO}."))?
             .to_string(),
         Err(page) => latest_release_tag(net).map_err(|api| format!("{page}; {api}"))?,
     };
@@ -1712,7 +1713,7 @@ mod tests {
 
     /// Answers the release page with `page` and serves the assets of v1.2.3.
     struct RedirectNet {
-        page: &'static str,
+        page: Option<&'static str>,
         assets: PackageNet,
     }
 
@@ -1725,9 +1726,9 @@ mod tests {
             self.assets.text(url)
         }
 
-        fn final_url(&self, url: &str) -> Result<String, String> {
+        fn redirect(&self, url: &str) -> Result<Option<String>, String> {
             assert_eq!(url, "https://github.com/rudi77/agentkit_rs/releases/latest");
-            Ok(self.page.into())
+            Ok(self.page.map(String::from))
         }
     }
 
@@ -1737,7 +1738,7 @@ mod tests {
     #[test]
     fn latest_tag_comes_from_the_redirect_without_the_api() {
         let net = RedirectNet {
-            page: "https://github.com/rudi77/agentkit_rs/releases/tag/v1.2.3",
+            page: Some("https://github.com/rudi77/agentkit_rs/releases/tag/v1.2.3"),
             assets: PackageNet::new(
                 Ok(SKILLS_JSON),
                 Ok(format!("{SKILLS_HASH}  agentkit-skills.json")),
@@ -1755,24 +1756,25 @@ mod tests {
         );
     }
 
-    /// A page that names no release of this repository ends the install. It is
+    /// An answer that names no release of this repository ends the install. It is
     /// not a reason to ask the API or to download anything.
     #[test]
     fn unexpected_redirect_stops_before_downloading_assets() {
         for page in [
-            "https://github.com/rudi77/agentkit_rs/releases",
-            "https://github.com/other/agentkit_rs/releases/tag/v1.2.3",
-            "https://example.com/rudi77/agentkit_rs/releases/tag/v1.2.3",
-            "http://github.com/rudi77/agentkit_rs/releases/tag/v1.2.3",
-            "https://github.com/rudi77/agentkit_rs/releases/tag/v1.2.3/../../x",
-            "https://github.com/rudi77/agentkit_rs/releases/tag/nightly",
+            None,
+            Some("https://github.com/rudi77/agentkit_rs/releases"),
+            Some("https://github.com/other/agentkit_rs/releases/tag/v1.2.3"),
+            Some("https://example.com/rudi77/agentkit_rs/releases/tag/v1.2.3"),
+            Some("http://github.com/rudi77/agentkit_rs/releases/tag/v1.2.3"),
+            Some("https://github.com/rudi77/agentkit_rs/releases/tag/v1.2.3/../../x"),
+            Some("https://github.com/rudi77/agentkit_rs/releases/tag/nightly"),
         ] {
             let net = RedirectNet {
                 page,
                 assets: PackageNet::new(Ok(SKILLS_JSON), Err("unexpected checksum request")),
             };
-            assert!(download_pack(Kind::Skills, &net).is_err(), "{page}");
-            assert!(net.assets.calls.into_inner().is_empty(), "{page}");
+            assert!(download_pack(Kind::Skills, &net).is_err(), "{page:?}");
+            assert!(net.assets.calls.into_inner().is_empty(), "{page:?}");
         }
     }
 
