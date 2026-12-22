@@ -694,12 +694,24 @@ fn warn_workspace_mismatch(
     }
 }
 
+/// The directory of a project named on the command line. Every subcommand that
+/// takes a project ID joins it here and nowhere else: `../x` or an absolute
+/// path must not lead out of the work root. The IDs of `create`
+/// ([`unique_project_id`]) are slugs, so the check accepts all of them.
+fn project_dir(root: &Path, project_id: &str, err: &mut dyn Write) -> Option<PathBuf> {
+    if slug(project_id) != project_id {
+        let _ = writeln!(err, "[ERROR] Invalid project ID '{project_id}'.");
+        return None;
+    }
+    Some(root.join(project_id))
+}
+
 /// Öffnet ein vorhandenes Projekt oder meldet den Fehler — gemeinsamer Kern
 /// von `status`/`items`/`pause`/`retry` (nicht `run`, das braucht einen
 /// `Arc<WorkStore>`, und nicht `events`, das das Journal ohne Store liest,
 /// siehe `cmd_events`-Doku).
 fn open_project(root: &Path, project_id: &str, err: &mut dyn Write) -> Option<WorkStore> {
-    let dir = root.join(project_id);
+    let dir = project_dir(root, project_id, err)?;
     if !dir.exists() {
         let _ = writeln!(
             err,
@@ -724,7 +736,7 @@ fn open_project(root: &Path, project_id: &str, err: &mut dyn Write) -> Option<Wo
 /// sie schreiben (journalen ein Ereignis) und brauchen dafür weiterhin den
 /// exklusiven `WorkStore`.
 fn open_project_read_only(root: &Path, project_id: &str, err: &mut dyn Write) -> Option<WorkState> {
-    let dir = root.join(project_id);
+    let dir = project_dir(root, project_id, err)?;
     if !dir.exists() {
         let _ = writeln!(
             err,
@@ -1780,7 +1792,9 @@ fn cmd_run(
     }
 
     let root = work_root(&locate_workspace, dir_override.as_deref());
-    let dir = root.join(&project_id);
+    let Some(dir) = project_dir(&root, &project_id, err) else {
+        return ExitCode::GeneralError;
+    };
     if !dir.exists() {
         let _ = writeln!(
             err,
@@ -2851,7 +2865,9 @@ fn cmd_events(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Exit
         }
     };
     let root = work_root(&workspace, dir_override.as_deref());
-    let dir = root.join(&project_id);
+    let Some(dir) = project_dir(&root, &project_id, err) else {
+        return ExitCode::GeneralError;
+    };
     if !dir.exists() {
         let _ = writeln!(
             err,
@@ -3270,7 +3286,9 @@ fn cmd_watch(
         }
     };
     let root = work_root(&workspace, dir_override.as_deref());
-    let dir = root.join(&project_id);
+    let Some(dir) = project_dir(&root, &project_id, err) else {
+        return ExitCode::GeneralError;
+    };
     if !dir.exists() {
         let _ = writeln!(
             err,
@@ -3399,7 +3417,9 @@ fn open_project_or_request(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> Result<WorkStore, ExitCode> {
-    let dir = root.join(project_id);
+    let Some(dir) = project_dir(root, project_id, err) else {
+        return Err(ExitCode::GeneralError);
+    };
     if !dir.exists() {
         let _ = writeln!(
             err,
@@ -3581,12 +3601,11 @@ fn cmd_cleanup(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Exi
         );
         return ExitCode::GeneralError;
     };
-    if slug(project_id) != *project_id {
-        let _ = writeln!(err, "[ERROR] Invalid project ID '{project_id}'.");
-        return ExitCode::GeneralError;
-    }
     let workspace = workspace_of(&flags);
     let root = work_root(&workspace, dir_override_of(&flags).as_deref());
+    let Some(project_dir) = project_dir(&root, project_id, err) else {
+        return ExitCode::GeneralError;
+    };
     let dry_run = flags.has(&["--dry-run"]);
     // Keep the writer lock through deletion. A preview must not repair or
     // compact the journal, even if it is the first reader after a crash.
@@ -3604,7 +3623,6 @@ fn cmd_cleanup(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Exi
         store.snapshot()
     };
     let mut skipped = BTreeMap::new();
-    let project_dir = root.join(project_id);
     let (base, branches) =
         match cleanup_candidates(&state, project_id, &workspace, &project_dir, &mut skipped) {
             Ok(plan) => plan,
@@ -3985,7 +4003,9 @@ fn cmd_migrate(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> Exi
         return ExitCode::GeneralError;
     };
     let root = work_root(&workspace_of(&flags), dir_override_of(&flags).as_deref());
-    let dir = root.join(project_id);
+    let Some(dir) = project_dir(&root, project_id, err) else {
+        return ExitCode::GeneralError;
+    };
     if !dir.join(JOURNAL_FILE).is_file() {
         let _ = writeln!(
             err,
