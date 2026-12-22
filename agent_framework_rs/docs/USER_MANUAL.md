@@ -1769,7 +1769,8 @@ One-shot runs (`-p`) never write checkpoints.
 - One process at a time: the first process holds a lock on the directory until it ends.
   A second process on the same session keeps its stack in memory and says so.
 - Changed files are not overwritten: each stored change remembers what the file looked
-  like right after the edit. If the file has changed since (by hand, in another
+  like right after the edit and its `post_tool` hooks (a formatter is part of the edit).
+  If the file has changed since (by hand, in another
   session), `/undo` refuses that change and keeps it, instead of overwriting your work;
   `/undo all` stops there. A change whose restore fails also stays.
 - The same limits as in memory: at most 50 entries, at most 1 MiB per file (larger files

@@ -12,7 +12,7 @@
 
 use crate::agent::{stopped, Cancel, RunHandle};
 use crate::hooks::Hooks;
-use crate::tools::{ToolEffect, ToolRegistry};
+use crate::tools::{ToolEffect, ToolFn, ToolRegistry};
 use serde_json::{json, Value};
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -306,6 +306,9 @@ struct UndoStack {
     entries: Vec<Checkpoint>,
     /// `None` = in memory only (the default).
     store: Option<CheckpointStore>,
+    /// How many entries were trimmed so far. Added to an index it gives a
+    /// position that trimming does not shift.
+    trimmed: usize,
 }
 
 impl UndoStack {
@@ -319,8 +322,29 @@ impl UndoStack {
 
     fn trim(&mut self) {
         let dropped = trim_checkpoints(&mut self.entries);
+        self.trimmed += dropped;
         if let Some(store) = &mut self.store {
             store.drop_oldest(dropped);
+        }
+    }
+
+    /// The position the next entry will get.
+    fn end(&self) -> usize {
+        self.trimmed + self.entries.len()
+    }
+
+    /// Replaces the fingerprint of the newest entry for `path`, unless that
+    /// entry is older than position `since`.
+    fn set_fingerprint(&mut self, path: &str, since: usize, after: Fingerprint) {
+        let Some(i) = self.entries.iter().rposition(|cp| cp.pfad == path) else {
+            return;
+        };
+        if self.trimmed + i < since {
+            return;
+        }
+        self.entries[i].nachher = Some(after);
+        if let Some(store) = &mut self.store {
+            store.update(i, &self.entries[i]);
         }
     }
 
@@ -350,8 +374,8 @@ pub struct Checkpoint {
     /// Pfad wie vom Modell angegeben (für die Anzeige).
     pub pfad: String,
     pub vorher: Vorzustand,
-    /// The file as the edit left it, recorded only while the stack is kept on
-    /// disk. `/undo` then refuses when the file changed since (in another
+    /// The file as the edit and its `post_tool` hooks left it, recorded only
+    /// while the stack is kept on disk. `/undo` then refuses when the file changed since (in another
     /// session, by hand) instead of overwriting work it never saw.
     pub(crate) nachher: Option<Fingerprint>,
 }
@@ -1954,6 +1978,32 @@ impl CodingTools {
         }
     }
 
+    fn fingerprint_now(&self, path: &str) -> Option<Fingerprint> {
+        let bytes = std::fs::read(self.safe(path).ok()?).ok()?;
+        Some(Fingerprint::of(&bytes))
+    }
+
+    /// Wraps a writing tool AROUND its `post_tool` hooks: a formatter there
+    /// changes the file as part of the same call, so the stored fingerprint is
+    /// taken again once the hooks ran, however they ended. A call that recorded
+    /// no checkpoint (a refused edit) leaves older entries alone; otherwise it
+    /// would adopt a change made by someone else.
+    fn fingerprint_after_hooks(&self, inner: ToolFn) -> ToolFn {
+        let me = self.clone();
+        Arc::new(move |args: Value| {
+            let path = args["path"].as_str().unwrap_or_default().to_string();
+            let since = me.checkpoints.lock().unwrap().end();
+            let result = inner(args)?;
+            let mut stack = me.checkpoints.lock().unwrap();
+            if stack.store.is_some() && stack.end() > since {
+                if let Some(after) = me.fingerprint_now(&path) {
+                    stack.set_fingerprint(&path, since, after);
+                }
+            }
+            Ok(result)
+        })
+    }
+
     /// `Ok` when the file is still as the edit of `cp` left it, or when there
     /// is nothing to compare with. A file that was undone already fails here
     /// too: that is what stops a stale entry (its file could not be deleted)
@@ -1965,11 +2015,7 @@ impl CodingTools {
         if matches!(cp.vorher, Vorzustand::NichtGesichert) {
             return Ok(());
         }
-        let jetzt = self
-            .safe(&cp.pfad)
-            .ok()
-            .and_then(|p| std::fs::read(p).ok())
-            .map(|bytes| Fingerprint::of(&bytes));
+        let jetzt = self.fingerprint_now(&cp.pfad);
         if jetzt == Some(erwartet) {
             return Ok(());
         }
@@ -2449,6 +2495,11 @@ Verhalten herstellt."
             if !self.hooks.is_empty() {
                 let (hooks, ws, run) = (&self.hooks, &self.inner.workspace, self.run.clone());
                 registry.wrap(&name, |f| hooks.wrap(&name, f, ws, run));
+                if nested_instructions::WRITE_TOOLS.contains(&name.as_str())
+                    && hooks.runs_after(&name)
+                {
+                    registry.wrap(&name, |f| self.fingerprint_after_hooks(f));
+                }
             }
         }
     }

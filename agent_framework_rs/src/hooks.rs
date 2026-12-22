@@ -187,6 +187,11 @@ impl Hooks {
         self.len() == 0
     }
 
+    /// Does a `post_tool` hook match the tool `name`?
+    pub(crate) fn runs_after(&self, name: &str) -> bool {
+        self.post.iter().any(|h| h.matches(name))
+    }
+
     /// Wrap matching tool calls. Cancelling a pre-hook skips the tool.
     /// Without a matching hook the original function is returned unchanged.
     pub fn wrap(&self, name: &str, inner: ToolFn, workspace: &Path, run: RunHandle) -> ToolFn {

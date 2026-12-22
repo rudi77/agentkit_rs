@@ -196,9 +196,19 @@ impl CheckpointStore {
         let checkable = cp.nachher.is_some() || matches!(cp.vorher, Vorzustand::NichtGesichert);
         let id = if checkable { self.take_id() } else { None };
         self.ids.push(id);
-        let Some(id) = id else {
-            return;
-        };
+        if let Some(id) = id {
+            self.write(id, cp);
+        }
+    }
+
+    /// Rewrites the file of the entry at `index` (its fingerprint changed).
+    pub(crate) fn update(&mut self, index: usize, cp: &Checkpoint) {
+        if let Some(Some(id)) = self.ids.get(index).copied() {
+            self.write(id, cp);
+        }
+    }
+
+    fn write(&mut self, id: u64, cp: &Checkpoint) {
         let written = write_private(&self.dir, &entry_path(&self.dir, id), &encode(cp));
         if let Err(e) = written {
             warn_once(
@@ -937,6 +947,95 @@ mod tests {
         assert_eq!(ct.checkpoint_count(), 1, "entry kept");
         assert_eq!(entry_files(&d.store).len(), 1);
         assert_eq!(ct.undo_all().len(), 1, "undo all stops at the refusal");
+    }
+
+    /// Tools with one `post_tool` hook, as the agent gets them.
+    fn hooked(ct: &CodingTools, matcher: &str, command: &str, timeout: u64) -> crate::ToolRegistry {
+        let file = json!({"post_tool": [
+            {"matcher": matcher, "command": command, "timeout": timeout}
+        ]});
+        let hooks = crate::Hooks::from_json(&file.to_string()).unwrap();
+        let mut reg = crate::ToolRegistry::new();
+        ct.clone().with_hooks(hooks).register(&mut reg, None);
+        reg
+    }
+
+    /// A formatter hook is part of the edit: both files come back, in order,
+    /// also in a later process.
+    #[test]
+    fn a_formatter_hook_does_not_block_undo() {
+        let d = dirs("formatter");
+        let read = |name: &str| std::fs::read_to_string(d.ws.join(name)).unwrap();
+        for name in ["a.txt", "b.txt"] {
+            std::fs::write(d.ws.join(name), "old").unwrap();
+        }
+        let ct = persisted(&d);
+        let reg = hooked(&ct, "edit_file", "echo formatted > b.txt", 60);
+        reg.call("write_file", json!({"path": "a.txt", "content": "new"}))
+            .unwrap();
+        reg.call(
+            "edit_file",
+            json!({"path": "b.txt", "old": "old", "new": "new"}),
+        )
+        .unwrap();
+        assert_ne!(read("b.txt"), "new");
+        drop((reg, ct));
+
+        let ct = persisted(&d);
+        assert_eq!(ct.undo_all().len(), 2);
+        assert_eq!(ct.checkpoint_count(), 0);
+        assert_eq!((read("a.txt"), read("b.txt")), ("old".into(), "old".into()));
+    }
+
+    /// The hook changed the file and then failed or ran out of time.
+    #[test]
+    fn a_failed_formatter_hook_does_not_block_undo_either() {
+        let sleep = if cfg!(windows) {
+            "Start-Sleep 60"
+        } else {
+            "sleep 60"
+        };
+        for (name, end, timeout) in [("exit", "exit 7", 60), ("timeout", sleep, 5)] {
+            let d = dirs(&format!("hook_{name}"));
+            std::fs::write(d.ws.join("a.txt"), "old").unwrap();
+            let ct = persisted(&d);
+            let command = format!("echo formatted > a.txt; {end}");
+            let reg = hooked(&ct, "write_file", &command, timeout);
+            let out = reg
+                .call("write_file", json!({"path": "a.txt", "content": "new"}))
+                .unwrap();
+            assert!(out.contains("fehlgeschlagen"), "{name}: {out}");
+            let changed = std::fs::read_to_string(d.ws.join("a.txt")).unwrap();
+            assert_ne!(changed, "new", "{name}: the hook ran");
+            let msg = ct.undo_last().unwrap();
+            assert!(!msg.contains("changed since"), "{name}: {msg}");
+            assert_eq!(ct.checkpoint_count(), 0, "{name}");
+        }
+    }
+
+    /// Changes after the call are someone else's, and a later call that was
+    /// refused does not adopt them.
+    #[test]
+    fn a_change_after_the_hooks_still_blocks_undo() {
+        let d = dirs("after_hooks");
+        std::fs::write(d.ws.join("a.txt"), "old").unwrap();
+        let ct = persisted(&d);
+        let reg = hooked(&ct, "*", "exit 0", 60);
+        reg.call("write_file", json!({"path": "a.txt", "content": "new"}))
+            .unwrap();
+        std::fs::write(d.ws.join("a.txt"), "by hand").unwrap();
+        let refused = reg.call(
+            "edit_file",
+            json!({"path": "a.txt", "old": "missing", "new": "x"}),
+        );
+        assert!(refused.unwrap().starts_with("ERROR"));
+
+        assert!(ct.undo_last().unwrap().contains("changed since this edit"));
+        assert_eq!(
+            std::fs::read_to_string(d.ws.join("a.txt")).unwrap(),
+            "by hand"
+        );
+        assert_eq!(ct.checkpoint_count(), 1);
     }
 
     /// The stored entry goes only after the restore worked.
