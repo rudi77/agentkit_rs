@@ -265,12 +265,13 @@ fn main() -> std::io::Result<()> {
         silence_stderr();
     }
     // Before anything with an effect (trust question, session, hooks): a start
-    // that is refused must leave no trace of a session.
+    // that is refused must leave no trace of a session. The release workflow,
+    // `scripts/build.ps1` and the `rc-test` skill look for the words "kein TUI".
     #[cfg(not(feature = "tui"))]
     if args.tui {
         eprintln!(
-            "Dieses Build enthält kein TUI. Neu bauen mit `--features tui` \
-             oder den REPL-/One-shot-Modus nutzen."
+            "[ERROR] This build has no terminal UI (kein TUI). Rebuild with `--features tui`, \
+             or use the REPL or a one-shot run."
         );
         std::process::exit(ExitCode::GeneralError.code());
     }

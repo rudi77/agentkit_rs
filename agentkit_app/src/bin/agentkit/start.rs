@@ -26,7 +26,8 @@ pub(super) fn exit_on_graph_error(e: String) -> ! {
 
 /// Opens the project bundle in `dir`. A graph that cannot be opened is an
 /// error, never a run without it: whoever sets `--graph` wants it, and
-/// silently overwriting a broken bundle would be the worst outcome.
+/// silently overwriting a broken bundle would be the worst outcome. The error
+/// may quote the document, so it is cut: a server sends it to its client.
 #[cfg(feature = "graph")]
 pub(super) fn open_graph(
     dir: &str,
@@ -34,8 +35,10 @@ pub(super) fn open_graph(
     read_only: bool,
     owner_key: Option<&str>,
 ) -> Result<agentkit_app::GraphSetup, String> {
-    agentkit_app::open_graph(dir, run_id, read_only, owner_key)
-        .map_err(|e| format!("Could not open the knowledge graph in {dir}: {e}"))
+    agentkit_app::open_graph(dir, run_id, read_only, owner_key).map_err(|e| {
+        let e = agentkit::one_line(&e, 500);
+        format!("Could not open the knowledge graph in {dir}: {e}")
+    })
 }
 
 /// [`open_graph`] for `work`: an error ends the process.
