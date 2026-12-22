@@ -710,10 +710,8 @@ fn heartbeat_secs_0_verlaengert_bei_jedem_ereignis_das_lease() {
         })
         .unwrap();
 
-    // `run_to_completion` kompaktiert das Journal direkt nach diesem einen
-    // Versuch (`store.checkpoint()` im `Run`-Zweig) — eine einzelne
-    // `lease_renewed`-Zeile wäre danach schon wieder verschwunden. Deshalb
-    // liest der Schritt das Journal MITTEN im Versuch, vor dem Abschluss.
+    // Reads the journal in the MIDDLE of the attempt: each lease renewal must
+    // be there as soon as it happens, not only when the attempt ends.
     let captured_journal: Arc<Mutex<Option<String>>> = Arc::new(Mutex::new(None));
     let captured = captured_journal.clone();
     let journal_path = store_dir.join("work.jsonl");

@@ -966,11 +966,10 @@ fn events_mit_tail_2_liefert_genau_die_letzten_zwei_ereignisse() {
     std::fs::remove_dir_all(&ws).ok();
 }
 
-/// Der CLI-seitige Regressionstest zu Befund 1: vor der Korrektur ersetzte
-/// jeder `store.checkpoint()`-Aufruf das gesamte Journal durch eine einzige
-/// Snapshot-Zeile — der Runner checkpointet nach JEDEM Work Item, also zeigte
-/// `agentkit work events` nach einem vollständigen Lauf nur noch genau eine
-/// Zeile ("snapshot"). Nach dem Fix bleibt die gesamte Zeitleiste erhalten.
+/// Regression test for `agentkit work events` after a complete run. Every
+/// `store.checkpoint()` once replaced the whole journal by a single snapshot
+/// line, so only one line ("snapshot") was left. The checkpoint at the end of
+/// the run must keep the whole timeline.
 #[test]
 fn events_liefert_nach_vollstaendigem_lauf_die_gesamte_zeitleiste_inklusive_checkpoints() {
     let ws = tmp_dir("events_nach_lauf");
