@@ -835,13 +835,19 @@ is already 0, because a parallel attempt used it up after the claim, no member b
 item is released without counting the attempt. With `--parallel N` the usage of attempts still
 running is not subtracted, because it is journaled only when they end.
 
+**A limit of a single swarm waits for a pending shell approval.** The limit stops the members, but an
+unanswered approval prompt ends only with an answer or when the run itself is stopped (Ctrl-C,
+`work pause`, `work cancel`, the wall-time budget). An unattended run therefore needs `-y`, an allow
+list that covers its commands, or a wall-time budget.
+
 ## Git-Isolation (Phase 7)
 
-Unter `--git-isolation` bekommt jedes schreibende Work Item einen eigenen Git-Branch UND einen
-eigenen Git-Worktree, in dem sein Agent arbeitet (§19 des Konzepts). Ein erfolgreicher Versuch
-committet auf dem Item-Branch, ein gescheiterter verwirft seine Änderungen, und ein
-deterministischer Integrationsschritt mergt am Ende alle Branches in den Ausgangsbranch. Der
-Arbeitsbaum des Bedieners wird bis zu dieser Integration nicht angefasst.
+Under `--git-isolation` every writing work item gets its own Git branch and its own Git worktree, in
+which its agent works (§19 of the concept). A successful attempt commits to the item branch, and a
+failed one discards its own changes. If the commit itself fails, for example because a hook rejects
+it, the changes stay in the worktree for the next attempt. A deterministic integration step merges
+all branches into the base branch at the end. The operator's working tree is not touched before that
+integration.
 
 **Worktree statt Branchwechsel.** Die erste Fassung dieser Phase wechselte den Branch im EINEN
 Arbeitsbaum und wieder zurück — das reichte, solange es genau einen Worker gab, ließ aber nie zwei

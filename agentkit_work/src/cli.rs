@@ -223,7 +223,9 @@ Unterkommandos:
       automatically created planning item) its own Git branch
       ('work/<projekt-id>/<item-id>') and its own worktree, in which its
       agent works; a successful attempt commits, a failed one discards its
-      changes. Your own working tree stays untouched until integration.
+      own changes. If the commit itself fails (e.g. a hook rejects it), the
+      changes stay in the worktree for the next attempt. Your own working
+      tree stays untouched until integration.
       Once all items are terminal, an automatic integration item merges the
       successful branches back; on a conflict it stops and the run stays
       blocked (see the README section 'Git-Isolation'). Requires a Git
