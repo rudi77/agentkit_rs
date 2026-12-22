@@ -36,6 +36,9 @@ pub(super) struct Args {
     /// heißt „nicht gesagt" — dann entscheidet `"swarm"` in config.json,
     /// sonst ist es aus (siehe [`agentkit_app::swarm_enabled`]).
     pub(super) swarm: Option<bool>,
+    /// Limits of the `swarm` tool from config.json, set once at startup by
+    /// `start::resolve_swarm`. Building an agent only reads them.
+    pub(super) swarm_limits: agentkit_swarm::SwarmLimits,
     /// Projekt-Instruktionen (`AGENTS.md`) laden (`--no-project-instructions`
     /// setzt es auf `false`) — siehe
     /// [`agentkit::CodingAgentConfig::project_instructions`].
@@ -250,6 +253,7 @@ impl Args {
             shell_timeout: 120,
             no_subagents: false,
             swarm: None,
+            swarm_limits: Default::default(),
             project_instructions: true,
             yes: false,
             steps: false,

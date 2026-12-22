@@ -265,6 +265,7 @@ fn main() -> std::io::Result<()> {
     if args.quiet {
         silence_stderr();
     }
+    start::resolve_swarm(&mut args);
     // Die Vertrauensfrage zu einem fremden Projekt-Graphen stellt nur, wer
     // einen Menschen vor sich hat und dessen stdin nicht als Eingabe braucht.
     let graph_fragbar = !args.quiet
@@ -723,7 +724,7 @@ fn launch_tui(args: &Args) -> std::io::Result<()> {
             prompt_commands,
             fact_listener: graph_fakten,
             on_exit: graph_ende,
-            extra_tools: start::build_frontend_tools(extras),
+            extra_tools: extras.build_with_swarm_limits(args.swarm_limits.clone()),
             session: args.session.clone(),
             // Demo mode builds no file tools; the TUI then ignores the directory.
             undo_dir: aufbau::undo_dir(args),

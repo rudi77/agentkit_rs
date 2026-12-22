@@ -56,9 +56,34 @@ pub fn config_bool(key: &str) -> Option<bool> {
 }
 
 /// The limits of the `swarm` tool: the defaults plus `"swarm_max_tokens"` and
-/// `"swarm_max_model_calls"` from `<config_dir>/config.json`.
+/// `"swarm_max_model_calls"` from `<config_dir>/config.json`. A file that
+/// exists but cannot be read or parsed is an error: whether it sets a limit is
+/// then unknown, and the swarm must not run without one by accident.
 pub fn configured_swarm_limits() -> Result<SwarmLimits, String> {
-    swarm_limits_from(&user_config().unwrap_or_default())
+    match agentkit::config::config_path() {
+        Some(path) => swarm_limits_in(&path),
+        None => Ok(SwarmLimits::default()),
+    }
+}
+
+fn swarm_limits_in(path: &std::path::Path) -> Result<SwarmLimits, String> {
+    let unusable = |why: String| {
+        format!(
+            "the limits of the swarm tool cannot be read from {}: {why}",
+            path.display()
+        )
+    };
+    let text = match std::fs::read_to_string(path) {
+        Ok(text) => text,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(SwarmLimits::default()),
+        Err(e) => return Err(unusable(e.to_string())),
+    };
+    let cfg: serde_json::Value =
+        serde_json::from_str(&text).map_err(|e| unusable(format!("not valid JSON: {e}")))?;
+    if !cfg.is_object() {
+        return Err(unusable("not a JSON object".to_string()));
+    }
+    swarm_limits_from(&cfg)
 }
 
 /// A wrong value is an error, not a warning: the user would otherwise believe
@@ -66,7 +91,7 @@ pub fn configured_swarm_limits() -> Result<SwarmLimits, String> {
 /// begin a turn; `"swarm": false` is the way to switch the tool off.
 fn swarm_limits_from(cfg: &serde_json::Value) -> Result<SwarmLimits, String> {
     let limit = |key: &str| match cfg.get(key) {
-        None | Some(serde_json::Value::Null) => Ok(None),
+        None => Ok(None),
         Some(v) => match v.as_u64() {
             Some(n) if n > 0 => Ok(Some(n)),
             _ => Err(format!(
@@ -687,13 +712,31 @@ mod tests {
             limits(serde_json::json!({"swarm_max_tokens": 200_000, "swarm_max_model_calls": 40})),
             Ok((Some(200_000), Some(40)))
         );
-        for wrong in ["0", "-1", "1.5", "\"40\"", "true"] {
+        for wrong in ["0", "-1", "1.5", "\"40\"", "true", "null"] {
             let value: serde_json::Value = serde_json::from_str(wrong).unwrap();
             for key in ["swarm_max_tokens", "swarm_max_model_calls"] {
                 let error = limits(serde_json::json!({ key: value })).unwrap_err();
                 assert!(error.contains(key) && error.contains(wrong), "{error}");
             }
         }
+    }
+
+    /// Only a missing file means "no limits".
+    #[test]
+    fn an_unusable_config_file_is_not_a_config_without_limits() {
+        let dir = std::env::temp_dir().join(format!("agentkit_app_cfg_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join("config.json");
+        let _ = std::fs::remove_file(&file);
+        assert_eq!(swarm_limits_in(&file).unwrap().max_tokens, None);
+        for broken in ["{\"swarm_max_tokens\": 5", "[]", ""] {
+            std::fs::write(&file, broken).unwrap();
+            let error = swarm_limits_in(&file).unwrap_err();
+            assert!(error.contains("config.json"), "{error}");
+        }
+        // A directory in its place exists but cannot be read.
+        assert!(swarm_limits_in(&dir).is_err());
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// The limit reaches the swarms the tool starts.
