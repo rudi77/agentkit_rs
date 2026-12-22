@@ -3,7 +3,7 @@
 use std::path::{Path, PathBuf};
 
 use agentkit_graph::cli::{dispatch, GraphCli};
-use agentkit_graph::model::{Actor, GraphScope};
+use agentkit_graph::model::Actor;
 use agentkit_graph::store::GraphStore;
 use agentkit_graph::{
     trust, ClaimDraft, ClaimStatus, GraphAccess, GraphWriteCommand, SourceDraft, BUNDLE_INDEX,
@@ -703,7 +703,7 @@ fn a_promotion_receipt_shows_an_imported_id_escaped() {
     let u = Umgebung::neu("receipt_escape");
     let claim = lerne(&u.projekt(), "Deploy", "needs", "VPN");
     u.ok(&["promote", "--user", &claim]);
-    let scope = GraphScope::user();
+    let scope = agentkit_graph::model::GraphScope::user();
     let document = u
         .benutzer()
         .join(format!("canonical/{}-{}/deploy.md", scope.kind, scope.id));
