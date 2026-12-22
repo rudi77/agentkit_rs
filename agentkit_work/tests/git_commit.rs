@@ -518,3 +518,48 @@ fn a_commit_the_journal_does_not_know_is_part_of_the_reviewed_diff() {
     drop(prompts);
     project.cleanup();
 }
+
+// -------------------------------------------------------------------- retry
+
+fn write_then_fail(file: &'static str) -> Step {
+    Box::new(move |ws| {
+        std::fs::write(ws.join(file), "half done").unwrap();
+        Err("model error".to_string())
+    })
+}
+
+/// Attempt 1 is rejected, attempt 2 fails, attempt 3 is approved. Attempt 3
+/// continues on the commit of attempt 1, without the leftovers of attempt 2,
+/// and the result holds both commits. The same with a predecessor.
+#[test]
+fn a_failed_retry_keeps_the_commit_of_the_rejected_attempt() {
+    for deps in [&[][..], &["W-1"][..]] {
+        let project = Project::new("retry");
+        project.add("W-1", &[], VerificationPolicy::None);
+        project.add("W-2", deps, VerificationPolicy::PeerReview);
+        let executor = Script::new(vec![
+            write("other.txt"),
+            write("first_attempt.txt"),
+            write_then_fail("second_attempt.txt"),
+            Box::new(|ws: &Path| {
+                assert!(ws.join("first_attempt.txt").exists(), "the rejected work");
+                assert!(!ws.join("second_attempt.txt").exists(), "rolled back");
+                std::fs::write(ws.join("third_attempt.txt"), "x").unwrap();
+                Ok(())
+            }),
+        ]);
+        executor.verdicts.lock().unwrap().push_back("REJECTED");
+
+        let reason = project.run(&executor).unwrap();
+
+        assert_eq!(reason, CompletionReason::AllItemsDone);
+        let files = git(&project.ws, &["ls-files"]);
+        assert!(files.contains("first_attempt.txt"), "{deps:?}: {files}");
+        assert!(files.contains("third_attempt.txt"), "{deps:?}: {files}");
+        assert!(!files.contains("second_attempt.txt"), "{deps:?}: {files}");
+        let prompts = executor.prompts.lock().unwrap();
+        assert!(prompts[1].contains("+content of first_attempt.txt"));
+        drop(prompts);
+        project.cleanup();
+    }
+}

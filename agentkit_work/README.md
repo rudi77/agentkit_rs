@@ -537,7 +537,7 @@ pub enum VerificationPolicy {
   with the branches of finished predecessors merged in, so their changes stay out), with a
   `--stat` summary first: the independent review item in its description, because it runs in
   the operator's workspace, where the branch is not checked out; the peer reviewer in its brief,
-  next to the worktree it reads. On a retry the starting point stays the same: a rejected
+  next to the worktree it reads. On a retry the diff still starts there: a rejected
   attempt's commit stays on the branch and is merged with it, so the retry's diff shows it too
   (with predecessors the starting point is the parent of the first commit the item branch adds to
   them).
@@ -900,8 +900,8 @@ bei JEDEM Merge einen garantierten Konflikt im Journal.
 `work/<projekt-id>/<item-id>` angelegt (erster Versuch) oder wiederverwendet (Retry, Fortsetzung
 nach einem Abbruch oder Absturz) — dabei werden uncommittete Reste verworfen, der letzte Commit
 des Branches bleibt. Der Agent arbeitet im Worktree; liegt der Projekt-Workspace in einem
-Unterordner des Repositories, arbeitet er im selben Unterordner des Worktrees. Ohne Abhängigkeiten ist der Startpunkt
-`WorkRun::base_revision` (schon vor Phase 7 vorhanden, per `git rev-parse HEAD` bei `create`
+Unterordner des Repositories, arbeitet er im selben Unterordner des Worktrees. Ohne Abhängigkeiten
+startet der erste Versuch auf `WorkRun::base_revision` (schon vor Phase 7 vorhanden, per `git rev-parse HEAD` bei `create`
 erfasst).
 
 **Ein abhängiges Item startet auf dem Stand seiner Vorgänger** (Issue #79). Vorher startete JEDER
@@ -915,10 +915,9 @@ in den Item-Branch, in Reihenfolge der Item-ID und mit Vorspulen (`git::merge_fa
 - Transitiv braucht es keine eigene Suche: der Branch von B enthält A bereits. Durch eine nicht
   isolierte Abhängigkeit (`Review`, `Planning` — sie hat keinen Branch) wird hindurchgegriffen auf
   DEREN Abhängigkeiten.
-- Das Mergen läuft bei jedem Versuch gleich und ist ab dem zweiten ein No-Op. Deshalb wird der
-  Startpunkt nirgends gespeichert: Rollback-Ziel ist der Stand nach dem Mergen (kein neues Feld im
-  Journal, laufende ältere Vorhaben brechen nicht; ihre noch offenen Items bekommen ihre Vorgänger
-  beim nächsten Versuch dazu).
+- The merges run on every attempt in the same way and are no-ops from the second one on, so
+  nothing about them is stored in the journal. Open items of an older project get their
+  predecessors on their next attempt.
 - **Widersprechen sich die Vorgänger** (Merge-Konflikt), bricht `prepare` den Merge ab
   (`git merge --abort`), wechselt zurück auf den Ausgangsbranch und lässt den Versuch scheitern,
   BEVOR ein Agent läuft: `FailureKind::MergeConflict` mit den betroffenen Dateien — derselbe
@@ -932,6 +931,12 @@ in den Item-Branch, in Reihenfolge der Item-ID und mit Vorspulen (`git::merge_fa
   dran; der Nachfolger bringt danach nur noch seine eigenen Commits mit.
 - Eine automatisierte Prüfung (`AutomatedTests`) läuft wie bisher auf dem Item-Branch und sieht
   damit jetzt auch die Vorgänger.
+
+**A retry starts at the tip of the item branch**, with and without dependencies alike. The commit of
+an attempt that was rejected in its verification stays there, so the next attempt continues on that
+work and corrects it. The tip at the start of an attempt, after the predecessor merges, is also its
+rollback point (`ActiveGitAttempt::rollback_point`): a failed or interrupted attempt loses its own
+changes, never the commit of an earlier attempt.
 
 **Nach einem ERFOLGREICHEN Versuch** (`runner::record_success`, noch VOR jeder
 Verifikationspolicy — der Commit gehört zum Agenten-Versuch selbst, unabhängig davon, was eine
@@ -977,11 +982,10 @@ normal there. A process that dies between the commit and its journal entry leave
 attempt; its commit stays on the branch and is part of the next attempt's diff.
 
 **Nach einem GESCHEITERTEN Versuch** (`record_failure`/`record_interrupted`): die Änderungen
-werden verworfen (`git reset --hard <startpunkt>` + `git clean -fd -e .agentkit`), nicht
+werden verworfen (`git reset --hard <rollback point>` + `git clean -fd -e .agentkit`), nicht
 aufgehoben — das ist der Rollback aus §19. Ein gescheiterter Versuch soll den nächsten nicht
 vergiften; die Diagnose steht ohnehin im Journal (`FailureInfo` am Attempt) und in den bereits
-abgelegten Artefakten, nicht im Arbeitsbaum. Der nächste Versuch desselben Items (Retry) startet
-dadurch garantiert sauber vom selben Startpunkt.
+abgelegten Artefakten, nicht im Arbeitsbaum.
 
 **After an attempt**, the runtime removes the worktree and its build directory with
 `git worktree remove --force`. After an interruption or a failure with retries left, it
