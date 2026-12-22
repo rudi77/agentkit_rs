@@ -63,6 +63,7 @@ pub mod model;
 pub mod okf;
 pub mod retrieval;
 pub mod secrets;
+mod seed_index;
 pub mod store;
 pub mod tools;
 pub mod trust;

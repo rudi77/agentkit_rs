@@ -8,10 +8,11 @@
 //!        ──► <graph-context>
 //! ```
 //!
-//! Kein Modellaufruf, keine Embeddings, kein Volltextindex — Alias-Treffer plus
-//! Token-Overlap, dieselbe Mechanik wie in agentkits `recall`. Das hält den
-//! Lesepfad synchron, offline und deterministisch: gleiche Revision + gleiche
-//! Sicht + gleiche Frage ⇒ gleiche Reihenfolge.
+//! No model call and no embeddings: alias matches plus token overlap, the same
+//! mechanics as agentkit's `recall`. The snapshot carries an in-memory inverted
+//! index for the seeds (`crate::seed_index`). This keeps the read path
+//! synchronous, offline and deterministic: same revision + same view + same
+//! question ⇒ same order.
 
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
@@ -181,53 +182,49 @@ pub fn find_seeds(index: &GraphIndex, view: &GraphView, query: &GraphQuery) -> V
         return seeds;
     }
 
-    // Mit Rand-Leerzeichen, damit ein Alias nur an TOKENGRENZEN trifft: als
-    // bloßer Teilstring fand das Alias `c` jede Frage mit einem „c" darin
-    // (`frustriert`) und machte die Entity mit +3,0 zum Seed.
+    // Spaces at both ends, so that an alias only matches at TOKEN BOUNDARIES: as
+    // a plain substring the alias `c` matched every question with a "c" in it
+    // (`frustriert`) and made the entity a seed with +3.0.
     let needle = format!(" {} ", normalize(&query.text));
-    let query_tokens = token_set(&query.text);
-    let mut scored: Vec<(f32, usize, EntityId)> = Vec::new();
-    for entity in index.entities() {
-        if !view.sees(entity.layer, &entity.scope) {
+    let hits = index.seed_hits(&token_set(&query.text));
+    let mut scored: Vec<(f32, usize, u64, &EntityId)> = Vec::new();
+    for (entity, hit) in index.entities().zip(hits) {
+        // Every exact match is a stem match too.
+        if hit.stems == 0 && !hit.alias_start {
             continue;
         }
-        let mut score = 0.0f32;
-        // Kommt der ganze Name in der Frage vor, ist das der stärkste Hinweis.
-        for alias in entity.aliases.iter() {
-            if !alias.is_empty() && needle.contains(&format!(" {alias} ")) {
-                score += 3.0;
-                break;
-            }
+        let Some(priority) = view.position(entity.layer, &entity.scope) else {
+            continue;
+        };
+        let mut score = overlap_score(hit.exact as usize, hit.stems as usize);
+        // The whole name in the question is the strongest hint.
+        if hit.alias_start && contains_alias(&needle, entity) {
+            score += 3.0;
         }
-        let mut haystack = entity.canonical_name.clone();
-        haystack.push(' ');
-        haystack.push_str(&entity.entity_type);
-        for alias in &entity.aliases {
-            haystack.push(' ');
-            haystack.push_str(alias);
-        }
-        if let Some(desc) = &entity.description {
-            haystack.push(' ');
-            haystack.push_str(desc);
-        }
-        score += overlap(&token_set(&haystack), &query_tokens);
         if score > 0.0 {
-            let priority = view
-                .position(entity.layer, &entity.scope)
-                .unwrap_or(usize::MAX);
-            scored.push((score, priority, entity.id.clone()));
+            scored.push((score, priority, id_order(&entity.id), &entity.id));
         }
     }
+    // Stable: entities that tie on all three keys keep their insertion order.
     scored.sort_by(|a, b| {
         b.0.total_cmp(&a.0)
             .then_with(|| a.1.cmp(&b.1))
-            .then_with(|| id_order(&a.2).cmp(&id_order(&b.2)))
+            .then_with(|| a.2.cmp(&b.2))
     });
     scored
         .into_iter()
         .take(MAX_AUTO_SEEDS.min(query.max_entities.max(1)))
-        .map(|(_, _, id)| id)
+        .map(|(_, _, _, id)| id.clone())
         .collect()
+}
+
+/// Whether one of the entity's aliases occurs as a whole in `needle`, the
+/// normalized question with a space at both ends.
+fn contains_alias(needle: &str, entity: &GraphEntity) -> bool {
+    entity
+        .aliases
+        .iter()
+        .any(|alias| !alias.is_empty() && needle.contains(&format!(" {alias} ")))
 }
 
 /// Ungerichtete Traversierung um die Seeds herum, gerankt und budgetiert.
@@ -329,14 +326,15 @@ pub fn neighborhood(
     result
 }
 
-/// Exakte Tokens plus ihre Stämme. Beide Overlap-Stellen (Seeds und Ranking)
-/// vergleichen dasselbe Objekt — sonst driften Fund und Rang auseinander.
-struct TokenSet {
-    exact: HashSet<String>,
-    stems: HashSet<String>,
+/// Exact tokens plus their stems. Both overlap sites (seeds and ranking)
+/// compare the same object, otherwise finding and ranking drift apart.
+#[derive(Default)]
+pub(crate) struct TokenSet {
+    pub(crate) exact: HashSet<String>,
+    pub(crate) stems: HashSet<String>,
 }
 
-fn token_set(text: &str) -> TokenSet {
+pub(crate) fn token_set(text: &str) -> TokenSet {
     let mut exact = HashSet::new();
     let mut stems = HashSet::new();
     for token in tokens(text) {
@@ -346,10 +344,14 @@ fn token_set(text: &str) -> TokenSet {
     TokenSet { exact, stems }
 }
 
-/// Exakter Treffer zählt voll, ein Treffer nur über den Stamm halb.
 fn overlap(a: &TokenSet, b: &TokenSet) -> f32 {
     let exact = a.exact.intersection(&b.exact).count();
     let stems = a.stems.intersection(&b.stems).count();
+    overlap_score(exact, stems)
+}
+
+/// An exact match counts fully, a match by stem only counts half.
+fn overlap_score(exact: usize, stems: usize) -> f32 {
     exact as f32 + 0.5 * stems.saturating_sub(exact) as f32
 }
 
