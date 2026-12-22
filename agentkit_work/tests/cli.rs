@@ -3988,14 +3988,8 @@ fn create_refuses_an_items_file_beyond_max_items() {
     assert_eq!(code, ExitCode::GeneralError);
     assert!(err.contains("max_work_items (1)"), "{err}");
 
-    // The project itself was created before its items file was read.
-    let mut projects = std::fs::read_dir(ws.join(".agentkit").join("work"))
-        .unwrap()
-        .map(|e| e.unwrap().path())
-        .filter(|p| p.is_dir());
-    let dir = projects.next().expect("project directory");
-    let state = agentkit_work::WorkStore::open(&dir).unwrap().snapshot();
-    assert!(state.items.is_empty(), "{:?}", state.items.keys());
+    // The items file is validated before the project is created.
+    assert!(!ws.join(".agentkit").exists(), "no project directory");
 
     std::fs::remove_dir_all(&ws).ok();
 }
@@ -4695,4 +4689,92 @@ fn traced_work_keeps_peer_review_separate_from_the_author() {
         .map(|event| event["source"].clone())
         .collect();
     assert_eq!(sources, ["W-1#1", "W-1#1/peer-review"]);
+}
+
+// ------------------------------------ create validates the items file first
+
+fn create_with_items(ws: &std::path::Path, extra: &[&str]) -> (ExitCode, String, String) {
+    let ws_str = ws.to_string_lossy().to_string();
+    let items = ws.join("items.json").to_string_lossy().to_string();
+    let mut all = vec!["create", "--title", "Items First", "--objective", "Goal"];
+    all.extend(["-w", &ws_str, "--items", &items]);
+    all.extend(extra);
+    run_cli(&args(&all), deps_stub())
+}
+
+/// A refused items file leaves nothing behind, so the corrected command gets
+/// the ID without a suffix.
+#[test]
+fn create_with_a_refused_items_file_creates_no_project() {
+    let entry = |title: &str, kind: &str| json!({"title": title, "description": "x", "kind": kind});
+    let two = json!([entry("First", "analysis"), entry("Second", "analysis")]).to_string();
+    let invalid = json!([entry("First", "analysis"), entry("Second", "nonsense")]).to_string();
+    let cases: [(&str, Option<&str>, &[&str], &str); 4] = [
+        ("missing", None, &[], "items.json"),
+        ("malformed", Some("[{"), &[], "JSON"),
+        ("invalid", Some(&invalid), &[], "nonsense"),
+        (
+            "limit",
+            Some(&two),
+            &["--max-items", "1"],
+            "'--max-items N'",
+        ),
+    ];
+    for (name, content, extra, expected) in cases {
+        let ws = tmp_dir(&format!("items_first_{name}"));
+        if let Some(content) = content {
+            std::fs::write(ws.join("items.json"), content).unwrap();
+        }
+
+        let (code, out, err) = create_with_items(&ws, extra);
+
+        assert_eq!(code, ExitCode::GeneralError, "{name}");
+        assert!(err.contains(expected), "{name}: {err}");
+        assert_eq!(out, "", "{name}");
+        assert!(!ws.join(".agentkit").exists(), "{name}");
+
+        std::fs::write(ws.join("items.json"), &two).unwrap();
+        let (code, out, err) = create_with_items(&ws, &[]);
+        assert_eq!(code, ExitCode::Success, "{name}: {err}");
+        assert_eq!(out.trim(), "items-first", "{name}");
+        std::fs::remove_dir_all(&ws).ok();
+    }
+}
+
+/// The journal of a valid file: project, run, then the items in file order.
+#[test]
+fn create_journals_project_run_and_items_in_order() {
+    let ws = tmp_dir("items_first_order");
+    let items = json!([
+        {"title": "First", "description": "x", "kind": "analysis"},
+        {"title": "Second", "description": "x", "kind": "analysis", "depends_on": ["W-1"]}
+    ]);
+    std::fs::write(ws.join("items.json"), items.to_string()).unwrap();
+
+    let (code, _out, err) = create_with_items(&ws, &["--max-attempts", "7"]);
+
+    assert_eq!(code, ExitCode::Success, "{err}");
+    let journal = ws.join(".agentkit/work/items-first/work.jsonl");
+    let events: Vec<Value> = std::fs::read_to_string(journal)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect();
+    std::fs::remove_dir_all(&ws).ok();
+    let kind = |line: &Value| line["event"]["kind"].as_str().map(String::from);
+    let kinds: Vec<_> = events.iter().filter_map(kind).collect();
+    assert_eq!(
+        kinds,
+        [
+            "project_created",
+            "run_started",
+            "work_item_created",
+            "work_item_created"
+        ],
+        "{events:?}"
+    );
+    let item = &events[3]["event"]["item"];
+    assert_eq!(item["id"], "W-2");
+    assert_eq!(item["dependencies"], json!(["W-1"]));
+    assert_eq!(item["max_attempts"], 7);
 }

@@ -430,7 +430,9 @@ integration items the runtime creates, not the items of a rejected plan (`Cancel
 `--max-items N` allows a plan of N items; with `--max-items 0` the planner still runs, may create
 nothing and the run ends blocked. The work tools and the CLI check it: `work_add_item` refuses with
 a soft error once the run has reached the limit, and an `--items` file (`create`, `add-items`) that
-would exceed it is refused as a whole before any entry is created. The store itself
+would exceed it is refused as a whole before any entry is created. `create` validates the file
+before it creates the project: a missing or invalid file, or one beyond the limit, leaves no
+project behind. The store itself
 (`WorkStore::submit`) does not check it; it accepts what it is given. The scheduler no longer
 pauses a run because of its item count: a run exactly at its limit executes its items. Before, it
 paused with `BudgetExceeded` as soon as the count reached the limit, so a project created with

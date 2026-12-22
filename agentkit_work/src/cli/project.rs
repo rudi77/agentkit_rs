@@ -209,6 +209,17 @@ pub(super) fn start_first_run(
     workspace: &str,
     git_isolation: bool,
 ) -> Result<(), WorkError> {
+    store.submit(first_run_started(project_id, workspace, git_isolation))?;
+    Ok(())
+}
+
+/// The event of [`start_first_run`], for a caller that validates it before
+/// there is a store.
+pub(super) fn first_run_started(
+    project_id: &str,
+    workspace: &str,
+    git_isolation: bool,
+) -> WorkEvent {
     let base_branch = if git_isolation {
         crate::git::current_branch(workspace)
             .ok()
@@ -226,6 +237,5 @@ pub(super) fn start_first_run(
         base_branch,
         completion_reason: None,
     };
-    store.submit(WorkEvent::RunStarted { run })?;
-    Ok(())
+    WorkEvent::RunStarted { run }
 }
