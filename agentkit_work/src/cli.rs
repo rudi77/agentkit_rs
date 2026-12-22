@@ -305,8 +305,11 @@ Unterkommandos:
       for the latest run. Run from the project workspace with the recorded
       base branch checked out. --dry-run lists candidates without deleting
       them. Cleanup keeps branches without a matching project directory,
-      branches in use, upstream-tracking branches and unmerged work.
-      Recorded commit IDs remain available in Git history.
+      branches in use, upstream-tracking branches, unmerged work and the
+      branch of an item whose earlier attempt left a commit that is not in
+      the base branch. A missing commit of an item's last attempt stops
+      cleanup before any deletion. The recorded commit IDs of a deleted
+      branch remain available in Git history.
 
   add-items <projekt-id> --items DATEI [--verify-command \"<befehl>\"]
          [-w DIR] [--dir DIR]
@@ -3838,7 +3841,10 @@ fn cleanup_candidates(
         branches.insert(branch, tip.clone());
     }
     // A retry can leave several commits. A moved branch tip alone
-    // does not prove that the base still retains every recorded ID.
+    // does not prove that the base still retains every recorded ID. Every
+    // commit is checked before a branch is taken out: an item can miss the
+    // commit of an earlier attempt and that of its last one.
+    let mut discarded = Vec::new();
     for artifact in state
         .artifacts
         .values()
@@ -3852,11 +3858,30 @@ fn cleanup_candidates(
             .commit_id
             .as_deref()
             .ok_or_else(|| format!("Missing commit ID for '{branch}'."))?;
-        if commit != tip && !target.contains(workspace, commit)? {
+        if commit == tip || target.contains(workspace, commit)? {
+            continue;
+        }
+        // Older versions could discard the commit of an earlier attempt, and
+        // Git may have pruned it since. That concerns only this branch. A
+        // missing commit of the last attempt means that the base lost
+        // delivered work.
+        let superseded = state.attempts.values().any(|a| {
+            a.work_item_id == artifact.work_item_id
+                && id_order(&a.id) > id_order(&artifact.attempt_id)
+        });
+        if !superseded {
             return Err(format!(
                 "Recorded commit '{commit}' for '{branch}' is missing from '{base}'."
             ));
         }
+        discarded.push(branch);
+    }
+    for branch in discarded {
+        branches.remove(&branch);
+        skipped.insert(
+            branch,
+            "the commit of an earlier attempt is not in the base branch",
+        );
     }
     Ok((target, branches))
 }
