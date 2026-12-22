@@ -975,7 +975,11 @@ attempt is journaled as failed with the reason (`FailureKind::CommitFailure`), i
 coordinator stops the run before it releases the item, so a free worker does not start the next
 attempt. The changes stay uncommitted in the item's worktree, and the next attempt continues on
 them instead of starting clean. They are kept for that one attempt: if it fails or is interrupted
-before its own commit, the rollback discards them. If the worktree is not on the item branch, the
+before its own commit, the rollback discards them. An attempt that delivers nothing but
+leaves them exactly as it found them does not use them up: they stay for the attempt after it. That
+covers a stop, a used-up budget, an executor error, a conflict between predecessors and a crash.
+The runtime compares a fingerprint of the worktree (branch, commit and the tree of all files a
+commit would record), taken before the agent starts. If the worktree is not on the item branch, the
 next attempt creates it anew; the error names the worktree, so that its content can be saved first.
 
 One check decides whether the work of an attempt is on the item branch (`delivery::check`), and
