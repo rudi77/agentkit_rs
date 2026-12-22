@@ -74,11 +74,6 @@ fn a_wrong_limit_does_not_matter_without_the_swarm_tool() {
     let url = Some(server_url.as_str());
     let mut cases: Vec<(Option<&str>, Vec<&str>)> = vec![
         (None, vec!["--no-graph", "--swarm", "--demo", "-p", "hi"]),
-        // No provider at all: the automatic selection ends at the demo model.
-        (
-            None,
-            vec!["--no-graph", "--swarm", "--mode", "auto", "-p", "hi"],
-        ),
         (url, vec!["--no-graph", "-p", "hi"]),
         (
             url,
@@ -106,6 +101,16 @@ fn a_wrong_limit_does_not_matter_without_the_swarm_tool() {
             stderr(&o)
         );
     }
+    // No provider at all: the run ends for that reason, not for the limit.
+    let args = ["--no-graph", "--swarm", "--mode", "auto", "-p", "hi"];
+    let o = run(&dir, None, &args);
+    assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
+    assert!(
+        stderr(&o).contains("No model provider is set up"),
+        "{}",
+        stderr(&o)
+    );
+    assert!(!stderr(&o).contains("swarm_max"), "{}", stderr(&o));
     std::fs::remove_dir_all(&dir).ok();
 }
 
