@@ -258,6 +258,11 @@ them: deleting stays with the human. `doctor` checks the bundles for inconsisten
 and changes nothing; `doctor --repair` asks first and renames unreadable documents
 instead of deleting them.
 
+Entity names, predicates and excerpts may come from a model or an imported document.
+Every verb therefore prints control and bidirectional-override characters escaped
+(`\u{1b}`, a line break as `\u{a}`), so that graph text cannot change or hide terminal
+output.
+
 Opening a bundle stays strict: one unreadable document (empty, truncated, invalid
 frontmatter) makes `load` fail with its path, so nothing is silently dropped from the
 graph. `doctor` lists every such document, not just the first. `doctor --repair` is the
@@ -364,6 +369,15 @@ angelegt. `compact_journal()`/`journal_lines()` entfallen ersatzlos; an ihre Ste
 tritt `rebuild_bundle()` — schreibt den kompletten Bestand aus dem `GraphIndex` neu auf
 die Platte, auf Zuruf statt automatisch bei Zeilen-Inflation (ein Bundle hat keine
 Zeilen, die sich aufblähen könnten).
+
+A rewrite of the bundle (`forget`, `merge`, `rename`, scope pruning, `rebuild_bundle()`)
+deletes documents that are no longer part of the graph. Your own Markdown in the bundle
+directory stays, except for files named `index.md` or `log.md`, which the graph writes
+itself. Two cases stop a rewrite with an error before it changes anything: a Markdown file
+that cannot be read (it may contain a record that should go), and a file of your own whose
+name a graph document needs. A normal commit also refuses to overwrite such a file.
+When a scope has no documents left, its generated `index.md` and `log.md` go too,
+unless you changed them.
 
 **Grenzen, ehrlich benannt:**
 

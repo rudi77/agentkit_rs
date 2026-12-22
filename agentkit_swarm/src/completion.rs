@@ -13,7 +13,7 @@ use agentkit::{AgentEvent, EventBus, EventData};
 use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{Receiver, RecvTimeoutError};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Wann gilt der Schwarm als fertig?
@@ -178,7 +178,7 @@ impl CompletionReason {
 }
 
 /// Optional limits on the model usage of the whole swarm, counted from the
-/// `token_usage` and `step` events on the swarm's agent bus.
+/// `token_usage`, `step` and `model_call` events on the swarm's agent bus.
 ///
 /// Counted on the bus and not per member, because a member's helpers (the
 /// `task` tool) publish their events there too and cost the same. The other
@@ -198,40 +198,34 @@ pub(crate) struct UsageBudget {
     calls: HashMap<String, SourceCalls>,
 }
 
-/// The model calls of one event source. A provider that reports no usage
-/// emits no `token_usage`; its calls are known only from its steps.
+/// The model calls of one event source.
 #[derive(Default)]
 struct SourceCalls {
-    /// One per `token_usage` event (streamed or `complete()` call), sent
-    /// when the call has finished.
-    reported: u64,
-    /// One per `step` event, sent before the step's model call.
-    steps: u64,
+    count: agentkit::ModelCallCount,
     /// The last step's model call may still be running: no event that
     /// follows its response has arrived yet.
     open: bool,
 }
 
 impl SourceCalls {
-    /// Calls that have started: at least one per step.
+    /// Calls that have started.
     fn started(&self) -> u64 {
-        self.reported.max(self.steps)
+        self.count.calls(0)
     }
 
     /// Calls known to be finished. Without usage reports a step's call is
     /// finished once the response produced a tool call, a final answer, an
     /// error or the end of the run.
     fn finished(&self) -> u64 {
-        self.reported.max(self.steps - u64::from(self.open))
+        self.count.calls(u64::from(self.open))
     }
 }
 
 impl UsageBudget {
     /// Subscribes to `bus`; called before any member starts, so no call is
     /// missed. `None` without a limit: an unread subscription would only
-    /// collect every event of the run. `EventBus` has no unsubscribe: on a
-    /// bus that outlives the swarm the subscription's sender stays behind,
-    /// and every later event is still cloned for it once.
+    /// collect every event of the run. On a bus that outlives the swarm, the
+    /// first event after it removes the subscription.
     pub fn new(
         bus: &EventBus,
         max_tokens: Option<u64>,
@@ -259,19 +253,16 @@ impl UsageBudget {
     /// budgets, so a limit of 0 is reached without any call.
     pub fn check(&mut self) -> Option<CompletionReason> {
         for event in self.events.try_iter() {
-            let source = self.calls.entry(event.source).or_default();
+            let source = self.calls.entry(event.source.clone()).or_default();
+            source.count.observe(&event);
             match (event.etype, &event.data) {
                 (agentkit::TOKEN_USAGE, EventData::TokenUsage(usage)) => {
-                    source.reported = source.reported.saturating_add(1);
                     self.tokens = self
                         .tokens
                         .saturating_add(usage.input_tokens)
                         .saturating_add(usage.output_tokens);
                 }
-                (agentkit::STEP, _) => {
-                    source.steps = source.steps.saturating_add(1);
-                    source.open = true;
-                }
+                (agentkit::STEP, _) => source.open = true,
                 (
                     agentkit::TOOL_CALL
                     | agentkit::FINAL
@@ -330,7 +321,18 @@ fn message_seq(id: &str) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-pub(crate) fn completion_loop(rx: Receiver<SwarmMessage>, setup: CompletionSetup) {
+/// The loop of the completion actor.
+///
+/// `cutoff` is set when there is no time left for the vote window. It holds
+/// the sequence number of the last message that existed at that moment: the
+/// loop still takes those messages from its mailbox, ignores every later one
+/// (a withdrawal as well as an approval), completes the swarm if a proposal
+/// has its quorum, and ends either way.
+pub(crate) fn completion_loop_until(
+    rx: Receiver<SwarmMessage>,
+    setup: CompletionSetup,
+    cutoff: &OnceLock<u64>,
+) {
     let CompletionSetup {
         policy,
         stop,
@@ -355,16 +357,24 @@ pub(crate) fn completion_loop(rx: Receiver<SwarmMessage>, setup: CompletionSetup
         }
         // Empfangen und Entscheiden sind getrennt: die Frist muss auch dann
         // reifen, wenn KEINE Nachricht mehr kommt.
-        let eingang = match rx.recv_timeout(Duration::from_millis(100)) {
+        let hurry = cutoff.get().is_some();
+        let wait = Duration::from_millis(if hurry { 0 } else { 100 });
+        let eingang = match rx.recv_timeout(wait) {
             Ok(msg) => Some(msg),
-            Err(RecvTimeoutError::Timeout) => None,
-            Err(RecvTimeoutError::Disconnected) => return,
+            // The members are stopped right after the cutoff. If they are all
+            // gone already, the votes taken so far still have to be decided.
+            Err(RecvTimeoutError::Disconnected) if cutoff.get().is_none() => return,
+            Err(_) => None,
         };
+        // Read again: the cutoff may have been set while waiting. The first
+        // later message ends the round, so steady voting cannot prolong it.
+        let late = |msg: &SwarmMessage| cutoff.get().is_some_and(|&c| message_seq(&msg.id) > c);
+        let last_round = eingang.as_ref().map_or(hurry, late);
         // An expired vote window decides before anything that arrived after
         // its deadline: a late withdrawal must not undo a decision that was
         // already due. The late message is dropped like one after the decision.
         let window_expired = frist.is_some_and(|f| Instant::now() >= f);
-        if let Some(msg) = eingang.filter(|_| !window_expired) {
+        if let Some(msg) = eingang.filter(|_| !window_expired && !last_round) {
             match msg.kind {
                 MessageKind::Proposal => {
                     // Quorum 0 ist ohne Votes erfüllt — das Proposal schließt den
@@ -462,10 +472,10 @@ pub(crate) fn completion_loop(rx: Receiver<SwarmMessage>, setup: CompletionSetup
             }
         }
 
-        // Entscheiden, sobald die Frist abgelaufen ist ODER alle außer dem
-        // Vorschlagenden geantwortet haben — dann gibt es nichts mehr zu warten.
+        // Decide once the window has expired, everyone but the proposer has
+        // answered, or the caller cannot wait: nothing is left to wait for.
         let alle_da = waehler.len() + 1 >= member_count;
-        if frist.is_some_and(|f| alle_da || Instant::now() >= f) {
+        if frist.is_some_and(|f| alle_da || last_round || Instant::now() >= f) {
             let Some((_, sieger)) = proposals
                 .iter()
                 // Der bestunterstützte Vorschlag gewinnt, nicht der schnellste.
@@ -499,6 +509,9 @@ pub(crate) fn completion_loop(rx: Receiver<SwarmMessage>, setup: CompletionSetup
             });
             return;
         }
+        if last_round {
+            return;
+        }
     }
 }
 
@@ -507,6 +520,105 @@ mod tests {
     use super::*;
     use crate::message::Recipient;
     use std::sync::mpsc::sync_channel;
+
+    /// The loop without a cutoff.
+    fn completion_loop(rx: Receiver<SwarmMessage>, setup: CompletionSetup) {
+        completion_loop_until(rx, setup, &OnceLock::new());
+    }
+
+    /// Runs the loop on proposal `msg-1` of `a` and `votes`, with quorum 2 of
+    /// 4 members and the cutoff at `cutoff`. Returns the approvals it
+    /// completed the swarm with.
+    fn decide_at(votes: Vec<SwarmMessage>, cutoff: u64) -> Option<usize> {
+        let (tx, rx) = sync_channel(16);
+        tx.send(nachricht("msg-1", "a", MessageKind::Proposal, None))
+            .unwrap();
+        for vote in votes {
+            tx.send(vote).unwrap();
+        }
+        let bus = SwarmEventBus::new();
+        let events = bus.subscribe();
+        let setup = CompletionSetup {
+            policy: CompletionPolicy::Consensus {
+                required_approvals: 2,
+            },
+            stop: Arc::new(AtomicBool::new(false)),
+            swarm_bus: bus,
+            dead_letters: Arc::default(),
+            protokoll: Arc::default(),
+            vote_window: Duration::from_secs(60),
+            member_count: 4,
+        };
+        completion_loop_until(rx, setup, &OnceLock::from(cutoff));
+        events.try_iter().find_map(|event| match event {
+            SwarmEvent::SwarmCompleted {
+                reason: CompletionReason::Consensus { approvals, .. },
+            } => Some(approvals),
+            SwarmEvent::SwarmCompleted { reason } => panic!("unexpected reason {reason:?}"),
+            _ => None,
+        })
+    }
+
+    /// At the cutoff the loop does not wait for the window or for more votes,
+    /// but a proposal below its quorum still does not win.
+    #[test]
+    fn the_cutoff_completes_only_a_proposal_with_quorum() {
+        let approve = |id, from| vote(id, from, "msg-1", true);
+        assert_eq!(decide_at(vec![approve("msg-2", "b")], 9), None);
+        let both = vec![approve("msg-2", "b"), approve("msg-3", "c")];
+        assert_eq!(decide_at(both, 9), Some(2));
+    }
+
+    /// The members may be gone before the loop looks at the cutoff. Their votes
+    /// are in, so the proposal still wins.
+    #[test]
+    fn the_cutoff_decides_after_the_members_are_gone() {
+        let (tx, rx) = sync_channel(16);
+        for message in [
+            nachricht("msg-1", "a", MessageKind::Proposal, None),
+            vote("msg-2", "b", "msg-1", true),
+            vote("msg-3", "c", "msg-1", true),
+        ] {
+            tx.send(message).unwrap();
+        }
+        drop(tx);
+        let bus = SwarmEventBus::new();
+        let events = bus.subscribe();
+        let setup = CompletionSetup {
+            policy: CompletionPolicy::Consensus {
+                required_approvals: 2,
+            },
+            stop: Arc::new(AtomicBool::new(false)),
+            swarm_bus: bus,
+            dead_letters: Arc::default(),
+            protokoll: Arc::default(),
+            vote_window: Duration::from_secs(60),
+            member_count: 4,
+        };
+        completion_loop_until(rx, setup, &OnceLock::from(3));
+        assert!(events.try_iter().any(|event| matches!(
+            event,
+            SwarmEvent::SwarmCompleted {
+                reason: CompletionReason::Consensus { approvals: 2, .. }
+            }
+        )));
+    }
+
+    /// Votes after the cutoff change nothing, in either direction; one before
+    /// it still counts.
+    #[test]
+    fn votes_after_the_cutoff_change_nothing() {
+        let votes = |last| {
+            vec![
+                vote("msg-2", "b", "msg-1", true),
+                vote("msg-3", "c", "msg-1", true),
+                vote("msg-4", last, "msg-1", last == "d"),
+            ]
+        };
+        assert_eq!(decide_at(votes("c"), 3), Some(2), "late withdrawal");
+        assert_eq!(decide_at(votes("c"), 4), None, "withdrawal in time");
+        assert_eq!(decide_at(votes("d"), 2), None, "late second approval");
+    }
 
     fn nachricht(id: &str, from: &str, kind: MessageKind, bezug: Option<&str>) -> SwarmMessage {
         SwarmMessage {
@@ -911,6 +1023,29 @@ mod tests {
         assert_eq!(
             budget.check(),
             Some(CompletionReason::ModelCallLimitReached { used: 2, limit: 2 })
+        );
+    }
+
+    /// A `complete()` call (compaction) belongs to no step. Without reported
+    /// usage only its `model_call` record makes it count.
+    #[test]
+    fn a_complete_call_without_usage_counts_beside_the_steps() {
+        let bus = EventBus::new();
+        let mut budget = UsageBudget::new(&bus, None, Some(3)).unwrap();
+        for step in 1..=2 {
+            publish_from(&bus, "a", agentkit::STEP, EventData::Step { step });
+        }
+        bus.publish(AgentEvent::structured(
+            agentkit::MODEL_CALL,
+            serde_json::json!({"usage_reported": false}),
+            -1,
+            "a",
+        ));
+        assert_eq!(budget.check(), None, "the second step is still running");
+        publish_from(&bus, "a", agentkit::DONE, EventData::Done);
+        assert_eq!(
+            budget.check(),
+            Some(CompletionReason::ModelCallLimitReached { used: 3, limit: 3 })
         );
     }
 
