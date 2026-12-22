@@ -65,7 +65,9 @@ pub struct SwarmLimits {
     /// Model-call limit of every swarm (see `SwarmBuilder::max_model_calls`).
     /// `None` = no limit; like `max_tokens` not open to the model.
     pub max_model_calls: Option<u64>,
-    /// Nach so langer Untätigkeit endet der Schwarm ([`CompletionReason::Idle`]).
+    /// The swarm ends after this long without activity: with
+    /// [`CompletionReason::Consensus`] if a proposal has its quorum by then,
+    /// otherwise with [`CompletionReason::Idle`].
     pub max_idle_s: u64,
     /// Abstimmungsfrist in Sekunden nach Erreichen des Quorums; `0` = sofort
     /// entscheiden (siehe `runtime::DEFAULT_VOTE_WINDOW`).

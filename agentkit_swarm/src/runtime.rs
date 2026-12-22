@@ -675,6 +675,13 @@ impl SwarmHandle {
                         None
                     };
                     if ended.is_some() {
+                        // The last wait may have crossed a harder end: a stop
+                        // and the runtime limit beat a consensus.
+                        if let Some(hard) = self.interruption(cancel) {
+                            if !hard.is_usage_limit() {
+                                break Some(hard);
+                            }
+                        }
                         break self.decide_now(&mut tally).or(ended);
                     }
                 }
@@ -807,7 +814,7 @@ mod tests {
     use agentkit::llm::Chunk;
     use agentkit::testing::FakeLlm;
     use agentkit::ToolRegistry;
-    use serde_json::json;
+    use serde_json::{json, Value};
 
     /// At a usage limit nothing more may be spent while the completion actor
     /// decides: the members are stopped before the monitor waits for it.
@@ -843,6 +850,49 @@ mod tests {
             result.reason,
             CompletionReason::TokenLimitReached { used: 0, limit: 0 }
         );
+    }
+
+    /// The runtime limit passes during the wait that also ends the idle time:
+    /// it is a hard limit and beats a proposal that has its quorum.
+    #[test]
+    fn the_runtime_limit_beats_a_quorum_at_the_idle_limit() {
+        let agent = |turns| Agent::builder(Arc::new(FakeLlm::new(turns))).build();
+        let step = |tool: &str, args: Value| vec![Chunk::tool(0, "t", tool, &args.to_string())];
+        let done = || vec![Chunk::text("done")];
+        let vote = json!({"proposal_id": "msg-2", "approve": true});
+        let mut handle = SwarmBuilder::new("deadline")
+            .agent(
+                "a",
+                agent(vec![
+                    step("swarm_propose", json!({"proposal": "x"})),
+                    done(),
+                ]),
+            )
+            .agent("b", agent(vec![step("swarm_vote", vote), done()]))
+            .agent("c", agent(vec![done()]))
+            .connect_bidirectional("a", "b")
+            .connect_bidirectional("a", "c")
+            .completion(CompletionPolicy::Consensus {
+                required_approvals: 1,
+            })
+            .vote_window(Duration::from_secs(60))
+            .max_idle(Duration::from_millis(50))
+            .build()
+            .unwrap()
+            .start()
+            .unwrap();
+        let events = handle.events();
+        handle.send_initial("a", "Propose.").unwrap();
+        let mut turns = 0;
+        while turns < 3 {
+            let event = events.recv_timeout(Duration::from_secs(10)).unwrap();
+            turns += usize::from(matches!(event, SwarmEvent::TurnCompleted { .. }));
+        }
+        // The first wait of the monitor takes 100 ms: both limits are due then.
+        handle.deadline = Some(Instant::now() + Duration::from_millis(50));
+        let result = handle.join();
+        assert_eq!(result.proposals[0].approvals, ["b"]);
+        assert_eq!(result.reason, CompletionReason::MaxRuntimeReached);
     }
 
     #[test]
