@@ -9,7 +9,7 @@
 use crate::actor_ref::AgentActorRef;
 use crate::agent_actor::{actor_loop, SwarmToolContext};
 use crate::completion::{
-    completion_loop, CompletionPolicy, CompletionReason, CompletionSetup, DeadLetter,
+    completion_loop_until, CompletionPolicy, CompletionReason, CompletionSetup, DeadLetter,
     MessageBudget, ProposalOutcome, SwarmResult, UsageBudget,
 };
 use crate::directory::PeerDirectory;
@@ -359,7 +359,9 @@ impl Swarm {
                 }
             }
         }
+        let decide_now = Arc::new(AtomicBool::new(false));
         let completion_handle = {
+            let decide_now = decide_now.clone();
             let stop = stop.clone();
             let swarm_bus = swarm_bus.clone();
             let dead_letters = dead_letters.clone();
@@ -367,7 +369,7 @@ impl Swarm {
             std::thread::Builder::new()
                 .name("swarm-completion".to_string())
                 .spawn(move || {
-                    completion_loop(
+                    completion_loop_until(
                         completion_rx,
                         CompletionSetup {
                             policy,
@@ -378,6 +380,7 @@ impl Swarm {
                             vote_window,
                             member_count: mitglieder,
                         },
+                        &decide_now,
                     )
                 })
         };
@@ -403,6 +406,7 @@ impl Swarm {
             refs,
             handles,
             completion_handle: Some(completion_handle),
+            decide_now,
             stop,
             completed,
             cancels: ctxs.iter().map(|c| c.cancel.clone()).collect(),
@@ -429,6 +433,8 @@ pub struct SwarmHandle {
     /// `Option`, weil `shutdown` den Thread joint und der Typ ein `Drop` hat —
     /// aus einem Feld lässt sich dann nicht mehr herausbewegen.
     completion_handle: Option<JoinHandle<()>>,
+    /// Makes the completion actor decide at once, see [`completion_loop_until`].
+    decide_now: Arc<AtomicBool>,
     stop: Arc<AtomicBool>,
     /// Siehe [`SwarmToolContext::completed`] — ab dem Abschluss werden keine
     /// fachlichen Nachrichten mehr zugestellt.
@@ -593,10 +599,16 @@ impl SwarmHandle {
         let mut failed: Option<AgentId> = None;
         let reason = loop {
             if let Some(reason) = self.interruption(cancel) {
-                // A usage limit does not beat a consensus that is already in
-                // the queue: the step that reaches the limit is often the one
-                // that proposes or votes, and the result would be lost.
+                // A usage limit does not beat a proposal that has its quorum:
+                // the step that reaches the limit is often the one that
+                // proposes or votes, and the result would be lost. The
+                // completion actor therefore decides now, without the rest of
+                // the vote window, and has published a consensus once it ends.
                 if reason.is_usage_limit() {
+                    self.decide_now.store(true, Ordering::SeqCst);
+                    if let Some(handle) = self.completion_handle.take() {
+                        let _ = handle.join();
+                    }
                     let queued = self.events_rx.try_iter().find_map(|e| tally.count(e));
                     if queued.is_some() {
                         break queued;

@@ -330,7 +330,15 @@ fn message_seq(id: &str) -> u64 {
         .unwrap_or(u64::MAX)
 }
 
-pub(crate) fn completion_loop(rx: Receiver<SwarmMessage>, setup: CompletionSetup) {
+///
+/// Once `decide_now` is set there is no time left for the vote window: the
+/// loop takes what is already in its mailbox, completes the swarm if a
+/// proposal has its quorum, and ends either way.
+pub(crate) fn completion_loop_until(
+    rx: Receiver<SwarmMessage>,
+    setup: CompletionSetup,
+    decide_now: &AtomicBool,
+) {
     let CompletionSetup {
         policy,
         stop,
@@ -355,11 +363,14 @@ pub(crate) fn completion_loop(rx: Receiver<SwarmMessage>, setup: CompletionSetup
         }
         // Empfangen und Entscheiden sind getrennt: die Frist muss auch dann
         // reifen, wenn KEINE Nachricht mehr kommt.
-        let eingang = match rx.recv_timeout(Duration::from_millis(100)) {
+        let hurry = decide_now.load(Ordering::SeqCst);
+        let wait = Duration::from_millis(if hurry { 0 } else { 100 });
+        let eingang = match rx.recv_timeout(wait) {
             Ok(msg) => Some(msg),
             Err(RecvTimeoutError::Timeout) => None,
             Err(RecvTimeoutError::Disconnected) => return,
         };
+        let last_round = hurry && eingang.is_none();
         // An expired vote window decides before anything that arrived after
         // its deadline: a late withdrawal must not undo a decision that was
         // already due. The late message is dropped like one after the decision.
@@ -462,10 +473,10 @@ pub(crate) fn completion_loop(rx: Receiver<SwarmMessage>, setup: CompletionSetup
             }
         }
 
-        // Entscheiden, sobald die Frist abgelaufen ist ODER alle außer dem
-        // Vorschlagenden geantwortet haben — dann gibt es nichts mehr zu warten.
+        // Decide once the window has expired, everyone but the proposer has
+        // answered, or the caller cannot wait: nothing is left to wait for.
         let alle_da = waehler.len() + 1 >= member_count;
-        if frist.is_some_and(|f| alle_da || Instant::now() >= f) {
+        if frist.is_some_and(|f| alle_da || last_round || Instant::now() >= f) {
             let Some((_, sieger)) = proposals
                 .iter()
                 // Der bestunterstützte Vorschlag gewinnt, nicht der schnellste.
@@ -499,6 +510,9 @@ pub(crate) fn completion_loop(rx: Receiver<SwarmMessage>, setup: CompletionSetup
             });
             return;
         }
+        if last_round {
+            return;
+        }
     }
 }
 
@@ -507,6 +521,49 @@ mod tests {
     use super::*;
     use crate::message::Recipient;
     use std::sync::mpsc::sync_channel;
+
+    /// The loop without a hurry, as long as nothing sets `decide_now`.
+    fn completion_loop(rx: Receiver<SwarmMessage>, setup: CompletionSetup) {
+        completion_loop_until(rx, setup, &AtomicBool::new(false));
+    }
+
+    /// In a hurry the loop does not wait for the window or for more votes,
+    /// but a proposal below its quorum still does not win.
+    #[test]
+    fn decide_now_completes_only_a_proposal_with_quorum() {
+        for (approvals, expected) in [(1, false), (2, true)] {
+            let (tx, rx) = sync_channel(16);
+            tx.send(nachricht("msg-1", "a", MessageKind::Proposal, None))
+                .unwrap();
+            for from in ["b", "c"].iter().take(approvals) {
+                tx.send(nachricht("msg-2", from, MessageKind::Vote, Some("msg-1")))
+                    .unwrap();
+            }
+            let bus = SwarmEventBus::new();
+            let events = bus.subscribe();
+            let setup = CompletionSetup {
+                policy: CompletionPolicy::Consensus {
+                    required_approvals: 2,
+                },
+                stop: Arc::new(AtomicBool::new(false)),
+                swarm_bus: bus,
+                dead_letters: Arc::default(),
+                protokoll: Arc::default(),
+                vote_window: Duration::from_secs(60),
+                member_count: 4,
+            };
+            completion_loop_until(rx, setup, &AtomicBool::new(true));
+            let completed = events.try_iter().any(|e| {
+                matches!(
+                    e,
+                    SwarmEvent::SwarmCompleted {
+                        reason: CompletionReason::Consensus { approvals: 2, .. }
+                    }
+                )
+            });
+            assert_eq!(completed, expected, "{approvals} approvals");
+        }
+    }
 
     fn nachricht(id: &str, from: &str, kind: MessageKind, bezug: Option<&str>) -> SwarmMessage {
         SwarmMessage {

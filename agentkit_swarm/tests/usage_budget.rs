@@ -465,3 +465,62 @@ fn swarm_tool_does_not_count_other_calls_on_the_run_bus() {
         "the member's events are relayed to the run's bus"
     );
 }
+
+/// #429: the limit is reached inside the vote window, after two of four
+/// members approved and before the last one has voted. The proposal has its
+/// quorum, so it is the result.
+#[test]
+fn a_proposal_with_quorum_survives_a_usage_limit_in_the_vote_window() {
+    let approve = |id: &'static str| {
+        vec![
+            vec![Chunk::tool(
+                0,
+                id,
+                "swarm_vote",
+                r#"{"proposal_id":"msg-2","approve":true}"#,
+            )],
+            vec![Chunk::text("voted"), Chunk::usage(50, 0, 0)],
+        ]
+    };
+    let plain = |turns| member(turns, ToolRegistry::new(), RunHandle::new()).1;
+    let author = plain(vec![
+        vec![Chunk::tool(
+            0,
+            "p",
+            "swarm_propose",
+            r#"{"proposal":"the result"}"#,
+        )],
+        vec![Chunk::text("proposed")],
+    ]);
+    let handle = SwarmBuilder::new("quorum")
+        .agent("a", author)
+        .agent("b", plain(approve("v1")))
+        .agent("c", plain(approve("v2")))
+        .agent("d", plain(vec![vec![Chunk::text("no opinion")]]))
+        .connect_bidirectional("a", "b")
+        .connect_bidirectional("a", "c")
+        .connect_bidirectional("a", "d")
+        .completion(CompletionPolicy::Consensus {
+            required_approvals: 2,
+        })
+        .vote_window(Duration::from_secs(60))
+        // Both votes are cast before the second voter reports its usage.
+        .max_tokens(100)
+        .max_idle(Duration::from_secs(30))
+        .build()
+        .unwrap()
+        .start()
+        .unwrap();
+    handle.send_initial("a", "Propose.").unwrap();
+    let started = Instant::now();
+    let result = handle.join();
+
+    match &result.reason {
+        CompletionReason::Consensus {
+            proposal,
+            approvals,
+        } => assert_eq!((proposal.content.as_str(), *approvals), ("the result", 2)),
+        other => panic!("expected consensus, got {other:?}"),
+    }
+    assert!(started.elapsed() < Duration::from_secs(20));
+}
