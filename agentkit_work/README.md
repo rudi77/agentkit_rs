@@ -896,13 +896,13 @@ die fachliche Änderung, nie das Journal, das sie beschreibt — sonst würde je
 kompletten Laufzeitzustand wachsen, und zwei Item-Branches, die beide `work.jsonl` ändern, hätten
 bei JEDEM Merge einen garantierten Konflikt im Journal.
 
-**Vor dem Versuch** (`runner::GitAttemptCtx::prepare`) wird der Worktree des Items auf dem Branch
-`work/<projekt-id>/<item-id>` angelegt (erster Versuch) oder wiederverwendet (Retry, Fortsetzung
-nach einem Abbruch oder Absturz) — dabei werden uncommittete Reste verworfen, der letzte Commit
-des Branches bleibt. Der Agent arbeitet im Worktree; liegt der Projekt-Workspace in einem
-Unterordner des Repositories, arbeitet er im selben Unterordner des Worktrees. Ohne Abhängigkeiten
-startet der erste Versuch auf `WorkRun::base_revision` (schon vor Phase 7 vorhanden, per `git rev-parse HEAD` bei `create`
-erfasst).
+**Before an attempt** (`runner::GitAttemptCtx::prepare`) the item's worktree is created on the branch
+`work/<project-id>/<item-id>` (first attempt) or reused (retry, or continuing after a stop or a
+crash). Uncommitted leftovers are discarded, except after a `CommitFailure` (see "A journaled
+success implies the commit" below); the last commit of the branch stays. The agent works in the
+worktree. If the project's workspace is a subdirectory of the repository, it works in the same
+subdirectory of the worktree. Without dependencies the first attempt starts at
+`WorkRun::base_revision` (recorded with `git rev-parse HEAD` at `create`).
 
 **Ein abhängiges Item startet auf dem Stand seiner Vorgänger** (Issue #79). Vorher startete JEDER
 Item-Branch auf `base_revision`; ein Item „Tests für W-2" sah den Code von W-2 nicht, weil der bis
@@ -936,7 +936,8 @@ in den Item-Branch, in Reihenfolge der Item-ID und mit Vorspulen (`git::merge_fa
 an attempt that was rejected in its verification stays there, so the next attempt continues on that
 work and corrects it. The tip at the start of an attempt, after the predecessor merges, is also its
 rollback point (`ActiveGitAttempt::rollback_point`): a failed or interrupted attempt loses its own
-changes, never the commit of an earlier attempt.
+changes and its own commits, never the commit of an earlier attempt. Only the changes of an attempt
+that failed at its commit (`CommitFailure`) stay in the worktree for the next one.
 
 **After a SUCCESSFUL attempt** (`runner::record_success`) everything except `.agentkit` is staged
 and committed (`git::commit_all`), before any verification policy: the commit belongs to the

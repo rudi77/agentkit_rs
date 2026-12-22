@@ -906,9 +906,12 @@ fn a_review_cannot_complete_an_attempt_whose_commit_is_gone() {
 
 // -------------------------------------------------------------------- retry
 
-fn write_then_fail(file: &'static str) -> Step {
+/// Commits `file` like an agent with a shell, then fails. The commit makes the
+/// rollback visible: preparing the next attempt only removes uncommitted files.
+fn commit_then_fail(file: &'static str) -> Step {
     Box::new(move |ws| {
         std::fs::write(ws.join(file), "half done").unwrap();
+        agentkit_work::git::commit_all(&ws.to_string_lossy(), "half done").unwrap();
         Err("model error".to_string())
     })
 }
@@ -925,7 +928,7 @@ fn a_failed_retry_keeps_the_commit_of_the_rejected_attempt() {
         let executor = Script::new(vec![
             write("other.txt"),
             write("first_attempt.txt"),
-            write_then_fail("second_attempt.txt"),
+            commit_then_fail("second_attempt.txt"),
             Box::new(|ws: &Path| {
                 assert!(ws.join("first_attempt.txt").exists(), "the rejected work");
                 assert!(!ws.join("second_attempt.txt").exists(), "rolled back");
