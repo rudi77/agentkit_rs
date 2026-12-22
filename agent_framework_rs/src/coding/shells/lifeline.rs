@@ -1,5 +1,5 @@
-//! Ties the process tree of a background shell or language server to a [`Lifeline`] value and to
-//! the agentkit process itself.
+//! Ties the process tree of a background shell or language server (on Windows also of a
+//! foreground command) to a [`Lifeline`] value and to the agentkit process itself.
 //!
 //! `kill_tree` covers a normal stop, but a forced exit of agentkit (crash,
 //! `process::exit`, a hard kill from outside) runs no cleanup at all, and on
@@ -143,7 +143,7 @@ mod imp {
         if let Err(e) = join_and_resume(&lifeline, &child) {
             // Closing the job kills the child if it joined; kill it in any case.
             drop(lifeline);
-            kill_tree(&mut child);
+            let _ = kill_tree(&mut child);
             return Err(format!("process job object: {e}"));
         }
         Ok((child, lifeline))
@@ -159,8 +159,13 @@ mod imp {
             }
             OwnedHandle::from_raw_handle(raw as RawHandle)
         };
+        set_limit_flags(&job, JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE)?;
+        Ok(job)
+    }
+
+    fn set_limit_flags(job: &OwnedHandle, flags: u32) -> std::io::Result<()> {
         let mut info = ExtendedLimitInformation::default();
-        info.basic_limit_information.limit_flags = JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE;
+        info.basic_limit_information.limit_flags = flags;
         // SAFETY: `job` is a valid job handle; `info` is a properly laid out
         // JOBOBJECT_EXTENDED_LIMIT_INFORMATION that lives for the whole call.
         let ok = unsafe {
@@ -174,7 +179,7 @@ mod imp {
         if ok == 0 {
             return Err(std::io::Error::last_os_error());
         }
-        Ok(job)
+        Ok(())
     }
 
     fn join_and_resume(lifeline: &Lifeline, child: &Child) -> std::io::Result<()> {
@@ -244,6 +249,21 @@ mod imp {
         /// Closes the only job handle: the kernel ends every process in the job.
         pub(crate) fn cut(&mut self) {
             self.job.take();
+        }
+
+        /// Lets the processes still in the job live on without agentkit: a
+        /// foreground command that ended regularly may leave a server behind.
+        /// `false` if Windows refused: they then live only as long as agentkit.
+        pub(crate) fn release(mut self) -> bool {
+            let Some(job) = self.job.take() else {
+                return true;
+            };
+            let released = set_limit_flags(&job, 0).is_ok();
+            if !released {
+                // Closing the handle would kill them now.
+                std::mem::forget(job);
+            }
+            released
         }
     }
 }

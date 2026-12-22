@@ -607,3 +607,116 @@ fn forget_still_deletes_when_only_unrelated_records_changed() {
     assert!(index.entity(&vpn).is_none());
     assert_eq!(index.claim_count(), 1);
 }
+
+/// Runs the verb and returns every text it asked the human to confirm.
+fn questions(u: &Umgebung, args: &[&str]) -> String {
+    let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+    let mut asked = String::new();
+    let _ = dispatch(
+        &args,
+        &mut GraphCli {
+            project_dir: u.projekt(),
+            user_dir: Some(u.benutzer()),
+            human: Actor::human("dana"),
+            owner_key: None,
+            confirm: &mut |question| {
+                asked.push_str(question);
+                false
+            },
+        },
+        &mut Vec::new(),
+    );
+    asked
+}
+
+#[test]
+fn every_verb_shows_control_characters_from_the_graph_escaped() {
+    let u = Umgebung::neu("verbs_escape");
+    let claim = lerne(
+        &u.projekt(),
+        "Deploy\u{1b}[2K",
+        "needs\u{1b}[1A",
+        "VPN\u{202e}",
+    );
+    let deploy = entity_named(&u.projekt(), "Deploy\u{1b}[2K");
+    let vpn = entity_named(&u.projekt(), "VPN\u{202e}");
+
+    for text in [
+        u.ok(&["list"]),
+        u.ok(&["show", &claim]),
+        questions(&u, &["promote", "--user", &claim]),
+        questions(&u, &["merge", &deploy, &vpn]),
+        questions(&u, &["rename", &deploy, "Deploy"]),
+        u.ok(&["rename", &deploy, "Deploy"]),
+    ] {
+        assert!(!text.contains(['\u{1b}', '\u{202e}']), "{text:?}");
+        assert!(text.contains("Deploy\\u{1b}[2K"), "{text}");
+    }
+}
+
+/// The excerpt of a source is free text from a tool or a document.
+#[test]
+fn show_escapes_the_excerpt_of_a_source() {
+    let u = Umgebung::neu("show_excerpt");
+    let claim = GraphStore::open(u.projekt())
+        .unwrap()
+        .submit(
+            GraphWriteCommand::RecordClaim(ClaimDraft::new(
+                "Deploy",
+                "needs",
+                "VPN",
+                SourceDraft::new("test_run").excerpt("ok\u{1b}[8mhidden"),
+            )),
+            &GraphAccess::project("agentkit", "s-1", &[]),
+        )
+        .unwrap()
+        .claim_id
+        .unwrap();
+
+    let shown = u.ok(&["show", &claim]);
+    assert!(shown.contains("ok\\u{1b}[8mhidden"), "{shown:?}");
+    assert!(!shown.contains('\u{1b}'), "{shown:?}");
+}
+
+#[test]
+fn errors_show_control_characters_of_an_id_escaped() {
+    let u = Umgebung::neu("id_escape");
+    lerne(&u.projekt(), "Deploy", "needs", "VPN");
+    let id = "C-9\u{1b}[2K\u{202e}";
+    for args in [
+        &["show", id][..],
+        &["forget", id],
+        &["merge", id, "E-1"],
+        &["rename", id, "Name"],
+        &["promote", "--user", id],
+    ] {
+        let error = u.graph(args, true).0.unwrap_err();
+        assert!(!error.contains(['\u{1b}', '\u{202e}']), "{error:?}");
+        assert!(error.contains("C-9\\u{1b}[2K\\u{202e}"), "{error}");
+    }
+}
+
+/// An imported claim keeps the ID that its document names, and the receipt of a
+/// promotion that finds it already there repeats that ID.
+#[test]
+fn a_promotion_receipt_shows_an_imported_id_escaped() {
+    let u = Umgebung::neu("receipt_escape");
+    let claim = lerne(&u.projekt(), "Deploy", "needs", "VPN");
+    u.ok(&["promote", "--user", &claim]);
+    let scope = agentkit_graph::model::GraphScope::user();
+    let document = u
+        .benutzer()
+        .join(format!("canonical/{}-{}/deploy.md", scope.kind, scope.id));
+    let text = std::fs::read_to_string(&document).unwrap();
+    assert!(text.contains("id: C-1\n"), "{text}");
+    std::fs::write(
+        &document,
+        text.replace("id: C-1\n", "id: \"C-1\\u001b[2K\"\n"),
+    )
+    .unwrap();
+
+    let receipt = u.ok(&["promote", "--user", &claim]);
+    assert!(receipt.contains("already there"), "{receipt:?}");
+    assert!(receipt.contains("\\u{1b}[2K"), "{receipt:?}");
+    assert!(!receipt.contains('\u{1b}'), "{receipt:?}");
+}

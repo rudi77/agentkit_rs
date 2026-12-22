@@ -989,6 +989,9 @@ The usual options such as `--provider`, `--model`, `--hooks`, `--dry-run` and
 cannot ask for approval. It runs only programs on the allow list unless you
 pass `-y` to approve all commands.
 
+A request line longer than 32 MiB gets the error `-32600` with the id `null`.
+The server skips that line and keeps serving.
+
 #### Share a skill as a resource and a prompt
 
 Suppose `./shared/review/SKILL.md` contains the following text.
@@ -1030,9 +1033,10 @@ resource and prompt requests with `-32601` (method not found).
 
 ### agentkit im Editor (ACP)
 
-`agentkit acp` spricht das **Agent Client Protocol**, mit dem Editoren wie Zed einen Agenten
-als Kindprozess einbinden. Der Editor zeigt die Antwort, jeden Werkzeug-Aufruf und den Plan;
-Shell-Freigaben erscheinen als Dialog im Editor.
+`agentkit acp` speaks the **Agent Client Protocol**, which editors like Zed use to run an agent
+as a child process. The editor shows the answer, every tool call and the plan.
+Approvals appear as a dialog in the editor: a shell command with its command line, a
+`web_fetch` as a fetch with its URL.
 
 ```json
 // Zed: settings.json
@@ -1146,13 +1150,14 @@ bindet.
   the workspace. Symlinks leading outside the allowed roots are rejected.
   This option grants no write access to `write_file` or `edit_file`. Shell
   commands already have their own access to the filesystem.
-- **Schreibgeschützte Pfade:** `--protect-paths 'tests/**,*.lock'` nennt kommagetrennte
-  Pfadmuster. `write_file` und `edit_file` lehnen **bestehende** Dateien ab, die darauf
-  passen — für den Haupt-Agenten und jeden Sub-Agenten; neue Dateien anzulegen bleibt erlaubt.
-  Gedacht für Dateien, die ein Auftrag nicht ändern darf (etwa Tests, gegen die später geprüft
-  wird). `run_shell` weist die naheliegenden Schreibwege auf solche Dateien ebenfalls ab
-  (Umleitung, `tee`, `sed -i`, `cp`/`mv`, Schreiben aus einem eingebetteten Skript); das ist
-  eine Heuristik und kein vollständiger Schutz. Lesen und Ausführen bleiben möglich.
+- **Write-protected paths:** `--protect-paths 'tests/**,*.lock'` takes comma-separated path
+  patterns. `write_file` and `edit_file` refuse **existing** files that match, for the main
+  agent and every sub-agent; creating new files stays allowed. The spelling of the path does
+  not matter: `sub/../x.lock`, an absolute path and, on Windows and macOS, a different case
+  count as the same file. Meant for files a task must not change (such as tests that are
+  checked against later). `run_shell` also refuses the obvious ways to write such files
+  (redirection, `tee`, `sed -i`, `cp`/`mv`, writing from an embedded script); that is a
+  heuristic, not complete protection. Reading and executing stay possible.
 - **Freigabe für Shell-Befehle:** `run_shell` fragt standardmäßig **vor jeder Ausführung** nach
   (im REPL über stdin, im TUI per Dialog). `--yes`/`-y` erlaubt automatisch — nur nutzen, wenn
   du dem Auftrag und der Umgebung vertraust (z. B. in einer isolierten CI). Für eine dauerhafte,
@@ -1170,7 +1175,9 @@ bindet.
   `"web_fetch": true` in `config.json` the agent gets the `web_fetch` tool: one GET of a
   public `http://` or `https://` URL. Each fetch asks for approval like a shell command (shown
   as `web_fetch <url>`, with `;`, `&`, `|`, `$`, `<`, `>` and backticks percent-encoded so the
-  URL stays one command; `-y`, `allow: ["web_fetch"]` in `config.json` or in the project
+  URL stays one command; an ACP editor shows a fetch with the plain URL instead; "always allow"
+  for it never covers a shell command that starts with `web_fetch`, nor the reverse; `-y`,
+  `allow: ["web_fetch"]` in `config.json` or in the project
   instructions skip the question, `deny: ["web_fetch"]` there blocks it even with `-y`), and
   `--dry-run` blocks it. Addresses in local or private networks (loopback, `10.x`,
   `192.168.x`, `169.254.x` with cloud metadata services, IPv6 outside global unicast, and IPv4
