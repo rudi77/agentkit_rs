@@ -20,12 +20,14 @@
 //! Each group of verbs has its own submodule; this file keeps the entry points,
 //! the help text and what the frontend supplies.
 
+mod cleanup;
 mod create;
 mod display;
 mod events;
 mod flags;
 mod list;
 mod live_run;
+mod migrate;
 mod project;
 mod run;
 mod run_output;
@@ -34,26 +36,21 @@ mod status;
 mod stop;
 mod watch;
 
-use std::collections::BTreeMap;
 use std::io::Write;
-use std::path::Path;
 use std::sync::Arc;
 
 use agentkit::{ApproveFn, Cancel, ExitCode, ExtraTools, Llm, OutputFormat, TraceWriter};
-use serde_json::json;
 
 use crate::error::WorkError;
 use crate::event::{WorkEvent, HUMAN_BY};
 use crate::executor::{AgentExecutor, CodingAgentExecutor};
 use crate::graph::GraphGateway;
-use crate::model::{
-    id_order, item_branch_name, now_ms, ArtifactKind, CompletionReason, RunStatus,
-    VerificationPolicy, WorkItemId, WorkItemKind, WorkItemStatus,
-};
+use crate::model::{now_ms, VerificationPolicy, WorkItemId, WorkItemKind, WorkItemStatus};
 use crate::recovery;
 use crate::state::WorkState;
-use crate::store::{WorkStore, JOURNAL_FILE};
+use crate::store::WorkStore;
 
+use cleanup::cmd_cleanup;
 use create::{cmd_add_items, cmd_create};
 use display::{budget_json, budget_text, verification_policy_str};
 use events::cmd_events;
@@ -62,10 +59,8 @@ use flags::{
     workspace_of, Flags,
 };
 use list::{cmd_items, cmd_list};
-use project::{
-    canonical_or_raw, latest_run_id, open_project, open_project_read_only, project_dir,
-    report_work_error, work_root,
-};
+use migrate::cmd_migrate;
+use project::{open_project, report_work_error, work_root};
 use run::cmd_run;
 use status::cmd_status;
 use stop::{cmd_cancel, cmd_pause};
@@ -79,6 +74,8 @@ use crate::runner::WorkProgress;
 use agentkit::{AgentEvent, EventData};
 #[cfg(test)]
 use run_output::render_progress;
+#[cfg(test)]
+use serde_json::json;
 
 /// Baut den tatsächlich verwendeten Executor aus dem Einzelagenten-Executor
 /// (siehe [`WorkCliDeps::build_executor`]) — eigener Alias, weil der volle
@@ -527,200 +524,6 @@ fn work_steps_show_a_single_safe_line_for_a_model_switch() {
     );
 }
 
-// ----------------------------------------------------------------- cleanup
-
-fn cmd_cleanup(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitCode {
-    let flags = match parse_flags_checked(
-        "cleanup",
-        args,
-        &["-w", "--workspace", "--dir", "--format"],
-        &["--dry-run"],
-        err,
-    ) {
-        Ok(f) => f,
-        Err(code) => return code,
-    };
-    let [project_id] = flags.positionals.as_slice() else {
-        let _ = writeln!(
-            err,
-            "[ERROR] Usage: agentkit work cleanup <project-id> [--dry-run]"
-        );
-        return ExitCode::GeneralError;
-    };
-    let workspace = workspace_of(&flags);
-    let root = work_root(&workspace, dir_override_of(&flags).as_deref());
-    let Some(project_dir) = project_dir(&root, project_id, err) else {
-        return ExitCode::GeneralError;
-    };
-    let dry_run = flags.has(&["--dry-run"]);
-    // Keep the writer lock through deletion. A preview must not repair or
-    // compact the journal, even if it is the first reader after a crash.
-    let store;
-    let state = if dry_run {
-        let Some(state) = open_project_read_only(&root, project_id, err) else {
-            return ExitCode::GeneralError;
-        };
-        Arc::new(state)
-    } else {
-        let Some(opened) = open_project(&root, project_id, err) else {
-            return ExitCode::GeneralError;
-        };
-        store = opened;
-        store.snapshot()
-    };
-    let mut skipped = BTreeMap::new();
-    let (base, branches) =
-        match cleanup_candidates(&state, project_id, &workspace, &project_dir, &mut skipped) {
-            Ok(plan) => plan,
-            Err(e) => {
-                let _ = writeln!(err, "[ERROR] {e}");
-                return ExitCode::GeneralError;
-            }
-        };
-    let mut result = ExitCode::Success;
-    let mut done = Vec::new();
-    for (branch, tip) in branches {
-        if !dry_run {
-            if let Err(e) =
-                crate::git::delete_merged_branch(&workspace, &base, &branch, &tip, &project_dir)
-            {
-                let _ = writeln!(err, "[ERROR] {e}");
-                skipped.insert(branch, "deletion failed");
-                result = ExitCode::GeneralError;
-                continue;
-            }
-        }
-        done.push(branch);
-    }
-    match parse_format(flags.value(&["--format"])) {
-        OutputFormat::Json => {
-            let doc = json!({"dry_run": dry_run, "branches": done, "skipped": skipped});
-            let _ = writeln!(out, "{doc}");
-        }
-        OutputFormat::Text => {
-            let action = if dry_run { "Would delete" } else { "Deleted" };
-            let _ = writeln!(out, "{action} {} merged item branch(es).", done.len());
-            for name in done {
-                let _ = writeln!(out, "  {name}");
-            }
-            for (name, reason) in skipped {
-                let _ = writeln!(out, "Kept '{name}' ({reason}).");
-            }
-        }
-    }
-    result
-}
-
-fn cleanup_candidates(
-    state: &WorkState,
-    project_id: &str,
-    workspace: &str,
-    project_dir: &Path,
-    skipped: &mut BTreeMap<String, &'static str>,
-) -> Result<(crate::git::CleanupBase, BTreeMap<String, String>), String> {
-    let project = state
-        .project
-        .as_ref()
-        .ok_or("Missing project in journal.")?;
-    if project.id != project_id
-        || canonical_or_raw(workspace) != canonical_or_raw(&project.workspace)
-    {
-        return Err(
-            "Cleanup requires the original project ID and workspace. Check -w and --dir.".into(),
-        );
-    }
-    if !project.git_isolation {
-        return Err("Cleanup requires a project created with --git-isolation.".into());
-    }
-    let run_id = latest_run_id(state).ok_or("Project has no run.")?;
-    let run = &state.runs[&run_id];
-    if run.status != RunStatus::Completed
-        || run.completion_reason != Some(CompletionReason::AllItemsDone)
-        || !state.items.values().any(|i| {
-            i.run_id == run_id
-                && i.kind == WorkItemKind::Integration
-                && i.status == WorkItemStatus::Completed
-        })
-    {
-        return Err("Cleanup requires a successfully integrated run.".into());
-    }
-    let base = run
-        .base_branch
-        .as_deref()
-        .ok_or("Run has no recorded base branch.")?;
-    let target = crate::git::cleanup_base(workspace, base)?;
-    let tips = crate::git::cleanup_tips(workspace, "refs/heads/work/")?;
-    let mut branches = BTreeMap::new();
-    for item in state.items.values().filter(|i| {
-        i.run_id == run_id && i.status == WorkItemStatus::Completed && i.kind.writes_workspace()
-    }) {
-        let branch = item_branch_name(project_id, &item.id);
-        let Some(tip) = tips.get(&branch) else {
-            continue; // Already cleaned up.
-        };
-        let Some(tip) = tip else {
-            skipped.insert(branch, "checked out, symbolic or tracking an upstream");
-            continue;
-        };
-        if !crate::git::owns_branch(workspace, &branch, project_dir)? {
-            skipped.insert(
-                branch,
-                "missing or different project directory in branch configuration",
-            );
-            continue;
-        }
-        if !target.contains(workspace, tip)? {
-            skipped.insert(branch, "tip is not merged into the base branch");
-            continue;
-        }
-        branches.insert(branch, tip.clone());
-    }
-    // A retry can leave several commits. A moved branch tip alone
-    // does not prove that the base still retains every recorded ID. Every
-    // commit is checked before a branch is taken out: an item can miss the
-    // commit of an earlier attempt and that of its last one.
-    let mut discarded = Vec::new();
-    for artifact in state
-        .artifacts
-        .values()
-        .filter(|a| a.kind == ArtifactKind::GitCommit)
-    {
-        let branch = item_branch_name(project_id, &artifact.work_item_id);
-        let Some(tip) = branches.get(&branch) else {
-            continue;
-        };
-        let commit = artifact
-            .commit_id
-            .as_deref()
-            .ok_or_else(|| format!("Missing commit ID for '{branch}'."))?;
-        if commit == tip || target.contains(workspace, commit)? {
-            continue;
-        }
-        // Older versions could discard the commit of an earlier attempt, and
-        // Git may have pruned it since. That concerns only this branch. A
-        // missing commit of the last attempt means that the base lost
-        // delivered work.
-        let superseded = state.attempts.values().any(|a| {
-            a.work_item_id == artifact.work_item_id
-                && id_order(&a.id) > id_order(&artifact.attempt_id)
-        });
-        if !superseded {
-            return Err(format!(
-                "Recorded commit '{commit}' for '{branch}' is missing from '{base}'."
-            ));
-        }
-        discarded.push(branch);
-    }
-    for branch in discarded {
-        branches.remove(&branch);
-        skipped.insert(
-            branch,
-            "the commit of an earlier attempt is not in the base branch",
-        );
-    }
-    Ok((target, branches))
-}
-
 // ------------------------------------------------------ edit-item / delete-item
 
 /// The message of a refused edit or delete. `WorkState::check_editable`/
@@ -884,94 +687,6 @@ fn cmd_delete_item(args: &[String], out: &mut dyn Write, err: &mut dyn Write) ->
         "Work item '{item_id}' deleted. Its {attempts} attempt(s) and {artifacts} artifact(s) \
          stay as history."
     );
-    ExitCode::Success
-}
-
-// ----------------------------------------------------------------- migrate
-
-/// `work migrate <project-id>`: upgrades an older journal format, see
-/// [`WorkStore::migrate`].
-fn cmd_migrate(args: &[String], out: &mut dyn Write, err: &mut dyn Write) -> ExitCode {
-    let flags = match parse_flags_checked(
-        "migrate",
-        args,
-        &["-w", "--workspace", "--dir", "--format"],
-        &[],
-        err,
-    ) {
-        Ok(f) => f,
-        Err(code) => return code,
-    };
-    let [project_id] = flags.positionals.as_slice() else {
-        let _ = writeln!(err, "[ERROR] Usage: agentkit work migrate <project-id>");
-        return ExitCode::GeneralError;
-    };
-    let root = work_root(&workspace_of(&flags), dir_override_of(&flags).as_deref());
-    let Some(dir) = project_dir(&root, project_id, err) else {
-        return ExitCode::GeneralError;
-    };
-    if !dir.join(JOURNAL_FILE).is_file() {
-        let _ = writeln!(
-            err,
-            "[ERROR] Project '{project_id}' not found under '{}'.",
-            root.display()
-        );
-        return ExitCode::GeneralError;
-    }
-    let report = match WorkStore::migrate(&dir) {
-        Ok(report) => report,
-        Err(e) => {
-            report_work_error(err, &e);
-            return ExitCode::GeneralError;
-        }
-    };
-    if report.dropped_torn_tail {
-        let _ = writeln!(
-            err,
-            "[WARNING] The last journal line was incomplete (a crash during a write) and is \
-             not in the migrated journal. The backup still has it."
-        );
-    }
-    let backup = report.backup.as_ref().map(|b| b.display().to_string());
-    match parse_format(flags.value(&["--format"])) {
-        OutputFormat::Json => {
-            let doc = json!({
-                "project": project_id,
-                "migrated": backup.is_some(),
-                "from": report.from,
-                "to": report.to,
-                "migrated_lines": report.migrated_lines,
-                "backup": backup,
-                "dropped_torn_tail": report.dropped_torn_tail,
-            });
-            let _ = writeln!(out, "{doc}");
-        }
-        OutputFormat::Text => match backup {
-            Some(backup) => {
-                let _ = writeln!(
-                    out,
-                    "Journal of project '{project_id}' migrated from schema_version {} to '{}' \
-                     ({} line(s) rewritten). Backup: {backup}",
-                    report
-                        .from
-                        .iter()
-                        .map(|v| format!("'{v}'"))
-                        .collect::<Vec<_>>()
-                        .join(", "),
-                    report.to,
-                    report.migrated_lines
-                );
-            }
-            None => {
-                let _ = writeln!(
-                    out,
-                    "Journal of project '{project_id}' is already at schema_version '{}'. \
-                     Nothing changed.",
-                    report.to
-                );
-            }
-        },
-    }
     ExitCode::Success
 }
 
