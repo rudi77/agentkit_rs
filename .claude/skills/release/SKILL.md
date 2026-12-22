@@ -97,13 +97,16 @@ gh run watch <id> --exit-status
 For a tag push the run is named after the tag (`--branch`). After a dispatch
 use `--event workflow_dispatch` instead and check the commit.
 
-Wait in the background, do not poll in a loop. Expected are sixteen green
-jobs: `build voll` and `build cli` for each of the five platforms (runners
-`ubuntu-latest`, `windows-latest`, `ubuntu-24.04-arm`, `macos-15-intel`,
-`macos-15`) and for the static musl build (`ubuntu-latest, musl`),
-`ctxman_rs (Tests + Paket)`, `agentkit_swarm (Tests)`, `agentkit_work (Tests)`
-and `GitHub Release`. In the last job, check that `Attest release assets`
-succeeded before publication.
+Wait in the background, do not poll in a loop. Expected are 23 green jobs:
+
+- the nine jobs of `ci.yml` as `CI / …`: seven crates, `Windows` and
+  `viz-Frontend (node --check)`
+- `build voll` and `build cli` for each of the five platforms (runners
+  `ubuntu-latest`, `windows-latest`, `ubuntu-24.04-arm`, `macos-15-intel`,
+  `macos-15`) and for the static musl build (`ubuntu-latest, musl`)
+- `ctxman_rs (Tests + Paket)`
+- `GitHub Release`, which starts only when all others are green. Check that
+  `Attest release assets` succeeded before publication.
 
 If a job fails, the tag stays. No tag is moved or deleted without an explicit
 request. Fix the cause with a PR, then tag the next candidate.

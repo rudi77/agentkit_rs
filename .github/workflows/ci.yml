@@ -11,6 +11,9 @@ on:
   pull_request:
   push:
     branches: [main]
+  # `release.yml` runs these jobs on the commit it publishes. In a called run
+  # `github.*` describes the caller, so the group below is the caller's run ID.
+  workflow_call:
 
 permissions:
   contents: read
