@@ -1181,7 +1181,7 @@ bindet.
 - **Write-protected paths:** `--protect-paths 'tests/**,*.lock'` takes comma-separated path
   patterns. `write_file` and `edit_file` refuse **existing** files that match, for the main
   agent and every sub-agent; creating new files stays allowed. The spelling of the path does
-  not matter: `sub/../x.lock`, an absolute path and, on Windows and macOS, a different case
+  not matter: `sub/../x.lock`, an absolute path and, where the file system ignores it, a different case
   count as the same file. Meant for files a task must not change (such as tests that are
   checked against later). `run_shell` also refuses the obvious ways to write such files
   (redirection, `tee`, `sed -i`, `cp`/`mv`, writing from an embedded script); that is a

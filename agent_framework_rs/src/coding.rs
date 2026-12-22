@@ -1030,16 +1030,25 @@ impl CodingTools {
             return None;
         }
         let ws = &self.inner.workspace;
+        let written = normalize(&ws.join(path));
+        // Some mounts ignore the case although the system usually does not.
+        let ignores_case = names_ignore_case(&written);
+        let fold = |text: &str| {
+            if ignores_case {
+                text.to_lowercase()
+            } else {
+                fold_case(text)
+            }
+        };
         // `\` separates only on Windows; elsewhere it is part of a name.
         let text = |p: &Path| {
             let text = p.to_string_lossy();
-            fold_case(&if cfg!(windows) {
+            fold(&if cfg!(windows) {
                 text.replace('\\', "/")
             } else {
                 text.into_owned()
             })
         };
-        let written = normalize(&ws.join(path));
         let real = kanonisch(&written);
         let targets = [Some(written), real].into_iter().flatten().map(|target| {
             let rel = target.strip_prefix(ws).map_or_else(|_| text(&target), text);
@@ -1052,7 +1061,7 @@ impl CodingTools {
         self.protected
             .iter()
             .find(|pattern| {
-                let m = fold_case(pattern);
+                let m = fold(pattern);
                 let full_pattern = text(&normalize(&ws.join(pattern)));
                 targets.iter().any(|(rel, full)| {
                     let name = rel.rsplit('/').next().unwrap_or(rel);
@@ -2862,6 +2871,37 @@ fn tilde_aufgeloest(path: &str) -> PathBuf {
     }
 }
 
+/// Does the file system of `path` ignore the case of names? Asked of the last
+/// part of an existing path that has letters: the same file must answer to the
+/// name in the opposite case. `false` for a path that does not exist.
+#[cfg(unix)]
+fn names_ignore_case(path: &Path) -> bool {
+    use std::os::unix::fs::MetadataExt;
+    let swap = |c: char| -> String {
+        if c.is_lowercase() {
+            c.to_uppercase().collect()
+        } else {
+            c.to_lowercase().collect()
+        }
+    };
+    let id = |p: &Path| std::fs::metadata(p).ok().map(|m| (m.dev(), m.ino()));
+    path.ancestors()
+        .find_map(|p| {
+            let name = p.file_name()?.to_str()?;
+            let other: String = name.chars().map(swap).collect();
+            (other != name)
+                .then(|| p.with_file_name(other))
+                .map(|other| id(p).is_some_and(|this| id(&other) == Some(this)))
+        })
+        .unwrap_or(false)
+}
+
+/// Elsewhere [`fold_case`] ignores the case already.
+#[cfg(not(unix))]
+fn names_ignore_case(_: &Path) -> bool {
+    false
+}
+
 /// [`Path::canonicalize`], aber ohne Windows' `\\?\`-Erweiterte-Längen-Präfix.
 ///
 /// Ohne das Strippen zählen zwei Schreibweisen desselben Ortes als
@@ -4218,6 +4258,38 @@ mod tests {
         assert_eq!(ct.ist_geschuetzt("sub/other.txt"), None);
         for name in ["work.jsonl", "work.lock", "sub/keep.txt"] {
             assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), "old");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A Linux mount may ignore the case. Two hard links in both spellings look
+    /// the same to the check: one file under both names.
+    #[cfg(all(unix, not(target_os = "macos")))]
+    #[test]
+    fn a_name_in_another_case_that_is_the_same_file_is_protected() {
+        let dir = temp_ws("protect_case");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for name in ["work.lock", "sub/Keep.txt", "other.lock"] {
+            std::fs::write(dir.join(name), "old").unwrap();
+        }
+        std::fs::hard_link(dir.join("work.lock"), dir.join("WORK.LOCK")).ok();
+        std::fs::hard_link(dir.join("sub/Keep.txt"), dir.join("sub/kEEP.TXT")).ok();
+        let ct = CodingTools::new(dir.to_str().unwrap(), false)
+            .with_protected_paths(vec!["work.lock".into(), "sub/keep.txt".into()]);
+        for path in ["WORK.LOCK", "sub/kEEP.TXT", "sub/Keep.txt"] {
+            let written = ct.write_file(path, "new").unwrap();
+            assert!(written.starts_with("ERROR:"), "{path}: {written}");
+        }
+        assert_eq!(
+            std::fs::read_to_string(dir.join("work.lock")).unwrap(),
+            "old"
+        );
+        // Where the case counts, another spelling is another file.
+        std::fs::write(dir.join("OTHER.lock"), "x").unwrap();
+        if std::fs::read_to_string(dir.join("other.lock")).unwrap() == "old" {
+            let ct = CodingTools::new(dir.to_str().unwrap(), false)
+                .with_protected_paths(vec!["other.lock".into()]);
+            assert_eq!(ct.ist_geschuetzt("OTHER.lock"), None);
         }
         std::fs::remove_dir_all(&dir).ok();
     }

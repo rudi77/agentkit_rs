@@ -198,7 +198,8 @@ als solche kennzeichnen.
   wartet die TUI endlos. Unter Linux hilft `script -qfec`, unter Windows eine
   eigene Konsole mit `WriteConsoleInput`. Enter mindestens 1 s nach dem Text
   schicken, sonst gilt beides als eingefügter Text. Ctrl+D beendet nur bei
-  leerem Eingabefeld.
+  leerem Eingabefeld. Ein geschicktes Tastenereignis Ctrl+C löst dort kein Signal
+  aus; dafür braucht es `GenerateConsoleCtrlEvent`.
 - **WSL aus Git Bash:** `MSYS_NO_PATHCONV=1 wsl.exe -d <distro> -e bash <skript>`.
   Ohne die Variable wird der Pfad umgeschrieben, ohne `-e` ersetzt eine zweite
   Shell die Variablen vorab.
@@ -234,16 +235,15 @@ Nach jedem Durchlauf, bevor die Sitzung endet:
 - **Neue Falle:** in Abschnitt 6, mit dem Kennzeichen, an dem man sie erkennt.
 - **Überholtes:** streichen. Der datierte Netz-Stand in Abschnitt 4 gilt nur,
   solange er sich nachmessen lässt.
-- **Offene Lücken** des letzten Durchlaufs stehen hier, bis sie geschlossen
-  sind:
-  - ACP-Prompt mit echtem Modell (mit `--demo` bis `stopReason` belegt)
-  - volle Auswertung und Vergleich zweier Dokumente
-  - Linux mit echtem Modell und TUI-Bedienung über Start, Prompt und Ende hinaus
-    (Freigabe-Karten); die Linux-Binaries x86_64 sind ohne Modell belegt
-  - die Binaries für macOS, Linux aarch64 und musl
-  - Ausweichmodell (`*_FALLBACK_MODELS`): braucht ein HTTP 429 oder 529 des
-    Anbieters
-  - das Setup-Skript, während die installierte Exe läuft, und während ein
-    agentkit aus einem anderen Verzeichnis läuft
-
-  Die Liste steht auch als Issue #121 im Projekt; dort abhaken, hier streichen.
+- **Offene Lücken** des letzten Durchlaufs (v0.34.0-rc.4) stehen hier, bis sie
+  geschlossen sind:
+  - die Binaries für macOS und Linux aarch64: nur die Smoke-Tests des
+    Release-Workflows laufen dort
+  - Linux auf einem Rechner ohne WSL
+  - TUI mit dem Auge eines Menschen (Größe ändern, Scrollen, Farben); Freigabe-Karte,
+    Korrektur mit F4, Warteschlange und Esc sind per Skript belegt
+  - Ausweichmodell (`*_FALLBACK_MODELS`) beim echten Anbieter; mit einem lokalen
+    Stub, der HTTP 429 liefert, ist es belegt
+  - der Download-Weg des Setup-Skripts; `-FromSource` und der Abbruch bei laufender
+    Exe sind belegt
+  - `web_fetch` mit echtem Modell über ACP

@@ -329,6 +329,48 @@ fn doctor_lists_every_unreadable_document_and_open_stays_strict() {
     assert!(one.exists() && two.exists());
 }
 
+/// A document cut off inside its frontmatter must not count as foreign
+/// Markdown: its claims would vanish without a word and their IDs come back.
+#[test]
+fn a_document_cut_off_in_its_frontmatter_is_unreadable() {
+    let env = Umgebung::neu("cut_off");
+    lerne(&env.projekt(), "Dienst", "nutzt", "Redis");
+    let mut documents = Vec::new();
+    let mut dirs = vec![env.projekt()];
+    while let Some(dir) = dirs.pop() {
+        for entry in std::fs::read_dir(dir).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                dirs.push(path);
+            } else if std::fs::read_to_string(&path).is_ok_and(|t| t.starts_with("---\ntype:")) {
+                documents.push(path);
+            }
+        }
+    }
+    let document = documents.first().expect("a graph document");
+    let whole = std::fs::read_to_string(document).unwrap();
+    let end = whole.find("\n---\n").expect("end of the frontmatter");
+    for cut in [1, 3, 4, 6, 9, end / 2, end] {
+        let part = &whole[..cut];
+        for text in [part.to_string(), part.replace('\n', "\r\n")] {
+            std::fs::write(document, text).unwrap();
+            let (result, output) = env.graph(&["doctor"], true);
+            assert!(result.is_err(), "cut at {cut}: {output}");
+            assert!(output.contains("cut off"), "cut at {cut}: {output}");
+            assert!(GraphStore::open_read_only(env.projekt()).is_err(), "{cut}");
+        }
+    }
+    std::fs::write(document, &whole).unwrap();
+
+    // Foreign Markdown stays none of the graph's business.
+    let foreign = document.with_file_name("notes.md");
+    for text in ["---\n\nA rule first.\n", "---\ntitle: mine\n", "# Notes\n"] {
+        std::fs::write(&foreign, text).unwrap();
+        env.ok(&["doctor"]);
+        assert!(GraphStore::open_read_only(env.projekt()).is_ok(), "{text}");
+    }
+}
+
 #[test]
 fn doctor_repair_quarantines_unreadable_documents_after_confirmation() {
     let env = Umgebung::neu("repair_broken");
