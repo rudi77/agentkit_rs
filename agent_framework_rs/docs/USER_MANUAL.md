@@ -569,7 +569,7 @@ beendet die Optionen (danach ist alles wörtlicher Auftrag, auch wenn es mit `-`
 | `-q, --quiet` | stderr komplett stumm |
 | `--dry-run` | zerstörerische Schreib-/MCP-Aktionen blockieren (nur auf stderr protokollieren) |
 | `--sandbox` | Linux only: shell commands (`run_shell`, background shells) may write only to the workspace, the `--add-dir` directories and a private temp directory — enforced by the kernel (Landlock). Fails at start if it cannot be enforced. See [Sicherheit](#13-sicherheit). |
-| `--sandbox-no-tcp` | Linux 6.7+ only: `--sandbox`, and the same commands can neither bind nor connect TCP sockets, `localhost` included. UDP, DNS and Unix sockets are not covered. Fails at start if it cannot be enforced. See [Sicherheit](#13-sicherheit). |
+| `--sandbox-no-tcp` | Linux 6.7+ only: `--sandbox`, and the same commands can neither bind nor connect TCP sockets, `localhost` included. UDP (so ordinary DNS lookups) and Unix sockets are not covered. Fails at start if it cannot be enforced. See [Sicherheit](#13-sicherheit). |
 | `--max-context N` | Obergrenze für den Auftrag samt stdin und `-f`-Dateien in Tokens (Default 128000), vor dem Lauf geschätzt → sonst Exit 3 |
 | `--json-retries N` | Versuche für gültiges JSON (Default 3) → sonst Exit 4 |
 | `--mcp-config FILE` | MCP-Server aus `.mcp.json` laden (sonst Auto-Discovery) |
@@ -1265,15 +1265,19 @@ bindet.
   downloads and tests or development servers that use a TCP port, also on `localhost`, then fail
   with "Permission denied".
 
-  It is not a complete network block. **Not** covered: UDP and therefore DNS lookups, Unix sockets
-  (for example a local Docker daemon), other protocols, and a program that listens without binding
+  It is not a complete network block. **Not** covered: UDP, so ordinary DNS lookups work (DNS over
+  TCP does not); Unix sockets (for example a local Docker daemon); other protocols; and a program that listens without binding
   an address first: it still gets a free port from the kernel. agentkit's own connections are not
   affected: the model endpoint, MCP servers over HTTP and `web_fetch` keep working, and so do the
-  parts `--sandbox` does not cover (hooks, the TUI `!` command, stdio MCP servers).
+  parts `--sandbox` does not cover (hooks, the TUI `!` command, stdio MCP servers and
+  [language servers](#language-server-diagnostics-lsp)).
 
   It needs Landlock ABI 4 (Linux 6.7 or newer). If TCP cannot be blocked, agentkit stops at start
   with an error and exit 3; it never continues with the write sandbox alone. `--sandbox` without
   this option still needs only Linux 6.2.
+
+  Set in `config.json` (`"env": {"AGENTKIT_SANDBOX_NO_TCP": "1"}`, likewise `AGENTKIT_SANDBOX`),
+  the sandbox stays on for every run: a project `.env` can switch either variable on, not off.
 - **Secrets:** Lege API-Keys in `.env` (nicht einchecken) oder in Umgebungsvariablen — nie in
   Skripte/Prompts. Bedenke: `run_shell` kann alles, was deine Shell kann.
 - **Keys in child processes:** `run_shell` and MCP servers inherit the full environment by
@@ -1419,7 +1423,8 @@ configuration directory. LSP ignores relative configuration paths.
 - The first matching edit starts the program in the workspace and allows up to ten
   seconds for initialization. **Only configure trusted programs and workspaces.**
   Servers run without an approval prompt and may run project code. **Even with
-  `--sandbox`, servers and their children can write outside the workspace.**
+  `--sandbox`, servers and their children can write outside the workspace, and
+  even with `--sandbox-no-tcp` they can use TCP.**
   Agentkit reads server commands only from the user configuration.
   `agentkit config show` lists them.
   Set `AGENTKIT_SCRUB_ENV=1` to remove provider keys from the server environment.

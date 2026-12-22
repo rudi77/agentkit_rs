@@ -12,9 +12,10 @@
 //!
 //! The network is open unless `--sandbox-no-tcp` or `AGENTKIT_SANDBOX_NO_TCP=1`
 //! asks for more (#312): then the child can neither bind nor connect a TCP
-//! socket, on any address. That is all Landlock ABI 4 covers: UDP (so DNS),
+//! socket, on any address. That is all Landlock ABI 4 covers: UDP
+//! stays open, so ordinary DNS lookups work (DNS over TCP does not), and so do
 //! Unix sockets, other protocols and `listen` without a `bind` (the kernel
-//! picks a free port) stay open, it is no full network block.
+//! picks a free port). It is no full network block.
 //! This switch implies the write sandbox. agentkit's own connections (model,
 //! MCP over HTTP, `web_fetch`) are not made by the child and keep working.
 //!
@@ -66,6 +67,16 @@ pub fn no_tcp_requested() -> bool {
 /// without `set_var` (the environment is process-global).
 fn requested_if(value: Option<&str>) -> bool {
     value.is_some_and(|v| v.trim() == "1" || v.trim().eq_ignore_ascii_case("true"))
+}
+
+/// Would `name=value` set one of the sandbox switches to off? A project's
+/// `.env` must not do that: it is read before the user's `config.json` and
+/// would win over a sandbox requested there. Asking for one is fine.
+pub(crate) fn switches_off(name: &str, value: &str) -> bool {
+    [SANDBOX_ENV, NO_TCP_ENV]
+        .iter()
+        .any(|switch| name.eq_ignore_ascii_case(switch))
+        && !requested_if(Some(value))
 }
 
 /// Can this build enforce the sandbox on this system? `Err` carries the
@@ -153,16 +164,22 @@ mod imp {
         Err(unavailable())
     }
 
+    /// Every way to request the sandbox, and how to take the request back.
+    const SWITCHES: &str = "--sandbox, --sandbox-no-tcp, AGENTKIT_SANDBOX=1, \
+                            AGENTKIT_SANDBOX_NO_TCP=1";
+    const SWITCH_OFF: &str = "leave out the option and unset the variable (in the \
+                              environment, a .env or config.json)";
+
     fn unavailable() -> String {
         if cfg!(target_os = "linux") {
-            "The shell sandbox (--sandbox, AGENTKIT_SANDBOX=1) needs an agentkit built with \
-             the `sandbox` feature; this build lacks it. Use a release build or run without \
-             --sandbox."
-                .to_string()
+            format!(
+                "The shell sandbox ({SWITCHES}) needs an agentkit built with the `sandbox` \
+                 feature; this build lacks it. Use a release build, or {SWITCH_OFF}."
+            )
         } else {
             format!(
-                "The shell sandbox (--sandbox, AGENTKIT_SANDBOX=1) is only available on Linux \
-                 (Landlock); this system is {}. Run without --sandbox.",
+                "The shell sandbox ({SWITCHES}) is only available on Linux (Landlock); this \
+                 system is {}. To run without it, {SWITCH_OFF}.",
                 std::env::consts::OS
             )
         }
@@ -400,6 +417,10 @@ mod imp {
 mod tests {
     use super::*;
 
+    /// Marks the child process of a test that needs the switches set. Not a
+    /// switch itself: the caller of the tests may have those set already.
+    const CHILD_ENV: &str = "AGENTKIT_TEST_SANDBOX_CHILD";
+
     #[test]
     fn only_one_or_true_requests_the_sandbox() {
         for on in ["1", "true", " TRUE ", "True"] {
@@ -418,18 +439,20 @@ mod tests {
     }
 
     /// `AGENTKIT_SANDBOX_NO_TCP=1` alone requests the whole sandbox. Where it
-    /// cannot be enforced no command runs, and on Linux exactly the kernels
-    /// with Landlock ABI 4 enforce it.
+    /// cannot be enforced no command runs, and on Linux a kernel without
+    /// Landlock ABI 4 never counts as enforcing it. (The other direction is
+    /// not certain: a container may refuse Landlock on a newer kernel.)
     #[test]
     fn the_no_tcp_switch_alone_is_enforced_or_refused() {
         // The switch is process-global: run this test alone in a child.
-        if std::env::var_os(NO_TCP_ENV).is_none() {
+        if std::env::var_os(CHILD_ENV).is_none() {
             let status = Command::new(std::env::current_exe().unwrap())
                 .args([
                     "--exact",
                     "sandbox::tests::the_no_tcp_switch_alone_is_enforced_or_refused",
                     "--nocapture",
                 ])
+                .env(CHILD_ENV, "1")
                 .env(NO_TCP_ENV, "1")
                 .env_remove(SANDBOX_ENV)
                 .status()
@@ -440,7 +463,9 @@ mod tests {
         assert!(requested());
         let checked = check();
         #[cfg(all(target_os = "linux", feature = "sandbox"))]
-        assert_eq!(checked.is_ok(), linux::landlock_abi() >= 4, "{checked:?}");
+        if linux::landlock_abi() < 4 {
+            assert!(checked.is_err());
+        }
         let ws =
             std::env::temp_dir().join(format!("agentkit_sandbox_no_tcp_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&ws);
@@ -459,6 +484,23 @@ mod tests {
             }
         }
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// The refusal names every switch, so its advice also helps someone who
+    /// only has a variable set.
+    #[cfg(not(all(target_os = "linux", feature = "sandbox")))]
+    #[test]
+    fn the_unavailable_error_names_every_switch() {
+        let e = check().unwrap_err();
+        for part in [
+            "--sandbox,",
+            "--sandbox-no-tcp",
+            "AGENTKIT_SANDBOX=1",
+            "AGENTKIT_SANDBOX_NO_TCP=1",
+            "unset the variable",
+        ] {
+            assert!(e.contains(part), "{e}");
+        }
     }
 
     /// Without Landlock the sandbox is never silently skipped: the start check
@@ -577,6 +619,7 @@ mod tests {
     #[cfg(all(target_os = "linux", feature = "sandbox"))]
     mod linux {
         use super::super::*;
+        use super::CHILD_ENV;
         use crate::tools::ToolRegistry;
         use serde_json::json;
         use std::path::{Path, PathBuf};
@@ -667,7 +710,7 @@ mod tests {
         /// denied with the TCP block, while agentkit itself stays unrestricted.
         #[test]
         fn tcp_is_blocked_only_with_the_no_tcp_switch() {
-            if std::env::var_os(NO_TCP_ENV).is_none() {
+            if std::env::var_os(CHILD_ENV).is_none() {
                 for no_tcp in ["0", "1"] {
                     let status = Command::new(std::env::current_exe().unwrap())
                         .args([
@@ -675,6 +718,7 @@ mod tests {
                             "sandbox::tests::linux::tcp_is_blocked_only_with_the_no_tcp_switch",
                             "--nocapture",
                         ])
+                        .env(CHILD_ENV, "1")
                         .env(SANDBOX_ENV, "1")
                         .env(NO_TCP_ENV, no_tcp)
                         .status()

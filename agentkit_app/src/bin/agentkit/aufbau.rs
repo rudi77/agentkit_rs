@@ -74,15 +74,26 @@ pub(super) fn check_sandbox(argv: &[String]) {
 /// `acp --connect` is only the bridge to a server that runs the agent and
 /// its shells; the sandbox belongs on that server.
 fn sandbox_problem(argv: &[String]) -> Option<String> {
+    let flag = if agentkit::sandbox::no_tcp_requested() {
+        "--sandbox-no-tcp"
+    } else {
+        "--sandbox"
+    };
+    sandbox_problem_for(argv, flag)
+}
+
+/// [`sandbox_problem`] with the requested option passed in, for its message.
+fn sandbox_problem_for(argv: &[String], flag: &str) -> Option<String> {
     let acp_bridge = argv.first().map(String::as_str) == Some("acp")
         && argv
             .iter()
             .take_while(|a| *a != "--")
             .any(|a| a == "--connect" || a.starts_with("--connect="));
     acp_bridge.then(|| {
-        "--sandbox has no effect on `acp --connect`: the bridge runs no shell. Start the \
-         server (`agentkit acp --listen ...`) with --sandbox instead."
-            .to_string()
+        format!(
+            "{flag} has no effect on `acp --connect`: the bridge runs no shell. Start the \
+             server (`agentkit acp --listen ...`) with {flag} instead."
+        )
     })
 }
 
@@ -1285,6 +1296,17 @@ mod tests {
         assert!(problem(&["acp"]).is_none());
         assert!(problem(&["-p", "--", "acp --connect"]).is_none());
         assert!(problem(&["x"]).is_none());
+    }
+
+    /// The refusal names the option that was asked for, in both places.
+    #[test]
+    fn the_acp_bridge_refusal_names_the_requested_option() {
+        let argv = v(&["acp", "--connect", "host:1"]);
+        for flag in ["--sandbox", "--sandbox-no-tcp"] {
+            let e = sandbox_problem_for(&argv, flag).unwrap();
+            assert!(e.starts_with(&format!("{flag} has no effect")), "{e}");
+            assert!(e.ends_with(&format!("with {flag} instead.")), "{e}");
+        }
     }
 
     /// `--model NAME`: ein Name aus `models` bestimmt Anbieter und Modell,

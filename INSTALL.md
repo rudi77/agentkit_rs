@@ -445,7 +445,8 @@ This keeps a project `.env` (for example with another deployment) in effect with
 touching the global configuration. A `.env` does not set variables that start programs or
 switch off prompts (`AGENTKIT_HOOKS`, `AGENTKIT_ALLOW`, `AGENTKIT_HOME`, `PATH`,
 `LD_PRELOAD`, …), nor `AGENTKIT_WEB_FETCH` (web access is the user's decision, not the
-project's); and if the `.env` sets only an endpoint without a key, the key comes from
+project's), and it can switch the shell sandbox on but not off (`AGENTKIT_SANDBOX`,
+`AGENTKIT_SANDBOX_NO_TCP`); and if the `.env` sets only an endpoint without a key, the key comes from
 `config.json` only for `localhost`. A commented template is in
 [`agent_framework_rs/.env.example`](agent_framework_rs/.env.example) — copy it to `.env`
 and fill it in (the benchmarks have their own:
