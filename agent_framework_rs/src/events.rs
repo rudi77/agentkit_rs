@@ -73,7 +73,8 @@ pub const MODEL_CALL: &str = "model_call";
 
 /// `kind` of the record for a step whose model call was never sent (payload:
 /// `step`): the run was stopped after the step had begun, during a compaction
-/// for example, or its context could not be rendered.
+/// or the wait for the rate limit for example, or its context could not be
+/// rendered. Comes before the step's `error` event if a stop ended that wait.
 pub const MODEL_CALL_SKIPPED: &str = "model_call_skipped";
 
 /// Counts the model calls of an event stream, also those of a provider that
