@@ -3,7 +3,7 @@
 use std::io::Write;
 use std::path::Path;
 
-use agentkit::ExitCode;
+use agentkit::{printable_line, ExitCode};
 
 use crate::control::{self, ControlRequest, RequestFile, CONTROL_FILE};
 use crate::error::WorkError;
@@ -97,6 +97,7 @@ fn request_live_run(
     };
     let status = state.runs[&run_id].status;
     if matches!(status, RunStatus::Completed | RunStatus::Canceled) {
+        let run_id = printable_line(&run_id);
         let _ = writeln!(
             err,
             "[ERROR] Run '{run_id}' is already {} and cannot be {done}.",
@@ -120,6 +121,7 @@ fn request_live_run(
     } else {
         "a cancel is already requested, so the run is canceled, not paused.".to_string()
     };
+    let run_id = printable_line(&run_id);
     let _ = writeln!(
         out,
         "Run '{run_id}' is running in another process: {what} Check with 'agentkit work status \

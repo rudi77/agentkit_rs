@@ -2,7 +2,7 @@
 
 use std::io::Write;
 
-use agentkit::ExitCode;
+use agentkit::{printable_line, ExitCode};
 
 use crate::control::ControlRequest;
 use crate::event::WorkEvent;
@@ -48,9 +48,10 @@ pub(super) fn cmd_pause(args: &[String], out: &mut dyn Write, err: &mut dyn Writ
         // that, so refuse as before #297.
         let _ = writeln!(
             err,
-            "[ERROR] Run '{run_id}' is marked running, but no process works on it (it was \
+            "[ERROR] Run '{}' is marked running, but no process works on it (it was \
              not started yet, or its process crashed). 'work run'/'work resume' starts or \
-             continues it; a live run is paused with 'work pause' while it runs."
+             continues it; a live run is paused with 'work pause' while it runs.",
+            printable_line(&run_id)
         );
         return ExitCode::GeneralError;
     }
@@ -59,7 +60,8 @@ pub(super) fn cmd_pause(args: &[String], out: &mut dyn Write, err: &mut dyn Writ
     if matches!(run.status, RunStatus::Completed | RunStatus::Canceled) {
         let _ = writeln!(
             err,
-            "[ERROR] Run '{run_id}' is already {} and cannot be paused.",
+            "[ERROR] Run '{}' is already {} and cannot be paused.",
+            printable_line(&run_id),
             run_status_str(run.status)
         );
         return ExitCode::GeneralError;
@@ -71,7 +73,7 @@ pub(super) fn cmd_pause(args: &[String], out: &mut dyn Write, err: &mut dyn Writ
         at_ms: now_ms(),
     }) {
         Ok(_) => {
-            let _ = writeln!(out, "Lauf '{run_id}' pausiert.");
+            let _ = writeln!(out, "Lauf '{}' pausiert.", printable_line(&run_id));
             ExitCode::Success
         }
         Err(e) => {
@@ -112,7 +114,8 @@ pub(super) fn cmd_cancel(args: &[String], out: &mut dyn Write, err: &mut dyn Wri
     if matches!(status, RunStatus::Completed | RunStatus::Canceled) {
         let _ = writeln!(
             err,
-            "[ERROR] Run '{run_id}' is already {} and cannot be canceled.",
+            "[ERROR] Run '{}' is already {} and cannot be canceled.",
+            printable_line(&run_id),
             run_status_str(status)
         );
         return ExitCode::GeneralError;
@@ -135,7 +138,8 @@ pub(super) fn cmd_cancel(args: &[String], out: &mut dyn Write, err: &mut dyn Wri
     let newly_canceled = canceled_in(&store.snapshot()) - canceled_in(&before);
     let _ = writeln!(
         out,
-        "Run '{run_id}' canceled ({newly_canceled} open item(s) canceled)."
+        "Run '{}' canceled ({newly_canceled} open item(s) canceled).",
+        printable_line(&run_id)
     );
     ExitCode::Success
 }

@@ -9,7 +9,7 @@ use crate::model::{id_order, WorkItem, WorkItemKind, WorkItemStatus};
 use crate::runner::{RunOutcome, WorkProgress};
 use crate::state::WorkState;
 
-use super::display::{completion_reason_str, plan_shape_line, write_printable};
+use super::display::{completion_reason_str, indented, joined, plan_shape_line, write_printable};
 
 /// Fortschritt eines Laufs nach stderr — nur `ItemStarted`/`ItemDone`/
 /// `Note`/`Checkpoint`/`Recovered` standardmäßig; einzelne `Agent(..)`-Events
@@ -28,6 +28,7 @@ fn write_progress(err: &mut dyn Write, progress: WorkProgress, show_steps: bool)
             attempt,
             max_attempts,
         } => {
+            let (item, title) = (printable_line(&item), printable_line(&title));
             let _ = writeln!(
                 err,
                 "[work] {item} '{title}' — Versuch {attempt}/{max_attempts} gestartet."
@@ -38,12 +39,14 @@ fn write_progress(err: &mut dyn Write, progress: WorkProgress, show_steps: bool)
         WorkProgress::Agent { item, event, .. } => {
             if show_steps {
                 if let Some(line) = format_agent_event(&event) {
-                    let _ = writeln!(err, "  [{item}] {line}");
+                    let item = printable_line(&item);
+                    let _ = writeln!(err, "  [{item}] {}", indented(&line));
                 }
             }
         }
         WorkProgress::ItemDone { item, ok, summary } => {
             let status = if ok { "erledigt" } else { "gescheitert" };
+            let (item, summary) = (printable_line(&item), indented(&summary));
             let _ = writeln!(err, "[work] {item} {status}: {summary}");
         }
         WorkProgress::Recovered { released } => {
@@ -56,7 +59,7 @@ fn write_progress(err: &mut dyn Write, progress: WorkProgress, show_steps: bool)
             let _ = writeln!(err, "[work] Checkpoint (seq {seq}).");
         }
         WorkProgress::Note(msg) => {
-            let _ = writeln!(err, "[work] Hinweis: {msg}");
+            let _ = writeln!(err, "[work] Hinweis: {}", indented(&msg));
         }
     }
 }
@@ -125,11 +128,11 @@ pub(super) fn print_plan_review(
         let deps = if it.dependencies.is_empty() {
             String::new()
         } else {
-            format!(" <- {}", it.dependencies.join(", "))
+            format!(" <- {}", joined(&it.dependencies, ", "))
         };
         let kind = crate::executor::kind_label(it.kind);
         let title = printable_line(&it.title);
-        let _ = writeln!(text, "  {}{deps}: {title} [{kind}]", it.id);
+        let _ = writeln!(text, "  {}{deps}: {title} [{kind}]", printable_line(&it.id));
         for criterion in &it.acceptance_criteria {
             let _ = writeln!(text, "      - {}", printable_line(criterion));
         }
@@ -142,7 +145,7 @@ pub(super) fn print_plan_review(
         "\nUmsetzen:  agentkit work approve {id} -p {project_id} && agentkit work run {project_id}\n\
          Anpassen:  agentkit work reject {id} -p {project_id} --reason \"<was anders sein soll>\" \
          && agentkit work run {project_id}",
-        id = plan.id
+        id = printable_line(&plan.id)
     );
     write_printable(out, &text);
 }
@@ -161,9 +164,9 @@ pub(super) fn print_run_outcome(out: &mut dyn Write, format: OutputFormat, res: 
         OutputFormat::Text => {
             let _ = writeln!(out, "Lauf beendet: {}", completion_reason_str(res.reason));
             let _ = writeln!(out, "Versuche: {}", res.attempts);
-            let _ = writeln!(out, "Abgeschlossen: {}", res.completed.join(", "));
+            let _ = writeln!(out, "Abgeschlossen: {}", joined(&res.completed, ", "));
             if !res.failed.is_empty() {
-                let _ = writeln!(out, "Endgültig gescheitert: {}", res.failed.join(", "));
+                let _ = writeln!(out, "Endgültig gescheitert: {}", joined(&res.failed, ", "));
             }
         }
     }

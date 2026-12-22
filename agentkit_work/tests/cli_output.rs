@@ -2,12 +2,13 @@
 //! `agentkit work run` makes before the first attempt: complete texts, so a
 //! rework of the CLI cannot drop, reorder or reword a line unnoticed.
 
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::Arc;
 
 use agentkit::testing::FakeLlm;
-use agentkit::{new_cancel, ExitCode, Llm};
+use agentkit::{new_cancel, Cancel, ExitCode, Llm};
 use agentkit_work::{
     dispatch_with_io, now_ms, ArtifactKind, AttemptStatus, ExecutorKind, LlmBuilder, ProjectStatus,
     RunStatus, VerificationPolicy, WorkArtifact, WorkBudget, WorkCliDeps, WorkEvent, WorkItem,
@@ -32,13 +33,19 @@ fn tmp_dir(name: &str) -> PathBuf {
 /// Runs `work <words> -w <ws>` with a model that has no answers. `run` gets
 /// `--demo`, so `AGENTKIT_PROVIDER` of the caller cannot interfere.
 fn work(ws: &Path, words: &[&str]) -> (ExitCode, String, String) {
+    let mut out = Vec::new();
+    let (code, err) = work_to(ws, words, &mut out, new_cancel());
+    (code, String::from_utf8(out).unwrap(), err)
+}
+
+fn work_to(ws: &Path, words: &[&str], out: &mut dyn Write, cancel: Cancel) -> (ExitCode, String) {
     let build: &LlmBuilder<'_> =
         &|_: &str, _: bool| Ok(Arc::new(FakeLlm::new(vec![])) as Arc<dyn Llm>);
     let deps = WorkCliDeps {
         llm: build,
         approve: Arc::new(|_: &str| false),
         extra_tools: None,
-        cancel: new_cancel(),
+        cancel,
         graph: None,
         build_executor: None,
         system_extra: None,
@@ -52,13 +59,9 @@ fn work(ws: &Path, words: &[&str]) -> (ExitCode, String, String) {
         argv.push("--demo".to_string());
     }
     argv.extend(["-w".to_string(), ws.to_string_lossy().to_string()]);
-    let (mut out, mut err) = (Vec::new(), Vec::new());
-    let code = dispatch_with_io(&argv, deps, &mut out, &mut err);
-    (
-        code,
-        String::from_utf8(out).unwrap(),
-        String::from_utf8(err).unwrap(),
-    )
+    let mut err = Vec::new();
+    let code = dispatch_with_io(&argv, deps, out, &mut err);
+    (code, String::from_utf8(err).unwrap())
 }
 
 fn project_dir(ws: &Path) -> PathBuf {
@@ -644,13 +647,128 @@ fn listings_show_stored_text_without_control_characters_or_extra_rows() {
         (&["list"], "Project [2J"),
         (&["items", "demo"], "Running [2J"),
         (&["events", "demo"], "branch [2J"),
-        (&["watch", "demo"], "Project [2J"),
     ] {
         let (code, out, err) = work(&ws, words);
         assert_eq!((code, err.as_str()), (ExitCode::Success, ""), "{words:?}");
         assert!(out.contains(shown), "{words:?}: {out}");
         assert_printable(words[0], &out);
     }
+}
+
+/// Ends `work watch` after its first picture. With a terminal as stdout of the
+/// test run, `watch` redraws until it is canceled.
+struct OnePicture {
+    text: Vec<u8>,
+    cancel: Cancel,
+}
+
+impl Write for OnePicture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.text.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.cancel.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// The picture of `work watch` without its own screen control codes.
+fn watch(ws: &Path) -> String {
+    let cancel = new_cancel();
+    let mut out = OnePicture {
+        text: Vec::new(),
+        cancel: cancel.clone(),
+    };
+    let (code, err) = work_to(ws, &["watch", "demo"], &mut out, cancel);
+    assert_eq!((code, err.as_str()), (ExitCode::Success, ""));
+    let text = String::from_utf8(out.text).unwrap();
+    let text = text
+        .strip_prefix("\u{1b}[?25l\u{1b}[2J\u{1b}[H")
+        .unwrap_or(&text);
+    text.strip_suffix("\u{1b}[?25h").unwrap_or(text).to_string()
+}
+
+#[test]
+fn watch_shows_stored_text_without_control_characters_or_extra_rows() {
+    let ws = tmp_dir("untrusted_watch");
+    journal_with_control_characters(&ws);
+    let out = watch(&ws);
+    assert!(out.contains("Project [2J"), "{out}");
+    assert!(out.contains("\nTimeline (last 10):\n"), "{out}");
+    assert_printable("watch", &out);
+}
+
+/// IDs are stored text too: a failed item, one that depends on it, and the run.
+#[test]
+fn stored_ids_do_not_start_extra_rows() {
+    let ws = tmp_dir("untrusted_ids");
+    let hostile = |text: &str| format!("{text}\u{1b}[2J\nW-99\tcompleted");
+    let (run, failed) = (hostile("R-1"), hostile("W-1"));
+    let mut started = run_started(None);
+    if let WorkEvent::RunStarted { run: r } = &mut started {
+        r.id = run.clone();
+    }
+    let mut first = item(1, &[], VerificationPolicy::None);
+    first.id = failed.clone();
+    first.run_id = run.clone();
+    let mut second = item(2, &[&failed], VerificationPolicy::None);
+    second.id = hostile("W-2");
+    second.run_id = run;
+    let mut claim = claimed(1, 1);
+    if let WorkEvent::WorkItemClaimed { item, .. } = &mut claim {
+        *item = failed.clone();
+    }
+    journal(
+        &ws,
+        vec![
+            project(&ws, true),
+            started,
+            created(first),
+            created(second),
+            claim,
+            finished(1, AttemptStatus::Failed),
+            WorkEvent::WorkItemFailed {
+                item: failed,
+                attempt: "A-1".into(),
+                at_ms: 0,
+            },
+        ],
+    );
+    assert_printable("watch", &watch(&ws));
+    // `cancel` last: it closes the run.
+    for (words, shown) in [
+        (&["status", "demo"][..], "Blockiert     : W-2 [2J"),
+        (&["items", "demo"], "W-1 [2J"),
+        (&["pause", "demo"], ""),
+        (&["cancel", "demo"], "Run 'R-1 [2J"),
+        (&["cancel", "demo"], "Run 'R-1 [2J"),
+    ] {
+        let (_, out, err) = work(&ws, words);
+        let all = out + &err;
+        assert!(all.contains(shown), "{words:?}: {all}");
+        assert!(all.contains("[2J"), "{words:?}: {all}");
+        assert_printable(words[0], &all);
+    }
+}
+
+/// The outcome of a run and the warning about another stored workspace.
+#[test]
+fn run_shows_stored_text_without_control_characters_or_extra_rows() {
+    let ws = tmp_dir("untrusted_run");
+    let mut stored = project(&ws, false);
+    if let WorkEvent::ProjectCreated { project } = &mut stored {
+        project.workspace = "elsewhere\u{1b}[2J\nW-99".into();
+    }
+    let mut pending = item(1, &[], VerificationPolicy::None);
+    pending.id = "W-1\u{1b}[2J\nW-99".into();
+    journal(&ws, vec![stored, run_started(None), created(pending)]);
+    // The model has no answers, so the only attempt fails.
+    let (_, out, err) = work(&ws, &["run", "demo"]);
+    assert!(err.contains("'elsewhere [2J W-99'"), "{err}");
+    assert!(out.contains("gescheitert: W-1 [2J W-99\n"), "{out}");
+    assert_printable("run", &out);
+    assert_printable("run", &err);
 }
 
 #[test]

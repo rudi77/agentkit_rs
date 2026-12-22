@@ -5,7 +5,7 @@ use std::io::Write;
 use std::path::Path;
 use std::sync::Arc;
 
-use agentkit::{ExitCode, OutputFormat};
+use agentkit::{printable_line, ExitCode, OutputFormat};
 use serde_json::json;
 
 use crate::model::{
@@ -91,9 +91,10 @@ pub(super) fn cmd_cleanup(args: &[String], out: &mut dyn Write, err: &mut dyn Wr
             let action = if dry_run { "Would delete" } else { "Deleted" };
             let _ = writeln!(out, "{action} {} merged item branch(es).", done.len());
             for name in done {
-                let _ = writeln!(out, "  {name}");
+                let _ = writeln!(out, "  {}", printable_line(&name));
             }
             for (name, reason) in skipped {
+                let name = printable_line(&name);
                 let _ = writeln!(out, "Kept '{name}' ({reason}).");
             }
         }
