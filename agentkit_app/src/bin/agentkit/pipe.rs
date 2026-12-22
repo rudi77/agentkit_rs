@@ -381,7 +381,7 @@ fn run_job(args: &Args, pal: Pal, task: &str, env: &JobEnv) -> JobResult {
                     renderer.quiet = true;
                     let (_, result, _, _, _) = run_task(
                         agent,
-                        (task, Default::default()),
+                        (task, Default::default(), Box::new(|| {})),
                         &mut renderer,
                         env.trace,
                         TurnSource::Cached(hit),
@@ -432,7 +432,7 @@ fn run_job(args: &Args, pal: Pal, task: &str, env: &JobEnv) -> JobResult {
             .map(agentkit::ManagedContext::defer_snapshot);
         let (agent, final_, hard_error, usage, used_fallback) = run_task(
             agent,
-            (&prompt, env.pipe.images.clone()),
+            (&prompt, env.pipe.images.clone(), Box::new(|| {})),
             &mut renderer,
             env.trace,
             TurnSource::Model(args.run_strategy),
