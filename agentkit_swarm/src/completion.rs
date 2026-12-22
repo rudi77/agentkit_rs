@@ -229,9 +229,8 @@ impl SourceCalls {
 impl UsageBudget {
     /// Subscribes to `bus`; called before any member starts, so no call is
     /// missed. `None` without a limit: an unread subscription would only
-    /// collect every event of the run. `EventBus` has no unsubscribe: on a
-    /// bus that outlives the swarm the subscription's sender stays behind,
-    /// and every later event is still cloned for it once.
+    /// collect every event of the run. On a bus that outlives the swarm, the
+    /// first event after it removes the subscription.
     pub fn new(
         bus: &EventBus,
         max_tokens: Option<u64>,

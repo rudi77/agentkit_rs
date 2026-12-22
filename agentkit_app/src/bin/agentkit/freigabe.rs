@@ -10,6 +10,7 @@ use agentkit::coding::ApproveFn;
 use agentkit::Cancel;
 
 use super::render::notify;
+use super::terminal::{eprintln, println};
 use super::Pal;
 
 /// Die Freigabe-Policy ohne Rückfrage-Kanal: `-y` und die dauerhafte

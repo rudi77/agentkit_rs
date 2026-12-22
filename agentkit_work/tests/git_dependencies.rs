@@ -629,3 +629,33 @@ fn create_mit_git_isolation_lehnt_einen_losgeloesten_head_ab() {
     );
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// The last attempt delivers after the wall-time budget: its work is
+/// integrated and the run is done, not reported as stopped.
+#[test]
+fn work_delivered_after_the_wall_time_is_still_integrated() {
+    let (ws, base) = git_repo("wall_time");
+    let store = Arc::new(WorkStore::in_memory());
+    setup(&store, &base);
+    // `setup` starts the run at 0, so the limit counts from there.
+    let budget = WorkBudget {
+        max_wall_time_secs: Some(agentkit_work::now_ms() / 1000 + 2),
+        ..WorkBudget::default()
+    };
+    store
+        .submit(WorkEvent::BudgetUpdated { budget, at_ms: 0 })
+        .unwrap();
+    add(&store, "W-1", &[]);
+    let late: Step = Box::new(|ws| {
+        std::thread::sleep(std::time::Duration::from_secs(4));
+        std::fs::write(ws.join("late.txt"), "late").unwrap();
+        Ok(())
+    });
+
+    let reason = run(&store, &PerItem::new(vec![("W-1", vec![late])]), &ws);
+
+    assert_eq!(reason, CompletionReason::AllItemsDone);
+    assert_eq!(integration_status(&store), WorkItemStatus::Completed);
+    assert!(ws.join("late.txt").exists());
+    std::fs::remove_dir_all(&ws).ok();
+}

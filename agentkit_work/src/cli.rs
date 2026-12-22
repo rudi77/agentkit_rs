@@ -21,7 +21,6 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs;
 use std::io::{IsTerminal, Write};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -714,7 +713,7 @@ fn unique_project_id(root: &Path, title: &str) -> String {
 /// kein `git` installiert, …): nicht jedes Vorhaben liegt in einem
 /// Git-Repository, das ist kein Fehler.
 fn git_head(workspace: &str) -> Option<String> {
-    let output = Command::new("git")
+    let output = agentkit::git_command()
         .args(["rev-parse", "HEAD"])
         .current_dir(workspace)
         .output()
@@ -2287,6 +2286,14 @@ fn mit_item(ev: &AgentEvent, item: &str) -> AgentEvent {
 /// `Note`/`Checkpoint`/`Recovered` standardmäßig; einzelne `Agent(..)`-Events
 /// nur mit `--steps` (siehe Kontrakt in der Moduldoku).
 fn render_progress(err: &mut dyn Write, progress: WorkProgress, show_steps: bool) {
+    // Titles, summaries and tool results are untrusted: filter the finished text.
+    let mut text = Vec::new();
+    write_progress(&mut text, progress, show_steps);
+    let text = agentkit::printable_text(&String::from_utf8_lossy(&text));
+    let _ = err.write_all(text.as_bytes());
+}
+
+fn write_progress(err: &mut dyn Write, progress: WorkProgress, show_steps: bool) {
     match progress {
         WorkProgress::ItemStarted {
             item,
@@ -2359,6 +2366,34 @@ fn format_agent_event(ev: &AgentEvent) -> Option<String> {
         | EventData::Done
         | EventData::None => None,
     }
+}
+
+#[test]
+fn work_progress_carries_no_control_characters() {
+    let result = AgentEvent::with_meta(
+        agentkit::TOOL_RESULT,
+        EventData::ToolResult {
+            name: "read_file".into(),
+            result: "a\u{1b}]0;title\u{7}b".into(),
+        },
+        0,
+        String::new(),
+    );
+    let mut err = Vec::new();
+    for progress in [
+        WorkProgress::Agent {
+            item: "W-2".into(),
+            attempt: 1,
+            event: result,
+        },
+        WorkProgress::Note("c\u{1b}[2Jd".into()),
+    ] {
+        render_progress(&mut err, progress, true);
+    }
+    let text = String::from_utf8(err).unwrap();
+    assert!(text.contains("a ]0;title b"), "{text:?}");
+    assert!(text.contains("c [2Jd"), "{text:?}");
+    assert_eq!(text, agentkit::printable_text(&text));
 }
 
 #[test]

@@ -300,7 +300,8 @@ impl WorkState {
                 self.attempts
                     .get_mut(attempt)
                     .ok_or_else(|| WorkError::NotFound(format!("Attempt '{attempt}'")))?
-                    .usage = *usage;
+                    .usage
+                    .add(usage);
             }
             WorkEvent::WorkItemCompleted {
                 item,

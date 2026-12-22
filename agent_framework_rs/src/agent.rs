@@ -31,7 +31,7 @@ use crate::memory::{
 };
 use crate::planning::Plan;
 use crate::skills::Skills;
-use crate::tools::ToolRegistry;
+use crate::tools::{track_carrier, CarrierId, ToolRegistry};
 use crate::LongTermMemory;
 pub(crate) use bus_run::BusRun;
 use pruefpflicht::Pruefpflicht;
@@ -785,18 +785,25 @@ pub struct Agent {
     traced_tally: crate::app::HistoryTally,
     /// How many messages `traced_tally` holds.
     tallied_messages: usize,
-    /// Usage of the agent's own `complete()` calls (compaction of `memory`)
-    /// that is not on the bus yet; see [`Agent::complete_usage_melden`].
-    complete_usage: Vec<Usage>,
+    /// The agent's own `complete()` calls (compaction of `memory`) that are
+    /// not on the bus yet, each with its usage if the provider reported one;
+    /// see [`Agent::report_complete_calls`].
+    complete_calls: Vec<Option<Usage>>,
     pub(crate) prompt_images: crate::PromptImages,
 }
 
-/// Wraps the model for a compaction of `memory` and keeps the usage of every
-/// `complete()` call made through it, so the agent can emit it as
-/// `token_usage`. Streams pass through: their usage already arrives in chunks.
+/// The record of a step that ends before its model call was sent.
+fn model_call_skipped(step: usize) -> AgentEvent {
+    AgentEvent::structured(MODEL_CALL_SKIPPED, json!({ "step": step }), -1, "")
+}
+
+/// Wraps the model for a compaction of `memory` and records every
+/// `complete()` call made through it with its usage, so the agent can emit it
+/// as `model_call` and `token_usage`. Streams pass through: their usage
+/// already arrives in chunks.
 struct UsageMeter<'a> {
     llm: &'a dyn Llm,
-    seen: Mutex<Vec<Usage>>,
+    seen: Mutex<Vec<Option<Usage>>>,
 }
 
 impl<'a> UsageMeter<'a> {
@@ -807,7 +814,7 @@ impl<'a> UsageMeter<'a> {
         }
     }
 
-    fn into_usage(self) -> Vec<Usage> {
+    fn into_calls(self) -> Vec<Option<Usage>> {
         self.seen.into_inner().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -820,9 +827,10 @@ impl Llm for UsageMeter<'_> {
     fn complete_with_usage(&self, messages: &[Value], tools: Option<&[Value]>) -> MeteredReply {
         let (reply, usage) = self.llm.complete_with_usage(messages, tools);
         // Also for a failed reply: the provider billed it.
-        if let Some(u) = usage {
-            self.seen.lock().unwrap_or_else(|e| e.into_inner()).push(u);
-        }
+        self.seen
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(usage);
         (reply, usage)
     }
 
@@ -903,8 +911,8 @@ impl Agent {
         let llm = Arc::clone(&self.llm);
         let meter = UsageMeter::new(llm.as_ref());
         let compacted = self.verlauf().verdichten_jetzt(&meter, hint);
-        // No event sink here: the next run emits it (see `complete_usage`).
-        self.complete_usage.extend(meter.into_usage());
+        // No event sink here: the next run emits it (see `complete_calls`).
+        self.complete_calls.extend(meter.into_calls());
         if compacted {
             self.tools.context_reset();
             // Only unmanaged compaction rewrites the history. With ctxman
@@ -1082,7 +1090,7 @@ impl Agent {
         self.run.inner.input.lock().unwrap().messages = None;
         // Usage of calls after the last step's report (e.g. fact extraction
         // after the final answer) still belongs to this run.
-        self.complete_usage_melden(&mut on_event);
+        self.report_complete_calls(&mut on_event);
         // Wer jetzt noch im Hintergrund läuft, wird nicht mehr gelesen — ein
         // regulär beendeter Lauf hat vorher auf alle gewartet, übrig bleiben nur
         // die eines Abbruchs, Fehlers oder erschöpften Budgets.
@@ -1120,6 +1128,7 @@ impl Agent {
         };
         self.prompt_images.bind(task);
         self.verlauf().add_user(task);
+        self.tools.user_turn_started();
 
         let mut abgeschnitten_nudged = false;
         let mut stand = Laufstand::neu(&self.tools);
@@ -1249,14 +1258,24 @@ impl Agent {
         }
     }
 
-    /// Emits the usage of finished `complete()` calls (compaction, fact
-    /// extraction) as `token_usage`, one event per call — the same event a
-    /// stream emits, so totals and `--usage-file` count both.
-    fn complete_usage_melden<F: FnMut(AgentEvent)>(&mut self, on_event: &mut F) {
-        let mut usage = std::mem::take(&mut self.complete_usage);
-        usage.extend(self.verlauf().take_ctx_usage());
-        for u in usage {
-            on_event(AgentEvent::new(TOKEN_USAGE, EventData::TokenUsage(u)));
+    /// Emits every finished `complete()` call (compaction, fact extraction)
+    /// as a [`MODEL_CALL`] record, so a consumer can count the calls of a
+    /// provider that reports no usage. Reported usage follows as
+    /// `token_usage`, the same event a stream emits, so totals and
+    /// `--usage-file` count both.
+    fn report_complete_calls<F: FnMut(AgentEvent)>(&mut self, on_event: &mut F) {
+        let mut calls = std::mem::take(&mut self.complete_calls);
+        calls.extend(self.verlauf().take_ctx_calls());
+        for usage in calls {
+            on_event(AgentEvent::structured(
+                MODEL_CALL,
+                json!({"usage_reported": usage.is_some()}),
+                -1,
+                "",
+            ));
+            if let Some(u) = usage {
+                on_event(AgentEvent::new(TOKEN_USAGE, EventData::TokenUsage(u)));
+            }
         }
     }
 
@@ -1270,7 +1289,7 @@ impl Agent {
         let verdichtet = self
             .memory
             .compact_keeping_task(&meter, keep, None, Some(task));
-        self.complete_usage.extend(meter.into_usage());
+        self.complete_calls.extend(meter.into_calls());
         if verdichtet {
             stand.gemessen = 0;
             self.tools.context_reset();
@@ -1338,6 +1357,7 @@ impl Agent {
                         error: format!("ctxman-Render fehlgeschlagen: {e}"),
                     },
                 ));
+                on_event(model_call_skipped(step));
                 return Err(KEINE_ANTWORT.to_string());
             }
         };
@@ -1355,11 +1375,15 @@ impl Agent {
                 "",
             ));
         }
-        self.complete_usage_melden(on_event);
+        // Before this step's tools run: what the model saw, and what is gone.
+        let left = self.verlauf().take_left_carriers();
+        self.tools.step_started(&left);
+        self.report_complete_calls(on_event);
         on_event(self.context_snapshot_event(-1, "", Some(step)));
         // A listener may press stop on that usage (`--token-limit`): then no
         // further billable request goes out.
         if stopped(cancel) {
+            on_event(model_call_skipped(step));
             return Err(self.abbrechen("before the model call".into(), &[], on_event));
         }
 
@@ -1377,7 +1401,7 @@ impl Agent {
             && !stopped(cancel)
             && self.kompaktieren(task, stand)
         {
-            self.complete_usage_melden(on_event);
+            self.report_complete_calls(on_event);
             // The summary is a blocking model call. Stop may have been pressed
             // while it was in flight, before the next request can be sent.
             if stopped(cancel) {
@@ -1561,7 +1585,9 @@ impl Agent {
         pruefpflicht.nach_delegation(schrieb_selbst);
         let mut wiederholt = false;
 
-        for (i, (aufruf, (result, err, duration))) in aufrufe.iter().zip(results).enumerate() {
+        for (i, (aufruf, (result, err, duration, carrier))) in
+            aufrufe.iter().zip(results).enumerate()
+        {
             let Aufruf { id, name, args, .. } = aufruf;
             if let Some(error) = err {
                 on_event(
@@ -1593,7 +1619,7 @@ impl Agent {
                 .with_call_id(id.clone())
                 .with_duration(duration),
             );
-            self.verlauf().add_tool_result(id, name, &result);
+            self.verlauf().add_tool_result(id, name, &result, carrier);
         }
 
         if stand.kann_delegieren
@@ -1611,7 +1637,7 @@ impl Agent {
 
     /// Return results in call order. Measure inside each worker because
     /// publishing waits for the entire batch, even for serial execution.
-    fn execute_tools(&self, aufrufe: &[Aufruf]) -> Vec<(String, Option<String>, Duration)> {
+    fn execute_tools(&self, aufrufe: &[Aufruf]) -> Vec<ToolOutcome> {
         let tools = &self.tools;
         let cancel = self.run.cancel();
         // An order-sensitive tool in the batch makes the whole batch run in
@@ -1622,30 +1648,31 @@ impl Agent {
         let run_one = |aufruf: &Aufruf| {
             // Skipped calls still need a result for each call ID.
             if let Some(f) = &aufruf.fehler {
-                return (f.clone(), None, Duration::ZERO);
+                return (f.clone(), None, Duration::ZERO, None);
             }
             if stopped(cancel.as_ref()) {
                 return (
                     "ERROR: abgebrochen — nicht mehr ausgeführt.".to_string(),
                     None,
                     Duration::ZERO,
+                    None,
                 );
             }
             let args = aufruf.args.clone();
-            let call = || tools.call(&aufruf.name, args);
+            let call = || track_carrier(|| tools.call(&aufruf.name, args));
             let started = Instant::now();
-            let result = if parallel {
+            let (result, carrier) = if parallel {
                 // Preserve the worker's elapsed time without exposing its
                 // panic payload. Serial panics still unwind the caller.
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(call))
-                    .unwrap_or_else(|_| Err("Tool panicked".into()))
+                    .unwrap_or_else(|_| (Err("Tool panicked".into()), None))
             } else {
                 call()
             };
             let elapsed = started.elapsed();
             match result {
-                Ok(s) => (s, None, elapsed),
-                Err(e) => (format!("ERROR: {e}"), Some(e), elapsed),
+                Ok(s) => (s, None, elapsed, carrier),
+                Err(e) => (format!("ERROR: {e}"), Some(e), elapsed, carrier),
             }
         };
 
@@ -2031,6 +2058,10 @@ impl Laufstand {
     }
 }
 
+/// Result text, raw error, duration, and the identity of a carrier result
+/// (see [`crate::tools::carrier_id`]).
+type ToolOutcome = (String, Option<String>, Duration, Option<CarrierId>);
+
 /// Ein Tool-Aufruf des Modells, fertig zum Ausführen. Vom Tool-Call-Value
 /// bleibt nur die id (für das Pairing mit der `tool`-Nachricht).
 struct Aufruf {
@@ -2372,7 +2403,7 @@ impl AgentBuilder {
             traced_tools: 0,
             traced_tally: Default::default(),
             tallied_messages: 0,
-            complete_usage: Vec::new(),
+            complete_calls: Vec::new(),
             prompt_images: crate::PromptImages::default(),
         }
     }

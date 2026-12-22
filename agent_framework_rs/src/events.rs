@@ -63,6 +63,59 @@ pub const CONNECT_RETRY: &str = "connect_retry";
 /// model's display label. No provider response body is included.
 pub const MODEL_FALLBACK: &str = "model_fallback";
 
+/// `kind` of the record for every finished non-streamed model call
+/// ([`crate::Llm::complete`]: compaction, fact extraction). Payload:
+/// `usage_reported`; if true, the call's `token_usage` event is on the bus as
+/// well. A provider without usage reports emits no `token_usage`, and such a
+/// call belongs to no `step`, so this is the only trace of it. Streamed calls
+/// have no such record; each belongs to a step.
+pub const MODEL_CALL: &str = "model_call";
+
+/// `kind` of the record for a step whose model call was never sent (payload:
+/// `step`): the run was stopped after the step had begun, during a compaction
+/// for example, or its context could not be rendered.
+pub const MODEL_CALL_SKIPPED: &str = "model_call_skipped";
+
+/// Counts the model calls of an event stream, also those of a provider that
+/// reports no usage: every `complete()` call has a [`MODEL_CALL`] record, and
+/// a streamed call is known from its `token_usage` or at least from its step.
+#[derive(Debug, Clone, Default)]
+pub struct ModelCallCount {
+    /// `complete()` calls, and how many of them also have a `token_usage`.
+    complete: u64,
+    metered_complete: u64,
+    /// All `token_usage` events.
+    metered: u64,
+    /// Steps, without those whose call was never sent.
+    steps: u64,
+}
+
+impl ModelCallCount {
+    /// Takes one event of the stream into account.
+    pub fn observe(&mut self, event: &AgentEvent) {
+        match &event.data {
+            EventData::TokenUsage(_) => self.metered += 1,
+            EventData::Step { .. } if event.etype == STEP => self.steps += 1,
+            EventData::Structured { kind, payload } if kind == MODEL_CALL => {
+                self.complete += 1;
+                self.metered_complete += u64::from(payload["usage_reported"] == true);
+            }
+            EventData::Structured { kind, .. } if kind == MODEL_CALL_SKIPPED => {
+                self.steps = self.steps.saturating_sub(1);
+            }
+            _ => {}
+        }
+    }
+
+    /// The model calls so far. The last `open` steps are left out as long as
+    /// no usage is reported for them (0 to count every call that started).
+    pub fn calls(&self, open: u64) -> u64 {
+        // The usage of a `complete()` call must not stand in for a step.
+        let streamed = self.metered.saturating_sub(self.metered_complete);
+        self.complete + streamed.max(self.steps.saturating_sub(open))
+    }
+}
+
 /// A queued user message entered the history before a model step (`{"text": ...}`).
 pub const USER_MESSAGE: &str = "user_message";
 
@@ -362,16 +415,44 @@ impl EventBus {
         rx
     }
 
-    /// Event an alle aktuellen Subscriber verteilen (und mitschreiben).
+    /// Sends the event to all current subscribers (and writes it to the trace).
     pub fn publish(&self, mut event: AgentEvent) {
         event.run_id = event.run_id.or(self.run_id);
         if let Some(trace) = &self.trace {
             trace.write_event(&event);
         }
-        let subs = self.subscribers.lock().unwrap();
-        for tx in subs.iter() {
-            // Abgehängte Empfänger ignorieren (wie eine geschlossene Queue).
-            let _ = tx.send(event.clone());
+        // A failed send means the receiver is gone for good. Dropping the sender
+        // keeps a long-lived bus from cloning every event for past subscribers.
+        self.subscribers
+            .lock()
+            .unwrap()
+            .retain(|tx| tx.send(event.clone()).is_ok());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn publish_removes_subscribers_whose_receiver_is_gone() {
+        let bus = EventBus::new();
+        let first = bus.subscribe();
+        drop(bus.subscribe());
+        let last = bus.clone().subscribe();
+        assert_eq!(bus.subscribers.lock().unwrap().len(), 3);
+
+        for text in ["one", "two"] {
+            bus.publish(AgentEvent::new(FINAL, EventData::Final(text.into())));
+            assert_eq!(bus.subscribers.lock().unwrap().len(), 2);
+        }
+
+        for rx in [first, last] {
+            let texts: Vec<String> = rx
+                .try_iter()
+                .filter_map(|event| event.text().map(str::to_string))
+                .collect();
+            assert_eq!(texts, ["one", "two"]);
         }
     }
 }

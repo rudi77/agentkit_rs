@@ -16,6 +16,7 @@ use agentkit::{
 use super::args::Args;
 use super::freigabe::{confirm_shell, Permissions};
 use super::pipe::{load_schema, model_from_label};
+use super::terminal::eprintln;
 use super::{start, Pal, BUILT_MODEL};
 
 /// Legt `--hooks FILE` als `AGENTKIT_HOOKS` in die Umgebung — daraus lesen
