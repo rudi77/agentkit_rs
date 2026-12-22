@@ -690,16 +690,22 @@ pub fn commit(
         }
     }
 
-    // The layout can differ from the disk after a document was renamed back
-    // from quarantine by hand. A record whose document would be overwritten is
-    // written to its own path first.
+    // The layout can differ from the disk: a document was renamed back from
+    // quarantine by hand, or a quarantined one was deleted, which frees its
+    // name for a record that lies at another path. So every target is read
+    // before anything is written. The user's own file ends the commit, and a
+    // record whose document would be overwritten is written to its own path
+    // first.
     let mut displaced: Vec<EntityId> = Vec::new();
     let mut to_check: Vec<EntityId> = touched_entities.iter().cloned().collect();
     while let Some(id) = to_check.pop() {
         let Some(path) = layout_next.entity_path(&id).map(|rel| root.join(rel)) else {
             continue;
         };
-        let records = load_file(root, &path).unwrap_or_default();
+        let records = match load_file(root, &path) {
+            Ok(records) if records.is_empty() && path.exists() => return Err(foreign_file(&path)),
+            records => records.unwrap_or_default(),
+        };
         let Some(owner) = records.iter().find_map(|op| match op {
             GraphOp::Entity(e) if e.id != id => Some(&e.id),
             _ => None,
