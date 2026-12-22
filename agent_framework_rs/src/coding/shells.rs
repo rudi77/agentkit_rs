@@ -596,7 +596,7 @@ mod tests {
                 .env(HELPER_WORKSPACE, workspace("forced"))
                 .stdin(std::process::Stdio::null())
                 .stdout(std::process::Stdio::piped())
-                .stderr(std::process::Stdio::null())
+                .stderr(std::process::Stdio::inherit())
                 .spawn()
                 .unwrap(),
         );
