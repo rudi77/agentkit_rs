@@ -77,6 +77,7 @@ _agentkit() {
         '--cache[Ergebnis-Cache]:dir:_files -/'
         '--timeout[Laufzeit-Obergrenze]:dauer:'
         '*'{-f,--file}'[Datei als Kontext]:file:_files'
+        '*--image[Attach an image to the prompt]:file:_files'
         '(-o --output)'{-o,--output}'[Resultat in Datei]:file:_files'
         '(-q --quiet)'{-q,--quiet}'[stderr stumm]'
         '--dry-run[Schreibvorgänge blockieren]'

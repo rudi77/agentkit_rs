@@ -13,6 +13,7 @@ _agentkit() {
 --ctx --no-ctx --ctx-budget --ctx-policy --ctx-compaction-model --graph --graph-readonly --no-graph --consolidate --graph-scope --protect-paths --trace --token-limit --hooks --sandbox \
 --mcp-config --mcp --no-mcp \
 --system --system-file --profile --upgrade -h --help -V --version \
+--image \
 --tools --check --schema --each -j --jobs --patch --cache --timeout -f --file -o --output -q --quiet"
     # Erstes Wort: auch die Verben `completions`/`read-pdf`/`config`/`work` anbieten.
     if [ "$COMP_CWORD" -eq 1 ]; then
@@ -45,6 +46,7 @@ _agentkit() {
         --tools) COMPREPLY=( $(compgen -W "none read_only read_file,grep,glob_files" -- "$cur") ); return 0;;
         run) COMPREPLY=( $(compgen -W "$(agentkit run 2>/dev/null)" -- "$cur") ); return 0;;
         --cache) COMPREPLY=( $(compgen -d -- "$cur") ); return 0;;
+        --image) COMPREPLY=( $(compgen -f -- "$cur") ); return 0;;
         --schema|-f|--file|-o|--output) COMPREPLY=( $(compgen -f -- "$cur") ); return 0;;
         -w|--workspace|--skills|--agents|--ctx|--graph|--trace|--trace-file|--work) COMPREPLY=( $(compgen -d -- "$cur") ); return 0;;
         --session|--mcp-config|--system-file|--profile|--ctx-policy) COMPREPLY=( $(compgen -f -- "$cur") ); return 0;;

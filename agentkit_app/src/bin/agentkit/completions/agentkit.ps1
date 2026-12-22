@@ -12,6 +12,7 @@ Register-ArgumentCompleter -Native -CommandName agentkit -ScriptBlock {
         '--mcp-config','--mcp','--no-mcp',
         '--system','--system-file','--profile','--upgrade','-h','--help','-V','--version',
         '--tools','--check','--schema','--each','-j','--jobs','--patch','--cache','--timeout',
+        '--image',
         '-f','--file','-o','--output','-q','--quiet'
     )
     $tokens = $commandAst.CommandElements

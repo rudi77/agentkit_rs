@@ -112,6 +112,20 @@ mod tests {
         }
     }
 
+    /// Every shell offers `--image`, and the full help lists it.
+    #[test]
+    fn image_is_listed_in_help_and_completions() {
+        for (name, script, option) in [
+            ("bash", COMPLETIONS_BASH, "--image"),
+            ("zsh", COMPLETIONS_ZSH, "--image["),
+            ("fish", COMPLETIONS_FISH, "-l image "),
+            ("powershell", COMPLETIONS_PWSH, "'--image'"),
+            ("help", &crate::hilfe::cli_help_text(), "--image FILE"),
+        ] {
+            assert!(script.contains(option), "{name} does not list --image");
+        }
+    }
+
     /// `emit_completions` druckt die Skripte mit `print!`, also ohne Zusatz.
     #[test]
     fn golden_completions() {
