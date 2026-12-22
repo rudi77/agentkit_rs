@@ -1906,7 +1906,10 @@ request first runs a fresh `initialize` on the same URL with the same headers.
 The call that got the `404` returns an error and is never sent again. No
 approval is asked, since no local code runs. The bound (three new sessions per server
 connection), the fixed tool list and the cancel behaviour are those of a stdio
-restart; a run cancelled while the new session is negotiated sends no call. Any other
+restart; a run cancelled while the new session is negotiated sends no call. A stop
+during a call returns at once, as on stdio: the server gets `notifications/cancelled`
+and its late answer is dropped. While four stopped calls still wait for a server that does
+not answer, further calls to it are refused with an error. Any other
 HTTP error, also one that reaches a call in flight on the ended session, and a `404`
 without a session id, stays a plain error of that call. Redirects are still not
 followed, and errors carry only the status, never the URL or the server's error page.

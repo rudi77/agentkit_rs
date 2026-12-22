@@ -434,7 +434,7 @@ impl Inner {
                 peer.request_interruptible(method, params, Some(timeout), cancel, notify)
             }
             #[cfg(feature = "mcp-http")]
-            Inner::Http(http) => http.request(method, params, timeout),
+            Inner::Http(http) => http.request_with_cancel(method, params, timeout, cancel),
         };
         reply.map_err(|e| match e {
             RpcError::Cancelled => CANCELLED.to_string(),
@@ -507,11 +507,6 @@ impl Inner {
         let mut seen = BTreeSet::new();
         let mut params = json!({});
         loop {
-            // HTTP renewal must finish tools/list even after cancellation so
-            // the next call can reuse the session. Resource pages are user work.
-            if kind == "resources" && stopped(cancel) {
-                return Err(CANCELLED.into());
-            }
             let mut page = self.rpc_with_cancel(&method, params, remaining, cancel)?;
             let has_next_page = !page["nextCursor"].is_null();
             let batch = page
@@ -794,15 +789,16 @@ fn shell_word(word: &str) -> String {
 }
 
 /// Handshake: initialize -> initialized -> tools/list. Returns the sanitized
-/// tools. `cancel` stops it during the requests.
+/// tools. `cancel` stops it during the requests, on stdio only: an HTTP
+/// renewal finishes even after a stop, so the next call can use the session.
 fn handshake(
     inner: &Inner,
     cancel: Option<&Cancel>,
 ) -> Result<(ServerHandshake, Vec<Value>), String> {
-    let protocol_version = match inner {
-        Inner::Stdio(_) => STDIO_PROTOCOL_VERSION,
+    let (protocol_version, cancel) = match inner {
+        Inner::Stdio(_) => (STDIO_PROTOCOL_VERSION, cancel),
         #[cfg(feature = "mcp-http")]
-        Inner::Http(_) => crate::mcp_http::PROTOCOL_VERSION,
+        Inner::Http(_) => (crate::mcp_http::PROTOCOL_VERSION, None),
     };
     let handshake_timeout = timeout_from_env("AGENTKIT_MCP_HANDSHAKE_TIMEOUT", HANDSHAKE_TIMEOUT);
     let init_result = inner
@@ -2231,7 +2227,8 @@ impl McpHub {
     }
 
     /// Register the enabled tools with the handle of the agent that will run
-    /// them. Its active cancellation flag can interrupt a stdio reply wait.
+    /// them. Its active cancellation flag interrupts the wait for a reply, on
+    /// stdio and over HTTP.
     /// The hub filter also applies to newly built delegate registries.
     /// [`RESOURCE_TOOL`] is independent of each server's `tools` allowlist.
     pub fn register_enabled_for_run(&self, reg: &mut ToolRegistry, run: Option<&RunHandle>) {
@@ -3993,6 +3990,68 @@ done"#;
         assert_eq!(count(&log, "tools/call", "echo"), 0, "no call after cancel");
         let ok = client.link.call_tool("echo", json!({}), None).unwrap();
         assert_eq!(mcp_text(&ok), "s2", "the renewed session stays");
+    }
+
+    /// A stop does not wait for a slow URL server: the call returns, the
+    /// server is told which request to give up, its late answer goes nowhere
+    /// and the session stays usable.
+    #[test]
+    #[cfg(feature = "mcp-http")]
+    fn stop_interrupts_a_running_http_call_and_tells_the_server() {
+        use crate::mcp_http::tests::{mock_server, Reply};
+        let release = Arc::new(AtomicBool::new(false));
+        let cancel = crate::new_cancel();
+        let (released, stop) = (release.clone(), cancel.clone());
+        let (url, log) = mock_server(move |seen| {
+            let result = match seen.body["method"].as_str().unwrap() {
+                "initialize" => json!({"protocolVersion": "2025-03-26"}),
+                "tools/list" => json!({"tools": [{"name": "slow"}, {"name": "echo"}]}),
+                "tools/call" => {
+                    let slow = seen.body["params"]["name"] == "slow";
+                    if slow {
+                        stop.store(true, Ordering::SeqCst);
+                        let deadline = Instant::now() + Duration::from_secs(20);
+                        while !released.load(Ordering::SeqCst) && Instant::now() < deadline {
+                            std::thread::sleep(Duration::from_millis(10));
+                        }
+                    }
+                    let text = if slow { "late" } else { "in time" };
+                    json!({"content": [{"type": "text", "text": text}]})
+                }
+                _ => return Reply("202 Accepted", vec![], String::new()),
+            };
+            let body = json!({"jsonrpc": "2.0", "id": seen.body["id"], "result": result});
+            let json_type = ("Content-Type", "application/json".to_string());
+            Reply("200 OK", vec![json_type], body.to_string())
+        });
+        let client = hosted_client(&url);
+
+        let start = Instant::now();
+        let err = client
+            .link
+            .call_tool("slow", json!({}), Some(&cancel))
+            .unwrap_err();
+        assert_eq!(err, CANCELLED);
+        assert!(start.elapsed() < Duration::from_secs(5), "waited too long");
+
+        let deadline = Instant::now() + Duration::from_secs(10);
+        while count(&log, "notifications/cancelled", "") == 0 {
+            assert!(Instant::now() < deadline, "no notification");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        let sent = |method: &str| {
+            let log = log.lock().unwrap();
+            let request = log.iter().find(|r| r.body["method"] == method);
+            request.unwrap().body.clone()
+        };
+        assert_eq!(
+            sent("notifications/cancelled")["params"],
+            json!({"requestId": sent("tools/call")["id"], "reason": "cancelled"})
+        );
+
+        release.store(true, Ordering::SeqCst);
+        let ok = client.link.call_tool("echo", json!({}), None).unwrap();
+        assert_eq!(mcp_text(&ok), "in time");
     }
 
     /// Calls in flight on an ended session: one gets its `404` only after
