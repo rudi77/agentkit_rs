@@ -24,6 +24,7 @@ use agentkit::new_cancel;
 
 #[cfg(feature = "work")]
 use super::args::extract_frontend_flags;
+use super::aufbau::provider_luecke;
 #[cfg(all(feature = "work", feature = "openai"))]
 use super::aufbau::wire_api_error;
 #[cfg(feature = "work")]
@@ -516,25 +517,28 @@ pub(super) fn run_config_cmd(sub: Option<&str>) -> std::io::Result<()> {
             for line in config_status() {
                 println!("  {line}");
             }
-            let azure = std::env::var("AZURE_OPENAI_API_KEY").is_ok()
-                && std::env::var("AZURE_OPENAI_ENDPOINT").is_ok()
-                && std::env::var("AZURE_OPENAI_DEPLOYMENT").is_ok();
-            let openai = std::env::var("OPENAI_API_KEY").is_ok();
+            // The check the runs use, in the order of their automatic selection.
+            let usable = |provider| provider_luecke(provider).is_none();
             let local = std::env::var("OPENAI_BASE_URL")
                 .map(|v| !v.trim().is_empty())
                 .unwrap_or(false);
             println!();
-            if azure {
-                println!("✓ Azure ist vollständig konfiguriert.");
-            } else if local {
-                println!("✓ Lokaler/kompatibler OpenAI-Server ist konfiguriert (base_url).");
-            } else if openai {
-                println!("✓ OpenAI ist konfiguriert (Azure unvollständig).");
+            if usable("azure") {
+                println!("✓ Azure is fully set up.");
+            } else if usable("openai") {
+                if local {
+                    println!("✓ A local or compatible OpenAI server is set up (base_url).");
+                } else {
+                    println!("✓ OpenAI is set up (Azure is not).");
+                }
+            } else if usable("anthropic") {
+                println!("✓ Anthropic is set up (Azure and OpenAI are not).");
             } else {
                 eprintln!(
-                    "! Kein Anbieter konfiguriert — agentkit liefe im Demo-Modus.\n  \
-                     Trage endpoint, api_key und deployment in die config.json ein —\n  \
-                     oder openai.base_url für einen lokalen Server (Ollama & Co.)."
+                    "! No provider is set up; agentkit would run in demo mode.\n  \
+                     Set endpoint, api_key and deployment for Azure in config.json, or\n  \
+                     openai.base_url for a local server (Ollama and others), or the\n  \
+                     environment variable OPENAI_API_KEY or ANTHROPIC_API_KEY."
                 );
                 std::process::exit(ExitCode::ContextError.code());
             }
