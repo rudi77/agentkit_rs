@@ -7,13 +7,19 @@
 //! Leser B ─┼─ state.read().clone()┤   unveränderlich, so lange gehalten wie nötig
 //! Leser C ─┘                     └─ …
 //!
-//! Schreiber ── writer.lock() ── Kopie des Zustands ── apply() ── Journal ── state.write() = Arc(42)
+//! Writer ── writer.lock() ── spare state catches up ── apply() ── journal ── state.write() = Arc(42)
 //! ```
 //!
-//! Der Commit ist synchron: erst die Kopie mit `apply()` prüfen (schlägt sie
-//! fehl, ist nichts passiert), dann das Journal (dauerhaft), dann der Tausch
-//! (sichtbar). Scheitert irgendein Schritt, bleibt der alte Snapshot stehen —
-//! es gibt keinen Zustand, der im Speicher gilt, aber nicht auf der Platte steht.
+//! The commit is synchronous: first `apply()` on a state no reader can see (if
+//! it fails, nothing happened), then the journal (durable), then the swap
+//! (visible). If any step fails, the old snapshot stays: no state is ever valid
+//! in memory but missing on disk.
+//!
+//! That private state is not a fresh clone per event (#401). The writer keeps
+//! the snapshot it replaced last, which is exactly one event behind, and
+//! applies that event to it. Only when a reader still holds that snapshot, or
+//! after a failed commit, does it clone the current one. The price is a second
+//! copy of the state in memory.
 
 mod journal;
 
@@ -85,6 +91,26 @@ pub const LOCK_FILE: &str = "work.lock";
 
 struct WriteState {
     journal: Option<Journal>,
+    /// The snapshot replaced by the last commit and the event it is missing.
+    /// `None` until the first commit and after a failed one.
+    spare: Option<(Arc<WorkState>, WorkEvent)>,
+}
+
+impl WriteState {
+    /// A state equal to `current` that no reader holds. Takes the spare out:
+    /// if the commit fails after this, a half-applied or unjournaled state is
+    /// dropped and never used again.
+    fn private_copy(&mut self, current: &WorkState) -> WorkState {
+        self.spare
+            .take()
+            .and_then(|(state, missed)| {
+                let mut state = Arc::try_unwrap(state).ok()?;
+                state.apply(&missed).ok()?;
+                state.seq = current.seq;
+                Some(state)
+            })
+            .unwrap_or_else(|| current.clone())
+    }
 }
 
 pub struct WorkStore {
@@ -145,7 +171,10 @@ impl WorkStore {
     pub fn in_memory() -> Self {
         WorkStore {
             state: RwLock::new(Arc::new(WorkState::default())),
-            writer: Mutex::new(WriteState { journal: None }),
+            writer: Mutex::new(WriteState {
+                journal: None,
+                spare: None,
+            }),
             dir: None,
             events_replayed_on_open: 0,
         }
@@ -202,6 +231,7 @@ impl WorkStore {
             state: RwLock::new(Arc::new(state)),
             writer: Mutex::new(WriteState {
                 journal: Some(journal),
+                spare: None,
             }),
             dir: Some(dir_path),
             events_replayed_on_open,
@@ -309,12 +339,12 @@ impl WorkStore {
             .clone()
     }
 
-    /// Wendet ein Ereignis an. Reihenfolge als Invariante (siehe Moduldoku):
-    /// 1. Kopie des Snapshots holen und `apply()` darauf ausführen — schlägt
-    ///    das fehl (ungültiges Ereignis, verbotener Übergang), ist nichts
-    ///    geschrieben und der alte Zustand bleibt exakt stehen.
-    /// 2. Journal anhängen — ab hier ist das Ereignis dauerhaft.
-    /// 3. Neuen Snapshot einsetzen — ab hier ist es für JEDEN Leser sichtbar.
+    /// Applies one event. The order is an invariant (see the module docs):
+    /// 1. Run `apply()` on a state no reader can see. If that fails (invalid
+    ///    event, forbidden transition), nothing is written and the old state
+    ///    stays exactly as it was.
+    /// 2. Append to the journal: from here on the event is durable.
+    /// 3. Publish the new snapshot: from here on EVERY reader sees it.
     ///
     /// Dünner Wrapper über [`WorkStore::submit_with`] für den (häufigeren)
     /// Fall, dass das Ereignis schon fertig gebaut ist und keine ID aus dem
@@ -346,7 +376,7 @@ impl WorkStore {
 
         let event = build(&current)?;
 
-        let mut next = (*current).clone();
+        let mut next = writer.private_copy(&current);
         next.apply(&event)?;
         let seq = current.seq + 1;
         next.seq = seq;
@@ -355,8 +385,22 @@ impl WorkStore {
             journal.append(seq, now_ms(), &event)?;
         }
 
-        *self.state.write().expect("Work-State-Lock nicht poisoned") = Arc::new(next);
+        self.publish(&mut writer, current, next, event.clone());
         Ok((seq, event))
+    }
+
+    /// Makes `next` (= `current` plus `event`) visible to readers and keeps
+    /// `current` as the spare of the next commit. Never fails: the journal
+    /// already holds the event.
+    fn publish(
+        &self,
+        writer: &mut WriteState,
+        current: Arc<WorkState>,
+        next: WorkState,
+        event: WorkEvent,
+    ) {
+        *self.state.write().expect("Work-State-Lock nicht poisoned") = Arc::new(next);
+        writer.spare = Some((current, event));
     }
 
     /// Schreibt einen Checkpoint: journalt `CheckpointCreated` auf einer Kopie
@@ -381,15 +425,16 @@ impl WorkStore {
         let at = now_ms();
         let seq = current.seq + 1;
 
-        let mut next = (*current).clone();
-        next.apply(&WorkEvent::CheckpointCreated { seq, at_ms: at })?;
+        let event = WorkEvent::CheckpointCreated { seq, at_ms: at };
+        let mut next = writer.private_copy(&current);
+        next.apply(&event)?;
         next.seq = seq;
 
         if let Some(journal) = writer.journal.as_mut() {
             journal.append_snapshot(seq, at, &next)?;
         }
 
-        *self.state.write().expect("Work-State-Lock nicht poisoned") = Arc::new(next);
+        self.publish(&mut writer, current, next, event);
         Ok(seq)
     }
 
@@ -429,6 +474,87 @@ impl Drop for WorkStore {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::model::{RunStatus, WorkRun};
+
+    fn start_run(store: &WorkStore, n: u64) -> Result<u64, WorkError> {
+        store.submit(WorkEvent::RunStarted {
+            run: WorkRun {
+                id: format!("R-{n}"),
+                project_id: "demo".into(),
+                status: RunStatus::Running,
+                started_at_ms: n,
+                completed_at_ms: None,
+                base_revision: None,
+                base_branch: None,
+                completion_reason: None,
+            },
+        })
+    }
+
+    /// Address of a record inside a state: a clone allocates new map nodes, a
+    /// reused state keeps them.
+    fn first_run(state: &WorkState) -> *const WorkRun {
+        &state.runs["R-1"]
+    }
+
+    fn spare_run(store: &WorkStore) -> *const WorkRun {
+        first_run(&store.writer.lock().unwrap().spare.as_ref().unwrap().0)
+    }
+
+    #[test]
+    fn a_commit_reuses_the_replaced_state_unless_a_reader_holds_it() {
+        let store = WorkStore::in_memory();
+        for n in 1..=3 {
+            start_run(&store, n).unwrap();
+        }
+        let spare = spare_run(&store);
+        start_run(&store, 4).unwrap();
+        assert_eq!(first_run(&store.snapshot()), spare, "reused, not cloned");
+
+        // Replaced by the next commit, so the one after that needs a clone.
+        let held = store.snapshot();
+        start_run(&store, 5).unwrap();
+        start_run(&store, 6).unwrap();
+        assert_ne!(first_run(&store.snapshot()), first_run(&held));
+        assert_eq!(held.runs.len(), 4, "a held snapshot never changes");
+        assert_eq!(store.snapshot().runs.len(), 6);
+    }
+
+    #[test]
+    fn a_failed_journal_write_changes_nothing() {
+        let dir = std::env::temp_dir().join(format!(
+            "agentkit_work_failed_append_{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        let store = WorkStore::open(&dir).unwrap();
+        for n in 1..=3 {
+            start_run(&store, n).unwrap();
+        }
+        let before = store.snapshot();
+        let expected = (*before).clone();
+
+        // A directory in place of the journal file makes every append fail.
+        let blocked_path = dir.join("blocked");
+        let (blocked, ..) = Journal::open(&blocked_path).unwrap();
+        std::fs::create_dir(&blocked_path).unwrap();
+        let journal = store.writer.lock().unwrap().journal.replace(blocked);
+        for _ in 0..2 {
+            assert!(matches!(start_run(&store, 4), Err(WorkError::Io(_))));
+            assert!(matches!(store.checkpoint(), Err(WorkError::Io(_))));
+            assert_eq!(*store.snapshot(), expected);
+        }
+        store.writer.lock().unwrap().journal = journal;
+
+        // The rejected event left no trace: its ID is still free.
+        assert_eq!(start_run(&store, 4).unwrap(), 4);
+        start_run(&store, 5).unwrap();
+        assert_eq!(*before, expected);
+        let live = store.snapshot();
+        drop(store);
+        assert_eq!(WorkStore::open_read_only(&dir).unwrap(), *live);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn compaction_needs_replayed_lines_bytes_and_factor() {
