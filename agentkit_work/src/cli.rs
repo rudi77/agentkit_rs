@@ -3729,7 +3729,26 @@ fn cleanup_candidates(
             .commit_id
             .as_deref()
             .ok_or_else(|| format!("Missing commit ID for '{branch}'."))?;
-        if commit != tip && !target.contains(workspace, commit)? {
+        if commit == tip {
+            continue;
+        }
+        // Older versions could discard the commit of an earlier attempt, and
+        // Git may have pruned it since. That concerns only this branch. A
+        // missing commit of the last attempt means that the base lost
+        // delivered work.
+        let superseded = state.attempts.values().any(|a| {
+            a.work_item_id == artifact.work_item_id
+                && id_order(&a.id) > id_order(&artifact.attempt_id)
+        });
+        if superseded {
+            if !target.contains(workspace, commit).unwrap_or(false) {
+                branches.remove(&branch);
+                skipped.insert(
+                    branch,
+                    "the commit of an earlier attempt is not in the base branch",
+                );
+            }
+        } else if !target.contains(workspace, commit)? {
             return Err(format!(
                 "Recorded commit '{commit}' for '{branch}' is missing from '{base}'."
             ));

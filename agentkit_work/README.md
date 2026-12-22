@@ -1070,8 +1070,10 @@ it deletes the branch.
 
 Cleanup keeps branches checked out in any worktree, symbolic refs, branches tracking an
 upstream and tips outside the base branch's history. It checks all tips and recorded Git
-commits, including retries, against the same base commit. A missing recorded commit stops
-cleanup before any deletion. Before each `git branch -d`, cleanup rechecks the checkout,
+commits, including retries, against the same base commit. If the commit of an earlier attempt is
+missing from the base branch (older versions could discard it on a retry), cleanup keeps that
+item's branch, gives the reason and removes the others. If the commit of an item's last attempt
+is missing, the base branch has lost delivered work, and cleanup stops before any deletion. Before each `git branch -d`, cleanup rechecks the checkout,
 base commit, item tip and owner. Git checks the merge against the full local base ref even
 if a tag has the same name or the checkout changes.
 With `--format json`, `branches` lists the proposed or deleted names, `dry_run` distinguishes

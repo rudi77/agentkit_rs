@@ -4408,6 +4408,64 @@ mod cleanup {
         std::fs::remove_dir_all(ws).unwrap();
     }
 
+    /// The commit of an earlier attempt of W-1 is not in the base branch
+    /// (discarded by a retry), or Git has pruned it: only the branch of W-1
+    /// is kept, that of W-2 goes.
+    #[test]
+    fn a_missing_commit_of_an_earlier_attempt_keeps_only_that_branch() {
+        for pruned in [false, true] {
+            let (ws, id) = repo(false);
+            let first = item_branch_name(&id, "W-1");
+            let second = item_branch_name(&id, "W-2");
+            let commit = if pruned {
+                "1".repeat(40)
+            } else {
+                git_output(
+                    &ws,
+                    &[
+                        "-c",
+                        "user.name=t",
+                        "-c",
+                        "user.email=t@localhost",
+                        "commit-tree",
+                        "HEAD^{tree}",
+                        "-m",
+                        "discarded",
+                    ],
+                )
+            };
+            {
+                let store = WorkStore::open(ws.join(".agentkit/work").join(&id)).unwrap();
+                let mut artifact = store
+                    .snapshot()
+                    .artifacts
+                    .values()
+                    .find(|a| a.work_item_id == "W-1")
+                    .unwrap()
+                    .clone();
+                artifact.id = "AR-0".into();
+                artifact.attempt_id = "A-0".into();
+                artifact.commit_id = Some(commit);
+                store
+                    .submit(agentkit_work::WorkEvent::ArtifactCreated { artifact })
+                    .unwrap();
+            }
+            for extra in [&["--dry-run"][..], &[]] {
+                let (code, out, err) = cleanup(&ws, &id, extra);
+                assert_eq!(code, ExitCode::Success, "pruned {pruned}: {err}");
+                let doc: Value = serde_json::from_str(&out).unwrap();
+                assert_eq!(doc["branches"], json!([second]));
+                assert!(doc["skipped"][&first]
+                    .as_str()
+                    .unwrap()
+                    .contains("earlier attempt"));
+            }
+            assert_eq!(git_output(&ws, &["branch", "--list", &first]), first);
+            assert!(git_output(&ws, &["branch", "--list", &second]).is_empty());
+            std::fs::remove_dir_all(ws).unwrap();
+        }
+    }
+
     #[test]
     fn deletion_requires_the_project_lock_but_preview_is_read_only() {
         let (ws, id) = repo(false);
