@@ -207,7 +207,7 @@ fn list_shows_descriptions_without_control_characters_or_extra_rows() {
     std::fs::create_dir_all(&skill).unwrap();
     std::fs::write(
         skill.join("SKILL.md"),
-        "---\nname: demo\ndescription: Shows\u{1b}[2J\u{9b}text\n---\nBody\n",
+        "---\nname: demo\u{1b}[1A\ndescription: Shows\u{1b}[2J\u{9b}text\n---\nBody\n",
     )
     .unwrap();
     let plugin = home.join("plugins/tool");
@@ -218,7 +218,7 @@ fn list_shows_descriptions_without_control_characters_or_extra_rows() {
     )
     .unwrap();
     for (kind, shown) in [
-        ("skills", "demo  Shows [2J text\n"),
+        ("skills", "demo [1A  Shows [2J text\n"),
         ("plugins", "tool 1 [1A [an]  Runs  fake  entry\n"),
     ] {
         let o = agentkit(&home, &[kind, "list"]);

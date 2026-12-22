@@ -137,7 +137,7 @@ ANTHROPIC_MODEL=&lt;model-available-to-your-account&gt;</code></pre>
     <p>The user configuration accepts the same values in an <code>anthropic</code> section. <code>ANTHROPIC_EFFORT</code> optionally sets the thinking effort, and <code>ANTHROPIC_BASE_URL</code> points to a gateway.</p>
     <h3>Check what agentkit will use</h3>
 <pre><code>agentkit config show</code></pre>
-    <p>This shows effective configuration with masked keys; it does not make a model request. Environment variables override the working directory's <code>.env</code>, which overrides the user config. If an old endpoint keeps appearing, check the higher-priority settings first.</p>
+    <p>This shows effective configuration with masked keys; it does not make a model request. It ends with exit code 3 when an unattended run would find no usable provider. Environment variables override the working directory's <code>.env</code>, which overrides the user config. If an old endpoint keeps appearing, check the higher-priority settings first.</p>
     <p>With automatic provider selection, a usable Azure configuration is considered first, then OpenAI or a compatible server, then Anthropic, followed by demo mode. Setting <code>AGENTKIT_PROVIDER</code> or the config's <code>provider</code> makes the selection explicit. Keep files containing credentials out of version control.</p>
     <figure>
       <svg class="figure-svg" viewBox="0 0 760 220" role="img" aria-labelledby="cfg-title">

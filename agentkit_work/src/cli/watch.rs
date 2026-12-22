@@ -184,7 +184,7 @@ fn render_watch_once(
                 text,
                 "Projekt : {} ({})",
                 printable_line(&project.title),
-                project.id
+                printable_line(&project.id)
             );
             let _ = writeln!(
                 text,
@@ -192,7 +192,7 @@ fn render_watch_once(
                 project_status_str(project.status),
                 run.map(|r| format!(
                     " — Lauf {} {}",
-                    run_id.as_deref().unwrap_or("?"),
+                    printable_line(run_id.as_deref().unwrap_or("?")),
                     run_status_str(r.status)
                 ))
                 .unwrap_or_default()
@@ -205,7 +205,7 @@ fn render_watch_once(
                 let _ = writeln!(
                     text,
                     "  {}\t{}\tp{}\t{}/{}\t{}\t{}",
-                    it.id,
+                    printable_line(&it.id),
                     it.status,
                     it.priority,
                     it.attempt_count,
@@ -219,9 +219,9 @@ fn render_watch_once(
                 let _ = writeln!(
                     text,
                     "  {} '{}' — Agent {}, Versuch {}/{}, Lease {}",
-                    r.item_id,
+                    printable_line(&r.item_id),
                     printable_line(&r.title),
-                    r.agent_id,
+                    printable_line(&r.agent_id),
                     r.attempt_number,
                     r.max_attempts,
                     format_lease_remaining(r.lease_remaining_secs),
@@ -255,9 +255,9 @@ fn render_watch_once(
             }
             let _ = writeln!(text, "\nWartet auf: {}", printable_line(&waiting));
             if let Some(note) = &git_stray_note {
-                let _ = writeln!(text, "\nHinweis: {}", printable_line(note));
+                let _ = writeln!(text, "\nNote: {}", printable_line(note));
             }
-            let _ = writeln!(text, "\nZeitleiste (letzte {tail_n}):");
+            let _ = writeln!(text, "\nTimeline (last {tail_n}):");
             if tail_entries.is_empty() {
                 let _ = writeln!(text, "  (keine)");
             }

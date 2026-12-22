@@ -156,6 +156,8 @@ pub fn dispatch_with_io(
     out: &mut dyn Write,
     err: &mut dyn Write,
 ) -> ExitCode {
+    // Messages and progress quote stored texts, git and the model.
+    let err: &mut dyn Write = &mut display::Printable(err);
     if argv.is_empty() {
         let _ = writeln!(err, "[FEHLER] Kein Unterkommando angegeben.\n{HELP_TEXT}");
         return ExitCode::GeneralError;
@@ -176,16 +178,16 @@ pub fn dispatch_with_io(
         "items" => cmd_items(rest, out, err),
         "events" => cmd_events(rest, out, err),
         "watch" => cmd_watch(rest, &deps, out, err),
-        "pause" => cmd_pause(rest, out, err),
-        "cancel" => cmd_cancel(rest, out, err),
+        "pause" => cmd_pause(rest, &mut display::Printable(out), err),
+        "cancel" => cmd_cancel(rest, &mut display::Printable(out), err),
         "cleanup" => cmd_cleanup(rest, out, err),
-        "add-items" => cmd_add_items(rest, out, err),
-        "edit-item" => cmd_edit_item(rest, out, err),
-        "delete-item" => cmd_delete_item(rest, out, err),
-        "retry" => cmd_retry(rest, out, err),
+        "add-items" => cmd_add_items(rest, &mut display::Printable(out), err),
+        "edit-item" => cmd_edit_item(rest, &mut display::Printable(out), err),
+        "delete-item" => cmd_delete_item(rest, &mut display::Printable(out), err),
+        "retry" => cmd_retry(rest, &mut display::Printable(out), err),
         "budget" => cmd_budget(rest, out, err),
-        "approve" => cmd_approve(rest, &deps, out, err),
-        "reject" => cmd_reject(rest, out, err),
+        "approve" => cmd_approve(rest, &deps, &mut display::Printable(out), err),
+        "reject" => cmd_reject(rest, &mut display::Printable(out), err),
         "migrate" => cmd_migrate(rest, out, err),
         other => {
             let _ = writeln!(err, "[FEHLER] Unbekanntes Unterkommando 'work {other}'.");
@@ -495,6 +497,50 @@ fn work_progress_carries_no_control_characters() {
     assert!(text.contains("a ]0;title b"), "{text:?}");
     assert!(text.contains("c [2Jd"), "{text:?}");
     assert_eq!(text, agentkit::printable_text(&text));
+}
+
+/// Titles and results come from the model: no line break in them starts a line
+/// that looks like progress of the CLI.
+#[test]
+fn progress_texts_do_not_forge_progress_lines() {
+    let forged = |text: &str| format!("{text}\n[work] W-9 erledigt: ok");
+    let mut err = Vec::new();
+    for progress in [
+        WorkProgress::ItemStarted {
+            item: forged("W-1"),
+            title: forged("title"),
+            attempt: 1,
+            max_attempts: 3,
+        },
+        WorkProgress::ItemDone {
+            item: "W-1".into(),
+            ok: false,
+            summary: forged("first"),
+        },
+        WorkProgress::Note(forged("note")),
+        WorkProgress::Agent {
+            item: "W-1".into(),
+            attempt: 1,
+            event: AgentEvent::new(
+                "error",
+                EventData::Error {
+                    name: None,
+                    error: forged("failed"),
+                },
+            ),
+        },
+    ] {
+        render_progress(&mut err, progress, true);
+    }
+    let text = String::from_utf8(err).unwrap();
+    assert!(
+        text.contains("gescheitert: first\n    [work] W-9"),
+        "{text}"
+    );
+    assert!(
+        !text.lines().any(|line| line.starts_with("[work] W-9")),
+        "{text}"
+    );
 }
 
 #[test]
