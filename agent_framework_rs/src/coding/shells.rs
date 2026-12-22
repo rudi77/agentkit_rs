@@ -39,7 +39,7 @@ impl BackgroundShell {
     /// Unix the shell sits in its guard's process group, not in its own.
     fn end_tree(&mut self) {
         self.lifeline.cut();
-        kill_tree(&mut self.child);
+        let _ = kill_tree(&mut self.child);
     }
 
     /// `None` while the process runs. Once it returned `Some` the child is
