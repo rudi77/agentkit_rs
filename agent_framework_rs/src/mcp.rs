@@ -1049,6 +1049,28 @@ printf '{"jsonrpc":"2.0","id":2,"result":{"n":2}}\n{"jsonrpc":"2.0","id":1,"resu
         assert!(err.contains("npm WARN banner"), "{err}");
     }
 
+    /// A server that rejects a request without naming its id: the request
+    /// waits on, and its timeout error carries the text of the server. A later
+    /// request does not get it.
+    #[test]
+    #[cfg(unix)]
+    fn timeout_error_names_an_error_without_a_request_id() {
+        let inner = fake_server(
+            r#"printf '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"data":"private","message":"too large"}}\n'; sleep 4"#,
+        );
+        let call = || {
+            inner
+                .rpc("tools/list", json!({}), Duration::from_millis(1500))
+                .unwrap_err()
+        };
+        let err = call();
+        assert!(err.starts_with(TIMEOUT_MARKER), "{err}");
+        assert!(err.contains("without a request id"), "{err}");
+        assert!(err.contains("-32600 \"too large\""), "{err}");
+        assert!(!err.contains("private"), "{err}");
+        assert!(!call().contains("too large"));
+    }
+
     /// Charakterisierung des Drahtformats des Clients: die exakten Zeilen von
     /// Handshake (`initialize`, `notifications/initialized`, `tools/list`) und
     /// `tools/call` — Schlüssel alphabetisch, kompakt, `id` fortlaufend ab 1.

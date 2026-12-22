@@ -933,6 +933,11 @@ AGENTKIT_MCP_HANDSHAKE_TIMEOUT=120 agentkit "…"   # oder die Frist hochsetzen
 `AGENTKIT_MCP_CALL_TIMEOUT` defaults to 120 seconds per tool call, resource
 read or resource list. All pages of one server's list share that deadline.
 
+A server can send a JSON-RPC error with the id `null` when it could not read the id of the
+message it rejects. A stdio call that is waiting at that moment goes on waiting for its answer.
+If none comes, its error message quotes the code and the message of that error. A call to a
+URL server that gets no other response ends with that error.
+
 ### Beispiel: der OKF-Wissensserver
 
 [okf-skills](https://github.com/rudi77/okf-skills) bringt einen **read-only** MCP-Server über
