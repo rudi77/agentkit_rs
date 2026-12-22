@@ -549,14 +549,18 @@ sonst:
   sind also austauschbar. **Skripte legen nichts an**: weder `-p` noch `--repl` mit
   gepiptem stdin (die Benchmark-Pipeline ruft agentkit tausendfach auf). Aufgeräumt wird
   nicht automatisch — der Verlauf soll nicht hinter dem Rücken verschwinden.
-- **Read-only git-Tools** (`git_status`, `git_diff`, `git_log`, `git_show` in `src/coding.rs`,
-  kein Python-Pendant). Workspace-gebunden, ohne Approval (nur lesende Subkommandos,
-  strukturierte Argumente statt Shell-Strings — Refs/Pfade, die wie Optionen aussehen,
-  werden abgelehnt). Weil sie ohne Rückfrage laufen, startet git dabei nichts aus der
-  Repo-Konfiguration (`core.fsmonitor`, Pager, externe Diff-/Textconv-Treiber sind
-  abgeschaltet), und `write_file`/`edit_file` schreiben nicht unter `.git/`. Teil von `READ_ONLY_TOOLS`, damit die `reviewer`-/`explorer`-Rollen
-  Diffs und Historie sehen, ohne `run_shell`-Freigaben zu brauchen. Grundlage des
-  PR-Review-Beispiels (`examples/pr_review`).
+- **Read-only git tools** (`git_status`, `git_diff`, `git_log`, `git_show` in `src/coding.rs`,
+  no Python counterpart). Bound to the workspace, no approval (only reading subcommands,
+  structured arguments instead of shell strings; refs/paths that look like options are
+  refused). Because they run without asking, Git starts nothing from the repository
+  configuration (`core.fsmonitor`, pager, external diff and textconv drivers are switched
+  off), and `write_file`/`edit_file` do not write below `.git/`. Inherited `GIT_DIR`,
+  `GIT_WORK_TREE` and the other repository-location variables (an agent started from a Git
+  hook) are dropped, so they report on the repository the workspace belongs to; if the
+  workspace is a folder inside a larger repository, that includes changes outside the
+  folder. `git_command` does the same for the other Git calls of the crates. Part of `READ_ONLY_TOOLS`, so
+  the `reviewer`/`explorer` roles see diffs and history without `run_shell` approvals. Basis
+  of the PR review example (`examples/pr_review`).
 - **Invalid UTF-8** (`src/coding.rs`). Unlike Python's lossy reads, `read_file`
   (including line ranges) and `edit_file` both return a soft `ERROR:` for invalid
   UTF-8. This prevents a read and rewrite from silently replacing original bytes.
