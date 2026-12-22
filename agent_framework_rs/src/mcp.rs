@@ -13,7 +13,7 @@
 //!
 //! A stdio server that exited (process gone or stdout closed) is started again
 //! by the next client request (same command, new handshake), at most
-//! [`MAX_RESTARTS`] times without a successful tool call, and only after the approval `run_shell`
+//! [`MAX_RESTARTS`] times without a successful call, and only after the approval `run_shell`
 //! gets ([`MCPClient::set_restart_approval`]; none set = no restart). The old
 //! process tree is ended first. The call that was running when the server died is
 //! never repeated: it may have had an effect. The registered tool list stays
@@ -707,7 +707,7 @@ impl ServerHandshake {
 /// How often in a row one client starts a dead stdio server again, or starts a
 /// new session to a URL server that ended its own, before it stays down. Bounds
 /// a server that crashes (or drops the session) on every call. A successful
-/// tool call starts the count over: a hosted server may end idle sessions as
+/// call (tool, resource or prompt) starts the count over: a hosted server may end idle sessions as
 /// often as it likes.
 const MAX_RESTARTS: u32 = 3;
 
@@ -847,7 +847,7 @@ struct Link {
     /// the call brings no approval of its own ([`Caller::approve`]). `None`:
     /// such a call does not start a dead server again.
     approve: Mutex<Option<ApproveFn>>,
-    /// Restarts started since the last successful tool call, bounded by
+    /// Restarts started since the last successful call, bounded by
     /// [`MAX_RESTARTS`]. Outside `state`, so an error message can read it while
     /// another call holds the lock for a restart.
     restarts: AtomicU32,
@@ -933,7 +933,7 @@ impl Link {
     /// a successful call resets the restart count, not a handshake: a server
     /// that comes up and then fails every call must stay down in the end.
     fn call_tool_for(&self, caller: Caller<'_>, tool: &str, args: Value) -> Result<Value, String> {
-        let result = self.with_session(Operation::Tool(tool), caller, |session| {
+        let (result, generation) = self.on_session(Operation::Tool(tool), caller, |session| {
             session.rpc_with_cancel(
                 "tools/call",
                 json!({"name": tool, "arguments": args}),
@@ -942,9 +942,22 @@ impl Link {
             )
         })?;
         if result["isError"] != true {
-            self.restarts.store(0, Ordering::SeqCst);
+            self.succeeded(generation);
         }
         Ok(result)
+    }
+
+    /// A successful call resets the restart count, but only from the current
+    /// session: a late reply of a replaced one says nothing about the server's
+    /// state now. A restart raises `generation` before `restarts`, so one that
+    /// starts meanwhile makes the exchange fail or counts from 0.
+    fn succeeded(&self, generation: u32) {
+        let restarts = self.restarts.load(Ordering::SeqCst);
+        if self.generation.load(Ordering::SeqCst) == generation {
+            let _ = self
+                .restarts
+                .compare_exchange(restarts, 0, Ordering::SeqCst, Ordering::SeqCst);
+        }
     }
 
     /// [`Link::call_tool_for`] under the link's own approval.
@@ -957,16 +970,29 @@ impl Link {
         self.call_tool_for(caller, tool, args)
     }
 
-    /// Restart only before the operation. In particular, never forward a
-    /// cursor from one session to its replacement.
+    /// [`Link::on_session`] for a request whose every reply is a success.
     fn with_session<T>(
         &self,
         operation: Operation<'_>,
         caller: Caller<'_>,
         request: impl FnOnce(&Inner) -> Result<T, String>,
     ) -> Result<T, String> {
+        let (reply, generation) = self.on_session(operation, caller, request)?;
+        self.succeeded(generation);
+        Ok(reply)
+    }
+
+    /// Runs `request` on the live session; also returns the generation of that
+    /// session. Restart only before the operation. In particular, never forward
+    /// a cursor from one session to its replacement.
+    fn on_session<T>(
+        &self,
+        operation: Operation<'_>,
+        caller: Caller<'_>,
+        request: impl FnOnce(&Inner) -> Result<T, String>,
+    ) -> Result<(T, u32), String> {
         let (session, generation) = self.live_session(operation, caller)?;
-        request(&session).map_err(|err| {
+        let reply = request(&session).map_err(|err| {
             if !session.ended_during(&err) {
                 return err;
             }
@@ -999,7 +1025,8 @@ impl Link {
                  repeated, {next}",
                 self.label
             )
-        })
+        })?;
+        Ok((reply, generation))
     }
 
     /// The state lock. With a cancel flag the wait ends when the run is
@@ -1104,8 +1131,9 @@ impl Link {
         if let Some(launch) = &self.launch {
             self.approve_restart(launch, caller.approve)?;
         }
-        self.restarts.fetch_add(1, Ordering::SeqCst);
+        // This order: see `succeeded`.
         self.generation.fetch_add(1, Ordering::SeqCst);
+        self.restarts.fetch_add(1, Ordering::SeqCst);
         state.session.shut_down();
         let session = state
             .session
@@ -3963,7 +3991,88 @@ done"#;
             let ok = reg.call("mcp__h__echo", json!({})).unwrap();
             assert_eq!(ok, format!("s{}", renewal + 1));
         }
+        // End the last session too: its `DELETE` has no body, which this mock
+        // server does not expect.
+        reg.call("mcp__h__end", json!({})).unwrap_err();
         assert_eq!(count(&log, "initialize", ""), 2 + MAX_RESTARTS as usize);
+    }
+
+    /// The same for a server that offers no tools, only resources.
+    #[test]
+    #[cfg(feature = "mcp-http")]
+    fn successful_resource_calls_reset_the_restart_bound_too() {
+        use crate::mcp_http::tests::{mock_server, Reply};
+        // Every session serves one request and is expired at the next.
+        let requests = AtomicU32::new(0);
+        let (url, log) = mock_server(move |seen| {
+            let result = match seen.body["method"].as_str() {
+                Some("initialize") => json!({"capabilities": {"resources": {}}}),
+                Some("resources/list") if requests.fetch_add(1, Ordering::SeqCst) % 2 == 0 => {
+                    json!({"resources": []})
+                }
+                Some("resources/list") => return Reply("404 Not Found", vec![], String::new()),
+                _ => return Reply("202 Accepted", vec![], String::new()),
+            };
+            let headers = vec![
+                ("Content-Type", "application/json".to_string()),
+                ("Mcp-Session-Id", "s".to_string()),
+            ];
+            let body = json!({"jsonrpc": "2.0", "id": seen.body["id"], "result": result});
+            Reply("200 OK", headers, body.to_string())
+        });
+        let client = hosted_client(&url);
+        for _ in 0..=MAX_RESTARTS + 1 {
+            client.list_resources().unwrap();
+            client.list_resources().unwrap_err();
+        }
+        assert_eq!(count(&log, "initialize", ""), 2 + MAX_RESTARTS as usize);
+    }
+
+    /// A reply that arrives late from a replaced session does not hand out
+    /// new restarts once the limit is reached.
+    #[test]
+    #[cfg(feature = "mcp-http")]
+    fn a_late_success_from_an_old_session_does_not_reset_the_restart_bound() {
+        use crate::mcp_http::tests::{mock_server, Reply};
+        let release = Arc::new(AtomicBool::new(false));
+        let released = release.clone();
+        let (url, log) = mock_server(move |seen| {
+            let result = match seen.body["method"].as_str() {
+                Some("initialize") => json!({"protocolVersion": "2025-03-26"}),
+                Some("tools/list") => json!({"tools": [{"name": "slow"}, {"name": "end"}]}),
+                Some("tools/call") if seen.body["params"]["name"] == "end" => {
+                    return Reply("404 Not Found", vec![], String::new())
+                }
+                Some("tools/call") => {
+                    let deadline = Instant::now() + Duration::from_secs(20);
+                    while !released.load(Ordering::SeqCst) && Instant::now() < deadline {
+                        std::thread::sleep(Duration::from_millis(10));
+                    }
+                    json!({"content": []})
+                }
+                _ => return Reply("202 Accepted", vec![], String::new()),
+            };
+            let headers = vec![
+                ("Content-Type", "application/json".to_string()),
+                ("Mcp-Session-Id", "s".to_string()),
+            ];
+            let body = json!({"jsonrpc": "2.0", "id": seen.body["id"], "result": result});
+            Reply("200 OK", headers, body.to_string())
+        });
+        let client = hosted_client(&url);
+        let slow = {
+            let link = client.link.clone();
+            std::thread::spawn(move || link.call_tool("slow", json!({}), None))
+        };
+        wait_until_seen(&log, "slow");
+        for _ in 0..=MAX_RESTARTS {
+            client.link.call_tool("end", json!({}), None).unwrap_err();
+        }
+        release.store(true, Ordering::SeqCst);
+        slow.join().unwrap().unwrap();
+        let err = client.link.call_tool("end", json!({}), None).unwrap_err();
+        assert!(err.contains("it stays down"), "{err}");
+        assert_eq!(count(&log, "initialize", ""), 1 + MAX_RESTARTS as usize);
     }
 
     /// A tool result with `isError` is no success: the server stays bounded.
