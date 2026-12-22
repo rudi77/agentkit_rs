@@ -39,6 +39,30 @@ const STALE_AFTER: Duration = Duration::from_secs(30);
 const WAIT: Duration = Duration::from_secs(45);
 const POLL: Duration = Duration::from_millis(3);
 
+/// How long Windows may deny access to the lock file without a break before the
+/// denial counts as a real error, such as a directory without write permission.
+const DENIED_LIMIT: Duration = Duration::from_secs(2);
+
+/// Whether Windows only blocks the lock file for the moment. A deleted file that
+/// another process still has open (a waiter reads the PID) keeps its name until
+/// it is closed: access denied (5). A scanner may hold it: sharing violation (32).
+/// Other systems never report a lock in use this way.
+fn is_busy(e: &std::io::Error) -> bool {
+    cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32))
+}
+
+/// Deletes a lock file. Left behind, it would block every writer until
+/// [`STALE_AFTER`], so a file that is busy is tried again.
+fn remove_lock_file(path: &Path) {
+    let begin = Instant::now();
+    while let Err(e) = std::fs::remove_file(path) {
+        if !is_busy(&e) || begin.elapsed() >= DENIED_LIMIT {
+            return;
+        }
+        std::thread::sleep(POLL);
+    }
+}
+
 /// Macht Namen und Stempel innerhalb eines Prozesses eindeutig — zwei Stores
 /// im selben Prozess teilen sich die PID.
 static COUNTER: AtomicU64 = AtomicU64::new(0);
@@ -65,6 +89,7 @@ impl CommitLock {
         let path = root.join(LOCK_FILE);
         let deadline = Instant::now() + WAIT;
         let mut taken_over = false;
+        let mut denied_since: Option<Instant> = None;
         loop {
             match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(mut file) => {
@@ -79,8 +104,11 @@ impl CommitLock {
                     return Ok(lock);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if is_stale(&path) {
-                        taken_over |= take_over(&path);
+                    denied_since = None;
+                    // A takeover that failed is polled like a living lock: the
+                    // stale file may be busy or not removable at all.
+                    if is_stale(&path) && take_over(&path) {
+                        taken_over = true;
                         continue;
                     }
                     if Instant::now() >= deadline {
@@ -99,6 +127,13 @@ impl CommitLock {
                     }
                     std::thread::sleep(POLL);
                 }
+                Err(e) if is_busy(&e) => {
+                    let since = *denied_since.get_or_insert_with(Instant::now);
+                    if since.elapsed() >= DENIED_LIMIT {
+                        return Err(io_err(&path, e));
+                    }
+                    std::thread::sleep(POLL);
+                }
                 Err(e) => return Err(io_err(&path, e)),
             }
         }
@@ -107,7 +142,7 @@ impl CommitLock {
 
 impl Drop for CommitLock {
     fn drop(&mut self) {
-        let _ = std::fs::remove_file(&self.path);
+        remove_lock_file(&self.path);
     }
 }
 
@@ -163,7 +198,7 @@ fn take_over(path: &Path) -> bool {
     if !stale {
         let _ = std::fs::hard_link(&grave, path);
     }
-    let _ = std::fs::remove_file(&grave);
+    remove_lock_file(&grave);
     stale
 }
 
@@ -281,6 +316,58 @@ mod tests {
         let b = write_stamp(&root, 7).unwrap();
         assert_ne!(a, b);
         assert_eq!(read_stamp(&root), b);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Denies (or allows again) creating files in `dir`, for everyone.
+    #[cfg(windows)]
+    fn deny_new_files(dir: &Path, deny: bool) {
+        let rule: &[&str] = if deny {
+            &["/deny", "*S-1-1-0:(WD)"]
+        } else {
+            &["/remove:d", "*S-1-1-0"]
+        };
+        let done = std::process::Command::new("icacls")
+            .arg(dir)
+            .args(rule)
+            .stdout(std::process::Stdio::null())
+            .status()
+            .unwrap();
+        assert!(done.success());
+    }
+
+    /// Without write permission the real error comes soon, not after [`WAIT`].
+    #[cfg(windows)]
+    #[test]
+    fn a_read_only_directory_reports_access_denied_quickly() {
+        let root = temp_root("read_only");
+        deny_new_files(&root, true);
+        let begin = Instant::now();
+        let result = CommitLock::acquire(&root);
+        let waited = begin.elapsed();
+        deny_new_files(&root, false);
+
+        let error = result.err().expect("no lock").to_string();
+        assert!(error.contains("os error 5"), "{error}");
+        assert!(waited >= DENIED_LIMIT, "{waited:?}");
+        assert!(waited < WAIT / 3, "{waited:?}");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Windows denies access for a moment while a deleted lock file is still
+    /// open elsewhere. That is a lock about to be free, not an error.
+    #[cfg(windows)]
+    #[test]
+    fn a_short_denial_is_waited_out() {
+        let root = temp_root("short_denial");
+        deny_new_files(&root, true);
+        let waiter = {
+            let root = root.clone();
+            std::thread::spawn(move || CommitLock::acquire(&root).map(drop))
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        deny_new_files(&root, false);
+        waiter.join().unwrap().unwrap();
         std::fs::remove_dir_all(&root).ok();
     }
 }
