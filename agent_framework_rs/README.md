@@ -1869,6 +1869,12 @@ The request timeout covers time in the queue, the write and the reply.
 A request that times out while still queued is skipped. A write that has
 already started may finish after the caller times out.
 
+A stdio server does not get the Ctrl-C that stops the current turn: it runs in a process
+group of its own. When agentkit is killed or exits by force, the operating system ends the
+server too. Two exceptions: on Unix a process that left the group (`setsid`) lives on, and
+if the system refuses the tie (guard process or Job Object), the server starts without it
+and only sees the end of its stdin.
+
 When a stdio server exits or closes stdout, the next tool, resource or prompt
 request starts it again with the same command and a new handshake. The
 server's code may have changed since the start (an agent can

@@ -3639,15 +3639,9 @@ fn drain<R: std::io::Read + Send + 'static>(
 fn spawn_foreground(cmd: &mut Command) -> Result<(std::process::Child, Option<Lifeline>), String> {
     piped(cmd);
     #[cfg(windows)]
-    {
-        if let Ok((child, lifeline)) = spawn_tied(cmd) {
-            return Ok((child, Some(lifeline)));
-        }
-        // `spawn_tied` left its "start suspended" flag on the command.
-        std::os::windows::process::CommandExt::creation_flags(cmd, 0);
-    }
-    let child = cmd.spawn().map_err(|e| e.to_string())?;
-    Ok((child, None))
+    return crate::child_process::spawn_tied_if_possible(cmd);
+    #[cfg(not(windows))]
+    Ok((cmd.spawn().map_err(|e| e.to_string())?, None))
 }
 
 /// Ends a foreground command with its whole tree. `Err` if a part of the tree
