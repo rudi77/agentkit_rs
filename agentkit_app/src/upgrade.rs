@@ -204,6 +204,12 @@ pub(crate) fn latest_release_tag(net: &dyn Netz) -> Result<String, String> {
 pub trait Netz {
     fn text(&self, url: &str) -> Result<String, String>;
     fn bytes(&self, url: &str) -> Result<Vec<u8>, String>;
+
+    /// The URL that `url` finally redirects to. An adapter without support
+    /// for it keeps the default; callers then need another source.
+    fn final_url(&self, url: &str) -> Result<String, String> {
+        Err(format!("{url}: this adapter does not report redirects"))
+    }
 }
 
 /// Ergebnis von [`ziel_tag`]: entweder ist die laufende Version bereits die
@@ -776,18 +782,23 @@ impl Netz for UreqNetz {
     fn bytes(&self, url: &str) -> Result<Vec<u8>, String> {
         self.begrenzt_lesen(url)
     }
+
+    fn final_url(&self, url: &str) -> Result<String, String> {
+        // Only the address matters, so HEAD saves the page itself.
+        Ok(self.anfrage("HEAD", url)?.get_url().to_string())
+    }
 }
 
 #[cfg(feature = "upgrade")]
 impl UreqNetz {
     /// GitHub verlangt einen `User-Agent`; die API würde die Anfrage sonst
     /// ablehnen.
-    fn anfrage(&self, url: &str) -> Result<ureq::Response, String> {
+    fn anfrage(&self, method: &str, url: &str) -> Result<ureq::Response, String> {
         ureq::AgentBuilder::new()
             .timeout_connect(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(120))
             .build()
-            .get(url)
+            .request(method, url)
             .set(
                 "User-Agent",
                 &format!("agentkit/{}", env!("CARGO_PKG_VERSION")),
@@ -803,7 +814,7 @@ impl UreqNetz {
     fn begrenzt_lesen(&self, url: &str) -> Result<Vec<u8>, String> {
         use std::io::Read;
         let mut buf = Vec::new();
-        self.anfrage(url)?
+        self.anfrage("GET", url)?
             .into_reader()
             .take(MAX_GROESSE as u64 + 1)
             .read_to_end(&mut buf)
@@ -1565,6 +1576,35 @@ mod tests {
             .expect_err("no musl asset for linux/aarch64");
         assert!(err.contains("musl"), "{err}");
         std::fs::remove_dir_all(target.parent().unwrap()).ok();
+    }
+
+    /// The real adapter follows a redirect and reports where it ended.
+    #[cfg(feature = "upgrade")]
+    #[test]
+    fn final_url_is_the_redirect_target() {
+        use std::io::{BufRead, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", server.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let mut requests = Vec::new();
+            for reply in [
+                "HTTP/1.1 302 Found\r\nLocation: /tag/v1.2.3\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                "HTTP/1.1 200 OK\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            ] {
+                let (mut stream, _) = server.accept().unwrap();
+                let mut lines = std::io::BufReader::new(stream.try_clone().unwrap()).lines();
+                requests.push(lines.next().unwrap().unwrap());
+                while !lines.next().unwrap().unwrap().is_empty() {}
+                stream.write_all(reply.as_bytes()).unwrap();
+            }
+            requests
+        });
+        let url = UreqNetz.final_url(&format!("{base}/latest")).unwrap();
+        assert_eq!(url, format!("{base}/tag/v1.2.3"));
+        assert_eq!(
+            handle.join().unwrap(),
+            ["HEAD /latest HTTP/1.1", "HEAD /tag/v1.2.3 HTTP/1.1"]
+        );
     }
 
     // ------------------------------------------------------------ SHA256SUMS

@@ -89,8 +89,10 @@ for exit codes, variables and examples.
 ## Installing skills and plugins
 
 `agentkit skills install NAME` and `agentkit plugins install NAME` fetch a package
-from the latest stable release. Both named installs and `install --all` query
-the GitHub API once and use the returned tag for the package and `SHA256SUMS`.
+from the latest stable release. Both named installs and `install --all` read the
+release tag once from the redirect of the `releases/latest` page and use it for the
+package and `SHA256SUMS`. The rate limit of the GitHub API does not apply. agentkit
+asks the API only if the page does not answer.
 They require the default `upgrade` feature and a matching checksum entry.
 If verification fails, agentkit leaves existing installations untouched.
 Local directories and JSON packages work offline without this feature.
