@@ -579,3 +579,77 @@ fn a_metered_compaction_and_an_unmetered_stream_are_two_calls() {
     agent.run_cb("go", None, |ev: AgentEvent| count.observe(&ev));
     assert_eq!(count.calls(0), 2);
 }
+
+/// Answers every request with a long `Retry-After` and presses stop with it.
+/// The key is its own, so no other test waits for this window.
+struct RateLimited {
+    requests: std::sync::atomic::AtomicUsize,
+    stop: agentkit::Cancel,
+    /// Presses stop once the agent asks for the rate limit of the model.
+    stop_at_the_gate: bool,
+}
+
+impl RateLimited {
+    fn new(stop_at_the_gate: bool) -> Arc<Self> {
+        Arc::new(RateLimited {
+            requests: Default::default(),
+            stop: new_cancel(),
+            stop_at_the_gate,
+        })
+    }
+
+    /// One run: the requests sent, the calls counted, and the kinds of the
+    /// `model_call_skipped` and `error` events in order.
+    fn run(self: Arc<Self>) -> (usize, u64, Vec<&'static str>) {
+        let mut agent = Agent::builder(self.clone())
+            .strategy(Strategy::Plain)
+            .retry_backoff_ms(1)
+            .build();
+        let mut count = agentkit::ModelCallCount::default();
+        let mut order = Vec::new();
+        agent.run_cb("go", Some(&self.stop), |ev: AgentEvent| {
+            count.observe(&ev);
+            match &ev.data {
+                EventData::Structured { kind, .. } if kind == agentkit::MODEL_CALL_SKIPPED => {
+                    order.push("skipped")
+                }
+                EventData::Error { .. } => order.push("error"),
+                _ => {}
+            }
+        });
+        let requests = self.requests.load(std::sync::atomic::Ordering::SeqCst);
+        (requests, count.calls(0), order)
+    }
+}
+
+impl Llm for RateLimited {
+    fn complete(&self, _: &[Value], _: Option<&[Value]>) -> Result<Message, String> {
+        unreachable!()
+    }
+
+    fn stream(&self, _: &[Value], _: Option<&[Value]>) -> Result<ChunkStream, String> {
+        use std::sync::atomic::Ordering;
+        self.requests.fetch_add(1, Ordering::SeqCst);
+        self.stop.store(true, Ordering::SeqCst);
+        Err("HTTP 429 (Rate-Limit), Retry-After: 50s: busy".to_string())
+    }
+
+    fn rate_limit_key(&self) -> Option<String> {
+        if self.stop_at_the_gate {
+            self.stop.store(true, std::sync::atomic::Ordering::SeqCst);
+        }
+        Some("complete-usage-rate-limited".to_string())
+    }
+}
+
+/// #494: a stop in the pause after a request leaves one call. A stop while
+/// the first request still waits for the rate limit leaves none, and says so
+/// before the error ends the step.
+#[test]
+fn a_stop_while_waiting_for_the_rate_limit_is_no_model_call() {
+    assert_eq!(RateLimited::new(false).run(), (1, 1, vec!["error"]));
+
+    // The window of that reply is still open for the same model.
+    let waiting = RateLimited::new(true);
+    assert_eq!(waiting.run(), (0, 0, vec!["skipped", "error"]));
+}
