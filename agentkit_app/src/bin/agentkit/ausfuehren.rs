@@ -14,6 +14,7 @@ use agentkit::{new_cancel, Agent, AgentEvent, EventBus, EventData, TraceWriter, 
 use super::freigabe::{FREIGABE_LAEUFT, STDERR_ZEILE};
 use super::pipe::run_usage;
 use super::render::Renderer;
+use super::terminal::eprintln;
 use super::{Pal, CURRENT_CANCEL, INT_COUNT};
 
 // ------------------------------------------------------------------ Ausführen

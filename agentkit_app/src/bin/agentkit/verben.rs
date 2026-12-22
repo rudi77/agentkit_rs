@@ -9,7 +9,7 @@ use agentkit_app::packages::Kind;
 #[cfg(all(feature = "work", feature = "ctxman"))]
 use agentkit::{Agent, Llm, ToolRegistry};
 
-#[cfg(any(feature = "work", feature = "viz"))]
+#[cfg(any(feature = "viz", all(test, feature = "work")))]
 use super::args;
 
 #[cfg(feature = "work")]
@@ -27,7 +27,7 @@ use super::args::extract_frontend_flags;
 #[cfg(all(feature = "work", feature = "openai"))]
 use super::aufbau::wire_api_error;
 #[cfg(feature = "work")]
-use super::aufbau::{build_llm, provider_missing_error};
+use super::aufbau::{build_llm, work_provider_error};
 #[cfg(feature = "work")]
 use super::ausfuehren::open_trace;
 #[cfg(feature = "work")]
@@ -580,7 +580,14 @@ pub(super) fn run_work_cmd(rest: &[String]) -> std::io::Result<()> {
     // Work-Crate: die Abhängigkeitsrichtung ist einbahnig (`agentkit_work`
     // kennt `agentkit`, aber nicht `agentkit-graph` — CLAUDE.md), nur dieses
     // Crate kennt beide Bibliotheken und kann `FrontendTools` bauen.
-    let flags = extract_frontend_flags(&args::normalize_args(rest));
+    let flags = extract_frontend_flags(rest);
+    if let Some(option) = &flags.missing_value {
+        eprintln!(
+            "[ERROR] Missing value for '{option}' in 'agentkit work'. A value that starts with \
+             '-' needs the form '{option}=VALUE'."
+        );
+        std::process::exit(ExitCode::GeneralError.code());
+    }
     let work_argv = flags.rest;
     // Dasselbe Gedächtnis wie im normalen Lauf: Default-Ort im
     // Arbeitsverzeichnis, `--graph DIR` für einen anderen, `--no-graph` für
@@ -621,10 +628,10 @@ pub(super) fn run_work_cmd(rest: &[String]) -> std::io::Result<()> {
 
     // A named provider that is not set up aborts like the headless main CLI;
     // otherwise the automatic selection (e.g. Azure) would silently get the
-    // work. Errors go back as `Err`; `agentkit_work::cli` reports them and
+    // work. `auto` without any provider aborts too, instead of demo mode. Errors go back as `Err`; `agentkit_work::cli` reports them and
     // exits with `ContextError` before it opens the store.
     let llm_builder = |provider: &str, demo: bool| -> Result<Arc<dyn agentkit::Llm>, String> {
-        provider_missing_error(provider, demo)?;
+        work_provider_error(provider, demo)?;
         #[cfg(feature = "openai")]
         if !demo {
             wire_api_error(provider)?;
@@ -1273,6 +1280,48 @@ mod tests {
         assert_eq!(flags.rest, v(&["run"]));
         assert_eq!(flags.ctx_budget, None);
         assert_eq!(flags.system.as_deref(), Some("keep"));
+    }
+
+    /// The value of a work option is the user's text, also when it reads like
+    /// a frontend flag (#390).
+    #[cfg(feature = "work")]
+    #[test]
+    fn work_option_values_are_not_taken_for_frontend_flags() {
+        for argv in [
+            v(&["create", "--title=--no-graph", "--objective=--swarm"]),
+            v(&["create", "--title", "--no-graph", "--objective", "--ctx=x"]),
+            v(&["reject", "W-1", "-p", "demo", "--reason", "--swarm"]),
+            v(&["edit-item", "W-1", "--criterion=--trace=out"]),
+            v(&["run", "--", "--no-graph", "--graph=g"]),
+        ] {
+            let flags = extract_frontend_flags(&argv);
+            assert_eq!(flags.rest, argv);
+            assert!(!flags.no_graph, "{argv:?}");
+            assert_eq!(flags.swarm, None, "{argv:?}");
+            assert_eq!(flags.ctx, None, "{argv:?}");
+            assert_eq!(flags.trace_dir, None, "{argv:?}");
+            assert_eq!(flags.graph_dir, None, "{argv:?}");
+        }
+
+        // Around such values the frontend flags still count, in both forms.
+        let flags = extract_frontend_flags(&v(&[
+            "create",
+            "--no-swarm",
+            "--title=--no-graph",
+            "--graph=g",
+            "--objective",
+            "Text",
+            "--trace",
+            "out",
+        ]));
+        assert_eq!(
+            flags.rest,
+            v(&["create", "--title=--no-graph", "--objective", "Text"])
+        );
+        assert_eq!(flags.swarm, Some(false));
+        assert_eq!(flags.graph_dir.as_deref(), Some("g"));
+        assert_eq!(flags.trace_dir.as_deref(), Some("out"));
+        assert!(!flags.no_graph);
     }
 
     /// Der Befehl eines Plugins nennt sein Plugin, und `Args` übernimmt es —
