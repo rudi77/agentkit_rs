@@ -1338,9 +1338,101 @@ struct ActiveGitAttempt {
     /// branch and merged with it later, stays in the diff
     /// ([`item_diff_base`]).
     diff_base: String,
+    /// The [`crate::git::fingerprint`] of the worktree before the agent starts,
+    /// if it holds uncommitted work of an earlier attempt. `None` when there is
+    /// none, also when the worktree had to be created anew.
+    kept_work: Option<String>,
 }
 
+impl ActiveGitAttempt {
+    /// Records the state that the attempt finds: the rollback point and the
+    /// fingerprint of the uncommitted work it continues on.
+    fn start(&mut self) -> Result<(), WorkError> {
+        self.rollback_point =
+            crate::git::current_commit(&self.workspace).map_err(WorkError::Invalid)?;
+        self.kept_work = Some(fingerprint(&self.worktree)?);
+        Ok(())
+    }
+}
+
+/// The state of an item's worktree, see [`crate::git::fingerprint`].
+fn fingerprint(worktree: &std::path::Path) -> Result<String, WorkError> {
+    crate::git::fingerprint(worktree, &beside_worktree(worktree, "index"))
+        .map_err(WorkError::Invalid)
+}
+
+/// `<item>.<suffix>` next to the worktree of an item, for files of the runtime.
+fn beside_worktree(worktree: &std::path::Path, suffix: &str) -> std::path::PathBuf {
+    let mut name = worktree.as_os_str().to_owned();
+    name.push(".");
+    name.push(suffix);
+    name.into()
+}
+
+/// Writes down, before the agent starts, what an attempt after an uncommitted
+/// result found in the worktree. If the process dies, the recovery sees from it
+/// whether the agent changed anything ([`crashed_attempt_kept_work`]).
+fn note_kept_work(
+    worktree: &std::path::Path,
+    attempt_id: &AttemptId,
+    git: &GitAttemptCtx,
+) -> Result<(), WorkError> {
+    let kept = match git {
+        GitAttemptCtx::Active(a) => a.kept_work.as_deref(),
+        GitAttemptCtx::Inactive => None,
+    };
+    let path = beside_worktree(worktree, "kept");
+    let text = format!("{attempt_id}\n{}\n", kept.unwrap_or("-"));
+    std::fs::write(&path, text)
+        .map_err(|e| WorkError::Invalid(format!("cannot write '{}': {e}", path.display())))
+}
+
+/// Whether an attempt that died with its process left the uncommitted work of
+/// the attempt before it untouched. Without a note of this attempt
+/// ([`note_kept_work`]) its agent never started.
+pub(crate) fn crashed_attempt_kept_work(
+    store: &WorkStore,
+    item_id: &WorkItemId,
+    attempt_id: &AttemptId,
+) -> Result<bool, WorkError> {
+    let state = store.snapshot();
+    let Some(project) = state.project.as_ref().filter(|p| p.git_isolation) else {
+        return Ok(false);
+    };
+    let worktree = item_worktree(store, &project.workspace, item_id);
+    if !last_attempt_left_uncommitted_work(&state, item_id) || !worktree.join(".git").exists() {
+        return Ok(false);
+    }
+    let note = std::fs::read_to_string(beside_worktree(&worktree, "kept")).unwrap_or_default();
+    match note.trim_end().split_once('\n') {
+        Some((id, found)) if id == attempt_id => {
+            Ok(found != "-" && fingerprint(&worktree)? == found)
+        }
+        _ => crate::git::has_uncommitted_work(&worktree.to_string_lossy())
+            .map_err(WorkError::Invalid),
+    }
+}
+
+/// Added to the reason of an attempt that left the uncommitted work of an
+/// earlier one untouched.
+pub(crate) const WORK_KEPT: &str = "The uncommitted result of an earlier attempt stays in the \
+                                    worktree, and the next attempt continues on it.";
+
 impl GitAttemptCtx {
+    /// Whether the worktree still holds exactly the uncommitted work of an
+    /// earlier attempt that this one found. Then there is nothing to roll back,
+    /// and Git has no copy of what a rollback would delete.
+    fn work_is_untouched(&self) -> Result<bool, WorkError> {
+        match self {
+            GitAttemptCtx::Active(ActiveGitAttempt {
+                worktree,
+                kept_work: Some(found),
+                ..
+            }) => Ok(&fingerprint(worktree)? == found),
+            _ => Ok(false),
+        }
+    }
+
     /// Prepare a clean worktree for an attempt. Persistent projects mark
     /// new branches with their store directory so cleanup can identify them.
     ///
@@ -1350,8 +1442,10 @@ impl GitAttemptCtx {
     /// attempts left; repeating the merges is harmless. The tip after the
     /// merges is the rollback point of every attempt.
     ///
-    /// The inner error indicates a conflict between predecessors. It fails
-    /// the attempt with `FailureKind::MergeConflict` and removes the worktree.
+    /// The inner error indicates a conflict between predecessors, with its
+    /// message. It fails the attempt with `FailureKind::MergeConflict` and
+    /// removes the worktree, unless that holds uncommitted work of an earlier
+    /// attempt: then the context stays active, and the work is kept.
     fn prepare(
         state: &WorkState,
         item: &WorkItem,
@@ -1359,7 +1453,7 @@ impl GitAttemptCtx {
         base_revision: Option<&str>,
         workspace: &str,
         store: &WorkStore,
-    ) -> Result<Result<Self, String>, WorkError> {
+    ) -> Result<Result<Self, (String, Self)>, WorkError> {
         let project_git_isolation = state.project.as_ref().is_some_and(|p| p.git_isolation);
         if !project_git_isolation || !item.kind.writes_workspace() {
             return Ok(Ok(GitAttemptCtx::Inactive));
@@ -1404,7 +1498,10 @@ impl GitAttemptCtx {
             branch,
             rollback_point: String::new(),
             diff_base: start_point.to_string(),
+            kept_work: None,
         };
+        let holds_work = continues_uncommitted
+            && crate::git::has_uncommitted_work(&active.workspace).map_err(WorkError::Invalid)?;
         let dependencies = dependency_branches(state, item, project_id);
         for (dep_id, dep_branch) in &dependencies {
             // Ein Vorgänger ohne Branch (z. B. aus einem Lauf, der ihn nie
@@ -1419,15 +1516,22 @@ impl GitAttemptCtx {
                     let files = crate::git::conflicted_files(&active.workspace).unwrap_or_default();
                     let branch = active.branch.clone();
                     crate::git::abort_merge(&active.workspace).map_err(WorkError::Invalid)?;
-                    GitAttemptCtx::Active(active)
-                        .release()
-                        .map_err(WorkError::Invalid)?;
-                    return Ok(Err(format!(
+                    let git = if holds_work {
+                        active.start()?;
+                        GitAttemptCtx::Active(active)
+                    } else {
+                        GitAttemptCtx::Active(active)
+                            .release()
+                            .map_err(WorkError::Invalid)?;
+                        GitAttemptCtx::Inactive
+                    };
+                    let message = format!(
                         "Merge-Konflikt beim Übernehmen des Vorgängers '{dep_id}' ({dep_branch}) \
                          in '{branch}': {}. Die Vorgänger dieses Items widersprechen sich in \
                          diesen Dateien — das kann nur von Hand aufgelöst werden.",
                         files.join(", ")
-                    )));
+                    );
+                    return Ok(Err((message, git)));
                 }
                 Err(e) => {
                     return Err(invalid(
@@ -1437,8 +1541,12 @@ impl GitAttemptCtx {
                 }
             }
         }
-        active.rollback_point =
-            crate::git::current_commit(&active.workspace).map_err(WorkError::Invalid)?;
+        if holds_work {
+            active.start()?;
+        } else {
+            active.rollback_point =
+                crate::git::current_commit(&active.workspace).map_err(WorkError::Invalid)?;
+        }
         if !dependencies.is_empty() {
             let mut bases = vec![start_point.to_string()];
             for (_, dep_branch) in &dependencies {
@@ -1461,6 +1569,27 @@ impl GitAttemptCtx {
             GitAttemptCtx::Active(a) => Some(&a.branch),
             GitAttemptCtx::Inactive => None,
         }
+    }
+
+    /// The commit the attempt's worktree is on. `None` when `Inactive`.
+    fn tip(&self) -> Result<Option<String>, WorkError> {
+        match self {
+            GitAttemptCtx::Active(a) => crate::git::current_commit(&a.workspace)
+                .map(Some)
+                .map_err(WorkError::Invalid),
+            GitAttemptCtx::Inactive => Ok(None),
+        }
+    }
+
+    /// The problem when the item branch no longer contains `tip`, the result
+    /// of an earlier [`Self::tip`]; else `None`.
+    fn lost_commit(&self, tip: Option<&str>) -> Result<Option<String>, WorkError> {
+        let (GitAttemptCtx::Active(a), Some(tip)) = (self, tip) else {
+            return Ok(None);
+        };
+        let kept = crate::git::branch_contains(&a.repo_workspace, &a.branch, tip)
+            .map_err(WorkError::Invalid)?;
+        Ok((!kept).then(|| format!("commit '{tip}' is no longer in branch '{}'", a.branch)))
     }
 
     /// Workspace des Agenten im Worktree — `None` ohne Git-Isolation, dann
@@ -1917,10 +2046,10 @@ fn execute_attempt(
         store,
     )? {
         Ok(git) => git,
-        Err(reason) => {
+        Err((reason, git)) => {
             return Ok(ExecutedAttempt {
                 pkg,
-                git: GitAttemptCtx::Inactive,
+                git,
                 result: AttemptResult::MergeConflict(reason),
                 steps: 0,
                 tool_calls: 0,
@@ -1928,6 +2057,11 @@ fn execute_attempt(
             });
         }
     };
+
+    if git.is_active() && last_attempt_left_uncommitted_work(&snapshot, item_id) {
+        let worktree = item_worktree(store, &cfg.workspace, item_id);
+        note_kept_work(&worktree, attempt_id, &git)?;
+    }
 
     let artifacts_dir = attempt_artifacts_dir(store, cfg, git.workspace().is_some());
     // Unter Git-Isolation arbeitet der Agent im Worktree seines Items. Die
@@ -2367,7 +2501,11 @@ fn record_attempt(
             | AttemptOutcome::Released
             | AttemptOutcome::CommitFailed { .. }
     );
-    if !retry_expected {
+    // Without attempts left, kept work still waits for the operator, who can
+    // grant more of them.
+    let holds_work =
+        matches!(outcome, AttemptOutcome::FailedExhausted) && git.work_is_untouched()?;
+    if !retry_expected && !holds_work {
         if let Err(e) = git.release() {
             on_progress(WorkProgress::Note(format!(
                 "Item '{item_id}': Worktree nicht entfernbar ({e}) — er bleibt liegen und kann \
@@ -2621,15 +2759,35 @@ fn run_sync_checks(
     let (gateway, repo_workspace) = (cfg.graph.as_ref(), cfg.workspace.as_str());
     let policy = &pkg.item.verification_policy;
     let mut passed: Vec<(&'static str, Option<String>)> = Vec::new();
+    // Read before the first check: it covers the commits of earlier attempts,
+    // which `delivery::check` does not know about.
+    let tip = meta.git.tip()?;
     for check in policy.sync_checks() {
         // No check starts once the run was stopped, the first one included:
         // it would have side effects and no verdict.
         let outcome = if meta.stop.is_set() {
-            CheckOutcome::Interrupted
+            Ok(CheckOutcome::Interrupted)
         } else {
-            run_sync_check(store, &meta, &summary, check, pkg, executor, on_progress)?
+            run_sync_check(store, &meta, &summary, check, pkg, executor, on_progress)
         };
-        match outcome {
+        // A lost commit counts more than the answer of the check: a rejection,
+        // a stop or an error would lead to a retry on the shortened branch,
+        // where nothing shows the loss any more.
+        if !matches!(outcome, Ok(CheckOutcome::Passed { .. })) {
+            if let Some(problem) = meta.git.lost_commit(tip.as_deref())? {
+                let answer = match outcome {
+                    Ok(CheckOutcome::Rejected { by, reason }) => format!("{by}: {reason}"),
+                    Err(e) => format!("the check could not run: {e}"),
+                    Ok(_) => "the check was interrupted".to_string(),
+                };
+                return record_commit_failure(
+                    store,
+                    &meta,
+                    format!("the attempt did not pass its verification ({answer}), and {problem}."),
+                );
+            }
+        }
+        match outcome? {
             CheckOutcome::Passed { by, note } => passed.push((by, note)),
             CheckOutcome::Rejected { by, reason } => {
                 return record_verification_rejected(
@@ -2669,6 +2827,13 @@ fn run_sync_checks(
     if let Delivery::Missing(problem) =
         crate::delivery::check(store, repo_workspace, &meta.item_id, &meta.attempt_id)?
     {
+        return record_commit_failure(
+            store,
+            &meta,
+            format!("the attempt passed its verification, but {problem}."),
+        );
+    }
+    if let Some(problem) = meta.git.lost_commit(tip.as_deref())? {
         return record_commit_failure(
             store,
             &meta,
@@ -3372,11 +3537,10 @@ fn last_meaningful_line(stdout: &[u8], stderr: &[u8]) -> String {
     agentkit::one_line(&line, 200)
 }
 
-/// Journalt einen fachlich gescheiterten Versuch (`AttemptFinished` +
-/// `WorkItemFailed`) und gibt das Item für einen weiteren Versuch frei, wenn
-/// `max_attempts` das noch erlaubt — sonst bleibt es `Failed`, und der
-/// Scheduler zählt es (und alles, was von ihm abhängt) als endgültig
-/// blockiert (`state::blocked_by`).
+/// Journals a failed attempt (`AttemptFinished` + `WorkItemFailed`) and releases
+/// the item for another attempt while `max_attempts` allows it. Otherwise it
+/// stays `Failed`, and the scheduler counts it, and all that depends on it, as
+/// blocked for good (`state::blocked_by`).
 fn record_failure(
     store: &Arc<WorkStore>,
     meta: AttemptOutcomeMeta<'_>,
@@ -3384,6 +3548,7 @@ fn record_failure(
     message: String,
     on_progress: &mut dyn FnMut(WorkProgress),
 ) -> Result<AttemptOutcome, WorkError> {
+    let (kind, message, keep) = outcome_for_kept_work(meta.git, kind, message)?;
     store.submit(WorkEvent::AttemptFinished {
         attempt: meta.attempt_id.clone(),
         status: AttemptStatus::Failed,
@@ -3396,11 +3561,12 @@ fn record_failure(
         tool_calls: meta.tool_calls,
         at_ms: meta.at_ms,
     })?;
-    // Rollback aus §19: ein gescheiterter Versuch darf den nächsten nicht
-    // vergiften — verwerfen statt aufheben, die Diagnose steht ohnehin im
-    // gerade journalten `Failure` und in den bereits abgelegten Artefakten,
-    // nicht im Arbeitsbaum.
-    meta.git.discard()?;
+    // Rollback (§19): a failed attempt must not poison the next one. Discarded
+    // rather than kept, because the diagnosis is in the `Failure` just journaled
+    // and in the stored artifacts, not in the working tree.
+    if !keep {
+        meta.git.discard()?;
+    }
     // `finish_failed_attempt` (siehe dort) ist der gemeinsame Kern mit
     // `recovery::recover_matching`s nachgeholtem Fehlschlag (Befund 2 des
     // Code-Reviews) — dieselbe "ist `max_attempts` erschöpft?"-Entscheidung
@@ -3487,18 +3653,38 @@ fn finish_commit_failure(
     Ok(())
 }
 
-/// Journalt einen durch Abbruch unterbrochenen Versuch über die gemeinsame
-/// [`crate::recovery::interrupt_attempt`] — dieselbe Journalfolge
-/// (`AttemptFinished` `Interrupted` + `WorkItemReleased`) wie
-/// `recovery::recover_matching` bei einem abgelaufenen Lease. Kein fachlicher
-/// Fehlversuch, zählt NICHT gegen `max_attempts`; die Regel dafür existiert
-/// dank der gemeinsamen Funktion nur noch an einer Stelle im Code.
+/// Kind and message for an attempt that delivered nothing, and whether its
+/// worktree has to stay. If it left the uncommitted work of an earlier attempt
+/// untouched, that work stays and the kind is `CommitFailure`, by which the next
+/// attempt knows to continue on it.
+fn outcome_for_kept_work(
+    git: &GitAttemptCtx,
+    kind: FailureKind,
+    message: String,
+) -> Result<(FailureKind, String, bool), WorkError> {
+    Ok(if git.work_is_untouched()? {
+        let message = format!("{}. {WORK_KEPT}", message.trim_end_matches('.'));
+        (FailureKind::CommitFailure, message, true)
+    } else {
+        (kind, message, false)
+    })
+}
+
+/// Journals an interrupted attempt through the shared
+/// [`crate::recovery::interrupt_attempt`], the same journal sequence as for an
+/// expired lease in `recovery::recover_matching`. It is no failed attempt and
+/// does NOT count against `max_attempts`.
+///
+/// Its changes are rolled back like those of a failed attempt, except for
+/// untouched work of an earlier one ([`outcome_for_kept_work`]).
 fn record_interrupted(
     store: &Arc<WorkStore>,
     meta: AttemptOutcomeMeta<'_>,
     reason: &str,
     on_progress: &mut dyn FnMut(WorkProgress),
 ) -> Result<(), WorkError> {
+    let (kind, failure_message, keep) =
+        outcome_for_kept_work(meta.git, FailureKind::Interrupted, reason.to_string())?;
     crate::recovery::interrupt_attempt(
         store,
         crate::recovery::InterruptedAttempt {
@@ -3506,19 +3692,20 @@ fn record_interrupted(
             attempt_id: &meta.attempt_id,
             steps: meta.steps,
             tool_calls: meta.tool_calls,
-            failure_message: reason.to_string(),
-            release_reason: "Versuch abgebrochen — Item für einen neuen Versuch freigegeben"
+            kind,
+            failure_message,
+            release_reason: "attempt interrupted; the item is released for a new attempt"
                 .to_string(),
             at_ms: meta.at_ms,
         },
     )?;
-    // Derselbe Rollback wie bei einem regulären Fehlschlag (§19) — ein
-    // unterbrochener Versuch soll den nächsten genauso wenig vergiften.
-    meta.git.discard()?;
+    if !keep {
+        meta.git.discard()?;
+    }
     on_progress(WorkProgress::ItemDone {
         item: meta.item_id,
         ok: false,
-        summary: "abgebrochen".to_string(),
+        summary: "interrupted".to_string(),
     });
     Ok(())
 }
