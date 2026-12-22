@@ -55,6 +55,7 @@ pub(super) fn run_mcp_serve(
             });
         agentkit::Skills::new(dirs)
     });
+    start::resolve_swarm(&mut args);
     resolve_graph(&mut args, false);
     let args = Arc::new(args);
     apply_hooks_flag(&args);
@@ -182,8 +183,9 @@ pub(super) fn run_acp(rest: &[String], command: Option<&serde_json::Value>) -> s
         return Ok(());
     }
 
-    let args = start::args_aus_argv(&rest, command);
+    let mut args = start::args_aus_argv(&rest, command);
     reject_image_flag(&args);
+    start::resolve_swarm(&mut args);
     // Erst prüfen, dann bauen: ein Server ohne Wurzel oder Port soll nicht
     // erst MCP-Server starten.
     let netz = listen.map(|addr| {

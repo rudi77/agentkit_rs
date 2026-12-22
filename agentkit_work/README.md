@@ -39,6 +39,15 @@ agentkit work cancel graceful-swarm-shutdown      # Lauf endgültig abbrechen
 agentkit work migrate graceful-swarm-shutdown     # upgrade a journal of an older format
 ```
 
+An option whose value is missing or starts with a dash (`--format --dry-run`) stops every
+subcommand with exit 1 before it opens the project. A value that really starts with a dash needs
+the form `--title=--no-graph`. An empty value is refused too, except for free text such as
+`--reason`, and so is a value for a switch (`--dry-run=x`). The same dash rule holds for the
+options `agentkit` itself takes (`--trace --dry-run`); only `--system` accepts any next argument as
+its text. A value always reaches the work CLI: `agentkit` takes its own flags
+(`--no-graph`, `--swarm`, `--trace`, …) only from the places where an option can stand, and never
+after `--`.
+
 When [model fallback](../agent_framework_rs/docs/USER_MANUAL.md#3-llm-zugang-einrichten)
 is configured, `work run` and `work resume` show each switch on stderr with
 the work item ID if you pass `--steps`. Traces record switches even when
@@ -65,6 +74,10 @@ Ablage, komplett unter dem Workspace:
     work.jsonl.pre-migrate-<unix-ms>.bak   only after 'work migrate': the journal before it
     artifacts/W-3/A-7/…         Ergebnisse der Versuche
 ```
+
+A project ID is a directory name below the work root, never a path. Every subcommand accepts only
+the form `create` assigns (lowercase ASCII letters and digits, joined by single dashes) and refuses
+anything else, for example `../x` or an absolute path, with exit 1.
 
 Der Versuch (`A-7`) steckt mit im Pfad, nicht nur das Item (`W-3`): so kollidiert ein
 Wiederholungsversuch nie mit der Datei seines Vorgängers (Retry ist ein Kernfeature dieser
@@ -397,14 +410,13 @@ Zusammenfassung des Versuchs (also im Journal) und als Hinweis auf stderr. Der D
 Trait-Methode lehnt ab: ein Executor ohne eigene Freigabe winkt nichts durch. Items aus einem
 Journal von vor dieser Änderung gelten als vom Bediener angelegt.
 
-**Journal und Sperre sind für den Item-Agenten gesperrt.** Beide liegen im Workspace, in dem der
-Agent schreiben darf. `agentkit work run` hängt deshalb `work.jsonl` und `work.lock` fest an die
-`protect_paths` jedes Item-Agenten — als bloße Dateinamen, damit die Sperre unabhängig von der
-Schreibweise des Pfades greift. Das hält `write_file`/`edit_file` zuverlässig ab. `run_shell`
-deckt die Sperre des Kerns nur heuristisch ab (Umleitungen, `sed -i`, `cp`/`mv`), und für Pfade
-unter einem Punkt-Verzeichnis wie `.agentkit/` greift diese Heuristik derzeit gar nicht; ein
-`rm` oder `git clean` erkennt sie nie. Zusätzlich lehnt `Journal::open` ein Ereignis ab, dessen
-`seq` nicht hinter seinem Vorgänger liegt — eine solche Zeile hat nicht der Store geschrieben.
+**Journal and lock are write-protected for the item agent.** Both lie in the workspace the agent
+may write to. `agentkit work run` therefore always adds `work.jsonl` and `work.lock` to the
+`protect_paths` of every item agent, as bare file names. The core compares them with the resolved
+path, whatever its spelling, so `write_file`/`edit_file` are kept off reliably. For `run_shell` the
+core's check is only a heuristic (redirections, `sed -i`, `cp`/`mv`, also below a dot directory such
+as `.agentkit/`); it never recognises an `rm` or `git clean`. In addition `Journal::open` rejects an
+event whose `seq` does not come after its predecessor: the store did not write such a line.
 
 **Eine Submission sticht den Sentinel.** Hat der Versuch `work_submit` gerufen, wertet der Runner
 die Submission aus; `"(abgebrochen)"`/`"(keine Antwort)"`/`"(max_steps erreicht)"` entscheiden
@@ -1310,12 +1322,15 @@ script:
   it would have, and `work status` shows how. A runner killed without cleanup leaves `work.control`
   next to its stale `work.lock`, and `pause`/`cancel` cannot tell that from a live runner (there
   is no reliable cross-platform "is this PID alive" check, see `--force`): they report the request
-  with exit 0, and their message says what to do if the process is gone. A running
-  automated verification command is ended with its child processes and gets no verdict, whatever its
-  exit code. After a pause or Ctrl-C the item waits, and the next `work run` releases it for a new
-  attempt without counting the stopped one; after a cancel it is canceled for good. The stop switch
-  does not interrupt a shell approval prompt: in a run without `-y` it waits for its answer in the
-  run's own terminal.
+  with exit 0, and their message says what to do if the process is gone.
+- **Pending approvals.** In a run without `-y`, stopping the run with `work pause`, `work cancel`
+  or Ctrl-C dismisses an unanswered shell prompt and prevents the command from running. If the
+  prompt was for a verification command set by an agent, the runner interrupts the attempt so
+  the item cannot complete without its check.
+- **Running verification commands.** A stop ends the command and its child processes. The runner
+  records no verdict, regardless of the exit code. After a pause or Ctrl-C the item waits until
+  the next `work run` releases it for a new attempt. The stopped attempt does not count against
+  `max_attempts`. A cancel permanently cancels the item.
 
 ## Journal format and migration (#303)
 
@@ -1409,13 +1424,15 @@ exec agentkit work run "$id" -y --provider openai </dev/null
   `work budget` later).
 - **The budget is not a hard time limit.** When `--max-wall-time` runs out, running attempts are
   stopped like with Ctrl-C: at the next step or output chunk of the agent. A model call that hangs
-  without any output, or an approval prompt, only ends by itself. `--max-steps` bounds the steps of
-  one attempt, not the length of a single call. Keep a generous time limit at the scheduler as a
-  backstop; each recipe below shows one.
-- **Name the provider.** Pass `--provider <name>` (or set `AGENTKIT_PROVIDER`). With the default
-  `auto`, an account without keys silently falls back to demo mode: scripted answers, no real
-  model, and an item can still end up completed. Only a named provider that is not set up stops
-  the run with exit code `3`.
+  without any output can still delay shutdown. `--max-steps` limits how many steps an attempt
+  can take. A single call can still take arbitrarily long, so set a generous time limit in the
+  scheduler as a backstop. Each recipe below shows one.
+- **Name the provider.** Pass `--provider <name>` (or set `AGENTKIT_PROVIDER`). The default `auto`
+  takes the first provider that is set up, so another key in the account can change which one works.
+  A named provider that is not set up, and `auto` without any provider, stop the run with exit code
+  `3`. Demo mode (scripted answers, no real model) runs only when it is chosen: with `--demo` or
+  with `demo` as the provider, from `--provider`, `AGENTKIT_PROVIDER` (also in the `.env` of the
+  workspace) or `"provider"` in the user configuration. Check these before an unattended run.
 - **Working directory = the workspace.** The project lives under `<workspace>/.agentkit/work/<id>/`
   and `work run` looks for it relative to the working directory (or `-w <workspace>`). A `.env` is
   read from the working directory too.
@@ -1450,7 +1467,7 @@ For the same reason there is no separate exit code for "locked". Exit codes of `
 |---|---|
 | `0` | the run is finished: every item reached an end state and at least one work item completed |
 | `1` | anything else: blocked, budget used up, waiting for `work approve`, stopped with SIGINT, project locked, unknown `--provider` value, other errors |
-| `3` | the provider named with `--provider` or `AGENTKIT_PROVIDER` is not set up (checked before the project is touched; not raised with `auto`, see "Name the provider") |
+| `3` | the provider named with `--provider` or `AGENTKIT_PROVIDER` is not set up, or `auto` finds none (checked before the project is touched, see "Name the provider") |
 | `130` | a second SIGINT ended the process without cleanup; `work.lock` stays behind |
 
 A scheduler that alerts on a non-zero exit therefore also alerts when a run waits for a person,

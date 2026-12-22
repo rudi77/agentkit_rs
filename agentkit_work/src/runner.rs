@@ -30,7 +30,7 @@ use crate::error::WorkError;
 use crate::event::{WorkEvent, AUTOMATED_TESTS_BY, COMPOSITE_BY, PEER_REVIEW_BY};
 use crate::executor::{
     artifact_path_below, parse_peer_verdict, AgentExecutor, AgentWorkPackage, PeerReviewRequest,
-    PeerVerdict,
+    PeerVerdict, APPROVAL_STOPPED,
 };
 use crate::graph::GraphGateway;
 use crate::model::{
@@ -2444,21 +2444,31 @@ fn record_success(
     // damit im Journal, nicht nur auf stderr. The same holds for every
     // command inside a `Composite`: one refused command skips the whole
     // verification, as for a single `AutomatedTests`.
-    let skipped = if store.snapshot().is_agent_added(&meta.item_id) {
+    let refused = if store.snapshot().is_agent_added(&meta.item_id) {
         policy.sync_checks().iter().find_map(|check| match check {
             VerificationPolicy::AutomatedTests { command } => {
-                executor.approve_verify_command(command).err().map(|grund| {
-                    format!(
-                        "Prüfkommando '{command}' NICHT ausgeführt ({grund}) — Item ohne \
-                         maschinelle Prüfung abgeschlossen."
-                    )
-                })
+                let refusal = executor.approve_verify_command(command).err();
+                refusal.map(|reason| (command, reason))
             }
             _ => None,
         })
     } else {
         None
     };
+    // A stop ends a waiting approval as a refusal. That is not the operator's
+    // answer, so the item must not close without its verification: the attempt
+    // counts as interrupted and costs none.
+    if matches!(&refused, Some((_, reason)) if reason == APPROVAL_STOPPED) {
+        let reason = meta.stop.reason();
+        record_interrupted(store, meta, reason, on_progress)?;
+        return Ok(AttemptOutcome::Interrupted);
+    }
+    let skipped = refused.map(|(command, reason)| {
+        format!(
+            "Prüfkommando '{command}' NICHT ausgeführt ({reason}) — Item ohne \
+             maschinelle Prüfung abgeschlossen."
+        )
+    });
     let policy = match &skipped {
         Some(note) => {
             summary.push_str("\n\n");

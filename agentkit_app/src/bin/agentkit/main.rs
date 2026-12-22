@@ -47,6 +47,7 @@ mod repl;
 mod server;
 mod sitzung;
 mod start;
+mod terminal;
 mod verben;
 
 use args::{meta_option_pos, Args};
@@ -62,6 +63,7 @@ use render::{MarkdownStream, Renderer};
 use repl::{banner, repl, ReplCtx};
 use server::{run_acp, run_mcp_serve};
 use sitzung::{chosen_session, load_session, resolve_session};
+use terminal::{eprintln, println};
 use verben::{
     emit_pdf_text, resolve_command, run_checkpoints_cmd, run_config_cmd, run_graph_cmd,
     run_packages_cmd, run_upgrade_cmd, run_viz_cmd, run_work_cmd, run_workspace_cmd,
@@ -263,6 +265,7 @@ fn main() -> std::io::Result<()> {
     if args.quiet {
         silence_stderr();
     }
+    start::resolve_swarm(&mut args);
     // Die Vertrauensfrage zu einem fremden Projekt-Graphen stellt nur, wer
     // einen Menschen vor sich hat und dessen stdin nicht als Eingabe braucht.
     let graph_fragbar = !args.quiet
@@ -721,7 +724,7 @@ fn launch_tui(args: &Args) -> std::io::Result<()> {
             prompt_commands,
             fact_listener: graph_fakten,
             on_exit: graph_ende,
-            extra_tools: extras.build(),
+            extra_tools: extras.build_with_swarm_limits(args.swarm_limits.clone()),
             session: args.session.clone(),
             // Demo mode builds no file tools; the TUI then ignores the directory.
             undo_dir: aufbau::undo_dir(args),
