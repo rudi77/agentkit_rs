@@ -713,6 +713,46 @@ pub(crate) fn has_uncommitted_work(workspace: &str) -> Result<bool, String> {
     Ok(!out.is_empty())
 }
 
+/// Identifies the state of the worktree at `root`: branch, commit and every file
+/// that [`commit_all`] would record. Two equal values mean that nothing in it
+/// changed. The tree is built in a copy of the index at `temp_index`, so the
+/// index and the refs stay as they are.
+pub(crate) fn fingerprint(root: &Path, temp_index: &Path) -> Result<String, String> {
+    let context = "cannot read the state of the worktree";
+    let io = |e: std::io::Error| format!("{context}: {e}");
+    let workspace = root.to_string_lossy();
+    let branch = current_branch(&workspace)?;
+    let head = current_commit(&workspace)?;
+    let index = require_success(
+        run(&workspace, &["rev-parse", "--git-path", "index"])?,
+        context,
+    )?;
+    let index = root.join(index);
+    std::fs::copy(&index, temp_index).map_err(io)?;
+    let with_copy = |args: &[&str]| {
+        let output = agentkit::git_command()
+            .args(args)
+            .current_dir(root)
+            .env("GIT_INDEX_FILE", temp_index)
+            .output()
+            .map_err(io)?;
+        require_success(output, context)
+    };
+    // Git re-reads a file that is as new as the index. The copy must not look
+    // newer than the original, or a change right after it would go unnoticed.
+    let tree = std::fs::metadata(&index)
+        .and_then(|meta| meta.modified())
+        .and_then(|time| {
+            let copy = std::fs::File::options().write(true).open(temp_index)?;
+            copy.set_modified(time)
+        })
+        .map_err(io)
+        .and_then(|()| with_copy(&["add", "-A", "--", ".", ":(exclude,glob)**/.agentkit/**"]))
+        .and_then(|_| with_copy(&["write-tree"]));
+    let _ = std::fs::remove_file(temp_index);
+    Ok(format!("{branch} {head} {}", tree?))
+}
+
 /// The oldest commit on the first-parent line of `HEAD` that is not contained
 /// in any of `bases` and does not merge one of them. `None`: `HEAD` adds no
 /// commit of its own. A merge of something else is the item's own work, for

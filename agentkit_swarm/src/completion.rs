@@ -323,11 +323,11 @@ fn message_seq(id: &str) -> u64 {
 
 /// The loop of the completion actor.
 ///
-/// `cutoff` is set when there is no time left for the vote window. It holds
-/// the sequence number of the last message that existed at that moment: the
-/// loop still takes those messages from its mailbox, ignores every later one
-/// (a withdrawal as well as an approval), completes the swarm if a proposal
-/// has its quorum, and ends either way.
+/// `cutoff` is set when the swarm ends before the vote window does (a usage,
+/// message or idle limit). It holds the sequence number of the last message
+/// that existed at that moment: the loop still takes those messages from its
+/// mailbox, ignores every later one (a withdrawal as well as an approval),
+/// completes the swarm if a proposal has its quorum, and ends either way.
 pub(crate) fn completion_loop_until(
     rx: Receiver<SwarmMessage>,
     setup: CompletionSetup,

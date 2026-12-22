@@ -193,7 +193,7 @@ impl WorkItemStatus {
 /// legt es SELBST an, wenn Git-Isolation an ist und alle anderen Items eines
 /// Laufs terminal sind — nie das Modell (`work_add_item` lehnt diesen Wert
 /// ab, siehe `tools::register_work_tools`) und nie eine `--items`-Datei
-/// (siehe `cli::load_items_file`). Es mergt die Item-Branches deterministisch
+/// (siehe `cli::create::plan_items_file`). Es mergt die Item-Branches deterministisch
 /// in den Ausgangsbranch (§31: „Deterministische Runtime, agentische
 /// Problemlösung" — ein Merge ist Mechanik, keine fachliche Entscheidung).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

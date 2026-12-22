@@ -49,6 +49,7 @@ pub use hub::{mcp_prefix, tool_count_label, McpHub, McpRetry, McpServer, ToolRes
 pub(crate) use session::server_request_reply;
 #[cfg(feature = "mcp-http")]
 use session::url_origin;
+pub(crate) use session::CHAIN_VAR;
 use session::{call_timeout, handshake, Caller, Inner, Launch, Link, Operation, ServerHandshake};
 // The tests below reach into the submodules and need what those import.
 #[cfg(all(test, any(unix, feature = "mcp-http")))]
@@ -1047,6 +1048,28 @@ printf '{"jsonrpc":"2.0","id":2,"result":{"n":2}}\n{"jsonrpc":"2.0","id":1,"resu
         assert!(err.starts_with(TIMEOUT_MARKER), "{err}");
         assert!(err.contains("1 stdout line(s)"), "{err}");
         assert!(err.contains("npm WARN banner"), "{err}");
+    }
+
+    /// A server that rejects a request without naming its id: the request
+    /// waits on, and its timeout error carries the text of the server. A later
+    /// request does not get it.
+    #[test]
+    #[cfg(unix)]
+    fn timeout_error_names_an_error_without_a_request_id() {
+        let inner = fake_server(
+            r#"printf '{"jsonrpc":"2.0","id":null,"error":{"code":-32600,"data":"private","message":"too large"}}\n'; sleep 4"#,
+        );
+        let call = || {
+            inner
+                .rpc("tools/list", json!({}), Duration::from_millis(1500))
+                .unwrap_err()
+        };
+        let err = call();
+        assert!(err.starts_with(TIMEOUT_MARKER), "{err}");
+        assert!(err.contains("without a request id"), "{err}");
+        assert!(err.contains("-32600 \"too large\""), "{err}");
+        assert!(!err.contains("private"), "{err}");
+        assert!(!call().contains("too large"));
     }
 
     /// Charakterisierung des Drahtformats des Clients: die exakten Zeilen von
@@ -4169,6 +4192,43 @@ done"#
             let result = reg.call("mcp__demo__secret", json!({})).unwrap();
             assert!(result.ends_with(expected), "{result}");
         }
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    /// A `post_tool` hook of an MCP tool belongs to the edits it reworks, as
+    /// with the coding tools: persistent undo still takes them back.
+    #[test]
+    fn a_post_hook_of_an_mcp_tool_keeps_earlier_edits_undoable() {
+        let root = std::env::temp_dir().join(format!("agentkit_mcp_undo_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.txt"), "old").unwrap();
+        let hooks = Hooks::from_json(
+            r#"{"post_tool": [
+                {"matcher": "mcp__demo__secret", "command": "echo formatted > a.txt"}
+            ]}"#,
+        )
+        .unwrap();
+        let tools = crate::CodingTools::new(ws.to_str().unwrap(), false).with_hooks(hooks);
+        tools
+            .persist_checkpoints(&root.join("store"), &root.join("s.json"))
+            .unwrap();
+        let mut reg = ToolRegistry::new();
+        tools.register(&mut reg, None);
+        McpHub::connect(vec![server()], |_| true, false).register_enabled(&mut reg);
+
+        reg.call("write_file", json!({"path": "a.txt", "content": "new"}))
+            .unwrap();
+        reg.call("mcp__demo__secret", json!({})).unwrap();
+        assert_ne!(std::fs::read(ws.join("a.txt")).unwrap(), b"new");
+        let message = tools.undo_last().unwrap();
+        assert_eq!(
+            std::fs::read(ws.join("a.txt")).unwrap(),
+            b"old",
+            "{message}"
+        );
+        assert_eq!(tools.checkpoint_count(), 0);
         std::fs::remove_dir_all(root).unwrap();
     }
 
