@@ -103,7 +103,7 @@ pub(super) fn run_mcp_serve(
             };
             let (_, final_, hard_error, _, _) = run_task(
                 agent,
-                (&task, Default::default()),
+                (&task, Default::default(), Box::new(|| {})),
                 &mut renderer,
                 None,
                 agentkit::strategy::TurnSource::Model(delegate_args.run_strategy),
