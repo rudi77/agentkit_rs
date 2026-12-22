@@ -265,12 +265,12 @@ Der Host steuert, wann GC läuft — `render` liefert die Empfehlung (`recommend
 
 1. **Clean-Page-Eviction:** refetchable Segmente jenseits ihrer Kind-TTL → evicted, ohne
    Blob-Write (die Quelle liegt außerhalb; `origin` bleibt im Audit-Trail).
-2. **Externalisierung:** nicht-refetchable Live-Segmente mit `tokens >
-   externalize_threshold_tokens` und Kind-Eignung → Inhalt in den Blob Store, im Context
-   bleiben Summary + `expand_context_ref`-Hinweis. Bei gekoppelten Units nur das
-   `tool_result` — der `tool_call` bleibt live. Die Token-Basis des Segments ist danach
-   die **Summary** (nicht mehr der Original-Content) — sonst würde die Watermark durch
-   Externalisierung nie sinken.
+2. **Externalization:** live segments that are not refetchable, have `tokens >
+   externalize_threshold_tokens` and a suitable kind → the content moves to the blob store;
+   the summary and the `expand_context_ref` hint stay in the context. In coupled units only
+   the `tool_result` moves, the `tool_call` stays live. From then on the segment is charged
+   for the **summary plus the hint** (no longer for the original content); otherwise
+   externalization would never lower the watermark.
 3. **TTL-Eviction auf Unit-Ebene:** Units, deren definierte TTLs alle überschritten sind →
    evicted (beide Segmente). Pinned/Static blockiert die ganze Unit.
 
@@ -405,8 +405,8 @@ Files written before the field existed read as version 0 and load unchanged; a s
 with a newer version than the build knows is rejected with `CtxmanError::Snapshot`.
 
 Evicted and compacted segments keep their content (I3), so the snapshot grows with the
-whole history, while the rendered request is held near the budget (reference hints of
-externalized segments are not charged). Measured over a 500-turn session: about 4.5 KB
+whole history, while the budget bounds the text of the segments in the rendered request (JSON
+structure, the built-in tool and message separators come on top). Measured over a 500-turn session: about 4.5 KB
 of snapshot per turn, two thirds of it content no render reads again (hosts may still
 show it, for example agentkit's segment previews). Numbers and the open retention
 question: README section "Long sessions: render cost and snapshot growth".

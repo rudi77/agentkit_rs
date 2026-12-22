@@ -354,6 +354,37 @@ pub fn url_for_display(url: &str) -> String {
     format!("{}{}{}", p.scheme, p.host_port, p.path)
 }
 
+/// What a provider's rate limit applies to: scheme, host, port, path, query
+/// and model. Credentials in the authority and the API version (a path segment
+/// such as `v1`, or `api-version` in the query) do not make it another one.
+#[cfg(feature = "openai")]
+pub(crate) fn rate_limit_key(url: &str, model: &str) -> String {
+    let parts = split_url(url);
+    let is_version = |segment: &&str| {
+        segment
+            .strip_prefix('v')
+            .is_some_and(|rest| rest.starts_with(|c: char| c.is_ascii_digit()))
+    };
+    let path: Vec<&str> = parts.path.split('/').filter(|s| !is_version(s)).collect();
+    let url = url.split('#').next().unwrap_or(url);
+    let query = url.split_once('?').map_or("", |(_, query)| query);
+    let query: Vec<&str> = query
+        .split('&')
+        .filter(|pair| {
+            let name = pair.split('=').next().unwrap_or("");
+            !name.is_empty() && !name.eq_ignore_ascii_case("api-version")
+        })
+        .collect();
+    serde_json::json!([
+        parts.scheme.to_ascii_lowercase(),
+        parts.host_port.to_ascii_lowercase(),
+        path,
+        query,
+        model
+    ])
+    .to_string()
+}
+
 /// Zeigt die URL auf diesen Rechner (`localhost`, `127.0.0.1`, `::1`)?
 fn ist_lokal(url: &str) -> bool {
     let parts = split_url(url);
@@ -540,12 +571,29 @@ pub fn shell_programm(command: &str) -> &str {
     command.split_whitespace().next().unwrap_or("")
 }
 
-/// Die ersten Wörter ALLER Teilbefehle einer Kette (`cd x && cargo build` ->
-/// `cd`, `cargo`), ohne Duplikate — das, was „immer erlauben" sich merkt.
+/// The name an approval rule knows a part of `command` by: its first word.
+/// `web_fetch` is the tool, whose approval asks with the command
+/// `web_fetch <url>`. A shell program of that name becomes `shell:web_fetch`,
+/// so allowing one never allows the other.
+fn rule_name(command: &str, part: &str) -> String {
+    let program = shell_programm(part);
+    let other_tool = || {
+        crate::ApprovalRequest::for_command(command)
+            .is_some_and(|request| request.tool != "web_fetch")
+    };
+    if program == "web_fetch" && other_tool() {
+        return "shell:web_fetch".to_string();
+    }
+    program.to_string()
+}
+
+/// The rule names of ALL parts of a chain (`cd x && cargo build` -> `cd`,
+/// `cargo`), without duplicates: what "always allow" remembers. Call it on the
+/// thread of the approval callback (see [`crate::ApprovalRequest`]).
 pub fn shell_programme(command: &str) -> Vec<String> {
     let mut out: Vec<String> = Vec::new();
     for teil in crate::coding::segmente(command) {
-        let prog = shell_programm(&teil).to_string();
+        let prog = rule_name(command, &teil);
         if !out.contains(&prog) {
             out.push(prog);
         }
@@ -561,7 +609,7 @@ pub fn shell_programme(command: &str) -> Vec<String> {
 /// gefragt (siehe [`crate::coding::freigabe_segmente`]).
 pub fn ohne_rueckfrage(command: &str, erlaubt: impl Fn(&str) -> bool) -> bool {
     crate::coding::freigabe_segmente(command)
-        .is_some_and(|teile| teile.iter().all(|t| erlaubt(shell_programm(t))))
+        .is_some_and(|teile| teile.iter().all(|t| erlaubt(&rule_name(command, t))))
 }
 
 /// Zerlegt einen kommagetrennten `AGENTKIT_ALLOW`-Wert in Programmnamen

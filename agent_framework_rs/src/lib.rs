@@ -36,6 +36,7 @@ pub mod acp;
 pub mod agent;
 pub mod app;
 mod background;
+mod child_process;
 pub mod cli;
 pub mod coding;
 pub mod config;
@@ -110,8 +111,9 @@ pub use planning::{Plan, PlanningOutput, PlanningStep, Step};
 #[cfg(feature = "pdf")]
 pub use coding::extract_pdf_text;
 pub use coding::{
-    coding_system, purge_checkpoints, purge_workspace_checkpoints, without_nested_instructions,
-    ApproveFn, CodingTools, Guardrails, CODING_TOKEN_BUDGET, HELPER_TOKEN_BUDGET, READ_ONLY_TOOLS,
+    coding_system, git_command, purge_checkpoints, purge_workspace_checkpoints,
+    without_nested_instructions, ApprovalRequest, ApproveFn, CodingTools, Guardrails,
+    CODING_TOKEN_BUDGET, HELPER_TOKEN_BUDGET, READ_ONLY_TOOLS,
 };
 
 // Skills
@@ -149,10 +151,11 @@ pub use config::{
 
 // Events
 pub use events::{
-    connect_retry_line, model_fallback_line, AgentEvent, EventBus, EventData, BACKGROUND_RESULT,
-    CANCELLED, CONNECT_RETRY, CONTEXT_SNAPSHOT, CTX_EVENTS, DONE, ERROR, FINAL, MODEL_FALLBACK,
-    PLAN, PLANNING, RUN_MANIFEST, RUN_OUTCOME, STEP, STRUCTURED, TEXT_DELTA, THINKING_DELTA,
-    TOKEN_USAGE, TOOL_CALL, TOOL_RESULT, USER_MESSAGE,
+    connect_retry_line, model_fallback_line, AgentEvent, EventBus, EventData, ModelCallCount,
+    BACKGROUND_RESULT, CANCELLED, CONNECT_RETRY, CONTEXT_SNAPSHOT, CTX_EVENTS, DONE, ERROR, FINAL,
+    MODEL_CALL, MODEL_CALL_SKIPPED, MODEL_FALLBACK, PLAN, PLANNING, RUN_MANIFEST, RUN_OUTCOME,
+    STEP, STRUCTURED, TEXT_DELTA, THINKING_DELTA, TOKEN_USAGE, TOOL_CALL, TOOL_RESULT,
+    USER_MESSAGE,
 };
 
 // Trace — der Ereignisstrom eines Laufs als NDJSON (`--trace DIR`)

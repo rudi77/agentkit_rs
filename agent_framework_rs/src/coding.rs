@@ -11,9 +11,11 @@
 //! and declarations with the optional `repo_map`.
 
 use crate::agent::{stopped, Cancel, RunHandle};
-use crate::hooks::Hooks;
+use crate::child_process::kill_tree;
+use crate::hooks::{Hooks, PostObserver};
 use crate::tools::{ToolEffect, ToolRegistry};
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::{Arc, Mutex, RwLock};
@@ -31,8 +33,9 @@ pub(crate) use checkpoint_store::take_deferred_warnings;
 pub(crate) use checkpoint_store::warn_user;
 pub use checkpoint_store::{purge_checkpoints, purge_workspace_checkpoints, sweep_orphans};
 use checkpoint_store::{CheckpointStore, Fingerprint};
-use git_visible::{git_visible, GitVisible, Visibility};
-pub(crate) use shells::lifeline::{spawn_tied, Lifeline};
+use git_visible::{fold_case, git_visible, GitVisible, Visibility};
+// Public for crates that run commands of their own (agentkit_work).
+pub use crate::child_process::{spawn_tied, Lifeline};
 use shells::BackgroundShells;
 
 /// Switches `web_fetch` on for a run: `1` or `true` (see
@@ -305,6 +308,20 @@ struct UndoStack {
     entries: Vec<Checkpoint>,
     /// `None` = in memory only (the default).
     store: Option<CheckpointStore>,
+    /// How many entries were trimmed so far. Added to an index it gives a
+    /// position that trimming does not shift.
+    trimmed: usize,
+    /// Rises with every undo: positions noted before it are void.
+    epoch: usize,
+}
+
+/// What [`CodingTools::note_unchanged_files`] saw.
+struct NotedFiles {
+    epoch: usize,
+    /// The position after the newest entry at that time.
+    end: usize,
+    /// Position of the entry, its file, the content of the file.
+    files: Vec<(usize, PathBuf, Fingerprint)>,
 }
 
 impl UndoStack {
@@ -318,13 +335,20 @@ impl UndoStack {
 
     fn trim(&mut self) {
         let dropped = trim_checkpoints(&mut self.entries);
+        self.trimmed += dropped;
         if let Some(store) = &mut self.store {
             store.drop_oldest(dropped);
         }
     }
 
+    /// The position the next entry will get.
+    fn end(&self) -> usize {
+        self.trimmed + self.entries.len()
+    }
+
     fn pop(&mut self) -> Option<Checkpoint> {
         let cp = self.entries.pop()?;
+        self.epoch += 1;
         if let Some(store) = &mut self.store {
             store.drop_newest();
         }
@@ -349,14 +373,75 @@ pub struct Checkpoint {
     /// Pfad wie vom Modell angegeben (für die Anzeige).
     pub pfad: String,
     pub vorher: Vorzustand,
-    /// The file as the edit left it, recorded only while the stack is kept on
-    /// disk. `/undo` then refuses when the file changed since (in another
+    /// The file as the edit and its `post_tool` hooks left it, recorded only
+    /// while the stack is kept on disk. `/undo` then refuses when the file changed since (in another
     /// session, by hand) instead of overwriting work it never saw.
     pub(crate) nachher: Option<Fingerprint>,
 }
 
-/// Approve-Callback für `run_shell`: bekommt den Befehl, gibt `true` zum Ausführen.
+/// Approval callback for `run_shell`: gets the command, returns `true` to run
+/// it. Other tools ask with a command of their own (`web_fetch <url>`); which
+/// tool asks tells [`ApprovalRequest::for_command`], never the command itself.
+/// Whoever calls the callback does so through [`ApprovalRequest::ask`].
 pub type ApproveFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// Which tool an approval is for, and what it is about to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalRequest {
+    /// The asking tool: `run_shell`, `shell_start` or `web_fetch`; also
+    /// `mcp_server` (starting a server again) and `work_check` (the check
+    /// command of a work item).
+    pub tool: &'static str,
+    /// What the tool acts on: the command, or the URL as it is fetched.
+    pub text: String,
+}
+
+thread_local! {
+    /// The running approval: its command and its request.
+    static APPROVAL_REQUEST: std::cell::RefCell<Option<(String, ApprovalRequest)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+impl ApprovalRequest {
+    pub fn new(tool: &'static str, text: &str) -> Self {
+        ApprovalRequest {
+            tool,
+            text: text.to_string(),
+        }
+    }
+
+    /// The request an [`ApproveFn`] is asked about with `command`; `None`
+    /// when nobody named the tool behind exactly this command. A callback
+    /// that asks about something else on its own thus never gets the request
+    /// it runs for.
+    ///
+    /// Kept beside the callback instead of in its signature, so it also gets
+    /// through callbacks that wrap another one. Bound to the calling thread:
+    /// a callback that asks on another thread reads it before it hands over.
+    pub fn for_command(command: &str) -> Option<ApprovalRequest> {
+        APPROVAL_REQUEST.with(|r| {
+            r.borrow()
+                .as_ref()
+                .filter(|(asked, _)| asked == command)
+                .map(|(_, request)| request.clone())
+        })
+    }
+
+    /// Calls `approve` with `command` as the question about this request.
+    /// May be nested: the outer request is back when this one is answered.
+    pub fn ask(self, approve: &ApproveFn, command: &str) -> bool {
+        /// Puts the outer request back, also when the callback panics.
+        struct Restore(Option<(String, ApprovalRequest)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                APPROVAL_REQUEST.with(|r| *r.borrow_mut() = self.0.take());
+            }
+        }
+        let request = Some((command.to_string(), self));
+        let _outer = Restore(APPROVAL_REQUEST.with(|r| r.replace(request)));
+        approve(command)
+    }
+}
 
 /// Leitplanken für `run_shell` — aus dem Frontmatter der Projekt-Instruktionen
 /// (`AGENTS.md`, siehe [`crate::load_project_instructions`]).
@@ -547,6 +632,13 @@ pub struct CodingTools {
     /// Schwarm-Mitglied, Work-Item-Agent — registriert seine Tools mit
     /// denselben Hooks.
     hooks: Arc<Hooks>,
+    /// Bound to every registry built by [`CodingTools::register`], so the
+    /// MCP restarts of this agent, its sub-agents and swarm members ask this
+    /// agent's approval, not that of another agent on the same hub.
+    mcp_restart_approval: Option<ApproveFn>,
+    /// See [`CodingTools::on_mcp_tool_result`]. Bound to the registries like
+    /// the approval and shared by all clones.
+    mcp_result_listener: crate::mcp::AgentListener,
     /// Language servers for diagnostics after `write_file`/`edit_file`
     /// ([`crate::lsp`]), shared by all clones like `shells`: one server
     /// process per language for the whole session. `None` = off.
@@ -614,6 +706,8 @@ impl CodingTools {
             read_roots: Arc::new(Vec::new()),
             add_dirs: Arc::new(RwLock::new(Vec::new())),
             hooks: Arc::new(Hooks::default()),
+            mcp_restart_approval: None,
+            mcp_result_listener: Default::default(),
             lsp: None,
             shells: Arc::new(Mutex::new(BackgroundShells::default())),
             background_shells: false,
@@ -658,6 +752,32 @@ impl CodingTools {
     /// VOR `register()` aufrufen.
     pub fn with_hooks(mut self, hooks: Hooks) -> Self {
         self.hooks = Arc::new(hooks);
+        self
+    }
+
+    /// Sets the approval for MCP restarts (see the field). Call it BEFORE
+    /// `register()`, like [`Self::with_hooks`].
+    pub(crate) fn with_mcp_restart_approval(mut self, approve: ApproveFn) -> Self {
+        self.mcp_restart_approval = Some(approve);
+        self
+    }
+
+    /// Reports every successful MCP tool result of this agent, its sub-agents
+    /// and its swarm members to `listener`, whichever other agents share the
+    /// hub. For [`crate::ExtraTools`] closures: works for all MCP tools that
+    /// the [`crate::McpHub`] adds to a registry after this call, also when
+    /// [`Self::register`] filled that registry before. Tools a caller adds
+    /// with [`crate::MCPClient::register`] are not reported. A later call
+    /// replaces the listener.
+    pub fn on_mcp_tool_result(&self, listener: crate::ToolResultListener) {
+        *self.mcp_result_listener.lock().unwrap() = Some(listener);
+    }
+
+    /// Leaves the listener of [`Self::on_mcp_tool_result`], for helpers whose
+    /// results are recorded another way. Registries of the returned instance
+    /// report to a listener set on it, else to the hub's.
+    pub fn without_mcp_result_listener(mut self) -> Self {
+        self.mcp_result_listener = Default::default();
         self
     }
 
@@ -800,12 +920,16 @@ impl CodingTools {
             return None;
         }
         let cmd = command.replace('\\', "/");
-        // Pfad-artige Tokens einsammeln (auch aus Anführungszeichen heraus).
+        // Collect path-like tokens (also from inside quotes). Each counts with
+        // and without its leading `./`, `../` or `/`: only the full spelling
+        // names an absolute path and appears after a redirection, only the
+        // short one is right after a `cd` into a subdirectory.
         let kandidaten: Vec<String> = cmd
             .split(|c: char| c.is_whitespace() || "'\"()<>|;,".contains(c))
             .filter(|t| t.contains('/') || t.contains('.'))
-            .map(|t| t.trim_matches(|c| c == '.' || c == '/').to_string())
+            .map(|t| t.trim_end_matches(['.', '/']))
             .filter(|t| !t.is_empty())
+            .flat_map(|t| [t.trim_start_matches(['.', '/']).to_string(), t.to_string()])
             .collect();
         for kandidat in kandidaten {
             if self.ist_geschuetzt(&kandidat).is_none() {
@@ -816,6 +940,8 @@ impl CodingTools {
             if !self.safe(&kandidat).map(|p| p.exists()).unwrap_or(false) {
                 continue;
             }
+            // Quotes around the target do not change it: `> "./work.lock"`.
+            let plain = cmd.replace(['"', '\''], "");
             let quoted = regex_lite_escape(&kandidat);
             // 1) Umleitung/Kopie/In-Place-Edit MIT diesem Pfad als Ziel.
             let ziel_marker = [
@@ -826,10 +952,16 @@ impl CodingTools {
                 format!("tee {quoted}"),
                 format!("tee -a {quoted}"),
             ];
-            if ziel_marker.iter().any(|m| cmd.contains(m.as_str())) {
+            if ziel_marker.iter().any(|m| plain.contains(m.as_str())) {
                 return Some(kandidat);
             }
-            if (cmd.contains("sed -i") || cmd.contains("cp ") || cmd.contains("mv "))
+            // An absolute path that `cp` only reads from is no target.
+            let copies_from = Path::new(&kandidat).has_root()
+                && !cmd.contains("sed -i")
+                && !cmd.contains("mv ")
+                && !ends_a_command(&plain, &kandidat);
+            if !copies_from
+                && (cmd.contains("sed -i") || cmd.contains("cp ") || cmd.contains("mv "))
                 && cmd.contains(&kandidat)
                 && cmd.rfind(&kandidat) > cmd.find("sed -i").or(cmd.find("cp ")).or(cmd.find("mv "))
             {
@@ -856,22 +988,53 @@ impl CodingTools {
         None
     }
 
-    /// Ist dieser Pfad gesperrt? Vergleich auf dem workspace-relativen Pfad mit
-    /// `/` als Trenner, damit dieselben Muster unter Windows und Linux passen.
+    /// Is this path protected? Compared on the workspace-relative path with `/`
+    /// as separator, so the same patterns fit on Windows and Linux. The path is
+    /// normalised like in [`Self::safe`] first, because the model's spelling
+    /// (`sub/../work.jsonl`, an absolute path) does not change which file it
+    /// writes; nor does the case where the file system ignores it. An existing
+    /// file also counts under its real path, because a write follows links.
     ///
-    /// Gematcht wird mit [`glob_match`] — derselbe Matcher, den `glob_files`
-    /// benutzt. Ein Muster ohne `/` gilt zusätzlich für den bloßen Dateinamen,
-    /// sonst müsste man `**/test_*.py` schreiben, wo `test_*.py` gemeint ist.
+    /// Matched with [`glob_match`], the matcher of `glob_files`. A pattern
+    /// without `/` also applies to the bare file name; otherwise one would have
+    /// to write `**/test_*.py` where `test_*.py` is meant. A pattern that leaves
+    /// the workspace (absolute or `../`) is resolved like the path.
     fn ist_geschuetzt(&self, path: &str) -> Option<String> {
         if self.protected.is_empty() {
             return None;
         }
-        let rel = path.replace('\\', "/");
-        let rel = rel.trim_start_matches("./");
-        let name = rel.rsplit('/').next().unwrap_or(rel);
+        let ws = &self.inner.workspace;
+        // `\` separates only on Windows; elsewhere it is part of a name.
+        let text = |p: &Path| {
+            let text = p.to_string_lossy();
+            fold_case(&if cfg!(windows) {
+                text.replace('\\', "/")
+            } else {
+                text.into_owned()
+            })
+        };
+        let written = normalize(&ws.join(path));
+        let real = kanonisch(&written);
+        let targets = [Some(written), real].into_iter().flatten().map(|target| {
+            let rel = target.strip_prefix(ws).map_or_else(|_| text(&target), text);
+            (
+                without_windows_aliases(&rel),
+                without_windows_aliases(&text(&target)),
+            )
+        });
+        let targets: Vec<(String, String)> = targets.collect();
         self.protected
             .iter()
-            .find(|m| glob_match(m, rel) || (!m.contains('/') && glob_match(m, name)))
+            .find(|pattern| {
+                let m = fold_case(pattern);
+                let full_pattern = text(&normalize(&ws.join(pattern)));
+                targets.iter().any(|(rel, full)| {
+                    let name = rel.rsplit('/').next().unwrap_or(rel);
+                    glob_match(&m, rel)
+                        || (!m.contains('/') && glob_match(&m, name))
+                        || glob_match(&full_pattern, full)
+                })
+            })
             .cloned()
     }
 
@@ -986,7 +1149,7 @@ impl CodingTools {
         let git = if include_ignored || root.is_file() {
             None
         } else {
-            git_visible(root, cancel.as_ref())
+            git_visible(self, root, cancel.as_ref())
         };
         walk_files(root, cancel.as_ref(), git.as_ref())
     }
@@ -1000,7 +1163,7 @@ impl CodingTools {
         path: &str,
         whole_file: bool,
         budget: usize,
-        seen: &Mutex<std::collections::HashSet<PathBuf>>,
+        seen: &nested_instructions::Seen,
     ) -> Option<String> {
         let target = kanonisch(&self.safe_read(path).ok()?)?;
         let dir = if target.is_dir() {
@@ -1009,25 +1172,9 @@ impl CodingTools {
             target.parent()?.to_path_buf()
         };
         let own = whole_file.then_some(target.as_path());
-        nested_instructions::note(&self.inner.workspace, &dir, own, budget, seen)
-    }
-
-    /// The nested-instructions note a write to `path` has to wait for, or
-    /// `None`. The target may not exist yet: its nearest existing directory
-    /// counts.
-    fn nested_instructions_before_write(
-        &self,
-        path: &str,
-        seen: &Mutex<std::collections::HashSet<PathBuf>>,
-    ) -> Option<String> {
-        let dir = nested_instructions::existing_dir(&self.safe_write(path).ok()?)?;
-        nested_instructions::note(
-            &self.inner.workspace,
-            &dir,
-            None,
-            nested_instructions::NOTE_LIMIT,
-            seen,
-        )
+        seen.lock()
+            .ok()?
+            .note(&self.inner.workspace, &dir, own, budget)
     }
 
     pub fn list_files(&self, path: &str) -> Result<String, String> {
@@ -1505,13 +1652,16 @@ impl CodingTools {
         Ok(self.with_diagnostics(done, &p, path, &edited))
     }
 
-    /// Führt ein **read-only** git-Kommando im Workspace aus. Gemeinsame Basis der
-    /// `git_*`-Tools: die Argumente werden strukturiert übergeben (nie als Shell-String
-    /// interpretiert), Refs/Pfade, die wie Optionen aussehen (`-…`), werden abgelehnt —
-    /// damit kann das Modell keine schreibenden git-Optionen einschleusen. Kein
-    /// Approval nötig, weil nur lesende Subkommandos aufgerufen werden. Fehler (z. B.
-    /// kein git-Repo, unbekannter Ref) kommen als weiches `ERROR: …`-Ergebnis zurück,
-    /// damit das Modell sich selbst korrigieren kann.
+    /// Runs a **read-only** git command in the workspace. Common base of the
+    /// `git_*` tools: arguments are passed structured (never interpreted as a
+    /// shell string), and refs/paths that look like options (`-…`) are refused,
+    /// so the model cannot smuggle in a writing git option. No approval is
+    /// needed, because only reading subcommands are called and
+    /// [`hardened_git`] plus [`Self::repository_filters_off`] keep the
+    /// repository's own configuration from starting anything. With `--sandbox`
+    /// the child has the same write limit as `run_shell`. Errors (no repository,
+    /// unknown ref) come back as a soft `ERROR: …` result, so the model can
+    /// correct itself.
     fn git(&self, dir: &str, args: &[&str]) -> Result<String, String> {
         // `dir`: optionales Unterverzeichnis (Sandbox-geprüft) — das Repo liegt nicht
         // immer im Workspace-Root (z. B. /app/repo bei Workspace /app).
@@ -1523,9 +1673,18 @@ impl CodingTools {
                 Err(e) => return Ok(format!("ERROR: {e}")),
             }
         };
-        let mut cmd = hardened_git(&repo);
-        cmd.args(args);
+        if in_bare_repository(&repo) {
+            return Ok(
+                "ERROR: no work tree here (a bare repository or a Git directory).".to_string(),
+            );
+        }
         let cancel = self.run.cancel();
+        let filters_off = match self.repository_filters_off(&repo, cancel.as_ref())? {
+            Ok(overrides) => overrides,
+            Err(result) => return Ok(result),
+        };
+        let mut cmd = self.git_child(&repo)?;
+        cmd.args(filters_off).args(args);
         match run_with_timeout(cmd, GIT_TIMEOUT_SECS, cancel.as_ref()) {
             Ok(RunOutcome::Done(out)) => {
                 if out.status.success() {
@@ -1544,10 +1703,58 @@ impl CodingTools {
                     ))
                 }
             }
-            Ok(RunOutcome::Timeout) => Ok("ERROR: git-Timeout nach 30s.".to_string()),
+            Ok(RunOutcome::Timeout) => Ok("ERROR: git timed out after 30s.".to_string()),
             Ok(RunOutcome::Cancelled) => Ok(CANCELLED_RESULT.to_string()),
-            Err(e) => Ok(format!("ERROR: git nicht ausführbar: {e}")),
+            Err(e) => Ok(format!("ERROR: git failed: {e}")),
         }
+    }
+
+    /// The one way to a git child that runs without approval: [`hardened_git`]
+    /// under the write limit of `--sandbox`. The check of the configuration and
+    /// the call it clears both come from here, so they see the same one.
+    pub(crate) fn git_child(&self, repo: &Path) -> Result<Command, String> {
+        let mut cmd = hardened_git(repo);
+        self.sandbox_shell(&mut cmd)?;
+        Ok(cmd)
+    }
+
+    /// `-c` overrides that switch off every content filter driver the
+    /// repository's own configuration defines. Drivers that only the user's or
+    /// the system's configuration defines (e.g. Git LFS) keep working.
+    ///
+    /// Driver names are free text, so they have to be listed first. Fails
+    /// closed: when the list is not available (`--show-scope` needs Git 2.26)
+    /// or a name cannot be overridden, the inner `Err` carries the tool result
+    /// and the actual command must not run.
+    fn repository_filters_off(
+        &self,
+        repo: &Path,
+        cancel: Option<&Cancel>,
+    ) -> Result<Result<Vec<String>, String>, String> {
+        let mut cmd = self.git_child(repo)?;
+        cmd.args(["config", "--show-scope", "--name-only", "-z"])
+            .args(["--get-regexp", r"^filter\."]);
+        let out = match run_with_timeout(cmd, GIT_TIMEOUT_SECS, cancel) {
+            Ok(RunOutcome::Done(out)) => out,
+            Ok(RunOutcome::Timeout) => {
+                return Ok(Err("ERROR: git timed out after 30s.".to_string()))
+            }
+            Ok(RunOutcome::Cancelled) => return Ok(Err(CANCELLED_RESULT.to_string())),
+            Err(e) => return Ok(Err(format!("ERROR: git failed: {e}"))),
+        };
+        Ok(match out.status.code() {
+            // Exit 1: no such key.
+            Some(1) => Ok(Vec::new()),
+            Some(0) if !output_was_cut(&out.stdout) => filter_overrides(&out.stdout),
+            _ => Err(format!(
+                "ERROR: the repository's configuration could not be checked: {}",
+                String::from_utf8_lossy(&out.stderr)
+                    .trim()
+                    .chars()
+                    .take(500)
+                    .collect::<String>()
+            )),
+        })
     }
 
     /// Lehnt Refs/Pfade ab, die wie git-Optionen aussehen (Options-Injection-Schutz).
@@ -1561,12 +1768,18 @@ impl CodingTools {
         Ok(v)
     }
 
-    /// `git status` (kurz, mit Branch-Zeile).
+    /// `git status` (short, with the branch line). A submodule shows up when
+    /// its commit changed, not for changes inside it: Git would inspect those
+    /// with a child that follows the submodule's own configuration.
     pub fn git_status(&self, dir: &str) -> Result<String, String> {
-        self.git(dir, &["status", "--short", "--branch"])
+        self.git(
+            dir,
+            &["status", "--short", "--branch", IGNORE_DIRTY_SUBMODULES],
+        )
     }
 
-    /// `git diff [range] [-- path]`, optional als `--stat`-Übersicht.
+    /// `git diff [range] [-- path]`, optionally as a `--stat` overview.
+    /// Submodules as in [`Self::git_status`].
     pub fn git_diff(
         &self,
         dir: &str,
@@ -1578,7 +1791,12 @@ impl CodingTools {
             (Ok(r), Ok(p)) => (r, p),
             (Err(e), _) | (_, Err(e)) => return Ok(e),
         };
-        let mut args: Vec<&str> = vec!["diff", "--no-ext-diff", "--no-textconv"];
+        let mut args: Vec<&str> = vec![
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            IGNORE_DIRTY_SUBMODULES,
+        ];
         if stat {
             args.push("--stat");
         }
@@ -1771,6 +1989,84 @@ impl CodingTools {
         }
     }
 
+    /// For [`crate::hooks::Hooks::wrap_observed`]: a `post_tool` hook such as a
+    /// formatter belongs to the edits it reworks, also when it runs over the
+    /// whole project. Notes which files are still as recorded right before
+    /// the hooks, and records those that differ afterwards, however the hooks
+    /// ended. A file changed by someone else BEFORE the hooks is not noted, so
+    /// `/undo` keeps refusing it. A change by someone else WHILE they run cannot
+    /// be told apart from theirs.
+    fn observe_post_hooks(&self) -> Box<dyn FnOnce()> {
+        let Some(noted) = self.note_unchanged_files() else {
+            return Box::new(|| {});
+        };
+        let me = self.clone();
+        Box::new(move || me.record_reworked_files(noted))
+    }
+
+    /// `None` without a store: in memory no fingerprint is ever compared.
+    /// Reads files, so the stack is locked only for a copy of what to compare.
+    fn note_unchanged_files(&self) -> Option<NotedFiles> {
+        let (epoch, end, recorded) = {
+            let stack = self.checkpoints.lock().unwrap();
+            stack.store.as_ref()?;
+            let recorded: Vec<(usize, String, Option<Fingerprint>)> = stack
+                .entries
+                .iter()
+                .enumerate()
+                .map(|(i, cp)| (stack.trimmed + i, cp.pfad.clone(), cp.nachher))
+                .collect();
+            (stack.epoch, stack.end(), recorded)
+        };
+        let mut seen = HashSet::new();
+        let mut files = Vec::new();
+        // Only the newest entry of a file describes its present state.
+        for (position, name, after) in recorded.into_iter().rev() {
+            let Ok(path) = self.safe(&name) else {
+                continue;
+            };
+            if !seen.insert(path.clone()) {
+                continue;
+            }
+            if let Some(after) = after.filter(|after| after.matches_file(&path)) {
+                files.push((position, path, after));
+            }
+        }
+        Some(NotedFiles { epoch, end, files })
+    }
+
+    fn record_reworked_files(&self, noted: NotedFiles) {
+        for (position, path, before) in noted.files {
+            if before.matches_file(&path) {
+                continue;
+            }
+            let Some(now) = Fingerprint::of_file(&path, READ_FILE_MAX_BYTES) else {
+                continue;
+            };
+            let mut stack = self.checkpoints.lock().unwrap();
+            // An undo meanwhile: the positions may name other entries.
+            if stack.epoch != noted.epoch {
+                return;
+            }
+            // Edited again meanwhile: the content belongs to that newer entry.
+            let newer = noted.end.saturating_sub(stack.trimmed);
+            if stack.entries[newer.min(stack.entries.len())..]
+                .iter()
+                .any(|cp| self.safe(&cp.pfad).is_ok_and(|p| p == path))
+            {
+                continue;
+            }
+            // `None`: trimmed meanwhile.
+            if let Some(i) = position.checked_sub(stack.trimmed) {
+                let UndoStack { entries, store, .. } = &mut *stack;
+                entries[i].nachher = Some(now);
+                if let Some(store) = store {
+                    store.update(i, &entries[i]);
+                }
+            }
+        }
+    }
+
     /// `Ok` when the file is still as the edit of `cp` left it, or when there
     /// is nothing to compare with. A file that was undone already fails here
     /// too: that is what stops a stale entry (its file could not be deleted)
@@ -1782,12 +2078,7 @@ impl CodingTools {
         if matches!(cp.vorher, Vorzustand::NichtGesichert) {
             return Ok(());
         }
-        let jetzt = self
-            .safe(&cp.pfad)
-            .ok()
-            .and_then(|p| std::fs::read(p).ok())
-            .map(|bytes| Fingerprint::of(&bytes));
-        if jetzt == Some(erwartet) {
+        if self.safe(&cp.pfad).is_ok_and(|p| erwartet.matches_file(&p)) {
             return Ok(());
         }
         Err(format!(
@@ -1799,8 +2090,8 @@ impl CodingTools {
 
     /// Guardrails, protected paths and the approval callback for a shell
     /// command. `Some(text)` = refused, `text` is the soft tool result.
-    /// Shared by `run_shell` and `shell_start`.
-    fn shell_vorpruefung(&self, command: &str) -> Option<String> {
+    /// Shared by `run_shell` and `shell_start`; `tool` is the one that asks.
+    fn shell_vorpruefung(&self, tool: &'static str, command: &str) -> Option<String> {
         // Guardrails BEFORE the approval callback: `-y` lives in the callback,
         // and a block it could lift would be no block. The refusal is a soft
         // result, like a refusal by the human: the model should correct itself,
@@ -1824,7 +2115,7 @@ Verhalten herstellt."
         }
         if self.inner.approval
             && !self.guardrails.erlaubt(command)
-            && !(self.inner.approve)(command)
+            && !ApprovalRequest::new(tool, command).ask(&self.inner.approve, command)
         {
             return Some("ABGELEHNT vom Benutzer.".to_string());
         }
@@ -1836,6 +2127,8 @@ Verhalten herstellt."
     /// when they became known. The list is read at every spawn, so a directory
     /// added at runtime counts at once. `Err` when requested but not
     /// enforceable: the command must not run without it.
+    ///
+    /// The git children that run without approval get the same limit.
     fn sandbox_shell(&self, cmd: &mut Command) -> Result<(), String> {
         if !crate::sandbox::requested() {
             return Ok(());
@@ -1846,7 +2139,7 @@ Verhalten herstellt."
     }
 
     pub fn run_shell(&self, command: &str) -> Result<String, String> {
-        if let Some(refused) = self.shell_vorpruefung(command) {
+        if let Some(refused) = self.shell_vorpruefung("run_shell", command) {
             return Ok(refused);
         }
         let mut cmd = shell_command(command);
@@ -1900,6 +2193,8 @@ Verhalten herstellt."
     /// für eine read-only-Sub-Agenten-Rolle); `None` = alle Tools.
     pub fn register(&self, registry: &mut ToolRegistry, only: Option<&[&str]>) {
         registry.workspace_hooks = (!self.hooks.is_empty()).then(|| self.workspace_hooks());
+        registry.mcp_restart_approval = self.mcp_restart_approval.clone();
+        registry.mcp_result_listener = self.mcp_result_listener.clone();
         let want = |name: &str| only.map_or(true, |o| o.contains(&name));
         let vorher: std::collections::HashSet<String> = registry.names().into_iter().collect();
 
@@ -2213,16 +2508,22 @@ Verhalten herstellt."
         }
 
         // One set per registration = per agent: see `nested_instructions::Seen`.
-        let seen: Option<nested_instructions::Seen> = self
-            .nested_instructions
-            .then(|| Arc::new(Mutex::new(std::collections::HashSet::new())));
+        let seen: Option<nested_instructions::Seen> =
+            self.nested_instructions.then(Default::default);
         if let Some(seen) = &seen {
             // The note may be gone from the context after a reset, rewind or
             // compaction: show it again then.
-            let seen = seen.clone();
+            let all = seen.clone();
             registry.on_context_reset(Arc::new(move || {
-                if let Ok(mut seen) = seen.lock() {
+                if let Ok(mut seen) = all.lock() {
                     seen.clear();
+                }
+            }));
+            // ctxman drops single results on its own: only their notes are gone.
+            let some = seen.clone();
+            registry.on_carrier_change(Arc::new(move |change| {
+                if let Ok(mut seen) = some.lock() {
+                    seen.carrier_changed(change);
                 }
             }));
         }
@@ -2255,7 +2556,11 @@ Verhalten herstellt."
             }
             if !self.hooks.is_empty() {
                 let (hooks, ws, run) = (&self.hooks, &self.inner.workspace, self.run.clone());
-                registry.wrap(&name, |f| hooks.wrap(&name, f, ws, run));
+                let me = self.clone();
+                let observe: PostObserver = Arc::new(move || me.observe_post_hooks());
+                registry.wrap(&name, |f| {
+                    hooks.wrap_observed(&name, f, ws, run, Some(observe))
+                });
             }
         }
     }
@@ -2664,22 +2969,167 @@ fn walk_files(root: &Path, cancel: Option<&Cancel>, git: Option<&GitVisible>) ->
 /// Deadline of every git child of the coding tools.
 const GIT_TIMEOUT_SECS: u64 = 30;
 
-/// `git -C <repo>` that cannot start a program from the repository's own
-/// configuration.
-///
-/// That configuration is workspace content, so it is untrusted, and the
-/// callers (the `git_*` tools, the Git filter of `glob_files`/`grep`) run
-/// without approval. So everything Git would start from there is switched
-/// off: `core.fsmonitor` (runs on `git status`) and the pager; `git_diff` and
-/// `git_show` also disable external diff and textconv drivers in their own
-/// arguments.
-fn hardened_git(repo: &Path) -> Command {
+/// Variables that point Git at another repository, index or object store
+/// (`git rev-parse --local-env-vars` without the configuration ones). A Git
+/// hook that starts the agent passes them on; they win over `-C`, so Git would
+/// answer for another repository than the one asked about.
+const GIT_LOCATION_VARS: &[&str] = &[
+    "GIT_DIR",
+    "GIT_WORK_TREE",
+    "GIT_IMPLICIT_WORK_TREE",
+    "GIT_INDEX_FILE",
+    "GIT_COMMON_DIR",
+    "GIT_OBJECT_DIRECTORY",
+    "GIT_ALTERNATE_OBJECT_DIRECTORIES",
+    "GIT_GRAFT_FILE",
+    "GIT_NO_REPLACE_OBJECTS",
+    "GIT_REPLACE_REF_BASE",
+    "GIT_PREFIX",
+    "GIT_SHALLOW_FILE",
+];
+
+/// `git` that finds its repository from its directory, whatever the
+/// environment says ([`GIT_LOCATION_VARS`]). For every Git call about a
+/// workspace, here and in the other crates.
+pub fn git_command() -> Command {
     let mut cmd = Command::new("git");
-    cmd.arg("-C")
-        .arg(repo)
-        .args(["-c", "color.ui=false"])
-        .args(["-c", "core.fsmonitor=false", "-c", "core.pager=cat"]);
+    for var in GIT_LOCATION_VARS {
+        cmd.env_remove(var);
+    }
     cmd
+}
+
+/// For `git status` and `git diff`: do not look inside submodules.
+const IGNORE_DIRTY_SUBMODULES: &str = "--ignore-submodules=dirty";
+
+/// [`git_command`] with `-C <repo>` for a read-only call that runs without
+/// approval (the `git_*` tools, the Git filter of `glob_files`/`grep`). The
+/// repository's own configuration is workspace content, so it is untrusted.
+///
+/// Guaranteed for the subcommands and arguments used here: the repository's
+/// configuration chooses no program that Git starts, no remote is contacted
+/// over any transport, and Git changes no content in the repository (no index
+/// refresh, no fetched objects). With a split index Git may still update the
+/// modification time of the shared index file when it reads it. A call that reads file contents from the work
+/// tree additionally needs [`CodingTools::repository_filters_off`];
+/// `git status` and `git diff` need [`IGNORE_DIRTY_SUBMODULES`], `git diff` and
+/// `git show` `--no-ext-diff --no-textconv`. Bare repositories are refused by
+/// [`in_bare_repository`], which the caller asks first.
+///
+/// Not guaranteed: the user's and the system's Git configuration and the
+/// environment are trusted and may name programs; only variables that replace
+/// a configuration file are dropped ([`GIT_CONFIG_FILE_VARS`]). Git may read outside the
+/// workspace (a linked worktree, an enclosing repository, alternates). A
+/// process that changes the configuration while the call runs is not covered.
+///
+/// Older Git ignores what it does not know. `safe.bareRepository` (2.38) only
+/// backs up our own check. Without `GIT_NO_LAZY_FETCH` (2.45) the transport
+/// list still refuses the fetch.
+fn hardened_git(repo: &Path) -> Command {
+    let mut cmd = git_command();
+    cmd.arg("-C").arg(repo).arg("--no-pager");
+    for setting in [
+        "color.ui=false",
+        "core.fsmonitor=false",
+        "core.pager=cat",
+        "core.hooksPath=/dev/null",
+        // Only repositories with a work tree; Git reads this setting from the
+        // user's configuration and the command line, never the repository's.
+        "safe.bareRepository=explicit",
+        // `git diff` refreshes the index even without optional locks.
+        "diff.autoRefreshIndex=false",
+        "diff.submodule=short",
+        "status.submoduleSummary=false",
+        "log.showSignature=false",
+        "format.pretty=medium",
+    ] {
+        cmd.args(["-c", setting]);
+    }
+    for var in GIT_CONFIG_FILE_VARS {
+        cmd.env_remove(var);
+    }
+    cmd.env("GIT_OPTIONAL_LOCKS", "0")
+        .env("GIT_NO_LAZY_FETCH", "1")
+        .env("GIT_ALLOW_PROTOCOL", no_transport());
+    cmd
+}
+
+/// Variables that make Git read another configuration file. `GIT_CONFIG` counts
+/// for `git config` only, so a check would see something else than the call it
+/// clears.
+const GIT_CONFIG_FILE_VARS: &[&str] = &["GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"];
+
+/// The value of `GIT_ALLOW_PROTOCOL` that allows no transport. Git has no word
+/// for "none": every entry of the list, the empty one included, is a transport
+/// name. So the only entry is a name nobody can know beforehand.
+fn no_transport() -> &'static str {
+    use std::hash::{BuildHasher, Hasher};
+    static NAME: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    NAME.get_or_init(|| {
+        let random = std::collections::hash_map::RandomState::new();
+        format!("none-{:016x}", random.build_hasher().finish())
+    })
+}
+
+/// Would Git, started in `dir`, take a directory itself as the repository
+/// instead of finding one through a `.git` entry? Follows Git's own search:
+/// from `dir` upwards, in each folder first `.git`, then the folder itself.
+/// Asked in every Git version, unlike `safe.bareRepository`.
+fn in_bare_repository(dir: &Path) -> bool {
+    let is_git_dir = |p: &Path| {
+        let has = |name: &str| std::fs::symlink_metadata(p.join(name)).is_ok();
+        has("HEAD") && (has("commondir") || (has("objects") && has("refs")))
+    };
+    // Git searches from the real directory; one that does not exist is its error.
+    let Some(real) = kanonisch(dir) else {
+        return false;
+    };
+    for folder in real.ancestors() {
+        // A work tree that looks like a Git directory itself is refused as well.
+        if is_git_dir(folder) {
+            return true;
+        }
+        let entry = folder.join(".git");
+        if entry.is_file() || is_git_dir(&entry) {
+            return false;
+        }
+    }
+    false
+}
+
+/// The overrides of [`CodingTools::repository_filters_off`] from the
+/// `<scope> NUL <key> NUL` pairs Git lists. `Err` is the tool result.
+fn filter_overrides(listing: &[u8]) -> Result<Vec<String>, String> {
+    let refused = |key: &str| format!("ERROR: unsupported filter in the repository: {key}");
+    let mut names = std::collections::BTreeSet::new();
+    let fields: Vec<&[u8]> = listing.split(|b| *b == 0).collect();
+    for pair in fields.chunks_exact(2) {
+        if matches!(pair[0], b"system" | b"global" | b"command") {
+            continue;
+        }
+        let key =
+            std::str::from_utf8(pair[1]).map_err(|_| refused(&String::from_utf8_lossy(pair[1])))?;
+        // `filter.x` without a driver name defines no driver.
+        let Some((name, _)) = key
+            .strip_prefix("filter.")
+            .and_then(|rest| rest.rsplit_once('.'))
+        else {
+            continue;
+        };
+        // `-c` ends the key at the first `=`.
+        if name.contains('=') {
+            return Err(refused(key));
+        }
+        names.insert(name);
+    }
+    Ok(names
+        .iter()
+        .flat_map(|name| {
+            ["clean=", "smudge=", "process=", "required=false"]
+                .into_iter()
+                .flat_map(move |rest| ["-c".to_string(), format!("filter.{name}.{rest}")])
+        })
+        .collect())
 }
 
 /// Gehört `p` zu den Ordnern/Dateien, die [`walk_files`] überspringt?
@@ -2831,9 +3281,9 @@ fn pwsh_available() -> bool {
     })
 }
 
-/// Ergebnis von [`run_with_timeout`]: regulär fertig, Frist abgelaufen oder
-/// von außen abgebrochen (Stop-Knopf). In den letzten beiden Fällen wurde der
-/// Kindprozess abgeschossen.
+/// Result of [`run_with_timeout`]: finished regularly, timed out, or cancelled
+/// from outside (stop button). In the last two cases the process tree was
+/// killed; if that failed, `run_with_timeout` returns an `Err` instead.
 pub(crate) enum RunOutcome {
     Done(std::process::Output),
     Timeout,
@@ -3016,6 +3466,40 @@ einen git-Befehl über run_shell (z. B. 'git config …')."
     )
 }
 
+/// Windows opens `name.`, `name ` and `name::$DATA` as `name`. `path` uses `/`;
+/// the drive (`C:`) stays. Elsewhere these are names of their own.
+fn without_windows_aliases(path: &str) -> String {
+    if !cfg!(windows) {
+        return path.to_string();
+    }
+    let plain = |(i, part): (usize, &str)| {
+        let is_drive = i == 0 && part.len() == 2 && part.ends_with(':');
+        let name = if is_drive {
+            part
+        } else {
+            part.split(':').next().unwrap_or(part)
+        };
+        name.trim_end_matches(['.', ' ']).to_string()
+    };
+    let parts: Vec<String> = path.split('/').enumerate().map(plain).collect();
+    parts.join("/")
+}
+
+/// Is `word` the last argument of a command in `script`, like the destination
+/// of `cp`?
+fn ends_a_command(script: &str, word: &str) -> bool {
+    script.match_indices(word).any(|(i, _)| {
+        let rest = script[i + word.len()..].trim_start_matches(['/', '.']);
+        let own_word =
+            rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || ";|&)".contains(c));
+        let line = rest.split([';', '|', '&', ')', '\n']).next().unwrap_or("");
+        own_word
+            && (line.trim().is_empty()
+                || line.trim_start().starts_with('>')
+                || line.trim_start().starts_with("2>"))
+    })
+}
+
 /// Minimales Escaping für die Marker-Suche: Wir bauen keine Regex, sondern
 /// suchen Teilzeichenketten — es gibt also nichts zu escapen. Die Funktion
 /// existiert als benannte Stelle, falls das je auf echte Muster umgestellt wird.
@@ -3147,56 +3631,57 @@ fn drain<R: std::io::Read + Send + 'static>(
     (leser, puffer)
 }
 
-/// Ends the child process TOGETHER WITH its own children.
-///
-/// `Child::kill` alone only hits bash/powershell: a build or test run below it
-/// kept running after a timeout or the stop button (#23). On Unix the child
-/// therefore sits in its own process group (see [`run_with_timeout`]) and the
-/// whole group gets SIGKILL, through the `kill` program, because `std` has no
-/// group kill and no dependency should be added for it. Without `kill`
-/// (minimal container) the old behaviour stays; the `Child::kill` that follows
-/// runs in any case.
-///
-/// On Windows `taskkill /T` does this: it follows the parent-child chain down
-/// from the child. A grandchild whose parent already exited is no longer on
-/// that chain and keeps running. Background shells therefore also run in a
-/// Job Object (`shells::lifeline`), which catches those too.
-fn kill_tree(child: &mut std::process::Child) {
+/// Starts a foreground command. On Windows it runs in a Job Object like a
+/// background shell, because `taskkill /T` can be denied and misses orphaned
+/// grandchildren. Without a job (`None`) [`kill_tree`] has to do; a command
+/// must not fail because the job cannot be set up. Unix needs no lifeline
+/// here: the process group is enough.
+fn spawn_foreground(cmd: &mut Command) -> Result<(std::process::Child, Option<Lifeline>), String> {
+    piped(cmd);
     #[cfg(windows)]
-    {
-        // Before `Child::kill`: once the child is gone, `taskkill` finds no
-        // children from its PID any more.
-        let _ = Command::new("taskkill")
-            .args(["/T", "/F", "/PID", &child.id().to_string()])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    }
-    #[cfg(unix)]
-    {
-        // Solange das Kind nicht per `wait` eingesammelt ist, kann seine PID
-        // (= Gruppen-ID) nicht neu vergeben sein.
-        let _ = Command::new("kill")
-            .args(["-KILL", "--", &format!("-{}", child.id())])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null())
-            .status();
-    }
+    return crate::child_process::spawn_tied_if_possible(cmd);
+    #[cfg(not(windows))]
+    Ok((cmd.spawn().map_err(|e| e.to_string())?, None))
+}
+
+/// Ends a foreground command with its whole tree. `Err` if a part of the tree
+/// may have survived.
+fn end_foreground(
+    child: &mut std::process::Child,
+    lifeline: Option<Lifeline>,
+) -> Result<(), String> {
+    let Some(mut lifeline) = lifeline else {
+        return kill_tree(child);
+    };
+    lifeline.cut();
     let _ = child.kill();
     let _ = child.wait();
+    Ok(())
 }
 
-/// Starts a shell child the way every agent-run command is started: no
-/// inherited stdin, piped stdout/stderr, its own process group on Unix.
-fn spawn_piped(cmd: &mut Command) -> Result<std::process::Child, String> {
-    piped(cmd);
-    cmd.spawn().map_err(|e| e.to_string())
+/// The outcome of a command that was ended early: the plain one, or an error
+/// that names the failed tree kill, so the caller's result shows it.
+fn ended_early(outcome: RunOutcome, killed: Result<(), String>) -> Result<RunOutcome, String> {
+    let Err(why) = killed else {
+        return Ok(outcome);
+    };
+    let what = match outcome {
+        RunOutcome::Cancelled => "cancelled",
+        _ => "timed out",
+    };
+    let text = format!(
+        "{what}, but the process tree could not be ended ({why}); \
+         processes started by the command may still be running"
+    );
+    // The user too: a cancelled run drops the results, and the Git filter of
+    // the search tools has none to show it in.
+    warn_user(&text);
+    Err(text)
 }
 
-/// The setup of [`spawn_piped`] without the spawn, so a caller can still
-/// change the process group (background shells join their guard's group).
+/// The stdio and process group setup of every agent-run command: no inherited
+/// stdin, piped stdout/stderr, its own process group on Unix (a background
+/// shell then joins its guard's group instead).
 fn piped(cmd: &mut Command) {
     // No inherited stdin: in ACP/MCP server mode that is the protocol pipe, so
     // the child could steal JSON-RPC bytes from it, and PowerShell with
@@ -3211,29 +3696,41 @@ fn piped(cmd: &mut Command) {
     std::os::unix::process::CommandExt::process_group(cmd, 0);
 }
 
-/// Führt ein Kommando mit Timeout und kooperativem Abbruch aus.
+/// Runs a command with a timeout and cooperative cancellation.
 ///
-/// Deshalb bleibt das `Child` hier und wandert nicht in einen Warte-Thread: nur so
-/// lässt es sich beenden. Vorher lief ein abgelaufener Befehl im Hintergrund
-/// weiter — über eine lange Sitzung sammelte der Agent hängende Builds an, die
-/// weiter CPU und Sperren hielten. Bei Timeout und Abbruch endet der ganze
-/// Prozessbaum ([`kill_tree`]).
+/// That is why the `Child` stays here instead of moving into a waiting thread:
+/// only so can it be ended. Before, an expired command kept running in the
+/// background, and over a long session the agent collected hanging builds that
+/// held CPU and locks. On timeout and cancellation the whole process tree ends
+/// ([`end_foreground`]); if that fails, the result is an `Err` that says so.
 ///
-/// Die Pipes werden nebenläufig leergelesen — bliebe das aus, könnte ein Befehl
-/// mit viel Ausgabe an einer vollen Pipe blockieren und liefe immer in den Timeout.
+/// The pipes are drained concurrently. Otherwise a command with much output
+/// could block on a full pipe and always run into the timeout.
 ///
-/// Endet der Befehl regulär, bleiben von ihm gestartete Hintergrundprozesse
-/// (`npm start &`) am Leben — das ist gewollt. Sie halten aber die Pipes offen;
-/// deshalb wird auf die Leser nur [`LESER_FRIST`] lang gewartet statt bis zum
-/// EOF, das erst mit dem Ende des Hintergrundprozesses käme.
+/// If the command ends regularly, background processes it started
+/// (`npm start &`) stay alive; that is intended. They keep the pipes open
+/// though, so the readers are awaited only for [`LESER_FRIST`] and not until
+/// the EOF that would come with the end of the background process.
 pub(crate) fn run_with_timeout(
     mut cmd: Command,
     timeout_secs: u64,
     cancel: Option<&Cancel>,
 ) -> Result<RunOutcome, String> {
-    use std::time::{Duration, Instant};
+    let (child, lifeline) = spawn_foreground(&mut cmd)?;
+    supervise(child, lifeline, timeout_secs, cancel, end_foreground)
+}
 
-    let mut child = spawn_piped(&mut cmd)?;
+/// Waits for `child` as described at [`run_with_timeout`]. `end` ends the tree
+/// ([`end_foreground`]); tests pass one that fails, which no real process does
+/// on demand.
+fn supervise(
+    mut child: std::process::Child,
+    lifeline: Option<Lifeline>,
+    timeout_secs: u64,
+    cancel: Option<&Cancel>,
+    end: fn(&mut std::process::Child, Option<Lifeline>) -> Result<(), String>,
+) -> Result<RunOutcome, String> {
+    use std::time::{Duration, Instant};
 
     let (out_reader, out_buf) = drain(child.stdout.take());
     let (err_reader, err_buf) = drain(child.stderr.take());
@@ -3249,18 +3746,29 @@ pub(crate) fn run_with_timeout(
             None => {
                 let cancelled = stopped(cancel);
                 if cancelled || Instant::now() >= deadline {
-                    kill_tree(&mut child);
-                    return Ok(if cancelled {
+                    let outcome = if cancelled {
                         RunOutcome::Cancelled
                     } else {
                         RunOutcome::Timeout
-                    });
+                    };
+                    return ended_early(outcome, end(&mut child, lifeline));
                 }
                 std::thread::sleep(pause);
                 pause = (pause * 2).min(Duration::from_millis(20));
             }
         }
     };
+    #[cfg(windows)]
+    if let Some(lifeline) = lifeline {
+        // Ctrl-C may end the command itself just before the poll sees the
+        // stop: then its descendants must end too (dropping cuts the job).
+        if !stopped(cancel) && !lifeline.release() {
+            warn_user(
+                "processes the command left running could not be detached; \
+                 they end together with agentkit",
+            );
+        }
+    }
     let frist = Instant::now() + LESER_FRIST;
     while !(out_reader.is_finished() && err_reader.is_finished()) && Instant::now() < frist {
         std::thread::sleep(Duration::from_millis(2));
@@ -3435,6 +3943,375 @@ mod tests {
         std::fs::remove_dir_all(&dir).ok();
     }
 
+    /// A Git hook that starts the agent hands down `GIT_DIR` and friends. The
+    /// `git_*` tools still report on the workspace.
+    #[test]
+    fn git_tools_ignore_an_inherited_repository_location() {
+        // The variables belong to the whole process, so the tools run in a
+        // child process of their own.
+        const WORKSPACE: &str = "AGENTKIT_TEST_GIT_WORKSPACE";
+        if let Some(ws) = std::env::var_os(WORKSPACE) {
+            let ct = CodingTools::new(ws.to_str().unwrap(), false);
+            let status = ct.git_status("").unwrap();
+            assert!(status.contains("mine-untracked.txt"), "{status}");
+            assert!(!status.contains("other"), "{status}");
+            let log = ct.git_log("", 5, "").unwrap();
+            assert!(log.contains("commit-mine"), "{log}");
+            let diff = ct.git_diff("", "", "", false).unwrap();
+            assert!(diff.contains("changed-mine"), "{diff}");
+            return;
+        }
+        let dir = temp_ws("git_location");
+        // Neither the user's Git configuration nor an inherited variable may
+        // reach these repositories, and the test never runs `git config`.
+        let no_config = dir.join("empty.gitconfig");
+        std::fs::write(&no_config, "").unwrap();
+        let isolate = |cmd: &mut Command| {
+            for (name, _) in std::env::vars_os() {
+                if name.to_string_lossy().to_uppercase().starts_with("GIT_") {
+                    cmd.env_remove(&name);
+                }
+            }
+            cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", &no_config);
+        };
+        for name in ["mine", "other"] {
+            let repo = dir.join(name);
+            std::fs::create_dir_all(&repo).unwrap();
+            let git = |args: &[&str]| {
+                let mut cmd = hardened_git(&repo);
+                isolate(&mut cmd);
+                cmd.args(["-c", "user.email=t@example.com", "-c", "user.name=t"]);
+                let done = cmd.args(args).output().unwrap();
+                assert!(done.status.success(), "{done:?}");
+            };
+            git(&["init", "-q"]);
+            // Different names, so a foreign index shows in the status.
+            let tracked = repo.join(format!("{name}.txt"));
+            std::fs::write(&tracked, "old\n").unwrap();
+            git(&["add", "-A"]);
+            git(&["commit", "-qm", &format!("commit-{name}")]);
+            std::fs::write(&tracked, format!("changed-{name}\n")).unwrap();
+            std::fs::write(repo.join(format!("{name}-untracked.txt")), "").unwrap();
+        }
+        let other = dir.join("other");
+        let git_dir = ("GIT_DIR", other.join(".git"));
+        let work_tree = ("GIT_WORK_TREE", other.clone());
+        let index = ("GIT_INDEX_FILE", other.join(".git").join("index"));
+        for inherited in [
+            vec![git_dir.clone()],
+            vec![index.clone()],
+            vec![git_dir, work_tree, index],
+        ] {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.arg("--exact")
+                .arg("coding::tests::git_tools_ignore_an_inherited_repository_location");
+            isolate(&mut cmd);
+            let status = cmd
+                .env(WORKSPACE, dir.join("mine"))
+                .envs(inherited.clone())
+                .status()
+                .unwrap();
+            assert!(status.success(), "{inherited:?}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The spelling of a path does not decide whether it is protected: every
+    /// one of these reaches the same protected file.
+    #[test]
+    fn protected_paths_match_every_spelling_of_the_file() {
+        let dir = temp_ws("protect_spelling");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for name in ["work.jsonl", "work.lock", "sub/keep.txt"] {
+            std::fs::write(dir.join(name), "old").unwrap();
+        }
+        let ct = CodingTools::new(dir.to_str().unwrap(), false).with_protected_paths(
+            ["work.jsonl", "work.lock", "work.control", "sub/keep.txt"]
+                .map(String::from)
+                .to_vec(),
+        );
+        let absolute = ct.inner.workspace.join("sub").join("keep.txt");
+        let mut spellings = vec![
+            "sub/../work.jsonl",
+            "./work.lock",
+            ".//work.lock/.",
+            "sub/./keep.txt",
+            "sub/../sub/keep.txt",
+            absolute.to_str().unwrap(),
+        ];
+        // The file system decides, not the platform.
+        if dir.join("WORK.JSONL").exists() {
+            spellings.extend(["WORK.JSONL", "Sub/Keep.TXT"]);
+        }
+        if cfg!(windows) {
+            spellings.extend(["work.jsonl.", "work.jsonl::$DATA", "sub\\keep.txt "]);
+        }
+        for path in spellings {
+            assert!(ct.ist_geschuetzt(path).is_some(), "{path}");
+            let edited = ct.edit_file(path, "old", "new").unwrap();
+            assert!(edited.starts_with("ERROR:"), "{path}: {edited}");
+            // `x/.` does not open a file on every system; no write is enough.
+            let written = ct.write_file(path, "new");
+            assert!(
+                written.map_or(true, |w| w.starts_with("ERROR:")),
+                "{path} was written"
+            );
+            let shell = path.replace('\\', "/");
+            let shell = shell.trim_end_matches("/.");
+            // The shell check splits at these, a temp folder may contain them.
+            if shell.contains([' ', '(', ')', ',', ';', '\'']) {
+                continue;
+            }
+            for command in [
+                format!("echo new > {shell}"),
+                format!("echo new > \"{shell}\""),
+                format!("cp other.txt '{shell}'"),
+            ] {
+                assert!(
+                    ct.shell_schreibt_geschuetztes(&command).is_some(),
+                    "shell: {command}"
+                );
+            }
+        }
+        assert!(ct.ist_geschuetzt("work.control/.").is_some());
+        // A detour through a protected folder is not a hit by itself.
+        assert_eq!(ct.ist_geschuetzt("work.control/../src/main.rs"), None);
+        assert_eq!(ct.ist_geschuetzt("sub/other.txt"), None);
+        for name in ["work.jsonl", "work.lock", "sub/keep.txt"] {
+            assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), "old");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A write follows a link, so the link is as protected as its target.
+    #[test]
+    fn a_link_to_a_protected_file_is_protected() {
+        let dir = temp_ws("protect_link");
+        std::fs::write(dir.join("work.jsonl"), "old").unwrap();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink("work.jsonl", dir.join("alias"));
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file("work.jsonl", dir.join("alias"));
+        if cfg!(windows) && linked.is_err() {
+            return; // Windows allows links only with a special right.
+        }
+        linked.unwrap();
+        let ct = CodingTools::new(dir.to_str().unwrap(), false)
+            .with_protected_paths(vec!["work.jsonl".to_string()]);
+        for result in [
+            ct.write_file("alias", "new").unwrap(),
+            ct.edit_file("alias", "old", "new").unwrap(),
+        ] {
+            assert!(result.starts_with("ERROR:"), "{result}");
+        }
+        assert!(ct.shell_schreibt_geschuetztes("echo x > ./alias").is_some());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("work.jsonl")).unwrap(),
+            "old"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// On Unix `..\keep.txt` is one file name, not a way out of the folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_backslash_is_no_separator_on_unix() {
+        let ct = CodingTools::new(temp_ws("protect_backslash").to_str().unwrap(), false)
+            .with_protected_paths(vec!["tests/**".to_string()]);
+        assert!(ct.ist_geschuetzt("tests/..\\keep.txt").is_some());
+        assert_eq!(ct.ist_geschuetzt("src/..\\tests/x"), None);
+    }
+
+    /// Copying from a protected file by its absolute path stays allowed.
+    #[test]
+    fn an_absolute_copy_source_is_no_write_target() {
+        let dir = temp_ws("protect_copy");
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
+        std::fs::write(dir.join("tests/fixture.txt"), "old").unwrap();
+        let ct = CodingTools::new(dir.to_str().unwrap(), false)
+            .with_protected_paths(vec!["tests/**".to_string()]);
+        let ws = ct.inner.workspace.to_string_lossy().replace('\\', "/");
+        if ws.contains([' ', '(', ')', ',', ';', '\'']) {
+            return; // The heuristic splits such a path.
+        }
+        let refused = |command: String| ct.shell_schreibt_geschuetztes(&command).is_some();
+        assert!(!refused(format!("cp {ws}/tests/fixture.txt scratch.txt")));
+        assert!(!refused(format!(
+            "cp \"{ws}/tests/fixture.txt\" scratch.txt && echo ok"
+        )));
+        assert!(refused(format!("cp scratch.txt {ws}/tests/fixture.txt")));
+        assert!(refused(format!("cp a.txt {ws}/tests/fixture.txt; ls")));
+        assert!(refused(format!("mv {ws}/tests/fixture.txt scratch.txt")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A pattern may name a file outside the workspace, in an added directory.
+    #[test]
+    fn protected_patterns_reach_added_directories() {
+        let ct = CodingTools::new(temp_ws("protect_outside").to_str().unwrap(), false)
+            .with_protected_paths(vec!["../neighbour/**".to_string(), "**/x.lock".to_string()]);
+        assert!(ct.ist_geschuetzt("../neighbour/a.txt").is_some());
+        assert!(ct.ist_geschuetzt("../other/../neighbour/a.txt").is_some());
+        let absolute = normalize(&ct.inner.workspace.join("../neighbour/a.txt"));
+        assert!(ct.ist_geschuetzt(absolute.to_str().unwrap()).is_some());
+        assert!(ct.ist_geschuetzt("../other/x.lock").is_some());
+        assert_eq!(ct.ist_geschuetzt("../other/a.txt"), None);
+    }
+
+    /// A grandchild whose parent already exited is off the chain `taskkill /T`
+    /// follows. The Job Object still ends it on cancellation.
+    #[cfg(windows)]
+    #[test]
+    fn cancel_on_windows_also_ends_an_orphaned_grandchild() {
+        let dir = temp_ws("killtree_orphan");
+        // The middle PowerShell starts the grandchild and exits at once.
+        std::fs::write(
+            dir.join("grandchild.ps1"),
+            "New-Item -ItemType File started | Out-Null\n\
+             Start-Sleep -Seconds 4\nNew-Item -ItemType File late | Out-Null\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.join("middle.ps1"),
+            "Start-Process -WindowStyle Hidden -FilePath powershell -ArgumentList \
+             '-NoProfile','-ExecutionPolicy','Bypass','-File','grandchild.ps1'\n",
+        )
+        .unwrap();
+        let mut cmd = shell_command(
+            "powershell -NoProfile -ExecutionPolicy Bypass -File middle.ps1; \
+             New-Item -ItemType File orphaned | Out-Null; Start-Sleep -Seconds 60",
+        );
+        cmd.current_dir(&dir);
+
+        let cancel = crate::agent::new_cancel();
+        let button = cancel.clone();
+        let marks = [dir.join("started"), dir.join("orphaned")];
+        let presser = std::thread::spawn(move || {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(50);
+            while !marks.iter().all(|m| m.exists()) && std::time::Instant::now() < deadline {
+                std::thread::sleep(std::time::Duration::from_millis(50));
+            }
+            button.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
+        assert!(matches!(
+            run_with_timeout(cmd, 120, Some(&cancel)),
+            Ok(RunOutcome::Cancelled)
+        ));
+        presser.join().unwrap();
+        assert!(dir.join("started").exists(), "the grandchild never started");
+
+        std::thread::sleep(std::time::Duration::from_secs(6));
+        assert!(
+            !dir.join("late").exists(),
+            "the orphaned grandchild outlived the cancellation"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The Job Object must not take along what a regularly finished command
+    /// left running on purpose.
+    #[cfg(windows)]
+    #[test]
+    fn a_finished_command_on_windows_leaves_its_background_process_alive() {
+        let dir = temp_ws("background_survives");
+        std::fs::write(
+            dir.join("background.ps1"),
+            "Start-Sleep -Seconds 2\nNew-Item -ItemType File late | Out-Null\n",
+        )
+        .unwrap();
+        let mut cmd = shell_command(
+            "Start-Process -WindowStyle Hidden -FilePath powershell -ArgumentList \
+             '-NoProfile','-ExecutionPolicy','Bypass','-File','background.ps1'",
+        );
+        cmd.current_dir(&dir);
+        assert!(matches!(
+            run_with_timeout(cmd, 60, None),
+            Ok(RunOutcome::Done(_))
+        ));
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(60);
+        while !dir.join("late").exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        assert!(
+            dir.join("late").exists(),
+            "the background process was killed"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A command that already exited when the stop arrives takes its
+    /// background processes along: they are not "left running on purpose".
+    #[cfg(windows)]
+    #[test]
+    fn a_stop_at_the_exit_of_a_command_on_windows_ends_its_background_process() {
+        let dir = temp_ws("stop_at_exit");
+        std::fs::write(
+            dir.join("background.ps1"),
+            "New-Item -ItemType File started | Out-Null\n\
+             Start-Sleep -Seconds 4\nNew-Item -ItemType File late | Out-Null\n",
+        )
+        .unwrap();
+        let mut cmd = shell_command(
+            "Start-Process -WindowStyle Hidden -FilePath powershell -ArgumentList \
+             '-NoProfile','-ExecutionPolicy','Bypass','-File','background.ps1'; \
+             while (-not (Test-Path started)) { Start-Sleep -Milliseconds 50 }",
+        );
+        cmd.current_dir(&dir);
+        let (mut child, lifeline) = spawn_foreground(&mut cmd).unwrap();
+        assert!(lifeline.is_some());
+        child.wait().unwrap();
+        let cancel = crate::agent::new_cancel();
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        assert!(matches!(
+            supervise(child, lifeline, 60, Some(&cancel), end_foreground),
+            Ok(RunOutcome::Done(_))
+        ));
+        std::thread::sleep(std::time::Duration::from_secs(6));
+        assert!(!dir.join("late").exists(), "it outlived the stop");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Timeout and cancellation both report a tree that could not be ended.
+    #[test]
+    fn a_failed_tree_kill_replaces_the_outcome() {
+        let sleep = if cfg!(windows) {
+            "Start-Sleep 60"
+        } else {
+            "sleep 60"
+        };
+        let cancel = crate::agent::new_cancel();
+        cancel.store(true, std::sync::atomic::Ordering::SeqCst);
+        for (cancel, timeout, start) in [
+            (Some(&cancel), 60, "cancelled, but the process tree"),
+            (None, 0, "timed out, but the process tree"),
+        ] {
+            let (child, lifeline) = spawn_foreground(&mut shell_command(sleep)).unwrap();
+            let result = supervise(child, lifeline, timeout, cancel, |child, lifeline| {
+                end_foreground(child, lifeline)?;
+                Err("access denied".to_string())
+            });
+            let Err(text) = result else {
+                panic!("the failed tree kill was dropped");
+            };
+            assert!(
+                text.starts_with(start) && text.contains("access denied"),
+                "{text}"
+            );
+        }
+    }
+
+    /// Without a job a failed `taskkill` is reported. A child that is already
+    /// reaped makes `taskkill` fail in every session.
+    #[cfg(windows)]
+    #[test]
+    fn a_failed_taskkill_is_an_error() {
+        let mut child = Command::new("cmd").args(["/C", "exit"]).spawn().unwrap();
+        child.wait().unwrap();
+        let why = end_foreground(&mut child, None).unwrap_err();
+        assert!(why.starts_with("taskkill"), "{why}");
+    }
+
     /// Eine Netzfreigabe behält ihre zwei führenden Backslashes; ein Pfad ohne
     /// `\\?\` bleibt, wie er ist.
     #[test]
@@ -3578,6 +4455,242 @@ mod tests {
             "git hat ein Programm aus .git/config gestartet"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Every approval is denied and the `git_*` tools still answer, start
+    /// nothing the repository defines and leave the index alone.
+    #[test]
+    fn git_tools_take_no_program_from_the_repository() {
+        let dir = temp_ws("git_untrusted");
+        let marker = dir.join(".git/STARTED");
+        let run = format!("touch '{}'; cat", marker.display()).replace('\\', "/");
+        let git = |args: &[&str]| test_git(&dir, args);
+        git(&["init", "-q", "-b", "main"]);
+        std::fs::write(dir.join("f.txt"), "a\n").unwrap();
+        std::fs::write(dir.join("same.txt"), "s\n").unwrap();
+        std::fs::write(dir.join(".gitattributes"), "*.txt filter=x.y\n").unwrap();
+        git(&["add", "-A"]);
+        git(&["commit", "-qm", "first"]);
+        git(&["config", "filter.x.y.clean", &run]);
+        git(&["config", "filter.x.y.process", &run]);
+        git(&["config", "filter.x.y.required", "true"]);
+        git(&["config", "log.showSignature", "true"]);
+        git(&["config", "format.pretty", "%G? %s"]);
+        let program = dir.join(".git/check.sh");
+        std::fs::write(&program, format!("#!/bin/sh\n{run}\n")).unwrap();
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::Permissions::from_mode(0o755);
+            std::fs::set_permissions(&program, mode).unwrap();
+        }
+        let program = program.display().to_string().replace('\\', "/");
+        git(&["config", "gpg.program", &program]);
+        sign_head(&dir);
+        std::fs::write(dir.join("f.txt"), "b\n").unwrap();
+        // Same content, other timestamp: Git would like to refresh the index.
+        std::fs::write(dir.join("same.txt"), "s\n").unwrap();
+        let old = std::time::SystemTime::now() - std::time::Duration::from_secs(5000);
+        let same = std::fs::File::options()
+            .write(true)
+            .open(dir.join("same.txt"))
+            .unwrap();
+        same.set_modified(old).unwrap();
+        let index = std::fs::read(dir.join(".git/index")).unwrap();
+
+        let ct = denying_tools(&dir);
+        assert!(ct.git_status("").unwrap().contains("M f.txt"));
+        assert!(ct.git_diff("", "", "", false).unwrap().contains("+b"));
+        assert!(ct.git_diff("", "", "", true).unwrap().contains("f.txt"));
+        assert!(ct.git_show("", "").unwrap().contains("+a"));
+        assert!(ct.git_log("", 5, "").unwrap().contains("first"));
+        assert!(!marker.exists(), "a program of the repository ran");
+        assert_eq!(std::fs::read(dir.join(".git/index")).unwrap(), index);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// An object only a remote has is an error, not a fetch.
+    #[test]
+    fn git_tools_never_contact_a_remote() {
+        let dir = temp_ws("git_remote");
+        let (origin, clone) = (dir.join("origin"), dir.join("clone"));
+        std::fs::create_dir_all(&origin).unwrap();
+        test_git(&origin, &["init", "-q", "-b", "main"]);
+        std::fs::write(origin.join("f.txt"), "a\n").unwrap();
+        test_git(&origin, &["add", "-A"]);
+        test_git(&origin, &["commit", "-qm", "first"]);
+        test_git(&origin, &["config", "uploadpack.allowFilter", "true"]);
+        test_git(
+            &origin,
+            &["config", "uploadpack.allowAnySHA1InWant", "true"],
+        );
+        let url = format!("file:///{}", origin.display())
+            .replace('\\', "/")
+            .replace("file:////", "file:///");
+        test_git(
+            &dir,
+            &[
+                "clone",
+                "-q",
+                "--no-checkout",
+                "--filter=blob:none",
+                &url,
+                "clone",
+            ],
+        );
+        let ct = denying_tools(&clone);
+        assert!(ct.git_log("", 5, "").unwrap().contains("first"));
+        let shown = ct.git_show("", "").unwrap();
+        assert!(shown.starts_with("ERROR"), "{shown}");
+        // Also in a Git that does not know how to switch lazy fetching off.
+        let old_git = hardened_git(&clone)
+            .env_remove("GIT_NO_LAZY_FETCH")
+            .args(["show", "HEAD"])
+            .output()
+            .unwrap();
+        assert!(!old_git.status.success(), "{old_git:?}");
+        let message = String::from_utf8_lossy(&old_git.stderr).into_owned();
+        assert!(message.contains("not allowed"), "{message}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Linked worktrees and submodules are ordinary repositories; a bare
+    /// repository inside the workspace is not accepted.
+    #[test]
+    fn git_tools_work_in_worktrees_and_submodules() {
+        let dir = temp_ws("git_layouts");
+        let (lib, app) = (dir.join("lib"), dir.join("app"));
+        for repo in [&lib, &app] {
+            std::fs::create_dir_all(repo).unwrap();
+            test_git(repo, &["init", "-q", "-b", "main"]);
+            std::fs::write(repo.join("f.txt"), "a\n").unwrap();
+            test_git(repo, &["add", "-A"]);
+            test_git(repo, &["commit", "-qm", "first"]);
+        }
+        let lib_path = lib.display().to_string().replace('\\', "/");
+        let add = ["submodule", "add", "-q", &lib_path, "sub"];
+        test_git(
+            &app,
+            &[&["-c", "protocol.file.allow=always"], &add[..]].concat(),
+        );
+        test_git(&app, &["commit", "-qm", "with submodule"]);
+        test_git(&app, &["worktree", "add", "-q", "../tree", "-b", "topic"]);
+        test_git(&dir, &["clone", "-q", "--bare", &lib_path, "store.git"]);
+
+        let ct = denying_tools(&dir);
+        for (repo, commit) in [("tree", "with submodule"), ("app/sub", "first")] {
+            std::fs::write(dir.join(repo).join("f.txt"), "b\n").unwrap();
+            let status = ct.git_status(repo).unwrap();
+            assert!(status.contains("M f.txt"), "{repo}: {status}");
+            assert!(ct.git_diff(repo, "", "", false).unwrap().contains("+b"));
+            assert!(ct.git_log(repo, 5, "").unwrap().contains(commit));
+            assert!(ct.git_show(repo, "").unwrap().contains(commit));
+        }
+        // Changes inside the submodule are its own; a new commit shows.
+        assert!(!ct.git_status("app").unwrap().contains("sub"));
+        test_git(&app.join("sub"), &["commit", "-qam", "second"]);
+        assert!(ct.git_status("app").unwrap().contains("M sub"));
+        assert!(ct
+            .git_diff("app", "", "", false)
+            .unwrap()
+            .contains("Subproject"));
+
+        for bare in ["store.git", "store.git/refs", "app/.git"] {
+            assert!(in_bare_repository(&dir.join(bare)), "{bare}");
+            let log = ct.git_log(bare, 5, "").unwrap();
+            assert!(log.starts_with("ERROR"), "{bare}: {log}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn only_filters_of_the_repository_are_switched_off() {
+        let listing = b"global\0filter.lfs.clean\0local\0filter.a.b.clean\0\
+                        worktree\0filter.c.process\0local\0filter.plain\0";
+        let args = filter_overrides(listing).unwrap();
+        for expected in ["filter.a.b.clean=", "filter.a.b.required=false"] {
+            assert!(args.iter().any(|a| a == expected), "{args:?}");
+        }
+        assert!(args.iter().any(|a| a == "filter.c.process="), "{args:?}");
+        assert_eq!(args.len(), 2 * 2 * 4, "{args:?}");
+        // What cannot be overridden is refused.
+        let refused = filter_overrides(b"local\0filter.a=b.clean\0").unwrap_err();
+        assert!(refused.starts_with("ERROR"), "{refused}");
+    }
+
+    /// Coding tools whose user refuses every approval.
+    fn denying_tools(dir: &Path) -> CodingTools {
+        CodingTools::with_approve(dir.to_str().unwrap(), true, Arc::new(|_: &str| false), 30)
+    }
+
+    /// The check of the configuration and the call read the same files, also
+    /// when the environment names others.
+    #[test]
+    fn git_children_ignore_replaced_configuration_files() {
+        const WORKSPACE: &str = "AGENTKIT_TEST_CONFIG_WS";
+        if let Some(ws) = std::env::var_os(WORKSPACE) {
+            let ct = denying_tools(Path::new(&ws));
+            let off = ct.repository_filters_off(Path::new(&ws), None);
+            let off = off.unwrap().unwrap();
+            assert!(off.iter().any(|a| a == "filter.x.clean="), "{off:?}");
+            return;
+        }
+        let dir = temp_ws("git_config_files");
+        test_git(&dir, &["init", "-q"]);
+        test_git(&dir, &["config", "filter.x.clean", "cat"]);
+        let other = dir.join("other.gitconfig");
+        std::fs::write(&other, "").unwrap();
+        for var in GIT_CONFIG_FILE_VARS {
+            let status = Command::new(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("coding::tests::git_children_ignore_replaced_configuration_files")
+                .env(WORKSPACE, &dir)
+                .env(var, &other)
+                .status()
+                .unwrap();
+            assert!(status.success(), "{var}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Replaces HEAD by the same commit with a signature block, without a
+    /// signing program.
+    fn sign_head(dir: &Path) {
+        let run = |args: &[&str], input: &[u8]| {
+            use std::io::Write;
+            let mut child = git_command()
+                .arg("-C")
+                .arg(dir)
+                .args(args)
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            child.stdin.take().unwrap().write_all(input).unwrap();
+            let out = child.wait_with_output().unwrap();
+            assert!(out.status.success(), "git {args:?}");
+            String::from_utf8(out.stdout).unwrap()
+        };
+        let commit = run(&["cat-file", "commit", "HEAD"], b"");
+        let signature = "\ngpgsig -----BEGIN PGP SIGNATURE-----\n \n dGVzdA==\n \
+                         -----END PGP SIGNATURE-----\n\n";
+        let signed = commit.replacen("\n\n", signature, 1);
+        let id = run(
+            &["hash-object", "-t", "commit", "-w", "--stdin"],
+            signed.as_bytes(),
+        );
+        run(&["update-ref", "HEAD", id.trim()], b"");
+    }
+
+    fn test_git(dir: &Path, args: &[&str]) {
+        let out = git_command()
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.email=t@example.com", "-c", "user.name=t"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
     }
 
     /// Ein Befehl, der einen Hintergrundprozess zurücklässt, kehrt sofort mit
