@@ -463,8 +463,10 @@ pub enum VerificationPolicy {
   + Argumente gesplittet — keine Anführungszeichen-/Escaping-Unterstützung). Exit 0 schließt das
   Item ab; sonst gilt die letzte, gekürzte Ausgabezeile als Grund, und der Versuch wird wie ein
   regulärer fachlicher Fehlschlag behandelt (`attempt_count` steigt, `FailureKind::VerificationFailure`).
-  Ein eigenes Zeitlimit (`VERIFY_COMMAND_TIMEOUT_SECS`, `runner.rs`) schützt vor einem hängenden
-  Kommando.
+  Its own time limit (`VERIFY_COMMAND_TIMEOUT_SECS`, `runner.rs`) guards against a command that
+  hangs. When the command ends, is stopped or times out, everything it started ends with it, so a
+  check cannot leave a background process behind (a Job Object on Windows, a process group on Unix).
+  It inherits stdin; only a terminal is not passed on under Unix.
 - **`IndependentAgent`** (Phase 5b) — nach einem erfolgreichen Versuch legt die Laufzeit AUTOMATISCH
   ein eigenes Prüf-Item an (`runner::spawn_review_item`): Kind `Review`, hohe Priorität (kommt beim
   nächsten Scheduler-Durchlauf sofort dran, da es keine offene Abhängigkeit hat), Rolle `reviewer`
@@ -797,12 +799,13 @@ einem Budget ist die Grenze bewusst NICHT auf 900s gedeckelt (Befund des Code-Re
 `min(Restzeit, 900s)` hätte einem großzügig konfigurierten Lauf denselben Fehler wieder
 eingebaut, den diese Korrektur beheben soll) — dann bestimmt allein die vom BEDIENER gewählte
 `max_wall_time_secs` die Obergrenze, so groß wie er sie selbst gewählt hat; die 900s-Konstante
-gilt nur, wenn er GAR keine Wahl getroffen hat. Läuft die Grenze ab, meldet der Schwarm
-`CompletionReason::MaxRuntimeReached`, das genau wie `MessageLimitReached` auf den Sentinel
-`"(max_steps erreicht)"` abgebildet wird — eine Zeitüberschreitung zählt damit als Limit, nicht
-als Absturz, und verbraucht regulär einen der `max_attempts`-Versuche. With a wall-time budget the
-runner usually stops the swarm first (see "Wall-time budget" under the parallel workers), and that
-attempt counts as interrupted instead.
+gilt nur, wenn er GAR keine Wahl getroffen hat.
+
+When that limit runs out, the swarm reports `CompletionReason::MaxRuntimeReached`, which, like
+`MessageLimitReached`, maps to the sentinel `"(max_steps erreicht)"`: a time limit counts as a limit,
+not as a crash. Without a wall-time budget this uses up one of the `max_attempts`. With one, the time
+of the run is up as well, the runner has set the stop switch (see "Wall-time budget" under the
+parallel workers), and the attempt counts as interrupted.
 
 ## Git-Isolation (Phase 7)
 
@@ -1112,14 +1115,18 @@ Arbeit wird damit nie weggeworfen:
 
 - **Wall-time budget:** once `max_wall_time_secs` is used up, the runner sets the same stop switch
   as Ctrl-C (`runner::stop_at_wall_time`): every running attempt ends at its next step, a running
-  verification command at once. Such an attempt is journaled as interrupted with the wall time as
-  the reason and does not count against `max_attempts`; the run pauses with `BudgetExceeded`.
-  After raising the budget, `agentkit work run` continues it. An attempt that still submits its
-  result keeps it, and if that was the last open item, the run is finished, not paused.
+  verification command at once, and no further check starts. The attempt is journaled as interrupted
+  with the wall time as the reason and does not count against `max_attempts`, whatever the agent ended
+  with. If the attempt had already succeeded and only its verification was stopped, it stays
+  `Succeeded` without a verdict and its item stays in `AwaitingVerification`; the next `work run`
+  releases the item without counting the attempt. The run pauses with `BudgetExceeded`; after raising
+  the budget, `agentkit work run` continues it. An attempt that still submits its result keeps it, and
+  if that was the last open item, the run is finished, not paused. While the runner works, it measures
+  the time independently of the system clock.
 - **Any other budget, a pending approval, a blocked run:** the run pauses or ends only once no
   attempt is running any more.
-- **Harter Fehler** eines Versuchs (Konfiguration, Journal, Git): die übrigen laufen zu Ende und
-  werden journalt, dann kommt der ERSTE Fehler zurück.
+- **Hard error** of an attempt (configuration, journal, Git): the others run to their end and are
+  journaled, then the FIRST error is returned. A stop or the wall-time budget still ends them early.
 - **Abbruch (Ctrl-C):** wirkt wie bisher sofort — die Agenten beobachten denselben Schalter und
   beenden ihren Versuch selbst. Jeder wird als unterbrochen journalt und zählt nicht gegen
   `max_attempts`; ein `resume` setzt alle fort.
@@ -1253,7 +1260,7 @@ script:
   every open item becomes `Canceled`. A cancel also upgrades a pause or a Ctrl-C that is already
   winding down; a pause never weakens a pending cancel, not even one written at the same moment
   (lines are appended, never overwritten, and `cancel` anywhere in the file wins). A hard error
-  still wins over both.
+  still is the result of the run, but both also stop the attempts that go on after it.
 - **The request stays until the run ends.** The runner reads it without removing it; acting twice
   changes nothing, so no request written in between can get lost.
 - **An item agent cannot write it.** The file exists for the whole run and its name is in the
@@ -1264,8 +1271,9 @@ script:
   next to its stale `work.lock`, and `pause`/`cancel` cannot tell that from a live runner (there
   is no reliable cross-platform "is this PID alive" check, see `--force`): they report the request
   with exit 0, and their message says what to do if the process is gone. A running
-  automated verification command is ended with its child processes; the item then waits without a
-  verdict, and the next `work run` releases it for a new attempt that costs none. The stop switch
+  automated verification command is ended with its child processes and gets no verdict, whatever its
+  exit code. After a pause or Ctrl-C the item waits, and the next `work run` releases it for a new
+  attempt without counting the stopped one; after a cancel it is canceled for good. The stop switch
   does not interrupt a shell approval prompt: in a run without `-y` it waits for its answer in the
   run's own terminal.
 
@@ -1535,7 +1543,7 @@ register it with the account's credentials (`-User`/`-Password`) and start it on
   laufenden Items liegen; der nächste Versuch übernimmt sie.
 - **`work pause` and `work cancel` reach a live run only through a request.** While a `work run`
   holds the lock they leave a request for it and return at once; the run stops within about half
-  a second plus the rest of each agent's current step, or of a running verification command (see
+  a second plus the rest of each agent's current step; a running verification command ends at once (see
   "Stopping a live run from another process"). A run marked running with no process on it (never
   started, or crashed) is not paused (`work run`/`work resume` starts or continues it); `work cancel` works on it once its stale `work.lock` is gone.
 - **`work cancel`, `work add-items`, `work edit-item`, `work delete-item`.** `cancel` journals
