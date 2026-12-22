@@ -993,7 +993,9 @@ cannot ask for approval. It runs only programs on the allow list unless you
 pass `-y` to approve all commands.
 
 A request line longer than 32 MiB gets the error `-32600` with the id `null`.
-The server skips that line and keeps serving.
+The server skips that line and keeps serving. If the knowledge graph cannot be
+opened when `agentkit` is called, that call returns an error and the server keeps
+serving.
 
 #### Share a skill as a resource and a prompt
 

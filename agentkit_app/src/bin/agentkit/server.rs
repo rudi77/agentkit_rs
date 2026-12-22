@@ -10,7 +10,7 @@ use agentkit_app::acp_netz;
 use super::args::{exit_usage_error, meta_option_pos, nimm_option};
 use super::aufbau::{
     apply_hooks_flag, apply_model_override, build_agent, build_llm, build_mcp_hub,
-    graph_session_end, resolve_graph,
+    graph_session_end, resolve_graph, try_build_agent,
 };
 use super::ausfuehren::{run_task, TokenBudget};
 use super::freigabe::policy_ohne_rueckfrage;
@@ -89,7 +89,8 @@ pub(super) fn run_mcp_serve(
             if task.is_empty() {
                 return Err("'prompt' fehlt".to_string());
             }
-            let agent = build_agent(&delegate_args, pal, hub.clone(), Some(approve.clone())).agent;
+            let agent =
+                try_build_agent(&delegate_args, pal, hub.clone(), Some(approve.clone()))?.agent;
             // Die Spur des Agenten geht auf stderr — stdout gehört dem Protokoll.
             let mut renderer = Renderer {
                 show_steps: false,
@@ -219,7 +220,8 @@ pub(super) fn run_acp(rest: &[String], command: Option<&serde_json::Value>) -> s
             resolve_graph(&mut sitzung, false);
             let policy = policy_ohne_rueckfrage(args.yes);
             let approve: ApproveFn = Arc::new(move |cmd: &str| policy(cmd) || frage(cmd));
-            let mut agent = build_agent(&sitzung, Pal::plain(), hub.clone(), Some(approve)).agent;
+            let mut agent =
+                try_build_agent(&sitzung, Pal::plain(), hub.clone(), Some(approve))?.agent;
             // Each editor session is a session of its own, in its directory.
             let session_hooks = agentkit::WorkspaceHooks::start_session(&sitzung.workspace)
                 .map_err(|e| format!("Could not start hook session: {e}"))?;
