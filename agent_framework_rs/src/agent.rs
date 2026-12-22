@@ -1442,7 +1442,12 @@ impl Agent {
             ));
         }
         // Before this step's tools run: what the model saw, and what is gone.
-        let left = self.verlauf().take_left_carriers();
+        // A request with the raw history shows every note in full; what the
+        // managed context dropped is then reported at its next render.
+        let left = match ctx_messages {
+            Some(_) => self.verlauf().take_left_carriers(),
+            None => Vec::new(),
+        };
         self.tools.step_started(&left);
         self.report_complete_calls(on_event);
         on_event(self.context_snapshot_event(-1, "", Some(step)));
