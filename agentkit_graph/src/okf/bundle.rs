@@ -674,38 +674,24 @@ pub fn commit(
         .collect();
     touched_entities.extend(verdraengt.iter().cloned());
 
-    // A document at a new path must not overwrite the user's own file.
-    let entity_moves = touched_entities
-        .iter()
-        .map(|id| (layout_old.entity_path(id), layout_next.entity_path(id)));
-    let episode_moves = touched_episodes
-        .iter()
-        .map(|id| (layout_old.episode_path(id), layout_next.episode_path(id)));
-    for (old, new) in entity_moves.chain(episode_moves) {
-        let Some(path) = new.filter(|_| new != old).map(|rel| root.join(rel)) else {
-            continue;
-        };
-        if path.exists() && load_file(root, &path)?.is_empty() {
-            return Err(foreign_file(&path));
+    // Every target is read before anything is written ([`read_target`]).
+    for id in &touched_episodes {
+        if let Some(path) = layout_next.episode_path(id) {
+            read_target(root, &root.join(path))?;
         }
     }
 
     // The layout can differ from the disk: a document was renamed back from
     // quarantine by hand, or a quarantined one was deleted, which frees its
-    // name for a record that lies at another path. So every target is read
-    // before anything is written. The user's own file ends the commit, and a
-    // record whose document would be overwritten is written to its own path
-    // first.
+    // name for a record that lies at another path. A record whose document
+    // would be overwritten is written to its own path first.
     let mut displaced: Vec<EntityId> = Vec::new();
     let mut to_check: Vec<EntityId> = touched_entities.iter().cloned().collect();
     while let Some(id) = to_check.pop() {
         let Some(path) = layout_next.entity_path(&id).map(|rel| root.join(rel)) else {
             continue;
         };
-        let records = match load_file(root, &path) {
-            Ok(records) if records.is_empty() && path.exists() => return Err(foreign_file(&path)),
-            records => records.unwrap_or_default(),
-        };
+        let records = read_target(root, &path)?;
         let Some(owner) = records.iter().find_map(|op| match op {
             GraphOp::Entity(e) if e.id != id => Some(&e.id),
             _ => None,
@@ -784,9 +770,9 @@ pub fn commit(
     //    woanders liegt (Promotion). Ein Absturz zwischen 1/2 und hier
     //    hinterlässt dieselbe ID in zwei Dateien — genau die Situation, die
     //    die Revisions-Regel in `load` auflöst.
-    //    Nicht löschen, wenn am alten Pfad inzwischen das Dokument einer
-    //    ANDEREN Entity liegt (Schritt 0) — das wäre deren frisch
-    //    geschriebene Datei.
+    //    Never the document of ANOTHER entity, written in step 0, and never
+    //    the user's own file: the layout can name a path at which the record
+    //    does not lie.
     let belegt: HashSet<&str> = layout_next
         .entity_paths
         .values()
@@ -798,7 +784,7 @@ pub fn commit(
         {
             if old_path != new_path && !belegt.contains(old_path) {
                 let full = root.join(old_path);
-                if full.exists() {
+                if read_target(root, &full).is_ok_and(|records| holds_entity(&records, id)) {
                     std::fs::remove_file(&full)
                         .map_err(|e| GraphError::Io(format!("{}: {e}", full.display())))?;
                 }
@@ -975,12 +961,7 @@ fn find_orphans(root: &Path, layout: &Layout) -> Result<Vec<std::path::PathBuf>,
     let mut documents = HashSet::new();
     let mut orphans = Vec::new();
     for path in files {
-        let records = load_file(root, &path).map_err(|e| {
-            GraphError::Invalid(format!(
-                "nothing changed, because a document cannot be read: {e} \
-                 (`agentkit graph doctor --repair` sets such documents aside)"
-            ))
-        })?;
+        let records = load_file(root, &path).map_err(unreadable)?;
         if records.is_empty() {
             continue; // the user's own Markdown
         }
@@ -1000,6 +981,37 @@ fn find_orphans(root: &Path, layout: &Layout) -> Result<Vec<std::path::PathBuf>,
         }
     }
     Ok(orphans)
+}
+
+/// The records at a path that is about to be written; none if it is free.
+/// Fails for everything that a write would destroy: the user's own file,
+/// anything but a regular file, and a document that cannot be read.
+fn read_target(root: &Path, path: &Path) -> Result<Vec<GraphOp>, GraphError> {
+    match std::fs::symlink_metadata(path) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(GraphError::Io(format!("{}: {e}", path.display()))),
+        // Never opened: reading a pipe would block with the commit lock held.
+        Ok(meta) if !meta.is_file() => return Err(foreign_file(path)),
+        Ok(_) => {}
+    }
+    let records = load_file(root, path).map_err(unreadable)?;
+    if records.is_empty() {
+        return Err(foreign_file(path));
+    }
+    Ok(records)
+}
+
+fn holds_entity(records: &[GraphOp], id: &str) -> bool {
+    records
+        .iter()
+        .any(|op| matches!(op, GraphOp::Entity(e) if e.id == id))
+}
+
+fn unreadable(e: GraphError) -> GraphError {
+    GraphError::Invalid(format!(
+        "nothing changed, because a document cannot be read: {e} \
+         (`agentkit graph doctor --repair` sets such documents aside)"
+    ))
 }
 
 fn foreign_file(path: &Path) -> GraphError {
