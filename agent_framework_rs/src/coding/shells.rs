@@ -468,24 +468,37 @@ mod tests {
     }
 
     /// The probe tells a running process from an ended one, also while a
-    /// handle (`child`) still keeps the ended one's pid in use.
+    /// handle (`child`) still keeps the ended one's pid in use. It cannot take
+    /// the right to enumerate processes away, so it does not show why
+    /// `tasklist` was replaced.
     #[cfg(windows)]
     #[test]
     fn the_grandchild_probe_tells_running_from_ended() {
-        let mut child = std::process::Command::new("powershell")
-            .args([
-                "-NoProfile",
-                "-NonInteractive",
-                "-Command",
-                "Start-Sleep 60",
-            ])
-            .stdin(std::process::Stdio::null())
-            .spawn()
-            .unwrap();
-        let pid = child.id();
+        /// A failing assertion must not leave the process behind.
+        struct EndOnDrop(std::process::Child);
+        impl Drop for EndOnDrop {
+            fn drop(&mut self) {
+                let _ = self.0.kill();
+                let _ = self.0.wait();
+            }
+        }
+
+        let mut child = EndOnDrop(
+            std::process::Command::new("powershell")
+                .args([
+                    "-NoProfile",
+                    "-NonInteractive",
+                    "-Command",
+                    "Start-Sleep 60",
+                ])
+                .stdin(std::process::Stdio::null())
+                .spawn()
+                .unwrap(),
+        );
+        let pid = child.0.id();
         assert!(grandchild_alive(pid), "running");
-        child.kill().unwrap();
-        child.wait().unwrap();
+        child.0.kill().unwrap();
+        child.0.wait().unwrap();
         assert!(!grandchild_alive(pid), "ended, handle still open");
         drop(child);
         assert!(ends_soon(pid), "ended, pid released");
