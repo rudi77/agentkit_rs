@@ -1443,6 +1443,10 @@ fn resolve_executor_kind(field: Option<ExecutorField>) -> Result<ExecutorKind, S
 /// auf eine ID, die es im Zustand noch nicht gibt, und wird als „existiert
 /// nicht" abgelehnt. Ein Zyklus ist damit strukturell unmöglich (§ siehe
 /// Plan), nicht nur durch eine Konvention.
+///
+/// All or nothing: every entry is applied to a copy of the state first, and
+/// only a file without an error reaches the journal. Otherwise the corrected
+/// file would add the entries before the error a second time.
 fn load_items_file(
     store: &WorkStore,
     run_id: &str,
@@ -1473,6 +1477,8 @@ fn load_items_file(
         .map(|p| p.budget.max_attempts_per_item)
         .unwrap_or_else(|| WorkBudget::default().max_attempts_per_item);
 
+    let mut planned = WorkState::clone(&store.snapshot());
+    let mut events = Vec::with_capacity(entries.len());
     for (idx, entry) in entries.into_iter().enumerate() {
         let position = idx + 1;
         let title = entry.title.trim();
@@ -1519,9 +1525,8 @@ fn load_items_file(
         let executor = resolve_executor_kind(entry.executor)
             .map_err(|e| format!("Item Position {position} ('{title}'): {e}"))?;
 
-        let snapshot = store.snapshot();
-        let id = snapshot.next_item_id();
-        if let Err(e) = snapshot.validate_dependencies(&id, &entry.depends_on) {
+        let id = planned.next_item_id();
+        if let Err(e) = planned.validate_dependencies(&id, &entry.depends_on) {
             return Err(format!("Item Position {position} ('{title}', {id}): {e}"));
         }
 
@@ -1547,9 +1552,14 @@ fn load_items_file(
             max_attempts: max_attempts_default,
             updated_at_ms: now_ms(),
         };
-        store
-            .submit(WorkEvent::WorkItemCreated { item })
-            .map_err(|e| e.to_string())?;
+        let event = WorkEvent::WorkItemCreated { item };
+        planned
+            .apply(&event)
+            .map_err(|e| format!("Item Position {position} ({id}): {e}"))?;
+        events.push(event);
+    }
+    for event in events {
+        store.submit(event).map_err(|e| e.to_string())?;
     }
     Ok(())
 }

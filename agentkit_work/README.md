@@ -1594,7 +1594,9 @@ register it with the account's credentials (`-User`/`-Password`) and start it on
   cancels itself once its workers have stopped. Worktrees of items that were running stay behind
   (see "Ein Worktree bleibt liegen"). `add-items` appends the
   entries of an `--items` file to the latest run through the same loader as `create --items`
-  (`depends_on` may also name existing items); a completed or canceled run refuses it.
+  (`depends_on` may also name existing items); a completed or canceled run refuses it. The loader
+  checks the whole file before it adds the first item: a file with an error adds nothing, and the
+  message names the position of the entry, so the corrected file can be added as a whole.
   `edit-item` and `delete-item` change existing items through their own journal events (see
   "Editing and deleting items" above); like every writer, they need the project lock.
 - **Kein `fsync` beim Anhängen.** Das Journal wird geschrieben und geflusht, aber nicht
