@@ -166,7 +166,7 @@ gh release view vX.Y.Z-rc.N --json isPrerelease,assets,body
 ## 7. Report
 
 1. Tag, commit and link to the release.
-2. Workflow run with the result of the sixteen jobs.
+2. Workflow run with the result of the 23 jobs.
 3. Assets and pre-release status, as observed.
 4. What was not checked, with the reason.
 5. Next step: `rc-test` for a candidate, website PR for a stable release.
