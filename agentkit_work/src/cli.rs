@@ -4382,6 +4382,27 @@ fn cmd_approve(
         Ok(t) => t,
         Err(code) => return code,
     };
+    let workspace = store
+        .snapshot()
+        .project
+        .as_ref()
+        .map(|p| p.workspace.clone())
+        .unwrap_or_default();
+    match crate::delivery::check(&store, &workspace, &item_id, &attempt_id) {
+        Ok(crate::delivery::Delivery::Present) => {}
+        Ok(crate::delivery::Delivery::Missing(problem)) => {
+            let _ = writeln!(
+                err,
+                "[ERROR] Work item '{item_id}' cannot be approved: {problem}. 'agentkit work run \
+                 {project_id}' releases it for a new attempt."
+            );
+            return ExitCode::GeneralError;
+        }
+        Err(e) => {
+            report_work_error(err, &e);
+            return ExitCode::GeneralError;
+        }
+    }
     let reason = flags.value(&["--reason"]);
     let at_ms = now_ms();
     // Für die Promotion unten gebraucht — VOR dem Statuswechsel gelesen, aber
