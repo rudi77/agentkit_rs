@@ -3,6 +3,7 @@
 
 use super::args::Args;
 use super::aufbau::{apply_reasoning_effort, apply_wire_api, use_configured_model};
+use super::terminal::eprintln;
 
 /// Kommandozeile (samt Profil eines eigenen Befehls) → fertige [`Args`], mit
 /// Reasoning-Effort und Leitungsformat in der Umgebung und aufgelöstem

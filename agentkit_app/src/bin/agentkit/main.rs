@@ -47,6 +47,7 @@ mod repl;
 mod server;
 mod sitzung;
 mod start;
+mod terminal;
 mod verben;
 
 use args::{meta_option_pos, Args};
@@ -62,6 +63,7 @@ use render::{MarkdownStream, Renderer};
 use repl::{banner, repl, ReplCtx};
 use server::{run_acp, run_mcp_serve};
 use sitzung::{chosen_session, load_session, resolve_session};
+use terminal::{eprintln, println};
 use verben::{
     emit_pdf_text, resolve_command, run_checkpoints_cmd, run_config_cmd, run_graph_cmd,
     run_packages_cmd, run_upgrade_cmd, run_viz_cmd, run_work_cmd, run_workspace_cmd,

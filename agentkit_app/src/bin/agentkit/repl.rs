@@ -17,6 +17,7 @@ use super::ausfuehren::{build_dummy, run_task, TokenBudget, TraceSink};
 use super::freigabe::{handle_permissions, Permissions};
 use super::render::{abbrev, notify, Renderer, NOTIFY_AFTER};
 use super::sitzung::{print_sessions, save_session};
+use super::terminal::{eprintln, println};
 use super::{Pal, CURRENT_CANCEL, INT_COUNT};
 
 /// `/add-dir` und `/workspace` — die Logik liegt in [`agentkit::workspaces`]
@@ -1418,6 +1419,28 @@ mod tests {
         std::fs::write(dir.join("src/lib.rs"), "x").unwrap();
         std::fs::write(dir.join(".versteckt"), "x").unwrap();
         dir
+    }
+
+    /// The history on the terminal is filtered; the exported file is not.
+    #[test]
+    fn history_display_carries_no_control_characters() {
+        let text = "a\x1b[2Jb\x1b]0;title\x07c";
+        let mut agent =
+            Agent::builder(std::sync::Arc::new(agentkit::testing::FakeLlm::new(vec![]))).build();
+        agent.memory.add_user(text);
+        let pal = Pal::plain();
+
+        crate::terminal::take_captured();
+        handle_export(&[], &agent, pal);
+        handle_context(&agent, &["alles"], pal);
+        let shown = crate::terminal::take_captured();
+        assert_eq!(shown.matches("a [2Jb ]0;title c").count(), 2, "{shown:?}");
+        assert_eq!(shown, agentkit::printable_text(&shown));
+
+        let file = tmp_ws("export_original").join("history.md");
+        handle_export(&[file.to_str().unwrap()], &agent, pal);
+        assert!(std::fs::read_to_string(&file).unwrap().contains(text));
+        std::fs::remove_dir_all(file.parent().unwrap()).ok();
     }
 
     #[test]
