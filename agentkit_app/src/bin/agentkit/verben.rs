@@ -28,7 +28,7 @@ use super::aufbau::provider_luecke;
 #[cfg(all(feature = "work", feature = "openai"))]
 use super::aufbau::wire_api_error;
 #[cfg(feature = "work")]
-use super::aufbau::{build_llm, work_provider_error};
+use super::aufbau::{build_llm, headless_provider_error};
 #[cfg(feature = "work")]
 use super::ausfuehren::open_trace;
 #[cfg(feature = "work")]
@@ -535,7 +535,8 @@ pub(super) fn run_config_cmd(sub: Option<&str>) -> std::io::Result<()> {
                 println!("✓ Anthropic is set up (Azure and OpenAI are not).");
             } else {
                 eprintln!(
-                    "! No provider is set up; agentkit would run in demo mode.\n  \
+                    "! No provider is set up: an interactive session runs in demo mode,\n  \
+                     a headless run ends with exit 3.\n  \
                      Set endpoint, api_key and deployment for Azure in config.json, or\n  \
                      openai.base_url for a local server (Ollama and others), or the\n  \
                      environment variable OPENAI_API_KEY or ANTHROPIC_API_KEY."
@@ -652,7 +653,7 @@ pub(super) fn run_work_cmd(rest: &[String]) -> std::io::Result<()> {
     // Errors go back as `Err`; `agentkit_work::cli` reports them and exits
     // with `ContextError` before it opens the store.
     let llm_builder = |provider: &str, demo: bool| -> Result<Arc<dyn agentkit::Llm>, String> {
-        work_provider_error(provider, demo)?;
+        headless_provider_error(provider, demo)?;
         #[cfg(feature = "openai")]
         if !demo {
             wire_api_error(provider)?;

@@ -1163,8 +1163,8 @@ echte Umgebungsvariable  >  .env im Arbeitsverzeichnis  >  ~/.agentkit/config.js
 
 Alle drei speisen dieselben Variablen (`AZURE_OPENAI_*` / `OPENAI_API_KEY` /
 `OPENAI_BASE_URL` / `ANTHROPIC_*`) — der Rest des Codes liest weiter nur die Umgebung. Platzhalter (`<…>`)
-in der Config gelten als *nicht gesetzt*, eine frische Vorlage landet also sauber im
-Demo-Modus.
+in der Config gelten als *nicht gesetzt*. With a fresh template, an interactive session therefore
+runs in demo mode, and a headless run (`-p`, a pipe, `--format json`, …) ends with exit 3.
 
 Zwei Ausnahmen bei der `.env`, weil sie zum Projekt gehört (auch zu einem fremden, frisch
 geklonten): Variablen, die Programme starten oder Rückfragen abschalten
@@ -1440,7 +1440,7 @@ unter `agentkit --help all` dokumentiert; `agentkit --help` zeigt nur die häufi
 | `0` | Erfolg — Resultat auf `stdout` geflusht. |
 | `1` | Unerwarteter Laufzeitfehler. |
 | `2` | API/Netz (Modell unerreichbar, Rate-Limit) — **beim Orchestrator**. |
-| `3` | Kontext zu groß oder Prompt ungültig/leer. |
+| `3` | Context too large, prompt invalid or empty, or no provider set up for a headless run. |
 | `4` | Erzwungenes `--format` bzw. `--schema` trotz Retries nicht erzeugbar. |
 | `124` | `--timeout` abgelaufen (wie `timeout(1)`). |
 

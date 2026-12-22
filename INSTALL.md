@@ -4,10 +4,11 @@
 **Rust**-Build (One-shot, REPL und — mit Feature `tui` — ein interaktives
 Terminal-UI).
 
-> Ohne API-Key läuft ein eingebauter, netzfreier **Demo-Modus** — die Executable ist
-> also sofort nach der Installation nutzbar. Für ein echtes Modell setzt du
-> `OPENAI_API_KEY` (optional `OPENAI_MODEL`), `ANTHROPIC_API_KEY` (optional
-> `ANTHROPIC_MODEL`) oder die `AZURE_OPENAI_*`-Variablen.
+> Without an API key, agentkit runs in a built-in offline **demo mode** at the terminal, so
+> the executable is usable right after the installation. A headless run (`-p`, a pipe,
+> `--format json`, …) needs `--demo` for that; without a provider it ends with exit 3. For a
+> real model set `OPENAI_API_KEY` (optionally `OPENAI_MODEL`), `ANTHROPIC_API_KEY`
+> (optionally `ANTHROPIC_MODEL`) or the `AZURE_OPENAI_*` variables.
 
 ```bash
 agentkit "Was ist 17 + 25?"     # One-shot: Auftrag ausführen, Antwort streamen
@@ -400,9 +401,9 @@ Setup-Skript legt sie an; von Hand geht es mit `agentkit config init`.
 }
 ```
 
-Nur die drei Azure-Werte müssen eingetragen werden. **Platzhalter in spitzen Klammern
-werden ignoriert** — eine unausgefüllte Datei führt zum netzfreien Demo-Modus, nicht zu
-einem 401 vom Endpunkt.
+Only the three Azure values are required. **Placeholders in angle brackets are ignored**:
+with a file that is not filled in, an interactive session runs in demo mode and a headless
+run ends with exit 3, instead of a 401 from the endpoint.
 
 `models` gibt Modellen einen Namen: `provider` (`azure`, `openai`, `openai/responses` =
 OpenAI-Abschnitt fest auf der Responses API, oder `anthropic`) und

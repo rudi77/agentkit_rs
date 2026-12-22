@@ -280,19 +280,18 @@ pub(super) fn selects_demo(args: &Args) -> bool {
             .all(|p| provider_luecke(p).is_some())
 }
 
-/// Headless abort: a named provider that is not set up ends the run with
-/// `ContextError` instead of silently falling back (automatic selection or
-/// demo). No-op with `demo` or when the provider is usable.
+/// Headless abort of the main CLI: ends the run with `ContextError` when
+/// [`headless_provider_error`] finds no provider for it.
 pub(super) fn exit_if_provider_missing(provider: &str, demo: bool) {
-    if let Err(e) = provider_missing_error(provider, demo) {
+    if let Err(e) = headless_provider_error(provider, demo) {
         eprintln!("[ERROR] {e}");
         std::process::exit(agentkit::ExitCode::ContextError.code());
     }
 }
 
-/// The check behind [`exit_if_provider_missing`], without exiting: `Err`
-/// carries the message (without the `[ERROR]` prefix).
-pub(super) fn provider_missing_error(provider: &str, demo: bool) -> Result<(), String> {
+/// A provider named explicitly must be set up. `Err` carries the message
+/// (without the `[ERROR]` prefix).
+fn provider_missing_error(provider: &str, demo: bool) -> Result<(), String> {
     match (!demo).then(|| provider_luecke(provider)).flatten() {
         Some(reason) => Err(format!(
             "Anbieter »{provider}« ist nicht eingerichtet: {reason}.\n        \
@@ -303,12 +302,11 @@ pub(super) fn provider_missing_error(provider: &str, demo: bool) -> Result<(), S
     }
 }
 
-/// The provider check of `agentkit work run`/`resume`: like
-/// [`provider_missing_error`], and `auto` needs a provider it can select too.
-/// Its fallback is demo mode, whose scripted answers can complete the items of
-/// an unattended run with exit 0.
-#[cfg(feature = "work")]
-pub(super) fn work_provider_error(provider: &str, demo: bool) -> Result<(), String> {
+/// The provider check of every run without a human in front of it (headless
+/// one-shot, `agentkit work run`/`resume`): like [`provider_missing_error`],
+/// and `auto` needs a provider it can select too. Its fallback is demo mode,
+/// whose scripted answer a script would take for a result with exit 0.
+pub(super) fn headless_provider_error(provider: &str, demo: bool) -> Result<(), String> {
     provider_missing_error(provider, demo)?;
     if demo || provider != "auto" {
         return Ok(());

@@ -154,7 +154,7 @@ Custom slash commands (`/NAME args` in REPL and TUI) are `PromptCommand`s (`src/
 
 ### The executable as a Unix filter
 
-Stream contract (hexagonal — the agent core is untouched): **stdin** = context only (piped input is appended to the query); **stdout** = only the final, cleaned result when piped / `-p` / `--format json`; **stderr** = everything else (status, tool trace, ReAct thoughts). Exit codes: `0` ok, `1` runtime error (and "no" under `--check`), `2` API/network, `3` context too large or prompt invalid, `4` `--format`/`--schema` not satisfiable after retries, `124` `--timeout` expired. Keep these stable — pipelines in `examples/accounts_payable` depend on them.
+Stream contract (hexagonal — the agent core is untouched): **stdin** = context only (piped input is appended to the query); **stdout** = only the final, cleaned result when piped / `-p` / `--format json`; **stderr** = everything else (status, tool trace, ReAct thoughts). Exit codes: `0` ok, `1` runtime error (and "no" under `--check`), `2` API/network, `3` context too large, prompt invalid or no provider set up for a headless run, `4` `--format`/`--schema` not satisfiable after retries, `124` `--timeout` expired. Keep these stable — pipelines in `examples/accounts_payable` depend on them.
 
 Two behaviours that surprise people scripting the CLI:
 
