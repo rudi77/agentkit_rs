@@ -88,7 +88,7 @@ bestanden“. Für jede Variante (voll und cli) und unter Linux/WSL laufen lasse
 Dazu von Hand:
 
 - **cli-Variante:** `--version`, und `--tui` muss mit „kein TUI“ abweisen
-  (Exit 0, also auf die Meldung achten).
+  (Exit 1).
 - **TUI:** starten, mit `--demo` „17 + 25“ fragen, mit zweimal Ctrl+D beenden;
   braucht eine echte Konsole (Abschnitt 6).
 - **`graph doctor --repair` am Terminal:** in einem Wegwerf-Workspace mit

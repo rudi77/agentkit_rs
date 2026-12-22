@@ -152,6 +152,8 @@ erwarte 0 "Nothing changed" "work migrate, Journal aktuell" -- "$BIN" work migra
 # Erst abbrechen: So erreichte `work run` auch mit Anbieter kein Modell.
 erwarte 0 "canceled" "work cancel" -- "$BIN" work cancel rc-test
 erwarte 3 "No model provider is set up" "work run ohne Anbieter" -- "$BIN" work run rc-test -y
+erwarte 3 "No model provider is set up" "-p ohne Anbieter" -- "$BIN" --no-graph -p hallo
+erwarte 3 "No model provider is set up" "config show ohne Anbieter" -- "$BIN" config show
 erwarte 1 "cannot be resumed" "work run nach cancel" -- "$BIN" work run rc-test --demo
 
 mkdir -p .agentkit/graph/canonical .agentkit/graph/working
