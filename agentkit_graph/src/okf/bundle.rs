@@ -675,11 +675,18 @@ pub fn commit(
         &touched_entities,
         &touched_episodes,
     );
-    write_indexes(root, next, &layout_next, Some(&refresh))
+    write_indexes(root, next, &layout_next, Some(&refresh))?;
+    remove_stale_indexes(root, previous, &layout_old, &layout_next)
 }
 
 /// Rewrites the whole bundle from `index` and removes orphaned graph documents.
 pub fn rebuild(root: &Path, index: &GraphIndex) -> Result<(), GraphError> {
+    rewrite(root, index, index)
+}
+
+/// Like [`rebuild`], for an `index` that replaces `previous`: also removes the
+/// index files of scopes that only `previous` contains.
+pub fn rewrite(root: &Path, previous: &GraphIndex, index: &GraphIndex) -> Result<(), GraphError> {
     pruefe_schreibbare_struktur(root)?;
     let layout = Layout::from_index(index);
     let orphans = find_orphans(root, &layout)?;
@@ -701,7 +708,7 @@ pub fn rebuild(root: &Path, index: &GraphIndex) -> Result<(), GraphError> {
         std::fs::remove_file(&path)
             .map_err(|e| GraphError::Io(format!("{}: {e}", path.display())))?;
     }
-    Ok(())
+    remove_stale_indexes(root, previous, &Layout::from_index(previous), &layout)
 }
 
 fn refresh_dirs(
@@ -711,6 +718,7 @@ fn refresh_dirs(
     touched_episodes: &HashSet<EpisodeId>,
 ) -> HashSet<String> {
     let old_target_dirs = target_dirs(layout_old);
+    let next_target_dirs = target_dirs(layout_next);
     let mut dirs = HashSet::new();
 
     for id in touched_entities {
@@ -729,12 +737,11 @@ fn refresh_dirs(
         }
     }
 
-    // Ein NEUES Zielverzeichnis braucht zusätzlich einen Link aus der
-    // Ebenen-`index.md` — ein bereits vorhandenes Ziel ändert an der
-    // Ebenen-`index.md` nichts.
+    // The layer `index.md` links every target directory. It changes only when
+    // a directory is new or no longer has any document.
     let mut layer_dirs = Vec::new();
     for dir in &dirs {
-        if !old_target_dirs.contains(dir) {
+        if !old_target_dirs.contains(dir) || !next_target_dirs.contains(dir) {
             if let Some(layer) = dir.split('/').next() {
                 layer_dirs.push(layer.to_string());
             }
@@ -859,6 +866,67 @@ fn foreign_file(path: &Path) -> GraphError {
          Rename or move the file and try again.",
         path.display()
     ))
+}
+
+/// Deletes the index files of scopes that lost their last document between
+/// `previous` and `next`; otherwise they would keep listing removed records.
+///
+/// A file goes only when it is what this module wrote for `previous`. Anything
+/// else is the user's work and stays.
+fn remove_stale_indexes(
+    root: &Path,
+    previous: &GraphIndex,
+    layout_old: &Layout,
+    layout_next: &Layout,
+) -> Result<(), GraphError> {
+    for dir in target_dirs(layout_old).difference(&target_dirs(layout_next)) {
+        let entities = entities_in_dir(previous, layout_old, dir);
+        let has_episodes = !episodes_in_dir(previous, layout_old, dir).is_empty();
+        let written = render_target_index(dir, &entities, has_episodes);
+        remove_if_unchanged(&root.join(dir).join("index.md"), &written, false)?;
+    }
+    for dir in episode_scopes(layout_old).difference(&episode_scopes(layout_next)) {
+        let episodes = episodes_in_dir(previous, layout_old, dir);
+        let dir = root.join(dir);
+        // Documents keep whole seconds, so a reload can swap two log entries of
+        // the same second.
+        remove_if_unchanged(&dir.join("log.md"), &render_log(&episodes), true)?;
+        let written = render_episodes_index(&episodes);
+        remove_if_unchanged(&dir.join("episodes/index.md"), &written, false)?;
+    }
+    Ok(())
+}
+
+/// The scope directories that contain episodes.
+fn episode_scopes(layout: &Layout) -> BTreeSet<String> {
+    layout
+        .episode_paths
+        .values()
+        .map(|path| dir_of(&dir_of(path)))
+        .collect()
+}
+
+/// Deletes the regular file `path` if it contains exactly `written`, apart from
+/// CRLF line ends and, with `any_order`, the order of the lines.
+fn remove_if_unchanged(path: &Path, written: &str, any_order: bool) -> Result<(), GraphError> {
+    // Not following links, and never opening a pipe, which would block.
+    if !std::fs::symlink_metadata(path).is_ok_and(|meta| meta.is_file()) {
+        return Ok(());
+    }
+    let Ok(text) = std::fs::read_to_string(path) else {
+        return Ok(());
+    };
+    let text = text.replace("\r\n", "\n");
+    let sorted = |text: &str| {
+        let mut lines: Vec<String> = text.split('\n').map(str::to_string).collect();
+        lines.sort();
+        lines
+    };
+    if text == written || (any_order && sorted(&text) == sorted(written)) {
+        std::fs::remove_file(path)
+            .map_err(|e| GraphError::Io(format!("{}: {e}", path.display())))?;
+    }
+    Ok(())
 }
 
 // ---------------------------------------------------------------------------
@@ -1949,5 +2017,25 @@ mod tests {
                 out.push(path);
             }
         }
+    }
+
+    /// Reading a pipe would block the commit, and a link is not followed.
+    #[cfg(unix)]
+    #[test]
+    fn only_a_regular_index_file_is_read_and_deleted() {
+        let dir = TempDir::new("irregular-index");
+        let pipe = dir.path.join("pipe.md");
+        let made = std::process::Command::new("mkfifo").arg(&pipe).status();
+        assert!(made.unwrap().success());
+        let (target, link) = (dir.path.join("target.md"), dir.path.join("link.md"));
+        std::fs::write(&target, "# x\n").unwrap();
+        std::os::unix::fs::symlink(&target, &link).unwrap();
+
+        for path in [&pipe, &link] {
+            remove_if_unchanged(path, "# x\n", false).unwrap();
+            assert!(std::fs::symlink_metadata(path).is_ok(), "{path:?}");
+        }
+        remove_if_unchanged(&target, "# x\n", false).unwrap();
+        assert!(!target.exists());
     }
 }
