@@ -3,7 +3,7 @@
 use std::collections::BTreeMap;
 use std::io::Write;
 
-use agentkit::{ExitCode, OutputFormat};
+use agentkit::{printable_line, ExitCode, OutputFormat};
 use serde_json::{json, Value};
 
 use crate::model::{
@@ -14,9 +14,9 @@ use crate::state::WorkState;
 
 use super::display::{
     budget_json, budget_text, budget_usage, completion_reason_str, format_lease_remaining,
-    git_item_display, git_stray_item_branch_note, plan_shape_line, project_status_str,
+    git_item_display, git_stray_item_branch_note, joined, plan_shape_line, project_status_str,
     run_status_str, running_item_json, running_items_info, usage_lines, verification_policy_str,
-    BudgetUsage, RunningItemInfo,
+    write_printable, BudgetUsage, RunningItemInfo,
 };
 use super::flags::{dir_override_of, parse_flags_checked, parse_format, workspace_of};
 use super::project::{latest_run_id, open_project_read_only, work_root};
@@ -92,7 +92,11 @@ pub(super) fn cmd_status(args: &[String], out: &mut dyn Write, err: &mut dyn Wri
     let view = status_view(&snapshot, project);
     match format {
         OutputFormat::Json => print_status_json(out, &view),
-        OutputFormat::Text => print_status_text(out, &view),
+        OutputFormat::Text => {
+            let mut text = Vec::new();
+            print_status_text(&mut text, &view);
+            write_printable(out, &text);
+        }
     }
     ExitCode::Success
 }
@@ -269,7 +273,8 @@ fn print_project_and_run(out: &mut dyn Write, view: &StatusView<'_>) {
     let _ = writeln!(
         out,
         "Projekt       : {} ({})",
-        view.project.title, view.project.id
+        printable_line(&view.project.title),
+        printable_line(&view.project.id)
     );
     let _ = writeln!(
         out,
@@ -277,7 +282,12 @@ fn print_project_and_run(out: &mut dyn Write, view: &StatusView<'_>) {
         project_status_str(view.project.status)
     );
     if let (Some(rid), Some(r)) = (&view.run_id, view.run) {
-        let _ = writeln!(out, "Lauf          : {rid} — {}", run_status_str(r.status));
+        let _ = writeln!(
+            out,
+            "Lauf          : {} — {}",
+            printable_line(rid),
+            run_status_str(r.status)
+        );
         if let Some(reason) = r.completion_reason {
             let _ = writeln!(out, "Abschlussgrund: {}", completion_reason_str(reason));
         }
@@ -302,10 +312,18 @@ fn print_item_groups(out: &mut dyn Write, view: &StatusView<'_>) {
         let _ = writeln!(out, "Plan          : {line}");
     }
     if !items.blocked_items.is_empty() {
-        let _ = writeln!(out, "Blockiert     : {}", items.blocked_items.join(", "));
+        let _ = writeln!(
+            out,
+            "Blockiert     : {}",
+            joined(&items.blocked_items, ", ")
+        );
     }
     if !items.waiting_items.is_empty() {
-        let _ = writeln!(out, "Wartend       : {}", items.waiting_items.join(", "));
+        let _ = writeln!(
+            out,
+            "Wartend       : {}",
+            joined(&items.waiting_items, ", ")
+        );
     }
     if !items.awaiting_verification_items.is_empty() {
         let lines: Vec<String> = items
@@ -314,8 +332,8 @@ fn print_item_groups(out: &mut dyn Write, view: &StatusView<'_>) {
             .map(|v| {
                 format!(
                     "{} ({})",
-                    v["id"].as_str().unwrap_or("?"),
-                    v["hint"].as_str().unwrap_or("?")
+                    printable_line(v["id"].as_str().unwrap_or("?")),
+                    printable_line(v["hint"].as_str().unwrap_or("?"))
                 )
             })
             .collect();
@@ -327,7 +345,7 @@ fn print_item_groups(out: &mut dyn Write, view: &StatusView<'_>) {
         let lines: Vec<String> = items
             .swarm_items
             .iter()
-            .map(|(id, template)| format!("{id} ({template})"))
+            .map(|(id, template)| printable_line(&format!("{id} ({template})")))
             .collect();
         let _ = writeln!(out, "Schwarm-Items : {}", lines.join(", "));
     }
@@ -342,10 +360,10 @@ fn print_item_groups(out: &mut dyn Write, view: &StatusView<'_>) {
                 None => format!("{id} ({branch}, noch kein Commit)"),
             })
             .collect();
-        let _ = writeln!(out, "Git-Items     : {}", lines.join(", "));
+        let _ = writeln!(out, "Git-Items     : {}", joined(&lines, ", "));
     }
     if let Some(note) = &view.git_stray_note {
-        let _ = writeln!(out, "Hinweis       : {note}");
+        let _ = writeln!(out, "Hinweis       : {}", printable_line(note));
     }
 }
 
@@ -384,9 +402,9 @@ fn print_running_items(out: &mut dyn Write, running: &[RunningItemInfo]) {
         let _ = writeln!(
             out,
             "Aktuelles Item: {} '{}' — Agent {}, Versuch {}/{}, Lease {}",
-            r.item_id,
-            r.title,
-            r.agent_id,
+            printable_line(&r.item_id),
+            printable_line(&r.title),
+            printable_line(&r.agent_id),
             r.attempt_number,
             r.max_attempts,
             format_lease_remaining(r.lease_remaining_secs),

@@ -179,8 +179,9 @@ fn read_replay(path: &Path, mut input: impl BufRead) -> Result<Replay, WorkError
             }
             Err(LineError::Truncated(msg)) if input.fill_buf().map_err(io_error)?.is_empty() => {
                 eprintln!(
-                    "agentkit-work: discarding incomplete final line in {}: {msg}",
-                    path.display()
+                    "agentkit-work: discarding incomplete final line in {}: {}",
+                    path.display(),
+                    agentkit::printable_line(&msg)
                 );
                 replay.truncate_at = Some(start);
                 break;

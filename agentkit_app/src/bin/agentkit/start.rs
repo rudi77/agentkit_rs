@@ -1,7 +1,7 @@
 //! Startschritte, die mehrere Einstiege teilen: argv → [`Args`] und das Öffnen
 //! des Wissensgraphen. Den Agenten bauen die Einstiege weiterhin selbst.
 
-use super::args::Args;
+use super::args::{exit_usage_error, Args};
 use super::aufbau::{apply_reasoning_effort, apply_wire_api, use_configured_model};
 use super::terminal::eprintln;
 
@@ -14,23 +14,48 @@ pub(super) fn args_aus_argv(argv: &[String], command: Option<&serde_json::Value>
     apply_reasoning_effort(&args);
     apply_wire_api(&args);
     use_configured_model(&mut args, &agentkit::configured_models());
+    // The entry of a configured model names its own provider: an unknown one is
+    // the same mistake as an unknown `--provider`.
+    match agentkit::demo::parse_provider(&args.provider) {
+        Ok(provider) => args.provider = provider,
+        Err(e) => exit_usage_error(&format!("models in config.json: {e}")),
+    }
     args
 }
 
-/// Öffnet das Projekt-Bundle unter `dir`. Ein nicht öffenbarer Graph beendet
-/// den Prozess (Exit 1): wer `--graph` setzt, will ihn, und ein kaputtes
-/// Bundle unbemerkt zu überschreiben wäre der schlechteste Ausgang.
+/// Ends the process (exit 1) because the knowledge graph cannot be opened. For
+/// runs that serve one user; a server answers the request with the error instead.
+pub(super) fn exit_on_graph_error(e: String) -> ! {
+    eprintln!("[ERROR] {e}");
+    std::process::exit(agentkit::ExitCode::GeneralError.code());
+}
+
+/// Opens the project bundle in `dir`. A graph that cannot be opened is an
+/// error, never a run without it: whoever sets `--graph` wants it, and
+/// silently overwriting a broken bundle would be the worst outcome. The error
+/// may quote the document, so it is cut: a server sends it to its client.
 #[cfg(feature = "graph")]
+pub(super) fn open_graph(
+    dir: &str,
+    run_id: &str,
+    read_only: bool,
+    owner_key: Option<&str>,
+) -> Result<agentkit_app::GraphSetup, String> {
+    agentkit_app::open_graph(dir, run_id, read_only, owner_key).map_err(|e| {
+        let e = agentkit::one_line(&e, 500);
+        format!("Could not open the knowledge graph in {dir}: {e}")
+    })
+}
+
+/// [`open_graph`] for `work`: an error ends the process.
+#[cfg(all(feature = "graph", feature = "work"))]
 pub(super) fn graph_oeffnen_oder_beenden(
     dir: &str,
     run_id: &str,
     read_only: bool,
     owner_key: Option<&str>,
 ) -> agentkit_app::GraphSetup {
-    agentkit_app::open_graph(dir, run_id, read_only, owner_key).unwrap_or_else(|e| {
-        eprintln!("[FEHLER] --graph: {e}");
-        std::process::exit(agentkit::ExitCode::GeneralError.code());
-    })
+    open_graph(dir, run_id, read_only, owner_key).unwrap_or_else(|e| exit_on_graph_error(e))
 }
 
 /// Decides once per process whether this run registers the `swarm` tool, and

@@ -9,6 +9,8 @@ use crate::model::{id_order, now_ms, slug, RunStatus, WorkRun};
 use crate::state::WorkState;
 use crate::store::WorkStore;
 
+use super::display::indented;
+
 /// Kanonisiert einen Pfad, soweit auflösbar — sonst der rohe String
 /// unverändert (kein harter Fehler: `canonicalize` scheitert z. B., wenn das
 /// Ziel noch nicht existiert, und nicht jeder Aufrufer kennt hier ein
@@ -47,6 +49,26 @@ pub(super) fn unique_project_id(root: &Path, title: &str) -> String {
     }
 }
 
+/// Creates the directory of a new project and returns its ID with it. The
+/// directory is the reservation: if another process takes the ID first, the next
+/// free one is used.
+pub(super) fn reserve_project_dir(
+    root: &Path,
+    title: &str,
+) -> Result<(String, PathBuf), WorkError> {
+    let io = |path: &Path, e: std::io::Error| WorkError::Io(format!("{}: {e}", path.display()));
+    std::fs::create_dir_all(root).map_err(|e| io(root, e))?;
+    loop {
+        let id = unique_project_id(root, title);
+        let dir = root.join(&id);
+        match std::fs::create_dir(&dir) {
+            Ok(()) => return Ok((id, dir)),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => continue,
+            Err(e) => return Err(io(&dir, e)),
+        }
+    }
+}
+
 /// `git rev-parse HEAD` im Workspace — `None` bei jedem Fehler (kein Repo,
 /// kein `git` installiert, …): nicht jedes Vorhaben liegt in einem
 /// Git-Repository, das ist kein Fehler.
@@ -69,7 +91,8 @@ fn git_head(workspace: &str) -> Option<String> {
 }
 
 pub(super) fn report_work_error(err: &mut dyn Write, e: &WorkError) {
-    let _ = writeln!(err, "[FEHLER] {e}");
+    // The error may quote the journal, whose text is untrusted.
+    let _ = writeln!(err, "[ERROR] {}", indented(&e.to_string()));
 }
 
 /// Befund 3 des Security-Reviews: `-w`/`--dir` dienen bei `work run` nur zum
@@ -91,6 +114,8 @@ pub(super) fn warn_workspace_mismatch(
     let invoked = canonical_or_raw(invoked_workspace);
     let persisted = canonical_or_raw(persisted_workspace);
     if invoked != persisted {
+        let [invoked, persisted, persisted_workspace] =
+            [&invoked, &persisted, persisted_workspace].map(agentkit::printable_line);
         let _ = writeln!(
             err,
             "[WARNUNG] Dieser Aufruf impliziert Workspace '{invoked_workspace}' (aufgelöst: \
@@ -209,6 +234,17 @@ pub(super) fn start_first_run(
     workspace: &str,
     git_isolation: bool,
 ) -> Result<(), WorkError> {
+    store.submit(first_run_started(project_id, workspace, git_isolation))?;
+    Ok(())
+}
+
+/// The event of [`start_first_run`]. `cmd_create` also validates the items file
+/// with it, before there is a store.
+pub(super) fn first_run_started(
+    project_id: &str,
+    workspace: &str,
+    git_isolation: bool,
+) -> WorkEvent {
     let base_branch = if git_isolation {
         crate::git::current_branch(workspace)
             .ok()
@@ -226,6 +262,5 @@ pub(super) fn start_first_run(
         base_branch,
         completion_reason: None,
     };
-    store.submit(WorkEvent::RunStarted { run })?;
-    Ok(())
+    WorkEvent::RunStarted { run }
 }

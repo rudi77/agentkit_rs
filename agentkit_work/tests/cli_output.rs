@@ -578,3 +578,252 @@ fn run_stops_when_the_base_branch_cannot_be_restored() {
         "{err}"
     );
 }
+
+// ------------------------------------------------------- untrusted text
+
+/// A project whose stored texts carry control characters and a line that looks
+/// like another row.
+fn journal_with_control_characters(ws: &Path) {
+    let hostile = |text: &str| format!("{text}\u{1b}[2J\u{9b}\r\nW-99\tcompleted");
+    let mut project = project(ws, false);
+    if let WorkEvent::ProjectCreated { project } = &mut project {
+        project.title = hostile("Project");
+    }
+    let mut running = item(1, &[], VerificationPolicy::None);
+    running.title = hostile("Running");
+    running.executor = ExecutorKind::Swarm {
+        template: hostile("team"),
+    };
+    let tests = VerificationPolicy::AutomatedTests {
+        command: hostile("make"),
+    };
+    let mut waiting = item(2, &[], tests);
+    waiting.kind = WorkItemKind::Review;
+    let artifact = WorkArtifact {
+        id: "AR-1".into(),
+        work_item_id: "W-2".into(),
+        attempt_id: "A-2".into(),
+        kind: ArtifactKind::GitCommit,
+        rel_path: hostile("branch"),
+        summary: "commit".into(),
+        created_at_ms: 0,
+        commit_id: Some("abc123".into()),
+    };
+    let events = vec![
+        project,
+        run_started(None),
+        created(running),
+        created(waiting),
+        claimed(1, now_ms() + 3_600_000),
+        claimed(2, 1),
+        WorkEvent::ArtifactCreated { artifact },
+        finished(2, AttemptStatus::Succeeded),
+        WorkEvent::WorkItemSubmittedForVerification {
+            item: "W-2".into(),
+            attempt: "A-2".into(),
+            at_ms: 0,
+        },
+    ];
+    journal(ws, events);
+}
+
+fn assert_printable(verb: &str, out: &str) {
+    assert_eq!(out, agentkit::printable_text(out), "{verb}");
+    assert!(
+        !out.lines().any(|line| line.starts_with("W-99")),
+        "{verb}: {out}"
+    );
+}
+
+#[test]
+fn listings_show_stored_text_without_control_characters_or_extra_rows() {
+    let ws = tmp_dir("untrusted");
+    journal_with_control_characters(&ws);
+    for (words, shown) in [
+        (&["status", "demo"][..], "Running [2J"),
+        (&["list"], "Project [2J"),
+        (&["items", "demo"], "Running [2J"),
+        (&["events", "demo"], "branch [2J"),
+    ] {
+        let (code, out, err) = work(&ws, words);
+        assert_eq!((code, err.as_str()), (ExitCode::Success, ""), "{words:?}");
+        assert!(out.contains(shown), "{words:?}: {out}");
+        assert_printable(words[0], &out);
+    }
+}
+
+/// Ends `work watch` after its first picture. With a terminal as stdout of the
+/// test run, `watch` redraws until it is canceled.
+struct OnePicture {
+    text: Vec<u8>,
+    cancel: agentkit::Cancel,
+}
+
+impl std::io::Write for OnePicture {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.text.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.cancel.store(true, Ordering::SeqCst);
+        Ok(())
+    }
+}
+
+/// The picture of `work watch` without its own screen control codes.
+fn watch(ws: &Path) -> String {
+    let cancel = new_cancel();
+    let mut out = OnePicture {
+        text: Vec::new(),
+        cancel: cancel.clone(),
+    };
+    let build: &LlmBuilder<'_> = &|_: &str, _: bool| Err("`watch` asks no model".to_string());
+    let deps = WorkCliDeps {
+        llm: build,
+        approve: Arc::new(|_: &str| false),
+        extra_tools: None,
+        cancel,
+        graph: None,
+        build_executor: None,
+        system_extra: None,
+        agent_setup: None,
+        protect_paths: Vec::new(),
+        allow_read: Vec::new(),
+        trace: None,
+    };
+    let argv = ["watch", "demo", "-w", &ws.to_string_lossy()].map(str::to_string);
+    let mut err = Vec::new();
+    let code = dispatch_with_io(&argv, deps, &mut out, &mut err);
+    let err = String::from_utf8(err).unwrap();
+    assert_eq!((code, err.as_str()), (ExitCode::Success, ""));
+    let text = String::from_utf8(out.text).unwrap();
+    let text = text
+        .strip_prefix("\u{1b}[?25l\u{1b}[2J\u{1b}[H")
+        .unwrap_or(&text);
+    text.strip_suffix("\u{1b}[?25h").unwrap_or(text).to_string()
+}
+
+#[test]
+fn watch_shows_stored_text_without_control_characters_or_extra_rows() {
+    let ws = tmp_dir("untrusted_watch");
+    journal_with_control_characters(&ws);
+    let out = watch(&ws);
+    assert!(out.contains("Project [2J"), "{out}");
+    assert!(out.contains("\nTimeline (last 10):\n"), "{out}");
+    assert_printable("watch", &out);
+}
+
+/// IDs are stored text too: a failed item, one that depends on it, and the run.
+#[test]
+fn stored_ids_do_not_start_extra_rows() {
+    let ws = tmp_dir("untrusted_ids");
+    let hostile = |text: &str| format!("{text}\u{1b}[2J\nW-99\tcompleted");
+    let (run, failed) = (hostile("R-1"), hostile("W-1"));
+    let mut started = run_started(None);
+    if let WorkEvent::RunStarted { run: r } = &mut started {
+        r.id = run.clone();
+    }
+    let mut first = item(1, &[], VerificationPolicy::None);
+    first.id = failed.clone();
+    first.run_id = run.clone();
+    let mut second = item(2, &[&failed], VerificationPolicy::None);
+    second.id = hostile("W-2");
+    second.run_id = run;
+    let mut claim = claimed(1, 1);
+    if let WorkEvent::WorkItemClaimed { item, .. } = &mut claim {
+        *item = failed.clone();
+    }
+    journal(
+        &ws,
+        vec![
+            project(&ws, true),
+            started,
+            created(first),
+            created(second),
+            claim,
+            finished(1, AttemptStatus::Failed),
+            WorkEvent::WorkItemFailed {
+                item: failed,
+                attempt: "A-1".into(),
+                at_ms: 0,
+            },
+        ],
+    );
+    assert_printable("watch", &watch(&ws));
+    // `cancel` last: it closes the run.
+    for (words, shown) in [
+        (&["status", "demo"][..], "Blockiert     : W-2 [2J"),
+        (&["items", "demo"], "W-1 [2J"),
+        (&["pause", "demo"], ""),
+        (&["cancel", "demo"], "Run 'R-1 [2J"),
+        (&["cancel", "demo"], "Run 'R-1 [2J"),
+    ] {
+        let (_, out, err) = work(&ws, words);
+        let all = out + &err;
+        assert!(all.contains(shown), "{words:?}: {all}");
+        assert!(all.contains("[2J"), "{words:?}: {all}");
+        assert_printable(words[0], &all);
+    }
+}
+
+/// The outcome of a run and the warning about another stored workspace.
+#[test]
+fn run_shows_stored_text_without_control_characters_or_extra_rows() {
+    let ws = tmp_dir("untrusted_run");
+    let mut stored = project(&ws, false);
+    if let WorkEvent::ProjectCreated { project } = &mut stored {
+        project.workspace = "elsewhere\u{1b}[2J\nW-99".into();
+    }
+    let mut pending = item(1, &[], VerificationPolicy::None);
+    pending.id = "W-1\u{1b}[2J\nW-99".into();
+    journal(&ws, vec![stored, run_started(None), created(pending)]);
+    // The model has no answers, so the only attempt fails.
+    let (_, out, err) = work(&ws, &["run", "demo"]);
+    assert!(err.contains("'elsewhere [2J W-99'"), "{err}");
+    assert!(out.contains("gescheitert: W-1 [2J W-99\n"), "{out}");
+    assert_printable("run", &out);
+    assert_printable("run", &err);
+}
+
+#[test]
+fn json_listings_keep_the_stored_text() {
+    let ws = tmp_dir("untrusted_json");
+    journal_with_control_characters(&ws);
+    let (_, out, _) = work(&ws, &["items", "demo", "--format", "json"]);
+    let items: Value = serde_json::from_str(&out).unwrap();
+    assert_eq!(
+        items[0]["title"],
+        "Running\u{1b}[2J\u{9b}\r\nW-99\tcompleted"
+    );
+}
+
+/// The plan `work run` shows for approval is written by a model.
+#[test]
+fn plan_review_shows_stored_text_without_control_characters_or_extra_rows() {
+    let ws = tmp_dir("untrusted_plan");
+    let mut plan = item(1, &[], VerificationPolicy::HumanApproval);
+    plan.kind = WorkItemKind::Planning;
+    let mut planned = item(2, &["W-1"], VerificationPolicy::None);
+    planned.title = "Build\u{1b}[2J\nW-99".into();
+    planned.acceptance_criteria = vec!["Done\u{7}\nW-99".into()];
+    journal(
+        &ws,
+        vec![
+            project(&ws, false),
+            run_started(None),
+            created(plan),
+            created(planned),
+            claimed(1, 1),
+            finished(1, AttemptStatus::Succeeded),
+            WorkEvent::WorkItemSubmittedForVerification {
+                item: "W-1".into(),
+                attempt: "A-1".into(),
+                at_ms: 0,
+            },
+        ],
+    );
+    let (_, out, _) = work(&ws, &["run", "demo"]);
+    assert!(out.contains("Build [2J W-99 ["), "{out}");
+    assert!(out.contains("- Done  W-99\n"), "{out}");
+    assert_printable("run", &out);
+}

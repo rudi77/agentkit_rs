@@ -1508,6 +1508,25 @@ mod tests {
     use super::*;
     use crate::config::fremder_endpunkt;
 
+    /// The front matter lines the manual gives for `web_fetch` are what the
+    /// parser reads.
+    #[test]
+    fn the_documented_web_fetch_guardrails_are_parsed() {
+        let manual = include_str!("../docs/USER_MANUAL.md");
+        let rules = |line: &str| parse_guardrails(&format!("---\n{line}\n---\n\n# Project\n"));
+        for name in ["web_fetch", "shell:web_fetch"] {
+            assert!(manual.contains(&format!("`{name}` for")), "{name}");
+            assert_eq!(rules(&format!("allow: {name}")).allow, [name]);
+        }
+        assert!(manual.contains("`allow: web_fetch`"));
+        assert!(manual.contains("`deny: web_fetch`"));
+        let deny = rules("deny: web_fetch");
+        assert_eq!(
+            deny.verbietet("web_fetch https://example.org/"),
+            Some("web_fetch")
+        );
+    }
+
     /// Das Compaction-LLM spricht dasselbe Leitungsformat wie das Agent-LLM
     /// (`OPENAI_WIRE_API`); Azure lehnt `responses` ab, ein Tippfehler auch.
     #[cfg(all(feature = "ctxman", feature = "openai"))]

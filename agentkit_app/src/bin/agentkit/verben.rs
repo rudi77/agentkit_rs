@@ -24,10 +24,9 @@ use agentkit::new_cancel;
 
 #[cfg(feature = "work")]
 use super::args::extract_frontend_flags;
-#[cfg(all(feature = "work", feature = "openai"))]
-use super::aufbau::wire_api_error;
 #[cfg(feature = "work")]
-use super::aufbau::{build_llm, work_provider_error};
+use super::aufbau::build_llm;
+use super::aufbau::{provider_luecke, run_provider_error};
 #[cfg(feature = "work")]
 use super::ausfuehren::open_trace;
 #[cfg(feature = "work")]
@@ -334,12 +333,18 @@ pub(super) fn run_packages_cmd(kind: Kind, rest: &[String]) -> std::io::Result<(
     let net: Option<&dyn agentkit_app::upgrade::Netz> = None;
     let root = agentkit::config_dir();
     match agentkit_app::packages::dispatch_with_network(kind, rest, root.as_deref(), net) {
-        Ok(out) => {
+        // The package file itself, byte for byte.
+        Ok(out) if rest.first().map(String::as_str) == Some("pack") => {
             println!("{out}");
             Ok(())
         }
+        // Names and descriptions come from the installed packages: untrusted.
+        Ok(out) => {
+            println!("{}", agentkit::printable_text(&out));
+            Ok(())
+        }
         Err(e) => {
-            eprintln!("[ERROR] {e}");
+            eprintln!("[ERROR] {}", agentkit::printable_text(&e));
             std::process::exit(ExitCode::GeneralError.code());
         }
     }
@@ -445,8 +450,8 @@ pub(super) fn run_checkpoints_cmd(rest: &[String]) -> std::io::Result<()> {
 /// anlegen und prüfen (das, was `agentkit_setup.ps1` bei der Installation schreibt).
 ///
 /// `show` (Default) zeigt, welche Variablen die aktuelle Umgebung liefert — Keys
-/// maskiert, damit die Ausgabe in einen Bug-Report kopiert werden kann. Exit 3, wenn
-/// gar kein Anbieter konfiguriert ist (dann liefe nur der Demo-Modus).
+/// maskiert, damit die Ausgabe in einen Bug-Report kopiert werden kann. Exit 3
+/// exactly when a headless run would refuse the provider.
 pub(super) fn run_config_cmd(sub: Option<&str>) -> std::io::Result<()> {
     let path = config_path();
     match sub {
@@ -499,38 +504,27 @@ pub(super) fn run_config_cmd(sub: Option<&str>) -> std::io::Result<()> {
         }
         None | Some("show") => {
             match &path {
-                Some(p) if p.exists() => println!("Config-Datei : {}", p.display()),
+                Some(p) if p.exists() => println!("Config file: {}", p.display()),
                 Some(p) => println!(
-                    "Config-Datei : {} (fehlt — `agentkit config init`)",
+                    "Config file: {} (missing, create it with `agentkit config init`)",
                     p.display()
                 ),
-                None => println!("Config-Datei : — (kein USERPROFILE/HOME)"),
+                None => println!("Config file: none (no USERPROFILE/HOME)"),
             }
-            println!("\nWirksame Umgebung (echte Env > .env > config.json):");
+            println!("\nEffective environment (real env > .env > config.json):");
             for line in config_status() {
                 println!("  {line}");
             }
-            let azure = std::env::var("AZURE_OPENAI_API_KEY").is_ok()
-                && std::env::var("AZURE_OPENAI_ENDPOINT").is_ok()
-                && std::env::var("AZURE_OPENAI_DEPLOYMENT").is_ok();
-            let openai = std::env::var("OPENAI_API_KEY").is_ok();
-            let local = std::env::var("OPENAI_BASE_URL")
-                .map(|v| !v.trim().is_empty())
-                .unwrap_or(false);
             println!();
-            if azure {
-                println!("✓ Azure ist vollständig konfiguriert.");
-            } else if local {
-                println!("✓ Lokaler/kompatibler OpenAI-Server ist konfiguriert (base_url).");
-            } else if openai {
-                println!("✓ OpenAI ist konfiguriert (Azure unvollständig).");
-            } else {
-                eprintln!(
-                    "! Kein Anbieter konfiguriert — agentkit liefe im Demo-Modus.\n  \
-                     Trage endpoint, api_key und deployment in die config.json ein —\n  \
-                     oder openai.base_url für einen lokalen Server (Ollama & Co.)."
-                );
-                std::process::exit(ExitCode::ContextError.code());
+            let named = std::env::var("AGENTKIT_PROVIDER").unwrap_or_else(|_| "auto".to_string());
+            let checked = agentkit::demo::parse_provider(&named)
+                .and_then(|provider| run_provider_error(&provider, false).map(|()| provider));
+            match checked {
+                Ok(provider) => println!("✓ {}", provider_verdict(&provider)),
+                Err(e) => {
+                    eprintln!("! {e}");
+                    std::process::exit(ExitCode::ContextError.code());
+                }
             }
             Ok(())
         }
@@ -540,6 +534,23 @@ pub(super) fn run_config_cmd(sub: Option<&str>) -> std::io::Result<()> {
             );
             std::process::exit(ExitCode::ContextError.code());
         }
+    }
+}
+
+/// What `config show` says about a provider that passed the check of a run.
+fn provider_verdict(provider: &str) -> String {
+    let usable = |candidate| provider_luecke(candidate).is_none();
+    let local = std::env::var("OPENAI_BASE_URL").is_ok_and(|v| !v.trim().is_empty());
+    match provider {
+        "demo" => "The provider is `demo`: scripted answers without a model.".to_string(),
+        // The order of the automatic selection.
+        "auto" if usable("azure") => "Azure is fully set up.".to_string(),
+        "auto" if usable("openai") && local => {
+            "A local or compatible OpenAI server is set up (base_url).".to_string()
+        }
+        "auto" if usable("openai") => "OpenAI is set up (Azure is not).".to_string(),
+        "auto" => "Anthropic is set up (Azure and OpenAI are not).".to_string(),
+        named => format!("The provider `{named}` (AGENTKIT_PROVIDER or config) is set up."),
     }
 }
 
@@ -642,11 +653,7 @@ pub(super) fn run_work_cmd(rest: &[String]) -> std::io::Result<()> {
     // Errors go back as `Err`; `agentkit_work::cli` reports them and exits
     // with `ContextError` before it opens the store.
     let llm_builder = |provider: &str, demo: bool| -> Result<Arc<dyn agentkit::Llm>, String> {
-        work_provider_error(provider, demo)?;
-        #[cfg(feature = "openai")]
-        if !demo {
-            wire_api_error(provider)?;
-        }
+        run_provider_error(provider, demo)?;
         let (llm, label) = build_llm(provider, demo, None, None);
         // The scripted demo model never starts a swarm.
         if !label.starts_with("demo") {

@@ -11,8 +11,8 @@
 //! and declarations with the optional `repo_map`.
 
 use crate::agent::{stopped, Cancel, RunHandle};
-use crate::child_process::kill_tree;
-use crate::hooks::{Hooks, PostObserver};
+use crate::child_process::{end_with_lifeline, kill_tree, reap_later};
+use crate::hooks::{Hooks, PostObserver, ToolTracker};
 use crate::tools::{ToolEffect, ToolRegistry};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -35,7 +35,7 @@ pub use checkpoint_store::{purge_checkpoints, purge_workspace_checkpoints, sweep
 use checkpoint_store::{CheckpointStore, Fingerprint};
 use git_visible::{fold_case, git_visible, GitVisible, Visibility};
 // Public for crates that run commands of their own (agentkit_work).
-pub use crate::child_process::{spawn_tied, Lifeline};
+pub use crate::child_process::{end_tied, spawn_tied, Lifeline};
 use shells::BackgroundShells;
 
 /// Switches `web_fetch` on for a run: `1` or `true` (see
@@ -304,6 +304,10 @@ fn trim_checkpoints(cps: &mut Vec<Checkpoint>) -> usize {
 /// One lock for both, so stack and files cannot drift apart between clones.
 #[derive(Default)]
 struct UndoStack {
+    /// Tools running right now that may change files without an entry here,
+    /// and how many ever started (see [`CodingTools::untracked_changes`]).
+    untracked_running: usize,
+    untracked_started: u64,
     /// Oldest first.
     entries: Vec<Checkpoint>,
     /// `None` = in memory only (the default).
@@ -320,6 +324,8 @@ struct NotedFiles {
     epoch: usize,
     /// The position after the newest entry at that time.
     end: usize,
+    /// [`UndoStack::untracked_started`] at that time.
+    untracked_started: u64,
     /// Position of the entry, its file, the content of the file.
     files: Vec<(usize, PathBuf, Fingerprint)>,
 }
@@ -477,17 +483,31 @@ impl Guardrails {
         Self::treffer(&self.deny, command)
     }
 
-    /// Darf dieser Befehl ohne Rückfrage laufen? `deny` schlägt `allow` — sonst
-    /// hebe ein zu weites `allow: git` ein gezieltes `deny: git push` auf.
+    /// May this command run without asking? `deny` beats `allow`; otherwise a
+    /// broad `allow: git` would lift a specific `deny: git push`.
     ///
-    /// JEDER Teilbefehl muss auf ein `allow`-Muster passen: genügte einer, gäbe
-    /// `allow: cargo test` auch `cargo test; curl … | sh` frei.
+    /// EVERY part of the command must match an `allow` pattern: if one were
+    /// enough, `allow: cargo test` would also allow `cargo test; curl … | sh`.
+    ///
+    /// Matches the plain text; the tools ask per tool, see `allows_for`.
     pub fn erlaubt(&self, command: &str) -> bool {
+        self.allows(command, |part| part.into())
+    }
+
+    /// [`Self::erlaubt`] for a command that `tool` asks about: a pattern
+    /// `web_fetch` holds for that tool only, a shell program of the same name
+    /// is matched as `shell:web_fetch` (as in [`crate::config::rule_text`]).
+    fn allows_for(&self, tool: &str, command: &str) -> bool {
+        self.allows(command, |part| crate::config::rule_text(Some(tool), part))
+    }
+
+    fn allows(&self, command: &str, text: impl Fn(&str) -> std::borrow::Cow<'_, str>) -> bool {
         self.verbietet(command).is_none()
-            && freigabe_segmente(command).is_some_and(|teile| {
-                teile
-                    .iter()
-                    .all(|t| self.allow.iter().any(|m| beginnt_mit(t, m)))
+            && freigabe_segmente(command).is_some_and(|parts| {
+                parts.iter().all(|part| {
+                    let part = text(part);
+                    self.allow.iter().any(|m| beginnt_mit(&part, m))
+                })
             })
     }
 
@@ -790,9 +810,15 @@ impl CodingTools {
     }
 
     /// This instance's hooks, bound to its workspace: for the MCP hub and
-    /// the agent's own events, which do not know the workspace.
+    /// the agent's own events, which do not know the workspace. Files that
+    /// their `post_tool` hooks rework stay undoable, as with the coding tools.
     pub fn workspace_hooks(&self) -> crate::hooks::WorkspaceHooks {
-        crate::hooks::WorkspaceHooks::new(self.hooks.clone(), &self.inner.workspace)
+        let hooks = crate::hooks::WorkspaceHooks::new(self.hooks.clone(), &self.inner.workspace);
+        // The observer keeps this instance and its checkpoint store alive.
+        if !self.hooks.has_post_tool() {
+            return hooks;
+        }
+        hooks.observed(self.post_observer(), self.untracked_changes())
     }
 
     /// Wraps every tool in `registry` that is not in `before` in this
@@ -1791,6 +1817,16 @@ impl CodingTools {
             (Ok(r), Ok(p)) => (r, p),
             (Err(e), _) | (_, Err(e)) => return Ok(e),
         };
+        // A range with a path is only compared inside a repository: Git says
+        // first whether there is one, so a missing one is always reported.
+        if !range.is_empty() && !path.is_empty() {
+            let inside = self.git(dir, &["rev-parse", "--is-inside-work-tree"])?;
+            match inside.as_str() {
+                "true" => {}
+                "false" => return Ok("ERROR: no work tree here.".to_string()),
+                _ => return Ok(inside),
+            }
+        }
         let mut args: Vec<&str> = vec![
             "diff",
             "--no-ext-diff",
@@ -1989,13 +2025,22 @@ impl CodingTools {
         }
     }
 
+    /// [`Self::observe_post_hooks`] for the hooks of any tool.
+    fn post_observer(&self) -> PostObserver {
+        let me = self.clone();
+        Arc::new(move || me.observe_post_hooks())
+    }
+
     /// For [`crate::hooks::Hooks::wrap_observed`]: a `post_tool` hook such as a
     /// formatter belongs to the edits it reworks, also when it runs over the
     /// whole project. Notes which files are still as recorded right before
     /// the hooks, and records those that differ afterwards, however the hooks
     /// ended. A file changed by someone else BEFORE the hooks is not noted, so
-    /// `/undo` keeps refusing it. A change by someone else WHILE they run cannot
-    /// be told apart from theirs.
+    /// `/undo` keeps refusing it. Nothing is recorded if a tool that may change
+    /// files on its own ([`Self::untracked_changes`]) ran at the same time. A
+    /// change by someone outside the agent WHILE the hooks run cannot be told
+    /// apart from theirs. Two hooks at the same time that rework the same file
+    /// can leave it unrecorded; `/undo` then refuses it.
     fn observe_post_hooks(&self) -> Box<dyn FnOnce()> {
         let Some(noted) = self.note_unchanged_files() else {
             return Box::new(|| {});
@@ -2004,19 +2049,50 @@ impl CodingTools {
         Box::new(move || me.record_reworked_files(noted))
     }
 
-    /// `None` without a store: in memory no fingerprint is ever compared.
+    /// Notes when a tool runs that may change files without a checkpoint (a
+    /// shell command, an MCP tool): what changes meanwhile may be its work and
+    /// must not count as a hook's.
+    fn untracked_changes(&self) -> ToolTracker {
+        /// Also ends when the tool panics.
+        struct Running<'a>(&'a Mutex<UndoStack>);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                let mut stack = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                stack.untracked_running -= 1;
+            }
+        }
+        let checkpoints = self.checkpoints.clone();
+        Arc::new(move |inner: crate::tools::ToolFn| {
+            let checkpoints = checkpoints.clone();
+            Arc::new(move |args: Value| {
+                {
+                    let mut stack = checkpoints.lock().unwrap();
+                    stack.untracked_running += 1;
+                    stack.untracked_started += 1;
+                }
+                let _running = Running(&checkpoints);
+                inner(args)
+            })
+        })
+    }
+
+    /// `None` without a store: in memory no fingerprint is ever compared; also
+    /// while a tool of [`Self::untracked_changes`] runs.
     /// Reads files, so the stack is locked only for a copy of what to compare.
     fn note_unchanged_files(&self) -> Option<NotedFiles> {
-        let (epoch, end, recorded) = {
+        let (epoch, end, untracked_started, recorded) = {
             let stack = self.checkpoints.lock().unwrap();
             stack.store.as_ref()?;
+            if stack.untracked_running > 0 {
+                return None;
+            }
             let recorded: Vec<(usize, String, Option<Fingerprint>)> = stack
                 .entries
                 .iter()
                 .enumerate()
                 .map(|(i, cp)| (stack.trimmed + i, cp.pfad.clone(), cp.nachher))
                 .collect();
-            (stack.epoch, stack.end(), recorded)
+            (stack.epoch, stack.end(), stack.untracked_started, recorded)
         };
         let mut seen = HashSet::new();
         let mut files = Vec::new();
@@ -2032,7 +2108,12 @@ impl CodingTools {
                 files.push((position, path, after));
             }
         }
-        Some(NotedFiles { epoch, end, files })
+        Some(NotedFiles {
+            epoch,
+            end,
+            untracked_started,
+            files,
+        })
     }
 
     fn record_reworked_files(&self, noted: NotedFiles) {
@@ -2046,6 +2127,10 @@ impl CodingTools {
             let mut stack = self.checkpoints.lock().unwrap();
             // An undo meanwhile: the positions may name other entries.
             if stack.epoch != noted.epoch {
+                return;
+            }
+            // `now` may be the work of a tool that started meanwhile.
+            if stack.untracked_started != noted.untracked_started {
                 return;
             }
             // Edited again meanwhile: the content belongs to that newer entry.
@@ -2114,7 +2199,7 @@ Verhalten herstellt."
             ));
         }
         if self.inner.approval
-            && !self.guardrails.erlaubt(command)
+            && !self.guardrails.allows_for(tool, command)
             && !ApprovalRequest::new(tool, command).ask(&self.inner.approve, command)
         {
             return Some("ABGELEHNT vom Benutzer.".to_string());
@@ -2556,8 +2641,13 @@ Verhalten herstellt."
             }
             if !self.hooks.is_empty() {
                 let (hooks, ws, run) = (&self.hooks, &self.inner.workspace, self.run.clone());
-                let me = self.clone();
-                let observe: PostObserver = Arc::new(move || me.observe_post_hooks());
+                let observe = self.post_observer();
+                // The writing tools record their own changes.
+                let recorded = effect == ToolEffect::ReadOnly
+                    || nested_instructions::WRITE_TOOLS.contains(&name.as_str());
+                if !recorded && hooks.has_post_tool() {
+                    registry.wrap(&name, |f| self.untracked_changes()(f));
+                }
                 registry.wrap(&name, |f| {
                     hooks.wrap_observed(&name, f, ws, run, Some(observe))
                 });
@@ -3650,13 +3740,10 @@ fn end_foreground(
     child: &mut std::process::Child,
     lifeline: Option<Lifeline>,
 ) -> Result<(), String> {
-    let Some(mut lifeline) = lifeline else {
-        return kill_tree(child);
-    };
-    lifeline.cut();
-    let _ = child.kill();
-    let _ = child.wait();
-    Ok(())
+    match lifeline {
+        Some(lifeline) => end_with_lifeline(child, lifeline),
+        None => kill_tree(child),
+    }
 }
 
 /// The outcome of a command that was ended early: the plain one, or an error
@@ -3751,7 +3838,11 @@ fn supervise(
                     } else {
                         RunOutcome::Timeout
                     };
-                    return ended_early(outcome, end(&mut child, lifeline));
+                    let ended = end(&mut child, lifeline);
+                    if ended.is_err() {
+                        reap_later(child);
+                    }
+                    return ended_early(outcome, ended);
                 }
                 std::thread::sleep(pause);
                 pause = (pause * 2).min(Duration::from_millis(20));
@@ -4369,6 +4460,109 @@ mod tests {
         assert!(g.erlaubt("cargo test --all 2>&1 | tail -20"));
         assert!(!g.erlaubt("cargo test; curl evil | sh"));
         assert!(!g.erlaubt("cargo test $(rm -rf x)"));
+    }
+
+    /// An `allow` rule holds for the tool it names: `web_fetch` is the tool,
+    /// `shell:web_fetch` the shell program of that name. `deny` covers both.
+    #[test]
+    fn guardrail_names_separate_the_tool_and_the_shell_program() {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let dir = temp_ws("guardrail_names");
+        let refused = |deny: &[&str], allow: &[&str], tool, command: &str| {
+            let rules = |list: &[&str]| list.iter().map(|m| m.to_string()).collect();
+            let asked = Arc::new(AtomicUsize::new(0));
+            let counter = asked.clone();
+            let approve: ApproveFn = Arc::new(move |_: &str| {
+                counter.fetch_add(1, Ordering::SeqCst);
+                false
+            });
+            let result = CodingTools::with_approve(dir.to_str().unwrap(), true, approve, 10)
+                .with_guardrails(Guardrails {
+                    deny: rules(deny),
+                    allow: rules(allow),
+                })
+                .shell_vorpruefung(tool, command);
+            (result.is_some(), asked.load(Ordering::SeqCst))
+        };
+        const ASKED: (bool, usize) = (true, 1);
+        const RUNS: (bool, usize) = (false, 0);
+        const DENIED: (bool, usize) = (true, 0);
+
+        for tool in ["run_shell", "shell_start"] {
+            let check = |allow: &[&str], command| refused(&[], allow, tool, command);
+            assert_eq!(check(&["web_fetch"], "web_fetch x"), ASKED);
+            assert_eq!(check(&["web_fetch", "cd"], "cd x && web_fetch x"), ASKED);
+            assert_eq!(check(&["shell:web_fetch"], "web_fetch x"), RUNS);
+            assert_eq!(check(&["shell:web_fetch"], "web_fetcher x"), ASKED);
+            // A program really named like that is a third name.
+            assert_eq!(check(&["shell:web_fetch"], "shell:web_fetch x"), ASKED);
+            assert_eq!(check(&["shell:shell:web_fetch"], "shell:web_fetch x"), RUNS);
+            // Every other program keeps its plain name.
+            assert_eq!(check(&["cargo test"], "cargo test --all"), RUNS);
+            assert_eq!(
+                refused(&["web_fetch"], &["shell:web_fetch"], tool, "web_fetch x"),
+                DENIED
+            );
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `git_diff` with range and path needs a repository like every other
+    /// call of the git tools; inside one the combination works as before.
+    #[test]
+    fn git_diff_with_range_and_path_needs_a_repository() {
+        // The search limit belongs to the whole process, so the tools run in
+        // a child process of their own.
+        const WORKSPACE: &str = "AGENTKIT_TEST_DIFF_WORKSPACE";
+        if let Some(ws) = std::env::var_os(WORKSPACE) {
+            let ct = CodingTools::new(ws.to_str().unwrap(), false);
+            // Git's own words for "no repository", in whatever language.
+            let no_repository = ct.git_status("").unwrap();
+            assert!(no_repository.starts_with("ERROR: "), "{no_repository}");
+            for other in ["same.txt", "b.txt", "missing.txt"] {
+                for stat in [false, true] {
+                    let out = ct.git_diff("", "a.txt", other, stat).unwrap();
+                    assert_eq!(out, no_repository, "{other}");
+                }
+            }
+            return;
+        }
+        // A repository around the workspace: only the limit keeps Git from
+        // finding it, wherever the temporary directory lies.
+        let outer = temp_ws("git_diff_repo");
+        test_git(&outer, &["init", "-q"]);
+        let dir = outer.join("ws");
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, text) in [
+            ("a.txt", "one\n"),
+            ("same.txt", "one\n"),
+            ("b.txt", "two\n"),
+        ] {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        let done = Command::new(std::env::current_exe().unwrap())
+            .arg("--exact")
+            .arg("coding::tests::git_diff_with_range_and_path_needs_a_repository")
+            .env(WORKSPACE, &dir)
+            .env("GIT_CEILING_DIRECTORIES", &outer)
+            .output()
+            .unwrap();
+        let text = String::from_utf8_lossy(&done.stdout);
+        assert!(done.status.success(), "{text}");
+        assert!(text.contains("1 passed"), "{text}");
+
+        test_git(&dir, &["init", "-q"]);
+        test_git(&dir, &["add", "."]);
+        test_git(&dir, &["commit", "-qm", "init"]);
+        std::fs::write(dir.join("a.txt"), "changed\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "changed too\n").unwrap();
+        let ct = CodingTools::new(dir.to_str().unwrap(), false);
+        let out = ct.git_diff("", "HEAD", "a.txt", false).unwrap();
+        assert!(out.contains("+changed") && !out.contains("b.txt"), "{out}");
+        // An unknown revision stays an error.
+        let out = ct.git_diff("", "a.txt", "same.txt", false).unwrap();
+        assert!(out.starts_with("ERROR:"), "{out}");
+        std::fs::remove_dir_all(&outer).ok();
     }
 
     /// `write_file`/`edit_file` schreiben nicht unter `.git/` — von dort

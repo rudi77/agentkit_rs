@@ -4195,6 +4195,43 @@ done"#
         std::fs::remove_dir_all(root).unwrap();
     }
 
+    /// A `post_tool` hook of an MCP tool belongs to the edits it reworks, as
+    /// with the coding tools: persistent undo still takes them back.
+    #[test]
+    fn a_post_hook_of_an_mcp_tool_keeps_earlier_edits_undoable() {
+        let root = std::env::temp_dir().join(format!("agentkit_mcp_undo_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let ws = root.join("ws");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("a.txt"), "old").unwrap();
+        let hooks = Hooks::from_json(
+            r#"{"post_tool": [
+                {"matcher": "mcp__demo__secret", "command": "echo formatted > a.txt"}
+            ]}"#,
+        )
+        .unwrap();
+        let tools = crate::CodingTools::new(ws.to_str().unwrap(), false).with_hooks(hooks);
+        tools
+            .persist_checkpoints(&root.join("store"), &root.join("s.json"))
+            .unwrap();
+        let mut reg = ToolRegistry::new();
+        tools.register(&mut reg, None);
+        McpHub::connect(vec![server()], |_| true, false).register_enabled(&mut reg);
+
+        reg.call("write_file", json!({"path": "a.txt", "content": "new"}))
+            .unwrap();
+        reg.call("mcp__demo__secret", json!({})).unwrap();
+        assert_ne!(std::fs::read(ws.join("a.txt")).unwrap(), b"new");
+        let message = tools.undo_last().unwrap();
+        assert_eq!(
+            std::fs::read(ws.join("a.txt")).unwrap(),
+            b"old",
+            "{message}"
+        );
+        assert_eq!(tools.checkpoint_count(), 0);
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
     /// The hooks wrap MCP tools like coding tools. A blocked call reaches
     /// neither the server nor the result listener.
     #[test]

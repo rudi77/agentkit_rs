@@ -164,8 +164,8 @@ sonst:
   Object as a background shell (`src/child_process.rs`), so closing the job ends every
   descendant, including one whose parent already exited, and so does a forced exit of agentkit.
   A command that ends regularly releases its job first: a server it left running stays alive.
-  If the job cannot be set up, `taskkill /T /F` ends the tree as before; when that fails, the
-  tool result and a warning to the user say that processes may still be running. No
+  If the job cannot be set up, `taskkill /T /F` ends the tree as before; when that fails, or when
+  the command is still there two seconds after the kill (on every system), the tool result and a warning to the user say that processes may still be running. No
   dependency for either.
 - **Suche überspringt mehr Ordner und ist abbrechbar.** Die Ignore-Liste von `glob_files`/`grep`
   enthält zusätzlich `target`, `.codegraph` und `.claude/worktrees` (Repo-Kopien paralleler
@@ -422,7 +422,7 @@ sonst:
   workspace's directory is not loaded; purge and orphan sweep find directories by it),
   an OS file lock (`File::try_lock`) keeps a second process out. Each entry stores a
   length + FNV-1a fingerprint of the file after the edit; files `post_tool` hooks rework afterwards are
-  recorded again. `/undo` of a stored entry
+  recorded again, whichever tool the hook belongs to (coding, MCP or graph tool). `/undo` of a stored entry
   refuses when the file changed since and removes the entry only after the restore
   worked. In memory nothing of that applies, the behaviour is unchanged. The in-memory
   stack stays the authority: the store follows its pushes, pops and trims, so the limits
@@ -873,8 +873,8 @@ sonst:
   the command `web_fetch <url>` (shell separators and `$<>` percent-encoded, so the approval
   path sees one command with the program `web_fetch`; a callback learns the asking tool and the
   plain URL from `ApprovalRequest::for_command`, which ACP uses to show a fetch instead of a
-  shell command; a shell program of the same name has the rule name `shell:web_fetch`, so
-  allowing one never allows the other), and is declared destructive, so
+  shell command; a shell program of the same name has the rule name `shell:web_fetch`, also in
+  the guardrail `allow`, so allowing one never allows the other), and is declared destructive, so
   `--dry-run` blocks it and read-only roles do not get it. SSRF guard: a custom ureq resolver
   drops every non-public address (loopback, private, link-local incl. cloud metadata, CGN,
   multicast, documentation and benchmark nets, IPv6 outside `2000::/3`, `2001::/23`,
@@ -1152,19 +1152,19 @@ Slash commands in the session: `/help /clear /reset /plan /tools /skills /agents
 /sessions /rewind /fork /mcp /exit`, plus own commands as `/NAME args` (see "Eigene Befehle").
 `Ctrl-C` bricht die laufende Aufgabe kooperativ ab (zweimal = beenden).
 
-**Konfiguration** (`agentkit config init|path|show|trust`, siehe [`src/config.rs`](src/config.rs)):
-die Zugangsdaten stehen in `~/.agentkit/config.json` (Windows: `%USERPROFILE%\.agentkit\`),
-damit die installierte Executable überall läuft — nicht nur im Projektverzeichnis. Sie ist
-die unterste Ebene einer Kette, jede darüber gewinnt:
+**Configuration** (`agentkit config init|path|show|trust`, see [`src/config.rs`](src/config.rs)):
+the credentials are in `~/.agentkit/config.json` (Windows: `%USERPROFILE%\.agentkit\`), so that the
+installed executable works everywhere, not only in the project directory. This file is the lowest
+level of a chain; every level above it wins:
 
 ```text
-echte Umgebungsvariable  >  .env im Arbeitsverzeichnis  >  ~/.agentkit/config.json
+real environment variable  >  .env in the working directory  >  ~/.agentkit/config.json
 ```
 
-Alle drei speisen dieselben Variablen (`AZURE_OPENAI_*` / `OPENAI_API_KEY` /
-`OPENAI_BASE_URL` / `ANTHROPIC_*`) — der Rest des Codes liest weiter nur die Umgebung. Platzhalter (`<…>`)
-in der Config gelten als *nicht gesetzt*, eine frische Vorlage landet also sauber im
-Demo-Modus.
+All three set the same variables (`AZURE_OPENAI_*` / `OPENAI_API_KEY` / `OPENAI_BASE_URL` /
+`ANTHROPIC_*`); the rest of the code reads only the environment. Placeholders (`<…>`) in the config
+count as *not set*. With a fresh template, an interactive session therefore
+runs in demo mode, and a headless run (`-p`, a pipe, `--format json`, …) ends with exit 3.
 
 Zwei Ausnahmen bei der `.env`, weil sie zum Projekt gehört (auch zu einem fremden, frisch
 geklonten): Variablen, die Programme starten oder Rückfragen abschalten
@@ -1440,7 +1440,7 @@ unter `agentkit --help all` dokumentiert; `agentkit --help` zeigt nur die häufi
 | `0` | Erfolg — Resultat auf `stdout` geflusht. |
 | `1` | Unerwarteter Laufzeitfehler. |
 | `2` | API/Netz (Modell unerreichbar, Rate-Limit) — **beim Orchestrator**. |
-| `3` | Kontext zu groß oder Prompt ungültig/leer. |
+| `3` | Context too large, prompt invalid or empty, or no provider set up for a headless run. |
 | `4` | Erzwungenes `--format` bzw. `--schema` trotz Retries nicht erzeugbar. |
 | `124` | `--timeout` abgelaufen (wie `timeout(1)`). |
 
