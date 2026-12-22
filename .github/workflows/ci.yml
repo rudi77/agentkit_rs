@@ -15,10 +15,13 @@ on:
 permissions:
   contents: read
 
-# Ein neuer Push auf denselben PR macht den laufenden Durchgang wertlos.
+# A new push to a pull request makes its running check worthless. Every other
+# run gets a group of its own: each merge to `main` keeps its result, so a
+# regression can be traced to one merge. A shared group without cancelling is
+# not enough, because GitHub drops all waiting runs of a group but the newest.
 concurrency:
-  group: ci-${{ github.ref }}
-  cancel-in-progress: true
+  group: ci-${{ github.event_name == 'pull_request' && github.ref || github.run_id }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   CARGO_TERM_COLOR: always
