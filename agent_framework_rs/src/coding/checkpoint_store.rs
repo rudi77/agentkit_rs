@@ -1076,7 +1076,7 @@ mod tests {
             let file = d.ws.join("a.txt");
             std::fs::write(&file, "old").unwrap();
             let hooks = json!({"post_tool": [
-                {"matcher": "graph_add", "command": "echo formatted > a.txt"}
+                {"matcher": "graph_add", "command": "echo formatted > a.txt; echo ran > ran.txt"}
             ]});
             let ct = persisted(&d).with_hooks(crate::Hooks::from_json(&hooks.to_string()).unwrap());
             let mut reg = crate::ToolRegistry::new();
@@ -1094,12 +1094,97 @@ mod tests {
             reg.call("write_file", json!({"path": "a.txt", "content": "new"}))
                 .unwrap();
             reg.call("graph_add", json!({})).unwrap();
-            assert!(std::fs::read(&file).unwrap() != b"new", "the hook ran");
+            assert!(d.ws.join("ran.txt").exists(), "the hook ran");
             let message = ct.undo_last().unwrap();
             assert_eq!(message.contains("changed since"), by_tool, "{message}");
             assert_eq!(ct.checkpoint_count(), usize::from(by_tool));
             assert_eq!(std::fs::read(&file).unwrap() == b"old", !by_tool);
         }
+    }
+
+    /// A tool that changes files on its own at the same time as a hook: its
+    /// work must not count as the hook's, so `/undo` refuses. Only the
+    /// recorded edits of the writing tools may overlap.
+    #[test]
+    fn hooks_do_not_adopt_the_change_of_a_tool_that_ran_meanwhile() {
+        let d = dirs("meanwhile");
+        let file = d.ws.join("a.txt");
+        std::fs::write(&file, "old").unwrap();
+        let hooks = json!({"post_tool": [{"matcher": "nothing", "command": "exit 0"}]});
+        let ct = persisted(&d).with_hooks(crate::Hooks::from_json(&hooks.to_string()).unwrap());
+        let mut reg = crate::ToolRegistry::new();
+        ct.register(&mut reg, None);
+        let before = reg.names();
+        let (started_tx, started) = std::sync::mpsc::channel();
+        let (go, go_rx) = std::sync::mpsc::channel::<()>();
+        let (target, go_rx) = (file.clone(), std::sync::Mutex::new(go_rx));
+        reg.add("mcp_write", "", json!({}), move |_| {
+            started_tx.send(()).unwrap();
+            go_rx.lock().unwrap().recv().unwrap();
+            std::fs::write(&target, "by the tool").unwrap();
+            Ok("written".to_string())
+        });
+        ct.apply_hooks(&mut reg, &before);
+        let write = |name: &str| {
+            reg.call("write_file", json!({"path": name, "content": "new"}))
+                .unwrap();
+        };
+
+        // The tool starts and ends while the hooks run.
+        write("a.txt");
+        let hooks_done = ct.observe_post_hooks();
+        go.send(()).unwrap();
+        reg.call("mcp_write", json!({})).unwrap();
+        started.recv().unwrap();
+        hooks_done();
+        assert!(ct.undo_last().unwrap().contains("changed since this edit"));
+
+        // The tool already runs when the hooks start.
+        write("a.txt");
+        std::thread::scope(|scope| {
+            let call = scope.spawn(|| reg.call("mcp_write", json!({})).unwrap());
+            started.recv().unwrap();
+            let hooks_done = ct.observe_post_hooks();
+            go.send(()).unwrap();
+            call.join().unwrap();
+            hooks_done();
+        });
+        assert!(ct.undo_last().unwrap().contains("changed since this edit"));
+
+        // A recorded edit of another file, and a tool that ended before.
+        write("a.txt");
+        let hooks_done = ct.observe_post_hooks();
+        write("b.txt");
+        std::fs::write(&file, "formatted").unwrap();
+        hooks_done();
+        ct.undo_last().unwrap();
+        assert!(!ct.undo_last().unwrap().contains("changed since"));
+    }
+
+    /// A shell command counts as such a tool as well.
+    #[test]
+    fn hooks_do_not_adopt_the_change_of_a_parallel_shell_command() {
+        let d = dirs("parallel_shell");
+        let ct = persisted(&d);
+        let reg = hooked(&ct, "nothing", "exit 0", 60);
+        reg.call("write_file", json!({"path": "a.txt", "content": "new"}))
+            .unwrap();
+        let hooks_done = ct.observe_post_hooks();
+        reg.call("run_shell", json!({"command": "echo shell > a.txt"}))
+            .unwrap();
+        hooks_done();
+        assert!(ct.undo_last().unwrap().contains("changed since this edit"));
+    }
+
+    /// Without `post_tool` hooks nothing keeps the coding tools and the lock
+    /// of their store alive.
+    #[test]
+    fn workspace_hooks_without_post_hooks_do_not_hold_the_store() {
+        let d = dirs("no_post_hooks");
+        let ct = persisted(&d);
+        let _hooks = ct.workspace_hooks();
+        drop(ct);
+        persisted(&d);
     }
 
     /// Another call edits the file while the hooks of this one run: what is

@@ -122,6 +122,9 @@ struct Hook {
 /// is called after the last one, however they ended.
 pub(crate) type PostObserver = Arc<dyn Fn() -> Box<dyn FnOnce()> + Send + Sync>;
 
+/// Wraps a tool whose own changes to files the coding tools do not record.
+pub(crate) type ToolTracker = Arc<dyn Fn(ToolFn) -> ToolFn + Send + Sync>;
+
 enum Outcome {
     Ok,
     Block(String),
@@ -196,6 +199,10 @@ impl Hooks {
 
     pub fn is_empty(&self) -> bool {
         self.len() == 0
+    }
+
+    pub(crate) fn has_post_tool(&self) -> bool {
+        !self.post.is_empty()
     }
 
     /// Wrap matching tool calls. Cancelling a pre-hook skips the tool.
@@ -309,7 +316,7 @@ pub struct WorkspaceHooks {
     hooks: Arc<Hooks>,
     workspace: PathBuf,
     /// Set by the coding tools these hooks come from, `None` without any.
-    observe: Option<PostObserver>,
+    observe: Option<(PostObserver, ToolTracker)>,
 }
 
 /// By hand: the observer is a closure.
@@ -331,9 +338,10 @@ impl WorkspaceHooks {
         }
     }
 
-    /// Reports the `post_tool` hooks of every tool wrapped from here on.
-    pub(crate) fn observed(mut self, observe: PostObserver) -> Self {
-        self.observe = Some(observe);
+    /// Reports the `post_tool` hooks of every tool wrapped from here on, and
+    /// the running time of the tools themselves.
+    pub(crate) fn observed(mut self, observe: PostObserver, track: ToolTracker) -> Self {
+        self.observe = Some((observe, track));
         self
     }
 
@@ -353,7 +361,10 @@ impl WorkspaceHooks {
 
     /// [`Hooks::wrap`] in this workspace.
     pub fn wrap(&self, name: &str, inner: ToolFn, run: RunHandle) -> ToolFn {
-        let observe = self.observe.clone();
+        let (inner, observe) = match &self.observe {
+            Some((observe, track)) => (track(inner), Some(observe.clone())),
+            None => (inner, None),
+        };
         self.hooks
             .wrap_observed(name, inner, &self.workspace, run, observe)
     }

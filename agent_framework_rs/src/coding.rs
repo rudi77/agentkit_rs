@@ -12,7 +12,7 @@
 
 use crate::agent::{stopped, Cancel, RunHandle};
 use crate::child_process::{end_with_lifeline, kill_tree, reap_later};
-use crate::hooks::{Hooks, PostObserver};
+use crate::hooks::{Hooks, PostObserver, ToolTracker};
 use crate::tools::{ToolEffect, ToolRegistry};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -304,6 +304,10 @@ fn trim_checkpoints(cps: &mut Vec<Checkpoint>) -> usize {
 /// One lock for both, so stack and files cannot drift apart between clones.
 #[derive(Default)]
 struct UndoStack {
+    /// Tools running right now that may change files without an entry here,
+    /// and how many ever started (see [`CodingTools::untracked_changes`]).
+    untracked_running: usize,
+    untracked_started: u64,
     /// Oldest first.
     entries: Vec<Checkpoint>,
     /// `None` = in memory only (the default).
@@ -320,6 +324,8 @@ struct NotedFiles {
     epoch: usize,
     /// The position after the newest entry at that time.
     end: usize,
+    /// [`UndoStack::untracked_started`] at that time.
+    untracked_started: u64,
     /// Position of the entry, its file, the content of the file.
     files: Vec<(usize, PathBuf, Fingerprint)>,
 }
@@ -807,8 +813,12 @@ impl CodingTools {
     /// the agent's own events, which do not know the workspace. Files that
     /// their `post_tool` hooks rework stay undoable, as with the coding tools.
     pub fn workspace_hooks(&self) -> crate::hooks::WorkspaceHooks {
-        crate::hooks::WorkspaceHooks::new(self.hooks.clone(), &self.inner.workspace)
-            .observed(self.post_observer())
+        let hooks = crate::hooks::WorkspaceHooks::new(self.hooks.clone(), &self.inner.workspace);
+        // The observer keeps this instance and its checkpoint store alive.
+        if !self.hooks.has_post_tool() {
+            return hooks;
+        }
+        hooks.observed(self.post_observer(), self.untracked_changes())
     }
 
     /// Wraps every tool in `registry` that is not in `before` in this
@@ -2026,8 +2036,11 @@ impl CodingTools {
     /// whole project. Notes which files are still as recorded right before
     /// the hooks, and records those that differ afterwards, however the hooks
     /// ended. A file changed by someone else BEFORE the hooks is not noted, so
-    /// `/undo` keeps refusing it. A change by someone else WHILE they run cannot
-    /// be told apart from theirs.
+    /// `/undo` keeps refusing it. Nothing is recorded if a tool that may change
+    /// files on its own ([`Self::untracked_changes`]) ran at the same time. A
+    /// change by someone outside the agent WHILE the hooks run cannot be told
+    /// apart from theirs. Two hooks at the same time that rework the same file
+    /// can leave it unrecorded; `/undo` then refuses it.
     fn observe_post_hooks(&self) -> Box<dyn FnOnce()> {
         let Some(noted) = self.note_unchanged_files() else {
             return Box::new(|| {});
@@ -2036,19 +2049,50 @@ impl CodingTools {
         Box::new(move || me.record_reworked_files(noted))
     }
 
-    /// `None` without a store: in memory no fingerprint is ever compared.
+    /// Notes when a tool runs that may change files without a checkpoint (a
+    /// shell command, an MCP tool): what changes meanwhile may be its work and
+    /// must not count as a hook's.
+    fn untracked_changes(&self) -> ToolTracker {
+        /// Also ends when the tool panics.
+        struct Running<'a>(&'a Mutex<UndoStack>);
+        impl Drop for Running<'_> {
+            fn drop(&mut self) {
+                let mut stack = self.0.lock().unwrap_or_else(|e| e.into_inner());
+                stack.untracked_running -= 1;
+            }
+        }
+        let checkpoints = self.checkpoints.clone();
+        Arc::new(move |inner: crate::tools::ToolFn| {
+            let checkpoints = checkpoints.clone();
+            Arc::new(move |args: Value| {
+                {
+                    let mut stack = checkpoints.lock().unwrap();
+                    stack.untracked_running += 1;
+                    stack.untracked_started += 1;
+                }
+                let _running = Running(&checkpoints);
+                inner(args)
+            })
+        })
+    }
+
+    /// `None` without a store: in memory no fingerprint is ever compared; also
+    /// while a tool of [`Self::untracked_changes`] runs.
     /// Reads files, so the stack is locked only for a copy of what to compare.
     fn note_unchanged_files(&self) -> Option<NotedFiles> {
-        let (epoch, end, recorded) = {
+        let (epoch, end, untracked_started, recorded) = {
             let stack = self.checkpoints.lock().unwrap();
             stack.store.as_ref()?;
+            if stack.untracked_running > 0 {
+                return None;
+            }
             let recorded: Vec<(usize, String, Option<Fingerprint>)> = stack
                 .entries
                 .iter()
                 .enumerate()
                 .map(|(i, cp)| (stack.trimmed + i, cp.pfad.clone(), cp.nachher))
                 .collect();
-            (stack.epoch, stack.end(), recorded)
+            (stack.epoch, stack.end(), stack.untracked_started, recorded)
         };
         let mut seen = HashSet::new();
         let mut files = Vec::new();
@@ -2064,7 +2108,12 @@ impl CodingTools {
                 files.push((position, path, after));
             }
         }
-        Some(NotedFiles { epoch, end, files })
+        Some(NotedFiles {
+            epoch,
+            end,
+            untracked_started,
+            files,
+        })
     }
 
     fn record_reworked_files(&self, noted: NotedFiles) {
@@ -2078,6 +2127,10 @@ impl CodingTools {
             let mut stack = self.checkpoints.lock().unwrap();
             // An undo meanwhile: the positions may name other entries.
             if stack.epoch != noted.epoch {
+                return;
+            }
+            // `now` may be the work of a tool that started meanwhile.
+            if stack.untracked_started != noted.untracked_started {
                 return;
             }
             // Edited again meanwhile: the content belongs to that newer entry.
@@ -2589,6 +2642,12 @@ Verhalten herstellt."
             if !self.hooks.is_empty() {
                 let (hooks, ws, run) = (&self.hooks, &self.inner.workspace, self.run.clone());
                 let observe = self.post_observer();
+                // The writing tools record their own changes.
+                let recorded = effect == ToolEffect::ReadOnly
+                    || nested_instructions::WRITE_TOOLS.contains(&name.as_str());
+                if !recorded && hooks.has_post_tool() {
+                    registry.wrap(&name, |f| self.untracked_changes()(f));
+                }
                 registry.wrap(&name, |f| {
                     hooks.wrap_observed(&name, f, ws, run, Some(observe))
                 });
