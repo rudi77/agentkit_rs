@@ -232,27 +232,32 @@ since [#284](https://github.com/rudi77/agentkit_rs/issues/284) the optional `max
 `max_model_calls` and `max_tool_calls` (`create`/`budget --max-tokens N --max-model-calls N
 --max-tool-calls N`; a journal without them reads as "no limit").
 
-- **What counts.** The runner sums the `token_usage` events of each attempt — one event per model
-  call, streamed or `complete()` (compaction, fact extraction) — and counts its `tool_call`
-  events, whatever their `source`. The executor runs every strategy on an event bus, so the events
-  of helper agents (`task` tool) reach the runner and count too. `max_tokens` counts input plus
-  output tokens; cached input tokens count in full, because they are part of `input_tokens`. A
-  model call is one `token_usage` event, but at least one per agent step: a provider that reports
-  no usage still counts its model calls (one per step), though no tokens.
-- **Where it is kept.** An attempt's usage (tokens, model calls, tool calls) is journaled once, as
-  `AttemptUsageRecorded` as soon as its agent ends, before the lease check, the verification and
-  the outcome, and only when it is not zero. A separate event instead of new fields on
-  `AttemptFinished`: that event is written in several places (recovery, verification,
-  integration) that have no usage, and only after a verification that can take long. Failed and
-  interrupted attempts count: their tokens were spent. If writing the usage fails, the run notes
-  it and still records the outcome. An attempt whose process died while its agent was still
-  working counts nothing — its usage was never journaled.
+- **What counts.** The runner sums the tokens of each attempt from the `token_usage` events and counts
+  its `tool_call` events, whatever their `source`. The executor runs every strategy on an event bus,
+  so the events of helper agents (`task` tool) reach the runner and count too, and so do those of
+  every peer review. `max_tokens` counts input plus output tokens; cached input tokens count in full,
+  because they are part of `input_tokens`.
+- **Model calls** (`agentkit::ModelCallCount`). A streamed call is one `token_usage` event, but at
+  least one per agent step. A `complete()` call (compaction, fact extraction) is counted from its
+  `model_call` record. So a provider that reports no usage, and emits no `token_usage`, still counts
+  its calls, though no tokens. A step that was stopped before its request went out counts nothing.
+- **Where it is kept.** The usage (tokens, model calls, tool calls) is journaled as
+  `AttemptUsageRecorded`: once as soon as the attempt's agent ends, before the lease check, the
+  verification and the outcome, and once after every peer review, whatever its verdict, also when it
+  was stopped or failed. The entries of an attempt add up, zero is not written, and a review can use
+  up the budget. A separate event instead of new fields on `AttemptFinished`: that event is written in
+  several places (recovery, verification, integration) that have no usage, and only after a
+  verification that can take long. Failed and interrupted attempts count: their tokens were spent. If
+  writing the usage fails, the run notes it and still records the outcome. An attempt whose process
+  died while its agent was still working counts nothing: its usage was never journaled.
 - **Per project, checked between attempts.** The limits count all attempts of the project
   (`WorkState::usage_totals`) and are checked in `scheduler::decide` right after the wall time,
   before an item is chosen: `used >= limit` pauses the run with `BudgetExceeded`, like the wall
   time. The runner checks them once more under the journal's writer lock when it claims the
-  item, because a parallel attempt may journal usage in between. An attempt already running is not stopped, so a run may end above a limit by the usage of
-  its last attempts (with `--parallel N`, of up to N). A limit of 0 lets no attempt start. The
+  item, because a parallel attempt may journal usage in between. A single-agent attempt already
+  running is not stopped (a swarm item is, see "The rest of the token and model-call budget" below),
+  so a run may end above a limit by the usage of its last attempts (with `--parallel N`, of up to
+  N). A limit of 0 lets no attempt start. The
   way out is the same as for the wall time: `agentkit work budget <projekt-id> --max-tokens N`,
   then `agentkit work run` again.
 - **No cost limit (`max_cost`).** A monetary limit needs a price source and an accounting policy
@@ -544,9 +549,10 @@ pub enum VerificationPolicy {
   with the branches of finished predecessors merged in, so their changes stay out), with a
   `--stat` summary first: the independent review item in its description, because it runs in
   the operator's workspace, where the branch is not checked out; the peer reviewer in its brief,
-  next to the worktree it reads. On a retry the starting point stays the same: a rejected
+  next to the worktree it reads. On a retry the diff still starts there: a rejected
   attempt's commit stays on the branch and is merged with it, so the retry's diff shows it too
-  (with predecessors the starting point is the parent of the item's first journaled commit).
+  (with predecessors the starting point is the parent of the first commit the item branch adds to
+  them; a merge of a predecessor does not count as one, any other merge does).
   Git's output is read only up to 32 KiB (`REVIEW_DIFF_MAX_BYTES`, `runner.rs`) and cut at a
   line end; the cut names the `git diff` command for the full diff. The branch is named as
   `refs/heads/<branch>`, so a tag of the same name cannot stand in for it, and diff drivers and
@@ -818,6 +824,17 @@ not as a crash. Without a wall-time budget this uses up one of the `max_attempts
 of the run is up as well, the runner has set the stop switch (see "Wall-time budget" under the
 parallel workers), and the attempt counts as interrupted.
 
+**The rest of the token and model-call budget limits a swarm as well.** `SwarmWorkExecutor` passes
+what is left of `max_tokens` and `max_model_calls` (`WorkState::remaining_usage`, read from the
+store when the attempt starts) to the swarm, which stops its members once it is used up instead of
+only after the attempt. It can end above the limit by the calls in flight and by those that start and
+finish between two checks of its monitor (every 100 ms). A proposal that has its quorum or a result a
+member has already submitted is kept. Otherwise the attempt ends like one at its step limit and uses
+up one of the `max_attempts`; the swarm's own result in the trace names the usage limit. If the rest
+is already 0, because a parallel attempt used it up after the claim, no member begins a turn, and the
+item is released without counting the attempt. With `--parallel N` the usage of attempts still
+running is not subtracted, because it is journaled only when they end.
+
 ## Git-Isolation (Phase 7)
 
 Unter `--git-isolation` bekommt jedes schreibende Work Item einen eigenen Git-Branch UND einen
@@ -891,13 +908,13 @@ die fachliche Änderung, nie das Journal, das sie beschreibt — sonst würde je
 kompletten Laufzeitzustand wachsen, und zwei Item-Branches, die beide `work.jsonl` ändern, hätten
 bei JEDEM Merge einen garantierten Konflikt im Journal.
 
-**Vor dem Versuch** (`runner::GitAttemptCtx::prepare`) wird der Worktree des Items auf dem Branch
-`work/<projekt-id>/<item-id>` angelegt (erster Versuch) oder wiederverwendet (Retry, Fortsetzung
-nach einem Abbruch oder Absturz) — dabei werden uncommittete Reste verworfen, der letzte Commit
-des Branches bleibt. Der Agent arbeitet im Worktree; liegt der Projekt-Workspace in einem
-Unterordner des Repositories, arbeitet er im selben Unterordner des Worktrees. Ohne Abhängigkeiten ist der Startpunkt
-`WorkRun::base_revision` (schon vor Phase 7 vorhanden, per `git rev-parse HEAD` bei `create`
-erfasst).
+**Before an attempt** (`runner::GitAttemptCtx::prepare`) the item's worktree is created on the branch
+`work/<project-id>/<item-id>` (first attempt) or reused (retry, or continuing after a stop or a
+crash). Uncommitted leftovers are discarded, except after a `CommitFailure` (see "A journaled
+success implies the commit" below); the last commit of the branch stays. The agent works in the
+worktree. If the project's workspace is a subdirectory of the repository, it works in the same
+subdirectory of the worktree. Without dependencies the first attempt starts at
+`WorkRun::base_revision` (recorded with `git rev-parse HEAD` at `create`).
 
 **Ein abhängiges Item startet auf dem Stand seiner Vorgänger** (Issue #79). Vorher startete JEDER
 Item-Branch auf `base_revision`; ein Item „Tests für W-2" sah den Code von W-2 nicht, weil der bis
@@ -910,10 +927,9 @@ in den Item-Branch, in Reihenfolge der Item-ID und mit Vorspulen (`git::merge_fa
 - Transitiv braucht es keine eigene Suche: der Branch von B enthält A bereits. Durch eine nicht
   isolierte Abhängigkeit (`Review`, `Planning` — sie hat keinen Branch) wird hindurchgegriffen auf
   DEREN Abhängigkeiten.
-- Das Mergen läuft bei jedem Versuch gleich und ist ab dem zweiten ein No-Op. Deshalb wird der
-  Startpunkt nirgends gespeichert: Rollback-Ziel ist der Stand nach dem Mergen (kein neues Feld im
-  Journal, laufende ältere Vorhaben brechen nicht; ihre noch offenen Items bekommen ihre Vorgänger
-  beim nächsten Versuch dazu).
+- The merges run on every attempt in the same way and are no-ops from the second one on, so
+  nothing about them is stored in the journal. Open items of an older project get their
+  predecessors on their next attempt.
 - **Widersprechen sich die Vorgänger** (Merge-Konflikt), bricht `prepare` den Merge ab
   (`git merge --abort`), wechselt zurück auf den Ausgangsbranch und lässt den Versuch scheitern,
   BEVOR ein Agent läuft: `FailureKind::MergeConflict` mit den betroffenen Dateien — derselbe
@@ -928,35 +944,66 @@ in den Item-Branch, in Reihenfolge der Item-ID und mit Vorspulen (`git::merge_fa
 - Eine automatisierte Prüfung (`AutomatedTests`) läuft wie bisher auf dem Item-Branch und sieht
   damit jetzt auch die Vorgänger.
 
-**Nach einem ERFOLGREICHEN Versuch** (`runner::record_success`, noch VOR jeder
-Verifikationspolicy — der Commit gehört zum Agenten-Versuch selbst, unabhängig davon, was eine
-eventuell folgende Prüfung später entscheidet): alles außer `.agentkit` wird gestagt und
-committet (`git::commit_all`). `.agentkit` ist von Staging und `git clean` explizit
-ausgeschlossen — es enthält das eigene, gerade OFFENE Journal dieser Laufzeit; ein Commit oder
-`clean`, der es mit anfasst, würde dem laufenden Prozess seine eigene Datenbasis unter den Füßen
-wegziehen. Der Commit wird als Artefakt festgehalten: neuer `ArtifactKind::GitCommit`. `rel_path`
-trägt hier bewusst KEINEN Dateipfad — dieses Artefakt entsteht nie über `work_artifact`, also gibt
-es keine Datei —, sondern den Namen des Item-Branches; die tatsächliche Commit-ID steht im neuen
-Feld `WorkArtifact::commit_id` (ein sauber benanntes zweites Feld statt einer stillen Umnutzung
-von `rel_path`, wie es die Aufgabenstellung verlangt). `AgentWorkPackage::build` schließt
-`GitCommit`-Artefakte deshalb explizit aus der Liste der Vorgänger-Artefakte aus, die dort als
-„mit `read_file` lesen" angekündigt wird — ein Branchname wäre dort irreführend. Ein eigenes
-`WorkEvent` für die Anzeige gibt es dafür bewusst NICHT (Code-Review-Befund 1): ein zweites
-Ereignis wäre ein No-op in `state::apply` gewesen und hätte nur dupliziert, was im Artefakt schon
-steht. Eine sprechende Zeile in `agentkit work events` liefert stattdessen die Anzeige selbst
-(`cli::journal_entry_kind` erkennt `artifact_created` mit `kind == "git_commit"` und nennt Commit
-und Branch), statt die generische `artifact_created`-Zeile zu zeigen — Anzeigelogik gehört in die
-Anzeige, nicht ins Journal-Schema. Hat der
-Versuch NICHTS geändert (`git diff --cached --quiet` nach dem Staging leer), entsteht KEIN
-Commit — das ist kein Fehler (eine Analyse ändert oft keine Dateien), sondern wird als
-`WorkProgress::Note` gemeldet.
+**A retry starts at the tip of the item branch**, with and without dependencies alike. The commit of
+an attempt that was rejected in its verification stays there, so the next attempt continues on that
+work and corrects it. The tip at the start of an attempt, after the predecessor merges, is also its
+rollback point (`ActiveGitAttempt::rollback_point`): a failed or interrupted attempt loses its own
+changes and its own commits, never the commit of an earlier attempt. Only the changes of an attempt
+that failed at its commit (`CommitFailure`) stay in the worktree for the next one.
 
-**Nach einem GESCHEITERTEN Versuch** (`record_failure`/`record_interrupted`): die Änderungen
-werden verworfen (`git reset --hard <startpunkt>` + `git clean -fd -e .agentkit`), nicht
-aufgehoben — das ist der Rollback aus §19. Ein gescheiterter Versuch soll den nächsten nicht
-vergiften; die Diagnose steht ohnehin im Journal (`FailureInfo` am Attempt) und in den bereits
-abgelegten Artefakten, nicht im Arbeitsbaum. Der nächste Versuch desselben Items (Retry) startet
-dadurch garantiert sauber vom selben Startpunkt.
+**After a SUCCESSFUL attempt** (`runner::record_success`) everything except `.agentkit` is staged
+and committed (`git::commit_all`), before any verification policy: the commit belongs to the
+attempt itself, whatever a later check decides. `.agentkit` is explicitly excluded from staging and
+from `git clean`, because it holds the runtime's own open journal; a commit or a `clean` that
+touched it would pull the data from under the running process. The commit is recorded as an
+artifact of the kind `ArtifactKind::GitCommit`. Its `rel_path` holds no file path, since no file
+belongs to it, but the name of the item branch; the commit ID is in `WorkArtifact::commit_id`.
+`AgentWorkPackage::build` leaves `GitCommit` artifacts out of the predecessor artifacts, which are
+announced as files to read with `read_file`. There is no separate `WorkEvent` for the display (code
+review finding 1): it would do nothing in `state::apply` and only repeat the artifact. The readable
+line in `agentkit work events` comes from the display code instead (`cli::journal_entry_kind`
+recognizes `artifact_created` with `kind == "git_commit"` and names commit and branch). If the
+attempt changed nothing (`git diff --cached --quiet` finds nothing after staging), there is no
+commit. That is no error, because an analysis often changes no files; it is reported as a
+`WorkProgress::Note`.
+
+**A journaled success implies the commit.** The runtime commits first, journals the `GitCommit`
+artifact next and `AttemptFinished` with `succeeded` last. If the work does not reach the item
+branch (a rejecting pre-commit hook, a signing problem, an agent that left the item branch), the
+attempt is journaled as failed with the reason (`FailureKind::CommitFailure`), it counts against
+`max_attempts`, and the run stops with that error: the cause usually needs the operator. The
+coordinator stops the run before it releases the item, so a free worker does not start the next
+attempt. The changes stay uncommitted in the item's worktree, and the next attempt continues on
+them instead of starting clean. They are kept for that one attempt: if it fails or is interrupted
+before its own commit, the rollback discards them. If the worktree is not on the item branch, the
+next attempt creates it anew; the error names the worktree, so that its content can be saved first.
+
+One check decides whether the work of an attempt is on the item branch (`delivery::check`), and
+every path that submits or completes an item under Git isolation uses it: the runner after the
+commit and again after the synchronous checks, the recovery for every verification policy, also for
+an attempt that is already approved, `work approve`, and the `work_verdict` of an independent
+review. A journaled commit must exist and be in the item branch. Without a journaled commit the
+worktree must be on the item branch with nothing left to commit; for an item that waits for
+`HumanApproval` or `IndependentAgent` the worktree may be gone. The check has three results:
+
+- **The work is there:** the item continues.
+- **The work is missing**, for example with a journal of an older version that recorded the success
+  before the commit: the item is not completed. The recovery and `work_verdict` correct the attempt
+  to `CommitFailure` and release the item. This never counts as an attempt, and `run`/`resume` print
+  the reason and where the changes are. `work approve` refuses and leaves the release to the next
+  `work run`.
+- **Git fails:** the error is reported and nothing is completed or released.
+
+An author item released this way can still have an open review item for the old attempt. That
+review gives no verdict on a later attempt (`runner::reviews_other_attempt`; its brief names the
+attempt it was made for). A process that dies between the commit and its journal entry leaves an
+interrupted attempt; its commit stays on the branch and is part of the next attempt's diff.
+
+**After a FAILED or interrupted attempt** (`record_failure`/`record_interrupted`) its changes are
+discarded (`git reset --hard <rollback point>` + `git clean -fd -e .agentkit`), so that it does not
+poison the next one. The diagnosis is in the journal (`FailureInfo` of the attempt) and in the
+artifacts already stored, not in the working tree. The one exception is the `CommitFailure` above:
+its changes are finished work and stay for the next attempt.
 
 **After an attempt**, the runtime removes the worktree and its build directory with
 `git worktree remove --force`. After an interruption or a failure with retries left, it
@@ -1041,18 +1088,22 @@ it deletes the branch.
 
 Cleanup keeps branches checked out in any worktree, symbolic refs, branches tracking an
 upstream and tips outside the base branch's history. It checks all tips and recorded Git
-commits, including retries, against the same base commit. A missing recorded commit stops
-cleanup before any deletion. Before each `git branch -d`, cleanup rechecks the checkout,
-base commit, item tip and owner. Git checks the merge against the full local base ref even
-if a tag has the same name or the checkout changes.
+commits, including retries, against the same base commit. If the commit of an earlier attempt is
+missing from the base branch (older versions could discard it on a retry), cleanup keeps that
+item's branch, gives the reason and removes the others. If the commit of an item's last attempt
+is missing, the base branch has lost delivered work, and cleanup stops before any deletion. A Git
+error also stops it. Before each `git branch -d`, cleanup rechecks the checkout, base commit, item
+tip and owner. Git checks the merge against the full local base ref even if a tag has the same name
+or the checkout changes.
 With `--format json`, `branches` lists the proposed or deleted names, `dry_run` distinguishes
 the two, and `skipped` gives reasons for retained branches. A deletion error returns exit
 code 1 and leaves earlier deletions in place.
 
 The journal keeps the original branch name in `WorkArtifact::rel_path`. After cleanup,
 `agentkit work items my-project` still shows that name and the item's latest recorded
-commit ID. Pass that ID to `git show <commit-id>` to inspect the change. The base branch's
-history keeps `WorkArtifact::commit_id` reachable.
+commit ID. Pass that ID to `git show <commit-id>` to inspect the change. For a branch that cleanup
+deleted, the base branch's history keeps every recorded `WorkArtifact::commit_id` reachable. For a
+branch it kept because of a discarded commit, Git may already have pruned that commit.
 
 ### Bewusst nicht gelöst in dieser Phase
 
@@ -1281,12 +1332,15 @@ script:
   it would have, and `work status` shows how. A runner killed without cleanup leaves `work.control`
   next to its stale `work.lock`, and `pause`/`cancel` cannot tell that from a live runner (there
   is no reliable cross-platform "is this PID alive" check, see `--force`): they report the request
-  with exit 0, and their message says what to do if the process is gone. A running
-  automated verification command is ended with its child processes and gets no verdict, whatever its
-  exit code. After a pause or Ctrl-C the item waits, and the next `work run` releases it for a new
-  attempt without counting the stopped one; after a cancel it is canceled for good. The stop switch
-  does not interrupt a shell approval prompt: in a run without `-y` it waits for its answer in the
-  run's own terminal.
+  with exit 0, and their message says what to do if the process is gone.
+- **Pending approvals.** In a run without `-y`, stopping the run with `work pause`, `work cancel`
+  or Ctrl-C dismisses an unanswered shell prompt and prevents the command from running. If the
+  prompt was for a verification command set by an agent, the runner interrupts the attempt so
+  the item cannot complete without its check.
+- **Running verification commands.** A stop ends the command and its child processes. The runner
+  records no verdict, regardless of the exit code. After a pause or Ctrl-C the item waits until
+  the next `work run` releases it for a new attempt. The stopped attempt does not count against
+  `max_attempts`. A cancel permanently cancels the item.
 
 ## Journal format and migration (#303)
 
@@ -1380,9 +1434,9 @@ exec agentkit work run "$id" -y --provider openai </dev/null
   `work budget` later).
 - **The budget is not a hard time limit.** When `--max-wall-time` runs out, running attempts are
   stopped like with Ctrl-C: at the next step or output chunk of the agent. A model call that hangs
-  without any output, or an approval prompt, only ends by itself. `--max-steps` bounds the steps of
-  one attempt, not the length of a single call. Keep a generous time limit at the scheduler as a
-  backstop; each recipe below shows one.
+  without any output can still delay shutdown. `--max-steps` limits how many steps an attempt
+  can take. A single call can still take arbitrarily long, so set a generous time limit in the
+  scheduler as a backstop. Each recipe below shows one.
 - **Name the provider.** Pass `--provider <name>` (or set `AGENTKIT_PROVIDER`). The default `auto`
   takes the first provider that is set up, so another key in the account can change which one works.
   A named provider that is not set up, and `auto` without any provider, stop the run with exit code
@@ -1563,11 +1617,16 @@ register it with the account's credentials (`-User`/`-Password`) and start it on
   `RunCanceled` for the latest run: every open item becomes `Canceled` for good, `run` refuses the
   run afterwards. It never writes the journal of a live run; it leaves a request and the run
   cancels itself once its workers have stopped. Worktrees of items that were running stay behind
-  (see "Ein Worktree bleibt liegen"). `add-items` appends the
-  entries of an `--items` file to the latest run through the same loader as `create --items`
-  (`depends_on` may also name existing items); a completed or canceled run refuses it.
-  `edit-item` and `delete-item` change existing items through their own journal events (see
-  "Editing and deleting items" above); like every writer, they need the project lock.
+  (see "Ein Worktree bleibt liegen"). `add-items` appends the entries of an `--items` file to the
+  latest run through the same loader as `create --items` (`depends_on` may also name existing
+  items); a completed or canceled run refuses it. The loader validates the whole file before it
+  creates the first item, so an invalid file adds nothing and the corrected file can be added as a
+  whole. The message names the position of the invalid entry; a file that is not valid JSON or
+  misses a required field is reported by line and column instead. This covers validation, not a
+  write error: the items are journaled one by one, and if writing fails in between (for example a
+  full disk), the items written so far stay in the project. `edit-item` and `delete-item` change
+  existing items through their own journal events (see "Editing and deleting items" above); like
+  every writer, they need the project lock.
 - **Kein `fsync` beim Anhängen.** Das Journal wird geschrieben und geflusht, aber nicht
   synchronisiert — ein Stromausfall kann die letzte Zeile abschneiden. Jede Zeile entsteht samt
   Umbruch in EINEM Schreibvorgang; eine abgeschnittene letzte Zeile wird beim Öffnen erkannt und

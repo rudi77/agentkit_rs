@@ -882,6 +882,7 @@ pub fn register_work_tools(tools: &mut ToolRegistry, store: Arc<WorkStore>, ctx:
     if let Some(reviewed_item_id) = ctx.verifies.clone() {
         let s = store.clone();
         let reviewer_agent_id = ctx.agent_id.clone();
+        let review_item_id = ctx.work_item_id.clone();
         let gateway = ctx.gateway.clone();
         tools.add_typed(
             "work_verdict",
@@ -937,8 +938,40 @@ pub fn register_work_tools(tools: &mut ToolRegistry, store: Arc<WorkStore>, ctx:
                 };
                 let attempt_id = lease.attempt_id.clone();
                 let at_ms = now_ms();
+                if snapshot
+                    .items
+                    .get(&review_item_id)
+                    .is_some_and(|it| crate::runner::reviews_other_attempt(it, &attempt_id))
+                {
+                    return soft(format!(
+                        "this review was made for an earlier attempt of '{reviewed_item_id}'; \
+                         attempt '{attempt_id}' has its own review. No verdict was recorded, end \
+                         with 'work_submit'"
+                    ));
+                }
 
                 if args.approved {
+                    let workspace = snapshot
+                        .project
+                        .as_ref()
+                        .map(|p| p.workspace.as_str())
+                        .unwrap_or(".");
+                    match crate::delivery::check(&s, workspace, &reviewed_item_id, &attempt_id) {
+                        Ok(crate::delivery::Delivery::Present) => {}
+                        Ok(crate::delivery::Delivery::Missing(problem)) => {
+                            return match crate::recovery::release_undelivered(
+                                &s,
+                                &reviewed_item_id,
+                                &attempt_id,
+                                &problem,
+                                at_ms,
+                            ) {
+                                Ok(message) => format!("No approval recorded: {message}"),
+                                Err(e) => soft(e),
+                            };
+                        }
+                        Err(e) => return soft(e),
+                    }
                     if let Err(e) = s.submit(WorkEvent::VerificationApproved {
                         item: reviewed_item_id.clone(),
                         attempt: attempt_id.clone(),
