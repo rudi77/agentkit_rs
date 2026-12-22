@@ -204,6 +204,13 @@ pub(crate) fn latest_release_tag(net: &dyn Netz) -> Result<String, String> {
 pub trait Netz {
     fn text(&self, url: &str) -> Result<String, String>;
     fn bytes(&self, url: &str) -> Result<Vec<u8>, String>;
+
+    /// Where `url` redirects to, without a request to the target. `Ok(None)`:
+    /// the server answered with something else than a redirect. `Err`: no
+    /// answer, or an adapter that cannot tell (the default).
+    fn redirect(&self, url: &str) -> Result<Option<String>, String> {
+        Err(format!("{url}: this adapter does not report redirects"))
+    }
 }
 
 /// Ergebnis von [`ziel_tag`]: entweder ist die laufende Version bereits die
@@ -776,22 +783,39 @@ impl Netz for UreqNetz {
     fn bytes(&self, url: &str) -> Result<Vec<u8>, String> {
         self.begrenzt_lesen(url)
     }
+
+    fn redirect(&self, url: &str) -> Result<Option<String>, String> {
+        // Only the header matters, so HEAD saves the page itself.
+        match Self::request("HEAD", url, 0).call() {
+            Ok(answer) if (300..400).contains(&answer.status()) => {
+                Ok(answer.header("Location").map(str::to_string))
+            }
+            Ok(_) | Err(ureq::Error::Status(..)) => Ok(None),
+            Err(e) => Err(format!("Request to {url} failed: {e}")),
+        }
+    }
 }
 
 #[cfg(feature = "upgrade")]
 impl UreqNetz {
     /// GitHub verlangt einen `User-Agent`; die API würde die Anfrage sonst
     /// ablehnen.
-    fn anfrage(&self, url: &str) -> Result<ureq::Response, String> {
+    fn request(method: &str, url: &str, redirects: u32) -> ureq::Request {
         ureq::AgentBuilder::new()
             .timeout_connect(std::time::Duration::from_secs(10))
             .timeout(std::time::Duration::from_secs(120))
+            .redirects(redirects)
             .build()
-            .get(url)
+            .request(method, url)
             .set(
                 "User-Agent",
                 &format!("agentkit/{}", env!("CARGO_PKG_VERSION")),
             )
+    }
+
+    fn anfrage(&self, url: &str) -> Result<ureq::Response, String> {
+        // Five redirects are ureq's default.
+        Self::request("GET", url, 5)
             .call()
             .map_err(|e| format!("Anfrage an {url} fehlgeschlagen: {e}"))
     }
@@ -1565,6 +1589,43 @@ mod tests {
             .expect_err("no musl asset for linux/aarch64");
         assert!(err.contains("musl"), "{err}");
         std::fs::remove_dir_all(target.parent().unwrap()).ok();
+    }
+
+    /// The real adapter reports the target of a redirect and never contacts it.
+    /// An error page is an answer; only a dead connection is an `Err`.
+    #[cfg(feature = "upgrade")]
+    #[test]
+    fn redirect_is_reported_but_not_followed() {
+        use std::io::{BufRead, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let other = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let target = format!("http://{}/tag/v1.2.3", other.local_addr().unwrap());
+        let url = format!("http://{}/latest", server.local_addr().unwrap());
+        let replies = [
+            format!("HTTP/1.1 302 Found\r\nLocation: {target}\r\n"),
+            "HTTP/1.1 200 OK\r\n".to_string(),
+            "HTTP/1.1 404 Not Found\r\n".to_string(),
+        ];
+        let handle = std::thread::spawn(move || {
+            for reply in replies {
+                let (mut stream, _) = server.accept().unwrap();
+                let mut lines = std::io::BufReader::new(stream.try_clone().unwrap()).lines();
+                assert_eq!(lines.next().unwrap().unwrap(), "HEAD /latest HTTP/1.1");
+                while !lines.next().unwrap().unwrap().is_empty() {}
+                let end = "Content-Length: 0\r\nConnection: close\r\n\r\n";
+                stream
+                    .write_all(format!("{reply}{end}").as_bytes())
+                    .unwrap();
+            }
+        });
+        assert_eq!(UreqNetz.redirect(&url), Ok(Some(target)));
+        assert_eq!(UreqNetz.redirect(&url), Ok(None));
+        assert_eq!(UreqNetz.redirect(&url), Ok(None));
+        handle.join().unwrap();
+        other.set_nonblocking(true).unwrap();
+        assert!(other.accept().is_err(), "the target must not be contacted");
+        // The server is gone now.
+        assert!(UreqNetz.redirect(&url).is_err());
     }
 
     // ------------------------------------------------------------ SHA256SUMS

@@ -355,8 +355,9 @@ agentkit run dokumente                 # start document mode (also available in 
 agentkit skills list                   # see also plugins list, remove NAME and disable NAME
 ```
 
-When you specify a name or `--all`, agentkit asks the GitHub API for the latest
-stable release tag once. It downloads the package and `SHA256SUMS` over TLS
+When you specify a name or `--all`, agentkit reads the latest stable release tag
+once from the redirect of the `releases/latest` page. It asks the GitHub API, which
+limits requests per IP address, only if that page cannot be reached. It downloads the package and `SHA256SUMS` over TLS
 using that same tag, even if a new release appears between requests. It checks
 the SHA-256 of the entire package before reading the JSON. If the lookup or a
 download fails, the checksum entry is missing or malformed, or the hash differs,

@@ -899,10 +899,26 @@ pub fn release_url(kind: Kind) -> String {
     )
 }
 
+/// The tag of the latest stable release, from the redirect of its web page. The
+/// redirect itself is never followed; it must name a release of [`REPO`].
+/// Any other answer of the page is an error. The GitHub API, which limits
+/// anonymous requests per IP address, is asked only without an answer.
+fn latest_tag(net: &dyn Netz) -> Result<String, String> {
+    let latest = format!("https://github.com/{REPO}/releases/latest");
+    let tag = match net.redirect(&latest) {
+        Ok(target) => target
+            .as_deref()
+            .and_then(|url| url.strip_prefix(&format!("https://github.com/{REPO}/releases/tag/")))
+            .ok_or_else(|| format!("{latest} does not lead to a release of {REPO}."))?
+            .to_string(),
+        Err(page) => latest_release_tag(net).map_err(|api| format!("{page}; {api}"))?,
+    };
+    normalisiere_tag(&tag).map_err(|_| "GitHub returned an invalid release tag.".into())
+}
+
 fn download_pack(kind: Kind, net: &dyn Netz) -> Result<Vec<u8>, String> {
     // A new release may become latest between the two downloads.
-    let tag = normalisiere_tag(&latest_release_tag(net)?)
-        .map_err(|_| "GitHub returned an invalid release tag.")?;
+    let tag = latest_tag(net)?;
     let url = download_url(REPO, &tag, kind.asset());
     let bytes = net.bytes(&url)?;
     // Hash the original bytes before decoding or selecting any package entries.
@@ -949,8 +965,8 @@ pub fn help(kind: Kind) -> String {
          remove NAME            uninstall by name{extra}\n  \
          pack DIR…              write a package from directories to stdout\n\n\
          Installs to <config_dir>/{verb}/<name>/. An existing path takes precedence.\n\
-         Downloads use the GitHub API to select one release and require a matching\n\
-         SHA-256 in that release's {CHECKSUM_FILE}.\n\
+         Downloads come from one release, the latest stable one, and require a\n\
+         matching SHA-256 in that release's {CHECKSUM_FILE}.\n\
          Local installs work offline and skip the release checksum check.\n",
         asset = kind.asset(),
     )
@@ -1692,6 +1708,73 @@ mod tests {
             net.release = release;
             assert!(download_pack(Kind::Skills, &net).is_err());
             assert_eq!(net.calls.into_inner(), [LATEST_API]);
+        }
+    }
+
+    /// Answers the release page with `page` and serves the assets of v1.2.3.
+    struct RedirectNet {
+        page: Option<&'static str>,
+        assets: PackageNet,
+    }
+
+    impl Netz for RedirectNet {
+        fn bytes(&self, url: &str) -> Result<Vec<u8>, String> {
+            self.assets.bytes(url)
+        }
+
+        fn text(&self, url: &str) -> Result<String, String> {
+            self.assets.text(url)
+        }
+
+        fn redirect(&self, url: &str) -> Result<Option<String>, String> {
+            assert_eq!(url, "https://github.com/rudi77/agentkit_rs/releases/latest");
+            Ok(self.page.map(String::from))
+        }
+    }
+
+    /// The tag comes from the redirect of the release page. The API is not
+    /// asked, and the package and its checksum come from that one tag.
+    #[cfg(feature = "upgrade")]
+    #[test]
+    fn latest_tag_comes_from_the_redirect_without_the_api() {
+        let net = RedirectNet {
+            page: Some("https://github.com/rudi77/agentkit_rs/releases/tag/v1.2.3"),
+            assets: PackageNet::new(
+                Ok(SKILLS_JSON),
+                Ok(format!("{SKILLS_HASH}  agentkit-skills.json")),
+            ),
+        };
+        let pack = download_pack(Kind::Skills, &net).unwrap();
+        assert_eq!(pack, SKILLS_JSON.as_bytes());
+        let base = "https://github.com/rudi77/agentkit_rs/releases/download/v1.2.3";
+        assert_eq!(
+            net.assets.calls.into_inner(),
+            [
+                format!("{base}/agentkit-skills.json"),
+                format!("{base}/SHA256SUMS")
+            ]
+        );
+    }
+
+    /// An answer that names no release of this repository ends the install. It is
+    /// not a reason to ask the API or to download anything.
+    #[test]
+    fn unexpected_redirect_stops_before_downloading_assets() {
+        for page in [
+            None,
+            Some("https://github.com/rudi77/agentkit_rs/releases"),
+            Some("https://github.com/other/agentkit_rs/releases/tag/v1.2.3"),
+            Some("https://example.com/rudi77/agentkit_rs/releases/tag/v1.2.3"),
+            Some("http://github.com/rudi77/agentkit_rs/releases/tag/v1.2.3"),
+            Some("https://github.com/rudi77/agentkit_rs/releases/tag/v1.2.3/../../x"),
+            Some("https://github.com/rudi77/agentkit_rs/releases/tag/nightly"),
+        ] {
+            let net = RedirectNet {
+                page,
+                assets: PackageNet::new(Ok(SKILLS_JSON), Err("unexpected checksum request")),
+            };
+            assert!(download_pack(Kind::Skills, &net).is_err(), "{page:?}");
+            assert!(net.assets.calls.into_inner().is_empty(), "{page:?}");
         }
     }
 
