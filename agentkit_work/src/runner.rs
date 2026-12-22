@@ -1328,9 +1328,12 @@ struct ActiveGitAttempt {
     /// der Projekt-Workspace im Repository liegt.
     workspace: String,
     branch: String,
-    start_point: String,
+    /// Tip of the item branch when the attempt starts, after the predecessor
+    /// merges: the commits of earlier attempts are below it, so the rollback
+    /// of this attempt never drops them.
+    rollback_point: String,
     /// What the verifier's diff compares the branch with: the base revision
-    /// with the finished predecessors merged in. Unlike `start_point` it
+    /// with the finished predecessors merged in. Unlike `rollback_point` it
     /// stays there on a retry, so a rejected attempt's commit, still on the
     /// branch and merged with it later, stays in the diff
     /// ([`item_diff_base`]).
@@ -1342,9 +1345,10 @@ impl GitAttemptCtx {
     /// new branches with their store directory so cleanup can identify them.
     ///
     /// Merge [`dependency_branches`] in item ID order, allowing fast-forward.
-    /// With no dependencies the item starts at `base_revision`, with one it
-    /// starts at that predecessor's tip. Repeating the merges is harmless,
-    /// so the post-merge commit is the rollback point on every attempt.
+    /// With no dependencies the first attempt starts at `base_revision`, with
+    /// one at that predecessor's tip. A retry starts at the tip the previous
+    /// attempts left; repeating the merges is harmless. The tip after the
+    /// merges is the rollback point of every attempt.
     ///
     /// The inner error indicates a conflict between predecessors. It fails
     /// the attempt with `FailureKind::MergeConflict` and removes the worktree.
@@ -1398,7 +1402,7 @@ impl GitAttemptCtx {
             worktree,
             workspace: agent_workspace.to_string_lossy().to_string(),
             branch,
-            start_point: start_point.to_string(),
+            rollback_point: String::new(),
             diff_base: start_point.to_string(),
         };
         let dependencies = dependency_branches(state, item, project_id);
@@ -1433,9 +1437,9 @@ impl GitAttemptCtx {
                 }
             }
         }
+        active.rollback_point =
+            crate::git::current_commit(&active.workspace).map_err(WorkError::Invalid)?;
         if !dependencies.is_empty() {
-            active.start_point =
-                crate::git::current_commit(&active.workspace).map_err(WorkError::Invalid)?;
             let mut bases = vec![start_point.to_string()];
             for (_, dep_branch) in &dependencies {
                 if crate::git::branch_exists(workspace, dep_branch).unwrap_or(false) {
@@ -1443,7 +1447,7 @@ impl GitAttemptCtx {
                 }
             }
             active.diff_base = item_diff_base(&active.workspace, &bases)
-                .unwrap_or_else(|| active.start_point.clone());
+                .unwrap_or_else(|| active.rollback_point.clone());
         }
         Ok(Ok(GitAttemptCtx::Active(active)))
     }
@@ -1554,7 +1558,7 @@ impl GitAttemptCtx {
         let GitAttemptCtx::Active(a) = self else {
             return Ok(());
         };
-        crate::git::discard_changes(&a.workspace, &a.start_point).map_err(WorkError::Invalid)
+        crate::git::discard_changes(&a.workspace, &a.rollback_point).map_err(WorkError::Invalid)
     }
 
     /// Entfernt den Worktree des Items; der Branch bleibt (die Integration
