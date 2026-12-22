@@ -28,6 +28,10 @@ fn release_workflow_pins_every_action_to_a_commit_sha() {
             continue;
         };
         let spec = spec.split('#').next().unwrap().trim();
+        // Our own CI workflow, called by path: it has no ref and runs from the same commit.
+        if spec == "./.github/workflows/ci.yml" {
+            continue;
+        }
         let (_, rev) = spec
             .split_once('@')
             .unwrap_or_else(|| panic!("no @ref in `{line}`"));

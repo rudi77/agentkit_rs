@@ -11,9 +11,15 @@ on:
   pull_request:
   push:
     branches: [main]
+  # `release.yml` runs these jobs on the commit it publishes. In a called run
+  # `github.*` describes the caller, so the group below is the caller's run ID.
+  workflow_call:
 
 permissions:
   contents: read
+
+# Actions are pinned to commits, as in `release.yml`: these jobs also run as
+# part of a release.
 
 # A new push to a pull request makes its running check worthless. Every other
 # run gets a group of its own: each merge to `main` keeps its result, so a
@@ -114,10 +120,10 @@ jobs:
             fmt: true
             clippy_deny: true
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Rust-Toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
         with:
           components: rustfmt, clippy
 
@@ -125,7 +131,7 @@ jobs:
       # Lockfiles: die Crates hängen per Pfad voneinander ab, eine Änderung im
       # Kern invalidiert also auch den Cache des Binary-Crates.
       - name: Cargo-Cache
-        uses: actions/cache@v6
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6
         with:
           path: |
             ~/.cargo/registry/index
@@ -197,10 +203,10 @@ jobs:
     runs-on: windows-latest
     timeout-minutes: 45
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
 
       - name: Rust-Toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
 
       - name: Logwatch offline tests
         shell: pwsh
@@ -227,5 +233,5 @@ jobs:
     name: viz-Frontend (node --check)
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v7
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
       - run: node --check agentkit_viz/src/assets/app.js
