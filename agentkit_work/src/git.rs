@@ -636,6 +636,46 @@ pub fn diff(
     }
 }
 
+/// Whether the local branch `branch` exists and contains `commit`.
+pub(crate) fn branch_contains(workspace: &str, branch: &str, commit: &str) -> Result<bool, String> {
+    if !branch_exists(workspace, branch)? {
+        return Ok(false);
+    }
+    let refname = format!("refs/heads/{branch}");
+    let output = run(
+        workspace,
+        &["merge-base", "--is-ancestor", commit, &refname],
+    )?;
+    match output.status.code() {
+        Some(0) => Ok(true),
+        Some(1) => Ok(false),
+        _ => Err(format!(
+            "Cannot check commit '{commit}': {}",
+            shortest_line(&output.stderr)
+        )),
+    }
+}
+
+/// The oldest commit on the first-parent line of `HEAD` that is no merge and
+/// not contained in any of `bases`. `None`: `HEAD` adds no commit of its own.
+pub(crate) fn first_own_commit(
+    workspace: &str,
+    bases: &[String],
+) -> Result<Option<String>, String> {
+    let mut args = vec![
+        "rev-list",
+        "--first-parent",
+        "--no-merges",
+        "--reverse",
+        "HEAD",
+        "--not",
+    ];
+    args.extend(bases.iter().map(String::as_str));
+    args.push("--");
+    let commits = require_success(run(workspace, &args)?, "cannot list the item's commits")?;
+    Ok(commits.lines().next().map(str::to_string))
+}
+
 /// The parent of `commit` (`git rev-parse --verify <commit>^1`).
 pub fn parent_commit(workspace: &str, commit: &str) -> Result<String, String> {
     let rev = format!("{commit}^1");

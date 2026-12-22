@@ -1839,6 +1839,9 @@ fn cmd_run(
         },
         show_steps,
     );
+    for note in report.notes {
+        render_progress(err, WorkProgress::Note(note), show_steps);
+    }
     // Zweite, vom Lease unabhängige Recovery-Lücke (Phase 5b, §11): Items mit
     // bestandener Verifikation, deren Claims noch nicht promotet sind (Absturz
     // zwischen `WorkItemCompleted` und `ClaimsPromoted`, oder ein vorheriger

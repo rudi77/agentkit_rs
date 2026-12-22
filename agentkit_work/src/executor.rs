@@ -51,6 +51,7 @@ fn failure_kind_label(kind: FailureKind) -> &'static str {
         FailureKind::BudgetExceeded => "Budget überschritten",
         FailureKind::VerificationFailure => "Verifikation abgelehnt",
         FailureKind::MergeConflict => "Merge-Konflikt bei der Integration",
+        FailureKind::CommitFailure => "result not committed",
     }
 }
 

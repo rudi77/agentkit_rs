@@ -27,8 +27,8 @@ use crate::error::WorkError;
 use crate::event::WorkEvent;
 use crate::graph::GraphGateway;
 use crate::model::{
-    AttemptId, AttemptStatus, AttemptVerification, FailureInfo, FailureKind, VerificationPolicy,
-    WorkItemId, WorkItemStatus, WorkLease,
+    ArtifactKind, AttemptId, AttemptStatus, AttemptVerification, FailureInfo, FailureKind,
+    VerificationPolicy, WorkItemId, WorkItemStatus, WorkLease,
 };
 use crate::store::WorkStore;
 
@@ -37,6 +37,9 @@ use crate::store::WorkStore;
 pub struct RecoveryReport {
     pub released_items: Vec<WorkItemId>,
     pub interrupted_attempts: Vec<AttemptId>,
+    /// One message per succeeded attempt whose work is not on the item
+    /// branch ([`missing_commit`]); its item is among `released_items`.
+    pub notes: Vec<String>,
 }
 
 /// Gibt JEDES vorhandene Lease frei — unabhängig davon, ob es schon
@@ -351,6 +354,108 @@ pub(crate) fn finish_failed_attempt(
     Ok(!exhausted)
 }
 
+/// Why the work of a succeeded attempt is NOT proven to be on its item
+/// branch under Git isolation; `None` when it is, or when the item has no
+/// branch of its own. The runtime commits before it journals a success, so
+/// this only finds something when an older version wrote the journal, or when
+/// the branch was changed from outside.
+///
+/// With a journaled commit the branch has to contain it. Without one the
+/// attempt may have changed nothing: then its worktree is clean. A worktree
+/// that is gone proves nothing right after the attempt, but is normal for an
+/// item that waits for a verdict (`awaiting_verdict`): the runner removes it
+/// at that point.
+fn missing_commit(
+    store: &WorkStore,
+    snapshot: &crate::state::WorkState,
+    item_id: &str,
+    attempt_id: &str,
+    awaiting_verdict: bool,
+) -> Result<Option<String>, WorkError> {
+    let (Some(project), Some(item)) = (snapshot.project.as_ref(), snapshot.items.get(item_id))
+    else {
+        return Ok(None);
+    };
+    if !project.git_isolation || !item.kind.writes_workspace() {
+        return Ok(None);
+    }
+    let failed = |e: String| {
+        WorkError::Invalid(format!(
+            "Item '{item_id}': cannot check whether its work is committed: {e}"
+        ))
+    };
+    let branch = crate::model::item_branch_name(&project.id, item_id);
+    let worktree = crate::runner::item_worktree(store, &project.workspace, item_id);
+    let commit = snapshot
+        .artifacts
+        .values()
+        .filter(|a| a.attempt_id == attempt_id && a.kind == ArtifactKind::GitCommit)
+        .find_map(|a| a.commit_id.as_deref());
+    let problem = if let Some(commit) = commit {
+        if crate::git::branch_contains(&project.workspace, &branch, commit).map_err(failed)? {
+            return Ok(None);
+        }
+        format!("its commit '{commit}' is not in branch '{branch}'")
+    } else if worktree.join(".git").exists() {
+        let prefix = crate::git::workspace_prefix(&project.workspace).map_err(failed)?;
+        let workspace = worktree.join(prefix);
+        if crate::git::is_clean(&workspace.to_string_lossy()).map_err(failed)? {
+            return Ok(None);
+        }
+        format!(
+            "its changes are not committed on branch '{branch}'. They are in the worktree '{}', \
+             and the next attempt continues on them",
+            worktree.display()
+        )
+    } else if awaiting_verdict {
+        return Ok(None);
+    } else {
+        format!("the journal names no commit on branch '{branch}', and its worktree is gone")
+    };
+    Ok(Some(format!(
+        "attempt '{attempt_id}' of item '{item_id}' is journaled as succeeded, but {problem}. The \
+         item was not completed; it is released for a new attempt."
+    )))
+}
+
+/// Corrects a succeeded attempt without its commit ([`missing_commit`]) to
+/// [`FailureKind::CommitFailure`] and releases the item. Like a crash, this
+/// does not count against `max_attempts`.
+fn release_uncommitted(
+    store: &WorkStore,
+    snapshot: &crate::state::WorkState,
+    item_id: &str,
+    attempt_id: &str,
+    message: String,
+    now_ms: u64,
+    report: &mut RecoveryReport,
+) -> Result<(), WorkError> {
+    let attempt = snapshot
+        .attempts
+        .get(attempt_id)
+        .ok_or_else(|| WorkError::NotFound(format!("Attempt '{attempt_id}'")))?;
+    store.submit(WorkEvent::AttemptFinished {
+        attempt: attempt_id.to_string(),
+        status: AttemptStatus::Failed,
+        summary: attempt.summary.clone(),
+        failure: Some(FailureInfo {
+            kind: FailureKind::CommitFailure,
+            message: message.clone(),
+        }),
+        steps: attempt.steps,
+        tool_calls: attempt.tool_calls,
+        at_ms: now_ms,
+    })?;
+    store.submit(WorkEvent::WorkItemReleased {
+        item: item_id.to_string(),
+        reason: message.clone(),
+        at_ms: now_ms,
+    })?;
+    report.released_items.push(item_id.to_string());
+    report.notes.push(message);
+    Ok(())
+}
+
 // The reviewer can crash after work_verdict but before work_submit. Its worker
 // ID can be reused, and a rejected author may already have started a new attempt
 // in parallel. Match the last author attempt preceding this review's claim.
@@ -488,6 +593,24 @@ fn recover_matching(
                 .ok_or_else(|| WorkError::NotFound(format!("Attempt '{}'", lease.attempt_id)))?;
             match attempt_status {
                 AttemptStatus::Succeeded => {
+                    if let Some(message) = missing_commit(
+                        store,
+                        &snapshot,
+                        &lease.work_item_id,
+                        &lease.attempt_id,
+                        false,
+                    )? {
+                        release_uncommitted(
+                            store,
+                            &snapshot,
+                            &lease.work_item_id,
+                            &lease.attempt_id,
+                            message,
+                            now_ms,
+                            &mut report,
+                        )?;
+                        continue;
+                    }
                     // Phase 5a: ein erfolgreicher Versuch schließt das Item
                     // nur bei `VerificationPolicy::None` DIREKT ab — sonst
                     // fehlt (mindestens) noch `WorkItemSubmittedForVerification`,
@@ -635,6 +758,25 @@ fn recover_matching(
             .attempts
             .get(&attempt_id)
             .and_then(|a| a.verification.clone());
+        // An older version could submit an attempt without its commit. Only
+        // the policies that wait for a verdict from outside can still
+        // complete such an item; a synchronous check is released below.
+        if policy.sync_checks().is_empty()
+            && !matches!(verification, Some(AttemptVerification::Rejected { .. }))
+        {
+            if let Some(message) = missing_commit(store, &snapshot, &item_id, &attempt_id, true)? {
+                release_uncommitted(
+                    store,
+                    &snapshot,
+                    &item_id,
+                    &attempt_id,
+                    message,
+                    now_ms,
+                    &mut report,
+                )?;
+                continue;
+            }
+        }
         match verification {
             Some(AttemptVerification::Approved { .. }) => {
                 store.submit(WorkEvent::WorkItemCompleted {

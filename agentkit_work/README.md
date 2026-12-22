@@ -539,7 +539,8 @@ pub enum VerificationPolicy {
   the operator's workspace, where the branch is not checked out; the peer reviewer in its brief,
   next to the worktree it reads. On a retry the starting point stays the same: a rejected
   attempt's commit stays on the branch and is merged with it, so the retry's diff shows it too
-  (with predecessors the starting point is the parent of the item's first journaled commit).
+  (with predecessors the starting point is the parent of the first commit the item branch adds to
+  them).
   Git's output is read only up to 32 KiB (`REVIEW_DIFF_MAX_BYTES`, `runner.rs`) and cut at a
   line end; the cut names the `git diff` command for the full diff. The branch is named as
   `refs/heads/<branch>`, so a tag of the same name cannot stand in for it, and diff drivers and
@@ -934,7 +935,8 @@ in den Item-Branch, in Reihenfolge der Item-ID und mit Vorspulen (`git::merge_fa
 
 **Nach einem ERFOLGREICHEN Versuch** (`runner::record_success`, noch VOR jeder
 Verifikationspolicy — der Commit gehört zum Agenten-Versuch selbst, unabhängig davon, was eine
-eventuell folgende Prüfung später entscheidet): alles außer `.agentkit` wird gestagt und
+eventuell folgende Prüfung später entscheidet — und bevor der Erfolg im Journal steht, siehe
+"A journaled success implies the commit" unten): alles außer `.agentkit` wird gestagt und
 committet (`git::commit_all`). `.agentkit` ist von Staging und `git clean` explizit
 ausgeschlossen — es enthält das eigene, gerade OFFENE Journal dieser Laufzeit; ein Commit oder
 `clean`, der es mit anfasst, würde dem laufenden Prozess seine eigene Datenbasis unter den Füßen
@@ -954,6 +956,25 @@ Anzeige, nicht ins Journal-Schema. Hat der
 Versuch NICHTS geändert (`git diff --cached --quiet` nach dem Staging leer), entsteht KEIN
 Commit — das ist kein Fehler (eine Analyse ändert oft keine Dateien), sondern wird als
 `WorkProgress::Note` gemeldet.
+
+**A journaled success implies the commit.** The runtime commits first, journals the `GitCommit`
+artifact next and `AttemptFinished` with `succeeded` last. When the commit fails (a rejecting
+pre-commit hook, a signing problem), the attempt is journaled as failed with Git's message
+(`FailureKind::CommitFailure`), it counts against `max_attempts`, and the run stops with that error:
+the cause usually needs the operator. The changes stay uncommitted in the item's worktree, and the
+next attempt continues on them instead of starting clean. They are kept for that one attempt: if it
+fails or is interrupted before its own commit, the rollback discards them.
+
+`recover_all` checks the same promise before it finishes a succeeded attempt under Git isolation,
+whatever the verification policy (`recovery::missing_commit`): the journaled commit must be in the
+item branch, and without a journaled commit the worktree must exist and be clean (the attempt
+changed nothing). Otherwise, for example with a journal of an older version that recorded the
+success before the commit, the item is neither completed nor submitted for verification. The
+attempt is corrected to `CommitFailure`, the item is released without counting the attempt, and
+`run`/`resume` print the reason and where the changes are. An item that already waits for
+`HumanApproval` or `IndependentAgent` is checked in the same way, except that a missing worktree is
+normal there. A process that dies between the commit and its journal entry leaves an interrupted
+attempt; its commit stays on the branch and is part of the next attempt's diff.
 
 **Nach einem GESCHEITERTEN Versuch** (`record_failure`/`record_interrupted`): die Änderungen
 werden verworfen (`git reset --hard <startpunkt>` + `git clean -fd -e .agentkit`), nicht
