@@ -2,10 +2,9 @@
 //!
 //! Analog zu `agentkit::cli` fürs Haupt-CLI: die Logik liegt komplett hier,
 //! damit `agentkit_app` (Schritt 7) nur noch Argumente durchreicht und ein
-//! dünnes Wiring-Crate bleibt. Argument-Parsing ist handgeschrieben, im
-//! selben Stil wie `Args::parse` in `agentkit_app/src/bin/agentkit/args.rs`:
-//! ein einfacher Werte-/Schalter-/Positionsargument-Scan je Unterkommando
-//! (`parse_flags`).
+//! dünnes Wiring-Crate bleibt. Argument parsing is written by hand, in the
+//! style of `Args::parse` in `agentkit_app/src/bin/agentkit/args.rs`: one scan
+//! per subcommand over values, switches and positionals (`parse_flags`).
 //!
 //! Stream-Kontrakt (bindend, siehe `agent_framework_rs/CLAUDE.md` §„The
 //! executable as a Unix filter"): **stdout** trägt bei `--format json` GENAU
@@ -187,6 +186,7 @@ sie ab. Der Zustand überlebt den Prozess (Journal unter
 
 A value that starts with '-' needs the form '--option=VALUE', e.g.
 '--reason=-1 is wrong'. As a separate token it counts as a missing value.
+A switch such as '--dry-run' takes no value.
 
 Unterkommandos:
   create --title T --objective O [-w DIR] [--dir DIR]
@@ -240,8 +240,8 @@ Unterkommandos:
       openai/responses | anthropic | demo), for 'run' and 'resume'. Without
       --provider, AGENTKIT_PROVIDER applies (also from .env or 'provider' in
       ~/.agentkit/config.json), else 'auto'. A provider that is not set up,
-      or 'auto' without any, ends with exit 3; only --demo (or 'demo') runs
-      without a model.
+      or 'auto' without any, ends with exit 3; only --demo, or 'demo'
+      as the provider, runs without a model.
       --dry-run blockiert JEDE schreibende Aktion des Work-Agenten (u. a.
       'write_file', 'edit_file', 'run_shell' sowie dieselben Tools in
       Sub-Agenten/Schwarm) — die Tool-Schemas bleiben sichtbar, nur die
@@ -506,6 +506,17 @@ const VALUE_OPTIONS: &[&str] = &[
     "--max-tool-calls",
 ];
 
+/// Value options with free text, where an empty value has a meaning or gets a
+/// message of its own.
+const MAY_BE_EMPTY: &[&str] = &[
+    "--title",
+    "--objective",
+    "--description",
+    "--criterion",
+    "--reason",
+    "--verify-command",
+];
+
 /// Does the work option `name` take a value? For a frontend that removes its
 /// own flags from the arguments before [`dispatch`]: it must leave the value
 /// of a work option alone, even one that reads like a frontend flag.
@@ -527,10 +538,15 @@ pub fn takes_value(name: &str) -> bool {
 /// Positionsargument, auch wenn es mit `-` beginnt — dieselbe Konvention wie
 /// bei `normalize_args` im Haupt-Binary.
 ///
-/// A value is the next token or attached with `=` (long options only). The
-/// next token must not start with `-`: a forgotten value would swallow the
+/// A value is the next token or attached with `=` (long options only). This
+/// is the only place that splits a token: a value is never looked at again,
+/// or `--dir '--system=--yes'` would switch the approval off (#390).
+///
+/// The next token must not start with `-`: a forgotten value would swallow the
 /// switch behind it, and `run <id> --format --dry-run` would run with writing
-/// tools (#394). An attached value is taken as it is.
+/// tools (#394). An attached value may start with `-`. Only free text may be
+/// empty ([`MAY_BE_EMPTY`]). A switch takes no value: `--yes=--dry-run` must
+/// not run with approval and without the dry run.
 fn parse_flags(
     cmd: &str,
     args: &[String],
@@ -566,7 +582,8 @@ fn parse_flags(
                     .map(String::as_str)
                     .filter(|v| !v.starts_with('-'))
             });
-            let Some(v) = value.filter(|v| cmd != "cleanup" || !v.trim().is_empty()) else {
+            let may_be_empty = MAY_BE_EMPTY.contains(&name);
+            let Some(v) = value.filter(|v| may_be_empty || !v.trim().is_empty()) else {
                 let hint = if name.starts_with("--") {
                     format!(" A value that starts with '-' needs the form '{name}=VALUE'.")
                 } else {
@@ -587,8 +604,10 @@ fn parse_flags(
                 .or_default()
                 .push(v.to_string());
         } else if switch_flags.contains(&name) {
+            if attached.is_some() {
+                return Err(format!("Option '{name}' in 'work {cmd}' takes no value."));
+            }
             switches.insert(name.to_string());
-            positionals.extend(attached.map(str::to_string));
         } else if a.starts_with('-') && a.len() > 1 {
             return Err(format!(
                 "unbekanntes Flag '{name}' bei 'work {cmd}' — siehe 'agentkit work --help'."

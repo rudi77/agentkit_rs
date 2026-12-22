@@ -58,7 +58,9 @@ fn select(
     if !force_demo {
         #[cfg(feature = "openai")]
         {
-            if std::env::var("AZURE_OPENAI_API_KEY").is_ok() {
+            // An empty variable counts as not set, as in the providers' `from_env`.
+            let set = |k: &str| std::env::var(k).is_ok_and(|v| !v.trim().is_empty());
+            if set("AZURE_OPENAI_API_KEY") {
                 match crate::azure_from_env() {
                     Ok(mut llm) => {
                         if let Some(fmt) = openai_format {
@@ -80,7 +82,7 @@ fn select(
             }
             // OPENAI_BASE_URL allein reicht: lokale OpenAI-kompatible Server
             // (Ollama, LM Studio, vLLM, …) brauchen keinen API-Key.
-            if std::env::var("OPENAI_API_KEY").is_ok() || std::env::var("OPENAI_BASE_URL").is_ok() {
+            if set("OPENAI_API_KEY") || set("OPENAI_BASE_URL") {
                 match crate::openai_from_env() {
                     Ok(mut llm) => {
                         if let Some(fmt) = openai_format {

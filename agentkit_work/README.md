@@ -41,7 +41,10 @@ agentkit work migrate graceful-swarm-shutdown     # upgrade a journal of an olde
 
 An option whose value is missing or starts with a dash (`--format --dry-run`) stops every
 subcommand with exit 1 before it opens the project. A value that really starts with a dash needs
-the form `--title=--no-graph`. It always reaches the work CLI: `agentkit` takes its own flags
+the form `--title=--no-graph`. An empty value is refused too, except for free text such as
+`--reason`, and so is a value for a switch (`--dry-run=x`). The same dash rule holds for the
+options `agentkit` itself takes (`--trace --dry-run`); only `--system` accepts any next argument as
+its text. A value always reaches the work CLI: `agentkit` takes its own flags
 (`--no-graph`, `--swarm`, `--trace`, …) only from the places where an option can stand, and never
 after `--`.
 
@@ -1369,8 +1372,9 @@ exec agentkit work run "$id" -y --provider openai </dev/null
 - **Name the provider.** Pass `--provider <name>` (or set `AGENTKIT_PROVIDER`). The default `auto`
   takes the first provider that is set up, so another key in the account can change which one works.
   A named provider that is not set up, and `auto` without any provider, stop the run with exit code
-  `3`; `work run` uses demo mode (scripted answers, no real model) only with `--demo` or
-  `--provider demo`.
+  `3`. Demo mode (scripted answers, no real model) runs only when it is chosen: with `--demo` or
+  with `demo` as the provider, from `--provider`, `AGENTKIT_PROVIDER` (also in the `.env` of the
+  workspace) or `"provider"` in the user configuration. Check these before an unattended run.
 - **Working directory = the workspace.** The project lives under `<workspace>/.agentkit/work/<id>/`
   and `work run` looks for it relative to the working directory (or `-w <workspace>`). A `.env` is
   read from the working directory too.
