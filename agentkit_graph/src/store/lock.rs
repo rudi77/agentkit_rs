@@ -52,15 +52,23 @@ fn is_busy(e: &std::io::Error) -> bool {
 }
 
 /// Deletes a lock file. Left behind, it would block every writer until
-/// [`STALE_AFTER`], so a file that is busy is tried again.
-fn remove_lock_file(path: &Path) {
+/// [`STALE_AFTER`], so a file that is busy is tried again, for at most
+/// `patience`.
+fn remove_lock_file(path: &Path, patience: Duration) {
     let begin = Instant::now();
     while let Err(e) = std::fs::remove_file(path) {
-        if !is_busy(&e) || begin.elapsed() >= DENIED_LIMIT {
+        if !is_busy(&e) || begin.elapsed() >= patience {
             return;
         }
         std::thread::sleep(POLL);
     }
+}
+
+/// How long the release of a lock held for `held` may be tried again. Never
+/// near [`STALE_AFTER`]: from then on the file at this path can be the lock of
+/// a writer that took over, and a late retry would delete that one.
+fn release_patience(held: Duration) -> Duration {
+    (STALE_AFTER / 2).saturating_sub(held).min(DENIED_LIMIT)
 }
 
 /// Macht Namen und Stempel innerhalb eines Prozesses eindeutig — zwei Stores
@@ -74,6 +82,8 @@ fn io_err(path: &Path, e: std::io::Error) -> GraphError {
 /// Die gehaltene Commit-Sperre. Gibt sie beim `Drop` frei.
 pub(crate) struct CommitLock {
     path: PathBuf,
+    /// Taken before the file existed, so the file is never older than this.
+    since: Instant,
 }
 
 impl CommitLock {
@@ -91,13 +101,14 @@ impl CommitLock {
         let mut taken_over = false;
         let mut denied_since: Option<Instant> = None;
         loop {
+            let since = Instant::now();
             match OpenOptions::new().write(true).create_new(true).open(&path) {
                 Ok(mut file) => {
                     // Best-effort: die PID dient der Verwaist-Erkennung; fehlt
                     // sie, greift die Altersgrenze.
                     let _ = write!(file, "{}", std::process::id());
                     let _ = file.flush();
-                    let lock = CommitLock { path };
+                    let lock = CommitLock { path, since };
                     if taken_over {
                         write_stamp(root, 0)?;
                     }
@@ -142,7 +153,7 @@ impl CommitLock {
 
 impl Drop for CommitLock {
     fn drop(&mut self) {
-        remove_lock_file(&self.path);
+        remove_lock_file(&self.path, release_patience(self.since.elapsed()));
     }
 }
 
@@ -198,7 +209,8 @@ fn take_over(path: &Path) -> bool {
     if !stale {
         let _ = std::fs::hard_link(&grave, path);
     }
-    remove_lock_file(&grave);
+    // Nobody else uses this name.
+    remove_lock_file(&grave, DENIED_LIMIT);
     stale
 }
 
@@ -319,6 +331,14 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
+    /// A lock held for long may be somebody else's soon: no retries then.
+    #[test]
+    fn a_long_held_lock_is_released_without_retries() {
+        assert_eq!(release_patience(Duration::ZERO), DENIED_LIMIT);
+        assert_eq!(release_patience(STALE_AFTER / 2), Duration::ZERO);
+        assert_eq!(release_patience(STALE_AFTER), Duration::ZERO);
+    }
+
     /// Denies (or allows again) creating files in `dir`, for everyone.
     #[cfg(windows)]
     fn deny_new_files(dir: &Path, deny: bool) {
@@ -361,13 +381,21 @@ mod tests {
     fn a_short_denial_is_waited_out() {
         let root = temp_root("short_denial");
         deny_new_files(&root, true);
+        let (started, start) = std::sync::mpsc::channel();
         let waiter = {
             let root = root.clone();
-            std::thread::spawn(move || CommitLock::acquire(&root).map(drop))
+            std::thread::spawn(move || {
+                started.send(()).unwrap();
+                let begin = Instant::now();
+                CommitLock::acquire(&root).map(|_lock| begin.elapsed())
+            })
         };
+        start.recv().unwrap();
         std::thread::sleep(Duration::from_millis(200));
         deny_new_files(&root, false);
-        waiter.join().unwrap().unwrap();
+        // It met the denial and did not just start after it.
+        let waited = waiter.join().unwrap().unwrap();
+        assert!(waited >= Duration::from_millis(100), "{waited:?}");
         std::fs::remove_dir_all(&root).ok();
     }
 }
