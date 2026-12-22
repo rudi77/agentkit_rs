@@ -844,10 +844,10 @@ list that covers its commands, or a wall-time budget.
 
 Under `--git-isolation` every writing work item gets its own Git branch and its own Git worktree, in
 which its agent works (§19 of the concept). A successful attempt commits to the item branch, and a
-failed one is rolled back to its starting commit. If the commit itself fails, for example because a hook
-rejects it, the changes stay in the worktree for the next attempt. At the end a deterministic
-integration step merges the branches of all completed items into the base branch. The operator's working tree is not touched before that
-integration.
+failed one is rolled back to its starting commit. If the commit itself fails, for example because a
+hook rejects it, the changes stay in the worktree for the next attempt. At the end a deterministic
+integration step merges the branches of all completed items into the base branch. The operator's
+working tree is not touched before that integration.
 
 **Worktree statt Branchwechsel.** Die erste Fassung dieser Phase wechselte den Branch im EINEN
 Arbeitsbaum und wieder zurück — das reichte, solange es genau einen Worker gab, ließ aber nie zwei
