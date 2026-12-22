@@ -3298,7 +3298,10 @@ enum VerificationRun {
 /// The wait loop is its own, not `run_with_timeout` of `agentkit::coding`:
 /// that one reads pipes. The command runs on a [`agentkit::coding::Lifeline`],
 /// and every way out of here cuts it: neither a timeout, a stop nor a regular
-/// end leaves a process behind that holds locks in the workspace. Once
+/// end leaves a process behind that holds locks in the workspace. A command
+/// that is still there a limited time after it was ended is a `WorkError`,
+/// also after a stop: it may still write to the workspace, so the run ends and
+/// no other attempt starts next to it. Once
 /// `cancel` (Ctrl-C, `work pause`, `work cancel`) is set there is no verdict,
 /// whatever the exit code: in a Windows console Ctrl-C reaches the command
 /// itself, which may end with any code, 0 included, before it is done.
@@ -3307,6 +3310,19 @@ fn run_cancellable_verification_command(
     workspace: &str,
     timeout_secs: u64,
     cancel: &Cancel,
+) -> Result<VerificationRun, WorkError> {
+    let end = agentkit::coding::end_tied;
+    verify_with(command, workspace, timeout_secs, cancel, end)
+}
+
+/// [`run_cancellable_verification_command`]; `end` ends the command and its
+/// tree. Tests pass one that fails, which no real process does on demand.
+fn verify_with(
+    command: &str,
+    workspace: &str,
+    timeout_secs: u64,
+    cancel: &Cancel,
+    end: fn(std::process::Child, agentkit::coding::Lifeline) -> Result<(), String>,
 ) -> Result<VerificationRun, WorkError> {
     use std::process::{Command, Stdio};
 
@@ -3395,11 +3411,16 @@ fn run_cancellable_verification_command(
     };
     // Ends everything the command started. Before the cleanup, because on
     // Windows a process that holds the output files keeps them undeletable.
-    drop(lifeline);
-    let _ = child.wait();
-    let stdout = std::fs::read(&stdout_path).unwrap_or_default();
-    let stderr = std::fs::read(&stderr_path).unwrap_or_default();
+    let ended = end(child, lifeline);
+    let stdout = output_tail(&stdout_path);
+    let stderr = output_tail(&stderr_path);
     cleanup();
+    if let Err(e) = ended {
+        return Err(WorkError::Io(format!(
+            "verification command '{command}' could not be ended ({e}) and may still change \
+             the workspace; check its processes before the next 'work run'"
+        )));
+    }
 
     let status = status.map_err(|e| {
         WorkError::Io(format!(
@@ -3464,6 +3485,24 @@ fn new_output_file(path: &std::path::Path) -> Result<std::fs::File, WorkError> {
                 path.display()
             ))
         })
+}
+
+/// Most bytes read from the end of an output file.
+const OUTPUT_TAIL: u64 = 1024 * 1024;
+
+/// The end of an output file, as long as it is right now: a process that left
+/// the command's tree may still be writing to it.
+fn output_tail(path: &std::path::Path) -> Vec<u8> {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut tail = Vec::new();
+    if let Ok(mut file) = std::fs::File::open(path) {
+        let len = file.metadata().map_or(0, |m| m.len());
+        let from = len.saturating_sub(OUTPUT_TAIL);
+        if file.seek(SeekFrom::Start(from)).is_ok() {
+            let _ = file.take(OUTPUT_TAIL).read_to_end(&mut tail);
+        }
+    }
+    tail
 }
 
 /// A value another process cannot guess: `RandomState` is seeded from the
@@ -3804,6 +3843,43 @@ mod tests {
         std::thread::sleep(Duration::from_secs(6));
         assert!(!ws.join("survived.txt").exists());
         let _ = std::fs::remove_dir_all(&ws);
+    }
+
+    /// A command that cannot be ended is no verdict and no plain stop: the run
+    /// must not start another attempt next to it.
+    #[test]
+    fn a_verification_command_that_survives_its_end_is_a_hard_error() {
+        let stopped = agentkit::new_cancel();
+        stopped.store(true, Ordering::SeqCst);
+        #[cfg(windows)]
+        let slow = "ping -n 60 127.0.0.1";
+        #[cfg(not(windows))]
+        let slow = "sleep 60";
+        for (timeout, cancel) in [(0, agentkit::new_cancel()), (60, stopped)] {
+            let start = Instant::now();
+            let result = verify_with(slow, ".", timeout, &cancel, |child, lifeline| {
+                agentkit::coding::end_tied(child, lifeline)?;
+                Err("still there".to_string())
+            });
+            let Err(WorkError::Io(text)) = result else {
+                panic!("the surviving command was dropped");
+            };
+            assert!(text.contains("could not be ended (still there)"), "{text}");
+            assert!(start.elapsed() < Duration::from_secs(30));
+        }
+    }
+
+    #[test]
+    fn only_the_end_of_a_long_output_is_read() {
+        let path = std::env::temp_dir().join(format!("agentkit_work_tail_{}", std::process::id()));
+        let mut text = vec![b'x'; OUTPUT_TAIL as usize];
+        text.extend_from_slice(b"\nlast line\n");
+        std::fs::write(&path, &text).unwrap();
+        let tail = output_tail(&path);
+        assert_eq!(tail.len() as u64, OUTPUT_TAIL);
+        assert_eq!(last_meaningful_line(&tail, b""), "last line");
+        std::fs::remove_file(&path).unwrap();
+        assert!(output_tail(&path).is_empty());
     }
 
     /// A stop leaves no verdict, whatever the exit code says: in a Windows

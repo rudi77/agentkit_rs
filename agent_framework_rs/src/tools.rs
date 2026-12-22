@@ -105,39 +105,93 @@ pub(crate) enum CarrierChange<'a> {
     /// A new user turn starts.
     UserTurn,
     /// The model answered a request: it saw every carrier so far except
-    /// `left`, whose full results are no longer in the context.
-    Step { left: &'a [CarrierId] },
+    /// `left`, whose full results are no longer in the managed context. With
+    /// `full_history` the request did not come from there and showed these too.
+    Step {
+        left: &'a [CarrierId],
+        full_history: bool,
+    },
+    /// Shortening the result removed what it carried: nobody ever sees it.
+    Cut { carrier: CarrierId },
 }
 
 pub(crate) type CarrierListener = Arc<dyn Fn(CarrierChange) + Send + Sync>;
 
+/// What a call's result carries, see [`track_call`].
+pub(crate) struct Carrier {
+    pub id: CarrierId,
+    /// The result itself is what the model must see ([`carry_whole_result`]).
+    whole: bool,
+    /// Texts within the result the model must see ([`carry_text`]).
+    texts: Vec<String>,
+}
+
+impl Carrier {
+    /// Whether `shown`, the `result` as shortened for the history, still has
+    /// everything it carries.
+    pub fn survives(&self, result: &str, shown: &str) -> bool {
+        result == shown || (!self.whole && self.texts.iter().all(|t| shown.contains(t.as_str())))
+    }
+}
+
 thread_local! {
     /// The agent's tool call running on this thread, and whether its result
     /// carries something ([`carrier_id`]).
-    static CALL: std::cell::Cell<Option<(CarrierId, bool)>> = const { std::cell::Cell::new(None) };
+    static CALL: std::cell::RefCell<Option<(Carrier, bool)>> =
+        const { std::cell::RefCell::new(None) };
 }
 
 /// For a tool inside a call of the agent: marks this call's result as a
 /// carrier and returns its identity. `None` outside of an agent's call, where
 /// nobody can tell when the result leaves.
 pub(crate) fn carrier_id() -> Option<CarrierId> {
-    CALL.with(|call| {
-        let (id, _) = call.get()?;
-        call.set(Some((id, true)));
-        Some(id)
+    CALL.with_borrow_mut(|call| {
+        let (carrier, carries) = call.as_mut()?;
+        *carries = true;
+        Some(carrier.id)
     })
 }
 
-/// Runs one tool call of the agent. The second value is the identity of the
-/// call if its result became a carrier.
-pub(crate) fn track_carrier<T>(call: impl FnOnce() -> T) -> (T, Option<CarrierId>) {
+/// Names a text the running call adds to its result as a carrier.
+pub(crate) fn carry_text(text: &str) {
+    CALL.with_borrow_mut(|call| {
+        if let Some((carrier, _)) = call {
+            carrier.texts.push(text.to_string());
+        }
+    });
+}
+
+/// The running call's result is what it carries.
+pub(crate) fn carry_whole_result() {
+    CALL.with_borrow_mut(|call| {
+        if let Some((carrier, _)) = call {
+            carrier.whole = true;
+        }
+    });
+}
+
+/// Runs one tool call of the agent. The second value is there if its result
+/// became a carrier.
+pub(crate) fn track_call<T>(call: impl FnOnce() -> T) -> (T, Option<Carrier>) {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let id = NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    let carrier = Carrier {
+        id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+        whole: false,
+        texts: Vec::new(),
+    };
     // A tool may run a whole sub-agent on this thread: restore its state.
-    let outer = CALL.replace(Some((id, false)));
+    let outer = CALL.replace(Some((carrier, false)));
     let result = call();
-    let carries = CALL.replace(outer).is_some_and(|(_, carries)| carries);
-    (result, carries.then_some(id))
+    let tracked = CALL.replace(outer);
+    let carrier = tracked.and_then(|(carrier, carries)| carries.then_some(carrier));
+    (result, carrier)
+}
+
+/// [`track_call`], reduced to the identity of the call.
+#[cfg(test)]
+pub(crate) fn track_carrier<T>(call: impl FnOnce() -> T) -> (T, Option<CarrierId>) {
+    let (result, carrier) = track_call(call);
+    (result, carrier.map(|c| c.id))
 }
 
 /// A callback for [`ToolRegistry::on_context_reset`].
@@ -174,8 +228,28 @@ impl ToolRegistry {
 
     /// Runs the callbacks of [`ToolRegistry::on_carrier_change`].
     pub(crate) fn step_started(&self, left: &[CarrierId]) {
+        self.carrier_changed(|| CarrierChange::Step {
+            left,
+            full_history: false,
+        });
+    }
+
+    /// [`ToolRegistry::step_started`] for a request with the full history.
+    pub(crate) fn full_history_step_started(&self, left: &[CarrierId]) {
+        self.carrier_changed(|| CarrierChange::Step {
+            left,
+            full_history: true,
+        });
+    }
+
+    /// Runs the callbacks of [`ToolRegistry::on_carrier_change`].
+    pub(crate) fn carrier_cut(&self, carrier: CarrierId) {
+        self.carrier_changed(|| CarrierChange::Cut { carrier });
+    }
+
+    fn carrier_changed<'a>(&self, change: impl Fn() -> CarrierChange<'a>) {
         for f in &self.carrier_changes {
-            f(CarrierChange::Step { left });
+            f(change());
         }
     }
 
