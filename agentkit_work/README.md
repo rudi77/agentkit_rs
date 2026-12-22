@@ -481,7 +481,10 @@ pub enum VerificationPolicy {
   regulärer fachlicher Fehlschlag behandelt (`attempt_count` steigt, `FailureKind::VerificationFailure`).
   Its own time limit (`VERIFY_COMMAND_TIMEOUT_SECS`, `runner.rs`) guards against a command that
   hangs. When the command ends, is stopped or times out, everything it started ends with it, so a
-  check cannot leave a background process behind (a Job Object on Windows, a process group on Unix).
+  check cannot leave a background process behind (a Job Object on Windows, a process group on Unix;
+  on Unix a process that leaves the group is not covered). A command that is still there two seconds
+  after it was ended stops the run with an error, because it may still change the workspace. The
+  item stays in `awaiting_verification`, and the next `work run` releases it for a new attempt.
   It inherits stdin; only a terminal is not passed on under Unix.
 - **`IndependentAgent`** (Phase 5b) — nach einem erfolgreichen Versuch legt die Laufzeit AUTOMATISCH
   ein eigenes Prüf-Item an (`runner::spawn_review_item`): Kind `Review`, hohe Priorität (kommt beim
@@ -1337,7 +1340,8 @@ script:
   or Ctrl-C dismisses an unanswered shell prompt and prevents the command from running. If the
   prompt was for a verification command set by an agent, the runner interrupts the attempt so
   the item cannot complete without its check.
-- **Running verification commands.** A stop ends the command and its child processes. The runner
+- **Running verification commands.** A stop ends the command and its child processes. If the
+  command is still there two seconds later, the run ends with an error that says so. The runner
   records no verdict, regardless of the exit code. After a pause or Ctrl-C the item waits until
   the next `work run` releases it for a new attempt. The stopped attempt does not count against
   `max_attempts`. A cancel permanently cancels the item.

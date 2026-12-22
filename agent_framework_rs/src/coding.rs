@@ -11,7 +11,7 @@
 //! and declarations with the optional `repo_map`.
 
 use crate::agent::{stopped, Cancel, RunHandle};
-use crate::child_process::kill_tree;
+use crate::child_process::{end_with_lifeline, kill_tree, reap_later};
 use crate::hooks::{Hooks, PostObserver};
 use crate::tools::{ToolEffect, ToolRegistry};
 use serde_json::{json, Value};
@@ -35,7 +35,7 @@ pub use checkpoint_store::{purge_checkpoints, purge_workspace_checkpoints, sweep
 use checkpoint_store::{CheckpointStore, Fingerprint};
 use git_visible::{fold_case, git_visible, GitVisible, Visibility};
 // Public for crates that run commands of their own (agentkit_work).
-pub use crate::child_process::{reap_killed, spawn_tied, Lifeline};
+pub use crate::child_process::{end_tied, spawn_tied, Lifeline};
 use shells::BackgroundShells;
 
 /// Switches `web_fetch` on for a run: `1` or `true` (see
@@ -3674,12 +3674,10 @@ fn end_foreground(
     child: &mut std::process::Child,
     lifeline: Option<Lifeline>,
 ) -> Result<(), String> {
-    let Some(mut lifeline) = lifeline else {
-        return kill_tree(child);
-    };
-    lifeline.cut();
-    let _ = child.kill();
-    reap_killed(child)
+    match lifeline {
+        Some(lifeline) => end_with_lifeline(child, lifeline),
+        None => kill_tree(child),
+    }
 }
 
 /// The outcome of a command that was ended early: the plain one, or an error
@@ -3774,7 +3772,11 @@ fn supervise(
                     } else {
                         RunOutcome::Timeout
                     };
-                    return ended_early(outcome, end(&mut child, lifeline));
+                    let ended = end(&mut child, lifeline);
+                    if ended.is_err() {
+                        reap_later(child);
+                    }
+                    return ended_early(outcome, ended);
                 }
                 std::thread::sleep(pause);
                 pause = (pause * 2).min(Duration::from_millis(20));

@@ -164,8 +164,8 @@ sonst:
   Object as a background shell (`src/child_process.rs`), so closing the job ends every
   descendant, including one whose parent already exited, and so does a forced exit of agentkit.
   A command that ends regularly releases its job first: a server it left running stays alive.
-  If the job cannot be set up, `taskkill /T /F` ends the tree as before; when that fails, the
-  tool result and a warning to the user say that processes may still be running. No
+  If the job cannot be set up, `taskkill /T /F` ends the tree as before; when that fails, or when
+  the command is still there two seconds after the kill (on every system), the tool result and a warning to the user say that processes may still be running. No
   dependency for either.
 - **Suche überspringt mehr Ordner und ist abbrechbar.** Die Ignore-Liste von `glob_files`/`grep`
   enthält zusätzlich `target`, `.codegraph` und `.claude/worktrees` (Repo-Kopien paralleler
