@@ -214,29 +214,9 @@ pub(crate) fn cleanup_tips(
 }
 
 impl CleanupBase {
+    /// Whether the base contains `commit`; a commit Git has pruned is not in it.
     pub(crate) fn contains(&self, workspace: &str, commit: &str) -> Result<bool, String> {
-        // Journal values must identify actual objects, never revision expressions.
-        if !matches!(commit.len(), 40 | 64) || !commit.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(format!("Invalid Git commit ID '{commit}'."));
-        }
-        let output = run(
-            workspace,
-            &[
-                "--no-replace-objects",
-                "merge-base",
-                "--is-ancestor",
-                commit,
-                &self.commit,
-            ],
-        )?;
-        match output.status.code() {
-            Some(0) => Ok(true),
-            Some(1) => Ok(false),
-            _ => Err(format!(
-                "Cannot check commit '{commit}': {}",
-                shortest_line(&output.stderr)
-            )),
-        }
+        commit_reachable(workspace, commit, &self.commit)
     }
 }
 

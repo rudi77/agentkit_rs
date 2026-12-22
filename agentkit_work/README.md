@@ -1079,17 +1079,19 @@ upstream and tips outside the base branch's history. It checks all tips and reco
 commits, including retries, against the same base commit. If the commit of an earlier attempt is
 missing from the base branch (older versions could discard it on a retry), cleanup keeps that
 item's branch, gives the reason and removes the others. If the commit of an item's last attempt
-is missing, the base branch has lost delivered work, and cleanup stops before any deletion. Before each `git branch -d`, cleanup rechecks the checkout,
-base commit, item tip and owner. Git checks the merge against the full local base ref even
-if a tag has the same name or the checkout changes.
+is missing, the base branch has lost delivered work, and cleanup stops before any deletion. A Git
+error also stops it. Before each `git branch -d`, cleanup rechecks the checkout, base commit, item
+tip and owner. Git checks the merge against the full local base ref even if a tag has the same name
+or the checkout changes.
 With `--format json`, `branches` lists the proposed or deleted names, `dry_run` distinguishes
 the two, and `skipped` gives reasons for retained branches. A deletion error returns exit
 code 1 and leaves earlier deletions in place.
 
 The journal keeps the original branch name in `WorkArtifact::rel_path`. After cleanup,
 `agentkit work items my-project` still shows that name and the item's latest recorded
-commit ID. Pass that ID to `git show <commit-id>` to inspect the change. The base branch's
-history keeps `WorkArtifact::commit_id` reachable.
+commit ID. Pass that ID to `git show <commit-id>` to inspect the change. For a branch that cleanup
+deleted, the base branch's history keeps every recorded `WorkArtifact::commit_id` reachable. For a
+branch it kept because of a discarded commit, Git may already have pruned that commit.
 
 ### Bewusst nicht gelöst in dieser Phase
 
