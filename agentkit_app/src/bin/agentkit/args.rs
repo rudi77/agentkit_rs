@@ -785,9 +785,10 @@ pub(super) struct WorkFrontendFlags {
     pub(super) protect_paths: Vec<String>,
 }
 
-/// Extract frontend flags from normalized work arguments. Only the selected
-/// options consume values here. Keep everything else in order for the work
-/// parser, including options it will reject.
+/// Extract frontend flags from work arguments. Only the selected options
+/// consume values here. Keep everything else in order and as written for the
+/// work parser, including options it will reject: the value of a work option
+/// and the text after `--` may read like a frontend flag (`--title=--no-graph`).
 #[cfg(feature = "work")]
 pub(super) fn extract_frontend_flags(argv: &[String]) -> WorkFrontendFlags {
     let mut flags = WorkFrontendFlags {
@@ -796,11 +797,23 @@ pub(super) fn extract_frontend_flags(argv: &[String]) -> WorkFrontendFlags {
     };
     let mut it = argv.iter().peekable();
     while let Some(arg) = it.next() {
-        let Some(opt) = finde(arg) else {
+        if arg == "--" {
+            flags.rest.push(arg.clone());
+            flags.rest.extend(it.cloned());
+            break;
+        }
+        if agentkit_work::cli::takes_value(arg) {
+            flags.rest.push(arg.clone());
+            flags.rest.extend(it.next().cloned());
+            continue;
+        }
+        let split = normalize_args(std::slice::from_ref(arg));
+        let inline = split.get(1);
+        let Some(opt) = finde(&split[0]) else {
             flags.rest.push(arg.clone());
             continue;
         };
-        let mut value = || opt.take_value(&mut it);
+        let mut value = || inline.cloned().or_else(|| opt.take_value(&mut it));
         match opt.id {
             OptId::Swarm => flags.swarm = Some(true),
             OptId::NoSwarm => flags.swarm = Some(false),
@@ -820,7 +833,15 @@ pub(super) fn extract_frontend_flags(argv: &[String]) -> WorkFrontendFlags {
                 Some(path) => load_system_file(&mut flags.system, &path),
                 None => eprintln!("[WARN] --system-file ohne Pfad"),
             },
-            _ => flags.rest.push(arg.clone()),
+            _ => {
+                flags.rest.push(arg.clone());
+                continue;
+            }
+        }
+        // Text attached to a flag without a value (`--no-graph=x`) stays an
+        // argument of its own.
+        if matches!(opt.wert, Ohne) {
+            flags.rest.extend(inline.cloned());
         }
     }
     flags

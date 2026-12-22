@@ -484,6 +484,47 @@ impl Flags {
     }
 }
 
+/// Every option of the work CLI that takes a value, over all subcommands. A
+/// name takes a value either everywhere or nowhere.
+const VALUE_OPTIONS: &[&str] = &[
+    "-p",
+    "--project",
+    "-w",
+    "--workspace",
+    "--dir",
+    "--format",
+    "--title",
+    "--objective",
+    "--description",
+    "--criterion",
+    "--items",
+    "--verify-command",
+    "--reason",
+    "--extra-attempts",
+    "--interval",
+    "--tail",
+    "--provider",
+    "--strategy",
+    "--mode",
+    "--parallel",
+    "--retry-backoff",
+    "--max-wall-time",
+    "--max-items",
+    "--max-attempts",
+    "--max-steps",
+    "--max-parallel",
+    "--max-tokens",
+    "--max-model-calls",
+    "--max-tool-calls",
+];
+
+/// Does the work option `name` take a value? For a frontend that removes its
+/// own flags from the arguments before [`dispatch`]: it must leave the value
+/// of a work option alone, even one that reads like a frontend flag.
+pub fn takes_value(name: &str) -> bool {
+    VALUE_OPTIONS.contains(&name)
+}
+
 /// Parst `args` gegen die für GENAU DIESES Unterkommando erlaubten Werte-
 /// und Schalter-Flags. Jedes Token, das mit `-` beginnt und weder ein
 /// bekannter Werte- noch ein bekannter Schalter-Flag ist, ist ein Fehler
@@ -503,6 +544,10 @@ fn parse_flags(
     value_flags: &[&str],
     switch_flags: &[&str],
 ) -> Result<Flags, String> {
+    debug_assert!(
+        value_flags.iter().all(|f| takes_value(f)) && !switch_flags.iter().any(|f| takes_value(f)),
+        "VALUE_OPTIONS does not match the options of 'work {cmd}'"
+    );
     let mut values = HashMap::new();
     let mut all_values: HashMap<String, Vec<String>> = HashMap::new();
     let mut switches = HashSet::new();
