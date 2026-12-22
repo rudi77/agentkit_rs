@@ -1,5 +1,7 @@
 //! Names and figures that more than one verb shows.
 
+use std::io::Write;
+
 use serde_json::{json, Value};
 
 use crate::model::{
@@ -8,6 +10,40 @@ use crate::model::{
     WorkItemStatus, WorkProject, WorkRun,
 };
 use crate::state::{UsageTotals, WorkState};
+
+/// A writer for text a person reads: every write goes through the filter of
+/// [`write_printable`].
+pub(super) struct Printable<'a>(pub(super) &'a mut dyn Write);
+
+impl Write for Printable<'_> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let text = agentkit::printable_text(&String::from_utf8_lossy(buf));
+        self.0.write_all(text.as_bytes())?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.0.flush()
+    }
+}
+
+/// An untrusted text that may have several lines. The later ones are
+/// indented, so none of them looks like a line of the CLI itself.
+pub(super) fn indented(text: &str) -> String {
+    text.replace('\n', "\n    ")
+}
+
+/// Stored IDs or names as one printable list.
+pub(super) fn joined(ids: &[String], separator: &str) -> String {
+    agentkit::printable_line(&ids.join(separator))
+}
+
+/// Writes a finished text whose titles, commands and results are untrusted:
+/// control characters other than newline and tab become spaces. Not for JSON
+/// and not for the screen control of `work watch`.
+pub(super) fn write_printable(out: &mut dyn Write, text: &[u8]) {
+    let _ = Printable(out).write_all(text);
+}
 
 pub(super) fn project_status_str(s: ProjectStatus) -> &'static str {
     match s {

@@ -4,7 +4,7 @@ use std::fs;
 use std::io::Write;
 use std::path::Path;
 
-use agentkit::{ExitCode, OutputFormat};
+use agentkit::{printable_line, ExitCode, OutputFormat};
 use serde_json::Value;
 
 use crate::store::JOURNAL_FILE;
@@ -84,7 +84,8 @@ pub(super) fn cmd_events(args: &[String], out: &mut dyn Write, err: &mut dyn Wri
             }
             for entry in &tail_entries {
                 let at = entry.get("at").and_then(Value::as_u64).unwrap_or(0);
-                let _ = writeln!(out, "[{at}] {}", format_event_line(entry));
+                let line = printable_line(&format_event_line(entry));
+                let _ = writeln!(out, "[{at}] {line}");
             }
         }
     }

@@ -388,13 +388,17 @@ impl Removal {
     }
 }
 
-/// `text` with control and bidirectional-override characters escaped
-/// (`\u{1b}`), so a terminal shows them instead of acting on them.
+/// `text` with control characters, bidirectional controls and the Unicode line
+/// and paragraph separators escaped (`\u{1b}`), so a terminal shows them
+/// instead of acting on them.
 fn escape_controls(text: &str) -> String {
     let mut out = String::with_capacity(text.len());
     for c in text.chars() {
         if c.is_control()
-            || matches!(c, '\u{200e}' | '\u{200f}' | '\u{202a}'..='\u{202e}' | '\u{2066}'..='\u{2069}')
+            || matches!(
+                c,
+                '\u{061c}' | '\u{200e}' | '\u{200f}' | '\u{2028}'..='\u{202e}' | '\u{2066}'..='\u{2069}'
+            )
         {
             out.extend(c.escape_unicode());
         } else {

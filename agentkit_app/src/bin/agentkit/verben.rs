@@ -334,12 +334,18 @@ pub(super) fn run_packages_cmd(kind: Kind, rest: &[String]) -> std::io::Result<(
     let net: Option<&dyn agentkit_app::upgrade::Netz> = None;
     let root = agentkit::config_dir();
     match agentkit_app::packages::dispatch_with_network(kind, rest, root.as_deref(), net) {
-        Ok(out) => {
+        // The package file itself, byte for byte.
+        Ok(out) if rest.first().map(String::as_str) == Some("pack") => {
             println!("{out}");
             Ok(())
         }
+        // Names and descriptions come from the installed packages: untrusted.
+        Ok(out) => {
+            println!("{}", agentkit::printable_text(&out));
+            Ok(())
+        }
         Err(e) => {
-            eprintln!("[ERROR] {e}");
+            eprintln!("[ERROR] {}", agentkit::printable_text(&e));
             std::process::exit(ExitCode::GeneralError.code());
         }
     }

@@ -2,7 +2,7 @@
 
 use std::io::Write;
 
-use agentkit::ExitCode;
+use agentkit::{printable_line, ExitCode};
 
 use crate::event::{WorkEvent, HUMAN_BY};
 use crate::model::{now_ms, VerificationPolicy, WorkItemStatus};
@@ -10,7 +10,7 @@ use crate::recovery;
 use crate::state::WorkState;
 use crate::store::WorkStore;
 
-use super::display::verification_policy_str;
+use super::display::{indented, verification_policy_str};
 use super::flags::{dir_override_of, parse_flags_checked, workspace_of, Flags};
 use super::project::{open_project, report_work_error, work_root};
 use super::WorkCliDeps;
@@ -38,7 +38,7 @@ fn require_awaiting_human_approval<'a>(
             "[FEHLER] Work Item '{item_id}' wartet nicht auf eine manuelle Freigabe (Status: \
              '{}', Policy: '{}').",
             item.status,
-            verification_policy_str(&item.verification_policy)
+            printable_line(&verification_policy_str(&item.verification_policy))
         );
         return None;
     }
@@ -189,7 +189,7 @@ pub(super) fn cmd_approve(
         &policy,
         at_ms,
     ) {
-        let _ = writeln!(err, "[work] Warnung: {msg}");
+        let _ = writeln!(err, "[work] Warnung: {}", indented(&msg));
     }
     let _ = writeln!(out, "Work Item '{item_id}' freigegeben und abgeschlossen.");
     ExitCode::Success

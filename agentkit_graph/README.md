@@ -259,9 +259,9 @@ and changes nothing; `doctor --repair` asks first and renames unreadable documen
 instead of deleting them.
 
 Entity names, predicates and excerpts may come from a model or an imported document.
-Every verb therefore prints control and bidirectional-override characters escaped
-(`\u{1b}`, a line break as `\u{a}`), so that graph text cannot change or hide terminal
-output.
+Every verb therefore prints control characters, bidirectional controls and the Unicode
+line and paragraph separators escaped (`\u{1b}`, a line break as `\u{a}`), so that graph
+text cannot change or hide terminal output.
 
 Opening a bundle stays strict: one unreadable document (empty, truncated, invalid
 frontmatter) makes `load` fail with its path, so nothing is silently dropped from the

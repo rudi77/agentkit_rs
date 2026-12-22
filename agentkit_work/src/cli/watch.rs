@@ -5,7 +5,7 @@ use std::path::Path;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use agentkit::{ExitCode, OutputFormat};
+use agentkit::{printable_line, ExitCode, OutputFormat};
 use serde_json::{json, Value};
 
 use crate::model::{id_order, now_ms, WorkItem, WorkItemId};
@@ -15,7 +15,7 @@ use crate::store::{WorkStore, JOURNAL_FILE};
 use super::display::{
     budget_usage, executor_kind_str, format_lease_remaining, git_stray_item_branch_note,
     project_status_str, run_status_str, running_item_json, running_items_info, usage_lines,
-    verification_policy_str, RunningItemInfo,
+    verification_policy_str, write_printable, RunningItemInfo,
 };
 use super::events::{journal_entry_kind, read_tail_events};
 use super::flags::{dir_override_of, parse_flags_checked, parse_format, parse_opt, workspace_of};
@@ -179,50 +179,56 @@ fn render_watch_once(
             let _ = writeln!(out, "{doc}");
         }
         OutputFormat::Text => {
-            let _ = writeln!(out, "Projekt : {} ({})", project.title, project.id);
+            let mut text = Vec::new();
             let _ = writeln!(
-                out,
+                text,
+                "Projekt : {} ({})",
+                printable_line(&project.title),
+                printable_line(&project.id)
+            );
+            let _ = writeln!(
+                text,
                 "Status  : {}{}",
                 project_status_str(project.status),
                 run.map(|r| format!(
                     " — Lauf {} {}",
-                    run_id.as_deref().unwrap_or("?"),
+                    printable_line(run_id.as_deref().unwrap_or("?")),
                     run_status_str(r.status)
                 ))
                 .unwrap_or_default()
             );
-            let _ = writeln!(out, "\nWork Items:");
+            let _ = writeln!(text, "\nWork Items:");
             if items.is_empty() {
-                let _ = writeln!(out, "  (keine)");
+                let _ = writeln!(text, "  (keine)");
             }
             for it in &items {
                 let _ = writeln!(
-                    out,
+                    text,
                     "  {}\t{}\tp{}\t{}/{}\t{}\t{}",
-                    it.id,
+                    printable_line(&it.id),
                     it.status,
                     it.priority,
                     it.attempt_count,
                     it.max_attempts,
-                    executor_kind_str(&it.executor),
-                    verification_policy_str(&it.verification_policy),
+                    printable_line(&executor_kind_str(&it.executor)),
+                    printable_line(&verification_policy_str(&it.verification_policy)),
                 );
             }
-            let _ = writeln!(out, "\nAktuelles Item:");
+            let _ = writeln!(text, "\nAktuelles Item:");
             for r in &running {
                 let _ = writeln!(
-                    out,
+                    text,
                     "  {} '{}' — Agent {}, Versuch {}/{}, Lease {}",
-                    r.item_id,
-                    r.title,
-                    r.agent_id,
+                    printable_line(&r.item_id),
+                    printable_line(&r.title),
+                    printable_line(&r.agent_id),
                     r.attempt_number,
                     r.max_attempts,
                     format_lease_remaining(r.lease_remaining_secs),
                 );
             }
             if running.is_empty() {
-                let _ = writeln!(out, "  — nichts läuft gerade —");
+                let _ = writeln!(text, "  — nichts läuft gerade —");
             }
             let wall_limit = project
                 .budget
@@ -235,30 +241,35 @@ fn render_watch_once(
                 .map(|n| n.to_string())
                 .unwrap_or_else(|| "-".to_string());
             // Labels padded to the longest one ("Model calls").
-            let _ = writeln!(out, "\nBudget:");
+            let _ = writeln!(text, "\nBudget:");
             let _ = writeln!(
-                out,
+                text,
                 "  Wall time  : {}s / {wall_limit}s",
                 usage.elapsed_wall_secs
             );
-            let _ = writeln!(out, "  Items      : {} / {item_limit}", usage.item_count);
-            let _ = writeln!(out, "  Attempts   : {}", usage.attempts_total);
-            let _ = writeln!(out, "  Artifacts  : {}", usage.artifacts_total);
+            let _ = writeln!(text, "  Items      : {} / {item_limit}", usage.item_count);
+            let _ = writeln!(text, "  Attempts   : {}", usage.attempts_total);
+            let _ = writeln!(text, "  Artifacts  : {}", usage.artifacts_total);
             for (label, value) in usage_lines(&usage.totals, &project.budget) {
-                let _ = writeln!(out, "  {label:<11}: {value}");
+                let _ = writeln!(text, "  {label:<11}: {value}");
             }
-            let _ = writeln!(out, "\nWartet auf: {waiting}");
+            let _ = writeln!(text, "\nWartet auf: {}", printable_line(&waiting));
             if let Some(note) = &git_stray_note {
-                let _ = writeln!(out, "\nHinweis: {note}");
+                let _ = writeln!(text, "\nNote: {}", printable_line(note));
             }
-            let _ = writeln!(out, "\nZeitleiste (letzte {tail_n}):");
+            let _ = writeln!(text, "\nTimeline (last {tail_n}):");
             if tail_entries.is_empty() {
-                let _ = writeln!(out, "  (keine)");
+                let _ = writeln!(text, "  (keine)");
             }
             for entry in &tail_entries {
                 let at = entry.get("at").and_then(Value::as_u64).unwrap_or(0);
-                let _ = writeln!(out, "  [{at}] {}", journal_entry_kind(entry));
+                let _ = writeln!(
+                    text,
+                    "  [{at}] {}",
+                    printable_line(journal_entry_kind(entry))
+                );
             }
+            write_printable(out, &text);
         }
     }
     ExitCode::Success
