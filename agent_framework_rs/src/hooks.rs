@@ -388,7 +388,7 @@ impl Hook {
                 Outcome::Failed(format!("timed out after {}s", self.timeout))
             }
             Ok(RunOutcome::Cancelled) => Outcome::Cancelled,
-            Err(e) => Outcome::Failed(format!("could not start: {e}")),
+            Err(e) => Outcome::Failed(format!("could not run: {e}")),
         }
     }
 }

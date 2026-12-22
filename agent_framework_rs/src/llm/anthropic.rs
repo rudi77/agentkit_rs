@@ -756,7 +756,7 @@ pub fn anthropic_from_env() -> Result<AnthropicLlm, String> {
             .map(|v| v.trim().to_string())
             .filter(|v| !v.is_empty())
     };
-    let key = get("ANTHROPIC_API_KEY").ok_or_else(|| "ANTHROPIC_API_KEY fehlt".to_string())?;
+    let key = get("ANTHROPIC_API_KEY").ok_or_else(|| "ANTHROPIC_API_KEY is not set".to_string())?;
     let model = get("ANTHROPIC_MODEL").unwrap_or_else(|| ANTHROPIC_DEFAULT_MODEL.to_string());
     let mut llm = AnthropicLlm::new(&key, &model);
     llm.max_tokens = max_tokens_from_env()?;
