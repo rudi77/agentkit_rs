@@ -1229,3 +1229,141 @@ fn items_file_rejects_a_verification_object_with_two_forms() {
     );
     assert_ne!(code, ExitCode::Success, "{err}");
 }
+
+/// #388: a stop during a running verification command ends the command, not
+/// after its own end or its 300 s limit. The attempt costs nothing and gets
+/// no verdict; the next run releases the item.
+#[test]
+fn stop_ends_a_running_verification_command_without_costing_an_attempt() {
+    let ws = tmp_dir("command_cancel");
+    let command = if cfg!(windows) {
+        "ping -n 60 127.0.0.1"
+    } else {
+        "sleep 60"
+    };
+    let store = store_with(VerificationPolicy::AutomatedTests {
+        command: command.to_string(),
+    });
+    let executor = ReviewedExecutor::new(vec![]);
+    let cancel = new_cancel();
+    let flag = cancel.clone();
+    let stopper = std::thread::spawn(move || {
+        std::thread::sleep(std::time::Duration::from_secs(1));
+        flag.store(true, Ordering::SeqCst);
+    });
+
+    let started = std::time::Instant::now();
+    let outcome =
+        run_to_completion(&store, "R-1", &executor, &cfg(&ws), &cancel, &mut |_| {}).unwrap();
+    stopper.join().unwrap();
+
+    assert!(
+        started.elapsed().as_secs() < 30,
+        "the command ran on after the stop"
+    );
+    assert_eq!(outcome.reason, CompletionReason::Canceled);
+    let state = store.snapshot();
+    assert_eq!(state.items["W-1"].attempt_count, 0);
+    assert_eq!(state.attempts["A-1"].verification, None);
+
+    let report = recover_all(&store, agentkit_work::now_ms()).unwrap();
+    assert_eq!(report.released_items, vec!["W-1".to_string()]);
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+/// One model call of a scripted agent run, with or without reported usage.
+fn model_call(on_event: &mut dyn FnMut(&AgentEvent), tokens: Option<u64>) {
+    use agentkit::EventData;
+    on_event(&AgentEvent::new(
+        agentkit::STEP,
+        EventData::Step { step: 1 },
+    ));
+    if let Some(input_tokens) = tokens {
+        on_event(&AgentEvent::new(
+            agentkit::TOKEN_USAGE,
+            EventData::TokenUsage(agentkit::Usage {
+                input_tokens,
+                ..Default::default()
+            }),
+        ));
+    }
+}
+
+/// #417: the reviews' usage is added to the attempt's, whatever the verdict,
+/// and survives a reload of the journal.
+#[test]
+fn the_usage_of_every_peer_review_counts() {
+    let ws = tmp_dir("peer_usage");
+    let dir = ws.join("journal");
+    let policy = VerificationPolicy::Composite(vec![
+        VerificationPolicy::PeerReview,
+        VerificationPolicy::PeerReview,
+    ]);
+    let store = Arc::new(WorkStore::open(&dir).unwrap());
+    for event in [
+        WorkEvent::ProjectCreated { project: project() },
+        WorkEvent::RunStarted { run: run() },
+        WorkEvent::WorkItemCreated { item: item(policy) },
+    ] {
+        store.submit(event).unwrap();
+    }
+    let nr = AtomicUsize::new(0);
+    let executor = ScriptedReviewer {
+        review: |on_event: &mut dyn FnMut(&AgentEvent)| {
+            // The second reviewer's provider reports no usage for one call.
+            model_call(on_event, Some(1_500));
+            if nr.fetch_add(1, Ordering::SeqCst) == 1 {
+                model_call(on_event, None);
+            }
+            Ok("VERDICT: APPROVED".to_string())
+        },
+        reviews: AtomicUsize::new(0),
+    };
+    run_once(&store, &executor, &ws);
+
+    let expected = agentkit_work::UsageTotals {
+        tokens: 3_000,
+        model_calls: 3,
+        tool_calls: 0,
+    };
+    assert_eq!(store.snapshot().usage_totals(), expected);
+    drop(store);
+    let reloaded = WorkStore::open(&dir).unwrap();
+    assert_eq!(reloaded.snapshot().usage_totals(), expected);
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+/// A review that uses up the budget pauses the run before the next attempt,
+/// also when it was rejected.
+#[test]
+fn a_peer_review_can_use_up_the_budget() {
+    let ws = tmp_dir("peer_budget");
+    let store = store_with(VerificationPolicy::PeerReview);
+    let budget = WorkBudget {
+        max_model_calls: Some(1),
+        ..Default::default()
+    };
+    store
+        .submit(WorkEvent::BudgetUpdated { budget, at_ms: 0 })
+        .unwrap();
+    let executor = ScriptedReviewer {
+        review: |on_event: &mut dyn FnMut(&AgentEvent)| {
+            model_call(on_event, None);
+            Ok("VERDICT: REJECTED".to_string())
+        },
+        reviews: AtomicUsize::new(0),
+    };
+    let outcome = run_to_completion(
+        &store,
+        "R-1",
+        &executor,
+        &cfg(&ws),
+        &new_cancel(),
+        &mut |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(outcome.reason, CompletionReason::BudgetExceeded);
+    assert_eq!(executor.reviews.load(Ordering::SeqCst), 1);
+    std::fs::remove_dir_all(&ws).ok();
+}

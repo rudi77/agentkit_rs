@@ -1210,3 +1210,176 @@ fn dispatcher_only_requests_member_manifests_for_traced_attempts() {
     }
     std::fs::remove_dir_all(&ws).unwrap();
 }
+
+/// A store whose project has `budget` and one finished attempt that used 60
+/// tokens in 2 model calls.
+fn store_with_usage(budget: agentkit_work::WorkBudget) -> Arc<WorkStore> {
+    use agentkit_work::{AttemptUsage, ProjectStatus, RunStatus, WorkEvent, WorkProject, WorkRun};
+    let store = Arc::new(WorkStore::in_memory());
+    let mut earlier = single_agent_item();
+    earlier.id = "W-0".to_string();
+    earlier.status = WorkItemStatus::Pending;
+    for event in [
+        WorkEvent::ProjectCreated {
+            project: WorkProject {
+                id: "demo".into(),
+                title: "Demo".into(),
+                objective: "Test the swarm budget.".into(),
+                workspace: ".".into(),
+                status: ProjectStatus::Active,
+                created_at_ms: 0,
+                budget,
+                git_isolation: false,
+            },
+        },
+        WorkEvent::RunStarted {
+            run: WorkRun {
+                id: earlier.run_id.clone(),
+                project_id: "demo".into(),
+                status: RunStatus::Running,
+                started_at_ms: 0,
+                completed_at_ms: None,
+                base_revision: None,
+                base_branch: None,
+                completion_reason: None,
+            },
+        },
+        WorkEvent::WorkItemCreated { item: earlier },
+        WorkEvent::WorkItemClaimed {
+            item: "W-0".into(),
+            agent: "worker-1".into(),
+            attempt: "A-0".into(),
+            lease_expires_ms: 1,
+            at_ms: 0,
+        },
+        WorkEvent::AttemptUsageRecorded {
+            attempt: "A-0".into(),
+            usage: AttemptUsage {
+                model_calls: 2,
+                input_tokens: 50,
+                output_tokens: 10,
+                ..AttemptUsage::default()
+            },
+            at_ms: 0,
+        },
+    ] {
+        store.submit(event).unwrap();
+    }
+    store
+}
+
+/// Runs a swarm item whose first member would make 20 metered calls of 10
+/// tokens; returns the answer, the reason in the swarm's result and the
+/// number of steps the members began.
+fn swarm_under_budget(
+    name: &str,
+    budget: agentkit_work::WorkBudget,
+) -> (Result<String, String>, Value, usize) {
+    use agentkit::EventData;
+    let ws = workspace(name);
+    let turns = (0..20)
+        .map(|n| {
+            vec![
+                Chunk::tool(0, &format!("p{n}"), "swarm_peers", "{}"),
+                Chunk::usage(8, 2, 0),
+            ]
+        })
+        .collect();
+    let executor = SwarmWorkExecutor {
+        llm: PerAgentLlm::new(vec![("explorer-a", turns)]).slowed(),
+        approve: allow_all(),
+        cancel: new_cancel(),
+        dry_run: false,
+        shell_timeout: 30,
+        project_instructions: false,
+    };
+    // Only a missing limit gets this far.
+    let mut pkg = package(swarm_item("discovery"), &ws);
+    pkg.remaining_wall_secs = Some(20);
+    let (mut reason, mut steps) = (Value::Null, 0);
+    let answer = executor.execute(
+        &pkg,
+        tool_ctx(&ws),
+        store_with_usage(budget),
+        &mut |ev| match &ev.data {
+            EventData::Step { .. } => steps += 1,
+            EventData::Structured { kind, payload }
+                if kind == agentkit_swarm::SWARM_RESULT_KIND =>
+            {
+                reason = payload["reason"].clone();
+            }
+            _ => {}
+        },
+    );
+    std::fs::remove_dir_all(&ws).ok();
+    (answer, reason, steps)
+}
+
+/// #383: a swarm item stops at what the project's budget has left, not at
+/// the full budget and not only after the attempt.
+#[test]
+fn swarm_item_stops_at_the_remaining_project_budget() {
+    let (answer, reason, steps) = swarm_under_budget(
+        "budget_tokens",
+        agentkit_work::WorkBudget {
+            max_tokens: Some(90),
+            ..Default::default()
+        },
+    );
+    assert_eq!(answer.as_deref(), Ok("(max_steps erreicht)"));
+    let reason = reason.to_string();
+    assert!(reason.contains("token_limit_reached"), "{reason}");
+    assert!(
+        reason.contains("\"limit\":30"),
+        "90 minus 60 used: {reason}"
+    );
+    assert!(steps < 20, "the member ran through all its turns");
+
+    let (_, reason, _) = swarm_under_budget(
+        "budget_calls",
+        agentkit_work::WorkBudget {
+            max_model_calls: Some(5),
+            ..Default::default()
+        },
+    );
+    let reason = reason.to_string();
+    assert!(reason.contains("model_call_limit_reached"), "{reason}");
+    assert!(reason.contains("\"limit\":3"), "5 minus 2 used: {reason}");
+}
+
+/// A used-up budget is a limit of 0 and lets no member begin; it must not
+/// read as "no limit".
+#[test]
+fn swarm_item_without_remaining_budget_does_not_begin() {
+    let (_, reason, steps) = swarm_under_budget(
+        "budget_zero",
+        agentkit_work::WorkBudget {
+            max_tokens: Some(60),
+            ..Default::default()
+        },
+    );
+    let reason = reason.to_string();
+    assert!(reason.contains("token_limit_reached"), "{reason}");
+    assert_eq!(steps, 0);
+}
+
+/// Slows every model call of a [`PerAgentLlm`] down, so the swarm's monitor
+/// (100 ms tick) sees a limit before the script has run out.
+struct SlowedLlm(Arc<PerAgentLlm>);
+
+impl PerAgentLlm {
+    fn slowed(self: Arc<Self>) -> Arc<SlowedLlm> {
+        Arc::new(SlowedLlm(self))
+    }
+}
+
+impl Llm for SlowedLlm {
+    fn complete(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<Message, String> {
+        self.0.complete(messages, tools)
+    }
+
+    fn stream(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<ChunkStream, String> {
+        std::thread::sleep(std::time::Duration::from_millis(100));
+        self.0.stream(messages, tools)
+    }
+}

@@ -1497,8 +1497,13 @@ mod openai {
         azure_for_deployment(None)
     }
 
+    /// An empty variable counts as not set: an unfilled `.env` line is no key.
+    fn non_empty_env(name: &str) -> Option<String> {
+        std::env::var(name).ok().filter(|v| !v.trim().is_empty())
+    }
+
     fn azure_for_deployment(deployment: Option<&str>) -> Result<OpenAiLlm, String> {
-        let get = |k: &str| std::env::var(k).map_err(|_| format!("env-Variable {k} fehlt"));
+        let get = |k: &str| non_empty_env(k).ok_or_else(|| format!("{k} is not set"));
         let llm = OpenAiLlm::azure(
             &get("AZURE_OPENAI_ENDPOINT")?,
             &get("AZURE_OPENAI_API_KEY")?,
@@ -1526,8 +1531,8 @@ mod openai {
                 OpenAiLlm::compatible(base.trim(), &key, &model)
             }
             _ => {
-                let key = std::env::var("OPENAI_API_KEY")
-                    .map_err(|_| "OPENAI_API_KEY fehlt".to_string())?;
+                let key = non_empty_env("OPENAI_API_KEY")
+                    .ok_or_else(|| "OPENAI_API_KEY is not set".to_string())?;
                 OpenAiLlm::openai(&key, &model)
             }
         };

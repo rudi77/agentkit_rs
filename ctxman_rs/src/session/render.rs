@@ -108,13 +108,14 @@ impl ContextSession {
                 self.session.current_turn(),
             );
 
-            // tokens_total nach hypothetischer Eviction (render-eligible = live | externalized).
+            // tokens_total after the hypothetical eviction, of the segments it was summed over.
             let evicted_tokens: i64 = ep
                 .clean_page_evicted
                 .iter()
                 .chain(ep.unit_evicted.iter().flat_map(|u| u.segment_ids.iter()))
                 .filter_map(|id| self.segments.iter().find(|s| s.id() == *id))
                 .filter(|s| matches!(s.state(), SegmentState::Live | SegmentState::Externalized))
+                .filter(|s| planner::in_scope(s, options.scope, &open_frame_ids, tip_frame_id))
                 .map(|s| i64::from(s.tokens()))
                 .sum();
             reported_tokens_total = plan.tokens_total - evicted_tokens;

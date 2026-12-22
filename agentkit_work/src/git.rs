@@ -18,7 +18,7 @@
 use std::collections::HashMap;
 use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
+use std::process::{Output, Stdio};
 
 /// Laufzeit-Identität für jeden Commit/Merge, den diese Runtime selbst
 /// erzeugt. Bewusst NICHT die globale `user.name`/`user.email`-Konfiguration
@@ -35,7 +35,7 @@ const RUNTIME_GIT_EMAIL: &str = "agentkit-work@localhost";
 /// Führt `git <args>` im Workspace aus, ohne Shell — Argumente einzeln im
 /// Array, kein zusammengesetzter String.
 fn run(workspace: &str, args: &[&str]) -> Result<Output, String> {
-    Command::new("git")
+    agentkit::git_command()
         .args(args)
         .current_dir(workspace)
         .output()
@@ -597,7 +597,7 @@ pub fn diff(
         to,
         "--",
     ];
-    let mut child = Command::new("git")
+    let mut child = agentkit::git_command()
         .args(args)
         .current_dir(workspace)
         .stdin(Stdio::null())
