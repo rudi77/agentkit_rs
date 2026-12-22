@@ -1,7 +1,7 @@
 [package]
 name = "agentkit"
 default-run = "bench"
-version = "0.34.0-rc.3"
+version = "0.34.0-rc.4"
 edition = "2021"
 rust-version = "1.75"
 description = "Rust-Port des 'AI Agents under the Hood'-Agent-Frameworks (agentkit)"
