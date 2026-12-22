@@ -110,7 +110,8 @@ fn tied_or_plain(cmd: &mut Command, flags: u32) -> Result<(Child, Option<Lifelin
 /// that chain and keeps running; only a [`Lifeline`] reaches it.
 ///
 /// `Err` says why `taskkill` did not end the whole tree (a restricted session
-/// may deny it); the child itself is killed in any case. On Unix always `Ok`.
+/// may deny it), or that the child is still there after a limited wait; the
+/// child itself is killed in any case.
 pub(crate) fn kill_tree(child: &mut Child) -> Result<(), String> {
     #[cfg(windows)]
     let tree = {
@@ -136,8 +137,7 @@ pub(crate) fn kill_tree(child: &mut Child) -> Result<(), String> {
     #[cfg(unix)]
     let tree = Ok(());
     let _ = child.kill();
-    wait_for_exit(child, REAP_LIMIT);
-    tree
+    tree.and(wait_killed(child))
 }
 
 /// Longest wait for `kill` or `taskkill`. A tool that hangs must not block the
@@ -146,6 +146,43 @@ const KILL_TOOL_LIMIT: Duration = Duration::from_secs(10);
 
 /// Longest wait for a killed process to be gone.
 const REAP_LIMIT: Duration = Duration::from_secs(2);
+
+/// Waits a limited time until a killed `child` is gone and reaps it. Killing is
+/// only a request: a process blocked in a system call can stay for longer.
+/// `Err` if it is still there; the caller then passes it to [`reap_later`].
+fn wait_killed(child: &mut Child) -> Result<(), String> {
+    match wait_for_exit(child, REAP_LIMIT) {
+        Some(_) => Ok(()),
+        None => Err(format!("no exit within {REAP_LIMIT:?} after the kill")),
+    }
+}
+
+/// Reaps `child` whenever it ends, on a thread nobody waits for: otherwise it
+/// stays a zombie on Unix until agentkit exits.
+pub(crate) fn reap_later(mut child: Child) {
+    let _ = std::thread::Builder::new()
+        .name("reaper".to_string())
+        .spawn(move || child.wait());
+}
+
+/// Ends a child on a [`Lifeline`] with its whole tree, in bounded time. `Err`
+/// if the child is still there.
+pub(crate) fn end_with_lifeline(child: &mut Child, mut lifeline: Lifeline) -> Result<(), String> {
+    lifeline.cut();
+    let _ = child.kill();
+    wait_killed(child)
+}
+
+/// Ends what [`spawn_tied`] started, in bounded time, also what a child that
+/// already exited left running. `Err` if the child is still there: it is then
+/// reaped in the background once it ends.
+pub fn end_tied(mut child: Child, lifeline: Lifeline) -> Result<(), String> {
+    let ended = end_with_lifeline(&mut child, lifeline);
+    if ended.is_err() {
+        reap_later(child);
+    }
+    ended
+}
 
 /// Runs a tool that ends processes, for at most `limit`.
 fn run_kill_tool(cmd: &mut Command, limit: Duration) -> Result<(), String> {
@@ -602,6 +639,20 @@ mod tests {
         let err = run_kill_tool(&mut long_running(), Duration::from_millis(200)).unwrap_err();
         assert!(err.starts_with("no exit within"), "{err}");
         assert!(start.elapsed() < Duration::from_secs(20));
+    }
+
+    /// A child that is still there after the limit is an error, not a wait
+    /// without end; one that is gone is reaped, also when asked again.
+    #[test]
+    fn reaping_a_killed_child_is_bounded() {
+        let mut child = long_running().stdout(Stdio::null()).spawn().unwrap();
+        let start = Instant::now();
+        let err = wait_killed(&mut child).unwrap_err();
+        assert!(err.starts_with("no exit within"), "{err}");
+        assert!(start.elapsed() < Duration::from_secs(20));
+        child.kill().unwrap();
+        assert_eq!(wait_killed(&mut child), Ok(()));
+        assert_eq!(wait_killed(&mut child), Ok(()));
     }
 
     /// The parent of the worker is gone, so only the lifeline reaches it. The
