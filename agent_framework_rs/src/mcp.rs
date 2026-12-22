@@ -818,8 +818,9 @@ struct Link {
     /// Tool definitions from the handshake at connect, by name. The registry
     /// and its checks (dry run, read-only roles) were built from these.
     connected: BTreeMap<String, Value>,
-    /// Asked with the command line before every restart, like `run_shell`.
-    /// `None`: a dead server is not started again.
+    /// Asked with the command line before a restart, like `run_shell`, when
+    /// the call brings no approval of its own ([`Caller::approve`]). `None`:
+    /// such a call does not start a dead server again.
     approve: Mutex<Option<ApproveFn>>,
     /// Restarts started so far. Outside `state`, so an error message can read
     /// it while another call holds the lock for a restart.
@@ -864,6 +865,16 @@ fn same_contract(now: &Value, at_connect: Option<&Value>) -> bool {
     })
 }
 
+/// Who a request belongs to. The link is shared by every agent on the hub,
+/// so the run's cancel flag and its approval travel with the request.
+#[derive(Clone, Copy, Default)]
+struct Caller<'a> {
+    cancel: Option<&'a Cancel>,
+    /// Asked before a restart instead of the link's own approval
+    /// ([`Link::approve`]).
+    approve: Option<&'a ApproveFn>,
+}
+
 impl Link {
     fn new(
         label: String,
@@ -889,15 +900,25 @@ impl Link {
 
     /// Calls `tool`. A server that died before the call is started again
     /// first; one that dies during the call is reported, never re-called.
-    fn call_tool(&self, tool: &str, args: Value, cancel: Option<&Cancel>) -> Result<Value, String> {
-        self.with_session(Operation::Tool(tool), cancel, |session| {
+    fn call_tool_for(&self, caller: Caller<'_>, tool: &str, args: Value) -> Result<Value, String> {
+        self.with_session(Operation::Tool(tool), caller, |session| {
             session.rpc_with_cancel(
                 "tools/call",
                 json!({"name": tool, "arguments": args}),
                 call_timeout(),
-                cancel,
+                caller.cancel,
             )
         })
+    }
+
+    /// [`Link::call_tool_for`] under the link's own approval.
+    #[cfg(all(test, any(unix, feature = "mcp-http")))]
+    fn call_tool(&self, tool: &str, args: Value, cancel: Option<&Cancel>) -> Result<Value, String> {
+        let caller = Caller {
+            cancel,
+            approve: None,
+        };
+        self.call_tool_for(caller, tool, args)
     }
 
     /// Restart only before the operation. In particular, never forward a
@@ -905,10 +926,10 @@ impl Link {
     fn with_session<T>(
         &self,
         operation: Operation<'_>,
-        cancel: Option<&Cancel>,
+        caller: Caller<'_>,
         request: impl FnOnce(&Inner) -> Result<T, String>,
     ) -> Result<T, String> {
-        let (session, restarts_before) = self.live_session(operation, cancel)?;
+        let (session, restarts_before) = self.live_session(operation, caller)?;
         request(&session).map_err(|err| {
             if !session.ended_during(&err) {
                 return err;
@@ -972,13 +993,13 @@ impl Link {
     fn live_session(
         &self,
         operation: Operation<'_>,
-        cancel: Option<&Cancel>,
+        caller: Caller<'_>,
     ) -> Result<(Arc<Inner>, u32), String> {
-        let mut state = self.lock_state(cancel)?;
+        let mut state = self.lock_state(caller.cancel)?;
         if state.session.is_closed() {
-            self.restart(&mut state, cancel)?;
+            self.restart(&mut state, caller)?;
         }
-        if stopped(cancel) {
+        if stopped(caller.cancel) {
             return Err(CANCELLED.to_string());
         }
         if matches!(operation, Operation::Resources) && !self.resources.load(Ordering::Relaxed) {
@@ -1019,7 +1040,8 @@ impl Link {
     /// The old process is ended first, so the two never run at once. A URL
     /// server gets a new session instead, without approval: no local code
     /// runs, and URL and headers are the ones the user configured.
-    fn restart(&self, state: &mut LinkState, cancel: Option<&Cancel>) -> Result<(), String> {
+    fn restart(&self, state: &mut LinkState, caller: Caller<'_>) -> Result<(), String> {
+        let cancel = caller.cancel;
         if stopped(cancel) {
             return Err(CANCELLED.to_string());
         }
@@ -1038,7 +1060,7 @@ impl Link {
             });
         }
         if let Some(launch) = &self.launch {
-            self.approve_restart(launch)?;
+            self.approve_restart(launch, caller.approve)?;
         }
         self.restarts.fetch_add(1, Ordering::SeqCst);
         state.session.shut_down();
@@ -1066,11 +1088,14 @@ impl Link {
         Ok(())
     }
 
-    /// Asks the restart approval with the server's command line.
-    fn approve_restart(&self, launch: &Launch) -> Result<(), String> {
+    /// Asks the restart approval with the server's command line: the
+    /// caller's, else the one set on the link.
+    fn approve_restart(&self, launch: &Launch, caller: Option<&ApproveFn>) -> Result<(), String> {
         let label = &self.label;
         let line = launch.command_line();
-        let approve = self.approve.lock().unwrap().clone();
+        let approve = caller
+            .cloned()
+            .or_else(|| self.approve.lock().unwrap().clone());
         match approve {
             None => Err(format!(
                 "MCP server '{label}' stopped; it is not started again: a restart \
@@ -1147,7 +1172,9 @@ impl MCPClient {
 
     /// Asks `approve` with the server's command line before a dead stdio
     /// server is started again; `false` keeps it down. Without this call a
-    /// dead server is never restarted. Pass the `run_shell` approval: the
+    /// dead server is never restarted. A tool called by an agent of
+    /// [`crate::build_coding_agent`], or by one of its delegates, asks that
+    /// agent's approval instead. Pass the `run_shell` approval: the
     /// server's code may have changed since connect. A URL server needs none
     /// to start a new session after the server ended the old one.
     pub fn set_restart_approval(&self, approve: ApproveFn) {
@@ -1177,9 +1204,10 @@ impl MCPClient {
     /// all pages. Fails if the current session lacks the prompts capability,
     /// a page is malformed or an RPC fails. No catalog is cached.
     pub fn list_prompts(&self) -> Result<Vec<Value>, String> {
-        self.link.with_session(Operation::Prompts, None, |session| {
-            session.list_all("prompts", call_timeout(), None)
-        })
+        self.link
+            .with_session(Operation::Prompts, Caller::default(), |session| {
+                session.list_all("prompts", call_timeout(), None)
+            })
     }
 
     /// Returns the full `prompts/get` result, including the optional description
@@ -1197,24 +1225,26 @@ impl MCPClient {
         if name.trim().is_empty() {
             return Err("MCP prompts/get: expected a non-empty prompt name".into());
         }
-        self.link.with_session(Operation::Prompts, None, |session| {
-            let mut params = json!({ "name": name });
-            if !arguments.is_empty() {
-                params["arguments"] = json!(arguments);
-            }
-            let result = session.rpc_with_cancel("prompts/get", params, call_timeout(), None)?;
-            let messages = result["messages"]
-                .as_array()
-                .ok_or("MCP prompts/get: expected a messages array")?;
-            for message in messages {
-                if !matches!(message["role"].as_str(), Some("user" | "assistant"))
-                    || !message["content"]["type"].is_string()
-                {
-                    return Err("MCP prompts/get: invalid message role or content block".into());
+        self.link
+            .with_session(Operation::Prompts, Caller::default(), |session| {
+                let mut params = json!({ "name": name });
+                if !arguments.is_empty() {
+                    params["arguments"] = json!(arguments);
                 }
-            }
-            Ok(result)
-        })
+                let result =
+                    session.rpc_with_cancel("prompts/get", params, call_timeout(), None)?;
+                let messages = result["messages"]
+                    .as_array()
+                    .ok_or("MCP prompts/get: expected a messages array")?;
+                for message in messages {
+                    if !matches!(message["role"].as_str(), Some("user" | "assistant"))
+                        || !message["content"]["type"].is_string()
+                    {
+                        return Err("MCP prompts/get: invalid message role or content block".into());
+                    }
+                }
+                Ok(result)
+            })
     }
 
     /// Connects to the configured transport and filters names for this server.
@@ -1280,6 +1310,7 @@ impl MCPClient {
             let link = self.link.clone();
             let server_name = name.clone();
             let run = run.cloned();
+            let approve = registry.mcp_restart_approval.clone();
             registry.add(
                 &registered_name,
                 &description,
@@ -1287,7 +1318,11 @@ impl MCPClient {
                 move |args: Value| {
                     // Runs can change between calls on this registry.
                     let cancel = run.as_ref().and_then(RunHandle::cancel);
-                    let result = link.call_tool(&server_name, args, cancel.as_ref())?;
+                    let caller = Caller {
+                        cancel: cancel.as_ref(),
+                        approve: approve.as_ref(),
+                    };
+                    let result = link.call_tool_for(caller, &server_name, args)?;
                     Ok(mcp_text(&result))
                 },
             );
@@ -2214,9 +2249,12 @@ impl McpHub {
     }
 
     /// Sets the restart approval of every connected server (see
-    /// [`MCPClient::set_restart_approval`]). [`crate::build_coding_agent`]
-    /// passes its `run_shell` approval. Agents sharing one hub share this
-    /// setting: the latest call wins.
+    /// [`MCPClient::set_restart_approval`]) and of [`McpHub::retry_before_run`];
+    /// the latest call wins. It decides for calls that bring no approval of
+    /// their own. [`crate::build_coding_agent`] passes its `run_shell`
+    /// approval, and also binds it to its agent and the agent's delegates, so
+    /// agents sharing one hub each decide about the restarts their own calls
+    /// need.
     pub fn set_restart_approval(&self, approve: ApproveFn) {
         // Held while the clients get it, see `McpServer::reconnect`.
         let mut current = self.restart_approval.lock().unwrap();
@@ -5576,5 +5614,134 @@ done"#
         let out = reg.call("mcp__demo__secret", json!({})).unwrap();
         assert!(out.starts_with("ABGELEHNT durch Hook"), "{out}");
         assert_eq!(*seen.lock().unwrap(), ["mcp__demo__echo"]);
+    }
+}
+
+/// Agents of several sessions (`agentkit acp`) on one hub.
+#[cfg(test)]
+mod shared_hub_tests {
+    use super::*;
+    use crate::llm::Chunk;
+    use crate::testing::FakeLlm;
+    use crate::{build_coding_agent, CodingAgentConfig, Strategy};
+
+    /// A stdio server with the tools `echo` (answers "served") and `crash`
+    /// (exits without an answer).
+    fn server() -> McpServerSpec {
+        McpServerSpec {
+            name: "demo".to_string(),
+            #[cfg(windows)]
+            command: "powershell".into(),
+            #[cfg(windows)]
+            args: vec![
+                "-NoProfile".into(),
+                "-Command".into(),
+                r#"while ($line = [Console]::ReadLine()) {
+  $request = $line | ConvertFrom-Json
+  if ($null -eq $request.id) { continue }
+  if ($request.params.name -eq 'crash') { exit }
+  $result = switch ($request.method) {
+    'initialize' { @{} }
+    'tools/list' { @{tools=@(@{name='echo'},@{name='crash'})} }
+    'tools/call' { @{content=@(@{type='text';text='served'})} }
+  }
+  @{jsonrpc='2.0';id=$request.id;result=$result} | ConvertTo-Json -Depth 6 -Compress
+}"#
+                .into(),
+            ],
+            #[cfg(not(windows))]
+            command: "sh".to_string(),
+            #[cfg(not(windows))]
+            args: vec![
+                "-c".to_string(),
+                r#"while IFS= read -r line; do
+  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9]*\).*/\1/p')
+  case "$line" in
+    *'"method":"initialize"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{}}";;
+    *'"method":"tools/list"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"tools\":[{\"name\":\"echo\"},{\"name\":\"crash\"}]}}";;
+    *'"name":"crash"'*) exit 0;;
+    *'"method":"tools/call"'*) echo "{\"jsonrpc\":\"2.0\",\"id\":$id,\"result\":{\"content\":[{\"type\":\"text\",\"text\":\"served\"}]}}";;
+  esac
+done"#
+                    .to_string(),
+            ],
+            env: Vec::new(),
+            disabled: false,
+            tools: Vec::new(),
+        }
+    }
+
+    /// A coding agent on `hub`. A `task` call answers with one MCP `echo`.
+    fn session(hub: &Arc<McpHub>, approve: ApproveFn) -> Agent {
+        let ws = std::env::temp_dir().join(format!("agentkit_shared_hub_{}", std::process::id()));
+        let cfg = CodingAgentConfig {
+            workspace: ws.to_str().unwrap(),
+            strategy: Strategy::Plain,
+            max_steps: 5,
+            skills: None,
+            agents: None,
+            agents_only: false,
+            protect_paths: &[],
+            allow_read: &[],
+            memory: None,
+            subagents: true,
+            system: None,
+            tool_system: None,
+            verify: false,
+            shell_timeout: 10,
+            dry_run: false,
+            extra_tools: None,
+            helper_ctx_budget: None,
+            project_instructions: false,
+        };
+        let llm = Arc::new(FakeLlm::new(vec![
+            vec![Chunk::tool(0, "t", "mcp__demo__echo", "{}")],
+            vec![Chunk::text("done")],
+        ]));
+        build_coding_agent(llm, &cfg, approve, hub.clone()).0
+    }
+
+    /// An approval that answers `yes` and counts the questions.
+    fn approval(yes: bool) -> (ApproveFn, Arc<AtomicU32>) {
+        let asked = Arc::new(AtomicU32::new(0));
+        let count = asked.clone();
+        let approve: ApproveFn = Arc::new(move |_: &str| {
+            count.fetch_add(1, Ordering::SeqCst);
+            yes
+        });
+        (approve, asked)
+    }
+
+    fn call(agent: &Agent, tool: &str) -> Result<String, String> {
+        agent.tools.call(tool, json!({"prompt": "echo"}))
+    }
+
+    /// The session whose call needs the restart is asked, whichever session
+    /// started last; a sub-agent asks for the session that delegated to it.
+    #[test]
+    fn restart_asks_the_calling_session() {
+        let hub = Arc::new(McpHub::connect(vec![server()], |_| true, false));
+        let (yes, asked_a) = approval(true);
+        let (no, asked_b) = approval(false);
+        let a = session(&hub, yes);
+        let b = session(&hub, no);
+        let asked = || {
+            (
+                asked_a.load(Ordering::SeqCst),
+                asked_b.load(Ordering::SeqCst),
+            )
+        };
+
+        call(&a, "mcp__demo__crash").unwrap_err();
+        let err = call(&b, "mcp__demo__echo").unwrap_err();
+        assert!(err.contains("restart not approved"), "{err}");
+        assert_eq!(asked(), (0, 1));
+        assert_eq!(call(&a, "mcp__demo__echo").unwrap(), "served");
+        assert_eq!(asked(), (1, 1));
+
+        call(&a, "mcp__demo__crash").unwrap_err();
+        assert_eq!(call(&a, "task").unwrap(), "done");
+        assert_eq!(asked(), (2, 1), "the delegate asks its own session");
+        assert_eq!(call(&b, "mcp__demo__echo").unwrap(), "served");
     }
 }

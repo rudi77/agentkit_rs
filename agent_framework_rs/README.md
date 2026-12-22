@@ -1839,7 +1839,9 @@ edit it), so it needs the same approval as `run_shell`: the approval prompt show
 command line, `-y` and the persistent allow list apply as for a shell command, and a
 headless run without either keeps the server down with an error. Library callers
 enable restarts with `MCPClient::set_restart_approval` or `McpHub::set_restart_approval`.
-`build_coding_agent` passes its `run_shell` approval. Without approval the server
+`build_coding_agent` passes its `run_shell` approval. When several agents share one
+`McpHub` (the sessions of `agentkit acp`), the agent whose call needs the restart is
+asked, also for calls of its sub-agents and swarm members. Without approval the server
 stays down. The old process is ended before the new one
 starts. At most three restarts per server and session, then the server stays down with
 an error naming it. A cancelled run does not wait for or start a restart. The call that
