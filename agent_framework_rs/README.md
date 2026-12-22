@@ -1865,8 +1865,8 @@ enable restarts with `MCPClient::set_restart_approval` or `McpHub::set_restart_a
 asked, also for calls of its sub-agents and swarm members. The restart limit is shared by
 all of them, as they share the connection. A client registered with `MCPClient::register`
 is asked only through its own `set_restart_approval`. Without approval the server
-stays down. The old process is ended before the new one
-starts. At most three restarts per server connection, then the server stays down with
+stays down. The old process and everything it started are ended before the new one
+starts, so a server behind `npx`, `uvx` or `sh -c` does not stay behind. At most three restarts per server connection, then the server stays down with
 an error naming it. A cancelled run does not wait for or start a restart. The call that
 was running when the server died returns an error and is never repeated, since it may
 already have had an effect. The tool list stays as loaded at connect: a tool the
