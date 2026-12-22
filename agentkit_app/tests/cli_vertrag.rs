@@ -43,6 +43,33 @@ fn golden(text: &str) -> String {
     )
 }
 
+/// A swarm limit that cannot be read must not become "no limit". Needs a real
+/// provider: without one there is no coding agent and no `swarm` tool.
+#[cfg(feature = "openai")]
+#[test]
+fn wrong_swarm_limit_in_the_config_exits_3() {
+    let dir = tmp("swarm_limit");
+    std::fs::create_dir_all(dir.join("home")).unwrap();
+    std::fs::write(
+        dir.join("home/config.json"),
+        r#"{"swarm_max_tokens": "200k",
+            "openai": {"api_key": "test", "base_url": "http://127.0.0.1:9/v1"}}"#,
+    )
+    .unwrap();
+    let o = agentkit(
+        &dir,
+        &["--provider", "openai", "--no-graph", "--swarm", "-p", "hi"],
+    );
+    assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
+    assert_eq!(stdout(&o), "");
+    assert!(
+        stderr(&o).contains("[ERROR] \"swarm_max_tokens\" in config.json must be"),
+        "{}",
+        stderr(&o)
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn unbekannte_option_exit_3_auf_stderr() {
     let dir = tmp("bogus");

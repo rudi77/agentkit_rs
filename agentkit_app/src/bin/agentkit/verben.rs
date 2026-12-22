@@ -1119,10 +1119,11 @@ fn work_frontend_tools(
     // jede Aussage unbelegt und nicht promotbar (`work_graph`-Moduldoku).
     #[cfg(feature = "graph")]
     if graph_gateway.is_some() {
-        let tools = agentkit_app::work_graph::with_attempt_evidence(extras.build());
+        let tools =
+            agentkit_app::work_graph::with_attempt_evidence(start::build_frontend_tools(extras));
         return (Some(tools), graph_gateway);
     }
-    (extras.build(), graph_gateway)
+    (start::build_frontend_tools(extras), graph_gateway)
 }
 
 /// Scope des vorläufigen Arbeitswissens für einen `work`-Lauf: die Projekt-ID,

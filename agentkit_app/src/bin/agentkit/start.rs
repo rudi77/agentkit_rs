@@ -32,6 +32,22 @@ pub(super) fn graph_oeffnen_oder_beenden(
     })
 }
 
+/// The frontend tools with the swarm limits from config.json. A wrong limit
+/// ends the process (exit 3, like a wrong option value) instead of running
+/// without it; while the `swarm` tool is off it does not matter.
+pub(super) fn build_frontend_tools(
+    extras: agentkit_app::FrontendTools,
+) -> Option<agentkit::ExtraTools> {
+    if !extras.swarm {
+        return extras.build();
+    }
+    let limits = agentkit_app::configured_swarm_limits().unwrap_or_else(|e| {
+        eprintln!("[ERROR] {e}");
+        std::process::exit(agentkit::ExitCode::ContextError.code());
+    });
+    extras.build_with_swarm_limits(limits)
+}
+
 /// `--graph` in einem Build ohne Feature `graph`: Warnung statt Abbruch.
 #[cfg(not(feature = "graph"))]
 pub(super) fn warne_graph_ohne_feature() {

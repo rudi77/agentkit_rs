@@ -542,7 +542,7 @@ beendet die Optionen (danach ist alles wörtlicher Auftrag, auch wenn es mit `-`
 | `--hooks FILE` | Load a hook file (JSON): shell commands around tool calls, prompts and sessions (see [Hooks](#hooks)); `~/.agentkit/hooks.json` is always loaded |
 | `--token-limit N` | Verbrauchs-Budget: Auftrag abbrechen, sobald die **gemessenen** Tokens (Ein- + Ausgabe, alle Agenten zusammen) N übersteigen → Exit 1 |
 | `--no-subagents` | das `task`-Werkzeug deaktivieren |
-| `--swarm` | das `swarm`-Tool dazugeben: der Agent kann zur Laufzeit einen Schwarm aus mehreren Agenten bilden. Ohne die Option ist es aus, weil sein Schema in jedem Modellaufruf Tokens kostet; dauerhaft an mit `"swarm": true` in `config.json` oder im Profil, `--no-swarm` hebt das für einen Lauf auf |
+| `--swarm` | Add the `swarm` tool: the agent can form a swarm of several agents at runtime. Off without the option, because its schema costs tokens in every model call; `"swarm": true` in `config.json` or in the profile switches it on for good, `--no-swarm` reverts that for one run. `"swarm_max_tokens": N` and `"swarm_max_model_calls": N` in `config.json` (whole numbers above 0, default: no limit) limit the tokens (input plus output) and the model calls of all members of one swarm; another value there ends a run with `swarm` with exit code 3 |
 | `-y, --yes` | Shell-Befehle ohne Rückfrage ausführen |
 | `--steps` | Schritt-Grenzen anzeigen |
 | `--no-color` | Farbausgabe aus (auch via `NO_COLOR`-Umgebungsvariable) |

@@ -656,7 +656,7 @@ fn build_full_agent(args: &Args, pal: Pal, hub: Arc<McpHub>, approve: Option<App
         verify: args.verify,
         shell_timeout: args.shell_timeout,
         dry_run: args.dry_run,
-        extra_tools: extras.build(),
+        extra_tools: start::build_frontend_tools(extras),
         helper_ctx_budget: helper_ctx_budget(args),
         project_instructions: args.project_instructions,
     };

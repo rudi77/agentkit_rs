@@ -721,7 +721,7 @@ fn launch_tui(args: &Args) -> std::io::Result<()> {
             prompt_commands,
             fact_listener: graph_fakten,
             on_exit: graph_ende,
-            extra_tools: extras.build(),
+            extra_tools: start::build_frontend_tools(extras),
             session: args.session.clone(),
             // Demo mode builds no file tools; the TUI then ignores the directory.
             undo_dir: aufbau::undo_dir(args),
