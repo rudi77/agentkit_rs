@@ -352,5 +352,6 @@ if ($NoTui) {
     Write-Host '  agentkit --tui                # terminal UI'
 }
 Write-Host ''
-Write-Host 'Without Azure values agentkit runs in the offline demo mode.' -ForegroundColor DarkGray
+Write-Host 'Without a model provider an interactive session runs in the offline demo mode;' -ForegroundColor DarkGray
+Write-Host 'scripts and pipes (-p) end with exit 3.' -ForegroundColor DarkGray
 Write-Host "Uninstall: agentkit_setup.ps1 -Uninstall" -ForegroundColor DarkGray

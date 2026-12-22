@@ -83,7 +83,7 @@ outputs:
     description: Die abschließende Antwort des Agenten.
     value: ${{ steps.run.outputs.result }}
   exit-code:
-    description: "Exit-Code von agentkit (0 ok, 1 Laufzeit, 2 API/Netz, 3 Kontext)."
+    description: "Exit-Code von agentkit (0 ok, 1 Laufzeit, 2 API/Netz, 3 Kontext, Konfiguration oder kein Modell-Anbieter)."
     value: ${{ steps.run.outputs.exit-code }}
 
 runs:
@@ -194,7 +194,7 @@ runs:
         { echo "result<<$delim"; cat "$result"; echo; echo "$delim"; } >> "$GITHUB_OUTPUT"
         { echo "### agentkit"; echo; cat "$result"; } >> "$GITHUB_STEP_SUMMARY"
         if [ "$code" -ne 0 ]; then
-          echo "::error::agentkit endete mit Exit-Code $code (1 Laufzeit, 2 API/Netz, 3 Kontext)."
+          echo "::error::agentkit endete mit Exit-Code $code (1 Laufzeit, 2 API/Netz, 3 Kontext, Konfiguration oder kein Modell-Anbieter)."
           exit "$code"
         fi
 

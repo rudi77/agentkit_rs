@@ -39,7 +39,7 @@ Zwei vollständige Workflows zum Kopieren nach `.github/workflows/`:
 | `version` | `latest` | Release-Tag, z. B. `v0.31.0` |
 
 Outputs: `result` (die Antwort) und `exit-code` (`0` ok, `1` Laufzeit, `2` API/Netz,
-`3` Kontext). Bei einem Exit-Code ungleich 0 schlägt der Schritt fehl.
+`3` Kontext, Konfiguration oder kein Modell-Anbieter). Bei einem Exit-Code ungleich 0 schlägt der Schritt fehl.
 
 ## Sicherheit
 

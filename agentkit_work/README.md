@@ -1554,7 +1554,7 @@ EOF
 ### Overlap and exit codes
 
 `work.lock` refuses a second writer on the same project: the second `work run` exits with `1` and
-`[FEHLER] gesperrt: Sperrdatei '…' existiert bereits (angelegt von PID …)` on stderr. It does not
+`[ERROR] gesperrt: Sperrdatei '…' existiert bereits (angelegt von PID …)` on stderr. It does not
 protect anything across projects: with one project per tick, two overlapping ticks would work on
 the same workspace at the same time. So keep overlap out at the scheduler (each recipe below does);
 then a lock error only appears when something is really wrong (a crashed process left the lock
