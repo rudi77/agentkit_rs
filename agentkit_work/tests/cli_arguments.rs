@@ -217,3 +217,33 @@ fn an_attached_value_may_start_with_a_dash() {
     assert_eq!(project.title, "--no-graph");
     assert_eq!(project.objective, "-a=b");
 }
+
+/// `--yes=--dry-run` must not run with approval and without the dry run.
+#[test]
+fn a_switch_with_a_value_and_an_empty_value_are_refused_before_the_project_opens() {
+    let tmp = TempDir::new("switch_value");
+    let root = tmp.0.to_str().unwrap();
+    let id = create(&tmp.0, "Demo");
+    let before = journal(&tmp.0.join(&id));
+    for (option, message) in [
+        (
+            &["--yes=--dry-run"][..],
+            "Option '--yes' in 'work run' takes no value",
+        ),
+        (
+            &["--dry-run=false"],
+            "Option '--dry-run' in 'work run' takes no value",
+        ),
+        (&["--format="], "Missing value for '--format'"),
+        (&["--format", ""], "Missing value for '--format'"),
+        (&["--strategy="], "Missing value for '--strategy'"),
+        (&["--workspace= "], "Missing value for '--workspace'"),
+    ] {
+        let argv = [&["run", &id, "--dir", root], option].concat();
+        let (code, _, err, llm_calls) = run_cli(&argv);
+        assert_eq!(code, ExitCode::GeneralError, "{argv:?}");
+        assert!(err.contains(message), "{argv:?} stderr: {err}");
+        assert_eq!(llm_calls, 0, "{argv:?}");
+    }
+    assert_eq!(before, journal(&tmp.0.join(&id)));
+}

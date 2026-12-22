@@ -41,7 +41,10 @@ agentkit work migrate graceful-swarm-shutdown     # upgrade a journal of an olde
 
 An option whose value is missing or starts with a dash (`--format --dry-run`) stops every
 subcommand with exit 1 before it opens the project. A value that really starts with a dash needs
-the form `--title=--no-graph`. It always reaches the work CLI: `agentkit` takes its own flags
+the form `--title=--no-graph`. An empty value is refused too, except for free text such as
+`--reason`, and so is a value for a switch (`--dry-run=x`). The same dash rule holds for the
+options `agentkit` itself takes (`--trace --dry-run`); only `--system` accepts any next argument as
+its text. A value always reaches the work CLI: `agentkit` takes its own flags
 (`--no-graph`, `--swarm`, `--trace`, …) only from the places where an option can stand, and never
 after `--`.
 
