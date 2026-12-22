@@ -419,7 +419,8 @@ sonst:
   via temp file + rename. `binding.json` records workspace and session (another
   workspace's directory is not loaded; purge and orphan sweep find directories by it),
   an OS file lock (`File::try_lock`) keeps a second process out. Each entry stores a
-  length + FNV-1a fingerprint of the file after the edit and its `post_tool` hooks; `/undo` of a stored entry
+  length + FNV-1a fingerprint of the file after the edit; files `post_tool` hooks rework afterwards are
+  recorded again. `/undo` of a stored entry
   refuses when the file changed since and removes the entry only after the restore
   worked. In memory nothing of that applies, the behaviour is unchanged. The in-memory
   stack stays the authority: the store follows its pushes, pops and trims, so the limits
@@ -561,7 +562,8 @@ sonst:
   structured arguments instead of shell strings; refs/paths that look like options are
   refused). Because they run without asking, the repository's own configuration cannot
   choose a program Git starts, no remote is contacted (an object only a remote has is an
-  error), and Git does not write to the repository. With `--sandbox` they have the same
+  error), and Git changes no content in the repository. `GIT_CONFIG`, `GIT_CONFIG_GLOBAL` and
+  `GIT_CONFIG_SYSTEM` are ignored. With `--sandbox` they have the same
   write limit as `run_shell`. Consequences: content filters defined in the repository's
   configuration are off, those in the user's stay on; changes inside a submodule show only
   with `dir` set to it; a file whose timestamp alone changed may appear in `git_diff`

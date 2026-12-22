@@ -1321,11 +1321,15 @@ you trust.
   Every hook receives `AGENTKIT_HOOK_EVENT`. Prompt, answer and result variables contain
   the first 8,000 characters, with embedded NULs replaced by U+FFFD.
 - `AGENTKIT_TOOL_ARGS` holds the full arguments up to the size one environment variable
-  can have (about 130,000 bytes on Linux and macOS, 32,000 characters on Windows). Above
-  that, a call matched by a `pre_tool` hook is refused: neither the hook nor the tool runs,
+  can have on Linux (128 KiB including the name; agentkit uses the same limit on every
+  system). Above that, a call matched by a `pre_tool` hook is refused: neither the hook nor the tool runs,
   and the agent is told to split the call. The same happens when the environment as a whole
-  is too large. A `post_tool` hook then gets the first 8,000 characters followed by
-  `…[truncated]`.
+  is too large. A `post_tool` hook gets the first 8,000 characters followed by
+  `…[truncated]` in both cases.
+- If your hook passes `AGENTKIT_TOOL_ARGS` on to another program's command line, that
+  program has its own, often smaller limit (about 32,000 characters on Windows). Check in
+  the hook that the program started, and exit 2 if it did not. Otherwise the call goes
+  through unchecked. Reading the variable inside the program avoids the problem.
 - `matcher` is a regular expression on the whole tool name. Omit it to match every
   supported tool. A matcher on a non-tool event invalidates the file. Tool hooks cover
   coding, MCP and graph tools wherever available, including demo agents, sub-agents,
@@ -1771,8 +1775,9 @@ One-shot runs (`-p`) never write checkpoints.
 - One process at a time: the first process holds a lock on the directory until it ends.
   A second process on the same session keeps its stack in memory and says so.
 - Changed files are not overwritten: each stored change remembers what the file looked
-  like right after the edit and its `post_tool` hooks (a formatter is part of the edit).
-  If the file has changed since (by hand, in another
+  like right after the edit. A `post_tool` hook such as a formatter counts as part of the
+  edits it reworks, also in files of earlier changes. A change you save while such a hook
+  runs cannot be told apart from the hook's, so `/undo` can overwrite it. If the file has changed since (by hand, in another
   session), `/undo` refuses that change and keeps it, instead of overwriting your work;
   `/undo all` stops there. A change whose restore fails also stays.
 - The same limits as in memory: at most 50 entries, at most 1 MiB per file (larger files
