@@ -31,7 +31,7 @@ pub(crate) use checkpoint_store::take_deferred_warnings;
 pub(crate) use checkpoint_store::warn_user;
 pub use checkpoint_store::{purge_checkpoints, purge_workspace_checkpoints, sweep_orphans};
 use checkpoint_store::{CheckpointStore, Fingerprint};
-use git_visible::{git_visible, GitVisible, Visibility};
+use git_visible::{fold_case, git_visible, GitVisible, Visibility};
 // Public for crates that run commands of their own (agentkit_work).
 pub use shells::lifeline::{spawn_tied, Lifeline};
 use shells::BackgroundShells;
@@ -356,8 +356,69 @@ pub struct Checkpoint {
     pub(crate) nachher: Option<Fingerprint>,
 }
 
-/// Approve-Callback für `run_shell`: bekommt den Befehl, gibt `true` zum Ausführen.
+/// Approval callback for `run_shell`: gets the command, returns `true` to run
+/// it. Other tools ask with a command of their own (`web_fetch <url>`); which
+/// tool asks tells [`ApprovalRequest::for_command`], never the command itself.
+/// Whoever calls the callback does so through [`ApprovalRequest::ask`].
 pub type ApproveFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// Which tool an approval is for, and what it is about to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalRequest {
+    /// The asking tool: `run_shell`, `shell_start` or `web_fetch`; also
+    /// `mcp_server` (starting a server again) and `work_check` (the check
+    /// command of a work item).
+    pub tool: &'static str,
+    /// What the tool acts on: the command, or the URL as it is fetched.
+    pub text: String,
+}
+
+thread_local! {
+    /// The running approval: its command and its request.
+    static APPROVAL_REQUEST: std::cell::RefCell<Option<(String, ApprovalRequest)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+impl ApprovalRequest {
+    pub fn new(tool: &'static str, text: &str) -> Self {
+        ApprovalRequest {
+            tool,
+            text: text.to_string(),
+        }
+    }
+
+    /// The request an [`ApproveFn`] is asked about with `command`; `None`
+    /// when nobody named the tool behind exactly this command. A callback
+    /// that asks about something else on its own thus never gets the request
+    /// it runs for.
+    ///
+    /// Kept beside the callback instead of in its signature, so it also gets
+    /// through callbacks that wrap another one. Bound to the calling thread:
+    /// a callback that asks on another thread reads it before it hands over.
+    pub fn for_command(command: &str) -> Option<ApprovalRequest> {
+        APPROVAL_REQUEST.with(|r| {
+            r.borrow()
+                .as_ref()
+                .filter(|(asked, _)| asked == command)
+                .map(|(_, request)| request.clone())
+        })
+    }
+
+    /// Calls `approve` with `command` as the question about this request.
+    /// May be nested: the outer request is back when this one is answered.
+    pub fn ask(self, approve: &ApproveFn, command: &str) -> bool {
+        /// Puts the outer request back, also when the callback panics.
+        struct Restore(Option<(String, ApprovalRequest)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                APPROVAL_REQUEST.with(|r| *r.borrow_mut() = self.0.take());
+            }
+        }
+        let request = Some((command.to_string(), self));
+        let _outer = Restore(APPROVAL_REQUEST.with(|r| r.replace(request)));
+        approve(command)
+    }
+}
 
 /// Leitplanken für `run_shell` — aus dem Frontmatter der Projekt-Instruktionen
 /// (`AGENTS.md`, siehe [`crate::load_project_instructions`]).
@@ -836,12 +897,16 @@ impl CodingTools {
             return None;
         }
         let cmd = command.replace('\\', "/");
-        // Pfad-artige Tokens einsammeln (auch aus Anführungszeichen heraus).
+        // Collect path-like tokens (also from inside quotes). Each counts with
+        // and without its leading `./`, `../` or `/`: only the full spelling
+        // names an absolute path and appears after a redirection, only the
+        // short one is right after a `cd` into a subdirectory.
         let kandidaten: Vec<String> = cmd
             .split(|c: char| c.is_whitespace() || "'\"()<>|;,".contains(c))
             .filter(|t| t.contains('/') || t.contains('.'))
-            .map(|t| t.trim_matches(|c| c == '.' || c == '/').to_string())
+            .map(|t| t.trim_end_matches(['.', '/']))
             .filter(|t| !t.is_empty())
+            .flat_map(|t| [t.trim_start_matches(['.', '/']).to_string(), t.to_string()])
             .collect();
         for kandidat in kandidaten {
             if self.ist_geschuetzt(&kandidat).is_none() {
@@ -852,6 +917,8 @@ impl CodingTools {
             if !self.safe(&kandidat).map(|p| p.exists()).unwrap_or(false) {
                 continue;
             }
+            // Quotes around the target do not change it: `> "./work.lock"`.
+            let plain = cmd.replace(['"', '\''], "");
             let quoted = regex_lite_escape(&kandidat);
             // 1) Umleitung/Kopie/In-Place-Edit MIT diesem Pfad als Ziel.
             let ziel_marker = [
@@ -862,10 +929,16 @@ impl CodingTools {
                 format!("tee {quoted}"),
                 format!("tee -a {quoted}"),
             ];
-            if ziel_marker.iter().any(|m| cmd.contains(m.as_str())) {
+            if ziel_marker.iter().any(|m| plain.contains(m.as_str())) {
                 return Some(kandidat);
             }
-            if (cmd.contains("sed -i") || cmd.contains("cp ") || cmd.contains("mv "))
+            // An absolute path that `cp` only reads from is no target.
+            let copies_from = Path::new(&kandidat).has_root()
+                && !cmd.contains("sed -i")
+                && !cmd.contains("mv ")
+                && !ends_a_command(&plain, &kandidat);
+            if !copies_from
+                && (cmd.contains("sed -i") || cmd.contains("cp ") || cmd.contains("mv "))
                 && cmd.contains(&kandidat)
                 && cmd.rfind(&kandidat) > cmd.find("sed -i").or(cmd.find("cp ")).or(cmd.find("mv "))
             {
@@ -892,22 +965,53 @@ impl CodingTools {
         None
     }
 
-    /// Ist dieser Pfad gesperrt? Vergleich auf dem workspace-relativen Pfad mit
-    /// `/` als Trenner, damit dieselben Muster unter Windows und Linux passen.
+    /// Is this path protected? Compared on the workspace-relative path with `/`
+    /// as separator, so the same patterns fit on Windows and Linux. The path is
+    /// normalised like in [`Self::safe`] first, because the model's spelling
+    /// (`sub/../work.jsonl`, an absolute path) does not change which file it
+    /// writes; nor does the case where the file system ignores it. An existing
+    /// file also counts under its real path, because a write follows links.
     ///
-    /// Gematcht wird mit [`glob_match`] — derselbe Matcher, den `glob_files`
-    /// benutzt. Ein Muster ohne `/` gilt zusätzlich für den bloßen Dateinamen,
-    /// sonst müsste man `**/test_*.py` schreiben, wo `test_*.py` gemeint ist.
+    /// Matched with [`glob_match`], the matcher of `glob_files`. A pattern
+    /// without `/` also applies to the bare file name; otherwise one would have
+    /// to write `**/test_*.py` where `test_*.py` is meant. A pattern that leaves
+    /// the workspace (absolute or `../`) is resolved like the path.
     fn ist_geschuetzt(&self, path: &str) -> Option<String> {
         if self.protected.is_empty() {
             return None;
         }
-        let rel = path.replace('\\', "/");
-        let rel = rel.trim_start_matches("./");
-        let name = rel.rsplit('/').next().unwrap_or(rel);
+        let ws = &self.inner.workspace;
+        // `\` separates only on Windows; elsewhere it is part of a name.
+        let text = |p: &Path| {
+            let text = p.to_string_lossy();
+            fold_case(&if cfg!(windows) {
+                text.replace('\\', "/")
+            } else {
+                text.into_owned()
+            })
+        };
+        let written = normalize(&ws.join(path));
+        let real = kanonisch(&written);
+        let targets = [Some(written), real].into_iter().flatten().map(|target| {
+            let rel = target.strip_prefix(ws).map_or_else(|_| text(&target), text);
+            (
+                without_windows_aliases(&rel),
+                without_windows_aliases(&text(&target)),
+            )
+        });
+        let targets: Vec<(String, String)> = targets.collect();
         self.protected
             .iter()
-            .find(|m| glob_match(m, rel) || (!m.contains('/') && glob_match(m, name)))
+            .find(|pattern| {
+                let m = fold_case(pattern);
+                let full_pattern = text(&normalize(&ws.join(pattern)));
+                targets.iter().any(|(rel, full)| {
+                    let name = rel.rsplit('/').next().unwrap_or(rel);
+                    glob_match(&m, rel)
+                        || (!m.contains('/') && glob_match(&m, name))
+                        || glob_match(&full_pattern, full)
+                })
+            })
             .cloned()
     }
 
@@ -1835,8 +1939,8 @@ impl CodingTools {
 
     /// Guardrails, protected paths and the approval callback for a shell
     /// command. `Some(text)` = refused, `text` is the soft tool result.
-    /// Shared by `run_shell` and `shell_start`.
-    fn shell_vorpruefung(&self, command: &str) -> Option<String> {
+    /// Shared by `run_shell` and `shell_start`; `tool` is the one that asks.
+    fn shell_vorpruefung(&self, tool: &'static str, command: &str) -> Option<String> {
         // Guardrails BEFORE the approval callback: `-y` lives in the callback,
         // and a block it could lift would be no block. The refusal is a soft
         // result, like a refusal by the human: the model should correct itself,
@@ -1860,7 +1964,7 @@ Verhalten herstellt."
         }
         if self.inner.approval
             && !self.guardrails.erlaubt(command)
-            && !(self.inner.approve)(command)
+            && !ApprovalRequest::new(tool, command).ask(&self.inner.approve, command)
         {
             return Some("ABGELEHNT vom Benutzer.".to_string());
         }
@@ -1882,7 +1986,7 @@ Verhalten herstellt."
     }
 
     pub fn run_shell(&self, command: &str) -> Result<String, String> {
-        if let Some(refused) = self.shell_vorpruefung(command) {
+        if let Some(refused) = self.shell_vorpruefung("run_shell", command) {
             return Ok(refused);
         }
         let mut cmd = shell_command(command);
@@ -3054,6 +3158,40 @@ einen git-Befehl über run_shell (z. B. 'git config …')."
     )
 }
 
+/// Windows opens `name.`, `name ` and `name::$DATA` as `name`. `path` uses `/`;
+/// the drive (`C:`) stays. Elsewhere these are names of their own.
+fn without_windows_aliases(path: &str) -> String {
+    if !cfg!(windows) {
+        return path.to_string();
+    }
+    let plain = |(i, part): (usize, &str)| {
+        let is_drive = i == 0 && part.len() == 2 && part.ends_with(':');
+        let name = if is_drive {
+            part
+        } else {
+            part.split(':').next().unwrap_or(part)
+        };
+        name.trim_end_matches(['.', ' ']).to_string()
+    };
+    let parts: Vec<String> = path.split('/').enumerate().map(plain).collect();
+    parts.join("/")
+}
+
+/// Is `word` the last argument of a command in `script`, like the destination
+/// of `cp`?
+fn ends_a_command(script: &str, word: &str) -> bool {
+    script.match_indices(word).any(|(i, _)| {
+        let rest = script[i + word.len()..].trim_start_matches(['/', '.']);
+        let own_word =
+            rest.is_empty() || rest.starts_with(|c: char| c.is_whitespace() || ";|&)".contains(c));
+        let line = rest.split([';', '|', '&', ')', '\n']).next().unwrap_or("");
+        own_word
+            && (line.trim().is_empty()
+                || line.trim_start().starts_with('>')
+                || line.trim_start().starts_with("2>"))
+    })
+}
+
 /// Minimales Escaping für die Marker-Suche: Wir bauen keine Regex, sondern
 /// suchen Teilzeichenketten — es gibt also nichts zu escapen. Die Funktion
 /// existiert als benannte Stelle, falls das je auf echte Muster umgestellt wird.
@@ -3554,6 +3692,148 @@ mod tests {
             "das Kindeskind lief nach dem Abbruch weiter"
         );
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The spelling of a path does not decide whether it is protected: every
+    /// one of these reaches the same protected file.
+    #[test]
+    fn protected_paths_match_every_spelling_of_the_file() {
+        let dir = temp_ws("protect_spelling");
+        std::fs::create_dir_all(dir.join("sub")).unwrap();
+        for name in ["work.jsonl", "work.lock", "sub/keep.txt"] {
+            std::fs::write(dir.join(name), "old").unwrap();
+        }
+        let ct = CodingTools::new(dir.to_str().unwrap(), false).with_protected_paths(
+            ["work.jsonl", "work.lock", "work.control", "sub/keep.txt"]
+                .map(String::from)
+                .to_vec(),
+        );
+        let absolute = ct.inner.workspace.join("sub").join("keep.txt");
+        let mut spellings = vec![
+            "sub/../work.jsonl",
+            "./work.lock",
+            ".//work.lock/.",
+            "sub/./keep.txt",
+            "sub/../sub/keep.txt",
+            absolute.to_str().unwrap(),
+        ];
+        // The file system decides, not the platform.
+        if dir.join("WORK.JSONL").exists() {
+            spellings.extend(["WORK.JSONL", "Sub/Keep.TXT"]);
+        }
+        if cfg!(windows) {
+            spellings.extend(["work.jsonl.", "work.jsonl::$DATA", "sub\\keep.txt "]);
+        }
+        for path in spellings {
+            assert!(ct.ist_geschuetzt(path).is_some(), "{path}");
+            let edited = ct.edit_file(path, "old", "new").unwrap();
+            assert!(edited.starts_with("ERROR:"), "{path}: {edited}");
+            // `x/.` does not open a file on every system; no write is enough.
+            let written = ct.write_file(path, "new");
+            assert!(
+                written.map_or(true, |w| w.starts_with("ERROR:")),
+                "{path} was written"
+            );
+            let shell = path.replace('\\', "/");
+            let shell = shell.trim_end_matches("/.");
+            // The shell check splits at these, a temp folder may contain them.
+            if shell.contains([' ', '(', ')', ',', ';', '\'']) {
+                continue;
+            }
+            for command in [
+                format!("echo new > {shell}"),
+                format!("echo new > \"{shell}\""),
+                format!("cp other.txt '{shell}'"),
+            ] {
+                assert!(
+                    ct.shell_schreibt_geschuetztes(&command).is_some(),
+                    "shell: {command}"
+                );
+            }
+        }
+        assert!(ct.ist_geschuetzt("work.control/.").is_some());
+        // A detour through a protected folder is not a hit by itself.
+        assert_eq!(ct.ist_geschuetzt("work.control/../src/main.rs"), None);
+        assert_eq!(ct.ist_geschuetzt("sub/other.txt"), None);
+        for name in ["work.jsonl", "work.lock", "sub/keep.txt"] {
+            assert_eq!(std::fs::read_to_string(dir.join(name)).unwrap(), "old");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A write follows a link, so the link is as protected as its target.
+    #[test]
+    fn a_link_to_a_protected_file_is_protected() {
+        let dir = temp_ws("protect_link");
+        std::fs::write(dir.join("work.jsonl"), "old").unwrap();
+        #[cfg(unix)]
+        let linked = std::os::unix::fs::symlink("work.jsonl", dir.join("alias"));
+        #[cfg(windows)]
+        let linked = std::os::windows::fs::symlink_file("work.jsonl", dir.join("alias"));
+        if cfg!(windows) && linked.is_err() {
+            return; // Windows allows links only with a special right.
+        }
+        linked.unwrap();
+        let ct = CodingTools::new(dir.to_str().unwrap(), false)
+            .with_protected_paths(vec!["work.jsonl".to_string()]);
+        for result in [
+            ct.write_file("alias", "new").unwrap(),
+            ct.edit_file("alias", "old", "new").unwrap(),
+        ] {
+            assert!(result.starts_with("ERROR:"), "{result}");
+        }
+        assert!(ct.shell_schreibt_geschuetztes("echo x > ./alias").is_some());
+        assert_eq!(
+            std::fs::read_to_string(dir.join("work.jsonl")).unwrap(),
+            "old"
+        );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// On Unix `..\keep.txt` is one file name, not a way out of the folder.
+    #[cfg(unix)]
+    #[test]
+    fn a_backslash_is_no_separator_on_unix() {
+        let ct = CodingTools::new(temp_ws("protect_backslash").to_str().unwrap(), false)
+            .with_protected_paths(vec!["tests/**".to_string()]);
+        assert!(ct.ist_geschuetzt("tests/..\\keep.txt").is_some());
+        assert_eq!(ct.ist_geschuetzt("src/..\\tests/x"), None);
+    }
+
+    /// Copying from a protected file by its absolute path stays allowed.
+    #[test]
+    fn an_absolute_copy_source_is_no_write_target() {
+        let dir = temp_ws("protect_copy");
+        std::fs::create_dir_all(dir.join("tests")).unwrap();
+        std::fs::write(dir.join("tests/fixture.txt"), "old").unwrap();
+        let ct = CodingTools::new(dir.to_str().unwrap(), false)
+            .with_protected_paths(vec!["tests/**".to_string()]);
+        let ws = ct.inner.workspace.to_string_lossy().replace('\\', "/");
+        if ws.contains([' ', '(', ')', ',', ';', '\'']) {
+            return; // The heuristic splits such a path.
+        }
+        let refused = |command: String| ct.shell_schreibt_geschuetztes(&command).is_some();
+        assert!(!refused(format!("cp {ws}/tests/fixture.txt scratch.txt")));
+        assert!(!refused(format!(
+            "cp \"{ws}/tests/fixture.txt\" scratch.txt && echo ok"
+        )));
+        assert!(refused(format!("cp scratch.txt {ws}/tests/fixture.txt")));
+        assert!(refused(format!("cp a.txt {ws}/tests/fixture.txt; ls")));
+        assert!(refused(format!("mv {ws}/tests/fixture.txt scratch.txt")));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A pattern may name a file outside the workspace, in an added directory.
+    #[test]
+    fn protected_patterns_reach_added_directories() {
+        let ct = CodingTools::new(temp_ws("protect_outside").to_str().unwrap(), false)
+            .with_protected_paths(vec!["../neighbour/**".to_string(), "**/x.lock".to_string()]);
+        assert!(ct.ist_geschuetzt("../neighbour/a.txt").is_some());
+        assert!(ct.ist_geschuetzt("../other/../neighbour/a.txt").is_some());
+        let absolute = normalize(&ct.inner.workspace.join("../neighbour/a.txt"));
+        assert!(ct.ist_geschuetzt(absolute.to_str().unwrap()).is_some());
+        assert!(ct.ist_geschuetzt("../other/x.lock").is_some());
+        assert_eq!(ct.ist_geschuetzt("../other/a.txt"), None);
     }
 
     /// A grandchild whose parent already exited is off the chain `taskkill /T`

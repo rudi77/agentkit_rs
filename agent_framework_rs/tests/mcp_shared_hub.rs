@@ -9,8 +9,8 @@ use std::sync::{Arc, Once};
 use agentkit::llm::Chunk;
 use agentkit::testing::FakeLlm;
 use agentkit::{
-    build_coding_agent, Agent, ApproveFn, CodingAgentConfig, ExtraToolCtx, ExtraTools, MCPClient,
-    McpHub, McpServerSpec, Strategy, ToolRegistry,
+    build_coding_agent, Agent, ApprovalRequest, ApproveFn, CodingAgentConfig, ExtraToolCtx,
+    ExtraTools, MCPClient, McpHub, McpServerSpec, Strategy, ToolRegistry,
 };
 use serde_json::json;
 
@@ -106,7 +106,9 @@ fn session(hub: &Arc<McpHub>, approve: ApproveFn, extra_tools: Option<ExtraTools
 fn approval(yes: bool) -> (ApproveFn, Arc<AtomicU32>) {
     let asked = Arc::new(AtomicU32::new(0));
     let count = asked.clone();
-    let approve: ApproveFn = Arc::new(move |_: &str| {
+    let approve: ApproveFn = Arc::new(move |line: &str| {
+        let request = ApprovalRequest::for_command(line).unwrap();
+        assert_eq!(request.tool, "mcp_server");
         count.fetch_add(1, Ordering::SeqCst);
         yes
     });

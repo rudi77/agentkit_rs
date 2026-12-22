@@ -87,7 +87,7 @@ fn key(path: &Path, root: &Path) -> String {
 
 /// Lowercase only where the file system usually ignores case (see
 /// [`GitVisible`]).
-fn fold_case(path: &str) -> String {
+pub(super) fn fold_case(path: &str) -> String {
     if cfg!(any(windows, target_os = "macos")) {
         path.to_lowercase()
     } else {
