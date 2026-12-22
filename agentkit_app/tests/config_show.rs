@@ -91,7 +91,18 @@ fn config_show_and_a_headless_run_give_the_same_verdict() {
         let text = String::from_utf8_lossy(&o.stdout) + String::from_utf8_lossy(&o.stderr);
         assert!(text.contains(case.shown), "{what}: {text}");
 
-        // The same environment for a run. The used up budget ends an accepted
+        // The same environment for a headless one-shot. The missing file ends an
+        // accepted one before any request.
+        let o = agentkit(&["-p", "hi", "-f", "missing.txt"]);
+        let shown = if case.code == 3 {
+            case.shown
+        } else {
+            "missing.txt"
+        };
+        assert_eq!(o.status.code(), Some(3), "{what}: {}", stderr(&o));
+        assert!(stderr(&o).contains(shown), "{what}: {}", stderr(&o));
+
+        // And for a work run. The used up budget ends an accepted
         // one before any request.
         #[cfg(feature = "work")]
         {

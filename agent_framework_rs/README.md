@@ -1152,18 +1152,18 @@ Slash commands in the session: `/help /clear /reset /plan /tools /skills /agents
 /sessions /rewind /fork /mcp /exit`, plus own commands as `/NAME args` (see "Eigene Befehle").
 `Ctrl-C` bricht die laufende Aufgabe kooperativ ab (zweimal = beenden).
 
-**Konfiguration** (`agentkit config init|path|show|trust`, siehe [`src/config.rs`](src/config.rs)):
-die Zugangsdaten stehen in `~/.agentkit/config.json` (Windows: `%USERPROFILE%\.agentkit\`),
-damit die installierte Executable überall läuft — nicht nur im Projektverzeichnis. Sie ist
-die unterste Ebene einer Kette, jede darüber gewinnt:
+**Configuration** (`agentkit config init|path|show|trust`, see [`src/config.rs`](src/config.rs)):
+the credentials are in `~/.agentkit/config.json` (Windows: `%USERPROFILE%\.agentkit\`), so that the
+installed executable works everywhere, not only in the project directory. This file is the lowest
+level of a chain; every level above it wins:
 
 ```text
-echte Umgebungsvariable  >  .env im Arbeitsverzeichnis  >  ~/.agentkit/config.json
+real environment variable  >  .env in the working directory  >  ~/.agentkit/config.json
 ```
 
-Alle drei speisen dieselben Variablen (`AZURE_OPENAI_*` / `OPENAI_API_KEY` /
-`OPENAI_BASE_URL` / `ANTHROPIC_*`) — der Rest des Codes liest weiter nur die Umgebung. Platzhalter (`<…>`)
-in der Config gelten als *nicht gesetzt*. With a fresh template, an interactive session therefore
+All three set the same variables (`AZURE_OPENAI_*` / `OPENAI_API_KEY` / `OPENAI_BASE_URL` /
+`ANTHROPIC_*`); the rest of the code reads only the environment. Placeholders (`<…>`) in the config
+count as *not set*. With a fresh template, an interactive session therefore
 runs in demo mode, and a headless run (`-p`, a pipe, `--format json`, …) ends with exit 3.
 
 Zwei Ausnahmen bei der `.env`, weil sie zum Projekt gehört (auch zu einem fremden, frisch

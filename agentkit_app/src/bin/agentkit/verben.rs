@@ -451,7 +451,7 @@ pub(super) fn run_checkpoints_cmd(rest: &[String]) -> std::io::Result<()> {
 ///
 /// `show` (Default) zeigt, welche Variablen die aktuelle Umgebung liefert — Keys
 /// maskiert, damit die Ausgabe in einen Bug-Report kopiert werden kann. Exit 3
-/// exactly when `agentkit work run` would refuse the provider.
+/// exactly when a headless run would refuse the provider.
 pub(super) fn run_config_cmd(sub: Option<&str>) -> std::io::Result<()> {
     let path = config_path();
     match sub {

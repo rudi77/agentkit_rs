@@ -238,7 +238,8 @@ Check the output before sharing it.
   An empty variable counts as not set. Headless runs never fall back to demo: without any provider
   they end with exit 3 unless demo is chosen explicitly (`--demo`, or `demo` as the provider). These
   are `agentkit work run` and `work resume`, and a one-shot run with `-p`, `--each`, `--check`,
-  `--format json`, `-q` or `-o`, or whose stdin or stdout is not a terminal. A one-shot run at the
+  `--schema`, `--format json`, `--format stream-json`, `-q` or `-o`, or whose stdin or stdout is not
+  a terminal. A one-shot run at the
   terminal, the REPL, the TUI, `acp` and `mcp-serve` keep the fallback.
 - `azure` / `openai` / `anthropic`: erzwingt den jeweiligen Pfad (`openai` deckt auch lokale Server ab).
 - `openai/responses`: der OpenAI-Pfad (dieselben `OPENAI_*`-Werte), fest auf der Responses API —

@@ -43,6 +43,34 @@ fn headless_runs_without_a_provider_exit_3() {
     }
 }
 
+/// The provider of a configured model counts like `--provider`.
+#[test]
+fn an_unknown_provider_of_a_configured_model_exits_3() {
+    let config = r#"{"models": {"fast": {"provider": "opnai", "model": "m"}}}"#;
+    let dir = setup("headless_alias", config);
+    let o = command(&dir, None, &["--model", "fast", "-p", "hi"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
+    assert!(o.stdout.is_empty());
+    assert!(stderr(&o).contains("»opnai«"), "{}", stderr(&o));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A refused run leaves no figures of an earlier one behind.
+#[test]
+fn a_refused_run_removes_the_usage_file_of_an_earlier_run() {
+    let dir = setup("headless_usage", "{}");
+    let usage = dir.join("ws/usage.json");
+    std::fs::write(&usage, "{}").unwrap();
+    let o = command(&dir, None, &["-p", "hi", "--usage-file", "usage.json"])
+        .output()
+        .unwrap();
+    assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
+    assert!(!usage.exists());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn demo_chosen_explicitly_and_the_repl_still_run() {
     let cases: [(&[&str], &str); 3] = [

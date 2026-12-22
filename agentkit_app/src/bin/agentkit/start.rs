@@ -1,7 +1,7 @@
 //! Startschritte, die mehrere Einstiege teilen: argv → [`Args`] und das Öffnen
 //! des Wissensgraphen. Den Agenten bauen die Einstiege weiterhin selbst.
 
-use super::args::Args;
+use super::args::{exit_usage_error, Args};
 use super::aufbau::{apply_reasoning_effort, apply_wire_api, use_configured_model};
 use super::terminal::eprintln;
 
@@ -14,6 +14,12 @@ pub(super) fn args_aus_argv(argv: &[String], command: Option<&serde_json::Value>
     apply_reasoning_effort(&args);
     apply_wire_api(&args);
     use_configured_model(&mut args, &agentkit::configured_models());
+    // The entry of a configured model names its own provider: an unknown one is
+    // the same mistake as an unknown `--provider`.
+    match agentkit::demo::parse_provider(&args.provider) {
+        Ok(provider) => args.provider = provider,
+        Err(e) => exit_usage_error(&format!("models in config.json: {e}")),
+    }
     args
 }
 
