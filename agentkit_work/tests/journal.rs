@@ -1147,10 +1147,17 @@ fn random_events_replay_to_the_live_state_and_never_change_a_held_snapshot() {
             } else {
                 drop(state);
             }
-            if store.submit(event).is_err() {
+            // Checkpoints journal the live state, so replay alone could repeat
+            // a wrong one. Compare with the same event on an unshared copy.
+            let mut expected = before.clone();
+            if store.submit(event.clone()).is_ok() {
+                expected.apply(&event).unwrap();
+                expected.seq += 1;
+            } else {
                 rejected += 1;
-                assert_eq!(*store.snapshot(), before, "seed {seed}, step {at_ms}");
+                expected = before;
             }
+            assert_eq!(*store.snapshot(), expected, "seed {seed}, step {at_ms}");
             if pick(24, 20) == 0 {
                 store.checkpoint().unwrap();
             }

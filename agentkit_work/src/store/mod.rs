@@ -1,19 +1,19 @@
-//! Der Store: ein `RwLock<Arc<WorkState>>` plus ein serialisierender Schreiber
-//! — dasselbe Muster wie `agentkit_graph::store`, hier über einem [`WorkState`]
-//! statt einem `GraphIndex`.
+//! The store: a `RwLock<Arc<WorkState>>` plus one serializing writer, the same
+//! pattern as `agentkit_graph::store`, here over a [`WorkState`] instead of a
+//! `GraphIndex`.
 //!
 //! ```text
-//! Leser A ─┐                     ┌─ Arc<WorkState> (seq 41)
-//! Leser B ─┼─ state.read().clone()┤   unveränderlich, so lange gehalten wie nötig
-//! Leser C ─┘                     └─ …
+//! Reader A ─┐                     ┌─ Arc<WorkState> (seq 41)
+//! Reader B ─┼─ state.read().clone()┤   immutable, held as long as needed
+//! Reader C ─┘                     └─ …
 //!
 //! Writer ── writer.lock() ── spare state catches up ── apply() ── journal ── state.write() = Arc(42)
 //! ```
 //!
 //! The commit is synchronous: first `apply()` on a state no reader can see (if
-//! it fails, nothing happened), then the journal (durable), then the swap
-//! (visible). If any step fails, the old snapshot stays: no state is ever valid
-//! in memory but missing on disk.
+//! it fails, nothing happened), then the journal (written and flushed), then
+//! the swap (visible). If any step fails, the old snapshot stays: no state is
+//! ever valid in memory but missing from the journal.
 //!
 //! That private state is not a fresh clone per event (#401). The writer keeps
 //! the snapshot it replaced last, which is exactly one event behind, and
@@ -343,12 +343,12 @@ impl WorkStore {
     /// 1. Run `apply()` on a state no reader can see. If that fails (invalid
     ///    event, forbidden transition), nothing is written and the old state
     ///    stays exactly as it was.
-    /// 2. Append to the journal: from here on the event is durable.
+    /// 2. Append to the journal (write and flush, no `fsync`): from here on the
+    ///    event survives a crash of the process, but not a power loss.
     /// 3. Publish the new snapshot: from here on EVERY reader sees it.
     ///
-    /// Dünner Wrapper über [`WorkStore::submit_with`] für den (häufigeren)
-    /// Fall, dass das Ereignis schon fertig gebaut ist und keine ID aus dem
-    /// gerade gültigen Zustand vergeben werden muss.
+    /// Thin wrapper around [`WorkStore::submit_with`] for the more common case
+    /// that the event is already built and needs no ID from the current state.
     pub fn submit(&self, event: WorkEvent) -> Result<u64, WorkError> {
         self.submit_with(move |_state| Ok(event))
             .map(|(seq, _)| seq)
@@ -399,7 +399,7 @@ impl WorkStore {
         next: WorkState,
         event: WorkEvent,
     ) {
-        *self.state.write().expect("Work-State-Lock nicht poisoned") = Arc::new(next);
+        *self.state.write().expect("work state lock not poisoned") = Arc::new(next);
         writer.spare = Some((current, event));
     }
 

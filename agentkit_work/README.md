@@ -1692,9 +1692,12 @@ runs on Windows x86-64 with Rust 1.100.1, before #401.
 At 1,000 items the median clone exceeded half the median submit time in every
 run. Since #401 `submit` no longer clones per event. The writer keeps the
 snapshot it replaced last, applies the one event that snapshot is missing, and
-then applies the new event to it. The two states take turns, so a commit costs
-the same at any number of items. Median submit times of five runs each, old and
-new alternating on a busy machine, with the full range in parentheses:
+then applies the new event to it. The two states take turns. An event that
+touches single records, such as the measured heartbeat, therefore costs about
+the same at any number of items. An event that scans all items, such as
+canceling a run, still grows with their number, and its scan now runs twice:
+once per state. Median submit times of five runs each, old and new alternating
+on a busy machine, with the full range in parentheses:
 
 | Items | Submit before #401 (µs) | Submit since #401 (µs) |
 |---:|---:|---:|
@@ -1703,12 +1706,13 @@ new alternating on a busy machine, with the full range in parentheses:
 | 1,000 | 394.6 (295.1–477.2) | 5.1 (5.0–6.8) |
 
 The last column of the benchmark now relates a full clone to a submit without
-one, so it exceeds 100%. A full clone remains in three cases: the first commit
-after opening, the commit after a rejected event or a failed journal write, and
-a commit whose spare state a reader still holds. Shared map entries (`Arc`
-values) were the alternative. They would still copy every key and map node per
-event and would change the public field types of `WorkState`. The price of the
-chosen way is a second copy of the state in memory.
+one. It was 50.7–71.0% at 10 items and exceeds 100% from 100 items on. A full
+clone remains in three cases: the first commit after opening, the commit after
+a rejected event or a failed journal write, and a commit whose spare state a
+reader still holds. Shared map entries (`Arc` values) were the alternative.
+They would still copy every key and map node per event and would change the
+public field types of `WorkState`. The price of the chosen way is a second copy
+of the state in memory.
 
 ## Measuring checkpoint growth (#320)
 
