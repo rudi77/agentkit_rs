@@ -110,6 +110,11 @@ Dazu von Hand:
   ist verbunden, `weg` nicht (`os error 2` oder `3`), und der neue Versuch meldet
   die restlichen Versuche. Ohne `--mcp-config` zeigt `/mcp` die Server aus
   `~/.agentkit/.mcp.json`.
+- **MCP-Selbststart (#484):** in einem Wegwerf-`AGENTKIT_HOME` ein Eintrag
+  `agentkit` mit `["mcp-serve", "--demo"]`, also ohne `--no-mcp`, dann `/mcp` im
+  REPL. Der Server ist verbunden, die Prozesszahl wächst nicht weiter, und nach
+  `/exit` ist keiner übrig. `agentkit_app/tests/mcp_self_start.rs` prüft dasselbe
+  in der CI; von Hand nur, wenn sich dort etwas geändert hat.
 - **„program not found“** bei einem Server, der nur mit Namen eingetragen ist,
   heißt: der Starter liegt nicht im `PATH` dieser Shell. Die
   Shell des Tests kann einen anderen `PATH` haben als das Terminal des Nutzers;
@@ -166,6 +171,7 @@ gehört in den Bericht (Abschnitt 6, „Eigener Zustand“).
 | Eigener Befehl | `~/.agentkit/commands/NAME.md` anlegen, im REPL `/NAME text` | Prompt läuft, `$ARGUMENTS` ist ersetzt |
 | `/undo` über Sitzungen | Wegwerf-Home mit `"persist_undo": true`; im REPL mit `--session FILE` eine Datei ändern lassen, neu starten, `/undo`; noch einmal ändern, `checkpoints purge` | alter Inhalt zurück; `purge` leert `AGENTKIT_HOME/checkpoints` für den Workspace. Einmal-Aufrufe legen nichts ab |
 | `--sandbox` (Linux/WSL) | `run_shell` soll außerhalb des Workspace schreiben | Schreiben scheitert, im Workspace gelingt es |
+| `--sandbox-no-tcp` (Linux ab 6.7/WSL) | `run_shell` soll einen lokalen TCP-Port erreichen; Gegenprobe nur mit `--sandbox` | „Permission denied“; die Gegenprobe verbindet. Anderswo Exit 3 beim Start |
 | `work` | Projekt mit `--items` anlegen, `work run`; aus einem zweiten Terminal `pause`, dann `resume`; ein offenes Item mit `edit-item` ändern, eines mit `delete-item` löschen | Lauf hält an und setzt fort; der neue Text gilt, das gelöschte Item läuft nicht |
 
 Fundstellen nachprüfen: Die zitierte Stelle in den Abschnittsdateien unter
@@ -180,9 +186,12 @@ als solche kennzeichnen.
   dazwischen überschreibt ihn (`${PIPESTATUS[0]}` verwenden). Exit 101 hinter
   `| head` ist kein Befund: `head` hat die Pipe geschlossen. In eine Datei
   schreiben und die kürzen.
-- **MCP-Rekursion:** `agentkit mcp-serve` nie ohne `--no-mcp` in die `.mcp.json`
-  desselben `AGENTKIT_HOME` eintragen; jeder Server startet sonst den nächsten.
-  Kennzeichen: „MCP-Timeout … 'initialize'“ und schnell wachsende Prozesszahl.
+- **MCP-Rekursion:** Seit #484 startet ein `agentkit mcp-serve`, das in der
+  `.mcp.json` des eigenen `AGENTKIT_HOME` steht, höchstens eine Kopie; die meldet
+  ihren eigenen Eintrag als nicht verbunden. Eine schnell wachsende Prozesszahl
+  ist damit ein Fehler des Kandidaten. Bei Binaries bis v0.34.0-rc.3 und hinter
+  einem Starter, der die Umgebung nicht weitergibt (Container), gehört weiterhin
+  `--no-mcp` in den Eintrag.
   Eindämmen: die Test-Exe umbenennen, dann die eigenen Prozesse per PID beenden.
 - **Echte Konsole:** TUI und `graph doctor --repair` brauchen eine; ohne sie
   wartet die TUI endlos. Unter Linux hilft `script -qfec`, unter Windows eine
