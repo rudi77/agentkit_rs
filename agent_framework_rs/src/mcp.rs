@@ -1445,6 +1445,24 @@ fn shadow_warnings(user: &[McpServerSpec], project: &[McpServerSpec]) -> Vec<Str
         .collect()
 }
 
+/// One warning per configured header that a URL server never gets, because
+/// the transport sets it itself. The value is not shown.
+#[cfg(feature = "mcp-http")]
+fn session_header_warnings(specs: &[McpServerSpec]) -> Vec<String> {
+    specs
+        .iter()
+        .filter(|s| s.url().is_some())
+        .flat_map(|s| s.env.iter().map(move |(header, _)| (&s.name, header)))
+        .filter(|(_, header)| crate::mcp_http::is_session_header(header))
+        .map(|(server, header)| {
+            format!(
+                "MCP '{server}': the configured header '{header}' is not sent, \
+                 the transport sets it for each session"
+            )
+        })
+        .collect()
+}
+
 /// Welche Einträge der `tools`-Allowlist der Server gar nicht anbietet (= Tippfehler).
 /// Reine Funktion, damit beide Fälle ohne laufenden Server-Prozess testbar sind:
 /// `verbunden == false` liefert IMMER eine leere Liste, weil ein nicht gestarteter
@@ -1893,10 +1911,11 @@ impl McpServer {
 #[derive(Default)]
 pub struct McpHub {
     pub servers: Vec<McpServer>,
-    /// Fertige Warnzeilen zu benutzerweiten Servern, die die Projekt-Ebene unter
-    /// demselben Namen mit einem ANDEREN Kommando ersetzt hat (siehe
-    /// [`shadow_warnings`]). Der Hub trägt sie nur; ausgeben muss sie das
-    /// Frontend — wie bei allen anderen Meldungen hier auch.
+    /// Finished warning lines about the configuration: user-wide servers that
+    /// the project level replaced under the same name with a DIFFERENT command
+    /// (see [`shadow_warnings`]), and configured headers that the HTTP
+    /// transport sets itself. The hub only carries them; the frontend prints
+    /// them, like every other message here.
     pub shadow_warnings: Vec<String>,
     /// Siehe [`McpHub::on_tool_result`].
     result_listener: Mutex<Option<ToolResultListener>>,
@@ -2086,8 +2105,11 @@ impl McpHub {
                 .unwrap_or_default())
         };
         let (user_specs, project_specs) = (load(&user_path)?, load(&project_path)?);
-        let warnungen = shadow_warnings(&user_specs, &project_specs);
+        #[cfg_attr(not(feature = "mcp-http"), allow(unused_mut))]
+        let mut warnungen = shadow_warnings(&user_specs, &project_specs);
         let specs = merge_specs(user_specs, project_specs);
+        #[cfg(feature = "mcp-http")]
+        warnungen.extend(session_header_warnings(&specs));
         if specs.is_empty() {
             return Ok(McpHub::empty());
         }
@@ -3930,6 +3952,33 @@ done"#;
         let err = client.link.call_tool("end", json!({}), None).unwrap_err();
         assert!(err.starts_with("MCP server 'http://127.0.0.1:"), "{err}");
         assert!(!err.contains("secret") && !err.contains("/mcp"), "{err}");
+    }
+
+    /// A configured header the transport sets itself: the config loads, and
+    /// one warning names server and header, not the value.
+    #[cfg(feature = "mcp-http")]
+    #[test]
+    fn configured_session_header_loads_with_a_warning() {
+        let path =
+            std::env::temp_dir().join(format!("agentkit_mcp_header_{}.json", std::process::id()));
+        std::fs::write(
+            &path,
+            r#"{"mcpServers": {"hosted": {"url": "https://example.com/mcp",
+                "headers": {"mcp-session-ID": "stale", "Authorization": "Bearer t"}}}}"#,
+        )
+        .unwrap();
+        // Enables no server, so nothing connects.
+        let hub = McpHub::from_config(".", path.to_str(), &["none".to_string()], false);
+        let _ = std::fs::remove_file(&path);
+        let warnings: Vec<String> = hub
+            .unwrap()
+            .shadow_warnings
+            .into_iter()
+            .filter(|w| w.starts_with("MCP 'hosted': the configured header"))
+            .collect();
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        assert!(warnings[0].contains("'mcp-session-ID'"), "{warnings:?}");
+        assert!(!warnings[0].contains("stale"), "{warnings:?}");
     }
 
     /// The shadow warning names a URL server without its query string (token).
