@@ -873,8 +873,8 @@ sonst:
   the command `web_fetch <url>` (shell separators and `$<>` percent-encoded, so the approval
   path sees one command with the program `web_fetch`; a callback learns the asking tool and the
   plain URL from `ApprovalRequest::for_command`, which ACP uses to show a fetch instead of a
-  shell command; a shell program of the same name has the rule name `shell:web_fetch`, so
-  allowing one never allows the other), and is declared destructive, so
+  shell command; a shell program of the same name has the rule name `shell:web_fetch`, also in
+  the guardrail `allow`, so allowing one never allows the other), and is declared destructive, so
   `--dry-run` blocks it and read-only roles do not get it. SSRF guard: a custom ureq resolver
   drops every non-public address (loopback, private, link-local incl. cloud metadata, CGN,
   multicast, documentation and benchmark nets, IPv6 outside `2000::/3`, `2001::/23`,

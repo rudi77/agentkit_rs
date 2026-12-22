@@ -1182,7 +1182,8 @@ bindet.
   for it never covers a shell command that starts with `web_fetch`, nor the reverse; `-y`,
   `allow: ["web_fetch"]` in `config.json` or in the project
   instructions skip the question, `deny: ["web_fetch"]` there blocks it even with `-y`), and
-  `--dry-run` blocks it. Addresses in local or private networks (loopback, `10.x`,
+  `--dry-run` blocks it. Each `allow` rule holds for one of the two: `web_fetch` for this tool,
+  `shell:web_fetch` for a shell program of that name; `deny: ["web_fetch"]` blocks both. Addresses in local or private networks (loopback, `10.x`,
   `192.168.x`, `169.254.x` with cloud metadata services, IPv6 outside global unicast, and IPv4
   addresses hidden in IPv6 forms) are refused, also when a host name resolves there. Redirects
   are followed only on the approved host (at most 5); a redirect to another host is reported

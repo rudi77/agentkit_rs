@@ -904,6 +904,22 @@ mod tests {
     }
 
     #[test]
+    fn a_guardrail_for_the_shell_program_does_not_allow_the_fetch() {
+        let ws = std::env::temp_dir().join(format!("agentkit-web-name-{}", std::process::id()));
+        let approve: super::super::ApproveFn = Arc::new(|_: &str| false);
+        let tools = CodingTools::with_approve(ws.to_str().unwrap(), true, approve, 10)
+            .with_web_fetch(true)
+            .with_guardrails(super::super::Guardrails {
+                deny: vec![],
+                allow: vec!["shell:web_fetch".to_string()],
+            });
+        let out = tools.web_fetch("http://127.0.0.1:9/").unwrap();
+        // Asked and refused: the fetch never starts.
+        assert!(!out.contains("no public address"), "{out}");
+        let _ = std::fs::remove_dir_all(ws);
+    }
+
+    #[test]
     fn a_blocked_fetch_is_a_soft_error() {
         let (addr, hits) = local_server();
         let ws = std::env::temp_dir().join(format!("agentkit-web-soft-{}", std::process::id()));

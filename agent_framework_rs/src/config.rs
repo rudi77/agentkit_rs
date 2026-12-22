@@ -576,15 +576,20 @@ pub fn shell_programm(command: &str) -> &str {
 /// `web_fetch <url>`. A shell program of that name becomes `shell:web_fetch`,
 /// so allowing one never allows the other.
 fn rule_name(command: &str, part: &str) -> String {
-    let program = shell_programm(part);
-    let other_tool = || {
-        crate::ApprovalRequest::for_command(command)
-            .is_some_and(|request| request.tool != "web_fetch")
-    };
-    if program == "web_fetch" && other_tool() {
-        return "shell:web_fetch".to_string();
+    match crate::ApprovalRequest::for_command(command) {
+        Some(request) => shell_programm(&rule_text(request.tool, part)).to_string(),
+        None => shell_programm(part).to_string(),
     }
-    program.to_string()
+}
+
+/// `part` as the approval rules read it when `tool` asks: a shell program
+/// named `web_fetch` becomes `shell:web_fetch` (see [`rule_name`]).
+pub(crate) fn rule_text<'a>(tool: &str, part: &'a str) -> std::borrow::Cow<'a, str> {
+    if tool != "web_fetch" && shell_programm(part) == "web_fetch" {
+        format!("shell:{}", part.trim_start()).into()
+    } else {
+        part.into()
+    }
 }
 
 /// The rule names of ALL parts of a chain (`cd x && cargo build` -> `cd`,
