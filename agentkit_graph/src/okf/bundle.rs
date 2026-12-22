@@ -96,20 +96,18 @@ fn pruefe_schreibbare_struktur(root: &Path) -> Result<(), GraphError> {
     Ok(())
 }
 
-/// Belegt einen im Verzeichnis noch freien Dateinamen: erst `base`, dann
-/// `base-<id>`, dann `base-<id>-2`, `-3`, … bis einer wirklich frei ist.
+/// Takes a file name that is still free in the directory: first `base`, then
+/// `base-<id>`, then `base-<id>-2`, `-3`, … until one really is free.
 ///
-/// Die Schleife ist nicht theoretisch. Vorher wurde nur EIN Ausweichname
-/// probiert und dessen Belegung nicht geprüft — zwei Entities konnten
-/// denselben Pfad bekommen, und die zweite überschrieb die erste beim
-/// Schreiben spurlos (kein Fehler, `remove_orphans` schlug nicht an, weil der
-/// Pfad ja erwartet wurde). Erreichbar ist das aus Modellargumenten:
-/// `normalize` (Entity-Auflösung) behält Unicode-Alphanumerik, `slug` wirft
-/// sie weg — `Foo` und `Fooα` sind deshalb zwei Entities mit einem Slug, und
-/// eine dritte Entity namens `Foo E3` besetzt den Ausweichnamen `foo-e3`.
+/// The loop is needed. With a single unchecked fallback two entities could get
+/// the same path, and the second overwrote the first without an error.
+/// Arguments of the model can cause this: `normalize` (entity resolution)
+/// keeps Unicode alphanumerics and `slug` drops them, so `Foo` and `Fooα` are
+/// two entities with one slug, and a third entity named `Foo E3` occupies the
+/// fallback name `foo-e3`.
 ///
-/// Deterministisch bleibt das Ergebnis, weil die Iteration über `id_order`
-/// läuft: dieselben Datensätze ergeben immer dieselbe Zuordnung.
+/// The result is deterministic because the iteration follows `id_order`: the
+/// same records always get the same names.
 fn eindeutiger_name(slot: &mut HashSet<String>, base: &str, id: &str) -> String {
     if slot.insert(base.to_string()) {
         return base.to_string();
@@ -573,6 +571,22 @@ pub fn commit(
         .collect();
     touched_entities.extend(verdraengt.iter().cloned());
 
+    // A document at a new path must not overwrite the user's own file.
+    let entity_moves = touched_entities
+        .iter()
+        .map(|id| (layout_old.entity_path(id), layout_next.entity_path(id)));
+    let episode_moves = touched_episodes
+        .iter()
+        .map(|id| (layout_old.episode_path(id), layout_next.episode_path(id)));
+    for (old, new) in entity_moves.chain(episode_moves) {
+        let Some(path) = new.filter(|_| new != old).map(|rel| root.join(rel)) else {
+            continue;
+        };
+        if path.exists() && load_file(root, &path)?.is_empty() {
+            return Err(foreign_file(&path));
+        }
+    }
+
     // 1. Zuerst Entities, die NICHT Subjekt eines Claims in `ops` sind, DANACH
     //    die übrigen — ein Absturz dazwischen hinterlässt nie einen Link auf
     //    ein Dokument, das es nicht gibt (siehe Modul-Doc-Comment).
@@ -664,10 +678,11 @@ pub fn commit(
     write_indexes(root, next, &layout_next, Some(&refresh))
 }
 
-/// Schreibt das gesamte Bundle aus `index` neu und entfernt verwaiste Dokumente.
+/// Rewrites the whole bundle from `index` and removes orphaned graph documents.
 pub fn rebuild(root: &Path, index: &GraphIndex) -> Result<(), GraphError> {
     pruefe_schreibbare_struktur(root)?;
     let layout = Layout::from_index(index);
+    let orphans = find_orphans(root, &layout)?;
 
     let mut entity_ids: Vec<&EntityId> = layout.entity_paths.keys().collect();
     entity_ids.sort_by_key(|id| id_order(id));
@@ -682,7 +697,11 @@ pub fn rebuild(root: &Path, index: &GraphIndex) -> Result<(), GraphError> {
     }
 
     write_indexes(root, index, &layout, None)?;
-    remove_orphans(root, &layout)
+    for path in orphans {
+        std::fs::remove_file(&path)
+            .map_err(|e| GraphError::Io(format!("{}: {e}", path.display())))?;
+    }
+    Ok(())
 }
 
 fn refresh_dirs(
@@ -786,27 +805,60 @@ fn write_episode_doc(
     write_file_atomic(&root.join(path), &text)
 }
 
-fn remove_orphans(root: &Path, layout: &Layout) -> Result<(), GraphError> {
-    let mut expected: HashSet<String> = HashSet::new();
-    expected.extend(layout.entity_paths.values().cloned());
-    expected.extend(layout.episode_paths.values().cloned());
+/// The graph documents that the layout no longer contains. Runs before a rewrite
+/// changes anything and fails when the rewrite could not be complete:
+///
+/// - A document that cannot be read may contain a record that is being deleted.
+///   Skipping it would bring the record back later.
+/// - A file without graph records at the path of a document is the user's own.
+fn find_orphans(root: &Path, layout: &Layout) -> Result<Vec<std::path::PathBuf>, GraphError> {
+    let expected: HashSet<&str> = layout
+        .entity_paths
+        .values()
+        .chain(layout.episode_paths.values())
+        .map(String::as_str)
+        .collect();
 
     let mut files = Vec::new();
     if root.exists() {
         collect_md_files(root, &mut files)?;
     }
+    let mut documents = HashSet::new();
+    let mut orphans = Vec::new();
     for path in files {
+        let records = load_file(root, &path).map_err(|e| {
+            GraphError::Invalid(format!(
+                "nothing changed, because a document cannot be read: {e} \
+                 (`agentkit graph doctor --repair` sets such documents aside)"
+            ))
+        })?;
+        if records.is_empty() {
+            continue; // the user's own Markdown
+        }
         let rel = path
             .strip_prefix(root)
-            .expect("collect_md_files liefert nur Pfade unter root")
+            .expect("collect_md_files returns only paths below root")
             .to_string_lossy()
             .replace('\\', "/");
-        if !expected.contains(&rel) {
-            std::fs::remove_file(&path)
-                .map_err(|e| GraphError::Io(format!("{}: {e}", path.display())))?;
+        if !expected.contains(rel.as_str()) {
+            orphans.push(path);
+        }
+        documents.insert(rel);
+    }
+    for rel in expected {
+        if !documents.contains(rel) && root.join(rel).exists() {
+            return Err(foreign_file(&root.join(rel)));
         }
     }
-    Ok(())
+    Ok(orphans)
+}
+
+fn foreign_file(path: &Path) -> GraphError {
+    GraphError::Invalid(format!(
+        "nothing changed: {} is not a graph document, but the graph needs this file name. \
+         Rename or move the file and try again.",
+        path.display()
+    ))
 }
 
 // ---------------------------------------------------------------------------

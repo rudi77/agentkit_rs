@@ -507,3 +507,125 @@ fn item_agent_cannot_write_a_request() {
     assert_ne!(state.runs["R-1"].status, RunStatus::Canceled);
     std::fs::remove_dir_all(&ws).ok();
 }
+
+// ------------------------------------------------- stops after a hard error
+
+/// Starts run `R-2`, now, with `budget`.
+fn start_second_run(store: &WorkStore, budget: WorkBudget) {
+    store
+        .submit(WorkEvent::BudgetUpdated { budget, at_ms: 0 })
+        .unwrap();
+    store
+        .submit(WorkEvent::RunStarted {
+            run: WorkRun {
+                id: "R-2".into(),
+                project_id: "demo".into(),
+                status: RunStatus::Running,
+                started_at_ms: agentkit_work::now_ms(),
+                completed_at_ms: None,
+                base_revision: None,
+                base_branch: None,
+                completion_reason: None,
+            },
+        })
+        .unwrap();
+}
+
+/// Adds a read-only item, so two of them run at the same time.
+fn add_reader(store: &WorkStore, id: &str, seq: u64, policy: VerificationPolicy) {
+    store
+        .submit(WorkEvent::WorkItemCreated {
+            item: WorkItem {
+                run_id: "R-2".into(),
+                kind: WorkItemKind::Review,
+                verification_policy: policy,
+                ..item(id, seq)
+            },
+        })
+        .unwrap();
+}
+
+/// `W-3` succeeds at once. `W-4` waits for the end of that attempt and a
+/// moment longer, does what `then` says, and works until it is stopped.
+struct AfterFirstEnded<F: Fn() + Sync> {
+    cancel: Cancel,
+    then: F,
+    stopped: Mutex<bool>,
+}
+
+impl<F: Fn() + Sync> AgentExecutor for AfterFirstEnded<F> {
+    fn execute(
+        &self,
+        pkg: &AgentWorkPackage,
+        ctx: WorkToolCtx,
+        store: Arc<WorkStore>,
+        on_event: &mut dyn FnMut(&AgentEvent),
+    ) -> Result<String, String> {
+        if pkg.item.id == "W-3" {
+            return Succeeding.execute(pkg, ctx, store, on_event);
+        }
+        let deadline = Instant::now() + Duration::from_secs(20);
+        let first_ended = || {
+            let state = store.snapshot();
+            let mut attempts = state.attempts.values();
+            attempts.any(|a| a.work_item_id == "W-3" && a.finished_at_ms.is_some())
+        };
+        while !first_ended() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        // Its verification command fails to start right after that.
+        std::thread::sleep(Duration::from_millis(500));
+        (self.then)();
+        while Instant::now() < deadline {
+            if self.cancel.load(Ordering::SeqCst) {
+                *self.stopped.lock().unwrap() = true;
+                return Ok("(abgebrochen)".to_string());
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        Ok("never stopped".to_string())
+    }
+}
+
+/// A verification command that does not start: a hard error of the run.
+fn not_startable() -> VerificationPolicy {
+    VerificationPolicy::AutomatedTests {
+        command: "agentkit-work-no-such-command".to_string(),
+    }
+}
+
+/// A hard error only keeps new attempts from starting. A request after it
+/// still stops the running ones; the error stays the result.
+#[test]
+fn a_request_after_a_hard_error_still_stops_the_other_attempts() {
+    for verb in ["pause", "cancel"] {
+        let root = tmp_dir("stop_after_error");
+        let store = open_demo(&root);
+        start_second_run(
+            &store,
+            WorkBudget {
+                max_parallel_agents: 2,
+                ..WorkBudget::default()
+            },
+        );
+        add_reader(&store, "W-3", 3, not_startable());
+        add_reader(&store, "W-4", 4, VerificationPolicy::None);
+        let cancel = new_cancel();
+        let dir = root.to_string_lossy().to_string();
+        let executor = AfterFirstEnded {
+            cancel: cancel.clone(),
+            then: || {
+                cli(&[verb, "demo", "--dir", &dir]);
+            },
+            stopped: Mutex::new(false),
+        };
+
+        let result = run_to_completion(&store, "R-2", &executor, &cfg(&root), &cancel, &mut |_| {});
+
+        let err = result.err().expect("the hard error is the result");
+        assert!(err.to_string().contains("agentkit-work-no-such-command"));
+        assert!(*executor.stopped.lock().unwrap(), "{verb} reached nobody");
+        assert_eq!(store.snapshot().items["W-4"].attempt_count, 0);
+        let _ = std::fs::remove_dir_all(&root);
+    }
+}

@@ -35,7 +35,7 @@ use std::process::{Child, Command};
 /// Keeps one child process tree alive. Dropping it, or
 /// calling [`Lifeline::cut`], ends every process of the tree that still runs,
 /// including grandchildren whose parent already exited.
-pub(crate) struct Lifeline {
+pub struct Lifeline {
     #[cfg(windows)]
     job: Option<std::os::windows::io::OwnedHandle>,
     #[cfg(unix)]
@@ -53,7 +53,7 @@ impl Drop for Lifeline {
 /// Preserves the caller's stdio setup and ties the process tree to the
 /// returned [`Lifeline`]. If the tie cannot be made, the child is killed and
 /// the error is returned. No child runs without a lifeline.
-pub(crate) fn spawn_tied(cmd: &mut Command) -> Result<(Child, Lifeline), String> {
+pub fn spawn_tied(cmd: &mut Command) -> Result<(Child, Lifeline), String> {
     imp::spawn_tied(cmd)
 }
 

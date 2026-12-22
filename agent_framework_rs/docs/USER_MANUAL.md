@@ -229,9 +229,11 @@ Check the output before sharing it.
 
 **Provider-Wahl** über `--provider`:
 
-- `auto` (Default): Azure, wenn `AZURE_OPENAI_*` gesetzt ist, sonst OpenAI bzw. lokaler
-  Server (`OPENAI_API_KEY` **oder** `OPENAI_BASE_URL` gesetzt), sonst Anthropic
-  (`ANTHROPIC_API_KEY`), sonst Demo.
+- `auto` (default): Azure if `AZURE_OPENAI_*` is set, else OpenAI or a local server
+  (`OPENAI_API_KEY` **or** `OPENAI_BASE_URL` set), else Anthropic (`ANTHROPIC_API_KEY`), else demo.
+  An empty variable counts as not set. `agentkit work run` and `work resume` never fall back to
+  demo: without any provider they end with exit 3 unless demo is chosen explicitly (`--demo`, or
+  `demo` as the provider).
 - `azure` / `openai` / `anthropic`: erzwingt den jeweiligen Pfad (`openai` deckt auch lokale Server ab).
 - `openai/responses`: der OpenAI-Pfad (dieselben `OPENAI_*`-Werte), fest auf der Responses API —
   wie `openai` mit `--wire-api responses`. `--wire-api chat` bzw. `OPENAI_WIRE_API=chat` dazu
@@ -987,6 +989,9 @@ The usual options such as `--provider`, `--model`, `--hooks`, `--dry-run` and
 cannot ask for approval. It runs only programs on the allow list unless you
 pass `-y` to approve all commands.
 
+A request line longer than 32 MiB gets the error `-32600` with the id `null`.
+The server skips that line and keeps serving.
+
 #### Share a skill as a resource and a prompt
 
 Suppose `./shared/review/SKILL.md` contains the following text.
@@ -1028,9 +1033,10 @@ resource and prompt requests with `-32601` (method not found).
 
 ### agentkit im Editor (ACP)
 
-`agentkit acp` spricht das **Agent Client Protocol**, mit dem Editoren wie Zed einen Agenten
-als Kindprozess einbinden. Der Editor zeigt die Antwort, jeden Werkzeug-Aufruf und den Plan;
-Shell-Freigaben erscheinen als Dialog im Editor.
+`agentkit acp` speaks the **Agent Client Protocol**, which editors like Zed use to run an agent
+as a child process. The editor shows the answer, every tool call and the plan.
+Approvals appear as a dialog in the editor: a shell command with its command line, a
+`web_fetch` as a fetch with its URL.
 
 ```json
 // Zed: settings.json
@@ -1169,7 +1175,9 @@ bindet.
   `"web_fetch": true` in `config.json` the agent gets the `web_fetch` tool: one GET of a
   public `http://` or `https://` URL. Each fetch asks for approval like a shell command (shown
   as `web_fetch <url>`, with `;`, `&`, `|`, `$`, `<`, `>` and backticks percent-encoded so the
-  URL stays one command; `-y`, `allow: ["web_fetch"]` in `config.json` or in the project
+  URL stays one command; an ACP editor shows a fetch with the plain URL instead; "always allow"
+  for it never covers a shell command that starts with `web_fetch`, nor the reverse; `-y`,
+  `allow: ["web_fetch"]` in `config.json` or in the project
   instructions skip the question, `deny: ["web_fetch"]` there blocks it even with `-y`), and
   `--dry-run` blocks it. Addresses in local or private networks (loopback, `10.x`,
   `192.168.x`, `169.254.x` with cloud metadata services, IPv6 outside global unicast, and IPv4
@@ -1901,6 +1909,13 @@ Terminal-Glocke und eine OSC-9-Sequenz, die moderne Terminals (Windows Terminal,
 WezTerm, Kitty) in eine Desktop-Benachrichtigung übersetzen; ältere verschlucken sie
 stillschweigend. Ohne zusätzliche Abhängigkeit, und nur wenn stderr ein Terminal ist —
 in einer Logdatei wären Steuerzeichen bloß Müll.
+
+**Control characters** other than newline and tab are shown as spaces on the terminal
+(CLI, REPL, TUI and the progress of `agentkit work run`; in the TUI a tab is a space too),
+so an escape sequence in a file, an answer or an agent name cannot clear the screen or
+change the window title. Only the display is filtered: the model gets the original text,
+and so do a pipe, the `-o` file, `/export FILE` and `--format stream-json`. The trace keeps
+the characters too, but shortens texts over 8,000 characters.
 
 Antworten werden im interaktiven REPL **als Markdown ausgezeichnet**: Überschriften fett
 (ohne die Rauten), Aufzählungen mit `•`, `**fett**` und `` `code` `` hervorgehoben,

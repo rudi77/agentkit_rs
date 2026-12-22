@@ -32,7 +32,8 @@ pub(crate) use checkpoint_store::warn_user;
 pub use checkpoint_store::{purge_checkpoints, purge_workspace_checkpoints, sweep_orphans};
 use checkpoint_store::{CheckpointStore, Fingerprint};
 use git_visible::{fold_case, git_visible, GitVisible, Visibility};
-pub(crate) use shells::lifeline::{spawn_tied, Lifeline};
+// Public for crates that run commands of their own (agentkit_work).
+pub use shells::lifeline::{spawn_tied, Lifeline};
 use shells::BackgroundShells;
 
 /// Switches `web_fetch` on for a run: `1` or `true` (see
@@ -355,8 +356,69 @@ pub struct Checkpoint {
     pub(crate) nachher: Option<Fingerprint>,
 }
 
-/// Approve-Callback für `run_shell`: bekommt den Befehl, gibt `true` zum Ausführen.
+/// Approval callback for `run_shell`: gets the command, returns `true` to run
+/// it. Other tools ask with a command of their own (`web_fetch <url>`); which
+/// tool asks tells [`ApprovalRequest::for_command`], never the command itself.
+/// Whoever calls the callback does so through [`ApprovalRequest::ask`].
 pub type ApproveFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
+
+/// Which tool an approval is for, and what it is about to do.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ApprovalRequest {
+    /// The asking tool: `run_shell`, `shell_start` or `web_fetch`; also
+    /// `mcp_server` (starting a server again) and `work_check` (the check
+    /// command of a work item).
+    pub tool: &'static str,
+    /// What the tool acts on: the command, or the URL as it is fetched.
+    pub text: String,
+}
+
+thread_local! {
+    /// The running approval: its command and its request.
+    static APPROVAL_REQUEST: std::cell::RefCell<Option<(String, ApprovalRequest)>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+impl ApprovalRequest {
+    pub fn new(tool: &'static str, text: &str) -> Self {
+        ApprovalRequest {
+            tool,
+            text: text.to_string(),
+        }
+    }
+
+    /// The request an [`ApproveFn`] is asked about with `command`; `None`
+    /// when nobody named the tool behind exactly this command. A callback
+    /// that asks about something else on its own thus never gets the request
+    /// it runs for.
+    ///
+    /// Kept beside the callback instead of in its signature, so it also gets
+    /// through callbacks that wrap another one. Bound to the calling thread:
+    /// a callback that asks on another thread reads it before it hands over.
+    pub fn for_command(command: &str) -> Option<ApprovalRequest> {
+        APPROVAL_REQUEST.with(|r| {
+            r.borrow()
+                .as_ref()
+                .filter(|(asked, _)| asked == command)
+                .map(|(_, request)| request.clone())
+        })
+    }
+
+    /// Calls `approve` with `command` as the question about this request.
+    /// May be nested: the outer request is back when this one is answered.
+    pub fn ask(self, approve: &ApproveFn, command: &str) -> bool {
+        /// Puts the outer request back, also when the callback panics.
+        struct Restore(Option<(String, ApprovalRequest)>);
+        impl Drop for Restore {
+            fn drop(&mut self) {
+                APPROVAL_REQUEST.with(|r| *r.borrow_mut() = self.0.take());
+            }
+        }
+        let request = Some((command.to_string(), self));
+        let _outer = Restore(APPROVAL_REQUEST.with(|r| r.replace(request)));
+        approve(command)
+    }
+}
 
 /// Leitplanken für `run_shell` — aus dem Frontmatter der Projekt-Instruktionen
 /// (`AGENTS.md`, siehe [`crate::load_project_instructions`]).
@@ -547,6 +609,13 @@ pub struct CodingTools {
     /// Schwarm-Mitglied, Work-Item-Agent — registriert seine Tools mit
     /// denselben Hooks.
     hooks: Arc<Hooks>,
+    /// Bound to every registry built by [`CodingTools::register`], so the
+    /// MCP restarts of this agent, its sub-agents and swarm members ask this
+    /// agent's approval, not that of another agent on the same hub.
+    mcp_restart_approval: Option<ApproveFn>,
+    /// See [`CodingTools::on_mcp_tool_result`]. Bound to the registries like
+    /// the approval and shared by all clones.
+    mcp_result_listener: crate::mcp::AgentListener,
     /// Language servers for diagnostics after `write_file`/`edit_file`
     /// ([`crate::lsp`]), shared by all clones like `shells`: one server
     /// process per language for the whole session. `None` = off.
@@ -614,6 +683,8 @@ impl CodingTools {
             read_roots: Arc::new(Vec::new()),
             add_dirs: Arc::new(RwLock::new(Vec::new())),
             hooks: Arc::new(Hooks::default()),
+            mcp_restart_approval: None,
+            mcp_result_listener: Default::default(),
             lsp: None,
             shells: Arc::new(Mutex::new(BackgroundShells::default())),
             background_shells: false,
@@ -658,6 +729,32 @@ impl CodingTools {
     /// VOR `register()` aufrufen.
     pub fn with_hooks(mut self, hooks: Hooks) -> Self {
         self.hooks = Arc::new(hooks);
+        self
+    }
+
+    /// Sets the approval for MCP restarts (see the field). Call it BEFORE
+    /// `register()`, like [`Self::with_hooks`].
+    pub(crate) fn with_mcp_restart_approval(mut self, approve: ApproveFn) -> Self {
+        self.mcp_restart_approval = Some(approve);
+        self
+    }
+
+    /// Reports every successful MCP tool result of this agent, its sub-agents
+    /// and its swarm members to `listener`, whichever other agents share the
+    /// hub. For [`crate::ExtraTools`] closures: works for all MCP tools that
+    /// the [`crate::McpHub`] adds to a registry after this call, also when
+    /// [`Self::register`] filled that registry before. Tools a caller adds
+    /// with [`crate::MCPClient::register`] are not reported. A later call
+    /// replaces the listener.
+    pub fn on_mcp_tool_result(&self, listener: crate::ToolResultListener) {
+        *self.mcp_result_listener.lock().unwrap() = Some(listener);
+    }
+
+    /// Leaves the listener of [`Self::on_mcp_tool_result`], for helpers whose
+    /// results are recorded another way. Registries of the returned instance
+    /// report to a listener set on it, else to the hub's.
+    pub fn without_mcp_result_listener(mut self) -> Self {
+        self.mcp_result_listener = Default::default();
         self
     }
 
@@ -1826,8 +1923,8 @@ impl CodingTools {
 
     /// Guardrails, protected paths and the approval callback for a shell
     /// command. `Some(text)` = refused, `text` is the soft tool result.
-    /// Shared by `run_shell` and `shell_start`.
-    fn shell_vorpruefung(&self, command: &str) -> Option<String> {
+    /// Shared by `run_shell` and `shell_start`; `tool` is the one that asks.
+    fn shell_vorpruefung(&self, tool: &'static str, command: &str) -> Option<String> {
         // Guardrails BEFORE the approval callback: `-y` lives in the callback,
         // and a block it could lift would be no block. The refusal is a soft
         // result, like a refusal by the human: the model should correct itself,
@@ -1851,7 +1948,7 @@ Verhalten herstellt."
         }
         if self.inner.approval
             && !self.guardrails.erlaubt(command)
-            && !(self.inner.approve)(command)
+            && !ApprovalRequest::new(tool, command).ask(&self.inner.approve, command)
         {
             return Some("ABGELEHNT vom Benutzer.".to_string());
         }
@@ -1873,7 +1970,7 @@ Verhalten herstellt."
     }
 
     pub fn run_shell(&self, command: &str) -> Result<String, String> {
-        if let Some(refused) = self.shell_vorpruefung(command) {
+        if let Some(refused) = self.shell_vorpruefung("run_shell", command) {
             return Ok(refused);
         }
         let mut cmd = shell_command(command);
@@ -1927,6 +2024,8 @@ Verhalten herstellt."
     /// für eine read-only-Sub-Agenten-Rolle); `None` = alle Tools.
     pub fn register(&self, registry: &mut ToolRegistry, only: Option<&[&str]>) {
         registry.workspace_hooks = (!self.hooks.is_empty()).then(|| self.workspace_hooks());
+        registry.mcp_restart_approval = self.mcp_restart_approval.clone();
+        registry.mcp_result_listener = self.mcp_result_listener.clone();
         let want = |name: &str| only.map_or(true, |o| o.contains(&name));
         let vorher: std::collections::HashSet<String> = registry.names().into_iter().collect();
 
