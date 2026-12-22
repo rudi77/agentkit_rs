@@ -4,7 +4,7 @@
 use std::io::{IsTerminal, Write};
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use agentkit::{render_steps, AgentEvent, EventData};
+use agentkit::{printable_text, render_steps, AgentEvent, EventData};
 
 use super::pipe::out_line;
 use super::Pal;
@@ -392,7 +392,23 @@ impl Renderer {
         }
     }
 
+    /// The error text can come from a tool or a provider, so it is untrusted
+    /// like a tool result.
+    fn error_line(&self, name: Option<&str>, error: &str, tag: &str) -> String {
+        let p = self.pal;
+        let text = printable_text(&format!("Fehler in {}: {error}", name.unwrap_or("?")));
+        format!("{tag}{}✖ {text}{}", p.red, p.reset)
+    }
+
     fn print_result(&self, result: &str, tag: &str) {
+        for line in self.result_lines(result, tag) {
+            self.put(&line);
+        }
+    }
+
+    /// The first lines of a result, without the control characters it may
+    /// carry. Only the display is filtered; the model sees the result as is.
+    fn result_lines(&self, result: &str, tag: &str) -> Vec<String> {
         let p = self.pal;
         let lines: Vec<&str> = if result.is_empty() {
             vec!["(leer)"]
@@ -400,22 +416,23 @@ impl Renderer {
             result.lines().collect()
         };
         let max_lines = 6;
-        for line in lines.iter().take(max_lines) {
-            self.put(&format!(
-                "{tag}{}  ⎿ {}{}",
-                p.gray,
-                abbrev(line, 100),
-                p.reset
-            ));
-        }
+        let mut out: Vec<String> = lines
+            .iter()
+            .take(max_lines)
+            .map(|line| {
+                let line = abbrev(&printable_text(line), 100);
+                format!("{tag}{}  ⎿ {line}{}", p.gray, p.reset)
+            })
+            .collect();
         if lines.len() > max_lines {
-            self.put(&format!(
+            out.push(format!(
                 "{tag}{}  ⎿ …(+{} Zeilen){}",
                 p.gray,
                 lines.len() - max_lines,
                 p.reset
             ));
         }
+        out
     }
 }
 
@@ -486,5 +503,30 @@ mod tests {
         let mut md = MarkdownStream::new(Pal::plain());
         assert_eq!(md.push("2 ** 8 ist viel\n"), "2 ** 8 ist viel\n");
         assert_eq!(md.push("ein ` Backtick\n"), "ein ` Backtick\n");
+    }
+
+    /// A tool result or an error must not steer the terminal: escape sequences
+    /// (clear screen, window title) reach it as harmless text.
+    #[test]
+    fn results_and_errors_carry_no_control_characters() {
+        let renderer = Renderer {
+            show_steps: false,
+            quiet: false,
+            streaming: false,
+            pal: Pal::plain(),
+            to_stderr: true,
+            md: None,
+            spinner: false,
+            stream_json: false,
+        };
+        let text = "a\x1b[2Jb\tc\n\x1b]0;title\x07d";
+        assert_eq!(
+            renderer.result_lines(text, ""),
+            ["  ⎿ a [2Jb\tc", "  ⎿  ]0;title d"]
+        );
+        assert_eq!(
+            renderer.error_line(Some("run_shell"), text, ""),
+            "✖ Fehler in run_shell: a [2Jb\tc\n ]0;title d"
+        );
     }
 }

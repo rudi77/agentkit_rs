@@ -1898,6 +1898,11 @@ WezTerm, Kitty) in eine Desktop-Benachrichtigung übersetzen; ältere verschluck
 stillschweigend. Ohne zusätzliche Abhängigkeit, und nur wenn stderr ein Terminal ist —
 in einer Logdatei wären Steuerzeichen bloß Müll.
 
+**Control characters** in tool results, background results and error messages are shown
+as spaces in the CLI, REPL and TUI, so an escape sequence in a file or a command's output
+cannot clear the screen or change the window title. Only the display is filtered: the
+model, the trace and `--format stream-json` get the original text.
+
 Antworten werden im interaktiven REPL **als Markdown ausgezeichnet**: Überschriften fett
 (ohne die Rauten), Aufzählungen mit `•`, `**fett**` und `` `code` `` hervorgehoben,
 Code-Blöcke mit einem Balken am Rand. Das geschieht **zeilenweise** — das Streaming
