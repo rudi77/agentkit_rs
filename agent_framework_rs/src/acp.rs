@@ -44,7 +44,7 @@ use serde_json::{json, Value};
 
 use crate::agent::{new_cancel, Agent, Cancel};
 use crate::app::SessionMode;
-use crate::coding::ApproveFn;
+use crate::coding::{ApprovalRequest, ApproveFn};
 use crate::events::{AgentEvent, EventBus, EventData, DONE};
 use crate::jsonrpc::{self, Peer, RpcError};
 use crate::memory::truncate;
@@ -419,10 +419,10 @@ pub fn serve_with_options(
     }
 }
 
-/// Der Freigabe-Callback einer Sitzung: fragt den Editor. „Immer erlauben"
-/// gilt für das Programm (erstes Wort) in dieser Sitzung — wie `[i]mmer` in
-/// der CLI. Bei einer Kette (`cd x && cargo build`) merkt es sich die Programme
-/// aller Teilbefehle, und ohne Rückfrage läuft sie nur, wenn alle erlaubt sind.
+/// The approval callback of a session: asks the editor. "Always allow" holds
+/// for the program (first word) in this session, like `[i]mmer` in the CLI.
+/// For a chain (`cd x && cargo build`) it remembers the programs of all parts,
+/// and the chain runs without a question only if all of them are allowed.
 fn permission_asker(wire: Arc<Wire>, sid: String, mode: Arc<Mutex<SessionMode>>) -> ApproveFn {
     let erlaubt: Arc<Mutex<HashSet<String>>> = Arc::default();
     let zaehler = Arc::new(AtomicU64::new(1));
@@ -437,6 +437,20 @@ fn permission_asker(wire: Arc<Wire>, sid: String, mode: Arc<Mutex<SessionMode>>)
         if crate::config::ohne_rueckfrage(command, |p| erlaubt.lock().unwrap().contains(p)) {
             return true;
         }
+        // Only the asking tool decides how the request is shown. The command
+        // text must not: a shell command can start with `web_fetch` too.
+        let (title, kind, raw_input) = match ApprovalRequest::current() {
+            Some(request) if request.tool == "web_fetch" => (
+                format!("Fetch: {}", request.text),
+                "fetch",
+                json!({"url": request.text}),
+            ),
+            _ => (
+                format!("Shell: {command}"),
+                "execute",
+                json!({"command": command}),
+            ),
+        };
         let n = zaehler.fetch_add(1, Ordering::SeqCst);
         let antwort = wire.request(
             "session/request_permission",
@@ -444,10 +458,10 @@ fn permission_asker(wire: Arc<Wire>, sid: String, mode: Arc<Mutex<SessionMode>>)
                 "sessionId": sid,
                 "toolCall": {
                     "toolCallId": format!("freigabe-{n}"),
-                    "title": format!("Shell: {command}"),
-                    "kind": "execute",
+                    "title": title,
+                    "kind": kind,
                     "status": "pending",
-                    "rawInput": {"command": command},
+                    "rawInput": raw_input,
                 },
                 "options": [
                     {"optionId": "allow_once", "name": "Erlauben", "kind": "allow_once"},
@@ -981,6 +995,46 @@ mod tests {
             let approve = permission_asker(wire, "s1".into(), mode);
             assert!(!approve("ls"));
         });
+    }
+
+    /// A `web_fetch` is shown as a fetch of its URL. A shell command that
+    /// looks like one stays a shell command. The callback is wrapped as the
+    /// executable does it. Nobody answers, so nothing is fetched or run.
+    #[cfg(feature = "web")]
+    #[test]
+    fn web_fetch_permission_has_its_own_kind() {
+        let (output, messages) = channel();
+        let mut wire = Wire::new(Mitschnitt(output, Arc::default()));
+        wire.request_timeout = Duration::from_millis(20);
+        let mode = Arc::new(Mutex::new(SessionMode::Ask));
+        let ask = permission_asker(Arc::new(wire), "s1".into(), mode);
+        let approve: ApproveFn = Arc::new(move |command: &str| ask(command));
+        let ws = std::env::temp_dir().join(format!("agentkit_acp_fetch_{}", std::process::id()));
+        let mut tools = ToolRegistry::new();
+        crate::CodingTools::with_approve(ws.to_str().unwrap(), true, approve, 10)
+            .with_web_fetch(true)
+            .register(&mut tools, None);
+        let asked_for = |tool: &str, args: Value| {
+            tools.call(tool, args).unwrap();
+            let request = messages
+                .try_iter()
+                .find(|m| m["method"] == "session/request_permission")
+                .unwrap();
+            let call = &request["params"]["toolCall"];
+            json!([call["kind"], call["title"], call["rawInput"]])
+        };
+        let url = "https://example.org/?a=1&b=2";
+        assert_eq!(
+            asked_for("web_fetch", json!({"url": url})),
+            json!(["fetch", format!("Fetch: {url}"), {"url": url}])
+        );
+        let command = "web_fetch https://example.org/";
+        assert_eq!(
+            asked_for("run_shell", json!({"command": command})),
+            json!(["execute", format!("Shell: {command}"), {"command": command}])
+        );
+        assert_eq!(ApprovalRequest::current(), None);
+        let _ = std::fs::remove_dir_all(ws);
     }
 
     #[test]
