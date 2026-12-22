@@ -88,6 +88,8 @@ static RUN_USAGE: Mutex<Usage> = Mutex::new(Usage {
     output_tokens: 0,
     cached_input_tokens: 0,
 });
+/// The same usage split by model name, in the order of the first call.
+static RUN_USAGE_BY_MODEL: Mutex<Vec<(Option<String>, Usage)>> = Mutex::new(Vec::new());
 /// `--usage-file`: Zielpfad, gesetzt vor dem ersten Modell-Call. Auch der
 /// Timeout-Wächter schreibt die Datei, bevor er den Prozess hart beendet.
 static USAGE_FILE: std::sync::OnceLock<String> = std::sync::OnceLock::new();

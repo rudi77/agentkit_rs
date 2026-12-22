@@ -24,7 +24,7 @@ use crate::background::{render_finished, Background, Finished};
 #[cfg(feature = "ctxman")]
 use crate::context::ManagedContext;
 use crate::events::*;
-use crate::llm::{Chunk, ChunkStream, Llm, Message, MeteredReply, Usage};
+use crate::llm::{Chunk, ChunkStream, Llm, Message, MeteredReply, ModelUsage};
 use crate::memory::{
     count_tokens_text, kuerze_mitte, kuerze_tool_call, tool_call_complete, ShortTermMemory,
     TRUNCATE_LIMIT,
@@ -787,7 +787,7 @@ pub struct Agent {
     tallied_messages: usize,
     /// Usage of the agent's own `complete()` calls (compaction of `memory`)
     /// that is not on the bus yet; see [`Agent::complete_usage_melden`].
-    complete_usage: Vec<Usage>,
+    complete_usage: Vec<ModelUsage>,
     pub(crate) prompt_images: crate::PromptImages,
 }
 
@@ -796,7 +796,7 @@ pub struct Agent {
 /// `token_usage`. Streams pass through: their usage already arrives in chunks.
 struct UsageMeter<'a> {
     llm: &'a dyn Llm,
-    seen: Mutex<Vec<Usage>>,
+    seen: Mutex<Vec<ModelUsage>>,
 }
 
 impl<'a> UsageMeter<'a> {
@@ -807,7 +807,7 @@ impl<'a> UsageMeter<'a> {
         }
     }
 
-    fn into_usage(self) -> Vec<Usage> {
+    fn into_usage(self) -> Vec<ModelUsage> {
         self.seen.into_inner().unwrap_or_else(|e| e.into_inner())
     }
 }
@@ -821,7 +821,10 @@ impl Llm for UsageMeter<'_> {
         let (reply, usage) = self.llm.complete_with_usage(messages, tools);
         // Also for a failed reply: the provider billed it.
         if let Some(u) = usage {
-            self.seen.lock().unwrap_or_else(|e| e.into_inner()).push(u);
+            self.seen
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .push((self.llm.trace_label(), u));
         }
         (reply, usage)
     }
@@ -1256,7 +1259,7 @@ impl Agent {
         let mut usage = std::mem::take(&mut self.complete_usage);
         usage.extend(self.verlauf().take_ctx_usage());
         for u in usage {
-            on_event(AgentEvent::new(TOKEN_USAGE, EventData::TokenUsage(u)));
+            on_event(AgentEvent::token_usage(u));
         }
     }
 
@@ -1458,7 +1461,8 @@ impl Agent {
                 )
                 .map_err(|e| (e, None))
                 .and_then(|s| {
-                    consume_stream(s, &mut stream.started, || stopped(cancel), on_event)
+                    let model = stream.model.as_ref();
+                    consume_stream(model, s, &mut stream.started, || stopped(cancel), on_event)
                         .map_err(|(e, text)| (e, Some(text)))
                 });
             match versuch {
@@ -2102,6 +2106,7 @@ struct Antwort {
 /// A broken stream returns the error and partial text so the caller can retry.
 /// Incomplete calls must never run. A cooperative stop ends the stream normally.
 fn consume_stream<F: FnMut(AgentEvent)>(
+    model: &dyn Llm,
     stream: ChunkStream,
     started: &mut bool,
     mut should_stop: impl FnMut() -> bool,
@@ -2135,7 +2140,7 @@ fn consume_stream<F: FnMut(AgentEvent)>(
         truncated |= abgeschnitten;
         if let Some(usage) = usage {
             input_tokens = Some(usage.input_tokens);
-            on_event(AgentEvent::new(TOKEN_USAGE, EventData::TokenUsage(usage)));
+            on_event(AgentEvent::token_usage((model.trace_label(), usage)));
         }
         // Shown, never kept: the history holds only the answer. Providers
         // that must see their thinking again keep it in their adapter.

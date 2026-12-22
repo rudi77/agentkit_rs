@@ -19,7 +19,9 @@ use super::ausfuehren::{run_task, TokenBudget, TraceSink};
 use super::freigabe::policy_ohne_rueckfrage;
 use super::render::Renderer;
 use super::sitzung::{load_session, save_session};
-use super::{Pal, BUILT_MODEL, CURRENT_CANCEL, OUTPUT, RUN_USAGE, TIMED_OUT, USAGE_FILE};
+use super::{
+    Pal, BUILT_MODEL, CURRENT_CANCEL, OUTPUT, RUN_USAGE, RUN_USAGE_BY_MODEL, TIMED_OUT, USAGE_FILE,
+};
 
 // ------------------------------------------------------- Unix-Werkzeug-Rahmen
 
@@ -904,26 +906,43 @@ fn patch_exit_code(code: ExitCode, binary_omitted: bool) -> ExitCode {
     }
 }
 
-/// Zugriff auf die Prozess-Summe; ein vergifteter Mutex (Panik in einem
-/// anderen Thread) darf die Abrechnung nicht verhindern.
-pub(super) fn run_usage() -> std::sync::MutexGuard<'static, Usage> {
-    RUN_USAGE.lock().unwrap_or_else(|e| e.into_inner())
+/// Locks a process total; a poisoned mutex (panic in another thread) must not
+/// prevent the accounting.
+fn lock_usage<T>(total: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    total.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Adds the usage of one model call to the process totals. `label` is the
+/// label on the event; a model without one counts as the built model.
+pub(super) fn book_run_usage(label: Option<&str>, usage: &Usage) {
+    let model = label
+        .map(model_from_label)
+        .or_else(|| BUILT_MODEL.get().cloned());
+    lock_usage(&RUN_USAGE).add(usage);
+    add_by_model(&mut lock_usage(&RUN_USAGE_BY_MODEL), model, usage);
+}
+
+fn add_by_model(by_model: &mut Vec<(Option<String>, Usage)>, model: Option<String>, usage: &Usage) {
+    match by_model.iter_mut().find(|(m, _)| *m == model) {
+        Some((_, sum)) => sum.add(usage),
+        None => by_model.push((model, *usage)),
+    }
 }
 
 /// Schreibt `--usage-file`, falls verlangt. Mehrfacher Aufruf überschreibt.
 pub(super) fn flush_usage_file() {
     if let Some(path) = USAGE_FILE.get() {
-        let usage = *run_usage();
+        let usage = *lock_usage(&RUN_USAGE);
         write_usage_file(path, BUILT_MODEL.get().map(String::as_str), &usage);
     }
 }
 
-/// `--usage-file`: der gemessene Verbrauch des Prozesses als JSON, nur Zahlen und
-/// das Modell — nie Inhalte. Erst in eine Nachbardatei, dann umbenannt: ein
-/// Abbruch mitten im Schreiben hinterlässt kein halbes JSON. Ein Schreibfehler
-/// ist kein Abbruchgrund (wie `--trace`); die Datei fehlt dann.
+/// `--usage-file`: the measured usage of the process as JSON, only numbers and
+/// model names, never content. First to a neighbour file, then renamed: an
+/// abort while writing leaves no half JSON. A write error does not end the run
+/// (like `--trace`); the file is missing then.
 fn write_usage_file(path: &str, model: Option<&str>, usage: &Usage) {
-    let json = usage_json(model, usage);
+    let json = usage_report(model, usage, &lock_usage(&RUN_USAGE_BY_MODEL));
     let tmp = format!("{path}.tmp");
     let r = std::fs::write(&tmp, json + "\n").and_then(|()| std::fs::rename(&tmp, path));
     if let Err(e) = r {
@@ -939,6 +958,21 @@ pub(super) fn model_from_label(label: &str) -> String {
         Some((_, modell)) => modell.trim().to_string(),
         None => ohne_endpunkt.trim().to_string(),
     }
+}
+
+/// The totals under the built model, plus `models` with one entry per model.
+fn usage_report(
+    model: Option<&str>,
+    total: &Usage,
+    by_model: &[(Option<String>, Usage)],
+) -> String {
+    let models: Vec<String> = by_model
+        .iter()
+        .map(|(model, usage)| usage_json(model.as_deref(), usage))
+        .collect();
+    let total = usage_json(model, total);
+    let fields = total.strip_suffix('}').unwrap_or(&total);
+    format!("{fields},\"models\":[{}]}}", models.join(","))
 }
 
 fn usage_json(model: Option<&str>, usage: &Usage) -> String {
@@ -1045,6 +1079,43 @@ mod tests {
                 "input_tokens": 130,
                 "cached_input_tokens": 100,
                 "output_tokens": 5
+            })
+        );
+    }
+
+    /// Totals and `model` stay as they are; `models` splits them.
+    #[test]
+    fn usage_report_has_one_entry_per_model() {
+        let usage = |input_tokens| Usage {
+            input_tokens,
+            output_tokens: 1,
+            cached_input_tokens: 0,
+        };
+        let mut by_model = Vec::new();
+        add_by_model(&mut by_model, Some("main".into()), &usage(100));
+        add_by_model(&mut by_model, Some("small".into()), &usage(7));
+        add_by_model(&mut by_model, Some("main".into()), &usage(50));
+        let report: serde_json::Value = serde_json::from_str(&usage_report(
+            Some("main"),
+            &Usage {
+                input_tokens: 157,
+                output_tokens: 3,
+                cached_input_tokens: 0,
+            },
+            &by_model,
+        ))
+        .unwrap();
+        assert_eq!(
+            report,
+            serde_json::json!({
+                "model": "main",
+                "input_tokens": 157,
+                "cached_input_tokens": 0,
+                "output_tokens": 3,
+                "models": [
+                    {"model": "main", "input_tokens": 150, "cached_input_tokens": 0, "output_tokens": 2},
+                    {"model": "small", "input_tokens": 7, "cached_input_tokens": 0, "output_tokens": 1}
+                ]
             })
         );
     }

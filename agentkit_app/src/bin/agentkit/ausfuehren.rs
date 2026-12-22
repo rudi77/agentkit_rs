@@ -12,7 +12,7 @@ use agentkit::strategy::{run_user_turn, TurnSource};
 use agentkit::{new_cancel, Agent, AgentEvent, EventBus, EventData, TraceWriter, Usage, DONE};
 
 use super::freigabe::{FREIGABE_LAEUFT, STDERR_ZEILE};
-use super::pipe::run_usage;
+use super::pipe::book_run_usage;
 use super::render::Renderer;
 use super::{Pal, CURRENT_CANCEL, INT_COUNT};
 
@@ -254,7 +254,7 @@ pub(super) fn run_task(
         }
         if let EventData::TokenUsage(u) = &ev.data {
             usage.add(u);
-            run_usage().add(u);
+            book_run_usage(ev.model.as_deref(), u);
             // Der Stop-Knopf, nicht ein eigener Abbruchweg: der Lauf endet
             // kooperativ wie bei Ctrl-C und liefert "(abgebrochen)" (Exit 1).
             // Gemeldet wird nur beim Überschreiten, nicht bei jedem weiteren

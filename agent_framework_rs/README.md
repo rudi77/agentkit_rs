@@ -962,9 +962,10 @@ sonst:
   a reply that ends in an error (content filter, refusal). The agent emits their usage
   as the same `token_usage` event, in the step of the compaction; a `/compact` between
   two runs is reported by the next run. The event does not tell them apart from stream
-  calls and carries no model: with `--ctx-compaction-model`, the compaction model's
-  tokens are summed with the agent model's, and `--usage-file` names only the agent
-  model.
+  calls. `AgentEvent::model` (top-level field `model` in the NDJSON traces and
+  `--format stream-json`) names the model that used the tokens, so `--usage-file` can
+  list a compaction model (`--ctx-compaction-model`) or a fallback model on its own;
+  it is not part of `Usage`, which holds only counts that can be summed.
 - **Tool and run timing** (Rust only). `AgentEvent::duration_ms` is an optional
   top-level field in both NDJSON traces and `--format stream-json`. A `tool_result`
   measures its own call, including failures, even when the agent publishes a batch
@@ -1205,12 +1206,12 @@ Diese Optionen machen agentkit zu einem Baustein wie `grep`, `jq` oder `xargs`.
 | `--each` | Jede nicht leere stdin-Zeile ist ein eigener Auftrag. `{}` im Prompt wird durch die Zeile ersetzt, ohne `{}` hängt sie als Kontext an. Auf stdout steht JSONL in Eingabe-Reihenfolge, je Zeile `index`, `input`, `exit`, `result` und `usage`. Der Exit-Code ist `0`, wenn alle Zeilen gelangen, sonst der Code der ersten fehlgeschlagenen. |
 | `-j N` / `--jobs N` | Mit `--each` laufen N Aufträge gleichzeitig. `--token-limit` und `--timeout` gelten für den ganzen Lauf. |
 | `--patch` | Der Agent arbeitet auf einer Kopie des Workspaces. Auf stdout steht ein Unified Diff für `git apply`, die Antwort des Agenten geht auf stderr, das Original bleibt unberührt. Im Git-Repo wird kopiert, was Git kennt oder nicht ignoriert. `run_shell` läuft in der Kopie, ist aber keine Sandbox. |
-| `--format stream-json` | Print one unabridged JSON line per event, including `text_delta`. Each line uses the trace fields (`schema_version`, `seq`, `at_ms`, `task_id`, `source`, `etype`, `data` and, when available, `run_id`, `call_id` and `duration_ms`) plus `type`, equal to `etype`. The last line has type `result` with `exit`, `result` and `usage`. |
+| `--format stream-json` | Print one unabridged JSON line per event, including `text_delta`. Each line uses the trace fields (`schema_version`, `seq`, `at_ms`, `task_id`, `source`, `etype`, `data` and, when available, `run_id`, `call_id`, `duration_ms` and, on `token_usage`, `model`) plus `type`, equal to `etype`. The last line has type `result` with `exit`, `result` and `usage`. |
 | `--cache DIR` | Reuse successful results for the same model, prompt, tools, strategy, format, schema and task. Jobs that use a fallback model skip the write. Best with `--tools none`, since the key excludes workspace state. |
 | `--timeout DAUER` | Obergrenze der Laufzeit (`90`, `30s`, `5m`, `1h`). Danach wird der Lauf abgebrochen und endet mit Exit `124` wie bei `timeout(1)`. Reagiert er nach zwei Sekunden nicht, endet der Prozess hart. |
 | `-f DATEI` | Datei mit Namen als Kontext (`--- Datei: NAME ---`), mehrfach möglich. |
 | `-o DATEI` | Das Resultat geht in DATEI statt auf stdout. Die Datei wird erst beim ersten Schreiben angelegt, ein gescheiterter Lauf lässt sie also unverändert. |
-| `--usage-file DATEI` | Nach dem Lauf steht in DATEI nur der gemessene Token-Verbrauch als JSON: `{"model", "input_tokens", "cached_input_tokens", "output_tokens"}`, alle Agenten und Wiederholungen zusammen (bei `--each` alle Zeilen). Ohne Inhalte, anders als `--trace` — für Kostenabrechnung, wo kein Trace entstehen soll. Gilt für One-shot, `-p`, `--each` und `--patch`, nicht für REPL/TUI. `model` ist das tatsächlich gebaute Modell (auch aus Umgebung oder `.env`). Kompaktierungs- und Fact-Extraction-Calls zählen mit; ein eigenes Kompaktierungsmodell (`--ctx-compaction-model`) steht dabei nicht getrennt, seine Tokens zählen unter `model`. Eine vorhandene Datei wird zu Beginn gelöscht; endet der Lauf vor dem Schreiben (auch bei `--timeout` wird noch geschrieben), fehlt sie. |
+| `--usage-file DATEI` | After the run, DATEI holds only the measured token usage as JSON: `{"model", "input_tokens", "cached_input_tokens", "output_tokens", "models"}`, all agents and retries together (with `--each`, all lines). `models` splits the totals into one entry per model, with the same four fields: a separate compaction model (`--ctx-compaction-model`) and fallback models have their own entry. Models with the same name share one, whatever the endpoint. No content, unlike `--trace`: for cost accounting where no trace should exist. Applies to one-shot, `-p`, `--each` and `--patch`, not to REPL/TUI. `model` is the model actually built (also from the environment or `.env`). Compaction and fact-extraction calls count too. An existing file is deleted at the start; if the run ends before writing (a `--timeout` still writes), it is missing. |
 | `-q` | stderr ist komplett stumm, der Exit-Code trägt die Information. Shell-Befehle laufen nur mit `-y` oder über die allow-Liste, weil niemand eine Rückfrage sähe. |
 
 ```bash

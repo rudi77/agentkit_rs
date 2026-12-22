@@ -60,6 +60,9 @@ impl Usage {
     }
 }
 
+/// The usage of one call with the label of the model that ran it.
+pub(crate) type ModelUsage = (Option<String>, Usage);
+
 /// Ein Streaming-Chunk (vereinfacht: genau ein `choice`).
 #[derive(Debug, Clone, Default)]
 pub struct Chunk {

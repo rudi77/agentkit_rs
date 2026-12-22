@@ -159,6 +159,33 @@ fn stop_on_compaction_usage_prevents_the_next_request() {
     assert_eq!(llm.calls(), at_stop, "a request went out after the stop");
 }
 
+/// A `token_usage` event names the model that used the tokens.
+#[test]
+fn usage_events_name_their_model() {
+    let llm = Arc::new(
+        FakeLlm::new(vec![vec![Chunk::text("done"), Chunk::usage(10, 1, 0)]])
+            .with_complete_usage(COMPACTION),
+    );
+    let mut agent = Agent::builder(llm)
+        .strategy(Strategy::Plain)
+        .system("sys")
+        .build();
+    for i in 0..10 {
+        agent.memory.add_user(&format!("question {i}"));
+    }
+    assert!(agent.compact_now(None));
+    let mut models = Vec::new();
+    agent.run_cb("go", None, |ev: AgentEvent| {
+        if ev.etype == TOKEN_USAGE {
+            models.push(ev.model);
+        } else {
+            assert_eq!(ev.model, None, "{}", ev.etype);
+        }
+    });
+    // The compaction and the streamed answer.
+    assert_eq!(models, vec![Some("fake".to_string()); 2]);
+}
+
 /// A model without usage on `complete()` adds no `token_usage` event.
 #[test]
 fn compaction_without_reported_usage_adds_no_event() {
@@ -257,6 +284,43 @@ mod ctxman {
         assert!(calls >= 1, "no compaction ran");
         assert_eq!(usage.iter().filter(|u| **u == COMPACTION).count(), calls);
         assert_eq!(usage.len(), calls + 1, "{usage:?}");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A separate compaction model (`--ctx-compaction-model`) is named on its
+    /// own events, so its tokens are not billed to the agent's model.
+    #[test]
+    fn ctx_compaction_usage_names_the_compaction_model() {
+        let compaction = Arc::new(FakeLlm::new(vec![]).with_complete_usage(COMPACTION));
+        let dir = std::env::temp_dir().join(format!("agentkit_ctxmodel_{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let mut cfg = ManagedContextConfig::new(dir.clone());
+        cfg.budget_tokens = 1_000;
+        cfg.policy_overlay = Some(json!({"tokenizer": "heuristic"}));
+        cfg.compaction_llm = Some(Arc::new(SwitchLlm::new(compaction, "openai:small")));
+        let llm = Arc::new(FakeLlm::new(vec![vec![
+            Chunk::text("done"),
+            Chunk::usage(100, 2, 0),
+        ]]));
+        let ctx = ManagedContext::new(cfg, llm.clone()).unwrap();
+        for i in 0..6 {
+            ctx.add_user(&format!("message {i}: {}", "z".repeat(800)));
+        }
+        let mut agent = Agent::builder(llm)
+            .strategy(Strategy::Plain)
+            .managed_context(ctx)
+            .build();
+        let mut seen = Vec::new();
+        agent.run_cb("work", None, |ev: AgentEvent| {
+            if let EventData::TokenUsage(u) = ev.data {
+                seen.push((ev.model.unwrap(), u == COMPACTION));
+            }
+        });
+        assert!(seen.contains(&("openai:small".to_string(), true)));
+        assert!(seen.contains(&("fake".to_string(), false)));
+        assert!(seen
+            .iter()
+            .all(|(model, compaction)| *compaction == (model == "openai:small")));
         std::fs::remove_dir_all(&dir).ok();
     }
 }

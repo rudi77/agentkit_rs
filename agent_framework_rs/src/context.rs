@@ -22,7 +22,7 @@
 //! Provider-Messages (deterministisch gerendert von ctxman) statt
 //! `ShortTermMemory::messages`; alle Appends laufen zusätzlich hierher.
 
-use crate::llm::{Llm, Usage};
+use crate::llm::{Llm, ModelUsage, Usage};
 use crate::memory::LongTermMemory;
 use crate::tools::ToolRegistry;
 use serde_json::{json, Value};
@@ -356,6 +356,8 @@ pub struct ManagedContext {
     /// emits it as `token_usage` ([`ManagedContext::take_usage`]); shared with
     /// the compaction model of every session.
     usage: Arc<Mutex<Vec<Usage>>>,
+    /// The model behind `usage`; names it on the `token_usage` events.
+    compaction_llm: Arc<dyn Llm>,
     /// Baut die Dienste einer Session — für die erste und für jede nach
     /// [`ManagedContext::reset`].
     services: ServiceFactory,
@@ -428,6 +430,7 @@ impl ManagedContext {
         let fact_listener: Arc<Mutex<Option<crate::FactListener>>> = Arc::default();
         let usage: Arc<Mutex<Vec<Usage>>> = Arc::default();
         let compaction_usage = usage.clone();
+        let usage_llm = compaction_llm.clone();
         // Die Services gehören der Session. Eine Fabrik statt eines Werts, weil
         // `reset` eine FRISCHE Session braucht — mit denselben Diensten.
         let state_dir = cfg.state_dir.clone();
@@ -475,6 +478,7 @@ impl ManagedContext {
             tokenizer,
             fact_listener,
             usage,
+            compaction_llm: usage_llm,
             services,
         })
     }
@@ -538,6 +542,7 @@ impl ManagedContext {
         let tokenizer_name = tokenizer.clone();
         let usage: Arc<Mutex<Vec<Usage>>> = Arc::default();
         let compaction_usage = usage.clone();
+        let usage_llm = llm.clone();
         let services: ServiceFactory = Arc::new(move || {
             Ok(CtxmanServices {
                 blob_store: Box::new(InMemoryBlobStore::new()),
@@ -557,6 +562,7 @@ impl ManagedContext {
             snapshot_path: PathBuf::new(),
             fact_listener: Arc::default(),
             usage,
+            compaction_llm: usage_llm,
             services,
             resumed: false,
             tokenizer,
@@ -897,13 +903,18 @@ impl ManagedContext {
 
     /// The usage of the compaction and fact-extraction calls since the last
     /// call, one entry per model call that reported usage; takes it. The agent
-    /// emits each as a `token_usage` event, like the usage of a stream.
-    ///
-    /// The usage carries no model: with a separate compaction model
-    /// (`compaction_llm`), its tokens are counted with those of the agent's
-    /// model, and `--usage-file` names only the agent's model.
+    /// emits each as a `token_usage` event, like the usage of a stream; the
+    /// event also names the model (see [`crate::AgentEvent::model`]).
     pub fn take_usage(&self) -> Vec<Usage> {
         std::mem::take(&mut *self.usage.lock().unwrap())
+    }
+
+    /// [`ManagedContext::take_usage`] with the label of the compaction model.
+    pub(crate) fn take_model_usage(&self) -> Vec<ModelUsage> {
+        self.take_usage()
+            .into_iter()
+            .map(|usage| (self.compaction_llm.trace_label(), usage))
+            .collect()
     }
 
     /// Jedes Segment einzeln, in Render-Reihenfolge, plus Policy-Eckdaten —

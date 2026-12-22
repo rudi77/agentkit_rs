@@ -199,6 +199,12 @@ pub struct AgentEvent {
     /// Process-local identity shared by events of one traced agent invocation.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub run_id: Option<u64>,
+    /// `token_usage` only: label of the model that used the tokens
+    /// ([`crate::Llm::trace_label`]), which can be a fallback or a separate
+    /// compaction model. `None` for a model without a label. Not part of
+    /// [`crate::Usage`], which holds only counts that can be summed.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub model: Option<String>,
 }
 
 impl AgentEvent {
@@ -215,6 +221,15 @@ impl AgentEvent {
             call_id: String::new(),
             duration_ms: None,
             run_id: None,
+            model: None,
+        }
+    }
+
+    /// The usage of one model call and the label of the model that ran it.
+    pub(crate) fn token_usage((model, usage): crate::llm::ModelUsage) -> Self {
+        AgentEvent {
+            model,
+            ..AgentEvent::new(TOKEN_USAGE, EventData::TokenUsage(usage))
         }
     }
 
