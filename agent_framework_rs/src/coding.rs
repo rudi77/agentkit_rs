@@ -1805,6 +1805,16 @@ impl CodingTools {
             (Ok(r), Ok(p)) => (r, p),
             (Err(e), _) | (_, Err(e)) => return Ok(e),
         };
+        // A range with a path is only compared inside a repository: Git says
+        // first whether there is one, so a missing one is always reported.
+        if !range.is_empty() && !path.is_empty() {
+            let inside = self.git(dir, &["rev-parse", "--is-inside-work-tree"])?;
+            match inside.as_str() {
+                "true" => {}
+                "false" => return Ok("ERROR: no work tree here.".to_string()),
+                _ => return Ok(inside),
+            }
+        }
         let mut args: Vec<&str> = vec![
             "diff",
             "--no-ext-diff",
@@ -4424,6 +4434,52 @@ mod tests {
                 DENIED
             );
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// `git_diff` with range and path needs a repository like every other
+    /// call of the git tools; inside one the combination works as before.
+    #[test]
+    fn git_diff_with_range_and_path_needs_a_repository() {
+        let dir = temp_ws("git_diff_repo");
+        for (name, text) in [
+            ("a.txt", "one\n"),
+            ("same.txt", "one\n"),
+            ("b.txt", "two\n"),
+        ] {
+            std::fs::write(dir.join(name), text).unwrap();
+        }
+        let ct = CodingTools::new(dir.to_str().unwrap(), false);
+        for other in ["same.txt", "b.txt", "missing.txt"] {
+            for stat in [false, true] {
+                let out = ct.git_diff("", "a.txt", other, stat).unwrap();
+                assert!(
+                    out.starts_with("ERROR:") && out.contains("not a git repository"),
+                    "{other}: {out}"
+                );
+            }
+        }
+
+        let git = |args: &[&str]| {
+            let out = Command::new("git")
+                .arg("-C")
+                .arg(&dir)
+                .args(["-c", "user.email=test@example.com", "-c", "user.name=Test"])
+                .args(args)
+                .output()
+                .expect("git runs");
+            assert!(out.status.success(), "git {args:?}: {out:?}");
+        };
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["commit", "-qm", "init"]);
+        std::fs::write(dir.join("a.txt"), "changed\n").unwrap();
+        std::fs::write(dir.join("b.txt"), "changed too\n").unwrap();
+        let out = ct.git_diff("", "HEAD", "a.txt", false).unwrap();
+        assert!(out.contains("+changed") && !out.contains("b.txt"), "{out}");
+        // An unknown revision stays an error.
+        let out = ct.git_diff("", "a.txt", "same.txt", false).unwrap();
+        assert!(out.starts_with("ERROR:"), "{out}");
         std::fs::remove_dir_all(&dir).ok();
     }
 
