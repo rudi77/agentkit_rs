@@ -51,7 +51,11 @@
 //! the full arguments: a matched call whose arguments do not fit is refused,
 //! hook and tool do not run, and the agent is told to split the call. A
 //! `post_tool` hook then gets the start of the arguments with a marker at the
-//! end. In prompt, answer and result variables,
+//! end. Both also hold when only the environment as a whole is too large.
+//! What the command does with the variable is its own business: a hook that
+//! passes the arguments on to another program's command line, which has limits
+//! of its own, must exit `2` itself when that program does not start.
+//! In prompt, answer and result variables,
 //! embedded NULs become U+FFFD so the shell can receive the rest of the text.
 //!
 //! **Where the hooks come from.** `<config_dir>/hooks.json` (user-wide) and
@@ -89,10 +93,13 @@ const DEFAULT_TIMEOUT_SECS: u64 = 60;
 /// variable — Windows limits one variable to 32,767 characters.
 const MAX_ENV_TEXT: usize = 8_000;
 
-/// Largest `AGENTKIT_TOOL_ARGS` in the unit of [`env_len`]. Linux limits one
-/// variable to 128 KiB (131,072 bytes), Windows to 32,767 UTF-16 units, both
-/// including the name and the terminator.
-const MAX_ENV_ARGS: usize = if cfg!(windows) { 32_000 } else { 130_000 };
+const ARGS_VAR: &str = "AGENTKIT_TOOL_ARGS";
+
+/// Largest value of [`ARGS_VAR`] in bytes: Linux limits `NAME=value` with its
+/// terminator to 128 KiB. The same everywhere: macOS has no limit per
+/// variable, and on Windows a value of this size arrives in the hook (see the
+/// test at the limit), although the documentation names 32,767 characters.
+const MAX_ENV_ARGS: usize = 128 * 1024 - ARGS_VAR.len() - "=\0".len();
 
 /// Ends an argument text that was cut for a `post_tool` hook.
 const CUT_MARKER: &str = "…[truncated]";
@@ -214,21 +221,25 @@ impl Hooks {
         let workspace = workspace.to_path_buf();
         Arc::new(move |args: Value| {
             let args_json = args.to_string();
-            let env = |event: &'static str| {
+            let env = |event: &'static str, args_text: String| {
                 vec![
                     ("AGENTKIT_HOOK_EVENT", event.to_string()),
                     ("AGENTKIT_TOOL", name.clone()),
-                    ("AGENTKIT_TOOL_ARGS", env_args(&args_json)),
+                    (ARGS_VAR, args_text),
                 ]
             };
-            let args_fit = env_len(&args_json) <= MAX_ENV_ARGS;
+            let args_fit = args_json.len() <= MAX_ENV_ARGS;
             if let Some(h) = pre.first().filter(|_| !args_fit) {
                 return Ok(too_large(&name, h));
             }
             let cancel = run.cancel();
             let mut vermerke = String::new();
             for h in &pre {
-                match h.run(&workspace, cancel.as_ref(), &env("pre_tool")) {
+                match h.run(
+                    &workspace,
+                    cancel.as_ref(),
+                    &env("pre_tool", args_json.clone()),
+                ) {
                     Outcome::Ok => {}
                     Outcome::Block(grund) => {
                         return Ok(format!("ABGELEHNT durch Hook »{}«: {grund}", h.command));
@@ -246,9 +257,21 @@ impl Hooks {
             }
             let mut result = inner(args)?;
             for h in &post {
-                let mut env = env("post_tool");
-                env.push(("AGENTKIT_TOOL_RESULT", env_text(&result)));
-                match h.run(&workspace, cancel.as_ref(), &env) {
+                let run = |args_text: String| {
+                    let mut env = env("post_tool", args_text);
+                    env.push(("AGENTKIT_TOOL_RESULT", env_text(&result)));
+                    h.run(&workspace, cancel.as_ref(), &env)
+                };
+                let cut = || env_text(&args_json) + CUT_MARKER;
+                let outcome = if args_fit {
+                    match run(args_json.clone()) {
+                        Outcome::Failed(e) if environment_too_large(&e) => run(cut()),
+                        outcome => outcome,
+                    }
+                } else {
+                    run(cut())
+                };
+                match outcome {
                     Outcome::Ok => {}
                     Outcome::Cancelled => break,
                     Outcome::Block(meldung) => {
@@ -433,25 +456,6 @@ fn env_text(text: &str) -> String {
         .collect()
 }
 
-/// The size of `text` in the unit the operating system limits.
-fn env_len(text: &str) -> usize {
-    if cfg!(windows) {
-        text.encode_utf16().count()
-    } else {
-        text.len()
-    }
-}
-
-/// The tool arguments for the environment: in full if they fit, otherwise the
-/// start with a visible marker (no longer valid JSON).
-fn env_args(json: &str) -> String {
-    if env_len(json) <= MAX_ENV_ARGS {
-        json.to_string()
-    } else {
-        env_text(json) + CUT_MARKER
-    }
-}
-
 /// Did the command not start because arguments and environment together exceed
 /// the limit of the system (`E2BIG`, 7 on every Unix)? Windows has no such total.
 fn environment_too_large(failed: &str) -> bool {
@@ -459,12 +463,13 @@ fn environment_too_large(failed: &str) -> bool {
 }
 
 /// The result of a call whose arguments a `pre_tool` hook cannot receive. It
-/// must not run unchecked.
+/// must not run unchecked. Which hook it was only the user learns: the command
+/// may contain what the model should not see.
 fn too_large(tool: &str, h: &Hook) -> String {
+    warn_failed("pre_tool", h, "arguments too large, call refused");
     format!(
-        "ERROR: {tool} did not run: its arguments are too large to be checked by the \
-         pre_tool hook »{}«. Split the call into smaller ones.",
-        h.command
+        "ERROR: {tool} did not run: its arguments are too large to be checked by a \
+         pre_tool hook. Split the call into smaller ones."
     )
 }
 
@@ -709,7 +714,12 @@ mod event_tests {
         Arc::new(|_| Ok("tool ran".to_string()))
     }
 
-    /// Arguments of exactly `len` units, plain ASCII.
+    /// Reads what a hook wrote. Windows PowerShell 5.1 does not write UTF-8.
+    fn read(path: PathBuf) -> String {
+        String::from_utf8_lossy(&std::fs::read(path).unwrap()).into_owned()
+    }
+
+    /// Arguments of exactly `len` bytes, plain ASCII.
     fn args_of(len: usize) -> Value {
         let empty = json!({"content": ""}).to_string().len();
         json!({"content": "x".repeat(len - empty)})
@@ -720,7 +730,13 @@ mod event_tests {
     #[test]
     fn pre_hook_never_lets_oversized_arguments_through() {
         let ws = tmp("large_pre");
-        let command = format!("{}; exit 2", append("ran.txt", "checked"));
+        // The hook must receive every byte, not only start.
+        let length = if cfg!(windows) {
+            "$($env:AGENTKIT_TOOL_ARGS.Length)"
+        } else {
+            "${#AGENTKIT_TOOL_ARGS}"
+        };
+        let command = format!("{}; exit 2", append("ran.txt", length));
         let h = hooks(
             json!({"pre_tool": [{"matcher": "write_file", "command": command}]}),
             &ws,
@@ -729,12 +745,13 @@ mod event_tests {
 
         let out = f(args_of(MAX_ENV_ARGS)).unwrap();
         assert!(out.starts_with("ABGELEHNT durch Hook"), "{out}");
-        assert!(ws.join("ran.txt").exists());
+        assert_eq!(read(ws.join("ran.txt")).trim(), MAX_ENV_ARGS.to_string());
 
         std::fs::remove_file(ws.join("ran.txt")).unwrap();
         for len in [MAX_ENV_ARGS + 1, 140_000] {
             let out = f(args_of(len)).unwrap();
             assert!(out.starts_with("ERROR: write_file did not run"), "{out}");
+            assert!(!out.contains("ran.txt"), "names the command: {out}");
             assert!(!ws.join("ran.txt").exists());
         }
         // No hook matches: the size does not matter.
@@ -751,12 +768,49 @@ mod event_tests {
         let h = hooks(json!({"post_tool": [{"command": command}]}), &ws);
         let f = h.wrap("write_file", no_op(), RunHandle::new());
         assert_eq!(f(args_of(140_000)).unwrap(), "tool ran");
-        let seen = std::fs::read_to_string(ws.join("args.txt")).unwrap();
-        assert!(seen.contains("xxx"), "{seen}");
+        let seen = read(ws.join("args.txt"));
+        assert!(seen.contains("xxx") && seen.len() < 10_000);
         assert!(seen.trim().ends_with("[truncated]"), "{seen}");
 
-        let fits = json!({"path": "a.rs", "content": "y".repeat(20_000)}).to_string();
-        assert_eq!(env_args(&fits), fits);
+        std::fs::remove_file(ws.join("args.txt")).unwrap();
+        f(args_of(40_000)).unwrap();
+        assert_eq!(read(ws.join("args.txt")).trim().len(), 40_000);
+    }
+
+    /// The arguments fit, the environment as a whole does not: the same two
+    /// answers. Runs in a child with a small limit (a quarter of the stack
+    /// size on Linux) that is already mostly used up.
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_full_environment_is_handled_like_oversized_arguments() {
+        const FILLER: &str = "AGENTKIT_TEST_FILLER";
+        if std::env::var_os(FILLER).is_none() {
+            let status = std::process::Command::new("sh")
+                .args(["-c", "ulimit -s 1024 && exec \"$0\" \"$@\""])
+                .arg(std::env::current_exe().unwrap())
+                .arg("--exact")
+                .arg("hooks::event_tests::a_full_environment_is_handled_like_oversized_arguments")
+                .env_clear()
+                .env("PATH", std::env::var_os("PATH").unwrap_or_default())
+                .env(FILLER, "x".repeat(80_000))
+                .env("AGENTKIT_TEST_FILLER_2", "x".repeat(80_000))
+                .status()
+                .unwrap();
+            assert!(status.success());
+            return;
+        }
+        let ws = tmp("full_env");
+        let pre = hooks(json!({"pre_tool": [{"command": "exit 0"}]}), &ws);
+        let f = pre.wrap("write_file", no_op(), RunHandle::new());
+        assert_eq!(f(args_of(1_000)).unwrap(), "tool ran");
+        let out = f(args_of(MAX_ENV_ARGS)).unwrap();
+        assert!(out.starts_with("ERROR: write_file did not run"), "{out}");
+
+        let command = append("args.txt", &var("AGENTKIT_TOOL_ARGS"));
+        let post = hooks(json!({"post_tool": [{"command": command}]}), &ws);
+        let f = post.wrap("write_file", no_op(), RunHandle::new());
+        assert_eq!(f(args_of(MAX_ENV_ARGS)).unwrap(), "tool ran");
+        assert!(read(ws.join("args.txt")).trim().ends_with(CUT_MARKER));
     }
 
     /// The environment as a whole has a limit too. Only that start failure is

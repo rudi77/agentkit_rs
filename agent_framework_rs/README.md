@@ -561,7 +561,8 @@ sonst:
   structured arguments instead of shell strings; refs/paths that look like options are
   refused). Because they run without asking, the repository's own configuration cannot
   choose a program Git starts, no remote is contacted (an object only a remote has is an
-  error), and Git does not write to the repository. With `--sandbox` they have the same
+  error), and Git changes no content in the repository. `GIT_CONFIG`, `GIT_CONFIG_GLOBAL` and
+  `GIT_CONFIG_SYSTEM` are ignored. With `--sandbox` they have the same
   write limit as `run_shell`. Consequences: content filters defined in the repository's
   configuration are off, those in the user's stay on; changes inside a submodule show only
   with `dir` set to it; a file whose timestamp alone changed may appear in `git_diff`
