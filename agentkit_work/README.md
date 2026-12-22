@@ -39,6 +39,10 @@ agentkit work cancel graceful-swarm-shutdown      # Lauf endgültig abbrechen
 agentkit work migrate graceful-swarm-shutdown     # upgrade a journal of an older format
 ```
 
+The value of a work option always reaches the work CLI, also one like `--title=--no-graph`:
+`agentkit` takes its own flags (`--no-graph`, `--swarm`, `--trace`, …) only from the places where
+an option can stand, and never after `--`.
+
 When [model fallback](../agent_framework_rs/docs/USER_MANUAL.md#3-llm-zugang-einrichten)
 is configured, `work run` and `work resume` show each switch on stderr with
 the work item ID if you pass `--steps`. Traces record switches even when
