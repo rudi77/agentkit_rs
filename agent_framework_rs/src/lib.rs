@@ -111,8 +111,8 @@ pub use planning::{Plan, PlanningOutput, PlanningStep, Step};
 pub use coding::extract_pdf_text;
 pub use coding::{
     coding_system, git_command, purge_checkpoints, purge_workspace_checkpoints,
-    without_nested_instructions, ApproveFn, CodingTools, Guardrails, CODING_TOKEN_BUDGET,
-    HELPER_TOKEN_BUDGET, READ_ONLY_TOOLS,
+    without_nested_instructions, ApprovalRequest, ApproveFn, CodingTools, Guardrails,
+    CODING_TOKEN_BUDGET, HELPER_TOKEN_BUDGET, READ_ONLY_TOOLS,
 };
 
 // Skills
