@@ -357,45 +357,64 @@ pub struct Checkpoint {
 
 /// Approval callback for `run_shell`: gets the command, returns `true` to run
 /// it. Other tools ask with a command of their own (`web_fetch <url>`); which
-/// tool asks tells [`ApprovalRequest::current`], never the command itself.
+/// tool asks tells [`ApprovalRequest::for_command`], never the command itself.
+/// Whoever calls the callback does so through [`ApprovalRequest::ask`].
 pub type ApproveFn = Arc<dyn Fn(&str) -> bool + Send + Sync>;
 
 /// Which tool an approval is for, and what it is about to do.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct ApprovalRequest {
-    /// Name of the asking tool: `run_shell`, `shell_start` or `web_fetch`.
+    /// The asking tool: `run_shell`, `shell_start` or `web_fetch`; also
+    /// `mcp_server` (starting a server again) and `work_check` (the check
+    /// command of a work item).
     pub tool: &'static str,
-    /// What the tool acts on: the shell command, or the URL as it is fetched.
+    /// What the tool acts on: the command, or the URL as it is fetched.
     pub text: String,
 }
 
 thread_local! {
-    static APPROVAL_REQUEST: std::cell::RefCell<Option<ApprovalRequest>> =
+    /// The running approval: its command and its request.
+    static APPROVAL_REQUEST: std::cell::RefCell<Option<(String, ApprovalRequest)>> =
         const { std::cell::RefCell::new(None) };
 }
 
 impl ApprovalRequest {
-    /// The request behind the running [`ApproveFn`] call; `None` outside of
-    /// one and for a caller that names no tool (an MCP server restart).
+    pub fn new(tool: &'static str, text: &str) -> Self {
+        ApprovalRequest {
+            tool,
+            text: text.to_string(),
+        }
+    }
+
+    /// The request an [`ApproveFn`] is asked about with `command`; `None`
+    /// when nobody named the tool behind exactly this command. A callback
+    /// that asks about something else on its own thus never gets the request
+    /// it runs for.
     ///
     /// Kept beside the callback instead of in its signature, so it also gets
     /// through callbacks that wrap another one. Bound to the calling thread:
     /// a callback that asks on another thread reads it before it hands over.
-    pub fn current() -> Option<ApprovalRequest> {
-        APPROVAL_REQUEST.with(|r| r.borrow().clone())
+    pub fn for_command(command: &str) -> Option<ApprovalRequest> {
+        APPROVAL_REQUEST.with(|r| {
+            r.borrow()
+                .as_ref()
+                .filter(|(asked, _)| asked == command)
+                .map(|(_, request)| request.clone())
+        })
     }
 
-    /// Calls `approve` with `command` while this is the current request.
-    fn ask(self, approve: &ApproveFn, command: &str) -> bool {
-        /// Clears the request also when the callback panics.
-        struct Clear;
-        impl Drop for Clear {
+    /// Calls `approve` with `command` as the question about this request.
+    /// May be nested: the outer request is back when this one is answered.
+    pub fn ask(self, approve: &ApproveFn, command: &str) -> bool {
+        /// Puts the outer request back, also when the callback panics.
+        struct Restore(Option<(String, ApprovalRequest)>);
+        impl Drop for Restore {
             fn drop(&mut self) {
-                APPROVAL_REQUEST.with(|r| *r.borrow_mut() = None);
+                APPROVAL_REQUEST.with(|r| *r.borrow_mut() = self.0.take());
             }
         }
-        APPROVAL_REQUEST.with(|r| *r.borrow_mut() = Some(self));
-        let _clear = Clear;
+        let request = Some((command.to_string(), self));
+        let _outer = Restore(APPROVAL_REQUEST.with(|r| r.replace(request)));
         approve(command)
     }
 }
@@ -1901,11 +1920,7 @@ Verhalten herstellt."
         }
         if self.inner.approval
             && !self.guardrails.erlaubt(command)
-            && !(ApprovalRequest {
-                tool,
-                text: command.to_string(),
-            })
-            .ask(&self.inner.approve, command)
+            && !ApprovalRequest::new(tool, command).ask(&self.inner.approve, command)
         {
             return Some("ABGELEHNT vom Benutzer.".to_string());
         }

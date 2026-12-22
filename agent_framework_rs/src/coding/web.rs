@@ -83,11 +83,7 @@ impl CodingTools {
         }
         if self.inner.approval
             && !self.guardrails.erlaubt(&command)
-            && !(ApprovalRequest {
-                tool: "web_fetch",
-                text: url.to_string(),
-            })
-            .ask(&self.inner.approve, &command)
+            && !ApprovalRequest::new("web_fetch", url).ask(&self.inner.approve, &command)
         {
             return Ok("DENIED by the user.".to_string());
         }

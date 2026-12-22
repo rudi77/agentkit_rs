@@ -1172,7 +1172,9 @@ bindet.
   `"web_fetch": true` in `config.json` the agent gets the `web_fetch` tool: one GET of a
   public `http://` or `https://` URL. Each fetch asks for approval like a shell command (shown
   as `web_fetch <url>`, with `;`, `&`, `|`, `$`, `<`, `>` and backticks percent-encoded so the
-  URL stays one command; `-y`, `allow: ["web_fetch"]` in `config.json` or in the project
+  URL stays one command; an ACP editor shows a fetch with the plain URL instead; "always allow"
+  for it never covers a shell command that starts with `web_fetch`, nor the reverse; `-y`,
+  `allow: ["web_fetch"]` in `config.json` or in the project
   instructions skip the question, `deny: ["web_fetch"]` there blocks it even with `-y`), and
   `--dry-run` blocks it. Addresses in local or private networks (loopback, `10.x`,
   `192.168.x`, `169.254.x` with cloud metadata services, IPv6 outside global unicast, and IPv4

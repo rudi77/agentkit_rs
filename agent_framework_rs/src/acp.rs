@@ -422,7 +422,9 @@ pub fn serve_with_options(
 /// The approval callback of a session: asks the editor. "Always allow" holds
 /// for the program (first word) in this session, like `[i]mmer` in the CLI.
 /// For a chain (`cd x && cargo build`) it remembers the programs of all parts,
-/// and the chain runs without a question only if all of them are allowed.
+/// and the chain runs without a question only if all of them are allowed. An
+/// allowed `web_fetch` allows no shell command of that name, nor the reverse
+/// ([`crate::config::shell_programme`]).
 fn permission_asker(wire: Arc<Wire>, sid: String, mode: Arc<Mutex<SessionMode>>) -> ApproveFn {
     let erlaubt: Arc<Mutex<HashSet<String>>> = Arc::default();
     let zaehler = Arc::new(AtomicU64::new(1));
@@ -439,7 +441,7 @@ fn permission_asker(wire: Arc<Wire>, sid: String, mode: Arc<Mutex<SessionMode>>)
         }
         // Only the asking tool decides how the request is shown. The command
         // text must not: a shell command can start with `web_fetch` too.
-        let (title, kind, raw_input) = match ApprovalRequest::current() {
+        let (title, kind, raw_input) = match ApprovalRequest::for_command(command) {
             Some(request) if request.tool == "web_fetch" => (
                 format!("Fetch: {}", request.text),
                 "fetch",
@@ -1033,7 +1035,53 @@ mod tests {
             asked_for("run_shell", json!({"command": command})),
             json!(["execute", format!("Shell: {command}"), {"command": command}])
         );
-        assert_eq!(ApprovalRequest::current(), None);
+        let _ = std::fs::remove_dir_all(ws);
+    }
+
+    /// "Always allow" holds for the tool it was given for: the first call of
+    /// each tool asks, the second does not, in either order.
+    #[cfg(feature = "web")]
+    #[test]
+    fn always_allow_holds_per_tool() {
+        let ws = std::env::temp_dir().join(format!("agentkit_acp_always_{}", std::process::id()));
+        // Refused after the approval: a local address, an unknown program.
+        let fetch = ("web_fetch", json!({"url": "http://127.0.0.1:9/"}));
+        let shell = (
+            "run_shell",
+            json!({"command": "web_fetch http://127.0.0.1:9/"}),
+        );
+        for (first, second) in [(&fetch, &shell), (&shell, &fetch)] {
+            let (output, messages) = channel::<Value>();
+            let wire = Wire::new(Mitschnitt(output, Arc::default()));
+            let (replies, input) = channel::<Vec<u8>>();
+            jsonrpc::spawn_reader(BufReader::new(Kanal(input, Vec::new())), &wire.peer, None);
+            let editor = std::thread::spawn(move || {
+                let mut asked = Vec::new();
+                for m in messages {
+                    asked.push(m["params"]["toolCall"]["kind"].clone());
+                    let reply = json!({"jsonrpc": "2.0", "id": m["id"], "result": {
+                        "outcome": {"outcome": "selected", "optionId": "allow_always"}}});
+                    replies.send(format!("{reply}\n").into_bytes()).unwrap();
+                }
+                asked
+            });
+            let mode = Arc::new(Mutex::new(SessionMode::Ask));
+            let approve = permission_asker(Arc::new(wire), "s1".into(), mode);
+            let mut tools = ToolRegistry::new();
+            crate::CodingTools::with_approve(ws.to_str().unwrap(), true, approve, 10)
+                .with_web_fetch(true)
+                .register(&mut tools, None);
+            for (tool, args) in [first, first, second, second] {
+                let out = tools.call(tool, args.clone()).unwrap();
+                assert!(
+                    !out.contains("DENIED") && !out.contains("ABGELEHNT"),
+                    "{out}"
+                );
+            }
+            drop(tools);
+            let kind = |tool: &str| tool_kind(tool);
+            assert_eq!(editor.join().unwrap(), [kind(first.0), kind(second.0)]);
+        }
         let _ = std::fs::remove_dir_all(ws);
     }
 
