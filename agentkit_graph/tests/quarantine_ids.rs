@@ -206,3 +206,130 @@ fn an_open_store_does_not_reuse_the_ids_either() {
         ["Backup -> Tape", "Deploy -> ?", "Prod -> Linux"]
     );
 }
+
+/// Every document and index file below `dir` with its content, sorted.
+fn documents(dir: &Path) -> Vec<(PathBuf, String)> {
+    let mut found = Vec::new();
+    for entry in std::fs::read_dir(dir).unwrap().flatten() {
+        let path = entry.path();
+        if path.is_dir() {
+            found.extend(documents(&path));
+        } else if path.file_name().unwrap().to_string_lossy().contains(".md") {
+            let text = std::fs::read_to_string(&path).unwrap_or_default();
+            found.push((path, text));
+        }
+    }
+    found.sort();
+    found
+}
+
+/// Recording `subject uses object` is refused because of the user's own file,
+/// and no document changes.
+fn assert_refused(bundle: &Bundle, subject: &str, object: &str) {
+    let before = documents(&bundle.0);
+    let draft = ClaimDraft::new(subject, "uses", object, SourceDraft::new("test_run"));
+    let err = GraphStore::open(&bundle.0)
+        .unwrap()
+        .submit(
+            GraphWriteCommand::RecordClaim(draft),
+            &GraphAccess::session("tester", "ws", "s1"),
+        )
+        .unwrap_err()
+        .to_string();
+    assert!(err.contains("not a graph document"), "{err}");
+    assert_eq!(documents(&bundle.0), before);
+}
+
+/// The entity lies at another path since the quarantine, and the user has put
+/// an own note at its original one.
+#[test]
+fn an_own_note_at_the_path_of_a_quarantined_document_is_not_overwritten() {
+    for keep_broken in [true, false] {
+        let bundle = Bundle::new(&format!("note_{keep_broken}"));
+        bundle.learn("Foo", "Bar");
+        let document = bundle.document("foo");
+        let broken = quarantine(&document);
+        bundle.learn("Foo", "Baz");
+        if !keep_broken {
+            std::fs::remove_file(&broken).unwrap();
+        }
+        std::fs::write(&document, "# My own note\n").unwrap();
+
+        assert_refused(&bundle, "Foo", "Qux");
+
+        // Moved away as the message says, the same claim is recorded.
+        std::fs::rename(&document, document.with_file_name("note.md")).unwrap();
+        bundle.learn("Foo", "Qux");
+        assert_eq!(bundle.claims(), ["Foo -> Baz", "Foo -> Qux"]);
+    }
+}
+
+/// `Foo E3` needs the file in which `Foo` lies since the quarantine, so `Foo`
+/// has to go back to its original path, where the note is.
+#[test]
+fn an_own_note_is_not_overwritten_by_a_displaced_record_either() {
+    let bundle = Bundle::new("note_displaced");
+    bundle.learn("Foo", "Bar");
+    let document = bundle.document("foo");
+    let broken = quarantine(&document);
+    bundle.learn("Foo", "Baz");
+    assert!(document.with_file_name("foo-e3.md").exists());
+    std::fs::remove_file(&broken).unwrap();
+    std::fs::write(&document, "# My own note\n").unwrap();
+
+    assert_refused(&bundle, "Foo E3", "Qux");
+}
+
+/// `Foo` in `foo-e3.md` since a quarantine that has ended, and the store opened
+/// before the user puts `text` at `foo.md`.
+fn note_beside_an_open_store(name: &str, text: &str) -> (Bundle, GraphStore, PathBuf) {
+    let bundle = Bundle::new(name);
+    bundle.learn("Foo", "Bar");
+    let document = bundle.document("foo");
+    let broken = quarantine(&document);
+    bundle.learn("Foo", "Baz");
+    std::fs::remove_file(broken).unwrap();
+    let store = GraphStore::open(&bundle.0).unwrap();
+    std::fs::write(&document, text).unwrap();
+    (bundle, store, document)
+}
+
+/// Opening the graph with this file fails, but the store is open already.
+#[test]
+fn an_unreadable_file_at_the_target_ends_the_commit() {
+    let text = "---\ntitle: a\ntitle: b\n---\n\nMy note\n";
+    let (bundle, store, document) = note_beside_an_open_store("unreadable", text);
+    let before = documents(&bundle.0);
+
+    let draft = ClaimDraft::new("Foo", "uses", "Qux", SourceDraft::new("test_run"));
+    let access = GraphAccess::session("tester", "ws", "s1");
+    let err = store
+        .submit(GraphWriteCommand::RecordClaim(draft), &access)
+        .unwrap_err()
+        .to_string();
+
+    assert!(err.contains("nothing changed"), "{err}");
+    assert!(err.contains("foo.md"), "{err}");
+    assert_eq!(documents(&bundle.0), before);
+    assert_eq!(std::fs::read_to_string(document).unwrap(), text);
+}
+
+/// The layout names `foo.md` as the old path of `Foo`. A promotion must not
+/// delete what the user has put there, readable or not.
+#[test]
+fn a_promotion_does_not_delete_an_own_note() {
+    for (name, text) in [
+        ("promote_note", "# My own note\n"),
+        ("promote_unreadable", "---\ntitle: a\ntitle: b\n---\n"),
+    ] {
+        let (_bundle, store, document) = note_beside_an_open_store(name, text);
+        let claim_id = store.snapshot().claims().next().unwrap().id.clone();
+        let access = GraphAccess::session("tester", "ws", "s1");
+
+        store
+            .submit(GraphWriteCommand::PromoteClaim { claim_id }, &access)
+            .unwrap();
+
+        assert_eq!(std::fs::read_to_string(document).unwrap(), text, "{name}");
+    }
+}
