@@ -1866,8 +1866,9 @@ asked, also for calls of its sub-agents and swarm members. The restart limit is 
 all of them, as they share the connection. A client registered with `MCPClient::register`
 is asked only through its own `set_restart_approval`. Without approval the server
 stays down. The old process and everything it started are ended before the new one
-starts, so a server behind `npx`, `uvx` or `sh -c` does not stay behind. At most three restarts per server connection, then the server stays down with
-an error naming it. A cancelled run does not wait for or start a restart. The call that
+starts, so a server behind `npx`, `uvx` or `sh -c` does not stay behind. At most three
+restarts without a successful tool call in between, then the server stays down with an
+error naming it. A cancelled run does not wait for or start a restart. The call that
 was running when the server died returns an error and is never repeated, since it may
 already have had an effect. The tool list stays as loaded at connect: a tool the
 restarted server no longer offers, or offers with other annotations (`readOnlyHint`,
@@ -1879,9 +1880,9 @@ A URL server (Streamable HTTP) signals an expired session with `404 Not Found`
 on a request that carried its `Mcp-Session-Id`. The next tool, resource or prompt
 request first runs a fresh `initialize` on the same URL with the same headers.
 The call that got the `404` returns an error and is never sent again. No
-approval is asked, since no local code runs. The bound (three new sessions per server
-connection), the fixed tool list and the cancel behaviour are those of a stdio
-restart; a run cancelled while the new session is negotiated sends no call. A stop
+approval is asked, since no local code runs. The bound (three new sessions without a
+successful tool call in between, so ended idle sessions do not add up), the fixed tool
+list and the cancel behaviour are those of a stdio restart; a run cancelled while the new session is negotiated sends no call. A stop
 during a call returns at once, as on stdio: the server gets `notifications/cancelled`
 and its late answer is dropped. Any other
 HTTP error, also one that reaches a call in flight on the ended session, and a `404`
