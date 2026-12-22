@@ -102,8 +102,9 @@ fn every_subcommand_refuses_a_project_id_that_leaves_the_work_root() {
     let root = root.to_str().unwrap();
     for bad in [relative.as_str(), absolute.as_str()] {
         let by_position: [&[&str]; 11] = [
-            &["run", "-y"],
-            &["resume", "-y"],
+            // `--demo`: AGENTKIT_PROVIDER of the environment plays no part.
+            &["run", "-y", "--demo"],
+            &["resume", "-y", "--demo"],
             &["status"],
             &["items"],
             &["events"],
