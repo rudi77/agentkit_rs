@@ -26,7 +26,7 @@ use std::io::IsTerminal;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::Mutex;
 
-use agentkit::{load_dotenv, load_user_config, read_stdin_context, ExitCode, RunStrategy, Usage};
+use agentkit::{load_dotenv, load_user_config, read_stdin_context, ExitCode, RunStrategy};
 use agentkit_app::packages::Kind;
 
 #[cfg(all(feature = "tui", feature = "graph"))]
@@ -85,11 +85,7 @@ static CURRENT_CANCEL: Mutex<Option<agentkit::Cancel>> = Mutex::new(None);
 static TIMED_OUT: AtomicBool = AtomicBool::new(false);
 /// Gemessener Verbrauch aller Läufe dieses Prozesses (Haupt-Agent, Sub-Agenten,
 /// Wiederholungen, `--each`-Zeilen) — Grundlage für `--usage-file`.
-static RUN_USAGE: Mutex<Usage> = Mutex::new(Usage {
-    input_tokens: 0,
-    output_tokens: 0,
-    cached_input_tokens: 0,
-});
+static RUN_USAGE: Mutex<pipe::RunUsage> = Mutex::new(pipe::RunUsage::new());
 /// `--usage-file`: Zielpfad, gesetzt vor dem ersten Modell-Call. Auch der
 /// Timeout-Wächter schreibt die Datei, bevor er den Prozess hart beendet.
 static USAGE_FILE: std::sync::OnceLock<String> = std::sync::OnceLock::new();
@@ -265,6 +261,7 @@ fn main() -> std::io::Result<()> {
     if args.quiet {
         silence_stderr();
     }
+    start::resolve_swarm(&mut args);
     // Die Vertrauensfrage zu einem fremden Projekt-Graphen stellt nur, wer
     // einen Menschen vor sich hat und dessen stdin nicht als Eingabe braucht.
     let graph_fragbar = !args.quiet
@@ -723,7 +720,7 @@ fn launch_tui(args: &Args) -> std::io::Result<()> {
             prompt_commands,
             fact_listener: graph_fakten,
             on_exit: graph_ende,
-            extra_tools: extras.build(),
+            extra_tools: extras.build_with_swarm_limits(args.swarm_limits.clone()),
             session: args.session.clone(),
             // Demo mode builds no file tools; the TUI then ignores the directory.
             undo_dir: aufbau::undo_dir(args),
