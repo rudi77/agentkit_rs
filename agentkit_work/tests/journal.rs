@@ -1076,6 +1076,111 @@ fn a_compacted_journal_reopens_to_the_same_state() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Random valid and invalid events, checkpoints, restarts and readers that
+/// hold a snapshot for a while. The store reuses replaced states, so a
+/// rejected event or a held snapshot must never leak into a later state.
+#[test]
+fn random_events_replay_to_the_live_state_and_never_change_a_held_snapshot() {
+    use agentkit_work::AttemptStatus;
+
+    for seed in 1..=20u64 {
+        let dir = tmp_dir(&format!("random_events_{seed}"));
+        let mut store = store_with_running_item(&dir);
+        let mut held = Vec::new();
+        let mut rejected = 0;
+        let mut random = seed;
+        for at_ms in 1..=300u64 {
+            // Linear congruential generator: reproducible without a dependency.
+            random = random
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            let pick = |shift: u32, n: u64| (random >> shift) % n;
+            let state = store.snapshot();
+            let item_id = format!("W-{}", 1 + pick(40, state.items.len() as u64 + 1));
+            let attempt = format!("A-{}", 1 + pick(48, state.attempts.len() as u64 + 1));
+            let event = match pick(33, 9) {
+                0 => WorkEvent::WorkItemCreated {
+                    item: item(&item_id, at_ms),
+                },
+                1 | 2 => WorkEvent::WorkItemClaimed {
+                    item: item_id,
+                    agent: "worker-1".into(),
+                    attempt: state.next_attempt_id(),
+                    lease_expires_ms: at_ms,
+                    at_ms,
+                },
+                // A wrong attempt fails after `apply` has touched the item.
+                3 | 4 => WorkEvent::LeaseRenewed {
+                    item: item_id,
+                    attempt,
+                    lease_expires_ms: at_ms,
+                    at_ms,
+                },
+                5 => WorkEvent::AttemptFinished {
+                    attempt,
+                    status: AttemptStatus::Failed,
+                    summary: None,
+                    failure: None,
+                    steps: 1,
+                    tool_calls: 1,
+                    at_ms,
+                },
+                6 => WorkEvent::WorkItemFailed {
+                    item: item_id,
+                    attempt,
+                    at_ms,
+                },
+                7 => WorkEvent::WorkItemReleased {
+                    item: item_id,
+                    reason: "test".into(),
+                    at_ms,
+                },
+                _ => WorkEvent::WorkItemDeleted {
+                    item: item_id,
+                    at_ms,
+                },
+            };
+            let before = (*state).clone();
+            // Often a reader keeps the snapshot across the next commits.
+            if pick(20, 3) == 0 {
+                held.push((state, before.clone()));
+            } else {
+                drop(state);
+            }
+            // Checkpoints journal the live state, so replay alone could repeat
+            // a wrong one. Compare with the same event on an unshared copy.
+            let mut expected = before.clone();
+            if store.submit(event.clone()).is_ok() {
+                expected.apply(&event).unwrap();
+                expected.seq += 1;
+            } else {
+                rejected += 1;
+                expected = before;
+            }
+            assert_eq!(*store.snapshot(), expected, "seed {seed}, step {at_ms}");
+            if pick(24, 20) == 0 {
+                store.checkpoint().unwrap();
+            }
+            if pick(28, 5) == 0 {
+                held.clear();
+            }
+            for (snapshot, copy) in &held {
+                assert_eq!(**snapshot, *copy, "seed {seed}, step {at_ms}");
+            }
+            if at_ms % 100 == 0 {
+                let live = store.snapshot();
+                assert_eq!(WorkStore::open_read_only(&dir).unwrap(), *live);
+                drop(store);
+                store = WorkStore::open(&dir).unwrap();
+                assert_eq!(store.snapshot(), live);
+            }
+        }
+        assert!((1..300).contains(&rejected), "both outcomes: {rejected}");
+        drop(store);
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
 #[test]
 #[ignore = "manual release benchmark, see README"]
 fn work_state_clone_and_event_append() {

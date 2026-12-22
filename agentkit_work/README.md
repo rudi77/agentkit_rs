@@ -1673,14 +1673,15 @@ times individual `WorkStore::submit(LeaseRenewed)` calls, then times deep
 `WorkState::clone` calls on the final snapshot. Separate batches keep a
 standalone clone and drop from warming the cache and allocator before every
 submit. The clone timer excludes snapshot acquisition and destruction.
-Submit includes the clone, event application, JSONL write and flush, snapshot
-replacement and disposal of the old state. Each heartbeat updates the same item
+Submit includes event application, JSONL write and flush and snapshot
+replacement; until #401 it also included the clone and disposal of the old
+state. Each heartbeat updates the same item
 and lease, keeping the map sizes constant. Setup and event construction are
 outside the timers.
 
 Each batch has 50 warm-ups and 501 timed samples per size and reports p50 and p95.
 These are the ranges of medians and their per-run ratios across three release
-runs on Windows x86-64 with Rust 1.100.1.
+runs on Windows x86-64 with Rust 1.100.1, before #401.
 
 | Items | Clone (µs) | Journaled submit (µs) | Clone / submit |
 |---:|---:|---:|---:|
@@ -1688,13 +1689,30 @@ runs on Windows x86-64 with Rust 1.100.1.
 | 100 | 23.9–35.2 | 38.1–38.3 | 62.7–92.1% |
 | 1,000 | 191.6–252.8 | 344.0–361.4 | 55.7–70.0% |
 
-At 1,000 items the median clone stayed below 1 ms, but exceeded half the
-median submit time in every run. That meets the proposed criterion for
-investigating shared maps. The ratio estimates relative cost from separate
-timings. It does not predict the savings from `Arc` sharing. A heartbeat
-mutates both `items` and `leases`, so copying maps on first write would still
-copy the largest map here. A follow-up should compare that design on states
-with accumulated attempts and artifacts as well.
+At 1,000 items the median clone exceeded half the median submit time in every
+run. Since #401 `submit` no longer clones per event. The writer keeps the
+snapshot it replaced last, applies the one event that snapshot is missing, and
+then applies the new event to it. The two states take turns. An event that
+touches single records, such as the measured heartbeat, therefore costs about
+the same at any number of items. An event that scans all items, such as
+canceling a run, still grows with their number, and its scan now runs twice:
+once per state. Median submit times of five runs each, old and new alternating
+on a busy machine, with the full range in parentheses:
+
+| Items | Submit before #401 (µs) | Submit since #401 (µs) |
+|---:|---:|---:|
+| 10 | 13.4 (9.4–14.3) | 7.0 (5.1–7.2) |
+| 100 | 54.7 (34.4–58.3) | 5.1 (4.9–7.0) |
+| 1,000 | 394.6 (295.1–477.2) | 5.1 (5.0–6.8) |
+
+The last column of the benchmark now relates a full clone to a submit without
+one. It was 50.7–71.0% at 10 items and exceeds 100% from 100 items on. A full
+clone remains in three cases: the first commit after opening, the commit after
+a rejected event or a failed journal write, and a commit whose spare state a
+reader still holds. Shared map entries (`Arc` values) were the alternative.
+They would still copy every key and map node per event and would change the
+public field types of `WorkState`. The price of the chosen way is a second copy
+of the state in memory.
 
 ## Measuring checkpoint growth (#320)
 
