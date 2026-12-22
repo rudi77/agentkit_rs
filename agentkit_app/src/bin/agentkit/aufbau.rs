@@ -41,9 +41,8 @@ pub(super) fn apply_hooks_flag(args: &Args) {
 /// switch it off. `--sandbox-no-tcp` (#312) works the same way through
 /// `AGENTKIT_SANDBOX_NO_TCP=1`, which implies the sandbox.
 ///
-/// Not in the option table: an entry there must also appear in the help and
-/// the completions, whose golden fixtures change only with the maintainer's
-/// approval.
+/// Not in the option table: both options are gone before the parser runs. The
+/// help and the completions list them by hand.
 pub(super) fn apply_sandbox_flag(argv: &mut Vec<String>) {
     if take_sandbox_flag(argv) {
         std::env::set_var(agentkit::sandbox::SANDBOX_ENV, "1");
