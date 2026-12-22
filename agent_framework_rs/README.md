@@ -1868,7 +1868,10 @@ asked, also for calls of its sub-agents and swarm members. The restart limit is 
 all of them, as they share the connection. A client registered with `MCPClient::register`
 is asked only through its own `set_restart_approval`. Without approval the server
 stays down. The old process and everything it started are ended before the new one
-starts, so a server behind `npx`, `uvx` or `sh -c` does not stay behind. At most three restarts per server connection, then the server stays down with
+starts, so a server behind `npx`, `uvx` or `sh -c` does not stay behind; the client waits
+up to 2 s for their end. Not covered: on Unix a process that left the process group
+(`setsid`), and, if the system refused to tie the server to agentkit, what a wrapper left
+running that has already exited. At most three restarts per server connection, then the server stays down with
 an error naming it. A cancelled run does not wait for or start a restart. The call that
 was running when the server died returns an error and is never repeated, since it may
 already have had an effect. The tool list stays as loaded at connect: a tool the

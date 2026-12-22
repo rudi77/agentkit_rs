@@ -723,7 +723,12 @@ impl Drop for Server {
             let _ = self.send(json!({"jsonrpc": "2.0", "method": "exit"}));
         }
         self.out.take();
-        child_process::shut_down(&mut self.child, Some(&mut self.lifeline), SHUTDOWN_GRACE);
+        child_process::shut_down(
+            &mut self.child,
+            Some(&mut self.lifeline),
+            SHUTDOWN_GRACE,
+            Duration::ZERO,
+        );
     }
 }
 

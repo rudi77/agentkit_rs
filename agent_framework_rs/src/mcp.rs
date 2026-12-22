@@ -288,6 +288,10 @@ struct Session {
 /// How long a server gets to exit after its stdin is closed before it is killed.
 const SHUTDOWN_GRACE: Duration = Duration::from_secs(2);
 
+/// How long to wait after the kill until no process of the server is left. A
+/// replacement may need the port or file they held.
+const TREE_END_LIMIT: Duration = Duration::from_secs(2);
+
 /// Orderly stdio shutdown (MCP lifecycle): close stdin, wait a bounded time,
 /// then kill. `Child::drop` neither waits nor kills, so without this every
 /// server that ignores EOF on stdin would be orphaned, also when the handshake
@@ -301,13 +305,21 @@ impl Drop for Session {
 impl Session {
     /// Closes stdin, waits at most [`SHUTDOWN_GRACE`] for the exit, then ends
     /// what is left of the process tree: a server started through a wrapper
-    /// (`sh -c`, `npx`, `uvx`) is not the direct child. Safe to repeat: an
-    /// exited process stays exited.
+    /// (`sh -c`, `npx`, `uvx`) is not the direct child. Waits at most
+    /// [`TREE_END_LIMIT`] for the end of the tree. Without a lifeline this is
+    /// best effort: a wrapper that still runs is ended with its tree, what an
+    /// already dead one left behind is not. Safe to repeat: an exited process
+    /// stays exited.
     fn shut_down(&self) {
         self.peer.close();
         let mut child = self.child.lock().unwrap_or_else(|p| p.into_inner());
         let mut lifeline = self.lifeline.lock().unwrap_or_else(|p| p.into_inner());
-        child_process::shut_down(&mut child, lifeline.as_mut(), SHUTDOWN_GRACE);
+        child_process::shut_down(
+            &mut child,
+            lifeline.as_mut(),
+            SHUTDOWN_GRACE,
+            TREE_END_LIMIT,
+        );
     }
 
     /// The process exited, or the reader saw the end of its stdout. Checks
@@ -1053,8 +1065,9 @@ impl Link {
     /// Starts the dead server again, after the same approval `run_shell`
     /// gets: its code may have changed since connect (an agent can edit it).
     /// The old process tree is ended first, also the part a dead wrapper left
-    /// behind, so two servers never run at once (on Unix except for a process
-    /// that left its group, see [`Lifeline`]). A URL server gets a new session
+    /// behind, so two servers do not run at once. Exceptions: on Unix a process
+    /// that left its group, a server without a [`Lifeline`], and a process that
+    /// takes longer than [`TREE_END_LIMIT`] to end. A URL server gets a new session
     /// instead, without approval: no local code runs, and URL and headers are
     /// the ones the user configured.
     fn restart(&self, state: &mut LinkState, caller: Caller<'_>) -> Result<(), String> {
@@ -4429,7 +4442,7 @@ done"#;
         std::fs::remove_file(&file).ok();
         assert!(process_runs(&pid), "wrapped server not running");
         inner.shut_down();
-        assert_ended(&pid);
+        assert!(!process_runs(&pid), "shut_down did not wait for the end");
     }
 
     /// The wrapper died, the process it started did not: the restart ends
@@ -4439,7 +4452,8 @@ done"#;
     fn restart_ends_what_a_dead_wrapper_left_running() {
         let file = mitschnitt_datei("left_running");
         // Each start notes whether the worker of the previous one still runs.
-        let script = r#"old=$(tail -n 1 "$1")
+        let script = r#"[ -n "$(ps -o stat= -p $$)" ] || echo "ps is unusable" >> "$1.old"
+old=$(tail -n 1 "$1")
 if [ -n "$old" ]; then
   case "$(ps -o stat= -p "$old")" in ''|Z*) echo ended >> "$1.old";; *) echo running >> "$1.old";; esac
 fi
