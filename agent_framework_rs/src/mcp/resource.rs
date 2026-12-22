@@ -7,7 +7,8 @@
 //! The model gets text only. A binary resource is reported by URI, type and
 //! size; its bytes never reach the history.
 
-use super::{call_timeout, Caller, Link, MCPClient, Operation, CANCELLED, RESOURCE_TOOL};
+use super::session::{call_timeout, Caller, Link, Operation, CANCELLED};
+use super::{MCPClient, RESOURCE_TOOL};
 use crate::agent::RunHandle;
 use crate::memory::TRUNCATE_LIMIT;
 use crate::tools::{ToolEffect, ToolRegistry};

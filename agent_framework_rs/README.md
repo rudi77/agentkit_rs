@@ -161,7 +161,7 @@ sonst:
   `powershell`, jeweils mit `-NoProfile -NonInteractive`. Kein Python-Pendant.
 - **Timeout and cancellation end the whole process tree, on Windows too.** On Unix the child's
   process group gets SIGKILL. On Windows a foreground command runs in the same kind of Job
-  Object as a background shell (`src/coding/shells/lifeline.rs`), so closing the job ends every
+  Object as a background shell (`src/child_process.rs`), so closing the job ends every
   descendant, including one whose parent already exited, and so does a forced exit of agentkit.
   A command that ends regularly releases its job first: a server it left running stays alive.
   If the job cannot be set up, `taskkill /T /F` ends the tree as before; when that fails, the
@@ -853,7 +853,7 @@ sonst:
   The table is shared by all clones of `CodingTools` (a sub-agent can poll its parent's
   server); when the last clone is dropped, still-running shells are killed. A hard
   `process::exit` (second Ctrl-C, `--timeout` watchdog) skips that, so each shell's tree is
-  also tied to a lifeline (`src/coding/shells/lifeline.rs`) that the operating system closes
+  also tied to a lifeline (`src/child_process.rs`) that the operating system closes
   on any exit: a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` on Windows (it also
   catches grandchildren whose parent already exited, which `taskkill /T` misses); on Unix a
   guard process that starts first, leads the process group the shell joins, ignores catchable
@@ -1869,6 +1869,12 @@ The request timeout covers time in the queue, the write and the reply.
 A request that times out while still queued is skipped. A write that has
 already started may finish after the caller times out.
 
+A stdio server does not get the Ctrl-C that stops the current turn: it runs in a process
+group of its own. When agentkit is killed or exits by force, the operating system ends the
+server too. Two exceptions: on Unix a process that left the group (`setsid`) lives on, and
+if the system refuses the tie (guard process or Job Object), the server starts without it
+and only sees the end of its stdin.
+
 When a stdio server exits or closes stdout, the next tool, resource or prompt
 request starts it again with the same command and a new handshake. The
 server's code may have changed since the start (an agent can
@@ -1881,9 +1887,13 @@ enable restarts with `MCPClient::set_restart_approval` or `McpHub::set_restart_a
 asked, also for calls of its sub-agents and swarm members. The restart limit is shared by
 all of them, as they share the connection. A client registered with `MCPClient::register`
 is asked only through its own `set_restart_approval`. Without approval the server
-stays down. The old process is ended before the new one
-starts. At most three restarts per server connection, then the server stays down with
-an error naming it. A cancelled run does not wait for or start a restart. The call that
+stays down. The old process and everything it started are ended before the new one
+starts, so a server behind `npx`, `uvx` or `sh -c` does not stay behind; the client waits
+up to 2 s for their end. Not covered: on Unix a process that left the process group
+(`setsid`), and, if the system refused to tie the server to agentkit, what a wrapper left
+running that has already exited. At most three restarts without a successful tool,
+resource or prompt call in between, then the server stays down with an
+error naming it. A cancelled run does not wait for or start a restart. The call that
 was running when the server died returns an error and is never repeated, since it may
 already have had an effect. The tool list stays as loaded at connect: a tool the
 restarted server no longer offers, or offers with other annotations (`readOnlyHint`,
@@ -1895,9 +1905,12 @@ A URL server (Streamable HTTP) signals an expired session with `404 Not Found`
 on a request that carried its `Mcp-Session-Id`. The next tool, resource or prompt
 request first runs a fresh `initialize` on the same URL with the same headers.
 The call that got the `404` returns an error and is never sent again. No
-approval is asked, since no local code runs. The bound (three new sessions per server
-connection), the fixed tool list and the cancel behaviour are those of a stdio
-restart; a run cancelled while the new session is negotiated sends no call. Any other
+approval is asked, since no local code runs. The bound (three new sessions without a
+successful call in between, so ended idle sessions do not add up), the fixed tool
+list and the cancel behaviour are those of a stdio restart; a run cancelled while the new session is negotiated sends no call. A stop
+during a call returns at once, as on stdio: the server gets `notifications/cancelled`
+and its late answer is dropped. While four stopped calls still wait for a server that does
+not answer, further calls to it are refused with an error. Any other
 HTTP error, also one that reaches a call in flight on the ended session, and a `404`
 without a session id, stays a plain error of that call. Redirects are still not
 followed, and errors carry only the status, never the URL or the server's error page.
