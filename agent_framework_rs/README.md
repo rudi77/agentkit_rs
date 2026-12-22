@@ -555,7 +555,9 @@ sonst:
   configuration (`core.fsmonitor`, pager, external diff and textconv drivers are switched
   off), and `write_file`/`edit_file` do not write below `.git/`. Inherited `GIT_DIR`,
   `GIT_WORK_TREE` and the other repository-location variables (an agent started from a Git
-  hook) are dropped, so they always report on the workspace. Part of `READ_ONLY_TOOLS`, so
+  hook) are dropped, so they report on the repository the workspace belongs to; if the
+  workspace is a folder inside a larger repository, that includes changes outside the
+  folder. `git_command` does the same for the other Git calls of the crates. Part of `READ_ONLY_TOOLS`, so
   the `reviewer`/`explorer` roles see diffs and history without `run_shell` approvals. Basis
   of the PR review example (`examples/pr_review`).
 - **Invalid UTF-8** (`src/coding.rs`). Unlike Python's lossy reads, `read_file`

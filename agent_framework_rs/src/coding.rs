@@ -2726,9 +2726,19 @@ const GIT_LOCATION_VARS: &[&str] = &[
     "GIT_SHALLOW_FILE",
 ];
 
-/// `git -C <repo>` that stays with that repository, whatever the environment
-/// says ([`GIT_LOCATION_VARS`]), and cannot start a program from the
-/// repository's own configuration.
+/// `git` that finds its repository from its directory, whatever the
+/// environment says ([`GIT_LOCATION_VARS`]). For every Git call about a
+/// workspace, here and in the other crates.
+pub fn git_command() -> Command {
+    let mut cmd = Command::new("git");
+    for var in GIT_LOCATION_VARS {
+        cmd.env_remove(var);
+    }
+    cmd
+}
+
+/// [`git_command`] with `-C <repo>` that cannot start a program from the repository's own
+/// configuration.
 ///
 /// That configuration is workspace content, so it is untrusted, and the
 /// callers (the `git_*` tools, the Git filter of `glob_files`/`grep`) run
@@ -2737,14 +2747,11 @@ const GIT_LOCATION_VARS: &[&str] = &[
 /// `git_show` also disable external diff and textconv drivers in their own
 /// arguments.
 fn hardened_git(repo: &Path) -> Command {
-    let mut cmd = Command::new("git");
+    let mut cmd = git_command();
     cmd.arg("-C")
         .arg(repo)
         .args(["-c", "color.ui=false"])
         .args(["-c", "core.fsmonitor=false", "-c", "core.pager=cat"]);
-    for var in GIT_LOCATION_VARS {
-        cmd.env_remove(var);
-    }
     cmd
 }
 
@@ -3637,34 +3644,58 @@ mod tests {
             return;
         }
         let dir = temp_ws("git_location");
+        // Neither the user's Git configuration nor an inherited variable may
+        // reach these repositories, and the test never runs `git config`.
+        let no_config = dir.join("empty.gitconfig");
+        std::fs::write(&no_config, "").unwrap();
+        let isolate = |cmd: &mut Command| {
+            for (name, _) in std::env::vars_os() {
+                if name.to_string_lossy().to_uppercase().starts_with("GIT_") {
+                    cmd.env_remove(&name);
+                }
+            }
+            cmd.env("GIT_CONFIG_NOSYSTEM", "1")
+                .env("GIT_CONFIG_GLOBAL", &no_config);
+        };
         for name in ["mine", "other"] {
             let repo = dir.join(name);
             std::fs::create_dir_all(&repo).unwrap();
             let git = |args: &[&str]| {
-                let done = hardened_git(&repo).args(args).output().unwrap();
+                let mut cmd = hardened_git(&repo);
+                isolate(&mut cmd);
+                cmd.args(["-c", "user.email=t@example.com", "-c", "user.name=t"]);
+                let done = cmd.args(args).output().unwrap();
                 assert!(done.status.success(), "{done:?}");
             };
             git(&["init", "-q"]);
-            git(&["config", "user.email", "t@example.com"]);
-            git(&["config", "user.name", "t"]);
-            git(&["config", "commit.gpgsign", "false"]);
-            std::fs::write(repo.join("f.txt"), "old\n").unwrap();
+            // Different names, so a foreign index shows in the status.
+            let tracked = repo.join(format!("{name}.txt"));
+            std::fs::write(&tracked, "old\n").unwrap();
             git(&["add", "-A"]);
             git(&["commit", "-qm", &format!("commit-{name}")]);
-            std::fs::write(repo.join("f.txt"), format!("changed-{name}\n")).unwrap();
+            std::fs::write(&tracked, format!("changed-{name}\n")).unwrap();
             std::fs::write(repo.join(format!("{name}-untracked.txt")), "").unwrap();
         }
         let other = dir.join("other");
-        let status = Command::new(std::env::current_exe().unwrap())
-            .arg("--exact")
-            .arg("coding::tests::git_tools_ignore_an_inherited_repository_location")
-            .env(WORKSPACE, dir.join("mine"))
-            .env("GIT_DIR", other.join(".git"))
-            .env("GIT_WORK_TREE", &other)
-            .env("GIT_INDEX_FILE", other.join(".git").join("index"))
-            .status()
-            .unwrap();
-        assert!(status.success());
+        let git_dir = ("GIT_DIR", other.join(".git"));
+        let work_tree = ("GIT_WORK_TREE", other.clone());
+        let index = ("GIT_INDEX_FILE", other.join(".git").join("index"));
+        for inherited in [
+            vec![git_dir.clone()],
+            vec![index.clone()],
+            vec![git_dir, work_tree, index],
+        ] {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.arg("--exact")
+                .arg("coding::tests::git_tools_ignore_an_inherited_repository_location");
+            isolate(&mut cmd);
+            let status = cmd
+                .env(WORKSPACE, dir.join("mine"))
+                .envs(inherited.clone())
+                .status()
+                .unwrap();
+            assert!(status.success(), "{inherited:?}");
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 
