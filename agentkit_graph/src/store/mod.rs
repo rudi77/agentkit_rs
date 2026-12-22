@@ -236,6 +236,8 @@ impl GraphStore {
             let legacy_path = root.join(JOURNAL_FILE);
             let migrated = replay(Journal::read_all(&legacy_path)?);
             okf::bundle::rebuild(root, &migrated)?;
+            // The journal is the only other copy: keep it until the bundle loads.
+            okf::bundle::load(root)?;
             let _ = std::fs::rename(&legacy_path, root.join(MIGRATED_JOURNAL));
             Ok(migrated)
         } else {
