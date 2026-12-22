@@ -181,13 +181,17 @@ impl TokenBudget {
     }
 }
 
+/// Runs on the worker once the prompt hooks accepted the prompt, before the
+/// model is called.
+pub(super) type OnAccepted = Box<dyn FnOnce() + Send>;
+
 /// Run a live or cached turn. A rejected prompt returns its reason in `Err`.
 /// `--each` supplies a shared cancel flag. Other runs install their own for Ctrl-C.
 /// The last flag records any model fallback, including in a helper whose
 /// output may have contributed to the answer.
 pub(super) fn run_task(
     agent: Agent,
-    (task, images): (&str, agentkit::PromptImages),
+    (task, images, on_accepted): (&str, agentkit::PromptImages, OnAccepted),
     renderer: &mut Renderer,
     trace: Option<&TraceSink>,
     source: TurnSource,
@@ -214,7 +218,15 @@ pub(super) fn run_task(
     let mut agent = agent;
     std::thread::spawn(move || {
         let final_ = agent.with_prompt_images(images, |agent| {
-            run_user_turn(agent, &task_owned, &bus, -1, Some(&cancel_worker), source)
+            run_user_turn(
+                agent,
+                &task_owned,
+                &bus,
+                -1,
+                Some(&cancel_worker),
+                source,
+                on_accepted,
+            )
         });
         let _ = tx.send((agent, final_));
     });
