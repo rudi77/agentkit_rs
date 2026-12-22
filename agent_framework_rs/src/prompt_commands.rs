@@ -97,9 +97,14 @@ pub fn plan_reply_to(input: &str, from_command: bool) -> crate::PlanReply {
 /// sequences) become spaces. For text from a command file that reaches the
 /// terminal, such as the `/help` line of a plugin command.
 pub fn printable_line(text: &str) -> String {
-    text.chars()
-        .map(|c| if c.is_control() { ' ' } else { c })
-        .collect()
+    printable_text(text).replace(['\n', '\t'], " ")
+}
+
+/// `text` safe to print on a terminal: control characters other than newline
+/// and tab become spaces, so an escape sequence in a tool result cannot clear
+/// the screen, set the window title or hide lines.
+pub fn printable_text(text: &str) -> String {
+    text.replace(|c: char| c.is_control() && c != '\n' && c != '\t', " ")
 }
 
 /// Removes the commands a built-in slash command shadows and returns one
@@ -211,6 +216,11 @@ mod tests {
     fn printable_line_drops_control_characters() {
         assert_eq!(printable_line("a\x1b]0;x\x07b\nc"), "a ]0;x b c");
         assert_eq!(printable_line("plain"), "plain");
+    }
+
+    #[test]
+    fn printable_text_keeps_newline_and_tab() {
+        assert_eq!(printable_text("a\tb\n\x1b[2Jc\r\u{9b}d"), "a\tb\n [2Jc  d");
     }
 
     #[test]

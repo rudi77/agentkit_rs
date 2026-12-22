@@ -3347,6 +3347,13 @@ impl App {
 
     fn draw(&mut self, f: &mut Frame) {
         draw_app(self, f);
+        // `Paragraph` puts control characters into the cells, and the backend
+        // prints the cells unchanged. Tool output must not steer the terminal.
+        for cell in &mut f.buffer_mut().content {
+            if cell.symbol().contains(char::is_control) {
+                cell.set_symbol(" ");
+            }
+        }
     }
 }
 
@@ -3589,6 +3596,28 @@ mod tests {
             source.to_string(),
         )
         .with_call_id(id)
+    }
+
+    #[test]
+    fn tool_output_puts_no_control_characters_on_the_screen() {
+        let text = "a\x1b[2Jb\x1b]0;title\x07c";
+        for detail in [false, true] {
+            let mut app = app_bereit();
+            app.details = detail;
+            app.apply_event(tool_result("run_shell", text, "", "c1"));
+            app.apply_event(AgentEvent::with_meta(
+                crate::events::ERROR,
+                EventData::Error {
+                    name: None,
+                    error: text.to_string(),
+                },
+                0,
+                String::new(),
+            ));
+            let screen = render_to_string(&mut app, 100, 40);
+            assert_eq!(screen.matches("a [2Jb ]0;title c").count(), 2, "{screen}");
+            assert!(!screen.replace('\n', "").contains(char::is_control));
+        }
     }
 
     // --------------------------------------------------- Bestehende Verträge
