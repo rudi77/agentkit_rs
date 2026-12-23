@@ -81,6 +81,18 @@ impl SwarmMessage {
     /// Memory über mehrere Schwarm-Nachrichten hinweg erhalten, ohne dass der
     /// Agent-Loop den Schwarm kennen muss.
     pub fn render_prompt(&self) -> String {
+        self.render_with(
+            "Hinweis: Das ist die Initialaufgabe des Schwarms — sie kommt von der \
+             Laufzeit, es gibt also keinen Absender zum Antworten. Verteile Teilaufgaben \
+             mit `swarm_send` bzw. `swarm_broadcast` an deine Nachbarn (`swarm_peers` \
+             listet sie) und schließe am Ende mit `swarm_propose` ab.",
+        )
+    }
+
+    /// [`render_prompt`](Self::render_prompt) with the note a message of the
+    /// runtime ends with: what to do instead of replying depends on the
+    /// completion rule and the member.
+    pub(crate) fn render_with(&self, runtime_note: &str) -> String {
         let mut out = String::from("[SWARM MESSAGE]\n");
         out.push_str(&format!("Nachricht-ID: {}\n", self.id));
         out.push_str(&format!("Von: {}\n", self.from));
@@ -99,12 +111,10 @@ impl SwarmMessage {
         // ausgerechnet bei seiner ersten Nachricht in den einen Sendepfad
         // geführt, der hier nicht funktionieren KANN.
         if self.from == RUNTIME_SENDER {
-            out.push_str(
-                "\n\nHinweis: Das ist die Initialaufgabe des Schwarms — sie kommt von der \
-                 Laufzeit, es gibt also keinen Absender zum Antworten. Verteile Teilaufgaben \
-                 mit `swarm_send` bzw. `swarm_broadcast` an deine Nachbarn (`swarm_peers` \
-                 listet sie) und schließe am Ende mit `swarm_propose` ab.",
-            );
+            if !runtime_note.is_empty() {
+                out.push_str("\n\n");
+                out.push_str(runtime_note);
+            }
         } else if self.kind == MessageKind::Proposal {
             out.push_str(&format!(
                 "\n\nReview this proposal. Call `swarm_vote` with `proposal_id` set to '{}' and \

@@ -8,7 +8,10 @@
 //! einer Bibliothek und nicht doppelt in den Bins.
 
 use agentkit::{ExtraToolCtx, ExtraTools, ToolRegistry};
-use agentkit_swarm::{add_swarm_tool, SwarmLimits, SwarmToolConfig, SWARM_SYSTEM};
+use agentkit_swarm::{
+    add_swarm_tool_with_preset, SwarmLimits, SwarmPreset, SwarmToolConfig, HARD_MAX_DEPTH,
+    SWARM_SYSTEM,
+};
 use std::sync::Arc;
 
 /// Selbst-Update der installierten Executable (`agentkit --upgrade [VERSION]`).
@@ -55,8 +58,8 @@ pub fn config_bool(key: &str) -> Option<bool> {
     user_config()?.get(key)?.as_bool()
 }
 
-/// The limits of the `swarm` tool: the defaults plus `"swarm_max_tokens"` and
-/// `"swarm_max_model_calls"` from `<config_dir>/config.json`. A file that
+/// The limits of the `swarm` tool: the defaults plus `"swarm_max_tokens"`,
+/// `"swarm_max_model_calls"`, `"swarm_max_depth"` and `"swarm_max_agents"` from `<config_dir>/config.json`. A file that
 /// exists but cannot be read or parsed is an error: whether it sets a limit is
 /// then unknown, and the swarm must not run without one by accident.
 pub fn configured_swarm_limits() -> Result<SwarmLimits, String> {
@@ -99,11 +102,33 @@ fn swarm_limits_from(cfg: &serde_json::Value) -> Result<SwarmLimits, String> {
             )),
         },
     };
+    let defaults = SwarmLimits::default();
+    let size = |key: &str, default: usize| {
+        limit(key).map(|n| n.map_or(default, |n| usize::try_from(n).unwrap_or(usize::MAX)))
+    };
+    let max_depth = size("swarm_max_depth", defaults.max_depth)?;
+    if max_depth > HARD_MAX_DEPTH {
+        return Err(format!(
+            "\"swarm_max_depth\" in config.json must be at most {HARD_MAX_DEPTH}, not {max_depth}"
+        ));
+    }
     Ok(SwarmLimits {
         max_tokens: limit("swarm_max_tokens")?,
         max_model_calls: limit("swarm_max_model_calls")?,
-        ..SwarmLimits::default()
+        max_depth,
+        max_tree_agents: size("swarm_max_agents", defaults.max_tree_agents)?,
+        ..defaults
     })
+}
+
+/// The part of every swarm the user prescribes (`--swarm-spec FILE`). An
+/// unusable file is an error: the swarm must not run in another shape than the
+/// one asked for.
+pub fn load_swarm_preset(path: &str, limits: &SwarmLimits) -> Result<SwarmPreset, String> {
+    std::fs::read_to_string(path)
+        .map_err(|e| e.to_string())
+        .and_then(|text| SwarmPreset::parse(&text, limits))
+        .map_err(|e| format!("--swarm-spec {path}: {e}"))
 }
 
 /// Ist das `swarm`-Tool in diesem Lauf an? Es ist Opt-in: sein Schema und
@@ -576,6 +601,16 @@ impl FrontendTools {
     /// [`FrontendTools::build`] with limits for every swarm the `swarm` tool
     /// starts ([`configured_swarm_limits`]).
     pub fn build_with_swarm_limits(self, swarm_limits: SwarmLimits) -> Option<ExtraTools> {
+        self.build_with_swarm(swarm_limits, None)
+    }
+
+    /// [`FrontendTools::build_with_swarm_limits`] with the part of every swarm
+    /// the user prescribes ([`load_swarm_preset`]).
+    pub fn build_with_swarm(
+        self,
+        swarm_limits: SwarmLimits,
+        swarm_preset: Option<SwarmPreset>,
+    ) -> Option<ExtraTools> {
         let swarm = self.swarm;
         #[cfg(feature = "graph")]
         let graph = self.graph;
@@ -614,7 +649,7 @@ impl FrontendTools {
                 let extra_member_tools = None;
 
                 if swarm {
-                    add_swarm_tool(
+                    add_swarm_tool_with_preset(
                         registry,
                         SwarmToolConfig {
                             run: ctx.run.clone(),
@@ -631,6 +666,7 @@ impl FrontendTools {
                             helper_ctx_budget: ctx.helper_ctx_budget,
                             extra_member_tools,
                         },
+                        swarm_preset.clone(),
                     );
                 }
                 #[cfg(feature = "graph")]

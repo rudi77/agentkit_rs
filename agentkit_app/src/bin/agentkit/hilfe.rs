@@ -183,6 +183,9 @@ pub(super) fn cli_help_text() -> String {
                                  \"swarm\": true in config.json oder im Profil)\n  \
            --no-swarm            das 'swarm'-Tool nicht dazugeben (der Default; hebt die\n  \
                                  Config auf)\n  \
+           --swarm-spec FILE     prescribe a part of every swarm, e.g.\n  \
+                                 {{\"topologie\": \"baum\"}}: a JSON file with the keys of the\n  \
+                                 'swarm' tool. It wins over the model. Implies --swarm\n  \
            --no-project-instructions  AGENTS.md nicht laden (weder Prompt noch Leitplanken)\n  \
            -y, --yes             Shell-Befehle ohne Rückfrage ausführen\n  \
            --steps               Schritt-Grenzen anzeigen\n  \

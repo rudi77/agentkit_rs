@@ -738,6 +738,39 @@ impl CodingTools {
         }
     }
 
+    /// These tools with the same settings in another directory: for a helper
+    /// that works in a copy of the workspace. What it reads and undoes is its
+    /// own. Language servers stay off, because they run for the workspace
+    /// they were started in.
+    pub fn in_workspace(&self, workspace: &Path) -> Self {
+        let mut copy = self.clone();
+        let workspace = kanonisch(workspace).unwrap_or_else(|| workspace.to_path_buf());
+        copy.sandbox_roots = Arc::new(crate::sandbox::Roots::default());
+        copy.sandbox_roots.open(&workspace);
+        for dir in self.add_dirs() {
+            copy.sandbox_roots.open(&dir);
+        }
+        copy.inner = Arc::new(Inner {
+            workspace,
+            approval: self.inner.approval,
+            shell_timeout: self.inner.shell_timeout,
+            approve: self.inner.approve.clone(),
+        });
+        // An absolute pattern may mean a file in the workspace, a `../` one a
+        // file next to it; both must keep their meaning.
+        let old = &self.inner.workspace;
+        let moved = self.protected.iter().map(|pattern| {
+            let full = normalize(&old.join(pattern));
+            let same = full.strip_prefix(old).unwrap_or(&full);
+            same.to_string_lossy().into_owned()
+        });
+        copy.protected = Arc::new(self.protected.iter().cloned().chain(moved).collect());
+        copy.checkpoints = Arc::new(Mutex::new(UndoStack::default()));
+        copy.gelesen = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        copy.lsp = None;
+        copy
+    }
+
     /// Adds the background-shell tools `shell_start`, `shell_output` and
     /// `shell_stop` to [`register`](Self::register). Call it BEFORE `register()`,
     /// like [`Self::with_hooks`].
@@ -1753,6 +1786,34 @@ impl CodingTools {
         let mut cmd = hardened_git(repo);
         self.sandbox_shell(&mut cmd)?;
         Ok(cmd)
+    }
+
+    /// The output of a Git command that runs without approval, for helpers of
+    /// other crates. Only for commands that read no file contents from a work
+    /// tree (content filters are not switched off) and change nothing.
+    pub fn git_query<S: AsRef<std::ffi::OsStr>>(
+        &self,
+        dir: &Path,
+        args: &[S],
+    ) -> Result<Vec<u8>, String> {
+        if in_bare_repository(dir) {
+            return Err("no work tree here".to_string());
+        }
+        let mut cmd = self.git_child(dir)?;
+        cmd.args(args);
+        match run_with_timeout(cmd, GIT_TIMEOUT_SECS, self.run.cancel().as_ref())? {
+            RunOutcome::Done(out) if !out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stderr);
+                let line = text.lines().find(|l| !l.trim().is_empty());
+                Err(crate::one_line(line.unwrap_or("git failed"), 200))
+            }
+            RunOutcome::Done(out) if output_was_cut(&out.stdout) => {
+                Err("the output of git is too large".to_string())
+            }
+            RunOutcome::Done(out) => Ok(out.stdout),
+            RunOutcome::Timeout => Err("git timed out after 30s".to_string()),
+            RunOutcome::Cancelled => Err("cancelled".to_string()),
+        }
     }
 
     /// `-c` overrides that switch off every content filter driver the
@@ -4375,6 +4436,23 @@ mod tests {
         assert!(ct.ist_geschuetzt(absolute.to_str().unwrap()).is_some());
         assert!(ct.ist_geschuetzt("../other/x.lock").is_some());
         assert_eq!(ct.ist_geschuetzt("../other/a.txt"), None);
+    }
+
+    #[test]
+    fn protected_patterns_keep_their_meaning_in_another_workspace() {
+        let ws = temp_ws("protect_moved");
+        let ct = CodingTools::new(ws.to_str().unwrap(), false);
+        // Not from `ws`: on Windows the temporary directory may have a short
+        // name (`RUNNER~1`), which no pattern matches.
+        let inside = ct.inner.workspace.join("a.lock");
+        let inside = inside.to_string_lossy().into_owned();
+        let ct = ct.with_protected_paths(vec!["../neighbour/**".to_string(), inside]);
+        let copy = ct.in_workspace(&temp_ws("protect_moved_copy").join("deep"));
+        let neighbour = normalize(&ct.inner.workspace.join("../neighbour/a.txt"));
+        assert!(copy.ist_geschuetzt(neighbour.to_str().unwrap()).is_some());
+        assert!(ct.ist_geschuetzt("a.lock").is_some());
+        assert!(copy.ist_geschuetzt("a.lock").is_some());
+        assert_eq!(copy.ist_geschuetzt("b.txt"), None);
     }
 
     /// A grandchild whose parent already exited is off the chain `taskkill /T`

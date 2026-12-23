@@ -194,3 +194,44 @@ fn the_limit_from_the_config_file_stops_a_swarm() {
     assert!(last.contains("token_limit"), "{last}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// `--swarm-spec`: a file that cannot be used ends the run like a wrong limit,
+/// a good one reaches the model as part of the tool.
+#[test]
+fn a_swarm_spec_is_checked_at_the_start_and_reaches_the_tool() {
+    let dir = setup("swarm_spec", "{}");
+    let spec = dir.join("spec.json");
+    let path = spec.to_str().unwrap();
+    for (text, expected) in [
+        (None, "--swarm-spec"),
+        (Some(r#"{"shape": "tree"}"#), "unknown key 'shape'"),
+    ] {
+        if let Some(text) = text {
+            std::fs::write(&spec, text).unwrap();
+        }
+        let o = run(
+            &dir,
+            DEAD,
+            &["--no-graph", "--swarm-spec", path, "-p", "hi"],
+        );
+        assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
+        assert!(stderr(&o).contains(expected), "{}", stderr(&o));
+    }
+    std::fs::write(&spec, r#"{"topologie": "baum"}"#).unwrap();
+    let (server_url, requests) = serve(vec![(200, sse(json!({"content": "ok"}), None))]);
+    let args = ["--no-graph", "--swarm-spec", path, "-p", "hi"];
+    let o = run(&dir, Some(&server_url), &args);
+    assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+    let request = &requests.join().unwrap()[0];
+    assert!(request.contains(r#"{\"topologie\":\"baum\"}"#), "{request}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_tree_deeper_than_supported_is_refused() {
+    let dir = setup("swarm_depth", r#"{"swarm_max_depth": 4}"#);
+    let o = run(&dir, DEAD, &["--no-graph", "--swarm", "-p", "hi"]);
+    assert_eq!(o.status.code(), Some(3), "{}", stderr(&o));
+    assert!(stderr(&o).contains("at most 3"), "{}", stderr(&o));
+    std::fs::remove_dir_all(&dir).ok();
+}

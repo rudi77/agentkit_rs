@@ -737,7 +737,7 @@ fn launch_tui(args: &Args) -> std::io::Result<()> {
         prompt_commands,
         fact_listener: graph_fakten,
         on_exit: graph_ende,
-        extra_tools: extras.build_with_swarm_limits(args.swarm_limits.clone()),
+        extra_tools: extras.build_with_swarm(args.swarm_limits.clone(), args.swarm_preset.clone()),
         session: args.session.clone(),
         // Demo mode builds no file tools; the TUI then ignores the directory.
         undo_dir: aufbau::undo_dir(args),

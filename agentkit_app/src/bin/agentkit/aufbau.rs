@@ -753,7 +753,7 @@ fn build_full_agent(
         verify: args.verify,
         shell_timeout: args.shell_timeout,
         dry_run: args.dry_run,
-        extra_tools: extras.build_with_swarm_limits(args.swarm_limits.clone()),
+        extra_tools: extras.build_with_swarm(args.swarm_limits.clone(), args.swarm_preset.clone()),
         helper_ctx_budget: helper_ctx_budget(args),
         project_instructions: args.project_instructions,
     };

@@ -21,7 +21,7 @@ POLY_INCLUDES = $(foreach l,$(POLYGLOT_LANGS),-i "polyglot_$(l)_*")
         swebench-smoke swebench-full swebench-gold swebench-demo \
         swebench-eval-local \
         tb-hello tb-smoke tb-full polyglot-smoke polyglot-full \
-        learning-gold learning-demo learning \
+        learning-gold learning-demo learning swarm-compare \
         report smoke
 
 help:
@@ -102,6 +102,14 @@ learning-demo: ## Plumbing-Test der Lern-Messung ohne API-Kosten (--provider dem
 
 learning: ## Lern-Messung: 3 Arme × 6 Reihenfolgen × $(LEARNING_REPEATS) Wiederholungen
 	uv run python -m agentkit_bench.learning.run_learning --repeats $(LEARNING_REPEATS) --run-id $(RUN_ID)
+
+# --------------------------------------------------------- Swarm comparison
+# Runs the agent directly on this machine with -y (see the README).
+AGENTKIT_BIN ?= agentkit
+
+swarm-compare: ## one agent, sub-agents and every swarm shape on small tasks
+	uv run python -m agentkit_bench.swarm_compare --binary $(AGENTKIT_BIN) \
+	    --out $(RESULTS_DIR)/swarm-compare/$(RUN_ID).jsonl
 
 # ----------------------------------------------------------------- Sammeln
 report: ## Ergebnisse zu $$BENCH_RESULTS_DIR bzw. results/summary.md zusammenfassen

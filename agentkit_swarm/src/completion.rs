@@ -7,6 +7,7 @@
 //! befragen, und ein eigener `AgentCommand`-Wrapper wäre reine Symmetrie ohne
 //! zweiten Nutzer.
 
+use crate::board::BoardEntry;
 use crate::events::{SwarmEvent, SwarmEventBus};
 use crate::message::{AgentId, DeliveryResult, MessageKind, SwarmMessage};
 use agentkit::{AgentEvent, EventBus, EventData};
@@ -17,11 +18,19 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
 /// Wann gilt der Schwarm als fertig?
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, serde::Serialize)]
+#[serde(rename_all = "snake_case")]
 pub enum CompletionPolicy {
     /// Ein Proposal ist angenommen, sobald `required_approvals` zustimmende
     /// Votes eingegangen sind (der Vorschlagende zählt nicht automatisch mit).
     Consensus { required_approvals: usize },
+    /// One member decides: the result it submits ends the swarm, without a vote.
+    Decider { agent: AgentId },
+    /// Every member works on a part of its own: the final answer of its turn
+    /// is that part, and the swarm ends once all parts are in. The caller
+    /// combines them. Members must not be connected, because a message after
+    /// its turn would find a member whose part is already taken.
+    Collect,
 }
 
 /// Warum der Schwarm beendet wurde.
@@ -32,6 +41,16 @@ pub enum CompletionReason {
     Consensus {
         proposal: SwarmMessage,
         approvals: usize,
+    },
+    /// The deciding member submitted the result ([`CompletionPolicy::Decider`]).
+    Decided {
+        result: SwarmMessage,
+    },
+    /// The parts of all members, sorted by member ID
+    /// ([`CompletionPolicy::Collect`]). The part of a failed turn is one of
+    /// agentkit's failure sentinels.
+    Collected {
+        parts: Vec<SwarmMessage>,
     },
     MessageLimitReached,
     MaxRuntimeReached,
@@ -85,6 +104,9 @@ pub struct DeadLetter {
 pub struct ProposalOutcome {
     pub id: String,
     pub from: AgentId,
+    /// The proposed or submitted text. Without an agreement this is all that
+    /// is left of the members' work.
+    pub content: String,
     /// Wer zugestimmt hat (ohne den Vorschlagenden — der zählt nie mit).
     pub approvals: Vec<AgentId>,
     /// Hat dieser Vorschlag den Schwarm beendet?
@@ -107,6 +129,13 @@ pub struct SwarmResult {
     /// ALLE eingereichten Vorschläge samt Zustimmungen — auch die abgelehnten
     /// und die, über die nie abgestimmt wurde.
     pub proposals: Vec<ProposalOutcome>,
+    /// Members whose last turn failed or that never had one, the deciding
+    /// member aside. Under a rule without a vote their work is missing.
+    pub without_result: Vec<AgentId>,
+    /// The rule the swarm ran under.
+    pub policy: CompletionPolicy,
+    /// The board at the end; empty without one.
+    pub board: Vec<BoardEntry>,
     /// Wie viele Zustimmungen ein Vorschlag brauchte (die Completion Policy).
     pub required_approvals: usize,
 }
@@ -167,6 +196,16 @@ impl MessageBudget {
 }
 
 impl CompletionReason {
+    /// The swarm ended with a result, as its completion policy intends.
+    pub(crate) fn is_success(&self) -> bool {
+        matches!(
+            self,
+            CompletionReason::Consensus { .. }
+                | CompletionReason::Decided { .. }
+                | CompletionReason::Collected { .. }
+        )
+    }
+
     /// A token or model-call limit, as opposed to every other reason.
     pub(crate) fn is_usage_limit(&self) -> bool {
         matches!(
@@ -312,6 +351,30 @@ pub(crate) struct CompletionSetup {
     pub member_count: usize,
 }
 
+impl CompletionPolicy {
+    pub(crate) fn is_vote(&self) -> bool {
+        matches!(self, CompletionPolicy::Consensus { .. })
+    }
+
+    /// The quorum; 0 where nobody votes.
+    pub(crate) fn required_approvals(&self) -> usize {
+        match self {
+            CompletionPolicy::Consensus { required_approvals } => *required_approvals,
+            CompletionPolicy::Decider { .. } | CompletionPolicy::Collect => 0,
+        }
+    }
+}
+
+fn log_proposal(log: &Mutex<Vec<ProposalOutcome>>, msg: &SwarmMessage, accepted: bool) {
+    log.lock().unwrap().push(ProposalOutcome {
+        id: msg.id.clone(),
+        from: msg.from.clone(),
+        content: msg.content.clone(),
+        approvals: Vec::new(),
+        accepted,
+    });
+}
+
 /// Laufende Nummer einer Nachricht-ID (`msg-17` -> 17) — die schwarmweite
 /// Reihenfolge, in der Nachrichten entstanden sind.
 fn message_seq(id: &str) -> u64 {
@@ -342,10 +405,12 @@ pub(crate) fn completion_loop_until(
         vote_window,
         member_count,
     } = setup;
-    let CompletionPolicy::Consensus { required_approvals } = policy;
+    let required_approvals = policy.required_approvals();
     // Proposal-ID -> (Proposal, Anzahl Zustimmungen). Doppelte Votes desselben
     // Agenten pro Proposal zählen nicht doppelt.
     let mut proposals: HashMap<String, (SwarmMessage, Vec<AgentId>)> = HashMap::new();
+    // The parts of a collecting swarm.
+    let mut parts: Vec<SwarmMessage> = Vec::new();
     // Läuft, sobald ein Vorschlag das Quorum erreicht hat.
     let mut frist: Option<Instant> = None;
     // Wer überhaupt schon abgestimmt hat (über alle Vorschläge hinweg).
@@ -376,16 +441,42 @@ pub(crate) fn completion_loop_until(
         let window_expired = frist.is_some_and(|f| Instant::now() >= f);
         if let Some(msg) = eingang.filter(|_| !window_expired && !last_round) {
             match msg.kind {
+                MessageKind::Proposal if !policy.is_vote() => {
+                    let CompletionPolicy::Decider { agent } = &policy else {
+                        // The member's part. Its first one counts: a second
+                        // must not stand in for that of another member.
+                        if parts.iter().any(|part| part.from == msg.from) {
+                            continue;
+                        }
+                        log_proposal(&protokoll, &msg, false);
+                        parts.push(msg);
+                        if parts.len() < member_count {
+                            continue;
+                        }
+                        for outcome in protokoll.lock().unwrap().iter_mut() {
+                            outcome.accepted = true;
+                        }
+                        parts.sort_by(|a, b| a.from.cmp(&b.from));
+                        swarm_bus.publish(SwarmEvent::SwarmCompleted {
+                            reason: CompletionReason::Collected { parts },
+                        });
+                        return;
+                    };
+                    // Only the decider has the tool; this is the invariant.
+                    if msg.from != *agent {
+                        continue;
+                    }
+                    log_proposal(&protokoll, &msg, true);
+                    swarm_bus.publish(SwarmEvent::SwarmCompleted {
+                        reason: CompletionReason::Decided { result: msg },
+                    });
+                    return;
+                }
                 MessageKind::Proposal => {
                     // Quorum 0 ist ohne Votes erfüllt — das Proposal schließt den
                     // Schwarm sofort ab (sonst würde `join()` endlos warten).
                     if required_approvals == 0 {
-                        protokoll.lock().unwrap().push(ProposalOutcome {
-                            id: msg.id.clone(),
-                            from: msg.from.clone(),
-                            approvals: Vec::new(),
-                            accepted: true,
-                        });
+                        log_proposal(&protokoll, &msg, true);
                         swarm_bus.publish(SwarmEvent::SwarmCompleted {
                             reason: CompletionReason::Consensus {
                                 proposal: msg,
@@ -394,12 +485,7 @@ pub(crate) fn completion_loop_until(
                         });
                         return;
                     }
-                    protokoll.lock().unwrap().push(ProposalOutcome {
-                        id: msg.id.clone(),
-                        from: msg.from.clone(),
-                        approvals: Vec::new(),
-                        accepted: false,
-                    });
+                    log_proposal(&protokoll, &msg, false);
                     proposals.insert(msg.id.clone(), (msg, Vec::new()));
                 }
                 MessageKind::Vote => {
@@ -474,7 +560,17 @@ pub(crate) fn completion_loop_until(
 
         // Decide once the window has expired, everyone but the proposer has
         // answered, or the caller cannot wait: nothing is left to wait for.
-        let alle_da = waehler.len() + 1 >= member_count;
+        // With rival proposals the voters include their authors, so counting
+        // votes alone would close the window before a silent member's vote.
+        let silent = member_count.saturating_sub(
+            proposals
+                .values()
+                .map(|(p, _)| &p.from)
+                .chain(&waehler)
+                .collect::<HashSet<_>>()
+                .len(),
+        );
+        let alle_da = waehler.len() + 1 >= member_count && silent == 0;
         if frist.is_some_and(|f| alle_da || last_round || Instant::now() >= f) {
             let Some((_, sieger)) = proposals
                 .iter()
@@ -914,6 +1010,31 @@ mod tests {
         let first = record.iter().find(|p| p.id == "msg-2").unwrap();
         assert_eq!(first.approvals, vec!["d".to_string()]);
         assert!(!first.accepted);
+    }
+
+    /// Rivals who vote on each other's proposals are not enough: `d` has not
+    /// said anything yet, so the window must stay open for it.
+    #[test]
+    fn votes_on_a_rival_do_not_close_the_window() {
+        let (reason, _) = decide(
+            vec![
+                nachricht("msg-2", "a", MessageKind::Proposal, None),
+                nachricht("msg-3", "b", MessageKind::Proposal, None),
+                vote("msg-4", "b", "msg-2", true),
+                vote("msg-5", "a", "msg-3", false),
+                vote("msg-6", "c", "msg-3", true),
+                vote("msg-7", "d", "msg-3", true),
+            ],
+            4,
+            Duration::from_millis(200),
+            Duration::from_secs(5),
+        );
+        match reason {
+            Some(CompletionReason::Consensus { proposal, .. }) => {
+                assert_eq!(proposal.id, "msg-3");
+            }
+            other => panic!("expected consensus, got {other:?}"),
+        }
     }
 
     #[test]

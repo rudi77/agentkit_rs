@@ -1,14 +1,17 @@
 //! Die Schwarm-Tools — die einzige Sicht des Modells auf den Schwarm.
 //!
-//! Die [`crate::AgentActorRef`]s sind in Tool-Closures gekapselt; der Agent
-//! sieht nur `swarm_peers`, `swarm_send`, `swarm_reply`, `swarm_broadcast`,
-//! `swarm_propose` und `swarm_vote`. Alle Sendepfade sind fire-and-forget:
+//! The [`crate::AgentActorRef`]s are inside the tool closures. A member gets
+//! only the tools it can use: `swarm_peers`, `swarm_send`, `swarm_reply` and
+//! `swarm_broadcast` to talk, `swarm_propose` and `swarm_vote` where members
+//! vote, `swarm_submit` if it decides, `board_*` with a board. Alle Sendepfade sind fire-and-forget:
 //! das Tool liefert sofort ein Status-JSON (weiche Fehler als Werte), die
 //! Antwort des Empfängers kommt später als neue Nachricht in der eigenen
 //! Mailbox an. `from` setzt immer die Closure — das Modell kann sich nicht
 //! als anderer Agent ausgeben.
 
 use crate::agent_actor::SwarmToolContext;
+use crate::board::{Board, BoardEntry, EntryKind};
+use crate::completion::CompletionPolicy;
 use crate::directory::sorted_peer_ids;
 use crate::message::{DeliveryResult, MessageKind, Recipient};
 use agentkit::ToolRegistry;
@@ -69,7 +72,12 @@ pub const MAX_PROPOSALS_PER_AGENT: usize = 20;
 
 /// Das Status-JSON eines Sendepfads. Am Limit kommt der Handlungshinweis dazu —
 /// ein blankes `limit_erreicht` würde das Modell sonst zum Aufgeben verleiten.
-fn zustell_status(result: DeliveryResult, nachricht_id: &str, empfaenger: &str) -> String {
+fn zustell_status(
+    ctx: &SwarmToolContext,
+    result: DeliveryResult,
+    nachricht_id: &str,
+    empfaenger: &str,
+) -> String {
     let mut out = json!({
         "status": result.status_str(),
         "nachricht_id": nachricht_id,
@@ -77,15 +85,50 @@ fn zustell_status(result: DeliveryResult, nachricht_id: &str, empfaenger: &str) 
         "retryable": result.retryable(),
     });
     if result == DeliveryResult::LimitReached {
-        out["hinweis"] = json!(LIMIT_HINWEIS);
+        out["hinweis"] = json!(limit_hint(ctx));
     }
     out.to_string()
 }
 
-/// Registriert alle sechs Schwarm-Tools in der (öffentlich mutierbaren)
-/// Registry eines bereits gebauten Agenten. Läuft in Phase 1 des Starts,
-/// bevor der Agent in seinen Actor-Thread wandert.
+/// [`LIMIT_HINWEIS`] for the member's completion rule.
+fn limit_hint(ctx: &SwarmToolContext) -> &'static str {
+    if ctx.policy.is_vote() {
+        LIMIT_HINWEIS
+    } else if ctx.decides() {
+        "The message budget is used up; further sends do not arrive. Submit the result now with \
+         swarm_submit, which is free of the budget."
+    } else {
+        "The message budget is used up; further sends do not arrive. End your turn; the deciding \
+         member finishes with what it has."
+    }
+}
+
+/// Registers the swarm tools in the registry of a built agent, in phase 1 of
+/// the start, before the agent moves into its actor thread.
+///
+/// A member only gets what it can use: the tools for talking only where the
+/// members are connected (a collecting swarm never is), and only the tools of
+/// its completion rule.
 pub(crate) fn register_swarm_tools(tools: &mut ToolRegistry, ctx: Arc<SwarmToolContext>) {
+    if let Some(board) = &ctx.board {
+        register_board_tools(tools, ctx.clone(), board.clone());
+    }
+    match &ctx.policy {
+        CompletionPolicy::Consensus { .. } => {
+            register_talk_tools(tools, ctx.clone());
+            register_vote_tools(tools, ctx);
+        }
+        CompletionPolicy::Decider { .. } => {
+            register_talk_tools(tools, ctx.clone());
+            if ctx.decides() {
+                register_submit_tool(tools, ctx);
+            }
+        }
+        CompletionPolicy::Collect => {}
+    }
+}
+
+fn register_talk_tools(tools: &mut ToolRegistry, ctx: Arc<SwarmToolContext>) {
     let kind_schema = json!({
         "type": "string",
         "enum": ["task", "request", "information", "observation", "critique"],
@@ -132,7 +175,7 @@ pub(crate) fn register_swarm_tools(tools: &mut ToolRegistry, ctx: Arc<SwarmToolC
             };
             let message = c.new_message(
                 Recipient::Agent(args.to.clone()),
-                args.kind.unwrap_or(MessageKind::Information),
+                message_kind(args.kind, MessageKind::Information),
                 args.content,
                 None,
                 args.correlation_id,
@@ -140,7 +183,7 @@ pub(crate) fn register_swarm_tools(tools: &mut ToolRegistry, ctx: Arc<SwarmToolC
             );
             let id = message.id.clone();
             let result = c.deliver(target, message);
-            zustell_status(result, &id, &args.to)
+            zustell_status(&c, result, &id, &args.to)
         },
     );
 
@@ -172,6 +215,16 @@ pub(crate) fn register_swarm_tools(tools: &mut ToolRegistry, ctx: Arc<SwarmToolC
             // `nicht_erlaubt` wäre hier irreführend: das Mitglied hat nichts falsch
             // gemacht, es braucht nur den anderen Weg (Nachbarn bzw. Abschluss).
             if incoming.from == crate::RUNTIME_SENDER {
+                if !c.policy.is_vote() {
+                    return json!({
+                        "status": "initialaufgabe_ohne_absender",
+                        "hinweis": "This message comes from the runtime, so there is nobody to \
+                                    reply to. Do what it asks for and talk to your neighbours \
+                                    with swarm_send.",
+                        "erreichbar": sorted_peer_ids(&c.peers),
+                    })
+                    .to_string();
+                }
                 return json!({
                     "status": "initialaufgabe_ohne_absender",
                     "hinweis": "Diese Nachricht ist die Initialaufgabe des Schwarms und kommt \
@@ -193,7 +246,7 @@ pub(crate) fn register_swarm_tools(tools: &mut ToolRegistry, ctx: Arc<SwarmToolC
             };
             let message = c.new_message(
                 Recipient::Agent(incoming.from.clone()),
-                args.kind.unwrap_or(MessageKind::Reply),
+                message_kind(args.kind, MessageKind::Reply),
                 args.content,
                 Some(incoming.id.clone()),
                 incoming.correlation_id.clone().or(Some(incoming.id.clone())),
@@ -201,7 +254,7 @@ pub(crate) fn register_swarm_tools(tools: &mut ToolRegistry, ctx: Arc<SwarmToolC
             );
             let id = message.id.clone();
             let result = c.deliver(target, message);
-            zustell_status(result, &id, &incoming.from)
+            zustell_status(&c, result, &id, &incoming.from)
         },
     );
 
@@ -224,7 +277,7 @@ pub(crate) fn register_swarm_tools(tools: &mut ToolRegistry, ctx: Arc<SwarmToolC
             if hop > c.max_hops {
                 return json!({"status": "max_hops_erreicht"}).to_string();
             }
-            let kind = args.kind.unwrap_or(MessageKind::Information);
+            let kind = message_kind(args.kind, MessageKind::Information);
             let message = c.new_message(Recipient::Broadcast, kind, args.content, None, None, hop);
             let mut statuses = serde_json::Map::new();
             let mut am_limit = false;
@@ -235,12 +288,14 @@ pub(crate) fn register_swarm_tools(tools: &mut ToolRegistry, ctx: Arc<SwarmToolC
             }
             let mut out = json!({"nachricht_id": message.id, "zustellungen": statuses});
             if am_limit {
-                out["hinweis"] = json!(LIMIT_HINWEIS);
+                out["hinweis"] = json!(limit_hint(&c));
             }
             out.to_string()
         },
     );
+}
 
+fn register_vote_tools(tools: &mut ToolRegistry, ctx: Arc<SwarmToolContext>) {
     // ---------------------------------------------------------- swarm_propose
     let c = ctx.clone();
     tools.add_typed(
@@ -440,4 +495,216 @@ pub(crate) fn register_swarm_tools(tools: &mut ToolRegistry, ctx: Arc<SwarmToolC
     // approval and its withdrawal) must reach the CompletionActor in call
     // order, not in the order parallel tool threads happen to finish.
     tools.declare_sequential("swarm_vote");
+}
+
+/// The kind a member asked for. Proposals and votes have tools of their own: as
+/// a plain message they would ask for a vote nobody can cast.
+fn message_kind(wanted: Option<MessageKind>, default: MessageKind) -> MessageKind {
+    wanted
+        .filter(|kind| !matches!(kind, MessageKind::Proposal | MessageKind::Vote))
+        .unwrap_or(default)
+}
+
+#[derive(Deserialize)]
+struct SubmitArgs {
+    result: String,
+}
+
+fn register_submit_tool(tools: &mut ToolRegistry, c: Arc<SwarmToolContext>) {
+    tools.add_typed(
+        "swarm_submit",
+        "Submits the result of the whole swarm and ends it. You are the only member with this \
+         tool. Only this text is returned to the user, so it must be complete.",
+        json!({
+            "type": "object",
+            "properties": {
+                "result": {"type": "string", "description": "The complete result of the task."}
+            },
+            "required": ["result"]
+        }),
+        move |args: SubmitArgs| {
+            if args.result.trim().is_empty() {
+                return json!({"status": "empty", "hint": "Submit the complete result."})
+                    .to_string();
+            }
+            let unfinished = c.board.as_ref().map_or(0, |b| b.unfinished_tasks());
+            if c.task_pool && unfinished > 0 {
+                return json!({
+                    "status": "tasks_open",
+                    "unfinished": unfinished,
+                    "hint": "Tasks on the board are not finished yet. End your turn; you get a \
+                             message once they are. Close a task you no longer need with \
+                             board_update.",
+                })
+                .to_string();
+            }
+            let status = if c.submit(args.result) {
+                "submitted"
+            } else {
+                "completion_nicht_erreichbar"
+            };
+            json!({ "status": status }).to_string()
+        },
+    );
+    // After the board calls of the same response.
+    tools.declare_sequential("swarm_submit");
+}
+
+#[derive(Deserialize)]
+struct BoardReadArgs {
+    id: Option<String>,
+    from: Option<String>,
+}
+
+/// Characters of one `board_read`, below what the agent keeps of a result.
+const BOARD_CHARS: usize = 12_000;
+
+#[derive(Deserialize)]
+struct BoardAddArgs {
+    kind: EntryKind,
+    text: String,
+}
+
+#[derive(Deserialize)]
+struct BoardClaimArgs {
+    id: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct BoardUpdateArgs {
+    id: String,
+    status: BoardUpdate,
+    result: Option<String>,
+}
+
+#[derive(Deserialize)]
+#[serde(rename_all = "snake_case")]
+enum BoardUpdate {
+    Done,
+    Open,
+}
+
+/// One line about an entry without its text: `b-3 task (taken by a), by lead`.
+pub(crate) fn entry_head(e: &BoardEntry) -> String {
+    let name = |v: serde_json::Value| v.as_str().unwrap_or_default().to_string();
+    let owner = e.owner.as_ref().map(|o| format!(" by {o}"));
+    format!(
+        "{} {} ({}{}), from {}",
+        e.id,
+        name(json!(e.kind)),
+        name(json!(e.status)),
+        owner.unwrap_or_default(),
+        e.author
+    )
+}
+
+/// Tools of the shared board. The author comes from the context, as with
+/// `swarm_send`: a member cannot post as somebody else.
+fn register_board_tools(tools: &mut ToolRegistry, ctx: Arc<SwarmToolContext>, board: Arc<Board>) {
+    let report = |ctx: &SwarmToolContext, changed: Result<BoardEntry, String>| match changed {
+        Ok(entry) => {
+            let out = json!({"status": "ok", "entry": entry}).to_string();
+            ctx.publish_board(entry);
+            out
+        }
+        Err(why) => json!({"status": "refused", "hint": why}).to_string(),
+    };
+
+    let (c, b) = (ctx.clone(), board.clone());
+    tools.add_typed(
+        "board_add",
+        "Posts an entry on the board all members share: a task to be done, a finding others \
+         need, or an open question. Keep it short; it is no place for whole documents.",
+        json!({
+            "type": "object",
+            "properties": {
+                "kind": {"type": "string", "enum": ["task", "finding", "question"]},
+                "text": {"type": "string"}
+            },
+            "required": ["kind", "text"]
+        }),
+        move |args: BoardAddArgs| report(&c, b.add(&c.self_id, args.kind, &args.text)),
+    );
+
+    let (c, b) = (ctx.clone(), board.clone());
+    tools.add_typed(
+        "board_read",
+        "Shows the shared board: tasks with status and owner, findings, questions and results. A \
+         long board comes with shortened texts and in pages: read on with 'from' set to the \
+         'next' of the answer, and read one entry in full with 'id'.",
+        json!({
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "Only this entry (b-…), in full."},
+                "from": {"type": "string", "description": "Start at this entry (b-…)."}
+            }
+        }),
+        move |args: BoardReadArgs| {
+            let given = |id: Option<String>| id.filter(|id| !id.trim().is_empty());
+            // The revision first: a change in between is noted once more
+            // rather than never.
+            let (_, revision) = b.changes(&c.self_id, 0);
+            let entries = b.entries();
+            let unknown = |id: &str| {
+                json!({"status": "refused", "hint": format!("there is no entry '{id}'")})
+                    .to_string()
+            };
+            let at = |id: &str| entries.iter().position(|e| e.id == id.trim());
+            if let Some(id) = given(args.id) {
+                return match at(&id) {
+                    Some(i) => json!({ "entries": [entries[i]] }).to_string(),
+                    None => unknown(&id),
+                };
+            }
+            let start = match given(args.from) {
+                None => 0,
+                Some(id) => match at(&id) {
+                    Some(i) => i,
+                    None => return unknown(&id),
+                },
+            };
+            // Read is seen: no note about these changes in the next message.
+            c.board_seen.fetch_max(revision, Ordering::SeqCst);
+            crate::board::page(&entries[start..], BOARD_CHARS).to_string()
+        },
+    );
+
+    let (c, b) = (ctx.clone(), board.clone());
+    tools.add_typed(
+        "board_claim",
+        "Takes an open task from the board, so that nobody else works on it. Without 'id' you \
+         get the oldest open task.",
+        json!({
+            "type": "object",
+            "properties": {"id": {"type": "string", "description": "ID of the task (b-…)."}}
+        }),
+        move |args: BoardClaimArgs| report(&c, b.claim(&c.self_id, args.id.as_deref())),
+    );
+
+    let (c, b) = (ctx, board);
+    tools.add_typed(
+        "board_update",
+        "Finishes a task you took (status 'done', with its result), gives it back ('open'; \
+         you cannot take it again), or answers a question ('done', with the answer as result).",
+        json!({
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "ID of the entry (b-…)."},
+                "status": {"type": "string", "enum": ["done", "open"]},
+                "result": {"type": "string", "description": "The result or the answer."}
+            },
+            "required": ["id", "status"]
+        }),
+        move |args: BoardUpdateArgs| {
+            let done = matches!(args.status, BoardUpdate::Done);
+            report(
+                &c,
+                b.update(&c.self_id, &args.id, done, args.result.as_deref()),
+            )
+        },
+    );
+    // Calls of one response take effect in their order.
+    for tool in ["board_add", "board_read", "board_claim", "board_update"] {
+        tools.declare_sequential(tool);
+    }
 }

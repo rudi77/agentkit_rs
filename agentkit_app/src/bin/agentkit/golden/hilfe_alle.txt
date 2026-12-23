@@ -177,6 +177,9 @@ OPTIONEN:
   "swarm": true in config.json oder im Profil)
   --no-swarm            das 'swarm'-Tool nicht dazugeben (der Default; hebt die
   Config auf)
+  --swarm-spec FILE     prescribe a part of every swarm, e.g.
+  {"topologie": "baum"}: a JSON file with the keys of the
+  'swarm' tool. It wins over the model. Implies --swarm
   --no-project-instructions  AGENTS.md nicht laden (weder Prompt noch Leitplanken)
   -y, --yes             Shell-Befehle ohne Rückfrage ausführen
   --steps               Schritt-Grenzen anzeigen

@@ -64,7 +64,7 @@ Dazu die Mechanik-Beispiele: `discussion_swarm` (Broadcast & Konsens), `dev_team
 
 ## Nachrichtenmodell & Tools
 
-Der Agent sieht den Schwarm ausschließlich über sechs Tools; die `AgentActorRef`s stecken in den Tool-Closures. `from` setzt immer die Closure — ein Agent kann sich nicht als anderer ausgeben. Alle Sendepfade sind fire-and-forget: das Tool liefert sofort ein Status-JSON, Antworten treffen später als neue Nachrichten ein.
+The agent sees the swarm only through its tools; the `AgentActorRef`s are inside the tool closures. A member gets only the tools it can use: `swarm_propose` and `swarm_vote` only in a swarm that votes, `swarm_submit` only as the deciding member, the `board_*` tools only with a board, and none for talking where the members are not connected. `from` setzt immer die Closure — ein Agent kann sich nicht als anderer ausgeben. Alle Sendepfade sind fire-and-forget: das Tool liefert sofort ein Status-JSON, Antworten treffen später als neue Nachrichten ein.
 
 | Tool | Zweck |
 |---|---|
@@ -74,6 +74,9 @@ Der Agent sieht den Schwarm ausschließlich über sechs Tools; die `AgentActorRe
 | `swarm_broadcast` | Nachricht an alle Nachbarn (jede Zustellung zählt gegen das Limit) |
 | `swarm_propose` | Abschluss vorschlagen (geht an Peers **und** CompletionActor) |
 | `swarm_vote` | Über den Vorschlag eines ANDEREN Mitglieds abstimmen (geht **nur** an den CompletionActor — **außer** bei Ablehnung, siehe unten) |
+| `swarm_submit` | Submit the result of the swarm and end it (only the deciding member) |
+| `board_add`, `board_read` | Post a task, a finding or a question on the shared board; read it |
+| `board_claim`, `board_update` | Take an open task (atomic); finish it, give it back, or answer a question |
 
 Statuswerte im Tool-Ergebnis (`DeliveryResult`): `zugestellt`, `postfach_voll` (retryable), `empfaenger_weg`, `nicht_erlaubt`, `limit_erreicht`, `schwarm_beendet` — weiche Fehler als Werte, das Modell korrigiert sich selbst. Bei `limit_erreicht` kommt ein `hinweis` dazu, der auf den budgetfreien Abschluss über `swarm_propose` verweist. Topologie ist als **Capability** umgesetzt: wer keinen `ActorRef` bekommen hat, kann nicht senden — stärker als jede Laufzeitprüfung.
 
@@ -83,8 +86,10 @@ Sonderfall Kickoff: die Initialaufgabe kommt von der Laufzeit (`from: "runtime"`
 
 Der Schwarm endet deterministisch, nie „semantisch":
 
+- **Three rules** (`CompletionPolicy`): `Consensus` is a vote and works as described below. `Decider { agent }`: one member submits the result with `swarm_submit`, which ends the swarm. `Collect`: the members have no connections, each one works on its own part, and the final answer of its turn is that part; the swarm ends once all parts are in, and the caller combines them. The part of a failed turn is marked as failed instead of blocking the others.
+- **A decider is reminded.** If no member works any more and nothing was submitted, the runtime asks the deciding member for the result. After three reminders without any progress in between, the swarm ends with `Idle`. If the work never reached it, the reminder contains the task, and it names the members without a result (also `ohne_beitrag` in the tool result, `SwarmResult::without_result`). This also works at the message limit, because messages of the runtime are free of the budget.
 - **Konsens**: `CompletionPolicy::Consensus { required_approvals }` — der CompletionActor zählt zustimmende Votes je Proposal (doppelte Stimmen desselben Agenten zählen einfach). Votes und Proposal-Einreichung sind budgetfrei, damit der Abschluss nicht am Nachrichtenlimit scheitert.
-- **Abstimmungsfrist** (`vote_window`, Default 20 s): Das Erreichen des Quorums beendet den Schwarm NICHT sofort. Danach werden weiter Stimmen gesammelt, bis entweder alle außer dem Vorschlagenden geantwortet haben oder die Frist abläuft; dann gewinnt der **bestunterstützte** Vorschlag, nicht der schnellste. Ohne die Frist entschied die allererste Stimme: in einem echten Lauf mit drei Mitgliedern (Quorum 1) trafen danach noch zwei Vorschläge und drei Stimmen ein, darunter sämtliche des Mitglieds, das am meisten gearbeitet hatte. `Duration::ZERO` stellt das alte Verhalten wieder her.
+- **Abstimmungsfrist** (`vote_window`, Default 20 s): Das Erreichen des Quorums beendet den Schwarm NICHT sofort. Danach werden weiter Stimmen gesammelt, bis entweder jedes Mitglied vorgeschlagen oder abgestimmt hat (votes on a rival proposal do not stand in for a silent member) oder die Frist abläuft; dann gewinnt der **bestunterstützte** Vorschlag, nicht der schnellste. Ohne die Frist entschied die allererste Stimme: in einem echten Lauf mit drei Mitgliedern (Quorum 1) trafen danach noch zwei Vorschläge und drei Stimmen ein, darunter sämtliche des Mitglieds, das am meisten gearbeitet hatte. `Duration::ZERO` stellt das alte Verhalten wieder her.
 - **Vote withdrawal**: a member's latest vote on a proposal counts. Calling `swarm_vote` again on the same proposal with `approve=false` withdraws an earlier approval (`SwarmResult::proposals` then no longer lists it); `approve=true` approves again. This works only until the decision: once `SwarmCompleted` is published, the decision is final. If a withdrawal leaves no proposal at quorum, the vote window stops and the next approval that reaches quorum starts a new one. A withdrawal that arrives after an expired window is too late: the window decides first. Several `swarm_vote` calls in one model response apply in call order, also with parallel tools (`ToolRegistry::declare_sequential`). Re-voting adds no new tool and no new message kind.
 - **Ablehnung geht an den Urheber zurück** (`MessageKind::Critique`, budgetfrei). Eine Stimme geht sonst ausschließlich an den CompletionActor — der Vorschlagende erführe also nie, DASS und WARUM er abgelehnt wurde, und eine Protokollregel „arbeite die Einwände ein" wäre eine Anweisung zu etwas Unmöglichem. Jedes Mitglied merkt sich dafür die Urheber der Vorschläge, die es gesehen hat (`SwarmToolContext::gesehene_vorschlaege`); das Tool-Ergebnis meldet unter `einwand_an_urheber` unterscheidbar `zugestellt`, `kein_nachbar` (Urheber außerhalb der Topologie), `urheber_unbekannt` oder `entfällt` (bei Zustimmung gibt es nichts zuzustellen). In einem echten Lauf ging so eine von zwei Ablehnungen verloren — sichtbar nur, weil der Status den Unterschied benennt. Erst damit ist die Ablehnung eine Runde und keine Sackgasse — der bis dahin gemessene Effekt war, dass Mitglieder pauschal zustimmten, weil ein Nein den Schwarm nur ins Limit laufen ließ.
 - **Limits**: `max_messages` (globales Zustellbudget über einen geteilten Zähler, kein zentraler Router; gezählt werden nur **erfolgreiche** Zustellungen — abgewiesene, z. B. `postfach_voll`, werden erstattet), `max_hops` (Länge einer Reply-/Send-Kette), `mailbox_capacity` (Backpressure).
@@ -97,6 +102,20 @@ Der Schwarm endet deterministisch, nie „semantisch":
 - **Ausklingen statt Abschneiden**: ein PLANMÄSSIGES Ende (Konsens, Nachrichtenlimit) lässt laufende Turns bis zu `QUIESCE_GRACE` (20 s) zu Ende laufen, bevor abgebrochen wird. Vorher riss der Konsens jeden gerade laufenden LLM-Stream mitten im Satz ab; im Trace stand ein „⛔ abgebrochen" direkt neben dem Erfolg und sah aus wie ein Fehler. Ausklingen gilt nur für Turns, die beim Abschluss schon LAUFEN: was noch ungelesen in einer Mailbox liegt, beginnt keinen Turn mehr und wird als Dead Letter abgelegt (`empfaenger_weg`). Ein Abbruch durch den Nutzer (`stop`) und ein Actor-Absturz klingen NICHT aus — dort ist Sofortigkeit der Zweck.
 
 Deadlock-frei by construction: alle Sendepfade sind `try_send` (blockieren nie), volle Mailboxen erzeugen Dead Letters, und der Shutdown erreicht jeden Actor über den `recv_timeout`-Takt — selbst mit voller Mailbox. Einziger blockierender Send ist `send_initial` auf die garantiert leere Mailbox beim Kickoff.
+
+## The board
+
+Members share three things, on purpose kept apart:
+
+| Layer | Holds | Lives |
+|---|---|---|
+| Private history | everything a member read, thought and received | as long as the swarm, only for that member |
+| Board (`Board`, `SwarmBuilder::board`) | who does what, findings, open questions, results of tasks | as long as the swarm |
+| Knowledge graph (`agentkit-graph`, if on) | durable knowledge | beyond the swarm |
+
+The board does not push its content into every context: a message carries a short note about entries that others changed since the member's last turn, and `board_read` shows the rest. A swarm that ends without a result returns the board and the partial results. Limits: 200 entries, 4000 characters each.
+
+**Task pool** (`SwarmBuilder::task_pool`, needs a decider): the decider posts tasks, and the runtime wakes one member without work per open task, first those whose last turn did not fail. Claiming is atomic, so a task has one owner. A member that gives a task back is not offered it again. If its owner fails or ends its turn without finishing, the task is open again; after three such claims, or if nobody takes it, it counts as failed. `swarm_submit` is refused while a task is open or taken.
 
 ## Dynamischer Schwarm zur Laufzeit — das `swarm`-Tool
 
@@ -148,34 +167,62 @@ Was das Modell schreibt (Tool-Argumente, gekürzt):
 
 | Feld | Bedeutung |
 |---|---|
-| `auftrag` | Mission des Schwarms; geht als Initialaufgabe an `start_agent` (Default: erstes Mitglied) |
+| `auftrag` | the mission of the swarm; goes as the first message to `start_agent` (default: the first member), in a `baum` to every member |
 | `agenten[].system` / `.rolle` | eigener System-Prompt oder Name einer vordefinierten Rolle (`--agents DIR`); eigener Prompt gewinnt |
 | `agenten[].tools` | `read_only` (**Default**), `alle` oder Komma-Liste — dieselbe Schreibweise wie im Rollen-Markdown |
 | `agenten[].charakter` | Urteilsstil NEBEN der Rolle: was ein Mitglied gewichtet, wie hartnäckig es nachbohrt, wann ihm etwas reicht. Steht am Ende des Prompts, direkt nach der Rolle. Bewusst als eigene Achse: in einem Freitextfeld beschrieb das Modell praktisch immer nur die Rolle. Der Belegmaßstab bleibt für alle gleich — der Charakter ändert die Gewichtung, nicht die Sorgfalt |
 | `agenten[].strategie`, `.skills` | Strategie (Default `react`) bzw. Skills-Werkzeuge dazugeben |
-| `topologie` / `verbindungen` | `mesh` (Default), `kette`, `stern` — oder explizite Paare, die das Preset schlagen |
+| `agenten[].aufgabe` | this member's own part of the task; without it every member of a `baum` does the whole task |
+| `topologie` / `verbindungen` | the shape, see the next table — or explicit pairs, which win over `mesh`, `kette` and `stern`; `baum` and `pool` have fixed connections |
+| `abschluss`, `entscheider` | completion rule `abstimmung`, `entscheider` or `sammeln`, and who decides; without them the shape sets the rule. An explicit `erforderliche_zustimmungen` asks for a vote |
+| `brett` | the shared board; on by default except where members vote or a member is alone |
+| `arbeitskopien` | a working copy for each writing member of a `baum` or `pool` |
 | `erforderliche_zustimmungen` | Quorum; **Obergrenze** sind die Nachbarn des am schwächsten verbundenen Mitglieds (ein Vorschlag geht nur an direkte Nachbarn — bei `mesh` also alle anderen, bei `kette`/`stern` weniger). **Default** ist die Mehrheit davon, nicht das Maximum: im Mesh wäre das Maximum Einstimmigkeit, und ein einziges enthaltenes Mitglied hätte jeden Konsens verhindert |
 | `ergebnis_schema` | Gestalt des erwarteten GESAMTergebnisses (JSON oder Text). Steht im Prompt JEDES Mitglieds, das einen Abschluss-Vorschlag damit vollständig ausfüllen muss. Dringend empfohlen bei mehreren Perspektiven: ohne Schema kennt ein Mitglied nur seinen eigenen Teil und schlägt genau den als Abschluss vor — beobachtet als zwei konkurrierende Teilvorschläge statt einer Synthese |
 | `max_nachrichten`, `max_laufzeit_s` | eigene Limits, gedeckelt auf `SwarmLimits`; Default von `max_nachrichten` sind **120 Zustellungen je Mitglied** (ein Broadcast kostet eine Zustellung pro Nachbar, im Mesh also n-1 je Turn — ein fester Wert hätte mit jedem Mitglied weniger Turns erlaubt) |
+
+| Shape | Connections | Ends with | For |
+|---|---|---|---|
+| `mesh` (default) | everyone with everyone | vote | debate, review, disputed decisions |
+| `kette` | in order | the last member submits | fixed steps |
+| `stern` | the first with all others | the first member submits | a coordinator with specialists |
+| `baum` | none | all parts are collected | a large problem with independent parts |
+| `pool` | everyone with everyone | the first member submits once no task is open | many independent tasks |
+| `verbindungen` | the given pairs | vote | anything else |
+
+**Trees.** A member of a `baum` has a `swarm` tool of its own while levels are left (`SwarmLimits::max_depth`, default 2, at most 3) and the tree may still start agents (`max_tree_agents`, default 24, counted over the whole tree of one call). Its members are named `parent/child` and never get more coding tools than the parent. Token and model-call limits of the outermost swarm count every level.
+
+**Working copies.** With `arbeitskopien`, every writing member works in a directory of its own outside the workspace. It holds the files of the whole repository as they are, uncommitted and untracked ones included. At the end the changes are applied to the workspace one member after another, uncommitted; changes in different places of the same text file are combined. If a member's changes do not fit, none of them is applied: the copy stays and the result names it as `kept_in`, under `arbeitskopien`. Limits:
+
+- Files Git ignores (`target/`, `.env`) are missing in a copy and are not taken over at the end. The result names those a member wrote under `left_out` (the first 15, with the total); once the changes are merged, they are deleted with the copy. The same holds for the history of a repository a member created; its files arrive.
+- Nothing behind a symbolic link is copied or changed, only the link itself.
+- After a stop, what the members wrote so far is merged as well.
+- A copy is not a Git repository, so `git_*` tools and `git` in the shell do not work there. Submodules and nested repositories are missing.
+- `/undo` covers neither merged changes nor what a member writes to `--add-dir` from its copy. Language servers are off in the copies.
+- Kept copies are in the system's temporary directory. After a killed process all copies of its swarm stay there.
+
+**Prescribed by the user.** `add_swarm_tool_with_preset` (in the executable `--swarm-spec FILE`) takes a JSON object with any keys of this table. They win over what the model writes and disappear from the tool's schema. Swarms inside a tree are not affected.
 
 Das Ergebnis enthält neben dem Text des Gewinners auch die **Abstimmung**: alle eingereichten Vorschläge mit Urheber, Zustimmenden und der Angabe, welcher angenommen wurde (`SwarmResult::proposals`, im Tool-JSON unter `abstimmung`). Ohne das ist ein Lauf nicht nachvollziehbar — in einem echten Lauf reichten ZWEI Mitglieder konkurrierende Vorschläge ein, ein drittes arbeitete am meisten und stimmte nie ab; im Ergebnis stand davon nichts.
 
 The call **blocks** until the swarm ends and returns JSON with German keys:
 `{"status":"konsens","ergebnis":"…","zustimmungen":1,"turns":{…},"nachrichten":4,"unzustellbar":0}`,
-or the status `nachrichtenlimit`, `laufzeitlimit`, `token_limit`, `model_call_limit`,
-`leerlauf`, `actor_fehler` or `abgebrochen` together with a `hinweis`.
+or the status `entschieden` with `ergebnis` and `entschieden_von`, `gesammelt` with `beitraege`,
+or `nachrichtenlimit`, `laufzeitlimit`, `token_limit`, `model_call_limit`,
+`leerlauf`, `actor_fehler` or `abgebrochen` together with a `hinweis` and, if there are any, the
+proposal texts or `teilergebnisse` and the `brett`.
 Fehlerhafte Spezifikationen sind **weiche Fehler** (`ERROR: …`), das Modell korrigiert sich selbst.
 
 Grenzen, die nicht verhandelbar sind (`SwarmLimits`, Default): höchstens 6 Mitglieder,
 höchstens 2000 Zustellungen (Regelwert: 120 je Mitglied), 300 s Leerlauf (eine
 Gesamtlaufzeit gibt es ab Werk nicht, siehe „Completion & Limits"), höchstens 20
 Abschluss-Vorschläge je Mitglied und so viele Loop-Schritte je Nachricht wie ein
-Sub-Agent (`SUBAGENT_MAX_STEPS`). **Keine Rekursion:** die
-Registry eines Mitglieds entsteht von Grund auf aus den Coding-Tools und enthält weder
-`swarm` noch `task` — dieselbe Invariante wie bei agentkits Sub-Agenten. Gebaut wird sie
+Sub-Agent (`SUBAGENT_MAX_STEPS`). **No recursion, except in a tree:** a member's
+registry is built from the coding tools and holds neither `swarm` nor `task`, the same
+invariant as for agentkit's sub-agents. Only a member of a `baum` gets `swarm`, within the limits above. Gebaut wird sie
 mit `build_member_tools` (`src/member.rs`): Coding-Tools mit eigenem Run-Handle, dann
-MCP, Frontend-Tools und Skills, zuletzt `--dry-run`. Alle Mitglieder
-teilen sich **einen** Workspace; der `read_only`-Default ist die Antwort darauf.
+MCP, Frontend-Tools und Skills, zuletzt `--dry-run`. All members
+share **one** workspace; the `read_only` default is the answer to that, and `arbeitskopien` for several writers.
 
 `SwarmLimits::max_tokens` and `SwarmLimits::max_model_calls` (default `None`, no limit)
 set a token and a model-call limit for every swarm the tool starts (see "Completion &
@@ -190,6 +237,13 @@ Lauffähig ohne Netz: `cargo run --example dynamic_swarm`.
 ## Bewusste Design-Entscheidungen
 
 Dieses Crate ist **kein Port** — es gibt kein Python-/C#-Gegenstück, das Design stammt aus dem agentkit_swarm-Designdokument. Abweichungen und Festlegungen, die erklärungsbedürftig sind:
+
+- **A vote is not the default everywhere.** `kette` and `stern` have a natural decider, and a vote there only cost turns. They end when that member submits; `"abschluss": "abstimmung"` brings the vote back.
+- **Collecting forbids connections.** A member's part is the answer of its one turn. A message after that would reach a member whose part is already taken, so the build refuses the combination.
+- **The voting protocol of a member is unchanged German text**, the protocols of the other rules (`src/protocol.rs`) are new and English. Rewording a prompt changes behaviour and has to be measured.
+- **Nested swarms publish on the bus of the swarm around them.** That is how its limits count them without a second mechanism. IDs in the form `parent/child` keep the event sources apart, so `/` is not allowed in the IDs of a tree.
+- **Working copies are plain directories, not Git worktrees** (`src/copies.rs`). A swarm starts without an approval for its Git calls, so the repository's configuration must not start programs. With worktrees it could: through filters only a worktree sees, a lazy fetch, or a `.git` entry the member replaced. Now Git only lists names, through `CodingTools::git_query`, always with the repository of the workspace, and the swarm compares and copies files itself. The price is that members have no Git in their copy.
+- **Long results are shortened by the swarm, evenly.** The agent keeps about 16,000 characters of a tool result and cuts out the middle. Whole parts of a tree or tasks of a board would vanish unnoticed. So all parts together get at most 12,000 characters, counted as JSON and less if the other fields are long; each member is told its share, and `board_read` shows a long board in pages with shortened texts and single entries in full.
 
 - **Threads & Channels trotz Guidelines §4.** Die Guidelines verbieten Nebenläufigkeit „auf Vorrat" — hier ist das Actor-Modell der konkrete heutige Bedarf: ein Actor = ein Thread = ein `&mut Agent` ist zugleich das Nicht-Reentranz-Argument (keine Mutexe um Agenten, keine verschachtelten Runs, deterministischer Verlauf pro Agent). Kein Tokio, kein Async-Framework: agentkit ist durchgehend synchron, ein async Actor-System müsste den Agenten permanent über `spawn_blocking` schieben.
 - **Sentinel-basierte Turn-Fehlererkennung.** `Agent::run_on_bus` liefert `String`, kein `Result`; die Rückgaben `"(abgebrochen)"`, `"(keine Antwort)"` und `"(max_steps erreicht)"` sind agentkits stabile Verhaltenskontrakte. Exact-Match darauf ist die einfachste robuste Erkennung; das theoretische Restrisiko (ein Modell antwortet wortwörtlich so) ist akzeptiert. Die Alternative — ERROR-Events vom geteilten Agent-Bus nach `source` filtern — wäre schwerer und racy.

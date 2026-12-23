@@ -58,6 +58,7 @@ _agentkit() {
         '--no-subagents[disable the task and swarm tools]'
         '--swarm[swarm-Tool dazugeben]'
         '--no-swarm[swarm-Tool nicht dazugeben (Default)]'
+        '--swarm-spec[prescribe a part of every swarm (JSON file)]:file:_files'
         '--no-project-instructions[AGENTS.md nicht laden]'
         '-y[Shell ohne Rückfrage]'
         '--yes[Shell ohne Rückfrage]'
