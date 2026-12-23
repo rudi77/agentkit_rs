@@ -93,6 +93,9 @@ impl Llm for RuleLlm {
             n,
             last: &text(last),
         });
+        if chunks.is_empty() {
+            return Err("model error".into()); // a failed turn
+        }
         chunks.push(Chunk::usage(10, 5, 0));
         Ok(chunk_stream(chunks))
     }
@@ -215,7 +218,7 @@ fn a_decider_that_never_submits_ends_the_swarm_with_what_is_there() {
         json!({"auftrag": "x", "topologie": "stern", "agenten": [{"id": "hub"}, {"id": "leaf"}]}),
     );
     assert_eq!(out["status"], "leerlauf", "{out}");
-    assert_eq!(out["brett"][0]["text"], "found it");
+    assert_eq!(out["brett"]["entries"][0]["text"], "found it");
     assert!(llm.seen("hub").calls < 10, "asked only a few times");
     assert!(started.elapsed() < Duration::from_secs(10));
 }
@@ -485,6 +488,242 @@ fn a_pool_cannot_be_closed_while_tasks_are_open() {
     assert_eq!(out["ergebnis"], "complete", "{out}");
 }
 
+/// A worker that needs `ms` per call and refuses tasks its rule does not want.
+fn slow(ms: u64, chunks: Vec<Chunk>) -> Vec<Chunk> {
+    std::thread::sleep(Duration::from_millis(ms));
+    chunks
+}
+
+fn entry_of(c: &Call) -> Value {
+    let last: Value = serde_json::from_str(c.last).unwrap_or(Value::Null);
+    last["entry"].clone()
+}
+
+#[test]
+fn one_open_task_wakes_one_member() {
+    let llm = RuleLlm::new(|c| match c.id {
+        "lead" => leader(c, 1),
+        _ if c.last.contains("open tasks") => slow(500, call("board_claim", json!({}))),
+        _ if entry_of(c)["status"] == "taken" => call(
+            "board_update",
+            json!({"id": "b-1", "status": "done", "result": "r"}),
+        ),
+        _ => say("done"),
+    });
+    let agents: Vec<Value> = ["lead", "w1", "w2", "w3"]
+        .map(|id| json!({"id": id}))
+        .to_vec();
+    let out = run(
+        &llm,
+        "poolone",
+        json!({"auftrag": "x", "topologie": "pool", "agenten": agents}),
+    );
+    assert_eq!(out["status"], "entschieden", "{out}");
+    assert_eq!(llm.members(), ["lead", "w1"]);
+}
+
+#[test]
+fn a_task_that_one_member_declines_reaches_another() {
+    let llm = RuleLlm::new(|c| {
+        let entry = entry_of(c);
+        let update = |status: &str| {
+            let id = entry["id"].clone();
+            call(
+                "board_update",
+                json!({"id": id, "status": status, "result": "r"}),
+            )
+        };
+        match (c.id, entry["status"].as_str()) {
+            ("lead", _) => leader(c, 1),
+            ("w1", Some("taken")) => update("open"),
+            ("w2", Some("taken")) => update("done"),
+            // w1 also ignores the first request altogether.
+            ("w1", None) if c.n == 1 => say("not for me"),
+            (_, None) if c.last.contains("open tasks") => call("board_claim", json!({})),
+            _ => say("end"),
+        }
+    });
+    let out = run(
+        &llm,
+        "pooldecline",
+        json!({"auftrag": "x", "topologie": "pool",
+               "agenten": [{"id": "lead"}, {"id": "w1"}, {"id": "w2"}]}),
+    );
+    let board = out["ergebnis"].as_str().unwrap();
+    assert!(board.contains("\"done\""), "{out}");
+}
+
+/// Nothing changes on the board or in the messages, so without the order by
+/// wakes the first member would use up its three and the task would fail.
+#[test]
+fn a_member_that_does_not_react_does_not_block_the_task() {
+    let llm = RuleLlm::new(|c| match c.id {
+        "lead" => leader(c, 1),
+        "w1" => say("not for me"),
+        _ if c.last.contains("open tasks") => call("board_claim", json!({})),
+        _ if entry_of(c)["status"] == "taken" => call(
+            "board_update",
+            json!({"id": "b-1", "status": "done", "result": "r"}),
+        ),
+        _ => say("done"),
+    });
+    let out = run(
+        &llm,
+        "poolignore",
+        json!({"auftrag": "x", "topologie": "pool",
+               "agenten": [{"id": "lead"}, {"id": "w1"}, {"id": "w2"}]}),
+    );
+    let board = out["ergebnis"].as_str().unwrap();
+    assert!(board.contains("\"done\""), "{out}");
+    assert_eq!(llm.seen("w1").calls, 1);
+}
+
+#[test]
+fn a_task_of_a_failed_turn_goes_to_another_member_while_the_rest_works() {
+    let llm = RuleLlm::new(|c| match (c.id, entry_of(c)["status"].as_str()) {
+        ("lead", _) => leader(c, 2),
+        ("w1", Some("taken")) => vec![], // every call fails, so the turn does
+        (id, Some("taken")) => slow(
+            if id == "w2" { 4000 } else { 0 },
+            call(
+                "board_update",
+                json!({"id": entry_of(c)["id"], "status": "done", "result": id}),
+            ),
+        ),
+        _ if c.last.contains("open tasks") => call("board_claim", json!({})),
+        _ => say("end"),
+    });
+    let out = run(
+        &llm,
+        "poolrelease",
+        json!({"auftrag": "x", "topologie": "pool",
+               "agenten": [{"id": "lead"}, {"id": "w1"}, {"id": "w2"}, {"id": "w3"}]}),
+    );
+    let board: Value = serde_json::from_str(out["ergebnis"].as_str().unwrap()).unwrap();
+    let revision = |id: &str| {
+        let entries = board["entries"].as_array().unwrap();
+        let entry = entries.iter().find(|e| e["result"] == id);
+        let entry = entry.unwrap_or_else(|| panic!("nothing by {id}: {board}"));
+        entry["revision"].as_u64().unwrap()
+    };
+    assert!(
+        revision("w3") < revision("w2"),
+        "not only after w2: {board}"
+    );
+}
+
+#[test]
+fn a_long_board_can_be_read_completely() {
+    let llm = RuleLlm::new(|c| {
+        if c.id == "lead" {
+            return match c.n {
+                1..=8 => call(
+                    "board_add",
+                    json!({"kind": "finding", "text": format!("{}end-{}", "x".repeat(3000), c.n)}),
+                ),
+                9 => call("board_read", json!({})),
+                10 => {
+                    assert!(c.last.contains("\"shortened\":true"), "{}", c.last);
+                    for i in 1..=8 {
+                        assert!(c.last.contains(&format!("\"b-{i}\"")), "b-{i}");
+                    }
+                    call("board_read", json!({"id": "b-5"}))
+                }
+                11 => {
+                    assert!(c.last.contains("end-5"));
+                    call("swarm_submit", json!({"result": "all read"}))
+                }
+                _ => say("end"),
+            };
+        }
+        say("-")
+    });
+    let out = run(
+        &llm,
+        "longboard",
+        json!({"auftrag": "x", "topologie": "stern", "agenten": [{"id": "lead"}, {"id": "w"}]}),
+    );
+    assert_eq!(out["ergebnis"], "all read", "{out}");
+}
+
+#[test]
+fn a_decider_the_work_never_reached_learns_the_task_and_what_is_missing() {
+    let llm = RuleLlm::new(|c| match c.id {
+        "a" => vec![],
+        _ => call("swarm_submit", json!({"result": "nothing to go on"})),
+    });
+    let out = run(
+        &llm,
+        "chainfail",
+        json!({"auftrag": "count the birds", "topologie": "kette",
+               "agenten": [{"id": "a"}, {"id": "b"}, {"id": "c"}]}),
+    );
+    let prompt = &llm.seen("c").prompts[0];
+    assert!(prompt.contains("count the birds"), "{prompt}");
+    assert!(prompt.contains("a, b"), "{prompt}");
+    assert_eq!(out["ohne_beitrag"], json!(["a", "b"]), "{out}");
+}
+
+#[test]
+fn long_parts_of_a_tree_are_all_shortened_instead_of_some_lost() {
+    let llm = RuleLlm::new(|c| say(&format!("{} {}", c.id, "x".repeat(9_000))));
+    let ids = ["a", "b", "c", "d"];
+    let agents: Vec<Value> = ids.map(|id| json!({"id": id})).to_vec();
+    let out = run(
+        &llm,
+        "longparts",
+        json!({"auftrag": "x", "topologie": "baum", "agenten": agents}),
+    );
+    assert!(out.to_string().len() < 16_000);
+    for (part, id) in out["beitraege"].as_array().unwrap().iter().zip(ids) {
+        assert!(part["text"].as_str().unwrap().starts_with(id));
+    }
+}
+
+#[test]
+fn a_swarm_that_could_not_start_costs_the_tree_nothing() {
+    let agents = |ids: &[&str]| -> Vec<Value> {
+        ids.iter()
+            .map(|id| json!({"id": id, "tools": "alle"}))
+            .collect()
+    };
+    let many = agents(&["1", "2", "3", "4", "5"]);
+    let llm = RuleLlm::new(move |c| match (c.id, c.n) {
+        // Not a repository: no working copies.
+        ("a", 1..=6) => call(
+            "swarm",
+            json!({"auftrag": "x", "topologie": "baum", "arbeitskopien": true, "agenten": many}),
+        ),
+        ("a", 7) => {
+            assert!(c.last.contains("no 'arbeitskopien' possible"), "{}", c.last);
+            call(
+                "swarm",
+                json!({"auftrag": "x", "topologie": "baum", "agenten": many}),
+            )
+        }
+        _ => say("part"),
+    });
+    let out = run(
+        &llm,
+        "giveback",
+        json!({"auftrag": "x", "topologie": "baum", "agenten": agents(&["a", "b"])}),
+    );
+    assert_eq!(out["status"], "gesammelt", "{out}");
+    assert_eq!(llm.members().len(), 7, "{:?}", llm.members());
+}
+
+#[test]
+fn empty_optional_fields_and_unused_names_do_not_matter() {
+    let llm = RuleLlm::new(|_| say("part"));
+    let out = run(
+        &llm,
+        "blank",
+        json!({"auftrag": "x", "topologie": "baum", "abschluss": "", "entscheider": " ",
+               "arbeitskopien": null, "agenten": [{"id": "a"}]}),
+    );
+    assert_eq!(out["status"], "gesammelt", "{out}");
+}
+
 // ----------------------------------------------------- rules and presets
 
 #[test]
@@ -581,11 +820,22 @@ fn a_preset_is_checked_when_it_is_read() {
             "does not fit",
         ),
         (r#"{"max_nachrichten": "viele"}"#, "invalid type"),
+        (
+            r#"{"verbindungen": [["a", "b"]], "topologie": "baum"}"#,
+            "fixed connections",
+        ),
+        (
+            r#"{"verbindungen": [["a", "b"]], "abschluss": "x"}"#,
+            "unknown 'abschluss'",
+        ),
+        (r#"{"verbindungen": [["a"]]}"#, "Paare"),
     ] {
         let err = SwarmPreset::parse(text, &limits).unwrap_err();
         assert!(err.contains(expected), "{text}: {err}");
     }
     for text in [
+        r#"{"arbeitskopien": true}"#,
+        r#"{"abschluss": "sammeln"}"#,
         r#"{"entscheider": "editor", "topologie": "stern"}"#,
         r#"{"verbindungen": [["a", "b"]], "start_agent": "b"}"#,
         r#"{"agenten": [{"id": "a"}, {"id": "b"}], "topologie": "pool"}"#,
@@ -628,7 +878,9 @@ fn writing_members_of_a_tree_work_in_copies_that_are_merged() {
     let out: Value = serde_json::from_str(&out).unwrap();
     assert_eq!(out["arbeitskopien"][0]["status"], "merged", "{out}");
     assert_eq!(out["arbeitskopien"][1]["status"], "not_merged", "{out}");
-    assert!(out["arbeitskopien"][1]["branch"].is_string());
+    let kept = std::path::Path::new(out["arbeitskopien"][1]["kept_in"].as_str().unwrap());
+    assert!(kept.join("b.txt").exists());
+    std::fs::remove_dir_all(kept.parent().unwrap()).unwrap();
     let shared = std::fs::read_to_string(ws.0.join("shared.txt")).unwrap();
     assert_eq!(shared, "a\n");
     assert!(ws.0.join("a.txt").exists() && !ws.0.join("b.txt").exists());

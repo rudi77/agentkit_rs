@@ -129,6 +129,9 @@ pub struct SwarmResult {
     /// ALLE eingereichten Vorschläge samt Zustimmungen — auch die abgelehnten
     /// und die, über die nie abgestimmt wurde.
     pub proposals: Vec<ProposalOutcome>,
+    /// Members whose last turn failed or that never had one, the deciding
+    /// member aside. Under a rule without a vote their work is missing.
+    pub without_result: Vec<AgentId>,
     /// The rule the swarm ran under.
     pub policy: CompletionPolicy,
     /// The board at the end; empty without one.
@@ -440,7 +443,11 @@ pub(crate) fn completion_loop_until(
             match msg.kind {
                 MessageKind::Proposal if !policy.is_vote() => {
                     let CompletionPolicy::Decider { agent } = &policy else {
-                        // The member's part; everyone submits exactly one.
+                        // The member's part. Its first one counts: a second
+                        // must not stand in for that of another member.
+                        if parts.iter().any(|part| part.from == msg.from) {
+                            continue;
+                        }
                         log_proposal(&protokoll, &msg, false);
                         parts.push(msg);
                         if parts.len() < member_count {

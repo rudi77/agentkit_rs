@@ -756,6 +756,15 @@ impl CodingTools {
             shell_timeout: self.inner.shell_timeout,
             approve: self.inner.approve.clone(),
         });
+        // An absolute pattern may mean a file in the workspace, a `../` one a
+        // file next to it; both must keep their meaning.
+        let old = &self.inner.workspace;
+        let moved = self.protected.iter().map(|pattern| {
+            let full = normalize(&old.join(pattern));
+            let same = full.strip_prefix(old).unwrap_or(&full);
+            same.to_string_lossy().into_owned()
+        });
+        copy.protected = Arc::new(self.protected.iter().cloned().chain(moved).collect());
         copy.checkpoints = Arc::new(Mutex::new(UndoStack::default()));
         copy.gelesen = Arc::new(Mutex::new(std::collections::HashMap::new()));
         copy.lsp = None;
@@ -1777,6 +1786,34 @@ impl CodingTools {
         let mut cmd = hardened_git(repo);
         self.sandbox_shell(&mut cmd)?;
         Ok(cmd)
+    }
+
+    /// The output of a Git command that runs without approval, for helpers of
+    /// other crates. Only for commands that read no file contents from a work
+    /// tree (content filters are not switched off) and change nothing.
+    pub fn git_query<S: AsRef<std::ffi::OsStr>>(
+        &self,
+        dir: &Path,
+        args: &[S],
+    ) -> Result<Vec<u8>, String> {
+        if in_bare_repository(dir) {
+            return Err("no work tree here".to_string());
+        }
+        let mut cmd = self.git_child(dir)?;
+        cmd.args(args);
+        match run_with_timeout(cmd, GIT_TIMEOUT_SECS, self.run.cancel().as_ref())? {
+            RunOutcome::Done(out) if !out.status.success() => {
+                let text = String::from_utf8_lossy(&out.stderr);
+                let line = text.lines().find(|l| !l.trim().is_empty());
+                Err(crate::one_line(line.unwrap_or("git failed"), 200))
+            }
+            RunOutcome::Done(out) if output_was_cut(&out.stdout) => {
+                Err("the output of git is too large".to_string())
+            }
+            RunOutcome::Done(out) => Ok(out.stdout),
+            RunOutcome::Timeout => Err("git timed out after 30s".to_string()),
+            RunOutcome::Cancelled => Err("cancelled".to_string()),
+        }
     }
 
     /// `-c` overrides that switch off every content filter driver the
@@ -4399,6 +4436,19 @@ mod tests {
         assert!(ct.ist_geschuetzt(absolute.to_str().unwrap()).is_some());
         assert!(ct.ist_geschuetzt("../other/x.lock").is_some());
         assert_eq!(ct.ist_geschuetzt("../other/a.txt"), None);
+    }
+
+    #[test]
+    fn protected_patterns_keep_their_meaning_in_another_workspace() {
+        let ws = temp_ws("protect_moved");
+        let inside = ws.join("a.lock").to_string_lossy().into_owned();
+        let ct = CodingTools::new(ws.to_str().unwrap(), false)
+            .with_protected_paths(vec!["../neighbour/**".to_string(), inside]);
+        let copy = ct.in_workspace(&temp_ws("protect_moved_copy").join("deep"));
+        let neighbour = normalize(&ct.inner.workspace.join("../neighbour/a.txt"));
+        assert!(copy.ist_geschuetzt(neighbour.to_str().unwrap()).is_some());
+        assert!(copy.ist_geschuetzt("a.lock").is_some());
+        assert_eq!(copy.ist_geschuetzt("b.txt"), None);
     }
 
     /// A grandchild whose parent already exited is off the chain `taskkill /T`

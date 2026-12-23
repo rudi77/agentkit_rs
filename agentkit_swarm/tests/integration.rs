@@ -168,6 +168,61 @@ fn builder_rejects_empty_duplicate_and_invalid_topology() {
     );
 }
 
+#[test]
+fn builder_rejects_completion_rules_that_cannot_end() {
+    use agentkit_swarm::CompletionPolicy;
+    let pair = || {
+        let (_, a) = test_agent(vec![]);
+        let (_, b) = test_agent(vec![]);
+        SwarmBuilder::new("s").agent("a", a).agent("b", b)
+    };
+    let nobody = CompletionPolicy::Decider { agent: "c".into() };
+    for (what, builder) in [
+        ("unknown decider", pair().completion(nobody)),
+        (
+            "collecting with connections",
+            pair()
+                .connect_bidirectional("a", "b")
+                .completion(CompletionPolicy::Collect),
+        ),
+        (
+            "pool without a decider",
+            pair().completion(CompletionPolicy::Collect).task_pool(true),
+        ),
+    ] {
+        let err = builder.build().err();
+        assert!(
+            matches!(err, Some(SwarmError::InvalidCompletion(_))),
+            "{what}: {err:?}"
+        );
+    }
+}
+
+#[test]
+fn collecting_waits_for_every_member_not_for_a_number_of_parts() {
+    use agentkit_swarm::CompletionPolicy;
+    let (_, a) = test_agent(vec![vec![Chunk::text("a1")], vec![Chunk::text("a2")]]);
+    let (_, b) = test_agent(vec![vec![Chunk::text("b1")]]);
+    let handle = SwarmBuilder::new("s")
+        .agent("a", a)
+        .agent("b", b)
+        .completion(CompletionPolicy::Collect)
+        .build()
+        .unwrap()
+        .start()
+        .unwrap();
+    handle.send_initial("a", "x").unwrap();
+    handle.send_initial("a", "again").unwrap();
+    std::thread::sleep(Duration::from_millis(300));
+    handle.send_initial("b", "x").unwrap();
+    let result = handle.join();
+    let CompletionReason::Collected { parts } = result.reason else {
+        panic!("{:?}", result.reason);
+    };
+    let parts: Vec<_> = parts.iter().map(|p| p.content.as_str()).collect();
+    assert_eq!(parts, ["a1", "b1"]);
+}
+
 // ------------------------------------------------------------ Actor-Lifecycle
 
 #[test]

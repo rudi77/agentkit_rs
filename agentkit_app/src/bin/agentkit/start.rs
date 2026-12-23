@@ -105,7 +105,7 @@ pub(super) fn resolve_swarm(args: &mut Args) {
     args.swarm = Some(registered);
     if !registered {
         if args.swarm_spec.is_some() {
-            eprintln!("[WARN] --swarm-spec has no effect: this run has no 'swarm' tool");
+            warn_unused_swarm_spec();
         }
         return;
     }
@@ -122,6 +122,10 @@ pub(super) type SwarmSetup = (
     agentkit_swarm::SwarmLimits,
     Option<agentkit_swarm::SwarmPreset>,
 );
+
+pub(super) fn warn_unused_swarm_spec() {
+    eprintln!("[WARN] --swarm-spec has no effect: this run has no 'swarm' tool");
+}
 
 pub(super) fn swarm_setup(spec: Option<&str>) -> Result<SwarmSetup, String> {
     let limits = agentkit_app::configured_swarm_limits()?;

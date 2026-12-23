@@ -141,7 +141,8 @@ sich Solo- und Team-Läufe desselben Modells direkt vergleichen
 `make swarm-compare` runs three small tasks (figures from several reports, a decision with
 requirements from several people, three independent bugs) with one agent, with sub-agents and
 with every shape of the `swarm` tool. A deterministic check decides whether a result is right.
-The table shows how often it was, the median time and tokens, and how often a swarm really ran:
+The table shows how often it was, how often the run ended normally, the median time and tokens,
+and how often the agent really delegated:
 
 ```bash
 make swarm-compare AGENTKIT_BIN=../agentkit_app/target/release/agentkit
@@ -250,11 +251,10 @@ Kommandozeile. Es gewinnt in beiden Benchmarks und halbiert die Regressionen
 
 `--no-subagents` stand kurzzeitig mit im Default und ist wieder heraus. Einzeln
 gewinnt es gegen den alten Default (62/89 gegen 58/89), zusammen mit `-s plan`
-verliert es aber (61/89 gegen 67/89). Der Grund steht in den Traces: Das Flag
-entfernt nur `task`, nicht das `swarm`-Werkzeug — auf langen Aufgaben baut sich
-der Agent daraufhin zur Laufzeit einen Swarm (24 von 25 SWE-Instanzen), die
-Delegation nimmt also nur den teureren Weg. Wer wirklich ohne Delegation messen
-will, braucht ein Binary ohne `swarm`-Werkzeug.
+verliert es aber (61/89 gegen 67/89). The traces show why: at that time the flag removed only
+`task`, not the `swarm` tool, so on long tasks the agent built a swarm at runtime
+(24 of 25 SWE instances) and delegated the more expensive way. Today `swarm` is off
+unless `--swarm` is set, and `--no-subagents` turns off both.
 
 Für einen Vergleichsarm: `BENCH_AGENT_FLAGS="-s react"` oder leer setzen
 (`BENCH_AGENT_FLAGS=` in der `.env`) für den nackten Agenten.

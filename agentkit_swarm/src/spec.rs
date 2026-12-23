@@ -117,7 +117,7 @@ pub(crate) struct SwarmSpec {
     pub brett: Option<bool>,
     /// A working copy of its own for each writing member.
     #[serde(default)]
-    pub arbeitskopien: bool,
+    pub arbeitskopien: Option<bool>,
 }
 
 /// The preset behind `topologie`.
@@ -130,14 +130,21 @@ pub(crate) enum Shape {
     Pool,
 }
 
+/// Models fill in fields they do not need with an empty text.
+fn given(field: &Option<String>) -> Option<&str> {
+    field.as_deref().map(str::trim).filter(|s| !s.is_empty())
+}
+
 pub(crate) fn shape_of(spec: &SwarmSpec) -> Result<Shape, String> {
-    let name = spec.topologie.as_deref().unwrap_or("mesh").trim();
+    let name = given(&spec.topologie).unwrap_or("mesh");
     Ok(match name.to_lowercase().as_str() {
         "mesh" | "vollvermascht" => Shape::Mesh,
         "kette" => Shape::Chain,
         "stern" => Shape::Star,
         "baum" => Shape::Tree,
         "pool" => Shape::Pool,
+        // The pairs say it all then; the name was never read.
+        _ if !spec.verbindungen.is_empty() => Shape::Mesh,
         other => {
             return Err(format!(
                 "unbekannte 'topologie' '{other}' — erlaubt: mesh, kette, stern, baum, pool (oder \
@@ -245,8 +252,8 @@ pub(crate) fn schema() -> Value {
                         "rolle": {"type": "string", "description": "Optional: Name einer vordefinierten Rolle statt eines eigenen System-Prompts."},
                         "tools": {"type": "string", "description": "Tool-Zugriff: 'read_only' (Default), 'alle' oder eine Komma-Liste von Tool-Namen."},
                         "strategie": {"type": "string", "enum": ["react", "plan", "plain"], "description": "Strategie dieses Mitglieds (Default: react)."},
-                        "charakter": {"type": "string", "description": "Urteilsstil dieses Mitglieds, UNABHÄNGIG von seiner Rolle: was es gewichtet, wie hartnäckig es nachbohrt, wann ihm etwas reicht. Gib den Mitgliedern DEUTLICH VERSCHIEDENE Charaktere — etwa vorsichtig-risikoscheu vs. pragmatisch, detailversessen vs. Überblick, fordernd-widersprechend vs. konsensorientiert, kurzfristig lauffähig vs. langfristig wartbar. Gleichartige Charaktere heben sich gegenseitig auf: der Sinn ist Reibung, nicht Schmuck. Der Belegmaßstab bleibt für alle gleich (Fundstellen mit Datei:Zeile) — der Charakter ändert die Gewichtung, nicht die Sorgfalt."},
-                        "aufgabe": {"type": "string", "description": "This member's own part of 'auftrag'. Needed for 'baum'."},
+                        "charakter": {"type": "string", "description": "Urteilsstil dieses Mitglieds, UNABHÄNGIG von seiner Rolle: was es gewichtet, wie hartnäckig es nachbohrt, wann ihm etwas reicht. Gib den Mitgliedern DEUTLICH VERSCHIEDENE Charaktere — etwa vorsichtig-risikoscheu vs. pragmatisch, detailversessen vs. Überblick, fordernd-widersprechend vs. konsensorientiert, kurzfristig lauffähig vs. langfristig wartbar. Gleichartige Charaktere heben sich gegenseitig auf: der Sinn ist Reibung, nicht Schmuck. Der Belegmaßstab bleibt für alle gleich — der Charakter ändert die Gewichtung, nicht die Sorgfalt."},
+                        "aufgabe": {"type": "string", "description": "This member's own part of 'auftrag'. Always set it in a 'baum': without it every member does the whole task."},
                         "skills": {"type": "boolean", "description": "Skills-Werkzeuge dazugeben (nur wirksam, wenn das Frontend Skills konfiguriert hat)."}
                     },
                     "required": ["id"]
@@ -255,7 +262,7 @@ pub(crate) fn schema() -> Value {
             "topologie": {
                 "type": "string",
                 "enum": ["mesh", "kette", "stern", "baum", "pool"],
-                "description": "The shape, chosen by the problem. mesh (default) = everyone talks to everyone and votes: debate, review, decisions. kette = in order, the last member submits the result: fixed steps. stern = the first member talks to all others and submits: a coordinator with specialists. baum = members work independently on their own part ('aufgabe') and may split it further with a swarm of their own; YOU get all parts and combine them: large problems. pool = the first member posts tasks on the board, the others work through them, then it submits: many independent tasks."
+                "description": "The shape, chosen by the problem. mesh (default) = everyone talks to everyone and votes: debate, review, decisions. kette = in order, the last member submits the result: fixed steps. stern = the first member talks to all others and submits: a coordinator with specialists. baum = members work independently on their own part ('aufgabe'); YOU get all parts and combine them: large problems. pool = the first member posts tasks on the board, the others work through them, then it submits: many independent tasks."
             },
             "abschluss": {
                 "type": "string",
@@ -367,7 +374,12 @@ impl SwarmPreset {
                         .filter_map(Value::as_array)
                         .flatten(),
                 );
-            for id in ids.chain([&json!("member-1"), &json!("member-2")]) {
+            // Prescribed pairs name every member.
+            let more = match pairs {
+                None => vec![json!("member-1"), json!("member-2")],
+                Some(_) => vec![],
+            };
+            for id in ids.chain(&more) {
                 let member = json!({ "id": id });
                 if !named.contains(&member) && named.len() < limits.max_agents {
                     named.push(member);
@@ -375,13 +387,24 @@ impl SwarmPreset {
             }
             call.insert("agenten".into(), json!(named));
         }
-        let spec: SwarmSpec =
+        let mut spec: SwarmSpec =
             serde_json::from_value(Value::Object(call)).map_err(|e| e.to_string())?;
-        match pruefe(&spec, limits) {
-            // The placeholders are not connected; the real members will be checked.
-            Err(e) if own_members || map.get("verbindungen").is_none() => Err(e),
-            _ => Ok(SwarmPreset(map)),
+        if spec.agenten.len() > limits.max_tree_agents {
+            return Err(format!(
+                "{} members exceed the limit of {} agents",
+                spec.agenten.len(),
+                limits.max_tree_agents
+            ));
         }
+        let mut checked = pruefe(&spec, limits).map(|_| ());
+        // Without a shape the model chooses one, so it is enough that one fits.
+        if spec.verbindungen.is_empty() && given(&spec.topologie).is_none() {
+            for shape in ["kette", "stern", "baum", "pool"] {
+                spec.topologie = Some(shape.to_string());
+                checked = checked.or_else(|e| pruefe(&spec, limits).map(|_| ()).map_err(|_| e));
+            }
+        }
+        checked.map(|()| SwarmPreset(map))
     }
 
     /// Keys the model may not set: the prescribed ones, and with one way to
@@ -433,11 +456,11 @@ fn rule(
 ) -> Result<CompletionPolicy, String> {
     let explicit_edges = !spec.verbindungen.is_empty();
     let wants_vote = spec.erforderliche_zustimmungen.is_some();
-    let name = spec.abschluss.as_deref().map(str::trim);
-    let name = match name {
+    let decider = given(&spec.entscheider);
+    let name = match given(&spec.abschluss) {
         Some(name) => name,
         None if wants_vote => "abstimmung",
-        None if spec.entscheider.is_some() => "entscheider",
+        None if decider.is_some() => "entscheider",
         None if explicit_edges => "abstimmung",
         None => match shape {
             Shape::Mesh => "abstimmung",
@@ -451,7 +474,7 @@ fn rule(
     if wants_vote && name != "abstimmung" {
         return Err("'erforderliche_zustimmungen' only fits the rule 'abstimmung'".into());
     }
-    if spec.entscheider.is_some() && name != "entscheider" {
+    if decider.is_some() && name != "entscheider" {
         return Err("'entscheider' only fits the rule 'entscheider'".into());
     }
     if (shape == Shape::Tree && name != "sammeln")
@@ -472,7 +495,7 @@ fn rule(
             } else {
                 ids.first()
             };
-            let agent = match spec.entscheider.as_deref().map(str::trim) {
+            let agent = match decider {
                 Some(id) => ids
                     .iter()
                     .find(|i| *i == id)
@@ -581,7 +604,7 @@ pub(crate) fn pruefe(spec: &SwarmSpec, limits: &SwarmLimits) -> Result<Geprueft,
     if shape == Shape::Pool && spec.brett == Some(false) {
         return Err("a 'pool' works through the board — leave out 'brett'".to_string());
     }
-    if spec.arbeitskopien && !matches!(shape, Shape::Tree | Shape::Pool) {
+    if spec.arbeitskopien == Some(true) && !matches!(shape, Shape::Tree | Shape::Pool) {
         return Err(
             "'arbeitskopien' only fits 'baum' and 'pool': elsewhere the members build on each \
              other's files, which they would not see"

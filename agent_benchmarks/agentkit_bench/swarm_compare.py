@@ -2,8 +2,8 @@
 
 Every variant gets the same task in a fresh directory. A deterministic check
 decides whether the result is right, so no model judges another one. Measured
-per run: right or wrong, wall-clock time, tokens, and whether a swarm really
-ran (a variant that never started one says nothing about swarms).
+per run: right or wrong, wall-clock time, tokens, and whether the agent really
+delegated (a variant that did not says nothing about swarms or sub-agents).
 
 The agent runs with `-y` directly on this machine: use a container or a
 machine where that is acceptable.
@@ -167,6 +167,9 @@ def command(binary: str, variant: str, task: Task, ws: Path, out: Path) -> list[
         args += ["--no-subagents"]
     elif variant == "subagents":
         args += ["--no-swarm"]
+        prompt += (
+            "\n\nSolve this with sub-agents (tool 'task') and check their results before you finish."
+        )
     else:
         spec = out / "spec.json"
         spec.write_text(json.dumps({"topologie": variant}))
@@ -175,8 +178,19 @@ def command(binary: str, variant: str, task: Task, ws: Path, out: Path) -> list[
     return [*args, "-p", prompt]
 
 
-def swarm_ran(trace: Path) -> bool:
-    return any('"swarm_result"' in f.read_text(errors="replace") for f in trace.rglob("*.jsonl"))
+def delegated(trace: Path) -> bool:
+    """Did a swarm run, or was the `task` tool called?"""
+    for file in trace.rglob("*.jsonl"):
+        for line in file.read_text(errors="replace").splitlines():
+            try:
+                event = json.loads(line)
+            except ValueError:
+                continue
+            data = event.get("data") or {}
+            swarm = (data.get("structured") or {}).get("kind") == "swarm_result"
+            if swarm or (data.get("tool_call") or {}).get("name") == "task":
+                return True
+    return False
 
 
 def tokens(usage: Path) -> int | None:
@@ -215,15 +229,15 @@ def run_one(binary: str, variant: str, task: Task, timeout: int) -> dict:
             "exit_code": exit_code,
             "seconds": round(time.monotonic() - started, 1),
             "tokens": tokens(out / "usage.json"),
-            "swarm": swarm_ran(out / "trace"),
+            "delegated": delegated(out / "trace"),
         }
 
 
 def table(rows: list[dict]) -> str:
     """One line per task and variant; time and tokens are medians."""
     lines = [
-        "| Task | Variant | Passed | Seconds | Tokens | Swarm used |",
-        "|---|---|---|---|---|---|",
+        "| Task | Variant | Passed | Exit 0 | Seconds | Tokens | Delegated |",
+        "|---|---|---|---|---|---|---|",
     ]
     groups: dict[tuple[str, str], list[dict]] = {}
     for row in rows:
@@ -235,9 +249,10 @@ def table(rows: list[dict]) -> str:
             task,
             variant,
             f"{sum(r['passed'] for r in group)}/{n}",
+            f"{sum(r['exit_code'] == 0 for r in group)}/{n}",
             f"{statistics.median(r['seconds'] for r in group):.1f}",
             f"{statistics.median(measured):.0f}" if measured else "not measured",
-            f"{sum(r['swarm'] for r in group)}/{n}",
+            f"{sum(r['delegated'] for r in group)}/{n}",
         ]
         lines.append(f"| {' | '.join(cells)} |")
     return "\n".join(lines)

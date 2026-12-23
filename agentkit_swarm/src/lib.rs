@@ -47,6 +47,7 @@ pub mod actor_ref;
 pub mod agent_actor;
 pub mod board;
 pub mod completion;
+mod copies;
 pub mod directory;
 pub mod dynamic;
 pub mod error;
@@ -60,7 +61,6 @@ pub mod spec;
 pub mod supervisor;
 pub mod tools;
 pub mod topology;
-mod worktrees;
 
 pub use actor_ref::AgentActorRef;
 pub use board::{Board, BoardEntry, EntryKind, EntryStatus};

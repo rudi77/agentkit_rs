@@ -6,6 +6,10 @@ use crate::completion::CompletionPolicy;
 use crate::spec::{next_hop, Geprueft, Shape};
 use serde_json::Value;
 
+/// Characters of all parts together. The agent that started the swarm keeps
+/// little more of a tool result and cuts out the middle of a longer one.
+pub(crate) const RESULT_CHARS: usize = 12_000;
+
 const INTRO: &str = "You are a member of a swarm of agents that solves one task together. \
 Messages reach you in the format [SWARM MESSAGE].";
 
@@ -26,10 +30,12 @@ pub(crate) const BOARD: &str = "The swarm shares a board:\n\
 Post what others need as short entries. What is on the board survives even if the swarm ends \
 without a result.";
 
-/// For a member with a working copy ([`crate::worktrees`]).
+/// For a member with a working copy ([`crate::copies`]).
 pub(crate) const WORKING_COPY: &str =
     "WORKING COPY: you work in a copy of the workspace that only \
-you see. Read and write files as usual, but do not commit. The others do not see your file \
+you see. Read and write files as usual. It is not a Git repository: Git commands do not work, and \
+files that Git ignores (build output, .env) are missing at the start and are not taken over at \
+the end, so never put a result there. The others do not see your file \
 changes, so tell them what they need to know. At the end all changes are merged; stay within the \
 files of your own part, otherwise they conflict.";
 
@@ -62,10 +68,12 @@ pub(crate) fn protocol(plan: &Geprueft, id: &str, can_split: bool) -> String {
             }
             text
         }
-        _ => "HOW IT ENDS: you work on your part alone. The final answer of this turn IS your \
-              part of the result, so write it complete and self-contained. If you could not \
-              finish something, say so in it."
-            .to_string(),
+        _ => format!(
+            "HOW IT ENDS: you work on your part alone. The final answer of this turn IS your \
+             part of the result, so write it complete and self-contained, in at most {} \
+             characters: anything beyond is cut. If you could not finish something, say so in it.",
+            RESULT_CHARS / plan.ids.len()
+        ),
     });
     if can_split {
         parts.push(

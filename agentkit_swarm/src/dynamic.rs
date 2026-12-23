@@ -15,15 +15,17 @@
 //!
 //! Zwei Invarianten, die den Rest des Designs tragen:
 //!
-//! - **Keine Rekursion.** Die Registry eines Mitglieds wird von Grund auf aus
-//!   [`CodingTools`] gebaut und enthält weder `swarm` noch `task` — genau wie
-//!   Sub-Agenten in agentkit nie das `task`-Tool bekommen.
+//! - **No recursion, except in a tree.** A member's registry is built from
+//!   [`CodingTools`] and holds neither `swarm` nor `task`, just as sub-agents
+//!   in agentkit never get the `task` tool. Only a member of a `baum` gets
+//!   `swarm`, within `max_depth` and `max_tree_agents`.
 //! - **Der Lauf gehört dem Orchestrator.** Bus und Stop-Knopf kommen aus dessen
 //!   [`RunHandle`], nicht aus der Registrierzeit: die Turns der Mitglieder
 //!   landen live im selben Event-Strom (getaggt mit `source` = Agent-ID), und
 //!   Esc im TUI beendet den Schwarm.
 
 use crate::completion::{CompletionPolicy, CompletionReason, SwarmResult};
+use crate::copies::{Repo, WorkingCopies};
 use crate::events::SwarmEvent;
 use crate::member::build_member_tools_for_run;
 use crate::protocol;
@@ -32,10 +34,10 @@ use crate::spec::{
     peers_of, pruefe, schema, AgentSpec, Geprueft, Shape, SwarmLimits, SwarmPreset, SwarmSpec,
     HARD_MAX_DEPTH,
 };
-use crate::worktrees::WorkingCopies;
 use agentkit::coding::{CodingTools, HELPER_TOKEN_BUDGET, READ_ONLY_TOOLS};
 use agentkit::events::{AgentEvent, EventBus, EventData, TOOL_RESULT};
 use agentkit::llm::Llm;
+use agentkit::memory::kuerze_mitte;
 use agentkit::{
     is_likely_destructive, parse_tools_field, strategy_from_str, truncate, Agent, AgentRole,
     McpHub, RunHandle, Skills, Strategy, ToolRegistry, SKILL_SYSTEM,
@@ -105,7 +107,7 @@ Choose deliberately:\n\
   - kette: fixed steps, each one building on the previous one (collect -> draft -> edit).\n\
   - stern: one coordinator with specialists who need not know each other.\n\
   - baum: a large problem that splits into independent parts. You get all parts back and combine \
-them; members may split their part once more.\n\
+them.\n\
   - pool: many independent tasks of similar size, worked through from a shared list.\n\
 If the user names a shape, use it. Keep the swarm small (2-4 members): every member costs time \
 and tokens. Give each one a clear, different role, in a 'baum' its own part as 'aufgabe', and \
@@ -195,11 +197,17 @@ Das Gesamtergebnis des Schwarms hat diese Gestalt — ein Abschluss-Vorschlag mu
 /// Steht ganz am ENDE des Prompts, direkt nach der Rolle: davor liegen rund
 /// 2000 Zeichen Protokoll, und was hinten steht, prägt ein kleines Modell
 /// stärker.
-fn charakter_block(charakter: Option<&str>) -> String {
+fn charakter_block(charakter: Option<&str>, vote: bool) -> String {
     let text = charakter.map(str::trim).filter(|s| !s.is_empty());
     let Some(text) = text else {
         return String::new();
     };
+    if !vote {
+        return format!(
+            "\n\nHow you judge: {text}\n\
+             This is your style, not your standard: you still support every claim with evidence."
+        );
+    }
     format!(
         "\n\nSo urteilst du: {text}\n\
          Das ist dein Stil, nicht dein Maßstab — Behauptungen belegst du weiterhin mit \
@@ -323,7 +331,10 @@ fn member_system(build: &Build, spec: &AgentSpec, id: &str, role: Option<&AgentR
             system.push_str(&format!("\n\nYOUR PART of the task:\n{part}"));
         }
     }
-    system.push_str(&charakter_block(spec.charakter.as_deref()));
+    system.push_str(&charakter_block(
+        spec.charakter.as_deref(),
+        plan.policy.is_vote(),
+    ));
     system
 }
 
@@ -634,15 +645,20 @@ fn render_result(result: &SwarmResult, merged: Option<Value>) -> String {
             "vorschlaege": vorschlaege,
         });
     } else if !success && !result.proposals.is_empty() {
+        // The board needs room next to them.
+        let limit = protocol::RESULT_CHARS / 2 / result.proposals.len();
         out["teilergebnisse"] = result
             .proposals
             .iter()
-            .map(|p| json!({"von": p.from, "text": p.content}))
+            .map(|p| json!({"von": p.from, "text": kuerze_mitte(&p.content, limit)}))
             .collect();
+    }
+    if !result.policy.is_vote() && !result.without_result.is_empty() {
+        out["ohne_beitrag"] = json!(result.without_result);
     }
     // Without a result the board is what is left of the members' work.
     if !success && !result.board.is_empty() {
-        out["brett"] = json!(result.board);
+        out["brett"] = crate::board::page(&result.board, protocol::RESULT_CHARS / 2);
     }
     if let Some(merged) = merged {
         out["arbeitskopien"] = merged;
@@ -660,12 +676,18 @@ fn render_result(result: &SwarmResult, merged: Option<Value>) -> String {
             out["entschieden_von"] = json!(result.from);
         }
         CompletionReason::Collected { parts } => {
+            let total: usize = parts.iter().map(|p| p.content.chars().count()).sum();
+            let limit = if total > protocol::RESULT_CHARS {
+                protocol::RESULT_CHARS / parts.len()
+            } else {
+                total
+            };
             out["beitraege"] = parts
                 .iter()
                 .map(|p| {
                     json!({
                         "von": p.from,
-                        "text": p.content,
+                        "text": kuerze_mitte(&p.content, limit),
                         "fehlgeschlagen": crate::agent_actor::is_failure_sentinel(&p.content),
                     })
                 })
@@ -779,6 +801,7 @@ pub fn add_swarm_tool_with_preset(
         prefix: String::new(),
         ceiling: None,
         agents_left: None,
+        repo: None,
     }
     .register(registry);
 }
@@ -802,6 +825,8 @@ struct SwarmTool {
     /// Agents the whole tree may still start. `None` for the orchestrator,
     /// whose every call begins a tree of its own.
     agents_left: Option<Arc<AtomicUsize>>,
+    /// The repository behind the workspace, if that is a working copy.
+    repo: Option<Repo>,
 }
 
 impl SwarmTool {
@@ -822,6 +847,11 @@ impl SwarmTool {
                 preset.schema()
             }
         };
+        if self.levels > 1 {
+            description.push_str(
+                " Members of a 'baum' may split their own part with a swarm of their own.",
+            );
+        }
         // Tells apart the members of several calls by the same member.
         let calls = AtomicUsize::new(0);
         registry.add("swarm", &description, schema, move |args: Value| {
@@ -885,6 +915,11 @@ impl SwarmTool {
             prefix: id.to_string(),
             ceiling: tools.clone(),
             agents_left: Some(build.agents_left.clone()),
+            repo: build
+                .copies
+                .and_then(|copies| copies.repo(id))
+                .or(self.repo.as_ref())
+                .cloned(),
         }
         .register(registry);
     }
@@ -949,7 +984,7 @@ fn working_copies(
     plan: &Geprueft,
 ) -> Result<Option<WorkingCopies>, String> {
     // Under a dry run nobody writes.
-    if !spec.arbeitskopien || tool.cfg.dry_run {
+    if spec.arbeitskopien != Some(true) || tool.cfg.dry_run {
         return Ok(None);
     }
     let writers: Vec<String> = spec
@@ -965,7 +1000,7 @@ fn working_copies(
     if writers.is_empty() {
         return Ok(None);
     }
-    WorkingCopies::create(&tool.cfg.coding, &writers)
+    WorkingCopies::create(&tool.cfg.coding, &writers, tool.repo.clone())
         .map(Some)
         .map_err(|e| format!("no 'arbeitskopien' possible here: {e} — leave the option out"))
 }
@@ -991,9 +1026,14 @@ fn run_swarm(tool: &SwarmTool, prefix: &str, mut args: Value) -> Result<String, 
     if let Err(e) = reserve_agents(&agents_left, plan.ids.len()) {
         return soft(e);
     }
+    // A swarm that never ran costs the tree nothing.
+    let give_back = || agents_left.fetch_add(plan.ids.len(), Ordering::SeqCst);
     let copies = match working_copies(tool, &spec, &plan) {
         Ok(copies) => copies,
-        Err(e) => return soft(e),
+        Err(e) => {
+            give_back();
+            return soft(e);
+        }
     };
 
     let nummer = tool.seq.fetch_add(1, Ordering::SeqCst);
@@ -1009,6 +1049,7 @@ fn run_swarm(tool: &SwarmTool, prefix: &str, mut args: Value) -> Result<String, 
     let handle = match starte(&build, &format!("swarm-{nummer}"), agent_bus) {
         Ok(handle) => handle,
         Err(e) => {
+            give_back();
             finish_relay(&done, relay);
             return soft(e);
         }
@@ -1148,6 +1189,7 @@ mod tests {
             },
             board: vec![],
             required_approvals: 0,
+            without_result: vec![],
         };
         let report: Value = serde_json::from_str(&render_result(&result, None)).unwrap();
         assert_eq!(report["status"], "laufzeitlimit");

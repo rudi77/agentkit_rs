@@ -1282,9 +1282,9 @@ fn a_tree_shows_boards_and_parts_of_each_swarm() {
         line["task_id"] = json!(swarm);
         line.to_string()
     };
-    let entry = |swarm, seq, status: &str, owner: Value| {
+    let entry = |swarm, seq, revision: u64, status: &str, owner: Value| {
         let entry = json!({"id": "b-1", "kind": "task", "author": "lead", "text": "t",
-            "status": status, "owner": owner, "result": null, "changed_by": "lead"});
+            "status": status, "owner": owner, "result": null, "changed_by": "lead", "revision": revision});
         line(
             seq,
             swarm,
@@ -1303,17 +1303,18 @@ fn a_tree_shows_boards_and_parts_of_each_swarm() {
         )
     };
     let lines = [
-        entry(1, 1, "open", Value::Null),
-        entry(2, 2, "open", Value::Null),
-        entry(1, 3, "taken", json!("w")),
+        entry(1, 1, 2, "taken", json!("w")),
+        entry(2, 2, 1, "open", Value::Null),
+        // Published late: the claim was faster.
+        entry(1, 3, 1, "open", Value::Null),
         part(4, 1, "lead"),
-        part(5, 2, "lead/x"),
+        part(5, 2, "lead"),
         line(
             6,
             2,
             "swarm_result",
             json!({"reason": {"collected": {"parts": []}}, "dead_letters": [], "policy": "collect",
-                "proposals": [{"id": "msg-2", "from": "lead/x", "approvals": [], "accepted": true}]}),
+                "proposals": [{"id": "msg-2", "from": "lead", "approvals": [], "accepted": true}]}),
         ),
     ];
     std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
@@ -1333,7 +1334,7 @@ fn a_tree_shows_boards_and_parts_of_each_swarm() {
         .iter()
         .map(|p| (p.from.as_str(), p.accepted))
         .collect();
-    assert_eq!(parts, [("lead", false), ("lead/x", true)]);
+    assert_eq!(parts, [("lead", false), ("lead", true)]);
     let _ = std::fs::remove_dir_all(&dir);
 }
 

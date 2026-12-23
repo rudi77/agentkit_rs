@@ -8,6 +8,7 @@
 
 use crate::message::AgentId;
 use serde::{Deserialize, Serialize};
+use serde_json::{json, Value};
 use std::sync::Mutex;
 
 /// Upper bound of entries; together with [`MAX_CLAIMS`] it also bounds how
@@ -15,7 +16,10 @@ use std::sync::Mutex;
 pub const MAX_ENTRIES: usize = 200;
 /// Upper bound of one text, in characters.
 pub const MAX_TEXT_CHARS: usize = 4_000;
-/// A task given back this often counts as failed instead of open. Without it
+/// Characters of an entry's text and result in a board that is too long to
+/// show whole.
+const EXCERPT_CHARS: usize = 300;
+/// A task given back this often because its owner failed counts as failed instead of open. Without it
 /// a task nobody can do would keep the swarm busy forever.
 pub const MAX_CLAIMS: u32 = 3;
 
@@ -34,7 +38,7 @@ pub enum EntryStatus {
     /// A task somebody works on (`BoardEntry::owner`).
     Taken,
     Done,
-    /// A task given back [`MAX_CLAIMS`] times, or one nobody took.
+    /// A task whose owners failed [`MAX_CLAIMS`] times, or one nobody took.
     Failed,
 }
 
@@ -50,10 +54,46 @@ pub struct BoardEntry {
     pub result: Option<String>,
     /// Who made the last change; empty for the runtime.
     pub changed_by: AgentId,
+    /// Number of the change that made this state, counted over the board.
+    /// Members change it at the same time, so events may arrive out of order.
+    pub revision: u64,
     #[serde(skip)]
     claims: u32,
+    /// Members that gave the task back; it is not offered to them again.
     #[serde(skip)]
-    revision: u64,
+    declined: Vec<AgentId>,
+}
+
+impl BoardEntry {
+    fn open_for(&self, who: &str) -> bool {
+        self.kind == EntryKind::Task
+            && self.status == EntryStatus::Open
+            && !self.declined.iter().any(|d| d == who)
+    }
+}
+
+/// The entries as JSON of at most about `limit` characters: whole if they fit,
+/// otherwise shortened and in pages. The agent cuts the middle out of a longer
+/// tool result, so whole tasks would vanish unnoticed.
+pub(crate) fn page(entries: &[BoardEntry], limit: usize) -> Value {
+    let whole = json!({ "entries": entries });
+    if whole.to_string().chars().count() <= limit {
+        return whole;
+    }
+    let mut shown: Vec<Value> = Vec::new();
+    let mut used = 0;
+    for entry in entries {
+        let short = |text: &str| agentkit::truncate(text, EXCERPT_CHARS);
+        let mut e = json!(entry);
+        e["text"] = json!(short(&entry.text));
+        e["result"] = json!(entry.result.as_deref().map(short));
+        used += e.to_string().chars().count();
+        if used > limit && !shown.is_empty() {
+            return json!({"shortened": true, "entries": shown, "next": entry.id});
+        }
+        shown.push(e);
+    }
+    json!({"shortened": true, "entries": shown})
 }
 
 #[derive(Default)]
@@ -143,6 +183,7 @@ impl Board {
             result: None,
             changed_by: String::new(),
             claims: 0,
+            declined: Vec::new(),
             revision: 0,
         });
         if kind == EntryKind::Task {
@@ -151,23 +192,22 @@ impl Board {
         Ok(state.touch(i, author))
     }
 
-    /// Takes the open task `id`, or the oldest open one.
+    /// Takes the open task `id`, or the oldest open one `who` did not give back.
     pub fn claim(&self, who: &str, id: Option<&str>) -> Result<BoardEntry, String> {
         let mut state = self.state.lock().unwrap();
-        let open = |e: &BoardEntry| e.kind == EntryKind::Task && e.status == EntryStatus::Open;
         let i = match id {
             Some(id) => {
                 let i = position(&state, id)?;
-                if !open(&state.entries[i]) {
-                    return Err(format!("'{id}' is not an open task"));
+                if !state.entries[i].open_for(who) {
+                    return Err(format!("'{id}' is not an open task, or you gave it back"));
                 }
                 i
             }
             None => state
                 .entries
                 .iter()
-                .position(open)
-                .ok_or("there is no open task")?,
+                .position(|e| e.open_for(who))
+                .ok_or("there is no open task for you")?,
         };
         let entry = &mut state.entries[i];
         entry.status = EntryStatus::Taken;
@@ -206,6 +246,9 @@ impl Board {
             entry.result = result;
         }
         if !done {
+            // Its own decision, not a failure: others may still do the task.
+            entry.claims -= 1;
+            entry.declined.push(who.to_string());
             return Ok(state.give_back(i, who));
         }
         entry.status = EntryStatus::Done;
@@ -244,6 +287,20 @@ impl Board {
 
     pub(crate) fn open_tasks(&self) -> usize {
         self.state.lock().unwrap().count(&[EntryStatus::Open])
+    }
+
+    /// Is there an open task `who` could take?
+    pub(crate) fn offers(&self, who: &str) -> bool {
+        let state = self.state.lock().unwrap();
+        state.entries.iter().any(|e| e.open_for(who))
+    }
+
+    /// Does `who` work on a task?
+    pub(crate) fn holds(&self, who: &str) -> bool {
+        let state = self.state.lock().unwrap();
+        let taken = |e: &BoardEntry| e.status == EntryStatus::Taken;
+        let mut entries = state.entries.iter();
+        entries.any(|e| taken(e) && e.owner.as_deref() == Some(who))
     }
 
     pub(crate) fn unfinished_tasks(&self) -> usize {
@@ -343,6 +400,41 @@ mod tests {
         board.claim("w", None).unwrap();
         assert_eq!(board.release("w")[0].status, EntryStatus::Failed);
         assert!(board.claim("w", None).is_err());
+    }
+
+    #[test]
+    fn giving_a_task_back_leaves_it_to_the_others() {
+        let board = Board::default();
+        board.add("lead", EntryKind::Task, "special").unwrap();
+        board.claim("w1", None).unwrap();
+        board.update("w1", "b-1", false, Some("not mine")).unwrap();
+        assert!(!board.offers("w1") && board.offers("w2"));
+        assert!(board.claim("w1", Some("b-1")).is_err());
+        assert!(board.claim("w2", None).is_ok());
+        assert!(board.holds("w2") && !board.holds("w1"));
+    }
+
+    #[test]
+    fn a_long_board_is_shown_in_pages_without_gaps() {
+        let board = Board::default();
+        for _ in 0..40 {
+            board
+                .add("lead", EntryKind::Task, &"t".repeat(2_000))
+                .unwrap();
+        }
+        let entries = board.entries();
+        let (mut from, mut seen) = (0, Vec::new());
+        loop {
+            let page = page(&entries[from..], 5_000);
+            assert!(page.to_string().len() < 5_500);
+            seen.extend(page["entries"].as_array().unwrap().clone());
+            from = seen.len();
+            if page["next"].is_null() {
+                break;
+            }
+            assert_eq!(page["next"], entries[from].id.as_str());
+        }
+        assert_eq!(seen.len(), 40);
     }
 
     #[test]

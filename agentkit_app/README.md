@@ -18,7 +18,7 @@ agentkit  ←  agentkit-swarm        (Bibliotheken: strikt einbahnig)
 
 Der Agent-Kern kennt den Schwarm weiterhin nicht. Die einzige Naht ist
 `agentkit::CodingAgentConfig::extra_tools` — eine Closure, die
-`agentkit_swarm::add_swarm_tool` in die Registry des Haupt-Agenten registriert, bevor
+`agentkit_swarm::add_swarm_tool_with_preset` in die Registry des Haupt-Agenten registriert, bevor
 der Agent gebaut wird. Sie steht samt Prompt-Fragment in `src/lib.rs`
 (`swarm_extra_tools`, `system_with_swarm`); beide Binaries benutzen dieselben zwei
 Funktionen.
@@ -39,8 +39,11 @@ and switches the tool on. An unusable file ends the run at its start with exit c
 { "topologie": "baum" }
 ```
 
-Two keys in `config.json` limit the size of a tree of swarms: `"swarm_max_depth"` (default 2, at
-most 3) and `"swarm_max_agents"` (default 24, over all levels).
+The built-in `discovery` and `review` swarms of `agentkit work` ignore the file.
+
+Two keys in `config.json` limit the size: `"swarm_max_depth"` (default 2, at most 3) counts the
+levels of a tree, `"swarm_max_agents"` (default 24) all agents one call may start over all
+levels. A single swarm has at most 6 members in any case.
 
 Two more keys limit the usage of every swarm the tool starts. Both are off by default:
 

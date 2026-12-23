@@ -1,8 +1,9 @@
 //! Die Schwarm-Tools — die einzige Sicht des Modells auf den Schwarm.
 //!
-//! Die [`crate::AgentActorRef`]s sind in Tool-Closures gekapselt; der Agent
-//! sieht nur `swarm_peers`, `swarm_send`, `swarm_reply`, `swarm_broadcast`,
-//! `swarm_propose` und `swarm_vote`. Alle Sendepfade sind fire-and-forget:
+//! The [`crate::AgentActorRef`]s are inside the tool closures. A member gets
+//! only the tools it can use: `swarm_peers`, `swarm_send`, `swarm_reply` and
+//! `swarm_broadcast` to talk, `swarm_propose` and `swarm_vote` where members
+//! vote, `swarm_submit` if it decides, `board_*` with a board. Alle Sendepfade sind fire-and-forget:
 //! das Tool liefert sofort ein Status-JSON (weiche Fehler als Werte), die
 //! Antwort des Empfängers kommt später als neue Nachricht in der eigenen
 //! Mailbox an. `from` setzt immer die Closure — das Modell kann sich nicht
@@ -174,7 +175,7 @@ fn register_talk_tools(tools: &mut ToolRegistry, ctx: Arc<SwarmToolContext>) {
             };
             let message = c.new_message(
                 Recipient::Agent(args.to.clone()),
-                args.kind.unwrap_or(MessageKind::Information),
+                message_kind(args.kind, MessageKind::Information),
                 args.content,
                 None,
                 args.correlation_id,
@@ -245,7 +246,7 @@ fn register_talk_tools(tools: &mut ToolRegistry, ctx: Arc<SwarmToolContext>) {
             };
             let message = c.new_message(
                 Recipient::Agent(incoming.from.clone()),
-                args.kind.unwrap_or(MessageKind::Reply),
+                message_kind(args.kind, MessageKind::Reply),
                 args.content,
                 Some(incoming.id.clone()),
                 incoming.correlation_id.clone().or(Some(incoming.id.clone())),
@@ -276,7 +277,7 @@ fn register_talk_tools(tools: &mut ToolRegistry, ctx: Arc<SwarmToolContext>) {
             if hop > c.max_hops {
                 return json!({"status": "max_hops_erreicht"}).to_string();
             }
-            let kind = args.kind.unwrap_or(MessageKind::Information);
+            let kind = message_kind(args.kind, MessageKind::Information);
             let message = c.new_message(Recipient::Broadcast, kind, args.content, None, None, hop);
             let mut statuses = serde_json::Map::new();
             let mut am_limit = false;
@@ -496,6 +497,14 @@ fn register_vote_tools(tools: &mut ToolRegistry, ctx: Arc<SwarmToolContext>) {
     tools.declare_sequential("swarm_vote");
 }
 
+/// The kind a member asked for. Proposals and votes have tools of their own: as
+/// a plain message they would ask for a vote nobody can cast.
+fn message_kind(wanted: Option<MessageKind>, default: MessageKind) -> MessageKind {
+    wanted
+        .filter(|kind| !matches!(kind, MessageKind::Proposal | MessageKind::Vote))
+        .unwrap_or(default)
+}
+
 #[derive(Deserialize)]
 struct SubmitArgs {
     result: String,
@@ -537,7 +546,18 @@ fn register_submit_tool(tools: &mut ToolRegistry, c: Arc<SwarmToolContext>) {
             json!({ "status": status }).to_string()
         },
     );
+    // After the board calls of the same response.
+    tools.declare_sequential("swarm_submit");
 }
+
+#[derive(Deserialize)]
+struct BoardReadArgs {
+    id: Option<String>,
+    from: Option<String>,
+}
+
+/// Characters of one `board_read`, below what the agent keeps of a result.
+const BOARD_CHARS: usize = 12_000;
 
 #[derive(Deserialize)]
 struct BoardAddArgs {
@@ -609,14 +629,34 @@ fn register_board_tools(tools: &mut ToolRegistry, ctx: Arc<SwarmToolContext>, bo
     let (c, b) = (ctx.clone(), board.clone());
     tools.add_typed(
         "board_read",
-        "Shows every entry of the shared board: tasks with status and owner, findings, questions \
-         and results.",
-        json!({"type": "object", "properties": {}}),
-        move |_: serde_json::Value| {
+        "Shows the shared board: tasks with status and owner, findings, questions and results. A \
+         long board comes with shortened texts and in pages: read on with 'from' set to the \
+         'next' of the answer, and read one entry in full with 'id'.",
+        json!({
+            "type": "object",
+            "properties": {
+                "id": {"type": "string", "description": "Only this entry (b-…), in full."},
+                "from": {"type": "string", "description": "Start at this entry (b-…)."}
+            }
+        }),
+        move |args: BoardReadArgs| {
+            let given = |id: Option<String>| id.filter(|id| !id.trim().is_empty());
+            let entries = b.entries();
+            let at = |id: &str| entries.iter().position(|e| e.id == id.trim());
+            if let Some(id) = given(args.id) {
+                return match at(&id) {
+                    Some(i) => json!({ "entries": [entries[i]] }).to_string(),
+                    None => {
+                        json!({"status": "refused", "hint": format!("there is no entry '{id}'")})
+                            .to_string()
+                    }
+                };
+            }
             // Read is seen: no note about these changes in the next message.
             let (_, revision) = b.changes(&c.self_id, 0);
             c.board_seen.fetch_max(revision, Ordering::SeqCst);
-            json!({ "entries": b.entries() }).to_string()
+            let start = given(args.from).and_then(|id| at(&id)).unwrap_or(0);
+            crate::board::page(&entries[start..], BOARD_CHARS).to_string()
         },
     );
 
@@ -654,4 +694,8 @@ fn register_board_tools(tools: &mut ToolRegistry, ctx: Arc<SwarmToolContext>, bo
             )
         },
     );
+    // Calls of one response take effect in their order.
+    for tool in ["board_add", "board_read", "board_claim", "board_update"] {
+        tools.declare_sequential(tool);
+    }
 }

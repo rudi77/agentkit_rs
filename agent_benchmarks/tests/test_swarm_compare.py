@@ -20,7 +20,7 @@ swarm = "--swarm-spec" in a
 if swarm:
     shape = json.loads(pathlib.Path(get("--swarm-spec")).read_text())["topologie"]
     trace = pathlib.Path(get("--trace")); trace.mkdir()
-    (trace / "t.jsonl").write_text('{{"kind": "swarm_result"}}')
+    (trace / "t.jsonl").write_text('{{"data": {{"structured": {{"kind": "swarm_result"}}}}}}')
     if shape == "baum":
         (ws / "answer.json").write_text({answer!r})
 pathlib.Path(get("--usage-file")).write_text('{{"input_tokens": 70, "output_tokens": 30}}')
@@ -44,8 +44,15 @@ class SwarmCompareTests(unittest.TestCase):
             with redirect_stdout(printed), redirect_stderr(StringIO()):
                 sc.main(args)
             self.assertEqual(len(out.read_text().splitlines()), 4)
-        self.assertRegex(printed.getvalue(), r"\| reports \| single \| 0/2 \| .* \| 100 \| 0/2 \|")
-        self.assertRegex(printed.getvalue(), r"\| reports \| baum \| 2/2 \| .* \| 100 \| 2/2 \|")
+        self.assertRegex(printed.getvalue(), r"\| reports \| single \| 0/2 \| 2/2 \| .* \| 100 \| 0/2 \|")
+        self.assertRegex(printed.getvalue(), r"\| reports \| baum \| 2/2 \| 2/2 \| .* \| 100 \| 2/2 \|")
+
+    def test_a_task_call_counts_as_delegated(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            trace = Path(tmp, "t.jsonl")
+            for name, expected in (("grep", False), ("task", True)):
+                trace.write_text(json.dumps({"data": {"tool_call": {"name": name, "args": {}}}}))
+                self.assertEqual(sc.delegated(Path(tmp)), expected)
 
     def test_untouched_files_do_not_pass(self):
         for task in sc.TASKS:

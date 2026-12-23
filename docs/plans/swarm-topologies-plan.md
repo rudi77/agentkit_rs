@@ -3,9 +3,10 @@
 Status: implemented (issue #556). Open: the comparison run with a real model (issue #558). The crate's
 [README](../../agentkit_swarm/README.md) describes the result. Deviations from this plan:
 
-- Working copies live in the swarm crate (`src/worktrees.rs`) instead of behind an interface in
-  `agentkit_app`. `agentkit::git_command` is available there, so the interface had no second user.
-- The agent core got one new method for them, `CodingTools::in_workspace`.
+- Working copies live in the swarm crate (`src/copies.rs`) instead of behind an interface in
+  `agentkit_app`, and they are plain directories instead of Git worktrees. Git on a repository
+  nobody checked could start its programs. Changes that do not fit stay in the copy, not on a branch.
+- The agent core got two new methods for them, `CodingTools::in_workspace` and `git_query`.
 - The board is off by default where members vote, so that a `mesh` works as before.
 
 ## Goal

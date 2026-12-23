@@ -660,8 +660,10 @@ pub(super) fn run_work_cmd(rest: &[String]) -> std::io::Result<()> {
         run_provider_error(provider, demo)?;
         let (llm, label) = build_llm(provider, demo, None, None);
         // The scripted demo model never starts a swarm.
-        if !label.starts_with("demo") {
+        if swarm_on && !label.starts_with("demo") {
             swarm_setup.clone()?;
+        } else if flags.swarm_spec.is_some() {
+            start::warn_unused_swarm_spec();
         }
         Ok(llm)
     };
