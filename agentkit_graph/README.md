@@ -92,7 +92,8 @@ Schreiber ── Journal (JSONL) ── neuer Index ── Arc-Tausch (Revision 
   the operating system on `graph.lock.os` and first compares its state with the disk
   (`graph.stamp`), so two processes never assign the same ID. After a crash the system
   releases the lock. During the commit `graph.lock` exists too: older agentkit versions
-  know only that file, and so does a file system without locks. A store sees the commits
+  know only that file, and on a file system without locks nothing else counts. Such a
+  `graph.lock` is taken over only when its process is dead or it is older than 30 seconds. A store sees the commits
   of another process at its own next write; a pure reader keeps its state until it opens
   the bundle again. Reading never locks.
 

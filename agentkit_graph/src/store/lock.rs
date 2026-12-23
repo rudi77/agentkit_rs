@@ -31,17 +31,20 @@ pub(crate) const LOCK_FILE: &str = "graph.lock";
 pub(crate) const OS_LOCK_FILE: &str = "graph.lock.os";
 pub(crate) const STAMP_FILE: &str = "graph.stamp";
 
-/// From this age on a [`LOCK_FILE`] is a leftover. Whoever asks holds the
-/// system lock, so the file is from a crashed commit or from an older agentkit
-/// version, whose commit takes milliseconds.
-const LEFTOVER_AFTER: Duration = Duration::from_secs(2);
+/// Follows the PID in a [`LOCK_FILE`] whose holder also has the system lock.
+/// Whoever gets that lock knows that such a file is a leftover. Without the
+/// mark it is from an older version (or a file system without locks), and its
+/// holder may be alive although the system lock is free.
+const OS_LOCK_MARK: &str = "os-lock";
 
-/// The same without the system lock (a file system that has none): a living
-/// holder of this version is possible too, so the limit is far beyond a commit.
-const LEFTOVER_AFTER_UNLOCKED: Duration = Duration::from_secs(30);
+/// From this age on a lock file without [`OS_LOCK_MARK`] counts as left behind,
+/// even if its holder cannot be shown to be dead (no `/proc`, or the PID is in
+/// use again). Far beyond any commit, and short enough that nobody has to
+/// clean up by hand.
+const STALE_AFTER: Duration = Duration::from_secs(30);
 
-/// How long to wait for another commit. Longer than
-/// [`LEFTOVER_AFTER_UNLOCKED`], so a waiter can still take over a leftover.
+/// How long to wait for another commit. Longer than [`STALE_AFTER`], so a
+/// waiter can still take over a leftover.
 const WAIT: Duration = Duration::from_secs(45);
 const POLL: Duration = Duration::from_millis(3);
 
@@ -50,7 +53,8 @@ const POLL: Duration = Duration::from_millis(3);
 const DENIED_LIMIT: Duration = Duration::from_secs(2);
 
 /// Whether Windows only blocks the lock file for the moment. A deleted file that
-/// another process still has open keeps its name until it is closed: access denied (5). A scanner may hold it: sharing violation (32).
+/// another process still has open keeps its name until it is closed: access
+/// denied (5). A scanner may hold it: sharing violation (32).
 /// Other systems never report a lock in use this way.
 fn is_busy(e: &std::io::Error) -> bool {
     cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32))
@@ -101,12 +105,12 @@ impl CommitLock {
         )
         .map_err(|e| io_err(&os_path, e))?;
         let os_lock = FileLock::new(os_file);
-        let leftover_after = loop {
+        let os_locked = loop {
             match os_lock.try_lock() {
-                Ok(true) => break LEFTOVER_AFTER,
+                Ok(true) => break true,
                 Ok(false) => wait_for_holder(&path, deadline)?,
                 // No system locks here: LOCK_FILE alone keeps others out.
-                Err(_) => break LEFTOVER_AFTER_UNLOCKED,
+                Err(_) => break false,
             }
         };
 
@@ -114,8 +118,9 @@ impl CommitLock {
         loop {
             match open_lock_file(&path, OpenOptions::new().write(true).create_new(true)) {
                 Ok(mut file) => {
-                    // Best effort: the PID only serves the error message.
-                    let _ = write!(file, "{}", std::process::id());
+                    // Best effort: without the content the age limit counts.
+                    let mark = if os_locked { OS_LOCK_MARK } else { "" };
+                    let _ = write!(file, "{} {mark}", std::process::id());
                     let lock = CommitLock {
                         path,
                         _os_lock: os_lock,
@@ -126,7 +131,7 @@ impl CommitLock {
                     return Ok(lock);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    if is_older_than(&path, leftover_after) && std::fs::remove_file(&path).is_ok() {
+                    if is_stale(&path, os_locked) && take_over(&path, os_locked) {
                         taken_over = true;
                     } else {
                         wait_for_holder(&path, deadline)?;
@@ -164,13 +169,57 @@ fn wait_for_holder(path: &Path, deadline: Instant) -> Result<(), GraphError> {
     )))
 }
 
-/// `false` for a file that has just gone: the caller tries to create it again.
-fn is_older_than(path: &Path, limit: Duration) -> bool {
-    std::fs::metadata(path)
-        .and_then(|meta| meta.modified())
+/// Is the lock file left over from a holder that is gone? `os_locked`: the
+/// caller has the system lock. `false` for a file that has just disappeared:
+/// the caller tries to create it again.
+fn is_stale(path: &Path, os_locked: bool) -> bool {
+    let Ok(meta) = std::fs::metadata(path) else {
+        return false;
+    };
+    let text = std::fs::read_to_string(path).unwrap_or_default();
+    if os_locked && text.ends_with(OS_LOCK_MARK) {
+        return true;
+    }
+    if let Ok(pid) = text.trim().parse::<u32>() {
+        // Without libc only Linux has a way to ask. The own PID is never dead
+        // (a second store in the same process).
+        if pid != std::process::id()
+            && Path::new("/proc/self").exists()
+            && !Path::new(&format!("/proc/{pid}")).exists()
+        {
+            return true;
+        }
+    }
+    meta.modified()
         .ok()
         .and_then(|at| SystemTime::now().duration_since(at).ok())
-        .is_some_and(|age| age > limit)
+        .is_some_and(|age| age > STALE_AFTER)
+}
+
+/// Clears a leftover lock file away; `true` if it really was one.
+///
+/// Not just `remove_file`: between the check and the removal another waiter (an
+/// older version, or any on a file system without locks) may have replaced the
+/// leftover, and the removal would hit its fresh lock. Renaming is atomic, so
+/// one caller gets a given file, and only then is it checked WHAT it got. A
+/// living lock goes back to its place (`hard_link` fails instead of overwriting
+/// if there is one again). A window of microseconds remains, open only when a
+/// crash in the middle of a commit and two waiters come together.
+fn take_over(path: &Path, os_locked: bool) -> bool {
+    let grave = path.with_file_name(format!(
+        "{LOCK_FILE}.stale-{}-{}",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    if std::fs::rename(path, &grave).is_err() {
+        return false;
+    }
+    let stale = is_stale(&grave, os_locked);
+    if !stale {
+        let _ = std::fs::hard_link(&grave, path);
+    }
+    let _ = std::fs::remove_file(&grave);
+    stale
 }
 
 /// Der zuletzt geschriebene Stempel; leer, wenn es (noch) keinen gibt — ein
@@ -237,7 +286,7 @@ mod tests {
         std::fs::write(root.join(LOCK_FILE), dead_pid.to_string()).unwrap();
         // Ohne /proc greift nur die Altersgrenze — dann die Datei altern lassen.
         if !Path::new("/proc/self").exists() {
-            let old = SystemTime::now() - LEFTOVER_AFTER - Duration::from_secs(5);
+            let old = SystemTime::now() - STALE_AFTER - Duration::from_secs(5);
             let file = OpenOptions::new()
                 .write(true)
                 .open(root.join(LOCK_FILE))
@@ -311,6 +360,64 @@ mod tests {
         assert!(root.join(LOCK_FILE).exists());
         drop(lock);
         waiter.join().unwrap().unwrap();
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    fn write_lock(root: &Path, content: &str, age_secs: u64) -> PathBuf {
+        let path = root.join(LOCK_FILE);
+        let mut file = File::create(&path).unwrap();
+        write!(file, "{content}").unwrap();
+        file.set_modified(SystemTime::now() - Duration::from_secs(age_secs))
+            .unwrap();
+        path
+    }
+
+    /// An older version never takes the system lock, so getting it says nothing
+    /// about its holder: a commit of several seconds must not lose its lock.
+    #[test]
+    fn a_living_older_version_keeps_its_lock() {
+        let root = temp_root("legacy_alive");
+        let pid = std::process::id().to_string();
+        let path = write_lock(&root, &pid, 10);
+        let waiter = {
+            let root = root.clone();
+            std::thread::spawn(move || CommitLock::acquire(&root).map(|_| ()))
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!waiter.is_finished());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), pid);
+        std::fs::remove_file(&path).unwrap();
+        waiter.join().unwrap().unwrap();
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// A crashed holder of this version is known at once under the system lock;
+    /// without system locks its mark proves nothing.
+    #[test]
+    fn a_marked_leftover_is_taken_over_only_under_the_system_lock() {
+        let root = temp_root("marked");
+        let content = format!("{} {OS_LOCK_MARK}", std::process::id());
+        let path = write_lock(&root, &content, 0);
+        assert!(!is_stale(&path, false));
+        let begin = Instant::now();
+        drop(CommitLock::acquire(&root).unwrap());
+        assert!(begin.elapsed() < STALE_AFTER / 2);
+        assert_ne!(read_stamp(&root), "", "a takeover writes a stamp");
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Two waiters saw the same leftover and the other one was faster: the
+    /// takeover finds the fresh lock and leaves it in place.
+    #[test]
+    fn a_late_takeover_does_not_remove_a_fresh_lock() {
+        let root = temp_root("late");
+        let pid = std::process::id().to_string();
+        let path = write_lock(&root, &pid, 0);
+        for os_locked in [false, true] {
+            assert!(!take_over(&path, os_locked));
+            assert_eq!(std::fs::read_to_string(&path).unwrap(), pid);
+        }
+        assert_eq!(std::fs::read_dir(&root).unwrap().count(), 1);
         std::fs::remove_dir_all(&root).ok();
     }
 
