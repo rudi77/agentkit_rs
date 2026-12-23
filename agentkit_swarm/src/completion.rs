@@ -553,7 +553,17 @@ pub(crate) fn completion_loop_until(
 
         // Decide once the window has expired, everyone but the proposer has
         // answered, or the caller cannot wait: nothing is left to wait for.
-        let alle_da = waehler.len() + 1 >= member_count;
+        // With rival proposals the voters include their authors, so counting
+        // votes alone would close the window before a silent member's vote.
+        let silent = member_count.saturating_sub(
+            proposals
+                .values()
+                .map(|(p, _)| &p.from)
+                .chain(&waehler)
+                .collect::<HashSet<_>>()
+                .len(),
+        );
+        let alle_da = waehler.len() + 1 >= member_count && silent == 0;
         if frist.is_some_and(|f| alle_da || last_round || Instant::now() >= f) {
             let Some((_, sieger)) = proposals
                 .iter()
@@ -993,6 +1003,31 @@ mod tests {
         let first = record.iter().find(|p| p.id == "msg-2").unwrap();
         assert_eq!(first.approvals, vec!["d".to_string()]);
         assert!(!first.accepted);
+    }
+
+    /// Rivals who vote on each other's proposals are not enough: `d` has not
+    /// said anything yet, so the window must stay open for it.
+    #[test]
+    fn votes_on_a_rival_do_not_close_the_window() {
+        let (reason, _) = decide(
+            vec![
+                nachricht("msg-2", "a", MessageKind::Proposal, None),
+                nachricht("msg-3", "b", MessageKind::Proposal, None),
+                vote("msg-4", "b", "msg-2", true),
+                vote("msg-5", "a", "msg-3", false),
+                vote("msg-6", "c", "msg-3", true),
+                vote("msg-7", "d", "msg-3", true),
+            ],
+            4,
+            Duration::from_millis(200),
+            Duration::from_secs(5),
+        );
+        match reason {
+            Some(CompletionReason::Consensus { proposal, .. }) => {
+                assert_eq!(proposal.id, "msg-3");
+            }
+            other => panic!("expected consensus, got {other:?}"),
+        }
     }
 
     #[test]
