@@ -1,6 +1,12 @@
 # Implementation plan: swarm topologies, shared board and trees
 
-Status: draft for discussion. Nothing in this plan is implemented yet.
+Status: implemented (issue #556), except for the comparison run with a real model. The crate's
+[README](../../agentkit_swarm/README.md) describes the result. Deviations from this plan:
+
+- Working copies live in the swarm crate (`src/worktrees.rs`) instead of behind an interface in
+  `agentkit_app`. `agentkit::git_command` is available there, so the interface had no second user.
+- The agent core got one new method for them, `CodingTools::in_workspace`.
+- The board is off by default where members vote, so that a `mesh` works as before.
 
 ## Goal
 

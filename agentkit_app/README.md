@@ -31,18 +31,29 @@ und Erklärung des Tools gehen in jedem Modellaufruf mit, auch wenn nie ein Schw
 LLM-Zugang) gibt es keinen Coding-Agenten und damit auch kein `swarm`-Tool — dieselbe
 Grenze gilt dort schon fürs `task`-Tool.
 
-Two keys in `config.json` limit every swarm the tool starts. Both are off by default:
+`--swarm-spec FILE` prescribes a part of every swarm, for example the shape. The file is a JSON
+object with the keys of the [`swarm` tool](../agentkit_swarm/README.md); it wins over the model
+and switches the tool on. An unusable file ends the run at its start with exit code 3:
+
+```json
+{ "topologie": "baum" }
+```
+
+Two keys in `config.json` limit the size of a tree of swarms: `"swarm_max_depth"` (default 2, at
+most 3) and `"swarm_max_agents"` (default 24, over all levels).
+
+Two more keys limit the usage of every swarm the tool starts. Both are off by default:
 
 ```json
 { "swarm": true, "swarm_max_tokens": 200000, "swarm_max_model_calls": 40 }
 ```
 
 The limits count the tokens (input plus output) and the model calls of all members of
-one swarm. Both must be whole numbers above 0. With another value (also `null`), or when
+one swarm. All four must be whole numbers above 0. With another value (also `null`), or when
 `config.json` cannot be read, a run that registers the `swarm` tool stops at its start with
 exit code 3, before session hooks and the copy of `--patch`. Runs without the tool (demo
 mode, a `--tools` list without `swarm`, `agentkit work` commands that start no agent)
-ignore the two keys. The values are read once at startup. The built-in `discovery` and `review` swarms of
+ignore the keys. The values are read once at startup. The built-in `discovery` and `review` swarms of
 `agentkit work` use the budget of the work project instead (`agentkit work budget`). See
 [Completion & Limits](../agentkit_swarm/README.md).
 

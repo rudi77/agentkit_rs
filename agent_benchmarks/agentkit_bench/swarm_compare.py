@@ -183,7 +183,8 @@ def tokens(usage: Path) -> int | None:
     """Input plus output tokens of all agents; `None` if nothing was measured."""
     try:
         data = json.loads(usage.read_text())
-        return data["input_tokens"] + data["output_tokens"]
+        # A run without a model call writes 0, which is no measurement.
+        return data["input_tokens"] + data["output_tokens"] or None
     except (OSError, ValueError, KeyError, TypeError):
         return None
 

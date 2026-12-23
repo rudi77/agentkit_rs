@@ -31,7 +31,7 @@ cargo build --manifest-path agentkit_app/Cargo.toml --features "viz work"
 | **Verlauf** je Agent | die Ereignisse mit diesem Tag, aufklappbar bis zur rohen Nutzlast |
 | **Kontext** je Agent | die `context_snapshot`-Datensätze (je Schritt) und mit ctxman die `ctx_events`: Kennzahlen, Budget mit Schwellen, Token-Verlauf mit Zeitreise, Speicherkarte mit Inspektor, Zusammensetzung, GC-Aktivität, Nachrichten |
 | **Zeitleiste** | der ganze Lauf, eine Zeile je Ereignis |
-| **Schwarm** | die `swarm_event`-/`swarm_result`-Datensätze: Sequenzdiagramm (Mitglieder als Spalten, Zeit nach unten, `MessageKind` als Farbe), Abstimmung mit Zustimmungen **und Ablehnungen**, Dead Letters |
+| **Schwarm** | die `swarm_event`-/`swarm_result`-Datensätze: Sequenzdiagramm (Mitglieder als Spalten, Zeit nach unten, `MessageKind` als Farbe), proposals with approvals **and rejections**, results submitted without a vote, the shared board, dead letters. Members of a nested swarm appear as `parent/child` |
 | **Graph** | `GraphStore::open_read_only` + `export` — Knoten = Entities, Kanten = Claims, Filter nach Ebene/Scope/Status, Klick auf eine Kante zeigt die Provenance (Feature `graph`) |
 | **Work** | `WorkStore::open_read_only` — sperrfrei, ohne jede Schreibwirkung (Feature `work`) |
 

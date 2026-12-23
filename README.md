@@ -7,7 +7,7 @@ bündelt den Agent-Kern, das Context-Management und die Benchmark-Harness:
 |---|---|---|
 | **agentkit** | [`agent_framework_rs/`](agent_framework_rs/) | Der Agent: agentic Loop, Tools, Skills, Sub-Agenten, MCP, TUI/REPL/One-shot, `read-pdf` — die Bibliothek |
 | **ctxman** | [`ctxman_rs/`](ctxman_rs/) | Context-Management als eigenständige Bibliothek: Watermark-GC, content-addressed Blob Store, LLM-gestützte Compaction, byte-stabile Render-Pipeline |
-| **agentkit-swarm** | [`agentkit_swarm/`](agentkit_swarm/) | Actor-basierter Agent-zu-Agent-Schwarm auf agentkit: eine Mailbox je Agent, Peer-Tools, Konsens-Abschluss — und das `swarm`-Tool, mit dem ein Agent seinen Schwarm zur Laufzeit selbst baut |
+| **agentkit-swarm** | [`agentkit_swarm/`](agentkit_swarm/) | Actor-based agent-to-agent swarm on top of agentkit: one mailbox per agent, peer tools, a shared board, and an end by vote, by one deciding member or by collecting parts. With the `swarm` tool an agent builds its own swarm at runtime, as a mesh, chain, star, tree or task pool |
 | **agentkit-graph** | [`agentkit_graph/`](agentkit_graph/) | Graphbasiertes Wissen: Working Graph für den laufenden Auftrag, Canonical Graph für dauerhaftes Wissen, Provenance auf jeder Aussage — reines Rust, ohne Datenbank |
 | **agentkit-work** | [`agentkit_work/`](agentkit_work/) | Persistente Runtime für Arbeit, die einen einzelnen Agent-Lauf überlebt: Work Items mit Abhängigkeiten, Leases, Versuche, Artefakte, Wiederaufnahme nach Absturz — Journal statt Datenbank |
 | **agentkit-app** | [`agentkit_app/`](agentkit_app/) | Die installierbare Executable `agentkit` — dünne Verdrahtung von agentkit + agentkit-swarm + agentkit-graph + agentkit-work |
