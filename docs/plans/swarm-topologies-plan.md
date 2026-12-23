@@ -1,6 +1,6 @@
 # Implementation plan: swarm topologies, shared board and trees
 
-Status: implemented (issue #556), except for the comparison run with a real model. The crate's
+Status: implemented (issue #556). Open: the comparison run with a real model (issue #558). The crate's
 [README](../../agentkit_swarm/README.md) describes the result. Deviations from this plan:
 
 - Working copies live in the swarm crate (`src/worktrees.rs`) instead of behind an interface in
