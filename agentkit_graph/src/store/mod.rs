@@ -44,6 +44,7 @@ use crate::okf;
 use crate::write::{apply, GraphReceipt, GraphWriteCommand, IdCounters};
 use legacy_journal::Journal;
 use lock::CommitLock;
+pub(crate) use lock::OS_LOCK_FILE;
 
 /// Name der Legacy-Journaldatei innerhalb des Graph-Verzeichnisses. Wird nur
 /// noch beim Import eines Verzeichnisses aus der Zeit vor der OKF-Umstellung

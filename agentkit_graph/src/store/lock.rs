@@ -1,41 +1,47 @@
 //! Sperre je Commit und der Stempel, an dem ein Store fremde Commits erkennt.
 //!
 //! Zwei Prozesse auf demselben Bundle vergaben früher dieselben IDs: jeder
-//! zählte von seinem eigenen Stand beim Öffnen weiter. Zwei Dateien lösen das:
+//! zählte von seinem eigenen Stand beim Öffnen weiter. Das lösen:
 //!
-//! - [`LOCK_FILE`] wird **nur für die Dauer eines Commits** gehalten
-//!   (`create_new` ist die Atomizität, die PID steht als Inhalt darin). Nicht
-//!   über die Lebensdauer des Prozesses — zwei offene Stores auf einem Bundle
-//!   sind der Normalfall (zwei Terminals im selben Workspace), kein Fehler.
+//! - [`OS_LOCK_FILE`] carries the operating system lock of a commit, **only for
+//!   the duration of the commit**, not of the process: two open stores on one
+//!   bundle (two terminals in one workspace) are the normal case. The system
+//!   releases it after a crash. The file stays, see [`agentkit::file_lock`].
+//!   Beside it the holder creates [`LOCK_FILE`]: agentkit versions before the
+//!   system lock know only the existence of that file.
 //! - [`STAMP_FILE`] wird am ENDE jedes Commits neu geschrieben. Wer die Sperre
 //!   hält und einen anderen Stempel vorfindet als den zuletzt gesehenen, lädt
 //!   das Bundle neu, bevor er IDs vergibt.
 //!
 //! Lesen sperrt nie: weder `open_read_only` noch ein Snapshot fasst eine der
-//! beiden Dateien an.
+//! Dateien an.
 
-use std::fs::OpenOptions;
+use std::fs::{File, OpenOptions};
 use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant, SystemTime};
 
+use agentkit::file_lock::FileLock;
+
 use crate::error::GraphError;
 use crate::model::GraphRevision;
 
 pub(crate) const LOCK_FILE: &str = "graph.lock";
+pub(crate) const OS_LOCK_FILE: &str = "graph.lock.os";
 pub(crate) const STAMP_FILE: &str = "graph.stamp";
 
-/// Ab diesem Alter gilt eine Sperre als verwaist, auch wenn sich ihr Halter
-/// nicht als tot nachweisen lässt (kein `/proc`, oder die PID ist inzwischen
-/// neu vergeben). Ein Commit dauert Millisekunden; 30 Sekunden sind weit
-/// jenseits davon und trotzdem kurz genug, dass niemand nach einem Absturz
-/// von Hand aufräumen muss.
-const STALE_AFTER: Duration = Duration::from_secs(30);
+/// From this age on a [`LOCK_FILE`] is a leftover. Whoever asks holds the
+/// system lock, so the file is from a crashed commit or from an older agentkit
+/// version, whose commit takes milliseconds.
+const LEFTOVER_AFTER: Duration = Duration::from_secs(2);
 
-/// Wie lange auf eine lebende Sperre gewartet wird. Länger als [`STALE_AFTER`],
-/// damit ein Wartender eine verwaiste Sperre noch selbst übernehmen kann,
-/// statt mit einem Fehler aufzugeben.
+/// The same without the system lock (a file system that has none): a living
+/// holder of this version is possible too, so the limit is far beyond a commit.
+const LEFTOVER_AFTER_UNLOCKED: Duration = Duration::from_secs(30);
+
+/// How long to wait for another commit. Longer than
+/// [`LEFTOVER_AFTER_UNLOCKED`], so a waiter can still take over a leftover.
 const WAIT: Duration = Duration::from_secs(45);
 const POLL: Duration = Duration::from_millis(3);
 
@@ -44,31 +50,21 @@ const POLL: Duration = Duration::from_millis(3);
 const DENIED_LIMIT: Duration = Duration::from_secs(2);
 
 /// Whether Windows only blocks the lock file for the moment. A deleted file that
-/// another process still has open (a waiter reads the PID) keeps its name until
-/// it is closed: access denied (5). A scanner may hold it: sharing violation (32).
+/// another process still has open keeps its name until it is closed: access denied (5). A scanner may hold it: sharing violation (32).
 /// Other systems never report a lock in use this way.
 fn is_busy(e: &std::io::Error) -> bool {
     cfg!(windows) && matches!(e.raw_os_error(), Some(5 | 32))
 }
 
-/// Deletes a lock file. Left behind, it would block every writer until
-/// [`STALE_AFTER`], so a file that is busy is tried again, for at most
-/// `patience`.
-fn remove_lock_file(path: &Path, patience: Duration) {
+/// Opens a lock file, waiting out a short denial on Windows.
+fn open_lock_file(path: &Path, options: &OpenOptions) -> std::io::Result<File> {
     let begin = Instant::now();
-    while let Err(e) = std::fs::remove_file(path) {
-        if !is_busy(&e) || begin.elapsed() >= patience {
-            return;
+    loop {
+        match options.open(path) {
+            Err(e) if is_busy(&e) && begin.elapsed() < DENIED_LIMIT => std::thread::sleep(POLL),
+            result => return result,
         }
-        std::thread::sleep(POLL);
     }
-}
-
-/// How long the release of a lock held for `held` may be tried again. Never
-/// near [`STALE_AFTER`]: from then on the file at this path can be the lock of
-/// a writer that took over, and a late retry would delete that one.
-fn release_patience(held: Duration) -> Duration {
-    (STALE_AFTER / 2).saturating_sub(held).min(DENIED_LIMIT)
 }
 
 /// Macht Namen und Stempel innerhalb eines Prozesses eindeutig — zwei Stores
@@ -79,71 +75,62 @@ fn io_err(path: &Path, e: std::io::Error) -> GraphError {
     GraphError::Io(format!("{}: {e}", path.display()))
 }
 
-/// Die gehaltene Commit-Sperre. Gibt sie beim `Drop` frei.
+/// The held commit lock, released on `Drop`: first [`LOCK_FILE`] goes, then
+/// the system lock.
 pub(crate) struct CommitLock {
     path: PathBuf,
-    /// Taken before the file existed, so the file is never older than this.
-    since: Instant,
+    _os_lock: FileLock,
 }
 
 impl CommitLock {
-    /// Erwirbt die Sperre in `root` (legt das Verzeichnis bei Bedarf an) und
-    /// wartet dabei auf einen lebenden Halter.
+    /// Takes the lock in `root` (creates the directory if needed) and waits for
+    /// a living holder.
     ///
-    /// Wurde eine verwaiste Sperre übernommen, ist ihr Halter MITTEN in einem
-    /// Commit gestorben: auf der Platte können Dokumente liegen, die kein
-    /// Stempel angekündigt hat. Deshalb wird dann sofort ein neuer Stempel
-    /// geschrieben — jeder Store, dieser eingeschlossen, lädt daraufhin neu.
+    /// A leftover [`LOCK_FILE`] means that its holder died in the MIDDLE of a
+    /// commit: documents may lie on disk that no stamp announced. So a new
+    /// stamp is written at once, and every store, this one included, reloads.
     pub(crate) fn acquire(root: &Path) -> Result<CommitLock, GraphError> {
         std::fs::create_dir_all(root).map_err(|e| io_err(root, e))?;
         let path = root.join(LOCK_FILE);
         let deadline = Instant::now() + WAIT;
+
+        let os_path = root.join(OS_LOCK_FILE);
+        let os_file = open_lock_file(
+            &os_path,
+            OpenOptions::new().write(true).create(true).truncate(false),
+        )
+        .map_err(|e| io_err(&os_path, e))?;
+        let os_lock = FileLock::new(os_file);
+        let leftover_after = loop {
+            match os_lock.try_lock() {
+                Ok(true) => break LEFTOVER_AFTER,
+                Ok(false) => wait_for_holder(&path, deadline)?,
+                // No system locks here: LOCK_FILE alone keeps others out.
+                Err(_) => break LEFTOVER_AFTER_UNLOCKED,
+            }
+        };
+
         let mut taken_over = false;
-        let mut denied_since: Option<Instant> = None;
         loop {
-            let since = Instant::now();
-            match OpenOptions::new().write(true).create_new(true).open(&path) {
+            match open_lock_file(&path, OpenOptions::new().write(true).create_new(true)) {
                 Ok(mut file) => {
-                    // Best-effort: die PID dient der Verwaist-Erkennung; fehlt
-                    // sie, greift die Altersgrenze.
+                    // Best effort: the PID only serves the error message.
                     let _ = write!(file, "{}", std::process::id());
-                    let _ = file.flush();
-                    let lock = CommitLock { path, since };
+                    let lock = CommitLock {
+                        path,
+                        _os_lock: os_lock,
+                    };
                     if taken_over {
                         write_stamp(root, 0)?;
                     }
                     return Ok(lock);
                 }
                 Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-                    denied_since = None;
-                    // A takeover that failed is polled like a living lock: the
-                    // stale file may be busy or not removable at all.
-                    if is_stale(&path) && take_over(&path) {
+                    if is_older_than(&path, leftover_after) && std::fs::remove_file(&path).is_ok() {
                         taken_over = true;
-                        continue;
+                    } else {
+                        wait_for_holder(&path, deadline)?;
                     }
-                    if Instant::now() >= deadline {
-                        let holder = std::fs::read_to_string(&path).unwrap_or_default();
-                        return Err(GraphError::Io(format!(
-                            "{}: das Bundle ist seit über {} s gesperrt (PID {}) — \
-                             schreibt dort noch ein anderer Prozess?",
-                            path.display(),
-                            WAIT.as_secs(),
-                            if holder.is_empty() {
-                                "unbekannt"
-                            } else {
-                                &holder
-                            }
-                        )));
-                    }
-                    std::thread::sleep(POLL);
-                }
-                Err(e) if is_busy(&e) => {
-                    let since = *denied_since.get_or_insert_with(Instant::now);
-                    if since.elapsed() >= DENIED_LIMIT {
-                        return Err(io_err(&path, e));
-                    }
-                    std::thread::sleep(POLL);
                 }
                 Err(e) => return Err(io_err(&path, e)),
             }
@@ -153,65 +140,37 @@ impl CommitLock {
 
 impl Drop for CommitLock {
     fn drop(&mut self) {
-        remove_lock_file(&self.path, release_patience(self.since.elapsed()));
+        let _ = std::fs::remove_file(&self.path);
     }
 }
 
-/// Verwaist ist eine Sperre, deren Halter nachweislich tot ist, oder die älter
-/// ist als [`STALE_AFTER`]. Eine gerade verschwundene Datei ist NICHT verwaist
-/// — der Aufrufer versucht dann einfach erneut, sie anzulegen.
-fn is_stale(path: &Path) -> bool {
-    let Ok(meta) = std::fs::metadata(path) else {
-        return false;
-    };
-    let pid = std::fs::read_to_string(path)
-        .ok()
-        .and_then(|text| text.trim().parse::<u32>().ok());
-    if let Some(pid) = pid {
-        // Ohne libc gibt es nur unter Linux einen Weg, das zu fragen. Die
-        // eigene PID ist nie tot (zweiter Store im selben Prozess).
-        let proc_root = Path::new("/proc/self");
-        if pid != std::process::id()
-            && proc_root.exists()
-            && !Path::new(&format!("/proc/{pid}")).exists()
-        {
-            return true;
-        }
+/// One pause while another commit holds the lock; an error after `deadline`.
+fn wait_for_holder(path: &Path, deadline: Instant) -> Result<(), GraphError> {
+    if Instant::now() < deadline {
+        std::thread::sleep(POLL);
+        return Ok(());
     }
-    meta.modified()
+    let holder = std::fs::read_to_string(path).unwrap_or_default();
+    Err(GraphError::Io(format!(
+        "{}: the bundle has been locked for more than {} s (PID {}). Is another process still \
+         writing there?",
+        path.display(),
+        WAIT.as_secs(),
+        if holder.is_empty() {
+            "unknown"
+        } else {
+            &holder
+        }
+    )))
+}
+
+/// `false` for a file that has just gone: the caller tries to create it again.
+fn is_older_than(path: &Path, limit: Duration) -> bool {
+    std::fs::metadata(path)
+        .and_then(|meta| meta.modified())
         .ok()
         .and_then(|at| SystemTime::now().duration_since(at).ok())
-        .is_some_and(|age| age > STALE_AFTER)
-}
-
-/// Räumt eine verwaiste Sperre weg. `true`, wenn wirklich eine verwaiste
-/// entfernt wurde.
-///
-/// Nicht einfach `remove_file`: zwischen der Prüfung und dem Löschen kann ein
-/// anderer Wartender die verwaiste Sperre schon ersetzt haben, und das Löschen
-/// träfe dessen frische. Das Umbenennen ist atomar — genau ein Aufrufer
-/// bekommt eine bestimmte Datei — und geprüft wird danach, WAS man bekommen
-/// hat. War es doch eine lebende Sperre, kommt sie zurück an ihren Platz
-/// (`hard_link` scheitert, statt zu überschreiben, falls dort schon wieder
-/// eine liegt). Es bleibt ein Fenster von Mikrosekunden, das nur offensteht,
-/// wenn ein Absturz mitten im Commit UND zwei gleichzeitig Wartende
-/// zusammentreffen.
-fn take_over(path: &Path) -> bool {
-    let grave = path.with_file_name(format!(
-        "{LOCK_FILE}.verwaist-{}-{}",
-        std::process::id(),
-        COUNTER.fetch_add(1, Ordering::Relaxed)
-    ));
-    if std::fs::rename(path, &grave).is_err() {
-        return false;
-    }
-    let stale = is_stale(&grave);
-    if !stale {
-        let _ = std::fs::hard_link(&grave, path);
-    }
-    // Nobody else uses this name.
-    remove_lock_file(&grave, DENIED_LIMIT);
-    stale
+        .is_some_and(|age| age > limit)
 }
 
 /// Der zuletzt geschriebene Stempel; leer, wenn es (noch) keinen gibt — ein
@@ -278,7 +237,7 @@ mod tests {
         std::fs::write(root.join(LOCK_FILE), dead_pid.to_string()).unwrap();
         // Ohne /proc greift nur die Altersgrenze — dann die Datei altern lassen.
         if !Path::new("/proc/self").exists() {
-            let old = SystemTime::now() - STALE_AFTER - Duration::from_secs(5);
+            let old = SystemTime::now() - LEFTOVER_AFTER - Duration::from_secs(5);
             let file = OpenOptions::new()
                 .write(true)
                 .open(root.join(LOCK_FILE))
@@ -331,12 +290,28 @@ mod tests {
         std::fs::remove_dir_all(&root).ok();
     }
 
-    /// A lock held for long may be somebody else's soon: no retries then.
+    /// The system lock alone keeps a second writer out, whatever the age of
+    /// the holder's file.
     #[test]
-    fn a_long_held_lock_is_released_without_retries() {
-        assert_eq!(release_patience(Duration::ZERO), DENIED_LIMIT);
-        assert_eq!(release_patience(STALE_AFTER / 2), Duration::ZERO);
-        assert_eq!(release_patience(STALE_AFTER), Duration::ZERO);
+    fn a_living_holder_is_never_taken_for_a_leftover() {
+        let root = temp_root("old_but_alive");
+        let lock = CommitLock::acquire(&root).unwrap();
+        let old = SystemTime::now() - Duration::from_secs(3600);
+        let file = OpenOptions::new()
+            .write(true)
+            .open(root.join(LOCK_FILE))
+            .unwrap();
+        file.set_modified(old).unwrap();
+        let waiter = {
+            let root = root.clone();
+            std::thread::spawn(move || CommitLock::acquire(&root).map(|_| ()))
+        };
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!waiter.is_finished());
+        assert!(root.join(LOCK_FILE).exists());
+        drop(lock);
+        waiter.join().unwrap().unwrap();
+        std::fs::remove_dir_all(&root).ok();
     }
 
     /// Denies (or allows again) creating files in `dir`, for everyone.

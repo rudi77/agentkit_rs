@@ -46,6 +46,7 @@ pub mod context;
 pub mod demo;
 pub mod documents;
 pub mod events;
+pub mod file_lock;
 pub mod hooks;
 mod images;
 pub use images::PromptImages;
