@@ -641,21 +641,30 @@ fn register_board_tools(tools: &mut ToolRegistry, ctx: Arc<SwarmToolContext>, bo
         }),
         move |args: BoardReadArgs| {
             let given = |id: Option<String>| id.filter(|id| !id.trim().is_empty());
+            // The revision first: a change in between is noted once more
+            // rather than never.
+            let (_, revision) = b.changes(&c.self_id, 0);
             let entries = b.entries();
+            let unknown = |id: &str| {
+                json!({"status": "refused", "hint": format!("there is no entry '{id}'")})
+                    .to_string()
+            };
             let at = |id: &str| entries.iter().position(|e| e.id == id.trim());
             if let Some(id) = given(args.id) {
                 return match at(&id) {
                     Some(i) => json!({ "entries": [entries[i]] }).to_string(),
-                    None => {
-                        json!({"status": "refused", "hint": format!("there is no entry '{id}'")})
-                            .to_string()
-                    }
+                    None => unknown(&id),
                 };
             }
+            let start = match given(args.from) {
+                None => 0,
+                Some(id) => match at(&id) {
+                    Some(i) => i,
+                    None => return unknown(&id),
+                },
+            };
             // Read is seen: no note about these changes in the next message.
-            let (_, revision) = b.changes(&c.self_id, 0);
             c.board_seen.fetch_max(revision, Ordering::SeqCst);
-            let start = given(args.from).and_then(|id| at(&id)).unwrap_or(0);
             crate::board::page(&entries[start..], BOARD_CHARS).to_string()
         },
     );
@@ -675,8 +684,8 @@ fn register_board_tools(tools: &mut ToolRegistry, ctx: Arc<SwarmToolContext>, bo
     let (c, b) = (ctx, board);
     tools.add_typed(
         "board_update",
-        "Finishes a task you took (status 'done', with its result), gives it back ('open'), or \
-         answers a question ('done', with the answer as result).",
+        "Finishes a task you took (status 'done', with its result), gives it back ('open'; \
+         you cannot take it again), or answers a question ('done', with the answer as result).",
         json!({
             "type": "object",
             "properties": {

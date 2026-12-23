@@ -335,9 +335,13 @@ impl SwarmPreset {
     pub fn parse(text: &str, limits: &SwarmLimits) -> Result<Self, String> {
         let value: Value =
             serde_json::from_str(text).map_err(|e| format!("not valid JSON: {e}"))?;
-        let Value::Object(map) = value else {
+        let Value::Object(mut map) = value else {
             return Err("not a JSON object".to_string());
         };
+        // No pairs are no prescription.
+        if map.get("verbindungen") == Some(&json!([])) {
+            map.remove("verbindungen");
+        }
         let schema = schema();
         let known = |schema: &Value, keys: &serde_json::Map<String, Value>| match keys
             .keys()

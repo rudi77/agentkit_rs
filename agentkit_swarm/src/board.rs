@@ -96,6 +96,20 @@ pub(crate) fn page(entries: &[BoardEntry], limit: usize) -> Value {
     json!({"shortened": true, "entries": shown})
 }
 
+/// The board of a swarm that is over: like [`page`], but nobody can read on.
+/// What was found or done comes first, the rest is only counted.
+pub(crate) fn rest(entries: &[BoardEntry], limit: usize) -> Value {
+    let mut entries = entries.to_vec();
+    entries.sort_by_key(|e| e.kind == EntryKind::Task && e.result.is_none());
+    let mut out = page(&entries, limit);
+    if out["next"].is_string() {
+        let shown = out["entries"].as_array().map_or(0, Vec::len);
+        out["omitted"] = json!(entries.len() - shown);
+        out.as_object_mut().unwrap().remove("next");
+    }
+    out
+}
+
 #[derive(Default)]
 struct State {
     entries: Vec<BoardEntry>,
@@ -412,6 +426,22 @@ mod tests {
         assert!(board.claim("w1", Some("b-1")).is_err());
         assert!(board.claim("w2", None).is_ok());
         assert!(board.holds("w2") && !board.holds("w1"));
+    }
+
+    #[test]
+    fn the_rest_of_a_board_puts_results_first_and_counts_what_is_missing() {
+        let board = Board::default();
+        for _ in 0..40 {
+            board
+                .add("lead", EntryKind::Task, &"t".repeat(400))
+                .unwrap();
+        }
+        board.add("w", EntryKind::Finding, "found").unwrap();
+        let rest = rest(&board.entries(), 6_000);
+        let shown = rest["entries"].as_array().unwrap();
+        assert_eq!(shown[0]["text"], "found");
+        assert_eq!(rest["omitted"], json!(41 - shown.len()));
+        assert!(rest.get("next").is_none());
     }
 
     #[test]

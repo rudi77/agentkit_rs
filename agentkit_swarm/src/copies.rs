@@ -14,6 +14,7 @@
 
 use crate::message::AgentId;
 use agentkit::coding::CodingTools;
+use agentkit::RunHandle;
 use serde_json::{json, Value};
 use std::cell::Cell;
 use std::collections::BTreeSet;
@@ -142,7 +143,8 @@ impl WorkingCopies {
 
         // From here on `Drop` cleans up, also after an error.
         let mut copies = WorkingCopies {
-            coding: coding.clone(),
+            // A stop ends the members, but what they wrote is still merged.
+            coding: coding.clone().with_run_handle(RunHandle::new()),
             files: BTreeSet::new(),
             copies: Vec::new(),
             base,
@@ -157,9 +159,8 @@ impl WorkingCopies {
             .collect::<BTreeSet<_>>()
         {
             // Skips deleted files, submodules and nested repositories.
-            if copy_file(&copies.repo.top.join(&file), &start.join(&file))
-                .map_err(|e| failed(&file, e))?
-            {
+            let target = start.join(&file);
+            if copy_file(&copies.repo.top, &file, &target).map_err(|e| failed(&file, e))? {
                 copies.files.insert(file);
             }
         }
@@ -170,7 +171,7 @@ impl WorkingCopies {
             let workspace = top.join(&copies.repo.prefix);
             fs::create_dir_all(&workspace).map_err(|e| failed(&workspace, e))?;
             for file in &copies.files {
-                copy_file(&start.join(file), &top.join(file)).map_err(|e| failed(file, e))?;
+                copy_file(&start, file, &top.join(file)).map_err(|e| failed(file, e))?;
             }
             copies.copies.push(Copy {
                 member: member.clone(),
@@ -224,11 +225,12 @@ impl WorkingCopies {
         let (files, left_out) = self.files_of(copy)?;
         if !left_out.is_empty() {
             report["left_out"] = listed(&left_out);
+            report["left_out_count"] = json!(left_out.len());
         }
         let start = self.start();
         let mut changed = Vec::new();
         for file in self.files.union(&files) {
-            if !same(&start.join(file), &copy.repo.top.join(file)).map_err(|e| e.to_string())? {
+            if !same(&start, &copy.repo.top, file).map_err(|e| e.to_string())? {
                 changed.push(file.clone());
             }
         }
@@ -267,43 +269,55 @@ impl WorkingCopies {
     /// The files of a copy, and what is not taken over: ignored files and the
     /// history of repositories the member created.
     fn files_of(&self, copy: &Copy) -> Result<(BTreeSet<PathBuf>, Vec<PathBuf>), String> {
-        let mut left_out = Vec::new();
-        let mut files;
-        loop {
-            files = copy.repo.list(&self.coding, &["--cached", "--others"])?;
-            let mut nested = false;
-            // Git shows a nested repository as one entry. Without its `.git`
-            // it is a directory like any other.
-            for dir in &files {
-                let git = dir.join(".git");
-                let path = copy.repo.top.join(&git);
-                let Ok(meta) = path.symlink_metadata() else {
-                    continue;
-                };
-                if meta.is_dir() {
-                    fs::remove_dir_all(&path)
-                } else {
-                    fs::remove_file(&path)
-                }
+        let mut aside = Vec::new();
+        let listed = self.list_with_nested(copy, &mut aside);
+        // Back in place, also after an error: the copy may be kept.
+        for (git, parked) in aside.iter().rev() {
+            fs::rename(parked, copy.repo.top.join(git))
                 .map_err(|e| format!("{}: {e}", git.display()))?;
-                left_out.push(git);
-                nested = true;
-            }
-            if !nested {
-                break;
-            }
         }
+        let (files, ignored) = listed?;
         // Git does not look into the directory of a submodule. The copy began
         // without its files, so all of them are the member's.
         let mut all = BTreeSet::new();
         for file in files {
             walk(&copy.repo.top, file, &mut all).map_err(|e| e.to_string())?;
         }
-        left_out.extend(
-            copy.repo
-                .list(&self.coding, &["--others", "--ignored", "--directory"])?,
-        );
-        Ok((all, left_out))
+        let left_out = aside.into_iter().map(|(git, _)| git).chain(ignored);
+        Ok((all, left_out.collect()))
+    }
+
+    /// Lists the files and the ignored ones. Git shows a nested repository as
+    /// one entry; while its `.git` is parked in `base`, it is a directory like
+    /// any other. `aside` gets what was moved, and where.
+    fn list_with_nested(
+        &self,
+        copy: &Copy,
+        aside: &mut Vec<(PathBuf, PathBuf)>,
+    ) -> Result<(BTreeSet<PathBuf>, Vec<PathBuf>), String> {
+        let top = &copy.repo.top;
+        loop {
+            let files = copy.repo.list(&self.coding, &["--cached", "--others"])?;
+            let before = aside.len();
+            for dir in &files {
+                let git = dir.join(".git");
+                // Never through a link: that would be somebody else's.
+                if find(top, &git).map_err(|e| e.to_string())?.is_none() {
+                    continue;
+                }
+                let parked = self.base.join(format!("git-{}", aside.len()));
+                fs::rename(top.join(&git), &parked)
+                    .map_err(|e| format!("{}: {e}", git.display()))?;
+                aside.push((git, parked));
+            }
+            if aside.len() == before {
+                let ignored = ["--others", "--ignored", "--directory"];
+                return Ok((
+                    files.into_iter().collect(),
+                    copy.repo.list(&self.coding, &ignored)?,
+                ));
+            }
+        }
     }
 
     /// What to do with a changed file, `None` if the workspace has the same
@@ -328,24 +342,26 @@ impl WorkingCopies {
         let [start, theirs, mine] =
             [&self.start(), &self.repo.top, &copy.repo.top].map(|top| top.join(file));
         let kind = |path: &Path| path.symlink_metadata().ok().map(|m| m.file_type());
+        let new = find(&copy.repo.top, file).map_err(|e| e.to_string())?;
         if kind(&theirs).is_some_and(|k| k.is_dir()) {
             return Err("is a directory in the workspace".into());
         }
-        let equal = |a: &Path, b: &Path| same(a, b).map_err(|e| e.to_string());
-        if equal(&theirs, &mine)? {
+        let equal = |a: &Path, b: &Path| same(a, b, file).map_err(|e| e.to_string());
+        if equal(&self.repo.top, &copy.repo.top)? {
             return Ok(None);
         }
-        if equal(&theirs, &start)? {
-            return Ok(Some(match kind(&mine) {
+        if equal(&self.repo.top, &self.start())? {
+            return Ok(Some(match new.map(|m| m.file_type()) {
                 Some(k) if k.is_file() || k.is_symlink() => Step::Take,
                 None => Step::Delete,
                 Some(_) => return Err("is no longer a file".into()),
             }));
         }
         let conflict = || "was also changed in the workspace".to_string();
-        if ![&start, &theirs, &mine]
-            .iter()
-            .all(|path| kind(path).is_some_and(|k| k.is_file()))
+        if new.is_none()
+            || ![&start, &theirs, &mine]
+                .iter()
+                .all(|path| kind(path).is_some_and(|k| k.is_file()))
         {
             return Err(conflict());
         }
@@ -395,7 +411,7 @@ impl WorkingCopies {
                 fs::write(&temporary, text)
                     .and_then(|()| fs::set_permissions(&temporary, mode.clone()))
             }
-            _ => copy_file(&copy.repo.top.join(file), &temporary).map(|_| ()),
+            _ => copy_file(&copy.repo.top, file, &temporary).map(|_| ()),
         };
         let result = written.and_then(|()| fs::rename(&temporary, &target));
         if result.is_err() {
@@ -426,41 +442,64 @@ fn listed(files: &[PathBuf]) -> Value {
         .collect()
 }
 
-/// Adds `path` or, if it is a directory, the files below it.
+/// `file` below `top` without following a link, also not one on the way: what
+/// lies behind a link is not part of the files. `None` if it is not there.
+fn find(top: &Path, file: &Path) -> io::Result<Option<fs::Metadata>> {
+    let mut path = top.to_path_buf();
+    let mut found = None;
+    for part in file.components() {
+        if found.is_some_and(|meta: fs::Metadata| !meta.is_dir()) {
+            return Ok(None);
+        }
+        path.push(part);
+        found = match path.symlink_metadata() {
+            Ok(meta) => Some(meta),
+            Err(e) if missing(&e) => return Ok(None),
+            Err(e) => return Err(e),
+        };
+    }
+    Ok(found)
+}
+
+/// Adds `path` or, if it is a directory, the files below it without `.git`.
 fn walk(top: &Path, path: PathBuf, files: &mut BTreeSet<PathBuf>) -> io::Result<()> {
-    let full = top.join(&path);
-    match full.symlink_metadata() {
-        Ok(meta) if meta.is_dir() => {
-            for entry in fs::read_dir(full)? {
-                walk(top, path.join(entry?.file_name()), files)?;
+    match find(top, &path)? {
+        Some(meta) if meta.is_dir() => {
+            for entry in fs::read_dir(top.join(&path))? {
+                let name = entry?.file_name();
+                if name != ".git" {
+                    walk(top, path.join(name), files)?;
+                }
             }
         }
-        Ok(_) => {
+        Some(_) => {
             files.insert(path);
         }
-        Err(_) => {}
+        None => {}
     }
     Ok(())
 }
 
-/// Copies a file or a link itself, with the directories above it. `false` if
-/// there is neither.
-fn copy_file(from: &Path, to: &Path) -> io::Result<bool> {
-    let kind = match from.symlink_metadata() {
-        Ok(meta) => meta.file_type(),
-        Err(e) if missing(&e) => return Ok(false),
-        Err(e) => return Err(e),
+/// Copies a file or a link itself to the new file `to`, with the directories
+/// above it. `false` if there is neither.
+fn copy_file(top: &Path, file: &Path, to: &Path) -> io::Result<bool> {
+    let Some(meta) = find(top, file)? else {
+        return Ok(false);
     };
-    if !kind.is_file() && !kind.is_symlink() {
+    if !meta.is_file() && !meta.is_symlink() {
         return Ok(false);
     }
+    let from = top.join(file);
     if let Some(dir) = to.parent() {
         fs::create_dir_all(dir)?;
     }
-    if kind.is_file() {
-        fs::copy(from, to)?;
+    if meta.is_file() {
+        // `fs::copy` would empty a file that `to` already names.
+        let mut target = fs::File::options().write(true).create_new(true).open(to)?;
+        io::copy(&mut fs::File::open(from)?, &mut target)?;
+        fs::set_permissions(to, meta.permissions())?;
     } else {
-        let target = fs::read_link(from)?;
+        let target = fs::read_link(&from)?;
         #[cfg(unix)]
         std::os::unix::fs::symlink(target, to)?;
         #[cfg(windows)]
@@ -473,17 +512,14 @@ fn copy_file(from: &Path, to: &Path) -> io::Result<bool> {
     Ok(true)
 }
 
-/// Same content, kind and mode? Two missing files are the same.
-fn same(a: &Path, b: &Path) -> io::Result<bool> {
-    let meta = |path: &Path| match path.symlink_metadata() {
-        Ok(meta) => Ok(Some(meta)),
-        Err(e) if missing(&e) => Ok(None),
-        Err(e) => Err(e),
-    };
-    let (ma, mb) = match (meta(a)?, meta(b)?) {
+/// Has `file` the same content, kind and mode below `a` and `b`? A file that
+/// is missing in both is the same.
+fn same(a: &Path, b: &Path, file: &Path) -> io::Result<bool> {
+    let (ma, mb) = match (find(a, file)?, find(b, file)?) {
         (Some(ma), Some(mb)) => (ma, mb),
         (ma, mb) => return Ok(ma.is_none() && mb.is_none()),
     };
+    let (a, b) = (a.join(file), b.join(file));
     if ma.file_type() != mb.file_type() {
         return Ok(false);
     }
@@ -761,5 +797,88 @@ mod tests {
         repo.write(".gitignore", "sub/\n");
         let coding = CodingTools::new(repo.0.join("sub").to_str().unwrap(), false);
         assert!(WorkingCopies::create(&coding, &["x".into()], None).is_err());
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_link_to_another_repository_leaves_it_alone() {
+        let other = Repo::new("link_target");
+        let repo = Repo::new("link");
+        std::os::unix::fs::symlink(&other.0, repo.0.join("lib")).unwrap();
+        let copies = repo.copies("");
+        let dir = copies.coding("y").unwrap().workspace();
+        std::os::unix::fs::symlink(&other.0, dir.join("mine")).unwrap();
+        let report = copies.merge();
+        assert_eq!(report[0]["status"], "unchanged", "{report}");
+        assert_eq!(report[1]["status"], "merged", "{report}");
+        drop(copies);
+        assert!(other.0.join(".git/HEAD").exists());
+        assert_eq!(other.read("sub/b.txt"), "two\n");
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn a_tracked_directory_replaced_by_a_link_keeps_its_files() {
+        let repo = Repo::new("moved");
+        let moved = repo.0.with_extension("moved");
+        fs::rename(repo.0.join("sub"), &moved).unwrap();
+        std::os::unix::fs::symlink(&moved, repo.0.join("sub")).unwrap();
+        let copies = repo.copies("");
+        let report = copies.merge();
+        drop(copies);
+        let text = fs::read_to_string(moved.join("b.txt")).unwrap();
+        fs::remove_dir_all(&moved).unwrap();
+        assert_eq!(text, "two\n");
+        assert_eq!(report[0]["status"], "unchanged", "{report}");
+    }
+
+    #[test]
+    fn a_kept_copy_keeps_the_history_of_its_repositories() {
+        let repo = Repo::new("history");
+        let copies = repo.copies("");
+        let app = copies.coding("y").unwrap().workspace().join("app");
+        let init = agentkit::git_command()
+            .args(["init", "-q"])
+            .arg(&app)
+            .status();
+        assert!(init.unwrap().success());
+        write(&copies, "x/1", "a.txt", "from x\n");
+        write(&copies, "y", "a.txt", "from y\n");
+        let report = copies.merge();
+        assert_eq!(report[1]["status"], "not_merged", "{report}");
+        assert!(app.join(".git/HEAD").exists());
+        fs::remove_dir_all(&copies.base).unwrap();
+    }
+
+    #[test]
+    fn after_a_stop_the_work_is_merged_and_no_copy_stays() {
+        use agentkit::{llm::Chunk, testing::FakeLlm, Agent, ToolRegistry};
+        let repo = Repo::new("stopped");
+        let run = RunHandle::new();
+        let coding = CodingTools::new(repo.0.to_str().unwrap(), false).with_run_handle(run.clone());
+        let copies = WorkingCopies::create(&coding, &["x".into(), "y".into()], None).unwrap();
+        write(&copies, "y", "a.txt", "from y\n");
+        let (base, top, handle) = (copies.base.clone(), repo.0.clone(), run.clone());
+        let copies = std::sync::Mutex::new(Some(copies));
+        let (tx, reports) = std::sync::mpsc::channel();
+        let tx = std::sync::Mutex::new(tx);
+        let mut tools = ToolRegistry::new();
+        tools.add("merge", "", json!({"type": "object"}), move |_| {
+            handle.cancel().unwrap().store(true, Ordering::SeqCst);
+            assert!(coding.git_query(&top, &["rev-parse", "HEAD"]).is_err());
+            let copies = copies.lock().unwrap().take().unwrap();
+            tx.lock().unwrap().send(copies.merge()).unwrap();
+            Ok(String::new())
+        });
+        let llm = FakeLlm::new(vec![vec![Chunk::tool(0, "t", "merge", "{}")]]);
+        let mut agent = Agent::builder(std::sync::Arc::new(llm))
+            .tools(tools)
+            .run_handle(run)
+            .build();
+        agent.run_with_events("go", Some(&agentkit::new_cancel()), |_| {});
+        let report = reports.try_recv().unwrap();
+        assert_eq!(report[0]["status"], "unchanged", "{report}");
+        assert_eq!(report[1]["status"], "merged", "{report}");
+        assert!(!base.exists());
     }
 }

@@ -206,6 +206,64 @@ fn a_decider_that_forgot_to_submit_is_asked_once_nobody_works() {
 }
 
 #[test]
+fn a_member_that_delivered_is_not_reported_as_missing() {
+    let llm = RuleLlm::new(|c| match (c.id, c.n) {
+        ("hub", 1) => call("swarm_send", json!({"to": "leaf", "content": "work"})),
+        ("leaf", 1) => call("swarm_send", json!({"to": "hub", "content": "THE RESULT"})),
+        // Its turn still runs when the hub submits.
+        ("leaf", _) => slow(300, say("end")),
+        ("hub", _) if c.last.contains("THE RESULT") => {
+            call("swarm_submit", json!({"result": "uses it"}))
+        }
+        _ => say("end"),
+    });
+    let out = run(
+        &llm,
+        "delivered",
+        json!({"auftrag": "x", "topologie": "stern",
+               "agenten": [{"id": "hub"}, {"id": "leaf"}, {"id": "idle"}]}),
+    );
+    assert_eq!(out["ergebnis"], "uses it", "{out}");
+    assert_eq!(out["ohne_beitrag"], json!(["idle"]), "{out}");
+}
+
+#[test]
+fn a_pool_of_one_is_asked_for_the_result_even_if_it_left_its_tasks() {
+    let llm = RuleLlm::new(|c| match c.n {
+        1 => call("board_add", json!({"kind": "task", "text": "t"})),
+        _ if c.last.contains("submit it now") => call("swarm_submit", json!({"result": "r"})),
+        _ => say("end"),
+    });
+    let out = run(
+        &llm,
+        "poolone",
+        json!({"auftrag": "x", "topologie": "pool", "agenten": [{"id": "lead"}]}),
+    );
+    assert_eq!(out["ergebnis"], "r", "{out}");
+}
+
+#[test]
+fn a_long_part_uses_the_space_short_ones_leave() {
+    let llm = RuleLlm::new(|c| match c.id {
+        "long" => say(&"x".repeat(11_000)),
+        _ => say(&"y".repeat(600)),
+    });
+    let out = run(
+        &llm,
+        "longpart",
+        json!({"auftrag": "x", "topologie": "baum",
+               "agenten": [{"id": "long"}, {"id": "a"}, {"id": "b"}]}),
+    );
+    let text = |id: &str| {
+        let parts = out["beitraege"].as_array().unwrap();
+        let part = parts.iter().find(|p| p["von"] == id).unwrap();
+        part["text"].as_str().unwrap().chars().count()
+    };
+    assert_eq!((text("a"), text("b")), (600, 600));
+    assert!((10_000..11_000).contains(&text("long")), "{}", text("long"));
+}
+
+#[test]
 fn a_decider_that_never_submits_ends_the_swarm_with_what_is_there() {
     let llm = RuleLlm::new(|c| match (c.id, c.n) {
         ("hub", 1) => call("board_add", json!({"kind": "finding", "text": "found it"})),
@@ -276,6 +334,7 @@ fn a_tree_returns_the_parts_of_all_members() {
     assert_eq!(part("x")["text"], "part of x");
     assert_eq!(part("x")["fehlgeschlagen"], false);
     assert_eq!(part("empty")["fehlgeschlagen"], true);
+    assert_eq!(out["ohne_beitrag"], json!(["empty"]));
     let x = llm.seen("x");
     assert!(x.system.contains("Read the first book."));
     assert!(has(&x, "swarm") && has(&x, "board_add"));
@@ -834,6 +893,7 @@ fn a_preset_is_checked_when_it_is_read() {
         assert!(err.contains(expected), "{text}: {err}");
     }
     for text in [
+        r#"{"verbindungen": [], "topologie": "stern"}"#,
         r#"{"arbeitskopien": true}"#,
         r#"{"abschluss": "sammeln"}"#,
         r#"{"entscheider": "editor", "topologie": "stern"}"#,

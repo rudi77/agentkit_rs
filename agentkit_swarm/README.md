@@ -194,7 +194,9 @@ Was das Modell schreibt (Tool-Argumente, gekürzt):
 
 **Working copies.** With `arbeitskopien`, every writing member works in a directory of its own outside the workspace. It holds the files of the whole repository as they are, uncommitted and untracked ones included. At the end the changes are applied to the workspace one member after another, uncommitted; changes in different places of the same text file are combined. If a member's changes do not fit, none of them is applied: the copy stays and the result names it as `kept_in`, under `arbeitskopien`. Limits:
 
-- Files Git ignores (`target/`, `.env`) are missing in a copy and are not taken over at the end. The result lists those a member wrote under `left_out`. The same holds for the history of a repository a member created; its files arrive.
+- Files Git ignores (`target/`, `.env`) are missing in a copy and are not taken over at the end. The result names those a member wrote under `left_out` (the first 15, with the total); once the changes are merged, they are deleted with the copy. The same holds for the history of a repository a member created; its files arrive.
+- Nothing behind a symbolic link is copied or changed, only the link itself.
+- After a stop, what the members wrote so far is merged as well.
 - A copy is not a Git repository, so `git_*` tools and `git` in the shell do not work there. Submodules and nested repositories are missing.
 - `/undo` covers neither merged changes nor what a member writes to `--add-dir` from its copy. Language servers are off in the copies.
 - Kept copies are in the system's temporary directory. After a killed process all copies of its swarm stay there.

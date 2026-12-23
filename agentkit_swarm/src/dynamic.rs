@@ -611,6 +611,22 @@ fn reason_label(reason: &CompletionReason) -> &'static str {
 /// es seit dem Trace ebenfalls, siehe [`forward_swarm_events`]): hier stehen
 /// deutsche Schlüssel und erklärende Hinweise FÜRS MODELL, dort die
 /// vollständige Struktur für einen Betrachter.
+/// The longest a single text may be so that all together have at most `room`
+/// characters: short ones leave their space to the long ones.
+fn fair_limit<'a>(texts: impl Iterator<Item = &'a str>, room: usize) -> usize {
+    let mut lengths: Vec<usize> = texts.map(|t| t.chars().count()).collect();
+    lengths.sort_unstable();
+    let mut left = room;
+    for (i, length) in lengths.iter().enumerate() {
+        let share = left / (lengths.len() - i);
+        if *length > share {
+            return share;
+        }
+        left -= length;
+    }
+    room
+}
+
 fn render_result(result: &SwarmResult, merged: Option<Value>) -> String {
     // Die Abstimmung gehört ins Ergebnis, nicht nur der Text des Gewinners: in
     // einem echten Lauf reichten ZWEI Mitglieder konkurrierende Vorschläge ein
@@ -645,8 +661,10 @@ fn render_result(result: &SwarmResult, merged: Option<Value>) -> String {
             "vorschlaege": vorschlaege,
         });
     } else if !success && !result.proposals.is_empty() {
-        // The board needs room next to them.
-        let limit = protocol::RESULT_CHARS / 2 / result.proposals.len();
+        // A board needs room next to them.
+        let boards = if result.board.is_empty() { 1 } else { 2 };
+        let texts = result.proposals.iter().map(|p| p.content.as_str());
+        let limit = fair_limit(texts, protocol::RESULT_CHARS / boards);
         out["teilergebnisse"] = result
             .proposals
             .iter()
@@ -658,7 +676,7 @@ fn render_result(result: &SwarmResult, merged: Option<Value>) -> String {
     }
     // Without a result the board is what is left of the members' work.
     if !success && !result.board.is_empty() {
-        out["brett"] = crate::board::page(&result.board, protocol::RESULT_CHARS / 2);
+        out["brett"] = crate::board::rest(&result.board, protocol::RESULT_CHARS / 2);
     }
     if let Some(merged) = merged {
         out["arbeitskopien"] = merged;
@@ -676,12 +694,8 @@ fn render_result(result: &SwarmResult, merged: Option<Value>) -> String {
             out["entschieden_von"] = json!(result.from);
         }
         CompletionReason::Collected { parts } => {
-            let total: usize = parts.iter().map(|p| p.content.chars().count()).sum();
-            let limit = if total > protocol::RESULT_CHARS {
-                protocol::RESULT_CHARS / parts.len()
-            } else {
-                total
-            };
+            let texts = parts.iter().map(|p| p.content.as_str());
+            let limit = fair_limit(texts, protocol::RESULT_CHARS);
             out["beitraege"] = parts
                 .iter()
                 .map(|p| {
