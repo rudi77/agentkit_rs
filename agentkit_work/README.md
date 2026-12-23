@@ -70,6 +70,7 @@ Ablage, komplett unter dem Workspace:
 <workspace>/.agentkit/work/<projekt-id>/
     work.jsonl                  Event-Journal (+ Snapshot-Zeile nach einer Kompaktierung)
     work.lock                   lock of the one writer (a run, or a short command)
+    work.lock.os                carries the operating system lock of that writer; stays
     work.control                only while a run is alive: request of work pause/cancel
     work.jsonl.pre-migrate-<unix-ms>.bak   only after 'work migrate': the journal before it
     artifacts/W-3/A-7/…         Ergebnisse der Versuche
@@ -368,20 +369,18 @@ Versuch macht das Item `Completed`, ein gescheiterter erhöht `attempt_count` un
 diesem Fall pauschal auf `Pending` zurückgeworfen und komplett neu ausgeführt — ein Widerspruch zum
 Versprechen oben, dass ein Absturz höchstens den LAUFENDEN Versuch kostet.
 
-**Eine Sperrdatei (`work.lock`) statt PID-Lebendprüfung.** `WorkStore` sperrte bisher nur
-PROZESSINTERN (`RwLock`/`Mutex`) — nichts verhinderte ein zweites `agentkit work run` auf demselben
-Verzeichnis; beide Prozesse hätten IDs aus ihrem je eigenen Snapshot berechnet und dieselbe ID
-doppelt ans Journal angehängt, und der nächste `WorkStore::open` wäre beim Replay in die (korrekte)
-Duplikat-Ablehnung in `state::apply` gelaufen — DAUERHAFT, denn jeder weitere Öffnungsversuch liest
-dasselbe kaputte Journal erneut. `WorkStore::open` legt jetzt `work.lock` per `create_new` an (die
-Atomizität selbst, kein Exists-Check als TOCTOU) und entfernt sie beim `Drop` wieder; ein zweiter
-`open`-Versuch scheitert mit `WorkError::Locked`, solange der erste Store lebt. Bewusst KEIN
-automatisches "PID lebt nicht mehr, also aufräumen": das Betriebssystem vergibt PIDs irgendwann neu,
-"lebt Prozess X noch" ist plattformübergreifend (Windows/Linux) nicht zuverlässig zu beantworten,
-und ein falsches "tot" würde eine Sperre entfernen, die tatsächlich noch einen lebenden Schreiber
-schützt — genau der Schaden, den die Sperre verhindern soll. Der Ausweg ist deshalb explizit:
-`agentkit work run/resume --force` entfernt eine zurückgebliebene Sperre gewaltsam (mit Warnung auf
-stderr), als bewusste Entscheidung des Bedieners, nie automatisch.
+**One writer per project, through a lock of the operating system.** Two `agentkit work run` on one
+directory would each take IDs from their own snapshot and append the same ID twice. The replay
+rejects such a journal, and it would do so for good. So `WorkStore::open` locks `work.lock.os` with
+the operating system (`agentkit::file_lock`) for the lifetime of the store; a second `open` fails
+with `WorkError::Locked`. The system releases the lock when the process ends, also after a crash or
+SIGKILL, so the next run simply starts. No check of a PID is needed.
+
+Beside it the holder creates `work.lock` with its PID and removes it at the end. The PID is for the
+error message, and older agentkit versions know only the existence of this file. A `work.lock`
+written by an older version (a bare PID) therefore still blocks: its run may be alive.
+`agentkit work run/resume --force` removes both files without a check, as a decision of the
+operator. On a file system without locks only `work.lock` counts, and a crash leaves it behind.
 
 **Der Heartbeat läuft im Ereignis-Callback des Agenten**, nicht in einem eigenen Thread (§7). Das
 braucht keinen zusätzlichen Thread je Versuch, und ein Agent, der keine Ereignisse mehr liefert,
@@ -421,8 +420,8 @@ Trait-Methode lehnt ab: ein Executor ohne eigene Freigabe winkt nichts durch. It
 Journal von vor dieser Änderung gelten als vom Bediener angelegt.
 
 **Journal and lock are write-protected for the item agent.** Both lie in the workspace the agent
-may write to. `agentkit work run` therefore always adds `work.jsonl` and `work.lock` to the
-`protect_paths` of every item agent, as bare file names. The core compares them with the resolved
+may write to. `agentkit work run` therefore always adds `work.jsonl`, `work.lock` and
+`work.lock.os` to the `protect_paths` of every item agent, as bare file names. The core compares them with the resolved
 path, whatever its spelling, so `write_file`/`edit_file` are kept off reliably. For `run_shell` the
 core's check is only a heuristic (redirections, `sed -i`, `cp`/`mv`, also below a dot directory such
 as `.agentkit/`); it never recognises an `rm` or `git clean`. In addition `Journal::open` rejects an
@@ -1359,9 +1358,9 @@ script:
   protected paths next to the journal and the lock, so `write_file`/`edit_file` refuse it.
 - **Limits.** `work run` reports `canceled` for both, as it does for Ctrl-C (exit 1). A request
   written after the runner's last check, while it finishes anyway, has no effect: the run ends as
-  it would have, and `work status` shows how. A runner killed without cleanup leaves `work.control`
-  next to its stale `work.lock`, and `pause`/`cancel` cannot tell that from a live runner (there
-  is no reliable cross-platform "is this PID alive" check, see `--force`): they report the request
+  it would have, and `work status` shows how. A runner killed without cleanup no longer holds the
+  lock, so `pause`/`cancel` act on the project directly. Only a runner of an older version (or on a
+  file system without locks) leaves a `work.lock` that looks alive: then they report the request
   with exit 0, and their message says what to do if the process is gone.
 - **Pending approvals.** In a run without `-y`, stopping the run with `work pause`, `work cancel`
   or Ctrl-C dismisses an unanswered shell prompt and prevents the command from running. If the
@@ -1490,8 +1489,8 @@ exec agentkit work run "$id" -y --provider openai </dev/null
   is dead; that stays a decision for a person.
 - **Stop with SIGINT, not SIGTERM.** agentkit treats SIGINT (Ctrl-C) as a clean stop: running
   attempts are journaled as interrupted and `work.lock` is released. SIGTERM, SIGKILL and
-  "end task" stop the process without cleanup and leave `work.lock` behind, so the next tick fails
-  until someone removes it. Send SIGINT once: a second SIGINT ends the process at once with exit
+  "end task" stop the process without cleanup: the running attempts are lost, and the next tick
+  recovers them. Send SIGINT once: a second SIGINT ends the process at once with exit
   code `130`, again without cleanup.
 
 ### Notice when a run needs a person
@@ -1557,13 +1556,12 @@ EOF
 ### Overlap and exit codes
 
 `work.lock` refuses a second writer on the same project: the second `work run` exits with `1` and
-`[ERROR] gesperrt: Sperrdatei '…' existiert bereits (angelegt von PID …)` on stderr. It does not
+`[ERROR] gesperrt: '…' is held by PID …` on stderr. It does not
 protect anything across projects: with one project per tick, two overlapping ticks would work on
 the same workspace at the same time. So keep overlap out at the scheduler (each recipe below does);
-then a lock error only appears when something is really wrong (a crashed process left the lock
-behind, or someone runs the project by hand at the same time) and an alert is what you want. Look
-with `agentkit work status <id>` first; use `--force` by hand only when no `agentkit work` process
-runs on the project any more.
+then a lock error only appears when someone runs the project by hand at the same time, and an alert
+is what you want. A crashed process does not hold the lock. Look with `agentkit work status <id>`
+first; `--force` is only for a `work.lock` that an older version left behind.
 
 For the same reason there is no separate exit code for "locked". Exit codes of `work run`:
 
@@ -1572,7 +1570,7 @@ For the same reason there is no separate exit code for "locked". Exit codes of `
 | `0` | the run is finished: every item reached an end state and at least one work item completed |
 | `1` | anything else: blocked, budget used up, waiting for `work approve`, stopped with SIGINT, project locked, unknown `--provider` value, other errors |
 | `3` | the provider named with `--provider` or `AGENTKIT_PROVIDER` is not set up, or `auto` finds none (checked before the project is touched, see "Name the provider") |
-| `130` | a second SIGINT ended the process without cleanup; `work.lock` stays behind |
+| `130` | a second SIGINT ended the process without cleanup |
 
 A scheduler that alerts on a non-zero exit therefore also alerts when a run waits for a person,
 which is intended. The [`work_notice` hook](#notice-when-a-run-needs-a-person) says why.
@@ -1593,8 +1591,8 @@ cron starts the next tick even if the previous one still runs; `flock -n` skips 
 `-E 0` makes that skip exit with `0`, so it does not look like a failure. The lock file lies in the
 workspace, not in a shared directory such as `/tmp`, so another job or user with the same recipe
 cannot hold it and silently skip this one. `timeout` is the backstop: after 6 hours it sends SIGINT
-(a clean stop), and SIGKILL 10 minutes later if the process is still there (then `work.lock` stays
-behind and the next tick fails with an alert). `--foreground` sends the signal to agentkit only,
+(a clean stop), and SIGKILL 10 minutes later if the process is still there (the next tick then
+recovers the attempts that were running). `--foreground` sends the signal to agentkit only,
 which then ends the commands it started itself, a running verification command included.
 cron has a short `PATH`, hence the full path of the binary. A tick missed while the machine was
 off is not caught up (use `anacron` or a systemd timer for that).
@@ -1648,7 +1646,7 @@ loginctl enable-linger "$USER"                        # run even when the user i
 
 The timer does not start the service again while it is still active, so ticks never overlap. Use
 `TimeoutStopSec` to give running attempts time to end; after it, systemd sends SIGKILL and
-`work.lock` stays behind. `RuntimeMaxSec=` stops the service with the same `KillSignal`, so set it
+the running attempts are lost. `RuntimeMaxSec=` stops the service with the same `KillSignal`, so set it
 well above the time a normal run needs.
 
 ### Windows Task Scheduler
@@ -1673,8 +1671,8 @@ schtasks /Create /TN "agentkit nightly-audit" /SC DAILY /ST 02:00 /TR "cmd /c cd
 `-MultipleInstances IgnoreNew` (also the `schtasks` default) skips a tick while the last one still
 runs; `-StartWhenAvailable` catches up a missed one. `-ExecutionTimeLimit` is the backstop for an
 attempt that hangs: without it, `IgnoreNew` would skip every later tick for as long as the hung
-run lives. The scheduler ends an overrunning task without cleanup, so `work.lock` stays behind and
-the next tick fails with exit code `1`; set the limit well above the time a normal run needs.
+run lives. The scheduler ends an overrunning task without cleanup, so the running attempts are
+lost; set the limit well above the time a normal run needs.
 Registered like this, the task runs only while the user is logged on; to run it without a logon,
 register it with the account's credentials (`-User`/`-Password`) and start it once by hand
 (`Start-ScheduledTask`) to check that it finds the config.
@@ -1693,20 +1691,19 @@ register it with the account's credentials (`-User`/`-Password`) and start it on
   Sperre — zwei Schreiber gleichzeitig blieben der Grund für `work.lock` (siehe oben). Die reinen
   Lesebefehle (`status`/`items`/`events`/`list`/`watch`) laufen dagegen über
   `WorkStore::open_read_only` und funktionieren jetzt AUCH während ein `agentkit work run` im
-  selben Verzeichnis die Sperre hält — siehe Abschnitt „Beobachten" unten für die Begründung. Ein
-  abgestürzter Schreiber-Halter lässt sich weiterhin mit `agentkit work run/resume --force`
-  übernehmen (keine automatische PID-Lebendprüfung).
+  selben Verzeichnis die Sperre hält — siehe Abschnitt „Beobachten" unten für die Begründung. A
+  crashed writer holds no lock any more.
 - **Ein zweiter Ctrl-C beendet den Prozess ohne Aufräumen.** Das erste Ctrl-C setzt den
   Cancel-Schalter (sauberer Lauf-Abbruch, `WorkStore::drop` gibt die Sperre normal frei); ein
   zweites erzwingt in `agentkit_app` einen sofortigen `std::process::exit`, der KEINE Destruktoren
-  mehr laufen lässt — `work.lock` bleibt dann liegen, genau wie nach `SIGKILL`. Derselbe Ausweg gilt:
-  `--force` beim nächsten `run`/`resume`. Unter Git-Isolation bleiben dabei auch die Worktrees der
+  mehr laufen lässt, genau wie nach `SIGKILL`. Die Sperre gibt das Betriebssystem frei, der nächste
+  `run`/`resume` startet einfach. Unter Git-Isolation bleiben dabei auch die Worktrees der
   laufenden Items liegen; der nächste Versuch übernimmt sie.
 - **`work pause` and `work cancel` reach a live run only through a request.** While a `work run`
   holds the lock they leave a request for it and return at once; the run stops within about half
   a second plus the rest of each agent's current step; a running verification command ends at once (see
   "Stopping a live run from another process"). A run marked running with no process on it (never
-  started, or crashed) is not paused (`work run`/`work resume` starts or continues it); `work cancel` works on it once its stale `work.lock` is gone.
+  started, or crashed) is not paused (`work run`/`work resume` starts or continues it); `work cancel` works on it directly.
 - **`work cancel`, `work add-items`, `work edit-item`, `work delete-item`.** `cancel` journals
   `RunCanceled` for the latest run: every open item becomes `Canceled` for good, `run` refuses the
   run afterwards. It never writes the journal of a live run; it leaves a request and the run

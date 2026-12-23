@@ -737,6 +737,63 @@ fn force_unlock_entfernt_eine_zurueckgebliebene_sperre_und_open_gelingt_danach()
     std::fs::remove_dir_all(&dir).ok();
 }
 
+const CHILD_DIR: &str = "AGENTKIT_WORK_TEST_CHILD_DIR";
+
+/// Not a test of its own but the body of the child process below: it holds a
+/// store open until it is killed.
+#[test]
+fn child_holds_a_store() {
+    if let Ok(dir) = std::env::var(CHILD_DIR) {
+        let _store = WorkStore::open(&dir).unwrap();
+        std::fs::write(std::path::Path::new(&dir).join("ready"), "").unwrap();
+        std::thread::sleep(std::time::Duration::from_secs(60));
+    }
+}
+
+/// A living process keeps everybody else out; a killed one leaves its
+/// `work.lock` behind, and the next run opens the project without `--force`.
+#[test]
+fn a_killed_process_does_not_lock_the_project() {
+    let dir = tmp_dir("lock_killed");
+    let mut child = std::process::Command::new(std::env::current_exe().unwrap())
+        .args(["child_holds_a_store", "--exact", "--test-threads=1"])
+        .env(CHILD_DIR, &dir)
+        .stdout(std::process::Stdio::null())
+        .spawn()
+        .unwrap();
+    let begin = std::time::Instant::now();
+    while !dir.join("ready").exists() && begin.elapsed().as_secs() < 30 {
+        std::thread::sleep(std::time::Duration::from_millis(10));
+    }
+    let while_alive = WorkStore::open(&dir);
+    child.kill().unwrap();
+    child.wait().unwrap();
+
+    assert!(
+        matches!(while_alive, Err(WorkError::Locked(_))),
+        "{while_alive:?}"
+    );
+    assert!(dir.join("work.lock").exists());
+    let store = WorkStore::open(&dir).unwrap();
+    drop(store);
+    assert!(!dir.join("work.lock").exists());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A run of an older version holds only the existence of the file, so a bare
+/// PID keeps blocking.
+#[test]
+fn a_lock_file_of_an_older_version_still_blocks() {
+    let dir = tmp_dir("lock_legacy");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join("work.lock"), "1").unwrap();
+    assert!(matches!(WorkStore::open(&dir), Err(WorkError::Locked(_))));
+    assert!(dir.join("work.lock").exists());
+    WorkStore::force_unlock(&dir).unwrap();
+    assert!(WorkStore::open(&dir).is_ok());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn store_ist_ueber_threads_teilbar() {
     // Der Typ MUSS Send+Sync sein — sonst kann ihn kein Worker-Thread halten.
