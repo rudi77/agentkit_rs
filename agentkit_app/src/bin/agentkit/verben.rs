@@ -618,16 +618,16 @@ pub(super) fn run_work_cmd(rest: &[String]) -> std::io::Result<()> {
     );
     #[cfg(not(feature = "graph"))]
     let (graph_dir, graph_key): (Option<String>, Option<String>) = (flags.graph_dir.clone(), None);
-    // Read once; a wrong limit is reported by `llm_builder` below, because only
+    // Read once; a wrong limit or `--swarm-spec` is reported by `llm_builder` below, because only
     // the verbs that run agents call it.
     let swarm_on = agentkit_app::swarm_enabled(flags.swarm);
-    let swarm_limits = if swarm_on {
-        agentkit_app::configured_swarm_limits()
+    let swarm_setup = if swarm_on {
+        start::swarm_setup(flags.swarm_spec.as_deref())
     } else {
         Ok(Default::default())
     };
     let (extra_tools, graph_gateway) = work_tools(
-        swarm_on.then(|| swarm_limits.clone().unwrap_or_default()),
+        swarm_on.then(|| swarm_setup.clone().unwrap_or_default()),
         graph_dir.as_deref(),
         flags.graph_readonly,
         flags.graph_scope.as_deref(),
@@ -661,7 +661,7 @@ pub(super) fn run_work_cmd(rest: &[String]) -> std::io::Result<()> {
         let (llm, label) = build_llm(provider, demo, None, None);
         // The scripted demo model never starts a swarm.
         if !label.starts_with("demo") {
-            swarm_limits.clone()?;
+            swarm_setup.clone()?;
         }
         Ok(llm)
     };
@@ -1098,7 +1098,7 @@ pub(super) fn run_upgrade_cmd(gewuenscht: Option<&str>) -> std::io::Result<()> {
 #[cfg(feature = "work")]
 #[cfg_attr(not(feature = "graph"), allow(unused_variables))]
 fn work_tools(
-    swarm: Option<agentkit_swarm::SwarmLimits>,
+    swarm: Option<start::SwarmSetup>,
     graph_dir: Option<&str>,
     graph_readonly: bool,
     graph_scope: Option<&str>,
@@ -1114,7 +1114,7 @@ fn work_tools(
         swarm: swarm.is_some(),
         ..Default::default()
     };
-    let swarm_limits = swarm.unwrap_or_default();
+    let (swarm_limits, swarm_preset) = swarm.unwrap_or_default();
     #[cfg(feature = "graph")]
     let mut graph_gateway: Option<Arc<dyn agentkit_work::GraphGateway>> = None;
     #[cfg(feature = "graph")]
@@ -1161,11 +1161,14 @@ fn work_tools(
     #[cfg(feature = "graph")]
     if graph_gateway.is_some() {
         let tools = agentkit_app::work_graph::with_attempt_evidence(
-            extras.build_with_swarm_limits(swarm_limits),
+            extras.build_with_swarm(swarm_limits, swarm_preset),
         );
         return (Some(tools), graph_gateway);
     }
-    (extras.build_with_swarm_limits(swarm_limits), graph_gateway)
+    (
+        extras.build_with_swarm(swarm_limits, swarm_preset),
+        graph_gateway,
+    )
 }
 
 /// [`work_tools`] with the default swarm limits.

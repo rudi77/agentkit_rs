@@ -39,6 +39,11 @@ pub(super) struct Args {
     /// Limits of the `swarm` tool from config.json, set once at startup by
     /// `start::resolve_swarm`. Building an agent only reads them.
     pub(super) swarm_limits: agentkit_swarm::SwarmLimits,
+    /// `--swarm-spec FILE`: a part of every swarm's specification that the
+    /// model cannot change. Also switches the tool on.
+    pub(super) swarm_spec: Option<String>,
+    /// What `swarm_spec` holds, read once by `start::resolve_swarm`.
+    pub(super) swarm_preset: Option<agentkit_swarm::SwarmPreset>,
     /// Projekt-Instruktionen (`AGENTS.md`) laden (`--no-project-instructions`
     /// setzt es auf `false`) — siehe
     /// [`agentkit::CodingAgentConfig::project_instructions`].
@@ -254,6 +259,8 @@ impl Args {
             no_subagents: false,
             swarm: None,
             swarm_limits: Default::default(),
+            swarm_spec: None,
+            swarm_preset: None,
             project_instructions: true,
             yes: false,
             steps: false,
@@ -396,6 +403,10 @@ impl Args {
                 OptId::NoSubagents => a.no_subagents = true,
                 OptId::Swarm => a.swarm = Some(true),
                 OptId::NoSwarm => a.swarm = Some(false),
+                OptId::SwarmSpec => {
+                    a.swarm = Some(true);
+                    a.swarm_spec = Some(v);
+                }
                 OptId::NoProjectInstructions => a.project_instructions = false,
                 OptId::Yes => a.yes = true,
                 OptId::Steps => a.steps = true,
@@ -567,6 +578,7 @@ enum OptId {
     NoSubagents,
     Swarm,
     NoSwarm,
+    SwarmSpec,
     NoProjectInstructions,
     Yes,
     Steps,
@@ -685,6 +697,7 @@ pub(super) const OPTIONEN: &[Opt] = &[
     Opt { id: OptId::NoSubagents, namen: &["--no-subagents"], wert: Ohne, werte: &[] },
     Opt { id: OptId::Swarm, namen: &["--swarm"], wert: Ohne, werte: &[] },
     Opt { id: OptId::NoSwarm, namen: &["--no-swarm"], wert: Ohne, werte: &[] },
+    Opt { id: OptId::SwarmSpec, namen: &["--swarm-spec"], wert: Pflicht, werte: &[] },
     Opt { id: OptId::NoProjectInstructions, namen: &["--no-project-instructions"], wert: Ohne, werte: &[] },
     Opt { id: OptId::Yes, namen: &["-y", "--yes"], wert: Ohne, werte: &[] },
     Opt { id: OptId::Steps, namen: &["--steps"], wert: Ohne, werte: &[] },
@@ -776,6 +789,7 @@ pub(super) struct WorkFrontendFlags {
     pub(super) rest: Vec<String>,
     /// Only explicit `--no-swarm` also disables the item-level swarm executor.
     pub(super) swarm: Option<bool>,
+    pub(super) swarm_spec: Option<String>,
     pub(super) graph_dir: Option<String>,
     pub(super) graph_readonly: bool,
     pub(super) no_graph: bool,
@@ -836,6 +850,10 @@ pub(super) fn extract_frontend_flags(argv: &[String]) -> WorkFrontendFlags {
         match opt.id {
             OptId::Swarm => flags.swarm = Some(true),
             OptId::NoSwarm => flags.swarm = Some(false),
+            OptId::SwarmSpec => {
+                flags.swarm = Some(true);
+                flags.swarm_spec = value();
+            }
             OptId::Graph => flags.graph_dir = value(),
             OptId::GraphReadonly => flags.graph_readonly = true,
             OptId::NoGraph => flags.no_graph = true,
@@ -1805,6 +1823,7 @@ mod tests {
             "demo" => format!("{:?}", a.demo),
             "no_subagents" => format!("{:?}", a.no_subagents),
             "swarm" => format!("{:?}", a.swarm),
+            "swarm_spec" => format!("{:?}", a.swarm_spec),
             "project_instructions" => format!("{:?}", a.project_instructions),
             "yes" => format!("{:?}", a.yes),
             "steps" => format!("{:?}", a.steps),
@@ -1882,6 +1901,7 @@ mod tests {
         (&["--swarm"], &[("swarm", "Some(true)")]),
         (&["--no-swarm"], &[("swarm", "Some(false)")]),
         (&["--swarm", "--no-swarm"], &[("swarm", "Some(false)")]),
+        (&["--swarm-spec", "s.json"], &[("swarm", "Some(true)"), ("swarm_spec", r#"Some("s.json")"#)]),
         (&["--no-project-instructions"], &[("project_instructions", "false")]),
         (&["-y"], &[("yes", "true")]),
         (&["--yes"], &[("yes", "true")]),

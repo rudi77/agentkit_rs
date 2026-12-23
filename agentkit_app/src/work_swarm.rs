@@ -449,6 +449,11 @@ impl AgentExecutor for SwarmWorkExecutor {
                 Ok(abgeliefert(&ctx).unwrap_or_else(|| "(keine Antwort)".to_string()))
             }
             CompletionReason::Stopped => Ok("(abgebrochen)".to_string()),
+            // Both templates vote; a template with another rule has to decide
+            // here what the answer of the attempt is.
+            CompletionReason::Decided { .. } | CompletionReason::Collected { .. } => Err(format!(
+                "the template '{template}' ended under a rule it does not use"
+            )),
             CompletionReason::ActorFailure { agent, error } => Err(format!(
                 "Schwarm-Mitglied '{agent}' abgestürzt (Vorlage '{template}'): {error}"
             )),

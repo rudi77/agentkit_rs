@@ -103,12 +103,32 @@ pub(super) fn resolve_swarm(args: &mut Args) {
         && super::aufbau::swarm_active(args)
         && !super::aufbau::selects_demo(args);
     args.swarm = Some(registered);
-    if registered {
-        args.swarm_limits = agentkit_app::configured_swarm_limits().unwrap_or_else(|e| {
-            eprintln!("[ERROR] {e}");
-            std::process::exit(agentkit::ExitCode::ContextError.code());
-        });
+    if !registered {
+        if args.swarm_spec.is_some() {
+            eprintln!("[WARN] --swarm-spec has no effect: this run has no 'swarm' tool");
+        }
+        return;
     }
+    let swarm = swarm_setup(args.swarm_spec.as_deref());
+    (args.swarm_limits, args.swarm_preset) = swarm.unwrap_or_else(|e| {
+        eprintln!("[ERROR] {e}");
+        std::process::exit(agentkit::ExitCode::ContextError.code());
+    });
+}
+
+/// What the `swarm` tool is registered with: its limits and what `--swarm-spec`
+/// prescribes.
+pub(super) type SwarmSetup = (
+    agentkit_swarm::SwarmLimits,
+    Option<agentkit_swarm::SwarmPreset>,
+);
+
+pub(super) fn swarm_setup(spec: Option<&str>) -> Result<SwarmSetup, String> {
+    let limits = agentkit_app::configured_swarm_limits()?;
+    let preset = spec
+        .map(|path| agentkit_app::load_swarm_preset(path, &limits))
+        .transpose()?;
+    Ok((limits, preset))
 }
 
 /// Does the tool selection leave `swarm` in? `--tools` counts in every frontend,
