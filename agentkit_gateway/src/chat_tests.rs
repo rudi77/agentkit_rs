@@ -610,3 +610,23 @@ fn a_failed_start_keeps_the_stored_session() {
     assert!(s.chat.agent.is_none());
     assert_eq!(s.chat.stored_session().as_deref(), Some("s1"));
 }
+
+/// The correction became a run of its own, as in
+/// `a_late_correction_gets_its_own_answer`, but that run shows nothing.
+#[test]
+fn a_late_correction_that_fails_is_reported() {
+    let mut s = Stage::running("late_error");
+    s.user("and then?");
+    s.text("One.");
+    s.done(3, "end_turn");
+    s.agent(json!({"id": 4, "error": {"code": -32603, "message": "no model"}}));
+    assert_eq!(s.channel.take(), ["One.", "⚠ no model"]);
+
+    // Responses of one run are the same; its error is shown once.
+    let mut s = Stage::running("late_error");
+    s.user("and then?");
+    for id in [3, 4] {
+        s.agent(json!({"id": id, "error": {"code": -32603, "message": "no model"}}));
+    }
+    assert_eq!(s.channel.take(), ["⚠ no model"]);
+}

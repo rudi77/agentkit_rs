@@ -116,7 +116,8 @@ struct Run {
     progress_at: Instant,
     progress_steps: usize,
     typing_at: Option<Instant>,
-    answered: bool,
+    /// Error and stop reason of the last response.
+    outcome: Option<(Value, Value)>,
 }
 
 impl Run {
@@ -132,7 +133,7 @@ impl Run {
             progress_at: Instant::now(),
             progress_steps: 0,
             typing_at: None,
-            answered: false,
+            outcome: None,
         }
     }
 
@@ -585,8 +586,11 @@ impl Chat {
     /// with the first response that follows it, whichever prompt that is for.
     fn on_prompt_done(&mut self, index: usize, message: &Value) {
         let Prompt { joined, .. } = self.prompts.remove(index);
-        let first = !self.run.answered;
         let error = &message["error"];
+        let outcome = (error.clone(), message["result"]["stopReason"].clone());
+        // All prompts of one run get the same outcome. A different one belongs
+        // to another run and must be shown, even without output.
+        let news = self.run.outcome.as_ref() != Some(&outcome);
         match joined {
             // Refused as a correction, so it is still to be done.
             Some(mut refused) if error["code"] == -32602 => {
@@ -594,7 +598,7 @@ impl Chat {
                 self.waiting.push(refused);
             }
             _ => {
-                self.run.answered = true;
+                self.run.outcome = Some(outcome);
                 self.finish_progress();
                 let sent = self.deliver_answer();
                 let note = match (error["message"].as_str(), &message["result"]["stopReason"]) {
@@ -605,7 +609,7 @@ impl Chat {
                     }
                     _ => (!sent).then(|| "Done.".to_string()),
                 };
-                if let Some(note) = note.filter(|_| first || sent) {
+                if let Some(note) = note.filter(|_| news || sent) {
                     self.say(&note);
                 }
             }
