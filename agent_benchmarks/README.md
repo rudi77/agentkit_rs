@@ -136,6 +136,25 @@ für ein eigenes Team. Der Modus kostet mehr Schritte/Tokens (Delegation läuft
 sich Solo- und Team-Läufe desselben Modells direkt vergleichen
 (`make report` trennt die Runs über ihre run_ids).
 
+## Swarm comparison: does a swarm help, and which shape?
+
+`make swarm-compare` runs three small tasks (figures from several reports, a decision with
+requirements from several people, three independent bugs) with one agent, with sub-agents and
+with every shape of the `swarm` tool. A deterministic check decides whether a result is right.
+The table shows how often it was, the median time and tokens, and how often a swarm really ran:
+
+```bash
+make swarm-compare AGENTKIT_BIN=../agentkit_app/target/release/agentkit
+uv run python -m agentkit_bench.swarm_compare --tasks reports --variants single baum --out r.jsonl
+```
+
+- The default is 3 repetitions, 63 runs in total. That shows large differences, not small ones.
+- The tasks are small, so they favour one agent. They show whether the shapes work and what they
+  cost, not where a swarm starts to pay off.
+- The agent runs with `-y` directly on the machine, not in a container. Use a machine where
+  that is acceptable.
+- Offline test without a model: `python3 -m unittest tests.test_swarm_compare`.
+
 ## Zuschauen: jeder Task als Sitzung in `agentkit viz`
 
 Jeder Task-Agent schreibt seinen eigenen NDJSON-Trace, und zwar neben seine
