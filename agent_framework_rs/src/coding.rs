@@ -4441,12 +4441,16 @@ mod tests {
     #[test]
     fn protected_patterns_keep_their_meaning_in_another_workspace() {
         let ws = temp_ws("protect_moved");
-        let inside = ws.join("a.lock").to_string_lossy().into_owned();
-        let ct = CodingTools::new(ws.to_str().unwrap(), false)
-            .with_protected_paths(vec!["../neighbour/**".to_string(), inside]);
+        let ct = CodingTools::new(ws.to_str().unwrap(), false);
+        // Not from `ws`: on Windows the temporary directory may have a short
+        // name (`RUNNER~1`), which no pattern matches.
+        let inside = ct.inner.workspace.join("a.lock");
+        let inside = inside.to_string_lossy().into_owned();
+        let ct = ct.with_protected_paths(vec!["../neighbour/**".to_string(), inside]);
         let copy = ct.in_workspace(&temp_ws("protect_moved_copy").join("deep"));
         let neighbour = normalize(&ct.inner.workspace.join("../neighbour/a.txt"));
         assert!(copy.ist_geschuetzt(neighbour.to_str().unwrap()).is_some());
+        assert!(ct.ist_geschuetzt("a.lock").is_some());
         assert!(copy.ist_geschuetzt("a.lock").is_some());
         assert_eq!(copy.ist_geschuetzt("b.txt"), None);
     }

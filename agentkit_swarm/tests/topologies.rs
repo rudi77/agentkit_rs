@@ -260,6 +260,16 @@ fn a_long_part_uses_the_space_short_ones_leave() {
         part["text"].as_str().unwrap().chars().count()
     };
     assert_eq!((text("a"), text("b")), (600, 600));
+    // Quotes count twice in the JSON the agent keeps 16,000 characters of.
+    let llm = RuleLlm::new(|_| say(&"\"q\"\n".repeat(1_000)));
+    let quoted = run(
+        &llm,
+        "quoted",
+        json!({"auftrag": "x", "topologie": "baum",
+               "agenten": [{"id": "a"}, {"id": "b"}, {"id": "c"}]}),
+    );
+    let size = quoted.to_string().chars().count();
+    assert!((12_000..16_000).contains(&size), "{size}");
     assert!((10_000..11_000).contains(&text("long")), "{}", text("long"));
 }
 

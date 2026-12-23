@@ -45,7 +45,7 @@ use agentkit::{
 use serde_json::{json, Value};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicUsize, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 /// Was der Schwarm-Baukasten von seinem Frontend braucht. Entspricht der
@@ -266,7 +266,7 @@ struct Build<'a> {
     plan: &'a Geprueft,
     copies: Option<&'a WorkingCopies>,
     /// Agents the whole tree may still start.
-    agents_left: &'a Arc<AtomicUsize>,
+    agents_left: &'a Arc<Mutex<usize>>,
 }
 
 impl Build<'_> {
@@ -606,20 +606,46 @@ fn reason_label(reason: &CompletionReason) -> &'static str {
     }
 }
 
-/// The longest a single text may be so that all together have at most `room`
-/// characters: short ones leave their space to the long ones.
-fn fair_limit<'a>(texts: impl Iterator<Item = &'a str>, room: usize) -> usize {
-    let mut lengths: Vec<usize> = texts.map(|t| t.chars().count()).collect();
-    lengths.sort_unstable();
-    let mut left = room;
-    for (i, length) in lengths.iter().enumerate() {
-        let share = left / (lengths.len() - i);
-        if *length > share {
-            return share;
+/// Characters `text` takes in the JSON of the tool result.
+fn json_chars(text: &str) -> usize {
+    json!(text).to_string().chars().count()
+}
+
+/// Shortens the texts in the middle so that together they take at most `room`
+/// characters of JSON. Short ones leave their space to the long ones.
+fn fit(texts: &[&str], room: usize) -> Vec<String> {
+    let mut sizes: Vec<usize> = texts.iter().map(|t| json_chars(t)).collect();
+    sizes.sort_unstable();
+    let (mut left, mut limit) = (room, room);
+    for (i, size) in sizes.iter().enumerate() {
+        let share = left / (sizes.len() - i);
+        if *size > share {
+            limit = share;
+            break;
         }
-        left -= length;
+        left -= size;
     }
-    room
+    let shorten = |text: &&str| {
+        let mut short = text.to_string();
+        let mut keep = text.chars().count();
+        while json_chars(&short) > limit && keep > 0 {
+            // The note about the gap needs a few characters as well.
+            keep = (keep * limit / json_chars(&short)).min(keep - 1);
+            short = kuerze_mitte(text, keep);
+        }
+        short
+    };
+    texts.iter().map(shorten).collect()
+}
+
+/// What is left for the members' texts next to the fields in `out`, so that
+/// the agent does not cut the middle out of the whole result.
+fn room(out: &Value) -> usize {
+    // For the hint and the fields around each text.
+    const OTHER: usize = 1_500;
+    let used = out.to_string().chars().count() + OTHER;
+    let free = agentkit::memory::TRUNCATE_LIMIT.saturating_sub(used);
+    free.clamp(protocol::RESULT_CHARS / 4, protocol::RESULT_CHARS)
 }
 
 /// Das Tool-Ergebnis für den Orchestrator: deutsches JSON, weiche Fehler als
@@ -655,6 +681,13 @@ fn render_result(result: &SwarmResult, merged: Option<Value>) -> String {
         "unzustellbar": result.dead_letters.len(),
         "turns": result.turns.iter().map(|(k, v)| (k.clone(), json!(v))).collect::<serde_json::Map<_, _>>(),
     });
+    if let Some(merged) = merged {
+        out["arbeitskopien"] = merged;
+    }
+    if !result.policy.is_vote() && !result.without_result.is_empty() {
+        out["ohne_beitrag"] = json!(result.without_result);
+    }
+    let room = room(&out);
     if result.policy.is_vote() {
         out["abstimmung"] = json!({
             "erforderlich": result.required_approvals,
@@ -663,23 +696,17 @@ fn render_result(result: &SwarmResult, merged: Option<Value>) -> String {
     } else if !success && !result.proposals.is_empty() {
         // A board needs room next to them.
         let boards = if result.board.is_empty() { 1 } else { 2 };
-        let texts = result.proposals.iter().map(|p| p.content.as_str());
-        let limit = fair_limit(texts, protocol::RESULT_CHARS / boards);
+        let texts: Vec<&str> = result.proposals.iter().map(|p| &*p.content).collect();
         out["teilergebnisse"] = result
             .proposals
             .iter()
-            .map(|p| json!({"von": p.from, "text": kuerze_mitte(&p.content, limit)}))
+            .zip(fit(&texts, room / boards))
+            .map(|(p, text)| json!({"von": p.from, "text": text}))
             .collect();
-    }
-    if !result.policy.is_vote() && !result.without_result.is_empty() {
-        out["ohne_beitrag"] = json!(result.without_result);
     }
     // Without a result the board is what is left of the members' work.
     if !success && !result.board.is_empty() {
-        out["brett"] = crate::board::rest(&result.board, protocol::RESULT_CHARS / 2);
-    }
-    if let Some(merged) = merged {
-        out["arbeitskopien"] = merged;
+        out["brett"] = crate::board::rest(&result.board, room / 2);
     }
     match &result.reason {
         CompletionReason::Consensus {
@@ -694,14 +721,14 @@ fn render_result(result: &SwarmResult, merged: Option<Value>) -> String {
             out["entschieden_von"] = json!(result.from);
         }
         CompletionReason::Collected { parts } => {
-            let texts = parts.iter().map(|p| p.content.as_str());
-            let limit = fair_limit(texts, protocol::RESULT_CHARS);
+            let texts: Vec<&str> = parts.iter().map(|p| &*p.content).collect();
             out["beitraege"] = parts
                 .iter()
-                .map(|p| {
+                .zip(fit(&texts, room))
+                .map(|(p, text)| {
                     json!({
                         "von": p.from,
-                        "text": kuerze_mitte(&p.content, limit),
+                        "text": text,
                         "fehlgeschlagen": crate::agent_actor::is_failure_sentinel(&p.content),
                     })
                 })
@@ -838,7 +865,7 @@ struct SwarmTool {
     ceiling: Option<Vec<String>>,
     /// Agents the whole tree may still start. `None` for the orchestrator,
     /// whose every call begins a tree of its own.
-    agents_left: Option<Arc<AtomicUsize>>,
+    agents_left: Option<Arc<Mutex<usize>>>,
     /// The repository behind the workspace, if that is a working copy.
     repo: Option<Repo>,
 }
@@ -978,17 +1005,15 @@ fn starte(build: &Build, name: &str, agent_bus: EventBus) -> Result<crate::Swarm
 }
 
 /// Takes `n` agents from what the tree may still start, all or none.
-fn reserve_agents(left: &AtomicUsize, n: usize) -> Result<(), String> {
-    left.fetch_update(Ordering::SeqCst, Ordering::SeqCst, |left| {
-        left.checked_sub(n)
-    })
-    .map(|_| ())
-    .map_err(|left| {
+fn reserve_agents(left: &Mutex<usize>, n: usize) -> Result<(), String> {
+    let mut left = left.lock().unwrap();
+    *left = left.checked_sub(n).ok_or_else(|| {
         format!(
             "{n} more agents exceed what this swarm may still start in total ({left} left) — \
              use fewer members or do the work yourself"
         )
-    })
+    })?;
+    Ok(())
 }
 
 /// A working copy for every member that may write, if the call asks for it.
@@ -1036,12 +1061,12 @@ fn run_swarm(tool: &SwarmTool, prefix: &str, mut args: Value) -> Result<String, 
     let agents_left = tool
         .agents_left
         .clone()
-        .unwrap_or_else(|| Arc::new(AtomicUsize::new(cfg.limits.max_tree_agents)));
+        .unwrap_or_else(|| Arc::new(Mutex::new(cfg.limits.max_tree_agents)));
     if let Err(e) = reserve_agents(&agents_left, plan.ids.len()) {
         return soft(e);
     }
     // A swarm that never ran costs the tree nothing.
-    let give_back = || agents_left.fetch_add(plan.ids.len(), Ordering::SeqCst);
+    let give_back = || *agents_left.lock().unwrap() += plan.ids.len();
     let copies = match working_copies(tool, &spec, &plan) {
         Ok(copies) => copies,
         Err(e) => {

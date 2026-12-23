@@ -47,12 +47,15 @@ class SwarmCompareTests(unittest.TestCase):
         self.assertRegex(printed.getvalue(), r"\| reports \| single \| 0/2 \| 2/2 \| .* \| 100 \| 0/2 \|")
         self.assertRegex(printed.getvalue(), r"\| reports \| baum \| 2/2 \| 2/2 \| .* \| 100 \| 2/2 \|")
 
-    def test_a_task_call_counts_as_delegated(self):
+    def test_only_the_delegation_of_the_variant_counts(self):
+        grep, task = ({"tool_call": {"name": name, "args": {}}} for name in ("grep", "task"))
+        swarm = {"structured": {"kind": "swarm_result"}}
+        cases = [(grep, None), (task, "subagents"), (swarm, "baum")]
         with tempfile.TemporaryDirectory() as tmp:
-            trace = Path(tmp, "t.jsonl")
-            for name, expected in (("grep", False), ("task", True)):
-                trace.write_text(json.dumps({"data": {"tool_call": {"name": name, "args": {}}}}))
-                self.assertEqual(sc.delegated(Path(tmp)), expected)
+            for data, counts_for in cases:
+                Path(tmp, "t.jsonl").write_text(json.dumps({"data": data}))
+                for variant in ("subagents", "baum"):
+                    self.assertEqual(sc.delegated(Path(tmp), variant), variant == counts_for)
 
     def test_untouched_files_do_not_pass(self):
         for task in sc.TASKS:

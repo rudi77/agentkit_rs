@@ -178,8 +178,9 @@ def command(binary: str, variant: str, task: Task, ws: Path, out: Path) -> list[
     return [*args, "-p", prompt]
 
 
-def delegated(trace: Path) -> bool:
-    """Did a swarm run, or was the `task` tool called?"""
+def delegated(trace: Path, variant: str) -> bool:
+    """Did the agent delegate the way `variant` asks for? With a swarm shape the
+    `task` tool is still there, but using it says nothing about the shape."""
     for file in trace.rglob("*.jsonl"):
         for line in file.read_text(errors="replace").splitlines():
             try:
@@ -187,8 +188,11 @@ def delegated(trace: Path) -> bool:
             except ValueError:
                 continue
             data = event.get("data") or {}
-            swarm = (data.get("structured") or {}).get("kind") == "swarm_result"
-            if swarm or (data.get("tool_call") or {}).get("name") == "task":
+            if variant == "subagents":
+                found = (data.get("tool_call") or {}).get("name") == "task"
+            else:
+                found = (data.get("structured") or {}).get("kind") == "swarm_result"
+            if found:
                 return True
     return False
 
@@ -229,7 +233,7 @@ def run_one(binary: str, variant: str, task: Task, timeout: int) -> dict:
             "exit_code": exit_code,
             "seconds": round(time.monotonic() - started, 1),
             "tokens": tokens(out / "usage.json"),
-            "delegated": delegated(out / "trace"),
+            "delegated": delegated(out / "trace", variant),
         }
 
 
