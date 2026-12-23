@@ -606,11 +606,6 @@ fn reason_label(reason: &CompletionReason) -> &'static str {
     }
 }
 
-/// Das Tool-Ergebnis für den Orchestrator: deutsches JSON, weiche Fehler als
-/// Werte. Bewusst NICHT dasselbe wie `serde_json::to_value(&result)` (das gibt
-/// es seit dem Trace ebenfalls, siehe [`forward_swarm_events`]): hier stehen
-/// deutsche Schlüssel und erklärende Hinweise FÜRS MODELL, dort die
-/// vollständige Struktur für einen Betrachter.
 /// The longest a single text may be so that all together have at most `room`
 /// characters: short ones leave their space to the long ones.
 fn fair_limit<'a>(texts: impl Iterator<Item = &'a str>, room: usize) -> usize {
@@ -627,6 +622,11 @@ fn fair_limit<'a>(texts: impl Iterator<Item = &'a str>, room: usize) -> usize {
     room
 }
 
+/// Das Tool-Ergebnis für den Orchestrator: deutsches JSON, weiche Fehler als
+/// Werte. Bewusst NICHT dasselbe wie `serde_json::to_value(&result)` (das gibt
+/// es seit dem Trace ebenfalls, siehe [`forward_swarm_events`]): hier stehen
+/// deutsche Schlüssel und erklärende Hinweise FÜRS MODELL, dort die
+/// vollständige Struktur für einen Betrachter.
 fn render_result(result: &SwarmResult, merged: Option<Value>) -> String {
     // Die Abstimmung gehört ins Ergebnis, nicht nur der Text des Gewinners: in
     // einem echten Lauf reichten ZWEI Mitglieder konkurrierende Vorschläge ein

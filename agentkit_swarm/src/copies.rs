@@ -245,7 +245,7 @@ impl WorkingCopies {
         let mut conflicts = Vec::new();
         for file in &changed {
             match self.step(copy, file) {
-                Ok(step) => steps.extend(step.map(|step| (file, step))),
+                Ok(step) => steps.extend(step.map(|_| file)),
                 Err(reason) => conflicts.push(format!("{}: {reason}", file.display())),
             }
         }
@@ -253,8 +253,13 @@ impl WorkingCopies {
             conflicts.truncate(LISTED_FILES);
             return Err(conflicts.join("; "));
         }
-        for (done, (file, step)) in steps.iter().enumerate() {
-            self.write(copy, file, step).map_err(|e| {
+        for (done, file) in steps.iter().enumerate() {
+            // Checked again: the user may have saved the file just now.
+            let written = self.step(copy, file).and_then(|step| match step {
+                Some(step) => self.write(copy, file, &step).map_err(|e| e.to_string()),
+                None => Ok(()),
+            });
+            written.map_err(|e| {
                 format!(
                     "stopped at {}: {e}; {done} of {} files are already in the workspace",
                     file.display(),
@@ -283,8 +288,14 @@ impl WorkingCopies {
         for file in files {
             walk(&copy.repo.top, file, &mut all).map_err(|e| e.to_string())?;
         }
-        let left_out = aside.into_iter().map(|(git, _)| git).chain(ignored);
-        Ok((all, left_out.collect()))
+        let mut left_out: Vec<PathBuf> = aside.into_iter().map(|(git, _)| git).collect();
+        // Git never names the one at the top.
+        let root = PathBuf::from(".git");
+        if find(&copy.repo.top, &root).is_ok_and(|meta| meta.is_some()) {
+            left_out.push(root);
+        }
+        left_out.extend(ignored);
+        Ok((all, left_out))
     }
 
     /// Lists the files and the ignored ones. Git shows a nested repository as
@@ -842,10 +853,12 @@ mod tests {
             .arg(&app)
             .status();
         assert!(init.unwrap().success());
+        fs::create_dir(app.with_file_name(".git")).unwrap();
         write(&copies, "x/1", "a.txt", "from x\n");
         write(&copies, "y", "a.txt", "from y\n");
         let report = copies.merge();
         assert_eq!(report[1]["status"], "not_merged", "{report}");
+        assert_eq!(report[1]["left_out"], json!(["app/.git", ".git"]));
         assert!(app.join(".git/HEAD").exists());
         fs::remove_dir_all(&copies.base).unwrap();
     }
