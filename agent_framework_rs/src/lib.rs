@@ -65,6 +65,7 @@ pub mod sandbox;
 pub mod schema;
 pub mod sessions;
 pub mod skills;
+pub mod slash;
 pub mod strategy;
 pub mod testing;
 pub mod tools;

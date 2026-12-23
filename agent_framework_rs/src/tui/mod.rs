@@ -41,6 +41,7 @@ use crate::coding::ApproveFn;
 use crate::demo::{build_llm, demo_tools};
 use crate::events::{AgentEvent, EventData};
 use crate::memory::one_line;
+use crate::slash::{Rewind, SlashLine, Tone};
 use crate::{
     build_coding_agent, context_report, new_cancel, render_steps, Agent, Cancel, CodingAgentConfig,
     EventBus, McpHub, Strategy, ToolRegistry,
@@ -2443,61 +2444,52 @@ impl App {
         }
     }
 
-    fn handle_mode(&mut self, rest: &[&str]) {
-        if let Some(arg) = rest.first() {
-            if let Some(m) = crate::SessionMode::parse(arg) {
-                self.set_mode(m);
-                self.set_toast(m.describe());
-                self.push(note_line(m.describe(), self.theme.warning));
-            } else {
-                self.push(note_line(
-                    &format!("Unbekannter Modus '{arg}' (erlaubt: nachfragen | auto | plan)"),
-                    self.theme.warning,
-                ));
-            }
-        } else {
-            self.push(note_line(
-                &format!("{}  (Shift+Tab schaltet weiter)", self.mode().describe()),
-                self.theme.accent,
-            ));
+    fn push_slash(&mut self, (tone, text): SlashLine) {
+        let t = self.theme;
+        let color = match tone {
+            Tone::Heading => t.accent,
+            Tone::Info => t.cyan,
+            Tone::Muted => t.muted,
+            Tone::Success => t.success,
+            Tone::Warning => t.warning,
+            Tone::Error => t.error,
+        };
+        self.push(note_line(&text, color));
+    }
+
+    fn push_slash_lines(&mut self, lines: Vec<SlashLine>) {
+        for line in lines {
+            self.push_slash(line);
         }
     }
 
-    /// `/model` zeigt das aktive Modell und die Auswahl aus `config.json`;
-    /// `/model NAME` wechselt — auch während ein Lauf arbeitet, dann ab
-    /// dessen nächstem Modell-Aufruf.
+    fn handle_mode(&mut self, rest: &[&str]) {
+        let (switched, line) = crate::slash::mode(self.mode(), rest);
+        self.push_slash(line);
+        if let Some(mode) = switched {
+            self.set_mode(mode);
+            self.set_toast(mode.describe());
+        } else if rest.is_empty() {
+            self.push(note_line("Shift+Tab switches it too.", self.theme.muted));
+        }
+    }
+
+    /// `/model`, see [`crate::slash::model`]. During a run a switch counts from
+    /// its next model call on.
     fn handle_model(&mut self, rest: &[&str]) {
-        let models = crate::configured_models();
-        let Some(name) = rest.first() else {
-            let auswahl = if models.is_empty() {
-                "keine Auswahl (config.json nennt unter \"models\" keine Modelle)".to_string()
-            } else {
-                let namen: Vec<String> = models
-                    .iter()
-                    .map(|m| format!("{} ({}:{})", m.name, m.provider, m.model))
-                    .collect();
-                format!("{} — Wechsel per /model <name>", namen.join(" · "))
-            };
+        let Some(model) = self.model.clone() else {
             self.push(note_line(
-                &format!("Modell: {} — {auswahl}", self.model_label),
-                self.theme.accent,
+                "The agent is still starting.",
+                self.theme.warning,
             ));
             return;
         };
-        let Some(model) = self.model.clone() else {
-            self.push(note_line("Der Agent startet noch.", self.theme.warning));
-            return;
-        };
-        match crate::demo::switch_model(&model, &models, name, None) {
-            Ok(label) => {
-                self.set_toast(format!("Modell: {label}"));
-                self.push(note_line(
-                    &format!("Modell gewechselt auf: {label}"),
-                    self.theme.accent,
-                ));
-                self.model_label = label;
-            }
-            Err(e) => self.push(note_line(&e, self.theme.warning)),
+        let models = crate::configured_models();
+        let (switched, lines) = crate::slash::model(&model, &models, rest, None);
+        self.push_slash_lines(lines);
+        if let Some(label) = switched {
+            self.set_toast(format!("Model: {label}"));
+            self.model_label = label;
         }
     }
 
@@ -2579,165 +2571,48 @@ impl App {
     }
 
     fn handle_workspace(&mut self, kopf: &str, rest: &[&str]) {
-        let Some(coding) = self.coding.clone() else {
-            self.push(note_line(
-                "Noch keine Datei-Werkzeuge (Start läuft oder Demo-Modus).",
-                self.theme.warning,
-            ));
-            return;
-        };
-        let config_dir = crate::config::config_dir();
-        let ergebnis = if kopf == "add-dir" {
-            crate::workspaces::add_dir_command(
-                rest,
-                &coding,
-                self.workspace_name.as_deref(),
-                config_dir.as_deref(),
-            )
-        } else {
-            crate::workspaces::workspace_command(
-                rest,
-                &coding,
-                &mut self.workspace_name,
-                config_dir.as_deref(),
-            )
-        };
-        match ergebnis {
-            Ok(zeilen) => {
-                for zeile in zeilen {
-                    let farbe = if zeile.starts_with('✓') {
-                        self.theme.success
-                    } else {
-                        self.theme.cyan
-                    };
-                    self.push(note_line(&zeile, farbe));
-                }
-            }
-            Err(e) => self.push(note_line(&e, self.theme.warning)),
-        }
+        let lines =
+            crate::slash::workspace(kopf, rest, self.coding.as_ref(), &mut self.workspace_name);
+        self.push_slash_lines(lines);
     }
 
     fn handle_compact(&mut self, rest: &[&str]) {
         let Some(agent) = self.agent.as_mut() else {
-            self.push(note_line("Der Agent arbeitet gerade.", self.theme.warning));
+            self.push(note_line("The agent is working.", self.theme.warning));
             return;
         };
-        let hinweis = rest.join(" ");
-        let hinweis_verpufft = !hinweis.is_empty() && agent.context_managed();
-        let vorher = context_report(agent).total;
-        let bewegt = agent.compact_now(Some(hinweis.as_str()));
-        let nachher = self.agent.as_ref().map(|a| context_report(a).total);
+        let lines = crate::slash::compact(agent, rest);
         self.refresh_ctx_usage();
-        if hinweis_verpufft {
-            self.push(note_line(
-                "Hinweis ohne Wirkung: mit --ctx verdichtet ctxman, dessen \
-                 Compaction nimmt keinen Hinweis entgegen.",
-                self.theme.warning,
-            ));
-        }
-        let (text, farbe) = match (bewegt, nachher) {
-            (true, Some(n)) => (
-                format!("Kontext kompaktiert (~{vorher} → ~{n} Tokens)"),
-                self.theme.success,
-            ),
-            _ => (
-                "Nichts zu kompaktieren — der Verlauf ist noch kurz.".to_string(),
-                self.theme.muted,
-            ),
-        };
-        self.push(note_line(&text, farbe));
+        self.push_slash_lines(lines);
     }
 
     fn handle_export(&mut self, rest: &[&str]) {
-        let als_json = rest.contains(&"--json");
-        let ziel = rest.iter().find(|a| !a.starts_with("--")).copied();
         let Some(agent) = self.agent.as_ref() else {
-            self.push(note_line("Der Agent arbeitet gerade.", self.theme.warning));
+            self.push(note_line("The agent is working.", self.theme.warning));
             return;
         };
-        let Some(pfad) = ziel else {
-            if als_json {
-                self.push(note_line(
-                    "Für JSON braucht es eine Datei: /export <datei> --json",
-                    self.theme.warning,
-                ));
-                return;
-            }
-            let md = agent.memory.to_markdown(false);
+        let (preview, line) = crate::slash::export(&agent.memory, rest);
+        if let Some(md) = preview {
             self.push_lines(render_markdown_block(&md, &self.theme));
-            self.push(note_line(
-                "Gekürzte Ansicht — /export <datei> schreibt den vollen Verlauf.",
-                self.theme.muted,
-            ));
-            return;
-        };
-        let res = if als_json {
-            agent.memory.save(pfad)
-        } else {
-            std::fs::write(pfad, agent.memory.to_markdown(true)).map_err(|e| e.to_string())
-        };
-        let (text, farbe) = match res {
-            Ok(()) => (format!("Verlauf geschrieben: {pfad}"), self.theme.success),
-            Err(e) => (format!("Export fehlgeschlagen: {e}"), self.theme.error),
-        };
-        self.push(note_line(&text, farbe));
+        }
+        self.push_slash(line);
     }
 
-    /// `/undo` takes back the file changes of the file tools, newest first.
-    /// Shell side effects are not tracked and not claimed.
     fn handle_undo(&mut self, rest: &[&str]) {
-        let t = self.theme;
         // A running turn may write a file right now; undoing under its feet
         // would race with it.
         if self.is_busy() {
             self.push(note_line(
                 "A run is in progress — /undo works between turns.",
-                t.warning,
+                self.theme.warning,
             ));
             return;
         }
-        let Some(coding) = self.coding.clone() else {
-            self.push(note_line(
-                "No file tools in this session — nothing to undo.",
-                t.muted,
-            ));
-            return;
-        };
-        if coding.checkpoint_count() == 0 {
-            self.push(note_line("No file change to undo.", t.muted));
-            return;
-        }
-        match rest {
-            ["all" | "alle"] => {
-                for msg in coding.undo_all() {
-                    self.push(note_line(&msg, t.text));
-                }
-            }
-            ["list" | "liste"] => {
-                self.push(note_line("Can be undone (newest first):", t.accent));
-                for path in coding.checkpoint_paths() {
-                    self.push(note_line(&format!("  {path}"), t.cyan));
-                }
-            }
-            [] => {
-                if let Some(msg) = coding.undo_last() {
-                    self.push(note_line(&msg, t.text));
-                }
-                let left = coding.checkpoint_count();
-                if left > 0 {
-                    self.push(note_line(
-                        &format!("{left} more change(s) can be undone (/undo all)"),
-                        t.muted,
-                    ));
-                }
-            }
-            _ => self.push(note_line("Usage: /undo [all|list]", t.warning)),
-        }
+        self.push_slash_lines(crate::slash::undo(self.coding.as_ref(), rest));
     }
 
-    /// `/rewind` and `/fork`: go back in the conversation. Without argument
-    /// both list the turns; `<n>` cuts the history before turn n. The
-    /// scrollback above stays visible, only the model's context shrinks.
+    /// `/rewind` and `/fork`, see [`crate::slash::rewind`]. The scrollback above
+    /// stays visible, only the model's context shrinks.
     fn handle_rewind(&mut self, kopf: &str, rest: &[&str]) {
         let t = self.theme;
         if self.is_busy() {
@@ -2751,72 +2626,24 @@ impl App {
             self.push(note_line("The agent is not ready yet.", t.warning));
             return;
         };
-        let Some(arg) = rest.first() else {
-            let texts: Vec<String> = agent
-                .memory
-                .turn_starts()
-                .iter()
-                .map(|&i| crate::memory::content(&agent.memory.messages[i]).to_string())
-                .collect();
-            if texts.is_empty() {
-                self.push(note_line("(no turns in the history yet)", t.muted));
-            } else {
+        match crate::slash::rewind(agent, kopf, rest) {
+            Rewind::Turns(texts) => {
                 self.push_lines(turn_lines(&texts, &t));
                 self.push(note_line(
                     &format!("/{kopf} <n> goes back to before turn n"),
                     t.muted,
                 ));
             }
-            return;
-        };
-        if kopf == "rewind" && rest.len() > 1 {
-            self.push(note_line("Usage: /rewind [<turn-number>]", t.warning));
-            return;
-        }
-        let Ok(turn) = arg.parse::<usize>() else {
-            self.push(note_line(
-                &format!("Usage: /{kopf} [<turn-number>]"),
-                t.warning,
-            ));
-            return;
-        };
-        let fork_to = (kopf == "fork").then(|| match rest.get(1) {
-            Some(_) => rest[1..].join(" "),
-            None => crate::free_fork_path(turn),
-        });
-        let outcome = rewind_agent(agent, turn, fork_to.as_deref());
-        match outcome {
-            Ok(done) => {
+            Rewind::Refused(line) => self.push_slash(line),
+            Rewind::Done(lines) => {
                 // Never execute a plan from the discarded branch.
                 self.pending_plan = None;
                 self.planning_task = None;
                 self.plan_schritte.clear();
-                if let Some(path) = &done.saved_to {
-                    self.push(note_line(
-                        &format!("✓ Previous branch saved: {path}"),
-                        t.success,
-                    ));
-                }
-                self.push(note_line(
-                    &format!(
-                        "✓ Back before turn {turn} ({} messages dropped, {} left)",
-                        done.removed, done.left
-                    ),
-                    t.success,
-                ));
-                if done.context_rebuild_failed {
-                    self.push(note_line(
-                        "The history is cut, but the managed context could not be rebuilt. \
-                         /fork saved the old branch; otherwise restart with --no-ctx.",
-                        t.warning,
-                    ));
-                }
+                self.push_slash_lines(lines);
                 self.refresh_ctx_usage();
-                // Write the shortened history now, else the next start would
-                // load the old one again.
                 self.save_session();
             }
-            Err(msg) => self.push(note_line(&msg, t.warning)),
         }
     }
 
@@ -2864,21 +2691,7 @@ impl App {
     }
 
     fn handle_init(&mut self) {
-        let t = self.theme;
-        match crate::init_project_instructions(&self.workspace_dir) {
-            Ok(crate::InitOutcome::Created(path)) => self.push(note_line(
-                &format!("✓ {} created — fill it in and restart.", path.display()),
-                t.success,
-            )),
-            Ok(crate::InitOutcome::Exists(path)) => self.push(note_line(
-                &format!("{} already exists — nothing changed.", path.display()),
-                t.warning,
-            )),
-            Err(e) => self.push(note_line(
-                &format!("Creating the file failed: {e}"),
-                t.error,
-            )),
-        }
+        self.push_slash(crate::slash::init(&self.workspace_dir));
     }
 
     fn show_context(&mut self, rest: &[&str]) {
@@ -3361,58 +3174,6 @@ impl App {
 pub(crate) fn fmt_dauer(seit: Instant) -> String {
     let s = seit.elapsed().as_secs();
     format!("{}:{:02}", s / 60, s % 60)
-}
-
-/// What a successful `/rewind` or `/fork` did, for display.
-struct RewindDone {
-    saved_to: Option<String>,
-    removed: usize,
-    left: usize,
-    context_rebuild_failed: bool,
-}
-
-/// Cuts `agent` back to before `turn` (1-based); with `fork_to` the old branch
-/// is saved to that file first. Check first, write second: the branch file is
-/// only written when the cut will succeed, else a file would stay behind for a
-/// rewind that never happened. `Err` is a message for the user.
-fn rewind_agent(
-    agent: &mut Agent,
-    turn: usize,
-    fork_to: Option<&str>,
-) -> Result<RewindDone, String> {
-    if turn == 0 || turn > agent.memory.turn_starts().len() {
-        return Err(format!(
-            "Turn {turn} does not exist — /rewind lists the turns."
-        ));
-    }
-    let saved_to = match fork_to {
-        Some(path) => {
-            if std::path::Path::new(path).exists() {
-                return Err(format!(
-                    "{path} already exists — not overwriting an earlier branch, nothing changed."
-                ));
-            }
-            agent
-                .memory
-                .save(path)
-                .map_err(|e| format!("Saving the branch failed, nothing changed: {e}"))?;
-            Some(path.to_string())
-        }
-        None => None,
-    };
-    let before = agent.memory.messages.len();
-    let context_rebuild_failed = match agent.rewind_to_turn(turn) {
-        crate::RewindOutcome::Done(_) => false,
-        crate::RewindOutcome::ContextManaged => true,
-        crate::RewindOutcome::NoSuchTurn => return Err("Rewind not executed.".to_string()),
-    };
-    let left = agent.memory.messages.len();
-    Ok(RewindDone {
-        saved_to,
-        removed: before - left,
-        left,
-        context_rebuild_failed,
-    })
 }
 
 /// Bewegt eine Panel-Auswahl um `delta` (±1), begrenzt auf `[0, len-1]`.
