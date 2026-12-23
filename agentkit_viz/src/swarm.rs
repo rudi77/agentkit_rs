@@ -50,6 +50,8 @@ pub struct SwarmMessageView {
 /// Ein Abschluss-Vorschlag samt Abstimmung.
 #[derive(Debug, Clone, Serialize)]
 pub struct ProposalView {
+    /// Empty if only the swarm's result names the proposal.
+    pub swarm_id: String,
     pub id: String,
     pub from: String,
     pub content: String,
@@ -76,6 +78,21 @@ pub struct DeadLetterView {
     pub content: String,
 }
 
+/// An entry of a swarm's shared board, in its latest state.
+#[derive(Debug, Clone, Serialize)]
+pub struct BoardEntryView {
+    /// Number of the swarm: nested swarms run at the same time, and each one
+    /// counts its entries from `b-1`.
+    pub swarm: i64,
+    pub id: String,
+    pub kind: String,
+    pub author: String,
+    pub text: String,
+    pub status: String,
+    pub owner: Option<String>,
+    pub result: Option<String>,
+}
+
 /// Alles, was der Schwarm-Reiter zeigt.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct SwarmView {
@@ -84,6 +101,7 @@ pub struct SwarmView {
     pub messages: Vec<SwarmMessageView>,
     pub proposals: Vec<ProposalView>,
     pub dead_letters: Vec<DeadLetterView>,
+    pub board: Vec<BoardEntryView>,
     /// Die rohen `swarm_result`-Datensätze — EINER JE LAUF. Ein Orchestrator
     /// kann das `swarm`-Tool mehrfach aufrufen; nur den letzten zu behalten
     /// hieße, die Abstimmung aller früheren Läufe als „offen" anzuzeigen.
@@ -119,6 +137,7 @@ impl TraceState {
 
 /// Eine Stimme, deren Vorschlag noch nicht bekannt ist.
 struct Stimme {
+    swarm_id: String,
     proposal: String,
     waehler: String,
     zustimmung: bool,
@@ -162,11 +181,13 @@ fn deute(ev: &TraceEvent, payload: &Value, view: &mut SwarmView, offen: &mut Vec
                 view.messages.push(m);
             }
         }
-        "proposal_created" => {
+        // Under a rule without a vote a member submits instead of proposing.
+        "proposal_created" | "result_submitted" => {
             let m = &inhalt["message"];
             let from = text(&m["from"]);
             merke(view, &from);
             view.proposals.push(ProposalView {
+                swarm_id: text(&m["swarm_id"]),
                 id: text(&m["id"]),
                 from,
                 content: text(&m["content"]),
@@ -174,6 +195,27 @@ fn deute(ev: &TraceEvent, payload: &Value, view: &mut SwarmView, offen: &mut Vec
                 rejections: Vec::new(),
                 accepted: false,
             });
+        }
+        "board_changed" => {
+            let e = &inhalt["entry"];
+            let entry = BoardEntryView {
+                swarm: ev.task_id,
+                id: text(&e["id"]),
+                kind: text(&e["kind"]),
+                author: text(&e["author"]),
+                text: text(&e["text"]),
+                status: text(&e["status"]),
+                owner: e["owner"].as_str().map(str::to_string),
+                result: e["result"].as_str().map(str::to_string),
+            };
+            let known = view
+                .board
+                .iter_mut()
+                .find(|b| (b.swarm, &b.id) == (entry.swarm, &entry.id));
+            match known {
+                Some(known) => *known = entry,
+                None => view.board.push(entry),
+            }
         }
         "vote_submitted" => {
             let m = &inhalt["message"];
@@ -186,6 +228,7 @@ fn deute(ev: &TraceEvent, payload: &Value, view: &mut SwarmView, offen: &mut Vec
                 .and_then(|v| v["zustimmung"].as_bool())
                 .unwrap_or(false);
             let stimme = Stimme {
+                swarm_id: text(&m["swarm_id"]),
                 proposal: ziel,
                 waehler,
                 zustimmung,
@@ -213,7 +256,13 @@ fn uebernimm_ergebnis(result: &Value, view: &mut SwarmView) {
             .as_array()
             .map(|a| a.iter().map(text).collect())
             .unwrap_or_default();
-        match view.proposals.iter_mut().find(|v| v.id == id) {
+        // With the author: every swarm of a tree numbers its messages from 1.
+        let from = text(&p["from"]);
+        let known = view
+            .proposals
+            .iter_mut()
+            .find(|v| v.id == id && v.from == from);
+        match known {
             Some(vorhanden) => {
                 vorhanden.accepted = angenommen;
                 for z in zustimmungen {
@@ -228,9 +277,10 @@ fn uebernimm_ergebnis(result: &Value, view: &mut SwarmView) {
             // Der Vorschlag steht im Ergebnis, aber sein Ereignis fehlt im
             // Trace (etwa weil der Betrachter erst später angehängt hat).
             None => view.proposals.push(ProposalView {
+                swarm_id: String::new(),
                 id,
-                from: text(&p["from"]),
-                content: String::new(),
+                from,
+                content: text(&p["content"]),
                 approvals: zustimmungen,
                 rejections: Vec::new(),
                 accepted: angenommen,
@@ -295,7 +345,10 @@ fn grund(v: &Value) -> String {
 
 /// Eine Stimme bei ihrem Vorschlag eintragen. `false` = Vorschlag unbekannt.
 fn trage_ein(view: &mut SwarmView, stimme: &Stimme) -> bool {
-    let Some(p) = view.proposals.iter_mut().find(|p| p.id == stimme.proposal) else {
+    // Every swarm numbers its messages from 1, and those of a tree overlap.
+    let Some(p) = view.proposals.iter_mut().find(|p| {
+        p.id == stimme.proposal && (p.swarm_id.is_empty() || p.swarm_id == stimme.swarm_id)
+    }) else {
         return false;
     };
     // A member's latest vote counts, as in `SwarmResult`: a rejection after

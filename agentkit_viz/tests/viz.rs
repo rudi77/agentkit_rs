@@ -1265,6 +1265,78 @@ fn schwarm_sicht_kennt_verkehr_abstimmung_und_dead_letters() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
+/// The board in its latest state, and results submitted without a vote. The
+/// swarms of a tree overlap and each numbers its messages and entries from 1.
+#[test]
+fn a_tree_shows_boards_and_parts_of_each_swarm() {
+    let dir = tmp("swarm_tree");
+    let path = dir.join("trace-1-1.jsonl");
+    let line = |seq: u64, swarm: i64, kind: &str, payload: Value| {
+        let mut line: Value = serde_json::from_str(&zeile(
+            seq,
+            "",
+            "structured",
+            json!({"structured": {"kind": kind, "payload": payload}}),
+        ))
+        .unwrap();
+        line["task_id"] = json!(swarm);
+        line.to_string()
+    };
+    let entry = |swarm, seq, status: &str, owner: Value| {
+        let entry = json!({"id": "b-1", "kind": "task", "author": "lead", "text": "t",
+            "status": status, "owner": owner, "result": null, "changed_by": "lead"});
+        line(
+            seq,
+            swarm,
+            "swarm_event",
+            json!({"board_changed": {"entry": entry}}),
+        )
+    };
+    let part = |seq, swarm: i64, from: &str| {
+        let message = json!({"id": "msg-2", "swarm_id": format!("swarm-{swarm}"), "from": from,
+            "to": "broadcast", "kind": "proposal", "content": from, "created_at": 1});
+        line(
+            seq,
+            swarm,
+            "swarm_event",
+            json!({"result_submitted": {"message": message}}),
+        )
+    };
+    let lines = [
+        entry(1, 1, "open", Value::Null),
+        entry(2, 2, "open", Value::Null),
+        entry(1, 3, "taken", json!("w")),
+        part(4, 1, "lead"),
+        part(5, 2, "lead/x"),
+        line(
+            6,
+            2,
+            "swarm_result",
+            json!({"reason": {"collected": {"parts": []}}, "dead_letters": [], "policy": "collect",
+                "proposals": [{"id": "msg-2", "from": "lead/x", "approvals": [], "accepted": true}]}),
+        ),
+    ];
+    std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+    let mut reader = TraceReader::open(&path);
+    let mut state = TraceState::new();
+    state.extend(reader.read_new().unwrap().events);
+
+    let s = state.swarm();
+    let board: Vec<_> = s
+        .board
+        .iter()
+        .map(|b| (b.swarm, b.status.as_str(), b.owner.as_deref()))
+        .collect();
+    assert_eq!(board, [(1, "taken", Some("w")), (2, "open", None)]);
+    let parts: Vec<_> = s
+        .proposals
+        .iter()
+        .map(|p| (p.from.as_str(), p.accepted))
+        .collect();
+    assert_eq!(parts, [("lead", false), ("lead/x", true)]);
+    let _ = std::fs::remove_dir_all(&dir);
+}
+
 /// Ohne Schwarm im Trace ist die Sicht leer statt kaputt.
 #[test]
 fn ohne_schwarm_ist_die_sicht_leer() {
