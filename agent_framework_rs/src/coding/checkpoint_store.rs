@@ -25,6 +25,8 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{json, Value};
 
+use crate::file_lock::FileLock;
+
 use super::{
     stable_path, Checkpoint, Vorzustand, CHECKPOINT_MAX_BYTES, CHECKPOINT_MAX_ENTRIES,
     CHECKPOINT_MAX_TOTAL_BYTES,
@@ -94,7 +96,7 @@ pub(crate) struct CheckpointStore {
     write_warned: bool,
     delete_warned: bool,
     /// Held, not read: the OS lock on it ends with the process.
-    _lock: File,
+    _lock: FileLock,
 }
 
 /// What [`CheckpointStore::open`] found: the store, the checkpoints already on
@@ -426,13 +428,7 @@ fn write_binding(dir: &Path, workspace: &Path, session: &Path) -> std::io::Resul
 /// Takes the process-lifetime lock on `dir` (OS file lock, released by the
 /// OS when the process ends, also after a crash). Touches the lock file so
 /// the sweep sees the directory as in use.
-///
-/// `File::try_lock` is stable since Rust 1.89, above the declared
-/// `rust-version` (1.75, not checked by CI, which builds with stable).
-/// Raising it crate-wide is a separate decision; it switches on newer lints
-/// for the whole crate. Hence the scoped allow here and in [`is_locked`].
-#[allow(clippy::incompatible_msrv)]
-fn acquire_lock(dir: &Path) -> Result<File, String> {
+fn acquire_lock(dir: &Path) -> Result<FileLock, String> {
     let at = |e: &dyn std::fmt::Display| format!("{}: {e}", dir.display());
     let file = private_options()
         .read(true)
@@ -441,6 +437,7 @@ fn acquire_lock(dir: &Path) -> Result<File, String> {
         .truncate(false)
         .open(dir.join(LOCK_FILE))
         .map_err(|e| at(&e))?;
+    let lock = FileLock::new(file);
     // Retry a held lock for a short, bounded time. Why: on Unix the lock
     // belongs to the open file description, not to the handle. A child
     // process forked at the same moment (by this process, e.g. a shell tool)
@@ -449,22 +446,15 @@ fn acquire_lock(dir: &Path) -> Result<File, String> {
     // handle, the lock can still look held for a moment. A real second
     // agentkit process holds it far longer than the window.
     let mut tries = 0;
-    loop {
-        match file.try_lock() {
-            Ok(()) => {
-                let _ = file.set_modified(SystemTime::now());
-                return Ok(file);
-            }
-            Err(std::fs::TryLockError::WouldBlock) if tries < LOCK_RETRIES => {
-                tries += 1;
-                std::thread::sleep(LOCK_RETRY_DELAY);
-            }
-            Err(std::fs::TryLockError::WouldBlock) => {
-                return Err(at(&"in use by another agentkit process"))
-            }
-            Err(std::fs::TryLockError::Error(e)) => return Err(at(&e)),
+    while !lock.try_lock().map_err(|e| at(&e))? {
+        if tries == LOCK_RETRIES {
+            return Err(at(&"in use by another agentkit process"));
         }
+        tries += 1;
+        std::thread::sleep(LOCK_RETRY_DELAY);
     }
+    let _ = lock.file().set_modified(SystemTime::now());
+    Ok(lock)
 }
 
 /// How often [`acquire_lock`] retries a held lock, and the pause between
@@ -474,10 +464,9 @@ const LOCK_RETRY_DELAY: Duration = Duration::from_millis(50);
 
 /// Does another handle (another process) hold the lock of `dir`? An error
 /// other than "no lock file" counts as held: the sweep must not guess.
-#[allow(clippy::incompatible_msrv)]
 fn is_locked(dir: &Path) -> bool {
     match File::open(dir.join(LOCK_FILE)) {
-        Ok(file) => file.try_lock().is_err(),
+        Ok(file) => !matches!(FileLock::new(file).try_lock(), Ok(true)),
         Err(e) => e.kind() != std::io::ErrorKind::NotFound,
     }
 }

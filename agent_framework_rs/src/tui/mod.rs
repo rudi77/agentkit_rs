@@ -38,12 +38,11 @@ use ratatui::text::{Line, Span};
 use ratatui::{DefaultTerminal, Frame};
 
 use crate::coding::ApproveFn;
-use crate::demo::{build_llm, demo_tools};
 use crate::events::{AgentEvent, EventData};
 use crate::memory::one_line;
+use crate::slash::{Rewind, SlashLine, Tone};
 use crate::{
-    build_coding_agent, context_report, new_cancel, render_steps, Agent, Cancel, CodingAgentConfig,
-    EventBus, McpHub, Strategy, ToolRegistry,
+    context_report, new_cancel, render_steps, Agent, Cancel, EventBus, McpHub, ToolRegistry,
 };
 
 use self::autocomplete::{
@@ -80,138 +79,29 @@ pub struct TuiCommand {
 /// Die Funktion hinter einem [`TuiCommand`].
 pub type TuiCommandFn = Arc<dyn Fn(&[&str]) -> String + Send + Sync>;
 
-/// Konfiguration fürs TUI (vom CLI befüllt).
+/// What the UI itself needs to know. How the agent is built is the caller's
+/// business, see [`run`].
 pub struct TuiConfig {
-    pub strategy: Strategy,
-    /// Wie ein Auftrag ausgeführt wird (`-s plan_execute` → Phasen-Treiber,
-    /// siehe [`crate::strategy`]); `strategy` bleibt das Preamble der Läufe.
-    pub run_strategy: crate::RunStrategy,
-    pub force_demo: bool,
-    /// `azure` | `openai` | `openai/responses` | `anthropic` legt den Anbieter
-    /// fest (`--provider`, oder ein per `--model NAME` gewählter Eintrag); alles
-    /// andere wählt automatisch. `openai/responses` spricht fest die Responses
-    /// API; ein ausdrückliches `--wire-api chat` dazu ist ein Fehler.
-    pub provider: String,
     pub workspace: String,
-    pub skills: Option<String>,
-    pub agents: Option<String>,
-    /// `--agents-only`: geladene Rollen ERSETZEN die eingebauten.
-    pub agents_only: bool,
-    /// `--protect-paths`: schreibgeschützte Pfadmuster.
-    pub protect_paths: Vec<String>,
-    /// `--allow-read`: zusätzliche NUR-LESBARE Sandbox-Wurzeln.
-    pub allow_read: Vec<String>,
-    /// `--add-dir`: zusätzliche Arbeitsverzeichnisse (Lesen und Schreiben).
-    pub add_dirs: Vec<String>,
-    /// Name des geladenen Workspace (`--ws NAME`).
+    /// Name of the loaded workspace (`--ws NAME`).
     pub workspace_name: Option<String>,
-    pub memory: Option<String>,
-    pub subagents: bool,
-    pub max_steps: usize,
-    /// Anfangsmodus der Shell-Freigabe: `true` = nachfragen, `false` = auto.
+    /// How a task is run (`-s plan_execute` → phase driver, see
+    /// [`crate::strategy`]).
+    pub run_strategy: crate::RunStrategy,
+    /// Initial shell approval mode: `true` = ask, `false` = auto.
     pub ask_approval: bool,
-    /// Pfad zur `.mcp.json` (sonst Auto-Discovery im Workspace/CWD).
-    pub mcp_config: Option<String>,
-    /// Allowlist initial aktiver MCP-Server (leer = alle nicht-`disabled`).
-    pub mcp_enable: Vec<String>,
-    /// MCP komplett aus.
-    pub no_mcp: bool,
-    /// Arbeitsanweisung (aus `--system`/`--system-file`/`--profile`).
-    pub system: Option<String>,
-    /// Werkzeug-Erklärungen des Frontends (Schwarm, Graph).
-    pub tool_system: Option<String>,
-    /// ctxman-Zustandsverzeichnis (`--ctx DIR`, nur mit Feature `ctxman`).
-    pub ctx: Option<String>,
-    /// Flüchtiges Kontext-Management (Default ohne Sitzungsdatei).
-    pub ctx_ephemeral: bool,
-    /// Kontext-Budget B in Tokens für `--ctx` (Default: 100 000).
-    pub ctx_budget: u32,
-    /// Partielles Policy-Overlay als JSON-Datei (`--ctx-policy FILE`).
-    pub ctx_policy: Option<String>,
-    /// Separates Compaction-LLM (`--ctx-compaction-model NAME`).
-    pub ctx_compaction_model: Option<String>,
-    /// Zusätzliche Tools des Frontends (siehe [`crate::ExtraTools`]).
-    pub extra_tools: Option<crate::ExtraTools>,
-    /// Siehe [`crate::TurnContext`] — wird dem gebauten Agenten mitgegeben.
-    pub turn_context: Option<crate::TurnContext>,
-    /// Slash-Befehle, die das Frontend mitbringt (siehe [`TuiCommand`]).
+    /// Session file (`--session`): the history is saved after every turn.
+    /// Loading it is part of the build.
+    pub session: Option<String>,
+    /// Slash commands of the frontend (see [`TuiCommand`]).
     pub extra_commands: Vec<TuiCommand>,
     /// Custom slash commands that send a prompt (`commands/*.md`); a built-in
     /// or frontend command of the same name wins.
     pub prompt_commands: Vec<crate::PromptCommand>,
-    /// Siehe [`crate::FactListener`] — nur mit `--ctx` wirksam.
-    pub fact_listener: Option<crate::FactListener>,
-    /// Läuft nach dem Schließen des TUI mit dem Agenten in seinem Schlusszustand.
+    /// Runs after the TUI has closed, with the agent in its final state.
     pub on_exit: Option<crate::SessionEndFn>,
-    /// Sitzungsdatei (`--session`): Verlauf wird geladen und nach jedem Zug gesichert.
-    pub session: Option<String>,
-    /// Where the `/undo` stack is also kept on disk (opt-in, see
-    /// [`crate::CodingTools::persist_checkpoints`]); `None` = in memory only.
-    pub undo_dir: Option<std::path::PathBuf>,
-    /// Projekt-Instruktionen laden?
-    pub project_instructions: bool,
-    /// Trace-Schreiber (`--trace DIR`) für `agentkit viz`.
+    /// Trace writer (`--trace DIR`) for `agentkit viz`.
     pub trace: Option<Arc<crate::trace::TraceWriter>>,
-    /// `--dry-run`, siehe [`CodingAgentConfig::dry_run`].
-    pub dry_run: bool,
-    /// `--verify`, siehe [`CodingAgentConfig::verify`].
-    pub verify: bool,
-    /// `--shell-timeout` in Sekunden, siehe [`CodingAgentConfig::shell_timeout`].
-    pub shell_timeout: u64,
-    /// Siehe [`CodingAgentConfig::helper_ctx_budget`].
-    pub helper_ctx_budget: Option<u32>,
-    /// `--tools none|LISTE`: nur diese Werkzeuge (`None` = alle). `read_only`
-    /// ist eine Schreib- und Ausführungssperre — still verworfen schriebe der
-    /// Agent trotzdem.
-    pub tools: Option<String>,
-}
-
-impl Default for TuiConfig {
-    fn default() -> Self {
-        TuiConfig {
-            strategy: Strategy::React,
-            run_strategy: crate::RunStrategy::Direct(Strategy::React),
-            force_demo: false,
-            provider: "auto".to_string(),
-            workspace: ".".to_string(),
-            skills: None,
-            agents: None,
-            agents_only: false,
-            protect_paths: Vec::new(),
-            allow_read: Vec::new(),
-            add_dirs: Vec::new(),
-            workspace_name: None,
-            memory: None,
-            subagents: true,
-            max_steps: 160,
-            ask_approval: true,
-            mcp_config: None,
-            mcp_enable: Vec::new(),
-            no_mcp: false,
-            system: None,
-            tool_system: None,
-            ctx: None,
-            ctx_ephemeral: false,
-            ctx_budget: 100_000,
-            ctx_policy: None,
-            ctx_compaction_model: None,
-            extra_tools: None,
-            turn_context: None,
-            extra_commands: Vec::new(),
-            prompt_commands: Vec::new(),
-            fact_listener: None,
-            on_exit: None,
-            session: None,
-            undo_dir: None,
-            project_instructions: true,
-            trace: None,
-            dry_run: false,
-            verify: false,
-            shell_timeout: 120,
-            helper_ctx_budget: None,
-            tools: None,
-        }
-    }
 }
 
 /// Wie oft der Spinner weiterrückt. Ein Vielfaches des 50-ms-Polls.
@@ -229,42 +119,21 @@ pub(crate) const AKTIV_MAX: usize = 5;
 /// Eine wartende Shell-Freigabe: der Befehl + der Antwortkanal zum Worker.
 type ApprovalReq = (String, Sender<bool>);
 
-/// Startet das TUI: baut LLM + Agent im Hintergrund, initialisiert das Terminal
-/// und rendert das Antigravity-Cockpit, bis der Nutzer beendet.
-pub fn run(cfg: TuiConfig) -> std::io::Result<()> {
+/// Runs the TUI until the user quits. `build` makes the agent on a background
+/// thread, so that the window opens at once; it gets the approval callback of
+/// the UI. It must not write to the terminal, which belongs to the TUI by then:
+/// what it has to say goes into [`Startup::notes`].
+pub fn run(
+    cfg: TuiConfig,
+    build: impl FnOnce(ApproveFn) -> Startup + Send + 'static,
+) -> std::io::Result<()> {
     let approval_mode = Arc::new(AtomicBool::new(cfg.ask_approval));
     let (req_tx, req_rx) = mpsc::channel::<ApprovalReq>();
-
-    if cfg.project_instructions && cfg.ask_approval && !cfg.force_demo {
-        use std::io::IsTerminal;
-        crate::app::klaere_projekt_allow(&cfg.workspace, std::io::stdin().is_terminal());
-    }
-
-    let cfg = Arc::new(cfg);
     let (start_tx, start_rx) = mpsc::channel();
-    {
-        let (cfg, approval_mode) = (cfg.clone(), approval_mode.clone());
-        thread::spawn(move || {
-            let hub = build_mcp_hub(&cfg);
-            let (mut agent, model_label, mut mcp_base, mut notes, coding, model) =
-                build_agent(&cfg, approval_mode, req_tx, hub.clone());
-            if let Some(auswahl) = &cfg.tools {
-                notes.extend(restrict_tools(&mut agent, &mut mcp_base, &hub, auswahl));
-            }
-            if let Some(pfad) = &cfg.session {
-                notes.push(load_session(&mut agent, pfad));
-            }
-            let _ = start_tx.send(Startup {
-                agent,
-                model_label,
-                model: Some(model),
-                hub,
-                mcp_base,
-                notes,
-                coding,
-            });
-        });
-    }
+    let approve = approve_in_ui(approval_mode.clone(), req_tx);
+    thread::spawn(move || {
+        let _ = start_tx.send(build(approve));
+    });
 
     let prev_hook = std::panic::take_hook();
     std::panic::set_hook(Box::new(move |info| {
@@ -276,19 +145,19 @@ pub fn run(cfg: TuiConfig) -> std::io::Result<()> {
     let mut app = App::leer(approval_mode, req_rx);
     app.starting = Some(start_rx);
     app.set_workspace(&cfg.workspace);
-    if let Some(writer) = cfg.trace.clone() {
+    if let Some(writer) = cfg.trace {
         app.bus = EventBus::with_trace(writer);
         app.events = app.bus.subscribe();
     }
-    app.session = cfg.session.clone();
+    app.session = cfg.session;
     if matches!(cfg.run_strategy, crate::RunStrategy::Planning(_)) {
         app.set_mode(crate::SessionMode::Plan);
     } else {
         app.run_strategy = cfg.run_strategy;
     }
-    app.extra_commands = cfg.extra_commands.clone();
-    app.set_prompt_commands(cfg.prompt_commands.clone());
-    app.workspace_name = cfg.workspace_name.clone();
+    app.extra_commands = cfg.extra_commands;
+    app.set_prompt_commands(cfg.prompt_commands);
+    app.workspace_name = cfg.workspace_name;
 
     let result = app.run(terminal);
     restore_terminal();
@@ -297,7 +166,7 @@ pub fn run(cfg: TuiConfig) -> std::io::Result<()> {
         eprintln!("[WARN] {warning}");
     }
     let agent = result?;
-    if let (Some(on_exit), Some(agent)) = (&cfg.on_exit, agent.as_ref()) {
+    if let (Some(on_exit), Some(agent)) = (cfg.on_exit, agent.as_ref()) {
         on_exit(agent);
     }
     Ok(())
@@ -327,332 +196,22 @@ pub fn restore_terminal() {
     TERMINAL_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
-/// Baut den MCP-Hub aus der TUI-Config (leer bei `--no-mcp` oder fehlender Config).
-fn build_mcp_hub(cfg: &TuiConfig) -> Arc<McpHub> {
-    if cfg.no_mcp {
-        return Arc::new(McpHub::empty());
-    }
-    let hub = McpHub::from_config(
-        &cfg.workspace,
-        cfg.mcp_config.as_deref(),
-        &cfg.mcp_enable,
-        true,
-    )
-    .unwrap_or_else(|_| McpHub::empty());
-    Arc::new(hub)
-}
-
-/// Lädt eine `--session`-Datei in den frisch gebauten Agenten.
-fn load_session(agent: &mut Agent, pfad: &str) -> (String, Color) {
-    let mut geladen = match crate::ShortTermMemory::load(pfad) {
-        Ok(m) => m,
-        Err(e) => return (format!("Sitzung nicht ladbar: {e}"), Color::Red),
-    };
-    if geladen.messages.is_empty() {
-        return (
-            format!("Sitzung leer, beginne neu: {pfad}"),
-            Color::DarkGray,
-        );
-    }
-    if !geladen.messages.iter().any(|m| m["role"] == "system") {
-        if let Some(sys) = agent
-            .memory
-            .messages
-            .iter()
-            .find(|m| m["role"] == "system")
-            .cloned()
+/// The approval callback of the agent: it asks in the UI, unless the mode is
+/// auto or the command is on the persistent allow list.
+fn approve_in_ui(mode: Arc<AtomicBool>, req_tx: Sender<ApprovalReq>) -> ApproveFn {
+    let allow = crate::config::allow_liste();
+    Arc::new(move |cmd: &str| {
+        if !mode.load(Ordering::Relaxed)
+            || crate::config::ohne_rueckfrage(cmd, |p| allow.contains(p))
         {
-            geladen.messages.insert(0, sys);
+            return true;
         }
-    }
-    let n = geladen.messages.len();
-    agent.adopt_history(geladen);
-    (
-        format!("Sitzung geladen: {pfad} ({n} Nachrichten)"),
-        Color::DarkGray,
-    )
-}
-
-/// Rückgabe von [`build_agent`] — eigener Alias, weil das Tupel sonst clippys
-/// `type_complexity`-Lint auslöst.
-type BuiltAgent = (
-    Agent,
-    String,
-    ToolRegistry,
-    Vec<(String, Color)>,
-    Option<crate::CodingTools>,
-    Arc<crate::SwitchLlm>,
-);
-
-/// Baut den Agenten: voller Coding-Agent (echter LLM) oder schlanker Demo-Agent.
-fn build_agent(
-    cfg: &TuiConfig,
-    approval_mode: Arc<AtomicBool>,
-    req_tx: Sender<ApprovalReq>,
-    hub: Arc<McpHub>,
-) -> BuiltAgent {
-    let mut notes: Vec<(String, Color)> = Vec::new();
-    let benannt = !cfg.force_demo && crate::demo::NAMED_PROVIDERS.contains(&cfg.provider.as_str());
-    let gebaut = benannt
-        .then(|| crate::demo::build_llm_provider(&cfg.provider, None, None))
-        .and_then(|r| {
-            r.map_err(|e| {
-                notes.push((
-                    format!(
-                        "Anbieter »{}« ist nicht eingerichtet ({e}) — weiter mit der \
-                         automatischen Auswahl.",
-                        cfg.provider
-                    ),
-                    Color::Yellow,
-                ))
-            })
-            .ok()
-        });
-    let (llm, label) = gebaut.unwrap_or_else(|| build_llm(cfg.force_demo));
-    // Die Hülle statt des LLM selbst weiterreichen: `/model` tauscht darin
-    // das Ziel, und Sub-Agenten, Schwarm und Verdichtung folgen mit.
-    let model = Arc::new(crate::SwitchLlm::new(llm, label.clone()));
-    let llm: Arc<dyn crate::Llm> = model.clone();
-
-    if cfg.dry_run {
-        notes.push((crate::app::DRY_RUN_NOTICE.to_string(), Color::Yellow));
-    }
-    if label.starts_with("demo") {
-        let mut agent = Agent::builder(llm.clone())
-            .tools(demo_tools())
-            .strategy(cfg.strategy)
-            .max_steps(cfg.max_steps)
-            .build();
-        let hooks = crate::WorkspaceHooks::from_env(&cfg.workspace);
-        agent.hooks = (!hooks.is_empty()).then_some(hooks);
-        let mut mcp_base = crate::app::attach_mcp_tools(&mut agent, &hub, cfg.dry_run);
-        notes.extend(attach_ctx_notes(
-            &mut agent,
-            &mut mcp_base,
-            cfg,
-            llm,
-            &label,
-        ));
-        return (agent, label, mcp_base, notes, None, model);
-    }
-
-    let approve: ApproveFn = {
-        let mode = approval_mode;
-        let allow = crate::config::allow_liste();
-        Arc::new(move |cmd: &str| {
-            if !mode.load(Ordering::Relaxed) {
-                return true;
-            }
-            if crate::config::ohne_rueckfrage(cmd, |p| allow.contains(p)) {
-                return true;
-            }
-            let (resp_tx, resp_rx) = mpsc::channel();
-            if req_tx.send((cmd.to_string(), resp_tx)).is_err() {
-                return false;
-            }
-            resp_rx.recv().unwrap_or(false)
-        })
-    };
-
-    let (mut agent, _plan, _skills, _roles, mut mcp_base, coding) =
-        build_coding_agent(llm.clone(), &coding_config(cfg), approve, hub);
-    agent.turn_context = Some(crate::add_dir_turn_context(
-        coding.clone(),
-        cfg.turn_context.clone(),
-    ));
-    notes.extend(attach_ctx_notes(
-        &mut agent,
-        &mut mcp_base,
-        cfg,
-        llm,
-        &label,
-    ));
-    for dir in &cfg.add_dirs {
-        if let Err(e) = coding.add_dir(dir) {
-            notes.push((format!("--add-dir: {e} — übersprungen"), Color::Yellow));
+        let (resp_tx, resp_rx) = mpsc::channel();
+        if req_tx.send((cmd.to_string(), resp_tx)).is_err() {
+            return false;
         }
-    }
-    if let (Some(dir), Some(session)) = (&cfg.undo_dir, &cfg.session) {
-        match coding.persist_checkpoints(dir, std::path::Path::new(session)) {
-            Ok(warnings) => {
-                notes.extend(warnings.into_iter().map(|w| (w, Color::Yellow)));
-                let n = coding.checkpoint_count();
-                if n > 0 {
-                    notes.push((
-                        format!("/undo: {n} change(s) restored from an earlier run"),
-                        Color::DarkGray,
-                    ));
-                }
-            }
-            Err(e) => notes.push((
-                format!("persist_undo: {e} — /undo stays in memory"),
-                Color::Yellow,
-            )),
-        }
-    }
-    #[cfg(feature = "ctxman")]
-    if let (Some(listener), Some(context)) = (&cfg.fact_listener, &agent.context) {
-        context.set_fact_listener(listener.clone());
-    }
-    (agent, label, mcp_base, notes, Some(coding), model)
-}
-
-/// `--tools`: wie im CLI nur die genannten Werkzeuge — im Agenten, in der
-/// Basis und im Hub, weil das MCP-Panel aus der MCP-freien Basis plus den
-/// aktiven Servern neu verdrahtet; ohne den Filter im Hub kämen die MCP-Tools
-/// beim ersten Umschalten alle zurück. Liefert eine Notiz für unbekannte Namen.
-fn restrict_tools(
-    agent: &mut Agent,
-    mcp_base: &mut ToolRegistry,
-    hub: &McpHub,
-    auswahl: &str,
-) -> Option<(String, Color)> {
-    let keep = if auswahl.trim().eq_ignore_ascii_case("none") {
-        Vec::new()
-    } else {
-        crate::parse_tools_field(Some(auswahl)).unwrap_or_default()
-    };
-    let vorhanden = agent.tools.names();
-    let unbekannt: Vec<&str> = keep
-        .iter()
-        .filter(|n| !vorhanden.contains(n))
-        .map(String::as_str)
-        .collect();
-    let notiz = (!unbekannt.is_empty()).then(|| {
-        (
-            format!("--tools: unbekannt und ignoriert: {}", unbekannt.join(", ")),
-            Color::Yellow,
-        )
-    });
-    let behalten = move |n: &str| keep.iter().any(|k| k == n);
-    agent.tools.retain(&behalten);
-    mcp_base.retain(&behalten);
-    hub.retain_tools(behalten);
-    notiz
-}
-
-/// Die Konfiguration des Coding-Agenten aus der des TUI. Eigene Funktion,
-/// damit sie ohne Terminal und ohne echtes LLM prüfbar ist.
-fn coding_config(cfg: &TuiConfig) -> CodingAgentConfig<'_> {
-    CodingAgentConfig {
-        workspace: &cfg.workspace,
-        strategy: cfg.strategy,
-        max_steps: cfg.max_steps,
-        skills: cfg.skills.as_deref(),
-        agents: cfg.agents.as_deref(),
-        agents_only: cfg.agents_only,
-        protect_paths: &cfg.protect_paths,
-        allow_read: &cfg.allow_read,
-        memory: cfg.memory.as_deref(),
-        subagents: cfg.subagents,
-        system: cfg.system.as_deref(),
-        tool_system: cfg.tool_system.as_deref(),
-        verify: cfg.verify,
-        shell_timeout: cfg.shell_timeout,
-        dry_run: cfg.dry_run,
-        extra_tools: cfg.extra_tools.clone(),
-        helper_ctx_budget: cfg.helper_ctx_budget,
-        project_instructions: cfg.project_instructions,
-    }
-}
-
-#[cfg(feature = "ctxman")]
-fn attach_ctx_notes(
-    agent: &mut Agent,
-    mcp_base: &mut ToolRegistry,
-    cfg: &TuiConfig,
-    llm: Arc<dyn crate::Llm>,
-    model_label: &str,
-) -> Vec<(String, Color)> {
-    let Some(dir) = cfg.ctx.as_deref() else {
-        if cfg.ctx_ephemeral {
-            if let Err(e) = crate::attach_ephemeral_context(agent, mcp_base, cfg.ctx_budget, llm) {
-                return vec![(
-                    format!("Kontext-Management nicht aktiv: {e}"),
-                    Color::Yellow,
-                )];
-            }
-        }
-        return Vec::new();
-    };
-    let mut notes: Vec<(String, Color)> = Vec::new();
-    let mut mc = crate::ManagedContextConfig::new(dir);
-    mc.budget_tokens = cfg.ctx_budget;
-    if let Some(mem) = cfg.memory.as_deref() {
-        mc.facts_path = Some(std::path::PathBuf::from(mem));
-    }
-    if let Some(path) = cfg.ctx_policy.as_deref() {
-        match std::fs::read_to_string(path)
-            .map_err(|e| e.to_string())
-            .and_then(|s| serde_json::from_str::<Value>(&s).map_err(|e| e.to_string()))
-        {
-            Ok(overlay) => mc.policy_overlay = Some(overlay),
-            Err(e) => {
-                notes.push((
-                    format!("--ctx-policy {path}: {e} — ctxman NICHT aktiviert."),
-                    Color::Red,
-                ));
-                return notes;
-            }
-        }
-    }
-    match cfg.ctx_compaction_model.as_deref() {
-        Some(name) => match crate::app::compaction_llm_for_provider(name, &cfg.provider) {
-            Ok(cllm) => {
-                mc.compaction_llm = Some(cllm);
-                mc.compaction_model_label = Some(name.to_string());
-            }
-            Err(e) => notes.push((
-                format!(
-                    "--ctx-compaction-model {name}: {e} — Compaction läuft über das Agent-LLM."
-                ),
-                Color::Yellow,
-            )),
-        },
-        None => mc.compaction_model_label = Some(model_label.to_string()),
-    }
-    match crate::app::attach_managed_context(agent, mcp_base, mc, llm) {
-        Ok(info) => {
-            notes.push((
-                format!(
-                    "ctxman: Kontext-Management aktiv ({dir}, Budget {}, Tokenizer {}) — \
-                     /context zeigt die Segment-Statistik.",
-                    cfg.ctx_budget, info.tokenizer
-                ),
-                Color::Magenta,
-            ));
-            if info.resumed {
-                notes.push((
-                    "ctxman: Session aus Snapshot fortgesetzt — die eingefrorene Policy gilt; \
-                     --ctx-policy/--ctx-budget wirken erst auf eine neue Session."
-                        .to_string(),
-                    Color::Yellow,
-                ));
-            }
-        }
-        Err(e) => notes.push((format!("ctxman nicht aktiviert: {e}"), Color::Red)),
-    }
-    notes
-}
-
-#[cfg(not(feature = "ctxman"))]
-fn attach_ctx_notes(
-    _agent: &mut Agent,
-    _mcp_base: &mut ToolRegistry,
-    cfg: &TuiConfig,
-    _llm: Arc<dyn crate::Llm>,
-    _model_label: &str,
-) -> Vec<(String, Color)> {
-    if cfg.ctx.is_some() {
-        vec![(
-            "--ctx ignoriert — Binary ohne Feature `ctxman` gebaut \
-             (cargo build --features \"tui ctxman\")."
-                .to_string(),
-            Color::Yellow,
-        )]
-    } else {
-        Vec::new()
-    }
+        resp_rx.recv().unwrap_or(false)
+    })
 }
 
 // ------------------------------------------------------------------------- App
@@ -696,15 +255,19 @@ struct McpRetryRunning {
     done: Receiver<Result<Vec<crate::McpRetry>, String>>,
 }
 
-pub(crate) struct Startup {
-    agent: Agent,
-    model_label: String,
-    /// Die LLM-Hülle des Agenten für `/model` (`None` nur in Tests).
-    model: Option<Arc<crate::SwitchLlm>>,
-    hub: Arc<McpHub>,
-    mcp_base: ToolRegistry,
-    notes: Vec<(String, Color)>,
-    coding: Option<crate::CodingTools>,
+/// The finished agent with its companions, as [`run`] gets it from its caller.
+pub struct Startup {
+    pub agent: Agent,
+    pub model_label: String,
+    /// The switch around the agent's LLM for `/model` (`None` only in tests).
+    pub model: Option<Arc<crate::SwitchLlm>>,
+    pub hub: Arc<McpHub>,
+    /// Registry without MCP tools, the base for switching servers.
+    pub mcp_base: ToolRegistry,
+    /// Messages of the build, shown at the start.
+    pub notes: Vec<SlashLine>,
+    /// The file tools hold the `/undo` stack; `None` in demo mode.
+    pub coding: Option<crate::CodingTools>,
 }
 
 struct OffenerAufruf {
@@ -992,12 +555,7 @@ impl App {
                 self.theme.violet,
             ));
         }
-        for w in &self.hub.shadow_warnings.clone() {
-            self.push(note_line(w, self.theme.warning));
-        }
-        for (msg, color) in start.notes {
-            self.push(note_line(&msg, color));
-        }
+        self.push_slash_lines(start.notes);
         self.start_queued();
     }
 
@@ -2443,61 +2001,52 @@ impl App {
         }
     }
 
-    fn handle_mode(&mut self, rest: &[&str]) {
-        if let Some(arg) = rest.first() {
-            if let Some(m) = crate::SessionMode::parse(arg) {
-                self.set_mode(m);
-                self.set_toast(m.describe());
-                self.push(note_line(m.describe(), self.theme.warning));
-            } else {
-                self.push(note_line(
-                    &format!("Unbekannter Modus '{arg}' (erlaubt: nachfragen | auto | plan)"),
-                    self.theme.warning,
-                ));
-            }
-        } else {
-            self.push(note_line(
-                &format!("{}  (Shift+Tab schaltet weiter)", self.mode().describe()),
-                self.theme.accent,
-            ));
+    fn push_slash(&mut self, (tone, text): SlashLine) {
+        let t = self.theme;
+        let color = match tone {
+            Tone::Heading => t.accent,
+            Tone::Info => t.cyan,
+            Tone::Muted => t.muted,
+            Tone::Success => t.success,
+            Tone::Warning => t.warning,
+            Tone::Error => t.error,
+        };
+        self.push(note_line(&text, color));
+    }
+
+    fn push_slash_lines(&mut self, lines: Vec<SlashLine>) {
+        for line in lines {
+            self.push_slash(line);
         }
     }
 
-    /// `/model` zeigt das aktive Modell und die Auswahl aus `config.json`;
-    /// `/model NAME` wechselt — auch während ein Lauf arbeitet, dann ab
-    /// dessen nächstem Modell-Aufruf.
+    fn handle_mode(&mut self, rest: &[&str]) {
+        let (switched, line) = crate::slash::mode(self.mode(), rest);
+        self.push_slash(line);
+        if let Some(mode) = switched {
+            self.set_mode(mode);
+            self.set_toast(mode.describe());
+        } else if rest.is_empty() {
+            self.push(note_line("Shift+Tab switches it too.", self.theme.muted));
+        }
+    }
+
+    /// `/model`, see [`crate::slash::model`]. During a run a switch counts from
+    /// its next model call on.
     fn handle_model(&mut self, rest: &[&str]) {
-        let models = crate::configured_models();
-        let Some(name) = rest.first() else {
-            let auswahl = if models.is_empty() {
-                "keine Auswahl (config.json nennt unter \"models\" keine Modelle)".to_string()
-            } else {
-                let namen: Vec<String> = models
-                    .iter()
-                    .map(|m| format!("{} ({}:{})", m.name, m.provider, m.model))
-                    .collect();
-                format!("{} — Wechsel per /model <name>", namen.join(" · "))
-            };
+        let Some(model) = self.model.clone() else {
             self.push(note_line(
-                &format!("Modell: {} — {auswahl}", self.model_label),
-                self.theme.accent,
+                "The agent is still starting.",
+                self.theme.warning,
             ));
             return;
         };
-        let Some(model) = self.model.clone() else {
-            self.push(note_line("Der Agent startet noch.", self.theme.warning));
-            return;
-        };
-        match crate::demo::switch_model(&model, &models, name, None) {
-            Ok(label) => {
-                self.set_toast(format!("Modell: {label}"));
-                self.push(note_line(
-                    &format!("Modell gewechselt auf: {label}"),
-                    self.theme.accent,
-                ));
-                self.model_label = label;
-            }
-            Err(e) => self.push(note_line(&e, self.theme.warning)),
+        let models = crate::configured_models();
+        let (switched, lines) = crate::slash::model(&model, &models, rest, None);
+        self.push_slash_lines(lines);
+        if let Some(label) = switched {
+            self.set_toast(format!("Model: {label}"));
+            self.model_label = label;
         }
     }
 
@@ -2579,165 +2128,48 @@ impl App {
     }
 
     fn handle_workspace(&mut self, kopf: &str, rest: &[&str]) {
-        let Some(coding) = self.coding.clone() else {
-            self.push(note_line(
-                "Noch keine Datei-Werkzeuge (Start läuft oder Demo-Modus).",
-                self.theme.warning,
-            ));
-            return;
-        };
-        let config_dir = crate::config::config_dir();
-        let ergebnis = if kopf == "add-dir" {
-            crate::workspaces::add_dir_command(
-                rest,
-                &coding,
-                self.workspace_name.as_deref(),
-                config_dir.as_deref(),
-            )
-        } else {
-            crate::workspaces::workspace_command(
-                rest,
-                &coding,
-                &mut self.workspace_name,
-                config_dir.as_deref(),
-            )
-        };
-        match ergebnis {
-            Ok(zeilen) => {
-                for zeile in zeilen {
-                    let farbe = if zeile.starts_with('✓') {
-                        self.theme.success
-                    } else {
-                        self.theme.cyan
-                    };
-                    self.push(note_line(&zeile, farbe));
-                }
-            }
-            Err(e) => self.push(note_line(&e, self.theme.warning)),
-        }
+        let lines =
+            crate::slash::workspace(kopf, rest, self.coding.as_ref(), &mut self.workspace_name);
+        self.push_slash_lines(lines);
     }
 
     fn handle_compact(&mut self, rest: &[&str]) {
         let Some(agent) = self.agent.as_mut() else {
-            self.push(note_line("Der Agent arbeitet gerade.", self.theme.warning));
+            self.push(note_line("The agent is working.", self.theme.warning));
             return;
         };
-        let hinweis = rest.join(" ");
-        let hinweis_verpufft = !hinweis.is_empty() && agent.context_managed();
-        let vorher = context_report(agent).total;
-        let bewegt = agent.compact_now(Some(hinweis.as_str()));
-        let nachher = self.agent.as_ref().map(|a| context_report(a).total);
+        let lines = crate::slash::compact(agent, rest);
         self.refresh_ctx_usage();
-        if hinweis_verpufft {
-            self.push(note_line(
-                "Hinweis ohne Wirkung: mit --ctx verdichtet ctxman, dessen \
-                 Compaction nimmt keinen Hinweis entgegen.",
-                self.theme.warning,
-            ));
-        }
-        let (text, farbe) = match (bewegt, nachher) {
-            (true, Some(n)) => (
-                format!("Kontext kompaktiert (~{vorher} → ~{n} Tokens)"),
-                self.theme.success,
-            ),
-            _ => (
-                "Nichts zu kompaktieren — der Verlauf ist noch kurz.".to_string(),
-                self.theme.muted,
-            ),
-        };
-        self.push(note_line(&text, farbe));
+        self.push_slash_lines(lines);
     }
 
     fn handle_export(&mut self, rest: &[&str]) {
-        let als_json = rest.contains(&"--json");
-        let ziel = rest.iter().find(|a| !a.starts_with("--")).copied();
         let Some(agent) = self.agent.as_ref() else {
-            self.push(note_line("Der Agent arbeitet gerade.", self.theme.warning));
+            self.push(note_line("The agent is working.", self.theme.warning));
             return;
         };
-        let Some(pfad) = ziel else {
-            if als_json {
-                self.push(note_line(
-                    "Für JSON braucht es eine Datei: /export <datei> --json",
-                    self.theme.warning,
-                ));
-                return;
-            }
-            let md = agent.memory.to_markdown(false);
+        let (preview, line) = crate::slash::export(&agent.memory, rest);
+        if let Some(md) = preview {
             self.push_lines(render_markdown_block(&md, &self.theme));
-            self.push(note_line(
-                "Gekürzte Ansicht — /export <datei> schreibt den vollen Verlauf.",
-                self.theme.muted,
-            ));
-            return;
-        };
-        let res = if als_json {
-            agent.memory.save(pfad)
-        } else {
-            std::fs::write(pfad, agent.memory.to_markdown(true)).map_err(|e| e.to_string())
-        };
-        let (text, farbe) = match res {
-            Ok(()) => (format!("Verlauf geschrieben: {pfad}"), self.theme.success),
-            Err(e) => (format!("Export fehlgeschlagen: {e}"), self.theme.error),
-        };
-        self.push(note_line(&text, farbe));
+        }
+        self.push_slash(line);
     }
 
-    /// `/undo` takes back the file changes of the file tools, newest first.
-    /// Shell side effects are not tracked and not claimed.
     fn handle_undo(&mut self, rest: &[&str]) {
-        let t = self.theme;
         // A running turn may write a file right now; undoing under its feet
         // would race with it.
         if self.is_busy() {
             self.push(note_line(
                 "A run is in progress — /undo works between turns.",
-                t.warning,
+                self.theme.warning,
             ));
             return;
         }
-        let Some(coding) = self.coding.clone() else {
-            self.push(note_line(
-                "No file tools in this session — nothing to undo.",
-                t.muted,
-            ));
-            return;
-        };
-        if coding.checkpoint_count() == 0 {
-            self.push(note_line("No file change to undo.", t.muted));
-            return;
-        }
-        match rest {
-            ["all" | "alle"] => {
-                for msg in coding.undo_all() {
-                    self.push(note_line(&msg, t.text));
-                }
-            }
-            ["list" | "liste"] => {
-                self.push(note_line("Can be undone (newest first):", t.accent));
-                for path in coding.checkpoint_paths() {
-                    self.push(note_line(&format!("  {path}"), t.cyan));
-                }
-            }
-            [] => {
-                if let Some(msg) = coding.undo_last() {
-                    self.push(note_line(&msg, t.text));
-                }
-                let left = coding.checkpoint_count();
-                if left > 0 {
-                    self.push(note_line(
-                        &format!("{left} more change(s) can be undone (/undo all)"),
-                        t.muted,
-                    ));
-                }
-            }
-            _ => self.push(note_line("Usage: /undo [all|list]", t.warning)),
-        }
+        self.push_slash_lines(crate::slash::undo(self.coding.as_ref(), rest));
     }
 
-    /// `/rewind` and `/fork`: go back in the conversation. Without argument
-    /// both list the turns; `<n>` cuts the history before turn n. The
-    /// scrollback above stays visible, only the model's context shrinks.
+    /// `/rewind` and `/fork`, see [`crate::slash::rewind`]. The scrollback above
+    /// stays visible, only the model's context shrinks.
     fn handle_rewind(&mut self, kopf: &str, rest: &[&str]) {
         let t = self.theme;
         if self.is_busy() {
@@ -2751,72 +2183,24 @@ impl App {
             self.push(note_line("The agent is not ready yet.", t.warning));
             return;
         };
-        let Some(arg) = rest.first() else {
-            let texts: Vec<String> = agent
-                .memory
-                .turn_starts()
-                .iter()
-                .map(|&i| crate::memory::content(&agent.memory.messages[i]).to_string())
-                .collect();
-            if texts.is_empty() {
-                self.push(note_line("(no turns in the history yet)", t.muted));
-            } else {
+        match crate::slash::rewind(agent, kopf, rest) {
+            Rewind::Turns(texts) => {
                 self.push_lines(turn_lines(&texts, &t));
                 self.push(note_line(
                     &format!("/{kopf} <n> goes back to before turn n"),
                     t.muted,
                 ));
             }
-            return;
-        };
-        if kopf == "rewind" && rest.len() > 1 {
-            self.push(note_line("Usage: /rewind [<turn-number>]", t.warning));
-            return;
-        }
-        let Ok(turn) = arg.parse::<usize>() else {
-            self.push(note_line(
-                &format!("Usage: /{kopf} [<turn-number>]"),
-                t.warning,
-            ));
-            return;
-        };
-        let fork_to = (kopf == "fork").then(|| match rest.get(1) {
-            Some(_) => rest[1..].join(" "),
-            None => crate::free_fork_path(turn),
-        });
-        let outcome = rewind_agent(agent, turn, fork_to.as_deref());
-        match outcome {
-            Ok(done) => {
+            Rewind::Refused(line) => self.push_slash(line),
+            Rewind::Done(lines) => {
                 // Never execute a plan from the discarded branch.
                 self.pending_plan = None;
                 self.planning_task = None;
                 self.plan_schritte.clear();
-                if let Some(path) = &done.saved_to {
-                    self.push(note_line(
-                        &format!("✓ Previous branch saved: {path}"),
-                        t.success,
-                    ));
-                }
-                self.push(note_line(
-                    &format!(
-                        "✓ Back before turn {turn} ({} messages dropped, {} left)",
-                        done.removed, done.left
-                    ),
-                    t.success,
-                ));
-                if done.context_rebuild_failed {
-                    self.push(note_line(
-                        "The history is cut, but the managed context could not be rebuilt. \
-                         /fork saved the old branch; otherwise restart with --no-ctx.",
-                        t.warning,
-                    ));
-                }
+                self.push_slash_lines(lines);
                 self.refresh_ctx_usage();
-                // Write the shortened history now, else the next start would
-                // load the old one again.
                 self.save_session();
             }
-            Err(msg) => self.push(note_line(&msg, t.warning)),
         }
     }
 
@@ -2864,21 +2248,7 @@ impl App {
     }
 
     fn handle_init(&mut self) {
-        let t = self.theme;
-        match crate::init_project_instructions(&self.workspace_dir) {
-            Ok(crate::InitOutcome::Created(path)) => self.push(note_line(
-                &format!("✓ {} created — fill it in and restart.", path.display()),
-                t.success,
-            )),
-            Ok(crate::InitOutcome::Exists(path)) => self.push(note_line(
-                &format!("{} already exists — nothing changed.", path.display()),
-                t.warning,
-            )),
-            Err(e) => self.push(note_line(
-                &format!("Creating the file failed: {e}"),
-                t.error,
-            )),
-        }
+        self.push_slash(crate::slash::init(&self.workspace_dir));
     }
 
     fn show_context(&mut self, rest: &[&str]) {
@@ -3363,58 +2733,6 @@ pub(crate) fn fmt_dauer(seit: Instant) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
-/// What a successful `/rewind` or `/fork` did, for display.
-struct RewindDone {
-    saved_to: Option<String>,
-    removed: usize,
-    left: usize,
-    context_rebuild_failed: bool,
-}
-
-/// Cuts `agent` back to before `turn` (1-based); with `fork_to` the old branch
-/// is saved to that file first. Check first, write second: the branch file is
-/// only written when the cut will succeed, else a file would stay behind for a
-/// rewind that never happened. `Err` is a message for the user.
-fn rewind_agent(
-    agent: &mut Agent,
-    turn: usize,
-    fork_to: Option<&str>,
-) -> Result<RewindDone, String> {
-    if turn == 0 || turn > agent.memory.turn_starts().len() {
-        return Err(format!(
-            "Turn {turn} does not exist — /rewind lists the turns."
-        ));
-    }
-    let saved_to = match fork_to {
-        Some(path) => {
-            if std::path::Path::new(path).exists() {
-                return Err(format!(
-                    "{path} already exists — not overwriting an earlier branch, nothing changed."
-                ));
-            }
-            agent
-                .memory
-                .save(path)
-                .map_err(|e| format!("Saving the branch failed, nothing changed: {e}"))?;
-            Some(path.to_string())
-        }
-        None => None,
-    };
-    let before = agent.memory.messages.len();
-    let context_rebuild_failed = match agent.rewind_to_turn(turn) {
-        crate::RewindOutcome::Done(_) => false,
-        crate::RewindOutcome::ContextManaged => true,
-        crate::RewindOutcome::NoSuchTurn => return Err("Rewind not executed.".to_string()),
-    };
-    let left = agent.memory.messages.len();
-    Ok(RewindDone {
-        saved_to,
-        removed: before - left,
-        left,
-        context_rebuild_failed,
-    })
-}
-
 /// Bewegt eine Panel-Auswahl um `delta` (±1), begrenzt auf `[0, len-1]`.
 fn mcp_move_sel(sel: usize, len: usize, delta: i32) -> usize {
     if len == 0 {
@@ -3761,179 +3079,26 @@ mod tests {
         assert_eq!(mem.messages[0]["content"], "Testsystem");
     }
 
-    /// Baut den Coding-Agenten genau so, wie es das TUI tut — mit einem
-    /// Skript-LLM statt des echten Anbieters.
-    fn tui_coding_agent(cfg: &TuiConfig) -> (Agent, ToolRegistry) {
-        let llm = Arc::new(crate::testing::FakeLlm::new(vec![]));
-        let approve: ApproveFn = Arc::new(|_| true);
-        let (agent, _, _, _, mcp_base, _) =
-            build_coding_agent(llm, &coding_config(cfg), approve, Arc::new(McpHub::empty()));
-        (agent, mcp_base)
-    }
-
-    fn tui_test_workspace(name: &str) -> std::path::PathBuf {
-        let dir = std::env::temp_dir().join(format!("agentkit_tui_{name}_{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        dir
-    }
-
     #[test]
-    fn demo_tui_reports_dry_run_and_keeps_it_on_rewire() {
-        for dry_run in [false, true] {
-            let cfg = TuiConfig {
-                force_demo: true,
-                dry_run,
-                ..TuiConfig::default()
-            };
-            let hub = Arc::new(McpHub::empty());
-            let mode = Arc::new(AtomicBool::new(true));
-            let (mut agent, _, mut base, notes, _, _) =
-                build_agent(&cfg, mode, mpsc::channel().0, hub.clone());
-            let announced = notes.iter().any(|(s, _)| s == crate::app::DRY_RUN_NOTICE);
-            assert_eq!(announced, dry_run);
-            base.add("write_note", "", Value::Null, |_| Ok("ran".into()));
-            hub.rewire(&mut agent, &base);
-            let result = agent.tools.call("write_note", Value::Null).unwrap();
-            assert_eq!(result.starts_with("[dry-run]"), dry_run);
-        }
-    }
-
-    #[test]
-    fn tui_reicht_dry_run_verify_und_shell_timeout_durch() {
-        let dir = tui_test_workspace("dryrun");
-        let cfg = TuiConfig {
-            workspace: dir.to_str().unwrap().to_string(),
-            subagents: false,
-            project_instructions: false,
-            dry_run: true,
-            verify: true,
-            shell_timeout: 900,
-            helper_ctx_budget: Some(12_000),
-            ..TuiConfig::default()
+    fn shell_approval_asks_the_ui_only_in_ask_mode() {
+        let mode = Arc::new(AtomicBool::new(true));
+        let (tx, rx) = mpsc::channel::<ApprovalReq>();
+        let approve = approve_in_ui(mode.clone(), tx);
+        let worker = {
+            let approve = approve.clone();
+            thread::spawn(move || approve("rm -r somewhere"))
         };
+        let (cmd, answer) = rx.recv().unwrap();
+        assert_eq!(cmd, "rm -r somewhere");
+        answer.send(false).unwrap();
+        assert!(!worker.join().unwrap());
 
-        let acfg = coding_config(&cfg);
-        assert!(acfg.dry_run && acfg.verify);
-        assert_eq!(acfg.shell_timeout, 900);
-        assert_eq!(acfg.helper_ctx_budget, Some(12_000));
-
-        let (agent, mcp_base) = tui_coding_agent(&cfg);
-        assert!(agent.verify_before_final);
-        let args = serde_json::json!({"path": "neu.txt", "content": "hallo"});
-        let antwort = agent.tools.call("write_file", args.clone()).unwrap();
-        assert!(antwort.starts_with("[dry-run]"), "{antwort}");
-        // Auch die Basis, aus der das MCP-Panel neu verdrahtet, bleibt gesperrt.
-        let antwort = mcp_base.call("write_file", args).unwrap();
-        assert!(antwort.starts_with("[dry-run]"), "{antwort}");
-        assert!(!dir.join("neu.txt").exists());
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn tui_tools_auswahl_entfernt_schreibende_werkzeuge() {
-        let dir = tui_test_workspace("tools");
-        let cfg = TuiConfig {
-            workspace: dir.to_str().unwrap().to_string(),
-            subagents: false,
-            project_instructions: false,
-            ..TuiConfig::default()
-        };
-        let (mut agent, mut mcp_base) = tui_coding_agent(&cfg);
-        assert!(agent.tools.has("write_file") && agent.tools.has("run_shell"));
-
-        let notiz = restrict_tools(
-            &mut agent,
-            &mut mcp_base,
-            &McpHub::empty(),
-            "read_only,gibtsnicht",
-        );
-        // `read_only` ist kein Werkzeugname, sondern die Kurzform — wie im CLI
-        // gilt das nur allein; in einer Liste ist es unbekannt.
-        assert!(notiz.is_some());
-        for reg in [&agent.tools, &mcp_base] {
-            assert!(!reg.has("write_file") && !reg.has("run_shell"));
-        }
-
-        let (mut agent, mut mcp_base) = tui_coding_agent(&cfg);
-        restrict_tools(&mut agent, &mut mcp_base, &McpHub::empty(), "read_only");
-        for reg in [&agent.tools, &mcp_base] {
-            assert!(reg.has("read_file") && !reg.has("write_file") && !reg.has("run_shell"));
-        }
-
-        let (mut agent, mut mcp_base) = tui_coding_agent(&cfg);
-        assert!(restrict_tools(&mut agent, &mut mcp_base, &McpHub::empty(), "none").is_none());
-        assert!(agent.tools.names().is_empty() && mcp_base.names().is_empty());
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    /// #148: `--tools` gilt auch nach dem Umschalten im MCP-Panel (F2). Ein
-    /// MCP-Server als `sh`-Skript, der zwei Tools anbietet, zunächst aus.
-    #[cfg(unix)]
-    #[test]
-    fn tui_tools_auswahl_gilt_nach_mcp_umschalten() {
-        let skript = r#"while IFS= read -r line; do
-  id=$(printf '%s' "$line" | sed -n 's/.*"id":\([0-9][0-9]*\).*/\1/p')
-  [ -n "$id" ] || continue
-  case "$line" in
-    *'"tools/list"'*) r='{"tools":[{"name":"a","inputSchema":{"type":"object"}},{"name":"b","inputSchema":{"type":"object"}}]}' ;;
-    *) r='{}' ;;
-  esac
-  printf '{"jsonrpc":"2.0","id":%s,"result":%s}\n' "$id" "$r"
-done"#;
-        let spec = crate::McpServerSpec {
-            name: "srv".to_string(),
-            command: "sh".to_string(),
-            args: vec!["-c".to_string(), skript.to_string()],
-            env: Vec::new(),
-            disabled: false,
-            tools: Vec::new(),
-        };
-        let hub = Arc::new(McpHub::connect(vec![spec], |_| false, true));
-        assert!(hub.servers[0].is_connected(), "{:?}", hub.servers[0].error);
-        let dir = tui_test_workspace("tools_mcp");
-        let cfg = TuiConfig {
-            workspace: dir.to_str().unwrap().to_string(),
-            subagents: false,
-            project_instructions: false,
-            ..TuiConfig::default()
-        };
-        let llm = Arc::new(crate::testing::FakeLlm::new(vec![]));
-        let approve: ApproveFn = Arc::new(|_| true);
-        let (mut agent, _, _, _, mut mcp_base, _) =
-            build_coding_agent(llm, &coding_config(&cfg), approve, hub.clone());
-
-        restrict_tools(&mut agent, &mut mcp_base, &hub, "read_file,mcp__srv__a");
-        hub.set_enabled("srv", true).unwrap();
-        hub.rewire(&mut agent, &mcp_base);
-
-        let mut namen = agent.tools.names();
-        namen.sort();
-        assert_eq!(namen, ["mcp__srv__a", "read_file"]);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn tui_laedt_sitzung_und_ergaenzt_den_system_prompt() {
-        let pfad =
-            std::env::temp_dir().join(format!("agentkit_tuiload_{}.json", std::process::id()));
-        let pfad = pfad.to_str().unwrap().to_string();
-        let mut ohne_system = crate::ShortTermMemory::new(None);
-        ohne_system.add_user("alte frage");
-        ohne_system.save(&pfad).unwrap();
-
-        let mut agent = Agent::builder(Arc::new(crate::testing::FakeLlm::new(vec![])))
-            .system("Testsystem")
-            .build();
-        let (text, _) = load_session(&mut agent, &pfad);
-
-        assert!(text.starts_with("Sitzung geladen"), "{text}");
-        assert_eq!(agent.memory.messages[0]["role"], "system");
-        assert!(agent.memory.messages[0]["content"]
-            .as_str()
-            .unwrap()
-            .contains("Testsystem"));
-        assert_eq!(agent.memory.messages[1]["content"], "alte frage");
-        std::fs::remove_file(&pfad).ok();
+        mode.store(false, Ordering::Relaxed);
+        assert!(approve("rm -r somewhere"));
+        // Without a UI the answer is no.
+        mode.store(true, Ordering::Relaxed);
+        drop(rx);
+        assert!(!approve("rm -r somewhere"));
     }
 
     #[test]
@@ -4916,7 +4081,7 @@ done"#;
                 model: None,
                 hub: Arc::new(McpHub::empty()),
                 mcp_base: ToolRegistry::new(),
-                notes: vec![("Hinweis vom Start".to_string(), Color::Magenta)],
+                notes: vec![(Tone::Info, "Hinweis vom Start".to_string())],
                 coding: None,
             })
             .unwrap();

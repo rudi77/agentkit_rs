@@ -777,18 +777,20 @@ sonst:
   `rename`, ebenso die `allow`-Liste der `config.json`), damit ein Abbruch mitten im
   Schreiben keine halbe Datei hinterlässt; `load` schließt offene Tool-Aufrufe einer
   früher kaputt gespeicherten Sitzung.
-- **TUI-Parität: Sitzung und Slash-Befehle** (`TuiConfig::session`, `App::handle_slash` in
-  `src/tui.rs`, kein Python-Pendant). Das TUI lädt und speichert `--session` wie der REPL
-  und beantwortet `/help`, `/context`, `/tools`, `/reset`, `/compact` und `/export` selbst.
-  Bewusst **nicht** der volle REPL-Satz: `/clear` und `/exit` haben Tasten, MCP hat das
-  F2-Panel, und `/rewind`/`/fork` bräuchten eine Auswahlliste, die das Transcript-Fenster
-  nicht hergibt. Unbekannte `/`-Eingaben gehen als normale Frage ans Modell statt abgewiesen
-  zu werden — im TUI ist ein `/` am Zeilenanfang oft einfach ein Pfad. Geladen wird über
-  `Agent::adopt_history`, damit ein frisches `--ctx` den Verlauf ebenfalls bekommt.
-  `--continue`/`--resume` wirken hier ebenfalls: die Auswahl läuft **vor**
-  `ratatui::init()`, solange das Terminal noch normal ist. Nur die *gewählte* Datei —
-  anders als der REPL legt das TUI ohne Flag keine Sitzung an (`chosen_session` statt
-  `resolve_session`), sonst schriebe ein kurzer Blick ins TUI stillschweigend Dateien.
+- **REPL and TUI share their slash commands** (`src/slash.rs`, no Python counterpart):
+  `/undo`, `/rewind`, `/fork`, `/compact`, `/export`, `/init`, `/mode`, `/model`, `/add-dir`
+  and `/workspace` decide and act in one place and return lines with a tone; each frontend
+  picks the colors. An unknown `/` input in the TUI goes to the model as a normal question,
+  because a `/` at the start of a line is often just a path. A session is loaded with
+  `Agent::adopt_history`, so that a fresh `--ctx` gets the history too.
+- **The TUI gets a finished agent** (`tui::run(cfg, build)`, `src/tui/mod.rs`, no Python
+  counterpart). `TuiConfig` holds only what the UI needs; `agentkit_app` builds the agent
+  exactly as for the REPL, so an option is wired once. The build runs on a background thread
+  and may not write to the terminal: its messages arrive as `Startup::notes`.
+  `--continue`/`--resume` work here too: the choice runs before `ratatui::init()`, while the
+  terminal is still normal. Only the *chosen* file counts: unlike the REPL, the TUI creates
+  no session without a flag (`chosen_session` instead of `resolve_session`), else a short
+  look into the TUI would silently write files.
 - **agentkit als MCP-Server und als ACP-Agent** (`src/mcp_server.rs`, `src/acp.rs`,
   `agentkit mcp-serve` / `agentkit acp`, kein Python-Pendant). Zwei weitere Frontends —
   wie CLI und TUI nur Konsumenten des Event-Busses, der Agent-Kern bleibt unberührt.
@@ -1059,7 +1061,7 @@ sonst:
   `native_compatible` entscheidet, ob der Anbieter das Schema selbst erzwingen darf, und
   zwar als Schnittmenge der Regeln von OpenAI (strikt) und Anthropic: lieber ein Versuch
   mehr als ein HTTP 400.
-- **Erweiterungspunkt `extra_tools`** (`CodingAgentConfig`/`TuiConfig`, `ExtraToolCtx` in
+- **Erweiterungspunkt `extra_tools`** (`CodingAgentConfig`, `ExtraToolCtx` in
   `src/app.rs`, kein Python-Pendant). Eine Closure, die beim Bau des Coding-Agenten die
   Registry und den Lauf-Kontext bekommt und eigene Tools registrieren darf. Sie existiert
   für genau einen realen Nutzer: das `swarm`-Tool aus `../agentkit_swarm`, das der

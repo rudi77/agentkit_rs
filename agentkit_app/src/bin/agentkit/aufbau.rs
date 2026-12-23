@@ -120,7 +120,7 @@ fn take_flag(argv: &mut Vec<String>, flag: &str) -> bool {
 /// Der Befehl eines Plugins sieht von den installierten Skills nur die seines
 /// Plugins: ein Befehl für Dokumente soll dem Modell keine Coding-Skills
 /// anbieten.
-pub(super) fn with_installed(args: &Args) -> (Option<String>, Option<String>) {
+fn with_installed(args: &Args) -> (Option<String>, Option<String>) {
     if args.tools.is_some() {
         return (args.skills.clone(), args.agents.clone());
     }
@@ -482,14 +482,68 @@ pub(super) fn try_build_agent(
     hub: Arc<McpHub>,
     approve: Option<ApproveFn>,
 ) -> Result<Built, String> {
+    build_agent_with(args, pal, hub, approve, None)
+}
+
+/// `extras`: the frontend tools if they exist already, `None` = make them here.
+fn build_agent_with(
+    args: &Args,
+    pal: Pal,
+    hub: Arc<McpHub>,
+    approve: Option<ApproveFn>,
+    extras: Option<agentkit_app::FrontendTools>,
+) -> Result<Built, String> {
     if args.tools_none() {
         return Ok(build_bare_agent(args, pal));
     }
-    let mut built = build_full_agent(args, pal, hub, approve)?;
+    let mut built = build_full_agent(args, pal, hub, approve, extras)?;
     if let Some(selection) = args.tools.as_deref() {
         restrict_tools(&mut built, selection);
     }
     Ok(built)
+}
+
+/// The agent for the TUI, built like for every other frontend. The terminal
+/// belongs to the TUI by now, so the messages become notes. Whatever asks a
+/// question or can end the process has to happen before: see `launch_tui`.
+#[cfg(feature = "tui")]
+pub(super) fn build_for_tui(
+    args: &Args,
+    approve: ApproveFn,
+    extras: agentkit_app::FrontendTools,
+) -> agentkit::tui::Startup {
+    use agentkit::slash::Tone;
+
+    let (built, messages) = super::terminal::collect_stderr(|| {
+        let hub = build_mcp_hub(args, true);
+        let mut built = build_agent_with(args, Pal::plain(), hub, Some(approve), Some(extras))
+            .expect("only opening the graph can fail, and it is open");
+        persist_undo(built.coding.as_ref(), args);
+        if let Some(path) = args.session.as_deref() {
+            super::sitzung::load_session(&mut built.agent, path);
+        }
+        built
+    });
+    let mut notes = Vec::new();
+    if args.dry_run {
+        notes.push((Tone::Warning, agentkit::app::DRY_RUN_NOTICE.to_string()));
+    }
+    for message in messages {
+        let warning = ["[WARN]", "[ERROR]", "✖"]
+            .iter()
+            .any(|mark| message.trim_start().starts_with(mark));
+        let tone = if warning { Tone::Warning } else { Tone::Muted };
+        notes.extend(message.lines().map(|line| (tone, line.to_string())));
+    }
+    agentkit::tui::Startup {
+        agent: built.agent,
+        model_label: built.model_label,
+        model: Some(built.model),
+        hub: built.hub,
+        mcp_base: built.mcp_base,
+        notes,
+        coding: built.coding,
+    }
 }
 
 /// Gibt eine Statusmeldung beim Bauen nur beim ERSTEN Agenten des Prozesses
@@ -595,21 +649,17 @@ fn announce_tools_once() -> bool {
     !TOOLS_GEWARNT.swap(true, Ordering::SeqCst)
 }
 
-/// The full agent (coding agent or demo) with all tools. `Err` only when the
-/// knowledge graph cannot be opened.
-fn build_full_agent(
-    args: &Args,
-    pal: Pal,
-    hub: Arc<McpHub>,
-    approve: Option<ApproveFn>,
-) -> Result<Built, String> {
-    let (model, label) = build_announced_llm(args, pal);
-    let llm: Arc<dyn Llm> = model.clone();
-    let ansagen = !MELDUNGEN_GEZEIGT.swap(true, Ordering::SeqCst);
+/// Shows which approvals and project instructions hold, once per process, and
+/// settles an unconfirmed `allow` of the project first (`interactive`: with a
+/// question on the terminal).
+pub(super) fn announce_approvals(args: &Args, pal: Pal, interactive: bool) {
+    if MELDUNGEN_GEZEIGT.swap(true, Ordering::SeqCst) {
+        return;
+    }
     // Eine stehende Freigabe muss sichtbar sein — sonst merkt niemand, dass
     // `config.json` hier schon Programme ohne Rückfrage laufen lässt.
     let erlaubt = agentkit::config::allow_liste();
-    if ansagen && !erlaubt.is_empty() {
+    if !erlaubt.is_empty() {
         eprintln!(
             "{}» Ohne Rückfrage (config.json): {}{}",
             pal.gray,
@@ -621,20 +671,12 @@ fn build_full_agent(
     // daraus gelten — eine still wirkende Datei wäre ein Rätsel bei unerwartetem
     // Verhalten, und seit der Standardname `AGENTS.md` gilt, kann sie auch aus
     // einem fremden Repo stammen.
-    if ansagen && args.project_instructions {
-        // Ein `allow` aus der Projekt-`AGENTS.md` gilt erst nach Bestätigung —
-        // VOR dem Laden geklärt, damit Startzeile und Agent dasselbe sehen. Mit
-        // `-y` ist die Frage gegenstandslos. `approve` ist nur in der
-        // interaktiven Sitzung und im One-shot am Terminal leer; alle anderen
-        // Wege (mcp-serve, acp, `-q`) können niemanden fragen.
+    if args.project_instructions {
+        // An `allow` from the project's `AGENTS.md` counts only once confirmed.
+        // Settled BEFORE it is loaded, so that this line and the agent see the
+        // same. With `-y` the question has no point.
         if !args.yes {
-            let interaktiv = approve.is_none()
-                && !ist_headless(
-                    args,
-                    std::io::stdin().is_terminal(),
-                    std::io::stdout().is_terminal(),
-                );
-            agentkit::klaere_projekt_allow(&args.workspace, interaktiv);
+            agentkit::klaere_projekt_allow(&args.workspace, interactive);
         }
         if let Some(instr) = agentkit::load_project_instructions(&args.workspace) {
             for pfad in &instr.sources {
@@ -665,6 +707,29 @@ fn build_full_agent(
             }
         }
     }
+}
+
+/// The full agent (coding agent or demo) with all tools. `Err` only when the
+/// knowledge graph cannot be opened.
+fn build_full_agent(
+    args: &Args,
+    pal: Pal,
+    hub: Arc<McpHub>,
+    approve: Option<ApproveFn>,
+    extras: Option<agentkit_app::FrontendTools>,
+) -> Result<Built, String> {
+    let (model, label) = build_announced_llm(args, pal);
+    let llm: Arc<dyn Llm> = model.clone();
+    // `approve` is empty only in the interactive session and in a one-shot run
+    // at the terminal; every other way (mcp-serve, acp, `-q`) can ask nobody.
+    let interactive = approve.is_none()
+        && !ist_headless(
+            args,
+            std::io::stdin().is_terminal(),
+            std::io::stdout().is_terminal(),
+        );
+    announce_approvals(args, pal, interactive);
+    let extras = || extras.map_or_else(|| try_frontend_tools(args), Ok);
 
     // The demo model runs offline but can still use MCP and graph tools.
     if label.starts_with("demo") {
@@ -683,7 +748,7 @@ fn build_full_agent(
         let mut agent = builder.build();
         let hooks = agentkit::WorkspaceHooks::from_env(&args.workspace);
         #[cfg(feature = "graph")]
-        if let Some(setup) = try_frontend_tools(args)?.graph {
+        if let Some(setup) = extras()?.graph {
             let before = agent.tools.names();
             let run = agent.run_handle();
             agentkit_graph::register_federated_graph_tools(&mut agent.tools, setup.federation());
@@ -723,7 +788,7 @@ fn build_full_agent(
     // Frontend-eigene Fähigkeiten: das `swarm`-Tool aus agentkit-swarm und die
     // Graph-Tools aus agentkit-graph, plus die Prompt-Zusätze, die dem Modell
     // erklären, wann sie sich lohnen.
-    let extras = try_frontend_tools(args)?;
+    let extras = extras()?;
     // Recall und Tools teilen sich DENSELBEN Store — sonst sähe der Recall
     // nicht, was die Tools in dieser Sitzung schon geschrieben haben.
     #[cfg(feature = "graph")]
@@ -971,7 +1036,7 @@ pub(super) fn resolve_graph(_args: &mut Args, _interaktiv: bool) {}
 /// #88): the entries are copies of edited files, `.env` included. Bound to the
 /// session, because only a resumed session has edits of an earlier process to
 /// undo; a run without one says so instead of silently ignoring the switch.
-pub(super) fn undo_dir(args: &Args) -> Option<PathBuf> {
+fn undo_dir(args: &Args) -> Option<PathBuf> {
     undo_dir_for(
         agentkit_app::config_bool("persist_undo") == Some(true),
         args,
@@ -991,8 +1056,8 @@ fn undo_dir_for(on: bool, args: &Args) -> Option<PathBuf> {
     agentkit::checkpoint_dir_for(Path::new(session))
 }
 
-/// Turns on the persistent `/undo` stack for the REPL (the TUI does the same
-/// in its own build step) and reports what it found on stderr.
+/// Turns on the persistent `/undo` stack of an interactive session and reports
+/// what it found on stderr.
 pub(super) fn persist_undo(coding: Option<&CodingTools>, args: &Args) {
     // Demo mode has no file tools and nothing to undo.
     let Some(coding) = coding else {
@@ -1017,7 +1082,7 @@ pub(super) fn persist_undo(coding: Option<&CodingTools>, args: &Args) {
 
 /// Wo der Zustand des Kontext-Managements dieses Laufs liegt.
 #[cfg(feature = "ctxman")]
-pub(super) enum CtxZiel {
+enum CtxZiel {
     /// Kein Kontext-Management.
     Keins,
     /// Nur für diesen Prozess — ein Lauf ohne Sitzung hat nichts fortzusetzen.
@@ -1036,7 +1101,7 @@ pub(super) enum CtxZiel {
 /// Opfer. Mit Sitzung liegt der Zustand neben ihr (und wird mit ihr
 /// fortgesetzt), ohne Sitzung lebt er nur für den Lauf.
 #[cfg(feature = "ctxman")]
-pub(super) fn ctx_ziel(args: &Args) -> CtxZiel {
+fn ctx_ziel(args: &Args) -> CtxZiel {
     if let Some(dir) = args.ctx.clone() {
         return CtxZiel::Verzeichnis {
             dir,
@@ -1079,13 +1144,13 @@ fn ctx_aktiv(_args: &Args) -> bool {
 /// sein Kontext-Management und die Helfer nicht — die Arbeit, die den
 /// Kontext wirklich aufbläht, machen aber sie. Enger als das Budget des
 /// Haupt-Agenten: ein Helfer erledigt eine abgegrenzte Aufgabe.
-pub(super) fn helper_ctx_budget(args: &Args) -> Option<u32> {
+fn helper_ctx_budget(args: &Args) -> Option<u32> {
     ctx_aktiv(args).then(|| (args.ctx_budget / 3).max(8_000))
 }
 
-/// Klinkt ctxman als Context-Manager ein (`--ctx DIR`, Feature `ctxman`) — die
-/// Logik teilt sich das CLI mit dem TUI ([`agentkit::attach_managed_context`]);
-/// hier passieren nur Config-Bau (Policy-Datei, Compaction-LLM) und stderr-Meldung.
+/// Attaches ctxman as the context manager (`--ctx DIR`, feature `ctxman`) through
+/// [`agentkit::attach_managed_context`]; only the config (policy file, compaction
+/// LLM) and the messages on stderr are made here.
 /// `label` ist das Label des Agent-LLM (ehrliches `compaction.model`-Metadatum,
 /// solange kein separates Compaction-Modell konfiguriert ist).
 #[cfg(feature = "ctxman")]
@@ -1440,5 +1505,126 @@ done"#;
         hub.rewire(&mut built.agent, &built.mcp_base);
 
         assert_eq!(built.agent.tools.names(), ["mcp__srv__a"]);
+    }
+
+    #[cfg(feature = "tui")]
+    fn tui_startup(args: &Args) -> agentkit::tui::Startup {
+        build_for_tui(args, Arc::new(|_| true), frontend_tools(args))
+    }
+
+    #[cfg(feature = "tui")]
+    fn tmp_dir(name: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!("agentkit_app_{name}_{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn demo_tui_reports_dry_run_and_keeps_it_on_rewire() {
+        for dry_run in [false, true] {
+            let mut args = Args::parse(&v(&["--demo", "--no-mcp"]));
+            args.dry_run = dry_run;
+            let mut start = tui_startup(&args);
+            let notice = agentkit::app::DRY_RUN_NOTICE;
+            assert_eq!(start.notes.iter().any(|(_, t)| t == notice), dry_run);
+            let null = serde_json::Value::Null;
+            start
+                .mcp_base
+                .add("write_note", "", null.clone(), |_| Ok("ran".into()));
+            start.hub.rewire(&mut start.agent, &start.mcp_base);
+            let result = start.agent.tools.call("write_note", null).unwrap();
+            assert_eq!(result.starts_with("[dry-run]"), dry_run);
+        }
+    }
+
+    /// The options reach the coding agent of the TUI, and a loaded session
+    /// without a system prompt gets the one of the fresh agent.
+    #[cfg(all(feature = "tui", feature = "openai"))]
+    #[test]
+    fn tui_agent_follows_the_options() {
+        let ws = tmp_dir("tui_options");
+        let session = ws.join("s.json");
+        let mut old = agentkit::ShortTermMemory::new(None);
+        old.add_user("alte frage");
+        old.save(session.to_str().unwrap()).unwrap();
+        // Only builds the client; nothing is sent.
+        let previous = std::env::var_os("OPENAI_API_KEY");
+        std::env::set_var("OPENAI_API_KEY", "test");
+        let build = |extra: &[&str]| {
+            let common = ["-w", ws.to_str().unwrap(), "--provider", "openai"];
+            let args = [&common[..], &["--no-mcp", "--no-subagents"], extra].concat();
+            tui_startup(&Args::parse(&v(&args)))
+        };
+        let full = build(&[
+            "--dry-run",
+            "--verify",
+            "--session",
+            session.to_str().unwrap(),
+        ]);
+        let read_only = build(&["--tools", "read_only,gibtsnicht"]);
+        let short_form = build(&["--tools", "read_only"]);
+        let none = build(&["--tools", "none"]);
+        match previous {
+            Some(key) => std::env::set_var("OPENAI_API_KEY", key),
+            None => std::env::remove_var("OPENAI_API_KEY"),
+        }
+
+        assert!(full.agent.verify_before_final && full.coding.is_some());
+        let call = serde_json::json!({"path": "neu.txt", "content": "hallo"});
+        // The base too, from which the MCP panel wires the tools again.
+        for tools in [&full.agent.tools, &full.mcp_base] {
+            let answer = tools.call("write_file", call.clone()).unwrap();
+            assert!(answer.starts_with("[dry-run]"), "{answer}");
+        }
+        assert!(!ws.join("neu.txt").exists());
+        let messages = &full.agent.memory.messages;
+        assert_eq!(messages[0]["role"], "system");
+        assert_eq!(messages[1]["content"], "alte frage");
+        assert!(full
+            .notes
+            .iter()
+            .any(|(_, t)| t.contains("Session geladen")));
+
+        // `read_only` is the short form only on its own; in a list it is unknown.
+        for tools in [&read_only.agent.tools, &read_only.mcp_base] {
+            assert!(!tools.has("write_file") && !tools.has("run_shell"));
+        }
+        for tools in [&short_form.agent.tools, &short_form.mcp_base] {
+            assert!(tools.has("read_file"));
+            assert!(!tools.has("write_file") && !tools.has("run_shell"));
+        }
+        assert!(none.agent.tools.names().is_empty() && none.mcp_base.names().is_empty());
+        std::fs::remove_dir_all(&ws).ok();
+    }
+
+    #[cfg(feature = "tui")]
+    #[test]
+    fn tui_shows_a_broken_mcp_config() {
+        let ws = tmp_dir("tui_mcp");
+        let config = ws.join("broken.json");
+        std::fs::write(&config, "{").unwrap();
+        let config = config.to_str().unwrap();
+        let start = tui_startup(&Args::parse(&v(&["--demo", "--mcp-config", config])));
+        let warned = start.notes.iter().any(|(tone, text)| {
+            *tone == agentkit::slash::Tone::Warning && text.contains("broken.json")
+        });
+        assert!(warned, "{:?}", start.notes);
+        std::fs::remove_dir_all(&ws).ok();
+    }
+
+    #[cfg(all(feature = "tui", feature = "graph"))]
+    #[test]
+    fn demo_tui_has_the_system_prompt_and_the_graph() {
+        let ws = tmp_dir("tui_demo_graph");
+        let mut args = Args::parse(&v(&["--demo", "--no-mcp", "--system", "Be brief."]));
+        args.graph = Some(ws.join("graph").to_str().unwrap().to_string());
+        let start = tui_startup(&args);
+        let system = start.agent.memory.messages[0]["content"].as_str().unwrap();
+        assert!(system.contains("Be brief."), "{system}");
+        assert!(start.agent.tools.has("graph_search"));
+        assert!(start.agent.turn_context.is_some());
+        std::fs::remove_dir_all(&ws).ok();
     }
 }

@@ -554,7 +554,9 @@ fn inspect_bundle_files(
             let name = name.to_string_lossy();
             if kind.is_dir() {
                 pending.push(path);
-            } else if name.starts_with("graph.lock") || name.contains(".tmp-") {
+            } else if (name.starts_with("graph.lock") && name != crate::store::OS_LOCK_FILE)
+                || name.contains(".tmp-")
+            {
                 out.push(format!(
                     "{label}: {} remains from a running or interrupted commit",
                     path.display()

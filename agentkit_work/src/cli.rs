@@ -293,9 +293,9 @@ Unterkommandos:
       'write_file', 'edit_file', 'run_shell' sowie dieselben Tools in
       Sub-Agenten/Schwarm) — die Tool-Schemas bleiben sichtbar, nur die
       Ausführung wird zu einem Hinweistext (\"[dry-run] … blockiert\").
-      --force übernimmt eine vorhandene Sperrdatei ('work.lock') gewaltsam —
-      nur sicher, wenn wirklich kein anderer 'agentkit work'-Prozess mehr auf
-      diesem Projekt läuft (z. B. nach einem harten Absturz/SIGKILL).
+      --force removes the lock of the project ('work.lock') without a check.
+      Only safe when no other 'agentkit work' process runs on it. Not needed
+      after a crash; it is for a file that an older version left behind.
       --trace DIR schreibt den kompletten Ereignisstrom des Laufs als NDJSON
       mit — die Datengrundlage für 'agentkit viz'. ACHTUNG: die Datei enthält
       Dateiinhalte, Shell-Ausgaben und Modellantworten unredigiert.
@@ -343,8 +343,8 @@ Unterkommandos:
       'approve' refuse it. While a 'work run' is alive on the project, it
       leaves a request for that run instead (file 'work.control' next to the
       journal; the lock is never broken): the run stops its attempts at
-      their next step, like Ctrl-C, and then cancels itself. It works on a
-      crashed run once its stale 'work.lock' is gone. Exit 1 for a run that
+      their next step, like Ctrl-C, and then cancels itself. It works
+      directly on a crashed run. Exit 1 for a run that
       is already completed or canceled. Git worktrees of items that were
       running stay as they are (see README).
 

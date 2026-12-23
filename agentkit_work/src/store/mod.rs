@@ -28,6 +28,8 @@ use std::io::Write as _;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex, RwLock};
 
+use agentkit::file_lock::FileLock;
+
 use crate::error::WorkError;
 use crate::event::WorkEvent;
 use crate::model::now_ms;
@@ -94,6 +96,15 @@ fn should_compact(lines: u64, journal_bytes: u64, snapshot_bytes: u64) -> bool {
 /// Prozess oder über Prozessgrenzen hinweg.
 pub const LOCK_FILE: &str = "work.lock";
 
+/// Carries the operating system lock of the writer. Beside [`LOCK_FILE`],
+/// because the locked file itself must stay (see [`agentkit::file_lock`]).
+pub const OS_LOCK_FILE: &str = "work.lock.os";
+
+/// Follows the PID in a [`LOCK_FILE`] whose writer also holds the system lock.
+/// Without it the file is from an older version (or a file system without
+/// locks), and only its existence says that the writer may be alive.
+const OS_LOCK_MARK: &str = "os-lock";
+
 struct WriteState {
     journal: Option<Journal>,
     /// The snapshot replaced by the last commit and the event it is missing.
@@ -121,53 +132,90 @@ impl WriteState {
 pub struct WorkStore {
     state: RwLock<Arc<WorkState>>,
     writer: Mutex<WriteState>,
-    /// `Some` nur bei einem über [`WorkStore::open`] geöffneten Store —
-    /// [`WorkStore::in_memory`] hat kein Verzeichnis. Trägt implizit auch,
-    /// OB dieser Store eine Sperrdatei hält: sie liegt bei `dir.join(LOCK_FILE)`,
-    /// ein eigenes `lock_path`-Feld wäre nur eine abgeleitete Kopie desselben
-    /// Pfades (siehe [`Drop for WorkStore`](#impl-Drop-for-WorkStore) und
-    /// [`WorkStore::open`], die ihn beide daraus neu bilden).
+    /// `Some` only for a store opened with [`WorkStore::open`];
+    /// [`WorkStore::in_memory`] has no directory.
     dir: Option<PathBuf>,
+    /// Held, not read: the lock on `dir`, released with the store.
+    _lock: Option<ProjectLock>,
     /// Wie viele Ereignis-Zeilen `Journal::open` beim Öffnen tatsächlich über
     /// `apply` eingespielt hat (siehe [`WorkStore::events_replayed_on_open`]).
     events_replayed_on_open: u64,
 }
 
-/// Legt (falls nötig) das Projektverzeichnis an und erwirbt exklusiv die
-/// Sperrdatei darin — `create_new` ist dabei die Atomizität selbst: das
-/// Betriebssystem lässt genau EINEN Aufrufer gewinnen, ein Exists-Check davor
-/// wäre ein klassisches TOCTOU. Kein `fs2`/`fd-lock` nötig (Guidelines §4,
-/// keine neue Dependency ohne Not) — eine `create_new`-Datei ist auf allen
-/// drei Zielplattformen (Windows/Linux/musl) exklusiv genug für dieses MVP
-/// mit genau einem Worker.
-fn acquire_lock(dir: &Path) -> Result<(), WorkError> {
-    std::fs::create_dir_all(dir).map_err(|e| WorkError::Io(format!("{}: {e}", dir.display())))?;
-    let lock_path = dir.join(LOCK_FILE);
-    let mut file = match OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&lock_path)
-    {
-        Ok(f) => f,
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
-            let holder_pid =
-                std::fs::read_to_string(&lock_path).unwrap_or_else(|_| "unbekannt".to_string());
-            return Err(WorkError::Locked(format!(
-                "Sperrdatei '{}' existiert bereits (angelegt von PID {holder_pid}) — vermutlich \
-                 arbeitet schon ein anderer 'agentkit work'-Prozess an diesem Projekt. Beende \
-                 ihn, oder entferne die Datei manuell, falls kein Prozess mehr läuft (z. B. nach \
-                 einem Absturz) — 'run'/'resume' akzeptieren dafür auch '--force'.",
-                lock_path.display()
-            )));
+/// The writer's lock on a project directory, released on `Drop`: first
+/// [`LOCK_FILE`] goes, then the system lock.
+#[derive(Debug)]
+struct ProjectLock {
+    path: PathBuf,
+    _os_lock: FileLock,
+}
+
+impl ProjectLock {
+    /// Creates the project directory if needed and takes its lock, or fails
+    /// with [`WorkError::Locked`] without waiting.
+    ///
+    /// The operating system releases its lock when the process ends, so a
+    /// [`LOCK_FILE`] left by a crash is simply replaced. A file without
+    /// [`OS_LOCK_MARK`] still locks by existence: a run of an older version
+    /// can be alive for hours, and it holds nothing else.
+    fn acquire(dir: &Path) -> Result<Self, WorkError> {
+        let io_err = |path: &Path, e| WorkError::Io(format!("{}: {e}", path.display()));
+        std::fs::create_dir_all(dir).map_err(|e| io_err(dir, e))?;
+        let path = dir.join(LOCK_FILE);
+        let os_path = dir.join(OS_LOCK_FILE);
+        let os_lock = OpenOptions::new()
+            .write(true)
+            .create(true)
+            .truncate(false)
+            .open(&os_path)
+            .map(FileLock::new)
+            .map_err(|e| io_err(&os_path, e))?;
+        // `Err` = a file system without locks: then only the file below counts.
+        let supported = match os_lock.try_lock() {
+            Ok(true) => true,
+            Ok(false) => return Err(locked(&path)),
+            Err(_) => false,
+        };
+        if supported && holder(&path).ends_with(OS_LOCK_MARK) {
+            std::fs::remove_file(&path).map_err(|e| io_err(&path, e))?;
         }
-        Err(e) => return Err(WorkError::Io(format!("{}: {e}", lock_path.display()))),
-    };
-    // Best-effort: die PID ist eine Diagnose-Hilfe für die Fehlermeldung oben,
-    // kein Teil der Sperr-Logik selbst — ein fehlgeschlagenes Schreiben macht
-    // die Sperre nicht ungültig.
-    let _ = write!(file, "{}", std::process::id());
-    let _ = file.flush();
-    Ok(())
+        // `create_new`: a writer of an older version may start at this moment.
+        let mut file = match OpenOptions::new().write(true).create_new(true).open(&path) {
+            Ok(file) => file,
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => return Err(locked(&path)),
+            Err(e) => return Err(io_err(&path, e)),
+        };
+        let mark = if supported { OS_LOCK_MARK } else { "" };
+        let written = write!(file, "{} {mark}", std::process::id());
+        let lock = ProjectLock {
+            path,
+            _os_lock: os_lock,
+        };
+        // Without the mark a crash would leave a file that blocks every run.
+        written.map_err(|e| io_err(&lock.path, e))?;
+        Ok(lock)
+    }
+}
+
+impl Drop for ProjectLock {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_file(&self.path);
+    }
+}
+
+fn holder(path: &Path) -> String {
+    std::fs::read_to_string(path).unwrap_or_default()
+}
+
+fn locked(path: &Path) -> WorkError {
+    let holder = holder(path);
+    let pid = holder.split_whitespace().next().unwrap_or("unknown");
+    WorkError::Locked(format!(
+        "'{}' is held by PID {pid}: another 'agentkit work' process is probably working on this \
+         project. End it first. Only if no such process runs any more (an older agentkit version \
+         crashed), remove the file or pass '--force' to 'run'/'resume'.",
+        path.display()
+    ))
 }
 
 impl WorkStore {
@@ -181,6 +229,7 @@ impl WorkStore {
                 spare: None,
             }),
             dir: None,
+            _lock: None,
             events_replayed_on_open: 0,
         }
     }
@@ -188,30 +237,21 @@ impl WorkStore {
     /// Öffnet das Projektverzeichnis (legt es an) und spielt `work.jsonl` ab.
     /// Ein fehlendes Journal ist ein frisches Projekt, kein Fehler.
     ///
-    /// Erwirbt zuerst exklusiv [`LOCK_FILE`] (Befund 1 des Code-Reviews) —
-    /// ein zweiter `open`-Aufruf auf demselben Verzeichnis scheitert mit
-    /// [`WorkError::Locked`], solange dieser Store (oder ein anderer Prozess)
-    /// lebt. Die Sperre wird beim `Drop` des zurückgegebenen Stores wieder
-    /// entfernt; scheitert das Öffnen NACH dem Erwerb (z. B. kaputtes
-    /// Journal), wird sie hier sofort wieder entfernt — sonst bliebe eine
-    /// Sperre für ein Projekt zurück, das nie erfolgreich offen war, und
-    /// jeder folgende Versuch schlüge mit "gesperrt" fehl statt mit dem
-    /// eigentlichen Fehler.
+    /// Takes the project lock first: a second `open` on the same directory
+    /// fails with [`WorkError::Locked`] while this store (or another process)
+    /// lives. The lock ends with the returned store, or here if opening fails.
     pub fn open(dir: impl AsRef<Path>) -> Result<Self, WorkError> {
         let dir_path = dir.as_ref().to_path_buf();
-        acquire_lock(&dir_path)?;
+        let lock = ProjectLock::acquire(&dir_path)?;
         // Holding the lock means no runner is alive: a request file is left
         // from one that was killed. Without this, `work pause`/`work cancel`
         // would take a later lock holder for a runner and leave a request
         // nobody reads (#297).
         crate::control::remove_stale(&dir_path);
-        Self::open_locked(dir_path.clone()).map_err(|e| {
-            let _ = std::fs::remove_file(dir_path.join(LOCK_FILE));
-            e
-        })
+        Self::open_locked(dir_path, lock)
     }
 
-    fn open_locked(dir_path: PathBuf) -> Result<Self, WorkError> {
+    fn open_locked(dir_path: PathBuf, lock: ProjectLock) -> Result<Self, WorkError> {
         let journal_path = dir_path.join(JOURNAL_FILE);
         let (mut journal, state, events_replayed_on_open) = Journal::open(&journal_path)?;
 
@@ -239,6 +279,7 @@ impl WorkStore {
                 spare: None,
             }),
             dir: Some(dir_path),
+            _lock: Some(lock),
             events_replayed_on_open,
         })
     }
@@ -290,35 +331,28 @@ impl WorkStore {
                 journal_path.display()
             )));
         }
-        acquire_lock(dir)?;
+        let _lock = ProjectLock::acquire(dir)?;
         // Same as `open`: holding the lock means no runner is alive, so a
         // request file is left from a killed one. Left in place, `work
         // cancel` would report success to nobody during the migration.
         crate::control::remove_stale(dir);
-        let result = journal::migrate(&journal_path);
-        let _ = std::fs::remove_file(dir.join(LOCK_FILE));
-        result
+        journal::migrate(&journal_path)
     }
 
-    /// Entfernt eine vorhandene Sperrdatei ohne sie zu prüfen — der Ausweg für
-    /// `--force` an `agentkit work run`/`resume`, wenn ein abgestürzter
-    /// Prozess (`SIGKILL`, harter Absturz) sie hinterlassen hat und nie mehr
-    /// selbst aufräumen kann. Kein Fehler, wenn keine Sperre existiert.
+    /// Removes the lock of a project without any check: `--force` of `agentkit
+    /// work run`/`resume`. No error when there is none.
     ///
-    /// Bewusst KEIN automatischer "PID lebt nicht mehr, also aufräumen"-Check:
-    /// das Betriebssystem vergibt PIDs irgendwann neu, "lebt Prozess X noch"
-    /// ist plattformübergreifend (Windows/Linux) nicht zuverlässig zu
-    /// beantworten, und ein FALSCHES "tot" würde eine Sperre entfernen, die
-    /// tatsächlich noch einen lebenden Schreiber schützt — genau der Schaden,
-    /// den die Sperre verhindern soll. Das Entfernen bleibt deshalb ein
-    /// bewusster, expliziter Schritt des Bedieners (`--force`), nie ein
-    /// automatischer.
+    /// After a crash of this version it is not needed, see [`ProjectLock`]. It
+    /// is the way out for a file an older version left behind; whether that
+    /// process is really gone is for a person to decide.
     pub fn force_unlock(dir: impl AsRef<Path>) -> std::io::Result<()> {
-        match std::fs::remove_file(dir.as_ref().join(LOCK_FILE)) {
-            Ok(()) => Ok(()),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            Err(e) => Err(e),
+        for name in [LOCK_FILE, OS_LOCK_FILE] {
+            match std::fs::remove_file(dir.as_ref().join(name)) {
+                Err(e) if e.kind() != std::io::ErrorKind::NotFound => return Err(e),
+                _ => {}
+            }
         }
+        Ok(())
     }
 
     /// Wie viele Ereignis-Zeilen dieser Store beim Öffnen tatsächlich über
@@ -486,21 +520,6 @@ impl std::fmt::Debug for WorkStore {
             .field("items", &snapshot.items.len())
             .field("dir", &self.dir)
             .finish()
-    }
-}
-
-impl Drop for WorkStore {
-    /// Gibt die Sperrdatei wieder frei, damit ein normaler (nicht
-    /// abgestürzter) Programmablauf keine Altlast hinterlässt — jeder Test,
-    /// der `WorkStore::open` auf demselben Verzeichnis mehrfach NACHEINANDER
-    /// aufruft (Neustart-Simulation), verlässt sich darauf, dass der vorherige
-    /// Store seine Sperre hier tatsächlich löst. Best-effort: ein
-    /// fehlgeschlagenes `remove_file` (Datei schon weg, Berechtigung) wird
-    /// stillschweigend ignoriert — ein `Drop` darf nicht paniken.
-    fn drop(&mut self) {
-        if let Some(dir) = &self.dir {
-            let _ = std::fs::remove_file(dir.join(LOCK_FILE));
-        }
     }
 }
 

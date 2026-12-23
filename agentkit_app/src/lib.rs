@@ -140,7 +140,7 @@ pub fn swarm_enabled(flag: Option<bool>) -> bool {
     flag.unwrap_or_else(|| config_bool("swarm") == Some(true))
 }
 
-/// Die [`ExtraTools`]-Closure für `CodingAgentConfig`/`TuiConfig`: registriert
+/// Die [`ExtraTools`]-Closure für `CodingAgentConfig`: registriert
 /// das `swarm`-Tool mit den Bausteinen des gerade gebauten Coding-Agenten.
 ///
 /// Der [`ExtraToolCtx`] liefert genau das, was der Schwarm braucht — Lauf-Kontext

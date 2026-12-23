@@ -13,7 +13,7 @@ use crate::executor::{AgentExecutor, CodingAgentExecutor};
 use crate::model::{now_ms, CompletionReason, RunId, RunStatus, WorkBudget, WorkProject};
 use crate::recovery;
 use crate::runner::{run_to_completion, RunOutcome, RunnerConfig, WorkProgress};
-use crate::store::{WorkStore, JOURNAL_FILE, LOCK_FILE, MIGRATION_BACKUP_PATTERN};
+use crate::store::{WorkStore, JOURNAL_FILE, LOCK_FILE, MIGRATION_BACKUP_PATTERN, OS_LOCK_FILE};
 
 use super::display::indented;
 use super::notice::{NoticeHooks, WorkNotices};
@@ -126,11 +126,8 @@ fn build_llm(
     })
 }
 
-/// Befund 1 des Code-Reviews: `--force` übernimmt eine zurückgebliebene
-/// `work.lock` gewaltsam — der Ausweg, wenn ein früherer Prozess durch
-/// `SIGKILL`/Absturz gestorben ist, ohne sie selbst zu entfernen. Kein
-/// automatischer Lebendigkeits-Check (siehe `WorkStore::force_unlock`):
-/// das bleibt eine bewusste, vom Bediener bestätigte Entscheidung.
+/// `--force` removes the lock of the project, whoever holds it. Only needed for
+/// a `work.lock` an older version left behind (see `WorkStore::force_unlock`).
 fn force_unlock(dir: &Path, err: &mut dyn Write) -> Result<(), ExitCode> {
     if let Err(e) = WorkStore::force_unlock(dir) {
         let _ = writeln!(err, "[FEHLER] Sperrdatei nicht entfernbar: {e}");
@@ -439,6 +436,7 @@ fn build_executor(
                 [
                     JOURNAL_FILE,
                     LOCK_FILE,
+                    OS_LOCK_FILE,
                     CONTROL_FILE,
                     MIGRATION_BACKUP_PATTERN,
                 ]

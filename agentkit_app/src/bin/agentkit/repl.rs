@@ -7,9 +7,10 @@ use std::sync::atomic::Ordering;
 use std::sync::{Arc, Mutex};
 
 use agentkit::coding::CodingTools;
+use agentkit::slash::{Rewind, SlashLine, Tone};
 use agentkit::{
-    run_strategy_from_str, Agent, AgentRole, McpHub, Plan, RewindOutcome, RunStrategy, Skills,
-    Strategy, ToolRegistry,
+    run_strategy_from_str, Agent, AgentRole, McpHub, Plan, RunStrategy, Skills, Strategy,
+    ToolRegistry,
 };
 
 use super::args::Args;
@@ -20,104 +21,18 @@ use super::sitzung::{print_sessions, save_session};
 use super::terminal::{eprintln, println};
 use super::{Pal, CURRENT_CANCEL, INT_COUNT};
 
-/// `/add-dir` und `/workspace` — die Logik liegt in [`agentkit::workspaces`]
-/// (geteilt mit dem TUI), hier werden nur die Zeilen gezeigt.
-fn handle_workspace(kopf: &str, rest: &[&str], ctx: &ReplCtx) {
-    let pal = ctx.pal;
-    let Some(coding) = ctx.coding else {
-        println!(
-            "{}Im Demo-Modus gibt es keine Datei-Werkzeuge — kein Arbeitsbereich zu verwalten.{}",
-            pal.gray, pal.reset
-        );
-        return;
-    };
-    let config_dir = agentkit::config::config_dir();
-    let mut name = ctx.ws_name.borrow_mut();
-    let ergebnis = if kopf == "add-dir" {
-        agentkit::workspaces::add_dir_command(rest, coding, name.as_deref(), config_dir.as_deref())
-    } else {
-        agentkit::workspaces::workspace_command(rest, coding, &mut name, config_dir.as_deref())
-    };
-    match ergebnis {
-        Ok(zeilen) => {
-            for zeile in zeilen {
-                let farbe = if zeile.starts_with('✓') {
-                    pal.green
-                } else {
-                    pal.cyan
-                };
-                println!("{farbe}{zeile}{}", pal.reset);
-            }
-        }
-        Err(e) => println!("{}{e}{}", pal.yellow, pal.reset),
-    }
-}
-
-/// `/undo` — die jüngste Datei-Änderung zurücknehmen.
-///
-/// `/undo` nimmt eine zurück, `/undo alle` alle. Betrifft nur Dateien: was ein
-/// `run_shell` angerichtet hat, weiß agentkit nicht und behauptet es auch nicht.
-fn handle_undo(rest: &[&str], ctx: &ReplCtx) {
-    let pal = ctx.pal;
-    let Some(coding) = ctx.coding else {
-        println!(
-            "{}Im Demo-Modus gibt es keine Datei-Werkzeuge — nichts zurückzunehmen.{}",
-            pal.gray, pal.reset
-        );
-        return;
-    };
-    if coding.checkpoint_count() == 0 {
-        println!(
-            "{}Keine Datei-Änderung zum Zurücknehmen.{}",
-            pal.gray, pal.reset
-        );
-        return;
-    }
-    // Ohne Argument die Liste zeigen, mit `alle` alles zurücknehmen, sonst eine.
-    match rest.first().copied() {
-        Some("alle") | Some("all") => {
-            for meldung in coding.undo_all() {
-                println!("{}✓ {meldung}{}", pal.green, pal.reset);
-            }
-        }
-        Some("liste") | Some("list") => {
-            println!("{}Rücknehmbar (jüngste zuerst){}", pal.bold, pal.reset);
-            for pfad in coding.checkpoint_paths() {
-                println!("  {}{pfad}{}", pal.cyan, pal.reset);
-            }
-        }
-        _ => {
-            if let Some(meldung) = coding.undo_last() {
-                println!("{}✓ {meldung}{}", pal.green, pal.reset);
-            }
-            let rest_n = coding.checkpoint_count();
-            if rest_n > 0 {
-                println!(
-                    "{}Noch {rest_n} Änderung(en) rücknehmbar (/undo alle){}",
-                    pal.gray, pal.reset
-                );
-            }
-        }
-    }
-}
-
-/// `/init` — creates a skeleton for the project instructions; an existing file
-/// is never overwritten (see [`agentkit::init_project_instructions`]).
-fn handle_init(workspace: &str, pal: Pal) {
-    match agentkit::init_project_instructions(workspace) {
-        Ok(agentkit::InitOutcome::Created(path)) => println!(
-            "{}✓ {} created — fill it in and restart.{}",
-            pal.green,
-            path.display(),
-            pal.reset
-        ),
-        Ok(agentkit::InitOutcome::Exists(path)) => println!(
-            "{}{} already exists — nothing changed.{}",
-            pal.yellow,
-            path.display(),
-            pal.reset
-        ),
-        Err(e) => println!("{}Creating the file failed: {e}{}", pal.red, pal.reset),
+/// Shows the lines of a shared slash command (see [`agentkit::slash`]).
+fn print_slash(lines: impl IntoIterator<Item = SlashLine>, pal: Pal) {
+    for (tone, text) in lines {
+        let color = match tone {
+            Tone::Heading => pal.bold,
+            Tone::Info => pal.cyan,
+            Tone::Muted => pal.gray,
+            Tone::Success => pal.green,
+            Tone::Warning => pal.yellow,
+            Tone::Error => pal.red,
+        };
+        println!("{color}{text}{}", pal.reset);
     }
 }
 
@@ -284,31 +199,12 @@ fn repl_plan_flow(
     Some((user.to_string(), ctx.run_strategy, None))
 }
 
-/// `/mode [nachfragen|auto|plan]` — ohne Wert den aktuellen Modus zeigen.
 fn handle_mode(rest: &[&str], ctx: &ReplCtx) {
-    let pal = ctx.pal;
-    match rest {
-        [] => println!(
-            "{}Modus: {}{} (nachfragen | auto | plan)",
-            pal.bold,
-            repl_mode(ctx).label(),
-            pal.reset
-        ),
-        [wert] => match agentkit::SessionMode::parse(wert) {
-            Some(mode) => {
-                set_repl_mode(ctx, mode);
-                println!("{}✓ {}{}", pal.green, mode.describe(), pal.reset);
-            }
-            None => println!(
-                "{}Unbekannter Modus '{wert}' (nachfragen | auto | plan){}",
-                pal.yellow, pal.reset
-            ),
-        },
-        _ => println!(
-            "{}Nutzung: /mode [nachfragen|auto|plan]{}",
-            pal.yellow, pal.reset
-        ),
+    let (switched, line) = agentkit::slash::mode(repl_mode(ctx), rest);
+    if let Some(mode) = switched {
+        set_repl_mode(ctx, mode);
     }
+    print_slash([line], ctx.pal);
 }
 
 enum Dispatch {
@@ -810,12 +706,25 @@ fn handle_slash(cmd: &str, agent: &mut Agent, ctx: &ReplCtx) -> bool {
             }
         },
         "export" => handle_export(&rest, agent, pal),
-        "compact" => handle_compact(&rest, agent, pal),
-        "model" => handle_model(&rest, ctx),
+        "compact" => {
+            // The summary is a model call and can take a while.
+            println!("{}Compacting …{}", pal.gray, pal.reset);
+            print_slash(agentkit::slash::compact(agent, &rest), pal);
+        }
+        "model" => {
+            let models = agentkit::configured_models();
+            let (_, lines) =
+                agentkit::slash::model(ctx.model, &models, &rest, ctx.reasoning_effort);
+            print_slash(lines, pal);
+        }
         "permissions" | "perms" => handle_permissions(&rest, ctx.perms, pal),
-        "init" => handle_init(ctx.workspace, pal),
-        "undo" => handle_undo(&rest, ctx),
-        "add-dir" | "workspace" => handle_workspace(&head, &rest, ctx),
+        "init" => print_slash([agentkit::slash::init(ctx.workspace)], pal),
+        "undo" => print_slash(agentkit::slash::undo(ctx.coding, &rest), pal),
+        "add-dir" | "workspace" => {
+            let mut name = ctx.ws_name.borrow_mut();
+            let lines = agentkit::slash::workspace(&head, &rest, ctx.coding, &mut name);
+            print_slash(lines, pal);
+        }
         "context" | "ctx" => handle_context(agent, &rest, pal),
         "rewind" | "fork" => handle_rewind(&head, &rest, agent, ctx),
         "sessions" => {
@@ -845,46 +754,12 @@ fn handle_slash(cmd: &str, agent: &mut Agent, ctx: &ReplCtx) -> bool {
     true
 }
 
-/// `/export` — den Gesprächsverlauf ausgeben oder schreiben.
-///
-/// `/export` (gekürzt ins Terminal) · `/export <datei>` (volles Markdown) ·
-/// `/export <datei> --json` (die rohen Messages, wie `--session`).
 fn handle_export(rest: &[&str], agent: &Agent, pal: Pal) {
-    let as_json = rest.contains(&"--json");
-    let path = rest.iter().find(|a| !a.starts_with("--"));
-
-    let Some(path) = path else {
-        if as_json {
-            println!(
-                "{}Für JSON braucht es eine Datei: /export <datei> --json{}",
-                pal.yellow, pal.reset
-            );
-            return;
-        }
-        // Ohne Datei: gekürzte Ansicht, damit ein Coding-Verlauf mit großen
-        // Tool-Ergebnissen nicht durchs Terminal rauscht.
-        println!("{}", agent.memory.to_markdown(false));
-        println!(
-            "{}Gekürzte Ansicht — `/export <datei>` schreibt den vollen Verlauf.{}",
-            pal.gray, pal.reset
-        );
-        return;
-    };
-
-    let result = if as_json {
-        agent.memory.save(path)
-    } else {
-        std::fs::write(path, agent.memory.to_markdown(true)).map_err(|e| e.to_string())
-    };
-    match result {
-        Ok(()) => println!(
-            "{}✓ Verlauf geschrieben: {path}{} ({} Nachrichten)",
-            pal.green,
-            pal.reset,
-            agent.memory.messages.len()
-        ),
-        Err(e) => println!("{}Export fehlgeschlagen: {e}{}", pal.red, pal.reset),
+    let (preview, line) = agentkit::slash::export(&agent.memory, rest);
+    if let Some(md) = preview {
+        println!("{md}");
     }
+    print_slash([line], pal);
 }
 
 /// `/context` — zeigt die Kontext-Belegung als Balken plus Abschnitts-Legende.
@@ -1033,157 +908,28 @@ fn handle_context_messages(agent: &Agent, wahl: &str, pal: Pal) {
     );
 }
 
-/// `/model` — zeigt das aktive Modell und die Auswahl aus `config.json`;
-/// `/model NAME` wechselt dorthin.
-///
-/// Der Wechsel geschieht in der [`agentkit::SwitchLlm`]-Hülle, die auch
-/// Sub-Agenten und Schwarm halten — sie folgen also mit, der Verlauf bleibt.
-fn handle_model(rest: &[&str], ctx: &ReplCtx) {
+/// `/rewind` and `/fork`, see [`agentkit::slash::rewind`].
+fn handle_rewind(head: &str, rest: &[&str], agent: &mut Agent, ctx: &ReplCtx) {
     let pal = ctx.pal;
-    let models = agentkit::configured_models();
-    let Some(name) = rest.first() else {
-        println!("{}Modell:{} {}", pal.bold, pal.reset, ctx.model.label());
-        if models.is_empty() {
+    match agentkit::slash::rewind(agent, head, rest) {
+        Rewind::Turns(texts) => {
+            println!("{}Turns{}", pal.bold, pal.reset);
+            for (n, text) in texts.iter().enumerate() {
+                let text = agentkit::one_line(text, 70);
+                println!("  {}{:>3}{}  {text}", pal.cyan, n + 1, pal.reset);
+            }
             println!(
-                "{}Keine Auswahl: config.json nennt unter \"models\" keine Modelle.{}",
+                "{}/{head} <n> goes back to before turn n{}",
                 pal.gray, pal.reset
             );
         }
-        for m in &models {
-            println!(
-                "  {}{:<16}{} {}:{}",
-                pal.cyan, m.name, pal.reset, m.provider, m.model
-            );
-        }
-        if !models.is_empty() {
-            println!("{}Wechseln: /model <name>{}", pal.gray, pal.reset);
-        }
-        return;
-    };
-    match agentkit::demo::switch_model(ctx.model, &models, name, ctx.reasoning_effort) {
-        Ok(label) => println!("{}Modell:{} {label}", pal.bold, pal.reset),
-        Err(e) => println!("{}{e}{}", pal.yellow, pal.reset),
-    }
-}
-
-/// `/compact` — den Kontext sofort verdichten, statt auf das Token-Budget
-/// (bzw. mit `--ctx` die Watermark) zu warten. Ein Hinweis lenkt die
-/// Zusammenfassung: `/compact behalte die API-Details`.
-fn handle_compact(rest: &[&str], agent: &mut Agent, pal: Pal) {
-    let hint = rest.join(" ");
-    // ctxmans Compaction kennt keinen Hinweis-Eingang. Das gehört gesagt —
-    // sonst tippt man ihn und er verschwindet wortlos.
-    if !hint.is_empty() && agent.context_managed() {
-        println!(
-            "{}Hinweis ohne Wirkung: mit --ctx verdichtet ctxman, dessen Compaction \
-             nimmt keinen Hinweis entgegen.{}",
-            pal.yellow, pal.reset
-        );
-    }
-    // Über context_report, nicht memory.tokens(): mit ctxman ist `memory` nur
-    // der Spiegel und bliebe unverändert — die Anzeige meldete dann stur
-    // „vorher == nachher".
-    let vorher = agentkit::context_report(agent).total;
-    println!("{}Kompaktiere …{}", pal.gray, pal.reset);
-    if agent.compact_now(Some(hint.as_str())) {
-        let nachher = agentkit::context_report(agent).total;
-        println!(
-            "{}✓ Kontext kompaktiert{} (~{vorher} → ~{nachher} Tokens)",
-            pal.green, pal.reset
-        );
-    } else {
-        println!(
-            "{}Nichts zu kompaktieren — der Verlauf ist noch kurz.{}",
-            pal.gray, pal.reset
-        );
-    }
-}
-
-/// `/rewind` und `/fork` — im Gesprächsverlauf zurückgehen.
-///
-/// Ohne Argument listen beide die Züge auf. `/rewind <n>` verwirft Zug `n` und
-/// alles danach, man steht also wieder davor und kann ihn anders stellen.
-/// `/fork <n> [datei]` macht dasselbe, sichert den bisherigen Verlauf aber
-/// vorher als Session-Datei — der alte Ast bleibt so erhalten.
-fn handle_rewind(head: &str, rest: &[&str], agent: &mut Agent, ctx: &ReplCtx) {
-    let pal = ctx.pal;
-    let fork = head == "fork";
-
-    let Some(arg) = rest.first() else {
-        let starts = agent.memory.turn_starts();
-        if starts.is_empty() {
-            println!("{}(noch keine Züge im Verlauf){}", pal.gray, pal.reset);
-            return;
-        }
-        println!("{}Züge{}", pal.bold, pal.reset);
-        for (n, idx) in starts.iter().enumerate() {
-            let text =
-                agentkit::one_line(agentkit::memory::content(&agent.memory.messages[*idx]), 70);
-            println!("  {}{:>3}{}  {text}", pal.cyan, n + 1, pal.reset);
-        }
-        println!("{}/{head} <n> geht vor Zug n zurück{}", pal.gray, pal.reset);
-        return;
-    };
-
-    let Ok(turn) = arg.parse::<usize>() else {
-        println!("{}Nutzung: /{head} [<zug-nummer>]{}", pal.yellow, pal.reset);
-        return;
-    };
-
-    // Erst prüfen, dann schreiben: der Ast wird nur gesichert, wenn der Schnitt
-    // danach auch wirklich gelingt — sonst bliebe eine Datei zu einem Rewind
-    // liegen, der nie stattgefunden hat.
-    let starts = agent.memory.turn_starts().len();
-    if turn == 0 || turn > starts {
-        println!(
-            "{}Zug {turn} gibt es nicht — /{head} listet die Züge auf.{}",
-            pal.yellow, pal.reset
-        );
-        return;
-    }
-
-    if fork {
-        let path = match rest.get(1) {
-            Some(p) => p.to_string(),
-            None => agentkit::free_fork_path(turn),
-        };
-        if let Err(e) = agent.memory.save(&path) {
-            println!(
-                "{}Sichern fehlgeschlagen, nichts geändert: {e}{}",
-                pal.red, pal.reset
-            );
-            return;
-        }
-        println!(
-            "{}✓ Bisheriger Ast gesichert: {path}{}",
-            pal.green, pal.reset
-        );
-    }
-
-    match agent.rewind_to_turn(turn) {
-        RewindOutcome::Done(removed) => {
-            println!(
-                "{}✓ Zurück vor Zug {turn}{} ({removed} Nachrichten verworfen, {} übrig)",
-                pal.green,
-                pal.reset,
-                agent.memory.messages.len()
-            );
-            // Die gekürzte Fassung sofort in die Session schreiben, sonst
-            // stünde beim nächsten Start wieder der alte Verlauf da.
+        Rewind::Refused(line) => print_slash([line], pal),
+        Rewind::Done(lines) => {
+            print_slash(lines, pal);
             if let Some(path) = ctx.session {
                 save_session(agent, path);
             }
         }
-        // Oben schon abgefangen; hier nur der Vollständigkeit halber.
-        RewindOutcome::NoSuchTurn => {
-            println!("{}Rewind nicht ausgeführt.{}", pal.yellow, pal.reset)
-        }
-        RewindOutcome::ContextManaged => println!(
-            "{}Der Verlauf ist gekürzt, der verwaltete Kontext ließ sich aber nicht neu \
-             aufbauen. Sicherer Stand: /fork hat den alten Ast gesichert — sonst mit \
-             --no-ctx neu starten.{}",
-            pal.yellow, pal.reset
-        ),
     }
 }
 

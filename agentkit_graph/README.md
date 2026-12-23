@@ -88,12 +88,14 @@ Schreiber ── Journal (JSONL) ── neuer Index ── Arc-Tausch (Revision 
   (sichtbar). Kommt ein Receipt zurück, ist die Mutation für *jeden* Leser da.
   Read-your-writes braucht dadurch keine Wartemechanik, keinen Writer-Actor, keine
   Queue-Tiefe und kein Revisions-Timeout.
-- **Mehrere Prozesse** dürfen dasselbe Bundle offen haben. Jeder Commit läuft unter
-  einer Sperrdatei (`graph.lock`), die nur für seine Dauer existiert, und gleicht
-  vorher seinen Stand mit der Platte ab (`graph.stamp`) — zwei Prozesse vergeben
-  so nie dieselbe ID. Die Commits eines anderen Prozesses sieht ein Store bei
-  seinem nächsten eigenen Schreiben; ein reiner Leser behält seinen Stand, bis er
-  neu öffnet. Lesen sperrt nie.
+- **Several processes** may have the same bundle open. Each commit runs under a lock of
+  the operating system on `graph.lock.os` and first compares its state with the disk
+  (`graph.stamp`), so two processes never assign the same ID. After a crash the system
+  releases the lock. During the commit `graph.lock` exists too: older agentkit versions
+  know only that file, and on a file system without locks nothing else counts. Such a
+  `graph.lock` is taken over only when its process is dead or it is older than 30 seconds. A store sees the commits
+  of another process at its own next write; a pure reader keeps its state until it opens
+  the bundle again. Reading never locks.
 
 Die Revision ist eine store-weite, monoton steigende Zahl: Mutations-ID, Audit-Marke
 und Aktualitätsmaß beim Ranking in einem — und im Gegensatz zu einer Uhrzeit

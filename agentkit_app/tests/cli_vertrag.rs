@@ -174,6 +174,19 @@ fn tui_in_a_build_without_it_exits_1_before_the_session_hooks() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// An unknown name in `--tools` is reported, not swallowed.
+#[test]
+fn tools_reports_unknown_names_on_stderr() {
+    let dir = tmp("tools_unknown");
+    let o = agentkit(
+        &dir,
+        &["--demo", "--tools", "calculator,gibtsnicht", "-p", "hi"],
+    );
+    assert!(stderr(&o).contains("--tools"), "{}", stderr(&o));
+    assert!(stderr(&o).contains("gibtsnicht"), "{}", stderr(&o));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[test]
 fn repl_announces_dry_run_on_stderr() {
     let dir = tmp("repl_dry_run");
