@@ -23,8 +23,8 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::time::Duration;
 
-use agentkit::acp::AgentFactory;
-use agentkit::{ApproveFn, RunStrategy};
+use agentkit::acp::{AgentFactory, ServerOptions, SessionFactory, SessionRequest};
+use agentkit::RunStrategy;
 use serde_json::{json, Value};
 
 /// Umgebungsvariable mit dem Token; hat Vorrang vor der Datei.
@@ -215,19 +215,32 @@ pub fn lausche(
     version: &str,
     fabrik: AgentFactory,
 ) {
-    listen_with_images(listener, token, wurzel, strategy, version, fabrik, false);
+    listen(
+        listener,
+        token,
+        wurzel,
+        strategy,
+        version,
+        agentkit::acp::unstored(fabrik),
+        ServerOptions::default(),
+    );
 }
 
-/// Serve ACP over TCP, advertising the same image capability as on stdio.
-pub fn listen_with_images(
+/// Serve ACP over TCP with the same options as on stdio, except that the end
+/// of a connection always stops its runs.
+pub fn listen(
     listener: TcpListener,
     token: String,
     wurzel: PathBuf,
     strategy: RunStrategy,
     version: &str,
-    fabrik: AgentFactory,
-    images: bool,
+    fabrik: SessionFactory,
+    options: ServerOptions,
 ) {
+    let options = ServerOptions {
+        cancel_on_disconnect: true,
+        ..options
+    };
     for strom in listener.incoming() {
         let strom = match strom {
             Ok(s) => s,
@@ -247,7 +260,7 @@ pub fn listen_with_images(
                 .peer_addr()
                 .map(|a| a.to_string())
                 .unwrap_or_else(|_| "?".to_string());
-            match bediene(strom, &token, wurzel, strategy, &version, fabrik, images) {
+            match bediene(strom, &token, wurzel, strategy, &version, fabrik, options) {
                 Ok(()) => eprintln!("[acp] {wer}: Verbindung beendet"),
                 Err(e) => eprintln!("[acp] {wer}: {e}"),
             }
@@ -262,8 +275,8 @@ fn bediene(
     wurzel: PathBuf,
     strategy: RunStrategy,
     version: &str,
-    fabrik: AgentFactory,
-    images: bool,
+    fabrik: SessionFactory,
+    options: ServerOptions,
 ) -> Result<(), String> {
     let io = |e: std::io::Error| e.to_string();
     // Die Frist gilt nur dem Vorspann: wer verbindet und schweigt, soll keinen
@@ -272,23 +285,16 @@ fn bediene(
     let dir = vorspann_pruefen(&mut strom, token)?;
     strom.set_read_timeout(None).map_err(io)?;
 
-    let je_sitzung: AgentFactory = Arc::new(move |cwd: &str, approve: ApproveFn| {
-        let ziel = ziel_unter_wurzel(&wurzel, dir.as_deref().unwrap_or(cwd))?;
-        fabrik(&ziel.to_string_lossy(), approve)
+    let je_sitzung: SessionFactory = Arc::new(move |session: SessionRequest| {
+        let ziel = ziel_unter_wurzel(&wurzel, dir.as_deref().unwrap_or(session.cwd))?;
+        fabrik(SessionRequest {
+            cwd: &ziel.to_string_lossy(),
+            ..session
+        })
     });
     let lesen = BufReader::new(strom.try_clone().map_err(io)?);
     let ende = strom.try_clone().map_err(io)?;
-    agentkit::acp::serve_with_options(
-        je_sitzung,
-        strategy,
-        lesen,
-        strom,
-        version,
-        agentkit::acp::ServerOptions {
-            images,
-            cancel_on_disconnect: true,
-        },
-    );
+    agentkit::acp::serve_sessions(je_sitzung, strategy, lesen, strom, version, options);
     // Ausdrücklich schließen: hält irgendwo noch ein Agent seinen
     // Freigabe-Callback (und damit die Leitung), bliebe die Verbindung sonst
     // offen und die Brücke wartete auf ein Ende, das nie kommt.

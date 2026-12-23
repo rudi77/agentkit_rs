@@ -89,31 +89,32 @@ fn frage_sitzung(sitzungen: &[agentkit::SessionInfo], pal: Pal) -> Option<String
 }
 
 pub(super) fn load_session(agent: &mut Agent, path: &str) {
-    match ShortTermMemory::load(path) {
-        Ok(mut loaded) if !loaded.messages.is_empty() => {
-            // Trägt die Datei keinen System-Prompt (z. B. ein von Hand
-            // gekürzter Export), den frisch gebauten voranstellen.
-            let has_system = loaded.messages.iter().any(|m| m["role"] == "system");
-            if !has_system {
-                if let Some(sys) = agent
-                    .memory
-                    .messages
-                    .iter()
-                    .find(|m| m["role"] == "system")
-                    .cloned()
-                {
-                    loaded.messages.insert(0, sys);
-                }
-            }
-            // adopt_history statt `agent.memory = …`: mit frischem --ctx muss
-            // der Verlauf auch in den verwalteten Kontext, sonst begänne das
-            // Modell bei null (siehe Agent::adopt_history).
-            agent.adopt_history(loaded);
-            eprintln!("» Session geladen: {path}");
-        }
-        Ok(_) => {}
+    match restore_history(agent, path) {
+        Ok(true) => eprintln!("» Session geladen: {path}"),
+        Ok(false) => {}
         Err(e) => eprintln!("[WARN] --session nicht ladbar: {e}"),
     }
+}
+
+/// [`load_session`] without its messages. `false` = the file is missing or
+/// holds no history.
+pub(super) fn restore_history(agent: &mut Agent, path: &str) -> Result<bool, String> {
+    let mut loaded = ShortTermMemory::load(path)?;
+    if loaded.messages.is_empty() {
+        return Ok(false);
+    }
+    // A file without a system prompt (such as an export shortened by hand)
+    // gets the one of the new agent.
+    let is_system = |m: &&serde_json::Value| m["role"] == "system";
+    if !loaded.messages.iter().any(|m| is_system(&m)) {
+        if let Some(system) = agent.memory.messages.iter().find(is_system) {
+            loaded.messages.insert(0, system.clone());
+        }
+    }
+    // Not `agent.memory = …`: a new managed context needs the history too, or
+    // the model starts from nothing (see Agent::adopt_history).
+    agent.adopt_history(loaded);
+    Ok(true)
 }
 
 /// Speichert den Verlauf des Agenten in die `--session`-Datei (Warnung statt Abbruch).

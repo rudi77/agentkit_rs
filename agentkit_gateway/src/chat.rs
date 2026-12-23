@@ -26,10 +26,11 @@ pub(crate) enum Event {
 pub(crate) type Spawn =
     Arc<dyn Fn(&Path, u64, Sender<Event>) -> Result<Connection, String> + Send + Sync>;
 
-/// The agent denies a permission request without an answer after this time
-/// (`EDITOR_REQUEST_TIMEOUT` in `agentkit::acp`). A later click must not look
-/// as if it had worked.
-const QUESTION_TIMEOUT: Duration = Duration::from_secs(300);
+/// A question without an answer counts as denied after this time: somebody with
+/// a phone may only see it hours later. The agent has to be started with the
+/// same limit (`--permission-timeout`), or a late click would look as if it had
+/// worked.
+pub const PERMISSION_TIMEOUT: Duration = Duration::from_secs(24 * 3600);
 
 /// Telegram shows "typing" for five seconds.
 const TYPING_INTERVAL: Duration = Duration::from_secs(4);
@@ -49,7 +50,6 @@ const MAX_FILES_PER_ANSWER: usize = 10;
 const QUESTION_CHARS: usize = 2_000;
 
 const INITIALIZE_ID: u64 = 1;
-const SESSION_ID: u64 = 2;
 
 /// Appended to each task: the agent does not know the chat otherwise, and in a
 /// long session an earlier hint may be gone from its context.
@@ -68,6 +68,10 @@ struct Agent {
     connection: Connection,
     /// Known after the handshake.
     session: Option<String>,
+    /// The pending request for a session, and the ID if it loads a stored one.
+    opening: Option<(u64, Option<String>)>,
+    /// The agent can load a session again.
+    can_load: bool,
     images: bool,
     next_id: u64,
 }
@@ -148,6 +152,8 @@ pub(crate) struct Chat {
     workspace: PathBuf,
     spawn: Spawn,
     events: Sender<Event>,
+    /// Holds the ID of the session of this chat.
+    session_file: PathBuf,
     /// Counts the agent processes; messages of an earlier one are ignored.
     run_number: u64,
     agent: Option<Agent>,
@@ -166,6 +172,7 @@ impl Chat {
         workspace: PathBuf,
         spawn: Spawn,
         events: Sender<Event>,
+        session_file: PathBuf,
     ) -> Self {
         Chat {
             channel,
@@ -173,6 +180,7 @@ impl Chat {
             workspace,
             spawn,
             events,
+            session_file,
             run_number: 0,
             agent: None,
             mode: None,
@@ -203,7 +211,13 @@ impl Chat {
             Event::Agent(run, message) if run == self.run_number => self.on_agent(&message),
             Event::AgentGone(run) if run == self.run_number && self.agent.is_some() => {
                 self.drop_agent();
-                self.say("⚠ The agent process ended. Your next message starts a new session.");
+                let next = match self.stored_session() {
+                    Some(_) => "continues the session; /new starts a new one",
+                    None => "starts a new session",
+                };
+                self.say(&format!(
+                    "⚠ The agent process ended. Your next message {next}."
+                ));
             }
             // An agent that was replaced by /new.
             Event::Agent(..) | Event::AgentGone(_) => {}
@@ -259,6 +273,7 @@ impl Chat {
             "new" => {
                 self.drop_agent();
                 self.mode = None;
+                self.store_session(None);
                 self.say("Your next message starts a new session.");
             }
             "plan" => self.set_mode("plan"),
@@ -397,6 +412,8 @@ impl Chat {
                 self.agent = Some(Agent {
                     connection,
                     session: None,
+                    opening: None,
+                    can_load: false,
                     images: false,
                     next_id: INITIALIZE_ID,
                 });
@@ -409,6 +426,76 @@ impl Chat {
                 self.waiting.clear();
                 self.say(&format!("⚠ The agent does not start: {e}"));
             }
+        }
+    }
+
+    /// Loads the stored session of this chat or creates a new one.
+    fn open_session(&mut self, stored: Option<String>) {
+        let mut params = json!({"cwd": self.workspace.to_string_lossy(), "mcpServers": []});
+        let method = match &stored {
+            Some(id) => {
+                params["sessionId"] = json!(id);
+                "session/load"
+            }
+            None => "session/new",
+        };
+        let id = self.request(method, params);
+        if let Some(agent) = self.agent.as_mut() {
+            agent.opening = Some((id, stored));
+        }
+    }
+
+    fn on_session_opened(&mut self, message: &Value) {
+        let Some(agent) = self.agent.as_mut() else {
+            return;
+        };
+        let loaded = agent.opening.take().and_then(|(_, stored)| stored);
+        let (can_load, resumed) = (agent.can_load, loaded.is_some());
+        if let Some(error) = message["error"]["message"].as_str() {
+            if resumed {
+                // The stored ID stays until there is a new session: with a
+                // wrong setup of the agent, neither of them starts.
+                self.say(&format!("⚠ The session cannot be continued: {error}"));
+                return self.open_session(None);
+            }
+            self.drop_agent();
+            return self.say(&format!("⚠ The session does not start: {error}"));
+        }
+        let session = loaded.or_else(|| message["result"]["sessionId"].as_str().map(String::from));
+        if can_load && !resumed {
+            self.store_session(session.as_deref());
+        }
+        if let Some(agent) = self.agent.as_mut() {
+            agent.session = session;
+        }
+        let project = self.workspace.file_name().unwrap_or_default();
+        let project = project.to_string_lossy();
+        self.say(&if resumed {
+            format!("Session continued in {project}. /new starts a new one.")
+        } else {
+            format!("New session in {project}.")
+        });
+        self.apply_mode();
+        self.flush();
+    }
+
+    fn stored_session(&self) -> Option<String> {
+        let id = std::fs::read_to_string(&self.session_file).ok()?;
+        Some(id.trim().to_string()).filter(|id| !id.is_empty())
+    }
+
+    fn store_session(&self, id: Option<&str>) {
+        let file = &self.session_file;
+        let result = match id {
+            Some(id) => file
+                .parent()
+                .map_or(Ok(()), std::fs::create_dir_all)
+                .and_then(|()| std::fs::write(file, id)),
+            None if file.exists() => std::fs::remove_file(file),
+            None => Ok(()),
+        };
+        if let Err(e) = result {
+            self.log(&format!("{}: {e}", file.display()));
         }
     }
 
@@ -463,30 +550,24 @@ impl Chat {
 
     fn on_response(&mut self, message: &Value) {
         let error = message["error"]["message"].as_str();
+        let opening = self.agent.as_ref().and_then(|a| a.opening.as_ref());
+        let opening = opening.map(|(id, _)| *id);
         match message["id"].as_u64() {
-            Some(id @ (INITIALIZE_ID | SESSION_ID)) if error.is_some() => {
-                let step = if id == SESSION_ID { "session" } else { "agent" };
-                let text = format!("⚠ The {step} does not start: {}", error.unwrap_or_default());
-                self.drop_agent();
-                self.say(&text);
-            }
             Some(INITIALIZE_ID) => {
-                let capabilities = &message["result"]["agentCapabilities"]["promptCapabilities"];
-                if let Some(agent) = self.agent.as_mut() {
-                    agent.images = capabilities["image"] == true;
+                if let Some(error) = error {
+                    self.drop_agent();
+                    return self.say(&format!("⚠ The agent does not start: {error}"));
                 }
-                let cwd = self.workspace.to_string_lossy().into_owned();
-                self.request("session/new", json!({"cwd": cwd, "mcpServers": []}));
-            }
-            Some(SESSION_ID) => {
+                let capabilities = &message["result"]["agentCapabilities"];
+                let can_load = capabilities["loadSession"] == true;
                 if let Some(agent) = self.agent.as_mut() {
-                    agent.session = message["result"]["sessionId"].as_str().map(String::from);
+                    agent.images = capabilities["promptCapabilities"]["image"] == true;
+                    agent.can_load = can_load;
                 }
-                let project = self.workspace.file_name().unwrap_or_default();
-                self.say(&format!("New session in {}.", project.to_string_lossy()));
-                self.apply_mode();
-                self.flush();
+                let stored = self.stored_session().filter(|_| can_load);
+                self.open_session(stored);
             }
+            id if id.is_some() && id == opening => self.on_session_opened(message),
             Some(id) => match self.prompts.iter().position(|p| p.id == id) {
                 Some(index) => self.on_prompt_done(index, message),
                 None => {
@@ -563,6 +644,10 @@ impl Chat {
     }
 
     fn on_update(&mut self, update: &Value) {
+        // The history of a loaded session, which the chat already shows.
+        if self.session().is_none() {
+            return;
+        }
         let text = || update["content"]["text"].as_str().unwrap_or_default();
         match update["sessionUpdate"].as_str().unwrap_or_default() {
             "agent_message_chunk" => self.run.answer.push_str(text()),
@@ -642,7 +727,7 @@ impl Chat {
     fn tick(&mut self, now: Instant) {
         let (expired, open) = std::mem::take(&mut self.questions)
             .into_iter()
-            .partition(|q| now.duration_since(q.asked) >= QUESTION_TIMEOUT);
+            .partition(|q| now.duration_since(q.asked) >= PERMISSION_TIMEOUT);
         self.questions = open;
         let expired: Vec<Question> = expired;
         for question in &expired {

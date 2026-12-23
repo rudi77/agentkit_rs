@@ -41,10 +41,15 @@ already there.
   a command.
 - **Files leave by a line `[[file:PATH]]` in the answer** instead of a tool. The
   gateway needs no access to the tool registry, and nothing has to be copied.
+- **The gateway stores only session IDs,** one small file per chat in
+  `gateway.sessions/` next to `gateway.json`. The history is in the session
+  files of agentkit, and `session/load` continues it. An ID is replaced only
+  when a new session has started, so a wrong setup does not lose the session.
 - **Strangers get no answer,** only a log line for the owner.
 
 ## Limits
 
-- A session ends with the gateway ([#565](https://github.com/rudi77/agentkit_rs/issues/565)).
-- An approval expires after five minutes ([#564](https://github.com/rudi77/agentkit_rs/issues/564)).
+- A run ends with the gateway; the session itself goes on after a restart.
+- The mode (`/plan`) is not kept over a restart.
+- An approval expires after 24 hours.
 - Audio and video are stored as files; nothing transcribes them.

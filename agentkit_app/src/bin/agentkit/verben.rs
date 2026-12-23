@@ -920,6 +920,8 @@ pub(super) fn run_gateway_cmd(rest: &[String]) -> std::io::Result<()> {
     let mut agent_args = vec![
         "acp".to_string(),
         super::server::CANCEL_ON_DISCONNECT.to_string(),
+        super::server::PERMISSION_TIMEOUT.to_string(),
+        agentkit_gateway::PERMISSION_TIMEOUT.as_secs().to_string(),
     ];
     agent_args.extend(rest);
     let agent = agentkit_gateway::AgentCommand {
@@ -929,7 +931,10 @@ pub(super) fn run_gateway_cmd(rest: &[String]) -> std::io::Result<()> {
     };
     let api = config.telegram.api.as_deref().unwrap_or(DEFAULT_API);
     let channel = std::sync::Arc::new(Telegram::new(api, &token));
-    if let Err(e) = agentkit_gateway::run(channel, access, agent) {
+    // Next to the settings: two bots with their own settings can have the same
+    // chat IDs.
+    let sessions = file.with_extension("sessions");
+    if let Err(e) = agentkit_gateway::run(channel, access, agent, sessions) {
         eprintln!("[ERROR] gateway: {e}");
         std::process::exit(ExitCode::ApiError.code());
     }
@@ -940,7 +945,13 @@ pub(super) fn run_gateway_cmd(rest: &[String]) -> std::io::Result<()> {
 /// the first message. Unknown options end the process in the parser.
 #[cfg(feature = "gateway")]
 fn check_agent_options(rest: &[String]) -> Result<(), String> {
-    for name in ["--listen", "--connect", "--dir"] {
+    let acp_only = [
+        "--listen",
+        "--connect",
+        "--dir",
+        super::server::PERMISSION_TIMEOUT,
+    ];
+    for name in acp_only {
         if super::args::nimm_option(&mut rest.to_vec(), name) != Ok(None) {
             return Err(format!("{name} belongs to `agentkit acp`"));
         }

@@ -1097,7 +1097,17 @@ with no usable text or no room in the active queue returns `-32602`. This
 also applies when the last step has started, a plan awaits approval, or
 the selected mode and the active worker disagree on whether to plan.
 Changing modes leaves the current worker's tools in place. If the worker
-crashes, all joined requests receive `-32603`. Start a new session to continue.
+crashes, all joined requests receive `-32603`. Start a new session or load this one again
+to continue.
+
+**Stored sessions.** After each turn the history of a session is stored in the
+[session files](#17-repl-befehle-und-tui-tasten) of the project. An editor that supports
+`session/load` can continue a session later, and `agentkit --resume` lists it in the
+terminal. Do not use one session in two places at the same time: each writes the whole
+history.
+
+**Unanswered approvals.** A permission request without an answer is denied after five
+minutes. `agentkit acp --permission-timeout 1h` changes that (`90s`, `10m`, `1h`).
 
 ### agentkit auf einem anderen Rechner (ACP über TCP)
 
@@ -1142,10 +1152,10 @@ agentkit acp --listen 127.0.0.1:7777 -w /srv/projekte --provider anthropic
   oder absolut. Ohne `--dir` gilt das Projektverzeichnis des Editors — das passt nur, wenn
   derselbe Pfad auch auf dem Server unter der Wurzel liegt. Das Verzeichnis muss existieren;
   außerhalb der Wurzel lehnt der Server die Sitzung ab.
-- **Verbindungsende.** Endet die Verbindung, bricht der Server laufende Aufträge ab und
-  beendet die Sitzungen; sie lassen sich nicht wieder aufnehmen. Eine Verbindung, die ohne
-  Abschluss wegbricht (Kabel gezogen, Rechner im Ruhezustand), bemerkt der Server erst beim
-  nächsten Schreiben.
+- **End of the connection.** The server stops running tasks. The history of the sessions
+  stays on the server, and an editor that supports `session/load` can continue them. If a
+  connection breaks without being closed (cable pulled, computer asleep), the server only
+  notices at its next write.
 - **Sicherheit.** Die Verbindung ist **nicht verschlüsselt**: Token und Sitzungsinhalt laufen
   im Klartext. Der Server bindet nur an die genannte Adresse — `127.0.0.1` für einen Tunnel
   (`ssh -L 7777:127.0.0.1:7777 host`), sonst die Adresse eines VPN (WireGuard, Tailscale)
@@ -1218,7 +1228,12 @@ its answer. Only files inside the project directory are sent. Telegram limits a 
 20 MB per received and 50 MB per sent file.
 
 Shell commands need an approval by a button. A question without an answer counts as denied
-after five minutes. The end of the gateway also ends the sessions.
+after 24 hours.
+
+The end of the gateway stops a run, but not the session: after a restart your next message
+continues it. `/new` starts a new one. The gateway keeps the session of each chat in
+`gateway.sessions/` next to `gateway.json`; the history is an ordinary
+[session file](#17-repl-befehle-und-tui-tasten) of the project.
 
 **Security.** Whoever controls a listed Telegram account can read and change the files of
 the project and approve commands. Therefore `-y` is refused, only listed users in listed

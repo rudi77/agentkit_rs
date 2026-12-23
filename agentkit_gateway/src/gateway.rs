@@ -20,10 +20,16 @@ pub struct Access {
 /// Enough to find the own ID in the log; a flood of strangers must not grow it.
 const MAX_REPORTED: usize = 50;
 
-/// Serves the channel until it fails for good.
-pub fn run(channel: Arc<dyn Channel>, access: Access, agent: AgentCommand) -> Result<(), String> {
+/// Serves the channel until it fails for good. The directory `sessions` keeps
+/// which session belongs to which chat, so that a restart continues them.
+pub fn run(
+    channel: Arc<dyn Channel>,
+    access: Access,
+    agent: AgentCommand,
+    sessions: PathBuf,
+) -> Result<(), String> {
     let spawn: Spawn = Arc::new(move |workspace, run, events| agent.start(workspace, run, events));
-    let mut router = Router::new(channel.clone(), access, spawn);
+    let mut router = Router::new(channel.clone(), access, spawn, sessions);
     channel.receive(&mut |inbound| router.route(inbound))
 }
 
@@ -31,16 +37,18 @@ struct Router {
     channel: Arc<dyn Channel>,
     access: Access,
     spawn: Spawn,
+    sessions: PathBuf,
     chats: HashMap<String, Sender<Event>>,
     reported: HashSet<(String, String)>,
 }
 
 impl Router {
-    fn new(channel: Arc<dyn Channel>, access: Access, spawn: Spawn) -> Self {
+    fn new(channel: Arc<dyn Channel>, access: Access, spawn: Spawn, sessions: PathBuf) -> Self {
         Router {
             channel,
             access,
             spawn,
+            sessions,
             chats: HashMap::new(),
             reported: HashSet::new(),
         }
@@ -65,6 +73,8 @@ impl Router {
                 workspace.clone(),
                 self.spawn.clone(),
                 tx.clone(),
+                // Only listed chats get here, so the ID is one of the owner.
+                self.sessions.join(self.channel.name()).join(&chat),
             );
             std::thread::spawn(move || chat.run(rx));
             tx
@@ -110,7 +120,7 @@ mod tests {
             chats: [("home".to_string(), ws.0.clone())].into(),
         };
         let fake = Arc::new(FakeChannel::default());
-        let mut router = Router::new(fake.clone(), access, spawn);
+        let mut router = Router::new(fake.clone(), access, spawn, ws.0.join("sessions"));
         let events = [
             InboundEvent::Message {
                 text: "hi".into(),

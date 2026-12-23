@@ -14,6 +14,7 @@
 //! parallel zu pflegender Index wäre eine weitere Sache, die kaputtgehen kann.
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use crate::config::config_dir;
@@ -63,6 +64,32 @@ pub fn new_session_path(workspace: &str) -> Option<PathBuf> {
     std::fs::create_dir_all(&dir).ok()?;
     let secs = SystemTime::now().duration_since(UNIX_EPOCH).ok()?.as_secs();
     Some(dir.join(format!("{}.json", zeitstempel(secs))))
+}
+
+/// An ID for a session of a server, which can open several in one second.
+/// [`session_path`] turns it into a file name, readable like the timestamps of
+/// [`new_session_path`].
+pub(crate) fn new_session_id() -> String {
+    static COUNT: AtomicU64 = AtomicU64::new(1);
+    let now = SystemTime::now().duration_since(UNIX_EPOCH);
+    let secs = now.map_or(0, |d| d.as_secs());
+    let n = COUNT.fetch_add(1, Ordering::Relaxed);
+    format!("{}-{:x}-{n}", zeitstempel(secs), std::process::id())
+}
+
+/// The file of session `id` of this project, whether it exists or not. `None`
+/// for an ID that is not a plain name: it can come from a client, which must
+/// not reach other files with it.
+pub fn session_path(workspace: &str, id: &str) -> Option<PathBuf> {
+    let plain = |c: char| c.is_ascii_alphanumeric() || c == '-' || c == '_';
+    if id.is_empty() || id.len() > 100 || !id.chars().all(plain) {
+        return None;
+    }
+    let dir = project_dir(workspace)?;
+    std::fs::create_dir_all(&dir).ok()?;
+    // Canonical, so that `context_dir_for` gives the same directory before and
+    // after the file exists.
+    Some(dir.canonicalize().ok()?.join(format!("{id}.json")))
 }
 
 /// Wo der Zustand des Kontext-Managements einer Sitzung liegt:
@@ -398,6 +425,17 @@ mod tests {
         assert_eq!(zeitstempel(1_709_210_096), "20240229-123456");
         // Sortierung als Text == Sortierung nach Zeit.
         assert!(zeitstempel(1_709_210_096) < zeitstempel(1_709_210_097));
+    }
+
+    /// The ID can come from a client: it must not name a file elsewhere.
+    #[test]
+    fn a_session_id_is_a_plain_name() {
+        for id in ["", "..", "../x", "a/b", "a\\b", "C:x", "a.json", "a\0"] {
+            assert_eq!(session_path(".", id), None, "{id:?}");
+        }
+        let (a, b) = (new_session_id(), new_session_id());
+        assert_ne!(a, b, "two sessions in one second");
+        assert!(a.chars().all(|c| c.is_ascii_alphanumeric() || c == '-'));
     }
 
     #[test]

@@ -211,3 +211,69 @@ fn a_wrong_setup_ends_before_anything_starts() {
     assert!(error.contains("-y"), "{error}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// The gateway ends and starts again; the chat goes on where it was.
+#[test]
+fn a_chat_continues_after_a_restart_of_the_gateway() {
+    let dir = loopback::setup("gateway_restart", "{}");
+    let telegram = Telegram::start();
+    let answer = |text: &str| (200, loopback::sse(json!({"content": text}), None));
+    let (model, requests) = loopback::serve(vec![answer("I will."), answer("It was 4711.")]);
+    let config = json!({"telegram": {"api": telegram.api, "users": [ME],
+        "chats": {ME.to_string(): dir.join("ws")}}});
+    std::fs::write(dir.join("home/gateway.json"), config.to_string()).unwrap();
+    let start = || {
+        let mut gateway = loopback::command(
+            &dir,
+            Some(&model),
+            &["gateway", "--provider", "openai", "--no-mcp"],
+        );
+        gateway
+            .env("AGENTKIT_TELEGRAM_TOKEN", TOKEN)
+            .stderr(std::process::Stdio::inherit());
+        Gateway(gateway.spawn().unwrap())
+    };
+    let write = |update: i64, text: &str| {
+        let message = json!({"update_id": update, "message": {"from": {"id": ME},
+            "chat": {"id": ME}, "text": text}});
+        telegram.updates.send(message).unwrap();
+    };
+
+    let gateway = start();
+    write(1, "remember the number 4711");
+    telegram.wait("sendMessage", "New session in ws.");
+    telegram.wait("sendMessage", "I will.");
+    drop(gateway);
+
+    let gateway = start();
+    write(2, "which number was it?");
+    telegram.wait("sendMessage", "Session continued in ws.");
+    telegram.wait("sendMessage", "It was 4711.");
+    drop(gateway);
+    let requests = requests.join().unwrap();
+    assert!(requests[1].contains("remember the number 4711"));
+    assert!(requests[1].contains("I will."));
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_wrong_permission_timeout_is_refused() {
+    let dir = loopback::setup("permission_timeout", "{}");
+    for args in [
+        &["acp", "--permission-timeout", "soon"][..],
+        &[
+            "acp",
+            "--connect",
+            "127.0.0.1:9",
+            "--permission-timeout",
+            "1h",
+        ],
+        &["gateway", "--permission-timeout", "1h"],
+    ] {
+        let out = loopback::command(&dir, None, args).output().unwrap();
+        assert_eq!(out.status.code(), Some(3), "{args:?}");
+        let error = loopback::stderr(&out);
+        assert!(error.contains("--permission-timeout"), "{error}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}

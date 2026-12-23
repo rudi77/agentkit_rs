@@ -102,8 +102,8 @@ pub use llm::{Chunk, Delta, Llm, Message, MeteredReply, SwitchLlm, ToolCallDelta
 pub use memory::{count_tokens_text, one_line, truncate, LongTermMemory, ShortTermMemory};
 pub use sessions::{
     checkpoint_dir_for, checkpoints_root, context_dir_for, free_fork_path, latest_session,
-    list_sessions, new_session_path, relatives_alter, sweep_checkpoint_dirs, sweep_context_dirs,
-    SessionInfo,
+    list_sessions, new_session_path, relatives_alter, session_path, sweep_checkpoint_dirs,
+    sweep_context_dirs, SessionInfo,
 };
 
 // Planning

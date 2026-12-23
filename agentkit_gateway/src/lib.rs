@@ -20,5 +20,6 @@ pub mod telegram;
 
 pub use agent::AgentCommand;
 pub use channel::{Channel, FileRef, Inbound, InboundEvent, Outbound, Style};
+pub use chat::PERMISSION_TIMEOUT;
 pub use config::{Config, TelegramConfig};
 pub use gateway::{run, Access};

@@ -12,6 +12,10 @@
 //! image prompts when a provider is configured. The text-only [`serve`] and
 //! [`serve_netz`] entry points keep their original capabilities.
 //!
+//! With [`serve_sessions`] and [`ServerOptions::stored_sessions`] the history of
+//! a session is kept in a file after each turn, and `session/load` continues it,
+//! also over a new connection or in a new process.
+//!
 //! Each turn runs on a worker so the reader can still handle permission
 //! replies, cancellation and further `session/prompt` requests. Overlapping
 //! text prompts in one session join the active run and share its stop reason
@@ -35,6 +39,7 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::path::PathBuf;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
@@ -47,7 +52,7 @@ use crate::app::SessionMode;
 use crate::coding::{ApprovalRequest, ApproveFn};
 use crate::events::{AgentEvent, EventBus, EventData, DONE};
 use crate::jsonrpc::{self, Peer, RpcError};
-use crate::memory::truncate;
+use crate::memory::{content, role, truncate};
 use crate::strategy::{
     is_plan, planned_task, revision_prompt, run_user_turn, PlanningParams, RunStrategy, TurnSource,
 };
@@ -71,8 +76,30 @@ const TOOL_HEARTBEAT: Duration = Duration::from_secs(30);
 /// Freigabe-Callback, der beim Editor nachfragt.
 pub type AgentFactory = Arc<dyn Fn(&str, ApproveFn) -> Result<Agent, String> + Send + Sync>;
 
+/// What a [`SessionFactory`] needs to open a session.
+pub struct SessionRequest<'a> {
+    /// Working directory of the client.
+    pub cwd: &'a str,
+    /// Sent by the client when `resume` is set, so it is untrusted.
+    pub id: &'a str,
+    /// Continue the stored session `id` instead of starting it.
+    pub resume: bool,
+    pub approve: ApproveFn,
+}
+
+/// Builds the agent of a session and names the file for its history (`None` =
+/// not stored). To resume, the agent already has the stored history.
+pub type SessionFactory =
+    Arc<dyn Fn(SessionRequest) -> Result<(Agent, Option<PathBuf>), String> + Send + Sync>;
+
+/// A factory whose sessions end with the connection.
+pub fn unstored(factory: AgentFactory) -> SessionFactory {
+    Arc::new(move |session| Ok((factory(session.cwd, session.approve)?, None)))
+}
+
 /// A permission dialog can require a human decision. Allow five minutes,
 /// even if the editor keeps the connection open without answering.
+/// [`ServerOptions::permission_timeout`] changes it.
 const EDITOR_REQUEST_TIMEOUT: Duration = Duration::from_secs(300);
 
 /// Messages of the editor that may wait for the main loop. When the queue is
@@ -151,6 +178,49 @@ impl Session {
             active.cancel.store(true, Ordering::SeqCst);
         }
     }
+
+    /// Not once the worker has failed: nothing can run in this session then.
+    fn is_open(&self) -> bool {
+        self.cancel.lock().unwrap().is_some() || self.agent.lock().unwrap().is_some()
+    }
+}
+
+/// Shows the client a loaded history the way it was streamed at first.
+fn replay_history(messages: &[Value], wire: &Wire, sid: &str) {
+    let update = |u: Value| wire.notify("session/update", json!({"sessionId": sid, "update": u}));
+    for message in messages {
+        let text = content(message);
+        let chunk = match role(message) {
+            "user" => "user_message_chunk",
+            "assistant" => "agent_message_chunk",
+            "tool" => {
+                update(json!({
+                    "sessionUpdate": "tool_call_update",
+                    "toolCallId": message["tool_call_id"],
+                    "status": "completed",
+                    "content": [{"type": "content", "content": {"type": "text", "text": truncate(text, MAX_TOOL_OUTPUT)}}],
+                }));
+                continue;
+            }
+            _ => continue,
+        };
+        if !text.is_empty() {
+            update(json!({"sessionUpdate": chunk, "content": {"type": "text", "text": text}}));
+        }
+        for call in message["tool_calls"].as_array().into_iter().flatten() {
+            let name = call["function"]["name"].as_str().unwrap_or_default();
+            let args = call["function"]["arguments"].as_str().unwrap_or_default();
+            let args: Value = serde_json::from_str(args).unwrap_or_default();
+            update(json!({
+                "sessionUpdate": "tool_call",
+                "toolCallId": call["id"],
+                "title": tool_title("", name, &args),
+                "kind": tool_kind(name),
+                "status": "in_progress",
+                "rawInput": args,
+            }));
+        }
+    }
 }
 
 /// Die Modi, wie `session/new` sie dem Editor anbietet.
@@ -227,6 +297,12 @@ pub struct ServerOptions {
     pub images: bool,
     /// Stop outstanding work if a network client disconnects.
     pub cancel_on_disconnect: bool,
+    /// An unanswered permission request is denied after this time. `None` =
+    /// five minutes.
+    pub permission_timeout: Option<Duration>,
+    /// Offer `session/load`. Needs a factory that stores its sessions, see
+    /// [`serve_sessions`].
+    pub stored_sessions: bool,
 }
 
 /// Serve a single ACP connection with explicit prompt and disconnect policies.
@@ -238,7 +314,27 @@ pub fn serve_with_options(
     version: &str,
     options: ServerOptions,
 ) {
-    let wire = Arc::new(Wire::new(output));
+    let options = ServerOptions {
+        stored_sessions: false,
+        ..options
+    };
+    serve_sessions(unstored(factory), strategy, input, output, version, options);
+}
+
+/// Like [`serve_with_options`], with a factory that can store sessions.
+pub fn serve_sessions(
+    factory: SessionFactory,
+    strategy: RunStrategy,
+    input: impl BufRead + Send + 'static,
+    output: impl Write + Send + 'static,
+    version: &str,
+    options: ServerOptions,
+) {
+    let mut wire = Wire::new(output);
+    if let Some(timeout) = options.permission_timeout {
+        wire.request_timeout = timeout;
+    }
+    let wire = Arc::new(wire);
     // Antworten auf eigene Rückfragen stellt der Lese-Thread direkt zu; alles
     // andere kommt hier an. Am Ende der Verbindung werden wartende Rückfragen
     // gelöst, sonst hinge ein Auftrag für immer an einer Freigabe.
@@ -252,6 +348,7 @@ pub fn serve_with_options(
         (SessionMode::Ask, strategy)
     };
     let mut sessions: HashMap<String, Arc<Session>> = HashMap::new();
+    let mut files: HashMap<String, PathBuf> = HashMap::new();
     let mut auftraege: Vec<std::thread::JoinHandle<()>> = Vec::new();
 
     for msg in inbox {
@@ -263,7 +360,7 @@ pub fn serve_with_options(
                 json!({
                     "protocolVersion": PROTOCOL_VERSION,
                     "agentCapabilities": {
-                        "loadSession": false,
+                        "loadSession": options.stored_sessions,
                         "promptCapabilities": {"image": options.images, "audio": false, "embeddedContext": true},
                     },
                     "authMethods": [],
@@ -271,13 +368,38 @@ pub fn serve_with_options(
                 }),
             ),
             ("authenticate", Some(id)) => wire.respond(&id, json!({})),
-            ("session/new", Some(id)) => {
+            (method @ ("session/new" | "session/load"), Some(id))
+                if method == "session/new" || options.stored_sessions =>
+            {
                 let cwd = params["cwd"].as_str().unwrap_or(".").to_string();
-                let sid = format!("sitzung-{}", sessions.len() + 1);
+                let resume = method == "session/load";
+                let sid = if resume {
+                    params["sessionId"].as_str().unwrap_or("").to_string()
+                } else if options.stored_sessions {
+                    crate::sessions::new_session_id()
+                } else {
+                    format!("sitzung-{}", sessions.len() + 1)
+                };
+                // Two agents must not write one history. A session whose
+                // worker failed has no agent and may be loaded again.
+                if sessions.get(&sid).is_some_and(|s| s.is_open()) {
+                    wire.error(&id, -32602, &format!("Session '{sid}' is already open."));
+                    continue;
+                }
                 let mode = Arc::new(Mutex::new(start_mode));
                 let approve = permission_asker(wire.clone(), sid.clone(), mode.clone());
-                match factory(&cwd, approve) {
-                    Ok(agent) => {
+                let request = SessionRequest {
+                    cwd: &cwd,
+                    id: &sid,
+                    resume,
+                    approve,
+                };
+                match factory(request) {
+                    Ok((agent, file)) => {
+                        if resume {
+                            replay_history(&agent.memory.messages, &wire, &sid);
+                        }
+                        files.extend(file.map(|file| (sid.clone(), file)));
                         sessions.insert(
                             sid.clone(),
                             Arc::new(Session {
@@ -287,10 +409,11 @@ pub fn serve_with_options(
                                 pending_plan: Mutex::new(None),
                             }),
                         );
-                        wire.respond(
-                            &id,
-                            json!({"sessionId": sid, "modes": modes_json(start_mode)}),
-                        );
+                        let mut result = json!({"modes": modes_json(start_mode)});
+                        if !resume {
+                            result["sessionId"] = json!(sid);
+                        }
+                        wire.respond(&id, result);
                     }
                     Err(e) => wire.error(&id, -32603, &e),
                 }
@@ -343,7 +466,21 @@ pub fn serve_with_options(
                 });
                 drop(active);
                 let wire = wire.clone();
+                let file = files.get(&sid).cloned();
                 auftraege.push(std::thread::spawn(move || {
+                    // Before the first turn too: other state of a session
+                    // counts as orphaned as long as its file does not exist
+                    // (`sweep_context_dirs`).
+                    let save = |agent: &Agent| {
+                        if let Some(file) = &file {
+                            if let Err(e) = agent.memory.save(&file.to_string_lossy()) {
+                                eprintln!("[WARN] acp: session {sid} is not stored: {e}");
+                            }
+                        }
+                    };
+                    if file.as_ref().is_some_and(|file| !file.exists()) {
+                        save(&agent);
+                    }
                     let result = catch_unwind(AssertUnwindSafe(|| {
                         agent.with_prompt_images(images, |agent| {
                             run_turn(agent, &task, &sid, &cancel, &strategy, &wire, &session)
@@ -353,6 +490,7 @@ pub fn serve_with_options(
                     let prompt = active.take().unwrap();
                     let result = match result {
                         Ok(result) => {
+                            save(&agent);
                             *session.agent.lock().unwrap() = Some(agent);
                             result
                         }
@@ -2183,5 +2321,164 @@ mod tests {
             parts[3]["image_url"]["url"],
             "data:image/gif;base64,R0lGODlh"
         );
+    }
+
+    /// A connection to [`serve_sessions`]; `ask` returns the updates before
+    /// the response, and the response.
+    struct Client {
+        input: Sender<Vec<u8>>,
+        output: Receiver<String>,
+        server: std::thread::JoinHandle<()>,
+    }
+
+    impl Client {
+        fn connect(factory: SessionFactory, options: ServerOptions) -> Client {
+            let (input, rx) = channel();
+            let (tx, output) = channel();
+            let input_end = BufReader::new(Kanal(rx, Vec::new()));
+            let output_end = Rohschnitt(tx, Vec::new());
+            let strategy = RunStrategy::default();
+            let server = std::thread::spawn(move || {
+                serve_sessions(factory, strategy, input_end, output_end, "1.0", options)
+            });
+            Client {
+                input,
+                output,
+                server,
+            }
+        }
+
+        fn ask(&self, method: &str, params: Value) -> (Vec<Value>, Value) {
+            let request = json!({"jsonrpc":"2.0","id":"q","method":method,"params":params});
+            self.input
+                .send(format!("{request}\n").into_bytes())
+                .unwrap();
+            let mut before = Vec::new();
+            loop {
+                let line = self.output.recv_timeout(Duration::from_secs(10)).unwrap();
+                let message: Value = serde_json::from_str(&line).unwrap();
+                if message["id"] == "q" {
+                    return (before, message);
+                }
+                before.push(message["params"]["update"].clone());
+            }
+        }
+
+        fn close(self) {
+            drop(self.input);
+            self.server.join().unwrap();
+        }
+    }
+
+    const STORED: ServerOptions = ServerOptions {
+        images: false,
+        cancel_on_disconnect: false,
+        permission_timeout: None,
+        stored_sessions: true,
+    };
+
+    #[test]
+    fn a_stored_session_continues_over_a_new_connection() {
+        let dir = std::env::temp_dir().join(format!("agentkit_acp_load_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&dir);
+        let llm = Arc::new(FakeLlm::new(vec![
+            vec![Chunk::tool(0, "c1", "grep", r#"{"pattern":"x"}"#)],
+            vec![Chunk::text("first answer")],
+            vec![Chunk::text("second answer")],
+        ]));
+        let (model, files) = (llm.clone(), dir.clone());
+        let factory: SessionFactory = Arc::new(move |session: SessionRequest| {
+            let file = files.join(format!("{}.json", session.id));
+            if session.resume && !file.exists() {
+                return Err("not stored".into());
+            }
+            let mut tools = ToolRegistry::new();
+            tools.add("grep", "Search.", json!({"type": "object"}), |_| {
+                Ok("hit".into())
+            });
+            let mut agent = Agent::new(model.clone(), tools);
+            if session.resume {
+                let history = crate::ShortTermMemory::load(file.to_str().unwrap())?;
+                agent.adopt_history(history);
+            }
+            Ok((agent, Some(file)))
+        });
+        let prompt = |sid: &Value, text: &str| json!({"sessionId": sid, "prompt": [{"type": "text", "text": text}]});
+
+        let client = Client::connect(factory.clone(), STORED);
+        let (_, init) = client.ask("initialize", json!({}));
+        assert_eq!(init["result"]["agentCapabilities"]["loadSession"], true);
+        let (_, new) = client.ask("session/new", json!({"cwd": "/p"}));
+        let sid = new["result"]["sessionId"].clone();
+        let (_, other) = client.ask("session/new", json!({"cwd": "/p"}));
+        assert_ne!(other["result"]["sessionId"], sid);
+        client.ask("session/prompt", prompt(&sid, "first task"));
+        let load = json!({"sessionId": sid, "cwd": "/p", "mcpServers": []});
+        let (_, refused) = client.ask("session/load", load.clone());
+        assert_eq!(refused["error"]["code"], -32602, "still open: {refused}");
+        client.close();
+
+        let client = Client::connect(factory, STORED);
+        let (history, loaded) = client.ask("session/load", load);
+        assert_eq!(
+            loaded["result"]["modes"]["currentModeId"],
+            SessionMode::Ask.label()
+        );
+        let shown: Vec<Value> = history
+            .iter()
+            .map(|u| {
+                json!([
+                    u["sessionUpdate"],
+                    u["content"]["text"],
+                    u["toolCallId"],
+                    u["title"]
+                ])
+            })
+            .collect();
+        assert_eq!(
+            shown,
+            [
+                json!(["user_message_chunk", "first task", null, null]),
+                json!(["tool_call", null, "c1", "grep: x"]),
+                json!(["tool_call_update", null, "c1", null]),
+                json!(["agent_message_chunk", "first answer", null, null]),
+            ]
+        );
+        assert_eq!(history[2]["content"][0]["content"]["text"], "hit");
+        client.ask("session/prompt", prompt(&sid, "second task"));
+        let seen = llm.seen_messages.lock().unwrap()[2].clone();
+        let texts: Vec<&str> = seen.iter().map(content).collect();
+        assert!(texts.ends_with(&["first task", "", "hit", "first answer", "second task"]));
+        let (_, unknown) = client.ask("session/load", json!({"sessionId": "../x", "cwd": "/p"}));
+        assert_eq!(unknown["error"]["message"], "not stored");
+        client.close();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn a_server_without_stored_sessions_does_not_load_any() {
+        let options = ServerOptions::default();
+        let client = Client::connect(unstored(ls_agent()), options);
+        let (_, reply) = client.ask("session/load", json!({"sessionId": "a", "cwd": "/p"}));
+        assert_eq!(reply["error"]["code"], -32601);
+        client.close();
+    }
+
+    #[test]
+    fn the_permission_timeout_is_an_option() {
+        let options = ServerOptions {
+            permission_timeout: Some(Duration::from_millis(20)),
+            ..Default::default()
+        };
+        let client = Client::connect(unstored(ls_agent()), options);
+        let (_, new) = client.ask("session/new", json!({"cwd": "/p"}));
+        let sid = &new["result"]["sessionId"];
+        let prompt = json!({"sessionId": sid, "prompt": [{"type": "text", "text": "go"}]});
+        // Nobody answers. With the default the test would wait too long.
+        let (updates, reply) = client.ask("session/prompt", prompt);
+        assert_eq!(reply["result"]["stopReason"], "end_turn");
+        let denied = |u: &Value| u["content"][0]["content"]["text"] == "ABGELEHNT";
+        assert!(updates.iter().any(denied), "{updates:?}");
+        client.close();
     }
 }

@@ -122,7 +122,8 @@ impl Stage {
         let (tx, events) = channel();
         let out = wire.clone();
         let spawn: Spawn = Arc::new(move |_, _, _| Ok(Connection::new(out.clone())));
-        let chat = Chat::new(channel_.clone(), "c".into(), ws.0.clone(), spawn, tx);
+        let file = ws.0.join("sessions/c");
+        let chat = Chat::new(channel_.clone(), "c".into(), ws.0.clone(), spawn, tx, file);
         Stage {
             chat,
             channel: channel_,
@@ -374,7 +375,7 @@ fn an_unanswered_or_unseen_question_is_not_approved() {
     let mut s = Stage::running("expired");
     s.ask(70, "Shell: x");
     let message = s.channel.count.lock().unwrap().to_string();
-    s.chat.tick(Instant::now() + QUESTION_TIMEOUT);
+    s.chat.tick(Instant::now() + PERMISSION_TIMEOUT);
     assert!(s.channel.take()[1].contains("denied"));
     s.click(&message, 0);
     assert!(s.sent().is_empty());
@@ -543,4 +544,69 @@ fn a_path_is_no_command() {
     for text in ["/srv/app is broken", "/", "hello /stop"] {
         assert_eq!(command(text), None, "{text}");
     }
+}
+
+/// The agent can load sessions; `stored` was the session before the restart.
+fn restarted(name: &str, stored: Option<&str>) -> Stage {
+    let mut s = Stage::new(name);
+    s.chat.store_session(stored);
+    s.user("go on");
+    s.sent();
+    s.agent(json!({"id": 1, "result": {"agentCapabilities": {"loadSession": true}}}));
+    s
+}
+
+#[test]
+fn a_new_session_is_loaded_after_a_restart_until_new() {
+    let mut s = restarted("resume", None);
+    assert_eq!(s.sent()[0]["method"], "session/new");
+    s.agent(json!({"id": 2, "result": {"sessionId": "s1"}}));
+    assert_eq!(s.chat.stored_session().as_deref(), Some("s1"));
+
+    let mut s = restarted("resume", Some("s1"));
+    let sent = s.sent();
+    assert_eq!(sent[0]["method"], "session/load");
+    assert_eq!(sent[0]["params"]["sessionId"], "s1");
+    assert_eq!(sent[0]["params"]["cwd"], s.ws.0.to_str().unwrap());
+    s.text("an old answer");
+    s.tool("an old step");
+    s.agent(json!({"id": 2, "result": {}}));
+    let sent = s.sent();
+    assert_eq!(sent[0]["params"]["sessionId"], "s1");
+    assert!(prompt_text(&sent[0]).starts_with("go on"));
+    s.text("The new answer.");
+    s.done(3, "end_turn");
+    let log = s.channel.take();
+    assert!(log[0].starts_with("Session continued in "), "{log:?}");
+    assert_eq!(log[1..], ["The new answer."], "the history is not repeated");
+
+    s.user("/new");
+    assert_eq!(s.chat.stored_session(), None);
+}
+
+#[test]
+fn a_session_that_cannot_be_loaded_is_replaced() {
+    let mut s = restarted("replace", Some("lost"));
+    s.sent();
+    s.agent(json!({"id": 2, "error": {"code": -32603, "message": "no such session"}}));
+    assert_eq!(s.sent()[0]["method"], "session/new");
+    assert_eq!(s.chat.stored_session().as_deref(), Some("lost"));
+    s.agent(json!({"id": 3, "result": {"sessionId": "s2"}}));
+    assert_eq!(s.chat.stored_session().as_deref(), Some("s2"));
+    assert!(prompt_text(&s.sent()[0]).starts_with("go on"));
+    let log = s.channel.take();
+    assert!(log[0].contains("no such session"), "{log:?}");
+    assert!(log[1].starts_with("New session in "), "{log:?}");
+}
+
+/// Nothing starts, for example without a key for the model. The session must
+/// survive that.
+#[test]
+fn a_failed_start_keeps_the_stored_session() {
+    let mut s = restarted("keep", Some("s1"));
+    for id in [2, 3] {
+        s.agent(json!({"id": id, "error": {"code": -32603, "message": "no key"}}));
+    }
+    assert!(s.chat.agent.is_none());
+    assert_eq!(s.chat.stored_session().as_deref(), Some("s1"));
 }
