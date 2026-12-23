@@ -54,6 +54,7 @@ pub mod mailbox;
 pub mod member;
 pub mod message;
 pub mod runtime;
+pub mod spec;
 pub mod supervisor;
 pub mod tools;
 pub mod topology;
@@ -64,8 +65,8 @@ pub use completion::{
 };
 pub use directory::{sorted_peer_ids, PeerDirectory};
 pub use dynamic::{
-    add_swarm_tool, forward_swarm_events, ExtraMemberTools, SwarmLimits, SwarmToolConfig,
-    SWARM_EVENT_KIND, SWARM_RESULT_KIND, SWARM_SYSTEM,
+    add_swarm_tool, forward_swarm_events, ExtraMemberTools, SwarmToolConfig, SWARM_EVENT_KIND,
+    SWARM_RESULT_KIND, SWARM_SYSTEM,
 };
 pub use error::SwarmError;
 pub use events::{SwarmEvent, SwarmEventBus};
@@ -75,4 +76,5 @@ pub use message::{
     AgentCommand, AgentId, DeliveryResult, MessageKind, Recipient, SwarmMessage, RUNTIME_SENDER,
 };
 pub use runtime::{Swarm, SwarmBuilder, SwarmHandle, DEFAULT_MAX_HOPS, DEFAULT_MAX_MESSAGES};
+pub use spec::SwarmLimits;
 pub use topology::Topology;
