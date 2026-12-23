@@ -1235,6 +1235,12 @@ continues it. `/new` starts a new one. The gateway keeps the session of each cha
 `gateway.sessions/` next to `gateway.json`; the history is an ordinary
 [session file](#17-repl-befehle-und-tui-tasten) of the project.
 
+You can use the terminal and the chat in the same project at the same time, but not in the
+same session: each side writes the whole history after its turn and so overwrites the turns
+of the other. A plain `agentkit` starts a session of its own. `agentkit -c` continues the
+latest session of the project, which can be the one of the chat; stop the gateway first if
+you want to take that one over.
+
 **Security.** Whoever controls a listed Telegram account can read and change the files of
 the project and approve commands. Therefore `-y` is refused, only listed users in listed
 chats are served, and strangers get no answer. All messages and files pass through the
