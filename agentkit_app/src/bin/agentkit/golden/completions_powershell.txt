@@ -4,7 +4,7 @@
 Register-ArgumentCompleter -Native -CommandName agentkit -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
     $opts = @(
-        'completions','read-pdf','config','work','viz','graph','workspace','checkpoints','skills','plugins','mcp-serve','acp','run','-w','--workspace','-s','--strategy','--skills','--agents','--agents-only','--session','-c','--continue','--resume','--model','--reasoning-effort','--notify',
+        'completions','read-pdf','config','work','viz','graph','workspace','checkpoints','skills','plugins','mcp-serve','acp','gateway','run','-w','--workspace','-s','--strategy','--skills','--agents','--agents-only','--session','-c','--continue','--resume','--model','--reasoning-effort','--notify',
         '--provider','--demo','--max-steps','--mode','--no-subagents','--swarm','--no-swarm','--swarm-spec','--no-project-instructions',
         '-y','--yes','--steps','--no-color','-p','--print','--tui','--repl','--format',
         '--dry-run','--verify','--shell-timeout','--max-context','--json-retries',

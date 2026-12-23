@@ -44,6 +44,9 @@ BETRIEBSARTEN:
   (z. B. Zed); Shell-Freigaben fragt der Editor. Über stdio, oder
   auf einem anderen Rechner: dort `acp --listen ADDR:PORT -w WURZEL`,
   beim Editor `acp --connect HOST:PORT [--dir PFAD]`
+  agentkit gateway         talk to the agent from Telegram, with approvals as buttons
+  and files in both directions (feature `gateway`).
+  Details: `agentkit gateway --help`
   agentkit run NAME        eigener Befehl aus ~/.agentkit/commands/NAME.md (Frontmatter =
   Einstellungen wie --profile, Text = System-Prompt) oder aus
   einem Plugin. Als Symlink (`ln -s agentkit NAME`) geht auch

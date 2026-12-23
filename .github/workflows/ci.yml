@@ -110,6 +110,16 @@ jobs:
               --locked --features "work graph"
             fmt: true
             clippy_deny: true
+          - crate: agentkit_gateway
+            tests: |
+              --locked
+              --locked --features telegram
+            builds: ""
+            clippy_args: |
+              --locked
+              --locked --features telegram
+            fmt: true
+            clippy_deny: true
           - crate: agentkit_app
             tests: |
               --locked --no-default-features

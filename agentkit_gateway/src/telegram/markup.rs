@@ -1,0 +1,171 @@
+//! Markdown as models write it → the HTML subset of Telegram.
+//!
+//! Not a Markdown parser: code, bold and headings are converted, the rest
+//! stays as text. Every tag is closed in the line that opens it, so the result
+//! is always valid.
+
+/// Telegram accepts 4096 UTF-16 units per message. The rest is room for the
+/// fences that [`split`] adds.
+const PART: usize = 3_900;
+
+fn units(text: &str) -> usize {
+    text.chars().map(char::len_utf16).sum()
+}
+
+fn is_fence(line: &str) -> bool {
+    line.trim_start().starts_with("```")
+}
+
+/// Splits a text into messages, at line ends where possible. A code block cut
+/// in two is closed in the first message and opened again in the next.
+pub(super) fn split(text: &str) -> Vec<String> {
+    let mut parts = Vec::new();
+    let mut part = String::new();
+    let mut in_code = false;
+    for line in text.split_inclusive('\n') {
+        let mut rest = line;
+        while units(&part) + units(rest) > PART {
+            let opened = if in_code { "```\n" } else { "" };
+            if part.len() > opened.len() {
+                if in_code {
+                    part.push_str("```");
+                }
+                parts.push(std::mem::take(&mut part));
+                part.push_str(opened);
+                continue;
+            }
+            // A single line longer than a message.
+            let mut room = PART - units(&part);
+            let cut = rest
+                .char_indices()
+                .find(|(_, c)| {
+                    let fits = c.len_utf16() <= room;
+                    room = room.saturating_sub(c.len_utf16());
+                    !fits
+                })
+                .map_or(rest.len(), |(i, _)| i);
+            part.push_str(&rest[..cut]);
+            rest = &rest[cut..];
+        }
+        part.push_str(rest);
+        if is_fence(line) {
+            in_code = !in_code;
+        }
+    }
+    // Telegram refuses a message of white space alone.
+    parts.push(part);
+    parts.retain(|p| !p.trim().is_empty());
+    parts
+}
+
+fn escape(text: &str) -> String {
+    text.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+}
+
+pub(super) fn to_html(text: &str) -> String {
+    let mut out: Vec<String> = Vec::new();
+    let mut code: Option<Vec<&str>> = None;
+    let block = |lines: Vec<&str>| format!("<pre>{}</pre>", escape(&lines.join("\n")));
+    for line in text.lines() {
+        match (&mut code, is_fence(line)) {
+            (None, true) => code = Some(Vec::new()),
+            (Some(_), true) => out.extend(code.take().map(block)),
+            (Some(lines), false) => lines.push(line),
+            (None, false) => out.push(line_to_html(line)),
+        }
+    }
+    out.extend(code.map(block));
+    out.join("\n")
+}
+
+fn line_to_html(line: &str) -> String {
+    let heading = line.trim_start_matches('#');
+    let level = line.len() - heading.len();
+    if (1..=6).contains(&level) && heading.starts_with(' ') {
+        return format!("<b>{}</b>", escape(&heading.trim().replace("**", "")));
+    }
+    // Every second piece is between backticks.
+    let pieces: Vec<&str> = line.split('`').collect();
+    if pieces.len() % 2 == 0 {
+        return bold(line);
+    }
+    let convert = |(i, piece): (usize, &&str)| match i % 2 {
+        1 if !piece.is_empty() => format!("<code>{}</code>", escape(piece)),
+        _ => bold(piece),
+    };
+    pieces.iter().enumerate().map(convert).collect()
+}
+
+fn bold(text: &str) -> String {
+    let pieces: Vec<&str> = text.split("**").collect();
+    if pieces.len() % 2 == 0 {
+        return escape(text);
+    }
+    let convert = |(i, piece): (usize, &&str)| match i % 2 {
+        1 if !piece.is_empty() => format!("<b>{}</b>", escape(piece)),
+        _ => escape(piece),
+    };
+    pieces.iter().enumerate().map(convert).collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn code_bold_and_headings_are_converted_and_the_rest_is_escaped() {
+        for (markdown, html) in [
+            ("a < b & c", "a &lt; b &amp; c"),
+            ("## Result", "<b>Result</b>"),
+            ("#tag", "#tag"),
+            ("is **very** good", "is <b>very</b> good"),
+            (
+                "run `a<b> **x**` now",
+                "run <code>a&lt;b&gt; **x**</code> now",
+            ),
+            (
+                "```rust\nlet a: Vec<u8>;\n```\nok",
+                "<pre>let a: Vec&lt;u8&gt;;</pre>\nok",
+            ),
+            ("```\nopen", "<pre>open</pre>"),
+            // Unpaired marks stay as they are.
+            ("2 ** 3", "2 ** 3"),
+            ("a ` b", "a ` b"),
+            ("**use `x`**", "**use <code>x</code>**"),
+        ] {
+            assert_eq!(to_html(markdown), html, "{markdown}");
+        }
+    }
+
+    #[test]
+    fn long_texts_are_split_without_losing_a_character() {
+        assert_eq!(split("short"), ["short"]);
+        assert!(split(" \n").is_empty());
+
+        let lines: String = (0..2000).map(|n| format!("line {n}\n")).collect();
+        let parts = split(&lines);
+        assert_eq!(parts.concat(), lines);
+        assert!(parts.iter().all(|p| units(p) <= 4096 && p.ends_with('\n')));
+
+        // One line, and characters that count twice.
+        let long = "😀".repeat(5000);
+        let parts = split(&long);
+        assert_eq!(parts.concat(), long);
+        assert!(parts.iter().all(|p| units(p) <= 4096));
+    }
+
+    #[test]
+    fn a_split_code_block_stays_code_in_every_part() {
+        let text = format!("```\n{}```\nend", "0123456789\n".repeat(1000));
+        let parts = split(&text);
+        assert!(parts.len() > 2);
+        for part in &parts {
+            let fences = part.lines().filter(|l| is_fence(l)).count();
+            assert_eq!(fences % 2, 0, "{part}");
+            assert!(units(part) <= 4096);
+        }
+        assert_eq!(parts.concat().matches("0123456789").count(), 1000);
+    }
+}

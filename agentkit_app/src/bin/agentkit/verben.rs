@@ -841,6 +841,129 @@ Shell-Ausgaben, Modellantworten, also möglicherweise Geheimnisse. Er bindet
 deshalb ausschließlich an 127.0.0.1, und jede Anfrage braucht das Token aus
 der beim Start ausgegebenen URL. Er ist rein lesend.";
 
+/// Help of the `gateway` verb, also without the feature.
+pub(super) const GATEWAY_HELP: &str = "\
+agentkit gateway — talk to the agent from a chat client (Telegram)
+
+USAGE:
+  agentkit gateway [--config FILE] [AGENT OPTIONS]
+
+OPTIONS:
+  --config FILE   settings (default: ~/.agentkit/gateway.json):
+                  {\"telegram\": {
+                    \"token\": \"<token from @BotFather>\",
+                    \"users\": [<your user ID>],
+                    \"chats\": {\"<chat ID>\": \"/absolute/path/of/the/project\"}
+                  }}
+                  AGENTKIT_TELEGRAM_TOKEN replaces the token in the file.
+  -h, --help      this help
+
+All other options go to the agent, e.g. --provider, --model, --sandbox. -y is
+refused: whoever takes over the chat account could then run any command.
+
+Only listed users in listed chats are served. In a private chat the chat ID is
+the user ID. To find it, start the gateway with an empty list, write to the bot
+and read the log line on stderr.
+
+IN THE CHAT:
+  text, documents, images   a task; during a run a correction
+  /stop /new /plan /ask     control the session
+  /get PATH                 send a file of the project";
+
+#[cfg(not(feature = "gateway"))]
+pub(super) fn run_gateway_cmd(rest: &[String]) -> std::io::Result<()> {
+    if rest.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{GATEWAY_HELP}");
+        return Ok(());
+    }
+    eprintln!(
+        "[ERROR] This build does not contain the chat gateway (built without the feature \
+         `gateway` — cargo build --features gateway)."
+    );
+    std::process::exit(ExitCode::GeneralError.code());
+}
+
+/// `agentkit gateway …`: checks the settings and serves the chat client. The
+/// agents run as `agentkit acp` processes of the same executable.
+#[cfg(feature = "gateway")]
+pub(super) fn run_gateway_cmd(rest: &[String]) -> std::io::Result<()> {
+    use agentkit_gateway::telegram::{Telegram, DEFAULT_API, TOKEN_ENV};
+
+    if rest.iter().any(|a| a == "-h" || a == "--help") {
+        println!("{GATEWAY_HELP}");
+        return Ok(());
+    }
+    let refuse = |e: String| -> ! {
+        eprintln!("[ERROR] gateway: {e}");
+        std::process::exit(ExitCode::ContextError.code());
+    };
+    let mut rest = rest.to_vec();
+    let file = super::args::nimm_option(&mut rest, "--config")
+        .unwrap_or_else(|e| refuse(e))
+        .map(PathBuf::from)
+        .or_else(|| agentkit::config_dir().map(|dir| dir.join("gateway.json")))
+        .unwrap_or_else(|| refuse("no configuration directory; use --config FILE".into()));
+    if let Err(e) = check_agent_options(&rest) {
+        refuse(e);
+    }
+    let config = agentkit_gateway::Config::load(&file).unwrap_or_else(|e| refuse(e));
+    let access = config.telegram.access().unwrap_or_else(|e| refuse(e));
+    let token = std::env::var(TOKEN_ENV)
+        .ok()
+        .or(config.telegram.token)
+        .map(|t| t.trim().to_string())
+        .filter(|t| !t.is_empty())
+        .unwrap_or_else(|| refuse(format!("no bot token in {} or {TOKEN_ENV}", file.display())));
+    if access.users.is_empty() || access.chats.is_empty() {
+        eprintln!("[WARN] gateway: no user or no chat configured, so every message is ignored.");
+    }
+    let mut agent_args = vec![
+        "acp".to_string(),
+        super::server::CANCEL_ON_DISCONNECT.to_string(),
+    ];
+    agent_args.extend(rest);
+    let agent = agentkit_gateway::AgentCommand {
+        program: std::env::current_exe()?,
+        args: agent_args,
+        hidden_env: vec![TOKEN_ENV.to_string()],
+    };
+    let api = config.telegram.api.as_deref().unwrap_or(DEFAULT_API);
+    let channel = std::sync::Arc::new(Telegram::new(api, &token));
+    if let Err(e) = agentkit_gateway::run(channel, access, agent) {
+        eprintln!("[ERROR] gateway: {e}");
+        std::process::exit(ExitCode::ApiError.code());
+    }
+    Ok(())
+}
+
+/// Checks the options for the agent at the start of the gateway and not with
+/// the first message. Unknown options end the process in the parser.
+#[cfg(feature = "gateway")]
+fn check_agent_options(rest: &[String]) -> Result<(), String> {
+    for name in ["--listen", "--connect", "--dir"] {
+        if super::args::nimm_option(&mut rest.to_vec(), name) != Ok(None) {
+            return Err(format!("{name} belongs to `agentkit acp`"));
+        }
+    }
+    for name in ["-w", "--workspace"] {
+        if super::args::nimm_option(&mut rest.to_vec(), name) != Ok(None) {
+            return Err(format!(
+                "{name}: the directories are in gateway.json, one per chat"
+            ));
+        }
+    }
+    let args = super::args::Args::parse_with(rest, None);
+    if args.yes {
+        return Err(
+            "-y / --mode auto is not allowed: commands need an approval in the chat".into(),
+        );
+    }
+    if !args.prompt.trim().is_empty() {
+        return Err(format!("unexpected argument '{}'", args.prompt.trim()));
+    }
+    Ok(())
+}
+
 /// `agentkit graph …` ohne Feature `graph`.
 #[cfg(not(feature = "graph"))]
 pub(super) fn run_graph_cmd(_rest: &[String]) -> std::io::Result<()> {
@@ -1660,6 +1783,24 @@ mod tests {
             pruefe(&["--port=0", "--open"]).unwrap(),
             v(&["--port", "0", "--open"])
         );
+    }
+
+    #[cfg(feature = "gateway")]
+    #[test]
+    fn the_gateway_refuses_options_that_do_not_fit() {
+        let check = |xs: &[&str]| check_agent_options(&v(xs));
+        assert_eq!(check(&["--demo", "--mode", "plan"]), Ok(()));
+        for (options, reason) in [
+            (&["-y"][..], "-y"),
+            (&["--mode", "auto"], "-y"),
+            (&["-w", "x"], "gateway.json"),
+            (&["--workspace=x"], "gateway.json"),
+            (&["--listen", "x:1"], "acp"),
+            (&["hello"], "hello"),
+        ] {
+            let error = check(options).unwrap_err();
+            assert!(error.contains(reason), "{options:?}: {error}");
+        }
     }
 
     #[test]

@@ -39,6 +39,7 @@ name = "agentkit-app"
 version = "0.34.0-rc.4"
 dependencies = [
  "agentkit",
+ "agentkit-gateway",
  "agentkit-graph",
  "agentkit-swarm",
  "agentkit-viz",
@@ -48,6 +49,16 @@ dependencies = [
  "rustyline",
  "serde_json",
  "sha2",
+ "ureq",
+]
+
+[[package]]
+name = "agentkit-gateway"
+version = "0.1.0"
+dependencies = [
+ "base64 0.22.1",
+ "serde",
+ "serde_json",
  "ureq",
 ]
 

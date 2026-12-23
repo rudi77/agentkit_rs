@@ -1169,6 +1169,63 @@ bindet.
 
 ---
 
+### agentkit from a chat (Telegram)
+
+`agentkit gateway` connects a Telegram bot with the agent. The gateway runs on the
+computer with the projects and asks Telegram for new messages, so it needs no public
+address.
+
+1. In Telegram, write `/newbot` to `@BotFather` and copy the token.
+2. Create `~/.agentkit/gateway.json`:
+
+   ```json
+   {
+     "telegram": {
+       "token": "123456:ABC...",
+       "users": [],
+       "chats": {}
+     }
+   }
+   ```
+
+   The environment variable `AGENTKIT_TELEGRAM_TOKEN` replaces `token`.
+3. Start `agentkit gateway` and write to the bot. The log shows
+   `ignored user 111111 in chat 111111 (not configured)`.
+4. Enter both IDs and restart. In a private chat they are the same:
+
+   ```json
+   "users": [111111],
+   "chats": {"111111": "/srv/projects/shop"}
+   ```
+
+Each chat works in its own directory with its own session. For a second project, create a
+group with the bot and add the chat ID of the group. By default a bot in a group only sees
+commands and replies to its messages; `/setprivacy` at `@BotFather` changes that.
+
+Other options go to the agent, for example
+`agentkit gateway --provider anthropic --sandbox`.
+
+| In the chat | Effect |
+|---|---|
+| a text | a task; during a run a correction |
+| a document or image, with or without text | is stored in `.agentkit/chat/` of the project and named to the agent; images are also shown to a model that can read them |
+| `/get PATH` | sends a file of the project |
+| `/stop`, `/new` | stops the run, starts a new session |
+| `/plan`, `/ask` | plan first and then decide, or run tasks directly |
+
+You can also ask the agent for a file ("send me the report as a PDF"); it attaches it to
+its answer. Only files inside the project directory are sent. Telegram limits a bot to
+20 MB per received and 50 MB per sent file.
+
+Shell commands need an approval by a button. A question without an answer counts as denied
+after five minutes. The end of the gateway also ends the sessions.
+
+**Security.** Whoever controls a listed Telegram account can read and change the files of
+the project and approve commands. Therefore `-y` is refused, only listed users in listed
+chats are served, and strangers get no answer. All messages and files pass through the
+servers of Telegram and are not end-to-end encrypted. On Linux, `--sandbox` also limits
+what approved commands can write.
+
 ## 13. Sicherheit
 
 - **Sandbox:** Alle Datei-/Ausführ-Werkzeuge sind auf das Arbeitsverzeichnis (`-w`) beschränkt.

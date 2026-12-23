@@ -18,7 +18,7 @@ _agentkit() {
     [[ "${COMP_WORDS[1]}" =~ ^(acp|mcp-serve)$ || " ${COMP_WORDS[*]} " =~ " "(--tui|--repl)" " ]] || opts="$opts --image"
     # Erstes Wort: auch die Verben `completions`/`read-pdf`/`config`/`work` anbieten.
     if [ "$COMP_CWORD" -eq 1 ]; then
-        COMPREPLY=( $(compgen -W "completions read-pdf config work viz graph workspace checkpoints skills plugins mcp-serve acp run $opts" -- "$cur") )
+        COMPREPLY=( $(compgen -W "completions read-pdf config work viz graph workspace checkpoints skills plugins mcp-serve acp gateway run $opts" -- "$cur") )
         return 0
     fi
     case "$prev" in

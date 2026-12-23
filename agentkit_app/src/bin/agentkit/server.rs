@@ -17,6 +17,9 @@ use super::freigabe::policy_ohne_rueckfrage;
 use super::render::Renderer;
 use super::{install_ctrlc_handler, start, Pal, VERSION};
 
+/// `agentkit acp` over stdio: the end of stdin stops the current run.
+pub(super) const CANCEL_ON_DISCONNECT: &str = "--cancel-on-disconnect";
+
 fn reject_image_flag(args: &super::Args) {
     if !args.images.is_empty() {
         exit_usage_error("--image is for one-shot prompts. Send images in ACP prompt blocks.");
@@ -153,6 +156,10 @@ pub(super) fn run_acp(rest: &[String], command: Option<&serde_json::Value>) -> s
     // Vor dem allgemeinen Parser: die drei Optionen gibt es nur hier.
     let mut nimm = |name: &str| nimm_option(&mut rest, name).unwrap_or_else(|e| abbruch(e));
     let (listen, connect, dir) = (nimm("--listen"), nimm("--connect"), nimm("--dir"));
+    // Set by the chat gateway: without it, a run would go on unattended after
+    // the end of the gateway, and nobody could stop it.
+    let pos = meta_option_pos(&rest, CANCEL_ON_DISCONNECT);
+    let cancel_on_disconnect = pos.map(|pos| rest.remove(pos)).is_some();
     if listen.is_some() && connect.is_some() {
         abbruch("--listen und --connect schließen sich aus.".to_string());
     }
@@ -266,7 +273,7 @@ pub(super) fn run_acp(rest: &[String], command: Option<&serde_json::Value>) -> s
         VERSION,
         agentkit::acp::ServerOptions {
             images,
-            ..Default::default()
+            cancel_on_disconnect,
         },
     );
     Ok(())
