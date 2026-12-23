@@ -292,6 +292,7 @@ fn kette_spec(auftrag: &str) -> Value {
     json!({
         "auftrag": auftrag,
         "topologie": "kette",
+        "abschluss": "abstimmung",
         "agenten": [
             {"id": "a", "system": "Du entwirfst."},
             {"id": "b", "system": "Du prüfst."}
@@ -841,6 +842,7 @@ fn default_quorum_bleibt_in_einer_kette_erreichbar() {
         json!({
             "auftrag": "Schließt ab.",
             "topologie": "kette",
+            "abschluss": "abstimmung",
             // Kurz, damit ein Rückfall auf das alte Verhalten schnell auffällt
             // statt den Test 900 s hängen zu lassen.
             "max_laufzeit_s": 5,
@@ -897,6 +899,7 @@ fn stern_quorum_folgt_dem_schwaechsten_mitglied() {
         json!({
             "auftrag": "Schließt ab.",
             "topologie": "stern",
+            "abschluss": "abstimmung",
             "max_laufzeit_s": 5,
             "agenten": [{"id": "nabe"}, {"id": "blatt1"}, {"id": "blatt2"}]
         }),
@@ -1468,6 +1471,7 @@ fn extra_member_tools_landen_mit_richtiger_id_in_jedem_mitglied() {
         json!({
             "auftrag": "Notiert etwas und schließt ab.",
             "topologie": "kette",
+            "abschluss": "abstimmung",
             "max_laufzeit_s": 5,
             "agenten": [
                 {"id": "a", "system": "Du entwirfst."},

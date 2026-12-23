@@ -162,6 +162,7 @@ fn mcp_results_are_evidence_once_and_only_for_the_calling_session() {
     let swarm = json!({
         "auftrag": "go",
         "topologie": "kette",
+        "abschluss": "abstimmung",
         "agenten": [{"id": "a", "system": "Call."}, {"id": "b", "system": "Vote."}],
     });
     a.tools.call("swarm", swarm).unwrap();

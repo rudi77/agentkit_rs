@@ -19,6 +19,10 @@ impl Topology {
         Topology::default()
     }
 
+    pub(crate) fn is_empty(&self) -> bool {
+        self.edges.is_empty()
+    }
+
     /// Verbindet zwei Agenten in beide Richtungen.
     pub fn connect_bidirectional(&mut self, a: &str, b: &str) {
         self.edges.insert((a.to_string(), b.to_string()));

@@ -11,7 +11,8 @@
 //! Verlauf pro Agent. Die Memory bleibt über Nachrichten hinweg erhalten
 //! (`run_on_bus` appended nur).
 
-use crate::completion::{DeadLetter, MessageBudget};
+use crate::board::Board;
+use crate::completion::{CompletionPolicy, DeadLetter, MessageBudget};
 use crate::directory::PeerDirectory;
 use crate::events::{SwarmEvent, SwarmEventBus};
 use crate::message::{
@@ -65,9 +66,112 @@ pub(crate) struct SwarmToolContext {
     /// Ab da werden fachliche Nachrichten nicht mehr zugestellt — siehe
     /// [`DeliveryResult::SwarmCompleted`].
     pub completed: Arc<AtomicBool>,
+    /// Decides which tools this member gets and what its messages tell it.
+    pub policy: CompletionPolicy,
+    /// `None` without a board.
+    pub board: Option<Arc<Board>>,
+    /// Board revision this member has seen, for the note about changes.
+    pub board_seen: AtomicU64,
+    /// The members work through the board's tasks (`SwarmBuilder::task_pool`).
+    pub task_pool: bool,
 }
 
+/// Changed board entries listed in a note; the rest is only counted.
+const NOTED_ENTRIES: usize = 10;
+
 impl SwarmToolContext {
+    /// Does this member submit the swarm's result?
+    pub fn decides(&self) -> bool {
+        matches!(&self.policy, CompletionPolicy::Decider { agent } if *agent == self.self_id)
+    }
+
+    /// The message as the turn's prompt, with what the completion rule asks
+    /// for and what changed on the board since the member's last turn.
+    fn prompt_for(&self, message: &SwarmMessage) -> String {
+        let mut prompt = match &self.policy {
+            CompletionPolicy::Consensus { .. } => message.render_prompt(),
+            _ if message.kind != MessageKind::Task => message.render_with(""),
+            CompletionPolicy::Decider { agent } if *agent == self.self_id => message.render_with(
+                "Note: this is the task of the swarm. It comes from the runtime, so there is \
+                 nobody to reply to. Distribute work with `swarm_send` or `swarm_broadcast` \
+                 and finish with `swarm_submit`.",
+            ),
+            CompletionPolicy::Decider { agent } => message.render_with(&format!(
+                "Note: this is the task of the swarm. It comes from the runtime, so there is \
+                 nobody to reply to. Pass your results on with `swarm_send`; '{agent}' submits \
+                 the final result."
+            )),
+            CompletionPolicy::Collect => message.render_with(
+                "Note: this comes from the runtime, so there is nobody to reply to. Your final \
+                 answer of this turn is your part of the result.",
+            ),
+        };
+        if let Some(note) = self.board_note() {
+            prompt.push_str("\n\n");
+            prompt.push_str(&note);
+        }
+        prompt
+    }
+
+    /// Short on purpose: the entries are read on demand with `board_read`.
+    fn board_note(&self) -> Option<String> {
+        let board = self.board.as_ref()?;
+        let (changed, revision) =
+            board.changes(&self.self_id, self.board_seen.load(Ordering::SeqCst));
+        self.board_seen.store(revision, Ordering::SeqCst);
+        if changed.is_empty() {
+            return None;
+        }
+        let mut note =
+            String::from("[BOARD] Changed since your last turn (`board_read` shows all):");
+        for e in changed.iter().take(NOTED_ENTRIES) {
+            note.push_str(&format!(
+                "\n- {}: {}",
+                crate::tools::entry_head(e),
+                agentkit::one_line(&e.text, 100)
+            ));
+        }
+        if changed.len() > NOTED_ENTRIES {
+            note.push_str(&format!("\n- and {} more", changed.len() - NOTED_ENTRIES));
+        }
+        Some(note)
+    }
+
+    pub fn publish_board(&self, entry: crate::BoardEntry) {
+        self.swarm_bus.publish(SwarmEvent::BoardChanged { entry });
+    }
+
+    /// What the end of a turn means for the swarm: under
+    /// [`CompletionPolicy::Collect`] the answer is the member's part, and a
+    /// failed turn gives back the tasks the member had taken.
+    fn after_turn(&self, answer: &str, success: bool) {
+        if !success {
+            for entry in self.board.iter().flat_map(|b| b.release(&self.self_id)) {
+                self.publish_board(entry);
+            }
+        }
+        if self.policy == CompletionPolicy::Collect && !self.completed.load(Ordering::SeqCst) {
+            let part = if answer.trim().is_empty() {
+                NO_ANSWER
+            } else {
+                answer
+            };
+            self.submit(part.to_string());
+        }
+    }
+
+    /// Hands a result to the completion actor, free of the message budget.
+    pub fn submit(&self, content: String) -> bool {
+        let kind = MessageKind::Proposal;
+        let message = self.new_message(Recipient::Broadcast, kind, content, None, None, 0);
+        if self.completion_tx.try_send(message.clone()).is_err() {
+            return false;
+        }
+        self.swarm_bus
+            .publish(SwarmEvent::ResultSubmitted { message });
+        true
+    }
+
     pub fn next_message_id(&self) -> String {
         format!("msg-{}", self.msg_seq.fetch_add(1, Ordering::SeqCst) + 1)
     }
@@ -198,15 +302,14 @@ impl SwarmToolContext {
 /// Verhaltenskontrakte für Abbruch/Fehler. Exact-Match ist bewusst: das
 /// theoretische Restrisiko, dass ein Modell wortwörtlich so antwortet, ist
 /// akzeptiert (README, "Bewusste Design-Entscheidungen").
-fn is_failure_sentinel(answer: &str) -> bool {
-    matches!(
-        answer,
-        CANCELLED | "(keine Antwort)" | "(max_steps erreicht)"
-    )
+pub(crate) fn is_failure_sentinel(answer: &str) -> bool {
+    matches!(answer, CANCELLED | NO_ANSWER | "(max_steps erreicht)")
 }
 
 /// agentkit's answer for a cancelled run (see `is_failure_sentinel`).
 const CANCELLED: &str = "(abgebrochen)";
+/// agentkit's answer for a run without any text.
+const NO_ANSWER: &str = "(keine Antwort)";
 
 /// Verbleibende Mailbox-Einträge beim Shutdown in Dead Letters überführen —
 /// nichts geht stillschweigend verloren.
@@ -237,7 +340,7 @@ fn run_turn(
     seq: i64,
     turn_timeout: Option<Duration>,
 ) -> (String, bool) {
-    let prompt = message.render_prompt();
+    let prompt = ctx.prompt_for(message);
     let Some(limit) = turn_timeout else {
         let answer = agent.run_on_bus(&prompt, agent_bus, seq, Some(&ctx.cancel), &ctx.self_id);
         return (answer, false);
@@ -367,10 +470,16 @@ pub(crate) fn actor_loop(
                 let seq = turn_seq.fetch_add(1, Ordering::SeqCst);
                 let (answer, timed_out) =
                     run_turn(&mut agent, &message, &ctx, &agent_bus, seq, turn_timeout);
+                let success = !is_failure_sentinel(&answer);
+                // Before `TurnCompleted`: with it the swarm may count as
+                // idle, and the part must not come after that.
+                if !stop.load(Ordering::SeqCst) {
+                    ctx.after_turn(&answer, success);
+                }
                 ctx.swarm_bus.publish(SwarmEvent::TurnCompleted {
                     agent: ctx.self_id.clone(),
                     message_id: message.id,
-                    success: !is_failure_sentinel(&answer),
+                    success,
                     timed_out,
                 });
             }

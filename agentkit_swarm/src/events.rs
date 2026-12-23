@@ -7,6 +7,7 @@
 //! Agent-Kern unverändert — bewusst KEINE Generalisierung des agentkit-Busses,
 //! sondern eine typisierte Strukturkopie (~30 Zeilen).
 
+use crate::board::BoardEntry;
 use crate::completion::CompletionReason;
 use crate::message::{AgentId, DeliveryResult, SwarmMessage};
 use std::sync::mpsc::{channel, Receiver, Sender};
@@ -60,6 +61,15 @@ pub enum SwarmEvent {
     },
     VoteSubmitted {
         message: SwarmMessage,
+    },
+    /// A member submitted the result, or its part of it, under a completion
+    /// rule without a vote.
+    ResultSubmitted {
+        message: SwarmMessage,
+    },
+    /// An entry of the swarm's board was added or changed.
+    BoardChanged {
+        entry: BoardEntry,
     },
     ActorFailed {
         agent: AgentId,

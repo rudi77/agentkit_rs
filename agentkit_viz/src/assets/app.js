@@ -1007,7 +1007,8 @@ async function schwarm(ziel) {
   ziel.appendChild(el("h3", "", `Sequenz · ${s.members.length} Mitglieder · ${s.messages.length} Nachrichten`));
   ziel.appendChild(sequenzDiagramm(s));
 
-  ziel.appendChild(el("h3", "", `Abstimmung · ${s.proposals.length} ${s.proposals.length === 1 ? "Vorschlag" : "Vorschläge"}`));
+  // Proposals of a vote, or what members submitted under a rule without one.
+  ziel.appendChild(el("h3", "", `Proposals and submitted results · ${s.proposals.length}`));
   if (s.proposals.length) {
     const tab = el("table");
     tab.appendChild(kopfzeile(["Vorschlag", "Von", "Zustimmung", "Ablehnung", "Ausgang", "Inhalt"]));
@@ -1026,6 +1027,19 @@ async function schwarm(ziel) {
     ziel.appendChild(leer("noch kein Abschluss-Vorschlag"));
   }
 
+  if (s.board.length) {
+    ziel.appendChild(el("h3", "", `Board · ${s.board.length}`));
+    const tab = el("table");
+    tab.appendChild(kopfzeile(["Swarm", "Entry", "Kind", "Status", "From", "Owner", "Text", "Result"]));
+    for (const b of s.board) {
+      tab.appendChild(datenzeile([
+        String(b.swarm), b.id, b.kind, b.status, b.author, b.owner || "",
+        kurz(b.text, 100), kurz(b.result || "", 100),
+      ]));
+    }
+    ziel.appendChild(tab);
+  }
+
   if (s.dead_letters.length) {
     ziel.appendChild(el("h3", "", `Unzustellbar · ${s.dead_letters.length}`));
     const tab = el("table");
@@ -1042,8 +1056,9 @@ async function schwarm(ziel) {
     const k = el("div", "karte");
     k.appendChild(el("h3", "", "Ergebnis"));
     k.appendChild(el("div", "dim",
-      `${abschlussgrund(r.reason)} · ${r.messages_sent} Zustellungen · ` +
-      `${r.required_approvals} Zustimmung(en) nötig`));
+      `${abschlussgrund(r.reason)} · ${r.messages_sent} Zustellungen` +
+      // Only a vote has a quorum. An older trace does not name the rule.
+      (!r.policy || r.policy.consensus ? ` · ${r.required_approvals} Zustimmung(en) nötig` : "")));
     k.appendChild(el("pre", "", JSON.stringify(r, null, 2)));
     ziel.appendChild(k);
   }

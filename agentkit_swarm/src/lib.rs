@@ -45,7 +45,9 @@
 
 pub mod actor_ref;
 pub mod agent_actor;
+pub mod board;
 pub mod completion;
+mod copies;
 pub mod directory;
 pub mod dynamic;
 pub mod error;
@@ -53,19 +55,22 @@ pub mod events;
 pub mod mailbox;
 pub mod member;
 pub mod message;
+pub(crate) mod protocol;
 pub mod runtime;
+pub mod spec;
 pub mod supervisor;
 pub mod tools;
 pub mod topology;
 
 pub use actor_ref::AgentActorRef;
+pub use board::{Board, BoardEntry, EntryKind, EntryStatus};
 pub use completion::{
     CompletionPolicy, CompletionReason, DeadLetter, ProposalOutcome, SwarmResult,
 };
 pub use directory::{sorted_peer_ids, PeerDirectory};
 pub use dynamic::{
-    add_swarm_tool, forward_swarm_events, ExtraMemberTools, SwarmLimits, SwarmToolConfig,
-    SWARM_EVENT_KIND, SWARM_RESULT_KIND, SWARM_SYSTEM,
+    add_swarm_tool, add_swarm_tool_with_preset, forward_swarm_events, ExtraMemberTools,
+    SwarmToolConfig, SWARM_EVENT_KIND, SWARM_RESULT_KIND, SWARM_SYSTEM,
 };
 pub use error::SwarmError;
 pub use events::{SwarmEvent, SwarmEventBus};
@@ -75,4 +80,5 @@ pub use message::{
     AgentCommand, AgentId, DeliveryResult, MessageKind, Recipient, SwarmMessage, RUNTIME_SENDER,
 };
 pub use runtime::{Swarm, SwarmBuilder, SwarmHandle, DEFAULT_MAX_HOPS, DEFAULT_MAX_MESSAGES};
+pub use spec::{SwarmLimits, SwarmPreset, HARD_MAX_DEPTH};
 pub use topology::Topology;

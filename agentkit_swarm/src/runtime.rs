@@ -8,6 +8,7 @@
 
 use crate::actor_ref::AgentActorRef;
 use crate::agent_actor::{actor_loop, SwarmToolContext};
+use crate::board::{Board, BoardEntry};
 use crate::completion::{
     completion_loop_until, CompletionPolicy, CompletionReason, CompletionSetup, DeadLetter,
     MessageBudget, ProposalOutcome, SwarmResult, UsageBudget,
@@ -78,6 +79,8 @@ pub struct SwarmBuilder {
     vote_window: Duration,
     turn_timeout: Option<Duration>,
     agent_bus: Option<EventBus>,
+    board: bool,
+    task_pool: bool,
 }
 
 impl SwarmBuilder {
@@ -99,6 +102,8 @@ impl SwarmBuilder {
             vote_window: DEFAULT_VOTE_WINDOW,
             turn_timeout: None,
             agent_bus: None,
+            board: false,
+            task_pool: false,
         }
     }
 
@@ -220,6 +225,22 @@ impl SwarmBuilder {
         self
     }
 
+    /// Gives the members a shared [`Board`] and the `board_*` tools.
+    pub fn board(mut self, on: bool) -> Self {
+        self.board = on;
+        self
+    }
+
+    /// The members work through the tasks on the board (which this turns on):
+    /// while tasks are open, the runtime wakes members that have nothing to
+    /// do. Needs [`CompletionPolicy::Decider`]; the decider posts the tasks
+    /// and can submit only once none is open or taken.
+    pub fn task_pool(mut self, on: bool) -> Self {
+        self.task_pool = on;
+        self.board |= on;
+        self
+    }
+
     pub fn build(self) -> Result<Swarm, SwarmError> {
         if self.agents.is_empty() {
             return Err(SwarmError::EmptySwarm);
@@ -231,6 +252,20 @@ impl SwarmBuilder {
             }
         }
         self.topology.validate(&ids)?;
+        let invalid = |why: String| Err(SwarmError::InvalidCompletion(why));
+        match &self.policy {
+            CompletionPolicy::Decider { agent } if !ids.contains(agent) => {
+                return invalid(format!("the deciding member '{agent}' does not exist"));
+            }
+            CompletionPolicy::Collect if !self.topology.is_empty() => {
+                return invalid("collecting needs members without connections".to_string());
+            }
+            CompletionPolicy::Decider { .. } => {}
+            _ if self.task_pool => {
+                return invalid("a task pool needs a deciding member".to_string());
+            }
+            _ => {}
+        }
         Ok(Swarm { builder: self })
     }
 }
@@ -267,7 +302,10 @@ impl Swarm {
             vote_window,
             turn_timeout,
             agent_bus,
+            board,
+            task_pool,
         } = self.builder;
+        let board = board.then(|| Arc::new(Board::default()));
 
         let swarm_bus = SwarmEventBus::new();
         // Vor jedem Spawn abonnieren — der Monitor in `join()` verpasst nichts.
@@ -285,7 +323,10 @@ impl Swarm {
         let budget = Arc::new(MessageBudget::new(max_messages));
         let dead_letters: Arc<Mutex<Vec<DeadLetter>>> = Arc::new(Mutex::new(Vec::new()));
         let proposals: Arc<Mutex<Vec<ProposalOutcome>>> = Arc::new(Mutex::new(Vec::new()));
-        let CompletionPolicy::Consensus { required_approvals } = policy;
+        let decider = match &policy {
+            CompletionPolicy::Decider { agent } => Some(agent.clone()),
+            _ => None,
+        };
         let mitglieder = agents.len();
         let msg_seq = Arc::new(AtomicU64::new(0));
         // task_ids für run_on_bus ab 1 — die -1 ist in agentkit der Marker
@@ -324,6 +365,10 @@ impl Swarm {
                 proposals_made: AtomicUsize::new(0),
                 rejected_proposals: Mutex::new(HashSet::new()),
                 completed: completed.clone(),
+                policy: policy.clone(),
+                board: board.clone(),
+                board_seen: AtomicU64::new(0),
+                task_pool,
             });
             register_swarm_tools(&mut agent.tools, ctx.clone());
             ctxs.push(ctx);
@@ -372,6 +417,7 @@ impl Swarm {
             let swarm_bus = swarm_bus.clone();
             let dead_letters = dead_letters.clone();
             let proposals = proposals.clone();
+            let policy = policy.clone();
             std::thread::Builder::new()
                 .name("swarm-completion".to_string())
                 .spawn(move || {
@@ -422,11 +468,15 @@ impl Swarm {
             budget,
             dead_letters,
             proposals,
-            required_approvals,
+            policy,
             msg_seq,
             deadline: max_runtime.map(|d| Instant::now() + d),
             usage,
             max_idle,
+            decider,
+            board,
+            task_pool,
+            task: Mutex::default(),
         })
     }
 }
@@ -456,12 +506,19 @@ pub struct SwarmHandle {
     dead_letters: Arc<Mutex<Vec<DeadLetter>>>,
     /// Vom CompletionActor mitgeschriebene Vorschläge samt Zustimmungen.
     proposals: Arc<Mutex<Vec<ProposalOutcome>>>,
-    required_approvals: usize,
+    policy: CompletionPolicy,
     msg_seq: Arc<AtomicU64>,
     deadline: Option<Instant>,
     /// `None` without a token or model-call limit.
     usage: Option<UsageBudget>,
     max_idle: Duration,
+    /// The member under [`CompletionPolicy::Decider`].
+    decider: Option<AgentId>,
+    board: Option<Arc<Board>>,
+    task_pool: bool,
+    /// The task of [`send_initial`](Self::send_initial), for a decider the
+    /// others never reached.
+    task: Mutex<String>,
 }
 
 impl Drop for SwarmHandle {
@@ -492,20 +549,66 @@ struct Tally {
     /// When the last swarm event of any kind arrived; basis of idle
     /// detection.
     letzte_regung: Instant,
+    /// Members with a running turn, or woken and not yet running.
+    busy: HashSet<AgentId>,
+    /// How often the runtime woke each member since the swarm last made
+    /// progress: a message between members or a change to a task. Both are
+    /// bounded, so waking ends too.
+    wakes: HashMap<AgentId, u32>,
+    progress: (usize, u64),
+    /// Members woken for a task whose turn has not ended.
+    woken: HashSet<AgentId>,
+    /// Members others got something from: their last turn succeeded, or they
+    /// sent a message in the current one.
+    delivered: HashSet<AgentId>,
+    /// The swarm is over. A turn cancelled now takes nothing back.
+    ending: bool,
 }
 
+/// A member woken this often without any progress of the swarm is left alone;
+/// otherwise a member that does not react would cost calls forever.
+const MAX_WAKES: u32 = 3;
+
 impl Tally {
+    fn new() -> Self {
+        Tally {
+            turns: HashMap::new(),
+            offen: 0,
+            laufend: 0,
+            letzte_regung: Instant::now(),
+            busy: HashSet::new(),
+            wakes: HashMap::new(),
+            progress: (0, 0),
+            woken: HashSet::new(),
+            delivered: HashSet::new(),
+            ending: false,
+        }
+    }
+
     /// Counts one event; `Some` for the event that completes the swarm.
     fn count(&mut self, event: SwarmEvent) -> Option<CompletionReason> {
         match event {
             SwarmEvent::SwarmCompleted { reason } => return Some(reason),
-            SwarmEvent::MessageQueued { .. } => self.offen += 1,
-            SwarmEvent::TurnCompleted { agent, .. } => {
-                *self.turns.entry(agent).or_insert(0) += 1;
+            SwarmEvent::MessageQueued { message } => {
+                self.offen += 1;
+                self.delivered.insert(message.from);
+            }
+            SwarmEvent::TurnCompleted { agent, success, .. } => {
+                *self.turns.entry(agent.clone()).or_insert(0) += 1;
+                if success {
+                    self.delivered.insert(agent.clone());
+                } else if !self.ending {
+                    self.delivered.remove(&agent);
+                }
+                self.woken.remove(&agent);
                 self.offen -= 1;
                 self.laufend -= 1;
+                self.busy.remove(&agent);
             }
-            SwarmEvent::TurnStarted { .. } => self.laufend += 1,
+            SwarmEvent::TurnStarted { agent, .. } => {
+                self.laufend += 1;
+                self.busy.insert(agent);
+            }
             _ => {}
         }
         self.letzte_regung = Instant::now();
@@ -532,18 +635,8 @@ impl SwarmHandle {
         // Zählt wie jede Zustellung gegen das Budget; die Zustellung selbst
         // ist trotzdem garantiert (Kickoff schlägt nicht am Limit fehl).
         let _ = self.budget.try_consume();
-        let message = SwarmMessage {
-            id: format!("msg-{}", self.msg_seq.fetch_add(1, Ordering::SeqCst) + 1),
-            swarm_id: self.swarm_id.clone(),
-            from: RUNTIME_SENDER.to_string(),
-            to: Recipient::Agent(agent.to_string()),
-            kind: MessageKind::Task,
-            content: task.to_string(),
-            reply_to: None,
-            correlation_id: None,
-            created_at: now_ms(),
-            hop_count: 0,
-        };
+        *self.task.lock().unwrap() = task.to_string();
+        let message = self.runtime_message(agent, MessageKind::Task, task);
         let id = message.id.clone();
         target
             .send_blocking(message.clone())
@@ -560,7 +653,7 @@ impl SwarmHandle {
     pub fn stop(self) -> SwarmResult {
         // Ein Stop des Nutzers klingt nicht aus — Sofortigkeit ist dort der Zweck.
         let reason = Some(CompletionReason::Stopped);
-        self.shutdown(reason, None, HashMap::new(), 0, None)
+        self.shutdown(reason, None, Tally::new(), None)
     }
 
     /// Wartet auf das Ende des Schwarms (Konsens, Limit, Laufzeit, Fehler)
@@ -617,21 +710,164 @@ impl SwarmHandle {
         let _ = self.cutoff.set(self.msg_seq.load(Ordering::SeqCst));
         self.completed.store(true, Ordering::SeqCst);
         self.stop_members();
+        tally.ending = true;
         if let Some(handle) = self.completion_handle.take() {
             let _ = handle.join();
         }
         self.events_rx.try_iter().find_map(|e| tally.count(e))
     }
 
+    /// Gives members without work something to do; `true` if it did anything.
+    ///
+    /// Called when the event queue is empty. In a task pool, members without
+    /// a turn take open tasks. Once nobody works any more, the decider is
+    /// asked for the result: it may be waiting for an answer that never
+    /// comes, or have ended its turn without submitting.
+    fn wake_members(&self, tally: &mut Tally) -> bool {
+        let Some(decider) = &self.decider else {
+            return false;
+        };
+        let progress = (
+            self.budget.used(),
+            self.board.as_ref().map_or(0, |b| b.progress()),
+        );
+        if progress != tally.progress {
+            tally.progress = progress;
+            tally.wakes.clear();
+        }
+        let quiet = tally.offen <= 0;
+        if let Some(board) = self.board.as_ref().filter(|_| self.task_pool) {
+            // Taken, but nobody works: the owners ended their turns early.
+            if quiet && self.publish_board(board.release_all()) {
+                return true;
+            }
+            // One worker per open task, those on their way to one included.
+            let coming = tally.woken.iter().filter(|id| !board.holds(id)).count();
+            let mut wanted = board.open_tasks().saturating_sub(coming);
+            let mut workers: Vec<&AgentId> = self
+                .refs
+                .keys()
+                .filter(|id| *id != decider || self.refs.len() == 1)
+                .filter(|id| !tally.busy.contains(*id) && board.offers(id))
+                .collect();
+            // First those whose last turn did not fail, then those asked least
+            // often: the others had their chance.
+            workers.sort_by_key(|id| {
+                let failed = tally.turns.contains_key(*id) && !tally.delivered.contains(*id);
+                (failed, tally.wakes.get(*id).copied().unwrap_or(0), *id)
+            });
+            let mut woke = false;
+            for id in workers {
+                if wanted == 0 {
+                    break;
+                }
+                if self.wake(
+                    tally,
+                    id,
+                    "There are open tasks on the board. Take one with `board_claim`, work on it \
+                     and finish it with `board_update`. Then take the next one, until none is \
+                     open. Give a task that is not for you back with status 'open'; it goes to \
+                     another member.",
+                ) {
+                    tally.woken.insert(id.clone());
+                    wanted -= 1;
+                    woke = true;
+                }
+            }
+            // Nobody takes them any more.
+            if woke {
+                return true;
+            }
+            if quiet && self.publish_board(board.fail_open()) {
+                // The decider may be the one that did not take them; it is
+                // still to be asked for the result.
+                tally.wakes.clear();
+                return true;
+            }
+        }
+        if !quiet {
+            return false;
+        }
+        let mut content = String::from(
+            "No member is working any more. If the result is complete, submit it now with \
+             `swarm_submit`. If something is missing, hand out the missing work first.",
+        );
+        if !tally.turns.contains_key(decider) {
+            let task = self.task.lock().unwrap();
+            content.push_str(&format!("\n\nThe task of the swarm:\n{task}"));
+        }
+        let missing = self.without_result(tally);
+        if !missing.is_empty() {
+            content.push_str(&format!(
+                "\n\nNothing usable came from: {} (the last turn failed, or it never got work). \
+                 Do that part yourself or say openly that it is missing; do not make it up.",
+                missing.join(", ")
+            ));
+        }
+        self.wake(tally, decider, &content)
+    }
+
+    fn without_result(&self, tally: &Tally) -> Vec<AgentId> {
+        // In a pool a member without a task is nothing to report; the board
+        // shows what was not done.
+        if self.task_pool {
+            return Vec::new();
+        }
+        let mut missing: Vec<AgentId> = self
+            .refs
+            .keys()
+            .filter(|id| Some(*id) != self.decider.as_ref() && !tally.delivered.contains(*id))
+            .cloned()
+            .collect();
+        missing.sort();
+        missing
+    }
+
+    fn publish_board(&self, changed: Vec<BoardEntry>) -> bool {
+        let any = !changed.is_empty();
+        for entry in changed {
+            self.swarm_bus.publish(SwarmEvent::BoardChanged { entry });
+        }
+        any
+    }
+
+    /// Sends `content` to a member that has no turn; `false` if it has one or
+    /// was woken [`MAX_WAKES`] times in vain.
+    fn wake(&self, tally: &mut Tally, id: &AgentId, content: &str) -> bool {
+        let wakes = tally.wakes.entry(id.clone()).or_insert(0);
+        if *wakes >= MAX_WAKES || tally.busy.contains(id) {
+            return false;
+        }
+        let message = self.runtime_message(id, MessageKind::Request, content);
+        if self.refs[id].try_deliver(message.clone()) != crate::DeliveryResult::Delivered {
+            return false;
+        }
+        *wakes += 1;
+        tally.busy.insert(id.clone());
+        self.swarm_bus
+            .publish(SwarmEvent::MessageQueued { message });
+        true
+    }
+
+    fn runtime_message(&self, to: &str, kind: MessageKind, content: &str) -> SwarmMessage {
+        SwarmMessage {
+            id: format!("msg-{}", self.msg_seq.fetch_add(1, Ordering::SeqCst) + 1),
+            swarm_id: self.swarm_id.clone(),
+            from: RUNTIME_SENDER.to_string(),
+            to: Recipient::Agent(to.to_string()),
+            kind,
+            content: content.to_string(),
+            reply_to: None,
+            correlation_id: None,
+            created_at: now_ms(),
+            hop_count: 0,
+        }
+    }
+
     /// The shared monitor loop of [`join`](Self::join) and
     /// [`join_with_cancel`](Self::join_with_cancel).
     fn monitor(mut self, cancel: Option<&Cancel>) -> SwarmResult {
-        let mut tally = Tally {
-            turns: HashMap::new(),
-            offen: 0,
-            laufend: 0,
-            letzte_regung: Instant::now(),
-        };
+        let mut tally = Tally::new();
         let mut failed: Option<AgentId> = None;
         let reason = loop {
             if let Some(reason) = self.interruption(cancel) {
@@ -656,6 +892,12 @@ impl SwarmHandle {
                     }
                 }
                 Err(RecvTimeoutError::Timeout) => {
+                    // First give work to members that have none: waking is
+                    // free of budget, so it also lets a decider finish at
+                    // the message limit.
+                    if self.wake_members(&mut tally) {
+                        continue;
+                    }
                     // An exhausted message budget ends the swarm only once
                     // nothing delivered is pending: until then the members may
                     // finish their turns and propose and vote (free of
@@ -669,7 +911,11 @@ impl SwarmHandle {
                         None
                     } else if self.budget.exhausted() {
                         Some(CompletionReason::MessageLimitReached)
-                    } else if tally.letzte_regung.elapsed() >= self.max_idle {
+                    } else if self.decider.is_some()
+                        || tally.letzte_regung.elapsed() >= self.max_idle
+                    {
+                        // A decider was asked in vain: nothing is left
+                        // to wait for.
                         Some(CompletionReason::Idle)
                     } else {
                         None
@@ -689,19 +935,14 @@ impl SwarmHandle {
                 Err(RecvTimeoutError::Disconnected) => break Some(CompletionReason::Stopped),
             }
         };
-        self.shutdown(reason, failed, tally.turns, tally.laufend, cancel)
+        self.shutdown(reason, failed, tally, cancel)
     }
 
     /// Wait only for turns that have started. New messages are rejected after
     /// completion. The grace period cannot override a stop or the runtime
     /// limit. A usage limit cuts it short without replacing the reason: the
     /// consensus stands, only the turns still running are cancelled.
-    fn quiesce(
-        &mut self,
-        turns: &mut HashMap<AgentId, usize>,
-        mut laufend: i64,
-        cancel: Option<&Cancel>,
-    ) -> Option<CompletionReason> {
+    fn quiesce(&mut self, tally: &mut Tally, cancel: Option<&Cancel>) -> Option<CompletionReason> {
         let grace = Instant::now() + QUIESCE_GRACE;
         let deadline = self.deadline.map_or(grace, |end| end.min(grace));
         loop {
@@ -711,16 +952,13 @@ impl SwarmHandle {
             // A stop can race the last completion. Count that turn, but check
             // the stop before removing it from the running set. An empty
             // queue with no running turns must not change the outcome.
-            let interrupted = self.interruption(cancel).filter(|_| laufend > 0);
+            let interrupted = self.interruption(cancel).filter(|_| tally.laufend > 0);
             match event {
-                Ok(SwarmEvent::TurnCompleted { agent, .. }) => {
-                    *turns.entry(agent).or_insert(0) += 1;
-                    laufend -= 1;
-                }
                 // A turn that started just before consensus may report it late.
-                Ok(SwarmEvent::TurnStarted { .. }) => laufend += 1,
-                Ok(_) => {}
-                Err(RecvTimeoutError::Timeout) if laufend <= 0 => break,
+                Ok(event) => {
+                    tally.count(event);
+                }
+                Err(RecvTimeoutError::Timeout) if tally.laufend <= 0 => break,
                 Err(RecvTimeoutError::Timeout) => {}
                 Err(RecvTimeoutError::Disconnected) => break,
             }
@@ -738,11 +976,10 @@ impl SwarmHandle {
         mut self,
         mut reason: Option<CompletionReason>,
         failed: Option<AgentId>,
-        mut turns: HashMap<AgentId, usize>,
-        // Gerade laufende Turns — Bilanz des Monitors.
-        laufend: i64,
+        mut tally: Tally,
         cancel: Option<&Cancel>,
     ) -> SwarmResult {
+        tally.ending = true;
         // Shutdown-Sequenz, Reihenfolge bewusst:
         // 0. Abschluss vermerken: ab hier nimmt der Schwarm keine fachlichen
         //    Nachrichten mehr an (weiche Absage statt Dead Letter).
@@ -750,11 +987,11 @@ impl SwarmHandle {
         // 0b. PLANMÄSSIG beendet? Dann laufende Turns ausklingen lassen, statt sie
         //     mitten im LLM-Stream abzuschneiden. Ein Abbruch durch den Nutzer und
         //     ein Actor-Absturz klingen NICHT aus — dort ist Sofortigkeit der Zweck.
-        if matches!(
-            reason,
-            Some(CompletionReason::Consensus { .. }) | Some(CompletionReason::MessageLimitReached)
-        ) {
-            reason = self.quiesce(&mut turns, laufend, cancel).or(reason);
+        if reason
+            .as_ref()
+            .is_some_and(|r| r.is_success() || *r == CompletionReason::MessageLimitReached)
+        {
+            reason = self.quiesce(&mut tally, cancel).or(reason);
         }
         // 1. and 2. No new turn begins, running ones are cancelled.
         self.stop_members();
@@ -781,9 +1018,7 @@ impl SwarmHandle {
 
         // Nachzügler zwischen Abbruch und Join noch in die Turn-Statistik nehmen.
         while let Ok(event) = self.events_rx.try_recv() {
-            if let SwarmEvent::TurnCompleted { agent, .. } = event {
-                *turns.entry(agent).or_insert(0) += 1;
-            }
+            tally.count(event);
         }
 
         let reason = match reason {
@@ -797,13 +1032,25 @@ impl SwarmHandle {
                 CompletionReason::ActorFailure { agent, error }
             }
         };
+        let without_result = match &reason {
+            // Every member has a part, but it may be empty.
+            CompletionReason::Collected { parts } => parts
+                .iter()
+                .filter(|p| crate::agent_actor::is_failure_sentinel(&p.content))
+                .map(|p| p.from.clone())
+                .collect(),
+            _ => self.without_result(&tally),
+        };
         SwarmResult {
             reason,
             messages_sent: self.budget.used(),
             dead_letters: std::mem::take(&mut *self.dead_letters.lock().unwrap()),
-            turns,
+            turns: tally.turns,
             proposals: std::mem::take(&mut *self.proposals.lock().unwrap()),
-            required_approvals: self.required_approvals,
+            board: self.board.as_ref().map(|b| b.entries()).unwrap_or_default(),
+            required_approvals: self.policy.required_approvals(),
+            policy: self.policy.clone(),
+            without_result,
         }
     }
 }
