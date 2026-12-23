@@ -22,6 +22,9 @@ agentkit-work = { path = "../agentkit_work", default-features = false, optional 
 # Beobachtungs-Werkzeug (`agentkit viz`) — optional; zieht als Einziges einen
 # HTTP-Server (tiny_http, synchron, kein TLS) und bleibt deshalb hinter `viz`.
 agentkit-viz = { path = "../agentkit_viz", default-features = false, optional = true }
+# Chat gateway (`agentkit gateway`) — a client of `agentkit acp`, not linked to
+# the agent core.
+agentkit-gateway = { path = "../agentkit_gateway", default-features = false, optional = true }
 getrandom = "0.2.17"
 serde_json = "1"
 # Kooperativer Ctrl-C-Abbruch (Stop-Knopf) im CLI.
@@ -39,7 +42,7 @@ ureq = { version = "2", optional = true, features = ["tls"] }
 sha2 = { version = "0.10", optional = true }
 
 [features]
-default = ["openai", "upgrade", "web"]
+default = ["openai", "upgrade", "web", "gateway"]
 # Echter LLM-Pfad (Azure/OpenAI). Wird an alle Bibliotheken durchgereicht, die ihn
 # kennen — `?` macht das Feature optional (agentkit-work fehlt ohne `work` ganz).
 openai = ["agentkit/openai", "agentkit-swarm/openai", "agentkit-work?/openai"]
@@ -70,6 +73,9 @@ upgrade = ["dep:ureq", "dep:sha2"]
 # run switches it on (`AGENTKIT_WEB_FETCH=1` or `"web_fetch": true` in
 # config.json). Uses agentkit's ureq dependency; adds no crate to the lock.
 web = ["agentkit/web"]
+# Chat gateway (`agentkit gateway`): talk to the agent from Telegram. Built in
+# by default; uses the same ureq as `openai`, so it adds no new crate.
+gateway = ["dep:agentkit-gateway", "agentkit-gateway/telegram"]
 # Write sandbox for shell commands (`--sandbox`): Landlock, Linux only. On other
 # targets it adds nothing; a requested sandbox then fails at start.
 sandbox = ["agentkit/sandbox"]

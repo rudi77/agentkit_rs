@@ -807,6 +807,10 @@ sonst:
   Aufträge am Ende der Verbindung abbricht — über stdio endet mit dem Editor auch der
   Agent, ein Server liefe sonst unbeaufsichtigt weiter. Kein TLS (keine neue Abhängigkeit);
   gedacht für Loopback, Tunnel oder VPN.
+  `acp::serve_sessions` takes a factory that names a history file per session. The server
+  writes it after each turn and offers `session/load`. The executable puts it among the
+  session files of the project, so ctxman state and graph scope resume with it as in the
+  REPL. `ServerOptions::permission_timeout` replaces the five minutes for an approval.
 - **Declared tool effects** (`ToolEffect`, `ToolRegistry::declare` in `src/tools.rs`, Rust only).
   `dry_run_blocking` uses each tool's declared effect and falls back to its name
   (`is_likely_destructive`) only when no effect is declared. This lets `update_plan`

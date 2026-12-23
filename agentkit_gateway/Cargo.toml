@@ -1,0 +1,23 @@
+[package]
+name = "agentkit-gateway"
+version = "0.1.0"
+edition = "2021"
+rust-version = "1.75"
+description = "Chat gateway for agentkit: talk to the agent from Telegram and other chat clients"
+license = "MIT"
+
+[lib]
+name = "agentkit_gateway"
+path = "src/lib.rs"
+
+[dependencies]
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+# ACP carries inline images as base64.
+base64 = "0.22"
+ureq = { version = "2", optional = true, features = ["json", "tls"] }
+
+[features]
+# Offline by default, like the other crates: the core and its tests need no HTTP.
+default = []
+telegram = ["dep:ureq"]

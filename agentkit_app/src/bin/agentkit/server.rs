@@ -1,13 +1,13 @@
 //! agentkit als Server: `mcp-serve` (MCP über stdio) und `acp` (Editoren).
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use agentkit::coding::ApproveFn;
 use agentkit::{classify_outcome, Agent, ExitCode, ToolRegistry};
 use agentkit_app::acp_netz;
 
-use super::args::{exit_usage_error, meta_option_pos, nimm_option};
+use super::args::{exit_usage_error, meta_option_pos, nimm_option, parse_duration};
 use super::aufbau::{
     apply_hooks_flag, apply_model_override, build_agent, build_llm, build_mcp_hub,
     graph_session_end, resolve_graph, try_build_agent,
@@ -15,7 +15,14 @@ use super::aufbau::{
 use super::ausfuehren::{run_task, TokenBudget};
 use super::freigabe::policy_ohne_rueckfrage;
 use super::render::Renderer;
+use super::sitzung::restore_history;
 use super::{install_ctrlc_handler, start, Pal, VERSION};
+
+/// `agentkit acp` over stdio: the end of stdin stops the current run.
+pub(super) const CANCEL_ON_DISCONNECT: &str = "--cancel-on-disconnect";
+
+/// `agentkit acp`: how long a permission request waits for its answer.
+pub(super) const PERMISSION_TIMEOUT: &str = "--permission-timeout";
 
 fn reject_image_flag(args: &super::Args) {
     if !args.images.is_empty() {
@@ -150,9 +157,25 @@ pub(super) fn run_acp(rest: &[String], command: Option<&serde_json::Value>) -> s
         eprintln!("[ERROR] acp: {e}");
         std::process::exit(ExitCode::ContextError.code());
     };
-    // Vor dem allgemeinen Parser: die drei Optionen gibt es nur hier.
+    // Before the general parser: these options exist only here.
     let mut nimm = |name: &str| nimm_option(&mut rest, name).unwrap_or_else(|e| abbruch(e));
     let (listen, connect, dir) = (nimm("--listen"), nimm("--connect"), nimm("--dir"));
+    let permission_timeout = nimm(PERMISSION_TIMEOUT).map(|value| {
+        parse_duration(&value).unwrap_or_else(|| {
+            abbruch(format!(
+                "{PERMISSION_TIMEOUT} {value}: not a duration (such as 90s, 10m or 1h)."
+            ))
+        })
+    });
+    if permission_timeout.is_some() && connect.is_some() {
+        abbruch(format!(
+            "{PERMISSION_TIMEOUT} belongs to the server, not to --connect."
+        ));
+    }
+    // Set by the chat gateway: without it, a run would go on unattended after
+    // the end of the gateway, and nobody could stop it.
+    let pos = meta_option_pos(&rest, CANCEL_ON_DISCONNECT);
+    let cancel_on_disconnect = pos.map(|pos| rest.remove(pos)).is_some();
     if listen.is_some() && connect.is_some() {
         abbruch("--listen und --connect schließen sich aus.".to_string());
     }
@@ -211,10 +234,27 @@ pub(super) fn run_acp(rest: &[String], command: Option<&serde_json::Value>) -> s
         args.reasoning_effort.as_deref(),
     );
     let images = !label.starts_with("demo");
-    let factory: agentkit::acp::AgentFactory = Arc::new(
-        move |cwd: &str, frage: ApproveFn| -> Result<Agent, String> {
+    let options = agentkit::acp::ServerOptions {
+        images,
+        cancel_on_disconnect,
+        permission_timeout,
+        stored_sessions: true,
+    };
+    let factory: agentkit::acp::SessionFactory = Arc::new(
+        move |session: agentkit::acp::SessionRequest| -> Result<(Agent, Option<PathBuf>), String> {
+            let frage = session.approve;
             let mut sitzung = args.clone();
-            sitzung.workspace = cwd.to_string();
+            sitzung.workspace = session.cwd.to_string();
+            // The file decides where the context, the working scope of the
+            // graph and the history of this session are, as in the REPL.
+            let file = agentkit::session_path(session.cwd, session.id);
+            if session.resume && !file.as_ref().is_some_and(|file| file.is_file()) {
+                return Err(format!(
+                    "There is no stored session '{}' for this directory.",
+                    session.id
+                ));
+            }
+            sitzung.session = file.as_ref().map(|f| f.to_string_lossy().into_owned());
             // Je Sitzung: das Projekt-Bundle hängt am Arbeitsverzeichnis, das
             // der Editor nennt.
             resolve_graph(&mut sitzung, false);
@@ -222,6 +262,11 @@ pub(super) fn run_acp(rest: &[String], command: Option<&serde_json::Value>) -> s
             let approve: ApproveFn = Arc::new(move |cmd: &str| policy(cmd) || frage(cmd));
             let mut agent =
                 try_build_agent(&sitzung, Pal::plain(), hub.clone(), Some(approve))?.agent;
+            if let Some(path) = sitzung.session.as_deref().filter(|_| session.resume) {
+                // Unlike `load_session`: a damaged file must not be
+                // overwritten by an empty history.
+                restore_history(&mut agent, path)?;
+            }
             // Each editor session is a session of its own, in its directory.
             let session_hooks = agentkit::WorkspaceHooks::start_session(&sitzung.workspace)
                 .map_err(|e| format!("Could not start hook session: {e}"))?;
@@ -232,7 +277,7 @@ pub(super) fn run_acp(rest: &[String], command: Option<&serde_json::Value>) -> s
                 graph_session_end(&sitzung, Pal::plain(), agent);
                 session_hooks.session_end();
             }));
-            Ok(agent)
+            Ok((agent, file))
         },
     );
     if let Some((listener, wurzel, token, yes)) = netz {
@@ -255,19 +300,16 @@ pub(super) fn run_acp(rest: &[String], command: Option<&serde_json::Value>) -> s
         if yes {
             eprintln!("[WARN] acp: -y gilt für jede Verbindung — run_shell läuft ohne Rückfrage.");
         }
-        acp_netz::listen_with_images(listener, token, wurzel, strategy, VERSION, factory, images);
+        acp_netz::listen(listener, token, wurzel, strategy, VERSION, factory, options);
         return Ok(());
     }
-    agentkit::acp::serve_with_options(
+    agentkit::acp::serve_sessions(
         factory,
         strategy,
         std::io::BufReader::new(std::io::stdin()),
         std::io::stdout(),
         VERSION,
-        agentkit::acp::ServerOptions {
-            images,
-            ..Default::default()
-        },
+        options,
     );
     Ok(())
 }

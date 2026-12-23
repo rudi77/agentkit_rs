@@ -1190,6 +1190,12 @@ impl ManagedContext {
         if self.snapshot_path.as_os_str().is_empty() {
             return Ok(());
         }
+        // The start of another session sweeps the state of sessions without a
+        // file (`sweep_context_dirs`), and this one may not have had its first
+        // turn at that time.
+        if let Some(dir) = self.snapshot_path.parent() {
+            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+        }
         s.save_to_file(&self.snapshot_path)
             .map_err(|e| e.to_string())
     }

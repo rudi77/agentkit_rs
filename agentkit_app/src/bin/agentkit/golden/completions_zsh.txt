@@ -37,7 +37,7 @@ _agentkit() {
         return
     fi
     opts=(
-        '1:verb:(completions read-pdf config work viz graph workspace checkpoints skills plugins mcp-serve acp run)'
+        '1:verb:(completions read-pdf config work viz graph workspace checkpoints skills plugins mcp-serve acp gateway run)'
         '-w[Arbeitsverzeichnis]:dir:_files -/'
         '--workspace[Arbeitsverzeichnis]:dir:_files -/'
         '-s[Strategy]:strategy:(react plan_execute)'

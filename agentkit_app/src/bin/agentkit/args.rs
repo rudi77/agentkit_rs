@@ -985,7 +985,7 @@ fn parse_jobs(s: &str) -> usize {
 
 /// Parse a timeout in seconds (including fractions), minutes or hours.
 /// Reject values outside the range of nonzero durations after rounding.
-fn parse_duration(s: &str) -> Option<std::time::Duration> {
+pub(super) fn parse_duration(s: &str) -> Option<std::time::Duration> {
     let s = s.trim();
     let (zahl, faktor) = match s.char_indices().last()? {
         (i, 's') => (&s[..i], 1.0),

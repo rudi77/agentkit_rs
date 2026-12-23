@@ -65,8 +65,8 @@ use server::{run_acp, run_mcp_serve};
 use sitzung::{load_session, resolve_session};
 use terminal::{eprintln, println};
 use verben::{
-    emit_pdf_text, resolve_command, run_checkpoints_cmd, run_config_cmd, run_graph_cmd,
-    run_packages_cmd, run_upgrade_cmd, run_viz_cmd, run_work_cmd, run_workspace_cmd,
+    emit_pdf_text, resolve_command, run_checkpoints_cmd, run_config_cmd, run_gateway_cmd,
+    run_graph_cmd, run_packages_cmd, run_upgrade_cmd, run_viz_cmd, run_work_cmd, run_workspace_cmd,
     session_commands,
 };
 
@@ -146,6 +146,7 @@ fn main() -> std::io::Result<()> {
         Some("work")
             | Some("viz")
             | Some("graph")
+            | Some("gateway")
             | Some("skills")
             | Some("plugins")
             | Some("checkpoints")
@@ -246,6 +247,12 @@ fn main() -> std::io::Result<()> {
     // (agentkit-graph, Feature `graph`). Dieselbe Machart wie `work` und `viz`.
     if argv.first().map(String::as_str) == Some("graph") {
         return run_graph_cmd(&argv[1..]);
+    }
+
+    // `agentkit gateway` — talk to the agent from a chat client
+    // (agentkit-gateway, feature `gateway`).
+    if argv.first().map(String::as_str) == Some("gateway") {
+        return run_gateway_cmd(&argv[1..]);
     }
 
     // `agentkit mcp-serve` / `agentkit acp` — agentkit als Server für andere
@@ -959,6 +966,7 @@ mod tests {
             "plugins",
             "mcp-serve",
             "acp",
+            "gateway",
             "run",
         ];
         let zeile = |text: &'static str, marke: &str| {

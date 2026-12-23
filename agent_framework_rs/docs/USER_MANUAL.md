@@ -1097,7 +1097,17 @@ with no usable text or no room in the active queue returns `-32602`. This
 also applies when the last step has started, a plan awaits approval, or
 the selected mode and the active worker disagree on whether to plan.
 Changing modes leaves the current worker's tools in place. If the worker
-crashes, all joined requests receive `-32603`. Start a new session to continue.
+crashes, all joined requests receive `-32603`. Start a new session or load this one again
+to continue.
+
+**Stored sessions.** After each turn the history of a session is stored in the
+[session files](#17-repl-befehle-und-tui-tasten) of the project. An editor that supports
+`session/load` can continue a session later, and `agentkit --resume` lists it in the
+terminal. Do not use one session in two places at the same time: each writes the whole
+history.
+
+**Unanswered approvals.** A permission request without an answer is denied after five
+minutes. `agentkit acp --permission-timeout 1h` changes that (`90s`, `10m`, `1h`).
 
 ### agentkit auf einem anderen Rechner (ACP über TCP)
 
@@ -1142,10 +1152,10 @@ agentkit acp --listen 127.0.0.1:7777 -w /srv/projekte --provider anthropic
   oder absolut. Ohne `--dir` gilt das Projektverzeichnis des Editors — das passt nur, wenn
   derselbe Pfad auch auf dem Server unter der Wurzel liegt. Das Verzeichnis muss existieren;
   außerhalb der Wurzel lehnt der Server die Sitzung ab.
-- **Verbindungsende.** Endet die Verbindung, bricht der Server laufende Aufträge ab und
-  beendet die Sitzungen; sie lassen sich nicht wieder aufnehmen. Eine Verbindung, die ohne
-  Abschluss wegbricht (Kabel gezogen, Rechner im Ruhezustand), bemerkt der Server erst beim
-  nächsten Schreiben.
+- **End of the connection.** The server stops running tasks. The history of the sessions
+  stays on the server, and an editor that supports `session/load` can continue them. If a
+  connection breaks without being closed (cable pulled, computer asleep), the server only
+  notices at its next write.
 - **Sicherheit.** Die Verbindung ist **nicht verschlüsselt**: Token und Sitzungsinhalt laufen
   im Klartext. Der Server bindet nur an die genannte Adresse — `127.0.0.1` für einen Tunnel
   (`ssh -L 7777:127.0.0.1:7777 host`), sonst die Adresse eines VPN (WireGuard, Tailscale)
@@ -1168,6 +1178,74 @@ Die Firewall-Regel ist nur nötig, wenn der Server an eine andere Adresse als `1
 bindet.
 
 ---
+
+### agentkit from a chat (Telegram)
+
+`agentkit gateway` connects a Telegram bot with the agent. The gateway runs on the
+computer with the projects and asks Telegram for new messages, so it needs no public
+address.
+
+1. In Telegram, write `/newbot` to `@BotFather` and copy the token.
+2. Create `~/.agentkit/gateway.json`:
+
+   ```json
+   {
+     "telegram": {
+       "token": "123456:ABC...",
+       "users": [],
+       "chats": {}
+     }
+   }
+   ```
+
+   The environment variable `AGENTKIT_TELEGRAM_TOKEN` replaces `token`.
+3. Start `agentkit gateway` and write to the bot. The log shows
+   `ignored user 111111 in chat 111111 (not configured)`.
+4. Enter both IDs and restart. In a private chat they are the same:
+
+   ```json
+   "users": [111111],
+   "chats": {"111111": "/srv/projects/shop"}
+   ```
+
+Each chat works in its own directory with its own session. For a second project, create a
+group with the bot and add the chat ID of the group. By default a bot in a group only sees
+commands and replies to its messages; `/setprivacy` at `@BotFather` changes that.
+
+Other options go to the agent, for example
+`agentkit gateway --provider anthropic --sandbox`.
+
+| In the chat | Effect |
+|---|---|
+| a text | a task; during a run a correction |
+| a document or image, with or without text | is stored in `.agentkit/chat/` of the project and named to the agent; images are also shown to a model that can read them |
+| `/get PATH` | sends a file of the project |
+| `/stop`, `/new` | stops the run, starts a new session |
+| `/plan`, `/ask` | plan first and then decide, or run tasks directly |
+
+You can also ask the agent for a file ("send me the report as a PDF"); it attaches it to
+its answer. Only files inside the project directory are sent. Telegram limits a bot to
+20 MB per received and 50 MB per sent file.
+
+Shell commands need an approval by a button. A question without an answer counts as denied
+after 24 hours.
+
+The end of the gateway stops a run, but not the session: after a restart your next message
+continues it. `/new` starts a new one. The gateway keeps the session of each chat in
+`gateway.sessions/` next to `gateway.json`; the history is an ordinary
+[session file](#17-repl-befehle-und-tui-tasten) of the project.
+
+You can use the terminal and the chat in the same project at the same time, but not in the
+same session: each side writes the whole history after its turn and so overwrites the turns
+of the other. A plain `agentkit` starts a session of its own. `agentkit -c` continues the
+latest session of the project, which can be the one of the chat; stop the gateway first if
+you want to take that one over.
+
+**Security.** Whoever controls a listed Telegram account can read and change the files of
+the project and approve commands. Therefore `-y` is refused, only listed users in listed
+chats are served, and strangers get no answer. All messages and files pass through the
+servers of Telegram and are not end-to-end encrypted. On Linux, `--sandbox` also limits
+what approved commands can write.
 
 ## 13. Sicherheit
 

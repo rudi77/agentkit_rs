@@ -12,6 +12,7 @@ complete -c agentkit -n '__fish_use_subcommand' -a skills -d 'Skills installiere
 complete -c agentkit -n '__fish_use_subcommand' -a plugins -d 'Plugins installieren/verwalten'
 complete -c agentkit -n '__fish_use_subcommand' -a mcp-serve -d 'agentkit als MCP-Server (stdio)'
 complete -c agentkit -n '__fish_use_subcommand' -a acp -d 'agentkit als ACP-Agent für Editoren'
+complete -c agentkit -n '__fish_use_subcommand' -a gateway -d 'Talk to the agent from Telegram (feature `gateway`)'
 complete -c agentkit -n '__fish_use_subcommand' -a run -d 'Eigenen Befehl ausführen'
 complete -c agentkit -n '__fish_seen_subcommand_from run' -a '(agentkit run 2>/dev/null)'
 complete -c agentkit -n '__fish_seen_subcommand_from completions' -a 'bash zsh fish powershell'

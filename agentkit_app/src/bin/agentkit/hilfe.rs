@@ -52,7 +52,12 @@ pub(super) fn cli_help_text() -> String {
            agentkit acp             agentkit als Agent für Editoren mit Agent Client Protocol\n  \
                                     (z. B. Zed); Shell-Freigaben fragt der Editor. Über stdio, oder\n  \
                                     auf einem anderen Rechner: dort `acp --listen ADDR:PORT -w WURZEL`,\n  \
-                                    beim Editor `acp --connect HOST:PORT [--dir PFAD]`\n  \
+                                    beim Editor `acp --connect HOST:PORT [--dir PFAD]`.\n  \
+                                    --permission-timeout DURATION: an approval without an\n  \
+                                    answer is denied after this time (default: 5m)\n  \
+           agentkit gateway         talk to the agent from Telegram, with approvals as buttons\n  \
+                                    and files in both directions (feature `gateway`).\n  \
+                                    Details: `agentkit gateway --help`\n  \
            agentkit run NAME        eigener Befehl aus ~/.agentkit/commands/NAME.md (Frontmatter =\n  \
                                     Einstellungen wie --profile, Text = System-Prompt) oder aus\n  \
                                     einem Plugin. Als Symlink (`ln -s agentkit NAME`) geht auch\n  \

@@ -2709,7 +2709,7 @@ fn doc_ingest_ersetzt_das_bundle_einer_geaenderten_quelle() {
 #[cfg(unix)]
 #[test]
 fn doc_ingest_schreibt_nicht_durch_symlinks_im_bundle() {
-    let (dir, tools) = doc_ingest_sandbox("docingest_link", "# Intro\n\nNeu.\n");
+    let (dir, tools) = doc_ingest_sandbox("docingest_bundle_link", "# Intro\n\nNeu.\n");
     let draussen = dir.join("draussen.txt");
     std::fs::write(&draussen, "unverändert").unwrap();
     let bundle = dir.join(".agentkit/docs/vertrag");
