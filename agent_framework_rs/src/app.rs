@@ -285,7 +285,7 @@ pub struct ExtraToolCtx<'a> {
 /// `swarm`-Tool aus `agentkit-swarm`, das der Agent-Kern bewusst nicht kennen darf
 /// (die Abhängigkeit läuft nur in eine Richtung).
 ///
-/// `Arc` statt Referenz, damit [`crate::tui::TuiConfig`] ohne Lifetime auskommt.
+/// `Arc` statt Referenz, damit auch Sub-Agenten sie halten können.
 pub type ExtraTools = Arc<dyn Fn(&mut ToolRegistry, &ExtraToolCtx) + Send + Sync>;
 
 /// Keep optional schemas out of the model's default tool list across CLI,

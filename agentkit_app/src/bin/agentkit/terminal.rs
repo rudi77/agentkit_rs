@@ -35,6 +35,14 @@ pub(super) fn write(to_stderr: bool, text: &str) {
     use std::io::Write;
 
     let text = printable(text);
+    #[cfg(feature = "tui")]
+    if to_stderr {
+        let collected = COLLECTED
+            .with_borrow_mut(|messages| messages.as_mut().map(|m| m.push(text.clone())).is_some());
+        if collected {
+            return;
+        }
+    }
     #[cfg(test)]
     CAPTURED.with_borrow_mut(|c| c.push_str(&text));
     if to_stderr {
@@ -43,6 +51,22 @@ pub(super) fn write(to_stderr: bool, text: &str) {
         print!("{text}");
         let _ = std::io::stdout().flush();
     }
+}
+
+#[cfg(feature = "tui")]
+thread_local! {
+    static COLLECTED: std::cell::RefCell<Option<Vec<String>>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Runs `f` and returns what it wrote to stderr through [`write`], one entry
+/// per call, instead of printing it: while the TUI owns the screen, the build
+/// of the agent must not write there. Only for the current thread.
+#[cfg(feature = "tui")]
+pub(super) fn collect_stderr<T>(f: impl FnOnce() -> T) -> (T, Vec<String>) {
+    COLLECTED.set(Some(Vec::new()));
+    let result = f();
+    (result, COLLECTED.take().unwrap_or_default())
 }
 
 #[cfg(test)]

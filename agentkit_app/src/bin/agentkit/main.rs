@@ -70,11 +70,8 @@ use verben::{
     session_commands,
 };
 
-#[cfg(all(feature = "tui", feature = "ctxman"))]
-use aufbau::{ctx_ziel, CtxZiel};
-
 #[cfg(feature = "tui")]
-use aufbau::{frontend_tools, helper_ctx_budget, swarm_active, with_installed};
+use aufbau::frontend_tools;
 
 #[cfg(feature = "tui")]
 use sitzung::chosen_session;
@@ -660,100 +657,47 @@ fn launch_tui(args: &Args) -> std::io::Result<()> {
     if !args.demo {
         aufbau::exit_on_wire_api_error(&args.provider);
     }
-    // Dieselbe Entscheidung wie im CLI (siehe `ctx_ziel`).
-    #[cfg(feature = "ctxman")]
-    let tui_ctx = match ctx_ziel(args) {
-        CtxZiel::Keins => (None, false),
-        CtxZiel::Fluechtig => (None, true),
-        CtxZiel::Verzeichnis { dir, .. } => (Some(dir), false),
-    };
-    #[cfg(not(feature = "ctxman"))]
-    let tui_ctx = (args.ctx.clone(), false);
+    // Also before the terminal: the question about the project's `allow`, and
+    // opening the graph, which ends the process on an error.
+    if !args.tools_none() {
+        aufbau::announce_approvals(args, Pal::plain(), std::io::stdin().is_terminal());
+    }
     let extras = frontend_tools(args);
     #[cfg(feature = "graph")]
-    let (graph_fakten, graph_ende) = {
-        let ende_args = args.clone();
-        let ende: agentkit::SessionEndFn =
-            Arc::new(move |agent: &Agent| graph_session_end(&ende_args, Pal::plain(), agent));
-        (
-            extras
-                .graph
-                .as_ref()
-                .and_then(agentkit_app::graph_fact_listener),
-            Some(ende),
-        )
+    let (on_exit, extra_commands) = {
+        let end_args = args.clone();
+        let end: agentkit::SessionEndFn =
+            Arc::new(move |agent: &Agent| graph_session_end(&end_args, Pal::plain(), agent));
+        let commands = args.graph.as_deref().map(agentkit_app::graph_tui_command);
+        (Some(end), commands.into_iter().collect::<Vec<_>>())
     };
     #[cfg(not(feature = "graph"))]
-    let (graph_fakten, graph_ende) = (None, None);
-    #[cfg(feature = "graph")]
-    let (graph_recall, graph_commands) = (
-        extras.graph.as_ref().map(agentkit_app::graph_turn_context),
-        args.graph
-            .as_deref()
-            .map(agentkit_app::graph_tui_command)
-            .into_iter()
-            .collect::<Vec<_>>(),
-    );
-    #[cfg(not(feature = "graph"))]
-    let (graph_recall, graph_commands) = (None, Vec::new());
-    let (skills, agents) = with_installed(args);
-    // Before the TUI owns the screen; the TUI itself reports the commands
-    // a built-in shadows (it knows its own built-ins).
+    let (on_exit, extra_commands) = (None, Vec::new());
+    // The TUI itself reports the commands a built-in shadows (it knows its own
+    // built-ins).
     let (prompt_commands, warnings) = session_commands(args.tools.is_none());
     for w in warnings {
         eprintln!("[WARN] {w}");
     }
-    agentkit::tui::run(agentkit::tui::TuiConfig {
-        strategy: args.strategy,
-        run_strategy: args.run_strategy,
-        force_demo: args.demo,
-        provider: args.provider.clone(),
+    let cfg = agentkit::tui::TuiConfig {
         workspace: args.workspace.clone(),
-        skills,
-        agents,
-        agents_only: args.agents_only,
-        protect_paths: args.protect_paths.clone(),
-        allow_read: args.allow_read.clone(),
-        add_dirs: args.add_dirs.clone(),
         workspace_name: args.ws_name.clone(),
-        // As in `build_full_agent`: the memory is the knowledge graph.
-        memory: None,
-        subagents: !args.no_subagents,
-        max_steps: args.max_steps,
+        run_strategy: args.run_strategy,
         ask_approval: !args.yes,
-        mcp_config: args.mcp_config.clone(),
-        mcp_enable: args.mcp_enable.clone(),
-        // `--tools none`: wie im CLI auch keine MCP-Server starten.
-        no_mcp: args.no_mcp || args.tools_none(),
-        system: args.system.clone(),
-        tool_system: agentkit_app::tool_system(swarm_active(args), graph_active(args)),
-        ctx: tui_ctx.0,
-        ctx_ephemeral: tui_ctx.1,
-        ctx_budget: args.ctx_budget,
-        ctx_policy: args.ctx_policy.clone(),
-        ctx_compaction_model: args.ctx_compaction_model.clone(),
-        turn_context: graph_recall,
-        extra_commands: graph_commands,
-        prompt_commands,
-        fact_listener: graph_fakten,
-        on_exit: graph_ende,
-        extra_tools: extras.build_with_swarm_limits(args.swarm_limits.clone()),
         session: args.session.clone(),
-        // Demo mode builds no file tools; the TUI then ignores the directory.
-        undo_dir: aufbau::undo_dir(args),
-        project_instructions: args.project_instructions,
-        // Die Warnung über den Inhalt (Geheimnisse!) schreibt `open_trace`
-        // auf stderr, BEVOR das TUI den Bildschirm übernimmt.
+        extra_commands,
+        prompt_commands,
+        on_exit,
+        // The warning about the content (secrets!) goes to stderr too.
         trace: args
             .trace
             .as_deref()
             .and_then(open_trace)
             .map(|sink| sink.writer),
-        dry_run: args.dry_run,
-        verify: args.verify,
-        shell_timeout: args.shell_timeout,
-        helper_ctx_budget: helper_ctx_budget(args),
-        tools: args.tools.clone(),
+    };
+    let args = args.clone();
+    agentkit::tui::run(cfg, move |approve| {
+        aufbau::build_for_tui(&args, approve, extras)
     })
 }
 
