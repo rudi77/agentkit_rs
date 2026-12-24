@@ -555,12 +555,44 @@ fn submit_line(
     repl_dispatch(&user, agent, renderer, ctx, store)
 }
 
+/// Runs `create` and puts the handler for Ctrl-C back afterwards. On Unix a
+/// rustyline editor replaces it for as long as the editor lives, although at the
+/// prompt it reads Ctrl-C as a key: during a run Ctrl-C would do nothing.
+#[cfg(unix)]
+fn keeping_ctrl_c<T>(create: impl FnOnce() -> T) -> T {
+    extern "C" {
+        fn signal(signum: i32, handler: usize) -> usize;
+    }
+    const SIGINT: i32 = 2;
+    const SIG_IGN: usize = 1;
+    const SIG_ERR: usize = usize::MAX;
+    // SAFETY: `ours` is what the system held as the handler of this process.
+    unsafe {
+        // Asking for the handler means replacing it.
+        let ours = signal(SIGINT, SIG_IGN);
+        if ours != SIG_ERR {
+            signal(SIGINT, ours);
+        }
+        let created = create();
+        if ours != SIG_ERR {
+            signal(SIGINT, ours);
+        }
+        created
+    }
+}
+
+/// Windows: the editor leaves the handler alone.
+#[cfg(not(unix))]
+fn keeping_ctrl_c<T>(create: impl FnOnce() -> T) -> T {
+    create()
+}
+
 fn repl_editor(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) {
     use rustyline::error::ReadlineError;
     let pal = ctx.pal;
 
     let mut rl: rustyline::Editor<ReplHelper, rustyline::history::FileHistory> =
-        match rustyline::Editor::new() {
+        match keeping_ctrl_c(rustyline::Editor::new) {
             Ok(rl) => rl,
             Err(e) => {
                 // Kein Editor möglich (exotisches Terminal) -> schlichter Loop.
