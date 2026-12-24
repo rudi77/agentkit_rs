@@ -664,7 +664,8 @@ pub(crate) fn quorum(
 ) -> usize {
     let erreichbar = ids
         .iter()
-        .map(|id| edges.iter().filter(|(a, b)| a == id || b == id).count())
+        // Neighbours, not pairs: the model may list a connection in both directions.
+        .map(|id| peers_of(edges, id).len())
         .min()
         .unwrap_or(0);
     gewuenscht.unwrap_or(erreichbar.div_ceil(2)).min(erreichbar)
