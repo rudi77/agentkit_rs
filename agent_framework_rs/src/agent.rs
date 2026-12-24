@@ -1212,6 +1212,7 @@ impl Agent {
             task
         };
         self.prompt_images.bind(task);
+        self.verlauf().begin_run();
         self.verlauf().add_user(task);
         self.tools.user_turn_started();
 
