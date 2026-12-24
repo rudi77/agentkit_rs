@@ -860,3 +860,30 @@ fn a_rollback_also_covers_files_beside_a_subdirectory_workspace() {
     assert_eq!(git(&dir, &["status", "--porcelain"]), "");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// ------------------------------------------------- Tag named like a branch
+
+/// Both merges, into a dependent item and into the base branch, take the item
+/// branch and not a tag of the same name.
+#[test]
+fn a_tag_named_like_an_item_branch_does_not_stand_in_for_it() {
+    let (dir, base) = git_repo("tag");
+    for item in ["W-1", "W-2"] {
+        git(&dir, &["tag", &format!("work/demo/{item}"), &base]);
+    }
+    let store = Arc::new(WorkStore::in_memory());
+    setup(&store, &base);
+    add(&store, "W-1", &[]);
+    add(&store, "W-2", &["W-1"]);
+
+    let executor = PerItem::new(vec![
+        ("W-1", vec![write("a.txt", "a")]),
+        ("W-2", vec![expect_then_write(&["a.txt"], "b.txt")]),
+    ]);
+
+    assert_eq!(run(&store, &executor, &dir), CompletionReason::AllItemsDone);
+    for file in ["a.txt", "b.txt"] {
+        assert!(dir.join(file).exists(), "'{file}' was not merged");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
