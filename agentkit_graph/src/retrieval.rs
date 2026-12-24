@@ -426,18 +426,32 @@ pub(crate) fn render_parts(
     out
 }
 
+/// Stored text for the model's context: on one line and without `<`, so that it
+/// stays data inside the frame. The replacement looks alike and is ignored when
+/// names are compared, so the model can still pass the name to a tool.
+pub(crate) fn as_data(text: &str) -> String {
+    text.chars()
+        .map(|c| match c {
+            '<' => '‹',
+            '\u{2028}' | '\u{2029}' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect()
+}
+
 fn render_claim(index: &GraphIndex, claim: &GraphClaim, prefix: &str) -> String {
     let name = |id: &str| {
         index
             .entity(id)
-            .map(|e| e.canonical_name.clone())
+            .map(|e| as_data(&e.canonical_name))
             .unwrap_or_else(|| id.to_string())
     };
     let mut line = format!(
         "[{prefix}{}] ({}) --[{}]--> ({})\n  Status: {} | Vertrauen: {:.2} | Ebene: {}\n",
         claim.id,
         name(&claim.subject),
-        claim.predicate,
+        as_data(&claim.predicate),
         name(&claim.object),
         claim.status,
         claim.confidence,

@@ -562,6 +562,9 @@ dem agentkit_graph-PRD, weicht aber an mehreren Stellen bewusst davon ab:
   Modellargument. `grep` zählt bewusst nicht: sein `path` ist der Startpunkt der Suche,
   nicht die Datei des Treffers. Die Konsolidierung am Sitzungsende belegt aus dem fertigen
   Verlauf und kennt die Aufrufargumente nicht; ihre Quellen bleiben ohne Datei.
+- **Stored text stays data.** Names and predicates appear in the model's context on one
+  line, and `<` is replaced by `‹`, so they cannot end the frame around them
+  (`retrieval::as_data`). The stored text does not change.
 - **`graph_compare` vergleicht Namen, nicht Bedeutungen** (`src/compare.rs`). Es ordnet zu,
   was der Graph über mehrere Entities zum selben Prädikat sagt, und benennt, was bei einer
   fehlt — die Zuordnung, die ein Modell über zwei `graph_neighbors`-Antworten selbst leisten
