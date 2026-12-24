@@ -939,14 +939,20 @@ pub(super) fn run_patch(
     if !r.output.is_empty() {
         eprintln!("{}", r.output);
     }
-    let (patch, hinweise) = match wt.diff() {
+    let compared = match wt.compare() {
         Ok(x) => x,
         Err(e) => {
             eprintln!("[ERROR] --patch: Vergleich fehlgeschlagen: {e}");
             return ExitCode::GeneralError;
         }
     };
-    finish_patch(&patch, &hinweise, pal, print_result_stdout)
+    for file in &compared.edited_meanwhile {
+        eprintln!(
+            "[WARN] {file}: also changed in the workspace during the run. The patch starts from \
+             the state before it and may not apply."
+        );
+    }
+    finish_patch(&compared.patch, &compared.omitted, pal, print_result_stdout)
 }
 
 /// Final `--patch` step: warn about omitted changes, write the patch via
