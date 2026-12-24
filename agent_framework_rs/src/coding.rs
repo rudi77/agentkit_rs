@@ -1608,7 +1608,11 @@ impl CodingTools {
                     "ERROR: {path} ist kein Textformat. doc_ingest liest PDF, Markdown und Text."
                 ));
             }
-            split_markdown(&String::from_utf8_lossy(&bytes))
+            // Replacement characters would stand in quotes and evidence.
+            let Ok(text) = String::from_utf8(bytes) else {
+                return Ok(invalid_utf8(path));
+            };
+            split_markdown(&text)
         };
         if abschnitte.is_empty() {
             return Ok(format!("ERROR: {path} enthält keinen Text."));
