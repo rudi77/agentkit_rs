@@ -38,6 +38,13 @@ def swebench_rows() -> list[dict]:
                 resolved = str(d.get("resolved", d.get("resolved_instances", "")))
             except Exception:
                 pass
+        # The evaluation on this machine (`eval_local.py`) comes first. It can
+        # cover only some of the tasks (`LIMIT=5`).
+        try:
+            local = json.loads((run / "eval_local.json").read_text(encoding="utf-8"))
+            resolved = f"{local['resolved']}/{local['total']}"
+        except (OSError, ValueError, KeyError):
+            pass
         rows.append({
             "benchmark": "SWE-bench Lite",
             "run_id": run.name,
@@ -66,12 +73,14 @@ def harbor_rows(subdir: str, label: str) -> list[dict]:
             continue
         stats = d.get("stats") or {}
         evals = stats.get("evals") or {}
-        score = ""
-        # evals enthält Reward-Aggregationen, z.B. {"reward": {"mean": ..}}
-        for key, agg in evals.items():
-            if isinstance(agg, dict) and "mean" in agg:
-                score = f"{key}: {agg['mean']:.3f}"
-                break
+        # One entry per agent and dataset (Harbor's `AgentDatasetStats`), its
+        # means are in `metrics`: [{"mean": 0.75}].
+        score = ", ".join(
+            f"{key}: {metric['mean']:.3f}"
+            for key, agg in evals.items()
+            for metric in agg.get("metrics") or []
+            if metric.get("mean") is not None
+        )
         rows.append({
             "benchmark": label,
             "run_id": job_result.parent.name,
