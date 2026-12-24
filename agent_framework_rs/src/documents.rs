@@ -15,6 +15,7 @@
 //! Dieses Modul ist rein: es zerlegt Text und schreibt in ein Verzeichnis, das
 //! der Aufrufer schon geprüft hat. Die Sandbox liegt in `coding.rs`.
 
+use std::collections::HashMap;
 use std::path::Path;
 
 /// Größter Abschnitt in Zeichen. Muss samt Frontmatter unter
@@ -205,14 +206,16 @@ const HEADING_MAX_CHARS: usize = 120;
 pub fn split_pdf_lines(lines: &[PageLine]) -> Vec<Section> {
     let body = body_size(lines);
     let mut sizes: Vec<f64> = Vec::new();
+    let pages = pages_of_each_text(lines);
+    let total = lines.last().map_or(0, |l| l.page);
     let larger = |line: &PageLine| line.size >= body * HEADING_SIZE_FACTOR;
     let candidate = |line: &PageLine| {
         let text = line.text.trim();
         (2..=HEADING_MAX_CHARS).contains(&text.chars().count())
             && text.chars().any(char::is_alphabetic)
-            && !repeats_across_pages(lines, text)
+            && !is_page_header(pages[&without_digits(text)].0, total)
     };
-    for line in lines.iter().filter(|l| candidate(l) && larger(l)) {
+    for line in lines.iter().filter(|l| larger(l) && candidate(l)) {
         if !sizes.iter().any(|s| (s - line.size).abs() < 0.25) {
             sizes.push(line.size);
         }
@@ -273,20 +276,32 @@ fn body_size(lines: &[PageLine]) -> f64 {
         .map_or(0.0, |(k, _)| *k as f64 / 2.0)
 }
 
-/// Ist dieser Text eine Kopf- oder Fußzeile? Ja, wenn er (Ziffern außer Acht
-/// gelassen, also auch „Seite 3 von 12") auf mindestens drei Seiten steht —
-/// oder auf zweien, wenn das Dokument kaum mehr hat.
-fn repeats_across_pages(lines: &[PageLine], text: &str) -> bool {
-    let key = |t: &str| -> String { t.trim().chars().filter(|c| !c.is_ascii_digit()).collect() };
-    let wanted = key(text);
-    let mut pages: Vec<usize> = lines
-        .iter()
-        .filter(|l| key(&l.text) == wanted)
-        .map(|l| l.page)
-        .collect();
-    pages.dedup();
-    let total = lines.last().map_or(0, |l| l.page);
-    pages.len() >= 3 || (pages.len() == 2 && total <= 4)
+/// What a header or footer has in common on all pages, also „Seite 3 von 12".
+fn without_digits(text: &str) -> String {
+    let text = text.trim().chars();
+    text.filter(|c| !c.is_ascii_digit()).collect()
+}
+
+/// For each text [`without_digits`]: the number of pages it stands on, and the
+/// last of them. Counted once for the whole document, because a manual has tens
+/// of thousands of lines.
+fn pages_of_each_text(lines: &[PageLine]) -> HashMap<String, (usize, usize)> {
+    let mut pages: HashMap<String, (usize, usize)> = HashMap::new();
+    for line in lines {
+        let (count, last) = pages.entry(without_digits(&line.text)).or_default();
+        if *count == 0 || *last != line.page {
+            *count += 1;
+            *last = line.page;
+        }
+    }
+    pages
+}
+
+/// Ist ein Text, der auf `pages` von `total` Seiten steht, eine Kopf- oder
+/// Fußzeile? Ja, wenn es mindestens drei Seiten sind — oder zwei, wenn das
+/// Dokument kaum mehr hat.
+fn is_page_header(pages: usize, total: usize) -> bool {
+    pages >= 3 || (pages == 2 && total <= 4)
 }
 
 /// Beginnt die Zeile mit einer Gliederungsnummer, wie sie Verträge, Normen und
@@ -355,13 +370,15 @@ fn split_by_page(lines: &[PageLine]) -> Vec<Section> {
 /// bevorzugt an Absätzen. Die Stelle in der Quelle bleibt die des Ganzen.
 pub fn limit_sections(sections: Vec<Section>) -> Vec<Section> {
     let mut out = Vec::new();
-    for section in sections {
+    for mut section in sections {
         let parts = pack(&section.text, &["\n\n", "\n"]);
         let total = parts.len();
         if total == 1 {
             out.push(section);
             continue;
         }
+        // The parts below copy the rest of the section, not its whole text.
+        section.text.clear();
         for (i, text) in parts.into_iter().enumerate() {
             out.push(Section {
                 title: format!("{} (Teil {}/{total})", section.title, i + 1),
@@ -385,15 +402,19 @@ fn pack(text: &str, separators: &[&'static str]) -> Vec<String> {
     }
     let mut out = Vec::new();
     let mut current = String::new();
+    let mut chars = 0;
     for (sep, unit) in units(text, separators) {
-        let joined = current.chars().count() + sep.len() + unit.chars().count();
-        if !current.is_empty() && joined > MAX_SECTION_CHARS {
+        let more = unit.chars().count();
+        if !current.is_empty() && chars + sep.len() + more > MAX_SECTION_CHARS {
             out.push(std::mem::take(&mut current));
+            chars = 0;
         }
         if !current.is_empty() {
             current.push_str(sep);
+            chars += sep.len();
         }
         current.push_str(&unit);
+        chars += more;
     }
     if !current.is_empty() {
         out.push(current);
@@ -791,6 +812,32 @@ mod tests {
         let titles: Vec<&str> = sections.iter().map(|s| s.title.as_str()).collect();
         assert_eq!(titles, ["Anfang", "Einleitung"]);
         assert_eq!(sections[1].text.matches("Vertrag Muster GmbH").count(), 2);
+    }
+
+    /// Comparing each line with every other one took minutes for this.
+    #[test]
+    fn a_long_manual_is_split_quickly() {
+        let mut spec = Vec::new();
+        for page in 1..=400 {
+            spec.push((page, 14.0, "Operating manual".to_string()));
+            for line in 1..45 {
+                let text =
+                    format!("Ordinary text of line {line} on page {page}, as long as in a manual.");
+                spec.push((
+                    page,
+                    11.0,
+                    format!("{text} {}", "x".repeat(line + page % 7)),
+                ));
+            }
+        }
+        spec.insert(20, (1, 14.0, "Safety".to_string()));
+        let lines: Vec<(usize, f64, &str)> =
+            spec.iter().map(|(p, s, t)| (*p, *s, t.as_str())).collect();
+        let started = std::time::Instant::now();
+        let sections = split_pdf_lines(&zeilen(&lines));
+        assert!(started.elapsed().as_secs() < 20, "{:?}", started.elapsed());
+        assert_eq!(sections.len(), 2, "the page header is no heading");
+        assert_eq!(sections[1].title, "Safety");
     }
 
     #[test]
