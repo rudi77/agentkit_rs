@@ -537,7 +537,9 @@ pub(crate) fn segmente(command: &str) -> Vec<String> {
         let after_arrow =
             i > 0 && matches!(zeichen[i - 1], '>' | '<') && !is_escaped(&zeichen, i - 1);
         let umleitung = *c == '&' && (after_arrow || zeichen.get(i + 1) == Some(&'>'));
-        if matches!(c, ';' | '\n' | '&' | '|') && !umleitung {
+        // PowerShell ends a command at a single `\r` too.
+        let line_end = *c == '\n' || (cfg!(windows) && *c == '\r');
+        if line_end || (matches!(c, ';' | '&' | '|') && !umleitung) {
             teile.push(String::new());
         } else if let Some(teil) = teile.last_mut() {
             teil.push(*c);
@@ -570,7 +572,18 @@ fn is_escaped(chars: &[char], i: usize) -> bool {
 /// Segment als erstes Wort stehen. Die Textprüfung löst kein Quoting auf; im
 /// Zweifel (auch bei `'$(…)'` in Anführungszeichen) wird deshalb gefragt statt
 /// freigegeben. The same goes for an escaped operator such as `\;`.
+///
+/// PowerShell also runs what stands in `(…)`, `@{…}` or a script block, so with
+/// this shell every such bracket leads to a question. `web_fetch <url>` is no
+/// shell command; its URL may contain them.
 pub(crate) fn freigabe_segmente(command: &str) -> Option<Vec<String>> {
+    allowable_parts(command, cfg!(windows))
+}
+
+fn allowable_parts(command: &str, powershell: bool) -> Option<Vec<String>> {
+    if powershell && command.contains(['(', '{']) && !command.starts_with("web_fetch ") {
+        return None;
+    }
     if ["$(", "`", "<(", ">("].iter().any(|m| command.contains(m)) {
         return None;
     }
@@ -4778,6 +4791,27 @@ mod tests {
         let allowed = |cmd: &str| crate::config::ohne_rueckfrage(cmd, |p| p == "dir");
         assert!(allowed(r"dir C:\; dir D:\"));
         assert!(!allowed(r"dir C:\; del D:\"));
+    }
+
+    /// PowerShell runs commands in brackets, also inside an argument.
+    #[test]
+    fn a_powershell_expression_is_never_allowed_without_a_question() {
+        for command in [
+            "echo (whoami)",
+            "echo a,(whoami)",
+            "echo @{a=whoami}",
+            "echo {whoami}",
+            "echo $x.Delete()",
+        ] {
+            assert_eq!(allowable_parts(command, true), None, "{command}");
+            assert!(allowable_parts(command, false).is_some(), "{command}");
+        }
+        let url = "web_fetch https://x.example/a_(b)";
+        assert_eq!(allowable_parts(url, true), Some(vec![url.to_string()]));
+        let plain = allowable_parts("cargo test 2>&1 | tail -20", true);
+        assert_eq!(plain.map(|parts| parts.len()), Some(2));
+        let parts = segmente("echo a\recho b").len();
+        assert_eq!(parts, if cfg!(windows) { 2 } else { 1 });
     }
 
     /// Dieselbe Regel für die Leitplanke `allow:` — vorher genügte EIN
