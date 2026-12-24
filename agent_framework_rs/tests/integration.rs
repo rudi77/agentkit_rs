@@ -10265,3 +10265,16 @@ fn doc_ingest_keeps_numbered_files_next_to_the_sections() {
     assert_eq!(std::fs::read_to_string(&own).unwrap(), "mine");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A file in another encoding is refused like in `read_file`: replacement
+/// characters would stand in every quote from it.
+#[test]
+fn doc_ingest_refuses_text_that_is_not_utf8() {
+    let (dir, tools) = doc_ingest_sandbox("docingest_latin1", "");
+    std::fs::write(dir.join("vertrag.md"), b"# K\xfcndigung\n\n3 Monate.\n").unwrap();
+    let refused = tools.doc_ingest("vertrag.md", Some("notes")).unwrap();
+    assert_eq!(refused, tools.read_file("vertrag.md").unwrap());
+    assert!(refused.starts_with("ERROR: ") && refused.contains("UTF-8"));
+    assert!(!dir.join("notes").exists());
+    std::fs::remove_dir_all(&dir).ok();
+}
