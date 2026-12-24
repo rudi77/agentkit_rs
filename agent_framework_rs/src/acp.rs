@@ -876,6 +876,9 @@ fn run_prompt(
     let stop = match final_.as_str() {
         "(abgebrochen)" => "cancelled",
         "(max_steps erreicht)" => "max_turn_requests",
+        // A stop during the pause before a retry leaves the error of the last
+        // call behind. ACP wants `cancelled` after every `session/cancel`.
+        "(keine Antwort)" if cancel.load(Ordering::SeqCst) => "cancelled",
         "(keine Antwort)" => return Err(letzter_fehler.unwrap_or_else(|| final_.clone())),
         _ => "end_turn",
     };
@@ -1221,6 +1224,45 @@ mod tests {
             .as_str()
             .unwrap()
             .contains("refused"));
+    }
+
+    /// Refuses the call; `stop` is the user who presses stop meanwhile.
+    struct Refusing {
+        stop: Option<Cancel>,
+    }
+    impl crate::Llm for Refusing {
+        fn complete(&self, _: &[Value], _: Option<&[Value]>) -> Result<crate::Message, String> {
+            Err("not used".into())
+        }
+        fn stream(
+            &self,
+            _: &[Value],
+            _: Option<&[Value]>,
+        ) -> Result<crate::llm::ChunkStream, String> {
+            match &self.stop {
+                Some(stop) => stop.store(true, Ordering::SeqCst),
+                None => return Err("HTTP 401: refused".into()),
+            }
+            Err("HTTP 503: busy".into())
+        }
+    }
+
+    /// A stop in the pause before a retry (issue #587). Without a stop the
+    /// error stays the reply.
+    #[test]
+    fn a_stop_before_a_retry_is_answered_with_cancelled() {
+        let turn = |stop: Option<Cancel>| {
+            let (output, _messages) = channel();
+            let wire = Arc::new(Wire::new(Mitschnitt(output, Arc::default())));
+            let cancel = stop.clone().unwrap_or_else(new_cancel);
+            let mut agent = Agent::builder(Arc::new(Refusing { stop }))
+                .retry_backoff_ms(20_000)
+                .build();
+            let strategy = RunStrategy::default();
+            run_prompt(&mut agent, "go", "s", &cancel, &strategy, &wire).map(|(stop, _)| stop)
+        };
+        assert_eq!(turn(Some(new_cancel())), Ok("cancelled"));
+        assert!(turn(None).unwrap_err().contains("HTTP 401"));
     }
 
     // Bound the test itself in case a request starts waiting indefinitely again.
