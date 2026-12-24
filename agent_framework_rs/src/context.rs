@@ -1241,11 +1241,11 @@ impl ManagedContext {
     }
 
     /// Reads an externalized segment and returns soft errors (`ERROR: …`). At most
-    /// 1 MiB; a notice then says where the text goes on. The caller adds the text
+    /// 1 MiB, including a notice where the text goes on. The caller adds the text
     /// to the context.
     /// The registered tool uses smaller pages so it can also reveal the tail.
     pub fn expand(&self, segment_id: &str) -> String {
-        self.expand_at(segment_id, 0, usize::MAX)
+        self.expand_at(segment_id, 0, MAX_INLINE_BYTES - 128)
     }
 
     fn expand_at(&self, segment_id: &str, offset: usize, max_bytes: usize) -> String {
@@ -1721,12 +1721,30 @@ mod tests {
         ctx.add_assistant(None, &[call]);
         let page = tools.call("expand_context_ref", args).unwrap();
         ctx.add_tool_result("c1", "expand_context_ref", &page);
+        assert_eq!(ctx.expand(&id.to_string()), "PAGE text");
 
         let messages = ctx.messages().unwrap();
         let holds = |m: &&Value| m["content"].as_str().is_some_and(|t| t.contains("PAGE"));
         let roles: Vec<&Value> = messages.iter().filter(holds).map(|m| &m["role"]).collect();
         assert_eq!(roles, ["tool"], "{messages:?}");
-        assert_eq!(ctx.expand(&id.to_string()), "PAGE text");
+    }
+
+    /// The notice has to survive as well when the host appends the text.
+    #[test]
+    fn a_large_reference_and_its_notice_fit_one_segment() {
+        let ctx = ManagedContext::ephemeral(50_000, Arc::new(FakeLlm::new(vec![]))).unwrap();
+        let request = AppendRequest {
+            content: AppendContent::Blob {
+                content: vec![b'x'; 2 * MAX_INLINE_BYTES],
+                content_type: "text/plain".into(),
+                summary: None,
+            },
+            ..AppendRequest::inline("ref", Some(Role::User), "")
+        };
+        let id = ctx.session.lock().unwrap().append_segment(request).unwrap();
+        let text = ctx.expand(&id.to_string());
+        assert!(text.len() <= MAX_INLINE_BYTES, "{}", text.len());
+        assert!(text.ends_with(&format!("offset={})]", MAX_INLINE_BYTES - 128)));
     }
 
     fn temp_dir(name: &str) -> PathBuf {
