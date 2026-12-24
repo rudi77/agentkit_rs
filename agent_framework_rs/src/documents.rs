@@ -15,7 +15,7 @@
 //! Dieses Modul ist rein: es zerlegt Text und schreibt in ein Verzeichnis, das
 //! der Aufrufer schon geprüft hat. Die Sandbox liegt in `coding.rs`.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::path::Path;
 
 /// Größter Abschnitt in Zeichen. Muss samt Frontmatter unter
@@ -558,7 +558,7 @@ pub fn bundle_state(
     };
     let names = entries
         .map(|e| e.map(|e| e.file_name().to_string_lossy().into_owned()))
-        .collect::<std::io::Result<Vec<String>>>()?;
+        .collect::<std::io::Result<HashSet<String>>>()?;
     if names.is_empty() {
         return Ok(BundleState::Empty);
     }
@@ -568,11 +568,8 @@ pub fn bundle_state(
     if index_source(&index).map(normalize_source) != Some(normalize_source(source)) {
         return Ok(BundleState::Foreign);
     }
-    let mut present: Vec<&str> = names
-        .iter()
-        .map(String::as_str)
-        .filter(|n| is_bundle_file(n))
-        .collect();
+    let mut present = listed_files(&index);
+    present.retain(|n| names.contains(*n));
     present.sort_unstable();
     let mut wanted: Vec<&str> = files.iter().map(|(n, _)| n.as_str()).collect();
     wanted.sort_unstable();
@@ -596,19 +593,62 @@ pub fn bundle_state(
 }
 
 /// Entfernt die Bundle-Dateien eines früheren Laufs aus `dir` — `index.md` und
-/// `NNN-<titel>.md`, sonst nichts: was jemand daneben abgelegt hat, bleibt.
+/// die Abschnitte, die sie nennt, sonst nichts: was jemand daneben abgelegt hat,
+/// bleibt, auch wenn es wie ein Abschnitt heißt (`2024-budget.md`).
 /// Ein Symlink unter einem dieser Namen wird als Link entfernt (sein Ziel
-/// bleibt unberührt) — stehen bleiben darf er nicht, sonst schriebe das neue
-/// Bundle durch ihn hindurch.
+/// bleibt unberührt).
 pub fn remove_bundle_files(dir: &Path) -> std::io::Result<()> {
-    for entry in std::fs::read_dir(dir)? {
-        let entry = entry?;
-        let name = entry.file_name().to_string_lossy().into_owned();
-        if is_bundle_file(&name) && !entry.file_type()?.is_dir() {
-            std::fs::remove_file(entry.path())?;
+    let index = std::fs::read_to_string(dir.join("index.md")).unwrap_or_default();
+    for name in listed_files(&index) {
+        let path = dir.join(name);
+        match std::fs::symlink_metadata(&path) {
+            Ok(meta) if !meta.is_dir() => std::fs::remove_file(&path)?,
+            _ => {}
         }
     }
     Ok(())
+}
+
+/// The first of `files` whose name in `dir` is taken by something that is not
+/// part of the bundle there. It must stay, so the new bundle cannot be written.
+/// A symlink does not count, see [`replace_bundle_files`].
+pub fn occupied_name<'a>(dir: &Path, files: &'a [BundleFile]) -> Option<&'a str> {
+    let index = std::fs::read_to_string(dir.join("index.md")).unwrap_or_default();
+    let listed: HashSet<&str> = listed_files(&index).into_iter().collect();
+    files.iter().map(|(name, _)| name.as_str()).find(|name| {
+        let meta = dir.join(name).symlink_metadata();
+        !listed.contains(name) && meta.is_ok_and(|m| !m.is_symlink())
+    })
+}
+
+/// Replaces the bundle in `dir` by `files`. A symlink in the way is removed as a
+/// link, its target stays untouched: a prepared repository could otherwise block
+/// the new bundle with it.
+pub fn replace_bundle_files(dir: &Path, files: &[BundleFile]) -> std::io::Result<()> {
+    remove_bundle_files(dir)?;
+    for path in files.iter().map(|(name, _)| dir.join(name)) {
+        if path.is_symlink() {
+            std::fs::remove_file(path)?;
+        }
+    }
+    write_bundle_files(dir, files)
+}
+
+/// The files of the bundle an `index.md` written by [`render_bundle`] belongs
+/// to: itself and the section each entry links.
+fn listed_files(index: &str) -> Vec<&str> {
+    let mut files = vec!["index.md"];
+    for entry in index.lines().filter_map(|l| l.strip_prefix("* [")) {
+        // A title can hold a link of its own, so number and title have to fit.
+        let section = entry.match_indices("](").find_map(|(at, _)| {
+            let name = entry[at + 2..].split_once(')')?.0;
+            let (number, title) = name.strip_suffix(".md")?.split_once('-')?;
+            let fits = number.parse() == Ok(files.len()) && title == slug(&entry[..at]);
+            (fits && is_bundle_file(name)).then_some(name)
+        });
+        files.extend(section);
+    }
+    files
 }
 
 /// Der Pfad einer Quelle so, dass zwei Schreibweisen derselben Datei gleich
@@ -695,6 +735,50 @@ pub fn slug(title: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The files next to the sections belong to the user, whatever their names.
+    #[test]
+    fn only_listed_sections_belong_to_a_bundle() {
+        let dir = std::env::temp_dir().join(format!("agentkit_bundle_{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let render = |text: &str| render_bundle("spec.md", &split_markdown(text));
+        let old = render("# A ](002-own.md) [b\ntext\n\n# Second\ntext\n");
+        write_bundle_files(&dir, &old).unwrap();
+        let own = ["2024-budget.md", "002-own.md", "notes.md"];
+        for name in own {
+            std::fs::write(dir.join(name), "mine").unwrap();
+        }
+        let state = |files: &[BundleFile]| bundle_state(&dir, "spec.md", files).unwrap();
+        assert_eq!(state(&old), BundleState::Unchanged);
+        assert_eq!(occupied_name(&dir, &old), None);
+
+        let new = render("# Other\ntext\n\n# Own\ntext\n");
+        assert_eq!(state(&new), BundleState::Stale);
+        assert_eq!(occupied_name(&dir, &new), Some("002-own.md"));
+
+        // A title with a link to a file that has the right number.
+        let linked = render("# See [Budget](001-budget.md)\ntext\n");
+        assert_eq!(
+            listed_files(&linked[1].1),
+            ["index.md", linked[0].0.as_str()]
+        );
+
+        // More than 999 sections have four digits.
+        let many = render(&"# T\ntext\n\n".repeat(1200));
+        let index = &many.last().unwrap().1;
+        let mut names: Vec<&str> = many.iter().map(|(name, _)| name.as_str()).collect();
+        names.rotate_right(1);
+        assert_eq!(listed_files(index), names);
+
+        remove_bundle_files(&dir).unwrap();
+        let mut left: Vec<String> = std::fs::read_dir(&dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name().into_string().unwrap())
+            .collect();
+        left.sort();
+        assert_eq!(left, ["002-own.md", "2024-budget.md", "notes.md"]);
+        std::fs::remove_dir_all(&dir).ok();
+    }
 
     #[test]
     fn markdown_wird_an_ueberschriften_geteilt_und_behaelt_den_wortlaut() {

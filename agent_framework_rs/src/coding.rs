@@ -1580,8 +1580,8 @@ impl CodingTools {
     /// der Stapel für `/undo` verlöre darüber die Änderungen, für die er da ist.
     pub fn doc_ingest(&self, path: &str, out: Option<&str>) -> Result<String, String> {
         use crate::documents::{
-            bundle_state, limit_sections, normalize_source, remove_bundle_files, render_bundle,
-            slug, split_markdown, write_bundle_files, BundleState,
+            bundle_state, limit_sections, normalize_source, occupied_name, render_bundle,
+            replace_bundle_files, slug, split_markdown, write_bundle_files, BundleState,
         };
         let quelle = self.safe_read(path)?;
         let stamm = quelle.file_stem().and_then(|s| s.to_str()).unwrap_or("");
@@ -1643,8 +1643,15 @@ impl CodingTools {
                  {ziel_rel}/. {lesen}"
             )),
             BundleState::Stale => {
-                remove_bundle_files(&ziel).map_err(|e| e.to_string())?;
-                write_bundle_files(&ziel, &dateien).map_err(|e| e.to_string())?;
+                // Before anything is removed, so the old sections stay as well.
+                if let Some(name) = occupied_name(&ziel, &dateien) {
+                    return Ok(format!(
+                        "ERROR: {ziel_rel}/{name} is not part of the sections of {path}, but a \
+                         new section needs this name. Nothing was changed. Choose another \
+                         directory with 'out'."
+                    ));
+                }
+                replace_bundle_files(&ziel, &dateien).map_err(|e| e.to_string())?;
                 Ok(format!(
                     "{path} hat sich geändert und liegt jetzt neu in {n} Abschnitt(en) unter \
                      {ziel_rel}/. Was du früher aus diesem Verzeichnis gelesen hast, gilt nicht \
