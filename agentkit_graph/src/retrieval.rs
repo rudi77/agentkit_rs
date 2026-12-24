@@ -167,6 +167,22 @@ pub fn search(index: &GraphIndex, view: &GraphView, query: &GraphQuery) -> Subgr
     neighborhood(index, view, &seeds, query)
 }
 
+/// Is this claim superseded by one with the same statement, because a promotion
+/// found it there already? It says nothing new and would only take up space.
+fn is_restated(index: &GraphIndex, view: &GraphView, claim: &GraphClaim) -> bool {
+    let next = claim
+        .superseded_by
+        .as_deref()
+        .and_then(|id| index.claim(id));
+    claim.status == ClaimStatus::Superseded
+        && next.is_some_and(|next| {
+            index.sees_claim(next, view)
+                && next.status != ClaimStatus::Superseded
+                && (&next.subject, &next.object) == (&claim.subject, &claim.object)
+                && normalize(&next.predicate) == normalize(&claim.predicate)
+        })
+}
+
 /// Startpunkte einer Abfrage. Explizite `seeds` gewinnen; sonst entscheidet der
 /// Token-Overlap mit Name, Aliasen, Typ und Beschreibung.
 pub fn find_seeds(index: &GraphIndex, view: &GraphView, query: &GraphQuery) -> Vec<EntityId> {
@@ -256,6 +272,9 @@ pub fn neighborhood(
         for entity_id in &frontier {
             for claim in index.incident_claims(entity_id) {
                 if !index.sees_claim(claim, view) || !query.allows(claim.status) {
+                    continue;
+                }
+                if query.include_statuses.is_empty() && is_restated(index, view, claim) {
                     continue;
                 }
                 if seen_claims.insert(claim.id.clone()) {

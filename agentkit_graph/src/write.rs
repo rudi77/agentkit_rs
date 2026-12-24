@@ -398,19 +398,7 @@ fn record_claim(
     // Gleiche Aussage im selben Ziel? Dann bekommt sie nur eine weitere Quelle.
     // Zwei identische Claims nebeneinander wären kein zusätzliches Wissen,
     // sondern doppeltes Gewicht beim Ranking.
-    let existing = index
-        .incident_claims(&subject_id)
-        .find(|c| {
-            c.layer == target.layer
-                && c.scope == target.scope
-                && c.subject == subject_id
-                && c.object == object_id
-                && normalize(&c.predicate) == normalize(predicate)
-                // Ersetztes und Zurückgezogenes bleibt, wie es ist: wer die
-                // Aussage erneut macht, bekommt eine neue, sichtbare.
-                && !matches!(c.status, ClaimStatus::Superseded | ClaimStatus::Retracted)
-        })
-        .map(|c| (**c).clone());
+    let existing = equal_claim(index, &target, &subject_id, predicate, &object_id);
 
     if let Some(mut claim) = existing {
         if !claim.source_ids.contains(&source_id) {
@@ -457,6 +445,28 @@ fn record_claim(
     };
     ops.push(GraphOp::Claim(claim));
     Ok((ops, receipt))
+}
+
+/// The same statement in `target`, if it still holds. Replaced and retracted
+/// ones stay as they are: who states them again gets a new, visible claim.
+fn equal_claim(
+    index: &GraphIndex,
+    target: &GraphTarget,
+    subject: &str,
+    predicate: &str,
+    object: &str,
+) -> Option<GraphClaim> {
+    index
+        .incident_claims(subject)
+        .find(|c| {
+            c.layer == target.layer
+                && c.scope == target.scope
+                && c.subject == subject
+                && c.object == object
+                && normalize(&c.predicate) == normalize(predicate)
+                && !matches!(c.status, ClaimStatus::Superseded | ClaimStatus::Retracted)
+        })
+        .map(|c| (**c).clone())
 }
 
 /// Entity-Auflösung ohne Modellaufruf: exakter Treffer auf einem normalisierten
@@ -557,6 +567,8 @@ fn record_episode(
 /// Promotion: ein vorläufiger Claim wird ins Ziel verschoben und dort bestätigt.
 ///
 /// Der Datensatz behält seine ID — die Evidenz-Verknüpfung bleibt dieselbe.
+/// If the target already has the same statement, that one gets the sources and
+/// the confirmation, and the provisional claim is superseded by it.
 ///
 /// Die Vorversion steht danach zwar noch im Journal, aber **nur bis zur ersten
 /// Kompaktierung**: die schreibt über [`crate::store::GraphIndex::to_ops`] den
@@ -632,10 +644,60 @@ fn promote_claim(
         }
     }
 
+    let known = equal_claim(
+        index,
+        &target,
+        &claim.subject,
+        &claim.predicate,
+        &claim.object,
+    );
+    let deduplicated = known.is_some();
+    let mut superseded = Vec::new();
+    let mut promoted = match known {
+        // Known from an earlier session: one more confirmation with its sources,
+        // not a second copy, which would survive a retraction of the first.
+        Some(mut known) => {
+            for id in &claim.source_ids {
+                if !known.source_ids.contains(id) {
+                    known.source_ids.push(id.clone());
+                }
+            }
+            known.confidence = known.confidence.max(claim.confidence);
+            known.updated_revision = revision;
+            if known.status != ClaimStatus::Confirmed {
+                // A shared working scope can hold it as an observation.
+                known.promoted_from = Some(claim.scope.clone());
+                known.promoted_from_status = Some(known.status);
+                known.status = ClaimStatus::Confirmed;
+            }
+            let mut merged = (**claim).clone();
+            merged.status = ClaimStatus::Superseded;
+            merged.superseded_by = Some(known.id.clone());
+            merged.updated_revision = revision;
+            superseded.push(merged.id.clone());
+            ops.push(GraphOp::Claim(merged));
+            known
+        }
+        None => {
+            let mut promoted = (**claim).clone();
+            // Die Spur der Promotion gehört an den DATENSATZ, nicht ins Journal: die
+            // Kompaktierung schreibt nur den aktuellen Stand (`GraphIndex::to_ops`),
+            // die Working-Zeile ist danach fort. Herkunfts-Scope und vorheriger Status
+            // zusammen beantworten die eigentliche Audit-Frage — war das hier einmal
+            // eine Vermutung?
+            promoted.promoted_from = Some(promoted.scope.clone());
+            promoted.promoted_from_status = Some(promoted.status);
+            promoted.layer = target.layer;
+            promoted.scope = target.scope.clone();
+            promoted.status = ClaimStatus::Confirmed;
+            promoted.updated_revision = revision;
+            promoted
+        }
+    };
+
     // Widersprüche im Ziel werden nicht überschrieben, sondern als ersetzt
     // markiert — die alte Aussage bleibt als Evidenz lesbar.
-    let mut superseded = Vec::new();
-    for other in index.contradicting(claim, target.layer, &target.scope) {
+    for other in index.contradicting(&promoted, target.layer, &target.scope) {
         if matches!(
             other.status,
             ClaimStatus::Superseded | ClaimStatus::Retracted
@@ -644,24 +706,12 @@ fn promote_claim(
         }
         let mut old = (**other).clone();
         old.status = ClaimStatus::Superseded;
-        old.superseded_by = Some(claim.id.clone());
+        old.superseded_by = Some(promoted.id.clone());
         old.updated_revision = revision;
         superseded.push(old.id.clone());
         ops.push(GraphOp::Claim(old));
     }
 
-    let mut promoted = (**claim).clone();
-    // Die Spur der Promotion gehört an den DATENSATZ, nicht ins Journal: die
-    // Kompaktierung schreibt nur den aktuellen Stand (`GraphIndex::to_ops`),
-    // die Working-Zeile ist danach fort. Herkunfts-Scope und vorheriger Status
-    // zusammen beantworten die eigentliche Audit-Frage — war das hier einmal
-    // eine Vermutung?
-    promoted.promoted_from = Some(promoted.scope.clone());
-    promoted.promoted_from_status = Some(promoted.status);
-    promoted.layer = target.layer;
-    promoted.scope = target.scope.clone();
-    promoted.status = ClaimStatus::Confirmed;
-    promoted.updated_revision = revision;
     // `promoted_from`/`promoted_from_status` sagen nur, WOHER ein Claim kam —
     // nicht, WER ihn WANN kanonisiert hat. Genau das ist die Frage, die ein
     // Audit stellt, und genau daraus leitet ein OKF-Konsument den Trust-Tier
@@ -678,6 +728,7 @@ fn promote_claim(
         claim_id: Some(promoted.id.clone()),
         entity_ids: vec![promoted.subject.clone(), promoted.object.clone()],
         superseded,
+        deduplicated,
         ..Default::default()
     };
     ops.push(GraphOp::Claim(promoted));
@@ -824,17 +875,7 @@ fn adopt_claim(
         by: approved_by,
         at,
     };
-    let existing = index
-        .incident_claims(&subject_id)
-        .find(|c| {
-            c.layer == target.layer
-                && c.scope == target.scope
-                && c.subject == subject_id
-                && c.object == object_id
-                && normalize(&c.predicate) == normalize(&origin.predicate)
-                && !matches!(c.status, ClaimStatus::Superseded | ClaimStatus::Retracted)
-        })
-        .map(|c| (**c).clone());
+    let existing = equal_claim(index, &target, &subject_id, &origin.predicate, &object_id);
     let deduplicated = existing.is_some();
     let adopted = match existing {
         // Schon da: die erneute Freigabe ist eine weitere Bestätigung.

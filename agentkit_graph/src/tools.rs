@@ -315,7 +315,7 @@ pub fn register_federated_graph_tools(tools: &mut ToolRegistry, federation: Grap
                     .status(status)
                     .confidence(args.confidence.unwrap_or(0.6));
                 match s.submit(GraphWriteCommand::RecordClaim(draft), &a) {
-                    Ok(receipt) => {
+                    Ok(mut receipt) => {
                         // Haltbarkeit direkt hier, wenn der Aufrufer sie will:
                         // ein zweiter Aufruf am Ende des Laufs kommt in der
                         // Praxis nicht (siehe `RememberArgs::durable`). Aber
@@ -335,9 +335,14 @@ pub fn register_federated_graph_tools(tools: &mut ToolRegistry, federation: Grap
                                  einem Tool-Ergebnis dieses Laufs sein",
                             );
                         } else if let (true, Some(id)) = (gewuenscht, receipt.claim_id.clone()) {
-                            dauerhaft = s
-                                .submit(GraphWriteCommand::PromoteClaim { claim_id: id }, &a)
-                                .is_ok();
+                            let command = GraphWriteCommand::PromoteClaim { claim_id: id };
+                            if let Ok(promoted) = s.submit(command, &a) {
+                                dauerhaft = true;
+                                // Another claim if the graph knew the statement.
+                                let merged = receipt.deduplicated;
+                                receipt = promoted;
+                                receipt.deduplicated |= merged;
+                            }
                         }
                         let mut out = json!({
                             "claim_id": receipt.claim_id,
