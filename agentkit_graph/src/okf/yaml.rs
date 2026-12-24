@@ -455,49 +455,43 @@ fn preprocess(text: &str) -> Result<Vec<Line<'_>>, GraphError> {
 /// Schneidet einen Zeilenend-Kommentar ab (`#…` außerhalb von Quotes). Beachtet
 /// `'…'`-Verdopplung und `\`-Escapes in `"…"`, damit ein `#` innerhalb eines
 /// Strings nicht fälschlich als Kommentarstart gilt.
+///
+/// A quote opens a string only where a scalar can start. Inside a plain one, as
+/// in `team's-notes.md`, it is text: taken for the start of a string, it made
+/// the next real string end at its first quote and cut off its ` #`.
 fn strip_comment(s: &str) -> &str {
-    let chars: Vec<(usize, char)> = s.char_indices().collect();
-    let mut in_single = false;
-    let mut in_double = false;
+    let bytes = s.as_bytes();
+    let mut scalar_start = true;
+    let mut flow_depth = 0;
     let mut i = 0;
-    while i < chars.len() {
-        let (idx, c) = chars[i];
-        if in_double {
-            if c == '\\' {
-                i += 2;
+    while let Some(&b) = bytes.get(i) {
+        let next = bytes.get(i + 1);
+        match b {
+            b'\'' | b'"' if scalar_start => {
+                let Some(end) = quoted_scalar_end(&s[i..], char::from(b)) else {
+                    return s;
+                };
+                i += end;
+                // After a quoted key the colon needs no space.
+                scalar_start = bytes.get(i) == Some(&b':');
+                i += usize::from(scalar_start);
                 continue;
             }
-            if c == '"' {
-                in_double = false;
+            // Nur das ASCII-Leerzeichen — dieselbe Definition wie im
+            // Emitter (`is_plain_safe` quotiert bei `" #"`). Mit
+            // `is_whitespace()` schnitt ein geschütztes Leerzeichen vor
+            // `#` den Rest eines plain geschriebenen Werts still ab.
+            b'#' if i == 0 || bytes[i - 1] == b' ' => return &s[..i],
+            b' ' => {}
+            b'-' if scalar_start && flow_depth == 0 && next == Some(&b' ') => {}
+            b'[' | b'{' if scalar_start => flow_depth += 1,
+            b']' | b'}' if flow_depth > 0 => {
+                flow_depth -= 1;
+                scalar_start = false;
             }
-            i += 1;
-            continue;
-        }
-        if in_single {
-            if c == '\'' {
-                if i + 1 < chars.len() && chars[i + 1].1 == '\'' {
-                    i += 2;
-                    continue;
-                }
-                in_single = false;
-            }
-            i += 1;
-            continue;
-        }
-        match c {
-            '"' => in_double = true,
-            '\'' => in_single = true,
-            '#' => {
-                // Nur das ASCII-Leerzeichen — dieselbe Definition wie im
-                // Emitter (`is_plain_safe` quotiert bei `" #"`). Mit
-                // `is_whitespace()` schnitt ein geschütztes Leerzeichen vor
-                // `#` den Rest eines plain geschriebenen Werts still ab.
-                let prev_is_space = i == 0 || chars[i - 1].1 == ' ';
-                if prev_is_space {
-                    return &s[..idx];
-                }
-            }
-            _ => {}
+            b',' if flow_depth > 0 => scalar_start = true,
+            b':' if matches!(next, None | Some(b' ')) => scalar_start = true,
+            _ => scalar_start = false,
         }
         i += 1;
     }
@@ -1298,6 +1292,56 @@ mod tests {
         let text = "key: 'a # b'\n";
         let parsed = parse_document(text).unwrap();
         assert_eq!(parsed, vec![("key".to_string(), YamlValue::str("a # b"))]);
+    }
+
+    /// Values made of the characters that mean something to the parser come back
+    /// as they were, in block and in flow notation.
+    #[test]
+    fn values_of_special_characters_survive_a_round_trip() {
+        const PARTS: [&str; 16] = [
+            "'", "\"", " #", "#", ": ", ":", ", ", "[", "]", "{", "}", "- ", "\\", " ", "a", "ß",
+        ];
+        let mut state: u64 = 1;
+        let mut text = || -> String {
+            let mut parts = Vec::new();
+            for _ in 0..8 {
+                // xorshift: the same values on every run.
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                parts.push(PARTS[(state >> 32) as usize % PARTS.len()]);
+            }
+            parts.concat()
+        };
+        for _ in 0..5_000 {
+            let source = YamlValue::map([
+                ("excerpt".to_string(), YamlValue::str(text())),
+                ("uri".to_string(), YamlValue::str(text())),
+            ]);
+            roundtrip(vec![
+                ("name".to_string(), YamlValue::str(text())),
+                (
+                    "tags".to_string(),
+                    YamlValue::seq([YamlValue::str(text()), YamlValue::str(text())]),
+                ),
+                ("sources".to_string(), YamlValue::seq([source])),
+            ]);
+        }
+    }
+
+    /// By hand a comment may follow anything.
+    #[test]
+    fn a_comment_after_a_plain_value_with_a_quote_is_cut_off() {
+        for (line, value) in [
+            ("x: team's notes # comment", "team's notes"),
+            ("x: 'it''s # one' # comment", "it's # one"),
+            ("x: \"say \\\" # one\" # comment", "say \" # one"),
+        ] {
+            let parsed = parse_document(line).unwrap();
+            assert_eq!(parsed[0].1.as_str(), Some(value), "{line}");
+        }
+        let parsed = parse_document("x: {\"a\":\"b # c\"} # comment").unwrap();
+        assert_eq!(parsed[0].1.get("a").unwrap().as_str(), Some("b # c"));
     }
 
     #[test]
