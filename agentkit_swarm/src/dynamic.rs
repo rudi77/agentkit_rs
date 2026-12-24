@@ -1297,6 +1297,24 @@ mod tests {
         );
     }
 
+    /// Listed in both directions, a connection still means one vote. Otherwise
+    /// the swarm would wait for approvals that nobody can give.
+    #[test]
+    fn a_connection_in_both_directions_counts_once() {
+        let mut spec = mesh(3);
+        for (a, b) in [("a0", "a1"), ("a1", "a2"), ("a0", "a2")] {
+            spec.verbindungen.push(vec![a.into(), b.into()]);
+            spec.verbindungen.push(vec![b.into(), a.into()]);
+        }
+        let votes = |spec: &SwarmSpec| {
+            let plan = pruefe(spec, &SwarmLimits::default()).unwrap();
+            plan.policy.required_approvals()
+        };
+        assert_eq!(votes(&spec), 1);
+        spec.erforderliche_zustimmungen = Some(99);
+        assert_eq!(votes(&spec), 2);
+    }
+
     /// Einstimmigkeit bleibt anforderbar — gedeckelt auf die möglichen Stimmen.
     #[test]
     fn explizites_quorum_schlaegt_den_default() {
