@@ -198,6 +198,7 @@ Was das Modell schreibt (Tool-Argumente, gekürzt):
 - Nothing behind a symbolic link is copied or changed, only the link itself.
 - After a stop, what the members wrote so far is merged as well.
 - A copy is not a Git repository, so `git_*` tools and `git` in the shell do not work there. Submodules and nested repositories are missing.
+- Background shells that a member started in its copy end with the swarm, before the changes are applied. The result names the commands that still ran under `stopped_shells`.
 - `/undo` covers neither merged changes nor what a member writes to `--add-dir` from its copy. Language servers are off in the copies.
 - Kept copies are in the system's temporary directory. After a killed process all copies of its swarm stay there.
 

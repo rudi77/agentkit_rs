@@ -195,6 +195,41 @@ impl CodingTools {
     }
 }
 
+/// How long [`CodingTools::stop_background_shells`] waits for the processes of
+/// one shell.
+const SHELL_END_LIMIT: std::time::Duration = std::time::Duration::from_secs(5);
+
+impl CodingTools {
+    /// Ends all background shells of this tool set, for example before the
+    /// directory they run in is removed. Returns the commands that still ran.
+    pub fn stop_background_shells(&self) -> Vec<String> {
+        // Also after a panic in `shell_start`: cleaning up must not panic again.
+        let shells = self.shells.lock();
+        let mut shells = shells.unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut jobs = std::mem::take(&mut shells.jobs);
+        drop(shells);
+        let mut stopped = Vec::new();
+        for job in &mut jobs {
+            let runs = job.exit_code().is_none();
+            if runs {
+                stopped.push(job.label());
+            }
+            // Also what an ended shell left running (`server &`), and until it
+            // is gone: it can hold files of the directory open.
+            let child = &mut job.child;
+            job.lifeline.cut_and_wait(SHELL_END_LIMIT, || {
+                if runs {
+                    let _ = kill_tree(child);
+                }
+            });
+        }
+        for job in &mut jobs {
+            job.finish_reading();
+        }
+        stopped
+    }
+}
+
 /// `shell-N` -> the N-th started shell.
 fn find<'a>(shells: &'a mut BackgroundShells, id: &str) -> Option<&'a mut BackgroundShell> {
     let n: usize = id.strip_prefix("shell-")?.parse().ok()?;

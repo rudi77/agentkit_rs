@@ -205,11 +205,21 @@ impl WorkingCopies {
 
     /// Applies the members' changes to the workspace, in member order, and
     /// reports what happened to each. Call it once no member runs any more.
+    /// Their background shells end first, so that the copies are final.
     pub fn merge(&self) -> Value {
+        let stopped: Vec<_> = self
+            .copies
+            .iter()
+            .map(|copy| copy.coding.stop_background_shells())
+            .collect();
         self.copies
             .iter()
-            .map(|copy| {
+            .zip(stopped)
+            .map(|(copy, stopped)| {
                 let mut report = json!({"member": copy.member, "status": "unchanged"});
+                if !stopped.is_empty() {
+                    report["stopped_shells"] = json!(stopped);
+                }
                 if let Err(reason) = self.merge_one(copy, &mut report) {
                     copy.keep.set(true);
                     report["status"] = json!("not_merged");
@@ -434,6 +444,10 @@ impl WorkingCopies {
 
 impl Drop for WorkingCopies {
     fn drop(&mut self) {
+        // Without `merge`, after an error, they may still run and write.
+        for copy in &self.copies {
+            copy.coding.stop_background_shells();
+        }
         if self.copies.iter().all(|c| !c.keep.get()) {
             fs::remove_dir_all(&self.base).ok();
             return;
@@ -861,6 +875,48 @@ mod tests {
         assert_eq!(report[1]["left_out"], json!(["app/.git", ".git"]));
         assert!(app.join(".git/HEAD").exists());
         fs::remove_dir_all(&copies.base).unwrap();
+    }
+
+    /// A command that goes on writing would write to a deleted directory, or
+    /// keep it from being deleted.
+    #[test]
+    fn background_shells_of_a_member_end_before_the_merge() {
+        let repo = Repo::new("shells");
+        let coding = CodingTools::new(repo.0.to_str().unwrap(), false).with_background_shells(true);
+        let copies = WorkingCopies::create(&coding, &["x".into(), "y".into()], None).unwrap();
+        let mut own = agentkit::ToolRegistry::new();
+        coding.register(&mut own, None);
+        let mut member = agentkit::ToolRegistry::new();
+        copies.coding("y").unwrap().register(&mut member, None);
+        let command = if cfg!(windows) {
+            "while ($true) { Add-Content log.txt x; Start-Sleep -Milliseconds 20 }"
+        } else {
+            "while true; do echo x >> log.txt; sleep 0.02; done"
+        };
+        let started = member
+            .call("shell_start", json!({"command": command}))
+            .unwrap();
+        assert!(started.contains("shell-1"), "{started}");
+        let log = copies.coding("y").unwrap().workspace().join("log.txt");
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(30);
+        while !log.exists() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+        // The shells of the workspace are not the member's.
+        let other = own.call("shell_output", json!({"id": "shell-1"})).unwrap();
+        assert!(other.starts_with("ERROR"), "{other}");
+
+        let report = copies.merge();
+        assert_eq!(report[1]["status"], "merged", "{report}");
+        let stopped = report[1]["stopped_shells"][0].as_str().unwrap();
+        assert!(command.starts_with(stopped), "{report}");
+        assert_eq!(
+            fs::read(&log).unwrap(),
+            fs::read(repo.0.join("log.txt")).unwrap()
+        );
+        let base = copies.base.clone();
+        drop(copies);
+        assert!(!base.exists());
     }
 
     #[test]

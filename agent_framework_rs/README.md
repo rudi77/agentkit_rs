@@ -871,7 +871,7 @@ sonst:
   Starting another evicts the oldest finished shell and its unread output. If all 8 are
   running, stop one first. Shell IDs are never reused within a tool set.
   The table is shared by all clones of `CodingTools` (a sub-agent can poll its parent's
-  server); when the last clone is dropped, still-running shells are killed. A hard
+  server), except in a working copy of a swarm member, whose shells end with the swarm; when the last clone is dropped, still-running shells are killed. A hard
   `process::exit` (second Ctrl-C, `--timeout` watchdog) skips that, so each shell's tree is
   also tied to a lifeline (`src/child_process.rs`) that the operating system closes
   on any exit: a Job Object with `JOB_OBJECT_LIMIT_KILL_ON_JOB_CLOSE` on Windows (it also

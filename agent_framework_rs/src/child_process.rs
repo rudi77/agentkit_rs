@@ -491,7 +491,7 @@ mod imp {
         /// [`Lifeline::cut`], then `reap` for the direct child, then a wait of
         /// at most `limit` until the job is empty. Closing the handle would end
         /// the processes too, but then nobody could ask whether they are gone.
-        pub(super) fn cut_and_wait(&mut self, limit: Duration, reap: impl FnOnce()) {
+        pub(crate) fn cut_and_wait(&mut self, limit: Duration, reap: impl FnOnce()) {
             if let Some(job) = &self.job {
                 // SAFETY: `job` is a valid job handle.
                 unsafe { TerminateJobObject(job.as_raw_handle() as Handle, 1) };
@@ -590,7 +590,7 @@ mod imp {
         /// [`Lifeline::cut`], then `reap` for the direct child, then a wait of
         /// at most `limit` until the group is empty. SIGKILL only asks for the
         /// end; until then a process keeps its ports.
-        pub(super) fn cut_and_wait(&mut self, limit: Duration, reap: impl FnOnce()) {
+        pub(crate) fn cut_and_wait(&mut self, limit: Duration, reap: impl FnOnce()) {
             // Once cut, the group id may belong to somebody else.
             let running = self.link.is_some();
             self.cut();
