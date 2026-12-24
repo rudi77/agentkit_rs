@@ -10240,3 +10240,28 @@ fn a_writable_file_in_a_closed_directory_can_be_edited() {
     assert_eq!(std::fs::read(sub.join("a.txt")).unwrap(), b"two");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// The user's own files next to the sections stay, whatever their names, and do
+/// not make an unchanged bundle look changed.
+#[test]
+fn doc_ingest_keeps_numbered_files_next_to_the_sections() {
+    let (dir, tools) = doc_ingest_sandbox("docingest_own", "# A\n\nOne.\n");
+    let ingest = || tools.doc_ingest("vertrag.md", Some("notes")).unwrap();
+    ingest();
+    let own = dir.join("notes/2024-budget.md");
+    std::fs::write(&own, "mine").unwrap();
+    assert!(ingest().contains("unverändert"));
+
+    // A new section would need the name of an own file: nothing is lost.
+    std::fs::write(dir.join("notes/002-b.md"), "mine too").unwrap();
+    std::fs::write(dir.join("vertrag.md"), "# A\n\nOne.\n\n# B\n\nTwo.\n").unwrap();
+    let refused = ingest();
+    assert!(refused.starts_with("ERROR: notes/002-b.md"), "{refused}");
+    assert!(dir.join("notes/001-a.md").exists());
+
+    std::fs::remove_file(dir.join("notes/002-b.md")).unwrap();
+    assert!(ingest().contains("hat sich geändert"));
+    assert!(dir.join("notes/002-b.md").exists());
+    assert_eq!(std::fs::read_to_string(&own).unwrap(), "mine");
+    std::fs::remove_dir_all(&dir).ok();
+}
