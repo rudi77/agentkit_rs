@@ -1285,7 +1285,7 @@ impl App {
     }
 
     fn open_diff_overlay(&mut self) {
-        let (content, files) = collect_git_diff(&self.workspace_dir);
+        let (content, files) = collect_git_diff(self.coding.as_ref(), &self.workspace_dir);
         self.overlay = Some(Overlay::Diff {
             content,
             files,
@@ -4673,6 +4673,50 @@ mod tests {
         // Esc schließt das Popup wieder, ohne die Eingabe zu verlieren.
         app.on_key(KeyCode::Esc, KeyModifiers::NONE);
         assert!(app.popup.is_none());
+    }
+
+    /// The diff view shows Git's own diff, whatever the repository configures.
+    #[test]
+    fn the_diff_view_does_not_use_an_external_diff() {
+        let ws = std::env::temp_dir().join(format!("agentkit_diffview_{}", std::process::id()));
+        std::fs::remove_dir_all(&ws).ok();
+        std::fs::create_dir_all(&ws).unwrap();
+        let git = |args: &[&str]| {
+            let mut cmd = crate::git_command();
+            cmd.args(["-c", "user.name=t", "-c", "user.email=t@example.com"]);
+            let out = cmd.args(args).current_dir(&ws).output().unwrap();
+            assert!(out.status.success(), "{out:?}");
+        };
+        std::fs::write(ws.join("a.txt"), "one\n").unwrap();
+        git(&["init", "-q"]);
+        git(&["add", "."]);
+        git(&["commit", "-q", "-m", "x"]);
+        git(&["config", "diff.external", "no-such-program"]);
+        std::fs::write(ws.join("a.txt"), "two\n").unwrap();
+
+        let mut app = app_bereit();
+        let mut diff_of = |workspace: &std::path::Path, tools| {
+            app.workspace_dir = workspace.to_str().unwrap().to_string();
+            app.coding = tools;
+            app.open_diff_overlay();
+            match app.overlay.take() {
+                Some(Overlay::Diff { content, files, .. }) => (content, files),
+                _ => panic!("no diff view"),
+            }
+        };
+        // The stop of an earlier run does not stop the diff.
+        let run = crate::RunHandle::new();
+        run.prepare_input(Some(&Arc::new(AtomicBool::new(true))), 1);
+        let tools = crate::CodingTools::new(ws.to_str().unwrap(), false).with_run_handle(run);
+        for tools in [None, Some(tools)] {
+            let (content, files) = diff_of(&ws, tools);
+            assert_eq!(files, 1);
+            assert!(content.contains("+two"), "{content}");
+        }
+        // Looking does not create a directory.
+        assert_eq!(diff_of(&ws.join("missing"), None).1, 0);
+        assert!(!ws.join("missing").exists());
+        std::fs::remove_dir_all(&ws).ok();
     }
 
     #[test]
