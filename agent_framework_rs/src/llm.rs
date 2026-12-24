@@ -1548,6 +1548,10 @@ mod openai {
         /// Keep legacy cache keys for default requests. Explicit options
         /// can change the answer even if the label and prompt stay identical.
         fn cache_identity(&self) -> Option<String> {
+            if let Some((effort, _)) = &self.reasoning_effort {
+                let key = json!([self.base, self.query, self.request_options, effort]);
+                return Some(key.to_string());
+            }
             if self.request_options != RequestOptions::default() {
                 return Some(json!([self.base, self.query, self.request_options]).to_string());
             }
@@ -1961,6 +1965,20 @@ mod openai {
             let err = llm.complete(&ask(), None).unwrap_err();
             assert!(err.starts_with("Netzwerkfehler"), "{err}");
             assert!(!err.contains("geheim") && !err.contains("token"), "{err}");
+        }
+
+        /// Another effort gives another answer (issue #585). Without one the
+        /// identity stays as it was, and with it the old cache entries.
+        #[test]
+        fn cache_identity_covers_the_explicit_effort() {
+            let id = |effort: Option<&str>| {
+                OpenAiLlm::openai("k", "m")
+                    .with_cli_reasoning_effort(effort)
+                    .cache_identity()
+            };
+            assert_eq!(id(None), None);
+            assert!(id(Some("low")).is_some());
+            assert_ne!(id(Some("low")), id(Some("high")));
         }
 
         /// Das Label zeigt weder Zugangsdaten noch Query-String.
