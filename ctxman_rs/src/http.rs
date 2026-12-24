@@ -11,6 +11,25 @@ use crate::compaction::{
 use crate::error::CtxmanError;
 use crate::promotion::{PromotedFact, PromotionSink};
 
+/// A POST that follows no redirects: they would send the API key to wherever
+/// the answer points, even to plain http, and turn the POST into a GET without
+/// the body.
+fn post(url: &str) -> ureq::Request {
+    ureq::AgentBuilder::new().redirects(0).build().post(url)
+}
+
+/// ureq hands a redirect that is not followed back as a success.
+fn send_json(request: ureq::Request, body: serde_json::Value) -> Result<ureq::Response, String> {
+    match request.send_json(body) {
+        Ok(resp) if resp.status() >= 300 => Err(format!(
+            "HTTP {}: redirects are not followed",
+            resp.status()
+        )),
+        Ok(resp) => Ok(resp),
+        Err(e) => Err(e.to_string()),
+    }
+}
+
 /// Compaction-LLM-Adapter für die Anthropic Messages API (Spec §8; Port von
 /// `AnthropicCompactionModel.cs`). Zustandslos.
 pub struct AnthropicCompactionModel {
@@ -101,14 +120,13 @@ impl CompactionModel for AnthropicCompactionModel {
         });
 
         // Spec §8: Auth via x-api-key + anthropic-version (Non-Goal N5 — aus Konfiguration).
-        let response = ureq::post(&format!(
+        let http = post(&format!(
             "{}/v1/messages",
             self.base_url.trim_end_matches('/')
         ))
         .set("x-api-key", &self.api_key)
-        .set("anthropic-version", &self.api_version)
-        .send_json(body)
-        .map_err(|e| CtxmanError::Compaction(e.to_string()))?;
+        .set("anthropic-version", &self.api_version);
+        let response = send_json(http, body).map_err(CtxmanError::Compaction)?;
 
         let parsed: serde_json::Value = response
             .into_json()
@@ -129,9 +147,7 @@ pub struct WebhookPromotionSink;
 impl PromotionSink for WebhookPromotionSink {
     fn write(&self, fact: &PromotedFact, sink_url: &str) -> Result<(), CtxmanError> {
         let body = serde_json::to_value(fact).expect("PromotedFact ist serialisierbar");
-        ureq::post(sink_url)
-            .send_json(body)
-            .map_err(|e| CtxmanError::Promotion(e.to_string()))?;
+        send_json(post(sink_url), body).map_err(CtxmanError::Promotion)?;
         Ok(())
     }
 }
@@ -140,6 +156,61 @@ impl PromotionSink for WebhookPromotionSink {
 mod tests {
     use super::*;
     use serde_json::json;
+
+    /// Answers one request with a redirect to another host name, where nobody
+    /// listens: following it ends with a connection error instead of the 302.
+    fn redirecting() -> (String, std::thread::JoinHandle<()>) {
+        use std::io::{BufRead, BufReader, Read, Write};
+        let closed = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let location = format!("http://localhost:{}/", closed.local_addr().unwrap().port());
+        drop(closed);
+        let first = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", first.local_addr().unwrap());
+        let server = std::thread::spawn(move || {
+            let (mut sock, _) = first.accept().unwrap();
+            let mut reader = BufReader::new(sock.try_clone().unwrap());
+            let mut length = 0;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                let line = line.trim().to_lowercase();
+                if let Some(n) = line.strip_prefix("content-length:") {
+                    length = n.trim().parse().unwrap();
+                }
+                if line.is_empty() {
+                    break;
+                }
+            }
+            reader.read_exact(&mut vec![0; length]).unwrap();
+            write!(
+                sock,
+                "HTTP/1.1 302 Found\r\nLocation: {location}\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+            )
+            .unwrap();
+        });
+        (url, server)
+    }
+
+    /// The key and the facts stay at the configured address.
+    #[test]
+    fn a_redirect_is_an_error_and_not_followed() {
+        let (url, server) = redirecting();
+        let mut model = AnthropicCompactionModel::new("key");
+        model.base_url = url;
+        let request = CompactionRequest {
+            window: Vec::new(),
+            prompt_template_id: "default-v1".into(),
+            model: "m".into(),
+        };
+        let err = model.summarize(&request).unwrap_err().to_string();
+        assert!(err.contains("HTTP 302"), "{err}");
+        server.join().unwrap();
+
+        let (url, server) = redirecting();
+        let err = send_json(post(&url), json!({})).unwrap_err();
+        assert!(err.contains("HTTP 302"), "{err}");
+        server.join().unwrap();
+    }
 
     #[test]
     fn rejects_truncated_summaries_and_facts() {

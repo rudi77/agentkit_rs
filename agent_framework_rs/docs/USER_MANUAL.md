@@ -150,6 +150,9 @@ Traces and stream JSON record a `model_fallback` event. Usage totals include
 all reported tokens under the primary model name. Jobs that switch skip the
 result cache write.
 
+Redirects of a model endpoint are not followed, because the API key would go along: the run ends
+with `HTTP 3xx` and names the target. Set the final address as the base URL.
+
 **Anthropic** läuft über die native Messages API, nicht über einen OpenAI-Umweg: der
 wiederholte Teil des Verlaufs wird aus dem Prompt-Cache gelesen (in der Bilanzzeile als
 „aus Cache" sichtbar), und die Denk-Blöcke des Modells gehen unverändert in den nächsten
