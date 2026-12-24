@@ -192,8 +192,8 @@ fn convert_messages(messages: &[Value]) -> (String, Vec<Value>) {
 /// Antwort ohne Streaming → [`Message`] (Text + Tool-Aufrufe im Chat-Format).
 /// Reasoning-Items fallen weg (siehe Moduldoku). Wie im Stream: Ablehnungen
 /// sind Text, der Inhaltsfilter ist ein Fehler. Eine an der Ausgabegrenze
-/// abgeschnittene Antwort (`max_output_tokens`) kommt als Text zurück —
-/// [`Message`] hat kein Feld dafür, und Chat Completions verfährt ebenso.
+/// abgeschnittene Antwort (`max_output_tokens`) kommt als Text zurück — den
+/// Fehler daraus macht der Aufrufer, wie bei Chat Completions.
 pub(super) fn message(v: &Value) -> Result<Message, String> {
     if !v["error"].is_null() {
         return Err(error_in_stream(&v["error"]));
