@@ -71,8 +71,11 @@ pub struct Worktree {
     #[cfg(unix)]
     root_id: (u64, u64),
     /// Liegt der Workspace in einem Git-Repo? Dann bestimmt Git, welche
-    /// Dateien dazugehören (`.gitignore` gilt), sonst [`SKIP_DIRS`].
-    git: bool,
+    /// Dateien dazugehören (`.gitignore` gilt), sonst [`SKIP_DIRS`]. The text
+    /// is the path of the workspace in the repository, empty or `pkg/`: patch
+    /// paths start at the root of the repository, or `git apply` skips them
+    /// without a word.
+    git_prefix: Option<String>,
     files: BTreeSet<String>,
 }
 
@@ -82,9 +85,9 @@ impl Worktree {
     pub fn create(workspace: &Path) -> io::Result<Worktree> {
         use std::hash::BuildHasher;
         let original = workspace.canonicalize()?;
-        let (git, files) = match git_files(&original) {
-            Some(files) => (true, files),
-            None => (false, walk(&original, &original)),
+        let (git_prefix, files) = match git_files(&original) {
+            Some(files) => (Some(git_prefix(&original)?), files),
+            None => (None, walk(&original, &original)),
         };
         let nonce = std::collections::hash_map::RandomState::new().hash_one(std::process::id());
         let root = reserve_root(&std::env::temp_dir(), nonce)?;
@@ -98,7 +101,7 @@ impl Worktree {
             #[cfg(unix)]
             root_id: identity(&root)?,
             root,
-            git,
+            git_prefix,
             files: BTreeSet::new(),
         };
         create_private_dir(&tree.copy)?;
@@ -136,7 +139,7 @@ impl Worktree {
             .into_iter()
             .filter(|p| !self.files.contains(p))
             .collect();
-        if self.git {
+        if self.git_prefix.is_some() {
             // Use the original repository's ignore rules for new build output.
             let ignored = git_ignored(&self.original, &added);
             added.retain(|p| !ignored.contains(p));
@@ -145,19 +148,21 @@ impl Worktree {
 
         let mut patch = String::new();
         let mut warnings = Vec::new();
+        let prefix = self.git_prefix.as_deref().unwrap_or_default();
         for rel in &paths {
+            let path = &format!("{prefix}{rel}");
             let old = read_file(&self.original.join(rel))?;
             let new = read_file(&self.copy.join(rel))?;
             if old.bytes == new.bytes {
                 if old.mode != new.mode {
-                    patch.push_str(&diff_header(rel, old.mode, new.mode));
+                    patch.push_str(&diff_header(path, old.mode, new.mode));
                 }
                 continue;
             }
             match (old.text(), new.text()) {
                 (Ok(a), Ok(b)) => {
-                    patch.push_str(&diff_header(rel, old.mode, new.mode));
-                    append_hunks(&mut patch, rel, a, b);
+                    patch.push_str(&diff_header(path, old.mode, new.mode));
+                    append_hunks(&mut patch, path, a, b);
                 }
                 _ => warnings.push(format!("{rel}: changed binary file omitted from patch")),
             }
@@ -244,6 +249,32 @@ fn git_files(ws: &Path) -> Option<BTreeSet<String>> {
             .map(|p| String::from_utf8_lossy(p).to_string())
             .collect(),
     )
+}
+
+/// The path of `ws` inside its repository with a `/` at the end, empty at the
+/// root.
+fn git_prefix(ws: &Path) -> io::Result<String> {
+    let out = agentkit::git_command()
+        .arg("-C")
+        .arg(ws)
+        .args(["rev-parse", "--show-prefix"])
+        .output()?;
+    if !out.status.success() {
+        let reason = String::from_utf8_lossy(&out.stderr);
+        return Err(io::Error::other(reason.trim().to_string()));
+    }
+    // With replacement characters the patch would name another directory.
+    let mut prefix = String::from_utf8(out.stdout).map_err(|_| {
+        io::Error::new(
+            io::ErrorKind::InvalidData,
+            "the path of the workspace in its repository is not valid UTF-8",
+        )
+    })?;
+    // Only the line end Git adds: a directory name may end with one itself.
+    if prefix.ends_with('\n') {
+        prefix.pop();
+    }
+    Ok(prefix)
 }
 
 /// Welche der (relativen) Pfade ignoriert Git im Original? Funktioniert auch
@@ -344,8 +375,28 @@ pub fn unified_diff(path: &str, old: Option<&str>, new: Option<&str>) -> String 
     out
 }
 
+/// `path` as Git writes it in a patch, quoted if it contains characters that
+/// would end the name or the line.
+fn header_name(side: &str, path: &str) -> String {
+    let name = format!("{side}/{path}");
+    if !name.contains(|c: char| c.is_ascii_control() || c == '"' || c == '\\') {
+        return name;
+    }
+    let mut quoted = String::from("\"");
+    for c in name.chars() {
+        match c {
+            '"' | '\\' => quoted.extend(['\\', c]),
+            c if c.is_ascii_control() => quoted.push_str(&format!("\\{:03o}", u32::from(c))),
+            c => quoted.push(c),
+        }
+    }
+    quoted.push('"');
+    quoted
+}
+
 fn diff_header(path: &str, old: Option<&str>, new: Option<&str>) -> String {
-    let mut out = format!("diff --git a/{path} b/{path}\n");
+    let (a, b) = (header_name("a", path), header_name("b", path));
+    let mut out = format!("diff --git {a} {b}\n");
     match (old, new) {
         (None, Some(mode)) => out.push_str(&format!("new file mode {mode}\n")),
         (Some(mode), None) => out.push_str(&format!("deleted file mode {mode}\n")),
@@ -364,11 +415,10 @@ fn append_hunks(out: &mut String, path: &str, old: Option<&str>, new: Option<&st
     if a == b {
         return;
     }
-    match (old, new) {
-        (None, _) => out.push_str(&format!("--- /dev/null\n+++ b/{path}\n")),
-        (_, None) => out.push_str(&format!("--- a/{path}\n+++ /dev/null\n")),
-        _ => out.push_str(&format!("--- a/{path}\n+++ b/{path}\n")),
-    }
+    let null = || "/dev/null".to_string();
+    let from = old.map_or_else(null, |_| header_name("a", path));
+    let to = new.map_or_else(null, |_| header_name("b", path));
+    out.push_str(&format!("--- {from}\n+++ {to}\n"));
     let a: Vec<_> = a.split_inclusive('\n').collect();
     let b: Vec<_> = b.split_inclusive('\n').collect();
     let ops = diff_ops(&a, &b);
@@ -553,6 +603,53 @@ mod tests {
         assert!(root.is_dir());
         std::fs::remove_dir(root).unwrap();
         std::fs::remove_dir_all(ws).unwrap();
+    }
+
+    fn git(dir: &Path, args: &[&str]) {
+        let out = agentkit::git_command()
+            .arg("-C")
+            .arg(dir)
+            .args(["-c", "user.name=test", "-c", "user.email=test@localhost"])
+            .args(args)
+            .output()
+            .unwrap();
+        assert!(out.status.success(), "git {args:?}: {out:?}");
+    }
+
+    /// `git apply` reads paths from the root of the repository and skips those
+    /// outside the current directory without an error.
+    #[test]
+    fn a_patch_from_a_subdirectory_applies() {
+        patch_applies_in("pkg/ä b");
+        // Characters Git quotes in a header; Windows does not allow them.
+        #[cfg(unix)]
+        patch_applies_in("pkg/tab\there \"quoted\" back\\slash\nline\n");
+    }
+
+    fn patch_applies_in(subdirectory: &str) {
+        let repo = reserve_root(&std::env::temp_dir(), u64::from(std::process::id())).unwrap();
+        git(&repo, &["init", "-q"]);
+        let ws = repo.join(subdirectory);
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(ws.join("old.txt"), "old\n").unwrap();
+
+        let wt = Worktree::create(&ws).unwrap();
+        std::fs::write(wt.path().join("old.txt"), "new\n").unwrap();
+        std::fs::write(wt.path().join("added.txt"), "added\n").unwrap();
+        let (patch, _) = wt.diff().unwrap();
+        std::fs::write(repo.join(".git/fix.diff"), patch).unwrap();
+
+        for dir in [&ws, &repo] {
+            std::fs::write(ws.join("old.txt"), "old\n").unwrap();
+            std::fs::remove_file(ws.join("added.txt")).ok();
+            let file = repo.join(".git/fix.diff");
+            git(dir, &["apply", file.to_str().unwrap()]);
+            let changed = std::fs::read_to_string(ws.join("old.txt")).unwrap();
+            assert_eq!(changed.trim_end(), "new", "from {}", dir.display());
+            assert!(ws.join("added.txt").exists(), "from {}", dir.display());
+        }
+        drop(wt);
+        std::fs::remove_dir_all(repo).unwrap();
     }
 
     /// More ignored paths than fit into the pipes between the two processes.
