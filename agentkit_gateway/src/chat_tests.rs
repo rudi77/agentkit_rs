@@ -434,6 +434,37 @@ fn a_lost_agent_is_reported_and_replaced() {
     assert_eq!(s.sent()[0]["method"], "initialize");
 }
 
+/// The agent process that died knew the mode, the next one does not.
+#[test]
+fn plan_mode_survives_a_lost_agent_until_a_plan_is_approved() {
+    fn modes(sent: &[Value]) -> Vec<&Value> {
+        let requests = sent.iter().filter(|m| m["method"] == "session/set_mode");
+        requests.map(|m| &m["params"]["modeId"]).collect()
+    }
+    let mut s = Stage::running("lost_plan");
+    s.user("/plan");
+    assert_eq!(modes(&s.sent()), ["plan"]);
+    s.chat.handle(Event::AgentGone(s.chat.run_number));
+    s.user("go on");
+    s.ready();
+    let sent = s.sent();
+    assert_eq!(modes(&sent), ["plan"]);
+
+    // On its way before the agent has read the choice of plan mode.
+    let auto = json!({"sessionUpdate": "current_mode_update", "currentModeId": "auto"});
+    s.update(auto.clone());
+    assert_eq!(s.chat.mode, Some("plan"));
+
+    // `auto` is not restored, and a gateway with `--mode plan` starts to ask.
+    let request = sent.iter().find(|m| m["method"] == "session/set_mode");
+    s.agent(json!({"id": request.unwrap()["id"], "result": {}}));
+    s.update(auto);
+    s.chat.handle(Event::AgentGone(s.chat.run_number));
+    s.user("go on");
+    s.ready();
+    assert_eq!(modes(&s.sent()), ["ask"]);
+}
+
 #[test]
 fn a_session_that_does_not_start_shows_the_reason() {
     let mut s = Stage::new("nosession");
