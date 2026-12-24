@@ -1017,6 +1017,7 @@ fn parse_format(s: &str) -> OutputFormat {
 
 /// Early profile loading must skip option values just like the main parser.
 /// The caller has already normalized `--flag=value` pairs.
+#[cfg_attr(not(feature = "viz"), allow(dead_code))]
 pub(super) fn find_flag_value(argv: &[String], flag: &str) -> Option<String> {
     meta_option_pos(argv, flag).and_then(|i| argv.get(i + 1).cloned())
 }
