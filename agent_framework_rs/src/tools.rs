@@ -434,6 +434,9 @@ impl ToolRegistry {
 /// Substring-Suche hielt `read_skill`/`list_skills` für zerstörerisch, weil "kill"
 /// in "skill" steckt — `--dry-run` legte damit den Lesepfad der Skills lahm.
 /// Der Präfix (statt Gleichheit) fängt weiterhin `createIssue`, `writeBatch` & Co.
+///
+/// The name of an MCP tool comes from a stranger and gets a second look
+/// ([`mcp_tool_writes`]).
 pub fn is_likely_destructive(name: &str) -> bool {
     const MARKERS: &[&str] = &[
         "write", "edit", "delete", "remove", "create", "update", "shell", "exec", "run", "save",
@@ -444,6 +447,82 @@ pub fn is_likely_destructive(name: &str) -> bool {
     lower
         .split('_')
         .any(|segment| MARKERS.iter().any(|m| segment.starts_with(m)))
+        || name
+            .strip_prefix("mcp__")
+            .and_then(|rest| rest.split_once("__"))
+            .is_some_and(|(_, tool)| mcp_tool_writes(tool, MARKERS))
+}
+
+/// The same question for the name of an MCP tool without its server. Such
+/// names also separate words with `-` or `.` and use more verbs. The first
+/// verb decides, so `get-start-date` and `list_merge_requests` stay readers.
+fn mcp_tool_writes(tool: &str, markers: &[&str]) -> bool {
+    const READS: &[&str] = &[
+        "check", "count", "describe", "download", "fetch", "find", "get", "list", "query", "read",
+        "search", "show", "view",
+    ];
+    const WRITES: &[&str] = &[
+        "add",
+        "apply",
+        "approve",
+        "archive",
+        "assign",
+        "cancel",
+        "clear",
+        "close",
+        "deploy",
+        "destroy",
+        "disable",
+        "enable",
+        "erase",
+        "execute",
+        "import",
+        "install",
+        "invoke",
+        "merge",
+        "modify",
+        "overwrite",
+        "publish",
+        "purge",
+        "reopen",
+        "replace",
+        "reply",
+        "reset",
+        "restart",
+        "restore",
+        "revert",
+        "revoke",
+        "schedule",
+        "set",
+        "start",
+        "stop",
+        "store",
+        "submit",
+        "sync",
+        "transfer",
+        "trigger",
+        "truncate",
+        "uninstall",
+        "unassign",
+        "upsert",
+    ];
+    // `addComment` -> `add`, `comment`.
+    let mut words = String::new();
+    let mut after_small = false;
+    for c in tool.chars() {
+        if c.is_uppercase() && after_small {
+            words.push(' ');
+        }
+        after_small = c.is_lowercase() || c.is_ascii_digit();
+        words.extend(c.to_lowercase());
+    }
+    words
+        .split(|c: char| !c.is_alphanumeric())
+        .find_map(|word| {
+            let writes = WRITES.contains(&word) || markers.iter().any(|m| word.starts_with(m));
+            (writes || READS.contains(&word)).then_some(writes)
+        })
+        .unwrap_or(false)
 }
 
 #[cfg(test)]

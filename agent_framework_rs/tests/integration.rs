@@ -77,6 +77,35 @@ fn destructive_heuristic_flags_writers_not_readers() {
     }
 }
 
+/// Names of MCP tools without annotations (issue #571).
+#[test]
+fn destructive_heuristic_knows_the_names_of_mcp_tools() {
+    use agentkit::is_likely_destructive;
+    for writer in [
+        "mcp__notes__page-delete",
+        "mcp__notes__page_delete",
+        "mcp__notion__notion-create-pages",
+        "mcp__github__merge_pull_request",
+        "mcp__jira__add_comment",
+        "mcp__jira__addComment",
+        "mcp__k8s__apply_manifest",
+        "mcp__db__truncate_table",
+        "mcp__home__light.set",
+    ] {
+        assert!(is_likely_destructive(writer), "{writer} writes");
+    }
+    for reader in [
+        "mcp__gitlab__list_merge_requests",
+        "mcp__cal__get-start-date",
+        "mcp__maps__address_lookup",
+        "mcp__app__getSettings",
+        "mcp__docs__search-docs",
+        "mcp__close-crm__list-leads",
+    ] {
+        assert!(!is_likely_destructive(reader), "{reader} only reads");
+    }
+}
+
 #[test]
 fn dry_run_blocks_destructive_keeps_schemas_and_readers() {
     let mut reg = ToolRegistry::new();
