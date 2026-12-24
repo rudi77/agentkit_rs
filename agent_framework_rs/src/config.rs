@@ -559,6 +559,53 @@ pub(crate) fn private_options() -> std::fs::OpenOptions {
 /// both paths on the same filesystem allows an atomic rename and protects
 /// existing session or configuration data if the write is interrupted.
 pub(crate) fn write_atomic(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    write_through_sibling(path, content, false)
+}
+
+/// [`write_atomic`] for a file of the user: it stays the same file for others
+/// who hold it. With a second hard link, or as a mount point, it is therefore
+/// written in place, once the sibling file has shown that there is room.
+pub(crate) fn write_workspace_file(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    write_through_sibling(path, content, true)
+}
+
+/// Writes the existing file itself. If that fails halfway, for example on a full
+/// disk, it gets its old content back.
+fn write_in_place(path: &std::path::Path, content: &str) -> std::io::Result<()> {
+    let old = std::fs::read(path)?;
+    std::fs::write(path, content).map_err(|e| {
+        let _ = std::fs::write(path, old);
+        e
+    })
+}
+
+/// No new file in this directory: `EACCES`, `EPERM` or `EROFS`, the same numbers
+/// on Linux and macOS. A file in it can be writable all the same, for example one
+/// mounted into a read-only container.
+fn is_closed_directory_error(e: &std::io::Error) -> bool {
+    cfg!(unix) && matches!(e.raw_os_error(), Some(1 | 13 | 30))
+}
+
+/// How a rename over a mount point fails: `EBUSY` or `EXDEV`, the same numbers
+/// on Linux and macOS.
+fn is_mount_point_error(e: &std::io::Error) -> bool {
+    cfg!(unix) && matches!(e.raw_os_error(), Some(16 | 18))
+}
+
+/// Does the file have a second name? Windows does not tell without unstable
+/// functions.
+fn has_hard_links(_meta: &std::fs::Metadata) -> bool {
+    #[cfg(unix)]
+    return std::os::unix::fs::MetadataExt::nlink(_meta) > 1;
+    #[cfg(not(unix))]
+    false
+}
+
+fn write_through_sibling(
+    path: &std::path::Path,
+    content: &str,
+    keep_file: bool,
+) -> std::io::Result<()> {
     use std::fs::{self, OpenOptions};
     use std::io::ErrorKind;
     use std::sync::atomic::{AtomicU64, Ordering};
@@ -583,16 +630,37 @@ pub(crate) fn write_atomic(path: &std::path::Path, content: &str) -> std::io::Re
         match options.open(&temp) {
             Ok(file) => break (temp, file),
             Err(err) if err.kind() == ErrorKind::AlreadyExists => continue,
+            Err(err) if keep_file && target.is_file() && is_closed_directory_error(&err) => {
+                return write_in_place(&target, content);
+            }
             Err(err) => return Err(err),
         }
     };
     let write = || {
         file.write_all(content.as_bytes())?;
+        let mut in_place = false;
         if let Ok(meta) = fs::metadata(&target) {
+            // Root in a container must not take the file from its owner. Without
+            // the right to do so the file belongs to the caller, as before.
+            // First the owner: changing it clears bits of the mode.
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::{fchown, MetadataExt};
+                let _ = fchown(&file, Some(meta.uid()), Some(meta.gid()));
+            }
             file.set_permissions(meta.permissions())?;
+            in_place = keep_file && has_hard_links(&meta);
         }
         drop(file);
-        fs::rename(&temp, &target)
+        if !in_place {
+            match fs::rename(&temp, &target) {
+                Err(e) if keep_file && is_mount_point_error(&e) => {}
+                result => return result,
+            }
+        }
+        // Its space is needed for the file itself now.
+        let _ = fs::remove_file(&temp);
+        write_in_place(&target, content)
     };
     let result = write();
     if result.is_err() {

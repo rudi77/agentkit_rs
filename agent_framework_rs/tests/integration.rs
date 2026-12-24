@@ -10186,3 +10186,57 @@ fn two_writes_in_one_response_both_wait_for_the_nested_agents_md() {
     assert!(dir.join("sub/a.txt").exists() && dir.join("sub/b.txt").exists());
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// An edited file stays the same file: its other name sees the change, and its
+/// owner keeps it (only root can check that).
+#[cfg(unix)]
+#[test]
+fn an_edit_keeps_hard_links_and_the_owner() {
+    use std::os::unix::fs::{chown, MetadataExt, PermissionsExt};
+    let dir = std::env::temp_dir().join(format!("agentkit_same_file_{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let tools = CodingTools::new(dir.to_str().unwrap(), false);
+    for name in ["linked.txt", "single.txt"] {
+        std::fs::write(dir.join(name), "one").unwrap();
+    }
+    std::fs::hard_link(dir.join("linked.txt"), dir.join("other.txt")).unwrap();
+    let single = dir.join("single.txt");
+    let is_root = chown(&single, Some(12345), Some(12346)).is_ok();
+    std::fs::set_permissions(&single, std::fs::Permissions::from_mode(0o640)).unwrap();
+
+    for name in ["linked.txt", "single.txt"] {
+        tools.edit_file(name, "one", "two").unwrap();
+        tools
+            .write_file(name, &(tools.read_file(name).unwrap() + "!"))
+            .unwrap();
+    }
+    assert_eq!(std::fs::read(dir.join("other.txt")).unwrap(), b"two!");
+    let meta = std::fs::metadata(&single).unwrap();
+    assert_eq!(meta.mode() & 0o777, 0o640);
+    if is_root {
+        assert_eq!((meta.uid(), meta.gid()), (12345, 12346));
+    }
+    // No temporary file stays behind.
+    assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 3);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The directory takes no new file, but the file itself is writable, like one
+/// mounted into a read-only container.
+#[cfg(unix)]
+#[test]
+fn a_writable_file_in_a_closed_directory_can_be_edited() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = std::env::temp_dir().join(format!("agentkit_closed_dir_{}", std::process::id()));
+    std::fs::create_dir_all(dir.join("sub")).unwrap();
+    let sub = dir.join("sub");
+    std::fs::write(sub.join("a.txt"), "one").unwrap();
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o555)).unwrap();
+    let tools = CodingTools::new(dir.to_str().unwrap(), false);
+    let edited = tools.edit_file("sub/a.txt", "one", "two");
+    std::fs::set_permissions(&sub, std::fs::Permissions::from_mode(0o755)).unwrap();
+    edited.unwrap();
+    assert_eq!(std::fs::read(sub.join("a.txt")).unwrap(), b"two");
+    std::fs::remove_dir_all(&dir).ok();
+}

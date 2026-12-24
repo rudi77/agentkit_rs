@@ -587,7 +587,8 @@ sonst:
   UTF-8. This prevents a read and rewrite from silently replacing original bytes.
 - **`edit_file`/`read_file` beyond the original** (`src/coding.rs`). `edit_file`
   also finds an `old` containing `\n` in a CRLF file, inserts `new` with the file's line
-  endings and writes atomically (temp file + `rename`, permissions kept). The optional
+  endings and writes atomically (temp file + `rename`, permissions and, where allowed, the owner
+  kept; on Unix a file with a second hard link, a mounted one or one in a read-only directory is written in place). The optional
   `replace_all` argument replaces every occurrence of `old` instead of failing on a
   repeated one (an empty `old` is rejected then). `read_file` knows `von`/`bis` (`bis`
   alone = the first lines); the "already read" hint applies per range read.
