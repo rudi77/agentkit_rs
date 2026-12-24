@@ -1148,46 +1148,13 @@ fn helper_ctx_budget(args: &Args) -> Option<u32> {
     ctx_aktiv(args).then(|| (args.ctx_budget / 3).max(8_000))
 }
 
-/// Attaches ctxman as the context manager (`--ctx DIR`, feature `ctxman`) through
-/// [`agentkit::attach_managed_context`]; only the config (policy file, compaction
-/// LLM) and the messages on stderr are made here.
-/// `label` ist das Label des Agent-LLM (ehrliches `compaction.model`-Metadatum,
-/// solange kein separates Compaction-Modell konfiguriert ist).
+/// The options of the context management, the same with and without a state
+/// directory. `None` after a message: a policy file that cannot be read never
+/// means the default policy, because the user asked for another one.
 #[cfg(feature = "ctxman")]
-fn attach_ctx(
-    agent: &mut Agent,
-    mcp_base: &mut ToolRegistry,
-    args: &Args,
-    llm: std::sync::Arc<dyn Llm>,
-    label: &str,
-) {
-    let (dir, ausdruecklich) = match ctx_ziel(args) {
-        CtxZiel::Keins => return,
-        CtxZiel::Fluechtig => {
-            if let Err(e) =
-                agentkit::attach_ephemeral_context(agent, mcp_base, args.ctx_budget, llm)
-            {
-                eprintln!("[WARN] Kontext-Management nicht aktiv: {e}");
-            }
-            return;
-        }
-        CtxZiel::Verzeichnis { dir, ausdruecklich } => (dir, ausdruecklich),
-    };
-    let dir = dir.as_str();
-    // The state next to a session belongs to its file: without the file (deleted,
-    // or never written) this is a new conversation. An explicit `--ctx DIR` is a
-    // session of its own and goes on.
-    let session = args.session.as_deref().map(Path::new);
-    if !ausdruecklich && session.is_some_and(|file| matches!(file.try_exists(), Ok(false))) {
-        if let Err(e) = agentkit::ManagedContext::discard_snapshot(Path::new(dir)) {
-            eprintln!("[WARN] --ctx: {dir}: {e}");
-            return;
-        }
-    }
-    let mut cfg = agentkit::ManagedContextConfig::new(dir);
+fn ctx_config(args: &Args, label: &str) -> Option<agentkit::ManagedContextConfig> {
+    let mut cfg = agentkit::ManagedContextConfig::new("");
     cfg.budget_tokens = args.ctx_budget;
-    // Policy-Overlay: eine kaputte Datei aktiviert ctxman NICHT halbherzig mit
-    // Default-Policy — der Nutzer hat explizit eine andere verlangt.
     if let Some(path) = args.ctx_policy.as_deref() {
         match std::fs::read_to_string(path)
             .map_err(|e| e.to_string())
@@ -1196,7 +1163,7 @@ fn attach_ctx(
             Ok(overlay) => cfg.policy_overlay = Some(overlay),
             Err(e) => {
                 eprintln!("[WARN] --ctx-policy {path}: {e} — ctxman NICHT aktiviert.");
-                return;
+                return None;
             }
         }
     }
@@ -1214,6 +1181,52 @@ fn attach_ctx(
         },
         None => cfg.compaction_model_label = Some(label.to_string()),
     }
+    Some(cfg)
+}
+
+/// Attaches ctxman as the context manager (`--ctx DIR`, feature `ctxman`) through
+/// [`agentkit::attach_managed_context`]; only the config (policy file, compaction
+/// LLM) and the messages on stderr are made here.
+/// `label` ist das Label des Agent-LLM (ehrliches `compaction.model`-Metadatum,
+/// solange kein separates Compaction-Modell konfiguriert ist).
+#[cfg(feature = "ctxman")]
+fn attach_ctx(
+    agent: &mut Agent,
+    mcp_base: &mut ToolRegistry,
+    args: &Args,
+    llm: std::sync::Arc<dyn Llm>,
+    label: &str,
+) {
+    let ziel = ctx_ziel(args);
+    match &ziel {
+        CtxZiel::Keins => return,
+        // The state next to a session belongs to its file: without the file (deleted,
+        // or never written) this is a new conversation. An explicit `--ctx DIR` is a
+        // session of its own and goes on.
+        CtxZiel::Verzeichnis {
+            dir,
+            ausdruecklich: false,
+        } => {
+            let session = args.session.as_deref().map(Path::new);
+            if session.is_some_and(|file| matches!(file.try_exists(), Ok(false))) {
+                if let Err(e) = agentkit::ManagedContext::discard_snapshot(Path::new(dir)) {
+                    eprintln!("[WARN] --ctx: {dir}: {e}");
+                    return;
+                }
+            }
+        }
+        _ => {}
+    }
+    let Some(mut cfg) = ctx_config(args, label) else {
+        return;
+    };
+    let CtxZiel::Verzeichnis { dir, ausdruecklich } = ziel else {
+        if let Err(e) = agentkit::attach_ephemeral_context_with(agent, mcp_base, cfg, llm) {
+            eprintln!("[WARN] Kontext-Management nicht aktiv: {e}");
+        }
+        return;
+    };
+    cfg.state_dir = dir.clone().into();
     match agentkit::attach_managed_context(agent, mcp_base, cfg, llm) {
         // Am Default-Ort still: das Kontext-Management ist dann der Normalfall,
         // keine Meldung wert. `/context` zeigt den Stand.

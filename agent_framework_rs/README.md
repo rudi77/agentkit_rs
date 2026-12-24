@@ -1276,7 +1276,7 @@ Diese Optionen machen agentkit zu einem Baustein wie `grep`, `jq` oder `xargs`.
 | `-f DATEI` | Datei mit Namen als Kontext (`--- Datei: NAME ---`), mehrfach möglich. |
 | `--image FILE` | Attach an [image](#image-prompts) to the prompt. Repeat for up to four files. |
 | `-o DATEI` | Das Resultat geht in DATEI statt auf stdout. Die Datei wird erst beim ersten Schreiben angelegt, ein gescheiterter Lauf lässt sie also unverändert. |
-| `--usage-file DATEI` | After the run, DATEI holds only the measured token usage as JSON: `{"model", "input_tokens", "cached_input_tokens", "output_tokens", "models"}`, all agents and retries together (with `--each`, all lines). `models` splits the totals into one entry per model, with the same four fields: a separate compaction model (`--ctx-compaction-model`; it needs a context that is kept, i.e. `--ctx DIR` or a session, a one-shot run without one ignores it) and fallback models have their own entry. Models with the same name share one, whatever the endpoint. No content, unlike `--trace`: for cost accounting where no trace should exist. Applies to one-shot, `-p`, `--each` and `--patch`, not to REPL/TUI. `model` is the model actually built (also from the environment or `.env`). Compaction and fact-extraction calls count too. An existing file is deleted at the start; if the run ends before writing (a `--timeout` still writes), it is missing. |
+| `--usage-file DATEI` | After the run, DATEI holds only the measured token usage as JSON: `{"model", "input_tokens", "cached_input_tokens", "output_tokens", "models"}`, all agents and retries together (with `--each`, all lines). `models` splits the totals into one entry per model, with the same four fields: a separate compaction model (`--ctx-compaction-model`) and fallback models have their own entry. Models with the same name share one, whatever the endpoint. No content, unlike `--trace`: for cost accounting where no trace should exist. Applies to one-shot, `-p`, `--each` and `--patch`, not to REPL/TUI. `model` is the model actually built (also from the environment or `.env`). Compaction and fact-extraction calls count too. An existing file is deleted at the start; if the run ends before writing (a `--timeout` still writes), it is missing. |
 | `-q` | stderr ist komplett stumm, der Exit-Code trägt die Information. Shell-Befehle laufen nur mit `-y` oder über die allow-Liste, weil niemand eine Rückfrage sähe. |
 
 ```bash
@@ -1744,7 +1744,8 @@ der Rust-Port aus [`../ctxman_rs`](../ctxman_rs) das Kontext-Management
   Fact-Extraction laufen über ein eigenes (günstiges) Modell — bei Azure der
   Deployment-Name, sonst der OpenAI- bzw. Anthropic-Modellname, aus derselben
   Provider-Umgebung. A provider named with `--provider` also gets the compaction.
-  Ohne das Flag übernimmt das Agent-LLM, und `compaction.model` in der Policy
+  It applies to the main agent, with and without a session; helpers compact with
+  their own model. Ohne das Flag übernimmt das Agent-LLM, und `compaction.model` in der Policy
   trägt dessen echtes Label (die irreführenden Beispielwerte der Spec-Vorlage —
   `"claude"`-Tokenizer, `"claude-haiku"`-Modell — werden nicht mehr geschrieben).
 - **Retention by content type.** For successful `read_skill` and `task` results

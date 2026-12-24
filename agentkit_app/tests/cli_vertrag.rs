@@ -246,6 +246,23 @@ fn json_retry_with_session_starts_from_original_state() {
     std::fs::remove_dir_all(&dir).ok();
 }
 
+/// Without a session the context is managed too, so its options count as well.
+#[cfg(feature = "ctxman")]
+#[test]
+fn context_options_are_read_without_a_session() {
+    let dir = tmp("ctx_options");
+    std::fs::write(dir.join("unknown.json"), r#"{"watermark": 1}"#).unwrap();
+    for (file, message) in [
+        ("missing.json", "[WARN] --ctx-policy missing.json"),
+        ("unknown.json", "unbekanntes Feld 'watermark'"),
+    ] {
+        let o = agentkit(&dir, &["--demo", "--ctx-policy", file, "-p", "hi"]);
+        assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+        assert!(stderr(&o).contains(message), "{}", stderr(&o));
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
 #[cfg(feature = "ctxman")]
 #[test]
 fn json_retry_keeps_rejected_turns_out_of_the_context_snapshot() {

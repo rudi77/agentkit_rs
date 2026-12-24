@@ -136,3 +136,19 @@ fn the_demo_has_no_compaction_model() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// The same without a state directory.
+#[test]
+fn the_demo_has_no_compaction_model_without_a_session() {
+    let dir = setup("session_context_demo_plain", "{}");
+    let args = ["--demo", "--ctx-compaction-model", "small", "-p", "hello"];
+    let out = command(&dir, Some("http://127.0.0.1:9/v1"), &args)
+        .output()
+        .unwrap();
+    let log = stderr(&out);
+    assert!(
+        log.contains("--ctx-compaction-model small: the demo model works offline"),
+        "{log}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}
