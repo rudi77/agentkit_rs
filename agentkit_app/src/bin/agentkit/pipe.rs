@@ -645,6 +645,12 @@ fn job_cache_key(
         &schema,
         task,
     ];
+    // `args.strategy` is `React` for these too. A plain run keeps its key.
+    let driver = match args.run_strategy {
+        agentkit::RunStrategy::Direct(_) => None,
+        other => Some(format!("{other:?}")),
+    };
+    parts.extend(driver.as_deref());
     // Das Label verschweigt Zugangsdaten und Query-String der Basis-URL;
     // unterscheiden sich zwei Endpunkte nur darin, trennt sie erst diese
     // Identität. Ohne sie bleiben bestehende Cache-Einträge gültig.
@@ -1275,6 +1281,22 @@ mod tests {
             "t",
         ]);
         assert_eq!(plain, previous);
+    }
+
+    #[test]
+    fn each_strategy_has_its_own_cache_key() {
+        let key = |args: &[&str]| {
+            let args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+            job_cache_key(&Args::parse(&args), "m", None, None, "t")
+        };
+        let keys = ["react", "plan", "plain", "plan_execute", "planning"].map(|s| key(&["-s", s]));
+        for (i, one) in keys.iter().enumerate() {
+            assert!(!keys[i + 1..].contains(one), "{keys:?}");
+        }
+        assert_eq!(keys[0], key(&[]));
+        // Without tools each strategy is a plain run.
+        let without_tools = |s: &str| key(&["--tools", "none", "-s", s]);
+        assert_eq!(without_tools("planning"), without_tools("react"));
     }
 
     #[test]
