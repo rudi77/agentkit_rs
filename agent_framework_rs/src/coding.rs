@@ -1691,7 +1691,7 @@ impl CodingTools {
                 return Err("Expected a regular file.".into());
             }
         }
-        self.checkpoint(&p, path, content);
+        let previous = Self::state_before(&p);
         if let Some(parent) = p.parent() {
             std::fs::create_dir_all(parent).map_err(|e| e.to_string())?;
         }
@@ -1703,8 +1703,30 @@ impl CodingTools {
         if p.exists() {
             crate::config::write_atomic(&p, content).map_err(|e| e.to_string())?;
         } else {
-            std::fs::write(&p, content).map_err(|e| e.to_string())?;
+            let create = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(&p);
+            let written = match create {
+                Ok(mut file) => {
+                    let written = std::io::Write::write_all(&mut file, content.as_bytes());
+                    drop(file);
+                    if written.is_err() {
+                        // A full disk leaves a cut-off file, and no `/undo`
+                        // would remove it.
+                        let _ = std::fs::remove_file(&p);
+                    }
+                    written
+                }
+                // The dangling symlink, or somebody else was faster.
+                Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+                    std::fs::write(&p, content)
+                }
+                Err(e) => Err(e),
+            };
+            written.map_err(|e| e.to_string())?;
         }
+        self.store_checkpoint(path, previous, content);
         // The language server may take seconds; other edits need not wait.
         drop(writing);
         let done = format!(
@@ -1798,9 +1820,9 @@ impl CodingTools {
         } else {
             Vorzustand::NichtGesichert
         };
-        self.store_checkpoint(path, previous, &edited);
         // A direct write could leave a truncated file if the disk fills up.
         crate::config::write_atomic(&p, &edited).map_err(|e| e.to_string())?;
+        self.store_checkpoint(path, previous, &edited);
         drop(writing);
         let done = if replace_all && count > 1 {
             format!("Replaced {count} occurrences in {path}.")
@@ -2043,13 +2065,9 @@ impl CodingTools {
         self.git(dir, &["show", "--no-ext-diff", "--no-textconv", r])
     }
 
-    /// Sichert den Zustand einer Datei, BEVOR sie überschrieben wird.
-    ///
-    /// Wird nur von den schreibenden Tools gerufen, und erst wenn feststeht,
-    /// dass wirklich geschrieben wird — ein abgelehnter `edit_file` soll keinen
-    /// Eintrag hinterlassen, den man „zurücknehmen" könnte.
-    fn checkpoint(&self, p: &Path, anzeige: &str, after: &str) {
-        let vorher = match std::fs::metadata(p) {
+    /// What `/undo` restores: the state of a file BEFORE it is overwritten.
+    fn state_before(p: &Path) -> Vorzustand {
+        match std::fs::metadata(p) {
             Err(_) => Vorzustand::Fehlte,
             Ok(m) if m.len() as usize > CHECKPOINT_MAX_BYTES => Vorzustand::NichtGesichert,
             Ok(_) => match std::fs::read_to_string(p) {
@@ -2057,11 +2075,12 @@ impl CodingTools {
                 // Binär oder nicht lesbar: ehrlich als ungesichert vermerken.
                 Err(_) => Vorzustand::NichtGesichert,
             },
-        };
-        self.store_checkpoint(anzeige, vorher, after);
+        }
     }
 
-    /// `after` is the content the edit is about to write.
+    /// `after` is the content the edit has written. Call it only once the write
+    /// succeeded: the entry of a failed one would block every `/undo` below it,
+    /// because its file never gets the content of `after`.
     fn store_checkpoint(&self, path: &str, previous: Vorzustand, after: &str) {
         let mut stack = self.checkpoints.lock().unwrap();
         // Hashing costs a pass over the content; in memory nothing reads it.

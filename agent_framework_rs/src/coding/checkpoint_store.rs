@@ -852,6 +852,19 @@ mod tests {
         assert!(!store("gone-locked").exists());
     }
 
+    /// Its entry could never be undone and would block all the older ones.
+    #[test]
+    fn a_failed_write_leaves_no_entry() {
+        let d = dirs("failed_write");
+        let ct = persisted(&d);
+        ct.write_file("a.txt", "one").unwrap();
+        assert!(ct.write_file("a.txt/b.txt", "x").is_err());
+        assert_eq!(ct.checkpoint_count(), 1);
+        assert_eq!(entry_files(&d.store).len(), 1);
+        assert_eq!(ct.undo_all().len(), 1);
+        assert!(!d.ws.join("a.txt").exists());
+    }
+
     #[test]
     fn a_second_process_gets_no_store() {
         let d = dirs("lock");

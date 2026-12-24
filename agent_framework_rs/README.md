@@ -405,7 +405,7 @@ sonst:
   beides zusammen (`ManagedContext::replay`). A context resumed from a snapshot is left
   alone only if the snapshot mirrors exactly the loaded history; otherwise it is rebuilt
   from the session file.
-- **Checkpoints + `/undo` für Datei-Änderungen** (`CodingTools::checkpoint`/`undo_last`,
+- **Checkpoints + `/undo` für Datei-Änderungen** (`CodingTools::store_checkpoint`/`undo_last`,
   kein Python-Pendant). Vor jedem `write_file`/`edit_file` wird der vorherige Zustand
   gesichert; `/undo` nimmt die jüngste Änderung zurück (neu angelegte Datei löschen,
   überschriebene wiederherstellen), `/undo alle` alles. Der Stapel ist Arc-geteilt, also
