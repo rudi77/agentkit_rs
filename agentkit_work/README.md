@@ -928,7 +928,7 @@ den die Sauberkeitsprüfung betrachtet — und dort liegen auch die Worktrees de
 wäre der Arbeitsbaum nie sauber, sobald ein Vorhaben existiert, und `--git-isolation` wäre ohne ein
 vom Bediener selbst gepflegtes `.gitignore` für `.agentkit/` unbenutzbar — schon der Start schlüge
 mit „Arbeitsbaum nicht sauber" fehl. `git::is_clean` und `git::commit_all` schließen `.agentkit` deshalb über dieselbe
-Pathspec-Ausschlussregel aus (`git status`/`git add` mit `-- . ":(exclude).agentkit"`), nicht per
+Pathspec-Ausschlussregel aus (`git status`/`git add` mit `":(exclude).agentkit"`), nicht per
 Nachfilterung der Textausgabe — das ist der Mechanismus, den `git status --porcelain` selbst dafür
 anbietet, robuster als ein String-Filter auf die Statuszeilen. Ein Item-Commit enthält dadurch NUR
 die fachliche Änderung, nie das Journal, das sie beschreibt — sonst würde jeder Commit um den
@@ -940,7 +940,9 @@ bei JEDEM Merge einen garantierten Konflikt im Journal.
 crash). Uncommitted leftovers are discarded, except after a `CommitFailure` (see "A journaled
 success implies the commit" below); the last commit of the branch stays. The agent works in the
 worktree. If the project's workspace is a subdirectory of the repository, it works in the same
-subdirectory of the worktree. Without dependencies the first attempt starts at
+subdirectory of the worktree. The commit and the rollback of an attempt still cover the whole
+worktree: a change that a command makes above the workspace, such as an updated lock file in the
+root of a monorepo, belongs to the item. Without dependencies the first attempt starts at
 `WorkRun::base_revision` (recorded with `git rev-parse HEAD` at `create`).
 
 **Ein abhängiges Item startet auf dem Stand seiner Vorgänger** (Issue #79). Vorher startete JEDER
@@ -1035,7 +1037,7 @@ attempt it was made for). A process that dies between the commit and its journal
 interrupted attempt; its commit stays on the branch and is part of the next attempt's diff.
 
 **After a FAILED or interrupted attempt** (`record_failure`/`record_interrupted`) its changes are
-discarded (`git reset --hard <rollback point>` + `git clean -fd -e .agentkit`), so that it does not
+discarded (`git reset --hard <rollback point>` + `git clean -fd -e .agentkit -- :/`), so that it does not
 poison the next one. The diagnosis is in the journal (`FailureInfo` of the attempt) and in the
 artifacts already stored, not in the working tree. The one exception is the `CommitFailure` above:
 its changes are finished work and stay for the next attempt.

@@ -803,3 +803,60 @@ fn merge_options_of_the_user_do_not_leave_the_merge_open() {
         std::fs::remove_dir_all(&dir).ok();
     }
 }
+
+// ------------------------------------------- Changes beside the workspace
+
+/// A command of the agent also changes files above a workspace that is a
+/// subdirectory. They belong to the item, like the ones inside.
+#[test]
+fn changes_beside_a_subdirectory_workspace_are_part_of_the_item() {
+    let (dir, ws, base) = repo_with_subdir_workspace("beside");
+    let store = Arc::new(WorkStore::in_memory());
+    setup(&store, &base);
+    add(&store, "W-1", &[]);
+
+    let executor = PerItem::new(vec![(
+        "W-1",
+        vec![Box::new(|ws| {
+            std::fs::write(ws.join("in.txt"), "changed\n").unwrap();
+            std::fs::write(ws.join("../nachbar.txt"), "changed too\n").unwrap();
+            std::fs::write(ws.join("../new.txt"), "new\n").unwrap();
+            Ok(())
+        })],
+    )]);
+
+    assert_eq!(run(&store, &executor, &ws), CompletionReason::AllItemsDone);
+    let show = |file: &str| git(&dir, &["show", &format!("HEAD:{file}")]);
+    assert_eq!(show("ws/in.txt"), "changed");
+    assert_eq!(show("nachbar.txt"), "changed too");
+    assert_eq!(show("new.txt"), "new");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// `diff.relative` limits `git diff` to the current directory. The commit and
+/// the reviewer still see all of it.
+#[test]
+fn diff_relative_does_not_hide_changes_beside_the_workspace() {
+    let (dir, ws, base) = repo_with_subdir_workspace("beside_relative");
+    git(&dir, &["config", "diff.relative", "true"]);
+    std::fs::write(dir.join("nachbar.txt"), "changed\n").unwrap();
+    let ws = ws.to_string_lossy();
+    let commit = agentkit_work::git::commit_all(&ws, "x").unwrap();
+    let commit = commit.expect("there is a change");
+    let (diff, _) = agentkit_work::git::diff(&ws, &base, &commit, 10_000).unwrap();
+    assert!(diff.contains("nachbar.txt"), "{diff}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_rollback_also_covers_files_beside_a_subdirectory_workspace() {
+    let (dir, ws, base) = repo_with_subdir_workspace("beside_rollback");
+    std::fs::write(dir.join("nachbar.txt"), "half").unwrap();
+    std::fs::write(dir.join("half.txt"), "half").unwrap();
+    std::fs::write(ws.join("half.txt"), "half").unwrap();
+
+    agentkit_work::git::discard_changes(&ws.to_string_lossy(), &base).unwrap();
+
+    assert_eq!(git(&dir, &["status", "--porcelain"]), "");
+    std::fs::remove_dir_all(&dir).ok();
+}
