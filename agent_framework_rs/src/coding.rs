@@ -1701,7 +1701,7 @@ impl CodingTools {
         // dort gibt es nichts zu verlieren, und ein (im Workspace) hängender
         // Symlink legt so weiter sein Ziel an, statt selbst ersetzt zu werden.
         if p.exists() {
-            crate::config::write_atomic(&p, content).map_err(|e| e.to_string())?;
+            crate::config::write_workspace_file(&p, content).map_err(|e| e.to_string())?;
         } else {
             let create = std::fs::OpenOptions::new()
                 .write(true)
@@ -1821,7 +1821,7 @@ impl CodingTools {
             Vorzustand::NichtGesichert
         };
         // A direct write could leave a truncated file if the disk fills up.
-        crate::config::write_atomic(&p, &edited).map_err(|e| e.to_string())?;
+        crate::config::write_workspace_file(&p, &edited).map_err(|e| e.to_string())?;
         self.store_checkpoint(path, previous, &edited);
         drop(writing);
         let done = if replace_all && count > 1 {
