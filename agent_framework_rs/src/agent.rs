@@ -2308,7 +2308,8 @@ fn consume_stream<F: FnMut(AgentEvent)>(
     let mut content = String::new();
     let mut tool_calls: BTreeMap<usize, Slot> = BTreeMap::new();
     let mut truncated = false;
-    let mut input_tokens = None;
+    let mut last_usage = None;
+    let mut error = None;
 
     for chunk in stream {
         if should_stop() {
@@ -2320,14 +2321,15 @@ fn consume_stream<F: FnMut(AgentEvent)>(
             truncated: abgeschnitten,
         } = match chunk {
             Ok(chunk) => chunk,
-            Err(e) => return Err((e, content)),
+            Err(e) => {
+                error = Some(e);
+                break;
+            }
         };
         *started = true;
         truncated |= abgeschnitten;
-        if let Some(usage) = usage {
-            input_tokens = Some(usage.input_tokens);
-            on_event(AgentEvent::token_usage((label.map(str::to_string), usage)));
-        }
+        // Some servers repeat the running total in every chunk.
+        last_usage = usage.or(last_usage);
         // Shown, never kept: the history holds only the answer. Providers
         // that must see their thinking again keep it in their adapter.
         if let Some(thinking) = delta.thinking.filter(|t| !t.is_empty()) {
@@ -2356,6 +2358,14 @@ fn consume_stream<F: FnMut(AgentEvent)>(
         }
     }
 
+    // The tokens of a stopped or broken call are paid for as well.
+    if let Some(usage) = last_usage {
+        on_event(AgentEvent::token_usage((label.map(str::to_string), usage)));
+    }
+    if let Some(e) = error {
+        return Err((e, content));
+    }
+
     let calls: Vec<Value> = tool_calls
         .into_values()
         .map(|slot| {
@@ -2378,7 +2388,7 @@ fn consume_stream<F: FnMut(AgentEvent)>(
         content: Some(content),
         tool_calls: calls,
         truncated,
-        input_tokens,
+        input_tokens: last_usage.map(|usage| usage.input_tokens),
     })
 }
 

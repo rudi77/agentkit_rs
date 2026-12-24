@@ -73,6 +73,7 @@ pub struct Chunk {
     /// Streams (OpenAI: `stream_options.include_usage`, Anthropic:
     /// `message_delta`). `None` bei allen anderen und bei Providern, die
     /// nichts melden.
+    /// If a server repeats it in several chunks, the last one counts.
     pub usage: Option<Usage>,
     /// Die Antwort endete an der Ausgabegrenze des Modells (OpenAI:
     /// `finish_reason: "length"`, Anthropic: `stop_reason: "max_tokens"` or
@@ -1472,6 +1473,18 @@ mod openai {
         "Der Inhaltsfilter des Anbieters hat die Antwort abgeschnitten (content_filter) — \
          sie ist unvollständig. Auftrag umformulieren oder anderes Modell wählen.";
 
+    /// Ein Endfehler; trägt das Ereignis Verbrauch, kommt der als Chunk zuerst —
+    /// so zählt `--usage-file` auch einen am Ende abgelehnten Aufruf.
+    pub(super) fn error_after(usage: Option<Usage>, error: String) -> SseStep {
+        SseStep::End {
+            chunk: usage.map(|usage| Chunk {
+                usage: Some(usage),
+                ..Chunk::default()
+            }),
+            error: Some(error),
+        }
+    }
+
     /// Die SSE-Zeilen eines Chat-Completions-Streams -> Chunks.
     ///
     /// Zeilen der Form `data: {json}` (das Leerzeichen ist laut SSE optional,
@@ -1485,10 +1498,7 @@ mod openai {
             Some("[DONE]"),
             "[DONE]",
             |v: Value| match stream_error(&v) {
-                Some(e) => SseStep::End {
-                    chunk: None,
-                    error: Some(e),
-                },
+                Some(e) => error_after(parse_usage(&v["usage"]), e),
                 None => SseStep::Chunk(delta_chunk(&v)),
             },
         )
@@ -2339,6 +2349,21 @@ mod openai {
             );
             let e = out[1].as_ref().unwrap_err();
             assert!(e.contains("Inhaltsfilter") && e.contains("content_filter"));
+        }
+
+        /// The tokens of a filtered answer count too (issue #591).
+        #[test]
+        fn a_filtered_answer_keeps_its_usage() {
+            let out = chunks_aus(&[
+                r#"data: {"choices":[{"delta":{},"finish_reason":"content_filter"}],
+                   "usage":{"prompt_tokens":100,"completion_tokens":5}}"#
+                    .replace('\n', "")
+                    .as_str(),
+            ]);
+            assert_eq!(out.len(), 2);
+            let usage = out[0].as_ref().unwrap().usage.unwrap();
+            assert_eq!((usage.input_tokens, usage.output_tokens), (100, 5));
+            assert!(out[1].is_err());
         }
 
         /// `finish_reason: "length"` = an der Ausgabegrenze abgeschnitten.
