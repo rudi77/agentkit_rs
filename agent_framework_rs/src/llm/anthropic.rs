@@ -722,7 +722,7 @@ impl StreamState {
                 Ok(Some(Chunk {
                     delta: Delta::default(),
                     usage: Some(self.usage.unwrap_or_default()),
-                    truncated: self.stop_reason.as_deref() == Some("max_tokens"),
+                    truncated: cut_off(self.stop_reason.as_deref()),
                 }))
             }
             "error" => {
@@ -737,6 +737,15 @@ impl StreamState {
             _ => Ok(None),
         }
     }
+}
+
+/// Did the answer stop in the middle: at its own limit, or at the end of the
+/// context window?
+fn cut_off(stop_reason: Option<&str>) -> bool {
+    matches!(
+        stop_reason,
+        Some("max_tokens" | "model_context_window_exceeded")
+    )
 }
 
 /// Hängt `text` an das String-Feld `key` eines Blocks an.
@@ -965,6 +974,23 @@ mod tests {
             .handle(&json!({"type": "error", "error": {"type": "overloaded_error", "message": "Overloaded"}}))
             .unwrap_err();
         assert!(e.contains("overloaded_error"));
+    }
+
+    /// Claude stopped at the end of its context window: the answer is cut off
+    /// as with `max_tokens` (issue #584).
+    #[test]
+    fn the_end_of_the_context_window_counts_as_cut_off() {
+        let mut state = StreamState::default();
+        let chunks = feed(
+            &mut state,
+            &[
+                json!({"type": "message_delta", "delta":
+                    {"stop_reason": "model_context_window_exceeded"}, "usage": {"output_tokens": 3}}),
+                json!({"type": "message_stop"}),
+            ],
+        );
+        let last = chunks.into_iter().next_back().unwrap();
+        assert!(last.unwrap().unwrap().truncated);
     }
 
     /// `stop_reason: "max_tokens"` meldet der Schluss-Chunk als abgeschnitten;

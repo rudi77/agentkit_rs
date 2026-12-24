@@ -2224,17 +2224,21 @@ struct Aufruf {
 
 /// Macht aus den tool_calls einer Antwort ausführbare [`Aufruf`]e.
 /// `truncated`: die Antwort wurde an der Ausgabegrenze abgeschnitten — dann
-/// sind kaputte Argumente die Folge davon und keine JSON-Schlamperei.
+/// sind kaputte Argumente die Folge davon und keine JSON-Schlamperei. The last
+/// call without any arguments may have been cut before the first one.
 fn aufrufe_parsen(tool_calls: &[Value], truncated: bool) -> Vec<Aufruf> {
     tool_calls
         .iter()
-        .map(|tc| {
+        .enumerate()
+        .map(|(i, tc)| {
             let args_str = tc["function"]["arguments"].as_str().unwrap_or("{}");
+            let cut = truncated && i + 1 == tool_calls.len() && args_str == "{}";
             // Nicht still durch `{}` ersetzen: das Tool meldete dann ein
             // fehlendes Pflichtfeld, und das Modell suchte den Fehler an der
             // falschen Stelle.
             let (args, fehler) = match serde_json::from_str::<Value>(args_str) {
-                Ok(v) => (v, None),
+                Ok(v) if !cut => (v, None),
+                Ok(_) => (json!({}), Some(ABGESCHNITTENER_AUFRUF.to_string())),
                 Err(_) if truncated => (json!({}), Some(ABGESCHNITTENER_AUFRUF.to_string())),
                 Err(e) => (
                     json!({}),

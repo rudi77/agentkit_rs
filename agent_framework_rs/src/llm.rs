@@ -73,7 +73,8 @@ pub struct Chunk {
     /// nichts melden.
     pub usage: Option<Usage>,
     /// Die Antwort endete an der Ausgabegrenze des Modells (OpenAI:
-    /// `finish_reason: "length"`, Anthropic: `stop_reason: "max_tokens"`).
+    /// `finish_reason: "length"`, Anthropic: `stop_reason: "max_tokens"` or
+    /// `"model_context_window_exceeded"`).
     /// Der Stream ist dann vollständig übertragen, die ANTWORT aber nicht: der
     /// letzte Text oder die Argumente des letzten Tool-Aufrufs brechen mitten
     /// ab. Ohne das Signal hielt der Loop sie für fertig.
