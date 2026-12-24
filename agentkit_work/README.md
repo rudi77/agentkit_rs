@@ -651,8 +651,8 @@ statt sie zu verwerfen — gilt auch für die Verifikation:
 
 1. **Zwischen `WorkItemSubmittedForVerification` und dem Prüfergebnis.** Bei `AutomatedTests` löst
    die Prüfung SYNCHRON im selben Versuch auf — ein Item darf diesen Zustand über einen Neustart
-   hinweg also nie mit `verification == None` erreichen. Taucht das doch auf, ist das der
-   Fußabdruck eines Absturzes mitten in der Prüfung: kein fachlicher Fehlschlag, also Freigabe nach
+   hinweg also nie mit `verification == None` erreichen. Taucht das doch auf, ist das die Spur
+   eines Absturzes oder eines Stopps (Ctrl-C) mitten in der Prüfung: kein fachlicher Fehlschlag, also Freigabe nach
    `Pending` ohne `attempt_count`-Erhöhung (derselbe Grundsatz wie bei jedem anderen unterbrochenen
    Versuch). Bei `HumanApproval` ist `verification == None` dagegen der NORMALE, legitim wartende
    Fall — Recovery fasst ihn nicht an. Dasselbe gilt für `IndependentAgent`, solange ein Prüf-Item
