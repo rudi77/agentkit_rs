@@ -25,6 +25,7 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::{json, Value};
 
+use crate::config::{self, private_options};
 use crate::file_lock::FileLock;
 
 use super::{
@@ -577,17 +578,6 @@ fn read_entry(path: &Path) -> Result<Checkpoint, EntryError> {
     decode(&v).map_err(EntryError::Format)
 }
 
-fn private_options() -> std::fs::OpenOptions {
-    #[allow(unused_mut)]
-    let mut options = std::fs::OpenOptions::new();
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::OpenOptionsExt;
-        options.mode(0o600);
-    }
-    options
-}
-
 /// Temp file plus rename: a killed process leaves a `.tmp` (removed on the
 /// next open), never a truncated file under its final name.
 ///
@@ -616,24 +606,16 @@ fn write_private(dir: &Path, target: &Path, value: &Value) -> std::io::Result<()
     renamed
 }
 
-/// Creates `dir` (and missing parents) owner-only on unix. On Windows the
-/// directory inherits the ACL of the user profile it lives in, which already
-/// keeps other users out.
+/// [`config::create_private_dir`], and an existing directory becomes
+/// owner-only on unix too.
 fn create_private_dir(dir: &Path) -> std::io::Result<()> {
+    config::create_private_dir(dir)?;
     #[cfg(unix)]
     {
-        use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
-        std::fs::DirBuilder::new()
-            .recursive(true)
-            .mode(0o700)
-            .create(dir)?;
-        // An existing directory keeps its mode under `create`; tighten it.
-        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(dir, std::fs::Permissions::from_mode(0o700))?;
     }
-    #[cfg(not(unix))]
-    {
-        std::fs::create_dir_all(dir)
-    }
+    Ok(())
 }
 
 #[cfg(test)]

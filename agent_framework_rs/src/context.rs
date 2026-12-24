@@ -493,7 +493,8 @@ impl ManagedContext {
     /// validiert). Bei Resume bleibt die damals eingefrorene Policy aktiv
     /// (ctxman-Spec: Policy ist ein Session-Snapshot) — inklusive Tokenizer.
     pub fn new(cfg: ManagedContextConfig, llm: Arc<dyn Llm>) -> Result<Self, String> {
-        std::fs::create_dir_all(&cfg.state_dir).map_err(|e| e.to_string())?;
+        // It holds the whole conversation, like the session file.
+        crate::config::create_private_dir(&cfg.state_dir).map_err(|e| e.to_string())?;
         let facts = cfg
             .facts_path
             .clone()
@@ -1337,7 +1338,7 @@ impl ManagedContext {
         // file (`sweep_context_dirs`), and this one may not have had its first
         // turn at that time.
         if let Some(dir) = self.snapshot_path.parent() {
-            std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
+            crate::config::create_private_dir(dir).map_err(|e| e.to_string())?;
         }
         s.save_to_file(&self.snapshot_path)
             .map_err(|e| e.to_string())?;
