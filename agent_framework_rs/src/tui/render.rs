@@ -876,8 +876,33 @@ fn draw_mcp_modal(app: &App, f: &mut Frame, full: Rect) {
     }
 }
 
+/// Draws the list of an MCP panel so far scrolled down that the `selected`
+/// lines are visible, or the first of them if they do not all fit.
+pub(super) fn draw_mcp_list(
+    f: &mut Frame,
+    area: Rect,
+    block: Block,
+    lines: Vec<Line<'static>>,
+    selected: std::ops::Range<usize>,
+) {
+    let inner = block.inner(area);
+    let ends = super::transcript::row_ends(&lines[..selected.end], inner.width);
+    let rows = |lines: usize| lines.checked_sub(1).map_or(0, |last| ends[last]);
+    let offset = rows(selected.end)
+        .saturating_sub(usize::from(inner.height))
+        .min(rows(selected.start));
+    f.render_widget(
+        Paragraph::new(lines)
+            .wrap(Wrap { trim: false })
+            .scroll((u16::try_from(offset).unwrap_or(u16::MAX), 0))
+            .block(block),
+        area,
+    );
+}
+
 fn draw_mcp_servers_inner(app: &App, f: &mut Frame, area: Rect, t: &super::theme::Theme) {
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut selection = 0..0;
     if app.hub.is_empty() {
         lines.push(note_line(
             "Keine MCP-Server. Lege eine .mcp.json an oder starte mit --mcp-config <datei>.",
@@ -915,6 +940,7 @@ fn draw_mcp_servers_inner(app: &App, f: &mut Frame, area: Rect, t: &super::theme
             t.surface_popup
         };
         let ptr = if selected { " › " } else { "   " };
+        let first = lines.len();
         lines.push(Line::from(vec![
             Span::styled(ptr, Style::default().fg(t.accent).bg(bg)),
             Span::styled(format!("{dot} "), Style::default().fg(col).bg(bg)),
@@ -938,6 +964,9 @@ fn draw_mcp_servers_inner(app: &App, f: &mut Frame, area: Rect, t: &super::theme
                 fg(t.warning),
             )));
         }
+        if selected {
+            selection = first..lines.len();
+        }
     }
 
     let block = Block::default()
@@ -951,16 +980,12 @@ fn draw_mcp_servers_inner(app: &App, f: &mut Frame, area: Rect, t: &super::theme
         )))
         .border_style(fg(t.violet))
         .style(Style::default().bg(t.surface_popup));
-    f.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .block(block),
-        area,
-    );
+    draw_mcp_list(f, area, block, lines, selection);
 }
 
 fn draw_mcp_tools_inner(app: &App, f: &mut Frame, area: Rect, sel: usize, t: &super::theme::Theme) {
     let mut lines: Vec<Line<'static>> = Vec::new();
+    let mut selection = 0..0;
     let titel = match app.hub.servers.get(app.mcp_sel) {
         Some(server) => {
             let tools = server.tool_names();
@@ -995,6 +1020,9 @@ fn draw_mcp_tools_inner(app: &App, f: &mut Frame, area: Rect, sel: usize, t: &su
                             }),
                     ),
                 ]));
+                if selected {
+                    selection = lines.len() - 1..lines.len();
+                }
             }
             format!(" ✦ MCP '{}' · Tools ", server.name())
         }
@@ -1011,12 +1039,7 @@ fn draw_mcp_tools_inner(app: &App, f: &mut Frame, area: Rect, sel: usize, t: &su
         )))
         .border_style(fg(t.violet))
         .style(Style::default().bg(t.surface_popup));
-    f.render_widget(
-        Paragraph::new(lines)
-            .wrap(Wrap { trim: false })
-            .block(block),
-        area,
-    );
+    draw_mcp_list(f, area, block, lines, selection);
 }
 
 // -------------------------------------------------------------- Modal: Diff

@@ -4051,6 +4051,62 @@ mod tests {
         app
     }
 
+    /// Space must never switch something the user cannot see.
+    #[test]
+    fn the_mcp_panel_scrolls_with_the_selection() {
+        let config = |i: usize| {
+            (
+                format!("srv{i:02}"),
+                serde_json::json!({"command": "no-such"}),
+            )
+        };
+        let servers: serde_json::Map<_, _> = (0..40).map(config).collect();
+        let file = std::env::temp_dir().join(format!("agentkit_mcp40_{}.json", std::process::id()));
+        std::fs::write(
+            &file,
+            serde_json::json!({"mcpServers": servers}).to_string(),
+        )
+        .unwrap();
+        let specs = crate::mcp::load_mcp_config(file.to_str().unwrap()).unwrap();
+        std::fs::remove_file(&file).ok();
+        let mut hub = McpHub::connect(specs, |_| false, false);
+        hub.servers[0].set_tool_names((0..40).map(|i| format!("tool_{i:02}")).collect());
+
+        let mut app = app_mit_offenem_mcp_panel();
+        app.hub = Arc::new(hub);
+        for (names, on_tools) in [("srv", false), ("tool_", true)] {
+            app.mcp_sel = 0;
+            app.mcp_tool_sel = on_tools.then_some(0);
+            let down = (0..40).map(|i| (i, KeyCode::Down));
+            let up = (0..40).rev().map(|i| (i, KeyCode::Up));
+            for (i, key) in down.chain(up) {
+                let shown = render_to_string(&mut app, 90, 24);
+                let row = shown.lines().find(|l| l.contains(" › "));
+                let name = format!("{names}{i:02}");
+                assert!(row.is_some_and(|r| r.contains(&name)), "{name}: {shown}");
+                app.on_key(key, KeyModifiers::NONE);
+            }
+        }
+    }
+
+    /// A warning below the selected server can be longer than the panel.
+    #[test]
+    fn the_selected_row_counts_more_than_the_warning_below_it() {
+        let backend = ratatui::backend::TestBackend::new(20, 5);
+        let mut terminal = ratatui::Terminal::new(backend).unwrap();
+        let mut top_row = |warning: usize| {
+            let lines = vec!["before".into(), "SEL".into(), "w".repeat(warning).into()];
+            let block = ratatui::widgets::Block::default();
+            let draw = |f: &mut Frame| render::draw_mcp_list(f, f.area(), block, lines, 1..3);
+            terminal.draw(draw).unwrap();
+            let buf = terminal.backend().buffer();
+            (0..6).map(|x| buf[(x, 0)].symbol()).collect::<String>()
+        };
+        assert_eq!(top_row(20), "before");
+        assert_eq!(top_row(80).trim_end(), "SEL");
+        assert_eq!(top_row(400).trim_end(), "SEL");
+    }
+
     #[test]
     fn mcp_enter_ohne_server_bleibt_auf_ebene1() {
         let mut app = app_mit_offenem_mcp_panel();

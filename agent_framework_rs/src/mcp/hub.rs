@@ -212,6 +212,10 @@ impl McpServer {
     pub fn tool_count(&self) -> usize {
         self.connection().map_or(0, |c| c.tools.len())
     }
+    #[cfg(all(test, feature = "tui"))]
+    pub(crate) fn set_tool_names(&mut self, names: Vec<String>) {
+        self.tool_names = names;
+    }
     /// All tool names the server offers, sorted (empty when not connected).
     pub fn tool_names(&self) -> &[String] {
         self.late.get().map_or(&self.tool_names, |l| &l.tool_names)
