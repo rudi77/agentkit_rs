@@ -272,7 +272,9 @@ fn git_ignored(ws: &Path, paths: &[String]) -> BTreeSet<String> {
     // Git answers while it reads. Writing everything first blocks both sides
     // as soon as its answers fill the pipe.
     let out = std::thread::scope(|scope| {
-        scope.spawn(move || {
+        // Without a thread Git gets no paths and ignores nothing: a diff that
+        // is too long is better than none.
+        let _ = std::thread::Builder::new().spawn_scoped(scope, move || {
             if let Some(mut stdin) = stdin {
                 let _ = stdin.write_all(&input);
             }
@@ -557,12 +559,17 @@ mod tests {
     #[test]
     fn many_ignored_paths_do_not_block() {
         let ws = reserve_root(&std::env::temp_dir(), u64::from(std::process::id())).unwrap();
-        let git = agentkit::git_command()
-            .arg("-C")
-            .arg(&ws)
-            .args(["init", "-q"])
-            .status();
-        assert!(git.unwrap().success());
+        // Without the ignore file of the person who runs the test.
+        for args in [&["init", "-q"][..], &["config", "core.excludesFile", ""]] {
+            let mut git = agentkit::git_command();
+            assert!(git
+                .arg("-C")
+                .arg(&ws)
+                .args(args)
+                .status()
+                .unwrap()
+                .success());
+        }
         std::fs::write(ws.join(".gitignore"), "build/\n").unwrap();
         // The paths need not exist.
         let mut paths: Vec<String> = (0..4_000)
