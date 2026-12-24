@@ -64,13 +64,14 @@ fn the_task_stays_in_every_request_of_a_long_run() {
 
 /// Without its answer a finished task would look like one still to be done.
 #[test]
-fn an_earlier_task_expires_together_with_its_answer() {
+fn an_earlier_task_never_stays_without_its_answer() {
     let requests = long_run(&[("Increment the version once.", "It is 1.2 now.")]);
     for (i, request) in requests.iter().enumerate() {
         assert!(holds(request, TASK), "missing in model call {}", i + 1);
-        assert_eq!(
-            holds(request, "Increment the version"),
-            holds(request, "It is 1.2 now."),
+        // The answer is one turn younger, so it may stay one call longer.
+        let answered = holds(request, "It is 1.2 now.");
+        assert!(
+            answered || !holds(request, "Increment the version"),
             "model call {}",
             i + 1
         );
