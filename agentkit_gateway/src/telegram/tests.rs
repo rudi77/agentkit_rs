@@ -321,3 +321,53 @@ fn a_success_that_was_cut_off_is_repeated() {
     assert_eq!(telegram.send("-9", message).unwrap(), "8");
     assert_eq!(requests.join().unwrap().len(), 2);
 }
+
+fn album_part(id: i64, text: &str) -> Value {
+    json!({"update_id": id, "message": {"from": {"id": 7}, "chat": {"id": -9},
+        "media_group_id": "m", "caption": text,
+        "photo": [{"file_id": format!("photo {id}")}]}})
+}
+
+/// The number of files per message, and the offsets of all polls.
+fn receive(answers: Vec<(u16, Vec<u8>)>) -> (Vec<(String, usize)>, Vec<Value>) {
+    let mut all = vec![ok(json!({"username": "my_bot"}))];
+    all.extend(answers);
+    all.push(refused(401, "Unauthorized"));
+    let (telegram, requests) = server(all);
+    let mut events = Vec::new();
+    let deliver = &mut |inbound: Inbound| match inbound.event {
+        InboundEvent::Message { text, files } => events.push((text, files.len())),
+        event => panic!("{event:?}"),
+    };
+    telegram.receive(deliver).unwrap_err();
+    let requests = requests.join().unwrap();
+    let offsets = requests[1..].iter().map(|r| body(r)["offset"].clone());
+    (events, offsets.collect())
+}
+
+#[test]
+fn an_album_can_arrive_with_several_polls() {
+    let first = album_part(1, "compare these two");
+    let all = json!([first, text_update(2, "hi"), album_part(3, "")]);
+    let (events, offsets) = receive(vec![
+        ok(json!([first])),
+        // An error in between, and the message of somebody else.
+        (502, b"<html>Bad Gateway</html>".to_vec()),
+        ok(all.clone()),
+        ok(all),
+    ]);
+    // Nothing is confirmed before all of it is delivered.
+    assert_eq!(offsets, [0, 0, 0, 0, 4]);
+    let expected = [("compare these two".to_string(), 2), ("hi".to_string(), 0)];
+    assert_eq!(events, expected);
+}
+
+/// Albums that keep coming must not hold back everything else.
+#[test]
+fn the_wait_for_an_album_ends() {
+    let updates: Vec<Value> = (1..=9).map(|id| album_part(id, "")).collect();
+    let grown = (1..=4).map(|n| ok(json!(updates[..n])));
+    let (events, offsets) = receive(grown.collect());
+    assert_eq!(events, [(String::new(), 4)]);
+    assert_eq!(offsets, [0, 0, 0, 0, 5]);
+}

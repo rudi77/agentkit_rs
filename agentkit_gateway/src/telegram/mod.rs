@@ -19,6 +19,11 @@ pub const DEFAULT_API: &str = "https://api.telegram.org";
 /// Telegram holds the request for this long if there is nothing new.
 const POLL_SECONDS: u64 = 50;
 
+/// How long to wait for the next part of an album, and how often at most: other
+/// messages wait as well.
+const ALBUM_WAIT: Duration = Duration::from_millis(if cfg!(test) { 10 } else { 1000 });
+const ALBUM_ROUNDS: usize = 3;
+
 const TIMEOUT: Duration = Duration::from_secs(120);
 
 /// Limits of the Bot API for bots.
@@ -104,16 +109,46 @@ impl Telegram {
         }
     }
 
-    fn poll(&self, offset: i64) -> Result<Vec<Value>, ApiError> {
+    fn poll(&self, offset: i64, seconds: u64) -> Result<Vec<Value>, ApiError> {
         let params = json!({
             "offset": offset,
-            "timeout": POLL_SECONDS,
+            "timeout": seconds,
             "allowed_updates": ["message", "callback_query"],
         });
         match self.call("getUpdates", &params)? {
             Value::Array(updates) => Ok(updates),
             _ => Err(self.failure(0, "getUpdates returned no list")),
         }
+    }
+
+    /// A poll returns with the first update, and the other parts of an album may
+    /// follow a moment later. The same offset returns the updates again with
+    /// what is new, and Telegram keeps all of them until they are delivered.
+    fn complete_albums(&self, offset: i64, mut updates: Vec<Value>) -> Vec<Value> {
+        let parts = |updates: &[Value]| updates.iter().filter(|u| !album(u).is_null()).count();
+        let mut wait = ALBUM_WAIT;
+        for _ in 0..ALBUM_ROUNDS {
+            let known = parts(&updates);
+            if known == 0 {
+                break;
+            }
+            std::thread::sleep(wait);
+            wait = ALBUM_WAIT;
+            match self.poll(offset, 0) {
+                Ok(more) if more.len() >= updates.len() => {
+                    updates = more;
+                    if parts(&updates) == known {
+                        break;
+                    }
+                }
+                Ok(_) => break,
+                Err(e) => {
+                    let seconds = e.retry_after.unwrap_or(0).min(MAX_BACKOFF);
+                    wait = ALBUM_WAIT.max(Duration::from_secs(seconds));
+                }
+            }
+        }
+        updates
     }
 
     fn send_part(
@@ -186,8 +221,8 @@ impl Channel for Telegram {
         );
         let (mut offset, mut backoff) = (0, 1);
         loop {
-            let updates = match self.poll(offset) {
-                Ok(updates) => updates,
+            let updates = match self.poll(offset, POLL_SECONDS) {
+                Ok(updates) => self.complete_albums(offset, updates),
                 Err(e) if e.status == 401 || e.status == 404 => return Err(e.message),
                 Err(e) => {
                     eprintln!("[gateway] {}", e.message);
@@ -343,21 +378,30 @@ fn id(value: &Value) -> Option<String> {
     value.as_i64().map(|n| n.to_string())
 }
 
+/// The ID all parts of an album share, `null` for anything else.
+fn album(update: &Value) -> &Value {
+    &update["message"]["media_group_id"]
+}
+
 /// An album arrives as one update per file, with the text at the first one. It
 /// becomes a single message again.
 fn parse_updates(updates: &[Value]) -> Vec<Inbound> {
     let mut parsed: Vec<Inbound> = Vec::new();
-    let mut last_album = &Value::Null;
+    // Another message can come between two parts of an album.
+    let mut albums: Vec<(&Value, usize)> = Vec::new();
     for update in updates {
         let Some(inbound) = parse_update(update) else {
             continue;
         };
-        let album = &update["message"]["media_group_id"];
-        let same_album = !album.is_null() && album == last_album;
-        last_album = album;
-        let previous = parsed
-            .last_mut()
-            .filter(|p| same_album && p.chat == inbound.chat && p.sender == inbound.sender);
+        let album = album(update);
+        let next = parsed.len();
+        let known = albums.iter().find(|(id, _)| *id == album).map(|(_, i)| *i);
+        let previous = known
+            .and_then(|index| parsed.get_mut(index))
+            .filter(|p| p.chat == inbound.chat && p.sender == inbound.sender);
+        if previous.is_none() && !album.is_null() {
+            albums.push((album, next));
+        }
         match (previous.map(|p| &mut p.event), inbound.event) {
             (
                 Some(InboundEvent::Message { text, files }),
