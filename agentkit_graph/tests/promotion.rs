@@ -420,3 +420,71 @@ fn ohne_fremde_quelle_wird_nichts_befoerdert() {
         ClaimStatus::Confirmed
     );
 }
+
+/// What several sessions find out is one statement with several confirmations.
+/// Copies would fill the recall, and a retraction would only hit one of them.
+#[test]
+fn promoting_a_known_claim_does_not_duplicate_it() {
+    let store = GraphStore::in_memory();
+    let mut access = GraphAccess::session("tester", "ws", "s0");
+    let mut known = String::new();
+    for session in ["s1", "s2", "s3"] {
+        access = GraphAccess::session("tester", "ws", session);
+        let claim_id = schreibe(&store, &access, "Project", "is built with", "make");
+        let command = GraphWriteCommand::PromoteClaim { claim_id };
+        let receipt = store.submit(command, &access).unwrap();
+        assert_eq!(receipt.deduplicated, session != "s1");
+        assert_eq!(receipt.superseded.len(), usize::from(session != "s1"));
+        known = receipt.claim_id.unwrap();
+    }
+    // The provisional copy says nothing new.
+    let found = store.snapshot().claims().count();
+    assert_eq!(found, 3);
+    let query = GraphQuery::text("Project");
+    let shown = retrieval::search(&store.snapshot(), &access.view, &query).claims;
+    assert_eq!(shown.len(), 1);
+    assert_eq!(shown[0].claim.id, known);
+    let confirmed = |store: &GraphStore| -> Vec<_> {
+        let index = store.snapshot();
+        let claims = index.claims().map(|c| (**c).clone());
+        claims
+            .filter(|c| c.status == ClaimStatus::Confirmed)
+            .collect()
+    };
+    let claims = confirmed(&store);
+    assert_eq!(claims.len(), 1);
+    assert_eq!(claims[0].id, known);
+    assert_eq!(
+        (claims[0].source_ids.len(), claims[0].verified.len()),
+        (3, 3)
+    );
+
+    let reason = "wrong".to_string();
+    let command = GraphWriteCommand::RetractClaim {
+        claim_id: known,
+        reason,
+    };
+    store.submit(command, &access).unwrap();
+    assert!(confirmed(&store).is_empty());
+}
+
+/// The target can hold the statement as an observation: it is confirmed too.
+#[test]
+fn promoting_into_a_scope_that_knows_the_claim_confirms_it() {
+    let store = GraphStore::in_memory();
+    let shared = GraphAccess::swarm("developer", "ws", "run-1");
+    let known = schreibe(&store, &shared, "Project", "is built with", "make");
+    let private = GraphTarget::new(GraphLayer::Working, GraphScope::agent("member", "run-1"));
+    let member = GraphAccess::working("member", shared.view.clone(), private)
+        .with_promotion(shared.write.clone().unwrap());
+    let claim_id = schreibe(&store, &member, "Project", "is built with", "make");
+    assert_ne!(claim_id, known);
+    let receipt = store
+        .submit(GraphWriteCommand::PromoteClaim { claim_id }, &member)
+        .unwrap();
+    assert_eq!(receipt.claim_id.as_ref(), Some(&known));
+    let index = store.snapshot();
+    let claim = index.claim(&known).unwrap();
+    assert_eq!(claim.status, ClaimStatus::Confirmed);
+    assert_eq!(claim.promoted_from_status, Some(ClaimStatus::Observation));
+}
