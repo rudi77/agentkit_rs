@@ -75,6 +75,8 @@ pub struct Worktree {
     /// Dateien dazugehören (`.gitignore` gilt), sonst [`SKIP_DIRS`].
     repository: Option<Repository>,
     files: BTreeSet<String>,
+    /// Links and submodules of the workspace: the copy does not have them.
+    left_out: Vec<String>,
 }
 
 /// The Git repository around the workspace.
@@ -89,7 +91,8 @@ struct Repository {
 }
 
 impl Worktree {
-    /// Copy regular files into a private worktree. In Git repositories, only
+    /// Copy regular files into a private worktree, but no links: one that leads
+    /// out of the workspace would lead to the user's files. In Git repositories, only
     /// include tracked and non-ignored files (`ls-files -co --exclude-standard`).
     pub fn create(workspace: &Path) -> io::Result<Worktree> {
         use std::hash::BuildHasher;
@@ -137,6 +140,7 @@ impl Worktree {
             root,
             repository,
             files: BTreeSet::new(),
+            left_out: Vec::new(),
         };
         tree.copy_ignore_files_above()?;
         create_private_dir(&tree.copy)?;
@@ -162,16 +166,21 @@ impl Worktree {
     }
 
     fn copy_files(mut self, files: BTreeSet<String>) -> io::Result<Self> {
-        for rel in files {
-            let src = self.original.join(&rel);
+        for rel in &files {
+            let src = self.original.join(rel);
             let Ok(meta) = std::fs::symlink_metadata(&src) else {
                 continue; // The index may still list a deleted file.
             };
             if !meta.is_file() {
+                // Git lists no files below a submodule. If it does, a tracked file
+                // has become a directory.
+                if !(meta.is_dir() && files.iter().any(|f| is_below(f, rel))) {
+                    self.left_out.push(rel.clone());
+                }
                 continue;
             }
-            let base = self.base.join(&rel);
-            let dst = self.copy.join(&rel);
+            let base = self.base.join(rel);
+            let dst = self.copy.join(rel);
             for path in [&base, &dst] {
                 if let Some(parent) = path.parent() {
                     std::fs::create_dir_all(parent)?;
@@ -179,9 +188,14 @@ impl Worktree {
             }
             std::fs::copy(&src, &base)?;
             std::fs::copy(&base, &dst)?;
-            self.files.insert(rel);
+            self.files.insert(rel.clone());
         }
         Ok(self)
+    }
+
+    /// What the agent does not see: links and submodules.
+    pub fn left_out(&self) -> &[String] {
+        &self.left_out
     }
 
     /// Pfad der Kopie — dorthin zeigt der Workspace des Agenten.
@@ -230,8 +244,27 @@ impl Worktree {
         for rel in &paths {
             let path = &format!("{prefix}{rel}");
             let old = read_file(&self.base.join(rel))?;
-            let new = read_file(&self.copy.join(rel))?;
+            let in_copy = self.copy.join(rel);
+            if in_copy.is_symlink() {
+                result
+                    .omitted
+                    .push(format!("{rel}: link omitted from patch"));
+                continue;
+            }
+            // Behind a link lies a file of somebody else, maybe outside the copy.
+            let new = match behind_a_link(&self.copy, rel) {
+                true => PatchFile::default(),
+                false => read_file(&in_copy)?,
+            };
             if old == new {
+                continue;
+            }
+            // For the agent nothing was there, but Git would not write to it.
+            let mut left_out = self.left_out.iter();
+            if let Some(taken) = left_out.find(|left| *left == rel || is_below(rel, left)) {
+                result.omitted.push(format!(
+                    "{rel}: change omitted from patch, '{taken}' is a link or a submodule"
+                ));
                 continue;
             }
             // An error means the path is something else now, so changed as well.
@@ -277,6 +310,18 @@ impl Drop for Worktree {
         }
         let _ = std::fs::remove_dir_all(&self.root);
     }
+}
+
+/// Whether the path `rel` lies below the directory `dir`.
+fn is_below(rel: &str, dir: &str) -> bool {
+    rel.strip_prefix(dir)
+        .is_some_and(|rest| rest.starts_with('/'))
+}
+
+/// Whether a directory on the way from `base` to `rel` is a link.
+fn behind_a_link(base: &Path, rel: &str) -> bool {
+    let mut dirs = Path::new(rel).ancestors().skip(1);
+    dirs.any(|dir| !dir.as_os_str().is_empty() && base.join(dir).is_symlink())
 }
 
 const REGULAR_MODE: &str = "100644";
@@ -435,7 +480,7 @@ fn check_ignore(mut git: Command, paths: &[String]) -> io::Result<BTreeSet<Strin
 }
 
 /// Alle Dateien unter `base` als `/`-getrennte Pfade relativ dazu, ohne die
-/// Ordner mit einem Namen aus `skip` und ohne Symlinks.
+/// Ordner mit einem Namen aus `skip`. A link counts as a file.
 fn walk(base: &Path, skip: &[&str]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
     let mut stack = vec![base.to_path_buf()];
@@ -453,7 +498,7 @@ fn walk(base: &Path, skip: &[&str]) -> BTreeSet<String> {
                 if !skip.iter().any(|s| name == *s) {
                     stack.push(p);
                 }
-            } else if kind.is_file() {
+            } else if kind.is_file() || kind.is_symlink() {
                 if let Ok(rel) = p.strip_prefix(base) {
                     let rel: Vec<String> = rel
                         .components()
@@ -858,6 +903,78 @@ mod tests {
 
         assert_eq!(files_in(&patch), ["old.txt"]);
         assert!(warnings[0].starts_with("1 new file(s)"), "{warnings:?}");
+        drop(wt);
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn links_are_named_and_never_followed() {
+        use std::os::unix::fs::symlink;
+        for in_git in [true, false] {
+            let ws = reserve_root(&std::env::temp_dir(), u64::from(std::process::id())).unwrap();
+            let elsewhere = reserve_root(&std::env::temp_dir(), 7).unwrap();
+            std::fs::write(elsewhere.join("k.txt"), "private\n").unwrap();
+            if in_git {
+                git(&ws, &["init", "-q"]);
+            }
+            for dir in ["d", "e"] {
+                std::fs::create_dir(ws.join(dir)).unwrap();
+                std::fs::write(ws.join(dir).join("k.txt"), "k\n").unwrap();
+            }
+            symlink("d/k.txt", ws.join("link.txt")).unwrap();
+            symlink("d", ws.join("dl")).unwrap();
+
+            let wt = Worktree::create(&ws).unwrap();
+            assert_eq!(wt.left_out(), ["dl", "link.txt"]);
+            let copy = wt.path();
+            std::fs::write(copy.join("d/k.txt"), "changed\n").unwrap();
+            // Where the workspace has a link, Git would refuse a new file.
+            std::fs::write(copy.join("link.txt"), "x\n").unwrap();
+            std::fs::create_dir(copy.join("dl")).unwrap();
+            std::fs::write(copy.join("dl/k.txt"), "k\n").unwrap();
+            // The agent makes links itself, one in the place of a directory.
+            symlink("d", copy.join("new")).unwrap();
+            std::fs::remove_dir_all(copy.join("e")).unwrap();
+            symlink(&elsewhere, copy.join("e")).unwrap();
+
+            let (patch, warnings) = wt.diff().unwrap();
+            let named: Vec<&str> = warnings
+                .iter()
+                .map(|w| w.split(':').next().unwrap())
+                .collect();
+            assert_eq!(named, ["dl/k.txt", "e", "link.txt", "new"], "{warnings:?}");
+            assert_eq!(files_in(&patch), ["d/k.txt"]);
+            assert!(!patch.contains("private"), "{patch}");
+            drop(wt);
+            assert!(elsewhere.join("k.txt").exists());
+            std::fs::remove_dir_all(ws).unwrap();
+            std::fs::remove_dir_all(elsewhere).unwrap();
+        }
+    }
+
+    #[test]
+    fn a_submodule_is_named_and_a_file_that_became_a_directory_is_copied() {
+        let ws = reserve_root(&std::env::temp_dir(), u64::from(std::process::id())).unwrap();
+        let sub = ws.join("sub");
+        std::fs::create_dir(&sub).unwrap();
+        std::fs::write(sub.join("a.txt"), "a\n").unwrap();
+        std::fs::write(ws.join("turn"), "a file\n").unwrap();
+        for dir in [&sub, &ws] {
+            git(dir, &["init", "-q"]);
+            git(dir, &["add", "."]);
+            git(dir, &["commit", "-q", "-m", "x"]);
+        }
+        std::fs::remove_file(ws.join("turn")).unwrap();
+        std::fs::create_dir(ws.join("turn")).unwrap();
+        std::fs::write(ws.join("turn/b.txt"), "b\n").unwrap();
+
+        let wt = Worktree::create(&ws).unwrap();
+        assert_eq!(wt.left_out(), ["sub"]);
+        std::fs::write(wt.path().join("turn/b.txt"), "changed\n").unwrap();
+        let (patch, warnings) = wt.diff().unwrap();
+        assert_eq!(files_in(&patch), ["turn/b.txt"]);
+        assert!(warnings.is_empty(), "{warnings:?}");
         drop(wt);
         std::fs::remove_dir_all(ws).unwrap();
     }

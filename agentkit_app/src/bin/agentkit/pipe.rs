@@ -918,6 +918,14 @@ pub(super) fn run_patch(
         wt.path().display(),
         pal.reset
     );
+    if !wt.left_out().is_empty() {
+        const SHOWN: usize = 10;
+        let mut names = wt.left_out()[..wt.left_out().len().min(SHOWN)].join(", ");
+        if wt.left_out().len() > SHOWN {
+            names.push_str(&format!(" and {} more", wt.left_out().len() - SHOWN));
+        }
+        eprintln!("[WARN] --patch: links and submodules are not in the copy: {names}");
+    }
     let mut kopie = args.clone();
     kopie.workspace = wt.path().to_string_lossy().to_string();
     let hooks = match agentkit::WorkspaceHooks::start_session(&kopie.workspace) {
@@ -975,16 +983,14 @@ fn finish_patch(
         ExitCode::Success
     } else {
         eprintln!(
-            "{}» patch is empty: all changes were binary or non-UTF-8 files and were omitted{}",
+            "{}» patch is empty: all changes were omitted{}",
             pal.gray, pal.reset
         );
         ExitCode::Success
     };
     let final_code = patch_exit_code(code, !omitted.is_empty());
     if final_code != code {
-        eprintln!(
-            "[ERROR] --patch: patch is incomplete (binary or non-UTF-8 file changes omitted)"
-        );
+        eprintln!("[ERROR] --patch: patch is incomplete (see the omitted changes above)");
     }
     final_code
 }
