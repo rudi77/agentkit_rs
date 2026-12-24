@@ -598,7 +598,7 @@ pub struct CodingTools {
     /// Klone (Sub-Agenten, Schwarm-Mitglieder) in denselben Stapel schreiben —
     /// `/undo` nimmt sonst nur die Änderungen des Haupt-Agenten zurück.
     checkpoints: Arc<Mutex<UndoStack>>,
-    /// Held from reading a file to the end of its replacement: the tools of one
+    /// Held from checking a path to the end of the replacement: the tools of one
     /// response run in parallel, and so do sub-agents. Without it the later of
     /// two edits writes back a text that lacks the earlier one. Shared by all
     /// clones. Always locked BEFORE `checkpoints`.
@@ -1601,6 +1601,7 @@ impl CodingTools {
     }
 
     pub fn write_file(&self, path: &str, content: &str) -> Result<String, String> {
+        let writing = self.lock_writing();
         let p = self.safe_write(path)?;
         if liegt_in_git_dir(p.strip_prefix(&self.inner.workspace).unwrap_or(&p)) {
             return Ok(git_dir_hinweis(path));
@@ -1614,10 +1615,14 @@ impl CodingTools {
         // `test_patch` fasst nur existierende Dateien an. Die Sperre nahm dem
         // Agenten damit die Verifikation weg, statt die Kollision zu
         // verhindern, für die es sie gibt.
-        let writing = self.lock_writing();
         if p.exists() {
             if let Some(muster) = self.ist_geschuetzt(path) {
                 return Ok(gesperrt_hinweis(path, &muster));
+            }
+            // Reading a FIFO for the checkpoint can block, and with it every
+            // other edit.
+            if !p.is_file() {
+                return Err("Expected a regular file.".into());
             }
         }
         self.checkpoint(&p, path, content);
@@ -1669,6 +1674,7 @@ impl CodingTools {
         new: &str,
         replace_all: bool,
     ) -> Result<String, String> {
+        let writing = self.lock_writing();
         let p = self.safe_write(path)?;
         if liegt_in_git_dir(p.strip_prefix(&self.inner.workspace).unwrap_or(&p)) {
             return Ok(git_dir_hinweis(path));
@@ -1676,7 +1682,6 @@ impl CodingTools {
         if let Some(muster) = self.ist_geschuetzt(path) {
             return Ok(gesperrt_hinweis(path, &muster));
         }
-        let writing = self.lock_writing();
         let Some(text) = read_utf8(&p)? else {
             return Ok(invalid_utf8(path));
         };
@@ -5417,6 +5422,24 @@ mod tests {
             assert!(ct.read_file("pipe").is_err());
             assert!(ct.read_file_range("pipe", None, Some(1)).is_err());
             assert!(ct.edit_file("pipe", "old", "new").is_err());
+            tx.send(()).unwrap();
+        });
+        rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn writing_to_a_fifo_fails_and_does_not_block_other_edits() {
+        let dir = temp_ws("write_fifo");
+        let ct = CodingTools::new(dir.to_str().unwrap(), false);
+        let status = Command::new("mkfifo").arg(dir.join("pipe")).status();
+        assert!(status.unwrap().success());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            assert!(ct.write_file("pipe", "new").is_err());
+            assert!(ct.write_file("other.txt", "new").is_ok());
             tx.send(()).unwrap();
         });
         rx.recv_timeout(std::time::Duration::from_secs(5)).unwrap();
