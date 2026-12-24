@@ -440,3 +440,35 @@ fn compare_keeps_c_and_cpp_apart() {
         .unwrap();
     assert!(text.contains("abweichend=\"1\""), "{text}");
 }
+
+/// Windows line ends in one document must not keep the whole bundle from
+/// opening.
+#[test]
+fn a_bundle_with_crlf_opens_and_can_be_written() {
+    let dir = temp_bundle("crlf");
+    let access = GraphAccess::session("tester", "ws", "run-1");
+    let episode = |summary: &str| {
+        let source = SourceDraft::new("test_run").excerpt("cargo test");
+        GraphWriteCommand::RecordEpisode(agentkit_graph::EpisodeDraft::new(summary, source))
+    };
+    let store = GraphStore::open(&dir).unwrap();
+    store
+        .submit(episode("first\nsecond line"), &access)
+        .unwrap();
+    schreibe(&store, &access, "Foo", "uses", "Bar");
+    drop(store);
+    for file in ["episodes/ep-1.md", "foo.md"] {
+        let path = dir.join("working/session-run-1").join(file);
+        let text = std::fs::read_to_string(&path).unwrap();
+        std::fs::write(&path, text.replace('\n', "\r\n")).unwrap();
+    }
+
+    let store = GraphStore::open(&dir).unwrap();
+    store.submit(episode("another"), &access).unwrap();
+    schreibe(&store, &access, "Foo", "needs", "Baz");
+    let index = GraphStore::open(&dir).unwrap().snapshot();
+    let summaries: Vec<String> = index.episodes().map(|e| e.summary.clone()).collect();
+    assert_eq!(summaries, ["first\nsecond line", "another"]);
+    assert_eq!(index.claims().count(), 2);
+    std::fs::remove_dir_all(&dir).ok();
+}

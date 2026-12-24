@@ -616,9 +616,9 @@ fn extract_episode_summary(
     body_with_leading_blank: &str,
     has_sources: bool,
 ) -> Result<String, GraphError> {
-    let rest = body_with_leading_blank
-        .strip_prefix('\n')
-        .unwrap_or(body_with_leading_blank);
+    // Editors, sync tools and Git with `autocrlf` convert the line ends.
+    let body = body_with_leading_blank.replace("\r\n", "\n");
+    let rest = body.strip_prefix('\n').unwrap_or(&body);
     let rest = rest.strip_prefix("# Verlauf\n\n").ok_or_else(|| {
         GraphError::Okf("Body: '# Verlauf'-Abschnitt fehlt oder ist nicht der erste".to_string())
     })?;
