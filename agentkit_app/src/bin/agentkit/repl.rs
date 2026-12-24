@@ -552,6 +552,8 @@ fn submit_line(
     // Check the expanded prompt before persisting the raw input,
     // including arguments of custom slash commands.
     let user = raw.replace("\\\n", "\n");
+    // A Ctrl-C from before this line must not count as the first of two.
+    INT_COUNT.store(0, Ordering::SeqCst);
     repl_dispatch(&user, agent, renderer, ctx, store)
 }
 
