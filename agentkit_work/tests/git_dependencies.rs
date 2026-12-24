@@ -18,7 +18,7 @@ use agentkit_work::{
     dispatch_with_io, run_to_completion, AgentExecutor, AgentWorkPackage, CompletionReason,
     ExecutorKind, FailureKind, LlmBuilder, ProjectStatus, RunStatus, RunnerConfig,
     VerificationPolicy, WorkBudget, WorkCliDeps, WorkEvent, WorkItem, WorkItemKind, WorkItemStatus,
-    WorkProject, WorkRun, WorkStore, WorkSubmission, WorkToolCtx,
+    WorkProgress, WorkProject, WorkRun, WorkStore, WorkSubmission, WorkToolCtx,
 };
 
 // ------------------------------------------------------------------ Helfer
@@ -658,4 +658,125 @@ fn work_delivered_after_the_wall_time_is_still_integrated() {
     assert_eq!(integration_status(&store), WorkItemStatus::Completed);
     assert!(ws.join("late.txt").exists());
     std::fs::remove_dir_all(&ws).ok();
+}
+
+// ------------------------------------------------- Interrupted integration
+
+/// Runs `R-1` and panics at the first progress message `at` accepts: the
+/// journal then holds what a process that died there leaves behind.
+fn crash_at(
+    store: &Arc<WorkStore>,
+    executor: &PerItem,
+    ws: &Path,
+    at: impl Fn(&WorkProgress) -> bool,
+) {
+    let crashed = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        run_to_completion(store, "R-1", executor, &cfg(ws), &new_cancel(), &mut |p| {
+            if at(&p) {
+                panic!("crash");
+            }
+        })
+    }));
+    assert!(crashed.is_err(), "the run must have been cut off");
+    agentkit_work::recover_all(store, 1).unwrap();
+}
+
+fn integration_starts(p: &WorkProgress) -> bool {
+    matches!(p, WorkProgress::ItemStarted { title, .. } if title == "Integration")
+}
+
+fn two_items(name: &str) -> (PathBuf, Arc<WorkStore>, PerItem) {
+    let (dir, base) = git_repo(name);
+    let store = Arc::new(WorkStore::in_memory());
+    setup(&store, &base);
+    add(&store, "W-1", &[]);
+    add(&store, "W-2", &[]);
+    let executor = PerItem::new(vec![
+        ("W-1", vec![write("a.txt", "a")]),
+        ("W-2", vec![write("b.txt", "b")]),
+    ]);
+    (dir, store, executor)
+}
+
+/// The process ends when the integration has just started, or between two
+/// merges: the next run merges itself, no agent gets the item (issue #674).
+#[test]
+fn an_interrupted_integration_is_repeated_by_the_runtime() {
+    let between_merges =
+        |p: &WorkProgress| matches!(p, WorkProgress::Note(n) if n.contains("'W-1' gemergt"));
+    let cases: [(&str, &dyn Fn(&WorkProgress) -> bool); 2] = [
+        ("integration_start", &integration_starts),
+        ("integration_between", &between_merges),
+    ];
+    for (name, at) in cases {
+        let (dir, store, executor) = two_items(name);
+        crash_at(&store, &executor, &dir, at);
+        assert_eq!(integration_status(&store), WorkItemStatus::Pending);
+        assert!(!dir.join("b.txt").exists(), "{name}: not merged yet");
+
+        assert_eq!(run(&store, &executor, &dir), CompletionReason::AllItemsDone);
+
+        assert_eq!(executor.calls().len(), 2, "{name}: no agent for the merge");
+        assert_eq!(integration_status(&store), WorkItemStatus::Completed);
+        let state = store.snapshot();
+        let integrations = state
+            .items
+            .values()
+            .filter(|it| it.kind == WorkItemKind::Integration)
+            .count();
+        assert_eq!(integrations, 1, "{name}: the same item is used again");
+        for f in ["a.txt", "b.txt"] {
+            assert!(dir.join(f).exists(), "{name}: '{f}' is not merged");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+}
+
+/// Work added after the interruption runs first and is merged as well.
+#[test]
+fn work_added_after_the_interruption_is_part_of_the_integration() {
+    let (dir, store, _) = two_items("integration_added");
+    let executor = PerItem::new(vec![
+        ("W-1", vec![write("a.txt", "a")]),
+        ("W-2", vec![write("b.txt", "b")]),
+        ("W-4", vec![write("d.txt", "d")]),
+    ]);
+    crash_at(&store, &executor, &dir, integration_starts);
+    add(&store, "W-4", &[]);
+
+    assert_eq!(run(&store, &executor, &dir), CompletionReason::AllItemsDone);
+
+    assert_eq!(executor.calls().last().map(String::as_str), Some("W-4"));
+    for f in ["a.txt", "b.txt", "d.txt"] {
+        assert!(dir.join(f).exists(), "'{f}' is not merged");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The process ended inside a merge: the run says so and changes nothing.
+/// After `git merge --abort` it continues.
+#[test]
+fn a_merge_cut_off_in_the_middle_is_named_and_can_be_continued() {
+    let (dir, store, executor) = two_items("integration_inside");
+    crash_at(&store, &executor, &dir, integration_starts);
+    git(&dir, &["merge", "--no-ff", "--no-commit", "work/demo/W-1"]);
+
+    let err = run_to_completion(
+        &store,
+        "R-1",
+        &executor,
+        &cfg(&dir),
+        &new_cancel(),
+        &mut |_| {},
+    )
+    .err()
+    .expect("the run must refuse")
+    .to_string();
+    assert!(err.contains("git merge --abort"), "{err}");
+    assert_eq!(integration_status(&store), WorkItemStatus::Pending);
+
+    git(&dir, &["merge", "--abort"]);
+    assert_eq!(run(&store, &executor, &dir), CompletionReason::AllItemsDone);
+    assert!(dir.join("a.txt").exists() && dir.join("b.txt").exists());
+    std::fs::remove_dir_all(&dir).ok();
 }

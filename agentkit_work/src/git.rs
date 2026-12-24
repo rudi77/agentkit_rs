@@ -565,6 +565,14 @@ fn merge_with(
     }
 }
 
+/// Whether a merge was started in this working tree and neither committed nor
+/// aborted. `false` as well when Git cannot answer: the checks that follow
+/// report that.
+pub fn merge_in_progress(workspace: &str) -> bool {
+    run(workspace, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
+        .is_ok_and(|out| out.status.success())
+}
+
 /// Bricht einen laufenden Merge-Konflikt ab und stellt den Stand vor dem
 /// Merge-Versuch wieder her.
 pub fn abort_merge(workspace: &str) -> Result<(), String> {

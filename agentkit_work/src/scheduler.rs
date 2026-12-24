@@ -74,6 +74,10 @@ pub enum Decision {
     },
     /// Es gibt offene Items, aber keins davon kann je laufen.
     Blocked(Vec<WorkItemId>),
+    /// Everything else is done, but the runtime's own integration item is still
+    /// open: the process ended before the merge was finished. The runner merges
+    /// (again) itself; this item never goes to an agent.
+    Integrate(WorkItemId),
     /// Alle Items des Laufs sind terminal — fertig.
     Done,
 }
@@ -112,7 +116,23 @@ pub fn decide(
     // reine Eigenschaft des Zustands ("gibt es ein abgeschlossenes
     // Nicht-Planungs-Item"), keine Aktion, und soll — wie der Rest von
     // `decide` — ohne I/O und an GENAU einer Stelle geprüft werden.
-    if state.is_run_complete(run_id) {
+    //
+    // An integration item that waits is not open work for an agent: the merge
+    // was interrupted, and only the runtime may finish it.
+    let pending_integration = state.items.values().find(|it| {
+        it.run_id == run_id
+            && it.kind == WorkItemKind::Integration
+            && it.status == WorkItemStatus::Pending
+    });
+    let is_open = |it: &WorkItem| {
+        it.run_id == run_id
+            && !matches!(
+                it.status,
+                WorkItemStatus::Completed | WorkItemStatus::Failed | WorkItemStatus::Canceled
+            )
+            && !(it.kind == WorkItemKind::Integration && it.status == WorkItemStatus::Pending)
+    };
+    if !state.items.values().any(is_open) {
         let items_of_run: Vec<&WorkItem> = state
             .items
             .values()
@@ -152,7 +172,10 @@ pub fn decide(
         if (!items_of_run.is_empty() || had_deleted_items) && !has_real_progress {
             return Decision::Blocked(items_of_run.iter().map(|it| it.id.clone()).collect());
         }
-        return Decision::Done;
+        return match pending_integration {
+            Some(it) => Decision::Integrate(it.id.clone()),
+            None => Decision::Done,
+        };
     }
 
     // 2. Budget VOR der Item-Auswahl: ein überzogener Lauf darf keinen
@@ -279,7 +302,10 @@ pub fn decide(
                         && !it.verification_policy.sync_checks().is_empty()))
         });
     if let Some(item) = state.ready_items(run_id).into_iter().find(|it| {
-        !(writer_running && it.kind.writes_workspace()) && !held_by_plan(it) && !backing_off(it)
+        it.kind != WorkItemKind::Integration
+            && !(writer_running && it.kind.writes_workspace())
+            && !held_by_plan(it)
+            && !backing_off(it)
     }) {
         return Decision::Run(item.id.clone());
     }
@@ -290,17 +316,7 @@ pub fn decide(
     // auf einen endgültig blockierten Vorgänger — dann kommt der Lauf nie
     // mehr voran — oder auf ein Item, das gerade noch läuft und irgendwann
     // fertig wird (als Vorgänger oder als der eine Schreiber aus Schritt 4).
-    let open: Vec<&WorkItem> = state
-        .items
-        .values()
-        .filter(|it| {
-            it.run_id == run_id
-                && !matches!(
-                    it.status,
-                    WorkItemStatus::Completed | WorkItemStatus::Failed | WorkItemStatus::Canceled
-                )
-        })
-        .collect();
+    let open: Vec<&WorkItem> = state.items.values().filter(|it| is_open(it)).collect();
 
     let all_permanently_blocked = open.iter().all(|it| {
         !state.blocked_by(&it.id).is_empty()

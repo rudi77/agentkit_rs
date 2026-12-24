@@ -602,7 +602,7 @@ pub fn run_to_completion(
             Some(StopReason::WallTime) | None => {}
         }
         match decision.expect("ohne Stopp wurde der Scheduler befragt") {
-            Decision::Done => {
+            Decision::Done | Decision::Integrate(_) => {
                 // Git-Isolation (Phase 7, §19/§26 Phase 7): BEVOR der Lauf
                 // tatsächlich als erledigt gilt, bekommt er — falls noch
                 // nicht geschehen — sein deterministisches Integrations-Item
@@ -1150,11 +1150,16 @@ fn finish_run(
 /// Laufzeit selbst als Agent (`RUNTIME_AGENT_ID`), damit `agentkit work
 /// items`/`events` es genauso anzeigen wie jedes andere Item.
 ///
-/// Gibt `true` zurück, wenn ein Integrations-Item entstanden ist und
-/// bis zum Ende gelaufen ist (erfolgreich ODER gescheitert) — der Aufrufer
-/// muss dann die Schleife erneut durchlaufen, statt den Lauf sofort
-/// abzuschließen. `false`, wenn git_isolation aus ist oder schon ein
-/// Integrations-Item existiert (nichts zu tun, der Lauf endet wie bisher).
+/// An integration that was cut off (crash, kill, a failed journal write) left
+/// its item behind; recovery sets it back to `Pending`, and the scheduler
+/// answers with `Decision::Integrate`. The same item is then claimed again and
+/// every branch merged again: a branch that is already in is a no-op.
+///
+/// Gibt `true` zurück, wenn ein Integrations-Item bis zum Ende gelaufen ist
+/// (erfolgreich ODER gescheitert) — der Aufrufer muss dann die Schleife erneut
+/// durchlaufen, statt den Lauf sofort abzuschließen. `false`, wenn
+/// git_isolation aus ist oder das Integrations-Item schon am Ende ist (nichts
+/// zu tun, der Lauf endet wie bisher).
 fn run_integration_item(
     store: &Arc<WorkStore>,
     run_id: &str,
@@ -1173,11 +1178,11 @@ fn run_integration_item(
     // Versuch (§28: automatische Konfliktauflösung ausdrücklich nicht im
     // Umfang; `scheduler::decide` liest ein gescheitertes Integrations-Item
     // als `Blocked`, siehe dort).
-    if snapshot
+    let existing = snapshot
         .items
         .values()
-        .any(|it| it.run_id == run_id && it.kind == WorkItemKind::Integration)
-    {
+        .find(|it| it.run_id == run_id && it.kind == WorkItemKind::Integration);
+    if existing.is_some_and(|it| it.status != WorkItemStatus::Pending) {
         return Ok(false);
     }
 
@@ -1204,45 +1209,9 @@ fn run_integration_item(
     let merged_ids: Vec<WorkItemId> = completed.iter().map(|it| it.id.clone()).collect();
 
     let project_id = project.id.clone();
-    let description = if merged_ids.is_empty() {
-        "Keine git-isolierten Items abgeschlossen — nichts zu mergen.".to_string()
-    } else {
-        format!(
-            "Merge der Item-Branches in den Ausgangsbranch, in Reihenfolge: {}.",
-            merged_ids.join(", ")
-        )
-    };
-    let run_id_owned = run_id.to_string();
-    let (_, created_event) = store.submit_with(move |snap| {
-        let id = snap.next_item_id();
-        Ok(WorkEvent::WorkItemCreated {
-            item: WorkItem {
-                id: id.clone(),
-                run_id: run_id_owned,
-                title: "Integration".to_string(),
-                description,
-                kind: WorkItemKind::Integration,
-                status: WorkItemStatus::Pending,
-                priority: 9,
-                seq: id_order(&id),
-                required_role: None,
-                dependencies: Vec::new(),
-                acceptance_criteria: Vec::new(),
-                verification_policy: VerificationPolicy::None,
-                verifies: None,
-                claims_promoted: false,
-                executor: ExecutorKind::SingleAgent,
-                attempt_count: 0,
-                // Kein automatischer zweiter Versuch (§28) — ein Konflikt
-                // beendet den Lauf blockiert, siehe `scheduler::decide`.
-                max_attempts: 1,
-                updated_at_ms: now_ms(),
-            },
-        })
-    })?;
-    let integration_id = match created_event {
-        WorkEvent::WorkItemCreated { item } => item.id,
-        _ => unreachable!("submit_with liefert das gebaute Ereignis unverändert zurück"),
+    let integration_id = match existing {
+        Some(it) => it.id.clone(),
+        None => create_integration_item(store, run_id, &merged_ids)?,
     };
 
     let claimed_at = now_ms();
@@ -1351,6 +1320,54 @@ fn run_integration_item(
     Ok(true)
 }
 
+/// Journals the integration item of `run_id`, not claimed yet.
+fn create_integration_item(
+    store: &Arc<WorkStore>,
+    run_id: &str,
+    merged_ids: &[WorkItemId],
+) -> Result<WorkItemId, WorkError> {
+    let description = if merged_ids.is_empty() {
+        "Keine git-isolierten Items abgeschlossen — nichts zu mergen.".to_string()
+    } else {
+        format!(
+            "Merge der Item-Branches in den Ausgangsbranch, in Reihenfolge: {}.",
+            merged_ids.join(", ")
+        )
+    };
+    let run_id = run_id.to_string();
+    let (_, created_event) = store.submit_with(move |snap| {
+        let id = snap.next_item_id();
+        Ok(WorkEvent::WorkItemCreated {
+            item: WorkItem {
+                id: id.clone(),
+                run_id,
+                title: "Integration".to_string(),
+                description,
+                kind: WorkItemKind::Integration,
+                status: WorkItemStatus::Pending,
+                priority: 9,
+                seq: id_order(&id),
+                required_role: None,
+                dependencies: Vec::new(),
+                acceptance_criteria: Vec::new(),
+                verification_policy: VerificationPolicy::None,
+                verifies: None,
+                claims_promoted: false,
+                executor: ExecutorKind::SingleAgent,
+                attempt_count: 0,
+                // Kein automatischer zweiter Versuch (§28) — ein Konflikt
+                // beendet den Lauf blockiert, siehe `scheduler::decide`.
+                max_attempts: 1,
+                updated_at_ms: now_ms(),
+            },
+        })
+    })?;
+    match created_event {
+        WorkEvent::WorkItemCreated { item } => Ok(item.id),
+        _ => unreachable!("submit_with liefert das gebaute Ereignis unverändert zurück"),
+    }
+}
+
 /// Prüft, dass der Arbeitsbaum des Bedieners die Integration aufnehmen kann:
 /// sauber und auf einem Branch. Die Items selbst arbeiten in eigenen
 /// Worktrees und berühren diesen Arbeitsbaum nicht — der Merge am Ende schon.
@@ -1361,10 +1378,19 @@ fn run_integration_item(
 ///   `git::is_clean`.
 /// - **Losgelöster HEAD:** ohne ausgecheckten Branch gibt es nichts, wohinein
 ///   die Item-Branches gemergt werden könnten.
+/// - **A merge in progress:** the process ended inside a merge. Only the person
+///   knows whether it is theirs, so the message names the way out.
 ///
-/// Beides ist ein Bedienungsfehler, kein fachlicher Fehlschlag — ein harter
+/// Alles drei ist ein Bedienungsfehler, kein fachlicher Fehlschlag — ein harter
 /// `WorkError`, kein Versuch wird verbraucht.
 fn ensure_integration_target_ready(workspace: &str) -> Result<(), WorkError> {
+    if crate::git::merge_in_progress(workspace) {
+        return Err(WorkError::Invalid(format!(
+            "A merge is still in progress in '{workspace}', maybe from an integration that was \
+             interrupted. End it with 'git merge --abort' and continue the run: the integration \
+             then merges the item branches again."
+        )));
+    }
     match crate::git::is_clean(workspace) {
         Ok(true) => {}
         Ok(false) => {

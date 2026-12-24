@@ -512,3 +512,42 @@ fn items_of_an_unapproved_plan_wait_for_its_retry() {
         Decision::Run("W-1".into())
     );
 }
+
+fn complete_item(state: &mut WorkState, item: &str, attempt: &str) {
+    claim(state, item, attempt);
+    state
+        .apply(&WorkEvent::WorkItemCompleted {
+            item: item.into(),
+            attempt: attempt.into(),
+            at_ms: 200,
+        })
+        .unwrap();
+}
+
+/// An integration item that recovery set back to `Pending` belongs to the
+/// runtime: it is never handed out, and it does not hide a blocked run.
+#[test]
+fn a_pending_integration_item_never_goes_to_an_agent() {
+    let mut state = WorkState::default();
+    project_and_run(&mut state);
+    let mut work = item("W-1", 1, 5, vec![]);
+    work.max_attempts = 1;
+    let mut merge = item("W-2", 2, 9, vec![]);
+    merge.kind = WorkItemKind::Integration;
+    for item in [work, merge, item("W-3", 3, 5, vec!["W-1"])] {
+        state.apply(&WorkEvent::WorkItemCreated { item }).unwrap();
+    }
+    let ask = |state: &WorkState| decide(state, "R-1", &WorkBudget::default(), 0, 0);
+
+    // W-2 has the higher priority and no dependency, but W-1 is next.
+    assert_eq!(ask(&state), Decision::Run("W-1".into()));
+
+    let mut done = state.clone();
+    for (id, attempt) in [("W-1", "A-1"), ("W-3", "A-2")] {
+        complete_item(&mut done, id, attempt);
+    }
+    assert_eq!(ask(&done), Decision::Integrate("W-2".into()));
+
+    fail_item(&mut state, "W-1", "A-1");
+    assert_eq!(ask(&state), Decision::Blocked(vec!["W-3".into()]));
+}
