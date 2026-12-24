@@ -270,8 +270,9 @@ Der Host steuert, wann GC läuft — `render` liefert die Empfehlung (`recommend
    the summary and the `expand_context_ref` hint stay in the context. In coupled units only
    the `tool_result` moves, the `tool_call` stays live. From then on the segment is charged
    for the **summary plus the hint** (no longer for the original content); otherwise
-   externalization would never lower the watermark. A `tool_result` whose `source` is
-   `expand_context_ref` is not moved out again; it leaves by TTL.
+   externalization would never lower the watermark. A `ref_expansion` segment and a
+   `tool_result` whose `source` is `expand_context_ref` are not moved out again; they leave
+   by TTL.
 3. **TTL-Eviction auf Unit-Ebene:** Units, deren definierte TTLs alle überschritten sind →
    evicted (beide Segmente). Pinned/Static blockiert die ganze Unit.
 

@@ -190,7 +190,9 @@ fn collect_externalization(
             }
             // The answer to a page fault: moved out again before the next request,
             // the model would only ever see another reference. It leaves by TTL.
-            if segment.kind() == "tool_result" && segment.source() == Some("expand_context_ref") {
+            let expansion_result =
+                segment.kind() == "tool_result" && segment.source() == Some("expand_context_ref");
+            if expansion_result || segment.kind() == "ref_expansion" {
                 continue;
             }
             if !is_gc_eligible(segment, evicted) {

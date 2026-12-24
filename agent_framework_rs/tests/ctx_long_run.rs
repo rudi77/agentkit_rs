@@ -105,7 +105,7 @@ impl Llm for FollowsReferences {
                 let id = format!("expand{}", messages.len());
                 Chunk::tool(0, &id, "expand_context_ref", &args)
             }
-            _ => Chunk::text("read it"),
+            (Some(text), None) => Chunk::text(text),
         };
         FakeLlm::new(vec![vec![reply]]).stream(messages, tools)
     }
@@ -116,9 +116,11 @@ impl Llm for FollowsReferences {
 #[test]
 fn an_expanded_reference_is_readable_above_soft() {
     let llm = Arc::new(FollowsReferences);
+    let file = "some file text here. ".repeat(600);
+    let text = file.clone();
     let mut tools = ToolRegistry::new();
-    tools.add("read_file", "", json!({"type": "object"}), |_| {
-        Ok("some file text here. ".repeat(600))
+    tools.add("read_file", "", json!({"type": "object"}), move |_| {
+        Ok(text.clone())
     });
     let mut agent = Agent::builder(llm.clone())
         .tools(tools)
@@ -126,5 +128,5 @@ fn an_expanded_reference_is_readable_above_soft() {
         .managed_context(ManagedContext::ephemeral(100_000, llm).unwrap())
         .max_steps(12)
         .build();
-    assert_eq!(agent.run("Read the file."), "read it");
+    assert_eq!(agent.run("Read the file.").trim(), file.trim());
 }

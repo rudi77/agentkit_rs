@@ -377,3 +377,25 @@ fn gleichzeitiges_put_desselben_inhalts_gelingt_beiden() {
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+/// The content of a page fault stays until its TTL ends: replaced by a new
+/// reference, it would never reach the model.
+#[test]
+fn an_expansion_is_not_moved_out_again() {
+    let policy = PolicyConfig::default_policy();
+    assert!(policy.kinds["ref_expansion"].externalize);
+    let tokens = policy.externalize_threshold_tokens + 1;
+    let expansion = seg(
+        "ref_expansion",
+        Region::Working,
+        false,
+        false,
+        None,
+        None,
+        tokens,
+        1,
+        1,
+    );
+    let plan = plan_full(std::slice::from_ref(&expansion), &policy, 1);
+    assert!(plan.externalization_candidates.is_empty());
+}
