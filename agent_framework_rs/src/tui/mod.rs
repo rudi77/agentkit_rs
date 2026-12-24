@@ -131,15 +131,20 @@ pub fn run(
     let (req_tx, req_rx) = mpsc::channel::<ApprovalReq>();
     let (start_tx, start_rx) = mpsc::channel();
     let approve = approve_in_ui(approval_mode.clone(), req_tx);
+    let prev_hook = std::panic::take_hook();
+    let ui = thread::current().id();
+    std::panic::set_hook(Box::new(move |info| {
+        if hold_back_panic(ui, TERMINAL_ACTIVE.load(Ordering::Relaxed)) {
+            crate::coding::warn_user(&info.to_string());
+        } else {
+            restore_terminal();
+            prev_hook(info);
+        }
+    }));
     thread::spawn(move || {
         let _ = start_tx.send(build(approve));
     });
 
-    let prev_hook = std::panic::take_hook();
-    std::panic::set_hook(Box::new(move |info| {
-        restore_terminal();
-        prev_hook(info);
-    }));
     let terminal = init_terminal();
 
     let mut app = App::leer(approval_mode, req_rx);
@@ -172,6 +177,13 @@ pub fn run(
     Ok(())
 }
 
+/// Is the panic of this thread to be reported only after the TUI has closed? Yes
+/// for every thread but `ui`, as long as the TUI owns the screen: it runs on and
+/// shows the failed tool or run itself.
+fn hold_back_panic(ui: thread::ThreadId, screen_owned: bool) -> bool {
+    screen_owned && thread::current().id() != ui
+}
+
 /// Läuft das Vollbild-TUI gerade? Dann darf niemand auf stderr schreiben
 /// (siehe den Wechsel zur Responses API in `llm.rs`).
 pub(crate) static TERMINAL_ACTIVE: std::sync::atomic::AtomicBool =
@@ -179,7 +191,11 @@ pub(crate) static TERMINAL_ACTIVE: std::sync::atomic::AtomicBool =
 
 fn init_terminal() -> DefaultTerminal {
     TERMINAL_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+    // `ratatui::init` installs a hook of its own that restores the terminal for
+    // every panic, also for one that a worker thread catches. Ours stays.
+    let hook = std::panic::take_hook();
     let terminal = ratatui::init();
+    std::panic::set_hook(hook);
     let _ = execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture);
     terminal
 }
@@ -2793,6 +2809,15 @@ mod tests {
             out.push('\n');
         }
         out
+    }
+
+    #[test]
+    fn only_a_panic_of_the_interface_restores_the_terminal() {
+        let ui = thread::current().id();
+        assert!(!hold_back_panic(ui, true));
+        let in_worker = |owned| thread::spawn(move || hold_back_panic(ui, owned)).join();
+        assert!(in_worker(true).unwrap());
+        assert!(!in_worker(false).unwrap(), "nothing would show it later");
     }
 
     fn app_mit_laufendem_auftrag() -> (App, mpsc::Sender<Agent>) {

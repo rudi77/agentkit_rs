@@ -85,10 +85,10 @@ opt-level = 3
 lto = true
 codegen-units = 1
 # Kein Unwinding: spart die Landing-Pads und damit ~1 MB Binary (5,7 -> 4,6 MB), ohne
-# Tempo zu kosten — gemessen ist der Loop damit sogar minimal schneller. Gefahrlos, weil
-# das Crate nirgends `catch_unwind` benutzt: ein Panic beendet den Prozess ohnehin. Der
-# Panic-Hook läuft weiterhin (ratatui::init setzt einen, der das Terminal zurückstellt),
-# und `Child` (MCP-Server) tötet in Rusts std beim Drop sowieso nichts.
+# Tempo zu kosten — gemessen ist der Loop damit sogar minimal schneller. Gilt nur für die
+# Programme DIESES Crates (Beispiele, Benchmarks): dort beendet jeder Panic den Prozess,
+# auch einer in einem Tool, den `catch_unwind` sonst abfängt. Das ausgelieferte `agentkit`
+# baut agentkit_app mit eigenem Profil, ohne `abort`.
 # NICHT auf `opt-level = "s"/"z"` gehen: das schrumpft zwar auf 4,7/4,4 MB, macht den
 # Agent-Loop aber ~60 % langsamer — und der Loop-Overhead ist genau das, was hier gegen
 # Python gemessen wird (siehe ../benchmarks).
