@@ -980,3 +980,81 @@ fn an_open_merge_with_conflicts_is_not_reported_as_a_new_conflict() {
     assert!(merge_head(&dir).exists(), "the open merge was aborted");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// ------------------------------------ Staged changes beside the workspace
+
+/// The item writes `item_file` in the repository, and the operator meanwhile
+/// prepares it with `operator`. The run must stop before the integration item
+/// exists, name `blocker`, and go on once the operator has committed.
+fn blocked_integration(
+    name: &str,
+    item_file: &'static str,
+    operator: impl Fn(&Path) + Send + Sync + 'static,
+    blocker: &str,
+) {
+    let (dir, ws, base) = repo_with_subdir_workspace(name);
+    let store = Arc::new(WorkStore::in_memory());
+    setup(&store, &base);
+    add(&store, "W-1", &[]);
+    let repo = dir.clone();
+    let executor = PerItem::new(vec![(
+        "W-1",
+        vec![Box::new(move |ws| {
+            std::fs::write(ws.join(item_file), "item").unwrap();
+            operator(&repo);
+            Ok(())
+        })],
+    )]);
+
+    let err = run_to_completion(
+        &store,
+        "R-1",
+        &executor,
+        &cfg(&ws),
+        &new_cancel(),
+        &mut |_| {},
+    )
+    .err()
+    .expect("the integration cannot start")
+    .to_string();
+    assert!(err.contains(blocker), "{err}");
+    assert!(
+        !store
+            .snapshot()
+            .items
+            .values()
+            .any(|it| it.kind == WorkItemKind::Integration),
+        "the only integration attempt must not be used up"
+    );
+
+    // The helper of the runtime needs no Git identity of the machine.
+    agentkit_work::git::commit_all(&dir.to_string_lossy(), "operator").unwrap();
+    assert_eq!(run(&store, &executor, &ws), CompletionReason::AllItemsDone);
+    assert!(ws.join(item_file).exists());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_staged_change_beside_the_workspace_stops_the_run_before_the_integration() {
+    let stage = |repo: &Path| {
+        std::fs::write(repo.join("nachbar.txt"), "staged\n").unwrap();
+        git(repo, &["add", "nachbar.txt"]);
+    };
+    blocked_integration("staged_beside", "a.txt", stage, "nachbar.txt");
+}
+
+#[test]
+fn a_file_announced_with_intent_to_add_stops_the_run_as_well() {
+    let announce = |repo: &Path| {
+        std::fs::write(repo.join("new.txt"), "new\n").unwrap();
+        git(repo, &["add", "-N", "new.txt"]);
+    };
+    blocked_integration("announced_beside", "a.txt", announce, "new.txt");
+}
+
+/// Not staged, but the item branch brings a file of the same name.
+#[test]
+fn an_untracked_file_the_item_also_writes_stops_the_run() {
+    let write = |repo: &Path| std::fs::write(repo.join("root.txt"), "item").unwrap();
+    blocked_integration("untracked_beside", "../root.txt", write, "root.txt");
+}
