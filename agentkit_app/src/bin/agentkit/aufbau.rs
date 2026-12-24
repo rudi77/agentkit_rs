@@ -1201,8 +1201,9 @@ fn attach_ctx(
         }
     }
     // Separates Compaction-LLM; scheitert der Bau, übernimmt sichtbar das Agent-LLM.
+    let provider = if args.demo { "demo" } else { &args.provider };
     match args.ctx_compaction_model.as_deref() {
-        Some(name) => match agentkit::compaction_llm_for_provider(name, &args.provider) {
+        Some(name) => match agentkit::compaction_llm_for_provider(name, provider) {
             Ok(cllm) => {
                 cfg.compaction_llm = Some(cllm);
                 cfg.compaction_model_label = Some(name.to_string());
