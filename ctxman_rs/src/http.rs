@@ -3,6 +3,8 @@
 //! ctxman ruft NIEMALS das LLM des Agents auf (Non-Goal N1) — dies ist das ctxman-eigene,
 //! günstige Compaction-Backend.
 
+use std::time::Duration;
+
 use serde_json::json;
 
 use crate::compaction::{
@@ -11,11 +13,27 @@ use crate::compaction::{
 use crate::error::CtxmanError;
 use crate::promotion::{PromotedFact, PromotionSink};
 
+const CONNECT_TIMEOUT: Duration = Duration::from_secs(30);
+/// Bounds the silence between two reads or writes, not the whole call. Without it
+/// ureq waits forever, and the host with it. Generous: a model can take minutes
+/// before it answers.
+const IO_TIMEOUT: Duration = if cfg!(test) {
+    Duration::from_secs(2)
+} else {
+    Duration::from_secs(300)
+};
+
 /// A POST that follows no redirects: they would send the API key to wherever
 /// the answer points, even to plain http, and turn the POST into a GET without
 /// the body.
 fn post(url: &str) -> ureq::Request {
-    ureq::AgentBuilder::new().redirects(0).build().post(url)
+    ureq::AgentBuilder::new()
+        .redirects(0)
+        .timeout_connect(CONNECT_TIMEOUT)
+        .timeout_read(IO_TIMEOUT)
+        .timeout_write(IO_TIMEOUT)
+        .build()
+        .post(url)
 }
 
 /// ureq hands a redirect that is not followed back as a success.
@@ -224,6 +242,34 @@ mod tests {
             .to_string();
         assert!(err.contains("HTTP 302"), "{err}");
         server.join().unwrap();
+    }
+
+    /// A server that accepts the connection but never answers must not block the
+    /// host for good.
+    #[test]
+    fn a_silent_server_is_an_error() {
+        let silent = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}", silent.local_addr().unwrap());
+        let mut model = AnthropicCompactionModel::new("key");
+        model.base_url = url.clone();
+        let request = CompactionRequest {
+            window: Vec::new(),
+            prompt_template_id: "default-v1".into(),
+            model: "m".into(),
+        };
+        let fact = PromotedFact {
+            fact: "f".into(),
+            source_session: "s".into(),
+            source_turn: 1,
+            kind: "decision".into(),
+        };
+        let (done, results) = std::sync::mpsc::channel();
+        let summary_done = done.clone();
+        std::thread::spawn(move || summary_done.send(model.summarize(&request).is_err()));
+        std::thread::spawn(move || done.send(WebhookPromotionSink.write(&fact, &url).is_err()));
+        for _ in 0..2 {
+            assert!(results.recv_timeout(Duration::from_secs(30)).unwrap());
+        }
     }
 
     #[test]
