@@ -263,15 +263,23 @@ fn git_ignored(ws: &Path, paths: &[String]) -> BTreeSet<String> {
     else {
         return BTreeSet::new();
     };
-    if let Some(mut stdin) = child.stdin.take() {
-        let mut input = Vec::new();
-        for p in paths {
-            input.extend_from_slice(p.as_bytes());
-            input.push(0);
-        }
-        let _ = stdin.write_all(&input);
+    let mut input = Vec::new();
+    for p in paths {
+        input.extend_from_slice(p.as_bytes());
+        input.push(0);
     }
-    let Ok(out) = child.wait_with_output() else {
+    let stdin = child.stdin.take();
+    // Git answers while it reads. Writing everything first blocks both sides
+    // as soon as its answers fill the pipe.
+    let out = std::thread::scope(|scope| {
+        scope.spawn(move || {
+            if let Some(mut stdin) = stdin {
+                let _ = stdin.write_all(&input);
+            }
+        });
+        child.wait_with_output()
+    });
+    let Ok(out) = out else {
         return BTreeSet::new();
     };
     out.stdout
@@ -542,6 +550,33 @@ mod tests {
         drop(tree);
         assert!(root.is_dir());
         std::fs::remove_dir(root).unwrap();
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+
+    /// More ignored paths than fit into the pipes between the two processes.
+    #[test]
+    fn many_ignored_paths_do_not_block() {
+        let ws = reserve_root(&std::env::temp_dir(), u64::from(std::process::id())).unwrap();
+        let git = agentkit::git_command()
+            .arg("-C")
+            .arg(&ws)
+            .args(["init", "-q"])
+            .status();
+        assert!(git.unwrap().success());
+        std::fs::write(ws.join(".gitignore"), "build/\n").unwrap();
+        // The paths need not exist.
+        let mut paths: Vec<String> = (0..4_000)
+            .map(|i| format!("build/some/deep/output/directory/compiled-module-{i:050}.js"))
+            .collect();
+        paths.push("src/kept.js".into());
+
+        let (tx, rx) = std::sync::mpsc::channel();
+        let dir = ws.clone();
+        std::thread::spawn(move || tx.send(git_ignored(&dir, &paths)));
+        let ignored = rx.recv_timeout(std::time::Duration::from_secs(30));
+        let ignored = ignored.expect("git and agentkit wait for each other");
+        assert_eq!(ignored.len(), 4_000);
+        assert!(!ignored.contains("src/kept.js"));
         std::fs::remove_dir_all(ws).unwrap();
     }
 
