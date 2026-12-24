@@ -13,6 +13,7 @@ Set BENCH_CONTAINER_BASE_URL to override the automatic gateway address.
 from __future__ import annotations
 
 import os
+import shlex
 import subprocess
 import sys
 from pathlib import Path
@@ -285,7 +286,18 @@ def bench_graph_shared() -> bool:
 # also nicht, sie nimmt den teureren Weg. Auf den kurzen Polyglot-Aufgaben
 # greift er gar nicht zur Delegation; dort kostet der fehlende `task` schlicht
 # fünf Aufgaben (59/64 → 54/64).
-STANDARD_AGENT_FLAGS = "-s plan"
+#
+# The long form: `agentkit work run` (BENCH_WORK=1) does not know `-s`.
+STANDARD_AGENT_FLAGS = "--strategy plan"
+
+
+def work_started(work_dir: str) -> str:
+    """Shell command: did `agentkit work` begin any item in `work_dir`?
+
+    A refused command line ends with exit 1, like a run that did not finish its
+    work. The messages differ, but the journal has no claimed item then.
+    """
+    return f"grep -rqs work_item_claimed {shlex.quote(work_dir)}"
 
 
 def bench_agent_flags() -> str:
@@ -295,7 +307,7 @@ def bench_agent_flags() -> str:
     [`STANDARD_AGENT_FLAGS`] — der beste gemessene Aufbau. `BENCH_AGENT_FLAGS=""`
     (leer gesetzt, nicht ungesetzt) fährt den nackten Agenten ohne Zusätze.
 
-    Beispiel: BENCH_AGENT_FLAGS="-s react" für einen Vergleichsarm.
+    Beispiel: BENCH_AGENT_FLAGS="--strategy react" für einen Vergleichsarm.
     """
     return os.environ.get("BENCH_AGENT_FLAGS", STANDARD_AGENT_FLAGS).strip()
 
