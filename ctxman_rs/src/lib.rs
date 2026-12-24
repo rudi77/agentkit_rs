@@ -28,6 +28,6 @@ pub use rendering::{StaticRegionDiffResult, StaticSegmentSpec};
 pub use session::{
     AppendContent, AppendOutcome, AppendRequest, ArchiveOutcome, ContextSession, CtxmanServices,
     CtxmanStore, EpochDiffOutcome, ExpandOutcome, MajorGcReport, MinorGcReport, PopOutcome,
-    RenderOptions, RenderOutput,
+    RefPage, RenderOptions, RenderOutput,
 };
 pub use snapshot::SessionSnapshot;

@@ -143,6 +143,9 @@ und werden byte-genau reproduziert (Konformanz-Orakel, Spec §4.6/I4).
   und hängt das Ergebnis direkt als `ref_expansion`-Segment an. Ein Blob über dem
   Inline-Limit (1 MiB) wird gekürzt expandiert, mit einem Hinweis, wie viele Bytes fehlen;
   die Kürzung steht fest, bevor `last_referenced_turn` und `ref_expanded` geschrieben werden.
+- **Reading a page without a segment**: `read_ref_page()` is the page fault for a host
+  that appends the tool result itself. It marks the source as used and records
+  `ref_expanded`, but adds no `ref_expansion` segment.
 - **Append-Erweiterung**: `AppendRequest` kennt `refetchable`/`origin` (Spec §2.2), die der
   C#-Endpunkt nicht entgegennimmt; der Blob-Pfad nimmt rohe Bytes an und schreibt selbst in
   den `BlobStore` (statt separatem Upload-Endpunkt).

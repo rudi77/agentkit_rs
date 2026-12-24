@@ -314,6 +314,11 @@ approximierte Liveness statt reiner Heuristik (Spec §3.4). Nicht mehr expandier
 Segmente (evicted/compacted/Blob gesweept) liefern `CtxmanError::RefGone` mit der
 bestmöglichen Restinformation (`summary`, `origin`).
 
+If the host appends the answer to the tool call itself, as a `tool_result`, use
+`session.read_ref_page(segment_id, offset, max_bytes)` instead. It returns the page and the
+offset of the next one, but adds no segment. With `expand_ref` the text would be in the
+context twice, the second time with the role `user`.
+
 ## 10. Frames
 
 Subagent-Aufrufe werden als Stack-Frames abgebildet (Spec §2.5):
@@ -462,7 +467,7 @@ pro Iteration des Agent-Loops:
   2. tools = eigene Tools + out.builtin_tools (expand_context_ref!)
   3. antwort = llm.complete(out.request_fragment.messages, tools)
   4. session.append_segments(assistant_msg / tool_call+tool_result aus der Antwort)
-  5. bei Tool-Call expand_context_ref(id): session.expand_ref(id) und als Result zurückgeben
+  5. bei Tool-Call expand_context_ref(id): session.read_ref_page(id, …) und als Result zurückgeben
   6. match out.recommended_gc:
        Some(Minor) => session.run_minor_gc()
        Some(Major) => session.run_major_gc()   // CompactionModel über den Llm-Trait

@@ -14,7 +14,7 @@ pub use append::{AppendContent, AppendOutcome, AppendRequest};
 pub use epoch::EpochDiffOutcome;
 pub use frames::PopOutcome;
 pub use gc::{MajorGcReport, MinorGcReport};
-pub use refs::ExpandOutcome;
+pub use refs::{ExpandOutcome, RefPage};
 pub use render::{RenderOptions, RenderOutput};
 
 use std::collections::HashMap;

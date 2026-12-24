@@ -23,6 +23,15 @@ pub struct ExpandOutcome {
     pub expansion_segment_id: Ulid,
 }
 
+/// One page of an externalized segment, see [`ContextSession::read_ref_page`].
+#[derive(Debug, Clone, PartialEq)]
+pub struct RefPage {
+    pub content: String,
+    pub content_type: String,
+    /// The offset of the next page; `None` after the last one.
+    pub next: Option<usize>,
+}
+
 /// Spec §3.2.2: Externalisierung schreibt Blobs als text/plain; charset=utf-8 — Default,
 /// falls der BlobRef keinen Content-Type trägt.
 const DEFAULT_CONTENT_TYPE: &str = "text/plain; charset=utf-8";
@@ -59,6 +68,31 @@ impl ContextSession {
         offset: usize,
         max_bytes: usize,
     ) -> Result<(ExpandOutcome, Option<usize>), CtxmanError> {
+        let page = self.page(segment_id, offset, max_bytes)?;
+        let expansion = self.append_expansion(segment_id, page.content, page.content_type)?;
+        Ok((expansion, page.next))
+    }
+
+    /// [`ContextSession::expand_ref_page`] without a new segment: for a host that
+    /// appends the page itself, as the result of the tool call. With both, the
+    /// text would be in the context twice, once with the role `user`.
+    pub fn read_ref_page(
+        &mut self,
+        segment_id: Ulid,
+        offset: usize,
+        max_bytes: usize,
+    ) -> Result<RefPage, CtxmanError> {
+        let page = self.page(segment_id, offset, max_bytes)?;
+        self.record_expansion(segment_id)?;
+        Ok(page)
+    }
+
+    fn page(
+        &self,
+        segment_id: Ulid,
+        offset: usize,
+        max_bytes: usize,
+    ) -> Result<RefPage, CtxmanError> {
         self.ensure_active()?;
         let (text, content_type) = self.read_ref(segment_id)?;
         let invalid = || {
@@ -75,9 +109,11 @@ impl ContextSession {
         if max_bytes == 0 || (size == 0 && !text.is_empty()) {
             return Err(invalid().into());
         }
-        let next = (size < rest.len()).then_some(offset + size);
-        let page = self.append_expansion(segment_id, rest[..size].to_owned(), content_type)?;
-        Ok((page, next))
+        Ok(RefPage {
+            content: rest[..size].to_owned(),
+            content_type,
+            next: (size < rest.len()).then_some(offset + size),
+        })
     }
 
     fn read_ref(&self, segment_id: Ulid) -> Result<(String, String), CtxmanError> {
@@ -110,25 +146,26 @@ impl ContextSession {
         Ok((String::from_utf8_lossy(&bytes).into_owned(), content_type))
     }
 
+    /// Spec §3.4: a page fault sets `last_referenced_turn` of the source segment
+    /// (approximated liveness instead of a plain heuristic).
+    fn record_expansion(&mut self, segment_id: Ulid) -> Result<(), CtxmanError> {
+        let now = (self.services.clock)();
+        self.mark_referenced(segment_id)?;
+        self.record_event(
+            types::REF_EXPANDED,
+            json!({ "segment_id": segment_id.to_string() }),
+            now,
+        );
+        Ok(())
+    }
+
     fn append_expansion(
         &mut self,
         segment_id: Ulid,
         content: String,
         content_type: String,
     ) -> Result<ExpandOutcome, CtxmanError> {
-        let now = (self.services.clock)();
-        let current_turn = self.session.current_turn();
-
-        // Spec §3.4: Page Fault setzt last_referenced_turn des Ursprungssegments := current_turn
-        // (approximierte Liveness statt reiner Heuristik).
-        self.segment_mut(segment_id)?
-            .mark_referenced(current_turn)?;
-
-        self.record_event(
-            types::REF_EXPANDED,
-            json!({ "segment_id": segment_id.to_string() }),
-            now,
-        );
+        self.record_expansion(segment_id)?;
 
         // Spec §3.4 (SDK-Rolle): Ergebnis als kind=ref_expansion-Segment anhängen — sehr kurze
         // TTL (Spec §2.3), es kann erneut eingesammelt werden.
@@ -156,6 +193,31 @@ mod tests {
     use super::*;
     use crate::domain::PolicyConfig;
     use crate::CtxmanServices;
+
+    /// The host appends the page as the tool result, so the session must not.
+    #[test]
+    fn a_page_that_is_only_read_adds_no_segment() {
+        let mut session =
+            ContextSession::new(PolicyConfig::default_policy(), CtxmanServices::default());
+        let id = session
+            .append_segment(AppendRequest {
+                content: AppendContent::Blob {
+                    content: b"one two".to_vec(),
+                    content_type: "text/plain".into(),
+                    summary: None,
+                },
+                ..AppendRequest::inline("tool_result", Some(Role::User), "")
+            })
+            .unwrap();
+        let first = session.read_ref_page(id, 0, 4).unwrap();
+        assert_eq!((first.content.as_str(), first.next), ("one ", Some(4)));
+        let last = session.read_ref_page(id, 4, 100).unwrap();
+        assert_eq!((last.content.as_str(), last.next), ("two", None));
+        assert!(session.read_ref_page(id, 8, 100).is_err());
+        assert_eq!(session.segments().len(), 1);
+        let expanded = |e: &&crate::events::Event| e.event_type == types::REF_EXPANDED;
+        assert_eq!(session.events().iter().filter(expanded).count(), 2);
+    }
 
     #[test]
     fn expansion_pages_preserve_utf8_and_reject_bad_offsets_before_mutation() {

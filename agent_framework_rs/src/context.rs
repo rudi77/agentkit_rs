@@ -1240,29 +1240,29 @@ impl ManagedContext {
         (stats, budget)
     }
 
-    /// Expand a reference once and return soft errors (`ERROR: …`).
+    /// Reads an externalized segment and returns soft errors (`ERROR: …`). At most
+    /// 1 MiB; a notice then says where the text goes on. The caller adds the text
+    /// to the context.
     /// The registered tool uses smaller pages so it can also reveal the tail.
     pub fn expand(&self, segment_id: &str) -> String {
-        self.expand_at(segment_id, None)
+        self.expand_at(segment_id, 0, usize::MAX)
     }
 
-    fn expand_at(&self, segment_id: &str, offset: Option<usize>) -> String {
+    fn expand_at(&self, segment_id: &str, offset: usize, max_bytes: usize) -> String {
         let Ok(id) = segment_id.trim().parse::<ulid::Ulid>() else {
             return format!("ERROR: invalid segment_id: {segment_id}");
         };
         let mut s = self.session.lock().unwrap();
-        // A tool response must fit the agent's own truncation limit, including
-        // the cursor. Keep the public single-shot API's existing 1 MiB limit.
-        let result = match offset {
-            Some(start) => s.expand_ref_page(id, start, crate::memory::TRUNCATE_LIMIT - 128),
-            None => s.expand_ref(id).map(|out| (out, None)),
-        };
-        match result {
-            Ok((out, None)) => out.content,
-            Ok((out, Some(next))) => format!(
-                "{}\n[Continue with expand_context_ref(segment_id=\"{id}\", offset={next})]",
-                out.content
-            ),
+        // Only read: the agent appends the tool result. A segment of its own
+        // would give external content the authority of a user turn.
+        match s.read_ref_page(id, offset, max_bytes) {
+            Ok(page) => match page.next {
+                None => page.content,
+                Some(next) => format!(
+                    "{}\n[Continue with expand_context_ref(segment_id=\"{id}\", offset={next})]",
+                    page.content
+                ),
+            },
             Err(CtxmanError::RefGone { summary, .. }) => format!(
                 "ERROR: content no longer available (evicted or compacted). \
                  Remaining summary: {}",
@@ -1296,7 +1296,8 @@ impl ManagedContext {
                         None => return Ok("ERROR: offset must be a non-negative integer".into()),
                     },
                 };
-                Ok(me.expand_at(sid, Some(offset)))
+                // The page and the cursor have to fit the agent's own limit.
+                Ok(me.expand_at(sid, offset, crate::memory::TRUNCATE_LIMIT - 128))
             },
         );
     }
@@ -1695,6 +1696,37 @@ mod tests {
         assert!(first.len() <= crate::memory::TRUNCATE_LIMIT);
         args["offset"] = json!(prefix.len());
         assert_eq!(tools.call("expand_context_ref", args).unwrap(), "💡end");
+    }
+
+    /// The agent appends the result. External text must not come back a second
+    /// time, as a message of the user.
+    #[test]
+    fn an_expanded_reference_is_in_the_context_once() {
+        let ctx = ManagedContext::ephemeral(50_000, Arc::new(FakeLlm::new(vec![]))).unwrap();
+        let mut tools = ToolRegistry::new();
+        ctx.register_tool(&mut tools);
+        ctx.add_user("Read the page.");
+        let request = AppendRequest {
+            content: AppendContent::Blob {
+                content: b"PAGE text".to_vec(),
+                content_type: "text/plain".into(),
+                summary: Some("summary".into()),
+            },
+            ..AppendRequest::inline("ref", Some(Role::User), "")
+        };
+        let id = ctx.session.lock().unwrap().append_segment(request).unwrap();
+        let args = json!({"segment_id": id.to_string()});
+        let call = json!({"id": "c1", "function":
+            {"name": "expand_context_ref", "arguments": args.to_string()}});
+        ctx.add_assistant(None, &[call]);
+        let page = tools.call("expand_context_ref", args).unwrap();
+        ctx.add_tool_result("c1", "expand_context_ref", &page);
+
+        let messages = ctx.messages().unwrap();
+        let holds = |m: &&Value| m["content"].as_str().is_some_and(|t| t.contains("PAGE"));
+        let roles: Vec<&Value> = messages.iter().filter(holds).map(|m| &m["role"]).collect();
+        assert_eq!(roles, ["tool"], "{messages:?}");
+        assert_eq!(ctx.expand(&id.to_string()), "PAGE text");
     }
 
     fn temp_dir(name: &str) -> PathBuf {
