@@ -17,6 +17,7 @@
 //! Harness: max_steps, Retries, Fehlertoleranz, Compaction, kooperatives Abbrechen.
 
 mod bus_run;
+mod open_stream;
 mod pruefpflicht;
 mod verlauf;
 
@@ -34,6 +35,7 @@ use crate::skills::Skills;
 use crate::tools::{track_call, Carrier, ToolRegistry};
 use crate::LongTermMemory;
 pub(crate) use bus_run::BusRun;
+use open_stream::open_stream;
 use pruefpflicht::Pruefpflicht;
 use serde_json::{json, Value};
 use std::collections::hash_map::DefaultHasher;
@@ -1596,7 +1598,7 @@ impl Agent {
             let can_switch = !stream.started && stream.remaining.len() > 0;
             let versuch = self
                 .stream_with_retry(
-                    stream.model.as_ref(),
+                    &stream.model,
                     can_switch,
                     &messages,
                     &mut stream.sent,
@@ -1848,7 +1850,7 @@ impl Agent {
     /// the gate leaves it as it is.
     fn stream_with_retry<F: FnMut(AgentEvent)>(
         &self,
-        model: &dyn Llm,
+        model: &Arc<dyn Llm>,
         can_switch: bool,
         messages: &[Value],
         sent: &mut bool,
@@ -1921,7 +1923,7 @@ impl Agent {
                 }
             }
             *sent = true;
-            match model.stream(messages, tools) {
+            match open_stream(model, messages, tools, cancel) {
                 Ok(s) => return Ok(s),
                 // Ein 401 oder 400 ist beim nächsten Versuch dasselbe — warten
                 // verzögert nur die Fehlermeldung.

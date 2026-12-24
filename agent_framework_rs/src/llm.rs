@@ -10,6 +10,8 @@
 //! Das macht den Agent-Loop testbar (FakeLlm) und hält ihn vom HTTP-Code getrennt.
 
 use serde_json::Value;
+use std::cell::RefCell;
+use std::sync::atomic::AtomicBool;
 use std::sync::Arc;
 
 /// Ein fragmentierter Tool-Call aus einem Streaming-Delta (pro `index` zusammenzusetzen).
@@ -556,6 +558,26 @@ enum SseStep {
     },
 }
 
+thread_local! {
+    /// Set on the thread of a model call, see [`watch_caller`].
+    static CALLER_GONE: RefCell<Option<Arc<AtomicBool>>> = const { RefCell::new(None) };
+}
+
+/// The model call of this thread ends as soon as it can once `gone` is set:
+/// nobody waits for its answer any more.
+pub(crate) fn watch_caller(gone: Arc<AtomicBool>) {
+    CALLER_GONE.with(|flag| *flag.borrow_mut() = Some(gone));
+}
+
+#[cfg(feature = "openai")]
+fn caller_gone() -> bool {
+    CALLER_GONE.with(|flag| {
+        let flag = flag.borrow();
+        flag.as_ref()
+            .is_some_and(|gone| gone.load(std::sync::atomic::Ordering::SeqCst))
+    })
+}
+
 /// Die eine SSE-Schleife aller HTTP-Adapter: Zeilen lesen, `data:`-Payloads
 /// als `E` parsen, an `handle` geben, das Ende erkennen.
 ///
@@ -591,6 +613,8 @@ where
             return None;
         }
         let step = match lines.next() {
+            // Also ends a server that sends nothing but keep-alives.
+            Some(Ok(_)) if caller_gone() => return None,
             Some(Ok(line)) => {
                 let Some(payload) = line.strip_prefix("data:").map(str::trim) else {
                     continue;
@@ -678,9 +702,8 @@ mod openai {
     use std::time::Duration;
 
     /// Socket-Timeouts des HTTP-Agenten. Ohne sie hat ureq KEINE Lesegrenze: ein
-    /// Provider, der die Verbindung offen hält aber nichts mehr schickt, fror den
-    /// Agent-Loop unabbrechbar ein — `consume_stream` prüft den Stop-Knopf nur
-    /// ZWISCHEN Chunks, und ohne Chunk gibt es keinen Prüfpunkt.
+    /// Provider, der die Verbindung offen hält aber nichts mehr schickt, hielte den
+    /// Lauf für immer auf. A stop does not wait for them (`agent/open_stream.rs`).
     ///
     /// Die Grenze gilt je Lese-/Schreibvorgang, nicht für den ganzen Call: ein
     /// langer, aber aktiver Stream läuft weiter, nur die Stille wird begrenzt.
@@ -1186,6 +1209,8 @@ mod openai {
             let describe = |f: Failure| f.describe(explicit, hint_responses);
             let failure = match attempt(effort) {
                 Ok(ok) => return Ok(ok),
+                // No second request for a run that was stopped.
+                Err(f) if caller_gone() => return Err(describe(f)),
                 Err(f) => f,
             };
             let wants = failure.wants_responses();
