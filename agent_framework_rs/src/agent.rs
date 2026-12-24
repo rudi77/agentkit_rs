@@ -849,6 +849,10 @@ pub struct Agent {
     /// jeden zu tun ist (ACP: der Editor schließt die Verbindung). Der Kern
     /// ruft sie nie von sich aus auf.
     pub on_session_end: Option<SessionEndFn>,
+    /// For frontends that run the turns themselves (ACP): a turn whose agents
+    /// together report more tokens than this is stopped. The core does not
+    /// read it.
+    pub turn_token_limit: Option<u64>,
     /// The `user_prompt` and `stop` hooks of this agent's turns, run by
     /// [`crate::run_with_strategy`]. `None` = none; [`crate::build_coding_agent`]
     /// sets them when a hook file is loaded. Sub-agents, swarm members and
@@ -2553,6 +2557,7 @@ impl AgentBuilder {
             memory,
             turn_context: None,
             on_session_end: None,
+            turn_token_limit: None,
             hooks: None,
             run: self.run_handle.unwrap_or_default(),
             traced_messages: 0,

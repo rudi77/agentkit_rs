@@ -1122,6 +1122,12 @@ history.
 **Unanswered approvals.** A permission request without an answer is denied after five
 minutes. `agentkit acp --permission-timeout 1h` changes that (`90s`, `10m`, `1h`).
 
+**Token limit.** `--token-limit N` holds for each turn, as in the REPL. A turn over the limit
+ends with a message and the stop reason `max_tokens`; the next turn starts from zero.
+Carrying out an approved plan counts as a turn of its own. The options `--timeout`,
+`--trace` and `--usage-file` belong to a single run: `acp`, `mcp-serve` and `gateway`
+refuse them with exit code 3.
+
 ### agentkit auf einem anderen Rechner (ACP über TCP)
 
 Der Agent muss nicht auf dem Rechner des Editors laufen. Auf dem entfernten Rechner (Linux
