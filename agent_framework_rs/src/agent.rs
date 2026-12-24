@@ -485,14 +485,21 @@ fn retry_request<T>(backoff_ms: u64, send: impl FnMut() -> Result<T, String>) ->
 /// [`wiederholbar`] rightly refuses to retry it unchanged, but unlike a bad key
 /// it can be fixed by shrinking the history. Same string contract as
 /// [`wiederholbar`]: `llm.rs::describe_error` starts every status error with
-/// `"HTTP <code>"` and keeps the start of the response body. The markers are the
+/// `"HTTP <code>"` and keeps the start of the response body, and an error event
+/// after the 200 starts with "Fehler im Stream (" or "Anthropic-Fehler (". The markers are the
 /// ones the providers use: `context_length_exceeded` and "maximum context
 /// length" (OpenAI, Azure), "context window" and "prompt is too long"
 /// (Anthropic-style gateways). Anything else, including a foreign `Llm`
 /// implementation with its own wording, is not recognised and ends the run as
 /// before.
 fn ist_kontext_ueberlauf(error: &str) -> bool {
-    if !(error.starts_with("HTTP 400") || error.starts_with("HTTP 413")) {
+    let refusals = [
+        "HTTP 400",
+        "HTTP 413",
+        "Fehler im Stream (",
+        "Anthropic-Fehler (",
+    ];
+    if !refusals.iter().any(|start| error.starts_with(start)) {
         return false;
     }
     let error = error.to_lowercase();
@@ -1488,15 +1495,16 @@ impl Agent {
         let request_messages: &[Value] = ctx_messages.as_deref().unwrap_or(&self.memory.messages);
         let mut stream = StepStream::new(&self.llm);
         let mut antwort = self.modell_fragen(&mut stream, request_messages, cancel, on_event);
-        // The model refused the request as too big (HTTP 400): compact once,
+        // The model refused the request as too big: compact once,
         // ignoring the pause and the budget check, and ask again. Not with
         // ctxman: its GC owns the size of the history, and `request_messages`
-        // is then not `self.memory.messages`. Not after a mid-stream error
-        // (`Some(teiltext)`): that is no overflow reply. The compaction keeps
+        // is then not `self.memory.messages`. Not after the first text of
+        // an answer: the user has read it already. The compaction keeps
         // the results of the last step; if they are too big themselves, they
         // are shortened in a second try.
         for shorten in [false, true] {
-            let ueberlauf = matches!(&antwort, Err((e, None)) if ist_kontext_ueberlauf(e));
+            let ueberlauf = matches!(&antwort, Err((e, text))
+                if text.as_deref().unwrap_or("").is_empty() && ist_kontext_ueberlauf(e));
             if !ueberlauf || self.context_managed() || stopped(cancel) {
                 break;
             }
@@ -1625,6 +1633,8 @@ impl Agent {
                         && stream.disconnects < MAX_STREAM_ABRISSE
                         && !e.contains("refusal")
                         && !e.contains("content_filter")
+                        // Sent unchanged, it would be too big again.
+                        && !ist_kontext_ueberlauf(&e)
                         && warte_abbrechbar(
                             Duration::from_millis(
                                 self.retry_backoff_ms
