@@ -462,7 +462,7 @@ agentkit "Fasse zusammen" < bericht.txt > ergebnis.txt
 | `--check` | Ja/Nein-Prüfung: Exit 0 = Ja, 1 = Nein, Begründung auf stderr |
 | `--schema FILE` | Antwort als JSON nach JSON-Schema, sonst Wiederholung, am Ende Exit 4 |
 | `--each`, `-j N` | jede stdin-Zeile ein Auftrag (`{}` = die Zeile), N parallel, JSONL in Eingabe-Reihenfolge |
-| `--patch` | work on a copy, unified diff on stdout. If a changed binary or non-UTF-8 file is left out of the patch: partial patch on stdout, warning on stderr, exit code 1 |
+| `--patch` | work on a copy, unified diff on stdout. If a changed binary or non-UTF-8 file or a link is left out of the patch: partial patch on stdout, warning on stderr, exit code 1 |
 | `--format stream-json` | Print one JSON line per event with the trace fields plus `type`. A `result` record ends the stream. |
 | `--trace DIR` | Write an NDJSON trace with a manifest and outcome for each agent run. Traces can contain private paths, file contents and model output. |
 | `--cache DIR` | gleiches Ergebnis ohne neuen Modell-Aufruf (am besten mit `--tools none`; mit `--session` oder `--ctx` ohne Wirkung) |
@@ -529,7 +529,7 @@ Für zuverlässiges Verketten (`set -e` in Bash, `$LASTEXITCODE` in PowerShell):
 | `130` | mit `Ctrl-C` abgebrochen |
 
 Mit `--check` bedeutet `1` „Nein".
-With `--patch`, `1` also means the patch is incomplete: a changed binary or non-UTF-8 file was
+With `--patch`, `1` also means the patch is incomplete: a changed binary or non-UTF-8 file or a link was
 left out (partial patch on stdout, warning on stderr).
 
 Auf Unix beendet ein geschlossenes Pipe-Ende (`… | head`) den Prozess sauber (kein Absturz).
@@ -571,7 +571,7 @@ beendet die Optionen (danach ist alles wörtlicher Auftrag, auch wenn es mit `-`
 | `--check` | Ja/Nein-Prüfung als Exit-Code (0 = Ja, 1 = Nein), Begründung auf stderr |
 | `--schema FILE` | Antwort als JSON nach JSON-Schema |
 | `--each` / `-j N` | jede stdin-Zeile ein Auftrag, N parallel, JSONL auf stdout |
-| `--patch` | work on a copy, unified diff on stdout. If a changed binary or non-UTF-8 file is left out of the patch: partial patch on stdout, warning on stderr, exit code 1 |
+| `--patch` | work on a copy, unified diff on stdout. If a changed binary or non-UTF-8 file or a link is left out of the patch: partial patch on stdout, warning on stderr, exit code 1 |
 | `--cache DIR` | Ergebnis-Cache für gleiche Aufträge |
 | `--timeout DAUER` | Laufzeit-Obergrenze → sonst Exit 124 |
 | `-f, --file DATEI` | Datei mit Namen als Kontext (mehrfach möglich) |
@@ -2388,7 +2388,7 @@ Standard-Dateikodierung UTF-8, und `-Form` (Multipart-Upload) ist verfügbar.
 | Code | Bedeutung |
 |---|---|
 | 0 | Erfolg |
-| 1 | Laufzeitfehler; with `--patch` also: patch incomplete (binary or non-UTF-8 change omitted) |
+| 1 | Laufzeitfehler; with `--patch` also: patch incomplete (binary, non-UTF-8 or link change omitted) |
 | 2 | API/Netz (Modell unerreichbar, Rate-Limit, Auth) |
 | 3 | Context too large, prompt invalid, or no provider set up for a headless run |
 | 4 | `--format json`/`--schema` nicht erzeugbar |
