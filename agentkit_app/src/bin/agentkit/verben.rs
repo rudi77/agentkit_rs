@@ -964,6 +964,7 @@ fn check_agent_options(rest: &[String]) -> Result<(), String> {
         }
     }
     let args = super::args::Args::parse_with(rest, None);
+    super::server::check_single_run_options(&args)?;
     if args.yes {
         return Err(
             "-y / --mode auto is not allowed: commands need an approval in the chat".into(),

@@ -841,6 +841,10 @@ fn run_prompt(
         let (wire, sid) = (wire.clone(), sid.to_string());
         std::thread::spawn(move || forward_events(events, &wire, &sid))
     };
+    let tokens = agent.turn_token_limit.map(|limit| {
+        let (events, cancel) = (bus.subscribe(), cancel.clone());
+        std::thread::spawn(move || stop_over_limit(events, limit, &cancel))
+    });
     let result = catch_unwind(AssertUnwindSafe(|| {
         run_user_turn(
             agent,
@@ -859,20 +863,32 @@ fn run_prompt(
     }
     drop(bus);
     let letzter_fehler = forward.join().unwrap_or_default();
+    let used = tokens.and_then(|t| t.join().unwrap_or_default());
+    let say = |text: String| {
+        wire.notify(
+            "session/update",
+            json!({
+                "sessionId": sid,
+                "update": {"sessionUpdate": "agent_message_chunk",
+                           "content": {"type": "text", "text": text}}
+            }),
+        );
+    };
     let final_ = match result.unwrap_or_else(|panic| resume_unwind(panic)) {
         Ok(answer) => answer,
         Err(reason) => {
-            wire.notify(
-                "session/update",
-                json!({
-                    "sessionId": sid,
-                    "update": {"sessionUpdate": "agent_message_chunk",
-                               "content": {"type": "text", "text": reason}}
-                }),
-            );
+            say(reason);
             return Ok(("cancelled", crate::agent::ABGEBROCHEN.into()));
         }
     };
+    // Also if the answer was complete before the stop took effect.
+    if let Some(used) = used {
+        let limit = agent.turn_token_limit.unwrap_or_default();
+        say(format!(
+            "\n\nToken limit: this turn used {used} tokens, the limit is {limit}."
+        ));
+        return Ok(("max_tokens", final_));
+    }
     let stop = match final_.as_str() {
         "(abgebrochen)" => "cancelled",
         "(max_steps erreicht)" => "max_turn_requests",
@@ -883,6 +899,27 @@ fn run_prompt(
         _ => "end_turn",
     };
     Ok((stop, final_))
+}
+
+/// Presses stop once the agents of a turn together report more than `limit`
+/// tokens. Returns their number at the end of the turn, or `None` if the turn
+/// stayed within the limit or somebody else had pressed stop before.
+fn stop_over_limit(events: Receiver<AgentEvent>, limit: u64, cancel: &Cancel) -> Option<u64> {
+    let mut used = 0;
+    let mut stopped_here = false;
+    for event in events {
+        if let EventData::TokenUsage(usage) = &event.data {
+            let before = used;
+            used += usage.total();
+            if before <= limit && used > limit {
+                stopped_here = !cancel.swap(true, Ordering::SeqCst);
+            }
+        }
+        if event.etype == DONE && event.source.is_empty() {
+            break;
+        }
+    }
+    stopped_here.then_some(used)
 }
 
 /// Übersetzt den Ereignisstrom bis zum Root-DONE. Gibt den letzten harten

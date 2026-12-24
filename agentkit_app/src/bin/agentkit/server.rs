@@ -30,6 +30,30 @@ fn reject_image_flag(args: &super::Args) {
     }
 }
 
+/// These options belong to a single run. A server has to refuse them: it would
+/// run without the limit or the file the user has asked for.
+pub(super) fn check_single_run_options(args: &super::Args) -> Result<(), String> {
+    let name = if args.timeout.is_some() {
+        "--timeout (or \"timeout\" in a profile)"
+    } else if args.trace.is_some() {
+        "--trace"
+    } else if args.usage_file.is_some() {
+        "--usage-file"
+    } else {
+        return Ok(());
+    };
+    Err(format!(
+        "{name} has no effect on a server (acp, mcp-serve, gateway). A limit for each \
+         task is --token-limit."
+    ))
+}
+
+fn reject_single_run_options(args: &super::Args) {
+    if let Err(e) = check_single_run_options(args) {
+        exit_usage_error(&e);
+    }
+}
+
 /// Direct tool access and publication of skill text are separate opt-ins.
 pub(super) fn run_mcp_serve(
     rest: &[String],
@@ -48,6 +72,7 @@ pub(super) fn run_mcp_serve(
     let publish = take_flag("--expose-skills");
     let mut args = start::args_aus_argv(&rest, command, |_| ());
     reject_image_flag(&args);
+    reject_single_run_options(&args);
     // Installed skills belong to the delegated agent. Only explicitly
     // selected roots may be read directly by a client.
     let skills = publish.then(|| {
@@ -209,6 +234,7 @@ pub(super) fn run_acp(rest: &[String], command: Option<&serde_json::Value>) -> s
 
     let mut args = start::args_aus_argv(&rest, command, |_| ());
     reject_image_flag(&args);
+    reject_single_run_options(&args);
     start::resolve_swarm(&mut args);
     // Erst prüfen, dann bauen: ein Server ohne Wurzel oder Port soll nicht
     // erst MCP-Server starten.
@@ -267,6 +293,7 @@ pub(super) fn run_acp(rest: &[String], command: Option<&serde_json::Value>) -> s
                 // overwritten by an empty history.
                 restore_history(&mut agent, path)?;
             }
+            agent.turn_token_limit = sitzung.token_limit;
             // Each editor session is a session of its own, in its directory.
             let session_hooks = agentkit::WorkspaceHooks::start_session(&sitzung.workspace)
                 .map_err(|e| format!("Could not start hook session: {e}"))?;

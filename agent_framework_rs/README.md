@@ -819,6 +819,7 @@ sonst:
   writes it after each turn and offers `session/load`. The executable puts it among the
   session files of the project, so ctxman state and graph scope resume with it as in the
   REPL. `ServerOptions::permission_timeout` replaces the five minutes for an approval.
+  `Agent::turn_token_limit` stops a turn that uses more tokens (stop reason `max_tokens`).
 - **Declared tool effects** (`ToolEffect`, `ToolRegistry::declare` in `src/tools.rs`, Rust only).
   `dry_run_blocking` uses each tool's declared effect and falls back to its name
   (`is_likely_destructive`) only when no effect is declared. This lets `update_plan`
