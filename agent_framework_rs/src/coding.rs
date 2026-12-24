@@ -2860,7 +2860,7 @@ Verhalten herstellt."
 /// Leerer Text (z. B. gescanntes Bild-PDF ohne Text-Ebene) ⇒ Hinweistext statt Fehler.
 #[cfg(feature = "pdf")]
 pub fn extract_pdf_text(path: &Path) -> Result<String, String> {
-    match pdf_extract::extract_text(path) {
+    match catch_pdf_panic(|| pdf_extract::extract_text(path).map_err(|e| e.to_string())) {
         Ok(text) => {
             let trimmed = text.trim();
             if trimmed.is_empty() {
@@ -2877,17 +2877,35 @@ pub fn extract_pdf_text(path: &Path) -> Result<String, String> {
     }
 }
 
+/// `pdf_extract` panics on what it does not support, like an unknown encoding or
+/// a missing font. For the caller that is an unreadable file like any other.
+#[cfg(feature = "pdf")]
+fn catch_pdf_panic<T>(read: impl FnOnce() -> Result<T, String>) -> Result<T, String> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(read)).unwrap_or_else(|panic| {
+        let reason = panic
+            .downcast_ref::<String>()
+            .map(String::as_str)
+            .or_else(|| panic.downcast_ref::<&str>().copied())
+            .unwrap_or("unknown reason");
+        Err(format!("damaged or not supported ({reason})"))
+    })
+}
+
 /// Die Abschnitte eines PDFs (siehe [`crate::documents::split_pdf_lines`]).
 /// Ein PDF ohne Text-Ebene ist ein Fehler, kein leeres Dokument.
 #[cfg(feature = "pdf")]
 fn pdf_sections(path: &Path) -> Result<Vec<crate::documents::Section>, String> {
-    let fehler = |e: &dyn std::fmt::Display| format!("PDF konnte nicht gelesen werden: {e}");
-    let mut doc = pdf_extract::Document::load(path).map_err(|e| fehler(&e))?;
-    if doc.is_encrypted() {
-        doc.decrypt("").map_err(|e| fehler(&e))?;
-    }
-    let mut zeilen = PdfLines::default();
-    pdf_extract::output_doc(&doc, &mut zeilen).map_err(|e| fehler(&e))?;
+    let read = || {
+        let mut doc = pdf_extract::Document::load(path).map_err(|e| e.to_string())?;
+        if doc.is_encrypted() {
+            doc.decrypt("").map_err(|e| e.to_string())?;
+        }
+        let mut zeilen = PdfLines::default();
+        pdf_extract::output_doc(&doc, &mut zeilen).map_err(|e| e.to_string())?;
+        Ok(zeilen)
+    };
+    let zeilen =
+        catch_pdf_panic(read).map_err(|e| format!("PDF konnte nicht gelesen werden: {e}"))?;
     let sections = crate::documents::split_pdf_lines(&zeilen.lines);
     if sections.is_empty() {
         return Err(

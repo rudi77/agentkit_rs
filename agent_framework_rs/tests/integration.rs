@@ -10278,3 +10278,58 @@ fn doc_ingest_refuses_text_that_is_not_utf8() {
     assert!(!dir.join("notes").exists());
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// A PDF that the library panics on is an error of the tool, not of the agent.
+#[cfg(feature = "pdf")]
+#[test]
+fn an_unsupported_pdf_is_a_soft_error() {
+    // Each time one page with one defect.
+    let pdf = |media_box: &str, encoding: &str, content: &str| {
+        let objects = [
+            "<</Type/Catalog/Pages 2 0 R>>".to_string(),
+            "<</Type/Pages/Kids[3 0 R]/Count 1>>".to_string(),
+            format!(
+                "<</Type/Page/Parent 2 0 R{media_box}/Contents 4 0 R\
+                 /Resources<</Font<</F1 5 0 R>>>>>>"
+            ),
+            format!("<</Length {}>>stream\n{content}\nendstream", content.len()),
+            format!("<</Type/Font/Subtype/Type1/BaseFont/Helvetica/Encoding/{encoding}>>"),
+        ];
+        let mut file = "%PDF-1.4\n".to_string();
+        let mut table = "0000000000 65535 f \n".to_string();
+        for (i, object) in objects.iter().enumerate() {
+            table += &format!("{:010} 00000 n \n", file.len());
+            file += &format!("{} 0 obj\n{object}\nendobj\n", i + 1);
+        }
+        let start = file.len();
+        file + &format!(
+            "xref\n0 6\n{table}trailer<</Size 6/Root 1 0 R>>\nstartxref\n{start}\n%%EOF\n"
+        )
+    };
+    let dir = std::env::temp_dir().join(format!("agentkit_bad_pdf_{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    std::fs::create_dir_all(&dir).unwrap();
+    let tools = CodingTools::new(dir.to_str().unwrap(), false);
+    let page = "/MediaBox[0 0 200 200]";
+    let text = "BT /F1 12 Tf (Hi) Tj ET";
+    std::fs::write(dir.join("good.pdf"), pdf(page, "WinAnsiEncoding", text)).unwrap();
+    assert_eq!(tools.read_pdf("good.pdf").unwrap(), "Hi");
+    for (name, content) in [
+        ("encoding", pdf(page, "Foo", text)),
+        (
+            "font",
+            pdf(page, "WinAnsiEncoding", "BT /F2 12 Tf (Hi) Tj ET"),
+        ),
+        ("box", pdf("", "WinAnsiEncoding", text)),
+        ("no_font", pdf(page, "WinAnsiEncoding", "BT (Hi) Tj ET")),
+    ] {
+        let file = format!("{name}.pdf");
+        std::fs::write(dir.join(&file), content).unwrap();
+        for result in [tools.read_pdf(&file), tools.doc_ingest(&file, None)] {
+            let result = result.unwrap();
+            assert!(result.starts_with("ERROR: PDF"), "{name}: {result}");
+            assert!(result.contains("not supported"), "{name}: {result}");
+        }
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
