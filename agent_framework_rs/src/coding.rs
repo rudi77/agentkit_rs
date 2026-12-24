@@ -3266,7 +3266,8 @@ const GIT_CONFIG_FILE_VARS: &[&str] = &["GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_
 /// Git for Windows). Without them Git uses the default place below the home
 /// directory. `HOME` is not one of them: a workspace that is or contains the
 /// home directory is legitimate, and without it the user's `safe.directory`
-/// would be gone.
+/// would be gone. A configuration these variables move into such a workspace is
+/// not read.
 const GIT_CONFIG_DIR_VARS: &[&str] = &["XDG_CONFIG_HOME", "APPDATA"];
 
 /// Does the content of `workspace` (canonical) decide what is in `dir`? True for

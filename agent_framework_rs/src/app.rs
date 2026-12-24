@@ -54,6 +54,9 @@ const SHELL_HINT: &str = "\n\nrun_shell nutzt bash.";
 ///   a command may start: such a configuration can name programs, and the tools
 ///   trust it more than the files of a project.
 ///
+/// The list holds the known variables of common tools; it cannot be complete
+/// for every tool a command may start.
+///
 /// The sandbox switches are refused by value, see [`parse_dotenv`].
 const DOTENV_GESPERRT: &[&str] = &[
     "AGENTKIT_HOOKS",
@@ -97,6 +100,18 @@ const DOTENV_GESPERRT: &[&str] = &[
     "JAVA_TOOL_OPTIONS",
     "_JAVA_OPTIONS",
     "JDK_JAVA_OPTIONS",
+    "GH_PAGER",
+    "GH_EDITOR",
+    "GH_BROWSER",
+    "MANPAGER",
+    "LESSOPEN",
+    "LESSCLOSE",
+    "NPM_CONFIG_SCRIPT_SHELL",
+    "GOFLAGS",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
     // Home and per-user directories; the `XDG_*` ones are in the prefixes.
     "HOMEDRIVE",
     "HOMEPATH",
@@ -168,8 +183,11 @@ const DOTENV_GESPERRT: &[&str] = &[
 
 /// Präfixe mit derselben Wirkung: der macOS-Loader (`DYLD_INSERT_LIBRARIES` …)
 /// und git-Konfiguration aus der Umgebung (`GIT_CONFIG_COUNT`/`_KEY_n`/`_GLOBAL`).
-/// `XDG_` holds the base directories for configuration, data and caches.
-const DOTENV_GESPERRTE_PRAEFIXE: &[&str] = &["DYLD_", "GIT_CONFIG", "XDG_"];
+/// `XDG_` holds the base directories for configuration, data and caches,
+/// `BASH_FUNC_` functions that bash defines at start, and `GIT_TRACE` files that
+/// git writes to, also from the tools that run without approval.
+const DOTENV_GESPERRTE_PRAEFIXE: &[&str] =
+    &["DYLD_", "GIT_CONFIG", "GIT_TRACE", "XDG_", "BASH_FUNC_"];
 
 fn dotenv_gesperrt(name: &str) -> bool {
     // Windows unterscheidet bei Variablennamen keine Groß-/Kleinschreibung.
@@ -1745,7 +1763,8 @@ mod tests {
         );
     }
 
-    /// A project's `.env` cannot name a program that a tool starts.
+    /// A project's `.env` cannot name a program that a tool starts, define a
+    /// shell function or let git write a trace file.
     #[test]
     fn dotenv_cannot_name_a_program() {
         for name in [
@@ -1762,6 +1781,21 @@ mod tests {
             "JAVA_TOOL_OPTIONS",
             "_JAVA_OPTIONS",
             "JDK_JAVA_OPTIONS",
+            "GH_PAGER",
+            "GH_EDITOR",
+            "GH_BROWSER",
+            "MANPAGER",
+            "LESSOPEN",
+            "LESSCLOSE",
+            "NPM_CONFIG_SCRIPT_SHELL",
+            "GOFLAGS",
+            "RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "CARGO_BUILD_RUSTC_WRAPPER",
+            "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+            "BASH_FUNC_ls%%",
+            "GIT_TRACE",
+            "GIT_TRACE2_EVENT",
         ] {
             let (set, refused) = parse_dotenv(&format!("{name}=tool\n"));
             assert!(set.is_empty(), "{name}");
@@ -1860,7 +1894,7 @@ mod tests {
             "NPM_CONFIG_REGISTRY",
             "PIP_INDEX_URL",
             "CARGO_TARGET_DIR",
-            "GOFLAGS",
+            "GOPROXY",
             "DOCKER_HOST",
             "COMPOSE_FILE",
             "AWS_PROFILE",
