@@ -1734,7 +1734,8 @@ der Rust-Port aus [`../ctxman_rs`](../ctxman_rs) das Kontext-Management
   aktivieren es); ohne Feature bleibt es ehrlich bei `heuristic`.
 - **Separates Compaction-LLM (`--ctx-compaction-model NAME`):** Summarization und
   Fact-Extraction laufen über ein eigenes (günstiges) Modell — bei Azure der
-  Deployment-Name, sonst der OpenAI-Modellname, aus derselben Provider-Umgebung.
+  Deployment-Name, sonst der OpenAI- bzw. Anthropic-Modellname, aus derselben
+  Provider-Umgebung. A provider named with `--provider` also gets the compaction.
   Ohne das Flag übernimmt das Agent-LLM, und `compaction.model` in der Policy
   trägt dessen echtes Label (die irreführenden Beispielwerte der Spec-Vorlage —
   `"claude"`-Tokenizer, `"claude-haiku"`-Modell — werden nicht mehr geschrieben).

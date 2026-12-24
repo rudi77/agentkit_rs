@@ -1194,9 +1194,11 @@ pub fn compaction_llm_from_env(name: &str) -> Result<Arc<dyn Llm>, String> {
     compaction_llm_with(name, |k| std::env::var(k).ok())
 }
 
-/// Wie [`compaction_llm_from_env`], aber mit dem Anbieter des Agent-LLM:
-/// bei `openai/responses` spricht auch die Kompaktierung fest die Responses
-/// API über den OpenAI-Pfad (ohne Tools bliebe `auto` sonst bei Chat).
+/// Like [`compaction_llm_from_env`], but with the provider of the agent. One
+/// named for the run is the only one asked, also when others are set up; an
+/// error if it is not set up itself, and always for `demo`. `auto` keeps the order Azure, OpenAI,
+/// Anthropic. With `openai/responses` the compaction uses the Responses API too
+/// (without tools `auto` would stay with chat).
 #[cfg(all(feature = "ctxman", feature = "openai"))]
 pub fn compaction_llm_for_provider(name: &str, provider: &str) -> Result<Arc<dyn Llm>, String> {
     compaction_llm_with_provider(name, provider, |k| std::env::var(k).ok())
@@ -1247,16 +1249,25 @@ fn compaction_llm_with_provider(
     // Erst in den OpenAI-/Azure-Zweigen gelesen: ein ungültiger Wert soll
     // eine reine Anthropic-Kompaktierung nicht verhindern.
     let wire = || crate::WireApi::from_setting(&env("OPENAI_WIRE_API").unwrap_or_default());
-    if let (Some(endpoint), Some(key)) = (get("AZURE_OPENAI_ENDPOINT"), get("AZURE_OPENAI_API_KEY"))
-    {
+    // The history goes only to the provider chosen for this run, and nowhere in
+    // a run without a model.
+    if provider == "demo" {
+        return Err("the demo model works offline".into());
+    }
+    let asked = |p: &str| provider == p || !crate::demo::NAMED_PROVIDERS.contains(&provider);
+    if let (true, Some(endpoint), Some(key)) = (
+        asked("azure"),
+        get("AZURE_OPENAI_ENDPOINT"),
+        get("AZURE_OPENAI_API_KEY"),
+    ) {
         let version = get("AZURE_OPENAI_API_VERSION").unwrap_or_else(|| "2024-10-21".to_string());
         let llm = crate::OpenAiLlm::azure(&endpoint, &key, name, &version);
         return Ok(Arc::new(llm.with_wire_api(wire()?)?));
     }
-    if let Some(llm) = openai() {
+    if let Some(llm) = openai().filter(|_| asked("openai")) {
         return Ok(Arc::new(llm.with_wire_api(wire()?)?));
     }
-    if let Some(key) = get("ANTHROPIC_API_KEY") {
+    if let Some(key) = get("ANTHROPIC_API_KEY").filter(|_| asked("anthropic")) {
         let mut llm = crate::AnthropicLlm::new(&key, name);
         if let Some(base) = get("ANTHROPIC_BASE_URL") {
             llm = llm.with_base_url(&base);
@@ -1703,6 +1714,46 @@ mod tests {
             _ => None,
         };
         assert!(compaction_llm_with_provider("m", "openai/responses", env).is_err());
+    }
+
+    /// A provider named for the run also gets the compaction, whatever else is
+    /// set up (issue #572); only `auto` goes through the fixed order.
+    #[cfg(all(feature = "ctxman", feature = "openai"))]
+    #[test]
+    fn compaction_stays_with_the_named_provider() {
+        use crate::llm::test_server::serve;
+        for (provider, expected) in [
+            ("auto", "/v1/AZURE/openai/deployments/m/chat/completions"),
+            ("azure", "/v1/AZURE/openai/deployments/m/chat/completions"),
+            ("openai", "/v1/OPENAI/chat/completions"),
+            ("anthropic", "/v1/ANTHROPIC/v1/messages"),
+        ] {
+            let reply = serde_json::json!({
+                "choices": [{"message": {"content": "short"}}],
+                "content": [{"type": "text", "text": "short"}],
+            });
+            let (root, server) = serve(vec![(200, "application/json", reply.to_string())]);
+            let env = |k: &str| match k {
+                "AZURE_OPENAI_ENDPOINT" => Some(format!("{root}/AZURE")),
+                "OPENAI_BASE_URL" => Some(format!("{root}/OPENAI")),
+                "ANTHROPIC_BASE_URL" => Some(format!("{root}/ANTHROPIC")),
+                "AZURE_OPENAI_API_KEY" | "OPENAI_API_KEY" | "ANTHROPIC_API_KEY" => Some("k".into()),
+                _ => None,
+            };
+            let llm = compaction_llm_with_provider("m", provider, env).unwrap();
+            let ask = [serde_json::json!({"role": "user", "content": "x"})];
+            llm.complete(&ask, None).unwrap();
+            let (path, _) = &server.join().unwrap()[0];
+            assert!(path.starts_with(expected), "{provider}: {path}");
+        }
+
+        // Not set up: an error instead of another provider.
+        let only_openai = |k: &str| (k == "OPENAI_API_KEY").then(|| "k".to_string());
+        for provider in ["azure", "anthropic"] {
+            assert!(compaction_llm_with_provider("m", provider, only_openai).is_err());
+        }
+        assert!(compaction_llm_with_provider("m", "auto", only_openai).is_ok());
+        assert!(compaction_llm_with_provider("m", "demo", only_openai).is_err());
     }
 
     /// Ein ungültiges `OPENAI_WIRE_API` stört eine reine Anthropic-

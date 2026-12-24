@@ -116,3 +116,23 @@ fn a_reset_conversation_stays_reset() {
     assert_eq!(ask(&dir, &["--session", "s.json", "two"]), ["two"]);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// The demo works offline, also when a compaction model is named and a real
+/// provider is set up.
+#[test]
+fn the_demo_has_no_compaction_model() {
+    let dir = setup("session_context_demo", "{}");
+    let args = ["--ctx", "state", "--ctx-compaction-model", "small", "-p"];
+    for demo in [&["--demo"][..], &["--provider", "demo"]] {
+        let all = [demo, &args, &["hello"]].concat();
+        let out = command(&dir, Some("http://127.0.0.1:9/v1"), &all)
+            .output()
+            .unwrap();
+        assert!(
+            stderr(&out).contains("--ctx-compaction-model small: the demo model works offline"),
+            "{}",
+            stderr(&out)
+        );
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
