@@ -169,6 +169,8 @@ Subjekt und Prädikat, anderes Objekt) werden **nicht überschrieben**, sondern 
 als Evidenz lesbar.
 
 Der Datensatz behält dabei seine ID — die Evidenz-Verknüpfung bleibt dieselbe.
+An entity that the target already knows by name is not moved: the claim then refers to
+the known one, so that a contradiction with what another session found is noticed.
 If the target already holds the same statement, for example from an earlier session,
 no second copy appears: the known claim gets the sources and the new confirmation, and
 the provisional one becomes `superseded`.

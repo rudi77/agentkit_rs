@@ -567,6 +567,8 @@ fn record_episode(
 /// Promotion: ein vorläufiger Claim wird ins Ziel verschoben und dort bestätigt.
 ///
 /// Der Datensatz behält seine ID — die Evidenz-Verknüpfung bleibt dieselbe.
+/// An endpoint that the target already knows by name is not moved; the claim
+/// then refers to the known entity.
 /// If the target already has the same statement, that one gets the sources and
 /// the confirmation, and the provisional claim is superseded by it.
 ///
@@ -624,12 +626,28 @@ fn promote_claim(
     }
 
     let mut ops = Vec::new();
+    let provisional = (**claim).clone();
+    let mut claim = provisional.clone();
+    let in_target = GraphView::new(vec![target.clone()]);
 
     // Beide Endpunkte müssen mitwandern, sonst zeigte ein kanonischer Claim auf
     // Entities, die mit dem Working-Scope verschwinden.
-    for endpoint in [&claim.subject, &claim.object] {
+    for endpoint in [&mut claim.subject, &mut claim.object] {
         if let Some(entity) = index.entity(endpoint) {
             if entity.layer != target.layer || entity.scope != target.scope {
+                // Another session may have brought the same entity there. With two
+                // of them, a contradiction between their claims would go unnoticed.
+                let known = index
+                    .by_alias(&entity.canonical_name, &in_target)
+                    .into_iter()
+                    .next()
+                    .filter(|known| {
+                        name_marks(&known.canonical_name) == name_marks(&entity.canonical_name)
+                    });
+                if let Some(known) = known {
+                    *endpoint = known.id.clone();
+                    continue;
+                }
                 let mut moved = (**entity).clone();
                 // Woher sie kam, bevor sie mitwanderte — siehe
                 // `GraphEntity::promoted_from`. Nur beim ERSTEN Umzug setzen:
@@ -670,7 +688,7 @@ fn promote_claim(
                 known.promoted_from_status = Some(known.status);
                 known.status = ClaimStatus::Confirmed;
             }
-            let mut merged = (**claim).clone();
+            let mut merged = provisional;
             merged.status = ClaimStatus::Superseded;
             merged.superseded_by = Some(known.id.clone());
             merged.updated_revision = revision;
@@ -679,7 +697,7 @@ fn promote_claim(
             known
         }
         None => {
-            let mut promoted = (**claim).clone();
+            let mut promoted = claim;
             // Die Spur der Promotion gehört an den DATENSATZ, nicht ins Journal: die
             // Kompaktierung schreibt nur den aktuellen Stand (`GraphIndex::to_ops`),
             // die Working-Zeile ist danach fort. Herkunfts-Scope und vorheriger Status

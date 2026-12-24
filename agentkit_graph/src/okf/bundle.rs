@@ -694,6 +694,19 @@ pub fn commit(
     let layout_old = Layout::with_reserved(previous, &reserved);
     let layout_next = Layout::with_reserved(next, &reserved);
     let (mut touched_entities, touched_episodes) = touched_ids(ops);
+    // A claim lies in the document of its subject. If the subject changes, the
+    // old document (key) loses the claim, but only after the new ones have it.
+    let mut losing: HashMap<EntityId, Vec<&EntityId>> = HashMap::new();
+    for op in ops {
+        let GraphOp::Claim(c) = op else { continue };
+        if let Some(old) = previous.claim(&c.id).filter(|old| old.subject != c.subject) {
+            losing
+                .entry(old.subject.clone())
+                .or_default()
+                .push(&c.subject);
+        }
+    }
+    touched_entities.extend(losing.keys().cloned());
 
     // 0. Entities, deren PFAD sich durch diese Mutation ändert, ohne dass sie
     //    selbst in `ops` stehen, gehören mit zum Schreibsatz. Der Slug geht an
@@ -772,25 +785,32 @@ pub fn commit(
         .collect();
     let mut first: Vec<&EntityId> = touched_entities
         .iter()
-        .filter(|id| !claim_subjects.contains(id.as_str()) && !displaced.contains(id))
+        .filter(|id| !claim_subjects.contains(id.as_str()))
+        .filter(|id| !displaced.contains(id) && !losing.contains_key(*id))
         .collect();
     first.sort_by_key(|id| id_order(id));
     let mut second: Vec<&EntityId> = touched_entities
         .iter()
-        .filter(|id| claim_subjects.contains(id.as_str()) && !displaced.contains(id))
+        .filter(|id| claim_subjects.contains(id.as_str()))
+        .filter(|id| !displaced.contains(id) && !losing.contains_key(*id))
         .collect();
     second.sort_by_key(|id| id_order(id));
+    let mut last: Vec<&EntityId> = losing.keys().filter(|id| !displaced.contains(id)).collect();
+    last.sort_by_key(|id| id_order(id));
     // Ein Dokument wird erst geschrieben, wenn an seinem Zielpfad nicht mehr
     // das (noch nicht umgezogene) Dokument einer anderen Entity liegt — sonst
     // gäbe es zwischen zwei Schreibvorgängen einen Moment, in dem ein
     // Datensatz in KEINER Datei steht. Bleibt kein Kandidat übrig (zyklischer
     // Tausch), wird der Rest geschrieben: der Endzustand stimmt trotzdem.
-    let mut pending: Vec<&EntityId> = first.into_iter().chain(second).collect();
+    let mut pending: Vec<&EntityId> = first.into_iter().chain(second).chain(last).collect();
     while !pending.is_empty() {
         let blockiert = |id: &EntityId| {
             let ziel = layout_next.entity_path(id);
+            let new_homes = losing.get(id);
             pending.iter().any(|other| {
-                *other != id && ziel.is_some() && layout_disk.entity_path(other) == ziel
+                let in_the_way = ziel.is_some() && layout_disk.entity_path(other) == ziel;
+                let new_home = new_homes.is_some_and(|homes| homes.contains(other));
+                *other != id && (in_the_way || new_home)
             })
         };
         let (wartend, bereit): (Vec<&EntityId>, Vec<&EntityId>) =
