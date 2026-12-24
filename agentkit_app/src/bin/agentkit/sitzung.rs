@@ -98,9 +98,15 @@ pub(super) fn load_session(agent: &mut Agent, path: &str) {
 
 /// [`load_session`] without its messages. `false` = the file is missing or
 /// holds no history.
+///
+/// An existing file without messages still counts for the managed context,
+/// which must not go on with an older conversation. A missing one does not: an
+/// explicit `--ctx DIR` is resumed without it, and the default state of a
+/// deleted session is gone already (`attach_ctx`).
 pub(super) fn restore_history(agent: &mut Agent, path: &str) -> Result<bool, String> {
     let mut loaded = ShortTermMemory::load(path)?;
-    if loaded.messages.is_empty() {
+    let empty = loaded.messages.is_empty();
+    if empty && !std::path::Path::new(path).exists() {
         return Ok(false);
     }
     // A file without a system prompt (such as an export shortened by hand)
@@ -114,7 +120,7 @@ pub(super) fn restore_history(agent: &mut Agent, path: &str) -> Result<bool, Str
     // Not `agent.memory = …`: a new managed context needs the history too, or
     // the model starts from nothing (see Agent::adopt_history).
     agent.adopt_history(loaded);
-    Ok(true)
+    Ok(!empty)
 }
 
 /// Speichert den Verlauf des Agenten in die `--session`-Datei (Warnung statt Abbruch).

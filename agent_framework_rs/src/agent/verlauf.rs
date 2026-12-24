@@ -16,7 +16,7 @@
 #[cfg(feature = "ctxman")]
 use crate::context::{ManagedContext, RenderError};
 use crate::llm::{Llm, ModelUsage};
-use crate::memory::{ShortTermMemory, ABGEBROCHEN_ERGEBNIS};
+use crate::memory::{is_system_prompt, ShortTermMemory, ABGEBROCHEN_ERGEBNIS};
 use crate::tools::CarrierId;
 use serde_json::{json, Value};
 
@@ -158,6 +158,7 @@ impl Verlauf<'_> {
     pub(super) fn speichern(&self) -> Result<(), String> {
         #[cfg(feature = "ctxman")]
         if let Some(ctx) = self.context {
+            ctx.mirrors(&self.memory.messages);
             return ctx.save();
         }
         Ok(())
@@ -169,7 +170,7 @@ impl Verlauf<'_> {
             .memory
             .messages
             .iter()
-            .find(|m| m["role"] == "system")
+            .find(|m| is_system_prompt(m))
             .and_then(|m| m["content"].as_str())
             .map(str::to_string);
         *self.memory = ShortTermMemory::new(system.as_deref());

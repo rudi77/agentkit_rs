@@ -1174,6 +1174,16 @@ fn attach_ctx(
         CtxZiel::Verzeichnis { dir, ausdruecklich } => (dir, ausdruecklich),
     };
     let dir = dir.as_str();
+    // The state next to a session belongs to its file: without the file (deleted,
+    // or never written) this is a new conversation. An explicit `--ctx DIR` is a
+    // session of its own and goes on.
+    let session = args.session.as_deref().map(Path::new);
+    if !ausdruecklich && session.is_some_and(|file| matches!(file.try_exists(), Ok(false))) {
+        if let Err(e) = agentkit::ManagedContext::discard_snapshot(Path::new(dir)) {
+            eprintln!("[WARN] --ctx: {dir}: {e}");
+            return;
+        }
+    }
     let mut cfg = agentkit::ManagedContextConfig::new(dir);
     cfg.budget_tokens = args.ctx_budget;
     // Policy-Overlay: eine kaputte Datei aktiviert ctxman NICHT halbherzig mit

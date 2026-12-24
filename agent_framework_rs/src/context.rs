@@ -13,6 +13,8 @@
 //!   as its `LongTermMemory` finds them with `recall`.
 //! - **Snapshot-Persistenz**: der komplette Kontext überlebt Prozess-Neustarts
 //!   (`state_dir/snapshot.json` + content-adressierter Blob Store).
+//!   `state_dir/snapshot.history.json` names the message history the snapshot
+//!   mirrors, so that a snapshot the session file has moved on from is not resumed.
 //!
 //! ctxman ruft nie selbst ein LLM auf (Spec Non-Goal N1) — [`LlmCompactionModel`]
 //! implementiert dessen `CompactionModel`-Trait über das [`Llm`]-Trait des Agenten.
@@ -23,11 +25,11 @@
 //! `ShortTermMemory::messages`; alle Appends laufen zusätzlich hierher.
 
 use crate::llm::{Llm, ModelUsage, Usage};
-use crate::memory::LongTermMemory;
+use crate::memory::{is_system_prompt, LongTermMemory};
 use crate::tools::{CarrierId, ToolRegistry};
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 
@@ -218,6 +220,7 @@ fn append_fitted(ctx: &ManagedContext, mut reqs: Vec<AppendRequest>) -> Option<u
     if error.is_some() {
         return None;
     }
+    *ctx.mirrored.lock().unwrap() = None;
     match session.append_segments(reqs) {
         Ok(outcome) => outcome.segment_ids.first().copied(),
         Err(e) => {
@@ -375,6 +378,9 @@ pub struct ManagedContext {
     session: Arc<Mutex<ContextSession>>,
     // Always lock the session first. All clones observe the same failure.
     append_error: Arc<Mutex<Option<String>>>,
+    /// [`history_key`] of the messages this context mirrors, as far as known:
+    /// an append clears it until [`ManagedContext::mirrors`] is called again.
+    mirrored: Arc<Mutex<Option<String>>>,
     snapshot_path: PathBuf,
     /// true ⇔ die Session wurde aus einem Snapshot fortgesetzt (dann gilt die
     /// damals eingefrorene Policy, nicht die beim Start übergebene).
@@ -401,6 +407,47 @@ pub struct ManagedContext {
     /// Baut die Dienste einer Session — für die erste und für jede nach
     /// [`ManagedContext::reset`].
     services: ServiceFactory,
+}
+
+/// Identifies the part of `messages` that [`ManagedContext::replay`] brings into
+/// a context. All of it and not only its end, so that an edit in the middle of
+/// a session file is noticed too. The system prompt is left out: every start
+/// sets it anew.
+fn history_key(messages: &[Value]) -> String {
+    let parts: Vec<String> = messages
+        .iter()
+        .filter(|m| !is_system_prompt(m))
+        .map(Value::to_string)
+        .collect();
+    let parts: Vec<&str> = parts.iter().map(String::as_str).collect();
+    crate::cli::cache_key(&parts)
+}
+
+const SNAPSHOT_FILE: &str = "snapshot.json";
+
+/// The mark next to a snapshot: `history` is the [`history_key`] it mirrors,
+/// `snapshot` the key of the snapshot's own text. The second one ties the two
+/// files together: after a crash between the two writes, or a write by another
+/// process or a version without marks, the mark does not vouch for the other
+/// snapshot. The name is one nobody picks for a session file in the same folder.
+fn mark_path(snapshot_path: &Path) -> PathBuf {
+    snapshot_path.with_file_name("snapshot.history.json")
+}
+
+/// The [`history_key`] the snapshot with this `text` mirrors; `None` if unknown.
+fn read_mark(snapshot_path: &Path, snapshot: &str) -> Option<String> {
+    let text = std::fs::read_to_string(mark_path(snapshot_path)).ok()?;
+    let mark: Value = serde_json::from_str(&text).ok()?;
+    (mark["snapshot"] == crate::cli::cache_key(&[snapshot]).as_str())
+        .then(|| mark["history"].as_str().map(str::to_string))
+        .flatten()
+}
+
+/// `snapshot` is the text this process wrote, not the file read back: another
+/// process may have replaced it.
+fn write_mark(snapshot_path: &Path, snapshot: &str, history: &str) -> std::io::Result<()> {
+    let mark = json!({"history": history, "snapshot": crate::cli::cache_key(&[snapshot])});
+    crate::config::write_atomic(&mark_path(snapshot_path), &mark.to_string())
 }
 
 type ServiceFactory = Arc<dyn Fn() -> Result<CtxmanServices, String> + Send + Sync>;
@@ -448,7 +495,7 @@ impl ManagedContext {
             .facts_path
             .clone()
             .unwrap_or_else(|| cfg.state_dir.join("facts.jsonl"));
-        let snapshot_path = cfg.state_dir.join("snapshot.json");
+        let snapshot_path = cfg.state_dir.join(SNAPSHOT_FILE);
         let resumed = snapshot_path.exists();
 
         // Frische Session: Policy aus Default + Overrides bauen und validieren.
@@ -505,14 +552,24 @@ impl ManagedContext {
             })
         });
 
-        let session = match policy {
-            None => ContextSession::load_from_file(&snapshot_path, services()?)
-                .map_err(|e| format!("ctx-Snapshot nicht ladbar: {e}"))?,
-            Some(policy) => ContextSession::new(policy, services()?),
+        let (session, mirrored) = match policy {
+            None => {
+                // One read for both: the mark must vouch for this very text.
+                let unreadable = |e: String| format!("ctx-Snapshot nicht ladbar: {e}");
+                let text = std::fs::read_to_string(&snapshot_path)
+                    .map_err(|e| unreadable(e.to_string()))?;
+                let snapshot =
+                    serde_json::from_str(&text).map_err(|e| unreadable(e.to_string()))?;
+                let session = ContextSession::from_snapshot(snapshot, services()?)
+                    .map_err(|e| unreadable(e.to_string()))?;
+                (session, read_mark(&snapshot_path, &text))
+            }
+            Some(policy) => (ContextSession::new(policy, services()?), None),
         };
 
         Ok(ManagedContext {
             session: Arc::new(Mutex::new(session)),
+            mirrored: Arc::new(Mutex::new(mirrored)),
             snapshot_path,
             resumed,
             abgeholt: Arc::default(),
@@ -535,6 +592,13 @@ impl ManagedContext {
     /// Zustandsverzeichnisses neu beginnen. Blobs und Ereignis-Log bleiben
     /// liegen: sie sind Audit-Spur, kein Kontext.
     pub fn reset(&self) -> Result<(), String> {
+        self.clear()?;
+        self.mirrors(&[]);
+        self.save()
+    }
+
+    /// [`ManagedContext::reset`] in memory only.
+    fn clear(&self) -> Result<(), String> {
         let system = {
             let mut s = self.session.lock().unwrap();
             let system = s
@@ -553,7 +617,14 @@ impl ManagedContext {
         if let Some(system) = system {
             self.set_system(&system)?;
         }
-        self.save()
+        Ok(())
+    }
+
+    /// Notes that this context now mirrors exactly `messages`, the history the
+    /// session file stores. The next [`ManagedContext::save`] writes it down,
+    /// and [`ManagedContext::replay`] compares with it after a restart.
+    pub fn mirrors(&self, messages: &[Value]) {
+        *self.mirrored.lock().unwrap() = Some(history_key(messages));
     }
 
     /// Meldet jeden promoteten Fakt zusätzlich an `listener` (Text, Art). Die
@@ -615,7 +686,19 @@ impl ManagedContext {
             abgeholt: Arc::default(),
             carriers: Arc::default(),
             append_error: Arc::default(),
+            mirrored: Arc::default(),
         })
+    }
+
+    /// Removes the snapshot in `state_dir`, so that the next
+    /// [`ManagedContext::new`] starts fresh, with the policy of that start. For
+    /// the state of a session whose file is gone. Blobs, facts and the event
+    /// log stay, as with [`ManagedContext::reset`].
+    pub fn discard_snapshot(state_dir: &Path) -> std::io::Result<()> {
+        match std::fs::remove_file(state_dir.join(SNAPSHOT_FILE)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => Err(e),
+            _ => Ok(()),
+        }
     }
 
     /// true ⇔ aus einem Snapshot fortgesetzt — die Frontends weisen dann darauf
@@ -702,17 +785,35 @@ impl ManagedContext {
     ///
     /// Gedacht für `--session` **zusammen mit** einem frischen `--ctx`: ohne
     /// das begänne der verwaltete Kontext bei null, obwohl der Spiegel den
-    /// geladenen Verlauf trägt — das Modell hätte die Sitzung vergessen. Bei
-    /// einer aus dem Snapshot fortgesetzten Session ist der Verlauf schon drin;
-    /// dann wäre ein Replay eine Verdopplung, also passiert nichts.
+    /// geladenen Verlauf trägt — das Modell hätte die Sitzung vergessen.
+    ///
+    /// A session resumed from a snapshot already has the history if the
+    /// snapshot mirrors exactly `messages`; then nothing happens. Otherwise the
+    /// session file has moved on without it (a run without context management,
+    /// an edited file, a crash between the two writes, a snapshot of a version
+    /// that did not note this) and the context is rebuilt from `messages`.
     ///
     /// Der System-Prompt bleibt außen vor — den setzt `set_system` als
     /// Static-Region, nicht als Segment.
     pub fn replay(&self, messages: &[Value]) {
-        if self.resumed {
+        if !self.resumed {
+            self.replay_all(messages);
+            return;
+        }
+        if *self.mirrored.lock().unwrap() == Some(history_key(messages)) {
+            return;
+        }
+        // Without a cleared context the model would see the stale history: let
+        // the next render report it. A failed save is no reason to stop; the
+        // context itself is right, and the next run saves again.
+        if let Err(e) = self.clear() {
+            *self.append_error.lock().unwrap() =
+                Some(format!("Failed to rebuild the managed context: {e}"));
             return;
         }
         self.replay_all(messages);
+        self.mirrors(messages);
+        let _ = self.save();
     }
 
     /// Ersetzt den ganzen Kontext durch `messages` — der Weg, auf dem ein
@@ -724,8 +825,9 @@ impl ManagedContext {
     /// (Auslagerungen, Zusammenfassungen) — der neue hält den Verlauf wieder
     /// im Wortlaut und wird beim nächsten Render nach Bedarf bewirtschaftet.
     pub fn rebuild_from(&self, messages: &[Value]) -> Result<(), String> {
-        self.reset()?;
+        self.clear()?;
         self.replay_all(messages);
+        self.mirrors(messages);
         self.save()
     }
 
@@ -755,6 +857,18 @@ impl ManagedContext {
                     let id = m["tool_call_id"].as_str().unwrap_or("");
                     let name = namen.get(id).map(String::as_str).unwrap_or("");
                     self.add_tool_result(id, name, m["content"].as_str().unwrap_or(""));
+                }
+                // The summary of an unmanaged compaction: all that is left of
+                // the turns before it. Same kind and role as ctxman's own.
+                "system" if !is_system_prompt(m) => {
+                    append_fitted(
+                        self,
+                        vec![AppendRequest::inline(
+                            "compaction_summary",
+                            Some(Role::User),
+                            m["content"].as_str().unwrap_or(""),
+                        )],
+                    );
                 }
                 _ => {}
             }
@@ -1197,7 +1311,17 @@ impl ManagedContext {
             std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
         }
         s.save_to_file(&self.snapshot_path)
-            .map_err(|e| e.to_string())
+            .map_err(|e| e.to_string())?;
+        match self.mirrored.lock().unwrap().as_deref() {
+            Some(history) => {
+                // The same text `save_to_file` wrote: the session is locked, and
+                // a snapshot serializes the same way every time.
+                let text =
+                    serde_json::to_string_pretty(&s.snapshot()).map_err(|e| e.to_string())?;
+                write_mark(&self.snapshot_path, &text, history).map_err(|e| e.to_string())
+            }
+            None => Ok(()),
+        }
     }
 }
 

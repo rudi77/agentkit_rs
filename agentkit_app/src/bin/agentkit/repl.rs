@@ -657,7 +657,13 @@ fn handle_slash(cmd: &str, agent: &mut Agent, ctx: &ReplCtx) -> bool {
         // Über den Agenten, nicht direkt auf `memory`: mit verwaltetem Kontext
         // sähe das Modell sonst weiter den ganzen Verlauf.
         "reset" => match agent.reset_conversation() {
-            Ok(()) => println!("{}✓ Unterhaltung zurückgesetzt.{}", pal.green, pal.reset),
+            Ok(()) => {
+                println!("{}✓ Unterhaltung zurückgesetzt.{}", pal.green, pal.reset);
+                // The next start takes the history from the file.
+                if let Some(path) = ctx.session {
+                    save_session(agent, path);
+                }
+            }
             Err(e) => println!("{}Zurücksetzen unvollständig: {e}{}", pal.yellow, pal.reset),
         },
         "plan" => println!("{}{}{}", pal.magenta, plan.render(), pal.reset),

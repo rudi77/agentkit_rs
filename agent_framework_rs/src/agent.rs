@@ -956,8 +956,9 @@ impl Agent {
     /// der Spiegel, und ein frischer `--ctx`-Zustand kennt den geladenen
     /// Verlauf noch nicht — das Modell begänne bei null, obwohl das Frontend
     /// die Historie anzeigt. Hier wird beides zusammen gesetzt, damit Spiegel
-    /// und Kontext nicht auseinanderlaufen. Ein aus dem Snapshot fortgesetzter
-    /// Kontext hat den Verlauf bereits; dort wird nichts nachgespielt.
+    /// und Kontext nicht auseinanderlaufen. A context resumed from a snapshot
+    /// of exactly this history stays as it is; one of another history is
+    /// rebuilt ([`crate::ManagedContext::replay`]).
     pub fn adopt_history(&mut self, memory: ShortTermMemory) {
         // A new history: the next context record sends all of it.
         self.traced_messages = 0;

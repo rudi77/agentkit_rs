@@ -101,6 +101,12 @@ fn kuerze_strings(v: &mut Value) {
 /// Erkennungszeichen, an dem die nächste Kompaktierung sie wiederfindet.
 const COMPACT_NOTE: &str = "Bisheriger Verlauf (komprimiert):\n";
 
+/// Whether `m` is the system prompt of the agent, and not the summary a
+/// compaction leaves, which is a `system` message too.
+pub(crate) fn is_system_prompt(m: &Value) -> bool {
+    role(m) == "system" && !content(m).starts_with(COMPACT_NOTE)
+}
+
 /// Auftrag an das Modell beim Verdichten.
 ///
 /// Feste Abschnitte statt „3-5 Stichpunkte": nach der Kompaktierung arbeitet
@@ -275,10 +281,7 @@ impl ShortTermMemory {
         // Notizen sind ebenfalls `system`, gehören aber in den Digest: vorher
         // fielen sie bei der ZWEITEN Kompaktierung ersatzlos weg, und der Agent
         // wusste nichts mehr über die Zeit vor der ersten.
-        let hat_system = self
-            .messages
-            .first()
-            .is_some_and(|m| role(m) == "system" && !content(m).starts_with(COMPACT_NOTE));
+        let hat_system = self.messages.first().is_some_and(is_system_prompt);
         let (system, body) = self.messages.split_at(usize::from(hat_system));
         if body.len() <= keep_last {
             return false;

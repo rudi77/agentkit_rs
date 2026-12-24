@@ -402,8 +402,9 @@ sonst:
 - **`Agent::adopt_history` spielt `--session` in einen frischen `--ctx` ein.** Ein
   geladener Verlauf landete bisher nur im Spiegel `memory`; der verwaltete Kontext blieb
   leer, das Modell begann trotz angezeigter Historie bei null. `adopt_history` setzt
-  beides zusammen (`ManagedContext::replay`) — bei einer aus dem Snapshot fortgesetzten
-  Session ein No-op, dort steht der Verlauf schon.
+  beides zusammen (`ManagedContext::replay`). A context resumed from a snapshot is left
+  alone only if the snapshot mirrors exactly the loaded history; otherwise it is rebuilt
+  from the session file.
 - **Checkpoints + `/undo` für Datei-Änderungen** (`CodingTools::checkpoint`/`undo_last`,
   kein Python-Pendant). Vor jedem `write_file`/`edit_file` wird der vorherige Zustand
   gesichert; `/undo` nimmt die jüngste Änderung zurück (neu angelegte Datei löschen,
@@ -1680,6 +1681,12 @@ der Rust-Port aus [`../ctxman_rs`](../ctxman_rs) das Kontext-Management
   `DIR/snapshot.json` — ein Neustart macht exakt dort weiter. Die Policy ist dabei
   **eingefroren** (ctxman-Spec): `--ctx-policy`/`--ctx-budget` wirken nur auf eine
   NEUE Session; bei Resume weist eine Meldung darauf hin.
+- **With `--session`, the session file decides.** `DIR/snapshot.history.json` notes which
+  message history the snapshot mirrors. If the file holds another one (after a run
+  with `--no-ctx` or `--tools`, an edit, or state of an older version without the
+  note), the context is rebuilt from the file in full; earlier summaries and
+  externalizations are lost. If the session file is missing, the state agentkit
+  keeps for the session itself starts fresh, while an explicit `--ctx DIR` goes on.
 - **Eigene Lebensdauer für Tool-Ergebnisse:** `tool_result` lebt 12 Züge statt der
   2 aus der ctxman-Spec-Policy. Die Spec-Zahl stammt aus einer anderen Domäne; ein
   Coding-Agent liest eine Datei und arbeitet mehrere Züge daran, und war der Inhalt
