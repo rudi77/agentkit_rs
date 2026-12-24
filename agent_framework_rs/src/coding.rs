@@ -1129,6 +1129,20 @@ impl CodingTools {
             .find_map(|target| self.protecting_pattern(&target))
     }
 
+    /// Liegt der Pfad in einem `.git`-Verzeichnis (oder ist er die `.git`-Datei
+    /// eines Worktrees)? The place it leads to counts as well as its spelling,
+    /// because a link to `.git` can come with a cloned repository.
+    ///
+    /// `write_file`/`edit_file` laufen ohne Rückfrage, die `git_*`-Tools auch. Wer
+    /// `.git/config` schreiben darf, lässt git beim nächsten `git_status` ein
+    /// beliebiges Programm starten (`core.fsmonitor`, Filter, Hooks) — die
+    /// Shell-Freigabe wäre damit umgangen.
+    fn liegt_in_git_dir(&self, path: &Path) -> bool {
+        // The workspace itself may lie in a `.git` directory.
+        let below = |p: &Path| names_git_dir(p.strip_prefix(&self.inner.workspace).unwrap_or(p));
+        below(path) || real_ancestor(path).is_some_and(|real| below(&real))
+    }
+
     /// The pattern that protects exactly this path, links not followed.
     fn protecting_pattern(&self, target: &Path) -> Option<String> {
         let ws = &self.inner.workspace;
@@ -1576,7 +1590,7 @@ impl CodingTools {
             None => format!(".agentkit/docs/{}", slug(stamm)),
         };
         let ziel = self.safe_write(&ziel_rel)?;
-        if liegt_in_git_dir(ziel.strip_prefix(&self.inner.workspace).unwrap_or(&ziel)) {
+        if self.liegt_in_git_dir(&ziel) {
             return Ok(git_dir_hinweis(&ziel_rel));
         }
         let ist_pdf = quelle
@@ -1655,7 +1669,7 @@ impl CodingTools {
     pub fn write_file(&self, path: &str, content: &str) -> Result<String, String> {
         let writing = self.lock_writing();
         let p = self.safe_write(path)?;
-        if liegt_in_git_dir(p.strip_prefix(&self.inner.workspace).unwrap_or(&p)) {
+        if self.liegt_in_git_dir(&p) {
             return Ok(git_dir_hinweis(path));
         }
         // Nur BESTEHENDE Dateien sind gesperrt — eine neue anzulegen bleibt
@@ -1728,7 +1742,7 @@ impl CodingTools {
     ) -> Result<String, String> {
         let writing = self.lock_writing();
         let p = self.safe_write(path)?;
-        if liegt_in_git_dir(p.strip_prefix(&self.inner.workspace).unwrap_or(&p)) {
+        if self.liegt_in_git_dir(&p) {
             return Ok(git_dir_hinweis(path));
         }
         if let Some(muster) = self.ist_geschuetzt(path) {
@@ -3739,17 +3753,13 @@ fn invalid_utf8(path: &str) -> String {
     format!("ERROR: {path} is not valid UTF-8. Use an encoding-aware tool to preserve its bytes.")
 }
 
-/// Liegt der Pfad in einem `.git`-Verzeichnis (oder ist er die `.git`-Datei
-/// eines Worktrees)?
-///
-/// `write_file`/`edit_file` laufen ohne Rückfrage, die `git_*`-Tools auch. Wer
-/// `.git/config` schreiben darf, lässt git beim nächsten `git_status` ein
-/// beliebiges Programm starten (`core.fsmonitor`, Filter, Hooks) — die
-/// Shell-Freigabe wäre damit umgangen. Groß-/Kleinschreibung egal: Windows und
-/// macOS öffnen `.GIT/config` als dieselbe Datei.
-fn liegt_in_git_dir(p: &Path) -> bool {
-    p.components()
-        .any(|c| c.as_os_str().eq_ignore_ascii_case(".git"))
+/// Has the path a part that opens `.git`? The case does not matter: Windows and
+/// macOS open `.GIT/config` as the same file. Neither do the other spellings
+/// Windows knows, see [`without_windows_aliases`].
+fn names_git_dir(p: &Path) -> bool {
+    p.components().any(|c| {
+        without_windows_aliases(&c.as_os_str().to_string_lossy()).eq_ignore_ascii_case(".git")
+    })
 }
 
 /// Absage an einen Schreibversuch unter `.git/` — weicher Fehler, der den
@@ -4721,6 +4731,51 @@ mod tests {
             Some(r"\\server\share\x")
         );
         assert_eq!(ohne_verbatim(r"C:\a"), None);
+    }
+
+    /// Another name for `.git` does not open it for writing.
+    #[test]
+    fn a_link_to_the_git_directory_stays_closed() {
+        let ws = temp_ws("git_link");
+        std::fs::create_dir_all(ws.join(".git/hooks")).unwrap();
+        std::fs::write(ws.join(".git/config"), "old").unwrap();
+        std::fs::write(ws.join("doc.md"), "# A\ntext\n").unwrap();
+        #[cfg(unix)]
+        std::os::unix::fs::symlink(".git", ws.join("docs")).unwrap();
+        // A junction needs no special rights, a symbolic link would.
+        #[cfg(windows)]
+        assert!(Command::new("cmd")
+            .args(["/C", "mklink", "/J", "docs", ".git"])
+            .current_dir(&ws)
+            .output()
+            .unwrap()
+            .status
+            .success());
+        let tools = CodingTools::new(ws.to_str().unwrap(), false);
+        let mut paths = vec!["docs/config", "docs/hooks/pre-commit", "docs/new/x"];
+        if cfg!(windows) {
+            paths.extend([
+                ".git./config",
+                ".git /config",
+                ".git::$INDEX_ALLOCATION/config",
+            ]);
+        }
+        for path in paths {
+            let refused = |result: Result<String, String>| {
+                result.map_or(true, |text| text.starts_with("ERROR: "))
+            };
+            assert!(refused(tools.write_file(path, "new")), "{path}");
+            assert!(refused(tools.edit_file(path, "old", "new")), "{path}");
+        }
+        let ingested = tools.doc_ingest("doc.md", Some("docs/hooks")).unwrap();
+        assert!(ingested.starts_with("ERROR: "), "{ingested}");
+        assert_eq!(std::fs::read(ws.join(".git/config")).unwrap(), b"old");
+        assert_eq!(std::fs::read_dir(ws.join(".git/hooks")).unwrap().count(), 0);
+        assert!(!ws.join(".git/new").exists());
+        // Everything else still works.
+        assert!(tools.write_file("plain/x.txt", "x").is_ok());
+        assert_eq!(std::fs::read(ws.join("plain/x.txt")).unwrap(), b"x");
+        std::fs::remove_dir_all(&ws).ok();
     }
 
     fn temp_ws(name: &str) -> PathBuf {
