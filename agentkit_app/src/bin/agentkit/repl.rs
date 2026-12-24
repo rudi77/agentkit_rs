@@ -264,6 +264,14 @@ fn repl_dispatch(
         &TokenBudget::new(ctx.token_limit),
         None,
     );
+    let Some(back) = back else {
+        // The placeholder must neither answer the next task nor be saved.
+        eprintln!("The session cannot go on without its agent.");
+        if ctx.session.is_some() {
+            eprintln!("It is saved up to the last finished task: agentkit --continue");
+        }
+        return Dispatch::Quit;
+    };
     *agent = back;
     let Ok(final_text) = final_text else {
         return Dispatch::Rejected;
@@ -1453,6 +1461,75 @@ mod tests {
             self.seen.lock().unwrap().push(stored);
             self.inner.stream(messages, tools)
         }
+    }
+
+    /// A crash ends the REPL instead of leaving it waiting, and the saved
+    /// session keeps its history.
+    #[test]
+    fn a_crashed_run_ends_the_repl_and_keeps_the_saved_session() {
+        let ws = tmp_ws("crash");
+        let file = ws.join("session.json");
+        std::fs::write(&file, "saved before").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (dir, session) = (ws.clone(), file.clone());
+        std::thread::spawn(move || {
+            let run = agentkit::RunHandle::new();
+            let handle = run.clone();
+            let mut tools = ToolRegistry::new();
+            // Holds the bus, as a helper in the background would.
+            tools.add("broken", "", serde_json::json!({}), move |_| {
+                std::mem::forget(handle.bus());
+                panic!("test")
+            });
+            let call = vec![agentkit::Chunk::tool(0, "a", "broken", "{}")];
+            let llm = Arc::new(agentkit::testing::FakeLlm::new(vec![call]));
+            let mut agent = Agent::builder(llm.clone())
+                .tools(tools)
+                .run_handle(run)
+                .build();
+            let mut renderer = Renderer {
+                show_steps: false,
+                quiet: true,
+                streaming: false,
+                pal: Pal::plain(),
+                to_stderr: true,
+                md: None,
+                spinner: false,
+                stream_json: false,
+            };
+            let model = agentkit::SwitchLlm::new(llm, "fake");
+            let (plan, hub, mcp_base) = (Plan::new(), McpHub::default(), ToolRegistry::new());
+            let perms = Mutex::new(Permissions::default());
+            let ctx = ReplCtx {
+                plan: &plan,
+                skills: None,
+                roles: &[],
+                hub: &hub,
+                mcp_base: &mcp_base,
+                pal: Pal::plain(),
+                session: session.to_str(),
+                workspace: dir.to_str().unwrap(),
+                model: &model,
+                reasoning_effort: None,
+                notify: false,
+                perms: &perms,
+                coding: None,
+                trace: None,
+                run_strategy: RunStrategy::default(),
+                plan_mode: std::cell::Cell::new(false),
+                pending_plan: std::cell::RefCell::new(None),
+                token_limit: None,
+                graph_dir: None,
+                ws_name: std::cell::RefCell::new(None),
+                prompt_commands: &[],
+            };
+            let action = submit_line("go", &mut agent, &mut renderer, &ctx, None);
+            tx.send(matches!(action, Dispatch::Quit)).unwrap();
+        });
+        let quit = rx.recv_timeout(std::time::Duration::from_secs(30));
+        assert_eq!(quit, Ok(true), "the REPL waits or goes on");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "saved before");
+        std::fs::remove_dir_all(&ws).ok();
     }
 
     /// Hook check, then the history file, then the model. A rejected prompt

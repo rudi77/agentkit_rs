@@ -189,6 +189,9 @@ pub(super) type OnAccepted = Box<dyn FnOnce() + Send>;
 /// `--each` supplies a shared cancel flag. Other runs install their own for Ctrl-C.
 /// The last flag records any model fallback, including in a helper whose
 /// output may have contributed to the answer.
+///
+/// No agent comes back when the run crashed: it is lost with the worker, and
+/// with it the history. Whoever saves a session must leave the file alone then.
 pub(super) fn run_task(
     agent: Agent,
     (task, images, on_accepted): (&str, agentkit::PromptImages, OnAccepted),
@@ -197,7 +200,7 @@ pub(super) fn run_task(
     source: TurnSource,
     budget: &TokenBudget,
     cancel: Option<&agentkit::Cancel>,
-) -> (Agent, Result<String, String>, bool, Usage, bool) {
+) -> (Option<Agent>, Result<String, String>, bool, Usage, bool) {
     // Der Mitschnitt hängt am BUS, nicht an dieser Schleife: so landen auch
     // Nachzügler eines Sub-Agenten im Trace, die nach dem Abschluss-DONE
     // kommen und die Anzeige hier nicht mehr sieht.
@@ -216,7 +219,7 @@ pub(super) fn run_task(
     let task_owned = task.to_string();
     let cancel_worker = cancel.clone();
     let mut agent = agent;
-    std::thread::spawn(move || {
+    let worker = std::thread::spawn(move || {
         let final_ = agent.with_prompt_images(images, |agent| {
             run_user_turn_with(
                 agent,
@@ -239,6 +242,8 @@ pub(super) fn run_task(
     // wird jeder Call, also zählt auch jeder gegen `--token-limit`.
     let mut usage = Usage::default();
     let mut spinner = Spinner::new(renderer.pal);
+    // The channel does not close as long as anybody holds the bus.
+    let mut worker_ended = false;
     loop {
         let ev = match next_display_event(
             &q,
@@ -247,6 +252,11 @@ pub(super) fn run_task(
         ) {
             Ok(ev) => ev,
             Err(RecvTimeoutError::Timeout) => {
+                if worker_ended {
+                    break;
+                }
+                // Once more after that: the last events may have just arrived.
+                worker_ended = worker.is_finished();
                 if renderer.spinner {
                     spinner.tick();
                 }
@@ -295,10 +305,10 @@ pub(super) fn run_task(
     // Kein Ergebnis heißt: der Worker ist gestorben (die Panik-Meldung steht schon
     // auf stderr). Als abgebrochenen Lauf melden -> Exit 1, nicht als API-Fehler.
     let (agent, final_) = match rx.recv() {
-        Ok(pair) => pair,
+        Ok((agent, final_)) => (Some(agent), final_),
         Err(_) => {
             eprintln!("[ERROR] Der Agenten-Thread ist abgestürzt — Lauf abgebrochen.");
-            (build_dummy(), Ok("(abgebrochen)".to_string()))
+            (None, Ok("(abgebrochen)".to_string()))
         }
     };
     if eigener_knopf {
@@ -311,8 +321,7 @@ pub(super) fn run_task(
     (agent, final_, hard_error, usage, used_fallback)
 }
 
-/// Notnagel, wenn der Worker-Thread gestorben ist: der echte Agent ist mit ihm
-/// verloren, der REPL braucht aber einen, um weiterlaufen zu können.
+/// Placeholder for the REPL while its agent works on the worker thread.
 pub(super) fn build_dummy() -> Agent {
     Agent::builder(agentkit::demo::build_llm(true).0).build()
 }

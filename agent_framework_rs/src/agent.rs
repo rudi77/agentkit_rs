@@ -565,6 +565,20 @@ impl RunInput {
     }
 }
 
+/// Releases the bus of a run that ends in a panic. Clones of the handle outlive
+/// the agent (in its tools, in a frontend), and whoever reads the events of the
+/// run would wait forever for the end of the stream.
+struct ReleaseBusOnPanic(RunHandle);
+
+impl Drop for ReleaseBusOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            let mut bus = self.0.inner.bus.lock().unwrap_or_else(|e| e.into_inner());
+            *bus = None;
+        }
+    }
+}
+
 impl RunHandle {
     pub fn new() -> Self {
         Self::default()
@@ -1147,6 +1161,7 @@ impl Agent {
     where
         F: FnMut(AgentEvent),
     {
+        let _release = ReleaseBusOnPanic(self.run.clone());
         let result = self.drive_inner(task, cancel, bus, |ev| {
             on_event(if ev.etype == FINAL {
                 ev.with_duration(started.elapsed())
@@ -2745,6 +2760,31 @@ mod tests {
         assert_eq!(results[0]["content"], "ERROR: Tool panicked");
         assert_eq!(results[1]["tool_call_id"], "b");
         assert_eq!(results[1]["content"], "ok");
+    }
+
+    /// A clone of the run handle, as the tools keep it, does not hold the event
+    /// stream open after a crash.
+    #[test]
+    fn a_panic_that_ends_the_run_ends_its_event_stream() {
+        let mut tools = ToolRegistry::new();
+        tools.add("broken", "", json!({}), |_| panic!("test"));
+        let call = vec![Chunk::tool(0, "a", "broken", "{}")];
+        let llm = Arc::new(crate::testing::FakeLlm::new(vec![call]));
+        let mut agent = Agent::builder(llm).tools(tools).build();
+        let _held = agent.run_handle();
+        let bus = EventBus::new();
+        let events = bus.subscribe();
+        let worker = std::thread::spawn(move || agent.run_on_bus("run", &bus, 1, None, ""));
+        assert!(worker.join().is_err());
+        loop {
+            match events.try_recv() {
+                Ok(_) => {}
+                Err(end) => {
+                    assert_eq!(end, std::sync::mpsc::TryRecvError::Disconnected);
+                    break;
+                }
+            }
+        }
     }
 
     #[test]
