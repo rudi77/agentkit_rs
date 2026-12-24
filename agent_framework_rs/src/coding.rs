@@ -798,7 +798,8 @@ impl CodingTools {
 
     /// These tools with the same settings in another directory: for a helper
     /// that works in a copy of the workspace. What it reads and undoes is its
-    /// own. Language servers stay off, because they run for the workspace
+    /// own, and so are its background shells
+    /// ([`stop_background_shells`](Self::stop_background_shells)). Language servers stay off, because they run for the workspace
     /// they were started in.
     pub fn in_workspace(&self, workspace: &Path) -> Self {
         let mut copy = self.clone();
@@ -825,6 +826,7 @@ impl CodingTools {
         copy.protected = Arc::new(self.protected.iter().cloned().chain(moved).collect());
         copy.checkpoints = Arc::new(Mutex::new(UndoStack::default()));
         copy.gelesen = Arc::new(Mutex::new(std::collections::HashMap::new()));
+        copy.shells = Arc::new(Mutex::new(BackgroundShells::default()));
         copy.lsp = None;
         copy
     }
