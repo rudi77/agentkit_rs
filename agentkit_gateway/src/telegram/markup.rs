@@ -12,8 +12,11 @@ fn units(text: &str) -> usize {
     text.chars().map(char::len_utf16).sum()
 }
 
+/// Three backticks open or close a block, unless more backticks follow in the
+/// same line: "```ls```" is code within a line.
 fn is_fence(line: &str) -> bool {
-    line.trim_start().starts_with("```")
+    let rest = line.trim_start().strip_prefix("```");
+    rest.is_some_and(|rest| !rest.trim_start_matches('`').contains('`'))
 }
 
 /// Splits a text into messages, at line ends where possible. A code block cut
@@ -31,7 +34,12 @@ fn split_at(text: &str, fences: bool) -> Vec<String> {
     let mut parts = Vec::new();
     let mut part = String::new();
     let mut in_code = false;
-    for line in text.split_inclusive('\n') {
+    let as_block = if fences {
+        long_code_as_block(text)
+    } else {
+        None
+    };
+    for line in as_block.as_deref().unwrap_or(text).split_inclusive('\n') {
         let mut rest = line;
         while units(&part) + units(rest) > PART {
             let opened = if in_code { "```\n" } else { "" };
@@ -67,6 +75,29 @@ fn split_at(text: &str, fences: bool) -> Vec<String> {
     parts
 }
 
+/// Code in one line that is longer than a message becomes a block, which can be
+/// cut in two. `None` if there is no such line.
+fn long_code_as_block(text: &str) -> Option<String> {
+    let code = |line: &str| -> Option<String> {
+        let code = line.trim().strip_prefix("```")?.strip_suffix("```")?;
+        (units(line) > PART && !code.contains("```")).then(|| format!("```\n{code}\n```\n"))
+    };
+    let mut in_code = false;
+    let mut found = false;
+    let mut out = String::new();
+    for line in text.split_inclusive('\n') {
+        match code(line).filter(|_| !in_code) {
+            Some(block) => {
+                found = true;
+                out += &block;
+            }
+            None => out += line,
+        }
+        in_code ^= is_fence(line);
+    }
+    found.then_some(out)
+}
+
 fn escape(text: &str) -> String {
     text.replace('&', "&amp;")
         .replace('<', "&lt;")
@@ -95,16 +126,41 @@ fn line_to_html(line: &str) -> String {
     if (1..=6).contains(&level) && heading.starts_with(' ') {
         return format!("<b>{}</b>", escape(&heading.trim().replace("**", "")));
     }
-    // Every second piece is between backticks.
-    let pieces: Vec<&str> = line.split('`').collect();
-    if pieces.len() % 2 == 0 {
-        return bold(line);
+    let (mut html, mut text, mut rest) = (String::new(), 0, 0);
+    while let Some(start) = line[rest..].find('`').map(|i| rest + i) {
+        let after = &line[start..];
+        let ticks = after.len() - after.trim_start_matches('`').len();
+        rest = start + ticks;
+        // Only as many backticks as at the start close the code. Without them
+        // the backticks are text.
+        if let Some(end) = closing(&line[rest..], ticks).map(|i| rest + i) {
+            html += &bold(&line[text..start]);
+            html += &format!("<code>{}</code>", escape(code_text(&line[rest..end])));
+            rest = end + ticks;
+            text = rest;
+        }
     }
-    let convert = |(i, piece): (usize, &&str)| match i % 2 {
-        1 if !piece.is_empty() => format!("<code>{}</code>", escape(piece)),
-        _ => bold(piece),
-    };
-    pieces.iter().enumerate().map(convert).collect()
+    html + &bold(&line[text..])
+}
+
+/// Where the next run of exactly `ticks` backticks starts.
+fn closing(line: &str, ticks: usize) -> Option<usize> {
+    let mut at = 0;
+    loop {
+        let start = at + line[at..].find('`')?;
+        let after = &line[start..];
+        let run = after.len() - after.trim_start_matches('`').len();
+        if run == ticks {
+            return Some(start);
+        }
+        at = start + run;
+    }
+}
+
+/// "`` `x` ``" is "`x`": the spaces only keep the backticks apart.
+fn code_text(code: &str) -> &str {
+    let inner = code.strip_prefix(' ').and_then(|c| c.strip_suffix(' '));
+    inner.filter(|c| c.contains('`')).unwrap_or(code)
 }
 
 fn bold(text: &str) -> String {
@@ -146,6 +202,31 @@ mod tests {
         ] {
             assert_eq!(to_html(markdown), html, "{markdown}");
         }
+    }
+
+    #[test]
+    fn a_block_in_one_line_keeps_its_command() {
+        for (markdown, html) in [
+            (
+                "Run this:\n```cargo test```\nThen **commit**.",
+                "Run this:\n<code>cargo test</code>\nThen <b>commit</b>.",
+            ),
+            ("```a``` or ```b```", "<code>a</code> or <code>b</code>"),
+            ("````\n```x```\n````", "<pre>```x```</pre>"),
+            // Other backticks in the code belong to it.
+            ("```echo `date` ```", "<code>echo `date` </code>"),
+            ("`` `x` `` and `y", "<code>`x`</code> and `y"),
+        ] {
+            assert_eq!(to_html(markdown), html, "{markdown}");
+        }
+        let text = format!("```ls```\n{}", "word\n".repeat(2000));
+        assert_eq!(split(&text).concat(), text, "no part becomes a code block");
+
+        // Longer than one message.
+        let text = format!("```{}```\nThen **commit**.", "x".repeat(PART - 3));
+        let shown: String = split(&text).iter().map(|part| to_html(part)).collect();
+        assert_eq!(shown.matches('x').count(), PART - 3);
+        assert!(shown.ends_with("</pre>\nThen <b>commit</b>."), "{shown}");
     }
 
     #[test]
