@@ -435,7 +435,7 @@ in seinem letzten erlaubten Schritt rief.
 **`max_work_items` limits the creation of items, not their execution** (decided on
 [#81](https://github.com/rudi77/agentkit_rs/issues/81)). It counts the planned items of a run
 (`WorkState::item_limit_exceeded`): not the automatic planning item, not the review and
-integration items the runtime creates, not the items of a rejected plan (`Canceled`). So
+integration items the runtime creates, not the items of a rejected or discarded plan (`Canceled`). So
 `--max-items N` allows a plan of N items; with `--max-items 0` the planner still runs, may create
 nothing and the run ends blocked. The work tools and the CLI check it: `work_add_item` refuses with
 a soft error once the run has reached the limit, and an `--items` file (`create`, `add-items`) that
@@ -712,6 +712,13 @@ The gate holds every item an agent created (`work_add_item`) until the planning 
 then fails must not leave them to run on a plan nobody approved. If the planning item fails for
 good, those items stay held and the run ends blocked; `work retry` on the planning item lets it
 plan again.
+
+In every mode the next attempt of a planning item starts from scratch: before it runs, the items
+that its earlier attempts added and that never ran are canceled (`WorkEvent::PlanDiscarded`), with a
+note that names them. The planner is a new agent that does not know them, so the run would otherwise
+carry out both plans. This also covers an attempt that was interrupted or whose process died. Items
+that the operator added stay. Until the planning item is `Completed`, its items do not run, whatever
+their priority. If it fails for good, the run ends blocked and `work retry` lets it plan again.
 
 ```bash
 agentkit work run mein-vorhaben --mode plan       # zerlegt, zeigt den Plan, hält an
