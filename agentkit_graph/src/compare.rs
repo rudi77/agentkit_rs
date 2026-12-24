@@ -21,6 +21,7 @@ use std::sync::Arc;
 
 use crate::federation::{GraphFederation, GraphMember, USER_PREFIX};
 use crate::model::{normalize, ClaimStatus, GraphEntity};
+use crate::retrieval::as_data;
 use crate::store::GraphIndex;
 
 /// Eine Aussage in einer Zelle: das Objekt und woher man es nachschlägt.
@@ -158,7 +159,7 @@ fn render(columns: &[Column]) -> String {
         } else {
             "gleich"
         };
-        body.push_str(&format!("[{shown}] {verdict}\n"));
+        body.push_str(&format!("[{}] {verdict}\n", as_data(shown)));
         for (col, cells) in columns.iter().zip(&rows) {
             let value = if cells.is_empty() {
                 "(keine Aussage)".to_string()
@@ -167,12 +168,12 @@ fn render(columns: &[Column]) -> String {
                     .iter()
                     .map(|c| {
                         let mark = if c.hypothesis { ", Hypothese" } else { "" };
-                        format!("{} [{}{mark}]", c.object, c.claim_id)
+                        format!("{} [{}{mark}]", as_data(&c.object), c.claim_id)
                     })
                     .collect::<Vec<_>>()
                     .join("; ")
             };
-            body.push_str(&format!("  {}: {value}\n", col.label));
+            body.push_str(&format!("  {}: {value}\n", as_data(&col.label)));
         }
     }
     format!(
