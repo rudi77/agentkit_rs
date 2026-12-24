@@ -21,9 +21,14 @@ Das Verfahren ist exakt das von SWE-bench, nur hier statt dort:
 5. `PASS_TO_PASS` laufen lassen: dürfen nicht kaputtgehen (abschaltbar).
 
 Gelöst = beides grün. Das Erfolgssignal ist der EXIT-CODE des Testlaufs, nicht
-die Textausgabe: pytest, Djangos `runtests.py` und sympys `bin/test` liefern
-alle 0 genau dann, wenn die ausgewählten Tests durchgelaufen sind. Ausgaben zu
-parsen wäre je Projekt eine eigene Fehlerquelle.
+die Textausgabe: pytest und Djangos `runtests.py` liefern 0, wenn die
+ausgewählten Tests durchgelaufen sind. Ausgaben zu parsen wäre je Projekt eine
+eigene Fehlerquelle.
+
+sympy is the exception. Its `bin/test` selects files, not tests, and returns 0
+when nothing matches. The data set names bare functions there, so the test files
+of `test_patch` run as a whole, and the verdict comes from the log, as in the
+official harness. Everywhere, a run without a single test is `eval_error`.
 """
 
 from __future__ import annotations
@@ -107,6 +112,7 @@ def test_command(repo: str, tests: list[str]) -> str:
         ids = " ".join(shlex.quote(normalize_test_id(t)) for t in tests)
         return f"./tests/runtests.py --verbosity 1 {ids}"
     if repo == "sympy/sympy":
+        # Files, see `sympy_test_files`.
         return "bin/test -C --verbose " + " ".join(shlex.quote(t) for t in tests)
     return "python -m pytest -rA -q " + " ".join(shlex.quote(t) for t in tests)
 
@@ -131,6 +137,46 @@ def shell_kaputt(res) -> str | None:
         if muster in text:
             return f"{muster} — Kommandozeile der AUSWERTUNG zerbrochen, Instanz ungeprüft"
     return None
+
+
+def not_checked(res) -> str | None:
+    """Why this run says nothing about the patch, or None."""
+    if (grund := shell_kaputt(res)):
+        return grund
+    # pytest: 5 = no tests collected. Django: success for an empty selection.
+    text = (res.stdout or "") + (res.stderr or "")
+    if res.returncode == 5 or re.search(r"^Ran 0 tests\b", text, re.M):
+        return "no test ran, instance not checked"
+    return None
+
+
+def sympy_test_files(test_patch: str) -> list[str]:
+    """The test files that `test_patch` adds or changes."""
+    files = re.findall(r"^\+\+\+ b/(\S+\.py)\s*$", test_patch, re.M)
+    return [f for f in files if f.rsplit("/", 1)[-1].startswith("test_")]
+
+
+def sympy_results(log: str) -> dict[str, bool]:
+    """Test name -> passed, from the log of `bin/test --verbose`.
+
+    One line per test, `test_name ok`. The last one of a file also carries the
+    result of the file: `test_name ok      [OK]`.
+    """
+    lines = re.findall(r"^(test\w*) (.*?)(?:\s+\[(?:OK|FAIL)\])?\s*$", log, re.M)
+    return {name: rest == "ok" for name, rest in lines}
+
+
+def sympy_verdict(res, fail_to_pass: list[str], pass_to_pass: list[str]) -> dict:
+    """Status of an instance from one run of its test files."""
+    results = sympy_results(res.stdout or "")
+    # With an error code the patch may have broken the import: that counts.
+    if not results and res.returncode == 0:
+        return {"status": "eval_error", "detail": "no test ran, instance not checked"}
+    for status, tests in (("unresolved", fail_to_pass), ("regression", pass_to_pass)):
+        if missing := [t for t in tests if not results.get(t)]:
+            log = (res.stdout or "") + (res.stderr or "")
+            return {"status": status, "detail": f"not passed: {missing[:10]}\n{log[-800:]}"}
+    return {"status": "resolved", "tests_ausgelassen": 0}
 
 
 def evaluate(inst: dict, patch: str, args: argparse.Namespace) -> dict:
@@ -160,6 +206,19 @@ def evaluate(inst: dict, patch: str, args: argparse.Namespace) -> dict:
             return {"instance_id": iid, "status": "patch_failed",
                     "detail": angewendet.stderr[-500:]}
 
+        if inst["repo"] == "sympy/sympy":
+            files = sympy_test_files(inst["test_patch"])
+            if not files:
+                return {"instance_id": iid, "status": "eval_error",
+                        "detail": "no test file in test_patch, instance not checked"}
+            res = c.exec(ACTIVATE + test_command(inst["repo"], files),
+                         workdir="/testbed", timeout=args.test_timeout)
+            if (grund := not_checked(res)):
+                return {"instance_id": iid, "status": "eval_error", "detail": grund}
+            p2p = [] if args.skip_pass_to_pass else json.loads(inst["PASS_TO_PASS"])
+            return {"instance_id": iid,
+                    **sympy_verdict(res, json.loads(inst["FAIL_TO_PASS"]), p2p)}
+
         f2p_alle = json.loads(inst["FAIL_TO_PASS"])
         f2p = adressierbar(inst["repo"], f2p_alle)
         if not f2p:
@@ -168,7 +227,7 @@ def evaluate(inst: dict, patch: str, args: argparse.Namespace) -> dict:
         ausgelassen = len(f2p_alle) - len(f2p)
         res = c.exec(ACTIVATE + test_command(inst["repo"], f2p),
                      workdir="/testbed", timeout=args.test_timeout)
-        if (grund := shell_kaputt(res)):
+        if (grund := not_checked(res)):
             return {"instance_id": iid, "status": "eval_error", "detail": grund}
         if res.returncode != 0:
             return {"instance_id": iid, "status": "unresolved",
@@ -183,7 +242,7 @@ def evaluate(inst: dict, patch: str, args: argparse.Namespace) -> dict:
             for i in range(0, len(p2p), 50):
                 res = c.exec(ACTIVATE + test_command(inst["repo"], p2p[i:i + 50]),
                              workdir="/testbed", timeout=args.test_timeout)
-                if (grund := shell_kaputt(res)):
+                if (grund := not_checked(res)):
                     return {"instance_id": iid, "status": "eval_error", "detail": grund}
                 if res.returncode != 0:
                     return {"instance_id": iid, "status": "regression",
