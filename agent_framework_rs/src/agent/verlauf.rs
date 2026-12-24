@@ -215,6 +215,9 @@ impl Verlauf<'_> {
         if let Some(ctx) = self.context {
             return ctx.compact_now();
         }
-        self.memory.compact_with_hint(llm, COMPACT_KEEP_LAST, hint)
+        // A run that ended at its step limit leaves results the model has not
+        // seen yet.
+        let keep = COMPACT_KEEP_LAST.max(self.memory.unseen().unwrap_or(0));
+        self.memory.compact_with_hint(llm, keep, hint)
     }
 }
