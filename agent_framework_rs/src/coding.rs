@@ -690,6 +690,28 @@ pub struct CodingTools {
     sandbox_roots: Arc<crate::sandbox::Roots>,
 }
 
+/// Runs `tool` only if each of `names` is there as a string. Otherwise the model
+/// gets a soft error: an empty string in place of a forgotten `content` would
+/// empty the file and report success. An empty string of the model stays valid.
+fn with_strings(
+    names: &'static [&'static str],
+    tool: impl Fn(Value) -> Result<String, String> + Send + Sync + 'static,
+) -> impl Fn(Value) -> Result<String, String> + Send + Sync + 'static {
+    move |args| {
+        for name in names {
+            let problem = match args.get(name) {
+                Some(Value::String(_)) => continue,
+                None | Some(Value::Null) => "is missing",
+                Some(_) => "must be a string",
+            };
+            return Ok(format!(
+                "ERROR: The argument '{name}' {problem}. The tool did NOT run."
+            ));
+        }
+        tool(args)
+    }
+}
+
 impl CodingTools {
     pub fn new(workspace: &str, approval: bool) -> Self {
         Self::with_approve(workspace, approval, Arc::new(default_approve), 120)
@@ -2429,13 +2451,13 @@ Verhalten herstellt."
                     "glob": {"type": "string", "description": "Only these files, e.g. '**/*.py'."},
                     "include_ignored": {"type": "boolean", "description": "Also search files ignored by Git (default false)."}},
                  "required": ["pattern"]}),
-                move |args: Value| {
+                with_strings(&["pattern"], move |args: Value| {
                     let pattern = args.get("pattern").and_then(Value::as_str).unwrap_or("");
                     let path = args.get("path").and_then(Value::as_str).unwrap_or(".");
                     let glob = args.get("glob").and_then(Value::as_str).unwrap_or("**/*");
                     let include_ignored = args.get("include_ignored").and_then(Value::as_bool);
                     me.grep_in(pattern, path, glob, 200, include_ignored.unwrap_or(false))
-                },
+                }),
             );
         }
         if self.repo_map && want("repo_map") {
@@ -2467,11 +2489,11 @@ Verhalten herstellt."
                     "von": {"type": "integer", "description": "Erste Zeile (1-basiert). Ohne 'bis' bis zum Ende."},
                     "bis": {"type": "integer", "description": "Letzte Zeile, inklusive."}},
                  "required": ["path"]}),
-                move |args: Value| {
+                with_strings(&["path"], move |args: Value| {
                     let path = args.get("path").and_then(Value::as_str).unwrap_or("");
                     let zahl = |k: &str| args.get(k).and_then(Value::as_u64).map(|v| v as usize);
                     me.read_file_range(path, zahl("von"), zahl("bis"))
-                },
+                }),
             );
         }
         #[cfg(feature = "pdf")]
@@ -2487,10 +2509,10 @@ Verhalten herstellt."
                     crate::memory::TRUNCATE_LIMIT
                 ),
                 json!({"type": "object", "properties": {"path": {"type": "string"}}, "required": ["path"]}),
-                move |args: Value| {
+                with_strings(&["path"], move |args: Value| {
                     let path = args.get("path").and_then(Value::as_str).unwrap_or("");
                     me.read_pdf(path)
-                },
+                }),
             );
         }
         if want("doc_ingest") {
@@ -2506,10 +2528,10 @@ Verhalten herstellt."
                     "path": {"type": "string", "description": "Das Dokument."},
                     "out": {"type": "string", "description": "Zielverzeichnis (Default '.agentkit/docs/<name>')."}},
                  "required": ["path"]}),
-                move |args: Value| {
+                with_strings(&["path"], move |args: Value| {
                     let path = args.get("path").and_then(Value::as_str).unwrap_or("");
                     me.doc_ingest(path, args.get("out").and_then(Value::as_str))
-                },
+                }),
             );
         }
         if want("git_status") {
@@ -2590,11 +2612,11 @@ Verhalten herstellt."
                 json!({"type": "object", "properties": {
                     "path": {"type": "string"}, "content": {"type": "string"}},
                  "required": ["path", "content"]}),
-                move |args: Value| {
+                with_strings(&["path", "content"], move |args: Value| {
                     let path = args.get("path").and_then(Value::as_str).unwrap_or("");
                     let content = args.get("content").and_then(Value::as_str).unwrap_or("");
                     me.write_file(path, content)
-                },
+                }),
             );
         }
         if want("edit_file") {
@@ -2608,7 +2630,7 @@ Verhalten herstellt."
                     "new": {"type": "string", "description": "Neuer Text."},
                     "replace_all": {"type": "boolean", "description": "Replace every occurrence of old instead of requiring it to be unique (default false)."}},
                  "required": ["path", "old", "new"]}),
-                move |args: Value| {
+                with_strings(&["path", "old", "new"], move |args: Value| {
                     let path = args.get("path").and_then(Value::as_str).unwrap_or("");
                     let old = args.get("old").and_then(Value::as_str).unwrap_or("");
                     let new = args.get("new").and_then(Value::as_str).unwrap_or("");
@@ -2617,7 +2639,7 @@ Verhalten herstellt."
                         .and_then(Value::as_bool)
                         .unwrap_or(false);
                     me.edit_file_replace(path, old, new, replace_all)
-                },
+                }),
             );
         }
         if want("run_shell") {
@@ -2627,10 +2649,10 @@ Verhalten herstellt."
                 "Führt einen Shell-Befehl in der Sandbox aus (z. B. 'python ...', 'pytest').",
                 json!({"type": "object", "properties": {"command": {"type": "string"}},
                        "required": ["command"]}),
-                move |args: Value| {
+                with_strings(&["command"], move |args: Value| {
                     let command = args.get("command").and_then(Value::as_str).unwrap_or("");
                     me.run_shell(command)
-                },
+                }),
             );
         }
         if self.background_shells {
@@ -2643,10 +2665,10 @@ Verhalten herstellt."
                      run_shell. Read its output with shell_output, end it with shell_stop.",
                     json!({"type": "object", "properties": {"command": {"type": "string"}},
                            "required": ["command"]}),
-                    move |args: Value| {
+                    with_strings(&["command"], move |args: Value| {
                         let command = args.get("command").and_then(Value::as_str).unwrap_or("");
                         me.shell_start(command)
-                    },
+                    }),
                 );
             }
             if want("shell_output") {
@@ -2657,10 +2679,10 @@ Verhalten herstellt."
                      output it produced since the last call.",
                     json!({"type": "object", "properties": {"id": {"type": "string"}},
                            "required": ["id"]}),
-                    move |args: Value| {
+                    with_strings(&["id"], move |args: Value| {
                         let id = args.get("id").and_then(Value::as_str).unwrap_or("");
                         me.shell_output(id)
-                    },
+                    }),
                 );
             }
             if want("shell_stop") {
@@ -2671,10 +2693,10 @@ Verhalten herstellt."
                      returns the rest of its output.",
                     json!({"type": "object", "properties": {"id": {"type": "string"}},
                            "required": ["id"]}),
-                    move |args: Value| {
+                    with_strings(&["id"], move |args: Value| {
                         let id = args.get("id").and_then(Value::as_str).unwrap_or("");
                         me.shell_stop(id)
-                    },
+                    }),
                 );
             }
         }
@@ -2688,10 +2710,10 @@ Verhalten herstellt."
                 json!({"type": "object", "properties": {
                     "url": {"type": "string", "description": "Absolute http:// or https:// URL."}},
                  "required": ["url"]}),
-                move |args: Value| {
+                with_strings(&["url"], move |args: Value| {
                     let url = args.get("url").and_then(Value::as_str).unwrap_or("");
                     me.web_fetch(url)
-                },
+                }),
             );
         }
 
