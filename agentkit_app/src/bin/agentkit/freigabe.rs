@@ -11,7 +11,7 @@ use agentkit::Cancel;
 
 use super::render::notify;
 use super::terminal::{eprintln, println};
-use super::Pal;
+use super::{Pal, CURRENT_CANCEL};
 
 /// Die Freigabe-Policy ohne Rückfrage-Kanal: `-y` und die dauerhafte
 /// Allowlist aus `config.json` gelten, alles andere wird abgelehnt.
@@ -222,7 +222,10 @@ pub(super) fn confirm_shell(
 ) -> bool {
     // Before the allowlist: a stopped run starts no command, not even one that
     // needs no question.
-    let stopped = || stop.is_some_and(|s| s.load(Ordering::SeqCst));
+    // Ctrl-C at the question sets the switch of the current run.
+    let set = |s: &Cancel| s.load(Ordering::SeqCst);
+    let stopped =
+        || stop.is_some_and(set) || CURRENT_CANCEL.lock().unwrap().as_ref().is_some_and(set);
     if stopped() {
         return false;
     }
@@ -266,7 +269,7 @@ pub(super) fn confirm_shell(
     let _ = std::io::stderr().flush();
     let answer = match stop {
         Some(stop) => read_answer(stop, read_stdin_line),
-        None => read_stdin_line(),
+        None => read_stdin_line().filter(|_| !stopped()),
     };
     let Some(ans) = answer else {
         if stopped() {
