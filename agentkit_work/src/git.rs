@@ -548,7 +548,18 @@ fn merge_with(
     message: &str,
     ff_mode: &str,
 ) -> Result<MergeOutcome, String> {
-    let output = run_as_runtime(workspace, &["merge", ff_mode, "-m", message, branch])?;
+    // `branch.<name>.mergeOptions` of the user may say `--no-commit` or
+    // `--squash`: Git would then report success without a merge commit.
+    let args = [
+        "merge",
+        "--commit",
+        "--no-squash",
+        ff_mode,
+        "-m",
+        message,
+        branch,
+    ];
+    let output = run_as_runtime(workspace, &args)?;
     if output.status.success() {
         return Ok(MergeOutcome::Merged);
     }
@@ -567,10 +578,16 @@ fn merge_with(
 
 /// Whether a merge was started in this working tree and neither committed nor
 /// aborted. `false` as well when Git cannot answer: the checks that follow
-/// report that.
+/// report that. Looks at the file itself: `rev-parse --verify MERGE_HEAD` would
+/// also find a branch or tag of that name.
 pub fn merge_in_progress(workspace: &str) -> bool {
-    run(workspace, &["rev-parse", "-q", "--verify", "MERGE_HEAD"])
-        .is_ok_and(|out| out.status.success())
+    run(workspace, &["rev-parse", "--git-path", "MERGE_HEAD"]).is_ok_and(|out| {
+        let path = String::from_utf8_lossy(&out.stdout);
+        out.status.success()
+            && std::path::Path::new(workspace)
+                .join(path.trim_end_matches(['\r', '\n']))
+                .is_file()
+    })
 }
 
 /// Bricht einen laufenden Merge-Konflikt ab und stellt den Stand vor dem

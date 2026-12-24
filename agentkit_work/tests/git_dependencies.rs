@@ -704,7 +704,8 @@ fn two_items(name: &str) -> (PathBuf, Arc<WorkStore>, PerItem) {
 fn an_interrupted_integration_is_repeated_by_the_runtime() {
     let between_merges =
         |p: &WorkProgress| matches!(p, WorkProgress::Note(n) if n.contains("'W-1' gemergt"));
-    let cases: [(&str, &dyn Fn(&WorkProgress) -> bool); 2] = [
+    type At<'a> = &'a dyn Fn(&WorkProgress) -> bool;
+    let cases: [(&str, At); 2] = [
         ("integration_start", &integration_starts),
         ("integration_between", &between_merges),
     ];
@@ -759,7 +760,10 @@ fn work_added_after_the_interruption_is_part_of_the_integration() {
 fn a_merge_cut_off_in_the_middle_is_named_and_can_be_continued() {
     let (dir, store, executor) = two_items("integration_inside");
     crash_at(&store, &executor, &dir, integration_starts);
-    git(&dir, &["merge", "--no-ff", "--no-commit", "work/demo/W-1"]);
+    // Git wants an identity even for a merge it does not commit.
+    let mut merge = vec!["-c", "user.name=t", "-c", "user.email=t@example.com"];
+    merge.extend(["merge", "--no-ff", "--no-commit", "work/demo/W-1"]);
+    git(&dir, &merge);
 
     let err = run_to_completion(
         &store,
@@ -779,4 +783,23 @@ fn a_merge_cut_off_in_the_middle_is_named_and_can_be_continued() {
     assert_eq!(run(&store, &executor, &dir), CompletionReason::AllItemsDone);
     assert!(dir.join("a.txt").exists() && dir.join("b.txt").exists());
     std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The user's own merge options and a branch named like Git's state file do
+/// not get in the way of the integration.
+#[test]
+fn merge_options_of_the_user_do_not_leave_the_merge_open() {
+    for option in ["--no-commit", "--squash"] {
+        let (dir, store, executor) = two_items("merge_options");
+        git(&dir, &["config", "branch.main.mergeOptions", option]);
+        git(&dir, &["branch", "MERGE_HEAD"]);
+
+        assert_eq!(run(&store, &executor, &dir), CompletionReason::AllItemsDone);
+
+        assert!(!agentkit_work::git::merge_in_progress(
+            &dir.to_string_lossy()
+        ));
+        assert_eq!(git(&dir, &["rev-list", "--merges", "--count", "main"]), "2");
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }
