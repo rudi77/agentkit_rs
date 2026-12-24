@@ -447,15 +447,21 @@ pub fn is_likely_destructive(name: &str) -> bool {
     lower
         .split('_')
         .any(|segment| MARKERS.iter().any(|m| segment.starts_with(m)))
-        || name
-            .strip_prefix("mcp__")
-            .and_then(|rest| rest.split_once("__"))
-            .is_some_and(|(_, tool)| mcp_tool_writes(tool, MARKERS))
+        || {
+            // `mcp__<server>__<tool>` or `<own prefix>__<tool>`. A server or a
+            // tool may have `__` in its name: then every part is judged.
+            let mut parts = name.split("__");
+            if parts.next() == Some("mcp") {
+                parts.next();
+            }
+            parts.any(|tool| mcp_tool_writes(tool, MARKERS))
+        }
 }
 
 /// The same question for the name of an MCP tool without its server. Such
 /// names also separate words with `-` or `.` and use more verbs. The first
-/// verb decides, so `get-start-date` and `list_merge_requests` stay readers.
+/// verb decides, so `get-start-date` and `list_merge_requests` stay readers;
+/// after an `and` or `or` the next one does (`find-one-and-delete`).
 fn mcp_tool_writes(tool: &str, markers: &[&str]) -> bool {
     const READS: &[&str] = &[
         "check", "count", "describe", "download", "fetch", "find", "get", "list", "query", "read",
@@ -516,13 +522,17 @@ fn mcp_tool_writes(tool: &str, markers: &[&str]) -> bool {
         after_small = c.is_lowercase() || c.is_ascii_digit();
         words.extend(c.to_lowercase());
     }
+    let words: Vec<&str> = words.split(|c: char| !c.is_alphanumeric()).collect();
     words
-        .split(|c: char| !c.is_alphanumeric())
-        .find_map(|word| {
-            let writes = WRITES.contains(&word) || markers.iter().any(|m| word.starts_with(m));
-            (writes || READS.contains(&word)).then_some(writes)
+        .split(|word| matches!(*word, "and" | "or"))
+        .any(|part| {
+            part.iter()
+                .find_map(|word| {
+                    let writes = WRITES.contains(word) || markers.contains(word);
+                    (writes || READS.contains(word)).then_some(writes)
+                })
+                .unwrap_or(false)
         })
-        .unwrap_or(false)
 }
 
 #[cfg(test)]

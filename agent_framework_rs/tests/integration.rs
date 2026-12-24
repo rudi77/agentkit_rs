@@ -91,6 +91,10 @@ fn destructive_heuristic_knows_the_names_of_mcp_tools() {
         "mcp__k8s__apply_manifest",
         "mcp__db__truncate_table",
         "mcp__home__light.set",
+        "mcp__db__find-one-and-delete",
+        "mcp__wiki__getOrCreatePage",
+        "mcp__team__read__page-delete",
+        "own__page-delete",
     ] {
         assert!(is_likely_destructive(writer), "{writer} writes");
     }
@@ -101,6 +105,7 @@ fn destructive_heuristic_knows_the_names_of_mcp_tools() {
         "mcp__app__getSettings",
         "mcp__docs__search-docs",
         "mcp__close-crm__list-leads",
+        "mcp__maps__lookup-postal-code",
     ] {
         assert!(!is_likely_destructive(reader), "{reader} only reads");
     }
