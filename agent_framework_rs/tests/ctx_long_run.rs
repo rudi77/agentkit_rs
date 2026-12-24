@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use agentkit::testing::FakeLlm;
-use agentkit::{Agent, Chunk, ManagedContext, ToolRegistry};
-use serde_json::json;
+use agentkit::{Agent, Chunk, Llm, ManagedContext, Message, ToolRegistry};
+use serde_json::{json, Value};
 
 /// More than the 40 turns after which ctxman evicts a message. A turn is one
 /// model call. The results keep the context above Soft.
@@ -78,4 +78,53 @@ fn an_earlier_task_never_stays_without_its_answer() {
     }
     assert!(holds(&requests[0], "Increment the version"));
     assert!(!holds(&requests[CALLS], "Increment the version"));
+}
+
+/// Reads a file once and then follows references until it sees the content.
+struct FollowsReferences;
+
+impl Llm for FollowsReferences {
+    fn complete(&self, _: &[Value], _: Option<&[Value]>) -> Result<Message, String> {
+        Err("no compaction expected".into())
+    }
+
+    fn stream(
+        &self,
+        messages: &[Value],
+        tools: Option<&[Value]>,
+    ) -> Result<agentkit::llm::ChunkStream, String> {
+        let result = messages.iter().rev().find(|m| m["role"] == "tool");
+        let result = result.map(|m| m["content"].as_str().unwrap());
+        let reference = result.and_then(|text| {
+            let id = text.split("segment_id=\"").nth(1)?;
+            Some(json!({"segment_id": id.split('"').next()?}).to_string())
+        });
+        let reply = match (result, reference) {
+            (None, _) => Chunk::tool(0, "read", "read_file", "{}"),
+            (_, Some(args)) => {
+                let id = format!("expand{}", messages.len());
+                Chunk::tool(0, &id, "expand_context_ref", &args)
+            }
+            _ => Chunk::text("read it"),
+        };
+        FakeLlm::new(vec![vec![reply]]).stream(messages, tools)
+    }
+}
+
+/// Above Soft, large results are moved out at once. What the model then asks
+/// for by reference has to reach it.
+#[test]
+fn an_expanded_reference_is_readable_above_soft() {
+    let llm = Arc::new(FollowsReferences);
+    let mut tools = ToolRegistry::new();
+    tools.add("read_file", "", json!({"type": "object"}), |_| {
+        Ok("some file text here. ".repeat(600))
+    });
+    let mut agent = Agent::builder(llm.clone())
+        .tools(tools)
+        .system(&"rules and more rules. ".repeat(12_000))
+        .managed_context(ManagedContext::ephemeral(100_000, llm).unwrap())
+        .max_steps(12)
+        .build();
+    assert_eq!(agent.run("Read the file."), "read it");
 }

@@ -188,6 +188,11 @@ fn collect_externalization(
             if unit.is_coupled() && segment.kind() == "tool_call" {
                 continue;
             }
+            // The answer to a page fault: moved out again before the next request,
+            // the model would only ever see another reference. It leaves by TTL.
+            if segment.kind() == "tool_result" && segment.source() == Some("expand_context_ref") {
+                continue;
+            }
             if !is_gc_eligible(segment, evicted) {
                 continue;
             }

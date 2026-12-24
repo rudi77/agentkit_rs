@@ -110,6 +110,9 @@ und werden byte-genau reproduziert (Konformanz-Orakel, Spec §4.6/I4).
   gerendert; das Fragment enthält die eben entfernten Segmente nicht mehr und passt zum
   gemeldeten `tokens_total`. Die gemeldete Watermark bleibt die Stufe vor der Eviction.
   Verwaist die Eviction dabei einen `tool_call`, liefert der Render `IncompleteUnits`.
+- **Expanded references stay**: The Minor GC does not externalize a `tool_result` whose
+  `source` is `expand_context_ref`. Above Soft it would otherwise be replaced by a new
+  reference before the model saw it once.
 - **Major GC**: Der Modell-Call der Zusammenfassung läuft vor Fact-Extraction und
   Sink-Write (Mutationen und Event-Reihenfolge unverändert: `fact_promoted` zuerst) —
   scheitert die Zusammenfassung, wird kein Fakt geschrieben und ein Retry promotet nicht
