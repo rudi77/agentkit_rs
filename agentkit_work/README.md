@@ -914,6 +914,9 @@ deshalb nicht wie ein gescheiterter Versuch behandelt (kein Retry, kein `attempt
   Laufs im eigenen Arbeitsbaum weiterarbeiten, muss ihn bis zur Integration aber committen). Die
   zweite Prüfung liegt VOR dem Anlegen des Integrations-Items: scheitert sie, versucht ein
   `resume` die Integration erneut.
+- **Changes elsewhere in the repository that block the merge**, when the workspace is a subdirectory.
+  `git merge` refuses over any staged change, and over an unstaged one in a file the item branches
+  change too. The error names the files. Other unstaged changes beside the workspace are allowed.
 - **Ein losgelöster HEAD.** Ohne ausgecheckten Branch gibt es nichts, wohinein die Integration
   mergen könnte. `create --git-isolation` lehnt das schon beim Anlegen ab.
 

@@ -15,7 +15,7 @@
 //! installiertes `git`-Binary reicht, und `std::process::Command` hält den
 //! C-Compiler draußen.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::io::Read;
 use std::path::Path;
 use std::process::{Output, Stdio};
@@ -135,6 +135,58 @@ pub fn is_clean(workspace: &str) -> Result<bool, String> {
         "Arbeitsbaum-Status nicht ermittelbar",
     )?;
     Ok(out.trim().is_empty())
+}
+
+/// Files with uncommitted changes that keep `git merge` from bringing in
+/// `branches`, in the whole repository, also beside a workspace that is a
+/// subdirectory: every staged one, whatever it has to do with the merge, and
+/// the unstaged or untracked ones the branches change as well.
+pub(crate) fn merge_blockers(workspace: &str, branches: &[String]) -> Result<Vec<String>, String> {
+    let diff = ["diff", "--name-only", "--no-renames", "--no-ext-diff", "-z"];
+    // Git also refuses over a file that `git add -N` only announced.
+    let staged = [&diff[..], &["--cached", "--ita-visible-in-index"]].concat();
+    let mut blockers = whole_repo_files(workspace, &staged)?;
+
+    let mut incoming = BTreeSet::new();
+    for branch in branches {
+        if branch_exists(workspace, branch)? {
+            let range = format!("HEAD...refs/heads/{branch}");
+            incoming.extend(whole_repo_files(
+                workspace,
+                &[&diff[..], &[&range, "--"]].concat(),
+            )?);
+        }
+    }
+    let untracked = [
+        "ls-files",
+        "--others",
+        "--exclude-standard",
+        "--full-name",
+        "-z",
+        ":/",
+    ];
+    for command in [&diff[..], &untracked] {
+        let changed = whole_repo_files(workspace, command)?;
+        blockers.extend(changed.intersection(&incoming).cloned());
+    }
+    Ok(blockers.into_iter().collect())
+}
+
+/// The file names a Git command with `-z` lists. Not trimmed: a name may start
+/// or end with a space.
+fn whole_repo_files(workspace: &str, args: &[&str]) -> Result<BTreeSet<String>, String> {
+    let output = run(workspace, &[WHOLE_REPO, args].concat())?;
+    if !output.status.success() {
+        return Err(format!(
+            "cannot list the changed files: {}",
+            shortest_line(&output.stderr)
+        ));
+    }
+    Ok(String::from_utf8_lossy(&output.stdout)
+        .split('\0')
+        .filter(|name| !name.is_empty())
+        .map(str::to_string)
+        .collect())
 }
 
 /// Wechselt auf einen vorhandenen Branch/eine Revision.

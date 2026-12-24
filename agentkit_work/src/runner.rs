@@ -332,7 +332,7 @@ pub fn run_to_completion(
     // Früh statt erst nach Stunden bei der Integration: die Items arbeiten
     // in eigenen Worktrees, aber gemergt wird am Ende HIER.
     if project.git_isolation {
-        ensure_integration_target_ready(&cfg.workspace)?;
+        ensure_integration_target_ready(&cfg.workspace, &[])?;
     }
     // From the start of the RUN, not from now: otherwise every resume would
     // reset the clock, and `max_wall_time_secs` would not bound a run that is
@@ -1186,12 +1186,6 @@ fn run_integration_item(
         return Ok(false);
     }
 
-    // VOR dem Anlegen des Items: scheitert die Prüfung, bricht der Lauf mit
-    // einer klaren Meldung ab, und ein `resume` versucht die Integration
-    // erneut — ein schon angelegtes Integrations-Item bekäme keinen zweiten
-    // Versuch.
-    ensure_integration_target_ready(workspace)?;
-
     // Erfolgreich abgeschlossene, git-isolierte Items dieses Laufs, in
     // Erzeugungsreihenfolge — nur sie haben einen eigenen Item-Branch (siehe
     // `run_attempt`/`GitAttemptCtx`); Review-/Planungs-Items liefen auf dem
@@ -1209,6 +1203,16 @@ fn run_integration_item(
     let merged_ids: Vec<WorkItemId> = completed.iter().map(|it| it.id.clone()).collect();
 
     let project_id = project.id.clone();
+    let branches: Vec<String> = merged_ids
+        .iter()
+        .map(|id| item_branch_name(&project_id, id))
+        .collect();
+    // VOR dem Anlegen des Items: scheitert die Prüfung, bricht der Lauf mit
+    // einer klaren Meldung ab, und ein `resume` versucht die Integration
+    // erneut — ein schon angelegtes Integrations-Item bekäme keinen zweiten
+    // Versuch.
+    ensure_integration_target_ready(workspace, &branches)?;
+
     let integration_id = match existing {
         Some(it) => it.id.clone(),
         None => create_integration_item(store, run_id, &merged_ids)?,
@@ -1250,10 +1254,9 @@ fn run_integration_item(
         }
     };
 
-    for id in &merged_ids {
-        let branch = item_branch_name(&project_id, id);
+    for (id, branch) in merged_ids.iter().zip(&branches) {
         let message = format!("Integration: {id} in {target_branch} mergen");
-        match crate::git::merge(workspace, &branch, &message) {
+        match crate::git::merge(workspace, branch, &message) {
             Ok(crate::git::MergeOutcome::Merged) => {
                 on_progress(WorkProgress::Note(format!(
                     "Integration '{integration_id}': '{id}' gemergt."
@@ -1376,6 +1379,9 @@ fn create_integration_item(
 ///   startet auf einem Commit), und der Merge könnte an ihnen scheitern.
 ///   `.agentkit` (die Buchführung der Laufzeit) zählt nicht, siehe
 ///   `git::is_clean`.
+/// - **Changes beside the workspace that block the merge:** the check above
+///   sees only the workspace, but `git merge` refuses over any staged change in
+///   the repository, and over an unstaged one in a file the branches change.
 /// - **Losgelöster HEAD:** ohne ausgecheckten Branch gibt es nichts, wohinein
 ///   die Item-Branches gemergt werden könnten.
 /// - **A merge in progress:** the process ended inside a merge. Only the person
@@ -1383,7 +1389,7 @@ fn create_integration_item(
 ///
 /// Alles drei ist ein Bedienungsfehler, kein fachlicher Fehlschlag — ein harter
 /// `WorkError`, kein Versuch wird verbraucht.
-fn ensure_integration_target_ready(workspace: &str) -> Result<(), WorkError> {
+fn ensure_integration_target_ready(workspace: &str, branches: &[String]) -> Result<(), WorkError> {
     if crate::git::merge_in_progress(workspace) {
         return Err(WorkError::Invalid(format!(
             "A merge is still in progress in '{workspace}', maybe from an integration that was \
@@ -1406,6 +1412,20 @@ fn ensure_integration_target_ready(workspace: &str) -> Result<(), WorkError> {
                 "Arbeitsbaum-Status von '{workspace}' nicht prüfbar — {e}"
             )));
         }
+    }
+    let blockers = crate::git::merge_blockers(workspace, branches).map_err(WorkError::Invalid)?;
+    if !blockers.is_empty() {
+        const SHOWN: usize = 5;
+        let mut names = blockers[..blockers.len().min(SHOWN)].join(", ");
+        if blockers.len() > SHOWN {
+            names.push_str(&format!(" and {} more", blockers.len() - SHOWN));
+        }
+        return Err(WorkError::Invalid(format!(
+            "The repository of '{workspace}' has uncommitted changes outside the workspace that \
+             keep Git from merging the item branches: {}. Commit them or take them back, then \
+             continue the run.",
+            agentkit::printable_line(&names)
+        )));
     }
     match crate::git::current_branch(workspace) {
         Ok(branch) if branch == "HEAD" => Err(WorkError::Invalid(format!(
