@@ -9,6 +9,7 @@
 use crate::llm::Llm;
 use crate::tools::ToolRegistry;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::PathBuf;
@@ -233,6 +234,7 @@ impl ShortTermMemory {
         let content = std::fs::read_to_string(path).map_err(|e| e.to_string())?;
         let mut messages: Vec<Value> = serde_json::from_str(&content)
             .map_err(|e| format!("Session-Datei {path} ist kein gültiges JSON: {e}"))?;
+        repair_call_ids(&mut messages);
         // Sitzungen, die ein früherer Abbruch mit offenen Tool-Aufrufen
         // gespeichert hat, lehnte der Provider sonst bei JEDER Folgeanfrage ab.
         close_open_tool_calls(&mut messages);
@@ -438,6 +440,56 @@ fn close_open_tool_calls(messages: &mut Vec<Value>) {
         }
         i = ende + offen.len();
         messages.splice(ende..ende, offen);
+    }
+}
+
+/// The IDs of all tool calls in `messages`.
+pub(crate) fn call_ids(messages: &[Value]) -> HashSet<String> {
+    messages
+        .iter()
+        .filter_map(|m| m.get("tool_calls")?.as_array())
+        .flatten()
+        .filter_map(|call| call["id"].as_str().map(str::to_string))
+        .collect()
+}
+
+/// Gives every call an ID that is not in `used`, and adds it there. Some servers
+/// send none or repeat them in later steps; results are paired by ID, so a
+/// result would end up at the wrong call.
+pub(crate) fn unique_call_ids(calls: &mut [Value], used: &mut HashSet<String>) {
+    for call in calls {
+        let id = call["id"].as_str().unwrap_or("").to_string();
+        if !id.is_empty() && used.insert(id) {
+            continue;
+        }
+        let id = (used.len()..)
+            .map(|n| format!("call_{n}"))
+            .find(|id| !used.contains(id))
+            .expect("there is always another number");
+        call["id"] = json!(id);
+        used.insert(id);
+    }
+}
+
+/// [`unique_call_ids`] for a session saved without it. The results of an answer
+/// follow it, those of calls with the same ID in the order of the calls.
+fn repair_call_ids(messages: &mut [Value]) {
+    let mut used = HashSet::new();
+    let id_of = |v: &Value| v.as_str().unwrap_or("").to_string();
+    for at in 0..messages.len() {
+        let (answer, results) = messages[at..].split_first_mut().expect("at < len");
+        let Some(calls) = answer.get_mut("tool_calls").and_then(Value::as_array_mut) else {
+            continue;
+        };
+        let old: Vec<String> = calls.iter().map(|call| id_of(&call["id"])).collect();
+        unique_call_ids(calls, &mut used);
+        let mut open: Vec<_> = old.into_iter().zip(calls.iter()).collect();
+        for result in results.iter_mut().take_while(|m| role(m) == "tool") {
+            let id = id_of(&result["tool_call_id"]);
+            if let Some(i) = open.iter().position(|(old, _)| *old == id) {
+                result["tool_call_id"] = open.remove(i).1["id"].clone();
+            }
+        }
     }
 }
 

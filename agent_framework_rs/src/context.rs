@@ -797,6 +797,13 @@ impl ManagedContext {
         append_fitted(self, reqs);
     }
 
+    /// The IDs of all tool calls it holds.
+    pub(crate) fn call_ids(&self) -> Vec<String> {
+        let session = self.session.lock().unwrap();
+        let ids = session.segments().iter().filter_map(|s| s.tool_call_id());
+        ids.map(str::to_string).collect()
+    }
+
     /// Spielt einen bereits vorhandenen Verlauf (Provider-Messages, wie ihn
     /// [`crate::ShortTermMemory`] hält) in die Session ein.
     ///
