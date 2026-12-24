@@ -572,27 +572,22 @@ pub fn shorten_workspace(workspace: &str) -> String {
 
 /// Lädt den aktuellen `git diff` (Working Tree + Staged + Status-Übersicht)
 /// für das `/diff` / `Ctrl+R` Review-Overlay.
-pub fn collect_git_diff(workspace: &str) -> (String, usize) {
-    let run_git = |args: &[&str]| -> Option<String> {
-        let out = crate::git_command()
-            .args(args)
-            .current_dir(workspace)
-            .output()
-            .ok()?;
-        if !out.status.success() {
-            return None;
+///
+/// Without `tools` (demo mode) new ones for `workspace` do, but not for a
+/// directory that does not exist: they would create it.
+pub fn collect_git_diff(tools: Option<&crate::CodingTools>, workspace: &str) -> (String, usize) {
+    let changes = match tools {
+        Some(tools) => tools.git_changes(),
+        None if !Path::new(workspace).is_dir() => Err(format!("{workspace} does not exist.")),
+        None => crate::CodingTools::new(workspace, false).git_changes(),
+    };
+    let [status, staged, unstaged] = match changes {
+        Ok(changes) => changes,
+        Err(e) => {
+            let text = format!("Kein Git-Repository oder `git` nicht verfügbar.\n\n{e}");
+            return (text, 0);
         }
-        Some(String::from_utf8_lossy(&out.stdout).into_owned())
     };
-
-    let Some(status) = run_git(&["status", "--short"]) else {
-        return (
-            "Kein Git-Repository oder `git` nicht verfügbar.".to_string(),
-            0,
-        );
-    };
-    let unstaged = run_git(&["diff"]).unwrap_or_default();
-    let staged = run_git(&["diff", "--cached"]).unwrap_or_default();
     let changed_files = status.lines().filter(|l| !l.trim().is_empty()).count();
 
     if changed_files == 0 && unstaged.trim().is_empty() && staged.trim().is_empty() {

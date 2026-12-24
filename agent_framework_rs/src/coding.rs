@@ -1854,6 +1854,23 @@ impl CodingTools {
     /// unknown ref) come back as a soft `ERROR: …` result, so the model can
     /// correct itself.
     fn git(&self, dir: &str, args: &[&str]) -> Result<String, String> {
+        Ok(
+            match self.git_output(dir, args, self.run.cancel().as_ref())? {
+                Ok(text) if text.is_empty() => "(keine Ausgabe)".to_string(),
+                Ok(text) => crate::memory::kuerze_mitte(&text, SHELL_OUTPUT_BUDGET),
+                Err(error) => error,
+            },
+        )
+    }
+
+    /// [`Self::git`] with the output that [`run_with_timeout`] keeps, also when
+    /// it is empty. The inner `Err` is the soft error.
+    fn git_output(
+        &self,
+        dir: &str,
+        args: &[&str],
+        cancel: Option<&Cancel>,
+    ) -> Result<Result<String, String>, String> {
         // `dir`: optionales Unterverzeichnis (Sandbox-geprüft) — das Repo liegt nicht
         // immer im Workspace-Root (z. B. /app/repo bei Workspace /app).
         let repo = if dir.trim().is_empty() {
@@ -1861,43 +1878,33 @@ impl CodingTools {
         } else {
             match self.safe(dir) {
                 Ok(p) => p,
-                Err(e) => return Ok(format!("ERROR: {e}")),
+                Err(e) => return Ok(Err(format!("ERROR: {e}"))),
             }
         };
         if in_bare_repository(&repo) {
-            return Ok(
+            return Ok(Err(
                 "ERROR: no work tree here (a bare repository or a Git directory).".to_string(),
-            );
+            ));
         }
-        let cancel = self.run.cancel();
-        let filters_off = match self.repository_filters_off(&repo, cancel.as_ref())? {
+        let filters_off = match self.repository_filters_off(&repo, cancel)? {
             Ok(overrides) => overrides,
-            Err(result) => return Ok(result),
+            Err(result) => return Ok(Err(result)),
         };
         let mut cmd = self.git_child(&repo)?;
         cmd.args(filters_off).args(args);
-        match run_with_timeout(cmd, GIT_TIMEOUT_SECS, cancel.as_ref()) {
-            Ok(RunOutcome::Done(out)) => {
-                if out.status.success() {
-                    let stdout = String::from_utf8_lossy(&out.stdout);
-                    let text = stdout.trim_end();
-                    Ok(if text.is_empty() {
-                        "(keine Ausgabe)".to_string()
-                    } else {
-                        crate::memory::kuerze_mitte(text, SHELL_OUTPUT_BUDGET)
-                    })
-                } else {
-                    let stderr = String::from_utf8_lossy(&out.stderr);
-                    Ok(format!(
-                        "ERROR: {}",
-                        stderr.trim().chars().take(500).collect::<String>()
-                    ))
-                }
+        Ok(match run_with_timeout(cmd, GIT_TIMEOUT_SECS, cancel) {
+            Ok(RunOutcome::Done(out)) if out.status.success() => {
+                Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
             }
-            Ok(RunOutcome::Timeout) => Ok("ERROR: git timed out after 30s.".to_string()),
-            Ok(RunOutcome::Cancelled) => Ok(CANCELLED_RESULT.to_string()),
-            Err(e) => Ok(format!("ERROR: git failed: {e}")),
-        }
+            Ok(RunOutcome::Done(out)) => {
+                let stderr = String::from_utf8_lossy(&out.stderr);
+                let text: String = stderr.trim().chars().take(500).collect();
+                Err(format!("ERROR: {text}"))
+            }
+            Ok(RunOutcome::Timeout) => Err("ERROR: git timed out after 30s.".to_string()),
+            Ok(RunOutcome::Cancelled) => Err(CANCELLED_RESULT.to_string()),
+            Err(e) => Err(format!("ERROR: git failed: {e}")),
+        })
     }
 
     /// The one way to a git child that runs without approval: [`hardened_git`]
@@ -2045,6 +2052,26 @@ impl CodingTools {
             args.push(path);
         }
         self.git(dir, &args)
+    }
+
+    /// What `git status`, `git diff --cached` and `git diff` say about the
+    /// workspace, for the diff view of the TUI. Same rules as for the tools: no
+    /// approval is asked, so nothing the repository names may start. The stop
+    /// flag of a run does not count: the user looks at the diff, not the agent.
+    #[cfg(feature = "tui")]
+    pub(crate) fn git_changes(&self) -> Result<[String; 3], String> {
+        let diff = [
+            "diff",
+            "--no-ext-diff",
+            "--no-textconv",
+            IGNORE_DIRTY_SUBMODULES,
+        ];
+        let staged = [&diff[..], &["--cached"]].concat();
+        Ok([
+            self.git_output("", &["status", "--short", IGNORE_DIRTY_SUBMODULES], None)??,
+            self.git_output("", &staged, None)??,
+            self.git_output("", &diff, None)??,
+        ])
     }
 
     /// `git log --oneline -n <limit> [-- path]`.
