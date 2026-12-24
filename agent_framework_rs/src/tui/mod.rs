@@ -377,6 +377,9 @@ pub(crate) struct App {
     pub plan_mode: bool,
     pub planning_task: Option<String>,
     pub pending_plan: Option<(String, String)>,
+    /// What was entered while `pending_plan` was on the screen and something
+    /// still ran: commands and the reply to the plan, which comes last.
+    plan_input: std::collections::VecDeque<String>,
 
     pub lines: Transcript,
     pub detail_lines: Transcript,
@@ -490,6 +493,7 @@ impl App {
             plan_mode: false,
             planning_task: None,
             pending_plan: None,
+            plan_input: std::collections::VecDeque::new(),
             lines: Transcript::default(),
             detail_lines: Transcript::default(),
             details: false,
@@ -852,6 +856,7 @@ impl App {
         {
             let next = self.mode().next();
             self.set_mode(next);
+            self.start_queued();
             let description = if self.plan_mode_changed() {
                 "Plan mode changes apply to the next turn. F4 is unavailable."
             } else {
@@ -1096,12 +1101,12 @@ impl App {
                 "⏸ breche Shell-Befehl ab … (Esc erneut: TUI sofort beenden)",
                 self.theme.warning,
             ));
-            if !self.queue.is_empty() {
+            let dropped = self.clear_queue();
+            if dropped > 0 {
                 self.push(note_line(
-                    &format!("{} vorgemerkte Eingabe(n) verworfen.", self.queue.len()),
+                    &format!("{dropped} vorgemerkte Eingabe(n) verworfen."),
                     self.theme.warning,
                 ));
-                self.queue.clear();
             }
         }
     }
@@ -1120,12 +1125,12 @@ impl App {
             "⏸ cancelled; the MCP handshake finishes in the background (Esc again: quit the TUI)",
             self.theme.warning,
         ));
-        if !self.queue.is_empty() {
+        let dropped = self.clear_queue();
+        if dropped > 0 {
             self.push(note_line(
-                &format!("{} queued input(s) dropped.", self.queue.len()),
+                &format!("{dropped} queued input(s) dropped."),
                 self.theme.warning,
             ));
-            self.queue.clear();
         }
     }
 
@@ -1136,12 +1141,12 @@ impl App {
                 "⏸ breche ab … (Esc erneut: TUI sofort beenden)",
                 self.theme.warning,
             ));
-            if !self.queue.is_empty() {
+            let dropped = self.clear_queue();
+            if dropped > 0 {
                 self.push(note_line(
-                    &format!("{} vorgemerkte Eingabe(n) verworfen.", self.queue.len()),
+                    &format!("{dropped} vorgemerkte Eingabe(n) verworfen."),
                     self.theme.warning,
                 ));
-                self.queue.clear();
             }
         }
     }
@@ -1654,18 +1659,31 @@ impl App {
                 ));
                 return;
             }
+            // The plan is on the screen already: up to the reply, the input is
+            // for the plan, in the order in which it was entered.
+            let replied = self
+                .plan_input
+                .back()
+                .is_some_and(|last| !last.starts_with(['/', '!']));
+            let for_plan = self.pending_plan.is_some() && !replied;
             self.push(note_line(
                 &format!(
                     "⏳ vorgemerkt ({}): {}",
-                    self.queue.len() + 1,
+                    self.queue.len() + self.plan_input.len() + 1,
                     one_line(&task, 60)
                 ),
                 self.theme.muted,
             ));
-            self.queue.push_back(task);
+            if for_plan {
+                self.plan_input.push_back(task);
+            } else {
+                self.queue.push_back(task);
+            }
             return;
         }
         self.start_task(task);
+        // Unless that started a run, the queue no longer waits for a plan.
+        self.start_queued();
     }
 
     fn start_task(&mut self, task: String) {
@@ -1827,13 +1845,27 @@ impl App {
         }
     }
 
+    /// Starts what was entered during a run. While a plan waits for its decision
+    /// the queue waits too: its texts were written before the plan was there.
     fn start_queued(&mut self) {
-        while self.running.is_none() && self.shell_running.is_none() && self.mcp_retry.is_none() {
-            let Some(task) = self.queue.pop_front() else {
+        while !self.is_busy() {
+            let next = match self.plan_input.pop_front() {
+                None if self.pending_plan.is_none() => self.queue.pop_front(),
+                next => next,
+            };
+            let Some(task) = next else {
                 break;
             };
             self.start_task(task);
         }
+    }
+
+    /// Empties the queue and returns how much was in it.
+    fn clear_queue(&mut self) -> usize {
+        let count = self.queue.len() + self.plan_input.len();
+        self.queue.clear();
+        self.plan_input.clear();
+        count
     }
 
     fn save_session(&mut self) {
@@ -2427,12 +2459,12 @@ impl App {
                      fortsetzen. Mit Ctrl+C beenden und neu starten.",
                     self.theme.error,
                 ));
-                if !self.queue.is_empty() {
+                let dropped = self.clear_queue();
+                if dropped > 0 {
                     self.push(note_line(
-                        &format!("{} vorgemerkte Eingabe(n) verworfen.", self.queue.len()),
+                        &format!("{dropped} vorgemerkte Eingabe(n) verworfen."),
                         self.theme.error,
                     ));
-                    self.queue.clear();
                 }
                 true
             }
@@ -2554,7 +2586,18 @@ impl App {
                 self.push_lines(plan_lines(&text, &self.theme));
                 if let Some(task) = self.planning_task.take() {
                     self.pending_plan = Some((task, text));
+                    // Entered for an earlier plan, not for this one.
+                    while let Some(input) = self.plan_input.pop_back() {
+                        self.queue.push_front(input);
+                    }
                     self.push(note_line(crate::PLAN_REPLY_HINT, self.theme.warning));
+                    if !self.queue.is_empty() {
+                        let waiting = self.queue.len();
+                        self.push(note_line(
+                            &format!("{waiting} queued input(s) will start after your decision."),
+                            self.theme.muted,
+                        ));
+                    }
                 }
             }
             EventData::Error { name, error } => {
@@ -2937,6 +2980,118 @@ mod tests {
             assert!(at("Hello world") < at("more"), "{text}");
             assert!(at("more") < at("next task"), "{text}");
             assert!(at("next task") < at("another notice"), "{text}");
+        }
+    }
+
+    /// The plan is visible, but something still runs: `/reset` and then "1" go
+    /// in this order, Esc drops both, and "/…" can also be feedback.
+    #[test]
+    fn input_for_a_visible_plan_keeps_its_order() {
+        let agent = || {
+            let llm = crate::testing::FakeLlm::new(vec![]);
+            Agent::builder(Arc::new(llm)).build()
+        };
+        let busy = |inputs: &[&str]| {
+            let (mut app, done) = app_mit_laufendem_auftrag();
+            app.plan_mode = true;
+            app.pending_plan = Some(("fix the parser".into(), "a: read".into()));
+            for input in inputs {
+                app.input.insert_str(input);
+                app.submit();
+            }
+            (app, done)
+        };
+        let (mut app, done) = busy(&["/reset", "1"]);
+        done.send(agent()).unwrap();
+        app.reclaim_agent();
+        assert_eq!(app.planning_task.as_deref(), Some("1"), "a task of its own");
+        assert_eq!(app.mode(), crate::SessionMode::Plan);
+
+        let (mut app, done) = busy(&["1"]);
+        app.on_key(KeyCode::Esc, KeyModifiers::NONE);
+        done.send(agent()).unwrap();
+        app.reclaim_agent();
+        assert!(app.running.is_none() && app.pending_plan.is_some());
+
+        let (mut app, done) = busy(&["/usr/bin/tool also needs updating"]);
+        done.send(agent()).unwrap();
+        app.reclaim_agent();
+        assert!(app.running.is_some() && app.pending_plan.is_none());
+        assert_eq!(app.planning_task.as_deref(), Some("fix the parser"));
+    }
+
+    #[test]
+    fn a_mode_change_during_the_start_keeps_the_queue() {
+        let (mut app, _done) = app_mit_laufendem_auftrag();
+        let (_start, starting) = mpsc::channel();
+        (app.running, app.starting) = (None, Some(starting));
+        app.input.insert_str("first task");
+        app.submit();
+        app.on_key(KeyCode::BackTab, KeyModifiers::SHIFT);
+        assert_eq!(app.queue, ["first task"]);
+    }
+
+    /// Ends the current run with a plan for `task` in the transcript.
+    fn finish_with_plan(app: &mut App, done: mpsc::Sender<Agent>, reply: Option<&str>) {
+        let json = r#"{"approach":"small","steps":[{"id":"a","step":"read"}]}"#;
+        let plan = crate::PlanningOutput::from_json(json, 12).unwrap();
+        app.apply_event(AgentEvent::new(
+            crate::events::PLANNING,
+            EventData::Planning(plan),
+        ));
+        if let Some(reply) = reply {
+            app.input.insert_str(reply);
+            app.submit();
+        }
+        app.apply_event(AgentEvent::new(crate::events::DONE, EventData::Done));
+        let llm = crate::testing::FakeLlm::new(vec![]);
+        done.send(Agent::builder(Arc::new(llm)).build()).unwrap();
+        assert!(app.reclaim_agent());
+    }
+
+    /// What was queued before the plan was there does not answer it.
+    #[test]
+    fn a_queued_task_waits_for_the_decision_on_the_plan() {
+        let busy_with_plan = |queued: &str| {
+            let (mut app, done) = app_mit_laufendem_auftrag();
+            app.set_mode(crate::SessionMode::Plan);
+            app.planning_task = Some("fix the parser".to_string());
+            app.input.insert_str(queued);
+            app.submit();
+            (app, done)
+        };
+        for queued in ["update the changelog", "1"] {
+            // Rejected: the queued task runs next, as one of its own.
+            let (mut app, done) = busy_with_plan(queued);
+            finish_with_plan(&mut app, done, None);
+            assert!(app.pending_plan.is_some() && app.running.is_none());
+            assert_eq!(app.queue, [queued]);
+            assert_eq!(app.mode(), crate::SessionMode::Plan);
+            app.input.insert_str("3");
+            app.submit();
+            assert!(app.running.is_some() && app.queue.is_empty());
+            assert_eq!(app.planning_task.as_deref(), Some(queued));
+
+            // Approved: the plan runs first.
+            let (mut app, done) = busy_with_plan(queued);
+            finish_with_plan(&mut app, done, None);
+            app.input.insert_str("2");
+            app.submit();
+            assert!(app.running.is_some() && app.pending_plan.is_none());
+            assert_eq!(app.queue, [queued]);
+
+            // A mode change discards the plan and frees the queue.
+            let (mut app, done) = busy_with_plan(queued);
+            finish_with_plan(&mut app, done, None);
+            app.on_key(KeyCode::BackTab, KeyModifiers::SHIFT);
+            assert!(app.running.is_some() && app.queue.is_empty());
+
+            // Entered with the plan on the screen, it is the reply.
+            let (mut app, done) = busy_with_plan(queued);
+            finish_with_plan(&mut app, done, Some("2"));
+            assert!(app.running.is_some() && app.pending_plan.is_none());
+            assert_eq!(app.mode(), crate::SessionMode::Ask);
+            assert_eq!(app.queue, [queued]);
         }
     }
 
