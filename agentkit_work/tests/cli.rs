@@ -4842,3 +4842,28 @@ fn create_in_a_new_subdirectory_records_the_base_revision() {
     drop(store);
     std::fs::remove_dir_all(&repo).ok();
 }
+
+/// A damaged line is left out: it must not look like a valid event, and not
+/// hide the others.
+#[test]
+fn events_leave_out_a_line_that_is_not_utf8() {
+    let (ws, project_id) = create_simple_project("events_not_utf8");
+    let ws_str = ws.to_string_lossy().to_string();
+    let journal = ws
+        .join(".agentkit/work")
+        .join(&project_id)
+        .join("work.jsonl");
+    let list = || {
+        let command = ["events", &project_id, "-w", &ws_str, "--tail", "1000"];
+        let command = [&command[..], &["--format", "json"]].concat();
+        let (code, out, err) = run_cli(&args(&command), deps_stub());
+        assert_eq!(code, ExitCode::Success, "stderr: {err}");
+        out
+    };
+    let before = list();
+    let mut content = std::fs::read(&journal).unwrap();
+    content.extend(b"{\"event\":{\"kind\":\"x\",\"title\":\"\xc3\"}}\n");
+    std::fs::write(&journal, content).unwrap();
+    assert_eq!(list(), before);
+    std::fs::remove_dir_all(&ws).ok();
+}

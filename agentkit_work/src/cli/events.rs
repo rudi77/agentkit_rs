@@ -99,16 +99,16 @@ pub(super) fn cmd_events(args: &[String], out: &mut dyn Write, err: &mut dyn Wri
 /// letzte). Ein fehlendes Journal (frisches Projekt) ist kein Fehler, nur ein
 /// echter I/O-Fehler ist einer.
 pub(super) fn read_tail_events(journal_path: &Path, tail: usize) -> std::io::Result<Vec<Value>> {
-    let content = match fs::read_to_string(journal_path) {
-        Ok(s) => s,
-        Err(e) if e.kind() == std::io::ErrorKind::NotFound => String::new(),
+    let bytes = match fs::read(journal_path) {
+        Ok(bytes) => bytes,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Vec::new(),
         Err(e) => return Err(e),
     };
-    let entries: Vec<Value> = content
-        .lines()
-        .map(str::trim)
-        .filter(|l| !l.is_empty())
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+    // Line by line: one that is not valid UTF-8, such as a last line cut
+    // inside a character, is one more broken line and hides no other.
+    let entries: Vec<Value> = bytes
+        .split(|byte| *byte == b'\n')
+        .filter_map(|line| serde_json::from_slice(line).ok())
         .collect();
     let start = entries.len().saturating_sub(tail);
     Ok(entries[start..].to_vec())

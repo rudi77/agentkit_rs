@@ -1308,3 +1308,58 @@ fn work_state_clone_and_event_append() {
         );
     }
 }
+
+/// A journal with two events, followed by `tail`.
+fn journal_with_tail(name: &str, tail: &[u8]) -> std::path::PathBuf {
+    let dir = tmp_dir(name);
+    std::fs::create_dir_all(&dir).unwrap();
+    let project = event_line(1, &WorkEvent::ProjectCreated { project: project() });
+    let started = event_line(2, &WorkEvent::RunStarted { run: run("R-1") });
+    let mut content = format!("{project}\n{started}\n").into_bytes();
+    content.extend_from_slice(tail);
+    std::fs::write(dir.join(JOURNAL_FILE), content).unwrap();
+    dir
+}
+
+/// An event line that stops after the first of the two bytes of `ü`.
+fn cut_inside_a_character() -> Vec<u8> {
+    let mut line = "{\"schema_version\":\"1\",\"seq\":3,\"at\":0,\"event\":{\"kind\":\"Grü"
+        .as_bytes()
+        .to_vec();
+    line.pop();
+    line
+}
+
+#[test]
+fn a_last_line_cut_inside_a_multibyte_character_is_dropped() {
+    let dir = journal_with_tail("cut_character", &cut_inside_a_character());
+
+    assert_eq!(WorkStore::open_read_only(&dir).unwrap().seq, 2);
+    let store = WorkStore::open(&dir).unwrap();
+    assert_eq!(store.snapshot().seq, 2);
+    store
+        .submit(WorkEvent::WorkItemCreated {
+            item: item("W-1", 1),
+        })
+        .unwrap();
+    drop(store);
+    // The next event took the place of the incomplete line.
+    let reopened = WorkStore::open(&dir).unwrap();
+    assert_eq!(reopened.snapshot().items.len(), 1);
+    drop(reopened);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+#[test]
+fn a_complete_line_that_is_not_utf8_stays_an_error() {
+    let mut tail = cut_inside_a_character();
+    tail.push(b'\n');
+    let dir = journal_with_tail("broken_character", &tail);
+
+    let err = WorkStore::open(&dir).unwrap_err();
+    assert!(
+        matches!(&err, WorkError::Journal(text) if text.contains("line 3")),
+        "{err}"
+    );
+    std::fs::remove_dir_all(&dir).ok();
+}

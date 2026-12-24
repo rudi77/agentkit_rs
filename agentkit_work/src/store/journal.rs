@@ -173,23 +173,28 @@ struct Replay {
 fn read_replay(path: &Path, mut input: impl BufRead) -> Result<Replay, WorkError> {
     let io_error = |e| WorkError::Io(format!("{}: {e}", path.display()));
     let mut replay = Replay::default();
-    let mut raw = String::new();
+    // Bytes, not text: a crash can end the last line inside a multibyte
+    // character, and that is an incomplete line like any other.
+    let mut raw = Vec::new();
     let mut offset = 0u64;
     let mut number = 0u64;
     loop {
         raw.clear();
-        let bytes = input.read_line(&mut raw).map_err(io_error)?;
+        let bytes = input.read_until(b'\n', &mut raw).map_err(io_error)?;
         if bytes == 0 {
             break;
         }
         let start = offset;
         offset += bytes as u64;
         number += 1;
-        replay.needs_newline = !raw.ends_with('\n');
-        if raw.trim().is_empty() {
-            continue;
-        }
-        match parse_line(&raw) {
+        replay.needs_newline = !raw.ends_with(b"\n");
+        let parsed = match std::str::from_utf8(&raw) {
+            Ok(text) if text.trim().is_empty() => continue,
+            Ok(text) => parse_line(text),
+            Err(e) if replay.needs_newline => Err(LineError::Truncated(e.to_string())),
+            Err(e) => Err(LineError::Broken(e.to_string())),
+        };
+        match parsed {
             Ok(line) => {
                 replay.lines += 1;
                 if matches!(line, Line::Snapshot(..)) {
