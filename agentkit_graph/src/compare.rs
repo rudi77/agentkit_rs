@@ -20,7 +20,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::federation::{GraphFederation, GraphMember, USER_PREFIX};
-use crate::model::{normalize, ClaimStatus, GraphEntity};
+use crate::model::{name_marks, normalize, ClaimStatus, GraphEntity};
 use crate::retrieval::as_data;
 use crate::store::GraphIndex;
 
@@ -75,6 +75,18 @@ pub fn compare(federation: &GraphFederation, entities: &[String]) -> String {
 fn column(indexed: &[(Arc<GraphIndex>, &GraphMember, &str)], name: &str) -> Option<Column> {
     let mut label = None;
     let mut claims = Vec::new();
+    // `C`, `C#` and `C++` share an alias. Only one of them is meant: the one
+    // with exactly this name, or else the best hit.
+    let named: Vec<&Arc<GraphEntity>> = indexed
+        .iter()
+        .flat_map(|(index, member, _)| index.by_alias(name, &member.access.view))
+        .collect();
+    let marks_of = |e: &&Arc<GraphEntity>| name_marks(&e.canonical_name);
+    let marks = named
+        .iter()
+        .map(marks_of)
+        .find(|marks| *marks == name_marks(name))
+        .or_else(|| named.first().map(marks_of));
     for (index, member, prefix) in indexed {
         let view = &member.access.view;
         // Eine ID meint genau EIN Bundle: mit Präfix das des Benutzers, ohne
@@ -89,7 +101,11 @@ fn column(indexed: &[(Arc<GraphIndex>, &GraphMember, &str)], name: &str) -> Opti
         let hits = match by_id {
             Some(entity) => vec![entity],
             None if name.starts_with(USER_PREFIX) => Vec::new(),
-            None => index.by_alias(name, view),
+            None => {
+                let mut hits = index.by_alias(name, view);
+                hits.retain(|hit| Some(marks_of(hit)) == marks);
+                hits
+            }
         };
         for entity in hits {
             label.get_or_insert_with(|| entity.canonical_name.clone());
@@ -147,8 +163,9 @@ fn render(columns: &[Column]) -> String {
                     .collect()
             })
             .collect();
-        let objects = |cells: &[&Cell]| -> BTreeSet<String> {
-            cells.iter().map(|c| normalize(&c.object)).collect()
+        let objects = |cells: &[&Cell]| -> BTreeSet<(String, String)> {
+            let key = |c: &&Cell| (normalize(&c.object), name_marks(&c.object));
+            cells.iter().map(key).collect()
         };
         let verdict = if rows.iter().any(Vec::is_empty) {
             gaps += 1;

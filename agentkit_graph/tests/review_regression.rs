@@ -410,3 +410,33 @@ fn a_stored_name_cannot_leave_the_frame() {
         "{compared}"
     );
 }
+
+/// The counterpart of `c_csharp_und_cpp_sind_drei_entities` for reading.
+#[test]
+fn compare_keeps_c_and_cpp_apart() {
+    let store = Arc::new(GraphStore::in_memory());
+    let access = GraphAccess::session("tester", "ws", "run-1");
+    for (name, year) in [("C", "1972"), ("C++", "1985"), ("C#", "2000")] {
+        schreibe(&store, &access, name, "published", year);
+    }
+    for (project, language) in [("Project A", "C"), ("Project B", "C++")] {
+        schreibe(&store, &access, project, "written in", language);
+    }
+    let mut tools = ToolRegistry::new();
+    register_graph_tools(&mut tools, store, access);
+    let text = tools
+        .call("graph_compare", json!({"entities": ["C", "c++"]}))
+        .unwrap();
+    assert!(text.contains("abweichend=\"1\""), "{text}");
+    assert!(
+        text.contains("  C: 1972 [C-1]\n  C++: 1985 [C-2]"),
+        "{text}"
+    );
+    let text = tools
+        .call(
+            "graph_compare",
+            json!({"entities": ["Project A", "Project B"]}),
+        )
+        .unwrap();
+    assert!(text.contains("abweichend=\"1\""), "{text}");
+}
