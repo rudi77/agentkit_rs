@@ -99,6 +99,11 @@ impl Background {
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
     }
 
+    #[cfg(test)]
+    pub fn is_stopped(&self) -> bool {
+        self.stop.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
     /// Läuft noch etwas, dessen Ergebnis nicht abgeholt ist?
     pub fn has_open(&self) -> bool {
         self.running > 0

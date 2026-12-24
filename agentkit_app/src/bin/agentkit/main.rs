@@ -482,9 +482,14 @@ fn main() -> std::io::Result<()> {
     // `stdin_is_tty` kommt von oben: die Entscheidung „Skript oder Mensch"
     // gehört zum stdin-Kontrakt und wird nur EINMAL getroffen.
     let session_hooks = agentkit::WorkspaceHooks::start_session(&args.workspace)?;
-    repl(&mut agent, &mut renderer, &ctx, stdin_is_tty);
-    graph_session_end(&args, pal, &agent);
+    let ended_well = repl(&mut agent, &mut renderer, &ctx, stdin_is_tty);
+    if ended_well {
+        graph_session_end(&args, pal, &agent);
+    }
     session_hooks.session_end();
+    if !ended_well {
+        std::process::exit(ExitCode::GeneralError.code());
+    }
     Ok(())
 }
 

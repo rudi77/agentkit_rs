@@ -209,6 +209,8 @@ fn handle_mode(rest: &[&str], ctx: &ReplCtx) {
 
 enum Dispatch {
     Quit,
+    /// The agent is lost, the REPL cannot go on.
+    Crashed,
     Remember,
     Rejected,
 }
@@ -264,6 +266,14 @@ fn repl_dispatch(
         &TokenBudget::new(ctx.token_limit),
         None,
     );
+    let Some(back) = back else {
+        // The placeholder must neither answer the next task nor be saved.
+        eprintln!("The session cannot go on without its agent.");
+        if let Some(path) = ctx.session.filter(|p| std::path::Path::new(p).exists()) {
+            eprintln!("It is saved up to the last finished task. Go on with: --session {path}");
+        }
+        return Dispatch::Crashed;
+    };
     *agent = back;
     let Ok(final_text) = final_text else {
         return Dispatch::Rejected;
@@ -306,18 +316,25 @@ fn repl_dispatch(
     Dispatch::Remember
 }
 
-pub(super) fn repl(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx, stdin_is_tty: bool) {
+///
+/// `false` = the agent crashed. `agent` is only a placeholder then.
+pub(super) fn repl(
+    agent: &mut Agent,
+    renderer: &mut Renderer,
+    ctx: &ReplCtx,
+    stdin_is_tty: bool,
+) -> bool {
     // Interaktives Terminal -> Zeileneditor (History, Ctrl-A/E/W/U, Ctrl-R,
     // Mehrzeilen-Eingabe). Gepipter stdin -> schlichter Zeilen-Loop wie bisher:
     // der REPL bleibt scriptbar (liest Kommandos und Folge-Antworten bis EOF).
     if stdin_is_tty {
-        repl_editor(agent, renderer, ctx);
+        repl_editor(agent, renderer, ctx)
     } else {
-        repl_piped(agent, renderer, ctx);
+        repl_piped(agent, renderer, ctx)
     }
 }
 
-fn repl_piped(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) {
+fn repl_piped(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) -> bool {
     use std::io::BufRead;
     let pal = ctx.pal;
     let stdin = std::io::stdin();
@@ -327,15 +344,16 @@ fn repl_piped(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) {
         let mut line = String::new();
         if stdin.lock().read_line(&mut line).unwrap_or(0) == 0 {
             println!("\n{}Bye.{}", pal.gray, pal.reset);
-            return;
+            return true;
         }
         let user = line.trim();
         if user.is_empty() {
             continue;
         }
-        let action = repl_dispatch(user, agent, renderer, ctx, Box::new(|| {}));
-        if matches!(action, Dispatch::Quit) {
-            return;
+        match repl_dispatch(user, agent, renderer, ctx, Box::new(|| {})) {
+            Dispatch::Quit => return true,
+            Dispatch::Crashed => return false,
+            Dispatch::Remember | Dispatch::Rejected => {}
         }
     }
 }
@@ -589,7 +607,7 @@ fn keeping_ctrl_c<T>(create: impl FnOnce() -> T) -> T {
     create()
 }
 
-fn repl_editor(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) {
+fn repl_editor(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) -> bool {
     use rustyline::error::ReadlineError;
     let pal = ctx.pal;
 
@@ -637,8 +655,10 @@ fn repl_editor(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) {
                 }
                 // For the arrow keys; the file already has the entry.
                 let _ = rl.add_history_entry(raw);
-                if matches!(action, Dispatch::Quit) {
-                    return;
+                match action {
+                    Dispatch::Quit => return true,
+                    Dispatch::Crashed => return false,
+                    Dispatch::Remember | Dispatch::Rejected => {}
                 }
             }
             // Ctrl-C am Prompt: Zeile verworfen, weiter (Beenden via Ctrl-D//exit).
@@ -650,11 +670,11 @@ fn repl_editor(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) {
             }
             Err(ReadlineError::Eof) => {
                 println!("{}Bye.{}", pal.gray, pal.reset);
-                return;
+                return true;
             }
             Err(e) => {
                 eprintln!("{}Eingabefehler: {e}{}", pal.red, pal.reset);
-                return;
+                return true;
             }
         }
     }
@@ -1453,6 +1473,75 @@ mod tests {
             self.seen.lock().unwrap().push(stored);
             self.inner.stream(messages, tools)
         }
+    }
+
+    /// A crash ends the REPL instead of leaving it waiting, and the saved
+    /// session keeps its history.
+    #[test]
+    fn a_crashed_run_ends_the_repl_and_keeps_the_saved_session() {
+        let ws = tmp_ws("crash");
+        let file = ws.join("session.json");
+        std::fs::write(&file, "saved before").unwrap();
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (dir, session) = (ws.clone(), file.clone());
+        std::thread::spawn(move || {
+            let run = agentkit::RunHandle::new();
+            let handle = run.clone();
+            let mut tools = ToolRegistry::new();
+            // Holds the bus, as a helper in the background would.
+            tools.add("broken", "", serde_json::json!({}), move |_| {
+                std::mem::forget(handle.bus());
+                panic!("test")
+            });
+            let call = vec![agentkit::Chunk::tool(0, "a", "broken", "{}")];
+            let llm = Arc::new(agentkit::testing::FakeLlm::new(vec![call]));
+            let mut agent = Agent::builder(llm.clone())
+                .tools(tools)
+                .run_handle(run)
+                .build();
+            let mut renderer = Renderer {
+                show_steps: false,
+                quiet: true,
+                streaming: false,
+                pal: Pal::plain(),
+                to_stderr: true,
+                md: None,
+                spinner: false,
+                stream_json: false,
+            };
+            let model = agentkit::SwitchLlm::new(llm, "fake");
+            let (plan, hub, mcp_base) = (Plan::new(), McpHub::default(), ToolRegistry::new());
+            let perms = Mutex::new(Permissions::default());
+            let ctx = ReplCtx {
+                plan: &plan,
+                skills: None,
+                roles: &[],
+                hub: &hub,
+                mcp_base: &mcp_base,
+                pal: Pal::plain(),
+                session: session.to_str(),
+                workspace: dir.to_str().unwrap(),
+                model: &model,
+                reasoning_effort: None,
+                notify: false,
+                perms: &perms,
+                coding: None,
+                trace: None,
+                run_strategy: RunStrategy::default(),
+                plan_mode: std::cell::Cell::new(false),
+                pending_plan: std::cell::RefCell::new(None),
+                token_limit: None,
+                graph_dir: None,
+                ws_name: std::cell::RefCell::new(None),
+                prompt_commands: &[],
+            };
+            let action = submit_line("go", &mut agent, &mut renderer, &ctx, None);
+            tx.send(matches!(action, Dispatch::Crashed)).unwrap();
+        });
+        let crashed = rx.recv_timeout(std::time::Duration::from_secs(30));
+        assert_eq!(crashed, Ok(true), "the REPL waits or goes on");
+        assert_eq!(std::fs::read_to_string(&file).unwrap(), "saved before");
+        std::fs::remove_dir_all(&ws).ok();
     }
 
     /// Hook check, then the history file, then the model. A rejected prompt

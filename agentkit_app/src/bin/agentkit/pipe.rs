@@ -379,7 +379,7 @@ fn run_job(args: &Args, pal: Pal, task: &str, env: &JobEnv) -> JobResult {
                     }
                     // emit_single owns cached output even on a terminal.
                     renderer.quiet = true;
-                    let (_, result, _, _, _) = run_task(
+                    let (agent, result, _, _, _) = run_task(
                         agent,
                         (task, Default::default(), Box::new(|| {})),
                         &mut renderer,
@@ -389,6 +389,10 @@ fn run_job(args: &Args, pal: Pal, task: &str, env: &JobEnv) -> JobResult {
                         env.cancel,
                     );
                     return match result {
+                        // Crashed: the text is not the cached answer.
+                        Ok(_) if agent.is_none() => {
+                            JobResult::failed(ExitCode::GeneralError, total)
+                        }
                         Ok(answer) => finish_job(args, answer, total, true, false),
                         Err(reason) => rejected_job(args, &reason, total, renderer.quiet),
                     };
@@ -473,21 +477,21 @@ fn run_job(args: &Args, pal: Pal, task: &str, env: &JobEnv) -> JobResult {
         // too. Not when this attempt is retried: the retry starts from the
         // original session state and must not see this attempt's history.
         let will_retry = attempt < attempts && matches!(validated, Some(Err(_)));
-        if !will_retry {
+        if !will_retry && agent.is_some() {
             #[cfg(feature = "ctxman")]
             if let Some(save) = save_snapshot {
                 if let Err(e) = save() {
                     eprintln!("[WARN] Could not save the context snapshot: {e}");
                 }
             }
-            if let Some(path) = args.session.as_deref() {
-                save_session(&agent, path);
+            if let (Some(agent), Some(path)) = (&agent, args.session.as_deref()) {
+                save_session(agent, path);
             }
         }
         // A stage that answers in a structured format may be asked the same
         // task several times: no consolidation there.
-        if !structured {
-            graph_session_end(args, pal, &agent);
+        if let Some(agent) = agent.as_ref().filter(|_| !structured) {
+            graph_session_end(args, pal, agent);
         }
         if timed_out {
             return JobResult::failed(ExitCode::Timeout, total);
