@@ -1,6 +1,7 @@
 //! agentkit als Server: `mcp-serve` (MCP über stdio) und `acp` (Editoren).
 
 use std::path::{Path, PathBuf};
+use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
 use agentkit::coding::ApproveFn;
@@ -16,7 +17,7 @@ use super::ausfuehren::{run_task, TokenBudget};
 use super::freigabe::policy_ohne_rueckfrage;
 use super::render::Renderer;
 use super::sitzung::restore_history;
-use super::{install_ctrlc_handler, start, Pal, VERSION};
+use super::{install_ctrlc_handler, start, Pal, CURRENT_CANCEL, INT_COUNT, VERSION};
 
 /// `agentkit acp` over stdio: the end of stdin stops the current run.
 pub(super) const CANCEL_ON_DISCONNECT: &str = "--cancel-on-disconnect";
@@ -134,6 +135,10 @@ pub(super) fn run_mcp_serve(
                 spinner: false,
                 stream_json: false,
             };
+            // Set by the client or by Ctrl-C.
+            let cancel =
+                agentkit::mcp_server::current_cancel().unwrap_or_else(agentkit::new_cancel);
+            *CURRENT_CANCEL.lock().unwrap() = Some(cancel.clone());
             let (_, final_, hard_error, _, _) = run_task(
                 agent,
                 (&task, Default::default(), Box::new(|| {})),
@@ -141,8 +146,10 @@ pub(super) fn run_mcp_serve(
                 None,
                 agentkit::strategy::TurnSource::Model(delegate_args.run_strategy),
                 &TokenBudget::new(delegate_args.token_limit),
-                None,
+                Some(&cancel),
             );
+            *CURRENT_CANCEL.lock().unwrap() = None;
+            INT_COUNT.store(0, Ordering::SeqCst);
             let final_ = final_?;
             match classify_outcome(&final_, hard_error) {
                 Some(_) => Err(final_),
@@ -153,7 +160,7 @@ pub(super) fn run_mcp_serve(
     install_ctrlc_handler();
     // The server is one session: it ends when the client closes stdin.
     let session_hooks = agentkit::WorkspaceHooks::start_session(&args.workspace)?;
-    let result = agentkit::mcp_server::serve_with_skills(
+    let result = agentkit::mcp_server::serve_with_cancel(
         &registry,
         skills.as_ref(),
         std::io::stdin().lock(),

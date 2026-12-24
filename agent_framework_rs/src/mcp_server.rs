@@ -1,13 +1,20 @@
 //! Synchronous stdio MCP server, the counterpart to [`crate::mcp`].
 //!
 //! The caller selects the tools and, optionally, the skill documents to
-//! publish. Requests run one at a time. Only JSON-RPC messages belong on
-//! stdout, so diagnostics and delegated agent traces must go to stderr.
+//! publish. Requests run one at a time; with [`serve_with_cancel`] the client
+//! can cancel a call meanwhile. Only JSON-RPC messages belong on stdout, so
+//! diagnostics and delegated agent traces must go to stderr.
 
+use std::cell::RefCell;
 use std::io::{BufRead, Write};
+use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{sync_channel, Receiver, SyncSender};
+use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
+use crate::agent::{new_cancel, Cancel};
 use crate::jsonrpc::{self, error_msg, result_msg};
 use crate::skills::{body_after_frontmatter, SkillInfo, Skills};
 use crate::tools::{ToolEffect, ToolRegistry};
@@ -36,7 +43,156 @@ pub fn serve_with_skills(
     mut output: impl Write,
     version: &str,
 ) -> std::io::Result<()> {
-    let catalog = skills.map(|skills| {
+    let catalog = documents(skills);
+    let mut buf = Vec::new();
+    while read_request(&mut input, &mut buf, |reply| {
+        jsonrpc::write_line(&mut output, reply)
+    })? {
+        let reply = parse(&buf).map_or_else(Some, |msg| {
+            handle(registry, catalog.as_deref(), &msg, version)
+        });
+        if let Some(reply) = reply {
+            jsonrpc::write_line(&mut output, &reply)?;
+        }
+    }
+    Ok(())
+}
+
+/// Requests that wait for a running call. The client is slowed down after that.
+const QUEUE: usize = 1024;
+
+thread_local! {
+    static CURRENT_CALL: RefCell<Option<Cancel>> = const { RefCell::new(None) };
+}
+
+/// For a tool that runs under [`serve_with_cancel`]: is set once the client
+/// cancels this call. Only on the thread the tool was called on.
+pub fn current_cancel() -> Option<Cancel> {
+    CURRENT_CALL.with(|call| call.borrow().clone())
+}
+
+/// Like [`serve_with_skills`], but reads on while a tool runs. Calls still run
+/// one at a time. `ping` is answered at once. `notifications/cancelled` drops a
+/// waiting call and sets [`current_cancel`] of the running one; a cancelled call
+/// gets no reply. The end of the input cancels nothing.
+pub fn serve_with_cancel(
+    registry: &ToolRegistry,
+    skills: Option<&Skills>,
+    input: impl BufRead,
+    output: impl Write + Send,
+    version: &str,
+) -> std::io::Result<()> {
+    let catalog = documents(skills);
+    let server = Server {
+        handle: |msg: &Value| handle(registry, catalog.as_deref(), msg, version),
+        output: Mutex::new(output),
+        open: Mutex::default(),
+    };
+    let (queue, requests) = sync_channel(QUEUE);
+    std::thread::scope(|scope| {
+        let worker = scope.spawn(|| server.work(requests));
+        let read = server.read(input, queue);
+        let worked = worker.join().unwrap_or_else(|panic| resume_unwind(panic));
+        read.and(worked)
+    })
+}
+
+/// A request that waits or runs.
+#[derive(Clone)]
+struct Open {
+    id: Value,
+    /// Set by the client alone. A tool can also set its stop button itself, and
+    /// then the client still waits for a reply.
+    cancelled: Arc<AtomicBool>,
+    stop: Cancel,
+}
+
+struct Server<H, W> {
+    handle: H,
+    output: Mutex<W>,
+    /// In the order of the queue, the running one first.
+    open: Mutex<Vec<Open>>,
+}
+
+impl<H: Fn(&Value) -> Option<Value> + Sync, W: Write + Send> Server<H, W> {
+    fn write(&self, reply: &Value) -> std::io::Result<()> {
+        let mut output = self.output.lock().unwrap_or_else(|e| e.into_inner());
+        jsonrpc::write_line(&mut *output, reply)
+    }
+
+    fn open(&self) -> std::sync::MutexGuard<'_, Vec<Open>> {
+        self.open.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
+    fn read(
+        &self,
+        mut input: impl BufRead,
+        queue: SyncSender<(Value, Open)>,
+    ) -> std::io::Result<()> {
+        let mut buf = Vec::new();
+        while read_request(&mut input, &mut buf, |reply| self.write(reply))? {
+            let msg = match parse(&buf) {
+                Ok(msg) => msg,
+                Err(reply) => {
+                    self.write(&reply)?;
+                    continue;
+                }
+            };
+            let method = msg["method"].as_str().unwrap_or("");
+            let Some(id) = msg.get("id") else {
+                if method == "notifications/cancelled" {
+                    let id = &msg["params"]["requestId"];
+                    for request in self.open().iter().filter(|r| r.id == *id) {
+                        request.cancelled.store(true, Ordering::SeqCst);
+                        request.stop.store(true, Ordering::SeqCst);
+                    }
+                }
+                continue;
+            };
+            // While a call runs, everything else but `ping` keeps its place
+            // behind it.
+            let mut open = self.open();
+            if method == "ping" || (open.is_empty() && method != "tools/call") {
+                drop(open);
+                if let Some(reply) = (self.handle)(&msg) {
+                    self.write(&reply)?;
+                }
+                continue;
+            }
+            let request = Open {
+                id: id.clone(),
+                cancelled: Arc::default(),
+                stop: new_cancel(),
+            };
+            open.push(request.clone());
+            drop(open);
+            if queue.send((msg, request)).is_err() {
+                // The output is broken; `work` returns the error.
+                break;
+            }
+        }
+        Ok(())
+    }
+
+    fn work(&self, requests: Receiver<(Value, Open)>) -> std::io::Result<()> {
+        for (msg, request) in requests {
+            let cancelled = || request.cancelled.load(Ordering::SeqCst);
+            if !cancelled() {
+                CURRENT_CALL.with(|call| *call.borrow_mut() = Some(request.stop.clone()));
+                let reply = (self.handle)(&msg);
+                CURRENT_CALL.with(|call| call.borrow_mut().take());
+                if let Some(reply) = reply.filter(|_| !cancelled()) {
+                    self.write(&reply)?;
+                }
+            }
+            self.open().remove(0);
+        }
+        Ok(())
+    }
+}
+
+fn documents(skills: Option<&Skills>) -> Option<Vec<Document>> {
+    skills.map(|skills| {
         skills
             .shared_documents()
             .filter(|(info, _)| {
@@ -47,13 +203,21 @@ pub fn serve_with_skills(
                 info,
                 text,
             })
-            .collect::<Vec<_>>()
-    });
-    let mut buf = Vec::new();
+            .collect()
+    })
+}
+
+/// Reads the next line that is not blank into `buf`. `false` at the end of the
+/// input. A line over the limit is answered through `write` and skipped.
+fn read_request(
+    input: &mut impl BufRead,
+    buf: &mut Vec<u8>,
+    mut write: impl FnMut(&Value) -> std::io::Result<()>,
+) -> std::io::Result<bool> {
     loop {
-        match jsonrpc::read_bounded_line(&mut input, &mut buf, jsonrpc::MAX_LINE_BYTES) {
+        match jsonrpc::read_bounded_line(input, buf, jsonrpc::MAX_LINE_BYTES) {
             Ok(true) => {}
-            Ok(false) => return Ok(()),
+            Ok(false) => return Ok(false),
             // Only an oversized line leaves more than the limit in `buf`.
             Err(_) if buf.len() > jsonrpc::MAX_LINE_BYTES => {
                 // Answer before skipping, because the line may never end. Its
@@ -63,20 +227,16 @@ pub fn serve_with_skills(
                     -32600,
                     "Request exceeds the 32 MiB line limit",
                 );
-                jsonrpc::write_line(&mut output, &reply)?;
+                write(&reply)?;
                 if buf.last() != Some(&b'\n') {
-                    skip_line(&mut input)?;
+                    skip_line(input)?;
                 }
                 continue;
             }
             Err(e) => return Err(e),
         }
-        let line = buf.strip_suffix(b"\n").unwrap_or(&buf);
-        if std::str::from_utf8(line).is_ok_and(|text| text.trim().is_empty()) {
-            continue;
-        }
-        if let Some(reply) = handle_line(registry, catalog.as_deref(), line, version) {
-            jsonrpc::write_line(&mut output, &reply)?;
+        if !std::str::from_utf8(buf).is_ok_and(|text| text.trim().is_empty()) {
+            return Ok(true);
         }
     }
 }
@@ -98,23 +258,20 @@ fn skip_line(input: &mut impl BufRead) -> std::io::Result<()> {
     }
 }
 
+/// The message of a line, or the error reply for it.
+fn parse(line: &[u8]) -> Result<Value, Value> {
+    let line = line.strip_suffix(b"\n").unwrap_or(line);
+    serde_json::from_slice(line)
+        .map_err(|e| error_msg(&Value::Null, -32700, &format!("Parse-Fehler: {e}")))
+}
+
 /// Notifications have no ID and never receive a response.
-fn handle_line(
+fn handle(
     registry: &ToolRegistry,
     catalog: Option<&[Document]>,
-    line: &[u8],
+    msg: &Value,
     version: &str,
 ) -> Option<Value> {
-    let msg: Value = match serde_json::from_slice(line) {
-        Ok(v) => v,
-        Err(e) => {
-            return Some(error_msg(
-                &Value::Null,
-                -32700,
-                &format!("Parse-Fehler: {e}"),
-            ))
-        }
-    };
     let id = msg.get("id")?;
     let params = &msg["params"];
     let method = msg["method"].as_str().unwrap_or("");
@@ -309,9 +466,11 @@ fn call_tool(registry: &ToolRegistry, params: &Value) -> Value {
     let (text, is_error) = if !registry.has(name) {
         (format!("unbekanntes Tool '{name}'"), true)
     } else {
-        match registry.call(name, args) {
-            Ok(s) => (s, false),
-            Err(e) => (e, true),
+        // A crash must not end the server, or leave the client without a reply.
+        match catch_unwind(AssertUnwindSafe(|| registry.call(name, args))) {
+            Ok(Ok(s)) => (s, false),
+            Ok(Err(e)) => (e, true),
+            Err(_) => (format!("The tool '{name}' crashed."), true),
         }
     };
     json!({"content": [{"type": "text", "text": text}], "isError": is_error})

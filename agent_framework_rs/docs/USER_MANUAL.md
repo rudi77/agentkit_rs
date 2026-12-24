@@ -1028,6 +1028,12 @@ The usual options such as `--provider`, `--model`, `--hooks`, `--dry-run` and
 cannot ask for approval. It runs only programs on the allow list unless you
 pass `-y` to approve all commands.
 
+Calls run one at a time, but the server keeps reading. It answers `ping` at once. If the
+client cancels a call (`notifications/cancelled`), a delegated task stops like after Ctrl-C,
+a waiting call does not start, and neither gets a reply. A directly exposed tool that is
+already running runs to its end. The end of stdin cancels nothing: the server finishes the
+calls it has received.
+
 A request line longer than 32 MiB gets the error `-32600` with the id `null`.
 The server skips that line and keeps serving. If the knowledge graph cannot be
 opened when `agentkit` is called, that call returns an error and the server keeps
