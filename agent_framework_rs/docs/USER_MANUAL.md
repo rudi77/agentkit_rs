@@ -804,6 +804,10 @@ agentkit --session s.json "Und wo würdest du zuerst refactorn?"   # kennt die A
   Kontext-Druck wird intelligent verdichtet (dauerhafte Fakten landen vorher als
   JSONL in `DIR/facts.jsonl`), und der komplette Kontext überlebt als Snapshot in DIR jeden
   Neustart.
+- **The session file decides what the model remembers.** If its history differs from
+  the stored context, for example after a run with `--no-ctx` or `--tools`, the context
+  is rebuilt from the file. After you delete the file, the same name starts a new
+  conversation. An explicit `--ctx DIR` without a session file goes on from DIR.
 
 ---
 

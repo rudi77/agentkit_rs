@@ -158,6 +158,7 @@ impl Verlauf<'_> {
     pub(super) fn speichern(&self) -> Result<(), String> {
         #[cfg(feature = "ctxman")]
         if let Some(ctx) = self.context {
+            ctx.mirrors(&self.memory.messages);
             return ctx.save();
         }
         Ok(())
