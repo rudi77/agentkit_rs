@@ -269,7 +269,7 @@ Items         : awaiting_verification=4 canceled=0 completed=1 failed=1 pending=
 Plan          : Bis zu 7 Items gleichzeitig, 2 Stufen nacheinander.
 Blockiert     : W-2
 Wartend       : W-4
-Wartet auf Freigabe: W-5 (agentkit work approve|reject W-5 -p demo); W-6 (automatisierte Prüfung ('make test') durch einen Absturz unterbrochen — 'agentkit work run/resume demo' räumt automatisch auf); W-7 (wartet auf ein automatisch angelegtes Prüf-Item (Kind 'review') — siehe 'agentkit work items demo'); W-8 (verification 'peer_review' runs inside the attempt; if no 'agentkit work run' is active, it was interrupted and 'agentkit work run/resume demo' releases the item for a new attempt)
+Wartet auf Freigabe: W-5 (agentkit work approve|reject W-5 -p demo); W-6 (verification 'automated_tests(make test)' runs inside the attempt; if no 'agentkit work run' is active, it was interrupted and 'agentkit work run/resume demo' releases the item for a new attempt); W-7 (wartet auf ein automatisch angelegtes Prüf-Item (Kind 'review') — siehe 'agentkit work items demo'); W-8 (verification 'peer_review' runs inside the attempt; if no 'agentkit work run' is active, it was interrupted and 'agentkit work run/resume demo' releases the item for a new attempt)
 Schwarm-Items : W-3 (team)
 Git-Items     : W-1 (work/demo/W-1 @ abc123), W-2 (work/demo/W-2, noch kein Commit), W-3 (work/demo/W-3, noch kein Commit), W-4 (work/demo/W-4, noch kein Commit)
 Laufzeit      : <clock>s / 90s
@@ -350,9 +350,10 @@ fn status_json_carries_the_same_facts() {
                 {
                     "id": "W-6",
                     "policy": "automated_tests(make test)",
-                    "hint": "automatisierte Prüfung ('make test') durch einen Absturz \
-                        unterbrochen — 'agentkit work run/resume demo' räumt \
-                        automatisch auf",
+                    "hint": "verification 'automated_tests(make test)' runs inside the \
+                        attempt; if no 'agentkit work run' is active, it was \
+                        interrupted and 'agentkit work run/resume demo' releases \
+                        the item for a new attempt",
                 },
                 {
                     "id": "W-7",

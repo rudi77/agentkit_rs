@@ -182,31 +182,18 @@ fn verification_hint(project: &WorkProject, item: &WorkItem) -> String {
         VerificationPolicy::HumanApproval => {
             format!("agentkit work approve|reject {} -p {}", item.id, project.id)
         }
-        VerificationPolicy::AutomatedTests { command } => {
-            // `work.lock` sperrt das ganze Projektverzeichnis
-            // während eines Laufs (auch für `status`) — dieser
-            // Zustand ist hier also NIE "die Prüfung läuft gerade"
-            // (das löst synchron im selben Versuch auf), sondern
-            // immer ein Absturz mitten in der Prüfung (Befund des
-            // Code-Reviews). `work run`/`resume` räumt ihn beim
-            // nächsten Start automatisch auf (`recovery`).
-            format!(
-                "automatisierte Prüfung ('{command}') durch einen Absturz \
-                 unterbrochen — 'agentkit work run/resume {}' räumt automatisch auf",
-                project.id
-            )
-        }
         VerificationPolicy::IndependentAgent => format!(
             "wartet auf ein automatisch angelegtes Prüf-Item (Kind 'review') — \
              siehe 'agentkit work items {}'",
             project.id
         ),
-        // Synchronous like `AutomatedTests`, but a peer review
-        // can take minutes, and `status` reads the journal
+        // These run inside the attempt. `status` reads the journal
         // without the run's lock: the check may be running right
         // now. Without a running `work run` it is the trace of a
         // crash or a stop during the check.
-        VerificationPolicy::PeerReview | VerificationPolicy::Composite(_) => format!(
+        VerificationPolicy::AutomatedTests { .. }
+        | VerificationPolicy::PeerReview
+        | VerificationPolicy::Composite(_) => format!(
             "verification '{}' runs inside the attempt; if no 'agentkit work run' \
              is active, it was interrupted and 'agentkit work run/resume {}' \
              releases the item for a new attempt",
