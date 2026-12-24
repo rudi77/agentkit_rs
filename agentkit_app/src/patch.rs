@@ -2,8 +2,8 @@
 //! kommt ein Unified Diff statt geänderter Dateien.
 //!
 //! Zwei Teile, beide ohne neue Abhängigkeit: [`Worktree`] legt die Kopie an
-//! und vergleicht sie am Ende mit dem Original, [`unified_diff`] schreibt die
-//! Unterschiede einer Datei im Format, das `git apply` und `patch -p1` lesen.
+//! und vergleicht sie am Ende mit dem Stand vom Anfang, [`unified_diff`] schreibt
+//! die Unterschiede einer Datei im Format, das `git apply` und `patch -p1` lesen.
 //!
 //! Was hier NICHT isoliert ist: `run_shell` läuft in der Kopie, kann aber wie
 //! immer auch außerhalb des Workspaces wirken (`rm ~/x`). Die Kopie schützt
@@ -65,6 +65,9 @@ fn identity(path: &Path) -> io::Result<(u64, u64)> {
 pub struct Worktree {
     original: PathBuf,
     copy: PathBuf,
+    /// A second copy that stays as it is: the old side of the diff. The user may
+    /// go on working in `original`, and their edits are not the agent's.
+    base: PathBuf,
     root: PathBuf,
     #[cfg(unix)]
     root_id: (u64, u64),
@@ -109,6 +112,8 @@ impl Worktree {
             .file_name()
             .map(|n| n.to_os_string())
             .unwrap_or_else(|| "ws".into());
+        let mut base = name.clone();
+        base.push(".base");
         let mut copy = root.join(name);
         let repository = location.map(|(git_dir, prefix)| {
             if !prefix.is_empty() {
@@ -125,6 +130,7 @@ impl Worktree {
         });
         let tree = Worktree {
             original,
+            base: root.join(base),
             copy,
             #[cfg(unix)]
             root_id: identity(&root)?,
@@ -134,6 +140,7 @@ impl Worktree {
         };
         tree.copy_ignore_files_above()?;
         create_private_dir(&tree.copy)?;
+        create_private_dir(&tree.base)?;
         tree.copy_files(files)
     }
 
@@ -163,11 +170,15 @@ impl Worktree {
             if !meta.is_file() {
                 continue;
             }
+            let base = self.base.join(&rel);
             let dst = self.copy.join(&rel);
-            if let Some(parent) = dst.parent() {
-                std::fs::create_dir_all(parent)?;
+            for path in [&base, &dst] {
+                if let Some(parent) = path.parent() {
+                    std::fs::create_dir_all(parent)?;
+                }
             }
-            std::fs::copy(&src, &dst)?;
+            std::fs::copy(&src, &base)?;
+            std::fs::copy(&base, &dst)?;
             self.files.insert(rel);
         }
         Ok(self)
@@ -180,6 +191,12 @@ impl Worktree {
 
     /// Return a Git patch and warnings for binary or non-UTF-8 content.
     pub fn diff(&self) -> io::Result<(String, Vec<String>)> {
+        let compared = self.compare()?;
+        Ok((compared.patch, compared.omitted))
+    }
+
+    /// What the agent changed in its copy, and what the user changed meanwhile.
+    pub fn compare(&self) -> io::Result<Comparison> {
         let mut paths = self.files.clone();
         // In a repository only Git decides what does not belong to it.
         let skip = match self.repository {
@@ -190,14 +207,14 @@ impl Worktree {
             .into_iter()
             .filter(|p| !self.files.contains(p))
             .collect();
-        let mut warnings = Vec::new();
+        let mut result = Comparison::default();
         if let Some(repository) = &self.repository {
             // The rules the copy ends with: those are in the patch as well.
             match check_ignore(repository.git_in(&self.copy), &added) {
                 Ok(ignored) => added.retain(|p| !ignored.contains(p)),
                 Err(e) => {
                     // An ignored file may hold a secret.
-                    warnings.push(format!(
+                    result.omitted.push(format!(
                         "{} new file(s) omitted from patch, Git cannot tell which of them are \
                          ignored: {e}",
                         added.len()
@@ -208,28 +225,47 @@ impl Worktree {
         }
         paths.extend(added);
 
-        let mut patch = String::new();
+        let patch = &mut result.patch;
         let prefix = self.repository.as_ref().map_or("", |r| &r.prefix);
         for rel in &paths {
             let path = &format!("{prefix}{rel}");
-            let old = read_file(&self.original.join(rel))?;
+            let old = read_file(&self.base.join(rel))?;
             let new = read_file(&self.copy.join(rel))?;
+            if old == new {
+                continue;
+            }
+            // An error means the path is something else now, so changed as well.
+            if !read_file(&self.original.join(rel)).is_ok_and(|now| now == old) {
+                result.edited_meanwhile.push(rel.clone());
+            }
             if old.bytes == new.bytes {
-                if old.mode != new.mode {
-                    patch.push_str(&diff_header(path, old.mode, new.mode));
-                }
+                patch.push_str(&diff_header(path, old.mode, new.mode));
                 continue;
             }
             match (old.text(), new.text()) {
                 (Ok(a), Ok(b)) => {
                     patch.push_str(&diff_header(path, old.mode, new.mode));
-                    append_hunks(&mut patch, path, a, b);
+                    append_hunks(patch, path, a, b);
                 }
-                _ => warnings.push(format!("{rel}: changed binary file omitted from patch")),
+                _ => result
+                    .omitted
+                    .push(format!("{rel}: changed binary file omitted from patch")),
             }
         }
-        Ok((patch, warnings))
+        Ok(result)
     }
+}
+
+/// The result of [`Worktree::compare`].
+#[derive(Default)]
+pub struct Comparison {
+    /// The changes of the agent as a Git patch.
+    pub patch: String,
+    /// Warnings about changes that are not in the patch.
+    pub omitted: Vec<String>,
+    /// Files in the patch or in `omitted` that somebody else changed in the
+    /// workspace during the run: the patch does not know that edit.
+    pub edited_meanwhile: Vec<String>,
 }
 
 impl Drop for Worktree {
@@ -245,7 +281,7 @@ impl Drop for Worktree {
 
 const REGULAR_MODE: &str = "100644";
 
-#[derive(Default)]
+#[derive(Default, PartialEq)]
 struct PatchFile {
     // A missing file and an empty file both have zero bytes.
     mode: Option<&'static str>,
@@ -822,6 +858,55 @@ mod tests {
 
         assert_eq!(files_in(&patch), ["old.txt"]);
         assert!(warnings[0].starts_with("1 new file(s)"), "{warnings:?}");
+        drop(wt);
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+
+    /// The user goes on working while the agent works on its copy.
+    #[test]
+    fn edits_of_the_user_during_the_run_are_not_in_the_patch() {
+        let ws = reserve_root(&std::env::temp_dir(), u64::from(std::process::id())).unwrap();
+        for file in ["user.txt", "both.txt"] {
+            std::fs::write(ws.join(file), "start\n").unwrap();
+        }
+
+        let wt = Worktree::create(&ws).unwrap();
+        for file in ["user.txt", "both.txt", "new.txt"] {
+            std::fs::write(ws.join(file), "user\n").unwrap();
+        }
+        for file in ["both.txt", "new.txt", "agent.txt"] {
+            std::fs::write(wt.path().join(file), "agent\n").unwrap();
+        }
+
+        let compared = wt.compare().unwrap();
+        let patch = compared.patch;
+        assert!(!patch.contains("user"), "{patch}");
+        assert!(patch.contains("-start\n+agent\n"), "{patch}");
+        assert!(compared.omitted.is_empty(), "{:?}", compared.omitted);
+        assert_eq!(compared.edited_meanwhile, ["both.txt", "new.txt"]);
+        drop(wt);
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+
+    /// The other changes of the agent must not get lost because of it.
+    #[test]
+    fn a_directory_the_user_replaced_by_a_file_does_not_stop_the_patch() {
+        let ws = reserve_root(&std::env::temp_dir(), u64::from(std::process::id())).unwrap();
+        std::fs::create_dir(ws.join("src")).unwrap();
+        for file in ["src/a.txt", "b.txt"] {
+            std::fs::write(ws.join(file), "start\n").unwrap();
+        }
+
+        let wt = Worktree::create(&ws).unwrap();
+        for file in ["src/a.txt", "b.txt"] {
+            std::fs::write(wt.path().join(file), "agent\n").unwrap();
+        }
+        std::fs::remove_dir_all(ws.join("src")).unwrap();
+        std::fs::write(ws.join("src"), "file\n").unwrap();
+
+        let compared = wt.compare().unwrap();
+        assert_eq!(files_in(&compared.patch), ["b.txt", "src/a.txt"]);
+        assert_eq!(compared.edited_meanwhile, ["src/a.txt"]);
         drop(wt);
         std::fs::remove_dir_all(ws).unwrap();
     }
