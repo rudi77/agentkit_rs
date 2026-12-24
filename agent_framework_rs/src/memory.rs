@@ -10,7 +10,6 @@ use crate::llm::Llm;
 use crate::tools::ToolRegistry;
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::fs::OpenOptions;
 use std::io::Write as _;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
@@ -572,7 +571,7 @@ impl LongTermMemory {
                 let _ = std::fs::create_dir_all(parent);
             }
         }
-        if let Ok(mut f) = OpenOptions::new()
+        if let Ok(mut f) = crate::config::private_options()
             .create(true)
             .append(true)
             .open(&self.path)

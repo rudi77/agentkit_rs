@@ -7,10 +7,11 @@ use crate::domain::BlobRef;
 use crate::error::CtxmanError;
 
 /// Publish a complete blob or snapshot. Each writer owns its sibling
-/// file, including when multiple threads write the same destination.
+/// file, including when multiple threads write the same destination. On Unix
+/// only the user can read it: it holds the conversation.
 pub(crate) fn write_atomic(path: &Path, content: &[u8]) -> io::Result<()> {
     let temp = path.with_file_name(format!(".ctxman-{}.tmp", ulid::Ulid::new()));
-    let mut options = OpenOptions::new();
+    let mut options = private_options();
     let mut file = options.write(true).create_new(true).open(&temp)?;
     let write = || {
         file.write_all(content)?;
@@ -23,6 +24,24 @@ pub(crate) fn write_atomic(path: &Path, content: &[u8]) -> io::Result<()> {
         let _ = fs::remove_file(&temp);
     }
     result
+}
+
+/// Options for a file that only the user can read once it is created. Windows
+/// takes the rights from the directory.
+pub(crate) fn private_options() -> OpenOptions {
+    #[allow(unused_mut)]
+    let mut options = OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+}
+
+/// Takes the rights of other users on Unix from a file or directory of ctxman
+/// itself. Without success it stays as it is: the content is still correct.
+#[cfg_attr(not(unix), allow(unused_variables))]
+pub(crate) fn make_private(path: &Path, mode: u32) {
+    #[cfg(unix)]
+    let _ = std::fs::set_permissions(path, std::os::unix::fs::PermissionsExt::from_mode(mode));
 }
 
 /// A previous write may have left a truncated or corrupt blob under this
@@ -57,7 +76,10 @@ pub struct FileSystemBlobStore {
 
 impl FileSystemBlobStore {
     pub fn new(root: impl Into<PathBuf>) -> Self {
-        FileSystemBlobStore { root: root.into() }
+        let root = root.into();
+        // An older version created it readable for others.
+        make_private(&root, 0o700);
+        FileSystemBlobStore { root }
     }
 
     fn path_for(&self, key: &str) -> PathBuf {
@@ -68,6 +90,7 @@ impl FileSystemBlobStore {
 impl BlobStore for FileSystemBlobStore {
     fn put(&self, content: &[u8], content_type: &str) -> Result<BlobRef, CtxmanError> {
         std::fs::create_dir_all(&self.root)?;
+        make_private(&self.root, 0o700);
         let key = content_key(content);
         let target = self.path_for(&key);
 

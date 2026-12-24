@@ -90,10 +90,12 @@ impl JsonlEventSink {
                 std::fs::create_dir_all(parent)?;
             }
         }
-        let file = std::fs::OpenOptions::new()
+        let file = crate::storage::fs::private_options()
             .create(true)
             .append(true)
             .open(&path)?;
+        // An older version created it readable for others.
+        crate::storage::fs::make_private(&path, 0o600);
         Ok(JsonlEventSink {
             path,
             file: Mutex::new(file),

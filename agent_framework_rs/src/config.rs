@@ -520,6 +520,26 @@ pub fn trust_project_allow(config: &std::path::Path, key: &str) -> Result<(), St
     write_atomic(config, &neu).map_err(|e| fehler(&e))
 }
 
+/// Creates `dir` with missing parents. On Unix the new directories belong to
+/// the user alone; one that exists keeps its mode. On Windows they inherit the
+/// rights of the profile, which already keeps other users out.
+pub(crate) fn create_private_dir(dir: &std::path::Path) -> std::io::Result<()> {
+    let mut builder = std::fs::DirBuilder::new();
+    builder.recursive(true);
+    #[cfg(unix)]
+    std::os::unix::fs::DirBuilderExt::mode(&mut builder, 0o700);
+    builder.create(dir)
+}
+
+/// Options for a file that on Unix only the user can read once it is created.
+pub(crate) fn private_options() -> std::fs::OpenOptions {
+    #[allow(unused_mut)]
+    let mut options = std::fs::OpenOptions::new();
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    options
+}
+
 /// Write to an exclusive sibling file before replacing the target. Keeping
 /// both paths on the same filesystem allows an atomic rename and protects
 /// existing session or configuration data if the write is interrupted.
