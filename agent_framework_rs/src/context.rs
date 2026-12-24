@@ -25,7 +25,7 @@
 //! `ShortTermMemory::messages`; alle Appends laufen zusätzlich hierher.
 
 use crate::llm::{Llm, ModelUsage, Usage};
-use crate::memory::{is_system_prompt, LongTermMemory};
+use crate::memory::is_system_prompt;
 use crate::tools::{CarrierId, ToolRegistry};
 use serde_json::{json, Value};
 use std::collections::HashSet;
@@ -339,10 +339,10 @@ struct FilePromotionSink {
 
 impl PromotionSink for FilePromotionSink {
     fn write(&self, fact: &PromotedFact, _sink_url: &str) -> Result<(), CtxmanError> {
-        // Denselben Append-Pfad nutzen wie `remember`: LongTermMemory hängt an die
-        // JSONL-Datei an, ohne Bestehendes zu lesen oder umzuschreiben.
-        let ltm = LongTermMemory::new(&self.path.to_string_lossy());
-        ltm.remember(&fact.fact, vec!["ctxman".to_string(), fact.kind.clone()]);
+        // After an error ctxman keeps the segments the fact comes from.
+        crate::memory::append_fact(&self.path, &fact.fact, &fact.kind).map_err(|e| {
+            CtxmanError::Promotion(format!("{} cannot be written: {e}", self.path.display()))
+        })?;
         // Erst die Datei, dann der Zuhörer: sie ist der dokumentierte Ort der
         // Fakten, er eine Zugabe.
         let listener = self.listener.lock().expect("Fakten-Lock").clone();
@@ -1623,6 +1623,51 @@ mod tests {
         }
         assert_eq!(model.usage.lock().unwrap().len(), MAX_ABGEHOLT);
         assert_eq!(model.call_count.load(Ordering::SeqCst), MAX_ABGEHOLT + 1);
+    }
+
+    /// Lost facts must not count as saved: the segments they come from stay.
+    #[test]
+    fn facts_that_cannot_be_written_stop_the_compaction() {
+        let dir = temp_dir("facts_unwritable");
+        // A directory in the place of the file: every write fails.
+        std::fs::create_dir_all(dir.join("facts.jsonl")).unwrap();
+        let mut cfg = ManagedContextConfig::new(&dir);
+        cfg.budget_tokens = 1_000;
+        let ctx = ManagedContext::new(cfg, Arc::new(FakeLlm::new(vec![]))).unwrap();
+        for i in 0..8 {
+            ctx.add_user(&format!("{i}{}", "u ".repeat(100)));
+            ctx.add_assistant(Some("a"), &[]);
+        }
+        let before = ctx.session.lock().unwrap().segments().len();
+        assert!(!ctx.compact_now());
+        assert_eq!(ctx.session.lock().unwrap().segments().len(), before);
+        let events = serde_json::to_string(&ctx.take_events()).unwrap();
+        assert!(events.contains("segment_appended"), "{events}");
+        for unwanted in ["fact_promoted", "compaction_completed"] {
+            assert!(!events.contains(unwanted), "{events}");
+        }
+
+        let memory = crate::memory::LongTermMemory::new(dir.join("facts.jsonl").to_str().unwrap());
+        assert!(memory.remember("x", vec![]).starts_with("ERROR: "));
+        assert_eq!(memory.len(), 1, "for this session");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The disk was full in the middle of a line, even inside a character.
+    #[test]
+    fn a_cut_off_fact_does_not_damage_the_next_one() {
+        let dir = temp_dir("facts_cut_off");
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("facts.jsonl");
+        let mut content = br#"{"text":"first","tags":[]}"#.to_vec();
+        content.extend(b"\n{\"text\":\"caf\xc3");
+        std::fs::write(&path, content).unwrap();
+        crate::memory::append_fact(&path, "third", "fact").unwrap();
+        crate::memory::append_fact(&path, "fourth", "fact").unwrap();
+        let memory = crate::memory::LongTermMemory::new(path.to_str().unwrap());
+        assert_eq!(memory.len(), 3);
+        assert!(memory.recall("third", 1).contains("third"));
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     /// Die Naht für Frontends: ein promoteter Fakt geht in die Fakten-Datei
