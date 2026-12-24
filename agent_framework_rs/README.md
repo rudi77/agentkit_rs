@@ -1261,6 +1261,10 @@ Demo mode accepts text only. Images apply to one turn and bypass
 
 Diese Optionen machen agentkit zu einem Baustein wie `grep`, `jq` oder `xargs`.
 
+`--patch`, `--check`, `--schema`, `--each` and `-o` need a task. An interactive session (REPL, TUI)
+and the servers (`acp`, `mcp-serve`, `gateway`) refuse them with exit 3. `--timeout`, `--cache`,
+`--format` and `--print` have no effect in a session, and a warning says so.
+
 | Option | Wirkung |
 |---|---|
 | `--tools none` | Run a text filter without coding tools, MCP servers or project instructions. Omit `--ctx DIR` as well, since it can register `expand_context_ref`. |

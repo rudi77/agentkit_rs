@@ -32,8 +32,15 @@ fn reject_image_flag(args: &super::Args) {
 }
 
 /// These options belong to a single run. A server has to refuse them: it would
-/// run without the limit or the file the user has asked for.
+/// run without the limit, the file or the copy the user has asked for.
 pub(super) fn check_single_run_options(args: &super::Args) -> Result<(), String> {
+    let promises = super::pipe::one_shot_promises(args);
+    if !promises.is_empty() {
+        return Err(format!(
+            "{} works only in a one-shot run, not on a server (acp, mcp-serve, gateway).",
+            promises.join(", ")
+        ));
+    }
     let name = if args.timeout.is_some() {
         "--timeout (or \"timeout\" in a profile)"
     } else if args.trace.is_some() {
