@@ -151,7 +151,8 @@ all reported tokens under the primary model name. Jobs that switch skip the
 result cache write.
 
 Redirects of a model endpoint are not followed, because the API key would go along: the run ends
-with `HTTP 3xx` and names the target. Set the final address as the base URL.
+with `HTTP 3xx` and names the target. Set the base URL to the API root of that target, without the
+path of the single call (such as `/chat/completions`).
 
 **Anthropic** läuft über die native Messages API, nicht über einen OpenAI-Umweg: der
 wiederholte Teil des Verlaufs wird aus dem Prompt-Cache gelesen (in der Bilanzzeile als

@@ -1288,15 +1288,19 @@ mod openai {
         fn from(e: ureq::Error) -> Self {
             match e {
                 ureq::Error::Status(code, resp) => {
+                    let retry_after = resp.header("Retry-After").map(String::from);
                     // The body of a redirect says nothing; its target does.
-                    let target = resp
-                        .header("Location")
-                        .filter(|_| (300..400).contains(&code))
-                        .map(crate::config::url_for_display);
+                    let body = if (300..400).contains(&code) {
+                        resp.header("Location")
+                            .map(crate::config::url_for_display)
+                            .unwrap_or_default()
+                    } else {
+                        resp.into_string().unwrap_or_default()
+                    };
                     Failure::Status {
                         code,
-                        retry_after: resp.header("Retry-After").map(String::from),
-                        body: target.unwrap_or_else(|| resp.into_string().unwrap_or_default()),
+                        retry_after,
+                        body,
                     }
                 }
                 other => Failure::Other(Box::new(other)),

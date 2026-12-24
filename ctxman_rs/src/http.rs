@@ -207,7 +207,16 @@ mod tests {
         server.join().unwrap();
 
         let (url, server) = redirecting();
-        let err = send_json(post(&url), json!({})).unwrap_err();
+        let fact = PromotedFact {
+            fact: "f".into(),
+            source_session: "s".into(),
+            source_turn: 1,
+            kind: "decision".into(),
+        };
+        let err = WebhookPromotionSink
+            .write(&fact, &url)
+            .unwrap_err()
+            .to_string();
         assert!(err.contains("HTTP 302"), "{err}");
         server.join().unwrap();
     }
