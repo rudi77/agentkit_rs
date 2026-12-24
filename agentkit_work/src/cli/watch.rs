@@ -68,6 +68,9 @@ fn watch_waiting_str(
                 .collect();
             format!("läuft: {}", list.join(", "))
         }
+        Some(Decision::Integrate(id)) => {
+            format!("ready: the runtime merges the item branches ({id}) with the next 'agentkit work run'")
+        }
         Some(Decision::Run(id)) => {
             format!("bereit: {id} würde starten, sobald 'agentkit work run' läuft")
         }

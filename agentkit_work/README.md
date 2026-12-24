@@ -1076,6 +1076,13 @@ und gemergte Item-IDs stehen in der `summary` des `AttemptFinished` dieses Versu
 (derselbe Befund 2 wie bei `GitCommitted` oben): der Statusübergang läuft ohnehin über das normale
 `WorkItemCompleted`, und eine zweite, sonst ungenutzte `summary` wäre reine Duplikation gewesen.
 
+**An interrupted integration is repeated by the runtime.** If the process ends between the start and
+the end of the integration, the item goes back to `Pending` with the next `run`/`resume`. The
+scheduler never hands it to an agent: once everything else is done it answers `Decision::Integrate`,
+and the runtime claims the same item again and merges all branches again (a branch that is already
+in is a no-op). If the process ended inside a merge, the run stops with a message until a person has
+ended that merge with `git merge --abort`.
+
 **Merge-Konflikt: kein automatischer Auflösungsversuch.** §28 nennt automatische Git-Merges
 ausdrücklich als nicht im Umfang — ein Konflikt kann nur ein Mensch (oder ein Agent mit vollem
 Kontext) sinnvoll auflösen, ein automatischer Versuch könnte fachlich falsche Ergebnisse
