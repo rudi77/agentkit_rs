@@ -30,6 +30,10 @@ impl CompactionPlan {
 /// Unit-weise akkumuliert, bis die nächste Unit `max_share × budget_tokens` überschreiten
 /// würde. Kein I/O, keine Mutationen.
 ///
+/// The window takes at least two units, also above that limit. Otherwise one large
+/// unit at the start would block every compaction, until its TTL ends. The newest
+/// unit is never taken for this reason: the model still works with it.
+///
 /// Spec §2.4: Compaction operiert auf Units, nie auf Einzel-Segmenten. Eine gekoppelte
 /// tool_call+tool_result-Unit wird atomar behandelt — entweder ganz oder gar nicht
 /// ausgewählt, damit keine verwaisten tool_use/tool_result-Blöcke im Render entstehen.
@@ -51,10 +55,12 @@ pub fn plan_compaction(segments: &[Segment], policy: &PolicyConfig) -> Compactio
     // Spec §2.4: gekoppelte tool_call+tool_result-Paare bilden eine Unit — atomar behandelt.
     // Gepinnt wird auf UNIT-Ebene ausgeschlossen: ein gepinntes Segment schützt seine
     // ganze Unit (sonst entstünde derselbe Orphan über den Pin).
-    let units: Vec<_> = group_into_units(&candidates)
+    let units = group_into_units(&candidates);
+    let newest = units.len().saturating_sub(1);
+    let units = units
         .into_iter()
-        .filter(|u| u.segments.iter().all(|s| !s.pinned()))
-        .collect();
+        .enumerate()
+        .filter(|(_, u)| u.segments.iter().all(|s| !s.pinned()));
 
     // Spec §3.3 / §2.4: Tokenbudget-Obergrenze = max_share × budget_tokens.
     // Akkumulieren UNIT BY UNIT — eine Unit wird ganz aufgenommen oder gar nicht.
@@ -62,11 +68,12 @@ pub fn plan_compaction(segments: &[Segment], policy: &PolicyConfig) -> Compactio
     let mut selected_units = Vec::new();
     let mut accumulated: i64 = 0;
 
-    for unit in units {
+    for (i, unit) in units {
         let unit_tokens: i64 = unit.segments.iter().map(|s| i64::from(s.tokens())).sum();
 
         // Spec §3.3: stopp BEVOR die nächste Unit das Limit überschreiten würde.
-        if !selected_units.is_empty() && (accumulated + unit_tokens) as f64 > token_limit {
+        let enough = selected_units.len() >= 2 || i == newest;
+        if enough && (accumulated + unit_tokens) as f64 > token_limit {
             break;
         }
 

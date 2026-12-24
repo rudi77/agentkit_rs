@@ -280,7 +280,8 @@ Der Host steuert, wann GC läuft — `render` liefert die Empfehlung (`recommend
 facts are kept only with a `PromotionSink`; without one, step 2 is skipped.
 
 1. **Prepare the summary.** Select the oldest unpinned working units within
-   `max_share` of the budget. The window includes live and externalized segments
+   `max_share` of the budget, but at least two units if a newer one stays: a single
+   large unit would otherwise block every compaction. The window includes live and externalized segments
    together, so a tool call stays with its result. A pin protects the entire unit.
    `WindowItem::label` gives the model the segment kind and source, for example
    `[tool_call: run_shell]`. An empty or whitespace-only summary returns

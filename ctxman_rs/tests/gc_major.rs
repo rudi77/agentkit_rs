@@ -73,6 +73,40 @@ fn plan_compaction_erstes_element_immer_aufgenommen_dann_no_op() {
     assert!(plan.is_no_op());
 }
 
+/// A large unit at the start, or behind an earlier summary, must not block the
+/// compaction for as long as it lives.
+#[test]
+fn a_unit_above_the_cap_does_not_block_the_compaction() {
+    let sid = Ulid::new();
+    let policy = small_policy(1000, 0.5); // limit = 500
+    let large = live_working(sid, 600, false, 2);
+    let older = live_working(sid, 50, false, 1);
+    let newer = [
+        live_working(sid, 50, false, 3),
+        live_working(sid, 50, false, 4),
+    ];
+
+    let segments = [large.clone(), newer[0].clone(), newer[1].clone()];
+    let plan = plan_compaction(&segments, &policy);
+    assert_eq!(plan.source_segment_ids, [large.id(), newer[0].id()]);
+
+    let segments = [older.clone(), large.clone(), newer[0].clone()];
+    let plan = plan_compaction(&segments, &policy);
+    assert_eq!(plan.source_segment_ids, [older.id(), large.id()]);
+
+    // The newest unit stays: the model still works with it.
+    let segments = [older.clone(), large.clone()];
+    assert!(plan_compaction(&segments, &policy).is_no_op());
+    // It can also be a pinned one.
+    let segments = [
+        older.clone(),
+        large.clone(),
+        live_working(sid, 150, true, 5),
+    ];
+    let plan = plan_compaction(&segments, &policy);
+    assert_eq!(plan.source_segment_ids, [older.id(), large.id()]);
+}
+
 // AC8: oldest_seq = kleinste seq unter den ausgewählten Segmenten (Eingabe ungeordnet).
 #[test]
 fn plan_compaction_oldest_seq_ist_min_seq() {
