@@ -19,6 +19,15 @@ fn is_fence(line: &str) -> bool {
 /// Splits a text into messages, at line ends where possible. A code block cut
 /// in two is closed in the first message and opened again in the next.
 pub(super) fn split(text: &str) -> Vec<String> {
+    split_at(text, true)
+}
+
+/// Like [`split`], for text that is shown as it is: nothing is added.
+pub(super) fn split_plain(text: &str) -> Vec<String> {
+    split_at(text, false)
+}
+
+fn split_at(text: &str, fences: bool) -> Vec<String> {
     let mut parts = Vec::new();
     let mut part = String::new();
     let mut in_code = false;
@@ -48,7 +57,7 @@ pub(super) fn split(text: &str) -> Vec<String> {
             rest = &rest[cut..];
         }
         part.push_str(rest);
-        if is_fence(line) {
+        if fences && is_fence(line) {
             in_code = !in_code;
         }
     }
@@ -167,5 +176,13 @@ mod tests {
             assert!(units(part) <= 4096);
         }
         assert_eq!(parts.concat().matches("0123456789").count(), 1000);
+    }
+
+    #[test]
+    fn plain_text_is_split_without_additions() {
+        let text = format!("```\n{}```\nend\n", "rm -rf build\n".repeat(700));
+        let parts = split_plain(&text);
+        assert!(parts.len() > 2);
+        assert_eq!(parts.concat(), text);
     }
 }

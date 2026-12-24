@@ -9,7 +9,7 @@ use std::time::Duration;
 use serde_json::{json, Value};
 
 use crate::channel::{Channel, FileRef, Inbound, InboundEvent, Outbound, Style};
-use markup::{split, to_html};
+use markup::{split, split_plain, to_html};
 
 /// Read by the gateway; the agent process does not get to see it.
 pub const TOKEN_ENV: &str = "AGENTKIT_TELEGRAM_TOKEN";
@@ -184,7 +184,10 @@ impl Channel for Telegram {
     }
 
     fn send(&self, chat: &str, message: Outbound) -> Result<String, String> {
-        let parts = split(message.text);
+        let parts = match message.style {
+            Style::Plain => split_plain(message.text),
+            Style::Markdown => split(message.text),
+        };
         let mut id = String::new();
         for (i, part) in parts.iter().enumerate() {
             let mut markup = Value::Null;
@@ -205,7 +208,7 @@ impl Channel for Telegram {
     }
 
     fn edit(&self, chat: &str, message: &str, text: &str) -> Result<(), String> {
-        let text = split(text).into_iter().next().unwrap_or_default();
+        let text = split_plain(text).into_iter().next().unwrap_or_default();
         let params = json!({"chat_id": chat, "message_id": message.parse::<i64>().ok(),
             "text": text, "link_preview_options": {"is_disabled": true}});
         self.call_patiently("editMessageText", &params)

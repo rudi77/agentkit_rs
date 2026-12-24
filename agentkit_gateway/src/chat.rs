@@ -680,10 +680,14 @@ impl Chat {
         let content: Vec<&str> = blocks
             .filter_map(|b| b["content"]["text"].as_str())
             .collect();
+        // The buttons must never stand below only a part of what they allow.
+        let mut shown = Ok(String::new());
         if !content.is_empty() {
             self.run.answer.clear();
             self.run.narration.clear();
-            self.send(&content.join("\n\n"), Style::Markdown);
+            shown = self
+                .channel
+                .send(&self.id, plain(&visible(&content.join("\n\n"))));
         }
         let options: Vec<(String, String)> = params["options"]
             .as_array()
@@ -693,11 +697,9 @@ impl Chat {
             .collect();
         let labels: Vec<String> = options.iter().map(|(_, label)| label.clone()).collect();
         let title = call["title"].as_str().unwrap_or("Permission request");
-        let mut text = title.to_string();
-        // The buttons must never stand below only a part of a command.
-        let mut shown = Ok(String::new());
+        let mut text = visible(title);
         if text.chars().count() > QUESTION_CHARS {
-            shown = self.channel.send(&self.id, plain(&text));
+            shown = shown.and_then(|_| self.channel.send(&self.id, plain(&text)));
             text = "Allow the request above?".to_string();
         }
         let sent = shown.and_then(|_| {
@@ -827,6 +829,25 @@ fn plain(text: &str) -> Outbound<'_> {
     }
 }
 
+/// Text the user decides about. Characters that show nothing or turn the
+/// reading direction appear as `\u{202e}`: `report.txt.exe` could look like
+/// `report.exe.txt`.
+fn visible(text: &str) -> String {
+    let hidden = |c: char| {
+        (c.is_control() && c != '\n' && c != '\t')
+            || matches!(c, '\u{ad}' | '\u{61c}' | '\u{200b}' | '\u{200e}' | '\u{200f}'
+                | '\u{202a}'..='\u{202e}' | '\u{2060}'..='\u{2069}' | '\u{feff}')
+    };
+    let mut out = String::with_capacity(text.len());
+    for c in text.chars() {
+        match hidden(c) {
+            true => out.extend(c.escape_unicode()),
+            false => out.push(c),
+        }
+    }
+    out
+}
+
 /// `/get a.txt` → `("get", "a.txt")`. In groups clients append the name of the
 /// bot (`/stop@my_bot`). A path such as `/srv/x` is no command.
 fn command(text: &str) -> Option<(String, &str)> {
@@ -847,3 +868,6 @@ fn shorten(text: &str, limit: usize) -> String {
 #[cfg(test)]
 #[path = "chat_tests.rs"]
 pub(crate) mod tests;
+
+#[cfg(test)]
+mod delivery_tests;
