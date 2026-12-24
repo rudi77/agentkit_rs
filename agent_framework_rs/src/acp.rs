@@ -14,7 +14,8 @@
 //!
 //! With [`serve_sessions`] and [`ServerOptions::stored_sessions`] the history of
 //! a session is kept in a file after each turn, and `session/load` continues it,
-//! also over a new connection or in a new process.
+//! also over a new connection or in a new process. A turn that is still ending
+//! when its connection is gone does not overwrite what was stored since.
 //!
 //! Each turn runs on a worker so the reader can still handle permission
 //! replies, cancellation and further `session/prompt` requests. Overlapping
@@ -39,11 +40,11 @@
 use std::collections::{HashMap, HashSet};
 use std::io::{BufRead, Write};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
-use std::path::PathBuf;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::time::{Duration, Instant, SystemTime};
 
 use serde_json::{json, Value};
 
@@ -182,6 +183,40 @@ impl Session {
     /// Not once the worker has failed: nothing can run in this session then.
     fn is_open(&self) -> bool {
         self.cancel.lock().unwrap().is_some() || self.agent.lock().unwrap().is_some()
+    }
+}
+
+/// The file with the history of a session.
+struct HistoryFile {
+    path: PathBuf,
+    /// The state this connection loaded or wrote last.
+    known: Mutex<Option<(SystemTime, u64)>>,
+}
+
+impl HistoryFile {
+    fn new(path: PathBuf) -> Self {
+        let known = Mutex::new(Self::state(&path));
+        HistoryFile { path, known }
+    }
+
+    /// `None` = there is no file. Every save replaces the file, so its time
+    /// changes with it.
+    fn state(path: &Path) -> Option<(SystemTime, u64)> {
+        let meta = std::fs::metadata(path).ok()?;
+        Some((meta.modified().ok()?, meta.len()))
+    }
+
+    /// Stores the history of `agent`. After the end of the connection
+    /// (`closed`) the client may already have continued the session elsewhere:
+    /// then the file is newer than this agent and stays.
+    fn save(&self, agent: &Agent, closed: bool) -> Result<(), String> {
+        let mut known = self.known.lock().unwrap();
+        if closed && Self::state(&self.path) != *known {
+            return Err("it was continued over another connection".into());
+        }
+        agent.memory.save(&self.path.to_string_lossy())?;
+        *known = Self::state(&self.path);
+        Ok(())
     }
 }
 
@@ -348,7 +383,8 @@ pub fn serve_sessions(
         (SessionMode::Ask, strategy)
     };
     let mut sessions: HashMap<String, Arc<Session>> = HashMap::new();
-    let mut files: HashMap<String, PathBuf> = HashMap::new();
+    let mut files: HashMap<String, Arc<HistoryFile>> = HashMap::new();
+    let closed = Arc::new(AtomicBool::new(false));
     let mut auftraege: Vec<std::thread::JoinHandle<()>> = Vec::new();
 
     for msg in inbox {
@@ -399,7 +435,9 @@ pub fn serve_sessions(
                         if resume {
                             replay_history(&agent.memory.messages, &wire, &sid);
                         }
-                        files.extend(file.map(|file| (sid.clone(), file)));
+                        files.extend(
+                            file.map(|file| (sid.clone(), Arc::new(HistoryFile::new(file)))),
+                        );
                         sessions.insert(
                             sid.clone(),
                             Arc::new(Session {
@@ -467,18 +505,19 @@ pub fn serve_sessions(
                 drop(active);
                 let wire = wire.clone();
                 let file = files.get(&sid).cloned();
+                let closed = closed.clone();
                 auftraege.push(std::thread::spawn(move || {
                     // Before the first turn too: other state of a session
                     // counts as orphaned as long as its file does not exist
                     // (`sweep_context_dirs`).
                     let save = |agent: &Agent| {
                         if let Some(file) = &file {
-                            if let Err(e) = agent.memory.save(&file.to_string_lossy()) {
+                            if let Err(e) = file.save(agent, closed.load(Ordering::SeqCst)) {
                                 eprintln!("[WARN] acp: session {sid} is not stored: {e}");
                             }
                         }
                     };
-                    if file.as_ref().is_some_and(|file| !file.exists()) {
+                    if file.as_ref().is_some_and(|file| !file.path.exists()) {
                         save(&agent);
                     }
                     let result = catch_unwind(AssertUnwindSafe(|| {
@@ -539,6 +578,7 @@ pub fn serve_sessions(
             (_, None) => {}
         }
     }
+    closed.store(true, Ordering::SeqCst);
     if options.cancel_on_disconnect {
         for session in sessions.values() {
             session.cancel();
@@ -2453,6 +2493,83 @@ mod tests {
         assert_eq!(unknown["error"]["message"], "not stored");
         client.close();
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The connection breaks during a turn, and the client goes on over a new
+    /// one before the old turn has ended (issue #711).
+    #[test]
+    fn a_turn_that_ends_late_does_not_overwrite_the_continued_session() {
+        for continued in [true, false] {
+            let dir = std::env::temp_dir().join(format!(
+                "agentkit_acp_late_{continued}_{}",
+                std::process::id()
+            ));
+            let _ = std::fs::remove_dir_all(&dir);
+            let (started, has_started) = channel();
+            let (release, released) = channel::<()>();
+            // Only the agent of the first connection waits in its tool.
+            let gate = Arc::new(Mutex::new(Some((started, released))));
+            let files = dir.clone();
+            let factory: SessionFactory = Arc::new(move |session: SessionRequest| {
+                let file = files.join(format!("{}.json", session.id));
+                let gate = gate.clone();
+                let mut tools = ToolRegistry::new();
+                tools.add("wait", "Waits.", json!({"type": "object"}), move |_| {
+                    let (started, released) = gate.lock().unwrap().take().unwrap();
+                    started.send(()).unwrap();
+                    let _ = released.recv();
+                    Ok("late".into())
+                });
+                let script = if session.resume {
+                    vec![vec![Chunk::text("new answer")]]
+                } else {
+                    vec![
+                        vec![Chunk::text("first answer")],
+                        vec![Chunk::tool(0, "c1", "wait", "{}")],
+                    ]
+                };
+                let mut agent = Agent::new(Arc::new(FakeLlm::new(script)), tools);
+                if session.resume {
+                    let history = crate::ShortTermMemory::load(file.to_str().unwrap())?;
+                    agent.adopt_history(history);
+                }
+                Ok((agent, Some(file)))
+            });
+            let prompt = |sid: &Value, text: &str| json!({"sessionId": sid, "prompt": [{"type": "text", "text": text}]});
+            let options = ServerOptions {
+                cancel_on_disconnect: true,
+                ..STORED
+            };
+
+            let old = Client::connect(factory.clone(), options);
+            let (_, new) = old.ask("session/new", json!({"cwd": "/p"}));
+            let sid = new["result"]["sessionId"].clone();
+            old.ask("session/prompt", prompt(&sid, "task one"));
+            let request = json!({"jsonrpc": "2.0", "id": "late", "method": "session/prompt", "params": prompt(&sid, "task two")});
+            old.input.send(format!("{request}\n").into_bytes()).unwrap();
+            has_started.recv_timeout(Duration::from_secs(10)).unwrap();
+            let Client { input, server, .. } = old;
+            drop(input);
+
+            if continued {
+                let client = Client::connect(factory, options);
+                client.ask("session/load", json!({"sessionId": sid, "cwd": "/p"}));
+                let (_, reply) = client.ask("session/prompt", prompt(&sid, "task three"));
+                assert_eq!(reply["result"]["stopReason"], "end_turn");
+                client.close();
+            }
+            release.send(()).unwrap();
+            server.join().unwrap();
+
+            let file = dir.join(format!("{}.json", sid.as_str().unwrap()));
+            let stored = std::fs::read_to_string(file).unwrap();
+            assert!(stored.contains("task one"), "{stored}");
+            assert_eq!(stored.contains("task three"), continued, "{stored}");
+            assert_eq!(stored.contains("new answer"), continued, "{stored}");
+            // Without a successor the turn that was cut off is still kept.
+            assert_eq!(stored.contains("task two"), !continued, "{stored}");
+            std::fs::remove_dir_all(&dir).ok();
+        }
     }
 
     #[test]
