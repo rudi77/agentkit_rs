@@ -252,6 +252,11 @@ Check the output before sharing it.
 > `.env` selbst ein (siehe [Kochbuch](#14-workflows-bauen--das-kochbuch)). Halte Keys aus
 > Skripten und aus der Versionsverwaltung heraus (`.gitignore`).
 
+> A project `.env` cannot set variables that start programs or switch off prompts (`PATH`,
+> `AGENTKIT_HOOKS`, …), nor variables that move the user configuration of Git or another tool
+> (`XDG_*`, `APPDATA`, `DOCKER_CONFIG`, `KUBECONFIG`, `CARGO_HOME`, …). agentkit names what it
+> skipped at the start; if you want such a value, set it as a real environment variable.
+
 ---
 
 ## 4. Die Betriebsarten

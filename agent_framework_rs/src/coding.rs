@@ -1780,10 +1780,18 @@ impl CodingTools {
     }
 
     /// The one way to a git child that runs without approval: [`hardened_git`]
-    /// under the write limit of `--sandbox`. The check of the configuration and
-    /// the call it clears both come from here, so they see the same one.
+    /// under the write limit of `--sandbox`, without a user configuration the
+    /// workspace provides ([`GIT_CONFIG_DIR_VARS`]). The check of the
+    /// configuration and the call it clears both come from here, so they see
+    /// the same one.
     pub(crate) fn git_child(&self, repo: &Path) -> Result<Command, String> {
         let mut cmd = hardened_git(repo);
+        for var in GIT_CONFIG_DIR_VARS {
+            let dir = std::env::var_os(var);
+            if dir.is_some_and(|dir| provided_by(&self.inner.workspace, Path::new(&dir))) {
+                cmd.env_remove(var);
+            }
+        }
         self.sandbox_shell(&mut cmd)?;
         Ok(cmd)
     }
@@ -3211,7 +3219,9 @@ const IGNORE_DIRTY_SUBMODULES: &str = "--ignore-submodules=dirty";
 ///
 /// Not guaranteed: the user's and the system's Git configuration and the
 /// environment are trusted and may name programs; only variables that replace
-/// a configuration file are dropped ([`GIT_CONFIG_FILE_VARS`]). Git may read outside the
+/// a configuration file are dropped ([`GIT_CONFIG_FILE_VARS`]), and
+/// [`CodingTools::git_child`] drops those that move the user's configuration
+/// into the workspace ([`GIT_CONFIG_DIR_VARS`]). Git may read outside the
 /// workspace (a linked worktree, an enclosing repository, alternates). A
 /// process that changes the configuration while the call runs is not covered.
 ///
@@ -3251,6 +3261,23 @@ fn hardened_git(repo: &Path) -> Command {
 /// for `git config` only, so a check would see something else than the call it
 /// clears.
 const GIT_CONFIG_FILE_VARS: &[&str] = &["GIT_CONFIG", "GIT_CONFIG_GLOBAL", "GIT_CONFIG_SYSTEM"];
+
+/// Variables that move the directory of the user's Git configuration (`APPDATA`:
+/// Git for Windows). Without them Git uses the default place below the home
+/// directory. `HOME` is not one of them: a workspace that is or contains the
+/// home directory is legitimate, and without it the user's `safe.directory`
+/// would be gone.
+const GIT_CONFIG_DIR_VARS: &[&str] = &["XDG_CONFIG_HOME", "APPDATA"];
+
+/// Does the content of `workspace` (canonical) decide what is in `dir`? True for
+/// a relative path (it depends on the directory Git runs in), for one that leads
+/// through the workspace and for a link into it.
+fn provided_by(workspace: &Path, dir: &Path) -> bool {
+    !dir.is_absolute()
+        || dir
+            .ancestors()
+            .any(|a| kanonisch(a).is_some_and(|real| real.starts_with(workspace)))
+}
 
 /// The value of `GIT_ALLOW_PROTOCOL` that allows no transport. Git has no word
 /// for "none": every entry of the list, the empty one included, is a transport
@@ -5048,6 +5075,62 @@ mod tests {
                 .status()
                 .unwrap();
             assert!(status.success(), "{var}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// A user configuration directory the workspace provides is not read; one
+    /// outside the workspace is.
+    #[test]
+    fn git_children_ignore_a_user_configuration_from_the_workspace() {
+        const WORKSPACE: &str = "AGENTKIT_TEST_CONFIG_DIR_WS";
+        const EXPECTED: &str = "AGENTKIT_TEST_CONFIG_DIR_READ";
+        if let Some(ws) = std::env::var_os(WORKSPACE) {
+            let ws = Path::new(&ws);
+            let found = denying_tools(ws).git_query(ws, &["config", "--get", "probe.found"]);
+            assert_eq!(found.is_ok(), std::env::var_os(EXPECTED).is_some());
+            return;
+        }
+        let dir = temp_ws("git_config_dirs");
+        let ws = dir.join("ws");
+        for base in [ws.join("conf"), dir.join("outside")] {
+            std::fs::create_dir_all(base.join("git")).unwrap();
+            std::fs::write(base.join("git/config"), "[probe]\n\tfound = 1\n").unwrap();
+        }
+        test_git(&ws, &["init", "-q"]);
+        #[cfg_attr(not(unix), allow(unused_mut))]
+        let mut cases = vec![
+            (PathBuf::from("conf"), false),
+            (ws.join("conf"), false),
+            (dir.join("outside/../ws/conf"), false),
+            (dir.join("outside"), true),
+        ];
+        #[cfg(unix)]
+        {
+            std::os::unix::fs::symlink(ws.join("conf"), dir.join("into")).unwrap();
+            std::os::unix::fs::symlink(dir.join("outside"), ws.join("out")).unwrap();
+            cases.extend([(dir.join("into"), false), (ws.join("out"), false)]);
+        }
+        // Only Git for Windows reads `APPDATA`, and only newer versions.
+        let vars = if cfg!(windows) { 2 } else { 1 };
+        for var in &GIT_CONFIG_DIR_VARS[..vars] {
+            for (value, read) in &cases {
+                if *var == "APPDATA" && *read {
+                    continue;
+                }
+                let mut cmd = Command::new(std::env::current_exe().unwrap());
+                cmd.arg("--exact")
+                    .arg("coding::tests::git_children_ignore_a_user_configuration_from_the_workspace")
+                    .current_dir(&ws)
+                    .env_remove("XDG_CONFIG_HOME")
+                    .env_remove(EXPECTED)
+                    .env(WORKSPACE, &ws)
+                    .env(var, value);
+                if *read {
+                    cmd.env(EXPECTED, "1");
+                }
+                assert!(cmd.status().unwrap().success(), "{var}={value:?}");
+            }
         }
         std::fs::remove_dir_all(&dir).ok();
     }
