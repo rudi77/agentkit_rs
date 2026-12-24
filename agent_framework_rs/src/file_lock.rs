@@ -12,10 +12,7 @@ use std::io;
 #[derive(Debug)]
 pub struct FileLock(File);
 
-// `File::try_lock` is stable since Rust 1.89, above the declared
-// `rust-version` (1.75, not checked by CI, which builds with stable). Raising
-// it crate-wide is a separate decision; it switches on newer lints for the
-// whole crate. Hence the scoped allows.
+// `File::try_lock` sets the lower limit of `rust-version`: stable since 1.89.
 impl FileLock {
     /// Wraps the open file; nothing is locked yet.
     pub fn new(file: File) -> Self {
@@ -24,7 +21,6 @@ impl FileLock {
 
     /// Takes the lock without waiting. `Ok(false)` = another handle holds it,
     /// in this process or another one. `Err` = the file system has no locks.
-    #[allow(clippy::incompatible_msrv)]
     pub fn try_lock(&self) -> io::Result<bool> {
         match self.0.try_lock() {
             Ok(()) => Ok(true),
@@ -42,7 +38,6 @@ impl Drop for FileLock {
     /// Unlocks explicitly instead of just closing the handle: a child process
     /// forked at this moment still holds a copy of it until its `exec`, and
     /// closing would leave the lock with that copy.
-    #[allow(clippy::incompatible_msrv)]
     fn drop(&mut self) {
         let _ = self.0.unlock();
     }

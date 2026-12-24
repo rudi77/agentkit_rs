@@ -1236,7 +1236,7 @@ fn write_indexes(
     let all_dirs = target_dirs(layout);
 
     for layer in ["working", "canonical"] {
-        if refresh.map_or(true, |set| set.contains(layer)) {
+        if refresh.is_none_or(|set| set.contains(layer)) {
             write_file_atomic(
                 &root.join(layer).join("index.md"),
                 &render_layer_index(layer, &all_dirs),
@@ -1245,7 +1245,7 @@ fn write_indexes(
     }
 
     for dir in &all_dirs {
-        if !refresh.map_or(true, |set| set.contains(dir)) {
+        if !refresh.is_none_or(|set| set.contains(dir)) {
             continue;
         }
         let entities = entities_in_dir(index, layout, dir);
@@ -1258,7 +1258,7 @@ fn write_indexes(
         if !episodes.is_empty() {
             write_file_atomic(&root.join(dir).join("log.md"), &render_log(&episodes))?;
             let episodes_dir = format!("{dir}/episodes");
-            if refresh.map_or(true, |set| set.contains(&episodes_dir)) {
+            if refresh.is_none_or(|set| set.contains(&episodes_dir)) {
                 write_file_atomic(
                     &root.join(&episodes_dir).join("index.md"),
                     &render_episodes_index(&episodes),

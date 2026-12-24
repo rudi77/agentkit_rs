@@ -647,7 +647,7 @@ fn diff_ops(a: &[&str], b: &[&str]) -> Vec<Op> {
     let (am, bm) = (&a[pre..a.len() - suf], &b[pre..b.len() - suf]);
     let mut ops = vec![Op::Eq; pre];
     ops.extend(myers(am, bm));
-    ops.extend(std::iter::repeat(Op::Eq).take(suf));
+    ops.extend(std::iter::repeat_n(Op::Eq, suf));
     ops
 }
 
@@ -689,7 +689,7 @@ fn myers(a: &[&str], b: &[&str]) -> Vec<Op> {
     }
     let Some(dmax) = found else {
         let mut ops = vec![Op::Del; a.len()];
-        ops.extend(std::iter::repeat(Op::Ins).take(b.len()));
+        ops.extend(std::iter::repeat_n(Op::Ins, b.len()));
         return ops;
     };
     let (mut x, mut y) = (n, m);

@@ -2,7 +2,7 @@
 name = "agentkit-gateway"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.89"
 description = "Chat gateway for agentkit: talk to the agent from Telegram and other chat clients"
 license = "MIT"
 
@@ -21,3 +21,7 @@ ureq = { version = "2", optional = true, features = ["json", "tls"] }
 # Offline by default, like the other crates: the core and its tests need no HTTP.
 default = []
 telegram = ["dep:ureq"]
+
+[lints.clippy]
+# `n % 2 == 0` reads as well as `n.is_multiple_of(2)`.
+manual_is_multiple_of = "allow"

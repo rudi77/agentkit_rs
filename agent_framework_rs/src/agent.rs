@@ -273,7 +273,7 @@ impl RateLimitGate {
     /// Drops the gates that no request holds and whose window is over.
     fn in_registry(gates: &mut Gates, key: &str) -> Arc<AtomicU64> {
         let now = rate_limit_epoch().elapsed().as_millis() as u64;
-        gates.retain(|_, gate| Arc::get_mut(gate).map_or(true, |until| *until.get_mut() > now));
+        gates.retain(|_, gate| Arc::get_mut(gate).is_none_or(|until| *until.get_mut() > now));
         let mut hash = DefaultHasher::new();
         key.hash(&mut hash);
         gates.entry(hash.finish()).or_default().clone()

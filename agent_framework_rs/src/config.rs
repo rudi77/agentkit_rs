@@ -573,9 +573,8 @@ pub(crate) fn write_workspace_file(path: &std::path::Path, content: &str) -> std
 /// disk, it gets its old content back.
 fn write_in_place(path: &std::path::Path, content: &str) -> std::io::Result<()> {
     let old = std::fs::read(path)?;
-    std::fs::write(path, content).map_err(|e| {
+    std::fs::write(path, content).inspect_err(|_| {
         let _ = std::fs::write(path, old);
-        e
     })
 }
 

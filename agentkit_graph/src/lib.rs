@@ -62,6 +62,7 @@ pub mod maintain;
 pub mod model;
 pub mod okf;
 pub mod retrieval;
+#[allow(clippy::unnecessary_map_or)]
 pub mod secrets;
 mod seed_index;
 pub mod store;

@@ -2513,7 +2513,7 @@ Verhalten herstellt."
         registry.workspace_hooks = (!self.hooks.is_empty()).then(|| self.workspace_hooks());
         registry.mcp_restart_approval = self.mcp_restart_approval.clone();
         registry.mcp_result_listener = self.mcp_result_listener.clone();
-        let want = |name: &str| only.map_or(true, |o| o.contains(&name));
+        let want = |name: &str| only.is_none_or(|o| o.contains(&name));
         let vorher: std::collections::HashSet<String> = registry.names().into_iter().collect();
 
         if want("list_files") {
@@ -3495,7 +3495,7 @@ fn filter_overrides(listing: &[u8]) -> Result<Vec<String>, String> {
     let refused = |key: &str| format!("ERROR: unsupported filter in the repository: {key}");
     let mut names = std::collections::BTreeSet::new();
     let fields: Vec<&[u8]> = listing.split(|b| *b == 0).collect();
-    for pair in fields.chunks_exact(2) {
+    for pair in fields.as_chunks::<2>().0 {
         if matches!(pair[0], b"system" | b"global" | b"command") {
             continue;
         }

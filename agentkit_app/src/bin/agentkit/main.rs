@@ -535,7 +535,7 @@ fn silence_stderr() {
     }
     const O_WRONLY: i32 = 1;
     unsafe {
-        let fd = open(b"/dev/null\0".as_ptr().cast(), O_WRONLY);
+        let fd = open(c"/dev/null".as_ptr(), O_WRONLY);
         if fd >= 0 {
             dup2(fd, 2);
         }

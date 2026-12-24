@@ -246,7 +246,7 @@ impl McpServer {
     }
 
     fn available_tool_count(&self, filter: Option<&ToolFilter>) -> usize {
-        let allowed = |name: &str| filter.map_or(true, |keep| keep(name));
+        let allowed = |name: &str| filter.is_none_or(|keep| keep(name));
         let prefix = mcp_prefix(self.name());
         let active = self.active_tools.lock().unwrap().clone();
         let tools = active
@@ -611,7 +611,7 @@ impl McpHub {
         let filter = self.tool_filter.lock().unwrap().clone();
         let approve = reg.mcp_restart_approval.clone();
         let allow_resources =
-            !reg.has(RESOURCE_TOOL) && filter.as_ref().map_or(true, |keep| keep(RESOURCE_TOOL));
+            !reg.has(RESOURCE_TOOL) && filter.as_ref().is_none_or(|keep| keep(RESOURCE_TOOL));
         let mut with_resources = Vec::new();
         for s in &self.servers {
             if s.is_enabled() {
