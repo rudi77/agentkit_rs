@@ -49,7 +49,8 @@ already there.
 
 ## Limits
 
-- A run ends with the gateway; the session itself goes on after a restart.
+- A run ends with the gateway; the session itself goes on after a restart. If the next
+  message comes while that run is still ending, the run no longer changes the stored session.
 - The mode (`/plan`) is not kept over a restart.
 - An approval expires after 24 hours.
 - Audio and video are stored as files; nothing transcribes them.
