@@ -115,6 +115,8 @@ und werden byte-genau reproduziert (Konformanz-Orakel, Spec §4.6/I4).
   scheitert die Zusammenfassung, wird kein Fakt geschrieben und ein Retry promotet nicht
   doppelt. Eine leere oder nur aus Whitespace bestehende Zusammenfassung ist ein
   `Compaction`-Fehler; der Zustand bleibt unverändert.
+- **No promotion sink**: `PromotionSink` is optional. Without one, facts are neither
+  extracted nor stored, and Major GC, frame pop and archiving go on as usual.
 - **Events**: Outbox-Tabelle → interner Puffer plus optionalem synchronem `EventSink`.
   `drain_events()` entnimmt, `events()`/`events_after(seq)` lesen ohne zu entnehmen
   (Cursor wie `GET /events?after_seq`). Für die Auditierbarkeits-Zusage der Spec (G6)
