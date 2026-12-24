@@ -1681,7 +1681,7 @@ der Rust-Port aus [`../ctxman_rs`](../ctxman_rs) das Kontext-Management
   `DIR/snapshot.json` — ein Neustart macht exakt dort weiter. Die Policy ist dabei
   **eingefroren** (ctxman-Spec): `--ctx-policy`/`--ctx-budget` wirken nur auf eine
   NEUE Session; bei Resume weist eine Meldung darauf hin.
-- **With `--session`, the session file decides.** `DIR/history.json` notes which
+- **With `--session`, the session file decides.** `DIR/snapshot.history.json` notes which
   message history the snapshot mirrors. If the file holds another one (after a run
   with `--no-ctx` or `--tools`, an edit, or state of an older version without the
   note), the context is rebuilt from the file in full; earlier summaries and

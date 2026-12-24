@@ -105,13 +105,14 @@ pub fn context_dir_for(session: &Path) -> Option<PathBuf> {
 }
 
 fn context_dir_in(root: &Path, session: &Path) -> Option<PathBuf> {
-    // `notes.json` and `notes.txt` are two sessions; only the usual extension
-    // is left out.
-    let name = match session.extension() {
-        Some(ext) if ext == "json" => session.file_stem()?,
-        _ => session.file_name()?,
+    // Every file name has a directory of its own: `notes.json` has `notes`, any
+    // other name has itself plus a `+` (`notes+`, `notes.txt+`). A stem that ends
+    // in `+` counts as another name, or `notes+.json` would meet `notes`.
+    let name = session.file_name()?.to_string_lossy();
+    let name = match name.strip_suffix(".json") {
+        Some(stem) if !stem.is_empty() && !stem.ends_with('+') => stem.to_string(),
+        _ => format!("{name}+"),
     };
-    let name = name.to_string_lossy().to_string();
     let ordner = real_parent(session)?;
     let sessions = root.join("sessions");
     let sessions = sessions.canonicalize().unwrap_or(sessions);
@@ -207,9 +208,14 @@ fn sweep_in(sessions: &Path, ctx: &Path) -> usize {
         let Some(name) = dir.file_name() else {
             continue;
         };
-        let datei = sessions.join(format!("{}.json", name.to_string_lossy()));
-        // Another extension is part of the name, see `context_dir_in`.
-        let there = datei.exists() || sessions.join(name).exists();
+        // The names of `context_dir_in`, and the plain file name that older
+        // versions used for other extensions.
+        let name = name.to_string_lossy();
+        let there = sessions.join(format!("{name}.json")).exists()
+            || sessions.join(&*name).exists()
+            || name
+                .strip_suffix('+')
+                .is_some_and(|file| sessions.join(file).exists());
         if !there && std::fs::remove_dir_all(&dir).is_ok() {
             entfernt += 1;
         }
@@ -423,6 +429,41 @@ mod tests {
             let without_place = format!("extern-{:08x}", fnv1a(""));
             assert!(!relative.starts_with(root.join("ctx").join(without_place)));
         }
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    /// Two session files never share a context directory, however alike their
+    /// names are, and the sweep finds the file of each.
+    #[test]
+    fn similar_session_names_have_their_own_context_dir() {
+        let root = std::env::temp_dir().join(format!("agentkit_ctxpairs_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        let sessions = root.join("sessions").join("app-0000abcd");
+        std::fs::create_dir_all(&sessions).unwrap();
+        let names = [
+            "notes",
+            "notes.json",
+            "notes.txt",
+            "notes.txt.json",
+            "notes+",
+            "notes+.json",
+        ];
+        let dir_of = |name: &str| context_dir_in(&root, &sessions.join(name)).unwrap();
+        let dirs: std::collections::HashSet<_> = names.iter().map(|n| dir_of(n)).collect();
+        assert_eq!(dirs.len(), names.len(), "{dirs:?}");
+
+        let ctx = root.join("ctx").join("app-0000abcd");
+        for name in names {
+            std::fs::write(sessions.join(name), "[]").unwrap();
+            std::fs::create_dir_all(dir_of(name)).unwrap();
+        }
+        assert_eq!(sweep_in(&sessions, &ctx), 0, "every session exists");
+        for name in ["notes.txt", "notes.txt.json"] {
+            std::fs::remove_file(sessions.join(name)).unwrap();
+        }
+        assert_eq!(sweep_in(&sessions, &ctx), 2);
+        assert!(!dir_of("notes.txt").exists() && !dir_of("notes.txt.json").exists());
+        assert!(dir_of("notes").exists() && dir_of("notes.json").exists());
         std::fs::remove_dir_all(&root).ok();
     }
 

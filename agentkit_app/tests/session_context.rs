@@ -111,6 +111,8 @@ fn an_explicit_context_directory_resumes_without_a_session_file() {
 fn a_reset_conversation_stays_reset() {
     let dir = setup("session_context_reset", "{}");
     asked(&dir, &["--repl", "--session", "s.json"], "one\n/reset\n", 1);
+    let file = std::fs::read_to_string(dir.join("ws/s.json")).unwrap();
+    assert!(!file.contains("\"one\""), "{file}");
     assert_eq!(ask(&dir, &["--session", "s.json", "two"]), ["two"]);
     std::fs::remove_dir_all(&dir).ok();
 }

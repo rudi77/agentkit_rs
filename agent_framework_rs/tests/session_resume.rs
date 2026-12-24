@@ -202,7 +202,7 @@ fn a_mark_of_an_older_snapshot_does_not_count() {
 fn state_without_a_mark_is_rebuilt_from_the_session_file() {
     let s = Session::new("no_mark");
     s.turn_with_large_result();
-    std::fs::remove_file(s.state().join("history.json")).unwrap();
+    std::fs::remove_file(s.state().join("snapshot.history.json")).unwrap();
     let (agent, _) = s.open(vec![]);
     assert!(!has_externalized(&agent), "rebuilt in full");
     drop(agent);
@@ -227,6 +227,43 @@ fn the_summary_of_an_unmanaged_compaction_reaches_the_model() {
     let seen = s.turn("three");
     assert!(seen.contains("komprimierte Zusammenfassung"), "{seen}");
     assert_eq!(seen.matches("\"role\":\"system\"").count(), 1, "{seen}");
+}
+
+/// Without a system prompt the summary is the first `system` message. A reset
+/// must not keep it as the prompt.
+#[test]
+fn a_reset_forgets_the_summary_of_an_unmanaged_compaction() {
+    let s = Session::new("reset_summary");
+    let mut memory = ShortTermMemory::new(None);
+    memory.add_user("one");
+    memory.add_user("two");
+    assert!(memory.compact(&FakeLlm::new(vec![]), 1));
+    memory.save(&s.file()).unwrap();
+
+    let (mut agent, _) = s.open(vec![]);
+    agent.reset_conversation().unwrap();
+    assert!(agent.memory.messages.is_empty());
+    agent.memory.save(&s.file()).unwrap();
+    drop(agent);
+    let seen = s.turn("three");
+    assert!(!seen.contains("Zusammenfassung"), "{seen}");
+}
+
+/// The mark of the context does not collide with a session file that the user
+/// keeps in the same directory.
+#[test]
+fn a_session_file_inside_the_state_directory_survives() {
+    let s = Session::new("inside");
+    let file = s.state().join("history.json");
+    let (mut agent, _) = s.open(vec![vec![Chunk::text("ok")]]);
+    agent.run("one");
+    let file = file.to_string_lossy();
+    agent.memory.save(&file).unwrap();
+    agent.context.as_ref().unwrap().save().unwrap();
+    assert_eq!(
+        ShortTermMemory::load(&file).unwrap().messages,
+        agent.memory.messages
+    );
 }
 
 /// A snapshot written later than the run (JSON retries) carries the mark too.

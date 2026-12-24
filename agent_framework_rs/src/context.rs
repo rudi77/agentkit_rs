@@ -13,8 +13,8 @@
 //!   as its `LongTermMemory` finds them with `recall`.
 //! - **Snapshot-Persistenz**: der komplette Kontext überlebt Prozess-Neustarts
 //!   (`state_dir/snapshot.json` + content-adressierter Blob Store).
-//!   `state_dir/history.json` names the message history the snapshot mirrors, so
-//!   that a snapshot the session file has moved on from is not resumed.
+//!   `state_dir/snapshot.history.json` names the message history the snapshot
+//!   mirrors, so that a snapshot the session file has moved on from is not resumed.
 //!
 //! ctxman ruft nie selbst ein LLM auf (Spec Non-Goal N1) — [`LlmCompactionModel`]
 //! implementiert dessen `CompactionModel`-Trait über das [`Llm`]-Trait des Agenten.
@@ -427,29 +427,26 @@ const SNAPSHOT_FILE: &str = "snapshot.json";
 
 /// The mark next to a snapshot: `history` is the [`history_key`] it mirrors,
 /// `snapshot` the key of the snapshot's own text. The second one ties the two
-/// files together: after a crash between the two writes, or a write by a
-/// version without marks, the mark does not vouch for the other snapshot.
+/// files together: after a crash between the two writes, or a write by another
+/// process or a version without marks, the mark does not vouch for the other
+/// snapshot. The name is one nobody picks for a session file in the same folder.
 fn mark_path(snapshot_path: &Path) -> PathBuf {
-    snapshot_path.with_file_name("history.json")
+    snapshot_path.with_file_name("snapshot.history.json")
 }
 
-fn snapshot_key(snapshot_path: &Path) -> std::io::Result<String> {
-    let text = std::fs::read_to_string(snapshot_path)?;
-    Ok(crate::cli::cache_key(&[&text]))
-}
-
-/// The [`history_key`] the stored snapshot mirrors; `None` if unknown.
-fn read_mark(snapshot_path: &Path) -> Option<String> {
+/// The [`history_key`] the snapshot with this `text` mirrors; `None` if unknown.
+fn read_mark(snapshot_path: &Path, snapshot: &str) -> Option<String> {
     let text = std::fs::read_to_string(mark_path(snapshot_path)).ok()?;
     let mark: Value = serde_json::from_str(&text).ok()?;
-    let snapshot = snapshot_key(snapshot_path).ok()?;
-    (mark["snapshot"] == snapshot.as_str())
+    (mark["snapshot"] == crate::cli::cache_key(&[snapshot]).as_str())
         .then(|| mark["history"].as_str().map(str::to_string))
         .flatten()
 }
 
-fn write_mark(snapshot_path: &Path, history: &str) -> std::io::Result<()> {
-    let mark = json!({"history": history, "snapshot": snapshot_key(snapshot_path)?});
+/// `snapshot` is the text this process wrote, not the file read back: another
+/// process may have replaced it.
+fn write_mark(snapshot_path: &Path, snapshot: &str, history: &str) -> std::io::Result<()> {
+    let mark = json!({"history": history, "snapshot": crate::cli::cache_key(&[snapshot])});
     crate::config::write_atomic(&mark_path(snapshot_path), &mark.to_string())
 }
 
@@ -555,13 +552,21 @@ impl ManagedContext {
             })
         });
 
-        let session = match policy {
-            None => ContextSession::load_from_file(&snapshot_path, services()?)
-                .map_err(|e| format!("ctx-Snapshot nicht ladbar: {e}"))?,
-            Some(policy) => ContextSession::new(policy, services()?),
+        let (session, mirrored) = match policy {
+            None => {
+                // One read for both: the mark must vouch for this very text.
+                let unreadable = |e: String| format!("ctx-Snapshot nicht ladbar: {e}");
+                let text = std::fs::read_to_string(&snapshot_path)
+                    .map_err(|e| unreadable(e.to_string()))?;
+                let snapshot =
+                    serde_json::from_str(&text).map_err(|e| unreadable(e.to_string()))?;
+                let session = ContextSession::from_snapshot(snapshot, services()?)
+                    .map_err(|e| unreadable(e.to_string()))?;
+                (session, read_mark(&snapshot_path, &text))
+            }
+            Some(policy) => (ContextSession::new(policy, services()?), None),
         };
 
-        let mirrored = resumed.then(|| read_mark(&snapshot_path)).flatten();
         Ok(ManagedContext {
             session: Arc::new(Mutex::new(session)),
             mirrored: Arc::new(Mutex::new(mirrored)),
@@ -1308,7 +1313,13 @@ impl ManagedContext {
         s.save_to_file(&self.snapshot_path)
             .map_err(|e| e.to_string())?;
         match self.mirrored.lock().unwrap().as_deref() {
-            Some(history) => write_mark(&self.snapshot_path, history).map_err(|e| e.to_string()),
+            Some(history) => {
+                // The same text `save_to_file` wrote: the session is locked, and
+                // a snapshot serializes the same way every time.
+                let text =
+                    serde_json::to_string_pretty(&s.snapshot()).map_err(|e| e.to_string())?;
+                write_mark(&self.snapshot_path, &text, history).map_err(|e| e.to_string())
+            }
             None => Ok(()),
         }
     }
