@@ -44,7 +44,7 @@ pub struct AgentView {
     pub tokens: TokenUsage,
     pub first_at_ms: u64,
     pub last_at_ms: u64,
-    /// „läuft", „fertig", „abgebrochen" oder „fehler" — siehe [`status_of`].
+    /// „läuft", „fertig", „abgebrochen" oder „fehler" — siehe [`status_after`].
     pub status: &'static str,
 }
 
@@ -164,6 +164,8 @@ impl TraceState {
     /// nach Aktivität sortierte, die bei jedem Nachladen springt.
     pub fn agents(&self) -> Vec<AgentView> {
         let mut nach_id: BTreeMap<&str, AgentView> = BTreeMap::new();
+        // Runs with the same source can overlap.
+        let mut runs: BTreeMap<&str, BTreeMap<Option<u64>, &'static str>> = BTreeMap::new();
         for ev in &self.events {
             let eintrag = nach_id.entry(&ev.source).or_insert_with(|| AgentView {
                 id: ev.source.clone(),
@@ -191,8 +193,14 @@ impl TraceState {
                 }
                 _ => {}
             }
-            if let Some(status) = status_of(&ev.data) {
-                eintrag.status = status;
+            let runs = runs.entry(&ev.source).or_default();
+            let current = runs.get(&ev.run_id).copied().unwrap_or("läuft");
+            if let Some(status) = status_after(current, &ev.data) {
+                runs.insert(ev.run_id, status);
+                eintrag.status = match runs.values().any(|s| *s == "läuft") {
+                    true => "läuft",
+                    false => status,
+                };
             }
         }
         let mut out: Vec<AgentView> = nach_id.into_values().collect();
@@ -411,12 +419,30 @@ pub fn with_label(event: &TraceEvent) -> Value {
     wert
 }
 
+/// `kind` of the records that open and close a run (`agentkit::RUN_MANIFEST`,
+/// `agentkit::RUN_OUTCOME`).
+const RUN_MANIFEST_KIND: &str = "run_manifest";
+const RUN_OUTCOME_KIND: &str = "run_outcome";
+
 /// Ereignisse, die den Zustand eines Agenten festlegen. `None` = ändert nichts.
-fn status_of(data: &TraceData) -> Option<&'static str> {
+/// A session has several runs in one trace, so a new one starts over. The steps
+/// can have another source than its manifest (`planning`, `plan_execute`).
+fn status_after(current: &str, data: &TraceData) -> Option<&'static str> {
     match data {
-        TraceData::Done => Some("fertig"),
+        TraceData::Step { .. } => Some("läuft"),
+        TraceData::Structured { kind, .. } if kind == RUN_MANIFEST_KIND => Some("läuft"),
         TraceData::Cancelled { .. } => Some("abgebrochen"),
-        TraceData::Error { .. } => Some("fehler"),
+        // With a name it is the error of a tool, and the agent goes on.
+        TraceData::Error { name: None, .. } => Some("fehler"),
+        TraceData::Structured { kind, payload } if kind == RUN_OUTCOME_KIND => {
+            match payload.get("outcome").and_then(Value::as_str)? {
+                "success" => Some("fertig"),
+                "cancelled" => Some("abgebrochen"),
+                _ => Some("fehler"),
+            }
+        }
+        // Also closes a failed run. Traces of older versions have no outcome.
+        TraceData::Done if current == "läuft" => Some("fertig"),
         _ => None,
     }
 }

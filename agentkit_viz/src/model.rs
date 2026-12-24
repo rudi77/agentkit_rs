@@ -32,6 +32,9 @@ pub struct TraceLine {
     /// wurden — `default` hält sie lesbar.
     #[serde(default)]
     pub call_id: String,
+    /// Missing in older traces, see [`TraceEvent::run_id`].
+    #[serde(default)]
+    pub run_id: Option<u64>,
     pub etype: String,
     pub data: Value,
 }
@@ -49,6 +52,10 @@ pub struct TraceEvent {
     /// und ein etwaiges `error` desselben Aufrufs. Leer bei allem anderen und
     /// in Traces von vor ihrer Einführung.
     pub call_id: String,
+    /// The run this event belongs to. The jobs of `--each -j N` write to one
+    /// trace at the same time, all with an empty `source`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub run_id: Option<u64>,
     pub etype: String,
     pub data: TraceData,
 }
@@ -161,6 +168,7 @@ impl TraceEvent {
             task_id: line.task_id,
             source: line.source,
             call_id: line.call_id,
+            run_id: line.run_id,
             etype: line.etype,
             data,
         }
