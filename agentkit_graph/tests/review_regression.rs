@@ -358,3 +358,22 @@ fn episoden_summary_mit_quellen_ueberschrift_bleibt_ganz() {
     assert_eq!(geladen, vec![summary.to_string()]);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// The bundle of a file with an apostrophe in its path stays readable, also when
+/// the excerpt names an issue.
+#[test]
+fn an_apostrophe_in_a_path_keeps_the_bundle_readable() {
+    let dir = temp_bundle("apostrophe");
+    let access = GraphAccess::project("agentkit", "s1", &[]);
+    let store = GraphStore::open(&dir).unwrap();
+    let source = SourceDraft::new("tool_result")
+        .artifact("docs/team's-notes.md")
+        .excerpt("see issue #12 for the details");
+    let claim = ClaimDraft::new("Ticket", "names", "Issue", source);
+    store
+        .submit(GraphWriteCommand::RecordClaim(claim), &access)
+        .unwrap();
+    drop(store);
+    GraphStore::open(&dir).expect("the bundle opens again");
+    std::fs::remove_dir_all(&dir).ok();
+}

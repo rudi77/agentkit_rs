@@ -455,51 +455,43 @@ fn preprocess(text: &str) -> Result<Vec<Line<'_>>, GraphError> {
 /// Schneidet einen Zeilenend-Kommentar ab (`#…` außerhalb von Quotes). Beachtet
 /// `'…'`-Verdopplung und `\`-Escapes in `"…"`, damit ein `#` innerhalb eines
 /// Strings nicht fälschlich als Kommentarstart gilt.
+///
+/// A quote opens a string only where a scalar can start. Inside a plain one, as
+/// in `team's-notes.md`, it is text: taken for the start of a string, it made
+/// the next real string end at its first quote and cut off its ` #`. A flow
+/// value stays whole, because only [`FlowParser`] knows where it ends.
 fn strip_comment(s: &str) -> &str {
-    let chars: Vec<(usize, char)> = s.char_indices().collect();
-    let mut in_single = false;
-    let mut in_double = false;
+    let bytes = s.as_bytes();
+    let mut scalar_start = true;
+    let mut key_seen = false;
     let mut i = 0;
-    while i < chars.len() {
-        let (idx, c) = chars[i];
-        if in_double {
-            if c == '\\' {
-                i += 2;
+    while let Some(c) = s[i..].chars().next() {
+        let before_space = matches!(bytes.get(i + 1), None | Some(b' '));
+        match c {
+            '\'' | '"' if scalar_start => {
+                let Some(end) = quoted_scalar_end(&s[i..], c) else {
+                    return s;
+                };
+                scalar_start = false;
+                i += end;
                 continue;
             }
-            if c == '"' {
-                in_double = false;
+            '[' | '{' if scalar_start => return s,
+            // Nur das ASCII-Leerzeichen — dieselbe Definition wie im
+            // Emitter (`is_plain_safe` quotiert bei `" #"`). Mit
+            // `is_whitespace()` schnitt ein geschütztes Leerzeichen vor
+            // `#` den Rest eines plain geschriebenen Werts still ab.
+            '#' if i == 0 || bytes[i - 1] == b' ' => return &s[..i],
+            '-' if i == 0 && before_space => {}
+            // Only the first one separates a key, see `try_split_key`.
+            ':' if !key_seen && before_space => {
+                key_seen = true;
+                scalar_start = true;
             }
-            i += 1;
-            continue;
+            c if c.is_whitespace() => {}
+            _ => scalar_start = false,
         }
-        if in_single {
-            if c == '\'' {
-                if i + 1 < chars.len() && chars[i + 1].1 == '\'' {
-                    i += 2;
-                    continue;
-                }
-                in_single = false;
-            }
-            i += 1;
-            continue;
-        }
-        match c {
-            '"' => in_double = true,
-            '\'' => in_single = true,
-            '#' => {
-                // Nur das ASCII-Leerzeichen — dieselbe Definition wie im
-                // Emitter (`is_plain_safe` quotiert bei `" #"`). Mit
-                // `is_whitespace()` schnitt ein geschütztes Leerzeichen vor
-                // `#` den Rest eines plain geschriebenen Werts still ab.
-                let prev_is_space = i == 0 || chars[i - 1].1 == ' ';
-                if prev_is_space {
-                    return &s[..idx];
-                }
-            }
-            _ => {}
-        }
-        i += 1;
+        i += c.len_utf8();
     }
     s
 }
@@ -739,8 +731,10 @@ fn parse_scalar_or_flow(s: &str, line_no: usize) -> Result<YamlValue, GraphError
     if trimmed.starts_with('[') || trimmed.starts_with('{') {
         let mut fp = FlowParser::new(trimmed, line_no);
         let value = fp.parse_value()?;
-        fp.skip_ws();
-        if fp.pos != fp.chars.len() {
+        // Only a comment may follow. `strip_comment` left it here.
+        let rest: String = fp.chars[fp.pos..].iter().collect();
+        let rest = rest.split(" #").next().unwrap_or_default();
+        if !rest.trim().is_empty() {
             return Err(GraphError::Okf(format!(
                 "Zeile {line_no}: unerwarteter Inhalt nach Flow-Wert"
             )));
@@ -1298,6 +1292,65 @@ mod tests {
         let text = "key: 'a # b'\n";
         let parsed = parse_document(text).unwrap();
         assert_eq!(parsed, vec![("key".to_string(), YamlValue::str("a # b"))]);
+    }
+
+    /// Values made of the characters that mean something to the parser come back
+    /// as they were, in block and in flow notation.
+    #[test]
+    fn values_of_special_characters_survive_a_round_trip() {
+        const PARTS: [&str; 16] = [
+            "'", "\"", " #", "#", ": ", ":", ", ", "[", "]", "{", "}", "- ", "\\", " ", "a", "ß",
+        ];
+        let mut state: u64 = 1;
+        let mut text = || -> String {
+            let mut parts = Vec::new();
+            for _ in 0..8 {
+                // xorshift: the same values on every run.
+                state ^= state << 13;
+                state ^= state >> 7;
+                state ^= state << 17;
+                parts.push(PARTS[(state >> 32) as usize % PARTS.len()]);
+            }
+            parts.concat()
+        };
+        for _ in 0..5_000 {
+            let source = YamlValue::map([
+                ("excerpt".to_string(), YamlValue::str(text())),
+                ("uri".to_string(), YamlValue::str(text())),
+            ]);
+            roundtrip(vec![
+                ("name".to_string(), YamlValue::str(text())),
+                (
+                    "tags".to_string(),
+                    YamlValue::seq([YamlValue::str(text()), YamlValue::str(text())]),
+                ),
+                ("sources".to_string(), YamlValue::seq([source])),
+            ]);
+        }
+    }
+
+    /// By hand a comment may follow anything.
+    #[test]
+    fn a_comment_after_a_plain_value_with_a_quote_is_cut_off() {
+        for (line, value) in [
+            ("x: team's notes # comment", "team's notes"),
+            ("x: 'it''s # one' # comment", "it's # one"),
+            ("x: \"say \\\" # one\" # comment", "say \" # one"),
+        ] {
+            let parsed = parse_document(line).unwrap();
+            assert_eq!(parsed[0].1.as_str(), Some(value), "{line}");
+        }
+        for line in [
+            "x: {\"a\":\"b # c\"} # comment",
+            "x: {\"a\" :'b # c'}",
+            "x: {a: b # c}\t # comment",
+        ] {
+            let parsed = parse_document(line).unwrap();
+            let value = parsed[0].1.get("a").unwrap();
+            assert_eq!(value.as_str(), Some("b # c"), "{line}");
+        }
+        let parsed = parse_document("x:\n  - \t'a # b' # comment").unwrap();
+        assert_eq!(parsed[0].1, YamlValue::seq([YamlValue::str("a # b")]));
     }
 
     #[test]
