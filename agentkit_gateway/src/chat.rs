@@ -147,6 +147,15 @@ impl Run {
     }
 }
 
+struct Unsent {
+    text: String,
+    style: Style,
+    attempts: usize,
+}
+
+/// The chat client may refuse just this text, so there is an end.
+const MAX_ATTEMPTS: usize = 5;
+
 pub(crate) struct Chat {
     channel: Arc<dyn Channel>,
     id: String,
@@ -164,6 +173,9 @@ pub(crate) struct Chat {
     prompts: Vec<Prompt>,
     questions: Vec<Question>,
     run: Run,
+    /// Texts the chat client did not take. They follow with the next message of
+    /// the user, which shows that the connection works again.
+    unsent: Vec<Unsent>,
 }
 
 impl Chat {
@@ -189,6 +201,7 @@ impl Chat {
             prompts: Vec::new(),
             questions: Vec::new(),
             run: Run::new(),
+            unsent: Vec::new(),
         }
     }
 
@@ -206,6 +219,22 @@ impl Chat {
     }
 
     fn handle(&mut self, event: Event) {
+        if matches!(event, Event::User(_)) {
+            for mut unsent in std::mem::take(&mut self.unsent) {
+                let message = Outbound {
+                    text: &unsent.text,
+                    style: unsent.style,
+                    buttons: &[],
+                };
+                if let Err(e) = self.channel.send_once(&self.id, message) {
+                    self.log(&e);
+                    unsent.attempts += 1;
+                    if unsent.attempts < MAX_ATTEMPTS {
+                        self.unsent.push(unsent);
+                    }
+                }
+            }
+        }
         match event {
             Event::User(InboundEvent::Message { text, files }) => self.on_message(text, files),
             Event::User(InboundEvent::Click { message, option }) => self.on_click(&message, option),
@@ -724,6 +753,9 @@ impl Chat {
                 // Nobody saw the question, so nobody can approve it.
                 self.log(&e);
                 self.answer_request(&request, None);
+                let title = shorten(title, QUESTION_CHARS);
+                let note = format!("⚠ Denied, because this question could not be shown: {title}");
+                self.keep(&note, Style::Plain);
             }
         }
     }
@@ -763,9 +795,12 @@ impl Chat {
         let text = text.trim();
         let result = match &self.run.progress {
             Some(message) => self.channel.edit(&self.id, message, text),
-            None => self.channel.send(&self.id, plain(text)).map(|message| {
-                self.run.progress = Some(message);
-            }),
+            None => self
+                .channel
+                .send_once(&self.id, plain(text))
+                .map(|message| {
+                    self.run.progress = Some(message);
+                }),
         };
         if let Err(e) = result {
             self.log(&e);
@@ -789,7 +824,7 @@ impl Chat {
         }
     }
 
-    fn send_file(&self, path: &str) {
+    fn send_file(&mut self, path: &str) {
         let result = files::load(&self.workspace, path, self.channel.upload_limit())
             .and_then(|(name, data)| self.channel.upload(&self.id, &name, &data));
         if let Err(e) = result {
@@ -797,11 +832,11 @@ impl Chat {
         }
     }
 
-    fn say(&self, text: &str) {
+    fn say(&mut self, text: &str) {
         self.send(text, Style::Plain);
     }
 
-    fn send(&self, text: &str, style: Style) {
+    fn send(&mut self, text: &str, style: Style) {
         let message = Outbound {
             text,
             style,
@@ -809,7 +844,16 @@ impl Chat {
         };
         if let Err(e) = self.channel.send(&self.id, message) {
             self.log(&e);
+            self.keep(text, style);
         }
+    }
+
+    fn keep(&mut self, text: &str, style: Style) {
+        self.unsent.push(Unsent {
+            text: text.to_string(),
+            style,
+            attempts: 1,
+        });
     }
 
     fn log(&self, error: &str) {

@@ -4,7 +4,7 @@
 mod markup;
 
 use std::io::Read;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
 
@@ -27,6 +27,15 @@ const MAX_UPLOAD: u64 = 50 << 20;
 
 /// Longest pause between two attempts to reach Telegram.
 const MAX_BACKOFF: u64 = 60;
+
+/// How long a message is repeated while Telegram cannot be reached.
+const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 300 });
+
+/// The same for a file. The user reads about a failure and can ask again.
+const FILE_PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 2 } else { 30 });
+
+/// The longest wait Telegram may ask for before the call counts as failed.
+const MAX_RETRY_AFTER: u64 = 900;
 
 pub struct Telegram {
     api: String,
@@ -64,29 +73,17 @@ impl Telegram {
         self.result(self.http.post(&self.url(method)).send_json(params))
     }
 
-    /// Like [`Telegram::call`], but waits once if Telegram asks to slow down.
-    fn call_patiently(&self, method: &str, params: &Value) -> Result<Value, ApiError> {
-        match self.call(method, params) {
-            Err(ApiError {
-                retry_after: Some(seconds),
-                ..
-            }) => {
-                std::thread::sleep(Duration::from_secs(seconds.min(MAX_BACKOFF)));
-                self.call(method, params)
-            }
-            result => result,
-        }
-    }
-
     fn result(&self, response: Result<ureq::Response, ureq::Error>) -> Result<Value, ApiError> {
         let (status, response) = match response {
             Ok(response) => (response.status(), response),
             Err(ureq::Error::Status(status, response)) => (status, response),
             Err(e) => return Err(self.failure(0, &e.to_string())),
         };
-        let mut body: Value = response
-            .into_json()
-            .map_err(|e| self.failure(status, &format!("HTTP {status}: {e}")))?;
+        let mut body: Value = response.into_json().map_err(|e| {
+            // A cut off success is a lost connection.
+            let kind = if status < 300 { 0 } else { status };
+            self.failure(kind, &format!("HTTP {status}: {e}"))
+        })?;
         if body["ok"] == true {
             return Ok(body["result"].take());
         }
@@ -125,7 +122,9 @@ impl Telegram {
         part: &str,
         style: Style,
         markup: &Value,
+        patience: Duration,
     ) -> Result<Value, String> {
+        let send = |params: &Value| patiently(patience, || self.call("sendMessage", params));
         let mut params = json!({"chat_id": chat, "text": part,
             "link_preview_options": {"is_disabled": true}});
         if !markup.is_null() {
@@ -135,14 +134,42 @@ impl Telegram {
             let mut formatted = params.clone();
             formatted["text"] = json!(to_html(part));
             formatted["parse_mode"] = json!("HTML");
-            match self.call_patiently("sendMessage", &formatted) {
+            match send(&formatted) {
                 // Markup Telegram cannot parse: the plain text still arrives.
                 Err(e) if e.status == 400 => {}
                 result => return result.map_err(|e| e.message),
             }
         }
-        self.call_patiently("sendMessage", &params)
-            .map_err(|e| e.message)
+        send(&params).map_err(|e| e.message)
+    }
+
+    fn send_parts(
+        &self,
+        chat: &str,
+        message: Outbound,
+        patience: Duration,
+    ) -> Result<String, String> {
+        let parts = match message.style {
+            Style::Plain => split_plain(message.text),
+            Style::Markdown => split(message.text),
+        };
+        let mut id = String::new();
+        for (i, part) in parts.iter().enumerate() {
+            let mut markup = Value::Null;
+            if i + 1 == parts.len() && !message.buttons.is_empty() {
+                // One button per row, since the labels can be long.
+                let rows: Vec<Value> = message
+                    .buttons
+                    .iter()
+                    .enumerate()
+                    .map(|(n, label)| json!([{"text": label, "callback_data": n.to_string()}]))
+                    .collect();
+                markup = json!({"inline_keyboard": rows});
+            }
+            let sent = self.send_part(chat, part, message.style, &markup, patience)?;
+            id = sent["message_id"].to_string();
+        }
+        Ok(id)
     }
 }
 
@@ -184,36 +211,30 @@ impl Channel for Telegram {
     }
 
     fn send(&self, chat: &str, message: Outbound) -> Result<String, String> {
-        let parts = match message.style {
-            Style::Plain => split_plain(message.text),
-            Style::Markdown => split(message.text),
-        };
-        let mut id = String::new();
-        for (i, part) in parts.iter().enumerate() {
-            let mut markup = Value::Null;
-            if i + 1 == parts.len() && !message.buttons.is_empty() {
-                // One button per row, since the labels can be long.
-                let rows: Vec<Value> = message
-                    .buttons
-                    .iter()
-                    .enumerate()
-                    .map(|(n, label)| json!([{"text": label, "callback_data": n.to_string()}]))
-                    .collect();
-                markup = json!({"inline_keyboard": rows});
-            }
-            let sent = self.send_part(chat, part, message.style, &markup)?;
-            id = sent["message_id"].to_string();
-        }
-        Ok(id)
+        self.send_parts(chat, message, PATIENCE)
+    }
+
+    fn send_once(&self, chat: &str, message: Outbound) -> Result<String, String> {
+        self.send_parts(chat, message, Duration::ZERO)
     }
 
     fn edit(&self, chat: &str, message: &str, text: &str) -> Result<(), String> {
         let text = split_plain(text).into_iter().next().unwrap_or_default();
         let params = json!({"chat_id": chat, "message_id": message.parse::<i64>().ok(),
             "text": text, "link_preview_options": {"is_disabled": true}});
-        self.call_patiently("editMessageText", &params)
-            .map(|_| ())
-            .map_err(|e| e.message)
+        let edit = || self.call("editMessageText", &params);
+        // Only a short rate limit is waited out: it also comes in normal use.
+        let result = match edit() {
+            Err(ApiError {
+                retry_after: Some(seconds),
+                ..
+            }) if seconds <= MAX_BACKOFF => {
+                std::thread::sleep(Duration::from_secs(seconds));
+                edit()
+            }
+            result => result,
+        };
+        result.map(|_| ()).map_err(|e| e.message)
     }
 
     fn typing(&self, chat: &str) {
@@ -224,9 +245,9 @@ impl Channel for Telegram {
     }
 
     fn download(&self, file: &FileRef) -> Result<Vec<u8>, String> {
-        let info = self
-            .call_patiently("getFile", &json!({"file_id": file.id}))
-            .map_err(|e| e.message)?;
+        let params = json!({"file_id": file.id});
+        let info =
+            patiently(FILE_PATIENCE, || self.call("getFile", &params)).map_err(|e| e.message)?;
         let path = info["file_path"]
             .as_str()
             .ok_or("Telegram offers no download")?;
@@ -259,21 +280,36 @@ impl Channel for Telegram {
                     .send_bytes(&body),
             )
         };
-        let result = match send() {
-            Err(ApiError {
-                retry_after: Some(seconds),
-                ..
-            }) => {
-                std::thread::sleep(Duration::from_secs(seconds.min(MAX_BACKOFF)));
-                send()
-            }
-            result => result,
-        };
-        result.map(|_| ()).map_err(|e| e.message)
+        patiently(FILE_PATIENCE, send)
+            .map(|_| ())
+            .map_err(|e| e.message)
     }
 
     fn upload_limit(&self) -> u64 {
         MAX_UPLOAD
+    }
+}
+
+/// Repeats a call for `patience` if Telegram asks to slow down, does not answer or has an
+/// error of its own (5xx). If only the response was lost, a message can appear
+/// twice, which is better than a lost answer.
+fn patiently(
+    patience: Duration,
+    call: impl Fn() -> Result<Value, ApiError>,
+) -> Result<Value, ApiError> {
+    let (start, mut backoff) = (Instant::now(), 1);
+    loop {
+        let error = match call() {
+            Err(e) if e.retry_after.is_some() || e.status == 0 || e.status >= 500 => e,
+            result => return result,
+        };
+        let wait = error.retry_after.unwrap_or(0).max(backoff);
+        // Checked before the wait: one that Telegram asks for is kept in full.
+        if start.elapsed() >= patience || wait > MAX_RETRY_AFTER {
+            return Err(error);
+        }
+        std::thread::sleep(Duration::from_secs(wait));
+        backoff = (backoff * 2).min(MAX_BACKOFF);
     }
 }
 

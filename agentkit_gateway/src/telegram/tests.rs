@@ -243,3 +243,81 @@ fn errors_do_not_contain_the_token() {
         );
     }
 }
+
+#[test]
+fn a_message_is_sent_again_after_an_error_of_telegram() {
+    let (telegram, requests) = server(vec![
+        (502, b"<html>Bad Gateway</html>".to_vec()),
+        ok(json!({"message_id": 8})),
+    ]);
+    let message = Outbound {
+        text: "the answer",
+        style: Style::Plain,
+        buttons: &[],
+    };
+    assert_eq!(telegram.send("-9", message).unwrap(), "8");
+    let requests = requests.join().unwrap();
+    assert_eq!(requests[0], requests[1]);
+}
+
+#[test]
+fn a_refused_message_is_not_repeated() {
+    let (telegram, requests) = server(vec![refused(403, "bot was blocked by the user")]);
+    let message = Outbound {
+        text: "x",
+        style: Style::Plain,
+        buttons: &[],
+    };
+    assert!(telegram.send("-9", message).is_err());
+    assert_eq!(requests.join().unwrap().len(), 1);
+}
+
+/// The whole patience is less than the wait Telegram asks for.
+#[test]
+fn a_long_wait_that_telegram_asks_for_is_kept() {
+    let slow_down = json!({"ok": false, "error_code": 429, "description": "Too Many Requests",
+        "parameters": {"retry_after": 3}});
+    let (telegram, requests) = server(vec![
+        (429, slow_down.to_string().into_bytes()),
+        ok(json!({"message_id": 8})),
+    ]);
+    let start = std::time::Instant::now();
+    let message = Outbound {
+        text: "the answer",
+        style: Style::Plain,
+        buttons: &[],
+    };
+    assert_eq!(telegram.send("-9", message).unwrap(), "8");
+    assert!(start.elapsed().as_secs() >= 3);
+    assert_eq!(requests.join().unwrap().len(), 2);
+}
+
+/// The chat cannot handle `/stop` while it waits for the display.
+#[test]
+fn the_display_does_not_wait_for_telegram() {
+    let bad = || (502, b"<html>Bad Gateway</html>".to_vec());
+    let (telegram, requests) = server(vec![bad(), bad()]);
+    assert!(telegram.edit("-9", "5", "Step 2").is_err());
+    let message = Outbound {
+        text: "Step 1",
+        style: Style::Plain,
+        buttons: &[],
+    };
+    assert!(telegram.send_once("-9", message).is_err());
+    assert_eq!(requests.join().unwrap().len(), 2);
+}
+
+#[test]
+fn a_success_that_was_cut_off_is_repeated() {
+    let (telegram, requests) = server(vec![
+        (200, b"{\"ok\": true, \"resu".to_vec()),
+        ok(json!({"message_id": 8})),
+    ]);
+    let message = Outbound {
+        text: "the answer",
+        style: Style::Plain,
+        buttons: &[],
+    };
+    assert_eq!(telegram.send("-9", message).unwrap(), "8");
+    assert_eq!(requests.join().unwrap().len(), 2);
+}

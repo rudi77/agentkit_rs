@@ -127,3 +127,37 @@ fn hidden_characters_are_visible_in_what_is_approved() {
         "run report.\\u{202e}txt.exe\\u{202c}\n\tthen \\u{1b}[2Jäö"
     );
 }
+
+/// The text of an answer that could not be sent, and a question nobody saw.
+#[test]
+fn what_was_not_sent_follows_with_the_next_message() {
+    let (mut chat, channel) = running();
+    channel.fail(2);
+    ask_about_plan(&mut chat, "1. do it");
+    let answer = json!({"sessionUpdate": "agent_message_chunk", "content": {"text": "It is 42."}});
+    agent(
+        &mut chat,
+        json!({"method": "session/update", "params": {"update": answer}}),
+    );
+    agent(
+        &mut chat,
+        json!({"id": 3, "result": {"stopReason": "end_turn"}}),
+    );
+    assert!(channel.take().is_empty());
+
+    user(&mut chat, "/get");
+    let shown: Vec<String> = channel.take().into_iter().map(|(text, _)| text).collect();
+    assert!(shown[0].starts_with("⚠ Denied") && shown[0].ends_with("Go?"));
+    assert_eq!(shown[1..], ["It is 42.", "Usage: /get PATH"]);
+
+    // A text that failed again stays, but not forever.
+    channel.fail(1);
+    chat.send("refused", Style::Plain);
+    for attempt in 2..=MAX_ATTEMPTS {
+        assert_eq!(chat.unsent.len(), 1, "{attempt}");
+        channel.fail(1);
+        user(&mut chat, "/get");
+        assert_eq!(channel.take().len(), 1, "{attempt}");
+    }
+    assert!(chat.unsent.is_empty());
+}

@@ -45,6 +45,9 @@ already there.
   `gateway.sessions/` next to `gateway.json`. The history is in the session
   files of agentkit, and `session/load` continues it. An ID is replaced only
   when a new session has started, so a wrong setup does not lose the session.
+- **An answer is not lost with one failed call.** The adapter repeats a call for
+  some minutes. What still does not get through follows with the next message of
+  the user.
 - **Strangers get no answer,** only a log line for the owner.
 
 ## Limits
