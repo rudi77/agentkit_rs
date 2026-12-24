@@ -20,6 +20,7 @@ mod render;
 mod theme;
 mod transcript;
 
+use std::ops::Range;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::Arc;
@@ -383,7 +384,9 @@ pub(crate) struct App {
     offen: std::collections::HashMap<String, OffenerAufruf>,
     pub aktiv: Vec<Aktivitaet>,
     plan_schritte: Vec<String>,
-    assistant_start: Option<(usize, usize)>,
+    /// The lines of the streaming answer in `lines` and in `detail_lines`. Others
+    /// can append lines after them meanwhile: notices, background agents.
+    answer: Option<(Range<usize>, Range<usize>)>,
     assistant_buf: String,
     /// An intervening thought starts a new paragraph only in the detailed view.
     detail_text_offset: usize,
@@ -493,7 +496,7 @@ impl App {
             offen: std::collections::HashMap::new(),
             aktiv: Vec::new(),
             plan_schritte: Vec::new(),
-            assistant_start: None,
+            answer: None,
             assistant_buf: String::new(),
             detail_text_offset: 0,
             thinking_tail: None,
@@ -1307,7 +1310,6 @@ impl App {
             } else {
                 (format!("⨯ Freigabe abgelehnt: {short}"), self.theme.error)
             };
-            self.end_assistant();
             self.push(note_line(&text, color));
         }
     }
@@ -2381,7 +2383,6 @@ impl App {
             return false;
         }
         if let Ok((cmd, resp)) = self.approval_rx.try_recv() {
-            self.end_assistant();
             self.push(note_line("⚠ Shell approval requested", self.theme.warning));
             for line in cmd.split('\n') {
                 self.push(note_line(line, self.theme.warning));
@@ -2398,7 +2399,12 @@ impl App {
         let Some(running) = self.running.as_ref() else {
             return false;
         };
-        match running.done.try_recv() {
+        let done = running.done.try_recv();
+        if !matches!(done, Err(mpsc::TryRecvError::Empty)) {
+            // The end of the run belongs above the next task.
+            self.drain_events();
+        }
+        match done {
             Ok(agent) => {
                 self.agent = Some(agent);
                 self.running = None;
@@ -2449,11 +2455,11 @@ impl App {
                 } else if let Some(run) = self.running.as_mut() {
                     run.step = step;
                 }
-                self.end_assistant();
+                self.end_answer_before(fremd);
                 self.detail_lines.push(step_line(step, &self.theme));
             }
             EventData::ToolCall { name, args } => {
-                self.end_assistant();
+                self.end_answer_before(fremd);
                 self.detail_lines
                     .extend(toolcall_lines(&name, &args, &ev.source, &self.theme));
                 let kurz = args_kurz(&args);
@@ -2484,7 +2490,7 @@ impl App {
                 }
             }
             EventData::ToolResult { name, result } => {
-                self.end_assistant();
+                self.end_answer_before(fremd);
                 self.detail_lines
                     .extend(toolresult_lines(&name, &result, &self.theme));
                 let ergebnis = ergebnis_kurz(&result);
@@ -2517,13 +2523,20 @@ impl App {
             }
             EventData::Final(t) => {
                 let ist_plan = self.pending_plan.as_ref().is_some_and(|(_, p)| *p == t);
-                if !fremd && !ist_plan && self.assistant_start.is_none() && !t.is_empty() {
-                    self.stream_text(&t);
+                if !fremd {
+                    // The last text of the run can be another one than the result,
+                    // for example when the steps are used up.
+                    let shown =
+                        self.answer.is_some() && self.assistant_buf.trim_end().ends_with(t.trim());
+                    if !ist_plan && !shown && !t.is_empty() {
+                        self.end_assistant();
+                        self.stream_text(&t);
+                    }
+                    self.end_assistant();
                 }
-                self.end_assistant();
             }
             EventData::Plan(steps) => {
-                self.end_assistant();
+                self.end_answer_before(fremd);
                 self.detail_lines
                     .extend(plan_lines(&render_steps(&steps, "\n"), &self.theme));
                 let texte: Vec<String> = steps.iter().map(|s| s.step.clone()).collect();
@@ -2536,7 +2549,7 @@ impl App {
                 }
             }
             EventData::Planning(plan) => {
-                self.end_assistant();
+                self.end_answer_before(fremd);
                 let text = plan.render();
                 self.push_lines(plan_lines(&text, &self.theme));
                 if let Some(task) = self.planning_task.take() {
@@ -2545,7 +2558,7 @@ impl App {
                 }
             }
             EventData::Error { name, error } => {
-                self.end_assistant();
+                self.end_answer_before(fremd);
                 let zeile = error_line(name.as_deref(), &error, &self.theme);
                 self.detail_lines.push(zeile.clone());
                 if fremd {
@@ -2557,14 +2570,14 @@ impl App {
                 }
             }
             EventData::Cancelled { where_ } => {
-                self.end_assistant();
+                self.end_answer_before(fremd);
                 self.push(note_line(
                     &format!("⨯ abgebrochen ({where_})"),
                     self.theme.error,
                 ));
             }
             EventData::BackgroundResult { id, kind, result } => {
-                self.end_assistant();
+                self.end_answer_before(fremd);
                 self.push(note_line(
                     &format!("⇠ Hintergrund-Ergebnis {id} ({kind}) eingespielt"),
                     self.theme.cyan,
@@ -2574,7 +2587,7 @@ impl App {
             }
             EventData::Structured { kind, payload } if kind == crate::USER_MESSAGE => {
                 if let Some(text) = payload["text"].as_str() {
-                    self.end_assistant();
+                    self.end_answer_before(fremd);
                     self.push_lines(user_lines(text, &self.theme));
                 }
             }
@@ -2614,17 +2627,25 @@ impl App {
             EventData::TokenUsage(u) => self.usage.add(&u),
             EventData::Structured { kind, payload } if kind == crate::MODEL_FALLBACK => {
                 if let Some(line) = crate::model_fallback_line(&payload) {
-                    self.end_assistant();
+                    self.end_answer_before(fremd);
                     self.push(note_line(&line, self.theme.warning));
                 }
             }
             EventData::Structured { kind, payload } if kind == crate::CONNECT_RETRY => {
                 if let Some(line) = crate::connect_retry_line(&payload) {
-                    self.end_assistant();
+                    self.end_answer_before(fremd);
                     self.push(note_line(&format!("⟳ {line}"), self.theme.warning));
                 }
             }
             EventData::Structured { .. } | EventData::None => {}
+        }
+    }
+
+    /// Something else than text follows the answer. A background agent (`fremd`)
+    /// reports while the main agent streams on and must not cut its answer.
+    fn end_answer_before(&mut self, fremd: bool) {
+        if !fremd {
+            self.end_assistant();
         }
     }
 
@@ -2669,34 +2690,39 @@ impl App {
     }
 
     fn stream_text(&mut self, t: &str) {
+        let end = self.detail_lines.len();
         if self.thinking_tail.take().is_some() {
-            if let Some((_, detail_start)) = &mut self.assistant_start {
-                *detail_start = self.detail_lines.len();
+            if let Some((_, detail)) = &mut self.answer {
+                *detail = end..end;
                 self.detail_text_offset = self.assistant_buf.len();
             }
         }
-        if self.assistant_start.is_none() {
-            self.assistant_start = Some((self.lines.len(), self.detail_lines.len()));
+        if self.answer.is_none() {
+            let start = self.lines.len();
+            self.answer = Some((start..start, end..end));
             self.assistant_buf.clear();
         }
         self.assistant_buf.push_str(t);
         self.rerender_assistant();
     }
 
+    /// Replaces the lines of the answer and leaves those after it alone.
     fn rerender_assistant(&mut self) {
-        let Some((start, detail_start)) = self.assistant_start else {
+        let Some((lines, detail)) = self.answer.take() else {
             return;
         };
         let block = self.answer_lines(&self.assistant_buf);
-        self.lines.truncate(start);
-        self.detail_lines.truncate(detail_start);
-        if self.detail_text_offset == 0 {
-            self.detail_lines.extend(block.iter().cloned());
+        let detail_block = if self.detail_text_offset == 0 {
+            block.clone()
         } else {
-            let tail = self.answer_lines(&self.assistant_buf[self.detail_text_offset..]);
-            self.detail_lines.extend(tail);
-        }
-        self.lines.extend(block);
+            self.answer_lines(&self.assistant_buf[self.detail_text_offset..])
+        };
+        self.answer = Some((
+            lines.start..lines.start + block.len(),
+            detail.start..detail.start + detail_block.len(),
+        ));
+        self.lines.replace(lines, block);
+        self.detail_lines.replace(detail, detail_block);
     }
 
     fn answer_lines(&self, text: &str) -> Vec<Line<'static>> {
@@ -2715,7 +2741,7 @@ impl App {
     }
 
     fn end_assistant(&mut self) {
-        self.assistant_start = None;
+        self.answer = None;
         self.assistant_buf.clear();
         self.detail_text_offset = 0;
         self.thinking_tail = None;
@@ -2818,6 +2844,100 @@ mod tests {
         let in_worker = |owned| thread::spawn(move || hold_back_panic(ui, owned)).join();
         assert!(in_worker(true).unwrap());
         assert!(!in_worker(false).unwrap(), "nothing would show it later");
+    }
+
+    fn delta(text: &str) -> AgentEvent {
+        AgentEvent::new(crate::events::TEXT_DELTA, EventData::TextDelta(text.into()))
+    }
+
+    /// A background agent reports while the main agent streams.
+    #[test]
+    fn a_foreign_event_does_not_cut_the_answer() {
+        use crate::events::{FINAL, STEP};
+        let answer = "```rust\nfn main() {}\n```\ndone **x**";
+        let args = serde_json::json!({"pattern": "x"});
+        let foreign = [
+            AgentEvent::with_meta(STEP, EventData::Step { step: 1 }, 1, "explorer:x".into()),
+            tool_call("grep", args, "explorer:x", "1"),
+            AgentEvent::with_meta(
+                FINAL,
+                EventData::Final("other".into()),
+                1,
+                "explorer:x".into(),
+            ),
+        ];
+        let transcript = |foreign: &[AgentEvent]| {
+            let (mut app, _done) = app_mit_laufendem_auftrag();
+            app.apply_event(delta(&answer[..13]));
+            for event in foreign {
+                app.apply_event(event.clone());
+            }
+            app.apply_event(delta(&answer[13..]));
+            for event in foreign {
+                app.apply_event(event.clone());
+            }
+            app.apply_event(AgentEvent::new(FINAL, EventData::Final(answer.into())));
+            let lines: Vec<String> = app.lines.iter().map(text_of).collect();
+            let details = app.detail_lines.iter().map(text_of).collect::<Vec<_>>();
+            (lines, details.join("\n"))
+        };
+        let (expected, text) = transcript(&[]);
+        let (lines, details) = transcript(&foreign);
+        assert_eq!(lines, expected);
+        assert!(details.starts_with(&text), "{details}");
+        assert_eq!(details.matches("done").count(), 1, "{details}");
+        assert!(details.contains("grep"), "{details}");
+    }
+
+    #[test]
+    fn another_result_than_the_streamed_text_is_shown() {
+        let (mut app, _done) = app_mit_laufendem_auftrag();
+        app.apply_event(delta("Waiting for the checks."));
+        let end = AgentEvent::new(
+            crate::events::FINAL,
+            EventData::Final("steps used up".into()),
+        );
+        app.apply_event(end);
+        let text = app.lines.iter().map(text_of).collect::<Vec<_>>().join("\n");
+        assert!(text.contains("Waiting for the checks."), "{text}");
+        assert!(text.contains("steps used up"), "{text}");
+    }
+
+    /// The worker reports its last events and its end after the UI has read the
+    /// events: they come before the next task all the same.
+    #[test]
+    fn the_end_of_a_run_comes_before_the_queued_task() {
+        let (mut app, done) = app_mit_laufendem_auftrag();
+        app.queue.push_back("/help".into());
+        app.bus.publish(AgentEvent::new(
+            crate::events::FINAL,
+            EventData::Final("the answer".into()),
+        ));
+        let agent = Agent::builder(Arc::new(crate::testing::FakeLlm::new(vec![]))).build();
+        done.send(agent).unwrap();
+        assert!(app.reclaim_agent());
+        app.drain_events();
+        let text = app.lines.iter().map(text_of).collect::<Vec<_>>().join("\n");
+        let at = |part: &str| text.find(part).unwrap_or_else(|| panic!("{part}: {text}"));
+        assert!(at("the answer") < at("/help"), "{text}");
+    }
+
+    #[test]
+    fn a_notice_during_the_answer_stays() {
+        let (mut app, _done) = app_mit_laufendem_auftrag();
+        app.apply_event(delta("Hello "));
+        app.input.insert_str("next task");
+        app.submit();
+        app.apply_event(delta("wor"));
+        app.push(note_line("another notice", app.theme.muted));
+        app.apply_event(delta("ld\n\nmore"));
+        for lines in [&app.lines, &app.detail_lines] {
+            let text = lines.iter().map(text_of).collect::<Vec<_>>().join("\n");
+            let at = |part: &str| text.find(part).unwrap_or_else(|| panic!("{part}: {text}"));
+            assert!(at("Hello world") < at("more"), "{text}");
+            assert!(at("more") < at("next task"), "{text}");
+            assert!(at("next task") < at("another notice"), "{text}");
+        }
     }
 
     fn app_mit_laufendem_auftrag() -> (App, mpsc::Sender<Agent>) {

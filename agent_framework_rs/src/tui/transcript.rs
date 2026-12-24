@@ -35,6 +35,12 @@ impl Transcript {
         self.ends.truncate(len);
     }
 
+    /// Puts `new` in the place of the lines `range`.
+    pub(crate) fn replace(&mut self, range: std::ops::Range<usize>, new: Vec<Line<'static>>) {
+        self.ends.truncate(range.start);
+        self.lines.splice(range, new);
+    }
+
     pub(crate) fn clear(&mut self) {
         self.truncate(0);
     }
