@@ -266,17 +266,20 @@ impl GraphIndex {
             GraphOp::Claim(claim) => match self.claim_pos.get(&claim.id) {
                 Some(p) => {
                     let p = *p;
+                    // A promotion can lead to another entity of the same name.
+                    let old = self.claims[p].clone();
+                    for endpoint in [&old.subject, &old.object] {
+                        if let Some(slot) = self.incident.get_mut(endpoint) {
+                            slot.retain(|pos| *pos != p);
+                        }
+                    }
+                    self.attach(p, &claim);
                     self.claims[p] = Arc::new(claim);
                 }
                 None => {
                     let pos = self.claims.len();
                     self.claim_pos.insert(claim.id.clone(), pos);
-                    for endpoint in [claim.subject.clone(), claim.object.clone()] {
-                        let slot = self.incident.entry(endpoint).or_default();
-                        if !slot.contains(&pos) {
-                            slot.push(pos);
-                        }
-                    }
+                    self.attach(pos, &claim);
                     self.claims.push(Arc::new(claim));
                 }
             },
@@ -296,6 +299,17 @@ impl GraphIndex {
                     self.episodes.push(Arc::new(episode));
                 }
             },
+        }
+    }
+
+    /// Lists the claim at `pos` under both its endpoints, in the order of the
+    /// claims.
+    fn attach(&mut self, pos: usize, claim: &GraphClaim) {
+        for endpoint in [&claim.subject, &claim.object] {
+            let slot = self.incident.entry(endpoint.clone()).or_default();
+            if let Err(i) = slot.binary_search(&pos) {
+                slot.insert(i, pos);
+            }
         }
     }
 

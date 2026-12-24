@@ -190,8 +190,18 @@ pub fn find_seeds(index: &GraphIndex, view: &GraphView, query: &GraphQuery) -> V
     for wanted in &query.seeds {
         if index.sees_entity(wanted, view) {
             push_unique(&mut seeds, wanted.clone());
-        } else if let Some(hit) = index.by_alias(wanted, view).first() {
-            push_unique(&mut seeds, hit.id.clone());
+        } else {
+            // A promotion can leave an entity without claims behind. It must not
+            // hide the one of the same name that the claims refer to now.
+            let hits = index.by_alias(wanted, view);
+            let says_something = |id: &str| {
+                let mut claims = index.incident_claims(id);
+                claims.any(|c| index.sees_claim(c, view))
+            };
+            let hit = hits.iter().find(|hit| says_something(&hit.id));
+            if let Some(hit) = hit.or(hits.first()) {
+                push_unique(&mut seeds, hit.id.clone());
+            }
         }
     }
     if !seeds.is_empty() || query.text.trim().is_empty() {

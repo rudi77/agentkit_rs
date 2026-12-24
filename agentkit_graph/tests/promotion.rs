@@ -488,3 +488,79 @@ fn promoting_into_a_scope_that_knows_the_claim_confirms_it() {
     assert_eq!(claim.status, ClaimStatus::Confirmed);
     assert_eq!(claim.promoted_from_status, Some(ClaimStatus::Observation));
 }
+
+/// Two sessions at the same time both know an entity that the permanent graph
+/// does not have yet. After both promotions it is one entity, also on disk.
+#[test]
+fn promotion_joins_equal_entities_of_two_sessions() {
+    let dir = std::env::temp_dir().join(format!("graph_join_{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    let store = GraphStore::open(&dir).unwrap();
+    let a = GraphAccess::session("tester", "ws", "a");
+    let b = GraphAccess::session("tester", "ws", "b");
+    let first = schreibe(&store, &a, "Default branch", "is", "master");
+    let second = schreibe(&store, &b, "default branch", "is", "main");
+    let same = schreibe(&store, &b, "Default branch", "is set in", "settings");
+    let promote = |claim_id: &str, access| {
+        let claim_id = claim_id.to_string();
+        let command = GraphWriteCommand::PromoteClaim { claim_id };
+        store.submit(command, access).unwrap()
+    };
+    promote(&first, &a);
+    let receipt = promote(&second, &b);
+    assert_eq!(receipt.superseded.concat(), first);
+    promote(&same, &b);
+
+    for index in [store.snapshot(), GraphStore::open(&dir).unwrap().snapshot()] {
+        let subject = |id: &str| index.claim(id).unwrap().subject.clone();
+        assert_eq!(subject(&second), subject(&first));
+        assert_eq!(subject(&same), subject(&first));
+        assert_eq!(index.claim(&first).unwrap().status, ClaimStatus::Superseded);
+        assert_eq!(index.incident_claims(&subject(&first)).count(), 3);
+        let old = index
+            .entities()
+            .find(|e| e.scope == GraphScope::session("b"));
+        assert_eq!(index.incident_claims(&old.unwrap().id).count(), 0);
+        // The empty entity of the session does not hide the shared one.
+        let query = GraphQuery::seeded("Default branch");
+        assert!(!retrieval::search(&index, &b.view, &query).is_empty());
+    }
+    let old = std::fs::read_to_string(dir.join("working/session-b/default-branch.md")).unwrap();
+    assert!(!old.contains(&second), "{old}");
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The document of the known entity has to move first, and that fails. The
+/// claim is then still in its old document.
+#[test]
+fn an_interrupted_promotion_keeps_the_claim_that_moves() {
+    let dir = std::env::temp_dir().join(format!("graph_stop_{}", std::process::id()));
+    std::fs::remove_dir_all(&dir).ok();
+    let store = GraphStore::open(&dir).unwrap();
+    let a = GraphAccess::session("tester", "ws", "a");
+    let b = GraphAccess::session("tester", "ws", "b");
+    let moves = schreibe(&store, &b, "C", "uses", "C++");
+    let claim_id = schreibe(&store, &a, "C", "uses", "C E3");
+    let promote = |claim_id: String, access| {
+        store.submit(GraphWriteCommand::PromoteClaim { claim_id }, access)
+    };
+    promote(claim_id, &a).unwrap();
+    let is_dir = |e: &std::fs::DirEntry| e.path().is_dir();
+    let mut dirs = vec![dir.clone()];
+    let mut home = None;
+    while let Some(next) = dirs.pop() {
+        if next.join("c-e3.md").exists() {
+            home = Some(next.clone());
+        }
+        let entries = std::fs::read_dir(&next).unwrap().flatten();
+        dirs.extend(entries.filter(is_dir).map(|e| e.path()));
+    }
+    // A directory in the place of the temporary file stands in for a full disk.
+    let block = format!("c-e3.md.tmp-{}", std::process::id());
+    std::fs::create_dir_all(home.unwrap().join(block)).unwrap();
+    assert!(promote(moves.clone(), &b).is_err());
+    drop(store);
+    let index = GraphStore::open(&dir).unwrap().snapshot();
+    assert!(index.claim(&moves).is_some());
+    std::fs::remove_dir_all(&dir).ok();
+}
