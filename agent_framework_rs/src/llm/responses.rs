@@ -31,7 +31,7 @@
 use serde::Deserialize;
 use serde_json::{json, Map, Value};
 
-use super::openai::{error_in_stream, CONTENT_FILTER_ERROR};
+use super::openai::{error_after, error_in_stream, CONTENT_FILTER_ERROR};
 use super::{sse_event_stream, text_of, Chunk, ChunkStream, Message, SseStep, Usage};
 
 /// Request-Body der Responses API aus Verlauf und Tools im Chat-Format.
@@ -441,18 +441,6 @@ fn handle(ev: Event) -> SseStep {
             end(None, Some(error_in_stream(&error)))
         }
         _ => SseStep::Skip,
-    }
-}
-
-/// Ein Endfehler; trägt das Ereignis Verbrauch, kommt der als Chunk zuerst —
-/// so zählt `--usage-file` auch einen am Ende abgelehnten Aufruf.
-fn error_after(usage: Option<Usage>, error: String) -> SseStep {
-    SseStep::End {
-        chunk: usage.map(|usage| Chunk {
-            usage: Some(usage),
-            ..Chunk::default()
-        }),
-        error: Some(error),
     }
 }
 
