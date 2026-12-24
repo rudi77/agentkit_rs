@@ -1445,7 +1445,8 @@ gelesen (Frontmatter = Einstellungen, Text = System-Prompt); eine Datei taugt so
 }
 ```
 
-Alle Felder sind optional. Damit wird die Pipe zu einer Kette klar getrennter Agenten:
+Alle Felder sind optional. An unknown field or a value of the wrong type ends the run with
+exit code 3. Damit wird die Pipe zu einer Kette klar getrennter Agenten:
 
 ```bash
 cat src/lib.rs \

@@ -231,12 +231,13 @@ fn check_skill(name: &str, files: &Files) -> Result<(), String> {
 }
 
 /// Prüft einen Plugin-Befehl (`commands/NAME.md`): nur Einstellungen aus
-/// [`COMMAND_KEYS`], `graph`/`ctx` nur als `false`. Läuft bei der Installation
+/// [`COMMAND_KEYS`] mit einem Wert im passenden Typ, `graph`/`ctx` nur als `false`. Läuft bei der Installation
 /// UND beim Laden — eine von Hand geänderte Datei darf nicht mehr dürfen als
 /// eine installierte.
 pub fn check_plugin_command(text: &str) -> Result<(), String> {
     for (key, value) in agentkit::parse_frontmatter(text) {
         if COMMAND_KEYS.contains(&key.as_str()) {
+            crate::profile::check_setting(&key, &crate::profile::from_frontmatter(&key, value))?;
             continue;
         }
         if COMMAND_OFF_KEYS.contains(&key.as_str()) {
@@ -1279,6 +1280,14 @@ mod tests {
         ] {
             let text = format!("---\n{key}\n---\nText");
             assert!(check_plugin_command(&text).is_err(), "{key}");
+        }
+    }
+
+    #[test]
+    fn a_plugin_command_with_a_wrong_value_is_refused() {
+        for line in ["dry_run: yes", "max_steps: many", "verify: 1"] {
+            let error = check_plugin_command(&format!("---\n{line}\n---\nText")).unwrap_err();
+            assert!(error.contains(line.split(':').next().unwrap()), "{error}");
         }
     }
 

@@ -323,10 +323,18 @@ impl Args {
         // Apply profiles first. Validate their timeout only if no later value overrides it.
         let mut profile_timeout = None;
         if let Some(v) = base {
+            agentkit_app::profile::check(v).map_err(|e| format!("Command file: {e}"))?;
             apply_profile_value(&mut a, v, &mut profile_timeout);
         }
-        if let Some(path) = find_flag_value(&norm, "--profile") {
-            apply_profile(&mut a, &path, &mut profile_timeout);
+        // Several profiles add up, a later one wins: ignoring one could drop the
+        // protection it asks for.
+        let mut rest = &norm[..];
+        while let Some(pos) = meta_option_pos(rest, "--profile") {
+            let Some(path) = rest.get(pos + 1) else {
+                break;
+            };
+            apply_profile(&mut a, path, &mut profile_timeout)?;
+            rest = &rest[pos + 2..];
         }
         let mut prompt: Vec<String> = Vec::new();
         let mut it = norm.iter().peekable();
@@ -1055,12 +1063,15 @@ pub(super) fn normalize_args(argv: &[String]) -> Vec<String> {
 /// `dry_run`, `mcp_config`, `mcp` (list), `no_mcp`, `tools`, `schema`, `check`, `timeout`,
 /// `cache` and `model`. For `plan_execute`, `strategy_params` accepts `max_plan_steps`,
 /// `plan_max_steps`, `step_max_steps`, `reflect`, `max_rework_per_step` and `max_replans`.
-fn apply_profile(a: &mut Args, path: &str, timeout: &mut Option<String>) {
+///
+/// An unknown setting or a value of the wrong type is an error, like an unknown
+/// option on the command line (`agentkit_app::profile`).
+fn apply_profile(a: &mut Args, path: &str, timeout: &mut Option<String>) -> Result<(), String> {
     let text = match std::fs::read_to_string(path) {
         Ok(t) => t,
         Err(e) => {
             eprintln!("[WARN] --profile nicht lesbar ({path}): {e}");
-            return;
+            return Ok(());
         }
     };
     let datei = std::path::Path::new(path);
@@ -1075,11 +1086,13 @@ fn apply_profile(a: &mut Args, path: &str, timeout: &mut Option<String>) {
             Ok(v) => v,
             Err(e) => {
                 eprintln!("[WARN] --profile kein gültiges JSON ({path}): {e}");
-                return;
+                return Ok(());
             }
         }
     };
+    agentkit_app::profile::check(&v).map_err(|e| format!("--profile {path}: {e}"))?;
     apply_profile_value(a, &v, timeout);
+    Ok(())
 }
 
 /// Apply settings from a custom command or `--profile FILE`. Keep the raw
@@ -1506,6 +1519,54 @@ mod tests {
         }
         let args = Args::parse(&v(&["--timeout=1e-9", "task"]));
         assert_eq!(args.timeout, Some(std::time::Duration::from_nanos(1)));
+    }
+
+    /// A setting that cannot take effect must not pass in silence: the run
+    /// would go on without the protection the profile asks for.
+    #[test]
+    fn a_profile_with_a_wrong_setting_is_refused() {
+        let dir = std::env::temp_dir().join(format!("agentkit_prof_bad_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        for (name, text, key) in [
+            ("a.md", "---\ndry_run: yes\n---\nYou.\n", "dry_run"),
+            ("b.json", r#"{"dry_run": "true"}"#, "dry_run"),
+            ("c.json", r#"{"protect_paths": ["a"]}"#, "protect_paths"),
+        ] {
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            let argv = v(&["--profile", path.to_str().unwrap(), "task"]);
+            let error = Args::try_parse_with(&argv, None).err().unwrap();
+            assert!(error.contains(key) && error.contains(name), "{error}");
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+
+        let command = super::super::verben::command_profile("---\nmax_steps: many\n---\n", &dir);
+        let error = Args::try_parse_with(&[], Some(&command)).err().unwrap();
+        assert!(error.contains("max_steps"), "{error}");
+    }
+
+    #[test]
+    fn several_profiles_add_up_and_the_later_one_wins() {
+        let dir = std::env::temp_dir().join(format!("agentkit_prof_two_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let write = |name: &str, text: &str| {
+            let path = dir.join(name);
+            std::fs::write(&path, text).unwrap();
+            path.to_str().unwrap().to_string()
+        };
+        let defaults = write("defaults.json", r#"{"model": "m", "max_steps": 3}"#);
+        let safe = write("safe.json", r#"{"dry_run": true, "max_steps": 5}"#);
+        let wrong = write("wrong.json", r#"{"dry_run": null}"#);
+
+        let argv = v(&["--profile", &defaults, "--profile", &safe, "task"]);
+        let a = Args::try_parse_with(&argv, None).unwrap();
+        assert!(a.dry_run);
+        assert_eq!((a.model.as_deref(), a.max_steps), (Some("m"), 5));
+        assert_eq!(a.prompt, "task");
+        let argv = v(&["--profile", &defaults, "--profile", &wrong, "task"]);
+        let error = Args::try_parse_with(&argv, None).err().unwrap();
+        assert!(error.contains("dry_run"), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
