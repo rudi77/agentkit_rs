@@ -2103,6 +2103,7 @@ fn claim_attempt(
     let attempt_number = item_before.attempt_count + 1;
     let max_attempts_before = item_before.max_attempts;
     let title_before = item_before.title.clone();
+    let is_planning = item_before.kind == WorkItemKind::Planning;
     let items_before = before.items.len();
 
     let claimed_at = now_ms();
@@ -2143,6 +2144,9 @@ fn claim_attempt(
         attempt: attempt_number,
         max_attempts: max_attempts_before,
     });
+    if is_planning {
+        discard_earlier_plans(store, item_id, &attempt_id, on_progress)?;
+    }
     Ok(Some(ClaimedAttempt {
         item_id: item_id.clone(),
         attempt_id,
@@ -2151,6 +2155,41 @@ fn claim_attempt(
         claimed_at_ms: claimed_at,
         items_before,
     }))
+}
+
+/// Cancels what earlier attempts of the planning item `plan` left behind. The
+/// new attempt decomposes the project from scratch and is not told about those
+/// items, so the run would otherwise carry out both plans. This happens at the
+/// start of the next attempt, whatever ended the last one (failure,
+/// interruption, crash); a planning attempt runs exclusively, so no item can
+/// start in between.
+fn discard_earlier_plans(
+    store: &Arc<WorkStore>,
+    plan: &WorkItemId,
+    attempt: &AttemptId,
+    on_progress: &mut dyn FnMut(WorkProgress),
+) -> Result<(), WorkError> {
+    if store
+        .snapshot()
+        .leftover_plan_items(plan, attempt)
+        .is_empty()
+    {
+        return Ok(());
+    }
+    let (_, event) = store.submit_with(|state| {
+        Ok(WorkEvent::PlanDiscarded {
+            item: plan.clone(),
+            discarded: state.leftover_plan_items(plan, attempt),
+            at_ms: now_ms(),
+        })
+    })?;
+    if let WorkEvent::PlanDiscarded { discarded, .. } = event {
+        on_progress(WorkProgress::Note(format!(
+            "Planning item '{plan}' plans again: canceled {} of an earlier attempt.",
+            discarded.join(", ")
+        )));
+    }
+    Ok(())
 }
 
 /// Baut das Arbeitspaket, bereitet die Git-Isolation vor und ruft den

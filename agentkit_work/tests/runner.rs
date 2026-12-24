@@ -268,6 +268,28 @@ fn planning_step(items: &'static [(&'static str, &'static str)]) -> Step {
     })
 }
 
+/// Adds `titles` the way `work_add_item` does, then ends with `end`.
+fn plan_with_items(titles: &'static [&'static str], end: Step) -> Step {
+    Box::new(move |pkg, ctx, store, on_event| {
+        for title in titles {
+            let attempt = ctx.attempt_id.clone();
+            store
+                .submit_with(|state| {
+                    let id = state.next_item_id();
+                    Ok(WorkEvent::WorkItemAddedByAgent {
+                        item: WorkItem {
+                            title: title.to_string(),
+                            ..item(&id, id_order(&id), vec![], 3)
+                        },
+                        attempt,
+                    })
+                })
+                .unwrap();
+        }
+        end(pkg, ctx, store, on_event)
+    })
+}
+
 /// Ruft `work_submit` mit `summary` auf und beendet den Versuch erfolgreich.
 fn succeed(summary: &'static str) -> Step {
     Box::new(move |_pkg, ctx, _store, on_event| {
@@ -3115,4 +3137,177 @@ fn runner_checkpoint_growth() {
             fs::remove_dir_all(dir).unwrap();
         }
     }
+}
+
+/// Status and title of every item but the planning item, in order of creation.
+fn planned(store: &WorkStore) -> Vec<(String, WorkItemStatus)> {
+    let state = store.snapshot();
+    let mut items: Vec<_> = state
+        .items
+        .values()
+        .filter(|it| it.kind != WorkItemKind::Planning)
+        .collect();
+    items.sort_by_key(|it| it.seq);
+    items
+        .into_iter()
+        .map(|it| (it.title.clone(), it.status))
+        .collect()
+}
+
+#[test]
+fn a_planning_retry_replaces_the_items_of_the_failed_attempt() {
+    let ws = tmp_dir("plan_retry");
+    let store = Arc::new(WorkStore::in_memory());
+    setup(&store, WorkBudget::default());
+    ensure_plan_item(&store, "R-1").unwrap();
+    // An item the operator added is not part of the plan.
+    store
+        .submit(WorkEvent::WorkItemCreated {
+            item: item("W-2", 2, vec![], 3),
+        })
+        .unwrap();
+    let executor = ScriptedExecutor::new(vec![
+        plan_with_items(&["a", "b"], fail_model("boom")),
+        plan_with_items(&["a", "b"], succeed("planned")),
+        succeed("done"),
+        succeed("done"),
+        succeed("done"),
+    ]);
+
+    let mut notes = Vec::new();
+    let outcome = run_to_completion(
+        &store,
+        "R-1",
+        &executor,
+        &cfg(&ws),
+        &new_cancel(),
+        &mut |p| {
+            if let WorkProgress::Note(text) = p {
+                notes.push(text);
+            }
+        },
+    )
+    .unwrap();
+
+    assert_eq!(outcome.reason, CompletionReason::AllItemsDone);
+    let done = WorkItemStatus::Completed;
+    let gone = WorkItemStatus::Canceled;
+    assert_eq!(
+        planned(&store),
+        [
+            ("Item W-2".to_string(), done),
+            ("a".to_string(), gone),
+            ("b".to_string(), gone),
+            ("a".to_string(), done),
+            ("b".to_string(), done),
+        ]
+    );
+    assert_eq!(executor.calls(), 5);
+    assert!(
+        notes.iter().any(|n| n.contains("canceled W-3, W-4")),
+        "{notes:?}"
+    );
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+/// Items of a plan that nobody finished never run: neither before the next
+/// attempt, whatever their priority, nor after the last one.
+#[test]
+fn items_of_an_unfinished_plan_do_not_run() {
+    for attempts in [1, 2] {
+        let ws = tmp_dir("plan_unfinished");
+        let store = Arc::new(WorkStore::in_memory());
+        setup(&store, WorkBudget::default());
+        let plan = WorkItem {
+            kind: WorkItemKind::Planning,
+            priority: 0,
+            ..item("W-1", 1, vec![], attempts)
+        };
+        store
+            .submit(WorkEvent::WorkItemCreated { item: plan })
+            .unwrap();
+        let executor = ScriptedExecutor::new(vec![
+            plan_with_items(&["a"], fail_model("boom")),
+            plan_with_items(&["b"], succeed("planned")),
+            succeed("done"),
+        ]);
+        let outcome = run_to_completion(
+            &store,
+            "R-1",
+            &executor,
+            &cfg(&ws),
+            &new_cancel(),
+            &mut |_| {},
+        )
+        .unwrap();
+        if attempts == 1 {
+            assert_eq!(outcome.reason, CompletionReason::Blocked);
+            assert_eq!(executor.calls(), 1);
+        } else {
+            assert_eq!(outcome.reason, CompletionReason::AllItemsDone);
+            let expected = [
+                ("a".to_string(), WorkItemStatus::Canceled),
+                ("b".to_string(), WorkItemStatus::Completed),
+            ];
+            assert_eq!(planned(&store), expected);
+        }
+        std::fs::remove_dir_all(&ws).ok();
+    }
+}
+
+#[test]
+fn an_interrupted_plan_is_replaced_after_a_restart() {
+    let ws = tmp_dir("plan_interrupted");
+    let journal = tmp_dir("plan_interrupted_journal");
+    {
+        let store = Arc::new(WorkStore::open(&journal).unwrap());
+        setup(&store, WorkBudget::default());
+        ensure_plan_item(&store, "R-1").unwrap();
+        let stopped =
+            ScriptedExecutor::new(vec![plan_with_items(&["a"], sentinel("(abgebrochen)"))]);
+        let outcome = run_to_completion(
+            &store,
+            "R-1",
+            &stopped,
+            &cfg(&ws),
+            &new_cancel(),
+            &mut |_| {},
+        )
+        .unwrap();
+        assert_eq!(outcome.reason, CompletionReason::Canceled);
+        assert_eq!(
+            planned(&store),
+            [("a".to_string(), WorkItemStatus::Pending)]
+        );
+        // The origin of the items must survive a checkpoint, too.
+        store.checkpoint().unwrap();
+    }
+
+    let store = Arc::new(WorkStore::open(&journal).unwrap());
+    let executor = ScriptedExecutor::new(vec![
+        plan_with_items(&["a"], succeed("planned")),
+        succeed("done"),
+    ]);
+    let outcome = run_to_completion(
+        &store,
+        "R-1",
+        &executor,
+        &cfg(&ws),
+        &new_cancel(),
+        &mut |_| {},
+    )
+    .unwrap();
+
+    assert_eq!(outcome.reason, CompletionReason::AllItemsDone);
+    let expected = [
+        ("a".to_string(), WorkItemStatus::Canceled),
+        ("a".to_string(), WorkItemStatus::Completed),
+    ];
+    assert_eq!(planned(&store), expected);
+    drop(store);
+    let reopened = WorkStore::open(&journal).unwrap();
+    assert_eq!(planned(&reopened), expected, "the journal replays");
+    std::fs::remove_dir_all(&ws).ok();
+    drop(reopened);
+    std::fs::remove_dir_all(&journal).ok();
 }

@@ -252,15 +252,20 @@ pub fn decide(
         .items
         .values()
         .any(|it| it.run_id == run_id && it.kind == WorkItemKind::Planning && backing_off(it));
+    // The same in every mode while the planning item that added it is not
+    // `Completed`: its next attempt replaces the item, and if there is none,
+    // the item is a part of a plan that nobody finished.
     let held_by_plan = |it: &WorkItem| {
-        (unapproved_plan.is_some() || planning_backs_off) && state.is_agent_added(&it.id)
+        ((unapproved_plan.is_some() || planning_backs_off) && state.is_agent_added(&it.id))
+            || state.unfinished_plan_of(&it.id).is_some()
     };
     // Failed for good, as in `blocked_by`: no attempt left. A `Failed` item
     // with attempts left is released to `Pending` right after.
-    let plan_failed = unapproved_plan.is_some_and(|p| {
+    let failed_for_good = |p: &WorkItem| {
         p.status == WorkItemStatus::Canceled
             || (p.status == WorkItemStatus::Failed && p.attempt_count >= p.max_attempts)
-    });
+    };
+    let plan_failed = unapproved_plan.is_some_and(failed_for_good);
 
     // 3c. Eine laufende Zerlegung läuft exklusiv. Die Items, die sie anlegt,
     // hängen nicht von ihr ab und wären sofort bereit — ein zweiter Worker
@@ -322,6 +327,9 @@ pub fn decide(
         !state.blocked_by(&it.id).is_empty()
             || it.attempt_count >= it.max_attempts
             || (plan_failed && held_by_plan(it))
+            || state
+                .unfinished_plan_of(&it.id)
+                .is_some_and(failed_for_good)
     });
 
     if all_permanently_blocked {

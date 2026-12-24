@@ -1,6 +1,6 @@
 //! `WorkEvent` — der einzige Mutator des Zustands.
 //!
-//! Every journal line is one of these 26 events (see the plan, "Journal
+//! Every journal line is one of these 27 events (see the plan, "Journal
 //! format"). There is deliberately **no** `WorkItemReady` (readiness is a
 //! derived view, `state::ready_items`) and **no** separate
 //! `WorkItemStarted`/`WorkItemCanceled`:
@@ -61,6 +61,16 @@ pub enum WorkEvent {
     /// müssen — zwei Einträge ließen zwischen sich eine Absturzlücke, in der
     /// ein Modell-Kommando als Bediener-Kommando gälte.
     WorkItemAddedByAgent { item: WorkItem, attempt: AttemptId },
+    /// A new attempt of the planning item `item` started over: the items
+    /// that its earlier attempts added and that never ran (`discarded`) are
+    /// canceled. An event of its own, not a cascade of `WorkItemFailed` or
+    /// `WorkItemReleased`: an existing journal must replay to the state it
+    /// had, and such a journal may show those items running.
+    PlanDiscarded {
+        item: WorkItemId,
+        discarded: Vec<WorkItemId>,
+        at_ms: u64,
+    },
     /// Ein Agent hat ein Item beansprucht: legt Attempt und Lease an, Item
     /// wechselt `Pending` → `Running` (Claim und Start fallen bei einem
     /// synchronen Ein-Prozess-Worker zusammen, siehe Moduldoku).

@@ -80,6 +80,10 @@ pub struct WorkState {
     /// als vom Bediener angelegt, exakt das Verhalten von vorher.
     #[serde(default)]
     agent_added: BTreeSet<WorkItemId>,
+    /// The attempt that added each item of `agent_added`. `#[serde(default)]`:
+    /// items from a snapshot line from before are unknown here.
+    #[serde(default)]
+    added_in_attempt: BTreeMap<WorkItemId, AttemptId>,
     /// Items the operator deleted (`WorkEvent::WorkItemDeleted`), kept as
     /// tombstones: out of `items`, so neither scheduling nor any list sees
     /// them, but still here, so their attempts and artifacts keep the item
@@ -194,8 +198,33 @@ impl WorkState {
                 }
                 self.item_seq = self.item_seq.max(id_order(&item.id));
                 self.items.insert(item.id.clone(), item.clone());
-                if matches!(event, WorkEvent::WorkItemAddedByAgent { .. }) {
+                if let WorkEvent::WorkItemAddedByAgent { attempt, .. } = event {
                     self.agent_added.insert(item.id.clone());
+                    self.added_in_attempt
+                        .insert(item.id.clone(), attempt.clone());
+                }
+            }
+            WorkEvent::PlanDiscarded {
+                item,
+                discarded,
+                at_ms,
+            } => {
+                self.item_mut(item)?;
+                // All or nothing: check every item before the first change.
+                for id in discarded {
+                    let it = self.item_mut(id)?;
+                    if it.status != WorkItemStatus::Pending {
+                        return Err(WorkError::Invalid(format!(
+                            "work item '{id}' is '{}'; only a pending item of a plan can be \
+                             discarded",
+                            it.status
+                        )));
+                    }
+                }
+                for id in discarded {
+                    let it = self.item_mut(id)?;
+                    it.status = WorkItemStatus::Canceled;
+                    it.updated_at_ms = *at_ms;
                 }
             }
             WorkEvent::WorkItemClaimed {
@@ -963,6 +992,38 @@ impl WorkState {
     /// sein Prüfkommando vom Modell und braucht eine Freigabe.
     pub fn is_agent_added(&self, id: &str) -> bool {
         self.agent_added.contains(id)
+    }
+
+    /// The planning item whose attempt added `id`, as long as it is not
+    /// completed.
+    pub(crate) fn unfinished_plan_of(&self, id: &str) -> Option<&WorkItem> {
+        let attempt = self.attempts.get(self.added_in_attempt.get(id)?)?;
+        let plan = self.items.get(&attempt.work_item_id)?;
+        let unfinished = plan.kind == crate::model::WorkItemKind::Planning
+            && plan.status != WorkItemStatus::Completed;
+        unfinished.then_some(plan)
+    }
+
+    /// The pending items that attempts of the planning item `plan` added,
+    /// other than its attempt `current`: what is left of plans that failed or
+    /// were interrupted. In order of creation.
+    pub(crate) fn leftover_plan_items(&self, plan: &str, current: &str) -> Vec<WorkItemId> {
+        let mut left: Vec<&WorkItem> = self
+            .items
+            .values()
+            .filter(|it| it.status == WorkItemStatus::Pending)
+            .filter(|it| {
+                self.added_in_attempt.get(&it.id).is_some_and(|attempt| {
+                    attempt != current
+                        && self
+                            .attempts
+                            .get(attempt)
+                            .is_some_and(|a| a.work_item_id == plan)
+                })
+            })
+            .collect();
+        left.sort_by_key(|it| it.seq);
+        left.into_iter().map(|it| it.id.clone()).collect()
     }
 
     /// Ob `id` aktuell `AwaitingVerification` ist — reine Abfrage für
