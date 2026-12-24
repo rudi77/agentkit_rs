@@ -468,13 +468,16 @@ fn remove_worktree_locked(workspace: &str, path: &std::path::Path) -> Result<(),
 /// es enthält das eigene, gerade OFFENE Journal dieser Laufzeit (siehe
 /// `agentkit_work/README.md`) — ein `clean`, das es mit entfernt, würde dem
 /// laufenden Prozess seine eigene Datenbasis unter den Füßen wegziehen.
+///
+/// Like the reset, `clean` covers the whole worktree and not only a workspace
+/// in a subdirectory of it, so nothing of the attempt stays beside that.
 pub fn discard_changes(workspace: &str, start_point: &str) -> Result<(), String> {
     require_success(
         run(workspace, &["reset", "--hard", start_point])?,
         &format!("Zurücksetzen auf '{start_point}' fehlgeschlagen"),
     )?;
     require_success(
-        run(workspace, &["clean", "-fd", "-e", ".agentkit"])?,
+        run(workspace, &["clean", "-fd", "-e", ".agentkit", "--", ":/"])?,
         "Aufräumen nicht verfolgter Dateien fehlgeschlagen",
     )?;
     Ok(())
@@ -493,13 +496,21 @@ pub fn discard_changes(workspace: &str, start_point: &str) -> Result<(), String>
 /// beschreibt — sonst würde jeder Commit um den kompletten Laufzeitzustand
 /// wachsen, und zwei Item-Branches, die beide `work.jsonl` ändern, hätten bei
 /// JEDEM Merge einen garantierten Konflikt im Journal.
+///
+/// Stages the whole worktree (`:/`), also when `workspace` is a subdirectory
+/// of it: an agent with a shell changes files above its workspace, too, for
+/// example the lock file in the root of a monorepo. The worktree belongs to
+/// the item alone, so there is nothing foreign in it.
 pub fn commit_all(workspace: &str, message: &str) -> Result<Option<String>, String> {
     require_success(
-        run(workspace, &["add", "-A", "--", ".", ":(exclude).agentkit"])?,
+        run(workspace, &["add", "-A", "--", ":/", ":(exclude).agentkit"])?,
         "Staging fehlgeschlagen",
     )?;
 
-    let staged = run(workspace, &["diff", "--cached", "--quiet"])?;
+    let staged = run(
+        workspace,
+        &[WHOLE_REPO, &["diff", "--cached", "--quiet"]].concat(),
+    )?;
     if staged.status.success() {
         // Exit 0 heißt: keine Differenz zum letzten Commit gestagt.
         return Ok(None);
@@ -511,6 +522,10 @@ pub fn commit_all(workspace: &str, message: &str) -> Result<Option<String>, Stri
     )?;
     current_commit(workspace).map(Some)
 }
+
+/// Before `diff`: also show what lies beside a workspace in a subdirectory,
+/// whatever the user's configuration says.
+const WHOLE_REPO: &[&str] = &["-c", "diff.relative=false"];
 
 /// Ausgang eines Merge-Versuchs.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -618,6 +633,8 @@ pub fn diff(
     max_bytes: usize,
 ) -> Result<(String, bool), String> {
     let args = [
+        "-c",
+        "diff.relative=false",
         "diff",
         "--no-color",
         "--no-ext-diff",
@@ -729,7 +746,7 @@ pub(crate) fn has_uncommitted_work(workspace: &str) -> Result<bool, String> {
                 "--untracked-files=normal",
                 "--ignore-submodules=dirty",
                 "--",
-                ".",
+                ":/",
                 ":(exclude).agentkit",
             ],
         )?,
@@ -824,7 +841,10 @@ pub fn parent_commit(workspace: &str, commit: &str) -> Result<String, String> {
 /// abgebrochenen Konflikts aussagekräftig.
 pub fn conflicted_files(workspace: &str) -> Result<Vec<String>, String> {
     let out = require_success(
-        run(workspace, &["diff", "--name-only", "--diff-filter=U"])?,
+        run(
+            workspace,
+            &[WHOLE_REPO, &["diff", "--name-only", "--diff-filter=U"]].concat(),
+        )?,
         "Konfliktdateien nicht ermittelbar",
     )?;
     Ok(out
