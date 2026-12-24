@@ -10,7 +10,7 @@ use crate::llm::Llm;
 use crate::tools::ToolRegistry;
 use serde_json::{json, Value};
 use std::collections::HashSet;
-use std::io::Write as _;
+use std::io::{Read as _, Seek as _, SeekFrom, Write as _};
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 
@@ -533,12 +533,43 @@ pub struct LongTermMemory {
     items: Arc<Mutex<Vec<MemoryItem>>>,
 }
 
+/// Appends one item to a memory file. A line that a full disk has cut off is
+/// lost, but must not take the next one with it.
+fn append_item(path: &std::path::Path, item: &MemoryItem) -> std::io::Result<()> {
+    if let Some(parent) = path.parent().filter(|p| !p.as_os_str().is_empty()) {
+        std::fs::create_dir_all(parent)?;
+    }
+    let mut line = serde_json::to_string(item)? + "\n";
+    let mut options = crate::config::private_options();
+    let mut file = options.create(true).read(true).append(true).open(path)?;
+    if file.seek(SeekFrom::End(0))? > 0 {
+        let mut last = [0];
+        file.seek(SeekFrom::End(-1))?;
+        file.read_exact(&mut last)?;
+        if last != *b"\n" {
+            line.insert(0, '\n');
+        }
+    }
+    file.write_all(line.as_bytes())
+}
+
+/// [`append_item`] for a promoted fact, in the format of [`LongTermMemory`].
+#[cfg(feature = "ctxman")]
+pub(crate) fn append_fact(path: &std::path::Path, fact: &str, kind: &str) -> std::io::Result<()> {
+    let item = MemoryItem {
+        text: fact.to_string(),
+        tags: vec!["ctxman".to_string(), kind.to_lowercase()],
+    };
+    append_item(path, &item)
+}
+
 impl LongTermMemory {
     pub fn new(path: &str) -> Self {
         let path = PathBuf::from(path);
         let mut items = Vec::new();
-        if let Ok(content) = std::fs::read_to_string(&path) {
-            for line in content.lines() {
+        if let Ok(content) = std::fs::read(&path) {
+            // One damaged line must not cost the others.
+            for line in String::from_utf8_lossy(&content).lines() {
                 let line = line.trim();
                 if !line.is_empty() {
                     if let Ok(item) = serde_json::from_str::<MemoryItem>(line) {
@@ -561,27 +592,21 @@ impl LongTermMemory {
         self.len() == 0
     }
 
+    /// Remembers `text` for this instance and in the file. The answer is for the
+    /// model: `ERROR: …` when the file could not be written.
     pub fn remember(&self, text: &str, tags: Vec<String>) -> String {
         let item = MemoryItem {
             text: text.to_string(),
             tags: tags.iter().map(|t| t.to_lowercase()).collect(),
         };
-        if let Some(parent) = self.path.parent() {
-            if !parent.as_os_str().is_empty() {
-                let _ = std::fs::create_dir_all(parent);
-            }
-        }
-        if let Ok(mut f) = crate::config::private_options()
-            .create(true)
-            .append(true)
-            .open(&self.path)
-        {
-            if let Ok(line) = serde_json::to_string(&item) {
-                let _ = writeln!(f, "{line}");
-            }
-        }
+        let written = append_item(&self.path, &item);
         self.items.lock().unwrap().push(item);
-        "gespeichert.".to_string()
+        match written {
+            Ok(()) => "gespeichert.".to_string(),
+            Err(e) => format!(
+                "ERROR: remembered for this session only, the memory file cannot be written: {e}"
+            ),
+        }
     }
 
     pub fn recall(&self, query: &str, k: usize) -> String {
