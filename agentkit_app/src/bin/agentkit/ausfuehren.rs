@@ -185,6 +185,19 @@ impl TokenBudget {
 /// model is called.
 pub(super) type OnAccepted = Box<dyn FnOnce() + Send>;
 
+/// Publishes the last event of a run that panicked. The channel alone does not
+/// end the display: a helper in the background may hold the bus open. As an
+/// event it comes after everything the run itself has published.
+struct DoneOnPanic(EventBus);
+
+impl Drop for DoneOnPanic {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            self.0.publish(AgentEvent::new(DONE, EventData::Done));
+        }
+    }
+}
+
 /// Run a live or cached turn. A rejected prompt returns its reason in `Err`.
 /// `--each` supplies a shared cancel flag. Other runs install their own for Ctrl-C.
 /// The last flag records any model fallback, including in a helper whose
@@ -219,7 +232,8 @@ pub(super) fn run_task(
     let task_owned = task.to_string();
     let cancel_worker = cancel.clone();
     let mut agent = agent;
-    let worker = std::thread::spawn(move || {
+    std::thread::spawn(move || {
+        let _done = DoneOnPanic(bus.clone());
         let final_ = agent.with_prompt_images(images, |agent| {
             run_user_turn_with(
                 agent,
@@ -242,8 +256,6 @@ pub(super) fn run_task(
     // wird jeder Call, also zählt auch jeder gegen `--token-limit`.
     let mut usage = Usage::default();
     let mut spinner = Spinner::new(renderer.pal);
-    // The channel does not close as long as anybody holds the bus.
-    let mut worker_ended = false;
     loop {
         let ev = match next_display_event(
             &q,
@@ -252,11 +264,6 @@ pub(super) fn run_task(
         ) {
             Ok(ev) => ev,
             Err(RecvTimeoutError::Timeout) => {
-                if worker_ended {
-                    break;
-                }
-                // Once more after that: the last events may have just arrived.
-                worker_ended = worker.is_finished();
                 if renderer.spinner {
                     spinner.tick();
                 }

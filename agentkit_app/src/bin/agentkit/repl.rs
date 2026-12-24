@@ -209,6 +209,8 @@ fn handle_mode(rest: &[&str], ctx: &ReplCtx) {
 
 enum Dispatch {
     Quit,
+    /// The agent is lost, the REPL cannot go on.
+    Crashed,
     Remember,
     Rejected,
 }
@@ -267,10 +269,10 @@ fn repl_dispatch(
     let Some(back) = back else {
         // The placeholder must neither answer the next task nor be saved.
         eprintln!("The session cannot go on without its agent.");
-        if ctx.session.is_some() {
-            eprintln!("It is saved up to the last finished task: agentkit --continue");
+        if let Some(path) = ctx.session.filter(|p| std::path::Path::new(p).exists()) {
+            eprintln!("It is saved up to the last finished task. Go on with: --session {path}");
         }
-        return Dispatch::Quit;
+        return Dispatch::Crashed;
     };
     *agent = back;
     let Ok(final_text) = final_text else {
@@ -314,18 +316,25 @@ fn repl_dispatch(
     Dispatch::Remember
 }
 
-pub(super) fn repl(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx, stdin_is_tty: bool) {
+///
+/// `false` = the agent crashed. `agent` is only a placeholder then.
+pub(super) fn repl(
+    agent: &mut Agent,
+    renderer: &mut Renderer,
+    ctx: &ReplCtx,
+    stdin_is_tty: bool,
+) -> bool {
     // Interaktives Terminal -> Zeileneditor (History, Ctrl-A/E/W/U, Ctrl-R,
     // Mehrzeilen-Eingabe). Gepipter stdin -> schlichter Zeilen-Loop wie bisher:
     // der REPL bleibt scriptbar (liest Kommandos und Folge-Antworten bis EOF).
     if stdin_is_tty {
-        repl_editor(agent, renderer, ctx);
+        repl_editor(agent, renderer, ctx)
     } else {
-        repl_piped(agent, renderer, ctx);
+        repl_piped(agent, renderer, ctx)
     }
 }
 
-fn repl_piped(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) {
+fn repl_piped(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) -> bool {
     use std::io::BufRead;
     let pal = ctx.pal;
     let stdin = std::io::stdin();
@@ -335,15 +344,16 @@ fn repl_piped(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) {
         let mut line = String::new();
         if stdin.lock().read_line(&mut line).unwrap_or(0) == 0 {
             println!("\n{}Bye.{}", pal.gray, pal.reset);
-            return;
+            return true;
         }
         let user = line.trim();
         if user.is_empty() {
             continue;
         }
-        let action = repl_dispatch(user, agent, renderer, ctx, Box::new(|| {}));
-        if matches!(action, Dispatch::Quit) {
-            return;
+        match repl_dispatch(user, agent, renderer, ctx, Box::new(|| {})) {
+            Dispatch::Quit => return true,
+            Dispatch::Crashed => return false,
+            Dispatch::Remember | Dispatch::Rejected => {}
         }
     }
 }
@@ -597,7 +607,7 @@ fn keeping_ctrl_c<T>(create: impl FnOnce() -> T) -> T {
     create()
 }
 
-fn repl_editor(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) {
+fn repl_editor(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) -> bool {
     use rustyline::error::ReadlineError;
     let pal = ctx.pal;
 
@@ -645,8 +655,10 @@ fn repl_editor(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) {
                 }
                 // For the arrow keys; the file already has the entry.
                 let _ = rl.add_history_entry(raw);
-                if matches!(action, Dispatch::Quit) {
-                    return;
+                match action {
+                    Dispatch::Quit => return true,
+                    Dispatch::Crashed => return false,
+                    Dispatch::Remember | Dispatch::Rejected => {}
                 }
             }
             // Ctrl-C am Prompt: Zeile verworfen, weiter (Beenden via Ctrl-D//exit).
@@ -658,11 +670,11 @@ fn repl_editor(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) {
             }
             Err(ReadlineError::Eof) => {
                 println!("{}Bye.{}", pal.gray, pal.reset);
-                return;
+                return true;
             }
             Err(e) => {
                 eprintln!("{}Eingabefehler: {e}{}", pal.red, pal.reset);
-                return;
+                return true;
             }
         }
     }
@@ -1524,10 +1536,10 @@ mod tests {
                 prompt_commands: &[],
             };
             let action = submit_line("go", &mut agent, &mut renderer, &ctx, None);
-            tx.send(matches!(action, Dispatch::Quit)).unwrap();
+            tx.send(matches!(action, Dispatch::Crashed)).unwrap();
         });
-        let quit = rx.recv_timeout(std::time::Duration::from_secs(30));
-        assert_eq!(quit, Ok(true), "the REPL waits or goes on");
+        let crashed = rx.recv_timeout(std::time::Duration::from_secs(30));
+        assert_eq!(crashed, Ok(true), "the REPL waits or goes on");
         assert_eq!(std::fs::read_to_string(&file).unwrap(), "saved before");
         std::fs::remove_dir_all(&ws).ok();
     }

@@ -565,14 +565,17 @@ impl RunInput {
     }
 }
 
-/// Releases the bus of a run that ends in a panic. Clones of the handle outlive
-/// the agent (in its tools, in a frontend), and whoever reads the events of the
-/// run would wait forever for the end of the stream.
-struct ReleaseBusOnPanic(RunHandle);
+/// Ends a run that panicked. Its helpers in the background stop, as after any
+/// other run. The bus is released: clones of the handle outlive the agent (in
+/// its tools, in a frontend), and whoever reads the events of the run would
+/// wait forever for the end of the stream.
+struct EndOnPanic(RunHandle);
 
-impl Drop for ReleaseBusOnPanic {
+impl Drop for EndOnPanic {
     fn drop(&mut self) {
         if std::thread::panicking() {
+            let background = self.0.inner.background.lock();
+            background.unwrap_or_else(|e| e.into_inner()).stop();
             let mut bus = self.0.inner.bus.lock().unwrap_or_else(|e| e.into_inner());
             *bus = None;
         }
@@ -1161,7 +1164,7 @@ impl Agent {
     where
         F: FnMut(AgentEvent),
     {
-        let _release = ReleaseBusOnPanic(self.run.clone());
+        let _end = EndOnPanic(self.run.clone());
         let result = self.drive_inner(task, cancel, bus, |ev| {
             on_event(if ev.etype == FINAL {
                 ev.with_duration(started.elapsed())
@@ -2771,11 +2774,12 @@ mod tests {
         let call = vec![Chunk::tool(0, "a", "broken", "{}")];
         let llm = Arc::new(crate::testing::FakeLlm::new(vec![call]));
         let mut agent = Agent::builder(llm).tools(tools).build();
-        let _held = agent.run_handle();
+        let held = agent.run_handle();
         let bus = EventBus::new();
         let events = bus.subscribe();
         let worker = std::thread::spawn(move || agent.run_on_bus("run", &bus, 1, None, ""));
         assert!(worker.join().is_err());
+        assert!(held.inner.background.lock().unwrap().is_stopped());
         loop {
             match events.try_recv() {
                 Ok(_) => {}

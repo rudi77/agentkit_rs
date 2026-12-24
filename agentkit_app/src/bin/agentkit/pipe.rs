@@ -379,7 +379,7 @@ fn run_job(args: &Args, pal: Pal, task: &str, env: &JobEnv) -> JobResult {
                     }
                     // emit_single owns cached output even on a terminal.
                     renderer.quiet = true;
-                    let (_, result, _, _, _) = run_task(
+                    let (agent, result, _, _, _) = run_task(
                         agent,
                         (task, Default::default(), Box::new(|| {})),
                         &mut renderer,
@@ -389,6 +389,10 @@ fn run_job(args: &Args, pal: Pal, task: &str, env: &JobEnv) -> JobResult {
                         env.cancel,
                     );
                     return match result {
+                        // Crashed: the text is not the cached answer.
+                        Ok(_) if agent.is_none() => {
+                            JobResult::failed(ExitCode::GeneralError, total)
+                        }
                         Ok(answer) => finish_job(args, answer, total, true, false),
                         Err(reason) => rejected_job(args, &reason, total, renderer.quiet),
                     };
