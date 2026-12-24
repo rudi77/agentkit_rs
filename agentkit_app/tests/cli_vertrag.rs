@@ -297,3 +297,37 @@ fn json_retry_keeps_rejected_turns_out_of_the_context_snapshot() {
     assert!(users[0].contains("kein gültiges JSON"), "{users:?}");
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// In a session these options would be ignored, and with `--patch` the agent
+/// would work on the real files.
+#[test]
+fn one_shot_options_are_refused_in_a_session() {
+    let dir = tmp("one_shot_only");
+    for option in [
+        &["--patch"][..],
+        &["--check"],
+        &["--schema", "s.json"],
+        &["--each"],
+        &["-o", "out.txt"],
+    ] {
+        let args = [&["--demo", "--repl"], option].concat();
+        let o = agentkit(&dir, &args);
+        assert_eq!(o.status.code(), Some(3), "{args:?}: {}", stderr(&o));
+        assert!(stderr(&o).contains(option[0]), "{}", stderr(&o));
+        assert_eq!(stdout(&o), "");
+        // The servers work on the real files as well.
+        for verb in ["acp", "mcp-serve"] {
+            let args = [&[verb, "--demo"], option].concat();
+            let o = agentkit(&dir, &args);
+            assert_eq!(o.status.code(), Some(3), "{args:?}: {}", stderr(&o));
+            assert!(stderr(&o).contains(option[0]), "{}", stderr(&o));
+        }
+    }
+    for option in [["--timeout", "60"], ["--format", "stream-json"]] {
+        let o = agentkit(&dir, &[&["--demo", "--repl"], &option[..]].concat());
+        assert_eq!(o.status.code(), Some(0), "{}", stderr(&o));
+        let warning = format!("[WARN] {}", option[0]);
+        assert!(stderr(&o).contains(&warning), "{}", stderr(&o));
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}

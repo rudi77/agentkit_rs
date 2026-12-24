@@ -58,7 +58,10 @@ use aufbau::{
 use ausfuehren::open_trace;
 use completions::emit_completions;
 use hilfe::{cli_help_kurz, cli_help_text};
-use pipe::{check_pipe_flags, flush_usage_file, run_each, run_oneshot, run_patch, start_watchdog};
+use pipe::{
+    check_interactive_flags, check_pipe_flags, flush_usage_file, run_each, run_oneshot, run_patch,
+    start_watchdog,
+};
 use render::{MarkdownStream, Renderer};
 use repl::{banner, repl, ReplCtx};
 use server::{run_acp, run_mcp_serve};
@@ -282,6 +285,17 @@ fn main() -> std::io::Result<()> {
         );
         std::process::exit(ExitCode::GeneralError.code());
     }
+    let stdin_is_tty = std::io::stdin().is_terminal();
+    let has_input =
+        !args.prompt.trim().is_empty() || !args.files.is_empty() || !args.images.is_empty();
+    let interactive =
+        args.tui || args.repl || (stdin_is_tty && !has_input && !args.print_mode && !args.each);
+    if interactive {
+        if let Err(e) = check_interactive_flags(&args) {
+            eprintln!("[ERROR] {e}");
+            std::process::exit(ExitCode::ContextError.code());
+        }
+    }
     start::remove_old_usage_file(&args);
     start::resolve_swarm(&mut args);
     // Die Vertrauensfrage zu einem fremden Projekt-Graphen stellt nur, wer
@@ -346,16 +360,12 @@ fn main() -> std::io::Result<()> {
     // Ausnahme: `--repl` erzwingt die interaktive Session und liest Kommandos (und
     // Folge-Antworten auf Rückfragen des Agenten) von stdin — auch wenn es kein
     // Terminal ist (scriptbar).
-    let stdin_is_tty = std::io::stdin().is_terminal();
     let stdin_ctx = if stdin_is_tty || args.repl {
         None
     } else {
         read_stdin_context()?
     };
-    let have_task = !args.prompt.trim().is_empty()
-        || stdin_ctx.is_some()
-        || !args.files.is_empty()
-        || !args.images.is_empty();
+    let have_task = has_input || stdin_ctx.is_some();
     if !args.repl && (have_task || args.print_mode || args.each) {
         if let Some(path) = args.usage_file.as_deref() {
             let _ = USAGE_FILE.set(path.to_string());

@@ -46,6 +46,49 @@ pub(super) fn check_pipe_flags(args: &Args) -> Result<(), String> {
     Ok(())
 }
 
+/// The options in use that only a one-shot run carries out and that promise
+/// something: `--patch` to leave the user's files alone, the others a certain
+/// output. A session or a server cannot keep that, so neither starts with them.
+pub(super) fn one_shot_promises(args: &Args) -> Vec<&'static str> {
+    [
+        ("--patch", args.patch),
+        ("--check", args.check),
+        ("--schema", args.schema.is_some()),
+        ("--each", args.each),
+        ("-o", args.output.is_some()),
+    ]
+    .into_iter()
+    .filter_map(|(name, set)| set.then_some(name))
+    .collect()
+}
+
+/// For the start of an interactive session (exit 3 on an error). The options
+/// that a profile can set for both kinds of run only get a warning.
+pub(super) fn check_interactive_flags(args: &Args) -> Result<(), String> {
+    let refused = one_shot_promises(args);
+    if !refused.is_empty() {
+        return Err(format!(
+            "{} works only in a one-shot run, not in an interactive session. Give a task on \
+             the command line or through a pipe, without --repl and --tui.",
+            refused.join(", ")
+        ));
+    }
+    for (name, set) in [
+        ("--timeout", args.timeout.is_some()),
+        ("--cache", args.cache.is_some()),
+        (
+            "--format",
+            args.stream_json || args.format != agentkit::cli::OutputFormat::Text,
+        ),
+        ("--print", args.print_mode),
+    ] {
+        if set {
+            eprintln!("[WARN] {name} works only in a one-shot run and is ignored here.");
+        }
+    }
+    Ok(())
+}
+
 /// Wie lange ein abgelaufenes `--timeout` auf den kooperativen Abbruch wartet,
 /// bevor der Prozess hart endet.
 const TIMEOUT_GRACE: std::time::Duration = std::time::Duration::from_secs(2);
