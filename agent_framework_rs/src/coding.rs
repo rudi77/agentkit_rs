@@ -1926,7 +1926,8 @@ impl CodingTools {
 
     /// The output of a Git command that runs without approval, for helpers of
     /// other crates. Only for commands that read no file contents from a work
-    /// tree (content filters are not switched off) and change nothing.
+    /// tree (content filters are not switched off) and change nothing. After a
+    /// stop of the run it fails, even if Git would have been fast enough.
     pub fn git_query<S: AsRef<std::ffi::OsStr>>(
         &self,
         dir: &Path,
@@ -1935,9 +1936,13 @@ impl CodingTools {
         if in_bare_repository(dir) {
             return Err("no work tree here".to_string());
         }
+        let cancel = self.run.cancel();
+        if stopped(cancel.as_ref()) {
+            return Err("cancelled".to_string());
+        }
         let mut cmd = self.git_child(dir)?;
         cmd.args(args);
-        match run_with_timeout(cmd, GIT_TIMEOUT_SECS, self.run.cancel().as_ref())? {
+        match run_with_timeout(cmd, GIT_TIMEOUT_SECS, cancel.as_ref())? {
             RunOutcome::Done(out) if !out.status.success() => {
                 let text = String::from_utf8_lossy(&out.stderr);
                 let line = text.lines().find(|l| !l.trim().is_empty());
