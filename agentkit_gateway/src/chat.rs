@@ -74,6 +74,8 @@ struct Agent {
     can_load: bool,
     images: bool,
     next_id: u64,
+    /// The last choice of a mode, until the agent has answered it.
+    mode_request: Option<u64>,
 }
 
 /// A message on its way to the agent.
@@ -167,7 +169,7 @@ pub(crate) struct Chat {
     /// Counts the agent processes; messages of an earlier one are ignored.
     run_number: u64,
     agent: Option<Agent>,
-    /// Mode to select as soon as there is a session.
+    /// Mode the user has chosen, selected in every new session of the agent.
     mode: Option<&'static str>,
     waiting: Vec<Message>,
     prompts: Vec<Prompt>,
@@ -349,11 +351,12 @@ impl Chat {
         let Some(session) = self.session() else {
             return;
         };
-        if let Some(mode) = self.mode.take() {
-            self.request(
-                "session/set_mode",
-                json!({"sessionId": session, "modeId": mode}),
-            );
+        if let Some(mode) = self.mode {
+            let params = json!({"sessionId": session, "modeId": mode});
+            let request = self.request("session/set_mode", params);
+            if let Some(agent) = self.agent.as_mut() {
+                agent.mode_request = Some(request);
+            }
         }
     }
 
@@ -446,6 +449,7 @@ impl Chat {
                     can_load: false,
                     images: false,
                     next_id: INITIALIZE_ID,
+                    mode_request: None,
                 });
                 self.request(
                     "initialize",
@@ -579,6 +583,11 @@ impl Chat {
     }
 
     fn on_response(&mut self, message: &Value) {
+        if let Some(agent) = self.agent.as_mut() {
+            agent.mode_request = agent
+                .mode_request
+                .filter(|id| message["id"].as_u64() != Some(*id));
+        }
         let error = message["error"]["message"].as_str();
         let opening = self.agent.as_ref().and_then(|a| a.opening.as_ref());
         let opening = opening.map(|(id, _)| *id);
@@ -693,6 +702,17 @@ impl Chat {
             }
             "current_mode_update" => {
                 let mode = update["currentModeId"].as_str().unwrap_or_default();
+                // An approved plan ends plan mode, also for a gateway started with
+                // `--mode plan`. `auto` is not kept: a new process must ask again.
+                // Until the agent has answered the last choice, this message is
+                // older than that choice.
+                let answered = self
+                    .agent
+                    .as_ref()
+                    .is_some_and(|a| a.mode_request.is_none());
+                if mode != "plan" && answered {
+                    self.mode = Some("ask");
+                }
                 if mode == "auto" {
                     self.say("Shell commands now run without a question. /ask changes that.");
                 }
