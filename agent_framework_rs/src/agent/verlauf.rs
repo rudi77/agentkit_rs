@@ -16,9 +16,10 @@
 #[cfg(feature = "ctxman")]
 use crate::context::{ManagedContext, RenderError};
 use crate::llm::{Llm, ModelUsage};
-use crate::memory::{is_system_prompt, ShortTermMemory, ABGEBROCHEN_ERGEBNIS};
+use crate::memory::{call_ids, is_system_prompt, ShortTermMemory, ABGEBROCHEN_ERGEBNIS};
 use crate::tools::CarrierId;
 use serde_json::{json, Value};
+use std::collections::HashSet;
 
 use super::{to_assistant_dict, COMPACT_KEEP_LAST};
 
@@ -63,6 +64,18 @@ impl Verlauf<'_> {
         if let Some(ctx) = self.context {
             ctx.add_user(text);
         }
+    }
+
+    /// The IDs of all tool calls so far. The managed context may know more than
+    /// `memory`: it can be resumed without a session file.
+    pub(super) fn call_ids(&self) -> HashSet<String> {
+        #[allow(unused_mut)]
+        let mut ids = call_ids(&self.memory.messages);
+        #[cfg(feature = "ctxman")]
+        if let Some(ctx) = self.context {
+            ids.extend(ctx.call_ids());
+        }
+        ids
     }
 
     /// Hängt einen Assistant-Zug an (Text und/oder Tool-Aufrufe).

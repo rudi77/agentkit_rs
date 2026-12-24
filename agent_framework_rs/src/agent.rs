@@ -26,8 +26,8 @@ use crate::context::ManagedContext;
 use crate::events::*;
 use crate::llm::{Chunk, ChunkStream, Llm, Message, MeteredReply, ModelUsage};
 use crate::memory::{
-    count_tokens_text, kuerze_mitte, kuerze_tool_call, tool_call_complete, ShortTermMemory,
-    TRUNCATE_LIMIT,
+    count_tokens_text, kuerze_mitte, kuerze_tool_call, tool_call_complete, unique_call_ids,
+    ShortTermMemory, TRUNCATE_LIMIT,
 };
 use crate::planning::Plan;
 use crate::skills::Skills;
@@ -1558,6 +1558,7 @@ impl Agent {
         if abgebrochen {
             tool_calls.retain(tool_call_complete);
         }
+        unique_call_ids(&mut tool_calls, &mut self.verlauf().call_ids());
         let gespeichert: Vec<Value> = tool_calls.iter().map(kuerze_tool_call).collect();
         self.verlauf()
             .add_assistant(content.as_deref(), &gespeichert);
