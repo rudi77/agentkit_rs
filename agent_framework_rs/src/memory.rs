@@ -326,6 +326,41 @@ impl ShortTermMemory {
         true
     }
 
+    /// How many messages at the end the model has not seen yet: all after its
+    /// last answer, with that answer if it called tools. `None` = no answer yet.
+    pub(crate) fn unseen(&self) -> Option<usize> {
+        let answer = self.messages.iter().rposition(|m| role(m) == "assistant")?;
+        let first = self.last_step().unwrap_or(answer + 1);
+        Some(self.messages.len() - first)
+    }
+
+    /// Where the last step begins if it called tools: at the answer with the
+    /// calls.
+    pub(crate) fn last_step(&self) -> Option<usize> {
+        let answer = self.messages.iter().rposition(|m| role(m) == "assistant")?;
+        self.messages[answer].get("tool_calls").map(|_| answer)
+    }
+
+    /// Shortens the results of the last step to about half of `tokens`
+    /// together, for a model that refused them as too big; the other half is for
+    /// the rest of the request. `false` = they are not bigger.
+    pub(crate) fn shorten_last_results(&mut self, tokens: usize) -> bool {
+        let Some(step) = self.last_step() else {
+            return false;
+        };
+        let results = &mut self.messages[step + 1..];
+        let count = results.iter().filter(|m| role(m) == "tool").count();
+        let limit = tokens.saturating_mul(2) / count.max(1);
+        let mut shortened = false;
+        for message in results {
+            if role(message) == "tool" && content(message).chars().count() > limit {
+                message["content"] = json!(kuerze_mitte(content(message), limit));
+                shortened = true;
+            }
+        }
+        shortened
+    }
+
     /// Die Indizes der User-Nachrichten — die Zug-Grenzen des Gesprächs. Der
     /// System-Prompt zählt nicht mit. `turn_starts()[0]` ist der erste Zug.
     pub fn turn_starts(&self) -> Vec<usize> {

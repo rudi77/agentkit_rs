@@ -1369,26 +1369,32 @@ impl Agent {
     /// path after a context overflow. `true` = the history was rewritten.
     fn kompaktieren(&mut self, task: &str, stand: &mut Laufstand) -> bool {
         let meter = UsageMeter::new(self.llm.as_ref());
-        // Both normal and overflow compaction must keep every correction
-        // verbatim until the model has seen this step's entire batch.
-        let keep = COMPACT_KEEP_LAST.max(stand.new_user_messages);
+        // Both normal and overflow compaction must keep every correction and
+        // every tool result verbatim until the model has seen this step's
+        // entire batch.
+        let unseen = self.memory.unseen().unwrap_or(stand.new_user_messages);
+        let keep = COMPACT_KEEP_LAST.max(unseen);
         let verdichtet = self
             .memory
             .compact_keeping_task(&meter, keep, None, Some(task));
         self.complete_calls.extend(meter.into_calls());
         if verdichtet {
-            stand.gemessen = 0;
-            self.tools.context_reset();
-            // The history was rewritten: the next context record has to send
-            // all of it. The length alone is not reliable: if the compacted
-            // history grows past its old length before the next record, the
-            // viewer would append to the wrong state.
-            self.traced_messages = 0;
+            self.history_rewritten(stand);
         }
         // Also after a failure: a summary call that has just failed fails again
         // in the next step.
         stand.naechste_kompaktierung = self.memory.messages.len() + COMPACT_PAUSE;
         verdichtet
+    }
+
+    fn history_rewritten(&mut self, stand: &mut Laufstand) {
+        stand.gemessen = 0;
+        self.tools.context_reset();
+        // The next context record has to send the whole history. The length
+        // alone is not reliable: if the compacted history grows past its old
+        // length before the next record, the viewer would append to the wrong
+        // state.
+        self.traced_messages = 0;
     }
 
     /// Der Modell-Zug eines Schritts: Kontext klein halten, STEP melden,
@@ -1486,13 +1492,23 @@ impl Agent {
         // ignoring the pause and the budget check, and ask again. Not with
         // ctxman: its GC owns the size of the history, and `request_messages`
         // is then not `self.memory.messages`. Not after a mid-stream error
-        // (`Some(teiltext)`): that is no overflow reply.
-        let ueberlauf = matches!(&antwort, Err((e, None)) if ist_kontext_ueberlauf(e));
-        if ueberlauf
-            && !self.context_managed()
-            && !stopped(cancel)
-            && self.kompaktieren(task, stand)
-        {
+        // (`Some(teiltext)`): that is no overflow reply. The compaction keeps
+        // the results of the last step; if they are too big themselves, they
+        // are shortened in a second try.
+        for shorten in [false, true] {
+            let ueberlauf = matches!(&antwort, Err((e, None)) if ist_kontext_ueberlauf(e));
+            if !ueberlauf || self.context_managed() || stopped(cancel) {
+                break;
+            }
+            if !shorten {
+                if !self.kompaktieren(task, stand) {
+                    continue;
+                }
+            } else if self.memory.shorten_last_results(self.token_budget) {
+                self.history_rewritten(stand);
+            } else {
+                break;
+            }
             self.report_complete_calls(on_event);
             // The summary is a blocking model call. Stop may have been pressed
             // while it was in flight, before the next request can be sent.

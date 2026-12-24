@@ -694,8 +694,9 @@ sonst:
   The one exception is a context overflow (HTTP 400/413 naming `context_length_exceeded`,
   "maximum context length", "context window" or "prompt is too long";
   `agent::ist_kontext_ueberlauf`): the loop compacts the history once, ignoring the
-  `COMPACT_PAUSE` and the budget check, and asks again. If the call still fails, or the
-  summary call fails, the run ends with `"(keine Antwort)"` as before. Not with ctxman,
+  `COMPACT_PAUSE` and the budget check, and asks again. If the model still refuses, the
+  results of the last step are shortened to the token budget for one more try. If that does
+  not help either, the run ends with `"(keine Antwort)"` as before. Not with ctxman,
   whose GC owns the history size. Stored `tool_calls.arguments` are capped as well:
   string values over `TRUNCATE_LIMIT` characters are cut in the history copy only
   (`memory::kuerze_tool_call`). If the serialized arguments still exceed twice that
@@ -734,7 +735,8 @@ sonst:
      der Verlauf unverändert; vorher ersetzte eine leere Notiz alles. Der Digest enthält
      die Tool-Aufrufe (Name + Argumente); vorher sah die Zusammenfassung nicht, welche
      Dateien geschrieben wurden. Der Auftrag des laufenden Laufs bleibt wörtlich
-     erhalten. Die Zusammenfassung ist gegliedert (Ziel, geänderte Dateien,
+     erhalten. So do all results of the last step: the model has not seen them yet.
+     Die Zusammenfassung ist gegliedert (Ziel, geänderte Dateien,
      Erkenntnisse, Fehlversuche, Plan, Offenes) statt „3-5 Stichpunkte". Ausgelöst wird
      auch dann, wenn die vom Provider **gemessene** Prompt-Größe (abzüglich der
      Tool-Schemas) das Budget überschreitet — Zeichen/4 unterschätzt Code deutlich.
