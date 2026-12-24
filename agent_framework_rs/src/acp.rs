@@ -38,6 +38,7 @@
 //! er dieselben Werkzeuge bekommt wie auf der Kommandozeile.
 
 use std::collections::{HashMap, HashSet};
+use std::hash::{Hash, Hasher};
 use std::io::{BufRead, Read, Seek, Write};
 use std::panic::{catch_unwind, resume_unwind, AssertUnwindSafe};
 use std::path::{Path, PathBuf};
@@ -187,33 +188,22 @@ impl Session {
     }
 }
 
-/// The file with the history of a session, and next to it `<file>.owner`, which
-/// names the connection that may write it: the last one that began a turn. A
-/// worker whose connection is gone can still be busy when the client continues
-/// the session over a new one, in this process or another.
+/// The file with the history of a session. A worker whose connection is gone
+/// can still be busy when the client continues the session over a new one, in
+/// this process or another. So `<file>.owner` next to it names the connection
+/// that loaded the session last, and only that one stores it.
 struct HistoryFile {
     path: PathBuf,
-    /// What this connection wrote into the owner file, from its first turn on.
-    claim: Mutex<Option<String>>,
+    /// The name of this connection in the owner file.
+    name: String,
+    /// [`HistoryFile::content`] as this connection knows it. Other programs do
+    /// not look at the owner, e.g. a terminal that continues the session.
+    known: Mutex<Option<u64>>,
 }
 
 impl HistoryFile {
     fn new(path: PathBuf) -> Self {
-        HistoryFile {
-            path,
-            claim: Mutex::default(),
-        }
-    }
-
-    /// From now on no earlier connection stores this session. Only the first
-    /// call does something: a later one would take the file back from a newer
-    /// connection.
-    fn claim(&self) -> Result<(), String> {
         static COUNT: AtomicU64 = AtomicU64::new(0);
-        let mut claim = self.claim.lock().unwrap();
-        if claim.is_some() {
-            return Ok(());
-        }
         let now = SystemTime::now().duration_since(SystemTime::UNIX_EPOCH);
         let name = format!(
             "{}-{}-{}",
@@ -221,36 +211,57 @@ impl HistoryFile {
             std::process::id(),
             COUNT.fetch_add(1, Ordering::Relaxed)
         );
-        write_owner(&self.lock_owner()?, &name).map_err(|e| e.to_string())?;
-        *claim = Some(name);
+        HistoryFile {
+            path,
+            name,
+            known: Mutex::default(),
+        }
+    }
+
+    /// Takes over a stored session: from now on no earlier connection writes
+    /// it, also if its turn is still ending.
+    fn take_over(&self) -> Result<(), String> {
+        let owner = self.lock_owner()?;
+        write_owner(&owner, &self.name).map_err(|e| e.to_string())?;
+        *self.known.lock().unwrap() = self.content();
         Ok(())
     }
 
-    /// Stores the history of `agent`, unless a newer connection continued the
-    /// session. The lock is held until the file is in place.
+    /// Stores the history of `agent`, unless the session was continued
+    /// elsewhere. The lock is held until the file is in place.
     fn save(&self, agent: &Agent) -> Result<(), String> {
-        let save = || agent.memory.save(&self.path.to_string_lossy());
-        let claim = self.claim.lock().unwrap();
-        // No claim was possible, e.g. on a file system without locks.
-        let Some(claim) = claim.as_ref() else {
-            return save();
-        };
         let owner = self.lock_owner()?;
         let mut name = String::new();
         owner
             .file()
             .read_to_string(&mut name)
             .map_err(|e| e.to_string())?;
-        if name.is_empty() {
-            // Somebody tidied up.
-            write_owner(&owner, claim).map_err(|e| e.to_string())?;
-        } else if name != *claim {
-            return Err("it was continued over another connection".into());
+        let mut known = self.known.lock().unwrap();
+        let content = self.content();
+        // Without a file there is nothing to lose.
+        let changed = content.is_some() && content != *known;
+        if changed || !(name.is_empty() || name == self.name) {
+            return Err("it was continued elsewhere".into());
         }
-        save()
+        // The first save of a new session, or somebody tidied up.
+        if name.is_empty() {
+            write_owner(&owner, &self.name).map_err(|e| e.to_string())?;
+        }
+        agent.memory.save(&self.path.to_string_lossy())?;
+        *known = self.content();
+        Ok(())
     }
 
-    /// Others hold the lock only while they write one history.
+    /// Tells two contents of the file apart. `None` = there is none.
+    fn content(&self) -> Option<u64> {
+        let mut hasher = std::collections::hash_map::DefaultHasher::new();
+        std::fs::read(&self.path).ok()?.hash(&mut hasher);
+        Some(hasher.finish())
+    }
+
+    /// Opens the owner file and locks it. Others hold the lock only while they
+    /// write one history. Without it (a file system without locks) the checks
+    /// still hold, only not for two writes in the same moment.
     fn lock_owner(&self) -> Result<FileLock, String> {
         let mut path = self.path.clone().into_os_string();
         path.push(".owner");
@@ -262,7 +273,7 @@ impl HistoryFile {
         options.read(true).write(true).create(true).truncate(false);
         let lock = FileLock::new(options.open(&path).map_err(at)?);
         let deadline = Instant::now() + Duration::from_secs(10);
-        while !lock.try_lock().map_err(at)? {
+        while matches!(lock.try_lock(), Ok(false)) {
             if Instant::now() >= deadline {
                 return Err("its file is in use".into());
             }
@@ -493,9 +504,14 @@ pub fn serve_sessions(
                         if resume {
                             replay_history(&agent.memory.messages, &wire, &sid);
                         }
-                        files.extend(
-                            file.map(|file| (sid.clone(), Arc::new(HistoryFile::new(file)))),
-                        );
+                        if let Some(file) = file.map(HistoryFile::new) {
+                            if resume {
+                                if let Err(e) = file.take_over() {
+                                    eprintln!("[WARN] acp: session {sid} is not taken over: {e}");
+                                }
+                            }
+                            files.insert(sid.clone(), Arc::new(file));
+                        }
                         sessions.insert(
                             sid.clone(),
                             Arc::new(Session {
@@ -574,13 +590,8 @@ pub fn serve_sessions(
                             }
                         }
                     };
-                    if let Some(file) = &file {
-                        if let Err(e) = file.claim() {
-                            eprintln!("[WARN] acp: session {sid} is not protected against a second writer: {e}");
-                        }
-                        if !file.path.exists() {
-                            save(&agent);
-                        }
+                    if file.as_ref().is_some_and(|file| !file.path.exists()) {
+                        save(&agent);
                     }
                     let result = catch_unwind(AssertUnwindSafe(|| {
                         agent.with_prompt_images(images, |agent| {
@@ -2633,9 +2644,10 @@ mod tests {
         }
     }
 
-    /// Whoever began a turn last may write, whatever the order of the saves.
+    /// Whoever loaded the session last may write, whatever the order of the
+    /// saves, and nobody writes over what another program stored.
     #[test]
-    fn only_the_last_connection_that_began_a_turn_stores_the_session() {
+    fn only_the_last_connection_that_loaded_a_session_stores_it() {
         let dir = std::env::temp_dir().join(format!("agentkit_acp_owner_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&dir);
         let path = dir.join("s.json");
@@ -2645,29 +2657,28 @@ mod tests {
             agent
         };
         let stored = || std::fs::read_to_string(&path).unwrap();
-        let (old, new) = (
-            HistoryFile::new(path.clone()),
-            HistoryFile::new(path.clone()),
-        );
-        old.claim().unwrap();
+        let old = HistoryFile::new(path.clone());
         old.save(&agent("old one")).unwrap();
-        // Only loaded so far: the old turn may still be stored.
+        let new = HistoryFile::new(path.clone());
         old.save(&agent("old two")).unwrap();
-        assert!(stored().contains("old two"));
-
-        new.claim().unwrap();
+        new.take_over().unwrap();
         assert!(old.save(&agent("old three")).is_err());
-        old.claim().unwrap();
-        assert!(old.save(&agent("old four")).is_err());
+        assert!(stored().contains("old two"));
         new.save(&agent("new one")).unwrap();
-        assert!(old.save(&agent("old five")).is_err());
-        assert!(stored().contains("new one"));
+        assert!(old.save(&agent("old four")).is_err());
 
-        // A deleted owner file does not end the storing.
-        std::fs::remove_file(dir.join("s.json.owner")).unwrap();
+        // Without the owner file the content still tells them apart.
+        let owner = dir.join("s.json.owner");
+        std::fs::remove_file(&owner).unwrap();
+        assert!(old.save(&agent("old five")).is_err());
         new.save(&agent("new two")).unwrap();
-        assert!(old.save(&agent("old six")).is_err());
         assert!(stored().contains("new two"));
+
+        // Continued in a terminal, which knows no owner.
+        let terminal = agent("terminal").memory;
+        terminal.save(path.to_str().unwrap()).unwrap();
+        assert!(new.save(&agent("new three")).is_err());
+        assert!(stored().contains("terminal"));
         std::fs::remove_dir_all(&dir).ok();
     }
 
