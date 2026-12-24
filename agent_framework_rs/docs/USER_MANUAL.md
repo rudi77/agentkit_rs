@@ -465,7 +465,7 @@ agentkit "Fasse zusammen" < bericht.txt > ergebnis.txt
 | `--patch` | work on a copy, unified diff on stdout. If a changed binary or non-UTF-8 file is left out of the patch: partial patch on stdout, warning on stderr, exit code 1 |
 | `--format stream-json` | Print one JSON line per event with the trace fields plus `type`. A `result` record ends the stream. |
 | `--trace DIR` | Write an NDJSON trace with a manifest and outcome for each agent run. Traces can contain private paths, file contents and model output. |
-| `--cache DIR` | gleiches Ergebnis ohne neuen Modell-Aufruf (am besten mit `--tools none`) |
+| `--cache DIR` | gleiches Ergebnis ohne neuen Modell-Aufruf (am besten mit `--tools none`; mit `--session` oder `--ctx` ohne Wirkung) |
 | `--timeout DAUER` | Obergrenze der Laufzeit (`90`, `30s`, `5m`), danach Exit 124 |
 | `-f DATEI` | Datei mit Namen als Kontext, mehrfach möglich |
 | `--image FILE` | Attach an [image](#image-input) to the prompt. Repeat for up to four files. |
