@@ -27,7 +27,7 @@ test_ccode_Pow ok                                                           [{fi
 """
 
 
-def evaluate(repo, code, log, pass_to_pass=()):
+def evaluate(repo, code, log, pass_to_pass=(), fail_to_pass=("test_ccode_Relational",)):
     """Verdict on one instance; also returns the commands it ran."""
     commands = []
 
@@ -43,7 +43,7 @@ def evaluate(repo, code, log, pass_to_pass=()):
             return CompletedProcess(command, code if is_test else 0, log if is_test else "", "")
 
     inst = {"instance_id": "x__x-1", "repo": repo, "test_patch": TEST_PATCH,
-            "FAIL_TO_PASS": json.dumps(["test_ccode_Relational"]),
+            "FAIL_TO_PASS": json.dumps(list(fail_to_pass)),
             "PASS_TO_PASS": json.dumps(list(pass_to_pass))}
     with tempfile.TemporaryDirectory() as tmp, \
             mock.patch.object(eval_local, "SwebenchContainer", Container):
@@ -73,11 +73,30 @@ class Sympy(unittest.TestCase):
         result, _ = evaluate("sympy/sympy", 0, passed, ["test_ccode_gone"])
         self.assertEqual(result["status"], "regression", result)
 
+    def test_one_failure_outweighs_the_same_name_in_another_file(self):
+        failed, passed = LOG.format(status="F", file="FAIL"), LOG.format(status="ok", file="OK")
+        for log in (failed + passed, passed + failed):
+            self.assertEqual(evaluate("sympy/sympy", 1, log)[0]["status"], "unresolved")
+
+    def test_an_incomplete_run_is_not_a_success(self):
+        passed = LOG.format(status="ok", file="OK")
+        self.assertEqual(evaluate("sympy/sympy", 124, passed)[0]["status"], "unresolved")
+        result, _ = evaluate("sympy/sympy", 0, passed, fail_to_pass=())
+        self.assertEqual(result["status"], "eval_error", result)
+
 
 class OtherProjects(unittest.TestCase):
     def test_no_test_ran_is_not_a_verdict(self):
         self.assertEqual(evaluate("a/b", 5, "no tests ran in 0.01s")[0]["status"], "eval_error")
         self.assertEqual(evaluate("a/b", 0, "Ran 0 tests in 0.000s")[0]["status"], "eval_error")
+        self.assertEqual(evaluate("a/b", 127, "python: not found")[0]["status"], "eval_error")
+        unknown = "ERROR: not found: /testbed/a.py::test_ccode_Relational"
+        self.assertEqual(evaluate("a/b", 4, unknown)[0]["status"], "eval_error")
+
+    def test_code_that_does_not_import_counts_against_the_patch(self):
+        for broken in ("__ ERROR collecting a.py __\nImportError: x\nERROR: not found: a.py::t",
+                       "ImportError while loading conftest '/testbed/conftest.py'."):
+            self.assertEqual(evaluate("a/b", 4, broken)[0]["status"], "unresolved")
 
     def test_the_exit_code_still_decides(self):
         self.assertEqual(evaluate("a/b", 0, "1 passed")[0]["status"], "resolved")
