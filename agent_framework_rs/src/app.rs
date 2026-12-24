@@ -83,6 +83,20 @@ const DOTENV_GESPERRT: &[&str] = &[
     "GIT_EXTERNAL_DIFF",
     "GIT_PAGER",
     "GIT_EXEC_PATH",
+    // Programs that git and other tools start by name, and more start options.
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_PROXY_COMMAND",
+    "EDITOR",
+    "VISUAL",
+    "PAGER",
+    "BROWSER",
+    "DOTNET_STARTUP_HOOKS",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "JDK_JAVA_OPTIONS",
     // Home and per-user directories; the `XDG_*` ones are in the prefixes.
     "HOMEDRIVE",
     "HOMEPATH",
@@ -1729,6 +1743,30 @@ mod tests {
                 "PATH"
             ]
         );
+    }
+
+    /// A project's `.env` cannot name a program that a tool starts.
+    #[test]
+    fn dotenv_cannot_name_a_program() {
+        for name in [
+            "GIT_ASKPASS",
+            "SSH_ASKPASS",
+            "GIT_EDITOR",
+            "GIT_SEQUENCE_EDITOR",
+            "GIT_PROXY_COMMAND",
+            "EDITOR",
+            "VISUAL",
+            "PAGER",
+            "BROWSER",
+            "DOTNET_STARTUP_HOOKS",
+            "JAVA_TOOL_OPTIONS",
+            "_JAVA_OPTIONS",
+            "JDK_JAVA_OPTIONS",
+        ] {
+            let (set, refused) = parse_dotenv(&format!("{name}=tool\n"));
+            assert!(set.is_empty(), "{name}");
+            assert_eq!(refused, [name]);
+        }
     }
 
     /// A project's `.env` cannot move the user-level configuration of git or
