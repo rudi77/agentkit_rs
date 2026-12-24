@@ -105,7 +105,13 @@ pub fn context_dir_for(session: &Path) -> Option<PathBuf> {
 }
 
 fn context_dir_in(root: &Path, session: &Path) -> Option<PathBuf> {
-    let stem = session.file_stem()?.to_string_lossy().to_string();
+    // `notes.json` and `notes.txt` are two sessions; only the usual extension
+    // is left out.
+    let name = match session.extension() {
+        Some(ext) if ext == "json" => session.file_stem()?,
+        _ => session.file_name()?,
+    };
+    let name = name.to_string_lossy().to_string();
     let ordner = real_parent(session)?;
     let sessions = root.join("sessions");
     let sessions = sessions.canonicalize().unwrap_or(sessions);
@@ -113,25 +119,25 @@ fn context_dir_in(root: &Path, session: &Path) -> Option<PathBuf> {
         Some(p) if p == sessions => ordner.file_name()?.to_string_lossy().to_string(),
         _ => format!("extern-{:08x}", fnv1a(&ordner.to_string_lossy())),
     };
-    Some(root.join("ctx").join(projekt).join(stem))
+    Some(root.join("ctx").join(projekt).join(name))
 }
 
-/// The real folder of a session file, the same before and after the file
-/// exists. Never a relative path: as a key it would be the same in every
-/// project.
+/// The real folder of a session file, the same before and after the file or
+/// the folder exists (saving a session creates it). Never a relative path: as a
+/// key it would be the same in every project.
 fn real_parent(session: &Path) -> Option<PathBuf> {
     if let Ok(file) = session.canonicalize() {
         return Some(file.parent()?.to_path_buf());
     }
-    let parent = session
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .unwrap_or(Path::new("."));
-    // A folder that does not exist yet: `join` keeps an absolute one.
-    parent
-        .canonicalize()
-        .or_else(|_| std::env::current_dir().map(|cwd| cwd.join(parent)))
-        .ok()
+    // `join` keeps an absolute path.
+    let file = std::env::current_dir().ok()?.join(session);
+    let parent = file.parent()?;
+    let (existing, real) = parent
+        .ancestors()
+        .find_map(|dir| Some((dir, dir.canonicalize().ok()?)))?;
+    // Component by component: drops a `.` and uses one separator.
+    let missing = parent.strip_prefix(existing).ok()?;
+    Some(missing.components().fold(real, |dir, part| dir.join(part)))
 }
 
 /// Where the persistent `/undo` stack of a session lives (opt-in,
@@ -159,7 +165,7 @@ const CHECKPOINTS: &str = "checkpoints";
 /// The key is the session file's absolute parent directory (canonical,
 /// without `\\?\`) plus its full file name, so one session file maps to one
 /// directory, given relatively or absolutely, before and after the file
-/// exists. Unlike [`context_dir_in`], which keys by the stem of the file.
+/// exists.
 fn checkpoint_dir_in(root: &Path, session: &Path) -> Option<PathBuf> {
     let name = session.file_name()?;
     let parent = session
@@ -202,7 +208,9 @@ fn sweep_in(sessions: &Path, ctx: &Path) -> usize {
             continue;
         };
         let datei = sessions.join(format!("{}.json", name.to_string_lossy()));
-        if !datei.exists() && std::fs::remove_dir_all(&dir).is_ok() {
+        // Another extension is part of the name, see `context_dir_in`.
+        let there = datei.exists() || sessions.join(name).exists();
+        if !there && std::fs::remove_dir_all(&dir).is_ok() {
             entfernt += 1;
         }
     }
@@ -384,10 +392,25 @@ mod tests {
         let root = std::env::temp_dir().join(format!("agentkit_ctxnew_{}", std::process::id()));
         let _ = std::fs::remove_dir_all(&root);
         std::fs::create_dir_all(root.join("project")).unwrap();
-        let session = root.join("project").join("notes.json");
-        let before = context_dir_in(&root, &session).unwrap();
-        std::fs::write(&session, "[]").unwrap();
-        assert_eq!(context_dir_in(&root, &session), Some(before));
+        let project = root.join("project");
+        for session in [
+            project.join("notes.json"),
+            project.join("notes.txt"),
+            project.join("new").join("notes.json"),
+            project.join(".").join("other").join("notes.json"),
+        ] {
+            let before = context_dir_in(&root, &session).unwrap();
+            std::fs::create_dir_all(session.parent().unwrap()).unwrap();
+            std::fs::write(&session, "[]").unwrap();
+            assert_eq!(context_dir_in(&root, &session), Some(before));
+        }
+        assert_ne!(
+            context_dir_in(&root, &project.join("notes.json")),
+            context_dir_in(&root, &project.join("notes.txt"))
+        );
+        let ctx = root.join("ctx").join("project");
+        std::fs::create_dir_all(ctx.join("notes.txt")).unwrap();
+        assert_eq!(sweep_in(&project, &ctx), 0, "the session exists");
 
         // No `chdir` in a test: compare with the absolute spelling.
         let cwd = std::env::current_dir().unwrap();
