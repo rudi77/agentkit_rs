@@ -269,7 +269,7 @@ impl ContextSession {
     /// deshalb geht Promotion der zerstörenden Operation voraus (lossless vor lossy).
     ///
     /// `Ok(None)` heißt „nichts zu promoten": leeres Fenster, kein [`CompactionModel`]
-    /// konfiguriert (dokumentierte Bibliotheks-Divergenz), oder die Extraktion fand keine
+    /// oder keine Senke konfiguriert (dokumentierte Bibliotheks-Divergenz), oder die Extraktion fand keine
     /// dauerhaften Fakten (leeres Summary — dann läuft der Aufrufer normal weiter, §3.3).
     pub(crate) fn extract_and_sink_facts(
         &self,
@@ -278,7 +278,12 @@ impl ContextSession {
         if window_ids.is_empty() {
             return Ok(None);
         }
-        let Some(model) = self.services.compaction_model.as_deref() else {
+        // Without a sink there is nowhere to put a fact: do not pay for the call,
+        // and let the caller go on.
+        let (Some(model), Some(sink)) = (
+            self.services.compaction_model.as_deref(),
+            self.services.promotion_sink.as_deref(),
+        ) else {
             return Ok(None);
         };
 
@@ -304,9 +309,6 @@ impl ContextSession {
         };
 
         let sink_url = policy.promotion.sink.url.clone().unwrap_or_default();
-        let sink = self.services.promotion_sink.as_deref().ok_or_else(|| {
-            CtxmanError::Promotion("kein PromotionSink konfiguriert (CtxmanServices)".into())
-        })?;
         sink.write(&fact, &sink_url)?;
 
         // Payload-Digest: SHA-256 über das snake_case-JSON der Sink-Payload in

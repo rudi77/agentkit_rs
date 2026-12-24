@@ -274,8 +274,8 @@ Der Host steuert, wann GC läuft — `render` liefert die Empfehlung (`recommend
 3. **TTL-Eviction auf Unit-Ebene:** Units, deren definierte TTLs alle überschritten sind →
    evicted (beide Segmente). Pinned/Static blockiert die ganze Unit.
 
-**Major GC** (`run_major_gc()`, spec §3.3) requires a `CompactionModel` and,
-when there are durable facts to store, a `PromotionSink`.
+**Major GC** (`run_major_gc()`, spec §3.3) requires a `CompactionModel`. Durable
+facts are kept only with a `PromotionSink`; without one, step 2 is skipped.
 
 1. **Prepare the summary.** Select the oldest unpinned working units within
    `max_share` of the budget. The window includes live and externalized segments

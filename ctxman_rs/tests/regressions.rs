@@ -84,6 +84,37 @@ fn session_with(model: ScriptedModel) -> (ContextSession, Arc<VecPromotionSink>)
     (session, sink)
 }
 
+/// Counts the calls and always finds a fact.
+struct CountingModel(Arc<AtomicUsize>);
+
+impl CompactionModel for CountingModel {
+    fn summarize(&self, _: &CompactionRequest) -> Result<CompactionResult, CtxmanError> {
+        self.0.fetch_add(1, Ordering::SeqCst);
+        Ok(CompactionResult {
+            summary: "text".into(),
+        })
+    }
+}
+
+/// Without a sink the summary counts, and no call is spent on facts.
+#[test]
+fn a_major_gc_without_a_promotion_sink_compacts() {
+    let calls = Arc::new(AtomicUsize::new(0));
+    let services = CtxmanServices {
+        compaction_model: Some(Box::new(CountingModel(calls.clone()))),
+        ..Default::default()
+    };
+    let mut session = ContextSession::new(small_policy(1000), services);
+    for text in ["one", "two"] {
+        session
+            .append_segment(AppendRequest::inline("user_msg", Some(Role::User), text))
+            .unwrap();
+    }
+    let report = session.run_major_gc().unwrap();
+    assert!(report.summary_segment_id.is_some() && !report.fact_promoted);
+    assert_eq!(calls.load(Ordering::SeqCst), 1);
+}
+
 #[test]
 fn emergency_render_liefert_das_fragment_nach_der_eviction() {
     let mut session = ContextSession::new(small_policy(1000), CtxmanServices::default());
