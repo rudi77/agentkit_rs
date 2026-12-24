@@ -563,6 +563,9 @@ fn merge_with(
     message: &str,
     ff_mode: &str,
 ) -> Result<MergeOutcome, String> {
+    // The full name: Git would resolve a tag of the same name first.
+    let short = branch.strip_prefix("refs/heads/").unwrap_or(branch);
+    let refname = format!("refs/heads/{short}");
     // `branch.<name>.mergeOptions` of the user may say `--no-commit` or
     // `--squash`: Git would then report success without a merge commit.
     let args = [
@@ -572,7 +575,7 @@ fn merge_with(
         ff_mode,
         "-m",
         message,
-        branch,
+        &refname,
     ];
     let output = run_as_runtime(workspace, &args)?;
     if output.status.success() {
