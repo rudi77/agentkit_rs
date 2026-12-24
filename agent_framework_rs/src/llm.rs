@@ -188,6 +188,13 @@ pub fn chunk_stream(chunks: Vec<Chunk>) -> ChunkStream {
 /// the usage the provider reported for the call, if any.
 pub type MeteredReply = (Result<Message, String>, Option<Usage>);
 
+/// `complete` fails with this when the reply ends at the output limit: its
+/// callers use the text as a whole, for example in place of the history. The
+/// stream reports the same as [`Chunk::truncated`].
+#[cfg(feature = "openai")]
+pub(crate) const CUT_OFF_ERROR: &str =
+    "The reply was cut off at the output limit of the model (max output tokens).";
+
 /// Der einzige Draht zum Modell. `Send + Sync`, damit Agenten über Threads laufen
 /// können (Worker-Threads, parallele Sub-Agents).
 pub trait Llm: Send + Sync {
@@ -1621,7 +1628,13 @@ mod openai {
                 Err(e) => return (Err(e.to_string()), None),
             };
             if wire == WireApi::Responses {
-                return (responses::message(&v), responses::parse_usage(&v["usage"]));
+                let usage = responses::parse_usage(&v["usage"]);
+                // As in the stream: what is incomplete and not filtered is cut off.
+                let reply = match responses::message(&v) {
+                    Ok(_) if v["status"] == "incomplete" => Err(CUT_OFF_ERROR.to_string()),
+                    reply => reply,
+                };
+                return (reply, usage);
             }
             let usage = parse_usage(&v["usage"]);
             // Same contract as the stream: an `error` object in a 200 body or
@@ -1629,6 +1642,9 @@ mod openai {
             // (a dropped compaction summary would otherwise look like success).
             if let Some(e) = stream_error(&v) {
                 return (Err(e), usage);
+            }
+            if v["choices"][0]["finish_reason"] == "length" {
+                return (Err(CUT_OFF_ERROR.to_string()), usage);
             }
             let msg = &v["choices"][0]["message"];
             let reply = Message {
@@ -2166,6 +2182,34 @@ mod openai {
             let err = llm.complete(&ask(), None).unwrap_err();
             server.join().unwrap();
             assert!(err.contains("content_filter"), "{err}");
+        }
+
+        /// Half a summary must not replace the history.
+        #[test]
+        fn complete_fails_for_a_reply_cut_off_at_the_limit() {
+            let chat = json!({
+                "choices": [{"message": {"content": "The user decided to"}, "finish_reason": "length"}],
+                "usage": {"prompt_tokens": 50, "completion_tokens": 3},
+            });
+            let other = json!({
+                "status": "incomplete",
+                "incomplete_details": {"reason": "max_output_tokens"},
+                "output": [{"type": "message", "content": [{"type": "output_text", "text": "The"}]}],
+                "usage": {"input_tokens": 50, "output_tokens": 3},
+            });
+            let mut no_reason = other.clone();
+            no_reason["incomplete_details"] = Value::Null;
+            for (reply, is_chat) in [(chat, true), (other, false), (no_reason, false)] {
+                let (root, server) = serve_once("application/json", reply.to_string());
+                let mut llm = OpenAiLlm::compatible(&root, "", "m");
+                if !is_chat {
+                    llm = responses(llm);
+                }
+                let (reply, usage) = llm.complete_with_usage(&ask(), None);
+                server.join().unwrap();
+                assert!(reply.unwrap_err().contains("cut off"));
+                assert_eq!(usage.map(|u| u.input_tokens), Some(50));
+            }
         }
 
         /// A filtered reply is an error, but its usage still comes back.

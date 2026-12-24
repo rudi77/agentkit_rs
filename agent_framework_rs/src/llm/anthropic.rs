@@ -235,6 +235,9 @@ impl Llm for AnthropicLlm {
         if v["stop_reason"] == "refusal" {
             return (Err(refusal_error(&v["stop_details"])), usage);
         }
+        if cut_off(v["stop_reason"].as_str()) {
+            return (Err(crate::llm::CUT_OFF_ERROR.to_string()), usage);
+        }
         let blocks = v["content"].as_array().cloned().unwrap_or_default();
         let (text, tool_calls) = openai_view(&blocks);
         remember_blocks(&self.replay, prefix_hash(messages), &blocks);
@@ -1343,6 +1346,24 @@ mod tests {
                 cached_input_tokens: 100,
             })
         );
+    }
+
+    #[test]
+    fn complete_fails_for_a_reply_cut_off_at_the_limit() {
+        for reason in ["max_tokens", "model_context_window_exceeded"] {
+            let reply = json!({"stop_reason": reason,
+                "content": [{"type": "text", "text": "The user decided to"}],
+                "usage": {"input_tokens": 9, "output_tokens": 4}});
+            let (root, server) =
+                crate::llm::test_server::serve(vec![(200, "application/json", reply.to_string())]);
+            let llm =
+                AnthropicLlm::new("k", "claude-opus-5").with_base_url(root.trim_end_matches("/v1"));
+            let (answer, usage) =
+                llm.complete_with_usage(&[json!({"role": "user", "content": "a"})], None);
+            server.join().unwrap();
+            assert!(answer.unwrap_err().contains("cut off"));
+            assert_eq!(usage.map(|u| u.input_tokens), Some(9));
+        }
     }
 
     /// A refusal is an error, but its usage still comes back.

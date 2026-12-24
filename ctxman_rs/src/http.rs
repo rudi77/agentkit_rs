@@ -98,6 +98,11 @@ fn summary_from_response(
             "Response truncated at max_tokens={max_tokens} for template {template_id}"
         )));
     }
+    if parsed["stop_reason"] == "model_context_window_exceeded" {
+        return Err(CtxmanError::Compaction(format!(
+            "Response truncated at the end of the context window for template {template_id}"
+        )));
+    }
     Ok(parsed["content"]
         .as_array()
         .and_then(|blocks| {
@@ -231,6 +236,16 @@ mod tests {
             let err = summary_from_response(&parsed, 1024, template).unwrap_err();
             assert!(err.to_string().contains("max_tokens"), "{err}");
         }
+    }
+
+    #[test]
+    fn rejects_a_summary_cut_off_by_the_context_window() {
+        let parsed = json!({
+            "content": [{ "type": "text", "text": "GOAL: partial" }],
+            "stop_reason": "model_context_window_exceeded",
+        });
+        let err = summary_from_response(&parsed, 1024, "default-v1").unwrap_err();
+        assert!(err.to_string().contains("context window"), "{err}");
     }
 
     #[test]
