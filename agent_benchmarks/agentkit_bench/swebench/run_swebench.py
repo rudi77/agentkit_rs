@@ -48,6 +48,7 @@ from agentkit_bench.config import (
     graph_addendum_path,
     results_dir,
     swarm_enabled,
+    work_started,
     swarm_prompt_path,
     swarm_roles_dir,
 )
@@ -316,6 +317,13 @@ def run_instance_docker(inst: dict, args: argparse.Namespace) -> tuple[dict, dic
             env=env,
             timeout=args.task_timeout,
         )
+        # Not a result: the agent never started.
+        if (
+            bench_work_enabled()
+            and res.returncode != 0
+            and c.exec(work_started(f"{OUT_MOUNT}/work"), timeout=60).returncode != 0
+        ):
+            raise RuntimeError(f"agentkit work did not start any item: {res.stderr[-2000:]}")
         # Diff unabhängig vom Exit-Code einsammeln — auch bei max-steps (exit 1)
         # ist der Patch oft brauchbar. `git add -A` erfasst neue Dateien.
         diff = c.exec(

@@ -53,6 +53,7 @@ from agentkit_bench.config import (
     graph_addendum_path,
     shell_timeout,
     swarm_enabled,
+    work_started,
     swarm_prompt_path,
     swarm_roles_dir,
 )
@@ -262,7 +263,7 @@ class AgentkitAgent(BaseInstalledAgent):
         # ist immer ein Eigentor.
         schutz = "--protect-paths 'tests/**,test_*.py,*_test.py,conftest.py,testing/**' "
         # Frei konfigurierbare Zusatz-Flags (BENCH_AGENT_FLAGS), z. B.
-        # --no-subagents oder -s plan. Gilt fuer beide Zweige.
+        # --no-subagents oder --strategy plan. Gilt fuer beide Zweige.
         zusatz = (bench_agent_flags() + " ") if bench_agent_flags() else ""
         # Ein benannter Graph-Scope statt der PID-Lotterie (siehe config).
         scope = (
@@ -289,7 +290,13 @@ class AgentkitAgent(BaseInstalledAgent):
             # Ohne Flag ist das Kontext-Management an — ein Arm ohne es
             # schaltet es ausdrücklich ab (Vergleichbarkeit).
             beobachtung += "--no-ctx "
+        nie_gestartet = ""
         if bench_work_enabled():
+            # Not a partial result: the agent never started.
+            nie_gestartet = (
+                f"if [ $rc -ne 0 ] && ! {work_started(WORK_DEST)}; then "
+                f"echo '[agentkit] work did not start any item'; exit 3; fi; "
+            )
             # Work-Runtime: zerlegen, dann Item für Item abarbeiten. `work
             # create` gibt die Projekt-ID auf stdout aus (letzte Zeile). Das
             # Work-Verzeichnis liegt neben Trace und Graph im gemounteten
@@ -318,9 +325,10 @@ class AgentkitAgent(BaseInstalledAgent):
             )
         cmd = (
             f"mkdir -p /logs/agent; "
-            f"{agentenlauf}"
-            f"</dev/null > {OUTPUT_LOG} 2>&1; "
+            # Both commands of the work branch: `work create` can fail as well.
+            f"{{ {agentenlauf}</dev/null; }} > {OUTPUT_LOG} 2>&1; "
             f"rc=$?; tail -c 20000 {OUTPUT_LOG}; "
+            f"{nie_gestartet}"
             f"if [ $rc -eq 1 ]; then "
             f"echo '[agentkit] exit 1 (max steps/runtime) — weiter zur Verifikation'; "
             f"exit 0; fi; exit $rc"

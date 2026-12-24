@@ -237,7 +237,7 @@ stehen ausführlich in `agentkit_bench/config.py` und in
 
 | Schalter | Default | Grund |
 |---|---|---|
-| `BENCH_AGENT_FLAGS` | `-s plan` | bester gemessener Aufbau: 67/89 gegen 58/89 für den früheren Default |
+| `BENCH_AGENT_FLAGS` | `--strategy plan` | bester gemessener Aufbau: 67/89 gegen 58/89 für den früheren Default |
 | `BENCH_GRAPH` | `0` | drei Messreihen ohne Vorteil, auch nach Reparatur des Mechanismus |
 | `BENCH_WORK` | `0` | verliert bei Aufgaben dieser Größe (SWE 3/10 gegen 4/10); `max_steps` gilt je Versuch |
 | `AGENTKIT_SWARM` | `0` | Team-Rollen brachten keinen Vorteil; mehr Delegation → mehr leere Patches |
@@ -256,7 +256,7 @@ verliert es aber (61/89 gegen 67/89). The traces show why: at that time the flag
 (24 of 25 SWE instances) and delegated the more expensive way. Today `swarm` is off
 unless `--swarm` is set, and `--no-subagents` turns off both.
 
-Für einen Vergleichsarm: `BENCH_AGENT_FLAGS="-s react"` oder leer setzen
+Für einen Vergleichsarm: `BENCH_AGENT_FLAGS="--strategy react"` oder leer setzen
 (`BENCH_AGENT_FLAGS=` in der `.env`) für den nackten Agenten.
 
 Graph und Work brauchen ein Binary mit den Features `graph`/`work`;
