@@ -28,6 +28,9 @@ pub mod optionen;
 /// Verzeichnisse, die beide Binaries daraus mitladen.
 pub mod packages;
 
+/// The settings of a profile and their types.
+pub mod profile;
+
 /// `agentkit acp --listen` / `--connect`: ACP über TCP statt stdio.
 pub mod acp_netz;
 

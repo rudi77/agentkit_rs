@@ -1814,6 +1814,10 @@ cat src.rs \
 
 So wird jede Pipe-Stufe zu einem klar definierten, wiederverwendbaren Agenten.
 
+An unknown setting or a value of the wrong type (`"dry_run": "true"`, `dry_run: yes`) ends the
+run with exit code 3, as an unknown option does. The same holds for a command file. If `--profile` is given several
+times, the settings add up, and a later profile overrides an earlier one.
+
 **Dasselbe als Befehlsdatei.** Endet die Datei auf `.md`, liest `--profile` sie wie einen
 eigenen Befehl für `agentkit run NAME`: Der Frontmatter trägt die Einstellungen mit denselben
 Schlüsseln, der Text darunter ist der System-Prompt. Eine Datei taugt damit für beides, als

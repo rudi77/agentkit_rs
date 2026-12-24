@@ -140,24 +140,10 @@ pub(super) fn command_profile(text: &str, base: &Path) -> serde_json::Value {
     let mut map = serde_json::Map::new();
     for (key, value) in agentkit::parse_frontmatter(text) {
         let v = match key.as_str() {
-            "mcp" | "allow_read" => serde_json::Value::Array(
-                value
-                    .split(',')
-                    .map(str::trim)
-                    .filter(|x| !x.is_empty())
-                    .map(|x| serde_json::Value::String(x.to_string()))
-                    .collect(),
-            ),
             "schema" | "system_file" if Path::new(&value).is_relative() => {
                 serde_json::Value::String(base.join(&value).to_string_lossy().to_string())
             }
-            "tools" | "model" | "system" => serde_json::Value::String(value),
-            _ => match value.as_str() {
-                "true" => serde_json::Value::Bool(true),
-                "false" => serde_json::Value::Bool(false),
-                n if n.parse::<u64>().is_ok() => serde_json::json!(n.parse::<u64>().unwrap()),
-                _ => serde_json::Value::String(value),
-            },
+            _ => agentkit_app::profile::from_frontmatter(&key, value),
         };
         map.insert(key, v);
     }
