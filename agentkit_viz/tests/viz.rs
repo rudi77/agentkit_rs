@@ -1969,3 +1969,92 @@ fn latest_vote_per_member_counts_in_the_swarm_view() {
 
     let _ = std::fs::remove_dir_all(&dir);
 }
+
+/// The status of the main agent after the events `data`.
+fn status_after(name: &str, data: &[Value]) -> &'static str {
+    let dir = tmp(name);
+    let path = dir.join("t.jsonl");
+    let lines: Vec<String> = data
+        .iter()
+        .zip(1..)
+        .map(|(data, seq)| zeile(seq, "", "event", data.clone()))
+        .collect();
+    std::fs::write(&path, format!("{}\n", lines.join("\n"))).unwrap();
+    let mut state = TraceState::new();
+    state.extend(TraceReader::open(&path).read_new().unwrap().events);
+    let _ = std::fs::remove_dir_all(&dir);
+    state.agents()[0].status
+}
+
+#[test]
+fn the_status_follows_the_run_and_not_the_last_event() {
+    let step = json!({"step": {"step": 1}});
+    let done = json!("done");
+    let error = |name: Value| json!({"error": {"name": name, "error": "boom"}});
+    let outcome = |outcome: &str| json!({"structured": {"kind": "run_outcome", "payload": {"outcome": outcome}}});
+    let cancelled = json!({"cancelled": {"where_": "llm"}});
+    let manifest = json!({"structured": {"kind": "run_manifest", "payload": {}}});
+    for (events, status) in [
+        // The agent goes on after the error of a tool.
+        (vec![step.clone(), error(json!("read_file"))], "läuft"),
+        // The second turn of a session.
+        (
+            vec![step.clone(), outcome("success"), done.clone(), step.clone()],
+            "läuft",
+        ),
+        (
+            vec![step.clone(), outcome("success"), done.clone()],
+            "fertig",
+        ),
+        (
+            vec![step.clone(), outcome("api_error"), done.clone()],
+            "fehler",
+        ),
+        (
+            vec![step.clone(), outcome("max_steps"), done.clone()],
+            "fehler",
+        ),
+        (
+            vec![step.clone(), outcome("cancelled"), done.clone()],
+            "abgebrochen",
+        ),
+        // The steps of the second turn have another source.
+        (
+            vec![step.clone(), outcome("success"), done.clone(), manifest],
+            "läuft",
+        ),
+        // Older traces have no outcome.
+        (vec![step.clone(), done.clone()], "fertig"),
+        (
+            vec![step.clone(), error(Value::Null), done.clone()],
+            "fehler",
+        ),
+        (vec![step.clone(), cancelled, done.clone()], "abgebrochen"),
+    ] {
+        assert_eq!(status_after("status", &events), status, "{events:?}");
+    }
+}
+
+/// The jobs of `--each -j 2` share the trace and the empty source.
+#[test]
+fn an_agent_is_done_when_its_last_run_is() {
+    let dir = tmp("parallel_runs");
+    let path = dir.join("t.jsonl");
+    let line = |seq: u64, run: u64, data: Value| {
+        let mut line: Value = serde_json::from_str(&zeile(seq, "", "event", data)).unwrap();
+        line["run_id"] = json!(run);
+        format!("{line}\n")
+    };
+    let step = json!({"step": {"step": 1}});
+    let mut lines = line(1, 1, step.clone()) + &line(2, 2, step) + &line(3, 1, json!("done"));
+    let status = |lines: &str| {
+        std::fs::write(&path, lines).unwrap();
+        let mut state = TraceState::new();
+        state.extend(TraceReader::open(&path).read_new().unwrap().events);
+        state.agents()[0].status
+    };
+    assert_eq!(status(&lines), "läuft");
+    lines += &line(4, 2, json!("done"));
+    assert_eq!(status(&lines), "fertig");
+    let _ = std::fs::remove_dir_all(&dir);
+}
