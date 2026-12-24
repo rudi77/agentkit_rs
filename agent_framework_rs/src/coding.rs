@@ -598,6 +598,11 @@ pub struct CodingTools {
     /// Klone (Sub-Agenten, Schwarm-Mitglieder) in denselben Stapel schreiben —
     /// `/undo` nimmt sonst nur die Änderungen des Haupt-Agenten zurück.
     checkpoints: Arc<Mutex<UndoStack>>,
+    /// Held from reading a file to the end of its replacement: the tools of one
+    /// response run in parallel, and so do sub-agents. Without it the later of
+    /// two edits writes back a text that lacks the earlier one. Shared by all
+    /// clones. Always locked BEFORE `checkpoints`.
+    writing: Arc<Mutex<()>>,
     /// Was dieser Agent (samt seiner Klone) schon gelesen hat: Pfad → (Länge,
     /// Prüfsumme). Grundlage des Hinweises in [`CodingTools::read_file_range`].
     /// Arc-geteilt wie `checkpoints`, damit ein Sub-Agent nicht als „hat noch
@@ -720,6 +725,7 @@ impl CodingTools {
             }),
             run: RunHandle::default(),
             checkpoints: Arc::new(Mutex::new(UndoStack::default())),
+            writing: Arc::new(Mutex::new(())),
             gelesen: Arc::new(Mutex::new(std::collections::HashMap::new())),
             guardrails: Guardrails::default(),
             protected: Arc::new(Vec::new()),
@@ -1588,6 +1594,12 @@ impl CodingTools {
         }
     }
 
+    /// See the field `writing`. The lock guards no data of its own, so one left
+    /// behind by a panic is as good as new.
+    fn lock_writing(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.writing.lock().unwrap_or_else(|e| e.into_inner())
+    }
+
     pub fn write_file(&self, path: &str, content: &str) -> Result<String, String> {
         let p = self.safe_write(path)?;
         if liegt_in_git_dir(p.strip_prefix(&self.inner.workspace).unwrap_or(&p)) {
@@ -1602,6 +1614,7 @@ impl CodingTools {
         // `test_patch` fasst nur existierende Dateien an. Die Sperre nahm dem
         // Agenten damit die Verifikation weg, statt die Kollision zu
         // verhindern, für die es sie gibt.
+        let writing = self.lock_writing();
         if p.exists() {
             if let Some(muster) = self.ist_geschuetzt(path) {
                 return Ok(gesperrt_hinweis(path, &muster));
@@ -1621,6 +1634,8 @@ impl CodingTools {
         } else {
             std::fs::write(&p, content).map_err(|e| e.to_string())?;
         }
+        // The language server may take seconds; other edits need not wait.
+        drop(writing);
         let done = format!(
             "{} Zeichen nach {path} geschrieben.",
             content.chars().count()
@@ -1661,6 +1676,7 @@ impl CodingTools {
         if let Some(muster) = self.ist_geschuetzt(path) {
             return Ok(gesperrt_hinweis(path, &muster));
         }
+        let writing = self.lock_writing();
         let Some(text) = read_utf8(&p)? else {
             return Ok(invalid_utf8(path));
         };
@@ -1714,6 +1730,7 @@ impl CodingTools {
         self.store_checkpoint(path, previous, &edited);
         // A direct write could leave a truncated file if the disk fills up.
         crate::config::write_atomic(&p, &edited).map_err(|e| e.to_string())?;
+        drop(writing);
         let done = if replace_all && count > 1 {
             format!("Replaced {count} occurrences in {path}.")
         } else {
@@ -2051,6 +2068,7 @@ impl CodingTools {
     /// behaviour). Kept on disk, it stays until the restore succeeded, and an
     /// entry whose file changed since the edit is refused, not undone.
     pub fn undo_last(&self) -> Option<String> {
+        let _writing = self.lock_writing();
         let mut stack = self.checkpoints.lock().unwrap();
         if stack.store.is_none() {
             let cp = stack.pop()?;
@@ -5473,6 +5491,38 @@ mod tests {
             .edit_file("l.txt", "fehlt", "q")
             .unwrap()
             .contains("nicht in l.txt gefunden"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// Several edits of one file at the same time, as a model asks for them in
+    /// one response: none is lost, and `/undo` takes back each of them.
+    #[test]
+    fn parallel_edits_of_one_file_are_all_kept() {
+        let dir = temp_ws("parallel-edits");
+        let ct = CodingTools::new(dir.to_str().unwrap(), false);
+        let file = dir.join("a.txt");
+        let before = "<0>\n<1>\n<2>\n<3>\n";
+        for round in 0..30 {
+            std::fs::write(&file, before).unwrap();
+            let start = std::sync::Barrier::new(4);
+            std::thread::scope(|scope| {
+                for i in 0..4 {
+                    // A sub-agent works with a clone.
+                    let (ct, start) = (ct.clone(), &start);
+                    scope.spawn(move || {
+                        start.wait();
+                        let done = ct.edit_file("a.txt", &format!("<{i}>"), &format!("[{i}]"));
+                        assert!(done.unwrap().contains("geändert"));
+                    });
+                }
+            });
+            let after = std::fs::read_to_string(&file).unwrap();
+            assert_eq!(after, "[0]\n[1]\n[2]\n[3]\n", "round {round}");
+            for _ in 0..4 {
+                ct.undo_last().unwrap();
+            }
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), before);
+        }
         std::fs::remove_dir_all(&dir).ok();
     }
 
