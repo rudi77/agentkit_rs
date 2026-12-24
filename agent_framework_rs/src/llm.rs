@@ -690,12 +690,29 @@ mod openai {
 
     /// Der HTTP-Agent mit den Timeouts oben — geteilt mit dem Anthropic-Pfad,
     /// der dieselbe Stille-Grenze braucht.
+    ///
+    /// It follows no redirects: they would send the API key (`api-key`,
+    /// `x-api-key`) to wherever the answer points, even to plain http. Send with
+    /// [`send_json`], which turns such an answer into an error.
     pub(super) fn http_agent() -> ureq::Agent {
         ureq::AgentBuilder::new()
+            .redirects(0)
             .timeout_connect(CONNECT_TIMEOUT)
             .timeout_read(IO_TIMEOUT)
             .timeout_write(IO_TIMEOUT)
             .build()
+    }
+
+    /// Sends `body` through an [`http_agent`]. ureq hands a redirect that is not
+    /// followed back as a success; here it is a status error like a 4xx.
+    pub(super) fn send_json(
+        request: ureq::Request,
+        body: Value,
+    ) -> Result<ureq::Response, Box<ureq::Error>> {
+        match request.send_json(body)? {
+            resp if resp.status() >= 300 => Err(Box::new(ureq::Error::Status(resp.status(), resp))),
+            resp => Ok(resp),
+        }
     }
 
     const OPENAI_API_ROOT: &str = "https://api.openai.com/v1";
@@ -1200,9 +1217,8 @@ mod openai {
             tools: Option<&[Value]>,
             stream: bool,
         ) -> Result<ureq::Response, Failure> {
-            self.request(wire)
-                .send_json(self.body_for(wire, effort, messages, tools, stream))
-                .map_err(Failure::from)
+            let body = self.body_for(wire, effort, messages, tools, stream);
+            send_json(self.request(wire), body).map_err(|e| Failure::from(*e))
         }
 
         /// Wechselt zur Responses API und wiederholt den Request dort einmal,
@@ -1271,11 +1287,22 @@ mod openai {
     impl From<ureq::Error> for Failure {
         fn from(e: ureq::Error) -> Self {
             match e {
-                ureq::Error::Status(code, resp) => Failure::Status {
-                    code,
-                    retry_after: resp.header("Retry-After").map(String::from),
-                    body: resp.into_string().unwrap_or_default(),
-                },
+                ureq::Error::Status(code, resp) => {
+                    let retry_after = resp.header("Retry-After").map(String::from);
+                    // The body of a redirect says nothing; its target does.
+                    let body = if (300..400).contains(&code) {
+                        resp.header("Location")
+                            .map(crate::config::url_for_display)
+                            .unwrap_or_default()
+                    } else {
+                        resp.into_string().unwrap_or_default()
+                    };
+                    Failure::Status {
+                        code,
+                        retry_after,
+                        body,
+                    }
+                }
                 other => Failure::Other(Box::new(other)),
             }
         }
@@ -1332,6 +1359,10 @@ mod openai {
                 .unwrap_or_default();
             let body: String = body.chars().take(300).collect();
             let hint = match code {
+                300..=399 => {
+                    " (redirect not followed, to keep the API key at the configured \
+                     address; check the base URL)"
+                }
                 429 => " (Rate-Limit)",
                 500..=599 => " (Server-Fehler, transient)",
                 _ => "",

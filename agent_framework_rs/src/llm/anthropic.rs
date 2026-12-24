@@ -34,7 +34,7 @@ use std::sync::{Arc, Mutex};
 
 use serde_json::{json, Value};
 
-use super::openai::{describe_error, http_agent};
+use super::openai::{describe_error, http_agent, send_json};
 use super::{
     sse_event_stream, text_of, Chunk, ChunkStream, Delta, Llm, Message, MeteredReply, SseStep,
     ToolCallDelta, Usage,
@@ -220,11 +220,7 @@ impl Llm for AnthropicLlm {
         let sent = crate::agent::retry_request_to(
             self.rate_limit_key(),
             crate::agent::DEFAULT_RETRY_BACKOFF_MS,
-            || {
-                self.request()
-                    .send_json(body.clone())
-                    .map_err(describe_error)
-            },
+            || send_json(self.request(), body.clone()).map_err(|e| describe_error(*e)),
         );
         let v: Value = match sent.and_then(|resp| resp.into_json().map_err(|e| e.to_string())) {
             Ok(v) => v,
@@ -246,7 +242,7 @@ impl Llm for AnthropicLlm {
 
     fn stream(&self, messages: &[Value], tools: Option<&[Value]>) -> Result<ChunkStream, String> {
         let body = self.body(messages, tools, true);
-        let resp = self.request().send_json(body).map_err(describe_error)?;
+        let resp = send_json(self.request(), body).map_err(|e| describe_error(*e))?;
         let lines = BufReader::new(resp.into_reader()).lines();
         let mut state = StreamState {
             show_thinking: self.thinking,

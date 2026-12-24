@@ -359,7 +359,7 @@ fn retry_after_ms(error: &str) -> Option<u64> {
 ///
 /// Nein nur bei einem HTTP-4xx außer 408 (Timeout) und 429 (Rate-Limit): ein
 /// falscher Key, ein unbekanntes Modell oder ein zu großer Kontext bleiben
-/// falsch. Gelesen wird das `"HTTP <code>"`, mit dem `llm.rs::describe_error`
+/// falsch. The same holds for a redirect (3xx), which is never followed. Gelesen wird das `"HTTP <code>"`, mit dem `llm.rs::describe_error`
 /// jede Status-Antwort beginnt — derselbe String-Vertrag wie bei
 /// [`retry_after_ms`], aus demselben Grund. Alles ohne dieses Präfix
 /// (Netzfehler, fremde `Llm`-Implementierungen) gilt wie bisher als transient.
@@ -368,7 +368,7 @@ fn wiederholbar(error: &str) -> bool {
         .strip_prefix("HTTP ")
         .and_then(|rest| rest.get(..3))
         .and_then(|c| c.parse::<u16>().ok());
-    !matches!(code, Some(c) if (400..500).contains(&c) && c != 408 && c != 429)
+    !matches!(code, Some(c) if (300..500).contains(&c) && c != 408 && c != 429)
 }
 
 /// Match status codes and provider error kinds, never a word in the request
