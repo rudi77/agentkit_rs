@@ -540,6 +540,9 @@ pub enum MergeOutcome {
 /// Dateien sehen können ([`conflicted_files`]) und selbst entscheiden, den
 /// Merge abzubrechen ([`abort_merge`]); nur ein anderer, harter Git-Fehler
 /// (unbekannter Branch, korruptes Repo, …) wird als `Err` gemeldet.
+/// After an `Err` no merge is left open: a hook that rejects the merge commit
+/// would otherwise leave the merged files staged, and the next `git commit`
+/// would complete the merge the hook refused.
 pub fn merge(workspace: &str, branch: &str, message: &str) -> Result<MergeOutcome, String> {
     merge_with(workspace, branch, message, "--no-ff")
 }
@@ -563,9 +566,19 @@ fn merge_with(
     message: &str,
     ff_mode: &str,
 ) -> Result<MergeOutcome, String> {
+    // A merge someone else left open is not ours to abort, and its conflicts
+    // are not conflicts of this merge.
+    if merge_in_progress(workspace) {
+        return Err(format!(
+            "'{branch}' cannot be merged: another merge is still in progress in \
+             '{workspace}'. Finish it or end it with 'git merge --abort'."
+        ));
+    }
     // The full name: Git would resolve a tag of the same name first.
     let short = branch.strip_prefix("refs/heads/").unwrap_or(branch);
     let refname = format!("refs/heads/{short}");
+    let tip = run(workspace, &["rev-parse", "--verify", "--quiet", &refname])?;
+    let tip = String::from_utf8_lossy(&tip.stdout).trim().to_string();
     // `branch.<name>.mergeOptions` of the user may say `--no-commit` or
     // `--squash`: Git would then report success without a merge commit.
     let args = [
@@ -585,12 +598,23 @@ fn merge_with(
     // stehen die betroffenen Dateien im Status) oder einem harten Git-Fehler
     // (z. B. der Branch existiert nicht). Konfliktdateien unterscheiden die
     // beiden Fälle zuverlässiger als der Exit-Code allein.
+    // Someone may have started a merge since the check above: only one of this
+    // branch is ours.
+    let own_merge = open_merge(workspace).is_some_and(|head| head == tip);
     match conflicted_files(workspace) {
-        Ok(files) if !files.is_empty() => Ok(MergeOutcome::Conflict),
-        _ => Err(format!(
-            "Merge von '{branch}' fehlgeschlagen: {}",
-            shortest_line(&output.stderr)
-        )),
+        Ok(files) if own_merge && !files.is_empty() => Ok(MergeOutcome::Conflict),
+        _ => {
+            let mut message = format!(
+                "Merge von '{branch}' fehlgeschlagen: {}",
+                shortest_line(&output.stderr)
+            );
+            if own_merge {
+                if let Err(e) = abort_merge(workspace) {
+                    message.push_str(&format!(" The merge is still open: {e}"));
+                }
+            }
+            Err(message)
+        }
     }
 }
 
@@ -599,13 +623,19 @@ fn merge_with(
 /// report that. Looks at the file itself: `rev-parse --verify MERGE_HEAD` would
 /// also find a branch or tag of that name.
 pub fn merge_in_progress(workspace: &str) -> bool {
-    run(workspace, &["rev-parse", "--git-path", "MERGE_HEAD"]).is_ok_and(|out| {
-        let path = String::from_utf8_lossy(&out.stdout);
-        out.status.success()
-            && std::path::Path::new(workspace)
-                .join(path.trim_end_matches(['\r', '\n']))
-                .is_file()
-    })
+    open_merge(workspace).is_some()
+}
+
+/// The commit an open merge brings in: the content of `MERGE_HEAD`.
+fn open_merge(workspace: &str) -> Option<String> {
+    let out = run(workspace, &["rev-parse", "--git-path", "MERGE_HEAD"]).ok()?;
+    if !out.status.success() {
+        return None;
+    }
+    let path = String::from_utf8_lossy(&out.stdout);
+    let path = std::path::Path::new(workspace).join(path.trim_end_matches(['\r', '\n']));
+    let head = std::fs::read_to_string(path).ok()?;
+    Some(head.trim().to_string())
 }
 
 /// Bricht einen laufenden Merge-Konflikt ab und stellt den Stand vor dem
