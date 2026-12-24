@@ -750,7 +750,7 @@ sonst:
      bekommt bis zur Hälfte; vorher schnitt es still bei 16000 Zeichen ab, und bei langer
      Ausgabe fiel STDERR mitsamt dem Fehler komplett weg.
   3. *Abgeschnittene Antworten* (`Chunk::truncated`, aus `finish_reason: "length"` bzw.
-     `stop_reason: "max_tokens"`). Ein Tool-Aufruf mit unvollständigen Argumenten wird
+     `stop_reason: "max_tokens"` or `"model_context_window_exceeded"`). Ein Tool-Aufruf mit unvollständigen Argumenten wird
      nicht ausgeführt, sondern bekommt `ABGESCHNITTENER_AUFRUF` als weiches Ergebnis;
      kaputtes JSON ohne Abschneiden bekommt den Parser-Fehler. Vorher wurde beides still
      zu `{}`. Eine abgeschnittene Antwort ohne Tool-Aufruf wird einmal nachgefordert
