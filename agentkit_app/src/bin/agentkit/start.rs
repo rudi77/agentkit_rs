@@ -138,7 +138,7 @@ pub(super) fn swarm_setup(spec: Option<&str>) -> Result<SwarmSetup, String> {
 /// Does the tool selection leave `swarm` in? `--tools` counts in every frontend,
 /// the TUI included.
 fn swarm_selected(args: &Args) -> bool {
-    args.tools.as_deref().map_or(true, |list| {
+    args.tools.as_deref().is_none_or(|list| {
         agentkit::parse_tools_field(Some(list))
             .is_some_and(|names| names.iter().any(|n| n == "swarm"))
     })

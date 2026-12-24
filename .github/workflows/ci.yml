@@ -210,6 +210,27 @@ jobs:
             echo "::endgroup::"
           done <<< "${LINES%$'\n'}"
 
+  # The `rust-version` in the manifests is a promise to everybody who builds from
+  # source. Every other job uses the current stable toolchain.
+  rust-version:
+    name: rust-version
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+
+      - name: Check with the declared version
+        shell: bash
+        run: |
+          set -euo pipefail
+          check() {
+            version=$(sed -n 's/^rust-version = "\(.*\)"$/\1/p' "$1/Cargo.toml")
+            rustup toolchain install "$version" --profile minimal --no-self-update
+            cargo "+$version" check --locked --manifest-path "$1/Cargo.toml" "${@:2}"
+          }
+          # The app builds every crate but ctxman, which is also published alone.
+          check agentkit_app --features "tui pdf ctxman tiktoken graph work viz sandbox"
+          check ctxman_rs
+
   # Windows-Binaries werden ausgeliefert und es gibt `cfg(windows)`-Code: die
   # Release-Kombination wird hier gebaut und die Tests laufen vor dem Tag.
   windows:

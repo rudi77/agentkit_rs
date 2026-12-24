@@ -694,7 +694,7 @@ pub fn context_lines(r: &ContextReport, theme: &Theme) -> Vec<Line<'static>> {
         }
         let cells = ((seg.tokens * cells_total + scale / 2) / scale).max(1);
         let color = palette[i % palette.len()];
-        flat.extend(std::iter::repeat(Some(color)).take(cells));
+        flat.extend(std::iter::repeat_n(Some(color), cells));
     }
     flat.truncate(cells_total);
     flat.resize(cells_total, None);

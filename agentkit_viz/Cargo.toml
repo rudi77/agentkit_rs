@@ -2,7 +2,7 @@
 name = "agentkit-viz"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.89"
 description = "Beobachtungs-Werkzeug für agentkit: liest den NDJSON-Trace eines Laufs und zeigt Kontext, Verlauf, Schwarm-Verkehr, Graph und Work-Zustand im Browser"
 license = "MIT"
 

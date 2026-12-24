@@ -2,7 +2,7 @@
 name = "agentkit-graph"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.89"
 description = "Graph-basierte Knowledge Base und Langzeitgedächtnis für agentkit — Working Graph, Canonical Graph, Provenance"
 license = "MIT"
 

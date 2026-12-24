@@ -2,7 +2,7 @@
 name = "agentkit-app"
 version = "0.34.0-rc.4"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.89"
 description = "Die installierbare agentkit-Executable: CLI/REPL/TUI plus dynamische Agenten-Schwärme"
 license = "MIT"
 

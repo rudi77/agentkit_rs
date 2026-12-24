@@ -1032,7 +1032,7 @@ fn working_copies(
         .zip(&plan.ids)
         .filter(|(agent, _)| {
             tool.tools_for(agent)
-                .map_or(true, |tools| tools.iter().any(|t| is_likely_destructive(t)))
+                .is_none_or(|tools| tools.iter().any(|t| is_likely_destructive(t)))
         })
         .map(|(_, id)| id.clone())
         .collect();

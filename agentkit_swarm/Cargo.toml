@@ -2,7 +2,7 @@
 name = "agentkit-swarm"
 version = "0.1.0"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.89"
 description = "Aktor-basierter Multi-Agent-Schwarm auf agentkit: Mailboxen, Peer-Tools, Konsens-Abschluss"
 license = "MIT"
 

@@ -3,7 +3,7 @@ name = "agentkit"
 default-run = "bench"
 version = "0.34.0-rc.4"
 edition = "2021"
-rust-version = "1.75"
+rust-version = "1.89"
 description = "Rust-Port des 'AI Agents under the Hood'-Agent-Frameworks (agentkit)"
 license = "MIT"
 
@@ -125,3 +125,7 @@ name = "fake_lsp"
 path = "tests/support/fake_lsp.rs"
 test = false
 bench = false
+
+[lints.clippy]
+# `n % 2 == 0` reads as well as `n.is_multiple_of(2)`.
+manual_is_multiple_of = "allow"

@@ -795,7 +795,7 @@ impl Chat {
             return;
         }
         let due =
-            |last: Option<Instant>| last.map_or(true, |t| now.duration_since(t) >= TYPING_INTERVAL);
+            |last: Option<Instant>| last.is_none_or(|t| now.duration_since(t) >= TYPING_INTERVAL);
         if due(self.run.typing_at) {
             self.run.typing_at = Some(now);
             self.channel.typing(&self.id);

@@ -114,7 +114,7 @@ pub fn normalisiere_tag(eingabe: &str) -> Result<String, String> {
         && zahlen
             .iter()
             .all(|z| !z.is_empty() && z.chars().all(|c| c.is_ascii_digit()));
-    let suffix_ok = suffix.map_or(true, |s| {
+    let suffix_ok = suffix.is_none_or(|s| {
         !s.is_empty()
             && s.chars()
                 .all(|c| c.is_ascii_alphanumeric() || c == '.' || c == '-')

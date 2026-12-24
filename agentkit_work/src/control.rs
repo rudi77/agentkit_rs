@@ -164,7 +164,7 @@ impl ControlListener {
     /// on a hot path (every agent event); the others poll directly.
     pub(crate) fn due(&self) -> bool {
         self.last_poll
-            .map_or(true, |last| last.elapsed() >= POLL_INTERVAL)
+            .is_none_or(|last| last.elapsed() >= POLL_INTERVAL)
     }
 
     /// The pending request, if any.

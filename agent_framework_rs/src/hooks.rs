@@ -487,7 +487,7 @@ impl WorkspaceHooks {
 
 impl Hook {
     fn matches(&self, tool: &str) -> bool {
-        self.matcher.as_ref().map_or(true, |re| re.is_match(tool))
+        self.matcher.as_ref().is_none_or(|re| re.is_match(tool))
     }
 
     /// Runs the command in `workspace` with `env`; `cancel` ends it early.

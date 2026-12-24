@@ -3566,12 +3566,7 @@ fn verify_with(
         let _ = std::fs::remove_file(&stderr_path);
         let _ = std::fs::remove_dir(&out_dir);
     };
-    let open_output = |path: &std::path::Path| {
-        new_output_file(path).map_err(|e| {
-            cleanup();
-            e
-        })
-    };
+    let open_output = |path: &std::path::Path| new_output_file(path).inspect_err(|_| cleanup());
     let stdout_file = open_output(&stdout_path)?;
     let stderr_file = open_output(&stderr_path)?;
 
