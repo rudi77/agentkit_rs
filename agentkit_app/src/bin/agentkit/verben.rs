@@ -1364,7 +1364,12 @@ pub(super) fn emit_pdf_text(path: Option<&str>) -> std::io::Result<()> {
         eprintln!("Nutzung: agentkit read-pdf <datei.pdf>");
         std::process::exit(ExitCode::ContextError.code());
     };
-    match agentkit::extract_pdf_text(std::path::Path::new(p)) {
+    // The PDF library panics on files it does not support. `extract_pdf_text`
+    // makes an error of it; the report of the panic would only stand above it.
+    std::panic::set_hook(Box::new(|_| {}));
+    let text = agentkit::extract_pdf_text(std::path::Path::new(p));
+    let _ = std::panic::take_hook();
+    match text {
         Ok(text) => {
             println!("{text}");
             Ok(())
