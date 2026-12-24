@@ -688,6 +688,8 @@ sonst:
   gelesen — ein String-Vertrag statt eines Fehler-Enums, das durch jede `Llm`-Implementierung
   müsste; `agent::tests::retry_after_wird_geparst` pinnt ihn. `retry_backoff_ms = 0` heißt
   weiterhin "gar nicht warten" (Tests). Der Stop-Knopf greift auch während des Wartens.
+  It also ends a model call while the provider is still silent, before the answer
+  starts or between two chunks (`src/agent/open_stream.rs`).
   Ein HTTP-4xx außer 408/429 (falscher Key, unbekanntes Modell, zu großer Kontext) wird
   gar nicht wiederholt — er wäre beim nächsten Versuch derselbe; erkannt am `HTTP <code>`
   am Anfang des Fehlertexts (`agent::wiederholbar`, derselbe String-Vertrag).
