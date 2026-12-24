@@ -12,9 +12,7 @@
 use std::collections::BTreeSet;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
-#[cfg(all(test, unix))]
-use std::process::Command;
-use std::process::Stdio;
+use std::process::{Command, Output, Stdio};
 
 /// Ordner, die ohne Git-Index weder kopiert noch verglichen werden: Rauschen
 /// (Build-Ausgaben, Abhängigkeiten), das niemand im Patch sehen will.
@@ -71,12 +69,20 @@ pub struct Worktree {
     #[cfg(unix)]
     root_id: (u64, u64),
     /// Liegt der Workspace in einem Git-Repo? Dann bestimmt Git, welche
-    /// Dateien dazugehören (`.gitignore` gilt), sonst [`SKIP_DIRS`]. The text
-    /// is the path of the workspace in the repository, empty or `pkg/`: patch
-    /// paths start at the root of the repository, or `git apply` skips them
-    /// without a word.
-    git_prefix: Option<String>,
+    /// Dateien dazugehören (`.gitignore` gilt), sonst [`SKIP_DIRS`].
+    repository: Option<Repository>,
     files: BTreeSet<String>,
+}
+
+/// The Git repository around the workspace.
+struct Repository {
+    git_dir: PathBuf,
+    /// The path of the workspace in it, empty or `pkg/`: patch paths start at
+    /// the root of the repository, or `git apply` skips them without a word.
+    prefix: String,
+    /// Stands for the root of the repository around the copy, with the ignore
+    /// files above the workspace. The copy lies below it at `prefix`.
+    copy_root: PathBuf,
 }
 
 impl Worktree {
@@ -85,9 +91,17 @@ impl Worktree {
     pub fn create(workspace: &Path) -> io::Result<Worktree> {
         use std::hash::BuildHasher;
         let original = workspace.canonicalize()?;
-        let (git_prefix, files) = match git_files(&original) {
-            Some(files) => (Some(git_prefix(&original)?), files),
-            None => (None, walk(&original, &original)),
+        let (in_git, files) = match git_files(&original) {
+            Some(files) => (true, files),
+            None => (false, walk(&original, SKIP_DIRS)),
+        };
+        // Before the copy exists: an error leaves nothing behind.
+        let location = match in_git {
+            true => Some((
+                rev_parse(&original, "--absolute-git-dir")?,
+                rev_parse(&original, "--show-prefix")?,
+            )),
+            false => None,
         };
         let nonce = std::collections::hash_map::RandomState::new().hash_one(std::process::id());
         let root = reserve_root(&std::env::temp_dir(), nonce)?;
@@ -95,17 +109,49 @@ impl Worktree {
             .file_name()
             .map(|n| n.to_os_string())
             .unwrap_or_else(|| "ws".into());
+        let mut copy = root.join(name);
+        let repository = location.map(|(git_dir, prefix)| {
+            if !prefix.is_empty() {
+                copy = root.join("repository").join(&prefix);
+            }
+            Repository {
+                git_dir: git_dir.into(),
+                copy_root: match prefix.is_empty() {
+                    true => copy.clone(),
+                    false => root.join("repository"),
+                },
+                prefix,
+            }
+        });
         let tree = Worktree {
             original,
-            copy: root.join(name),
+            copy,
             #[cfg(unix)]
             root_id: identity(&root)?,
             root,
-            git_prefix,
+            repository,
             files: BTreeSet::new(),
         };
+        tree.copy_ignore_files_above()?;
         create_private_dir(&tree.copy)?;
         tree.copy_files(files)
+    }
+
+    /// Creates the directories above the copy with their `.gitignore`.
+    fn copy_ignore_files_above(&self) -> io::Result<()> {
+        let Some(repository) = &self.repository else {
+            return Ok(());
+        };
+        let depth = Path::new(&repository.prefix).components().count();
+        let above = self.original.ancestors().zip(self.copy.ancestors());
+        for (from, to) in above.skip(1).take(depth) {
+            std::fs::create_dir_all(to)?;
+            let ignore = from.join(".gitignore");
+            if ignore.is_file() {
+                std::fs::copy(ignore, to.join(".gitignore"))?;
+            }
+        }
+        Ok(())
     }
 
     fn copy_files(mut self, files: BTreeSet<String>) -> io::Result<Self> {
@@ -135,20 +181,35 @@ impl Worktree {
     /// Return a Git patch and warnings for binary or non-UTF-8 content.
     pub fn diff(&self) -> io::Result<(String, Vec<String>)> {
         let mut paths = self.files.clone();
-        let mut added: Vec<String> = walk(&self.copy, &self.copy)
+        // In a repository only Git decides what does not belong to it.
+        let skip = match self.repository {
+            Some(_) => &[".git"][..],
+            None => SKIP_DIRS,
+        };
+        let mut added: Vec<String> = walk(&self.copy, skip)
             .into_iter()
             .filter(|p| !self.files.contains(p))
             .collect();
-        if self.git_prefix.is_some() {
-            // Use the original repository's ignore rules for new build output.
-            let ignored = git_ignored(&self.original, &added);
-            added.retain(|p| !ignored.contains(p));
+        let mut warnings = Vec::new();
+        if let Some(repository) = &self.repository {
+            // The rules the copy ends with: those are in the patch as well.
+            match check_ignore(repository.git_in(&self.copy), &added) {
+                Ok(ignored) => added.retain(|p| !ignored.contains(p)),
+                Err(e) => {
+                    // An ignored file may hold a secret.
+                    warnings.push(format!(
+                        "{} new file(s) omitted from patch, Git cannot tell which of them are \
+                         ignored: {e}",
+                        added.len()
+                    ));
+                    added.clear();
+                }
+            }
         }
         paths.extend(added);
 
         let mut patch = String::new();
-        let mut warnings = Vec::new();
-        let prefix = self.git_prefix.as_deref().unwrap_or_default();
+        let prefix = self.repository.as_ref().map_or("", |r| &r.prefix);
         for rel in &paths {
             let path = &format!("{prefix}{rel}");
             let old = read_file(&self.original.join(rel))?;
@@ -251,51 +312,64 @@ fn git_files(ws: &Path) -> Option<BTreeSet<String>> {
     )
 }
 
-/// The path of `ws` inside its repository with a `/` at the end, empty at the
-/// root.
-fn git_prefix(ws: &Path) -> io::Result<String> {
+impl Repository {
+    /// Git in the directory `copy`, as if `copy_root` were the root of the
+    /// repository.
+    fn git_in(&self, copy: &Path) -> Command {
+        let mut git = agentkit::git_command();
+        git.arg("-C")
+            .arg(copy)
+            .arg("--git-dir")
+            .arg(&self.git_dir)
+            .arg("--work-tree")
+            .arg(&self.copy_root);
+        git
+    }
+}
+
+/// `git rev-parse <option>` in `ws`, for an option that prints one path.
+fn rev_parse(ws: &Path, option: &str) -> io::Result<String> {
     let out = agentkit::git_command()
         .arg("-C")
         .arg(ws)
-        .args(["rev-parse", "--show-prefix"])
+        .args(["rev-parse", option])
         .output()?;
     if !out.status.success() {
-        let reason = String::from_utf8_lossy(&out.stderr);
-        return Err(io::Error::other(reason.trim().to_string()));
+        return Err(git_error(&out));
     }
     // With replacement characters the patch would name another directory.
-    let mut prefix = String::from_utf8(out.stdout).map_err(|_| {
+    let mut path = String::from_utf8(out.stdout).map_err(|_| {
         io::Error::new(
             io::ErrorKind::InvalidData,
-            "the path of the workspace in its repository is not valid UTF-8",
+            "the path of the workspace or its repository is not valid UTF-8",
         )
     })?;
     // Only the line end Git adds: a directory name may end with one itself.
-    if prefix.ends_with('\n') {
-        prefix.pop();
+    if path.ends_with('\n') {
+        path.pop();
     }
-    Ok(prefix)
+    Ok(path)
 }
 
-/// Welche der (relativen) Pfade ignoriert Git im Original? Funktioniert auch
-/// für Pfade, die dort gar nicht existieren — genau der Fall hier.
-fn git_ignored(ws: &Path, paths: &[String]) -> BTreeSet<String> {
+fn git_error(out: &Output) -> io::Error {
+    io::Error::other(String::from_utf8_lossy(&out.stderr).trim().to_string())
+}
+
+/// Which of the relative `paths` does `git` ignore? They need not exist.
+fn check_ignore(mut git: Command, paths: &[String]) -> io::Result<BTreeSet<String>> {
     if paths.is_empty() {
-        return BTreeSet::new();
+        return Ok(BTreeSet::new());
     }
-    let Ok(mut child) = agentkit::git_command()
-        .arg("-C")
-        .arg(ws)
+    let mut child = git
         .args(["check-ignore", "--stdin", "-z"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-    else {
-        return BTreeSet::new();
-    };
+        .stderr(Stdio::piped())
+        .spawn()?;
     let mut input = Vec::new();
     for p in paths {
+        // A name like `:(glob)x` would be an instruction to Git without `./`.
+        input.extend_from_slice(b"./");
         input.extend_from_slice(p.as_bytes());
         input.push(0);
     }
@@ -311,22 +385,24 @@ fn git_ignored(ws: &Path, paths: &[String]) -> BTreeSet<String> {
             }
         });
         child.wait_with_output()
-    });
-    let Ok(out) = out else {
-        return BTreeSet::new();
-    };
-    out.stdout
+    })?;
+    // 1: none of them is ignored.
+    if !matches!(out.status.code(), Some(0 | 1)) {
+        return Err(git_error(&out));
+    }
+    Ok(out
+        .stdout
         .split(|b| *b == 0)
-        .filter(|p| !p.is_empty())
+        .filter_map(|p| p.strip_prefix(b"./"))
         .map(|p| String::from_utf8_lossy(p).to_string())
-        .collect()
+        .collect())
 }
 
-/// Alle Dateien unter `dir` als `/`-getrennte Pfade relativ zu `base`,
-/// ohne [`SKIP_DIRS`] und ohne Symlinks.
-fn walk(base: &Path, dir: &Path) -> BTreeSet<String> {
+/// Alle Dateien unter `base` als `/`-getrennte Pfade relativ dazu, ohne die
+/// Ordner mit einem Namen aus `skip` und ohne Symlinks.
+fn walk(base: &Path, skip: &[&str]) -> BTreeSet<String> {
     let mut out = BTreeSet::new();
-    let mut stack = vec![dir.to_path_buf()];
+    let mut stack = vec![base.to_path_buf()];
     while let Some(d) = stack.pop() {
         let Ok(rd) = std::fs::read_dir(&d) else {
             continue;
@@ -338,7 +414,7 @@ fn walk(base: &Path, dir: &Path) -> BTreeSet<String> {
             };
             if kind.is_dir() {
                 let name = entry.file_name();
-                if !SKIP_DIRS.iter().any(|s| name == *s) {
+                if !skip.iter().any(|s| name == *s) {
                     stack.push(p);
                 }
             } else if kind.is_file() {
@@ -650,6 +726,104 @@ mod tests {
         }
         drop(wt);
         std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    fn git_ignored(ws: &Path, paths: &[String]) -> BTreeSet<String> {
+        let mut git = agentkit::git_command();
+        git.arg("-C").arg(ws);
+        check_ignore(git, paths).unwrap()
+    }
+
+    fn files_in(patch: &str) -> Vec<&str> {
+        patch
+            .lines()
+            .filter_map(|line| line.strip_prefix("+++ b/"))
+            .collect()
+    }
+
+    /// In a repository `.gitignore` decides, not the name of a directory.
+    #[test]
+    fn new_files_in_a_directory_named_target_are_in_the_patch() {
+        let ws = reserve_root(&std::env::temp_dir(), u64::from(std::process::id())).unwrap();
+        git(&ws, &["init", "-q"]);
+        std::fs::write(ws.join(".gitignore"), "/target/\n").unwrap();
+
+        let wt = Worktree::create(&ws).unwrap();
+        for dir in ["src/target", "src/venv", "target", ".git"] {
+            std::fs::create_dir_all(wt.path().join(dir)).unwrap();
+            std::fs::write(wt.path().join(dir).join("new.txt"), "new\n").unwrap();
+        }
+        let (patch, _) = wt.diff().unwrap();
+
+        assert_eq!(files_in(&patch), ["src/target/new.txt", "src/venv/new.txt"]);
+        drop(wt);
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+
+    /// The patch changes the ignore rules too, so its files have to follow them.
+    /// The rules above the workspace go on applying.
+    #[test]
+    fn the_ignore_rules_of_the_copy_decide() {
+        let repo = reserve_root(&std::env::temp_dir(), u64::from(std::process::id())).unwrap();
+        git(&repo, &["init", "-q"]);
+        let ws = repo.join("pkg/sub");
+        std::fs::create_dir_all(&ws).unwrap();
+        std::fs::write(repo.join(".gitignore"), "*.log\n/pkg/sub/build/\n").unwrap();
+        std::fs::write(ws.join(".gitignore"), "/old/\n").unwrap();
+
+        let wt = Worktree::create(&ws).unwrap();
+        std::fs::write(wt.path().join(".gitignore"), "/now/\n").unwrap();
+        for file in ["old/a", "now/a", "build/a", "a.log", "a"] {
+            let file = wt.path().join(file);
+            std::fs::create_dir_all(file.parent().unwrap()).unwrap();
+            std::fs::write(file, "new\n").unwrap();
+        }
+        let (patch, warnings) = wt.diff().unwrap();
+
+        let expected = ["pkg/sub/.gitignore", "pkg/sub/a", "pkg/sub/old/a"];
+        assert_eq!(files_in(&patch), expected);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        drop(wt);
+        std::fs::remove_dir_all(repo).unwrap();
+    }
+
+    /// Git would take the name for an instruction and check no path at all.
+    #[cfg(unix)]
+    #[test]
+    fn a_name_that_looks_like_a_git_pathspec_does_not_switch_off_the_rules() {
+        let ws = reserve_root(&std::env::temp_dir(), u64::from(std::process::id())).unwrap();
+        git(&ws, &["init", "-q"]);
+        std::fs::write(ws.join(".gitignore"), "ignored\n").unwrap();
+
+        let wt = Worktree::create(&ws).unwrap();
+        for file in [":(glob)note", "ignored"] {
+            std::fs::write(wt.path().join(file), "new\n").unwrap();
+        }
+        let (patch, warnings) = wt.diff().unwrap();
+
+        assert_eq!(files_in(&patch), [":(glob)note"]);
+        assert!(warnings.is_empty(), "{warnings:?}");
+        drop(wt);
+        std::fs::remove_dir_all(ws).unwrap();
+    }
+
+    /// An ignored file may hold a secret, so no answer means no new file.
+    #[test]
+    fn new_files_are_left_out_with_a_warning_when_git_gives_no_answer() {
+        let ws = reserve_root(&std::env::temp_dir(), u64::from(std::process::id())).unwrap();
+        git(&ws, &["init", "-q"]);
+        std::fs::write(ws.join("old.txt"), "old\n").unwrap();
+
+        let wt = Worktree::create(&ws).unwrap();
+        std::fs::write(wt.path().join("old.txt"), "changed\n").unwrap();
+        std::fs::write(wt.path().join("new.txt"), "new\n").unwrap();
+        std::fs::remove_dir_all(ws.join(".git")).unwrap();
+        let (patch, warnings) = wt.diff().unwrap();
+
+        assert_eq!(files_in(&patch), ["old.txt"]);
+        assert!(warnings[0].starts_with("1 new file(s)"), "{warnings:?}");
+        drop(wt);
+        std::fs::remove_dir_all(ws).unwrap();
     }
 
     /// More ignored paths than fit into the pipes between the two processes.
