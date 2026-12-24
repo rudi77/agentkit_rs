@@ -144,7 +144,15 @@ fn set_repl_mode(ctx: &ReplCtx, mode: agentkit::SessionMode) {
         agentkit::SessionMode::Auto => ctx.perms.lock().unwrap().alles = true,
         agentkit::SessionMode::Plan => {}
     }
-    if mode != agentkit::SessionMode::Plan && ctx.pending_plan.borrow_mut().take().is_some() {
+    if mode != agentkit::SessionMode::Plan {
+        drop_plan(ctx);
+    }
+}
+
+/// Drops a plan that waits for its decision, also when the conversation it
+/// belongs to goes: a later "1" must not execute it.
+fn drop_plan(ctx: &ReplCtx) {
+    if ctx.pending_plan.borrow_mut().take().is_some() {
         println!("{}Offener Plan verworfen.{}", ctx.pal.gray, ctx.pal.reset);
     }
 }
@@ -710,16 +718,20 @@ fn handle_slash(cmd: &str, agent: &mut Agent, ctx: &ReplCtx) -> bool {
         }
         // Über den Agenten, nicht direkt auf `memory`: mit verwaltetem Kontext
         // sähe das Modell sonst weiter den ganzen Verlauf.
-        "reset" => match agent.reset_conversation() {
-            Ok(()) => {
-                println!("{}✓ Unterhaltung zurückgesetzt.{}", pal.green, pal.reset);
-                // The next start takes the history from the file.
-                if let Some(path) = ctx.session {
-                    save_session(agent, path);
+        "reset" => {
+            // Also when it fails: the history can be gone by then.
+            drop_plan(ctx);
+            match agent.reset_conversation() {
+                Ok(()) => {
+                    println!("{}✓ Unterhaltung zurückgesetzt.{}", pal.green, pal.reset);
+                    // The next start takes the history from the file.
+                    if let Some(path) = ctx.session {
+                        save_session(agent, path);
+                    }
                 }
+                Err(e) => println!("{}Zurücksetzen unvollständig: {e}{}", pal.yellow, pal.reset),
             }
-            Err(e) => println!("{}Zurücksetzen unvollständig: {e}{}", pal.yellow, pal.reset),
-        },
+        }
         "plan" => println!("{}{}{}", pal.magenta, plan.render(), pal.reset),
         "mode" => handle_mode(&rest, ctx),
         "tools" => {
@@ -985,6 +997,7 @@ fn handle_rewind(head: &str, rest: &[&str], agent: &mut Agent, ctx: &ReplCtx) {
         }
         Rewind::Refused(line) => print_slash([line], pal),
         Rewind::Done(lines) => {
+            drop_plan(ctx);
             print_slash(lines, pal);
             if let Some(path) = ctx.session {
                 save_session(agent, path);
