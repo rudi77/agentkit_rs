@@ -1354,6 +1354,12 @@ fn build_policy(cfg: &ManagedContextConfig) -> Result<PolicyConfig, String> {
     if let Some(k) = policy.kinds.get_mut("tool_result") {
         k.ttl_turns = Some(TOOL_RESULT_TTL);
     }
+    // The spec evicts user messages after 40 turns. A turn is one model call, so
+    // in a long run that was the task itself, without a summary. Now they leave
+    // only through the Major GC, which summarizes them.
+    if let Some(k) = policy.kinds.get_mut("user_msg") {
+        k.ttl_turns = None;
+    }
     policy.compaction.model = cfg
         .compaction_model_label
         .clone()

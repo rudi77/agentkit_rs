@@ -1697,6 +1697,11 @@ der Rust-Port aus [`../ctxman_rs`](../ctxman_rs) das Kontext-Management
   externalisierbar, große Ergebnisse wandern weiter in den Blob Store und bleiben
   als Ref-Hinweis erreichbar, statt ganz zu verschwinden. Über `--ctx-policy`
   überschreibbar.
+- **User messages do not expire.** The ctxman spec evicts them after 40 turns.
+  A turn is one model call, so a run with more calls than that lost its own task,
+  without a summary. In agentkit they leave only through the Major GC, which
+  summarizes them. A session resumed from a snapshot keeps the policy it started
+  with. Can be changed with `--ctx-policy`.
 - **TTL evictions in batches.** Between Soft and half way to Hard, agentkit
   does not evict each expired result on the turn it expires. It waits until
   the oldest expired segment is 4 turns past its TTL and then evicts all
