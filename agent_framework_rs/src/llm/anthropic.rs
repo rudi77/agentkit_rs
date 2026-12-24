@@ -204,7 +204,12 @@ impl Llm for AnthropicLlm {
     }
 
     fn cache_identity(&self) -> Option<String> {
-        self.max_tokens.map(|n| json!([self.url, n]).to_string())
+        match (&self.effort, self.max_tokens) {
+            (None, None) => None,
+            // As before the effort was part of it: old cache entries stay valid.
+            (None, Some(n)) => Some(json!([self.url, n]).to_string()),
+            (Some(effort), n) => Some(json!([self.url, n, effort]).to_string()),
+        }
     }
 
     fn rate_limit_key(&self) -> Option<String> {
@@ -847,6 +852,28 @@ mod tests {
         assert_eq!(llm.body(&[], None, true)["max_tokens"], 512);
         assert_eq!(llm.body(&[], None, false)["max_tokens"], 512);
         assert!(llm.cache_identity().is_some());
+    }
+
+    /// Another effort gives another answer (issue #585).
+    #[test]
+    fn the_cache_identity_covers_the_effort() {
+        let id = |effort: Option<&str>, max_tokens| {
+            let mut llm = AnthropicLlm::new("k", "m");
+            if let Some(effort) = effort {
+                llm = llm.with_effort(effort);
+            }
+            llm.max_tokens = max_tokens;
+            llm.cache_identity()
+        };
+        let all = [
+            id(None, None),
+            id(None, Some(512)),
+            id(Some("low"), None),
+            id(Some("high"), None),
+            id(Some("high"), Some(512)),
+        ];
+        let distinct: std::collections::HashSet<_> = all.iter().collect();
+        assert_eq!(distinct.len(), all.len(), "{all:?}");
     }
 
     fn feed(state: &mut StreamState, events: &[Value]) -> Vec<Result<Option<Chunk>, String>> {
