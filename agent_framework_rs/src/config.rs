@@ -28,6 +28,7 @@
 //! [`add_allow_entry`] pflegt diese
 //! Liste programmatisch (z. B. aus der `[d]auerhaft`-Antwort der Shell-Rückfrage).
 
+use std::io::Write;
 use std::path::PathBuf;
 
 use serde_json::Value;
@@ -414,7 +415,21 @@ pub fn init_user_config() -> Result<(PathBuf, bool), String> {
     if let Some(dir) = path.parent() {
         std::fs::create_dir_all(dir).map_err(|e| format!("{}: {e}", dir.display()))?;
     }
-    std::fs::write(&path, CONFIG_TEMPLATE).map_err(|e| format!("{}: {e}", path.display()))?;
+    // The user enters the API key there: other local users must not read it.
+    let mut options = private_options();
+    options.write(true);
+    let file = match options.clone().create_new(true).open(&path) {
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {
+            // Another process was faster, or it is a link to a missing file.
+            if path.exists() {
+                return Ok((path, false));
+            }
+            options.create(true).open(&path)
+        }
+        file => file,
+    };
+    file.and_then(|mut file| file.write_all(CONFIG_TEMPLATE.as_bytes()))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
     Ok((path, true))
 }
 
@@ -545,7 +560,7 @@ pub(crate) fn private_options() -> std::fs::OpenOptions {
 /// existing session or configuration data if the write is interrupted.
 pub(crate) fn write_atomic(path: &std::path::Path, content: &str) -> std::io::Result<()> {
     use std::fs::{self, OpenOptions};
-    use std::io::{ErrorKind, Write};
+    use std::io::ErrorKind;
     use std::sync::atomic::{AtomicU64, Ordering};
 
     static NEXT_TEMP: AtomicU64 = AtomicU64::new(0);
