@@ -122,6 +122,11 @@ pub(super) fn load_schema(args: &Args) -> Result<Option<serde_json::Value>, Stri
         .map_err(|e| format!("--schema {path}: kein gültiges JSON: {e}"))
 }
 
+/// Does the run load an earlier conversation and extend it?
+fn continues_history(args: &Args) -> bool {
+    args.session.is_some() || args.ctx.is_some()
+}
+
 fn prepare_pipe(args: &Args) -> Result<PipeSetup, String> {
     let schema = load_schema(args)?;
     if let Some(s) = &schema {
@@ -146,6 +151,11 @@ fn prepare_pipe(args: &Args) -> Result<PipeSetup, String> {
     }
     if args.cache.is_some() && !images.is_empty() {
         eprintln!("[INFO] Skipping --cache for image prompts.");
+    } else if args.cache.is_some() && continues_history(args) {
+        eprintln!(
+            "[INFO] Skipping --cache for a run with --session or --ctx: the answer depends on \
+             the history."
+        );
     } else if args.cache.is_some() && !args.tools_none() {
         eprintln!(
             "[INFO] --cache mit Werkzeugen: der Cache kennt nur den Auftrag, nicht den \
@@ -364,8 +374,9 @@ fn run_job(args: &Args, pal: Pal, task: &str, env: &JobEnv) -> JobResult {
         };
 
         // Cache: erst jetzt steht das Modell fest — es gehört zum Schlüssel.
-        // The text cache key cannot distinguish different image payloads.
-        if attempt == 1 && env.pipe.images.is_empty() {
+        // The key does not know the image payloads or the history of a session.
+        // A hit would not extend the session either.
+        if attempt == 1 && env.pipe.images.is_empty() && !continues_history(args) {
             if let Some(dir) = args.cache.as_deref() {
                 let identity = agentkit::Llm::cache_identity(&*built.model);
                 let key =
@@ -703,6 +714,11 @@ pub(super) fn run_each(
         .map(|l| l.trim_end_matches('\r'))
         .filter(|l| !l.trim().is_empty())
         .collect();
+    let mut args = args.clone();
+    if args.session.take().is_some() {
+        eprintln!("[WARN] --session wirkt nicht mit --each — jeder Auftrag beginnt frisch.");
+    }
+    let args = &args;
     let pipe = match prepare_pipe(args) {
         Ok(p) => p,
         Err(e) => {
@@ -710,11 +726,6 @@ pub(super) fn run_each(
             return ExitCode::ContextError;
         }
     };
-    let mut args = args.clone();
-    if args.session.take().is_some() {
-        eprintln!("[WARN] --session wirkt nicht mit --each — jeder Auftrag beginnt frisch.");
-    }
-    let args = &args;
     let hub = build_mcp_hub(args, false);
     let budget = TokenBudget::new(args.token_limit);
     // EIN Stop-Knopf für alle: Ctrl-C, `--timeout` und das Token-Limit
