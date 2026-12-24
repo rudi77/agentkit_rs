@@ -277,3 +277,51 @@ fn a_wrong_permission_timeout_is_refused() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// The `env` section of `config.json` is read by the agent as well.
+#[test]
+fn a_token_from_the_user_configuration_does_not_reach_the_agent() {
+    let config = json!({"env": {"AGENTKIT_TELEGRAM_TOKEN": TOKEN}});
+    let dir = loopback::setup("gateway_config_env", &config.to_string());
+    let telegram = Telegram::start();
+    let command = if cfg!(windows) {
+        "echo \"token=[$env:AGENTKIT_TELEGRAM_TOKEN]\""
+    } else {
+        "echo \"token=[$AGENTKIT_TELEGRAM_TOKEN]\""
+    };
+    let call = json!({"tool_calls": [{"index": 0, "id": "c1", "function":
+        {"name": "run_shell", "arguments": json!({"command": command}).to_string()}}]});
+    let (model, requests) = loopback::serve(vec![
+        (200, loopback::sse(call, None)),
+        (200, loopback::sse(json!({"content": "finished"}), None)),
+    ]);
+    let config = json!({"telegram": {"api": telegram.api, "users": [ME],
+        "chats": {ME.to_string(): dir.join("ws")}}});
+    std::fs::write(dir.join("home/gateway.json"), config.to_string()).unwrap();
+    let mut gateway = loopback::command(
+        &dir,
+        Some(&model),
+        &["gateway", "--provider", "openai", "--no-mcp", "--no-graph"],
+    );
+    let _gateway = Gateway(
+        gateway
+            .stderr(std::process::Stdio::inherit())
+            .spawn()
+            .unwrap(),
+    );
+
+    let task = json!({"update_id": 1, "message": {"from": {"id": ME}, "chat": {"id": ME},
+        "text": "do it"}});
+    telegram.updates.send(task).unwrap();
+    telegram.wait("sendMessage", "Shell: ");
+    for (update, id) in (2..).zip(1..=6) {
+        let click = json!({"update_id": update, "callback_query": {"id": "q",
+            "from": {"id": ME}, "message": {"message_id": id, "chat": {"id": ME}}, "data": "0"}});
+        telegram.updates.send(click).unwrap();
+    }
+    telegram.wait("sendMessage", "finished");
+    let requests = requests.join().unwrap();
+    assert!(requests[1].contains("token=[]"), "{}", requests[1]);
+    drop(_gateway);
+    std::fs::remove_dir_all(&dir).ok();
+}

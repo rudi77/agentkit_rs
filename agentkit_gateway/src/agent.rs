@@ -79,8 +79,10 @@ impl AgentCommand {
             .current_dir(workspace)
             .stdin(Stdio::piped())
             .stdout(Stdio::piped());
+        // Empty instead of removed: the agent reads its own configuration, which
+        // sets only variables that are missing.
         for name in &self.hidden_env {
-            command.env_remove(name);
+            command.env(name, "");
         }
         let mut child = command
             .spawn()
