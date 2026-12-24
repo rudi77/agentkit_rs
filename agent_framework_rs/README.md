@@ -363,7 +363,7 @@ sonst:
   `/permissions` zeigt die Liste (Config-Einträge markiert mit `(config.json)`),
   `/permissions reset` leert die Sitzungsregeln. Eine Kette (`;`, `&&`, `||`, `|`, `&`,
   Zeilenumbruch) läuft nur ohne Rückfrage, wenn JEDER Teilbefehl freigegeben ist, ein
-  Befehl mit Kommandosubstitution (`$(…)`, Backticks, `<(…)`) nie — dieselbe Regel gilt
+  Befehl mit Kommandosubstitution (`$(…)`, Backticks, `<(…)`) oder (außer unter Windows) escapetem Operator (`\;`) nie — dieselbe Regel gilt
   in CLI, TUI, ACP und für `allow:` in `AGENTS.md` (`ohne_rueckfrage` in `src/config.rs`).
   Ein Blanko-„alles erlauben" bleibt
   bewusst `-y` und wird nicht gespeichert — nur einzelne Programme lassen sich dauerhaft
