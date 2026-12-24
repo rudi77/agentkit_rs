@@ -658,6 +658,14 @@ impl ManagedContext {
             budget_tokens,
             ..ManagedContextConfig::new(PathBuf::new())
         };
+        Self::ephemeral_with(cfg, llm)
+    }
+
+    /// [`ManagedContext::ephemeral`] with a policy overlay or a separate
+    /// compaction model. Nothing is written, so `state_dir` and `facts_path`
+    /// have no effect.
+    pub fn ephemeral_with(cfg: ManagedContextConfig, llm: Arc<dyn Llm>) -> Result<Self, String> {
+        let llm = cfg.compaction_llm.clone().unwrap_or(llm);
         let policy = build_policy(&cfg)?;
         let tokenizer = policy.tokenizer.clone();
         let tokenizer_name = tokenizer.clone();
@@ -1749,6 +1757,41 @@ mod tests {
         assert!(first.len() <= crate::memory::TRUNCATE_LIMIT);
         args["offset"] = json!(prefix.len());
         assert_eq!(tools.call("expand_context_ref", args).unwrap(), "💡end");
+    }
+
+    /// The options of a context with a state directory work without one, too.
+    #[test]
+    fn an_ephemeral_context_uses_the_policy_and_the_compaction_model() {
+        let (llm, small) = (
+            Arc::new(FakeLlm::new(vec![])),
+            Arc::new(FakeLlm::new(vec![])),
+        );
+        let config = |overlay: Value| ManagedContextConfig {
+            budget_tokens: 1_000,
+            policy_overlay: Some(overlay),
+            compaction_llm: Some(small.clone()),
+            ..ManagedContextConfig::new(PathBuf::new())
+        };
+        let overlay = json!({"tokenizer": "heuristic", "watermarks": {"soft": 0.3}});
+        let ctx = ManagedContext::ephemeral_with(config(overlay), llm.clone()).unwrap();
+        assert_eq!(
+            ctx.session
+                .lock()
+                .unwrap()
+                .session()
+                .policy()
+                .watermarks
+                .soft,
+            0.3
+        );
+        for i in 0..6 {
+            ctx.add_user(&format!("message {i}: {}", "z".repeat(800)));
+        }
+        let _ = ctx.messages();
+        assert!(small.complete_calls() > 0);
+        assert_eq!(llm.complete_calls(), 0);
+        let unknown = config(json!({"watermark": 1}));
+        assert!(ManagedContext::ephemeral_with(unknown, llm).is_err());
     }
 
     /// The agent appends the result. External text must not come back a second

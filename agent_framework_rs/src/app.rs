@@ -1140,19 +1140,7 @@ pub fn attach_managed_context(
         resumed: ctx.resumed(),
         tokenizer: ctx.tokenizer().to_string(),
     };
-    let system = agent
-        .memory
-        .messages
-        .iter()
-        .find(|m| m["role"] == "system")
-        .and_then(|m| m["content"].as_str())
-        .map(str::to_string);
-    if let Some(sys) = system {
-        let _ = ctx.set_system(&sys);
-    }
-    ctx.register_tool(&mut agent.tools);
-    ctx.register_tool(mcp_base);
-    agent.context = Some(ctx);
+    attach(agent, mcp_base, ctx);
     Ok(info)
 }
 
@@ -1167,7 +1155,27 @@ pub fn attach_ephemeral_context(
     budget_tokens: u32,
     llm: Arc<dyn Llm>,
 ) -> Result<(), String> {
-    let ctx = crate::ManagedContext::ephemeral(budget_tokens, llm)?;
+    let mut cfg = crate::ManagedContextConfig::new("");
+    cfg.budget_tokens = budget_tokens;
+    attach_ephemeral_context_with(agent, mcp_base, cfg, llm)
+}
+
+/// [`attach_ephemeral_context`] with the options of
+/// [`crate::ManagedContext::ephemeral_with`].
+#[cfg(feature = "ctxman")]
+pub fn attach_ephemeral_context_with(
+    agent: &mut Agent,
+    mcp_base: &mut ToolRegistry,
+    cfg: crate::ManagedContextConfig,
+    llm: Arc<dyn Llm>,
+) -> Result<(), String> {
+    let ctx = crate::ManagedContext::ephemeral_with(cfg, llm)?;
+    attach(agent, mcp_base, ctx);
+    Ok(())
+}
+
+#[cfg(feature = "ctxman")]
+fn attach(agent: &mut Agent, mcp_base: &mut ToolRegistry, ctx: crate::ManagedContext) {
     let system = agent
         .memory
         .messages
@@ -1181,7 +1189,6 @@ pub fn attach_ephemeral_context(
     ctx.register_tool(&mut agent.tools);
     ctx.register_tool(mcp_base);
     agent.context = Some(ctx);
-    Ok(())
 }
 
 /// Baut das separate Compaction-LLM (`--ctx-compaction-model NAME`) aus derselben
