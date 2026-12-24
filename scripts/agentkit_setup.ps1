@@ -92,6 +92,7 @@ if ($NoTui) {
 
 $BinDir = Join-Path $InstallDir 'bin'
 $ExePath = Join-Path $BinDir 'agentkit.exe'
+$ExamplesDir = Join-Path $InstallDir 'examples'
 
 # Messages stay ASCII: Windows PowerShell 5.1 reads a script without BOM in the
 # ANSI code page, so any non-ASCII character can break parsing.
@@ -132,19 +133,47 @@ function Remove-FromUserPath($dir) {
 }
 
 # ---------------------------------------------------------------- Uninstall
+# -InstallDir may be a directory that holds other programs too, so only our own
+# files go: the executable and the unpacked examples. A directory goes when that
+# leaves it empty.
+
+# The release archive puts its tag into examples\VERSION and has carried
+# examples\win_triage since the first archive. Any other directory of that name
+# belongs to someone else.
+function Test-OurExamples {
+    $file = Join-Path $ExamplesDir 'VERSION'
+    if (-not (Test-Path -LiteralPath $file -PathType Leaf)) { return $false }
+    if (-not (Test-Path -LiteralPath (Join-Path $ExamplesDir 'win_triage') -PathType Container)) { return $false }
+    return "$(Get-Content -LiteralPath $file -TotalCount 1)" -match '^v\d+\.\d+\.\d+'
+}
+
+function Remove-IfEmpty($dir) {
+    if (-not (Test-Path -LiteralPath $dir -PathType Container)) { return }
+    if (@(Get-ChildItem -LiteralPath $dir -Force).Count -eq 0) { Remove-Item -LiteralPath $dir -Force }
+}
+
 if ($Uninstall) {
     Write-Info "Uninstalling agentkit ..."
-    Remove-FromUserPath $BinDir
-    if (Test-Path $InstallDir) {
+    $ours = @($ExePath | Where-Object { Test-Path -LiteralPath $_ -PathType Leaf })
+    if (Test-OurExamples) { $ours += $ExamplesDir }
+    if ($ours.Count -eq 0) { Write-Warn2 "Not installed: $InstallDir" }
+    foreach ($path in $ours) {
         try {
-            Remove-Item -Recurse -Force $InstallDir
-            Write-Ok "Removed: $InstallDir"
+            Remove-Item -LiteralPath $path -Recurse -Force
+            Write-Ok "Removed: $path"
         } catch {
-            Write-Warn2 "Could not delete $InstallDir (is agentkit still running?): $($_.Exception.Message)"
+            Write-Warn2 "Could not delete $path (is agentkit still running?): $($_.Exception.Message)"
         }
-    } else {
-        Write-Warn2 "Not installed: $InstallDir"
     }
+    Remove-IfEmpty $BinDir
+    # With other programs in it, the entry may be older than agentkit.
+    if (Test-Path -LiteralPath $BinDir) {
+        if ((Get-UserPathEntries) -contains $BinDir) { Write-Warn2 "PATH entry kept, the directory still exists: $BinDir" }
+    } else {
+        Remove-FromUserPath $BinDir
+    }
+    Remove-IfEmpty $InstallDir
+    if (Test-Path -LiteralPath $InstallDir) { Write-Warn2 "Kept, not empty: $InstallDir" }
     $cfg = Join-Path $env:USERPROFILE '.agentkit'
     if (Test-Path $cfg) { Write-Warn2 "Configuration kept: $cfg (delete it yourself if needed)" }
     Write-Ok 'Done.'
@@ -282,7 +311,11 @@ if ($FromSource) { Install-FromSource } else { Install-FromRelease }
 # ----------------------------------------------------------------- Examples
 # Since v0.13.0 the release carries `agentkit-examples.zip`; it is unpacked into
 # <InstallDir>\examples (the VERSION file in the archive names the release).
-if ($WithExamples) {
+if ($WithExamples -and (Test-Path -LiteralPath $ExamplesDir) -and -not (Test-OurExamples)) {
+    # Unpacking would mix our files with theirs, and -Uninstall removes the
+    # whole directory.
+    Write-Warn2 "Examples skipped: $ExamplesDir exists and is not from agentkit."
+} elseif ($WithExamples) {
     $zipUrl = Get-AssetUrl 'agentkit-examples.zip'
     $zipTmp = Join-Path ([IO.Path]::GetTempPath()) "agentkit-examples-$([guid]::NewGuid()).zip"
     Write-Info "Downloading examples ($Version) ..."
@@ -290,7 +323,7 @@ if ($WithExamples) {
         Invoke-WebRequest -Uri $zipUrl -OutFile $zipTmp -UseBasicParsing
         Confirm-AssetChecksum $zipTmp 'agentkit-examples.zip'
         Expand-Archive -Path $zipTmp -DestinationPath $InstallDir -Force
-        Write-Ok "Examples installed: $(Join-Path $InstallDir 'examples')"
+        Write-Ok "Examples installed: $ExamplesDir"
     } catch {
         Write-Warn2 "Examples skipped ($zipUrl): $($_.Exception.Message) - the asset exists from v0.13.0 on."
     } finally {

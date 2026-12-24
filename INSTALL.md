@@ -58,7 +58,7 @@ $s = 'https://github.com/rudi77/agentkit_rs/releases/latest/download/agentkit_se
 | `-NoPath` | leave PATH untouched |
 | `-NoCompletions` | do not append PowerShell completions to `$PROFILE` |
 | `-FromSource` | build locally with `cargo` instead of downloading (respects `-NoTui`) |
-| `-Uninstall` | remove executable + PATH entry (the configuration stays) |
+| `-Uninstall` | remove executable, examples and PATH entry (the configuration and other files in `<InstallDir>` stay, and so does the PATH entry if other files are left in `bin`); with the same `-InstallDir` as for the installation |
 
 > Exactly one thing is changed permanently: the **user PATH variable**, which is what
 > "add to PATH" means on Windows. No admin, no installer, no uninstall entries;
