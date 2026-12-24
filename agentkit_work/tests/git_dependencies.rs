@@ -887,3 +887,96 @@ fn a_tag_named_like_an_item_branch_does_not_stand_in_for_it() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+// ------------------------------------------------ Merge rejected by a hook
+
+/// A `pre-merge-commit` hook that rejects every merge commit.
+fn reject_merges(repo: &Path) {
+    let hook = repo.join(".git/hooks/pre-merge-commit");
+    std::fs::create_dir_all(hook.parent().unwrap()).unwrap();
+    std::fs::write(&hook, "#!/bin/sh\necho 'no merges here' >&2\nexit 1\n").unwrap();
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        std::fs::set_permissions(&hook, std::fs::Permissions::from_mode(0o755)).unwrap();
+    }
+}
+
+fn merge_head(repo: &Path) -> PathBuf {
+    repo.join(".git/MERGE_HEAD")
+}
+
+#[test]
+fn an_integration_merge_rejected_by_a_hook_is_undone() {
+    let (dir, base) = git_repo("hook_integration");
+    reject_merges(&dir);
+    let store = Arc::new(WorkStore::in_memory());
+    setup(&store, &base);
+    add(&store, "W-1", &[]);
+
+    let executor = PerItem::new(vec![("W-1", vec![write("a.txt", "a")])]);
+
+    assert_eq!(run(&store, &executor, &dir), CompletionReason::Blocked);
+    assert_eq!(integration_status(&store), WorkItemStatus::Failed);
+    assert!(!merge_head(&dir).exists(), "the merge is still open");
+    assert!(!dir.join("a.txt").exists());
+    assert!(agentkit_work::git::is_clean(&dir.to_string_lossy()).unwrap());
+    assert_eq!(git(&dir, &["rev-parse", "HEAD"]), base);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// A merge that was open before is someone else's work: it stays open.
+#[test]
+fn a_failed_merge_leaves_a_merge_that_was_open_before() {
+    let (dir, _) = git_repo("open_merge");
+    let commit = |file: &str| {
+        std::fs::write(dir.join(file), file).unwrap();
+        agentkit_work::git::commit_all(&dir.to_string_lossy(), file)
+            .unwrap()
+            .unwrap();
+    };
+    for branch in ["one", "two"] {
+        git(&dir, &["checkout", "-q", "-b", branch, "main"]);
+        commit(branch);
+    }
+    git(&dir, &["checkout", "-q", "main"]);
+    // Git wants an identity even for a merge it does not commit.
+    let mut merge = vec!["-c", "user.name=t", "-c", "user.email=t@example.com"];
+    merge.extend(["merge", "--no-ff", "--no-commit", "one"]);
+    git(&dir, &merge);
+    assert!(merge_head(&dir).exists());
+
+    let result = agentkit_work::git::merge(&dir.to_string_lossy(), "two", "two");
+
+    assert!(result.is_err(), "{result:?}");
+    assert!(merge_head(&dir).exists(), "the open merge was aborted");
+    assert!(dir.join("one").exists());
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// The conflicts of an open merge are not conflicts of the next one: a caller
+/// would abort the open merge because of them.
+#[test]
+fn an_open_merge_with_conflicts_is_not_reported_as_a_new_conflict() {
+    let (dir, _) = git_repo("open_conflict");
+    let workspace = dir.to_string_lossy().to_string();
+    for branch in ["one", "two"] {
+        git(&dir, &["checkout", "-q", "-b", branch, "main"]);
+        std::fs::write(dir.join("same.txt"), branch).unwrap();
+        agentkit_work::git::commit_all(&workspace, branch)
+            .unwrap()
+            .unwrap();
+    }
+    git(&dir, &["branch", "three", "main"]);
+    let merge = |branch: &str| agentkit_work::git::merge(&workspace, branch, branch);
+    assert_eq!(
+        merge("one").unwrap(),
+        agentkit_work::git::MergeOutcome::Conflict
+    );
+
+    let result = merge("three");
+
+    assert!(result.is_err(), "{result:?}");
+    assert!(merge_head(&dir).exists(), "the open merge was aborted");
+    std::fs::remove_dir_all(&dir).ok();
+}
