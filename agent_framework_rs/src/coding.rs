@@ -528,13 +528,15 @@ impl Guardrails {
 ///
 /// Ein `&` in einer Umleitung (`2>&1`, `&>datei`) trennt NICHT: sonst zerfiele
 /// `cargo test 2>&1` in `cargo test 2>` und einen „Befehl" `1`, und keine
-/// Freigabe-Regel passte je auf die übliche Art, Tests aufzurufen.
+/// Freigabe-Regel passte je auf die übliche Art, Tests aufzurufen. An escaped
+/// `>` or `<` is no redirection, so the `&` after it does separate.
 pub(crate) fn segmente(command: &str) -> Vec<String> {
     let zeichen: Vec<char> = command.chars().collect();
     let mut teile = vec![String::new()];
     for (i, c) in zeichen.iter().enumerate() {
-        let umleitung = *c == '&'
-            && ((i > 0 && matches!(zeichen[i - 1], '>' | '<')) || zeichen.get(i + 1) == Some(&'>'));
+        let after_arrow =
+            i > 0 && matches!(zeichen[i - 1], '>' | '<') && !is_escaped(&zeichen, i - 1);
+        let umleitung = *c == '&' && (after_arrow || zeichen.get(i + 1) == Some(&'>'));
         if matches!(c, ';' | '\n' | '&' | '|') && !umleitung {
             teile.push(String::new());
         } else if let Some(teil) = teile.last_mut() {
@@ -548,6 +550,16 @@ pub(crate) fn segmente(command: &str) -> Vec<String> {
         .collect()
 }
 
+/// An odd number of backslashes stands in front of `chars[i]`. Not on Windows:
+/// for PowerShell a backslash is part of a path (`dir C:\; …`).
+fn is_escaped(chars: &[char], i: usize) -> bool {
+    if cfg!(windows) {
+        return false;
+    }
+    let backslashes = chars[..i].iter().rev().take_while(|c| **c == '\\');
+    backslashes.count() % 2 == 1
+}
+
 /// Die Teilbefehle, an denen eine AUTOMATISCHE Freigabe hängt — `None`, wenn
 /// der Befehl gar nicht automatisch laufen darf.
 ///
@@ -557,9 +569,14 @@ pub(crate) fn segmente(command: &str) -> Vec<String> {
 /// (`$(…)`, Backticks, `<(…)`, `>(…)`) führt Befehle aus, die in keinem
 /// Segment als erstes Wort stehen. Die Textprüfung löst kein Quoting auf; im
 /// Zweifel (auch bei `'$(…)'` in Anführungszeichen) wird deshalb gefragt statt
-/// freigegeben.
+/// freigegeben. The same goes for an escaped operator such as `\;`.
 pub(crate) fn freigabe_segmente(command: &str) -> Option<Vec<String>> {
     if ["$(", "`", "<(", ">("].iter().any(|m| command.contains(m)) {
+        return None;
+    }
+    let chars: Vec<char> = command.chars().collect();
+    let operator = |c: char| matches!(c, ';' | '&' | '|' | '<' | '>' | '\n');
+    if (0..chars.len()).any(|i| operator(chars[i]) && is_escaped(&chars, i)) {
         return None;
     }
     Some(segmente(command)).filter(|teile| !teile.is_empty())
@@ -4725,6 +4742,42 @@ mod tests {
             crate::config::shell_programme("cd x && cargo build 2>&1 | tail -5; cargo fmt"),
             vec!["cd", "cargo", "tail"]
         );
+    }
+
+    /// An escaped arrow is plain text for the shell, so what follows the `&` is
+    /// a command of its own.
+    #[cfg(not(windows))]
+    #[test]
+    fn an_escaped_operator_is_never_allowed_without_a_question() {
+        let allowed = |cmd: &str| crate::config::ohne_rueckfrage(cmd, |p| p == "echo");
+        for command in [
+            r"echo a \>& touch b",
+            r"echo a \<& touch b",
+            r"echo a \\\>& touch b",
+            r"echo a \; echo b",
+            "echo a \\\necho b",
+        ] {
+            assert!(!allowed(command), "{command}");
+        }
+        assert!(allowed(r"echo a \\ 2>&1"));
+        assert!(allowed(r"echo C:\dir\file >& log.txt"));
+
+        let guard = Guardrails {
+            deny: vec!["touch".to_string()],
+            allow: vec!["echo".to_string()],
+        };
+        assert_eq!(guard.verbietet(r"echo a \>& touch b"), Some("touch"));
+        assert!(!guard.erlaubt(r"echo a \>& touch b"));
+        assert_eq!(guard.verbietet(r"echo a \\>& touch"), None);
+    }
+
+    /// PowerShell knows no escaping with a backslash.
+    #[cfg(windows)]
+    #[test]
+    fn a_backslash_before_an_operator_is_a_path_on_windows() {
+        let allowed = |cmd: &str| crate::config::ohne_rueckfrage(cmd, |p| p == "dir");
+        assert!(allowed(r"dir C:\; dir D:\"));
+        assert!(!allowed(r"dir C:\; del D:\"));
     }
 
     /// Dieselbe Regel für die Leitplanke `allow:` — vorher genügte EIN
