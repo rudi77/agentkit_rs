@@ -171,6 +171,14 @@ impl ContextSession {
         self.segment_mut(segment_id)?.unpin()
     }
 
+    /// Counts a segment as used in the current turn, so its TTL starts anew.
+    /// Fails for a static segment (I1) and for an unknown one.
+    pub fn mark_referenced(&mut self, segment_id: Ulid) -> Result<(), CtxmanError> {
+        self.ensure_active()?;
+        let turn = self.session.current_turn();
+        self.segment_mut(segment_id)?.mark_referenced(turn)
+    }
+
     /// Archiviert die Session (Spec §4.3): **terminale Promotion** über alle verbliebenen
     /// Working-Segmente, danach Status → archived und Versions-Increment.
     ///

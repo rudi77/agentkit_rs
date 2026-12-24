@@ -48,6 +48,14 @@ pub(super) enum Render {
 }
 
 impl Verlauf<'_> {
+    /// A new run starts; its task is the next user message.
+    pub(super) fn begin_run(&self) {
+        #[cfg(feature = "ctxman")]
+        if let Some(ctx) = self.context {
+            ctx.begin_run();
+        }
+    }
+
     /// Hängt eine User-Nachricht an (Auftrag oder Einwurf des Harness).
     pub(super) fn add_user(&mut self, text: &str) {
         self.memory.add_user(text);

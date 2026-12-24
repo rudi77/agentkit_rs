@@ -395,6 +395,9 @@ pub struct ManagedContext {
     /// The segments of carrier results still in the context, see
     /// [`ManagedContext::take_left_carriers`]. Lock the session first.
     carriers: Arc<Mutex<Vec<(ulid::Ulid, CarrierId)>>>,
+    /// The user messages of the current run, see [`ManagedContext::begin_run`].
+    /// Lock the session first.
+    run_messages: Arc<Mutex<Vec<ulid::Ulid>>>,
     /// Zusätzlicher Empfänger promoteter Fakten; geteilt mit der Senke.
     fact_listener: Arc<Mutex<Option<crate::FactListener>>>,
     /// Usage of the compaction and fact-extraction calls, until the agent
@@ -574,6 +577,7 @@ impl ManagedContext {
             resumed,
             abgeholt: Arc::default(),
             carriers: Arc::default(),
+            run_messages: Arc::default(),
             append_error: Arc::default(),
             tokenizer,
             fact_listener,
@@ -614,6 +618,7 @@ impl ManagedContext {
         };
         self.abgeholt.lock().unwrap().clear();
         self.carriers.lock().unwrap().clear();
+        self.run_messages.lock().unwrap().clear();
         if let Some(system) = system {
             self.set_system(&system)?;
         }
@@ -685,6 +690,7 @@ impl ManagedContext {
             tokenizer,
             abgeholt: Arc::default(),
             carriers: Arc::default(),
+            run_messages: Arc::default(),
             append_error: Arc::default(),
             mirrored: Arc::default(),
         })
@@ -743,12 +749,23 @@ impl ManagedContext {
         .map_err(|e| e.to_string())
     }
 
+    /// A new run starts: the user messages from now on do not expire until the
+    /// next run starts. Otherwise a run with more model calls than the TTL of a
+    /// `user_msg` (40) would lose its own task, without a summary. Those of
+    /// earlier runs expire like the answers to them, so that no finished task
+    /// stands there without its answer.
+    pub fn begin_run(&self) {
+        let _session = self.session.lock().unwrap();
+        self.run_messages.lock().unwrap().clear();
+    }
+
     /// Hängt die User-Nachricht (den Auftrag) an.
     pub fn add_user(&self, text: &str) {
-        append_fitted(
+        let message = append_fitted(
             self,
             vec![AppendRequest::inline("user_msg", Some(Role::User), text)],
         );
+        self.run_messages.lock().unwrap().extend(message);
     }
 
     /// Hängt die Assistant-Antwort an: Text als `assistant_msg`, jeden Tool-Call als
@@ -987,6 +1004,10 @@ impl ManagedContext {
         if let Some(error) = self.append_error.lock().unwrap().as_ref() {
             return Err(RenderError::Failed(error.clone()));
         }
+        // Fails only for a message a Major GC has summarized.
+        let mut messages = self.run_messages.lock().unwrap();
+        messages.retain(|id| s.mark_referenced(*id).is_ok());
+        drop(messages);
         let opts = |advance: bool| RenderOptions {
             provider: "openai".to_string(),
             scope: RenderScope::Path,
@@ -1353,12 +1374,6 @@ fn build_policy(cfg: &ManagedContextConfig) -> Result<PolicyConfig, String> {
     // Überschreibbar bleibt es über `--ctx-policy`.
     if let Some(k) = policy.kinds.get_mut("tool_result") {
         k.ttl_turns = Some(TOOL_RESULT_TTL);
-    }
-    // The spec evicts user messages after 40 turns. A turn is one model call, so
-    // in a long run that was the task itself, without a summary. Now they leave
-    // only through the Major GC, which summarizes them.
-    if let Some(k) = policy.kinds.get_mut("user_msg") {
-        k.ttl_turns = None;
     }
     policy.compaction.model = cfg
         .compaction_model_label
