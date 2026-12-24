@@ -752,6 +752,7 @@ pub(super) fn run_each(
     let n = records.len();
     let next = AtomicUsize::new(0);
     let fertig = Mutex::new(EachOutput {
+        write_failed: false,
         next: 0,
         lines: vec![None; n],
     });
@@ -762,7 +763,7 @@ pub(super) fn run_each(
         for _ in 0..workers {
             scope.spawn(|| loop {
                 let i = next.fetch_add(1, Ordering::SeqCst);
-                if i >= n {
+                if i >= n || fertig.lock().unwrap().write_failed {
                     break;
                 }
                 let record = records[i];
@@ -803,9 +804,15 @@ pub(super) fn run_each(
                 let mut f = fertig.lock().unwrap();
                 f.lines[i] = Some((r.code, line.to_string()));
                 // Alles ausgeben, was jetzt lückenlos fertig ist.
-                while let Some(Some((_, text))) = f.lines.get(f.next) {
+                while let Some(Some((_, text))) = f.lines.get(f.next).filter(|_| !f.write_failed) {
                     if let Err(e) = out_line(text) {
-                        eprintln!("[ERROR] Schreiben fehlgeschlagen: {e}");
+                        eprintln!(
+                            "[ERROR] Schreiben fehlgeschlagen: {e}. The remaining jobs are stopped."
+                        );
+                        // Each of them would pay for an answer that is lost.
+                        f.write_failed = true;
+                        cancel.store(true, Ordering::SeqCst);
+                        break;
                     }
                     f.next += 1;
                 }
@@ -824,6 +831,9 @@ pub(super) fn run_each(
             pal.reset
         );
     }
+    if f.write_failed {
+        return ExitCode::GeneralError;
+    }
     f.lines
         .into_iter()
         .flatten()
@@ -835,6 +845,8 @@ pub(super) fn run_each(
 /// Die JSONL-Ausgabe von `--each`: fertige Zeilen je Eingabe-Index und die
 /// nächste, die hinaus darf — so bleibt die Reihenfolge trotz Parallelität.
 struct EachOutput {
+    /// Nothing is written after a failed write, and no job starts.
+    write_failed: bool,
     next: usize,
     lines: Vec<Option<(ExitCode, String)>>,
 }
