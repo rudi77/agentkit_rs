@@ -1424,12 +1424,13 @@ mod openai {
             .then(|| CONTENT_FILTER_ERROR.to_string())
     }
 
-    /// Keep a specific overload code even if the outer type is generic.
-    /// The error prefix is part of the stream retry contract.
+    /// Keep a code the agent acts on even if the outer type is generic: an
+    /// overload or a request that is too big. The error prefix is part of the
+    /// stream retry contract.
     pub(super) fn error_in_stream(e: &Value) -> String {
         let code = e["code"].as_str();
         let kind = code
-            .filter(|c| overload_kind(c))
+            .filter(|c| overload_kind(c) || *c == "context_length_exceeded")
             .or(e["type"].as_str())
             .or(code);
         format!(

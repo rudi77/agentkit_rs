@@ -691,7 +691,8 @@ sonst:
   Ein HTTP-4xx außer 408/429 (falscher Key, unbekanntes Modell, zu großer Kontext) wird
   gar nicht wiederholt — er wäre beim nächsten Versuch derselbe; erkannt am `HTTP <code>`
   am Anfang des Fehlertexts (`agent::wiederholbar`, derselbe String-Vertrag).
-  The one exception is a context overflow (HTTP 400/413 naming `context_length_exceeded`,
+  The one exception is a context overflow (HTTP 400/413, or an error event in the stream
+  before the first text, naming `context_length_exceeded`,
   "maximum context length", "context window" or "prompt is too long";
   `agent::ist_kontext_ueberlauf`): the loop compacts the history once, ignoring the
   `COMPACT_PAUSE` and the budget check, and asks again. If the model still refuses, the
