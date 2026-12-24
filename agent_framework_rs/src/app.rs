@@ -50,6 +50,12 @@ const SHELL_HINT: &str = "\n\nrun_shell nutzt bash.";
 /// - The `web_fetch` opt-in: web access is the user's decision.
 /// - Variables through which the shell, the loader, an interpreter or git load
 ///   a program or library at start.
+/// - Variables that move the user-level configuration of git or of another tool
+///   a command may start: such a configuration can name programs, and the tools
+///   trust it more than the files of a project.
+///
+/// The list holds the known variables of common tools; it cannot be complete
+/// for every tool a command may start.
 ///
 /// The sandbox switches are refused by value, see [`parse_dotenv`].
 const DOTENV_GESPERRT: &[&str] = &[
@@ -80,11 +86,108 @@ const DOTENV_GESPERRT: &[&str] = &[
     "GIT_EXTERNAL_DIFF",
     "GIT_PAGER",
     "GIT_EXEC_PATH",
+    // Programs that git and other tools start by name, and more start options.
+    "GIT_ASKPASS",
+    "SSH_ASKPASS",
+    "GIT_EDITOR",
+    "GIT_SEQUENCE_EDITOR",
+    "GIT_PROXY_COMMAND",
+    "EDITOR",
+    "VISUAL",
+    "PAGER",
+    "BROWSER",
+    "DOTNET_STARTUP_HOOKS",
+    "JAVA_TOOL_OPTIONS",
+    "_JAVA_OPTIONS",
+    "JDK_JAVA_OPTIONS",
+    "GH_PAGER",
+    "GH_EDITOR",
+    "GH_BROWSER",
+    "MANPAGER",
+    "LESSOPEN",
+    "LESSCLOSE",
+    "NPM_CONFIG_SCRIPT_SHELL",
+    "GOFLAGS",
+    "RUSTC_WRAPPER",
+    "RUSTC_WORKSPACE_WRAPPER",
+    "CARGO_BUILD_RUSTC_WRAPPER",
+    "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+    // Home and per-user directories; the `XDG_*` ones are in the prefixes.
+    "HOMEDRIVE",
+    "HOMEPATH",
+    "APPDATA",
+    "LOCALAPPDATA",
+    "PROGRAMDATA",
+    "ALLUSERSPROFILE",
+    // Git: the repository's own configuration and the template of new ones.
+    "GIT_DIR",
+    "GIT_COMMON_DIR",
+    "GIT_TEMPLATE_DIR",
+    // Shells and command line tools.
+    "ZDOTDIR",
+    "PSMODULEPATH",
+    "RIPGREP_CONFIG_PATH",
+    "CURL_HOME",
+    "WGETRC",
+    "OPENSSL_CONF",
+    "GNUPGHOME",
+    "HGRCPATH",
+    "GH_CONFIG_DIR",
+    "GLAB_CONFIG_DIR",
+    "DIRENV_CONFIG",
+    "MISE_CONFIG_DIR",
+    "MISE_GLOBAL_CONFIG_FILE",
+    "ASDF_CONFIG_FILE",
+    "CLAUDE_CONFIG_DIR",
+    "CODEX_HOME",
+    // Languages and package managers.
+    "NPM_CONFIG_USERCONFIG",
+    "NPM_CONFIG_GLOBALCONFIG",
+    "NPM_CONFIG_PREFIX",
+    "YARN_RC_FILENAME",
+    "PIP_CONFIG_FILE",
+    "UV_CONFIG_FILE",
+    "POETRY_CONFIG_DIR",
+    "CONDARC",
+    "IPYTHONDIR",
+    "JUPYTER_CONFIG_DIR",
+    "CARGO_HOME",
+    "RUSTUP_HOME",
+    "GOENV",
+    "GRADLE_USER_HOME",
+    "MAVEN_USER_HOME",
+    "DOTNET_CLI_HOME",
+    "BUNDLE_USER_HOME",
+    "BUNDLE_USER_CONFIG",
+    "BUNDLE_APP_CONFIG",
+    "GEMRC",
+    "COMPOSER_HOME",
+    "PHPRC",
+    "PHP_INI_SCAN_DIR",
+    // Containers, clusters and cloud.
+    "DOCKER_CONFIG",
+    "BUILDX_CONFIG",
+    "CONTAINERS_CONF",
+    "KUBECONFIG",
+    "HELM_CONFIG_HOME",
+    "HELM_DATA_HOME",
+    "HELM_PLUGINS",
+    "AWS_CONFIG_FILE",
+    "AWS_SHARED_CREDENTIALS_FILE",
+    "AZURE_CONFIG_DIR",
+    "CLOUDSDK_CONFIG",
+    "TF_CLI_CONFIG_FILE",
+    "PULUMI_HOME",
+    "ANSIBLE_CONFIG",
 ];
 
 /// Präfixe mit derselben Wirkung: der macOS-Loader (`DYLD_INSERT_LIBRARIES` …)
 /// und git-Konfiguration aus der Umgebung (`GIT_CONFIG_COUNT`/`_KEY_n`/`_GLOBAL`).
-const DOTENV_GESPERRTE_PRAEFIXE: &[&str] = &["DYLD_", "GIT_CONFIG"];
+/// `XDG_` holds the base directories for configuration, data and caches,
+/// `BASH_FUNC_` functions that bash defines at start, and `GIT_TRACE` files that
+/// git writes to, also from the tools that run without approval.
+const DOTENV_GESPERRTE_PRAEFIXE: &[&str] =
+    &["DYLD_", "GIT_CONFIG", "GIT_TRACE", "XDG_", "BASH_FUNC_"];
 
 fn dotenv_gesperrt(name: &str) -> bool {
     // Windows unterscheidet bei Variablennamen keine Groß-/Kleinschreibung.
@@ -1658,6 +1761,149 @@ mod tests {
                 "PATH"
             ]
         );
+    }
+
+    /// A project's `.env` cannot name a program that a tool starts, define a
+    /// shell function or let git write a trace file.
+    #[test]
+    fn dotenv_cannot_name_a_program() {
+        for name in [
+            "GIT_ASKPASS",
+            "SSH_ASKPASS",
+            "GIT_EDITOR",
+            "GIT_SEQUENCE_EDITOR",
+            "GIT_PROXY_COMMAND",
+            "EDITOR",
+            "VISUAL",
+            "PAGER",
+            "BROWSER",
+            "DOTNET_STARTUP_HOOKS",
+            "JAVA_TOOL_OPTIONS",
+            "_JAVA_OPTIONS",
+            "JDK_JAVA_OPTIONS",
+            "GH_PAGER",
+            "GH_EDITOR",
+            "GH_BROWSER",
+            "MANPAGER",
+            "LESSOPEN",
+            "LESSCLOSE",
+            "NPM_CONFIG_SCRIPT_SHELL",
+            "GOFLAGS",
+            "RUSTC_WRAPPER",
+            "RUSTC_WORKSPACE_WRAPPER",
+            "CARGO_BUILD_RUSTC_WRAPPER",
+            "CARGO_BUILD_RUSTC_WORKSPACE_WRAPPER",
+            "BASH_FUNC_ls%%",
+            "GIT_TRACE",
+            "GIT_TRACE2_EVENT",
+        ] {
+            let (set, refused) = parse_dotenv(&format!("{name}=tool\n"));
+            assert!(set.is_empty(), "{name}");
+            assert_eq!(refused, [name]);
+        }
+    }
+
+    /// A project's `.env` cannot move the user-level configuration of git or
+    /// of another tool, in either case of the name.
+    #[test]
+    fn dotenv_cannot_move_a_configuration_directory() {
+        for name in [
+            "XDG_CONFIG_HOME",
+            "XDG_CONFIG_DIRS",
+            "XDG_DATA_HOME",
+            "XDG_DATA_DIRS",
+            "XDG_STATE_HOME",
+            "XDG_CACHE_HOME",
+            "XDG_RUNTIME_DIR",
+            "HOMEDRIVE",
+            "HOMEPATH",
+            "APPDATA",
+            "LOCALAPPDATA",
+            "PROGRAMDATA",
+            "ALLUSERSPROFILE",
+            "GIT_DIR",
+            "GIT_COMMON_DIR",
+            "GIT_TEMPLATE_DIR",
+            "ZDOTDIR",
+            "PSMODULEPATH",
+            "RIPGREP_CONFIG_PATH",
+            "CURL_HOME",
+            "WGETRC",
+            "OPENSSL_CONF",
+            "GNUPGHOME",
+            "HGRCPATH",
+            "GH_CONFIG_DIR",
+            "GLAB_CONFIG_DIR",
+            "DIRENV_CONFIG",
+            "MISE_CONFIG_DIR",
+            "MISE_GLOBAL_CONFIG_FILE",
+            "ASDF_CONFIG_FILE",
+            "CLAUDE_CONFIG_DIR",
+            "CODEX_HOME",
+            "NPM_CONFIG_USERCONFIG",
+            "NPM_CONFIG_GLOBALCONFIG",
+            "NPM_CONFIG_PREFIX",
+            "YARN_RC_FILENAME",
+            "PIP_CONFIG_FILE",
+            "UV_CONFIG_FILE",
+            "POETRY_CONFIG_DIR",
+            "CONDARC",
+            "IPYTHONDIR",
+            "JUPYTER_CONFIG_DIR",
+            "CARGO_HOME",
+            "RUSTUP_HOME",
+            "GOENV",
+            "GRADLE_USER_HOME",
+            "MAVEN_USER_HOME",
+            "DOTNET_CLI_HOME",
+            "BUNDLE_USER_HOME",
+            "BUNDLE_USER_CONFIG",
+            "BUNDLE_APP_CONFIG",
+            "GEMRC",
+            "COMPOSER_HOME",
+            "PHPRC",
+            "PHP_INI_SCAN_DIR",
+            "DOCKER_CONFIG",
+            "BUILDX_CONFIG",
+            "CONTAINERS_CONF",
+            "KUBECONFIG",
+            "HELM_CONFIG_HOME",
+            "HELM_DATA_HOME",
+            "HELM_PLUGINS",
+            "AWS_CONFIG_FILE",
+            "AWS_SHARED_CREDENTIALS_FILE",
+            "AZURE_CONFIG_DIR",
+            "CLOUDSDK_CONFIG",
+            "TF_CLI_CONFIG_FILE",
+            "PULUMI_HOME",
+            "ANSIBLE_CONFIG",
+        ] {
+            for name in [name.to_string(), name.to_lowercase()] {
+                let (set, refused) = parse_dotenv(&format!("{name}=dir\n"));
+                assert!(set.is_empty(), "{name}");
+                assert_eq!(refused, [name]);
+            }
+        }
+    }
+
+    /// Settings of the same tools that move no configuration stay allowed.
+    #[test]
+    fn dotenv_still_sets_other_variables_of_the_same_tools() {
+        for name in [
+            "GIT_AUTHOR_NAME",
+            "NPM_CONFIG_REGISTRY",
+            "PIP_INDEX_URL",
+            "CARGO_TARGET_DIR",
+            "GOPROXY",
+            "DOCKER_HOST",
+            "COMPOSE_FILE",
+            "AWS_PROFILE",
+            "APP_HOME",
+        ] {
+            let (set, refused) = parse_dotenv(&format!("{name}=value\n"));
+            assert_eq!(set, [(name.to_string(), "value".to_string())]);
+            assert!(refused.is_empty(), "{name}");
+        }
     }
 
     /// A project's `.env` cannot keep MCP servers from starting.

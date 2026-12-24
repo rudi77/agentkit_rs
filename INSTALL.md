@@ -444,7 +444,8 @@ echte Umgebungsvariable  >  .env im Arbeitsverzeichnis  >  ~/.agentkit/config.js
 This keeps a project `.env` (for example with another deployment) in effect without
 touching the global configuration. A `.env` does not set variables that start programs or
 switch off prompts (`AGENTKIT_HOOKS`, `AGENTKIT_ALLOW`, `AGENTKIT_HOME`, `PATH`,
-`LD_PRELOAD`, …), nor `AGENTKIT_WEB_FETCH` (web access is the user's decision, not the
+`LD_PRELOAD`, …) or move the user configuration of Git or another tool (`XDG_*`, `APPDATA`,
+`DOCKER_CONFIG`, `KUBECONFIG`, …), nor `AGENTKIT_WEB_FETCH` (web access is the user's decision, not the
 project's), and it can switch the shell sandbox on but not off (`AGENTKIT_SANDBOX`,
 `AGENTKIT_SANDBOX_NO_TCP`); and if the `.env` sets only an endpoint without a key, the key comes from
 `config.json` only for `localhost`. A commented template is in

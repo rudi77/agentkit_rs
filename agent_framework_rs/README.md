@@ -290,7 +290,8 @@ sonst:
   gesetzt ist — echte Umgebung > `.env` > User-Config. Die `.env` gehört zum Projekt und
   darf deshalb zweierlei nicht (`load_dotenv` in `src/app.rs`): Variablen setzen, die
   Programme starten oder Rückfragen abschalten (`AGENTKIT_HOOKS`/`_ALLOW`/`_HOME`, `PATH`,
-  `LD_PRELOAD`, `BASH_ENV`, … — sie werden mit Hinweis übersprungen; likewise a value that
+  `LD_PRELOAD`, `BASH_ENV`, … — sie werden mit Hinweis übersprungen; likewise variables that
+  move the user configuration of Git or another tool, e.g. `XDG_CONFIG_HOME`, and a value that
   switches `AGENTKIT_SANDBOX` or `AGENTKIT_SANDBOX_NO_TCP` off), und dem Key aus der
   User-Config einen fremden Endpunkt unterschieben (kommt nur der Endpunkt aus der `.env`,
   wird der Config-Key nur für `localhost` ergänzt).
@@ -566,7 +567,8 @@ sonst:
   refused). Because they run without asking, the repository's own configuration cannot
   choose a program Git starts, no remote is contacted (an object only a remote has is an
   error), and Git changes no content in the repository. `GIT_CONFIG`, `GIT_CONFIG_GLOBAL` and
-  `GIT_CONFIG_SYSTEM` are ignored. With `--sandbox` they have the same
+  `GIT_CONFIG_SYSTEM` are ignored, and so is `XDG_CONFIG_HOME` (Windows: also `APPDATA`) if it
+  is relative or leads into the workspace. With `--sandbox` they have the same
   write limit as `run_shell`. Consequences: content filters defined in the repository's
   configuration are off, those in the user's stay on; changes inside a submodule show only
   with `dir` set to it; a file whose timestamp alone changed may appear in `git_diff`
@@ -1184,7 +1186,9 @@ Zwei Ausnahmen bei der `.env`, weil sie zum Projekt gehört (auch zu einem fremd
 geklonten): Variablen, die Programme starten oder Rückfragen abschalten
 (`AGENTKIT_HOOKS`, `AGENTKIT_ALLOW`, `AGENTKIT_HOME`, `PATH`, `LD_PRELOAD`, `BASH_ENV`, …),
 werden von dort nicht übernommen — agentkit nennt sie beim Start; setze sie als echte
-Umgebungsvariable (Hooks auch per `--hooks`). A `.env` can switch the shell sandbox on
+Umgebungsvariable (Hooks auch per `--hooks`). The same holds for variables that move the user
+configuration of Git or another tool (`XDG_*`, `APPDATA`, `DOCKER_CONFIG`, `KUBECONFIG`,
+`CARGO_HOME`, …). A `.env` can switch the shell sandbox on
 (`AGENTKIT_SANDBOX=1`, `AGENTKIT_SANDBOX_NO_TCP=1`) but not off. Und steht in der `.env` nur ein Endpunkt
 (`OPENAI_BASE_URL` & Co.) ohne Key, ergänzt agentkit den Key aus der `config.json` nur für
 `localhost` — sonst den Key mit in die `.env` schreiben oder exportieren. Alle anderen
