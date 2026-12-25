@@ -4,7 +4,8 @@
 //! Bewusst **keine** vollständige JSON-Schema-Implementierung und keine neue
 //! Abhängigkeit: geprüft wird die Teilmenge, die Extraktions-Schemas
 //! tatsächlich benutzen — `type`, `enum`, `const`, `properties`, `required`,
-//! `additionalProperties`, `items`, `minItems`/`maxItems`,
+//! `patternProperties`, `additionalProperties`, `items`, `prefixItems`,
+//! `minItems`/`maxItems`,
 //! `minLength`/`maxLength`, `minimum`/`maximum`, `anyOf`/`oneOf`/`allOf` und
 //! lokale `$ref` (`#/$defs/…`, `#/definitions/…`). Unbekannte Schlüsselwörter
 //! (z. B. `pattern`, `format`) werden ignoriert, nicht abgelehnt — eine
@@ -75,6 +76,16 @@ fn check(root: &Value, schema: &Value, value: &Value, path: &str, errors: &mut V
     match value {
         Value::Object(map) => {
             let props = s.get("properties").and_then(Value::as_object);
+            // `None` for a pattern that `regex` does not know, such as one with a
+            // lookahead: whether it covers a key stays open.
+            let patterns: Vec<_> = s
+                .get("patternProperties")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .map(|(pattern, sub)| (regex::Regex::new(pattern).ok(), sub))
+                .collect();
+            let unknown = patterns.iter().any(|(pattern, _)| pattern.is_none());
             for key in s
                 .get("required")
                 .and_then(Value::as_array)
@@ -88,9 +99,23 @@ fn check(root: &Value, schema: &Value, value: &Value, path: &str, errors: &mut V
             }
             for (key, v) in map {
                 let child = format!("{path}.{key}");
-                match props.and_then(|p| p.get(key)) {
-                    Some(sub) => check(root, sub, v, &child, errors),
-                    None => match s.get("additionalProperties") {
+                let own = props.and_then(|p| p.get(key));
+                let matching = patterns.iter().filter(|(pattern, _)| {
+                    let hit = pattern.as_ref().map(|p| p.is_match(key));
+                    hit.unwrap_or(false)
+                });
+                let subs: Vec<_> = own
+                    .into_iter()
+                    .chain(matching.map(|(_, sub)| *sub))
+                    .collect();
+                match subs.is_empty() {
+                    false => {
+                        for sub in subs {
+                            check(root, sub, v, &child, errors);
+                        }
+                    }
+                    true if unknown => {}
+                    true => match s.get("additionalProperties") {
                         Some(Value::Bool(false)) => {
                             errors.push(format!("{path}: Feld '{key}' ist nicht vorgesehen"))
                         }
@@ -111,8 +136,11 @@ fn check(root: &Value, schema: &Value, value: &Value, path: &str, errors: &mut V
                     errors.push(format!("{path}: höchstens {n} Einträge erlaubt"));
                 }
             }
-            if let Some(item_schema) = s.get("items") {
-                for (i, v) in items.iter().enumerate() {
+            // `items` applies to what follows the entries of `prefixItems`.
+            let prefix = s.get("prefixItems").and_then(Value::as_array);
+            for (i, v) in items.iter().enumerate() {
+                let own = prefix.and_then(|p| p.get(i));
+                if let Some(item_schema) = own.or(s.get("items")) {
                     check(root, item_schema, v, &format!("{path}[{i}]"), errors);
                 }
             }
@@ -350,5 +378,29 @@ mod tests {
         assert!(!native_compatible(&offen));
         let optional = json!({"type": "object", "properties": {"a": {"type": "string"}}, "required": [], "additionalProperties": false});
         assert!(!native_compatible(&optional));
+    }
+
+    #[test]
+    fn pattern_properties_and_prefix_items_limit_what_the_other_keyword_covers() {
+        let object = json!({"type": "object", "properties": {"a": {"type": "string"}},
+            "patternProperties": {"^x-": {}}, "additionalProperties": false});
+        assert!(validate(&object, &json!({"x-a": 1, "a": "b"})).is_ok());
+        assert!(validate(&object, &json!({"a": 1})).is_err());
+        assert!(validate(&object, &json!({"b": 1})).is_err());
+        let numbers =
+            json!({"patternProperties": {"^x-": {"type": "number"}, "1$": {"minimum": 5}}});
+        assert!(validate(&numbers, &json!({"x-a": "b"})).is_err());
+        assert!(validate(&numbers, &json!({"x-1": 4})).is_err());
+        assert!(validate(&numbers, &json!({"x-1": 5, "b": "c"})).is_ok());
+        // Not a pattern of `regex`: no error on a guess.
+        let ahead = json!({"patternProperties": {"^(?!y)": {}}, "additionalProperties": false});
+        assert!(validate(&ahead, &json!({"b": 1})).is_ok());
+
+        let array = json!({"type": "array", "items": false,
+            "prefixItems": [{"type": "string"}, {"type": "number"}]});
+        assert!(validate(&array, &json!(["a", 1])).is_ok());
+        assert!(validate(&array, &json!(["a"])).is_ok());
+        assert!(validate(&array, &json!([1, 1])).is_err());
+        assert!(validate(&array, &json!(["a", 1, 2])).is_err());
     }
 }
