@@ -250,12 +250,23 @@ impl WorkingCopies {
         report["files"] = listed(&changed);
         report["file_count"] = json!(changed.len());
 
+        // A file that became a directory, or the reverse, is a deletion and an
+        // addition: what the same change deletes does not block it.
+        let mut deleted = BTreeSet::new();
+        for file in &changed {
+            if find(&copy.repo.top, file)
+                .map_err(|e| e.to_string())?
+                .is_none_or(|meta| meta.is_dir())
+            {
+                deleted.insert(file.clone());
+            }
+        }
         // All or nothing: every file is checked before the first is written.
         let mut steps = Vec::new();
         let mut conflicts = Vec::new();
         for file in &changed {
-            match self.step(copy, file) {
-                Ok(step) => steps.extend(step.map(|_| file)),
+            match self.step(copy, file, &deleted) {
+                Ok(step) => steps.extend(step.map(|step| (file, matches!(step, Step::Delete)))),
                 Err(reason) => conflicts.push(format!("{}: {reason}", file.display())),
             }
         }
@@ -263,9 +274,12 @@ impl WorkingCopies {
             conflicts.truncate(LISTED_FILES);
             return Err(conflicts.join("; "));
         }
-        for (done, file) in steps.iter().enumerate() {
-            // Checked again: the user may have saved the file just now.
-            let written = self.step(copy, file).and_then(|step| match step {
+        steps.sort_by_key(|(_, delete)| !delete);
+        for (done, (file, _)) in steps.iter().enumerate() {
+            // Checked again: the user may have saved the file just now. The
+            // deletions come first, so nothing is left to overlook here.
+            let step = self.step(copy, file, &BTreeSet::new());
+            let written = step.and_then(|step| match step {
                 Some(step) => self.write(copy, file, &step).map_err(|e| e.to_string()),
                 None => Ok(()),
             });
@@ -296,6 +310,13 @@ impl WorkingCopies {
         // without its files, so all of them are the member's.
         let mut all = BTreeSet::new();
         for file in files {
+            // A tracked file that became a directory: Git lists what is in it,
+            // without the ignored files.
+            let was = find(&self.start(), &file).map_err(|e| e.to_string())?;
+            let is = find(&copy.repo.top, &file).map_err(|e| e.to_string())?;
+            if was.is_some_and(|m| !m.is_dir()) && is.is_some_and(|m| m.is_dir()) {
+                continue;
+            }
             walk(&copy.repo.top, file, &mut all).map_err(|e| e.to_string())?;
         }
         let mut left_out: Vec<PathBuf> = aside.into_iter().map(|(git, _)| git).collect();
@@ -342,8 +363,14 @@ impl WorkingCopies {
     }
 
     /// What to do with a changed file, `None` if the workspace has the same
-    /// change already. An error is a conflict.
-    fn step(&self, copy: &Copy, file: &Path) -> Result<Option<Step>, String> {
+    /// change already. An error is a conflict. `deleted`: files that will be
+    /// gone from the workspace before this one is written.
+    fn step(
+        &self,
+        copy: &Copy,
+        file: &Path,
+        deleted: &BTreeSet<PathBuf>,
+    ) -> Result<Option<Step>, String> {
         if !file.starts_with(&self.repo.prefix) {
             return Err("lies outside the workspace".into());
         }
@@ -354,6 +381,7 @@ impl WorkingCopies {
         // A link on the way would lead the write somewhere else.
         for dir in file.ancestors().skip(1) {
             match self.repo.top.join(dir).symlink_metadata() {
+                Ok(meta) if meta.is_file() && deleted.contains(dir) => {}
                 Ok(meta) if !meta.is_dir() => {
                     return Err(format!("'{}' is not a directory", dir.display()))
                 }
@@ -365,16 +393,28 @@ impl WorkingCopies {
         let kind = |path: &Path| path.symlink_metadata().ok().map(|m| m.file_type());
         let new = find(&copy.repo.top, file).map_err(|e| e.to_string())?;
         if kind(&theirs).is_some_and(|k| k.is_dir()) {
+            let writes = new.is_some_and(|meta| !meta.is_dir());
+            if writes && emptied(&self.repo.top, file, deleted).map_err(|e| e.to_string())? {
+                return Ok(Some(Step::Take));
+            }
+            // Somebody else replaced the file by a directory too, or this change
+            // only deletes it: the file is gone already.
+            if !writes && kind(&start).is_some_and(|k| !k.is_dir()) {
+                return Ok(None);
+            }
             return Err("is a directory in the workspace".into());
         }
         let equal = |a: &Path, b: &Path| same(a, b, file).map_err(|e| e.to_string());
         if equal(&self.repo.top, &copy.repo.top)? {
             return Ok(None);
         }
-        if equal(&self.repo.top, &self.start())? {
+        // The directory that was here is gone from the workspace: free for a file.
+        let freed = kind(&theirs).is_none() && kind(&start).is_some_and(|k| k.is_dir());
+        if freed || equal(&self.repo.top, &self.start())? {
             return Ok(Some(match new.map(|m| m.file_type()) {
                 Some(k) if k.is_file() || k.is_symlink() => Step::Take,
                 None => Step::Delete,
+                Some(k) if k.is_dir() && kind(&theirs).is_some_and(|k| k.is_file()) => Step::Delete,
                 Some(_) => return Err("is no longer a file".into()),
             }));
         }
@@ -495,6 +535,27 @@ fn find(top: &Path, file: &Path) -> io::Result<Option<fs::Metadata>> {
         };
     }
     Ok(found)
+}
+
+/// Will the directory `dir` be gone once the files in `deleted` are? Each
+/// deletion takes the directories with it that it leaves empty; one that is
+/// empty already, or that holds anything else, stays.
+fn emptied(top: &Path, dir: &Path, deleted: &BTreeSet<PathBuf>) -> io::Result<bool> {
+    let mut any = false;
+    for entry in fs::read_dir(top.join(dir))? {
+        let entry = entry?;
+        let path = dir.join(entry.file_name());
+        let gone = if entry.file_type()?.is_dir() {
+            emptied(top, &path, deleted)?
+        } else {
+            deleted.contains(&path)
+        };
+        if !gone {
+            return Ok(false);
+        }
+        any = true;
+    }
+    Ok(any)
 }
 
 /// Adds `path` or, if it is a directory, the files below it without `.git`.
@@ -975,5 +1036,68 @@ mod tests {
         let report = copies.merge();
         assert_eq!(report[1]["status"], "merged", "{report}");
         assert!(repo.read("a.txt") == format!("X\n{middle}Y\n"));
+    }
+
+    /// #658: a file that became a directory, and the reverse.
+    #[test]
+    fn a_file_and_a_directory_can_replace_each_other() {
+        let repo = Repo::new("kinds");
+        let copies = repo.copies("");
+        let dir = copies.coding("x/1").unwrap().workspace().to_path_buf();
+        fs::remove_dir_all(dir.join("sub")).unwrap();
+        write(&copies, "x/1", "sub", "a file\n");
+        let dir = copies.coding("y").unwrap().workspace().to_path_buf();
+        fs::remove_file(dir.join("a.txt")).unwrap();
+        fs::create_dir_all(dir.join("a.txt/deep")).unwrap();
+        write(&copies, "y", "a.txt/deep/new", "new\n");
+        let report = copies.merge();
+        assert_eq!(report[0]["status"], "merged", "{report}");
+        assert_eq!(report[1]["status"], "merged", "{report}");
+        assert_eq!(repo.read("sub"), "a file\n");
+        assert_eq!(repo.read("a.txt/deep/new"), "new\n");
+    }
+
+    /// Both members turn the same file into a directory; one has a log in it.
+    #[test]
+    fn two_members_can_replace_a_file_by_a_directory() {
+        let repo = Repo::new("kinds_twice");
+        repo.write(".gitignore", "*.log\n");
+        let copies = repo.copies("");
+        for (id, file) in [("x/1", "a.txt/one"), ("y", "a.txt/two")] {
+            let dir = copies.coding(id).unwrap().workspace().to_path_buf();
+            fs::remove_file(dir.join("a.txt")).unwrap();
+            fs::create_dir(dir.join("a.txt")).unwrap();
+            write(&copies, id, file, "new\n");
+        }
+        write(&copies, "y", "a.txt/run.log", "ignored\n");
+        let report = copies.merge();
+        assert_eq!(report[0]["status"], "merged", "{report}");
+        assert_eq!(report[1]["status"], "merged", "{report}");
+        assert_eq!(repo.read("a.txt/one"), "new\n");
+        assert_eq!(repo.read("a.txt/two"), "new\n");
+        assert!(!repo.0.join("a.txt/run.log").exists());
+    }
+
+    /// Something in the directory that the member did not delete, because it
+    /// never saw it: nothing is lost and nothing half done.
+    #[test]
+    fn a_directory_with_other_files_is_not_replaced_by_a_file() {
+        let repo = Repo::new("kinds_kept");
+        repo.write(".gitignore", "*.log\n");
+        repo.write("sub/run.log", "ignored\n");
+        let copies = repo.copies("");
+        let dir = copies.coding("y").unwrap().workspace().to_path_buf();
+        fs::remove_dir_all(dir.join("sub")).unwrap();
+        write(&copies, "y", "sub", "a file\n");
+        let report = copies.merge();
+        assert_eq!(report[1]["status"], "not_merged", "{report}");
+        let reason = report[1]["reason"].as_str().unwrap();
+        assert!(
+            reason.contains("is a directory in the workspace"),
+            "{reason}"
+        );
+        assert_eq!(repo.read("sub/b.txt"), "two\n");
+        assert_eq!(repo.read("sub/run.log"), "ignored\n");
+        fs::remove_dir_all(&copies.base).unwrap();
     }
 }
