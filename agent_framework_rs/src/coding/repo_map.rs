@@ -113,7 +113,7 @@ impl CodingTools {
         let root = self.safe_read(args.path.as_deref().unwrap_or("."))?;
         let single = root.is_file();
         if !single && !root.is_dir() {
-            return Ok("ERROR: Expected an existing file or directory.".into());
+            return Ok(super::NO_SUCH_PATH.into());
         }
         let base = if single {
             root.parent().unwrap_or(&root)
