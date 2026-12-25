@@ -2346,3 +2346,114 @@ fn dry_run_laesst_die_peer_werkzeuge_frei() {
 
     std::fs::remove_dir_all(&ws).ok();
 }
+
+// ------------------------------------------- What members know about each other
+
+/// `swarm_peers` names what the neighbours do: their own description, else that
+/// of their role, else only the ID (issue #561).
+#[test]
+fn peers_come_with_their_descriptions() {
+    let ws = workspace("descriptions");
+    let members = PerAgentLlm::new(vec![(
+        "a",
+        vec![
+            vec![Chunk::tool(0, "p1", "swarm_peers", "{}")],
+            vec![Chunk::text("ok")],
+        ],
+    )]);
+    let run = RunHandle::new();
+    let mut cfg = config(members, &ws);
+    cfg.run = run.clone();
+    cfg.roles = vec![AgentRole {
+        name: "critic".to_string(),
+        description: "Takes proposals apart.".to_string(),
+        system: "PRIVATE PROMPT".to_string(),
+        tools: None,
+        strategy: Strategy::Plain,
+    }];
+    let mut tools = ToolRegistry::new();
+    add_swarm_tool(&mut tools, cfg);
+    let spec = json!({
+        "auftrag": "Look around.",
+        "max_laufzeit_s": 2,
+        "verbindungen": [["a", "b"], ["a", "c"], ["a", "d"], ["a", "e"], ["b", "far"]],
+        "agenten": [
+            {"id": "a"},
+            {"id": "b", "rolle": "critic", "beschreibung": format!("Checks\n  invoices {}", "x".repeat(500))},
+            {"id": "c", "rolle": "critic", "beschreibung": " "},
+            {"id": "d", "system": "PRIVATE PROMPT"},
+            {"id": "e"},
+            {"id": "far", "beschreibung": "Not a neighbour of a."}
+        ]
+    });
+    let llm = Arc::new(FakeLlm::new(vec![
+        vec![Chunk::tool(0, "s1", "swarm", &spec.to_string())],
+        vec![Chunk::text("done")],
+    ]));
+    let mut agent = Agent::builder(llm)
+        .tools(tools)
+        .strategy(Strategy::Plain)
+        .run_handle(run)
+        .build();
+    let bus = EventBus::new();
+    let rx = bus.subscribe();
+    agent.run_on_bus("Go.", &bus, 0, None, "");
+    let events: Vec<_> = rx.try_iter().collect();
+
+    let seen: Value = serde_json::from_str(&tool_result_of(&events, "a", "swarm_peers")).unwrap();
+    assert_eq!(seen["peers"], json!(["b", "c", "d", "e"]));
+    let texts = seen["descriptions"].as_object().unwrap();
+    assert_eq!(texts.keys().collect::<Vec<_>>(), ["b", "c"], "{seen}");
+    assert_eq!(texts["c"], "Takes proposals apart.");
+    let own = texts["b"].as_str().unwrap();
+    assert!(
+        own.starts_with("Checks invoices x") && own.ends_with("x…"),
+        "{own}"
+    );
+    assert_eq!(own.chars().count(), agentkit_swarm::MAX_DESCRIPTION_CHARS);
+    std::fs::remove_dir_all(&ws).ok();
+}
+
+/// A longer result would be cut in the middle and be no JSON any more.
+#[test]
+fn many_descriptions_still_fit_into_one_result() {
+    let tool = |peers: usize| {
+        let answers = vec![
+            vec![Chunk::tool(0, "p1", "swarm_peers", "{}")],
+            vec![Chunk::text("ok")],
+        ];
+        let asking = Agent::builder(Arc::new(FakeLlm::new(answers))).build();
+        let mut swarm = agentkit_swarm::SwarmBuilder::new("s").agent("a", asking);
+        let ids: Vec<String> = (0..peers).map(|n| format!("member-{n:03}")).collect();
+        for id in &ids {
+            let quiet = Agent::builder(Arc::new(FakeLlm::new(vec![]))).build();
+            let text = "x".repeat(160);
+            swarm = swarm.agent(id, quiet).describe(id, &text);
+            swarm = swarm.connect_bidirectional("a", id);
+        }
+        let bus = EventBus::new();
+        let rx = bus.subscribe();
+        let swarm = swarm.agent_bus(bus).max_runtime(Duration::from_secs(2));
+        let handle = swarm.build().unwrap().start().unwrap();
+        handle.send_initial("a", "Go.").unwrap();
+        handle.join();
+        let events: Vec<_> = rx.try_iter().collect();
+        tool_result_of(&events, "a", "swarm_peers")
+    };
+    let few: Value = serde_json::from_str(&tool(2)).unwrap();
+    assert_eq!(few["descriptions"]["member-001"], "x".repeat(160));
+    let many: Value = serde_json::from_str(&tool(100)).unwrap();
+    assert_eq!(many["descriptions"].as_object().unwrap().len(), 100);
+}
+
+/// A description for a member that does not exist is a mistake in the code.
+#[test]
+fn a_description_needs_its_member() {
+    let agent = || Agent::builder(Arc::new(FakeLlm::new(vec![]))).build();
+    let swarm = || agentkit_swarm::SwarmBuilder::new("s").agent("a", agent());
+    assert!(swarm().describe("a", "Does it.").build().is_ok());
+    assert!(matches!(
+        swarm().describe("b", "Does it.").build().err(),
+        Some(agentkit_swarm::SwarmError::UnknownAgent(id)) if id == "b"
+    ));
+}

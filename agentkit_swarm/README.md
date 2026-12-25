@@ -68,7 +68,7 @@ The agent sees the swarm only through its tools; the `AgentActorRef`s are inside
 
 | Tool | Zweck |
 |---|---|
-| `swarm_peers` | Erreichbare Nachbarn auflisten |
+| `swarm_peers` | List the neighbours: `{"peers": ["architect", "tester"], "descriptions": {"tester": "Checks …"}}`. A member without a description is only in `peers`; without any there is no `descriptions`. Set one with `SwarmBuilder::describe(id, text)` or `agenten[].beschreibung`; it is cut to one line of 160 characters, or less with very many neighbours. The system prompt of a member is never shown |
 | `swarm_send` | Nachricht an einen Nachbarn (`to`, `content`, `kind?`, `correlation_id?`) |
 | `swarm_reply` | Dem Absender der gerade bearbeiteten Nachricht antworten |
 | `swarm_broadcast` | Nachricht an alle Nachbarn (jede Zustellung zählt gegen das Limit) |
@@ -171,6 +171,7 @@ Was das Modell schreibt (Tool-Argumente, gekürzt):
 | `agenten[].system` / `.rolle` | eigener System-Prompt oder Name einer vordefinierten Rolle (`--agents DIR`); eigener Prompt gewinnt |
 | `agenten[].tools` | `read_only` (**Default**), `alle` oder Komma-Liste — dieselbe Schreibweise wie im Rollen-Markdown |
 | `agenten[].charakter` | Urteilsstil NEBEN der Rolle: was ein Mitglied gewichtet, wie hartnäckig es nachbohrt, wann ihm etwas reicht. Steht am Ende des Prompts, direkt nach der Rolle. Bewusst als eigene Achse: in einem Freitextfeld beschrieb das Modell praktisch immer nur die Rolle. Der Belegmaßstab bleibt für alle gleich — der Charakter ändert die Gewichtung, nicht die Sorgfalt |
+| `agenten[].beschreibung` | one line that the neighbours see in `swarm_peers`; default: the description of the `rolle` |
 | `agenten[].strategie`, `.skills` | Strategie (Default `react`) bzw. Skills-Werkzeuge dazugeben |
 | `agenten[].aufgabe` | this member's own part of the task; without it every member of a `baum` does the whole task |
 | `topologie` / `verbindungen` | the shape, see the next table — or explicit pairs, which win over `mesh`, `kette` and `stern`; `baum` and `pool` have fixed connections |

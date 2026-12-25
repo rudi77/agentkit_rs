@@ -171,6 +171,9 @@ pub(crate) struct AgentSpec {
     /// Urteilsstil dieses Mitglieds — siehe [`charakter_block`].
     #[serde(default)]
     pub charakter: Option<String>,
+    /// What the neighbours read about this member in `swarm_peers`.
+    #[serde(default)]
+    pub beschreibung: Option<String>,
     /// This member's part of the task, in its prompt.
     #[serde(default)]
     pub aufgabe: Option<String>,
@@ -254,6 +257,7 @@ pub(crate) fn schema() -> Value {
                         "strategie": {"type": "string", "enum": ["react", "plan", "plain"], "description": "Strategie dieses Mitglieds (Default: react)."},
                         "charakter": {"type": "string", "description": "Urteilsstil dieses Mitglieds, UNABHÄNGIG von seiner Rolle: was es gewichtet, wie hartnäckig es nachbohrt, wann ihm etwas reicht. Gib den Mitgliedern DEUTLICH VERSCHIEDENE Charaktere — etwa vorsichtig-risikoscheu vs. pragmatisch, detailversessen vs. Überblick, fordernd-widersprechend vs. konsensorientiert, kurzfristig lauffähig vs. langfristig wartbar. Gleichartige Charaktere heben sich gegenseitig auf: der Sinn ist Reibung, nicht Schmuck. Der Belegmaßstab bleibt für alle gleich — der Charakter ändert die Gewichtung, nicht die Sorgfalt."},
                         "aufgabe": {"type": "string", "description": "This member's own part of 'auftrag'. Always set it in a 'baum': without it every member does the whole task."},
+                        "beschreibung": {"type": "string", "description": "One line for the neighbours: what this member does, e.g. 'Checks invoices for VAT errors'. Default: the description of its 'rolle'. Set it if the ID does not say it."},
                         "skills": {"type": "boolean", "description": "Skills-Werkzeuge dazugeben (nur wirksam, wenn das Frontend Skills konfiguriert hat)."}
                     },
                     "required": ["id"]

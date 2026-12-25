@@ -19,7 +19,7 @@ use crate::message::{
     now_ms, AgentCommand, AgentId, DeliveryResult, MessageKind, Recipient, SwarmMessage,
 };
 use agentkit::{Agent, Cancel, EventBus};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 use std::sync::mpsc::{channel, Receiver, RecvTimeoutError, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -34,6 +34,8 @@ pub(crate) struct SwarmToolContext {
     pub swarm_id: String,
     /// Nur die von der Topologie erlaubten Peers (Capability-Prinzip).
     pub peers: PeerDirectory,
+    /// What the peers do, for those that have a description.
+    pub descriptions: BTreeMap<AgentId, String>,
     /// Direktkanal zum CompletionActor — steht in keiner PeerDirectory,
     /// Agenten erreichen ihn ausschließlich über `swarm_propose`/`swarm_vote`.
     pub completion_tx: SyncSender<SwarmMessage>,

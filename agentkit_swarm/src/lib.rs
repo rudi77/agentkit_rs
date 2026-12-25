@@ -79,6 +79,8 @@ pub use member::{build_member_tools, MemberTools};
 pub use message::{
     AgentCommand, AgentId, DeliveryResult, MessageKind, Recipient, SwarmMessage, RUNTIME_SENDER,
 };
-pub use runtime::{Swarm, SwarmBuilder, SwarmHandle, DEFAULT_MAX_HOPS, DEFAULT_MAX_MESSAGES};
+pub use runtime::{
+    Swarm, SwarmBuilder, SwarmHandle, DEFAULT_MAX_HOPS, DEFAULT_MAX_MESSAGES, MAX_DESCRIPTION_CHARS,
+};
 pub use spec::{SwarmLimits, SwarmPreset, HARD_MAX_DEPTH};
 pub use topology::Topology;

@@ -14,9 +14,11 @@ use crate::board::{Board, BoardEntry, EntryKind};
 use crate::completion::CompletionPolicy;
 use crate::directory::sorted_peer_ids;
 use crate::message::{DeliveryResult, MessageKind, Recipient};
+use crate::runtime::{shortened, MAX_DESCRIPTION_CHARS};
 use agentkit::ToolRegistry;
 use serde::Deserialize;
 use serde_json::json;
+use std::collections::BTreeMap;
 use std::sync::atomic::Ordering;
 use std::sync::Arc;
 
@@ -141,7 +143,24 @@ fn register_talk_tools(tools: &mut ToolRegistry, ctx: Arc<SwarmToolContext>) {
         "swarm_peers",
         "Listet die Schwarm-Agenten auf, mit denen du direkt kommunizieren kannst.",
         json!({"type": "object", "properties": {}}),
-        move |_: serde_json::Value| json!({ "peers": sorted_peer_ids(&c.peers) }).to_string(),
+        move |_: serde_json::Value| {
+            let plain = json!({ "peers": sorted_peer_ids(&c.peers) });
+            // The framework cuts longer results in the middle, which would leave
+            // broken JSON: with many neighbours, each description gets shorter.
+            let mut limits = [MAX_DESCRIPTION_CHARS, 80, 40, 20].into_iter();
+            let described = limits.find_map(|limit| {
+                let texts = c.descriptions.iter();
+                let texts: BTreeMap<_, _> =
+                    texts.map(|(id, t)| (id, shortened(t, limit))).collect();
+                let mut out = plain.clone();
+                out["descriptions"] = json!(texts);
+                Some(out.to_string()).filter(|s| s.chars().count() <= 15_000)
+            });
+            match described {
+                Some(out) if !c.descriptions.is_empty() => out,
+                _ => plain.to_string(),
+            }
+        },
     );
 
     // ------------------------------------------------------------- swarm_send

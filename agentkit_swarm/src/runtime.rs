@@ -23,7 +23,7 @@ use crate::message::{
 use crate::supervisor::{find_failed_actor, panic_message};
 use crate::tools::register_swarm_tools;
 use agentkit::{new_cancel, Agent, Cancel, EventBus};
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{sync_channel, Receiver, RecvTimeoutError};
 use std::sync::{Arc, Mutex, OnceLock};
@@ -61,12 +61,24 @@ pub const DEFAULT_VOTE_WINDOW: Duration = Duration::from_secs(20);
 /// Ende bringen zu lassen. Ein Abbruch durch den Nutzer klingt NICHT aus.
 const QUIESCE_GRACE: Duration = Duration::from_secs(20);
 
+/// `line` with at most `limit` characters, the last one an ellipsis if it was cut.
+pub(crate) fn shortened(line: &str, limit: usize) -> String {
+    if line.chars().count() <= limit {
+        return line.to_string();
+    }
+    agentkit::one_line(line, limit - 1)
+}
+
+/// Limit of a member's description, see [`SwarmBuilder::describe`].
+pub const MAX_DESCRIPTION_CHARS: usize = 160;
+
 /// Baut einen Schwarm aus fertigen [`agentkit::Agent`]s und einer Topologie.
 /// Mit `.agent(id, agent)` geht der Agent in den Besitz der Laufzeit über
 /// (Move-Semantik) — ab dem Start besitzt ihn exklusiv sein Actor-Thread.
 pub struct SwarmBuilder {
     name: String,
     agents: Vec<(AgentId, Agent)>,
+    descriptions: BTreeMap<AgentId, String>,
     topology: crate::Topology,
     policy: CompletionPolicy,
     mailbox_capacity: usize,
@@ -88,6 +100,7 @@ impl SwarmBuilder {
         SwarmBuilder {
             name: name.to_string(),
             agents: Vec::new(),
+            descriptions: BTreeMap::new(),
             topology: crate::Topology::new(),
             policy: CompletionPolicy::Consensus {
                 required_approvals: 1,
@@ -109,6 +122,20 @@ impl SwarmBuilder {
 
     pub fn agent(mut self, id: &str, agent: Agent) -> Self {
         self.agents.push((id.to_string(), agent));
+        self
+    }
+
+    /// What the member does, for its neighbours: `swarm_peers` shows it next to
+    /// the ID. One line of at most [`MAX_DESCRIPTION_CHARS`] characters, because
+    /// it lands in the context of every neighbour that asks.
+    pub fn describe(mut self, id: &str, description: &str) -> Self {
+        let line = description.split_whitespace().collect::<Vec<_>>().join(" ");
+        if line.is_empty() {
+            self.descriptions.remove(id);
+        } else {
+            self.descriptions
+                .insert(id.to_string(), shortened(&line, MAX_DESCRIPTION_CHARS));
+        }
         self
     }
 
@@ -252,6 +279,9 @@ impl SwarmBuilder {
             }
         }
         self.topology.validate(&ids)?;
+        if let Some(id) = self.descriptions.keys().find(|id| !ids.contains(id)) {
+            return Err(SwarmError::UnknownAgent(id.clone()));
+        }
         let invalid = |why: String| Err(SwarmError::InvalidCompletion(why));
         match &self.policy {
             CompletionPolicy::Decider { agent } if !ids.contains(agent) => {
@@ -290,6 +320,7 @@ impl Swarm {
         let SwarmBuilder {
             name,
             mut agents,
+            descriptions,
             topology,
             policy,
             mailbox_capacity,
@@ -349,10 +380,13 @@ impl Swarm {
                 .into_iter()
                 .filter_map(|peer| refs.get(&peer).map(|r| (peer, r.clone())))
                 .collect();
+            let mut described = descriptions.clone();
+            described.retain(|id, _| peers.contains_key(id));
             let ctx = Arc::new(SwarmToolContext {
                 self_id: id.clone(),
                 swarm_id: name.clone(),
                 peers,
+                descriptions: described,
                 completion_tx: completion_tx.clone(),
                 swarm_bus: swarm_bus.clone(),
                 cancel: new_cancel(),
