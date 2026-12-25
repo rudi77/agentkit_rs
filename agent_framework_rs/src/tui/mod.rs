@@ -546,8 +546,10 @@ impl App {
         self.workspace_files = None;
     }
 
-    /// After a run or a shell command, which may have changed the files.
+    /// After a run or a shell command, which may have changed the files and
+    /// the branch.
     fn workspace_changed(&mut self) {
+        self.git_branch = detect_git_branch(&self.workspace_dir);
         self.workspace_files = None;
         // An open list shows them at once.
         if self.popup.is_some() && mentions_file(&self.input.text_before_cursor()) {
@@ -2170,6 +2172,8 @@ impl App {
 
     fn show_status(&mut self) {
         let t = self.theme;
+        // It may have changed in another terminal.
+        self.git_branch = detect_git_branch(&self.workspace_dir);
         let branch = self.git_branch.as_deref().unwrap_or("—");
         let tools_n = self.agent.as_ref().map_or(0, |a| a.tools.names().len());
         let mcp_on = self.hub.servers.iter().filter(|s| s.is_enabled()).count();
@@ -2449,6 +2453,8 @@ impl App {
             return false;
         }
         if let Ok((cmd, resp)) = self.approval_rx.try_recv() {
+            // The run may have changed it, and the command may be a commit.
+            self.git_branch = detect_git_branch(&self.workspace_dir);
             self.push(note_line("⚠ Shell approval requested", self.theme.warning));
             for line in cmd.split('\n') {
                 self.push(note_line(line, self.theme.warning));
@@ -5663,6 +5669,29 @@ mod tests {
         app.input.insert_str("@froml");
         app.refresh_popup();
         assert!(app.popup.is_some());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn the_branch_follows_a_checkout() {
+        let dir = std::env::temp_dir().join(format!("agentkit_branch_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        let checkout = |branch: &str| {
+            std::fs::write(dir.join(".git/HEAD"), format!("ref: refs/heads/{branch}\n")).unwrap();
+        };
+        checkout("one");
+        let (mut app, done) = app_mit_laufendem_auftrag();
+        app.set_workspace(dir.to_str().unwrap());
+
+        checkout("two");
+        let llm = crate::testing::FakeLlm::new(vec![]);
+        done.send(Agent::builder(Arc::new(llm)).build()).unwrap();
+        app.reclaim_agent();
+        assert_eq!(app.git_branch.as_deref(), Some("two"));
+
+        checkout("three");
+        app.show_status();
+        assert_eq!(app.git_branch.as_deref(), Some("three"));
         std::fs::remove_dir_all(&dir).ok();
     }
 }
