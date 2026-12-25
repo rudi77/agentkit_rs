@@ -19,8 +19,11 @@ use crate::jsonrpc::{self, error_msg, result_msg};
 use crate::skills::{body_after_frontmatter, SkillInfo, Skills};
 use crate::tools::{ToolEffect, ToolRegistry};
 
-/// Protokollversion, wenn der Client keine nennt.
+/// Protokollversion, wenn der Client keine nennt, or one this server does not
+/// support. The client then decides whether it can go on.
 const DEFAULT_PROTOCOL: &str = "2025-06-18";
+
+const SUPPORTED_PROTOCOLS: &[&str] = &["2024-11-05", "2025-03-26", DEFAULT_PROTOCOL];
 
 /// Serve tools only until EOF or an I/O error. A request line longer than
 /// 32 MiB is answered with a JSON-RPC error and skipped.
@@ -48,11 +51,13 @@ pub fn serve_with_skills(
     while read_request(&mut input, &mut buf, |reply| {
         jsonrpc::write_line(&mut output, reply)
     })? {
-        let reply = parse(&buf).map_or_else(Some, |msg| {
-            handle(registry, catalog.as_deref(), &msg, version)
-        });
-        if let Some(reply) = reply {
-            jsonrpc::write_line(&mut output, &reply)?;
+        for msg in messages(&buf) {
+            let reply = msg.map_or_else(Some, |msg| {
+                handle(registry, catalog.as_deref(), &msg, version)
+            });
+            if let Some(reply) = reply {
+                jsonrpc::write_line(&mut output, &reply)?;
+            }
         }
     }
     Ok(())
@@ -131,44 +136,46 @@ impl<H: Fn(&Value) -> Option<Value> + Sync, W: Write + Send> Server<H, W> {
     ) -> std::io::Result<()> {
         let mut buf = Vec::new();
         while read_request(&mut input, &mut buf, |reply| self.write(reply))? {
-            let msg = match parse(&buf) {
-                Ok(msg) => msg,
-                Err(reply) => {
-                    self.write(&reply)?;
+            for msg in messages(&buf) {
+                let msg = match msg {
+                    Ok(msg) => msg,
+                    Err(reply) => {
+                        self.write(&reply)?;
+                        continue;
+                    }
+                };
+                let method = msg["method"].as_str().unwrap_or("");
+                let Some(id) = msg.get("id") else {
+                    if method == "notifications/cancelled" {
+                        let id = &msg["params"]["requestId"];
+                        for request in self.open().iter().filter(|r| r.id == *id) {
+                            request.cancelled.store(true, Ordering::SeqCst);
+                            request.stop.store(true, Ordering::SeqCst);
+                        }
+                    }
+                    continue;
+                };
+                // While a call runs, everything else but `ping` keeps its place
+                // behind it.
+                let mut open = self.open();
+                if method == "ping" || (open.is_empty() && method != "tools/call") {
+                    drop(open);
+                    if let Some(reply) = (self.handle)(&msg) {
+                        self.write(&reply)?;
+                    }
                     continue;
                 }
-            };
-            let method = msg["method"].as_str().unwrap_or("");
-            let Some(id) = msg.get("id") else {
-                if method == "notifications/cancelled" {
-                    let id = &msg["params"]["requestId"];
-                    for request in self.open().iter().filter(|r| r.id == *id) {
-                        request.cancelled.store(true, Ordering::SeqCst);
-                        request.stop.store(true, Ordering::SeqCst);
-                    }
-                }
-                continue;
-            };
-            // While a call runs, everything else but `ping` keeps its place
-            // behind it.
-            let mut open = self.open();
-            if method == "ping" || (open.is_empty() && method != "tools/call") {
+                let request = Open {
+                    id: id.clone(),
+                    cancelled: Arc::default(),
+                    stop: new_cancel(),
+                };
+                open.push(request.clone());
                 drop(open);
-                if let Some(reply) = (self.handle)(&msg) {
-                    self.write(&reply)?;
+                if queue.send((msg, request)).is_err() {
+                    // The output is broken; `work` returns the error.
+                    return Ok(());
                 }
-                continue;
-            }
-            let request = Open {
-                id: id.clone(),
-                cancelled: Arc::default(),
-                stop: new_cancel(),
-            };
-            open.push(request.clone());
-            drop(open);
-            if queue.send((msg, request)).is_err() {
-                // The output is broken; `work` returns the error.
-                break;
             }
         }
         Ok(())
@@ -258,11 +265,28 @@ fn skip_line(input: &mut impl BufRead) -> std::io::Result<()> {
     }
 }
 
-/// The message of a line, or the error reply for it.
-fn parse(line: &[u8]) -> Result<Value, Value> {
+/// The messages of a line, each one as `Err` with the reply if it is unusable.
+/// The version 2025-03-26 allows several in one list. Each gets its own reply
+/// line, so a slow call does not hold back the others.
+fn messages(line: &[u8]) -> Vec<Result<Value, Value>> {
     let line = line.strip_suffix(b"\n").unwrap_or(line);
-    serde_json::from_slice(line)
-        .map_err(|e| error_msg(&Value::Null, -32700, &format!("Parse-Fehler: {e}")))
+    let list = match serde_json::from_slice(line) {
+        Ok(Value::Array(list)) if !list.is_empty() => list,
+        Ok(msg) => vec![msg],
+        Err(e) => {
+            let text = format!("Parse-Fehler: {e}");
+            return vec![Err(error_msg(&Value::Null, -32700, &text))];
+        }
+    };
+    let check = |msg: Value| match msg.is_object() {
+        true => Ok(msg),
+        false => Err(error_msg(
+            &Value::Null,
+            -32600,
+            "a message must be an object",
+        )),
+    };
+    list.into_iter().map(check).collect()
 }
 
 /// Notifications have no ID and never receive a response.
@@ -278,7 +302,10 @@ fn handle(
     let invalid = |message| Some(error_msg(id, -32602, message));
     let result = match (method, catalog) {
         ("initialize", _) => json!({
-            "protocolVersion": params["protocolVersion"].as_str().unwrap_or(DEFAULT_PROTOCOL),
+            "protocolVersion": SUPPORTED_PROTOCOLS
+                .iter()
+                .find(|v| params["protocolVersion"] == **v)
+                .unwrap_or(&DEFAULT_PROTOCOL),
             "capabilities": if catalog.is_some() {
                 json!({"tools": {}, "resources": {}, "prompts": {}})
             } else {
@@ -732,5 +759,40 @@ mod tests {
         serve(&registry(), std::io::BufReader::new(input), &mut out, "1").unwrap();
         let reply: Value = serde_json::from_slice(&out).unwrap();
         assert_eq!(reply["error"]["code"], -32600);
+    }
+
+    /// A version is confirmed only if it is supported (issue #594).
+    #[test]
+    fn unknown_versions_and_batches_are_answered_honestly() {
+        let registry = ToolRegistry::new();
+        let version = |asked: &str| {
+            let msg =
+                json!({"id": 1, "method": "initialize", "params": {"protocolVersion": asked}});
+            let answer = handle(&registry, None, &msg, "1").unwrap();
+            answer["result"]["protocolVersion"].clone()
+        };
+        assert_eq!(version("2024-11-05"), "2024-11-05");
+        assert_eq!(version("1999-01-01"), DEFAULT_PROTOCOL);
+
+        // Both servers answer every request of a batch.
+        let call = |id: u32| json!({"id": id, "method": "ping"});
+        let input = format!("{}\n[]\n[7]\n", json!([call(2), {"method": "x"}, call(3)]));
+        for cancel in [false, true] {
+            let mut out = Vec::new();
+            match cancel {
+                true => serve_with_cancel(&registry, None, input.as_bytes(), &mut out, "1"),
+                false => serve(&registry, input.as_bytes(), &mut out, "1"),
+            }
+            .unwrap();
+            let lines = String::from_utf8(out).unwrap();
+            let lines = lines
+                .lines()
+                .map(|l| serde_json::from_str::<Value>(l).unwrap());
+            let seen: Vec<_> = lines
+                .map(|v| (v["id"].clone(), v["error"]["code"].clone()))
+                .collect();
+            let expected = json!([[2, null], [3, null], [null, -32600], [null, -32600]]);
+            assert_eq!(json!(seen), expected);
+        }
     }
 }
