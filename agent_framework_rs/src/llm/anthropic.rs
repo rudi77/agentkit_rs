@@ -44,6 +44,8 @@ use super::{
 pub const ANTHROPIC_DEFAULT_MODEL: &str = "claude-opus-5";
 
 const API_VERSION: &str = "2023-06-01";
+
+const DEFAULT_URL: &str = "https://api.anthropic.com/v1/messages";
 /// Beta, die `thinking.block_binding` erlaubt (siehe Moduldoku).
 const BETA_THINKING_BINDING: &str = "thinking-binding-controls-2026-08-01";
 /// Obergrenze der Ausgabe je Call. Großzügig: beim Streaming gibt es kein
@@ -84,7 +86,7 @@ impl AnthropicLlm {
     pub fn new(api_key: &str, model: &str) -> Self {
         AnthropicLlm {
             fallbacks: Vec::new(),
-            url: "https://api.anthropic.com/v1/messages".to_string(),
+            url: DEFAULT_URL.to_string(),
             api_key: api_key.to_string(),
             model: model.to_string(),
             effort: None,
@@ -205,7 +207,9 @@ impl Llm for AnthropicLlm {
 
     fn cache_identity(&self) -> Option<String> {
         match (&self.effort, self.max_tokens) {
-            (None, None) => None,
+            // The label does not name the endpoint. Entries of the usual one
+            // stay valid.
+            (None, None) => (self.url != DEFAULT_URL).then(|| self.url.clone()),
             // As before the effort was part of it: old cache entries stay valid.
             (None, Some(n)) => Some(json!([self.url, n]).to_string()),
             (Some(effort), n) => Some(json!([self.url, n, effort]).to_string()),
@@ -855,6 +859,18 @@ mod tests {
         assert_eq!(llm.body(&[], None, true)["max_tokens"], 512);
         assert_eq!(llm.body(&[], None, false)["max_tokens"], 512);
         assert!(llm.cache_identity().is_some());
+    }
+
+    /// Two gateways can offer the same model name (issue #586).
+    #[test]
+    fn the_cache_identity_covers_another_endpoint() {
+        let id = |url: &str| {
+            let llm = AnthropicLlm::new("k", "m").with_base_url(url);
+            llm.cache_identity()
+        };
+        assert_eq!(id("https://api.anthropic.com"), None);
+        assert!(id("http://a.example").is_some());
+        assert_ne!(id("http://a.example"), id("http://b.example"));
     }
 
     /// Another effort gives another answer (issue #585).

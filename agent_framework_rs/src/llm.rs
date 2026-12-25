@@ -1597,11 +1597,9 @@ mod openai {
             if self.request_options != RequestOptions::default() {
                 return Some(json!([self.base, self.query, self.request_options]).to_string());
             }
-            if self.azure {
-                return None;
-            }
             let full = format!("{}{}", self.base, self.query);
-            (crate::config::url_for_display(&full) != full).then_some(full)
+            // The label of Azure names only the deployment, not the resource.
+            (self.azure || crate::config::url_for_display(&full) != full).then_some(full)
         }
 
         fn rate_limit_key(&self) -> Option<String> {
@@ -2030,6 +2028,17 @@ mod openai {
             assert_eq!(id(None), None);
             assert!(id(Some("low")).is_some());
             assert_ne!(id(Some("low")), id(Some("high")));
+        }
+
+        /// Two resources can use the same deployment name (issue #586).
+        #[test]
+        fn cache_identity_names_the_azure_resource() {
+            let id = |endpoint: &str| {
+                let llm = OpenAiLlm::azure(endpoint, "k", "d", "2024-10-21");
+                assert_eq!(llm.label(), "azure:d");
+                llm.cache_identity().unwrap()
+            };
+            assert_ne!(id("https://test.example"), id("https://prod.example"));
         }
 
         /// Das Label zeigt weder Zugangsdaten noch Query-String.
