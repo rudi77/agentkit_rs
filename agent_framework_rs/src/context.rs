@@ -341,7 +341,8 @@ pub struct SegmentStat {
     pub kind: String,
     /// Anzahl lebender (live) Segmente dieser Art.
     pub count: usize,
-    /// Token-Summe der lebenden Segmente (gezählt beim Append).
+    /// Tokens of the live segments, and of the hints that stand for the
+    /// externalized ones.
     pub tokens: u64,
     /// Anzahl in den Blob Store ausgelagerter Segmente (Inhalt per
     /// `expand_context_ref` zurückholbar).
@@ -1252,10 +1253,12 @@ impl ManagedContext {
     }
 
     /// Belegung pro Segment-Art plus Token-Budget der Session-Policy — die
-    /// Datenbasis der `/context`-Anzeige. In die Token-Summe zählen nur lebende
-    /// Segmente (für ausgelagerte/kompaktierte steht im Kontext nur noch Summary
-    /// bzw. Referenz-Hinweis); evictete Segmente fehlen ganz. Die Reihenfolge ist
-    /// die des ersten Auftretens (Static zuerst — also der System-Prompt vorn).
+    /// Datenbasis der `/context`-Anzeige. The token sum holds what ctxman counts
+    /// for its watermarks: live segments, and for externalized ones the hint that
+    /// stays in the context. Compacted segments cost nothing themselves (their
+    /// summary is a segment of its own); evictete Segmente fehlen ganz. Die
+    /// Reihenfolge ist die des ersten Auftretens (Static zuerst — also der
+    /// System-Prompt vorn).
     pub fn segment_stats(&self) -> (Vec<SegmentStat>, u32) {
         let s = self.session.lock().unwrap();
         let mut stats: Vec<SegmentStat> = Vec::new();
@@ -1282,7 +1285,10 @@ impl ManagedContext {
                     entry.count += 1;
                     entry.tokens += u64::from(seg.tokens());
                 }
-                SegmentState::Externalized => entry.externalized += 1,
+                SegmentState::Externalized => {
+                    entry.externalized += 1;
+                    entry.tokens += u64::from(seg.tokens());
+                }
                 SegmentState::Compacted => entry.compacted += 1,
                 SegmentState::Evicted => unreachable!(),
             }
@@ -1984,6 +1990,30 @@ mod tests {
         ctx.reset().unwrap();
         assert!(!ctx.compact_now());
         assert_eq!(ctx.compaction_error(), None, "nothing to do is no failure");
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #650: `/context` shows the size ctxman works with, the hints that stand
+    /// for externalized segments included.
+    #[test]
+    fn segment_stats_count_the_hints_of_externalized_segments() {
+        let dir = temp_dir("stats_hints");
+        let mut cfg = ManagedContextConfig::new(&dir);
+        cfg.budget_tokens = 10_000;
+        let ctx = ManagedContext::new(cfg, Arc::new(FakeLlm::new(vec![]))).unwrap();
+        for i in 0..20 {
+            let id = format!("c{i}");
+            let call = serde_json::json!({"id": id, "type": "function",
+                "function": {"name": "read_file", "arguments": "{}"}});
+            ctx.add_assistant(None, &[call]);
+            let text = format!("{i} {}", "word ".repeat(2_500));
+            ctx.add_tool_result(&id, "read_file", &text);
+            ctx.render().unwrap();
+        }
+        let (stats, _) = ctx.segment_stats();
+        assert!(stats.iter().map(|s| s.externalized).sum::<usize>() > 5);
+        let shown: u64 = stats.iter().map(|s| s.tokens).sum();
+        assert_eq!(shown as i64, ctx.tokens_total());
         std::fs::remove_dir_all(&dir).ok();
     }
 }
