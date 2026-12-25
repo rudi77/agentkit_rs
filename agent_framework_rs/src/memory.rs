@@ -152,7 +152,12 @@ const DIGEST_ARGS_LIMIT: usize = 1000;
 fn digest(messages: &[Value]) -> String {
     let mut out = String::new();
     for m in messages {
-        let text = kuerze_mitte(content(m), DIGEST_MSG_LIMIT);
+        // An earlier summary goes in complete: this one replaces it.
+        let text = if role(m) == "system" && !is_system_prompt(m) {
+            content(m).to_string()
+        } else {
+            kuerze_mitte(content(m), DIGEST_MSG_LIMIT)
+        };
         let label = match role(m) {
             "system" => "frühere Zusammenfassung",
             r => r,
@@ -727,5 +732,16 @@ mod tests {
             tool_call_complete(&messages[0]["tool_calls"][0]),
             "{messages:?}"
         );
+    }
+
+    #[test]
+    fn the_digest_cuts_messages_but_not_an_earlier_summary() {
+        let long = format!("{}FACT{}", "a".repeat(3000), "b".repeat(3000));
+        let digest = digest(&[
+            json!({"role": "system", "content": format!("{COMPACT_NOTE}{long}")}),
+            json!({"role": "user", "content": format!("{COMPACT_NOTE}{long}")}),
+        ]);
+        assert_eq!(digest.matches("FACT").count(), 1);
+        assert!(digest.starts_with("[frühere Zusammenfassung]") && digest.contains(&long));
     }
 }
