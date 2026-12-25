@@ -187,7 +187,7 @@ pub fn latest_api_url(repo: &str) -> String {
 
 /// Returns the API's raw tag. Validate it with [`normalisiere_tag`] or
 /// [`ziel_tag`] before using it in a download URL.
-pub(crate) fn latest_release_tag(net: &dyn Netz) -> Result<String, String> {
+fn latest_release_tag(net: &dyn Netz) -> Result<String, String> {
     let url = latest_api_url(REPO);
     if !url.starts_with("https://api.github.com/") {
         return Err(format!(
@@ -196,6 +196,23 @@ pub(crate) fn latest_release_tag(net: &dyn Netz) -> Result<String, String> {
     }
     let body = net.text(&url)?;
     tag_aus_release_json(&body).ok_or_else(|| "GitHub response lacks a valid `tag_name`.".into())
+}
+
+/// The tag of the latest stable release, from the redirect of its web page. The
+/// redirect itself is never followed; it must name a release of [`REPO`].
+/// Any other answer of the page is an error. The GitHub API, which limits
+/// anonymous requests per IP address, is asked only without an answer.
+pub(crate) fn latest_tag(net: &dyn Netz) -> Result<String, String> {
+    let latest = format!("https://github.com/{REPO}/releases/latest");
+    let tag = match net.redirect(&latest) {
+        Ok(target) => target
+            .as_deref()
+            .and_then(|url| url.strip_prefix(&format!("https://github.com/{REPO}/releases/tag/")))
+            .ok_or_else(|| format!("{latest} does not lead to a release of {REPO}."))?
+            .to_string(),
+        Err(page) => latest_release_tag(net).map_err(|api| format!("{page}; {api}"))?,
+    };
+    normalisiere_tag(&tag).map_err(|_| "GitHub returned an invalid release tag.".into())
 }
 
 /// Der einzige I/O-Port des Moduls: HTTP-Text/-Bytes abrufen. Zwei reale
@@ -648,15 +665,13 @@ pub fn upgrade_with_libc(
     let aktuell = env!("CARGO_PKG_VERSION");
 
     // Der neueste Release wird NUR abgefragt, wenn er die Entscheidung auch
-    // trifft. Mit ausdrücklichem Wunsch steht das Ziel schon fest — und die
-    // unauthentifizierte GitHub-API ist auf 60 Anfragen je Stunde und IP
-    // gedeckelt; ein `agentkit --upgrade 1.2.3` soll daran nicht scheitern.
+    // trifft. Mit ausdrücklichem Wunsch steht das Ziel schon fest.
     // Nebeneffekt: eine unsinnige Versionsangabe fällt ohne jeden Netzaufruf auf.
     let neuester_tag = match gewuenscht {
         Some(_) => None,
         None => {
             eprintln!("Suche neueste Version …");
-            Some(latest_release_tag(netz)?)
+            Some(latest_tag(netz)?)
         }
     };
 
@@ -790,6 +805,10 @@ impl Netz for UreqNetz {
             Ok(answer) if (300..400).contains(&answer.status()) => {
                 Ok(answer.header("Location").map(str::to_string))
             }
+            // A proxy may let only GET through. That says nothing about the page.
+            Err(ureq::Error::Status(status @ (405 | 501), _)) => Err(format!(
+                "{url} does not take a HEAD request (HTTP {status})"
+            )),
             Ok(_) | Err(ureq::Error::Status(..)) => Ok(None),
             Err(e) => Err(format!("Request to {url} failed: {e}")),
         }
@@ -1794,5 +1813,51 @@ mod tests {
         assert_eq!(expected_checksum(&format!("{a}\t*x\n"), "x"), Ok(a.clone()));
         assert!(expected_checksum(&format!("{a}  x.exe\n"), "x").is_err());
         assert!(expected_checksum("", "x").is_err());
+    }
+
+    /// Then the caller asks the API.
+    #[cfg(feature = "upgrade")]
+    #[test]
+    fn a_server_without_head_does_not_answer_about_the_redirect() {
+        use std::io::{BufRead, Write};
+        let server = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let url = format!("http://{}/latest", server.local_addr().unwrap());
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = server.accept().unwrap();
+            let mut lines = std::io::BufReader::new(stream.try_clone().unwrap()).lines();
+            while !lines.next().unwrap().unwrap().is_empty() {}
+            let answer = "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\n\r\n";
+            stream.write_all(answer.as_bytes()).unwrap();
+        });
+        assert!(UreqNetz.redirect(&url).unwrap_err().contains("405"));
+        handle.join().unwrap();
+    }
+
+    /// #704: like for the packages, the tag comes from the redirect of the web
+    /// page. The API with its limit per IP address is not asked.
+    #[test]
+    fn the_latest_version_is_found_without_the_api() {
+        struct Page(std::cell::RefCell<Vec<String>>);
+        impl Netz for Page {
+            fn text(&self, url: &str) -> Result<String, String> {
+                Err(format!("HTTP 403 for {url}"))
+            }
+            fn bytes(&self, url: &str) -> Result<Vec<u8>, String> {
+                self.0.borrow_mut().push(url.to_string());
+                Err("enough".into())
+            }
+            fn redirect(&self, _: &str) -> Result<Option<String>, String> {
+                Ok(Some(format!(
+                    "https://github.com/{REPO}/releases/tag/v9.9.9"
+                )))
+            }
+        }
+        let net = Page(Default::default());
+        let target = Path::new("not-written");
+        let error = fuehre_upgrade_aus(None, &net, target, false, "linux", "x86_64").unwrap_err();
+        assert_eq!(error, "enough");
+        let asked = net.0.into_inner();
+        assert_eq!(asked.len(), 1);
+        assert!(asked[0].contains("/releases/download/v9.9.9/"), "{asked:?}");
     }
 }
