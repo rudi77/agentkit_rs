@@ -345,7 +345,11 @@ fn main() -> std::io::Result<()> {
         let session_hooks = agentkit::WorkspaceHooks::start_session(&args.workspace)?;
         let result = launch_tui(&args);
         session_hooks.session_end();
-        return result;
+        if let Err(e) = result {
+            eprintln!("[ERROR] {e}");
+            std::process::exit(ExitCode::GeneralError.code());
+        }
+        return Ok(());
     }
 
     // Stop-Knopf: Ctrl-C bricht die laufende Aufgabe kooperativ ab (zweimal = beenden).

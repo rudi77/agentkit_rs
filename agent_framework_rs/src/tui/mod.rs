@@ -142,11 +142,12 @@ pub fn run(
             prev_hook(info);
         }
     }));
+    // Before the agent: without a terminal nothing else is to start.
+    let terminal = init_terminal()
+        .map_err(|e| std::io::Error::new(e.kind(), format!("--tui needs a terminal: {e}")))?;
     thread::spawn(move || {
         let _ = start_tx.send(build(approve));
     });
-
-    let terminal = init_terminal();
 
     let mut app = App::leer(approval_mode, req_rx);
     app.starting = Some(start_rx);
@@ -190,15 +191,23 @@ fn hold_back_panic(ui: thread::ThreadId, screen_owned: bool) -> bool {
 pub(crate) static TERMINAL_ACTIVE: std::sync::atomic::AtomicBool =
     std::sync::atomic::AtomicBool::new(false);
 
-fn init_terminal() -> DefaultTerminal {
+fn init_terminal() -> std::io::Result<DefaultTerminal> {
     TERMINAL_ACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
     // `ratatui::init` installs a hook of its own that restores the terminal for
     // every panic, also for one that a worker thread catches. Ours stays.
     let hook = std::panic::take_hook();
-    let terminal = ratatui::init();
+    let terminal = ratatui::try_init();
     std::panic::set_hook(hook);
+    let terminal = terminal.inspect_err(|_| {
+        // Only if it got half of the way: without a terminal, the escape
+        // sequence would end up in whatever takes the output.
+        if ratatui::crossterm::terminal::is_raw_mode_enabled().unwrap_or(false) {
+            let _ = ratatui::try_restore();
+        }
+        TERMINAL_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
+    })?;
     let _ = execute!(std::io::stdout(), EnableBracketedPaste, EnableMouseCapture);
-    terminal
+    Ok(terminal)
 }
 
 /// Stellt das Terminal vollständig wieder her: Mouse Capture und Bracketed Paste
@@ -666,7 +675,7 @@ impl App {
         while !self.should_quit {
             if self.open_editor {
                 self.open_editor = false;
-                self.run_external_editor(&mut terminal);
+                self.run_external_editor(&mut terminal)?;
                 dirty = true;
             }
             if self.needs_redraw {
@@ -718,7 +727,7 @@ impl App {
     }
 
     /// Öffnet den aktuellen Entwurf im externen `$VISUAL`/`$EDITOR` (`Ctrl+G`).
-    fn run_external_editor(&mut self, terminal: &mut DefaultTerminal) {
+    fn run_external_editor(&mut self, terminal: &mut DefaultTerminal) -> std::io::Result<()> {
         let chosen = |name| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
         let editor = chosen("VISUAL").or_else(|| chosen("EDITOR"));
         let fallback = if cfg!(windows) { "notepad" } else { "vi" };
@@ -726,7 +735,7 @@ impl App {
         let (program, args) = editor_command(&editor);
         let Ok(path) = prompt_file(self.input.text()) else {
             self.set_toast("Temporäre Editor-Datei konnte nicht geschrieben werden");
-            return;
+            return Ok(());
         };
         restore_terminal();
         let program = crate::mcp::resolve_command(&program, None);
@@ -735,7 +744,7 @@ impl App {
         // Before anything that can end the program: the prompt must not stay behind.
         let edited = std::fs::read_to_string(&path);
         let _ = std::fs::remove_file(&path);
-        *terminal = init_terminal();
+        *terminal = init_terminal()?;
         let _ = terminal.clear();
 
         match status {
@@ -753,6 +762,7 @@ impl App {
             Ok(_) => self.set_toast(format!("Editor '{editor}' abgebrochen")),
             Err(e) => self.set_toast(format!("Editor '{editor}' nicht startbar: {e}")),
         }
+        Ok(())
     }
 
     // -------------------------------------------------------------- Eingabe
