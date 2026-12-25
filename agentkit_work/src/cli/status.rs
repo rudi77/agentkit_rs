@@ -209,7 +209,7 @@ fn print_status_json(out: &mut dyn Write, view: &StatusView<'_>) {
     let doc = json!({
         "project_id": view.project.id,
         "title": view.project.title,
-        "status": project_status_str(view.project.status),
+        "status": project_status_str(view.snapshot),
         "run_id": view.run_id,
         "run_status": view.run.map(|r| run_status_str(r.status)),
         "completion_reason": view.run.and_then(|r| r.completion_reason).map(completion_reason_str),
@@ -263,11 +263,7 @@ fn print_project_and_run(out: &mut dyn Write, view: &StatusView<'_>) {
         printable_line(&view.project.title),
         printable_line(&view.project.id)
     );
-    let _ = writeln!(
-        out,
-        "Status        : {}",
-        project_status_str(view.project.status)
-    );
+    let _ = writeln!(out, "Status        : {}", project_status_str(view.snapshot));
     if let (Some(rid), Some(r)) = (&view.run_id, view.run) {
         let _ = writeln!(
             out,

@@ -146,7 +146,7 @@ fn render_watch_once(
             let doc = json!({
                 "project_id": project.id,
                 "title": project.title,
-                "status": project_status_str(project.status),
+                "status": project_status_str(&snapshot),
                 "run_id": run_id,
                 "run_status": run.map(|r| run_status_str(r.status)),
                 "items": items.iter().map(|it| json!({
@@ -192,7 +192,7 @@ fn render_watch_once(
             let _ = writeln!(
                 text,
                 "Status  : {}{}",
-                project_status_str(project.status),
+                project_status_str(&snapshot),
                 run.map(|r| format!(
                     " — Lauf {} {}",
                     printable_line(run_id.as_deref().unwrap_or("?")),

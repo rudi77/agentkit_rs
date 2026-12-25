@@ -4,6 +4,7 @@ use std::io::Write;
 
 use serde_json::{json, Value};
 
+use super::project::latest_run_id;
 use crate::model::{
     id_order, is_item_branch_of, item_branch_name, now_ms, ArtifactKind, CompletionReason,
     ExecutorKind, ProjectStatus, RunStatus, VerificationPolicy, WorkBudget, WorkItem, WorkItemId,
@@ -45,8 +46,26 @@ pub(super) fn write_printable(out: &mut dyn Write, text: &[u8]) {
     let _ = Printable(out).write_all(text);
 }
 
-pub(super) fn project_status_str(s: ProjectStatus) -> &'static str {
-    match s {
+/// The status of the project as shown: that of its latest run. The journal only
+/// ever says `active` for the project itself.
+pub(super) fn project_status_str(state: &WorkState) -> &'static str {
+    let run = latest_run_id(state).and_then(|id| state.runs.get(&id));
+    // A run stays completed when `work retry` opens a failed item of it again.
+    let open = state.items.values().any(|item| {
+        run.is_some_and(|run| run.id == item.run_id)
+            && matches!(
+                item.status,
+                WorkItemStatus::Pending
+                    | WorkItemStatus::Running
+                    | WorkItemStatus::AwaitingVerification
+            )
+    });
+    let status = match run.map(|run| run.status) {
+        Some(RunStatus::Completed) if !open => ProjectStatus::Completed,
+        Some(RunStatus::Canceled) => ProjectStatus::Canceled,
+        _ => ProjectStatus::Active,
+    };
+    match status {
         ProjectStatus::Active => "active",
         ProjectStatus::Completed => "completed",
         ProjectStatus::Canceled => "canceled",
