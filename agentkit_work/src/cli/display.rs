@@ -225,6 +225,9 @@ pub(super) struct BudgetUsage {
     pub(super) elapsed_wall_secs: u64,
     /// Anzahl Items im aktiven Lauf.
     pub(super) item_count: usize,
+    /// The number next to `max_work_items`: with a limit the items that count
+    /// against it, otherwise all.
+    pub(super) limited_items: usize,
     pub(super) attempts_total: usize,
     pub(super) artifacts_total: usize,
     /// Tokens, model and tool calls of the whole project — the same sums
@@ -248,6 +251,11 @@ pub(super) fn budget_usage(
             .count(),
         None => 0,
     };
+    let limit = snapshot.project.as_ref();
+    let limited_items = match (run_id, limit.and_then(|p| p.budget.max_work_items)) {
+        (Some(rid), Some(_)) => snapshot.planned_items(rid) as usize,
+        _ => item_count,
+    };
     let attempts_total = match run_id {
         Some(rid) => snapshot
             .attempts
@@ -266,6 +274,7 @@ pub(super) fn budget_usage(
     BudgetUsage {
         elapsed_wall_secs,
         item_count,
+        limited_items,
         attempts_total,
         artifacts_total: snapshot.artifacts.len(),
         totals: snapshot.usage_totals(),

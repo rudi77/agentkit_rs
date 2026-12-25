@@ -906,12 +906,15 @@ impl WorkState {
             return None;
         }
         let max = self.project.as_ref()?.budget.max_work_items?;
-        let count = self
-            .items
-            .values()
-            .filter(|it| it.run_id == run_id && is_planned_work(it))
-            .count() as u32;
+        let count = self.planned_items(run_id);
         (count.saturating_add(adding) > max).then_some((max, count))
+    }
+
+    /// How many items of the run count against `max_work_items`.
+    pub fn planned_items(&self, run_id: &str) -> u32 {
+        let items = self.items.values();
+        let planned = items.filter(|it| it.run_id == run_id && is_planned_work(it));
+        planned.count() as u32
     }
 
     /// Whether the operator may edit item `id` now (`WorkEvent::WorkItemEdited`):

@@ -371,7 +371,7 @@ fn print_usage(out: &mut dyn Write, view: &StatusView<'_>) {
     let _ = writeln!(
         out,
         "Items gesamt  : {} / {item_limit}",
-        view.usage.item_count
+        view.usage.limited_items
     );
     let _ = writeln!(out, "Versuche      : {}", view.usage.attempts_total);
     let _ = writeln!(out, "Artefakte     : {}", view.usage.artifacts_total);

@@ -436,6 +436,7 @@ in seinem letzten erlaubten Schritt rief.
 [#81](https://github.com/rudi77/agentkit_rs/issues/81)). It counts the planned items of a run
 (`WorkState::item_limit_exceeded`): not the automatic planning item, not the review and
 integration items the runtime creates, not the items of a rejected or discarded plan (`Canceled`). So
+`status` and `watch` show the same count next to the limit, and
 `--max-items N` allows a plan of N items; with `--max-items 0` the planner still runs, may create
 nothing and the run ends blocked. The work tools and the CLI check it: `work_add_item` refuses with
 a soft error once the run has reached the limit, and an `--items` file (`create`, `add-items`) that
