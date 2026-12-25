@@ -555,6 +555,29 @@ pub(crate) fn private_options() -> std::fs::OpenOptions {
     options
 }
 
+/// Creates a new file in the temporary directory that only the user can read.
+/// Its name cannot be guessed, and `create_new` never opens a file or link
+/// somebody else has put there. The caller removes it.
+pub(crate) fn private_temp_file(
+    prefix: &str,
+    suffix: &str,
+) -> std::io::Result<(PathBuf, std::fs::File)> {
+    use std::hash::{BuildHasher, Hasher};
+    // The keys of a `RandomState` come from the random numbers of the system.
+    let random = || {
+        let state = std::collections::hash_map::RandomState::new();
+        state.build_hasher().finish()
+    };
+    let name = format!("{prefix}{:016x}{:016x}{suffix}", random(), random());
+    let path = std::env::temp_dir().join(name);
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true).write(true).create_new(true);
+    #[cfg(unix)]
+    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
+    let file = options.open(&path)?;
+    Ok((path, file))
+}
+
 /// Write to an exclusive sibling file before replacing the target. Keeping
 /// both paths on the same filesystem allows an atomic rename and protects
 /// existing session or configuration data if the write is interrupted.

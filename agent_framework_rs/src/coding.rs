@@ -4129,21 +4129,7 @@ pub(crate) fn run_with_input(
 /// command that ends without reading its stdin would end agentkit too.
 fn input_file(text: &str) -> std::io::Result<std::fs::File> {
     use std::io::{Seek, Write};
-    static NR: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-    let nanos = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |d| d.as_nanos());
-    let path = std::env::temp_dir().join(format!(
-        "agentkit-input-{}-{nanos}-{}",
-        std::process::id(),
-        NR.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-    ));
-    let mut options = std::fs::OpenOptions::new();
-    // `create_new` never opens a file or link somebody else has put there.
-    options.read(true).write(true).create_new(true);
-    #[cfg(unix)]
-    std::os::unix::fs::OpenOptionsExt::mode(&mut options, 0o600);
-    let mut file = options.open(&path)?;
+    let (path, mut file) = crate::config::private_temp_file("agentkit-input-", "")?;
     // Windows removes it once the last handle is closed. Before the text is
     // written: a file that cannot be removed stays behind empty.
     std::fs::remove_file(&path)?;
