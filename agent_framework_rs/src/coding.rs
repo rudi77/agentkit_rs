@@ -1352,6 +1352,9 @@ impl CodingTools {
         include_ignored: bool,
     ) -> Result<String, String> {
         let root = self.safe_read(path)?;
+        if !root.exists() {
+            return Ok(NO_SUCH_PATH.to_string());
+        }
         let ws = &self.inner.workspace;
         let cancel = self.run.cancel();
         let mut matches: Vec<String> = Vec::new();
@@ -1409,6 +1412,9 @@ impl CodingTools {
             Err(e) => return Ok(format!("ERROR: ungültiges Regex: {e}")),
         };
         let root = self.safe_read(path)?;
+        if !root.exists() {
+            return Ok(NO_SUCH_PATH.to_string());
+        }
         let ws = &self.inner.workspace;
         let cancel = self.run.cancel();
         let mut files = self.search_files(&root, include_ignored);
@@ -3276,6 +3282,11 @@ fn anzeige_pfad(file: &Path, ws: &Path) -> String {
         file.display().to_string()
     }
 }
+
+/// The answer of the search tools for a `path` that does not exist. Without
+/// it the search finds nothing there, and the model takes a typo as proof
+/// that the text does not occur.
+const NO_SUCH_PATH: &str = "ERROR: Expected an existing file or directory.";
 
 /// Collect every file below `root` recursively; never enters an ignored folder.
 ///
@@ -5556,6 +5567,18 @@ mod tests {
             assert_eq!(ct.read_file(abs.to_str().unwrap()).unwrap(), "a");
         }
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn a_search_in_a_missing_folder_is_an_error_not_no_matches() {
+        let dir = temp_ws("search_missing");
+        std::fs::create_dir(dir.join("empty")).unwrap();
+        let ct = CodingTools::new(dir.to_str().unwrap(), false);
+        for (path, answer) in [("scr", NO_SUCH_PATH), ("empty", "(keine Treffer)")] {
+            assert_eq!(ct.grep("needle", path, "**/*", 10).unwrap(), answer);
+            assert_eq!(ct.glob_files("**/*", path, 10).unwrap(), answer);
+        }
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
