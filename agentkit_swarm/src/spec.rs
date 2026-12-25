@@ -135,6 +135,11 @@ fn given(field: &Option<String>) -> Option<&str> {
     field.as_deref().map(str::trim).filter(|s| !s.is_empty())
 }
 
+/// ... and numbers with a 0, which asks for nothing.
+fn above_zero<T: Default + PartialOrd>(field: Option<T>) -> Option<T> {
+    field.filter(|n| *n > T::default())
+}
+
 pub(crate) fn shape_of(spec: &SwarmSpec) -> Result<Shape, String> {
     let name = given(&spec.topologie).unwrap_or("mesh");
     Ok(match name.to_lowercase().as_str() {
@@ -342,10 +347,6 @@ impl SwarmPreset {
         let Value::Object(mut map) = value else {
             return Err("not a JSON object".to_string());
         };
-        // No pairs are no prescription.
-        if map.get("verbindungen") == Some(&json!([])) {
-            map.remove("verbindungen");
-        }
         let schema = schema();
         let known = |schema: &Value, keys: &serde_json::Map<String, Value>| match keys
             .keys()
@@ -355,6 +356,12 @@ impl SwarmPreset {
             None => Ok(()),
         };
         known(&schema, &map)?;
+        // Nothing in an optional field is no prescription.
+        map.retain(|key, value| {
+            let nothing = *value == json!([]) || *value == json!(0);
+            let blank = value.as_str().is_some_and(|s| s.trim().is_empty());
+            key == "auftrag" || key == "agenten" || !(nothing || blank)
+        });
         for agent in map
             .get("agenten")
             .and_then(Value::as_array)
@@ -463,7 +470,8 @@ fn rule(
     edges: &[(String, String)],
 ) -> Result<CompletionPolicy, String> {
     let explicit_edges = !spec.verbindungen.is_empty();
-    let wants_vote = spec.erforderliche_zustimmungen.is_some();
+    let approvals = above_zero(spec.erforderliche_zustimmungen);
+    let wants_vote = approvals.is_some();
     let decider = given(&spec.entscheider);
     let name = match given(&spec.abschluss) {
         Some(name) => name,
@@ -495,7 +503,7 @@ fn rule(
     }
     match name {
         "abstimmung" => Ok(CompletionPolicy::Consensus {
-            required_approvals: quorum(spec.erforderliche_zustimmungen, ids, edges),
+            required_approvals: quorum(approvals, ids, edges),
         }),
         "entscheider" => {
             let default = if shape == Shape::Chain && !explicit_edges {
@@ -595,7 +603,7 @@ pub(crate) fn pruefe(spec: &SwarmSpec, limits: &SwarmLimits) -> Result<Geprueft,
             return Err(format!("the ID '{id}' must not contain '/' in a 'baum'"));
         }
     }
-    let start_agent = match spec.start_agent.as_deref().map(str::trim) {
+    let start_agent = match given(&spec.start_agent) {
         Some(s) if !ids.iter().any(|id| id == s) => {
             return Err(format!("unbekannter 'start_agent' '{s}'."))
         }
@@ -606,7 +614,7 @@ pub(crate) fn pruefe(spec: &SwarmSpec, limits: &SwarmLimits) -> Result<Geprueft,
     let edges = resolve_edges(spec, &ids)?;
     let shape = shape_of(spec)?;
     let policy = rule(spec, shape, &ids, &edges)?;
-    if policy == CompletionPolicy::Collect && spec.start_agent.is_some() {
+    if policy == CompletionPolicy::Collect && given(&spec.start_agent).is_some() {
         return Err("every member starts at once here — leave out 'start_agent'".to_string());
     }
     if shape == Shape::Pool && spec.brett == Some(false) {
@@ -627,17 +635,16 @@ pub(crate) fn pruefe(spec: &SwarmSpec, limits: &SwarmLimits) -> Result<Geprueft,
         policy,
         shape,
         // Default aus der Mitgliederzahl, gedeckelt auf die harte Obergrenze.
-        max_messages: spec
-            .max_nachrichten
+        max_messages: above_zero(spec.max_nachrichten)
             .unwrap_or(ids.len() * MESSAGES_PER_AGENT)
             .clamp(1, limits.max_messages),
         edges,
         ids,
         start_agent,
         // Ohne Angabe KEINE Laufzeitgrenze (siehe `SwarmLimits::max_runtime_s`).
-        max_runtime_s: match (spec.max_laufzeit_s, limits.max_runtime_s) {
+        max_runtime_s: match (above_zero(spec.max_laufzeit_s), limits.max_runtime_s) {
             (Some(s), Some(deckel)) => Some(s.clamp(1, deckel)),
-            (Some(s), None) => Some(s.max(1)),
+            (Some(s), None) => Some(s),
             (None, deckel) => deckel,
         },
     })
