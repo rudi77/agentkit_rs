@@ -262,10 +262,13 @@ check has passed):
 ```bash
 asset="agentkit-macos-$(uname -m | sed 's/^arm64$/aarch64/')"
 base=https://github.com/rudi77/agentkit_rs/releases/latest/download
-curl -fsSL -O "$base/$asset" -O "$base/SHA256SUMS"
-grep -E "[ *]$asset\$" SHA256SUMS | shasum -a 256 -c
-chmod +x "$asset" && mv "$asset" ~/.local/bin/agentkit   # any directory on PATH
+curl -fsSL --fail-early -O "$base/$asset" -O "$base/SHA256SUMS" &&
+  grep -E "[ *]$asset\$" SHA256SUMS | shasum -a 256 -c &&
+  chmod +x "$asset" &&
+  mv "$asset" ~/.local/bin/agentkit   # any directory on PATH
 ```
+
+The chain stops at the first failing step, so a file with a wrong checksum is not installed.
 
 The macOS binaries are not signed with a developer certificate and not notarized. A
 download with `curl` runs directly; a file downloaded in a browser carries the quarantine
