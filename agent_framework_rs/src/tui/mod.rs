@@ -5539,4 +5539,25 @@ mod tests {
         let popup = compute_popup("/qu", &[], &custom, &[]).unwrap();
         assert_eq!(popup.items[0].label, "/quit-now");
     }
+
+    #[test]
+    fn a_damaged_head_shows_no_branch() {
+        let dir = std::env::temp_dir().join(format!("agentkit_head_{}", std::process::id()));
+        std::fs::create_dir_all(dir.join(".git")).unwrap();
+        for (head, shown) in [
+            ("aaaaaaéé", None),
+            ("not a commit", None),
+            ("abc", None),
+            (
+                "0123456789abcdef0123456789abcdef01234567\n",
+                Some("detached@0123456"),
+            ),
+            ("ref: refs/heads/fix/ä\n", Some("fix/ä")),
+        ] {
+            std::fs::write(dir.join(".git/HEAD"), head).unwrap();
+            let branch = detect_git_branch(dir.to_str().unwrap());
+            assert_eq!(branch.as_deref(), shown, "{head}");
+        }
+        std::fs::remove_dir_all(&dir).ok();
+    }
 }

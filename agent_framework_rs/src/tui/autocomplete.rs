@@ -524,8 +524,10 @@ pub fn detect_git_branch(workspace: &str) -> Option<String> {
                 if let Some(branch) = line.strip_prefix("ref: refs/heads/") {
                     return Some(branch.to_string());
                 }
-                if line.len() >= 7 {
-                    return Some(format!("detached@{}", &line[..7]));
+                // Only a commit ID; the file may hold anything.
+                let commit = line.bytes().all(|b| b.is_ascii_hexdigit());
+                if let Some(short) = line.get(..7).filter(|_| commit) {
+                    return Some(format!("detached@{short}"));
                 }
             }
             return None;
