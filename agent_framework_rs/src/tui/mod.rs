@@ -219,6 +219,41 @@ fn mentions_file(before: &str) -> bool {
     word.is_some_and(|word| word.contains('@'))
 }
 
+/// Program and arguments of an `$EDITOR` such as `code --wait` or
+/// `"C:\\Program Files\\x.exe" -n`. A full path to a file is the program as
+/// a whole, also with spaces in it. Outside of Windows, where it separates
+/// folders, `\\` takes the next character as it is.
+fn editor_command(value: &str) -> (String, Vec<String>) {
+    let value = value.trim();
+    let path = std::path::Path::new(value);
+    if path.is_absolute() && path.is_file() {
+        return (value.to_string(), Vec::new());
+    }
+    let (mut words, mut word, mut quote) = (Vec::new(), None::<String>, None);
+    let mut chars = value.chars();
+    while let Some(c) = chars.next() {
+        match quote {
+            _ if c == '\\' && !cfg!(windows) && quote != Some('\'') => {
+                word.get_or_insert_with(String::new).extend(chars.next());
+            }
+            Some(q) if c == q => quote = None,
+            None if c == '"' || c == '\'' => {
+                quote = Some(c);
+                word.get_or_insert_with(String::new);
+            }
+            None if c.is_whitespace() => words.extend(word.take()),
+            _ => word.get_or_insert_with(String::new).push(c),
+        }
+    }
+    words.extend(word);
+    let program = if words.is_empty() {
+        String::new()
+    } else {
+        words.remove(0)
+    };
+    (program, words)
+}
+
 /// The approval callback of the agent: it asks in the UI, unless the mode is
 /// auto or the command is on the persistent allow list.
 fn approve_in_ui(mode: Arc<AtomicBool>, req_tx: Sender<ApprovalReq>) -> ApproveFn {
@@ -684,21 +719,19 @@ impl App {
 
     /// Öffnet den aktuellen Entwurf im externen `$VISUAL`/`$EDITOR` (`Ctrl+G`).
     fn run_external_editor(&mut self, terminal: &mut DefaultTerminal) {
-        let editor = std::env::var("VISUAL")
-            .or_else(|_| std::env::var("EDITOR"))
-            .unwrap_or_else(|_| {
-                if cfg!(windows) {
-                    "notepad".to_string()
-                } else {
-                    "vi".to_string()
-                }
-            });
+        let chosen = |name| std::env::var(name).ok().filter(|v| !v.trim().is_empty());
+        let editor = chosen("VISUAL").or_else(|| chosen("EDITOR"));
+        let fallback = if cfg!(windows) { "notepad" } else { "vi" };
+        let editor = editor.unwrap_or_else(|| fallback.to_string());
+        let (program, args) = editor_command(&editor);
         let Ok(path) = prompt_file(self.input.text()) else {
             self.set_toast("Temporäre Editor-Datei konnte nicht geschrieben werden");
             return;
         };
         restore_terminal();
-        let status = std::process::Command::new(&editor).arg(&path).status();
+        let program = crate::mcp::resolve_command(&program, None);
+        let mut command = std::process::Command::new(program);
+        let status = command.args(args).arg(&path).status();
         // Before anything that can end the program: the prompt must not stay behind.
         let edited = std::fs::read_to_string(&path);
         let _ = std::fs::remove_file(&path);
@@ -5714,5 +5747,34 @@ mod tests {
             assert_eq!(app.input.text(), "/");
             assert!(app.popup.is_some());
         }
+    }
+
+    #[test]
+    fn an_editor_may_have_arguments() {
+        let spaced = "C:/Program Files/ed.exe";
+        let quoted = format!("\"{spaced}\" -n 'a b' ''");
+        for (value, program, args) in [
+            ("vim", "vim", &[][..]),
+            (" code  --wait ", "code", &["--wait"]),
+            ("emacs -nw -q", "emacs", &["-nw", "-q"]),
+            (&quoted, spaced, &["-n", "a b", ""]),
+        ] {
+            let (got, rest) = editor_command(value);
+            assert_eq!(got, program);
+            assert_eq!(rest, args);
+        }
+        #[cfg(not(windows))]
+        assert_eq!(
+            editor_command(r"/opt/My\ Ed/x --wait"),
+            ("/opt/My Ed/x".to_string(), vec!["--wait".to_string()])
+        );
+        // A path with a space that nobody quoted.
+        let dir = std::env::temp_dir().join(format!("agentkit editor {}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let program = dir.join("my editor");
+        std::fs::write(&program, "").unwrap();
+        let value = program.to_str().unwrap();
+        assert_eq!(editor_command(value), (value.to_string(), vec![]));
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
