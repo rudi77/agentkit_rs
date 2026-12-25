@@ -2072,7 +2072,8 @@ eine Verdichtung ihn wieder schrumpfen lässt (nach einer Verdichtung geht der V
 ab `messages_from = 0` neu raus). Mit ctxman trägt er zusätzlich jedes Segment
 einzeln samt Zustand (live/ausgelagert/verdichtet/verdrängt) und Policy (`ctx`), und
 die GC-Ereignisse der Session (`segment_externalized`, `compaction_completed`,
-`watermark_crossed`, …) gehen je Schritt als [`CTX_EVENTS`]-Datensatz auf den Bus —
+`watermark_crossed`, …) gehen je Schritt als [`CTX_EVENTS`]-Datensatz auf den Bus,
+together with `compaction_failed` (`level`, `error`) from agentkit when a GC fails —
 vorher landeten sie nur in `<ctx>/events.jsonl`, bei Helfern ohne `state_dir` nirgends.
 Daraus baut der Kontext-Reiter von agentkit-viz Speicherkarte, Token-Verlauf und
 GC-Strom. Python kennt beides nicht; es ist reine Diagnose neben dem Ereignisstrom und

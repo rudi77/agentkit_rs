@@ -244,7 +244,7 @@ const SCHWELLE_FARBE = { ok: "#22c55e", soft: "#eab308", hard: "#f97316", emerge
 const CTX_EREIGNIS_FARBE = {
   segment_appended: "#3b82f6", segment_externalized: "#f59e0b",
   segment_evicted: "#ef4444", unit_evicted: "#dc2626",
-  compaction_started: "#14b8a6", compaction_completed: "#0d9488",
+  compaction_started: "#14b8a6", compaction_completed: "#0d9488", compaction_failed: "#b91c1c",
   fact_promoted: "#ec4899", frame_pushed: "#22d3ee", frame_popped: "#06b6d4",
   ref_expanded: "#a3e635", static_epoch_bumped: "#8b5cf6",
   blob_swept: "#64748b", watermark_crossed: "#f97316", render_served: "#10b981",
@@ -258,6 +258,7 @@ const CTX_EREIGNIS_TEXT = {
   unit_evicted: "Tool-Aufruf samt Ergebnis verdrängt",
   compaction_started: "Verdichtung gestartet",
   compaction_completed: "verdichtet (Zusammenfassung ersetzt Segmente)",
+  compaction_failed: "Verdichtung gescheitert (der Kontext wächst weiter)",
   fact_promoted: "Fakt ins Langzeitgedächtnis übernommen",
   ref_expanded: "ausgelagerten Inhalt zurückgeholt (Page Fault)",
   watermark_crossed: "Schwelle überschritten",
@@ -609,7 +610,7 @@ function tokenZeitleiste(k, m) {
   }
   const gc = new Map();
   for (const e of k.ctx_events) {
-    if (!["segment_externalized", "compaction_completed", "segment_evicted", "unit_evicted", "watermark_crossed"].includes(e.event_type)) continue;
+    if (!["segment_externalized", "compaction_completed", "compaction_failed", "segment_evicted", "unit_evicted", "watermark_crossed"].includes(e.event_type)) continue;
     const liste = gc.get(e.seq) || [];
     liste.push(e);
     gc.set(e.seq, liste);

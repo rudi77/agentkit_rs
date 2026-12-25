@@ -158,11 +158,31 @@ pub fn compact(agent: &mut Agent, rest: &[&str]) -> Vec<SlashLine> {
     // From the report, not `memory.tokens()`: with ctxman `memory` is only the
     // mirror and would show the same number before and after.
     let before = context_report(agent).total;
-    lines.push(if agent.compact_now(Some(hint.as_str())) {
+    let compacted = agent.compact_now(Some(hint.as_str()));
+    #[cfg(feature = "ctxman")]
+    let error = agent.context.as_ref().and_then(|c| c.compaction_error());
+    #[cfg(not(feature = "ctxman"))]
+    let error: Option<String> = None;
+    if let Some(error) = &error {
+        lines.push(line(
+            Tone::Warning,
+            format!("The compaction failed: {error}"),
+        ));
+    }
+    if !compacted && error.is_some() {
+        return lines;
+    }
+    let failed = error.is_some();
+    lines.push(if compacted {
         let after = context_report(agent).total;
         line(
             Tone::Success,
-            format!("✓ Context compacted (~{before} → ~{after} tokens)"),
+            match failed {
+                true => {
+                    format!("✓ Compacted only as far as possible without the model (~{before} → ~{after} tokens)")
+                }
+                false => format!("✓ Context compacted (~{before} → ~{after} tokens)"),
+            },
         )
     } else {
         line(
