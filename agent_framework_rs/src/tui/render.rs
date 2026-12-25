@@ -1055,7 +1055,6 @@ fn draw_diff_modal(
     let area = centered_rect(full, 90, 84);
     f.render_widget(Clear, area);
 
-    let lines = render_diff_lines(content, t);
     let title = if files == 0 {
         " ✦ Git Diff · keine Änderungen ".to_string()
     } else if files == 1 {
@@ -1076,13 +1075,15 @@ fn draw_diff_modal(
         .style(Style::default().bg(t.surface_popup));
 
     let inner_h = area.height.saturating_sub(2) as usize;
-    let max_scroll = lines.len().saturating_sub(inner_h);
+    let max_scroll = content.lines().count().saturating_sub(inner_h);
     *scroll = (*scroll).min(max_scroll);
     let clamped = *scroll;
 
-    let para = Paragraph::new(Text::from(lines))
-        .scroll((clamped as u16, 0))
-        .block(block);
+    // Only the lines in view: `Paragraph::scroll` ends at 65,535, and a large
+    // diff need not be formatted for every frame.
+    let visible = content.lines().skip(clamped).take(inner_h);
+    let visible = visible.collect::<Vec<_>>().join("\n");
+    let para = Paragraph::new(Text::from(render_diff_lines(&visible, t))).block(block);
     f.render_widget(para, area);
 
     if max_scroll > 0 {

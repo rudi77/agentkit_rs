@@ -5560,4 +5560,20 @@ mod tests {
         }
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn the_end_of_a_huge_diff_is_in_view() {
+        let mut app = app_bereit();
+        let content = (0..70_000).map(|n| format!("+line {n}\n")).collect();
+        app.overlay = Some(Overlay::Diff {
+            content,
+            files: 1,
+            scroll: 0,
+        });
+        let top = render_to_string(&mut app, 80, 24);
+        assert!(top.contains("+line 0 "), "{top}");
+        app.on_key(KeyCode::End, KeyModifiers::NONE);
+        let end = render_to_string(&mut app, 80, 24);
+        assert!(end.contains("+line 69999 "), "{end}");
+    }
 }
