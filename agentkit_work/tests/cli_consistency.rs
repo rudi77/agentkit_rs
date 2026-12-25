@@ -200,3 +200,30 @@ fn an_argument_too_many_is_refused() {
         .refused(&["list", "demo"])
         .contains("'demo' in 'work list'"));
 }
+
+/// #684: a script that asks for JSON must not get text because of a typo.
+#[test]
+fn an_unknown_format_is_refused_everywhere() {
+    let ws = Workspace::new("format");
+    let bad = ["--format", "jason"];
+    let create = ["create", "--title", "demo", "--objective", "x"];
+    let error = ws.refused(&[&create[..], &bad].concat());
+    assert!(error.contains("'work create --format'"), "{error}");
+    ws.demo(&[]);
+    for verb in [
+        "run", "budget", "status", "items", "events", "watch", "cleanup", "migrate",
+    ] {
+        let error = ws.refused(&[&[verb, "demo"][..], &bad].concat());
+        let expected = format!("Expected 'json' or 'text' for 'work {verb} --format'.");
+        assert!(error.contains(&expected), "{error}");
+    }
+    assert!(ws
+        .refused(&[&["list"][..], &bad].concat())
+        .contains("'work list --format'"));
+    assert!(ws
+        .ok(&["status", "demo", "--format", "JSON"])
+        .starts_with('{'));
+    assert!(ws
+        .ok(&["status", "demo", "--format", "text"])
+        .contains("demo"));
+}

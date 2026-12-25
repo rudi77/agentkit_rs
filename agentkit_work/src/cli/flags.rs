@@ -157,12 +157,11 @@ fn parse_flags(
                 };
                 return Err(format!("Missing value for '{name}' in 'work {cmd}'.{hint}"));
             };
-            if cmd == "cleanup"
-                && name == "--format"
-                && !v.eq_ignore_ascii_case("json")
-                && !v.eq_ignore_ascii_case("text")
-            {
-                return Err("Expected 'json' or 'text' for 'work cleanup --format'.".into());
+            let format = v.trim().to_lowercase();
+            if name == "--format" && !matches!(format.as_str(), "json" | "text") {
+                return Err(format!(
+                    "Expected 'json' or 'text' for 'work {cmd} --format'."
+                ));
             }
             values.insert(name.to_string(), v.to_string());
             all_values
@@ -214,6 +213,7 @@ pub(super) fn parse_flags_checked(
     })
 }
 
+/// The value has been checked in [`parse_flags`].
 pub(super) fn parse_format(v: Option<String>) -> OutputFormat {
     match v.map(|s| s.trim().to_lowercase()) {
         Some(ref s) if s == "json" => OutputFormat::Json,
