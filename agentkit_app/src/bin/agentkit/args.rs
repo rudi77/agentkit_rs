@@ -670,9 +670,24 @@ impl Opt {
 }
 
 fn parse_protect_paths(value: &str) -> Vec<String> {
-    value
-        .split(',')
-        .map(str::trim)
+    let mut parts = vec![String::new()];
+    let mut class = false;
+    for (i, c) in value.char_indices() {
+        match c {
+            // A comma in a class such as `[a,b]` belongs to the pattern.
+            ',' if !class => {
+                parts.push(String::new());
+                continue;
+            }
+            '[' => class = value[i..].contains(']'),
+            ']' => class = false,
+            _ => {}
+        }
+        parts.last_mut().expect("never empty").push(c);
+    }
+    parts
+        .iter()
+        .map(|s| s.trim())
         .filter(|s| !s.is_empty())
         .map(str::to_string)
         .collect()
@@ -2173,5 +2188,16 @@ mod tests {
         ]));
         assert_eq!(a.system.as_deref(), Some("Aus der Datei.\n"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn protected_paths_are_split_outside_of_a_class() {
+        for (value, parts) in [
+            ("a, b/*.py ,", &["a", "b/*.py"][..]),
+            ("src/[a,b,c].py,x", &["src/[a,b,c].py", "x"]),
+            ("a[1,b", &["a[1", "b"]),
+        ] {
+            assert_eq!(parse_protect_paths(value), parts);
+        }
     }
 }

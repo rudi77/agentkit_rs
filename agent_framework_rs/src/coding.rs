@@ -3548,7 +3548,8 @@ fn is_ignored(p: &Path) -> bool {
 /// Glob-Match (pathlib-Semantik): `**` matcht null+ Pfadsegmente, `*` beliebige
 /// Zeichen innerhalb eines Segments, `?` genau ein Zeichen.
 fn glob_match(pattern: &str, path: &str) -> bool {
-    let pat: Vec<&str> = pattern.split('/').filter(|s| !s.is_empty()).collect();
+    let parts = pattern.split('/');
+    let pat: Vec<&str> = parts.filter(|s| !matches!(*s, "" | ".")).collect();
     let seg: Vec<&str> = path.split('/').filter(|s| !s.is_empty()).collect();
     match_segs(&pat, &seg)
 }
@@ -3585,18 +3586,32 @@ fn match_segs(pat: &[&str], seg: &[&str]) -> bool {
 }
 
 /// Glob innerhalb EINES Pfadsegments: `*` = beliebig viele Zeichen, `?` = eines.
-/// Iterativ mit demselben Rücksprung-Verfahren wie [`match_segs`].
+/// `[…]` is one character of a class, see [`char_class`]. As plain text it
+/// matches too, because folders with names such as `[id]` exist.
 fn seg_match(pat: &str, s: &str) -> bool {
+    seg_match_as(pat, s, false) || (pat.contains('[') && seg_match_as(pat, s, true))
+}
+
+/// [`seg_match`] with or without character classes. Iterativ mit demselben
+/// Rücksprung-Verfahren wie [`match_segs`].
+fn seg_match_as(pat: &str, s: &str, classes: bool) -> bool {
     let p: Vec<char> = pat.chars().collect();
     let c: Vec<char> = s.chars().collect();
     let (mut pi, mut ci) = (0, 0);
     let (mut star, mut eaten) = (None, 0);
     while ci < c.len() {
-        if pi < p.len() && p[pi] == '*' {
+        let class = match p.get(pi) {
+            Some('[') if classes => char_class(&p[pi..], c[ci]),
+            _ => None,
+        };
+        if let Some((len, true)) = class {
+            pi += len;
+            ci += 1;
+        } else if pi < p.len() && p[pi] == '*' {
             star = Some(pi);
             eaten = ci;
             pi += 1;
-        } else if pi < p.len() && (p[pi] == '?' || p[pi] == c[ci]) {
+        } else if class.is_none() && pi < p.len() && (p[pi] == '?' || p[pi] == c[ci]) {
             pi += 1;
             ci += 1;
         } else if let Some(sp) = star {
@@ -3608,6 +3623,26 @@ fn seg_match(pat: &str, s: &str) -> bool {
         }
     }
     p[pi..].iter().all(|ch| *ch == '*')
+}
+
+/// The class at the start of `pat` as in Python's `fnmatch`: `[ab]`, `[a-z]`,
+/// `[!ab]`; a `]` in first place belongs to it. Returns the length of its
+/// spelling and whether `c` fits, `None` for a `[` that is never closed.
+fn char_class(pat: &[char], c: char) -> Option<(usize, bool)> {
+    let negated = pat.get(1) == Some(&'!');
+    let start = 1 + usize::from(negated);
+    let end = start + 1 + pat.get(start + 1..)?.iter().position(|x| *x == ']')?;
+    let (mut i, mut found) = (start, false);
+    while i < end {
+        if i + 2 < end && pat[i + 1] == '-' {
+            found |= (pat[i]..=pat[i + 2]).contains(&c);
+            i += 3;
+        } else {
+            found |= pat[i] == c;
+            i += 1;
+        }
+    }
+    Some((end + 1, found != negated))
 }
 
 /// All model-directed shells use this builder, including background commands.
@@ -5578,6 +5613,36 @@ mod tests {
             assert_eq!(ct.grep("needle", path, "**/*", 10).unwrap(), answer);
             assert_eq!(ct.glob_files("**/*", path, 10).unwrap(), answer);
         }
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn globs_know_a_leading_dot_and_character_classes() {
+        for (pattern, path, fits) in [
+            ("./src/*.py", "src/a.py", true),
+            ("src/./*.py", "src/a.py", true),
+            ("src/[ab].py", "src/a.py", true),
+            ("src/[ab].py", "src/c.py", false),
+            ("src/[!ab].py", "src/c.py", true),
+            ("src/[!ab].py", "src/a.py", false),
+            ("*[0-9].txt", "a1b2.txt", true),
+            ("*[0-9].txt", "a1b.txt", false),
+            ("[]x]", "]", true),
+            ("[a-]", "-", true),
+            // Names with brackets, and a bracket that is never closed.
+            ("app/[id]/*.ts", "app/[id]/page.ts", true),
+            ("[*.txt", "[a.txt", true),
+            ("[!", "[!", true),
+            ("[", "a", false),
+        ] {
+            assert_eq!(glob_match(pattern, path), fits, "{pattern} {path}");
+        }
+
+        let dir = temp_ws("glob_class");
+        let ct = CodingTools::new(dir.to_str().unwrap(), false)
+            .with_protected_paths(vec!["./src/[ab].py".into()]);
+        assert!(ct.ist_geschuetzt("src/a.py").is_some());
+        assert!(ct.ist_geschuetzt("src/c.py").is_none());
         std::fs::remove_dir_all(&dir).ok();
     }
 
