@@ -472,7 +472,8 @@ sonst:
   note at most 8,000, and a result that would fit uncut into `TRUNCATE_LIMIT` keeps fitting;
   a file that does not fit comes with the next call that reaches it. "Once" means once per
   conversation of one agent (registry): a sub-agent has its own context and gets the note
-  again, and `/clear`, a rewind or a compaction by the agent (`ToolRegistry::on_context_reset`)
+  again, and `/reset`, in the TUI also `/clear`, a rewind or a compaction by the agent
+  (`ToolRegistry::on_context_reset`)
   shows it again. When ctxman externalizes, evicts or compacts single results on its own, only
   the directories whose note came with those results are shown again (issue #379). The agent
   remembers which call carried which note (`tools::track_carrier`); the text of a result never
@@ -1175,6 +1176,8 @@ Other options include `-y/--yes` (skip approval prompts), `--steps`, `--no-color
 
 Slash commands in the session: `/help /clear /reset /plan /tools /skills /agents /export /context /model /compact
 /sessions /rewind /fork /mcp /exit`, plus own commands as `/NAME args` (see "Eigene Befehle").
+In the REPL `/clear` only clears the screen; in the TUI it starts a new conversation, like `/reset`,
+and the saved session is emptied too.
 `Ctrl-C` bricht die laufende Aufgabe kooperativ ab (zweimal = beenden).
 
 **Configuration** (`agentkit config init|path|show|trust`, see [`src/config.rs`](src/config.rs)):

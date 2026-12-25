@@ -1847,7 +1847,7 @@ Arbeitsverzeichnis. JSON-Profile bleiben gültig.
 | Befehl | Wirkung |
 |---|---|
 | `/help` | Hilfe anzeigen |
-| `/clear` | Bildschirm leeren |
+| `/clear` | clear the screen, the conversation stays. In the TUI the same command starts a new conversation, see [below](#builtin-commands-of-the-tui) |
 | `/reset` | Unterhaltung vergessen (neues Kurzzeitgedächtnis) |
 | `/plan` | aktuellen Plan anzeigen |
 | `/tools` | registrierte Werkzeuge auflisten |
@@ -2005,7 +2005,7 @@ where they conflict.
   instructions as its message, and the agent repeats it if the instructions allow it. This
   covers every write of the same model response. If the context management drops the
   instructions again during the same request, later writes run and repeat them.
-- After `/clear`, a rewind or a compaction the file is shown again with the next read. The
+- After `/reset` (in the TUI also `/clear`), a rewind or a compaction the file is shown again with the next read. The
   same happens when the context management drops the tool result that carried it.
 - Only `AGENTS.md` is read, never `CLAUDE.md`.
 - `grep` and `glob_files` do not trigger it.
@@ -2289,13 +2289,24 @@ In the **TUI**, keep typing while the agent works. Choose when to send the text.
 **Esc** cancels the run and discards pending messages and queued tasks.
 A worker crash also clears the queue. The REPL reads input at the next prompt.
 
-Das **TUI kennt einen Teil der Slash-Befehle** ebenfalls: `/help`, `/context` (`/ctx`,
-inkl. `/context alles`, `/context <n>` und `/context <agent>` für den Kontext eines
-Sub-Agenten), `/tools`, `/reset`, `/compact [hinweis]` und `/export [datei] [--json]`
-werden direkt im Fenster beantwortet, ohne das Modell zu fragen. Es ist bewusst weniger als im REPL —
-`/clear` und `/exit` haben eigene Tasten, MCP hat das F2-Panel. Alles, was nicht in der
-Liste steht, geht als normale Frage an den Agenten; ein Tippfehler wie `/toosl` wird
-also beantwortet statt abgewiesen.
+<a id="builtin-commands-of-the-tui"></a>
+**Built-in commands of the TUI.** They are answered in the window; only `/plan TASK` and
+`/compact` can call the model. `/` opens a list with a short description of each:
+
+`/help`, `/clear` (also `/new`), `/reset`, `/image`, `/context` (also `/ctx`, `/context alles`,
+`/context <n>`, and `/context <agent>` for the context of a sub-agent), `/compact [hint]`, `/diff`,
+`/mcp`, `/mode`, `/plan`, `/tools`, `/status`, `/model`, `/theme`, `/tips`, `/keybindings`,
+`/export [file] [--json]`, `/add-dir`, `/workspace`, `/undo`, `/rewind`, `/fork`, `/sessions`,
+`/permissions`, `/init` and `/exit`.
+
+**`/clear` differs from the REPL.** There it only clears the screen. In the TUI it starts a new
+conversation: the history is gone, in the saved session file too. `/reset` does the same but
+leaves the text in the window. To keep the old conversation, save it first with
+`/export FILE --json`.
+
+While the list is open, Enter runs the selected command: `/clea` and Enter is `/clear`. A name
+that matches nothing goes to the agent as a normal question, so a typo such as `/toosl` is
+answered instead of rejected.
 
 Own commands (`/NAME args`, see [above](#17-repl-befehle-und-tui-tasten)) work in the TUI as
 in the REPL: the `/` popup and `/help` list them, and a built-in TUI command of the same name
