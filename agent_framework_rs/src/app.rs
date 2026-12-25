@@ -240,8 +240,7 @@ pub fn load_dotenv() {
     };
     let (setzen, gesperrt) = parse_dotenv(&text);
     for (k, v) in setzen {
-        if std::env::var(&k).is_err() {
-            std::env::set_var(&k, v);
+        if std::env::var(&k).is_err() && crate::config::set_env(".env", &k, &v) {
             AUS_DOTENV.lock().unwrap().push(k);
         }
     }
