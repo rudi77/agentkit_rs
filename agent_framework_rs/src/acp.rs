@@ -685,7 +685,7 @@ fn permission_asker(wire: Arc<Wire>, sid: String, mode: Arc<Mutex<SessionMode>>)
             return true;
         }
         let programme = crate::config::shell_programme(command);
-        let programm = programme.join(", ");
+        let programm = crate::visible_text(&programme.join(", "));
         if crate::config::ohne_rueckfrage(command, |p| erlaubt.lock().unwrap().contains(p)) {
             return true;
         }
@@ -710,7 +710,7 @@ fn permission_asker(wire: Arc<Wire>, sid: String, mode: Arc<Mutex<SessionMode>>)
                 "sessionId": sid,
                 "toolCall": {
                     "toolCallId": format!("freigabe-{n}"),
-                    "title": title,
+                    "title": crate::visible_text(&title),
                     "kind": kind,
                     "status": "pending",
                     "rawInput": raw_input,
@@ -773,6 +773,7 @@ fn run_turn(
     if stop != "end_turn" || !is_plan(&plan) {
         return Ok(stop);
     }
+    let shown = crate::visible_text(&plan);
     let antwort = wire.request(
         "session/request_permission",
         json!({
@@ -782,7 +783,7 @@ fn run_turn(
                 "title": "Plan umsetzen?",
                 "kind": "switch_mode",
                 "status": "pending",
-                "content": [{"type": "content", "content": {"type": "text", "text": plan}}],
+                "content": [{"type": "content", "content": {"type": "text", "text": shown}}],
             },
             "options": [
                 {"optionId": "plan_auto", "name": "Ja, Befehle automatisch", "kind": "allow_always"},

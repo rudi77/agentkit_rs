@@ -599,7 +599,7 @@ fn draw_approval_card(app: &mut App, f: &mut Frame, area: Rect) {
     // Keep the choices visible while paging through the wrapped command.
     let inner = block.inner(area);
     let height = inner.height.saturating_sub(APPROVAL_CHOICES.len() as u16);
-    let command = Paragraph::new(cmd.as_str())
+    let command = Paragraph::new(crate::visible_text(cmd))
         .style(fg(t.text).bg(t.surface_code))
         .wrap(Wrap { trim: false });
     let rows = command.line_count(inner.width);

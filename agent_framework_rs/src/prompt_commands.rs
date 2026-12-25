@@ -107,6 +107,40 @@ pub fn printable_text(text: &str) -> String {
     text.replace(|c: char| c.is_control() && c != '\n' && c != '\t', " ")
 }
 
+/// [`printable_text`] for a text the user decides on, such as a command that
+/// waits for approval: characters that are invisible or change the order of
+/// the ones around them appear as `<U+202E>`. Elsewhere they are legitimate
+/// (Arabic, Hebrew). What makes one emoji out of several signs stays.
+pub fn visible_text(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut before = ' ';
+    for c in printable_text(text).chars() {
+        let emoji =
+            matches!(before, '\u{2190}'..='\u{2bff}' | '\u{1f000}'..='\u{1faff}' | '\u{fe0f}');
+        before = c;
+        match c {
+            '\u{200d}' | '\u{fe0f}' if emoji => out.push(c),
+            '\u{ad}'
+            | '\u{34f}'
+            | '\u{61c}'
+            | '\u{115f}'..='\u{1160}'
+            | '\u{17b4}'..='\u{17b5}'
+            | '\u{180b}'..='\u{180f}'
+            | '\u{200b}'..='\u{200f}'
+            | '\u{2028}'..='\u{202e}'
+            | '\u{2060}'..='\u{206f}'
+            | '\u{3164}'
+            | '\u{fe00}'..='\u{fe0f}'
+            | '\u{feff}'
+            | '\u{ffa0}'
+            | '\u{fff9}'..='\u{fffb}'
+            | '\u{e0000}'..='\u{e0fff}' => out.push_str(&format!("<U+{:04X}>", c as u32)),
+            _ => out.push(c),
+        }
+    }
+    out
+}
+
 /// Removes the commands a built-in slash command shadows and returns one
 /// warning per removed command. The built-in wins: a file must not change what
 /// `/exit` or `/undo` does. Warned here, once, because the frontend calls this
@@ -241,5 +275,17 @@ mod tests {
         let notice = c.settings_notice().unwrap();
         assert!(notice.contains("model, tools"), "{notice}");
         assert!(notice.contains("agentkit run review"), "{notice}");
+    }
+
+    #[test]
+    fn visible_text_shows_what_a_terminal_hides() {
+        assert_eq!(
+            visible_text("rm a.txt # \u{202e}txt.b\u{200b}\x1b[2J\n\u{e0041}"),
+            "rm a.txt # <U+202E>txt.b<U+200B> [2J\n<U+E0041>"
+        );
+        // Two names that would look the same.
+        assert_eq!(visible_text("a\u{34f} a\u{fe0f}"), "a<U+034F> a<U+FE0F>");
+        let plain = "echo 'Größe 你好 שלום 😀 ⚠️ 👩‍💻' | tee x\ty";
+        assert_eq!(visible_text(plain), plain);
     }
 }

@@ -3082,7 +3082,8 @@ fn default_approve(command: &str) -> bool {
 
 fn prompt_shell(command: &str, mut input: impl std::io::BufRead) -> bool {
     use std::io::{self, Write};
-    print!("\n⚠️  Run shell command?\n  {command}\n[y/N] ");
+    let shown = crate::visible_text(command);
+    print!("\n⚠️  Run shell command?\n  {shown}\n[y/N] ");
     io::stdout().flush().ok();
     let mut ans = String::new();
     if input.read_line(&mut ans).is_err() {
