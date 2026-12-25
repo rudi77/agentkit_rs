@@ -152,3 +152,51 @@ fn a_canceled_item_is_refused_as_a_dependency() {
     }
     assert_eq!(ws.json(&["items", "demo", "--format", "json"]), before);
 }
+
+/// #683: an argument no verb would act on is an error.
+#[test]
+fn an_argument_too_many_is_refused() {
+    let ws = Workspace::new("arguments");
+    let error = ws.refused(&[
+        "create",
+        "--title",
+        "My",
+        "Project",
+        "--objective",
+        "Build",
+        "a",
+        "REST",
+        "API",
+    ]);
+    assert!(error.contains("'Project' in 'work create'"), "{error}");
+    assert_eq!(ws.json(&["list", "--format", "json"]), json!([]));
+
+    ws.demo(&[]);
+    for args in [
+        &["approve", "W-1", "W-2", "-p", "demo"][..],
+        &["reject", "W-1", "W-2", "-p", "demo", "--reason", "no"],
+        &["retry", "W-1", "W-2", "-p", "demo"],
+        &["edit-item", "W-1", "W-2", "-p", "demo", "--title", "x"],
+        &["delete-item", "W-1", "W-2", "-p", "demo"],
+        &["run", "demo", "W-2"],
+        &["budget", "demo", "W-2", "--max-steps", "3"],
+        &["status", "demo", "W-2"],
+        &["items", "demo", "W-2"],
+        &["events", "demo", "W-2"],
+        &["watch", "demo", "W-2"],
+        &["pause", "demo", "W-2"],
+        &["cancel", "demo", "W-2"],
+        &["cleanup", "demo", "W-2"],
+        &["migrate", "demo", "W-2"],
+        &["add-items", "demo", "W-2", "--items", "x"],
+    ] {
+        let error = ws.refused(args);
+        assert!(
+            error.contains("Unexpected argument 'W-2'"),
+            "{args:?}: {error}"
+        );
+    }
+    assert!(ws
+        .refused(&["list", "demo"])
+        .contains("'demo' in 'work list'"));
+}
