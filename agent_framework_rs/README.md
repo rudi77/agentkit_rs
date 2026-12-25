@@ -555,7 +555,7 @@ sonst:
 - **Automatisch verwaltete Sitzungen** (`src/sessions.rs`, kein Python-Pendant). Eine
   REPL-Sitzung am Terminal schreibt ihren Verlauf ohne Flag nach
   `<config_dir>/sessions/<projekt>/<UTC-Zeitstempel>.json`; `--continue` setzt die jüngste
-  fort, `--resume` lässt aus der Liste wählen, `/sessions` zeigt sie. Bewusst **keine**
+  fort (also with a task on the command line), `--resume` lässt aus der Liste wählen, `/sessions` zeigt sie. Bewusst **keine**
   Index-Datei: Titel, Zug-Zahl und Alter kommen aus der Datei selbst (mtime + erste
   User-Nachricht) — ein zweiter, parallel zu pflegender Index wäre nur eine weitere
   Fehlerquelle. Das Format ist dasselbe wie `--session` und `/export --json`, die Dateien

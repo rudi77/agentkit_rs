@@ -65,7 +65,7 @@ use pipe::{
 use render::{MarkdownStream, Renderer};
 use repl::{banner, repl, ReplCtx};
 use server::{run_acp, run_mcp_serve};
-use sitzung::{load_session, resolve_session};
+use sitzung::{continue_one_shot, load_session, resolve_session};
 use terminal::{eprintln, println};
 use verben::{
     emit_pdf_text, resolve_command, run_checkpoints_cmd, run_config_cmd, run_gateway_cmd,
@@ -318,10 +318,9 @@ fn main() -> std::io::Result<()> {
         && enable_vt();
     let pal = if color { Pal::color() } else { Pal::plain() };
 
-    // One-shot (`-p`) hat keinen Verlauf zum Fortsetzen — ein still ignoriertes
-    // Flag wäre schlimmer als eine Absage.
-    if (args.continue_last || args.resume) && args.print_mode {
-        eprintln!("[WARN] --continue/--resume wirken nur interaktiv — hier ignoriert.");
+    // Ein still ignoriertes Flag wäre schlimmer als eine Absage.
+    if !interactive && args.session.is_none() {
+        continue_one_shot(&mut args);
     }
 
     #[cfg(feature = "tui")]

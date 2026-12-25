@@ -2201,6 +2201,7 @@ Benchmark-Pipeline sollen keine Dateien hinterlassen.
 ```bash
 agentkit -c                    # jüngste Sitzung dieses Projekts fortsetzen
 agentkit --continue            #   (dasselbe, lang)
+agentkit -c "and now the tests" # one more task for it, without a prompt
 agentkit --resume              # Liste zeigen und auswählen
 agentkit --session sitzung.json # bestimmte Datei fortsetzen
 /sessions                      # im REPL: Liste mit Alter, Zug-Zahl und erster Frage
