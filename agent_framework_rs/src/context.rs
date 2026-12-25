@@ -1520,12 +1520,22 @@ fn check_overlay_keys(obj: &serde_json::Map<String, Value>) -> Result<(), String
     }
     if let Some(kinds) = obj.get("kinds").and_then(Value::as_object) {
         for (kind, v) in kinds {
+            // As a list, the format would take the fields by position.
+            if v.is_array() {
+                return Err(format!("--ctx-policy: kinds.{kind} must be a JSON object"));
+            }
             if let Some(kp) = v.as_object() {
-                check(
-                    kp,
-                    &["ttl_turns", "externalize", "refetchable", "promote"],
-                    &format!("kinds.{kind}"),
-                )?;
+                // Known to the policy format, but nothing reads them.
+                for key in ["refetchable", "promote"] {
+                    if kp.contains_key(key) {
+                        return Err(format!(
+                            "--ctx-policy: kinds.{kind}.{key} has no effect, leave it out \
+                             ('refetchable' belongs to a single segment, facts are promoted \
+                             from every kind)"
+                        ));
+                    }
+                }
+                check(kp, &["ttl_turns", "externalize"], &format!("kinds.{kind}"))?;
             }
         }
     }
@@ -2015,5 +2025,30 @@ mod tests {
         let shown: u64 = stats.iter().map(|s| s.tokens).sum();
         assert_eq!(shown as i64, ctx.tokens_total());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #651: a policy field without an effect is refused, not accepted silently.
+    #[test]
+    fn policy_fields_of_a_kind_without_an_effect_are_refused() {
+        let check = |kind: Value| {
+            let overlay = serde_json::json!({"kinds": {"tool_result": kind}});
+            check_overlay_keys(overlay.as_object().unwrap())
+        };
+        assert_eq!(
+            check(serde_json::json!({"ttl_turns": 3, "externalize": true})),
+            Ok(())
+        );
+        let error = check(serde_json::json!([3, true, true, true])).unwrap_err();
+        assert!(
+            error.contains("kinds.tool_result must be a JSON object"),
+            "{error}"
+        );
+        for key in ["refetchable", "promote"] {
+            for value in [true, false] {
+                let error = check(serde_json::json!({ key: value })).unwrap_err();
+                let field = format!("kinds.tool_result.{key} has no effect");
+                assert!(error.contains(&field), "{error}");
+            }
+        }
     }
 }

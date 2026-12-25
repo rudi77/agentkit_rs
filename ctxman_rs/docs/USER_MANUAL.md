@@ -247,8 +247,8 @@ policy.externalize_threshold_tokens = 500;
 policy.kinds.insert("mein_kind".into(), KindPolicy {
     ttl_turns: Some(5),      // None = ∞ (nie TTL-evicten)
     externalize: true,       // Kandidat für Blob-Auslagerung
-    refetchable: false,
-    promote: false,
+    refetchable: false, // wire format only, no effect
+    promote: false,     // wire format only, no effect
 });
 ```
 

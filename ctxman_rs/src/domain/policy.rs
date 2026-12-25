@@ -23,8 +23,12 @@ pub struct KindPolicy {
     pub ttl_turns: Option<u32>,
     #[serde(default)]
     pub externalize: bool,
+    /// Wire format only, nothing reads it: the GC goes by the `refetchable` of
+    /// the single segment.
     #[serde(default)]
     pub refetchable: bool,
+    /// Wire format only, nothing reads it: facts are promoted from the whole
+    /// compaction window, whatever its kinds.
     #[serde(default)]
     pub promote: bool,
 }
