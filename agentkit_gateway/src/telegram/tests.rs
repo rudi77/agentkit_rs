@@ -371,3 +371,34 @@ fn the_wait_for_an_album_ends() {
     assert_eq!(events, [(String::new(), 4)]);
     assert_eq!(offsets, [0, 0, 0, 0, 5]);
 }
+
+/// #722: two bots in one group do not take each other's commands.
+#[test]
+fn a_command_for_another_bot_is_not_delivered() {
+    let texts = [
+        "/new@other_bot",
+        "/STOP@My_Bot now",
+        "/stop",
+        "hello @other_bot",
+        "/srv/x@y is a path",
+        "/new@other_bot please",
+        "/new@other_bot, please",
+        "/stop@my_bot!",
+    ];
+    let updates = texts
+        .iter()
+        .zip(1..)
+        .map(|(text, id)| text_update(id, text));
+    let (events, _) = receive(vec![ok(updates.collect())]);
+    let delivered: Vec<&str> = events.iter().map(|(text, _)| text.as_str()).collect();
+    assert_eq!(
+        delivered,
+        [
+            "/STOP now",
+            "/stop",
+            "hello @other_bot",
+            "/srv/x@y is a path",
+            "/stop"
+        ]
+    );
+}

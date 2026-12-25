@@ -215,10 +215,8 @@ impl Channel for Telegram {
 
     fn receive(&self, deliver: &mut dyn FnMut(Inbound)) -> Result<(), String> {
         let me = self.call("getMe", &json!({})).map_err(|e| e.message)?;
-        eprintln!(
-            "[gateway] telegram: connected as @{}",
-            me["username"].as_str().unwrap_or("?")
-        );
+        let name = me["username"].as_str().unwrap_or("?");
+        eprintln!("[gateway] telegram: connected as @{name}");
         let (mut offset, mut backoff) = (0, 1);
         loop {
             let updates = match self.poll(offset, POLL_SECONDS) {
@@ -241,7 +239,11 @@ impl Channel for Telegram {
                     let _ = self.call("answerCallbackQuery", &json!({"callback_query_id": id}));
                 }
             }
-            parse_updates(&updates).into_iter().for_each(&mut *deliver);
+            for mut inbound in parse_updates(&updates) {
+                if is_for(name, &mut inbound.event) {
+                    deliver(inbound);
+                }
+            }
         }
     }
 
@@ -419,6 +421,34 @@ fn parse_updates(updates: &[Value]) -> Vec<Inbound> {
         }
     }
     parsed
+}
+
+/// In a group a command can name its bot (`/stop@my_bot`). `false`: it names
+/// another one. The own name is taken off.
+fn is_for(name: &str, event: &mut InboundEvent) -> bool {
+    let InboundEvent::Message { text, .. } = event else {
+        return true;
+    };
+    let word = text.trim_start().split(char::is_whitespace).next();
+    let word = word.and_then(|word| word.strip_prefix('/'));
+    let Some((command, rest)) = word.and_then(|word| word.split_once('@')) else {
+        return true;
+    };
+    let part_of_a_name = |c: char| c.is_ascii_alphanumeric() || c == '_';
+    // Without the punctuation in `/stop@my_bot!`.
+    let bot = rest
+        .split(|c| !part_of_a_name(c))
+        .next()
+        .unwrap_or_default();
+    // `/srv/x@y` is a path.
+    if bot.is_empty() || command.is_empty() || !command.chars().all(part_of_a_name) {
+        return true;
+    }
+    let own = bot.eq_ignore_ascii_case(name);
+    if own {
+        *text = text.replacen(&format!("@{rest}"), "", 1);
+    }
+    own
 }
 
 /// `None` for everything that is neither content nor a click, such as a new
