@@ -349,11 +349,20 @@ fn repl_piped(agent: &mut Agent, renderer: &mut Renderer, ctx: &ReplCtx) -> bool
     loop {
         print!("\n{}{PROMPT}{}", pal.green, pal.reset);
         let _ = std::io::stdout().flush();
-        let mut line = String::new();
-        if stdin.lock().read_line(&mut line).unwrap_or(0) == 0 {
+        // Bytes: a line in another encoding is not the end of the input.
+        let mut line = Vec::new();
+        let read = stdin
+            .lock()
+            .read_until(b'\n', &mut line)
+            .unwrap_or_else(|e| {
+                eprintln!("[ERROR] stdin: {e}");
+                0
+            });
+        if read == 0 {
             println!("\n{}Bye.{}", pal.gray, pal.reset);
             return true;
         }
+        let line = String::from_utf8_lossy(&line);
         let user = line.trim();
         if user.is_empty() {
             continue;
