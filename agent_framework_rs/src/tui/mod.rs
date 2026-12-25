@@ -5777,4 +5777,13 @@ mod tests {
         assert_eq!(editor_command(value), (value.to_string(), vec![]));
         std::fs::remove_dir_all(&dir).ok();
     }
+
+    #[test]
+    fn the_approval_card_shows_hidden_characters() {
+        let mut app = app_bereit();
+        let (answer, _rx) = mpsc::channel();
+        app.pending = Some(("rm a.txt # \u{202e}ohce".to_string(), answer));
+        let card = render_to_string(&mut app, 80, 24);
+        assert!(card.contains("rm a.txt # <U+202E>ohce"), "{card}");
+    }
 }

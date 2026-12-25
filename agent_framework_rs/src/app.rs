@@ -762,7 +762,7 @@ pub fn klaere_projekt_allow(workspace: &str, interaktiv: bool) {
         datei.display()
     );
     for eintrag in &offen {
-        eprintln!("     {eintrag}");
+        eprintln!("     {}", crate::visible_text(eintrag));
     }
     eprintln!("   Die Datei gehört zum Projekt — übernimm die Liste nur, wenn du ihr vertraust.");
     eprint!("   Übernehmen und für dieses Projekt merken? [j/N] › ");

@@ -238,6 +238,10 @@ pub(super) fn confirm_shell(
     notify("agentkit: Freigabe nötig", notify_on);
     // Was „immer" sich merken würde — bei einer Kette alle Programme.
     let prog = agentkit::config::shell_programme(command).join(", ");
+    let (prog, shown) = (
+        agentkit::visible_text(&prog),
+        agentkit::visible_text(command),
+    );
 
     // Ab hier gehört die Statuszeile der Rückfrage — der Spinner im Hauptthread
     // muss draußen bleiben, sonst überschreibt sein `\r` die Auswahlzeile.
@@ -259,7 +263,7 @@ pub(super) fn confirm_shell(
     eprint!("\r{}\r", " ".repeat(20));
 
     eprintln!(
-        "\n{}⚠  Shell-Befehl ausführen?{}\n  {}{command}{}",
+        "\n{}⚠  Shell-Befehl ausführen?{}\n  {}{shown}{}",
         pal.yellow, pal.reset, pal.bold, pal.reset
     );
     eprint!(
