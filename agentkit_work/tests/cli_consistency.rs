@@ -227,3 +227,35 @@ fn an_unknown_format_is_refused_everywhere() {
         .ok(&["status", "demo", "--format", "text"])
         .contains("demo"));
 }
+
+/// #685: the status of a project follows its run.
+#[test]
+fn the_status_of_a_project_follows_its_run() {
+    let shown = |ws: &Workspace, expected: &str| {
+        let list = ws.json(&["list", "--format", "json"]);
+        assert_eq!(list[0]["status"], expected, "{list}");
+        let line = format!("demo\t{expected}\tdemo");
+        assert!(ws.ok(&["list"]).contains(&line), "{line}");
+        let status = ws.json(&["status", "demo", "--format", "json"]);
+        assert_eq!(status["status"], expected, "{status}");
+        let watch = ws.json(&["watch", "demo", "--format", "json"]);
+        assert_eq!(watch["status"], expected, "{watch}");
+    };
+    let ws = Workspace::new("completed");
+    ws.demo(&[]);
+    shown(&ws, "active");
+    ws.cli(&["run", "demo"], vec![vec![Chunk::text("done")]]);
+    shown(&ws, "completed");
+
+    let ws = Workspace::new("retried");
+    ws.demo(&["--max-attempts", "1"]);
+    ws.cli(&["run", "demo"], vec![]);
+    shown(&ws, "completed");
+    ws.ok(&["retry", "W-1", "-p", "demo", "--extra-attempts", "1"]);
+    shown(&ws, "active");
+
+    let ws = Workspace::new("canceled_project");
+    ws.demo(&[]);
+    ws.ok(&["cancel", "demo"]);
+    shown(&ws, "canceled");
+}

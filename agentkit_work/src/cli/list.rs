@@ -39,32 +39,35 @@ pub(super) fn cmd_list(args: &[String], out: &mut dyn Write, err: &mut dyn Write
     // gerade"). Ein Leser braucht keine Sperre mehr, also gibt es diesen Fall
     // nicht mehr — nur ein Verzeichnis ohne lesbares Journal (echter
     // Datenmüll) wird weiterhin stillschweigend übersprungen.
-    let mut projects: Vec<WorkProject> = Vec::new();
+    let mut projects: Vec<(WorkProject, &str)> = Vec::new();
     if let Ok(entries) = fs::read_dir(&root) {
         for entry in entries.flatten() {
             if !entry.path().is_dir() {
                 continue;
             }
             match WorkStore::open_read_only(entry.path()) {
-                Ok(state) => projects.extend(state.project),
+                Ok(state) => {
+                    let status = project_status_str(&state);
+                    projects.extend(state.project.map(|p| (p, status)));
+                }
                 // Hidden, a project would seem lost after an upgrade.
                 Err(e @ WorkError::Outdated(_)) => report_work_error(err, &e),
                 Err(_) => {}
             }
         }
     }
-    projects.sort_by(|a, b| a.id.cmp(&b.id));
+    projects.sort_by(|(a, _), (b, _)| a.id.cmp(&b.id));
 
     match format {
         OutputFormat::Json => {
             let doc: Vec<Value> = projects
                 .iter()
-                .map(|p| {
+                .map(|(p, status)| {
                     json!({
                         "id": p.id,
                         "title": p.title,
                         "objective": p.objective,
-                        "status": project_status_str(p.status),
+                        "status": status,
                     })
                 })
                 .collect();
@@ -75,12 +78,12 @@ pub(super) fn cmd_list(args: &[String], out: &mut dyn Write, err: &mut dyn Write
             if projects.is_empty() {
                 let _ = writeln!(text, "Keine Vorhaben unter '{}'.", root.display());
             }
-            for p in &projects {
+            for (p, status) in &projects {
                 let _ = writeln!(
                     text,
                     "{}\t{}\t{}",
                     printable_line(&p.id),
-                    project_status_str(p.status),
+                    status,
                     printable_line(&p.title)
                 );
             }
