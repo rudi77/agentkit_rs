@@ -1156,7 +1156,10 @@ fn draw_help_modal(
             "Show or hide tool details and model thinking",
         ),
         row("Ctrl+R / /diff", "Farbige Git-Diff-Ansicht öffnen"),
-        row("Ctrl+P", "Befehls-Palette (Slash-Popup) öffnen"),
+        row(
+            "Ctrl+P",
+            "Open the command list (with an empty input field)",
+        ),
         row("F2 / /mcp", "Switch MCP servers and single tools on or off"),
         row(
             "/mcp retry [name]",

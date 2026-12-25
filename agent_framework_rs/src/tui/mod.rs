@@ -859,6 +859,11 @@ impl App {
             return;
         }
         if ctrl && code == KeyCode::Char('p') {
+            // The list needs the input field; a draft there is worth more.
+            if !matches!(self.input.text().as_ref(), "" | "/") {
+                self.set_toast("Ctrl+P needs an empty input field");
+                return;
+            }
             self.input.set_text("/");
             self.popup_dismissed = false;
             self.refresh_popup();
@@ -5693,5 +5698,21 @@ mod tests {
         app.show_status();
         assert_eq!(app.git_branch.as_deref(), Some("three"));
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
+    fn ctrl_p_keeps_a_draft() {
+        let mut app = app_bereit();
+        app.input.set_text("a long draft");
+        app.on_key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+        assert_eq!(app.input.text(), "a long draft");
+        assert!(app.popup.is_none() && app.toast.is_some());
+        app.input.clear();
+        // Twice is not a draft.
+        for _ in 0..2 {
+            app.on_key(KeyCode::Char('p'), KeyModifiers::CONTROL);
+            assert_eq!(app.input.text(), "/");
+            assert!(app.popup.is_some());
+        }
     }
 }
