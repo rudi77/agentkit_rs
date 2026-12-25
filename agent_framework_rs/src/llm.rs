@@ -1435,7 +1435,7 @@ mod openai {
     #[cfg(test)]
     fn parse_delta(payload: &str) -> Option<Chunk> {
         let v: Value = serde_json::from_str(payload).ok()?;
-        Some(delta_chunk(&v))
+        Some(delta_chunk(&v, &mut ToolSlots::default()))
     }
 
     /// Meldet ein SSE-Payload einen Fehler statt eines Deltas? Dann ist der
@@ -1500,25 +1500,73 @@ mod openai {
     fn sse_chunks(
         lines: impl Iterator<Item = std::io::Result<String>> + Send + 'static,
     ) -> ChunkStream {
+        let mut slots = ToolSlots::default();
         sse_event_stream(
             lines,
             Some("[DONE]"),
             "[DONE]",
-            |v: Value| match stream_error(&v) {
+            move |v: Value| match stream_error(&v) {
                 Some(e) => error_after(parse_usage(&v["usage"]), e),
-                None => SseStep::Chunk(delta_chunk(&v)),
+                None => SseStep::Chunk(delta_chunk(&v, &mut slots)),
             },
         )
     }
 
-    fn delta_chunk(v: &Value) -> Chunk {
+    /// Tells the tool calls of an answer apart if the server leaves out `index`.
+    #[derive(Default)]
+    struct ToolSlots {
+        /// Index and ID of each call, in the order of their arrival.
+        calls: Vec<(usize, String)>,
+        /// The indices of the last delta that named a call.
+        named: Vec<usize>,
+    }
+
+    impl ToolSlots {
+        /// The index of each entry of `calls`, all from one delta.
+        fn indices(&mut self, calls: &[Value]) -> Vec<usize> {
+            let mut out: Vec<usize> = Vec::new();
+            let mut named = false;
+            for (position, call) in calls.iter().enumerate() {
+                let id = call["id"].as_str().unwrap_or("");
+                named |= !id.is_empty();
+                let index = match call["index"].as_u64() {
+                    Some(index) => Some(index as usize),
+                    // A repeated ID in ONE delta means another call.
+                    None if !id.is_empty() => self
+                        .calls
+                        .iter()
+                        .find(|(index, known)| known == id && !out.contains(index))
+                        .map(|(index, _)| *index),
+                    // More of the arguments: of the last call if it is alone.
+                    None if calls.len() == 1 => self.named.last().copied(),
+                    None => self.named.get(position).copied(),
+                };
+                let index = index.unwrap_or_else(|| {
+                    named = true;
+                    let used = self.calls.iter().map(|(index, _)| index + 1);
+                    used.max().unwrap_or(0)
+                });
+                if !self.calls.iter().any(|(known, _)| *known == index) {
+                    self.calls.push((index, id.to_string()));
+                }
+                out.push(index);
+            }
+            if named {
+                self.named.clone_from(&out);
+            }
+            out
+        }
+    }
+
+    fn delta_chunk(v: &Value, slots: &mut ToolSlots) -> Chunk {
         let delta = &v["choices"][0]["delta"];
         let tool_calls = delta["tool_calls"]
             .as_array()
             .map(|arr| {
                 arr.iter()
-                    .map(|tc| ToolCallDelta {
-                        index: tc["index"].as_u64().unwrap_or(0) as usize,
+                    .zip(slots.indices(arr))
+                    .map(|(tc, index)| ToolCallDelta {
+                        index,
                         id: tc["id"].as_str().map(String::from),
                         name: tc["function"]["name"].as_str().map(String::from),
                         arguments: tc["function"]["arguments"].as_str().map(String::from),
@@ -2028,6 +2076,51 @@ mod openai {
             assert_eq!(id(None), None);
             assert!(id(Some("low")).is_some());
             assert_ne!(id(Some("low")), id(Some("high")));
+        }
+
+        /// Compatible servers may leave out `index` (issue #592).
+        #[test]
+        fn tool_calls_without_an_index_stay_apart() {
+            let indices = |chunks: &[Value]| -> Vec<usize> {
+                let mut slots = ToolSlots::default();
+                let calls = chunks.iter().flat_map(|calls| {
+                    let v = json!({"choices": [{"delta": {"tool_calls": calls}}]});
+                    delta_chunk(&v, &mut slots).delta.tool_calls
+                });
+                calls.map(|c| c.index).collect()
+            };
+            let call = |id: &str| json!({"id": id, "function": {"name": "f", "arguments": "{}"}});
+            let more = || json!({"function": {"arguments": "x"}});
+
+            assert_eq!(indices(&[json!([call("a"), call("b")])]), [0, 1]);
+            assert_eq!(indices(&[json!([more(), more()])]), [0, 1]);
+            // Spread over chunks, with the ID once, repeated or empty.
+            let chunks = [
+                json!([call("a")]),
+                json!([more()]),
+                json!([call("b")]),
+                json!([call("")]),
+                json!([call("a")]),
+            ];
+            assert_eq!(indices(&chunks), [0, 0, 1, 1, 0]);
+            // An index of the server is never replaced.
+            assert_eq!(indices(&[json!([{"index": 4, "id": "a"}])]), [4]);
+            assert_eq!(
+                indices(&[json!([{"index": 0, "id": "a"}, call("b")])]),
+                [0, 1]
+            );
+            // Several at once continue the calls named last, not the first ones.
+            let later = [
+                json!([call("a")]),
+                json!([call("b"), call("c")]),
+                json!([more(), more()]),
+                json!([more()]),
+                json!([more(), more()]),
+            ];
+            assert_eq!(indices(&later), [0, 1, 2, 1, 2, 2, 1, 2]);
+            // Two calls with the same ID; the agent gives the second another one.
+            let twins = json!([call("a"), call("a")]);
+            assert_eq!(indices(&[twins.clone(), twins]), [0, 1, 0, 1]);
         }
 
         /// Two resources can use the same deployment name (issue #586).
