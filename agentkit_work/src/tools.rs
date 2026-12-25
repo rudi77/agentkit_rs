@@ -332,6 +332,7 @@ pub struct WorkToolCtx {
     pub work_item_id: WorkItemId,
     pub attempt_id: AttemptId,
     pub agent_id: String,
+    /// The attempt limit of the item itself. A new item gets that of the budget.
     pub max_attempts: u32,
     /// `<projektverzeichnis>/artifacts`. MUSS relativ zur Workspace-Wurzel des
     /// ausführenden Agenten sein, nicht absolut: `work_artifact` meldet den
@@ -436,7 +437,7 @@ const DEFAULT_CLAIM_CONFIDENCE: f32 = 0.7;
 pub fn register_work_tools(tools: &mut ToolRegistry, store: Arc<WorkStore>, ctx: WorkToolCtx) {
     // ------------------------------------------------------- work_add_item
     let s = store.clone();
-    let (run_id, max_attempts) = (ctx.run_id.clone(), ctx.max_attempts);
+    let (run_id, own_attempts) = (ctx.run_id.clone(), ctx.max_attempts);
     let adding_attempt = ctx.attempt_id.clone();
     // Items must be created in the model's call order: with parallel tool
     // calls, whichever call ran first took the next ID and, with
@@ -537,6 +538,10 @@ pub fn register_work_tools(tools: &mut ToolRegistry, store: Arc<WorkStore>, ctx:
             let result = s.submit_with(move |snapshot| {
                 let id = snapshot.next_item_id();
                 snapshot.validate_dependencies(&id, &depends_on)?;
+                // As for `--items`: the item that adds this one may have got
+                // more attempts, or be older than the budget.
+                let project = snapshot.project.as_ref();
+                let max_attempts = project.map_or(own_attempts, |p| p.budget.max_attempts_per_item);
                 // `max_work_items` limits creation, and only creation: the
                 // scheduler executes every item that exists. Checked inside
                 // the writer lock, so parallel `work_add_item` calls of one
