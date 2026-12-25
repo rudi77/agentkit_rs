@@ -394,10 +394,21 @@ impl WorkingCopies {
             start.as_os_str(),
             mine.as_os_str(),
         ];
-        let text = self
-            .coding
-            .git_query(&self.base, &args)
-            .map_err(|_| conflict())?;
+        let merged = self.coding.git_answer(&self.base, &args)?;
+        // The number of conflicts, at most 127. Anything else is a failure, also
+        // no code at all after a signal.
+        match merged.status.code() {
+            Some(0) => {}
+            Some(1..=127) => return Err(conflict()),
+            _ => {
+                let text = String::from_utf8_lossy(&merged.stderr);
+                return Err(agentkit::one_line(
+                    &format!("git merge-file failed: {text}"),
+                    200,
+                ));
+            }
+        }
+        let text = merged.stdout;
         let mode = |path: &Path| fs::metadata(path).map(|m| m.permissions());
         let modes = mode(&mine).and_then(|m| Ok((m, mode(&start)?, mode(&theirs)?)));
         let (mine, start, theirs) = modes.map_err(|e| e.to_string())?;
@@ -949,5 +960,20 @@ mod tests {
         assert_eq!(report[0]["status"], "unchanged", "{report}");
         assert_eq!(report[1]["status"], "merged", "{report}");
         assert!(!base.exists());
+    }
+
+    /// #657: the merged text of a large file is longer than a tool result may be.
+    #[test]
+    fn changes_in_a_large_file_are_combined() {
+        let repo = Repo::new("large");
+        let line = "0123456789abcde\n";
+        let middle = line.repeat(400_000);
+        repo.write("a.txt", &format!("{line}{middle}{line}"));
+        let copies = repo.copies("");
+        write(&copies, "x/1", "a.txt", &format!("X\n{middle}{line}"));
+        write(&copies, "y", "a.txt", &format!("{line}{middle}Y\n"));
+        let report = copies.merge();
+        assert_eq!(report[1]["status"], "merged", "{report}");
+        assert!(repo.read("a.txt") == format!("X\n{middle}Y\n"));
     }
 }
