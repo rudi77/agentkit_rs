@@ -37,6 +37,7 @@ import argparse
 import itertools
 import json
 import os
+import shlex
 import shutil
 import statistics
 import subprocess
@@ -62,6 +63,10 @@ PREAMBLE = (
     "You are working in the repository in the current workspace. "
     "It is a plain Python project without third-party dependencies; `python3` is available.\n\n"
 )
+
+
+# `ExitCode::ContextError` of agentkit.
+CONFIGURATION_ERROR = 3
 
 
 def task_names() -> list[str]:
@@ -157,7 +162,7 @@ def run_agent(binary: Path, workspace: Path, home: Path, trace: Path, task: str,
     command = [
         str(binary), "-p", "-y", "-w", str(workspace),
         "--provider", args.provider, "--max-steps", str(args.max_steps),
-        "--trace", str(trace), *ARMS[arm], *args.agent_flags.split(),
+        "--trace", str(trace), *ARMS[arm], *shlex.split(args.agent_flags),
         "--", instruction,
     ]
     started = time.monotonic()
@@ -172,6 +177,9 @@ def run_agent(binary: Path, workspace: Path, home: Path, trace: Path, task: str,
         exit_code = 124
     seconds = round(time.monotonic() - started, 1)
     (trace.parent / f"{trace.name}.stderr.log").write_text(stderr)
+    # Not a result: the agent never started, and no other run will.
+    if exit_code == CONFIGURATION_ERROR:
+        sys.exit(f"agentkit refuses its options or its configuration:\n{stderr}")
     return {
         "task": task, "exit_code": exit_code, "seconds": seconds,
         "passed": verify(workspace, task), **metrics_from_trace(trace),
@@ -295,6 +303,14 @@ def summarize(trials: list[dict]) -> str:
 
 
 def main() -> int:
+    # Dieselbe .env wie die anderen Treiber, falls python-dotenv da ist. Before
+    # the parser: its defaults come from these variables.
+    try:
+        from dotenv import load_dotenv
+        load_dotenv(ROOT / ".env")
+    except ImportError:
+        pass
+
     parser = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     parser.add_argument("--gold", action="store_true",
                         help="Aufgabensatz ohne Modell prüfen (Referenzlösungen)")
@@ -314,12 +330,6 @@ def main() -> int:
 
     if args.gold:
         return gold_check()
-
-    try:  # Dieselbe .env wie die anderen Treiber, falls python-dotenv da ist.
-        from dotenv import load_dotenv
-        load_dotenv(ROOT / ".env")
-    except ImportError:
-        pass
 
     arms = [a.strip() for a in args.arms.split(",") if a.strip()]
     unknown = [a for a in arms if a not in ARMS]
