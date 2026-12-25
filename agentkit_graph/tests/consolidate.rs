@@ -288,3 +288,30 @@ fn nutzer_aussagen_belegen_der_recall_block_nicht() {
         "der Recall geht nicht mit hinaus: {gefragt}"
     );
 }
+
+/// #672: a proposal with a wrong type is left out, the others are recorded.
+#[test]
+fn one_malformed_proposal_does_not_discard_the_rest() {
+    let graph = sitzung();
+    let llm = Skript::neu(Ok(r#"{"claims": [
+        {"subject": "Port", "predicate": "is", "object": 8080},
+        {"subject": "", "predicate": "is", "object": "empty"},
+        {"subject": "Build", "predicate": "uses", "object": "cargo"},
+        "not a claim"
+    ]}"#));
+    let policy = ConsolidationPolicy {
+        max_claims: 1,
+        ..ConsolidationPolicy::default()
+    };
+    let report = consolidate(&llm, &verlauf(8), &graph, &policy)
+        .unwrap()
+        .unwrap();
+    assert_eq!(report.recorded, 1);
+    let index = graph.store.snapshot();
+    assert!(index.entities().any(|e| e.canonical_name == "cargo"));
+
+    // Nothing usable at all is not the same as nothing to record.
+    let llm = Skript::neu(Ok(r#"{"claims": [{"object": 8080}]}"#));
+    let error = consolidate(&llm, &verlauf(8), &graph, &policy).unwrap_err();
+    assert!(error.contains("expected form"), "{error}");
+}

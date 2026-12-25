@@ -87,8 +87,10 @@ Nie Schlüssel, Passwörter oder Tokens zitieren.
 
 #[derive(Deserialize)]
 struct Proposal {
+    /// Each one is read on its own ([`ProposedClaim`]): a wrong type in one of
+    /// them must not discard the others.
     #[serde(default)]
-    claims: Vec<ProposedClaim>,
+    claims: Vec<Value>,
 }
 
 #[derive(Deserialize)]
@@ -281,7 +283,19 @@ pub fn consolidate(
     );
     let access = graph.access.as_principal(PRINCIPAL);
     let mut report = ConsolidationReport::default();
-    for claim in proposal.claims.into_iter().take(policy.max_claims) {
+    let proposed = proposal.claims.len();
+    let claims = proposal
+        .claims
+        .into_iter()
+        .filter_map(|claim| serde_json::from_value::<ProposedClaim>(claim).ok());
+    let claims: Vec<ProposedClaim> = claims.collect();
+    if claims.is_empty() && proposed > 0 {
+        return Err("no proposal had the expected form".into());
+    }
+    for claim in claims {
+        if report.recorded >= policy.max_claims {
+            break;
+        }
         let status = match claim.status.as_deref().and_then(ClaimStatus::parse) {
             Some(ClaimStatus::Hypothesis) => ClaimStatus::Hypothesis,
             _ => ClaimStatus::Observation,
