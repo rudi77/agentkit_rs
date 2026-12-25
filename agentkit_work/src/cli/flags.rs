@@ -94,7 +94,8 @@ pub fn takes_value(name: &str) -> bool {
 /// bekannter Werte- noch ein bekannter Schalter-Flag ist, ist ein Fehler
 /// (Befund 1 des Security-Reviews): vorher wurde ein unbekanntes Flag
 /// stillschweigend geschluckt (Exit 0, keine Meldung) — ein Tippfehler in
-/// einem Skript sah dann wie ein erfolgreicher Lauf aus. Ein bei einem
+/// einem Skript sah dann wie ein erfolgreicher Lauf aus. The same holds for an
+/// argument too many: no verb acts on more than one. Ein bei einem
 /// ANDEREN Unterkommando gültiges Flag zählt hier genauso als unbekannt,
 /// deshalb bekommt jeder `cmd_*`-Aufruf seine eigene, engere Flag-Menge statt
 /// einer gemeinsamen.
@@ -180,6 +181,13 @@ fn parse_flags(
         } else {
             positionals.push(a.clone());
         }
+    }
+    // One ID; `create` and `list` have none.
+    let expected = usize::from(!matches!(cmd, "create" | "list"));
+    if let Some(extra) = positionals.get(expected) {
+        return Err(format!(
+            "Unexpected argument '{extra}' in 'work {cmd}'. A value with spaces needs quotes."
+        ));
     }
     Ok(Flags {
         values,
