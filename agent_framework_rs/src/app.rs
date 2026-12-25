@@ -66,6 +66,9 @@ const DOTENV_GESPERRT: &[&str] = &[
     // Das Token eines ACP-Servers (`agentkit acp --listen`): käme es aus dem
     // Verzeichnis, in dem er startet, kennte es jeder, der dort schreiben darf.
     "AGENTKIT_ACP_TOKEN",
+    // The bot of the chat gateway: a project would decide which bot serves the
+    // computer.
+    "AGENTKIT_TELEGRAM_TOKEN",
     crate::coding::WEB_FETCH_ENV,
     // Which MCP servers this process runs in: a project could keep the user's
     // own servers from starting.
@@ -2135,5 +2138,13 @@ mod tests {
         for off in ["0", "false", "off", "no", " OFF ", "False"] {
             assert!(!nested_instructions_from(Some(off)), "{off:?}");
         }
+    }
+
+    /// #720: the bot belongs to the user, as the access to their computer does.
+    #[test]
+    fn a_dotenv_does_not_choose_the_bot_of_the_gateway() {
+        let (set, refused) = parse_dotenv("AGENTKIT_TELEGRAM_TOKEN=1:x\nOTHER=1\n");
+        assert_eq!(set, [("OTHER".to_string(), "1".to_string())]);
+        assert_eq!(refused, ["AGENTKIT_TELEGRAM_TOKEN"]);
     }
 }
