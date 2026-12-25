@@ -65,6 +65,14 @@ pub(super) fn one_shot_promises(args: &Args) -> Vec<&'static str> {
 /// For the start of an interactive session (exit 3 on an error). The options
 /// that a profile can set for both kinds of run only get a warning.
 pub(super) fn check_interactive_flags(args: &Args) -> Result<(), String> {
+    // Nothing in a session reads them, so the task would never start.
+    if !args.prompt.trim().is_empty() || !args.files.is_empty() {
+        return Err(
+            "a task on the command line (text or -f) does not go into an interactive session. \
+             Leave out --repl or --tui, or type the task in the session."
+                .to_string(),
+        );
+    }
     let refused = one_shot_promises(args);
     if !refused.is_empty() {
         return Err(format!(
