@@ -46,17 +46,31 @@ pub fn token_datei() -> Option<PathBuf> {
 
 /// Das Token aus [`TOKEN_ENV`], sonst aus der Datei. `None`, wenn keines da ist.
 fn token_lesen() -> Option<String> {
-    let aus_env = std::env::var(TOKEN_ENV).ok();
+    let gefuellt = |t: String| Some(t.trim().to_string()).filter(|t| !t.is_empty());
     let aus_datei = || std::fs::read_to_string(token_datei()?).ok();
-    aus_env
-        .or_else(aus_datei)
-        .map(|t| t.trim().to_string())
-        .filter(|t| !t.is_empty())
+    // An empty variable counts as not set, as for the provider keys.
+    std::env::var(TOKEN_ENV)
+        .ok()
+        .and_then(gefuellt)
+        .or_else(|| aus_datei().and_then(gefuellt))
+}
+
+fn empty_file(path: &Path) -> String {
+    format!(
+        "{} exists without a usable token. Put the token into it; if no server uses          the file, delete it and `acp --listen` creates a new one.",
+        path.display()
+    )
 }
 
 /// Das Token der Brücke. Fehlt es, sagt die Meldung, wo es hingehört.
 pub fn token_laden() -> Result<String, String> {
     token_lesen().ok_or_else(|| {
+        if let Some(path) = token_datei().filter(|path| path.exists()) {
+            return match std::fs::read_to_string(&path) {
+                Ok(_) => empty_file(&path),
+                Err(e) => format!("{}: {e}", path.display()),
+            };
+        }
         let datei = token_datei()
             .map(|p| p.display().to_string())
             .unwrap_or_else(|| "<config_dir>/acp-token".to_string());
@@ -71,6 +85,11 @@ pub fn token_laden_oder_anlegen() -> Result<String, String> {
     }
     let datei = token_datei().ok_or("kein Konfigurationsverzeichnis für das Token")?;
     let fehler = |e: std::io::Error| format!("{}: {e}", datei.display());
+    if datei.exists() {
+        // Another process may have written it just now; it is never replaced.
+        std::fs::read_to_string(&datei).map_err(fehler)?;
+        return token_lesen().ok_or_else(|| empty_file(&datei));
+    }
     if let Some(dir) = datei.parent() {
         std::fs::create_dir_all(dir).map_err(fehler)?;
     }
