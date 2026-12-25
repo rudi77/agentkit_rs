@@ -1142,7 +1142,7 @@ impl CodingTools {
     fn liegt_in_git_dir(&self, path: &Path) -> bool {
         // The workspace itself may lie in a `.git` directory.
         let below = |p: &Path| names_git_dir(p.strip_prefix(&self.inner.workspace).unwrap_or(p));
-        below(path) || real_ancestor(path).is_some_and(|real| below(&real))
+        below(path) || matches!(real_ancestor(path), Ok(Some(real)) if below(&real))
     }
 
     /// The pattern that protects exactly this path, links not followed.
@@ -1215,7 +1215,7 @@ impl CodingTools {
         // Sieht der Pfad nach „im Workspace" aus, ist ein Symlink der Grund —
         // ohne das Ziel zu nennen, sucht das Modell den Fehler im Pfad selbst.
         Err(match real_ancestor(&resolved) {
-            Some(real) if resolved.starts_with(ws) => format!(
+            Ok(Some(real)) | Err(real) if resolved.starts_with(ws) => format!(
                 "Pfad außerhalb der Sandbox: {path} (ein Symlink führt nach {})",
                 real.display()
             ),
@@ -3101,8 +3101,9 @@ fn prompt_shell(command: &str, mut input: impl std::io::BufRead) -> bool {
 /// [`CodingTools::safe_read`], die je eine bzw. mehrere Wurzeln damit prüfen.
 fn unter_wurzel(resolved: &Path, wurzel: &Path) -> bool {
     match real_ancestor(resolved) {
-        Some(real) => real.starts_with(wurzel),
-        None => resolved.starts_with(wurzel),
+        Ok(Some(real)) => real.starts_with(wurzel),
+        Ok(None) => resolved.starts_with(wurzel),
+        Err(_) => false,
     }
 }
 
@@ -3239,22 +3240,29 @@ fn normalize(path: &Path) -> PathBuf {
 /// wird über sein Ziel weiterverfolgt: `canonicalize` scheitert an ihm, und der
 /// Rückfall auf das Elternverzeichnis ließ `write_file` die Datei am Linkziel
 /// ANLEGEN — außerhalb der Sandbox (#15).
-fn real_ancestor(path: &Path) -> Option<PathBuf> {
-    // Begrenzt, weil ein Link-Zyklus sonst endlos verfolgt würde.
+///
+/// The system follows the links in a target, not this function: read as text,
+/// `link/..` is another place. `Err` with the last place known for a target
+/// that cannot be settled, a cycle or a `..` below something that does not
+/// exist. No sandbox root contains such a path.
+fn real_ancestor(path: &Path) -> Result<Option<PathBuf>, PathBuf> {
+    // Begrenzt, weil ein Link-Zyklus sonst endlos verfolgt würde: 40 as on Linux.
     let mut links = 0;
     let mut current = path.to_path_buf();
     loop {
         if let Some(real) = kanonisch(&current) {
-            return Some(real);
+            return Ok(Some(real));
         }
-        let parent = current.parent()?.to_path_buf();
+        let Some(parent) = current.parent().map(Path::to_path_buf) else {
+            return Ok(None);
+        };
         match std::fs::read_link(&current) {
-            Ok(ziel) if links < 32 => {
+            Ok(ziel) if links < 40 => {
                 links += 1;
-                current = normalize(&kanonisch(&parent).unwrap_or(parent).join(ziel));
+                current = kanonisch(&parent).unwrap_or(parent).join(ziel);
             }
-            // Zyklus: das Ziel bleibt die Auskunft — öffnen lässt er sich ohnehin nicht.
-            Ok(ziel) => return Some(normalize(&parent.join(ziel))),
+            Ok(ziel) => return Err(parent.join(ziel)),
+            Err(_) if current.file_name().is_none() => return Err(current),
             Err(_) => current = parent,
         }
     }
@@ -5644,6 +5652,35 @@ mod tests {
         assert!(ct.ist_geschuetzt("src/a.py").is_some());
         assert!(ct.ist_geschuetzt("src/c.py").is_none());
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The target of a dangling link is resolved the way the system does it.
+    #[cfg(unix)]
+    #[test]
+    fn dangling_links_lead_where_the_system_follows_them() {
+        use std::os::unix::fs::symlink;
+        let base = temp_ws("dangling");
+        let ws = base.join("ws");
+        std::fs::create_dir_all(ws.join("sub/deep")).unwrap();
+        std::fs::create_dir_all(base.join("out/deep")).unwrap();
+        symlink("sub/deep", ws.join("inner")).unwrap();
+        symlink(base.join("out/deep"), ws.join("outer")).unwrap();
+        // `link/..` is the parent of the link's target.
+        symlink("inner/../new.txt", ws.join("inside")).unwrap();
+        symlink("outer/../new.txt", ws.join("outside")).unwrap();
+        // Cannot be settled: below nothing, and in a circle.
+        symlink("gone/../../new.txt", ws.join("unknown")).unwrap();
+        symlink("circle", ws.join("circle")).unwrap();
+
+        let ct = CodingTools::new(ws.to_str().unwrap(), false);
+        for link in ["outside", "unknown", "circle"] {
+            let err = ct.write_file(link, "x").unwrap_err();
+            assert!(err.contains("außerhalb der Sandbox"), "{link}: {err}");
+        }
+        assert!(!base.join("out/new.txt").exists() && !base.join("new.txt").exists());
+        ct.write_file("inside", "x").unwrap();
+        assert!(ws.join("sub/new.txt").exists());
+        std::fs::remove_dir_all(&base).ok();
     }
 
     #[test]
