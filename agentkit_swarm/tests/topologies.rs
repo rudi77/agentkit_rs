@@ -793,6 +793,47 @@ fn empty_optional_fields_and_unused_names_do_not_matter() {
     assert_eq!(out["status"], "gesammelt", "{out}");
 }
 
+/// #655: neither an empty `start_agent` nor a 0 changes the swarm.
+#[test]
+fn optional_fields_filled_with_nothing_change_nothing() {
+    let nothing = json!({"start_agent": "", "erforderliche_zustimmungen": 0,
+                         "max_laufzeit_s": 0, "max_nachrichten": 0});
+    let spec = |topology: &str| {
+        let mut spec = json!({"auftrag": "x", "topologie": topology,
+                              "agenten": [{"id": "a"}, {"id": "b"}]});
+        for (key, value) in nothing.as_object().unwrap() {
+            spec[key] = value.clone();
+        }
+        spec
+    };
+    // Longer than the one second a 0 used to mean.
+    let llm = RuleLlm::new(|c| match (c.id, c.n) {
+        ("a", 1) => slow(
+            1_500,
+            call("swarm_send", json!({"to": "b", "content": "go on"})),
+        ),
+        ("b", 1) => call("swarm_submit", json!({"result": "from b"})),
+        _ => say("done"),
+    });
+    let out = run(&llm, "nothing_chain", spec("kette"));
+    assert_eq!(out["status"], "entschieden", "{out}");
+    assert_eq!(out["entschieden_von"], "b", "{out}");
+
+    let llm = RuleLlm::new(|_| say("part"));
+    let out = run(&llm, "nothing_tree", spec("baum"));
+    assert_eq!(out["status"], "gesammelt", "{out}");
+
+    // The same in a file for `--swarm-spec`, which leaves the members open.
+    let preset = |spec: Value| {
+        let limits = agentkit_swarm::SwarmLimits::default();
+        agentkit_swarm::SwarmPreset::parse(&spec.to_string(), &limits).unwrap()
+    };
+    let filled = json!({"topologie": "kette", "start_agent": "", "entscheider": " ",
+                        "max_nachrichten": 0});
+    // The model may still set them.
+    assert_eq!(preset(filled), preset(json!({"topologie": "kette"})));
+}
+
 // ----------------------------------------------------- rules and presets
 
 #[test]

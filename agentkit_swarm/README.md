@@ -175,7 +175,7 @@ Was das Modell schreibt (Tool-Argumente, gekürzt):
 | `agenten[].strategie`, `.skills` | Strategie (Default `react`) bzw. Skills-Werkzeuge dazugeben |
 | `agenten[].aufgabe` | this member's own part of the task; without it every member of a `baum` does the whole task |
 | `topologie` / `verbindungen` | the shape, see the next table — or explicit pairs, which win over `mesh`, `kette` and `stern`; `baum` and `pool` have fixed connections |
-| `abschluss`, `entscheider` | completion rule `abstimmung`, `entscheider` or `sammeln`, and who decides; without them the shape sets the rule. An explicit `erforderliche_zustimmungen` asks for a vote |
+| `abschluss`, `entscheider` | completion rule `abstimmung`, `entscheider` or `sammeln`, and who decides; without them the shape sets the rule. `erforderliche_zustimmungen` above 0 asks for a vote |
 | `brett` | the shared board; on by default except where members vote or a member is alone |
 | `arbeitskopien` | a working copy for each writing member of a `baum` or `pool` |
 | `erforderliche_zustimmungen` | Quorum; **Obergrenze** sind die Nachbarn des am schwächsten verbundenen Mitglieds (ein Vorschlag geht nur an direkte Nachbarn — bei `mesh` also alle anderen, bei `kette`/`stern` weniger). **Default** ist die Mehrheit davon, nicht das Maximum: im Mesh wäre das Maximum Einstimmigkeit, und ein einziges enthaltenes Mitglied hätte jeden Konsens verhindert |
