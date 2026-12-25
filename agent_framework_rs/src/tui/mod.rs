@@ -673,19 +673,21 @@ impl App {
                     "vi".to_string()
                 }
             });
-        let path = std::env::temp_dir().join(format!("agentkit_prompt_{}.md", std::process::id()));
-        if std::fs::write(&path, self.input.text()).is_err() {
+        let Ok(path) = prompt_file(self.input.text()) else {
             self.set_toast("Temporäre Editor-Datei konnte nicht geschrieben werden");
             return;
-        }
+        };
         restore_terminal();
         let status = std::process::Command::new(&editor).arg(&path).status();
+        // Before anything that can end the program: the prompt must not stay behind.
+        let edited = std::fs::read_to_string(&path);
+        let _ = std::fs::remove_file(&path);
         *terminal = init_terminal();
         let _ = terminal.clear();
 
         match status {
             Ok(s) if s.success() => {
-                if let Ok(edited) = std::fs::read_to_string(&path) {
+                if let Ok(edited) = edited {
                     let clean = edited
                         .replace("\r\n", "\n")
                         .trim_end_matches('\n')
@@ -698,7 +700,6 @@ impl App {
             Ok(_) => self.set_toast(format!("Editor '{editor}' abgebrochen")),
             Err(e) => self.set_toast(format!("Editor '{editor}' nicht startbar: {e}")),
         }
-        let _ = std::fs::remove_file(&path);
     }
 
     // -------------------------------------------------------------- Eingabe
@@ -2818,6 +2819,17 @@ pub(crate) fn fmt_dauer(seit: Instant) -> String {
     format!("{}:{:02}", s / 60, s % 60)
 }
 
+/// The file with the prompt for the external editor. The caller removes it.
+fn prompt_file(text: String) -> std::io::Result<std::path::PathBuf> {
+    use std::io::Write;
+    let (path, mut file) = crate::config::private_temp_file("agentkit_prompt_", ".md")?;
+    if let Err(e) = file.write_all(text.as_bytes()) {
+        let _ = std::fs::remove_file(&path);
+        return Err(e);
+    }
+    Ok(path)
+}
+
 /// Bewegt eine Panel-Auswahl um `delta` (±1), begrenzt auf `[0, len-1]`.
 fn mcp_move_sel(sel: usize, len: usize, delta: i32) -> usize {
     if len == 0 {
@@ -2849,6 +2861,25 @@ mod tests {
     use ratatui::style::Modifier;
     use ratatui::text::Text;
     use ratatui::widgets::{Paragraph, Wrap};
+
+    /// The prompt lies in a directory all users share (issue #632).
+    #[test]
+    fn the_prompt_for_the_editor_is_a_new_private_file() {
+        let path = super::prompt_file("my prompt".into()).unwrap();
+        let other = super::prompt_file("my prompt".into()).unwrap();
+        assert_ne!(path, other);
+        assert_eq!(path.extension().unwrap(), "md");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "my prompt");
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let mode = std::fs::metadata(&path).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o600);
+        }
+        for path in [path, other] {
+            std::fs::remove_file(path).unwrap();
+        }
+    }
 
     fn text_of(line: &Line) -> String {
         line.spans.iter().map(|s| s.content.as_ref()).collect()
