@@ -26,38 +26,20 @@ use crate::model::{
 };
 use crate::store::GraphIndex;
 
-/// Wie viel Graph vor den Auftrag gestellt wird — und ob der Zug protokolliert wird.
+/// How much of the graph the automatic recall puts before a task.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct RecallPolicy {
-    /// Recall vor jedem Zug. `false` = nur die Tools, kein automatischer Ausschnitt.
-    pub automatic_recall: bool,
     pub max_claims: usize,
     /// Bewusst klein: der automatische Recall ist ein Anstoß, keine Wissensdumpe.
     /// Für alles Weitere hat das Modell `graph_search`.
     pub max_tokens: usize,
-    /// Nach dem Zug eine Episode schreiben (nur mit Schreibziel).
-    pub record_episode: bool,
 }
 
 impl Default for RecallPolicy {
     fn default() -> Self {
         RecallPolicy {
-            automatic_recall: true,
             max_claims: 12,
             max_tokens: 800,
-            record_episode: true,
-        }
-    }
-}
-
-impl RecallPolicy {
-    /// Nur Tools, kein automatischer Recall und keine Episoden.
-    pub fn tools_only() -> Self {
-        RecallPolicy {
-            automatic_recall: false,
-            max_claims: 0,
-            max_tokens: 0,
-            record_episode: false,
         }
     }
 }
