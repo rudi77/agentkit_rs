@@ -936,3 +936,40 @@ fn a_former_name_with_marks_still_finds_the_entity() {
         assert_eq!(subject(name, "a name"), net, "{name}");
     }
 }
+
+/// #668: names and predicates without a letter or digit stay apart.
+#[test]
+fn names_of_symbols_only_stay_apart() {
+    let store = GraphStore::in_memory();
+    let submit = |s: &str, p: &str, o: &str| store.submit(claim(s, p, o), &access()).unwrap();
+    let equals = submit("==", "compares", "values");
+    let and = submit("&&", "joins", "conditions");
+    assert_ne!(equals.entity_ids[0], and.entity_ids[0]);
+    let again = submit(" == ", "is", "an operator");
+    assert_eq!(equals.entity_ids[0], again.entity_ids[0]);
+
+    let same = submit("a", "==", "b");
+    let other = submit("a", "!=", "b");
+    assert_ne!(same.claim_id, other.claim_id);
+    assert!(!other.deduplicated);
+
+    let index = store.snapshot();
+    let hits = index.by_alias("&&", &access().view);
+    let names: Vec<&str> = hits.iter().map(|e| e.canonical_name.as_str()).collect();
+    assert_eq!(names, ["&&"]);
+
+    // By the whole word in a question, and as a result shows it.
+    let query = agentkit_graph::GraphQuery::text("What does `&&` do?");
+    let hits = agentkit_graph::retrieval::search(&index, &access().view, &query);
+    let found: Vec<&str> = hits.claims.iter().map(|c| &*c.claim.predicate).collect();
+    assert_eq!(found, ["joins"]);
+    // Also one that consists of what is otherwise punctuation.
+    submit("??", "replaces", "null");
+    let query = agentkit_graph::GraphQuery::text("What does ?? do, and what `??`?");
+    let hits = agentkit_graph::retrieval::search(&store.snapshot(), &access().view, &query);
+    let found: Vec<&str> = hits.claims.iter().map(|c| &*c.claim.predicate).collect();
+    assert_eq!(found, ["replaces"]);
+    let less = submit("<=", "compares", "sizes").entity_ids[0].clone();
+    let index = store.snapshot();
+    assert_eq!(index.by_alias("‹=", &access().view)[0].id, less);
+}

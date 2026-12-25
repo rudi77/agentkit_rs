@@ -469,7 +469,7 @@ impl GraphEntity {
     /// that looks like its alias, such as `c`, counts next to others only if it
     /// is in the list a second time.
     pub fn goes_by(&self, name: &str) -> bool {
-        let key = normalize(name);
+        let key = name_key(name);
         let marks = name_marks(name);
         let mut first = true;
         // Every spelling with this alias that is still known.
@@ -479,7 +479,7 @@ impl GraphEntity {
                     .iter()
                     .filter(|alias| **alias != key || !std::mem::take(&mut first)),
             )
-            .filter(|spelling| normalize(spelling) == key)
+            .filter(|spelling| name_key(spelling) == key)
             .peekable();
         if spelled.peek().is_none() {
             // Only the alias is left of it, so the name had no marks.
@@ -497,7 +497,7 @@ impl GraphEntity {
     /// Keeps `names`, which led to this entity or to one merged into it.
     pub(crate) fn remember_names(&mut self, names: &[String]) {
         for name in names {
-            let alias = normalize(name);
+            let alias = name_key(name);
             if !self.aliases.contains(&alias) {
                 self.aliases.push(alias);
             }
@@ -562,7 +562,7 @@ impl GraphClaim {
     /// gleich sind, das Objekt aber nicht. Genau darauf greift die Promotion zu.
     pub fn contradicts(&self, other: &GraphClaim) -> bool {
         self.subject == other.subject
-            && normalize(&self.predicate) == normalize(&other.predicate)
+            && name_key(&self.predicate) == name_key(&other.predicate)
             && self.object != other.object
     }
 }
@@ -639,6 +639,17 @@ pub fn normalize(text: &str) -> String {
         }
     }
     out
+}
+
+/// [`normalize`] for comparing two names. A name of symbols only (`==`, `&&`)
+/// would be empty there and equal to every other one, so it stays as it is.
+pub fn name_key(text: &str) -> String {
+    let key = normalize(text);
+    if key.is_empty() {
+        // As the model sees it, see `retrieval::as_data`.
+        return text.trim().replace('‹', "<");
+    }
+    key
 }
 
 /// Die Zeichen, die [`normalize`] verwirft, die einen Namen aber zu einem

@@ -14,7 +14,7 @@
 use crate::access::GraphAccess;
 use crate::error::GraphError;
 use crate::model::{
-    content_hash, name_marks, normalize, now_ms, Actor, ClaimId, ClaimStatus, EntityId, EpisodeId,
+    content_hash, name_key, name_marks, now_ms, Actor, ClaimId, ClaimStatus, EntityId, EpisodeId,
     GraphClaim, GraphEntity, GraphEpisode, GraphRevision, GraphSource, GraphTarget, GraphView,
     Retraction, SourceId, Verification,
 };
@@ -496,7 +496,7 @@ fn equal_claim(
                 && c.scope == target.scope
                 && c.subject == subject
                 && c.object == object
-                && normalize(&c.predicate) == normalize(predicate)
+                && name_key(&c.predicate) == name_key(predicate)
                 && !matches!(c.status, ClaimStatus::Superseded | ClaimStatus::Retracted)
         })
         .map(|c| (**c).clone())
@@ -520,7 +520,7 @@ fn resolve_or_create(
     ops: &mut Vec<GraphOp>,
     fresh: &mut Vec<(String, EntityId)>,
 ) -> EntityId {
-    let key = normalize(name);
+    let key = name_key(name);
     // Das Alias allein reicht nicht: `C`, `C#` und `C++` teilen sich `c`
     // (siehe `name_marks`). Verglichen wird deshalb Alias PLUS Zusätze.
     let marks = name_marks(name);

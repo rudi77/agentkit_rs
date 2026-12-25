@@ -20,8 +20,8 @@ use std::sync::Arc;
 use agentkit::count_tokens_text;
 
 use crate::model::{
-    id_order, normalize, tokens, ClaimStatus, EntityId, GraphClaim, GraphEntity, GraphRevision,
-    GraphView,
+    id_order, name_key, normalize, tokens, ClaimStatus, EntityId, GraphClaim, GraphEntity,
+    GraphRevision, GraphView,
 };
 use crate::store::GraphIndex;
 
@@ -179,7 +179,7 @@ fn is_restated(index: &GraphIndex, view: &GraphView, claim: &GraphClaim) -> bool
             index.sees_claim(next, view)
                 && next.status != ClaimStatus::Superseded
                 && (&next.subject, &next.object) == (&claim.subject, &claim.object)
-                && normalize(&next.predicate) == normalize(&claim.predicate)
+                && name_key(&next.predicate) == name_key(&claim.predicate)
         })
 }
 
@@ -229,6 +229,32 @@ pub fn find_seeds(index: &GraphIndex, view: &GraphView, query: &GraphQuery) -> V
         }
         if score > 0.0 {
             scored.push((score, priority, id_order(&entity.id), &entity.id));
+        }
+    }
+    // Names without a letter or digit have no tokens: a word is one of them, or
+    // it is not.
+    for word in query.text.split_whitespace() {
+        if !normalize(word).is_empty() {
+            continue;
+        }
+        // `??` is a name too, so the punctuation around a word goes step by step.
+        let unquoted = word
+            .trim_end_matches(['?', ','])
+            .trim_matches(['`', '\'', '"']);
+        let bare = word.trim_matches(['`', '\'', '"', ',', '?']);
+        let named = [word, unquoted, bare]
+            .into_iter()
+            .filter(|name| !name_key(name).is_empty())
+            .map(|name| index.by_alias(name, view))
+            .find(|entities| !entities.is_empty());
+        for entity in named.into_iter().flatten() {
+            let Some(priority) = view.position(entity.layer, &entity.scope) else {
+                continue;
+            };
+            let known = scored.iter().any(|(_, _, _, id)| **id == entity.id);
+            if let Some(entity) = index.entity(&entity.id).filter(|_| !known) {
+                scored.push((3.0, priority, id_order(&entity.id), &entity.id));
+            }
         }
     }
     // Stable: entities that tie on all three keys keep their insertion order.

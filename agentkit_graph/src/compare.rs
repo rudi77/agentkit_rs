@@ -20,7 +20,7 @@ use std::collections::BTreeSet;
 use std::sync::Arc;
 
 use crate::federation::{GraphFederation, GraphMember, USER_PREFIX};
-use crate::model::{name_marks, normalize, ClaimStatus, GraphEntity};
+use crate::model::{name_key, name_marks, ClaimStatus, GraphEntity};
 use crate::retrieval::as_data;
 use crate::store::GraphIndex;
 
@@ -144,7 +144,7 @@ fn render(columns: &[Column]) -> String {
     // der ersten Nennung, verglichen wird normalisiert.
     let mut predicates: Vec<(String, &str)> = Vec::new();
     for (predicate, _) in columns.iter().flat_map(|c| &c.claims) {
-        let key = normalize(predicate);
+        let key = name_key(predicate);
         if !predicates.iter().any(|(k, _)| *k == key) {
             predicates.push((key, predicate));
         }
@@ -161,13 +161,13 @@ fn render(columns: &[Column]) -> String {
             .map(|col| {
                 col.claims
                     .iter()
-                    .filter(|(p, _)| normalize(p) == *key)
+                    .filter(|(p, _)| name_key(p) == *key)
                     .map(|(_, cell)| cell)
                     .collect()
             })
             .collect();
         let objects = |cells: &[&Cell]| -> BTreeSet<(String, String)> {
-            let key = |c: &&Cell| (normalize(&c.object), name_marks(&c.object));
+            let key = |c: &&Cell| (name_key(&c.object), name_marks(&c.object));
             cells.iter().map(key).collect()
         };
         let verdict = if rows.iter().any(Vec::is_empty) {

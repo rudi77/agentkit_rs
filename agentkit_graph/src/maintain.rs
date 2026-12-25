@@ -9,7 +9,7 @@
 use std::collections::HashSet;
 
 use crate::error::GraphError;
-use crate::model::{normalize, GraphClaim, GraphEntity, GraphLayer, GraphRevision, GraphScope};
+use crate::model::{name_key, GraphClaim, GraphEntity, GraphLayer, GraphRevision, GraphScope};
 use crate::store::{GraphIndex, GraphOp};
 
 fn records(
@@ -164,7 +164,7 @@ pub fn rename_entity(
     for entity in entities.iter_mut().filter(|e| e.id == entity_id) {
         let former = entity.names();
         entity.canonical_name = name.to_string();
-        let alias = normalize(name);
+        let alias = name_key(name);
         if !entity.aliases.contains(&alias) {
             entity.aliases.push(alias);
         }
@@ -228,7 +228,7 @@ pub fn merge_entities(
         let twin = merged.iter_mut().find(|c| {
             c.subject == claim.subject
                 && c.object == claim.object
-                && normalize(&c.predicate) == normalize(&claim.predicate)
+                && name_key(&c.predicate) == name_key(&claim.predicate)
                 && c.layer == claim.layer
                 && c.scope == claim.scope
                 && c.status == claim.status
