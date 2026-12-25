@@ -437,7 +437,9 @@ pub struct GraphEntity {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub description: Option<String>,
     /// Normalisierte Schreibweisen (siehe [`normalize`]), inklusive des kanonischen
-    /// Namens. Der Auflöser trifft ausschließlich auf dieser Liste.
+    /// Namens. Der Auflöser trifft ausschließlich auf dieser Liste. A former
+    /// name is also here as it was written if the normalized form does not tell
+    /// it apart (`C++`, see [`GraphEntity::goes_by`]).
     #[serde(default)]
     pub aliases: Vec<String>,
     pub layer: GraphLayer,
@@ -459,6 +461,57 @@ pub struct GraphEntity {
     /// beim Round-Trip erhält.
     #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
     pub extra: std::collections::BTreeMap<String, crate::okf::yaml::YamlValue>,
+}
+
+impl GraphEntity {
+    /// Is `name` one of the names of this entity? The normalized alias alone
+    /// does not decide: `C`, `C#` and `C++` share it, see [`name_marks`]. A name
+    /// that looks like its alias, such as `c`, counts next to others only if it
+    /// is in the list a second time.
+    pub fn goes_by(&self, name: &str) -> bool {
+        let key = normalize(name);
+        let marks = name_marks(name);
+        let mut first = true;
+        // Every spelling with this alias that is still known.
+        let mut spelled = std::iter::once(&self.canonical_name)
+            .chain(
+                self.aliases
+                    .iter()
+                    .filter(|alias| **alias != key || !std::mem::take(&mut first)),
+            )
+            .filter(|spelling| normalize(spelling) == key)
+            .peekable();
+        if spelled.peek().is_none() {
+            // Only the alias is left of it, so the name had no marks.
+            return marks.is_empty() && self.aliases.contains(&key);
+        }
+        spelled.any(|spelling| name_marks(spelling) == marks)
+    }
+
+    /// Every name in the list that leads to this entity.
+    pub(crate) fn names(&self) -> Vec<String> {
+        let all = std::iter::once(&self.canonical_name).chain(&self.aliases);
+        all.filter(|name| self.goes_by(name)).cloned().collect()
+    }
+
+    /// Keeps `names`, which led to this entity or to one merged into it.
+    pub(crate) fn remember_names(&mut self, names: &[String]) {
+        for name in names {
+            let alias = normalize(name);
+            if !self.aliases.contains(&alias) {
+                self.aliases.push(alias);
+            }
+        }
+        // Once a name with marks is in the list, one without them needs to be
+        // there too.
+        let (plain, marked): (Vec<_>, Vec<_>) =
+            names.iter().partition(|name| name_marks(name).is_empty());
+        for name in marked.into_iter().chain(plain) {
+            if !self.goes_by(name) {
+                self.aliases.push(name.clone());
+            }
+        }
+    }
 }
 
 /// Eine Kante: Subjekt–Prädikat–Objekt plus Belastbarkeit und Herkunft.

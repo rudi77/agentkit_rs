@@ -539,7 +539,7 @@ fn resolve_or_create(
     if let Some(hit) = index
         .by_alias(name, &access.view)
         .first()
-        .filter(|hit| name_marks(&hit.canonical_name) == marks)
+        .filter(|hit| hit.goes_by(name))
     {
         return hit.id.clone();
     }
@@ -674,9 +674,7 @@ fn promote_claim(
                     .by_alias(&entity.canonical_name, &in_target)
                     .into_iter()
                     .next()
-                    .filter(|known| {
-                        name_marks(&known.canonical_name) == name_marks(&entity.canonical_name)
-                    });
+                    .filter(|known| known.goes_by(&entity.canonical_name));
                 if let Some(known) = known {
                     *endpoint = known.id.clone();
                     continue;

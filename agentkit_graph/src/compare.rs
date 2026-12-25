@@ -82,11 +82,8 @@ fn column(indexed: &[(Arc<GraphIndex>, &GraphMember, &str)], name: &str) -> Opti
         .flat_map(|(index, member, _)| index.by_alias(name, &member.access.view))
         .collect();
     let marks_of = |e: &&Arc<GraphEntity>| name_marks(&e.canonical_name);
-    let marks = named
-        .iter()
-        .map(marks_of)
-        .find(|marks| *marks == name_marks(name))
-        .or_else(|| named.first().map(marks_of));
+    let exact = named.iter().any(|e| e.goes_by(name));
+    let marks = named.first().map(marks_of);
     for (index, member, prefix) in indexed {
         let view = &member.access.view;
         // Eine ID meint genau EIN Bundle: mit Präfix das des Benutzers, ohne
@@ -103,7 +100,13 @@ fn column(indexed: &[(Arc<GraphIndex>, &GraphMember, &str)], name: &str) -> Opti
             None if name.starts_with(USER_PREFIX) => Vec::new(),
             None => {
                 let mut hits = index.by_alias(name, view);
-                hits.retain(|hit| Some(marks_of(hit)) == marks);
+                hits.retain(|hit| {
+                    if exact {
+                        hit.goes_by(name)
+                    } else {
+                        Some(marks_of(hit)) == marks
+                    }
+                });
                 hits
             }
         };
