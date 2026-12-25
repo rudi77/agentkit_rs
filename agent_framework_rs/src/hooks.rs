@@ -153,6 +153,17 @@ impl Hooks {
     /// Parses a hook file (format see the module doc).
     pub fn from_json(text: &str) -> Result<Hooks, String> {
         let v: Value = serde_json::from_str(text).map_err(|e| format!("invalid JSON: {e}"))?;
+        let keys = v.as_object().ok_or("must be a JSON object")?.keys();
+        // A misspelled event would switch its policy off. `$schema` and
+        // `_comment` stay possible.
+        for key in keys.filter(|k| !k.starts_with(['$', '_'])) {
+            if !EVENTS.contains(&key.as_str()) {
+                return Err(format!(
+                    "unknown event '{key}', expected one of: {}",
+                    EVENTS.join(", ")
+                ));
+            }
+        }
         Ok(Hooks {
             pre: parse_list(&v, "pre_tool")?,
             post: parse_list(&v, "post_tool")?,
@@ -602,6 +613,17 @@ fn warn_failed(event: &str, h: &Hook, e: &str) {
     ));
 }
 
+/// The events a hook file can name.
+const EVENTS: [&str; 7] = [
+    "pre_tool",
+    "post_tool",
+    "session_start",
+    "session_end",
+    "user_prompt",
+    "stop",
+    "work_notice",
+];
+
 fn parse_list(v: &Value, key: &str) -> Result<Vec<Hook>, String> {
     let Some(list) = v.get(key) else {
         return Ok(Vec::new());
@@ -611,6 +633,14 @@ fn parse_list(v: &Value, key: &str) -> Result<Vec<Hook>, String> {
         .ok_or_else(|| format!("'{key}' must be a list"))?;
     list.iter()
         .map(|h| {
+            let mut keys = h.as_object().into_iter().flat_map(|h| h.keys());
+            // `matchre` would extend the hook to every tool.
+            if let Some(field) = keys.find(|k| {
+                !k.starts_with(['$', '_'])
+                    && !["matcher", "command", "timeout"].contains(&k.as_str())
+            }) {
+                return Err(format!("'{key}': unknown field '{field}'"));
+            }
             let command = h["command"]
                 .as_str()
                 .filter(|c| !c.trim().is_empty())
@@ -623,16 +653,26 @@ fn parse_list(v: &Value, key: &str) -> Result<Vec<Hook>, String> {
                     "'{key}': 'matcher' only applies to pre_tool and post_tool"
                 ));
             }
-            let matcher = match h["matcher"].as_str().map(str::trim) {
-                None | Some("") | Some("*") => None,
+            let matcher = match &h["matcher"] {
+                Value::Null => "",
+                Value::String(m) => m.trim(),
+                _ => return Err(format!("'{key}': 'matcher' must be a string")),
+            };
+            let matcher = match matcher {
+                "" | "*" => None,
                 // Verankert: `edit_file` soll nicht auch `multi_edit_file`
                 // treffen, nur weil der Name darin steckt.
-                Some(m) => Some(
+                m => Some(
                     Regex::new(&format!("^(?:{m})$"))
                         .map_err(|e| format!("'{key}': invalid matcher '{m}': {e}"))?,
                 ),
             };
-            let timeout = h["timeout"].as_u64().unwrap_or(DEFAULT_TIMEOUT_SECS);
+            let timeout = match &h["timeout"] {
+                Value::Null => DEFAULT_TIMEOUT_SECS,
+                t => t
+                    .as_u64()
+                    .ok_or_else(|| format!("'{key}': 'timeout' must be whole seconds"))?,
+            };
             Ok(Hook {
                 matcher,
                 command,

@@ -244,3 +244,37 @@ fn stop_skips_failed_turns() {
     assert_eq!(answer, "(max_steps erreicht)");
     assert!(!ws.join("notified").exists());
 }
+
+/// A typo must not switch a policy off or widen it without a word (issue #609).
+#[test]
+fn a_misspelled_hook_file_is_an_error() {
+    let hook = |extra: &str| format!(r#"{{"pre_tool":[{{"command":"exit 2"{extra}}}]}}"#);
+    for (file, reason) in [
+        (
+            r#"{"pre_tools":[{"command":"exit 2"}]}"#.to_string(),
+            "unknown event 'pre_tools'",
+        ),
+        ("[]".to_string(), "must be a JSON object"),
+        (
+            hook(r#","matcher":["run_shell"]"#),
+            "'matcher' must be a string",
+        ),
+        (
+            hook(r#","matchre":"run_shell""#),
+            "'pre_tool': unknown field 'matchre'",
+        ),
+        (hook(r#","timeout":"5""#), "'timeout' must be whole seconds"),
+        (hook(r#","timeout":0.5"#), "'timeout' must be whole seconds"),
+    ] {
+        let err = Hooks::from_json(&file).err().unwrap();
+        assert!(err.contains(reason), "{file}: {err}");
+    }
+    for file in [
+        hook(""),
+        hook(r#","matcher":null,"timeout":null"#),
+        hook(r#","_comment":"y""#),
+        r#"{"$schema":"x","_comment":"y","stop":[{"command":"exit 0"}]}"#.to_string(),
+    ] {
+        assert_eq!(Hooks::from_json(&file).unwrap().len(), 1, "{file}");
+    }
+}
