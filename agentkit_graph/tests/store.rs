@@ -694,3 +694,172 @@ fn failed_stamp_does_not_reuse_ids() {
     assert_eq!(restored.entity_count(), 6);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// #666: a rewrite that stops in the middle loses nothing. A directory in the
+/// place of the temporary file stands in for a full disk.
+#[test]
+fn an_interrupted_rewrite_keeps_every_entity_and_claim() {
+    use agentkit_graph::maintain;
+    let dir = tmp_dir("interrupted");
+    let access = GraphAccess::project("agentkit", "a", &[]);
+    let blocked = |file: &str| {
+        let name = format!("working/session-a/{file}.tmp-{}", std::process::id());
+        dir.join(name)
+    };
+    let store = GraphStore::open(&dir).unwrap();
+    store.submit(claim("Alpha", "is", "one"), &access).unwrap();
+    store.submit(claim("Beta", "is", "two"), &access).unwrap();
+    // E-1 takes the file of E-3, which has to move first.
+    std::fs::create_dir_all(blocked("beta-e3.md")).unwrap();
+    store
+        .rewrite(|index, rev| maintain::rename_entity(index, "E-1", "Beta", rev))
+        .unwrap_err();
+    std::fs::remove_dir(blocked("beta-e3.md")).unwrap();
+    let index = GraphStore::open_read_only(&dir).unwrap();
+    assert_eq!((index.entity_count(), index.claim_count()), (4, 2));
+
+    std::fs::remove_dir_all(&dir).ok();
+
+    // The two swap their files.
+    let store = GraphStore::open(&dir).unwrap();
+    store
+        .submit(claim("Beta E3", "is", "one"), &access)
+        .unwrap();
+    store.submit(claim("Beta", "is", "two"), &access).unwrap();
+    std::fs::create_dir_all(blocked("beta-e3.md")).unwrap();
+    let swap = || store.rewrite(|index, rev| maintain::rename_entity(index, "E-1", "Beta", rev));
+    swap().unwrap_err();
+    std::fs::remove_dir(blocked("beta-e3.md")).unwrap();
+    let index = GraphStore::open_read_only(&dir).unwrap();
+    assert_eq!((index.entity_count(), index.claim_count()), (4, 2));
+    // The next attempt works and leaves nothing behind.
+    swap().unwrap();
+    let index = GraphStore::open_read_only(&dir).unwrap();
+    assert_eq!((index.entity_count(), index.claim_count()), (4, 2));
+    let files = std::fs::read_dir(dir.join("working/session-a")).unwrap();
+    let mut names = files.map(|f| f.unwrap().file_name().into_string().unwrap());
+    assert!(!names.any(|name| name.contains("moving")));
+    std::fs::remove_dir_all(&dir).ok();
+
+    // E-2 is merged into E-5, and its claim into an equal one: E-3 may take the
+    // file of E-2 only when E-5 has the source.
+    let store = GraphStore::open(&dir).unwrap();
+    store.submit(claim("x", "is", "Foo"), &access).unwrap();
+    store.submit(claim("Fooα", "is", "y"), &access).unwrap();
+    store.submit(claim("Bar", "is", "blue"), &access).unwrap();
+    store.submit(claim("Foo", "is", "blue"), &access).unwrap();
+    let sources = store.snapshot().source_count();
+    std::fs::create_dir_all(blocked("bar.md")).unwrap();
+    store
+        .rewrite(|index, rev| maintain::merge_entities(index, "E-2", "E-5", rev))
+        .unwrap_err();
+    std::fs::remove_dir(blocked("bar.md")).unwrap();
+    let index = GraphStore::open_read_only(&dir).unwrap();
+    assert_eq!(index.source_count(), sources);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// #666: the temporary copies of a swap overwrite no other file and are gone
+/// afterwards, also those of an attempt that was interrupted.
+#[test]
+fn a_swap_leaves_other_files_alone() {
+    use agentkit_graph::maintain;
+    let dir = tmp_dir("swap_neighbours");
+    let access = GraphAccess::project("agentkit", "a", &[]);
+    let store = GraphStore::open(&dir).unwrap();
+    store
+        .submit(claim("Beta E3", "is", "one"), &access)
+        .unwrap();
+    store.submit(claim("Beta", "is", "two"), &access).unwrap();
+    for near in ["Beta E3 moving", "Beta E3 moving1"] {
+        store.submit(claim(near, "is", "three"), &access).unwrap();
+    }
+    let session = dir.join("working/session-a");
+    let notes = session.join("beta-e3_moving1.md");
+    std::fs::write(&notes, "my notes\n").unwrap();
+    let before = GraphStore::open_read_only(&dir).unwrap();
+    let files = || std::fs::read_dir(&session).unwrap().count();
+    let count = files();
+
+    let swap = || store.rewrite(|index, rev| maintain::rename_entity(index, "E-1", "Beta", rev));
+    let blocked = session.join(format!("beta.md.tmp-{}", std::process::id()));
+    std::fs::create_dir_all(&blocked).unwrap();
+    swap().unwrap_err();
+    std::fs::remove_dir(&blocked).unwrap();
+    assert_eq!(files(), count + 1, "the copy of the interrupted attempt");
+    swap().unwrap();
+
+    let index = GraphStore::open_read_only(&dir).unwrap();
+    assert_eq!(index.entity_count(), before.entity_count());
+    assert_eq!(index.claim_count(), before.claim_count());
+    assert_eq!(std::fs::read_to_string(&notes).unwrap(), "my notes\n");
+    assert_eq!(files(), count);
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// #666: an interrupted merge leaves no claim about an entity that is gone.
+#[test]
+fn an_interrupted_merge_leaves_no_loose_end() {
+    use agentkit_graph::maintain;
+    let dir = tmp_dir("merge_loose_end");
+    let access = GraphAccess::project("agentkit", "a", &[]);
+    let store = GraphStore::open(&dir).unwrap();
+    for (subject, object) in [("x", "Foo"), ("Fooα", "y"), ("Bar", "blue"), ("z", "Foo")] {
+        store.submit(claim(subject, "is", object), &access).unwrap();
+    }
+    // E-2 goes, and E-3 takes its file. The claim about it in `z.md` comes late.
+    let blocked = dir.join(format!("working/session-a/z.md.tmp-{}", std::process::id()));
+    std::fs::create_dir_all(&blocked).unwrap();
+    store
+        .rewrite(|index, rev| maintain::merge_entities(index, "E-2", "E-5", rev))
+        .unwrap_err();
+    std::fs::remove_dir(&blocked).unwrap();
+    let index = GraphStore::open_read_only(&dir).unwrap();
+    for claim in index.claims() {
+        assert!(index.entity(&claim.object).is_some(), "{claim:?}");
+    }
+    std::fs::remove_dir_all(&dir).ok();
+}
+
+/// #666: an episode in a file that an entity takes, as after moving it by hand.
+#[test]
+fn an_interrupted_rename_keeps_an_episode_in_the_way() {
+    use agentkit_graph::{maintain, EpisodeDraft};
+    let dir = tmp_dir("episode_in_the_way");
+    let access = GraphAccess::project("agentkit", "a", &[]);
+    let store = GraphStore::open(&dir).unwrap();
+    store.submit(claim("Alpha", "is", "one"), &access).unwrap();
+    let episode = EpisodeDraft::new("a day", SourceDraft::new("test_run"));
+    let command = GraphWriteCommand::RecordEpisode(episode);
+    store.submit(command, &access).unwrap();
+    drop(store);
+    let session = dir.join("working/session-a");
+    let mut folders = vec![dir.clone()];
+    let mut from = None;
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap() {
+            let path = entry.unwrap().path();
+            if path.is_dir() {
+                folders.push(path);
+            } else if std::fs::read_to_string(&path)
+                .unwrap()
+                .contains("type: Episode")
+            {
+                from = Some(path);
+            }
+        }
+    }
+    std::fs::rename(from.unwrap(), session.join("beta.md")).unwrap();
+
+    let store = GraphStore::open(&dir).unwrap();
+    // The entity after the renamed one is written later.
+    let blocked = session.join(format!("one.md.tmp-{}", std::process::id()));
+    std::fs::create_dir_all(&blocked).unwrap();
+    store
+        .rewrite(|index, rev| maintain::rename_entity(index, "E-1", "Beta", rev))
+        .unwrap_err();
+    std::fs::remove_dir(&blocked).unwrap();
+    let index = GraphStore::open_read_only(&dir).unwrap();
+    assert_eq!(index.episode_count(), 1);
+    std::fs::remove_dir_all(&dir).ok();
+}
