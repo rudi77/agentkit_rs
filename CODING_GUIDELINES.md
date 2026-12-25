@@ -1,6 +1,6 @@
 # Coding Guidelines
 
-Binding guidelines for all Rust crates in this repo (`agent_framework_rs`, `ctxman_rs`). They add the **design principles** to the technical conventions in `CLAUDE.md` (language, build, sync without async, offline default): what should code look like here?
+Binding guidelines for all Rust crates in this repo. They add the **design principles** to the technical conventions in `CLAUDE.md` (language, build, sync without async, offline default): what should code look like here?
 
 The principle above everything: **Simplicity is a feature.** The best code is the code that is never written; the second best is code you can read and understand in one pass from top to bottom.
 

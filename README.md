@@ -10,7 +10,9 @@ bündelt den Agent-Kern, das Context-Management und die Benchmark-Harness:
 | **agentkit-swarm** | [`agentkit_swarm/`](agentkit_swarm/) | Actor-based agent-to-agent swarm on top of agentkit: one mailbox per agent, peer tools, a shared board, and an end by vote, by one deciding member or by collecting parts. With the `swarm` tool an agent builds its own swarm at runtime, as a mesh, chain, star, tree or task pool |
 | **agentkit-graph** | [`agentkit_graph/`](agentkit_graph/) | Graphbasiertes Wissen: Working Graph für den laufenden Auftrag, Canonical Graph für dauerhaftes Wissen, Provenance auf jeder Aussage — reines Rust, ohne Datenbank |
 | **agentkit-work** | [`agentkit_work/`](agentkit_work/) | Persistente Runtime für Arbeit, die einen einzelnen Agent-Lauf überlebt: Work Items mit Abhängigkeiten, Leases, Versuche, Artefakte, Wiederaufnahme nach Absturz — Journal statt Datenbank |
-| **agentkit-app** | [`agentkit_app/`](agentkit_app/) | Die installierbare Executable `agentkit` — dünne Verdrahtung von agentkit + agentkit-swarm + agentkit-graph + agentkit-work |
+| **agentkit-viz** | [`agentkit_viz/`](agentkit_viz/) | The viewer (`agentkit viz`): shows a recorded or running session in the browser, with agents, history, context, timeline, swarm, graph and work |
+| **agentkit-gateway** | [`agentkit_gateway/`](agentkit_gateway/) | Tasks from a chat client (`agentkit gateway`; Telegram so far): each chat has its own agent process and its own session |
+| **agentkit-app** | [`agentkit_app/`](agentkit_app/) | Die installierbare Executable `agentkit` — dünne Verdrahtung der Crates darüber |
 | **agent_benchmarks** | [`agent_benchmarks/`](agent_benchmarks/) | Harness für SWE-bench Lite, Terminal-Bench 2.0 und Aider Polyglot — agentkit headless in den Task-Containern |
 
 agentkit bindet ctxman über das Cargo-Feature `ctxman` ein (`agentkit --ctx <dir>`);
