@@ -973,3 +973,28 @@ fn names_of_symbols_only_stay_apart() {
     let index = store.snapshot();
     assert_eq!(index.by_alias("‹=", &access().view)[0].id, less);
 }
+
+/// #669: an ID that means nothing here does not become a name.
+#[test]
+fn an_unknown_id_is_not_taken_as_a_name() {
+    let store = GraphStore::in_memory();
+    let known = store.submit(claim("A", "uses", "B"), &access()).unwrap();
+    for (subject, object) in [("u:E-1", "C"), ("A", "E-77"), ("E-77", "C"), ("u:E-9", "C")] {
+        let error = store
+            .submit(claim(subject, "has", object), &access())
+            .unwrap_err()
+            .to_string();
+        assert!(error.contains("instead of the ID"), "{error}");
+    }
+    assert_eq!(store.snapshot().entity_count(), 2);
+    let by_id = store
+        .submit(claim(&known.entity_ids[0], "has", "error E-77"), &access())
+        .unwrap();
+    assert_eq!(by_id.entity_ids[0], known.entity_ids[0]);
+    // A new name that looks like the ID next to it.
+    let alike = store
+        .submit(claim("E 1", "is not", "E-1"), &access())
+        .unwrap();
+    assert_ne!(alike.entity_ids[0], known.entity_ids[0]);
+    assert_eq!(alike.entity_ids[1], known.entity_ids[0]);
+}

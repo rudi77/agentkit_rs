@@ -13,6 +13,7 @@
 
 use crate::access::GraphAccess;
 use crate::error::GraphError;
+use crate::federation::USER_PREFIX;
 use crate::model::{
     content_hash, name_key, name_marks, now_ms, Actor, ClaimId, ClaimStatus, EntityId, EpisodeId,
     GraphClaim, GraphEntity, GraphEpisode, GraphRevision, GraphSource, GraphTarget, GraphView,
@@ -383,6 +384,26 @@ fn record_claim(
             "subject, predicate und object dürfen nicht leer sein".into(),
         ));
     }
+    // An ID from a search result that means nothing here would become the name
+    // of a new entity, and the statement would hang on that one.
+    for name in [subject, object] {
+        let local = name.strip_prefix(USER_PREFIX);
+        let is_id = local
+            .unwrap_or(name)
+            .strip_prefix("E-")
+            .is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit()));
+        if is_id && (local.is_some() || !index.sees_entity(name, &access.view)) {
+            let why = if local.is_some() {
+                "is an entity of the user's knowledge, which has IDs of its own"
+            } else {
+                "is not an entity of this graph"
+            };
+            return Err(GraphError::Invalid(format!(
+                "'{name}' {why}: give the name of the thing instead of the ID (if it is a \
+                 name, add a word, e.g. 'error {name}')"
+            )));
+        }
+    }
     refuse_secret(subject, predicate, object)?;
     // `confirmed` entsteht ausschließlich durch Promotion, `superseded` nur als
     // deren Nebenwirkung — sonst könnte ein Modell sich selbst kanonisieren.
@@ -525,14 +546,14 @@ fn resolve_or_create(
     // (siehe `name_marks`). Verglichen wird deshalb Alias PLUS Zusätze.
     let marks = name_marks(name);
     let fresh_key = format!("{key}\u{0}{marks}");
+    // Direkte ID-Referenz (`E-7`) — praktisch für Tools, die eine ID aus einem
+    // vorherigen Ergebnis zurückgeben. First, because a new `E 7` has the same key.
+    if index.sees_entity(name, &access.view) {
+        return name.to_string();
+    }
     // Innerhalb derselben Mutation neu angelegte Entity (Subjekt == Objekt).
     if let Some((_, id)) = fresh.iter().find(|(k, _)| k == &fresh_key) {
         return id.clone();
-    }
-    // Direkte ID-Referenz (`E-7`) — praktisch für Tools, die eine ID aus einem
-    // vorherigen Ergebnis zurückgeben.
-    if index.sees_entity(name, &access.view) {
-        return name.to_string();
     }
     // `by_alias` stellt Treffer mit gleichen Zusätzen nach vorn — passt selbst
     // der erste nicht, gibt es diese Entity noch nicht.

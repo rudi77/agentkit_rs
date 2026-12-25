@@ -850,8 +850,19 @@ pub fn register_work_tools(tools: &mut ToolRegistry, store: Arc<WorkStore>, ctx:
                     repository_revision: repository_revision.clone(),
                 };
 
-                match gateway.record_claims(&prov, &claims) {
-                    Ok(claim_ids) => {
+                // One by one: what is stored before a refused one must be
+                // known to the attempt too, or it is never promoted.
+                let mut claim_ids = Vec::new();
+                let mut refused = Vec::new();
+                for claim in &claims {
+                    match gateway.record_claims(&prov, std::slice::from_ref(claim)) {
+                        Ok(ids) => claim_ids.extend(ids),
+                        Err(e) => refused.push(format!("'{}': {e}", claim.subject)),
+                    }
+                }
+                let refused = refused.join("; ");
+                match claim_ids.is_empty() && !refused.is_empty() {
+                    false => {
                         // Journalt am Versuch, damit Phase 5 die IDs
                         // wiederfindet (§14) — HÄNGT an (siehe event.rs): ein
                         // Versuch darf 'work_claim' mehrfach aufrufen.
@@ -862,13 +873,17 @@ pub fn register_work_tools(tools: &mut ToolRegistry, store: Arc<WorkStore>, ctx:
                         }) {
                             return soft(e);
                         }
-                        format!(
+                        let mut text = format!(
                             "{} Aussage(n) festgehalten: {}",
                             claim_ids.len(),
                             claim_ids.join(", ")
-                        )
+                        );
+                        if !refused.is_empty() {
+                            text.push_str(&format!("\nNot stored: {refused}"));
+                        }
+                        text
                     }
-                    Err(e) => soft(e),
+                    true => soft(refused),
                 }
             },
         );
