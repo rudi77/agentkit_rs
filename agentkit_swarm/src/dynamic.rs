@@ -648,6 +648,9 @@ fn room(out: &Value) -> usize {
     free.clamp(protocol::RESULT_CHARS / 4, protocol::RESULT_CHARS)
 }
 
+/// So many proposals of a vote are listed.
+const LISTED_PROPOSALS: usize = 16;
+
 /// Das Tool-Ergebnis für den Orchestrator: deutsches JSON, weiche Fehler als
 /// Werte. Bewusst NICHT dasselbe wie `serde_json::to_value(&result)` (das gibt
 /// es seit dem Trace ebenfalls, siehe [`forward_swarm_events`]): hier stehen
@@ -659,20 +662,26 @@ fn render_result(result: &SwarmResult, merged: Option<Value>) -> String {
     // und ein drittes — das fleißigste — stimmte nie ab. Aus dem Ergebnis war
     // davon nichts zu sehen, und aus dem Trace ebenso wenig.
     let success = result.reason.is_success();
-    let vorschlaege: Vec<Value> = result
-        .proposals
+    // Even without their texts, many of them would fill the result: the accepted
+    // one stays, then those with the most votes, then the latest.
+    let mut kept: Vec<usize> = (0..result.proposals.len()).collect();
+    kept.sort_by_key(|i| {
+        let p = &result.proposals[*i];
+        std::cmp::Reverse((p.accepted, p.approvals.len(), *i))
+    });
+    kept.truncate(LISTED_PROPOSALS);
+    kept.sort_unstable();
+    let proposals: Vec<_> = kept.iter().map(|i| &result.proposals[*i]).collect();
+    let dropped = result.proposals.len() - proposals.len();
+    let vorschlaege: Vec<Value> = proposals
         .iter()
         .map(|p| {
-            let mut vorschlag = json!({
+            json!({
                 "id": p.id,
                 "von": p.from,
                 "zustimmungen": p.approvals,
                 "angenommen": p.accepted,
-            });
-            if !success {
-                vorschlag["text"] = json!(p.content);
-            }
-            vorschlag
+            })
         })
         .collect();
     let mut out = json!({
@@ -687,22 +696,32 @@ fn render_result(result: &SwarmResult, merged: Option<Value>) -> String {
     if !result.policy.is_vote() && !result.without_result.is_empty() {
         out["ohne_beitrag"] = json!(result.without_result);
     }
-    let room = room(&out);
     if result.policy.is_vote() {
         out["abstimmung"] = json!({
             "erforderlich": result.required_approvals,
             "vorschlaege": vorschlaege,
         });
-    } else if !success && !result.proposals.is_empty() {
+        if dropped > 0 {
+            out["abstimmung"]["weitere_vorschlaege"] = json!(dropped);
+        }
+    }
+    let room = room(&out);
+    if !success && !result.proposals.is_empty() {
         // A board needs room next to them.
         let boards = if result.board.is_empty() { 1 } else { 2 };
-        let texts: Vec<&str> = result.proposals.iter().map(|p| &*p.content).collect();
-        out["teilergebnisse"] = result
-            .proposals
-            .iter()
-            .zip(fit(&texts, room / boards))
-            .map(|(p, text)| json!({"von": p.from, "text": text}))
-            .collect();
+        let texts: Vec<&str> = proposals.iter().map(|p| &*p.content).collect();
+        let texts = fit(&texts, room / boards);
+        if result.policy.is_vote() {
+            for (i, text) in texts.into_iter().enumerate() {
+                out["abstimmung"]["vorschlaege"][i]["text"] = json!(text);
+            }
+        } else {
+            out["teilergebnisse"] = proposals
+                .iter()
+                .zip(texts)
+                .map(|(p, text)| json!({"von": p.from, "text": text}))
+                .collect();
+        }
     }
     // Without a result the board is what is left of the members' work.
     if !success && !result.board.is_empty() {
@@ -1336,5 +1355,55 @@ mod tests {
             pruefe(&spec, &limits).unwrap().policy.required_approvals(),
             3
         );
+    }
+
+    /// #656: the proposals of a failed vote are shortened evenly, so the agent
+    /// does not cut whole ones out of the middle.
+    #[test]
+    fn long_proposals_of_a_failed_vote_all_keep_a_part() {
+        let proposal = |from: &str| crate::ProposalOutcome {
+            id: format!("p-{from}"),
+            from: from.into(),
+            content: format!("start of {from} {} end of {from}", "word ".repeat(3_000)),
+            approvals: vec![],
+            accepted: false,
+        };
+        let mut result = SwarmResult {
+            reason: CompletionReason::Idle,
+            messages_sent: 1,
+            dead_letters: vec![],
+            turns: Default::default(),
+            proposals: vec![proposal("a"), proposal("b"), proposal("c")],
+            policy: CompletionPolicy::Consensus {
+                required_approvals: 2,
+            },
+            board: vec![],
+            required_approvals: 2,
+            without_result: vec![],
+        };
+        let text = render_result(&result, None);
+        let length = text.chars().count();
+        assert!(length <= agentkit::memory::TRUNCATE_LIMIT, "{length}");
+        let report: Value = serde_json::from_str(&text).unwrap();
+        for (i, id) in ["a", "b", "c"].iter().enumerate() {
+            let text = &report["abstimmung"]["vorschlaege"][i]["text"];
+            let text = text.as_str().unwrap();
+            assert!(text.starts_with(&format!("start of {id}")), "{text}");
+            assert!(text.ends_with(&format!("end of {id}")), "{text}");
+        }
+
+        // Many: the one with a vote and the latest ones.
+        let id = |n: usize| format!("{n:03}-{}", "x".repeat(50));
+        result.proposals = (0..120).map(|n| proposal(&id(n))).collect();
+        result.proposals[7].approvals = vec![id(8)];
+        let text = render_result(&result, None);
+        let length = text.chars().count();
+        assert!(length <= agentkit::memory::TRUNCATE_LIMIT, "{length}");
+        let report: Value = serde_json::from_str(&text).unwrap();
+        let listed = report["abstimmung"]["vorschlaege"].as_array().unwrap();
+        assert_eq!(listed.len(), LISTED_PROPOSALS);
+        assert_eq!(listed[0]["von"], json!(id(7)));
+        assert_eq!(listed[1]["von"], json!(id(105)));
+        assert_eq!(report["abstimmung"]["weitere_vorschlaege"], 104);
     }
 }
