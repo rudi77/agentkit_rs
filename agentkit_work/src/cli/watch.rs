@@ -250,7 +250,11 @@ fn render_watch_once(
                 "  Wall time  : {}s / {wall_limit}s",
                 usage.elapsed_wall_secs
             );
-            let _ = writeln!(text, "  Items      : {} / {item_limit}", usage.item_count);
+            let _ = writeln!(
+                text,
+                "  Items      : {} / {item_limit}",
+                usage.limited_items
+            );
             let _ = writeln!(text, "  Attempts   : {}", usage.attempts_total);
             let _ = writeln!(text, "  Artifacts  : {}", usage.artifacts_total);
             for (label, value) in usage_lines(&usage.totals, &project.budget) {

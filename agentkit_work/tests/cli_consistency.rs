@@ -259,3 +259,35 @@ fn the_status_of_a_project_follows_its_run() {
     ws.ok(&["cancel", "demo"]);
     shown(&ws, "canceled");
 }
+
+/// #686: next to the limit stands what counts against it. The planning item
+/// does not.
+#[test]
+fn the_number_next_to_the_item_limit_is_the_one_that_counts() {
+    let ws = Workspace::new("limit");
+    ws.ok(&[
+        "create",
+        "--title",
+        "demo",
+        "--objective",
+        "x",
+        "--max-items",
+        "1",
+    ]);
+    let planned = json!({"title": "Two", "description": "More.", "kind": "analysis"});
+    let script = vec![
+        vec![Chunk::tool(0, "c1", "work_add_item", &planned.to_string())],
+        vec![Chunk::text("planned")],
+    ];
+    ws.cli(&["run", "demo", "--mode", "plan"], script);
+    let items = ws.json(&["items", "demo", "--format", "json"]);
+    assert_eq!(items.as_array().unwrap().len(), 2, "{items}");
+    let text = ws.ok(&["status", "demo"]);
+    assert!(text.contains("Items gesamt  : 1 / 1"), "{text}");
+    let watch = ws.ok(&["watch", "demo"]);
+    assert!(watch.contains("Items      : 1 / 1"), "{watch}");
+    // Without a limit it is simply the number of items.
+    let ws = Workspace::new("no_limit");
+    ws.demo(&[]);
+    assert!(ws.ok(&["status", "demo"]).contains("Items gesamt  : 1 / -"));
+}
