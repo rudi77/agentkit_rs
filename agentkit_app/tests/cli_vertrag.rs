@@ -331,3 +331,16 @@ fn one_shot_options_are_refused_in_a_session() {
     }
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// #634: a task that no session would start is refused, not dropped.
+#[test]
+fn a_task_for_an_interactive_session_is_refused() {
+    let dir = tmp("task_session");
+    std::fs::write(dir.join("a.txt"), "text").unwrap();
+    for task in [&["do it"][..], &["-f", "a.txt"]] {
+        let o = agentkit(&dir, &[&["--demo", "--repl"], task].concat());
+        assert_eq!(o.status.code(), Some(3), "{task:?}: {o:?}");
+        let stderr = String::from_utf8_lossy(&o.stderr);
+        assert!(stderr.contains("interactive session"), "{stderr}");
+    }
+}
