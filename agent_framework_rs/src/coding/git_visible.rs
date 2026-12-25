@@ -7,10 +7,9 @@
 //! dependency is needed. Every way Git cannot answer means "do not filter":
 //! the search then behaves as it did before the filter existed.
 
-use super::{
-    in_bare_repository, output_was_cut, run_with_timeout, CodingTools, RunOutcome,
-    GIT_TIMEOUT_SECS, IGNORE,
-};
+use super::git::{in_bare_repository, GIT_TIMEOUT_SECS};
+use super::process::{output_was_cut, run_with_timeout, RunOutcome};
+use super::{CodingTools, IGNORE};
 use crate::agent::Cancel;
 use std::collections::HashSet;
 use std::path::Path;
@@ -108,7 +107,7 @@ pub(super) fn fold_case(path: &str) -> String {
 /// coming back empty; the same holds for ripgrep with an explicit path.
 ///
 /// Neither call reads file contents, so no content filter has to be switched
-/// off for them (see [`super::hardened_git`]).
+/// off for them (see [`super::git::hardened_git`]).
 pub(super) fn git_visible(
     tools: &CodingTools,
     root: &Path,
