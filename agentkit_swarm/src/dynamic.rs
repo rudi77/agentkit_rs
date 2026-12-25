@@ -992,6 +992,12 @@ fn starte(build: &Build, name: &str, agent_bus: EventBus) -> Result<crate::Swarm
 
     for (spec_agent, id) in build.spec.agenten.iter().zip(&plan.ids) {
         builder = builder.agent(id, build_member(build, spec_agent, id));
+        let own = spec_agent.beschreibung.as_deref();
+        let own = own.filter(|text| !text.trim().is_empty());
+        let role = || role_of(spec_agent, cfg).map(|r| r.description.as_str());
+        if let Some(text) = own.or_else(role) {
+            builder = builder.describe(id, text);
+        }
     }
     for (a, b) in &plan.edges {
         builder = builder.connect_bidirectional(a, b);
