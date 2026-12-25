@@ -63,6 +63,9 @@ pub const CONNECT_RETRY: &str = "connect_retry";
 /// Emitted before trying another model on overload. `model` is the next
 /// model's display label. No provider response body is included.
 pub const MODEL_FALLBACK: &str = "model_fallback";
+/// `kind` of the structured event before a request is repeated without the
+/// images of the prompt, because the model refused them.
+pub(crate) const IMAGES_DROPPED: &str = "images_dropped";
 
 /// `kind` of the record for every finished non-streamed model call
 /// ([`crate::Llm::complete`]: compaction, fact extraction). Payload:
