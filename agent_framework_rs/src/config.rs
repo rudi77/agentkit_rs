@@ -218,6 +218,8 @@ pub fn models_from(cfg: &Value) -> Vec<ModelEntry> {
             .as_str()
             .map(str::trim)
             .filter(|s| !is_placeholder(s))
+            // The name ends up in an environment variable, see [`set_env`].
+            .filter(|s| !s.contains('\0'))
             .map(str::to_string)
     };
     models
@@ -242,6 +244,19 @@ pub fn configured_models() -> Vec<ModelEntry> {
         .unwrap_or_default()
 }
 
+/// Sets an environment variable that `file` names. The standard library panics
+/// for a name or value the system cannot take; such an entry is skipped with a
+/// warning. Returns whether the variable is set now.
+pub(crate) fn set_env(file: &str, name: &str, value: &str) -> bool {
+    let valid = !name.is_empty() && !name.contains(['=', '\0']) && !value.contains('\0');
+    if valid {
+        std::env::set_var(name, value);
+    } else {
+        eprintln!("[WARN] {file}: {name:?} is not a valid environment variable, ignored.");
+    }
+    valid
+}
+
 /// Lädt `~/.agentkit/config.json` und setzt daraus alle Variablen, die **noch nicht**
 /// gesetzt sind (wie [`crate::load_dotenv`], nur eine Ebene tiefer in der Rangfolge).
 ///
@@ -260,7 +275,7 @@ pub fn load_user_config() -> Option<PathBuf> {
                         eprintln!("{}", foreign_endpoint_warning(&k, &path, &url));
                         continue;
                     }
-                    std::env::set_var(&k, &v);
+                    set_env(&path.display().to_string(), &k, &v);
                 }
             }
             Some(path)
