@@ -344,3 +344,29 @@ fn a_task_for_an_interactive_session_is_refused() {
         assert!(stderr.contains("interactive session"), "{stderr}");
     }
 }
+
+/// #637: stdin that is not UTF-8 is an input error like the same file with `-f`.
+#[test]
+fn stdin_that_is_not_utf8_is_an_input_error() {
+    use std::io::Write;
+    let dir = tmp("stdin_utf8");
+    let mut child = Command::new(env!("CARGO_BIN_EXE_agentkit"))
+        .args(["--demo", "-p", "x"])
+        .current_dir(&dir)
+        .stdin(std::process::Stdio::piped())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"abc \xff\xfe")
+        .unwrap();
+    let o = child.wait_with_output().unwrap();
+    let stderr = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(3), "{stderr}");
+    assert!(stderr.contains("[ERROR] stdin: "), "{stderr}");
+    assert!(!stderr.contains("InvalidData"), "{stderr}");
+}

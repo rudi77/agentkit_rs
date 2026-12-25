@@ -367,7 +367,11 @@ fn main() -> std::io::Result<()> {
     let stdin_ctx = if stdin_is_tty || args.repl {
         None
     } else {
-        read_stdin_context()?
+        // Like a file that cannot be read (`-f`): an input error, exit 3.
+        read_stdin_context().unwrap_or_else(|e| {
+            eprintln!("[ERROR] stdin: {e}");
+            std::process::exit(ExitCode::ContextError.code());
+        })
     };
     let have_task = has_input || stdin_ctx.is_some();
     if !args.repl && (have_task || args.print_mode || args.each) {
