@@ -2177,6 +2177,17 @@ struct Laufstand {
     wiederholung_nudged: bool,
 }
 
+/// Whether `task` still has the role that [`DELEGATE_NUDGE`] names;
+/// `--agents-only` removes it. A tool without a list of roles counts as yes.
+fn offers_explorer(tools: &ToolRegistry) -> bool {
+    let mut schemas = tools.schemas().into_iter().flatten();
+    let task = schemas.find(|s| s["function"]["name"] == "task");
+    let roles = task.and_then(|t| {
+        t["function"]["parameters"]["properties"]["subagent_type"]["enum"].as_array()
+    });
+    roles.is_none_or(|names| names.iter().any(|n| n == "explorer"))
+}
+
 impl Laufstand {
     fn neu(tools: &ToolRegistry) -> Self {
         Laufstand {
@@ -2187,7 +2198,7 @@ impl Laufstand {
                 .schemas()
                 .map(|s| count_tokens_text(&serde_json::to_string(s).unwrap_or_default()))
                 .unwrap_or(0),
-            kann_delegieren: tools.has("task"),
+            kann_delegieren: tools.has("task") && offers_explorer(tools),
             dateien_gelesen: 0,
             delegate_nudged: false,
             wiederholungen: HashMap::new(),

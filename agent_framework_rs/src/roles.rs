@@ -174,6 +174,48 @@ nichts Triviales — jeder Sub-Agent ist ein eigener Modell-Lauf, und mehrere \
 gleichzeitig belasten dein Ratenlimit. Sub-Agenten teilen sich den Workspace: lass \
 nicht mehrere gleichzeitig dieselben Dateien schreiben.";
 
+/// [`SUBAGENT_SYSTEM`] for the roles that exist: without the lines about a
+/// built-in role that was removed or replaced, and with a line for each other
+/// role. With the built-in roles alone it is the constant itself.
+pub(crate) fn subagent_system(roles: &[AgentRole]) -> String {
+    let builtin = builtin_roles();
+    let unchanged = |role: &AgentRole| {
+        let mut same = builtin.iter().filter(|b| b.name == role.name);
+        same.any(|b| b.description == role.description)
+    };
+    let gone: Vec<&str> = builtin
+        .iter()
+        .map(|b| b.name.as_str())
+        .filter(|name| !roles.iter().any(|r| r.name == *name && unchanged(r)))
+        .collect();
+    let mut lines: Vec<String> = Vec::new();
+    for line in SUBAGENT_SYSTEM.lines() {
+        let about = |name: &&str| {
+            line.starts_with(&format!("- {name}:")) || line.contains(&format!("-> {name}"))
+        };
+        if gone.iter().any(about) {
+            continue;
+        }
+        if gone.contains(&"reviewer") || gone.contains(&"tester") {
+            let generic = "bei einem reviewer oder tester";
+            lines.push(line.replace(generic, "bei einer Prüfung"));
+        } else {
+            lines.push(line.to_string());
+        }
+        if line.starts_with("- general:") {
+            // A role of this name replaces the usual one, see [`add_task_tool`].
+            if roles.iter().any(|r| r.name == "general") {
+                lines.pop();
+            }
+            let others = roles.iter().filter(|r| !unchanged(r));
+            lines.extend(
+                others.map(|r| format!("- {}: {}", r.name, crate::one_line(&r.description, 200))),
+            );
+        }
+    }
+    lines.join("\n")
+}
+
 /// Die eingebauten Rollen (explorer, reviewer, tester) — in dieser Reihenfolge.
 /// `general` ist implizit (voller Zugriff) und wird vom `task`-Tool ergänzt.
 pub fn builtin_roles() -> Vec<AgentRole> {
@@ -943,5 +985,34 @@ mod tests {
             assert!(out.contains(typ), "{typ} fehlt: {out}");
         }
         std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// The prompt names the roles that exist and no others (issue #581).
+    #[test]
+    fn the_prompt_names_the_roles_that_exist() {
+        assert_eq!(subagent_system(&builtin_roles()), SUBAGENT_SYSTEM);
+
+        let translator = AgentRole::new("translator", "Translates\ntexts.", "x", None);
+        let only = subagent_system(std::slice::from_ref(&translator));
+        assert!(
+            only.contains("\n- translator: Translates texts.\n"),
+            "{only}"
+        );
+        for name in ["explorer", "reviewer", "tester"] {
+            assert!(!only.contains(name), "{name}: {only}");
+        }
+
+        // Added to the built-in ones, or in place of one of them.
+        let mut roles = builtin_roles();
+        roles.push(translator);
+        roles[0].description = "Reads the wiki.".to_string();
+        let mixed = subagent_system(&roles);
+        assert!(mixed.contains("\n- explorer: Reads the wiki.\n- translator: "));
+        assert!(mixed.contains("-> reviewer") && !mixed.contains("-> explorer"));
+
+        roles.push(AgentRole::new("general", "Reads only.", "x", None));
+        let own = subagent_system(&roles);
+        assert!(own.contains("\n- general: Reads only.\n"), "{own}");
+        assert!(!own.contains("- general: beliebige"), "{own}");
     }
 }
