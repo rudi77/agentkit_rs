@@ -104,26 +104,6 @@ pub struct ManagedContextConfig {
     pub compaction_llm: Option<Arc<dyn Llm>>,
 }
 
-/// Der volle GC-Durchgang: erst Major (Fakten-Promotion + verlustbehaftete
-/// Compaction, braucht das LLM), danach Minor (verlustfreie Externalisierung) —
-/// scheitert der Major, hilft der Minor immer noch. `true`, wenn einer von
-/// beiden etwas bewegt hat.
-///
-/// Eine Funktion für beide Auslöser (Watermark in [`ManagedContext::messages`]
-/// und `/compact` über [`ManagedContext::compact_now`]), damit die Reihenfolge
-/// nicht an zwei Stellen gepflegt werden muss.
-fn major_then_minor(s: &mut ContextSession) -> bool {
-    // Nicht `.is_ok()`: ein No-op-Plan (< 2 Units im Fenster) liefert ebenfalls
-    // `Ok`, nur mit leerem Report. Für „hat sich etwas bewegt?" zählen die
-    // Felder — sonst meldete `/compact` auch dann Erfolg, wenn nichts geschah.
-    let major = s
-        .run_major_gc()
-        .map(|r| r.summary_segment_id.is_some() || r.fact_promoted)
-        .unwrap_or(false);
-    let minor = s.run_minor_gc().map(|r| !r.is_empty()).unwrap_or(false);
-    major || minor
-}
-
 /// Whether the Minor GC recommended at Soft should run on this turn.
 ///
 /// Externalization (lossless, the main point of the Soft GC) always runs, and
@@ -392,6 +372,8 @@ pub struct ManagedContext {
     /// wären GC-Entscheidungen (Externalisierung, Compaction, Watermark) nur
     /// in `events.jsonl` zu sehen — und für Helfer ohne `state_dir` nirgends.
     abgeholt: Arc<Mutex<Vec<Value>>>,
+    /// See [`ManagedContext::compaction_error`].
+    compaction_error: Arc<Mutex<Option<String>>>,
     /// The segments of carrier results still in the context, see
     /// [`ManagedContext::take_left_carriers`]. Lock the session first.
     carriers: Arc<Mutex<Vec<(ulid::Ulid, CarrierId)>>>,
@@ -577,6 +559,7 @@ impl ManagedContext {
             snapshot_path,
             resumed,
             abgeholt: Arc::default(),
+            compaction_error: Arc::default(),
             carriers: Arc::default(),
             run_messages: Arc::default(),
             append_error: Arc::default(),
@@ -618,6 +601,7 @@ impl ManagedContext {
             system
         };
         self.abgeholt.lock().unwrap().clear();
+        *self.compaction_error.lock().unwrap() = None;
         self.carriers.lock().unwrap().clear();
         self.run_messages.lock().unwrap().clear();
         if let Some(system) = system {
@@ -698,6 +682,7 @@ impl ManagedContext {
             resumed: false,
             tokenizer,
             abgeholt: Arc::default(),
+            compaction_error: Arc::default(),
             carriers: Arc::default(),
             run_messages: Arc::default(),
             append_error: Arc::default(),
@@ -1052,11 +1037,11 @@ impl ManagedContext {
                 // externalisieren (Minor), nur wenn das nicht reicht lossy kompaktieren
                 // (Major). Ein unbedingter Major GC würde hier sonst frisch Relevantes
                 // wegfassen, obwohl die Externalisierung schon genügt hätte.
-                let _ = s.run_minor_gc();
+                self.collect(&mut s, GcLevel::Minor);
                 match s.render(opts(true)) {
                     Ok(o) => o,
                     Err(CtxmanError::BudgetExceeded { .. }) => {
-                        let _ = s.run_major_gc();
+                        self.collect(&mut s, GcLevel::Major);
                         s.render(opts(true)).map_err(render_err)?
                     }
                     Err(e) => return Err(render_err(e)),
@@ -1074,9 +1059,7 @@ impl ManagedContext {
         };
         match gc {
             Some(GcLevel::Minor) => {
-                if soft_minor_gc_due(&s, out.tokens_total)
-                    && s.run_minor_gc().map(|r| !r.is_empty()).unwrap_or(false)
-                {
+                if soft_minor_gc_due(&s, out.tokens_total) && self.collect(&mut s, GcLevel::Minor) {
                     out = s.render(opts(false)).map_err(render_err)?;
                 }
             }
@@ -1088,12 +1071,12 @@ impl ManagedContext {
                 let mut major_due = true;
                 if out.watermark == WatermarkLevel::Hard
                     && deferred_ttl_evictions(&s)
-                    && s.run_minor_gc().map(|r| !r.is_empty()).unwrap_or(false)
+                    && self.collect(&mut s, GcLevel::Minor)
                 {
                     out = s.render(opts(false)).map_err(render_err)?;
                     major_due = out.watermark >= WatermarkLevel::Hard;
                 }
-                if major_due && major_then_minor(&mut s) {
+                if major_due && self.major_then_minor(&mut s) {
                     out = s.render(opts(false)).map_err(render_err)?;
                 }
             }
@@ -1119,9 +1102,60 @@ impl ManagedContext {
     /// nicht bloß dieselbe Reihenfolge. `true`, wenn sich etwas bewegt hat.
     pub fn compact_now(&self) -> bool {
         let mut s = self.session.lock().unwrap();
-        let bewegt = major_then_minor(&mut s);
+        *self.compaction_error.lock().unwrap() = None;
+        let bewegt = self.major_then_minor(&mut s);
         self.vormerken(s.drain_events());
         bewegt
+    }
+
+    /// Why the last [`ManagedContext::compact_now`] could not do all of its
+    /// work, or a compaction since then. `None` if nothing failed.
+    pub fn compaction_error(&self) -> Option<String> {
+        self.compaction_error.lock().unwrap().clone()
+    }
+
+    /// Der volle GC-Durchgang: erst Major (Fakten-Promotion + verlustbehaftete
+    /// Compaction, braucht das LLM), danach Minor (verlustfreie Externalisierung) —
+    /// scheitert der Major, hilft der Minor immer noch. `true`, wenn einer von
+    /// beiden etwas bewegt hat.
+    ///
+    /// Eine Funktion für beide Auslöser (Watermark in [`ManagedContext::messages`]
+    /// und `/compact` über [`ManagedContext::compact_now`]), damit die Reihenfolge
+    /// nicht an zwei Stellen gepflegt werden muss.
+    fn major_then_minor(&self, s: &mut ContextSession) -> bool {
+        let major = self.collect(s, GcLevel::Major);
+        let minor = self.collect(s, GcLevel::Minor);
+        major || minor
+    }
+
+    /// Runs one GC; `true` if it moved something. A failure does not stop the
+    /// agent, but it must not vanish: the context keeps growing, and at Hard
+    /// every step pays for another failing call. It becomes an event
+    /// `compaction_failed` next to those of ctxman.
+    fn collect(&self, s: &mut ContextSession, level: GcLevel) -> bool {
+        let (name, result) = match level {
+            GcLevel::Minor => ("minor", s.run_minor_gc().map(|r| !r.is_empty())),
+            // Nicht `.is_ok()`: ein No-op-Plan (< 2 Units im Fenster) liefert
+            // ebenfalls `Ok`, nur mit leerem Report. Für „hat sich etwas
+            // bewegt?" zählen die Felder — sonst meldete `/compact` auch dann
+            // Erfolg, wenn nichts geschah.
+            GcLevel::Major => (
+                "major",
+                s.run_major_gc()
+                    .map(|r| r.summary_segment_id.is_some() || r.fact_promoted),
+            ),
+        };
+        result.unwrap_or_else(|e| {
+            let error = crate::one_line(&e.to_string(), 300);
+            // Those before it go first: on overflow the oldest are dropped.
+            self.vormerken(s.drain_events());
+            self.abgeholt.lock().unwrap().push(serde_json::json!({
+                "event_type": "compaction_failed",
+                "payload": {"level": name, "error": error},
+            }));
+            *self.compaction_error.lock().unwrap() = Some(error);
+            false
+        })
     }
 
     /// Legt abgeholte Ereignisse für [`ManagedContext::take_events`] zurück —
@@ -1135,7 +1169,8 @@ impl ManagedContext {
 
     /// Die seit dem letzten Aufruf abgeholten ctxman-Ereignisse (Spec §6:
     /// `segment_appended`, `segment_externalized`, `compaction_completed`,
-    /// `watermark_crossed`, `render_served`, …) als JSON — entnimmt sie.
+    /// `watermark_crossed`, `render_served`, …) als JSON — entnimmt sie. Next
+    /// to them `compaction_failed` (`level`, `error`), which agentkit adds.
     pub fn take_events(&self) -> Vec<Value> {
         std::mem::take(&mut *self.abgeholt.lock().unwrap())
     }
@@ -1899,5 +1934,56 @@ mod tests {
         let text = serde_json::to_string(&messages).unwrap();
         assert!(text.contains("komprimierte Zusammenfassung"), "{text}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    /// #649: a compaction that fails says so, in the events and for `/compact`.
+    #[test]
+    fn a_failing_compaction_leaves_an_event_and_its_reason() {
+        struct Refused;
+        impl Llm for Refused {
+            fn complete(
+                &self,
+                _: &[Value],
+                _: Option<&[Value]>,
+            ) -> Result<crate::llm::Message, String> {
+                Err("HTTP 401".into())
+            }
+            fn stream(
+                &self,
+                _: &[Value],
+                _: Option<&[Value]>,
+            ) -> Result<crate::llm::ChunkStream, String> {
+                Err("not used".into())
+            }
+        }
+        let dir = temp_dir("compaction_failed");
+        let mut cfg = ManagedContextConfig::new(&dir);
+        cfg.budget_tokens = 10_000;
+        let ctx = ManagedContext::new(cfg, Arc::new(Refused)).unwrap();
+        let failed = |ctx: &ManagedContext| {
+            let mut events = ctx.take_events();
+            events.retain(|e| e["event_type"] == "compaction_failed");
+            events
+        };
+        for i in 0..14 {
+            ctx.add_user(&format!("{i} {}", "word ".repeat(400)));
+            ctx.add_assistant(Some(&"text ".repeat(400)), &[]);
+            if ctx.render().is_err() {
+                break;
+            }
+        }
+        let events = failed(&ctx);
+        assert!(!events.is_empty(), "nothing told about the failure");
+        assert_eq!(events[0]["payload"]["level"], "major");
+        let error = events[0]["payload"]["error"].as_str().unwrap();
+        assert!(error.contains("HTTP 401"), "{error}");
+
+        ctx.compact_now();
+        assert_eq!(failed(&ctx).len(), 1);
+        assert!(ctx.compaction_error().unwrap().contains("HTTP 401"));
+        ctx.reset().unwrap();
+        assert!(!ctx.compact_now());
+        assert_eq!(ctx.compaction_error(), None, "nothing to do is no failure");
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

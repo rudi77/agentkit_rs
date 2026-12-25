@@ -49,6 +49,7 @@ pub const CONTEXT_SNAPSHOT: &str = "context_snapshot";
 /// (`segment_externalized`, `compaction_completed`, `watermark_crossed`, …) —
 /// nur mit Feature `ctxman` und aktivem verwalteten Kontext. Er macht die
 /// GC-Entscheidungen im Trace sichtbar, nicht nur in `<ctx>/events.jsonl`.
+/// `compaction_failed` comes from agentkit and is only here.
 pub const CTX_EVENTS: &str = "ctx_events";
 
 /// `kind` of the record the agent publishes before every pause after a failed
