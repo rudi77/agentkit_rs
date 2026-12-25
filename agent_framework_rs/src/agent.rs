@@ -1531,6 +1531,18 @@ impl Agent {
             }
             antwort = self.modell_fragen(&mut stream, &self.memory.messages, cancel, on_event);
         }
+        // Within the step, so that the task is in the history only once and
+        // corrections, the mode and the stop button keep their meaning.
+        if matches!(&antwort, Err((e, None)) if !stopped(cancel) && self.prompt_images.give_up(e)) {
+            on_event(AgentEvent::structured(
+                crate::events::IMAGES_DROPPED,
+                json!({}),
+                -1,
+                "",
+            ));
+            let messages = ctx_messages.as_deref().unwrap_or(&self.memory.messages);
+            antwort = self.modell_fragen(&mut stream, messages, cancel, on_event);
+        }
         let antwort = match antwort {
             Ok(antwort) => antwort,
             Err((e, teiltext)) => {

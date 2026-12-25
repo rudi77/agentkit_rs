@@ -432,7 +432,9 @@ impl Chat {
     }
 
     fn prompt(&mut self, session: &str, blocks: Value, joined: Option<Message>) {
-        let params = json!({"sessionId": session, "prompt": blocks});
+        // The text names the file of each image.
+        let params = json!({"sessionId": session, "prompt": blocks,
+            "_meta": {"agentkit/imagesOptional": true}});
         let id = self.request("session/prompt", params);
         self.prompts.push(Prompt { id, joined });
     }
@@ -692,6 +694,9 @@ impl Chat {
         }
         let text = || update["content"]["text"].as_str().unwrap_or_default();
         match update["sessionUpdate"].as_str().unwrap_or_default() {
+            "agent_message_chunk" if update["_meta"]["agentkit/note"] == true => {
+                self.say(text().trim());
+            }
             "agent_message_chunk" => self.run.answer.push_str(text()),
             // The run took a correction; what follows is a new answer.
             "user_message_chunk" => self.run.close_text(),

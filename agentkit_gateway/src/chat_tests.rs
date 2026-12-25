@@ -661,3 +661,27 @@ fn a_late_correction_that_fails_is_reported() {
     }
     assert_eq!(s.channel.take(), ["⚠ no model"]);
 }
+
+/// #718: a model without eyes still gets the task and the path of the file. The
+/// agent does that, and the chat says so at once, not as a part of the answer.
+#[test]
+fn a_refused_image_is_optional_and_the_chat_says_so() {
+    let mut s = Stage::new("blind");
+    s.user_files("put this logo into assets", &[("png", "logo.png")]);
+    s.ready();
+    let sent = s.sent();
+    let prompt = sent
+        .iter()
+        .find(|m| m["method"] == "session/prompt")
+        .unwrap();
+    assert_eq!(prompt["params"]["_meta"]["agentkit/imagesOptional"], true);
+    assert!(prompt_text(prompt).contains(".agentkit/chat/logo.png"));
+    s.channel.take();
+    s.update(json!({"sessionUpdate": "agent_message_chunk",
+        "_meta": {"agentkit/note": true},
+        "content": {"type": "text", "text": "The model did not take the image.\n\n"}}));
+    assert_eq!(s.channel.take(), ["The model did not take the image."]);
+    s.text("Moved.");
+    s.done(3, "end_turn");
+    assert_eq!(s.channel.take(), ["Moved."]);
+}

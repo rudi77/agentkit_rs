@@ -20,6 +20,9 @@ pub struct PromptImages {
     // text, before turn context and planning instructions wrap the task.
     offsets: Vec<usize>,
     task: Option<String>,
+    /// The text is enough for the task, so a model that refuses the images gets
+    /// only that, see [`Self::give_up`].
+    pub(crate) optional: bool,
 }
 
 impl PromptImages {
@@ -110,6 +113,21 @@ impl PromptImages {
         if !self.is_empty() && self.task.is_none() {
             self.task = Some(task.to_owned());
         }
+    }
+
+    /// Drops optional images if `error` says that the model refused the request.
+    /// Others, such as 401, 429 or 500, have other causes.
+    pub(crate) fn give_up(&mut self, error: &str) -> bool {
+        let refused = ["400", "404", "413", "415", "422"].iter().any(|code| {
+            error
+                .strip_prefix("HTTP ")
+                .is_some_and(|e| e.starts_with(code))
+        });
+        let drop = self.optional && !self.is_empty() && refused;
+        if drop {
+            *self = Self::default();
+        }
+        drop
     }
 
     // Error bodies may echo even a truncated or escaped part of the image.

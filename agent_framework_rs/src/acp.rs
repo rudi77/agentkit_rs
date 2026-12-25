@@ -395,6 +395,15 @@ pub fn serve_netz(
     );
 }
 
+/// In the `_meta` of `session/prompt`: the text says enough without the images,
+/// for example because it names their files. A model that refuses them then gets
+/// only the text.
+pub const IMAGES_OPTIONAL: &str = "agentkit/imagesOptional";
+
+/// In the `_meta` of an `agent_message_chunk`: a note of agentkit and not part
+/// of the answer.
+pub const NOTE: &str = "agentkit/note";
+
 /// Settings known at initialization, before the editor creates a session.
 #[derive(Clone, Copy, Default)]
 pub struct ServerOptions {
@@ -536,13 +545,14 @@ pub fn serve_sessions(
                     wire.error(&id, -32602, &format!("unbekannte Sitzung '{sid}'"));
                     continue;
                 };
-                let (task, images) = match parse_prompt(&params["prompt"], options.images) {
+                let (task, mut images) = match parse_prompt(&params["prompt"], options.images) {
                     Ok(prompt) => prompt,
                     Err(error) => {
                         wire.error(&id, -32602, &error);
                         continue;
                     }
                 };
+                images.optional = params["_meta"][IMAGES_OPTIONAL] == true;
                 let mut active = session.cancel.lock().unwrap();
                 let planning = *session.mode.lock().unwrap() == SessionMode::Plan;
                 if let Some(prompt) = active.as_mut() {
@@ -990,6 +1000,12 @@ fn forward_events_with_heartbeat(
                 update(json!({"sessionUpdate": "user_message_chunk",
                     "content": {"type": "text", "text": payload["text"]}}));
             }
+            EventData::Structured { kind, .. } if kind == crate::events::IMAGES_DROPPED => {
+                update(json!({"sessionUpdate": "agent_message_chunk",
+                    "_meta": {NOTE: true},
+                    "content": {"type": "text",
+                        "text": "The model did not take the image and works with the text only.\n\n"}}));
+            }
             // Nur der Haupt-Agent spricht in den Chat; Helfer erscheinen über
             // ihre Tool-Aufrufe.
             EventData::TextDelta(t) if src.is_empty() => {
@@ -1301,6 +1317,64 @@ mod tests {
         };
         assert_eq!(turn(Some(new_cancel())), Ok("cancelled"));
         assert!(turn(None).unwrap_err().contains("HTTP 401"));
+    }
+
+    /// Refuses images, as a model does that reads only text.
+    struct TextOnly(Mutex<Vec<Value>>);
+    impl crate::Llm for TextOnly {
+        fn complete(&self, _: &[Value], _: Option<&[Value]>) -> Result<crate::Message, String> {
+            Err("not used".into())
+        }
+        fn stream(
+            &self,
+            messages: &[Value],
+            _: Option<&[Value]>,
+        ) -> Result<crate::llm::ChunkStream, String> {
+            self.0.lock().unwrap().push(json!(messages));
+            if json!(messages).to_string().contains("image_url") {
+                return Err("HTTP 400: no images".into());
+            }
+            Ok(Box::new(std::iter::once(Ok(Chunk::text("[\"moved\"]")))))
+        }
+    }
+
+    /// #718: the same step goes on with the text, in plan mode as well. Without
+    /// the mark in the prompt the error stays.
+    #[test]
+    fn refused_images_are_left_out_only_if_the_prompt_allows_it() {
+        let turn = |strategy: RunStrategy, optional: bool| {
+            let (output, messages) = channel();
+            let wire = Arc::new(Wire::new(Mitschnitt(output, Arc::default())));
+            let llm = Arc::new(TextOnly(Mutex::default()));
+            let mut agent = Agent::builder(llm.clone()).build();
+            let prompt = json!([{"type": "text", "text": "move logo.jpg"},
+                {"type": "image", "mimeType": "image/jpeg", "data": "/9j/"}]);
+            let (task, mut images) = parse_prompt(&prompt, true).unwrap();
+            images.optional = optional;
+            let result = agent.with_prompt_images(images, |agent| {
+                run_prompt(agent, &task, "s", &new_cancel(), &strategy, &wire)
+            });
+            let notes = messages
+                .try_iter()
+                .filter(|m| m["params"]["update"]["_meta"][NOTE] == true)
+                .count();
+            let requests = llm.0.lock().unwrap().clone();
+            (result.is_ok(), notes, requests)
+        };
+        for strategy in [
+            RunStrategy::default(),
+            RunStrategy::Planning(Default::default()),
+        ] {
+            let (ok, notes, requests) = turn(strategy, true);
+            assert!(ok, "{requests:?}");
+            assert_eq!(notes, 1);
+            assert_eq!(requests[1].to_string().matches("move logo.jpg").count(), 1);
+            assert!(requests[1..]
+                .iter()
+                .all(|r| !r.to_string().contains("image_url")));
+        }
+        let (ok, notes, requests) = turn(RunStrategy::default(), false);
+        assert_eq!((ok, notes, requests.len()), (false, 0, 1));
     }
 
     // Bound the test itself in case a request starts waiting indefinitely again.

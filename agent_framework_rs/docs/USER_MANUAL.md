@@ -1243,7 +1243,7 @@ Other options go to the agent, for example
 | In the chat | Effect |
 |---|---|
 | a text | a task; during a run a correction |
-| a document or image, with or without text | is stored in `.agentkit/chat/` of the project and named to the agent; images are also shown to a model that can read them |
+| a document or image, with or without text | is stored in `.agentkit/chat/` of the project and named to the agent; images are also sent to the model; if it refuses them, it gets only the path |
 | `/get PATH` | sends a file of the project |
 | `/stop`, `/new` | stops the run, starts a new session |
 | `/plan`, `/ask` | plan first and then decide, or run tasks directly |
