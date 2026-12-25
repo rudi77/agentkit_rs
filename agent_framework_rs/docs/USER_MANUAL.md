@@ -1223,7 +1223,8 @@ address.
    }
    ```
 
-   The environment variable `AGENTKIT_TELEGRAM_TOKEN` replaces `token`.
+   The environment variable `AGENTKIT_TELEGRAM_TOKEN` replaces `token`, but not from a `.env`
+   file: that would let a project choose the bot.
 3. Start `agentkit gateway` and write to the bot. The log shows
    `ignored user 111111 in chat 111111 (not configured)`.
 4. Enter both IDs and restart. In a private chat they are the same:
