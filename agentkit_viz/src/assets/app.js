@@ -24,6 +24,8 @@ const zustand = {
   agent: null,        // null = noch keiner gewählt
   agenten: [],
   lastSeq: 0,         // bis hierher sind Ereignisse VERARBEITET (nicht nur geholt)
+                      // null: another session, nothing of it is drawn yet
+  nochmal: false,     // another session was chosen during a tick
   projekt: null,
   // Die Trace-Datei, deren Ereignisse gerade angezeigt werden. Der Wechsel auf
   // eine andere ist der einzige Anlass, bei dem `lastSeq` zurückgesetzt werden
@@ -1454,12 +1456,9 @@ function benchLauf(lauf) {
       b.title = t.session;
       // Genau das, was die Sitzungsauswahl oben rechts tut — nur von hier aus.
       b.onclick = () => {
-        zustand.lauf = t.session;
-        zustand.lastSeq = 0;
-        zustand.agent = null;
         zustand.reiter = "verlauf";
         zeichneReiter();
-        tick();
+        waehleSitzung(t.session);
       };
       sprung.appendChild(b);
     }
@@ -1609,7 +1608,11 @@ async function tick() {
   if (zustand.laeuft) return;
   zustand.laeuft = true;
   try {
+    // A click can choose another session while an answer is on its way. That
+    // answer is then about the old one; the next tick asks again.
+    const gefragt = zustand.lauf;
     const lauf = await api("/api/runs");
+    if (zustand.lauf !== gefragt) return;
     const info = document.getElementById("lauf");
     // `active_name` ist der Sitzungsname (Pfad relativ zur Trace-Wurzel) — die
     // Kennung, die auch als `run=` zurückgeht. `active` ist der volle
@@ -1628,6 +1631,7 @@ async function tick() {
     if (zustand.reiter === "work" || zustand.reiter === "graph" || zustand.reiter === "benchmarks") {
       if (!document.getElementById("inhalt").contains(document.activeElement)) {
         await zeichneInhalt(false);
+        if (zustand.lauf !== gefragt) return;
       }
     }
 
@@ -1636,16 +1640,18 @@ async function tick() {
     // erkennen (der neue Lauf kann längst weiter sein als der alte war).
     if (datei !== zustand.lauf) {
       zustand.lauf = lauf.active ? datei : null;
-      zustand.lastSeq = 0;
+      zustand.lastSeq = null;
       zustand.agent = null;
       kontextZuruecksetzen();
     }
     if (lauf.last_seq === zustand.lastSeq) return;
+    const sitzung = zustand.lauf;
 
-    const nachschub = await api("/api/events", { since: zustand.lastSeq });
-    const erster = zustand.lastSeq === 0;
+    const nachschub = await api("/api/events", { since: zustand.lastSeq || 0 });
+    const erster = !zustand.lastSeq;
 
     const a = await api("/api/agents");
+    if (zustand.lauf !== sitzung) return;
     zustand.agenten = a.agents;
     if (zustand.agent === null && a.agents.length) zustand.agent = a.agents[0].id;
     zeichneAgenten();
@@ -1653,11 +1659,15 @@ async function tick() {
     if (erster || brauchtNeuzeichnung(nachschub.events)) await zeichneInhalt();
     // ERST jetzt weiterzählen: bricht oben etwas ab, wird derselbe Nachschub
     // im nächsten Takt erneut geholt, statt lautlos zu fehlen.
-    zustand.lastSeq = nachschub.last_seq;
+    if (zustand.lauf === sitzung) zustand.lastSeq = nachschub.last_seq;
   } catch (e) {
     document.getElementById("lauf").textContent = String(e.message || e);
   } finally {
     zustand.laeuft = false;
+    if (zustand.nochmal) {
+      zustand.nochmal = false;
+      tick();
+    }
   }
 }
 
@@ -1666,8 +1676,9 @@ async function tick() {
 /// die Datei nicht von sich aus wechseln (siehe `VizServer::refresh`).
 function zeichneLaeufe(lauf) {
   const ziel = document.getElementById("laeufe");
-  if (ziel.dataset.stand === String(lauf.files.length) && ziel.firstChild) return;
-  ziel.dataset.stand = String(lauf.files.length);
+  const stand = lauf.files.map((f) => f.name).join("\n");
+  if (ziel.dataset.stand === stand && ziel.firstChild) return;
+  ziel.dataset.stand = stand;
   ziel.textContent = "";
   if (lauf.files.length < 2) return;
   const wahl = el("select");
@@ -1678,14 +1689,22 @@ function zeichneLaeufe(lauf) {
     if (zustand.lauf === f.name) o.selected = true;
     wahl.appendChild(o);
   }
-  wahl.onchange = () => {
-    zustand.lauf = wahl.value;
-    zustand.lastSeq = 0;
-    zustand.agent = null;
-    kontextZuruecksetzen();
-    tick();
-  };
+  wahl.onchange = () => waehleSitzung(wahl.value);
   ziel.appendChild(wahl);
+}
+
+/// Every way to another session: the list at the top right, a benchmark task.
+function waehleSitzung(name) {
+  zustand.lauf = name;
+  zustand.lastSeq = null;
+  zustand.agent = null;
+  kontextZuruecksetzen();
+  const wahl = document.querySelector("#laeufe select");
+  if (wahl) wahl.value = name;
+  // A tick that is running ends without a result. It must not be the last one:
+  // the automatic refresh can be off.
+  zustand.nochmal = zustand.laeuft;
+  tick();
 }
 
 zeichneReiter();
