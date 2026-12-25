@@ -18,6 +18,7 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
 use agentkit::count_tokens_text;
+use agentkit::memory::kuerze_mitte;
 
 use crate::model::{
     id_order, name_key, normalize, tokens, ClaimStatus, EntityId, GraphClaim, GraphEntity,
@@ -153,6 +154,9 @@ pub struct Subgraph {
     pub claims: Vec<ScoredClaim>,
     /// true ⇔ es gab mehr Treffer, als Claim- oder Token-Budget zuließen.
     pub truncated: bool,
+    /// Longest name in characters that [`render`] shows in full. Only set if the
+    /// best hit alone is longer than the token budget.
+    pub max_name: Option<usize>,
 }
 
 impl Subgraph {
@@ -358,7 +362,20 @@ pub fn neighborhood(
             result.truncated = true;
             break;
         }
-        let cost = count_tokens_text(&render_claim(index, &item.claim, ""));
+        let mut cost = count_tokens_text(&render_claim(index, &item.claim, "", None));
+        // At least one hit is always shown, but not at any length.
+        if kept.is_empty() && cost > query.max_tokens {
+            let mut limit = query.max_tokens * 2;
+            loop {
+                let line = render_claim(index, &item.claim, "", Some(limit));
+                cost = count_tokens_text(&line);
+                if cost <= query.max_tokens || limit < 40 {
+                    break;
+                }
+                limit = limit * 3 / 4;
+            }
+            result.max_name = Some(limit);
+        }
         if !kept.is_empty() && used + cost > query.max_tokens {
             result.truncated = true;
             break;
@@ -462,14 +479,18 @@ pub(crate) fn render_parts(
     let mut out = format!("<graph-context revision=\"{revision}\" claims=\"{total}\">\n");
     for (index, subgraph, prefix) in parts {
         for item in &subgraph.claims {
-            out.push_str(&render_claim(index, &item.claim, prefix));
+            let line = render_claim(index, &item.claim, prefix, subgraph.max_name);
+            out.push_str(&line);
             if include_sources && !item.claim.source_ids.is_empty() {
-                let ids: Vec<String> = item
-                    .claim
-                    .source_ids
+                let all = &item.claim.source_ids;
+                let mut ids: Vec<String> = all
                     .iter()
-                    .map(|id| format!("{prefix}{id}"))
+                    .take(SHOWN_SOURCES)
+                    .map(|id| format!("{prefix}{}", short_id(id)))
                     .collect();
+                if all.len() > SHOWN_SOURCES {
+                    ids.push(format!("… (+{})", all.len() - SHOWN_SOURCES));
+                }
                 out.push_str(&format!("  Quellen: {}\n", ids.join(", ")));
             }
         }
@@ -495,25 +516,46 @@ pub(crate) fn as_data(text: &str) -> String {
         .collect()
 }
 
-fn render_claim(index: &GraphIndex, claim: &GraphClaim, prefix: &str) -> String {
+/// So many sources of a claim are listed; the others are only counted.
+const SHOWN_SOURCES: usize = 10;
+
+/// An ID as this crate writes it is much shorter. One from an edited document
+/// can have any length and would not count for the budget.
+fn short_id(id: &str) -> String {
+    match id.chars().count() > 64 {
+        true => as_data(&kuerze_mitte(id, 40)),
+        false => id.to_string(),
+    }
+}
+
+fn render_claim(
+    index: &GraphIndex,
+    claim: &GraphClaim,
+    prefix: &str,
+    max_name: Option<usize>,
+) -> String {
+    let shown = |text: &str| match max_name {
+        Some(max) => as_data(&kuerze_mitte(text, max)),
+        None => as_data(text),
+    };
     let name = |id: &str| {
         index
             .entity(id)
-            .map(|e| as_data(&e.canonical_name))
-            .unwrap_or_else(|| id.to_string())
+            .map(|e| shown(&e.canonical_name))
+            .unwrap_or_else(|| short_id(id))
     };
     let mut line = format!(
         "[{prefix}{}] ({}) --[{}]--> ({})\n  Status: {} | Vertrauen: {:.2} | Ebene: {}\n",
-        claim.id,
+        short_id(&claim.id),
         name(&claim.subject),
-        as_data(&claim.predicate),
+        shown(&claim.predicate),
         name(&claim.object),
         claim.status,
         claim.confidence,
         claim.layer,
     );
     if let Some(newer) = &claim.superseded_by {
-        line.push_str(&format!("  Ersetzt durch: {prefix}{newer}\n"));
+        line.push_str(&format!("  Ersetzt durch: {prefix}{}\n", short_id(newer)));
     }
     line
 }

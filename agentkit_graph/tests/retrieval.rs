@@ -266,3 +266,32 @@ fn leerer_treffer_rendert_ein_leeres_element() {
         "<graph-context revision=\"4\"/>"
     );
 }
+
+/// #670: the best hit is always shown, but not at any length.
+#[test]
+fn one_long_claim_stays_within_the_token_budget() {
+    let store = GraphStore::in_memory();
+    let access = GraphAccess::session("tester", "ws", "run-1");
+    let long = format!("cargo {} at the end", "word ".repeat(20_000));
+    schreibe(&store, &access, "Build", "uses", &long, 0.9);
+    let index = store.snapshot();
+    for budget in [100, 800] {
+        let query = GraphQuery::text("build").limits(12, budget);
+        let hits = retrieval::search(&index, &access.view, &query);
+        let text = retrieval::render(&index, &hits, false);
+        // The frame around the claims is not part of the budget.
+        let tokens = agentkit::count_tokens_text(&text);
+        assert!(tokens <= budget + 40, "{tokens} tokens for {budget}");
+        assert!(text.contains("(Build) --[uses]--> (cargo"), "{text}");
+        assert!(text.contains("at the end)"), "{text}");
+    }
+
+    // Stated again and again: the list of sources is not part of the budget.
+    for _ in 0..200 {
+        schreibe(&store, &access, "Port", "is", "8080", 0.9);
+    }
+    let index = store.snapshot();
+    let hits = retrieval::search(&index, &access.view, &GraphQuery::text("port"));
+    let text = retrieval::render(&index, &hits, true);
+    assert!(text.contains(", … (+190)\n"), "{text}");
+}

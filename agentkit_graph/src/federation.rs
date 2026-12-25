@@ -127,7 +127,15 @@ impl GraphFederation {
             {
                 Subgraph::default()
             } else {
-                retrieval::search(&index, &member.access.view, &user_query)
+                let mut hits = retrieval::search(&index, &member.access.view, &user_query);
+                // The first hit is always there, but the project has the budget
+                // already: then it only counts as left out.
+                let cost = count_tokens_text(&retrieval::render(&index, &hits, false));
+                if !project_hits.is_empty() && cost > user_query.max_tokens + 40 {
+                    hits.claims.clear();
+                    hits.truncated = true;
+                }
+                hits
             };
             (index, hits)
         });
