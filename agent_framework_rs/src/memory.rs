@@ -52,7 +52,8 @@ pub fn kuerze_mitte(text: &str, limit: usize) -> String {
 /// und `tree`-Ausgaben sieht (statt nach ~500 Tokens abzubrechen).
 pub const TRUNCATE_LIMIT: usize = 16000;
 
-/// Copy of a tool call for the history, with oversized `arguments` shortened.
+/// Copy of a tool call for the history, with oversized `arguments` shortened
+/// and malformed ones made valid.
 ///
 /// Only tool results were capped before, so one huge `write_file` call stayed
 /// in the history in full for the rest of the run. The call that is executed
@@ -65,11 +66,17 @@ pub(crate) fn kuerze_tool_call(tc: &Value) -> Value {
     let Some(args) = tc["function"]["arguments"].as_str() else {
         return tc.clone();
     };
-    if args.chars().count() <= TRUNCATE_LIMIT {
+    // No arguments at all, as some models call a tool without parameters.
+    if args.trim().is_empty() {
+        let mut kopie = tc.clone();
+        kopie["function"]["arguments"] = json!("{}");
+        return kopie;
+    }
+    let parsed = serde_json::from_str::<Value>(args).ok();
+    if parsed.is_some() && args.chars().count() <= TRUNCATE_LIMIT {
         return tc.clone();
     }
-    let kurz = serde_json::from_str::<Value>(args)
-        .ok()
+    let kurz = parsed
         .map(|mut v| {
             kuerze_strings(&mut v);
             v.to_string()
@@ -421,7 +428,11 @@ fn close_open_tool_calls(messages: &mut Vec<Value>) {
         let behalten: Vec<Value> = calls
             .iter()
             .filter(|tc| beantwortet(tc) || tool_call_complete(tc))
-            .cloned()
+            // An older version stored malformed arguments as they came.
+            .map(|tc| match tool_call_complete(tc) {
+                true => tc.clone(),
+                false => kuerze_tool_call(tc),
+            })
             .collect();
         let offen: Vec<Value> = behalten
             .iter()
@@ -684,5 +695,37 @@ mod tests {
         let parsed: Value = serde_json::from_str(text).unwrap();
         assert!(parsed["truncated_arguments"].is_string());
         assert_eq!(call["function"]["arguments"], args);
+    }
+
+    /// Providers refuse a history with broken arguments, whatever their length.
+    #[test]
+    fn malformed_arguments_are_stored_as_valid_json() {
+        for (args, stored) in [
+            (
+                r#"{"path": a.txt}"#,
+                r#"{"truncated_arguments":"{\"path\": a.txt}"}"#,
+            ),
+            ("", "{}"),
+            // Valid ones stay as they are, down to the white space.
+            (r#"{ "path": "a.txt" }"#, r#"{ "path": "a.txt" }"#),
+        ] {
+            let call = json!({"id": "c", "function": {"name": "read_file", "arguments": args}});
+            assert_eq!(kuerze_tool_call(&call)["function"]["arguments"], stored);
+        }
+    }
+
+    #[test]
+    fn malformed_arguments_of_an_older_session_are_repaired() {
+        let call = json!({"id": "c", "function": {"name": "f", "arguments": "{\"a\": b}"}});
+        let mut messages = vec![
+            json!({"role": "assistant", "content": "", "tool_calls": [call]}),
+            json!({"role": "tool", "tool_call_id": "c", "content": "Error"}),
+        ];
+        close_open_tool_calls(&mut messages);
+        assert_eq!(messages.len(), 2);
+        assert!(
+            tool_call_complete(&messages[0]["tool_calls"][0]),
+            "{messages:?}"
+        );
     }
 }
