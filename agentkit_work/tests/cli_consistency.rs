@@ -1,0 +1,114 @@
+//! The verbs of the work CLI treat the same thing the same way.
+
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use agentkit::testing::FakeLlm;
+use agentkit::{new_cancel, Chunk, ExitCode, Llm};
+use agentkit_work::{dispatch_with_io, LlmBuilder, WorkCliDeps};
+use serde_json::{json, Value};
+
+/// A workspace of its own, removed at the end.
+struct Workspace(PathBuf);
+
+impl Workspace {
+    fn new(name: &str) -> Self {
+        let name = format!("agentkit_work_same_{name}_{}", std::process::id());
+        let dir = std::env::temp_dir().join(name);
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        Workspace(dir)
+    }
+
+    /// Writes an `--items` file and returns its path.
+    fn items(&self, name: &str, items: Value) -> String {
+        let path = self.0.join(name);
+        std::fs::write(&path, items.to_string()).unwrap();
+        path.to_string_lossy().into_owned()
+    }
+
+    /// The project `demo` with the item W-1.
+    fn demo(&self, more: &[&str]) {
+        let one = json!([{"title": "One", "description": "Do it.", "kind": "implementation"}]);
+        let items = self.items("one.json", one);
+        let mut args = vec![
+            "create",
+            "--title",
+            "demo",
+            "--objective",
+            "x",
+            "--items",
+            &items,
+        ];
+        args.extend(more);
+        self.ok(&args);
+    }
+
+    fn cli(&self, args: &[&str], script: Vec<Vec<Chunk>>) -> (ExitCode, String, String) {
+        let llm: Arc<dyn Llm> = Arc::new(FakeLlm::new(script));
+        let build: &'static LlmBuilder<'static> =
+            Box::leak(Box::new(move |_: &str, _| Ok(llm.clone())));
+        let deps = WorkCliDeps {
+            llm: build,
+            approve: Arc::new(|_: &str| false),
+            extra_tools: None,
+            cancel: new_cancel(),
+            graph: None,
+            build_executor: None,
+            system_extra: None,
+            agent_setup: None,
+            protect_paths: Vec::new(),
+            allow_read: Vec::new(),
+            trace: None,
+        };
+        let mut args: Vec<String> = args.iter().map(|a| a.to_string()).collect();
+        args.extend(["-w".to_string(), self.0.to_string_lossy().into_owned()]);
+        let (mut out, mut err) = (Vec::new(), Vec::new());
+        let code = dispatch_with_io(&args, deps, &mut out, &mut err);
+        let text = |bytes| String::from_utf8(bytes).unwrap();
+        (code, text(out), text(err))
+    }
+
+    /// Stdout of a command that must work.
+    fn ok(&self, args: &[&str]) -> String {
+        let (code, out, err) = self.cli(args, vec![]);
+        assert_eq!(code, ExitCode::Success, "{args:?}: {err}");
+        out
+    }
+
+    fn json(&self, args: &[&str]) -> Value {
+        serde_json::from_str(&self.ok(args)).unwrap()
+    }
+}
+
+impl Drop for Workspace {
+    fn drop(&mut self) {
+        std::fs::remove_dir_all(&self.0).ok();
+    }
+}
+
+/// #681: an item an agent adds gets the attempts of the budget, not those of
+/// the item it works on.
+#[test]
+fn an_added_item_gets_the_attempts_of_the_budget() {
+    for (budget, extra, expected) in [("5", None, 5), ("1", Some("4"), 1)] {
+        let ws = Workspace::new("attempts");
+        ws.demo(&["--max-attempts", "1"]);
+        ws.ok(&["budget", "demo", "--max-attempts", budget]);
+        if let Some(extra) = extra {
+            // Fails its only attempt first.
+            ws.cli(&["run", "demo"], vec![]);
+            ws.ok(&["retry", "W-1", "-p", "demo", "--extra-attempts", extra]);
+        }
+        let new = json!({"title": "Two", "description": "More.", "kind": "analysis"});
+        let script = vec![
+            vec![Chunk::tool(0, "c1", "work_add_item", &new.to_string())],
+            vec![Chunk::text("done")],
+            vec![Chunk::text("done")],
+        ];
+        ws.cli(&["run", "demo"], script);
+        let items = ws.json(&["items", "demo", "--format", "json"]);
+        assert_eq!(items[1]["title"], "Two", "{items}");
+        assert_eq!(items[1]["max_attempts"], expected, "{items}");
+    }
+}
