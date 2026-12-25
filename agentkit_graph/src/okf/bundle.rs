@@ -883,7 +883,7 @@ pub fn rewrite(root: &Path, previous: &GraphIndex, index: &GraphIndex) -> Result
     pruefe_schreibbare_struktur(root)?;
     let reserved = reserved_paths(root);
     let layout = Layout::with_reserved(index, &reserved);
-    let orphans = find_orphans(root, &layout)?;
+    let (orphans, on_disk) = find_orphans(root, &layout)?;
     let layout_old = Layout::with_reserved(previous, &reserved);
     // All documents of a scope that goes are orphans.
     let owners: HashMap<&str, &str> = orphans
@@ -894,10 +894,94 @@ pub fn rewrite(root: &Path, previous: &GraphIndex, index: &GraphIndex) -> Result
         owners.get(path).is_some_and(|o| *o == id)
     });
 
-    let mut entity_ids: Vec<&EntityId> = layout.entity_paths.keys().collect();
-    entity_ids.sort_by_key(|id| id_order(id));
-    for id in entity_ids {
-        write_entity_doc(root, index, &layout, id)?;
+    // A document may only be overwritten once its records are in their new
+    // documents. Else an interruption would lose them, as in [`commit`].
+    let mut citing: HashMap<&str, Vec<&str>> = HashMap::new();
+    for claim in index.claims() {
+        for source in &claim.source_ids {
+            citing.entry(source).or_default().push(&claim.subject);
+        }
+    }
+    // Nor may an entity go while a document still refers to it.
+    let mut referring: HashMap<&str, Vec<&str>> = HashMap::new();
+    for claim in previous
+        .claims()
+        .filter(|c| index.entity(&c.object).is_none())
+    {
+        let id = index
+            .claim(&claim.id)
+            .map_or(&claim.subject, |c| &c.subject);
+        referring.entry(&claim.object).or_default().push(id);
+    }
+    let taken: HashSet<&str> = layout.entity_paths.values().map(String::as_str).collect();
+    let mut needs: HashMap<&str, HashSet<&str>> = HashMap::new();
+    let mut displaced: Vec<&str> = Vec::new();
+    for (rel, records) in &on_disk {
+        let homes = needs.entry(rel).or_default();
+        for op in records {
+            match op {
+                GraphOp::Entity(e) => {
+                    homes.insert(&e.id);
+                    homes.extend(referring.get(e.id.as_str()).into_iter().flatten());
+                }
+                GraphOp::Episode(e) if taken.contains(rel.as_str()) => displaced.push(&e.id),
+                GraphOp::Claim(c) => match index.claim(&c.id) {
+                    Some(c) => {
+                        homes.insert(&c.subject);
+                    }
+                    // Merged into an equal claim, which has its sources now.
+                    None => {
+                        let sources = c.source_ids.iter();
+                        homes.extend(sources.filter_map(|s| citing.get(s.as_str())).flatten());
+                    }
+                },
+                _ => {}
+            }
+        }
+    }
+    for id in displaced {
+        write_episode_doc(root, index, &layout, id)?;
+    }
+    let mut pending: Vec<&EntityId> = layout.entity_paths.keys().collect();
+    pending.sort_by_key(|id| id_order(id));
+    let mut open: HashSet<&str> = pending.iter().map(|id| id.as_str()).collect();
+    let mut spares: HashMap<&str, std::path::PathBuf> = HashMap::new();
+    while !pending.is_empty() {
+        let missing = |id: &EntityId| -> Vec<&str> {
+            let needed = layout.entity_path(id).and_then(|path| needs.get(path));
+            let needed = needed.into_iter().flatten().copied();
+            needed.filter(|n| *n != id && open.contains(n)).collect()
+        };
+        let (mut waiting, mut ready): (Vec<&EntityId>, Vec<&EntityId>) =
+            pending.iter().partition(|id| !missing(id).is_empty());
+        if ready.is_empty() {
+            // They wait for each other, for example when two swap their places.
+            // Copies of what the first one overwrites lie next to it meanwhile;
+            // after an interruption they are ordinary documents.
+            let first = waiting.remove(0);
+            for other in missing(first) {
+                let mut aside = layout.clone();
+                let Some(path) = aside.entity_paths.get_mut(other) else {
+                    continue;
+                };
+                if spares.contains_key(other) {
+                    continue;
+                }
+                *path = free_path(root, path);
+                spares.insert(other, root.join(&*path));
+                write_entity_doc(root, index, &aside, other)?;
+            }
+            ready.push(first);
+        }
+        for id in ready {
+            write_entity_doc(root, index, &layout, id)?;
+            open.remove(id.as_str());
+        }
+        pending = waiting;
+    }
+    for path in spares.values() {
+        std::fs::remove_file(path)
+            .map_err(|e| GraphError::Io(format!("{}: {e}", path.display())))?;
     }
 
     let mut episode_ids: Vec<&EpisodeId> = layout.episode_paths.keys().collect();
@@ -912,6 +996,16 @@ pub fn rewrite(root: &Path, previous: &GraphIndex, index: &GraphIndex) -> Result
             .map_err(|e| GraphError::Io(format!("{}: {e}", path.display())))?;
     }
     remove_stale_indexes(root, previous, [&layout_old, &layout_disk], &layout)
+}
+
+/// A path next to `document` for a temporary copy. No document of the layout
+/// gets it, since [`slug`] knows no `_`, and no file has it yet.
+fn free_path(root: &Path, document: &str) -> String {
+    let stem = document.trim_end_matches(".md");
+    (1..)
+        .map(|n| format!("{stem}_moving{n}.md"))
+        .find(|path| !root.join(path).exists())
+        .expect("one of the numbers is free")
 }
 
 fn refresh_dirs(
@@ -1024,13 +1118,17 @@ struct Orphan {
     entity: Option<EntityId>,
 }
 
-/// The graph documents that the layout no longer contains. Runs before a rewrite
+/// The records of the documents that stay, by path relative to the bundle.
+type OnDisk = Vec<(String, Vec<GraphOp>)>;
+
+/// The graph documents that the layout no longer contains, and what the others
+/// hold. Runs before a rewrite
 /// changes anything and fails when the rewrite could not be complete:
 ///
 /// - A document that cannot be read may contain a record that is being deleted.
 ///   Skipping it would bring the record back later.
 /// - A file without graph records at the path of a document is the user's own.
-fn find_orphans(root: &Path, layout: &Layout) -> Result<Vec<Orphan>, GraphError> {
+fn find_orphans(root: &Path, layout: &Layout) -> Result<(Vec<Orphan>, OnDisk), GraphError> {
     let expected: HashSet<&str> = layout
         .entity_paths
         .values()
@@ -1044,6 +1142,7 @@ fn find_orphans(root: &Path, layout: &Layout) -> Result<Vec<Orphan>, GraphError>
     }
     let mut documents = HashSet::new();
     let mut orphans = Vec::new();
+    let mut staying = Vec::new();
     for path in files {
         let records = load_file(root, &path).map_err(unreadable)?;
         if records.is_empty() {
@@ -1064,6 +1163,8 @@ fn find_orphans(root: &Path, layout: &Layout) -> Result<Vec<Orphan>, GraphError>
                 rel: rel.clone(),
                 entity,
             });
+        } else {
+            staying.push((rel.clone(), records));
         }
         documents.insert(rel);
     }
@@ -1072,7 +1173,7 @@ fn find_orphans(root: &Path, layout: &Layout) -> Result<Vec<Orphan>, GraphError>
             return Err(foreign_file(&root.join(rel)));
         }
     }
-    Ok(orphans)
+    Ok((orphans, staying))
 }
 
 /// The records at a path that is about to be written; none if it is free.
