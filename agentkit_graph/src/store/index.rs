@@ -18,7 +18,7 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    normalize, ClaimId, EntityId, EpisodeId, GraphClaim, GraphEntity, GraphEpisode, GraphLayer,
+    name_key, ClaimId, EntityId, EpisodeId, GraphClaim, GraphEntity, GraphEpisode, GraphLayer,
     GraphRevision, GraphScope, GraphSource, GraphView, SourceId,
 };
 use crate::retrieval::TokenSet;
@@ -145,7 +145,7 @@ impl GraphIndex {
 
     /// Entities, deren normalisiertes Alias exakt passt — gefiltert auf die Sicht.
     pub fn by_alias(&self, alias: &str, view: &GraphView) -> Vec<&Arc<GraphEntity>> {
-        let key = normalize(alias);
+        let key = name_key(alias);
         let mut hits: Vec<&Arc<GraphEntity>> = self
             .alias_pos
             .get(&key)
@@ -233,7 +233,11 @@ impl GraphIndex {
     pub(crate) fn apply(&mut self, op: GraphOp) {
         match op {
             GraphOp::Entity(entity) => {
-                let aliases = entity.aliases.clone();
+                let mut aliases = entity.aliases.clone();
+                // Written before names of symbols had an alias of their own.
+                for alias in aliases.iter_mut().filter(|alias| alias.is_empty()) {
+                    *alias = name_key(&entity.canonical_name);
+                }
                 let pos = match self.entity_pos.get(&entity.id) {
                     Some(p) => {
                         let p = *p;
