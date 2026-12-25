@@ -781,7 +781,8 @@ impl WorkState {
     /// kommen im Regelfall aus `work_add_item`, also von einem LLM, und ein
     /// unbemerkter Zyklus macht `ready_items` dauerhaft leer, ohne dass
     /// irgendetwas fehlschlägt: der schlimmste Ausgang. Lehnt ab: unbekannte
-    /// IDs, Selbstreferenz, Duplikate, und jede Abhängigkeit, die über den
+    /// IDs, canceled items (nothing brings them back, so the new one would wait
+    /// forever), Selbstreferenz, Duplikate, und jede Abhängigkeit, die über den
     /// bestehenden Graphen zyklisch auf `new_item_id` zurückführt.
     pub fn validate_dependencies(
         &self,
@@ -800,6 +801,20 @@ impl WorkState {
                     "Abhängigkeit '{dep}' existiert nicht"
                 )));
             }
+            let canceled = |id: &str| {
+                let item = self.items.get(id);
+                item.is_some_and(|item| item.status == WorkItemStatus::Canceled)
+            };
+            if let Some(id) = self.find_upstream(dep, canceled) {
+                let way = if id == *dep {
+                    String::new()
+                } else {
+                    format!("waits for '{id}', which ")
+                };
+                return Err(WorkError::Invalid(format!(
+                    "dependency '{dep}' {way}is canceled and can never be completed"
+                )));
+            }
             if !seen.insert(dep.clone()) {
                 return Err(WorkError::Invalid(format!(
                     "Abhängigkeit '{dep}' ist doppelt angegeben"
@@ -807,7 +822,7 @@ impl WorkState {
             }
         }
         for dep in deps {
-            if self.leads_back_to(dep, new_item_id) {
+            if self.find_upstream(dep, |id| id == new_item_id).is_some() {
                 return Err(WorkError::Invalid(format!(
                     "Abhängigkeit '{dep}' führt über den bestehenden Graphen zyklisch zurück auf '{new_item_id}'"
                 )));
@@ -816,16 +831,16 @@ impl WorkState {
         Ok(())
     }
 
-    /// Iterative Tiefensuche mit Besucht-Menge: ist `target` von `start` aus
-    /// über vorhandene Abhängigkeiten erreichbar? Die Besucht-Menge sorgt
+    /// Iterative Tiefensuche mit Besucht-Menge: the first `wanted` item among
+    /// `start` and everything it depends on. Die Besucht-Menge sorgt
     /// dafür, dass ein bereits im Graphen vorhandener Zyklus die Suche nicht
     /// in eine Endlosschleife schickt.
-    fn leads_back_to(&self, start: &str, target: &str) -> bool {
+    fn find_upstream(&self, start: &str, wanted: impl Fn(&str) -> bool) -> Option<WorkItemId> {
         let mut stack = vec![start.to_string()];
         let mut visited = std::collections::HashSet::new();
         while let Some(current) = stack.pop() {
-            if current == target {
-                return true;
+            if wanted(&current) {
+                return Some(current);
             }
             if !visited.insert(current.clone()) {
                 continue;
@@ -834,7 +849,7 @@ impl WorkState {
                 stack.extend(item.dependencies.iter().cloned());
             }
         }
-        false
+        None
     }
 
     /// Model usage and tool calls summed over every attempt of the project —

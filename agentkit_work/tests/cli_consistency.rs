@@ -76,6 +76,13 @@ impl Workspace {
         out
     }
 
+    /// Stderr of a command that must be refused.
+    fn refused(&self, args: &[&str]) -> String {
+        let (code, out, err) = self.cli(args, vec![]);
+        assert_eq!(code, ExitCode::GeneralError, "{args:?}: {out}");
+        err
+    }
+
     fn json(&self, args: &[&str]) -> Value {
         serde_json::from_str(&self.ok(args)).unwrap()
     }
@@ -111,4 +118,37 @@ fn an_added_item_gets_the_attempts_of_the_budget() {
         assert_eq!(items[1]["title"], "Two", "{items}");
         assert_eq!(items[1]["max_attempts"], expected, "{items}");
     }
+}
+
+/// #682: nothing brings a canceled item back, so nothing may wait for it.
+#[test]
+fn a_canceled_item_is_refused_as_a_dependency() {
+    let ws = Workspace::new("canceled");
+    ws.ok(&["create", "--title", "demo", "--objective", "x"]);
+    let planned = json!({"title": "Two", "description": "More.", "kind": "analysis"});
+    let script = vec![
+        vec![Chunk::tool(0, "c1", "work_add_item", &planned.to_string())],
+        vec![Chunk::text("planned")],
+    ];
+    ws.cli(&["run", "demo", "--mode", "plan"], script);
+    // Added by hand meanwhile, so the rejection does not cancel it.
+    let waiting =
+        json!([{"title": "Waits", "description": "x", "kind": "analysis", "depends_on": ["W-2"]}]);
+    let items = ws.items("waits.json", waiting);
+    ws.ok(&["add-items", "demo", "--items", &items]);
+    ws.ok(&["reject", "W-1", "-p", "demo", "--reason", "no"]);
+    let before = ws.json(&["items", "demo", "--format", "json"]);
+    assert_eq!(before[1]["status"], "canceled", "{before}");
+
+    for (on, expected) in [
+        ("W-2", "dependency 'W-2' is canceled"),
+        ("W-3", "dependency 'W-3' waits for 'W-2', which is canceled"),
+    ] {
+        let entry =
+            json!([{"title": "Late", "description": "x", "kind": "analysis", "depends_on": [on]}]);
+        let items = ws.items("late.json", entry);
+        let error = ws.refused(&["add-items", "demo", "--items", &items]);
+        assert!(error.contains(expected), "{error}");
+    }
+    assert_eq!(ws.json(&["items", "demo", "--format", "json"]), before);
 }
