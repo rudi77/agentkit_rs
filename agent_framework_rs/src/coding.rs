@@ -1941,6 +1941,22 @@ impl CodingTools {
         dir: &Path,
         args: &[S],
     ) -> Result<Vec<u8>, String> {
+        let out = self.git_answer(dir, args)?;
+        if out.status.success() {
+            return Ok(out.stdout);
+        }
+        let text = String::from_utf8_lossy(&out.stderr);
+        let line = text.lines().find(|l| !l.trim().is_empty());
+        Err(crate::one_line(line.unwrap_or("git failed"), 200))
+    }
+
+    /// [`CodingTools::git_query`] for callers to whom the exit status of Git
+    /// says something. An error means that Git gave no complete answer.
+    pub fn git_answer<S: AsRef<std::ffi::OsStr>>(
+        &self,
+        dir: &Path,
+        args: &[S],
+    ) -> Result<std::process::Output, String> {
         if in_bare_repository(dir) {
             return Err("no work tree here".to_string());
         }
@@ -1950,16 +1966,16 @@ impl CodingTools {
         }
         let mut cmd = self.git_child(dir)?;
         cmd.args(args);
-        match run_with_timeout(cmd, GIT_TIMEOUT_SECS, cancel.as_ref())? {
-            RunOutcome::Done(out) if !out.status.success() => {
-                let text = String::from_utf8_lossy(&out.stderr);
-                let line = text.lines().find(|l| !l.trim().is_empty());
-                Err(crate::one_line(line.unwrap_or("git failed"), 200))
-            }
-            RunOutcome::Done(out) if output_was_cut(&out.stdout) => {
+        // A program reads the output, not a model: the usual cut would only
+        // turn away large repositories.
+        let (child, lifeline) = spawn_foreground(&mut cmd)?;
+        let (secs, cancel) = (GIT_TIMEOUT_SECS, cancel.as_ref());
+        let end = end_foreground;
+        match supervise_up_to(child, lifeline, secs, cancel, end, GIT_QUERY_BYTES)? {
+            RunOutcome::Done(out) if out.stdout.len() > GIT_QUERY_BYTES => {
                 Err("the output of git is too large".to_string())
             }
-            RunOutcome::Done(out) => Ok(out.stdout),
+            RunOutcome::Done(out) => Ok(out),
             RunOutcome::Timeout => Err("git timed out after 30s".to_string()),
             RunOutcome::Cancelled => Err("cancelled".to_string()),
         }
@@ -4013,6 +4029,8 @@ const LESER_FRIST: std::time::Duration = std::time::Duration::from_millis(300);
 /// Gedeckelter Ausgabe-Puffer: Anfang und Ende, siehe [`AUSGABE_KOPF_BYTES`].
 #[derive(Default)]
 struct Ausgabe {
+    /// How much longer than [`AUSGABE_KOPF_BYTES`] the head may get.
+    extra: usize,
     kopf: Vec<u8>,
     ende: std::collections::VecDeque<u8>,
     verworfen: usize,
@@ -4020,7 +4038,7 @@ struct Ausgabe {
 
 impl Ausgabe {
     fn push(&mut self, mut bytes: &[u8]) {
-        let n = (AUSGABE_KOPF_BYTES - self.kopf.len()).min(bytes.len());
+        let n = (AUSGABE_KOPF_BYTES + self.extra - self.kopf.len()).min(bytes.len());
         self.kopf.extend_from_slice(&bytes[..n]);
         bytes = &bytes[n..];
         self.ende.extend(bytes);
@@ -4043,6 +4061,10 @@ impl Ausgabe {
     }
 }
 
+/// The most a [`CodingTools::git_answer`] may return. A list of a million paths
+/// fits; the limit only protects the memory.
+const GIT_QUERY_BYTES: usize = 256 * 1024 * 1024;
+
 /// Did [`Ausgabe`] drop the middle of this output? Only then is it longer
 /// than head and tail together (head, marker, tail). For callers that parse the
 /// whole output, such as a file listing, where a missing middle would mean
@@ -4059,7 +4081,14 @@ fn output_was_cut(bytes: &[u8]) -> bool {
 fn drain<R: std::io::Read + Send + 'static>(
     pipe: Option<R>,
 ) -> (std::thread::JoinHandle<()>, Arc<Mutex<Ausgabe>>) {
-    let puffer = Arc::new(Mutex::new(Ausgabe::default()));
+    drain_into(pipe, Ausgabe::default())
+}
+
+fn drain_into<R: std::io::Read + Send + 'static>(
+    pipe: Option<R>,
+    ausgabe: Ausgabe,
+) -> (std::thread::JoinHandle<()>, Arc<Mutex<Ausgabe>>) {
+    let puffer = Arc::new(Mutex::new(ausgabe));
     let ziel = puffer.clone();
     let leser = std::thread::spawn(move || {
         let Some(mut pipe) = pipe else { return };
@@ -4197,15 +4226,36 @@ fn input_file(text: &str) -> std::io::Result<std::fs::File> {
 /// ([`end_foreground`]); tests pass one that fails, which no real process does
 /// on demand.
 fn supervise(
+    child: std::process::Child,
+    lifeline: Option<Lifeline>,
+    timeout_secs: u64,
+    cancel: Option<&Cancel>,
+    end: EndTree,
+) -> Result<RunOutcome, String> {
+    let usual = AUSGABE_KOPF_BYTES + AUSGABE_ENDE_BYTES;
+    supervise_up_to(child, lifeline, timeout_secs, cancel, end, usual)
+}
+
+type EndTree = fn(&mut std::process::Child, Option<Lifeline>) -> Result<(), String>;
+
+/// [`supervise`] that keeps `stdout_bytes` of stdout, at least the usual
+/// amount. What is longer comes back with a gap and is longer than that too.
+/// With more than the usual amount, an output that does not end is an error.
+fn supervise_up_to(
     mut child: std::process::Child,
     lifeline: Option<Lifeline>,
     timeout_secs: u64,
     cancel: Option<&Cancel>,
-    end: fn(&mut std::process::Child, Option<Lifeline>) -> Result<(), String>,
+    end: EndTree,
+    stdout_bytes: usize,
 ) -> Result<RunOutcome, String> {
     use std::time::{Duration, Instant};
 
-    let (out_reader, out_buf) = drain(child.stdout.take());
+    let output = Ausgabe {
+        extra: stdout_bytes.saturating_sub(AUSGABE_KOPF_BYTES + AUSGABE_ENDE_BYTES),
+        ..Ausgabe::default()
+    };
+    let (out_reader, out_buf) = drain_into(child.stdout.take(), output);
     let (err_reader, err_buf) = drain(child.stderr.take());
 
     // Wartezeit von 1 ms auf 20 ms hochlaufen lassen: die git-Tools sind meist nach
@@ -4247,9 +4297,14 @@ fn supervise(
             );
         }
     }
-    let frist = Instant::now() + LESER_FRIST;
+    // A program cannot tell half of an output from all of it, so it gets none.
+    let whole = stdout_bytes > AUSGABE_KOPF_BYTES + AUSGABE_ENDE_BYTES;
+    let frist = Instant::now() + LESER_FRIST * if whole { 40 } else { 1 };
     while !(out_reader.is_finished() && err_reader.is_finished()) && Instant::now() < frist {
         std::thread::sleep(Duration::from_millis(2));
+    }
+    if whole && !out_reader.is_finished() {
+        return Err("the output of the command did not end".to_string());
     }
     let nimm = |puffer: &Mutex<Ausgabe>| std::mem::take(&mut *puffer.lock().unwrap()).into_bytes();
     Ok(RunOutcome::Done(std::process::Output {
@@ -6118,6 +6173,23 @@ mod tests {
             std::fs::read_to_string(dir.join("c.txt")).unwrap(),
             "x\r\ny\r\nx\r\ny\r\n"
         );
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #657: a program reads what `git_query` returns, so the cut for tool
+    /// output does not apply.
+    #[test]
+    fn a_git_query_returns_more_than_a_tool_shows() {
+        let dir = std::env::temp_dir().join(format!("agentkit_git_large_{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        std::fs::create_dir_all(&dir).unwrap();
+        let text = "0123456789abcde\n".repeat(400_000);
+        assert!(output_was_cut(text.as_bytes()));
+        std::fs::write(dir.join("big"), &text).unwrap();
+        let coding = CodingTools::new(dir.to_str().unwrap(), false);
+        let args = ["merge-file", "-p", "big", "big", "big"];
+        let out = coding.git_query(&dir, &args).unwrap();
+        assert!(out == text.as_bytes(), "{} bytes", out.len());
         std::fs::remove_dir_all(&dir).ok();
     }
 }
