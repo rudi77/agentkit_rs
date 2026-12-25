@@ -53,7 +53,7 @@ How they connect:
 - **Touched text becomes English:** when a change edits a German passage (a comment, a doc block, the messages of a function, a README section, a skill section), translate that passage in the same change. Leave untouched passages as they are; a file may be mixed for a while.
 - **Asserted output:** a CLI message or help text that an existing test asserts (golden files, exact-message asserts) is translated together with its test. Changing an existing test needs the maintainer's approval, so say so in the pull request.
 - **Prompts:** system prompts and tool descriptions steer the model. Translate them only in a change that is about them, and check the agent's behaviour afterwards.
-- `website/` (editorial guide) and `agent_benchmarks/prompts/` are English already.
+- `website/` (editorial guide) is English already.
 
 ## Build and test
 

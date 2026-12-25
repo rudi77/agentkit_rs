@@ -10,7 +10,7 @@ Harness, um den Rust-Agent `agentkit` (../agent_framework_rs) gegen drei
 | **Aider Polyglot** | 225 Exercism-Aufgaben, 6 Sprachen | derselbe Harbor-Adapter, Dataset `aider-polyglot@1.0` | Pass-Rate |
 
 Der Agent läuft dabei immer **headless in den Task-Containern des jeweiligen
-Benchmarks** (`agentkit -p … -y --system-file …`), als statisch gelinktes
+Benchmarks** (`agentkit … -y`), als statisch gelinktes
 musl-Binary — lauffähig in jedem glibc/musl/alpine-Image.
 
 Aktuelle Ergebnisse: siehe [`BENCHMARK_REPORT.md`](BENCHMARK_REPORT.md).
@@ -112,8 +112,9 @@ agentkit-Exit-Code 1 (max-steps) ein — Teilarbeit zählt.
 - `agentkit_bench/swebench/` — Driver + Docker-Wrapper für die offiziellen
   Per-Instance-Images (`swebench/sweb.eval.x86_64.<id>`); Diff-Capture via
   `git add -A && git diff --cached`.
-- `prompts/benchmark_system_prompt.md` — englischer Zusatz-System-Prompt
-  (`--system-file` ist *additiv* zum deutschen Default von agentkit).
+- `umgebungshinweise()` in `agentkit_bench/swebench/run_swebench.py` — what only holds for a
+  benchmark run: work in English, the shared graph, the instructions for the team. It is added
+  to each task. agentkit keeps its own system prompt; no run uses `--system-file`.
 - `agentkit_bench/report.py` — sammelt alle Läufe in `results/summary.md`.
 
 ## Swarm-Modus: ein Dev-Team statt eines Solo-Agenten
@@ -129,7 +130,7 @@ AGENTKIT_SWARM=1 AGENTKIT_MAX_STEPS=160 make swebench-smoke   # oder tb-smoke, �
 ```
 
 Der Harness lädt dazu die Rollen-`*.md` mit in den Container, hängt die
-englischen Team-Instruktionen (`teamlead_bench.md`) an den Benchmark-System-Prompt
+englischen Team-Instruktionen (`teamlead_bench.md`) an den Auftrag
 an und startet agentkit mit `--agents`. Overrides: `AGENTKIT_SWARM_ROLES=<dir>`
 für ein eigenes Team. Der Modus kostet mehr Schritte/Tokens (Delegation läuft
 über den Orchestrator) — `AGENTKIT_MAX_STEPS` entsprechend erhöhen. So lassen
@@ -268,11 +269,9 @@ Graph und Work brauchen ein Binary mit den Features `graph`/`work`;
   Adapter-Hooks gegen die installierte Source prüfen.
 - **Disk**: jedes SWE-bench-Per-Instance-Image ist ~0,5–1 GB
   (25-Task-Smoke ≈ 15–25 GB) → `--cleanup-images` löscht nach jedem Task.
-- **run_shell-Timeout** in agentkit ist 120 s pro Kommando — der
-  Benchmark-Prompt weist den Agent deshalb an, nur die engsten Tests zu fahren.
-- **Deutsches Prompt-Bleed-Through**: Der deutsche Basis-Prompt bleibt aktiv;
-  der englische Zusatz erzwingt englisches Arbeiten. Gescored werden ohnehin
-  Artefakte/Tests, nicht Prosa. Sauberer Fix wäre ein `--system-replace`-Flag
-  in agentkit (Follow-up).
+- **run_shell timeout**: 600 s per command for SWE-bench and Terminal-Bench, 60 s for Polyglot
+  (`BENCH_SHELL_TIMEOUT` changes it for the last two); 120 s with `BENCH_WORK=1`.
+- **Language**: each task asks for work in English. What is scored are files and tests, not
+  prose.
 - **Polyglot-Pass@2**: agentkit wird einmal pro Task aufgerufen; die
   Ergebnisse entsprechen effektiv pass@1.

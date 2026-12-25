@@ -48,18 +48,14 @@ from agentkit_bench.config import (
     bench_trace_enabled,
     bench_work_enabled,
     bench_work_max_items,
-    benchmark_prompt_path,
     binary_path,
-    graph_addendum_path,
     shell_timeout,
     swarm_enabled,
     work_started,
-    swarm_prompt_path,
     swarm_roles_dir,
 )
 
 BINARY_DEST = "/usr/local/bin/agentkit"
-PROMPT_DEST = "/installed-agent/benchmark_system.md"
 OUTPUT_LOG = "/logs/agent/agentkit.txt"
 # Neben dem Log, aus demselben Grund: /logs ist auf den Host bind-gemountet.
 TRACE_DEST = "/logs/agent/trace"
@@ -69,13 +65,8 @@ CTX_DEST = "/logs/agent/ctx"
 WORK_DEST = "/logs/agent/work"
 # Harbor-Task-Cache auf dem Host (Quelle für Polyglot-Testdateien, s. unten).
 HARBOR_TASK_CACHE = Path.home() / ".cache" / "harbor" / "tasks"
-# Swarm-Modus (AGENTKIT_SWARM=1, siehe config.py): Team-Rollen + kombinierter
-# System-Prompt (Benchmark-Regeln + englische Team-Instruktionen).
+# Swarm-Modus (AGENTKIT_SWARM=1, siehe config.py): the roles of the team.
 ROLES_DEST = "/installed-agent/roles"
-SWARM_PROMPT_DEST = "/installed-agent/teamlead_bench.md"
-FULL_PROMPT_DEST = "/installed-agent/system_full.md"
-# Prompt-Zusatz, der den Graphen erst benutzbar macht (siehe config.py).
-GRAPH_PROMPT_DEST = "/installed-agent/graph_addendum.md"
 # Der Graph ist seit der OKF-Umstellung ein ganzes Bundle-Verzeichnis
 # (index.md, working/, canonical/ — agentkit_graph::okf::bundle), kein
 # einzelnes Journal mehr. `index.md` markiert ein fertiges Bundle
