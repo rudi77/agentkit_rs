@@ -18,8 +18,8 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 
 use crate::model::{
-    name_marks, normalize, ClaimId, EntityId, EpisodeId, GraphClaim, GraphEntity, GraphEpisode,
-    GraphLayer, GraphRevision, GraphScope, GraphSource, GraphView, SourceId,
+    normalize, ClaimId, EntityId, EpisodeId, GraphClaim, GraphEntity, GraphEpisode, GraphLayer,
+    GraphRevision, GraphScope, GraphSource, GraphView, SourceId,
 };
 use crate::retrieval::TokenSet;
 use crate::seed_index::{same_text, SeedHit, SeedIndex};
@@ -159,12 +159,10 @@ impl GraphIndex {
         // übereinstimmt (`C#` findet `C#` vor `C`, siehe `name_marks`), dann
         // höchste Sicht-Priorität, dann kanonisch vor vorläufig, dann die
         // ältere (kleinere) ID.
-        let marks = name_marks(alias);
         hits.sort_by(|a, b| {
             let pa = view.position(a.layer, &a.scope).unwrap_or(usize::MAX);
             let pb = view.position(b.layer, &b.scope).unwrap_or(usize::MAX);
-            let ma = name_marks(&a.canonical_name) != marks;
-            let mb = name_marks(&b.canonical_name) != marks;
+            let (ma, mb) = (!a.goes_by(alias), !b.goes_by(alias));
             ma.cmp(&mb)
                 .then_with(|| pa.cmp(&pb))
                 .then_with(|| layer_rank(a.layer).cmp(&layer_rank(b.layer)))

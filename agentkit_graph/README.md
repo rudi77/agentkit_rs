@@ -516,7 +516,8 @@ dem agentkit_graph-PRD, weicht aber an mehreren Stellen bewusst davon ab:
   Aliase und Dateinamen ändern sich nicht; ein Bundle, in dem die Namen schon
   verschmolzen sind, bleibt wie es ist — getrennt wird erst, was neu geschrieben wird.
   Beim LESEN (`graph_neighbors`) hat der passende Name Vorrang, ohne ihn bleibt der
-  bisherige Treffer.
+  bisherige Treffer. After `rename` or `merge` a former name such as "C++" is stored as it was
+  written, next to the normalized alias, so it still leads to the same entity.
 - **Ein Alias trifft im Fragetext nur an Tokengrenzen.** Als Teilstring fand das
   Alias `c` jede Frage mit einem „c" darin und machte die Entity zum Seed.
 - **Die Episoden-`summary` endet am LETZTEN „# Quellen"-Marker**, und nur, wenn das

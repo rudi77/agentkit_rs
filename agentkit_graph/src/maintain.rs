@@ -162,11 +162,13 @@ pub fn rename_entity(
     }
     let (mut entities, claims, sources, episodes) = records(index);
     for entity in entities.iter_mut().filter(|e| e.id == entity_id) {
+        let former = entity.names();
         entity.canonical_name = name.to_string();
         let alias = normalize(name);
         if !entity.aliases.contains(&alias) {
             entity.aliases.push(alias);
         }
+        entity.remember_names(&former);
         entity.updated_revision = revision;
     }
     Ok(assemble(entities, claims, sources, episodes, &[]))
@@ -202,6 +204,7 @@ pub fn merge_entities(
         )));
     }
     let extra_aliases = source.aliases.clone();
+    let former = [target.names(), source.names()].concat();
     let (mut entities, claims, sources, episodes) = records(index);
     entities.retain(|e| e.id != from);
     for entity in entities.iter_mut().filter(|e| e.id == into) {
@@ -210,6 +213,7 @@ pub fn merge_entities(
                 entity.aliases.push(alias.clone());
             }
         }
+        entity.remember_names(&former);
         entity.updated_revision = revision;
     }
 

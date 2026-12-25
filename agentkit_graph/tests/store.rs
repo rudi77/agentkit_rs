@@ -863,3 +863,76 @@ fn an_interrupted_rename_keeps_an_episode_in_the_way() {
     assert_eq!(index.episode_count(), 1);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// #667: a former name still leads to its entity, also one that only its marks
+/// tell apart, and only that one does.
+#[test]
+fn a_former_name_with_marks_still_finds_the_entity() {
+    use agentkit_graph::maintain;
+    let store = GraphStore::in_memory();
+    let subject = |name: &str, object: &str| {
+        let receipt = store.submit(claim(name, "has", object), &access()).unwrap();
+        receipt.entity_ids[0].clone()
+    };
+    let rename = |id: &str, name: &str| {
+        store
+            .rewrite(|index, rev| maintain::rename_entity(index, id, name, rev))
+            .unwrap();
+    };
+    let cpp = subject("C++", "templates");
+    rename(&cpp, "cpp");
+    assert_eq!(subject("C++", "classes"), cpp);
+    assert_eq!(subject("cpp", "headers"), cpp);
+    let c = subject("C", "macros");
+    assert_ne!(c, cpp, "C was never a name of it");
+    rename(&cpp, "C++");
+    assert_eq!(subject("cpp", "modules"), cpp);
+    assert_eq!(subject("C++", "concepts"), cpp);
+    assert_eq!(subject("C", "structs"), c);
+
+    let sharp = subject("C#", "linq");
+    let net = subject("dotnet", "nuget");
+    store
+        .rewrite(|index, rev| maintain::merge_entities(index, &sharp, &net, rev))
+        .unwrap();
+    assert_eq!(subject("C#", "records"), net);
+    assert_eq!(subject("C", "enums"), c);
+
+    // Names that look like their alias, and a name kept through two changes.
+    let store = GraphStore::in_memory();
+    let subject = |name: &str, object: &str| {
+        let receipt = store.submit(claim(name, "has", object), &access()).unwrap();
+        receipt.entity_ids[0].clone()
+    };
+    let small = subject("c", "macros");
+    store
+        .rewrite(|index, rev| maintain::rename_entity(index, &small, "C++", rev))
+        .unwrap();
+    assert_eq!(subject("c", "structs"), small);
+    assert_eq!(subject("C++", "templates"), small);
+    let see = subject("cee", "a name");
+    store
+        .rewrite(|index, rev| maintain::merge_entities(index, &small, &see, rev))
+        .unwrap();
+    for name in ["c", "C", "C++", "cee"] {
+        assert_eq!(subject(name, "a name"), see, "{name}");
+    }
+    assert_ne!(subject("C#", "linq"), see);
+
+    // First the plain name, then the one with marks.
+    let store = GraphStore::in_memory();
+    let subject = |name: &str, object: &str| {
+        let receipt = store.submit(claim(name, "has", object), &access()).unwrap();
+        receipt.entity_ids[0].clone()
+    };
+    let (c, sharp) = (subject("C", "macros"), subject("C#", "linq"));
+    let net = subject("dotnet", "nuget");
+    for from in [&c, &sharp] {
+        store
+            .rewrite(|index, rev| maintain::merge_entities(index, from, &net, rev))
+            .unwrap();
+    }
+    for name in ["C", "C#", "dotnet"] {
+        assert_eq!(subject(name, "a name"), net, "{name}");
+    }
+}
