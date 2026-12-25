@@ -213,6 +213,12 @@ pub fn restore_terminal() {
     TERMINAL_ACTIVE.store(false, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether the cursor is in a word with an `@`.
+fn mentions_file(before: &str) -> bool {
+    let word = before.rsplit(char::is_whitespace).next();
+    word.is_some_and(|word| word.contains('@'))
+}
+
 /// The approval callback of the agent: it asks in the UI, unless the mode is
 /// auto or the command is on the persistent allow list.
 fn approve_in_ui(mode: Arc<AtomicBool>, req_tx: Sender<ApprovalReq>) -> ApproveFn {
@@ -373,6 +379,8 @@ pub(crate) struct App {
     pub git_branch: Option<String>,
     /// Zwischengespeicherte Dateien des Workspace für das `@`-Popup.
     workspace_files: Option<Vec<String>>,
+    /// The cursor is in a word with an `@`; `workspace_files` is kept that long.
+    mentioning: bool,
 
     pub plan_mode: bool,
     pub planning_task: Option<String>,
@@ -490,6 +498,7 @@ impl App {
             workspace_name: None,
             git_branch: None,
             workspace_files: None,
+            mentioning: false,
             plan_mode: false,
             planning_task: None,
             pending_plan: None,
@@ -535,6 +544,15 @@ impl App {
         self.workspace_short = shorten_workspace(workspace);
         self.git_branch = detect_git_branch(workspace);
         self.workspace_files = None;
+    }
+
+    /// After a run or a shell command, which may have changed the files.
+    fn workspace_changed(&mut self) {
+        self.workspace_files = None;
+        // An open list shows them at once.
+        if self.popup.is_some() && mentions_file(&self.input.text_before_cursor()) {
+            self.refresh_popup();
+        }
     }
 
     pub(crate) fn mode_short_label(&self) -> String {
@@ -911,7 +929,7 @@ impl App {
                 {
                     if let Some(prev) = self.history.prev(&self.input.text()) {
                         self.input.set_text(&prev);
-                        self.popup = None;
+                        self.close_popup();
                     }
                 } else {
                     self.scroll_by(-1);
@@ -923,7 +941,7 @@ impl App {
                 } else if self.history.is_browsing() {
                     if let Some(next) = self.history.next() {
                         self.input.set_text(&next);
-                        self.popup = None;
+                        self.close_popup();
                     }
                 } else {
                     self.scroll_by(1);
@@ -1044,7 +1062,7 @@ impl App {
             }
         } else if !self.input.is_empty() {
             self.input.clear();
-            self.popup = None;
+            self.close_popup();
             self.history.reset_nav();
             self.set_toast("Eingabe geleert — Ctrl+C erneut zum Beenden");
         } else {
@@ -1087,7 +1105,7 @@ impl App {
             }
         } else if !self.input.is_empty() {
             self.input.clear();
-            self.popup = None;
+            self.close_popup();
             self.history.reset_nav();
             self.set_toast("Eingabe geleert");
         } else {
@@ -1259,9 +1277,18 @@ impl App {
         };
         let cursor = self.input.cursor;
         self.input.replace_range(popup.start, cursor, &item.insert);
+        self.close_popup();
         self.popup_dismissed = true;
         if execute_if_ready && popup.kind == PopupKind::Slash && !item.complete_only {
             self.submit();
+        }
+    }
+
+    /// ... because the input is another one now: the next `@` reads the files again.
+    fn close_popup(&mut self) {
+        self.popup = None;
+        if std::mem::take(&mut self.mentioning) {
+            self.workspace_files = None;
         }
     }
 
@@ -1271,8 +1298,13 @@ impl App {
             return;
         }
         let before = self.input.text_before_cursor();
-        // Workspace-Dateien erst scannen, wenn der Nutzer wirklich `@` tippt.
-        if before.contains('@') && self.workspace_files.is_none() {
+        // Workspace-Dateien erst scannen, wenn der Nutzer wirklich `@` tippt, and
+        // again with each new `@`: they may have changed meanwhile.
+        let mentioned = std::mem::replace(&mut self.mentioning, mentions_file(&before));
+        if mentioned && !self.mentioning {
+            self.workspace_files = None;
+        }
+        if self.mentioning && self.workspace_files.is_none() {
             self.workspace_files = Some(scan_workspace_files(&self.workspace_dir));
         }
         let files = self.workspace_files.as_deref().unwrap_or(&[]);
@@ -1630,7 +1662,7 @@ impl App {
         }
         self.history.push(text);
         self.input.clear();
-        self.popup = None;
+        self.close_popup();
         self.popup_dismissed = false;
         self.set_toast("Message queued for the current run.");
     }
@@ -1641,7 +1673,7 @@ impl App {
             return;
         }
         self.input.clear();
-        self.popup = None;
+        self.close_popup();
         self.popup_dismissed = false;
         self.history.push(&task);
 
@@ -1806,6 +1838,7 @@ impl App {
         };
         match sh.done.try_recv() {
             Ok(outcome) => {
+                self.workspace_changed();
                 let cmd = self.shell_running.take().map(|s| s.cmd).unwrap_or_default();
                 match outcome {
                     ShellOutcome::Done { code, output } => {
@@ -2442,6 +2475,7 @@ impl App {
                 self.agent = Some(agent);
                 self.running = None;
                 self.message_target = None;
+                self.workspace_changed();
                 if self.mcp_dirty {
                     self.rewire_main();
                     self.mcp_dirty = false;
@@ -5575,5 +5609,60 @@ mod tests {
         app.on_key(KeyCode::End, KeyModifiers::NONE);
         let end = render_to_string(&mut app, 80, 24);
         assert!(end.contains("+line 69999 "), "{end}");
+    }
+
+    /// What a run or a shell command wrote can be mentioned next.
+    #[test]
+    fn mentions_know_files_created_by_a_run() {
+        let dir = std::env::temp_dir().join(format!("agentkit_mention_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        std::fs::write(dir.join("oldfile.txt"), "").unwrap();
+        let (mut app, done) = app_mit_laufendem_auftrag();
+        app.set_workspace(dir.to_str().unwrap());
+        // Without a word in between, so the list is not read again for that.
+        let found = |app: &mut App, name: &str| {
+            app.input.clear();
+            app.popup_dismissed = false;
+            app.input.insert_str(&format!("@{name}"));
+            app.refresh_popup();
+            app.popup.is_some()
+        };
+        assert!(found(&mut app, "oldf"));
+
+        std::fs::write(dir.join("fromrun.txt"), "").unwrap();
+        std::fs::remove_file(dir.join("oldfile.txt")).unwrap();
+        let llm = crate::testing::FakeLlm::new(vec![]);
+        done.send(Agent::builder(Arc::new(llm)).build()).unwrap();
+        assert!(app.reclaim_agent());
+        // The list that was open during the run, then a new one.
+        assert!(app.popup.is_none());
+        assert!(found(&mut app, "fromr") && !found(&mut app, "oldf"));
+
+        std::fs::write(dir.join("fromshell.txt"), "").unwrap();
+        let (done, rx) = mpsc::channel();
+        app.shell_running = Some(ShellRunning {
+            cmd: "touch x".to_string(),
+            done: rx,
+            cancel: new_cancel(),
+            started: Instant::now(),
+        });
+        done.send(ShellOutcome::Cancelled).unwrap();
+        assert!(app.reclaim_shell());
+        assert!(found(&mut app, "froms"));
+
+        // Something else, such as another terminal or `/undo`.
+        std::fs::write(dir.join("fromelse.txt"), "").unwrap();
+        app.input.clear();
+        app.refresh_popup();
+        assert!(found(&mut app, "frome"));
+
+        // The input is emptied while a file is mentioned.
+        std::fs::write(dir.join("fromlast.txt"), "").unwrap();
+        app.on_key(KeyCode::Char('c'), KeyModifiers::CONTROL);
+        assert!(app.input.is_empty());
+        app.input.insert_str("@froml");
+        app.refresh_popup();
+        assert!(app.popup.is_some());
+        std::fs::remove_dir_all(&dir).ok();
     }
 }
