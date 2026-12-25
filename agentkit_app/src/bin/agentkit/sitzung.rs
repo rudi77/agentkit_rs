@@ -59,6 +59,32 @@ pub(super) fn chosen_session(args: &Args, pal: Pal) -> Option<String> {
     }
 }
 
+/// `--continue` and `--resume` in a one-shot run. The latest session goes on
+/// with the task. There is nobody to choose from a list, and the tasks of
+/// `--each` have no common history.
+pub(super) fn continue_one_shot(args: &mut Args) {
+    if args.resume && !args.continue_last {
+        eprintln!(
+            "[WARN] --resume without a file works only in an interactive session and is \
+             ignored here. --continue goes on with the latest session."
+        );
+    } else if args.continue_last && args.each {
+        eprintln!("[WARN] --continue has no effect with --each: every task starts fresh.");
+    } else if args.continue_last {
+        let Some(path) = agentkit::latest_session(&args.workspace) else {
+            eprintln!("[WARN] --continue: no earlier session here, so this run starts a new one.");
+            return;
+        };
+        let path = path.to_string_lossy().into_owned();
+        // Without its history the run would replace the file by a new one.
+        if let Err(e) = ShortTermMemory::load(&path) {
+            eprintln!("[ERROR] --continue: the latest session cannot be read: {e}");
+            std::process::exit(agentkit::ExitCode::ContextError.code());
+        }
+        args.session = Some(path);
+    }
+}
+
 /// Sitzungsliste ausgeben (`--resume`, `/sessions`).
 pub(super) fn print_sessions(sitzungen: &[agentkit::SessionInfo], pal: Pal) {
     println!("{}Sitzungen dieses Projekts{}", pal.bold, pal.reset);
