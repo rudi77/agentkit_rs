@@ -70,7 +70,7 @@ AGENTKIT_SWARM=1 make swebench-smoke     # oder tb-smoke, polyglot-smoke, …
 ```
 
 Der Harness lädt dann `roles/` mit in den Container, hängt `teamlead_bench.md`
-(englische Team-Instruktionen) an den Benchmark-System-Prompt an und startet agentkit
+(englische Team-Instruktionen) an den Auftrag an und startet agentkit
 mit `--agents`. Details: [`agent_benchmarks/README.md`](../../../agent_benchmarks/README.md).
 Empfehlung: `AGENTKIT_MAX_STEPS` erhöhen (z. B. 160), da der Orchestrator seine
 Schritte auf Delegationen verwendet.

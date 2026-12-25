@@ -43,9 +43,7 @@ from agentkit_bench.config import (
     bench_trace_enabled,
     bench_work_enabled,
     bench_work_max_items,
-    benchmark_prompt_path,
     binary_path,
-    graph_addendum_path,
     results_dir,
     swarm_enabled,
     work_started,
@@ -57,12 +55,8 @@ from agentkit_bench.swebench.docker_env import SwebenchContainer, image_for, rem
 console = Console(stderr=True)
 
 BINARY_DEST = "/usr/local/bin/agentkit"
-PROMPT_DEST = "/agentkit_benchmark_system.md"
-# Swarm-Modus (AGENTKIT_SWARM=1, siehe config.py): Team-Rollen + kombinierter
-# System-Prompt (Benchmark-Regeln + englische Team-Instruktionen).
+# Swarm-Modus (AGENTKIT_SWARM=1, siehe config.py): the roles of the team.
 ROLES_DEST = "/agentkit_roles"
-SWARM_PROMPT_DEST = "/agentkit_teamlead_bench.md"
-FULL_PROMPT_DEST = "/agentkit_system_full.md"
 # Beobachtungs-Mount: hier hinein schreibt der Agent Trace und Graph. Das
 # Host-Gegenstück ist <results>/swebench/<run-id>/<instance>, liegt also im
 # selben Baum wie die Harbor-Ergebnisse — `agentkit viz --trace
@@ -70,7 +64,6 @@ FULL_PROMPT_DEST = "/agentkit_system_full.md"
 OUT_MOUNT = "/agentkit-out"
 # Der laufübergreifende Graph: EIN Host-Verzeichnis, in jede Instanz gemountet.
 GRAPH_MOUNT = "/agentkit-graph"
-GRAPH_PROMPT_DEST = "/agentkit_graph_addendum.md"
 
 TASK_TEMPLATE = """You are working in a Python repository checked out at the current \
 working directory. The repository has a fully set-up development environment.
@@ -377,13 +370,8 @@ def run_instance_local(inst: dict, args: argparse.Namespace) -> tuple[dict, dict
             "HOME": str(Path.home()),
             "PATH": "/usr/local/bin:/usr/bin:/bin",
         }
-        system_file = benchmark_prompt_path()
         agents = ""
         if swarm_enabled():
-            system_file = Path(tmp) / "system_full.md"
-            system_file.write_text(
-                benchmark_prompt_path().read_text() + "\n" + swarm_prompt_path().read_text()
-            )
             agents = f"--agents {shlex.quote(str(swarm_roles_dir()))} "
         # Ohne Container kein Mount — der Agent schreibt direkt an denselben
         # Ort, den der Docker-Pfad gemountet hätte.

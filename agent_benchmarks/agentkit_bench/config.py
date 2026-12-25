@@ -112,7 +112,7 @@ def agentkit_max_steps() -> int:
 # AGENTKIT_SWARM=1 lässt agentkit als Software-Dev-Team laufen (Orchestrator +
 # Rollen-Sub-Agents, siehe agent_framework_rs/examples/coding_swarm): der Harness
 # lädt die Rollen-`*.md` mit in den Container, hängt die englischen
-# Team-Instruktionen an den Benchmark-System-Prompt an und startet agentkit mit
+# Team-Instruktionen an den Auftrag an und startet agentkit mit
 # `--agents`. Kostet mehr Schritte/Tokens — AGENTKIT_MAX_STEPS ggf. erhöhen.
 
 SWARM_EXAMPLE_DIR = ROOT.parent / "agent_framework_rs" / "examples" / "coding_swarm"
@@ -352,16 +352,6 @@ def bench_graph_dir() -> Path:
     return results_root() / "graph"
 
 
-def graph_addendum_path() -> Path:
-    """Prompt-Zusatz, der den Agenten den Graphen überhaupt benutzen lässt.
-
-    Ohne ihn bleibt der Graph leer: die Tools sind registriert, aber der
-    Benchmark-Prompt erwähnt sie nicht, und eine in sich geschlossene Aufgabe
-    gibt von sich aus keinen Anlass, sich etwas zu merken.
-    """
-    return ROOT / "prompts" / "graph_addendum.md"
-
-
 def bench_model_name(provider: str | None = None) -> str:
     """SWE-bench prediction label, independent of other configured providers."""
     if name := os.environ.get("BENCH_MODEL_NAME"):
@@ -382,10 +372,6 @@ def binary_path() -> Path:
             f"Erst bauen: make build-agent  (oder scripts/build_musl.sh)"
         )
     return p
-
-
-def benchmark_prompt_path() -> Path:
-    return ROOT / "prompts" / "benchmark_system_prompt.md"
 
 
 def results_root() -> Path:
