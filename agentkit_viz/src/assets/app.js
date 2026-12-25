@@ -1528,9 +1528,16 @@ async function work(ziel) {
   }
 }
 
-const statusStil = (s) =>
-  s === "done" || s === "verified" ? "fertig" :
-  s === "failed" || s === "blocked" ? "fehler" : "läuft";
+/// The states of a work item (`WorkItemStatus` in agentkit_work). Anything
+/// else, such as `pending`, has no color.
+const STATUS_STIL = {
+  running: "läuft",
+  awaiting_verification: "läuft",
+  completed: "fertig",
+  failed: "fehler",
+  canceled: "abgebrochen",
+};
+const statusStil = (s) => STATUS_STIL[s] || "offen";
 
 function kopfzeile(spalten) {
   const tr = el("tr");
