@@ -459,6 +459,10 @@ fn record_claim(
             claim.source_ids.push(source_id);
         }
         claim.confidence = claim.confidence.max(draft.confidence.clamp(0.0, 1.0));
+        // Observed after all. A later guess takes nothing back.
+        if claim.status == ClaimStatus::Hypothesis && draft.status == ClaimStatus::Observation {
+            claim.status = ClaimStatus::Observation;
+        }
         claim.updated_revision = revision;
         let receipt = GraphReceipt {
             revision,

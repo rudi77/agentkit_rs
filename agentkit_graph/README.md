@@ -64,8 +64,8 @@ Sichtbarkeit läuft **ausschließlich** über den Scope. Ein privater Agent-Scop
 technisch isoliert: was nicht in der Sicht steht, existiert für diesen Leser nicht —
 auch nicht als Fehlermeldung.
 
-Claim-Status: `observation` → `hypothesis` → `confirmed` (nur über Promotion) →
-`superseded` (nur als deren Nebenwirkung) oder `retracted` (ausdrücklich
+Claim-Status: `hypothesis` → `observation` (once it is observed, never back) →
+`confirmed` (nur über Promotion) → `superseded` (nur als deren Nebenwirkung) oder `retracted` (ausdrücklich
 zurückgezogen, mit Grund). Ein Modell kann sich nicht selbst kanonisieren:
 `graph_remember` akzeptiert ausschließlich `observation` und `hypothesis`, und
 befördert wird nur, was eine fremde Quelle hat (siehe „Promotion").

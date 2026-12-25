@@ -998,3 +998,22 @@ fn an_unknown_id_is_not_taken_as_a_name() {
     assert_ne!(alike.entity_ids[0], known.entity_ids[0]);
     assert_eq!(alike.entity_ids[1], known.entity_ids[0]);
 }
+
+/// #671: a guess that is observed later is an observation, and stays one.
+#[test]
+fn an_observed_hypothesis_becomes_an_observation() {
+    let store = GraphStore::in_memory();
+    let submit = |status: ClaimStatus| {
+        let source = SourceDraft::new("tool_result");
+        let draft = ClaimDraft::new("Timeout", "is", "30 s", source).status(status);
+        let receipt = store
+            .submit(GraphWriteCommand::RecordClaim(draft), &access())
+            .unwrap();
+        let index = store.snapshot();
+        assert_eq!(index.claim_count(), 1);
+        index.claim(&receipt.claim_id.unwrap()).unwrap().status
+    };
+    assert_eq!(submit(ClaimStatus::Hypothesis), ClaimStatus::Hypothesis);
+    assert_eq!(submit(ClaimStatus::Observation), ClaimStatus::Observation);
+    assert_eq!(submit(ClaimStatus::Hypothesis), ClaimStatus::Observation);
+}
