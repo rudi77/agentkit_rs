@@ -463,3 +463,36 @@ fn das_cli_hebt_nur_nach_rueckfrage_auf_die_benutzer_ebene() {
     let b = projekt(&dir.pfad("b"), &benutzer, "s-b");
     assert_eq!(b.search(&GraphQuery::text("ripgrep"), false).claims, 1);
 }
+
+/// The other bundle may come from a version that stored such values.
+#[test]
+fn a_key_does_not_move_on_to_the_user_bundle() {
+    let dir = Verzeichnis::neu("key");
+    let a = projekt(&dir.pfad("a"), &dir.pfad("benutzer"), "s-a");
+    let id = lerne(&a, "API key", "is kept in", "settings");
+    let export = ClaimExport::read(&a.project.store.snapshot(), &id, &a.project.access).unwrap();
+    let user = a.user.as_ref().unwrap();
+    let mut access = user.access.clone();
+    access.promote = Some(GraphTarget::canonical(GraphScope::user()));
+    let adopt = |export: ClaimExport| {
+        let command = GraphWriteCommand::AdoptClaim {
+            export: Box::new(export),
+            approved_by: mensch(),
+        };
+        user.store.submit(command, &access)
+    };
+    let key = format!("sk-proj-{}", "abcdefghijklmnopqrstuvwxyz012345");
+
+    let mut named = export.clone();
+    named.object.canonical_name = key.clone();
+    let refused = adopt(named).unwrap_err().to_string();
+    assert!(refused.contains("without the value"), "{refused}");
+
+    let mut quoted = export;
+    quoted.sources[0].excerpt = Some(format!("the key is {key}"));
+    quoted.sources[0].artifact_uri = Some(format!("notes/{key}.md"));
+    adopt(quoted).unwrap();
+    let all = serde_json::to_string(&agentkit_graph::export(&user.store.snapshot())).unwrap();
+    assert!(all.contains("is kept in"), "{all}");
+    assert!(!all.contains("sk-proj"), "{all}");
+}
