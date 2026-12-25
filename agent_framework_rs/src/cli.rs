@@ -16,8 +16,9 @@
 //! Hilfsfunktionen (stdin lesen, Task bauen, JSON extrahieren, Ergebnis einordnen).
 //! Das Argument-Parsing selbst lebt im `agentkit`-Binary.
 
-use std::io::{self, IsTerminal, Read};
+use std::io::{self, IsTerminal, Read, Write};
 use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use serde_json::{json, Value};
 
@@ -181,13 +182,29 @@ pub fn cache_load(dir: &Path, key: &str) -> Option<String> {
 }
 
 /// Speichert ein Ergebnis. Erst in eine Temp-Datei, dann umbenennen: parallele
-/// Läufe (`--each -j`) sehen nie eine halb geschriebene Datei.
+/// Läufe (`--each -j`) sehen nie eine halb geschriebene Datei. Each call has a
+/// temporary file of its own, because the workers of `-j` share the process, and
+/// containers can share the directory and have the same process ID.
+/// Not `config::write_atomic`: its files are private, a cache can be shared.
 pub fn cache_store(dir: &Path, key: &str, result: &str, model: &str) -> io::Result<()> {
+    static NEXT: AtomicU64 = AtomicU64::new(0);
     std::fs::create_dir_all(dir)?;
-    let tmp = dir.join(format!("{key}.{}.tmp", std::process::id()));
+    let (tmp, mut file) = loop {
+        let n = NEXT.fetch_add(1, Ordering::Relaxed);
+        let tmp = dir.join(format!("{key}.{}-{n}.tmp", std::process::id()));
+        match std::fs::File::create_new(&tmp) {
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => {}
+            file => break (tmp, file?),
+        }
+    };
     let body = json!({"result": result, "model": model});
-    std::fs::write(&tmp, body.to_string())?;
-    std::fs::rename(&tmp, dir.join(format!("{key}.json")))
+    let written = file.write_all(body.to_string().as_bytes());
+    drop(file);
+    written
+        .and_then(|()| std::fs::rename(&tmp, dir.join(format!("{key}.json"))))
+        .inspect_err(|_| {
+            let _ = std::fs::remove_file(&tmp);
+        })
 }
 
 /// Versucht, aus einer Modellantwort ein einzelnes, gültiges JSON-Objekt/-Array zu
@@ -358,6 +375,47 @@ mod tests {
         assert_eq!(cache_load(&dir, "k"), None);
         cache_store(&dir, "k", "antwort", "demo").unwrap();
         assert_eq!(cache_load(&dir, "k").as_deref(), Some("antwort"));
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    /// #724: the workers of `--each -j` can finish the same input at once.
+    #[test]
+    fn equal_inputs_do_not_share_a_temporary_file() {
+        let dir = std::env::temp_dir().join(format!("agentkit_cache_j_{}", std::process::id()));
+        std::fs::remove_dir_all(&dir).ok();
+        let start = std::sync::Barrier::new(16);
+        std::thread::scope(|scope| {
+            for n in 0..16 {
+                let (start, dir) = (&start, &dir);
+                scope.spawn(move || {
+                    let answer = n.to_string().repeat(50_000);
+                    start.wait();
+                    for _ in 0..10 {
+                        let stored = cache_store(dir, "k", &answer, "demo");
+                        // Windows refuses to replace a file that is being replaced.
+                        assert!(stored.is_ok() || cfg!(windows), "{stored:?}");
+                    }
+                });
+            }
+        });
+        // One whole answer, and nothing left behind.
+        let answer = cache_load(&dir, "k").unwrap();
+        assert!((0..16).any(|n: u32| answer == n.to_string().repeat(50_000)));
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        // Nor does it take the file of another process with the same ID.
+        let id = std::process::id();
+        let taken: Vec<_> = (0..1_000)
+            .map(|n| dir.join(format!("k2.{id}-{n}.tmp")))
+            .chain([dir.join(format!("k2.{id}.tmp"))])
+            .collect();
+        for path in &taken {
+            std::fs::write(path, "theirs").unwrap();
+        }
+        cache_store(&dir, "k2", "mine", "demo").unwrap();
+        assert_eq!(cache_load(&dir, "k2").unwrap(), "mine");
+        let kept = |path| std::fs::read_to_string(path).is_ok_and(|text| text == "theirs");
+        assert!(taken.iter().all(kept));
         std::fs::remove_dir_all(&dir).ok();
     }
 }
