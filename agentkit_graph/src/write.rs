@@ -296,6 +296,43 @@ fn write_target(access: &GraphAccess) -> Result<GraphTarget, GraphError> {
     })
 }
 
+/// The text itself, or a note in its place if it looks like it holds a key or
+/// password: what is in the graph lies on disk and comes back in later prompts.
+fn redacted(text: &str) -> &str {
+    if crate::secrets::looks_like_secret(text) {
+        crate::secrets::REDACTED
+    } else {
+        text
+    }
+}
+
+/// The model can state the claim again without the value. A redacted name would
+/// leave a claim that says nothing.
+fn refuse_secret(subject: &str, predicate: &str, object: &str) -> Result<(), GraphError> {
+    // `password` `=` `value` is harmless in each part, but not together.
+    let whole = [
+        format!("{subject} {predicate} {object}"),
+        format!("{subject}{predicate}{object}"),
+        format!("{subject}={object}"),
+    ];
+    let whole = match predicate {
+        "=" | ":" | "is" | "ist" => &whole[..],
+        _ => &whole[..1],
+    };
+    let parts = [subject, predicate, object].into_iter();
+    if parts
+        .chain(whole.iter().map(String::as_str))
+        .any(crate::secrets::looks_like_secret)
+    {
+        return Err(GraphError::Invalid(
+            "subject, predicate or object looks like a key or password and is not stored; \
+             name the place where it is kept instead, without the value"
+                .into(),
+        ));
+    }
+    Ok(())
+}
+
 fn build_source(
     draft: &SourceDraft,
     access: &GraphAccess,
@@ -306,19 +343,14 @@ fn build_source(
     // Ein Auszug, der nach einem Geheimnis aussieht, wird nicht gespeichert —
     // an dieser einen Stelle, durch die jede Quelle geht (siehe `crate::secrets`).
     // Die Quelle selbst bleibt: DASS es einen Beleg gab, ist kein Geheimnis.
-    let excerpt = draft.excerpt.as_deref().map(|text| {
-        if crate::secrets::looks_like_secret(text) {
-            crate::secrets::REDACTED
-        } else {
-            text
-        }
-    });
+    let excerpt = draft.excerpt.as_deref().map(redacted);
+    let artifact_uri = draft.artifact_uri.as_deref().map(redacted);
     let hash_input = format!(
         "{}|{}|{}|{}",
         draft.source_type,
         excerpt.unwrap_or(""),
         draft.tool_call_id.as_deref().unwrap_or(""),
-        draft.artifact_uri.as_deref().unwrap_or("")
+        artifact_uri.unwrap_or("")
     );
     GraphSource {
         id: ids.next_source(),
@@ -327,7 +359,7 @@ fn build_source(
         agent_id: Some(Actor::from_principal(&access.principal)),
         run_id: access.run_id.clone(),
         tool_call_id: draft.tool_call_id.clone(),
-        artifact_uri: draft.artifact_uri.clone(),
+        artifact_uri: artifact_uri.map(str::to_string),
         excerpt: excerpt.map(str::to_string),
         content_hash: content_hash(&hash_input),
         created_revision: revision,
@@ -351,6 +383,7 @@ fn record_claim(
             "subject, predicate und object dürfen nicht leer sein".into(),
         ));
     }
+    refuse_secret(subject, predicate, object)?;
     // `confirmed` entsteht ausschließlich durch Promotion, `superseded` nur als
     // deren Nebenwirkung — sonst könnte ein Modell sich selbst kanonisieren.
     if !matches!(
@@ -547,7 +580,7 @@ fn record_episode(
     let episode = GraphEpisode {
         id: ids.next_episode(),
         actor: Actor::from_principal(&access.principal),
-        summary: summary.to_string(),
+        summary: redacted(summary).to_string(),
         scope: target.scope.clone(),
         source_ids: vec![source_id],
         created_revision: revision,
@@ -798,7 +831,7 @@ fn retract_claim(
     retracted.retracted = Some(Retraction {
         by: Actor::from_principal(&access.principal),
         at: now_ms(),
-        reason: reason.to_string(),
+        reason: redacted(reason).to_string(),
     });
     retracted.updated_revision = revision;
     let receipt = GraphReceipt {
@@ -845,6 +878,12 @@ fn adopt_claim(
             origin.id, origin.status
         )));
     }
+    // The other bundle may be older than the check.
+    refuse_secret(
+        &export.subject.canonical_name,
+        &origin.predicate,
+        &export.object.canonical_name,
+    )?;
     let foreign: Vec<&GraphSource> = export.sources.iter().filter(|s| s.is_foreign()).collect();
     if foreign.is_empty() {
         return Err(GraphError::Invalid(format!(
@@ -860,6 +899,9 @@ fn adopt_claim(
         let mut copy = source.clone();
         copy.id = ids.next_source();
         copy.created_revision = revision;
+        for text in [&mut copy.excerpt, &mut copy.artifact_uri] {
+            *text = text.as_deref().map(|t| redacted(t).to_string());
+        }
         source_ids.push(copy.id.clone());
         ops.push(GraphOp::Source(copy));
     }

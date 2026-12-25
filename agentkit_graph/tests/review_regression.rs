@@ -472,3 +472,52 @@ fn a_bundle_with_crlf_opens_and_can_be_written() {
     assert_eq!(index.claims().count(), 2);
     std::fs::remove_dir_all(&dir).ok();
 }
+
+/// Not only excerpts: names become file names, and summaries come back in later
+/// prompts.
+#[test]
+fn a_key_is_not_stored_in_any_field() {
+    let dir = temp_bundle("key");
+    let store = GraphStore::open(&dir).unwrap();
+    let access = GraphAccess::session("tester", "ws", "run-1");
+    let key = format!("sk-proj-{}", "abcdefghijklmnopqrstuvwxyz012345");
+    let uri = format!("notes/{key}.md");
+    let source = || {
+        let mut source = SourceDraft::new("tool_result").excerpt("see the settings");
+        source.artifact_uri = Some(uri.clone());
+        source
+    };
+    for [subject, predicate, object] in [
+        ["API key", "is", &key],
+        [&key, "opens", "API"],
+        ["API key", &key, "API"],
+        // Harmless in each part.
+        ["password", "=", "correct-horse-battery"],
+        ["password", "is", "correct-horse-battery"],
+    ] {
+        let draft = ClaimDraft::new(subject, predicate, object, source());
+        let refused = store.submit(GraphWriteCommand::RecordClaim(draft), &access);
+        assert!(refused
+            .unwrap_err()
+            .to_string()
+            .contains("without the value"));
+    }
+    let fact = agentkit_graph::EpisodeDraft::new(&format!("[fact] the key is {key}"), source());
+    store
+        .submit(GraphWriteCommand::RecordEpisode(fact), &access)
+        .unwrap();
+    let draft = ClaimDraft::new("API key", "is kept in", "settings", source());
+    let written = store.submit(GraphWriteCommand::RecordClaim(draft), &access);
+    let claim_id = written.unwrap().claim_id.unwrap();
+    let reason = format!("it is {key}");
+    store
+        .submit(
+            GraphWriteCommand::RetractClaim { claim_id, reason },
+            &access,
+        )
+        .unwrap();
+
+    let all = serde_json::to_string(&agentkit_graph::export(&store.snapshot())).unwrap();
+    assert!(!all.contains("sk-proj"), "{all}");
+    std::fs::remove_dir_all(&dir).ok();
+}

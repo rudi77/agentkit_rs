@@ -578,8 +578,10 @@ dem agentkit_graph-PRD, weicht aber an mehreren Stellen bewusst davon ab:
   die Form `Dokument — Kriterium — Wert` ist die einzige, in der zwei Dokumente einander
   beim Befördern nicht ersetzen (gleiches Subjekt und Prädikat, anderes Objekt ⇒
   `superseded`). Kein Budget, kein Ranking — ein Vergleich, der Zeilen weglässt, ist keiner.
-- **Die Secret-Erkennung sitzt an der einen Stelle, durch die jede Quelle geht**
-  (`write::build_source`), und irrt in Richtung „nicht speichern". Sie kennt Formate,
+- **Die Secret-Erkennung sitzt im Schreibpfad** (`src/write.rs`): a claim with a key or
+  password as subject, predicate or object is refused; an excerpt, a source path, an episode
+  summary or the reason of a retraction is replaced by a note. The same holds when a claim is
+  taken over from another bundle. Sie irrt in Richtung „nicht speichern". Sie kennt Formate,
   keine Bedeutung: was nicht anschlägt, ist nicht deshalb unbedenklich. Ersetzt wird
   der Auszug, nicht die Quelle — dass es einen Beleg gab, ist kein Geheimnis.
 - **`--graph-readonly` öffnet über `GraphStore::open_frozen`**: ein Store ohne Pfad
