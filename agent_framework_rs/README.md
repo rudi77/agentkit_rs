@@ -563,7 +563,7 @@ sonst:
   sind also austauschbar. **Skripte legen nichts an**: weder `-p` noch `--repl` mit
   gepiptem stdin (die Benchmark-Pipeline ruft agentkit tausendfach auf). Aufgeräumt wird
   nicht automatisch — der Verlauf soll nicht hinter dem Rücken verschwinden.
-- **Read-only git tools** (`git_status`, `git_diff`, `git_log`, `git_show` in `src/coding.rs`,
+- **Read-only git tools** (`git_status`, `git_diff`, `git_log`, `git_show` in `src/coding/git.rs`,
   no Python counterpart). Bound to the workspace, no approval (only reading subcommands,
   structured arguments instead of shell strings; refs/paths that look like options are
   refused). Because they run without asking, the repository's own configuration cannot

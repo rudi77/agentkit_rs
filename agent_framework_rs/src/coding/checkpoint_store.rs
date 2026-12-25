@@ -28,8 +28,9 @@ use serde_json::{json, Value};
 use crate::config::{self, private_options};
 use crate::file_lock::FileLock;
 
-use super::{
-    stable_path, Checkpoint, Vorzustand, CHECKPOINT_MAX_BYTES, CHECKPOINT_MAX_ENTRIES,
+use super::stable_path;
+use super::undo::{
+    Checkpoint, Vorzustand, CHECKPOINT_MAX_BYTES, CHECKPOINT_MAX_ENTRIES,
     CHECKPOINT_MAX_TOTAL_BYTES,
 };
 
