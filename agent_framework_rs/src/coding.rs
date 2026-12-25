@@ -4210,14 +4210,15 @@ fn supervise(
     // Wartezeit von 1 ms auf 20 ms hochlaufen lassen: die git-Tools sind meist nach
     // wenigen Millisekunden fertig und sollen nicht auf einen festen Takt warten,
     // ein langer Build soll den Prozess nicht mit Aufwachen beschäftigen.
-    let deadline = Instant::now() + Duration::from_secs(timeout_secs);
+    // `None`: so far away that the clock cannot express it, so no limit.
+    let deadline = Instant::now().checked_add(Duration::from_secs(timeout_secs));
     let mut pause = Duration::from_millis(1);
     let status = loop {
         match child.try_wait().map_err(|e| e.to_string())? {
             Some(status) => break status,
             None => {
                 let cancelled = stopped(cancel);
-                if cancelled || Instant::now() >= deadline {
+                if cancelled || deadline.is_some_and(|d| Instant::now() >= d) {
                     let outcome = if cancelled {
                         RunOutcome::Cancelled
                     } else {
@@ -5681,6 +5682,16 @@ mod tests {
         ct.write_file("inside", "x").unwrap();
         assert!(ws.join("sub/new.txt").exists());
         std::fs::remove_dir_all(&base).ok();
+    }
+
+    #[test]
+    fn the_largest_shell_timeout_means_no_limit() {
+        let dir = temp_ws("timeout_max");
+        let approve: ApproveFn = Arc::new(|_| true);
+        let ct = CodingTools::with_approve(dir.to_str().unwrap(), false, approve, u64::MAX);
+        let out = ct.run_shell("echo hi").unwrap();
+        assert!(out.contains("hi"), "{out}");
+        std::fs::remove_dir_all(&dir).ok();
     }
 
     #[test]
