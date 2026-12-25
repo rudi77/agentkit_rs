@@ -894,6 +894,9 @@ pub(super) fn run_gateway_cmd(rest: &[String]) -> std::io::Result<()> {
     }
     let config = agentkit_gateway::Config::load(&file).unwrap_or_else(|e| refuse(e));
     let access = config.telegram.access().unwrap_or_else(|e| refuse(e));
+    if let Err(e) = check_agent_start(&rest, access.chats.values()) {
+        refuse(e);
+    }
     let token = std::env::var(TOKEN_ENV)
         .ok()
         .or(config.telegram.token)
@@ -958,6 +961,31 @@ fn check_agent_options(rest: &[String]) -> Result<(), String> {
     }
     if !args.prompt.trim().is_empty() {
         return Err(format!("unexpected argument '{}'", args.prompt.trim()));
+    }
+    Ok(())
+}
+
+/// The settings that would end each agent process at its start.
+#[cfg(feature = "gateway")]
+fn check_agent_start<'a>(
+    rest: &[String],
+    workspaces: impl Iterator<Item = &'a PathBuf>,
+) -> Result<(), String> {
+    let args = super::start::args_aus_argv(rest, None, |_| ());
+    #[cfg(feature = "openai")]
+    if !args.demo {
+        super::aufbau::wire_api_error(&args.provider)?;
+    }
+    // As for the agents: which provider is set up can depend on the model.
+    super::aufbau::apply_model_override(&args);
+    if super::start::uses_swarm(&args) {
+        let spec = args.swarm_spec.as_deref();
+        super::start::swarm_setup(None)?;
+        // The agent of a chat looks for the file from its own directory.
+        for workspace in workspaces {
+            let path = spec.map(|spec| workspace.join(spec));
+            super::start::swarm_setup(path.as_deref().and_then(Path::to_str))?;
+        }
     }
     Ok(())
 }
@@ -1803,6 +1831,16 @@ mod tests {
         ] {
             let error = check(options).unwrap_err();
             assert!(error.contains(reason), "{options:?}: {error}");
+        }
+    }
+
+    /// #721: `agentkit acp` refuses them, so the gateway has to do it first.
+    #[cfg(feature = "gateway")]
+    #[test]
+    fn the_gateway_refuses_what_its_agents_would_refuse() {
+        for options in [&["--image", "x.png"][..], &["--timeout", "9"], &["--check"]] {
+            let error = check_agent_options(&v(options)).unwrap_err();
+            assert!(error.contains(options[0]), "{options:?}: {error}");
         }
     }
 

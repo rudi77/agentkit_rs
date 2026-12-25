@@ -25,15 +25,16 @@ pub(super) const CANCEL_ON_DISCONNECT: &str = "--cancel-on-disconnect";
 /// `agentkit acp`: how long a permission request waits for its answer.
 pub(super) const PERMISSION_TIMEOUT: &str = "--permission-timeout";
 
-fn reject_image_flag(args: &super::Args) {
-    if !args.images.is_empty() {
-        exit_usage_error("--image is for one-shot prompts. Send images in ACP prompt blocks.");
-    }
-}
-
 /// These options belong to a single run. A server has to refuse them: it would
-/// run without the limit, the file or the copy the user has asked for.
+/// run without the limit, the file or the copy the user has asked for. The chat
+/// gateway asks here too, before it starts its servers.
 pub(super) fn check_single_run_options(args: &super::Args) -> Result<(), String> {
+    if !args.images.is_empty() {
+        return Err(
+            "--image is for one-shot prompts. Send images in ACP prompt blocks or in the chat."
+                .to_string(),
+        );
+    }
     let promises = super::pipe::one_shot_promises(args);
     if !promises.is_empty() {
         return Err(format!(
@@ -79,7 +80,6 @@ pub(super) fn run_mcp_serve(
     let expose = take_flag("--expose-tools");
     let publish = take_flag("--expose-skills");
     let mut args = start::args_aus_argv(&rest, command, |_| ());
-    reject_image_flag(&args);
     reject_single_run_options(&args);
     // Installed skills belong to the delegated agent. Only explicitly
     // selected roots may be read directly by a client.
@@ -247,7 +247,6 @@ pub(super) fn run_acp(rest: &[String], command: Option<&serde_json::Value>) -> s
     }
 
     let mut args = start::args_aus_argv(&rest, command, |_| ());
-    reject_image_flag(&args);
     reject_single_run_options(&args);
     start::resolve_swarm(&mut args);
     // Erst prüfen, dann bauen: ein Server ohne Wurzel oder Port soll nicht

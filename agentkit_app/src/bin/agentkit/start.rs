@@ -99,9 +99,7 @@ pub(super) fn graph_oeffnen_oder_beenden(
 pub(super) fn resolve_swarm(args: &mut Args) {
     // The provider check needs the model, e.g. the Azure deployment.
     super::apply_model_override(args);
-    let registered = swarm_selected(args)
-        && super::aufbau::swarm_active(args)
-        && !super::aufbau::selects_demo(args);
+    let registered = uses_swarm(args);
     args.swarm = Some(registered);
     if !registered {
         if args.swarm_spec.is_some() {
@@ -114,6 +112,11 @@ pub(super) fn resolve_swarm(args: &mut Args) {
         eprintln!("[ERROR] {e}");
         std::process::exit(agentkit::ExitCode::ContextError.code());
     });
+}
+
+/// Does a run with these options have the `swarm` tool?
+pub(super) fn uses_swarm(args: &Args) -> bool {
+    swarm_selected(args) && super::aufbau::swarm_active(args) && !super::aufbau::selects_demo(args)
 }
 
 /// What the `swarm` tool is registered with: its limits and what `--swarm-spec`
