@@ -16,12 +16,13 @@ use crate::llm::Llm;
 use crate::memory::{content, count_tokens_text, one_line, role, truncate, ShortTermMemory};
 use crate::planning::Step;
 use crate::roles::{
-    add_task_tool, builtin_roles, load_roles_from_dir, merge_roles, AgentRole, TaskToolConfig,
+    add_task_tool, builtin_roles, load_roles_from_dir, merge_roles, subagent_system, AgentRole,
+    TaskToolConfig,
 };
 use crate::skills::{body_after_frontmatter, parse_frontmatter};
 use crate::{
     coding_system, Agent, LongTermMemory, McpHub, Plan, RunHandle, Skills, Strategy, ToolRegistry,
-    PLAN, SKILL_SYSTEM, SUBAGENT_SYSTEM,
+    PLAN, SKILL_SYSTEM,
 };
 
 /// Plattform-Hinweis für `run_shell`, an den Coding-System-Prompt angehängt — so
@@ -927,6 +928,25 @@ pub fn build_coding_agent(
     let skills = cfg.skills.map(Skills::new);
     let long_term = cfg.memory.map(LongTermMemory::new);
 
+    // `--agents DIR` ERGÄNZT die eingebauten Rollen; `--agents-only` ERSETZT sie.
+    // Der Unterschied ist gemessen: im Benchmark-Lauf 2026-08-08 gingen im
+    // Swarm-Modus nur 4,5–5,9 % der Delegationen an die geladenen Team-Rollen,
+    // der Rest an die eingebauten `explorer`/`tester`/`reviewer` — das Modell
+    // greift zu den Namen, die es kennt. Wer ein Team erzwingen will, muss die
+    // Alternative wegnehmen können.
+    if cfg.agents_only && cfg.agents.is_some() {
+        roles.clear();
+    }
+    // Mehrere Verzeichnisse mit `;` wie bei `--skills`; bei gleichem Rollennamen
+    // gewinnt das später genannte (so mischt `merge_roles`).
+    for dir in cfg.agents.into_iter().flat_map(|d| d.split(';')) {
+        let dir = dir.trim();
+        if !dir.is_empty() {
+            tools.role_dirs.push(dir.to_owned());
+            roles = merge_roles(roles, load_roles_from_dir(dir));
+        }
+    }
+
     // EIN System-Prompt. Wer ihn von außen setzt (`--system`), setzt ihn GANZ:
     // dann gilt genau dieser Text und sonst nichts.
     //
@@ -940,7 +960,11 @@ pub fn build_coding_agent(
     // ist nicht steuerbar.
     let mut system = match own_system {
         Some(eigener) => eigener.to_string(),
-        None => eingebauter_prompt(instr.as_ref(), cfg.subagents),
+        None => {
+            // The orientation rule sends the agent to this role.
+            let explorer = roles.iter().any(|r| r.name == "explorer");
+            eingebauter_prompt(instr.as_ref(), cfg.subagents && explorer)
+        }
     };
     // Werkzeug-Erklärungen — IMMER, auch bei eigenem `--system`. Sie beschreiben,
     // was da ist, statt vorzugeben, wie gearbeitet wird; nur solche, deren
@@ -963,7 +987,7 @@ pub fn build_coding_agent(
 
 ",
         );
-        system.push_str(SUBAGENT_SYSTEM);
+        system.push_str(&subagent_system(&roles));
     }
     if let Some(extra) = cfg.tool_system.map(str::trim).filter(|s| !s.is_empty()) {
         system.push_str(
@@ -972,25 +996,6 @@ pub fn build_coding_agent(
 ",
         );
         system.push_str(extra);
-    }
-
-    // `--agents DIR` ERGÄNZT die eingebauten Rollen; `--agents-only` ERSETZT sie.
-    // Der Unterschied ist gemessen: im Benchmark-Lauf 2026-08-08 gingen im
-    // Swarm-Modus nur 4,5–5,9 % der Delegationen an die geladenen Team-Rollen,
-    // der Rest an die eingebauten `explorer`/`tester`/`reviewer` — das Modell
-    // greift zu den Namen, die es kennt. Wer ein Team erzwingen will, muss die
-    // Alternative wegnehmen können.
-    if cfg.agents_only && cfg.agents.is_some() {
-        roles.clear();
-    }
-    // Mehrere Verzeichnisse mit `;` wie bei `--skills`; bei gleichem Rollennamen
-    // gewinnt das später genannte (so mischt `merge_roles`).
-    for dir in cfg.agents.into_iter().flat_map(|d| d.split(';')) {
-        let dir = dir.trim();
-        if !dir.is_empty() {
-            tools.role_dirs.push(dir.to_owned());
-            roles = merge_roles(roles, load_roles_from_dir(dir));
-        }
     }
 
     let plan = plan_with_bus_updates(&run);
