@@ -21,9 +21,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 
-use crate::upgrade::{
-    download_url, latest_release_tag, normalisiere_tag, verify_checksum, Netz, CHECKSUM_FILE, REPO,
-};
+use crate::upgrade::{download_url, latest_tag, verify_checksum, Netz, CHECKSUM_FILE, REPO};
 
 /// Die Dateien eines Eintrags: relativer Pfad (mit `/`) → Text.
 pub type Files = BTreeMap<String, String>;
@@ -906,23 +904,6 @@ pub fn release_url(kind: Kind) -> String {
         "https://github.com/{REPO}/releases/latest/download/{}",
         kind.asset()
     )
-}
-
-/// The tag of the latest stable release, from the redirect of its web page. The
-/// redirect itself is never followed; it must name a release of [`REPO`].
-/// Any other answer of the page is an error. The GitHub API, which limits
-/// anonymous requests per IP address, is asked only without an answer.
-fn latest_tag(net: &dyn Netz) -> Result<String, String> {
-    let latest = format!("https://github.com/{REPO}/releases/latest");
-    let tag = match net.redirect(&latest) {
-        Ok(target) => target
-            .as_deref()
-            .and_then(|url| url.strip_prefix(&format!("https://github.com/{REPO}/releases/tag/")))
-            .ok_or_else(|| format!("{latest} does not lead to a release of {REPO}."))?
-            .to_string(),
-        Err(page) => latest_release_tag(net).map_err(|api| format!("{page}; {api}"))?,
-    };
-    normalisiere_tag(&tag).map_err(|_| "GitHub returned an invalid release tag.".into())
 }
 
 fn download_pack(kind: Kind, net: &dyn Netz) -> Result<Vec<u8>, String> {
