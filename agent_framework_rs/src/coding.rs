@@ -1020,7 +1020,7 @@ impl CodingTools {
     ) -> Result<String, String> {
         let p = self.safe_read(path)?;
         let Some(voll) = read_utf8(&p)? else {
-            return Ok(invalid_utf8(path));
+            return Ok(show_image(path, &p)?.unwrap_or_else(|| invalid_utf8(path)));
         };
 
         // Nur 'bis' heißt „die ersten `bis` Zeilen" — vorher fiel es unter den
@@ -1606,7 +1606,8 @@ Verhalten herstellt."
                 "read_file",
                 "Liest eine Datei aus der Sandbox. Mit 'von'/'bis' nur diesen \
                  Zeilenbereich (1-basiert, 'bis' inklusive) — nutze das für große \
-                 Dateien, wenn du die Stelle schon kennst (z. B. aus grep).",
+                 Dateien, wenn du die Stelle schon kennst (z. B. aus grep). \
+                 Shows you a PNG, JPEG, GIF or WebP image.",
                 json!({"type": "object", "properties": {
                     "path": {"type": "string"},
                     "von": {"type": "integer", "description": "Erste Zeile (1-basiert). Ohne 'bis' bis zum Ende."},
@@ -2298,6 +2299,21 @@ fn read_bounded_utf8(reader: impl std::io::Read, limit: u64) -> Result<Option<St
         return Err(format!("File exceeds the {limit}-byte limit."));
     }
     Ok(String::from_utf8(bytes).ok())
+}
+
+/// Shows the image at `file` to the model and returns the text for the history,
+/// which keeps no image. The size lets the loop see that a screenshot changed.
+/// `None`: not an image, or no agent is there to show it to.
+fn show_image(path: &str, file: &Path) -> Result<Option<String>, String> {
+    let Some((description, url)) = crate::images::load(file)? else {
+        return Ok(None);
+    };
+    Ok(crate::tools::show_image(path, url).then(|| {
+        format!(
+            "[Image: {path} ({description}), shown below. If you no longer see it, \
+             read the file again.]"
+        )
+    }))
 }
 
 fn invalid_utf8(path: &str) -> String {

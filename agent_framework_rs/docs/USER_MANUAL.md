@@ -321,6 +321,17 @@ keep text, which can include a model's description of an image. Image
 prompts skip result cache reads and writes. MCP tool results and PDF text
 extraction are unchanged.
 
+#### Images the agent opens
+
+The agent can also open an image in the workspace itself, for example a
+screenshot it has just taken: `read_file` shows a PNG, JPEG, GIF or WebP
+file of up to 5 MiB to the model. The latest four stay visible until the end
+of the run. After that the agent has to read the file again. As with
+attached images, session files and traces keep only text.
+
+If the model refuses the image, the run goes on without it, and the model is
+told that it cannot see the image.
+
 ### Interaktive Session (REPL)
 
 ```bash
@@ -365,7 +376,7 @@ Optionen. Die eingebauten Werkzeuge:
 | `glob_files` | Find files by pattern (`**/*.py`). Inside a Git repository, files Git ignores (`.gitignore`) are skipped; `include_ignored: true` lists them too. | nein |
 | `grep` | Search file contents by regex (`path:line: text`). Skips the same files as `glob_files`; `include_ignored: true` searches them too. | nein |
 | [`repo_map`](#repository-map) | List declarations and Markdown headings by file and line, optionally filtered by name. Enable with `AGENTKIT_REPO_MAP=1`. | No |
-| `read_file` | Textdatei lesen; mit `von`/`bis` nur diesen Zeilenbereich (nummeriert). Ein erneutes Lesen derselben unveränderten Datei wird im Ergebnis vermerkt. | nein |
+| `read_file` | Read a text file; with `von`/`bis` only this range of lines (numbered). The result notes when the same unchanged file is read again. A PNG, JPEG, GIF or WebP file is [shown to the model](#images-the-agent-opens). | no |
 | `read_pdf` | Text aus einer PDF extrahieren (Feature `pdf`) | nein |
 | `write_file` | Datei schreiben/überschreiben | ja* |
 | `edit_file` | replace a unique text section (`replace_all`: every occurrence) | ja* |

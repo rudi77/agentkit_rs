@@ -32,7 +32,7 @@ use crate::memory::{
 };
 use crate::planning::Plan;
 use crate::skills::Skills;
-use crate::tools::{track_call, Carrier, ToolRegistry};
+use crate::tools::{track_call, Carrier, ShownImage, ToolRegistry};
 use crate::LongTermMemory;
 pub(crate) use bus_run::BusRun;
 use open_stream::open_stream;
@@ -881,6 +881,7 @@ pub struct Agent {
     /// see [`Agent::report_complete_calls`].
     complete_calls: Vec<Option<ModelUsage>>,
     pub(crate) prompt_images: crate::PromptImages,
+    tool_images: crate::images::ToolImages,
 }
 
 /// The record of a step that ends before its model call was sent.
@@ -1225,6 +1226,7 @@ impl Agent {
             task
         };
         self.prompt_images.bind(task);
+        self.tool_images.clear();
         self.verlauf().begin_run();
         self.verlauf().add_user(task);
         self.tools.user_turn_started();
@@ -1532,8 +1534,21 @@ impl Agent {
             antwort = self.modell_fragen(&mut stream, &self.memory.messages, cancel, on_event);
         }
         // Within the step, so that the task is in the history only once and
-        // corrections, the mode and the stop button keep their meaning.
-        if matches!(&antwort, Err((e, None)) if !stopped(cancel) && self.prompt_images.give_up(e)) {
+        // corrections, the mode and the stop button keep their meaning. The
+        // images of the prompt may be fine if the model opened others itself.
+        for from_tools in [true, false] {
+            let Err((e, None)) = &antwort else { break };
+            if stopped(cancel) {
+                break;
+            }
+            let dropped = if from_tools {
+                self.tool_images.give_up(e)
+            } else {
+                self.prompt_images.give_up(e)
+            };
+            if !dropped {
+                continue;
+            }
             on_event(AgentEvent::structured(
                 crate::events::IMAGES_DROPPED,
                 json!({}),
@@ -1562,7 +1577,7 @@ impl Agent {
                     ERROR,
                     EventData::Error {
                         name: None,
-                        error: self.prompt_images.event_error(&e).into_owned(),
+                        error: self.event_error(&e).into_owned(),
                     },
                 ));
                 return Err(KEINE_ANTWORT.to_string());
@@ -1596,6 +1611,12 @@ impl Agent {
         })
     }
 
+    /// The error for events, without provider details that could echo an image.
+    fn event_error<'a>(&self, error: &'a str) -> std::borrow::Cow<'a, str> {
+        self.tool_images
+            .event_error(self.prompt_images.event_error(error))
+    }
+
     /// Stream one answer. A setup failure has no partial text. A broken
     /// stream carries the text already shown, even when it is empty.
     /// Once any chunk arrives, all retries stay on that model for this step.
@@ -1609,7 +1630,9 @@ impl Agent {
     where
         F: FnMut(AgentEvent),
     {
-        let messages = self.prompt_images.request(messages);
+        let messages = self
+            .tool_images
+            .request(self.prompt_images.request(messages));
         loop {
             let can_switch = !stream.started && stream.remaining.len() > 0;
             let versuch = self
@@ -1730,7 +1753,7 @@ impl Agent {
         pruefpflicht.nach_delegation(schrieb_selbst);
         let mut wiederholt = false;
 
-        for (i, (aufruf, (result, err, duration, carrier))) in
+        for (i, (aufruf, (result, err, duration, carrier, image))) in
             aufrufe.iter().zip(results).enumerate()
         {
             let Aufruf { id, name, args, .. } = aufruf;
@@ -1775,6 +1798,9 @@ impl Agent {
                 .with_duration(duration),
             );
             self.verlauf().add_tool_result(id, name, &result, carrier);
+            if let Some(image) = image {
+                self.tool_images.add(id, image);
+            }
         }
 
         if stand.kann_delegieren
@@ -1803,7 +1829,7 @@ impl Agent {
         let run_one = |aufruf: &Aufruf| {
             // Skipped calls still need a result for each call ID.
             if let Some(f) = &aufruf.fehler {
-                return (f.clone(), None, Duration::ZERO, None);
+                return (f.clone(), None, Duration::ZERO, None, None);
             }
             if stopped(cancel.as_ref()) {
                 return (
@@ -1811,23 +1837,24 @@ impl Agent {
                     None,
                     Duration::ZERO,
                     None,
+                    None,
                 );
             }
             let args = aufruf.args.clone();
             let call = || track_call(|| tools.call(&aufruf.name, args));
             let started = Instant::now();
-            let (result, carrier) = if parallel {
+            let (result, carrier, image) = if parallel {
                 // Preserve the worker's elapsed time without exposing its
                 // panic payload. Serial panics still unwind the caller.
                 std::panic::catch_unwind(std::panic::AssertUnwindSafe(call))
-                    .unwrap_or_else(|_| (Err("Tool panicked".into()), None))
+                    .unwrap_or_else(|_| (Err("Tool panicked".into()), None, None))
             } else {
                 call()
             };
             let elapsed = started.elapsed();
             match result {
-                Ok(s) => (s, None, elapsed, carrier),
-                Err(e) => (format!("ERROR: {e}"), Some(e), elapsed, carrier),
+                Ok(s) => (s, None, elapsed, carrier, image),
+                Err(e) => (format!("ERROR: {e}"), Some(e), elapsed, carrier, image),
             }
         };
 
@@ -1979,7 +2006,7 @@ impl Agent {
                                 "wait_ms": pause.as_millis() as u64,
                                 "elapsed_ms": since.elapsed().as_millis() as u64,
                                 "budget_ms": self.connect_retry_budget.as_millis() as u64,
-                                "error": self.prompt_images.event_error(&last),
+                                "error": self.event_error(&last),
                             }),
                             -1,
                             "",
@@ -2236,9 +2263,15 @@ impl Laufstand {
     }
 }
 
-/// Result text, raw error, duration, and what a carrier result carries (see
-/// [`crate::tools::carrier_id`]).
-type ToolOutcome = (String, Option<String>, Duration, Option<Carrier>);
+/// Result text, raw error, duration, what a carrier result carries (see
+/// [`crate::tools::carrier_id`]) and the image shown with it.
+type ToolOutcome = (
+    String,
+    Option<String>,
+    Duration,
+    Option<Carrier>,
+    Option<ShownImage>,
+);
 
 /// Ein Tool-Aufruf des Modells, fertig zum Ausführen. Vom Tool-Call-Value
 /// bleibt nur die id (für das Pairing mit der `tool`-Nachricht).
@@ -2599,6 +2632,7 @@ impl AgentBuilder {
             tallied_messages: 0,
             complete_calls: Vec::new(),
             prompt_images: crate::PromptImages::default(),
+            tool_images: Default::default(),
         }
     }
 }

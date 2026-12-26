@@ -139,6 +139,22 @@ thread_local! {
     /// carries something ([`carrier_id`]).
     static CALL: std::cell::RefCell<Option<(Carrier, bool)>> =
         const { std::cell::RefCell::new(None) };
+    /// The image the running call shows ([`show_image`]).
+    static IMAGE: std::cell::RefCell<Option<ShownImage>> =
+        const { std::cell::RefCell::new(None) };
+}
+
+/// Path and data URL of an image a tool shows to the model.
+pub(crate) type ShownImage = (String, Arc<str>);
+
+/// Shows an image next to the result of the running call. `false` outside of
+/// an agent's call, where no request could carry it.
+pub(crate) fn show_image(path: &str, url: Arc<str>) -> bool {
+    let in_call = CALL.with_borrow(Option::is_some);
+    if in_call {
+        IMAGE.set(Some((path.to_owned(), url)));
+    }
+    in_call
 }
 
 /// For a tool inside a call of the agent: marks this call's result as a
@@ -171,8 +187,8 @@ pub(crate) fn carry_whole_result() {
 }
 
 /// Runs one tool call of the agent. The second value is there if its result
-/// became a carrier.
-pub(crate) fn track_call<T>(call: impl FnOnce() -> T) -> (T, Option<Carrier>) {
+/// became a carrier, the third if it shows an image.
+pub(crate) fn track_call<T>(call: impl FnOnce() -> T) -> (T, Option<Carrier>, Option<ShownImage>) {
     static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let carrier = Carrier {
         id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
@@ -181,16 +197,18 @@ pub(crate) fn track_call<T>(call: impl FnOnce() -> T) -> (T, Option<Carrier>) {
     };
     // A tool may run a whole sub-agent on this thread: restore its state.
     let outer = CALL.replace(Some((carrier, false)));
+    let outer_image = IMAGE.take();
     let result = call();
     let tracked = CALL.replace(outer);
+    let image = IMAGE.replace(outer_image);
     let carrier = tracked.and_then(|(carrier, carries)| carries.then_some(carrier));
-    (result, carrier)
+    (result, carrier, image)
 }
 
 /// [`track_call`], reduced to the identity of the call.
 #[cfg(test)]
 pub(crate) fn track_carrier<T>(call: impl FnOnce() -> T) -> (T, Option<CarrierId>) {
-    let (result, carrier) = track_call(call);
+    let (result, carrier, _) = track_call(call);
     (result, carrier.map(|c| c.id))
 }
 
