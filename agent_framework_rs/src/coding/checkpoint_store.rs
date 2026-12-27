@@ -1256,11 +1256,21 @@ mod tests {
         let mut perms = std::fs::metadata(&file).unwrap().permissions();
         perms.set_readonly(true);
         std::fs::set_permissions(&file, perms.clone()).unwrap();
+        // A file in a writable directory can be replaced all the same.
+        #[cfg(unix)]
+        let dir_mode = |mode| {
+            let mode = std::os::unix::fs::PermissionsExt::from_mode(mode);
+            std::fs::set_permissions(&d.ws, mode).unwrap();
+        };
+        #[cfg(unix)]
+        dir_mode(0o555);
         // Root ignores the read-only bit; then there is no failure to test.
         if std::fs::OpenOptions::new().write(true).open(&file).is_ok() {
             return;
         }
         let msg = ct.undo_last().unwrap();
+        #[cfg(unix)]
+        dir_mode(0o755);
         #[allow(clippy::permissions_set_readonly_false)]
         perms.set_readonly(false);
         std::fs::set_permissions(&file, perms).unwrap();
@@ -1269,6 +1279,27 @@ mod tests {
         assert_eq!(entry_files(&d.store).len(), 1, "file still there");
         assert!(ct.undo_last().unwrap().contains("wiederhergestellt"));
         assert!(entry_files(&d.store).is_empty());
+    }
+
+    /// An edit replaces a read-only file (not on Windows, which refuses it), so
+    /// the undo has to manage it too.
+    #[cfg(unix)]
+    #[test]
+    fn undo_restores_a_read_only_file() {
+        use std::os::unix::fs::PermissionsExt;
+        for persist in [false, true] {
+            let d = dirs(&format!("undoreadonly{persist}"));
+            let file = d.ws.join("a.txt");
+            std::fs::write(&file, "old").unwrap();
+            std::fs::set_permissions(&file, PermissionsExt::from_mode(0o444)).unwrap();
+            let ct = if persist { persisted(&d) } else { tools(&d.ws) };
+            ct.write_file("a.txt", "new").unwrap();
+            let msg = ct.undo_last().unwrap();
+            assert!(msg.contains("wiederhergestellt"), "{msg}");
+            assert_eq!(std::fs::read_to_string(&file).unwrap(), "old");
+            let mode = std::fs::metadata(&file).unwrap().permissions().mode();
+            assert_eq!(mode & 0o777, 0o444);
+        }
     }
 
     #[test]

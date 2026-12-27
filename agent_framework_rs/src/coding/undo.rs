@@ -265,10 +265,18 @@ impl CodingTools {
                 Ok(()) => Ok(format!("{} gelöscht (gab es vorher nicht).", cp.pfad)),
                 Err(e) => Err(format!("{}: Löschen fehlgeschlagen: {e}", cp.pfad)),
             },
-            Vorzustand::Inhalt(text) => match std::fs::write(&p, text) {
-                Ok(()) => Ok(format!("{} wiederhergestellt.", cp.pfad)),
-                Err(e) => Err(format!("{}: Wiederherstellen fehlgeschlagen: {e}", cp.pfad)),
-            },
+            Vorzustand::Inhalt(text) => {
+                // Like the edit, which can replace a read-only file.
+                let written = if p.exists() {
+                    crate::config::write_workspace_file(&p, text)
+                } else {
+                    std::fs::write(&p, text)
+                };
+                match written {
+                    Ok(()) => Ok(format!("{} wiederhergestellt.", cp.pfad)),
+                    Err(e) => Err(format!("{}: Wiederherstellen fehlgeschlagen: {e}", cp.pfad)),
+                }
+            }
             Vorzustand::NichtGesichert => Ok(format!(
                 "{}: war zu groß oder binär — nicht gesichert, Datei bleibt wie sie ist.",
                 cp.pfad
