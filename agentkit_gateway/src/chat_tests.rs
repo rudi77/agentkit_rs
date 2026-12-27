@@ -434,6 +434,39 @@ fn stop_reaches_the_agent_before_any_question_is_edited() {
     assert!(lines[1..].iter().all(|l| l.contains("cancelled")));
 }
 
+/// Asked before the stop reached the agent: nobody has to answer it any more.
+#[test]
+fn a_question_behind_a_stop_is_cancelled_and_not_shown() {
+    let mut s = Stage::running("stop_late");
+    s.user("/stop");
+    s.user("next");
+    s.sent();
+    s.ask(70, "Shell: x");
+    assert_eq!(
+        s.sent()[0]["result"]["outcome"],
+        json!({"outcome": "cancelled"})
+    );
+    assert!(s.channel.take().is_empty());
+    // "next" came too late for the stopped run and is a run of its own.
+    s.done(3, "cancelled");
+    s.channel.take();
+    s.ask(71, "Shell: y");
+    assert_eq!(s.channel.take(), ["Shell: y [Yes|No]"]);
+    assert!(s.sent().is_empty());
+}
+
+/// The agent does not call every stopped run cancelled, for example not at the
+/// question about a plan or in the last step.
+#[test]
+fn a_stopped_run_is_reported_as_stopped() {
+    for reason in ["end_turn", "max_turn_requests", "cancelled"] {
+        let mut s = Stage::running(&format!("stop_{reason}"));
+        s.user("/stop");
+        s.done(3, reason);
+        assert_eq!(s.channel.take(), ["Stopped."], "{reason}");
+    }
+}
+
 #[test]
 fn a_new_session_ends_the_old_agent_before_any_edit() {
     let mut s = Stage::running("new_order");

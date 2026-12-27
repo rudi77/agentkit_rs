@@ -120,6 +120,8 @@ struct Run {
     typing_at: Option<Instant>,
     /// Error and stop reason of the last response.
     outcome: Option<(Value, Value)>,
+    /// `/stop` was sent and no response has followed yet.
+    stopping: bool,
 }
 
 impl Run {
@@ -136,6 +138,7 @@ impl Run {
             progress_steps: 0,
             typing_at: None,
             outcome: None,
+            stopping: false,
         }
     }
 
@@ -326,6 +329,7 @@ impl Chat {
                 "Nothing is running."
             });
         }
+        self.run.stopping = true;
         // First the stop, or the run goes on after the first answer.
         if let Some(session) = self.session() {
             self.send_agent(json!({"jsonrpc": "2.0", "method": "session/cancel",
@@ -644,12 +648,13 @@ impl Chat {
                 self.waiting.push(refused);
             }
             _ => {
+                let stopped = std::mem::take(&mut self.run.stopping);
                 self.run.outcome = Some(outcome);
                 self.finish_progress();
                 let sent = self.deliver_answer();
                 let note = match (error["message"].as_str(), &message["result"]["stopReason"]) {
                     (Some(error), _) => Some(format!("⚠ {error}")),
-                    (_, reason) if reason == "cancelled" => Some("Stopped.".to_string()),
+                    (_, reason) if stopped || reason == "cancelled" => Some("Stopped.".to_string()),
                     (_, reason) if reason == "max_turn_requests" => {
                         Some("⚠ Step limit reached. Write \"continue\" to go on.".to_string())
                     }
@@ -733,6 +738,10 @@ impl Chat {
     }
 
     fn on_question(&mut self, request: Value, params: &Value) {
+        if self.run.stopping {
+            // Asked before the stop arrived; the run waits for the answer.
+            return self.answer_request(&request, None);
+        }
         let call = &params["toolCall"];
         // A plan: the text to decide about. It was streamed as well, so the
         // streamed copy is dropped.
