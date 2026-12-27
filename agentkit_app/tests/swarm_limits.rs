@@ -163,7 +163,6 @@ fn a_later_config_edit_does_not_end_the_acp_server() {
         let reply = call(id, "session/new", json!({"cwd": cwd, "mcpServers": []}));
         assert!(reply["result"]["sessionId"].is_string(), "{reply}");
     }
-    drop(call);
     drop(stdin);
     child.wait().unwrap();
     std::fs::remove_dir_all(&dir).ok();
