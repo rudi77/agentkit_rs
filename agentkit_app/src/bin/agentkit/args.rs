@@ -1058,12 +1058,13 @@ pub(super) fn normalize_args(argv: &[String]) -> Vec<String> {
             if let Some((k, v)) = a.split_once('=') {
                 // An option without a value stays in one piece, which the
                 // parser refuses: `--yes=false` must not say yes. The value of
-                // `--resume` must never inject another option.
-                let whole = finde(k).is_some_and(|o| match o.wert {
-                    Ohne => true,
-                    Optional => finde(v).is_some(),
-                    Pflicht => false,
-                });
+                // `--resume` must never become an option or the end of them.
+                let whole = match finde(k).map(|o| &o.wert) {
+                    Some(Ohne) => true,
+                    Some(Optional) => v.starts_with('-'),
+                    Some(Pflicht) => false,
+                    None => META_OPTIONEN.contains(&k),
+                };
                 if whole {
                     out.push(a.clone());
                     continue;
@@ -1847,8 +1848,6 @@ mod tests {
     #[test]
     fn upgrade_needs_a_valid_command_line() {
         let ok = |xs: &[&str]| check_option_names(&v(xs));
-        // A refused command line must not start `--upgrade` either.
-        assert!(ok(&["--yes=false", "--upgrade"]).is_err());
         assert!(ok(&["--upgrade"]).is_ok());
         assert!(ok(&["--upgrade", "0.34.0"]).is_ok());
         assert!(ok(&[
@@ -1866,6 +1865,22 @@ mod tests {
         assert!(e.starts_with("Unbekannte Option --memory"), "{e}");
         assert!(ok(&["--upgrade", "--dry-rnu"]).is_err());
         assert!(ok(&["--upgrade", "-w"]).is_err());
+    }
+
+    /// `--flag=value` never turns into two options or into text for the task.
+    #[test]
+    fn an_attached_value_that_does_not_fit_stops_everything() {
+        for wrong in [
+            "--yes=false",
+            "--version=false",
+            "--resume=--",
+            "--resume=-y",
+        ] {
+            let argv = v(&["--yes", wrong, "--upgrade"]);
+            assert!(check_option_names(&argv).is_err(), "{wrong}");
+            let error = parse_fehler(&["--yes", wrong, "--yes=false", "x"]);
+            assert!(error.contains(wrong.split('=').next().unwrap()), "{error}");
+        }
     }
 
     /// `-h`/`-V`/`--upgrade` gelten nur als Option — nicht hinter `--` und
