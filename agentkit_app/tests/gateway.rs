@@ -52,10 +52,11 @@ impl Telegram {
                     "getUpdates" => {
                         let poll: Value = serde_json::from_str(&body).unwrap();
                         let offset = poll["offset"].as_i64().unwrap();
-                        unconfirmed.retain(|u| u["update_id"].as_i64().unwrap() >= offset);
-                        if unconfirmed.is_empty() {
+                        let open = |u: &Value| u["update_id"].as_i64().unwrap() >= offset;
+                        if !unconfirmed.iter().any(open) {
                             unconfirmed.extend(queue.recv_timeout(Duration::from_millis(20)));
                         }
+                        unconfirmed.retain(open);
                         json!(unconfirmed)
                     }
                     "getFile" => json!({"file_path": "documents/a.txt"}),
@@ -106,8 +107,13 @@ fn request(stream: &TcpStream) -> Option<(String, String)> {
     let path = first.split(' ').nth(1).unwrap();
     let method = path.rsplit('/').next().unwrap().to_string();
     let mut length = 0;
-    for line in reader.by_ref().lines() {
-        let line = line.ok()?.to_ascii_lowercase();
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).ok()?;
+        if !line.ends_with('\n') {
+            return None;
+        }
+        let line = line.trim_end().to_ascii_lowercase();
         if line.is_empty() {
             break;
         }
