@@ -324,17 +324,20 @@ impl Args {
         let mut profile_timeout = None;
         if let Some(v) = base {
             agentkit_app::profile::check(v).map_err(|e| format!("Command file: {e}"))?;
-            apply_profile_value(&mut a, v, &mut profile_timeout);
+            apply_profile_value(&mut a, v, &mut profile_timeout)
+                .map_err(|e| format!("Command file: {e}"))?;
         }
         // Several profiles add up, a later one wins: ignoring one could drop the
         // protection it asks for.
-        let mut rest = &norm[..];
-        while let Some(pos) = meta_option_pos(rest, "--profile") {
-            let Some(path) = rest.get(pos + 1) else {
-                break;
+        let mut options = norm.iter().take_while(|arg| *arg != "--");
+        while let Some(arg) = options.next() {
+            let Some(opt) = finde(arg).filter(|o| matches!(o.wert, Pflicht)) else {
+                continue;
             };
-            apply_profile(&mut a, path, &mut profile_timeout)?;
-            rest = &rest[pos + 2..];
+            let value = options.next();
+            if let (OptId::Profile, Some(path)) = (&opt.id, value) {
+                apply_profile(&mut a, path, &mut profile_timeout)?;
+            }
         }
         let mut prompt: Vec<String> = Vec::new();
         let mut it = norm.iter().peekable();
@@ -506,7 +509,7 @@ impl Args {
                 OptId::Output => a.output = Some(v),
                 OptId::Quiet => a.quiet = true,
                 OptId::System => a.system = Some(v),
-                OptId::SystemFile => load_system_file(&mut a.system, &v),
+                OptId::SystemFile => load_system_file(&mut a.system, &v)?,
                 // Bereits vor der Schleife angewandt — hier nur den Wert konsumieren.
                 OptId::Profile => {}
             }
@@ -693,11 +696,11 @@ fn parse_protect_paths(value: &str) -> Vec<String> {
         .collect()
 }
 
-fn load_system_file(system: &mut Option<String>, path: &str) {
-    match std::fs::read_to_string(path) {
-        Ok(text) => *system = Some(text),
-        Err(e) => eprintln!("[WARN] --system-file nicht lesbar: {e}"),
-    }
+fn load_system_file(system: &mut Option<String>, path: &str) -> Result<(), String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("--system-file nicht lesbar ({path}): {e}"))?;
+    *system = Some(text);
+    Ok(())
 }
 
 use Wert::{Ohne, Optional, Pflicht};
@@ -824,9 +827,10 @@ pub(super) struct WorkFrontendFlags {
     pub(super) graph_scope: Option<String>,
     /// Applied to every fresh agent built for an item attempt.
     pub(super) protect_paths: Vec<String>,
-    /// An option followed by another one instead of its value. The caller must
-    /// refuse the call: the "value" may be `--dry-run`.
-    pub(super) missing_value: Option<String>,
+    /// The caller must refuse the call: an option is followed by another one
+    /// instead of its value (which may be `--dry-run`), or its file cannot be
+    /// read.
+    pub(super) error: Option<String>,
 }
 
 /// Extract frontend flags from work arguments. Only the selected options
@@ -893,13 +897,18 @@ pub(super) fn extract_frontend_flags(argv: &[String]) -> WorkFrontendFlags {
                 flags.system = attached.clone().or_else(|| opt.take_value(&mut it));
             }
             OptId::SystemFile => match value() {
-                Some(path) => load_system_file(&mut flags.system, &path),
+                Some(path) => flags.error = load_system_file(&mut flags.system, &path).err(),
                 None => eprintln!("[WARN] --system-file ohne Pfad"),
             },
             _ => flags.rest.push(arg.clone()),
         }
         if missing {
-            flags.missing_value = Some(name.to_string());
+            flags.error = Some(format!(
+                "Missing value for '{name}' in 'agentkit work'. A value that starts with \
+                 '-' needs the form '{name}=VALUE'."
+            ));
+        }
+        if flags.error.is_some() {
             break;
         }
     }
@@ -1096,37 +1105,34 @@ pub(super) fn normalize_args(argv: &[String]) -> Vec<String> {
 /// An unknown setting or a value of the wrong type is an error, like an unknown
 /// option on the command line (`agentkit_app::profile`).
 fn apply_profile(a: &mut Args, path: &str, timeout: &mut Option<String>) -> Result<(), String> {
-    let text = match std::fs::read_to_string(path) {
-        Ok(t) => t,
-        Err(e) => {
-            eprintln!("[WARN] --profile nicht lesbar ({path}): {e}");
-            return Ok(());
-        }
-    };
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("--profile nicht lesbar ({path}): {e}"))?;
     let datei = std::path::Path::new(path);
     let ist_befehl = datei
         .extension()
         .is_some_and(|e| e.eq_ignore_ascii_case("md"));
     let v: serde_json::Value = if ist_befehl {
         let base = datei.parent().unwrap_or(std::path::Path::new("."));
+        super::verben::check_settings_closed(&text)
+            .map_err(|e| format!("--profile {path}: {e}"))?;
         super::verben::command_profile(&text, base)
     } else {
-        match serde_json::from_str(&text) {
-            Ok(v) => v,
-            Err(e) => {
-                eprintln!("[WARN] --profile kein gültiges JSON ({path}): {e}");
-                return Ok(());
-            }
-        }
+        serde_json::from_str(&text)
+            .map_err(|e| format!("--profile kein gültiges JSON ({path}): {e}"))?
     };
-    agentkit_app::profile::check(&v).map_err(|e| format!("--profile {path}: {e}"))?;
-    apply_profile_value(a, &v, timeout);
-    Ok(())
+    agentkit_app::profile::check(&v)
+        .and_then(|()| apply_profile_value(a, &v, timeout))
+        .map_err(|e| format!("--profile {path}: {e}"))
 }
 
 /// Apply settings from a custom command or `--profile FILE`. Keep the raw
-/// timeout separately so a later profile or CLI flag can override it.
-fn apply_profile_value(a: &mut Args, v: &serde_json::Value, timeout: &mut Option<String>) {
+/// timeout separately so a later profile or CLI flag can override it. Fails
+/// if `system_file` cannot be read.
+fn apply_profile_value(
+    a: &mut Args,
+    v: &serde_json::Value,
+    timeout: &mut Option<String>,
+) -> Result<(), String> {
     let s = |k: &str| v.get(k).and_then(|x| x.as_str()).map(str::to_string);
     let b = |k: &str| v.get(k).and_then(|x| x.as_bool());
 
@@ -1134,10 +1140,9 @@ fn apply_profile_value(a: &mut Args, v: &serde_json::Value, timeout: &mut Option
         a.system = Some(sys);
     }
     if let Some(file) = s("system_file") {
-        match std::fs::read_to_string(&file) {
-            Ok(t) => a.system = Some(t),
-            Err(e) => eprintln!("[WARN] --profile: system_file nicht lesbar ({file}): {e}"),
-        }
+        let text = std::fs::read_to_string(&file)
+            .map_err(|e| format!("system_file nicht lesbar ({file}): {e}"))?;
+        a.system = Some(text);
     }
     if let Some(w) = s("workspace") {
         a.workspace = w;
@@ -1297,6 +1302,7 @@ fn apply_profile_value(a: &mut Args, v: &serde_json::Value, timeout: &mut Option
             }
         }
     }
+    Ok(())
 }
 
 /// Nimmt `--name WERT` bzw. `--name=WERT` aus `rest` heraus — für Optionen, die
@@ -1572,6 +1578,45 @@ mod tests {
         let command = super::super::verben::command_profile("---\nmax_steps: many\n---\n", &dir);
         let error = Args::try_parse_with(&[], Some(&command)).err().unwrap();
         assert!(error.contains("max_steps"), "{error}");
+    }
+
+    /// A stage of a pipeline must not run without the settings it was given.
+    #[test]
+    fn an_unreadable_settings_file_stops_the_run() {
+        let dir = std::env::temp_dir().join(format!("agentkit_prof_gone_{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = |name: &str| dir.join(name).to_str().unwrap().to_string();
+        let (gone, broken) = (path("gone.txt"), path("broken.json"));
+        std::fs::write(&broken, "{broken").unwrap();
+        let inner = serde_json::json!({"system": "You.", "system_file": gone});
+        let outer = path("outer.json");
+        std::fs::write(&outer, inner.to_string()).unwrap();
+
+        for (option, file) in [
+            ("--profile", &gone),
+            ("--profile", &broken),
+            ("--profile", &outer),
+            ("--system-file", &gone),
+        ] {
+            let error = parse_fehler(&[option, file, "task"]);
+            assert!(error.contains(option) && error.contains(file), "{error}");
+        }
+        assert!(parse_fehler(&["--profile", &outer]).contains(&gone));
+        // The settings of this file are not closed, so none of them would count.
+        let open = path("open.md");
+        std::fs::write(&open, "---\ntools: none\ndry_run: true\n").unwrap();
+        assert!(parse_fehler(&["--profile", &open]).contains("open.md"));
+        // A word of the task between the profiles that is also a verb.
+        let good = path("good.json");
+        std::fs::write(&good, "{}").unwrap();
+        for option in [&["-p"][..], &["--yes"], &[]] {
+            let argv = [&["--profile", &good, "work"], option, &["--profile", &gone]].concat();
+            assert!(parse_fehler(&argv).contains(&gone), "{argv:?}");
+        }
+        // The same setting in the file of an own command.
+        let error = Args::try_parse_with(&[], Some(&inner)).err().unwrap();
+        assert!(error.contains(&gone), "{error}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
@@ -2057,8 +2102,6 @@ mod tests {
         (&["--output", "o.txt"], &[("output", r#"Some("o.txt")"#)]),
         (&["--quiet"], &[("quiet", "true")]),
         (&["--system", "Sei knapp."], &[("system", r#"Some("Sei knapp.")"#)]),
-        // Eine nicht lesbare Datei ist nur eine Warnung auf stderr.
-        (&["--system-file", "agentkit_vertrag_gibt_es_nicht.txt"], &[("system", "None")]),
         // Negative Zahlen sind Auftragstext, auch mit Nachkommastellen.
         (&["rechne", "-1.5", "mal", "2"], &[("prompt", r#""rechne -1.5 mal 2""#)]),
     ];
@@ -2085,10 +2128,11 @@ mod tests {
         "--file",
         "-o",
         "-q",
-        "-p",        // parse_double_dash_prompt_starting_with_dash
-        "--profile", // skills_flag_ersetzt_profilwert_statt_anzuhaengen
-        "--ws",      // parser_vertrag_fehlermeldungen (nur der Fehlerfall: ein
-                     // gespeicherter Workspace läge im echten Benutzerverzeichnis)
+        "-p",            // parse_double_dash_prompt_starting_with_dash
+        "--system-file", // parser_vertrag_system_file, an_unreadable_settings_file_…
+        "--profile",     // skills_flag_ersetzt_profilwert_statt_anzuhaengen
+        "--ws",          // parser_vertrag_fehlermeldungen (nur der Fehlerfall: ein
+                         // gespeicherter Workspace läge im echten Benutzerverzeichnis)
     ];
 
     #[test]

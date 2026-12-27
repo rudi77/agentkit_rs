@@ -1816,7 +1816,9 @@ cat src.rs \
 So wird jede Pipe-Stufe zu einem klar definierten, wiederverwendbaren Agenten.
 
 An unknown setting or a value of the wrong type (`"dry_run": "true"`, `dry_run: yes`) ends the
-run with exit code 3, as an unknown option does. The same holds for a command file. If `--profile` is given several
+run with exit code 3, as an unknown option does. So does a profile, its `system_file` or a
+`--system-file` that cannot be read, and a profile that is not valid JSON. The same holds for a
+command file. If `--profile` is given several
 times, the settings add up, and a later profile overrides an earlier one.
 
 **Dasselbe als Befehlsdatei.** Endet die Datei auf `.md`, liest `--profile` sie wie einen

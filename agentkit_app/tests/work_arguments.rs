@@ -137,6 +137,23 @@ fn a_frontend_option_without_a_value_stops_the_run() {
     assert!(!dir.0.join("marker.txt").exists());
 }
 
+#[test]
+fn an_unreadable_system_file_stops_the_run() {
+    let url = shell_model::serve();
+    let dir = workspace("system_file");
+    let before = journal(&dir.0);
+    let args = ["run", "demo", "--dir", "projects", "-y"];
+    let o = work(
+        &dir.0,
+        &url,
+        &[&args[..], &["--system-file", "gone.txt"]].concat(),
+    );
+    let err = String::from_utf8_lossy(&o.stderr);
+    assert_eq!(o.status.code(), Some(1), "{err}");
+    assert!(err.contains("gone.txt"), "{err}");
+    assert_eq!(before, journal(&dir.0), "a run started");
+}
+
 /// The scans for process flags run before the `work` verb is dispatched.
 #[test]
 fn process_flags_inside_work_option_values_do_nothing() {
