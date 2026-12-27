@@ -586,6 +586,13 @@ sonst:
 - **Invalid UTF-8** (`src/coding.rs`). Unlike Python's lossy reads, `read_file`
   (including line ranges) and `edit_file` both return a soft `ERROR:` for invalid
   UTF-8. This prevents a read and rewrite from silently replacing original bytes.
+- **`read_file` shows images** (`src/images.rs`). The Python original reads only text.
+  The result in the history is one line with path, type and size; the image itself exists
+  only in the requests of the current run (the latest four, 5 MiB each). It travels in a
+  user message behind the tool results, because Chat Completions takes only text in a
+  tool result. If the model refuses it, a line that says so takes its place. Images count
+  neither for `--max-context` nor for the context estimate until the provider reports the
+  tokens.
 - **`edit_file`/`read_file` beyond the original** (`src/coding.rs`). `edit_file`
   also finds an `old` containing `\n` in a CRLF file, inserts `new` with the file's line
   endings and writes atomically (temp file + `rename`, permissions and, where allowed, the owner
