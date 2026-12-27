@@ -329,13 +329,15 @@ impl Args {
         }
         // Several profiles add up, a later one wins: ignoring one could drop the
         // protection it asks for.
-        let mut rest = &norm[..];
-        while let Some(pos) = meta_option_pos(rest, "--profile") {
-            let Some(path) = rest.get(pos + 1) else {
-                break;
+        let mut options = norm.iter().take_while(|arg| *arg != "--");
+        while let Some(arg) = options.next() {
+            let Some(opt) = finde(arg).filter(|o| matches!(o.wert, Pflicht)) else {
+                continue;
             };
-            apply_profile(&mut a, path, &mut profile_timeout)?;
-            rest = &rest[pos + 2..];
+            let value = options.next();
+            if let (OptId::Profile, Some(path)) = (&opt.id, value) {
+                apply_profile(&mut a, path, &mut profile_timeout)?;
+            }
         }
         let mut prompt: Vec<String> = Vec::new();
         let mut it = norm.iter().peekable();
@@ -1111,6 +1113,8 @@ fn apply_profile(a: &mut Args, path: &str, timeout: &mut Option<String>) -> Resu
         .is_some_and(|e| e.eq_ignore_ascii_case("md"));
     let v: serde_json::Value = if ist_befehl {
         let base = datei.parent().unwrap_or(std::path::Path::new("."));
+        super::verben::check_settings_closed(&text)
+            .map_err(|e| format!("--profile {path}: {e}"))?;
         super::verben::command_profile(&text, base)
     } else {
         serde_json::from_str(&text)
@@ -1598,6 +1602,17 @@ mod tests {
             assert!(error.contains(option) && error.contains(file), "{error}");
         }
         assert!(parse_fehler(&["--profile", &outer]).contains(&gone));
+        // The settings of this file are not closed, so none of them would count.
+        let open = path("open.md");
+        std::fs::write(&open, "---\ntools: none\ndry_run: true\n").unwrap();
+        assert!(parse_fehler(&["--profile", &open]).contains("open.md"));
+        // A word of the task between the profiles that is also a verb.
+        let good = path("good.json");
+        std::fs::write(&good, "{}").unwrap();
+        for option in [&["-p"][..], &["--yes"], &[]] {
+            let argv = [&["--profile", &good, "work"], option, &["--profile", &gone]].concat();
+            assert!(parse_fehler(&argv).contains(&gone), "{argv:?}");
+        }
         // The same setting in the file of an own command.
         let error = Args::try_parse_with(&[], Some(&inner)).err().unwrap();
         assert!(error.contains(&gone), "{error}");
@@ -2114,7 +2129,7 @@ mod tests {
         "-o",
         "-q",
         "-p",            // parse_double_dash_prompt_starting_with_dash
-        "--system-file", // parser_vertrag_system_file
+        "--system-file", // parser_vertrag_system_file, an_unreadable_settings_file_…
         "--profile",     // skills_flag_ersetzt_profilwert_statt_anzuhaengen
         "--ws",          // parser_vertrag_fehlermeldungen (nur der Fehlerfall: ein
                          // gespeicherter Workspace läge im echten Benutzerverzeichnis)

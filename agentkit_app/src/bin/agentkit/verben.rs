@@ -102,7 +102,10 @@ fn find_command(root: &Path, name: &str) -> Option<Result<serde_json::Value, Str
         return Some(load_command(&path));
     }
     let found = agentkit_app::packages::plugin_command(root, name)?;
-    Some(found.map(|(path, text)| plugin_command_profile(&text, &path)))
+    Some(found.and_then(|(path, text)| {
+        check_settings_closed(&text).map_err(|e| format!("{}: {e}", path.display()))?;
+        Ok(plugin_command_profile(&text, &path))
+    }))
 }
 
 /// Profil-Schlüssel, mit dem ein Plugin-Befehl sein Plugin nennt. Aus dem
@@ -128,7 +131,20 @@ fn plugin_command_profile(text: &str, path: &Path) -> serde_json::Value {
 fn load_command(path: &Path) -> Result<serde_json::Value, String> {
     let text = std::fs::read_to_string(path).map_err(|e| format!("{}: {e}", path.display()))?;
     let base = path.parent().unwrap_or(Path::new("."));
+    check_settings_closed(&text).map_err(|e| format!("{}: {e}", path.display()))?;
     Ok(command_profile(&text, base))
+}
+
+/// Without the closing line, all settings of a command file would count as
+/// text of the prompt.
+pub(super) fn check_settings_closed(text: &str) -> Result<(), String> {
+    let start = text.trim_start_matches(|c: char| c.is_whitespace() || c == '\u{feff}');
+    match start.strip_prefix("---") {
+        Some(rest) if !rest.contains("\n---") => {
+            Err("the settings at the top have no closing line `---`".into())
+        }
+        _ => Ok(()),
+    }
 }
 
 /// Übersetzt eine Befehlsdatei in ein Profil (dieselben Schlüssel wie
@@ -1849,6 +1865,24 @@ mod tests {
             &format!("{VIZ_HELP}\n"),
             include_str!("golden/viz_hilfe.txt"),
         );
+    }
+
+    #[test]
+    fn a_command_without_the_end_of_its_settings_is_refused() {
+        let root = std::env::temp_dir().join(format!("agentkit_bin_open_{}", std::process::id()));
+        std::fs::remove_dir_all(&root).ok();
+        let open = "---\ntools: none\nReview it.\n";
+        put(&root, "commands/own.md", open);
+        put(&root, "plugins/doku/plugin.json", r#"{"name":"doku"}"#);
+        put(&root, "plugins/doku/commands/plug.md", open);
+        for name in ["own", "plug"] {
+            let error = find_command(&root, name).unwrap().unwrap_err();
+            assert!(error.contains(name) && error.contains("---"), "{error}");
+        }
+        std::fs::remove_dir_all(&root).ok();
+        for closed in ["Text.", "---\n---\nText.", "\u{feff}---\ntools: none\n---"] {
+            assert_eq!(check_settings_closed(closed), Ok(()), "{closed}");
+        }
     }
 
     /// Writes `text` to `root/rel`, creating the directories.
