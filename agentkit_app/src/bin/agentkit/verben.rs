@@ -1014,6 +1014,33 @@ pub(super) fn run_graph_cmd(_rest: &[String]) -> std::io::Result<()> {
     std::process::exit(ExitCode::GeneralError.code());
 }
 
+/// Takes `--graph` and `-w`/`--workspace` out of the arguments of `agentkit
+/// graph`; the other words are for the verb. The last of several values counts.
+#[cfg(feature = "graph")]
+fn split_graph_args(rest: &[String]) -> Result<(Option<String>, String, Vec<String>), String> {
+    let (mut graph_dir, mut workspace, mut words) = (None, ".".to_string(), Vec::new());
+    let mut it = rest.iter();
+    while let Some(arg) = it.next() {
+        let (name, attached) = match arg.split_once('=') {
+            Some((name, value)) if name.starts_with("--") => (name, Some(value.to_string())),
+            _ => (arg.as_str(), None),
+        };
+        if !["--graph", "-w", "--workspace"].contains(&name) {
+            words.push(arg.clone());
+            continue;
+        }
+        let value = attached
+            .or_else(|| it.next().cloned())
+            .ok_or_else(|| format!("Option {name} braucht einen Wert."))?;
+        if name == "--graph" {
+            graph_dir = Some(value);
+        } else {
+            workspace = value;
+        }
+    }
+    Ok((graph_dir, workspace, words))
+}
+
 /// `agentkit graph …`: löst Verzeichnisse und den Menschen am Terminal auf und
 /// gibt an `agentkit_graph::cli` ab.
 #[cfg(feature = "graph")]
@@ -1024,16 +1051,10 @@ pub(super) fn run_graph_cmd(rest: &[String]) -> std::io::Result<()> {
         println!("{}", agentkit_graph::cli::HELP);
         return Ok(());
     }
-    // `--graph`/`-w` gehören der Executable, der Rest dem Verb.
-    let (mut graph_dir, mut workspace, mut words) = (None, ".".to_string(), Vec::new());
-    let mut it = rest.iter();
-    while let Some(arg) = it.next() {
-        match arg.as_str() {
-            "--graph" => graph_dir = it.next().cloned(),
-            "-w" | "--workspace" => workspace = it.next().cloned().unwrap_or(workspace),
-            _ => words.push(arg.clone()),
-        }
-    }
+    let (graph_dir, workspace, words) = split_graph_args(rest).unwrap_or_else(|e| {
+        eprintln!("[ERROR] {e}\n        Alle Optionen: agentkit graph --help");
+        std::process::exit(ExitCode::ContextError.code());
+    });
     let project_dir = graph_dir
         .map(std::path::PathBuf::from)
         .unwrap_or_else(|| agentkit_app::default_graph_dir(&workspace));
@@ -1110,24 +1131,21 @@ pub(super) fn run_viz_cmd(rest: &[String]) -> std::io::Result<()> {
         return Ok(());
     }
     // Ein Tippfehler wie `--trce DIR` zeigte sonst still das Default-Verzeichnis.
-    let argv = match agentkit_app::optionen::pruefe_optionen(
+    let refuse = |e: String| -> ! {
+        eprintln!("[ERROR] {e}\n        Alle Optionen: agentkit viz --help");
+        std::process::exit(ExitCode::ContextError.code());
+    };
+    let argv = agentkit_app::optionen::pruefe_optionen(
         rest,
         VIZ_OPTIONEN_MIT_WERT,
         VIZ_OPTIONEN_OHNE_WERT,
-    ) {
-        Ok(argv) => argv,
-        Err(e) => {
-            eprintln!("[ERROR] {e}\n        Alle Optionen: agentkit viz --help");
-            std::process::exit(ExitCode::ContextError.code());
-        }
-    };
+    )
+    .unwrap_or_else(|e| refuse(e));
     let wert = |flag: &str| args::find_flag_value(&argv, flag);
     let workspace = wert("-w")
         .or_else(|| wert("--workspace"))
         .unwrap_or_else(|| ".".to_string());
-    let port: u16 = wert("--port")
-        .and_then(|p| p.parse().ok())
-        .unwrap_or(DEFAULT_VIZ_PORT);
+    let port = viz_port(wert("--port")).unwrap_or_else(|e| refuse(e));
 
     let trace_dir = wert("--trace")
         .map(PathBuf::from)
@@ -1181,6 +1199,12 @@ pub(super) fn run_viz_cmd(rest: &[String]) -> std::io::Result<()> {
     }
     server.run();
     Ok(())
+}
+
+/// The value of `--port`: a typo is an error, not the default port.
+#[cfg(feature = "viz")]
+fn viz_port(value: Option<String>) -> Result<u16, String> {
+    value.map_or(Ok(DEFAULT_VIZ_PORT), |v| args::parse_zahl("--port", &v))
 }
 
 /// Default-Port des Betrachters. Bewusst fest und nicht „irgendein freier":
@@ -1500,18 +1524,63 @@ mod tests {
 
     #[cfg(feature = "work")]
     #[test]
-    fn work_keeps_its_lenient_frontend_value_handling() {
-        let flags = extract_frontend_flags(&v(&[
-            "run",
+    fn work_reports_a_missing_or_wrong_frontend_value() {
+        let error = |argv: &[&str]| extract_frontend_flags(&v(argv)).error.unwrap();
+        for value in [&["--ctx-budget", "invalid"][..], &["--ctx-budget=invalid"]] {
+            let e = error(&[&["run"], value].concat());
+            assert_eq!(e, "--ctx-budget: »invalid« ist keine gültige Zahl.");
+        }
+        for option in [
+            "--swarm-spec",
+            "--graph",
+            "--graph-scope",
+            "--protect-paths",
+            "--trace",
+            "--ctx",
             "--ctx-budget",
-            "invalid",
             "--system",
-            "keep",
             "--system-file",
-        ]));
-        assert_eq!(flags.rest, v(&["run"]));
-        assert_eq!(flags.ctx_budget, None);
-        assert_eq!(flags.system.as_deref(), Some("keep"));
+        ] {
+            let e = error(&["run", "--system", "keep", option]);
+            assert!(e.contains(&format!("Missing value for '{option}'")), "{e}");
+        }
+        let flags = extract_frontend_flags(&v(&["run", "--system", "-x", "--ctx-budget", "5"]));
+        assert_eq!(flags.error, None);
+        assert_eq!(flags.system.as_deref(), Some("-x"));
+        assert_eq!(flags.ctx_budget, Some(5));
+    }
+
+    #[cfg(feature = "graph")]
+    #[test]
+    fn graph_options_need_a_value_in_both_forms() {
+        let split = |argv: &[&str]| split_graph_args(&v(argv));
+        for (argv, dir, workspace) in [
+            (&["status"][..], None, "."),
+            (&["--graph", "g", "status", "-w", "p"], Some("g"), "p"),
+            (&["status", "--graph=g", "--workspace=p"], Some("g"), "p"),
+        ] {
+            let (found, ws, words) = split(argv).unwrap();
+            assert_eq!((found.as_deref(), ws.as_str()), (dir, workspace));
+            assert_eq!(words, ["status"]);
+        }
+        for option in ["--graph", "-w", "--workspace"] {
+            let error = split(&["status", option]).unwrap_err();
+            assert_eq!(error, format!("Option {option} braucht einen Wert."));
+        }
+        // All other words are for the verb, unchanged.
+        let (_, _, words) = split(&["rename", "E-1", "a=b", "--x=y"]).unwrap();
+        assert_eq!(words, ["rename", "E-1", "a=b", "--x=y"]);
+    }
+
+    #[cfg(feature = "viz")]
+    #[test]
+    fn viz_refuses_a_wrong_port() {
+        assert_eq!(viz_port(None), Ok(DEFAULT_VIZ_PORT));
+        assert_eq!(viz_port(Some("0".into())), Ok(0));
+        for value in ["abc", "99999", "-1", ""] {
+            let error = viz_port(Some(value.into())).unwrap_err();
+            assert_eq!(error, format!("--port: »{value}« ist keine gültige Zahl."));
+        }
     }
 
     /// The value of a work option is the user's text, also when it reads like
