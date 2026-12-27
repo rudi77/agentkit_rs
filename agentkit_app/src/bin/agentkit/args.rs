@@ -910,13 +910,19 @@ pub(super) fn extract_frontend_flags(argv: &[String]) -> WorkFrontendFlags {
 pub(super) const META_OPTIONEN: &[&str] = &["-h", "--help", "-V", "--version", "--upgrade"];
 
 /// Die Meldung zu einer unbekannten Option — mit der nächstliegenden
-/// bekannten, wenn der Abstand nach einem Tippfehler aussieht.
+/// bekannten, wenn der Abstand nach einem Tippfehler aussieht. An option
+/// without a value that got one (`--yes=false`) is named as such.
 fn unbekannte_option(option: &str) -> String {
     let bekannte: Vec<&[&str]> = parser_options()
         .map(|o| o.namen)
         .chain([META_OPTIONEN])
         .collect();
-    let meldung = agentkit_app::optionen::unbekannte_option(option, &bekannte);
+    let meldung = match option.split_once('=') {
+        Some((name, _)) if finde(name).is_some_and(|o| matches!(o.wert, Ohne)) => {
+            format!("Option {name} nimmt keinen Wert.")
+        }
+        _ => agentkit_app::optionen::unbekannte_option(option, &bekannte),
+    };
     format!("{meldung} (Gehört der Text zum Auftrag, ein `--` davor setzen.)")
 }
 
@@ -1050,9 +1056,16 @@ pub(super) fn normalize_args(argv: &[String]) -> Vec<String> {
         }
         if a.starts_with("--") && a.len() > 2 {
             if let Some((k, v)) = a.split_once('=') {
-                // A flag without a required value can leave ordinary text
-                // for the prompt, but must never inject another option.
-                if finde(k).is_some_and(|o| !matches!(o.wert, Pflicht)) && finde(v).is_some() {
+                // An option without a value stays in one piece, which the
+                // parser refuses: `--yes=false` must not say yes. The value of
+                // `--resume` must never become an option or the end of them.
+                let whole = match finde(k).map(|o| &o.wert) {
+                    Some(Ohne) => true,
+                    Some(Optional) => v.starts_with('-'),
+                    Some(Pflicht) => false,
+                    None => META_OPTIONEN.contains(&k),
+                };
+                if whole {
                     out.push(a.clone());
                     continue;
                 }
@@ -1854,6 +1867,22 @@ mod tests {
         assert!(ok(&["--upgrade", "-w"]).is_err());
     }
 
+    /// `--flag=value` never turns into two options or into text for the task.
+    #[test]
+    fn an_attached_value_that_does_not_fit_stops_everything() {
+        for wrong in [
+            "--yes=false",
+            "--version=false",
+            "--resume=--",
+            "--resume=-y",
+        ] {
+            let argv = v(&["--yes", wrong, "--upgrade"]);
+            assert!(check_option_names(&argv).is_err(), "{wrong}");
+            let error = parse_fehler(&["--yes", wrong, "--yes=false", "x"]);
+            assert!(error.contains(wrong.split('=').next().unwrap()), "{error}");
+        }
+    }
+
     /// `-h`/`-V`/`--upgrade` gelten nur als Option — nicht hinter `--` und
     /// nicht als Wert einer anderen Option.
     #[test]
@@ -1972,8 +2001,6 @@ mod tests {
         (&["--verify"], &[("verify", "true")]),
         (&["--shell-timeout", "30"], &[("shell_timeout", "30")]),
         (&["--demo"], &[("demo", "true")]),
-        // `=` an einer Option ohne Wert: der Wert wird Auftragstext.
-        (&["--demo=ja"], &[("demo", "true"), ("prompt", r#""ja""#)]),
         (&["--no-subagents"], &[("no_subagents", "true")]),
         (&["--swarm"], &[("swarm", "Some(true)")]),
         (&["--no-swarm"], &[("swarm", "Some(false)")]),
@@ -2116,6 +2143,23 @@ mod tests {
             (&["-j-1"], format!("Unbekannte Option -j-1.{HINWEIS}")),
             // Meta-Optionen fängt `main` vor dem Parser ab; hier sind sie fremd.
             (&["-h"], format!("Unbekannte Option -h.{HINWEIS}")),
+            // A value on an option without one: `--yes=false` must not say yes.
+            (
+                &["--demo=ja"],
+                format!("Option --demo nimmt keinen Wert.{HINWEIS}"),
+            ),
+            (
+                &["--yes=false", "x"],
+                format!("Option --yes nimmt keinen Wert.{HINWEIS}"),
+            ),
+            (
+                &["--no-graph="],
+                format!("Option --no-graph nimmt keinen Wert.{HINWEIS}"),
+            ),
+            (
+                &["--dry-run=--yes"],
+                format!("Option --dry-run nimmt keinen Wert.{HINWEIS}"),
+            ),
             (&["x", "-w"], "Option -w braucht einen Wert.".into()),
             (&["--mode"], "Option --mode braucht einen Wert.".into()),
             (&["--ws"], "Option --ws braucht einen Wert.".into()),
