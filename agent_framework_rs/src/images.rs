@@ -675,6 +675,26 @@ mod tests {
     }
 
     #[test]
+    fn a_gif_that_is_valid_utf8_is_shown_but_text_with_its_signature_is_read() {
+        let dir = workspace("gif");
+        // One pixel without a color table: every byte is ASCII.
+        let gif = b"GIF87a\x01\0\x01\0\0\0\0,\0\0\0\0\x01\0\x01\0\0\x02\x02D\x01\0;";
+        assert!(std::str::from_utf8(gif).is_ok());
+        std::fs::write(dir.join("dot.gif"), gif).unwrap();
+        std::fs::write(dir.join("format.txt"), "GIF89a is a signature").unwrap();
+        let coding = crate::CodingTools::new(dir.to_str().unwrap(), false);
+        let read = |path| crate::tools::track_call(|| coding.read_file_range(path, None, None));
+
+        let (result, _, image) = read("dot.gif");
+        assert!(result.unwrap().starts_with("[Image: dot.gif (image/gif"));
+        assert!(image.is_some());
+        let (result, _, image) = read("format.txt");
+        assert_eq!(result.unwrap(), "GIF89a is a signature");
+        assert!(image.is_none());
+        std::fs::remove_dir_all(&dir).ok();
+    }
+
+    #[test]
     fn only_the_latest_images_from_read_file_stay_in_the_request() {
         let dir = workspace("latest");
         let names: Vec<_> = (0..=MAX_IMAGES).map(|i| format!("{i}.png")).collect();

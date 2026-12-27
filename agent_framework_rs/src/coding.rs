@@ -1019,8 +1019,15 @@ impl CodingTools {
         bis: Option<usize>,
     ) -> Result<String, String> {
         let p = self.safe_read(path)?;
-        let Some(voll) = read_utf8(&p)? else {
-            return Ok(show_image(path, &p)?.unwrap_or_else(|| invalid_utf8(path)));
+        let text = read_utf8(&p)?;
+        // A small GIF can be valid UTF-8, but unlike text it contains NUL.
+        if text.as_ref().is_none_or(|t| t.contains('\0')) {
+            if let Some(shown) = show_image(path, &p)? {
+                return Ok(shown);
+            }
+        }
+        let Some(voll) = text else {
+            return Ok(invalid_utf8(path));
         };
 
         // Nur 'bis' heißt „die ersten `bis` Zeilen" — vorher fiel es unter den
