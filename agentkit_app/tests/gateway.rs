@@ -25,7 +25,9 @@ impl Drop for Gateway {
 }
 
 /// A Telegram that hands out the updates of `Sender` and reports every other
-/// call as (method, body).
+/// call as (method, body). Like the real one it keeps an update until a later
+/// poll confirms it with a higher `offset`: a gateway that is killed during
+/// its poll does not take the update with it.
 struct Telegram {
     api: String,
     updates: Sender<Value>,
@@ -40,13 +42,22 @@ impl Telegram {
         let (report, calls) = channel();
         std::thread::spawn(move || {
             let mut message_id = 0;
+            let mut unconfirmed: Vec<Value> = Vec::new();
             for stream in listener.incoming() {
                 let mut stream = stream.unwrap();
-                let (method, body) = request(&stream);
+                let Some((method, body)) = request(&stream) else {
+                    continue;
+                };
                 let result = match method.as_str() {
                     "getUpdates" => {
-                        let next = queue.recv_timeout(Duration::from_millis(20));
-                        json!(next.into_iter().collect::<Vec<Value>>())
+                        let poll: Value = serde_json::from_str(&body).unwrap();
+                        let offset = poll["offset"].as_i64().unwrap();
+                        let open = |u: &Value| u["update_id"].as_i64().unwrap() >= offset;
+                        if !unconfirmed.iter().any(open) {
+                            unconfirmed.extend(queue.recv_timeout(Duration::from_millis(20)));
+                        }
+                        unconfirmed.retain(open);
+                        json!(unconfirmed)
                     }
                     "getFile" => json!({"file_path": "documents/a.txt"}),
                     "a.txt" => {
@@ -83,17 +94,26 @@ impl Telegram {
     }
 }
 
-/// (last part of the path, body)
-fn request(stream: &TcpStream) -> (String, String) {
+/// (last part of the path, body), or `None` if the client ended before its
+/// request was complete.
+fn request(stream: &TcpStream) -> Option<(String, String)> {
     let mut reader = BufReader::new(stream);
     let mut first = String::new();
-    reader.read_line(&mut first).unwrap();
+    reader.read_line(&mut first).ok()?;
+    if !first.ends_with('\n') {
+        return None;
+    }
     assert!(first.contains(TOKEN), "{first}");
     let path = first.split(' ').nth(1).unwrap();
     let method = path.rsplit('/').next().unwrap().to_string();
     let mut length = 0;
-    for line in reader.by_ref().lines() {
-        let line = line.unwrap().to_ascii_lowercase();
+    loop {
+        let mut line = String::new();
+        reader.read_line(&mut line).ok()?;
+        if !line.ends_with('\n') {
+            return None;
+        }
+        let line = line.trim_end().to_ascii_lowercase();
         if line.is_empty() {
             break;
         }
@@ -102,8 +122,8 @@ fn request(stream: &TcpStream) -> (String, String) {
         }
     }
     let mut body = vec![0; length];
-    reader.read_exact(&mut body).unwrap();
-    (method, String::from_utf8(body).unwrap())
+    reader.read_exact(&mut body).ok()?;
+    Some((method, String::from_utf8(body).unwrap()))
 }
 
 fn reply(stream: &mut TcpStream, body: &[u8]) {
