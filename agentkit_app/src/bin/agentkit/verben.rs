@@ -237,8 +237,9 @@ const PROMPT_KEYS: &[&str] = &["system", "system_file", "description", PLUGIN_DI
 /// One command profile as a slash command; `None` without prompt text.
 ///
 /// Same prompt source as `agentkit run NAME` (`apply_profile_value`): a
-/// readable `system_file` wins over the text below the frontmatter, which
-/// stays the fallback (with a warning). Only a regular file is read: a FIFO or
+/// readable `system_file` wins over the text below the frontmatter. Unlike
+/// there, that text stays the fallback (with a warning), because one command
+/// must not stop the session. Only a regular file is read: a FIFO or
 /// `/dev/stdin` would block the session start or eat piped REPL input.
 fn prompt_command(
     name: &str,
@@ -582,11 +583,8 @@ pub(super) fn run_work_cmd(rest: &[String]) -> std::io::Result<()> {
     // kennt `agentkit`, aber nicht `agentkit-graph` — CLAUDE.md), nur dieses
     // Crate kennt beide Bibliotheken und kann `FrontendTools` bauen.
     let flags = extract_frontend_flags(rest);
-    if let Some(option) = &flags.missing_value {
-        eprintln!(
-            "[ERROR] Missing value for '{option}' in 'agentkit work'. A value that starts with \
-             '-' needs the form '{option}=VALUE'."
-        );
+    if let Some(error) = &flags.error {
+        eprintln!("[ERROR] {error}");
         std::process::exit(ExitCode::GeneralError.code());
     }
     let work_argv = flags.rest;
