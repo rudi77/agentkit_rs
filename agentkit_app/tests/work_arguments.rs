@@ -138,6 +138,21 @@ fn a_frontend_option_without_a_value_stops_the_run() {
 }
 
 #[test]
+fn a_wrong_or_missing_frontend_value_stops_the_run() {
+    let url = shell_model::serve();
+    let dir = workspace("wrong_frontend_value");
+    let before = journal(&dir.0);
+    let args = ["run", "demo", "--dir", "projects", "-y"];
+    for wrong in [&["--ctx-budget", "abc"][..], &["--protect-paths"]] {
+        let o = work(&dir.0, &url, &[&args[..], wrong].concat());
+        let err = String::from_utf8_lossy(&o.stderr);
+        assert_eq!(o.status.code(), Some(1), "{wrong:?}: {err}");
+        assert!(err.contains(wrong[0]), "{wrong:?}: {err}");
+    }
+    assert_eq!(before, journal(&dir.0), "a run started");
+}
+
+#[test]
 fn an_unreadable_system_file_stops_the_run() {
     let url = shell_model::serve();
     let dir = workspace("system_file");

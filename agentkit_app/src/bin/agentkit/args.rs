@@ -827,8 +827,8 @@ pub(super) struct WorkFrontendFlags {
     pub(super) graph_scope: Option<String>,
     /// Applied to every fresh agent built for an item attempt.
     pub(super) protect_paths: Vec<String>,
-    /// The caller must refuse the call: an option is followed by another one
-    /// instead of its value (which may be `--dry-run`), or its file cannot be
+    /// The caller must refuse the call: an option has no value, or another
+    /// option in its place (which may be `--dry-run`), or its value cannot be
     /// read.
     pub(super) error: Option<String>,
 }
@@ -868,11 +868,12 @@ pub(super) fn extract_frontend_flags(argv: &[String]) -> WorkFrontendFlags {
         };
         let mut missing = false;
         let mut value = || {
-            missing = attached.is_none() && it.peek().is_some_and(|next| next.starts_with('-'));
-            if missing {
-                return None;
-            }
-            attached.clone().or_else(|| opt.take_value(&mut it))
+            let next = it.next_if(|next| attached.is_none() && !next.starts_with('-'));
+            // Empty is not a value either, as for the options of `work` itself.
+            let value = attached.clone().or(next.cloned());
+            let value = value.filter(|value| !value.trim().is_empty());
+            missing = value.is_none();
+            value
         };
         match opt.id {
             OptId::Swarm => flags.swarm = Some(true),
@@ -891,15 +892,20 @@ pub(super) fn extract_frontend_flags(argv: &[String]) -> WorkFrontendFlags {
             }
             OptId::Trace => flags.trace_dir = value(),
             OptId::Ctx => flags.ctx = value(),
-            OptId::CtxBudget => flags.ctx_budget = value().and_then(|v| v.parse().ok()),
+            OptId::CtxBudget => match value().map(|v| parse_zahl(name, &v)).transpose() {
+                Ok(budget) => flags.ctx_budget = budget,
+                Err(e) => flags.error = Some(e),
+            },
             // Free text, and as in the main CLI it may start with a dash.
             OptId::System => {
                 flags.system = attached.clone().or_else(|| opt.take_value(&mut it));
+                missing = flags.system.is_none();
             }
-            OptId::SystemFile => match value() {
-                Some(path) => flags.error = load_system_file(&mut flags.system, &path).err(),
-                None => eprintln!("[WARN] --system-file ohne Pfad"),
-            },
+            OptId::SystemFile => {
+                if let Some(path) = value() {
+                    flags.error = load_system_file(&mut flags.system, &path).err();
+                }
+            }
             _ => flags.rest.push(arg.clone()),
         }
         if missing {
@@ -1010,7 +1016,7 @@ fn is_work_value_option(_name: &str) -> bool {
 }
 
 /// Zahlenwert einer Option — ein Tippfehler ist ein Fehler, kein Default.
-fn parse_zahl<T: std::str::FromStr>(option: &str, wert: &str) -> Result<T, String> {
+pub(super) fn parse_zahl<T: std::str::FromStr>(option: &str, wert: &str) -> Result<T, String> {
     wert.trim()
         .parse()
         .map_err(|_| format!("{option}: »{wert}« ist keine gültige Zahl."))
