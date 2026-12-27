@@ -1016,6 +1016,8 @@ pub(super) fn run_graph_cmd(_rest: &[String]) -> std::io::Result<()> {
 
 /// Takes `--graph` and `-w`/`--workspace` out of the arguments of `agentkit
 /// graph`; the other words are for the verb. The last of several values counts.
+/// Like in `work`, a value that starts with `-` needs the form with `=`: the
+/// next option may be `--dry-run`.
 #[cfg(feature = "graph")]
 fn split_graph_args(rest: &[String]) -> Result<(Option<String>, String, Vec<String>), String> {
     let (mut graph_dir, mut workspace, mut words) = (None, ".".to_string(), Vec::new());
@@ -1030,7 +1032,8 @@ fn split_graph_args(rest: &[String]) -> Result<(Option<String>, String, Vec<Stri
             continue;
         }
         let value = attached
-            .or_else(|| it.next().cloned())
+            .or_else(|| it.next().filter(|next| !next.starts_with('-')).cloned())
+            .filter(|value| !value.trim().is_empty())
             .ok_or_else(|| format!("Option {name} braucht einen Wert."))?;
         if name == "--graph" {
             graph_dir = Some(value);
@@ -1544,6 +1547,10 @@ mod tests {
             let e = error(&["run", "--system", "keep", option]);
             assert!(e.contains(&format!("Missing value for '{option}'")), "{e}");
         }
+        for empty in [&["--protect-paths="][..], &["--protect-paths", " "]] {
+            let e = error(&[&["run"], empty].concat());
+            assert!(e.contains("Missing value for '--protect-paths'"), "{e}");
+        }
         let flags = extract_frontend_flags(&v(&["run", "--system", "-x", "--ctx-budget", "5"]));
         assert_eq!(flags.error, None);
         assert_eq!(flags.system.as_deref(), Some("-x"));
@@ -1564,9 +1571,17 @@ mod tests {
             assert_eq!(words, ["status"]);
         }
         for option in ["--graph", "-w", "--workspace"] {
-            let error = split(&["status", option]).unwrap_err();
-            assert_eq!(error, format!("Option {option} braucht einen Wert."));
+            // `--dry-run` is no directory, and an empty name is not the current one.
+            for rest in [&[option][..], &[option, "--dry-run"], &[option, ""]] {
+                let error = split(&[&["status"], rest].concat()).unwrap_err();
+                assert!(error.starts_with(&format!("Option {option} braucht einen Wert")));
+            }
         }
+        for option in ["--graph=", "--workspace="] {
+            assert!(split(&["status", option]).is_err(), "{option}");
+        }
+        let (dir, ..) = split(&["status", "--graph=-g"]).unwrap();
+        assert_eq!(dir.as_deref(), Some("-g"));
         // All other words are for the verb, unchanged.
         let (_, _, words) = split(&["rename", "E-1", "a=b", "--x=y"]).unwrap();
         assert_eq!(words, ["rename", "E-1", "a=b", "--x=y"]);

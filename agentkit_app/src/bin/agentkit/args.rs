@@ -868,11 +868,12 @@ pub(super) fn extract_frontend_flags(argv: &[String]) -> WorkFrontendFlags {
         };
         let mut missing = false;
         let mut value = || {
-            missing = attached.is_none() && it.peek().is_none_or(|next| next.starts_with('-'));
-            if missing {
-                return None;
-            }
-            attached.clone().or_else(|| opt.take_value(&mut it))
+            let next = it.next_if(|next| attached.is_none() && !next.starts_with('-'));
+            // Empty is not a value either, as for the options of `work` itself.
+            let value = attached.clone().or(next.cloned());
+            let value = value.filter(|value| !value.trim().is_empty());
+            missing = value.is_none();
+            value
         };
         match opt.id {
             OptId::Swarm => flags.swarm = Some(true),
