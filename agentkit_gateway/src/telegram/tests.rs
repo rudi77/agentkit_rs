@@ -126,6 +126,20 @@ fn a_wrong_token_ends_the_start() {
     }
 }
 
+/// Nor against a typo in the address.
+#[test]
+fn a_wrong_address_ends_the_start() {
+    for api in ["api.telegram.org", "htps://127.0.0.1:1", "http://"] {
+        let (done, end) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(Telegram::new(api, "12:SECRET").receive(&mut |_| ()));
+        });
+        let end = end.recv_timeout(Duration::from_secs(10));
+        let error = end.expect(api).unwrap_err();
+        assert!(!error.to_uppercase().contains("SECRET"), "{error}");
+    }
+}
+
 #[test]
 fn an_album_is_one_message_and_a_photo_its_largest_size() {
     let photo = |update: i64, album: &str, caption: Option<&str>| {

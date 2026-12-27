@@ -55,6 +55,8 @@ struct ApiError {
     message: String,
     /// Seconds to wait, if there were too many calls.
     retry_after: Option<u64>,
+    /// Waiting does not help: the token (401, 404) or the address is wrong.
+    is_final: bool,
 }
 
 impl Telegram {
@@ -82,7 +84,13 @@ impl Telegram {
         let (status, response) = match response {
             Ok(response) => (response.status(), response),
             Err(ureq::Error::Status(status, response)) => (status, response),
-            Err(e) => return Err(self.failure(0, &e.to_string())),
+            Err(e) => {
+                use ureq::ErrorKind::{InvalidUrl, UnknownScheme};
+                return Err(ApiError {
+                    is_final: matches!(e.kind(), InvalidUrl | UnknownScheme),
+                    ..self.failure(0, &e.to_string())
+                });
+            }
         };
         let mut body: Value = response.into_json().map_err(|e| {
             // A cut off success is a lost connection.
@@ -106,6 +114,7 @@ impl Telegram {
             status,
             message: format!("Telegram: {}", message.replace(&self.token, "<token>")),
             retry_after: None,
+            is_final: matches!(status, 401 | 404),
         }
     }
 
@@ -208,14 +217,13 @@ impl Telegram {
     }
 }
 
-/// Repeats `call` until it works, however long an outage lasts. Only a refused
-/// token (401, 404) is final.
+/// Repeats `call` until it works, however long an outage lasts.
 fn until_connected<T>(call: impl Fn() -> Result<T, ApiError>) -> Result<T, String> {
     let mut backoff = 1;
     loop {
         match call() {
             Ok(result) => return Ok(result),
-            Err(e) if e.status == 401 || e.status == 404 => return Err(e.message),
+            Err(e) if e.is_final => return Err(e.message),
             Err(e) => {
                 eprintln!("[gateway] {}", e.message);
                 std::thread::sleep(Duration::from_secs(e.retry_after.unwrap_or(backoff)));
