@@ -267,8 +267,10 @@ impl CodingTools {
             },
             Vorzustand::Inhalt(text) => {
                 // Like the edit, which can replace a read-only file.
-                let written = if p.exists() {
+                let written = if p.is_file() {
                     crate::config::write_workspace_file(&p, text)
+                } else if p.exists() {
+                    Err(std::io::Error::other("Expected a regular file."))
                 } else {
                     std::fs::write(&p, text)
                 };

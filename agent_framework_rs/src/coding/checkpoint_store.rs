@@ -1302,6 +1302,21 @@ mod tests {
         }
     }
 
+    #[cfg(unix)]
+    #[test]
+    fn undo_leaves_a_socket_in_the_place_of_the_file() {
+        let d = dirs("undosocket");
+        let file = d.ws.join("a.txt");
+        std::fs::write(&file, "old").unwrap();
+        let ct = tools(&d.ws);
+        ct.write_file("a.txt", "new").unwrap();
+        std::fs::remove_file(&file).unwrap();
+        let _socket = std::os::unix::net::UnixListener::bind(&file).unwrap();
+        let msg = ct.undo_last().unwrap();
+        assert!(msg.contains("fehlgeschlagen"), "{msg}");
+        assert!(!file.is_file(), "the socket is gone");
+    }
+
     #[test]
     fn without_opt_in_nothing_is_written_to_disk() {
         let d = dirs("off");
