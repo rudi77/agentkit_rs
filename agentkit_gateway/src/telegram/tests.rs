@@ -99,6 +99,47 @@ fn updates_become_events_and_are_confirmed_by_the_next_poll() {
     assert_eq!(body(&requests[3])["offset"], 13);
 }
 
+/// The gateway may start before the network is up.
+#[test]
+fn the_start_waits_for_telegram() {
+    let (telegram, requests) = server(vec![
+        (502, b"<html>Bad Gateway</html>".to_vec()),
+        ok(json!({"username": "my_bot"})),
+        ok(json!([text_update(11, "hi")])),
+        refused(401, "Unauthorized"),
+    ]);
+    let mut events = 0;
+    let end = telegram.receive(&mut |_| events += 1);
+    assert_eq!(end.unwrap_err(), "Telegram: Unauthorized");
+    assert_eq!(events, 1);
+    let requests = requests.join().unwrap();
+    assert!(requests[1].starts_with("/botSECRET/getMe\n"));
+}
+
+/// Waiting does not help against a wrong token.
+#[test]
+fn a_wrong_token_ends_the_start() {
+    for status in [401, 404] {
+        let (telegram, _) = server(vec![refused(status, "no such bot")]);
+        let end = telegram.receive(&mut |_| ());
+        assert_eq!(end.unwrap_err(), "Telegram: no such bot");
+    }
+}
+
+/// Nor against a typo in the address.
+#[test]
+fn a_wrong_address_ends_the_start() {
+    for api in ["api.telegram.org", "htps://127.0.0.1:1", "http://"] {
+        let (done, end) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = done.send(Telegram::new(api, "12:SECRET").receive(&mut |_| ()));
+        });
+        let end = end.recv_timeout(Duration::from_secs(10));
+        let error = end.expect(api).unwrap_err();
+        assert!(!error.to_uppercase().contains("SECRET"), "{error}");
+    }
+}
+
 #[test]
 fn an_album_is_one_message_and_a_photo_its_largest_size() {
     let photo = |update: i64, album: &str, caption: Option<&str>| {
@@ -233,7 +274,7 @@ fn errors_do_not_contain_the_token() {
         name: "a".into(),
     };
     for error in [
-        telegram.receive(&mut |_| {}).unwrap_err(),
+        telegram.poll(0, 0).unwrap_err().message,
         telegram.download(&file).unwrap_err(),
         telegram.upload("1", "a", b"x").unwrap_err(),
     ] {
