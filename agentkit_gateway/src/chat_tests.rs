@@ -28,6 +28,8 @@ pub(crate) struct FakeChannel {
     log: Mutex<Vec<String>>,
     count: Mutex<usize>,
     broken: Mutex<bool>,
+    /// Runs at the start of every edit, which can take minutes in reality.
+    on_edit: Mutex<Option<Box<dyn Fn() + Send>>>,
 }
 
 impl FakeChannel {
@@ -64,6 +66,9 @@ impl Channel for FakeChannel {
     }
 
     fn edit(&self, _: &str, message: &str, text: &str) -> Result<(), String> {
+        if let Some(hook) = &*self.on_edit.lock().unwrap() {
+            hook();
+        }
         self.add(format!("edit {message}: {text}"));
         Ok(())
     }
@@ -396,16 +401,85 @@ fn stop_releases_open_questions_and_drops_waiting_messages() {
     s.user_files("look", &[("png", "a.png")]);
     s.user("/stop@my_bot");
     let sent = s.sent();
+    assert_eq!(sent[0]["method"], "session/cancel");
     assert_eq!(
-        sent[0]["result"]["outcome"],
+        sent[1]["result"]["outcome"],
         json!({"outcome": "cancelled"})
     );
-    assert_eq!(sent[1]["method"], "session/cancel");
     s.done(3, "cancelled");
     assert!(s.sent().is_empty(), "the image is not a new task");
     assert_eq!(s.channel.take().last().unwrap(), "Stopped.");
     s.user("/stop");
     assert_eq!(s.channel.take(), ["Nothing is running."]);
+}
+
+/// An edit can wait for minutes on a rate limit; the run must not go on then.
+#[test]
+fn stop_reaches_the_agent_before_any_question_is_edited() {
+    let mut s = Stage::running("stop_order");
+    s.ask(70, "Shell: x");
+    s.ask(71, "Shell: y");
+    let (wire, at_edit) = (s.wire.clone(), Arc::new(Mutex::new(Vec::new())));
+    let seen = at_edit.clone();
+    *s.channel.on_edit.lock().unwrap() = Some(Box::new(move || {
+        let bytes = wire.0.lock().unwrap().clone();
+        seen.lock().unwrap().push(String::from_utf8(bytes).unwrap());
+    }));
+    s.user("/stop");
+    let at_edit = at_edit.lock().unwrap();
+    assert_eq!(at_edit.len(), 2);
+    let lines: Vec<&str> = at_edit[0].lines().collect();
+    assert_eq!(lines.len(), 3, "{lines:?}");
+    assert!(lines[0].contains("session/cancel"), "{lines:?}");
+    assert!(lines[1..].iter().all(|l| l.contains("cancelled")));
+}
+
+/// Asked before the stop reached the agent: nobody has to answer it any more.
+#[test]
+fn a_question_behind_a_stop_is_cancelled_and_not_shown() {
+    let mut s = Stage::running("stop_late");
+    s.user("/stop");
+    s.user("next");
+    s.sent();
+    s.ask(70, "Shell: x");
+    assert_eq!(
+        s.sent()[0]["result"]["outcome"],
+        json!({"outcome": "cancelled"})
+    );
+    assert!(s.channel.take().is_empty());
+    // "next" came too late for the stopped run and is a run of its own.
+    s.done(3, "cancelled");
+    s.channel.take();
+    s.ask(71, "Shell: y");
+    assert_eq!(s.channel.take(), ["Shell: y [Yes|No]"]);
+    assert!(s.sent().is_empty());
+}
+
+/// The agent does not call every stopped run cancelled, for example not at the
+/// question about a plan or in the last step.
+#[test]
+fn a_stopped_run_is_reported_as_stopped() {
+    for reason in ["end_turn", "max_turn_requests", "cancelled"] {
+        let mut s = Stage::running(&format!("stop_{reason}"));
+        s.user("/stop");
+        s.done(3, reason);
+        assert_eq!(s.channel.take(), ["Stopped."], "{reason}");
+    }
+}
+
+#[test]
+fn a_new_session_ends_the_old_agent_before_any_edit() {
+    let mut s = Stage::running("new_order");
+    s.ask(70, "Shell: x");
+    let wire = Arc::downgrade(&s.wire.0);
+    let connected = wire.strong_count();
+    let at_edit = Arc::new(Mutex::new(Vec::new()));
+    let seen = at_edit.clone();
+    *s.channel.on_edit.lock().unwrap() = Some(Box::new(move || {
+        seen.lock().unwrap().push(wire.strong_count());
+    }));
+    s.user("/new");
+    assert_eq!(*at_edit.lock().unwrap(), [connected - 1]);
 }
 
 #[test]

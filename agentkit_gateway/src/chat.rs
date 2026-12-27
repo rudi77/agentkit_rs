@@ -120,6 +120,8 @@ struct Run {
     typing_at: Option<Instant>,
     /// Error and stop reason of the last response.
     outcome: Option<(Value, Value)>,
+    /// `/stop` was sent and no response has followed yet.
+    stopping: bool,
 }
 
 impl Run {
@@ -136,6 +138,7 @@ impl Run {
             progress_steps: 0,
             typing_at: None,
             outcome: None,
+            stopping: false,
         }
     }
 
@@ -326,14 +329,20 @@ impl Chat {
                 "Nothing is running."
             });
         }
-        // The run waits for the answers, so without them it would not stop.
-        for question in std::mem::take(&mut self.questions) {
-            self.answer_request(&question.request, None);
-            self.close_question(&question, "stopped");
-        }
+        self.run.stopping = true;
+        // First the stop, or the run goes on after the first answer.
         if let Some(session) = self.session() {
             self.send_agent(json!({"jsonrpc": "2.0", "method": "session/cancel",
                 "params": {"sessionId": session}}));
+        }
+        // The run waits for the answers, so without them it would not stop.
+        let questions = std::mem::take(&mut self.questions);
+        for question in &questions {
+            self.answer_request(&question.request, None);
+        }
+        // An edit can take minutes, so nothing for the agent comes after one.
+        for question in &questions {
+            self.close_question(question, "stopped");
         }
     }
 
@@ -536,11 +545,12 @@ impl Chat {
     }
 
     fn drop_agent(&mut self) {
+        // Before the edits: they can take minutes, and the run would go on.
+        self.agent = None;
         for question in std::mem::take(&mut self.questions) {
             self.close_question(&question, "session ended");
         }
         self.finish_progress();
-        self.agent = None;
         self.waiting.clear();
         self.prompts.clear();
         self.run = Run::new();
@@ -638,12 +648,13 @@ impl Chat {
                 self.waiting.push(refused);
             }
             _ => {
+                let stopped = std::mem::take(&mut self.run.stopping);
                 self.run.outcome = Some(outcome);
                 self.finish_progress();
                 let sent = self.deliver_answer();
                 let note = match (error["message"].as_str(), &message["result"]["stopReason"]) {
                     (Some(error), _) => Some(format!("⚠ {error}")),
-                    (_, reason) if reason == "cancelled" => Some("Stopped.".to_string()),
+                    (_, reason) if stopped || reason == "cancelled" => Some("Stopped.".to_string()),
                     (_, reason) if reason == "max_turn_requests" => {
                         Some("⚠ Step limit reached. Write \"continue\" to go on.".to_string())
                     }
@@ -727,6 +738,10 @@ impl Chat {
     }
 
     fn on_question(&mut self, request: Value, params: &Value) {
+        if self.run.stopping {
+            // Asked before the stop arrived; the run waits for the answer.
+            return self.answer_request(&request, None);
+        }
         let call = &params["toolCall"];
         // A plan: the text to decide about. It was streamed as well, so the
         // streamed copy is dropped.
