@@ -208,28 +208,36 @@ impl Telegram {
     }
 }
 
+/// Repeats `call` until it works, however long an outage lasts. Only a refused
+/// token (401, 404) is final.
+fn until_connected<T>(call: impl Fn() -> Result<T, ApiError>) -> Result<T, String> {
+    let mut backoff = 1;
+    loop {
+        match call() {
+            Ok(result) => return Ok(result),
+            Err(e) if e.status == 401 || e.status == 404 => return Err(e.message),
+            Err(e) => {
+                eprintln!("[gateway] {}", e.message);
+                std::thread::sleep(Duration::from_secs(e.retry_after.unwrap_or(backoff)));
+                backoff = (backoff * 2).min(MAX_BACKOFF);
+            }
+        }
+    }
+}
+
 impl Channel for Telegram {
     fn name(&self) -> &str {
         "telegram"
     }
 
     fn receive(&self, deliver: &mut dyn FnMut(Inbound)) -> Result<(), String> {
-        let me = self.call("getMe", &json!({})).map_err(|e| e.message)?;
+        let me = until_connected(|| self.call("getMe", &json!({})))?;
         let name = me["username"].as_str().unwrap_or("?");
         eprintln!("[gateway] telegram: connected as @{name}");
-        let (mut offset, mut backoff) = (0, 1);
+        let mut offset = 0;
         loop {
-            let updates = match self.poll(offset, POLL_SECONDS) {
-                Ok(updates) => self.complete_albums(offset, updates),
-                Err(e) if e.status == 401 || e.status == 404 => return Err(e.message),
-                Err(e) => {
-                    eprintln!("[gateway] {}", e.message);
-                    std::thread::sleep(Duration::from_secs(e.retry_after.unwrap_or(backoff)));
-                    backoff = (backoff * 2).min(MAX_BACKOFF);
-                    continue;
-                }
-            };
-            backoff = 1;
+            let updates = until_connected(|| self.poll(offset, POLL_SECONDS))?;
+            let updates = self.complete_albums(offset, updates);
             // The next poll confirms these updates; Telegram then forgets them.
             let ids = updates.iter().filter_map(|u| u["update_id"].as_i64());
             offset = ids.max().map_or(offset, |id| id + 1);
