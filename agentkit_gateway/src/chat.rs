@@ -326,14 +326,19 @@ impl Chat {
                 "Nothing is running."
             });
         }
-        // The run waits for the answers, so without them it would not stop.
-        for question in std::mem::take(&mut self.questions) {
-            self.answer_request(&question.request, None);
-            self.close_question(&question, "stopped");
-        }
+        // First the stop, or the run goes on after the first answer.
         if let Some(session) = self.session() {
             self.send_agent(json!({"jsonrpc": "2.0", "method": "session/cancel",
                 "params": {"sessionId": session}}));
+        }
+        // The run waits for the answers, so without them it would not stop.
+        let questions = std::mem::take(&mut self.questions);
+        for question in &questions {
+            self.answer_request(&question.request, None);
+        }
+        // An edit can take minutes, so nothing for the agent comes after one.
+        for question in &questions {
+            self.close_question(question, "stopped");
         }
     }
 
@@ -536,11 +541,12 @@ impl Chat {
     }
 
     fn drop_agent(&mut self) {
+        // Before the edits: they can take minutes, and the run would go on.
+        self.agent = None;
         for question in std::mem::take(&mut self.questions) {
             self.close_question(&question, "session ended");
         }
         self.finish_progress();
-        self.agent = None;
         self.waiting.clear();
         self.prompts.clear();
         self.run = Run::new();
