@@ -933,14 +933,8 @@ mod tests {
     #[test]
     fn abweichungs_inventar_optionen() {
         // Fehlt in allen vier Completions.
-        const COMPLETIONS_LUECKE: &[&str] = &[
-            "--add-dir",
-            "--allow-read",
-            "--usage-file",
-            "--wire-api",
-            "--ws",
-        ];
-        let fish_luecke: &[&str] = &["--consolidate", "--mode", "--no-ctx", "--no-graph"];
+        const COMPLETIONS_LUECKE: &[&str] = &[];
+        let fish_luecke: &[&str] = &[];
         let erwartet: &[(&str, &[&str], &[&str])] = &[
             ("--help all", &[], &[]),
             ("bash", COMPLETIONS_LUECKE, &[]),

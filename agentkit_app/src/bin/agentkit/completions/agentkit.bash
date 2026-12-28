@@ -5,12 +5,12 @@ _agentkit() {
     local cur prev opts
     cur="${COMP_WORDS[COMP_CWORD]}"
     prev="${COMP_WORDS[COMP_CWORD-1]}"
-    opts="-w --workspace -s --strategy --skills --agents --agents-only --session -c --continue --resume --model --reasoning-effort --notify \
+    opts="-w --workspace --ws --add-dir --allow-read -s --strategy --skills --agents --agents-only --session -c --continue --resume --model --reasoning-effort --wire-api --notify \
 --provider --demo \
 --max-steps --mode --no-subagents --swarm --no-swarm --swarm-spec --no-project-instructions \
 -y --yes --steps --no-color -p --print \
 --tui --repl --format --dry-run --verify --shell-timeout --max-context --json-retries \
---ctx --no-ctx --ctx-budget --ctx-policy --ctx-compaction-model --graph --graph-readonly --no-graph --consolidate --graph-scope --protect-paths --trace --token-limit --hooks --sandbox --sandbox-no-tcp \
+--ctx --no-ctx --ctx-budget --ctx-policy --ctx-compaction-model --graph --graph-readonly --no-graph --consolidate --graph-scope --protect-paths --trace --usage-file --token-limit --hooks --sandbox --sandbox-no-tcp \
 --mcp-config --mcp --no-mcp \
 --system --system-file --profile --upgrade -h --help -V --version \
 --tools --check --schema --each -j --jobs --patch --cache --timeout -f --file -o --output -q --quiet"
@@ -43,14 +43,15 @@ _agentkit() {
                 fi;;
         -s|--strategy) COMPREPLY=( $(compgen -W "react plan_execute" -- "$cur") ); return 0;;
         --provider) COMPREPLY=( $(compgen -W "auto azure openai openai/responses anthropic demo" -- "$cur") ); return 0;;
+        --wire-api) COMPREPLY=( $(compgen -W "chat responses" -- "$cur") ); return 0;;
         --format) COMPREPLY=( $(compgen -W "text json stream-json" -- "$cur") ); return 0;;
         --tools) COMPREPLY=( $(compgen -W "none read_only read_file,grep,glob_files" -- "$cur") ); return 0;;
         run) COMPREPLY=( $(compgen -W "$(agentkit run 2>/dev/null)" -- "$cur") ); return 0;;
         --cache) COMPREPLY=( $(compgen -d -- "$cur") ); return 0;;
         --image) COMPREPLY=( $(compgen -f -- "$cur") ); return 0;;
         --schema|-f|--file|-o|--output) COMPREPLY=( $(compgen -f -- "$cur") ); return 0;;
-        -w|--workspace|--skills|--agents|--ctx|--graph|--trace|--trace-file|--work) COMPREPLY=( $(compgen -d -- "$cur") ); return 0;;
-        --session|--mcp-config|--system-file|--profile|--ctx-policy) COMPREPLY=( $(compgen -f -- "$cur") ); return 0;;
+        -w|--workspace|--add-dir|--allow-read|--skills|--agents|--ctx|--graph|--trace|--trace-file|--work) COMPREPLY=( $(compgen -d -- "$cur") ); return 0;;
+        --session|--usage-file|--mcp-config|--system-file|--profile|--ctx-policy) COMPREPLY=( $(compgen -f -- "$cur") ); return 0;;
     esac
     if [[ "$cur" == -* ]]; then
         COMPREPLY=( $(compgen -W "$opts" -- "$cur") )

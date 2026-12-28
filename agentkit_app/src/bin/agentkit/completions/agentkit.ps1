@@ -4,11 +4,11 @@
 Register-ArgumentCompleter -Native -CommandName agentkit -ScriptBlock {
     param($wordToComplete, $commandAst, $cursorPosition)
     $opts = @(
-        'completions','read-pdf','config','work','viz','graph','workspace','checkpoints','skills','plugins','mcp-serve','acp','gateway','run','-w','--workspace','-s','--strategy','--skills','--agents','--agents-only','--session','-c','--continue','--resume','--model','--reasoning-effort','--notify',
+        'completions','read-pdf','config','work','viz','graph','workspace','checkpoints','skills','plugins','mcp-serve','acp','gateway','run','-w','--workspace','--ws','--add-dir','--allow-read','-s','--strategy','--skills','--agents','--agents-only','--session','-c','--continue','--resume','--model','--reasoning-effort','--wire-api','--notify',
         '--provider','--demo','--max-steps','--mode','--no-subagents','--swarm','--no-swarm','--swarm-spec','--no-project-instructions',
         '-y','--yes','--steps','--no-color','-p','--print','--tui','--repl','--format',
         '--dry-run','--verify','--shell-timeout','--max-context','--json-retries',
-        '--ctx','--no-ctx','--ctx-budget','--ctx-policy','--ctx-compaction-model','--graph','--graph-readonly','--no-graph','--consolidate','--graph-scope','--protect-paths','--trace','--token-limit','--hooks','--sandbox','--sandbox-no-tcp',
+        '--ctx','--no-ctx','--ctx-budget','--ctx-policy','--ctx-compaction-model','--graph','--graph-readonly','--no-graph','--consolidate','--graph-scope','--protect-paths','--trace','--usage-file','--token-limit','--hooks','--sandbox','--sandbox-no-tcp',
         '--mcp-config','--mcp','--no-mcp',
         '--system','--system-file','--profile','--upgrade','-h','--help','-V','--version',
         '--tools','--check','--schema','--each','-j','--jobs','--patch','--cache','--timeout',
@@ -37,6 +37,7 @@ Register-ArgumentCompleter -Native -CommandName agentkit -ScriptBlock {
         '-s'          { @('react','plan_execute') }
         '--strategy'  { @('react','plan_execute') }
         '--provider'  { @('auto','azure','openai','openai/responses','anthropic','demo') }
+        '--wire-api'  { @('chat','responses') }
         '--format'    { @('text','json','stream-json') }
         '--tools'     { @('none','read_only') }
         default       { $opts }
