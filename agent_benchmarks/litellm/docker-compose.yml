@@ -8,12 +8,14 @@
 services:
   litellm:
     image: ghcr.io/berriai/litellm:main-stable
+    # Nur dieser Rechner erreicht den Proxy. Natives Linux: LITELLM_BIND setzen,
+    # damit die Task-Container hinkommen (siehe README.md).
     ports:
-      - "4000:4000"
+      - "${LITELLM_BIND:-127.0.0.1}:4000:4000"
     volumes:
       - ./config.yaml:/app/config.yaml:ro
     command: ["--config", "/app/config.yaml", "--port", "4000", "--host", "0.0.0.0"]
     environment:
-      - LITELLM_MASTER_KEY=${LITELLM_MASTER_KEY:-sk-local-bench}
+      - LITELLM_MASTER_KEY=${LITELLM_MASTER_KEY:?in .env setzen}
       - UPSTREAM_OPENAI_API_KEY=${UPSTREAM_OPENAI_API_KEY:-}
       - ANTHROPIC_API_KEY=${ANTHROPIC_API_KEY:-}

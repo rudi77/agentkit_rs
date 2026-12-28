@@ -35,7 +35,7 @@ build-agent: ## statisches musl-Binary bauen -> build/agentkit-x86_64-musl
 
 litellm-up: ## LiteLLM-Proxy starten (Port 4000)
 	docker compose -f litellm/docker-compose.yml up -d
-	@sleep 3 && curl -sf http://localhost:4000/health/liveliness >/dev/null \
+	@sleep 3 && curl -sf http://$(or $(LITELLM_BIND),localhost):4000/health/liveliness >/dev/null \
 	    && echo "LiteLLM läuft auf :4000" || echo "WARNUNG: Healthcheck fehlgeschlagen"
 
 litellm-down: ## LiteLLM-Proxy stoppen
