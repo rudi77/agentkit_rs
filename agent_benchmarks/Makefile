@@ -35,11 +35,11 @@ build-agent: ## statisches musl-Binary bauen -> build/agentkit-x86_64-musl
 
 litellm-up: ## LiteLLM-Proxy starten (Port 4000)
 	docker compose -f litellm/docker-compose.yml up -d
-	@sleep 3 && curl -sf http://localhost:4000/health/liveliness >/dev/null \
+	@sleep 3 && curl -sf http://$(or $(LITELLM_BIND),localhost):4000/health/liveliness >/dev/null \
 	    && echo "LiteLLM läuft auf :4000" || echo "WARNUNG: Healthcheck fehlgeschlagen"
 
-litellm-down: ## LiteLLM-Proxy stoppen
-	docker compose -f litellm/docker-compose.yml down
+litellm-down: ## LiteLLM-Proxy stoppen (Compose verlangt den Key auch hier)
+	LITELLM_MASTER_KEY=unused docker compose -f litellm/docker-compose.yml down
 
 # ---------------------------------------------------------------- SWE-bench
 swebench-demo: ## Plumbing-Test ohne API-Kosten (1 Task, --provider demo)
