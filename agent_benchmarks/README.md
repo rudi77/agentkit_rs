@@ -30,7 +30,8 @@ make setup                    # uv sync (Python ≥3.12, holt uv bei Bedarf selb
 make build-agent              # statisches Binary -> build/agentkit-x86_64-musl
 
 # Optional: beliebige Modelle über LiteLLM (Alias "bench-model" in litellm/config.yaml)
-# Vorher in .env ein eigenes Passwort als LITELLM_MASTER_KEY setzen.
+# Vorher in .env ein eigenes Passwort als LITELLM_MASTER_KEY und denselben Wert
+# als OPENAI_API_KEY setzen.
 make litellm-up
 
 # Verifikation, billig -> teuer:
@@ -61,12 +62,14 @@ agentkit liest exakt diese Env-Vars (`agent_framework_rs/src/llm.rs`):
 Läuft der Proxy auf dem Host, schreibt `config.py::container_base_url()` die
 URL automatisch auf eine container-sichtbare Adresse um (Docker Desktop:
 `host.docker.internal`, Linux: Bridge-Gateway). Bei Custom-Netzwerken
-`BENCH_CONTAINER_BASE_URL` auf die Host-LAN-IP setzen.
+`BENCH_CONTAINER_BASE_URL` und `LITELLM_BIND` auf die Host-LAN-IP setzen; der
+Proxy ist dann im ganzen Netz erreichbar.
 
-`make litellm-up` öffnet Port 4000 nur auf `127.0.0.1`, andere Rechner im Netz
-kommen nicht an den Proxy. Unter Docker Desktop reicht das auch für die
-Task-Container. Unter nativem Linux erreichen sie `127.0.0.1` nicht; dort die
-Adresse des Bridge-Gateways (meist `172.17.0.1`) in `.env` eintragen:
+Ohne `LITELLM_BIND` öffnet `make litellm-up` Port 4000 nur auf `127.0.0.1`;
+andere Rechner im Netz kommen nicht an den Proxy (Docker Engine ab 28). Unter
+Docker Desktop reicht das auch für die Task-Container. Unter nativem Linux
+erreichen sie `127.0.0.1` nicht; dort die Adresse des Bridge-Gateways (meist
+`172.17.0.1`) in `.env` eintragen:
 `LITELLM_BIND=172.17.0.1` und `OPENAI_BASE_URL=http://172.17.0.1:4000/v1`.
 
 ### Native Anthropic comparison
